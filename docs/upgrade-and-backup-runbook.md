@@ -5,8 +5,9 @@
 Every release candidate now migrates and starts only against a verified private copy of
 production state. The deploy stops that candidate and checks that the previous release can
 still use the resulting additive schema before it changes the production symlink. A daily
-local-backup timer is provided but is not installed automatically; an off-host destination
-and alert receiver still need an owner decision.
+local-backup timer is provided but is not installed automatically (dev since 2026-09-06,
+production since 2026-11-29); an off-host destination and alert receiver still need an owner
+decision.
 
 This runbook covers schema migrations, upgrade/rollback, bootstrap-owner recovery, and a
 non-destructive restore rehearsal. Read it before applying a release that changes schema.
@@ -126,8 +127,8 @@ the SQLite transaction. User home directories remain outside this state backup.
 
 The repository ships separate production and development templates. The development pair
 was installed and exercised on 2026-09-06, followed by an isolated verified restore.
-Production activation remains a later, separately authorized operation using
-`deckterm-backup.{service,timer}`. The optional activation and verification commands are in
+Production activation using `deckterm-backup.{service,timer}` was done on 2026-11-29 with the
+owner's approval: first run verified, isolated restore with integrity `ok`. The optional activation and verification commands are in
 the [one-time production promotion run card](plans/2026-09-06-production-promotion.md). See
 the dated repair acceptance record for development runtime evidence.
 
