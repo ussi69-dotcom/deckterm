@@ -56,6 +56,15 @@ does not itself authorize or perform a production deployment.
 Development and production must use separate `DECKTERM_STATE_DIR` values and
 tmux sockets.
 
+Both services run tmux 3.8 from `/home/deploy/opt/tmux-3.8/bin` (a systemd
+drop-in puts it first on `PATH`); `/usr/bin/tmux` is 3.4 and cannot talk to
+their servers. Inspect a DeckTerm socket only with the 3.8 binary, and never
+remove the drop-in without stopping that instance's tmux server.
+
+A tmux attach client that exits is a detach: the catalog row ends only when
+`sessionLiveness()` proves the tmux session `missing`; otherwise the server
+re-attaches (test: `backend/attach-exit-liveness.test.ts`).
+
 ## Code map
 
 | Area                           | Location                                  | Role                                                    |
