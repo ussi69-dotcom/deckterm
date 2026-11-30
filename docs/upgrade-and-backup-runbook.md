@@ -6,8 +6,9 @@ Every release candidate now migrates and starts only against a verified private 
 production state. The deploy stops that candidate and checks that the previous release can
 still use the resulting additive schema before it changes the production symlink. A daily
 local-backup timer is provided but is not installed automatically (dev since 2026-09-06,
-production since 2026-11-29); an off-host destination and alert receiver still need an owner
-decision.
+production since 2026-11-29). Since 2026-11-30 each verified production backup is also copied
+to another host and verified there (section 4, "Off-host copy"); an alert receiver for a
+failed backup or copy still needs an owner decision.
 
 This runbook covers schema migrations, upgrade/rollback, bootstrap-owner recovery, and a
 non-destructive restore rehearsal. Read it before applying a release that changes schema.
@@ -145,9 +146,43 @@ systemctl --user status deckterm-backup-dev.service --no-pager
 systemctl --user list-timers deckterm-backup-dev.timer
 ```
 
-Check failures with `journalctl --user -u deckterm-backup-dev.service`. No off-host copy or
-failure-notification destination is configured yet; keep that operational gap open until
-the owner selects both.
+Check failures with `journalctl --user -u deckterm-backup-dev.service`. The development
+backup has no off-host copy. No failure-notification destination is configured for either
+instance yet; keep that gap open until the owner selects one.
+
+### Off-host copy (production)
+
+Approved by the owner on 2026-11-29. After each successful production backup,
+`deckterm-backup.service` starts `deckterm-backup-offhost.service` (`OnSuccess=`). It runs
+`scripts/backup-offhost.sh`, which verifies the newest local set with `restore-state.ts`,
+uploads it over ssh under temporary names into a private `0700` folder, compares the
+SHA-256 computed on the remote host, publishes the data files and then the manifest, and
+keeps the newest 7 sets there (it only ever removes files named exactly
+`deckterm-<id>.{db,manifest.json,audit-anchor.log}`). The destination host's own nightly
+encrypted backup then carries the copy off both servers. A failed copy never fails the
+local backup.
+
+The script is installed outside the release, so it does not wait for a promotion. The
+destination is host-specific and lives only in a drop-in, never in the repository:
+
+```bash
+install -m 700 scripts/backup-offhost.sh ~/.local/bin/deckterm-backup-offhost
+cp ops/systemd/deckterm-backup.service ops/systemd/deckterm-backup-offhost.service \
+  ~/.config/systemd/user/
+mkdir -p ~/.config/systemd/user/deckterm-backup-offhost.service.d
+printf '[Service]\nEnvironment=DECKTERM_OFFHOST_TARGET=<ssh-host>:<folder>\n' \
+  > ~/.config/systemd/user/deckterm-backup-offhost.service.d/target.conf
+systemctl --user daemon-reload
+systemctl --user start deckterm-backup-offhost.service
+journalctl --user -u deckterm-backup-offhost.service -n 5 --no-pager
+```
+
+The ssh login must work without an agent (`BatchMode=yes`). Re-run the `install` line
+after changing the script. To restore from the copy, fetch one complete set (database,
+manifest, audit anchor if present) into `<new private folder>/state/backups/` and follow
+section 5 with a destination outside `<new private folder>/state` (the restore tool refuses
+a destination inside the set's state folder). Rehearsed on 2026-11-30: verify and restore of
+a fetched set passed with integrity `ok`.
 
 ## 5. Restore + rehearsal
 
