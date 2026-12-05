@@ -1,7 +1,7 @@
 ---
 status: consumed
 updated: 2026-10-23
-next: In production since 2026-10-23, release 998c0a7 (PR #44 refused by the driver, #45 S3 table, #46 push renewal + rotation tool); R9700 runs the same main 998c0a7 since 20:43 UTC (see "Promotion", R9700 bullet; the owner's reload check is pending). Nothing open (checked 2026-12-05): the VAPID key was rotated on 2026-10-23 22:40 UTC (the rotation tool's backup beside prod.env carries that time); production has recorded allowed gated actions since 2026-10-24; deckterm-dev.service has restarted since (last 2026-12-01). See "Promotion (2026-10-23)".
+next: In production since 2026-10-23, release 998c0a7 (PR #44 refused by the driver, #45 S3 table, #46 push renewal + rotation tool); R9700 runs the same main 998c0a7 since 20:43 UTC (see "Promotion", R9700 bullet; the owner's reload check is pending). Nothing open for the work (checked 2026-12-05): the VAPID key was rotated on 2026-10-23 22:40 UTC (the rotation tool's backup beside prod.env carries that time); production has recorded allowed gated actions since 2026-10-24; deckterm-dev.service has restarted since (last 2026-12-01). Bookkeeping only: Slack question 321c58d9 still shows "decided" (not acknowledged) in owner-decisions status. See "Promotion (2026-10-23)".
 ---
 
 # Operator state: DeckTerm phone repair, then herdr adoption (agent state, Agents panel, resume)
