@@ -1,0 +1,386 @@
+# Session signals look: implementation plan
+
+This is the second half of one plan. The design (today's stylesheet and states, the token set, the state vocabulary,
+type, motion, the "needs you" card, open points and risks, with every internal name explained) is in
+[2026-12-12-session-signals-look-design.md](./2026-12-12-session-signals-look-design.md); read it first.
+
+## Rules for every slice
+
+- One slice, one reviewable change on its own `feature/look-*` branch, merged into `dev` only after the owner has seen
+  its picture (slices marked "picture: no" merge after review alone).
+- `bun x tsc --noEmit` and `bun run test:unit` green; every new `*.test.js` is added to `test:unit` in
+  `package.json`. Changing an existing test needs the operator's explicit approval in review; slices are designed so
+  that none has to.
+- Never edit `web/vendor/`; never change a versioned file under `/assets/` in place; transient notices go through the
+  toast service; a new action gets its line in `web/feature-guide.js`; IDE mode stays desktop only and phones keep
+  sheets.
+- Values come from the design's token table (section 2.1). A slice that changes a colour names the cluster it changes
+  and leaves the others alone.
+- Undo for every slice: revert its merge commit. No slice stores data, except slice 6 (one settings migration step,
+  noted there).
+
+## The pictures
+
+Slice 1 adds an opt-in spec, `tests/look-screens.spec.ts`, modelled on the review-picture hook in
+`tests/frontend-assets.spec.ts:40-47`: it is skipped unless `DECKTERM_QA_SCREENSHOTS` names a folder, and then
+saves the scenes below. It runs against a **private instance** (spare port, its own short state folder, clean
+environment) through `PW_BASE_URL`, never against the development or production service. Agent states are seeded with
+copies of the seeds in `tests/agents-panel.spec.ts:41-62` (start marker, captured Claude screens from
+`backend/fixtures/agent-screens/`, OSC 9 notifications), so no real agent runs. From slice 8 on an error seed is added:
+`printf '\033]9;Build failed\a'`, which the server classifies as `error` (`backend/telemetry.ts:963-975`).
+
+| Scene | Viewport | Content |
+|---|---|---|
+| D1-launcher | 1440x900 | no terminal open: the launcher |
+| D2-agents | 1440x900 | four terminals seeded needs you, working, done, idle (and error from slice 8); Agents panel shown; one toast |
+| D3-ide | 1440x900 | IDE mode: the Agents view, then the Source Control view with one modified file (two files: `D3-ide-agents`, `D3-ide-scm`) |
+| D4-settings | 1440x900 | the Settings window |
+| D5-palette | 1440x900 | the command palette open over D2 |
+| D6-dialog | 1440x900 | the Setup panel open over D2 |
+| P1-request | 390x844 | the needs-you terminal with quick replies and the summary chip |
+| P2-sessions | 390x844 | the Sessions sheet with the seeded sessions |
+| P3-tools | 390x844 | the tools sheet |
+| P4-compose | 390x844 | the compose sheet |
+
+File names: `look-sNN-<scene>-<viewport>-before.png` from `dev` before the slice and `...-after.png` from the slice
+branch, for example `look-s02-D2-agents-1440x900-after.png`. For a motion slice the owner gets a short screen
+recording of the named scene instead (`look-sNN-<scene>-<viewport>.webm`). A slice lists only the scenes it can
+change.
+
+## Slices in landing order
+
+### Slice 1. Token layer with no visible change, size M, picture: no
+
+- **Goal:** every new token exists with today's values, and today's properties are aliases of them, so later slices
+  only change values.
+- **Files:** `web/styles.css` (the `:root` block, `:4-29`); new `web/design-tokens.test.js`; new
+  `tests/look-screens.spec.ts`; `package.json` (register the unit test).
+- **What changes:** the `:root` block gains the colour tokens of design 2.1 set to **today's** values
+  (`--surface-0` #0d1117, `--surface-1` #161b22, `--surface-2` #21262d, `--surface-3` #30363d, `--border`
+  #30363d, `--border-strong` #484f58, `--text` #c9d1d9, `--secondary` #8b949e, `--muted` #6e7681, `--working`
+  #58a6ff, `--done` #3fb950, `--error` #f85149, `--focus` #58a6ff, `--primary-fill` #238636,
+  `--primary-fill-hover` #2ea043, `--primary-ink` #fff); today's colour properties become aliases
+  (`--bg-primary: var(--surface-0)` and the other three surfaces, `--border-primary: var(--border)`,
+  `--border-hover: var(--border-strong)`, `--text-primary: var(--text)`, `--text-secondary: var(--secondary)`,
+  `--text-muted: var(--muted)`, `--accent-blue: var(--working)`, `--accent-green: var(--done)`,
+  `--accent-red: var(--error)`, `--focus-ring: var(--focus)`, `--btn-green: var(--primary-fill)`,
+  `--btn-green-hover: var(--primary-fill-hover)`); `--accent-orange` stays as it is.
+  Tokens nothing reads yet are defined with their final values because they cannot show: `--needs`, `--offline`,
+  `--border-subtle`, `--scrim`, `--font-ui` (today's body stack), the `--type-*`, `--weight-*`, `--space-*`,
+  `--radius-*`, `--shadow-*`, `--z-*` (today's numbers), `--dur-*` and `--ease-*` tokens. `body` reads
+  `var(--font-ui)`. None of the 14 names in design 2.2 is defined.
+- **Must look identical:** everything, in every scene.
+- **Verify:** new `web/design-tokens.test.js` (same parser approach as `web/styles-cascade.test.js`): every token of
+  design 2.1 is defined once in `:root`; each old property resolves to the same colour as before (a table of
+  today's values in the test); none of the 14 forbidden names is defined anywhere; no `--z-*` value differs from the
+  number already used by the layer it names. `web/styles-cascade.test.js` unchanged and green. Screenshots: every
+  scene before and after; a pixel comparison with the terminal canvas left out must report zero differing pixels.
+- **Owner sees:** nothing (a one-line note that the groundwork landed).
+- **Risk and revert:** a mistyped alias changes a colour; the pixel comparison catches it. Revert the commit.
+
+### Slice 2. Neutral palette values, size S, picture: yes
+
+- **Goal:** the page takes the demo's surfaces, borders, text, scrim and primary button.
+- **Files:** `web/styles.css` (token values only, plus the six backdrop rules and the button rules `:109-121`);
+  `web/design-tokens.test.js` (expected values); `web/index.html:10` and `web/manifest.webmanifest` (theme colour
+  to the new `--surface-1` #12141b).
+- **What changes:** `--surface-0..3`, `--border`, `--text`, `--secondary`, `--muted` take the demo values; the six
+  backdrop values become `var(--scrim)`; the green New and primary buttons become the demo's light button
+  (`--primary-fill` = `--text`, ink `--surface-0`). State colours do not change yet.
+- **Must look identical:** layout, sizes, the terminal (its theme is untouched), every state colour, the IDE shell's
+  hard-coded greys (they move in slice 3).
+- **Verify:** token test updated to the new values and a contrast check in the same test (every text token against
+  every surface token at 4.5 or more, computed with the design's formula). Screenshots: D1, D2, D4, D6, P2, P3.
+- **Owner sees:** D2 and P2 before and after; told that IDE mode still looks old until slice 3.
+- **Risk and revert:** a light primary button next to dark chrome is the most visible change; revert restores green.
+
+### Slice 3. IDE shell colours to tokens, size M, picture: yes
+
+- **Goal:** the IDE shell drops its separate VS Code grey palette and reads tokens.
+- **Files:** `web/styles.css` (the IDE shell section from `:8978` to `:10594` and the git source-control section
+  from `:10595`).
+- **What changes:** the 126 literals of that section (`#999`, `#ddd`, `#fff`, `#1e1e1e`, `#858585`, blue tints)
+  become tokens; the reads of `--bg-input`, `--bg-sidebar`, `--bg-selected`, `--accent-primary`,
+  `--accent-blue-hover`, `--bg-hover-strong`, `--warning`, `--success` and `--font-mono` there are replaced by
+  tokens (the warning reads become neutral per design open point 3; `--font-mono` stays as it is until slice 7).
+- **Must look identical:** terminal mode; the IDE layout, sizes and sash positions.
+- **Verify:** token test gains "no literal colour in the IDE shell section except inside `var()` fallbacks that
+  slice 7 removes"; existing `web/ide-shell.test.js` and `tests/ide-shell-smoke.spec.ts` green. Screenshots: D3
+  (both files).
+- **Owner sees:** D3 before and after.
+- **Risk and revert:** selection and hover contrast inside dense IDE lists; checked in the picture. Revert the commit.
+
+### Slice 4. Toolbar, tabs, sheets, modals, palette and toasts to tokens, size M, picture: yes
+
+- **Goal:** the remaining neutral and blue literals of the main chrome read tokens.
+- **Files:** `web/styles.css`: toolbar (`:53-247`), tabs (`:248-880`), terminal container and tiles (`:881-1722`),
+  toolbar rows with the tools sheet, Session Manager, Setup and task panels (`:1771-3485`), modals (`:4354`), command
+  palette (`:4020`), toasts (`:5813`), compose sheet (`:6048`), surface windows (`:8101`).
+- **What changes:** white overlays become `--surface-2` or `--surface-3`, dividers `--border-subtle`, blue tints
+  that mean "selected" or "active" become `--surface-3` with a `--text` edge (the demo's selected row), links and
+  focus `--focus`. Blue that means running or working stays on `--working`. Amber is not touched (slice 6).
+- **Must look identical:** sizes and positions; every state colour; the 20 px desktop pane controls and 44 px touch
+  controls.
+- **Verify:** `web/styles-cascade.test.js` green (it covers the connecting chip, the Setup and Sessions windows and the
+  helper textarea); end-to-end `tests/workspace-pane-ux.spec.ts`, `tests/mobile-regressions.spec.ts`,
+  `tests/navigation-surface.spec.ts` green on the private instance. Screenshots: D1, D2, D5, D6, P2, P3, P4.
+- **Owner sees:** D2, D5 and P3 before and after.
+- **Risk and revert:** the widest slice by selectors; if review finds it too large, split it at the toolbar-rows
+  section. Revert the commit.
+
+### Slice 5. Git, file explorer, settings, admin, extra keys and keyboard-access colours, size M, picture: yes
+
+- **Goal:** the last neutral literals move to tokens, including `web/interaction.css`.
+- **Files:** `web/styles.css` (git panel `:6344` and `:6859`, file explorer `:3486`, extra keys `:3785`, settings
+  and users admin `:10836-11330`, settings sheet `:11377`); `web/interaction.css` (22 literals).
+- **What changes:** as slice 4. The Settings rules keep reading `--color-accent` (the Accent setting) until slice 6
+  decides its options. The dead extra-keys toggle rule that reads three undefined properties (`:6837-6844`) is either
+  given tokens or removed after checking that no element `#extra-keys-toggle-btn` exists in `web/index.html`.
+- **Must look identical:** sizes; git status letters; diff line colours (green and red stay).
+- **Verify:** token test gains "no colour literal left in `web/styles.css` outside `:root` except the allowed list"
+  (search highlights, diff lines, git added and deleted, the reconnect overlay); `tests/git-panel.spec.ts`,
+  `tests/file-explorer-surface.spec.ts`, `tests/settings-ui.spec.ts` green. Screenshots: D3-ide-scm, D4, P1.
+- **Owner sees:** D4 and D3-ide-scm before and after.
+- **Risk and revert:** low; revert the commit.
+
+### Slice 6. Amber means only "needs you", size M, picture: yes
+
+- **Goal:** amber disappears from every place in design 1.6 that does not mean an agent needs you.
+- **Files:** `web/styles.css` (the uses listed in design 1.6); `web/terminal-colors.js:1-12`, `web/app.js:146-154`
+  and `:184-195` (remove #d29922 and #ffa657); `web/settings-schema.js:18-33` and `web/settings-migration.js` (drop
+  the "orange" accent, migrate a stored "orange" to "blue"; this is the one stored-data change in the plan);
+  `web/app.js:8904-8914` (accent map).
+- **What changes:** warnings become neutral text with a warning icon (design open point 3), the warning toast edge
+  `--secondary`; the agent tab badge and the Sessions agent chip become neutral with the agent's name; paused progress
+  `--secondary`; the Monitor tab label neutral with its "(Monitor)" text; git "modified" `--secondary` with its letter;
+  `--accent-orange` is deleted. Needs-you places switch from the old amber literals to `--needs`.
+- **Must look identical:** everything that already means needs you, apart from the hue step from #f0b429 to #f5a524.
+- **Verify:** token test: "the only amber-family values in our stylesheets are `var(--needs)` and the search-highlight
+  exception" (a list of amber hex and rgb triples checked); `web/terminal-colors.test.js` green (it checks stability,
+  not the palette); `web/settings-schema.test.js` and `web/settings-migration.test.js` gain an "orange migrates to
+  blue" case. Screenshots: D2, D4, P1, P2.
+- **Owner sees:** D2 and P2 before and after, with the list of what lost its amber.
+- **Risk and revert:** a working folder whose tab colour was amber gets another colour once. Revert the commit; a
+  migrated accent stays blue (harmless).
+
+### Slice 7. Type, size M, picture: yes
+
+- **Goal:** two families, one scale, three weights.
+- **Files:** `web/styles.css`; `web/design-tokens.test.js`.
+- **What changes:** `--font-mono` is defined (the four `var(--font-mono, monospace)` reads now get JetBrains Mono);
+  the three monospace stacks become `var(--font-mono)`; `body` gets `font: var(--type-body) var(--font-ui)`;
+  sizes map per design section 4 (with `--type-micro` for dense chrome, pending open point 1); weights 700, 800 and
+  bold become 600; timestamps, counts and `kbd` use the mono family with tabular figures.
+- **Must look identical:** the terminal (its font and size are xterm settings); control sizes.
+- **Verify:** token test: no `font-size` outside the token set except the 48 px overlay icon and `0`; no weight above
+  600. `tests/navigation-surface.spec.ts` (tab label overflow and line height) green. Screenshots: all scenes.
+- **Owner sees:** D2, D3-ide-agents and P2 before and after, plus the list of elements that shrank from the inherited
+  16 px.
+- **Risk and revert:** tab labels truncate earlier or later; revert the commit.
+
+### Slice 8. One state model with Error and Offline, size M, picture: yes
+
+- **Goal:** every surface computes the same six states, and an agent's error is no longer shown as Done.
+- **Files:** `web/agent-overview.js` (a new error tier between Needs you and Done; labels "Error" and "Offline";
+  summary counts and phone summary gain errors; tooltips unchanged); `web/terminal-colors.js` (one exported
+  `sessionState(signals)` returning one of the six states or `null`, using the order of design 3.1);
+  `web/agent-overview.test.js` and `web/terminal-colors.test.js` (new cases only); `web/feature-guide.js` (the
+  "agents-chip" line names the error count).
+- **What changes:** behaviour, with existing styles only: the new error tier shows with the existing red chip colours.
+  Next visits Needs you, then Error, then Done, because an error is something to look at. Sorting moves from the raw
+  tier number to an explicit rank table, so the new tier can take a new number and still sort between Needs you and
+  Done.
+- **Must look identical:** every session that is not in error.
+- **Verify:** new unit cases: an unseen error with and without agentStatus gives the error tier; an unseen done still
+  gives Done; sort order Needs you, Error, Done, Working, Idle; the phone summary text for one error; `sessionState`
+  gives Offline while the connection is not connected whatever the agent says. Existing assertions (including
+  `web/agent-overview.test.js:267` "● 1 · ✓ 2 · ◐ 1") stay as they are. Screenshots: D2 and P2 with the error seed.
+- **Owner sees:** D2 and P2 with one session in error.
+- **Risk and revert:** the tier numbers are used as `data-tier` in CSS and in `web/app.js:8485` and `:8545`, and
+  `nextTarget` stops at the first tier above Done (`web/agent-overview.js:384`); the new tier gets the next free number
+  (7) so existing numbers keep their meaning, and `nextTarget` reads the rank table. Revert the commit.
+
+### Slice 9. State shapes in the lists, size M, picture: yes
+
+- **Goal:** the Agents panel, the IDE Agents view, the Sessions sheet and dock and the phone summary chip show the
+  demo's shapes.
+- **Files:** `web/styles.css` (tier rules `:8357-8459`, Sessions rows `:2731-2865`); `web/agent-overview.js` (row
+  markup: a shape element next to the glyph); `web/app.js:8176-8178`, `:8485`, `:8545` (Sessions rows).
+- **What changes:** each status pill becomes the 12 px shape plus the coloured label (no tinted pill); the glyph
+  (● ✓ ◐ ○) stays in the DOM as text and is visually hidden next to the shape, so screen readers and the existing
+  tests (`tests/agents-phone.spec.ts:100`, `:122`, `:260`) keep working; the phone chip keeps its glyph text and gets
+  state colours; Resume becomes a neutral action label.
+- **Must look identical:** row heights within 2 px; the order of rows; the Next button (slice 11).
+- **Verify:** `web/agent-overview.test.js` new cases on the shape element's state class; `tests/agents-panel.spec.ts`,
+  `tests/agents-phone.spec.ts`, `tests/operators-panel.spec.ts` green. Screenshots: D2, D3-ide-agents, P2.
+- **Owner sees:** D2 and P2 before and after, plus a crop of the six shapes at 200 percent.
+- **Risk and revert:** the 88 px fixed pill width (`styles.css:8364`) goes; long project names get more room. Revert
+  the commit.
+
+### Slice 10. State shapes on tabs and the connection, size M, picture: yes
+
+- **Goal:** a tab shows one state shape, and a lost connection is Offline, not red.
+- **Files:** `web/styles.css` (tab signal and attention rules `:563-752`, connection `:3741-3783`, connecting chip
+  colours `:11461-11483`); `web/app.js:12703-12750` (`applyWorkspaceSignals` sets one `data-state` from
+  `sessionState`) and the tab markup at `:18242-18245`.
+- **What changes:** the 8 px attention dot becomes the 12 px state shape; the agent badge keeps the agent name in
+  neutral; "Running" for a plain shell is neutral without a shape; green for "responding" goes; a non-zero exit shows
+  Error; reconnecting and disconnected show the Offline shape instead of pulsing or red; the toolbar connection dot is
+  `--muted` when connected (design 3.4 item 8). Loops stay until slice 14.
+- **Must look identical:** tab widths and the tab grid (`--desktop-tab-width`, `data-copy-fit` behaviour).
+- **Verify:** `tests/navigation-surface.spec.ts`, `tests/workspace-signals.spec.ts`, `tests/reconnect-tab-status.spec.ts`,
+  `tests/agent-status.spec.ts` green; a cascade-test case that the tab state shape is 12 px. Screenshots: D2 (tabs crop
+  too), P1.
+- **Owner sees:** the tab row of D2 before and after, at 1440 px and on the phone.
+- **Risk and revert:** cramped tabs at narrow widths (design risk 4); revert the commit.
+
+### Slice 11. The "needs you" look on Next and quick replies, size S, picture: yes
+
+- **Goal:** the prompt bracket and the Needs you shape mark the places where DeckTerm already asks for an answer.
+- **Files:** `web/styles.css` (Next `:8246-8269`, quick replies `:3965-3987`, Sessions agents bar `:8462`);
+  `web/agent-overview.js:590-596` (label "Next request" when the target needs you, "Next done" when only done or error
+  remain, disabled "Nothing needs you" as today); `web/feature-guide.js` ("next-agent" line);
+  `web/agent-overview.test.js` (new cases).
+- **What changes:** Next is amber only when a session needs you; the quick-reply row gets the bracket and the demo's
+  answer-button look (number shown as `kbd`) while the agent waits, instead of the blue tint. Ctrl+Shift+X stays.
+- **Must look identical:** which keys the chips send (`web/quick-replies.js` untouched) and when they show.
+- **Verify:** `web/quick-replies.test.js` unchanged and green; new label cases in `web/agent-overview.test.js`;
+  `web/feature-guide.test.js` green. Screenshots: D2, P1, P2.
+- **Owner sees:** P1 first (he asked for the phone picture of the request first), then D2.
+- **Risk and revert:** low; revert the commit. The full card with the question (F1) is not part of this slice.
+
+### Slice 12. Top bar and brand mark, size S, picture: yes
+
+- **Goal:** the toolbar takes the new button and spacing look and shows logo B's mark.
+- **Depends on:** logo B merged into `dev` (its own branch places the mark in the toolbar and launcher). If logo B has
+  already placed the mark, this slice only aligns spacing and colours.
+- **Files:** `web/styles.css` (toolbar `:53-247`, `:1771` rows); `web/index.html:31-80` only if the mark needs a
+  wrapper.
+- **What changes:** toolbar height stays 48 px (design open point 8); the Agents panel toggle stays the first, top-left
+  control (design open point 9) with the mark after it; the mark is one colour (`--text`), never amber; icon buttons 36
+  px desktop, 44 px phone.
+- **Must look identical:** toolbar order and height; `web/toolbar-layout.js` density behaviour.
+- **Verify:** `web/toolbar-layout.test.js` and `tests/navigation-surface.spec.ts` green. Screenshots: D1, D2 (toolbar
+  crop), P3.
+- **Owner sees:** the toolbar crop. A different placement (for example the demo's toggle on the right) only as a
+  second picture if he asks for it.
+- **Risk and revert:** low; revert the commit.
+
+### Slice 13. Overlays and sheets share one construction, size M, picture: yes
+
+- **Goal:** modals, panels, sheets, the palette and toasts use one scrim, one radius family, one shadow pair and one
+  header pattern.
+- **Files:** `web/styles.css` (modals `:4354`, tools sheet `:1965`, task and Setup panels `:2474`, `:3016`, compose
+  sheet `:6048`, settings sheet `:11377`, command palette `:4020`, toasts `:5813`, surface windows `:8101`).
+- **What changes:** `--scrim` (already from slice 2), `--radius-md` for dialogs and `--radius-lg` for the top
+  corners of phone sheets, `--shadow-modal` and `--shadow-float`, `--type-heading` titles with the close button in the
+  same corner, `--space-*` paddings for these containers only. `z-index` values unchanged (design open point 4).
+- **Must look identical:** what is inside each overlay; which element sits on top of which.
+- **Verify:** `web/styles-cascade.test.js` (Setup and Sessions inside a window keep their chrome rules) green;
+  `tests/keyboard-surfaces.spec.ts`, `tests/command-palette.spec.ts`, `tests/workspace-windows.spec.ts` green.
+  Screenshots: D5, D6, P3, P4.
+- **Owner sees:** D6 and P3 before and after.
+- **Risk and revert:** low; revert the commit.
+
+### Slice 14. Motion in CSS, size M, picture: yes (recording)
+
+- **Goal:** three durations, three curves, no loops, no hover motion.
+- **Files:** `web/styles.css`.
+- **What changes:** the four endless loops go (design 1.5): the working pulse, the needs-input ring (it plays once,
+  `--dur-glide` `--ease-out`, when the state class is added), the indeterminate progress loop (a still faint bar) and
+  the connecting and reconnecting `pulse` (the Offline shape is enough); the nine `transition: all` hover rules lose
+  their transition; overlay, palette and tile entry, the determinate progress line, press (scale 0.97) and focus (one
+  2 px `--focus` outline, no transition) use the tokens per design 5.2.
+- **Must look identical:** final states of everything; the connecting chip still appears after 0.4 s.
+- **Verify:** a cascade-test case that no `animation` in our sheets has `infinite`; a case that the connecting chip
+  still has its delayed `forwards` animation. Recordings: D2 while a session changes to needs you;
+  D6 opening and closing; D5 opening.
+- **Owner sees:** the three recordings.
+- **Risk and revert:** someone used the pulse to see that an agent is alive; the Working shape replaces it. Revert the
+  commit.
+
+### Slice 15. Motion that needs script, size M, picture: yes (recording)
+
+- **Goal:** state changes animate once per real change, toasts and sheets enter and leave smoothly, reconnecting shows
+  its attempt.
+- **Files:** `web/agent-overview.js` (the renderer marks rows whose state changed since the last render, keyed by
+  session id); `web/app.js` (the same for tabs in `applyWorkspaceSignals`; the reconnect attempt number on the tile
+  for the chip text; sheet open and close keep the sheet until its leave animation ends); `web/toast-service.js`
+  (enter across 10 px, leave, neighbours move with `--ease-move`); unit tests for each pure part.
+- **What changes:** design 5.2 rows "Session change", "Needs you" (trigger), "Phone request" (slide and scrim, no
+  drag), "Toast stack", "Empty workspace", "Reconnecting".
+- **Must look identical:** the refresh cadence of the lists (no animation on a refresh without a change).
+- **Verify:** `web/agent-overview.test.js` new case: rendering the same sessions twice marks nothing; one changed
+  state marks one row. `web/toast-service.test.js` new case for the leave sequence; existing cases green.
+  `tests/reconnect-tab-status.spec.ts` green. Recordings: D2 state change, P3 sheet open and close, D2 toast stack.
+- **Owner sees:** the three recordings.
+- **Risk and revert:** a sheet kept in the DOM during its leave animation must not take taps (it gets `inert` at once).
+  Revert the commit.
+
+### Slice 16. Reduced motion, size S, picture: yes (recording)
+
+- **Goal:** with reduced motion on, every adopted motion jumps to its final state, component by component.
+- **Files:** `web/styles.css` (one `html.still` or media rule per animated component, replacing the five scattered
+  blocks); `web/app.js` (sets the `still` class from `matchMedia("(prefers-reduced-motion: reduce)")` and its changes;
+  turns `cursorBlink` off while it is set, if the owner agrees, design open point 6); `web/toast-service.js:469-472`
+  (reads the class).
+- **What changes:** reduced motion becomes complete and in one place; no blanket `animation: none`.
+- **Must look identical:** final states, including the connecting chip, which must still become visible.
+- **Verify:** cascade-test cases resolving, under the reduced-motion media, the connecting chip's final opacity
+  (visible) and the absence of transitions on the overlays; a unit case in `web/toast-service.test.js` that a toast is
+  removed at once with the class set. Recordings: the slice 14 and 15 scenes with reduced motion emulated.
+- **Owner sees:** the same scenes as slices 14 and 15 with reduced motion on.
+- **Risk and revert:** low; revert the commit.
+
+## Order, dependencies and size
+
+| Slice | Depends on | Owner sees a picture | Size |
+|---|---|---|---|
+| 1. Token layer, no visible change | none | no | M |
+| 2. Neutral palette values | 1 | yes | S |
+| 3. IDE shell colours to tokens | 2 | yes | M |
+| 4. Main chrome literals to tokens | 2 | yes | M |
+| 5. Git, explorer, settings, admin, extra keys, interaction.css | 2 | yes | M |
+| 6. Amber means only needs you | 4, 5 | yes | M |
+| 7. Type | 1 | yes | M |
+| 8. One state model with Error and Offline | none (code), 6 for colours | yes | M |
+| 9. State shapes in the lists | 6, 8 | yes | M |
+| 10. State shapes on tabs and the connection | 8, 9 | yes | M |
+| 11. Needs-you look on Next and quick replies | 6, 9 | yes | S |
+| 12. Top bar and brand mark | 2, logo B | yes | S |
+| 13. Overlays and sheets | 2, 4 | yes | M |
+| 14. Motion in CSS | 10, 13 | yes (recording) | M |
+| 15. Motion that needs script | 14 | yes (recording) | M |
+| 16. Reduced motion | 15 | yes (recording) | S |
+
+The owner's four approved parts map onto this order: colours and type are slices 1 to 7, agent states 8 to 10, the
+"needs you" card's look 11, motion 14 to 16; slices 12 and 13 carry the top bar and overlays the demo also showed.
+
+## What needs the owner
+
+| Decision | Recommendation in the design | Blocks |
+|---|---|---|
+| Dense chrome at 11 px (open point 1) | yes, desktop chrome only | slice 7 |
+| Accent setting without "orange" (open point 2) | yes | slice 6 |
+| Warnings without colour (open point 3) | neutral text and a triangle | slice 6 |
+| Toasts stay on top (open point 4) | yes | slice 13 |
+| No in-app reduce-motion switch for now (open point 5) | follow the system | slice 16 |
+| Cursor blink under reduced motion (open point 6) | blink normally, stop with reduced motion | slice 16 |
+| Keep Ctrl+Shift+X, toolbar 48 px, toggle top-left (open points 7 to 9) | yes | slices 11, 12 |
+| Git "modified" neutral, search highlight yellow (open point 10) | yes | slice 6 |
+| Palettes without amber (open point 11) | yes | slice 6 |
+
+**Decided by the operator on 11 December 2026.** Every recommendation in this table is taken as the working choice, so
+no slice waits for an answer: each choice is cheap to change, and the owner sees it in the picture of its slice before
+that slice lands and can ask for the other option then. Slice 8 (the Error and Offline states) goes ahead in order; it
+is part of the approved direction, which gives every state its own shape and colour. One point is shown to him both
+ways in the slice 6 picture: git "modified" in neutral text, and git "modified" in its present yellow as a second
+recorded exception beside the search highlight.
+
+## Separate plans (not slices here)
+
+- **F1, the "needs you" card:** the agent's question with answer buttons and a free answer, on desktop and phone.
+  Needs F2 or a screen parser for the question text, uses slice 11's look, and starts with a phone picture for the
+  owner.
+- **F2, agents report their own status:** maps onto the six states of design 3.3.
+- **Session history:** a proposal only (design section 7).
