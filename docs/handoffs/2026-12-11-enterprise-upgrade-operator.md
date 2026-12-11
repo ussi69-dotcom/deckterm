@@ -8,7 +8,7 @@ next: Phase 2 on dev, small security gaps first (S1), then first run and install
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (11 Dec 2026, 21:55 UTC):** Phase 1 is closed. Report: `docs/audits/2026-12-11-project-upgrade.md` (the S, M and R numbers below are its items). `dev` = `origin/dev` = `308648f`, gate green; `origin/main` = `b834134` (production, untouched). Phase 2 starts with S1.
+**Status (11 Dec 2026, 21:55 UTC):** Phase 1 is closed. Report: `docs/audits/2026-12-11-project-upgrade.md` (the S, M and R numbers below are its items). `origin/main` = `b834134` (production, untouched). Phase 2 runs: three plans are on `dev`, the first security fixes are being built.
 
 ## Goal in the owner's words (each with its check)
 
@@ -31,7 +31,7 @@ Owner, 11 December 2026 20:45 UTC, #ovh-myclaude, verbatim:
 - `main` is production: no push or merge to `main` without his word for that one promotion. Never restart `deckterm.service`. Nothing on R9700 or the company server.
 - No Workflow tool. Agent subagents only, `model` ('opus' or 'haiku'; 'sonnet' is blocked until 14 Jan 2027) and `effort` on every call, each prompt ending "Do not call the advisor tool."
 - Phase 2 without asking: installation, multi-user, security. Branch flow `feature/*` to `dev`, validated on 4174, plan document and tests per larger slice. All else waits for his click.
-- Security code: one Codex review and one re-check per change, small changes in one review; `codex-budget status` first (11 Dec: 14 % of the week used).
+- Security code: one Codex review and one re-check per change, small changes in one review; `codex-budget status` first (11 Dec 22:16 UTC: 16 % of the week used).
 - Interface, logo and motion: pictures first (`owner-decisions note --image-file`), no paid image generation.
 - Slack question "Vyměnit klíč pro push notifikace?" is October bookkeeping (key rotated 23 Oct 2026), not an open decision.
 - While the weekly sweep's unit (`op-upkeep-upgrade-deckterm*`) runs: no e2e suite, no restart of `deckterm-dev.service`. Do not repeat its items.
@@ -45,7 +45,7 @@ Owner, 11 December 2026 20:45 UTC, #ovh-myclaude, verbatim:
 ## Running jobs
 
 - Listener (background task, deadline 12 Dec 21:22 UTC): restart after every event.
-- Four Opus subagents since 11 Dec 21:58 UTC (briefs `_brief-*.md` in the audit folder `~/.local/state/deckterm-operator/2026-12-11-audit/`): the S1 and S8 fix, uncommitted in the worktree `/home/deploy/deckterm_wt/sec-gaps` (branch `feature/security-small-gaps`), report `S1-S8-fix-report.md`; three plan drafts in `plans/` there (installation, company sign-in, isolation across a restart). I review, run the gate, commit.
+- Two Opus subagents (briefs `_brief-*.md` in the audit folder `~/.local/state/deckterm-operator/2026-12-11-audit/`); both leave their changes uncommitted for my review, gate and commit: S1 and S8 in `/home/deploy/deckterm_wt/sec-gaps` (`feature/security-small-gaps`, report `S1-S8-fix-report.md`); the trusted-team guard in `/home/deploy/deckterm_wt/team-guard` (`feature/team-guard`, report `I1-team-guard-report.md`). Then ONE Codex review of both diffs together.
 
 ## Open owner questions
 
@@ -55,11 +55,11 @@ Thirteen proposals wait in the backlog (keys in the log); the hourly run asks th
 
 ## Queue
 
-1. Small security gaps on `feature/security-small-gaps`, test first, one Codex review for the batch: S1, S3, S8, S9, S12, and the approved guard of M2 and S2 (no second person while isolation is off, unless the install declares a trusted team). S7 waits for his click.
-2. Installation, plan document first: the first run in the product (setup state and errors on the launcher); then `scripts/install.sh` with a fresh-install test in CI; then versioned release archives.
-3. Approved `company-unix-accounts`: M3 (sessions and mapped homes survive a restart under isolation), plan first; then M5. `upkeep done --say` when it holds.
-4. Approved `company-sign-in`: sign-in with the Microsoft account (OIDC) on `dev`, plan, tests, one Codex review; going live needs the company admin's values. Then `upkeep done --say`.
-5. M4, M6 to M9, M11 to M13 (M10 waits for his answer); S5, S6, S10, S11.
+1. Small security gaps: S1, S8 and the approved guard of M2 and S2 (in progress, above); then S12 (tests with crafted terminal output). One Codex review for the batch, merge into `dev`, restart the development service, tell him. S7 waits for his click.
+2. Installation: `docs/plans/2026-12-12-first-run-and-installer*.md`, 14 slices; S3 lands with its slice 1 and S9 with its slice 5.
+3. Approved `company-unix-accounts`: `docs/plans/2026-12-12-isolation-survives-restart*.md`, slices I2 to I13. `upkeep done --say` when it holds.
+4. Approved `company-sign-in`: `docs/plans/2026-12-12-company-sign-in-oidc*.md`, slices O1 to O8 with four Codex reviews (R1 to R4). Then `upkeep done --say`.
+5. M4, M6 to M9, M11 (M10 waits for his answer); S5, S6 for Cloudflare, S10, S11.
 6. Whatever else he approves: `upkeep votes --scope project:deckterm`.
 
 ## While waiting
@@ -111,6 +111,8 @@ Private instance: memory note `private-instance-recipe`.
 - Backlog keys, in rank order: `admin-typing-policy`, `logo-direction`, `own-look-direction`, `deploy-secrets-lock`, `needs-you-card`, `agent-reports-own-status`, `operator-blocked-alert`, `files-three-data-losses`, `tasks-what-next`, `licence-and-versions`, `speed-polling`, `old-checkout-archive`, `public-repo-emails`.
 - Cost of Phase 1: in the audit folder, `cost.md` (not in this public repository).
 - 2026-12-11 21:52 UTC: the owner answered both questions within three minutes, each with the recommended variant; both taken with `upkeep take`. Listener restarted.
+- 2026-12-11 22:13 UTC: my own error corrected: the first-run button does not fail silently; the test browser (Playwright without a dialog listener) dismissed a browser alert. Report fixed (`ed8d648`), the owner told in a short note, knowledge base corrected.
+- 2026-12-11 22:15 to 22:25 UTC: three plans on `dev` (`ac020b6`, `2f52fee`), each drafted by a read-only Opus agent and read by me. The sign-in plan got one Codex challenge on its text (`codex-oidc-challenge.txt` in the audit folder); twelve decisions folded in, marked "(review)".
 
 ## Traps
 
@@ -123,3 +125,4 @@ Private instance: memory note `private-instance-recipe`.
 - The isolation broker allows the git log format string verbatim (`scripts/broker/deckterm-broker`): changing the format needs a broker reinstall.
 - The REPL context has no `Buffer`.
 - Claude Code hooks (its documentation, read 11 Dec): `Notification` with `notification_type` `permission_prompt` or `idle_prompt`, `Stop` and `PermissionRequest` exist. How a hook writes to the terminal is not confirmed (a summary named an output field `terminalSequence` and said hooks cannot open `/dev/tty`): check it before `agent-reports-own-status` is built.
+- Playwright dismisses a browser `alert()` unless the script listens for `dialog`: "nothing happened on screen" needs that listener before it is a finding.
