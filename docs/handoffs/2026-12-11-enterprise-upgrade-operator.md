@@ -1,22 +1,22 @@
 ---
 status: active
 updated: 2026-12-11
-next: Phase 2 on dev, small security gaps first (S1), then first run and installer; the owner's answers arrive through the listener.
+next: land the security batch and the operator alert on dev after the last fix round; then the first-run card; the owner's answers arrive through the listener.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (11 Dec 2026, 21:55 UTC):** Phase 1 is closed. Report: `docs/audits/2026-12-11-project-upgrade.md` (the S, M and R numbers below are its items). `origin/main` = `b834134` (production, untouched). Phase 2 runs: three plans are on `dev`, the first security fixes are being built.
+**Status (11 Dec 2026, 23:20 UTC):** Phase 1 is closed. Report: `docs/audits/2026-12-11-project-upgrade.md` (the S, M and R numbers below are its items). `origin/main` = `b834134` (production, untouched). Phase 2 runs: three plans are on `dev`; the security batch is in its last fix round; the first-run card is committed; the look proposal is with him.
 
 ## Goal in the owner's words (each with its check)
 
-Owner, 11 December 2026 20:45 UTC, #ovh-myclaude. His phrases with their checks; the whole message is below the card.
+Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 
 | His words | Check, and where it stands |
 | --- | --- |
-| "audit a da navrhy na opravy, refaktory, zrychleni, optimalizace, zlepseni ux a nove funkce", "podle naseho upgrade skillu", "herdr ... nebo jeste T3 code", "vysla astra 6.3 ... mohla u tech auditu neco dodat" (21:05 UTC) | Met by the report (six parts, one fix, part (a) read live, one Codex consult, marked). No second Codex round. |
+| "audit a da navrhy na opravy, refaktory, zrychleni, optimalizace, zlepseni ux a nove funkce", "podle naseho upgrade skillu", "herdr ... nebo jeste T3 code" | Met by the report (with one Codex consult, his word of 21:05 UTC). No second Codex round. |
 | "minimalne lepsi instalaci na novy server" | Open: a first-time install on a clean machine passes from one documented command, proven by a test. |
 | "dotahnout tu multiuserovost" | Open: M1 to M13 of part (c), each closed with tests. |
 | "zabezpecovaci vrstvu" | Open: S1 to S12 of part (d), slices with tests and one Codex review. |
@@ -29,45 +29,45 @@ Owner, 11 December 2026 20:45 UTC, #ovh-myclaude. His phrases with their checks;
 - `main` is production: no push or merge to `main` without his word for that one promotion. Never restart `deckterm.service`. Nothing on R9700 or the company server.
 - No Workflow tool. Agent subagents only, `model` ('opus' or 'haiku'; 'sonnet' is blocked until 14 Jan 2027) and `effort` on every call, each prompt ending "Do not call the advisor tool."
 - Phase 2 without asking: installation, multi-user, security. Branch flow `feature/*` to `dev`, validated on 4174, plan document and tests per larger slice. All else waits for his click.
-- Security code: one Codex review and one re-check per change, small changes in one review; `codex-budget status` first (11 Dec 22:16 UTC: 16 % of the week used).
-- Interface, logo and motion: pictures first (`owner-decisions note --image-file`), no paid image generation.
-- Slack question "Vyměnit klíč pro push notifikace?" is October bookkeeping (key rotated 23 Oct 2026), not an open decision.
-- While the weekly sweep's unit (`op-upkeep-upgrade-deckterm*`) runs (started 11 Dec 22:07 UTC, limit 3 h): no e2e suite, no restart of `deckterm-dev.service`. Do not repeat its items.
-- An approved proposal: `upkeep take` prints what he approved; do exactly that, then `done --say` and `announce`.
-- Shared host: nothing heavy beside my gate; tests against 4174 only.
-- Secrets never in a prompt, log or diff.
-- `.omo/` is untracked and not mine.
+- Security code: one Codex review and one re-check per change (the batch has had both); `codex-budget status` first (11 Dec 23:10 UTC: 21 % of the week). Give Codex the text and say "do not read the repository": the re-check read the tree and took 2 million tokens.
+- Interface, logo and motion: pictures first (`owner-decisions note --image-file`); Codex is named for design proposals (owner, 22:50 UTC), one brief per design question; no paid image generation.
+- The Slack question about the push key is October bookkeeping (rotated 23 Oct 2026), not an open decision.
+- While a weekly sweep unit (`op-upkeep-upgrade-deckterm*`) runs: no e2e suite, no restart of `deckterm-dev.service`. Tonight's ended; do not repeat its items.
+- An approved proposal: do exactly what `upkeep take` printed, then `done --say` and `announce`.
+- Shared host: nothing heavy beside my gate; tests against 4174 only. Secrets never in a prompt, log or diff.
+- `.omo/` is untracked and not mine. `web/preview/` is my untracked preview page (in `.git/info/exclude`): remove it once the look question is settled.
 
 **Host slots:** unit gate (3 min); a private instance on 4291-4299 when needed.
 
 ## Running jobs
 
+Audit folder (briefs, reports, Codex outputs, pictures): `~/.local/state/deckterm-operator/2026-12-11-audit/`.
+
 - Listener (background task): restart after every event with `listener.cmd`. It runs when `pgrep -f "^python3 /home/deploy/.claude/bin/operator-listen --session deckterm-operator "` prints a pid.
-- Security batch: `/home/deploy/deckterm_wt/sec-gaps`, branch `feature/security-small-gaps` at `a4490a3` (S1, S8, the guard, the review's fixes). Running since 11 Dec 23:05 UTC: the gate and the ONE Codex re-check (`codex-recheck-security-batch-1.txt` in the audit folder `~/.local/state/deckterm-operator/2026-12-11-audit/`; it also reviews the operator alert). Green and no open P1: merge into `dev`.
-- Operator alert: committed on `feature/operator-blocked-alert` (`09070b9`, worktree `/home/deploy/deckterm_wt/op-alert`); merge after the re-check.
-- First-run card: `/home/deploy/deckterm_wt/first-run` (`feature/first-run-card`), an Opus subagent in round 2, work uncommitted. Then: screenshots on a private instance, a picture to him, merge after his yes; then add to the status route whether setup is required.
-- Look and motion: one Codex design proposal asked for 22:54 UTC (`codex-look-proposal.txt` in the audit folder; his word of 22:50 UTC names Codex for design proposals). I render it, pick, and send pictures.
+- Security batch: `/home/deploy/deckterm_wt/sec-gaps`, `feature/security-small-gaps` at `a4490a3`, gate green. The re-check (`codex-recheck-security-batch-1.txt`) left three points: a symbolic link can redirect a task's worktree, a task spawn falls back to the home folder, the checks do not look again between commands. Subagent `a4706ab3ea60c6560` fixes them, uncommitted (`_brief-S-round4.md`).
+- Operator alert: `/home/deploy/deckterm_wt/op-alert`, `feature/operator-blocked-alert` at `09070b9`. Subagent `abe2dddb6f817413d` fixes the re-check's points (a person with an identity conflict still gets the alert; four robustness points), uncommitted (`_brief-operator-alert-round2.md`).
+- Then, for both: I read the diff and commit; NO further Codex round. Merge into `dev`, full gate, push, restart the development service, check on 4174, milestone, `upkeep done` for `operator-blocked-alert`, `upkeep announce`.
+- First-run card: committed, `5abd97e` on `feature/first-run-card` (`/home/deploy/deckterm_wt/first-run`), browser-checked. After the batch is on `dev`: rebase, add to the status route whether setup is required, gate, merge. He saw its picture (23:19 UTC).
+- Look and motion: the Codex proposal runs as a preview page on the development instance (`/preview/session-signals/`); pictures and the question went out 23:19 UTC.
 
 ## Open owner questions
 
-Open: the logo final set (`owner-decisions ask` 441c6879, sent with a picture 11 Dec 22:44 UTC): on yes, land the set on `dev`, then `ack`.
+1. Logo final set (`owner-decisions ask` 441c6879, 11 Dec 22:44 UTC): on yes, land the set on `dev`, then `ack`.
+2. Look direction (`ask` da6e9d30, 23:19 UTC): on yes, adopt in parts (colours and type, agent states, the needs-you card, motion), each part shown to him on the real app before it lands, then `ack`.
 
-All 15 proposals of the audit are approved (11 Dec) and taken by me. The exact wording he approved: `upkeep votes --scope project:deckterm --json`. Each ends with `upkeep done --say`, then `announce`. Done: `public-repo-emails`. Open: `company-sign-in` (Entra), `company-unix-accounts` (isolation), `admin-typing-policy` (see and end only), `logo-direction` (B), `own-look-direction` (pictures first), `deploy-secrets-lock` (he moves the keys), `needs-you-card` (picture first), `agent-reports-own-status`, `operator-blocked-alert`, `files-three-data-losses`, `tasks-what-next` (freeze), `licence-and-versions` (versions still open), `speed-polling`, `old-checkout-archive`. The weekly sweep's two proposals in this scope: carry out once he approves them.
+All 15 audit proposals are approved and taken by me; the list and their state are below the card. Exact wording: `upkeep votes --scope project:deckterm --json`.
 
 ## Queue
 
-1. Security batch (above), then S12. Merge into `dev`; restart the development service when no sweep runs; tell him.
+1. Land the batch and the alert (above), then S12.
 2. `deploy-secrets-lock`, `admin-typing-policy`: small security slices, one Codex review.
-3. Installation: `docs/plans/2026-12-12-first-run-and-installer*.md` (slices 3 and 4 in progress; S3 in slice 1, S9 in slice 5).
-4. Isolation: `docs/plans/2026-12-12-isolation-survives-restart*.md`, I2 to I13.
-5. Sign-in: `docs/plans/2026-12-12-company-sign-in-oidc*.md`, O1 to O8, four Codex reviews.
-6. Features: `files-three-data-losses` (read the weekly sweep's report first), `agent-reports-own-status`, `needs-you-card`, `speed-polling`, `tasks-what-next`; `old-checkout-archive`.
-7. Logo set on `dev` after his yes; the look in parts, as pictures.
-8. M4, M6 to M9, M11; S5, S6 for Cloudflare, S10, S11.
+3. Installation plan (`docs/plans/2026-12-12-first-run-and-installer*.md`), then isolation I2 to I13 (`…isolation-survives-restart*.md`), then sign-in O1 to O8 (`…company-sign-in-oidc*.md`).
+4. Features he approved, logo and look after his yes; the long list is below the card.
 
 ## While waiting
 
-- Read the weekly sweep's report when it lands (`~/myclaude/docs/*project-upgrade-deckterm*`; newest: 13 Nov).
+- Read the weekly sweep's report (`~/myclaude/docs/2026-12-11-project-upgrade-deckterm.md`) before `files-three-data-losses`.
+- S12: tests with crafted terminal output.
 
 ## Command recipes
 
@@ -90,13 +90,29 @@ bun x tsc --noEmit
 
 Private instance: memory note `private-instance-recipe`.
 
+<!-- recovery-card-end -->
+
 ## Relaunch command
 
 ```
 ~/.claude/bin/operator-tmux start deckterm-operator /home/deploy/deckterm_dev -- claude --dangerously-skip-permissions -n deckterm-operator --model fable --effort xhigh --autocompact 600000 "You are deckterm-operator, the long-term operator of DeckTerm on this server. This is a relaunch. Read docs/handoffs/2026-12-11-enterprise-upgrade-operator.md first. It is your state file with the mandate of the owner, the constraints, the queue and the command recipes. Run the first three recipes, then continue the queue."
 ```
 
-<!-- recovery-card-end -->
+## Approved proposals (all 15, 11 Dec 2026)
+
+All 15 proposals of the audit are approved (11 Dec) and taken by me. The exact wording he approved: `upkeep votes --scope project:deckterm --json`. Each ends with `upkeep done --say`, then `announce`. Done: `public-repo-emails`. Open: `company-sign-in` (Entra), `company-unix-accounts` (isolation), `admin-typing-policy` (see and end only), `logo-direction` (B), `own-look-direction` (pictures first), `deploy-secrets-lock` (he moves the keys), `needs-you-card` (picture first), `agent-reports-own-status`, `operator-blocked-alert`, `files-three-data-losses`, `tasks-what-next` (freeze), `licence-and-versions` (versions still open), `speed-polling`, `old-checkout-archive`. The weekly sweep's two proposals in this scope: carry out once he approves them.
+
+## Queue in full
+
+1. Security batch (above), then S12. Merge into `dev`; restart the development service when no sweep runs; tell him.
+2. `deploy-secrets-lock`, `admin-typing-policy`: small security slices, one Codex review.
+3. Installation: `docs/plans/2026-12-12-first-run-and-installer*.md` (slices 3 and 4 in progress; S3 in slice 1, S9 in slice 5).
+4. Isolation: `docs/plans/2026-12-12-isolation-survives-restart*.md`, I2 to I13.
+5. Sign-in: `docs/plans/2026-12-12-company-sign-in-oidc*.md`, O1 to O8, four Codex reviews.
+6. Features: `files-three-data-losses` (read the weekly sweep's report first), `agent-reports-own-status`, `needs-you-card`, `speed-polling`, `tasks-what-next`; `old-checkout-archive`.
+7. Logo set on `dev` after his yes; the look in parts, as pictures.
+8. M4, M6 to M9, M11; S5, S6 for Cloudflare, S10, S11.
+
 
 ## The owner's message in full
 
@@ -128,6 +144,8 @@ Private instance: memory note `private-instance-recipe`.
 - 2026-12-11 22:52 UTC: the Codex review of the batch: five P1, four P2 (`codex-review-security-batch-1.txt`). Seven fixed in round 3 (`a4490a3`), two answered with reasons in the commit message.
 - 2026-12-11 23:01 UTC: operator alert built by a subagent; I set its interval to 20 s for this shared host.
 - 2026-12-11 23:06 UTC: first-run card run in a real browser on a private instance: card, wrong token, right token, first terminal all work, no dialog. Round 2 asked for (toast noise, disabled look).
+- 2026-12-11 23:10 UTC: gate on `a4490a3`: tsc 0, unit 0 (33 lines, all 0 fail). The Codex re-check: batch points 1 and 5 closed, 4 closed by decision, 2 and 3 open plus one new (worktree redirection); operator alert: one P1 (identity conflict), four P2. Two fresh subagents fix them; no further Codex round.
+- 2026-12-11 23:19 UTC: first-run card rounds 2 and 3 checked in a browser and committed (`5abd97e`). Codex look proposal ("Session signals") cleaned (no network, file names out, phone overflow fixed), served from `web/preview/session-signals/` on the development instance, sent to him with two pictures and one question.
 
 ## Traps
 
@@ -143,3 +161,6 @@ Private instance: memory note `private-instance-recipe`.
 - Playwright dismisses a browser `alert()` unless the script listens for `dialog`: "nothing happened on screen" needs that listener before it is a finding.
 - `pgrep -f "operator-listen --session deckterm-operator"` without the anchor matches this session's own command line (the launch prompt names the listener): it reported a dead listener as running.
 - A shell chain that pipes a test or `tsc` through `tail` loses its exit code: I committed with a red type check and once with a failing test that way. Write the output to a file, read `$?` on the next command, and commit only on 0.
+- `pgrep -f <path>` inside a shell command matches that shell too: I killed my own cleanup script with it. Find a private instance's processes by name: `pgrep -a tmux | grep -F <state dir>`, and the server by its port (`ss -ltnp`).
+- The development server's own content policy blocks inline scripts: a preview page needs its script in a separate file under `web/`.
+- A Codex call that can read the repository costs about fifty times a call on a text: state "do not read the repository" in the prompt.
