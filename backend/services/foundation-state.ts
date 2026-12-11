@@ -1005,6 +1005,14 @@ export function upsertPushSubscription(
   return { ok: true, id };
 }
 
+/** Every user that has at least one push subscription (any device). */
+export function listPushSubscriptionUserIds(db: Database): string[] {
+  const rows = db
+    .query("SELECT DISTINCT user_id FROM push_subscriptions ORDER BY user_id")
+    .all() as Array<{ user_id: string }>;
+  return rows.map((row) => row.user_id);
+}
+
 export function listPushSubscriptionsForUser(
   db: Database,
   userId: string,
@@ -2552,6 +2560,53 @@ export function resolveUserForActor(
   }
 
   return null;
+}
+
+/**
+ * Whether the identities recorded for this user id resolve to exactly this
+ * user, read from the database alone, for a decision made without a request
+ * (an operator alert). False, failing closed, when:
+ * - there is no such user row;
+ * - one of its sign-in keys (provider, subject), under any issuer, is also
+ *   held by another user: resolveUserForActor refuses the exact-triple /
+ *   grandfathered pair with IdentityConflictError, and any other sharing is
+ *   at best ambiguous;
+ * - another user's identity has this user's id as its subject: a sign-in
+ *   whose actor id is this user id resolves to that other user, never here
+ *   (the users.id fallback applies only when no identity row exists);
+ * - the database cannot be read.
+ * The remaining IdentityConflictError cases are races between two writers,
+ * not a stored state.
+ */
+export function userIdentitiesResolveToUser(
+  db: Database,
+  userId: string,
+): boolean {
+  try {
+    if (!db.query("SELECT 1 FROM users WHERE id = ?").get(userId)) return false;
+    const shared = db
+      .query(
+        `SELECT 1 FROM auth_identities mine
+         JOIN auth_identities other
+           ON other.provider = mine.provider
+          AND other.provider_subject = mine.provider_subject
+          AND other.user_id != mine.user_id
+         WHERE mine.user_id = ?
+         LIMIT 1`,
+      )
+      .get(userId);
+    if (shared) return false;
+    const shadowed = db
+      .query(
+        `SELECT 1 FROM auth_identities
+         WHERE provider_subject = ? AND user_id != ?
+         LIMIT 1`,
+      )
+      .get(userId, userId);
+    return !shadowed;
+  } catch {
+    return false;
+  }
 }
 
 export async function bootstrapFirstAdmin({

@@ -5,11 +5,13 @@ import { tmpdir } from "node:os";
 import {
   deletePushSubscriptionForUser,
   initializeFoundationState,
+  listPushSubscriptionUserIds,
   listPushSubscriptionsForUser,
   upsertPushSubscription,
 } from "./services/foundation-state";
 import {
   dispatchCompletionPush,
+  dispatchOperatorBlockedPush,
   resolveWebPushConfig,
   validatePushSubscriptionInput,
   type WebPushConfig,
@@ -288,5 +290,51 @@ describe("push validation and delivery", () => {
     }
     // The topic header the push service can read stays a hash.
     for (const topic of topics) expect(topic).not.toContain(terminalId);
+  });
+});
+
+describe("operator blocked push", () => {
+  test("goes to each device of that user only, names the operator, topic stays a hash", async () => {
+    const state = await createState();
+    for (const [userId, device] of [
+      ["user-a", "phone"],
+      ["user-a", "laptop"],
+      ["user-b", "phone-b"],
+    ] as const) {
+      const subscription = validSubscription(`https://push.example.test/${device}`);
+      upsertPushSubscription(state.db, {
+        userId,
+        endpoint: subscription.endpoint,
+        p256dh: subscription.keys.p256dh,
+        auth: subscription.keys.auth,
+      });
+    }
+    expect(listPushSubscriptionUserIds(state.db)).toEqual(["user-a", "user-b"]);
+    const sent: Array<{ endpoint: string; payload: string; topic: string }> = [];
+    const result = await dispatchOperatorBlockedPush({
+      db: state.db,
+      config: validConfig(),
+      userId: "user-a",
+      operatorName: "myclaude-operator",
+      url: "/",
+      send: (async (subscription, payload, options) => {
+        sent.push({
+          endpoint: subscription.endpoint,
+          payload: String(payload),
+          topic: String(options?.topic),
+        });
+        return { statusCode: 201, headers: {}, body: "" };
+      }) as typeof import("web-push").sendNotification,
+    });
+    expect(result.delivered).toBe(2);
+    expect(sent.map((s) => s.endpoint).sort()).toEqual([
+      "https://push.example.test/laptop",
+      "https://push.example.test/phone",
+    ]);
+    const payload = JSON.parse(sent[0]!.payload);
+    expect(payload.body).toBe("Operator myclaude-operator needs your input");
+    expect(payload.data).toEqual({ url: "/" });
+    expect(sent[0]!.topic).toMatch(/^[A-Za-z0-9_-]{24}$/);
+    expect(sent[0]!.topic).not.toContain("myclaude");
   });
 });
