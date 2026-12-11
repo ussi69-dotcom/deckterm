@@ -221,6 +221,24 @@ test("renderWorkspaceLauncher shows a quiet Good to know row with the tips", () 
   expect(paletteKeys).toEqual(["Ctrl", "Shift", "P"]);
 });
 
+test("renderWorkspaceLauncher: the normal launcher opens with the one-colour brand lockup", () => {
+  const doc = fakeDoc();
+  const root = doc.createElement("div");
+  renderWorkspaceLauncher(root, doc, { sessions: [], directories: [] });
+  const card = root.children[0];
+  const brand = card.children[0];
+  expect(brand.className).toBe("launcher-brand");
+  const mark = brand.children.find((n) => n.className === "launcher-brand-mark");
+  expect(mark.attrs["aria-hidden"]).toBe("true");
+  expect(mark.innerHTML).toContain('fill="currentColor"');
+  expect(mark.innerHTML).toContain('width="28"');
+  expect(mark.innerHTML).not.toMatch(/#f5a524|#d98a00/i);
+  const word = brand.children.find((n) => n.className === "launcher-brand-word");
+  expect(word.textContent).toBe("deckterm");
+  // The heading still follows the lockup.
+  expect(card.children[1].className).toBe("launcher-header");
+});
+
 test("renderWorkspaceLauncher omits the tips row when there are none", () => {
   const doc = fakeDoc();
   const root = doc.createElement("div");
@@ -408,6 +426,23 @@ test("renderWorkspaceLauncher: the setup card replaces New terminal and its list
   const open = found.find((n) => n.id === "launcher-open-first-terminal");
   expect(open.disabled).toBe(true);
   expect(found.some((n) => n.id === "launcher-finish-setup")).toBe(true);
+});
+
+test("renderWorkspaceLauncher: the setup card opens with the same brand lockup", () => {
+  const doc = fakeDoc();
+  const root = doc.createElement("div");
+  const setup = planLauncherSetup(
+    pendingStatus({ mode: "token", tokenPath: "/srv/dt/state/bootstrap-token" }),
+  );
+  renderWorkspaceLauncher(root, doc, { setup });
+  const card = root.children[0];
+  expect(card.className).toBe("launcher-card launcher-setup");
+  const brand = card.children[0];
+  expect(brand.className).toBe("launcher-brand");
+  const mark = brand.children.find((n) => n.className === "launcher-brand-mark");
+  expect(mark.innerHTML).toContain('fill="currentColor"');
+  expect(brand.children.at(-1).textContent).toBe("deckterm");
+  expect(card.children[1].className).toBe("launcher-header");
 });
 
 test("renderWorkspaceLauncher: the signed-out card offers no terminal button", () => {

@@ -8,7 +8,7 @@ next: land logo B on dev and show it; plan and build the approved look in parts;
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (11 Dec 2026, 23:35 UTC):** Phase 1 is closed (report `docs/audits/2026-12-11-project-upgrade.md`; the S, M and R numbers are its items). `origin/main` = `b834134` (production, untouched). Phase 2: `dev` = `23c2024` holds the three plans, the security batch, the operator alert and the first-run card, gated and running on 4174. He approved logo B and the look direction; both are being built.
+**Status (11 Dec 2026, 23:46 UTC):** Phase 1 is closed (report `docs/audits/2026-12-11-project-upgrade.md`; the S, M and R numbers are its items). `origin/main` = `b834134` (production, untouched). Phase 2: `dev` = `5f80efe` holds the three plans, the security batch, the operator alert, the first-run card and logo B, gated and served on 4174. He approved the look direction; its plan is being written.
 
 ## Goal in the owner's words (each with its check)
 
@@ -44,19 +44,19 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 Audit folder (briefs, reports, Codex outputs, pictures): `~/.local/state/deckterm-operator/2026-12-11-audit/`.
 
 - Listener (background task): restart after every event with `listener.cmd`. It runs when `pgrep -f "^python3 /home/deploy/.claude/bin/operator-listen --session deckterm-operator "` prints a pid.
-- Logo set: subagent `ab4bce9b2058bd38f` in `/home/deploy/deckterm_wt/logo` (`feature/logo-b`, brief `_brief-logo-landing.md`), uncommitted. Then: I look at its screenshots (`shots/k0*.png`), commit, gate, merge into `dev`, send him a picture, `ack` 441c6879, `upkeep done` for `logo-direction`.
+- Escaping fix (the sweep's O2, first part of S12): `/home/deploy/deckterm_wt/escape` (`feature/escape-session-names`, from dev `22b5d56`), uncommitted, read by me. Its one Codex review runs on the diff text (`codex-review-escape.txt`). Then: fix P1s, commit, merge `dev` into the branch (expect conflicts in `package.json` and `web/index.html`), gate, merge into `dev`.
 - Look plan: subagent `a4b1a6df7007e7ab0` in `/home/deploy/deckterm_wt/look-plan` (`feature/look-plan`, brief `_brief-look-plan.md`) writes `docs/plans/2026-12-12-session-signals-look*.md`. Then: I read it, commit to `dev`, build slice 1 (tokens, no visible change), show him slice 2 on the real app, then `ack` da6e9d30.
-- Merged worktrees to remove once nothing needs them: `sec-gaps`, `team-guard`, `op-alert`, `first-run`, `integ` under `/home/deploy/deckterm_wt/`.
+- Worktree `/home/deploy/deckterm_wt/logo` is merged; remove it.
 
 ## Open owner questions
 
-None open. Two answers to carry out: logo final set (441c6879: yes, 23:24 UTC) and look direction (da6e9d30: yes, 23:25 UTC, in parts, each shown on the real app before it lands). `ack` each when its work is shown.
+None open. One answer to carry out: look direction (da6e9d30: yes, 23:25 UTC, in parts, each shown on the real app before it lands); `ack` when the first part is shown. The logo answer is carried out and acknowledged.
 
 All 15 audit proposals are approved and taken by me; the list and their state are below the card. Exact wording: `upkeep votes --scope project:deckterm --json`.
 
 ## Queue
 
-1. Logo, then the look in parts (above).
+1. The escaping fix, then the look in parts (above).
 2. The weekly sweep's list for me (18 items, below the card): O2 with S12 next, O1 before any isolation slice.
 3. `deploy-secrets-lock`, `admin-typing-policy`: small security slices, one Codex review (text only).
 4. Installation plan (`docs/plans/2026-12-12-first-run-and-installer*.md`), then isolation I2 to I13, then sign-in O1 to O8.
@@ -171,6 +171,7 @@ All 15 proposals of the audit are approved (11 Dec) and taken by me. The exact w
 - 2026-12-11 23:23 UTC: round 4 of the batch (`150497d`) and round 2 of the alert (`6043433`) read by me and committed; merged with the first-run card in an integration worktree (`23c2024`); gate: tsc 0, unit 0 (33 lines, 0 fail), `test:push` 0; smoke under the development bypass on a private instance: two checks ran `[0, 0]`, a worktree task started and deleted cleanly.
 - 2026-12-11 23:28 UTC: `dev` fast-forwarded to `23c2024`, pushed, development service restarted (no sweep, 0 terminals, 0 push subscriptions); 6 operators listed, journal clean, page loads with no dialog. Milestone sent; `upkeep done` and `announce` for `operator-blocked-alert`.
 - 2026-12-11 23:24 and 23:25 UTC: he answered yes to the logo set and to the look direction. Logo and look-plan subagents started 23:32 UTC.
+- 2026-12-11 23:44 UTC: logo B landed on `dev` (`f7b267d`, merge `5f80efe`; gate: tsc 0, unit 0, 33 lines 0 fail), picture sent, question 441c6879 acknowledged, `upkeep done` and `announce` for `logo-direction`. Done proposals so far: `public-repo-emails`, `operator-blocked-alert`, `logo-direction`.
 
 ## Traps
 

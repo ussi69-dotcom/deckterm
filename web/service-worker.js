@@ -86,7 +86,8 @@ self.addEventListener("push", (event) => {
     data: {
       url: sameOriginUrl(payload.data?.url),
     },
-    icon: "/app-icon.svg",
+    // A PNG: Android shows PNG notification icons reliably, SVG not always.
+    icon: "/icon-192.png",
     badge: "/app-icon.svg",
     silent: payload.silent === true,
   };
