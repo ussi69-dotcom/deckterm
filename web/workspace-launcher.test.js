@@ -559,16 +559,25 @@ const HOSTILE = [
   "</span><script>1</script>",
 ];
 
-// A document stub that refuses markup: setting innerHTML fails the test.
-function strictDoc() {
+// A document stub that refuses markup built from values: setting innerHTML
+// fails the test. The one exception is the brand mark, whose markup is a
+// constant (brand-mark.js) and must not contain any of the forbidden values.
+function strictDoc(forbidden = []) {
   const doc = fakeDoc();
   const make = doc.createElement;
   return {
     createElement(tag) {
       const node = make(tag);
       Object.defineProperty(node, "innerHTML", {
-        set() {
-          throw new Error("innerHTML used for a name or a folder");
+        set(value) {
+          const markup = String(value).trim();
+          const constantMark =
+            node.className === "launcher-brand-mark" &&
+            /^<svg[\s\S]*<\/svg>$/.test(markup) &&
+            !forbidden.some((v) => markup.includes(v));
+          if (!constantMark) {
+            throw new Error("innerHTML used for a name or a folder");
+          }
         },
       });
       return node;
@@ -601,7 +610,7 @@ for (const hostile of HOSTILE) {
   test(`renderWorkspaceLauncher keeps ${JSON.stringify(hostile)} as text in every field`, () => {
     const plainRoot = strictDoc().createElement("div");
     renderWorkspaceLauncher(plainRoot, strictDoc(), launcherModel("plain"));
-    const doc = strictDoc();
+    const doc = strictDoc([hostile]);
     const root = doc.createElement("div");
     renderWorkspaceLauncher(root, doc, launcherModel(hostile));
 
