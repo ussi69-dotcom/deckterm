@@ -6679,6 +6679,9 @@ async function createManagedTerminal({
   return managedTerminal;
 }
 
+// Thrown by createOwnedTerminal under requireCwd: the folder is not there.
+class SpawnFolderUnavailableError extends Error {}
+
 async function createOwnedTerminal({
   cwd,
   cols = 120,
@@ -6687,6 +6690,7 @@ async function createOwnedTerminal({
   ownerEmail,
   exec,
   paneOptions,
+  requireCwd = false,
 }: {
   cwd: string;
   cols?: number;
@@ -6696,8 +6700,23 @@ async function createOwnedTerminal({
   /** B2: brokered execution context (mapped uid) when isolation is active. */
   exec?: BrokeredExecContext;
   paneOptions?: TerminalCreateSessionOptions;
+  /**
+   * The task spawn path only: cwd is a verified real folder, and when it is
+   * not that directory any more the spawn throws SpawnFolderUnavailableError
+   * instead of falling back to $HOME.
+   */
+  requireCwd?: boolean;
 }): Promise<Terminal> {
   const fs = await import("fs/promises");
+  if (requireCwd) {
+    const real = await fs.realpath(cwd).catch(() => null);
+    const isDir = real
+      ? await fs.stat(real).then((s) => s.isDirectory(), () => false)
+      : false;
+    if (!cwd || real !== cwd || !isDir) {
+      throw new SpawnFolderUnavailableError(cwd);
+    }
+  }
   let resolvedCwd = cwd || process.env.HOME || "/";
   try {
     const pathStat = await fs.stat(resolvedCwd);
@@ -8719,8 +8738,8 @@ export function createWebApp() {
   // The server's own worktree of this task: its real path, when the record
   // says the task uses a worktree and its working directory is exactly the
   // folder the task runner assigned to this task and owner (real paths
-  // compared). Any other folder, including another task's or another
-  // owner's worktree, is null.
+  // compared, and no segment of the assigned folder a link). Any other
+  // folder, including another task's or another owner's worktree, is null.
   async function ownTaskWorktree(
     task: {
       id: string;
@@ -8731,17 +8750,7 @@ export function createWebApp() {
     ownerId: string,
   ): Promise<string | null> {
     if (!task.useWorktree) return null;
-    const assigned = taskRunner.assignedWorktreeDir(task, ownerId);
-    if (!assigned) return null;
-    try {
-      const [real, expected] = await Promise.all([
-        realpath(task.workingDirectory),
-        realpath(assigned),
-      ]);
-      return real === expected ? real : null;
-    } catch {
-      return null;
-    }
+    return taskRunner.verifiedWorktreeDir(task, ownerId);
   }
 
   // Gate for start, judge and run-checks: authorize exactly on the folder the
@@ -8803,6 +8812,42 @@ export function createWebApp() {
     return { ok: true, authorized, spawnIn: worktree, runIn: worktree };
   }
 
+  // The run-checks gate repeated before each check command, decided without
+  // audit rows: the same person still passes the preflight, terminal.create
+  // and root.use on the root of exactly this folder, as the task's owner.
+  // Tasks are refused under OS isolation, so the legacy resolver applies.
+  async function taskChecksStillAllowed(
+    c: any,
+    folder: string,
+    ownerId: string,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const actor = getCurrentActor(c);
+    const state = await getFoundationState();
+    const pre = preflightTerminalActor(state, actor);
+    if (!pre.ok) return { ok: false, reason: pre.reason };
+    const resolvedCwd = await resolveTerminalStartDir(folder);
+    const real = await realpath(folder).catch(() => null);
+    if (!resolvedCwd || resolvedCwd !== real) {
+      return { ok: false, reason: "task_folder_unavailable" };
+    }
+    const rootId = resolveFoundationRootIdForPath(state, resolvedCwd);
+    if (!rootId) return { ok: false, reason: "no_matching_root" };
+    for (const capability of ["terminal.create", "root.use"] as const) {
+      const decision = await requireFoundationCapability({
+        actor,
+        capability,
+        resourceType: "root",
+        resourceId: rootId,
+        audit: false,
+      });
+      if (!decision.ok) return { ok: false, reason: decision.reason };
+      if (decision.ownerId !== ownerId) {
+        return { ok: false, reason: "tasks_identity_mismatch" };
+      }
+    }
+    return { ok: true };
+  }
+
   // Carries the create path's own denial out of a task launch callback: the
   // throw makes launchPhase record no start (the status stays as it was), and
   // the route answers exactly as POST /api/terminals would have.
@@ -8852,6 +8897,7 @@ export function createWebApp() {
             { cols: 120, rows: 30 },
             undefined,
             fresh.spawnIn,
+            { taskId: current.id, action: "task.start" },
           );
           if (!created.ok) throw new TerminalCreateDenied(created.response);
           const terminal = created.terminal;
@@ -8891,10 +8937,34 @@ export function createWebApp() {
         decision: "allow",
         data: { cwd: run.runIn },
       });
-      // The runner refuses if the record no longer points at this folder.
-      return c.json(
-        await taskRunner.runChecks(task.id, { ownerId }, run.runIn),
+      // The runner refuses if the record no longer points at this folder,
+      // and before each command asks again, quietly, whether this person
+      // still may run commands there. The first refusal ends the run and
+      // writes the one deny row below.
+      const requested = task.useWorktree ? task.projectRoot : task.workingDirectory;
+      const withdrawn: { reason?: string } = {};
+      const checked = await taskRunner.runChecks(
+        task.id,
+        { ownerId },
+        run.runIn,
+        async () => {
+          const decision = await taskChecksStillAllowed(c, requested, ownerId);
+          if (!decision.ok) withdrawn.reason = decision.reason;
+          return decision.ok;
+        },
       );
+      if (withdrawn.reason) {
+        writeAuditEvent(run.authorized.state.db, {
+          actorUserId: run.authorized.ownerId,
+          action: "task.run-checks",
+          resourceType: "task",
+          resourceId: task.id,
+          decision: "deny",
+          reason: withdrawn.reason,
+          data: { cwd: run.runIn, during: "checks" },
+        });
+      }
+      return c.json(checked);
     } catch (err) {
       return taskErrorResponse(c, err);
     }
@@ -8942,6 +9012,7 @@ export function createWebApp() {
             { cols: 120, rows: 30 },
             undefined,
             fresh.spawnIn,
+            { taskId: current.id, action: "task.judge" },
           );
           if (!created.ok) throw new TerminalCreateDenied(created.response);
           const terminal = created.terminal;
@@ -9263,6 +9334,9 @@ export function createWebApp() {
     // own worktree under the state folder, which lies outside the authorized
     // root. The session is recorded with this folder.
     spawnIn?: string,
+    // The task routes only: the folder must still be there at spawn time;
+    // if it is not, an audited 409 and no terminal (never a $HOME fallback).
+    requireCwd?: { taskId: string; action: string },
   ): Promise<TerminalCreateOutcome> {
     const fail = (response: Response): TerminalCreateOutcome => ({
       ok: false,
@@ -9294,14 +9368,26 @@ export function createWebApp() {
         403,
       ));
     }
-    const terminal = await createOwnedTerminal({
-      cwd: resolvedCwd,
-      ...resolveTerminalSize(body.cols, body.rows),
-      ownerId,
-      ownerEmail,
-      exec,
-      paneOptions,
-    });
+    let terminal: Terminal;
+    try {
+      terminal = await createOwnedTerminal({
+        cwd: resolvedCwd,
+        ...resolveTerminalSize(body.cols, body.rows),
+        ownerId,
+        ownerEmail,
+        exec,
+        paneOptions,
+        requireCwd: Boolean(requireCwd),
+      });
+    } catch (err) {
+      if (requireCwd && err instanceof SpawnFolderUnavailableError) {
+        return fail(refuseTaskFolder(c, authorized, {
+          ...requireCwd,
+          data: { cwd: resolvedCwd, atSpawn: true },
+        }));
+      }
+      throw err;
+    }
 
     recordTerminalSession(state.db, {
       id: terminal.id,

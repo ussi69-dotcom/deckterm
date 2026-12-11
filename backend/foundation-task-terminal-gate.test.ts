@@ -8,7 +8,9 @@ import {
   readFile,
   readdir,
   realpath,
+  rename,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -924,4 +926,311 @@ db.close();
     await killAllTerminals();
   }
   expect(await taskStatus(task.id)).toBe("needs-judge");
+});
+
+// ---------------------------------------------------------------------------
+// Links in the worktree path, a folder gone at spawn time, and checks that
+// re-verify before each command.
+// ---------------------------------------------------------------------------
+
+// Two worktree tasks of one repo; the second one's assigned folder is then
+// tampered with by `tamper` and restored by `restore`.
+async function expectLinkedWorktreeRefused(
+  name: string,
+  tamper: (paths: { first: string; second: string; ownerDir: string; outside: string }) => Promise<void>,
+  restore: (paths: { first: string; second: string; ownerDir: string; outside: string }) => Promise<void>,
+) {
+  const repo = await createRepo(name);
+  setRole("owner");
+  const first = await createTaskWith({ projectRoot: repo, useWorktree: true });
+  const second = await createTaskWith({
+    projectRoot: repo,
+    useWorktree: true,
+    checks: [{ label: "marker", command: "touch r4-link.marker" }],
+  });
+  if (!first.task || !second.task) throw new Error("no task");
+  const paths = {
+    first: first.task.workingDirectory,
+    second: second.task.workingDirectory,
+    ownerDir: join(stateDir, "worktrees", "anonymous"),
+    outside: join(workDir, `outside-${name}`),
+  };
+  await mkdir(paths.outside);
+  const sessionsBefore = sessionCount();
+  await tamper(paths);
+  try {
+    const mark = auditMark();
+    const res = await post(`/api/tasks/${second.task.id}/start`);
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { reason: string }).reason).toBe(
+      "task_folder_unavailable",
+    );
+    expect(sessionCount()).toBe(sessionsBefore);
+    expect(
+      auditSince(mark).some(
+        (row) =>
+          row.decision === "deny" && row.reason === "task_folder_unavailable",
+      ),
+    ).toBe(true);
+    const checks = await post(`/api/tasks/${second.task.id}/run-checks`);
+    expect(checks.status).toBe(409);
+    expect(existsSync(join(paths.first, "r4-link.marker"))).toBe(false);
+    expect(existsSync(join(paths.outside, "r4-link.marker"))).toBe(false);
+  } finally {
+    await restore(paths);
+    await killAllTerminals();
+  }
+  expect(await taskStatus(second.task.id)).toBe("ready");
+}
+
+test("R4-1a: a task's worktree replaced by a link to another task's worktree is refused", async () => {
+  await expectLinkedWorktreeRefused(
+    "repo-r4-1a",
+    async ({ first, second }) => {
+      await rename(second, `${second}.moved`);
+      await symlink(first, second);
+    },
+    async ({ second }) => {
+      await rm(second, { force: true });
+      await rename(`${second}.moved`, second);
+    },
+  );
+});
+
+test("R4-1b: a task's worktree replaced by a link to a folder outside the worktrees folder is refused", async () => {
+  await expectLinkedWorktreeRefused(
+    "repo-r4-1b",
+    async ({ second, outside }) => {
+      await rename(second, `${second}.moved`);
+      await symlink(outside, second);
+    },
+    async ({ second }) => {
+      await rm(second, { force: true });
+      await rename(`${second}.moved`, second);
+    },
+  );
+});
+
+test("R4-1c: an owner folder that is a link is refused", async () => {
+  const ownerMoved = join(workDir, "owner-r4-1c");
+  await expectLinkedWorktreeRefused(
+    "repo-r4-1c",
+    async ({ ownerDir }) => {
+      await rename(ownerDir, ownerMoved);
+      await symlink(ownerMoved, ownerDir);
+    },
+    async ({ ownerDir }) => {
+      await rm(ownerDir, { force: true });
+      await rename(ownerMoved, ownerDir);
+    },
+  );
+});
+
+test("R4-1d: an untouched worktree still starts", async () => {
+  const repo = await createRepo("repo-r4-1d");
+  setRole("owner");
+  const { task } = await createTaskWith({ projectRoot: repo, useWorktree: true });
+  if (!task) throw new Error("no task");
+  try {
+    const res = await post(`/api/tasks/${task.id}/start`);
+    expect(res.status).toBe(200);
+    expect(
+      ((await res.json()) as { terminal: { cwd: string } }).terminal.cwd,
+    ).toBe(await realpath(task.workingDirectory));
+  } finally {
+    await killAllTerminals();
+  }
+});
+
+test("R4-2: a task folder removed after the gate and before the spawn opens no terminal (never the home folder)", async () => {
+  const repo = await createRepo("repo-r4-2");
+  setRole("owner");
+  // The judge writes its prompt file after the last authorization and right
+  // before the spawn. The prompt file is replaced by a named pipe and the
+  // prompt is larger than a pipe's buffer, so the server's write waits on
+  // the reader below, which removes the task's folder before it reads.
+  const { task } = await createTaskWith({
+    projectRoot: repo,
+    useWorktree: false,
+    description: `Remove the folder mid-launch. ${"x".repeat(512 * 1024)}`,
+  });
+  if (!task) throw new Error("no task");
+  const checks = await post(`/api/tasks/${task.id}/run-checks`);
+  expect(checks.status).toBe(200);
+  const recorded = JSON.parse(
+    await readFile(join(task.taskDir, "task.json"), "utf8"),
+  ) as { controlFiles: { judgePromptFile: string } };
+  const promptFile = recorded.controlFiles.judgePromptFile;
+  await rm(promptFile, { force: true });
+  const fifo = Bun.spawnSync(["mkfifo", promptFile]);
+  expect(fifo.exitCode).toBe(0);
+  const reader = Bun.spawn(
+    [
+      "sh",
+      "-c",
+      'exec 3<"$2"; rm -rf "$1"; cat <&3 >/dev/null',
+      "sh",
+      repo,
+      promptFile,
+    ],
+    { stdout: "ignore", stderr: "ignore" },
+  );
+  const liveTerminals = async () => {
+    const list = await app.fetch(new Request("http://deckterm.test/api/terminals"));
+    const items = (await list.json()) as
+      | Array<{ id: string }>
+      | { terminals?: Array<{ id: string }> };
+    return (Array.isArray(items) ? items : items.terminals || []).length;
+  };
+  const terminalsBefore = await liveTerminals();
+  const sessionsBefore = sessionCount();
+  const mark = auditMark();
+  try {
+    const res = await post(`/api/tasks/${task.id}/judge`);
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { reason: string }).reason).toBe(
+      "task_folder_unavailable",
+    );
+    expect(sessionCount()).toBe(sessionsBefore);
+    const denies = auditSince(mark).filter((row) => row.decision === "deny");
+    expect(denies).toEqual([
+      {
+        action: "task.judge",
+        resource_type: "task",
+        resource_id: task.id,
+        decision: "deny",
+        reason: "task_folder_unavailable",
+      },
+    ]);
+    expect(await liveTerminals()).toBe(terminalsBefore);
+  } finally {
+    reader.kill();
+    await reader.exited;
+    await rm(promptFile, { force: true });
+    await killAllTerminals();
+  }
+  expect(existsSync(repo)).toBe(false);
+  expect(await taskStatus(task.id)).toBe("needs-judge");
+});
+
+test("R4-3: checks stop when the folder is swapped between two commands", async () => {
+  const repo = await createRepo("repo-r4-3");
+  const elsewhere = join(workDir, "elsewhere-r4-3");
+  await mkdir(elsewhere);
+  setRole("owner");
+  const { task } = await createTaskWith({
+    projectRoot: repo,
+    useWorktree: false,
+    checks: [
+      {
+        label: "swap",
+        command: `mv ${JSON.stringify(repo)} ${JSON.stringify(`${repo}.moved`)} && ln -s ${JSON.stringify(elsewhere)} ${JSON.stringify(repo)}`,
+      },
+      { label: "marker", command: "touch r4-swap.marker" },
+    ],
+  });
+  if (!task) throw new Error("no task");
+  try {
+    const res = await post(`/api/tasks/${task.id}/run-checks`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      status: string;
+      lastCheckRun: { success: boolean; results: Array<{ exitCode: number; stderr: string }> };
+    };
+    expect(body.status).toBe("needs-user");
+    expect(body.lastCheckRun.success).toBe(false);
+    expect(body.lastCheckRun.results.map((r) => r.exitCode)).toEqual([0, 126]);
+    expect(body.lastCheckRun.results[1]?.stderr).toBe(
+      "Not run: the task's folder changed while the checks were running",
+    );
+    expect(existsSync(join(elsewhere, "r4-swap.marker"))).toBe(false);
+    expect(existsSync(join(`${repo}.moved`, "r4-swap.marker"))).toBe(false);
+  } finally {
+    await rm(repo, { force: true });
+    await rename(`${repo}.moved`, repo).catch(() => {});
+  }
+});
+
+test("R4-4: checks stop when access is withdrawn between two commands, with one deny row", async () => {
+  const repo = await createRepo("repo-r4-4");
+  const revoke = join(workDir, "revoke-r4.ts");
+  await writeFile(
+    revoke,
+    `import { Database } from "bun:sqlite";
+const db = new Database(${JSON.stringify(join(stateDir, "deckterm.db"))});
+db.query("DELETE FROM scoped_grants WHERE user_id = 'anonymous' AND capability = 'terminal.create'").run();
+db.close();
+`,
+  );
+  setRole("owner");
+  const { task } = await createTaskWith({
+    projectRoot: repo,
+    useWorktree: false,
+    checks: [
+      { label: "revoke", command: `${process.execPath} ${revoke}` },
+      { label: "marker", command: "touch r4-withdrawn.marker" },
+    ],
+  });
+  if (!task) throw new Error("no task");
+  setRole("member");
+  ungrantAll();
+  grant("terminal.create");
+  grant("root.use");
+  const mark = auditMark();
+  try {
+    const res = await post(`/api/tasks/${task.id}/run-checks`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      status: string;
+      lastCheckRun: { success: boolean; results: Array<{ exitCode: number; stderr: string }> };
+    };
+    expect(body.status).toBe("needs-user");
+    expect(body.lastCheckRun.results.map((r) => r.exitCode)).toEqual([0, 126]);
+    expect(body.lastCheckRun.results[1]?.stderr).toBe(
+      "Not run: access to this folder was withdrawn while the checks were running",
+    );
+    expect(existsSync(join(repo, "r4-withdrawn.marker"))).toBe(false);
+    const denies = auditSince(mark).filter((row) => row.decision === "deny");
+    expect(denies).toEqual([
+      {
+        action: "task.run-checks",
+        resource_type: "task",
+        resource_id: task.id,
+        decision: "deny",
+        reason: "missing_capability",
+      },
+    ]);
+  } finally {
+    ungrantAll();
+  }
+});
+
+test("R4-5: deleting a task whose record names another task's worktree leaves that worktree alone", async () => {
+  const repo = await createRepo("repo-r4-5");
+  setRole("owner");
+  const first = await createTaskWith({ projectRoot: repo, useWorktree: true });
+  const second = await createTaskWith({ projectRoot: repo, useWorktree: true });
+  if (!first.task || !second.task) throw new Error("no task");
+  const recordPath = join(second.task.taskDir, "task.json");
+  const record = JSON.parse(await readFile(recordPath, "utf8"));
+  record.workingDirectory = first.task.workingDirectory;
+  await writeFile(recordPath, JSON.stringify(record, null, 2));
+  try {
+    const del = await app.fetch(
+      new Request(`http://deckterm.test/api/tasks/${second.task.id}`, {
+        method: "DELETE",
+      }),
+    );
+    expect(del.status).toBe(200);
+    expect(existsSync(first.task.workingDirectory)).toBe(true);
+    expect(existsSync(second.task.workingDirectory)).toBe(true);
+    expect(existsSync(second.task.taskDir)).toBe(false);
+    const gone = await app.fetch(
+      new Request(`http://deckterm.test/api/tasks/${second.task.id}`),
+    );
+    expect(gone.status).toBe(404);
+    expect(await taskStatus(first.task.id)).toBe("ready");
+  } finally {
+    await killAllTerminals();
+  }
 });
