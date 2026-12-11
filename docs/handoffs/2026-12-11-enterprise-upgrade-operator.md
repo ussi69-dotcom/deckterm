@@ -12,9 +12,7 @@ State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 
 
 ## Goal in the owner's words (each with its check)
 
-Owner, 11 December 2026 20:45 UTC, #ovh-myclaude, verbatim:
-
-> pojdme bomby kazdy projekt at operator udela audit a da navrhy na opravy, refaktory, zrychleni, optimalizace, zlepseni ux a nove funkce. kazdemu to rozdej podle naseho upgrade skillu, zacni deckterm, Komentoval jsem nejake youtube video, kde jsem o svem deckterm mluvil a rekli mi, ze jsem si  vpodstate napsal herdr, at se zameri i na to, co bychom si z nej mohli osvojit, nebo jeste T3 code. Urcite potrebuju minimalne lepsi instalaci na novy sercer, dotahnoput tu multiuserovost a zabezpecovaci vrstvu, nebot ho budu chtit ve firme na novem AI serveru. At je maturitni a hodny enterprisu. At mu da i nejaky polish, vic moderni iface, lepsi ux, logo, nejaky motions prvky, At na tom maka pak longterm session co to vypiluje na neco, co byste chteli  i vy na serveru :slightly_smiling_face:
+Owner, 11 December 2026 20:45 UTC, #ovh-myclaude. His phrases with their checks; the whole message is below the card.
 
 | His words | Check, and where it stands |
 | --- | --- |
@@ -49,18 +47,25 @@ Owner, 11 December 2026 20:45 UTC, #ovh-myclaude, verbatim:
 
 ## Open owner questions
 
-None open. Answered 11 Dec, both taken (`upkeep take`): `company-sign-in` = the company Microsoft account (Entra); `company-unix-accounts` = yes, own Unix account each, no second person without it.
+Asked 11 Dec 22:40 UTC through `upkeep`, no answer yet: `needs-you-card`, `agent-reports-own-status`, `operator-blocked-alert`, `files-three-data-losses`. Five wait in the backlog (keys in the log); after his answers run `upkeep send` again (the daily number of questions does not apply to work he asked for: his word of 11 Dec 22:22 UTC).
 
-Thirteen proposals wait in the backlog (keys in the log); the hourly run asks them by day.
+Approved 11 Dec, all taken by me with `upkeep take` (each ends with `upkeep done --say`, then `announce`):
+- `company-sign-in`: the company Microsoft account (Entra) inside DeckTerm.
+- `company-unix-accounts`: own Unix account each; no second person without it.
+- `admin-typing-policy`: an admin sees who runs what and can end a session; cannot read or type into a member's terminal.
+- `logo-direction`: direction B; the final set goes to him for approval before anything lands.
+- `own-look-direction`: own colours, type and motion in parts on `dev`, each part first as a picture.
+- `deploy-secrets-lock`: production environment only from `main`, pinned host key and action versions; he moves the keys himself, I send the steps.
 
 ## Queue
 
-1. Small security gaps: S1, S8 and the approved guard of M2 and S2 (in progress, above); then S12 (tests with crafted terminal output). One Codex review for the batch, merge into `dev`, restart the development service, tell him. S7 waits for his click.
-2. Installation: `docs/plans/2026-12-12-first-run-and-installer*.md`, 14 slices; S3 lands with its slice 1 and S9 with its slice 5.
-3. Approved `company-unix-accounts`: `docs/plans/2026-12-12-isolation-survives-restart*.md`, slices I2 to I13. `upkeep done --say` when it holds.
-4. Approved `company-sign-in`: `docs/plans/2026-12-12-company-sign-in-oidc*.md`, slices O1 to O8 with four Codex reviews (R1 to R4). Then `upkeep done --say`.
-5. M4, M6 to M9, M11 (M10 waits for his answer); S5, S6 for Cloudflare, S10, S11.
-6. Whatever else he approves: `upkeep votes --scope project:deckterm`.
+1. Small security gaps (in progress, above), then S12 (tests with crafted terminal output). One Codex review for the batch, merge into `dev`, restart the development service, tell him. Before any promotion: tasks refuse a person whose two ids differ (decided in round 2).
+2. `deploy-secrets-lock` and `admin-typing-policy`: small security slices, tests first, one Codex review.
+3. Installation: `docs/plans/2026-12-12-first-run-and-installer*.md`, 14 slices; S3 lands with slice 1, S9 with slice 5.
+4. Isolation: `docs/plans/2026-12-12-isolation-survives-restart*.md`, I2 to I13.
+5. Sign-in: `docs/plans/2026-12-12-company-sign-in-oidc*.md`, O1 to O8, four Codex reviews.
+6. Logo B final set and the look in parts, as pictures (fits between the slices).
+7. M4, M6 to M9, M11; S5, S6 for Cloudflare, S10, S11.
 
 ## While waiting
 
@@ -95,6 +100,10 @@ Private instance: memory note `private-instance-recipe`.
 
 <!-- recovery-card-end -->
 
+## The owner's message in full
+
+> pojdme bomby kazdy projekt at operator udela audit a da navrhy na opravy, refaktory, zrychleni, optimalizace, zlepseni ux a nove funkce. kazdemu to rozdej podle naseho upgrade skillu, zacni deckterm, Komentoval jsem nejake youtube video, kde jsem o svem deckterm mluvil a rekli mi, ze jsem si  vpodstate napsal herdr, at se zameri i na to, co bychom si z nej mohli osvojit, nebo jeste T3 code. Urcite potrebuju minimalne lepsi instalaci na novy sercer, dotahnoput tu multiuserovost a zabezpecovaci vrstvu, nebot ho budu chtit ve firme na novem AI serveru. At je maturitni a hodny enterprisu. At mu da i nejaky polish, vic moderni iface, lepsi ux, logo, nejaky motions prvky, At na tom maka pak longterm session co to vypiluje na neco, co byste chteli  i vy na serveru :slightly_smiling_face:
+
 ## Log
 
 - The owner's two messages: `~/.local/state/owner-decisions/messages/1797021951_459599.json` (mandate) and `1797023123_324769.json` (Codex consult).
@@ -113,6 +122,9 @@ Private instance: memory note `private-instance-recipe`.
 - 2026-12-11 21:52 UTC: the owner answered both questions within three minutes, each with the recommended variant; both taken with `upkeep take`. Listener restarted.
 - 2026-12-11 22:13 UTC: my own error corrected: the first-run button does not fail silently; the test browser (Playwright without a dialog listener) dismissed a browser alert. Report fixed (`ed8d648`), the owner told in a short note, knowledge base corrected.
 - 2026-12-11 22:15 to 22:25 UTC: three plans on `dev` (`ac020b6`, `2f52fee`), each drafted by a read-only Opus agent and read by me. The sign-in plan got one Codex challenge on its text (`codex-oidc-challenge.txt` in the audit folder); twelve decisions folded in, marked "(review)".
+- 2026-12-11 22:22 UTC: the owner (in another project's channel, message `1797027743_158529.json`): the daily number of questions is not to limit work he asked for. Proposals marked with `upkeep propose --requested <his message of 20:45>`.
+- 2026-12-11 22:35 to 22:40 UTC: four more questions asked and answered within five minutes, each with the recommended variant; four more asked. Ledger ids are in `upkeep votes --scope project:deckterm --json`.
+- 2026-12-11 22:38 UTC: the S1 and S8 agent returned three escalations; settled by me (brief `_brief-S1-S8-round2.md`): authorize on the project folder and spawn in the server's own worktree; tasks refuse when the two user ids differ; pre-bootstrap answers unchanged. The guard is committed on `feature/team-guard` (`bab202e`).
 
 ## Traps
 
