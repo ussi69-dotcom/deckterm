@@ -7328,7 +7328,8 @@ export function createWebApp() {
     if (
       target.disabled &&
       wantsDisabled === false &&
-      teamGuardRefuses("reenable", target.role === "owner")
+      // The owner never reaches this point (owner_required above).
+      teamGuardRefuses("reenable", false)
     ) {
       return deny("team_requires_isolation", 409);
     }
