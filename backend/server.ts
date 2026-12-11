@@ -239,6 +239,7 @@ import {
   setUserRole,
   setUserSettings,
   upsertPushSubscription,
+  listPushSubscriptionUserIds,
   writeAuditEvent,
   type FoundationState,
   type FoundationUser,
@@ -248,6 +249,7 @@ import {
 } from "./services/foundation-state";
 import {
   dispatchCompletionPush,
+  dispatchOperatorBlockedPush,
   resolveWebPushConfig,
   validatePushSubscriptionInput,
 } from "./services/push-notifications";
@@ -341,6 +343,11 @@ import {
   statOperatorEntry,
   type OperatorInfo,
 } from "./services/operator-sessions";
+import {
+  OPERATOR_ALERT_POLL_INTERVAL_MS,
+  createOperatorBlockedAlerts,
+  operatorVisibleToPushUser,
+} from "./services/operator-alerts";
 
 // =============================================================================
 // GLOBAL ERROR HANDLERS - Prevent 502 from uncaught exceptions
@@ -6060,6 +6067,86 @@ const operatorDiscovery = createOperatorDiscoveryCache(() =>
       })
     : Promise.resolve([]),
 );
+
+// A blocked operator pushes like a blocked terminal (operator-alerts.ts).
+// Nothing else polls the operators server-side, so the lifecycle timer below
+// looks through the shared discovery above, which only reads their panes.
+const operatorBlockedAlerts = createOperatorBlockedAlerts({
+  discover: () => operatorDiscovery.get(),
+  recipients: async () =>
+    listPushSubscriptionUserIds((await getFoundationState()).db),
+  mayView: (userId, operator) => operatorVisibleToPushUserId(userId, operator.cwd),
+  send: (userId, operator) => notifyOperatorBlockedPush(userId, operator.name),
+});
+
+// GET /api/operators' decision for a user id instead of a request actor:
+// the folder itself (no parent fallback) is inside the allowed roots and the
+// user passes the operator and root capabilities. An e2e run never sees the
+// host's operators, so it gets no alert either.
+async function operatorVisibleToPushUserId(
+  userId: string,
+  cwd: string,
+): Promise<boolean> {
+  if (getE2ERunIdFromActorId(userId)) return false;
+  const state = await getFoundationState();
+  const fs = await import("fs/promises");
+  let real: string;
+  try {
+    real = await fs.realpath(cwd);
+  } catch {
+    return false;
+  }
+  const resolved = await resolveTerminalStartDir(real);
+  const rootId =
+    resolved && resolved === real
+      ? resolveFoundationRootIdForPath(state, resolved)
+      : null;
+  return operatorVisibleToPushUser({
+    legacyBypass: isFoundationLegacyBypassEnabled(),
+    edgeTrustedTunnel: isEdgeProtectedTunnelMode(process.env),
+    bootstrapComplete: isBootstrapComplete(state),
+    user: getFoundationUserById(state.db, userId),
+    rootId,
+    hasGrant: (capability, resourceType, resourceId) =>
+      hasScopedGrant(state.db, {
+        userId,
+        capability: capability as ScopedGrantCapability,
+        resourceType,
+        resourceId,
+      }),
+  });
+}
+
+// The deep link opens this user's attached view of the operator when there
+// is one (the existing `?session=` click handling); otherwise the app, whose
+// Agents panel lists the operator row.
+async function notifyOperatorBlockedPush(userId: string, name: string) {
+  let view: Terminal | null = null;
+  for (const term of terminals.values()) {
+    if (term.ownerId === userId && term.attachedOperator === name) {
+      view = term;
+      break;
+    }
+  }
+  try {
+    const state = await getFoundationState();
+    const result = await dispatchOperatorBlockedPush({
+      db: state.db,
+      config: resolveWebPushConfig(process.env),
+      userId,
+      operatorName: name,
+      url: view ? `/?session=${encodeURIComponent(view.id)}` : "/",
+    });
+    if (result.failed > 0) {
+      console.warn(
+        `[push] operator delivery failed for ${result.failed}/${result.attempted} subscription(s)`,
+      );
+    }
+  } catch {
+    // Never include an endpoint, encryption key, payload, or owner id here.
+    console.warn("[push] operator delivery failed before dispatch");
+  }
+}
 
 async function readProcessSnapshot(): Promise<ProcessSnapshot> {
   const proc = Bun.spawn(["ps", "-eo", "pid=,ppid=,args="], {
@@ -13253,6 +13340,14 @@ async function startOwnedWebServer(
         debug("[tmux] pipe pump failed:", err),
       );
     }, TMUX_PIPE_PUMP_INTERVAL_MS),
+    setInterval(() => {
+      // Only while push can reach anyone: without it the looks buy nothing.
+      if (!operatorsAvailable() || shutdownInProgress) return;
+      if (!resolveWebPushConfig(process.env)) return;
+      void operatorBlockedAlerts.tick().catch((err) =>
+        debug("[operators] blocked alert check failed:", err),
+      );
+    }, OPERATOR_ALERT_POLL_INTERVAL_MS),
   ];
 
   // B6 retention scheduler (plan D-B6-5): an hourly tick consults the

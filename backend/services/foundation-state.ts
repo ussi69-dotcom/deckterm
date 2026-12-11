@@ -1005,6 +1005,14 @@ export function upsertPushSubscription(
   return { ok: true, id };
 }
 
+/** Every user that has at least one push subscription (any device). */
+export function listPushSubscriptionUserIds(db: Database): string[] {
+  const rows = db
+    .query("SELECT DISTINCT user_id FROM push_subscriptions ORDER BY user_id")
+    .all() as Array<{ user_id: string }>;
+  return rows.map((row) => row.user_id);
+}
+
 export function listPushSubscriptionsForUser(
   db: Database,
   userId: string,
