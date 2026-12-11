@@ -273,4 +273,4 @@ Project rule: browser tests target the dev environment on `4174`.
 
 ## License
 
-MIT
+MIT: see [LICENSE](./LICENSE).

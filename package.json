@@ -2,6 +2,7 @@
   "name": "deckterm",
   "version": "1.0.0",
   "description": "Web-based terminal with PTY support, tiling window manager, and mobile-friendly UI",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "DECKTERM_RUNTIME_ENV=development bun run backend/index.ts",
