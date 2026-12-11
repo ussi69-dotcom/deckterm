@@ -1,0 +1,350 @@
+# Company sign-in with Microsoft Entra ID: implementation plan
+
+This is the second half of one plan. The design (the situation today, the options, the recommendation and the
+security invariants, with every internal name explained) is in [2026-12-12-company-sign-in-oidc-design.md](./2026-12-12-company-sign-in-oidc-design.md); read it first.
+
+## Implementation plan
+
+Rules for every slice: `bun x tsc --noEmit` and `bun run test:unit` green, `bun run test:census` green
+(every new test file listed in `test:unit`), `DECKTERM_OIDC_REQUIRED` unset ⇒ behaviour identical to
+before. Pure tests go into the first `bun test` list of `test:unit`; tests that create foundation state
+through `createWebApp()` each get their own `&& bun test ./backend/<file>` call (the foundation
+singleton, CLAUDE.md) and pin `DECKTERM_STATE_DIR` to a temporary folder and delete
+`DECKTERM_PUBLISH_MODE`, `DECKTERM_LEGACY_NO_BOOTSTRAP`, `DECKTERM_TRUSTED_TEAM`, `CF_ACCESS_*` and
+`DECKTERM_OIDC_*` in setup. Schema changes add **new tables only** (the release driver refuses other
+changes, `backend/foundation-schema-rollback.test.ts`); use the next free migration number (12 at
+`b38835d`). Development-instance checks never use port 4173; the development service on 4174 keeps its
+legacy bypass and is only regression-checked; OIDC itself is rehearsed on a private loopback instance
+started from the development checkout with its own short state folder, with the issuer under a different
+host name (section 11).
+
+**Reviews (review).** The seven security slices are reviewed in **four independent reviews, each on one
+combined diff** against section 10 (12.9). The slices of one review group are built on one feature branch
+as separate commits (so each stays revertible on its own) and merged into `dev` together after that
+group's review has passed and its findings are fixed; the next group starts from the merged result.
+
+## 12.1 Slice O1 — configuration, start-up refusals and the test issuer [security, review R1] — size M
+
+- **Goal:** parse and validate all `DECKTERM_OIDC_*` settings as a pure function, refuse unsafe
+  combinations at start-up, register OIDC in the installation plan's table of sign-in sources, and ship the
+  test issuer, without any route yet (review: sign-in source table).
+- **Files:** new `backend/services/oidc-config.ts`, new `backend/oidc-test-issuer.ts`, `backend/server.ts`
+  (one guarded call in `startOwnedWebServer` when `DECKTERM_OIDC_REQUIRED=1`), the installation plan's
+  configuration-check module (one table row), `package.json`.
+- **Settings (review):** `DECKTERM_OIDC_REQUIRED`, `DECKTERM_OIDC_PROFILE` (only `entra` accepted in
+  version 1), `DECKTERM_OIDC_ISSUER`, `DECKTERM_OIDC_TENANT_ID`, `DECKTERM_OIDC_CLIENT_ID`,
+  `DECKTERM_OIDC_CLIENT_KEY_FILE`, `DECKTERM_OIDC_CLIENT_CERT_FILE`, `DECKTERM_OIDC_REDIRECT_URI`,
+  `DECKTERM_SESSION_MAX_HOURS` (12), `DECKTERM_SESSION_IDLE_MINUTES` (120), `DECKTERM_OIDC_DEV_ALLOW_HTTP`.
+  No client-secret setting exists.
+- **Tests that fail first:** `backend/services/oidc-config.test.ts` — one case per refusal in section 7
+  (asserts the error names the setting), "`common`/`organizations`/`consumers` issuer refused", "issuer
+  tenant differs from `DECKTERM_OIDC_TENANT_ID`", "profile other than entra refused", "key file mode 0644
+  refused", "key in `BEGIN RSA PRIVATE KEY` form refused with the conversion command in the message",
+  "http issuer refused outside development/test or off loopback", "flag unset returns null and reads no
+  file", "fingerprint changes when issuer, tenant, client ID or claim kind changes and only then";
+  `backend/oidc-test-issuer.test.ts` — "discovery, JWKS and token endpoint answer through a fetch
+  function", "token endpoint rejects a wrong PKCE verifier", "token endpoint rejects a client assertion
+  with a wrong thumbprint"; `backend/startup-failure.test.ts` (existing file, new case) — "OIDC with
+  `DECKTERM_LEGACY_NO_BOOTSTRAP=1` refuses to start"; `backend/services/terminal-env.test.ts` (new case)
+  — "`DECKTERM_OIDC_*` are stripped from a shell".
+- **Verify on development:** unit suite; restart of 4174 shows unchanged health.
+- **Undo:** revert the commit; nothing persistent was added.
+
+## 12.2 Slice O2 — OIDC client core with the certificate credential [security, review R1] — size M
+
+- **Goal:** one module that turns "start sign-in" into an authorization URL and "callback URL plus stored
+  transaction" into verified claims, authenticating to Entra with the certificate, using `oauth4webapi`
+  (review: the certificate slice is merged in; no client secret).
+- **Files:** `package.json` and `bun.lock` (`oauth4webapi` pinned exactly at the version current when
+  the slice starts, 3.8.9 on 11 Dec 2026), new `backend/services/oidc-client.ts`, `backend/oidc-test-issuer.ts`
+  (assertion checks), `THIRD_PARTY_NOTICES.md`.
+- **Contents:** cached discovery with `processDiscoveryResponse(expectedIssuer)`;
+  `id_token_signed_response_alg: 'RS256'` on the client metadata; an authorization URL with `client_id`,
+  S256 challenge, state and nonce; `completeCallback` = `validateAuthResponse` →
+  `authorizationCodeGrantRequest` with `PrivateKeyJwt` (PS256, `x5t#S256`, `aud` = token endpoint via
+  `modifyAssertion`) → `processAuthorizationCodeResponse({ expectedNonce, requireIdToken: true })` →
+  `validateApplicationLevelSignature` → profile checks (section 5.2 step 5); returns
+  `{ issuer, subject: 'oid:<value>', email, displayName, tenantId }` and nothing else.
+- **Tests that fail first:** `backend/services/oidc-client.test.ts` with the test issuer through
+  `customFetch`: happy path returns `oid:<value>` as subject; "authorization URL carries client_id, S256,
+  state and nonce"; "wrong tenant issuer", "tid mismatch", "discovery issuer mismatch", "wrong audience",
+  "two audiences including ours are refused", "azp present and different is refused", "expired", "future
+  nbf", "an old, validly signed ID token inside a new, valid transaction is refused (nonce)", "state
+  mismatch", "missing state", "alg none", "signed by unknown key", "missing oid", "assertion header is
+  `alg: PS256`, `typ: JWT`, `x5t#S256` equal to the certificate's SHA-256 thumbprint", "assertion `aud`
+  is the token endpoint, `iss` = `sub` = client id, `exp` at most 10 minutes", "token endpoint error is a
+  typed failure, not a throw with the code in the message". The first test also proves oauth4webapi runs
+  on Bun 1.3.5.
+- **Verify on development:** unit suite only (no route exists yet).
+- **Undo:** revert; remove the dependency from `package.json` and `bun.lock`.
+
+## 12.3 Slice O3 — session and login-transaction store [security, review R2] — size M
+
+- **Goal:** the two new tables, the atomic touch, the fingerprint revocation and the command-line revoke
+  tool, with no route using them yet (review: no invitation table; fingerprint, atomic touch and tool added).
+- **Files:** `backend/services/foundation-state.ts` (one migration adding `auth_sessions` and
+  `oidc_login_transactions`, both with a `config_fingerprint` column), new `backend/services/auth-sessions.ts`
+  (`createSession` — one transaction that re-checks the user is enabled and the identity still maps to it,
+  then inserts and returns the raw handle once; `lookupSession`; `touchSession` as the single atomic
+  statement of 5.3; `revokeSession`; `revokeAllSessionsForUser`; `revokeAllSessions`;
+  `revokeForeignFingerprints`; `sweepExpired`; `createLoginTransaction` with the 1,000-row cap;
+  `consumeLoginTransaction`), new `scripts/auth-sessions-revoke.ts` (`--all`, takes the private-state lock,
+  one audit row), `package.json`.
+- **Tests that fail first:** `backend/services/auth-sessions-state.test.ts` (in-memory database) —
+  "raw handle never stored (scan every column)", "lookup after revoke fails", "idle and absolute expiry
+  with an injected clock", "touch on a revoked, expired, idle or disabled-user session changes nothing and
+  reports it", "createSession refuses a disabled user and an identity re-mapped to another user, leaving no
+  row", "a login transaction can be consumed once", "expired transaction refused", "transaction table cap:
+  expired rows go first, then new transactions are refused", "start-up revokes sessions and deletes
+  transactions with another fingerprint"; new `scripts/auth-sessions-revoke.test.ts` — "refuses while the
+  state lock is held", "revokes every session and writes one audit row"; `backend/foundation-schema-rollback.test.ts`
+  stays green (new tables only).
+- **Verify on development:** restart 4174, confirm health and that the new tables exist in the
+  development database (read-only schema query).
+- **Undo:** revert; the empty tables may stay (additive, ignored by older code).
+
+## 12.4 Slice O4 — the `oidc` actor source, identity resolution, adding by object ID, bootstrap [security, review R2] — size M
+
+- **Goal:** DeckTerm knows an `oidc` actor, resolves it only by exact triple with the claim kind in the
+  key, lets the owner add a person by object ID, and can bootstrap an OIDC owner safely (review).
+- **Files:** `backend/services/foundation-actors.ts` (source union, actor carries issuer and subject,
+  `actorIdentityTriple` case), `backend/services/foundation-state.ts` (`resolveUserForActor` exact-only
+  for `oidc`; `createInvitedUser` accepts `oidc` with the configured issuer and an `oid:`-prefixed
+  subject; `bootstrapFirstAdmin` OIDC path with opaque id and full triple, revoking other pre-bootstrap
+  sessions), `backend/services/foundation-authorization.ts` (`isTrustedActorSourceForIsolation`),
+  `backend/server.ts` (`POST /api/users` accepts `provider: 'oidc'` with a GUID object ID in OIDC mode and
+  stores `oid:<guid>`; `/api/bootstrap` passes the triple), `package.json`.
+- **Depends on:** the isolation plan's slice I1 (the guard) for the I17 test; if I1 has not landed, that one
+  test is added when it does (review).
+- **Tests that fail first:** `backend/foundation-actors.test.ts` new cases — "`oidc` triple is
+  (oidc, issuer, 'oid:<value>')"; `backend/foundation-users-state.test.ts` new cases — the five I1 cases;
+  "`createInvitedUser` refuses `oidc` with an empty or foreign issuer or an unprefixed subject"; new
+  `backend/foundation-oidc-bootstrap.test.ts` (own `bun test` call) — "token bootstrap creates
+  `user_<hex>` owner with full triple", "bootstrap revokes every other pre-bootstrap session",
+  "`DECKTERM_BOOTSTRAP_ADMIN_EMAIL` refused in OIDC mode", "second bootstrap attempt is a no-op"; new
+  `backend/foundation-oidc-users.test.ts` (own `bun test` call) — "owner adds a member by object ID",
+  "admin cannot add an admin", "a non-GUID object ID is 400", "with isolation off and no trusted team,
+  adding by object ID is 409 team_requires_isolation", "with `DECKTERM_TRUSTED_TEAM=1` it succeeds";
+  `backend/foundation-users.test.ts` new case — "`POST /api/users` with provider oidc outside OIDC mode is
+  still `provider_not_supported`".
+- **Verify on development:** unit suite; 4174 unchanged (Cloudflare provider path untouched).
+- **Undo:** revert; no data written unless OIDC mode ran.
+
+## 12.5 Slice O5 — sign-in, sign-out and the HTTP session gate [security, review R3] — size L
+
+Split into two merges inside the review group if the diff grows past one reviewable sitting: **O5a**
+session middleware with the atomic touch and the activity header, logout, `/api/auth/me`,
+disable-revokes-sessions, fingerprint revocation at start-up (sessions created by a test helper);
+**O5b** `/auth/login`, `/auth/callback`, limits, hygiene headers, the "not invited" page, the
+pre-bootstrap session and bootstrap page.
+
+- **Goal:** with `DECKTERM_OIDC_REQUIRED=1` a browser can sign in, every request is bound to a session that
+  is valid at that moment, an uninvited person gets no session, and sign-out and disable end it (review).
+- **Files:** `backend/server.ts` (routes of 5.1; middleware before the static handler; `getCurrentActor`
+  reads the session in OIDC mode; `killUserSessions` also calls `revokeAllSessionsForUser`;
+  `X-DeckTerm-Active` in the CORS allow-list; `revokeForeignFingerprints` at start-up), new
+  `backend/services/oidc-routes.ts` (route bodies kept out of `server.ts`; server-rendered "not invited"
+  page), new `backend/services/signin-limits.ts` (per-address counters, address selection, audit caps),
+  `web/signin.html`, `web/signin.js`, `package.json`.
+- **Tests that fail first:** new `backend/services/signin-limits.test.ts` — "loopback peer in nginx mode
+  uses the rightmost X-Forwarded-For entry", "non-loopback peer ignores X-Forwarded-For", "21st request
+  per address per minute is refused", "deny audit rows: 5 per address and 60 overall per minute, then one
+  suppressed-count row"; new `backend/foundation-oidc-http.test.ts` (own `bun test` call), driving
+  `createWebApp().fetch` and the test issuer — "cookie is `__Host-deckterm_session`, Secure, HttpOnly,
+  SameSite=Lax, Path=/, no Domain", "every /auth/* and /api/auth/* response has Cache-Control: no-store
+  and Referrer-Policy: no-referrer", "callback logs no code or state on success or failure", "replayed
+  callback fails and writes a deny row", "callback with another browser's transaction fails", "callback
+  with a transaction from another configuration fails", "absolute, protocol-relative and backslash
+  `return_to` fall back to /", "disabled user gets no session", "user disabled between resolve and insert
+  gets no session", "identity re-mapped between resolve and insert gets no session", "uninvited person
+  after bootstrap: 403 page with escaped name and object ID, no session row, no user row, audit row
+  without subject", "pre-bootstrap session is 403 on settings, terminals, files and tasks", "logout
+  without marker is 403", "old cookie after logout is 401", "idle and absolute expiry with an injected
+  clock", "request without X-DeckTerm-Active does not move idle_expires_at, with it does", "unauthenticated
+  HTML is 302 to /auth/login, API is 401 `signin_required`, `/api/health` is 200", "no token, code or key
+  material in any response body, cookie or audit row", "disabling a user revokes all their sessions";
+  existing `backend/health-allowlist.test.ts`, `browser-boundary.test.ts`, `foundation-c2.test.ts` stay
+  green.
+- **Verify on development:** private loopback instance from the dev checkout,
+  `DECKTERM_RUNTIME_ENV=development`, OIDC mode against `scripts/oidc-dev-issuer.ts` on `127.0.0.1` with
+  `DECKTERM_OIDC_DEV_ALLOW_HTTP=1`, DeckTerm opened at `http://localhost:<port>` (review: two host names):
+  bootstrap with the token, sign out, sign in as a second test person (the "not invited" page shows their
+  object ID and copies it), add them by object ID with `DECKTERM_TRUSTED_TEAM=1` set on this throwaway
+  instance, sign in again, Playwright screenshot of each page. Then `bun run test:e2e:smoke` against 4174
+  (unchanged).
+- **Undo:** revert; with the flag unset nothing ran. Session rows written on the private instance stay
+  in its throwaway state folder.
+
+## 12.6 Slice O6 — WebSocket session binding, timers and the backstop sweep (S6) [security, review R4] — size M
+
+- **Goal:** terminal WebSockets in OIDC mode require a valid session at upgrade, after registration and on
+  every input; they close with 4401 when it ends, through per-session timers, with a 60-second sweep only
+  as the backstop (review).
+- **Files:** `backend/server.ts` (`authenticateWebSocketRequest` OIDC branch, `TerminalWsData.authSessionId`,
+  the post-registration session re-check, the in-memory session state and per-message check before input
+  delivery, `closeSocketsForSession`, per-session timers, the sweep interval next to the existing ones,
+  throttled atomic touch on `input` messages only), `package.json`.
+- **Tests that fail first:** new `backend/foundation-oidc-ws.test.ts` (own `bun test` call) using an
+  extracted, unit-testable `validateSocketSession` (the `validateLiveSocket` pattern,
+  `server.ts:5685-5723`) — "revoked session ⇒ close 4401", "input after expiry is not delivered and closes
+  the socket", "session ended between upgrade and registration ⇒ socket closed right after registration",
+  "timer closes sockets at idle expiry with the sweep disabled", "timer moves when input extends the idle
+  time", "resize, ping and output do not extend, input does", "disable kills terminals and closes
+  sockets", "Cloudflare-mode sockets are never touched by timers or the sweep"; `backend/ws-auth-boundary.test.ts`
+  new cases — "OIDC WS without cookie is 401", "OIDC WS with untrusted Origin is 403 before any session
+  lookup", "Bearer is refused in OIDC mode".
+- **Verify on development:** private instance: open a terminal, run a long command, sign out in another
+  tab; the terminal shows "Sign in again" within a second, typing in it delivers nothing, and after signing
+  in the same terminal re-attaches with its command still running. With the idle setting lowered to a few
+  minutes on that instance, leave a terminal producing output untouched and watch it end at the idle time.
+- **Undo:** revert; sockets go back to upgrade-time checks only.
+
+## 12.7 Slice O7 — browser experience — size M (its security-relevant parts are in review R4)
+
+- **Goal:** the signed-in person sees who they are and can sign out; an ended session shows one clear
+  "Sign in again" action instead of a reconnect loop; the "not invited" page lets a colleague copy their
+  object ID; the owner can add a person by object ID; only real input marks activity (review).
+- **Files:** `web/api-client.js` (records the last trusted input event and adds `X-DeckTerm-Active: 1` within
+  60 seconds of it), `web/app.js` (user menu entry; 401 `signin_required` and close 4401 handled through
+  `toast-service`; after a failed WebSocket connect, which arrives as 1006 with no reason, ask
+  `/api/auth/me` before deciding), `web/reconnect-classify.js`, `web/users-admin.js` (object ID field and
+  role when the server reports OIDC mode; provider no longer hard-coded), `web/access-denied.js` (texts for
+  `not_invited`, `user_disabled`, `signin_required`, `team_requires_isolation`), `web/feature-guide.js` (one
+  line per new action), `web/signin.js` (copy button), `package.json`.
+- **Security-relevant parts for review R4:** the activity header logic, the 1006 → `/api/auth/me` decision,
+  the "not invited" page script, and that no page script reads or stores anything from the session cookie.
+- **Tests that fail first:** new `web/api-client.test.js` — "header only within 60 s of a trusted input
+  event", "untrusted (script-made) events do not count", "the marker header is unchanged";
+  `web/reconnect-classify.test.js` — "close code 4401 is blocked", "1006 then /api/auth/me 401 is
+  blocked, 1006 then 200 reconnects"; `web/users-admin.test.js` — "OIDC mode shows the object ID form and
+  rejects a non-GUID", "Cloudflare mode form unchanged"; `web/access-denied.test.js` — one case per new
+  reason; new `web/signin.test.js` — "reason codes map to plain sentences", "copy button copies the object
+  ID from the page", "bootstrap form posts with the marker".
+- **Verify on development:** private instance walk-through with Playwright at desktop and phone widths;
+  4174 smoke e2e unchanged.
+- **Undo:** revert; the server keeps working, only the pages get plainer.
+
+## 12.8 Slice O8 — documentation and the doctor — size S
+
+- **Goal:** a first-time administrator can configure company sign-in from the docs alone.
+- **Files:** `docs/security-model.md` (§5 table: `oidc` row implemented, Entra only in version 1, the
+  honest limit of section 8), `docs/operations-guide.md` or the admin guide when it exists (an "Entra ID
+  sign-in" section with section 9 as a checklist, the exact Entra steps, the `openssl` command of section 8,
+  "do not log query strings on `/auth/callback`", "offboarding: disable in DeckTerm first", and the
+  procedure of 7.1), `.env.example` (commented OIDC block), `backend/onboarding-doctor.ts` (an "nginx +
+  OIDC" profile and its checks, and the trusted-team sentence of 6.3 word for word when
+  `DECKTERM_TRUSTED_TEAM=1` is set in OIDC mode), `README.md` configuration table (review).
+- **Tests that fail first:** `backend/onboarding-api.test.ts` — "OIDC profile reports missing values by
+  name and never echoes key material", "trusted team in OIDC mode shows the exact warning sentence" (review).
+- **Verify on development:** follow the new guide on a fresh private instance with the development
+  issuer, start to first added colleague, and run the 7.1 procedure once.
+- **Undo:** revert the docs.
+
+## 12.9 The four reviews (review)
+
+| Review | Combined diff | Checks against |
+| --- | --- | --- |
+| R1 | O1 configuration + O2 client core | I2, I3, I4, I10, I11, I12 |
+| R2 | O3 store + O4 actor source, adding by object ID and bootstrap | I1, I5, I6 (store part), I7 (insert re-check), I14, I15, I17 |
+| R3 | O5 sign-in, sign-out and the HTTP gate | I3, I5-I9, I11, I13, I15, I16 (HTTP part), I18 |
+| R4 | O6 WebSocket binding + the security-relevant parts of O7, **and the integrated result** of all slices on `dev` | I6, I7, I9 (WebSocket part), I16, and one end-to-end pass of section 10 |
+
+Each review is done by an independent reviewer (a separate reviewer session or a person); findings are fixed
+before the group merges.
+
+## 12.10 After the administrator's values arrive (not a slice of this work)
+
+This happens in the company-server installation plan, on that server, with the owner's go-ahead: make the key
+and certificate with the section 8 command and send the certificate to the administrator, put the files in
+place, set the section 9 values, start, and run the rehearsal: owner bootstrap through Entra, check the
+`auth.signin` audit row, have one colleague sign in, copy their object ID from the "not invited" page and add
+them, sign out (Entra returns to `/auth/signed-out`), disable the colleague and watch their terminal close
+within five seconds (review). Rollback is the procedure of 7.1.
+
+## 12.11 Order and size
+
+R1: O1 (M) → O2 (M). R2: O3 (M) → O4 (M). R3: O5a/O5b (L). R4: O6 (M) → O7 (M). Then O8 (S).
+About two to three weeks of slices for one operator session (review: eight slices, four reviews). Within a
+group the slices are sequential; O3 can start in parallel with R1's review (disjoint files).
+
+## 13. Needs a person
+
+| Item | Who | Recommendation | Can be built and tested before it arrives? |
+| --- | --- | --- | --- |
+| Approve the new runtime dependency `oauth4webapi` | owner | Accepted by the operator; zero transitive dependencies | Yes |
+| Session lifetimes (absolute 12 h, idle 2 h, idle counts only real input) | owner | Accept; both are settings (review: activity rule) | Yes, all slices |
+| Admission by object ID only in version 1 (no invitation links, no auto-accounts) | owner | Yes (review) | Yes |
+| OS isolation for every company install; a trusted team only as an explicit, documented exception | owner | Isolation; never declare a trusted team on the company server (review) | Yes; the guard comes with the isolation plan |
+| Directory groups or app roles do not drive DeckTerm roles in version 1 | owner | Yes; revisit with one required app role if asked | Yes |
+| Offboarding always disables the person in DeckTerm; no promise about how fast Entra-side removal takes effect | owner | Accept (review) | Yes |
+| Certificate as the only credential in version 1 | owner, then administrator | Yes (review) | Yes (tests use a self-made certificate) |
+| Four independent reviews (R1-R4, 12.9) | a reviewer session or person | As planned (review) | — |
+| Tenant id, client id, certificate upload, redirect URIs, single tenant, assignment required, admin consent, host name, no query-string logging on the callback (section 9) | company administrator | Ask once, with section 9 as the form (review) | Everything except the final rehearsal |
+| TLS reverse proxy and host name on the company server; where the key file lives | administrator with root (installation plan) | nginx with TLS; key file 0600 or systemd `LoadCredential=` | Yes; the private instance stands in |
+
+## 14. Out of scope
+
+1. OS isolation work and the guard itself (isolation plan, slice I1; audit M2). This plan only relies on the
+   guard and tests that it applies to adding people by object ID (review).
+2. Closing Cloudflare Access sockets when the Cloudflare token expires (the Cloudflare half of S6) —
+   changes production behaviour; Open question 7.
+3. Ending a member's own shells when a root grant is revoked (the other half of S6 in the audit) — a
+   separate authorization slice with its own product decision.
+4. Directory groups, app roles, Microsoft Graph, SCIM provisioning, front-channel and back-channel logout.
+5. An admin "sessions" view with per-session revoke (July program C3); only the primitives
+   `revokeAllSessionsForUser` and `revokeAllSessions` are built here.
+6. Running Cloudflare Access and OIDC on one instance at the same time.
+7. Personal Microsoft accounts and multi-tenant sign-in.
+8. Storing IdP access or refresh tokens, or calling any Microsoft API on the person's behalf.
+9. Whether admins may type into members' terminals (audit M10) — unchanged by sign-in.
+10. Any change on `main`, on the production server, or on the company server.
+11. **Invitation links (review).** A forwarded or leaked link could be redeemed by any account eligible to
+    sign in, including for an admin role. Adding people by object ID needs no secret to travel.
+12. **A client-secret credential and a certificate generator in the product (review).** One credential kind
+    keeps one code path; the guide's `openssl` command replaces the generator.
+13. **A generic (non-Entra) OIDC profile (review).** The code keeps the generic shape, but no other profile is
+    configured, documented or tested in version 1.
+
+## 15. Open questions (each with a recommended answer)
+
+1. **Are 12 hours absolute and 2 hours idle right, with only real input counting?** Recommended: yes. A
+   person who only watches an agent sees "Sign in again" after the idle time while the agent keeps running;
+   re-sign-in is usually a silent redirect (Microsoft Learn: without `prompt`, the issuer signs in the sole
+   current user) (review).
+2. **Should DeckTerm notice an Entra-side removal during a session?** Recommended: not in version 1. It needs
+   a stored refresh token and periodic calls; offboarding always disables the person in DeckTerm (review).
+3. **Are the sign-in limits right (20 attempts per address per minute per route, 1,000 stored transactions,
+   5 and 60 deny rows per minute)?** Recommended: yes, as constants first; settings only if a real install
+   hits them (review).
+4. **Allow B2B guests?** Recommended: no special handling; only people the owner adds get in.
+5. **Is a certificate acceptable to the company's administrator?** Recommended: yes; Microsoft recommends
+   it over secrets. If the administrator insists on a secret, that is a new, separately reviewed slice
+   (review).
+6. **Should the subject be `oid` or `sub` for Entra?** Recommended: `oid` (stable if the app is ever
+   re-registered); fixed per install, and part of the fingerprint.
+7. **Should Cloudflare Access sockets also close at token expiry (S6 for the owner's server)?**
+   Recommended: yes, as its own small slice after O6, with the owner's explicit go-ahead because it
+   changes production behaviour.
+8. **Should the dev service on 4174 ever run OIDC?** Recommended: no; it keeps the legacy bypass, and OIDC
+   refuses to run with it. Rehearse on a private instance with two host names (review).
+9. **Which migration number?** Recommended: the next free one when O3 starts (12 at `b38835d`);
+   coordinate with the isolation and installation plans, which may add tables too.
+10. **Should invitation links come back later?** Recommended: only with a design that binds a link to an
+    expected object ID or e-mail-verified domain and never grants admin; not before a real need (review).
+
+## 16. Changes after the independent review of 11 December
+
+1. Admission is by Entra object ID only; the invitation-link slice and table are gone (Out of scope 11).
+2. The "not invited" page shows the person's name and object ID with a copy button; nothing is stored for them.
+3. After bootstrap an uninvited person gets no session; a session without a user exists only before bootstrap.
+4. Sign-in limits: per-address attempts per minute, a 1,000-row transaction cap, and capped deny audit rows with one summary row per minute.
+5. In OIDC mode the isolation plan's guard applies; the doctor names what a declared trusted team means; isolation is recommended for every company install.
+6. Session validity is checked at every use: atomic touch, per-message check before input delivery, per-session expiry timers; the sweep is only a backstop.
+7. Races closed: session creation re-checks user and identity in the insert's transaction; sockets are re-checked after registration.
+8. A configuration fingerprint on sessions and transactions revokes them after a configuration change; the identity key carries the claim kind (`oid:`).
+9. Sign-in routes send `Cache-Control: no-store` and `Referrer-Policy: no-referrer`; the callback never logs its query string; the guide covers proxy logs (RFC 9700 §4.2 cited only for the Referer header).
+10. Only real input extends the idle time (terminal input and an activity header within 60 s of a trusted input event); polling does not.
+11. New procedure "Switching sign-in off or back" (7.1) with a command-line revoke tool; no sign-in source means no start.
+12. Corrected facts: 12 h is DeckTerm's session lifetime, not an offboarding bound; cookies are not separated by port; a refused handshake shows as 1006 and the page asks `/api/auth/me`; `client_id` in the request; exactly one audience; `azp` checked when present; the nonce test uses an old token in a new transaction.
+13. Version 1 is smaller: certificate credential only, merged into the client-core slice; no secret path or generator; only the Entra profile is documented and tested.
+14. Security reviews are four combined reviews (R1-R4), the last one also covering the integrated result; slices renumbered O1-O8.
