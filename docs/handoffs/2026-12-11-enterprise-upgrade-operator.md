@@ -1,0 +1,125 @@
+---
+status: active
+updated: 2026-12-11
+next: Phase 2 on dev, small security gaps first (S1), then first run and installer; the owner's answers arrive through the listener.
+---
+
+# Operator state: DeckTerm audit, then installation, multi-user and security for the company server
+
+State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
+
+**Status (11 Dec 2026, 21:55 UTC):** Phase 1 is closed. Report: `docs/audits/2026-12-11-project-upgrade.md` (the S, M and R numbers below are its items). `dev` = `origin/dev` = `308648f`, gate green; `origin/main` = `b834134` (production, untouched). Phase 2 starts with S1.
+
+## Goal in the owner's words (each with its check)
+
+Owner, 11 December 2026 20:45 UTC, #ovh-myclaude, verbatim:
+
+> pojdme bomby kazdy projekt at operator udela audit a da navrhy na opravy, refaktory, zrychleni, optimalizace, zlepseni ux a nove funkce. kazdemu to rozdej podle naseho upgrade skillu, zacni deckterm, Komentoval jsem nejake youtube video, kde jsem o svem deckterm mluvil a rekli mi, ze jsem si  vpodstate napsal herdr, at se zameri i na to, co bychom si z nej mohli osvojit, nebo jeste T3 code. Urcite potrebuju minimalne lepsi instalaci na novy sercer, dotahnoput tu multiuserovost a zabezpecovaci vrstvu, nebot ho budu chtit ve firme na novem AI serveru. At je maturitni a hodny enterprisu. At mu da i nejaky polish, vic moderni iface, lepsi ux, logo, nejaky motions prvky, At na tom maka pak longterm session co to vypiluje na neco, co byste chteli  i vy na serveru :slightly_smiling_face:
+
+| His words | Check, and where it stands |
+| --- | --- |
+| "audit a da navrhy na opravy, refaktory, zrychleni, optimalizace, zlepseni ux a nove funkce", "podle naseho upgrade skillu", "herdr ... nebo jeste T3 code", "vysla astra 6.3 ... mohla u tech auditu neco dodat" (21:05 UTC) | Met by the report (six parts, one fix, part (a) read live, one Codex consult, marked). No second Codex round. |
+| "minimalne lepsi instalaci na novy server" | Open: a first-time install on a clean machine passes from one documented command, proven by a test. |
+| "dotahnout tu multiuserovost" | Open: M1 to M13 of part (c), each closed with tests. |
+| "zabezpecovaci vrstvu" | Open: S1 to S12 of part (d), slices with tests and one Codex review. |
+| "ve firme na novem AI serveru ... maturitni a hodny enterprisu" | Open: every line of the checklist in part (e) met. |
+| "polish, vic moderni iface, lepsi ux, logo, nejaky motions prvky" | Three pictures sent. Open: each change goes to him as a picture and lands after his click. |
+| "longterm session co to vypiluje na neco, co byste chteli i vy na serveru" | Open: this operator works the queue below. |
+
+## Constraints in force (authority: launch prompt of 11 Dec 2026 unless named)
+
+- `main` is production: no push or merge to `main` without his word for that one promotion. Never restart `deckterm.service`. Nothing on R9700 or the company server.
+- No Workflow tool. Agent subagents only, `model` ('opus' or 'haiku'; 'sonnet' is blocked until 14 Jan 2027) and `effort` on every call, each prompt ending "Do not call the advisor tool."
+- Phase 2 without asking: installation, multi-user, security. Branch flow `feature/*` to `dev`, validated on 4174, plan document and tests per larger slice. All else waits for his click.
+- Security code: one Codex review and one re-check per change, small changes in one review; `codex-budget status` first (11 Dec: 14 % of the week used).
+- Interface, logo and motion: pictures first (`owner-decisions note --image-file`), no paid image generation.
+- Slack question "Vyměnit klíč pro push notifikace?" is October bookkeeping (key rotated 23 Oct 2026), not an open decision.
+- While the weekly sweep's unit (`op-upkeep-upgrade-deckterm*`) runs: no e2e suite, no restart of `deckterm-dev.service`. Do not repeat its items.
+- An approved proposal: `upkeep take` prints what he approved; do exactly that, then `done --say` and `announce`.
+- Shared host: nothing heavy beside my gate; tests against 4174 only.
+- Secrets never in a prompt, log or diff.
+- `.omo/` is untracked and not mine.
+
+**Host slots:** unit gate (3 min); a private instance on 4291-4299 when needed.
+
+## Running jobs
+
+- Listener (background task, deadline 12 Dec 21:22 UTC): restart after every event.
+
+## Open owner questions
+
+None open. Answered 11 Dec, both taken (`upkeep take`): `company-sign-in` = the company Microsoft account (Entra); `company-unix-accounts` = yes, own Unix account each, no second person without it.
+
+Thirteen proposals wait in the backlog (keys in the log); the hourly run asks them by day.
+
+## Queue
+
+1. Small security gaps on `feature/security-small-gaps`, test first, one Codex review for the batch: S1, S3, S8, S9, S12, and the approved guard of M2 and S2 (no second person while isolation is off, unless the install declares a trusted team). S7 waits for his click.
+2. Installation, plan document first: the first run in the product (setup state and errors on the launcher); then `scripts/install.sh` with a fresh-install test in CI; then versioned release archives.
+3. Approved `company-unix-accounts`: M3 (sessions and mapped homes survive a restart under isolation), plan first; then M5. `upkeep done --say` when it holds.
+4. Approved `company-sign-in`: sign-in with the Microsoft account (OIDC) on `dev`, plan, tests, one Codex review; going live needs the company admin's values. Then `upkeep done --say`.
+5. M4, M6 to M9, M11 to M13 (M10 waits for his answer); S5, S6, S10, S11.
+6. Whatever else he approves: `upkeep votes --scope project:deckterm`.
+
+## While waiting
+
+- Read the weekly sweep's report when it lands (`~/myclaude/docs/*project-upgrade-deckterm*`; the newest is of 13 Nov); draft the installation plan.
+
+## Command recipes
+
+```
+~/.claude/bin/operator-tmux check
+cat ~/.local/state/deckterm-operator/listener.cmd   (the listener: ONE background command, new deadline)
+~/.claude/bin/recovery-card register docs/handoffs/2026-12-11-enterprise-upgrade-operator.md
+~/.claude/bin/owner-decisions note --kind milestone --session deckterm-operator --title "<hook>" --text-file <f> [--image-file F --image-alt "…"]
+~/.claude/bin/owner-decisions status-line --session deckterm-operator --text-file <f>
+~/.claude/bin/upkeep send --scope project:deckterm --listening deckterm-operator --status-title "<verdict>" --status-file status.txt [--dry-run]
+~/.claude/bin/upkeep votes|take|done|hold --key project:deckterm/<key> --by deckterm-operator …
+~/.claude/bin/codex-caller review --commit=<sha>
+```
+
+Gate, outside the service environment:
+
+```
+cd /home/deploy/deckterm_dev && D=$(mktemp -d /tmp/dk.XXXX) && env -i HOME=$HOME LANG=C.UTF-8 TMPDIR=$D DECKTERM_STATE_DIR=$D/s PATH=/home/deploy/opt/tmux-3.8/bin:/home/deploy/.bun/bin:/usr/local/bin:/usr/bin:/bin bun run test:unit
+bun x tsc --noEmit
+```
+
+Private instance: memory note `private-instance-recipe`.
+
+## Relaunch command
+
+```
+~/.claude/bin/operator-tmux start deckterm-operator /home/deploy/deckterm_dev -- claude --dangerously-skip-permissions -n deckterm-operator --model fable --effort xhigh --autocompact 600000 "You are deckterm-operator, the long-term operator of DeckTerm on this server. This is a relaunch. Read docs/handoffs/2026-12-11-enterprise-upgrade-operator.md first. It is your state file with the mandate of the owner, the constraints, the queue and the command recipes. Run the first three recipes, then continue the queue."
+```
+
+<!-- recovery-card-end -->
+
+## Log
+
+- The owner's two messages: `~/.local/state/owner-decisions/messages/1797021951_459599.json` (mandate) and `1797023123_324769.json` (Codex consult).
+- 2026-12-11 20:56 UTC: started; `operator-tmux check` passed; listener started. Its first run ended at once on the October question above (delivered once, then claimed as seen); the second run stays up.
+- 2026-12-11 21:01 UTC: start milestone and pinned status line sent to #ovh-deckterm. Baseline gate green: `tsc` exit 0, `test:unit` exit 0 (28 result lines, 0 fail).
+- 2026-12-11 21:11 UTC: ten Opus subagents started (eight reading areas, two web researchers: herdr, T3 Code). Briefs and results: `~/.local/state/deckterm-operator/2026-12-11-audit/`.
+- The commit "Record what stopped a first-time installer on a new server" (`a8015b7`, 23 Aug 2026) is not on `main`: it sits only in the old checkout `/home/deploy/deckterm`, branch `feature/pr1-security-foundation`, unpushed.
+- The repository is public (`gh repo view`): the in-repo report carries no host details and no reproduction detail of unfixed security findings; that part stays in the audit folder above.
+- 2026-12-11: read `CLAUDE.md`, `AGENTS.md`, six handoffs (all consumed), OpenKnowledge readme, plan and agent memory, the sweep of 13 Nov and the round of 11 Dec. `upkeep votes`: 16 proposals, all closed.
+- 2026-12-11 21:20 to 21:40 UTC: readers' reports in; one fix agent in a worktree; commit `968ff17` (git discard and log) with three tests; report `fa10592`; Codex consult (GPT-6.3 Astra, one call) folded in after a check against the code.
+- 2026-12-11 21:46 UTC: fix-up `308648f` (two tables, 83 routes, 27 screenshots, one host detail moved to the annex). Gate on `308648f`: `tsc` exit 0, `test:unit` exit 0 (28 lines, 0 fail). Pushed `dev` (`ee49f7c..308648f`).
+- 2026-12-11 21:49 UTC: milestone note with three pictures, two questions through `upkeep` (13 in the backlog: the host's 15 questions a day were used), pinned status line updated, two lines to `myclaude-operator`. The weekly status of this project was already posted at 20:14 UTC, so `upkeep send` posted none.
+- 2026-12-11 21:50 UTC: private instances on 4291 and 4292 and their tmux server stopped by pid; worktree and branch `project-upgrade/2026-12-11` removed; `deckterm-dev.service` restarted (0 terminals before), `/api/git/log?limit=-5` returns one commit.
+- Backlog keys, in rank order: `admin-typing-policy`, `logo-direction`, `own-look-direction`, `deploy-secrets-lock`, `needs-you-card`, `agent-reports-own-status`, `operator-blocked-alert`, `files-three-data-losses`, `tasks-what-next`, `licence-and-versions`, `speed-polling`, `old-checkout-archive`, `public-repo-emails`.
+- Cost of Phase 1: in the audit folder, `cost.md` (not in this public repository).
+- 2026-12-11 21:52 UTC: the owner answered both questions within three minutes, each with the recommended variant; both taken with `upkeep take`. Listener restarted.
+
+## Traps
+
+- The owner's message carried a picture: his frontier-model credit, 30 % used, period ends 16 Dec 2026. It explains "pojdme bomby"; it is not a task.
+- `systemctl --user` needs `XDG_RUNTIME_DIR=/run/user/1001`; the operators' units are system units (`systemctl list-units 'op-*'`).
+- A background agent "ovh-operator stuck-task unblock" (blocked since 9 Nov) has this folder as its cwd; it writes nothing.
+- `upkeep propose` refuses a button label over 40 characters and a `yes` line over 160; the host asks 15 questions a day across all scopes.
+- `codex-caller` must run from the repository folder (a scratch folder is "not a trusted directory").
+- No `playwright-cli` on this host: use `tests/node_modules/playwright` from a script.
+- The isolation broker allows the git log format string verbatim (`scripts/broker/deckterm-broker`): changing the format needs a broker reinstall.
+- The REPL context has no `Buffer`.
+- Claude Code hooks (its documentation, read 11 Dec): `Notification` with `notification_type` `permission_prompt` or `idle_prompt`, `Stop` and `PermissionRequest` exist. How a hook writes to the terminal is not confirmed (a summary named an output field `terminalSequence` and said hooks cannot open `/dev/tty`): check it before `agent-reports-own-status` is built.
