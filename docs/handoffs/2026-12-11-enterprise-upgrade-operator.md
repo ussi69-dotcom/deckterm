@@ -32,7 +32,7 @@ Owner, 11 December 2026 20:45 UTC, #ovh-myclaude. His phrases with their checks;
 - Security code: one Codex review and one re-check per change, small changes in one review; `codex-budget status` first (11 Dec 22:16 UTC: 16 % of the week used).
 - Interface, logo and motion: pictures first (`owner-decisions note --image-file`), no paid image generation.
 - Slack question "Vyměnit klíč pro push notifikace?" is October bookkeeping (key rotated 23 Oct 2026), not an open decision.
-- While the weekly sweep's unit (`op-upkeep-upgrade-deckterm*`) runs: no e2e suite, no restart of `deckterm-dev.service`. Do not repeat its items.
+- While the weekly sweep's unit (`op-upkeep-upgrade-deckterm*`) runs (started 11 Dec 22:07 UTC, limit 3 h): no e2e suite, no restart of `deckterm-dev.service`. Do not repeat its items.
 - An approved proposal: `upkeep take` prints what he approved; do exactly that, then `done --say` and `announce`.
 - Shared host: nothing heavy beside my gate; tests against 4174 only.
 - Secrets never in a prompt, log or diff.
@@ -47,25 +47,20 @@ Owner, 11 December 2026 20:45 UTC, #ovh-myclaude. His phrases with their checks;
 
 ## Open owner questions
 
-Asked 11 Dec 22:40 UTC through `upkeep`, no answer yet: `needs-you-card`, `agent-reports-own-status`, `operator-blocked-alert`, `files-three-data-losses`. Five wait in the backlog (keys in the log); after his answers run `upkeep send` again (the daily number of questions does not apply to work he asked for: his word of 11 Dec 22:22 UTC).
+Open (asked 11 Dec through `upkeep`): `tasks-what-next`, `licence-and-versions`, `speed-polling`, `old-checkout-archive`. Backlog: `public-repo-emails`. After his answers run `upkeep send` again (his word of 11 Dec 22:22 UTC: no daily limit for work he asked for). The weekly sweep's own two proposals in this scope are not mine to ask; once approved I carry them out as the listener.
 
-Approved 11 Dec, all taken by me with `upkeep take` (each ends with `upkeep done --say`, then `announce`):
-- `company-sign-in`: the company Microsoft account (Entra) inside DeckTerm.
-- `company-unix-accounts`: own Unix account each; no second person without it.
-- `admin-typing-policy`: an admin sees who runs what and can end a session; cannot read or type into a member's terminal.
-- `logo-direction`: direction B; the final set goes to him for approval before anything lands.
-- `own-look-direction`: own colours, type and motion in parts on `dev`, each part first as a picture.
-- `deploy-secrets-lock`: production environment only from `main`, pinned host key and action versions; he moves the keys himself, I send the steps.
+Approved 11 Dec, all taken by me. The exact wording he approved: `upkeep votes --scope project:deckterm --json`. Each ends with `upkeep done --say`, then `announce`: `company-sign-in` (Entra), `company-unix-accounts` (isolation; no second person without it), `admin-typing-policy` (see and end only), `logo-direction` (B; the final set to him first), `own-look-direction` (in parts, each first as a picture), `deploy-secrets-lock` (he moves the keys, I send the steps), `needs-you-card` (a picture from the phone), `agent-reports-own-status`, `operator-blocked-alert`, `files-three-data-losses`.
 
 ## Queue
 
-1. Small security gaps (in progress, above), then S12 (tests with crafted terminal output). One Codex review for the batch, merge into `dev`, restart the development service, tell him. Before any promotion: tasks refuse a person whose two ids differ (decided in round 2).
-2. `deploy-secrets-lock` and `admin-typing-policy`: small security slices, tests first, one Codex review.
-3. Installation: `docs/plans/2026-12-12-first-run-and-installer*.md`, 14 slices; S3 lands with slice 1, S9 with slice 5.
+1. Small security gaps (in progress, above), then S12. One Codex review for the batch, merge into `dev`, restart the development service, tell him.
+2. `deploy-secrets-lock`, `admin-typing-policy`: small security slices, one Codex review.
+3. Installation: `docs/plans/2026-12-12-first-run-and-installer*.md` (S3 in slice 1, S9 in slice 5).
 4. Isolation: `docs/plans/2026-12-12-isolation-survives-restart*.md`, I2 to I13.
 5. Sign-in: `docs/plans/2026-12-12-company-sign-in-oidc*.md`, O1 to O8, four Codex reviews.
-6. Logo B final set and the look in parts, as pictures (fits between the slices).
-7. M4, M6 to M9, M11; S5, S6 for Cloudflare, S10, S11.
+6. Features, no Codex needed: `files-three-data-losses`, `operator-blocked-alert`, `agent-reports-own-status`, `needs-you-card`; read the weekly sweep's report first (overlap).
+7. Logo B final set and the look in parts, as pictures.
+8. M4, M6 to M9, M11; S5, S6 for Cloudflare, S10, S11.
 
 ## While waiting
 
