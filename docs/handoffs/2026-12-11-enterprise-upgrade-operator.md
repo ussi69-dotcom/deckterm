@@ -43,8 +43,10 @@ Owner, 11 December 2026 20:45 UTC, #ovh-myclaude. His phrases with their checks;
 ## Running jobs
 
 - Listener (background task): restart after every event with `listener.cmd`. It runs when `pgrep -f "^python3 /home/deploy/.claude/bin/operator-listen --session deckterm-operator "` prints a pid.
-- Security batch: `/home/deploy/deckterm_wt/sec-gaps`, branch `feature/security-small-gaps` at `f5ba3b8` (S1, S8, the guard). Gate and the ONE Codex review started 11 Dec 22:50 UTC (`codex-review-security-batch-1.txt` in the audit folder `~/.local/state/deckterm-operator/2026-12-11-audit/`). Then its P1s, one re-check, merge.
-- Two Opus subagents, work left uncommitted for my review, gate and commit (briefs and reports in the audit folder): `/home/deploy/deckterm_wt/first-run` (`feature/first-run-card`; a picture to him before it lands) and `/home/deploy/deckterm_wt/op-alert` (`feature/operator-blocked-alert`).
+- Security batch: `/home/deploy/deckterm_wt/sec-gaps`, branch `feature/security-small-gaps` at `a4490a3` (S1, S8, the guard, the review's fixes). Running since 11 Dec 23:05 UTC: the gate and the ONE Codex re-check (`codex-recheck-security-batch-1.txt` in the audit folder `~/.local/state/deckterm-operator/2026-12-11-audit/`; it also reviews the operator alert). Green and no open P1: merge into `dev`.
+- Operator alert: committed on `feature/operator-blocked-alert` (`09070b9`, worktree `/home/deploy/deckterm_wt/op-alert`); merge after the re-check.
+- First-run card: `/home/deploy/deckterm_wt/first-run` (`feature/first-run-card`), an Opus subagent in round 2, work uncommitted. Then: screenshots on a private instance, a picture to him, merge after his yes; then add to the status route whether setup is required.
+- Look and motion: one Codex design proposal asked for 22:54 UTC (`codex-look-proposal.txt` in the audit folder; his word of 22:50 UTC names Codex for design proposals). I render it, pick, and send pictures.
 
 ## Open owner questions
 
@@ -123,6 +125,9 @@ Private instance: memory note `private-instance-recipe`.
 - 2026-12-11 22:38 UTC: the S1 and S8 agent returned three escalations; settled by me (brief `_brief-S1-S8-round2.md`): authorize on the project folder and spawn in the server's own worktree; tasks refuse when the two user ids differ; pre-bootstrap answers unchanged. The guard is committed on `feature/team-guard` (`bab202e`).
 - 2026-12-11 22:42 to 22:47 UTC: the owner approved every remaining proposal (15 of 15). `public-repo-emails` done (`9112520`); licence file added (`87518a0`). Logo B final set sent as a picture with an approval question.
 - 2026-12-11 22:49 UTC: S1 and S8 round 2 done; committed `a7a8333`, the guard merged (`f5ba3b8`).
+- 2026-12-11 22:52 UTC: the Codex review of the batch: five P1, four P2 (`codex-review-security-batch-1.txt`). Seven fixed in round 3 (`a4490a3`), two answered with reasons in the commit message.
+- 2026-12-11 23:01 UTC: operator alert built by a subagent; I set its interval to 20 s for this shared host.
+- 2026-12-11 23:06 UTC: first-run card run in a real browser on a private instance: card, wrong token, right token, first terminal all work, no dialog. Round 2 asked for (toast noise, disabled look).
 
 ## Traps
 
@@ -137,3 +142,4 @@ Private instance: memory note `private-instance-recipe`.
 - Claude Code hooks (its documentation, read 11 Dec): `Notification` with `notification_type` `permission_prompt` or `idle_prompt`, `Stop` and `PermissionRequest` exist. How a hook writes to the terminal is not confirmed (a summary named an output field `terminalSequence` and said hooks cannot open `/dev/tty`): check it before `agent-reports-own-status` is built.
 - Playwright dismisses a browser `alert()` unless the script listens for `dialog`: "nothing happened on screen" needs that listener before it is a finding.
 - `pgrep -f "operator-listen --session deckterm-operator"` without the anchor matches this session's own command line (the launch prompt names the listener): it reported a dead listener as running.
+- A shell chain that pipes a test or `tsc` through `tail` loses its exit code: I committed with a red type check and once with a failing test that way. Write the output to a file, read `$?` on the next command, and commit only on 0.
