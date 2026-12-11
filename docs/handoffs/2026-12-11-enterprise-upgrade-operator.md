@@ -70,7 +70,7 @@ Thirteen proposals wait in the backlog (keys in the log); the hourly run asks th
 ```
 ~/.claude/bin/operator-tmux check
 cat ~/.local/state/deckterm-operator/listener.cmd   (the listener: ONE background command, new deadline)
-~/.claude/bin/recovery-card register docs/handoffs/2026-12-11-enterprise-upgrade-operator.md
+~/.claude/bin/recovery-card register "$PWD/docs/handoffs/2026-12-11-enterprise-upgrade-operator.md"
 ~/.claude/bin/owner-decisions note --kind milestone --session deckterm-operator --title "<hook>" --text-file <f> [--image-file F --image-alt "…"]
 ~/.claude/bin/owner-decisions status-line --session deckterm-operator --text-file <f>
 ~/.claude/bin/upkeep send --scope project:deckterm --listening deckterm-operator --status-title "<verdict>" --status-file status.txt [--dry-run]
