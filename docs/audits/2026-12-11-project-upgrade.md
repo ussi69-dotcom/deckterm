@@ -76,7 +76,7 @@ owner asked for, five hierarchy and density problems (H1 to H5) and 23 numbered 
   project are closed and none was answered "no".
 - **Model-release checklist.** No model name is pinned anywhere in the code. The only scheduled jobs are the backup
   timers. The one thing that goes stale with every agent release is the screen rules (R19).
-- **Pages.** The product was opened on two private instances with synthetic data: 22 screenshots at 1440 x 900
+- **Pages.** The product was opened on two private instances with synthetic data: 27 screenshots at 1440 x 900
   and 390 x 844 in `shots/` in the audit folder. The development service's own state was not touched. The phone
   views are an emulation in a desktop browser, not a physical phone.
 - **What touched live systems.** The install reader's `scripts/doctor.sh` run sent one read-only health request to
@@ -107,7 +107,7 @@ test cases that fail before and pass after, and checked again on a private insta
 | Defect | Evidence before | After |
 |---|---|---|
 | "Discard changes" for a file whose name has a space or a non-ASCII character answered success and left the file | `{"ok":true,"discarded":{"untracked":["\"with space.txt\""]}}`, file still present; a plain name was deleted | Both test names are discarded |
-| The git history route split fields on `|`, so a commit subject containing it shifted author and date; a negative limit returned every commit | Subject `init|pipe` came back as message `init`, author `pipe`, date `Dev` | Message `init|pipe`, right author and date; a negative limit returns one commit |
+| The git history route split fields on `\|`, so a commit subject containing it shifted author and date; a negative limit returned every commit | Subject `init\|pipe` came back as message `init`, author `pipe`, date `Dev` | Message `init\|pipe`, right author and date; a negative limit returns one commit |
 
 The fix takes effect on the development instance at its next service restart. One `git revert` undoes it.
 
@@ -115,7 +115,7 @@ The fix takes effect on the development instance at its next service restart. On
 
 | What I chose | The alternative | How to change it |
 |---|---|---|
-| The history route keeps `|` as its separator and reads the subject from both ends. What stays wrong: an author name that contains `|` still shifts into the message (no test covers it) | A separator that cannot occur in a subject. The root-owned broker allows this exact format string, so changing it would break history under OS isolation until the broker is reinstalled | Change it together with the broker |
+| The history route keeps `\|` as its separator and reads the subject from both ends. What stays wrong: an author name that contains `\|` still shifts into the message (no test covers it) | A separator that cannot occur in a subject. The root-owned broker allows this exact format string, so changing it would break history under OS isolation until the broker is reinstalled | Change it together with the broker |
 | A limit below 1 on the history route becomes 1 | Treat it as the default of 50 | One line |
 | Screenshots and the install dry run used private instances on spare ports with synthetic data | Drive the development instance | Nothing to undo |
 | This report carries no reproduction detail of unfixed security findings, because the repository is public | Put everything here | The detail is in the private annex in the audit folder |
@@ -325,7 +325,7 @@ tasks, the clipboard, uploads or offboarding), and nobody could work on it throu
 | M10 | Whether an admin may type into a member's terminal. Today the admin role implies attach and write everywhere, also into isolated shells | F12 | S | product decision |
 | M11 | Under isolation the real wall is each account's Unix permissions, not DeckTerm's allowed folders: groups, shared directories and network mounts on the company server have to match the grants (Codex) | by construction; not checked on any host | S | the server's admin |
 | M12 | Identity over time: a changed e-mail, a reused Unix account or a re-mapped user must not inherit the predecessor's history, settings or Trash (Codex) | no such test found; not checked further | S-M | |
-| M13 | The server never compares its own version with the installed broker's; on this host the installed broker is older than the repository's (reader's finding). Upgrade and rollback with different versions need a test (Codex) | F-list item 10 | S | |
+| M13 | The server never compares its own version with the installed broker's, so the two can drift apart unnoticed (reader's finding; detail in the annex). Upgrade and rollback with different versions need a test (Codex) | F-list item 10 | S | |
 
 The nine access-layer items of the November sweep (R7 a to i) are all still open and are folded into M1 to M9.
 
@@ -341,8 +341,11 @@ with sudo are refused and would need a second, unprivileged one).
 | B. Per-user Unix isolation as the company mode | Finish M2, M3, M5 and the admin screen on top of what CI already proves | A real boundary with the pieces that exist | Weeks; needs root once at install |
 | C. A container or virtual machine per user | New architecture | Strongest separation | Rejected in the July programme; months |
 
-**Recommendation: B**, with two questions to the owner: identity (M1) now, and M10 with it, because an admin who
-can type into anyone's shell changes the whole security model (Codex). What each audience
+**Recommendation: B.** Three questions go to the owner now. The first is A or B itself, since it decides who has to
+trust whom on the company server; either answer also brings the M2 guard (no second person without isolation unless
+the install declares a trusted team). The second is identity (M1). The third is M10, because an admin who can type
+into anyone's shell changes the whole security model (Codex); for M10 I recommend that an admin sees who runs what
+and can end a session, and can neither read nor type into a member's terminal. What each audience
 gets: the user keeps sessions through deploys and gets a real wall between colleagues; the developer gets one
 supported multi-user mode instead of two half-supported ones; an agent session gets a home that other people's
 sessions cannot read. Option A costs the user the wall; C costs the developer the whole design.
@@ -355,7 +358,7 @@ access. The browser boundary is strict (origin checks, a marker on every unsafe 
 self-hosted scripts). Shells no longer inherit the service's keys. The dependency audit is clean.
 
 **What is missing.** Reproduction detail of unfixed items is deliberately not in this public repository; it is in
-the audit folder on the host (`private-annex.md`, items S1 to S11).
+the audit folder on the host (`private-annex.md`, items S1 to S12).
 
 | # | Gap | Why it matters on a shared server | Size |
 |---|---|---|---|
@@ -430,7 +433,7 @@ sessions that run here, and from the routes reader's report:
    DeckTerm, shown in the Agents panel since November) get a status only while a page is polling and never a push.
 2. **Status that the agent reports itself** ((a), OSC 7501), so that a tool update does not blind the panel.
 3. **A read-only interface for agents:** list sessions with their state, read a screen as text, wait for "needs
-   you". Today there are 82 HTTP routes and none of this; `AGENTS.md` documents 17 of them. The October review
+   you". Today there are 83 HTTP routes and none of this; `AGENTS.md` documents 17 of them. The October review
    rejected an interface that can type into any terminal, and that still holds. Reading a screen is itself access
    to whatever is on it (Codex), so this needs a design with per-session consent, scoped tokens and audit rows
    before any code, and the owner's yes.
@@ -439,7 +442,7 @@ sessions that run here, and from the routes reader's report:
 ### (f) Polish: a more modern interface, better UX, a logo, motion
 
 **What I looked at.** The running product on a private instance with synthetic data, at 1440 x 900 and at phone
-width (390 x 844), 22 screenshots: `shots/` in the audit folder. A subagent measured the stylesheet (11,505
+width (390 x 844), 27 screenshots: `shots/` in the audit folder. A subagent measured the stylesheet (11,505
 lines) with a script. Three pictures go to the owner in Slack: a logo board, the main screen today against a
 proposed direction, and the first run today against a proposed one. Nothing visual was changed in the repository.
 
@@ -520,7 +523,7 @@ security test each wait for his answer (Codex: "without asking" was too broad).
 | R6 | Three places where a file can be lost: an upload with an existing name replaces the file silently; saving a file that changed on disk only says "close and reopen"; replace-in-files has no undo | E item 1 (verified: the old content was gone), G items 6 and 8 | Refuse and offer "keep both" or "replace, old one to Trash"; show a compare on conflict; snapshot before replace | Fix all three | S each |
 | R7 | Page-wide keyboard handlers act inside text fields: git shortcuts fire in the editor, Ctrl+Z is swallowed in every field; on a phone a latched Ctrl stays on while typing | F items 4 and 9 (not run in a browser) | One keyboard dispatcher that knows about editable targets | Do it | S-M |
 | R8 | Accessibility and dialogs: five dialogs lack dialog markup, symbol-only buttons, rows the keyboard cannot reach, muted text below the contrast minimum, 14 native browser pop-ups | G items 5-6 | One in-app dialog and a pass over the five surfaces | Do it with the visual work of (f) | M |
-| R9 | Documents that disagree with the code: `AGENTS.md` lists 17 of 82 routes; `docs/security-model.md` describes a start-up check that does not exist and an isolation gap that is closed; `deploy/README.md` describes a unit this host does not have; the Setup panel's hint about a new token is false; three stale code comments | A, C, D, E, G | Correct each with the area it belongs to | Do next, no answer needed | S |
+| R9 | Documents that disagree with the code: `AGENTS.md` lists 17 of 83 routes; `docs/security-model.md` describes a start-up check that does not exist and an isolation gap that is closed; `deploy/README.md` describes a unit this host does not have; the Setup panel's hint about a new token is false; three stale code comments | A, C, D, E, G | Correct each with the area it belongs to | Do next, no answer needed | S |
 | R10 | `backend/server.ts` is one file of 13,365 lines | D item 10, E item 10 | Staged split: git routes first (about 1,280 lines, no terminal state), settings and push, files, a validated configuration module, a terminal registry with one "end terminal" function, the lifecycle code last and word for word | Start with the git routes, after R3 is measured so that "nothing changed" can be shown (Codex). User: nothing changes. Developer: files that fit on a screen. Agent: files a model can hold at once. No audience pays | M per stage |
 | R11 | `TerminalManager` in `web/app.js` is one class of about 13,000 lines and 451 methods; two test files test a hand-copied version of its code that has already drifted | F items 3 and 10 | Seven-stage extraction, dead code first (about 400 lines), then the copied tests replaced by imports | Replace the copied tests first (Codex): without them a refactor cannot show that behaviour is kept. They are protected, so that is the owner's yes. Same three-audience effect as R10 | M per stage |
 | R12 | The API has no common error shape: 37 of 148 error answers carry a machine-readable reason; "already exists" is 400 in one route and 409 in two | E item 9 | One error helper, applied as each route group moves (R10) | With R10 | S-M |
