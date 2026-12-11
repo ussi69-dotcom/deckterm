@@ -1,0 +1,371 @@
+# First run and installer: implementation plan
+
+This is the second half of one plan. The design (the situation today, the options, the recommendation and the
+security invariants, with every internal name explained) is in [2026-12-12-first-run-and-installer-design.md](./2026-12-12-first-run-and-installer-design.md); read it first.
+
+## Implementation plan
+
+Rules for every slice: one slice, one commit (or a short series) on `dev`; tests that fail first; `bun x tsc
+--noEmit` and `bun run test:unit` green; every new `*.test.ts`/`*.test.js` registered in `package.json`'s
+`test:unit`; tests that need the foundation state run as their own chained `bun test` call and pin
+`DECKTERM_STATE_DIR`, `DECKTERM_PUBLISH_MODE` and `DECKTERM_LEGACY_NO_BOOTSTRAP` in setup. "Verify on dev" means
+a private instance on a spare port with its own short state folder, started with a clean environment and
+**without** the development flags, never the development or production service. Slices marked **[security]** get
+one independent review before they land. Production, real servers and repository settings are never touched.
+
+## Part 1: the first run inside the product
+
+### Slice 1. One start-up configuration check [security], size M
+
+- **Goal:** start-up reports every configuration problem at once, rejects unknown publish modes, and refuses a
+  configuration that cannot sign anyone in outside development.
+- **Files:** new `backend/startup-config.ts` (pure `validateStartupConfig(env, {host, port})` returning a list of
+  `{key, problem, fix}`, plus the table of publish modes and their sign-in sources); `backend/server.ts`
+  (`startOwnedWebServer` calls it instead of the sequential throws at `:12336-12379`); `backend/index.ts` (prints
+  the list as plain lines, exit 1, no stack trace for a configuration error); `README.md` and `.env.example`
+  (publish-mode text).
+- **Tests that fail first:**
+  - new `backend/startup-config.test.ts`: `CF_ACCESS_REQUIRED=1` alone yields three problems naming
+    `CF_ACCESS_TEAM_NAME`, `CF_ACCESS_AUD` and `TRUSTED_ORIGINS`; `DECKTERM_PUBLISH_MODE=cloudflare-acess`
+    yields "unknown publish mode" listing the valid ones; `nginx` with trusted origins and no development flags
+    yields "no sign-in source" naming `cloudflare-access`; the same with `DECKTERM_RUNTIME_ENV=development`
+    yields none; a complete `cloudflare-access` set yields none; `cloudflare-tunnel` on `0.0.0.0` without the
+    trust override yields the existing refusal; `DECKTERM_LEGACY_NO_BOOTSTRAP=1` outside development yields a
+    warning, not a refusal (it is ignored there today, and a refusal could stop a server that carries a stale value).
+  - `backend/startup-failure.test.ts`, new cases only: a process started with `CF_ACCESS_REQUIRED=1` alone exits
+    1 and its stderr names all three keys and contains no stack frame; the release driver's preflight environment
+    (`DECKTERM_PREFLIGHT=1` with a complete `cloudflare-access` set) still starts.
+- **Verify on dev:** start a private instance three ways: `CF_ACCESS_REQUIRED=1` alone (one message, three keys),
+  a typo in the mode (refused with the list), a complete `cloudflare-access` set with placeholder-free test values
+  (starts).
+- **Undo:** revert the commit; nothing is stored.
+
+### Slice 2. The token renews itself and never leaks [security], size M
+
+- **Goal:** while no owner exists, an expired or missing token is replaced at start-up or by one command; the page
+  learns the expiry; logs name the file, never the token.
+- **Files:** `backend/services/foundation-state.ts` (`ensureBootstrapToken`: replace an expired file atomically
+  while no owner exists; `bootstrapFirstAdmin`: constant-time comparison; return `tokenExpiresAt`);
+  `backend/server.ts` (status adds `tokenExpiresAt`; one start-up line
+  `[setup] first owner not created yet: open <origin> and paste the token from <path> (valid until <time>)`, or the
+  env_admin variant); new `scripts/setup-token.ts`; `web/setup-bootstrap.js` (correct recovery text, show the
+  expiry); `docs/upgrade-and-backup-runbook.md` (the token rule).
+- **Tests that fail first:**
+  - new `backend/foundation-bootstrap-token.test.ts` (own `bun test` call): a token file older than the lifetime
+    with no owner is replaced at initialisation, and the old value then answers `403 Invalid bootstrap token`; with
+    an owner, initialisation writes no file; a group-readable file is still refused as today; the status payload
+    has `tokenExpiresAt` and no field equal to the token; the start-up log line contains the path and not the token.
+  - new `scripts/setup-token.test.ts`: refuses when an owner exists; writes mode 0600 in a 0700 folder; prints the
+    path and expiry; with `--show` and a non-terminal output it refuses to print the token.
+  - `web/setup-bootstrap.test.js`, new cases: the hint names `bun scripts/setup-token.ts` and the expiry time;
+    an expired token produces "expired" wording with the renewal step.
+- **Verify on dev:** private instance with `DECKTERM_BOOTSTRAP_TOKEN_TTL_MS=2000`: wait, restart, see a new file
+  with a new modification time and the log line; the old value is refused, the new one works; `journalctl` is not
+  involved (private process), so the test greps the instance's own log for the token value and finds nothing.
+- **Undo:** revert; any token file written stays valid under the old rule until used or deleted.
+
+### Slice 3. The launcher asks for what is missing, size M
+
+- **Goal:** before an owner exists, the first screen is a two-step setup card; with no identity it explains why;
+  the page no longer creates a terminal by itself while setup is pending.
+- **Files:** `web/workspace-launcher.js` (pure `planLauncherSetup(status)` and its renderer branch);
+  `web/app.js` (fetch `/api/foundation/status` before the launcher; skip the automatic first terminal at
+  `:15578-15581` while bootstrap is pending; share one bootstrap call with the Setup panel's
+  `finishSetupBootstrap`); `web/feature-guide.js` (one line for the card); `web/styles.css` or the launcher's
+  style file.
+- **Tests that fail first:** `web/workspace-launcher.test.js`, new cases: a token-mode status gives steps "Paste
+  the one-time token" (with path and expiry) and a disabled "Open your first terminal"; an expired token gives the
+  renewal step; env_admin gives one button naming the identity; a bootstrapped status gives no setup plan (the
+  launcher is unchanged, so the existing cases stay green); a `401` gives the "could not sign you in" plan with the
+  reason code and no New terminal button.
+- **Verify on dev:** private instance in `cloudflare-access` mode behind the mock edge from the isolation e2e (or
+  a browser session with a test token), fresh state folder: the first screen shows the card; paste the token;
+  "Open your first terminal" opens one; reload shows the normal launcher. Screenshot at desktop and phone width.
+- **Undo:** revert; no stored data.
+
+### Slice 4. Every refusal on the screen, size S-M
+
+- **Goal:** no refusal is silent or a bare dialog: terminal creation and the other `alert()` sites show the reason
+  and the fixing action through the toast service.
+- **Files:** `web/access-denied.js` (add `401` "no identity", `429` rate limit, terminal cap, keep existing
+  cases); `web/app.js` (`createTerminal`: move the awaits at `:17577-17580` inside the `try`, replace
+  `alert` at `:17860` and `:17888` with a toast that carries "Finish setup" or "Open Setup" when the explainer asks
+  for it; the remaining `alert(` sites at `:4043`, `:4052`, `:10974`, `:11842`, `:11862`, `:19027`); the
+  `setup_required` overlay's "Open Setup" leads to the launcher card when bootstrap is pending.
+- **Tests that fail first:** `web/access-denied.test.js`, new cases for `401` with
+  `reason: "cloudflare_access_required"`, `429`, and the terminal-cap message, each with its action flag; a new
+  case in an existing web test (or a new `web/terminal-create-error.test.js` for a pure "plan the notice" helper)
+  asserting that a `403 bootstrap_required` yields a notice with the "Finish setup" action and never an empty text.
+  A census check: `grep -c "alert(" web/app.js` is 0 (added to `web/ci-config.test.js` style checks).
+- **Verify on dev:** private instance before setup: click New terminal, see the toast with the action; exhaust the
+  rate limit on a test instance and see the `429` text.
+- **Undo:** revert.
+
+### Slice 5. The doctor: all problems, the real port, one reader [security], size M
+
+- **Goal:** the product doctor and the command-line doctor use the slice 1 check, report the port the server is
+  really bound to, read the environment file as data, and check tmux.
+- **Files:** new `backend/env-file.ts` (one parser and one writer with systemd's quoting rules; the Setup
+  wizard's apply path at `backend/onboarding-doctor.ts:169-196` and `:1235-1320` uses it); new
+  `scripts/doctor.ts`; `scripts/doctor.sh` becomes a short wrapper that runs it (the product still calls this
+  path); `backend/onboarding-doctor.ts` (configured versus running port, tmux checks, unknown mode is an error);
+  `backend/server.ts` (write `runtime.json` 0600 after binding; status reports the bound port instead of the
+  fallback at `:4982`); `web/app.js` setup rows (show both ports when they differ); `docs/install-dedicated-server.md`
+  verify section.
+- **Tests that fail first:**
+  - new `backend/env-file.test.ts`: values with spaces, quotes and other shell-special characters are written and
+    read back exactly; the written form follows the single-quote rule of systemd.exec(5).
+  - new `scripts/doctor.test.ts`: a file with `CF_ACCESS_TEAM_NAME=your-team-name` and a missing audience prints
+    both as FAIL lines in one run; with no argument and no `runtime.json` it says so and does not probe port 4174;
+    `DECKTERM_DOCTOR_ENV` is honoured; a tmux below 3.4 on `PATH` is a FAIL; it writes nothing under `/tmp` with a
+    fixed name.
+  - `backend/onboarding-api.test.ts`, new case: when the file says one port and the server is bound to another,
+    `config.port` is the configured value, `runtime.port` the bound one, and a "port differs" warning exists.
+- **Verify on dev:** private instance on a spare port with a settings file that names another port: the Setup panel
+  and `bash scripts/doctor.sh` both show the difference; a placeholder file lists all problems in one run.
+- **Undo:** revert; delete `runtime.json` from the private state folder (harmless if left).
+
+## Part 2: one command that installs on a clean machine
+
+### Slice 6. One unit template, size S
+
+- **Goal:** one user-unit file that needs no editing replaces the hand-edited units, and the Setup wizard renders
+  from it.
+- **Files:** new `deploy/systemd/deckterm.service` (section 3.2 item 2); delete
+  `deploy/systemd/deckterm-prod.service.example`; convert `deploy/systemd/deckterm-tmux.service.example` to an
+  optional user unit with `%h` paths (not installed by default); `backend/onboarding-doctor.ts`
+  (`buildSystemdSnippet` at `:832-853` returns the template's text); `backend/deploy-artifacts.test.ts` (line 12
+  reads the new file; assertions unchanged; needs the operator's approval, see Design section 7);
+  `deploy/README.md` (user units; correct layout; no tmux system unit); new user-unit backup pair
+  `deploy/systemd/deckterm-backup.service` and `.timer` with `%h` paths for installer-made hosts (the
+  `ops/systemd/` files keep describing the current production host and are not changed).
+- **Tests that fail first:** new cases in `backend/deploy-artifacts.test.ts` (added, not changed): the new unit has
+  no `User=` line, has `WantedBy=default.target`, `KillMode=process`, `NoNewPrivileges=true`, and contains no
+  absolute home path; the wizard's snippet equals the template; the installer backup service uses `%h`. In CI, the
+  fresh-install job (slice 10) runs `systemd-analyze verify --user` on the installed unit.
+- **Verify on dev:** `systemd-analyze verify --user deploy/systemd/deckterm.service` from a scratch folder (no
+  install, no enable).
+- **Undo:** revert.
+
+### Slice 7. First-install mode of the release driver [security], size M
+
+- **Goal:** `deploy_release.sh --first-install <id>` installs the first release on a host with no state and no
+  `current` link, and cleans up completely when it fails.
+- **Files:** `scripts/deploy_release.sh` (flag parsing; the guarded branch described in Design 3.2 item 5; usage
+  text); `deploy/README.md`.
+- **Tests that fail first:** `backend/deploy-release.test.ts`, new cases only (it already runs the driver with
+  fake `systemctl` and fake health): "first install on an empty host promotes, records a schema contract and starts
+  the service"; "first install refuses when a state database exists"; "first install refuses when a current link
+  exists"; "a failed first install removes current and the release folder, and the same id deploys on retry";
+  "without the flag an empty host still fails at the backup as today" (pins the unchanged normal path).
+- **Verify on dev:** in a scratch folder with `DEPLOY_ROOT`, `SHARED_ENV`, a spare `TARGET_PORT` and
+  `CANDIDATE_PORT`, and a fake `SYSTEMCTL_BIN` that starts the server as a plain background process: first install
+  succeeds; a second run without the flag performs a normal upgrade with a backup.
+- **Undo:** revert. Production is unaffected: Deploy Main never passes the flag, and the driver change reaches
+  production only through a later promotion.
+
+### Slice 8. The installer and its root step [security], size L
+
+- **Goal:** `scripts/install.sh` sets up a clean machine as described in Design 3.2, with `--uninstall`,
+  `--purge`, `--adopt`, `--with-backup` and `--sudo`.
+- **Files:** new `scripts/install.sh` (checks for Bun, then runs the TypeScript part); new
+  `scripts/install.ts` (a pure `planInstall(facts, flags)` that returns the steps, plus the executor); new
+  `scripts/install-root.sh`; `.env.example` (default `cloudflare-access`, no host paths); a new
+  `.bun-version` or `package.json` `engines` field holding the pinned Bun version that CI, the installer and the
+  doctor read.
+- **Tests that fail first:**
+  - new `scripts/install.test.ts` (pure plan): refuses EUID 0; refuses an existing state database, settings file,
+    unit or `current` link (lists all that exist); `--adopt` plans no write to state; refuses `your-*` and
+    `example.com` values and unknown modes; refuses `cloudflare-tunnel` without `--single-tenant` and with
+    isolation; defaults `HOST=127.0.0.1`; picks a free port and candidate port; the root-step list is exactly
+    `tmux curl rsync`, `loginctl enable-linger <user>`, the needrestart file (plus the broker only with
+    isolation); the plan's printed text never contains a token; a second plan on an installed host is "nothing to do".
+  - new `scripts/install-exec.test.ts` (executor in a temporary home with fake `systemctl`, `loginctl` and the
+    driver): files land with modes 0700/0600; `install.json` has no secret keys; `--uninstall` keeps the state
+    folder and settings; `--uninstall --purge` refuses unless the typed path matches.
+- **Verify on dev:** run the executor in a scratch home (a temporary `HOME`) with fakes for `systemctl` and
+  `loginctl`, as the tests do; no real unit is installed on the development host.
+- **Undo:** revert; nothing is installed anywhere by this slice.
+
+### Slice 9. tmux version check and optional private build, size S
+
+- **Goal:** start-up and the doctor enforce tmux 3.4 or newer and warn about a client/server version split; a
+  documented script reproduces the private build.
+- **Files:** new `backend/tmux-version.ts` (parse `tmux -V`, including suffixes such as `3.8a`, `next-3.9`);
+  `backend/startup-config.ts` (fail below 3.4 when `TMUX_BACKEND=1`); `backend/onboarding-doctor.ts` (version and
+  split warning); new `scripts/build-tmux.sh` (the recipe of `docs/plans/2026-10-13-tmux-3.8-upgrade.md`, with the
+  release checksum pinned in the script; no root); `docs/install-dedicated-server.md` (supported versions).
+- **Tests that fail first:** new `backend/tmux-version.test.ts`: `tmux 3.4`, `tmux 3.8a`, `tmux next-3.9` parse;
+  `tmux 3.3a` is below the minimum; garbage is "unknown" (a warning, not a crash); `startup-config.test.ts` new
+  case for the minimum.
+- **Verify on dev:** private instance with a `PATH` whose first tmux is 3.4, then 3.8: the doctor shows each;
+  a fake `tmux` printing `tmux 3.2` makes start-up refuse.
+- **Undo:** revert.
+
+### Slice 10. A fresh-install test in CI, size M
+
+- **Goal:** CI proves on a fresh hosted Ubuntu 24.04 machine that the documented install works end to end and
+  survives a restart.
+- **Files:** new `scripts/fresh-install-e2e/run.sh` and `scripts/fresh-install-e2e/fresh-install.e2e.test.ts`
+  (reusing `scripts/isolation-e2e/mock-edge.ts` and its JWKS preload); `scripts/check-test-census.ts` (skip
+  `fresh-install-e2e/` the way it skips `isolation-e2e/`; it is a privileged test with its own harness);
+  `.github/workflows/ci.yml` (new job `fresh-install`, `needs: unit`, `ubuntu-24.04`, timeout 20 minutes).
+- **The run:** probe that a freshly created user's `systemctl --user` works after `loginctl enable-linger`, and
+  fail loudly if not; create the user; run `install-root.sh` and then `install.sh` from a `git archive` of the
+  commit (from slice 12 on, from the built release archive) in `cloudflare-access` mode; add the test-only preload
+  through a drop-in; then assert, in order: `systemd-analyze verify --user` passes; `KillMode` is `process`;
+  an unauthenticated request is `401`; an authenticated terminal request before setup is `403 bootstrap_required`;
+  `setup-token.ts --show` (run through a pseudo-terminal) gives a token that bootstraps the signed-in person; a
+  terminal opens and echoes over its WebSocket; `systemctl --user restart deckterm.service`; the same terminal is
+  listed and echoes again; a second `install.sh` reports nothing to do; `install.sh` on a host with state refuses;
+  a `nginx` configuration without a sign-in source refuses to start with the slice 1 message; the job log and the
+  user's journal do not contain the token value; `--uninstall` leaves the state folder.
+- **Tests that fail first:** the job itself, added before slices 6-8 are merged on a branch, fails at "install.sh not
+  found"; it goes green with them.
+- **Verify on dev:** run `run.sh` only on CI (it creates users and needs passwordless sudo); locally, run its pure
+  helper tests if any.
+- **Undo:** revert the workflow job and the folder.
+- **Optional extension (later, size S):** a second variant with the private tmux 3.8a build (cached), and a
+  Playwright check of the first-run card if extra headers reach the WebSocket.
+
+## Part 3: versioned releases
+
+### Slice 11. Version number and changelog, size S
+
+- **Goal:** the version is visible and changes with every release; every release has a changelog entry.
+- **Files:** `package.json` (`1.0.0-rc.1` at the first tag, then per release); `backend/server.ts`
+  (`/api/health` adds `version` from `package.json`; `release` unchanged); new `CHANGELOG.md` (Keep a
+  Changelog, with an Unreleased section summarising this plan's slices); new `scripts/check-release-metadata.ts`
+  and a CI step (unit job) that fails when `package.json`'s version has no heading in `CHANGELOG.md`;
+  `docs/operations-guide.md` (how to cut a release).
+- **Tests that fail first:** new `scripts/check-release-metadata.test.ts` (a missing heading fails, a present one
+  passes, "Unreleased" alone is fine on `dev`); `backend/health-allowlist.test.ts` stays unchanged and green; a new
+  case in an existing health test that `version` equals `package.json`'s version.
+- **Verify on dev:** private instance: `/api/health` shows `version`.
+- **Undo:** revert.
+
+### Slice 12. Release workflow: archive, checksums, attestation [security], size M
+
+- **Goal:** pushing a `v*` tag publishes `deckterm-<version>.tar.gz` with bundled runtime packages,
+  `SHA256SUMS` and a provenance attestation; the driver can install from such an archive without the registry.
+- **Files:** new `scripts/build-release.ts` (archive from `git archive` plus `bun install --production
+  --frozen-lockfile --ignore-scripts` output, `VERSION`, a manifest of file hashes); new
+  `.github/workflows/release.yml` (`on: push: tags: ['v*']`; permissions `contents: write`, `id-token: write`,
+  `attestations: write`; runs the unit gate, builds, attests, `gh release create`; no deploy step);
+  `scripts/deploy_release.sh` (when the incoming folder has the manifest: verify it, copy the bundled
+  `node_modules`, skip `bun install`; otherwise unchanged).
+- **Tests that fail first:** new `scripts/build-release.test.ts`: the archive has `node_modules` for exactly the
+  three runtime packages and their dependencies and nothing from `devDependencies`; it has `VERSION` and the
+  manifest; it has no `.env*`, `tests/`, `.github/` or `node_modules/.cache`; `SHA256SUMS` matches.
+  `backend/deploy-release.test.ts`, new cases: "an archive with a manifest deploys without running bun install";
+  "an archive whose manifest does not match its files is refused before promotion"; "a commit archive without a
+  manifest installs dependencies as before".
+- **Verify on dev:** build an archive locally into a scratch folder; deploy it with the slice 7 first-install into a
+  scratch `DEPLOY_ROOT` with the network disabled for the driver step (for example `env -i` with no proxy and a
+  bogus registry setting), and see it start.
+- **Undo:** revert; delete any test tag and draft release (the owner decides whether a real tag is pushed).
+
+### Slice 13. Upgrade and rollback for a server outside Deploy Main [security], size M
+
+- **Goal:** one command upgrades a server from a release (downloaded or copied in) and one command rolls back,
+  both reading `install.json`.
+- **Files:** new `scripts/upgrade.sh` (download or `--archive/--sums`; verify checksum; verify attestation when
+  `gh` exists, `--require-attestation` to make it mandatory; unpack into `incoming/<version>`; call the active
+  release's driver); new `scripts/rollback.sh` (reads `install.json`, calls `rollback_release.sh`);
+  `docs/upgrade-and-backup-runbook.md` (upgrade and rollback for installer-made hosts).
+- **Tests that fail first:** new `scripts/upgrade.test.ts` (fake archive, fake driver): a wrong checksum refuses and
+  leaves `incoming`, `releases` and `current` untouched; `--require-attestation` without `gh` refuses; a good
+  archive calls the **active** release's driver (never the incoming one's) with the port, candidate port and unit
+  from `install.json`; an already installed version is refused with a clear message; `rollback.sh` passes the right
+  environment to `rollback_release.sh`.
+- **Verify on dev:** in a scratch home: install release A with slice 8's executor and fakes, upgrade to B, roll back
+  to A; every step leaves `current` where the output says.
+- **Undo:** revert.
+
+### Slice 14. Documentation sweep, size S
+
+- **Goal:** the documents describe the one supported install and nothing host-specific.
+- **Files:** `docs/install-dedicated-server.md` (rewritten around `install.sh`, the root step, the first-run card,
+  the token rule, backups, upgrade, rollback, uninstall; Bun link to bun.com); `deploy/README.md` (installer layout
+  first; Deploy Main as the owner's own path); `README.md` (remove the host-specific runtime section and absolute
+  paths; publish-mode defaults match the code); `docs/operations-guide.md` (CI jobs list, branch protection text);
+  `.env.example` (isolation comment, no host paths).
+- **Tests that fail first:** `backend/deploy-artifacts.test.ts`, new cases: the install guide names
+  `scripts/install.sh`, `setup-token.ts` and `upgrade.sh`; no file under `deploy/`, `docs/install-dedicated-server.md`
+  or `.env.example` contains an absolute home path.
+- **Verify on dev:** read-through by a fresh agent session following only the guide in a scratch home with fakes.
+- **Undo:** revert.
+
+### Order and sizes at a glance
+
+| # | Slice | Part | Size | Security review |
+|---|---|---|---|---|
+| 1 | One start-up configuration check | first run | M | yes |
+| 2 | Token renews itself, never leaks | first run | M | yes |
+| 3 | Launcher asks for what is missing | first run | M | no |
+| 4 | Every refusal on the screen | first run | S-M | no |
+| 5 | Doctor: all problems, real port, one reader | first run | M | yes |
+| 6 | One unit template | installer | S | no |
+| 7 | Driver first-install mode | installer | M | yes |
+| 8 | Installer and root step | installer | L | yes |
+| 9 | tmux version check, optional build | installer | S | no |
+| 10 | Fresh-install CI job | installer | M | no |
+| 11 | Version and changelog | releases | S | no |
+| 12 | Release workflow and archive install | releases | M | yes |
+| 13 | Upgrade and rollback commands | releases | M | yes |
+| 14 | Documentation sweep | all | S | no |
+
+Slices 1-5 are independent of 6-14 except that 3 needs 2's `tokenExpiresAt`, 5 builds on 1, 8 needs 6 and 7,
+10 needs 8, 12 needs 7, and 13 needs 12. Rough total: four to six weeks of slices.
+
+## Needs a person
+
+| What | Who | Recommendation | What can be built before it arrives |
+|---|---|---|---|
+| Approve that slice 6 points one line of `backend/deploy-artifacts.test.ts` at the new template (assertions unchanged) | Owner or operator | Approve: the test then guards the unit that installs actually use | Everything else in slice 6 |
+| Run the new doctor once against production's settings before promoting slice 1 (agents may not read that file) | Owner | Do it at the promotion that carries slices 1 and 5 | All of part 1 |
+| Version scheme and first number; who pushes release tags | Owner | SemVer; `v1.0.0-rc.1` at the next promotion after slice 11; the operator pushes tags only on the owner's word | Slices 11-13 with test tags in a fork or scratch repository |
+| A licence file (README says MIT; there is none) | Owner | Add the MIT licence text the README already promises, before the first public release archive | Everything; the release workflow refuses to run without the file |
+| Default first-owner method in the installer | Owner | The token (works in every mode and proves control of the server); `--owner-email` as an option for Cloudflare Access | Both are built in slices 2 and 8 |
+| Dedicated service account on the company server | Owner with the company administrator | A dedicated account (for example `deckterm`) that runs only DeckTerm | Installer and CI use a freshly created user |
+| Root on the company server, once | Company administrator | Run `install-root.sh` as printed; with isolation also the broker install from the isolation plan | The CI job runs the same root step on every change |
+| Identity values | Company administrator | Entra ID values per the OIDC plan; for a Cloudflare rehearsal the Access team name and AUD tag | The mock Access edge in CI; the OIDC plan's mock provider |
+| Host name, DNS, TLS, tunnel or proxy, firewall | Company administrator | Keep DeckTerm on loopback behind the company's proxy or tunnel | Nothing depends on them until go-live |
+| Network rules: GitHub releases or copied archives; Bun source | Company administrator | Allow GitHub release downloads, or copy archives in and use `upgrade.sh --archive` | Offline upgrade is tested in slice 13 |
+| tmux on the company server | Owner | Distribution tmux 3.4 first; the private build only if a 3.8 feature is needed | Slice 9 supports both |
+
+## Out of scope
+
+- Company sign-in (Entra ID through OIDC): its own plan. This plan only leaves a row for it in the validator's
+  table of sign-in sources and an installer flag.
+- Per-user isolation that survives a restart, the second-person guard and the broker: their own plan. The installer
+  only calls the existing broker install in the root step when isolation is chosen.
+- A container image, a Debian package or an apt repository.
+- Deploying to more hosts from GitHub Actions; changing Deploy Main, production's units, layout or settings.
+- Automatic updates.
+- Moving the owner's current production server to the installer layout (possible later with `--adopt`; not part of
+  this work).
+- Signing archives with a project-held key (the GitHub attestation is used instead).
+- Host-pressure protection and the service command family borrowed from T3 Code beyond install, upgrade, rollback,
+  uninstall and doctor (audit item C6, later).
+
+## Open questions
+
+1. **Should `nginx` and `direct` stay as publish modes at all?** Recommended answer: keep `nginx` (it becomes
+   useful with OIDC behind a company proxy) but refuse it at start-up without a sign-in source; drop `direct` from
+   the installer and the wizard, and keep it only as a development value.
+2. **Token lifetime: keep one hour?** Recommended answer: yes. With automatic renewal at start-up and a one-line
+   renewal command, a longer lifetime gains nothing and keeps a usable secret on disk longer.
+3. **Release identity for installer-made hosts: version or commit?** Recommended answer: the version string
+   (`1.0.0-rc.1`) as the release folder name and `release` value, with the commit in `VERSION` and the changelog;
+   Deploy Main keeps commit names, unchanged.
+4. **Should Deploy Main later consume the release archive instead of its own commit archive?** Recommended answer:
+   yes, after two releases have been installed on a test host through `upgrade.sh`; not in this plan, because it
+   changes the production pipeline.
+5. **Should the installer fetch Bun itself?** Recommended answer: no. It checks for the pinned version and prints the
+   documented command; administrators often install runtimes their own way.
+6. **Should `runtime.json` live in the state folder or the runtime folder?** Recommended answer: the state folder
+   (0600), because the command-line doctor and agents already know where it is; it is rewritten at every start.
+7. **Does the fresh-install CI job run on every push or only on `dev` and `main` and pull requests?** Recommended
+   answer: on pull requests to `dev` and `main` and on pushes to `dev` and `main`, like the isolation job, to keep
+   feature-branch CI fast.

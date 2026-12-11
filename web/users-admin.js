@@ -258,11 +258,22 @@ function userRowHtml(row) {
     </tr>`;
 }
 
+// Refusals a person cannot act on from the reason code alone get a sentence.
+// team_requires_isolation: slice I1 of the isolation plan (M2).
+const ERROR_SENTENCES = {
+  team_requires_isolation:
+    "This server keeps everyone under one Unix account, so it does not add more people. The administrator can switch on per-user isolation, or declare a trusted team (DECKTERM_TRUSTED_TEAM=1).",
+};
+
 // Top-level panel renderer: view model (from buildUsersView) + transient
 // loading/error state -> a full HTML string for the panel. Pure/DOM-free.
 function usersAdminHtml(model, state = {}) {
   const errorHtml = state.error
-    ? `<p class="users-admin-error" role="alert">${esc(state.error)}</p>`
+    ? `<p class="users-admin-error" role="alert">${esc(
+        Object.hasOwn(ERROR_SENTENCES, state.error)
+          ? ERROR_SENTENCES[state.error]
+          : state.error,
+      )}</p>`
     : "";
   const loadingHtml = state.loading
     ? '<p class="users-admin-loading">Loading&hellip;</p>'

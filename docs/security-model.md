@@ -106,6 +106,18 @@ Out of scope in 1.0 (documented, not defended):
 | `cloudflare-tunnel`                                      | Forwarded email header, **unverified by the app** | **No — trusted-proxy single-tenant only** | Safe only when the app binds loopback and is reachable solely through the tunnel. Isolation mode treats these actors as unmapped (deny). |
 | legacy dev (`DECKTERM_RUNTIME_ENV=development`, CI/test) | None (`anonymous`)                                | No                                        | Dev/CI convenience; `DECKTERM_LEGACY_NO_BOOTSTRAP=1` bypass works only in these envs.                                                    |
 
+**A second person needs isolation or a declared trusted team.** With `DECKTERM_OS_ISOLATION`
+off, everyone DeckTerm serves runs as the one service account (§4), so the server refuses
+anything that adds a person: inviting a user (`POST /api/users`), a grant to anyone but the
+owner (`POST /api/grants`), and re-enabling a disabled user (`PATCH /api/users/:id`). Each
+refusal is HTTP 409 with reason `team_requires_isolation` and an audit deny row, written
+before any change. People who already exist keep working; disabling and revoking stay
+allowed. An administrator who accepts that every person may act as the service account sets
+`DECKTERM_TRUSTED_TEAM=1`; each boot with that setting writes one `team.trusted_declared`
+audit row and a log line. The guard does not apply under isolation (each person has their own
+Unix account) or under the development/CI legacy bypass (no authorization at all). Rule:
+`backend/services/team-guard.ts`; plan: `docs/plans/2026-12-12-isolation-survives-restart-design.md` §5.9.
+
 ### 5.1 Current browser, WebSocket, and transfer boundary
 
 This section describes current repository behavior. It is not a certification of an

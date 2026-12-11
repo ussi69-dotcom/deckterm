@@ -19,7 +19,7 @@ the security layer.
 1. **Multi-user is not yet a wall.** With per-user isolation off, which is how production runs, anyone who holds
    any grant has the power of the one service account. With it on, the wall holds in the tested scenarios, but
    every restart ends everybody's sessions. And only Cloudflare can sign people in. Parts (c) and (d).
-2. **A new server's first screen offers a button that silently fails.** The install is about 24 manual steps, the
+2. **A new server's first screen answers with a bare browser alert in internal words and no way forward.** The install is about 24 manual steps, the
    release tooling cannot do a first install, there are no versioned releases, and no test proves a fresh install
    works. Part (b), with a picture of today and of the proposed first run.
 3. **The product has no face of its own.** Its colours are GitHub's dark theme value for value, there is no logo
@@ -131,8 +131,9 @@ hierarchy and density problems on the pages, then the six answers the owner aske
 Ranked by how much a reader loses. Screenshots are in `shots/` in the audit folder.
 
 - **H1. A new server's first screen offers the one thing that cannot work.** (`f01`, `f04`, `f07`.) Before the
-  owner account exists, the page shows "No terminals open" and a green "New terminal". Clicking it changes nothing
-  on screen. What matters there, finishing setup, sits under More > Setup and appears only after "Check".
+  owner account exists, the page shows "No terminals open" and a green "New terminal". On load, and again on
+  every click, the browser shows a bare alert ("Failed to create terminal: DeckTerm foundation state exists, but no
+  admin has completed bootstrap yet.") and the page itself says nothing. What matters there, finishing setup, sits under More > Setup and appears only after "Check".
   Recommendation: the launcher shows the setup state and the one action that completes it (picture sent to the owner).
 - **H2. The toolbar gives sixteen controls the same weight.** (`d02`.) Panel toggle, New, layout, sounds, the
   tabs, the working-folder box, a folder button, Files, Git, Palette, More, IDE and three server meters share one
@@ -247,7 +248,10 @@ five findings were never in this repository.
 **What a first-time installer hits now.**
 
 1. **The first screen lies by omission (H1 below).** On a new server the page shows the ordinary "No terminals
-   open / New terminal". The button fails with no message on screen; the only trace is in the browser console.
+   open / New terminal". On load, and again on every click of the button, the browser shows a bare alert in internal
+   words ("... no admin has completed bootstrap yet"); nothing on the page points to the setup that would fix it.
+   (The first version of this report said the button fails with no message. That was wrong: the test browser had
+   dismissed the alert. A re-run with a dialog listener on 11 December shows it.)
 2. **About 24 manual steps and 6 to 8 hand-edited files** from a bare Ubuntu 24.04 to a published instance with
    backups; 8 need root, 4 happen in the Cloudflare dashboard, and the token must be used within an hour of the
    first start. The guide does not cover backups, upgrades, rollback, uninstall or the isolation helper.
@@ -274,7 +278,7 @@ five findings were never in this repository.
 | A. An install script and a first-run that finishes itself | One idempotent `scripts/install.sh` with checks; the launcher shows what setup still needs; a fresh-install test in CI; then versioned release archives and an `upgrade` command for a server that pulls releases itself | Uses the release layout and driver that already exist; each step is small and testable | Three slices of work |
 | B. A container image | Ship DeckTerm as an image | Familiar to operations teams | The product's job is the host's shells, users and tmux; a container fights all three |
 | C. A system package (.deb) | Native install and upgrade | The most "enterprise" form | Largest effort; needs a package repository; premature before A |
-| D. Fix the guide only | Rewrite the documents | Cheapest | The silent first screen and the missing first-install path stay |
+| D. Fix the guide only | Rewrite the documents | Cheapest | The dead-end first screen and the missing first-install path stay |
 
 **Recommendation: A, in three slices.** (1) The first run inside the product: the launcher says what is missing and
 lets the owner finish (picture below), failed actions say why, start-up reports every missing setting at once, and
