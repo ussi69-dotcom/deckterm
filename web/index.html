@@ -11,10 +11,9 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="DeckTerm" />
     <link rel="manifest" href="/manifest.webmanifest" />
-    <link
-      rel="icon"
-      href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='20' fill='%23238636'/><text x='50' y='68' font-size='50' text-anchor='middle' fill='white'>❯</text></svg>"
-    />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <!-- Nerd Font for terminal icons (Claude Code statusline, etc.) -->
     <link rel="stylesheet" href="/assets/jetbrains-mono-5.0.0-400.css" />
     <link rel="stylesheet" href="/assets/nerd-fonts-v3.4.0.css" />
@@ -45,6 +44,10 @@
             <i data-lucide="panel-left-close" class="agents-panel-toggle-hide"></i>
             <i data-lucide="panel-left-open" class="agents-panel-toggle-show"></i>
           </button>
+
+          <!-- Desktop: the brand mark, right after the Agents panel toggle.
+               Decorative only; web/brand-mark.js fills it. -->
+          <span class="toolbar-brand" data-brand-mark="22" aria-hidden="true"></span>
 
           <button
             id="toolbar-toggle"
@@ -952,6 +955,7 @@
     <script src="/search-overlay.js?v=20260611a"></script>
     <script src="/keyboard-shortcuts.js?v=20261012a"></script>
     <script src="/feature-guide.js?v=20261013a"></script>
+    <script src="/brand-mark.js?v=20261211a"></script>
     <script src="/workspace-launcher.js?v=20261012a"></script>
     <script src="/agent-overview.js?v=20261022a"></script>
     <script src="/task-signals.js?v=20260611a"></script>

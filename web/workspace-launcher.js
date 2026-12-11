@@ -48,6 +48,20 @@
     };
   }
 
+  function resolveBrandMarkSvg() {
+    if (typeof window !== "undefined" && window.BrandMark?.brandMarkSvg) {
+      return window.BrandMark.brandMarkSvg;
+    }
+    if (typeof require !== "undefined") {
+      try {
+        return require("./brand-mark").brandMarkSvg;
+      } catch {
+        // fall through
+      }
+    }
+    return null;
+  }
+
   function normalizeDir(value) {
     const text = String(value || "").trim();
     if (!text) return "";
@@ -328,11 +342,27 @@
 
   // ── DOM renderer (browser-only) ──────────────────────────────────────────────
 
+  // The lockup at the top of both cards: the one-colour mark and the word
+  // "deckterm", muted so it does not compete with the card's heading.
+  function renderLauncherBrand(el) {
+    const brand = el("div", "launcher-brand");
+    const markSvg = resolveBrandMarkSvg();
+    if (markSvg) {
+      const mark = el("span", "launcher-brand-mark");
+      mark.setAttribute("aria-hidden", "true");
+      mark.innerHTML = markSvg({ size: 28 });
+      brand.appendChild(mark);
+    }
+    brand.appendChild(el("span", "launcher-brand-word", "deckterm"));
+    return brand;
+  }
+
   // model.setup (from planLauncherSetup) replaces the whole card; its
   // handlers: { onFinishSetup(token), onOpenFirstTerminal(), onReload(),
   // onCopyCommand(text) } (no Copy button without the last one).
   function renderLauncherSetup(root, doc, setup, handlers, el) {
     const card = el("div", "launcher-card launcher-setup");
+    card.appendChild(renderLauncherBrand(el));
     const header = el("div", "launcher-header");
     header.appendChild(el("h2", "launcher-title", setup.title));
     if (setup.text) {
@@ -462,6 +492,7 @@
     }
 
     const card = el("div", "launcher-card");
+    card.appendChild(renderLauncherBrand(el));
     const header = el("div", "launcher-header");
     header.appendChild(el("h2", "launcher-title", "No terminals open"));
     header.appendChild(
