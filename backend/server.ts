@@ -238,6 +238,7 @@ import {
   setUserDisabled,
   setUserRole,
   setUserSettings,
+  userIdentitiesResolveToUser,
   upsertPushSubscription,
   listPushSubscriptionUserIds,
   writeAuditEvent,
@@ -4937,6 +4938,12 @@ async function requirePushNotificationUser(c: {
   | { ok: false; status: 403; reason: string }
 > {
   const actor = getCurrentActor(c);
+  // An e2e run's actor resolves to the host's own user below (its identity
+  // is the legacy one), after which the run prefix is gone: refuse it first,
+  // so a test never registers a device for real alerts.
+  if (getE2ERunIdFromActorId(actor.id)) {
+    return { ok: false, status: 403, reason: "e2e_run_actor" };
+  }
   const state = await getFoundationState();
   try {
     const canonical = resolveCanonicalOwnerId(state, actor);
@@ -6106,6 +6113,7 @@ async function operatorVisibleToPushUserId(
     edgeTrustedTunnel: isEdgeProtectedTunnelMode(process.env),
     bootstrapComplete: isBootstrapComplete(state),
     user: getFoundationUserById(state.db, userId),
+    identityResolvesToUser: userIdentitiesResolveToUser(state.db, userId),
     rootId,
     hasGrant: (capability, resourceType, resourceId) =>
       hasScopedGrant(state.db, {
@@ -9553,6 +9561,8 @@ export function createWebApp() {
     }
     const visible = [];
     for (const operator of operators) {
+      // A server that gave no answer this time has no pane to list.
+      if (!operator.cwd) continue;
       const access = await operatorFolderAccess(state, actor, operator.cwd, {
         audit: false,
       });

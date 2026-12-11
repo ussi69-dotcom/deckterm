@@ -16,7 +16,9 @@ import {
   revokeScopedCapability,
   setUserDisabled,
   setUserRole,
+  userIdentitiesResolveToUser,
 } from "./services/foundation-state";
+import { operatorVisibleToPushUser } from "./services/operator-alerts";
 
 const tempDirs: string[] = [];
 
@@ -1072,4 +1074,107 @@ test("CHECK constraint rejects a role outside owner/admin/member", async () => {
       .run("2026-07-03T13:00:00.000Z", "2026-07-03T13:00:00.000Z"),
   ).toThrow();
   state.db.close();
+});
+
+// An operator alert has no request, so it decides from the stored user id.
+// GET /api/operators decides from the sign-in (resolveUserForActor via the
+// canonical owner id, 403 identity_conflict on IdentityConflictError). The
+// two must agree: an alert only for a user id the listing resolves to.
+test("an operator alert goes only to a user id whose sign-in the listing accepts", async () => {
+  const stateDir = await createTempDir(".deckterm-alert-identity-");
+  const state = await initializeFoundationState({
+    stateDir,
+    allowedFileRoots: [],
+    env: {},
+    now: new Date("2026-12-11T12:00:00Z"),
+  });
+  const env = { CF_ACCESS_TEAM_NAME: "team.cloudflareaccess.com" };
+  const timestamp = "2026-12-11T12:00:00.000Z";
+  const listingAccepts = (actor: DeckTermActor, userId: string) => {
+    try {
+      return resolveUserForActor(state.db, actor, env)?.user.id === userId;
+    } catch (err) {
+      if (err instanceof IdentityConflictError) return false;
+      throw err;
+    }
+  };
+  const alertGoes = (userId: string) =>
+    operatorVisibleToPushUser({
+      legacyBypass: false,
+      edgeTrustedTunnel: false,
+      bootstrapComplete: true,
+      user: getFoundationUserById(state.db, userId),
+      identityResolvesToUser: userIdentitiesResolveToUser(state.db, userId),
+      rootId: "root_home",
+      hasGrant: () => false,
+    });
+
+  const actor: DeckTermActor = {
+    id: "cf-alert-sub",
+    email: "alert@example.com",
+    source: "cloudflare_access",
+  };
+  const { user } = createInvitedUser(state.db, {
+    provider: "cloudflare_access",
+    issuer: env.CF_ACCESS_TEAM_NAME,
+    subject: actor.id,
+    role: "admin",
+  });
+  expect(listingAccepts(actor, user.id)).toBe(true);
+  expect(alertGoes(user.id)).toBe(true);
+
+  // Another user's grandfathered row with the same sign-in key: the listing
+  // refuses this sign-in (identity_conflict), and neither user gets alerts.
+  const { user: other } = createInvitedUser(state.db, {
+    provider: "cloudflare_access",
+    issuer: "",
+    subject: "cf-alert-other",
+    role: "admin",
+  });
+  state.db
+    .query(
+      `INSERT INTO auth_identities
+        (id, provider, issuer, provider_subject, user_id, email, created_at, updated_at)
+       VALUES ('ident_alert_dual', 'cloudflare_access', '', ?, ?, NULL, ?, ?)`,
+    )
+    .run(actor.id, other.id, timestamp, timestamp);
+  expect(listingAccepts(actor, user.id)).toBe(false);
+  expect(alertGoes(user.id)).toBe(false);
+  expect(alertGoes(other.id)).toBe(false);
+
+  // The same user without the conflict gets the alert again.
+  state.db.query("DELETE FROM auth_identities WHERE id = 'ident_alert_dual'").run();
+  expect(listingAccepts(actor, user.id)).toBe(true);
+  expect(alertGoes(user.id)).toBe(true);
+  expect(alertGoes(other.id)).toBe(true);
+
+  // A grandfathered users row whose id another user's identity holds as its
+  // subject: that sign-in resolves to the other user, never to this row.
+  state.db
+    .query(
+      `INSERT INTO users (id, email, display_name, role, disabled, created_at, updated_at)
+       VALUES ('cf-shadowed', NULL, NULL, 'admin', 0, ?, ?)`,
+    )
+    .run(timestamp, timestamp);
+  const { user: holder } = createInvitedUser(state.db, {
+    provider: "cloudflare_access",
+    issuer: env.CF_ACCESS_TEAM_NAME,
+    subject: "cf-shadowed-holder",
+    role: "admin",
+  });
+  state.db
+    .query("UPDATE auth_identities SET provider_subject = 'cf-shadowed' WHERE user_id = ?")
+    .run(holder.id);
+  const shadowedActor: DeckTermActor = {
+    id: "cf-shadowed",
+    email: "shadowed@example.com",
+    source: "cloudflare_access",
+  };
+  expect(listingAccepts(shadowedActor, "cf-shadowed")).toBe(false);
+  expect(alertGoes("cf-shadowed")).toBe(false);
+  expect(listingAccepts(shadowedActor, holder.id)).toBe(true);
+  expect(alertGoes(holder.id)).toBe(true);
+
+  // No such user: no alert.
+  expect(userIdentitiesResolveToUser(state.db, "user_missing")).toBe(false);
 });

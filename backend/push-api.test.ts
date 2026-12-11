@@ -6,6 +6,7 @@ import {
   initializeFoundationState,
   listPushSubscriptionsForUser,
 } from "./services/foundation-state";
+import { E2E_RUN_COOKIE_NAME } from "./services/foundation-actors";
 
 const keys = [
   "DECKTERM_STATE_DIR",
@@ -131,4 +132,56 @@ test("push API stores only the canonical caller subscription and never echoes se
     }),
   );
   expect(deniedWrite.status).toBe(403);
+});
+
+// Runs after the test above, on the same server module and state dir.
+test("an e2e run actor cannot register a device under the host's user", async () => {
+  const runId = "0123456789abcdef0123456789abcdef";
+  const db = await initializeFoundationState({
+    stateDir,
+    allowedFileRoots: [stateDir],
+    env: process.env,
+  });
+  db.db.query(`UPDATE users SET disabled = 0 WHERE id = 'anonymous'`).run();
+  const before = listPushSubscriptionsForUser(db.db, "anonymous").length;
+  db.db.close();
+
+  const { createWebApp } = await import("./server");
+  const app = createWebApp();
+  const cookie = `${E2E_RUN_COOKIE_NAME}=${runId}`;
+  const subscription = {
+    endpoint: "https://push.example.test/e2e-run-device",
+    expirationTime: null,
+    keys: {
+      p256dh: Buffer.alloc(65, 5).toString("base64url"),
+      auth: Buffer.alloc(16, 6).toString("base64url"),
+    },
+  };
+  const subscribe = await app.fetch(
+    new Request("http://127.0.0.1:4174/api/notifications/push", {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie },
+      body: JSON.stringify({ subscription }),
+    }),
+  );
+  expect(subscribe.status).toBe(403);
+  expect(((await subscribe.json()) as { reason: string }).reason).toBe("e2e_run_actor");
+  const probe = await app.fetch(
+    new Request("http://127.0.0.1:4174/api/notifications/push", {
+      headers: { cookie },
+    }),
+  );
+  expect(await probe.json()).toEqual({
+    configured: false,
+    publicKey: null,
+    available: false,
+  });
+
+  const check = await initializeFoundationState({
+    stateDir,
+    allowedFileRoots: [stateDir],
+    env: process.env,
+  });
+  expect(listPushSubscriptionsForUser(check.db, "anonymous")).toHaveLength(before);
+  check.db.close();
 });

@@ -211,9 +211,26 @@ export type OperatorInfo = {
   agentStatusRule: string | null;
   agentRulesVersion: string | null;
   lastActivityAt: number;
+  /**
+   * Set when this look could not read the operator: its pane list or the
+   * process table gave no answer (could not start, timed out). The other
+   * fields are then not a fresh observation, and a row without a pane has
+   * an empty `cwd` and is not listed. Absent on a normal read.
+   */
+  unreadable?: true;
 };
 
-export type OperatorRunResult = { ok: boolean; stdout: string };
+export type OperatorRunResult = {
+  ok: boolean;
+  stdout: string;
+  /**
+   * The command never ran to an exit of its own (could not start, was killed
+   * at the time limit, its output could not be read): no answer either way,
+   * unlike a non-zero exit, where tmux itself answered (no server, no such
+   * session).
+   */
+  unanswered?: true;
+};
 export type OperatorEntryStat = { isSocket: boolean; uid: number; mode?: number };
 
 /**
@@ -285,7 +302,15 @@ export async function probeOperator(
   deps: Pick<OperatorDiscoveryDeps, "config" | "run">,
   name: string,
 ): Promise<OperatorPane | null> {
-  if (!isValidOperatorName(name)) return null;
+  return (await probeOperatorPane(deps, name)).pane;
+}
+
+/** probeOperator, telling "tmux gave no answer" (`unanswered`) from "not running". */
+async function probeOperatorPane(
+  deps: Pick<OperatorDiscoveryDeps, "config" | "run">,
+  name: string,
+): Promise<{ pane: OperatorPane | null; unanswered: boolean }> {
+  if (!isValidOperatorName(name)) return { pane: null, unanswered: false };
   const result = await deps.run([
     deps.config.tmuxBin,
     "-S",
@@ -296,8 +321,8 @@ export async function probeOperator(
     "-F",
     OPERATOR_PANE_FORMAT,
   ]);
-  if (!result.ok) return null;
-  return parseOperatorPanes(result.stdout);
+  if (!result.ok) return { pane: null, unanswered: Boolean(result.unanswered) };
+  return { pane: parseOperatorPanes(result.stdout), unanswered: false };
 }
 
 /**
@@ -311,14 +336,29 @@ export async function discoverOperators(
   const names = await listOperatorCandidates(deps);
   if (!names.length) return [];
   const panes = await Promise.all(
-    names.map(async (name) => ({ name, pane: await probeOperator(deps, name) })),
+    names.map(async (name) => ({ name, ...(await probeOperatorPane(deps, name)) })),
   );
+  // A socket whose server gave no answer this time: not listed, but kept as
+  // an unreadable row so a watcher does not take it for a stopped operator.
+  const unanswered: OperatorInfo[] = panes
+    .filter((entry) => entry.pane === null && entry.unanswered)
+    .map(({ name }) => ({
+      name,
+      cwd: "",
+      agentName: null,
+      agentStatus: null,
+      agentStatusRule: null,
+      agentRulesVersion: null,
+      lastActivityAt: 0,
+      unreadable: true,
+    }));
   const live = panes.filter(
-    (entry): entry is { name: string; pane: OperatorPane } => entry.pane !== null,
+    (entry): entry is { name: string; pane: OperatorPane; unanswered: boolean } =>
+      entry.pane !== null,
   );
-  if (!live.length) return [];
+  if (!live.length) return unanswered;
   const snapshot = await deps.processSnapshot().catch(() => null);
-  return Promise.all(
+  const read = await Promise.all(
     live.map(async ({ name, pane }) => {
       const tree =
         snapshot && pane.pid > 0 ? collectProcessTreeArgs(snapshot, pane.pid) : [];
@@ -332,6 +372,11 @@ export async function discoverOperators(
         agentRulesVersion: null,
         lastActivityAt: pane.activityAt,
       };
+      // No process table, or one without the pane's own process (ps failed
+      // or printed nothing): whether an agent runs is unknown, not "none".
+      if (!snapshot || (pane.pid > 0 && !snapshot.argsByPid.has(pane.pid))) {
+        info.unreadable = true;
+      }
       if (!agent) return info;
       const capture = await deps.run([
         deps.config.tmuxBin,
@@ -359,6 +404,7 @@ export async function discoverOperators(
       return info;
     }),
   );
+  return [...read, ...unanswered];
 }
 
 /** One discovery at a time, its result shared for `ttlMs`. Failures are not cached. */
@@ -409,9 +455,11 @@ export async function runOperatorArgv(
       env,
     });
   } catch {
-    return { ok: false, stdout: "" };
+    return { ok: false, stdout: "", unanswered: true };
   }
+  let timedOut = false;
   const timer = setTimeout(() => {
+    timedOut = true;
     try {
       proc.kill("SIGKILL");
     } catch {
@@ -423,9 +471,10 @@ export async function runOperatorArgv(
       new Response(proc.stdout as ReadableStream).text(),
       proc.exited,
     ]);
-    return code === 0 ? { ok: true, stdout } : { ok: false, stdout: "" };
+    if (code === 0) return { ok: true, stdout };
+    return timedOut ? { ok: false, stdout: "", unanswered: true } : { ok: false, stdout: "" };
   } catch {
-    return { ok: false, stdout: "" };
+    return { ok: false, stdout: "", unanswered: true };
   } finally {
     clearTimeout(timer);
   }

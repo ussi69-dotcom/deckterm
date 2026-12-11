@@ -296,6 +296,47 @@ describe("discovery", () => {
     ]);
   });
 
+  test("a pane list or process table that gives no answer is unreadable, not gone", async () => {
+    const deps = fakeDeps({
+      entries: {
+        "op-a": { isSocket: true, uid: 7 },
+        "op-mute": { isSocket: true, uid: 7 },
+        "op-stale": { isSocket: true, uid: 7 },
+      },
+      panes: { a: "1\t100\t1794692428\t/home/u/proj\ta" },
+      screens: { a: "… WORK …" },
+    });
+    const run = deps.run;
+    deps.run = async (argv) =>
+      argv.includes("=mute:") ? { ok: false, stdout: "", unanswered: true } : run(argv);
+    deps.processSnapshot = async () => {
+      throw new Error("ps could not run");
+    };
+    const list = await discoverOperators(deps);
+    // A non-zero exit (op-stale) is tmux's answer: dropped, as before.
+    expect(list.map((o) => o.name)).toEqual(["a", "mute"]);
+    expect(list[0]).toMatchObject({ name: "a", cwd: "/home/u/proj", agentName: null, unreadable: true });
+    expect(list[1]).toEqual({
+      name: "mute",
+      cwd: "",
+      agentName: null,
+      agentStatus: null,
+      agentStatusRule: null,
+      agentRulesVersion: null,
+      lastActivityAt: 0,
+      unreadable: true,
+    });
+  });
+
+  test("a command killed at its time limit or unable to start gives no answer", async () => {
+    const slow = await runOperatorArgv(["/bin/sleep", "5"], { timeoutMs: 50 });
+    expect(slow).toEqual({ ok: false, stdout: "", unanswered: true });
+    const missing = await runOperatorArgv(["/nonexistent/deckterm-no-such-binary"]);
+    expect(missing).toEqual({ ok: false, stdout: "", unanswered: true });
+    // A command that exits non-zero on its own did answer.
+    expect(await runOperatorArgv(["/bin/false"])).toEqual({ ok: false, stdout: "" });
+  });
+
   test("the cache shares one discovery and expires", async () => {
     let runs = 0;
     let clock = 0;

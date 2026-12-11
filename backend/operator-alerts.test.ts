@@ -30,12 +30,21 @@ function fakeOperatorHost() {
     screen: string;
     running: boolean;
     agent: boolean;
+    /** `ps` cannot be read (the process table gives no answer). */
+    psFails: boolean;
+    /** `ps` ran but printed nothing. */
+    psEmpty: boolean;
+    /** `list-panes` gives no answer (could not start, timed out). */
+    panesUnanswered: boolean;
     calls: string[][];
     deps: OperatorDiscoveryDeps;
   } = {
     screen: "IDLE",
     running: true,
     agent: true,
+    psFails: false,
+    psEmpty: false,
+    panesUnanswered: false,
     calls,
     deps: {
       config,
@@ -45,6 +54,7 @@ function fakeOperatorHost() {
       run: async (argv: string[]) => {
         calls.push(argv);
         if (argv.includes("list-panes")) {
+          if (host.panesUnanswered) return { ok: false, stdout: "", unanswered: true };
           return host.running
             ? { ok: true, stdout: "1\t100\t1794692428\t/home/u/proj\top1" }
             : { ok: false, stdout: "" };
@@ -52,13 +62,16 @@ function fakeOperatorHost() {
         if (argv.includes("capture-pane")) return { ok: true, stdout: host.screen };
         return { ok: false, stdout: "" };
       },
-      processSnapshot: async () =>
-        parseProcessTable(
+      processSnapshot: async () => {
+        if (host.psFails) throw new Error("ps could not run");
+        if (host.psEmpty) return parseProcessTable("");
+        return parseProcessTable(
           (host.agent
             ? ["100 1 bash -lc x", "101 100 claude -n op1"]
             : ["100 1 bash -lc x"]
           ).join("\n"),
-        ),
+        );
+      },
       evaluate: (_agent, input) => {
         const state = input.screen.includes("BLOCKED")
           ? "blocked"
@@ -84,22 +97,30 @@ function fakeOperatorHost() {
 }
 
 function harness({
-  recipients = ["owner"],
+  recipients = async () => ["owner"],
   mayView = async () => true,
+  send,
+  sendTimeoutMs,
 }: {
-  recipients?: string[];
+  recipients?: () => Promise<string[]>;
   mayView?: (userId: string, operator: OperatorInfo) => Promise<boolean>;
+  send?: (userId: string, operator: OperatorInfo) => Promise<void>;
+  sendTimeoutMs?: number;
 } = {}) {
   const host = fakeOperatorHost();
   const sent: Array<{ userId: string; name: string }> = [];
-  const alerts = createOperatorBlockedAlerts({
-    discover: () => discoverOperators(host.deps),
-    recipients: async () => recipients,
-    mayView,
-    send: async (userId, operator) => {
-      sent.push({ userId, name: operator.name });
+  const alerts = createOperatorBlockedAlerts(
+    {
+      discover: () => discoverOperators(host.deps),
+      recipients,
+      mayView,
+      send: async (userId, operator) => {
+        sent.push({ userId, name: operator.name });
+        if (send) await send(userId, operator);
+      },
     },
-  });
+    sendTimeoutMs === undefined ? {} : { sendTimeoutMs },
+  );
   return { host, sent, alerts };
 }
 
@@ -174,7 +195,7 @@ describe("operator blocked alerts", () => {
   test("none for a receiver who may not see that operator", async () => {
     const asked: string[] = [];
     const { host, sent, alerts } = harness({
-      recipients: ["owner", "member"],
+      recipients: async () => ["owner", "member"],
       mayView: async (userId, operator) => {
         asked.push(`${userId}:${operator.name}`);
         return userId === "owner";
@@ -225,6 +246,118 @@ describe("operator blocked alerts", () => {
     expect(discovers).toBe(1);
   });
 
+  test("a read that fails during a wait does not announce the same wait twice", async () => {
+    const { host, sent, alerts } = harness();
+    host.screen = "BLOCKED";
+    await alerts.tick();
+    expect(sent).toHaveLength(1);
+    // The process table cannot be read: whether the agent runs is unknown.
+    host.psFails = true;
+    await alerts.tick();
+    host.psFails = false;
+    await alerts.tick();
+    expect(sent).toHaveLength(1);
+    // ps ran but printed nothing: the pane's own process is missing from it.
+    host.psEmpty = true;
+    await alerts.tick();
+    host.psEmpty = false;
+    await alerts.tick();
+    expect(sent).toHaveLength(1);
+    // The operator's tmux gives no answer: unknown, not "stopped".
+    host.panesUnanswered = true;
+    await alerts.tick();
+    host.panesUnanswered = false;
+    await alerts.tick();
+    expect(sent).toHaveLength(1);
+    // A conclusive end still ends the episode.
+    host.screen = "WORK";
+    await alerts.tick();
+    host.screen = "BLOCKED";
+    await alerts.tick();
+    expect(sent).toHaveLength(2);
+  });
+
+  test("an error while loading the recipients is retried on the next pass, once", async () => {
+    let calls = 0;
+    const { host, sent, alerts } = harness({
+      recipients: async () => {
+        calls += 1;
+        if (calls === 1) throw new Error("database busy");
+        return ["owner"];
+      },
+    });
+    host.screen = "BLOCKED";
+    await alerts.tick().catch(() => {});
+    expect(sent).toEqual([]);
+    await alerts.tick();
+    expect(sent).toEqual([{ userId: "owner", name: "op1" }]);
+    await alerts.tick();
+    expect(sent).toHaveLength(1);
+  });
+
+  test("an error while deciding one recipient retries only the undecided ones", async () => {
+    let memberAsks = 0;
+    const { host, sent, alerts } = harness({
+      recipients: async () => ["owner", "member"],
+      mayView: async (userId) => {
+        if (userId === "member" && ++memberAsks === 1) throw new Error("grant read failed");
+        return true;
+      },
+    });
+    host.screen = "BLOCKED";
+    await alerts.tick().catch(() => {});
+    expect(sent).toEqual([{ userId: "owner", name: "op1" }]);
+    await alerts.tick();
+    await alerts.tick();
+    expect(sent).toEqual([
+      { userId: "owner", name: "op1" },
+      { userId: "member", name: "op1" },
+    ]);
+  });
+
+  test("a failed send to one device is not sent again", async () => {
+    const { host, sent, alerts } = harness({
+      send: async () => {
+        throw new Error("push service refused");
+      },
+    });
+    host.screen = "BLOCKED";
+    await alerts.tick();
+    await alerts.tick();
+    expect(sent).toHaveLength(1);
+  });
+
+  test("a send that never finishes holds the pass only up to the time limit", async () => {
+    const { host, sent, alerts } = harness({
+      recipients: async () => ["slow", "owner"],
+      send: (userId) =>
+        userId === "slow" ? new Promise<void>(() => {}) : Promise.resolve(),
+      sendTimeoutMs: 30,
+    });
+    host.screen = "BLOCKED";
+    const started = Date.now();
+    const outcome = await Promise.race([
+      alerts.tick().then(() => "done"),
+      Bun.sleep(1_000).then(() => "stuck"),
+    ]);
+    expect(outcome).toBe("done");
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(sent).toEqual([
+      { userId: "slow", name: "op1" },
+      { userId: "owner", name: "op1" },
+    ]);
+    // The next pass is not held either, and the slow device is not retried.
+    host.screen = "WORK";
+    await alerts.tick();
+    host.screen = "BLOCKED";
+    const again = await Promise.race([
+      alerts.tick().then(() => "done"),
+      Bun.sleep(1_000).then(() => "stuck"),
+    ]);
+    expect(again).toBe("done");
+    expect(sent).toHaveLength(4);
+  });
+
   test("the server-side poll interval is a named constant of a few seconds", () => {
     expect(OPERATOR_ALERT_POLL_INTERVAL_MS).toBeGreaterThanOrEqual(2_000);
     expect(OPERATOR_ALERT_POLL_INTERVAL_MS).toBeLessThanOrEqual(30_000);
@@ -263,6 +396,7 @@ describe("who receives an operator alert", () => {
     edgeTrustedTunnel: false,
     bootstrapComplete: true,
     user: { role: "owner" as const, disabled: false },
+    identityResolvesToUser: true,
     rootId: "root_home",
     hasGrant: () => false,
   };
@@ -287,6 +421,13 @@ describe("who receives an operator alert", () => {
     expect(operatorVisibleToPushUser({ ...base, bootstrapComplete: false })).toBe(false);
     expect(operatorVisibleToPushUser({ ...base, rootId: null })).toBe(false);
     expect(operatorVisibleToPushUser({ ...base, legacyBypass: true, rootId: null })).toBe(false);
+  });
+
+  test("not a user whose recorded identity does not resolve to exactly that user", () => {
+    expect(operatorVisibleToPushUser({ ...base, identityResolvesToUser: false })).toBe(false);
+    expect(
+      operatorVisibleToPushUser({ ...base, identityResolvesToUser: false, edgeTrustedTunnel: true }),
+    ).toBe(false);
   });
 
   test("the legacy and edge-trusted modes see what GET /api/operators shows them", () => {
