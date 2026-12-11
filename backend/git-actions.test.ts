@@ -1041,3 +1041,62 @@ test("status leaves out a name that is not valid UTF-8 instead of a lossy path",
     await rm(join(repo, "plain-next.txt"), { force: true });
   }
 });
+
+test("discard handles names git would quote (space, non-ASCII) for untracked and tracked files", async () => {
+  await writeFile(join(repo, "tracked space.txt"), "committed\n");
+  await git(repo, "add", "tracked space.txt");
+  await git(repo, "commit", "-m", "add tracked space");
+  await writeFile(join(repo, "tracked space.txt"), "dirty\n");
+  await writeFile(join(repo, "with space.txt"), "tmp\n");
+  await writeFile(join(repo, "příloha.txt"), "tmp\n");
+  const res = await post("/api/git/discard", {
+    cwd: repo,
+    paths: ["tracked space.txt", "with space.txt", "příloha.txt"],
+    confirm: true,
+  });
+  expect(res.status).toBe(200);
+  const data = (await res.json()) as any;
+  expect(data.ok).toBe(true);
+  expect(data.discarded.tracked).toEqual(["tracked space.txt"]);
+  expect([...data.discarded.untracked].sort()).toEqual(
+    ["příloha.txt", "with space.txt"].sort(),
+  );
+  expect(await Bun.file(join(repo, "with space.txt")).exists()).toBe(false);
+  expect(await Bun.file(join(repo, "příloha.txt")).exists()).toBe(false);
+  expect(await readFile(join(repo, "tracked space.txt"), "utf8")).toBe(
+    "committed\n",
+  );
+});
+
+test("log keeps a subject that contains | intact, with the right author and date", async () => {
+  await git(repo, "commit", "--allow-empty", "-m", "init|pipe | more");
+  const res = await getJson(
+    `/api/git/log?cwd=${encodeURIComponent(repo)}&limit=1`,
+  );
+  expect(res.status).toBe(200);
+  const data = (await res.json()) as any;
+  expect(data.commits.length).toBe(1);
+  const [commit] = data.commits;
+  expect(commit.message).toBe("init|pipe | more");
+  expect(commit.author).toBe("DeckTerm Test");
+  expect(commit.date).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+  expect(commit.fullHash).toBe((await git(repo, "rev-parse", "HEAD")).trim());
+  expect(commit.fullHash.startsWith(commit.hash)).toBe(true);
+});
+
+test("log with a negative limit does not return more than the default 50 commits", async () => {
+  const total = Number((await git(repo, "rev-list", "--count", "HEAD")).trim());
+  for (let i = total; i <= 55; i++) {
+    await git(repo, "commit", "--allow-empty", "-q", "-m", `filler ${i}`);
+  }
+  expect(
+    Number((await git(repo, "rev-list", "--count", "HEAD")).trim()),
+  ).toBeGreaterThan(50);
+  const res = await getJson(
+    `/api/git/log?cwd=${encodeURIComponent(repo)}&limit=-5`,
+  );
+  expect(res.status).toBe(200);
+  const data = (await res.json()) as any;
+  expect(data.commits.length).toBeGreaterThan(0);
+  expect(data.commits.length).toBeLessThanOrEqual(50);
+});

@@ -11685,7 +11685,11 @@ export function createWebApp() {
   // GET /api/git/log?cwd=...&limit=50&path= (path = per-file history)
   app.get("/api/git/log", async (c) => {
     const cwd = c.req.query("cwd") || process.env.HOME;
-    const limit = parseInt(c.req.query("limit") || "50");
+    const parsedLimit = parseInt(c.req.query("limit") || "50");
+    // A negative --max-count means "no limit" to git: clamp to 1..200.
+    const limit = Number.isNaN(parsedLimit)
+      ? 50
+      : Math.max(1, Math.min(parsedLimit, 200));
     const path = c.req.query("path");
 
     const g = await resolveGitCwd(c, cwd);
@@ -11700,7 +11704,7 @@ export function createWebApp() {
     try {
       const args = [
         "log",
-        `--max-count=${Math.min(limit, 200)}`,
+        `--max-count=${limit}`,
         "--format=%h|%H|%s|%an|%aI",
         "--graph",
         "--",
@@ -11718,14 +11722,17 @@ export function createWebApp() {
           const graph = graphMatch ? graphMatch[1] : "";
           const data = graphMatch ? graphMatch[2] : line;
 
+          // The isolation broker allowlists this format string verbatim, so
+          // it keeps "|". Hashes and the ISO date never hold one: the subject
+          // is everything between the second "|" and the last two fields.
           const parts = data.split("|");
           if (parts.length >= 5) {
             return {
               hash: parts[0],
               fullHash: parts[1],
-              message: parts[2],
-              author: parts[3],
-              date: parts[4],
+              message: parts.slice(2, -2).join("|"),
+              author: parts[parts.length - 2],
+              date: parts[parts.length - 1],
               graph: graph.trim(),
             };
           }
@@ -11940,9 +11947,12 @@ export function createWebApp() {
         400,
       );
     }
+    // -z: names arrive raw; without it git C-quotes a name with a space or
+    // a non-ASCII character and restore/clean would get the quoted text.
     const status = await runGit(g.git, [
       "status",
       "--porcelain",
+      "-z",
       "--",
       ...paths,
     ]);
@@ -11954,10 +11964,11 @@ export function createWebApp() {
     }
     const untracked: string[] = [];
     const tracked: string[] = [];
-    for (const line of status.output.split("\n")) {
-      if (line.length < 3) continue;
-      const path = line.substring(3).trim();
-      (line.startsWith("??") ? untracked : tracked).push(path);
+    // A rename record contributes only its new path: the old one is gone
+    // from the index, so `restore --worktree` would reject it.
+    for (const { rawStatus, path } of parseGitStatusPorcelainZ(status.output)
+      .entries) {
+      (rawStatus === "??" ? untracked : tracked).push(path);
     }
     if (tracked.length > 0) {
       const res = await runGit(g.git, [
