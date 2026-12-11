@@ -52,3 +52,14 @@ test("deploy scripts target user-level systemd services", () => {
     expect(script).toContain('"$systemctl_bin" --user restart');
   }
 });
+
+// Slice 4 (docs/plans/2026-12-12-first-run-and-installer.md): a refusal is a
+// toast with the reason and the fixing action, never a bare browser dialog
+// (browser automation dismisses those, and they ignore the server's reason).
+test("web/app.js shows no bare alert() dialogs", () => {
+  const app = readText("./app.js");
+  const calls = app
+    .split("\n")
+    .filter((line) => /(^|[^\w.$])(window\.)?alert\(/.test(line));
+  expect(calls).toEqual([]);
+});

@@ -5,6 +5,7 @@ import {
   planLauncherShortcuts,
   newTerminalHint,
   renderWorkspaceLauncher,
+  planLauncherSetup,
 } from "./workspace-launcher";
 import { LAUNCHER_TIPS, planLauncherTips } from "./feature-guide";
 import { KEYBOARD_SHORTCUTS } from "./keyboard-shortcuts";
@@ -227,4 +228,287 @@ test("renderWorkspaceLauncher omits the tips row when there are none", () => {
   const found = [];
   walk(root, (node) => found.push(node));
   expect(found.some((n) => n.className === "launcher-tips")).toBe(false);
+});
+
+// Slice 3 (docs/plans/2026-12-12-first-run-and-installer.md): before an owner
+// exists the launcher is a two-step setup card instead of a New terminal
+// button that cannot work. Statuses below are GET /api/foundation/status
+// payloads as the server sends them today.
+const pendingStatus = (bootstrap, extra = {}) => ({
+  runtime: { environment: "production", backendMode: "tmux", port: "4174" },
+  auth: {
+    actor: { id: "sub-1", email: "ana@example.com", source: "cloudflare_access" },
+    user: null,
+  },
+  bootstrap: { bootstrapped: false, expectedEmail: null, ...bootstrap },
+  roots: [],
+  ...extra,
+});
+
+test("planLauncherSetup: token mode asks for the one-time token, step 2 waits", () => {
+  const plan = planLauncherSetup(
+    pendingStatus({ mode: "token", tokenPath: "/srv/dt/state/bootstrap-token" }),
+  );
+  expect(plan.kind).toBe("setup");
+  expect(plan.title).toBe("Finish setting up this server");
+  expect(plan.steps).toHaveLength(2);
+  const [token, terminal] = plan.steps;
+  expect(token.title).toBe("Paste the one-time token");
+  expect(token.text).toBe(
+    "DeckTerm wrote a one-time token to a file on this server. Read it there, signed in as the account DeckTerm runs under:",
+  );
+  // The command sits on its own line, with the real path.
+  expect(token.command).toBe("cat /srv/dt/state/bootstrap-token");
+  // The server does not send the expiry time yet: the card states the rule.
+  expect(token.note).toBe("The token works for one hour after DeckTerm writes it.");
+  expect(token.tokenInput).toBe(true);
+  expect(token.action).toEqual({ id: "finish-setup", label: "Finish setup" });
+  expect(terminal.title).toBe("Open your first terminal");
+  expect(terminal.disabled).toBe(true);
+  expect(terminal.action.id).toBe("open-first-terminal");
+});
+
+test("planLauncherSetup: an expired or missing token gives the renewal step", () => {
+  const status = pendingStatus({
+    mode: "token",
+    tokenPath: "/srv/dt/state/bootstrap-token",
+  });
+  const expired = planLauncherSetup(status, {
+    bootstrapError: "Bootstrap token expired",
+  });
+  const step = expired.steps[0];
+  expect(step.title).toBe("Get a new one-time token");
+  expect(step.text).toContain("/srv/dt/state/bootstrap-token");
+  expect(step.text.toLowerCase()).toContain("delete");
+  expect(step.text.toLowerCase()).toContain("restart");
+  expect(step.tokenInput).toBe(true);
+
+  const missing = planLauncherSetup(status, {
+    bootstrapError: "Bootstrap token not found",
+  });
+  expect(missing.steps[0].title).toBe("Get a new one-time token");
+  expect(missing.steps[0].text.toLowerCase()).toContain("restart");
+
+  const wrong = planLauncherSetup(status, {
+    bootstrapError: "Invalid bootstrap token",
+  });
+  expect(wrong.steps[0].title).toBe("Paste the one-time token");
+  expect(wrong.steps[0].error).toBe(
+    "That token does not match the one in the file. Copy the whole line and try again.",
+  );
+});
+
+test("planLauncherSetup: env_admin mode is one button naming the identity", () => {
+  const plan = planLauncherSetup(
+    pendingStatus(
+      { mode: "env_admin", expectedEmail: "owner@example.com" },
+      {
+        auth: {
+          actor: {
+            id: "sub-2",
+            email: "owner@example.com",
+            source: "cloudflare_access",
+          },
+          user: null,
+        },
+      },
+    ),
+  );
+  const [owner, terminal] = plan.steps;
+  expect(owner.tokenInput).toBe(false);
+  expect(owner.action.id).toBe("finish-setup");
+  expect(owner.action.label).toContain("owner@example.com");
+  expect(owner.error || "").toBe("");
+  expect(terminal.disabled).toBe(true);
+
+  // Signed in as somebody else: say so before they click.
+  const other = planLauncherSetup(
+    pendingStatus({ mode: "env_admin", expectedEmail: "owner@example.com" }),
+  );
+  expect(other.steps[0].error).toContain("ana@example.com");
+  expect(other.steps[0].error).toContain("owner@example.com");
+});
+
+test("planLauncherSetup: once setup succeeds, step 2 opens the first terminal", () => {
+  const plan = planLauncherSetup(
+    { ...pendingStatus({ mode: "complete" }), bootstrap: { bootstrapped: true } },
+    { justFinished: true },
+  );
+  expect(plan.steps[0].done).toBe(true);
+  expect(plan.steps[0].action).toBe(null);
+  expect(plan.steps[1].disabled).toBe(false);
+});
+
+test("planLauncherSetup: a bootstrapped or unknown status keeps the normal launcher", () => {
+  expect(
+    planLauncherSetup({
+      ...pendingStatus({}),
+      bootstrap: { bootstrapped: true, mode: "complete" },
+    }),
+  ).toBe(null);
+  expect(planLauncherSetup(null)).toBe(null);
+  expect(planLauncherSetup(undefined)).toBe(null);
+  expect(planLauncherSetup({ httpStatus: 500 })).toBe(null);
+});
+
+test("planLauncherSetup: where terminals work without an owner, no card until a refusal proves otherwise", () => {
+  // The cloudflare-tunnel edge and the development flags let terminals
+  // through before bootstrap; the status payload cannot tell the flags apart,
+  // so a development runtime only shows the card after a real refusal.
+  const tunnel = pendingStatus(
+    { mode: "token", tokenPath: "/t" },
+    {
+      auth: {
+        actor: { id: "a@b.c", email: "a@b.c", source: "cloudflare_tunnel" },
+        user: null,
+      },
+    },
+  );
+  const dev = pendingStatus(
+    { mode: "token", tokenPath: "/t" },
+    { runtime: { environment: "development" } },
+  );
+  expect(planLauncherSetup(tunnel)).toBe(null);
+  expect(planLauncherSetup(dev)).toBe(null);
+  expect(planLauncherSetup(dev, { refused: true }).kind).toBe("setup");
+});
+
+test("planLauncherSetup: a 401 explains the sign-in failure with the reason code", () => {
+  const plan = planLauncherSetup({
+    httpStatus: 401,
+    reason: "cloudflare_access_required",
+  });
+  expect(plan.kind).toBe("signed-out");
+  expect(plan.title).toBe("This server could not sign you in");
+  expect(plan.text).toContain("cloudflare_access_required");
+  expect(plan.text.toLowerCase()).toContain("doctor");
+  expect(plan.steps).toEqual([]);
+
+  // A bare text 401 (no reason field) still says what happened.
+  const bare = planLauncherSetup({ httpStatus: 401 });
+  expect(bare.kind).toBe("signed-out");
+  expect(bare.text).toContain("401");
+});
+
+test("renderWorkspaceLauncher: the setup card replaces New terminal and its lists", () => {
+  const doc = fakeDoc();
+  const root = doc.createElement("div");
+  const setup = planLauncherSetup(
+    pendingStatus({ mode: "token", tokenPath: "/srv/dt/state/bootstrap-token" }),
+  );
+  renderWorkspaceLauncher(root, doc, { sessions: [], directories: [], setup });
+  const found = [];
+  walk(root, (node) => found.push(node));
+  expect(found.some((n) => n.id === "launcher-new-terminal")).toBe(false);
+  expect(found.some((n) => n.className === "launcher-columns")).toBe(false);
+  const title = found.find((n) => n.className === "launcher-title");
+  expect(title.textContent).toBe("Finish setting up this server");
+  const input = found.find((n) => n.id === "launcher-setup-token");
+  expect(input.type).toBe("password");
+  const open = found.find((n) => n.id === "launcher-open-first-terminal");
+  expect(open.disabled).toBe(true);
+  expect(found.some((n) => n.id === "launcher-finish-setup")).toBe(true);
+});
+
+test("renderWorkspaceLauncher: the signed-out card offers no terminal button", () => {
+  const doc = fakeDoc();
+  const root = doc.createElement("div");
+  renderWorkspaceLauncher(root, doc, {
+    setup: planLauncherSetup({ httpStatus: 401 }),
+  });
+  const found = [];
+  walk(root, (node) => found.push(node));
+  expect(found.some((n) => n.id === "launcher-new-terminal")).toBe(false);
+  expect(found.some((n) => n.id === "launcher-open-first-terminal")).toBe(false);
+  const title = found.find((n) => n.className === "launcher-title");
+  expect(title.textContent).toBe("This server could not sign you in");
+});
+
+// Round 2: until step 1 is done, step 2's button reads as unavailable (the
+// neutral secondary look, no green) and is a real disabled button.
+test("renderWorkspaceLauncher: step 2 is neutral and disabled until step 1, then primary", () => {
+  const find = (setup) => {
+    const doc = fakeDoc();
+    const root = doc.createElement("div");
+    renderWorkspaceLauncher(root, doc, { setup });
+    const found = [];
+    walk(root, (node) => found.push(node));
+    return found.find((n) => n.id === "launcher-open-first-terminal");
+  };
+  const waiting = find(
+    planLauncherSetup(pendingStatus({ mode: "token", tokenPath: "/t" })),
+  );
+  expect(waiting.disabled).toBe(true);
+  expect(waiting.tabIndex).toBe(-1);
+  expect(waiting.className.split(" ")).toContain("btn-secondary");
+  expect(waiting.className.split(" ")).not.toContain("btn-primary");
+
+  const ready = find(
+    planLauncherSetup(
+      { ...pendingStatus({}), bootstrap: { bootstrapped: true } },
+      { justFinished: true },
+    ),
+  );
+  expect(ready.disabled).toBe(false);
+  expect(ready.className.split(" ")).toContain("btn-primary");
+  expect(ready.className.split(" ")).not.toContain("btn-secondary");
+});
+
+// Round 3: step 1 names the token file once (in the command), and the
+// heading changes once setup is done.
+test("planLauncherSetup: step 1 names the token file exactly once", () => {
+  const path = "/srv/dt/state/bootstrap-token";
+  const count = (step) =>
+    [step.title, step.text, step.command, step.note, step.error]
+      .filter(Boolean)
+      .join("\n")
+      .split(path).length - 1;
+  const status = pendingStatus({ mode: "token", tokenPath: path });
+  expect(count(planLauncherSetup(status).steps[0])).toBe(1);
+  expect(
+    count(
+      planLauncherSetup(status, { bootstrapError: "Invalid bootstrap token" })
+        .steps[0],
+    ),
+  ).toBe(1);
+  // A path a shell would split is quoted in the command.
+  const spaced = planLauncherSetup(
+    pendingStatus({ mode: "token", tokenPath: "/srv/my state/bootstrap-token" }),
+  );
+  expect(spaced.steps[0].command).toBe("cat '/srv/my state/bootstrap-token'");
+});
+
+test("planLauncherSetup: after setup the heading says the server is set up", () => {
+  const plan = planLauncherSetup(
+    { ...pendingStatus({}), bootstrap: { bootstrapped: true } },
+    { justFinished: true },
+  );
+  expect(plan.title).toBe("This server is set up");
+  expect(plan.text).toBe("One step left: open your first terminal.");
+});
+
+test("renderWorkspaceLauncher: the command is its own code line, Copy only with a copy handler", () => {
+  const render = (handlers) => {
+    const doc = fakeDoc();
+    const root = doc.createElement("div");
+    renderWorkspaceLauncher(
+      root,
+      doc,
+      { setup: planLauncherSetup(pendingStatus({ mode: "token", tokenPath: "/t/x" })) },
+      handlers,
+    );
+    const found = [];
+    walk(root, (node) => found.push(node));
+    return found;
+  };
+  const plain = render({});
+  const code = plain.find((n) => n.className === "launcher-setup-command");
+  expect(code.tag).toBe("code");
+  expect(code.textContent).toBe("cat /t/x");
+  expect(plain.some((n) => n.id === "launcher-copy-command")).toBe(false);
+  const withCopy = render({ onCopyCommand() {} });
+  const copy = withCopy.find((n) => n.id === "launcher-copy-command");
+  expect(copy.textContent).toBe("Copy");
+  const note = withCopy.find((n) => n.className === "launcher-setup-note");
+  expect(note.textContent).toBe("The token works for one hour after DeckTerm writes it.");
 });

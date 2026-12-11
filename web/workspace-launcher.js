@@ -4,6 +4,10 @@
 // (attach / restore / open here), up to five recent directories (click = new
 // terminal there) and a few key shortcuts.
 //
+// Before this server has an owner it shows a two-step setup card instead
+// (planLauncherSetup), and when the server cannot sign the visitor in it says
+// so rather than offering a terminal that cannot open.
+//
 // The plan* helpers are pure and unit-tested; renderWorkspaceLauncher builds
 // the DOM from their output (browser-only). TerminalManager in app.js owns
 // when the launcher shows and what each click does.
@@ -156,10 +160,283 @@
     return standalone ? ["Ctrl", "N"] : ["Enter"];
   }
 
+  // ── First run: the setup card ──────────────────────────────────────────────
+
+  const DEFAULT_TOKEN_PATH = "$DECKTERM_STATE_DIR/bootstrap-token";
+
+  // Quote a path for the shell only when it needs it, so the common case
+  // reads plainly. The documented default keeps its $VARIABLE expandable.
+  function shellQuote(path) {
+    if (/^[\w@%+=:,./$-]+$/.test(path)) return path;
+    return `'${path.replace(/'/g, "'\\''")}'`;
+  }
+
+  // The cloudflare-tunnel edge vouches for its visitors, so terminals open
+  // before any owner exists (foundation gate "edge_trusted_tunnel").
+  const EDGE_TRUSTED_SOURCES = new Set(["cloudflare_tunnel", "tunnel_default"]);
+  // DECKTERM_LEGACY_NO_BOOTSTRAP lets terminals through only in these
+  // runtimes. The status payload does not say whether the flag is set, so in
+  // them the card waits for a real bootstrap_required refusal.
+  const BYPASS_CAPABLE_ENVIRONMENTS = new Set(["development", "dev", "test"]);
+
+  // `status`: the GET /api/foundation/status payload, or { httpStatus, reason }
+  // when that request failed. Options:
+  // - refused: a terminal request was just refused with bootstrap_required;
+  // - bootstrapError: the server's error from the last POST /api/bootstrap;
+  // - justFinished: that POST succeeded in this page (step 2 becomes live).
+  // Returns null when the normal launcher applies.
+  function planLauncherSetup(status, options = {}) {
+    if (!status || typeof status !== "object") return null;
+    const { refused = false, bootstrapError = null, justFinished = false } =
+      options;
+
+    if (Number(status.httpStatus) === 401) {
+      const reason =
+        typeof status.reason === "string" && status.reason.trim()
+          ? status.reason.trim()
+          : "HTTP 401";
+      return {
+        kind: "signed-out",
+        title: "This server could not sign you in",
+        text:
+          `DeckTerm did not receive your identity from the sign-in in front of it (reason: ${reason}), so it cannot open terminals or files for you. ` +
+          "Reload the page to sign in again. If that does not help, an administrator can run the doctor on the server (bash scripts/doctor.sh) to check the sign-in settings.",
+        steps: [],
+        action: { id: "reload", label: "Reload page" },
+      };
+    }
+
+    const bootstrap = status.bootstrap;
+    if (!bootstrap || typeof bootstrap !== "object") return null;
+
+    const terminalStep = (enabled) => ({
+      id: "terminal",
+      title: "Open your first terminal",
+      text: enabled
+        ? "You own this server now. Open a terminal to start working."
+        : "Available once step 1 is done.",
+      tokenInput: false,
+      action: { id: "open-first-terminal", label: "Open your first terminal" },
+      disabled: !enabled,
+      done: false,
+      error: "",
+    });
+
+    if (justFinished) {
+      return {
+        kind: "setup",
+        title: "This server is set up",
+        text: "One step left: open your first terminal.",
+        steps: [
+          {
+            id: "owner",
+            title: "Become the owner",
+            text: "Done. You are the owner of this server.",
+            tokenInput: false,
+            action: null,
+            disabled: false,
+            done: true,
+            error: "",
+          },
+          terminalStep(true),
+        ],
+      };
+    }
+
+    if (bootstrap.bootstrapped !== false) return null;
+    if (!refused) {
+      const source = status.auth?.actor?.source;
+      const environment = String(status.runtime?.environment || "");
+      if (EDGE_TRUSTED_SOURCES.has(source)) return null;
+      if (BYPASS_CAPABLE_ENVIRONMENTS.has(environment)) return null;
+    }
+
+    const error = typeof bootstrapError === "string" ? bootstrapError : "";
+    let ownerStep;
+    if (bootstrap.mode === "env_admin") {
+      const expected = bootstrap.expectedEmail || "the configured owner account";
+      const actorEmail = status.auth?.actor?.email || "";
+      const mismatch =
+        /identity mismatch/i.test(error) ||
+        Boolean(
+          bootstrap.expectedEmail &&
+            actorEmail &&
+            actorEmail !== bootstrap.expectedEmail,
+        );
+      ownerStep = {
+        id: "owner",
+        title: "Become the owner",
+        text: `This server is set up to make ${expected} its owner.`,
+        tokenInput: false,
+        action: { id: "finish-setup", label: `Finish setup as ${expected}` },
+        disabled: false,
+        done: false,
+        error: mismatch
+          ? `You are signed in as ${actorEmail || "another account"}. Only ${expected} can finish setup: sign in with that account, then come back.`
+          : error,
+      };
+    } else {
+      const path = bootstrap.tokenPath || DEFAULT_TOKEN_PATH;
+      const action = { id: "finish-setup", label: "Finish setup" };
+      if (/token expired/i.test(error) || /token not found/i.test(error)) {
+        const expired = /token expired/i.test(error);
+        ownerStep = {
+          id: "owner",
+          title: "Get a new one-time token",
+          text: expired
+            ? `The token in ${path} has expired: it works for one hour after DeckTerm writes it. On the server, delete that file and restart DeckTerm; it writes a new token when it starts. Then paste the new token here.`
+            : `There is no token in ${path} right now. Restart DeckTerm on the server; it writes a new token when it starts. Then paste it here.`,
+          tokenInput: true,
+          action,
+          disabled: false,
+          done: false,
+          error: "",
+        };
+      } else {
+        let stepError = error;
+        if (/invalid bootstrap token/i.test(error)) {
+          stepError =
+            "That token does not match the one in the file. Copy the whole line and try again.";
+        } else if (/readable by group or others/i.test(error)) {
+          stepError =
+            "Other accounts on the server can read the token file, so DeckTerm refuses it. Delete the file and restart DeckTerm to get a new token.";
+        }
+        // The path appears once, inside the command a person runs; the
+        // lifetime is the server's default rule (the status does not send it).
+        ownerStep = {
+          id: "owner",
+          title: "Paste the one-time token",
+          text: "DeckTerm wrote a one-time token to a file on this server. Read it there, signed in as the account DeckTerm runs under:",
+          command: `cat ${shellQuote(path)}`,
+          note: "The token works for one hour after DeckTerm writes it.",
+          tokenInput: true,
+          action,
+          disabled: false,
+          done: false,
+          error: stepError,
+        };
+      }
+    }
+
+    return {
+      kind: "setup",
+      title: "Finish setting up this server",
+      text: "Nobody owns this server yet, so it cannot open terminals. These two steps make you its owner.",
+      steps: [ownerStep, terminalStep(false)],
+    };
+  }
+
   // ── DOM renderer (browser-only) ──────────────────────────────────────────────
 
-  // model: { sessions, directories, shortcuts, tips, newHint, loading }
-  // handlers: { onNewTerminal(), onSession(id), onDirectory(path) }
+  // model.setup (from planLauncherSetup) replaces the whole card; its
+  // handlers: { onFinishSetup(token), onOpenFirstTerminal(), onReload(),
+  // onCopyCommand(text) } (no Copy button without the last one).
+  function renderLauncherSetup(root, doc, setup, handlers, el) {
+    const card = el("div", "launcher-card launcher-setup");
+    const header = el("div", "launcher-header");
+    header.appendChild(el("h2", "launcher-title", setup.title));
+    if (setup.text) {
+      header.appendChild(el("p", "launcher-subtitle", setup.text));
+    }
+    card.appendChild(header);
+
+    if (setup.steps?.length) {
+      const list = el("ol", "launcher-setup-steps");
+      setup.steps.forEach((step, index) => {
+        const item = el(
+          "li",
+          `launcher-setup-step${step.done ? " done" : ""}${step.disabled ? " disabled" : ""}`,
+        );
+        item.dataset.stepId = step.id;
+        const number = el("span", "launcher-setup-number", step.done ? "✓" : String(index + 1));
+        number.setAttribute("aria-hidden", "true");
+        const body = el("div", "launcher-setup-body");
+        body.appendChild(el("h3", "launcher-setup-step-title", step.title));
+        if (step.text) body.appendChild(el("p", "launcher-setup-text", step.text));
+        if (step.command) {
+          const row = el("div", "launcher-setup-command-row");
+          row.appendChild(el("code", "launcher-setup-command", step.command));
+          if (handlers.onCopyCommand) {
+            const copy = el("button", "btn btn-secondary", "Copy");
+            copy.type = "button";
+            copy.id = "launcher-copy-command";
+            copy.setAttribute("aria-label", "Copy the command");
+            copy.addEventListener("click", () =>
+              handlers.onCopyCommand(step.command),
+            );
+            row.appendChild(copy);
+          }
+          body.appendChild(row);
+        }
+        if (step.note) body.appendChild(el("p", "launcher-setup-note", step.note));
+        if (step.error) {
+          const error = el("p", "launcher-setup-error", step.error);
+          error.setAttribute("role", "alert");
+          body.appendChild(error);
+        }
+        if (step.action) {
+          const controls = el("div", "launcher-setup-controls");
+          let input = null;
+          if (step.tokenInput) {
+            input = el("input", "launcher-setup-token");
+            input.id = "launcher-setup-token";
+            input.type = "password";
+            input.autocomplete = "off";
+            input.placeholder = "One-time token";
+            input.setAttribute("aria-label", "One-time token");
+            controls.appendChild(input);
+          }
+          const isFinish = step.action.id === "finish-setup";
+          // A step that waits reads as unavailable: the neutral secondary
+          // look (no green), out of the tab order and not clickable.
+          const button = el(
+            "button",
+            `btn ${step.disabled ? "btn-secondary" : "btn-primary"}`,
+            step.action.label,
+          );
+          button.type = "button";
+          button.id = isFinish
+            ? "launcher-finish-setup"
+            : "launcher-open-first-terminal";
+          button.disabled = Boolean(step.disabled);
+          if (step.disabled) button.tabIndex = -1;
+          const run = () => {
+            if (button.disabled) return;
+            if (isFinish) handlers.onFinishSetup?.(input ? input.value : "");
+            else handlers.onOpenFirstTerminal?.();
+          };
+          button.addEventListener("click", run);
+          if (input) {
+            input.addEventListener("keydown", (event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                run();
+              }
+            });
+          }
+          controls.appendChild(button);
+          body.appendChild(controls);
+        }
+        item.append(number, body);
+        list.appendChild(item);
+      });
+      card.appendChild(list);
+    }
+
+    if (setup.action?.id === "reload") {
+      const reload = el("button", "btn btn-primary launcher-new", setup.action.label);
+      reload.type = "button";
+      reload.id = "launcher-reload";
+      reload.addEventListener("click", () => handlers.onReload?.());
+      card.appendChild(reload);
+    }
+
+    root.replaceChildren(card);
+  }
+
+  // model: { sessions, directories, shortcuts, tips, newHint, loading, setup }
+  // handlers: { onNewTerminal(), onSession(id), onDirectory(path) } plus the
+  // setup card's handlers above.
   function renderWorkspaceLauncher(root, doc, model = {}, handlers = {}) {
     if (!root || !doc) return;
     const el = (tag, className, text) => {
@@ -178,6 +455,11 @@
       i.dataset.lucide = name;
       return i;
     };
+
+    if (model.setup) {
+      renderLauncherSetup(root, doc, model.setup, handlers, el);
+      return;
+    }
 
     const card = el("div", "launcher-card");
     const header = el("div", "launcher-header");
@@ -307,6 +589,7 @@
     planRecentDirectories,
     planLauncherShortcuts,
     newTerminalHint,
+    planLauncherSetup,
     renderWorkspaceLauncher,
   };
 

@@ -1122,8 +1122,165 @@ body {
   color: var(--text-muted);
 }
 
+/* First-run setup card: two numbered steps in the launcher's own layout. */
+.launcher-setup {
+  width: min(560px, 100%);
+}
+
+.launcher-setup-steps {
+  display: grid;
+  gap: 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.launcher-setup-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--border-primary);
+  border-radius: 8px;
+  background: var(--bg-secondary);
+}
+
+.launcher-setup-step.disabled {
+  opacity: 0.6;
+}
+
+.launcher-setup-number {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--border-primary);
+  border-radius: 50%;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.launcher-setup-step.done .launcher-setup-number {
+  border-color: var(--accent-green);
+  color: var(--accent-green);
+}
+
+.launcher-setup-body {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.launcher-setup-step-title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.launcher-setup-text,
+.launcher-setup-error {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.launcher-setup-text {
+  color: var(--text-secondary);
+}
+
+/* The command to read the token: the Setup panel's code style (shared rule
+   above), selectable, wrapping anywhere so a long path stays in the card. */
+.launcher-setup-command-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.launcher-setup-command {
+  display: block;
+  flex: 1 1 12rem;
+  min-width: 0;
+  user-select: all;
+  word-break: break-all;
+}
+
+.launcher-setup-command-row .btn {
+  flex: 0 0 auto;
+  height: 32px;
+}
+
+.launcher-setup-note {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.launcher-setup-error {
+  color: var(--accent-red);
+}
+
+.launcher-setup-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.launcher-setup-token {
+  flex: 1 1 14rem;
+  min-width: 0;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--border-primary);
+  border-radius: 6px;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-size: 14px;
+}
+
+.launcher-setup-token:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.launcher-setup-controls .btn {
+  height: 36px;
+}
+
+/* A step that waits: the neutral look of .btn-secondary, kept on hover
+   (.btn:hover would paint it green) and muted, so it reads as unavailable. */
+.launcher-setup-controls .btn:disabled,
+.launcher-setup-controls .btn:disabled:hover {
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-primary);
+  color: var(--text-muted);
+  box-shadow: none;
+  transform: none;
+  cursor: not-allowed;
+}
+
+/* Phones: the setup card starts right under the toolbar instead of floating
+   in the middle, so its heading is the first thing a person sees. */
+@media (max-width: 600px) {
+  .launcher-setup {
+    margin-top: 0;
+  }
+}
+
 /* Touch layouts have no keyboard to speak of: drop the key hints there. */
 @media (hover: none) and (pointer: coarse) {
+  /* 16px keeps phone browsers from zooming into the token field. */
+  .launcher-setup-token {
+    font-size: 16px;
+  }
+
   .launcher-shortcuts,
   .launcher-new .launcher-keys,
   .launcher-tips .launcher-keys {
@@ -3199,7 +3356,8 @@ body.touch-input-mode .xterm .composition-view.active {
 
 
 .setup-remediation pre,
-.setup-snippet pre {
+.setup-snippet pre,
+.launcher-setup-command {
   max-height: 220px;
   margin: 0;
   overflow: auto;

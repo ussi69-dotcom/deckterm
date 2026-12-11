@@ -4029,6 +4029,7 @@ class GitManager {
   async switchBranch(branch) {
     if (branch === this.state.branches.current) return;
 
+    let status = 0;
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const res = await fetch("/api/git/checkout", {
@@ -4036,11 +4037,18 @@ class GitManager {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ cwd, branch }),
       });
+      status = res.status;
 
       const data = await res.json();
 
       if (data.error) {
-        alert(formatGitCheckoutError(data));
+        window.terminalManager?.showRefusalNotice?.({
+          key: "git-checkout",
+          title: "Couldn't switch branch",
+          status,
+          payload: data,
+          message: formatGitCheckoutError(data),
+        });
         return;
       }
 
@@ -4049,7 +4057,13 @@ class GitManager {
       this.toggleBranches(); // Hide branch list
     } catch (err) {
       console.error("Switch branch error:", err);
-      alert("Failed to switch branch");
+      window.terminalManager?.showRefusalNotice?.({
+        key: "git-checkout",
+        title: "Couldn't switch branch",
+        status,
+        message: "The server's answer could not be read.",
+        retry: () => this.switchBranch(branch),
+      });
     }
   }
 
@@ -6007,6 +6021,15 @@ class TerminalManager {
     this.debugMode = false;
     this.bootstrapPromise = null;
     this.bootstrapPending = false;
+    // First run: the GET /api/foundation/status the launcher's setup card is
+    // planned from, and what this page has learned since (a bootstrap_required
+    // refusal, the last POST /api/bootstrap error, a finished setup).
+    this.setupStatus = null;
+    this.setupStatusStale = false;
+    this.setupStatusPromise = null;
+    this.setupRefused = false;
+    this.setupBootstrapError = null;
+    this.setupJustFinished = false;
     this.telemetryRefreshTimer = null;
     this.telemetryRefreshPromise = null;
     this.telemetryRefreshInterval = null;
@@ -6503,6 +6526,8 @@ class TerminalManager {
     const show = !this.bootstrapPending && this.terminals.size === 0;
     let root = document.getElementById("workspace-launcher");
     if (!show) {
+      // Step 2 of the setup card is done once any terminal is open.
+      if (this.terminals.size > 0) this.setupJustFinished = false;
       if (root) root.hidden = true;
       this.workspaceLauncherVisible = false;
       return;
@@ -6530,12 +6555,22 @@ class TerminalManager {
     // it can come back (otherwise a refresh drops focus to <body>).
     const focusNewButton = () =>
       root
-        .querySelector("#launcher-new-terminal")
+        .querySelector(
+          "#launcher-new-terminal, #launcher-setup-token, #launcher-finish-setup, #launcher-open-first-terminal:not(:disabled), #launcher-reload",
+        )
         ?.focus({ preventScroll: true });
     let keepFocus = focus || root.contains(document.activeElement);
     // Paint at once from the cached catalog, then again with fresh data.
     this.renderWorkspaceLauncher(root, { loading: !this._sessionCatalog });
     if (keepFocus) focusNewButton();
+    // Re-read the foundation status only while it can still change the card.
+    const setupStatusReady =
+      !this.setupStatus ||
+      this.setupStatusStale ||
+      this.setupStatus.httpStatus ||
+      this.setupStatus.bootstrap?.bootstrapped === false
+        ? this.loadSetupStatus()
+        : null;
     try {
       const res = await fetch("/api/terminals", {
         headers: { "x-deckterm-client-id": this.clientInstanceId },
@@ -6547,6 +6582,7 @@ class TerminalManager {
     } catch {
       // Keep the cached catalog; the launcher still offers New terminal.
     }
+    if (setupStatusReady) await setupStatusReady;
     if (token !== this.workspaceLauncherToken || root.hidden) return;
     keepFocus = keepFocus || root.contains(document.activeElement);
     this.renderWorkspaceLauncher(root, { loading: false });
@@ -6556,6 +6592,8 @@ class TerminalManager {
   renderWorkspaceLauncher(root, { loading = false } = {}) {
     const api = window.WorkspaceLauncher;
     if (!api || !root) return;
+    // A repaint must not drop a token the person is typing.
+    const typedToken = root.querySelector("#launcher-setup-token")?.value || "";
     const catalog = Array.isArray(this._sessionCatalog)
       ? this._sessionCatalog
       : [];
@@ -6584,14 +6622,243 @@ class TerminalManager {
           window.FeatureGuide.LAUNCHER_TIPS,
           window.KeyboardShortcuts?.KEYBOARD_SHORTCUTS,
         ),
+        setup: this.planLauncherSetup(),
       },
       {
         onNewTerminal: () => void this.createTerminal(),
         onSession: (id) => void this.handleSessionRowActivate(id),
         onDirectory: (cwd) => void this.createTerminal(false, { cwd }),
+        onFinishSetup: (token) => void this.finishSetupFromLauncher(token),
+        onOpenFirstTerminal: () => void this.openFirstTerminalAfterSetup(),
+        onReload: () => window.location.reload(),
+        onCopyCommand: (text) => void this.clipboardManager?.copyToClipboard(text),
       },
     );
+    const tokenInput = root.querySelector("#launcher-setup-token");
+    if (tokenInput && typedToken) tokenInput.value = typedToken;
+    const finishButton = root.querySelector("#launcher-finish-setup");
+    const finishHint = window.FeatureGuide?.describeAction?.("finish-setup");
+    if (finishButton && finishHint) finishButton.title = finishHint;
     initLucideIcons();
+  }
+
+  // GET /api/foundation/status for the launcher's setup card. A 401 is kept
+  // as { httpStatus, reason } (its body is usually plain text); any other
+  // failure leaves the status unknown, which keeps the normal launcher.
+  loadSetupStatus() {
+    if (this.setupStatusPromise) return this.setupStatusPromise;
+    this.setupStatusPromise = (async () => {
+      try {
+        const res = await fetch("/api/foundation/status");
+        if (res.status === 401) {
+          const body = await res.json().catch(() => null);
+          this.setupStatus = { httpStatus: 401, reason: body?.reason || null };
+          this.setupStatusStale = false;
+        } else if (res.ok) {
+          this.setupStatus = await res.json();
+          this.setupStatusStale = false;
+        }
+      } catch {
+        // Unknown status: New terminal and its refusal toast still work.
+      } finally {
+        this.setupStatusPromise = null;
+      }
+      return this.setupStatus;
+    })();
+    return this.setupStatusPromise;
+  }
+
+  planLauncherSetup() {
+    return (
+      window.WorkspaceLauncher?.planLauncherSetup?.(this.setupStatus, {
+        refused: this.setupRefused,
+        bootstrapError: this.setupBootstrapError,
+        justFinished: this.setupJustFinished,
+      }) || null
+    );
+  }
+
+  // POST /api/bootstrap, shared by the Setup panel and the launcher's setup
+  // card. Resolves { ok, payload, error } and never throws.
+  async postBootstrap(token) {
+    try {
+      const body = window.SetupBootstrap?.buildBootstrapRequest
+        ? window.SetupBootstrap.buildBootstrapRequest(token)
+        : {};
+      const res = await fetch("/api/bootstrap", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (res.ok) return { ok: true, payload, error: null };
+      // The server's reason IS the diagnosis ("Bootstrap token expired",
+      // "Bootstrap token not found", "identity mismatch") — keep it verbatim.
+      const error =
+        payload.error ||
+        payload.message ||
+        window.AccessDenied?.describeAccessDenied?.(payload, {
+          status: res.status,
+        })?.text ||
+        `Setup failed (HTTP ${res.status}).`;
+      return { ok: false, payload, error };
+    } catch {
+      return {
+        ok: false,
+        payload: null,
+        error: "Could not reach the server. Check your connection, then try again.",
+      };
+    }
+  }
+
+  // Either surface finished setup: the launcher card moves to step 2.
+  onBootstrapFinished(payload) {
+    this.setupJustFinished = true;
+    this.setupRefused = false;
+    this.setupBootstrapError = null;
+    this.setupStatusStale = true;
+    const email = payload?.user?.email;
+    // The launcher card itself says setup is finished; on a phone a toast
+    // would cover its heading.
+    if (!this.workspaceLauncherVisible) {
+      this.notify({
+        key: "setup-finished",
+        kind: "success",
+        title: "Setup finished",
+        body: email
+          ? `${email} is now the owner of this server.`
+          : "You are now the owner of this server.",
+      });
+    }
+    this.syncWorkspaceLauncher({ refresh: true });
+  }
+
+  async finishSetupFromLauncher(token) {
+    if (this.launcherSetupBusy) return;
+    this.launcherSetupBusy = true;
+    const button = document.getElementById("launcher-finish-setup");
+    if (button) button.disabled = true;
+    try {
+      const result = await this.postBootstrap(token);
+      if (result.ok) {
+        this.onBootstrapFinished(result.payload);
+        return;
+      }
+      this.setupBootstrapError = result.error;
+      this.syncWorkspaceLauncher({ refresh: true });
+    } finally {
+      this.launcherSetupBusy = false;
+      if (button?.isConnected) button.disabled = false;
+    }
+  }
+
+  async openFirstTerminalAfterSetup() {
+    await this.createTerminal();
+  }
+
+  // "Finish setup" on a refusal: the launcher's setup card when no terminal
+  // is open, otherwise the Setup panel with its doctor run, because the
+  // panel's own Finish setup button appears only in the doctor's report.
+  async openFinishSetup() {
+    this.setupRefused = true;
+    if (this.terminals.size === 0 && !this.bootstrapPending) {
+      this.setupStatusStale = true;
+      this.syncWorkspaceLauncher();
+      await this.refreshWorkspaceLauncher({ focus: true });
+      return;
+    }
+    await this.openSetupPanel();
+    if (!this.setupState.report) await this.runSetupDoctor();
+  }
+
+  // The locked-terminal overlay's Open Setup: lead to Finish setup while no
+  // owner exists, to the plain Setup panel otherwise (a missing grant).
+  async openSetupForRefusal() {
+    await this.loadSetupStatus();
+    if (this.setupStatus?.bootstrap?.bootstrapped === false) {
+      await this.openFinishSetup();
+      return;
+    }
+    await this.openSetupPanel();
+  }
+
+  // One toast for a refused or failed request: the reason in plain words
+  // (AccessDenied.planRefusalNotice) and the action that can fix it.
+  showRefusalNotice({
+    key,
+    title,
+    status,
+    payload = null,
+    message = "",
+    retry = null,
+    notice = null,
+  } = {}) {
+    const setupRefusal = payload?.reason === "bootstrap_required";
+    // The setup card is (or, once page load settles, will be) on screen:
+    // no terminal is open and the status plans a card for this refusal.
+    const setupCardShowing =
+      setupRefusal &&
+      this.terminals.size === 0 &&
+      window.WorkspaceLauncher?.planLauncherSetup?.(this.setupStatus, {
+        refused: true,
+        bootstrapError: this.setupBootstrapError,
+      })?.kind === "setup";
+    const planner = window.AccessDenied?.planRefusalNotice;
+    const plan =
+      notice ||
+      (planner
+        ? planner({
+            title,
+            status,
+            payload,
+            message,
+            scope: key,
+            setupCardShowing,
+          })
+        : {
+            kind: "error",
+            title,
+            body: message,
+            action: retry ? "retry" : null,
+          });
+    // A refusal that setup can lift also turns the launcher into the card.
+    if (setupRefusal || Number(status) === 401) {
+      if (setupRefusal) this.setupRefused = true;
+      this.setupStatusStale = true;
+      this.syncWorkspaceLauncher({ refresh: true });
+    }
+    if (!plan) return null;
+    const actions = [];
+    if (plan.action === "finish-setup") {
+      actions.push({
+        label: "Finish setup",
+        primary: true,
+        run: () => void this.openFinishSetup(),
+      });
+    } else if (plan.action === "setup") {
+      actions.push({
+        label: "Open Setup",
+        primary: true,
+        run: () => void this.openSetupPanel(),
+      });
+    } else if (plan.action === "reload") {
+      actions.push({
+        label: "Reload page",
+        primary: true,
+        run: () => window.location.reload(),
+      });
+    } else if (plan.action === "retry" && typeof retry === "function") {
+      actions.push({ label: "Retry", primary: true, run: () => void retry() });
+    }
+    // One toast per kind of refusal: the same refusal replaces its earlier
+    // toast (toast-service dedupes by key) instead of stacking copies.
+    return this.notify({
+      key: plan.key || key,
+      kind: plan.kind || "error",
+      title: plan.title || title,
+      body: plan.body,
+      actions,
+    });
   }
 
   setupViewportResizeHandling() {
@@ -9324,24 +9591,14 @@ class TerminalManager {
     this.setSetupStatus("Finishing setup...");
     try {
       const token = document.getElementById("setup-bootstrap-token")?.value;
-      const body = window.SetupBootstrap?.buildBootstrapRequest
-        ? window.SetupBootstrap.buildBootstrapRequest(token)
-        : {};
-      const res = await fetch("/api/bootstrap", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      const payload = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        // The server's reason IS the diagnosis ("Bootstrap token expired",
-        // "Bootstrap token not found", "identity mismatch") — show it verbatim.
-        throw new Error(payload.error || payload.message || "Bootstrap failed");
-      }
+      const result = await this.postBootstrap(token);
+      if (!result.ok) throw new Error(result.error || "Bootstrap failed");
+      const payload = result.payload;
       this.setupState.loading = false;
       this.setSetupStatus(
         `Setup finished — ${payload.user?.email || "you"} is now the owner.`,
       );
+      this.onBootstrapFinished(payload);
       await this.runSetupDoctor();
       return;
     } catch (err) {
@@ -10958,11 +11215,14 @@ class TerminalManager {
     const targetPath = String(path || "").trim();
     if (!targetPath) return null;
 
+    let status = 0;
+    let payload = null;
     try {
       const res = await fetch(
         `/api/browse?path=${encodeURIComponent(targetPath)}&files=true`,
       );
-      const payload = await res.json().catch(() => ({}));
+      status = res.status;
+      payload = await res.json().catch(() => ({}));
       if (!res.ok || payload.error) {
         throw new Error(payload.error || "Cannot open directory");
       }
@@ -10971,7 +11231,13 @@ class TerminalManager {
     } catch (err) {
       const message =
         err instanceof Error ? err.message : "Cannot open directory";
-      alert(message);
+      this.showRefusalNotice({
+        key: "palette-directory",
+        title: "Couldn't open that folder",
+        status,
+        payload,
+        message,
+      });
       return null;
     }
   }
@@ -11839,7 +12105,13 @@ class TerminalManager {
       });
       const payload = await res.json().catch(() => ({}));
       if (!res.ok || payload.error) {
-        alert(formatGitCheckoutError(payload));
+        this.showRefusalNotice({
+          key: "git-checkout",
+          title: "Couldn't switch branch",
+          status: res.status,
+          payload,
+          message: formatGitCheckoutError(payload),
+        });
         return;
       }
 
@@ -11859,7 +12131,12 @@ class TerminalManager {
         await window.gitManager.refresh();
       }
     } catch (err) {
-      alert("Failed to switch branch");
+      this.showRefusalNotice({
+        key: "git-checkout",
+        title: "Couldn't switch branch",
+        status: 0,
+        retry: () => this.switchGitBranchFromPalette(cwd, branch),
+      });
       console.error("Switch branch error:", err);
     }
   }
@@ -15514,6 +15791,7 @@ class TerminalManager {
   }
 
   async checkExistingTerminals() {
+    const setupStatusReady = this.loadSetupStatus();
     try {
       const res = await fetch("/api/terminals", {
         headers: { "X-DeckTerm-Client-Id": this.clientInstanceId },
@@ -15578,6 +15856,10 @@ class TerminalManager {
     } catch (err) {
       console.error("Failed to check existing terminals:", err);
     }
+    // While setup is pending, or nobody could be signed in, a terminal cannot
+    // open: leave the launcher's card on screen instead of trying anyway.
+    await setupStatusReady;
+    if (this.planLauncherSetup()) return;
     await this.createTerminal(false, { skipBootstrapWait: true });
   }
 
@@ -17163,7 +17445,7 @@ class TerminalManager {
           return;
         }
         if (action === "setup") {
-          this.openSetupPanel?.();
+          void this.openSetupForRefusal();
           return;
         }
         if (action === "close") {
@@ -17574,15 +17856,22 @@ class TerminalManager {
       cwd: cwdOverride,
       createRequest = null,
     } = options;
-    if (!skipBootstrapWait) {
-      await this.waitForBootstrap();
-    }
-    await this.waitForFontMetrics();
-
-    let cwd = cwdOverride || this.getCurrentDirectoryValue() || undefined;
-    const { cols, rows } = this.estimateInitialTerminalSize(split);
+    // What the server answered, for the refusal toast: { status, payload }.
+    // `answered` tells "no answer at all" apart from a failure in this page.
+    let refusal = null;
+    let answered = false;
 
     try {
+      // Inside the try: a failure here used to be an unhandled rejection
+      // that only the console showed.
+      if (!skipBootstrapWait) {
+        await this.waitForBootstrap();
+      }
+      await this.waitForFontMetrics();
+
+      let cwd = cwdOverride || this.getCurrentDirectoryValue() || undefined;
+      const { cols, rows } = this.estimateInitialTerminalSize(split);
+
       const postTerminal = (requestCwd) =>
         createRequest
           ? createRequest({ cols, rows })
@@ -17592,14 +17881,17 @@ class TerminalManager {
               body: JSON.stringify({ cwd: requestCwd, cols, rows }),
             });
       let res = await postTerminal(cwd);
+      answered = true;
 
       if (!res.ok) {
         // Surface the backend's real reason (e.g. SQLITE_BUSY-driven 500,
         // max-terminals limit, bad cwd) instead of a generic, doubled message.
         let reason = `HTTP ${res.status}`;
         let denialReason = null;
+        let denialPayload = null;
         try {
           const body = await res.json();
+          denialPayload = body;
           reason = body.message || body.error || reason;
           denialReason = body.reason || null;
         } catch (_) {
@@ -17628,15 +17920,20 @@ class TerminalManager {
             });
           } else {
             reason = `HTTP ${res.status}`;
+            denialPayload = null;
             try {
               const body = await res.json();
+              denialPayload = body;
               reason = body.message || body.error || reason;
             } catch (_) {
               /* non-JSON body — keep the status code */
             }
           }
         }
-        if (!res.ok) throw new Error(reason);
+        if (!res.ok) {
+          refusal = { status: res.status, payload: denialPayload };
+          throw new Error(reason);
+        }
       }
 
       const terminalInfo = await res.json();
@@ -17857,7 +18154,26 @@ class TerminalManager {
       return terminalInfo;
     } catch (err) {
       console.error("Failed to create terminal:", err);
-      alert("Failed to create terminal: " + err.message);
+      const message = err instanceof Error ? err.message : String(err || "");
+      const title = "Couldn't open a terminal";
+      this.showRefusalNotice({
+        key: "terminal-create",
+        title,
+        status: refusal ? refusal.status : 0,
+        payload: refusal?.payload || null,
+        message,
+        retry: () => this.createTerminal(split, options),
+        // The server did answer and accept: the failure is in this page.
+        notice:
+          answered && !refusal
+            ? {
+                kind: "error",
+                title,
+                body: `${message || "Something went wrong in this page"}. Reload the page, then try again.`,
+                action: "reload",
+              }
+            : null,
+      });
       return null;
     }
   }
@@ -17867,12 +18183,15 @@ class TerminalManager {
     const active = this.getActiveTerminal();
     if (!this.canCreateLinkedView(active)) return;
 
+    let status = 0;
+    let payload = null;
     try {
       const res = await fetch(
         `/api/terminals/${encodeURIComponent(this.activeId)}/linked-view`,
         { method: "POST" },
       );
-      const payload = await res.json().catch(() => ({}));
+      status = res.status;
+      payload = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(payload.error || "Failed to create linked view");
       }
@@ -17885,7 +18204,14 @@ class TerminalManager {
       });
     } catch (err) {
       console.error("Failed to create linked view:", err);
-      alert(`Failed to create linked view: ${err.message}`);
+      this.showRefusalNotice({
+        key: "linked-view",
+        title: "Couldn't open a linked view",
+        status,
+        payload: status && status >= 400 ? payload : null,
+        message: err instanceof Error ? err.message : "",
+        retry: () => this.createLinkedView(),
+      });
     }
   }
 
@@ -19021,10 +19347,20 @@ class TerminalManager {
   }
 
   async loadDir(path) {
+    let status = 0;
     try {
       const res = await fetch(`/api/browse?path=${encodeURIComponent(path)}`);
+      status = res.status;
       const data = await res.json();
-      if (data.error) return alert(data.error);
+      if (data.error) {
+        this.showRefusalNotice({
+          key: "dir-picker",
+          title: "Couldn't open that folder",
+          status,
+          payload: data,
+        });
+        return;
+      }
 
       this.currentDirPath = data.path;
       this.selectedDir = data.path;
@@ -19032,6 +19368,12 @@ class TerminalManager {
       this.renderDirList(data);
     } catch (err) {
       console.error("Failed to load directory:", err);
+      this.showRefusalNotice({
+        key: "dir-picker",
+        title: "Couldn't open that folder",
+        status,
+        message: "The server's answer could not be read.",
+      });
     }
   }
 
