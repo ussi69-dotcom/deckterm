@@ -71,7 +71,104 @@ function planSessionRowAction(session, options) {
   return { kind: "open-here", label: "Open here", statusClass };
 }
 
-const SessionActions = { planSessionRowAction, isSessionLive, resumeInfo };
+// --- Sessions sheet rows ------------------------------------------------------
+// Every value below can come from terminal output (a folder, a session or
+// operator name, an agent name, notification text), so it is escaped here and
+// nowhere else. The callers in app.js pass raw values.
+
+// Shared escaper (browser global, or CommonJS under bun); when neither is
+// there, the inline copy escapes anyway: a value never passes through as is.
+function resolveEscapeHtml() {
+  if (typeof window !== "undefined" && window.HtmlEscape?.escapeHtml) {
+    return window.HtmlEscape.escapeHtml;
+  }
+  if (typeof require !== "undefined") {
+    try {
+      return require("./html-escape").escapeHtml;
+    } catch {
+      // fall through to the inline copy
+    }
+  }
+  return (text) =>
+    String(text == null ? "" : text)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+}
+
+// One row of the Sessions sheet for a DeckTerm terminal. view fields (all raw):
+//   id, actionKind, actionLabel, statusClass ("active" | "ended"),
+//   attentionKind, attentionLabel, attentionText, tier (number or null),
+//   tierIcon (null or { tier, icon, label, tooltip }), rowTitle, title, cwd,
+//   agentChip (null, { kind: "agent", name, state },
+//              { kind: "resume", agent } or { kind: "running" }),
+//   meta (array of words joined with " · "), terminationAt (ms or 0).
+function renderSessionRowHtml(view) {
+  const esc = resolveEscapeHtml();
+  const v = view || {};
+  // A class token: chosen from the two known values, never taken from the view.
+  const statusClass = v.statusClass === "active" ? "active" : "ended";
+  const dot = statusClass === "active" ? "●" : "○";
+  const icon = v.tierIcon
+    ? `<span class="agent-tier-icon" data-tier="${esc(v.tierIcon.tier)}" role="img" aria-label="${esc(v.tierIcon.label)}" title="${esc(v.tierIcon.tooltip)}">${esc(v.tierIcon.icon)}</span>`
+    : "";
+  const attentionChip = v.attentionKind
+    ? `<span class="session-chip session-chip-attention" data-kind="${esc(v.attentionKind)}">${esc(v.attentionLabel)}</span>`
+    : "";
+  const chip = v.agentChip;
+  const agentChip = !chip
+    ? ""
+    : chip.kind === "agent"
+      ? `<span class="session-chip session-chip-agent">${esc(chip.name)}${chip.state ? ` · ${esc(chip.state)}` : ""}</span>`
+      : chip.kind === "resume"
+        ? `<span class="session-chip session-chip-agent session-chip-resume">${esc(chip.agent)} · was running</span>`
+        : chip.kind === "running"
+          ? `<span class="session-chip session-chip-running">Running</span>`
+          : "";
+  const meta = (v.meta || []).filter(Boolean).map(esc).join(" · ");
+  const terminationAt = Number(v.terminationAt) || 0;
+  const terminationLine = terminationAt
+    ? `<small class="session-termination-countdown" data-termination-at="${terminationAt}"></small>`
+    : "";
+  return `<div class="session-row" role="button" tabindex="0" data-session-id="${esc(v.id)}" data-row-action="${esc(v.actionKind)}" data-attention="${esc(v.attentionKind)}" data-tier="${esc(v.tier ?? "")}" title="${esc(v.rowTitle)}">
+          <div class="session-row-main">
+            <strong class="session-row-title"><span class="session-badge ${statusClass}">${dot}</span> ${icon}<span class="session-row-name">${esc(v.title)}</span>${attentionChip}${agentChip}</strong>
+            <div class="session-row-cwd">${esc(v.cwd)}</div>
+            ${v.attentionText ? `<div class="session-row-attention">${esc(v.attentionText)}</div>` : ""}
+            <small>${meta}</small>
+            ${terminationLine}
+          </div>
+          <span class="session-row-action" aria-hidden="true">${esc(v.actionLabel)}</span>
+        </div>`;
+}
+
+// One row of the Sessions sheet for an operator (a session started outside
+// DeckTerm). view fields (all raw): id, tier, tooltip, icon, word, name,
+// agent, cwd, activity.
+function renderOperatorSessionRowHtml(view) {
+  const esc = resolveEscapeHtml();
+  const v = view || {};
+  const word = String(v.word || "");
+  const agent = v.agent ? `${esc(v.agent)} · ` : "";
+  return `<div class="session-row session-row-operator" role="button" tabindex="0" data-session-id="${esc(v.id)}" data-row-action="operator" data-tier="${esc(v.tier)}" title="${esc(v.tooltip)}">
+          <div class="session-row-main">
+            <strong class="session-row-title"><span class="session-badge active">●</span> <span class="agent-tier-icon" data-tier="${esc(v.tier)}" role="img" aria-label="${esc(word)}">${esc(v.icon)}</span><span class="session-row-name">${esc(v.name)}</span><span class="session-chip session-chip-operator">operator</span><span class="session-chip session-chip-agent">${agent}${esc(word.toLowerCase())}</span></strong>
+            <div class="session-row-cwd">${esc(v.cwd || "")}</div>
+            <small>runs outside DeckTerm${v.activity ? ` · last activity ${esc(v.activity)}` : ""}</small>
+          </div>
+          <span class="session-row-action" aria-hidden="true">Open</span>
+        </div>`;
+}
+
+const SessionActions = {
+  planSessionRowAction,
+  isSessionLive,
+  resumeInfo,
+  renderSessionRowHtml,
+  renderOperatorSessionRowHtml,
+};
 
 if (typeof window !== "undefined") {
   window.SessionActions = SessionActions;
@@ -85,4 +182,6 @@ if (typeof exports !== "undefined") {
   exports.planSessionRowAction = planSessionRowAction;
   exports.isSessionLive = isSessionLive;
   exports.resumeInfo = resumeInfo;
+  exports.renderSessionRowHtml = renderSessionRowHtml;
+  exports.renderOperatorSessionRowHtml = renderOperatorSessionRowHtml;
 }

@@ -547,3 +547,97 @@ test("renderWorkspaceLauncher: the command is its own code line, Copy only with 
   const note = withCopy.find((n) => n.className === "launcher-setup-note");
   expect(note.textContent).toBe("The token works for one hour after DeckTerm writes it.");
 });
+
+// --- Hostile values stay text (regression guard) ------------------------------
+// Names, folders and agent words come from terminal output or the host. These
+// guards pin that they reach the page as text, never as markup.
+
+const HOSTILE = [
+  "<img src=x onerror=alert(1)>",
+  '"><b style="position:fixed;inset:0">x</b>',
+  "'></a><a href=\"//example.invalid\">",
+  "</span><script>1</script>",
+];
+
+// A document stub that refuses markup built from values: setting innerHTML
+// fails the test. The one exception is the brand mark, whose markup is a
+// constant (brand-mark.js) and must not contain any of the forbidden values.
+function strictDoc(forbidden = []) {
+  const doc = fakeDoc();
+  const make = doc.createElement;
+  return {
+    createElement(tag) {
+      const node = make(tag);
+      Object.defineProperty(node, "innerHTML", {
+        set(value) {
+          const markup = String(value).trim();
+          const constantMark =
+            node.className === "launcher-brand-mark" &&
+            /^<svg[\s\S]*<\/svg>$/.test(markup) &&
+            !forbidden.some((v) => markup.includes(v));
+          if (!constantMark) {
+            throw new Error("innerHTML used for a name or a folder");
+          }
+        },
+      });
+      return node;
+    },
+  };
+}
+
+const launcherModel = (value) => ({
+  sessions: [
+    {
+      id: value,
+      title: value,
+      cwd: `/srv/${value}`,
+      kind: "attach",
+      actionLabel: "Attach",
+      restorable: false,
+    },
+  ],
+  directories: [{ path: `/home/${value}`, name: value }],
+  shortcuts: [],
+});
+
+const launcherShape = (root) => {
+  const shape = [];
+  walk(root, (n) => shape.push(`${n.tag}.${n.className}`));
+  return shape;
+};
+
+for (const hostile of HOSTILE) {
+  test(`renderWorkspaceLauncher keeps ${JSON.stringify(hostile)} as text in every field`, () => {
+    const plainRoot = strictDoc().createElement("div");
+    renderWorkspaceLauncher(plainRoot, strictDoc(), launcherModel("plain"));
+    const doc = strictDoc([hostile]);
+    const root = doc.createElement("div");
+    renderWorkspaceLauncher(root, doc, launcherModel(hostile));
+
+    // Same nodes as for a plain value: nothing extra was created.
+    expect(launcherShape(root)).toEqual(launcherShape(plainRoot));
+
+    const found = [];
+    walk(root, (n) => found.push(n));
+    const rows = found.filter((n) => n.className === "launcher-row");
+    const sessionRow = rows.find((n) => "sessionId" in n.dataset);
+    const dirRow = rows.find((n) => "directory" in n.dataset);
+    const textOf = (row, cls) => {
+      const hit = [];
+      walk(row, (n) => n.className === cls && hit.push(n.textContent));
+      return hit;
+    };
+
+    // Session: id and tooltip round-trip, title and folder are text.
+    expect(sessionRow.dataset.sessionId).toBe(hostile);
+    expect(sessionRow.title).toBe(`Attach /srv/${hostile}`);
+    expect(textOf(sessionRow, "launcher-row-title")).toEqual([hostile]);
+    expect(textOf(sessionRow, "launcher-row-meta")).toEqual([`/srv/${hostile}`]);
+
+    // Recent folder: path round-trips, name and path are text.
+    expect(dirRow.dataset.directory).toBe(`/home/${hostile}`);
+    expect(dirRow.title).toBe(`New terminal in /home/${hostile}`);
+    expect(textOf(dirRow, "launcher-row-title")).toEqual([hostile]);
+    expect(textOf(dirRow, "launcher-row-meta")).toEqual([`/home/${hostile}`]);
+  });
+}
