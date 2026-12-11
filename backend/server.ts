@@ -123,6 +123,11 @@ import {
   applyOnboardingRemediation,
   redactDoctorPaths,
 } from "./onboarding-doctor";
+import {
+  canSeeRoot,
+  statusRoots,
+  type PathVisibility,
+} from "./services/path-visibility";
 import { supportsLinkedView as supportsTerminalLinkedView } from "./terminal-capabilities";
 import { isPrimarySessionHandle } from "./services/session-handles";
 import { runWithDeadline } from "./services/startup-deadline";
@@ -4997,9 +5002,9 @@ async function getFoundationStatus(
   c: {
     get: (key: string) => CloudflareAccessPayload | undefined;
   },
-  // The GET /api/settings/env-info rule (actorMaySeeSetupPaths): exact root
-  // paths only for an actor who may browse them.
-  { exactPaths }: { exactPaths: boolean },
+  // The rule GET /api/settings/env-info uses too (actorSetupPathVisibility):
+  // exact root paths only for the roots the actor may browse.
+  { visibility }: { visibility: PathVisibility },
 ) {
   const actor = getCurrentActor(c);
   const state = await getFoundationState();
@@ -5048,14 +5053,20 @@ async function getFoundationStatus(
         ? null
         : state.bootstrap.tokenPath,
     },
-    roots: state.roots.map((root) => ({
-      id: root.id,
-      // The name is the folder's basename, often the user name of a home root.
-      name: exactPaths ? root.name : null,
-      path: exactPaths ? root.path : null,
-      status: root.status,
-      warning: root.warning,
-    })),
+    roots: statusRoots(
+      state.roots.map((root) => ({
+        id: root.id,
+        name: root.name,
+        path: root.path,
+        status: root.status,
+        warning: root.warning,
+      })),
+      visibility,
+      [
+        { path: DECKTERM_STATE_DIR, label: "[state dir]" },
+        { path: process.env.HOME || "", label: "[home]" },
+      ],
+    ),
   };
 }
 
@@ -7130,14 +7141,14 @@ export function createWebApp() {
   // The env-info path rule for the status and doctor answers, except before
   // bootstrap: the first-time operator's Setup page shows the roots then, as
   // it shows tokenPath (the pre-bootstrap answer is a later slice).
-  async function actorMaySeeSetupPaths(c: any): Promise<boolean> {
-    if (!isBootstrapComplete(await getFoundationState())) return true;
-    return actorHoldsFilesystemCapability(c);
+  async function actorSetupPathVisibility(c: any): Promise<PathVisibility> {
+    if (!isBootstrapComplete(await getFoundationState())) return { all: true };
+    return actorPathVisibility(c);
   }
 
   app.get("/api/foundation/status", async (c) => {
-    const exactPaths = await actorMaySeeSetupPaths(c);
-    return c.json(await getFoundationStatus(c, { exactPaths }));
+    const visibility = await actorSetupPathVisibility(c);
+    return c.json(await getFoundationStatus(c, { visibility }));
   });
 
   // ---------------------------------------------------------------------
@@ -7330,6 +7341,18 @@ export function createWebApp() {
       wantsDisabled === false &&
       // The owner never reaches this point (owner_required above).
       teamGuardRefuses("reenable", false)
+    ) {
+      return deny("team_requires_isolation", 409);
+    }
+
+    // Raising a role (member to admin) hands a person more power over the
+    // shared service account, the same as adding one (slice I1, M2).
+    // Lowering a role stays allowed.
+    const ROLE_RANK: Record<string, number> = { member: 0, admin: 1, owner: 2 };
+    if (
+      wantsRole !== null &&
+      ROLE_RANK[wantsRole] > ROLE_RANK[target.role] &&
+      teamGuardRefuses("raise", false)
     ) {
       return deny("team_requires_isolation", 409);
     }
@@ -8151,14 +8174,19 @@ export function createWebApp() {
         forwardedProto,
       },
     });
-    // Same rule as env-info: without a filesystem grant the report keeps its
-    // shape, but the roots, the state folder and the home folder are replaced
-    // by labels wherever they appear (checks, config, snippets, script output).
-    const exactPaths = await actorMaySeeSetupPaths(c);
+    // Same rule as env-info: unless the actor may see everything, the report
+    // keeps its shape, but the roots it may not see, the state folder and the
+    // home folder are replaced by labels wherever they appear (checks,
+    // config, snippets, script output). Roots it may see are listed first
+    // with themselves as label, so they stay readable.
+    const visibility = await actorSetupPathVisibility(c);
     const state = await getFoundationState();
-    const shown = exactPaths
+    const shown = visibility.all
       ? report
       : redactDoctorPaths(report, [
+          ...state.roots
+            .filter((root) => canSeeRoot(visibility, root.id))
+            .map((root) => ({ path: root.path, label: root.path })),
           ...[
             ...ALLOWED_FILESYSTEM_ROOTS,
             ...state.roots.map((root) => root.path),
@@ -8172,7 +8200,7 @@ export function createWebApp() {
         ]);
     return c.json({
       ...shown,
-      foundation: await getFoundationStatus(c, { exactPaths }),
+      foundation: await getFoundationStatus(c, { visibility }),
     });
   });
 
@@ -8290,13 +8318,13 @@ export function createWebApp() {
       // (rev-parse, worktree add and its post-checkout hook): the same gate
       // as opening a terminal there, before git runs.
       if (body.useWorktree) {
-        const authorized = await authorizeTerminalCreate(
+        const exact = await authorizeExactTaskFolder(
           c,
-          { cwd: resolvedRoot },
-          { capability: "terminal.create" },
+          resolvedRoot,
+          { taskId: null, action: "task.create" },
           false,
         );
-        if (!authorized.ok) return authorized.response;
+        if (!exact.ok) return exact.response;
       }
     }
 
@@ -8629,42 +8657,111 @@ export function createWebApp() {
     );
   }
 
-  // The server's own worktree of a task: its real path, when the record says
-  // the task uses a worktree and the folder really lies inside the worktrees
-  // folder under the state folder. Anything else is null.
-  const taskWorktreesDir = join(taskStateDir, "worktrees");
-  async function ownTaskWorktree(task: {
-    useWorktree: boolean;
-    workingDirectory: string;
-  }): Promise<string | null> {
+  // A task's folder is not where it must be (gone, a fallback the create
+  // path picked, or a record pointing elsewhere): audited 409, nothing runs.
+  function refuseTaskFolder(
+    c: any,
+    authorized: Extract<TerminalCreateAuthorization, { ok: true }>,
+    audit: { taskId: string | null; action: string; data: Record<string, unknown> },
+  ): Response {
+    writeAuditEvent(authorized.state.db, {
+      actorUserId: authorized.ownerId,
+      action: audit.action,
+      resourceType: "task",
+      resourceId: audit.taskId,
+      decision: "deny",
+      reason: "task_folder_unavailable",
+      data: audit.data,
+    });
+    return c.json(
+      {
+        error:
+          "The task's folder is missing or outside its project root and worktree",
+        reason: "task_folder_unavailable",
+      },
+      409,
+    );
+  }
+
+  // The gate half of the create path on exactly the folder asked for. For a
+  // terminal the create path may fall back to another allowed folder when the
+  // asked one is gone; for a task that fallback must never decide, so the
+  // resolved folder has to be the asked folder's real path.
+  async function authorizeExactTaskFolder(
+    c: any,
+    folder: string,
+    audit: { taskId: string | null; action: string },
+    checkCreationLimits: boolean,
+  ): Promise<
+    | { ok: true; authorized: Extract<TerminalCreateAuthorization, { ok: true }> }
+    | { ok: false; response: Response }
+  > {
+    const authorized = await authorizeTerminalCreate(
+      c,
+      { cwd: folder },
+      { capability: "terminal.create" },
+      checkCreationLimits,
+    );
+    if (!authorized.ok) return authorized;
+    const real = await realpath(folder).catch(() => null);
+    if (authorized.resolvedCwd !== real) {
+      return {
+        ok: false,
+        response: refuseTaskFolder(c, authorized, {
+          ...audit,
+          data: { folder, resolvedCwd: authorized.resolvedCwd },
+        }),
+      };
+    }
+    return { ok: true, authorized };
+  }
+
+  // The server's own worktree of this task: its real path, when the record
+  // says the task uses a worktree and its working directory is exactly the
+  // folder the task runner assigned to this task and owner (real paths
+  // compared). Any other folder, including another task's or another
+  // owner's worktree, is null.
+  async function ownTaskWorktree(
+    task: {
+      id: string;
+      slug: string;
+      useWorktree: boolean;
+      workingDirectory: string;
+    },
+    ownerId: string,
+  ): Promise<string | null> {
     if (!task.useWorktree) return null;
+    const assigned = taskRunner.assignedWorktreeDir(task, ownerId);
+    if (!assigned) return null;
     try {
-      const [real, base] = await Promise.all([
+      const [real, expected] = await Promise.all([
         realpath(task.workingDirectory),
-        realpath(taskWorktreesDir),
+        realpath(assigned),
       ]);
-      return real.startsWith(`${base}/`) ? real : null;
+      return real === expected ? real : null;
     } catch {
       return null;
     }
   }
 
-  // Gate for start, judge and run-checks: authorize on the folder the person
-  // chose (the project root), then make sure the agent or the checks will run
-  // in the task's working directory: either that same authorized folder, or
-  // the task's own worktree. A fallback folder (task folder gone) or a
-  // working directory pointing anywhere else is refused, never used.
+  // Gate for start, judge and run-checks: authorize exactly on the folder the
+  // person chose (the project root of a worktree task, else the working
+  // directory), then make sure the agent or the checks will run in the
+  // task's working directory: that same folder, or the task's own worktree.
+  // runIn is the verified real folder the work must happen in.
   type TaskRunAuthorization =
     | {
         ok: true;
         authorized: Extract<TerminalCreateAuthorization, { ok: true }>;
         spawnIn?: string;
+        runIn: string;
       }
     | { ok: false; response: Response };
   async function authorizeTaskRun(
     c: any,
     task: {
       id: string;
+      slug: string;
       useWorktree: boolean;
       projectRoot: string;
       workingDirectory: string;
@@ -8673,13 +8770,15 @@ export function createWebApp() {
     action: string,
     checkCreationLimits: boolean,
   ): Promise<TaskRunAuthorization> {
-    const authorized = await authorizeTerminalCreate(
+    const requested = task.useWorktree ? task.projectRoot : task.workingDirectory;
+    const exact = await authorizeExactTaskFolder(
       c,
-      { cwd: task.useWorktree ? task.projectRoot : task.workingDirectory },
-      { capability: "terminal.create" },
+      requested,
+      { taskId: task.id, action },
       checkCreationLimits,
     );
-    if (!authorized.ok) return authorized;
+    if (!exact.ok) return exact;
+    const { authorized } = exact;
     const mismatch = await denyTaskIdentityMismatch(c, {
       canonicalOwnerId: authorized.ownerId,
       ownerId,
@@ -8687,32 +8786,21 @@ export function createWebApp() {
       action,
     });
     if (mismatch) return { ok: false, response: mismatch };
-    const worktree = await ownTaskWorktree(task);
-    const runIn = worktree ?? authorized.resolvedCwd;
-    const expected = await realpath(task.workingDirectory).catch(() => null);
-    if (runIn !== expected) {
-      writeAuditEvent(authorized.state.db, {
-        actorUserId: authorized.ownerId,
-        action,
-        resourceType: "task",
-        resourceId: task.id,
-        decision: "deny",
-        reason: "task_folder_unavailable",
-        data: { workingDirectory: task.workingDirectory, runIn },
-      });
+    if (task.workingDirectory === requested) {
+      return { ok: true, authorized, runIn: authorized.resolvedCwd };
+    }
+    const worktree = await ownTaskWorktree(task, ownerId);
+    if (!worktree) {
       return {
         ok: false,
-        response: c.json(
-          {
-            error:
-              "The task's folder is missing or outside its project root and worktree",
-            reason: "task_folder_unavailable",
-          },
-          409,
-        ),
+        response: refuseTaskFolder(c, authorized, {
+          taskId: task.id,
+          action,
+          data: { workingDirectory: task.workingDirectory },
+        }),
       };
     }
-    return { ok: true, authorized, spawnIn: worktree ?? undefined };
+    return { ok: true, authorized, spawnIn: worktree, runIn: worktree };
   }
 
   // Carries the create path's own denial out of a task launch callback: the
@@ -8746,12 +8834,24 @@ export function createWebApp() {
         task.id,
         { ownerId },
         async (current) => {
+          // Authorize again on the current record, under the task lock and
+          // right before the spawn, so a grant revoked or a record changed
+          // since the check above is honoured. This writes a second set of
+          // allow audit rows per start (accepted, audit 2026-12-11 round 3).
+          const fresh = await authorizeTaskRun(
+            c,
+            current,
+            ownerId,
+            "task.start",
+            true,
+          );
+          if (!fresh.ok) throw new TerminalCreateDenied(fresh.response);
           const created = await spawnAuthorizedTerminal(
             c,
-            run.authorized,
+            fresh.authorized,
             { cols: 120, rows: 30 },
             undefined,
-            run.spawnIn,
+            fresh.spawnIn,
           );
           if (!created.ok) throw new TerminalCreateDenied(created.response);
           const terminal = created.terminal;
@@ -8789,9 +8889,12 @@ export function createWebApp() {
         resourceType: "task",
         resourceId: task.id,
         decision: "allow",
-        data: { cwd: run.spawnIn ?? run.authorized.resolvedCwd },
+        data: { cwd: run.runIn },
       });
-      return c.json(await taskRunner.runChecks(task.id, { ownerId }));
+      // The runner refuses if the record no longer points at this folder.
+      return c.json(
+        await taskRunner.runChecks(task.id, { ownerId }, run.runIn),
+      );
     } catch (err) {
       return taskErrorResponse(c, err);
     }
@@ -8807,7 +8910,11 @@ export function createWebApp() {
       // task's folder, so a denied caller must not get that far.
       const run = await authorizeTaskRun(c, task, ownerId, "task.judge", true);
       if (!run.ok) return run.response;
-      const prompt = await taskRunner.buildJudgePrompt(task.id, { ownerId });
+      const prompt = await taskRunner.buildJudgePrompt(
+        task.id,
+        { ownerId },
+        run.runIn,
+      );
       const {
         task: updated,
         launched: { terminal },
@@ -8815,18 +8922,29 @@ export function createWebApp() {
         task.id,
         { ownerId },
         async (current) => {
-          // Spawn half of the create path, as for the worker; the prompt file
-          // is written before the command that reads it.
+          // As for the worker: authorize again on the current record under
+          // the lock (a second set of allow audit rows, accepted). Then the
+          // prompt file, then the spawn, then the command that reads the
+          // file: a failed spawn leaves nothing running (a prompt file left
+          // behind is harmless).
+          const fresh = await authorizeTaskRun(
+            c,
+            current,
+            ownerId,
+            "task.judge",
+            true,
+          );
+          if (!fresh.ok) throw new TerminalCreateDenied(fresh.response);
+          await writeFile(current.controlFiles.judgePromptFile, prompt);
           const created = await spawnAuthorizedTerminal(
             c,
-            run.authorized,
+            fresh.authorized,
             { cols: 120, rows: 30 },
             undefined,
-            run.spawnIn,
+            fresh.spawnIn,
           );
           if (!created.ok) throw new TerminalCreateDenied(created.response);
           const terminal = created.terminal;
-          await writeFile(current.controlFiles.judgePromptFile, prompt);
           terminal.terminal.write(`${buildJudgeCommand(current)}\n`);
           return { terminalId: terminal.id, terminal };
         },
@@ -8887,13 +9005,13 @@ export function createWebApp() {
       // Removing a worktree runs git in the project root as the service
       // account: the same gate as opening a terminal there, before git runs.
       if (task.useWorktree && task.workingDirectory !== task.projectRoot) {
-        const authorized = await authorizeTerminalCreate(
+        const exact = await authorizeExactTaskFolder(
           c,
-          { cwd: task.projectRoot },
-          { capability: "terminal.create" },
+          task.projectRoot,
+          { taskId: task.id, action: "task.delete" },
           false,
         );
-        if (!authorized.ok) return authorized.response;
+        if (!exact.ok) return exact.response;
       }
       return c.json(await taskRunner.deleteTask(task.id, { ownerId }));
     } catch (err) {
@@ -11503,46 +11621,53 @@ export function createWebApp() {
     return c.json({ settings: getUserSettings(state.db, actor.id) });
   });
 
-  // Does the resolved actor already hold a filesystem capability (i.e. is
-  // allowed to browse the registered roots)? Read-only: never writes an audit
-  // row (this is consulted on every settings-window open, and a deny here is
-  // an expected, benign state — not a host-access attempt). Mirrors the
-  // allow conditions of requireFoundationCapability("root.use", …) without the
-  // deny side effects.
-  async function actorHoldsFilesystemCapability(c: any): Promise<boolean> {
-    if (isFoundationLegacyBypassEnabled()) return true;
-    if (isEdgeProtectedTunnelMode(process.env)) return true;
+  // Which registered roots may the resolved actor see exactly (all of them,
+  // or the ones it holds root.use on)? Read-only: never writes an audit row
+  // (this is consulted on every settings-window open, and a deny here is an
+  // expected, benign state — not a host-access attempt). Mirrors the allow
+  // conditions of requireFoundationCapability("root.use", …) without the deny
+  // side effects. The state and home folders are shown only with "all".
+  async function actorPathVisibility(c: any): Promise<PathVisibility> {
+    const none: PathVisibility = { all: false, rootIds: new Set() };
+    if (isFoundationLegacyBypassEnabled()) return { all: true };
+    if (isEdgeProtectedTunnelMode(process.env)) return { all: true };
     const state = await getFoundationState();
-    if (!isBootstrapComplete(state)) return false;
+    if (!isBootstrapComplete(state)) return none;
     // Resolve like requireFoundationCapability: an owner/admin holds root.use
     // through the role bundle (no grant rows exist for it), an invited
     // user's grants are keyed by the canonical users.id, and disabled wins.
     let ownerId: string;
     try {
       const canonical = resolveCanonicalOwnerId(state, getCurrentActor(c));
-      if (canonical.user?.disabled) return false;
+      if (canonical.user?.disabled) return none;
       if (
         canonical.user &&
         roleImpliesCapability(canonical.user.role, "root.use")
       ) {
-        return true;
+        return { all: true };
       }
       ownerId = canonical.ownerId;
     } catch (err) {
-      if (err instanceof IdentityConflictError) return false;
+      if (err instanceof IdentityConflictError) return none;
       throw err;
     }
-    // Match the same shape requireFileAccess would check: root.use on any
-    // registered root (admins hold the "*"/"*" wildcard; per-root grants are
-    // matched by their rootId). hasScopedGrant treats "*" as a wildcard on
-    // both sides, so checking the first root's id also catches wildcard grants.
-    const firstRootId = state.roots[0]?.id;
-    return hasScopedGrant(state.db, {
-      userId: ownerId,
-      capability: "root.use",
-      resourceType: "root",
-      resourceId: firstRootId || "*",
-    });
+    // One grant shows one root: the same per-root shape requireFileAccess
+    // checks (hasScopedGrant also honours a "*" grant row).
+    return {
+      all: false,
+      rootIds: new Set(
+        state.roots
+          .filter((root) =>
+            hasScopedGrant(state.db, {
+              userId: ownerId,
+              capability: "root.use",
+              resourceType: "root",
+              resourceId: root.id,
+            }),
+          )
+          .map((root) => root.id),
+      ),
+    };
   }
 
   // GET /api/settings/env-info — read-only, non-secret server config.
@@ -11596,10 +11721,15 @@ export function createWebApp() {
     });
 
     // --- Path-valued rows: coarsened by default, exact only with capability. ---
-    const canSeePaths = await actorHoldsFilesystemCapability(c);
+    const visibility = await actorPathVisibility(c);
     const rootCount = ALLOWED_FILESYSTEM_ROOTS.length;
+    const visibleRoots = visibility.all
+      ? []
+      : (await getFoundationState()).roots.filter((root) =>
+          canSeeRoot(visibility, root.id),
+        );
 
-    if (canSeePaths) {
+    if (visibility.all) {
       env.push({
         key: "ALLOWED_FILE_ROOTS",
         value: ALLOWED_FILESYSTEM_ROOTS.join(", "),
@@ -11610,6 +11740,22 @@ export function createWebApp() {
         key: "DECKTERM_STATE_DIR",
         value: DECKTERM_STATE_DIR,
         description: "Directory holding foundation state, sockets, and DB.",
+      });
+    } else if (visibleRoots.length > 0) {
+      // A member sees the roots it holds root.use on, never the state folder.
+      const hidden = rootCount - visibleRoots.length;
+      env.push({
+        key: "ALLOWED_FILE_ROOTS",
+        value:
+          visibleRoots.map((root) => root.path).join(", ") +
+          (hidden > 0 ? `, and ${hidden} more (paths hidden)` : ""),
+        description:
+          "Filesystem roots you may use (the paths of other roots are hidden).",
+      });
+      env.push({
+        key: "DECKTERM_STATE_DIR",
+        value: "configured",
+        description: "Server state directory (exact path hidden).",
       });
     } else {
       env.push({

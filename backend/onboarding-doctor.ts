@@ -10,6 +10,7 @@ import {
   resolveDoctorEnvFile,
   type ServiceLifecycle,
 } from "./service-lifecycle";
+import { buildPathRedactor } from "./services/path-visibility";
 
 export type DoctorCheckStatus = "ok" | "warning" | "failed";
 export type DoctorPublishMode =
@@ -1235,37 +1236,16 @@ export async function runOnboardingDoctor(
 /**
  * Replaces every occurrence of the given host paths in a doctor report's
  * strings with a label, keeping the report's shape so the Setup page still renders.
- * Used for an actor who may not see exact paths (the env-info rule). Longer
- * paths go first, so a state folder inside a home root keeps its own label,
- * and a match must end at a path boundary (`/srv` never hits `/srv2`).
+ * Used for an actor who may not see every path (path-visibility.ts): a path
+ * whose label is itself stays. Matching and boundaries: buildPathRedactor.
  */
 export function redactDoctorPaths(
   report: OnboardingDoctorResult,
   paths: Array<{ path: string; label: string }>,
 ): OnboardingDoctorResult {
-  const seen = new Set<string>();
-  const rules = paths
-    .map(({ path, label }) => ({ path: path.replace(/\/+$/, ""), label }))
-    .filter(({ path }) => {
-      if (!path.startsWith("/") || seen.has(path)) return false;
-      seen.add(path);
-      return true;
-    })
-    .sort((a, b) => b.path.length - a.path.length)
-    .map(({ path, label }) => ({
-      pattern: new RegExp(
-        `(?<![\\w.-])${path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w.-])`,
-        "g",
-      ),
-      label,
-    }));
+  const redact = buildPathRedactor(paths);
   const walk = (node: unknown): unknown => {
-    if (typeof node === "string") {
-      return rules.reduce(
-        (text, { pattern, label }) => text.replace(pattern, () => label),
-        node,
-      );
-    }
+    if (typeof node === "string") return redact(node);
     if (Array.isArray(node)) return node.map(walk);
     if (node && typeof node === "object") {
       return Object.fromEntries(

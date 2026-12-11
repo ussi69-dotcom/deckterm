@@ -791,3 +791,137 @@ test("F: a member without terminal.write on the recorded session cannot type a t
   expect(await messageCount(taskId)).toBe(0);
   await killAllTerminals();
 });
+
+// ---------------------------------------------------------------------------
+// Round 3 (security review of the whole diff).
+// ---------------------------------------------------------------------------
+
+test("R3-1: a deleted project root never authorizes on its parent root: start, judge, run-checks and delete are refused", async () => {
+  const repo = await createRepo("repo-r3-1");
+  setRole("owner");
+  const { task } = await createTaskWith({
+    projectRoot: repo,
+    useWorktree: true,
+    checks: [{ label: "marker", command: "touch r3-fallback.marker" }],
+  });
+  if (!task) throw new Error("no task");
+  await rm(repo, { recursive: true, force: true });
+  // The caller holds both grants on the parent allowed root, so a fallback
+  // to that root would pass the capability checks.
+  setRole("member");
+  ungrantAll();
+  grant("terminal.create");
+  grant("root.use");
+  const sessionsBefore = sessionCount();
+  try {
+    for (const action of ["start", "run-checks"]) {
+      const res = await post(`/api/tasks/${task.id}/${action}`);
+      expect(res.status).toBe(409);
+      expect(((await res.json()) as { reason: string }).reason).toBe(
+        "task_folder_unavailable",
+      );
+    }
+    const patched = await app.fetch(
+      new Request(`http://deckterm.test/api/tasks/${task.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ status: "needs-judge" }),
+      }),
+    );
+    expect(patched.status).toBe(200);
+    const judge = await post(`/api/tasks/${task.id}/judge`);
+    expect(judge.status).toBe(409);
+    expect(((await judge.json()) as { reason: string }).reason).toBe(
+      "task_folder_unavailable",
+    );
+    const del = await app.fetch(
+      new Request(`http://deckterm.test/api/tasks/${task.id}`, {
+        method: "DELETE",
+      }),
+    );
+    expect(del.status).toBe(409);
+    expect(((await del.json()) as { reason: string }).reason).toBe(
+      "task_folder_unavailable",
+    );
+    expect(sessionCount()).toBe(sessionsBefore);
+    expect(existsSync(join(task.workingDirectory, "r3-fallback.marker"))).toBe(
+      false,
+    );
+    expect(existsSync(task.workingDirectory)).toBe(true);
+  } finally {
+    ungrantAll();
+    await killAllTerminals();
+  }
+});
+
+test("R3-2: a record pointing at another task's or another owner's worktree is refused", async () => {
+  const repo = await createRepo("repo-r3-2");
+  setRole("owner");
+  const first = await createTaskWith({ projectRoot: repo, useWorktree: true });
+  const second = await createTaskWith({ projectRoot: repo, useWorktree: true });
+  if (!first.task || !second.task) throw new Error("no task");
+  const foreignOwner = join(stateDir, "worktrees", "someone-else", "theirs-12345678");
+  await mkdir(foreignOwner, { recursive: true });
+  const recordPath = join(second.task.taskDir, "task.json");
+  const original = await readFile(recordPath, "utf8");
+  const sessionsBefore = sessionCount();
+  try {
+    for (const target of [first.task.workingDirectory, foreignOwner]) {
+      const record = JSON.parse(original);
+      record.workingDirectory = target;
+      await writeFile(recordPath, JSON.stringify(record, null, 2));
+      const res = await post(`/api/tasks/${second.task.id}/start`);
+      expect(res.status).toBe(409);
+      expect(((await res.json()) as { reason: string }).reason).toBe(
+        "task_folder_unavailable",
+      );
+      expect(sessionCount()).toBe(sessionsBefore);
+    }
+  } finally {
+    await writeFile(recordPath, original);
+    await killAllTerminals();
+  }
+});
+
+test("R3-3a: a grant revoked between the first authorization and the launch leaves no terminal", async () => {
+  const repo = await createRepo("repo-r3-3");
+  setRole("owner");
+  const { task } = await createTaskWith({ projectRoot: repo, useWorktree: false });
+  if (!task) throw new Error("no task");
+  const checks = await post(`/api/tasks/${task.id}/run-checks`);
+  expect(checks.status).toBe(200);
+  // Building the judge prompt runs `git status` after the first
+  // authorization; git runs core.fsmonitor, and this hook revokes the
+  // member's terminal.create grant at exactly that moment.
+  const revoke = join(workDir, "revoke-r3.ts");
+  await writeFile(
+    revoke,
+    `import { Database } from "bun:sqlite";
+const db = new Database(${JSON.stringify(join(stateDir, "deckterm.db"))});
+db.query("DELETE FROM scoped_grants WHERE user_id = 'anonymous' AND capability = 'terminal.create'").run();
+db.close();
+`,
+  );
+  const hook = join(workDir, "fsmonitor-r3.sh");
+  await writeFile(hook, `#!/bin/sh\n${process.execPath} ${revoke}\nexit 1\n`);
+  await chmod(hook, 0o755);
+  git(["-C", repo, "config", "core.fsmonitor", hook]);
+  setRole("member");
+  ungrantAll();
+  grant("terminal.create");
+  grant("root.use");
+  const sessionsBefore = sessionCount();
+  try {
+    const res = await post(`/api/tasks/${task.id}/judge`);
+    expect(res.status).toBe(403);
+    expect(((await res.json()) as { reason: string }).reason).toBe(
+      "missing_capability",
+    );
+    expect(sessionCount()).toBe(sessionsBefore);
+  } finally {
+    git(["-C", repo, "config", "--unset", "core.fsmonitor"]);
+    ungrantAll();
+    await killAllTerminals();
+  }
+  expect(await taskStatus(task.id)).toBe("needs-judge");
+});

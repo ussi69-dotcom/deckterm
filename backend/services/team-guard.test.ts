@@ -82,3 +82,30 @@ test("isTrustedTeamDeclared: only the exact value 1 declares a trusted team", ()
   }
   expect(isTrustedTeamDeclared({})).toBe(false);
 });
+
+// Round 3 (security review): raising a person's role (member to admin) gives
+// a person more power over the shared service account, so it is guarded like
+// the other three actions. The owner is never a target (owner immutable).
+describe("decideNewPersonAllowed: raising a role", () => {
+  for (const isolation of BOOLS) {
+    for (const trustedTeam of BOOLS) {
+      for (const legacyBypass of BOOLS) {
+        const refused = !isolation && !trustedTeam && !legacyBypass;
+        test(`raise isolation=${isolation} trustedTeam=${trustedTeam} legacyBypass=${legacyBypass} -> ${refused ? "refuse" : "allow"}`, () => {
+          const decision = decideNewPersonAllowed({
+            isolation,
+            trustedTeam,
+            legacyBypass,
+            action: "raise",
+            targetIsOwner: false,
+          });
+          expect(decision).toEqual(
+            refused
+              ? { allowed: false, reason: "team_requires_isolation" }
+              : { allowed: true },
+          );
+        });
+      }
+    }
+  }
+});

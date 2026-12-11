@@ -3,6 +3,7 @@ import {
   mkdir,
   readFile,
   readdir,
+  realpath,
   rename,
   rm,
   writeFile,
@@ -589,6 +590,20 @@ export function createTaskRunner(options: TaskRunnerOptions) {
     }
   }
 
+  async function requireVerifiedFolder(
+    task: TaskRecord,
+    verifiedFolder: string | undefined,
+  ): Promise<void> {
+    if (verifiedFolder === undefined) return;
+    const current = await realpath(task.workingDirectory).catch(() => null);
+    if (current !== verifiedFolder) {
+      throw new TaskRunnerError(
+        "The task's folder changed after it was authorized",
+        409,
+      );
+    }
+  }
+
   // Claims a phase, launches it and records the result under one lock, so two
   // concurrent starts cannot both launch. `launch` runs only when the table
   // allows the start.
@@ -658,6 +673,13 @@ export function createTaskRunner(options: TaskRunnerOptions) {
     await writeFile(task.controlFiles.roundsFile, "", { flag: "a" });
   }
 
+  // The one computation of the worktree folder this server assigns to a
+  // task: createWorktree creates it, and the routes accept nothing else as a
+  // worktree task's working directory (assignedWorktreeDir).
+  function worktreeDirFor(ownerId: string, slug: string): string {
+    return join(worktreesDir, sanitizePathSegment(ownerId), slug);
+  }
+
   async function createWorktree({
     projectRoot,
     ownerId,
@@ -679,7 +701,7 @@ export function createTaskRunner(options: TaskRunnerOptions) {
     }
 
     const repoRoot = repoResult.stdout.trim() || projectRoot;
-    const worktreeDir = join(worktreesDir, sanitizePathSegment(ownerId), slug);
+    const worktreeDir = worktreeDirFor(ownerId, slug);
     await mkdir(join(worktreesDir, sanitizePathSegment(ownerId)), {
       recursive: true,
     });
@@ -1070,6 +1092,27 @@ export function createTaskRunner(options: TaskRunnerOptions) {
       return launchPhase(id, actor, "start-judge", launch, recordJudgeStarted);
     },
 
+    // The worktree folder this server assigned to the task, for the owner
+    // the routes key on. null when the record's slug cannot be this task's
+    // (every slug ends with the first 8 characters of the task id, and holds
+    // no path separator), so a record edited to name another task's or
+    // another owner's worktree never matches.
+    assignedWorktreeDir(
+      task: { id: string; slug: string },
+      ownerId: string,
+    ): string | null {
+      const slug = String(task.slug || "");
+      if (
+        !slug.endsWith(`-${task.id.slice(0, 8)}`) ||
+        slug.includes("/") ||
+        slug.includes("\\") ||
+        slug.startsWith(".")
+      ) {
+        return null;
+      }
+      return worktreeDirFor(ownerId, slug);
+    },
+
     // Record a start that already happened, without asking the table. Only
     // tests use these, to reach states the routes cannot.
     async markWorkerStarted(
@@ -1095,11 +1138,20 @@ export function createTaskRunner(options: TaskRunnerOptions) {
     // The lock is held to claim the phase and to finish it, never while the
     // commands run: they can take minutes, and pause, reset and messages must
     // still get through.
-    async runChecks(id: string, actor: ActorContext): Promise<TaskRecord> {
+    //
+    // verifiedFolder: the real path the route authorized. A record whose
+    // working directory no longer resolves to it (changed in between) is
+    // refused before the phase is claimed, and the checks run in that folder.
+    async runChecks(
+      id: string,
+      actor: ActorContext,
+      verifiedFolder?: string,
+    ): Promise<TaskRecord> {
       const runId = crypto.randomUUID();
       const startedAt = new Date().toISOString();
       const claimed = await runExclusive(id, async () => {
         const task = await loadTask(id, actor.ownerId);
+        await requireVerifiedFolder(task, verifiedFolder);
         if (hasOrphanedChecks(task)) await settleOrphanedChecks(task);
         applyTaskEvent(task, "start-checks");
         task.activeCheckRunId = runId;
@@ -1111,7 +1163,7 @@ export function createTaskRunner(options: TaskRunnerOptions) {
         const results: NonNullable<TaskRecord["lastCheckRun"]>["results"] = [];
         for (const check of claimed.checks) {
           const result = await runCommand({
-            cwd: claimed.workingDirectory,
+            cwd: verifiedFolder ?? claimed.workingDirectory,
             args: ["bash", "-lc", check.command],
             timeoutMs: 120_000,
           }).catch(
@@ -1151,15 +1203,21 @@ export function createTaskRunner(options: TaskRunnerOptions) {
       }
     },
 
-    async buildJudgePrompt(id: string, actor: ActorContext): Promise<string> {
+    // verifiedFolder: as for runChecks; git runs only in the authorized folder.
+    async buildJudgePrompt(
+      id: string,
+      actor: ActorContext,
+      verifiedFolder?: string,
+    ): Promise<string> {
       const task = await loadTask(id, actor.ownerId);
+      await requireVerifiedFolder(task, verifiedFolder);
       const status = await runCommand({
-        cwd: task.workingDirectory,
+        cwd: verifiedFolder ?? task.workingDirectory,
         args: ["git", "status", "--porcelain", "-b"],
         timeoutMs: 10_000,
       }).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
       const diffStat = await runCommand({
-        cwd: task.workingDirectory,
+        cwd: verifiedFolder ?? task.workingDirectory,
         args: ["git", "diff", "--stat"],
         timeoutMs: 10_000,
       }).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));

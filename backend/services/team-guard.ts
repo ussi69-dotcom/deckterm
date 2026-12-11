@@ -5,7 +5,9 @@
 // in the environment, that everyone on this install is a trusted team. Pure:
 // the caller reads the environment and writes the audit row.
 
-export type TeamGuardAction = "invite" | "grant" | "reenable";
+// "raise": a role change to a role with more capabilities (member to admin);
+// it gives an existing person more power over the shared service account.
+export type TeamGuardAction = "invite" | "grant" | "reenable" | "raise";
 
 export type TeamGuardDecision =
   | { allowed: true }
@@ -34,7 +36,8 @@ export function decideNewPersonAllowed(input: {
   }
   // The owner exists from bootstrap and is covered by the role bundle, so a
   // grant to (or re-enable of) the owner adds nobody. An invite always adds
-  // someone.
+  // someone. The owner's role never changes through the API, so a raise
+  // always has a non-owner target.
   if (input.action !== "invite" && input.targetIsOwner) {
     return { allowed: true };
   }

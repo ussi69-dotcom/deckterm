@@ -376,3 +376,58 @@ test("with DECKTERM_OS_ISOLATION=1 and no declaration the guard is not consulted
     queryAudit("reason = ?", "team_requires_isolation").length,
   ).toBe(3);
 });
+
+// --- Round 3: raising a role -------------------------------------------------
+
+async function setRoleOf(userId: string, role: string) {
+  return app.fetch(
+    new Request(`http://deckterm.test/api/users/${userId}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ role }),
+    }),
+  );
+}
+
+test("isolation off, no declaration: raising a member to admin is 409 team_requires_isolation with an audit deny row", async () => {
+  delete process.env.DECKTERM_TRUSTED_TEAM;
+  delete process.env.DECKTERM_OS_ISOLATION;
+  expect(getFoundationUserById(openDb(), memberId)?.role).toBe("member");
+  const before = queryAudit(
+    "action = ? and reason = ? and resource_id = ?",
+    "users.update",
+    "team_requires_isolation",
+    memberId,
+  ).length;
+  const res = await setRoleOf(memberId, "admin");
+  expect(res.status).toBe(409);
+  expect((await res.json()).reason).toBe("team_requires_isolation");
+  expect(getFoundationUserById(openDb(), memberId)?.role).toBe("member");
+  const rows = queryAudit(
+    "action = ? and reason = ? and resource_id = ?",
+    "users.update",
+    "team_requires_isolation",
+    memberId,
+  );
+  expect(rows.length).toBe(before + 1);
+  expect(rows[0].decision).toBe("deny");
+});
+
+test("isolation off, no declaration: lowering an admin to member stays allowed", async () => {
+  setUserRole(openDb(), { userId: memberId, role: "admin" });
+  const res = await setRoleOf(memberId, "member");
+  expect(res.status).toBe(200);
+  expect(getFoundationUserById(openDb(), memberId)?.role).toBe("member");
+});
+
+test("with DECKTERM_TRUSTED_TEAM=1 raising a member to admin succeeds", async () => {
+  process.env.DECKTERM_TRUSTED_TEAM = "1";
+  try {
+    const res = await setRoleOf(memberId, "admin");
+    expect(res.status).toBe(200);
+    expect(getFoundationUserById(openDb(), memberId)?.role).toBe("admin");
+  } finally {
+    delete process.env.DECKTERM_TRUSTED_TEAM;
+    setUserRole(openDb(), { userId: memberId, role: "member" });
+  }
+});
