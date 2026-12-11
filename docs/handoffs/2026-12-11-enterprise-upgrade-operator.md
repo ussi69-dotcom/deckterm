@@ -45,6 +45,7 @@ Owner, 11 December 2026 20:45 UTC, #ovh-myclaude, verbatim:
 ## Running jobs
 
 - Listener (background task, deadline 12 Dec 21:22 UTC): restart after every event.
+- Four Opus subagents since 11 Dec 21:58 UTC (briefs `_brief-*.md` in the audit folder `~/.local/state/deckterm-operator/2026-12-11-audit/`): the S1 and S8 fix, uncommitted in the worktree `/home/deploy/deckterm_wt/sec-gaps` (branch `feature/security-small-gaps`), report `S1-S8-fix-report.md`; three plan drafts in `plans/` there (installation, company sign-in, isolation across a restart). I review, run the gate, commit.
 
 ## Open owner questions
 
@@ -63,7 +64,7 @@ Thirteen proposals wait in the backlog (keys in the log); the hourly run asks th
 
 ## While waiting
 
-- Read the weekly sweep's report when it lands (`~/myclaude/docs/*project-upgrade-deckterm*`; the newest is of 13 Nov); draft the installation plan.
+- Read the weekly sweep's report when it lands (`~/myclaude/docs/*project-upgrade-deckterm*`; newest: 13 Nov).
 
 ## Command recipes
 
@@ -73,7 +74,6 @@ cat ~/.local/state/deckterm-operator/listener.cmd   (the listener: ONE backgroun
 ~/.claude/bin/recovery-card register "$PWD/docs/handoffs/2026-12-11-enterprise-upgrade-operator.md"
 ~/.claude/bin/owner-decisions note --kind milestone --session deckterm-operator --title "<hook>" --text-file <f> [--image-file F --image-alt "…"]
 ~/.claude/bin/owner-decisions status-line --session deckterm-operator --text-file <f>
-~/.claude/bin/upkeep send --scope project:deckterm --listening deckterm-operator --status-title "<verdict>" --status-file status.txt [--dry-run]
 ~/.claude/bin/upkeep votes|take|done|hold --key project:deckterm/<key> --by deckterm-operator …
 ~/.claude/bin/codex-caller review --commit=<sha>
 ```
