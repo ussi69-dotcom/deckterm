@@ -42,24 +42,25 @@ Owner, 11 December 2026 20:45 UTC, #ovh-myclaude. His phrases with their checks;
 
 ## Running jobs
 
-- Listener (background task, deadline 12 Dec 21:22 UTC): restart after every event.
-- Two Opus subagents (briefs `_brief-*.md` in the audit folder `~/.local/state/deckterm-operator/2026-12-11-audit/`); both leave their changes uncommitted for my review, gate and commit: S1 and S8 in `/home/deploy/deckterm_wt/sec-gaps` (`feature/security-small-gaps`, report `S1-S8-fix-report.md`); the trusted-team guard in `/home/deploy/deckterm_wt/team-guard` (`feature/team-guard`, report `I1-team-guard-report.md`). Then ONE Codex review of both diffs together.
+- Listener (background task): restart after every event with `listener.cmd`. It runs when `pgrep -f "^python3 /home/deploy/.claude/bin/operator-listen --session deckterm-operator "` prints a pid.
+- Security batch: `/home/deploy/deckterm_wt/sec-gaps`, branch `feature/security-small-gaps` at `f5ba3b8` (S1, S8, the guard). Gate and the ONE Codex review started 11 Dec 22:50 UTC (`codex-review-security-batch-1.txt` in the audit folder `~/.local/state/deckterm-operator/2026-12-11-audit/`). Then its P1s, one re-check, merge.
+- Two Opus subagents, work left uncommitted for my review, gate and commit (briefs and reports in the audit folder): `/home/deploy/deckterm_wt/first-run` (`feature/first-run-card`; a picture to him before it lands) and `/home/deploy/deckterm_wt/op-alert` (`feature/operator-blocked-alert`).
 
 ## Open owner questions
 
-Open (asked 11 Dec through `upkeep`): `tasks-what-next`, `licence-and-versions`, `speed-polling`, `old-checkout-archive`. Backlog: `public-repo-emails`. After his answers run `upkeep send` again (his word of 11 Dec 22:22 UTC: no daily limit for work he asked for). The weekly sweep's own two proposals in this scope are not mine to ask; once approved I carry them out as the listener.
+Open: the logo final set (`owner-decisions ask` 441c6879, sent with a picture 11 Dec 22:44 UTC): on yes, land the set on `dev`, then `ack`.
 
-Approved 11 Dec, all taken by me. The exact wording he approved: `upkeep votes --scope project:deckterm --json`. Each ends with `upkeep done --say`, then `announce`: `company-sign-in` (Entra), `company-unix-accounts` (isolation; no second person without it), `admin-typing-policy` (see and end only), `logo-direction` (B; the final set to him first), `own-look-direction` (in parts, each first as a picture), `deploy-secrets-lock` (he moves the keys, I send the steps), `needs-you-card` (a picture from the phone), `agent-reports-own-status`, `operator-blocked-alert`, `files-three-data-losses`.
+All 15 proposals of the audit are approved (11 Dec) and taken by me. The exact wording he approved: `upkeep votes --scope project:deckterm --json`. Each ends with `upkeep done --say`, then `announce`. Done: `public-repo-emails`. Open: `company-sign-in` (Entra), `company-unix-accounts` (isolation), `admin-typing-policy` (see and end only), `logo-direction` (B), `own-look-direction` (pictures first), `deploy-secrets-lock` (he moves the keys), `needs-you-card` (picture first), `agent-reports-own-status`, `operator-blocked-alert`, `files-three-data-losses`, `tasks-what-next` (freeze), `licence-and-versions` (versions still open), `speed-polling`, `old-checkout-archive`. The weekly sweep's two proposals in this scope: carry out once he approves them.
 
 ## Queue
 
-1. Small security gaps (in progress, above), then S12. One Codex review for the batch, merge into `dev`, restart the development service, tell him.
+1. Security batch (above), then S12. Merge into `dev`; restart the development service when no sweep runs; tell him.
 2. `deploy-secrets-lock`, `admin-typing-policy`: small security slices, one Codex review.
-3. Installation: `docs/plans/2026-12-12-first-run-and-installer*.md` (S3 in slice 1, S9 in slice 5).
+3. Installation: `docs/plans/2026-12-12-first-run-and-installer*.md` (slices 3 and 4 in progress; S3 in slice 1, S9 in slice 5).
 4. Isolation: `docs/plans/2026-12-12-isolation-survives-restart*.md`, I2 to I13.
 5. Sign-in: `docs/plans/2026-12-12-company-sign-in-oidc*.md`, O1 to O8, four Codex reviews.
-6. Features, no Codex needed: `files-three-data-losses`, `operator-blocked-alert`, `agent-reports-own-status`, `needs-you-card`; read the weekly sweep's report first (overlap).
-7. Logo B final set and the look in parts, as pictures.
+6. Features: `files-three-data-losses` (read the weekly sweep's report first), `agent-reports-own-status`, `needs-you-card`, `speed-polling`, `tasks-what-next`; `old-checkout-archive`.
+7. Logo set on `dev` after his yes; the look in parts, as pictures.
 8. M4, M6 to M9, M11; S5, S6 for Cloudflare, S10, S11.
 
 ## While waiting
@@ -75,7 +76,7 @@ cat ~/.local/state/deckterm-operator/listener.cmd   (the listener: ONE backgroun
 ~/.claude/bin/owner-decisions note --kind milestone --session deckterm-operator --title "<hook>" --text-file <f> [--image-file F --image-alt "…"]
 ~/.claude/bin/owner-decisions status-line --session deckterm-operator --text-file <f>
 ~/.claude/bin/upkeep votes|take|done|hold --key project:deckterm/<key> --by deckterm-operator …
-~/.claude/bin/codex-caller review --commit=<sha>
+~/.claude/bin/codex-caller review --base=dev security "<what to look for>"   (from the worktree)
 ```
 
 Gate, outside the service environment:
@@ -120,6 +121,8 @@ Private instance: memory note `private-instance-recipe`.
 - 2026-12-11 22:22 UTC: the owner (in another project's channel, message `1797027743_158529.json`): the daily number of questions is not to limit work he asked for. Proposals marked with `upkeep propose --requested <his message of 20:45>`.
 - 2026-12-11 22:35 to 22:40 UTC: four more questions asked and answered within five minutes, each with the recommended variant; four more asked. Ledger ids are in `upkeep votes --scope project:deckterm --json`.
 - 2026-12-11 22:38 UTC: the S1 and S8 agent returned three escalations; settled by me (brief `_brief-S1-S8-round2.md`): authorize on the project folder and spawn in the server's own worktree; tasks refuse when the two user ids differ; pre-bootstrap answers unchanged. The guard is committed on `feature/team-guard` (`bab202e`).
+- 2026-12-11 22:42 to 22:47 UTC: the owner approved every remaining proposal (15 of 15). `public-repo-emails` done (`9112520`); licence file added (`87518a0`). Logo B final set sent as a picture with an approval question.
+- 2026-12-11 22:49 UTC: S1 and S8 round 2 done; committed `a7a8333`, the guard merged (`f5ba3b8`).
 
 ## Traps
 
@@ -133,3 +136,4 @@ Private instance: memory note `private-instance-recipe`.
 - The REPL context has no `Buffer`.
 - Claude Code hooks (its documentation, read 11 Dec): `Notification` with `notification_type` `permission_prompt` or `idle_prompt`, `Stop` and `PermissionRequest` exist. How a hook writes to the terminal is not confirmed (a summary named an output field `terminalSequence` and said hooks cannot open `/dev/tty`): check it before `agent-reports-own-status` is built.
 - Playwright dismisses a browser `alert()` unless the script listens for `dialog`: "nothing happened on screen" needs that listener before it is a finding.
+- `pgrep -f "operator-listen --session deckterm-operator"` without the anchor matches this session's own command line (the launch prompt names the listener): it reported a dead listener as running.
