@@ -1,5 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -419,14 +428,17 @@ test("deleteTask removes the git worktree before deleting task metadata", async 
     { ownerId: "user-1" },
   );
 
+  // The fake git creates no folder; the task's own worktree must exist to
+  // be removed.
+  await mkdir(task.workingDirectory, { recursive: true });
+  const worktree = await realpath(task.workingDirectory);
   await runner.deleteTask(task.id, { ownerId: "user-1" });
 
   expect(
     calls.some(
       (call) =>
         call.cwd === projectRoot &&
-        call.args.join(" ") ===
-          `git worktree remove --force ${task.workingDirectory}`,
+        call.args.join(" ") === `git worktree remove --force ${worktree}`,
     ),
   ).toBe(true);
   await expect(
@@ -536,4 +548,163 @@ test("createTask defaults both providers to claude when unspecified", async () =
   // still overridable per task via workerProvider/judgeProvider.
   expect(task.workerProvider).toBe("claude");
   expect(task.judgeProvider).toBe("claude");
+});
+
+// Round 3 (audit 2026-12-11): the route authorizes a folder, then the runner
+// runs commands. A record changed in between must not redirect them, so the
+// runner takes the verified folder and refuses a record that disagrees.
+test("runChecks and buildJudgePrompt refuse a verified folder that differs from the record, and run nothing", async () => {
+  const projectRoot = await realpath(await createTempDir());
+  const elsewhere = await realpath(await createTempDir());
+  const stateDir = await createTempDir();
+  const calls: string[] = [];
+  const runner = createTaskRunner({
+    stateDir,
+    resolveAllowedPath: async (value) =>
+      value === projectRoot ? projectRoot : null,
+    runCommand: async ({ cwd, args }) => {
+      calls.push(`${cwd}: ${args.join(" ")}`);
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+  const task = await runner.createTask(
+    {
+      title: "Verified folder",
+      description: "Run checks only where authorized.",
+      projectRoot,
+      workerProvider: "codex",
+      judgeProvider: "codex",
+      useWorktree: false,
+      checks: [{ label: "unit", command: "touch marker" }],
+    },
+    { ownerId: "user-1" },
+  );
+  calls.length = 0;
+
+  await expect(
+    runner.runChecks(task.id, { ownerId: "user-1" }, elsewhere),
+  ).rejects.toMatchObject({ status: 409 });
+  await expect(
+    runner.buildJudgePrompt(task.id, { ownerId: "user-1" }, elsewhere),
+  ).rejects.toMatchObject({ status: 409 });
+  expect(calls).toEqual([]);
+  expect((await runner.getTask(task.id, { ownerId: "user-1" })).status).toBe(
+    "ready",
+  );
+
+  const checked = await runner.runChecks(
+    task.id,
+    { ownerId: "user-1" },
+    projectRoot,
+  );
+  expect(checked.status).toBe("needs-judge");
+  expect(calls).toEqual([`${projectRoot}: bash -lc touch marker`]);
+});
+
+// The checks verify the folder before each command, not once: a folder
+// swapped while an earlier command runs stops the later ones.
+test("runChecks verifies the folder before each command and records the rest as not run", async () => {
+  const projectRoot = await realpath(await createTempDir());
+  const elsewhere = await realpath(await createTempDir());
+  const stateDir = await createTempDir();
+  const calls: string[] = [];
+  const runner = createTaskRunner({
+    stateDir,
+    resolveAllowedPath: async (value) =>
+      value === projectRoot ? projectRoot : null,
+    runCommand: async ({ cwd, args }) => {
+      calls.push(`${cwd}: ${args.join(" ")}`);
+      if (calls.length === 1) {
+        // The first check swaps the task's folder for a link elsewhere.
+        await rename(projectRoot, `${projectRoot}-moved`);
+        await symlink(elsewhere, projectRoot);
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+  const task = await runner.createTask(
+    {
+      title: "Swap between checks",
+      description: "Verify the folder before every command.",
+      projectRoot,
+      workerProvider: "codex",
+      judgeProvider: "codex",
+      useWorktree: false,
+      checks: [
+        { label: "swap", command: "swap" },
+        { label: "second", command: "touch marker" },
+        { label: "third", command: "touch other" },
+      ],
+    },
+    { ownerId: "user-1" },
+  );
+  calls.length = 0;
+
+  const checked = await runner.runChecks(
+    task.id,
+    { ownerId: "user-1" },
+    projectRoot,
+  );
+  expect(calls).toEqual([`${projectRoot}: bash -lc swap`]);
+  expect(checked.status).toBe("needs-user");
+  expect(checked.lastCheckRun?.success).toBe(false);
+  const results = checked.lastCheckRun?.results ?? [];
+  expect(results.map((result) => result.exitCode)).toEqual([0, 126, 126]);
+  expect(results[1]?.stderr).toBe(
+    "Not run: the task's folder changed while the checks were running",
+  );
+  const rounds = await readFile(task.controlFiles.roundsFile, "utf8");
+  expect(rounds).toContain('"success":false');
+  await rm(projectRoot, { force: true });
+  await rename(`${projectRoot}-moved`, projectRoot);
+});
+
+test("runChecks stops when stillAllowed refuses and records the rest as not run", async () => {
+  const projectRoot = await realpath(await createTempDir());
+  const stateDir = await createTempDir();
+  const calls: string[] = [];
+  const allowed = 2;
+  const runner = createTaskRunner({
+    stateDir,
+    resolveAllowedPath: async (value) =>
+      value === projectRoot ? projectRoot : null,
+    runCommand: async ({ args }) => {
+      calls.push(args.join(" "));
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+  const task = await runner.createTask(
+    {
+      title: "Withdrawn between checks",
+      description: "Ask before every command.",
+      projectRoot,
+      workerProvider: "codex",
+      judgeProvider: "codex",
+      useWorktree: false,
+      checks: [
+        { label: "first", command: "first" },
+        { label: "second", command: "second" },
+        { label: "third", command: "third" },
+      ],
+    },
+    { ownerId: "user-1" },
+  );
+  let asked = 0;
+  const checked = await runner.runChecks(
+    task.id,
+    { ownerId: "user-1" },
+    projectRoot,
+    async () => {
+      asked += 1;
+      return asked < allowed;
+    },
+  );
+  expect(calls).toEqual(["bash -lc first"]);
+  expect(asked).toBe(2);
+  expect(checked.status).toBe("needs-user");
+  const results = checked.lastCheckRun?.results ?? [];
+  expect(results.map((result) => result.exitCode)).toEqual([0, 126, 126]);
+  expect(results[2]?.stderr).toBe(
+    "Not run: access to this folder was withdrawn while the checks were running",
+  );
 });

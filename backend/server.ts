@@ -121,7 +121,13 @@ import {
   applyOnboardingProfile,
   runOnboardingDoctor,
   applyOnboardingRemediation,
+  redactDoctorPaths,
 } from "./onboarding-doctor";
+import {
+  canSeeRoot,
+  statusRoots,
+  type PathVisibility,
+} from "./services/path-visibility";
 import { supportsLinkedView as supportsTerminalLinkedView } from "./terminal-capabilities";
 import { isPrimarySessionHandle } from "./services/session-handles";
 import { runWithDeadline } from "./services/startup-deadline";
@@ -263,6 +269,11 @@ import {
   roleImpliesCapability,
   type ExecutionContext,
 } from "./services/foundation-authorization";
+import {
+  decideNewPersonAllowed,
+  isTrustedTeamDeclared,
+  type TeamGuardAction,
+} from "./services/team-guard";
 import {
   createOsMapping,
   deleteOsMapping,
@@ -1842,6 +1853,45 @@ function isFoundationLegacyBypassEnabled(): boolean {
   return isLegacyBootstrapBypassAllowed(process.env);
 }
 
+// Slice I1 (M2): read per request, like the legacy bypass, so the decision
+// always matches the running environment.
+function teamGuardRefuses(
+  action: TeamGuardAction,
+  targetIsOwner: boolean,
+): boolean {
+  return !decideNewPersonAllowed({
+    isolation: isOsIsolationEnabled(process.env),
+    trustedTeam: isTrustedTeamDeclared(process.env),
+    legacyBypass: isFoundationLegacyBypassEnabled(),
+    action,
+    targetIsOwner,
+  }).allowed;
+}
+
+/**
+ * Slice I1 (M2): an install that declares a trusted team leaves a record of
+ * that choice at every boot, so a later reader can see why people were added
+ * without isolation. Exported so the test can run the boot step without
+ * binding a port.
+ */
+export async function announceTrustedTeamAtBoot(): Promise<boolean> {
+  if (!isTrustedTeamDeclared(process.env)) return false;
+  const state = await getFoundationState();
+  writeAuditEvent(state.db, {
+    actorUserId: null,
+    action: "team.trusted_declared",
+    resourceType: "system",
+    resourceId: null,
+    decision: "allow",
+    reason: "declared",
+    data: { isolation: isOsIsolationEnabled(process.env) },
+  });
+  console.log(
+    "[team-guard] DECKTERM_TRUSTED_TEAM=1: this install declares a trusted team; people added without per-user isolation all run as the service account.",
+  );
+  return true;
+}
+
 /**
  * Canonical ownership (plan §2, invariant §9.9): terminal create, attach, WS
  * upgrade, and live-count checks store/compare the resolved `users.id`, not
@@ -2484,7 +2534,7 @@ async function requireTerminalSessionAccess({
 }: {
   actor: DeckTermActor;
   term: Terminal;
-  capability: "terminal.attach" | "terminal.manage";
+  capability: "terminal.attach" | "terminal.write" | "terminal.manage";
 }): Promise<
   | { ok: true; ownerId: string }
   | { ok: false; status: 403; reason: string; message: string }
@@ -4948,9 +4998,14 @@ async function requirePushNotificationUser(c: {
   }
 }
 
-async function getFoundationStatus(c: {
-  get: (key: string) => CloudflareAccessPayload | undefined;
-}) {
+async function getFoundationStatus(
+  c: {
+    get: (key: string) => CloudflareAccessPayload | undefined;
+  },
+  // The rule GET /api/settings/env-info uses too (actorSetupPathVisibility):
+  // exact root paths only for the roots the actor may browse.
+  { visibility }: { visibility: PathVisibility },
+) {
   const actor = getCurrentActor(c);
   const state = await getFoundationState();
   // B3-S3: exposes the resolved canonical role/disabled state for the admin
@@ -4998,13 +5053,20 @@ async function getFoundationStatus(c: {
         ? null
         : state.bootstrap.tokenPath,
     },
-    roots: state.roots.map((root) => ({
-      id: root.id,
-      name: root.name,
-      path: root.path,
-      status: root.status,
-      warning: root.warning,
-    })),
+    roots: statusRoots(
+      state.roots.map((root) => ({
+        id: root.id,
+        name: root.name,
+        path: root.path,
+        status: root.status,
+        warning: root.warning,
+      })),
+      visibility,
+      [
+        { path: DECKTERM_STATE_DIR, label: "[state dir]" },
+        { path: process.env.HOME || "", label: "[home]" },
+      ],
+    ),
   };
 }
 
@@ -6617,6 +6679,9 @@ async function createManagedTerminal({
   return managedTerminal;
 }
 
+// Thrown by createOwnedTerminal under requireCwd: the folder is not there.
+class SpawnFolderUnavailableError extends Error {}
+
 async function createOwnedTerminal({
   cwd,
   cols = 120,
@@ -6625,6 +6690,7 @@ async function createOwnedTerminal({
   ownerEmail,
   exec,
   paneOptions,
+  requireCwd = false,
 }: {
   cwd: string;
   cols?: number;
@@ -6634,8 +6700,23 @@ async function createOwnedTerminal({
   /** B2: brokered execution context (mapped uid) when isolation is active. */
   exec?: BrokeredExecContext;
   paneOptions?: TerminalCreateSessionOptions;
+  /**
+   * The task spawn path only: cwd is a verified real folder, and when it is
+   * not that directory any more the spawn throws SpawnFolderUnavailableError
+   * instead of falling back to $HOME.
+   */
+  requireCwd?: boolean;
 }): Promise<Terminal> {
   const fs = await import("fs/promises");
+  if (requireCwd) {
+    const real = await fs.realpath(cwd).catch(() => null);
+    const isDir = real
+      ? await fs.stat(real).then((s) => s.isDirectory(), () => false)
+      : false;
+    if (!cwd || real !== cwd || !isDir) {
+      throw new SpawnFolderUnavailableError(cwd);
+    }
+  }
   let resolvedCwd = cwd || process.env.HOME || "/";
   try {
     const pathStat = await fs.stat(resolvedCwd);
@@ -6827,8 +6908,9 @@ export function createWebApp() {
   // Resolve at call time (not the frozen const) so task workspaces follow the
   // current DECKTERM_STATE_DIR — keeps tests that set a temp state dir after
   // import from leaking api-task-* dirs into the live ~/.deckterm.
+  const taskStateDir = resolveStateDir();
   const taskRunner = createTaskRunner({
-    stateDir: resolveStateDir(),
+    stateDir: taskStateDir,
     resolveAllowedPath,
     maxRounds: DECKTERM_TASK_MAX_ROUNDS,
     allowedProviders: DECKTERM_TASK_PROVIDERS,
@@ -7075,8 +7157,17 @@ export function createWebApp() {
     return c.json({ ok: true, user: result.user });
   });
 
+  // The env-info path rule for the status and doctor answers, except before
+  // bootstrap: the first-time operator's Setup page shows the roots then, as
+  // it shows tokenPath (the pre-bootstrap answer is a later slice).
+  async function actorSetupPathVisibility(c: any): Promise<PathVisibility> {
+    if (!isBootstrapComplete(await getFoundationState())) return { all: true };
+    return actorPathVisibility(c);
+  }
+
   app.get("/api/foundation/status", async (c) => {
-    return c.json(await getFoundationStatus(c));
+    const visibility = await actorSetupPathVisibility(c);
+    return c.json(await getFoundationStatus(c, { visibility }));
   });
 
   // ---------------------------------------------------------------------
@@ -7171,6 +7262,9 @@ export function createWebApp() {
     if (!requestedRole) {
       return deny("invalid_role");
     }
+    if (teamGuardRefuses("invite", false)) {
+      return deny("team_requires_isolation", 409);
+    }
 
     try {
       const created = state.db.transaction(() => {
@@ -7213,7 +7307,7 @@ export function createWebApp() {
     if (!gate.ok) return c.json(gate.body, gate.status as never);
 
     const state = await getFoundationState();
-    const deny = (reason: string, status: 400 | 403 | 404 = 400) => {
+    const deny = (reason: string, status: 400 | 403 | 404 | 409 = 400) => {
       writeAuditEvent(state.db, {
         actorUserId: gate.ownerId,
         action: "users.update",
@@ -7257,6 +7351,29 @@ export function createWebApp() {
       target.role === "admin" || wantsRole === "admin";
     if (touchesAdminSurface && gate.user.role !== "owner") {
       return deny("owner_required", 403);
+    }
+
+    // Re-enabling brings a person back; under a shared service account that
+    // is the same as adding one (slice I1, M2).
+    if (
+      target.disabled &&
+      wantsDisabled === false &&
+      // The owner never reaches this point (owner_required above).
+      teamGuardRefuses("reenable", false)
+    ) {
+      return deny("team_requires_isolation", 409);
+    }
+
+    // Raising a role (member to admin) hands a person more power over the
+    // shared service account, the same as adding one (slice I1, M2).
+    // Lowering a role stays allowed.
+    const ROLE_RANK: Record<string, number> = { member: 0, admin: 1, owner: 2 };
+    if (
+      wantsRole !== null &&
+      ROLE_RANK[wantsRole] > ROLE_RANK[target.role] &&
+      teamGuardRefuses("raise", false)
+    ) {
+      return deny("team_requires_isolation", 409);
     }
 
     const wasAdmin = target.role === "admin";
@@ -7509,7 +7626,7 @@ export function createWebApp() {
     if (!gate.ok) return c.json(gate.body, gate.status as never);
 
     const state = await getFoundationState();
-    const deny = (reason: string, status: 400 | 403 | 404 = 400) => {
+    const deny = (reason: string, status: 400 | 403 | 404 | 409 = 400) => {
       writeAuditEvent(state.db, {
         actorUserId: gate.ownerId,
         action: "grants.create",
@@ -7553,6 +7670,9 @@ export function createWebApp() {
     ];
     if (!VALID_CAPS.includes(capability as ScopedGrantCapability)) {
       return deny("invalid_capability");
+    }
+    if (teamGuardRefuses("grant", target.role === "owner")) {
+      return deny("team_requires_isolation", 409);
     }
 
     const grantId = state.db.transaction(() => {
@@ -8073,9 +8193,33 @@ export function createWebApp() {
         forwardedProto,
       },
     });
+    // Same rule as env-info: unless the actor may see everything, the report
+    // keeps its shape, but the roots it may not see, the state folder and the
+    // home folder are replaced by labels wherever they appear (checks,
+    // config, snippets, script output). Roots it may see are listed first
+    // with themselves as label, so they stay readable.
+    const visibility = await actorSetupPathVisibility(c);
+    const state = await getFoundationState();
+    const shown = visibility.all
+      ? report
+      : redactDoctorPaths(report, [
+          ...state.roots
+            .filter((root) => canSeeRoot(visibility, root.id))
+            .map((root) => ({ path: root.path, label: root.path })),
+          ...[
+            ...ALLOWED_FILESYSTEM_ROOTS,
+            ...state.roots.map((root) => root.path),
+            ...report.config.allowedFileRoots,
+          ].map((path) => ({ path, label: "[allowed root]" })),
+          ...[DECKTERM_STATE_DIR, resolveStateDir()].map((path) => ({
+            path,
+            label: "[state dir]",
+          })),
+          { path: process.env.HOME || "", label: "[home]" },
+        ]);
     return c.json({
-      ...report,
-      foundation: await getFoundationStatus(c),
+      ...shown,
+      foundation: await getFoundationStatus(c, { visibility }),
     });
   });
 
@@ -8189,6 +8333,18 @@ export function createWebApp() {
       if (!access.ok) {
         return c.json(access.body, { status: access.status as any });
       }
+      // A worktree makes git run in the project root as the service account
+      // (rev-parse, worktree add and its post-checkout hook): the same gate
+      // as opening a terminal there, before git runs.
+      if (body.useWorktree) {
+        const exact = await authorizeExactTaskFolder(
+          c,
+          resolvedRoot,
+          { taskId: null, action: "task.create" },
+          false,
+        );
+        if (!exact.ok) return exact.response;
+      }
     }
 
     try {
@@ -8257,6 +8413,13 @@ export function createWebApp() {
     try {
       // Ownership gate first: foreign/missing tasks 404 like every task route.
       const task = await taskRunner.getTask(c.req.param("id"), { ownerId });
+      const mismatch = await denyTaskIdentityMismatch(c, {
+        canonicalOwnerId: await canonicalTaskActorId(c),
+        ownerId,
+        taskId: task.id,
+        action: "task.message",
+      });
+      if (mismatch) return mismatch;
       const to = body?.to === "worker" || body?.to === "judge" ? body.to : null;
       const sanitized =
         typeof body?.body === "string" ? sanitizeMessageBody(body.body) : "";
@@ -8271,6 +8434,31 @@ export function createWebApp() {
       // ids can't shift mid-sequence (serializes with start/exit/verdict).
       const result = await taskRunner.withTaskLock(task.id, async () => {
         const fresh = await taskRunner.getTask(task.id, { ownerId });
+        // Target provenance: terminal ids come from the task record ONLY.
+        const targetTerminalId =
+          to === "worker" ? fresh.terminalId : fresh.judgeTerminalId;
+        const expectedAgent =
+          to === "worker" ? fresh.workerProvider : fresh.judgeProvider;
+        const roleActive =
+          to === "worker"
+            ? fresh.status === "worker-running"
+            : fresh.status === "judge-running";
+        const target = targetTerminalId
+          ? terminals.get(targetTerminalId)
+          : undefined;
+        // Typing into the agent terminal needs what typing needs everywhere
+        // else (terminal.write, disabled wins, audit row). Checked before the
+        // message is recorded, so a refusal leaves nothing behind.
+        if (roleActive && target && target.ownerId === ownerId) {
+          const writeAccess = await requireTerminalSessionAccess({
+            actor: getCurrentActor(c),
+            term: target,
+            capability: "terminal.write",
+          });
+          if (!writeAccess.ok) {
+            return { denied: { ...writeAccess, terminalId: target.id } };
+          }
+        }
         const msgId = crypto.randomUUID();
         const at = new Date().toISOString();
         const inboxDir = taskInboxDir(fresh.taskDir);
@@ -8307,18 +8495,6 @@ export function createWebApp() {
           };
         }
 
-        // Target provenance: terminal ids come from the task record ONLY.
-        const targetTerminalId =
-          to === "worker" ? fresh.terminalId : fresh.judgeTerminalId;
-        const expectedAgent =
-          to === "worker" ? fresh.workerProvider : fresh.judgeProvider;
-        const roleActive =
-          to === "worker"
-            ? fresh.status === "worker-running"
-            : fresh.status === "judge-running";
-        const target = targetTerminalId
-          ? terminals.get(targetTerminalId)
-          : undefined;
         let delivered = false;
         let reason: string | null = null;
         if (!roleActive) {
@@ -8397,6 +8573,20 @@ export function createWebApp() {
         };
       });
 
+      if (result.denied) {
+        // The write gate already wrote its deny audit row.
+        return c.json(
+          foundationGateJson({
+            message: result.denied.message,
+            reason: result.denied.reason,
+            capability: "terminal.write",
+            resourceType: "terminal",
+            resourceId: result.denied.terminalId,
+          }),
+          result.denied.status,
+        );
+      }
+
       // Audit every outcome (invariant 3): never the body, only its size.
       const state = await getFoundationState();
       writeAuditEvent(state.db, {
@@ -8436,18 +8626,252 @@ export function createWebApp() {
     }
   });
 
+  // Task records are keyed by the raw actor id, terminals by the canonical
+  // users.id (identical for the bootstrap owner and under the legacy bypass).
+  // Until tasks are re-keyed, an actor whose two ids differ is refused before
+  // any side effect, instead of getting a task its terminals cannot follow.
+  async function canonicalTaskActorId(c: any): Promise<string | null> {
+    const actor = getCurrentActor(c);
+    if (isFoundationLegacyBypassEnabled()) return actor.id;
+    try {
+      return resolveCanonicalOwnerId(await getFoundationState(), actor).ownerId;
+    } catch (err) {
+      if (err instanceof IdentityConflictError) return null;
+      throw err;
+    }
+  }
+
+  async function denyTaskIdentityMismatch(
+    c: any,
+    {
+      canonicalOwnerId,
+      ownerId,
+      taskId,
+      action,
+    }: {
+      canonicalOwnerId: string | null;
+      ownerId: string;
+      taskId: string;
+      action: string;
+    },
+  ): Promise<Response | null> {
+    if (canonicalOwnerId === ownerId) return null;
+    const state = await getFoundationState();
+    writeAuditEvent(state.db, {
+      actorUserId: canonicalOwnerId ?? ownerId,
+      action,
+      resourceType: "task",
+      resourceId: taskId,
+      decision: "deny",
+      reason: "tasks_identity_mismatch",
+      data: { taskOwnerId: ownerId },
+    });
+    return c.json(
+      {
+        error:
+          "Tasks are available only to the account that set up this server for now.",
+        reason: "tasks_identity_mismatch",
+      },
+      409,
+    );
+  }
+
+  // A task's folder is not where it must be (gone, a fallback the create
+  // path picked, or a record pointing elsewhere): audited 409, nothing runs.
+  function refuseTaskFolder(
+    c: any,
+    authorized: Extract<TerminalCreateAuthorization, { ok: true }>,
+    audit: { taskId: string | null; action: string; data: Record<string, unknown> },
+  ): Response {
+    writeAuditEvent(authorized.state.db, {
+      actorUserId: authorized.ownerId,
+      action: audit.action,
+      resourceType: "task",
+      resourceId: audit.taskId,
+      decision: "deny",
+      reason: "task_folder_unavailable",
+      data: audit.data,
+    });
+    return c.json(
+      {
+        error:
+          "The task's folder is missing or outside its project root and worktree",
+        reason: "task_folder_unavailable",
+      },
+      409,
+    );
+  }
+
+  // The gate half of the create path on exactly the folder asked for. For a
+  // terminal the create path may fall back to another allowed folder when the
+  // asked one is gone; for a task that fallback must never decide, so the
+  // resolved folder has to be the asked folder's real path.
+  async function authorizeExactTaskFolder(
+    c: any,
+    folder: string,
+    audit: { taskId: string | null; action: string },
+    checkCreationLimits: boolean,
+  ): Promise<
+    | { ok: true; authorized: Extract<TerminalCreateAuthorization, { ok: true }> }
+    | { ok: false; response: Response }
+  > {
+    const authorized = await authorizeTerminalCreate(
+      c,
+      { cwd: folder },
+      { capability: "terminal.create" },
+      checkCreationLimits,
+    );
+    if (!authorized.ok) return authorized;
+    const real = await realpath(folder).catch(() => null);
+    if (authorized.resolvedCwd !== real) {
+      return {
+        ok: false,
+        response: refuseTaskFolder(c, authorized, {
+          ...audit,
+          data: { folder, resolvedCwd: authorized.resolvedCwd },
+        }),
+      };
+    }
+    return { ok: true, authorized };
+  }
+
+  // The server's own worktree of this task: its real path, when the record
+  // says the task uses a worktree and its working directory is exactly the
+  // folder the task runner assigned to this task and owner (real paths
+  // compared, and no segment of the assigned folder a link). Any other
+  // folder, including another task's or another owner's worktree, is null.
+  async function ownTaskWorktree(
+    task: {
+      id: string;
+      slug: string;
+      useWorktree: boolean;
+      workingDirectory: string;
+    },
+    ownerId: string,
+  ): Promise<string | null> {
+    if (!task.useWorktree) return null;
+    return taskRunner.verifiedWorktreeDir(task, ownerId);
+  }
+
+  // Gate for start, judge and run-checks: authorize exactly on the folder the
+  // person chose (the project root of a worktree task, else the working
+  // directory), then make sure the agent or the checks will run in the
+  // task's working directory: that same folder, or the task's own worktree.
+  // runIn is the verified real folder the work must happen in.
+  type TaskRunAuthorization =
+    | {
+        ok: true;
+        authorized: Extract<TerminalCreateAuthorization, { ok: true }>;
+        spawnIn?: string;
+        runIn: string;
+      }
+    | { ok: false; response: Response };
+  async function authorizeTaskRun(
+    c: any,
+    task: {
+      id: string;
+      slug: string;
+      useWorktree: boolean;
+      projectRoot: string;
+      workingDirectory: string;
+    },
+    ownerId: string,
+    action: string,
+    checkCreationLimits: boolean,
+  ): Promise<TaskRunAuthorization> {
+    const requested = task.useWorktree ? task.projectRoot : task.workingDirectory;
+    const exact = await authorizeExactTaskFolder(
+      c,
+      requested,
+      { taskId: task.id, action },
+      checkCreationLimits,
+    );
+    if (!exact.ok) return exact;
+    const { authorized } = exact;
+    const mismatch = await denyTaskIdentityMismatch(c, {
+      canonicalOwnerId: authorized.ownerId,
+      ownerId,
+      taskId: task.id,
+      action,
+    });
+    if (mismatch) return { ok: false, response: mismatch };
+    if (task.workingDirectory === requested) {
+      return { ok: true, authorized, runIn: authorized.resolvedCwd };
+    }
+    const worktree = await ownTaskWorktree(task, ownerId);
+    if (!worktree) {
+      return {
+        ok: false,
+        response: refuseTaskFolder(c, authorized, {
+          taskId: task.id,
+          action,
+          data: { workingDirectory: task.workingDirectory },
+        }),
+      };
+    }
+    return { ok: true, authorized, spawnIn: worktree, runIn: worktree };
+  }
+
+  // The run-checks gate repeated before each check command, decided without
+  // audit rows: the same person still passes the preflight, terminal.create
+  // and root.use on the root of exactly this folder, as the task's owner.
+  // Tasks are refused under OS isolation, so the legacy resolver applies.
+  async function taskChecksStillAllowed(
+    c: any,
+    folder: string,
+    ownerId: string,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const actor = getCurrentActor(c);
+    const state = await getFoundationState();
+    const pre = preflightTerminalActor(state, actor);
+    if (!pre.ok) return { ok: false, reason: pre.reason };
+    const resolvedCwd = await resolveTerminalStartDir(folder);
+    const real = await realpath(folder).catch(() => null);
+    if (!resolvedCwd || resolvedCwd !== real) {
+      return { ok: false, reason: "task_folder_unavailable" };
+    }
+    const rootId = resolveFoundationRootIdForPath(state, resolvedCwd);
+    if (!rootId) return { ok: false, reason: "no_matching_root" };
+    for (const capability of ["terminal.create", "root.use"] as const) {
+      const decision = await requireFoundationCapability({
+        actor,
+        capability,
+        resourceType: "root",
+        resourceId: rootId,
+        audit: false,
+      });
+      if (!decision.ok) return { ok: false, reason: decision.reason };
+      if (decision.ownerId !== ownerId) {
+        return { ok: false, reason: "tasks_identity_mismatch" };
+      }
+    }
+    return { ok: true };
+  }
+
+  // Carries the create path's own denial out of a task launch callback: the
+  // throw makes launchPhase record no start (the status stays as it was), and
+  // the route answers exactly as POST /api/terminals would have.
+  class TerminalCreateDenied extends Error {
+    response: Response;
+    constructor(response: Response) {
+      super("Terminal create denied");
+      this.response = response;
+    }
+  }
+
   app.post("/api/tasks/:id/start", async (c) => {
-    const { ownerId, ownerEmail } = getCurrentUser(c);
+    const { ownerId } = getCurrentUser(c);
     // Task workspaces spawn agent PTYs as the service account — a B4 surface,
     // denied under isolation until B4 brokers them (§4.3, inv 17).
     const taskDeny = await denyIfOsIsolationUnsupported(c, "tasks");
     if (taskDeny) return c.json(taskDeny.body, taskDeny.status);
     try {
       const task = await taskRunner.getTask(c.req.param("id"), { ownerId });
-      const creationError = getTerminalCreationError(ownerId);
-      if (creationError) {
-        return c.json(creationError.body, creationError.status);
-      }
+      // The agent runs in a shell as the service account, so it goes through
+      // the create path: the gate half here, the spawn half (rate limit,
+      // audit, session record) inside the launch callback.
+      const run = await authorizeTaskRun(c, task, ownerId, "task.start", true);
+      if (!run.ok) return run.response;
       const {
         task: updated,
         launched: { terminal },
@@ -8455,20 +8879,35 @@ export function createWebApp() {
         task.id,
         { ownerId },
         async (current) => {
-          rateLimitState.record(ownerId);
-          const terminal = await createOwnedTerminal({
-            cwd: current.workingDirectory,
-            cols: 120,
-            rows: 30,
+          // Authorize again on the current record, under the task lock and
+          // right before the spawn, so a grant revoked or a record changed
+          // since the check above is honoured. This writes a second set of
+          // allow audit rows per start (accepted, audit 2026-12-11 round 3).
+          const fresh = await authorizeTaskRun(
+            c,
+            current,
             ownerId,
-            ownerEmail,
-          });
+            "task.start",
+            true,
+          );
+          if (!fresh.ok) throw new TerminalCreateDenied(fresh.response);
+          const created = await spawnAuthorizedTerminal(
+            c,
+            fresh.authorized,
+            { cols: 120, rows: 30 },
+            undefined,
+            fresh.spawnIn,
+            { taskId: current.id, action: "task.start" },
+          );
+          if (!created.ok) throw new TerminalCreateDenied(created.response);
+          const terminal = created.terminal;
           terminal.terminal.write(`${buildWorkerCommand(current)}\n`);
           return { terminalId: terminal.id, terminal };
         },
       );
       return c.json({ task: updated, terminal: serializeTerminal(terminal) });
     } catch (err) {
+      if (err instanceof TerminalCreateDenied) return err.response;
       return taskErrorResponse(c, err);
     }
   });
@@ -8478,23 +8917,74 @@ export function createWebApp() {
     const checkDeny = await denyIfOsIsolationUnsupported(c, "tasks");
     if (checkDeny) return c.json(checkDeny.body, checkDeny.status);
     try {
-      return c.json(await taskRunner.runChecks(c.req.param("id"), { ownerId }));
+      const task = await taskRunner.getTask(c.req.param("id"), { ownerId });
+      // Each check runs as `bash -lc` in the task's folder as the service
+      // account: the same gate as opening a terminal there, before any
+      // command runs. No terminal is spawned, so the terminal cap is skipped.
+      const run = await authorizeTaskRun(
+        c,
+        task,
+        ownerId,
+        "task.run-checks",
+        false,
+      );
+      if (!run.ok) return run.response;
+      writeAuditEvent(run.authorized.state.db, {
+        actorUserId: run.authorized.ownerId,
+        action: "task.run-checks",
+        resourceType: "task",
+        resourceId: task.id,
+        decision: "allow",
+        data: { cwd: run.runIn },
+      });
+      // The runner refuses if the record no longer points at this folder,
+      // and before each command asks again, quietly, whether this person
+      // still may run commands there. The first refusal ends the run and
+      // writes the one deny row below.
+      const requested = task.useWorktree ? task.projectRoot : task.workingDirectory;
+      const withdrawn: { reason?: string } = {};
+      const checked = await taskRunner.runChecks(
+        task.id,
+        { ownerId },
+        run.runIn,
+        async () => {
+          const decision = await taskChecksStillAllowed(c, requested, ownerId);
+          if (!decision.ok) withdrawn.reason = decision.reason;
+          return decision.ok;
+        },
+      );
+      if (withdrawn.reason) {
+        writeAuditEvent(run.authorized.state.db, {
+          actorUserId: run.authorized.ownerId,
+          action: "task.run-checks",
+          resourceType: "task",
+          resourceId: task.id,
+          decision: "deny",
+          reason: withdrawn.reason,
+          data: { cwd: run.runIn, during: "checks" },
+        });
+      }
+      return c.json(checked);
     } catch (err) {
       return taskErrorResponse(c, err);
     }
   });
 
   app.post("/api/tasks/:id/judge", async (c) => {
-    const { ownerId, ownerEmail } = getCurrentUser(c);
+    const { ownerId } = getCurrentUser(c);
     const judgeDeny = await denyIfOsIsolationUnsupported(c, "tasks");
     if (judgeDeny) return c.json(judgeDeny.body, judgeDeny.status);
     try {
       const task = await taskRunner.getTask(c.req.param("id"), { ownerId });
-      const prompt = await taskRunner.buildJudgePrompt(task.id, { ownerId });
-      const creationError = getTerminalCreationError(ownerId);
-      if (creationError) {
-        return c.json(creationError.body, creationError.status);
-      }
+      // Authorize before anything runs: building the prompt runs git in the
+      // task's folder, so a denied caller must not get that far.
+      const run = await authorizeTaskRun(c, task, ownerId, "task.judge", true);
+      if (!run.ok) return run.response;
+      const prompt = await taskRunner.buildJudgePrompt(
+        task.id,
+        { ownerId },
+        run.runIn,
+      );
       const {
         task: updated,
         launched: { terminal },
@@ -8502,15 +8992,30 @@ export function createWebApp() {
         task.id,
         { ownerId },
         async (current) => {
-          await writeFile(current.controlFiles.judgePromptFile, prompt);
-          rateLimitState.record(ownerId);
-          const terminal = await createOwnedTerminal({
-            cwd: current.workingDirectory,
-            cols: 120,
-            rows: 30,
+          // As for the worker: authorize again on the current record under
+          // the lock (a second set of allow audit rows, accepted). Then the
+          // prompt file, then the spawn, then the command that reads the
+          // file: a failed spawn leaves nothing running (a prompt file left
+          // behind is harmless).
+          const fresh = await authorizeTaskRun(
+            c,
+            current,
             ownerId,
-            ownerEmail,
-          });
+            "task.judge",
+            true,
+          );
+          if (!fresh.ok) throw new TerminalCreateDenied(fresh.response);
+          await writeFile(current.controlFiles.judgePromptFile, prompt);
+          const created = await spawnAuthorizedTerminal(
+            c,
+            fresh.authorized,
+            { cols: 120, rows: 30 },
+            undefined,
+            fresh.spawnIn,
+            { taskId: current.id, action: "task.judge" },
+          );
+          if (!created.ok) throw new TerminalCreateDenied(created.response);
+          const terminal = created.terminal;
           terminal.terminal.write(`${buildJudgeCommand(current)}\n`);
           return { terminalId: terminal.id, terminal };
         },
@@ -8521,6 +9026,7 @@ export function createWebApp() {
         prompt,
       });
     } catch (err) {
+      if (err instanceof TerminalCreateDenied) return err.response;
       return taskErrorResponse(c, err);
     }
   });
@@ -8566,9 +9072,19 @@ export function createWebApp() {
     const deny = await denyIfOsIsolationUnsupported(c, "tasks");
     if (deny) return c.json(deny.body, deny.status);
     try {
-      return c.json(
-        await taskRunner.deleteTask(c.req.param("id"), { ownerId }),
-      );
+      const task = await taskRunner.getTask(c.req.param("id"), { ownerId });
+      // Removing a worktree runs git in the project root as the service
+      // account: the same gate as opening a terminal there, before git runs.
+      if (task.useWorktree && task.workingDirectory !== task.projectRoot) {
+        const exact = await authorizeExactTaskFolder(
+          c,
+          task.projectRoot,
+          { taskId: task.id, action: "task.delete" },
+          false,
+        );
+        if (!exact.ok) return exact.response;
+      }
+      return c.json(await taskRunner.deleteTask(task.id, { ownerId }));
     } catch (err) {
       return taskErrorResponse(c, err);
     }
@@ -8581,15 +9097,30 @@ export function createWebApp() {
   type TerminalCreateOutcome =
     | { ok: true; terminal: Terminal; ownerId: string; state: FoundationState }
     | { ok: false; response: Response };
-  async function createTerminalThroughCreatePath(
+  // The gate half of the create path, everything before the spawn. Task check
+  // runs call it on its own: they run commands in a folder, so they must be
+  // authorized exactly like a terminal opened there.
+  type TerminalCreateAuthorization =
+    | {
+        ok: true;
+        actor: DeckTermActor;
+        ownerEmail: string;
+        ownerId: string;
+        state: FoundationState;
+        resolvedCwd: string;
+        cwdRootId: string;
+      }
+    | { ok: false; response: Response };
+  async function authorizeTerminalCreate(
     c: any,
     // Same shape the route always read: { cwd?, cols?, rows? }.
     body: Record<string, any>,
     routeCapability: { capability: ScopedGrantCapability },
-    // Server-decided only (the operator attach route), never from `body`.
-    paneOptions?: TerminalCreateSessionOptions,
-  ): Promise<TerminalCreateOutcome> {
-    const fail = (response: Response): TerminalCreateOutcome => ({
+    // false only for a caller that spawns no terminal (task checks): the
+    // terminal cap and creation rate limit say nothing about it.
+    checkCreationLimits = true,
+  ): Promise<TerminalCreateAuthorization> {
+    const fail = (response: Response): TerminalCreateAuthorization => ({
       ok: false,
       response,
     });
@@ -8735,7 +9266,9 @@ export function createWebApp() {
       return fail(c.json(foundationGateJson(rootAuth), rootAuth.status));
     }
 
-    const creationError = getTerminalCreationError(ownerId);
+    const creationError = checkCreationLimits
+      ? getTerminalCreationError(ownerId)
+      : null;
     if (creationError) {
       return fail(c.json(creationError.body, creationError.status));
     }
@@ -8765,6 +9298,53 @@ export function createWebApp() {
       ));
     }
 
+    return {
+      ok: true,
+      actor,
+      ownerEmail,
+      ownerId,
+      state,
+      resolvedCwd,
+      cwdRootId,
+    };
+  }
+
+  async function createTerminalThroughCreatePath(
+    c: any,
+    // Same shape the route always read: { cwd?, cols?, rows? }.
+    body: Record<string, any>,
+    routeCapability: { capability: ScopedGrantCapability },
+    // Server-decided only (the operator attach route), never from `body`.
+    paneOptions?: TerminalCreateSessionOptions,
+  ): Promise<TerminalCreateOutcome> {
+    const authorized = await authorizeTerminalCreate(c, body, routeCapability);
+    if (!authorized.ok) return authorized;
+    return spawnAuthorizedTerminal(c, authorized, body, paneOptions);
+  }
+
+  // The spawn half of the create path. The task routes call it on its own,
+  // after authorizeTerminalCreate, so one start writes one set of rows.
+  async function spawnAuthorizedTerminal(
+    c: any,
+    authorized: Extract<TerminalCreateAuthorization, { ok: true }>,
+    // Only cols/rows are read here.
+    body: Record<string, any>,
+    paneOptions?: TerminalCreateSessionOptions,
+    // Server-decided only (the task routes), never from `body`: the task's
+    // own worktree under the state folder, which lies outside the authorized
+    // root. The session is recorded with this folder.
+    spawnIn?: string,
+    // The task routes only: the folder must still be there at spawn time;
+    // if it is not, an audited 409 and no terminal (never a $HOME fallback).
+    requireCwd?: { taskId: string; action: string },
+  ): Promise<TerminalCreateOutcome> {
+    const fail = (response: Response): TerminalCreateOutcome => ({
+      ok: false,
+      response,
+    });
+    const { actor, ownerEmail, ownerId, state, cwdRootId } = authorized;
+    const resolvedCwd = spawnIn ?? authorized.resolvedCwd;
+
     // B2 OS isolation (§4.3): resolve legacy vs brokered vs deny. Off ⇒ legacy
     // (byte-identical). A deny is audited + 403'd here; a drift/ineligibility
     // deny also tore down the user's live sessions inside the resolver path.
@@ -8788,14 +9368,26 @@ export function createWebApp() {
         403,
       ));
     }
-    const terminal = await createOwnedTerminal({
-      cwd: resolvedCwd,
-      ...resolveTerminalSize(body.cols, body.rows),
-      ownerId,
-      ownerEmail,
-      exec,
-      paneOptions,
-    });
+    let terminal: Terminal;
+    try {
+      terminal = await createOwnedTerminal({
+        cwd: resolvedCwd,
+        ...resolveTerminalSize(body.cols, body.rows),
+        ownerId,
+        ownerEmail,
+        exec,
+        paneOptions,
+        requireCwd: Boolean(requireCwd),
+      });
+    } catch (err) {
+      if (requireCwd && err instanceof SpawnFolderUnavailableError) {
+        return fail(refuseTaskFolder(c, authorized, {
+          ...requireCwd,
+          data: { cwd: resolvedCwd, atSpawn: true },
+        }));
+      }
+      throw err;
+    }
 
     recordTerminalSession(state.db, {
       id: terminal.id,
@@ -11115,29 +11707,53 @@ export function createWebApp() {
     return c.json({ settings: getUserSettings(state.db, actor.id) });
   });
 
-  // Does the resolved actor already hold a filesystem capability (i.e. is
-  // allowed to browse the registered roots)? Read-only: never writes an audit
-  // row (this is consulted on every settings-window open, and a deny here is
-  // an expected, benign state — not a host-access attempt). Mirrors the
-  // allow conditions of requireFoundationCapability("root.use", …) without the
-  // deny side effects.
-  async function actorHoldsFilesystemCapability(c: any): Promise<boolean> {
-    if (isFoundationLegacyBypassEnabled()) return true;
-    if (isEdgeProtectedTunnelMode(process.env)) return true;
+  // Which registered roots may the resolved actor see exactly (all of them,
+  // or the ones it holds root.use on)? Read-only: never writes an audit row
+  // (this is consulted on every settings-window open, and a deny here is an
+  // expected, benign state — not a host-access attempt). Mirrors the allow
+  // conditions of requireFoundationCapability("root.use", …) without the deny
+  // side effects. The state and home folders are shown only with "all".
+  async function actorPathVisibility(c: any): Promise<PathVisibility> {
+    const none: PathVisibility = { all: false, rootIds: new Set() };
+    if (isFoundationLegacyBypassEnabled()) return { all: true };
+    if (isEdgeProtectedTunnelMode(process.env)) return { all: true };
     const state = await getFoundationState();
-    if (!isBootstrapComplete(state)) return false;
-    const { ownerId } = getCurrentUser(c);
-    // Match the same shape requireFileAccess would check: root.use on any
-    // registered root (admins hold the "*"/"*" wildcard; per-root grants are
-    // matched by their rootId). hasScopedGrant treats "*" as a wildcard on
-    // both sides, so checking the first root's id also catches wildcard grants.
-    const firstRootId = state.roots[0]?.id;
-    return hasScopedGrant(state.db, {
-      userId: ownerId,
-      capability: "root.use",
-      resourceType: "root",
-      resourceId: firstRootId || "*",
-    });
+    if (!isBootstrapComplete(state)) return none;
+    // Resolve like requireFoundationCapability: an owner/admin holds root.use
+    // through the role bundle (no grant rows exist for it), an invited
+    // user's grants are keyed by the canonical users.id, and disabled wins.
+    let ownerId: string;
+    try {
+      const canonical = resolveCanonicalOwnerId(state, getCurrentActor(c));
+      if (canonical.user?.disabled) return none;
+      if (
+        canonical.user &&
+        roleImpliesCapability(canonical.user.role, "root.use")
+      ) {
+        return { all: true };
+      }
+      ownerId = canonical.ownerId;
+    } catch (err) {
+      if (err instanceof IdentityConflictError) return none;
+      throw err;
+    }
+    // One grant shows one root: the same per-root shape requireFileAccess
+    // checks (hasScopedGrant also honours a "*" grant row).
+    return {
+      all: false,
+      rootIds: new Set(
+        state.roots
+          .filter((root) =>
+            hasScopedGrant(state.db, {
+              userId: ownerId,
+              capability: "root.use",
+              resourceType: "root",
+              resourceId: root.id,
+            }),
+          )
+          .map((root) => root.id),
+      ),
+    };
   }
 
   // GET /api/settings/env-info — read-only, non-secret server config.
@@ -11191,10 +11807,15 @@ export function createWebApp() {
     });
 
     // --- Path-valued rows: coarsened by default, exact only with capability. ---
-    const canSeePaths = await actorHoldsFilesystemCapability(c);
+    const visibility = await actorPathVisibility(c);
     const rootCount = ALLOWED_FILESYSTEM_ROOTS.length;
+    const visibleRoots = visibility.all
+      ? []
+      : (await getFoundationState()).roots.filter((root) =>
+          canSeeRoot(visibility, root.id),
+        );
 
-    if (canSeePaths) {
+    if (visibility.all) {
       env.push({
         key: "ALLOWED_FILE_ROOTS",
         value: ALLOWED_FILESYSTEM_ROOTS.join(", "),
@@ -11205,6 +11826,22 @@ export function createWebApp() {
         key: "DECKTERM_STATE_DIR",
         value: DECKTERM_STATE_DIR,
         description: "Directory holding foundation state, sockets, and DB.",
+      });
+    } else if (visibleRoots.length > 0) {
+      // A member sees the roots it holds root.use on, never the state folder.
+      const hidden = rootCount - visibleRoots.length;
+      env.push({
+        key: "ALLOWED_FILE_ROOTS",
+        value:
+          visibleRoots.map((root) => root.path).join(", ") +
+          (hidden > 0 ? `, and ${hidden} more (paths hidden)` : ""),
+        description:
+          "Filesystem roots you may use (the paths of other roots are hidden).",
+      });
+      env.push({
+        key: "DECKTERM_STATE_DIR",
+        value: "configured",
+        description: "Server state directory (exact path hidden).",
       });
     } else {
       env.push({
@@ -12560,6 +13197,10 @@ async function startOwnedWebServer(
       );
     }
   }
+
+  // Slice I1 (M2): after the preflight return, so a release check of a
+  // snapshot never records a boot.
+  await announceTrustedTeamAtBoot();
 
   // Recover existing tmux sessions before starting server
   if (TMUX_BACKEND) {

@@ -10,6 +10,7 @@ import {
   resolveDoctorEnvFile,
   type ServiceLifecycle,
 } from "./service-lifecycle";
+import { buildPathRedactor } from "./services/path-visibility";
 
 export type DoctorCheckStatus = "ok" | "warning" | "failed";
 export type DoctorPublishMode =
@@ -1230,6 +1231,38 @@ export async function runOnboardingDoctor(
       publicOrigin: requestContext.publicOrigin,
     }),
   };
+}
+
+/**
+ * Replaces every occurrence of the given host paths in a doctor report's
+ * strings with a label, keeping the report's shape so the Setup page still renders.
+ * Used for an actor who may not see every path (path-visibility.ts): a path
+ * whose label is itself stays. Matching and boundaries: buildPathRedactor.
+ */
+export function redactDoctorPaths(
+  report: OnboardingDoctorResult,
+  paths: Array<{ path: string; label: string }>,
+): OnboardingDoctorResult {
+  const redact = buildPathRedactor(paths);
+  const walk = (node: unknown): unknown => {
+    if (typeof node === "string") return redact(node);
+    if (Array.isArray(node)) return node.map(walk);
+    if (node && typeof node === "object") {
+      return Object.fromEntries(
+        Object.entries(node).map(([key, entry]) => [key, walk(entry)]),
+      );
+    }
+    return node;
+  };
+  const redacted = walk(report) as OnboardingDoctorResult;
+  // Most check ids are a slug of the message, so they carry the path too.
+  redacted.checks = redacted.checks.map((check, index) => {
+    const original = report.checks[index];
+    return original && original.id === slugifyCheckId(original.message)
+      ? { ...check, id: slugifyCheckId(check.message) }
+      : check;
+  });
+  return redacted;
 }
 
 export async function applyOnboardingProfile(
