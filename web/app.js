@@ -8159,29 +8159,45 @@ class TerminalManager {
     ).filter((element) => !element.hidden && element.offsetParent !== null);
   }
 
+  // Shared escaper with a local copy when it is missing: never returns the
+  // input unchanged.
+  escapeHtml(text) {
+    if (typeof window !== "undefined" && window.HtmlEscape?.escapeHtml) {
+      return window.HtmlEscape.escapeHtml(text);
+    }
+    return String(text == null ? "" : text)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
   // A Sessions-sheet row for an operator (design 2026-11-14): name, folder,
   // status, the "operator" chip, and "Open" (an attached view).
   renderOperatorSessionRow(s, tierOptions, now) {
-    const esc = (v) => (this.escapeHtml ? this.escapeHtml(v) : v);
     const overview = window.AgentOverview;
     const signals = window.TaskSignals;
     const tier = overview.statusTier(s, {}, tierOptions);
-    const word = overview.TIER_LABELS[tier] || "";
     const activityAt = signals?.sessionActivityAt?.(s) || 0;
     const activity =
       activityAt && signals?.formatActivityAge
         ? signals.formatActivityAge(now - activityAt)
         : "";
-    const agent = s.operatorAgent ? `${esc(s.operatorAgent)} · ` : "";
-    return `<div class="session-row session-row-operator" role="button" tabindex="0" data-session-id="${esc(s.id)}" data-row-action="operator" data-tier="${tier}" title="${esc(overview.tooltipFor(s, tier))}">
-          <div class="session-row-main">
-            <strong class="session-row-title"><span class="session-badge active">●</span> <span class="agent-tier-icon" data-tier="${tier}" role="img" aria-label="${esc(word)}">${overview.TIER_ICONS[tier]}</span><span class="session-row-name">${esc(s.operatorName)}</span><span class="session-chip session-chip-operator">operator</span><span class="session-chip session-chip-agent">${agent}${esc(word.toLowerCase())}</span></strong>
-            <div class="session-row-cwd">${esc(s.cwd || "")}</div>
-            <small>runs outside DeckTerm${activity ? ` · last activity ${esc(activity)}` : ""}</small>
-          </div>
-          <span class="session-row-action" aria-hidden="true">Open</span>
-        </div>`;
+    // Escaping happens inside the shared row builder (session-actions.js).
+    return window.SessionActions.renderOperatorSessionRowHtml({
+      id: s.id,
+      tier,
+      tooltip: overview.tooltipFor(s, tier),
+      icon: overview.TIER_ICONS[tier],
+      word: overview.TIER_LABELS[tier] || "",
+      name: s.operatorName,
+      agent: s.operatorAgent || "",
+      cwd: s.cwd || "",
+      activity,
+    });
   }
+
 
   async handleSessionRowActivate(sessionId) {
     if (!sessionId) return;
@@ -8449,7 +8465,6 @@ class TerminalManager {
         list.innerHTML = "<div class='task-item'>No sessions yet.</div>";
         return "empty";
       }
-      const esc = (v) => (this.escapeHtml ? this.escapeHtml(v) : v);
       const signals = window.TaskSignals;
       const seen = this.getAttentionSeenMap();
       const now = Date.now();
@@ -8470,20 +8485,19 @@ class TerminalManager {
           });
           const status = s.sessionStatus || s.status || "unknown";
           const mode = s.mode || "write";
-          const cwd = esc(s.cwd || "");
-          const dot = action.statusClass === "active" ? "●" : "○";
-          const terminationScheduledAt = Number(s.terminationScheduledAt) || 0;
-          const terminationLine = terminationScheduledAt
-            ? `<small class="session-termination-countdown" data-termination-at="${terminationScheduledAt}"></small>`
-            : "";
           const title =
             signals?.sessionDisplayTitle?.(s) || s.cwd || "Terminal";
           const tier = overview?.statusTier?.(s, seen, tierOptions) ?? null;
           const tierIcon =
             tier !== null &&
             (tier <= overview.TIER_IDLE || tier === overview.TIER_RESUMABLE)
-              ? `<span class="agent-tier-icon" data-tier="${tier}" role="img" aria-label="${esc(overview.TIER_LABELS[tier])}" title="${esc(overview.tooltipFor(s, tier))}">${overview.TIER_ICONS[tier]}</span>`
-              : "";
+              ? {
+                  tier,
+                  icon: overview.TIER_ICONS[tier],
+                  label: overview.TIER_LABELS[tier],
+                  tooltip: overview.tooltipFor(s, tier),
+                }
+              : null;
           const unseen = signals?.hasUnseenAttention?.(s, seen[s.id], {
             isActiveVisible: s.id === this.getActiveVisibleTerminalId(),
           });
@@ -8516,48 +8530,53 @@ class TerminalManager {
                 ? "" // the attention chip already says "Needs your input"
                 : "needs input";
           const agentChip = s.agentName
-            ? `<span class="session-chip session-chip-agent">${esc(s.agentName)}${agentState ? ` · ${esc(agentState)}` : ""}</span>`
+            ? { kind: "agent", name: s.agentName, state: agentState }
             : action.kind === "resume"
-              ? `<span class="session-chip session-chip-agent session-chip-resume">${esc(action.agent)} · was running</span>`
+              ? { kind: "resume", agent: action.agent }
               : s.running
-                ? `<span class="session-chip session-chip-running">Running</span>`
-                : "";
-          const attentionChip = attentionKind
-            ? `<span class="session-chip session-chip-attention" data-kind="${esc(attentionKind)}">${esc(ATTENTION_KIND_LABELS[attentionKind] || "Attention")}</span>`
-            : "";
+                ? { kind: "running" }
+                : null;
           const activityAt = signals?.sessionActivityAt?.(s) || 0;
           const activity =
             activityAt && signals?.formatActivityAge
               ? signals.formatActivityAge(now - activityAt)
               : "";
           const meta = [
-            esc(status),
-            esc(mode),
+            status,
+            mode,
             s.sessionName ? "tmux" : "",
-            activity ? `last activity ${esc(activity)}` : "",
-          ]
-            .filter(Boolean)
-            .join(" · ");
+            activity ? `last activity ${activity}` : "",
+          ];
           const rowTitle =
             action.kind === "resume"
               ? overview?.resumeTooltip?.(s) || action.label
               : `Session ${s.id}`;
-          return `<div class="session-row" role="button" tabindex="0" data-session-id="${esc(s.id)}" data-row-action="${esc(action.kind)}" data-attention="${esc(attentionKind)}" data-tier="${tier ?? ""}" title="${esc(rowTitle)}">
-          <div class="session-row-main">
-            <strong class="session-row-title"><span class="session-badge ${action.statusClass}">${dot}</span> ${tierIcon}<span class="session-row-name">${esc(title)}</span>${attentionChip}${agentChip}</strong>
-            <div class="session-row-cwd">${cwd}</div>
-            ${attentionText ? `<div class="session-row-attention">${esc(attentionText)}</div>` : ""}
-            <small>${meta}</small>
-            ${terminationLine}
-          </div>
-          <span class="session-row-action" aria-hidden="true">${action.label}</span>
-        </div>`;
+          // Escaping happens inside the shared row builder (session-actions.js).
+          return window.SessionActions.renderSessionRowHtml({
+            id: s.id,
+            actionKind: action.kind,
+            actionLabel: action.label,
+            statusClass: action.statusClass,
+            attentionKind,
+            attentionLabel: attentionKind
+              ? ATTENTION_KIND_LABELS[attentionKind] || "Attention"
+              : "",
+            attentionText,
+            tier,
+            tierIcon,
+            rowTitle,
+            title,
+            cwd: s.cwd || "",
+            agentChip,
+            meta,
+            terminationAt: Number(s.terminationScheduledAt) || 0,
+          });
         })
         .join("");
       this.updateSessionTerminationCountdowns();
       return "rows";
     } catch (err) {
-      list.innerHTML = `<div class='task-item'>Failed to load sessions: ${err.message}</div>`;
+      list.innerHTML = `<div class='task-item'>Failed to load sessions: ${this.escapeHtml(err?.message)}</div>`;
       return "error";
     }
   }
@@ -19378,17 +19397,12 @@ class TerminalManager {
   }
 
   renderDirBreadcrumb(path) {
-    const parts = path.split("/").filter(Boolean);
-    let html = '<a data-path="/">/</a>';
-    let currentPath = "";
-    for (const part of parts) {
-      currentPath += "/" + part;
-      html += ` / <a data-path="${currentPath}">${part}</a>`;
-    }
-
     const breadcrumb = document.getElementById("dir-breadcrumb");
     if (breadcrumb) {
-      breadcrumb.innerHTML = html;
+      // DOM nodes, not markup: a folder name is file-system data.
+      breadcrumb.replaceChildren(
+        ...window.DirPicker.buildDirBreadcrumbNodes(document, path),
+      );
       breadcrumb
         .querySelectorAll("a")
         .forEach((a) =>
@@ -19404,18 +19418,14 @@ class TerminalManager {
 
     if (data.path !== "/") {
       const parent = data.path.split("/").slice(0, -1).join("/") || "/";
-      const parentEl = document.createElement("div");
-      parentEl.className = "dir-item";
-      parentEl.innerHTML = "📁 ..";
+      const parentEl = window.DirPicker.createDirItem(document, "..");
       parentEl.addEventListener("click", () => this.loadDir(parent));
       parentEl.addEventListener("dblclick", () => this.loadDir(parent));
       list.appendChild(parentEl);
     }
 
     for (const dir of data.dirs) {
-      const el = document.createElement("div");
-      el.className = "dir-item";
-      el.innerHTML = `📁 ${dir}`;
+      const el = window.DirPicker.createDirItem(document, dir);
       el.addEventListener("click", () => {
         list
           .querySelectorAll(".dir-item")

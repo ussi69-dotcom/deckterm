@@ -674,3 +674,134 @@ describe("operator rows", () => {
     expect(operatorNameFromRowId(null)).toBeNull();
   });
 });
+
+// --- Hostile values stay text (regression guard) ------------------------------
+// Names, folders and agent words come from terminal output or the host. These
+// guards pin that they reach the page as text, never as markup.
+
+const HOSTILE = [
+  "<img src=x onerror=alert(1)>",
+  '"><b style="position:fixed;inset:0">x</b>',
+  "'></a><a href=\"//example.invalid\">",
+  "</span><script>1</script>",
+];
+
+const decodeEntities = (text) =>
+  text
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, "&");
+
+// Parse an HTML string the way a browser tokenizer would (Bun's HTMLRewriter)
+// into a flat element list: tag, decoded attributes, decoded direct text.
+async function parseElements(html) {
+  const elements = [];
+  const open = [];
+  await new HTMLRewriter()
+    .on("*", {
+      element(el) {
+        const node = {
+          tag: el.tagName,
+          attrs: Object.fromEntries(
+            [...el.attributes].map(([name, value]) => [
+              name,
+              decodeEntities(value),
+            ]),
+          ),
+          text: "",
+        };
+        elements.push(node);
+        if (el.canHaveContent) {
+          open.push(node);
+          el.onEndTag(() => open.pop());
+        }
+      },
+    })
+    .onDocument({
+      text(chunk) {
+        if (open.length) open[open.length - 1].text += chunk.text;
+      },
+    })
+    .transform(new Response(html))
+    .text();
+  for (const node of elements) node.text = decodeEntities(node.text);
+  return elements;
+}
+
+// Tag, class and attribute names of every element: the list's shape.
+const shapeOf = (elements) =>
+  elements.map(
+    (n) => `${n.tag}.${n.attrs.class || ""}[${Object.keys(n.attrs).sort().join(",")}]`,
+  );
+const hasClass = (node, cls) => (node.attrs.class || "").split(" ").includes(cls);
+
+const hostileAgentSessions = (value) => [
+  agent(value, {
+    agentStatus: "blocked",
+    agentStatusRule: value,
+    agentName: value,
+    name: value,
+    cwd: `/srv/${value}`,
+  }),
+  live({
+    kind: "operator",
+    id: `operator:${value}`,
+    operatorName: value,
+    operatorAgent: value,
+    cwd: `/srv/op/${value}`,
+  }),
+];
+
+for (const hostile of HOSTILE) {
+  test(`renderAgentListHtml keeps ${JSON.stringify(hostile)} as text in every field`, async () => {
+    const render = (value) =>
+      renderAgentListHtml(hostileAgentSessions(value), {}, {
+        getAge: (s) => (s.kind === "operator" ? value : "age"),
+      });
+    const expected = shapeOf(await parseElements(render("plain")));
+    const sessions = hostileAgentSessions(hostile);
+    const elements = await parseElements(render(hostile));
+
+    // No element beyond the list's own, and no injected attribute.
+    expect(shapeOf(elements)).toEqual(expected);
+    expect(elements.some((n) => ["img", "b", "a", "script"].includes(n.tag))).toBe(false);
+
+    // Next button: its title names the session that needs you.
+    const next = elements.find((n) => "data-agents-next" in n.attrs);
+    expect(next.attrs.title).toBe(`Go to ${hostile} (needs you)`);
+
+    // The DeckTerm agent row: id, tooltip (with the rule), title, agent word.
+    const rows = elements.filter((n) => hasClass(n, "agents-row"));
+    const agentRow = rows.find((n) => n.attrs["data-agent-session-id"] === hostile);
+    expect(agentRow).toBeTruthy();
+    expect(agentRow.attrs.title).toBe(tooltipFor(sessions[0], statusTier(sessions[0])));
+    expect(agentRow.attrs.title).toContain(hostile);
+    const agentIdx = elements.indexOf(agentRow);
+    const afterAgent = elements.slice(agentIdx + 1);
+    expect(afterAgent.find((n) => hasClass(n, "agents-row-title")).text).toBe(hostile);
+    expect(afterAgent.find((n) => hasClass(n, "agents-row-meta")).text).toBe(`${hostile} · age`);
+
+    // The operator row: id, name attribute, name, agent word and age.
+    const opRow = rows.find((n) => n.attrs["data-agent-session-id"] === `operator:${hostile}`);
+    expect(opRow).toBeTruthy();
+    expect(opRow.attrs["data-operator-name"]).toBe(hostile);
+    expect(opRow.attrs.title).toBe(tooltipFor(sessions[1], statusTier(sessions[1])));
+    const afterOp = elements.slice(elements.indexOf(opRow) + 1);
+    expect(afterOp.find((n) => hasClass(n, "agents-row-title")).text).toBe(hostile);
+    expect(afterOp.find((n) => hasClass(n, "agents-row-meta")).text.trim()).toBe(
+      `${hostile} · ${hostile}`,
+    );
+
+    // Group headers: label as text, path and key as attributes.
+    const groups = groupSessions(sessions, {});
+    const sections = elements.filter((n) => n.tag === "section");
+    const titles = elements.filter((n) => hasClass(n, "agents-group-title"));
+    const names = elements.filter((n) => hasClass(n, "agents-group-name"));
+    expect(sections.map((n) => n.attrs["data-group-key"])).toEqual(groups.map((g) => g.key));
+    expect(titles.map((n) => n.attrs.title)).toEqual(groups.map((g) => g.path || g.label));
+    expect(names.map((n) => n.text)).toEqual(groups.map((g) => g.label));
+    expect(groups.map((g) => g.path)).toEqual([`/srv/${hostile}`, `/srv/op/${hostile}`]);
+  });
+}
