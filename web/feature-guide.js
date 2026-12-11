@@ -70,6 +70,8 @@
       "On a touch screen, drag this handle to move through the session's history",
     "jump-to-latest":
       "Leave the history and go back to the newest output; typing does the same",
+    "finish-setup":
+      "Make yourself the owner of this new server with its one-time token, so it can open terminals",
   });
 
   // Keyed by the command-palette action ids registered in app.js. Rows that
