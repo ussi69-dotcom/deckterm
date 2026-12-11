@@ -264,6 +264,11 @@ import {
   type ExecutionContext,
 } from "./services/foundation-authorization";
 import {
+  decideNewPersonAllowed,
+  isTrustedTeamDeclared,
+  type TeamGuardAction,
+} from "./services/team-guard";
+import {
   createOsMapping,
   deleteOsMapping,
   getOsMapping,
@@ -1840,6 +1845,45 @@ let foundationStatePromise: Promise<FoundationState> | null = null;
 
 function isFoundationLegacyBypassEnabled(): boolean {
   return isLegacyBootstrapBypassAllowed(process.env);
+}
+
+// Slice I1 (M2): read per request, like the legacy bypass, so the decision
+// always matches the running environment.
+function teamGuardRefuses(
+  action: TeamGuardAction,
+  targetIsOwner: boolean,
+): boolean {
+  return !decideNewPersonAllowed({
+    isolation: isOsIsolationEnabled(process.env),
+    trustedTeam: isTrustedTeamDeclared(process.env),
+    legacyBypass: isFoundationLegacyBypassEnabled(),
+    action,
+    targetIsOwner,
+  }).allowed;
+}
+
+/**
+ * Slice I1 (M2): an install that declares a trusted team leaves a record of
+ * that choice at every boot, so a later reader can see why people were added
+ * without isolation. Exported so the test can run the boot step without
+ * binding a port.
+ */
+export async function announceTrustedTeamAtBoot(): Promise<boolean> {
+  if (!isTrustedTeamDeclared(process.env)) return false;
+  const state = await getFoundationState();
+  writeAuditEvent(state.db, {
+    actorUserId: null,
+    action: "team.trusted_declared",
+    resourceType: "system",
+    resourceId: null,
+    decision: "allow",
+    reason: "declared",
+    data: { isolation: isOsIsolationEnabled(process.env) },
+  });
+  console.log(
+    "[team-guard] DECKTERM_TRUSTED_TEAM=1: this install declares a trusted team; people added without per-user isolation all run as the service account.",
+  );
+  return true;
 }
 
 /**
@@ -7171,6 +7215,9 @@ export function createWebApp() {
     if (!requestedRole) {
       return deny("invalid_role");
     }
+    if (teamGuardRefuses("invite", false)) {
+      return deny("team_requires_isolation", 409);
+    }
 
     try {
       const created = state.db.transaction(() => {
@@ -7213,7 +7260,7 @@ export function createWebApp() {
     if (!gate.ok) return c.json(gate.body, gate.status as never);
 
     const state = await getFoundationState();
-    const deny = (reason: string, status: 400 | 403 | 404 = 400) => {
+    const deny = (reason: string, status: 400 | 403 | 404 | 409 = 400) => {
       writeAuditEvent(state.db, {
         actorUserId: gate.ownerId,
         action: "users.update",
@@ -7257,6 +7304,16 @@ export function createWebApp() {
       target.role === "admin" || wantsRole === "admin";
     if (touchesAdminSurface && gate.user.role !== "owner") {
       return deny("owner_required", 403);
+    }
+
+    // Re-enabling brings a person back; under a shared service account that
+    // is the same as adding one (slice I1, M2).
+    if (
+      target.disabled &&
+      wantsDisabled === false &&
+      teamGuardRefuses("reenable", target.role === "owner")
+    ) {
+      return deny("team_requires_isolation", 409);
     }
 
     const wasAdmin = target.role === "admin";
@@ -7509,7 +7566,7 @@ export function createWebApp() {
     if (!gate.ok) return c.json(gate.body, gate.status as never);
 
     const state = await getFoundationState();
-    const deny = (reason: string, status: 400 | 403 | 404 = 400) => {
+    const deny = (reason: string, status: 400 | 403 | 404 | 409 = 400) => {
       writeAuditEvent(state.db, {
         actorUserId: gate.ownerId,
         action: "grants.create",
@@ -7553,6 +7610,9 @@ export function createWebApp() {
     ];
     if (!VALID_CAPS.includes(capability as ScopedGrantCapability)) {
       return deny("invalid_capability");
+    }
+    if (teamGuardRefuses("grant", target.role === "owner")) {
+      return deny("team_requires_isolation", 409);
     }
 
     const grantId = state.db.transaction(() => {
@@ -12560,6 +12620,10 @@ async function startOwnedWebServer(
       );
     }
   }
+
+  // Slice I1 (M2): after the preflight return, so a release check of a
+  // snapshot never records a boot.
+  await announceTrustedTeamAtBoot();
 
   // Recover existing tmux sessions before starting server
   if (TMUX_BACKEND) {

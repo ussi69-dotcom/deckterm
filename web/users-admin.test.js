@@ -305,3 +305,18 @@ test("buildUsersView tolerates a missing/empty model", () => {
   // No currentUser -> no invite form rendered.
   expect(html).not.toContain('data-users-admin-form="invite"');
 });
+
+// ── Slice I1: the trusted-team refusal is shown in plain words ───────────────
+
+test("usersAdminHtml: team_requires_isolation is shown as a plain sentence, not the code", () => {
+  const html = usersAdminHtml(
+    buildUsersView({ currentUser: owner, users: [ownerRow] }),
+    { error: "team_requires_isolation" },
+  );
+  expect(html).toContain('class="users-admin-error" role="alert"');
+  expect(html).toContain(
+    "This server keeps everyone under one Unix account, so it does not add more people.",
+  );
+  expect(html).toContain("DECKTERM_TRUSTED_TEAM=1");
+  expect(html).not.toContain("&gt;team_requires_isolation&lt;");
+});

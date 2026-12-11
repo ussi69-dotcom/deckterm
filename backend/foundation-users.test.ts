@@ -65,6 +65,7 @@ beforeAll(async () => {
   process.env.DECKTERM_STATE_DIR = stateDir;
   process.env.ALLOWED_FILE_ROOTS = allowedRoot;
   process.env.CF_ACCESS_TEAM_NAME = TEST_ISSUER;
+  process.env.DECKTERM_TRUSTED_TEAM = "1";
   resetToggleEnv();
 
   const serverModule = await import("./server");
@@ -91,6 +92,7 @@ function fakeWsData(overrides: Partial<WsData>): WsData {
 }
 
 afterAll(async () => {
+  delete process.env.DECKTERM_TRUSTED_TEAM;
   await Promise.all(
     [stateDir, allowedRoot].map((dir) =>
       rm(dir, { recursive: true, force: true }),
