@@ -921,6 +921,32 @@ body {
   margin: auto;
 }
 
+/* Brand lockup: the one-colour mark (web/brand-mark.js) and the word,
+   muted. Amber stays reserved for "an agent needs you". */
+.launcher-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-secondary);
+}
+
+.launcher-brand-mark {
+  display: inline-flex;
+  flex: none;
+}
+
+.launcher-brand-mark svg {
+  display: block;
+  width: 28px;
+  height: 28px;
+}
+
+.launcher-brand-word {
+  font-family: var(--font-mono, "JetBrains Mono", monospace);
+  font-size: 15px;
+  letter-spacing: 0.02em;
+}
+
 .launcher-title {
   margin: 0;
   font-size: 20px;
@@ -8210,6 +8236,32 @@ body.chrome-mobile .agents-panel-toggle {
 
 @media (max-width: 767px) {
   .agents-panel-toggle {
+    display: none;
+  }
+}
+
+/* The brand mark right after that toggle: one colour via currentColor,
+   decorative, desktop only (the phone toolbar has no room). */
+.toolbar-brand {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  color: #e8eaf0;
+  pointer-events: none;
+}
+
+.toolbar-brand svg {
+  display: block;
+  width: 22px;
+  height: 22px;
+}
+
+body.chrome-mobile .toolbar-brand {
+  display: none;
+}
+
+@media (max-width: 767px) {
+  .toolbar-brand {
     display: none;
   }
 }

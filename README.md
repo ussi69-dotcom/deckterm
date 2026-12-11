@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/brand/deckterm-mark.svg" width="72" height="72" alt="DeckTerm mark"></p>
+
 # DeckTerm
 
 DeckTerm is a browser-based terminal workspace for long-running remote development sessions.
