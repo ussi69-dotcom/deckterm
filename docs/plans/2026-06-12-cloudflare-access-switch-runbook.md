@@ -1,6 +1,6 @@
 # Runbook: prod přepnutí `cloudflare-tunnel` → `cloudflare-access` (+ tmux ops změny)
 
-> Stav: **provedeno 2026-06-12 večer** (team `waginy`, AUD pinned, admin `ussi69@gmail.com`).
+> Stav: **provedeno 2026-06-12 večer** (team `waginy`, AUD pinned, admin `owner@example.com`).
 > Postmortem: premisa „prod DB nemá admina" (krok 0) byla mylná — DB obsahovala legacy `anonymous`
 > admin řádek z C0 éry (2026-05-12), takže `ensureBootstrapToken` hlásil bootstrap jako hotový,
 > Setup se nenabídl a CF identita neměla žádné granty (`terminal.create` → deny `missing_capability`).
@@ -34,7 +34,7 @@ e-mailem projde Setup flow a vytvoří admina (env-admin path, `POST /api/bootst
 1. Zero Trust → Access → Applications → aplikace pro `deckterm.learnai.cz`.
 2. Zkopíruj **Application Audience (AUD) tag** → `CF_ACCESS_AUD`.
 3. Team name = subdoména v `https://<team>.cloudflareaccess.com` → `CF_ACCESS_TEAM_NAME`.
-4. Ověř, že Access policy povoluje tvůj e-mail (ussi@seznam.cz / ussi69@gmail.com — ten, kterým se reálně přihlašuješ; musí se shodovat s `DECKTERM_BOOTSTRAP_ADMIN_EMAIL` níže).
+4. Ověř, že Access policy povoluje tvůj e-mail (owner@example.com — ten, kterým se reálně přihlašuješ; musí se shodovat s `DECKTERM_BOOTSTRAP_ADMIN_EMAIL` níže).
 
 ## 2. Env diff na produ (release `.env`, tj. soubor, na který ukazuje `current/.env`)
 

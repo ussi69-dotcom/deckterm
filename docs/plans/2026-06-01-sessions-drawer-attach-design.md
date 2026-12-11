@@ -34,7 +34,7 @@ tlačítko (chybí affordance).
 - **Backend WS attach funguje.** On-demand `restoreRecordedTmuxSession` obnoví
   živou tmux session po restartu serveru — ověřeno živým WS testem proti
   `037d398b` (owner `tunnel`): otevřelo se, přišel `replay-start` + PTY buffer.
-- **Owner-match sedí.** Session vlastní `ussi69@gmail.com`; přístup přes tunnel
+- **Owner-match sedí.** Session vlastní `owner@example.com`; přístup přes tunnel
   nese `Cf-Access-Authenticated-User-Email` → stejný actor → attach povolen.
 
 Drawer attach je tedy **manuální záchrana** pro případ, kdy auto-reconnect
