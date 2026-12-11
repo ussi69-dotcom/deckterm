@@ -8,7 +8,7 @@ next: land logo B on dev and show it; plan and build the approved look in parts;
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (11 Dec 2026, 23:46 UTC):** Phase 1 is closed (report `docs/audits/2026-12-11-project-upgrade.md`; the S, M and R numbers are its items). `origin/main` = `b834134` (production, untouched). Phase 2: `dev` = `5f80efe` holds the three plans, the security batch, the operator alert, the first-run card and logo B, gated and served on 4174. He approved the look direction; its plan is being written.
+**Status (11 Dec 2026, 23:54 UTC):** Phase 1 is closed (report `docs/audits/2026-12-11-project-upgrade.md`; the S, M and R numbers are its items). `origin/main` = `b834134` (production, untouched). Phase 2: `dev` = `4b41531` holds the three plans, the security batch, the operator alert, the first-run card, logo B, the escaping fix and the look plan, gated and served on 4174. The look is being built slice by slice. He has a terminal open on 4174: check `/api/health` before any restart.
 
 ## Goal in the owner's words (each with its check)
 
@@ -44,9 +44,7 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 Audit folder (briefs, reports, Codex outputs, pictures): `~/.local/state/deckterm-operator/2026-12-11-audit/`.
 
 - Listener (background task): restart after every event with `listener.cmd`. It runs when `pgrep -f "^python3 /home/deploy/.claude/bin/operator-listen --session deckterm-operator "` prints a pid.
-- Escaping fix (the sweep's O2, first part of S12): `/home/deploy/deckterm_wt/escape` (`feature/escape-session-names`, from dev `22b5d56`), uncommitted, read by me. Its one Codex review runs on the diff text (`codex-review-escape.txt`). Then: fix P1s, commit, merge `dev` into the branch (expect conflicts in `package.json` and `web/index.html`), gate, merge into `dev`.
-- Look plan: subagent `a4b1a6df7007e7ab0` in `/home/deploy/deckterm_wt/look-plan` (`feature/look-plan`, brief `_brief-look-plan.md`) writes `docs/plans/2026-12-12-session-signals-look*.md`. Then: I read it, commit to `dev`, build slice 1 (tokens, no visible change), show him slice 2 on the real app, then `ack` da6e9d30.
-- Worktree `/home/deploy/deckterm_wt/logo` is merged; remove it.
+- Look, slice 1 (tokens, no visible change): subagent `a3ce7aeccb6d2e4bc` in `/home/deploy/deckterm_wt/look-s01` (`feature/look-s01-tokens`, brief `_brief-look-s01.md`), uncommitted; pictures in the audit folder under `look/s01/`. Then: I check the pixel comparison, commit, gate, merge; then slice 2 (new neutral colours), whose before and after pictures go to him before it merges; then `ack` da6e9d30. Plan: `docs/plans/2026-12-12-session-signals-look*.md` (16 slices; its open points are decided by me, see "What needs the owner" there).
 
 ## Open owner questions
 
@@ -56,15 +54,15 @@ All 15 audit proposals are approved and taken by me; the list and their state ar
 
 ## Queue
 
-1. The escaping fix, then the look in parts (above).
-2. The weekly sweep's list for me (18 items, below the card): O2 with S12 next, O1 before any isolation slice.
+1. The look in parts (above).
+2. The weekly sweep's list for me (below the card; O2 is done): O6 and O13 next, O1 before any isolation slice.
 3. `deploy-secrets-lock`, `admin-typing-policy`: small security slices, one Codex review (text only).
 4. Installation plan (`docs/plans/2026-12-12-first-run-and-installer*.md`), then isolation I2 to I13, then sign-in O1 to O8.
 5. Features he approved; the long list and the promotion checklist are below the card.
 
 ## While waiting
 
-- S12 with O2: escape names and attention text in the Sessions sheet and the folder picker; tests with crafted terminal output.
+- `deploy-secrets-lock` with O13 (workflow hardening; the GitHub environment rule; steps for him to move the keys).
 - OpenKnowledge sync of tonight's milestones (`ok-project-sync`).
 
 ## Command recipes
@@ -108,7 +106,7 @@ Private instance: memory note `private-instance-recipe`.
 Source: `~/myclaude/docs/2026-12-11-project-upgrade-deckterm.md`, part 5, list O (line numbers of commit `b38835d`; each finder's text under `~/.local/state/project-upgrade/deckterm/2026-12-11/finders/`).
 
 - O1: the root helper of the per-user mode changes the owner of a person's socket folders by path, which can be raced into handing over a system file. Fix before I2 to I13 and before the helper is installed anywhere else; the copy on this host is harmless while isolation is off.
-- O2: folder names, session names and a terminal's attention text reach the Sessions sheet and the folder picker as markup (no script runs; styles do). With S12.
+- O2: DONE 11 Dec (`fdf2a26`, merge `937efa3`): names and attention text reach the Sessions sheet and the folder picker as text; hostile-value tests also guard the Agents panel and the launcher.
 - O3: the shell start-up file lives in the shared temporary folder and a failed write is kept for the life of the process. With S9.
 - O4, O5, O12: helper limits under isolation (refused tmux options, capture log kept for ever, helper details). With the isolation plan.
 - O6: demoting an admin leaves the wildcard grant rows. With M2, soon.
@@ -172,6 +170,8 @@ All 15 proposals of the audit are approved (11 Dec) and taken by me. The exact w
 - 2026-12-11 23:28 UTC: `dev` fast-forwarded to `23c2024`, pushed, development service restarted (no sweep, 0 terminals, 0 push subscriptions); 6 operators listed, journal clean, page loads with no dialog. Milestone sent; `upkeep done` and `announce` for `operator-blocked-alert`.
 - 2026-12-11 23:24 and 23:25 UTC: he answered yes to the logo set and to the look direction. Logo and look-plan subagents started 23:32 UTC.
 - 2026-12-11 23:44 UTC: logo B landed on `dev` (`f7b267d`, merge `5f80efe`; gate: tsc 0, unit 0, 33 lines 0 fail), picture sent, question 441c6879 acknowledged, `upkeep done` and `announce` for `logo-direction`. Done proposals so far: `public-repo-emails`, `operator-blocked-alert`, `logo-direction`.
+- 2026-12-11 23:51 UTC: the escaping fix landed on `dev` (`fdf2a26`, `8f7fd2a`, merge `937efa3`): one Codex review on the diff text from an empty git folder (one hardening point, applied); the first gate caught a clash with the logo (a guard test refused the brand mark's markup), fixed in the test, second gate green; checked in a browser on a private instance. The look plan landed (`72f1c47`, merge `4b41531`).
+- 2026-12-11 23:49 UTC: `old-checkout-archive` done: `/home/deploy/deckterm` archived to `/home/deploy/archive/deckterm-old-checkout-20261211/` (bundle with all refs and both stashes, 11 commits that exist nowhere else, patch, tarball, checksums, README), verified, removed; only its environment file and a note remain for him to delete. `upkeep done` and `announce`.
 
 ## Traps
 
@@ -192,3 +192,6 @@ All 15 proposals of the audit are approved (11 Dec) and taken by me. The exact w
 - A Codex call that can read the repository costs about fifty times a call on a text: state "do not read the repository" in the prompt.
 - `systemctl --user` needs `XDG_RUNTIME_DIR=/run/user/$(id -u)` in this session.
 - `/api/terminals` lists the catalog (old inactive rows too); the health route counts live terminals. A page load on 4174 opens a terminal for the anonymous actor: close it through the API afterwards.
+- `codex-caller` needs a git folder: for a text-only review run it from an empty git repository in the scratchpad (`git init` plus an empty commit), with the text on stdin.
+- A plain-string `$(...)` shell call does not quote JS values: pass owner-facing text through `$.escape()` (an unquoted Czech sentence with a semicolon ran its second half as a command).
+- Two branches that are each green can clash: gate the merge result, not only the branches.
