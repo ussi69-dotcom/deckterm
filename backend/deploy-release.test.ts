@@ -746,6 +746,14 @@ if [[ "${"$"}{2:-}" == stop ]]; then
   stop_service
   exit 0
 fi
+if [[ -n "${"$"}{FAKE_SYSTEMCTL_RELINK:-}" && "${"$"}{2:-}" == start ]]; then
+  # Simulates the state path changing after the driver's last check: the
+  # link is pointed into the release folder, state is written, start fails.
+  ln -sfn "$FAKE_SYSTEMCTL_RELINK_TO" "$FAKE_SYSTEMCTL_RELINK"
+  mkdir -p "$FAKE_SYSTEMCTL_RELINK/state"
+  : >"$FAKE_SYSTEMCTL_RELINK/state/deckterm.db"
+  exit 5
+fi
 if [[ "$FAKE_SYSTEMCTL_FAIL_ONCE" == "1" && ! -e "$FAKE_SYSTEMCTL_FAIL_MARKER" ]]; then
   : >"$FAKE_SYSTEMCTL_FAIL_MARKER"
   exit 5
@@ -1337,3 +1345,70 @@ test("first install refuses a unit that is already active and neither restarts n
     expect(readSpy(setup)).toEqual([]);
   }
 }, 30_000);
+
+test("first install stops before the start when the state path changes once the current link exists", async () => {
+  const setup = createFirstInstallFixture();
+  const [targetPort, candidatePort] = await twoFreePorts();
+  // A link through the future current link: before the run it resolves to
+  // <deploy root>/alias-release/state, afterwards into the release folder.
+  const alias = join(setup.root, "alias");
+  symlinkSync(setup.deployRoot + "/current/../alias-release", alias);
+  const stateDir = join(alias, "state");
+  writeFileSync(
+    setup.sharedEnv,
+    readFileSync(setup.sharedEnv, "utf8").replace(/^DECKTERM_STATE_DIR=.*$/m, "DECKTERM_STATE_DIR=" + stateDir),
+    { mode: 0o600 },
+  );
+  const env = firstInstallEnv(setup, targetPort, candidatePort);
+  env.FAKE_LIVE_STATE = stateDir;
+  const result = await runShell(driver, ["--first-install", "alias-release"], env);
+  expect(result.exitCode).not.toBe(0);
+  // The health waiter may print connection attempts; the driver's own lines
+  // all start with "First install".
+  const lines = result.stderr.trim().split("\n").filter((line) => line.startsWith("First install"));
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toContain("changes once the current link exists");
+  expect(lines[0]).toContain("must not pass through the deploy root");
+  expect(readCalls(setup)).toEqual(["--user is-active fake-deckterm.service"]);
+  expect(pathExists(join(setup.releasesDir, "alias-release", "state"))).toBe(false);
+  expect(pathExists(join(setup.deployRoot, "alias-release"))).toBe(false);
+  expect(pathExists(setup.currentLink)).toBe(false);
+  expect(pathExists(join(setup.releasesDir, "alias-release"))).toBe(false);
+  expect(pathExists(join(setup.contractsDir, "alias-release.json"))).toBe(false);
+  expect(existsSync(setup.servicePidFile)).toBe(false);
+}, 60_000);
+
+test("first install cleanup keeps a release folder that holds the state folder", async () => {
+  const setup = createFirstInstallFixture();
+  const [targetPort, candidatePort] = await twoFreePorts();
+  // The state path passes every check; then, during the start, something
+  // points it into the release folder and state is written there.
+  const elsewhere = join(setup.root, "elsewhere");
+  mkdirSync(elsewhere, { mode: 0o700 });
+  const alias = join(setup.root, "alias");
+  symlinkSync(elsewhere, alias);
+  const stateDir = join(alias, "state");
+  writeFileSync(
+    setup.sharedEnv,
+    readFileSync(setup.sharedEnv, "utf8").replace(/^DECKTERM_STATE_DIR=.*$/m, "DECKTERM_STATE_DIR=" + stateDir),
+    { mode: 0o600 },
+  );
+  const env = firstInstallEnv(setup, targetPort, candidatePort);
+  const releaseDir = join(setup.releasesDir, "kept-release");
+  env.FAKE_SYSTEMCTL_RELINK = alias;
+  env.FAKE_SYSTEMCTL_RELINK_TO = releaseDir;
+  const result = await runShell(driver, ["--first-install", "kept-release"], env);
+  expect(result.exitCode).not.toBe(0);
+  expect(result.stderr).toContain(
+    "First install cleanup: the state folder " + stateDir + " resolves to " + join(releaseDir, "state"),
+  );
+  expect(result.stderr).toContain("move the state out by hand");
+  expect(existsSync(join(releaseDir, "state", "deckterm.db"))).toBe(true);
+  expect(pathExists(setup.currentLink)).toBe(false);
+  expect(pathExists(join(setup.contractsDir, "kept-release.json"))).toBe(false);
+  expect(readCalls(setup)).toEqual([
+    "--user is-active fake-deckterm.service",
+    "--user start fake-deckterm.service",
+    "--user stop fake-deckterm.service",
+  ]);
+}, 60_000);
