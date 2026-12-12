@@ -54,14 +54,14 @@ export type BrokeredTmuxBackendOptions = {
    *  formats; with anything else this backend behaves as it did before. */
   brokerProtocol?: () => number | null;
   /** The broker's verify-server; replaced only by tests. */
-  verifyServer?: (
-    uid: number,
-    pid: number | null,
-  ) => Promise<BrokerServerFacts | null>;
+  verifyServer?: (uid: number) => Promise<BrokerServerFacts | null>;
 };
 
+// Fixed-shape fields first, the free-text path last and read whole; the
+// command (also free text) is asked on its own (isolation plan I4 review A5).
 const PANE_INFO_FORMAT =
-  "#{pane_current_path}\t#{window_width}\t#{window_height}\t#{pane_pid}\t#{pane_current_command}";
+  "#{window_width}\t#{window_height}\t#{pane_pid}\t#{pane_current_path}";
+const PANE_COMMAND_FORMAT = "#{pane_current_command}";
 const BROKERED_LIVENESS_TIMEOUT_MS = 5_000;
 // Isolation plan slice I6 (design 5.1): the fixed list-sessions format the
 // creation time of a new session is read with. The broker's tmux schema
@@ -151,7 +151,6 @@ export class BrokeredTmuxBackend implements TerminalBackend {
   private readonly brokerProtocol: () => number | null;
   private readonly verifyServer: (
     uid: number,
-    pid: number | null,
   ) => Promise<BrokerServerFacts | null>;
   // Serializes check-and-arm per session, as TmuxTerminalBackend does: two
   // concurrent calls could both read pane_pipe=0 and both run the toggling
@@ -164,7 +163,7 @@ export class BrokeredTmuxBackend implements TerminalBackend {
     this.exec = options.exec;
     this.brokerProtocol = options.brokerProtocol ?? (() => null);
     this.verifyServer =
-      options.verifyServer ?? ((uid, pid) => brokerVerifyServer(uid, pid));
+      options.verifyServer ?? ((uid) => brokerVerifyServer(uid));
   }
 
   /** Whether the installed broker knows the protocol-3 requests, as the
@@ -481,18 +480,29 @@ export class BrokeredTmuxBackend implements TerminalBackend {
   /**
    * Tri-state liveness of one session, the same answers as
    * TmuxTerminalBackend.sessionLiveness. "missing" only on proof of absence:
-   * the per-user server scope is inactive, or the server verified as
-   * DeckTerm's own (in the scope, running as the uid) does not list the
-   * session. Everything unclear is "unknown": a broker before protocol 3
-   * (no request is sent), a refusal (exit 71) or timeout of verify-server, a
-   * server that cannot be listed while the scope is active, or a server on
-   * the socket that is not DeckTerm's own. "unknown" must never end a row.
+   * the per-user server scope is inactive, or the server PROVEN to be the one
+   * the broker started and recorded (verify-server: the socket's listener from
+   * the kernel, its uid, its exact cgroup, its pid and start time against the
+   * record of this boot) does not list the session. The session list is asked
+   * only after that proof, and must come from the proven pid. Everything else
+   * is "unknown": a broker before protocol 3 (no request is sent), no usable
+   * verify-server answer (exit 71, timeout), a proof that is false or cannot
+   * tell, or a list that cannot be read. "unknown" must never end a row.
    */
   async sessionLiveness(
     sessionName: string,
     timeoutMs = BROKERED_LIVENESS_TIMEOUT_MS,
   ): Promise<TmuxSessionLiveness> {
     if (!this.speaksServerProof()) return "unknown";
+    let facts: BrokerServerFacts | null;
+    try {
+      facts = await this.verifyServer(this.exec.uid);
+    } catch {
+      return "unknown";
+    }
+    if (!facts) return "unknown";
+    if (!facts.scopeActive) return "missing";
+    if (facts.serverProven !== true || facts.listenerPid === null) return "unknown";
     let listed: { pid: number; names: string[] } | null = null;
     try {
       const res = await this.control(
@@ -504,46 +514,57 @@ export class BrokeredTmuxBackend implements TerminalBackend {
     } catch {
       listed = null;
     }
-    let facts: BrokerServerFacts | null;
-    try {
-      facts = await this.verifyServer(this.exec.uid, listed?.pid ?? null);
-    } catch {
-      return "unknown";
-    }
-    if (!facts) return "unknown";
-    if (!facts.scopeActive) return "missing";
-    if (!listed) return "unknown";
-    if (!facts.processUidMatches || !facts.processInScope) return "unknown";
+    if (!listed || listed.pid !== facts.listenerPid) return "unknown";
     return listed.names.includes(sessionName) ? "alive" : "missing";
   }
 
   async getSessionInfo(sessionName: string): Promise<TmuxSessionInfo> {
-    // No made-up folder: an unreadable answer leaves cwd empty (unknown). A
-    // broker before protocol 3 refuses the format, so it is not asked.
-    let text = "";
-    if (this.speaksServerProof()) {
-      const res = await this.control(sessionName, [
-        "display-message",
-        "-t",
-        sessionName,
-        "-p",
-        PANE_INFO_FORMAT,
-      ]);
-      if (res.code === 0) text = res.stdout.replace(/\r?\n$/, "");
+    // No made-up folder: an answer of the wrong shape is "unknown" (cwd
+    // empty). A broker before protocol 3 refuses the formats, so it is not
+    // asked. The numbers come first and must be digits; the path is the rest
+    // of the line, taken whole (a tab in a folder name cannot shift it).
+    const unknown: TmuxSessionInfo = {
+      cwd: "",
+      cols: 120,
+      rows: 30,
+      panePid: 0,
+      paneCurrentCommand: "",
+    };
+    if (!this.speaksServerProof()) return unknown;
+    const res = await this.control(sessionName, [
+      "display-message",
+      "-t",
+      sessionName,
+      "-p",
+      PANE_INFO_FORMAT,
+    ]);
+    if (res.code !== 0 || !res.stdout.endsWith("\n")) return unknown;
+    const text = res.stdout.slice(0, -1);
+    const fields: string[] = [];
+    let at = 0;
+    for (let i = 0; i < 3; i++) {
+      const tab = text.indexOf("\t", at);
+      if (tab < 0) return unknown;
+      fields.push(text.slice(at, tab));
+      at = tab + 1;
     }
-    const [
-      cwd = "",
-      colsStr = "120",
-      rowsStr = "30",
-      panePidStr = "0",
-      paneCurrentCommand = "",
-    ] = text === "" ? [] : text.split("\t");
+    if (!fields.every((field) => /^[0-9]{1,10}$/.test(field))) return unknown;
+    const command = await this.control(sessionName, [
+      "display-message",
+      "-t",
+      sessionName,
+      "-p",
+      PANE_COMMAND_FORMAT,
+    ]);
     return {
-      cwd,
-      cols: parseInt(colsStr, 10) || 120,
-      rows: parseInt(rowsStr, 10) || 30,
-      panePid: parseInt(panePidStr, 10) || 0,
-      paneCurrentCommand,
+      cwd: text.slice(at),
+      cols: Number(fields[0]) || 120,
+      rows: Number(fields[1]) || 30,
+      panePid: Number(fields[2]),
+      paneCurrentCommand:
+        command.code === 0 && command.stdout.endsWith("\n")
+          ? command.stdout.slice(0, -1)
+          : "",
     };
   }
 
@@ -630,13 +651,21 @@ export class BrokeredTmuxBackend implements TerminalBackend {
 
   /**
    * `pipe-pane -o` toggles: a second call closes an open pipe, and this runs
-   * on create and on every attach. With a protocol-3 broker the pane is asked
-   * first and the pipe is armed only when it reports none open ("0"); an
-   * unreadable answer arms nothing. A broker before protocol 3 refuses that
-   * question, so the pipe is armed unconditionally, as before.
+   * on create and on every attach. With a protocol-3 broker the server must
+   * first be proven the broker's own (verify-server), then the pane is asked
+   * and the pipe is armed only when it reports none open ("0"); no proof or an
+   * unreadable answer arms nothing. A broker before protocol 3 refuses those
+   * questions, so the pipe is armed unconditionally, as before.
    */
   private async shouldArmPipe(sessionName: string): Promise<boolean> {
     if (!this.speaksServerProof()) return true;
+    let facts: BrokerServerFacts | null;
+    try {
+      facts = await this.verifyServer(this.exec.uid);
+    } catch {
+      return false;
+    }
+    if (!facts || !facts.scopeActive || facts.serverProven !== true) return false;
     const state = await this.control(sessionName, [
       "display-message",
       "-t",
