@@ -356,6 +356,17 @@ change.
 The owner's four approved parts map onto this order: colours and type are slices 1 to 7, agent states 8 to 10, the
 "needs you" card's look 11, motion 14 to 16; slices 12 and 13 carry the top bar and overlays the demo also showed.
 
+## Delivery record
+
+- **Slice 1, 12 December 2026.** Landed with no visible change: eleven pictures (ten scenes) before and after differ in
+  0 pixels, with and without the terminal areas. Where the plan and the stylesheet disagreed, the stylesheet won:
+  `--z-bar` is `auto` (the toolbar sets no `z-index`), `--z-dialog` is 1000 (`.modal`), `--z-overlay` is 1200 (the
+  command palette, which sits above dialogs today) and `--z-toast` is 1300; `--space-N` is N × 4 px for N in 1, 2, 3,
+  4, 5, 6, 8, 10 and 12. The picture spec is `tests/look-screens.spec.ts` (opt-in, private instance only); it turns
+  off Chromium's partial raster and fakes the server-load figures so that two runs of the same tree are identical. Its
+  mask boxes cover whole terminals, so a window or sheet drawn over a terminal is inside a box: later slices compare
+  with the boxes included as well.
+
 ## What needs the owner
 
 | Decision | Recommendation in the design | Blocks |

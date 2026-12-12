@@ -2,24 +2,104 @@
 /* Version 2.0 - Complete CSS rewrite for smart tiling */
 
 :root {
-  --bg-primary: #0d1117;
-  --bg-secondary: #161b22;
-  --bg-tertiary: #21262d;
-  --bg-hover: #30363d;
-  --border-primary: #30363d;
-  --border-hover: #484f58;
-  --text-primary: #c9d1d9;
-  --text-secondary: #8b949e;
-  --text-muted: #6e7681;
-  --accent-blue: #58a6ff;
-  --accent-green: #3fb950;
-  --accent-red: #f85149;
+  /* Design tokens of the session-signals look
+     (docs/plans/2026-12-12-session-signals-look-design.md, section 2.1).
+     Tokens that a rule reads (directly or through an older name below) hold
+     today's values; tokens nothing reads yet hold their final values.
+     web/design-tokens.test.js keeps both tables. */
+
+  /* Surfaces, borders and text */
+  --surface-0: #0d1117;
+  --surface-1: #161b22;
+  --surface-2: #21262d;
+  --surface-3: #30363d;
+  --border-subtle: #1f2330;
+  --border: #30363d;
+  --border-strong: #484f58;
+  --text: #c9d1d9;
+  --secondary: #8b949e;
+  --muted: #6e7681;
+
+  /* States, focus, scrim and the primary button */
+  --needs: #f5a524;
+  --working: #58a6ff;
+  --done: #3fb950;
+  --error: #f85149;
+  --offline: #a4a8ba;
+  --focus: #58a6ff;
+  --scrim: rgb(3 5 10 / 0.64);
+  --primary-fill: #238636;
+  --primary-fill-hover: #2ea043;
+  --primary-ink: #fff;
+
+  /* Type (size/line height). --font-mono is defined in slice 7, not here:
+     rules already read it with a fallback that is on screen today. */
+  --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --type-micro: 11px/14px;
+  --type-caption: 12px/16px;
+  --type-small: 13px/20px;
+  --type-body: 14px/22px;
+  --type-lead: 16px/24px;
+  --type-heading: 19px/26px;
+  --type-display: 23px/30px;
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-strong: 600;
+
+  /* Space (--space-N is N x 4px), radius and shadow */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --radius-sm: 5px;
+  --radius-md: 9px;
+  --radius-lg: 16px;
+  --radius-pill: 999px;
+  --shadow-float: 0 6px 20px rgb(0 0 0 / 0.26);
+  --shadow-modal: 0 24px 64px rgb(0 0 0 / 0.46);
+
+  /* Layers: today's numbers (design, open point 4). The toolbar sets no
+     z-index today, so --z-bar is auto. */
+  --z-bar: auto;
+  --z-dialog: 1000;
+  --z-overlay: 1200;
+  --z-toast: 1300;
+
+  /* Motion */
+  --dur-quick: 100ms;
+  --dur-step: 160ms;
+  --dur-glide: 240ms;
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --ease-move: cubic-bezier(0.4, 0, 0.2, 1);
+
+  /* Older names, now aliases of the tokens above. --accent-orange has no
+     token: its uses go one by one in slice 6. */
+  --bg-primary: var(--surface-0);
+  --bg-secondary: var(--surface-1);
+  --bg-tertiary: var(--surface-2);
+  --bg-hover: var(--surface-3);
+  --border-primary: var(--border);
+  --border-hover: var(--border-strong);
+  --text-primary: var(--text);
+  --text-secondary: var(--secondary);
+  --text-muted: var(--muted);
+  --accent-blue: var(--working);
+  --accent-green: var(--done);
+  --accent-red: var(--error);
   --accent-orange: #d29922;
-  --btn-green: #238636;
-  --btn-green-hover: #2ea043;
-  /* Consistent keyboard-focus ring token (reuses --accent-blue) — see
-     :focus-visible rules across palette/SCM/tasks/settings, Track D6. */
-  --focus-ring: var(--accent-blue);
+  --btn-green: var(--primary-fill);
+  --btn-green-hover: var(--primary-fill-hover);
+  /* Consistent keyboard-focus ring — see :focus-visible rules across
+     palette/SCM/tasks/settings, Track D6. */
+  --focus-ring: var(--focus);
+
+  /* Layout sizes */
   --toolbar-height: 48px;
   --toolbar-overlay-offset: 48px;
   --mobile-action-bar-height: 76px;
@@ -34,8 +114,7 @@
 
 body {
   margin: 0;
-  font-family:
-    -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-family: var(--font-ui);
   background: var(--bg-primary);
   color: var(--text-primary);
   height: 100vh;
