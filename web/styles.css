@@ -10383,6 +10383,12 @@ body.ide-mode #workspace-area {
   color: var(--secondary);
 }
 
+.ide-replace-file-note {
+  padding: 0 8px 4px;
+  font-size: 12px;
+  color: var(--secondary);
+}
+
 .ide-replace-file-result {
   flex: 0 0 auto;
   font-size: 11px;

@@ -281,3 +281,47 @@ test("leftOutNotice: an incomplete count says 'at least'", () => {
     leftOutNotice({ count: 2, reason: "secret_name", complete: true }),
   ).toBe("2 files were left out because their names look like secrets");
 });
+
+
+// ── Everyday slice F1: a file with more matches than a preview shows ────────
+
+test("replaceFileLeftOutNote: a file with too many matches says why it stays out and what to do", () => {
+  const { replaceFileLeftOutNote } = require("./search-view.js");
+  expect(replaceFileLeftOutNote({ previewIncomplete: true }, false)).toBe(
+    "This file has more matches than a preview can show, so it is left out. Replace in it from the editor, or narrow your search.",
+  );
+  // A preview cut short as a whole already says so in its banner.
+  expect(replaceFileLeftOutNote({ previewIncomplete: true }, true)).toBe("");
+  expect(replaceFileLeftOutNote({ previewIncomplete: false }, false)).toBe("");
+  expect(replaceFileLeftOutNote(null, false)).toBe("");
+});
+
+test("a replace preview shows the note under a file with too many matches, the others stay replaceable", () => {
+  const ctrl = previewController({
+    superseded: false,
+    globallyTruncated: false,
+    files: [
+      {
+        path: "/w/long.txt",
+        eligible: false,
+        previewIncomplete: true,
+        matchCount: 50,
+        edits: [],
+      },
+      {
+        path: "/w/short.txt",
+        eligible: true,
+        previewIncomplete: false,
+        matchCount: 1,
+        edits: [{ line: 1, before: "a", after: "b" }],
+      },
+    ],
+  });
+  ctrl._checkedPaths = defaultReplaceCheckedPaths(ctrl._replaceData.files);
+  const html = ctrl.renderReplacePreviewHtml();
+  expect(html).toContain(
+    "This file has more matches than a preview can show, so it is left out.",
+  );
+  expect(html.match(/ide-replace-file-note/g) || []).toHaveLength(1);
+  expect(html).toContain("Replace 1 file");
+});
