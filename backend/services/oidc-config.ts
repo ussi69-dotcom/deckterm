@@ -243,6 +243,16 @@ function trustedOriginList(env: OidcEnv): string[] {
   return origins;
 }
 
+/** decodeURIComponent that returns null for a malformed escape (a lone
+ * "%E0", say) instead of throwing. */
+function decodedPathSegment(segment: string): string | null {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return null;
+  }
+}
+
 function parseWholeNumber(value: string): number | null {
   return /^[0-9]{1,6}$/.test(value) ? Number(value) : null;
 }
@@ -559,9 +569,16 @@ export async function validateOidcConfig(
   } else {
     const url = parseUrl(issuer);
     const tenantSegment = url ? url.pathname.split("/")[1] ?? "" : "";
+    const decodedTenant = decodedPathSegment(tenantSegment);
     if (!url) {
       error("DECKTERM_OIDC_ISSUER", "DECKTERM_OIDC_ISSUER is not a URL.", issuerFix);
-    } else if (MULTI_TENANT_NAMES.includes(decodeURIComponent(tenantSegment).toLowerCase())) {
+    } else if (decodedTenant === null) {
+      error(
+        "DECKTERM_OIDC_ISSUER",
+        "DECKTERM_OIDC_ISSUER contains a malformed percent escape in its tenant part.",
+        issuerFix,
+      );
+    } else if (MULTI_TENANT_NAMES.includes(decodedTenant.toLowerCase())) {
       error(
         "DECKTERM_OIDC_ISSUER",
         "DECKTERM_OIDC_ISSUER is a multi-tenant issuer (common, organizations or consumers), which would let accounts from any directory in.",

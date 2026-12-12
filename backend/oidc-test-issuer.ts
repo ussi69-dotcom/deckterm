@@ -462,6 +462,7 @@ export async function createTestIssuer(options: TestIssuerOptions): Promise<Test
     if (!header || !claims) return "the client assertion is not a signed JWT";
     clientAssertions.push({ header, claims });
     if (header.alg !== "PS256") return "the client assertion must use PS256";
+    if (header.typ !== "JWT") return "the client assertion must have typ JWT";
     if (header["x5t#S256"] !== registeredThumbprint) {
       return "the certificate thumbprint is not registered for this application";
     }

@@ -314,6 +314,19 @@ describe("validateOidcConfig", () => {
     }
   });
 
+  test("an issuer with a malformed percent escape is one plain refusal, never an exception", async () => {
+    for (const segment of ["%E0", "%", "%zz", "abc%E0%A4"]) {
+      const result = await validateOidcConfig(
+        validEnv({ DECKTERM_OIDC_ISSUER: `https://login.microsoftonline.com/${segment}/v2.0` }),
+        { files: goodFiles().files },
+      );
+      const found = result.problems.filter((p) => p.level === "error");
+      expect(result.config).toBeNull();
+      expect(found.map((p) => p.key)).toEqual(["DECKTERM_OIDC_ISSUER"]);
+      expectRefusal(found, "DECKTERM_OIDC_ISSUER");
+    }
+  });
+
   test("issuer tenant differs from DECKTERM_OIDC_TENANT_ID", async () => {
     const found = await errorsFor(
       validEnv({ DECKTERM_OIDC_ISSUER: `https://login.microsoftonline.com/${OTHER_TENANT}/v2.0` }),

@@ -224,6 +224,22 @@ describe("test issuer", () => {
     expect((await redeem(issuer, code, verifier, once)).status).toBe(401);
   });
 
+  test("token endpoint rejects a client assertion without typ JWT", async () => {
+    const issuer = await newIssuer();
+    const verifier = newVerifier();
+    for (const header of [{ typ: undefined }, { typ: "at+jwt" }]) {
+      const assertion = await signTestClientAssertion(credential, {
+        clientId: CLIENT_ID,
+        audience: issuer.tokenEndpoint,
+        header,
+      });
+      const code = (await authorize(issuer, verifier)).location!.searchParams.get("code")!;
+      const response = await redeem(issuer, code, verifier, assertion);
+      expect(response.status).toBe(401);
+      expect((await response.json()).error).toBe("invalid_client");
+    }
+  });
+
   test("the authorization step requires S256 PKCE and never redirects to an unregistered address", async () => {
     const issuer = await newIssuer();
     const verifier = newVerifier();
