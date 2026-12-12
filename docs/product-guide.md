@@ -232,6 +232,7 @@ Important controls:
 - `TRUSTED_ORIGINS`
 - `ALLOWED_FILE_ROOTS`
 - per-user terminal ownership limits
+- administrators (roles `owner` and `admin`) see everyone's sessions in the Users screen and can end one, but cannot open another person's terminal or type into it
 - rate limiting on terminal creation
 
 ## What Is No Longer Part of the Product Story

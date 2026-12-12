@@ -4,6 +4,8 @@ import {
   buildUsersView,
   usersAdminHtml,
   CAPABILITY_OPTIONS,
+  buildSessionRows,
+  renderSessionsSection,
 } from "./users-admin.js";
 
 // ── shouldShowUsersCategory ──────────────────────────────────────────────────
@@ -319,4 +321,202 @@ test("usersAdminHtml: team_requires_isolation is shown as a plain sentence, not 
   );
   expect(html).toContain("DECKTERM_TRUSTED_TEAM=1");
   expect(html).not.toContain("&gt;team_requires_isolation&lt;");
+});
+
+// ── "An administrator sees and ends": the Sessions list (slice 6) ───────────
+//
+// docs/plans/2026-12-12-admin-see-and-end-design.md sections 4 and 7: one row
+// per live session from GET /api/admin/sessions, one End action behind a
+// confirmation that names the person, and no way to open or attach.
+
+const NOW = Date.UTC(2026, 11, 12, 12, 0, 0);
+const MIN = 60_000;
+
+const memberSession = {
+  id: "term_member",
+  userId: "member-1",
+  displayName: "Member One",
+  email: "member@example.com",
+  startedAt: NOW - (2 * 60 + 5) * MIN,
+  lastActivityAt: NOW - 3 * MIN,
+  agentName: "claude",
+  status: "needs-you",
+  running: true,
+  folder: "projects",
+  attached: true,
+};
+
+const ownSession = {
+  id: "term_own",
+  userId: "owner-1",
+  displayName: "Owner Person",
+  email: "owner@example.com",
+  startedAt: NOW - 30 * 1000,
+  lastActivityAt: NOW,
+  agentName: null,
+  status: null,
+  running: false,
+  folder: null,
+  attached: false,
+};
+
+test("buildSessionRows renders person, since, agent, status and an End action, never Open", () => {
+  const rows = buildSessionRows([memberSession, ownSession], {
+    currentUserId: "owner-1",
+    now: NOW,
+  });
+  expect(rows.length).toBe(2);
+
+  const member = rows.find((r) => r.id === "term_member");
+  expect(member.person).toBe("Member One");
+  expect(member.since).toBe("2 h 5 min ago");
+  expect(member.agent).toBe("claude");
+  expect(member.status).toBe("Needs you");
+  expect(member.statusKind).toBe("needs-you");
+  expect(member.attached).toBe("Yes");
+  expect(member.folder).toBe("projects");
+  expect(member.isOwn).toBe(false);
+  expect(member.actions.map((a) => a.kind)).toEqual(["end"]);
+  expect(member.actions[0].label).toBe("End");
+  expect(member.actions[0].confirmText).toBe(
+    "End this session of Member One? Their program stops; they can resume an agent conversation later.",
+  );
+
+  const own = rows.find((r) => r.id === "term_own");
+  expect(own.person).toBe("Owner Person");
+  expect(own.isOwn).toBe(true);
+  expect(own.since).toBe("less than a minute ago");
+  expect(own.agent).toBe("None");
+  expect(own.status).toBe("");
+  expect(own.attached).toBe("No");
+  expect(own.folder).toBe("");
+  expect(own.actions.map((a) => a.kind)).toEqual(["end"]);
+  // Ending your own session clears its agent Resume data, so the
+  // confirmation does not promise a resume.
+  expect(own.actions[0].confirmText).toBe("End your own session? Its program stops.");
+
+  // No row offers a way into the terminal.
+  for (const row of rows) {
+    const text = JSON.stringify(row).toLowerCase();
+    expect(text).not.toContain("open");
+    expect(text).not.toContain("attach\"");
+    for (const action of row.actions) {
+      expect(["open", "attach", "write", "resize"]).not.toContain(action.kind);
+    }
+  }
+});
+
+test("buildSessionRows: a session of nobody in the users table falls back to the user id, and unknown fields never show", () => {
+  const rows = buildSessionRows(
+    [
+      {
+        id: "term_legacy",
+        userId: "legacy-actor",
+        displayName: null,
+        email: null,
+        startedAt: NOW - 3 * 24 * 60 * MIN - 4 * 60 * MIN,
+        lastActivityAt: 0,
+        agentName: "codex",
+        status: "SECRET-not-an-enum",
+        folder: "home",
+        attached: false,
+        attention: "SECRET-attention",
+      },
+    ],
+    { currentUserId: "owner-1", now: NOW },
+  );
+  expect(rows[0].person).toBe("legacy-actor");
+  expect(rows[0].since).toBe("3 d 4 h ago");
+  expect(rows[0].status).toBe("");
+  expect(JSON.stringify(rows)).not.toContain("SECRET");
+  expect(buildSessionRows(null)).toEqual([]);
+});
+
+// A minimal DOM: enough for renderSessionsSection, and innerHTML throws so
+// the test proves values only ever reach the page as text.
+function fakeDocument() {
+  class El {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.children = [];
+      this.attributes = {};
+      this.dataset = {};
+      this.className = "";
+      this._text = "";
+    }
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    }
+    append(...nodes) {
+      for (const node of nodes) {
+        this.appendChild(typeof node === "string" ? doc.createTextNode(node) : node);
+      }
+    }
+    setAttribute(name, value) {
+      this.attributes[name] = String(value);
+    }
+    getAttribute(name) {
+      return this.attributes[name] ?? null;
+    }
+    set textContent(value) {
+      this.children = [];
+      this._text = String(value);
+    }
+    get textContent() {
+      return this._text + this.children.map((c) => c.textContent).join("");
+    }
+    set innerHTML(_value) {
+      throw new Error("innerHTML must not be used for the sessions list");
+    }
+    all() {
+      return [this, ...this.children.flatMap((c) => (c.all ? c.all() : []))];
+    }
+  }
+  const doc = {
+    createElement: (tag) => new El(tag),
+    createTextNode: (text) => ({ textContent: String(text) }),
+  };
+  return doc;
+}
+
+test("renderSessionsSection builds the list as text nodes, with End, Refresh and the confirmation, never Open", () => {
+  const doc = fakeDocument();
+  const hostile = {
+    ...memberSession,
+    displayName: '<img src=x onerror="alert(1)">',
+  };
+  const rows = buildSessionRows([hostile, ownSession], {
+    currentUserId: "owner-1",
+    now: NOW,
+  });
+  const section = renderSessionsSection(doc, rows, {
+    confirmingId: "term_member",
+  });
+  const nodes = section.all();
+  const text = section.textContent;
+
+  expect(text).toContain("Sessions");
+  expect(text).toContain('<img src=x onerror="alert(1)">');
+  expect(text).toContain("2 h 5 min ago");
+  expect(text).toContain("Needs you");
+  expect(text).toContain(
+    'End this session of <img src=x onerror="alert(1)">? Their program stops; they can resume an agent conversation later.',
+  );
+
+  const buttons = nodes.filter((n) => n.tagName === "BUTTON");
+  const actions = buttons.map((b) => b.dataset.sessionAction).sort();
+  expect(actions).toEqual(["cancel", "confirm-end", "end", "end", "refresh"]);
+  for (const b of buttons) {
+    expect(b.type).toBe("button");
+    expect(/open|attach/i.test(b.textContent)).toBe(false);
+  }
+  const confirm = buttons.find((b) => b.dataset.sessionAction === "confirm-end");
+  expect(confirm.dataset.sessionId).toBe("term_member");
+  expect(nodes.some((n) => n.getAttribute?.("role") === "alertdialog")).toBe(true);
+
+  // Empty list and an error, both as text.
+  const empty = renderSessionsSection(doc, [], { error: "load_failed" });
+  expect(empty.textContent).toContain("No sessions are running.");
+  expect(empty.all().some((n) => n.getAttribute?.("role") === "alert")).toBe(true);
 });

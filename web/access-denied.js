@@ -72,6 +72,16 @@ function describeAccessDenied(payload, context = {}) {
         code: "missing_capability",
       };
     }
+    // An administrator's call on another person's terminal (admin
+    // see-and-end, docs/plans/2026-12-12-admin-see-and-end-design.md
+    // section 7). No grant in Setup can lift it, so there is no Setup action.
+    case "foreign_person_terminal":
+      return {
+        text: "This session belongs to another person. Administrators can see it in the session list and end it, but cannot open it or type into it.",
+        showSetupCta: false,
+        action: null,
+        code: "foreign_person_terminal",
+      };
     default:
       return null;
   }

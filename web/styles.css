@@ -11505,6 +11505,180 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   align-items: center;
 }
 
+/* ── Users admin: Sessions list (admin see-and-end, slice 6). An administrator
+   sees everyone's sessions and can end one; there is no Open. Design tokens
+   only. Phones (the Settings sheet) show each session as a card. */
+
+.users-admin-sessions {
+  margin-top: var(--space-6);
+}
+
+.users-admin-sessions-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-2);
+}
+
+.users-admin-sessions-header .users-admin-section-title {
+  margin: 0;
+}
+
+.users-admin-sessions-intro {
+  margin: 0 0 var(--space-3);
+  font-size: 12px;
+  color: var(--secondary);
+}
+
+.users-admin-sessions-empty {
+  margin: 0;
+  padding: var(--space-3);
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.users-admin-session-row td {
+  color: var(--text);
+}
+
+.users-admin-session-status.working {
+  color: var(--working);
+  border: 1px solid var(--working);
+}
+
+.users-admin-session-status.needs-you {
+  color: var(--needs);
+  border: 1px solid var(--needs);
+}
+
+.users-admin-session-status.idle {
+  color: var(--secondary);
+  border: 1px solid var(--border);
+}
+
+.users-admin-session-actions {
+  text-align: right;
+}
+
+.users-admin-session-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.users-admin-session-btn:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.users-admin-session-confirm-row td {
+  padding: 0 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.users-admin-session-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  background: var(--surface-1);
+  border: 1px solid var(--error);
+  border-radius: 6px;
+}
+
+.users-admin-session-confirm-text {
+  flex: 1 1 260px;
+  margin: 0;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.users-admin-session-confirm-actions {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.users-admin-session-confirm .users-admin-btn.danger {
+  background: color-mix(in srgb, var(--error) 14%, transparent);
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .users-admin-session-btn {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 10px 14px;
+    font-size: 13px;
+  }
+}
+
+@media (max-width: 767px) {
+  .users-admin-sessions-table thead {
+    display: none;
+  }
+
+  .users-admin-sessions-table,
+  .users-admin-sessions-table tbody,
+  .users-admin-sessions-table tr,
+  .users-admin-sessions-table td {
+    display: block;
+    width: 100%;
+  }
+
+  .users-admin-session-row {
+    margin-bottom: var(--space-2);
+    padding: var(--space-2) var(--space-3);
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+
+  .users-admin-session-row td {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    padding: 6px 0;
+    border-bottom: none;
+    text-align: right;
+  }
+
+  .users-admin-session-row td::before {
+    content: attr(data-label);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    text-align: left;
+  }
+
+  .users-admin-session-row td.users-admin-session-actions {
+    justify-content: flex-end;
+    padding-top: var(--space-2);
+  }
+
+  .users-admin-session-row td.users-admin-session-actions::before {
+    content: none;
+  }
+
+  .users-admin-session-confirm-row td {
+    padding: 0 0 var(--space-3);
+    border-bottom: none;
+  }
+
+  .users-admin-session-confirm-actions {
+    width: 100%;
+  }
+
+  .users-admin-session-confirm-actions .users-admin-btn {
+    flex: 1 1 0;
+  }
+}
+
 /* =============================================================================
    SETTINGS MOBILE SHEET — full-screen host for Settings on mobile / narrow
    desktop, mirroring the .file-explorer fixed-overlay + backdrop pattern

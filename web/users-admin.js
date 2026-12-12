@@ -294,6 +294,278 @@ function usersAdminHtml(model, state = {}) {
     </table>`;
 }
 
+// ── Sessions list: an administrator sees and ends (pure parts) ─────────────
+//
+// docs/plans/2026-12-12-admin-see-and-end-design.md sections 4 and 7. One row
+// per live session from GET /api/admin/sessions (metadata only: person,
+// start, agent, status, someone attached, the allowed root's name). The only
+// action is End, behind a confirmation that names the person. There is no
+// Open and no Attach: the server refuses both on another person's terminal.
+// Unlike the users table, this list is built with DOM calls and textContent,
+// so no value from the server is ever parsed as HTML.
+
+const SESSION_STATUS_LABELS = {
+  working: "Working",
+  "needs-you": "Needs you",
+  idle: "Idle",
+};
+
+const SESSION_COLUMNS = [
+  "Person",
+  "Started",
+  "Agent",
+  "Status",
+  "Attached",
+  "Folder",
+  "Actions",
+];
+
+const MINUTE_MS = 60_000;
+
+// "2 h 5 min ago" from two epoch-millisecond times; whole units only.
+function formatSessionAge(startedAt, now) {
+  const start = Number(startedAt);
+  const at = Number(now);
+  if (!Number.isFinite(start) || start <= 0 || !Number.isFinite(at)) return "";
+  const minutes = Math.floor(Math.max(0, at - start) / MINUTE_MS);
+  if (minutes < 1) return "less than a minute ago";
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) {
+    const rest = minutes % 60;
+    return rest ? `${hours} h ${rest} min ago` : `${hours} h ago`;
+  }
+  const days = Math.floor(hours / 24);
+  const restHours = hours % 24;
+  return restHours ? `${days} d ${restHours} h ago` : `${days} d ago`;
+}
+
+function sessionPersonLabel(session) {
+  const pick = (value) =>
+    typeof value === "string" && value.trim() ? value.trim() : "";
+  return (
+    pick(session?.displayName) ||
+    pick(session?.email) ||
+    pick(session?.userId) ||
+    "Unknown person"
+  );
+}
+
+// The design's wording. Ending your own session also clears its agent
+// Resume data (only another person's end keeps it), so that confirmation
+// promises no resume.
+function sessionEndConfirmText(person, isOwn) {
+  if (isOwn) return "End your own session? Its program stops.";
+  return `End this session of ${person}? Their program stops; they can resume an agent conversation later.`;
+}
+
+// Sessions from the API -> render-ready rows. Pure: no DOM, no fetch. Reads
+// only the allow-listed fields; anything else on a session is ignored.
+// Sorted by person, then oldest first.
+function buildSessionRows(sessions, { currentUserId = null, now = Date.now() } = {}) {
+  const list = Array.isArray(sessions) ? sessions : [];
+  const rows = list
+    .filter((s) => s && typeof s === "object" && s.id)
+    .map((s) => {
+      const person = sessionPersonLabel(s);
+      const isOwn = Boolean(currentUserId) && s.userId === currentUserId;
+      const statusKind = Object.hasOwn(SESSION_STATUS_LABELS, s.status)
+        ? s.status
+        : null;
+      const startedAt = Number(s.startedAt) || 0;
+      return {
+        id: String(s.id),
+        person,
+        isOwn,
+        startedAt,
+        since: formatSessionAge(startedAt, now),
+        agent:
+          typeof s.agentName === "string" && s.agentName ? s.agentName : "None",
+        status: statusKind ? SESSION_STATUS_LABELS[statusKind] : "",
+        statusKind,
+        attached: s.attached === true ? "Yes" : "No",
+        folder: typeof s.folder === "string" ? s.folder : "",
+        actions: [
+          {
+            kind: "end",
+            label: "End",
+            confirmText: sessionEndConfirmText(person, isOwn),
+          },
+        ],
+      };
+    });
+  rows.sort(
+    (a, b) =>
+      a.person.localeCompare(b.person) || a.startedAt - b.startedAt,
+  );
+  return rows;
+}
+
+// What the sessions section says when loading or ending fails.
+function sessionErrorText(error) {
+  if (!error) return "";
+  if (error === "session_gone") return "This session has already ended.";
+  const accessDenied =
+    typeof window !== "undefined" ? window.AccessDenied : null;
+  const denial = accessDenied?.describeAccessDenied?.({ reason: error });
+  if (denial?.text) return denial.text;
+  if (Object.hasOwn(ERROR_SENTENCES, error)) return ERROR_SENTENCES[error];
+  return `Could not load or end the session (${error}).`;
+}
+
+// ── Sessions list: DOM renderer (text nodes only) ──────────────────────────
+//
+// rows from buildSessionRows; state: { loading, error, confirmingId,
+// endingId }. Returns one <section> element. Every value goes in through
+// textContent or a data attribute, never through innerHTML.
+function renderSessionsSection(doc, rows, state = {}) {
+  const el = (tag, className, text) => {
+    const node = doc.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
+  const button = (label, action, sessionId, extraClass = "") => {
+    const node = el(
+      "button",
+      `users-admin-btn users-admin-session-btn${extraClass ? ` ${extraClass}` : ""}`,
+      label,
+    );
+    node.type = "button";
+    node.dataset.sessionAction = action;
+    if (sessionId) node.dataset.sessionId = sessionId;
+    return node;
+  };
+
+  const section = el("section", "users-admin-sessions");
+  section.setAttribute("aria-labelledby", "users-admin-sessions-title");
+
+  const header = el("div", "users-admin-sessions-header");
+  const title = el("h3", "users-admin-section-title", "Sessions");
+  title.id = "users-admin-sessions-title";
+  header.appendChild(title);
+  const refreshBtn = button(
+    state.loading ? "Refreshing…" : "Refresh",
+    "refresh",
+    null,
+    "small",
+  );
+  if (state.loading) refreshBtn.disabled = true;
+  header.appendChild(refreshBtn);
+  section.appendChild(header);
+
+  section.appendChild(
+    el(
+      "p",
+      "users-admin-sessions-intro",
+      "Everyone's live sessions. You can end a session; you cannot open another person's session or type into it.",
+    ),
+  );
+
+  if (state.error) {
+    const alert = el("p", "users-admin-error", sessionErrorText(state.error));
+    alert.setAttribute("role", "alert");
+    section.appendChild(alert);
+  }
+
+  const list = Array.isArray(rows) ? rows : [];
+  if (!list.length) {
+    section.appendChild(
+      el(
+        "p",
+        "users-admin-empty users-admin-sessions-empty",
+        state.loading ? "Loading…" : "No sessions are running.",
+      ),
+    );
+    return section;
+  }
+
+  const table = el("table", "users-admin-table users-admin-sessions-table");
+  const thead = el("thead");
+  const headRow = el("tr");
+  for (const column of SESSION_COLUMNS) headRow.appendChild(el("th", "", column));
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+
+  const tbody = el("tbody");
+  for (const row of list) {
+    const tr = el("tr", "users-admin-row users-admin-session-row");
+    tr.dataset.sessionRow = row.id;
+    const cell = (label, className = "") => {
+      const td = el("td", className);
+      td.dataset.label = label;
+      tr.appendChild(td);
+      return td;
+    };
+
+    const personCell = cell("Person", "users-admin-session-person");
+    const personBox = el("div", "users-admin-user-cell");
+    personBox.appendChild(el("span", "users-admin-user-email", row.person));
+    if (row.isOwn) {
+      personBox.appendChild(el("span", "users-admin-user-name", "You"));
+    }
+    personCell.appendChild(personBox);
+    cell("Started").textContent = row.since;
+    cell("Agent").textContent = row.agent;
+    const statusCell = cell("Status");
+    if (row.status) {
+      statusCell.appendChild(
+        el(
+          "span",
+          `users-admin-badge users-admin-session-status ${row.statusKind}`,
+          row.status,
+        ),
+      );
+    } else {
+      statusCell.textContent = "—";
+    }
+    cell("Attached").textContent = row.attached;
+    cell("Folder").textContent = row.folder || "—";
+
+    const actionsCell = cell("Actions", "users-admin-session-actions");
+    for (const action of row.actions) {
+      if (action.kind !== "end") continue;
+      const end = button(action.label, "end", row.id, "danger");
+      end.setAttribute("aria-label", `${action.label}: session of ${row.person}`);
+      if (state.endingId === row.id || state.confirmingId === row.id) {
+        end.disabled = true;
+      }
+      actionsCell.appendChild(end);
+    }
+    tbody.appendChild(tr);
+
+    if (state.confirmingId === row.id) {
+      const confirmRow = el("tr", "users-admin-session-confirm-row");
+      const td = el("td");
+      td.colSpan = SESSION_COLUMNS.length;
+      const box = el("div", "users-admin-session-confirm");
+      box.setAttribute("role", "alertdialog");
+      box.setAttribute("aria-label", "Confirm ending the session");
+      const endAction = row.actions.find((a) => a.kind === "end");
+      box.appendChild(
+        el("p", "users-admin-session-confirm-text", endAction?.confirmText || ""),
+      );
+      const buttons = el("div", "users-admin-session-confirm-actions");
+      const confirm = button(
+        state.endingId === row.id ? "Ending…" : "End session",
+        "confirm-end",
+        row.id,
+        "danger",
+      );
+      if (state.endingId === row.id) confirm.disabled = true;
+      buttons.appendChild(confirm);
+      buttons.appendChild(button("Cancel", "cancel", row.id));
+      box.appendChild(buttons);
+      td.appendChild(box);
+      confirmRow.appendChild(td);
+      tbody.appendChild(confirmRow);
+    }
+  }
+  table.appendChild(tbody);
+  section.appendChild(table);
+  return section;
+}
+
 // ── Thin API client (fetch wrappers over the seven S3 endpoints) ────────────
 //
 // Every wrapper surfaces the server's `reason` field on failure (thrown as
@@ -370,6 +642,19 @@ function revokeGrant(fetchImpl, grantId) {
   });
 }
 
+// Admin see-and-end: the session list (metadata only) and End.
+function listAdminSessions(fetchImpl) {
+  return apiRequest(fetchImpl, "/api/admin/sessions");
+}
+
+function endSession(fetchImpl, sessionId) {
+  return apiRequest(
+    fetchImpl,
+    `/api/terminals/${encodeURIComponent(sessionId)}`,
+    { method: "DELETE" },
+  );
+}
+
 // ── DOM controller (browser-only) ────────────────────────────────────────────
 //
 // Options:
@@ -395,6 +680,17 @@ class UsersAdminController {
     this.loading = false;
     this.error = null;
     this._bound = false;
+
+    // Sessions list (admin see-and-end): its own host inside the panel, so
+    // the users table's innerHTML render never touches it.
+    this.usersEl = null;
+    this.sessionsEl = null;
+    this.sessions = [];
+    this.sessionsLoading = false;
+    this.sessionsError = null;
+    this.confirmingSessionId = null;
+    this.endingSessionId = null;
+    this._focusSessionControl = null;
   }
 
   get currentUser() {
@@ -409,6 +705,12 @@ class UsersAdminController {
     if (!this.root) {
       this.root = this.doc.createElement("div");
       this.root.className = "users-admin-panel";
+      this.usersEl = this.doc.createElement("div");
+      this.usersEl.className = "users-admin-users";
+      this.sessionsEl = this.doc.createElement("div");
+      this.sessionsEl.className = "users-admin-sessions-host";
+      this.root.appendChild(this.usersEl);
+      this.root.appendChild(this.sessionsEl);
     }
     if (this.root.parentElement !== container) {
       container.appendChild(this.root);
@@ -419,6 +721,7 @@ class UsersAdminController {
     }
     this.render();
     void this.refresh();
+    void this.refreshSessions();
   }
 
   unmount() {
@@ -426,6 +729,8 @@ class UsersAdminController {
       this.root.parentElement.removeChild(this.root);
     }
     this.root = null;
+    this.usersEl = null;
+    this.sessionsEl = null;
     this.container = null;
     this._bound = false;
   }
@@ -460,6 +765,68 @@ class UsersAdminController {
     }
   }
 
+  async refreshSessions() {
+    this.sessionsLoading = true;
+    this.sessionsError = null;
+    this.renderSessions();
+    try {
+      const res = await listAdminSessions(this.fetchImpl);
+      this.sessions = Array.isArray(res?.sessions) ? res.sessions : [];
+      if (
+        this.confirmingSessionId &&
+        !this.sessions.some((s) => s?.id === this.confirmingSessionId)
+      ) {
+        this.confirmingSessionId = null;
+      }
+    } catch (err) {
+      this.sessionsError = err?.reason || err?.message || "load_failed";
+    } finally {
+      this.sessionsLoading = false;
+      this.renderSessions();
+    }
+  }
+
+  // End after the confirmation: DELETE /api/terminals/:id, one toast, then
+  // the list (and the users table's live counts) are fetched again.
+  async endSessionConfirmed(sessionId) {
+    if (!sessionId || this.endingSessionId) return;
+    const row = buildSessionRows(this.sessions, {
+      currentUserId: this.currentUser?.id || null,
+    }).find((r) => r.id === sessionId);
+    this.endingSessionId = sessionId;
+    this.sessionsError = null;
+    this.renderSessions();
+    try {
+      await endSession(this.fetchImpl, sessionId);
+      this.confirmingSessionId = null;
+      if (typeof window !== "undefined") {
+        window.ToastService?.show?.({
+          key: "admin-session-ended",
+          kind: "success",
+          title: "Session ended",
+          body: row?.isOwn
+            ? "Your session has ended."
+            : `The session of ${row?.person || "this person"} has ended.`,
+        });
+      }
+    } catch (err) {
+      this.confirmingSessionId = null;
+      this.sessionsError =
+        err?.status === 404
+          ? "session_gone"
+          : err?.reason || err?.message || "end_failed";
+    } finally {
+      this.endingSessionId = null;
+    }
+    const failure = this.sessionsError;
+    await Promise.all([this.refreshSessions(), this.refresh()]);
+    // refreshSessions clears the error it did not cause; keep the End one.
+    if (failure && !this.sessionsError) {
+      this.sessionsError = failure;
+      this.renderSessions();
+    }
+  }
+
   // Runs a mutation, re-fetches on success, and surfaces `.reason` on failure
   // without throwing into the caller (event handlers never throw).
   async runAction(fn) {
@@ -482,10 +849,34 @@ class UsersAdminController {
       users: this.users,
       grantsByUser: this.grantsByUser,
     });
-    this.root.innerHTML = usersAdminHtml(model, {
+    (this.usersEl || this.root).innerHTML = usersAdminHtml(model, {
       loading: this.loading,
       error: this.error,
     });
+  }
+
+  renderSessions() {
+    if (!this.sessionsEl || !this.doc) return;
+    const rows = buildSessionRows(this.sessions, {
+      currentUserId: this.currentUser?.id || null,
+    });
+    const section = renderSessionsSection(this.doc, rows, {
+      loading: this.sessionsLoading,
+      error: this.sessionsError,
+      confirmingId: this.confirmingSessionId,
+      endingId: this.endingSessionId,
+    });
+    this.sessionsEl.replaceChildren(section);
+    const focus = this._focusSessionControl;
+    this._focusSessionControl = null;
+    if (focus) {
+      const target = this.sessionsEl.querySelector(
+        `[data-session-action="${focus.action}"][data-session-id="${
+          typeof CSS !== "undefined" && CSS.escape ? CSS.escape(focus.id) : focus.id
+        }"]`,
+      );
+      target?.focus?.();
+    }
   }
 
   // ── Events ───────────────────────────────────────────────────────────────────
@@ -494,6 +885,41 @@ class UsersAdminController {
     this.root.addEventListener("submit", (e) => void this.onSubmit(e));
     this.root.addEventListener("click", (e) => void this.onClick(e));
     this.root.addEventListener("change", (e) => void this.onChange(e));
+    this.root.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape" || !this.confirmingSessionId) return;
+      if (!e.target.closest?.(".users-admin-session-confirm")) return;
+      e.stopPropagation();
+      this.cancelSessionConfirm();
+    });
+  }
+
+  cancelSessionConfirm() {
+    const id = this.confirmingSessionId;
+    this.confirmingSessionId = null;
+    if (id) this._focusSessionControl = { action: "end", id };
+    this.renderSessions();
+  }
+
+  // Sessions list buttons. Returns true when the click was one of them.
+  async onSessionClick(e) {
+    const btn = e.target.closest?.("[data-session-action]");
+    if (!btn) return false;
+    const action = btn.dataset.sessionAction;
+    const id = btn.dataset.sessionId || null;
+    if (action === "refresh") {
+      await this.refreshSessions();
+    } else if (action === "end" && id) {
+      this.confirmingSessionId = id;
+      this.sessionsError = null;
+      // The safe choice gets the focus: Enter right after End cancels.
+      this._focusSessionControl = { action: "cancel", id };
+      this.renderSessions();
+    } else if (action === "cancel") {
+      this.cancelSessionConfirm();
+    } else if (action === "confirm-end" && id) {
+      await this.endSessionConfirmed(id);
+    }
+    return true;
   }
 
   confirmAction(message) {
@@ -526,6 +952,7 @@ class UsersAdminController {
   }
 
   async onClick(e) {
+    if (await this.onSessionClick(e)) return;
     const disableBtn = e.target.closest?.(
       '[data-user-action="toggle-disabled"]',
     );
@@ -609,6 +1036,12 @@ const UsersAdminModule = {
   listGrants,
   createGrant,
   revokeGrant,
+  buildSessionRows,
+  formatSessionAge,
+  sessionEndConfirmText,
+  renderSessionsSection,
+  listAdminSessions,
+  endSession,
   UsersAdminController,
 };
 
@@ -636,5 +1069,11 @@ if (typeof exports !== "undefined") {
   exports.listGrants = listGrants;
   exports.createGrant = createGrant;
   exports.revokeGrant = revokeGrant;
+  exports.buildSessionRows = buildSessionRows;
+  exports.formatSessionAge = formatSessionAge;
+  exports.sessionEndConfirmText = sessionEndConfirmText;
+  exports.renderSessionsSection = renderSessionsSection;
+  exports.listAdminSessions = listAdminSessions;
+  exports.endSession = endSession;
   exports.UsersAdminController = UsersAdminController;
 }

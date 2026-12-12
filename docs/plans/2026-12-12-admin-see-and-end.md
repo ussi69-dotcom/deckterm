@@ -46,8 +46,8 @@ Tests first:
 | D1 `evaluateAdminPolicyCheck: ok at zero, warning naming both counts otherwise` | same | the doctor wording | fails: module missing |
 | A12 `start-up: announceAdminPolicyAtBoot writes one policy.admin_see_and_end row with the counts` | `backend/foundation-admin-see-and-end.test.ts` (new, foundation-bearing, own chained run) | the boot record exists | fails: export missing |
 
-Done when: on `dev` the journal shows `[admin-policy] sessions of other people: 0; terminal grants on other people's
-terminals: 0` (read it with `journalctl --user -u deckterm-dev.service`). The same line on production after any
+Done when: on `dev` the journal shows `[admin-policy] sessions of other people, per administrator: <user id>=0;
+terminal grants on other people's terminals: 0` (one pair per enabled owner or admin, user ids only; read it with `journalctl --user -u deckterm-dev.service`). The same line on production after any
 later promotion is the check named in the promotion checklist.
 
 ## Slice 2: the rule at the chokepoint, and end separated from manage

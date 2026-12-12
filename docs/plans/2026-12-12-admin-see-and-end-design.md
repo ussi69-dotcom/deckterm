@@ -243,9 +243,13 @@ The last row is the only real risk, and it can only arise once identities are li
 - **Start-up log line** (and one audit row `policy.admin_see_and_end`): for each enabled owner or admin, how many
   live or recorded-active sessions belong to another existing person, and how many terminal grants would stop
   counting. Pattern: `announceTrustedTeamAtBoot` (`server.ts:1885-1903`).
-  Example: `[admin-policy] sessions of other people: 0; terminal grants on other people's terminals: 0`.
+  Example: `[admin-policy] sessions of other people, per administrator: <user id>=0, <user id>=5; terminal grants on
+  other people's terminals: 0` (user ids, never e-mail addresses; the audit row keeps the totals and the same
+  per-administrator map, and the doctor check lists the pairs with display names). A total alone misleads when a
+  leftover admin row sits beside the owner.
 - **Doctor check** `admin-see-and-end` in `backend/onboarding-doctor.ts`: "ok" when both counts are 0 or isolation
-  is on with more than one person; a warning naming the counts otherwise.
+  is on with more than one person; a warning naming the counts otherwise. Only an actor that may see everything in
+  Setup (owner, admin, or anyone before bootstrap) gets this check: it names the administrators.
 - **Promotion checklist line** for the operator's handoff "Before a promotion to main": "Before the admin rule
   reaches production: the start-up line `[admin-policy]` on dev and production shows 0 sessions of other people.
   If not, find out whose they are before promoting."
