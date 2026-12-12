@@ -4551,7 +4551,11 @@ class GitManager {
     // Pull only makes sense with an upstream; Push without one publishes the
     // branch (-u origin <branch>), VS Code-style. The inline buttons and the
     // overflow menu items carry the same data-git-op.
-    for (const action of gitSyncActions(sync)) {
+    // Per-user isolation (slice I12): Pull, Push and Fetch disabled with the
+    // plain sentence as their hint when the status lists network git.
+    const networkUnavailable =
+      window.AccessDenied?.describeUnavailableSurface?.("git")?.text || "";
+    for (const action of gitSyncActions(sync, { networkUnavailable })) {
       this.panel
         .querySelectorAll(`[data-git-op="${action.op}"]`)
         .forEach((btn) => {
@@ -4570,6 +4574,14 @@ class GitManager {
   async syncAction(op) {
     const btn = this.panel.querySelector(`#git-${op}-btn`);
     if (btn?.disabled) return;
+    if (op !== "stash") {
+      const unavailable =
+        window.AccessDenied?.describeUnavailableSurface?.("git")?.text;
+      if (unavailable) {
+        this.showCommitStatus(unavailable, "error");
+        return;
+      }
+    }
     const menuItem = this.panel.querySelector(
       `.git-overflow-item[data-git-op="${op}"]`,
     );
@@ -6687,6 +6699,7 @@ class TerminalManager {
           this.setupStatus = await res.json();
           this.setupStatusStale = false;
           this.noteCompanySignIn(this.setupStatus);
+          this.noteUnavailableSurfaces(this.setupStatus);
         }
       } catch {
         // Unknown status: New terminal and its refusal toast still work.
@@ -9201,6 +9214,9 @@ class TerminalManager {
     return Boolean(
       cwd &&
       !this.autoFetchBlockedCwds.has(cwd) &&
+      // Per-user isolation (slice I12): never fetch when the status lists
+      // network git as unavailable.
+      !window.AccessDenied?.unavailableSurface?.("git") &&
       document.visibilityState === "visible" &&
       navigator.onLine !== false,
     );
@@ -10014,6 +10030,16 @@ class TerminalManager {
     const ideTasksMounted = Boolean(document.querySelector(".ide-tasks-view"));
     const panelVisible = Boolean(panel && !panel.classList.contains("hidden"));
     if (!panelVisible && !ideTasksMounted) return;
+    // Per-user isolation (slice I12): the panel says Tasks do not work in
+    // this mode, in its own status line, and asks the server nothing.
+    const tasksUnavailable = this.unavailableSentence("tasks");
+    if (tasksUnavailable) {
+      this.taskState.items = [];
+      this.taskState.selectedId = null;
+      this.renderTasks();
+      this.setTaskStatus(tasksUnavailable);
+      return;
+    }
     this.taskState.loading = true;
     this.setTaskStatus("Loading tasks...");
     try {
@@ -10082,6 +10108,8 @@ class TerminalManager {
 
     const poll = async () => {
       if (document.visibilityState !== "visible") return;
+      // Per-user isolation (slice I12): no Tasks, so nothing to poll.
+      if (window.AccessDenied?.unavailableSurface?.("tasks")) return;
       try {
         const res = await fetch("/api/tasks");
         if (!res.ok) return;
@@ -10594,6 +10622,11 @@ class TerminalManager {
   async createTaskFromForm() {
     const panel = this.getTaskPanel();
     if (!panel) return;
+    const tasksUnavailable = this.unavailableSentence("tasks");
+    if (tasksUnavailable) {
+      this.setTaskStatus(tasksUnavailable);
+      return;
+    }
     const body = {
       projectRoot: panel.querySelector("#task-project-root")?.value || "",
       title: panel.querySelector("#task-title")?.value || "",
@@ -10625,6 +10658,11 @@ class TerminalManager {
   }
 
   async handleTaskAction(action) {
+    const tasksUnavailable = this.unavailableSentence("tasks");
+    if (tasksUnavailable) {
+      this.setTaskStatus(tasksUnavailable);
+      return;
+    }
     const task = this.getSelectedTask();
     if (!task) return;
     const endpoint =
@@ -11781,6 +11819,33 @@ class TerminalManager {
       }
       if (!this.isPaletteBareQuery(query)) return [];
 
+      // Per-user isolation (slice I12): no file list in this mode. One row
+      // says so; choosing it shows the reason and what to use instead.
+      if (context.quickOpenUnavailable) {
+        const sentence = context.quickOpenUnavailable;
+        return [
+          {
+            id: "quick-open-unavailable",
+            title: "Quick open is not available here",
+            group: "Files",
+            icon: "info",
+            keywords: [query],
+            description:
+              window.FeatureGuide?.describePaletteAction?.(
+                "quick-open-unavailable",
+              ) || "",
+            priority: 50,
+            run: () =>
+              this.notify({
+                key: "quick-open-unavailable",
+                kind: "info",
+                title: "Quick open is not available here",
+                body: sentence,
+              }),
+          },
+        ];
+      }
+
       // One MRU snapshot per query: rankOf per candidate re-read and
       // re-parsed localStorage for every one of up to 5000 files.
       const fileRank = this.paletteMru?.rankLookup?.("files");
@@ -12169,6 +12234,7 @@ class TerminalManager {
       wrapLines: this.wrapLines,
       quickOpenFiles: treeContext.files || [],
       quickOpenTruncated: Boolean(treeContext.truncated),
+      quickOpenUnavailable: this.unavailableSentence("files_tree"),
       isIdeMode,
       hasEditorTabs: Boolean(isIdeMode && this.editorTabs?.model?.hasTabs()),
       paneCount: this.getActiveWorkspacePaneIds().length,
@@ -12254,6 +12320,13 @@ class TerminalManager {
     const cached = this.commandPaletteTreeCache.get(nextCwd);
     if (cached && Date.now() - cached.fetchedAt < COMMAND_PALETTE_TREE_TTL_MS) {
       return cached;
+    }
+    // Per-user isolation (slice I12): the file list is not available in
+    // this mode; the palette shows one row that explains, and nothing is
+    // asked of the server.
+    const treeUnavailable = this.unavailableSentence("files_tree");
+    if (treeUnavailable) {
+      return { ...empty, unavailable: treeUnavailable };
     }
 
     try {
@@ -13502,6 +13575,21 @@ class TerminalManager {
     return true;
   }
 
+  // Per-user isolation (plan slice I12): the features the server lists as
+  // unavailable in this mode (runtime.unavailableSurfaces, empty with
+  // isolation off), read from status answers this page already fetches, so
+  // the buttons explain instead of sending a request that is refused.
+  noteUnavailableSurfaces(status) {
+    const list = status?.runtime?.unavailableSurfaces;
+    window.AccessDenied?.setUnavailableSurfaces?.(list);
+    if (Array.isArray(list) && list.length) window.gitManager?.renderSyncState?.();
+  }
+
+  // The plain sentence for a listed surface, or "" when it is not listed.
+  unavailableSentence(surface) {
+    return window.AccessDenied?.describeUnavailableSurface?.(surface)?.text || "";
+  }
+
   // Allowed roots (realpaths) from /api/foundation/status, cached so a live
   // cwd outside them never lands in the working-directory field. null until
   // known; a failed fetch is retried after a minute, a good list is
@@ -13519,6 +13607,7 @@ class TerminalManager {
         const res = await fetch("/api/foundation/status");
         if (!res.ok) return this.allowedRoots;
         const status = await res.json();
+        this.noteUnavailableSurfaces(status);
         const roots = (Array.isArray(status?.roots) ? status.roots : [])
           .filter((root) => root && root.status !== "missing")
           .map((root) => root.path)
@@ -14370,7 +14459,10 @@ class TerminalManager {
           body:
             res?.status === 404
               ? "The operator ended or is not available to you."
-              : body?.error || "Try again in a moment.",
+              : (/^os_isolation_/.test(String(body?.reason || "")) &&
+                  window.AccessDenied?.describeAccessDenied?.(body)?.text) ||
+                body?.error ||
+                "Try again in a moment.",
         });
       }
     } finally {

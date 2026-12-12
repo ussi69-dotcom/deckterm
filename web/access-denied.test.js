@@ -1,5 +1,11 @@
 import { test, expect } from "bun:test";
-import { describeAccessDenied, planRefusalNotice } from "./access-denied";
+import {
+  describeAccessDenied,
+  describeUnavailableSurface,
+  planRefusalNotice,
+  setUnavailableSurfaces,
+  unavailableSurface,
+} from "./access-denied";
 
 test("no_matching_root explains the path and offers Setup", () => {
   const out = describeAccessDenied({
@@ -502,4 +508,82 @@ test("Files, Git and Search: a folder the person was not given is one plain sent
       message: '"/opt/x" is outside the allowed roots (ALLOWED_FILE_ROOTS).',
     }).text,
   ).toContain("ALLOWED_FILE_ROOTS");
+});
+
+// Per-user isolation (plan slice I12): one plain sentence for every surface
+// GET /api/foundation/status lists as unavailable, keyed by the deny body's
+// reason and surface.
+const ISOLATION_CASES = [
+  ["os_isolation_unsupported", "tasks", /tasks are not available/i],
+  ["os_isolation_unsupported", "git", /push, pull and fetch/i],
+  ["os_isolation_unsupported", "operators", /operator sessions/i],
+  ["os_isolation_pending", "files_tree", /quick open/i],
+  ["os_isolation_pending", "upload", /2 MB/],
+  ["os_isolation_pending", "files", /not available/i],
+];
+
+for (const [reason, surface, words] of ISOLATION_CASES) {
+  test(`${reason} on ${surface} is one plain sentence with no action`, () => {
+    const out = describeAccessDenied({
+      error: "Surface unavailable under OS isolation",
+      reason,
+      surface,
+      ...(surface === "upload" ? { limitBytes: 2 * 1024 * 1024 } : {}),
+    });
+    expect(out).not.toBeNull();
+    expect(out.text).toMatch(words);
+    expect(out.text).not.toMatch(/\bOS isolation\b|os_isolation/);
+    expect(out.showSetupCta).toBe(false);
+    expect(out.action).toBeNull();
+    expect(out.code).toBe(`${reason}:${surface}`);
+  });
+}
+
+test("an isolation refusal of a surface with no sentence of its own still explains", () => {
+  for (const reason of ["os_isolation_unsupported", "os_isolation_pending"]) {
+    const out = describeAccessDenied({ reason, surface: "something_new" });
+    expect(out.text).toMatch(/not available/i);
+    expect(out.code).toBe(`${reason}:something_new`);
+  }
+});
+
+test("the upload sentence names the limit the server sent", () => {
+  const out = describeAccessDenied({
+    reason: "os_isolation_pending",
+    surface: "upload",
+    limitBytes: 5 * 1024 * 1024,
+  });
+  expect(out.text).toContain("5 MB");
+});
+
+test("planRefusalNotice keys an isolation refusal by its surface", () => {
+  const notice = planRefusalNotice({
+    title: "Could not create the task",
+    status: 403,
+    payload: { reason: "os_isolation_unsupported", surface: "tasks" },
+  });
+  expect(notice.key).toBe("refusal:os_isolation_unsupported:tasks");
+  expect(notice.body).toMatch(/tasks are not available/i);
+});
+
+test("the unavailable list from the status explains a surface before any request", () => {
+  setUnavailableSurfaces([]);
+  expect(unavailableSurface("tasks")).toBeNull();
+  expect(describeUnavailableSurface("tasks")).toBeNull();
+  setUnavailableSurfaces([
+    { surface: "tasks", reason: "os_isolation_unsupported" },
+    { surface: "upload", reason: "os_isolation_pending", limitBytes: 2097152 },
+    { surface: 7, reason: "os_isolation_pending" },
+    null,
+  ]);
+  expect(unavailableSurface("tasks")).toEqual({
+    surface: "tasks",
+    reason: "os_isolation_unsupported",
+  });
+  expect(unavailableSurface("upload").limitBytes).toBe(2097152);
+  expect(describeUnavailableSurface("tasks").text).toMatch(/tasks are not available/i);
+  expect(describeUnavailableSurface("git")).toBeNull();
+  // Anything that is not a list (an older server) clears it.
+  setUnavailableSurfaces(undefined);
+  expect(unavailableSurface("tasks")).toBeNull();
 });

@@ -116,6 +116,9 @@ function describeAccessDenied(payload, context = {}) {
         action: null,
         code: "foreign_person_terminal",
       };
+    case "os_isolation_unsupported":
+    case "os_isolation_pending":
+      return describeIsolationRefusal(payload);
     default:
       return null;
   }
@@ -240,6 +243,85 @@ function describeAccountRefusal(reason) {
   }
   if (!text) return null;
   return { text, showSetupCta: false, action: null, code: reason };
+}
+
+// Per-user isolation (plan slice I12): the features that do not work while
+// each person works under their own Unix account. One sentence per surface
+// the server refuses (backend/services/isolation-surfaces.ts), keyed by the
+// deny body's `surface`: what does not work, and what to do instead.
+// "unsupported" will not come; "pending" may come later (no date promised).
+const ISOLATION_SENTENCES = Object.freeze({
+  os_isolation_unsupported: Object.freeze({
+    tasks:
+      "Tasks are not available when each person works under their own Unix account. Start the agent in a terminal instead.",
+    git: "Push, pull and fetch are not available here, because they would need your own credentials. Run them in your terminal.",
+    operators:
+      "Operator sessions belong to the account DeckTerm itself runs as, so they are not shown when each person works under their own Unix account.",
+  }),
+  os_isolation_pending: Object.freeze({
+    files_tree:
+      "Quick open cannot list files when each person works under their own Unix account yet. Use the Files panel or Search to find a file.",
+    files:
+      "This file action is not available when each person works under their own Unix account yet. Use your terminal for it.",
+  }),
+});
+
+function formatMegabytes(bytes) {
+  const mb = Number(bytes) / (1024 * 1024);
+  if (!Number.isFinite(mb) || mb <= 0) return "";
+  return `${Number.isInteger(mb) ? mb : mb.toFixed(1)} MB`;
+}
+
+function describeIsolationRefusal(payload) {
+  const reason = payload.reason;
+  const surface = typeof payload.surface === "string" ? payload.surface : "";
+  let text = "";
+  if (reason === "os_isolation_pending" && surface === "upload") {
+    const limit = formatMegabytes(payload.limitBytes) || "2 MB";
+    text = `Files larger than ${limit} cannot be uploaded when each person works under their own Unix account yet. Copy a larger file from your terminal (for example with scp).`;
+  } else {
+    const table = ISOLATION_SENTENCES[reason] || {};
+    text = Object.hasOwn(table, surface) ? table[surface] : "";
+  }
+  if (!text) {
+    text = "This feature is not available when each person works under their own Unix account.";
+  }
+  return {
+    text,
+    showSetupCta: false,
+    action: null,
+    code: `${reason}:${surface || "unknown"}`,
+  };
+}
+
+// The list GET /api/foundation/status gives as runtime.unavailableSurfaces
+// (empty with isolation off), kept here so a button can explain before it
+// sends a request it knows will be refused. Anything that is not a list (an
+// older server, a failed read) leaves nothing listed.
+let unavailableSurfaces = new Map();
+
+function setUnavailableSurfaces(list) {
+  const next = new Map();
+  if (Array.isArray(list)) {
+    for (const entry of list) {
+      if (!entry || typeof entry !== "object") continue;
+      if (typeof entry.surface !== "string" || typeof entry.reason !== "string") {
+        continue;
+      }
+      next.set(entry.surface, { ...entry });
+    }
+  }
+  unavailableSurfaces = next;
+}
+
+function unavailableSurface(surface) {
+  return unavailableSurfaces.get(surface) || null;
+}
+
+// The sentence for a listed surface, or null when it is not listed.
+function describeUnavailableSurface(surface) {
+  const entry = unavailableSurface(surface);
+  return entry ? describeIsolationRefusal(entry) : null;
 }
 
 // Company sign-in: the sign-in session ended (signed out, idle, expired or
@@ -370,7 +452,13 @@ function planRefusalNotice({
   };
 }
 
-const AccessDenied = { describeAccessDenied, planRefusalNotice };
+const AccessDenied = {
+  describeAccessDenied,
+  planRefusalNotice,
+  setUnavailableSurfaces,
+  unavailableSurface,
+  describeUnavailableSurface,
+};
 
 if (typeof window !== "undefined") {
   window.AccessDenied = AccessDenied;
@@ -383,4 +471,7 @@ if (typeof module !== "undefined" && module.exports) {
 if (typeof exports !== "undefined") {
   exports.describeAccessDenied = describeAccessDenied;
   exports.planRefusalNotice = planRefusalNotice;
+  exports.setUnavailableSurfaces = setUnavailableSurfaces;
+  exports.unavailableSurface = unavailableSurface;
+  exports.describeUnavailableSurface = describeUnavailableSurface;
 }

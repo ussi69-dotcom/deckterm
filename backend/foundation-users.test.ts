@@ -923,6 +923,40 @@ test("GET /api/foundation/status tells only an enabled owner whether per-user is
   }
 });
 
+// Per-user isolation (plan slice I12): GET /api/foundation/status lists the
+// surfaces that are unavailable in this mode, for everyone (the buttons of
+// every person read it), under runtime: empty with isolation off, one entry
+// per refused surface with the surface name and reason the deny body uses.
+test("GET /api/foundation/status lists the surfaces unavailable under per-user isolation", async () => {
+  const read = async () =>
+    json(
+      await app.fetch(new Request("http://deckterm.test/api/foundation/status")),
+    );
+  const before = process.env.DECKTERM_OS_ISOLATION;
+  try {
+    delete process.env.DECKTERM_OS_ISOLATION;
+    expect((await read()).runtime.unavailableSurfaces).toEqual([]);
+    process.env.DECKTERM_OS_ISOLATION = "1";
+    const expected = [
+      { surface: "tasks", reason: "os_isolation_unsupported" },
+      { surface: "git", reason: "os_isolation_unsupported" },
+      { surface: "operators", reason: "os_isolation_unsupported" },
+      { surface: "files_tree", reason: "os_isolation_pending" },
+      { surface: "upload", reason: "os_isolation_pending", limitBytes: 2 * 1024 * 1024 },
+    ];
+    expect((await read()).runtime.unavailableSurfaces).toEqual(expected);
+    setUserRole(openDb(), { userId: "anonymous", role: "member" });
+    try {
+      expect((await read()).runtime.unavailableSurfaces).toEqual(expected);
+    } finally {
+      setUserRole(openDb(), { userId: "anonymous", role: "owner" });
+    }
+  } finally {
+    if (before === undefined) delete process.env.DECKTERM_OS_ISOLATION;
+    else process.env.DECKTERM_OS_ISOLATION = before;
+  }
+});
+
 // ---------------------------------------------------------------------
 // killUserSessions: with no live terminals it is a no-op beyond the
 // admin-API audit row; real live-terminal kill assertions belong to the

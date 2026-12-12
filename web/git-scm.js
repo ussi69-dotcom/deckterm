@@ -174,9 +174,12 @@ function isNotRepositoryStatus(data) {
 // The remote/stash actions shown in the Git panel header (inline when there
 // is room, otherwise in the overflow menu). `icon` is a lucide name; `glyph`
 // is the text fallback rendered inside the <i> until lucide replaces it.
-function gitSyncActions(sync) {
+// `networkUnavailable`: the plain sentence when network git (pull, push,
+// fetch) does not work in this mode (per-user isolation, plan slice I12);
+// those three are then disabled with the sentence as their hint.
+function gitSyncActions(sync, { networkUnavailable = "" } = {}) {
   const upstream = sync?.upstream || null;
-  return [
+  const actions = [
     {
       op: "pull",
       label: "Pull",
@@ -210,6 +213,12 @@ function gitSyncActions(sync) {
       disabled: false,
     },
   ];
+  if (!networkUnavailable) return actions;
+  return actions.map((action) =>
+    action.op === "stash"
+      ? action
+      : { ...action, disabled: true, title: networkUnavailable },
+  );
 }
 
 // Markup for the "current folder is not a git repository" state shared by the

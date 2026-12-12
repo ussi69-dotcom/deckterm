@@ -342,6 +342,14 @@ import {
   type ExecutionContext,
 } from "./services/foundation-authorization";
 import {
+  ISOLATION_BACKSTOP_SURFACE,
+  ISOLATION_PENDING,
+  ISOLATION_UNSUPPORTED,
+  isolationSurface,
+  listUnavailableSurfaces,
+  type IsolationSurfaceWith,
+} from "./services/isolation-surfaces";
+import {
   decideNewPersonAllowed,
   isTrustedTeamDeclared,
   type TeamGuardAction,
@@ -6559,6 +6567,12 @@ async function getFoundationStatus(
         const bound = getBoundRuntime();
         return bound ? String(bound.port) : process.env.PORT || "4174";
       })(),
+      // Slice I12: what does not work in this mode, for everyone (each
+      // person's buttons read it); empty with per-user isolation off. The
+      // deny functions read the same list (services/isolation-surfaces.ts).
+      unavailableSurfaces: listUnavailableSurfaces(
+        isOsIsolationEnabled(process.env),
+      ),
     },
     auth: {
       // Company sign-in (slice O5a): the session row id stays on the server.
@@ -8953,7 +8967,11 @@ async function createOwnedTerminal({
  */
 async function denyIfOsIsolationPending(
   c: Parameters<typeof getCurrentActor>[0],
-  surface: string,
+  // Slice I12: a surface of the one list (services/isolation-surfaces.ts)
+  // that is refused as pending, or the never-listed files backstop.
+  surface:
+    | IsolationSurfaceWith<typeof ISOLATION_PENDING>
+    | typeof ISOLATION_BACKSTOP_SURFACE,
   requestId?: string | null,
 ): Promise<{ ok: false; status: 403; body: Record<string, unknown> } | null> {
   // Flag check FIRST so legacy mode never even resolves the actor — keeps the
@@ -8965,7 +8983,7 @@ async function denyIfOsIsolationPending(
     actorUserId: actor.id,
     actorSource: actor.source,
     surface,
-    reason: "os_isolation_pending",
+    reason: ISOLATION_PENDING,
     requestId: requestId ?? null,
   });
   // First occurrence + every 100th thereafter get a full audit row.
@@ -8976,7 +8994,7 @@ async function denyIfOsIsolationPending(
       resourceType: "surface",
       resourceId: surface,
       decision: "deny",
-      reason: "os_isolation_pending",
+      reason: ISOLATION_PENDING,
       data: { surface, actorSource: actor.source, count },
     });
   }
@@ -8985,7 +9003,7 @@ async function denyIfOsIsolationPending(
     status: 403,
     body: {
       error: "OS isolation pending",
-      reason: "os_isolation_pending",
+      reason: ISOLATION_PENDING,
       surface,
     },
   };
@@ -9000,7 +9018,8 @@ async function denyIfOsIsolationPending(
  */
 async function denyIfOsIsolationUnsupported(
   c: Parameters<typeof getCurrentActor>[0],
-  surface: string,
+  // Slice I12: a surface of the one list refused as unsupported.
+  surface: IsolationSurfaceWith<typeof ISOLATION_UNSUPPORTED>,
   requestId?: string | null,
 ): Promise<{ ok: false; status: 403; body: Record<string, unknown> } | null> {
   if (!isOsIsolationEnabled(process.env)) return null;
@@ -9010,7 +9029,7 @@ async function denyIfOsIsolationUnsupported(
     actorUserId: actor.id,
     actorSource: actor.source,
     surface,
-    reason: "os_isolation_unsupported",
+    reason: ISOLATION_UNSUPPORTED,
     requestId: requestId ?? null,
   });
   if (count === 1 || count % 100 === 0) {
@@ -9020,7 +9039,7 @@ async function denyIfOsIsolationUnsupported(
       resourceType: "surface",
       resourceId: surface,
       decision: "deny",
-      reason: "os_isolation_unsupported",
+      reason: ISOLATION_UNSUPPORTED,
       data: { surface, actorSource: actor.source, count },
     });
   }
@@ -9029,7 +9048,7 @@ async function denyIfOsIsolationUnsupported(
     status: 403,
     body: {
       error: "Surface unavailable under OS isolation",
-      reason: "os_isolation_unsupported",
+      reason: ISOLATION_UNSUPPORTED,
       surface,
     },
   };
@@ -12821,8 +12840,11 @@ export function createWebApp(
     if (getE2ERunIdFromActorId(actor.id)) {
       return c.json({ error: "Operator not running", reason: "operator_not_running" }, 404);
     }
-    if (isOsIsolationEnabled(process.env)) {
-      return c.json({ error: "OS isolation denied", reason: "os_isolation_operator" }, 403);
+    // Slice I12: the listed "operators" surface, refused and counted like
+    // every other surface that is unavailable under isolation.
+    const operatorDeny = await denyIfOsIsolationUnsupported(c, "operators");
+    if (operatorDeny) {
+      return c.json(operatorDeny.body, { status: operatorDeny.status });
     }
     if (!operatorsAvailable() || !operatorConfig) {
       return c.json(
@@ -13922,13 +13944,26 @@ export function createWebApp(
 
       if (!(file instanceof File))
         return c.json({ error: "No file provided" }, 400);
-      const uploadCap =
-        execCtx.ctx.kind === "brokered"
-          ? EDITOR_MAX_FILE_BYTES
-          : UPLOAD_MAX_BYTES;
+      // Slice I12: under isolation the limit is the listed "upload"
+      // surface's (the root helper's file protocol), and the refusal names
+      // that surface so the page explains it.
+      const brokeredUpload =
+        execCtx.ctx.kind === "brokered" ? isolationSurface("upload") : null;
+      const uploadCap = brokeredUpload
+        ? brokeredUpload.limitBytes
+        : UPLOAD_MAX_BYTES;
       if (file.size > uploadCap)
         return c.json(
-          { error: `File too large (max ${uploadCap / 1024 / 1024}MB)` },
+          {
+            error: `File too large (max ${uploadCap / 1024 / 1024}MB)`,
+            ...(brokeredUpload
+              ? {
+                  reason: brokeredUpload.reason,
+                  surface: brokeredUpload.surface,
+                  limitBytes: brokeredUpload.limitBytes,
+                }
+              : {}),
+          },
           413,
         );
 
@@ -15504,6 +15539,8 @@ export function createWebApp(
       // profile deliberately does not support (B4 D-B4-6); under isolation it is
       // permanently unsupported — conflict/remote work belongs in the terminal.
       if (g.git.ctx.kind === "brokered") {
+        // Slice I12: surface and reason from the one list the status reads.
+        const { surface, reason } = isolationSurface("git");
         const state = await getFoundationState();
         writeAuditEvent(state.db, {
           actorUserId: getCurrentActor(c).id,
@@ -15511,14 +15548,14 @@ export function createWebApp(
           resourceType: "surface",
           resourceId: `git.${op}`,
           decision: "deny",
-          reason: "os_isolation_unsupported",
-          data: { surface: "git", op, osIsolation: true },
+          reason,
+          data: { surface, op, osIsolation: true },
         });
         return c.json(
           {
             error: "Network git is not available under OS isolation",
-            reason: "os_isolation_unsupported",
-            surface: "git",
+            reason,
+            surface,
           },
           403,
         );
