@@ -9329,7 +9329,8 @@ const pipeLogTrimmer = createPipeLogTrimmer({
 
 async function trimTmuxPipeLogs(): Promise<void> {
   // Under isolation each person's log is theirs and the service may only
-  // read it; that case is not trimmed (see the design document).
+  // read it: the capture program that writes it keeps it bounded itself
+  // (limits S11b, docs/plans/2026-12-12-isolated-pipe-log-bound-design.md).
   if (!tmuxTerminalBackend || isOsIsolationEnabled(process.env)) return;
   await pipeLogTrimmer.run(await tmuxTerminalBackend.listPipeLogs());
 }

@@ -142,6 +142,14 @@ const BROKER_SESSION_RE = /^[a-z0-9][a-z0-9_-]{7,63}$/;
 // huge/sparse allocation that pressures the service (Codex S3b size-safety).
 const MAX_PIPE_DELTA_BYTES = 1024 * 1024;
 
+// Limits S11b (docs/plans/2026-12-12-isolated-pipe-log-bound-design.md): the
+// capture program (scripts/broker/deckterm-capture, KEEP_BYTES) frees all but
+// the newest this many bytes of a big log with a punched hole, which reads as
+// zeros. A reader further behind than this cannot tell output from a hole, so
+// readPipeDelta moves it to the newest MAX_PIPE_DELTA_BYTES. Must equal
+// KEEP_BYTES in deckterm-capture (a test compares the two).
+export const BROKERED_PIPE_KEEP_BYTES = 8 * 1024 * 1024;
+
 export class BrokeredTmuxBackend implements TerminalBackend {
   readonly mode = "tmux" as const;
   // The broker refuses every display-message format operand, `goto-line` and
@@ -624,6 +632,14 @@ export class BrokeredTmuxBackend implements TerminalBackend {
       let offset = currentOffset;
       if (st.size < offset) offset = 0;
       if (st.size === offset) return { chunk: "", offset };
+      // Further behind than the part the capture program keeps: what lies
+      // there may be a hole (zeros), and only a flood puts a reader that far
+      // behind. Resume at the newest MAX_PIPE_DELTA_BYTES, so the reader is
+      // at the end after this read and markers printed after the flood are
+      // seen at once. What is skipped was output of that flood.
+      if (st.size - offset > BROKERED_PIPE_KEEP_BYTES) {
+        offset = st.size - MAX_PIPE_DELTA_BYTES;
+      }
 
       // Bound the allocation: the mapped user controls pipe.log's size, so read
       // at most MAX_PIPE_DELTA_BYTES per call and advance the offset by what we

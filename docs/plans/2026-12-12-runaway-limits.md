@@ -27,7 +27,8 @@ All new test files are in `test:unit`.
 
 ## Not proven
 
-- The isolated (per-user) pipe log is not trimmed; it needs a root-helper change.
+- The isolated (per-user) pipe log is not trimmed by this slice; slice S11b bounds it in the program that writes it
+  (`docs/plans/2026-12-12-isolated-pipe-log-bound.md`).
 - The server-wide default is 40 since the operator's decision at review (it was 10; the per-person default stays 10); the two assertions that pinned 10 were changed with it.
 - No measurement of event-loop lag during a flood; one pump read still loads a whole delta into memory (the audit's
   per-read cap was left out because it drops markers by design).

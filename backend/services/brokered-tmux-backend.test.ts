@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  mkdtempSync,
+  openSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -32,7 +40,7 @@ mock.module("./broker-client", () => ({
   },
 }));
 
-const { BrokeredTmuxBackend, BrokeredTmuxBackendCache } =
+const { BrokeredTmuxBackend, BrokeredTmuxBackendCache, BROKERED_PIPE_KEEP_BYTES } =
   await import("./brokered-tmux-backend");
 const { RawTerminalBackend } = await import("./raw-terminal-backend");
 
@@ -279,6 +287,64 @@ test("readPipeDelta ignores a spool owned by another uid (swap defense)", async 
   // Owner mismatch ⇒ treated as corrupt, no bytes replayed.
   expect(delta.chunk).toBe("");
   expect(delta.offset).toBe(0);
+});
+
+// Limits S11b: under isolation deckterm-capture frees all but the newest
+// BROKERED_PIPE_KEEP_BYTES of a big log with a punched hole (reads as zeros).
+// A reader further behind than that cannot tell output from a hole, so it
+// resumes at the newest MAX_PIPE_DELTA_BYTES (1 MiB) instead of reading zeros
+// a megabyte at a time.
+function sparseSpool(path: string, holeBytes: number, tail: Buffer) {
+  const fd = openSync(path, "w");
+  try {
+    writeSync(fd, tail, 0, tail.length, holeBytes);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function selfBackend(captureRoot: string) {
+  return new BrokeredTmuxBackend({
+    namespace: "deckterm-dev",
+    captureRoot,
+    exec: { uid: process.getuid!(), gid: process.getgid!(), osUsername: "me" },
+  });
+}
+
+test("readPipeDelta skips a reader far behind past the hole to the newest MiB", async () => {
+  const MiB = 1024 * 1024;
+  const spool = join(dir, "pipe.log");
+  // 12 MiB hole, then 8 MiB of output ending in a marker.
+  const tail = Buffer.alloc(8 * MiB, "y");
+  tail.write("FLOOD-END\n", tail.length - 10, "latin1");
+  sparseSpool(spool, 12 * MiB, tail);
+  const b = selfBackend(dir);
+  for (const from of [0, 4096, 11 * MiB]) {
+    const delta = await b.readPipeDelta(spool, from);
+    expect(delta.offset).toBe(20 * MiB);
+    expect(delta.chunk.length).toBe(MiB);
+    expect(delta.chunk.includes("\0")).toBe(false);
+    expect(delta.chunk.endsWith("FLOOD-END\n")).toBe(true);
+  }
+  expect(BROKERED_PIPE_KEEP_BYTES).toBe(8 * MiB);
+});
+
+test("readPipeDelta reads every byte of a reader within the newest kept part", async () => {
+  const MiB = 1024 * 1024;
+  const spool = join(dir, "pipe.log");
+  const body = Buffer.alloc(9 * MiB);
+  for (let i = 0; i < body.length; i++) body[i] = 97 + (i % 26);
+  writeFileSync(spool, body);
+  const b = selfBackend(dir);
+  // Exactly the kept part behind: read from where it was, not skipped.
+  let offset = 1 * MiB;
+  let text = "";
+  while (offset < body.length) {
+    const delta = await b.readPipeDelta(spool, offset);
+    text += delta.chunk;
+    offset = delta.offset;
+  }
+  expect(text).toBe(body.subarray(1 * MiB).toString("latin1"));
 });
 
 test("readPipeDelta returns empty for a missing spool", async () => {
