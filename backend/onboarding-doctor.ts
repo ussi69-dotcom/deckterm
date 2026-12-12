@@ -32,6 +32,13 @@ import {
   NO_NEW_PRIVILEGES_NOTE,
   type NoNewPrivsFact,
 } from "./no-new-privileges";
+import { isOsIsolationEnabled } from "./services/foundation-authorization";
+import {
+  OIDC_CALLBACK_PATH,
+  oidcSignInRequested,
+  validateOidcConfig,
+} from "./services/oidc-config";
+import { isTrustedTeamDeclared } from "./services/team-guard";
 
 // The settings file is read and written only through backend/env-file.ts
 // (systemd's rules, as data). Kept as an export for existing importers.
@@ -45,6 +52,34 @@ export type DoctorPublishMode =
   | "cloudflare-access"
   | "nginx"
   | "direct";
+
+/**
+ * What the Setup wizard can aim at: the publish modes, plus company sign-in
+ * behind nginx (docs/plans/2026-12-12-company-sign-in-oidc.md, slice O8),
+ * which is publish mode nginx with DECKTERM_OIDC_REQUIRED=1 and the
+ * DECKTERM_OIDC_* settings.
+ */
+export type DoctorProfile = DoctorPublishMode | "nginx-oidc";
+
+/** The settings company sign-in cannot start without (besides
+ *  DECKTERM_OIDC_REQUIRED and TRUSTED_ORIGINS), checked by name only. */
+const OIDC_REQUIRED_SETTINGS = [
+  "DECKTERM_OIDC_TENANT_ID",
+  "DECKTERM_OIDC_CLIENT_ID",
+  "DECKTERM_OIDC_ISSUER",
+  "DECKTERM_OIDC_REDIRECT_URI",
+  "DECKTERM_OIDC_CLIENT_KEY_FILE",
+  "DECKTERM_OIDC_CLIENT_CERT_FILE",
+] as const;
+
+/** The doctor's line for DECKTERM_TRUSTED_TEAM=1 with company sign-in and
+ *  per-user isolation off: the sentence of the sign-in design (section 6.3),
+ *  word for word. */
+export const OIDC_TRUSTED_TEAM_SENTENCE =
+  "Trusted team declared: every member's shell runs as the service account, can read the sign-in credential and can rewrite the user database.";
+
+/** Where an administrator reads how to switch company sign-in on. */
+const OIDC_GUIDE = "docs/install-dedicated-server.md, section 8";
 
 function isCloudflareMode(mode: DoctorPublishMode): boolean {
   return (
@@ -81,6 +116,10 @@ export type DoctorConfig = {
   trustedOriginsConfigured: boolean;
   allowedFileRoots: string[];
   publishMode: DoctorPublishMode;
+  /** DECKTERM_OIDC_REQUIRED is set (company sign-in is switched on). */
+  oidcRequired: boolean;
+  /** Names of the company sign-in settings that are empty; never a value. */
+  oidcSettingsMissing: string[];
 };
 
 export type DoctorRequestContext = {
@@ -106,9 +145,9 @@ export type SetupWizardSnippet = {
 };
 
 export type SetupWizardPlan = {
-  profile: DoctorPublishMode;
+  profile: DoctorProfile;
   profileLabel: string;
-  profileOptions: Array<{ value: DoctorPublishMode; label: string }>;
+  profileOptions: Array<{ value: DoctorProfile; label: string }>;
   remediations: SetupWizardRemediation[];
   snippets: {
     env: string;
@@ -141,7 +180,7 @@ export type OnboardingDoctorResult = {
 };
 
 export type OnboardingApplyResult = {
-  profile: DoctorPublishMode;
+  profile: DoctorProfile;
   envFile: string;
   applied: string[];
   manualSteps: string[];
@@ -245,6 +284,24 @@ function normalizePublishMode(value: string | undefined): DoctorPublishMode {
   return "local";
 }
 
+function normalizeProfile(value: string | undefined): DoctorProfile {
+  return String(value || "").trim().toLowerCase() === "nginx-oidc"
+    ? "nginx-oidc"
+    : normalizePublishMode(value);
+}
+
+/** The publish mode a profile writes and checks. */
+function profilePublishMode(profile: DoctorProfile): DoctorPublishMode {
+  return profile === "nginx-oidc" ? "nginx" : profile;
+}
+
+/** The profile a settings file describes when none is asked for. */
+function detectedProfile(config: DoctorConfig): DoctorProfile {
+  return config.oidcRequired && config.publishMode === "nginx"
+    ? "nginx-oidc"
+    : config.publishMode;
+}
+
 function isLocalhostBind(host: string) {
   return host === "127.0.0.1" || host === "::1" || host === "localhost";
 }
@@ -256,11 +313,15 @@ const PROFILE_OPTIONS: SetupWizardPlan["profileOptions"] = [
     label: "Cloudflare Tunnel + Access JWT (strict)",
   },
   { value: "nginx", label: "nginx reverse proxy" },
+  {
+    value: "nginx-oidc",
+    label: "nginx reverse proxy + company sign-in (Entra ID)",
+  },
   { value: "local", label: "Local only" },
   { value: "direct", label: "Direct LAN" },
 ];
 
-function getProfileLabel(profile: DoctorPublishMode) {
+function getProfileLabel(profile: DoctorProfile) {
   return (
     PROFILE_OPTIONS.find((option) => option.value === profile)?.label || profile
   );
@@ -382,6 +443,12 @@ async function readEnvConfig({
     trustedOriginsConfigured: trustedOrigins.length > 0,
     allowedFileRoots: splitCsv(value("ALLOWED_FILE_ROOTS")),
     publishMode: normalizePublishMode(value("DECKTERM_PUBLISH_MODE", "")),
+    oidcRequired: oidcSignInRequested({
+      DECKTERM_OIDC_REQUIRED: value("DECKTERM_OIDC_REQUIRED"),
+    }),
+    oidcSettingsMissing: OIDC_REQUIRED_SETTINGS.filter(
+      (key) => !value(key).trim(),
+    ),
   };
 }
 
@@ -848,31 +915,35 @@ function buildApplyEnvUpdates({
 }: {
   config: DoctorConfig;
   env: NodeJS.ProcessEnv;
-  profile: DoctorPublishMode;
+  profile: DoctorProfile;
   options: ApplyOnboardingOptions;
 }) {
   const publicOrigin = normalizePublicOrigin(options.publicOrigin);
   const allowedFileRoots = String(options.allowedFileRoots || "").trim();
-  const proxyMode = isCloudflareMode(profile) || profile === "nginx";
+  // The nginx + company sign-in profile writes what the nginx profile writes.
+  // It never writes a DECKTERM_OIDC_* setting: those come from the company's
+  // administrator and are set by hand (buildManualSteps says so).
+  const mode = profilePublishMode(profile);
+  const proxyMode = isCloudflareMode(mode) || mode === "nginx";
   const updates: Record<string, string> = {
     PORT: config.port || "4174",
     HOST:
-      profile === "direct"
+      mode === "direct"
         ? config.host || "0.0.0.0"
-        : proxyMode || profile === "local"
+        : proxyMode || mode === "local"
           ? "127.0.0.1"
           : config.host || "127.0.0.1",
-    DECKTERM_PUBLISH_MODE: profile,
+    DECKTERM_PUBLISH_MODE: mode,
     TMUX_BACKEND: "1",
     TMUX_SESSION_NAMESPACE: "deckterm",
     ALLOWED_FILE_ROOTS: allowedFileRoots || getAllowedRoots(config, env),
   };
 
-  if (profile !== "local" && publicOrigin) {
+  if (mode !== "local" && publicOrigin) {
     updates.TRUSTED_ORIGINS = publicOrigin;
   }
 
-  if (isStrictAccessMode(profile)) {
+  if (isStrictAccessMode(mode)) {
     updates.CF_ACCESS_REQUIRED = "1";
     if (options.cfAccessTeamName) {
       updates.CF_ACCESS_TEAM_NAME = String(options.cfAccessTeamName).trim();
@@ -891,30 +962,36 @@ function buildManualSteps({
   profile,
   options,
 }: {
-  profile: DoctorPublishMode;
+  profile: DoctorProfile;
   options: ApplyOnboardingOptions;
 }) {
+  const mode = profilePublishMode(profile);
   const steps = [
     "Restart the DeckTerm service so the new .env values are used.",
   ];
-  if (profile !== "local" && !normalizePublicOrigin(options.publicOrigin)) {
+  if (profile === "nginx-oidc") {
+    steps.push(
+      `Before that restart, set the company sign-in settings (DECKTERM_OIDC_REQUIRED=1 and the DECKTERM_OIDC_* values) by hand, as ${OIDC_GUIDE} describes; the Setup wizard never writes them.`,
+    );
+  }
+  if (mode !== "local" && !normalizePublicOrigin(options.publicOrigin)) {
     steps.push("Set the public hostname before exposing the install.");
   }
-  if (isCloudflareMode(profile)) {
+  if (isCloudflareMode(mode)) {
     if (
-      isStrictAccessMode(profile) &&
+      isStrictAccessMode(mode) &&
       (!options.cfAccessTeamName || !options.cfAccessAud)
     ) {
       steps.push("Fill Cloudflare Access team name and application AUD.");
     }
     steps.push("Create the Cloudflare Tunnel and route DNS to this server.");
   }
-  if (profile === "nginx") {
+  if (mode === "nginx") {
     steps.push(
       "Install nginx, configure TLS, and proxy HTTPS to the local DeckTerm port.",
     );
   }
-  if (profile === "direct") {
+  if (mode === "direct") {
     steps.push(
       "Open only the DeckTerm port you intentionally want available on the LAN.",
     );
@@ -930,22 +1007,23 @@ function buildWizardEnv({
 }: {
   config: DoctorConfig;
   env: NodeJS.ProcessEnv;
-  profile: DoctorPublishMode;
+  profile: DoctorProfile;
   publicOrigin?: string;
 }) {
-  const proxyMode = isCloudflareMode(profile) || profile === "nginx";
+  const mode = profilePublishMode(profile);
+  const proxyMode = isCloudflareMode(mode) || mode === "nginx";
   const origin = getPrimaryOrigin(config, publicOrigin);
   const lines = [
     `PORT=${config.port || "4174"}`,
     `HOST=${proxyMode ? "127.0.0.1" : config.host === "0.0.0.0" ? "127.0.0.1" : config.host || "127.0.0.1"}`,
-    `DECKTERM_PUBLISH_MODE=${profile}`,
+    `DECKTERM_PUBLISH_MODE=${mode}`,
     "TMUX_BACKEND=1",
     "TMUX_SESSION_NAMESPACE=deckterm",
     `ALLOWED_FILE_ROOTS=${getAllowedRoots(config, env)}`,
     `TRUSTED_ORIGINS=${origin}`,
   ];
 
-  if (isStrictAccessMode(profile)) {
+  if (isStrictAccessMode(mode)) {
     lines.push(
       "CF_ACCESS_REQUIRED=1",
       "CF_ACCESS_TEAM_NAME=your-team-name",
@@ -953,6 +1031,21 @@ function buildWizardEnv({
     );
   } else {
     lines.push("CF_ACCESS_REQUIRED=0");
+  }
+
+  if (profile === "nginx-oidc") {
+    // Placeholders and paths only: the IDs come from the company's
+    // administrator, and the key stays in its file (see OIDC_GUIDE).
+    const keyFolder = `${env.HOME || "<home>"}/.config/deckterm`;
+    lines.push(
+      "DECKTERM_OIDC_REQUIRED=1",
+      "DECKTERM_OIDC_TENANT_ID=your-directory-tenant-id",
+      "DECKTERM_OIDC_CLIENT_ID=your-application-client-id",
+      "DECKTERM_OIDC_ISSUER=https://login.microsoftonline.com/your-directory-tenant-id/v2.0",
+      `DECKTERM_OIDC_REDIRECT_URI=${origin}${OIDC_CALLBACK_PATH}`,
+      `DECKTERM_OIDC_CLIENT_KEY_FILE=${keyFolder}/deckterm-oidc-key.pem`,
+      `DECKTERM_OIDC_CLIENT_CERT_FILE=${keyFolder}/deckterm-oidc-cert.pem`,
+    );
   }
 
   return `${lines.join("\n")}\n`;
@@ -999,19 +1092,43 @@ ingress:
 `;
 }
 
-function buildNginxSnippet(config: DoctorConfig, publicOrigin?: string) {
+function buildNginxSnippet(
+  config: DoctorConfig,
+  publicOrigin?: string,
+  companySignIn = false,
+) {
   const origin = getPrimaryOrigin(config, publicOrigin);
   const hostname = origin.replace(/^https?:\/\//, "");
+  const upstream = `http://127.0.0.1:${config.port || "4174"}`;
+  // Company sign-in: the issuer's one-time code and state arrive in the query
+  // string of the callback, so that one address is not written to the access
+  // log; X-Forwarded-For lets DeckTerm count sign-in attempts per person
+  // rather than for everyone at once (signin-limits.ts).
+  const signInBlock = companySignIn
+    ? `
+    location = ${OIDC_CALLBACK_PATH} {
+        access_log off;
+        proxy_pass ${upstream};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+`
+    : "";
+  const forwardedFor = companySignIn
+    ? "\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;"
+    : "";
   return `server {
     listen 443 ssl http2;
     server_name ${hostname};
-
+${signInBlock}
     location / {
         proxy_pass http://127.0.0.1:${config.port || "4174"};
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
-        proxy_set_header Host $host;
+        proxy_set_header Host $host;${forwardedFor}
         proxy_buffering off;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
@@ -1035,18 +1152,19 @@ function buildWizardRemediations({
 }: {
   config: DoctorConfig;
   env: NodeJS.ProcessEnv;
-  profile: DoctorPublishMode;
+  profile: DoctorProfile;
 }) {
   const remediations: SetupWizardRemediation[] = [];
-  const proxyMode = isCloudflareMode(profile) || profile === "nginx";
+  const mode = profilePublishMode(profile);
+  const proxyMode = isCloudflareMode(mode) || mode === "nginx";
 
-  if (config.publishMode !== profile) {
+  if (config.publishMode !== mode) {
     remediations.push({
       id: "publish-mode",
       title: `Use ${getProfileLabel(profile)} profile`,
       detail:
         "Set the publish profile so doctor checks match the intended exposure path.",
-      env: { DECKTERM_PUBLISH_MODE: profile },
+      env: { DECKTERM_PUBLISH_MODE: mode },
     });
   }
 
@@ -1091,7 +1209,7 @@ function buildWizardRemediations({
   }
 
   if (
-    isStrictAccessMode(profile) &&
+    isStrictAccessMode(mode) &&
     (!config.cfAccessRequired ||
       !config.cfAccessTeamConfigured ||
       !config.cfAccessAudienceConfigured)
@@ -1109,7 +1227,7 @@ function buildWizardRemediations({
     });
   }
 
-  if (isCloudflareMode(profile)) {
+  if (isCloudflareMode(mode)) {
     remediations.push({
       id: "cloudflared-service",
       title: "Install and route cloudflared",
@@ -1123,7 +1241,7 @@ function buildWizardRemediations({
     });
   }
 
-  if (profile === "nginx") {
+  if (mode === "nginx") {
     remediations.push({
       id: "nginx-proxy",
       title: "Install nginx reverse proxy",
@@ -1132,6 +1250,23 @@ function buildWizardRemediations({
         "sudo apt-get install -y nginx",
         "sudo systemctl enable --now nginx",
       ],
+    });
+  }
+
+  // Company sign-in: by name only, and never written by the wizard (the
+  // values come from the company's administrator; the key stays in a file).
+  if (
+    profile === "nginx-oidc" &&
+    (!config.oidcRequired || config.oidcSettingsMissing.length > 0)
+  ) {
+    const missing = [
+      ...config.oidcSettingsMissing,
+      ...(config.oidcRequired ? [] : ["DECKTERM_OIDC_REQUIRED=1 (last)"]),
+    ];
+    remediations.push({
+      id: "company-sign-in",
+      title: "Configure company sign-in (Microsoft Entra ID)",
+      detail: `Set these by hand, as ${OIDC_GUIDE} describes: ${missing.join(", ")}.`,
     });
   }
 
@@ -1150,19 +1285,24 @@ function buildSetupWizard({
   publicOrigin?: string;
 }): SetupWizardPlan {
   const profile = requestedProfile
-    ? normalizePublishMode(requestedProfile)
-    : config.publishMode;
+    ? normalizeProfile(requestedProfile)
+    : detectedProfile(config);
+  const mode = profilePublishMode(profile);
   const snippets: SetupWizardPlan["snippets"] = {
     env: buildWizardEnv({ config, env, profile, publicOrigin }),
     systemd: buildSystemdSnippet(),
     firewall: buildFirewallSnippet(),
   };
 
-  if (isCloudflareMode(profile)) {
+  if (isCloudflareMode(mode)) {
     snippets.cloudflared = buildCloudflaredSnippet(config, publicOrigin);
   }
-  if (profile === "nginx") {
-    snippets.nginx = buildNginxSnippet(config, publicOrigin);
+  if (mode === "nginx") {
+    snippets.nginx = buildNginxSnippet(
+      config,
+      publicOrigin,
+      profile === "nginx-oidc",
+    );
   }
 
   const snippetList: SetupWizardSnippet[] = [
@@ -1313,6 +1453,69 @@ async function settingsChecks({
   return checks;
 }
 
+/**
+ * Company sign-in checks (slice O8), when DECKTERM_OIDC_REQUIRED is set or the
+ * nginx + company sign-in profile is asked for. Every finding is the start-up
+ * check's own (backend/services/oidc-config.ts), so a missing or malformed
+ * setting is named and never shown: no key, certificate, secret or token,
+ * not even its length. A server that has company sign-in on fails on an
+ * error (it would not start); a profile only asked for warns.
+ */
+async function companySignInChecks({
+  envFile,
+  env,
+  profile,
+}: {
+  envFile: string;
+  env: NodeJS.ProcessEnv;
+  profile?: string;
+}): Promise<DoctorCheck[]> {
+  const { values } = await readSettingsValues({ envFile, env });
+  const switchedOn = oidcSignInRequested(values);
+  const asked = Boolean(profile) && normalizeProfile(profile) === "nginx-oidc";
+  if (!switchedOn && !asked) return [];
+  const checks: DoctorCheck[] = [];
+  if (!switchedOn) {
+    checks.push(
+      createConfigCheck(
+        "warning",
+        `DECKTERM_OIDC_REQUIRED: company sign-in is not switched on. Fix: set the DECKTERM_OIDC_* settings, then DECKTERM_OIDC_REQUIRED=1, and restart DeckTerm (${OIDC_GUIDE})`,
+      ),
+    );
+  }
+  const { problems } = await validateOidcConfig(
+    switchedOn ? values : { ...values, DECKTERM_OIDC_REQUIRED: "1" },
+  );
+  for (const problem of problems) {
+    checks.push(
+      createConfigCheck(
+        problem.level === "error" && switchedOn ? "failed" : "warning",
+        problemMessage(problem),
+      ),
+    );
+  }
+  if (!problems.some((problem) => problem.level === "error")) {
+    checks.push(
+      createConfigCheck(
+        "ok",
+        "company sign-in settings are complete, and the certificate belongs to the private key",
+      ),
+    );
+  }
+  // Who may be added (isolation plan slice I1, sign-in design 6.3).
+  if (!isOsIsolationEnabled(values)) {
+    checks.push(
+      isTrustedTeamDeclared(values)
+        ? createConfigCheck("warning", OIDC_TRUSTED_TEAM_SENTENCE)
+        : createConfigCheck(
+            "warning",
+            "per-user isolation is off and no trusted team is declared, so DeckTerm adds nobody but the owner (team_requires_isolation); set DECKTERM_OS_ISOLATION=1 (recommended) or DECKTERM_TRUSTED_TEAM=1",
+          ),
+    );
+  }
+  return checks;
+}
+
 export async function runOnboardingDoctor(
   options: RunDoctorOptions = {},
 ): Promise<OnboardingDoctorResult> {
@@ -1383,6 +1586,7 @@ export async function runOnboardingDoctor(
       needrestartConfigDir: options.needrestartConfigDir,
       tmuxSocketPath: options.tmuxSocketPath,
     })),
+    ...(await companySignInChecks({ envFile, env, profile: options.profile })),
   ].filter((check) => !scriptIds.has(check.id));
   checks = [...checks, ...ownChecks, ...(options.extraChecks ?? [])];
   applyLiveCloudflareEvidence(checks, requestContext);
@@ -1458,7 +1662,7 @@ export async function applyOnboardingProfile(
   options: ApplyOnboardingOptions = {},
 ): Promise<OnboardingApplyResult> {
   const { cwd, env, envFile } = await resolveDoctorContext(options);
-  const profile = normalizePublishMode(options.profile);
+  const profile = normalizeProfile(options.profile);
   const config = await readEnvConfig({ envFile, env });
   const updates = buildApplyEnvUpdates({ config, env, profile, options });
 
@@ -1490,7 +1694,9 @@ export async function applyOnboardingRemediation(
   const { cwd, env, envFile } = await resolveDoctorContext(options);
 
   const config = await readEnvConfig({ envFile, env });
-  const profile = normalizePublishMode(options.profile || config.publishMode);
+  const profile = options.profile
+    ? normalizeProfile(options.profile)
+    : detectedProfile(config);
   const remediations = buildWizardRemediations({ config, env, profile });
   const found = remediations.find((r) => r.id === remediationId);
 
