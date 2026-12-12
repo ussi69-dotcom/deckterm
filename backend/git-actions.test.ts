@@ -1,6 +1,7 @@
 import { ApiRequest as Request } from "./test-support/api-request";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { GIT_TOP_UNKNOWN_MESSAGE } from "./git-readonly";
 import { mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -1468,4 +1469,168 @@ test("from a folder that is not a repository, a path call still gets git's own e
   const data = (await res.json()) as any;
   expect(data.error).toBe("Git add failed");
   expect(data.message).toMatch(/not a git repository/i);
+});
+
+// A path call under a top-folder decision that cannot tell (here git is
+// killed by a signal on every rev-parse, as runGit's time limit does) is
+// refused with its own reason and runs no git write.
+test("from a subfolder, a path call whose top-folder decision cannot tell is refused and runs no git write", async () => {
+  const { chmod } = await import("node:fs/promises");
+  const realGit = Bun.which("git");
+  if (!realGit) throw new Error("git not found on PATH");
+  const { top, sub } = await subfolderRepo("cannot-tell-top");
+  const shimDir = await mkdtemp(join(allowedRoot, "killed-git-"));
+  const log = join(shimDir, "calls.log");
+  await writeFile(
+    join(shimDir, "git"),
+    [
+      "#!/bin/sh",
+      'for a in "$@"; do',
+      '  if [ "$a" = "rev-parse" ]; then kill -TERM $$; fi',
+      "done",
+      `echo "$*" >> "${log}"`,
+      `exec "${realGit}" "$@"`,
+      "",
+    ].join("\n"),
+  );
+  await chmod(join(shimDir, "git"), 0o755);
+  // Before the shim: a status whose decision is known has no rootUnknown.
+  const known = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/git/status?cwd=${encodeURIComponent(sub)}`,
+    ),
+  );
+  expect(known.status).toBe(200);
+  const knownData = (await known.json()) as any;
+  expect(knownData.rootInGrant).toBe(true);
+  expect("rootUnknown" in knownData).toBe(false);
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${shimDir}:${savedPath}`;
+  try {
+    const expectUnknown = async (res: Response, error: string) => {
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({
+        error,
+        reason: "git_top_unknown",
+        message: GIT_TOP_UNKNOWN_MESSAGE,
+      });
+    };
+    await expectUnknown(
+      await post("/api/git/stage", { cwd: sub, paths: ["sub/a.txt"] }),
+      "Git add failed",
+    );
+    await expectUnknown(
+      await post("/api/git/unstage", { cwd: sub, paths: ["sub/a.txt"] }),
+      "Git restore failed",
+    );
+    await expectUnknown(
+      await post("/api/git/discard", {
+        cwd: sub,
+        paths: ["sub/a.txt"],
+        confirm: true,
+      }),
+      "Git restore failed",
+    );
+    await expectUnknown(
+      await app.fetch(
+        new Request(
+          `http://deckterm.test/api/git/diff?${new URLSearchParams({ cwd: sub, path: "sub/a.txt" })}`,
+        ),
+      ),
+      "Git diff failed",
+    );
+    const auditBefore = queryAudit("action = 'merge.resolve'").length;
+    await expectUnknown(
+      await post("/api/git/resolve-stage", {
+        cwd: sub,
+        paths: ["sub/a.txt"],
+        resolution: "ours",
+      }),
+      "Git add failed",
+    );
+    const rows = queryAudit("action = 'merge.resolve'");
+    expect(rows.length).toBe(auditBefore + 1);
+    expect(rows[rows.length - 1]).toMatchObject({
+      decision: "deny",
+      reason: "git_top_unknown",
+    });
+    // The read-only status still answers, with no top folder to join to.
+    const status = await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/status?cwd=${encodeURIComponent(sub)}`,
+      ),
+    );
+    expect(status.status).toBe(200);
+    expect(await status.json()).toMatchObject({
+      root: null,
+      rootInGrant: false,
+      rootUnknown: true,
+    });
+  } finally {
+    process.env.PATH = savedPath;
+  }
+  // No git write ran: the shim saw no add, restore or clean, and the files
+  // and the index are as subfolderRepo() left them.
+  const calls = await readFile(log, "utf8").catch(() => "");
+  expect(calls).not.toMatch(/(^|\s)(add|restore|clean)(\s|$)/m);
+  expect((await git(top, "diff", "--cached", "--name-only")).trim()).toBe("");
+  expect(await readFile(join(sub, "a.txt"), "utf8")).toBe("two\n");
+  expect(await readFile(join(sub, "new.txt"), "utf8")).toBe("fresh\n");
+  await rm(shimDir, { recursive: true, force: true });
+});
+
+// The confirming call at the top folder decides the move too: killed there
+// (git answered the first call in the subfolder), the path call cannot tell
+// and is refused the same way.
+test("from a subfolder, a confirming call killed at the top folder is refused as cannot tell and runs no git write", async () => {
+  const { chmod, realpath } = await import("node:fs/promises");
+  const realGit = Bun.which("git");
+  if (!realGit) throw new Error("git not found on PATH");
+  const { top, sub } = await subfolderRepo("cannot-tell-confirm");
+  const realTop = await realpath(top);
+  const shimDir = await mkdtemp(join(allowedRoot, "killed-confirm-git-"));
+  const log = join(shimDir, "calls.log");
+  await writeFile(
+    join(shimDir, "git"),
+    [
+      "#!/bin/sh",
+      'for a in "$@"; do',
+      `  if [ "$a" = "rev-parse" ] && [ "$(pwd -P)" = "${realTop}" ]; then kill -TERM $$; fi`,
+      "done",
+      `echo "$*" >> "${log}"`,
+      `exec "${realGit}" "$@"`,
+      "",
+    ].join("\n"),
+  );
+  await chmod(join(shimDir, "git"), 0o755);
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${shimDir}:${savedPath}`;
+  try {
+    const res = await post("/api/git/stage", { cwd: sub, paths: ["sub/a.txt"] });
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({
+      error: "Git add failed",
+      reason: "git_top_unknown",
+      message: GIT_TOP_UNKNOWN_MESSAGE,
+    });
+    const status = await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/status?cwd=${encodeURIComponent(sub)}`,
+      ),
+    );
+    expect(status.status).toBe(200);
+    expect(await status.json()).toMatchObject({
+      root: null,
+      rootInGrant: false,
+      rootUnknown: true,
+    });
+  } finally {
+    process.env.PATH = savedPath;
+  }
+  const calls = await readFile(log, "utf8").catch(() => "");
+  // The first rev-parse ran in the subfolder and reached git; no write did.
+  expect(calls).toMatch(/rev-parse/);
+  expect(calls).not.toMatch(/(^|\s)(add|restore|clean)(\s|$)/m);
+  expect((await git(top, "diff", "--cached", "--name-only")).trim()).toBe("");
+  await rm(shimDir, { recursive: true, force: true });
 });

@@ -39,6 +39,7 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 ### Fixed
 
 - Your own prompt tools (starship, for example) again see whether the last command failed; DeckTerm's prompt hook used to report every command as a success to them.
+- In the Git panel, staging, unstaging, discarding or showing the diff of a file while git is busy or does not answer in time is now refused with a reason and changes nothing, instead of guessing the folder and possibly acting on another file of the same name.
 - Screen output and a "command finished" or "agent done" signal are no longer lost when DeckTerm's shell signal arrives split across two reads.
 - One stopped operator session no longer makes the Agents panel's operator list hang for everyone.
 - A long task conversation keeps its newest messages once its message log passes 1 MiB; they used to disappear all at once, and a new message got an empty answer.

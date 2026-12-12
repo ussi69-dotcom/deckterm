@@ -89,6 +89,22 @@ export const GIT_TOP_UNAVAILABLE_REASON = "git_top_unavailable";
 export const GIT_TOP_UNAVAILABLE_MESSAGE =
   "This folder is inside a repository whose top folder cannot be used from here (it lies outside the folder you have access to, belongs to another repository, or the server's root helper is older than this release). Open the Git panel in the repository's top folder.";
 
+/** The refusal of the same path calls when decideGitTop() cannot tell where
+ * they belong: git (or the root helper) was busy, did not answer in time, or
+ * failed in a way that is not git's own "no work tree" answer. Nothing ran;
+ * the same call a moment later can succeed. */
+export const GIT_TOP_UNKNOWN_REASON = "git_top_unknown";
+export const GIT_TOP_UNKNOWN_MESSAGE =
+  "Git is busy, did not answer in time or could not be started, so DeckTerm could not tell which folder this path belongs to. Nothing was changed. Try again in a moment.";
+
+/** git's own failure exit for `rev-parse` (its fatal error): the only answer
+ * that proves "there is no work tree to name" (a plain folder, inside a .git
+ * folder, a bare repository). The root helper refuses with 71 (its own die),
+ * 2 (its argument parser) or 1 (sudo, an uncaught error), a busy helper is
+ * 429 (the server's own slot limit) and a call killed at its time limit ends
+ * by a signal (143 for SIGTERM, 137 for SIGKILL); none of them is 128. */
+export const GIT_NO_WORK_TREE_EXIT = 128;
+
 /** The one rev-parse form decideGitTop() asks first, as fixed tokens (the
  * root helper allows exactly this form and the one-flag `--show-toplevel`).
  * It prints four lines: true or false (inside a work tree), the top folder,
@@ -157,18 +173,40 @@ function readTopForm(
  *   git names no top folder at all (not a repository, inside a .git folder,
  *   a bare or broken one), so git started there gives its own answer.
  * When the four-line call fails (a root helper older than this release, a
- * very old git) the one-flag form every helper version allows is asked once;
- * its answer must be one clean line that gitTopReldir() reads as the asked
- * folder (a comparison by spelling, accepted there), else refuse. `top` is
+ * very old git, a busy helper) the one-flag form every helper version allows
+ * is asked once; its answer must be one clean line that gitTopReldir() reads
+ * as the asked folder (a comparison by spelling, accepted there), else
+ * refuse. That one-flag call decides: only git's own failure exit
+ * (GIT_NO_WORK_TREE_EXIT, passed as `code`) starts in the asked folder; any
+ * other failure (busy, killed at its time limit, a signal, a refusal by the
+ * root helper, a thrown error, an answer without a code) cannot tell, and the
+ * decision refuses with `cannotTell` set, so the caller answers
+ * GIT_TOP_UNKNOWN_REASON instead of GIT_TOP_UNAVAILABLE_REASON. The confirming
+ * call at the top folder follows the same rule: git's own 128 or an answer
+ * that does not match is the known refusal, any other failure cannot tell. `top` is
  * git's top folder line when it read cleanly, else null; gitStatusRoot()
  * gives the folder the status route answers. This decides only the folder
  * git is started in; git itself still follows the repository's own
  * configuration. */
 export async function decideGitTop<T extends { root: string; reldir: string }>(
   git: T,
-  run: (at: T, args: string[]) => Promise<{ ok: boolean; output: string }>,
-): Promise<{ top: string | null; fromTop: boolean; start: T | null }> {
+  run: (
+    at: T,
+    args: string[],
+  ) => Promise<{ ok: boolean; output: string; code?: number }>,
+): Promise<{
+  top: string | null;
+  fromTop: boolean;
+  start: T | null;
+  cannotTell?: true;
+}> {
   const refuse = (top: string | null) => ({ top, fromTop: false, start: null });
+  const cannotTell = {
+    top: null,
+    fromTop: false,
+    start: null,
+    cannotTell: true as const,
+  };
   let first: { ok: boolean; output: string } | null;
   try {
     first = await run(git, [...GIT_TOP_FORM]);
@@ -177,13 +215,19 @@ export async function decideGitTop<T extends { root: string; reldir: string }>(
   }
   if (!first || !first.ok) {
     // The one-flag form, for a root helper older than this release.
-    let one: { ok: boolean; output: string };
+    let one: { ok: boolean; output: string; code?: number };
     try {
       one = await run(git, ["rev-parse", "--show-toplevel"]);
     } catch {
-      return { top: null, fromTop: false, start: git };
+      return cannotTell;
     }
-    if (!one.ok) return { top: null, fromTop: false, start: git };
+    if (!one.ok) {
+      // git itself says there is no work tree: git started in the asked
+      // folder gives its own answer. Anything else cannot tell.
+      return one.code === GIT_NO_WORK_TREE_EXIT
+        ? { top: null, fromTop: false, start: git }
+        : cannotTell;
+    }
     const lines = one.output.split("\n");
     if (lines.length !== 2 || lines[1] !== "" || /[\r\0]/.test(lines[0]!)) {
       return refuse(null);
@@ -216,19 +260,24 @@ export async function decideGitTop<T extends { root: string; reldir: string }>(
   else if (reldir.endsWith(`/${p}`)) topReldir = reldir.slice(0, -(p.length + 1));
   else return refuse(top); // the top folder lies above the granted root
   const atTop = { ...git, reldir: topReldir };
+  // The confirming call decides the move, so the same rule applies: git's
+  // own failure (128) or an answer that does not match is the known refusal;
+  // any other failure or a thrown error cannot tell.
+  let again: { ok: boolean; output: string; code?: number };
   try {
-    const again = await run(atTop, [...GIT_TOP_FORM]);
-    const there = again.ok ? readTopForm(again.output) : null;
-    if (
-      !there ||
-      !there.inside ||
-      there.prefix !== "" ||
-      there.top !== asked.top ||
-      there.gitDir !== asked.gitDir
-    ) {
-      return refuse(top);
-    }
+    again = await run(atTop, [...GIT_TOP_FORM]);
   } catch {
+    return cannotTell;
+  }
+  if (!again.ok && again.code !== GIT_NO_WORK_TREE_EXIT) return cannotTell;
+  const there = again.ok ? readTopForm(again.output) : null;
+  if (
+    !there ||
+    !there.inside ||
+    there.prefix !== "" ||
+    there.top !== asked.top ||
+    there.gitDir !== asked.gitDir
+  ) {
     return refuse(top);
   }
   return { top, fromTop: true, start: atTop };

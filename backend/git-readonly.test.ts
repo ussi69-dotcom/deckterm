@@ -355,7 +355,7 @@ describe("decideGitTop", () => {
       four("true", "/r", "repo/", "/r/repo/.git"), // a non-empty prefix
       four("false", "/r/repo", "", "/r/repo/.git"), // not inside a work tree
       { ok: true, output: "true\n/r/repo\n\n" }, // not four lines
-      { ok: false, output: "" }, // the call failed
+      { ok: false, output: "", code: 128 }, // the call failed
     ]) {
       const { run } = runner({
         [`repo/sub|${FOUR}`]: first,
@@ -420,7 +420,7 @@ describe("decideGitTop", () => {
     const calls: string[][] = [];
     const none = async (_at: unknown, args: string[]) => {
       calls.push(args);
-      return { ok: false, output: "" };
+      return { ok: false, output: "", code: 128 };
     };
     const d = await decideGitTop(asked, none);
     expect(d).toEqual({ top: null, fromTop: false, start: asked });
@@ -429,7 +429,12 @@ describe("decideGitTop", () => {
     const throwing = async () => {
       throw new Error("helper away");
     };
-    expect((await decideGitTop(asked, throwing)).start).toEqual(asked);
+    expect(await decideGitTop(asked, throwing)).toEqual({
+      top: null,
+      fromTop: false,
+      start: null,
+      cannotTell: true,
+    });
   });
 
   // An older root helper (or a very old git) refuses the four-line form and
@@ -479,5 +484,148 @@ describe("decideGitTop", () => {
       expect(d.fromTop).toBe(false);
       expect(d.start).toBeNull();
     }
+  });
+});
+
+// The last call that decides whether the panel's path calls may start in the
+// asked folder must be git's own answer that there is no work tree (exit
+// 128, git's failure exit for rev-parse: a plain folder, inside a .git
+// folder, a bare repository). A busy root helper (429), a call killed at its
+// time limit (signal exits 143 and 137), a refusal by the root helper itself
+// (71, sudo 1) or a thrown error cannot tell: the decision refuses instead of
+// starting git in a subfolder with a path meant from the top folder.
+describe("decideGitTop when git cannot tell", () => {
+  type Answer = { ok: boolean; output: string; code?: number };
+  const FOUR_ARGS = [
+    "rev-parse",
+    "--is-inside-work-tree",
+    "--show-toplevel",
+    "--show-prefix",
+    "--absolute-git-dir",
+  ];
+  const TOP_ARGS = ["rev-parse", "--show-toplevel"];
+  const asked = { root: "/r", reldir: "repo/sub" };
+  const CANNOT_TELL = {
+    top: null,
+    fromTop: false,
+    start: null,
+    cannotTell: true as const,
+  };
+  function answers(four: Answer | Error, top: Answer | Error) {
+    const calls: string[][] = [];
+    const run = async (_at: unknown, args: string[]) => {
+      calls.push(args);
+      const a = args.length === FOUR_ARGS.length ? four : top;
+      if (a instanceof Error) throw a;
+      return a;
+    };
+    return { run, calls };
+  }
+  const failed = (code: number) => ({ ok: false, output: "", code });
+
+  test("a root helper that is busy on both calls refuses", async () => {
+    const { run, calls } = answers(failed(429), failed(429));
+    const d = await decideGitTop(asked, run);
+    expect(d).toEqual(CANNOT_TELL);
+    expect(gitStatusRoot(d)).toBeNull();
+    expect(calls).toEqual([FOUR_ARGS, TOP_ARGS]);
+  });
+
+  test("a call killed at its time limit refuses", async () => {
+    for (const code of [143, 137]) {
+      const { run } = answers(failed(code), failed(code));
+      expect(await decideGitTop(asked, run)).toEqual(CANNOT_TELL);
+    }
+    // git said "no work tree" first, then the deciding call was killed.
+    const { run } = answers(failed(128), failed(143));
+    expect(await decideGitTop(asked, run)).toEqual(CANNOT_TELL);
+  });
+
+  test("a thrown error on the deciding call refuses", async () => {
+    const away = new Error("helper away");
+    expect(await decideGitTop(asked, answers(away, away).run)).toEqual(CANNOT_TELL);
+    expect(await decideGitTop(asked, answers(failed(128), away).run)).toEqual(
+      CANNOT_TELL,
+    );
+  });
+
+  test("a refusal by the root helper itself on the one-flag form refuses", async () => {
+    for (const code of [71, 2, 1, 127]) {
+      const { run } = answers(failed(71), failed(code));
+      expect(await decideGitTop(asked, run)).toEqual(CANNOT_TELL);
+    }
+    // An answer without an exit code cannot tell either.
+    const { run } = answers(failed(71), { ok: false, output: "" });
+    expect(await decideGitTop(asked, run)).toEqual(CANNOT_TELL);
+  });
+
+  test("git's own \"not a repository\" exit starts in the asked folder", async () => {
+    const { run, calls } = answers(failed(128), failed(128));
+    const d = await decideGitTop(asked, run);
+    expect(d).toEqual({ top: null, fromTop: false, start: asked });
+    expect(gitStatusRoot(d)).toBeNull();
+    expect(calls).toEqual([FOUR_ARGS, TOP_ARGS]);
+    // The four-line form refused by an older root helper, then git's own
+    // answer on the one-flag form: the same.
+    expect((await decideGitTop(asked, answers(failed(71), failed(128)).run)).start).toEqual(
+      asked,
+    );
+  });
+
+  // The confirming call (the four-line form at the top folder) decides the
+  // move: the same rule applies there.
+  function confirming(again: Answer | Error) {
+    const first = {
+      ok: true,
+      output: "true\n/r/repo\nsub/\n/r/repo/.git\n",
+      code: 0,
+    };
+    return async (at: { reldir: string }, _args: string[]) => {
+      if (at.reldir === "repo/sub") return first;
+      if (again instanceof Error) throw again;
+      return again;
+    };
+  }
+
+  test("a confirming call that is busy, killed, refused by the helper, without a code or thrown cannot tell", async () => {
+    for (const again of [
+      failed(429),
+      failed(143),
+      failed(137),
+      failed(71),
+      failed(1),
+      { ok: false, output: "" },
+      new Error("helper away"),
+    ]) {
+      expect(await decideGitTop(asked, confirming(again))).toEqual(CANNOT_TELL);
+    }
+  });
+
+  test("a confirming call that git itself fails with 128 stays the known refusal", async () => {
+    expect(await decideGitTop(asked, confirming(failed(128)))).toEqual({
+      top: "/r/repo",
+      fromTop: false,
+      start: null,
+    });
+  });
+
+  test("busy on the four-line form and a clean one-flag answer behaves as with an older root helper", async () => {
+    const atTop = { root: "/r", reldir: "repo" };
+    const top = { ok: true, output: "/r/repo\n", code: 0 };
+    const here = answers(failed(429), top);
+    expect(await decideGitTop(atTop, here.run)).toEqual({
+      top: "/r/repo",
+      fromTop: true,
+      start: atTop,
+    });
+    expect(here.calls).toEqual([FOUR_ARGS, TOP_ARGS]);
+    // From a subfolder the known top folder cannot be confirmed: the
+    // existing refusal, not "cannot tell".
+    const below = answers(failed(429), top);
+    expect(await decideGitTop(asked, below.run)).toEqual({
+      top: "/r/repo",
+      fromTop: false,
+      start: null,
+    });
   });
 });
