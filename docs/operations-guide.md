@@ -1,83 +1,53 @@
-# DeckTerm Operations Guide
+# DeckTerm operations guide
 
-## Purpose
+## In plain words
 
-This document describes the current operational model of DeckTerm as it exists today.
+This guide describes how the DeckTerm project runs its own development and
+production servers and its GitHub automation: the branches, the CI jobs, the
+"Deploy Main" workflow that delivers production, how releases are cut, and the
+checks to run. A server you install yourself follows
+`docs/install-dedicated-server.md` instead; its layout and the delivery chain
+are in `deploy/README.md`. The most important limit: a green workflow is not
+proof that production serves the new release; check `/api/health`.
 
-It covers:
-
-- repository branches
-- local server checkouts
-- systemd services
-- GitHub Actions
-- release layout
-- deployment and rollback
-
-## Branch and Environment Model
+## Branch and environment model
 
 Git model:
 
-- `feature/*` for isolated work
+- `feature/*` (also `fix/*` and `chore/*`) for isolated work
 - `dev` for integration
 - `main` for production
 
 Runtime model:
 
-- `4174` is development
-- `4173` is production
+- port `4174` is the development instance: a checkout on branch `dev`, run by
+  the user unit `deckterm-dev.service`, with its own state folder. All browser
+  tests run against it, never against production.
+- port `4173` is production: release folders under `<DEPLOY_ROOT>/prod`, served
+  through the link `<DEPLOY_ROOT>/prod/current` by the user unit
+  `deckterm.service`, with its settings in `<DEPLOY_ROOT>/shared/prod.env`.
+  `DEPLOY_ROOT` is the repository variable the deploy job uses (below).
 
-## Server Layout
+Development and production must never share a state folder or a tmux socket.
 
-### Development runtime
-
-- checkout: [`/home/deploy/deckterm_dev`](/home/deploy/deckterm_dev)
-- branch: `dev`
-- service: `deckterm-dev.service`
-
-### Production runtime
-
-Production is deployed into release directories and served through a stable symlink:
+Production's layout:
 
 ```text
-/home/deploy/apps/deckterm/
-├── incoming/
+<DEPLOY_ROOT>/
+├── incoming/<commit>/        an uploaded release before the driver copies it
 ├── prod/
-│   ├── current -> /home/deploy/apps/deckterm/prod/releases/<sha>
-│   ├── previous -> /home/deploy/apps/deckterm/prod/releases/<sha>
+│   ├── current -> releases/<commit>
+│   ├── previous -> releases/<commit>
 │   ├── releases/
-│   └── shared/
+│   └── shared/               schema contracts and the candidate's private folders
 └── shared/
-    └── prod.env
+    └── prod.env              production's settings file
 ```
 
-The production service reads:
-
-- code from `prod/current`
-- environment from `/home/deploy/apps/deckterm/shared/prod.env`
-
-The legacy checkout [`/home/deploy/deckterm`](/home/deploy/deckterm) is not the production runtime source anymore.
-
-## Systemd Services
-
-### Production
-
-Service file: [`/home/deploy/.config/systemd/user/deckterm.service`](/home/deploy/.config/systemd/user/deckterm.service)
-
-Key properties:
-
-- user-level systemd
-- working directory is the `current` release symlink
-- explicit Bun path in `ExecStart`
-- `TMUX_BACKEND=1`
-
-### Development
-
-Service file: `deckterm-dev.service`
-
-Key properties:
-
-- runs from [`/home/deploy/deckterm_dev`](/home/deploy/deckterm_dev)
-- used for all active browser testing on `4174`
+Both units are user units of the account that runs DeckTerm, with
+`KillMode=process` so the tmux server outlives a restart, an explicit Bun path in
+`ExecStart` and `TMUX_BACKEND=1`. Production's unit follows
+`deploy/systemd/deckterm.service`, apart from its own paths.
 
 ## Completion push notifications
 
@@ -89,7 +59,7 @@ Generate the key pair once:
 bun run push:vapid
 ```
 
-Store the resulting values in the runtime environment (production uses `/home/deploy/apps/deckterm/shared/prod.env`; development uses its service environment):
+Store the resulting values in the instance's settings file (on a server set up by the installer, `~/apps/deckterm/shared/.env`; this project's production server uses `<DEPLOY_ROOT>/shared/prod.env`):
 
 ```text
 DECKTERM_VAPID_PUBLIC_KEY=<publicKey>
@@ -102,11 +72,11 @@ The private key is a secret: do not commit it, paste it into issues, or rotate i
 **Rotating the key pair.** Run the release's tool against the environment file, then restart the service:
 
 ```bash
-bun /home/deploy/apps/deckterm/prod/current/scripts/rotate-vapid-keys.ts /home/deploy/apps/deckterm/shared/prod.env
+bun ~/apps/deckterm/current/scripts/rotate-vapid-keys.ts ~/apps/deckterm/shared/.env
 systemctl --user restart deckterm.service
 ```
 
-The tool keeps every other line and writes a mode-600 backup next to the file (`prod.env.vapid-backup-<UTC>`). It prints only the backup path and the first characters of the new public key, never a secret. A device whose notifications are allowed renews its subscription with the new key the next time it opens DeckTerm (`web/push-notifications.js`). Other devices enable push again in **Settings → Notifications**. Delete the backup once push works, because it holds the old private key.
+The tool keeps every other line and writes a mode-600 backup next to the file (`<settings file>.vapid-backup-<UTC>`). It prints only the backup path and the first characters of the new public key, never a secret. A device whose notifications are allowed renews its subscription with the new key the next time it opens DeckTerm (`web/push-notifications.js`). Other devices enable push again in **Settings → Notifications**. Delete the backup once push works, because it holds the old private key.
 
 After changing the runtime environment, restart the relevant service and verify `GET /api/notifications/push` reports `configured: true` while authenticated. On iPhone/iPad, add DeckTerm to the Home Screen, open that installed app, then enable push from its Settings; a normal Safari tab cannot receive background Web Push.
 
@@ -114,47 +84,55 @@ After changing the runtime environment, restart the relevant service and verify 
 
 ### CI
 
-Workflow: [`.github/workflows/ci.yml`](/home/deploy/deckterm_dev/.github/workflows/ci.yml)
+Workflow: [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
 
-Runs on:
+Runs on pushes to `main`, `dev`, `feature/**`, `fix/**` and `chore/**`, on pull
+requests to `main` and `dev`, and by hand. A newer run on the same branch cancels
+an older one. Four jobs, all on `ubuntu-24.04`:
 
-- pushes to `main`, `dev`, `feature/**`, `fix/**`, `chore/**`
-- PRs to `main` and `dev`
-
-Jobs:
-
-- `unit`
-- `smoke-e2e`
+| Job | Needs | What it does |
+|---|---|---|
+| `unit` | | Type check of `backend/` and of `scripts/`, the test census (every test file is in `test:unit`), the release metadata check (`package.json`'s version has a `CHANGELOG.md` heading), the build, the self-hosted browser assets check, the push-notification tests and `bun run test:unit`. |
+| `smoke-e2e` | `unit` | Starts DeckTerm on port 4174 as a development instance and runs the Playwright smoke suite (`bun run test:e2e:smoke`); 20 minutes at most. |
+| `isolation-e2e` | `unit` | `scripts/isolation-e2e/run.sh`: real Unix accounts, the root helper and per-user isolation, proving that one person cannot reach another person's files and terminals; 20 minutes at most. |
+| `fresh-install` | `unit` | `scripts/fresh-install-e2e/run.sh`: on the clean machine, a new account follows section 1 of `docs/install-dedicated-server.md` (Bun with the documented command, the root step as `install.sh` prints it, `install.sh`) and the result is checked; 20 minutes at most. |
 
 ### Deploy Main
 
-Workflow: [`.github/workflows/deploy-main.yml`](/home/deploy/deckterm_dev/.github/workflows/deploy-main.yml)
+Workflow: [`.github/workflows/deploy-main.yml`](../.github/workflows/deploy-main.yml)
 
-Behavior:
+Runs on every push to `main`, and by hand with a ref that must already be on
+`main`. One run at a time.
 
 1. verify-and-package
-   - install dependencies
-   - run unit tests
-   - start DeckTerm on `4174`
-   - run smoke E2E
-   - build release tarball
-2. deploy
-   - gated by `ENABLE_PROD_DEPLOY=1`
-   - downloads artifact
-   - copies it over SSH
-   - expands to incoming release directory
-   - runs deploy script on the server
+   - installs dependencies and tmux
+   - runs the push-notification and unit tests
+   - starts DeckTerm on `4174` and runs the smoke browser tests
+   - packages the commit with `git archive` as a workflow artifact
+2. deploy, only when the repository variable `ENABLE_PROD_DEPLOY` is `1` (otherwise
+   a job reports that deploy is disabled)
+   - runs in the GitHub environment `production`
+   - downloads the artifact and copies it over SSH, with the host key pinned
+   - unpacks it into `<DEPLOY_ROOT>/incoming/<commit>`
+   - runs the active release's `scripts/deploy_release.sh` on the server
 
 ### Promote Dev To Main
 
-Workflow: [`.github/workflows/promote-dev-to-main.yml`](/home/deploy/deckterm_dev/.github/workflows/promote-dev-to-main.yml)
+Workflow: [`.github/workflows/promote-dev-to-main.yml`](../.github/workflows/promote-dev-to-main.yml)
 
-Behavior:
+Started by hand. Creates or updates a pull request from `dev` (or another source
+ref) to `main`, and can turn on auto-merge for it.
 
-- creates or updates a promotion PR from `dev` to `main`
-- can optionally enable auto-merge
+### Release
 
-## GitHub Configuration
+Workflow: [`.github/workflows/release.yml`](../.github/workflows/release.yml)
+
+Runs on a pushed tag `v*`. Its `unit` job checks the tag against the version and
+the changelog and runs the unit gate; its `publish` job builds the archive,
+records the provenance attestation and creates the GitHub release. It deploys
+nothing (see "Versions and releases").
+
+## GitHub configuration
 
 ### Secrets of the `production` environment
 
@@ -183,24 +161,31 @@ of the new version tag and change both.
 
 ### Variables
 
-- `ENABLE_PROD_DEPLOY=1`
-- `DEPLOY_PORT`
-- `DEPLOY_ROOT`
-- `PROD_PORT`
-- `PROD_CANDIDATE_PORT`
-- `PROD_SERVICE`
+- `ENABLE_PROD_DEPLOY=1` turns the deploy job on
+- `DEPLOY_PORT` (default `22`)
+- `DEPLOY_ROOT`: the folder on the server that holds `incoming/`, `prod/` and
+  `shared/prod.env`. The workflow's default is one account's fixed folder, so
+  always set it.
+- `PROD_PORT` (default `4173`)
+- `PROD_CANDIDATE_PORT` (default `4273`)
+- `PROD_SERVICE` (default `deckterm.service`)
 
-### Branch protections
+### Branch protection
 
-Recommended model (`scripts/configure_github_branch_protection.sh` applies it):
+`scripts/configure_github_branch_protection.sh` applies it to `dev` and `main`
+(it needs `GITHUB_PERSONAL_ACCESS_TOKEN` or `GITHUB_TOKEN`):
 
-- `dev`
-  - PR required
-  - `unit`, `smoke-e2e` and `isolation-e2e` required
-- `main`
-  - PR required
-  - `unit`, `smoke-e2e` and `isolation-e2e` required
-  - one approval required
+- both branches
+  - required checks `unit`, `smoke-e2e` and `isolation-e2e`, on a branch that is
+    up to date with its base
+  - changes through a pull request; stale approvals are dismissed
+  - every conversation resolved
+  - no force pushes, no branch deletion
+  - the rules do not bind repository administrators (`enforce_admins` off)
+- `dev`: no approval needed (`DEV_REVIEW_COUNT`, default 0)
+- `main`: one approval (`MAIN_REVIEW_COUNT`, default 1)
+
+The `fresh-install` job is not a required check.
 
 ## Deployment Script Behavior
 
@@ -246,20 +231,21 @@ Important hardening already in place:
 
 ## Rollback
 
-Rollback script: [active release rollback script](/home/deploy/apps/deckterm/prod/current/scripts/rollback_release.sh)
+Rollback script: `scripts/rollback_release.sh` of the active release.
 
-The script checks the target and current schema contracts before it changes a symlink. A
-missing or incompatible contract fails without opening live state. It then verifies the
-exact rollback release identity; a failed rollback restores and verifies the original
-release.
-
-Example:
+The script checks the target and current schema contracts before it changes a
+link. A missing or incompatible contract fails without opening live state. It
+then verifies the exact rollback release identity; a failed rollback restores and
+verifies the original release.
 
 ```bash
-DEPLOY_ROOT=/home/deploy/apps/deckterm/prod \
+DEPLOY_ROOT=<DEPLOY_ROOT>/prod \
 SYSTEMD_SERVICE=deckterm.service \
-bash /home/deploy/apps/deckterm/prod/current/scripts/rollback_release.sh
+bash <DEPLOY_ROOT>/prod/current/scripts/rollback_release.sh
 ```
+
+A server set up by the installer uses `scripts/rollback.sh` instead
+(`docs/install-dedicated-server.md`, section 5).
 
 ## Versions and Releases
 
@@ -302,12 +288,11 @@ copy, removes group and other write permission from the copy, installs nothing f
 the release before anything changes when a file is missing, extra or different. On its own the manifest catches an
 incomplete or damaged copy and a file changed without its manifest line; someone who can write the unpacked folder can
 change a file and its line together. Against that the driver takes `RELEASE_MANIFEST_SHA256`, the SHA-256 of
-`MANIFEST.sha256` as it is in the archive whose checksum was verified (the planned upgrade command computes it and
-passes it); with it, both checks also require the manifest itself to match.
+`MANIFEST.sha256` as it is in the archive whose checksum was verified (`scripts/upgrade.sh` computes it and passes it); with it, both checks also require the manifest itself to match.
 
 To build an archive locally: `bun run scripts/build-release.ts --commit <commit> --out <empty folder>`.
 
-## Validation Commands
+## Validation commands
 
 ### Local development validation
 
@@ -326,55 +311,56 @@ systemctl --user status deckterm-dev.service
 systemctl --user status deckterm.service
 ```
 
-`/api/health` returns a `release` field: the deployed release id (commit SHA) in
-production, or `"dev"` for a local checkout. To confirm prod is serving the
-expected build without trusting the CI badge:
+`/api/health` returns a `release` field: the release id (the commit on
+production, read from the release's `RELEASE_ID` file), or `"dev"` for a local
+checkout. To confirm production serves the expected build without trusting the
+CI badge:
 
 ```bash
 curl -s http://127.0.0.1:4173/api/health | grep -o '"release":"[^"]*"'
-readlink /home/deploy/apps/deckterm/prod/current   # should end in the same SHA
+readlink <DEPLOY_ROOT>/prod/current   # should end in the same commit
 ```
 
-## Known Operational Notes
+## Known operational notes
 
-- Production now deploys cleanly from `main` via GitHub Actions
-- `deckterm.service` is the production service name
-- browser tests target `4174`
-- stale local git checkouts can exist without affecting runtime because production runs from release directories
-- **A green `Deploy Main` run now means prod is actually serving the new build.**
-  The deploy verifies `/api/health` reports the promoted release id and fails
-  (with automatic rollback) otherwise. Before this guarantee was added, a deploy
-  could silently roll back while the job stayed green.
-- History (2026-05): prod was stuck ~17 days on an old build because `bun run
-start` leaked its server child onto the candidate port; that stale process
-  answered the candidate health probe, so every deploy "passed" the gate, then
-  failed live promotion and rolled back behind a green badge. Fixed by killing
-  the candidate process tree, gating on a free candidate port, and verifying the
-  served release id. If a deploy ever fails with "Candidate port ... already in
-  use", a candidate leaked — `kill` the PID on `PROD_CANDIDATE_PORT` (it is not
-  the live server, which is on `PROD_PORT`).
+- Production deploys from `main` through GitHub Actions; it does not run from a
+  live checkout, so a stale local checkout does not affect it.
+- `deckterm.service` is the production unit; browser tests target `4174`.
+- **A green `Deploy Main` run means production serves the new build.** The deploy
+  verifies that `/api/health` reports the promoted release id and fails (with
+  automatic rollback) otherwise.
+- If a deploy fails with "Candidate port ... already in use", a candidate process
+  leaked: stop the process listening on `PROD_CANDIDATE_PORT` (it is not the live
+  server, which listens on `PROD_PORT`). Such a leaked process once answered the
+  candidate health check, so deploys passed the gate and then rolled back behind
+  a green badge; the free-port check and the release-id check now stop that.
 
-## Recommended Team Workflow
+## Recommended team workflow
 
 1. Work in `feature/*` or directly on `dev`
-2. Validate behavior on `4174`
+2. Check the behaviour on `4174`
 3. Merge to `dev`
 4. Promote `dev` to `main`
-5. Let `Deploy Main` verify and deploy automatically
+5. Let `Deploy Main` verify and deploy
 
-## Security and Multiuser Isolation Model
+## Security and multi-user isolation
 
-### Multiuser Permissions
+DeckTerm checks every terminal, file and git request against its own users, roles
+and grants:
 
-DeckTerm enforces multiuser boundaries at the **application level**:
+- Each terminal session belongs to the person who created it. Attaching to it
+  requires being its owner; a `terminal.attach` grant counts only on a session
+  that belongs to no person (its recorded owner has no user row). Writing to it
+  follows the same rule with `terminal.write`.
+- The roles `owner` and `admin` see everyone's sessions in Settings, Users and
+  can end one, but cannot open, read or type into another person's session.
 
-- Each terminal session (`terminal_sessions`) is owned by a specific user identity resolved via Cloudflare Access (`sub`).
-- Attaching to a terminal session requires being its owner. A `terminal.attach` scoped grant counts only on a session that belongs to no person (its recorded owner has no user row); on another person's session it is ignored.
-- Writing to a terminal session (sending input) follows the same rule with `terminal.write`.
-- The roles `owner` and `admin` see everyone's sessions in Settings, Users and can end one, but cannot open, read or type into another person's session (`docs/plans/2026-12-12-admin-see-and-end-design.md`).
-
-### OS-Level Isolation Disclaimer
-
-> ⚠️ **IMPORTANT SECURITY NOTICE:** DeckTerm's multiuser permissions isolate access within the application layer. However, under the hood, all terminal processes and tmux sessions are executed by the **same Unix user** (e.g. `deploy`) running the Bun/Hono server.
->
-> Therefore, DeckTerm **does not provide OS-level containerization or process/file sandbox isolation** between different users' sessions. Any user with interactive shell access (`terminal.write`) can inspect other processes or access files owned by this Unix account. For multi-tenant hosting with strong security boundaries, you must use separate container/VM deployments or different OS-level Unix accounts.
+That is a boundary inside the application only. **Without per-user isolation**,
+every terminal and tmux session runs as the one Unix account DeckTerm runs
+under, so anyone who can type into a terminal can reach other people's
+processes and files under that account; DeckTerm therefore adds no second
+person unless a trusted team is declared (`DECKTERM_TRUSTED_TEAM=1`). **With
+per-user isolation** (`DECKTERM_OS_ISOLATION=1`) each person's terminals, files,
+git and search run as their own Unix account through a root helper. What that
+protects, what it does not, and what is unavailable under it:
+`docs/security-model.md`.

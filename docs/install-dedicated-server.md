@@ -1,56 +1,110 @@
-# Install DeckTerm On A Dedicated Server
+# Install DeckTerm on a dedicated server
 
-This guide describes a conservative production-style install where DeckTerm is
-reachable only through Cloudflare Access, Cloudflare Tunnel, or a local reverse
-proxy. Do not expose the Bun server directly to the public internet. Section 8
-adds company sign-in with Microsoft Entra ID, for a server people reach through
-nginx without Cloudflare.
+## In plain words
 
-There are two ways to install. Section 1, one command, is the supported one.
-Section 2 does the same by hand, for people who want to see or change each step.
+DeckTerm is a terminal workspace you open in a browser; this guide puts it on a
+Linux server of your own with one command, `scripts/install.sh`. At the end
+DeckTerm runs as a background service under an ordinary account, people reach it
+through Cloudflare Access (or, with section 8, through company sign-in with
+Microsoft Entra ID), and you become its owner by pasting a one-time token into
+the page. Later sections show backups, upgrades, rollback and removal. The most
+important limit: without per-user isolation (section 7) every shell runs as that
+one account, so give access only to people you would trust with it.
+
+## Words used in this guide
+
+- **Service account**: the ordinary Unix account DeckTerm runs under, for
+  example an account named `deckterm` that runs nothing else. Never root.
+- **Root step**: the one short script (`scripts/install-root.sh`) that needs root.
+  An administrator runs it once; the installer only prints it.
+- **Settings file**: `~/apps/deckterm/shared/.env` of the service account, mode
+  0600. The service reads its settings from it.
+- **State folder**: where DeckTerm keeps its database, the setup token file and
+  its tmux sockets (default `~/.deckterm`, mode 0700).
+- **Release**: one installed copy of the program in
+  `~/apps/deckterm/releases/<release id>`. The link `~/apps/deckterm/current`
+  names the one that runs.
+- **Release driver**: `scripts/deploy_release.sh`, which copies a release, tries
+  it on a spare port and switches to it only when it answers.
+- **Setup token**: a one-time secret DeckTerm writes into a file in the state
+  folder while nobody owns the server. Whoever pastes it into the page becomes
+  the owner.
+- **First-run card**: the card "Finish setting up this server" that the empty
+  DeckTerm page shows until the server has an owner.
+- **Per-user isolation**: a mode in which each person's shells, files, git and
+  search run as that person's own Unix account (section 7).
+- **Root helper**: the small root-owned program that per-user isolation uses to
+  start work as each person's account. The code and its messages also call it the
+  launch broker.
+- **Trusted team**: a declaration, `DECKTERM_TRUSTED_TEAM=1`, that several people
+  may share the service account while per-user isolation is off.
+
+## What you end up with
+
+```text
+~/apps/deckterm/
+├── releases/<release id>/   one folder per installed release
+├── current -> releases/<release id>    the release the service runs
+├── previous -> releases/<release id>   the one before it, for rollback
+└── shared/
+    ├── .env                 the settings file (mode 0600)
+    ├── install.json         what the installer installed (no secrets)
+    └── schema-contracts/    one small file per release, read before a rollback
+~/.config/systemd/user/deckterm.service   the service unit
+~/.deckterm/                 the state folder (mode 0700)
+```
+
+DeckTerm listens only on `127.0.0.1`, on the first free port from 4173 unless you
+choose one. The service starts at boot and keeps running after you log out.
+Terminal sessions live in tmux, so they survive a restart of the service, but not
+a reboot of the machine.
 
 ## 1. Install with one command
 
-DeckTerm runs as an ordinary account on the server, the **service account** (for
-example an account named `deckterm` that runs nothing else), never as root.
-The installer, `scripts/install.sh`, runs as that account. The few things that
-need root are one short script an administrator runs once, the **root step**.
+### 1.1 What you need first
 
-### What you need first
-
-- A Linux server with systemd (Ubuntu 24.04 is what DeckTerm is tested on), the
-  service account, and someone who can run one command as root. When the
-  service account does not exist yet, that person makes it:
+- A Linux server with systemd. DeckTerm is tested on Ubuntu 24.04; the root step
+  installs packages with `apt-get` (on another distribution, install `tmux`,
+  `curl` and `rsync` yourself first).
+- Someone who can run commands as root once, for the root step.
+- The service account. When it does not exist yet, that person makes it:
 
   ```bash
   sudo useradd --create-home --shell /bin/bash deckterm
   ```
-- Bun, at exactly the version in the file `.bun-version`, installed as the
-  service account in its home folder (`~/.bun`), because the service unit starts
-  `~/.bun/bin/bun`. The documented command, for the version in `.bun-version`
-  (1.3.5 at the time of writing), run as the service account:
+
+- Bun, the JavaScript runtime DeckTerm runs on, at exactly the version in the
+  file `.bun-version` of the release, installed as the service account in its
+  home folder (`~/.bun`), because the service unit starts `~/.bun/bin/bun`. The
+  documented command (https://bun.com/docs/installation), for the version in
+  `.bun-version` (1.3.5 at the time of writing), run as the service account:
 
   ```bash
   curl -fsSL https://bun.com/install | bash -s "bun-v1.3.5"
   ```
 
-  The installer checks the version and prints this command when Bun is missing;
-  it never downloads or runs anything itself. Bun's install script needs
-  `unzip`; a minimal server may lack it (`sudo apt-get install -y unzip`).
-- For Cloudflare Access (the default): the Zero Trust team name, and the Access
-  application's audience tag (Zero Trust > Access controls > Applications > the
-  application's "Application Audience (AUD) Tag"). The public address people
-  will open, such as `https://deckterm.example.com`.
+  Bun's install script needs `unzip`; a minimal server may lack it
+  (`sudo apt-get install -y unzip`). The installer checks the version and prints
+  this command when Bun is missing or different; it never downloads anything
+  itself.
+- For Cloudflare Access (the default way people sign in): a Cloudflare Zero
+  Trust account with its team name, a self-hosted Access application for the
+  address people will open, and that application's audience tag (Zero Trust >
+  Access controls > Applications > the application's "Application Audience (AUD)
+  Tag").
+- The public address people will open, such as `https://deckterm.example.com`,
+  and a way for it to reach the server: usually a Cloudflare Tunnel (1.5).
 
-### Run it
+### 1.2 Start the installer
 
-As the service account, from a checkout (or an unpacked release). Log in as
-that account itself, for example over SSH: the installer needs the account's
-own systemd (`systemctl --user`), which a login starts. `su` and `sudo -u`
-start none; there the account's systemd is reachable only once the root step
-has turned lingering on (it starts a few seconds later) and with
-`XDG_RUNTIME_DIR=/run/user/$(id -u)` set, which is how the CI test runs the
-installer.
+Log in as the service account itself, for example over SSH. The installer needs
+the account's own systemd (`systemctl --user`), which a login starts; `su` and
+`sudo -u` start none. (There the account's systemd is reachable only once the
+root step has turned lingering on, a few seconds later, and with
+`XDG_RUNTIME_DIR=/run/user/$(id -u)` set, which is how the project's own CI test
+runs the installer.)
+
+Get the program and start the installer:
 
 ```bash
 git clone https://github.com/ussi69-dotcom/deckterm.git
@@ -59,424 +113,399 @@ bash scripts/install.sh --public-origin https://<public host name> \
   --cf-team <team name> --cf-aud <AUD tag>
 ```
 
-First the installer looks at the machine and lists **every** problem it finds at
-once, before it writes anything. On a new machine it usually stops at the root
-step and prints it. Without `--isolation` the root script needs nothing else
-from the release, so the printed step first copies that one file to a place only
-root can write; read the copy, then run it:
+What you should see: the installer looks at the machine and lists every problem
+it finds at once, before it writes anything. On a new machine it usually stops
+and prints the root step (1.3). Fix anything else it names, and run it again.
+`bash scripts/install.sh --help` lists the options (also in "Installer options"
+below).
+
+### 1.3 The root step
+
+DeckTerm itself never runs as root, but a few things on a new machine need root:
+the packages `tmux`, `curl` and `rsync`, "lingering" for the service account
+(so its systemd starts at boot and keeps DeckTerm running after logout), and an
+exemption that stops unattended upgrades from restarting DeckTerm (a restart by
+needrestart would end every session; see 9.2). The installer prints these lines;
+run them as an administrator:
 
 ```bash
-sudo install -o root -g root -m 0700 /path/to/deckterm/scripts/install-root.sh /root/deckterm-install-root.sh
+sudo install -o root -g root -m 0700 <checkout>/scripts/install-root.sh /root/deckterm-install-root.sh
 sudo less /root/deckterm-install-root.sh
 sudo bash /root/deckterm-install-root.sh --user <service account>
 ```
 
-This way the file root runs is the file you read: the service account can change
-its own checkout, but not the copy in `/root`.
+The first line copies the one script to a place only root can write, so the file
+root runs is the file you read: the service account can change its own checkout,
+but not the copy in `/root`. The root step does exactly this, and nothing else:
 
-The root step (`scripts/install-root.sh`) does exactly this, and nothing else:
+1. installs `tmux`, `curl` and `rsync` from the distribution when one is missing;
+2. runs `loginctl enable-linger <service account>`;
+3. writes `/etc/needrestart/conf.d/deckterm.conf` from text inside the script
+   (the same text as `deploy/needrestart/deckterm.conf`);
+4. only with `--isolation`: installs the root helper for per-user isolation
+   (section 7).
 
-1. installs the distribution packages `tmux`, `curl` and `rsync` when one is
-   missing;
-2. `loginctl enable-linger <service account>`, so the service starts at boot and
-   keeps running after logout;
-3. writes `/etc/needrestart/conf.d/deckterm.conf`, so unattended upgrades never
-   restart DeckTerm (see 4b); the text is inside the script, so nothing the
-   service account can change is copied into a place root reads;
-4. only with `--isolation`: runs `scripts/broker/install-broker.sh` for per-user
-   isolation.
+What you should see: one line per step, ending with "Root step done for <service
+account>. Now run, as <service account>: bash scripts/install.sh with the same
+options as before." It is safe to run twice.
 
-It is safe to run twice. After it, run `install.sh` again with the same options.
-Or add `--sudo`: the installer then shows the two lines above and runs exactly
-them with `sudo` (it copies the script to `/root`, then runs that copy, so root
-never runs a file the service account can still change), and runs nothing else
-as root. Use `--sudo` only where the service account is already trusted with
-root (it must be allowed to run `sudo` anyway); for any other account, run the
-lines yourself as above, after reading the copy.
+Instead of running the lines yourself you can add `--sudo` to the installer: it
+shows the same two lines (the copy and the run) and runs exactly them with
+`sudo`, and nothing else as root. Use `--sudo` only where the service account is
+already trusted with root.
 
 With `--isolation` the root step installs programs that root will run, so it
-must run from a copy of the release that only root can write: the script, the
-`scripts/broker` folder and everything in it, and every folder above it must be
-owned by root and not writable by group or others. Otherwise it refuses and
-changes nothing. Fetch the release as root into a root-owned folder (for example
-`/usr/local/src/deckterm`), check it there, and run that copy's
-`scripts/install-root.sh` with the same arguments. `--sudo` cannot do this for
-you, so the installer refuses `--sudo` when this root step is still needed.
+must run from a copy of the release that only root can write (section 7); the
+installer then prints one line for that copy and refuses `--sudo`.
 
-When the machine is ready, the installer prints its steps and carries them out:
+### 1.4 Run the installer again
+
+Run the same command as in 1.2. When the machine is ready, the installer prints
+its steps and carries them out:
 
 1. creates `~/apps/deckterm/shared` and the state folder (both mode 0700);
-2. writes the settings file `~/apps/deckterm/shared/.env` (mode 0600) and checks
-   it with DeckTerm's own start-up check;
-3. copies the unit `deploy/systemd/deckterm.service` to
-   `~/.config/systemd/user/`, reloads the account's systemd and enables the unit
-   without starting it;
-4. installs the first release with the release driver's `--first-install`
-   (`deploy/README.md`, "First install on an empty server"): a trial start on a
-   spare port, then the service;
-5. records what it installed in `~/apps/deckterm/shared/install.json` (mode 0600):
-   the version, the port, the trial port, the unit name, the publish mode, the
-   tmux it found, the time, and each file it created (its path, size and
-   SHA-256). Nothing else, and no secret;
-6. prints the address to open and the command that shows the one-time setup
-   token. Open the address, paste the token into the setup card, and you are the
-   server's owner. The token itself is never printed by the installer.
+2. writes the settings file (mode 0600) and checks it with DeckTerm's own
+   start-up check;
+3. copies the unit `deploy/systemd/deckterm.service` unchanged to
+   `~/.config/systemd/user/`, reloads the account's systemd and enables the unit;
+4. installs the first release with the release driver's `--first-install`: a
+   trial start on a spare port (4273 to 4299), then the service on its port;
+5. records what it installed in `~/apps/deckterm/shared/install.json` (mode
+   0600): the release, the port, the trial port, the unit name, the publish
+   mode, the tmux it found, the time and each file it created with its size and
+   SHA-256. No secret.
+
+What you should see at the end:
+
+```text
+DeckTerm is installed and running: unit deckterm.service, port 4173 on 127.0.0.1.
+Next:
+  1. Make https://<public host name> reach 127.0.0.1:4173 (your Cloudflare tunnel and Access application), then open https://<public host name> in a browser.
+  2. Paste the one-time setup token into the setup card. To see it, run as <service account> in a terminal on this server:
+       cd ~/apps/deckterm/current && env -i HOME="$HOME" PATH="$PATH" ~/.bun/bin/bun --env-file="$HOME/apps/deckterm/shared/.env" scripts/setup-token.ts --show
+     Each run writes a new token, valid for one hour, and prints it only to a terminal.
+```
 
 If a step fails before the release is live, the installer removes what that run
-created (and only that) and says what it removed. It keeps, and names, a file
-that is no longer the one it created, and anything below a folder that another
-account can change by then. Run it again after fixing the
-problem. A run on a machine that is already installed says "Nothing to do" and
+created (and only that) and says what it removed. Fix the problem and run it
+again. A run on a machine that is already installed says "Nothing to do" and
 changes nothing.
 
-### Options
+### 1.5 Make the public address reach DeckTerm
+
+DeckTerm listens only on `127.0.0.1`; something on the same server must carry
+the public address to that port. The installer offers two ways people sign in,
+and both use a Cloudflare Tunnel:
+
+- **`cloudflare-access` (the default).** Cloudflare Access asks people to sign
+  in, and DeckTerm itself checks Cloudflare's signed token on every request,
+  against the team name and audience tag you gave. In the Zero Trust dashboard:
+  create a self-hosted Access application for the public address, add a policy
+  for the people who may use it, and route the tunnel's host name to
+  `http://127.0.0.1:<port>`. `deploy/cloudflared/config.example.yml` is an
+  example tunnel configuration.
+- **`cloudflare-tunnel`, for one person only**
+  (`--publish-mode cloudflare-tunnel --single-tenant`). DeckTerm trusts the
+  e-mail header the tunnel adds and checks no token itself, so it is safe only
+  for a single person, with DeckTerm reachable solely through the tunnel. It
+  cannot be combined with per-user isolation.
+
+For company sign-in behind your own reverse proxy (nginx), see section 8.
+
+### 1.6 Become the owner: the first-run card and the setup token
+
+Open the public address. After Cloudflare's sign-in, DeckTerm shows the
+first-run card, "Finish setting up this server", which asks for the one-time
+setup token. Get the token by running the command the installer printed, as the
+service account, in a terminal on the server:
+
+```bash
+cd ~/apps/deckterm/current && env -i HOME="$HOME" PATH="$PATH" ~/.bun/bin/bun --env-file="$HOME/apps/deckterm/shared/.env" scripts/setup-token.ts --show
+```
+
+It writes a new token into `bootstrap-token` in the state folder and prints the
+file, its expiry and the token. Paste the token into the card and choose "Finish
+setup": you are the server's owner, and DeckTerm opens.
+
+The token rules:
+
+- The token makes whoever pastes it the owner, so it is kept only in the token
+  file (mode 0600, in the 0700 state folder). The installer and the release driver
+  never print it, and `--show` prints it only to a terminal, never into a pipe, a
+  file or a log. Without `--show` the command prints only the file's path, and
+  you read it with `cat`.
+- A token is valid for one hour after it is written (the service setting
+  `DECKTERM_BOOTSTRAP_TOKEN_TTL_MS` changes that). Each run of the command
+  writes a new token and the previous one stops working. A restart of DeckTerm
+  also writes a new one while nobody owns the server, and the service log names
+  the file and its expiry: `journalctl --user -u deckterm.service | grep setup`.
+- Once the server has an owner, the command refuses: no further token is
+  written. To give the owner role to someone else later, see
+  `docs/upgrade-and-backup-runbook.md`, section 6.
+
+With `--owner-email <address>` (Cloudflare Access only) no token is used: the
+person who signs in with that address sees "Finish setup as <address>" on the
+card and becomes the owner with one click.
+
+### 1.7 Check that it works
+
+On the server, as the service account:
+
+```bash
+curl -s http://127.0.0.1:4173/api/health
+cd ~/apps/deckterm/current && PATH="$HOME/.bun/bin:$PATH" bash scripts/doctor.sh --unit deckterm.service
+```
+
+Use your port instead of 4173. The health answer is one line of JSON with
+`"status":"ok"`, the `version`, the `release` the service runs, the number of
+terminals and the uptime. The doctor (the command-line health check) reads the
+settings file the unit names and the unit's own settings, and prints every
+problem in one run, one line each (`OK:`, `WARN:` or `FAIL:`); it exits 1 when a
+line is `FAIL:`. It checks the configuration with the same rules the server uses
+at start-up, example values left from `.env.example`, the tools the publish mode
+needs, tmux 3.4 or newer, the unit's `NoNewPrivileges=` setting, and the running
+server (found through `runtime.json` in the state folder). It never prints a
+secret and writes no file. In the browser, More → Setup → Run Doctor shows the
+same checks.
+
+From the public address, check that:
+
+- a browser that is not signed in stops at Cloudflare Access;
+- a signed-in browser loads DeckTerm, and typing in a terminal works (this proves
+  the WebSocket passes the tunnel);
+- the Files and Git panels open only folders under `ALLOWED_FILE_ROOTS`.
+
+### Installer options
 
 | Option | What it does |
 |---|---|
 | `--public-origin https://host` | The address people open (required). |
-| `--publish-mode cloudflare-access` | The default: DeckTerm checks Cloudflare Access's signed token itself; needs `--cf-team` and `--cf-aud`. |
-| `--publish-mode cloudflare-tunnel --single-tenant` | DeckTerm trusts an e-mail header the tunnel adds. For one person only, so it needs `--single-tenant`, and it cannot be combined with `--isolation`. |
-| `--port <port>` | The local port. Without it, the first free port from 4173. A port in use is refused. |
+| `--publish-mode cloudflare-access` | The default. Needs `--cf-team` and `--cf-aud`. |
+| `--publish-mode cloudflare-tunnel --single-tenant` | For one person only (1.5). Not with `--isolation`. |
+| `--port <port>` | The local port. Without it, the first free port from 4173 to 4199. A port in use is refused. |
 | `--state-dir <absolute folder>` | The state folder. Default `~/.deckterm`. It must be new or empty. |
 | `--allowed-roots <folder,folder>` | Folders the Files and Git panels may use. Default: the home folder. |
 | `--owner-email <address>` | Cloudflare Access only: that account finishes setup with one click, no token. |
-| `--with-backup` | Installs the daily backup timer (`deploy/systemd/deckterm-backup.*`); with another state folder it adds a drop-in that names it. |
-| `--isolation` | Per-user isolation: adds the launch broker to the root step. Turn it on with `DECKTERM_OS_ISOLATION=1` after the first owner exists; DeckTerm refuses isolation while nobody owns the server. |
-| `--sudo` | Runs the two printed root-step lines with `sudo` (copy the root script to `/root`, then run the copy), after showing them. |
+| `--with-backup` | Installs the daily backup timer (section 3). |
+| `--isolation` | Per-user isolation: adds the root helper to the root step (section 7). |
+| `--sudo` | Runs the two printed root-step lines with `sudo`, after showing them. |
+| `--uninstall [--purge]` | Removes the install (section 6). |
+| `--adopt` | Registers an install that was set up by hand (section 11). |
 
 The installer always binds DeckTerm to `127.0.0.1` and never changes a firewall.
-It refuses, among others: running as root; a placeholder value (such as
-`your-team-name` or an `example.com` address); an unknown publish mode; a value
-with `$`, a backtick, a quote, a backslash, a line break or " #" (systemd and
-Bun read such values differently, and no setting needs them); a port, state
-folder or unit that another install uses; and anything left from an earlier
-install. To register an install that was set up by hand, use `--adopt`: it
-records the install in `install.json` and writes nothing into its state folder.
-From then on `--uninstall` treats it as the installer's own: `--adopt` followed by
-`--uninstall` removes that install's unit, links and release folders (never its
-state folder, which must not lie inside them).
+Section 10 lists what it refuses.
 
-It also refuses folders that another account on the server could change.
-`~/.config`, `~/.config/systemd` and `~/.config/systemd/user` may be writable by
-their group only when that group is the account's own private group: its primary
-group, with no other member in `/etc/group` and no other account in `/etc/passwd`
-that has it as its primary group. The installer reads those two local files, not
-a directory service such as LDAP, so a group it does not find there counts as
-not private. Otherwise it names the folder and refuses (the fix:
-`chmod g-w <folder>`). Every folder above the state folder,
-`~/apps/deckterm/releases` and `~/apps/deckterm/shared`, up to `/`, must be
-owned by root or the service account and not writable by group or others (the
-account's private group is fine); a shared temporary folder such as `/tmp` is
-not, so a state folder under it is refused. It checks these folders again right
-before `--uninstall` removes anything and before a failed run removes what it
-created. A link on the way is followed one step at a time, and every folder it
-passes through is checked too; more than 40 links in a row are refused. It does
-not read access control lists (ACLs), so a folder that an ACL opens to another
-account is not detected: keep ACLs off these folders. The group files are read
-as they are now, but a session that is already running keeps the groups it
-started with: after you remove somebody from the service account's group, end
-that person's sessions before you install or uninstall.
+## 2. Where things live, and changing a setting
 
-The release you install from is checked the same way. `scripts/install-root.sh`
-(which the root step copies and runs as root) and the unit files in
-`deploy/systemd/` that the installer installs must be plain files (not links)
-owned by root or the service account, not writable by others, and writable by
-their group only when it is the account's private group; so must every folder on
-the way to them. Otherwise the installer names the file or folder, says who can
-write it and the command that fixes it (`chmod o-w`, `chmod g-w` or `chown`),
-and refuses; it then prints no root step to run. With `--sudo` it checks the root script once more right before the copy.
+- The settings file `~/apps/deckterm/shared/.env` holds every setting
+  (`README.md`, "Configuration", lists them). To change one, edit the file and
+  run `systemctl --user restart deckterm.service`. If the service does not come
+  back, `journalctl --user -u deckterm.service` lists every setting to fix, and
+  the doctor (1.7) shows the same.
+- The state folder (`DECKTERM_STATE_DIR`, default `~/.deckterm`) holds the
+  database `deckterm.db` with users, grants and the audit log, the setup token
+  file while nobody owns the server, `runtime.json` (the port the running server
+  bound), the tmux sockets and their transcripts under `tmux/`, and backups under
+  `backups/`. Keep it private (mode 0700) and include it in your own server
+  backups.
+- `~/apps/deckterm/shared/install.json` is the installer's record; `upgrade.sh`,
+  `rollback.sh` and `--uninstall` read the port and unit from it.
+- The service's log: `journalctl --user -u deckterm.service`.
 
-Before it installs a release (every install, and `--adopt` when there is no
-`current` link yet), it also checks everything the release driver copies, that
-is, the whole checkout except what the driver leaves out (`.git`, `node_modules`,
-`.env` files and test output). Every folder and file must be owned by root or
-the service account and not writable by others (by its group only when that
-group is the account's private one); a link must stay inside the release;
-anything else is refused. The installer names the first five problems and gives
-one command that fixes the usual case, such as `chmod -R o-w <release>`. Not
-covered: the packages in `node_modules`, which the release driver installs into
-the new release from the package registry (`bun install --frozen-lockfile
---ignore-scripts`, the versions pinned in `bun.lock`), and a change the service
-account itself makes to the checkout between the check and the copy.
+## 3. Backups and restore
 
-### Remove it
+A backup is a consistent copy of the state database, taken while the service
+runs, checked with SQLite's integrity check, and described by a manifest file
+(`deckterm-<time>.manifest.json`) with the size and SHA-256 of each file. Backups
+go into `backups/` in the state folder (mode 0700); the newest 7 are kept
+(`DECKTERM_BACKUP_KEEP`). Users' own home folders are not part of it.
+
+**Daily, automatically.** Install with `--with-backup`, or later copy
+`deploy/systemd/deckterm-backup.service` and `deckterm-backup.timer` unchanged to
+`~/.config/systemd/user/` and run
+`systemctl --user daemon-reload && systemctl --user enable --now deckterm-backup.timer`.
+The timer runs once a day and catches up a day the machine was off. The shipped
+service assumes the state folder `~/.deckterm`; with another state folder,
+`--with-backup` adds a drop-in that names it. The service tells the backup
+wrapper where Bun is (`Environment=BUN_BIN=%h/.bun/bin/bun`), because the
+account's own systemd does not put `~/.bun/bin` on a unit's `PATH`. You can run
+the first backup at once and read its log:
+
+```bash
+systemctl --user start deckterm-backup.service
+journalctl --user -u deckterm-backup.service -n 20 --no-pager
+```
+
+The log ends with the path of the new backup. The project's own CI test of this
+guide installs with `--with-backup`, runs the backup service once this way and
+checks the result with the restore tool below.
+
+**By hand**, as the service account:
+
+```bash
+cd ~/apps/deckterm/current
+DECKTERM_STATE_DIR=<state folder> bash scripts/backup-state.sh
+```
+
+It prints the path of the new backup. The wrapper takes Bun from `BUN_BIN` when
+that is set, else the `bun` on your `PATH`, else `~/.bun/bin/bun`.
+
+**Check a backup** without restoring it:
+
+```bash
+~/.bun/bin/bun ~/apps/deckterm/current/scripts/restore-state.ts verify <state folder>/backups/deckterm-<time>.manifest.json
+```
+
+**Restore.** The restore command never overwrites anything: it restores into a
+new folder that must not exist yet, outside the state folder, checks every file
+against the manifest and SQLite's integrity check again, and writes
+`RESTORE_RECEIPT.json` there:
+
+```bash
+~/.bun/bin/bun ~/apps/deckterm/current/scripts/restore-state.ts restore \
+  <state folder>/backups/deckterm-<time>.manifest.json <new absolute folder>
+```
+
+Putting a restored database in place of the live one is a separate step with the
+service stopped; `docs/upgrade-and-backup-runbook.md`, section 5, describes it.
+
+## 4. Upgrade
+
+`scripts/upgrade.sh` moves the server to a newer published release. Run it as the
+service account, from the running release:
+
+```bash
+bash ~/apps/deckterm/current/scripts/upgrade.sh <version> --require-attestation
+```
+
+It downloads `deckterm-<version>.tar.gz` and `SHA256SUMS` from the project's
+GitHub release, checks the checksum, checks the provenance attestation (a signed
+record of which workflow built the archive) when the GitHub command-line tool
+`gh` is installed and signed in, reads every name in the archive before unpacking
+it, and hands over to the running release's own release driver. That driver backs
+up the database, tries the new release on the trial port and switches only when
+it answers; otherwise the running release stays. `--require-attestation` refuses
+when the attestation cannot be checked; use it on any server that matters. On a
+server without internet access, download the two files elsewhere, copy them in
+and run:
+
+```bash
+bash ~/apps/deckterm/current/scripts/upgrade.sh --archive <folder>/deckterm-<version>.tar.gz --sums <folder>/SHA256SUMS
+```
+
+What you should see at the end: "Done: DeckTerm <version> is running (current ->
+releases/<version>)." A refusal ends with "Nothing was installed" and a "Next:"
+line. `upgrade.sh` only moves forward: a release that is already installed or
+older than the running one is refused (use `rollback.sh`). With per-user
+isolation, install the new release's root helper as well (section 7). Every step
+and what each check proves: `docs/upgrade-and-backup-runbook.md`, section 8.
+
+## 5. Roll back
+
+```bash
+bash ~/apps/deckterm/current/scripts/rollback.sh             # back to the previous release
+bash ~/apps/deckterm/current/scripts/rollback.sh <release>   # back to a release still in ~/apps/deckterm/releases
+```
+
+The rollback changes the program, not the data: it refuses when the older release
+cannot use the current database, switches `current`, restarts the service, checks
+that it answers, and switches back by itself when it does not. On success it ends
+with "Done: DeckTerm <release> is running". The driver keeps the five newest
+releases, so a rollback can reach only those.
+
+## 6. Remove DeckTerm
 
 ```bash
 bash scripts/install.sh --uninstall
 ```
 
-stops the service (and refuses when the account's systemd cannot be reached, when
+run from the checkout you installed from, stops the service (and refuses when the account's systemd cannot be reached, when
 the service is still running afterwards, or while a backup runs), then removes the
 unit, the release folders and, when the installer installed them, the backup
-timer files. With the backup timer, it checks that no backup runs, stops the
-timer, then waits up to 60 seconds for a backup the timer started in between; if
-one still runs, it refuses, removes nothing and leaves the timer stopped. A backup
-file is removed only when `install.json` lists it as a file the installer created
-and it is unchanged; a backup file added or changed later is kept and named, and
-with an `install.json` from an older installer (without that list) no backup file
-is removed. It refuses when the state folder, its database file `deckterm.db` or
-the settings file lies inside the release folders it deletes (or is a link into
-them), or when the real path of one of the three cannot be read. It keeps the state folder and the settings file, and records that in
+timer files. With the backup timer, it stops the timer, then waits up to 60
+seconds for a backup the timer started in between; if one still runs, it refuses,
+removes nothing and leaves the timer stopped. A backup unit file is removed only
+when `install.json` lists it as a file the installer created and it is unchanged;
+a file added or changed later is kept and named. It refuses when the state
+folder, its database or the settings file lies inside the release folders it
+deletes (or is a link into them), or when the real path of one of the three
+cannot be read.
+
+It keeps the state folder and the settings file, and records that in
 `~/apps/deckterm/shared/uninstalled.json`. `--uninstall --purge` (right away, or
 later from that record) deletes those too, but only after you type the state
 folder's path back exactly, and only when that path has no link in it, is a
-folder this account owns and is still the one the settings file names; it stops,
-deleting nothing, when that folder cannot be checked (for example, when a folder
-above it cannot be read). It removes
-only an install the installer made or registered (`install.json`), and it refuses
-a record it does not understand.
+folder this account owns and is still the one the settings file names. It removes
+only an install the installer made or registered (`install.json`) and refuses a
+record it does not understand.
 
-## 2. Install by hand
+Terminal sessions that were open keep running in their tmux server after the
+service stops (the unit stops with `KillMode=process`): end them in DeckTerm
+before you uninstall. The root step's changes (packages, lingering, the
+needrestart file, the root helper) stay; an administrator removes them by hand if
+wanted.
 
-The same layout and the same files, step by step. The release driver's own
-first-install mode is described in `deploy/README.md`.
+## 7. Per-user isolation
 
-### 2.1 Prerequisites
+### What it is
 
-```bash
-sudo apt-get update
-sudo apt-get install -y git tmux curl rsync
-```
+With per-user isolation (`DECKTERM_OS_ISOLATION=1`) every person's terminals,
+file operations, git and search run as that person's own Unix account, through
+the root helper, so one person cannot reach another person's files. Without it
+every shell runs as the service account, and DeckTerm refuses to add a second
+person unless a trusted team is declared. What it protects and what it does not,
+which features are unavailable under it, and what survives a restart:
+`docs/security-model.md`, section 9.
 
-Install Bun as the service account with the documented command in section 1.
+### Install it
 
-Optional, depending on how you publish the service:
+1. Install with `--isolation`. The root step then also installs the root helper
+   (`scripts/broker/install-broker.sh`): its programs in
+   `/usr/local/lib/deckterm/`, its configuration in `/etc/deckterm/broker.json`, a
+   `sudo` rule that lets only the service account run it, and the group
+   `deckterm-users`.
+2. Because root will run programs from the release, this root step must run from
+   a copy of the release that only root can write: the script, the
+   `scripts/broker` folder and everything in it, and every folder above them must
+   be owned by root and not writable by group or others. Otherwise it refuses and
+   changes nothing. Fetch the release as root into a root-owned folder (for
+   example `/usr/local/src/deckterm`), check it there, and run:
 
-```bash
-sudo apt-get install -y nginx
-# or install cloudflared from Cloudflare's package repository
-```
+   ```bash
+   sudo bash /usr/local/src/deckterm/scripts/install-root.sh --user <service account> --isolation
+   ```
 
-### 2.2 The settings file
+3. Finish the install and become the owner (1.4 to 1.6). DeckTerm refuses
+   isolation while nobody owns the server, so the installer does not switch it on.
+4. Add `DECKTERM_OS_ISOLATION=1` to `~/apps/deckterm/shared/.env` and run
+   `systemctl --user restart deckterm.service`. At start-up DeckTerm asks the root
+   helper which protocol version it speaks and refuses to start when it does not
+   fit this release; it also refuses with `NoNewPrivileges=true` on the unit,
+   because the root helper is reached through `sudo`.
+5. Give every person, the owner included, their own Unix account, never one
+   another person has used: user id 1000 or above (`DECKTERM_MIN_UID`), a member
+   of `deckterm-users`, not root's group, `sudo`, `wheel` or `admin`, not the
+   service account or a member of its group, a login shell, and unable to write
+   DeckTerm's own files. Then link each account in Settings → Users ("Unix
+   account", "Link"); a refusal names the rule the account does not meet. A new
+   link also gives the person their own home folder as a folder they may use,
+   when that home is owned by them and not writable by group or others.
 
-Create `~/apps/deckterm/shared/.env` (mode 0600) from `.env.example`:
+Run only one DeckTerm with isolation on per machine: the root helper names each
+person's tmux unit by their user id, not by DeckTerm instance.
 
-```bash
-mkdir -p -m 0700 ~/apps/deckterm/shared
-install -m 0600 .env.example ~/apps/deckterm/shared/.env
-```
+### After every upgrade
 
-Edit it:
-
-```dotenv
-PORT=4173
-HOST=127.0.0.1
-DECKTERM_PUBLISH_MODE=cloudflare-access
-DECKTERM_STATE_DIR=<home>/.deckterm
-TMUX_BACKEND=1
-ALLOWED_FILE_ROOTS=<home>
-CF_ACCESS_REQUIRED=1
-CF_ACCESS_TEAM_NAME=<team name>
-CF_ACCESS_AUD=<AUD tag>
-TRUSTED_ORIGINS=https://<public host name>
-```
-
-`<home>` stands for the service account's home folder, written out as an
-absolute path: systemd does not expand `$HOME` or `~` in this file.
-Use `HOST=127.0.0.1` when nginx or cloudflared is on the same server. Use
-`HOST=0.0.0.0` only on a trusted private network.
-
-`DECKTERM_PUBLISH_MODE` accepts `cloudflare-tunnel` (edge-only enforcement,
-server-side JWT validation off — keep `CF_ACCESS_REQUIRED=0`),
-`cloudflare-access` (DeckTerm also validates the Cloudflare Access JWT itself —
-requires `CF_ACCESS_REQUIRED=1` plus `CF_ACCESS_TEAM_NAME`/`CF_ACCESS_AUD`, as
-in the block above), or `nginx` for a local reverse proxy. (`cloudflare` is
-accepted as a legacy alias for `cloudflare-access`, kept for backward
-compatibility — prefer the explicit name in new installs.) The Setup doctor
-uses that value to check the expected binary, auth, and bind-address
-requirements.
-
-### 2.3 Supported tmux versions
-
-DeckTerm keeps every terminal inside tmux (`TMUX_BACKEND=1`) and needs **tmux
-3.4 or newer**. Ubuntu 24.04 ships 3.4 (`apt-get install tmux`), which is
-enough. Ubuntu 22.04 ships 3.2a: with `TMUX_BACKEND=1` DeckTerm refuses to
-start on it and says which tmux it found and the minimum. Start-up, the
-command-line doctor (`bash scripts/doctor.sh`) and the Setup panel all ask the
-first `tmux` on the service's `PATH`, the same one the server runs.
-
-**One version per instance.** A tmux client of one version cannot reliably talk
-to a tmux server of another: a 3.4 client fails against a 3.8 server, and a 3.8
-client cannot attach to a 3.4 server. DeckTerm attaches on every terminal open,
-so when a tmux server is already running on DeckTerm's socket with another
-version than the first `tmux` on the service's `PATH`, the doctor and the
-Setup panel show one warning naming both versions, and start-up writes the same
-warning to the log (it still starts: the sessions in that server keep
-running). To fix it, stop that tmux server before switching versions (its
-sessions end), or put the matching tmux first on the service's `PATH`.
-
-**Optional: a newer tmux without root.** `scripts/build-tmux.sh` builds the
-pinned tmux release (3.8) into `~/opt/tmux-3.8` as the service account. It
-checks the release archive's SHA-256 against the value pinned in the script
-before unpacking, lists missing build tools with their package names instead
-of installing them, and prints the systemd drop-in that puts the new tmux
-first on the service's `PATH`; it writes no drop-in and restarts nothing.
-
-```bash
-bash scripts/build-tmux.sh            # or --prefix <absolute folder>
-```
-
-## 3. Firewall
-
-Recommended public firewall:
-
-```bash
-sudo ufw allow OpenSSH
-sudo ufw allow 443/tcp
-sudo ufw enable
-```
-
-Do not open `4174/tcp` publicly when using nginx or Cloudflare Tunnel.
-
-## 4. Run as a user service
-
-Copy the shipped unit unchanged; every path in it starts with `%h`, systemd's
-placeholder for the account's home folder, so it needs no editing:
-
-```bash
-mkdir -p ~/.config/systemd/user
-cp deploy/systemd/deckterm.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable deckterm.service
-sudo loginctl enable-linger <service account>
-```
-
-`KillMode=process` in the unit keeps the tmux server, and every shell in it,
-alive across a restart of the service. Then put the first release in place and
-start the service with the release driver's first-install mode
-(`deploy/README.md`, "First install on an empty server").
-
-## 4b. Unattended upgrades, needrestart and reboots
-
-Sessions live inside the tmux server, and the tmux server lives inside the
-service unit. Three host mechanisms can end them without anyone touching
-DeckTerm; check all three once after installing:
-
-```bash
-# 1. needrestart mode — 'a' (automatic) restarts services after library
-#    upgrades, which would restart deckterm.service and end every session.
-grep -r 'nrconf{restart}' /etc/needrestart/ || echo "default (list-only)"
-
-# 2. Automatic reboots after kernel updates end every session regardless of
-#    unit layout — nothing in DeckTerm can survive a reboot.
-grep -E 'Automatic-Reboot' /etc/apt/apt.conf.d/50unattended-upgrades
-last -x reboot | head -3
-
-# 3. The unit itself: without KillMode=process every restart kills tmux.
-systemctl --user show -p KillMode --value deckterm.service   # expect: process
-```
-
-Install the shipped needrestart override so automatic mode never restarts the
-unit (the deploy pipeline restarts it deliberately):
-
-```bash
-sudo install -m 0644 deploy/needrestart/deckterm.conf /etc/needrestart/conf.d/deckterm.conf
-```
-
-DeckTerm checks the first and third item itself: the Setup Doctor (More →
-Setup → Check) reports `KillMode`, needrestart mode and whether the service
-account's home is inside `ALLOWED_FILE_ROOTS`, and the service logs a
-`[lifecycle]` warning at startup when sessions would not survive a restart.
-
-## 5. Publish through Cloudflare Tunnel
-
-Example config: `deploy/cloudflared/config.example.yml`.
-
-Cloudflare Zero Trust setup:
-
-1. Create a self-hosted Access application for `https://deckterm.example.com`.
-2. Add your email/domain/group policy.
-3. Copy the application audience tag into `CF_ACCESS_AUD`.
-4. Route the tunnel hostname to `http://127.0.0.1:4174`.
-
-Only Cloudflare should reach the local service. The browser still talks HTTP and
-WebSocket through the same hostname.
-
-## 6. Publish through nginx
-
-Example config: `deploy/nginx/deckterm.conf.example`.
-
-Important proxy settings:
-
-- preserve `Upgrade` and `Connection` headers for WebSockets
-- disable proxy buffering
-- set long read/send timeouts
-- keep DeckTerm bound to `127.0.0.1`
-- with company sign-in, also the lines of section 8.5 (no access log for
-  `/auth/callback`, and `X-Forwarded-For`)
-
-## 7. Verify
-
-```bash
-bash scripts/doctor.sh /path/to/the/settings/file
-bash scripts/doctor.sh --unit deckterm.service
-```
-
-The doctor reads the settings file as data, with the same rules systemd uses
-for `EnvironmentFile=`; it never runs anything written in it. Pass the file the
-service uses (the unit's `EnvironmentFile=`); without an argument it reads
-`DECKTERM_DOCTOR_ENV`, then `.env` in the current folder. Run it as the
-service account, so it finds the same state folder and the same `PATH`.
-
-A unit can set settings too, with `Environment=` lines in the unit or its
-drop-in files. With `--unit <name>` the doctor also asks the account's own
-systemd (`systemctl --user show`) for that unit's `Environment=` values and
-counts them as settings. When the unit and the settings file set the same name,
-the file wins, as it does for the service (systemd applies `EnvironmentFile=`
-after `Environment=`). Without a settings-file argument, a unit that names
-exactly one `EnvironmentFile=` gives the file to read. The first line of the
-output names what was read. If systemctl is missing, the account's systemd
-cannot be reached or the unit does not exist, that is one `FAIL:` line and
-the rest of the checks run on the file alone. The unit's values are never
-printed, only their names.
-
-It prints every problem in one run, one line each (`OK:`, `WARN:` or
-`FAIL:`), and exits 1 when any line is `FAIL:`:
-
-- configuration problems, from the same check the server runs at start-up, so
-  a file the doctor accepts is a file the server starts with;
-- settings still holding an example value from `.env.example` (such as
-  `your-team-name` or `deckterm.example.com`);
-- the tools the publish mode needs (`cloudflared`, `nginx`) and tmux 3.4 or
-  newer when `TMUX_BACKEND=1`;
-- with `--unit`, the unit's `NoNewPrivileges=` setting: with per-user
-  isolation on (`DECKTERM_OS_ISOLATION=1`) it is a `FAIL:`, because isolation
-  reaches its root helper through `sudo`, which cannot work under it (start-up
-  refuses the same way); with isolation off it is a note that `sudo` does not
-  work in terminals;
-- the running server, found through `runtime.json` in the state folder, which
-  the server writes (mode 0600) once it is bound. The doctor shows
-  `running_port` next to the configured `port`, warns when they differ (the
-  next restart moves the server to the configured port), and asks that port's
-  `/api/health`. Without `runtime.json` it says so and probes no port.
-
-It never prints a secret: for values it shows only the bind host, the port and
-the publish mode; credential-like settings are listed as present, placeholder
-or missing. It writes no file.
-
-You can run the same deployment checks from the browser through
-`More -> Setup -> Run Doctor`. The Setup panel also lets you choose the target
-publishing profile and generates remediation rows plus `.env`, systemd,
-firewall, cloudflared, or nginx snippets for that profile. You can call the JSON
-endpoint directly:
-
-```bash
-curl http://127.0.0.1:4174/api/onboarding/doctor
-curl 'http://127.0.0.1:4174/api/onboarding/doctor?profile=cloudflare'
-```
-
-Expected local health shape:
-
-```json
-{ "status": "ok", "terminals": 0, "maxTerminals": 10, "uptime": 1 }
-```
-
-From the public hostname, verify:
-
-- unauthenticated access redirects or fails at Cloudflare Access
-- authenticated access loads the UI
-- terminal input works, which confirms WebSocket proxying
-- Files/Git can only operate under `ALLOWED_FILE_ROOTS`
+The root helper is installed outside the release, so an upgrade does not change
+it. With each new release, run the root step with `--isolation` again from a
+root-owned copy of that release (step 2). Doing it before `upgrade.sh` is the
+safe order: a newer root helper still serves the older release, while a release
+that needs a newer protocol than the installed helper speaks refuses to start
+("speaks protocol N; this release needs protocol M"). When the protocol fits but
+the installed files differ from the release's copy, DeckTerm starts and writes a
+warning to its log that begins "[broker] warning: the installed launch broker's
+files differ from this release's copy"; the doctor in the Setup panel reports the
+same.
 
 ## 8. Company sign-in with Microsoft Entra ID
 
@@ -510,19 +539,98 @@ Words used below:
 Two limits to know before you start:
 
 - The one-command installer of section 1 sets up only the two Cloudflare modes in
-  this version. For company sign-in, install by hand (section 2) and use the
-  settings of 8.4 in the settings file instead of the Cloudflare ones.
+  this version. For company sign-in, set the server up by hand as 8.0 describes,
+  with the settings of 8.4, and then register it with the installer.
 - Sign-in decides **who** a person is, not **what their shell can touch**. With
   per-user isolation off, every shell runs as the service account and can read the
   sign-in key and rewrite DeckTerm's user database. DeckTerm therefore adds nobody
   but the owner until you switch per-user isolation on (recommended) or declare a
   trusted team (8.7).
 
+### 8.0 Set the server up for company sign-in
+
+The installer writes only the Cloudflare settings, so for company sign-in these
+steps do by hand what it does, and then register the result with the installer
+(`--adopt`), so that upgrade, rollback and removal work as for any other
+install. Do them as the service account, from a checkout of the repository, after
+everything in 1.1 is in place.
+
+1. **The root step.** Copy the root script to a place only root can write, read
+   the copy, and run it (1.3 explains why):
+
+   ```bash
+   sudo install -o root -g root -m 0700 scripts/install-root.sh /root/deckterm-install-root.sh
+   sudo less /root/deckterm-install-root.sh
+   sudo bash /root/deckterm-install-root.sh --user <service account>
+   ```
+
+2. **The settings file**, from the example, readable only by the service account:
+
+   ```bash
+   mkdir -p -m 0700 ~/apps/deckterm/shared
+   install -m 0600 .env.example ~/apps/deckterm/shared/.env
+   ```
+
+   Edit it: `PORT=4173` (or another free port), `HOST=127.0.0.1`,
+   `TMUX_BACKEND=1`, `DECKTERM_STATE_DIR=<home>/.deckterm` and
+   `ALLOWED_FILE_ROOTS=<home>`, where `<home>` is the service account's home
+   folder written out as an absolute path (systemd does not expand `~` or
+   `$HOME` in this file, and the first install refuses a state folder that is
+   not set there). The state folder must be new or empty. Then
+   `DECKTERM_PUBLISH_MODE=nginx`, `CF_ACCESS_REQUIRED=0` and the company sign-in
+   values of 8.4. Write no value with `$`, a quote, a backtick, a backslash or
+   " #": systemd and Bun read such values differently.
+
+3. **The service unit**, copied unchanged (every path in it starts with `%h`,
+   systemd's placeholder for the account's home folder):
+
+   ```bash
+   mkdir -p ~/.config/systemd/user
+   cp deploy/systemd/deckterm.service ~/.config/systemd/user/
+   systemctl --user daemon-reload
+   systemctl --user enable deckterm.service
+   ```
+
+4. **The first release**, with the release driver's first-install mode (the
+   driver copies the checkout into `~/apps/deckterm/releases/<release id>`, tries
+   it on a spare port, then starts the service; `deploy/README.md`, "First
+   install on an empty server", lists what it refuses). The release id is a name
+   of letters, digits, dots, dashes and underscores, for example the version in
+   `package.json`:
+
+   ```bash
+   DEPLOY_ROOT="$HOME/apps/deckterm" \
+   SHARED_ENV="$HOME/apps/deckterm/shared/.env" \
+   SOURCE_DIR="$PWD" \
+   TARGET_PORT=4173 CANDIDATE_PORT=4273 \
+   SYSTEMD_SERVICE=deckterm.service \
+   BUN_BIN="$HOME/.bun/bin/bun" \
+   bash scripts/deploy_release.sh --first-install <release id>
+   ```
+
+   Use the port of step 2 as `TARGET_PORT`. If the service does not start, its
+   log (`journalctl --user -u deckterm.service`) lists every setting to fix.
+
+5. **Register it** with the installer, which then writes
+   `~/apps/deckterm/shared/install.json` (the record that `upgrade.sh`,
+   `rollback.sh` and `--uninstall` read):
+
+   ```bash
+   bash scripts/install.sh --adopt
+   ```
+
+6. **The reverse proxy.** Use `deploy/nginx/deckterm.conf.example` with the
+   additions of 8.5. It must pass the `Upgrade` and `Connection` headers for
+   WebSockets, turn proxy buffering off, set long read and send timeouts, and
+   proxy to DeckTerm's own port on `127.0.0.1`.
+
+Then make the first owner as 8.6 describes.
+
 ### 8.1 What you need
 
 - DeckTerm on its own host name (for example `deckterm.example.com`), served over
   HTTPS by a reverse proxy on the same server, with DeckTerm bound to
-  `127.0.0.1` (sections 2 and 6). The sign-in cookie needs HTTPS, and browsers
+  `127.0.0.1` (8.0). The sign-in cookie needs HTTPS, and browsers
   share cookies between all ports of one host name, so do not run another service
   you do not trust on the same host name.
 - Outbound HTTPS from the server to `login.microsoftonline.com`: DeckTerm talks
@@ -665,7 +773,7 @@ service log or the Setup doctor for them.
 
 ### 8.5 The reverse proxy
 
-Use the nginx example of section 6 with three additions for company sign-in:
+Use the nginx example of 8.0 with three additions for company sign-in:
 
 ```nginx
     # Entra's one-time code and state arrive in the query string of this one
@@ -712,7 +820,7 @@ Use the nginx example of section 6 with three additions for company sign-in:
   allowance of 20 sign-ins a minute. With a second proxy in front of nginx, that
   last entry is the second proxy's address.
 - **WebSocket upgrade:** `Upgrade` and `Connection` as above, HTTP/1.1, no
-  buffering and long timeouts, as section 6 says. Terminals use the same session
+  buffering and long timeouts, as 8.0 says. Terminals use the same session
   cookie over the WebSocket.
 
 ### 8.6 Switch it on and make the first owner
@@ -973,3 +1081,144 @@ Three other answers are full pages, not codes: "You do not have a DeckTerm accou
 yet" (add the person, 8.7), "Too many sign-in attempts" (the 21st start of a
 sign-in from one address within a minute), and "Sign-in is busy" (1,000 sign-ins
 in progress at once; wait a few minutes).
+
+## 9. Care for the host
+
+### 9.1 Firewall
+
+DeckTerm listens only on `127.0.0.1`, so no DeckTerm port needs to be open. A
+firewall that allows only SSH (and 443 when a reverse proxy runs on the server):
+
+```bash
+sudo ufw allow OpenSSH
+sudo ufw allow 443/tcp
+sudo ufw enable
+```
+
+Never open DeckTerm's own port to the public.
+
+### 9.2 Unattended upgrades, needrestart and reboots
+
+Sessions live inside the tmux server, and the tmux server lives inside the
+service unit. Three host mechanisms can end them without anyone touching
+DeckTerm; check all three once after installing:
+
+```bash
+# 1. needrestart mode — 'a' (automatic) restarts services after library
+#    upgrades, which would restart deckterm.service and end every session.
+grep -r 'nrconf{restart}' /etc/needrestart/ || echo "default (list-only)"
+
+# 2. Automatic reboots after kernel updates end every session regardless of
+#    unit layout — nothing in DeckTerm can survive a reboot.
+grep -E 'Automatic-Reboot' /etc/apt/apt.conf.d/50unattended-upgrades
+last -x reboot | head -3
+
+# 3. The unit itself: without KillMode=process every restart kills tmux.
+systemctl --user show -p KillMode --value deckterm.service   # expect: process
+```
+
+The root step already writes the needrestart exemption, the same text as
+`deploy/needrestart/deckterm.conf`. On a server set up without it:
+
+```bash
+sudo install -m 0644 deploy/needrestart/deckterm.conf /etc/needrestart/conf.d/deckterm.conf
+```
+
+DeckTerm checks the first and third item itself: the Setup doctor (More → Setup →
+Run Doctor) reports `KillMode`, the needrestart mode and whether the service
+account's home is inside `ALLOWED_FILE_ROOTS`, and the service logs a
+`[lifecycle]` warning at start-up when sessions would not survive a restart.
+
+### 9.3 Supported tmux versions
+
+DeckTerm keeps every terminal inside tmux (`TMUX_BACKEND=1`, which the installer
+sets) and needs **tmux 3.4 or newer**. Ubuntu 24.04 ships 3.4, which is enough.
+Ubuntu 22.04 ships 3.2a: DeckTerm then refuses to start and says which tmux it
+found and the minimum. Start-up, the command-line doctor and the Setup panel all
+ask the first `tmux` on the service's `PATH`, the same one the server runs.
+
+**One version per instance.** A tmux client of one version cannot reliably talk
+to a tmux server of another: a 3.4 client fails against a 3.8 server, and a 3.8
+client cannot attach to a 3.4 server. When a tmux server is already running on
+DeckTerm's socket with another version than the first `tmux` on the service's
+`PATH`, the doctor and the Setup panel show one warning naming both versions, and
+start-up writes the same warning to the log (it still starts). To fix it, stop
+that tmux server before switching versions (its sessions end), or put the
+matching tmux first on the service's `PATH`.
+
+**Optional: a newer tmux without root.** `scripts/build-tmux.sh` builds the
+pinned tmux release (3.8) into `~/opt/tmux-3.8` as the service account, on
+Debian and Ubuntu. It checks the release archive's SHA-256 against the value
+pinned in the script before unpacking, lists missing build tools with their
+package names instead of installing them, and prints the systemd drop-in that
+puts the new tmux first on the service's `PATH`; it writes no drop-in and
+restarts nothing.
+
+```bash
+bash scripts/build-tmux.sh            # or --prefix <absolute folder>
+```
+
+### 9.4 More about the unit
+
+`deploy/README.md` explains the unit's settings, the optional hardening drop-in
+(`NoNewPrivileges=true`, only for a server without per-user isolation where
+nobody needs `sudo` in a terminal) and the optional unit that runs the tmux
+server on its own.
+
+## 10. What the installer refuses, in detail
+
+It refuses, all listed at once and before anything is written: running as root;
+a placeholder value (such as `your-team-name` or an `example.com` address); an
+unknown publish mode, and the modes `nginx`, `local` and `direct`, which sign
+nobody in on their own; a value with `$`, a backtick, a quote, a backslash, a line
+break or " #" (systemd and Bun read such values differently, and no setting needs
+them); a port in use; a state folder that is not new or empty, or that lies
+inside or around `~/apps/deckterm`; and anything left from an earlier install (a
+settings file, a `current` or `previous` link, release folders, schema contracts
+or a unit), with the advice to use `--adopt` or `--uninstall`.
+
+It also refuses folders that another account on the server could change.
+`~/.config`, `~/.config/systemd` and `~/.config/systemd/user` may be writable by
+their group only when that group is the account's own private group: its primary
+group, with no other member in `/etc/group` and no other account in `/etc/passwd`
+that has it as its primary group. The installer reads those two local files, not
+a directory service such as LDAP, so a group it does not find there counts as not
+private. Otherwise it names the folder and refuses (the fix:
+`chmod g-w <folder>`). Every folder above the state folder,
+`~/apps/deckterm/releases` and `~/apps/deckterm/shared`, up to `/`, must be owned
+by root or the service account and not writable by group or others (the
+account's private group is fine); a shared temporary folder such as `/tmp` is
+not, so a state folder under it is refused. It checks these folders again right
+before `--uninstall` removes anything and before a failed run removes what it
+created. A link on the way is followed one step at a time, and every folder it
+passes through is checked too; more than 40 links in a row are refused. It does
+not read access control lists (ACLs), so a folder that an ACL opens to another
+account is not detected: keep ACLs off these folders. A session that is already
+running keeps the groups it started with: after you remove somebody from the
+service account's group, end that person's sessions before you install or
+uninstall.
+
+The release you install from is checked the same way. `scripts/install-root.sh`
+and the unit files in `deploy/systemd/` must be plain files (not links) owned by
+root or the service account, not writable by others, and writable by their group
+only when it is the account's private group; so must every folder on the way to
+them. Before it installs a release, it also checks everything the release driver
+copies, that is, the whole checkout except what the driver leaves out (`.git`,
+`node_modules`, `.env` files and test output); a link must stay inside the
+release. It names the first five problems and one command that fixes the usual
+case, such as `chmod -R o-w <release>`. Not covered: the packages in
+`node_modules`, which the release driver installs into a release made from a
+checkout from the package registry (`bun install --frozen-lockfile
+--ignore-scripts`, the versions pinned in `bun.lock`), and a change the service
+account itself makes to the checkout between the check and the copy.
+
+## 11. Register an install made by hand
+
+`bash scripts/install.sh --adopt` registers an install that was set up without
+the installer (section 8.0, or an older hand-made one) in the same layout: it
+needs the settings file `~/apps/deckterm/shared/.env` and a state folder in
+which DeckTerm has already run, writes `install.json`, and writes nothing into
+the state folder. From then on `upgrade.sh`, `rollback.sh` and `--uninstall`
+treat it as the installer's own. `--uninstall` then removes that install's unit,
+links and release folders, never its state folder, which must not lie inside
+them.
