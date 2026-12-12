@@ -9,12 +9,14 @@ import {
   rmSync,
   symlinkSync,
 } from "node:fs";
+import { Database } from "bun:sqlite";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import {
   bootstrapFirstAdmin,
   createInvitedUser,
   createOsMapping,
+  deleteOsMapping,
   grantScopedCapability,
   initializeFoundationState,
   provisionProjectRoot,
@@ -385,6 +387,189 @@ test("with isolation off nothing extra loads and no provenance row is written", 
   on.db.close();
 });
 
+// ── Review fixes (A1-A4) ────────────────────────────────────────────────
+
+function exactGrant(state: FoundationState, userId: string, rootId: string) {
+  return state.db
+    .query(
+      `SELECT 1 FROM scoped_grants
+       WHERE user_id = ? AND capability = 'root.use'
+         AND resource_type = 'root' AND resource_id = ?`,
+    )
+    .get(userId, rootId);
+}
+
+test("A1: a provision row from an earlier mapping of the same account is not backfilled", async () => {
+  const stateDir = stateFolder();
+  const allowed = plainFolder();
+  const oldHome = homeFolder();
+  const newHome = homeFolder();
+  const first = await init(stateDir, [allowed], ISOLATION_OFF);
+  const alice = member(first, "alice-sub");
+  const mapAt = (iso: string) =>
+    createOsMapping(first.db, {
+      userId: alice,
+      osUsername: ME.name,
+      osUid: ME.uid,
+      osGid: ME.gid,
+      createdBy: "test-owner",
+      now: new Date(iso),
+    });
+  const provisionAt = async (home: string, iso: string) => {
+    const { rootId } = await provisionProjectRoot(first, home, ISOLATION_OFF);
+    grantScopedCapability(first.db, {
+      userId: alice,
+      capability: "root.use",
+      resourceType: "root",
+      resourceId: rootId,
+    });
+    writeAuditEvent(first.db, {
+      actorUserId: "test-owner",
+      action: "root.provision",
+      resourceType: "root",
+      resourceId: rootId,
+      decision: "allow",
+      data: { userId: alice, home, osUsername: ME.name },
+      now: new Date(iso),
+    });
+    return rootId;
+  };
+  // The earlier mapping: its home grant was never revoked when it went.
+  mapAt("2026-01-01T00:00:00.000Z");
+  const oldRootId = await provisionAt(oldHome, "2026-01-01T00:00:01.000Z");
+  deleteOsMapping(first.db, alice);
+  // The account was recreated and the person mapped again, later.
+  mapAt("2026-02-01T00:00:00.000Z");
+  const newRootId = await provisionAt(newHome, "2026-02-01T00:00:01.000Z");
+  first.db.close();
+
+  const again = await init(stateDir, [allowed], ISOLATION_ON);
+  expect(rootIds(again)).toContain(newRootId);
+  expect(rootIds(again)).not.toContain(oldRootId);
+  expect(provenanceRows(again, alice)).toBe(1);
+  again.db.close();
+});
+
+test("A2b: start-up revokes the grant of a home record whose mapping is gone", async () => {
+  const stateDir = stateFolder();
+  const allowed = plainFolder();
+  const home = homeFolder();
+  const first = await init(stateDir, [allowed], ISOLATION_ON);
+  const alice = member(first, "alice-sub");
+  const homeRootId = await mapWithHome(first, alice, home);
+  first.db.close();
+
+  const recorded = await init(stateDir, [allowed], ISOLATION_ON);
+  expect(rootIds(recorded)).toContain(homeRootId);
+  // A delete that stopped after removing the mapping row, before the revoke.
+  deleteOsMapping(recorded.db, alice);
+  recorded.db.close();
+
+  const after = await init(stateDir, [allowed], ISOLATION_ON);
+  expect(rootIds(after)).not.toContain(homeRootId);
+  expect(exactGrant(after, alice, homeRootId)).toBeNull();
+  expect(provenanceRows(after, alice)).toBe(0);
+  const revoked = after.db
+    .query(
+      "SELECT reason, data_json FROM audit_events WHERE action = 'root.revoke' AND resource_id = ?",
+    )
+    .all(homeRootId) as Array<{ reason: string; data_json: string }>;
+  expect(revoked.map((row) => row.reason)).toEqual([
+    "os_mapping_missing_at_startup",
+  ]);
+  expect(revoked[0].data_json).not.toContain(home);
+  after.db.close();
+});
+
+test("A3: the backfill records a suspended mapping's home too; loading stays for active ones", async () => {
+  const stateDir = stateFolder();
+  const allowed = plainFolder();
+  const home = homeFolder();
+  const first = await init(stateDir, [allowed], ISOLATION_OFF);
+  const alice = member(first, "alice-sub");
+  const homeRootId = await mapWithHome(first, alice, home);
+  suspendOsMapping(first.db, { userId: alice, reason: "test" });
+  first.db.close();
+
+  const suspended = await init(stateDir, [allowed], ISOLATION_ON);
+  expect(rootIds(suspended)).not.toContain(homeRootId);
+  expect(provenanceRows(suspended, alice)).toBe(1);
+  // So a later delete finds the home even after a restart (here: the
+  // start-up clean-up of a record whose mapping is gone).
+  deleteOsMapping(suspended.db, alice);
+  suspended.db.close();
+  const deleted = await init(stateDir, [allowed], ISOLATION_ON);
+  expect(exactGrant(deleted, alice, homeRootId)).toBeNull();
+  deleted.db.close();
+});
+
+test("A4: a home behind a linked parent is checked and provisioned on its real path, and loads after a restart", async () => {
+  const { resolveMappedHome, osMappingProtectedPathsFor } = await import(
+    "./services/os-mapping-eligibility"
+  );
+  const stateDir = stateFolder();
+  const allowed = plainFolder();
+  const base = homeFolder(".dk-linked-");
+  mkdirSync(join(base, "real"), { mode: 0o700 });
+  const realHome = join(base, "real", "home");
+  mkdirSync(realHome, { mode: 0o700 });
+  symlinkSync(join(base, "real"), join(base, "link"));
+  const givenHome = join(base, "link", "home");
+
+  const resolved = resolveMappedHome(
+    givenHome,
+    ME.uid,
+    osMappingProtectedPathsFor(stateDir),
+  );
+  expect(resolved).toEqual({ ok: true, path: realHome });
+
+  const first = await init(stateDir, [allowed], ISOLATION_ON);
+  const alice = member(first, "alice-sub");
+  const homeRootId = await mapWithHome(first, alice, realHome);
+  first.db.close();
+  const again = await init(stateDir, [allowed], ISOLATION_ON);
+  expect(rootIds(again)).toContain(homeRootId);
+  again.db.close();
+});
+
+test("A4: a home whose real path is under /tmp or a protected path is refused at mapping time", async () => {
+  const { resolveMappedHome, inspectMappedHome, osMappingProtectedPathsFor } =
+    await import("./services/os-mapping-eligibility");
+  const stateDir = stateFolder();
+  const state = await init(stateDir, [plainFolder()], ISOLATION_OFF);
+  state.db.close();
+  const protectedPaths = osMappingProtectedPathsFor(stateDir);
+
+  // Real folder under /tmp, reached through a linked parent under HOME.
+  const tmpReal = mkdtempSync("/tmp/dk-realhome-");
+  dirs.push(tmpReal);
+  mkdirSync(join(tmpReal, "home"), { mode: 0o700 });
+  const viaTmp = homeFolder(".dk-viatmp-");
+  symlinkSync(tmpReal, join(viaTmp, "link"));
+  const tmpHome = join(viaTmp, "link", "home");
+  // The lexical path alone passes: that was the gap.
+  expect(inspectMappedHome(tmpHome, ME.uid, protectedPaths).ok).toBe(true);
+  expect(resolveMappedHome(tmpHome, ME.uid, protectedPaths)).toEqual({
+    ok: false,
+    reason: "temporary_folder",
+  });
+
+  // Real folder inside the state folder.
+  mkdirSync(join(stateDir, "home"), { mode: 0o700 });
+  const viaState = homeFolder(".dk-viastate-");
+  symlinkSync(stateDir, join(viaState, "link"));
+  const stateHome = join(viaState, "link", "home");
+  expect(resolveMappedHome(stateHome, ME.uid, protectedPaths)).toEqual({
+    ok: false,
+    reason: "protected_path",
+  });
+
+  // A home that does not resolve is not eligible either.
+  expect(
+    resolveMappedHome(join(viaState, "nothing-here"), ME.uid, protectedPaths),
+  ).toEqual({ ok: false, reason: "folder_missing" });
+});
+
 // The only test in this file that loads the server (one foundation-state
 // singleton per process): the delete route, after a restart.
 test("deleting a mapping after a restart revokes the home's root.use grant", async () => {
@@ -431,6 +616,36 @@ test("deleting a mapping after a restart revokes the home's root.use grant", asy
   process.env.DECKTERM_OS_ISOLATION = "1";
   const { createWebApp } = await import("./server");
   const app = createWebApp();
+
+  // A2a: a failure half-way through the delete (here: the grant revoke is
+  // refused by a trigger) leaves the mapping, the grant and the record as
+  // they were, never a deleted mapping with its grant left behind.
+  const raw = new Database(join(stateDir, "deckterm.db"));
+  raw.exec(`CREATE TRIGGER fail_root_revoke BEFORE DELETE ON scoped_grants
+    WHEN OLD.capability = 'root.use'
+    BEGIN SELECT RAISE(ABORT, 'test: revoke refused'); END;`);
+  const failed = await app.fetch(
+    new Request(`http://deckterm.test/api/os-mappings/${alice}`, {
+      method: "DELETE",
+    }),
+  );
+  expect(failed.status).toBe(500);
+  const mappingRow = () =>
+    raw.query("SELECT 1 FROM user_os_mappings WHERE user_id = ?").get(alice);
+  expect(mappingRow()).not.toBeNull();
+  expect(
+    raw
+      .query(
+        `SELECT 1 FROM scoped_grants WHERE user_id = ? AND capability = 'root.use'
+         AND resource_type = 'root' AND resource_id = ?`,
+      )
+      .get(alice, homeRootId),
+  ).not.toBeNull();
+  expect(
+    raw.query("SELECT 1 FROM os_mapping_roots WHERE user_id = ?").get(alice),
+  ).not.toBeNull();
+  raw.exec("DROP TRIGGER fail_root_revoke");
+
   const res = await app.fetch(
     new Request(`http://deckterm.test/api/os-mappings/${alice}`, {
       method: "DELETE",
@@ -455,5 +670,7 @@ test("deleting a mapping after a restart revokes the home's root.use grant", asy
     )
     .all(homeRootId) as Array<{ reason: string }>;
   expect(revoked.map((row) => row.reason)).toEqual(["os_mapping_deleted"]);
+  expect(mappingRow()).toBeNull();
+  raw.close();
   check.db.close();
 });

@@ -317,9 +317,9 @@ import {
 import {
   gatherOsAccountFacts,
   evaluateOsAccountEligibility,
-  inspectMappedHome,
   osMappingProtectedPathsFor,
   resolveEligibilityPolicy,
+  resolveMappedHome,
 } from "./services/os-mapping-eligibility";
 import {
   brokerCheckDetailed,
@@ -8113,17 +8113,18 @@ export function createWebApp() {
       let rootProvisioned: string | null = null;
       const home = facts.home;
       // The same check start-up repeats before loading the home back
-      // (isolation plan I3), shared in os-mapping-eligibility.
-      const homeEligible = inspectMappedHome(
+      // (isolation plan I3), run on the home's REAL path, which is also the
+      // path provisioned (shared in os-mapping-eligibility).
+      const resolvedHome = resolveMappedHome(
         home,
         facts.uid,
         osMappingProtectedPaths(),
-      ).ok;
-      if (homeEligible) {
+      );
+      if (resolvedHome.ok) {
         try {
           const { rootId } = await provisionProjectRoot(
             state,
-            home,
+            resolvedHome.path,
             process.env,
           );
           grantScopedCapability(state.db, {
@@ -8323,48 +8324,64 @@ export function createWebApp() {
     } catch (err) {
       debug(`[os-mapping] brokerKill tmux-server failed for ${userId}`, err);
     }
-    deleteOsMapping(state.db, userId);
     // Revoke the auto-provisioned home-root grant (Codex integrated #1) so a later
     // remap to a DIFFERENT unix account cannot inherit root.use over this account's
     // home. The home roots recorded for this user (isolation plan I3) are found
     // after a restart too; the account's home in the live root list stays a
     // second source (a home mapped while isolation was off has no record).
+    // The account lookup is the second source only and runs before the
+    // transaction: when it fails (the account is already gone), the recorded
+    // home roots are still revoked.
+    let facts: { home: string } = { home: "" };
     try {
-      const homeRootIds = new Set(listOsMappingRootIds(state.db, userId));
-      // The account lookup is the second source only: when it fails (the
-      // account is already gone), the recorded home roots are still revoked.
-      let facts: { home: string } = { home: "" };
-      try {
-        facts = gatherOsAccountFacts(
-          mapping.osUsername,
-          osMappingProtectedPaths(),
-        );
-      } catch (err) {
-        debug(`[os-mapping] account lookup failed for ${userId}`, err);
-      }
-      const homeCanon = facts.home ? canonicalizeLexical(facts.home) : null;
-      if (homeCanon) {
-        const rootRow = state.roots.find(
-          (r) => canonicalizeLexical(r.path) === homeCanon,
-        );
-        if (rootRow) homeRootIds.add(rootRow.id);
-      }
-      for (const rootId of homeRootIds) {
-        if (revokeRootUseGrant(state.db, userId, rootId)) {
-          writeAuditEvent(state.db, {
-            actorUserId: gate.ownerId,
-            action: "root.revoke",
-            resourceType: "root",
-            resourceId: rootId,
-            decision: "allow",
-            reason: "os_mapping_deleted",
-            data: { userId, home: facts.home },
-          });
-        }
-      }
-      deleteOsMappingRoots(state.db, userId);
+      facts = gatherOsAccountFacts(
+        mapping.osUsername,
+        osMappingProtectedPaths(),
+      );
     } catch (err) {
-      debug(`[os-mapping] home-root grant revoke failed for ${userId}`, err);
+      debug(`[os-mapping] account lookup failed for ${userId}`, err);
+    }
+    const homeCanon = facts.home ? canonicalizeLexical(facts.home) : null;
+    const accountHomeRootId = homeCanon
+      ? (state.roots.find((r) => canonicalizeLexical(r.path) === homeCanon)
+          ?.id ?? null)
+      : null;
+    // Removing the mapping, revoking every home grant (with its audit row)
+    // and removing the records happen in ONE transaction: a failure part-way
+    // leaves all of it as it was, never a deleted mapping whose home grant
+    // stays behind. Start-up also revokes the grant of any record whose
+    // mapping is gone (foundation-state, revokeOrphanOsMappingRoots).
+    try {
+      state.db.transaction(() => {
+        deleteOsMapping(state.db, userId);
+        const homeRootIds = new Set(listOsMappingRootIds(state.db, userId));
+        if (accountHomeRootId) homeRootIds.add(accountHomeRootId);
+        for (const rootId of homeRootIds) {
+          if (revokeRootUseGrant(state.db, userId, rootId)) {
+            writeAuditEvent(state.db, {
+              actorUserId: gate.ownerId,
+              action: "root.revoke",
+              resourceType: "root",
+              resourceId: rootId,
+              decision: "allow",
+              reason: "os_mapping_deleted",
+              data: { userId, home: facts.home },
+            });
+          }
+        }
+        deleteOsMappingRoots(state.db, userId);
+      })();
+    } catch (err) {
+      debug(`[os-mapping] mapping delete failed for ${userId}`, err);
+      writeAuditEvent(state.db, {
+        actorUserId: gate.ownerId,
+        action: "os_mapping.delete",
+        resourceType: "user",
+        resourceId: userId,
+        decision: "deny",
+        reason: "delete_failed",
+      });
+      return c.json({ error: "delete_failed", reason: "delete_failed" }, 500);
     }
     writeAuditEvent(state.db, {
       actorUserId: gate.ownerId,
