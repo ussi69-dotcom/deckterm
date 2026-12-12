@@ -2,8 +2,36 @@
 set -euo pipefail
 umask 077
 
+first_install=0
+if [[ $# -eq 2 && "$1" == "--first-install" ]]; then
+  first_install=1
+  shift
+fi
+
 if [[ $# -ne 1 ]]; then
-  echo "Usage: $0 <release-id>" >&2
+  cat >&2 <<USAGE
+Usage: $0 <release-id>
+       $0 --first-install <release-id>
+
+Without a flag the driver upgrades a host that already runs DeckTerm: it backs
+up the state database, tries the new release on the candidate port, checks the
+database shape, switches the current link, restarts the service and rolls back
+by itself when a check fails.
+
+--first-install puts the very first release on an empty host, where there is no
+database to back up and no earlier release to roll back to. It is refused when
+anything shows an earlier install: a current or previous link (or any file or
+folder in their place), or a DeckTerm state file in the state folder the service
+would use (deckterm.db and its -wal, -shm and -journal files, bootstrap-token,
+state-owner.lock.sqlite, runtime.json, backups, tmux), or any entry in the schema-contracts
+folder. It is also refused when something already listens on the target port.
+On a host that already has DeckTerm, run the driver without the flag, or
+register the install with the installer's --adopt. When a first install fails
+or is interrupted, it removes only what it created (the current link, the
+release folder and the candidate's private state, and stops the service it
+started), never the state folder; run the same command again to retry with the
+same release id.
+USAGE
   exit 1
 fi
 
@@ -173,6 +201,116 @@ remove_candidate_root() {
   candidate_log=""
 }
 
+# ── First-install mode (--first-install) ─────────────────────────────────
+# Only used with the flag. These record what this run created, so cleanup
+# removes exactly that and nothing that was there before.
+first_install_linked=0
+first_install_started=0
+first_install_contract=""
+first_install_contract_created=0
+
+first_install_refuse() {
+  echo "First install refused: $1. Nothing was deleted." >&2
+  exit 1
+}
+
+first_install_refuse_found() {
+  echo "First install refused: $1. This host already has (or had) DeckTerm: run this driver without --first-install to upgrade it, or register it with the installer's --adopt. Nothing was deleted." >&2
+  exit 1
+}
+
+# The state folder is learned exactly as the normal path's backup learns it:
+# the shared environment file read by Bun under an empty environment, then
+# DECKTERM_STATE_DIR, or HOME/.deckterm when that is unset or empty (the
+# server's own default). Anything else is "cannot tell", which refuses.
+first_install_state_dir() {
+  local value
+  value=$(
+    cd "$script_dir/.." &&
+      env -i HOME="${HOME:?}" PATH="$PATH" \
+        "$bun_bin" --env-file="$shared_env" --eval \
+        'const p = require("node:path"); const v = process.env.DECKTERM_STATE_DIR || (process.env.HOME ? p.join(process.env.HOME, ".deckterm") : ""); process.stdout.write(v + ".");'
+  ) || return 1
+  value=${value%.}
+  [[ "$value" == /* && "$value" != *$'\n'* ]] || return 1
+  printf '%s' "$value"
+}
+
+first_install_checks() {
+  local deploy_root_real current_parent path state_dir name
+  deploy_root_real=$(cd "$deploy_root" 2>/dev/null && pwd -P) || \
+    first_install_refuse "the deploy root $deploy_root is not a folder"
+  current_parent=$(cd "$(dirname "$current_link")" 2>/dev/null && pwd -P) || \
+    current_parent=""
+  for path in "$releases_dir" "$shared_dir" "$contracts_dir" "$current_parent"; do
+    if [[ "$path" != "$deploy_root_real" && "$path" != "$deploy_root_real"/* ]]; then
+      first_install_refuse "the releases, shared and schema-contract folders and the current link must all be inside the deploy root $deploy_root_real"
+    fi
+  done
+  for path in "$current_link" "$previous_link"; do
+    if [[ -e "$path" || -L "$path" ]]; then
+      first_install_refuse_found "$path already exists (a release link, file or folder)"
+    fi
+  done
+  state_dir=$(first_install_state_dir) || \
+    first_install_refuse "cannot tell which state folder the service would use (DECKTERM_STATE_DIR in $shared_env must be an absolute path, or unset for the default HOME/.deckterm)"
+  if [[ -L "$state_dir" && ! -e "$state_dir" ]] || \
+     [[ -e "$state_dir" && ! -d "$state_dir" ]]; then
+    first_install_refuse "the state folder path $state_dir exists but is not a folder"
+  fi
+  if [[ -d "$state_dir" && ! -x "$state_dir" ]]; then
+    first_install_refuse "cannot look inside the state folder $state_dir"
+  fi
+  for name in deckterm.db deckterm.db-wal deckterm.db-shm deckterm.db-journal \
+              bootstrap-token state-owner.lock.sqlite runtime.json backups tmux; do
+    if [[ -e "$state_dir/$name" || -L "$state_dir/$name" ]]; then
+      first_install_refuse_found "found $state_dir/$name, so DeckTerm has already run with this state folder"
+    fi
+  done
+  # Any entry in the schema-contracts folder is the record of an earlier
+  # install. A failed first install removes the contract it wrote, so a retry
+  # finds the folder empty again.
+  for path in "$contracts_dir"/* "$contracts_dir"/.[!.]* "$contracts_dir"/..?*; do
+    if [[ -e "$path" || -L "$path" ]]; then
+      first_install_refuse_found "found $path, a schema contract record of an earlier install"
+    fi
+  done
+  # On an empty host nothing listens on the service's port. Something that does
+  # would make the service fail after it wrote its state folder, the one failure
+  # a retry cannot recover from by itself.
+  if ss -ltnH "sport = :${target_port}" 2>/dev/null | grep -q .; then
+    first_install_refuse "something already listens on the target port ${target_port}; stop it or choose another TARGET_PORT"
+  fi
+}
+
+# Runs from cleanup after a failed or interrupted first install. It stops the
+# service only if this run started it, removes the current link only if this
+# run made it and it still points at this run's release folder, and removes
+# the schema contract only if this run wrote it. It never touches the state
+# folder, the previous link or anything that existed before the run.
+first_install_cleanup() {
+  if (( first_install_started == 1 )) && [[ -n "$systemd_service" ]]; then
+    XDG_RUNTIME_DIR="$xdg_runtime_dir" "$systemctl_bin" --user stop "$systemd_service" 9>&- || true
+  fi
+  if (( first_install_linked == 1 )) && [[ -L "$current_link" ]] && \
+     [[ "$(readlink "$current_link")" == "$release_dir" ]]; then
+    rm -f -- "$current_link"
+  fi
+  if (( first_install_contract_created == 1 )) && \
+     [[ -f "$first_install_contract" && ! -L "$first_install_contract" ]] && \
+     [[ "$(dirname "$first_install_contract")" == "$contracts_dir" ]]; then
+    rm -f -- "$first_install_contract"
+  fi
+  # Once no current link names it, the release folder counts as never
+  # promoted, so the release-folder removal below takes it away (only when this
+  # run created it, and only as a direct child of the releases folder).
+  if [[ ! -L "$current_link" ]] || \
+     [[ "$(readlink "$current_link")" != "$release_dir" ]]; then
+    promoted=0
+  fi
+  return 0
+}
+
 cleanup() {
   local status=$?
   trap - EXIT INT TERM HUP
@@ -182,6 +320,9 @@ cleanup() {
     sed -n '1,240p' "$candidate_log" >&2 || true
   fi
   remove_candidate_root
+  if (( status != 0 && first_install == 1 )); then
+    first_install_cleanup
+  fi
   if (( status != 0 && release_created == 1 && promoted == 0 )) && \
      [[ -d "$release_dir" ]] && is_direct_release_dir "$release_dir"; then
     rm -rf -- "$release_dir"
@@ -192,6 +333,10 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+
+if (( first_install == 1 )); then
+  first_install_checks
+fi
 
 if [[ -L "$current_link" ]]; then
   current_target=$(readlink -f "$current_link" || true)
@@ -253,6 +398,94 @@ if ss -ltnH "sport = :${candidate_port}" 2>/dev/null | grep -q .; then
   echo "Candidate port ${candidate_port} is already in use; refusing release." >&2
   ss -ltnp "sport = :${candidate_port}" 2>/dev/null >&2 || true
   exit 1
+fi
+
+# ── First install: the separate path of --first-install ─────────────────
+# No live state exists to back up and no earlier release exists to compare
+# with or roll back to. The candidate runs on an empty private state folder
+# (umask 077, inside the 0700 candidate root, removed with it, so a setup token
+# it writes never leaves it); its schema becomes the baseline contract that the
+# next normal upgrade checks against. The normal path below is not used.
+if (( first_install == 1 )); then
+  candidate_root=$(mktemp -d "${shared_dir}/.candidate-${release_id}.XXXXXX")
+  chmod 700 "$candidate_root"
+  candidate_log="${candidate_root}/candidate.log"
+  candidate_state="${candidate_root}/state"
+  candidate_capture="${candidate_root}/capture"
+  candidate_tmp="${candidate_root}/tmp"
+  candidate_workspace="${candidate_root}/workspace"
+  mkdir -m 700 "$candidate_state" "$candidate_capture" "$candidate_tmp" \
+    "$candidate_workspace"
+
+  candidate_namespace="preflight-${release_id:0:24}-${candidate_port}"
+  (
+    exec 9>&-
+    cd "$release_dir"
+    exec env -i \
+      HOME="${HOME:?}" \
+      PATH="$PATH" \
+      TMPDIR="$candidate_tmp" \
+      PORT="$candidate_port" \
+      HOST="127.0.0.1" \
+      DECKTERM_PREFLIGHT=1 \
+      DECKTERM_RELEASE="$release_id" \
+      DECKTERM_STATE_DIR="$candidate_state" \
+      DECKTERM_CAPTURE_ROOT="$candidate_capture" \
+      ALLOWED_FILE_ROOTS="$candidate_workspace" \
+      DECKTERM_RETENTION_DISABLED=1 \
+      TMUX_BACKEND=0 \
+      TMUX_SESSION_NAMESPACE="$candidate_namespace" \
+      "$bun_bin" --env-file="$shared_env" backend/index.ts
+  ) >"$candidate_log" 2>&1 &
+  candidate_pid=$!
+
+  candidate_url="http://127.0.0.1:${candidate_port}${health_path}"
+  "$trusted_health_waiter" "$candidate_url" 45
+  if ! candidate_is_running; then
+    echo "Candidate exited after reporting health; refusing release." >&2
+    exit 1
+  fi
+  "$bun_bin" "$trusted_release_tool" health \
+    "$candidate_url" "$release_id" preflight >/dev/null
+  if ! candidate_is_running; then
+    echo "Candidate exited during exact health verification; refusing release." >&2
+    exit 1
+  fi
+  stop_candidate
+
+  first_install_contract="$contracts_dir/${release_id}.json"
+  if [[ ! -e "$first_install_contract" && ! -L "$first_install_contract" ]]; then
+    first_install_contract_created=1
+  fi
+  "$bun_bin" "$trusted_release_tool" capture \
+    "$candidate_state/deckterm.db" "$release_id" \
+    "$first_install_contract" >/dev/null
+  remove_candidate_root
+
+  # Marked before the link exists, so an interruption right after ln is
+  # cleaned up too; cleanup checks that the link really names this release.
+  first_install_linked=1
+  ln -sT "$release_dir" "$current_link"
+  promoted=1
+
+  if [[ -n "$systemd_service" ]]; then
+    first_install_started=1
+    if ! XDG_RUNTIME_DIR="$xdg_runtime_dir" "$systemctl_bin" --user restart "$systemd_service" 9>&-; then
+      echo "First install: starting ${systemd_service} failed for release ${release_id}; removing what this run created." >&2
+      exit 1
+    fi
+  fi
+
+  live_url="http://127.0.0.1:${target_port}${health_path}"
+  if ! "$trusted_health_waiter" "$live_url" 45 || \
+     ! "$bun_bin" "$trusted_release_tool" health \
+        "$live_url" "$release_id" live >/dev/null; then
+    echo "First install: live verification failed for release ${release_id}; stopping the service and removing what this run created." >&2
+    exit 1
+  fi
+  echo "Verified: production is serving release ${release_id}."
+  echo "First install done. A new server keeps its one-time setup token in its own state folder; this driver never reads or prints it."
+  exit 0
 fi
 
 # This is the only intentional write to production state before promotion. It
