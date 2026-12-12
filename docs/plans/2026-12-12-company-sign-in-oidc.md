@@ -612,3 +612,23 @@ built; what is still owed before a promotion is listed at the end.
   sentence for a used-up token points at a command that refuses in that case.
 - **Still owed before a promotion:** the independent look at the integrated result of all sign-in slices and one
   end-to-end pass of design section 10 (plan 12.9, R4), which will also read this slice's doctor code.
+
+### Slice O9 with its review (12 December 2026)
+
+The owner role can now be handed to another person with one command on the server, and the sign-in page tells the truth about a setup token that was used up without making an owner. Three of the limits listed under slice O8 are closed: this one and the used-up token here, the screen for Unix accounts by users slice U1 (`docs/plans/2026-12-12-users-admin-company-server.md`).
+
+- **What it does:** `scripts/owner-transfer.ts`, run by the account that owns the state folder while DeckTerm is stopped (it takes the lock a running server holds). `--list` shows everyone; `--to <user id>` makes that person the owner; `--to-object-id <object ID>` adds a company sign-in person under the rules of "Add a person" and makes them the owner. Without `--yes` nothing changes. With it, one transaction leaves exactly one enabled owner, makes the previous owner a reviewed admin without wildcard grants, ends every sign-in session and every sign-in in progress, and writes one audit row `users.owner_transfer`. `POST /api/bootstrap` answers the reason `token_used_up` when the token matched and was deleted but the sign-in had ended; the page then says so and that a restart of DeckTerm makes a new token. The runbook's hand edit stays as the last resort.
+- **Decided:** `--to-object-id` is refused, like "Add a person", while per-user isolation is off and no trusted team is declared; `--to` with someone who already exists still works there.
+- **The one Codex review (three P1, three P2) and its one re-check:**
+
+| Finding | Ruling |
+| --- | --- |
+| The command does not verify the server or the service account | Rejected, and the re-check agrees: whoever can write the state folder as its owner can edit the database directly. The wording now says "the account that owns the state folder". |
+| The same object ID can get a second identity under another issuer | Not refused, and the re-check agrees: an identity is issuer plus object ID, and after a change of issuer this is the recovery the command is for. The command names each such record and its issuer, and the audit row lists them. After the re-check the note no longer advises disabling the record, which may hold another identity that still signs in. |
+| A value pasted into `--name` is printed | Fixed: `--email` and `--name` are shape-checked and never repeated. The re-check added that `--list` shows the stored name afterwards: that is what the list is for, so the dry run now says the values are stored as typed and shown to administrators. |
+| The setup token file is reported removed when the removal failed | Fixed. |
+| The new owner may be unable to sign in and nothing warns | Fixed: the warning checks the issuer of the current settings, also for `--to`. |
+| Control characters in stored names can forge lines of `--list` | Fixed: every stored value is made printable; the re-check added one direction mark (U+061C). |
+
+- **Checks:** `owner-transfer` 19 pass, `foundation-oidc-bootstrap` 9, `signin` 9, `auth-sessions-revoke` 6, `setup-token` 12; the type checks of `backend/` and `scripts/` pass. The command was run against seeded state folders by its tests, not against a server in use.
+- **Still owed before a promotion:** as under slice O8 (plan 12.9, R4); that look also reads this command.
