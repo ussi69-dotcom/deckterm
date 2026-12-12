@@ -168,6 +168,8 @@ export function createPipeLogTrimmer({
       return { path, outcome: "unchanged" };
     }
     if (!info.isFile()) return { path, outcome: "unchanged" };
+    // A log under its ceiling needs no reader count at all.
+    if (info.blocks * 512 <= ceilingBytes) return { path, outcome: "unchanged" };
     // From here to the start of fallocate there is no await: a reader that
     // attached while the file was measured is in this answer.
     const readers = readersOf(path);

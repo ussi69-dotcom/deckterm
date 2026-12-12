@@ -366,6 +366,11 @@ export function stagedCopyProblem(copy: {
   migrations: number[];
   /** backupId of the set that was checked */
   checkedBackupId: string;
+  /** databaseSha256 in the copy's RESTORE_RECEIPT.json: the fingerprint the
+   *  copied database was verified against when it was staged */
+  receiptDatabaseSha256: unknown;
+  /** the database's fingerprint in the manifest that was checked */
+  checkedDatabaseSha256: string;
   /** schema steps of this release */
   releaseMigrations: number[];
 }): string | null {
@@ -374,6 +379,15 @@ export function stagedCopyProblem(copy: {
     return (
       changed + "the checked set is backup " + copy.checkedBackupId + ", the copy is of " +
       (typeof copy.receiptBackupId === "string" ? "backup " + copy.receiptBackupId : "no known backup") +
+      ". Copy the set into a folder nothing else writes to and run this again"
+    );
+  }
+  // The same id is not enough: the copied database must be, byte for byte,
+  // the one that was checked. Staging verified the copy against this
+  // fingerprint before it wrote it into the receipt.
+  if (copy.receiptDatabaseSha256 !== copy.checkedDatabaseSha256) {
+    return (
+      changed + "the copy's database is not the one that was checked" +
       ". Copy the set into a folder nothing else writes to and run this again"
     );
   }
@@ -394,8 +408,16 @@ function keptFolderOfEarlierRun(stateDir: string): string | null {
   } catch {
     return null;
   }
-  // The time in the name sorts as text: the last one is the newest.
-  const kept = names.filter((name) => name.startsWith(prefix)).sort();
+  // Only a real folder whose name ends in the time this command writes
+  // (compactUtc) counts: a stray file with the same beginning does not. The
+  // time in the name sorts as text: the last one is the newest.
+  const kept = names
+    .filter((name) => name.startsWith(prefix) && /^\d{8}T\d{6}Z$/.test(name.slice(prefix.length)))
+    .filter((name) => {
+      const entry = lstatSync(join(dirname(stateDir), name), { throwIfNoEntry: false });
+      return Boolean(entry && entry.isDirectory() && !entry.isSymbolicLink());
+    })
+    .sort();
   return kept.length > 0 ? join(dirname(stateDir), kept[kept.length - 1]!) : null;
 }
 
@@ -474,8 +496,7 @@ export async function restoreOntoNewInstall(options: NewMachineRestoreOptions): 
     if (kept) {
       refuse(
         "there is no state folder at " + stateDir + ", but " + kept +
-          " is there: an earlier restore stopped half-way. Move that folder back (mv " + kept + " " + stateDir +
-          "), then run this again",
+          " is there: an earlier restore stopped half-way. Move that folder back to the state folder's path, then run this again",
       );
     }
     refuse(
@@ -580,11 +601,14 @@ export async function restoreOntoNewInstall(options: NewMachineRestoreOptions): 
           // What is published is what was checked above.
           const receipt = JSON.parse(readFileSync(join(staging, "RESTORE_RECEIPT.json"), "utf8")) as {
             backupId?: unknown;
+            databaseSha256?: unknown;
           };
           const changed = stagedCopyProblem({
             receiptBackupId: receipt.backupId,
             migrations: archiveMigrationVersions(join(staging, "deckterm.db")),
             checkedBackupId: verified.manifest.backupId,
+            receiptDatabaseSha256: receipt.databaseSha256,
+            checkedDatabaseSha256: verified.manifest.database.sha256,
             releaseMigrations: release,
           });
           if (changed) refuse(changed);

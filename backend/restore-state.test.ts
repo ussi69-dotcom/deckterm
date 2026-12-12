@@ -464,8 +464,21 @@ describe("restore on a new machine", () => {
 
   test("publishes only the set that was checked: another backup id or another schema in the copy is refused", () => {
     const release = [1, 2, 3];
-    const same = { receiptBackupId: "20261212T100000Z", migrations: [1, 2, 3], checkedBackupId: "20261212T100000Z", releaseMigrations: release };
+    const sha = "a".repeat(64);
+    const same = {
+      receiptBackupId: "20261212T100000Z",
+      migrations: [1, 2, 3],
+      checkedBackupId: "20261212T100000Z",
+      receiptDatabaseSha256: sha,
+      checkedDatabaseSha256: sha,
+      releaseMigrations: release,
+    };
     expect(stagedCopyProblem(same)).toBeNull();
+    // The same backup id with another database is not the checked set.
+    expect(stagedCopyProblem({ ...same, receiptDatabaseSha256: "b".repeat(64) })).toMatch(
+      /^the backup set changed while it was being restored: the copy's database is not the one that was checked/,
+    );
+    expect(stagedCopyProblem({ ...same, receiptDatabaseSha256: undefined })).toContain("is not the one that was checked");
     expect(stagedCopyProblem({ ...same, receiptBackupId: "20261213T100000Z" })).toMatch(
       /^the backup set changed while it was being restored: the checked set is backup 20261212T100000Z, the copy is of backup 20261213T100000Z/,
     );
@@ -494,10 +507,14 @@ describe("restore on a new machine", () => {
     const state = join(root, ".deckterm");
     mkdirSync(state + ".before-restore-20261211T090000Z", { mode: 0o700 });
     mkdirSync(state + ".before-restore-20261212T090000Z", { mode: 0o700 });
+    // Not what this command leaves behind: a plain file and a folder without
+    // the time in its name, both sorting after the real ones.
+    writeFileSync(state + ".before-restore-20261213T090000Z", "");
+    mkdirSync(state + ".before-restore-zzz", { mode: 0o700 });
     const before = readdirSync(root).sort();
     const newest = (state + ".before-restore-20261212T090000Z").replace(/[.]/g, "\\.");
     await expect(restoreOntoNewInstall({ manifestPath, stateDir: state, now: NOW })).rejects.toThrow(
-      new RegExp("there is no state folder at .*, but " + newest + " is there: an earlier restore stopped half-way\\. Move that folder back .*then run this again"),
+      new RegExp("there is no state folder at .*, but " + newest + " is there: an earlier restore stopped half-way\\. Move that folder back to the state folder's path, then run this again"),
     );
     expect(readdirSync(root).sort()).toEqual(before);
     expect(existsSync(state)).toBe(false);
