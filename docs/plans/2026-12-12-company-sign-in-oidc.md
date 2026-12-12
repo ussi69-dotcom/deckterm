@@ -575,3 +575,40 @@ doctor's profile are slice O8. No server sets these settings.
   the table is cut off on the right at the default window width.
 - **For slice O8:** describe the Sign out control, the notice and adding a person, and say truthfully what a newly
   added member can do at once.
+
+### Slice O8 (12 December 2026)
+
+An administrator who has never seen DeckTerm can switch company sign-in on from one place, and the Setup doctor (the
+health check behind More, Setup) checks the sign-in settings by name. With this slice the sign-in plan's slices are all
+built; what is still owed before a promotion is listed at the end.
+
+- **What it does:** a new section 8 of `docs/install-dedicated-server.md`: the checklist to send to the company's
+  Entra administrator with the exact portal steps, the key and certificate command, every setting with what it is
+  for, the reverse proxy lines (no access log on the callback address, the headers that must pass), the first owner
+  and the setup token, adding a colleague and what they can do at once, sessions and signing out, offboarding
+  (disable in DeckTerm first), switching back, a rehearsal with the development issuer, and every reason code of the
+  sign-in page with what to do. The Setup doctor has the profile "nginx reverse proxy + company sign-in (Entra ID)":
+  it reports each missing or malformed setting by name with the start-up check's own words, never shows key,
+  certificate, secret or token material, shows the trusted-team sentence of design 6.3 word for word when a trusted
+  team is declared with isolation off, and warns when nobody but the owner can be added. The Setup wizard never
+  writes a sign-in setting. `docs/security-model.md` says the mode is implemented; `README.md` and
+  `.env.example` list the settings.
+- **Where the plan and the code differ (the code wins):** the guide lives in the install guide, not in the
+  operations guide (which is this project's own runbook); the trusted-team sentence is shown only with isolation off
+  (with it on, the sentence would be false); when a setup token is used up without making an owner, the
+  administrator restarts DeckTerm (`setup-token.ts` refuses while a server runs without a token file); switching
+  back to another sign-in method is meant for a server that used that method before, because an owner made under
+  company sign-in has only an Entra identity.
+- **Checks:** `onboarding-api` 18 pass (two new cases, both fail before the change); a walk-through by the guide on
+  a private instance with the development issuer, in a real browser: first owner, the "not invited" page, adding a
+  colleague, sign-out, the doctor's profile (the "settings are complete" line, the trusted-team sentence, the nginx
+  block, no key material) and the procedure of 8.10 (the revoke tool refuses while DeckTerm runs and ends every
+  sign-in once it is stopped). The Entra portal steps follow Microsoft's documentation and were not tried against a
+  real tenant: that is the rehearsal of 12.10 on the company's server.
+- **Known limits, each queued:** the one-command installer cannot set up company sign-in (the guide sends the
+  administrator to the hand install); the command-line doctor does not check the sign-in settings; with per-user
+  isolation no screen links a person to their Unix account; an owner whose own Entra account stops working has no
+  supported way to hand the owner role over (the runbook's manual database step is all there is); the sign-in page's
+  sentence for a used-up token points at a command that refuses in that case.
+- **Still owed before a promotion:** the independent look at the integrated result of all sign-in slices and one
+  end-to-end pass of design section 10 (plan 12.9, R4), which will also read this slice's doctor code.
