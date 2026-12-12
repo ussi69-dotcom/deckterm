@@ -385,13 +385,22 @@ export const AUDIT_CSV_COLUMNS = [
 
 /**
  * A value as one CSV field. A spreadsheet runs a cell that starts with =, +,
- * - or @ as a formula (and a tab or a carriage return can start one too), so
- * such a value gets a leading apostrophe: the spreadsheet then shows it as
- * text. Every field is quoted, with its quotes doubled (RFC 4180).
+ * - or @ as a formula (also after leading white space or control characters,
+ * and a tab, carriage return or line feed can start one too), so such a
+ * value gets a leading apostrophe: the spreadsheet then shows it as text.
+ * Every field is quoted, with its quotes doubled (RFC 4180).
  */
 export function csvField(value: unknown): string {
   let text = value == null ? "" : String(value);
-  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+  // Some importers drop leading white space or control characters first, so
+  // look past them; a leading tab, carriage return or line feed is
+  // neutralised on its own.
+  if (
+    /^[\s\p{Cc}\p{Cf}]*[=+\-@]/u.test(text) ||
+    /^[\t\r\n]/.test(text)
+  ) {
+    text = `'${text}`;
+  }
   return `"${text.replace(/"/g, '""')}"`;
 }
 
@@ -429,40 +438,147 @@ export function streamAuditExport(
   filter: AuditFilter,
   plan: { maxRowid: number; rows: number },
   format: AuditExportFormat,
+  /** Called once when the stream ends, is cancelled or fails. */
+  onDone: () => void = () => {},
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   let cursor: AuditCursor | null = null;
   let sent = 0;
   let headerSent = format !== "csv";
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    onDone();
+  };
   return new ReadableStream<Uint8Array>({
     pull(controller) {
-      if (!headerSent) {
-        headerSent = true;
-        controller.enqueue(encoder.encode(auditCsvHeader()));
-        return;
+      try {
+        if (!headerSent) {
+          headerSent = true;
+          controller.enqueue(encoder.encode(auditCsvHeader()));
+          return;
+        }
+        const remaining = plan.rows - sent;
+        if (remaining <= 0) {
+          controller.close();
+          finish();
+          return;
+        }
+        const batch = selectRows(
+          db,
+          filter,
+          { cursor, maxRowid: plan.maxRowid },
+          Math.min(EXPORT_BATCH, remaining),
+        );
+        if (!batch.length) {
+          controller.close();
+          finish();
+          return;
+        }
+        sent += batch.length;
+        const last = batch[batch.length - 1]!;
+        cursor = { at: last.at, id: last.id };
+        const text = batch
+          .map(format === "csv" ? auditRowToCsv : auditRowToJsonLine)
+          .join("");
+        controller.enqueue(encoder.encode(text));
+      } catch (err) {
+        finish();
+        controller.error(err);
       }
-      const remaining = plan.rows - sent;
-      if (remaining <= 0) {
-        controller.close();
-        return;
-      }
-      const batch = selectRows(
-        db,
-        filter,
-        { cursor, maxRowid: plan.maxRowid },
-        Math.min(EXPORT_BATCH, remaining),
-      );
-      if (!batch.length) {
-        controller.close();
-        return;
-      }
-      sent += batch.length;
-      const last = batch[batch.length - 1]!;
-      cursor = { at: last.at, id: last.id };
-      const text = batch
-        .map(format === "csv" ? auditRowToCsv : auditRowToJsonLine)
-        .join("");
-      controller.enqueue(encoder.encode(text));
+    },
+    cancel() {
+      finish();
     },
   });
+}
+
+/**
+ * How many exports may run at once: one per person and two for the whole
+ * server (audit S5, review P2-2). acquire() answers a release function, or
+ * null when a slot is not free; release is safe to call more than once.
+ */
+export function createAuditExportSlots(
+  limits: { perPerson: number; total: number } = { perPerson: 1, total: 2 },
+) {
+  const byPerson = new Map<string, number>();
+  let total = 0;
+  return {
+    acquire(personId: string): (() => void) | null {
+      const mine = byPerson.get(personId) ?? 0;
+      if (mine >= limits.perPerson || total >= limits.total) return null;
+      byPerson.set(personId, mine + 1);
+      total += 1;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        total -= 1;
+        const left = (byPerson.get(personId) ?? 1) - 1;
+        if (left > 0) byPerson.set(personId, left);
+        else byPerson.delete(personId);
+      };
+    },
+    get running(): number {
+      return total;
+    },
+  };
+}
+
+/**
+ * The data of a Files or Git change row (audit S5), checked at run time
+ * before the row is written: every key must be one this action may hold and
+ * every value of the kind that key allows: a boolean, a count, a word from
+ * the key's own list, or the id of a registered folder. Answers what is
+ * wrong, or null when the data is acceptable.
+ */
+type ChangeValueKind = "boolean" | "count" | "rootId" | readonly string[];
+const BROKERED = { brokered: "boolean" } as const;
+export const PANEL_CHANGE_VOCABULARY: Readonly<
+  Record<string, Readonly<Record<string, ChangeValueKind>>>
+> = Object.freeze({
+  "git.stage": { paths: "count", ...BROKERED },
+  "git.unstage": { paths: "count", ...BROKERED },
+  "git.commit": { amend: "boolean", ...BROKERED },
+  "git.checkout": { ...BROKERED },
+  "git.branch": {
+    op: ["create", "delete"],
+    checkout: "boolean",
+    force: "boolean",
+    ...BROKERED,
+  },
+  "git.stash": { op: ["push", "pop", "apply", "drop"], ...BROKERED },
+  "git.discard": { tracked: "count", untracked: "count", ...BROKERED },
+  "git.push": { setUpstream: "boolean", ...BROKERED },
+  "git.pull": { ...BROKERED },
+  "git.fetch": { ...BROKERED },
+  "file.upload": { bytes: "count", ...BROKERED },
+  "file.mkdir": { ...BROKERED },
+  "file.rename": { crossRoot: "boolean", toRootId: "rootId", ...BROKERED },
+});
+
+export function panelChangeDataProblem(
+  action: string,
+  data: Record<string, unknown>,
+  registeredRootIds: readonly string[],
+): string | null {
+  const allowed = Object.hasOwn(PANEL_CHANGE_VOCABULARY, action)
+    ? PANEL_CHANGE_VOCABULARY[action]
+    : null;
+  if (!allowed) return `unknown action ${action}`;
+  for (const [key, value] of Object.entries(data)) {
+    if (!Object.hasOwn(allowed, key)) return `${action}: unknown key ${key}`;
+    const kind = allowed[key]!;
+    const ok =
+      kind === "boolean"
+        ? typeof value === "boolean"
+        : kind === "count"
+          ? Number.isSafeInteger(value) && (value as number) >= 0
+          : kind === "rootId"
+            ? typeof value === "string" && registeredRootIds.includes(value)
+            : typeof value === "string" && kind.includes(value);
+    if (!ok) return `${action}: ${key} is not an allowed value`;
+  }
+  return null;
 }

@@ -88,8 +88,10 @@ import {
   AUDIT_EXPORT_MAX_ROWS,
   AUDIT_PAGE_DEFAULT,
   AUDIT_PAGE_MAX,
+  createAuditExportSlots,
   describeAuditFilter,
   listAuditPage,
+  panelChangeDataProblem,
   parseAuditQuery,
   planAuditExport,
   streamAuditExport,
@@ -6071,37 +6073,83 @@ async function requireFileAccess(
   return { ok: true };
 }
 
+const AUDIT_UNAVAILABLE_SENTENCE =
+  "The change was not made because it could not be recorded. Try again.";
+
+type PanelChange =
+  | { ok: true; failed: () => void }
+  | { ok: false; response: Response };
+
 /**
- * Audit S5: one allow row for a change a person made through the Files or
- * Git panel, written after the change succeeded (the gate's own rows say
- * the person could use the folder; this one says what they changed there).
- * The data holds a fixed vocabulary and counts only: never a path, a file's
- * content, a commit message, a branch or remote name, or another value from
- * the request.
+ * Audit S5: the row for a change a person makes through the Files or Git
+ * panel, written BEFORE the change (the gate's own rows say the person could
+ * use the folder; this one says what they set out to change there).
+ *
+ * - The row cannot be written (a locked or broken database, or data outside
+ *   the fixed vocabulary): the change is not made, and the caller answers the
+ *   503 `audit_unavailable` this returns.
+ * - The change then fails: the caller calls `failed()`, which writes a second
+ *   row for the same action with the reason `change_failed`. If that write
+ *   fails too it is logged, and the route answers the change's own error.
+ *
+ * So a `change` row with no `change_failed` row after it means the change
+ * was made, or the server stopped in the middle of it.
+ *
+ * The data holds fixed words, counts and ids of registered folders only,
+ * checked at run time against the list in `panelChangeDataProblem`
+ * (backend/services/audit-trail.ts): never a path, a file's content, a
+ * commit message, a branch or remote name.
  */
-async function auditPanelChange(
+async function beginPanelChange(
   c: any,
   action: string,
   rootId: string,
   data: Record<string, unknown>,
-): Promise<void> {
-  const state = await getFoundationState();
-  const actor = getCurrentActor(c);
-  let actorUserId = actor.id;
+): Promise<PanelChange> {
   try {
-    actorUserId = resolveCanonicalOwnerId(state, actor).ownerId;
-  } catch {
-    // An identity conflict was refused at the gate; keep the raw id here.
+    const state = await getFoundationState();
+    const problem = panelChangeDataProblem(
+      action,
+      data,
+      state.roots.map((root) => root.id),
+    );
+    if (problem) throw new Error(`audit data refused: ${problem}`);
+    const actor = getCurrentActor(c);
+    let actorUserId = actor.id;
+    try {
+      actorUserId = resolveCanonicalOwnerId(state, actor).ownerId;
+    } catch {
+      // An identity conflict was refused at the gate; keep the raw id here.
+    }
+    const row = {
+      actorUserId,
+      action,
+      resourceType: "root",
+      resourceId: rootId || null,
+      decision: "allow" as const,
+      data,
+    };
+    writeAuditEvent(state.db, { ...row, reason: "change" });
+    return {
+      ok: true,
+      failed: () => {
+        try {
+          writeAuditEvent(state.db, { ...row, reason: "change_failed" });
+        } catch (err) {
+          console.error(`[audit] could not record that ${action} failed:`, err);
+        }
+      },
+    };
+  } catch (err) {
+    console.error(`[audit] ${action} not made: its audit row could not be written:`, err);
+    return {
+      ok: false,
+      response: c.json(
+        { error: AUDIT_UNAVAILABLE_SENTENCE, reason: "audit_unavailable" },
+        503,
+      ),
+    };
   }
-  writeAuditEvent(state.db, {
-    actorUserId,
-    action,
-    resourceType: "root",
-    resourceId: rootId || null,
-    decision: "allow",
-    reason: "ok",
-    data,
-  });
 }
 
 /**
@@ -9873,6 +9921,10 @@ export function createWebApp(
     });
   });
 
+  const auditExportSlots = createAuditExportSlots();
+  const AUDIT_EXPORT_BUSY_SENTENCE =
+    "An export is already running. Wait until it has finished, then try again.";
+
   app.get("/api/audit/export", async (c) => {
     const format = c.req.query("format");
     const auditFormat =
@@ -9910,45 +9962,66 @@ export function createWebApp(
         400,
       );
     }
-    const state = await getFoundationState();
-    // The rows the export covers are fixed first; the export's own row is
-    // written after that, so it is not part of the file it describes.
-    const plan = planAuditExport(state.db, parsed.filter, parsed.limit);
-    writeAuditEvent(state.db, {
-      actorUserId: gate.ownerId,
-      action: "audit.export",
-      resourceType: "audit",
-      resourceId: null,
-      decision: "allow",
-      reason: `role_${gate.user.role}`,
-      data: {
-        format: auditFormat,
-        filter: describeAuditFilter(parsed.filter),
-        rows: plan.rows,
-        limit: parsed.limit,
-        limitReached: plan.limitReached,
+    // One export at a time per person and two for the server (review P2-2):
+    // a further request is refused before any query and writes no row. The
+    // slot is freed when the stream ends, is cancelled or fails.
+    const release = auditExportSlots.acquire(gate.ownerId);
+    if (!release) {
+      return c.json(
+        { error: AUDIT_EXPORT_BUSY_SENTENCE, reason: "export_busy" },
+        429,
+      );
+    }
+    let stream: ReadableStream<Uint8Array>;
+    let plan: ReturnType<typeof planAuditExport>;
+    try {
+      const state = await getFoundationState();
+      // The rows the export covers are fixed first; the export's own row is
+      // written after that, so it is not part of the file it describes.
+      plan = planAuditExport(state.db, parsed.filter, parsed.limit);
+      writeAuditEvent(state.db, {
+        actorUserId: gate.ownerId,
+        action: "audit.export",
+        resourceType: "audit",
+        resourceId: null,
+        decision: "allow",
+        reason: `role_${gate.user.role}`,
+        data: {
+          format: auditFormat,
+          filter: describeAuditFilter(parsed.filter),
+          rows: plan.rows,
+          limit: parsed.limit,
+          limitReached: plan.limitReached,
+        },
+      });
+      stream = streamAuditExport(
+        state.db,
+        parsed.filter,
+        plan,
+        auditFormat,
+        release,
+      );
+    } catch (err) {
+      release();
+      throw err;
+    }
+    const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        "Content-Type":
+          auditFormat === "csv"
+            ? "text/csv; charset=utf-8"
+            : "application/x-ndjson; charset=utf-8",
+        "Content-Disposition": `attachment; filename="deckterm-audit-${stamp}Z.${auditFormat}"`,
+        "Cache-Control": "no-store",
+        // How many rows the file holds, the most one export answers, and
+        // whether that limit left older matching rows out.
+        "X-DeckTerm-Audit-Rows": String(plan.rows),
+        "X-DeckTerm-Audit-Limit": String(parsed.limit),
+        "X-DeckTerm-Audit-Limit-Reached": plan.limitReached ? "1" : "0",
       },
     });
-    const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
-    return new Response(
-      streamAuditExport(state.db, parsed.filter, plan, auditFormat),
-      {
-        status: 200,
-        headers: {
-          "Content-Type":
-            auditFormat === "csv"
-              ? "text/csv; charset=utf-8"
-              : "application/x-ndjson; charset=utf-8",
-          "Content-Disposition": `attachment; filename="deckterm-audit-${stamp}Z.${auditFormat}"`,
-          "Cache-Control": "no-store",
-          // How many rows the file holds, the most one export answers, and
-          // whether that limit left older matching rows out.
-          "X-DeckTerm-Audit-Rows": String(plan.rows),
-          "X-DeckTerm-Audit-Limit": String(parsed.limit),
-          "X-DeckTerm-Audit-Limit-Reached": plan.limitReached ? "1" : "0",
-        },
-      },
-    );
   });
 
   app.post("/api/users", async (c) => {
@@ -14409,6 +14482,8 @@ export function createWebApp(
     if (!scoped.ok)
       return c.json(scoped.body, { status: scoped.status as any });
     const fx = getFsExecutor(execCtx.ctx);
+    // Audit S5: the row is written right before the write (below).
+    let uploadChange: PanelChange | null = null;
 
     try {
       // Check if target is a directory
@@ -14453,17 +14528,19 @@ export function createWebApp(
       if (isReservedTrashPath(destRel))
         return c.json({ error: "Trash path is reserved" }, 403);
       const buffer = await file.arrayBuffer();
-      await fx.write(scoped.root, destRel, Buffer.from(buffer));
-      await auditPanelChange(c, "file.upload", scoped.rootId, {
+      uploadChange = await beginPanelChange(c, "file.upload", scoped.rootId, {
         bytes: buffer.byteLength,
         brokered: fx.brokered,
       });
+      if (!uploadChange.ok) return uploadChange.response;
+      await fx.write(scoped.root, destRel, Buffer.from(buffer));
 
       const destDisplay = `${scoped.root}/${destRel}`;
       debug(`File uploaded: ${destDisplay}`);
 
       return c.json({ ok: true, path: destDisplay });
     } catch (err) {
+      if (uploadChange?.ok) uploadChange.failed();
       debug(`Upload error:`, err);
       if (err instanceof FsExecError)
         return fsErrorResponse(c, err, "Failed to upload file");
@@ -14491,13 +14568,15 @@ export function createWebApp(
       ? `${scoped.root}/${scoped.relPath}`
       : scoped.root;
 
+    const mkdirChange = await beginPanelChange(c, "file.mkdir", scoped.rootId, {
+      brokered: fx.brokered,
+    });
+    if (!mkdirChange.ok) return mkdirChange.response;
     try {
       await fx.mkdir(scoped.root, scoped.relPath);
-      await auditPanelChange(c, "file.mkdir", scoped.rootId, {
-        brokered: fx.brokered,
-      });
       return c.json({ ok: true, path: dirDisplay });
     } catch (err: unknown) {
+      mkdirChange.failed();
       const error = err as { code?: string };
       if (
         error.code === "EEXIST" ||
@@ -14691,6 +14770,8 @@ export function createWebApp(
         400,
       );
     }
+    // Audit S5: the row is written right before the rename (below).
+    let renameChange: PanelChange | null = null;
     try {
       if (execCtx.ctx.kind === "legacy" && scopedFrom.root !== scopedTo.root) {
         // Legacy cross-root move: both endpoints were access-checked; rename the
@@ -14707,26 +14788,31 @@ export function createWebApp(
         // common ancestor: the helper refuses and so does the move.
         const common = commonAncestorDir(scopedFrom.root, scopedTo.root);
         const fx = getFsExecutor(execCtx.ctx);
+        // The destination folder's id (a registered folder, like the row's
+        // own resource id), never its path.
+        renameChange = await beginPanelChange(c, "file.rename", scopedFrom.rootId, {
+          crossRoot: true,
+          ...(scopedTo.rootId ? { toRootId: scopedTo.rootId } : {}),
+          brokered: fx.brokered,
+        });
+        if (!renameChange.ok) return renameChange.response;
         await fx.rename(
           common,
           relative(common, fromAbs),
           relative(common, toAbs),
         );
-        await auditPanelChange(c, "file.rename", scopedFrom.rootId, {
-          crossRoot: true,
-          toRootId: scopedTo.rootId || null,
-          brokered: fx.brokered,
-        });
         return c.json({ ok: true });
       }
       const fx = getFsExecutor(execCtx.ctx);
-      await fx.rename(scopedFrom.root, scopedFrom.relPath, scopedTo.relPath);
-      await auditPanelChange(c, "file.rename", scopedFrom.rootId, {
+      renameChange = await beginPanelChange(c, "file.rename", scopedFrom.rootId, {
         crossRoot: false,
         brokered: fx.brokered,
       });
+      if (!renameChange.ok) return renameChange.response;
+      await fx.rename(scopedFrom.root, scopedFrom.relPath, scopedTo.relPath);
       return c.json({ ok: true });
     } catch (err) {
+      if (renameChange?.ok) renameChange.failed();
       if (err instanceof FsExecError && err.code === "exists")
         return c.json({ error: RENAME_EXISTS_MESSAGE, reason: "exists" }, 409);
       if (err instanceof FsExecError)
@@ -15604,9 +15690,15 @@ export function createWebApp(
     const seen = readSeenGitTop(body.gitTop);
     if (!seen.ok) return invalidSeenGitTop(c);
 
+    const stageChange = await beginPanelChange(c, "git.stage", g.rootId, {
+      paths: paths.length,
+      brokered: g.git.ctx.kind === "brokered",
+    });
+    if (!stageChange.ok) return stageChange.response;
     try {
       const result = await stagePathsInternal(g.git, paths, seen.top);
       if (!result.ok) {
+        stageChange.failed();
         if ("refused" in result) {
           return gitTopRefusal(c, "Git add failed", result.refused);
         }
@@ -15615,12 +15707,9 @@ export function createWebApp(
           400,
         );
       }
-      await auditPanelChange(c, "git.stage", g.rootId, {
-        paths: paths.length,
-        brokered: g.git.ctx.kind === "brokered",
-      });
       return c.json({ ok: true });
     } catch (err) {
+      stageChange.failed();
       return c.json({ error: "Git add failed", message: String(err) }, 400);
     }
   });
@@ -15743,9 +15832,15 @@ export function createWebApp(
     const seen = readSeenGitTop(body.gitTop);
     if (!seen.ok) return invalidSeenGitTop(c);
 
+    let unstageChange: PanelChange | null = null;
     try {
       const top = await gitCwdAtTop(g.git, seen.top);
       if (!top.at) return gitTopRefusal(c, "Git restore failed", top.reason);
+      unstageChange = await beginPanelChange(c, "git.unstage", g.rootId, {
+        paths: paths.length,
+        brokered: g.git.ctx.kind === "brokered",
+      });
+      if (!unstageChange.ok) return unstageChange.response;
       const result = await runGit(top.at, [
         "restore",
         "--staged",
@@ -15753,17 +15848,15 @@ export function createWebApp(
         ...paths,
       ]);
       if (!result.ok) {
+        unstageChange.failed();
         return c.json(
           { error: "Git restore failed", message: result.stderr.trim() },
           400,
         );
       }
-      await auditPanelChange(c, "git.unstage", g.rootId, {
-        paths: paths.length,
-        brokered: g.git.ctx.kind === "brokered",
-      });
       return c.json({ ok: true });
     } catch (err) {
+      if (unstageChange?.ok) unstageChange.failed();
       return c.json({ error: "Git restore failed", message: String(err) }, 400);
     }
   });
@@ -15782,6 +15875,11 @@ export function createWebApp(
       return c.json({ error: "Message required" }, 400);
     }
 
+    const commitChange = await beginPanelChange(c, "git.commit", g.rootId, {
+      amend: Boolean(amend),
+      brokered: g.git.ctx.kind === "brokered",
+    });
+    if (!commitChange.ok) return commitChange.response;
     try {
       const args = amend
         ? ["commit", "--amend", "-m", message]
@@ -15789,6 +15887,7 @@ export function createWebApp(
       const result = await runGit(g.git, args);
 
       if (!result.ok) {
+        commitChange.failed();
         // git reports the common failure ("nothing to commit") on stdout, not
         // stderr — fall back to stdout so the panel shows a real reason instead
         // of an empty "Commit failed:" line.
@@ -15797,12 +15896,9 @@ export function createWebApp(
         return c.json({ error: "Commit failed", message: reason }, 400);
       }
 
-      await auditPanelChange(c, "git.commit", g.rootId, {
-        amend: Boolean(amend),
-        brokered: g.git.ctx.kind === "brokered",
-      });
       return c.json({ ok: true, output: result.output });
     } catch (err) {
+      commitChange.failed();
       return c.json({ error: "Git commit failed", message: String(err) }, 400);
     }
   });
@@ -16001,6 +16097,10 @@ export function createWebApp(
       return c.json({ error: "Invalid branch name" }, 400);
     }
 
+    const checkoutChange = await beginPanelChange(c, "git.checkout", g.rootId, {
+      brokered: g.git.ctx.kind === "brokered",
+    });
+    if (!checkoutChange.ok) return checkoutChange.response;
     try {
       const { stderr, code: exitCode } = await runGit(g.git, [
         "checkout",
@@ -16009,14 +16109,13 @@ export function createWebApp(
       ]);
 
       if (exitCode !== 0) {
+        checkoutChange.failed();
         return c.json({ error: "Checkout failed", message: stderr }, 400);
       }
 
-      await auditPanelChange(c, "git.checkout", g.rootId, {
-        brokered: g.git.ctx.kind === "brokered",
-      });
       return c.json({ success: true, branch });
     } catch (err) {
+      checkoutChange.failed();
       return c.json(
         { error: "Git checkout failed", message: String(err) },
         400,
@@ -16044,18 +16143,26 @@ export function createWebApp(
           ? ["checkout", "-b", name]
           : ["branch", name]
         : ["branch", force ? "-D" : "-d", name];
-    const result = await runGit(g.git, args);
-    if (!result.ok) {
-      const reason =
-        result.stderr.trim() || result.output.trim() || "git branch failed";
-      return c.json({ error: "Git branch failed", message: reason }, 400);
-    }
-    await auditPanelChange(c, "git.branch", g.rootId, {
+    const branchChange = await beginPanelChange(c, "git.branch", g.rootId, {
       op: action === "create" ? "create" : "delete",
       checkout: action === "create" && Boolean(checkout),
       force: action === "delete" && Boolean(force),
       brokered: g.git.ctx.kind === "brokered",
     });
+    if (!branchChange.ok) return branchChange.response;
+    let result: Awaited<ReturnType<typeof runGit>>;
+    try {
+      result = await runGit(g.git, args);
+    } catch (err) {
+      branchChange.failed();
+      throw err;
+    }
+    if (!result.ok) {
+      branchChange.failed();
+      const reason =
+        result.stderr.trim() || result.output.trim() || "git branch failed";
+      return c.json({ error: "Git branch failed", message: reason }, 400);
+    }
     return c.json({ ok: true, name, action });
   });
 
@@ -16092,14 +16199,19 @@ export function createWebApp(
     if (!g.ok) {
       return c.json(g.body, { status: g.status as any });
     }
-    if (!["push", "pop", "apply", "drop"].includes(action)) {
+    // The op is taken from this list, not from the request, so the audit
+    // row below can only ever hold one of these four words.
+    const stashOp = (["push", "pop", "apply", "drop"] as const).find(
+      (op) => op === action,
+    );
+    if (!stashOp) {
       return c.json({ error: "Invalid stash action" }, 400);
     }
     if (index !== undefined && (!Number.isInteger(index) || index < 0)) {
       return c.json({ error: "Invalid stash index" }, 400);
     }
-    const args = ["stash", action as string];
-    if (action === "push") {
+    const args: string[] = ["stash", stashOp];
+    if (stashOp === "push") {
       args.push("--include-untracked");
       if (typeof message === "string" && message.trim()) {
         args.push("-m", message.trim());
@@ -16107,16 +16219,24 @@ export function createWebApp(
     } else if (index !== undefined) {
       args.push(`stash@{${index}}`);
     }
-    const result = await runGit(g.git, args);
+    const stashChange = await beginPanelChange(c, "git.stash", g.rootId, {
+      op: stashOp,
+      brokered: g.git.ctx.kind === "brokered",
+    });
+    if (!stashChange.ok) return stashChange.response;
+    let result: Awaited<ReturnType<typeof runGit>>;
+    try {
+      result = await runGit(g.git, args);
+    } catch (err) {
+      stashChange.failed();
+      throw err;
+    }
     if (!result.ok) {
+      stashChange.failed();
       const reason =
         result.stderr.trim() || result.output.trim() || "git stash failed";
       return c.json({ error: "Git stash failed", message: reason }, 400);
     }
-    await auditPanelChange(c, "git.stash", g.rootId, {
-      op: action as string,
-      brokered: g.git.ctx.kind === "brokered",
-    });
     return c.json({ ok: true, output: result.output });
   });
 
@@ -16173,34 +16293,43 @@ export function createWebApp(
       .entries) {
       (rawStatus === "??" ? untracked : tracked).push(path);
     }
-    if (tracked.length > 0) {
-      const res = await runGit(g.git, [
-        "restore",
-        "--worktree",
-        "--",
-        ...tracked,
-      ]);
-      if (!res.ok) {
-        return c.json(
-          { error: "Git restore failed", message: res.stderr.trim() },
-          400,
-        );
-      }
-    }
-    if (untracked.length > 0) {
-      const res = await runGit(g.git, ["clean", "-f", "--", ...untracked]);
-      if (!res.ok) {
-        return c.json(
-          { error: "Git clean failed", message: res.stderr.trim() },
-          400,
-        );
-      }
-    }
-    await auditPanelChange(c, "git.discard", g.rootId, {
+    // The counts come from the status read above, before anything changes.
+    const discardChange = await beginPanelChange(c, "git.discard", g.rootId, {
       tracked: tracked.length,
       untracked: untracked.length,
       brokered: g.git.ctx.kind === "brokered",
     });
+    if (!discardChange.ok) return discardChange.response;
+    try {
+      if (tracked.length > 0) {
+        const res = await runGit(g.git, [
+          "restore",
+          "--worktree",
+          "--",
+          ...tracked,
+        ]);
+        if (!res.ok) {
+          discardChange.failed();
+          return c.json(
+            { error: "Git restore failed", message: res.stderr.trim() },
+            400,
+          );
+        }
+      }
+      if (untracked.length > 0) {
+        const res = await runGit(g.git, ["clean", "-f", "--", ...untracked]);
+        if (!res.ok) {
+          discardChange.failed();
+          return c.json(
+            { error: "Git clean failed", message: res.stderr.trim() },
+            400,
+          );
+        }
+      }
+    } catch (err) {
+      discardChange.failed();
+      throw err;
+    }
     return c.json({ ok: true, discarded: { tracked, untracked } });
   });
 
@@ -16262,16 +16391,24 @@ export function createWebApp(
       if (op === "push" && setUpstream) args.push("-u");
       if (remote) args.push(remote);
       if (op !== "fetch" && branch) args.push(branch);
-      const result = await runGit(g.git, args, 30000);
+      const networkChange = await beginPanelChange(c, `git.${op}`, g.rootId, {
+        ...(op === "push" ? { setUpstream: Boolean(setUpstream) } : {}),
+        brokered: false,
+      });
+      if (!networkChange.ok) return networkChange.response;
+      let result: Awaited<ReturnType<typeof runGit>>;
+      try {
+        result = await runGit(g.git, args, 30000);
+      } catch (err) {
+        networkChange.failed();
+        throw err;
+      }
       if (!result.ok) {
+        networkChange.failed();
         const reason =
           result.stderr.trim() || result.output.trim() || `git ${op} failed`;
         return c.json({ error: `Git ${op} failed`, message: reason }, 400);
       }
-      await auditPanelChange(c, `git.${op}`, g.rootId, {
-        ...(op === "push" ? { setUpstream: Boolean(setUpstream) } : {}),
-        brokered: false,
-      });
       return c.json({ ok: true, output: result.output + result.stderr });
     });
   }

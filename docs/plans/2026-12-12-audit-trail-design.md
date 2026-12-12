@@ -45,11 +45,16 @@ people routes (`/api/users`, `/api/admin/sessions`). A member gets the same refu
 `GET /api/audit/export?format=csv|jsonl` with the same filters and gate.
 
 - **CSV**, for a spreadsheet: a header row, then one row per audit row, every field quoted. A
-  value that starts with `=`, `+`, `-` or `@` (or a tab or a carriage return) gets a
-  leading apostrophe, so a spreadsheet shows it as text and never runs it as a formula.
+  value that starts with `=`, `+`, `-` or `@`, also after leading white space or control
+  characters (some importers drop those first), or that starts with a tab, carriage return or
+  line feed, gets a leading apostrophe, so a spreadsheet shows it as text and never runs it as a
+  formula.
 - **JSON Lines**, for tools (a SIEM, `jq`): one JSON object per line, the same fields as the
   reader.
 - **Streamed** in steps of 500 rows, so a large export never sits in memory whole.
+- **One at a time**: one export per person and two for the whole server at once; a further
+  request gets `429`, `export_busy` and a sentence, and writes no `audit.export` row. The slot
+  is freed when the stream ends, is cancelled or fails (`createAuditExportSlots`).
 - **Bounded**: at most 50,000 rows per export (a request may ask for fewer with `limit`). Before
   anything is sent, the server fixes which rows the export covers (those that exist at that
   moment) and counts them, so the headers can say how many rows the file holds
@@ -100,10 +105,26 @@ and the git actions commit, checkout, stash and discard; the brief asked to chec
 | Task edit, pause, reset | No | No | They change a task's status label; the task's terminal is recorded when it starts |
 | Download | The folder gate's row | unchanged | Reading, not a change |
 
-A change row is written only after the change succeeded (a failed checkout writes none; its
-folder gate row still shows the attempt). Its details are a fixed vocabulary and counts: never a
-path, file content, commit message, branch or remote name, or another value from the request, as
-the people routes do.
+**A change row is written before the change** (fix round 1, after the independent review): if
+the row cannot be written, the change is not made and the route answers `503`,
+`audit_unavailable`, "The change was not made because it could not be recorded. Try again."
+Its reason is `change` (the page shows "Change made"). If the change then fails, a second row
+for the same action and data follows with the reason `change_failed` ("Change failed"); if that
+row cannot be written, the server logs it and the route answers the change's own error. A
+`change` row with no `change_failed` row after it therefore means the change was made, or the
+server stopped in the middle of it, which the trail cannot tell apart. (The first version wrote
+one row after a success; when that write failed the change stayed and the trail had no row.)
+
+The row before the change holds only what is known before it. Nothing had to be dropped:
+`git.discard` counts its tracked and untracked files from the status read that precedes the
+restore and clean, upload counts the bytes it received, stage and unstage count the paths asked
+for, and the rest are fixed words from the checked request (`op` of stash and branch is taken
+from the route's own list, not the request). The details are fixed words, counts and ids of
+registered folders only (`toRootId`, the destination folder of a move between folders, is an id
+of the same kind as the row's `resource_id`); never a path, a file's content, a commit message,
+a branch or remote name. `panelChangeDataProblem` in `backend/services/audit-trail.ts` checks
+every key and value against its list at run time before the row is written; data outside it
+is treated like a row that cannot be written (the change is not made).
 
 ### 1.5 What this slice does not change
 
@@ -113,6 +134,15 @@ the people routes do.
   today (counted 11 December), fine for years at that rate. An index, if it is ever needed, comes
   with the new table of part 3 (an index on a new table is allowed).
 - No request metadata (client address, browser, request id) in a row.
+- Export cost: exports are limited to one per person and two at once, but each still reads the
+  table on the request's own thread and sorts it without an index. No worker thread and no index
+  in this slice; both are left for later (the index can only come with a new table, part 3).
+- Rows deleted while an export streams (only the retention clean-up of part 2 would delete
+  audit rows) would make the file shorter than its `X-DeckTerm-Audit-Rows` header says.
+- Cursor and stored times: every audit row is written by `writeAuditEvent`, the one
+  `INSERT INTO audit_events` in the code since the table was made (May 2026), which stores
+  `toISOString()` (always with milliseconds and `Z`). The cursor accepts exactly that form; a
+  test pins both the single writer and the form, so a second writer with another form fails it.
 - Nothing is deleted; nothing is chained. Parts 2 and 3.
 
 ## 2. Retention: how long rows are kept (designed, not built)
@@ -193,3 +223,9 @@ you know".
   equal times, and an export of 1,203 rows read in steps, which leaves out a row written later.
 - `web/audit-trail.test.js`: who sees the tab, the query, each column, the sentences, a render
   that inserts only text, and the controller's load, load more, export and refusal.
+- Fix round 1: with a database trigger that refuses change rows, a commit, a stash and a new
+  folder are not made and answer 503 `audit_unavailable`; a failed commit and a failed checkout
+  leave `change` then `change_failed`; every change row's keys and values are checked against
+  a list written in the test; a cross-folder move names the destination folder's id; export
+  slots (busy, freed on cancel, on end and on failure); the listing's `no-store` header; the
+  extra CSV cases; the single audit writer and its time form.

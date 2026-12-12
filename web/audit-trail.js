@@ -98,6 +98,10 @@
 
   const REASON_LABELS = Object.freeze({
     ok: "Done",
+    // A Files or Git change: the row is written before the change, and a
+    // second row says when the change then failed.
+    change: "Change made",
+    change_failed: "Change failed",
     owner: "Their own",
     role_owner: "Owner",
     role_admin: "Administrator",

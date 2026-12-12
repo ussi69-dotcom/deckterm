@@ -156,6 +156,12 @@ test("each row: local time with the exact time kept, name beside id, plain actio
   const same = buildAuditRows([{ ...API_ROWS[0], actorId: "anonymous", actorName: "anonymous" }]);
   expect(same[0].who).toBe("anonymous");
   expect(same[0].whoId).toBe("");
+  // Fix round 1: a change row and the row of a change that failed.
+  const changes = buildAuditRows([
+    { ...API_ROWS[0], id: "c1", reason: "change" },
+    { ...API_ROWS[0], id: "c2", reason: "change_failed" },
+  ]);
+  expect(changes.map((r) => r.why)).toEqual(["Change made", "Change failed"]);
   expect(buildAuditRows(null)).toEqual([]);
   expect(buildAuditRows([null, {}, { id: "x" }]).length).toBe(1);
 });
