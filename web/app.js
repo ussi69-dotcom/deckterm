@@ -1023,6 +1023,9 @@ class ReconnectingWebSocket {
   // queued, false when it was refused (closed or ended terminal).
   sendInput(data) {
     if (typeof data !== "string" || !data) return false;
+    // Sent or queued: the page's session-list refresh follows a submitted
+    // line more closely than plain output (web/telemetry-refresh.js).
+    this.callbacks.onInput?.(data);
     const queue = this.inputQueue;
     const canSendNow =
       this.ws?.readyState === WebSocket.OPEN &&
@@ -12925,6 +12928,15 @@ class TerminalManager {
     this.telemetryScheduler.onOutput();
   }
 
+  // Terminal input: a submitted line or an interrupt (Enter, Ctrl-C) is what
+  // changes the session list (folder, running command, ports), so the output
+  // that answers it refreshes the list as soon as it goes quiet.
+  noteTerminalInput(data) {
+    if (window.TelemetryRefresh.isSubmittingInput(data)) {
+      this.telemetryScheduler.onSubmit();
+    }
+  }
+
   queueTelemetryRefresh(delay = 150) {
     if (this.telemetryRefreshTimer) clearTimeout(this.telemetryRefreshTimer);
     this.telemetryRefreshTimer = setTimeout(() => {
@@ -16554,6 +16566,7 @@ class TerminalManager {
     dbg(`[reconnect] WebSocket URL: ${wsUrl}`);
 
     const ws = new ReconnectingWebSocket(wsUrl, id, {
+      onInput: (data) => this.noteTerminalInput(data),
       onMessage: (data) => {
         // Log first 100 chars of received data for debugging
         if (data.length > 0 && data.length < 200) {
@@ -18613,6 +18626,7 @@ class TerminalManager {
         this.terminalSocketUrl(id),
         id,
         {
+          onInput: (data) => this.noteTerminalInput(data),
           onMessage: (data) => {
             terminal.write(data);
             this.noteTerminalOutput();
