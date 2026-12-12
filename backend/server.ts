@@ -3951,6 +3951,7 @@ const SEARCH_SECRET_EXCLUDES = [
 // where the server-side check drops them from the main pass.
 const SECRET_NAME_LEFT_OUT_REASON = "secret_name";
 const SEARCH_COUNT_MAX_STDOUT_BYTES = 256 * 1024; // names-only pass output cap
+const SEARCH_COUNT_MAX_VERIFIED = 2000; // candidates verified per search, at most
 
 // Directories never recursed into (noise + perf).
 const SEARCH_EXCLUDE_DIRS = [
@@ -4158,6 +4159,9 @@ async function runScopedSearch(opts: {
         // best-effort
       }
     }
+    // The stopped search must read itself as stopped even if this one fails
+    // before it registers (it compares the map entry with its own).
+    inFlightSearches.delete(ownerId);
   }
 
   const excludeArgs: string[] = [];
@@ -4211,13 +4215,13 @@ async function runScopedSearch(opts: {
     },
   };
   const proc = Bun.spawn(args, spawnOptions);
-  const countProc = Bun.spawn(countArgs, spawnOptions);
-  const procs = [proc, countProc];
+  const procs: ReturnType<typeof Bun.spawn>[] = [proc];
   inFlightSearches.set(ownerId, procs);
 
   let truncated = false;
   let mainDone = false;
   let countTimedOut = false;
+  let countProc: ReturnType<typeof Bun.spawn> | null = null;
   const timeout = setTimeout(() => {
     if (!mainDone) {
       truncated = true;
@@ -4227,7 +4231,7 @@ async function runScopedSearch(opts: {
         // best-effort
       }
     }
-    if (countProc.exitCode === null) {
+    if (countProc && countProc.exitCode === null) {
       countTimedOut = true;
       try {
         countProc.kill();
@@ -4236,130 +4240,188 @@ async function runScopedSearch(opts: {
       }
     }
   }, SEARCH_TIMEOUT_MS);
-  const countPass = readSecretNameCountPass(countProc);
-
-  const acc = createSearchAccumulator(maxResults);
-  let buffer = "";
-  let bytesRead = 0;
-  let superseded = false;
+  // The main grep is registered and timed before the count pass is tried: if
+  // the second spawn fails (too few free file descriptors, say), the search
+  // goes on without a count pass and says the count is not complete.
+  try {
+    countProc = Bun.spawn(countArgs, spawnOptions);
+    procs.push(countProc);
+  } catch {
+    countProc = null;
+  }
+  const countPass = countProc
+    ? readSecretNameCountPass(countProc)
+    : Promise.resolve({ paths: new Set<string>(), complete: false });
 
   try {
-    const decoder = new TextDecoder();
-    for await (const chunk of proc.stdout as ReadableStream<Uint8Array>) {
-      bytesRead += chunk.byteLength;
-      buffer += decoder.decode(chunk, { stream: true });
-      let nl: number;
-      while ((nl = buffer.indexOf("\n")) >= 0) {
-        const line = buffer.slice(0, nl);
-        buffer = buffer.slice(nl + 1);
-        if (line) acc.consumeLine(line);
-        if (acc.atCap()) break;
-      }
-      if (acc.atCap()) {
-        truncated = true;
-        try {
-          proc.kill();
-        } catch {
-          // best-effort
-        }
-        break;
-      }
-      if (bytesRead > SEARCH_MAX_STDOUT_BYTES) {
-        truncated = true;
-        try {
-          proc.kill();
-        } catch {
-          // best-effort
-        }
-        break;
-      }
-    }
-    // Trailing line (no terminating newline) within bounds.
-    if (buffer && !acc.atCap()) acc.consumeLine(buffer);
-  } catch {
-    // Stream torn down by kill() (timeout / abort / cap) — keep what we have.
-  }
-  mainDone = true;
-  // The main pass stopped before grep's end (time limit, result cap, output
-  // cap): the variants it would still have met are not counted, and the count
-  // pass is stopped at once so the answer does not wait for it to walk the
-  // whole folder; what it counted so far stays, marked not complete.
-  const mainStoppedEarly = truncated || acc.atCap();
-  if (mainStoppedEarly && countProc.exitCode === null) {
+    const acc = createSearchAccumulator(maxResults);
+    let buffer = "";
+    let bytesRead = 0;
+    let superseded = false;
+
     try {
-      countProc.kill();
+      const decoder = new TextDecoder();
+      for await (const chunk of proc.stdout as ReadableStream<Uint8Array>) {
+        bytesRead += chunk.byteLength;
+        buffer += decoder.decode(chunk, { stream: true });
+        let nl: number;
+        while ((nl = buffer.indexOf("\n")) >= 0) {
+          const line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          if (line) acc.consumeLine(line);
+          if (acc.atCap()) break;
+        }
+        if (acc.atCap()) {
+          truncated = true;
+          try {
+            proc.kill();
+          } catch {
+            // best-effort
+          }
+          break;
+        }
+        if (bytesRead > SEARCH_MAX_STDOUT_BYTES) {
+          truncated = true;
+          try {
+            proc.kill();
+          } catch {
+            // best-effort
+          }
+          break;
+        }
+      }
+      // Trailing line (no terminating newline) within bounds.
+      if (buffer && !acc.atCap()) acc.consumeLine(buffer);
     } catch {
-      // best-effort
+      // Stream torn down by kill() (timeout / abort / cap) — keep what we have.
     }
-  }
-  const counted = await countPass;
-  clearTimeout(timeout);
-  await proc.exited.catch(() => undefined);
-  // A newer search of the same person replaced this one in the map (and
-  // killed its greps), so what was read is only part of the answer.
-  superseded = inFlightSearches.get(ownerId) !== procs;
-  if (!superseded) {
-    inFlightSearches.delete(ownerId);
-  }
+    mainDone = true;
+    // The main pass stopped before grep's end (time limit, result cap, output
+    // cap): the variants it would still have met are not counted, and the count
+    // pass is stopped at once so the answer does not wait for it to walk the
+    // whole folder; what it counted so far stays, marked not complete.
+    const mainStoppedEarly = truncated || acc.atCap();
+    if (mainStoppedEarly && countProc && countProc.exitCode === null) {
+      try {
+        countProc.kill();
+      } catch {
+        // best-effort
+      }
+    }
+    const counted = await countPass;
+    await proc.exited.catch(() => undefined);
+    // A newer search of the same person removed this one from the map (and
+    // killed its greps), so what was read is only part of the answer.
+    superseded = inFlightSearches.get(ownerId) !== procs;
 
-  // ── Authoritative server-side post-filter (the SERVER is the authority on
-  // every returned match, not grep's flags) ─────────────────────────────────
-  // For each match path: (1) realpath it and require the canonical result to be
-  // inside an allowed root (closes TOCTOU/symlink-swap where a path leaked
-  // outside the roots — its realpath then falls outside and is dropped), and
-  // (2) re-apply the secret policy. Drop silently. realpath is cached per
-  // unique path so we pay it once per file, not per match line.
-  const realpathCache = new Map<string, string | null>();
-  const filtered: ScopedSearchMatch[] = [];
-  for (const m of acc.matches) {
-    if (isSecretSearchMatch(m.path)) {
-      acc.secretPaths.add(m.path);
-      continue;
+    // ── Authoritative server-side post-filter (the SERVER is the authority on
+    // every returned match, not grep's flags) ─────────────────────────────────
+    // For each match path: (1) realpath it and require the canonical result to be
+    // inside an allowed root (closes TOCTOU/symlink-swap where a path leaked
+    // outside the roots — its realpath then falls outside and is dropped), and
+    // (2) re-apply the secret policy. Drop silently. realpath is cached per
+    // unique path so we pay it once per file, not per match line.
+    const realpathCache = new Map<string, string | null>();
+    const filtered: ScopedSearchMatch[] = [];
+    for (const m of acc.matches) {
+      if (isSecretSearchMatch(m.path)) {
+        acc.secretPaths.add(m.path); // a count candidate, verified below
+        continue;
+      }
+      let canonical = realpathCache.get(m.path);
+      if (canonical === undefined) {
+        canonical = await resolveAllowedPath(m.path);
+        realpathCache.set(m.path, canonical);
+      }
+      if (!canonical) continue; // outside allowed roots → dropped
+      // Re-check the secret policy against the canonical path too (a symlinked
+      // name could disguise a secret target).
+      if (isSecretSearchMatch(canonical)) {
+        acc.secretPaths.add(m.path);
+        continue;
+      }
+      filtered.push(m);
     }
-    let canonical = realpathCache.get(m.path);
-    if (canonical === undefined) {
-      canonical = await resolveAllowedPath(m.path);
-      realpathCache.set(m.path, canonical);
-    }
-    if (!canonical) continue; // outside allowed roots → dropped
-    // Re-check the secret policy against the canonical path too (a symlinked
-    // name could disguise a secret target).
-    if (isSecretSearchMatch(canonical)) {
-      acc.secretPaths.add(m.path);
-      continue;
-    }
-    filtered.push(m);
-  }
 
-  // Files the count pass found, re-checked like every main result: the
-  // secret policy must hold and the file must resolve inside an allowed root;
-  // anything else is not counted. A file both passes report counts once.
-  for (const path of counted.paths) {
-    if (acc.secretPaths.has(path)) continue;
-    if (!isSecretSearchMatch(path)) continue;
-    let canonical = realpathCache.get(path);
-    if (canonical === undefined) {
-      canonical = await resolveAllowedPath(path);
-      realpathCache.set(path, canonical);
-    }
-    if (!canonical) continue;
-    acc.secretPaths.add(path);
-  }
+    // Candidates from both sources (the variants the main pass dropped, the
+    // names the count pass found), each verified once by the same two checks.
+    const verified = await countSecretNamedFiles(
+      acc.secretPaths,
+      counted.paths,
+      async (path) => {
+        let canonical = realpathCache.get(path);
+        if (canonical === undefined) {
+          canonical = await resolveAllowedPath(path);
+          realpathCache.set(path, canonical);
+        }
+        return canonical;
+      },
+    );
 
-  return {
-    matches: filtered,
-    truncated: truncated || acc.truncated || superseded,
-    superseded,
-    secretFilesLeftOut: acc.secretPaths.size,
-    secretCountComplete:
-      !superseded && !mainStoppedEarly && !countTimedOut && counted.complete,
-  };
+    return {
+      matches: filtered,
+      truncated: truncated || acc.truncated || superseded,
+      superseded,
+      secretFilesLeftOut: verified.count,
+      secretCountComplete:
+        !superseded &&
+        !mainStoppedEarly &&
+        !countTimedOut &&
+        counted.complete &&
+        verified.complete,
+    };
+  } finally {
+    // Nothing started here outlives the answer, also after a thrown error.
+    clearTimeout(timeout);
+    for (const p of procs) {
+      if (p.exitCode === null) {
+        try {
+          p.kill();
+        } catch {
+          // best-effort
+        }
+      }
+    }
+    await Promise.all(procs.map((p) => p.exited.catch(() => undefined)));
+    if (inFlightSearches.get(ownerId) === procs) {
+      inFlightSearches.delete(ownerId);
+    }
+  }
 }
 
-// Reads the names-only count pass: NUL-separated file names, bounded by
-// SEARCH_COUNT_MAX_STDOUT_BYTES. complete is false when the output passed that
-// cap or grep was killed (a newer search, the time limit); the caller then says
-// the count is not complete rather than give a too-small number.
+// Counts the files left out for their secret-like names. A candidate (from
+// either source; one both report counts once) is counted only when its name
+// or the path it resolves to looks like a secret and resolveAllowed places it
+// inside an allowed root. At most `limit` candidates are verified; past that
+// the loop stops and the count is not complete. Exported for tests, which
+// pass a stand-in resolver.
+export async function countSecretNamedFiles(
+  fromMainPass: Iterable<string>,
+  fromCountPass: Iterable<string>,
+  resolveAllowed: (path: string) => Promise<string | null>,
+  limit: number = SEARCH_COUNT_MAX_VERIFIED,
+): Promise<{ count: number; complete: boolean }> {
+  const candidates = new Set<string>([...fromMainPass, ...fromCountPass]);
+  let count = 0;
+  let checked = 0;
+  for (const path of candidates) {
+    if (checked >= limit) return { count, complete: false };
+    checked++;
+    const canonical = await resolveAllowed(path);
+    if (!canonical) continue;
+    if (isSecretSearchMatch(path) || isSecretSearchMatch(canonical)) count++;
+  }
+  return { count, complete: true };
+}
+
+// Reads the names-only count pass: NUL-separated file names. The server keeps
+// at most SEARCH_COUNT_MAX_STDOUT_BYTES (256 KB) of names and verifies at most
+// SEARCH_COUNT_MAX_VERIFIED of them; grep's own memory depends on the longest
+// line it reads, as in the main pass, and the search timer bounds its run.
+// complete is true only when grep ended by itself with exit code 0 or 1: past
+// the output cap, killed (a newer search, the time limit) or exit code 2 (a
+// file or folder it could not read) the caller says the count is not complete
+// rather than give a too-small number.
 async function readSecretNameCountPass(
   proc: ReturnType<typeof Bun.spawn>,
 ): Promise<{ paths: Set<string>; complete: boolean }> {
@@ -4392,7 +4454,11 @@ async function readSecretNameCountPass(
     // torn down by kill() — what was read stays, the count is not complete.
   }
   await proc.exited.catch(() => undefined);
-  const complete = !capped && proc.signalCode === null && !buffer;
+  const complete =
+    !capped &&
+    proc.signalCode === null &&
+    (proc.exitCode === 0 || proc.exitCode === 1) &&
+    !buffer;
   return { paths, complete };
 }
 
@@ -4918,8 +4984,10 @@ async function buildReplacePreview(
   let candidateAbsPaths: string[];
   let searchTruncated = false;
   let searchSuperseded = false;
-  // Matching files the secret-name policy left out. null when it cannot be
-  // counted: the isolation helper's grep skips most such files unseen.
+  // Matching files the secret-name policy left out. For a preview built from
+  // explicit paths it is the selected paths with secret-like names, which were
+  // not looked into. null when it cannot be counted: the isolation helper's
+  // grep skips most such files unseen.
   let secretFilesLeftOut: number | null = 0;
   let secretCountComplete = true;
 
@@ -5074,9 +5142,10 @@ async function buildReplacePreview(
       superseded: searchSuperseded,
       ...(secretFilesLeftOut !== null
         ? {
-            // A count only; it gives no new access, since the secret-name
-            // rule binds only search and replace and the same grant can
-            // already open those files.
+            // A count only (for explicit paths: the selected paths with
+            // secret-like names, which were not looked into); it gives no
+            // new access, since the secret-name rule binds only search and
+            // replace and the same grant can already open those files.
             leftOut: {
               count: secretFilesLeftOut,
               reason: SECRET_NAME_LEFT_OUT_REASON,
