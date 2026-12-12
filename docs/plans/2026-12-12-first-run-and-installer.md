@@ -558,8 +558,10 @@ Slices 1-5 are independent of 6-14 except that 3 needs 2's `tokenExpiresAt`, 5 b
   changelog is written by the people who push the tag). Wording only: a hard link is a regular file, and the archive
   and the copy both make independent files. The three action pins were checked against the actions' own tags.
   Checks: `build-release` 17 cases, `release-manifest` 12, `deploy-release` 29, `check-release-metadata` 13,
-  `ci-config` 19; a real build of a commit is reproducible (two builds, one checksum) and installed into a scratch
-  deploy root with the registry unreachable, and a changed copy was refused before anything was touched. Known
+  `ci-config` 19; a real build of a commit is reproducible (two builds, one checksum, repeated after the review's
+  fixes). Before the review's fixes that archive was installed into a scratch deploy root with the registry
+  unreachable, and a changed copy was refused before anything was touched; the driver's later changes are covered by
+  its tests with fakes, not by a second real install. The tag run also type-checks `scripts/`. Known
   limits: the manifest holds content, not modes; a driver older than this slice ignores the manifest and installs
   from the registry, so archives become registry-free only once this slice is the running release; on a first
   install the driver and its checker come from the archive itself, so the archive's checksum and attestation must be

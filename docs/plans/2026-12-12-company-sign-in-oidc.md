@@ -562,7 +562,12 @@ doctor's profile are slice O8. No server sets these settings.
 - **Checks:** `api-client` 5 pass, `reconnect-classify` 14, `users-admin` 18, `access-denied` 25,
   `feature-guide` 15; a real-browser walk-through against the development issuer on a private instance, 13 steps at
   desktop and phone width (sign-out from the app; adding a colleague by object ID; a sign-in that ended elsewhere
-  gives one notice, and "Sign in again" brings the same terminal back with its earlier output).
+  gives one notice, and "Sign in again" brings the same terminal back with its earlier output), and one step that
+  watches the requests in a real browser: the one right after a key press carries the activity header, and after a
+  minute without input neither a new request nor the app's own polling does.
+- **Still owed:** the plan's fourth review also promises one independent look at the integrated result of all
+  sign-in slices and one end-to-end pass of design section 10. Neither is done; both are on the checklist before a
+  promotion to production.
 - **Known limits:** time that neither browser clock saw pass (a sleep and a clock correction that cancel out to
   within five seconds) cannot be noticed by a browser; the activity header is sent in every access mode and the
   server uses it only in company sign-in mode; a colleague who was just added can sign in but can open no terminal

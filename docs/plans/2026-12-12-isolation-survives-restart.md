@@ -445,8 +445,9 @@ does not change, because it runs with isolation off.
   re-attach no longer resets its retry count while the row stays active (it used to retry every second for as long as
   the root helper failed); a handle replaced by a newer one can no longer act on an empty slot (every handle takes a
   number when it registers); a revocation marks all of the person's brokered terminals before its first wait, and the
-  exit reads the mark at the exit and again at the database write; a re-attach in flight when shutdown begins changes
-  nothing; a restore repeats its local checks after the pane reads. Rejected: a person who swaps their own tmux
+  exit reads the mark at the exit and again at the database write (the second read came from the re-check and is a
+  second line with no test that fails without it: the write follows the exit at once); a re-attach in flight when
+  shutdown begins changes nothing; a restore repeats its local checks after the pane reads. Rejected: a person who swaps their own tmux
   server between the root helper's proof and the session list can make their own session look gone (the re-check
   disagreed; it decides only that person's own row, gives them nothing they could not do by ending the session, and a
   revocation stops their scope whatever the rows say; written into `docs/security-model.md` beside the limit it

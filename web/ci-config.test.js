@@ -200,7 +200,7 @@ test("the release workflow checks the tag, then builds from the tagged commit, a
   const publish = release.slice(release.indexOf("\n  publish:\n"));
   const strict = 'bun run scripts/check-release-metadata.ts --tag "$TAG"';
   // The unit gate: the tag check, then the same steps as the CI unit job.
-  for (const step of [strict, "bun run typecheck", "bun run test:census", "bun run test:push", "bun run test:unit"]) {
+  for (const step of [strict, "bun run typecheck", "bun run typecheck:scripts", "bun run test:census", "bun run test:push", "bun run test:unit"]) {
     expect(unit).toContain(step);
   }
   const order = [

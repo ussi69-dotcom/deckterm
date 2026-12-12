@@ -49,6 +49,9 @@ jobs:
       - name: Type check
         run: bun run typecheck
 
+      - name: Type check scripts
+        run: bun run typecheck:scripts
+
       - name: Test census
         run: bun run test:census
 
