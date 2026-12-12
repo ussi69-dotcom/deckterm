@@ -79,8 +79,8 @@
   --ease-in: cubic-bezier(0.4, 0, 1, 1);
   --ease-move: cubic-bezier(0.4, 0, 0.2, 1);
 
-  /* Older names, now aliases of the tokens above. --accent-orange has no
-     token: its uses go one by one in slice 6. */
+  /* Older names, now aliases of the tokens above. --accent-orange had no
+     token and is gone since slice 6: amber means only "needs you" (--needs). */
   --bg-primary: var(--surface-0);
   --bg-secondary: var(--surface-1);
   --bg-tertiary: var(--surface-2);
@@ -93,7 +93,6 @@
   --accent-blue: var(--working);
   --accent-green: var(--done);
   --accent-red: var(--error);
-  --accent-orange: #d29922;
   --btn-green: var(--primary-fill);
   --btn-green-hover: var(--primary-fill-hover);
   /* Consistent keyboard-focus ring — see :focus-visible rules across
@@ -497,7 +496,7 @@ body {
       135deg,
       var(--color-1, rgba(88, 166, 255, 0.15)) 0%,
       var(--color-2, rgba(63, 185, 80, 0.15)) 50%,
-      var(--color-3, rgba(210, 153, 34, 0.15)) 100%
+      var(--color-3, rgba(163, 113, 247, 0.15)) 100%
     ),
     var(--bg-tertiary);
   border-color: var(--tab-border, rgba(88, 166, 255, 0.3));
@@ -509,7 +508,7 @@ body {
       135deg,
       var(--color-1, rgba(88, 166, 255, 0.2)) 0%,
       var(--color-2, rgba(63, 185, 80, 0.2)) 50%,
-      var(--color-3, rgba(210, 153, 34, 0.2)) 100%
+      var(--color-3, rgba(163, 113, 247, 0.2)) 100%
     ),
     var(--bg-hover);
 }
@@ -520,7 +519,7 @@ body {
       135deg,
       var(--color-1, rgba(88, 166, 255, 0.25)) 0%,
       var(--color-2, rgba(63, 185, 80, 0.25)) 50%,
-      var(--color-3, rgba(210, 153, 34, 0.25)) 100%
+      var(--color-3, rgba(163, 113, 247, 0.25)) 100%
     ),
     var(--bg-primary);
   box-shadow: 0 0 12px var(--tab-border, rgba(88, 166, 255, 0.3));
@@ -532,7 +531,7 @@ body {
     135deg,
     var(--color-1-solid, #58a6ff),
     var(--color-2-solid, #3fb950),
-    var(--color-3-solid, #d29922)
+    var(--color-3-solid, #a371f7)
   );
 }
 
@@ -621,12 +620,12 @@ body {
 }
 
 .tab[data-mode="read"] {
-  border-color: #f59e0b !important;
+  border-color: var(--border-strong) !important;
 }
 
 .tab[data-mode="read"] .tab-label::after {
   content: " (Monitor)";
-  color: #f59e0b;
+  color: var(--secondary);
   font-weight: bold;
   font-size: 10px;
   margin-left: 4px;
@@ -687,7 +686,7 @@ body {
 }
 
 .tab-attention[data-kind="needs-input"] {
-  background: #f0b429;
+  background: var(--needs);
   animation: tab-attention-ring 2s ease-out infinite;
 }
 
@@ -707,12 +706,12 @@ body {
   0% {
     box-shadow:
       0 0 0 2px var(--bg-tertiary),
-      0 0 0 2px rgba(240, 180, 41, 0.55);
+      0 0 0 2px color-mix(in srgb, var(--needs) 55%, transparent);
   }
   100% {
     box-shadow:
       0 0 0 2px var(--bg-tertiary),
-      0 0 0 7px rgba(240, 180, 41, 0);
+      0 0 0 7px color-mix(in srgb, var(--needs) 0%, transparent);
   }
 }
 
@@ -747,7 +746,7 @@ body {
 }
 
 .tab-progress[data-state="paused"]::after {
-  background: #d29922;
+  background: var(--secondary);
 }
 
 .tab-progress[data-state="indeterminate"]::after {
@@ -779,14 +778,16 @@ body {
   }
 }
 
+/* An agent is present: a neutral badge with the agent's name (amber means
+   only "needs you", design 3.4 item 4). */
 .tab[data-primary-signal="agent"] {
-  border-color: rgba(210, 153, 34, 0.4);
+  border-color: var(--border);
 }
 
 .tab[data-primary-signal="agent"] .tab-signal-badge {
-  background: rgba(210, 153, 34, 0.14);
-  border-color: rgba(210, 153, 34, 0.38);
-  color: #f2cf7f;
+  background: var(--surface-3);
+  border-color: var(--border-strong);
+  color: var(--text);
 }
 
 /* Agent badges carry the same leading dot as Running: it pulses only while
@@ -1146,7 +1147,7 @@ body {
 }
 
 .launcher-row-action.restorable {
-  color: var(--accent-orange);
+  color: var(--text);
 }
 
 .launcher-empty {
@@ -2869,7 +2870,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .session-row small.session-termination-countdown {
-  color: var(--accent-orange, #d29922);
+  color: var(--text);
   font-weight: 700;
 }
 
@@ -2915,9 +2916,9 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .session-chip-agent {
-  border-color: rgba(210, 153, 34, 0.38);
-  background: rgba(210, 153, 34, 0.12);
-  color: #f2cf7f;
+  border-color: var(--border-strong);
+  background: var(--surface-3);
+  color: var(--text);
 }
 
 .session-chip-running {
@@ -2927,9 +2928,9 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .session-chip-attention[data-kind="needs-input"] {
-  border-color: rgba(240, 180, 41, 0.5);
-  background: rgba(240, 180, 41, 0.14);
-  color: #f7d27a;
+  border-color: color-mix(in srgb, var(--needs) 50%, transparent);
+  background: color-mix(in srgb, var(--needs) 14%, transparent);
+  color: var(--needs);
 }
 
 .session-chip-attention[data-kind="done"] {
@@ -2953,7 +2954,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .session-row[data-attention="needs-input"] {
-  border-color: rgba(240, 180, 41, 0.4);
+  border-color: color-mix(in srgb, var(--needs) 40%, transparent);
 }
 
 .session-row-action {
@@ -3271,8 +3272,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .setup-status-badge.warning {
-  background: rgba(187, 128, 9, 0.18);
-  color: #d29922;
+  background: var(--surface-3);
+  color: var(--text);
 }
 
 .setup-status-badge.failed {
@@ -3327,8 +3328,22 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .setup-check.warning span {
-  background: rgba(187, 128, 9, 0.18);
-  color: #d29922;
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+/* A warning is neutral text with a warning sign (design, open point 3):
+   amber means only "needs you". The text presentation selector keeps the
+   triangle a glyph in the text colour, never a coloured emoji. */
+.setup-status-badge.warning::before,
+.setup-check.warning span::before,
+.server-stats .stat.warning::before,
+.size-warning::before,
+.session-row small.session-termination-countdown::before,
+.users-admin-badge.warn::before,
+.users-admin-detail-warn::before {
+  content: "\26A0\FE0E";
+  margin-right: 0.25em;
 }
 
 .setup-check.failed span {
@@ -3828,7 +3843,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .server-stats .stat.warning {
-  color: var(--accent-orange);
+  color: var(--text);
 }
 
 .server-stats .stat.danger {
@@ -3857,7 +3872,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .status-dot.connecting,
 .status-dot.reconnecting {
-  color: var(--accent-orange);
+  color: var(--offline);
   animation: pulse 1s infinite;
 }
 
@@ -4571,7 +4586,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 #paste-size {
-  color: var(--accent-orange);
+  color: var(--text);
 }
 
 /* Directory picker */
@@ -4670,7 +4685,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .file-item.is-dir .file-icon {
-  color: #d9a441;
+  color: var(--secondary);
 }
 
 .file-item .file-name {
@@ -4958,7 +4973,7 @@ body.touch-input-mode .xterm .composition-view.active {
   width: 40px;
   height: 10px;
   border-radius: 5px;
-  background: linear-gradient(90deg, #58a6ff, #3fb950, #d29922);
+  background: linear-gradient(90deg, #58a6ff, #3fb950, #a371f7);
   display: inline-block;
 }
 
@@ -5987,7 +6002,7 @@ body.chrome-mobile .toast-region {
 }
 
 .toast[data-kind="warning"] {
-  --toast-accent: var(--accent-orange);
+  --toast-accent: var(--secondary);
 }
 
 .toast[data-kind="error"] {
@@ -6550,8 +6565,8 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-file-status.modified {
-  background: rgba(88, 166, 255, 0.2);
-  color: var(--accent-blue);
+  background: color-mix(in srgb, var(--secondary) 20%, transparent);
+  color: var(--secondary);
 }
 
 .git-file-status.added {
@@ -6845,11 +6860,11 @@ body.chrome-mobile .compose-sheet-history-item {
   /* Solid (not translucent) so it never reads as garbled/overlapping text
      when it sits on top of live terminal rows — a near-opaque background
      used to let scrollback bleed through underneath it. */
-  background: #2b0f0e;
-  border: 1px solid var(--accent-red);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
   font-size: 12px;
-  color: var(--accent-red);
+  color: var(--text);
   z-index: 50;
   display: none;
   pointer-events: none;
@@ -6867,11 +6882,11 @@ body.chrome-mobile .compose-sheet-history-item {
   left: 8px;
   padding: 6px 10px;
   background: rgba(0, 0, 0, 0.8);
-  border: 1px solid var(--accent-orange);
+  border: 1px solid var(--border-strong);
   border-radius: 4px;
   font-family: "JetBrains Mono", monospace;
   font-size: 10px;
-  color: var(--accent-orange);
+  color: var(--secondary);
   z-index: 100;
   pointer-events: none;
   display: none;
@@ -7315,8 +7330,8 @@ body.chrome-mobile .compose-sheet-history-item {
   color: var(--accent-green);
 }
 .git-file-group-icon.modified {
-  background: rgba(227, 179, 65, 0.2);
-  color: #e3b341;
+  background: color-mix(in srgb, var(--secondary) 20%, transparent);
+  color: var(--secondary);
 }
 .git-file-group-icon.deleted {
   background: rgba(248, 81, 73, 0.2);
@@ -7410,7 +7425,7 @@ body.chrome-mobile .compose-sheet-history-item {
   color: var(--accent-green);
 }
 .git-file-status.modified {
-  color: #e3b341;
+  color: var(--secondary);
 }
 .git-file-status.deleted {
   color: var(--error);
@@ -7667,7 +7682,7 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-commit-hash {
-  color: var(--accent-orange);
+  color: var(--secondary);
   min-width: 60px;
 }
 
@@ -8002,11 +8017,11 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .terminal-search-bar.no-results .search-count {
-  color: var(--accent-orange, #d29922);
+  color: var(--text);
 }
 
 .terminal-search-bar.no-results .search-input {
-  border-color: rgba(210, 153, 34, 0.7);
+  border-color: var(--border-strong);
 }
 
 .terminal-search-bar .search-btn {
@@ -8378,17 +8393,17 @@ body.chrome-mobile .toolbar-brand {
   min-width: 56px;
   height: 28px;
   padding: 0 12px;
-  border: 1px solid rgba(240, 180, 41, 0.55);
+  border: 1px solid color-mix(in srgb, var(--needs) 55%, transparent);
   border-radius: 6px;
-  background: rgba(240, 180, 41, 0.16);
-  color: #f7d27a;
+  background: color-mix(in srgb, var(--needs) 16%, transparent);
+  color: var(--needs);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
 }
 
 .agents-next-btn:hover:not(:disabled) {
-  background: rgba(240, 180, 41, 0.26);
+  background: color-mix(in srgb, var(--needs) 26%, transparent);
 }
 
 .agents-next-btn:disabled {
@@ -8525,9 +8540,9 @@ body.chrome-mobile .toolbar-brand {
 
 [data-tier="0"].agents-row-status,
 .agent-tier-icon[data-tier="0"] {
-  border-color: rgba(240, 180, 41, 0.55);
-  background: rgba(240, 180, 41, 0.14);
-  color: #f7d27a;
+  border-color: color-mix(in srgb, var(--needs) 55%, transparent);
+  background: color-mix(in srgb, var(--needs) 14%, transparent);
+  color: var(--needs);
 }
 
 [data-tier="1"].agents-row-status,
@@ -8577,9 +8592,9 @@ body.chrome-mobile .toolbar-brand {
 }
 
 .agents-summary-chip[data-attention="needs-you"] {
-  border-color: rgba(240, 180, 41, 0.6);
-  background: rgba(240, 180, 41, 0.16);
-  color: #f7d27a;
+  border-color: color-mix(in srgb, var(--needs) 60%, transparent);
+  background: color-mix(in srgb, var(--needs) 16%, transparent);
+  color: var(--needs);
 }
 
 .agents-summary-chip[data-attention="done"] {
@@ -10736,7 +10751,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 
 /* VS Code status letter colors (dark theme palette) */
 .git-status-modified {
-  color: #e2c08d;
+  color: var(--secondary);
 }
 .git-status-added,
 .git-status-untracked {
@@ -11368,9 +11383,14 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 
 .users-admin-btn.primary {
   margin-top: 10px;
-  color: #fff;
-  background: var(--color-accent, var(--accent-blue));
-  border-color: var(--color-accent, var(--accent-blue));
+  color: var(--primary-ink);
+  background: var(--primary-fill);
+  border-color: var(--primary-fill);
+}
+
+.users-admin-btn.primary:hover {
+  background: var(--primary-fill-hover);
+  border-color: var(--primary-fill-hover);
 }
 
 .users-admin-btn.danger {
@@ -11447,8 +11467,8 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 }
 
 .users-admin-role-owner {
-  color: var(--accent-orange);
-  border: 1px solid var(--accent-orange);
+  color: var(--text);
+  border: 1px solid var(--text);
 }
 
 .users-admin-role-admin {
@@ -11474,8 +11494,8 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 }
 
 .users-admin-badge.warn {
-  color: var(--accent-orange);
-  border: 1px solid var(--accent-orange);
+  color: var(--text);
+  border: 1px solid var(--secondary);
 }
 
 .users-admin-count-cell {
@@ -11553,7 +11573,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 }
 
 .users-admin-detail-warn {
-  color: var(--accent-orange);
+  color: var(--text);
 }
 
 .users-admin-detail-actions {

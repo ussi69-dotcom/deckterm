@@ -1,12 +1,17 @@
+// Ten hash slots, so a working folder keeps the colour it has always had.
+// Amber means only "needs you": the two slots that held amber and orange now
+// hold a fixed substitute far from amber (violet and light blue), so only the
+// folders that hashed to those two slots change colour, once. Eight distinct
+// colours remain.
 const PALETTE = [
   "#58a6ff",
   "#3fb950",
-  "#d29922",
+  "#a371f7", // was amber
   "#bc8cff",
   "#f778ba",
   "#79c0ff",
   "#7ee787",
-  "#ffa657",
+  "#79c0ff", // was orange
   "#ff7b72",
   "#a371f7",
 ];

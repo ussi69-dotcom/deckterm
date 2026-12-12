@@ -213,3 +213,69 @@ test("every working signal maps to the same highlight as isAgentWorking for scre
     );
   }
 });
+
+// Slice 6 took amber and orange out of the palette, but a folder keeps the
+// colour it always had: the hash still picks one of ten slots, and only the
+// two slots that held amber and orange point at a fixed substitute.
+const OLD_TEN_COLOUR_PALETTE = [
+  "#58a6ff",
+  "#3fb950",
+  "#d29922",
+  "#bc8cff",
+  "#f778ba",
+  "#79c0ff",
+  "#7ee787",
+  "#ffa657",
+  "#ff7b72",
+  "#a371f7",
+];
+const OLD_AMBER_SUBSTITUTES = { "#d29922": "#a371f7", "#ffa657": "#79c0ff" };
+
+test("the copies in web/app.js hold the same slots, and no list holds amber", () => {
+  const { readFileSync } = require("node:fs");
+  const { fileURLToPath } = require("node:url");
+  const app = readFileSync(fileURLToPath(new URL("./app.js", import.meta.url)), "utf8");
+  const list = (marker) => {
+    const at = app.indexOf(marker);
+    const body = app.slice(app.indexOf("[", at) + 1, app.indexOf("];", at));
+    return [...body.matchAll(/"(#[0-9a-f]{6})"/g)].map((m) => m[1]);
+  };
+  const tabSlots = OLD_TEN_COLOUR_PALETTE.map((c) => OLD_AMBER_SUBSTITUTES[c] || c);
+  expect(list("const palette = [")).toEqual(tabSlots);
+  // Group colours are picked by a running index: seven slots, the third
+  // (amber before slice 6) now violet.
+  expect(list("const GROUP_COLORS = [")).toEqual([
+    "#58a6ff", "#3fb950", "#a371f7", "#bc8cff", "#f778ba", "#79c0ff", "#7ee787",
+  ]);
+  for (const colour of [...tabSlots, ...list("const GROUP_COLORS = [")]) {
+    expect(["#d29922", "#ffa657"].includes(colour)).toBe(false);
+  }
+});
+
+test("a folder keeps its old tab colour unless it was amber or orange", () => {
+  const oldColour = (cwd) => {
+    const input = cwd || "terminal";
+    let hash = 2166136261;
+    for (let i = 0; i < input.length; i++) {
+      hash ^= input.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return OLD_TEN_COLOUR_PALETTE[(hash >>> 0) % OLD_TEN_COLOUR_PALETTE.length];
+  };
+  const samples = [""];
+  for (let i = 0; i < 400; i++) {
+    samples.push(`/home/user/project-${i}`, `/srv/app${i}/src`, `repo${i * 7}`);
+  }
+  let substituted = 0;
+  for (const cwd of samples) {
+    const before = oldColour(cwd);
+    const expected = OLD_AMBER_SUBSTITUTES[before] || before;
+    if (expected !== before) substituted += 1;
+    expect({ cwd, colour: hashCwdToColor(cwd) }).toEqual({ cwd, colour: expected });
+  }
+  // Both removed slots were hit, so both substitutes were checked.
+  expect(substituted).toBeGreaterThan(0);
+  const seen = new Set(samples.map(hashCwdToColor));
+  expect(seen.has("#d29922") || seen.has("#ffa657")).toBe(false);
+  expect(seen.size).toBe(8);
+});

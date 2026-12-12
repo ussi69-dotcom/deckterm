@@ -143,10 +143,13 @@ const TILE_CONFIG = {
   ANIMATION_MS: 200,
 };
 
+// Picked by a running group index, so the list keeps its seven slots and
+// every group keeps its colour; the third slot held amber (amber means only
+// "needs you") and now holds violet, a colour no other group slot uses.
 const GROUP_COLORS = [
   "#58a6ff",
   "#3fb950",
-  "#d29922",
+  "#a371f7",
   "#bc8cff",
   "#f778ba",
   "#79c0ff",
@@ -181,15 +184,18 @@ const TerminalColors =
       ports: 3,
       worktree: 4,
     };
+    // The same ten slots as web/terminal-colors.js: the slots that held
+    // amber and orange hold violet and light blue, so other folders keep
+    // their colour.
     const palette = [
       "#58a6ff",
       "#3fb950",
-      "#d29922",
+      "#a371f7",
       "#bc8cff",
       "#f778ba",
       "#79c0ff",
       "#7ee787",
-      "#ffa657",
+      "#79c0ff",
       "#ff7b72",
       "#a371f7",
     ];
@@ -9176,7 +9182,6 @@ class TerminalManager {
       blue: "var(--accent-blue)",
       green: "var(--accent-green)",
       purple: "#a371f7",
-      orange: "var(--accent-orange)",
       pink: "#f778ba",
     };
     const color = map[name] || map.blue;
