@@ -193,11 +193,28 @@
   // them the card waits for a real bootstrap_required refusal.
   const BYPASS_CAPABLE_ENVIRONMENTS = new Set(["development", "dev", "test"]);
 
+  // The command that writes a new first-owner token without a restart.
+  const RENEW_TOKEN_COMMAND = "bun scripts/setup-token.ts";
+
+  // The token's expiry as plain local text ("2026-12-12 16:30"), or null when
+  // the server sent no valid time. The server's string is parsed, never
+  // echoed, so only digits and separators reach the card (the same rule as
+  // web/setup-bootstrap.js).
+  function formatTokenExpiry(value) {
+    if (typeof value !== "string" || !value) return null;
+    const ms = Date.parse(value);
+    if (!Number.isFinite(ms)) return null;
+    const d = new Date(ms);
+    const pad2 = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+
   // `status`: the GET /api/foundation/status payload, or { httpStatus, reason }
   // when that request failed. Options:
   // - refused: a terminal request was just refused with bootstrap_required;
   // - bootstrapError: the server's error from the last POST /api/bootstrap;
-  // - justFinished: that POST succeeded in this page (step 2 becomes live).
+  // - justFinished: that POST succeeded in this page (step 2 becomes live);
+  // - now: the current time in milliseconds (tests).
   // Returns null when the normal launcher applies.
   function planLauncherSetup(status, options = {}) {
     if (!status || typeof status !== "object") return null;
@@ -292,14 +309,30 @@
     } else {
       const path = bootstrap.tokenPath || DEFAULT_TOKEN_PATH;
       const action = { id: "finish-setup", label: "Finish setup" };
-      if (/token expired/i.test(error) || /token not found/i.test(error)) {
-        const expired = /token expired/i.test(error);
+      const now = Number.isFinite(options.now) ? options.now : Date.now();
+      const expiry = formatTokenExpiry(bootstrap.tokenExpiresAt);
+      const expiredByTime =
+        Boolean(expiry) && Date.parse(bootstrap.tokenExpiresAt) <= now;
+      if (
+        expiredByTime ||
+        /token expired/i.test(error) ||
+        /token not found/i.test(error)
+      ) {
+        // A missing file while a server runs means someone removed it: only a
+        // restart writes a new one then (the command refuses in that case).
+        const missing = /token not found/i.test(error) && !expiredByTime;
         ownerStep = {
           id: "owner",
           title: "Get a new one-time token",
-          text: expired
-            ? `The token in ${path} has expired: it works for one hour after DeckTerm writes it. On the server, delete that file and restart DeckTerm; it writes a new token when it starts. Then paste the new token here.`
-            : `There is no token in ${path} right now. Restart DeckTerm on the server; it writes a new token when it starts. Then paste it here.`,
+          text: missing
+            ? `There is no token in ${path} right now. Restart DeckTerm on the server; it writes a new token when it starts. Then paste it here.`
+            : `The token in ${path} has expired${expiredByTime ? ` (at ${expiry})` : ""}: it works for one hour after DeckTerm writes it. Write a new one on the server, in DeckTerm's folder, signed in as the account DeckTerm runs under:`,
+          ...(missing
+            ? {}
+            : {
+                command: RENEW_TOKEN_COMMAND,
+                note: "Restarting DeckTerm also writes a new token. Then paste the new token here.",
+              }),
           tokenInput: true,
           action,
           disabled: false,
@@ -315,14 +348,16 @@
           stepError =
             "Other accounts on the server can read the token file, so DeckTerm refuses it. Delete the file and restart DeckTerm to get a new token.";
         }
-        // The path appears once, inside the command a person runs; the
-        // lifetime is the server's default rule (the status does not send it).
+        // The path appears once, inside the command a person runs. The note
+        // gives the expiry the server sent, or the default rule without one.
         ownerStep = {
           id: "owner",
           title: "Paste the one-time token",
           text: "DeckTerm wrote a one-time token to a file on this server. Read it there, signed in as the account DeckTerm runs under:",
           command: `cat ${shellQuote(path)}`,
-          note: "The token works for one hour after DeckTerm writes it.",
+          note: expiry
+            ? `The token is valid until ${expiry}.`
+            : "The token works for one hour after DeckTerm writes it.",
           tokenInput: true,
           action,
           disabled: false,

@@ -1,9 +1,13 @@
 import { Database } from "bun:sqlite";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import {
   chmod,
+  lstat,
   mkdir,
-  readFile,
+  open,
   realpath,
+  rename,
   stat,
   unlink,
   writeFile,
@@ -777,15 +781,55 @@ export async function provisionProjectRoot(
   return { rootId: id, created: true };
 }
 
-async function ensureBootstrapToken({
-  db,
-  stateDir,
-  env,
-}: {
-  db: Database;
-  stateDir: string;
-  env: FoundationEnv;
-}): Promise<FoundationBootstrapStatus> {
+// ── The first-owner (bootstrap) token ─────────────────────────────────────
+// Installer plan slice 2. The token is a secret that makes its holder the
+// owner of the server: it lives only in `<state dir>/bootstrap-token` (0600
+// in the 0700 state folder) and in the memory of the one request that checks
+// it. Nothing here logs it, returns it in an error, or writes it anywhere else.
+
+export const BOOTSTRAP_TOKEN_FILE = "bootstrap-token";
+const DEFAULT_BOOTSTRAP_TOKEN_TTL_MS = 60 * 60 * 1000;
+
+/** The token's lifetime; not a positive number means "never expires" (as before). */
+export function bootstrapTokenTtlMs(env: FoundationEnv): number {
+  return Number.parseInt(
+    env.DECKTERM_BOOTSTRAP_TOKEN_TTL_MS || String(DEFAULT_BOOTSTRAP_TOKEN_TTL_MS),
+    10,
+  );
+}
+
+function bootstrapTokenExpiryMs(mtimeMs: number, env: FoundationEnv): number | null {
+  const ttlMs = bootstrapTokenTtlMs(env);
+  return ttlMs > 0 ? mtimeMs + ttlMs : null;
+}
+
+/** When the token file at `tokenPath` stops working, as an ISO time; null
+ * when there is no regular file there or the lifetime is unlimited. Reads the
+ * file's metadata only, never its content. */
+export async function bootstrapTokenExpiresAt(
+  tokenPath: string,
+  env: FoundationEnv,
+): Promise<string | null> {
+  const info = await lstat(tokenPath).catch(() => null);
+  if (!info || !info.isFile()) return null;
+  const expiresMs = bootstrapTokenExpiryMs(info.mtimeMs, env);
+  return expiresMs === null ? null : new Date(expiresMs).toISOString();
+}
+
+/** Constant-time comparison: both sides are hashed to 32 bytes first, so
+ * neither the time taken nor an early return reveals the expected length. */
+export function bootstrapTokenMatches(given: unknown, expected: string): boolean {
+  const givenText = typeof given === "string" ? given : "";
+  const same = timingSafeEqual(
+    createHash("sha256").update(givenText, "utf8").digest(),
+    createHash("sha256").update(expected, "utf8").digest(),
+  );
+  return same && givenText.length > 0 && expected.length > 0;
+}
+
+/** True once a real first owner exists (the rule the server uses to decide
+ * whether setup is finished). */
+export function foundationHasOwner(db: Database): boolean {
   // The legacy/tunnel era created an implicit `anonymous` admin row without a
   // real bootstrap; it must not make a fresh access-mode deployment look
   // bootstrapped, or no real identity ever receives grants. An `anonymous`
@@ -807,9 +851,79 @@ async function ensureBootstrapToken({
     )
     .get();
   const adminCount = realUserCount + (anonymousBootstrapMarker ? 1 : 0);
-  const tokenPath = join(stateDir, "bootstrap-token");
+  return adminCount > 0;
+}
 
-  if (adminCount > 0) {
+/** Checks the entry at the token path without following a link. Throws when
+ * it is not a regular file or other accounts can read it; returns null when
+ * there is none. */
+export async function inspectBootstrapTokenFile(tokenPath: string) {
+  const info = await lstat(tokenPath).catch((err: unknown) => {
+    if ((err as { code?: string }).code === "ENOENT") return null;
+    throw err;
+  });
+  if (!info) return null;
+  if (!info.isFile()) {
+    throw new Error(
+      "bootstrap token path is not a regular file (a link or folder is never followed); delete it to regenerate",
+    );
+  }
+  if ((info.mode & 0o077) !== 0) {
+    throw new Error(
+      "bootstrap token file is readable by group or others; fix permissions to 0600 or delete it to regenerate",
+    );
+  }
+  return info;
+}
+
+/** Writes a new token: a new 0600 file in the state folder, renamed over the
+ * token path, so a reader sees the old file or the new one, never half of
+ * one, and a link at the path is replaced, not followed. Refuses a state
+ * folder that other accounts can enter. Returns the token for the one caller
+ * that may show it (scripts/setup-token.ts with --show on a terminal). */
+export async function writeBootstrapTokenFile(stateDir: string): Promise<{
+  tokenPath: string;
+  token: string;
+  writtenAtMs: number;
+}> {
+  const folder = await stat(stateDir);
+  if (!folder.isDirectory() || (folder.mode & 0o077) !== 0) {
+    throw new Error(
+      "DeckTerm state folder must be a real folder with mode 0700 before a bootstrap token is written",
+    );
+  }
+  const tokenPath = join(stateDir, BOOTSTRAP_TOKEN_FILE);
+  const token = crypto.randomUUID().replace(/-/g, "");
+  const tempPath = join(
+    stateDir,
+    `.${BOOTSTRAP_TOKEN_FILE}.${crypto.randomUUID()}.tmp`,
+  );
+  try {
+    await writeFile(tempPath, `${token}\n`, { mode: 0o600, flag: "wx" });
+    await chmod(tempPath, 0o600);
+    await rename(tempPath, tokenPath);
+  } catch (err) {
+    await unlink(tempPath).catch(() => {});
+    throw err;
+  }
+  const written = await lstat(tokenPath);
+  return { tokenPath, token, writtenAtMs: written.mtimeMs };
+}
+
+async function ensureBootstrapToken({
+  db,
+  stateDir,
+  env,
+  now,
+}: {
+  db: Database;
+  stateDir: string;
+  env: FoundationEnv;
+  now: Date;
+}): Promise<FoundationBootstrapStatus> {
+  const tokenPath = join(stateDir, BOOTSTRAP_TOKEN_FILE);
+
+  if (foundationHasOwner(db)) {
     return {
       bootstrapped: true,
       mode: "complete",
@@ -820,6 +934,10 @@ async function ensureBootstrapToken({
 
   const expectedEmail = env.DECKTERM_BOOTSTRAP_ADMIN_EMAIL || null;
   if (expectedEmail) {
+    // This server takes no token: remove one left over from token mode, so an
+    // unused secret does not stay on disk and scripts/setup-token.ts can tell
+    // that a running server is not in token mode (unlink never follows a link).
+    await unlink(tokenPath).catch(() => {});
     return {
       bootstrapped: false,
       mode: "env_admin",
@@ -828,22 +946,15 @@ async function ensureBootstrapToken({
     };
   }
 
-  try {
-    const tokenStat = await stat(tokenPath);
-    if ((tokenStat.mode & 0o077) !== 0) {
-      throw new Error(
-        "bootstrap token file is readable by group or others; fix permissions to 0600 or delete it to regenerate",
-      );
-    }
-  } catch (err: unknown) {
-    const code = (err as { code?: string }).code;
-    if (code === "ENOENT") {
-      const token = crypto.randomUUID().replace(/-/g, "");
-      await writeFile(tokenPath, `${token}\n`, { mode: 0o600, flag: "wx" });
-      await chmod(tokenPath, 0o600);
-    } else {
-      throw err;
-    }
+  // No owner yet: a missing or expired token is replaced (the old value stops
+  // working because the file is replaced); a link, a folder or a file other
+  // accounts can read is refused as before, never repaired silently.
+  const tokenStat = await inspectBootstrapTokenFile(tokenPath);
+  const expiresMs = tokenStat
+    ? bootstrapTokenExpiryMs(tokenStat.mtimeMs, env)
+    : null;
+  if (!tokenStat || (expiresMs !== null && now.getTime() > expiresMs)) {
+    await writeBootstrapTokenFile(stateDir);
   }
 
   return {
@@ -866,7 +977,7 @@ export async function initializeFoundationState({
   migrateFoundationDb(db);
 
   const roots = await importProjectRoots({ db, allowedFileRoots, env, now });
-  const bootstrap = await ensureBootstrapToken({ db, stateDir, env });
+  const bootstrap = await ensureBootstrapToken({ db, stateDir, env, now });
 
   return { db, bootstrap, roots };
 }
@@ -2650,27 +2761,55 @@ export async function bootstrapFirstAdmin({
     }
   } else {
     const tokenPath =
-      state.bootstrap.tokenPath || join(stateDir, "bootstrap-token");
-    const tokenStat = await stat(tokenPath).catch(() => null);
-    if (!tokenStat) {
+      state.bootstrap.tokenPath || join(stateDir, BOOTSTRAP_TOKEN_FILE);
+    // Read the file the server or scripts/setup-token.ts wrote last (it may
+    // have been replaced since start-up), never through a link: lstat first
+    // (so a FIFO or folder is not opened), then O_NOFOLLOW and the checks on
+    // the opened file itself.
+    const entry = await lstat(tokenPath).catch(() => null);
+    if (!entry) {
       return { ok: false, status: 410, error: "Bootstrap token not found" };
     }
-    if ((tokenStat.mode & 0o077) !== 0) {
+    if (!entry.isFile()) {
       return {
         ok: false,
         status: 403,
-        error: "Bootstrap token file is readable by group or others",
+        error: "Bootstrap token path is not a regular file",
       };
     }
-    const ttlMs = Number.parseInt(
-      env.DECKTERM_BOOTSTRAP_TOKEN_TTL_MS || String(60 * 60 * 1000),
-      10,
-    );
-    if (ttlMs > 0 && now.getTime() - tokenStat.mtimeMs > ttlMs) {
-      return { ok: false, status: 410, error: "Bootstrap token expired" };
+    const handle = await open(
+      tokenPath,
+      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+    ).catch(() => null);
+    if (!handle) {
+      return { ok: false, status: 410, error: "Bootstrap token not found" };
     }
-    const expectedToken = (await readFile(tokenPath, "utf8")).trim();
-    if (!token || token !== expectedToken) {
+    let expectedToken: string;
+    try {
+      const tokenStat = await handle.stat();
+      if (!tokenStat.isFile()) {
+        return {
+          ok: false,
+          status: 403,
+          error: "Bootstrap token path is not a regular file",
+        };
+      }
+      if ((tokenStat.mode & 0o077) !== 0) {
+        return {
+          ok: false,
+          status: 403,
+          error: "Bootstrap token file is readable by group or others",
+        };
+      }
+      const expiresMs = bootstrapTokenExpiryMs(tokenStat.mtimeMs, env);
+      if (expiresMs !== null && now.getTime() > expiresMs) {
+        return { ok: false, status: 410, error: "Bootstrap token expired" };
+      }
+      expectedToken = (await handle.readFile("utf8")).trim();
+    } finally {
+      await handle.close();
+    }
+    if (!bootstrapTokenMatches(token, expectedToken)) {
       return { ok: false, status: 403, error: "Invalid bootstrap token" };
     }
     await unlink(tokenPath).catch(() => {});

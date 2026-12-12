@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
-import { buildBootstrapRequest, planBootstrapAction } from "./setup-bootstrap";
+import {
+  buildBootstrapRequest,
+  formatTokenExpiry,
+  planBootstrapAction,
+} from "./setup-bootstrap";
 
 test("no action once bootstrapped, or when status is unknown", () => {
   expect(planBootstrapAction({ bootstrapped: true, mode: "token" })).toBeNull();
@@ -42,4 +46,55 @@ test("request body carries a trimmed token or nothing", () => {
   expect(buildBootstrapRequest("  abc123 \n")).toEqual({ token: "abc123" });
   expect(buildBootstrapRequest("")).toEqual({});
   expect(buildBootstrapRequest(undefined)).toEqual({});
+});
+
+test("token mode with an expiry → the hint names the expiry time and the renewal command", () => {
+  const expiresAt = "2026-12-12T15:30:00.000Z";
+  const plan = planBootstrapAction(
+    {
+      bootstrapped: false,
+      mode: "token",
+      tokenPath: "/srv/deckterm/state/bootstrap-token",
+      tokenExpiresAt: expiresAt,
+    },
+    { now: Date.parse("2026-12-12T15:00:00.000Z") },
+  );
+  expect(plan.needsToken).toBe(true);
+  expect(plan.hint).toContain("/srv/deckterm/state/bootstrap-token");
+  expect(plan.hint).toContain(`valid until ${formatTokenExpiry(expiresAt)}`);
+  expect(plan.hint).toContain("bun scripts/setup-token.ts");
+  expect(plan.hint).not.toContain("restart the service to mint");
+  expect(plan.hint).not.toMatch(/expired/i);
+});
+
+test("an expired token → 'expired' wording with the renewal step", () => {
+  const expiresAt = "2026-12-12T15:30:00.000Z";
+  const plan = planBootstrapAction(
+    {
+      bootstrapped: false,
+      mode: "token",
+      tokenPath: "/srv/deckterm/state/bootstrap-token",
+      tokenExpiresAt: expiresAt,
+    },
+    { now: Date.parse("2026-12-12T16:00:00.000Z") },
+  );
+  expect(plan.needsToken).toBe(true);
+  expect(plan.hint).toContain(`expired at ${formatTokenExpiry(expiresAt)}`);
+  expect(plan.hint).toContain("bun scripts/setup-token.ts");
+  expect(plan.hint).toContain("restart DeckTerm");
+  expect(plan.hint).toContain("/srv/deckterm/state/bootstrap-token");
+});
+
+test("an expiry that is not a time is never echoed into the hint", () => {
+  const plan = planBootstrapAction({
+    bootstrapped: false,
+    mode: "token",
+    tokenPath: "/t/bootstrap-token",
+    tokenExpiresAt: "<img src=x onerror=alert(1)>",
+  });
+  expect(plan.hint).not.toContain("<img");
+  expect(plan.hint).not.toMatch(/expired/i);
+  expect(plan.hint).toContain("bun scripts/setup-token.ts");
+  expect(formatTokenExpiry("not a time")).toBeNull();
+  expect(formatTokenExpiry(undefined)).toBeNull();
 });

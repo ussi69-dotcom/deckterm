@@ -297,8 +297,10 @@ test("planLauncherSetup: an expired or missing token gives the renewal step", ()
   const step = expired.steps[0];
   expect(step.title).toBe("Get a new one-time token");
   expect(step.text).toContain("/srv/dt/state/bootstrap-token");
-  expect(step.text.toLowerCase()).toContain("delete");
-  expect(step.text.toLowerCase()).toContain("restart");
+  // The renewal is one command (installer slice 2); a restart also works.
+  expect(step.command).toBe("bun scripts/setup-token.ts");
+  expect(step.note.toLowerCase()).toContain("restart");
+  expect(step.text.toLowerCase()).not.toContain("delete");
   expect(step.tokenInput).toBe(true);
 
   const missing = planLauncherSetup(status, {
@@ -306,6 +308,8 @@ test("planLauncherSetup: an expired or missing token gives the renewal step", ()
   });
   expect(missing.steps[0].title).toBe("Get a new one-time token");
   expect(missing.steps[0].text.toLowerCase()).toContain("restart");
+  // With no file the command refuses while a server runs: no command here.
+  expect(missing.steps[0].command).toBeUndefined();
 
   const wrong = planLauncherSetup(status, {
     bootstrapError: "Invalid bootstrap token",
@@ -314,6 +318,43 @@ test("planLauncherSetup: an expired or missing token gives the renewal step", ()
   expect(wrong.steps[0].error).toBe(
     "That token does not match the one in the file. Copy the whole line and try again.",
   );
+});
+
+test("planLauncherSetup: the expiry the server sends is shown, and a past one gives the renewal step", () => {
+  const at = Date.parse("2026-12-12T16:30:00.000Z");
+  const d = new Date(at);
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const shown = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const status = pendingStatus({
+    mode: "token",
+    tokenPath: "/srv/dt/state/bootstrap-token",
+    tokenExpiresAt: "2026-12-12T16:30:00.000Z",
+  });
+
+  const valid = planLauncherSetup(status, { now: at - 60_000 });
+  expect(valid.steps[0].title).toBe("Paste the one-time token");
+  expect(valid.steps[0].note).toBe(`The token is valid until ${shown}.`);
+
+  // Past its time the card asks for a new token before any attempt fails.
+  const past = planLauncherSetup(status, { now: at + 1 });
+  expect(past.steps[0].title).toBe("Get a new one-time token");
+  expect(past.steps[0].text).toContain(`(at ${shown})`);
+  expect(past.steps[0].command).toBe("bun scripts/setup-token.ts");
+  expect(past.steps[0].tokenInput).toBe(true);
+
+  // A value that is not a time is never echoed; the default rule stands.
+  const junk = planLauncherSetup(
+    pendingStatus({
+      mode: "token",
+      tokenPath: "/srv/dt/state/bootstrap-token",
+      tokenExpiresAt: "<img src=x onerror=alert(1)>",
+    }),
+    { now: at },
+  );
+  expect(junk.steps[0].note).toBe(
+    "The token works for one hour after DeckTerm writes it.",
+  );
+  expect(JSON.stringify(junk)).not.toContain("onerror");
 });
 
 test("planLauncherSetup: env_admin mode is one button naming the identity", () => {
