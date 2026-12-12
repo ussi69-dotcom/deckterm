@@ -19,12 +19,24 @@ function getAccessDenied() {
   return null;
 }
 
-function formatGitError(payload, fallback = "Git operation failed") {
-  const denial = getAccessDenied()?.describeAccessDenied(payload);
+// A bare machine code ("isolation_busy") in `error` is never shown: the
+// fallback names the action instead. `status` (the HTTP status, when the
+// caller has it) lets a sign-in that ended (401) or a busy server (429) be
+// explained too.
+function isGitErrorCode(value) {
+  return typeof value === "string" && /^[a-z][a-z0-9]*([_:.-][a-z0-9]+)+$/.test(value.trim());
+}
+
+function formatGitError(payload, fallback = "Git operation failed", status) {
+  const denial = getAccessDenied()?.describeAccessDenied(
+    payload,
+    status ? { status } : undefined,
+  );
   if (denial) {
     return denial.text;
   }
-  const base = (payload && payload.error) || fallback;
+  const error = payload && payload.error;
+  const base = (error && !isGitErrorCode(error) ? error : "") || fallback;
   const detail = ((payload && payload.message) || "").trim();
   if (detail && detail !== base) {
     return `${base}: ${detail}`;

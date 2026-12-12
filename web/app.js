@@ -3402,8 +3402,17 @@ class ClipboardManager {
       });
 
       if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.error || "Upload failed");
+        // A refusal in plain words (web/access-denied.js); a 401 may come
+        // as plain text, so the body is read leniently.
+        const body = await response.json().catch(() => null);
+        throw new Error(
+          window.AccessDenied?.refusalText?.(body, {
+            status: response.status,
+            fallback: "Upload failed",
+          }) ||
+            body?.error ||
+            "Upload failed",
+        );
       }
 
       const result = await response.json();
@@ -4290,7 +4299,11 @@ class GitManager {
   // must not linger, and the branch slot stays empty instead of "not …".
   renderStatusFailure(statusData, cwd) {
     const notRepository = isNotRepositoryStatus(statusData);
-    this.state.error = statusData.error;
+    // The IDE source-control view shows this line as it is, so it is the
+    // same plain sentence the classic panel shows, never a raw code.
+    this.state.error = notRepository
+      ? statusData.error
+      : formatGitError(statusData, statusData.error || "Git status failed");
     this.state.notRepository = notRepository;
     this.state.files = { merge: [], staged: [], changes: [], untracked: [] };
     this.state.commits = [];
@@ -4314,7 +4327,7 @@ class GitManager {
     this._mergeView = null;
     this.panel.querySelector("#git-files").innerHTML = notRepository
       ? notRepositoryStateHtml(cwd, (t) => this.escapeHtml(t))
-      : `<p class="error">${this.escapeHtml(formatGitError(statusData, statusData.error))}</p>`;
+      : `<p class="error">${this.escapeHtml(this.state.error)}</p>`;
     window.lucide?.createIcons?.();
     window.terminalManager?.scmView?.render?.();
   }
@@ -8805,7 +8818,14 @@ class TerminalManager {
       const res = await fetch("/api/terminals", {
         headers: { "x-deckterm-client-id": this.clientInstanceId },
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        // The refusal in plain words (web/access-denied.js), not "HTTP 403".
+        const body = await res.json().catch(() => null);
+        throw new Error(
+          window.AccessDenied?.refusalText?.(body, { status: res.status }) ||
+            `HTTP ${res.status}`,
+        );
+      }
       const terminalRows = await res.json();
       // Keep the catalog so the click handler can resolve cwd/flags per row.
       this._sessionCatalog = terminalRows;
@@ -10172,8 +10192,16 @@ class TerminalManager {
     const res = await fetch(url, options);
     const payload = await res.json().catch(() => ({}));
     if (!res.ok) {
+      // The refusal in plain words (web/access-denied.js); the task status
+      // line shows this text as it is.
       throw new Error(
-        payload.error || payload.message || "Task request failed",
+        window.AccessDenied?.refusalText?.(payload, {
+          status: res.status,
+          fallback: "Task request failed",
+        }) ||
+          payload.error ||
+          payload.message ||
+          "Task request failed",
       );
     }
     return payload;
@@ -14704,8 +14732,10 @@ class TerminalManager {
           body:
             res?.status === 404
               ? "The operator ended or is not available to you."
-              : (/^os_isolation_/.test(String(body?.reason || "")) &&
-                  window.AccessDenied?.describeAccessDenied?.(body)?.text) ||
+              : window.AccessDenied?.refusalText?.(body, {
+                  status: res?.status,
+                  fallback: "Try again in a moment.",
+                }) ||
                 body?.error ||
                 "Try again in a moment.",
         });

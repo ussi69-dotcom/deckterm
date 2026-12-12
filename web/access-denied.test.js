@@ -163,14 +163,15 @@ test("bootstrap_required carries the Finish setup action", () => {
   expect(out.action).toBe("finish-setup");
 });
 
-test("root and capability denials carry the Open Setup action", () => {
+test("a root denial carries the Open Setup action; a capability denial carries none", () => {
   expect(
     describeAccessDenied({ reason: "no_matching_root", path: "/x" }).action,
   ).toBe("setup");
+  // Access is given in Settings, Users; the Setup wizard cannot give it.
   expect(
     describeAccessDenied({ reason: "missing_capability", capability: "a" })
       .action,
-  ).toBe("setup");
+  ).toBe(null);
 });
 
 test("a status alone is not a denial below 401 and 429", () => {
@@ -489,7 +490,9 @@ test("Files, Git and Search: a folder the person was not given is one plain sent
       expect(planRefusalNotice({ title: "Couldn't open the folder", status: 403, payload, scope }).body).toBe(sentence);
     }
   }
-  // Not about a folder: today's text, with Setup.
+  // Not about a folder: one plain sentence, without the grant's name, the
+  // session's id or the Setup wizard. No screen hands a session to someone
+  // else, so the session's sentence sends nobody to an administrator.
   const terminal = describeAccessDenied({
     reason: "missing_capability",
     capability: "terminal.attach",
@@ -497,9 +500,15 @@ test("Files, Git and Search: a folder the person was not given is one plain sent
     resourceId: "term_1",
   });
   expect(terminal.text).toBe(
-    'You\'re missing the "terminal.attach" capability grant for terminal term_1. An admin can grant it in Setup.',
+    "This session was not started under your account, so you cannot use it. Open a new terminal instead.",
   );
-  expect(terminal.action).toBe("setup");
+  expect(terminal.text).not.toContain("terminal.attach");
+  expect(terminal.text).not.toContain("term_1");
+  expect(terminal.action).toBe(null);
+  expect(terminal.showSetupCta).toBe(false);
+  expect(describeAccessDenied({ reason: "missing_capability", capability: "settings.write" }).text).toBe(
+    "You are not allowed to do this. The DeckTerm owner or an administrator can check your access in Settings, Users.",
+  );
   // The allowed-roots refusal (a setting, not a grant) keeps its own detail.
   expect(
     describeAccessDenied({
@@ -603,4 +612,378 @@ test("429 terminal caps name the cap and both ways out", () => {
   );
   expect(server.text).toContain("for everyone (40)");
   expect(server.text.toLowerCase()).toContain("ask an administrator");
+});
+
+// ── M8 (audit 2026-12-11, part c): every refusal a person can meet ──────────
+//
+// The reasons the server sends on a refusal (401, 403, 409, 423, 429, 503)
+// are read out of the backend sources, so a new reason without a sentence
+// fails here. Three sources:
+// 1. a literal reason inside an answer that carries one of those statuses
+//    (an object with `status: 403`, `c.json({...}, 409)`, a deny helper
+//    called with the status, or a refusal of the authorization layer:
+//    `allow: false` / `kind: "deny"`);
+// 2. the file helper's error codes that fsErrorResponse() in server.ts maps
+//    to one of those statuses, and the Trash's error codes;
+// 3. PINNED_VARIABLE_REASONS below: reasons that reach an answer through a
+//    variable or a constant. To refresh it, search the backend for
+//    `reason: <variable>` in c.json(...) answers and for the constants
+//    named in each comment.
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { refusalText, knownRefusalReasons } from "./access-denied";
+
+const BACKEND = join(import.meta.dir, "..", "backend");
+const DENY_STATUS = "(401|403|409|423|429|503)";
+
+function backendSources() {
+  const out = [];
+  for (const dir of [BACKEND, join(BACKEND, "services")]) {
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith(".ts") || name.endsWith(".test.ts")) continue;
+      out.push({ name, text: readFileSync(join(dir, name), "utf8") });
+    }
+  }
+  return out;
+}
+
+// The object literal around position `at`: from its "{" to its "}".
+function enclosingObject(text, at) {
+  let start = at;
+  let depth = 0;
+  while (start > 0) {
+    const ch = text[start];
+    if (ch === "}") depth++;
+    else if (ch === "{") {
+      if (depth === 0) break;
+      depth--;
+    }
+    start--;
+  }
+  let end = at;
+  depth = 0;
+  while (end < text.length) {
+    const ch = text[end];
+    if (ch === "{") depth++;
+    else if (ch === "}") {
+      if (depth === 0) break;
+      depth--;
+    }
+    end++;
+  }
+  return { body: text.slice(start, end + 1), after: text.slice(end + 1, end + 40) };
+}
+
+function literalRefusalReasons(text) {
+  const found = new Set();
+  const statusInObject = new RegExp("status:\\s*" + DENY_STATUS + "\\b");
+  const statusAfter = new RegExp("^\\s*\\)?\\s*,\\s*" + DENY_STATUS + "\\b");
+  for (const m of text.matchAll(/\breason:\s*"([a-z][a-z0-9_:]*)"/g)) {
+    const { body, after } = enclosingObject(text, m.index);
+    if (/decision:/.test(body)) continue; // an audit row, not an answer
+    if (
+      statusInObject.test(body) ||
+      statusAfter.test(after) ||
+      /allow:\s*false|kind:\s*"deny"/.test(body)
+    ) {
+      found.add(m[1]);
+    }
+  }
+  const helper = new RegExp(
+    "\\b(?:deny|refused)\\(\\s*(?:" + DENY_STATUS + ",\\s*)?\"([a-z][a-z0-9_:]*)\"\\s*(?:,\\s*" + DENY_STATUS + ")?",
+    "g",
+  );
+  for (const m of text.matchAll(helper)) {
+    if (m[1] || m[3]) found.add(m[2]);
+  }
+  return found;
+}
+
+function fileHelperRefusalCodes(serverText) {
+  const start = serverText.indexOf("function fsErrorResponse(");
+  const block = serverText.slice(start, serverText.indexOf("};", start));
+  const codes = new Set();
+  for (const m of block.matchAll(new RegExp("\\b([a-z_]+):\\s*" + DENY_STATUS + ",", "g"))) {
+    codes.add(m[1]);
+  }
+  return codes;
+}
+
+function trashRefusalCodes(sources) {
+  const codes = new Set();
+  for (const { text } of sources) {
+    for (const m of text.matchAll(/new FileTrashError\(\s*"([a-z_]+)"/g)) codes.add(m[1]);
+  }
+  return codes;
+}
+
+// Reasons that reach an answer through a variable or a constant.
+const PINNED_VARIABLE_REASONS = [
+  // resolveExecFsContext / resolvePtyExecutionContext: the isolation
+  // resolver's deny reasons (services/foundation-authorization.ts), also
+  // matched by source 1; listed so a rename there is noticed.
+  "actor_source_untrusted",
+  "os_mapping_required",
+  "os_mapping_suspended",
+  "os_mapping_drift",
+  "os_mapping_ineligible",
+  // services/isolation-surfaces.ts ISOLATION_UNSUPPORTED / ISOLATION_PENDING.
+  "os_isolation_unsupported",
+  "os_isolation_pending",
+  // The paste gate's deny(reason) helper in server.ts.
+  "clipboard_not_brokered",
+  "clipboard_home_missing",
+  "clipboard_home_not_root",
+  // agent-resume.ts, answered by the resume route.
+  "not_resumable",
+  "invalid_resume_data",
+  // services/terminal-env.ts TERMINAL_ENVIRONMENT_UNVERIFIED_REASON.
+  "terminal_environment_unverified",
+  // services/broker-client.ts BROKER_LINK_UNTRUSTED_REASON.
+  "cwd_link_untrusted",
+  // git-readonly.ts GIT_TOP_*_REASON, answered by gitTopRefusal().
+  "git_top_unavailable",
+  "git_top_unknown",
+  "git_top_changed",
+  // The Unix account link routes: reactivate (drift, ineligible:<rule>) and
+  // unlink (`reason: failure`).
+  "drift",
+  "ineligible:uid_zero",
+  "scope_stop_failed",
+  "session_record_failed",
+  "account_has_processes",
+  "account_idle_unproven",
+];
+
+// Reasons the page does not explain with a sentence of this module, each
+// with why.
+const NOT_EXPLAINED_HERE = {
+  // The Git panel joins the route's words and the server's sentence
+  // (web/git-error.js): "Git add failed: The repository under this folder
+  // changed ...". Checked below to be sentences.
+  git_top_unavailable: "server sentence",
+  git_top_unknown: "server sentence",
+  git_top_changed: "server sentence",
+  // Test runs only (the Playwright actor namespace).
+  e2e_run_actor: "tests only",
+  e2e_run_cookie_invalid: "tests only",
+  e2e_run_context_invalid: "tests only",
+  // Never sent: the 401 answer drops it, and a 401 is explained by status.
+  cloudflare_access_required: "explained by its 401 status",
+  // The first-run wizard shows the bootstrap route's own sentence.
+  token_used_up: "first-run wizard",
+  // Push notifications (Settings, Notifications) keep their own wording.
+  not_configured: "push notifications",
+  // A Trash item that is gone answers 404; the Trash dialog explains it.
+  not_found: "404",
+};
+
+test("every refusal reason the server sends has a sentence (or a stated exception)", () => {
+  const sources = backendSources();
+  const server = sources.find((s) => s.name === "server.ts").text;
+  const reasons = new Set(PINNED_VARIABLE_REASONS);
+  for (const { text } of sources) {
+    for (const reason of literalRefusalReasons(text)) reasons.add(reason);
+  }
+  for (const code of fileHelperRefusalCodes(server)) reasons.add(code);
+  for (const code of trashRefusalCodes(sources)) reasons.add(code);
+  // The extraction found the refusals it must find (a guard against a
+  // pattern that silently matches nothing).
+  for (const reason of [
+    "bootstrap_required",
+    "missing_capability",
+    "export_busy",
+    "identity_conflict",
+    "permission",
+    "isolation_busy",
+    "collision",
+  ]) {
+    expect(reasons.has(reason)).toBe(true);
+  }
+  // A pinned reason still exists in the backend.
+  const all = sources.map((s) => s.text).join("\n");
+  for (const reason of PINNED_VARIABLE_REASONS) {
+    const bare = reason.startsWith("ineligible:") ? reason.slice(11) : reason;
+    expect({ reason, inBackend: all.includes('"' + bare + '"') }).toEqual({
+      reason,
+      inBackend: true,
+    });
+  }
+  const known = new Set(knownRefusalReasons());
+  const missing = [...reasons]
+    .filter((reason) => !Object.hasOwn(NOT_EXPLAINED_HERE, reason))
+    .filter((reason) => !known.has(reason) && !reason.startsWith("ineligible:"))
+    .sort();
+  expect(missing).toEqual([]);
+  // Each explained one really has a sentence.
+  for (const reason of reasons) {
+    if (Object.hasOwn(NOT_EXPLAINED_HERE, reason)) continue;
+    const out = describeAccessDenied({ reason, surface: "tasks" });
+    expect({ reason, explained: Boolean(out?.text) }).toEqual({ reason, explained: true });
+  }
+  expect(reasons.size).toBeGreaterThan(60);
+});
+
+test("the Git panel's top-folder refusals carry a server sentence", () => {
+  const text = readFileSync(join(BACKEND, "git-readonly.ts"), "utf8");
+  for (const name of ["UNAVAILABLE", "UNKNOWN", "CHANGED"]) {
+    const m = text.match(new RegExp("GIT_TOP_" + name + "_MESSAGE =\\s*\"([^\"]+)\""));
+    expect(m).not.toBeNull();
+    expect(m[1]).toMatch(/^[A-Z].+\.$/);
+  }
+});
+
+// Each sentence: no reason code, no id, no grant name, never "Setup".
+const CODE_LIKE = /\b[a-z]+_[a-z0-9_]+\b|\broot[_-][0-9a-f]|\b(terminal|root)\.(create|attach|write|manage|use|end)\b/;
+
+test("every sentence is plain: no code, no id, no grant name, never Setup", () => {
+  // The two exceptions keep what their pinned tests above require: the
+  // bootstrap sentence names the first-run setup (where it is the fix) and
+  // the trusted-team sentence names the setting an administrator sets.
+  const exceptions = new Set([
+    "bootstrap_required",
+    "team_requires_isolation",
+    "missing_capability",
+    "no_matching_root",
+    "forbidden_root",
+  ]);
+  for (const reason of knownRefusalReasons()) {
+    if (exceptions.has(reason)) continue;
+    const out = describeAccessDenied({ reason, surface: "tasks" });
+    expect({ reason, text: out.text, codeLike: CODE_LIKE.test(out.text) }).toEqual({
+      reason,
+      text: out.text,
+      codeLike: false,
+    });
+    // A code ("isolation_busy"), not a plain word such as "permission".
+    if (/[_:]/.test(reason)) expect(out.text).not.toContain(reason);
+    expect(out.text).not.toMatch(/\bSetup\b/);
+  }
+});
+
+test("a refusal that needs an administrator says where: Settings, Users", () => {
+  for (const reason of [
+    "identity_conflict",
+    "user_disabled",
+    "user_disabled_postcheck",
+    "known_user_required",
+    "clipboard_home_missing",
+    "clipboard_home_not_root",
+    "os_mapping_postcheck",
+  ]) {
+    const out = describeAccessDenied({ reason });
+    expect({ reason, text: out.text }).toEqual({
+      reason,
+      text: expect.stringContaining("Settings, Users"),
+    });
+    expect(out.showSetupCta).toBe(false);
+    expect(out.action === "setup" || out.action === "finish-setup").toBe(false);
+  }
+});
+
+test("a limit of this server's mode says so and sends nobody to an administrator", () => {
+  for (const reason of ["os_isolation_operator", "operators_unavailable"]) {
+    const out = describeAccessDenied({ reason });
+    expect(out.text).not.toMatch(/administrator|owner/i);
+    expect(out.action).toBe(null);
+  }
+  // The operator refusal of a create reads like the operators surface.
+  expect(describeAccessDenied({ reason: "os_isolation_operator" }).text).toBe(
+    describeAccessDenied({ reason: "os_isolation_unsupported", surface: "operators" }).text,
+  );
+});
+
+test("a disabled person reads the same sentence whichever check refused", () => {
+  const plain = describeAccessDenied({ reason: "user_disabled" });
+  const late = describeAccessDenied({
+    error: "DeckTerm account disabled",
+    message: "The current user is missing the required DeckTerm capability grant.",
+    reason: "user_disabled_postcheck",
+  });
+  expect(late.text).toBe(plain.text);
+  expect(late.code).toBe("user_disabled");
+});
+
+test("the server's own sentence is kept; the copy is used when the answer has only the reason", () => {
+  const linkMessage =
+    "This folder is reached through a link that another account could change. Ask an administrator to grant the folder by its real path.";
+  // The copy equals the server's constant (services/broker-client.ts).
+  const broker = readFileSync(join(BACKEND, "services", "broker-client.ts"), "utf8");
+  expect(broker).toContain(JSON.stringify(linkMessage));
+  expect(describeAccessDenied({ error: "Search refused", reason: "cwd_link_untrusted", message: linkMessage }).text).toBe(linkMessage);
+  expect(describeAccessDenied({ reason: "cwd_link_untrusted" }).text).toBe(linkMessage);
+  // A sentence of the server's that differs per case is shown as sent.
+  const changed = describeAccessDenied({
+    error: "File changed on disk since it was opened. That version is in the Trash, because a new file has the name now.",
+    reason: "mtime_conflict",
+  });
+  expect(changed.text).toContain("That version is in the Trash");
+  // The audit export that is busy: the server's words, and a Retry.
+  const busy = describeAccessDenied({ reason: "export_busy" });
+  expect(busy.text).toBe("An export is already running. Wait until it has finished, then try again.");
+  expect(busy.action).toBe("retry");
+  expect(readFileSync(join(BACKEND, "server.ts"), "utf8")).toContain(busy.text);
+  // A file helper code: the route's words ("Cannot read file") say nothing,
+  // so the module's sentence is used.
+  const perm = describeAccessDenied({ error: "Cannot read file", reason: "permission" });
+  expect(perm.text).toContain("not allowed");
+});
+
+test("a folder the person was not given, answered as no matching root under isolation, is the folder sentence", () => {
+  const out = describeAccessDenied({
+    error: "Forbidden path",
+    reason: "no_matching_root",
+    path: "/srv/team",
+    setting: "root_grants",
+    message: '"/srv/team" is outside the roots granted to you. Use a path inside one of your roots, or ask an admin to grant this root in Setup.',
+  });
+  expect(out.text).toBe(
+    "You can't use this folder: you have not been given it yet. The DeckTerm owner or an administrator can give you a folder in Settings, Users.",
+  );
+  expect(out.action).toBe(null);
+});
+
+test("the root refusals without the server's detail no longer send anyone to Setup", () => {
+  for (const reason of ["no_matching_root", "forbidden_root"]) {
+    const out = describeAccessDenied({ reason, path: "/srv/x" });
+    expect(out.text).not.toMatch(/\bSetup\b|ALLOWED_FILE_ROOTS/);
+    expect(out.text).toContain("administrator");
+  }
+});
+
+test("refusalText: the sentence a panel shows, never a code", () => {
+  // A known refusal.
+  expect(refusalText({ error: "OS isolation denied", reason: "os_mapping_required" }, { status: 403 })).toContain(
+    "not linked to a Unix account",
+  );
+  // An unknown one with words: the server's words.
+  expect(refusalText({ error: "Cannot delete root or home directory" }, { status: 403, fallback: "Delete failed" })).toBe(
+    "Cannot delete root or home directory",
+  );
+  // A bare code is left out: the caller's fallback, then a sentence by status.
+  expect(refusalText({ error: "reactivate_refused" }, { status: 409, fallback: "Could not do it" })).toBe("Could not do it");
+  expect(refusalText({ error: "reactivate_refused", reason: "something_new" }, { status: 409 })).toBe(
+    "This could not be done because something changed or is in the way. Reload, then try again.",
+  );
+  expect(refusalText({}, { status: 403 })).toContain("Settings, Users");
+  expect(refusalText({}, { status: 503 })).toContain("Try again");
+  expect(refusalText(null, {})).toContain("connection");
+  // The status explains a busy server and an ended sign-in.
+  expect(refusalText({ error: "Too many concurrent searches" }, { status: 429 })).toContain("Wait a moment");
+  expect(refusalText({ error: "isolation_busy", message: "busy" }, { status: 429 })).not.toContain("isolation_busy");
+  expect(refusalText(null, { status: 401 }).toLowerCase()).toContain("sign");
+});
+
+test("planRefusalNotice: a bare code from the server never becomes the toast's text", () => {
+  const notice = planRefusalNotice({
+    title: "Couldn't do it",
+    status: 409,
+    payload: { error: "reactivate_refused" },
+  });
+  expect(notice.body).not.toContain("reactivate_refused");
+  expect(notice.body).toBe(
+    "This could not be done because something changed or is in the way. Reload, then try again.",
+  );
+  const forbidden = planRefusalNotice({ title: "t", status: 403, payload: {} });
+  expect(forbidden.body).toContain("Settings, Users");
 });

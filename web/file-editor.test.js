@@ -436,3 +436,38 @@ test("keep mine sends the SHA-256 the server's read answer carries", async () =>
     },
   ]);
 });
+
+
+// M8: the editor's refusals are plain sentences, also when the module runs
+// on its own (no browser window).
+test("opening a file the server refuses shows the refusal in plain words", async () => {
+  const { FileEditor } = require("./file-editor");
+  const alerts = [];
+  const editor = new FileEditor({
+    fetchImpl: async () => ({
+      ok: false,
+      status: 403,
+      json: async () => ({ error: "OS isolation denied", reason: "os_mapping_suspended", surface: "files" }),
+    }),
+    alertImpl: (text) => alerts.push(text),
+  });
+  expect(await editor.loadFile("/w/notes.txt")).toBe(null);
+  expect(alerts).toHaveLength(1);
+  expect(alerts[0]).toContain("is suspended");
+  expect(alerts[0]).toContain("Settings, Users");
+  expect(alerts[0]).not.toContain("OS isolation denied");
+});
+
+test("editorFailureText: the refusal, then the server's words, then the fallback, never a code", () => {
+  const { editorFailureText } = require("./file-editor");
+  expect(editorFailureText({ error: "Cannot write file", reason: "permission" }, 403, "Save failed")).toContain(
+    "not allowed",
+  );
+  expect(editorFailureText({ error: "Cannot read file", reason: "broker_unavailable" }, 503, "x")).toContain(
+    "root helper",
+  );
+  expect(editorFailureText({}, 500, "Save failed")).toBe("Save failed");
+  expect(editorFailureText({ error: "Too many concurrent file transfers" }, 429, "Save failed")).toContain(
+    "Wait a moment",
+  );
+});

@@ -279,6 +279,32 @@ function siblingPath(path, name) {
   return `${slash > 0 ? path.slice(0, slash) : ""}/${name}`;
 }
 
+// The refusals in plain words (web/access-denied.js): a browser global, or
+// CommonJS under bun so the editor stays testable on its own.
+function editorAccessDenied() {
+  if (typeof window !== "undefined" && window.AccessDenied) {
+    return window.AccessDenied;
+  }
+  if (typeof require !== "undefined") {
+    try {
+      return require("./access-denied");
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+// What the editor says when the server refuses to open or save a file: the
+// refusal in plain words, otherwise the server's words, otherwise `fallback`.
+function editorFailureText(payload, status, fallback) {
+  const accessDenied = editorAccessDenied();
+  if (typeof accessDenied?.refusalText === "function") {
+    return accessDenied.refusalText(payload, { status, fallback });
+  }
+  return accessDenied?.describeAccessDenied?.(payload)?.text || payload?.error || fallback;
+}
+
 class FileEditor {
   constructor({ fetchImpl, alertImpl, confirmImpl, choiceImpl, notifyImpl } = {}) {
     this.fetchImpl = fetchImpl || ((...args) => fetch(...args));
@@ -415,9 +441,8 @@ class FileEditor {
       payload = await res.json().catch(() => ({}));
       if (!res.ok) {
         if (!silent) {
-          const denial = window.AccessDenied?.describeAccessDenied(payload);
           this.alertImpl(
-            denial?.text || payload.error || "Cannot open file for editing",
+            editorFailureText(payload, res.status, "Cannot open file for editing"),
           );
         }
         return null;
@@ -653,8 +678,7 @@ class FileEditor {
             return ok;
           }
           if (!res.ok) {
-            const denial = window.AccessDenied?.describeAccessDenied(body);
-            this.alertImpl(denial?.text || body.error || "Save failed");
+            this.alertImpl(editorFailureText(body, res.status, "Save failed"));
             autosave.notifySaved(false);
             return false;
           }
@@ -727,8 +751,7 @@ class FileEditor {
       }
       if (!res.ok) {
         this.setStatus("");
-        const denial = window.AccessDenied?.describeAccessDenied(payload);
-        this.alertImpl(denial?.text || payload.error || "Save failed");
+        this.alertImpl(editorFailureText(payload, res.status, "Save failed"));
         return;
       }
       this.current.mtimeMs = payload.mtimeMs;
@@ -1054,6 +1077,7 @@ const FileEditorModule = {
   saveConflictRequest,
   suggestedCopyName,
   diskVersionSha256,
+  editorFailureText,
   FileEditor,
 };
 
@@ -1075,5 +1099,6 @@ if (typeof exports !== "undefined") {
   exports.saveConflictRequest = saveConflictRequest;
   exports.suggestedCopyName = suggestedCopyName;
   exports.diskVersionSha256 = diskVersionSha256;
+  exports.editorFailureText = editorFailureText;
   exports.FileEditor = FileEditor;
 }

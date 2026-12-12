@@ -419,3 +419,58 @@ test("a replace without kept copies (an older server) offers no Undo", () => {
   ctrl._applyResult = { results: [{ path: "/w/a.txt", state: "replaced" }], counts: { replaced: 1 } };
   expect(ctrl.renderReplacePreviewHtml()).not.toContain("ide-replace-undo-btn");
 });
+
+
+// M8: search, preview, replace and undo say why the server refused, in
+// plain words, also without a browser window.
+function refusingController(status, body) {
+  const status_ = { textContent: "" };
+  const ctrl = new SearchViewController({
+    document: null,
+    getTerminalManager: () => ({ currentCwd: "/w" }),
+    fetchImpl: async () => ({ ok: false, status, json: async () => body }),
+  });
+  ctrl.root = {
+    querySelector: (sel) =>
+      sel === ".ide-search-status" ? status_ : sel === ".ide-search-results" ? { innerHTML: "" } : null,
+  };
+  return { ctrl, status: status_ };
+}
+
+test("a refused search shows the refusal sentence, not the server's bare words", async () => {
+  const { ctrl, status } = refusingController(403, {
+    error: "OS isolation denied",
+    reason: "os_mapping_required",
+    surface: "files",
+  });
+  await ctrl.dispatchSearch("needle");
+  expect(status.textContent).toContain("not linked to a Unix account");
+  expect(status.textContent).not.toContain("OS isolation denied");
+});
+
+test("a refused Undo is explained by its reason, and a busy server by its status", async () => {
+  const setUp = (status, body) => {
+    const made = refusingController(status, body);
+    made.ctrl._replaceMode = true;
+    made.ctrl._replacePhase = "applied";
+    made.ctrl._replaceData = { files: [{ path: "/w/a.txt", eligible: true, matchCount: 1, edits: [] }] };
+    made.ctrl._applyResult = {
+      results: [{ path: "/w/a.txt", state: "replaced" }],
+      counts: { replaced: 1 },
+      undo: { id: "undo_abcdefgh", files: 1, keptDays: 7 },
+    };
+    return made;
+  };
+  const mapped = setUp(403, { error: "OS isolation denied", reason: "os_mapping_drift", surface: "files_replace" });
+  await mapped.ctrl.undoReplaceApply();
+  expect(mapped.status.textContent).toContain("has changed since it was linked");
+  const busy = setUp(429, { error: "Too many concurrent operations" });
+  await busy.ctrl.undoReplaceApply();
+  expect(busy.status.textContent).toContain("Wait a moment");
+});
+
+test("searchFailureText never shows a bare code", () => {
+  const { searchFailureText } = require("./search-view.js");
+  expect(searchFailureText({ error: "isolation_busy" }, 400, "Replace failed")).toBe("Replace failed");
+  expect(searchFailureText({ error: "Search refused", reason: "cwd_link_untrusted", message: "This folder is reached through a link that another account could change. Ask an administrator to grant the folder by its real path." }, 403, "x")).toContain("real path");
+});

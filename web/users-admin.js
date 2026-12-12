@@ -718,7 +718,17 @@ function describeUsersError(error) {
   if (denial?.text) return denial.text;
   const http = code.match(/^request_failed_(\d+)$/);
   if (http) return `The server could not do it (HTTP ${http[1]}). Try again.`;
+  // A code nobody explained yet is never shown as it is.
+  if (isUsersErrorCode(code)) return UNKNOWN_REFUSAL_SENTENCE;
   return code;
+}
+
+const UNKNOWN_REFUSAL_SENTENCE =
+  "The server did not do it. Try again; if it keeps happening, tell the DeckTerm owner.";
+
+// A machine code ("reactivate_refused", "ineligible:x"), not a sentence.
+function isUsersErrorCode(value) {
+  return /^[a-z][a-z0-9]*([_:.-][a-z0-9]+)+$/.test(String(value || "").trim());
 }
 
 // Adding a person runs up to three steps: add, give the folder, link the
@@ -948,12 +958,15 @@ function buildSessionRows(sessions, { currentUserId = null, now = Date.now() } =
 function sessionErrorText(error) {
   if (!error) return "";
   if (error === "session_gone") return "This session has already ended.";
-  const accessDenied =
-    typeof window !== "undefined" ? window.AccessDenied : null;
-  const denial = accessDenied?.describeAccessDenied?.({ reason: error });
+  const denial = resolveSharedModule(
+    "AccessDenied",
+    "./access-denied",
+  )?.describeAccessDenied?.({ reason: error });
   if (denial?.text) return denial.text;
   if (Object.hasOwn(ERROR_SENTENCES, error)) return ERROR_SENTENCES[error];
-  return `Could not load or end the session (${error}).`;
+  // A code (or "request_failed_403") is never shown as it is.
+  if (isUsersErrorCode(error)) return "Could not load or end the session. Try again.";
+  return `Could not load or end the session: ${error}`;
 }
 
 // ── Sessions list: DOM renderer (text nodes only) ──────────────────────────
@@ -2033,6 +2046,7 @@ const UsersAdminModule = {
   filterAdminSessions,
   formatSessionAge,
   sessionEndConfirmText,
+  sessionErrorText,
   renderSessionsSection,
   listAdminSessions,
   endSession,
@@ -2082,6 +2096,7 @@ if (typeof exports !== "undefined") {
   exports.filterAdminSessions = filterAdminSessions;
   exports.formatSessionAge = formatSessionAge;
   exports.sessionEndConfirmText = sessionEndConfirmText;
+  exports.sessionErrorText = sessionErrorText;
   exports.renderSessionsSection = renderSessionsSection;
   exports.listAdminSessions = listAdminSessions;
   exports.endSession = endSession;

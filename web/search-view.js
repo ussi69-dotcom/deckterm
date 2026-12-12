@@ -249,6 +249,32 @@ function formatUndoCounts(counts) {
   return parts.length ? parts.join(", ") : "Nothing was put back";
 }
 
+// The refusals in plain words (web/access-denied.js): a browser global, or
+// CommonJS under bun so this view stays testable on its own.
+function searchAccessDenied() {
+  if (typeof window !== "undefined" && window.AccessDenied) {
+    return window.AccessDenied;
+  }
+  if (typeof require !== "undefined") {
+    try {
+      return require("./access-denied");
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+// The status line for a failed search, preview, replace or undo: the
+// refusal in plain words, otherwise the server's words, otherwise `fallback`.
+function searchFailureText(body, status, fallback) {
+  const accessDenied = searchAccessDenied();
+  if (typeof accessDenied?.refusalText === "function") {
+    return accessDenied.refusalText(body, { status, fallback });
+  }
+  return accessDenied?.describeAccessDenied?.(body)?.text || body?.error || fallback;
+}
+
 // ── DOM controller (browser-only) ────────────────────────────────────────────
 
 // Options:
@@ -664,11 +690,7 @@ class SearchViewController {
       if (!res.ok) {
         this._results = [];
         this.renderResults();
-        const denial =
-          typeof window !== "undefined"
-            ? window.AccessDenied?.describeAccessDenied?.(body)
-            : null;
-        this.setStatus(denial?.text || body.error || "Search failed");
+        this.setStatus(searchFailureText(body, res.status, "Search failed"));
         return;
       }
       // Re-check staleness AFTER the async json() too.
@@ -797,11 +819,9 @@ class SearchViewController {
         this._replacePhase = "idle";
         this._replaceData = null;
         this._previewTuple = null;
-        const denial =
-          typeof window !== "undefined"
-            ? window.AccessDenied?.describeAccessDenied?.(body)
-            : null;
-        this.setStatus(denial?.text || body.error || "Replace preview failed");
+        this.setStatus(
+          searchFailureText(body, res.status, "Replace preview failed"),
+        );
         this.renderResults();
         return;
       }
@@ -891,7 +911,7 @@ class SearchViewController {
       const body = await res.json().catch(() => ({}));
       if (!res.ok) {
         this._replacePhase = "preview";
-        this.setStatus(body.error || "Replace failed");
+        this.setStatus(searchFailureText(body, res.status, "Replace failed"));
         this.renderResults();
         return;
       }
@@ -928,7 +948,7 @@ class SearchViewController {
       const body = await res.json().catch(() => ({}));
       if (!res.ok) {
         this._replacePhase = "applied";
-        this.setStatus(body.error || "Undo failed");
+        this.setStatus(searchFailureText(body, res.status, "Undo failed"));
         this.renderResults();
         return;
       }
@@ -989,6 +1009,7 @@ const SearchViewModule = {
   replaceUndoNote,
   undoResultBadge,
   formatUndoCounts,
+  searchFailureText,
   SearchViewController,
 };
 
@@ -1016,5 +1037,6 @@ if (typeof exports !== "undefined") {
   exports.replaceUndoNote = replaceUndoNote;
   exports.undoResultBadge = undoResultBadge;
   exports.formatUndoCounts = formatUndoCounts;
+  exports.searchFailureText = searchFailureText;
   exports.SearchViewController = SearchViewController;
 }

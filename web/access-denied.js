@@ -45,8 +45,8 @@ function describeAccessDenied(payload, context = {}) {
         const where = payload.path ? ` (${payload.path})` : "";
         return {
           text:
-            `That directory${where} is outside the allowed roots. ` +
-            "Use a directory inside an allowed root, or add it to ALLOWED_FILE_ROOTS and restart DeckTerm.",
+            `That folder${where} is outside the folders this server lets DeckTerm use (its allowed roots). ` +
+            "Use a folder inside an allowed root, or ask an administrator to add this one.",
           showSetupCta: true,
           action: "setup",
           code: "forbidden_root",
@@ -55,8 +55,8 @@ function describeAccessDenied(payload, context = {}) {
       const where = payload.path ? `: ${payload.path}` : "";
       return {
         text:
-          `This path isn't under any registered project root${where}. ` +
-          "Register the root in Setup or use a path inside an allowed root.",
+          `This path is not inside any folder registered with DeckTerm${where}. ` +
+          "Use a path inside an allowed root, or ask an administrator to add the folder.",
         showSetupCta: true,
         action: "setup",
         code: "no_matching_root",
@@ -75,7 +75,7 @@ function describeAccessDenied(payload, context = {}) {
       };
     case "user_disabled":
       return {
-        text: "Your DeckTerm account is turned off. Ask the DeckTerm owner to turn it on again, then sign in again.",
+        text: "Your DeckTerm account is turned off. The DeckTerm owner or an administrator can turn it on again in Settings, Users; then sign in again.",
         showSetupCta: false,
         action: null,
         code: "user_disabled",
@@ -95,14 +95,20 @@ function describeAccessDenied(payload, context = {}) {
         code: "bootstrap_required",
       };
     case "missing_capability": {
-      const resource =
-        payload.resourceId && payload.resourceId !== "*"
-          ? ` for ${payload.resourceType || "resource"} ${payload.resourceId}`
-          : "";
+      // Not about a folder: one plain sentence, without the grant's name or
+      // the session's id, and no Setup action (the wizard gives no access).
+      // A session reaches this refusal only when it is not the caller's own
+      // and belongs to no other person (the server's own check order), and
+      // no screen can hand such a session to someone, so that sentence names
+      // what the person can do instead of whom to ask.
+      const text =
+        payload.resourceType === "terminal"
+          ? "This session was not started under your account, so you cannot use it. Open a new terminal instead."
+          : "You are not allowed to do this. The DeckTerm owner or an administrator can check your access in Settings, Users.";
       return {
-        text: `You're missing the "${payload.capability || "required"}" capability grant${resource}. An admin can grant it in Setup.`,
-        showSetupCta: true,
-        action: "setup",
+        text,
+        showSetupCta: false,
+        action: null,
         code: "missing_capability",
       };
     }
@@ -120,8 +126,241 @@ function describeAccessDenied(payload, context = {}) {
     case "os_isolation_pending":
       return describeIsolationRefusal(payload);
     default:
-      return null;
+      return describeOtherRefusal(payload);
   }
+}
+
+// Every other refusal a person can meet (the reasons below come from
+// backend/server.ts and backend/services/; web/access-denied.test.js checks
+// that each reason the server sends has a sentence here). One plain sentence
+// each: what happened, what the person can do, and who can fix it otherwise
+// ("an administrator in Settings, Users", never Setup, which is the
+// first-run wizard). A limit of this server's mode says so and sends nobody
+// to an administrator. `action` "retry" marks a refusal that a later try can
+// clear, "reload" one that a reload clears.
+const OTHER_REFUSALS = Object.freeze({
+  identity_conflict: {
+    text: "DeckTerm found more than one account that could be yours, so it refused rather than guess. Ask an administrator to check your account in Settings, Users.",
+  },
+  user_disabled_postcheck: { same: "user_disabled" },
+  terminal_session_not_found: {
+    text: "This session is not on the server's list any more. Reload the page to see the sessions that are running.",
+    action: "reload",
+  },
+  legacy_owner_mismatch: {
+    text: "This session was opened by someone else, so you cannot use it.",
+  },
+  owner_immutable: {
+    text: "The DeckTerm owner's own account cannot be changed or turned off.",
+  },
+  // Per-user isolation (each person works under their own Unix account).
+  actor_source_untrusted: {
+    text: "On this server each person works under their own Unix account, and the way this page was reached does not say who you are. Reload the page to sign in again; if that does not help, an administrator has to check how this server signs people in.",
+    action: "reload",
+  },
+  os_isolation_operator: {
+    text: "Operator sessions belong to the account DeckTerm itself runs as, so they are not shown when each person works under their own Unix account.",
+  },
+  os_mapping_postcheck: {
+    text: "Your link to a Unix account changed while the terminal was opening, so DeckTerm closed it again. Try again; if it keeps happening, the DeckTerm owner can check the link in Settings, Users.",
+    action: "retry",
+  },
+  os_mapping_changed: {
+    text: "Your link to a Unix account has changed since this session started, so it cannot be opened in a second view. Open a new terminal instead.",
+  },
+  operators_unavailable: {
+    text: "Operator sessions cannot be opened on this server, because it does not keep its terminals in tmux.",
+  },
+  // Pasting an image.
+  known_user_required: {
+    text: "Pasting an image needs a DeckTerm account, and DeckTerm has none for you. The DeckTerm owner or an administrator can add you in Settings, Users.",
+  },
+  clipboard_home_missing: {
+    text: "DeckTerm cannot find your home folder on this server, so it has nowhere to save the pasted image. The DeckTerm owner can check your link to a Unix account in Settings, Users.",
+  },
+  clipboard_not_brokered: { same: "clipboard_home_missing" },
+  clipboard_home_not_root: {
+    text: "Your home folder is not one of the folders you were given, so DeckTerm cannot save the pasted image there. The DeckTerm owner or an administrator can give you your home folder in Settings, Users.",
+  },
+  // File work (the codes of the file helper and of the Trash).
+  permission: {
+    text: "Your account is not allowed to do this with that file or folder. Change its permissions in your terminal, or ask whoever owns it.",
+  },
+  not_owner: {
+    text: "That file or folder belongs to another account, so DeckTerm will not change it for you. Ask whoever owns it, or work on a copy.",
+  },
+  escape_denied: {
+    text: "That path leads out of your folder through a link, so DeckTerm did not follow it. Open the file by its real path.",
+  },
+  exists: { text: "A file or folder with that name already exists. Choose another name." },
+  identity_changed: {
+    text: "The file or folder changed on the server while DeckTerm was working on it, so nothing was done. Reload the list, then try again.",
+  },
+  collision: {
+    text: "Something with the same name is in the way, so nothing was moved. Rename or move it, then try again.",
+  },
+  not_moved: {
+    text: "Nothing was moved to the Trash. Reload the list, then try again.",
+    serverFirst: true,
+  },
+  invalid_state: {
+    text: "The item changed while DeckTerm was working on it. Reload the list, then try again.",
+  },
+  binding_changed: {
+    text: "This folder or your link to a Unix account has changed since the item went to the Trash, so DeckTerm cannot do this any more. Ask an administrator if you need the item back.",
+  },
+  unsupported_entry: {
+    text: "Only files and folders can be moved to the Trash, not special entries such as devices or sockets.",
+  },
+  invalid_path: {
+    text: "DeckTerm cannot use that path here. Choose the file or folder from the list again.",
+  },
+  isolation_busy: {
+    text: "The server is busy with other work under your account right now. Wait a moment, then try again.",
+    action: "retry",
+  },
+  broker_unavailable: {
+    text: "The root helper (the part of DeckTerm that works under your own Unix account) is not answering, so nothing was done. Try again in a moment; if it keeps happening, tell an administrator.",
+    action: "retry",
+  },
+  unsupported: {
+    text: "The root helper on this server (the part of DeckTerm that works under your own Unix account) is older than this release and cannot do this. An administrator can install the root helper from this release.",
+  },
+  // Refusals the server already explains in a sentence of its own: the
+  // server's words are shown (`message` first, then `error`); the copy here,
+  // kept equal to the server's wording, is for a screen that has only the
+  // reason (the people and audit screens) or an answer without the sentence.
+  cwd_link_untrusted: {
+    text: "This folder is reached through a link that another account could change. Ask an administrator to grant the folder by its real path.",
+    serverFirst: true,
+  },
+  audit_unavailable: {
+    text: "The change was not made because it could not be recorded. Try again.",
+    serverFirst: true,
+    action: "retry",
+  },
+  export_busy: {
+    text: "An export is already running. Wait until it has finished, then try again.",
+    serverFirst: true,
+    action: "retry",
+  },
+  terminal_environment_unverified: {
+    text: "DeckTerm could not confirm that the terminal server is free of service secrets, so it did not open a new terminal. Try again in a moment; if this keeps happening, the operator should check the DeckTerm log for '[tmux] environment'.",
+    serverFirst: true,
+    action: "retry",
+  },
+  session_active: {
+    text: "This session is still running: attach to it instead",
+    serverFirst: true,
+  },
+  not_resumable: { text: "Nothing to resume in this session", serverFirst: true },
+  invalid_resume_data: {
+    text: "The saved agent data for this session is not valid",
+    serverFirst: true,
+  },
+  resume_in_progress: {
+    text: "This session is already being resumed",
+    serverFirst: true,
+  },
+  attach_in_progress: {
+    text: "This operator is already being opened",
+    serverFirst: true,
+  },
+  tasks_identity_mismatch: {
+    text: "Tasks are available only to the account that set up this server for now.",
+    serverFirst: true,
+  },
+  task_folder_unavailable: {
+    text: "The task's folder is missing or outside its project root and worktree",
+    serverFirst: true,
+  },
+  mtime_conflict: {
+    text: "File changed on disk since it was opened",
+    serverFirst: true,
+  },
+  save_trash_failed: {
+    text: "The version on disk could not be moved to the Trash, so your version was not saved. Your text is still in the editor.",
+    serverFirst: true,
+  },
+  save_create_failed: {
+    text: "Your version could not be saved. Your text is still in the editor.",
+    serverFirst: true,
+  },
+  upload_exists: {
+    text: "Something with that name is already in this folder, so nothing was uploaded.",
+    serverFirst: true,
+  },
+  upload_replace_not_trashed: {
+    text: "The old file could not be moved to the Trash, so nothing was replaced and nothing was uploaded.",
+    serverFirst: true,
+  },
+  upload_create_failed: {
+    text: "Your file could not be saved.",
+    serverFirst: true,
+  },
+  undo_in_progress: {
+    text: "This replace is being undone right now. Wait a moment, then look at the files again.",
+    serverFirst: true,
+  },
+  undo_binding_changed: {
+    text: "This replace was made under a different account setup, so it cannot be undone here.",
+    serverFirst: true,
+  },
+});
+
+// A text a person can read as a sentence: words with spaces, starting with a
+// capital letter or a quote. A bare code ("isolation_busy", "Forbidden")
+// is not one.
+function isRefusalSentence(value) {
+  if (typeof value !== "string") return false;
+  const text = value.trim();
+  return text.length >= 12 && /\s/.test(text) && /^["'\u201c(A-Z]/.test(text);
+}
+
+// A machine code (snake_case or a reason with a colon), never shown alone.
+function isRefusalCode(value) {
+  return typeof value === "string" && /^[a-z][a-z0-9]*([_:.-][a-z0-9]+)+$/.test(value.trim());
+}
+
+function describeOtherRefusal(payload) {
+  const reason = payload.reason;
+  if (typeof reason !== "string" || !Object.hasOwn(OTHER_REFUSALS, reason)) {
+    return null;
+  }
+  let entry = OTHER_REFUSALS[reason];
+  if (entry.same) {
+    return describeAccessDenied({ ...payload, reason: entry.same });
+  }
+  let text = entry.text;
+  if (entry.serverFirst) {
+    const fromServer = [payload.message, payload.error].find(isRefusalSentence);
+    if (fromServer) text = fromServer.trim();
+  }
+  return {
+    text,
+    showSetupCta: false,
+    action: entry.action || null,
+    code: reason,
+  };
+}
+
+// Every reason this module explains (for the completeness test).
+function knownRefusalReasons() {
+  return [
+    "no_matching_root",
+    "forbidden_root",
+    "signin_required",
+    "not_invited",
+    "user_disabled",
+    "team_requires_isolation",
+    "bootstrap_required",
+    "missing_capability",
+    "foreign_person_terminal",
+    "os_isolation_unsupported",
+    "os_isolation_pending",
+    ...Object.keys(ACCOUNT_REFUSALS),
+    ...Object.keys(OTHER_REFUSALS),
+  ];
 }
 
 // A member without the folder they tried to open a terminal in: the
@@ -136,7 +375,12 @@ function isMissingFolder(payload) {
       MISSING_FOLDER_CAPABILITIES.includes(payload.capability)
     );
   }
-  return payload.reason === "forbidden_root" && payload.setting === "root_grants";
+  // The same refusal when no granted folder contains the path at all (per-user
+  // isolation answers no_matching_root with the granted-roots setting).
+  return (
+    (payload.reason === "forbidden_root" || payload.reason === "no_matching_root") &&
+    payload.setting === "root_grants"
+  );
 }
 
 const NO_FOLDER_USE = Object.freeze({
@@ -433,15 +677,8 @@ function planRefusalNotice({
       key: "refusal:offline",
     };
   }
-  const data = payload && typeof payload === "object" ? payload : {};
-  const pick = (value) => (typeof value === "string" ? value.trim() : "");
-  const base = pick(data.error);
-  const detail = pick(data.message);
-  let body = base && detail && detail !== base ? `${base}: ${detail}` : base || detail;
-  if (!body) body = pick(message);
-  if (!body || /^HTTP \d+$/.test(body)) {
-    body = `The server answered HTTP ${code}.`;
-  }
+  let body = refusalServerWords(payload) || refusalPlainText(message);
+  if (!body) body = genericRefusal(code);
   const site = typeof scope === "string" && scope.trim() ? `${scope.trim()}:` : "";
   return {
     kind: "error",
@@ -452,9 +689,54 @@ function planRefusalNotice({
   };
 }
 
+// The server's own words for a failure that is not a known refusal: its
+// `error` and `message` joined, leaving out a bare code (a reason such as
+// "isolation_busy" says nothing to a person) and a bare "HTTP 403".
+function refusalPlainText(value) {
+  const text = typeof value === "string" ? value.trim() : "";
+  if (!text || isRefusalCode(text) || /^HTTP \d+$/.test(text)) return "";
+  return text;
+}
+
+function refusalServerWords(payload) {
+  const data = payload && typeof payload === "object" ? payload : {};
+  const base = refusalPlainText(data.error);
+  const detail = refusalPlainText(data.message);
+  return base && detail && detail !== base ? `${base}: ${detail}` : base || detail;
+}
+
+// The one sentence for a refusal nobody explained: by its HTTP status, so a
+// person still learns whether to wait, reload or ask someone.
+function genericRefusal(status) {
+  const code = Number(status) || 0;
+  if (!code) return "Could not reach the server. Check your connection, then try again.";
+  if (code === 403) {
+    return "The server refused this. If you think you should be allowed to do it, ask the DeckTerm owner or an administrator to check your access in Settings, Users.";
+  }
+  if (code === 409) {
+    return "This could not be done because something changed or is in the way. Reload, then try again.";
+  }
+  if (code === 423) return "This is locked right now. Wait a moment, then try again.";
+  if (code === 503) return "The server cannot do this right now. Try again in a moment.";
+  return `The server answered HTTP ${code}.`;
+}
+
+// The sentence a panel shows in its own message area for a failed request:
+// the refusal in plain words when it is a known one, otherwise the server's
+// own words, otherwise the caller's fallback, otherwise one generic sentence
+// by status. Never a raw reason code or an id. `status` is the HTTP status
+// (0 or missing when there was no answer).
+function refusalText(payload, { status, scope = "", fallback = "" } = {}) {
+  const denial = describeAccessDenied(payload, { status, scope });
+  if (denial) return denial.text;
+  return refusalServerWords(payload) || refusalPlainText(fallback) || genericRefusal(status);
+}
+
 const AccessDenied = {
   describeAccessDenied,
   planRefusalNotice,
+  refusalText,
+  knownRefusalReasons,
   setUnavailableSurfaces,
   unavailableSurface,
   describeUnavailableSurface,
@@ -471,6 +753,8 @@ if (typeof module !== "undefined" && module.exports) {
 if (typeof exports !== "undefined") {
   exports.describeAccessDenied = describeAccessDenied;
   exports.planRefusalNotice = planRefusalNotice;
+  exports.refusalText = refusalText;
+  exports.knownRefusalReasons = knownRefusalReasons;
   exports.setUnavailableSurfaces = setUnavailableSurfaces;
   exports.unavailableSurface = unavailableSurface;
   exports.describeUnavailableSurface = describeUnavailableSurface;

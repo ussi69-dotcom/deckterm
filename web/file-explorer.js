@@ -132,8 +132,14 @@ function getAccessDenied() {
   return null;
 }
 
-function explainApiError(payload, fallback) {
+// `status` is the answer's HTTP status: with it a sign-in that ended (401) or
+// a busy server (429) is explained too, and an answer without words gets one
+// plain sentence instead of a code.
+function explainApiError(payload, fallback, status) {
   const accessDenied = getAccessDenied();
+  if (typeof accessDenied?.refusalText === "function") {
+    return accessDenied.refusalText(payload, { status, fallback });
+  }
   const denial = accessDenied?.describeAccessDenied(payload);
   if (denial) return denial.text;
   return (payload && payload.error) || fallback;
@@ -234,9 +240,9 @@ function describeTrashItem(item) {
 // The message for a failed restore or purge: the sentence the item's row
 // will show, when the server answers the item as the failure left it;
 // otherwise the server's own message or the fallback.
-function trashFailureText(payload, fallback) {
+function trashFailureText(payload, fallback, status) {
   const text = payload?.item ? describeTrashItem(payload.item).text : "";
-  return text || explainApiError(payload, fallback);
+  return text || explainApiError(payload, fallback, status);
 }
 
 // Resolve the FileTreeStore constructor across browser (<script>) and bun:test
@@ -1707,7 +1713,7 @@ class FileExplorerController {
       }
 
       if (!res.ok || data.error) {
-        throw new Error(explainApiError(data, "Cannot read directory"));
+        throw new Error(explainApiError(data, "Cannot read directory", res.status));
       }
 
       const resolvedPath = normalizeExplorerPath(data.path) || nextPath;
@@ -1847,7 +1853,7 @@ class FileExplorerController {
       if (!this.isFileLocationCurrent(context)) return false;
       if (!res.ok || payload.error)
         throw new Error(
-          explainApiError(payload, "Could not move item to Trash"),
+          explainApiError(payload, "Could not move item to Trash", res.status),
         );
       if (!payload.trash?.id || !payload.root)
         throw new Error(
@@ -1902,7 +1908,7 @@ class FileExplorerController {
           operation === "restore" && res.status === 409
             ? "A file already exists at the original path. Rename or move that file, then try restoring again."
             : `Could not ${operation === "restore" ? "restore" : "permanently delete"} the Trash item.`;
-        throw new Error(trashFailureText(payload, fallback));
+        throw new Error(trashFailureText(payload, fallback, res.status));
       }
       // A dialog reopened while the mutation ran may have loaded its old
       // contents. Refresh that view before releasing the per-item guard.
@@ -2006,7 +2012,7 @@ class FileExplorerController {
       )
         return false;
       if (!res.ok || payload.error)
-        throw new Error(explainApiError(payload, "Could not load Trash"));
+        throw new Error(explainApiError(payload, "Could not load Trash", res.status));
       if (!payload.root || !Array.isArray(payload.items))
         throw new Error("Invalid Trash response. Refresh and try again.");
       state.root = payload.root;
@@ -2364,7 +2370,7 @@ class FileExplorerController {
       // Disposed mid-mkdir: skip the follow-up reload of the now-null store.
       if (this.disposed) return false;
       if (!res.ok) {
-        this.alertImpl(explainApiError(payload, "Failed"));
+        this.alertImpl(explainApiError(payload, "Failed", res.status));
         return false;
       }
 
@@ -2476,7 +2482,7 @@ class FileExplorerController {
           break;
         }
         if (step.action === "fail") {
-          this.alertImpl(explainApiError(payload, "Upload failed"));
+          this.alertImpl(explainApiError(payload, "Upload failed", res.status));
           failed = true;
           break;
         }
@@ -2544,7 +2550,7 @@ class FileExplorerController {
       // Disposed mid-create: skip the follow-up reload of the now-null store.
       if (this.disposed) return false;
       if (!res.ok) {
-        this.alertImpl(explainApiError(payload, "Failed to create file"));
+        this.alertImpl(explainApiError(payload, "Failed to create file", res.status));
         return false;
       }
 
@@ -2586,7 +2592,7 @@ class FileExplorerController {
       const payload = await res.json().catch(() => ({}));
       if (this.disposed) return false;
       if (!res.ok) {
-        this.alertImpl(explainApiError(payload, "Failed to rename"));
+        this.alertImpl(explainApiError(payload, "Failed to rename", res.status));
         return false;
       }
 

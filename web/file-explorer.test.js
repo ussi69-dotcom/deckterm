@@ -2215,3 +2215,57 @@ test("Replace is sent only after the person picked it", async () => {
   expect(uploads.map((u) => new URL(u, "http://x").searchParams.get("onExists"))).toEqual([null, "replace"]);
   expect(controller.lastUploadOutcomes[0].state).toBe("replaced");
 });
+
+
+// M8: a refusal in the Files panel is one plain sentence, with the answer's
+// status, never the route's bare words or a code.
+test("a refused rename says why in plain words, not the route's bare words", async () => {
+  const alerts = [];
+  const fetchImpl = async (url) => {
+    if (url.includes("/api/browse")) {
+      return { ok: true, json: async () => ({ path: "/srv/project", dirs: [], files: [] }) };
+    }
+    return {
+      ok: false,
+      status: 409,
+      json: async () => ({ error: "Failed to rename", reason: "exists" }),
+    };
+  };
+  const controller = new FileExplorerController({
+    viewport: { innerWidth: 1280 },
+    fetchImpl,
+    promptImpl: () => "taken.txt",
+    alertImpl: (text) => alerts.push(text),
+  });
+  controller.openForWorkspace("ws-a", "/srv/project");
+  controller.store.setWorkspacePath("ws-a", "/srv/project");
+  const item = { path: "/srv/project/old.txt", name: "old.txt", isDir: false };
+  expect(await controller.renameItem(item, "ws-a")).toBe(false);
+  expect(alerts).toEqual(["A file or folder with that name already exists. Choose another name."]);
+});
+
+test("a busy server (429) on a new folder is explained by its status", async () => {
+  const alerts = [];
+  const fetchImpl = async (url) => {
+    if (url.includes("/api/browse")) {
+      return { ok: true, json: async () => ({ path: "/srv/project", dirs: [], files: [] }) };
+    }
+    return {
+      ok: false,
+      status: 429,
+      json: async () => ({ error: "Failed to create directory", reason: "isolation_busy" }),
+    };
+  };
+  const controller = new FileExplorerController({
+    viewport: { innerWidth: 1280 },
+    fetchImpl,
+    promptImpl: () => "new-folder",
+    alertImpl: (text) => alerts.push(text),
+  });
+  controller.openForWorkspace("ws-a", "/srv/project");
+  controller.store.setWorkspacePath("ws-a", "/srv/project");
+  expect(await controller.createFolder("/srv/project", "new-folder", "ws-a")).toBe(false);
+  expect(alerts).toEqual([
+    "The server is busy with too many requests right now. Wait a moment, then try again.",
+  ]);
+});
