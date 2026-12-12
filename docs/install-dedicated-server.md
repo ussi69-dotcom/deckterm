@@ -600,10 +600,128 @@ which features are unavailable under it, and what survives a restart:
    DeckTerm's own files. Then link each account in Settings → Users ("Unix
    account", "Link"); a refusal names the rule the account does not meet. A new
    link also gives the person their own home folder as a folder they may use,
-   when that home is owned by them and not writable by group or others.
+   when that home is owned by them and not writable by group or others. Before
+   you link the first colleague, set up the server as "Before the first
+   colleague" below says.
 
 Run only one DeckTerm with isolation on per machine: the root helper names each
 person's tmux unit by their user id, not by DeckTerm instance.
+
+### Before the first colleague: Unix permissions are the wall
+
+With per-user isolation on, everything DeckTerm does for a person runs as that person's Unix account: their
+terminals and every program in them, the Files panel and the editor, upload and download, Trash, git, search and
+replace, and pasted images. From then on the account's Unix permissions (who owns each folder, which groups the
+account is in, the mode of each folder) decide what the person can reach. The folders you give a person in
+Settings → Users (the grants) sit on top of that: they decide what DeckTerm's own panels agree to do, and they do
+not confine a shell. Two mismatches follow:
+
+- **Given, but the account cannot enter it.** The grant does nothing for that person: their terminals, the Files
+  panel, git and search all act as the account, and the account cannot open the folder.
+- **Not given, but the account can read it.** The Files panel does not show it, but a terminal holds a shell:
+  `cd` and `cat` reach every folder and file the account may read, given or not.
+
+What the grant decides and what the account decides, surface by surface (owners and administrators may use every
+registered folder through their role; a member only the folders given to them):
+
+| Surface | What the grant decides | What the account's permissions decide |
+| --- | --- | --- |
+| Terminal | The folder a terminal starts in must lie inside a folder the person may use. | Everything after the start: the shell goes wherever the account may `cd`. |
+| Files panel, editor, upload, download, Trash | Only folders the person may use; a link inside such a folder is never followed. | Inside such a folder, which files the account may read or write. |
+| Git and search | They start inside a folder the person may use and do not look above it for a repository. | What git and search read as the account; a repository's own settings could still reach other files the account may read (`docs/security-model.md`, section 8.1). |
+| Pasted images | The person must be able to use their own home (a new link gives it when the home passes DeckTerm's checks). | The image is written as the person into `.deckterm-clipboard` in that home. |
+
+#### Set up the server so that grants and accounts agree
+
+You do these with the system's own tools. DeckTerm checks only what an item says it checks; the rest is yours.
+
+1. **One account per person**, never shared and never handed on to a new person. DeckTerm checks the link rules
+   (user id, groups, login shell and more) and that one account belongs to one person
+   (`docs/security-model.md`, section 9.2).
+2. **A private primary group for each person**, as `useradd` makes when `USERGROUPS_ENAB yes` is set in
+   `/etc/login.defs`. Never put people into one shared primary group such as `users`: every folder and file a
+   person makes would then be open to all of them.
+3. **A home folder per person, closed to others**: `sudo chmod 0700 /home/<account>` (with a private group,
+   `0750` is the same). DeckTerm gives a person their home only when the home is theirs and not writable by its
+   group or by others; it does not refuse a home others may read, but the Setup doctor warns about one. A shell
+   starts with umask 022, so files a person makes are readable by everyone who can enter the folder they are in:
+   the closed home is what keeps them private.
+4. **One group per project folder, with exactly the people given that folder**:
+
+   ```bash
+   sudo groupadd <project group>
+   sudo usermod -aG <project group> <account>     # once for each person given the folder
+   sudo install -d -o root -g <project group> -m 2770 /srv/projects/<project>
+   ```
+
+   Mode `2770`: the group may read and write, others may do nothing, and the set-group-id bit (the 2) makes new
+   files and folders inside belong to the project group. Then give the folder in Settings → Users to the same
+   people. When you take the folder away from someone, also take them out of the group
+   (`sudo gpasswd -d <account> <project group>`); otherwise their shell still reads it.
+5. **The folder that holds project folders writable only by root**, for example `/srv/projects` with mode `0755`
+   (`0711` if others should not even list the project names). In a folder that other accounts may write, one of
+   them can rename a granted folder away and put its own in its place (`docs/security-model.md`, section 9.7).
+6. **No project data open to everyone**: no project folder that every account may read or write
+   (`chmod o-rwx`). A folder every account may write can be changed from any colleague's shell, whatever DeckTerm
+   grants.
+7. **Group changes reach running terminals late.** The Files panel, git and search read the account's groups again
+   at every request. A person's terminals all come from their tmux server, which keeps the groups it started with
+   (`docs/security-model.md`, section 9.7). To make a removal count at once, suspend the person's link in
+   Settings → Users, which ends all their sessions and stops their tmux server (section 9.3 there), then press
+   Reactivate.
+8. **A network mount** (NFS, SMB): the file server decides, by the numeric user and group ids it receives, and may
+   apply rules of its own that `stat` on this server does not show. Give each person the same user id and group
+   ids there as here, and before you give a folder on such a mount, try it as the person
+   (`sudo -u <account> ls <folder>`). The root helper looks at the given folder's own path as root before it
+   becomes the person (`docs/security-model.md`, section 9.7); on a mount that treats root as nobody
+   (`root_squash`), a folder only its owner may enter may then be refused. This has not been tried on a network
+   mount.
+9. **A shared scratch folder** that everyone may write: give it the sticky bit (`chmod 1777`, as `/tmp` has), so
+   nobody can delete or rename another person's files there. Anything put there can be read by every account
+   whose permissions on the file allow it, and files from a shell are readable by all by default (umask 022), so
+   keep project data out of it.
+10. **sudo.** DeckTerm refuses to link an account in root's group, `sudo`, `wheel`, `admin` or a group in
+    `DECKTERM_PRIVILEGED_GIDS`, and everything the root helper starts for a person runs with the kernel's
+    no-new-privileges flag, so `sudo` and other set-user-id programs cannot raise privileges from a DeckTerm
+    terminal. DeckTerm does not read the sudo rules themselves: a rule that names a person's account directly is not
+    seen, and it works wherever that account logs in without DeckTerm. Give no person's account a sudo rule,
+    administer the server from an account that is not linked in DeckTerm, and give the service account no rule
+    beyond the one the root step writes for the root helper.
+11. **Logins without DeckTerm.** A linked account must have a login shell (a link rule), so if SSH accepts it, the
+    person can also log in directly, where DeckTerm's grants do not exist at all. Decide that with your SSH
+    settings (for example `AllowGroups`).
+
+#### What DeckTerm does not do
+
+- A grant narrows DeckTerm's own panels; it does not confine a shell. Confinement inside one account (a
+  container, a chroot or a mount namespace) is not built (`docs/security-model.md`, section 4).
+- DeckTerm never changes Unix permissions, groups or accounts. It does not read ACLs (`setfacl`) or a network
+  file server's own rules.
+
+#### What the Setup doctor shows
+
+With isolation on, the Setup panel's doctor shows owners and administrators, for each person whose link is
+active, how the folders given to that person by name compare with what their account may do. It warns when:
+
+- the account cannot enter a folder it was given, or can enter it but not list it; the line names the folder on
+  the way that stops it, with its mode, owner and group;
+- a granted folder or a person's home can be read or changed by every account on the server;
+- a granted folder can be read by the account of a member who was not given it (through the folder's group, or as
+  its owner);
+- an account no longer matches what was linked (removed, or its user or group id changed);
+- a folder could not be read at all for a reason other than "not there" or "not allowed" (for example a failing
+  disk, a stale network mount or a loop of links); the line names the folder and the error code.
+
+A last line, "Unix permissions compared with the folders given by name …", says how many people and folders were
+compared and how many folders could not be checked; when some could not be checked and nothing else was found,
+it says "no mismatch in what could be checked", not that grants and permissions agree. The doctor reads owner, group and mode with `stat`, as the
+service account sees them, and each account's groups with `getent` and `id`, the lookup the link itself uses. It
+runs nothing as the person and asks the root helper nothing. So it does not see ACLs or a file server's own
+rules and can be wrong on such folders; it looks at the folders of the path as spelled and of its final real
+path, not at each hop of a chain of links, so when a link leads to another link that sits in a folder the account
+cannot pass, it can say the account may enter a folder that its terminal then refuses; a folder inside a home closed to the service account is counted as not
+checked, not judged; and for owners and administrators only the folders given to them by name are compared, not
+every folder their role lets them use.
 
 ### Limits per person
 
@@ -1200,6 +1318,8 @@ What a newly added person can do at once:
   step). A refusal says which rule the account does not meet. A new link also
   gives the right to use the person's own home folder when that folder passes
   DeckTerm's checks; to let them open terminals there, give it under Folders.
+  Under isolation the account's Unix permissions, not these folders, are the
+  wall between people: read "Before the first colleague" in section 7 first.
 
 ### 8.8 Sessions and signing out
 
