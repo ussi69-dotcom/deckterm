@@ -310,3 +310,22 @@ for (const [label, answer] of [
     expect(run.exitCode).toBe(1);
   });
 }
+
+test("names the Bun version this release pins in .bun-version, and warns when another Bun runs it", async () => {
+  const pinned = (await Bun.file(resolve(import.meta.dir, "..", ".bun-version")).text()).trim();
+  expect(pinned).toMatch(/^\d+\.\d+\.\d+$/);
+  const box = await sandbox();
+  const envFile = join(box.root, "settings.env");
+  await writeFile(envFile, settings(box, ["DECKTERM_RUNTIME_ENV=development"]));
+  const run = await runDoctor(box, [envFile]);
+  const line = run.stdout.split("\n").find((l) => l.includes(".bun-version"));
+  expect(line).toBe(
+    Bun.version === pinned
+      ? `OK: Bun ${pinned} is the version this release pins (.bun-version)`
+      : `WARN: Bun ${Bun.version} runs this doctor, but this release pins Bun ${pinned} (.bun-version); the service starts ~/.bun/bin/bun, which must be ${pinned}`,
+  );
+  const { bunVersionVerdict } = await import("../backend/doctor-rules");
+  expect(bunVersionVerdict("1.3.4", "1.3.5").status).toBe("warning");
+  expect(bunVersionVerdict("1.3.5", "1.3.5").status).toBe("ok");
+  expect(bunVersionVerdict("1.3.5", null).status).toBe("warning");
+});

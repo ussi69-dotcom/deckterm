@@ -37,6 +37,7 @@ import {
 import {
   SECRET_NAME_PATTERN,
   TMUX_BACKEND_OFF_MESSAGE,
+  bunVersionVerdict,
   TMUX_MISSING_MESSAGE,
   isPlaceholderValue,
   multiLineValueMessage,
@@ -229,6 +230,15 @@ if (values.TMUX_BACKEND === "1") {
   }
 } else {
   warn(TMUX_BACKEND_OFF_MESSAGE);
+}
+
+// --- Bun: the version this release pins (.bun-version) --------------------
+{
+  const pinnedText = await readFile(join(import.meta.dir, "..", ".bun-version"), "utf8").catch(() => "");
+  const pinned = /^\d+\.\d+\.\d+$/.test(pinnedText.trim()) ? pinnedText.trim() : null;
+  const verdict = bunVersionVerdict(Bun.version, pinned);
+  if (verdict.status === "ok") ok(verdict.message);
+  else warn(verdict.message);
 }
 
 // --- Allowed roots (the paths themselves are not printed) -----------------

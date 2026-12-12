@@ -1,0 +1,657 @@
+// Installer plan, slice 8: the executor, the wrapper and the root step, run
+// in a temporary home folder. systemctl, loginctl, sudo, ss, tmux, curl and
+// the release driver are stand-ins that only write to a log in that folder:
+// no test calls the real ones, installs a unit, binds a port or runs as root.
+import { afterEach, describe, expect, test } from "bun:test";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
+import { SECRET_NAME_PATTERN } from "../backend/doctor-rules";
+import { parseEnvFile } from "../backend/env-file";
+import {
+  INSTALL_RECORD_KEYS,
+  ISOLATION_ROOT_COPY,
+  executePlan,
+  gatherFacts,
+  layoutFor,
+  parseArgs,
+  planInstall,
+  runInstaller,
+  type MainDeps,
+} from "./install";
+
+const repoRoot = resolve(import.meta.dir, "..");
+const TEAM = "acme-zt-team";
+const AUD = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const ORIGIN = "https://deck.acme.test";
+const FAKE_TOKEN = "f00dfeedf00dfeedf00dfeedf00dfeedf00dfeedf00dfeedf00dfeedf00dfeed";
+// The account name as the system knows it (userInfo() reads $USER, which a
+// clean test environment does not set).
+const USER = Bun.spawnSync(["id", "-un"]).stdout.toString().trim();
+const boxes: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(boxes.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+async function tool(dir: string, name: string, body: string) {
+  await writeFile(join(dir, name), "#!/usr/bin/env bash\n" + body + "\n");
+  await chmod(join(dir, name), 0o755);
+}
+
+const BOX = 'box=$(cd "$HOME/.." && pwd)';
+
+const FAKE_DRIVER = [
+  "set -euo pipefail",
+  BOX,
+  "{ printf 'ARGS %s\\n' \"$*\"; env | sort; } >\"$box/log/driver.log\"",
+  "code=$(cat \"$box/driver-exit\" 2>/dev/null || echo 0)",
+  "if [[ \"$code\" != 0 ]]; then echo \"driver: failing on purpose\" >&2; exit \"$code\"; fi",
+  "id=${@: -1}",
+  "mkdir -p \"$RELEASES_DIR/$id\" \"$SCHEMA_CONTRACTS_DIR\"",
+  "ln -s \"$RELEASES_DIR/$id\" \"$CURRENT_LINK\"",
+  "echo '{}' >\"$SCHEMA_CONTRACTS_DIR/$id.json\"",
+  "if [[ \"$1\" == \"--first-install\" ]]; then",
+  "  state=$(grep '^DECKTERM_STATE_DIR=' \"$SHARED_ENV\" | cut -d= -f2-)",
+  "  printf '%s' '" + FAKE_TOKEN + "' >\"$state/bootstrap-token\"",
+  "  : >\"$state/deckterm.db\"",
+  "fi",
+  "echo \"Verified: production is serving release $id.\"",
+].join("\n");
+
+const FAKE_SYSTEMCTL = [
+  BOX,
+  "printf '%s\\n' \"$*\" >>\"$box/log/systemctl.log\"",
+  "case \"$*\" in",
+  "  \"--user show-environment\") exit 0 ;;",
+  "  \"--user cat deckterm.service\") [[ -e \"$box/unit-known\" ]] && exit 0; exit 1 ;;",
+  "esac",
+  "if [[ -f \"$box/systemctl-fail\" && \"$*\" == \"$(cat \"$box/systemctl-fail\")\" ]]; then exit 1; fi",
+  "exit 0",
+].join("\n");
+
+async function sandbox() {
+  const root = await mkdtemp(join(tmpdir(), "inst-"));
+  boxes.push(root);
+  const p = {
+    root,
+    home: join(root, "home"),
+    bin: join(root, "bin"),
+    log: join(root, "log"),
+    src: join(root, "src"),
+    etc: join(root, "etc"),
+  };
+  for (const dir of [p.home, p.bin, p.log, join(p.src, "scripts"), join(p.src, "deploy", "systemd"), join(p.src, "deploy", "needrestart"), p.etc]) {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+  }
+  await tool(p.bin, "systemctl", FAKE_SYSTEMCTL);
+  await tool(p.bin, "loginctl", BOX + "\nprintf '%s\\n' \"$*\" >>\"$box/log/loginctl.log\"; [[ -e \"$box/linger\" ]] && echo yes || echo no");
+  await tool(p.bin, "sudo", BOX + "\nprintf '%s\\n' \"$*\" >>\"$box/log/sudo.log\"; touch \"$box/linger\"");
+  await tool(p.bin, "ss", BOX + "\ncat \"$box/ports\" 2>/dev/null || true");
+  await tool(p.bin, "tmux", "echo 'tmux 3.4'");
+  await tool(p.bin, "curl", BOX + "\nprintf '%s\\n' \"$*\" >>\"$box/log/curl.log\"; exit 1");
+  await tool(p.bin, "flock", "exit 0");
+  await tool(p.bin, "rsync", "exit 0");
+  await mkdir(join(p.home, ".bun", "bin"), { recursive: true });
+  await tool(join(p.home, ".bun", "bin"), "bun", "echo 1.3.5");
+  // The tree to install: the real templates and root script, a stand-in driver.
+  for (const rel of [
+    ".bun-version",
+    "package.json",
+    "deploy/systemd/deckterm.service",
+    "deploy/systemd/deckterm-backup.service",
+    "deploy/systemd/deckterm-backup.timer",
+    "deploy/needrestart/deckterm.conf",
+    "scripts/install-root.sh",
+  ]) {
+    copyFileSync(join(repoRoot, rel), join(p.src, rel));
+  }
+  await tool(join(p.src, "scripts"), "deploy_release.sh", FAKE_DRIVER);
+  // The root step has run: linger on, needrestart file in place.
+  writeFileSync(join(p.root, "linger"), "");
+  copyFileSync(join(repoRoot, "deploy/needrestart/deckterm.conf"), join(p.etc, "needrestart.conf"));
+  return p;
+}
+
+type Box = Awaited<ReturnType<typeof sandbox>>;
+
+function deps(p: Box, lines: string[], over: Partial<MainDeps> = {}): MainDeps {
+  return {
+    path: p.bin + ":/usr/bin:/bin",
+    home: p.home,
+    user: USER,
+    uid: process.getuid!(),
+    euid: process.geteuid!(),
+    sourceDir: p.src,
+    xdgRuntimeDir: join(p.root, "run"),
+    servicePath: [p.bin],
+    systemdMarker: p.root,
+    needrestartFile: join(p.etc, "needrestart.conf"),
+    brokerPath: join(p.etc, "no-broker"),
+    systemDropInDirs: [],
+    log: (line) => lines.push(...line.split("\n")),
+    readLine: async () => null,
+    run: async (argv, env) => {
+      const proc = Bun.spawn(argv, { env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+      for (const line of (out + err).split("\n")) if (line) lines.push(line);
+      return code;
+    },
+    now: () => new Date("2026-12-12T10:00:00Z"),
+    ...over,
+  };
+}
+
+const ARGS = ["--public-origin", ORIGIN, "--cf-team", TEAM, "--cf-aud", AUD];
+const readLog = (p: Box, name: string) => (existsSync(join(p.log, name)) ? readFileSync(join(p.log, name), "utf8") : "");
+const mode = (path: string) => statSync(path).mode & 0o777;
+
+function snapshot(dir: string): string[] {
+  const out: string[] = [];
+  const walk = (d: string) => {
+    for (const name of readdirSync(d).sort()) {
+      const full = join(d, name);
+      const info = lstatSync(full);
+      out.push(full.slice(dir.length) + " " + (info.mode & 0o7777).toString(8) + " " + info.mtimeMs + " " + info.size);
+      if (info.isDirectory()) walk(full);
+    }
+  };
+  if (existsSync(dir)) walk(dir);
+  return out;
+}
+
+describe("a fresh install", () => {
+  test("lands with modes 0700 and 0600, an absolute state folder, and the driver given every location", async () => {
+    const p = await sandbox();
+    const lines: string[] = [];
+    const code = await runInstaller(ARGS, deps(p, lines));
+    expect(code).toBe(0);
+    const layout = layoutFor(p.home);
+    const state = join(p.home, ".deckterm");
+    expect(mode(state)).toBe(0o700);
+    expect(mode(layout.sharedDir)).toBe(0o700);
+    expect(mode(layout.settingsFile)).toBe(0o600);
+    expect(mode(layout.installRecord)).toBe(0o600);
+    const settings = parseEnvFile(readFileSync(layout.settingsFile, "utf8")).values;
+    expect(settings.DECKTERM_STATE_DIR).toBe(state);
+    expect(settings.HOST).toBe("127.0.0.1");
+    expect(readFileSync(layout.unitFile, "utf8")).toBe(readFileSync(join(repoRoot, "deploy/systemd/deckterm.service"), "utf8"));
+
+    const driver = readLog(p, "driver.log");
+    expect(driver).toContain("ARGS --first-install 1.0.0");
+    for (const [key, value] of Object.entries({
+      DEPLOY_ROOT: layout.deployRoot,
+      RELEASES_DIR: layout.releasesDir,
+      CURRENT_LINK: layout.currentLink,
+      PREVIOUS_LINK: layout.previousLink,
+      SHARED_DIR: layout.sharedDir,
+      SHARED_ENV: layout.settingsFile,
+      SCHEMA_CONTRACTS_DIR: layout.contractsDir,
+      SYSTEMD_SERVICE: "deckterm.service",
+      SYSTEMCTL_BIN: join(p.bin, "systemctl"),
+    })) {
+      expect(driver).toContain("\n" + key + "=" + value + "\n");
+    }
+    // The driver's environment carries no setting value and nothing inherited.
+    expect(driver).not.toContain(TEAM);
+    expect(driver).not.toContain(AUD);
+    expect(driver).not.toContain("CF_ACCESS");
+
+    const calls = readLog(p, "systemctl.log").split("\n");
+    expect(calls).toContain("--user daemon-reload");
+    expect(calls).toContain("--user enable deckterm.service");
+    expect(calls.some((c) => /start|restart/.test(c))).toBe(false);
+    expect(readLog(p, "sudo.log")).toBe("");
+  });
+
+  test("install.json holds only the listed facts: no credential-like name, no other setting value", async () => {
+    const p = await sandbox();
+    const roots = join(p.root, "projects-root");
+    mkdirSync(roots);
+    const state = join(p.root, "dk-state");
+    const code = await runInstaller([...ARGS, "--allowed-roots", roots, "--state-dir", state, "--owner-email", "first.owner@acme.test"], deps(p, []));
+    expect(code).toBe(0);
+    const text = readFileSync(layoutFor(p.home).installRecord, "utf8");
+    const record = JSON.parse(text);
+    expect(Object.keys(record).sort()).toEqual([...INSTALL_RECORD_KEYS].sort());
+    for (const key of Object.keys(record)) expect(SECRET_NAME_PATTERN.test(key)).toBe(false);
+    const settings = parseEnvFile(readFileSync(layoutFor(p.home).settingsFile, "utf8")).values;
+    expect(settings.DECKTERM_BOOTSTRAP_ADMIN_EMAIL).toBe("first.owner@acme.test");
+    for (const [key, value] of Object.entries(settings)) {
+      if (key === "PORT" || key === "DECKTERM_PUBLISH_MODE") continue;
+      if (value.length < 3) continue; // "1" and "0" are not values that can leak
+      expect(text).not.toContain(value);
+    }
+    expect(text).not.toContain(FAKE_TOKEN);
+  });
+
+  test("the output never shows the token or a setting other than the port, the unit and the URL, and ends with what to do next", async () => {
+    const p = await sandbox();
+    const roots = join(p.root, "projects-root");
+    mkdirSync(roots);
+    const state = join(p.root, "dk-state");
+    const lines: string[] = [];
+    expect(await runInstaller([...ARGS, "--allowed-roots", roots, "--state-dir", state], deps(p, lines))).toBe(0);
+    expect(readFileSync(join(state, "bootstrap-token"), "utf8")).toBe(FAKE_TOKEN);
+    const text = lines.join("\n");
+    for (const hidden of [FAKE_TOKEN, TEAM, AUD, state, roots]) expect(text).not.toContain(hidden);
+    expect(text).toContain("deckterm.service");
+    expect(text).toContain("port 4173");
+    const tail = lines.slice(-4).join("\n");
+    expect(tail).toContain("open " + ORIGIN);
+    expect(tail).toContain("scripts/setup-token.ts --show");
+  });
+
+  test("a second run is nothing to do: exit 0 and nothing written", async () => {
+    const p = await sandbox();
+    expect(await runInstaller(ARGS, deps(p, []))).toBe(0);
+    const before = snapshot(p.home);
+    const callsBefore = readLog(p, "systemctl.log");
+    const lines: string[] = [];
+    expect(await runInstaller(ARGS, deps(p, lines))).toBe(0);
+    expect(lines.join("\n")).toContain("Nothing to do");
+    expect(snapshot(p.home)).toEqual(before);
+    const newCalls = readLog(p, "systemctl.log").slice(callsBefore.length).split("\n").filter(Boolean);
+    expect(newCalls.every((c) => c === "--user show-environment" || c === "--user cat deckterm.service")).toBe(true);
+  });
+
+  test("--with-backup and another state folder add a drop-in naming that folder, and start the timer after the release", async () => {
+    const p = await sandbox();
+    const state = join(p.root, "dk-state");
+    expect(await runInstaller([...ARGS, "--state-dir", state, "--with-backup"], deps(p, []))).toBe(0);
+    const unitDir = layoutFor(p.home).unitDir;
+    const dropIn = readFileSync(join(unitDir, "deckterm-backup.service.d", "state-folder.conf"), "utf8");
+    expect(dropIn).toContain("Environment=DECKTERM_STATE_DIR=" + state + "\n");
+    expect(dropIn).not.toContain(TEAM);
+    expect(dropIn).not.toContain("EnvironmentFile");
+    expect(existsSync(join(unitDir, "deckterm-backup.timer"))).toBe(true);
+    const calls = readLog(p, "systemctl.log").split("\n");
+    expect(calls.indexOf("--user enable --now deckterm-backup.timer")).toBeGreaterThan(-1);
+  });
+});
+
+describe("when a step fails, only what this run created is removed", () => {
+  test("a start-up check refusal of the written file removes the file and the folders this run made, and keeps a folder that was there", async () => {
+    const p = await sandbox();
+    const state = join(p.root, "dk-state");
+    mkdirSync(state, { mode: 0o700 });
+    const lines: string[] = [];
+    const code = await runInstaller([...ARGS, "--state-dir", state], deps(p, lines, {
+      validate: () => [{ level: "error", key: "TRUSTED_ORIGINS", problem: "made-up refusal.", fix: "none" }],
+    }));
+    expect(code).toBe(1);
+    const layout = layoutFor(p.home);
+    expect(existsSync(layout.settingsFile)).toBe(false);
+    expect(existsSync(join(p.home, "apps"))).toBe(false);
+    expect(existsSync(layout.unitFile)).toBe(false);
+    expect(existsSync(state)).toBe(true);
+    expect(readLog(p, "driver.log")).toBe("");
+    const text = lines.join("\n");
+    expect(text).toContain("made-up refusal");
+    expect(text).toContain("removed the settings file " + layout.settingsFile);
+    expect(text).toContain("removed the folder " + layout.deployRoot);
+  });
+
+  test("a failed release driver leaves no settings file, no unit and no enabled unit", async () => {
+    const p = await sandbox();
+    writeFileSync(join(p.root, "driver-exit"), "3");
+    const lines: string[] = [];
+    expect(await runInstaller(ARGS, deps(p, lines))).toBe(1);
+    const layout = layoutFor(p.home);
+    expect(existsSync(layout.settingsFile)).toBe(false);
+    expect(existsSync(layout.unitFile)).toBe(false);
+    expect(existsSync(join(p.home, ".deckterm"))).toBe(false);
+    const calls = readLog(p, "systemctl.log").split("\n");
+    const disable = calls.indexOf("--user disable deckterm.service");
+    expect(disable).toBeGreaterThan(calls.indexOf("--user enable deckterm.service"));
+    expect(calls.lastIndexOf("--user daemon-reload")).toBeGreaterThan(disable);
+    expect(lines.join("\n")).toContain("the release driver stopped (exit 3)");
+  });
+
+  test("a settings file that appears after the plan is never overwritten", async () => {
+    const p = await sandbox();
+    const flags = parseArgs(ARGS);
+    const d = deps(p, []);
+    const plan = planInstall(await gatherFacts(flags, d), flags);
+    expect(plan.status).toBe("ready");
+    const layout = layoutFor(p.home);
+    mkdirSync(layout.sharedDir, { recursive: true });
+    writeFileSync(layout.settingsFile, "PORT=1\n");
+    const lines: string[] = [];
+    expect(await executePlan(plan as Extract<typeof plan, { status: "ready" }>, { log: (l) => lines.push(l), run: d.run, env: {} })).toBe(1);
+    expect(readFileSync(layout.settingsFile, "utf8")).toBe("PORT=1\n");
+  });
+});
+
+describe("refusals change nothing", () => {
+  test("EUID 0 is refused before anything is looked at or run", async () => {
+    const p = await sandbox();
+    const before = snapshot(p.home);
+    const lines: string[] = [];
+    expect(await runInstaller(ARGS, deps(p, lines, { euid: 0 }))).toBe(1);
+    expect(lines.join("\n")).toContain("never runs as root");
+    expect(readLog(p, "systemctl.log")).toBe("");
+    expect(snapshot(p.home)).toEqual(before);
+  });
+
+  test("another instance's port, state folder and unit are refused together and left alone", async () => {
+    const p = await sandbox();
+    const state = join(p.root, "other-state");
+    mkdirSync(join(state, "tmux"), { recursive: true });
+    writeFileSync(join(state, "deckterm.db"), "other");
+    writeFileSync(join(p.root, "ports"), "LISTEN 0 4096 127.0.0.1:4300 0.0.0.0:*\n");
+    writeFileSync(join(p.root, "unit-known"), "");
+    const before = snapshot(p.root);
+    const lines: string[] = [];
+    expect(await runInstaller([...ARGS, "--port", "4300", "--state-dir", state], deps(p, lines))).toBe(1);
+    const text = lines.join("\n");
+    expect(text).toContain("port 4300 is already in use");
+    expect(text).toContain("already holds DeckTerm state");
+    expect(text).toContain("a unit named deckterm.service");
+    expect(snapshot(p.root).filter((l) => !l.startsWith("/log"))).toEqual(before.filter((l) => !l.startsWith("/log")));
+  });
+
+  test("without --sudo the root step is printed, sudo is never called and nothing is written", async () => {
+    const p = await sandbox();
+    await rm(join(p.root, "linger"));
+    const before = snapshot(p.home);
+    const lines: string[] = [];
+    expect(await runInstaller(ARGS, deps(p, lines))).toBe(1);
+    expect(lines.join("\n")).toContain("sudo bash " + join(p.src, "scripts", "install-root.sh") + " --user " + USER);
+    expect(readLog(p, "sudo.log")).toBe("");
+    expect(snapshot(p.home)).toEqual(before);
+  });
+
+  test("with --sudo, exactly the printed root command runs once with sudo, then the install goes on", async () => {
+    const p = await sandbox();
+    await rm(join(p.root, "linger"));
+    const lines: string[] = [];
+    expect(await runInstaller([...ARGS, "--sudo"], deps(p, lines))).toBe(0);
+    const printedLine = lines.find((l) => l.trim().startsWith("sudo bash "))!.trim();
+    expect(readLog(p, "sudo.log")).toBe(printedLine.slice("sudo ".length) + "\n");
+  });
+});
+
+describe("--uninstall and --purge", () => {
+  test("--uninstall keeps the state folder and the settings file", async () => {
+    const p = await sandbox();
+    expect(await runInstaller(ARGS, deps(p, []))).toBe(0);
+    const layout = layoutFor(p.home);
+    const lines: string[] = [];
+    expect(await runInstaller(["--uninstall"], deps(p, lines))).toBe(0);
+    expect(existsSync(join(p.home, ".deckterm", "deckterm.db"))).toBe(true);
+    expect(existsSync(layout.settingsFile)).toBe(true);
+    expect(existsSync(layout.unitFile)).toBe(false);
+    expect(existsSync(layout.currentLink)).toBe(false);
+    expect(existsSync(layout.releasesDir)).toBe(false);
+    expect(existsSync(layout.installRecord)).toBe(false);
+    expect(readLog(p, "systemctl.log")).toContain("--user disable --now deckterm.service");
+  });
+
+  test("--uninstall --purge refuses unless the typed path matches, then deletes state and settings", async () => {
+    const p = await sandbox();
+    expect(await runInstaller(ARGS, deps(p, []))).toBe(0);
+    const state = join(p.home, ".deckterm");
+    const layout = layoutFor(p.home);
+    const before = snapshot(p.home);
+    expect(await runInstaller(["--uninstall", "--purge"], deps(p, [], { readLine: async () => state + "/" }))).toBe(1);
+    expect(snapshot(p.home)).toEqual(before);
+    expect(await runInstaller(["--uninstall", "--purge"], deps(p, [], { readLine: async () => state }))).toBe(0);
+    expect(existsSync(state)).toBe(false);
+    expect(existsSync(layout.settingsFile)).toBe(false);
+    expect(existsSync(layout.deployRoot)).toBe(false);
+  });
+});
+
+describe("--adopt", () => {
+  test("registers an existing install and writes nothing into its state folder", async () => {
+    const p = await sandbox();
+    const layout = layoutFor(p.home);
+    const state = join(p.root, "old-state");
+    mkdirSync(join(state, "tmux"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(state, "deckterm.db"), "db");
+    mkdirSync(layout.sharedDir, { recursive: true, mode: 0o700 });
+    writeFileSync(layout.settingsFile, "PORT=4300\nDECKTERM_PUBLISH_MODE=cloudflare-access\nDECKTERM_STATE_DIR=" + state + "\n", { mode: 0o600 });
+    const settingsBefore = readFileSync(layout.settingsFile, "utf8");
+    const stateBefore = snapshot(state);
+    const lines: string[] = [];
+    expect(await runInstaller(["--adopt"], deps(p, lines))).toBe(0);
+    expect(snapshot(state)).toEqual(stateBefore);
+    expect(readFileSync(layout.settingsFile, "utf8")).toBe(settingsBefore);
+    expect(JSON.parse(readFileSync(layout.installRecord, "utf8")).port).toBe(4300);
+    // No current link yet: the driver runs in its normal mode (a backup first).
+    expect(readLog(p, "driver.log")).toContain("ARGS 1.0.0\n");
+  });
+});
+
+describe("the tools it runs are the stand-ins", () => {
+  test("every program the installer found is in the test's own folder", async () => {
+    const p = await sandbox();
+    const facts = await gatherFacts(parseArgs(ARGS), deps(p, []));
+    for (const [name, path] of Object.entries(facts.tools)) expect(path).toBe(join(p.bin, name));
+    expect(facts.tmux.path).toBe(join(p.bin, "tmux"));
+  });
+});
+
+describe("scripts/install.sh", () => {
+  async function wrapper(p: Box, args: string[]) {
+    const proc = Bun.spawn(["bash", join(repoRoot, "scripts", "install.sh"), ...args], {
+      env: { HOME: p.home, PATH: p.bin + ":/usr/bin:/bin", LANG: "C.UTF-8" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    return { code, output: out + err };
+  }
+
+  test("without Bun in ~/.bun it prints the documented command, runs nothing and writes nothing", async () => {
+    const p = await sandbox();
+    await rm(join(p.home, ".bun"), { recursive: true });
+    const before = snapshot(p.home);
+    const run = await wrapper(p, ARGS);
+    expect(run.code).toBe(1);
+    const pinned = readFileSync(join(repoRoot, ".bun-version"), "utf8").trim();
+    expect(run.output).toContain('curl -fsSL https://bun.com/install | bash -s "bun-v' + pinned + '"');
+    expect(run.output).toContain("never runs it");
+    expect(readLog(p, "curl.log")).toBe("");
+    expect(snapshot(p.home)).toEqual(before);
+  });
+
+  test("another Bun version in ~/.bun is refused", async () => {
+    const p = await sandbox();
+    await tool(join(p.home, ".bun", "bin"), "bun", "echo 1.3.4");
+    const run = await wrapper(p, ARGS);
+    expect(run.code).toBe(1);
+    expect(run.output).toContain("Bun 1.3.4 is installed");
+  });
+
+  test("refuses root before anything else, and starts the TypeScript part without loading a .env or installing a package", () => {
+    const text = readFileSync(join(repoRoot, "scripts", "install.sh"), "utf8");
+    const body = text.split("\n").filter((l) => l && !l.startsWith("#"));
+    expect(body.slice(0, 4).join("\n")).toContain('if [[ "${EUID}" -eq 0 ]]; then');
+    expect(text).toContain('exec "$bun_bin" --no-env-file --no-install "$source_dir/scripts/install.ts" "$@"');
+  });
+});
+
+describe("scripts/install-root.sh", () => {
+  const script = join(repoRoot, "scripts", "install-root.sh");
+  const text = readFileSync(script, "utf8");
+
+  async function root(args: string[]) {
+    const proc = Bun.spawn(["bash", script, ...args], { env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" }, stdout: "pipe", stderr: "pipe" });
+    const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    return { code, output: out + err };
+  }
+
+  test("checks its argument before anything else: a bad name, root, an unknown account, a missing --user", async () => {
+    for (const args of [["--user", "bad;name"], ["--user", "Bad"], ["--user", "root"], ["--user", "no_such_account_x9"]]) {
+      const run = await root(args);
+      expect(run.code).toBe(1);
+      expect(run.output).toContain("refused");
+      expect(run.output).toContain("Nothing was changed");
+    }
+    expect((await root([])).code).toBe(2);
+    expect((await root(["--user"])).code).toBe(2);
+    expect((await root(["--user", USER, "--other"])).code).toBe(2);
+  });
+
+  test("as an ordinary account with a valid name it stops at the root check and changes nothing", async () => {
+    if (process.geteuid!() === 0) return;
+    const run = await root(["--user", USER]);
+    expect(run.code).toBe(1);
+    expect(run.output).toContain("run it as root");
+    expect(run.output).not.toContain("Installing");
+  });
+
+  test("embeds the needrestart file's text and copies nothing from the release tree", () => {
+    const marker = "<<'DECKTERM_NEEDRESTART'\n";
+    const start = text.indexOf(marker) + marker.length;
+    const end = text.indexOf("DECKTERM_NEEDRESTART\nchown");
+    expect(text.slice(start, end)).toBe(readFileSync(join(repoRoot, "deploy/needrestart/deckterm.conf"), "utf8"));
+    expect(text).toMatch(/needrestart reads its configuration files as Perl code,\n# as root/);
+    const commands = text.split("\n").filter((l) => !l.trim().startsWith("#"));
+    expect(commands.some((l) => /\bcp\b/.test(l))).toBe(false);
+    expect(commands.some((l) => /\b(mv|ln|rsync|tee)\b/.test(l) && /script_dir|broker_installer|deploy\//.test(l))).toBe(false);
+    // The release tree is named in exactly these lines: finding this script's
+    // folder, the broker folder (used only with --isolation: the ownership
+    // check and the broker installer), and this script itself (the check).
+    expect(commands.filter((l) => l.includes("script_dir")).map((l) => l.trim())).toEqual([
+      'script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)',
+      'broker_dir="$script_dir/broker"',
+      'self="$script_dir/$(basename "${BASH_SOURCE[0]}")"',
+    ]);
+  });
+
+  test("does only the listed steps, and the broker only with --isolation", () => {
+    const commands = text.split("\n").filter((l) => !l.trim().startsWith("#")).join("\n");
+    expect(commands).toContain("apt-get install -y --no-install-recommends tmux curl rsync");
+    expect(commands).toContain('loginctl enable-linger "$account"');
+    expect(commands).toContain("/etc/needrestart/conf.d/deckterm.conf");
+    expect(commands).toMatch(/if \[\[ "\$isolation" -eq 1 \]\]; then\n[^\n]*\n  bash "\$broker_installer" --service-user "\$account"\nfi/);
+    expect((commands.match(/\$broker_installer"/g) || []).length).toBe(2);
+    for (const forbidden of ["ufw", "iptables", "systemctl", "useradd", "chmod 4", "sudoers", "curl -", "wget", "| bash", "| sh"]) {
+      expect(commands).not.toContain(forbidden);
+    }
+    expect(commands).not.toContain("/tmp");
+  });
+});
+
+// Operator follow-up (slice 8).
+describe("scripts/install-root.sh with --isolation", () => {
+  const script = join(repoRoot, "scripts", "install-root.sh");
+  const text = readFileSync(script, "utf8");
+
+  test("run from a tree root does not own, it refuses with the root-owned-copy sentence and changes nothing", async () => {
+    if (process.geteuid!() === 0) return;
+    const proc = Bun.spawn(["bash", script, "--user", USER, "--isolation"], {
+      env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    const output = out + err;
+    expect(code).toBe(1);
+    expect(output).toContain("install-root: refused: ");
+    expect(output).toContain(ISOLATION_ROOT_COPY);
+    expect(output).toContain("Nothing was changed.");
+    expect(output).not.toContain("run it as root");
+    expect(output).not.toContain("Installing");
+  });
+
+  test("checks ownership after the argument and account checks and before the root check", () => {
+    const commands = text.split("\n").filter((l) => !l.trim().startsWith("#")).join("\n");
+    const account = commands.indexOf('entry=$(getent passwd "$account")');
+    const ownership = commands.indexOf("check_root_owned_tree");
+    const call = commands.indexOf("\n  check_root_owned_tree\n");
+    const rootCheck = commands.indexOf('if [[ "$EUID" -ne 0 ]]; then');
+    expect(account).toBeGreaterThan(-1);
+    expect(ownership).toBeGreaterThan(account);
+    expect(call).toBeGreaterThan(account);
+    expect(call).toBeLessThan(rootCheck);
+    expect(commands).toMatch(/if \[\[ "\$isolation" -eq 1 \]\]; then\n  check_root_owned_tree\nfi/);
+    expect(text).toContain(ISOLATION_ROOT_COPY);
+  });
+
+  test("the needrestart temporary file is removed on exit, and the comment says why its name is never read", () => {
+    const lines = text.split("\n");
+    const mk = lines.findIndex((l) => l.startsWith("needrestart_tmp=$(mktemp "));
+    expect(lines[mk + 1]).toBe("trap 'rm -f -- \"$needrestart_tmp\"' EXIT");
+    expect(text).toMatch(/needrestart reads only names ending in\s+(# )?\.conf/);
+  });
+});
+
+// The import graph of scripts/install.ts, following only imports that load
+// code at run time (an "import type" is erased).
+type Import = { spec: string; typeOnly: boolean };
+function importsOf(source: string): Import[] {
+  const found: Import[] = [];
+  for (const m of source.matchAll(/(?:^|\n)\s*(import|export)\s+(type\s+)?([^"';]*?)\s*from\s*["']([^"']+)["']/g)) {
+    let typeOnly = Boolean(m[2]);
+    const braces = /^\{([\s\S]*)\}$/.exec(m[3]!.trim());
+    if (braces) {
+      const names = braces[1]!.split(",").map((s) => s.trim()).filter(Boolean);
+      if (names.length > 0 && names.every((n) => n.startsWith("type "))) typeOnly = true;
+    }
+    found.push({ spec: m[4]!, typeOnly });
+  }
+  for (const m of source.matchAll(/(?:^|\n)\s*import\s*["']([^"']+)["']/g)) found.push({ spec: m[1]!, typeOnly: false });
+  for (const m of source.matchAll(/\b(?:import|require)\(\s*["']([^"']+)["']\s*\)/g)) found.push({ spec: m[1]!, typeOnly: false });
+  return found;
+}
+
+function importWalk(entry: string): { files: string[]; external: string[] } {
+  const files: string[] = [];
+  const external = new Set<string>();
+  const queue = [resolve(entry)];
+  while (queue.length) {
+    const path = queue.shift()!;
+    if (files.includes(path)) continue;
+    files.push(path);
+    for (const { spec, typeOnly } of importsOf(readFileSync(path, "utf8"))) {
+      if (typeOnly) continue;
+      if (!spec.startsWith(".")) {
+        external.add(spec);
+        continue;
+      }
+      const base = resolve(dirname(path), spec);
+      const target = [base, base + ".ts", base + ".js", join(base, "index.ts")].find((c) => existsSync(c) && statSync(c).isFile());
+      if (!target) throw new Error("cannot resolve " + spec + " from " + path);
+      queue.push(target);
+    }
+  }
+  return { files, external: [...external].sort() };
+}
+
+describe("the installer needs no package and fetches nothing", () => {
+  test("nothing scripts/install.ts loads, directly or through its imports, is a package", () => {
+    const { files, external } = importWalk(join(repoRoot, "scripts", "install.ts"));
+    expect(files.length).toBeGreaterThan(3);
+    expect(external.filter((spec) => !spec.startsWith("node:") && !spec.startsWith("bun:"))).toEqual([]);
+  });
+
+  test("install.sh runs from a copy with no node_modules anywhere above it", async () => {
+    const p = await sandbox();
+    const copy = join(p.root, "copy");
+    const { files } = importWalk(join(repoRoot, "scripts", "install.ts"));
+    for (const rel of [...files.map((f) => relative(repoRoot, f)), "scripts/install.sh", ".bun-version"]) {
+      mkdirSync(dirname(join(copy, rel)), { recursive: true });
+      copyFileSync(join(repoRoot, rel), join(copy, rel));
+    }
+    for (let dir = copy; dir !== "/"; dir = dirname(dir)) expect(existsSync(join(dir, "node_modules"))).toBe(false);
+    // ~/.bun/bin/bun is the real Bun of this test run.
+    await rm(join(p.home, ".bun", "bin", "bun"));
+    symlinkSync(process.execPath, join(p.home, ".bun", "bin", "bun"));
+    const proc = Bun.spawn(["bash", join(copy, "scripts", "install.sh"), "--help"], {
+      cwd: copy,
+      env: { HOME: p.home, PATH: "/usr/bin:/bin", LANG: "C.UTF-8", TMPDIR: p.root },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    expect(err).toBe("");
+    expect(code).toBe(0);
+    expect(out).toContain("usage: bash scripts/install.sh");
+    expect(existsSync(join(copy, "node_modules"))).toBe(false);
+  });
+});

@@ -79,6 +79,21 @@ export function tmuxVersionVerdict(output: string): DoctorVerdict | null {
     : { status: "ok", message: `tmux ${version.text} meets the minimum ${minimum}` };
 }
 
+/** The verdict on the Bun that runs the doctor, against the version the
+ *  release pins in .bun-version (the installer requires exactly that one in
+ *  ~/.bun, where the service unit starts it). */
+export function bunVersionVerdict(running: string, pinned: string | null): DoctorVerdict {
+  if (!pinned) {
+    return { status: "warning", message: "no .bun-version file in this release, so the Bun version was not checked" };
+  }
+  return running === pinned
+    ? { status: "ok", message: `Bun ${running} is the version this release pins (.bun-version)` }
+    : {
+        status: "warning",
+        message: `Bun ${running} runs this doctor, but this release pins Bun ${pinned} (.bun-version); the service starts ~/.bun/bin/bun, which must be ${pinned}`,
+      };
+}
+
 /** The warning when the settings file names another port than the one the
  *  running server is bound to. Ports are printed; nothing else is. */
 export function portDiffersMessage(configured: string, running: string): string {

@@ -1,0 +1,1458 @@
+#!/usr/bin/env bun
+// DeckTerm installer (installer plan, slice 8:
+// docs/plans/2026-12-12-first-run-and-installer.md and the design's section 3.2).
+// Run it through the wrapper, as the account DeckTerm will run under:
+//
+//   bash scripts/install.sh --public-origin https://deckterm.example.test \
+//     --cf-team <team> --cf-aud <aud tag>
+//   bash scripts/install.sh --uninstall [--purge]
+//   bash scripts/install.sh --adopt
+//
+// It is built in three parts, so each can be tested on its own:
+// - gatherFacts() looks at the machine and changes nothing;
+// - planInstall(facts, flags) is a pure function: it finds every refusal at
+//   once and otherwise returns the list of steps, with what each prints;
+// - executePlan() carries a plan out and, when a step fails before the release
+//   is live, removes only what this run created.
+//
+// What it never does (design 3.2, "What the installer must never do"): it
+// never overwrites or deletes an existing state folder, database, settings
+// file, unit or current link without a named flag; never prints, logs or
+// stores the setup token; never runs as root and runs nothing as root except
+// the printed root step (with --sudo, after showing it); never binds anything
+// but 127.0.0.1 and never touches a firewall; never chooses cloudflare-tunnel
+// without --single-tenant, or with isolation; never accepts a placeholder or an
+// unknown publish mode; never pipes a downloaded script into a shell; never
+// writes a fixed path in /tmp; refuses a port, state folder or unit that is in
+// use; and never copies a secret into install.json, a release folder or its
+// output. Its output names the port, the unit and the URL, never another value
+// of the settings file.
+
+import { constants } from "node:fs";
+import {
+  access,
+  chmod,
+  copyFile,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  readlink,
+  rm,
+  rmdir,
+  stat,
+  unlink,
+} from "node:fs/promises";
+import { delimiter, dirname, isAbsolute, join, normalize, resolve } from "node:path";
+import { parseEnvFile, writeEnvFileUpdates } from "../backend/env-file";
+import {
+  PUBLISH_MODES,
+  validateStartupConfig,
+  type StartupProblem,
+} from "../backend/startup-config";
+import { SECRET_NAME_PATTERN, TMUX_MINIMUM, isPlaceholderValue, parseTmuxVersion } from "../backend/doctor-rules";
+
+// ── Fixed names ──────────────────────────────────────────────────────────
+
+export const UNIT_NAME = "deckterm.service";
+export const BACKUP_SERVICE = "deckterm-backup.service";
+export const BACKUP_TIMER = "deckterm-backup.timer";
+/** The drop-in the installer writes for the backup unit when the state folder
+ *  is not the default ~/.deckterm that the shipped backup unit assumes. */
+export const BACKUP_DROP_IN = "deckterm-backup.service.d/state-folder.conf";
+/** The packages the root step installs from the distribution, exactly. */
+export const ROOT_PACKAGES = ["tmux", "curl", "rsync"] as const;
+/** What shared/install.json holds (design 3.2 item 1), and nothing else. */
+export const INSTALL_RECORD_KEYS = [
+  "version",
+  "port",
+  "candidatePort",
+  "unit",
+  "publishMode",
+  "tmuxPath",
+  "installedAt",
+] as const;
+/** The publish modes the installer sets up. nginx, local and direct sign
+ *  nobody in on their own (backend/startup-config.ts), so they are not offered. */
+export const INSTALLER_MODES = ["cloudflare-access", "cloudflare-tunnel"] as const;
+/** Ports tried, in order, when --port is not given. */
+export const SERVICE_PORTS = Array.from({ length: 27 }, (_, i) => 4173 + i);
+export const CANDIDATE_PORTS = Array.from({ length: 27 }, (_, i) => 4273 + i);
+/** Why the root step with --isolation must run from a root-owned copy of the
+ *  release. scripts/install-root.sh refuses with the same sentence. */
+export const ISOLATION_ROOT_COPY =
+  "per-user isolation installs programs that root will run, so the root step must run from a copy of the release that only root can write: fetch the release as root into a root-owned folder (for example /usr/local/src/deckterm), check it there, and run that copy's scripts/install-root.sh with the same arguments";
+/** Account names the root step accepts; the root script uses the same pattern. */
+export const ACCOUNT_PATTERN = /^[a-z_][a-z0-9_-]{0,31}$/;
+const RELEASE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+/** The state folder goes into the settings file and, with --with-backup, into
+ *  a unit drop-in, so it is kept to characters both read the same way. */
+const STATE_DIR_PATTERN = /^\/[A-Za-z0-9._\/-]+$/;
+/** What DeckTerm writes into its state folder when it runs (the release
+ *  driver's own list): any of them shows an earlier install. */
+export const STATE_FILE_NAMES = [
+  "deckterm.db",
+  "deckterm.db-wal",
+  "deckterm.db-shm",
+  "deckterm.db-journal",
+  "bootstrap-token",
+  "state-owner.lock.sqlite",
+  "runtime.json",
+  "backups",
+  "tmux",
+] as const;
+const BUN_INSTALL_DOC = "https://bun.com/docs/installation";
+
+// ── Types ────────────────────────────────────────────────────────────────
+
+export type InstallFlags = {
+  mode: "install" | "uninstall" | "adopt";
+  publicOrigin?: string;
+  publishMode?: string;
+  cfTeam?: string;
+  cfAud?: string;
+  port?: string;
+  allowedRoots?: string;
+  ownerEmail?: string;
+  stateDir?: string;
+  singleTenant: boolean;
+  isolation: boolean;
+  withBackup: boolean;
+  sudo: boolean;
+  purge: boolean;
+  /** --purge only: the state folder's path as the person typed it back. */
+  typedPath?: string | null;
+};
+
+export type ToolName = "systemctl" | "loginctl" | "flock" | "rsync" | "ss" | "curl" | "sudo";
+
+export type StateFolderFacts = {
+  /** Absolute path as given (or the default), not resolved through links. */
+  path: string;
+  kind: "missing" | "folder" | "not-a-folder";
+  /** Entries of STATE_FILE_NAMES found in it. */
+  deckTermFiles: string[];
+  /** Number of entries in it (0 for missing). */
+  entries: number;
+};
+
+export type InstallFacts = {
+  euid: number;
+  uid: number;
+  user: string;
+  home: string;
+  platform: string;
+  systemd: boolean;
+  userManager: boolean;
+  bun: { path: string; version: string | null };
+  pinnedBunVersion: string | null;
+  tmux: { path: string | null; versionOutput: string | null };
+  tools: Record<ToolName, string | null>;
+  linger: boolean;
+  needrestartInstalled: boolean;
+  brokerInstalled: boolean;
+  listeningPorts: number[];
+  xdgRuntimeDir: string;
+  /** The tree to install (this checkout or an unpacked release). */
+  sourceDir: string;
+  releaseId: string | null;
+  /** The settings file as systemd reads it, when it exists. Values are used
+   *  for --adopt and --uninstall and are never printed. */
+  settings: Record<string, string> | null;
+  existing: {
+    settingsFile: boolean;
+    installRecord: boolean;
+    currentLink: boolean;
+    previousLink: boolean;
+    releases: number;
+    contracts: number;
+    unitFile: boolean;
+    /** The user manager knows a unit of this name (from any folder). */
+    unitKnown: boolean;
+    backupService: boolean;
+    backupTimer: boolean;
+    backupDropIn: boolean;
+  };
+  /** The state folder this run would use: --state-dir, the settings file's
+   *  DECKTERM_STATE_DIR (adopt, uninstall), or ~/.deckterm. */
+  state: StateFolderFacts;
+  /** Allowed roots from --allowed-roots (or the home folder) that exist. */
+  existingRoots: string[];
+  /** Drop-in files of the unit that set NoNewPrivileges to true. */
+  noNewPrivilegesDropIns: string[];
+};
+
+export type Layout = {
+  deployRoot: string;
+  releasesDir: string;
+  currentLink: string;
+  previousLink: string;
+  sharedDir: string;
+  settingsFile: string;
+  installRecord: string;
+  contractsDir: string;
+  unitDir: string;
+  unitFile: string;
+  backupService: string;
+  backupTimer: string;
+  backupDropIn: string;
+  bun: string;
+};
+
+export function layoutFor(home: string): Layout {
+  const deployRoot = join(home, "apps", "deckterm");
+  const sharedDir = join(deployRoot, "shared");
+  const unitDir = join(home, ".config", "systemd", "user");
+  return {
+    deployRoot,
+    releasesDir: join(deployRoot, "releases"),
+    currentLink: join(deployRoot, "current"),
+    previousLink: join(deployRoot, "previous"),
+    sharedDir,
+    settingsFile: join(sharedDir, ".env"),
+    installRecord: join(sharedDir, "install.json"),
+    contractsDir: join(sharedDir, "schema-contracts"),
+    unitDir,
+    unitFile: join(unitDir, UNIT_NAME),
+    backupService: join(unitDir, BACKUP_SERVICE),
+    backupTimer: join(unitDir, BACKUP_TIMER),
+    backupDropIn: join(unitDir, BACKUP_DROP_IN),
+    bun: join(home, ".bun", "bin", "bun"),
+  };
+}
+
+export type InstallRecord = {
+  version: string;
+  port: number;
+  candidatePort: number;
+  unit: string;
+  publishMode: string;
+  tmuxPath: string;
+  installedAt: string;
+};
+
+export type Action =
+  | { kind: "mkdir"; path: string; mode: number }
+  | { kind: "settings"; path: string; values: Record<string, string>; host: string; port: number }
+  | { kind: "copy"; from: string; to: string; mode: number }
+  | { kind: "write"; path: string; content: string; mode: number }
+  | {
+      kind: "run";
+      argv: string[];
+      env?: Record<string, string>;
+      /** Undo when a later step fails (before the release is live). */
+      undo?: string[];
+      /** A failure is reported and the run goes on (uninstall). */
+      lenient?: boolean;
+      /** The release is live once this step succeeded. */
+      commits?: boolean;
+    }
+  | { kind: "record"; path: string; record: InstallRecord }
+  | { kind: "remove"; path: string; what: "file" | "link" | "tree" | "empty-folder" }
+  | { kind: "remove-candidates"; sharedDir: string };
+
+export type Step = { title: string; action: Action };
+
+export type RootStep = {
+  /** The command the administrator runs, as an argument list (without sudo). */
+  argv: string[];
+  /** The same command as one line, with sudo, as printed. */
+  display: string;
+  /** What it does, one line each (exactly what the root script does). */
+  does: string[];
+  /** Why it is needed now. */
+  missing: string[];
+  /** With --isolation only: ISOLATION_ROOT_COPY, printed before the command. */
+  note?: string;
+};
+
+export type InstallPlan =
+  | { status: "refused"; refusals: string[]; rootStep: RootStep | null }
+  | { status: "nothing-to-do"; lines: string[] }
+  | { status: "root-step-needed"; rootStep: RootStep }
+  | {
+      status: "ready";
+      mode: InstallFlags["mode"];
+      steps: Step[];
+      finalLines: string[];
+      rootStep: RootStep | null;
+    };
+
+// ── Small pure helpers ───────────────────────────────────────────────────
+
+/** Characters the installer never writes into the settings file. systemd and
+ *  Bun's own reader (the release driver's trial start) do not read them the
+ *  same way: Bun expands $NAME even inside single quotes and cuts an unquoted
+ *  value at " #". None of the installer's settings needs them. */
+export function forbiddenCharacter(value: string): string | null {
+  if (value.includes("$")) return '"$"';
+  if (value.includes("`")) return "a backtick";
+  if (value.includes("'")) return "a single quote";
+  if (value.includes('"')) return "a double quote";
+  if (value.includes("\\")) return "a backslash";
+  if (/[\r\n]/.test(value)) return "a line break";
+  if (/\s#/.test(value)) return '" #" (a space before #)';
+  if (/[\0-\x1f\x7f]/.test(value)) return "a control character";
+  return null;
+}
+
+function tilde(path: string, home: string): string {
+  if (path === home) return "~";
+  return path.startsWith(home + "/") ? "~" + path.slice(home.length) : path;
+}
+
+function shellWord(word: string): string {
+  return /^[A-Za-z0-9_./:=@%+,-]+$/.test(word) ? word : "'" + word.replace(/'/g, "'\\''") + "'";
+}
+
+function pickPort(preferred: number[], used: Set<number>): number | null {
+  for (const port of preferred) if (!used.has(port)) return port;
+  return null;
+}
+
+function inside(path: string, folder: string): boolean {
+  return path === folder || path.startsWith(folder.endsWith("/") ? folder : folder + "/");
+}
+
+export function rootStepFor(facts: InstallFacts, isolation: boolean, missing: string[]): RootStep {
+  const script = join(facts.sourceDir, "scripts", "install-root.sh");
+  const argv = ["bash", script, "--user", facts.user, ...(isolation ? ["--isolation"] : [])];
+  const does = [
+    "install the distribution packages " + ROOT_PACKAGES.join(" "),
+    "loginctl enable-linger " + facts.user,
+    "write /etc/needrestart/conf.d/deckterm.conf (its text is inside the script)",
+  ];
+  if (isolation) does.push("run scripts/broker/install-broker.sh --service-user " + facts.user + " (per-user isolation)");
+  const step: RootStep = { argv, display: ["sudo", ...argv].map(shellWord).join(" "), does, missing };
+  if (isolation) step.note = ISOLATION_ROOT_COPY;
+  return step;
+}
+
+/** The command that shows the setup token, as printed. It clears the
+ *  environment first: an inherited DECKTERM_STATE_DIR (a DeckTerm terminal
+ *  sets one) would win over the settings file. */
+export function tokenCommand(layout: Layout, home: string): string {
+  return (
+    "cd " + tilde(layout.currentLink, home) +
+    ' && env -i HOME="$HOME" PATH="$PATH" ' + tilde(layout.bun, home) +
+    ' --env-file="$HOME/' + layout.settingsFile.slice(home.length + 1) + '" scripts/setup-token.ts --show'
+  );
+}
+
+// ── The plan ─────────────────────────────────────────────────────────────
+
+/**
+ * The whole decision, without side effects: every refusal at once, or the
+ * steps to carry out. Nothing here reads the disk, the clock or the network.
+ */
+export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date = new Date(0)): InstallPlan {
+  const layout = layoutFor(facts.home);
+  const refusals: string[] = [];
+  const refuse = (line: string) => refusals.push(line);
+  const t = (path: string) => tilde(path, facts.home);
+
+  // Never as root, whatever else is asked.
+  if (facts.euid === 0) {
+    refuse("this installer never runs as root: run it as the account DeckTerm will run under (the root step is a separate, printed command)");
+  }
+  if (!ACCOUNT_PATTERN.test(facts.user) || facts.user === "root" || facts.uid === 0) {
+    refuse("the account name must be lower-case letters, digits, _ and - (at most 32) and not root; this account cannot be used");
+  }
+  if (!isAbsolute(facts.home) || facts.home === "/" || normalize(facts.home) !== facts.home) {
+    refuse("HOME must be the account's absolute home folder");
+  }
+
+  // Flag combinations.
+  const settingFlags: Array<[keyof InstallFlags, string]> = [
+    ["publicOrigin", "--public-origin"],
+    ["publishMode", "--publish-mode"],
+    ["cfTeam", "--cf-team"],
+    ["cfAud", "--cf-aud"],
+    ["port", "--port"],
+    ["allowedRoots", "--allowed-roots"],
+    ["ownerEmail", "--owner-email"],
+    ["stateDir", "--state-dir"],
+  ];
+  const givenSettingFlags = settingFlags.filter(([key]) => flags[key] !== undefined).map(([, name]) => name);
+  if (flags.purge && flags.mode !== "uninstall") refuse("--purge works only together with --uninstall");
+  if (flags.mode !== "install" && givenSettingFlags.length > 0) {
+    refuse(
+      (flags.mode === "adopt" ? "--adopt keeps the existing settings file" : "--uninstall changes no settings") +
+        ", so these flags do not apply: " + givenSettingFlags.join(", "),
+    );
+  }
+  if (flags.mode === "uninstall" && (flags.withBackup || flags.sudo || flags.singleTenant || flags.isolation)) {
+    refuse("--uninstall takes only --purge");
+  }
+
+  if (flags.mode === "uninstall") return planUninstall(facts, flags, layout, refusals);
+
+  // Machine checks shared by install and adopt.
+  if (facts.platform !== "linux") refuse("DeckTerm installs on Linux only");
+  if (!facts.systemd) refuse("this machine does not run systemd");
+  else if (!facts.userManager) {
+    refuse("the account's own systemd (systemctl --user) cannot be reached: log in as the account itself (not through su or sudo), or enable lingering with the root step and log in again");
+  }
+  if (!facts.pinnedBunVersion) refuse("the release has no .bun-version file, so the Bun version cannot be checked");
+  else if (facts.bun.version !== facts.pinnedBunVersion) {
+    refuse(
+      (facts.bun.version ? "Bun " + facts.bun.version + " is installed in ~/.bun" : "Bun is not installed in ~/.bun") +
+        ", but DeckTerm needs exactly Bun " + facts.pinnedBunVersion + " there (the service starts ~/.bun/bin/bun). " +
+        "Install it as this account; the documented command is: curl -fsSL https://bun.com/install | bash -s \"bun-v" +
+        facts.pinnedBunVersion + "\" (see " + BUN_INSTALL_DOC + "). The installer never runs it for you.",
+    );
+  }
+  for (const tool of ["flock", "ss"] as const) {
+    if (!facts.tools[tool]) refuse(tool + " is missing (packages util-linux and iproute2); install it first");
+  }
+  if (!facts.tools.systemctl) refuse("systemctl is missing");
+  if (facts.tmux.path && facts.tmux.versionOutput !== null) {
+    const version = parseTmuxVersion(facts.tmux.versionOutput);
+    const minimum = TMUX_MINIMUM.major + "." + TMUX_MINIMUM.minor;
+    if (!version) refuse("tmux -V printed something unexpected; DeckTerm needs tmux " + minimum + " or newer");
+    else if (version.major < TMUX_MINIMUM.major || (version.major === TMUX_MINIMUM.major && version.minor < TMUX_MINIMUM.minor)) {
+      refuse("tmux " + version.text + " is older than " + minimum + ", the oldest version DeckTerm supports");
+    }
+  }
+  if (flags.sudo && !facts.tools.sudo) refuse("--sudo was given but sudo is missing");
+  if (facts.releaseId === null || !RELEASE_ID_PATTERN.test(facts.releaseId)) {
+    refuse("the release to install has no readable version (package.json or VERSION)");
+  }
+  if (inside(facts.sourceDir, layout.deployRoot) && flags.mode === "install") {
+    refuse("run the installer from a checkout or an unpacked release outside " + t(layout.deployRoot));
+  }
+  if (flags.isolation && facts.noNewPrivilegesDropIns.length > 0) {
+    refuse(
+      "per-user isolation needs sudo from the service, but a drop-in sets NoNewPrivileges for " + UNIT_NAME + ": " +
+        facts.noNewPrivilegesDropIns.map(t).join(", ") + ". Remove that line or choose no isolation",
+    );
+  }
+
+  // The root step: what it would fix is not a refusal of its own.
+  const rootMissing: string[] = [];
+  for (const name of ROOT_PACKAGES) {
+    if (name === "tmux" ? !facts.tmux.path : !facts.tools[name]) rootMissing.push(name + " is not installed");
+  }
+  if (!facts.linger) rootMissing.push("lingering is off for " + facts.user + " (the service would stop at logout and not start at boot)");
+  if (!facts.needrestartInstalled) rootMissing.push("the needrestart exemption is not installed");
+  if (flags.isolation && !facts.brokerInstalled) rootMissing.push("the launch broker for per-user isolation is not installed");
+  const rootStep = rootMissing.length ? rootStepFor(facts, flags.isolation, rootMissing) : null;
+  // The installer cannot make a root-owned copy of the release; a person does.
+  if (rootStep && flags.isolation && flags.sudo) {
+    refuse("--sudo cannot run this root step: " + ISOLATION_ROOT_COPY + ". Run it yourself from that copy, then run this installer again without --sudo");
+  }
+
+  if (flags.mode === "adopt") return planAdopt(facts, flags, layout, refusals, rootStep, now);
+
+  // A second run on an installed host: nothing to do, nothing written.
+  const e = facts.existing;
+  const installedParts = [e.installRecord, e.settingsFile, e.currentLink, e.unitFile];
+  if (installedParts.every(Boolean)) {
+    return {
+      status: "nothing-to-do",
+      lines: [
+        "Nothing to do: DeckTerm is already installed for " + facts.user + " (" + t(layout.installRecord) + ").",
+        "To change a setting, edit " + t(layout.settingsFile) + " and run systemctl --user restart " + UNIT_NAME + ".",
+        "To remove it: bash scripts/install.sh --uninstall.",
+      ],
+    };
+  }
+  if (e.installRecord) {
+    refuse(
+      "this host is partly installed: " + t(layout.installRecord) + " exists but " +
+        [
+          !e.settingsFile && "the settings file",
+          !e.currentLink && "the current link",
+          !e.unitFile && "the unit file",
+        ].filter(Boolean).join(", ") +
+        " is missing. Run --uninstall first, or repair it by hand",
+    );
+  }
+
+  // Nothing of an earlier install may be in the way (all listed at once).
+  const found: string[] = [];
+  if (e.settingsFile) found.push("the settings file " + t(layout.settingsFile));
+  if (e.currentLink) found.push("the current link " + t(layout.currentLink));
+  if (e.previousLink) found.push("the previous link " + t(layout.previousLink));
+  if (e.releases > 0) found.push("release folders in " + t(layout.releasesDir));
+  if (e.contracts > 0) found.push("schema contracts in " + t(layout.contractsDir));
+  if (e.unitFile) found.push("the unit file " + t(layout.unitFile));
+  else if (e.unitKnown) found.push("a unit named " + UNIT_NAME + " that systemd already knows");
+  if (flags.withBackup && (e.backupService || e.backupTimer || e.backupDropIn)) found.push("backup unit files in " + t(layout.unitDir));
+  if (!e.installRecord) {
+    for (const what of found) refuse("found " + what + ": DeckTerm is (or was) installed here. Use --adopt to register it, or --uninstall a host the installer set up; nothing was changed");
+  }
+
+  // Settings from flags.
+  const mode = flags.publishMode ?? "cloudflare-access";
+  const values: Record<string, string> = Object.create(null);
+  const checkValue = (flag: string, value: string | undefined): value is string => {
+    if (value === undefined) return false;
+    const bad = forbiddenCharacter(value);
+    if (bad) {
+      refuse(flag + " contains " + bad + ", which the installer does not write into the settings file (systemd and Bun read it differently); no DeckTerm setting needs it");
+      return false;
+    }
+    if (isPlaceholderValue(value)) {
+      refuse(flag + " still holds an example value (such as your-... or example.com); give the real one");
+      return false;
+    }
+    return true;
+  };
+
+  if (!Object.hasOwn(PUBLISH_MODES, mode) || mode === "") {
+    refuse("unknown publish mode for --publish-mode; the installer sets up " + INSTALLER_MODES.join(" or "));
+  } else if (!(INSTALLER_MODES as readonly string[]).includes(mode)) {
+    refuse("the installer sets up " + INSTALLER_MODES.join(" or ") + "; publish mode " + mode + " cannot sign anybody in on its own");
+  }
+  if (mode === "cloudflare-tunnel") {
+    if (!flags.singleTenant) {
+      refuse("cloudflare-tunnel trusts an e-mail header the tunnel adds, so it is for one person only: add --single-tenant to choose it, or use cloudflare-access");
+    }
+    if (flags.isolation) refuse("cloudflare-tunnel cannot be used with per-user isolation; use cloudflare-access");
+  }
+
+  if (flags.publicOrigin === undefined) {
+    refuse("--public-origin is required: the https address people open, such as https://deckterm.example.test");
+  } else if (checkValue("--public-origin", flags.publicOrigin)) {
+    if (!/^https:\/\/[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?$/.test(flags.publicOrigin)) {
+      refuse("--public-origin must be https://<host name>[:port] in lower case, without a path or a trailing slash");
+    } else values.TRUSTED_ORIGINS = flags.publicOrigin;
+  }
+  if (mode === "cloudflare-access") {
+    if (flags.cfTeam === undefined) refuse("--cf-team is required for cloudflare-access: the Cloudflare Zero Trust team name");
+    else if (checkValue("--cf-team", flags.cfTeam)) {
+      if (!/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(flags.cfTeam)) refuse("--cf-team must be the team name: lower-case letters, digits and -");
+      else values.CF_ACCESS_TEAM_NAME = flags.cfTeam;
+    }
+    if (flags.cfAud === undefined) refuse("--cf-aud is required for cloudflare-access: the Access application's audience (AUD) tag");
+    else if (checkValue("--cf-aud", flags.cfAud)) {
+      if (!/^[A-Za-z0-9]{16,256}$/.test(flags.cfAud)) refuse("--cf-aud must be the audience tag: letters and digits only");
+      else values.CF_ACCESS_AUD = flags.cfAud;
+    }
+    values.CF_ACCESS_REQUIRED = "1";
+  } else {
+    if (flags.cfTeam !== undefined || flags.cfAud !== undefined) refuse("--cf-team and --cf-aud belong to cloudflare-access");
+    values.CF_ACCESS_REQUIRED = "0";
+  }
+  if (flags.ownerEmail !== undefined) {
+    if (mode !== "cloudflare-access") refuse("--owner-email works only with cloudflare-access");
+    else if (checkValue("--owner-email", flags.ownerEmail)) {
+      if (!/^[^\s@,;<>]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/.test(flags.ownerEmail)) refuse("--owner-email must be one e-mail address");
+      else values.DECKTERM_BOOTSTRAP_ADMIN_EMAIL = flags.ownerEmail;
+    }
+  }
+
+  // State folder: always written as an absolute path.
+  const state = facts.state;
+  if (flags.stateDir !== undefined && checkValue("--state-dir", flags.stateDir) === false) {
+    // refused above
+  } else if (!STATE_DIR_PATTERN.test(state.path) || normalize(state.path) !== state.path || state.path.endsWith("/")) {
+    refuse("--state-dir must be an absolute path of letters, digits and . _ - / without .. or a trailing slash");
+  } else if (state.path === facts.home || inside(layout.deployRoot, state.path) || inside(state.path, layout.deployRoot)) {
+    refuse("the state folder must not be the home folder, and must not be inside or around " + t(layout.deployRoot));
+  } else {
+    if (state.kind === "not-a-folder") refuse("the state folder path exists and is not a folder");
+    if (state.deckTermFiles.length > 0) {
+      refuse("the state folder already holds DeckTerm state (" + state.deckTermFiles.join(", ") + "): another install uses it. Use --adopt, or choose another --state-dir; nothing was changed");
+    } else if (state.kind === "folder" && state.entries > 0) {
+      refuse("the state folder is not empty; choose an empty or new folder with --state-dir");
+    }
+    values.DECKTERM_STATE_DIR = state.path;
+  }
+
+  // Allowed roots: absolute, existing folders.
+  const roots = (flags.allowedRoots ?? facts.home).split(",").map((r) => r.trim()).filter(Boolean);
+  if (flags.allowedRoots !== undefined && !checkValue("--allowed-roots", flags.allowedRoots)) {
+    // refused above
+  } else if (roots.length === 0) refuse("--allowed-roots needs at least one folder");
+  else {
+    const bad = roots.filter((r) => !isAbsolute(r) || normalize(r) !== r);
+    const missing = roots.filter((r) => !bad.includes(r) && !facts.existingRoots.includes(r));
+    if (bad.length) refuse("--allowed-roots takes absolute folder paths, separated by commas");
+    if (missing.length) refuse("--allowed-roots names " + missing.length + " folder(s) that do not exist");
+    if (!bad.length && !missing.length) values.ALLOWED_FILE_ROOTS = roots.join(",");
+  }
+
+  // Ports: never one in use.
+  const used = new Set(facts.listeningPorts);
+  let port: number | null = null;
+  if (flags.port !== undefined) {
+    if (!/^[0-9]{1,5}$/.test(flags.port) || Number(flags.port) < 1024 || Number(flags.port) > 65535) {
+      refuse("--port must be a number from 1024 to 65535");
+    } else if (used.has(Number(flags.port))) {
+      refuse("port " + flags.port + " is already in use by another program; choose another --port or leave it out");
+    } else port = Number(flags.port);
+  } else {
+    port = pickPort(SERVICE_PORTS, used);
+    if (port === null) refuse("no free port in " + SERVICE_PORTS[0] + "-" + SERVICE_PORTS.at(-1) + "; choose one with --port");
+  }
+  const candidatePort = pickPort(CANDIDATE_PORTS.filter((p) => p !== port), used);
+  if (candidatePort === null) refuse("no free trial port in " + CANDIDATE_PORTS[0] + "-" + CANDIDATE_PORTS.at(-1));
+
+  if (refusals.length > 0) return { status: "refused", refusals, rootStep };
+  if (rootStep) return { status: "root-step-needed", rootStep };
+
+  values.PORT = String(port);
+  values.HOST = "127.0.0.1";
+  values.DECKTERM_PUBLISH_MODE = mode;
+  values.TMUX_BACKEND = "1";
+
+  const systemctl = facts.tools.systemctl!;
+  const steps: Step[] = [];
+  steps.push({ title: "Create " + t(layout.sharedDir) + " (0700)", action: { kind: "mkdir", path: layout.sharedDir, mode: 0o700 } });
+  steps.push({ title: "Create the state folder (0700)", action: { kind: "mkdir", path: state.path, mode: 0o700 } });
+  steps.push({
+    title: "Write the settings file " + t(layout.settingsFile) + " (0600; port " + port + ", other values not shown) and check it with DeckTerm's start-up check",
+    action: { kind: "settings", path: layout.settingsFile, values, host: "127.0.0.1", port: port! },
+  });
+  steps.push({ title: "Create " + t(layout.unitDir), action: { kind: "mkdir", path: layout.unitDir, mode: 0o755 } });
+  steps.push({
+    title: "Copy the unit " + UNIT_NAME + " to " + t(layout.unitFile) + " (the template, unchanged)",
+    action: { kind: "copy", from: join(facts.sourceDir, "deploy", "systemd", UNIT_NAME), to: layout.unitFile, mode: 0o644 },
+  });
+  if (flags.withBackup) {
+    steps.push({
+      title: "Copy the backup pair " + BACKUP_SERVICE + " and " + BACKUP_TIMER + " to " + t(layout.unitDir),
+      action: { kind: "copy", from: join(facts.sourceDir, "deploy", "systemd", BACKUP_SERVICE), to: layout.backupService, mode: 0o644 },
+    });
+    steps.push({
+      title: "(backup timer)",
+      action: { kind: "copy", from: join(facts.sourceDir, "deploy", "systemd", BACKUP_TIMER), to: layout.backupTimer, mode: 0o644 },
+    });
+    if (state.path !== join(facts.home, ".deckterm")) {
+      steps.push({ title: "Create " + t(dirname(layout.backupDropIn)), action: { kind: "mkdir", path: dirname(layout.backupDropIn), mode: 0o755 } });
+      steps.push({
+        title: "Write the drop-in " + t(layout.backupDropIn) + " that points the backup at this install's state folder",
+        action: { kind: "write", path: layout.backupDropIn, content: backupDropIn(state.path), mode: 0o644 },
+      });
+    }
+  }
+  steps.push({ title: "Reload the user manager", action: { kind: "run", argv: [systemctl, "--user", "daemon-reload"] } });
+  steps.push({
+    title: "Enable " + UNIT_NAME + " without starting it",
+    action: { kind: "run", argv: [systemctl, "--user", "enable", UNIT_NAME], undo: [systemctl, "--user", "disable", UNIT_NAME] },
+  });
+  const driverEnv = driverEnvironment(facts, layout, port!, candidatePort!);
+  steps.push({
+    title: "Install release " + facts.releaseId + " with the release driver (--first-install): trial on port " + candidatePort + ", then start " + UNIT_NAME + " on port " + port,
+    action: {
+      kind: "run",
+      argv: ["bash", join(facts.sourceDir, "scripts", "deploy_release.sh"), "--first-install", facts.releaseId!],
+      env: driverEnv,
+      commits: true,
+    },
+  });
+  const record: InstallRecord = {
+    version: facts.releaseId!,
+    port: port!,
+    candidatePort: candidatePort!,
+    unit: UNIT_NAME,
+    publishMode: mode,
+    tmuxPath: facts.tmux.path!,
+    installedAt: now.toISOString(),
+  };
+  steps.push({ title: "Record the install in " + t(layout.installRecord) + " (0600)", action: { kind: "record", path: layout.installRecord, record } });
+  if (flags.withBackup) {
+    steps.push({
+      title: "Start the daily backup timer " + BACKUP_TIMER,
+      action: { kind: "run", argv: [systemctl, "--user", "enable", "--now", BACKUP_TIMER] },
+    });
+  }
+
+  const finalLines = [
+    "DeckTerm is installed and running: unit " + UNIT_NAME + ", port " + port + " on 127.0.0.1.",
+    "Next:",
+    "  1. Make " + flags.publicOrigin + " reach 127.0.0.1:" + port + " (your Cloudflare tunnel" + (mode === "cloudflare-access" ? " and Access application" : "") + "), then open " + flags.publicOrigin + " in a browser.",
+    values.DECKTERM_BOOTSTRAP_ADMIN_EMAIL
+      ? "  2. Sign in as the account given with --owner-email and press Finish setup on the first screen."
+      : "  2. Paste the one-time setup token into the setup card. To see it, run as " + facts.user + " in a terminal on this server:\n       " + tokenCommand(layout, facts.home) + "\n     Each run writes a new token, valid for one hour, and prints it only to a terminal.",
+  ];
+  if (flags.isolation) {
+    finalLines.push(
+      "  3. Per-user isolation: once the first owner exists, add DECKTERM_OS_ISOLATION=1 to " + t(layout.settingsFile) +
+        " and run systemctl --user restart " + UNIT_NAME + " (DeckTerm refuses isolation while nobody owns the server).",
+    );
+  }
+  return { status: "ready", mode: "install", steps, finalLines, rootStep: null };
+}
+
+export function backupDropIn(stateDir: string): string {
+  return [
+    "# Written by the DeckTerm installer: this install keeps its state in another",
+    "# folder than the ~/.deckterm that " + BACKUP_SERVICE + " assumes.",
+    "[Unit]",
+    "ConditionPathIsDirectory=",
+    "ConditionPathExists=",
+    "ConditionPathIsDirectory=" + stateDir,
+    "ConditionPathExists=" + stateDir + "/deckterm.db",
+    "",
+    "[Service]",
+    "Environment=DECKTERM_STATE_DIR=" + stateDir,
+    "",
+  ].join("\n");
+}
+
+/** Everything the release driver takes from its environment, always given,
+ *  so nothing depends on its built-in defaults (one account's fixed paths). */
+export function driverEnvironment(facts: InstallFacts, layout: Layout, port: number, candidatePort: number): Record<string, string> {
+  return {
+    HOME: facts.home,
+    PATH: [dirname(layout.bun), ...unitPath(facts.home).filter((p) => p !== dirname(layout.bun))].join(":"),
+    LANG: "C.UTF-8",
+    XDG_RUNTIME_DIR: facts.xdgRuntimeDir,
+    SOURCE_DIR: facts.sourceDir,
+    DEPLOY_ROOT: layout.deployRoot,
+    RELEASES_DIR: layout.releasesDir,
+    CURRENT_LINK: layout.currentLink,
+    PREVIOUS_LINK: layout.previousLink,
+    SHARED_DIR: layout.sharedDir,
+    SHARED_ENV: layout.settingsFile,
+    SCHEMA_CONTRACTS_DIR: layout.contractsDir,
+    TARGET_PORT: String(port),
+    CANDIDATE_PORT: String(candidatePort),
+    HEALTH_PATH: "/api/health",
+    KEEP_RELEASES: "5",
+    SYSTEMD_SERVICE: UNIT_NAME,
+    SYSTEMCTL_BIN: facts.tools.systemctl ?? "systemctl",
+    FLOCK_BIN: facts.tools.flock ?? "flock",
+    BUN_BIN: layout.bun,
+  };
+}
+
+/** The PATH the unit template gives the service. */
+export function unitPath(home: string): string[] {
+  return [join(home, ".local", "bin"), join(home, ".bun", "bin"), "/usr/local/bin", "/usr/bin", "/bin"];
+}
+
+function planAdopt(
+  facts: InstallFacts,
+  flags: InstallFlags,
+  layout: Layout,
+  refusals: string[],
+  rootStep: RootStep | null,
+  now: Date,
+): InstallPlan {
+  const refuse = (line: string) => refusals.push(line);
+  const t = (path: string) => tilde(path, facts.home);
+  const e = facts.existing;
+  if (e.installRecord) {
+    if (refusals.length === 0) {
+      return { status: "nothing-to-do", lines: ["Nothing to do: this install is already registered (" + t(layout.installRecord) + ")."] };
+    }
+    return { status: "refused", refusals, rootStep };
+  }
+  const s = facts.settings;
+  if (!e.settingsFile || !s) refuse("--adopt needs the existing settings file " + t(layout.settingsFile) + "; it is not there (for a new server, run without --adopt)");
+  if (facts.state.deckTermFiles.indexOf("deckterm.db") < 0) {
+    refuse("--adopt registers an install that has run: no deckterm.db in its state folder (DECKTERM_STATE_DIR of the settings file, or ~/.deckterm). For a new server, run without --adopt");
+  }
+  const portText = s?.PORT ?? "";
+  if (s && !/^[0-9]{1,5}$/.test(portText)) refuse("PORT in the settings file is not a port number");
+  const mode = s?.DECKTERM_PUBLISH_MODE ?? "";
+  if (s && !Object.hasOwn(PUBLISH_MODES, mode)) refuse("DECKTERM_PUBLISH_MODE in the settings file is not a known publish mode");
+  const port = Number(portText);
+  const used = new Set(facts.listeningPorts);
+  const candidatePort = pickPort(CANDIDATE_PORTS.filter((p) => p !== port), used);
+  if (candidatePort === null) refuse("no free trial port in " + CANDIDATE_PORTS[0] + "-" + CANDIDATE_PORTS.at(-1));
+  if (!facts.tmux.path) refuse("tmux is not installed");
+  if (refusals.length) return { status: "refused", refusals, rootStep };
+  if (rootStep) return { status: "root-step-needed", rootStep };
+
+  const systemctl = facts.tools.systemctl!;
+  const steps: Step[] = [];
+  if (!e.unitFile && !e.unitKnown) {
+    steps.push({ title: "Create " + t(layout.unitDir), action: { kind: "mkdir", path: layout.unitDir, mode: 0o755 } });
+    steps.push({
+      title: "Copy the unit " + UNIT_NAME + " to " + t(layout.unitFile) + " (the template, unchanged)",
+      action: { kind: "copy", from: join(facts.sourceDir, "deploy", "systemd", UNIT_NAME), to: layout.unitFile, mode: 0o644 },
+    });
+    steps.push({ title: "Reload the user manager", action: { kind: "run", argv: [systemctl, "--user", "daemon-reload"] } });
+    steps.push({
+      title: "Enable " + UNIT_NAME,
+      action: { kind: "run", argv: [systemctl, "--user", "enable", UNIT_NAME], undo: [systemctl, "--user", "disable", UNIT_NAME] },
+    });
+  }
+  if (!e.currentLink) {
+    steps.push({
+      title: "Install release " + facts.releaseId + " with the release driver in its normal mode (a verified backup of the state first), port " + port,
+      action: {
+        kind: "run",
+        argv: ["bash", join(facts.sourceDir, "scripts", "deploy_release.sh"), facts.releaseId!],
+        env: driverEnvironment(facts, layout, port, candidatePort!),
+        commits: true,
+      },
+    });
+  }
+  steps.push({
+    title: "Record the install in " + t(layout.installRecord) + " (0600)",
+    action: {
+      kind: "record",
+      path: layout.installRecord,
+      record: {
+        version: facts.releaseId!,
+        port,
+        candidatePort: candidatePort!,
+        unit: UNIT_NAME,
+        publishMode: mode,
+        tmuxPath: facts.tmux.path!,
+        installedAt: now.toISOString(),
+      },
+    },
+  });
+  return {
+    status: "ready",
+    mode: "adopt",
+    steps,
+    finalLines: ["DeckTerm is registered: unit " + UNIT_NAME + ", port " + port + ". Its state and settings were not changed."],
+    rootStep: null,
+  };
+}
+
+function planUninstall(facts: InstallFacts, flags: InstallFlags, layout: Layout, refusals: string[]): InstallPlan {
+  const refuse = (line: string) => refusals.push(line);
+  const t = (path: string) => tilde(path, facts.home);
+  if (!facts.existing.installRecord) {
+    refuse("--uninstall removes only an install the installer made, and " + t(layout.installRecord) + " is not there; nothing was changed");
+  }
+  if (!facts.tools.systemctl) refuse("systemctl is missing");
+  const state = facts.state.path;
+  if (flags.purge) {
+    const fromSettings = facts.settings?.DECKTERM_STATE_DIR;
+    if (!fromSettings || !isAbsolute(fromSettings) || normalize(fromSettings) !== fromSettings || fromSettings !== state) {
+      refuse("--purge needs DECKTERM_STATE_DIR in the settings file as an absolute path, to know which folder to delete; nothing was changed");
+    } else if (state === "/" || state === facts.home || inside(facts.home, state) || inside(layout.deployRoot, state)) {
+      refuse("--purge refuses to delete a state folder that is the home folder or holds it; nothing was changed");
+    } else if (typeof flags.typedPath !== "string" || flags.typedPath !== state) {
+      refuse("--purge deletes the state folder only when its path is typed back exactly; what was typed does not match, so nothing was changed");
+    }
+  }
+  if (refusals.length) return { status: "refused", refusals, rootStep: null };
+
+  const systemctl = facts.tools.systemctl!;
+  const e = facts.existing;
+  const steps: Step[] = [];
+  if (e.backupTimer) {
+    steps.push({ title: "Stop and disable " + BACKUP_TIMER, action: { kind: "run", argv: [systemctl, "--user", "disable", "--now", BACKUP_TIMER], lenient: true } });
+  }
+  steps.push({ title: "Stop and disable " + UNIT_NAME, action: { kind: "run", argv: [systemctl, "--user", "disable", "--now", UNIT_NAME], lenient: true } });
+  if (e.unitFile) steps.push({ title: "Remove " + t(layout.unitFile), action: { kind: "remove", path: layout.unitFile, what: "file" } });
+  if (e.backupService) steps.push({ title: "Remove " + t(layout.backupService), action: { kind: "remove", path: layout.backupService, what: "file" } });
+  if (e.backupTimer) steps.push({ title: "Remove " + t(layout.backupTimer), action: { kind: "remove", path: layout.backupTimer, what: "file" } });
+  if (e.backupDropIn) {
+    steps.push({ title: "Remove " + t(layout.backupDropIn), action: { kind: "remove", path: layout.backupDropIn, what: "file" } });
+    steps.push({ title: "(its folder, when empty)", action: { kind: "remove", path: dirname(layout.backupDropIn), what: "empty-folder" } });
+  }
+  steps.push({ title: "Reload the user manager", action: { kind: "run", argv: [systemctl, "--user", "daemon-reload"], lenient: true } });
+  if (e.currentLink) steps.push({ title: "Remove the current link", action: { kind: "remove", path: layout.currentLink, what: "link" } });
+  if (e.previousLink) steps.push({ title: "Remove the previous link", action: { kind: "remove", path: layout.previousLink, what: "link" } });
+  steps.push({ title: "Remove the release folders " + t(layout.releasesDir), action: { kind: "remove", path: layout.releasesDir, what: "tree" } });
+  steps.push({ title: "Remove trial leftovers in " + t(layout.sharedDir), action: { kind: "remove-candidates", sharedDir: layout.sharedDir } });
+  steps.push({ title: "Remove " + t(layout.installRecord), action: { kind: "remove", path: layout.installRecord, what: "file" } });
+
+  const finalLines: string[] = [];
+  if (flags.purge) {
+    steps.push({ title: "Delete the state folder (the path you typed)", action: { kind: "remove", path: state, what: "tree" } });
+    steps.push({ title: "Delete the settings file " + t(layout.settingsFile), action: { kind: "remove", path: layout.settingsFile, what: "file" } });
+    steps.push({ title: "Delete the schema contracts " + t(layout.contractsDir), action: { kind: "remove", path: layout.contractsDir, what: "tree" } });
+    steps.push({ title: "Delete " + t(join(layout.sharedDir, ".release-operation.lock")), action: { kind: "remove", path: join(layout.sharedDir, ".release-operation.lock"), what: "file" } });
+    steps.push({ title: "Remove " + t(layout.sharedDir) + " when empty", action: { kind: "remove", path: layout.sharedDir, what: "empty-folder" } });
+    steps.push({ title: "Remove " + t(layout.deployRoot) + " when empty", action: { kind: "remove", path: layout.deployRoot, what: "empty-folder" } });
+    finalLines.push("DeckTerm is removed, with its state folder and settings file.");
+  } else {
+    finalLines.push(
+      "DeckTerm is removed. Kept: the state folder (DECKTERM_STATE_DIR in the settings file), the settings file " +
+        t(layout.settingsFile) + " and the schema contracts. To delete them too: bash scripts/install.sh --uninstall --purge.",
+    );
+  }
+  finalLines.push(
+    "Terminal sessions that were open keep running in their tmux server (the unit stops with KillMode=process); end them inside DeckTerm before uninstalling, or end that tmux server yourself.",
+  );
+  return { status: "ready", mode: "uninstall", steps, finalLines, rootStep: null };
+}
+
+// ── Printing ─────────────────────────────────────────────────────────────
+
+export function formatPlan(plan: InstallPlan, facts: InstallFacts): string[] {
+  const lines: string[] = [];
+  const root = (step: RootStep) => {
+    lines.push("The root step has to run first, once, as root. It is needed because:");
+    for (const why of step.missing) lines.push("  - " + why);
+    lines.push("It does exactly this, and nothing else:");
+    for (const what of step.does) lines.push("  - " + what);
+    if (step.note) lines.push("Before you run it: " + step.note + ".");
+    lines.push("Read the script first, then run:");
+    lines.push("  " + step.display);
+    lines.push(
+      step.note
+        ? "(from that root-owned copy; --sudo cannot run this one, because only a person can make the copy)."
+        : "or run this installer again with --sudo to have it run that one command after showing it.",
+    );
+  };
+  switch (plan.status) {
+    case "refused":
+      lines.push("DeckTerm installer: refused, nothing was changed (" + plan.refusals.length + " problem" + (plan.refusals.length === 1 ? "" : "s") + "):");
+      for (const refusal of plan.refusals) lines.push("  - " + refusal);
+      if (plan.rootStep) root(plan.rootStep);
+      break;
+    case "nothing-to-do":
+      lines.push(...plan.lines);
+      break;
+    case "root-step-needed":
+      lines.push("DeckTerm installer: the machine is not ready yet, nothing was changed.");
+      root(plan.rootStep);
+      break;
+    case "ready": {
+      lines.push("DeckTerm installer (" + plan.mode + ") for " + facts.user + ", in this order:");
+      let n = 0;
+      for (const step of plan.steps) {
+        if (step.title.startsWith("(")) continue;
+        lines.push("  " + ++n + ". " + step.title);
+      }
+      break;
+    }
+  }
+  return lines;
+}
+
+// ── Gathering facts (reads the machine, changes nothing) ─────────────────
+
+export type GatherDeps = {
+  /** The installer's own PATH, where systemctl, loginctl, sudo and the other
+   *  tools are looked up. */
+  path: string;
+  home: string;
+  user: string;
+  uid: number;
+  euid: number;
+  sourceDir: string;
+  platform?: string;
+  xdgRuntimeDir?: string;
+  /** Folders searched for tmux: the unit's PATH by default. */
+  servicePath?: string[];
+  /** Present on a machine that runs systemd. */
+  systemdMarker?: string;
+  needrestartFile?: string;
+  brokerPath?: string;
+  /** Drop-in folders outside the home folder that apply to user units. */
+  systemDropInDirs?: string[];
+};
+
+async function exists(path: string): Promise<boolean> {
+  return lstat(path).then(() => true, () => false);
+}
+
+async function findExecutable(name: string, dirs: string[]): Promise<string | null> {
+  for (const dir of dirs) {
+    if (!dir) continue;
+    const candidate = join(dir, name);
+    try {
+      const info = await stat(candidate);
+      if (!info.isFile()) continue;
+      await access(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      // next folder
+    }
+  }
+  return null;
+}
+
+async function capture(argv: string[], env: Record<string, string>): Promise<{ code: number; stdout: string }> {
+  try {
+    const proc = Bun.spawn(argv, { env, stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+    const timer = setTimeout(() => proc.kill(), 10_000);
+    const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    clearTimeout(timer);
+    return { code, stdout };
+  } catch {
+    return { code: 127, stdout: "" };
+  }
+}
+
+async function countEntries(dir: string): Promise<number> {
+  return readdir(dir).then((names) => names.length, () => 0);
+}
+
+export async function readPinnedBunVersion(sourceDir: string): Promise<string | null> {
+  const text = await readFile(join(sourceDir, ".bun-version"), "utf8").catch(() => null);
+  const version = text?.trim() ?? "";
+  return /^[0-9]+\.[0-9]+\.[0-9]+$/.test(version) ? version : null;
+}
+
+async function readReleaseId(sourceDir: string, env: Record<string, string>): Promise<string | null> {
+  const marker = await readFile(join(sourceDir, "VERSION"), "utf8").catch(() => null);
+  if (marker !== null) {
+    const id = marker.split("\n")[0]!.trim();
+    return RELEASE_ID_PATTERN.test(id) ? id : null;
+  }
+  const pkg = await readFile(join(sourceDir, "package.json"), "utf8").then(JSON.parse, () => null);
+  const version = typeof pkg?.version === "string" ? pkg.version : null;
+  if (!version) return null;
+  // A checkout: the version and the commit, so two checkouts of one version
+  // do not share a release folder name.
+  const git = (await exists(join(sourceDir, ".git")))
+    ? await capture(["git", "-C", sourceDir, "rev-parse", "--short=12", "HEAD"], env)
+    : { code: 1, stdout: "" };
+  const commit = git.code === 0 ? git.stdout.trim() : "";
+  const id = /^[0-9a-f]{7,40}$/.test(commit) ? version + "-" + commit : version;
+  return RELEASE_ID_PATTERN.test(id) ? id : null;
+}
+
+export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promise<InstallFacts> {
+  const layout = layoutFor(deps.home);
+  const pathDirs = deps.path.split(delimiter);
+  const env = { PATH: deps.path, HOME: deps.home, LANG: "C.UTF-8", XDG_RUNTIME_DIR: deps.xdgRuntimeDir ?? "/run/user/" + deps.uid };
+  const tools = {} as Record<ToolName, string | null>;
+  for (const name of ["systemctl", "loginctl", "flock", "rsync", "ss", "curl", "sudo"] as ToolName[]) {
+    tools[name] = await findExecutable(name, pathDirs);
+  }
+  const systemctl = tools.systemctl;
+
+  const settingsText = await readFile(layout.settingsFile, "utf8").catch(() => null);
+  const settings = settingsText === null ? null : parseEnvFile(settingsText).values;
+
+  // The state folder this run is about.
+  let statePath: string;
+  if (flags.mode === "install") statePath = flags.stateDir ?? join(deps.home, ".deckterm");
+  else {
+    const fromSettings = settings?.DECKTERM_STATE_DIR;
+    statePath = fromSettings && isAbsolute(fromSettings) ? fromSettings : join(deps.home, ".deckterm");
+  }
+  const stateInfo = await lstat(statePath).catch(() => null);
+  const deckTermFiles: string[] = [];
+  let entries = 0;
+  if (stateInfo?.isDirectory()) {
+    for (const name of STATE_FILE_NAMES) if (await exists(join(statePath, name))) deckTermFiles.push(name);
+    entries = await countEntries(statePath);
+  }
+  const state: StateFolderFacts = {
+    path: statePath,
+    kind: !stateInfo ? "missing" : stateInfo.isDirectory() ? "folder" : "not-a-folder",
+    deckTermFiles,
+    entries,
+  };
+
+  const servicePath = deps.servicePath ?? unitPath(deps.home);
+  const tmuxPath = await findExecutable("tmux", servicePath);
+  const tmuxOut = tmuxPath ? await capture([tmuxPath, "-V"], env) : null;
+  const bunVersion = (await exists(layout.bun)) ? await capture([layout.bun, "--version"], env) : null;
+
+  const listening = new Set<number>();
+  if (tools.ss) {
+    const out = await capture([tools.ss, "-ltnH"], env);
+    for (const line of out.stdout.split("\n")) {
+      const local = line.trim().split(/\s+/)[3] ?? "";
+      const match = /:(\d+)$/.exec(local);
+      if (match) listening.add(Number(match[1]));
+    }
+  }
+
+  const linger = tools.loginctl
+    ? (await capture([tools.loginctl, "show-user", deps.user, "--property=Linger", "--value"], env)).stdout.trim() === "yes"
+    : false;
+  const userManager = systemctl ? (await capture([systemctl, "--user", "show-environment"], env)).code === 0 : false;
+  const unitKnown = systemctl ? (await capture([systemctl, "--user", "cat", UNIT_NAME], env)).code === 0 : false;
+
+  const expectedNeedrestart = await readFile(join(deps.sourceDir, "deploy", "needrestart", "deckterm.conf"), "utf8").catch(() => null);
+  const installedNeedrestart = await readFile(deps.needrestartFile ?? "/etc/needrestart/conf.d/deckterm.conf", "utf8").catch(() => null);
+
+  const dropInDirs = [
+    join(layout.unitDir, UNIT_NAME + ".d"),
+    join(layout.unitDir, "service.d"),
+    ...(deps.systemDropInDirs ?? [
+      "/etc/systemd/user/" + UNIT_NAME + ".d",
+      "/etc/systemd/user/service.d",
+      "/usr/lib/systemd/user/" + UNIT_NAME + ".d",
+      "/usr/lib/systemd/user/service.d",
+    ]),
+  ];
+  const noNewPrivilegesDropIns: string[] = [];
+  for (const dir of dropInDirs) {
+    const names = await readdir(dir).catch(() => [] as string[]);
+    for (const name of names.filter((n) => n.endsWith(".conf")).sort()) {
+      const text = await readFile(join(dir, name), "utf8").catch(() => "");
+      if (/^\s*NoNewPrivileges\s*=\s*(yes|true|on|1)\s*$/im.test(text)) noNewPrivilegesDropIns.push(join(dir, name));
+    }
+  }
+
+  const roots = (flags.allowedRoots ?? deps.home).split(",").map((r) => r.trim()).filter(Boolean);
+  const existingRoots: string[] = [];
+  for (const root of roots) {
+    if (isAbsolute(root) && (await stat(root).then((s) => s.isDirectory(), () => false))) existingRoots.push(root);
+  }
+
+  return {
+    euid: deps.euid,
+    uid: deps.uid,
+    user: deps.user,
+    home: deps.home,
+    platform: deps.platform ?? process.platform,
+    systemd: await exists(deps.systemdMarker ?? "/run/systemd/system"),
+    userManager,
+    bun: { path: layout.bun, version: bunVersion && bunVersion.code === 0 ? bunVersion.stdout.trim() : null },
+    pinnedBunVersion: await readPinnedBunVersion(deps.sourceDir),
+    tmux: { path: tmuxPath, versionOutput: tmuxOut ? tmuxOut.stdout.trim() : null },
+    tools,
+    linger,
+    needrestartInstalled: expectedNeedrestart !== null && installedNeedrestart === expectedNeedrestart,
+    brokerInstalled: await exists(deps.brokerPath ?? "/usr/local/lib/deckterm/deckterm-broker"),
+    listeningPorts: [...listening].sort((a, b) => a - b),
+    xdgRuntimeDir: env.XDG_RUNTIME_DIR,
+    sourceDir: deps.sourceDir,
+    releaseId: await readReleaseId(deps.sourceDir, env),
+    settings,
+    existing: {
+      settingsFile: await exists(layout.settingsFile),
+      installRecord: await exists(layout.installRecord),
+      currentLink: await exists(layout.currentLink),
+      previousLink: await exists(layout.previousLink),
+      releases: await countEntries(layout.releasesDir),
+      contracts: await countEntries(layout.contractsDir),
+      unitFile: await exists(layout.unitFile),
+      unitKnown,
+      backupService: await exists(layout.backupService),
+      backupTimer: await exists(layout.backupTimer),
+      backupDropIn: await exists(layout.backupDropIn),
+    },
+    state,
+    existingRoots,
+    noNewPrivilegesDropIns,
+  };
+}
+
+// ── Carrying a plan out ──────────────────────────────────────────────────
+
+export type ExecDeps = {
+  log: (line: string) => void;
+  /** Runs a command with its output passed through; resolves the exit code. */
+  run?: (argv: string[], env: Record<string, string> | undefined) => Promise<number>;
+  /** The start-up check run on the written settings file. */
+  validate?: (env: Record<string, string>, bind: { host: string; port: number }) => StartupProblem[];
+  /** The environment for commands without their own (systemctl). */
+  env: Record<string, string>;
+};
+
+class StopError extends Error {}
+
+async function defaultRun(argv: string[], env: Record<string, string> | undefined): Promise<number> {
+  const proc = Bun.spawn(argv, { env, stdin: "ignore", stdout: "inherit", stderr: "inherit" });
+  return proc.exited;
+}
+
+/** Creates a file that must not exist yet; fails when anything is there. */
+async function createExclusive(path: string, content: string, mode: number): Promise<void> {
+  const handle = await open(path, "wx", mode);
+  try {
+    await handle.writeFile(content, "utf8");
+    await handle.chmod(mode);
+  } finally {
+    await handle.close();
+  }
+}
+
+export async function executePlan(plan: InstallPlan & { status: "ready" }, deps: ExecDeps): Promise<number> {
+  const run = deps.run ?? defaultRun;
+  const validate = deps.validate ?? validateStartupConfig;
+  const log = deps.log;
+  const created: Array<{ undo: () => Promise<void>; what: string }> = [];
+  let committed = false;
+  let n = 0;
+
+  try {
+    for (const step of plan.steps) {
+      const a = step.action;
+      if (!step.title.startsWith("(")) log("[" + ++n + "] " + step.title);
+      switch (a.kind) {
+        case "mkdir": {
+          if (await exists(a.path)) {
+            const info = await lstat(a.path);
+            if (!info.isDirectory()) throw new StopError(a.path + " exists and is not a folder");
+            break;
+          }
+          // Create each missing parent, so a stop removes only what was created.
+          const missing: string[] = [];
+          for (let dir = a.path; !(await exists(dir)); dir = dirname(dir)) missing.unshift(dir);
+          for (const dir of missing) {
+            await mkdir(dir, { mode: dir === a.path ? a.mode : 0o700 });
+            await chmod(dir, dir === a.path ? a.mode : 0o700);
+            created.push({ what: "the folder " + dir, undo: () => rmdir(dir) });
+          }
+          break;
+        }
+        case "settings": {
+          if (await exists(a.path)) throw new StopError("the settings file appeared while the installer ran; it was left as it is");
+          const header =
+            "# DeckTerm settings, written by scripts/install.ts. systemd reads this file\n" +
+            "# for the service (EnvironmentFile=); the release driver reads it too.\n" +
+            "# Keep it mode 0600: it holds sign-in settings.\n";
+          // Created exclusively, so an existing file is never overwritten.
+          await createExclusive(a.path, header, 0o600);
+          created.push({ what: "the settings file " + a.path, undo: () => unlink(a.path) });
+          await writeEnvFileUpdates(a.path, a.values);
+          const info = await stat(a.path);
+          if ((info.mode & 0o777) !== 0o600) throw new StopError("the settings file is not mode 0600");
+          const readBack = parseEnvFile(await readFile(a.path, "utf8")).values;
+          for (const [key, value] of Object.entries(a.values)) {
+            if (readBack[key] !== value) throw new StopError("the settings file does not read back as written (" + key + ")");
+          }
+          const errors = validate(readBack, { host: a.host, port: a.port }).filter((p) => p.level === "error");
+          if (errors.length > 0) {
+            throw new StopError(
+              "DeckTerm's start-up check refuses the written settings file:\n" + errors.map((p) => "  - " + p.key + ": " + p.problem).join("\n"),
+            );
+          }
+          break;
+        }
+        case "copy": {
+          await copyFile(a.from, a.to, constants.COPYFILE_EXCL);
+          created.push({ what: "the file " + a.to, undo: () => unlink(a.to) });
+          await chmod(a.to, a.mode);
+          break;
+        }
+        case "write": {
+          await createExclusive(a.path, a.content, a.mode);
+          created.push({ what: "the file " + a.path, undo: () => unlink(a.path) });
+          break;
+        }
+        case "run": {
+          const code = await run(a.argv, a.env ?? deps.env);
+          if (code !== 0) {
+            if (a.lenient) {
+              log("    (exit " + code + "; going on)");
+              break;
+            }
+            throw new StopError(
+              (a.commits ? "the release driver stopped (exit " + code + "); it removed what it had created itself" : a.argv.slice(1).join(" ") + " failed (exit " + code + ")"),
+            );
+          }
+          if (a.undo) {
+            const undo = a.undo;
+            created.push({ what: "(" + undo.slice(1).join(" ") + ")", undo: async () => void (await run(undo, deps.env)) });
+          }
+          if (a.commits) committed = true;
+          break;
+        }
+        case "record": {
+          const keys = Object.keys(a.record).sort();
+          if (keys.join() !== [...INSTALL_RECORD_KEYS].sort().join()) throw new StopError("install.json would hold other facts than the design lists");
+          await createExclusive(a.path, JSON.stringify(a.record, null, 2) + "\n", 0o600);
+          created.push({ what: "the file " + a.path, undo: () => unlink(a.path) });
+          break;
+        }
+        case "remove":
+          await removePath(a.path, a.what);
+          break;
+        case "remove-candidates": {
+          const names = await readdir(a.sharedDir).catch(() => [] as string[]);
+          for (const name of names.filter((n) => n.startsWith(".candidate-"))) await removePath(join(a.sharedDir, name), "tree");
+          break;
+        }
+      }
+    }
+  } catch (err) {
+    const message = err instanceof StopError ? err.message : err instanceof Error ? err.message : String(err);
+    log("Stopped: " + message);
+    if (committed) {
+      log("The release is already live, so nothing was removed; fix the step above and run it by hand.");
+      return 1;
+    }
+    if (created.length === 0) {
+      log("Nothing had been created, so nothing was removed.");
+      return 1;
+    }
+    log("Removing only what this run created:");
+    let reload = false;
+    for (const item of created.reverse()) {
+      try {
+        await item.undo();
+        if (item.what.startsWith("the file ") && item.what.includes("/systemd/user/")) reload = true;
+        log("  - removed " + item.what);
+      } catch {
+        log("  - kept " + item.what + " (it is no longer empty or could not be removed)");
+      }
+    }
+    if (reload && plan.steps.some((s) => s.action.kind === "run" && s.action.argv[1] === "--user")) {
+      const systemctl = plan.steps.find((s) => s.action.kind === "run" && s.action.argv[1] === "--user")!.action as { argv: string[] };
+      await run([systemctl.argv[0]!, "--user", "daemon-reload"], deps.env);
+    }
+    return 1;
+  }
+  for (const line of plan.finalLines) log(line);
+  return 0;
+}
+
+async function removePath(path: string, what: "file" | "link" | "tree" | "empty-folder"): Promise<void> {
+  const info = await lstat(path).catch(() => null);
+  if (!info) return;
+  if (what === "link") {
+    if (!info.isSymbolicLink()) throw new StopError(path + " is not a link; it was left in place");
+    await unlink(path);
+  } else if (what === "file") {
+    if (info.isDirectory()) throw new StopError(path + " is a folder; it was left in place");
+    await unlink(path);
+  } else if (what === "empty-folder") {
+    if (info.isDirectory()) await rmdir(path).catch(() => {});
+  } else {
+    // A link is removed as a link; the tree it points to is never followed.
+    if (info.isSymbolicLink()) await unlink(path);
+    else await rm(path, { recursive: true, force: true });
+  }
+}
+
+// ── Command line ─────────────────────────────────────────────────────────
+
+export const USAGE = [
+  "usage: bash scripts/install.sh --public-origin <https://host> [options]",
+  "       bash scripts/install.sh --adopt",
+  "       bash scripts/install.sh --uninstall [--purge]",
+  "",
+  "options for a new install:",
+  "  --publish-mode cloudflare-access|cloudflare-tunnel   (default cloudflare-access)",
+  "  --cf-team <team name> --cf-aud <AUD tag>             (cloudflare-access)",
+  "  --single-tenant                                      (needed for cloudflare-tunnel)",
+  "  --port <port>                                        (default: the first free one from 4173)",
+  "  --state-dir <absolute folder>                        (default ~/.deckterm)",
+  "  --allowed-roots <folder,folder>                      (default: the home folder)",
+  "  --owner-email <address>                              (cloudflare-access: that account finishes setup, no token)",
+  "  --isolation                                          (per-user isolation: adds the launch broker to the root step)",
+  "  --with-backup                                        (installs the daily backup timer)",
+  "  --sudo                                               (runs the printed root step with one sudo, after showing it)",
+].join("\n");
+
+export class UsageError extends Error {}
+
+export function parseArgs(argv: string[]): InstallFlags {
+  const flags: InstallFlags = {
+    mode: "install",
+    singleTenant: false,
+    isolation: false,
+    withBackup: false,
+    sudo: false,
+    purge: false,
+  };
+  const valueFlags: Record<string, keyof InstallFlags> = {
+    "--public-origin": "publicOrigin",
+    "--publish-mode": "publishMode",
+    "--cf-team": "cfTeam",
+    "--cf-aud": "cfAud",
+    "--port": "port",
+    "--allowed-roots": "allowedRoots",
+    "--owner-email": "ownerEmail",
+    "--state-dir": "stateDir",
+  };
+  let uninstall = false;
+  let adopt = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    const eq = arg.indexOf("=");
+    const name = arg.startsWith("--") && eq > 0 ? arg.slice(0, eq) : arg;
+    if (Object.hasOwn(valueFlags, name)) {
+      const value = eq > 0 && arg.startsWith("--") ? arg.slice(eq + 1) : argv[++i];
+      if (value === undefined) throw new UsageError(name + " needs a value");
+      const key = valueFlags[name]!;
+      if (flags[key] !== undefined) throw new UsageError(name + " is given twice");
+      (flags as Record<string, unknown>)[key] = value;
+      continue;
+    }
+    switch (arg) {
+      case "--single-tenant": flags.singleTenant = true; break;
+      case "--isolation": flags.isolation = true; break;
+      case "--with-backup": flags.withBackup = true; break;
+      case "--sudo": flags.sudo = true; break;
+      case "--purge": flags.purge = true; break;
+      case "--uninstall": uninstall = true; break;
+      case "--adopt": adopt = true; break;
+      default:
+        // The argument itself is not echoed: it could be a pasted secret.
+        throw new UsageError("unknown argument (number " + (i + 1) + ")");
+    }
+  }
+  if (uninstall && adopt) throw new UsageError("--uninstall and --adopt cannot be combined");
+  flags.mode = uninstall ? "uninstall" : adopt ? "adopt" : "install";
+  return flags;
+}
+
+export type MainDeps = GatherDeps & {
+  log: (line: string) => void;
+  readLine: (prompt: string) => Promise<string | null>;
+  run?: ExecDeps["run"];
+  validate?: ExecDeps["validate"];
+  now?: () => Date;
+};
+
+export async function runInstaller(argv: string[], deps: MainDeps): Promise<number> {
+  if (argv.includes("--help") || argv.includes("-h")) {
+    deps.log(USAGE);
+    return 0;
+  }
+  let flags: InstallFlags;
+  try {
+    flags = parseArgs(argv);
+  } catch (err) {
+    deps.log("install: " + (err as Error).message);
+    deps.log(USAGE);
+    return 2;
+  }
+  if (deps.euid === 0) {
+    deps.log("install: refused: this installer never runs as root. Run it as the account DeckTerm will run under; the root step is a separate command it prints.");
+    return 1;
+  }
+  if (flags.mode === "uninstall" && flags.purge) {
+    flags.typedPath = await deps.readLine(
+      "--purge deletes the state folder (DECKTERM_STATE_DIR in ~/apps/deckterm/shared/.env) with its database.\nType that folder's path exactly to confirm: ",
+    );
+  }
+  const now = deps.now ?? (() => new Date());
+  const env = { PATH: deps.path, HOME: deps.home, LANG: "C.UTF-8", XDG_RUNTIME_DIR: deps.xdgRuntimeDir ?? "/run/user/" + deps.uid };
+  let facts = await gatherFacts(flags, deps);
+  let plan = planInstall(facts, flags, now());
+  for (const line of formatPlan(plan, facts)) deps.log(line);
+
+  if (plan.status === "root-step-needed" && flags.sudo) {
+    const command = [facts.tools.sudo!, ...plan.rootStep.argv];
+    deps.log("Running the root step with sudo, exactly as shown above:");
+    deps.log("  " + plan.rootStep.display);
+    const code = await (deps.run ?? defaultRun)(command, env);
+    if (code !== 0) {
+      deps.log("The root step stopped (exit " + code + "); nothing else was done.");
+      return 1;
+    }
+    facts = await gatherFacts(flags, deps);
+    plan = planInstall(facts, flags, now());
+    if (plan.status === "root-step-needed") {
+      deps.log("The root step ran, but the machine still is not ready:");
+      for (const why of plan.rootStep.missing) deps.log("  - " + why);
+      return 1;
+    }
+    for (const line of formatPlan(plan, facts)) deps.log(line);
+  }
+
+  if (plan.status === "refused" || plan.status === "root-step-needed") return 1;
+  if (plan.status === "nothing-to-do") return 0;
+  return executePlan(plan, { log: deps.log, run: deps.run, validate: deps.validate, env });
+}
+
+async function readLineFromStdin(prompt: string): Promise<string | null> {
+  process.stderr.write(prompt);
+  for await (const line of console) return line;
+  return null;
+}
+
+if (import.meta.main) {
+  const home = process.env.HOME ?? "";
+  const userName = (await capture(["id", "-un"], { PATH: process.env.PATH ?? "/usr/bin:/bin" })).stdout.trim();
+  const code = await runInstaller(process.argv.slice(2), {
+    path: process.env.PATH ?? "/usr/bin:/bin",
+    home: home ? resolve(home) : "",
+    user: userName,
+    uid: process.getuid?.() ?? -1,
+    euid: process.geteuid?.() ?? -1,
+    sourceDir: resolve(import.meta.dir, ".."),
+    xdgRuntimeDir: process.env.XDG_RUNTIME_DIR,
+    log: (line) => console.log(line),
+    readLine: readLineFromStdin,
+  });
+  process.exit(code);
+}
