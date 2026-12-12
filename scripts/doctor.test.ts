@@ -534,3 +534,34 @@ test("--unit: isolation off and NoNewPrivileges=yes is one note that terminals c
   await fakeSystemctl(box, unitAnswer({ files: [envFile], noNewPrivileges: "no" }));
   expect((await runDoctor(box, [envFile, "--unit", UNIT])).stdout).not.toContain("no-new-privileges");
 });
+
+// Audit item R2: a server whose health check fails answers 503 with status
+// "failing"; the doctor says so and where to read which check, instead of a
+// bare "did not answer ok".
+test("a running server that reports a failing check is a FAIL line that says where the detail is", async () => {
+  const box = await sandbox();
+  const health = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => Response.json({ status: "failing", release: "r-test" }, { status: 503 }),
+  });
+  servers.push(health);
+  await writeFile(
+    join(box.state, "runtime.json"),
+    JSON.stringify({
+      pid: process.pid,
+      host: "127.0.0.1",
+      port: health.port,
+      publishMode: "local",
+      release: "r-test",
+      startedAt: new Date().toISOString(),
+    }),
+  );
+  const envFile = join(box.root, "settings.env");
+  await writeFile(envFile, settings(box, ["DECKTERM_RUNTIME_ENV=development", `ALLOWED_FILE_ROOTS=${box.home}`]));
+  const run = await runDoctor(box, [envFile]);
+  expect(failLines(run.output)).toContain(
+    `FAIL: the server on port ${health.port} reports a failing check (HTTP 503): an administrator sees which in Setup (server-health), and the service journal names it on a [health] line`,
+  );
+  expect(run.exitCode).toBe(1);
+});

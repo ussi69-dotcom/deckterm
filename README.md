@@ -164,7 +164,10 @@ DeckTerm reads its settings from the environment; an installed server keeps them
 in its settings file (`docs/install-dedicated-server.md`, section 2), and
 `.env.example` is a commented example. The defaults below are the code's own,
 used when a variable is unset; where the installer writes another value, the
-table says so.
+table says so. Start-up checks every number and switch against its bounds and
+refuses a value it cannot read with one line naming the setting and the accepted
+form; switches take only `1` or `0`. The bounds are in
+`docs/operations-guide.md` ("Checked settings").
 
 ### Server and terminals
 
@@ -195,7 +198,9 @@ table says so.
 | `DECKTERM_TASK_PROVIDERS` | `codex,claude` | Agents tasks may use. |
 | `DECKTERM_OPERATOR_TMUX_DIR` | `/tmp/tmux-<uid>` | Folder of the operator tmux sockets listed in the Agents panel. |
 | `DECKTERM_OPERATOR_TMUX_BIN` | `/usr/bin/tmux` | tmux program of the operator sessions. |
-| `OPENCODE_WEB_DEBUG` | unset | `1` turns debug logging on. |
+| `OPENCODE_WEB_DEBUG` | unset | `1` turns debug logging on (traffic and lifecycle detail). Failures print as one error line each without it. |
+| `DECKTERM_SHUTDOWN_GRACE_MS` | `5000` | On a stop, how long DeckTerm waits for requests and database writes in flight before it exits (0 to 60000; keep it below the unit's `TimeoutStopSec`). tmux sessions are never ended by a stop. |
+| `DECKTERM_HEALTH_MIN_FREE_MB` | `512` | Free space in the state folder, in MiB, below which the health check reports a warning (`0`: no floor). A warning keeps `/api/health` at 200. |
 | `DECKTERM_RELEASE` | the release folder's `RELEASE_ID` file, else `dev` | Release identity that `/api/health` reports. |
 
 ### Sign-in and browser boundary

@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { numberSettingOrDefault } from "../settings-check";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import {
@@ -1153,12 +1154,12 @@ async function mappedHomeRefusal(
 export const BOOTSTRAP_TOKEN_FILE = "bootstrap-token";
 const DEFAULT_BOOTSTRAP_TOKEN_TTL_MS = 60 * 60 * 1000;
 
-/** The token's lifetime; not a positive number means "never expires" (as before). */
+/** The token's lifetime; 0 means "never expires" (as before). A value that
+ * is not a whole number from 0 to 30 days refuses the start
+ * (backend/settings-check.ts) and reads as the one-hour default here, never as
+ * "never expires". */
 export function bootstrapTokenTtlMs(env: FoundationEnv): number {
-  return Number.parseInt(
-    env.DECKTERM_BOOTSTRAP_TOKEN_TTL_MS || String(DEFAULT_BOOTSTRAP_TOKEN_TTL_MS),
-    10,
-  );
+  return numberSettingOrDefault(env, "DECKTERM_BOOTSTRAP_TOKEN_TTL_MS");
 }
 
 function bootstrapTokenExpiryMs(mtimeMs: number, env: FoundationEnv): number | null {

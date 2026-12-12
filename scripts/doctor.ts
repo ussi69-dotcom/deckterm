@@ -469,7 +469,15 @@ if (runtime.status === "missing") {
   try {
     const res = await fetch(url, { signal: AbortSignal.timeout(3_000) });
     const health = (await res.json().catch(() => null)) as { status?: string; release?: string } | null;
-    if (!res.ok || health?.status !== "ok") {
+    if (res.status === 503 && health?.status === "failing") {
+      // Audit item R2: a server check fails (database, state folder, tmux
+      // server or root helper). Which one is not in the health answer; it is
+      // in Setup (the server-health line, administrators only) and in the
+      // service journal on a [health] line.
+      fail(
+        `the server on port ${running.port} reports a failing check (HTTP 503): an administrator sees which in Setup (server-health), and the service journal names it on a [health] line`,
+      );
+    } else if (!res.ok || health?.status !== "ok") {
       fail(`health endpoint on port ${running.port} did not answer ok (HTTP ${res.status})`);
     } else if (running.release && health.release !== running.release) {
       fail(

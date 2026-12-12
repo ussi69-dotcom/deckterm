@@ -1,0 +1,259 @@
+import { Database } from "bun:sqlite";
+import { afterEach, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+// Graceful stop (audit of 11 December, item R2; plan note
+// docs/plans/2026-12-12-operator-visibility.md). A real child server:
+//   - on SIGTERM it closes every terminal socket with 1012 "server
+//     restarting", lets a request in flight finish, and exits 0 within
+//     DECKTERM_SHUTDOWN_GRACE_MS; tmux sessions and their rows survive;
+//   - a request that never finishes holds the exit only up to the bound;
+//   - a second signal exits at once.
+// The child's state folder is pinned to a folder of this test that does not
+// exist yet (Bun's .env auto-load would otherwise fill it in from the
+// checkout's settings file).
+
+const repo = join(import.meta.dir, "..");
+const TMUX_AVAILABLE = Boolean(Bun.which("tmux"));
+const children = new Set<Bun.Subprocess>();
+const dirs: string[] = [];
+const sockets: string[] = [];
+
+afterEach(async () => {
+  for (const child of children) {
+    child.kill("SIGKILL");
+    await child.exited.catch(() => {});
+  }
+  children.clear();
+  for (const socket of sockets.splice(0)) {
+    await Bun.spawn(["tmux", "-S", socket, "kill-server"], {
+      stdout: "ignore",
+      stderr: "ignore",
+    }).exited.catch(() => {});
+  }
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+async function freePort(): Promise<number> {
+  return await new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const address = srv.address();
+      const port = typeof address === "object" && address ? address.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+type Child = {
+  child: Bun.Subprocess<"ignore", "pipe", "pipe">;
+  port: number;
+  stateDir: string;
+  workRoot: string;
+  tmuxSocket: string;
+  output: () => string;
+};
+
+async function startChild(opts: { tmux: boolean; graceMs: number }): Promise<Child> {
+  const dir = mkdtempSync(join(tmpdir(), "dk-stop-"));
+  dirs.push(dir);
+  const stateDir = join(dir, "state");
+  const workRoot = join(dir, "work");
+  mkdirSync(workRoot);
+  const port = await freePort();
+  const tmuxSocket = join(stateDir, "tmux", `deckterm_gs${port}.sock`);
+  if (opts.tmux) sockets.push(tmuxSocket);
+  // --no-env-file: a checkout's .env must not add settings to this child.
+  const child = Bun.spawn(["bun", "--no-env-file", "run", "backend/index.ts"], {
+    cwd: repo,
+    env: {
+      HOME: process.env.HOME,
+      PATH: process.env.PATH,
+      LANG: "C.UTF-8",
+      TMPDIR: process.env.TMPDIR,
+      HOST: "127.0.0.1",
+      PORT: String(port),
+      DECKTERM_STATE_DIR: stateDir,
+      ALLOWED_FILE_ROOTS: workRoot,
+      TMUX_BACKEND: opts.tmux ? "1" : "0",
+      TMUX_SESSION_NAMESPACE: `gs${port}`,
+      CF_ACCESS_REQUIRED: "0",
+      CF_ACCESS_TEAM_NAME: "",
+      CF_ACCESS_AUD: "",
+      DECKTERM_PUBLISH_MODE: "local",
+      DECKTERM_RUNTIME_ENV: "development",
+      DECKTERM_LEGACY_NO_BOOTSTRAP: "1",
+      DECKTERM_OS_ISOLATION: "0",
+      DECKTERM_RETENTION_DISABLED: "1",
+      DECKTERM_SHUTDOWN_GRACE_MS: String(opts.graceMs),
+    },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  children.add(child);
+  let text = "";
+  const decoder = new TextDecoder();
+  for (const stream of [child.stdout, child.stderr]) {
+    void (async () => {
+      for await (const chunk of stream) text += decoder.decode(chunk);
+    })().catch(() => {});
+  }
+  for (let i = 0; i < 150; i++) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/health`, {
+        signal: AbortSignal.timeout(1000),
+      });
+      if (res.ok) break;
+    } catch {
+      // not listening yet
+    }
+    if (i === 149) throw new Error(`server never became healthy:\n${text}`);
+    await Bun.sleep(100);
+  }
+  return { child, port, stateDir, workRoot, tmuxSocket, output: () => text };
+}
+
+/** Writes the head of a PUT /api/settings and part of its body; the rest is
+ *  sent by finish(). The server is inside the request until then. */
+async function requestInFlight(port: number) {
+  const body = JSON.stringify({ settings: { "graceful.stop": "kept" } });
+  const socket = net.connect(port, "127.0.0.1");
+  await new Promise<void>((resolve, reject) => {
+    socket.once("connect", () => resolve());
+    socket.once("error", reject);
+  });
+  let response = "";
+  socket.on("data", (chunk) => {
+    response += chunk.toString("utf8");
+  });
+  const ended = new Promise<void>((resolve) => socket.on("close", () => resolve()));
+  socket.write(
+    `PUT /api/settings HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n` +
+      body.slice(0, 5),
+  );
+  await Bun.sleep(150);
+  return {
+    finish: () => socket.write(body.slice(5)),
+    response: async () => {
+      await ended;
+      return response;
+    },
+    destroy: () => socket.destroy(),
+  };
+}
+
+async function exitWithin(child: Bun.Subprocess, ms: number): Promise<number | null> {
+  return await Promise.race([
+    child.exited,
+    Bun.sleep(ms).then(() => null),
+  ]);
+}
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "SIGTERM tells the open page the server is restarting (1012), exits 0 at once when nothing is in flight, and the tmux session and its row survive",
+  async () => {
+    const h = await startChild({ tmux: true, graceMs: 3000 });
+    const created = await fetch(`http://127.0.0.1:${h.port}/api/terminals`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ cols: 80, rows: 24, cwd: h.workRoot }),
+    });
+    expect(created.status).toBe(200);
+    const { id } = (await created.json()) as { id: string };
+    const ws = new WebSocket(`ws://127.0.0.1:${h.port}/ws/terminals/${id}`);
+    const closed = new Promise<{ code: number; reason: string }>((resolve) =>
+      ws.addEventListener("close", (e) => resolve({ code: e.code, reason: e.reason })),
+    );
+    const messages: string[] = [];
+    ws.addEventListener("message", (e) => {
+      if (typeof e.data === "string") messages.push(e.data);
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener("open", () => resolve());
+      ws.addEventListener("error", () => reject(new Error("socket refused")));
+    });
+    await Bun.sleep(300);
+
+    const sentAt = Date.now();
+    h.child.kill("SIGTERM");
+    expect(await closed).toEqual({ code: 1012, reason: "server restarting" });
+    // Never an exit message: the page reconnects into the same session.
+    expect(messages.some((m) => m.includes('"type":"exit"'))).toBe(false);
+    expect(await exitWithin(h.child, 3000)).toBe(0);
+    expect(Date.now() - sentAt).toBeLessThan(3000);
+    expect(h.output()).toContain("[shutdown] SIGTERM: detaching 1 terminal(s) (tmux sessions preserved)");
+    expect(h.output()).toContain("told 1 open page(s) to reconnect; requests and writes in flight finished");
+    expect(existsSync(join(h.stateDir, "runtime.json"))).toBe(false);
+
+    const has = Bun.spawnSync(["tmux", "-S", h.tmuxSocket, "list-sessions", "-F", "#{session_name}"]);
+    expect(has.exitCode).toBe(0);
+    expect(has.stdout.toString()).toContain(id);
+    const db = new Database(join(h.stateDir, "deckterm.db"), { readonly: true });
+    try {
+      const row = db.query("SELECT status FROM terminal_sessions WHERE id = ?").get(id) as {
+        status: string;
+      } | null;
+      expect(row?.status).toBe("active");
+    } finally {
+      db.close();
+    }
+  },
+  60_000,
+);
+
+test("a request in flight when the signal arrives is finished and answered before the exit", async () => {
+  const h = await startChild({ tmux: false, graceMs: 5000 });
+  const request = await requestInFlight(h.port);
+  h.child.kill("SIGTERM");
+  await Bun.sleep(400);
+  // Still waiting for the request: not exited yet.
+  expect(await exitWithin(h.child, 10)).toBe(null);
+  request.finish();
+  const response = await request.response();
+  expect(response.split("\r\n")[0]).toBe("HTTP/1.1 200 OK");
+  expect(await exitWithin(h.child, 4000)).toBe(0);
+  expect(h.output()).toContain("requests and writes in flight finished");
+  // The write the request made is in the database.
+  const db = new Database(join(h.stateDir, "deckterm.db"), { readonly: true });
+  try {
+    const row = db
+      .query("SELECT value_json FROM user_settings WHERE key = 'graceful.stop'")
+      .get() as { value_json: string } | null;
+    expect(row?.value_json).toBe('"kept"');
+  } finally {
+    db.close();
+  }
+}, 60_000);
+
+test("a request that never finishes holds the exit only up to DECKTERM_SHUTDOWN_GRACE_MS", async () => {
+  const h = await startChild({ tmux: false, graceMs: 1500 });
+  const request = await requestInFlight(h.port);
+  const sentAt = Date.now();
+  h.child.kill("SIGTERM");
+  expect(await exitWithin(h.child, 6000)).toBe(0);
+  const took = Date.now() - sentAt;
+  expect(took).toBeGreaterThanOrEqual(1400);
+  expect(took).toBeLessThan(4500);
+  expect(h.output()).toContain("stopped waiting after 1500 ms");
+  request.destroy();
+}, 60_000);
+
+test("a second signal while waiting exits at once", async () => {
+  const h = await startChild({ tmux: false, graceMs: 20_000 });
+  const request = await requestInFlight(h.port);
+  h.child.kill("SIGTERM");
+  await Bun.sleep(300);
+  expect(await exitWithin(h.child, 10)).toBe(null);
+  const secondAt = Date.now();
+  h.child.kill("SIGINT");
+  expect(await exitWithin(h.child, 3000)).toBe(1);
+  expect(Date.now() - secondAt).toBeLessThan(2000);
+  expect(h.output()).toContain("[shutdown] second SIGINT: stopping at once");
+  expect(existsSync(join(h.stateDir, "runtime.json"))).toBe(false);
+  request.destroy();
+}, 60_000);
