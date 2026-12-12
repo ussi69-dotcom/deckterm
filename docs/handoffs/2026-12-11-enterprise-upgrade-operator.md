@@ -45,12 +45,15 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 Audit folder (briefs, reports, Codex outputs, pictures): `~/.local/state/deckterm-operator/2026-12-11-audit/`.
 
 - Listener (background task): restart after every event with `listener.cmd`. It runs when `pgrep -f "^python3 /home/deploy/.claude/bin/operator-listen --session deckterm-operator "` prints a pid.
-- Look, slice 2 (neutral colours): subagent `a1f8400562eac412a`, tree `/home/deploy/deckterm_wt/look-s02` (`feature/look-s02-neutrals`), brief `_brief-look-s02.md`, pictures `look/s02/`. Then: read the diff, gate, one picture of D2 and P2 before and after, send it with an ask; merge only after his yes; then `ack` da6e9d30. Slice 1 is on `dev`. Plan: `docs/plans/2026-12-12-session-signals-look*.md` ("Delivery record" at its end).
-- `admin-typing-policy`, design first: subagent `a6ae4b2a37a478303`, tree `/home/deploy/deckterm_wt/admin-policy` (`feature/admin-see-and-end`), brief `_brief-admin-see-and-end-design.md`; documents only. Then I settle its open points, an Opus subagent builds it, one Codex review (text only).
+- Look slice 2: built, gated, NOT merged (`feature/look-s02-neutrals`); waits for his answer to bf3954d9.
+- Look slice 3: subagent `ab73422247f1cf497`, tree `deckterm_wt/look-s03`.
+- `admin-typing-policy`: subagent `a87e03896a1e78c58` builds slices 1 to 5, tree `deckterm_wt/admin-policy`.
+- O1 fix: `feature/broker-socket-dirs` (`a1de310`) waits for one Codex review (with the admin diff) and the gate.
+- What to do when each returns: "Running work in detail" below the card.
 
 ## Open owner questions
 
-None open. Waiting on him (told 12 Dec 00:16 UTC, no question): one command, `~/.local/bin/deckterm-deploy-keys copy`, any time before the next promotion. One answer to carry out: look direction (da6e9d30: yes, 23:25 UTC, in parts, each shown on the real app before it lands); `ack` when the first part is shown. The logo answer is carried out and acknowledged.
+Open: bf3954d9 (look slice 2: `all` recommended, `green`, `no`). Waiting on him (no question): one command, `~/.local/bin/deckterm-deploy-keys copy`, before the next promotion. One answer to carry out: look direction (da6e9d30: yes, 23:25 UTC, in parts, each shown on the real app before it lands); `ack` when the first part is shown. The logo answer is carried out and acknowledged.
 
 All 15 audit proposals are approved and taken by me; the list and their state are below the card. Exact wording: `upkeep votes --scope project:deckterm --json`.
 
@@ -90,6 +93,16 @@ bun x tsc --noEmit
 Private instance: memory note `private-instance-recipe`.
 
 <!-- recovery-card-end -->
+
+## Running work in detail (12 Dec 2026, 00:45 UTC)
+
+Trees are under `/home/deploy/deckterm_wt/`.
+
+- Look, slice 2 (neutral colours): built and gated on `feature/look-s02-neutrals` (`bb61ded`, tree `/home/deploy/deckterm_wt/look-s02`), NOT merged: picture and question bf3954d9 sent 00:42 UTC. On `all`: merge into `dev`, push, `ack`, then `ack` da6e9d30. On `green`: put the green fill back on the primary button (tokens `--primary-fill*`, `--primary-ink`; the five extra buttons follow), gate, merge. On `no`: leave it unmerged and ask what to change.
+- Look, slice 3 (IDE shell colours to tokens): subagent `ab73422247f1cf497` in `/home/deploy/deckterm_wt/look-s03` (`feature/look-s03-ide`, stacked on slice 2), brief `_brief-look-s03.md`, pictures `look/s03/`. Slices 3 to 5 are shown to him together.
+- `admin-typing-policy`: design and plan committed on `feature/admin-see-and-end` (`6155f4b`, tree `/home/deploy/deckterm_wt/admin-policy`); subagent `a87e03896a1e78c58` builds slices 1 to 5 there (brief `_brief-admin-see-and-end-build.md`, report `admin-see-and-end-build-report.md`). Then: read the diff, gate, ONE Codex review (text only) of it together with the broker fix, then slices 6 and 7.
+- O1 fix: `feature/broker-socket-dirs` (`a1de310`, tree `/home/deploy/deckterm_wt/broker-dirs`), nine test cases, waits for that Codex review and the gate; then merge. The installed broker on this host changes only when `install-broker.sh` runs again (his word; promotion checklist).
+
 
 ## Relaunch command
 
