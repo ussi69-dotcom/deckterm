@@ -47,11 +47,18 @@ bash scripts/install.sh --public-origin https://<public host name> \
 
 First the installer looks at the machine and lists **every** problem it finds at
 once, before it writes anything. On a new machine it usually stops at the root
-step and prints it, for example:
+step and prints it. Without `--isolation` the root script needs nothing else
+from the release, so the printed step first copies that one file to a place only
+root can write; read the copy, then run it:
 
 ```bash
-sudo bash /path/to/deckterm/scripts/install-root.sh --user <service account>
+sudo install -o root -g root -m 0700 /path/to/deckterm/scripts/install-root.sh /root/deckterm-install-root.sh
+sudo less /root/deckterm-install-root.sh
+sudo bash /root/deckterm-install-root.sh --user <service account>
 ```
+
+This way the file root runs is the file you read: the service account can change
+its own checkout, but not the copy in `/root`.
 
 The root step (`scripts/install-root.sh`) does exactly this, and nothing else:
 
@@ -65,9 +72,12 @@ The root step (`scripts/install-root.sh`) does exactly this, and nothing else:
 4. only with `--isolation`: runs `scripts/broker/install-broker.sh` for per-user
    isolation.
 
-It is safe to run twice. Read it, run it as root, then run `install.sh` again
-with the same options. Or add `--sudo`: the installer then shows that one command
-and runs it with `sudo`, and runs nothing else as root.
+It is safe to run twice. After it, run `install.sh` again with the same options.
+Or add `--sudo`: the installer then shows the command and runs the script with
+one `sudo` straight from its own checkout, and runs nothing else as root. Use
+`--sudo` only where the service account is already trusted with root (it must
+be allowed to run `sudo` anyway): for such an account its own checkout is no new
+way to root; for any other account, copy the script as above.
 
 With `--isolation` the root step installs programs that root will run, so it
 must run from a copy of the release that only root can write: the script, the
@@ -124,6 +134,9 @@ Bun read such values differently, and no setting needs them); a port, state
 folder or unit that another install uses; and anything left from an earlier
 install. To register an install that was set up by hand, use `--adopt`: it
 records the install in `install.json` and writes nothing into its state folder.
+From then on `--uninstall` treats it as the installer's own: `--adopt` followed by
+`--uninstall` removes that install's unit, links and release folders (never its
+state folder, which must not lie inside them).
 
 ### Remove it
 
@@ -131,10 +144,16 @@ records the install in `install.json` and writes nothing into its state folder.
 bash scripts/install.sh --uninstall
 ```
 
-stops and removes the unit, the backup timer and the release folders, and keeps
-the state folder and the settings file. `--uninstall --purge` deletes those too,
-but only after you type the state folder's path back exactly. It removes only an
-install the installer made (one with `install.json`).
+stops the service (and refuses when the account's systemd cannot be reached, when
+the service is still running afterwards, or while a backup runs), then removes the
+unit, the release folders and, when the installer installed them, the backup
+timer files. It keeps the state folder and the settings file, and records that in
+`~/apps/deckterm/shared/uninstalled.json`. `--uninstall --purge` (right away, or
+later from that record) deletes those too, but only after you type the state
+folder's path back exactly, and only when that path has no link in it, is a
+folder this account owns and is still the one the settings file names. It removes
+only an install the installer made or registered (`install.json`), and it refuses
+a record it does not understand.
 
 ## 2. Install by hand
 

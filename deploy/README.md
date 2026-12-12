@@ -32,9 +32,12 @@ the driver's built-in defaults. A second run says "Nothing to do".
 
 The few steps that need root are in one script, `scripts/install-root.sh`: the
 packages `tmux curl rsync`, lingering for the account, the needrestart exemption,
-and with `--isolation` the launch broker. The installer prints the exact command;
-an administrator runs it once (or the installer runs it with `sudo` when given
-`--sudo`, after showing it). Options, removal (`--uninstall`, `--purge`) and
+and with `--isolation` the launch broker. Without `--isolation` the installer
+prints two commands: copy that one script to `/root/deckterm-install-root.sh`
+(only root can write there), then, after reading the copy, run it as root. With
+`--sudo` the installer runs the script straight from its own checkout with one
+`sudo`, after showing it; use that only where the service account is already
+trusted with root. Options, removal (`--uninstall`, `--purge`) and
 registering an existing install (`--adopt`): `docs/install-dedicated-server.md`.
 
 With `--isolation`, the root step installs programs that root will run, so

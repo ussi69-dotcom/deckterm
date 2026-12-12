@@ -2,10 +2,18 @@
 # DeckTerm root step (installer plan, slice 8; design section 3.2 item 4).
 #
 # This is the only part of a DeckTerm install that needs root. scripts/install.sh
-# (run as the service account, never as root) prints this command with its
-# arguments; an administrator reads this file and runs it once:
+# (run as the service account, never as root) prints how to run it; an
+# administrator runs it once. Without --isolation this one file is all it
+# needs, so the printed step copies it first to a place only root can write,
+# and the administrator reads and runs that copy:
 #
-#   sudo bash scripts/install-root.sh --user <service account> [--isolation]
+#   sudo install -o root -g root -m 0700 <tree>/scripts/install-root.sh /root/deckterm-install-root.sh
+#   sudo bash /root/deckterm-install-root.sh --user <service account>
+#
+# With --isolation it must run from a copy of the whole release that only root
+# can write (see check_root_owned_tree below):
+#
+#   sudo bash /usr/local/src/deckterm/scripts/install-root.sh --user <service account> --isolation
 #
 # It does exactly this, and nothing else:
 #   1. installs the distribution packages tmux, curl and rsync with apt-get,
@@ -87,12 +95,18 @@ if [[ ! "$uid" =~ ^[0-9]+$ ]] || [[ "$uid" -eq 0 ]]; then
   refuse "the account $account has user id 0; DeckTerm never runs as root"
 fi
 
-script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
-broker_dir="$script_dir/broker"
-broker_installer="$broker_dir/install-broker.sh"
-self="$script_dir/$(basename "${BASH_SOURCE[0]}")"
-if [[ "$isolation" -eq 1 && ! -f "$broker_installer" ]]; then
-  refuse "--isolation needs scripts/broker/install-broker.sh next to this script"
+# Without --isolation, steps 1 to 3 read nothing from the release tree, so a
+# copy of this one file works on its own: the installer's printed root step
+# copies it to /root/deckterm-install-root.sh first. The tree is looked at only with
+# --isolation.
+if [[ "$isolation" -eq 1 ]]; then
+  script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+  broker_dir="$script_dir/broker"
+  broker_installer="$broker_dir/install-broker.sh"
+  self="$script_dir/$(basename "${BASH_SOURCE[0]}")"
+  if [[ ! -f "$broker_installer" ]]; then
+    refuse "--isolation needs scripts/broker/install-broker.sh next to this script"
+  fi
 fi
 
 # With --isolation, root installs programs from this tree and runs them, so
@@ -103,12 +117,19 @@ fi
 # can see the refusal too. Without --isolation, steps 1 to 3 read nothing from
 # the tree and this check does not run.
 isolation_copy="per-user isolation installs programs that root will run, so the root step must run from a copy of the release that only root can write: fetch the release as root into a root-owned folder (for example /usr/local/src/deckterm), check it there, and run that copy's scripts/install-root.sh with the same arguments"
+# Every file install-broker.sh installs or runs, checked by name besides the
+# walk below (a test keeps this list and that script in step).
+broker_files=(install-broker.sh deckterm-broker deckterm-capture deckterm-fs-helper broker.json)
 check_root_owned() {
-  local path=$1 owner mode
+  local path=$1 info owner mode
   if [[ -L "$path" ]]; then
     refuse "$path is a link; $isolation_copy"
   fi
-  read -r owner mode < <(stat -c '%u %a' -- "$path")
+  if ! info=$(stat -c '%u %a' -- "$path"); then
+    refuse "the owner and mode of $path cannot be read; $isolation_copy"
+  fi
+  owner=${info%% *}
+  mode=${info##* }
   if [[ "$owner" != "0" ]]; then
     refuse "$path is not owned by root; $isolation_copy"
   fi
@@ -117,11 +138,28 @@ check_root_owned() {
   fi
 }
 check_root_owned_tree() {
-  local entry dir
+  local name listing odd entry dir
   check_root_owned "$self"
-  while IFS= read -r -d '' entry; do
-    check_root_owned "$entry"
-  done < <(find "$broker_dir" -mindepth 1 -print0)
+  for name in "${broker_files[@]}"; do
+    if [[ ! -f "$broker_dir/$name" ]]; then
+      refuse "$broker_dir/$name is missing; $isolation_copy"
+    fi
+    check_root_owned "$broker_dir/$name"
+  done
+  # The listing is taken first and find must succeed: a find that fails
+  # midway (an unreadable folder) would otherwise end the walk early unseen.
+  if ! odd=$(find "$broker_dir" -mindepth 1 -name $'*\n*' -print -quit); then
+    refuse "$broker_dir cannot be listed completely; $isolation_copy"
+  fi
+  if [[ -n "$odd" ]]; then
+    refuse "a name in $broker_dir contains a line break; $isolation_copy"
+  fi
+  if ! listing=$(find "$broker_dir" -mindepth 1 -printf '%p\n'); then
+    refuse "$broker_dir cannot be listed completely; $isolation_copy"
+  fi
+  while IFS= read -r entry; do
+    [[ -z "$entry" ]] || check_root_owned "$entry"
+  done <<<"$listing"
   dir=$broker_dir
   while true; do
     check_root_owned "$dir"
