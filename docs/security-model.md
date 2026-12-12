@@ -702,8 +702,9 @@ sent to a browser.
 past 16 MiB on disk it frees all but the newest 8 MiB with a punched hole (the file keeps its size and every
 offset; the freed part reads as zeros), through the same descriptor it checked. The numbers are constants of the
 root-owned program, so the person cannot change them, and the server setting `DECKTERM_PIPE_LOG_MAX_MB` does not
-apply. The server moves a reader that is more than 8 MiB behind to the newest MiB, so it does not read the freed
-part; a few zeros read in a race are plain text to every reader of a pipe chunk. A terminal opened before the root
+apply. The server moves a reader that is more than 8 MiB behind to the newest MiB, checks again after each read that
+what it read cannot have been freed meanwhile (else it moves again), and drops any partial escape it carried from
+before such a skip; zeros would be plain text to every reader of a pipe chunk anyway. A terminal opened before the root
 helper of this release was installed keeps the old program, and so an unbounded log, until it is closed. Design:
 `docs/plans/2026-12-12-isolated-pipe-log-bound-design.md`.
 

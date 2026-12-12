@@ -39,3 +39,12 @@ How each new test was seen to fail before the change:
 - A capture process started before the upgrade keeps the old code until its terminal is closed (design, "After an
   upgrade"); nothing re-arms it.
 - A person can still fill the disk on purpose by writing their own log directly (design, "Limits").
+
+## Fix round 1 (outside review)
+
+- `readPipeDelta` checks the descriptor's size again after each read; a chunk that may hold bytes freed during the
+  read is thrown away (twice at most). Seam for tests: `pipeFs` in `BrokeredTmuxBackendOptions`.
+- `TmuxPipeDelta.skipped`; `readTmuxPipeDeltaOnce` drops the pipe's partial escapes after a skip.
+- Tests: three in `backend/services/brokered-tmux-backend.test.ts` (a race freeing the head between fstat and read;
+  a writer outrunning every read; `skipped` set only on a skip), one in `backend/brokered-runtime-sync.test.ts` (a
+  split marker and notification join without a skip and are dropped after one).

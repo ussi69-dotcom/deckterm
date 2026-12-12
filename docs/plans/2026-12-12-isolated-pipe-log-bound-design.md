@@ -76,9 +76,17 @@ reads, the server falls behind and the part it has not read yet may be freed. Tw
    long. This needed a fix: `BrokeredTmuxBackend.readPipeDelta` now moves a reader that is further behind than
    `BROKERED_PIPE_KEEP_BYTES` (8 MiB, equal to `KEEP_BYTES`; a test compares them) to the newest 1 MiB. Only a
    flood puts a reader that far behind, and what it skips is output of that flood; the reader is at the end after
-   that read. A reader within the newest 8 MiB reads every byte as before. A read can still meet a few zeros when the
-   writer punches between the reader's `fstat` and its read; that is case 1. Tests in
-   `backend/services/brokered-tmux-backend.test.ts`.
+   that read. A reader within the newest 8 MiB reads every byte as before. The writer can add output and punch between
+   the reader's `fstat` and its read, so after each read the reader asks `fstat` again on the same descriptor:
+   the writer frees only `[0, sizeThen - 8 MiB)` with `sizeThen` no larger than the size seen after the read, so a
+   chunk that starts within the newest 8 MiB of that size was never freed before it was read. A chunk that starts
+   further back is thrown away and the reader moves to the newest MiB; after two such reads it returns nothing at the
+   new offset. Tests in `backend/services/brokered-tmux-backend.test.ts` (a seam, `pipeFs`, lets a test change the
+   file between the calls).
+3. *A skip is a gap.* The delta says it skipped (`skipped` on `TmuxPipeDelta`), and `readTmuxPipeDeltaOnce` in
+   `server.ts` then drops every partial escape carried from the pipe (the shell-marker carry, the notification
+   parser's carry and pending kitty notification, the window-title carry), so none is completed by unrelated bytes.
+   Test in `backend/brokered-runtime-sync.test.ts`.
 
 Side effect: a terminal attached again after more than 8 MiB of output while detached resumes at the newest MiB
 instead of replaying the old output for its markers; the first attach of a log over 8 MiB starts at its end.
