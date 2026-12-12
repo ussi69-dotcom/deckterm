@@ -70,7 +70,7 @@ fi
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 source_dir=${SOURCE_DIR:-$(pwd)}
-deploy_root=${DEPLOY_ROOT:-/home/deploy/apps/deckterm}
+deploy_root=${DEPLOY_ROOT:-$HOME/apps/deckterm}
 releases_dir=${RELEASES_DIR:-"${deploy_root}/releases"}
 current_link=${CURRENT_LINK:-"${deploy_root}/current"}
 previous_link=${PREVIOUS_LINK:-"${deploy_root}/previous"}
@@ -98,8 +98,8 @@ release_dir=""
 release_created=0
 promoted=0
 
-if [[ -z "$bun_bin" ]] && [[ -x /home/deploy/.bun/bin/bun ]]; then
-  bun_bin=/home/deploy/.bun/bin/bun
+if [[ -z "$bun_bin" ]] && [[ -n "${HOME:-}" ]] && [[ -x "$HOME/.bun/bin/bun" ]]; then
+  bun_bin="$HOME/.bun/bin/bun"
 fi
 if [[ -z "$bun_bin" || ! -x "$bun_bin" ]]; then
   echo "bun binary not found" >&2

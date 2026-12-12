@@ -1,78 +1,82 @@
-# Deploy Layout
+# Deploy layout and release delivery
 
-This is the current release model for DeckTerm.
+## In plain words
 
-The repository now uses:
+This folder holds the files a DeckTerm server is built from: the systemd user
+units, the needrestart exemption and example configurations for Cloudflare
+Tunnel and nginx. A server is installed with `scripts/install.sh`
+(`docs/install-dedicated-server.md`), which lays everything out as the first
+section below shows, and is upgraded and rolled back with `scripts/upgrade.sh`
+and `scripts/rollback.sh`. The last part, "Deploy Main", describes how this
+project delivers its own production server from GitHub Actions; an installer of
+the product does not need it.
 
-- `feature/*` for scoped work
-- `dev` for integration
-- `main` for production
+## The installer's layout
 
-Production is deployed from GitHub Actions into immutable release directories. It does not run from a mutable live checkout.
+DeckTerm runs as an ordinary account on the server (the service account), never
+as root. Everything lives under that account's home folder (`~`):
+
+```text
+~/apps/deckterm/
+├── releases/<release id>/   one folder per installed release, never changed after install
+├── current -> releases/<release id>    the release the service runs
+├── previous -> releases/<release id>   the release before it, for rollback
+├── incoming/<version>/      a release archive unpacked by upgrade.sh, removed when it ends
+└── shared/
+    ├── .env                 the settings file (mode 0600), kept across upgrades
+    ├── install.json         written by the installer: release, ports, unit, publish mode, tmux, created files
+    ├── uninstalled.json     left by a plain --uninstall
+    └── schema-contracts/    one small JSON file per release
+~/.config/systemd/user/
+├── deckterm.service         the service unit, copied unchanged from deploy/systemd/
+├── deckterm-backup.service  with --with-backup: the daily backup
+└── deckterm-backup.timer
+~/.deckterm/                 the state folder: database, setup token file, tmux sockets, backups
+```
+
+The release id is the content of a release archive's `VERSION` file, or for a
+checkout the version in `package.json` followed by the short commit. The schema
+contracts are small JSON snapshots that tell a rollback whether an older release
+can use a newer database.
 
 ## Install on a new server
 
-On a new Linux server with systemd, one command sets DeckTerm up in the layout
-below. Run it as the service account (the ordinary account DeckTerm runs under,
-never root), from a checkout or an unpacked release:
+On a Linux server with systemd, one command sets DeckTerm up in this layout. Run
+it as the service account, from a checkout or an unpacked release:
 
 ```bash
 bash scripts/install.sh --public-origin https://<public host name> \
   --cf-team <team name> --cf-aud <Access audience tag>
 ```
 
-It lists every problem with the machine at once before it writes anything. When
-it is ready, it writes `shared/.env` (mode 0600) and checks it with DeckTerm's
-own start-up check, copies `deploy/systemd/deckterm.service` and enables it,
-installs the first release with the release driver's `--first-install` (below),
-records the install in `shared/install.json` and prints the address to open and
-the command that shows the one-time setup token. It always passes the driver
-`DEPLOY_ROOT` (`~/apps/deckterm`) and every other location, so nothing depends on
-the driver's built-in defaults. A second run says "Nothing to do".
+It lists every problem with the machine at once before it writes anything. The
+few steps that need root are in one script, `scripts/install-root.sh` (the
+packages `tmux curl rsync`, lingering for the account, the needrestart
+exemption, and with `--isolation` the root helper of per-user isolation), which
+the installer prints for an administrator to run. When the machine is ready it
+writes `shared/.env` and checks it with DeckTerm's own start-up check, copies
+`deploy/systemd/deckterm.service` and enables it, installs the first release with
+the release driver's `--first-install` (below), records the install in
+`shared/install.json`, and prints the address to open and the command that shows
+the one-time setup token. It always passes the driver `DEPLOY_ROOT`
+(`~/apps/deckterm`) and every other location, so nothing depends on the
+driver's built-in defaults. A second run says "Nothing to do".
 
-The few steps that need root are in one script, `scripts/install-root.sh`: the
-packages `tmux curl rsync`, lingering for the account, the needrestart exemption,
-and with `--isolation` the launch broker. Without `--isolation` the installer
-prints two commands: copy that one script to `/root/deckterm-install-root.sh`
-(only root can write there), then, after reading the copy, run it as root. With
-`--sudo` the installer runs the script straight from its own checkout with one
-`sudo`, after showing it; use that only where the service account is already
-trusted with root. Options, removal (`--uninstall`, `--purge`) and
-registering an existing install (`--adopt`): `docs/install-dedicated-server.md`.
+Options, the root step, the first owner, backups, upgrade, rollback, removal
+(`--uninstall`, `--purge`) and registering an existing install (`--adopt`):
+`docs/install-dedicated-server.md`.
 
-With `--isolation`, the root step installs programs that root will run, so
-`install-root.sh` refuses unless it runs from a copy of the release that only
-root can write (the script, `scripts/broker` and everything in it, and every
-folder above it: owned by root, not writable by group or others). Fetch the
-release as root into a root-owned folder such as `/usr/local/src/deckterm`,
-check it there, and run that copy's `scripts/install-root.sh`. The installer
-refuses `--sudo` for this root step, because only a person can make that copy.
+## Upgrade and rollback on an installed server
 
-The sections below describe the same layout and files for a manual install.
-
-## Server layout
-
-DeckTerm runs as an ordinary account on the server (the service account), not as
-root. Everything lives under that account's home folder (`~`):
-
-```text
-~/apps/deckterm/
-├── releases/<release-id>/   one folder per installed version, never changed after install
-├── current -> releases/<release-id>    the version the service runs
-├── previous -> releases/<release-id>   the version before it, for rollback
-└── shared/
-    ├── .env                 the settings file (mode 0600), kept across upgrades
-    ├── install.json         written by the installer: version, ports, unit name, publish mode, tmux path
-    └── schema-contracts/    one small JSON file per release
-~/.deckterm/                 the state folder: database, setup token file, tmux sockets
-```
-
-The schema contracts are inert JSON snapshots used to decide whether an older
-release can safely ignore a newer database schema (rollback).
-
-The owner's first production server predates this layout: Deploy Main reaches it
-through the `DEPLOY_ROOT` repository variable (see below), and its units were
-installed by hand.
+`scripts/upgrade.sh` checks a published release archive (checksum, provenance
+attestation, every name in it), unpacks it into `incoming/<version>` and hands it
+to the running release's driver, which backs up the database, tries the new
+release on the trial port and switches `current` only when it answers.
+`scripts/rollback.sh` switches back to a release still in `releases/` when the
+older release can use the current database. Both read the port, the trial port
+and the unit from `shared/install.json`. Commands: section 4 and 5 of
+`docs/install-dedicated-server.md`; every step: section 8 of
+`docs/upgrade-and-backup-runbook.md`.
 
 ## The service unit
 
@@ -100,7 +104,7 @@ Two lines in the unit are load-bearing for persistent sessions:
 service) and the `Environment=PATH=` line (the agent command-line tools in
 `~/.local/bin`). Pair the unit with `deploy/needrestart/deckterm.conf` so
 unattended upgrades never restart it — see `docs/install-dedicated-server.md`
-§4b. The Setup panel's wizard shows this same file.
+section 9.2. The Setup panel's wizard shows this same file.
 
 ### Hardening
 
@@ -139,9 +143,9 @@ kills every process in a unit's control group on stop, so the tmux server and al
 its shells die with the backend on *any* restart.
 
 That includes restarts nobody asked for. On Ubuntu, `needrestart` restarts
-services automatically after a shared-library security upgrade; on 2026-08-26 a
-`libcurl` update did exactly that and destroyed three live sessions, one of them
-eighteen minutes into an unattended job. The backend's shutdown line says
+services automatically after a shared-library security upgrade; a `libcurl`
+update once did exactly that and ended every live session, one of them in the
+middle of an unattended job. The backend's shutdown line says
 `(tmux sessions preserved)` — with the server inside the cgroup, that is false.
 
 `deckterm-tmux.service` puts the server in its own control group, so restarting,
@@ -209,111 +213,40 @@ race the unit loses on a cold boot.
 
 ### needrestart
 
-The new unit is itself a restart target after a libc or libevent upgrade — the
-same failure through a new door. On Ubuntu, exempt both units:
+The tmux unit is itself a restart target after a libc or libevent upgrade, the
+same failure through a new door. The shipped exemption
+`deploy/needrestart/deckterm.conf`, which the installer's root step writes to
+`/etc/needrestart/conf.d/deckterm.conf`, covers `deckterm.service`,
+`deckterm-tmux.service` and a development unit `deckterm-dev.service`. On a server
+set up without the root step:
 
 ```bash
-printf '$nrconf{override_rc}->{qr(^deckterm)} = 0;\n1;\n' \
-  | sudo tee /etc/needrestart/conf.d/deckterm.conf
+sudo install -m 0644 deploy/needrestart/deckterm.conf /etc/needrestart/conf.d/deckterm.conf
 ```
 
-The `^deckterm` prefix covers `deckterm.service` and `deckterm-tmux.service`.
-The cost is that both keep an old library mapped until restarted deliberately.
+The cost is that these units keep an old library mapped until they are restarted
+deliberately.
 
 ## State backups
 
-A host set up by the installer uses the user-unit pair
+A server set up by the installer uses the user-unit pair
 `deploy/systemd/deckterm-backup.{service,timer}`: `%h` paths, a private umask
 (`UMask=0077`), the verified backup wrapper `scripts/backup-state.sh` of the
 current release, once a day, and a missed day is caught up at the next start.
-Copy both files unchanged to `~/.config/systemd/user/`, then run
-`systemctl --user daemon-reload` and
-`systemctl --user enable --now deckterm-backup.timer`. The state folder in
-`deckterm-backup.service` must match `DECKTERM_STATE_DIR` in the settings file.
-The installer's `--with-backup` does this, and when the install uses another
+The installer's `--with-backup` installs them; when the install uses another
 state folder than `~/.deckterm` it adds the drop-in
-`~/.config/systemd/user/deckterm-backup.service.d/state-folder.conf`, which names
-that folder (and nothing else from the settings file).
+`~/.config/systemd/user/deckterm-backup.service.d/state-folder.conf`, which
+names that folder (and nothing else from the settings file). To add them later,
+copy both files unchanged to `~/.config/systemd/user/`, then run
+`systemctl --user daemon-reload` and
+`systemctl --user enable --now deckterm-backup.timer`. The service sets
+`BUN_BIN=%h/.bun/bin/bun`, because the account's own systemd does not put
+`~/.bun/bin` on a unit's `PATH`; the wrapper takes Bun from `BUN_BIN`, else from
+`PATH`, else from `~/.bun/bin/bun`. Section 3 of `docs/install-dedicated-server.md`
+shows how to run, check and restore a backup.
 
-The files under `ops/systemd/` describe the owner's current production host:
-production uses `deckterm-backup.{service,timer}` and development uses the
-separate `deckterm-backup-dev.{service,timer}` pair. None of them is installed by
-deployment.
-
-## GitHub configuration
-
-### Required secrets of the `production` environment
-
-The deploy job runs in the GitHub environment `production`, which accepts runs from the `main` branch only. Keep the
-deploy secrets in that environment, not at repository level: a workflow on any other branch then cannot read them.
-
-- `DEPLOY_HOST`
-- `DEPLOY_USER`
-- `DEPLOY_SSH_KEY`
-- `DEPLOY_KNOWN_HOSTS`: the server's public host keys under the alias `deckterm-prod`, one line per key type. The
-  job accepts only these keys and never asks the network who the server is. Produce the lines on the server itself,
-  from its own host-key files:
-
-  ```bash
-  for f in /etc/ssh/ssh_host_*_key.pub; do awk '{print "deckterm-prod", $1, $2}' "$f"; done
-  ```
-
-  When the server's host keys change, update this secret first, or the deploy refuses to connect.
-
-Moving secrets that still sit at repository level: store the copies in the environment first (an environment secret
-wins over a repository secret of the same name), deploy once from `main`, check production, and only then delete the
-repository-level copies. Until they are deleted, a workflow on any branch can still read them.
-
-Every action in the workflows is pinned to a commit, with its version in a comment. To update one, look up the commit
-of the new version tag and change both.
-
-### Required repository variables
-
-- `ENABLE_PROD_DEPLOY=1`
-- `DEPLOY_PORT` default `22`
-- `DEPLOY_ROOT` default `/home/deploy/apps/deckterm`
-- `PROD_PORT` default `4173`
-- `PROD_CANDIDATE_PORT` default `4273`
-- `PROD_SERVICE` default `deckterm.service`
-
-### Recommended branch protection
-
-- `dev`
-  - PR required
-  - required checks: `unit`, `smoke-e2e`, `isolation-e2e`
-- `main`
-  - PR required
-  - required checks: `unit`, `smoke-e2e`, `isolation-e2e` (the last one proves that one person cannot reach
-    another person's files and terminals)
-  - at least one approval
-
-Helper:
-
-```bash
-GITHUB_PERSONAL_ACCESS_TOKEN=... \
-bash scripts/configure_github_branch_protection.sh
-```
-
-## Deployment flow
-
-`Deploy Main` performs:
-
-1. verify the exact `main` commit
-2. package it as a release artifact
-3. upload it to the server
-4. unpack into `/home/deploy/apps/deckterm/incoming/<sha>`
-5. invoke the deploy driver and safety tools from the active reviewed release, with the
-   incoming directory passed as `SOURCE_DIR`
-6. copy into `/home/deploy/apps/deckterm/prod/releases/<sha>`
-7. install dependencies in the release
-8. create a serialized, hashed and integrity-checked production-state backup
-9. restore that backup into a private candidate state/capture/tmux namespace
-10. start a direct Bun preflight process on `PROD_CANDIDATE_PORT`
-11. require exact candidate release identity and `preflight: true`
-12. stop the candidate and verify additive rollback schema compatibility
-13. remove the private candidate state, then repoint `current`
-14. restart `deckterm.service`
-15. verify exact live release identity on `4173`
+The files under `ops/systemd/` describe this project's own servers and are not
+for an installed server. None of them is installed by a deployment.
 
 ## First install on an empty server
 
@@ -401,7 +334,105 @@ release folder `releases/<release-id>`, the contract `shared/schema-contracts/<r
 release id: the folder and file names carry the id, and `current` must point at `releases/<release-id>`. Leave
 the state folder alone unless the service is known never to have started.
 
-## Hardening Notes
+## This project's own delivery path: Deploy Main
+
+This part describes how the DeckTerm project itself delivers its production
+server. An installer of the product does not use it: an installed server moves
+to a new release with `scripts/upgrade.sh`.
+
+### Branches and promotion
+
+- `feature/*` (also `fix/*`, `chore/*`) for scoped work
+- `dev` for integration, checked on the development instance
+- `main` for production
+
+1. merge feature work into `dev`
+2. check it on the development instance
+3. promote `dev` to `main` (the "Promote Dev To Main" workflow opens or updates
+   the pull request)
+4. the "Deploy Main" workflow verifies and rolls out every push to `main`
+
+### What Deploy Main does
+
+`.github/workflows/deploy-main.yml` runs on every push to `main` and by hand
+(with a ref that must already be on `main`). Its first job, verify-and-package,
+runs the push-notification and unit tests, starts DeckTerm and runs the smoke
+browser tests, and packages the commit with `git archive`. Its deploy job runs
+only when the repository variable `ENABLE_PROD_DEPLOY` is `1`, in the GitHub
+environment `production`:
+
+1. copy the archive to the server over SSH, with the server's host key pinned
+2. unpack it into `<DEPLOY_ROOT>/incoming/<commit>`
+3. refuse when the active release has no reviewed driver yet
+   (`<DEPLOY_ROOT>/prod/current/scripts/release-state.ts`)
+4. run the active release's `scripts/deploy_release.sh` with
+   `DEPLOY_ROOT=<DEPLOY_ROOT>/prod`, `SHARED_ENV=<DEPLOY_ROOT>/shared/prod.env`
+   and the incoming folder as `SOURCE_DIR`
+
+The driver then copies the release into `<DEPLOY_ROOT>/prod/releases/<commit>`,
+installs its dependencies, makes a checked backup of the production state,
+restores it into a private candidate folder, starts the candidate on the
+candidate port in a validation-only mode, requires the exact release identity,
+stops it, checks that the previous release can still use the migrated schema,
+then repoints `current`, restarts the service and checks the live release
+identity on the service port. A failed promotion restores `current` and
+`previous`.
+
+### Secrets of the `production` environment
+
+The deploy job runs in the GitHub environment `production`, which accepts runs from the `main` branch only. Keep the
+deploy secrets in that environment, not at repository level: a workflow on any other branch then cannot read them.
+
+- `DEPLOY_HOST`
+- `DEPLOY_USER`
+- `DEPLOY_SSH_KEY`
+- `DEPLOY_KNOWN_HOSTS`: the server's public host keys under the alias `deckterm-prod`, one line per key type. The
+  job accepts only these keys and never asks the network who the server is. Produce the lines on the server itself,
+  from its own host-key files:
+
+  ```bash
+  for f in /etc/ssh/ssh_host_*_key.pub; do awk '{print "deckterm-prod", $1, $2}' "$f"; done
+  ```
+
+  When the server's host keys change, update this secret first, or the deploy refuses to connect.
+
+Moving secrets that still sit at repository level: store the copies in the environment first (an environment secret
+wins over a repository secret of the same name), deploy once from `main`, check production, and only then delete the
+repository-level copies. Until they are deleted, a workflow on any branch can still read them.
+
+Every action in the workflows is pinned to a commit, with its version in a comment. To update one, look up the commit
+of the new version tag and change both.
+
+### Repository variables
+
+| Variable | Used for | When unset |
+|---|---|---|
+| `ENABLE_PROD_DEPLOY` | `1` turns the deploy job on | the job reports that deploy is disabled |
+| `DEPLOY_PORT` | SSH port | `22` |
+| `DEPLOY_ROOT` | the folder on the server that holds `incoming/`, `prod/` and `shared/prod.env` | a fixed folder of one account; always set it |
+| `PROD_PORT` | the service port | `4173` |
+| `PROD_CANDIDATE_PORT` | the candidate's port | `4273` |
+| `PROD_SERVICE` | the user unit to restart | `deckterm.service` |
+
+### Branch protection
+
+`scripts/configure_github_branch_protection.sh` applies it (it needs
+`GITHUB_PERSONAL_ACCESS_TOKEN` or `GITHUB_TOKEN`):
+
+```bash
+GITHUB_PERSONAL_ACCESS_TOKEN=<token> bash scripts/configure_github_branch_protection.sh
+```
+
+For both `dev` and `main` it requires the checks `unit`, `smoke-e2e` and
+`isolation-e2e` (the last proves that one person cannot reach another person's
+files and terminals) on a branch that is up to date, changes through a pull
+request, resolved conversations, and no force pushes or branch deletions; stale
+approvals are dismissed. The rules do not bind repository administrators
+(`enforce_admins` off). `main` needs one approval and `dev` none
+(`MAIN_REVIEW_COUNT` and `DEV_REVIEW_COUNT` change that). The CI job
+`fresh-install` is not a required check.
+
+### Hardening of the delivery chain
 
 The deploy chain currently includes these important fixes:
 
@@ -422,19 +453,12 @@ The deploy chain currently includes these important fixes:
 - `rollback_release.sh` refuses a target that is already the running release instead of
   restarting it and reporting a rollback
 
-## Promotion flow
-
-1. merge feature work into `dev`
-2. validate on `4174`
-3. promote `dev` to `main`
-4. let `Deploy Main` handle verification and rollout
-
-## Rollback
+### Rolling back the production server
 
 ```bash
-DEPLOY_ROOT=/home/deploy/apps/deckterm/prod \
+DEPLOY_ROOT=<DEPLOY_ROOT>/prod \
 SYSTEMD_SERVICE=deckterm.service \
-bash /home/deploy/apps/deckterm/prod/current/scripts/rollback_release.sh
+bash <DEPLOY_ROOT>/prod/current/scripts/rollback_release.sh
 ```
 
-For broader operational details, see [docs/operations-guide.md](/home/deploy/deckterm_dev/docs/operations-guide.md).
+For broader operational details, see [docs/operations-guide.md](../docs/operations-guide.md).

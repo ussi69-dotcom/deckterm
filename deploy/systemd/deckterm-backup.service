@@ -12,5 +12,7 @@ Type=oneshot
 UMask=0077
 Environment=DECKTERM_STATE_DIR=%h/.deckterm
 Environment=DECKTERM_BACKUP_KEEP=7
+# The account's own systemd does not put ~/.bun/bin on a unit's PATH.
+Environment=BUN_BIN=%h/.bun/bin/bun
 ExecStart=%h/apps/deckterm/current/scripts/backup-state.sh
 NoNewPrivileges=true

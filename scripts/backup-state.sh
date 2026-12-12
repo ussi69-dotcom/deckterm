@@ -16,12 +16,17 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DECKTERM_STATE_DIR="${DECKTERM_STATE_DIR:-$HOME/.deckterm}"
 export DECKTERM_STATE_DIR
 
-BUN_BIN="${BUN_BIN:-$(command -v bun || true)}"
-if [[ -z "$BUN_BIN" ]] && [[ -x /home/deploy/.bun/bin/bun ]]; then
-  BUN_BIN=/home/deploy/.bun/bin/bun
+# Bun: BUN_BIN when set, else bun on PATH, else ~/.bun/bin/bun of the account
+# running this (where the documented install command puts it).
+BUN_BIN="${BUN_BIN:-}"
+if [[ -z "$BUN_BIN" ]]; then
+  BUN_BIN="$(command -v bun || true)"
+fi
+if [[ -z "$BUN_BIN" ]] && [[ -n "${HOME:-}" ]] && [[ -x "$HOME/.bun/bin/bun" ]]; then
+  BUN_BIN="$HOME/.bun/bin/bun"
 fi
 if [[ -z "$BUN_BIN" || ! -x "$BUN_BIN" ]]; then
-  echo "FAIL: bun is not on PATH" >&2
+  echo "FAIL: bun not found: set BUN_BIN, put bun on PATH, or install it as ~/.bun/bin/bun" >&2
   exit 1
 fi
 

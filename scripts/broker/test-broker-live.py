@@ -1,12 +1,13 @@
-import os, pty, select, sys, time
+import os, pty, pwd, select, sys, time
 
 DUID = os.popen("id -u dtbroker1").read().strip()
 DGID = os.popen("id -g dtbroker1").read().strip()
+DHOME = pwd.getpwnam("dtbroker1").pw_dir
 BR = "/usr/local/lib/deckterm/deckterm-broker"
 session = "term_ptytest01"
 argv = ["sudo", "-n", BR, "spawn", "--session", session,
         "--username", "dtbroker1", "--uid", DUID, "--gid", DGID,
-        "--cwd", "/home/dtbroker1", "--profile", "pty", "--cols", "80", "--rows", "24"]
+        "--cwd", DHOME, "--profile", "pty", "--cols", "80", "--rows", "24"]
 
 pid, fd = pty.fork()
 if pid == 0:

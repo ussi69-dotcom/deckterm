@@ -1,7 +1,7 @@
 // Replaces the Web Push (VAPID) key pair in a DeckTerm environment file
 // without printing either key half's secret part:
 //
-//   bun scripts/rotate-vapid-keys.ts /home/deploy/apps/deckterm/shared/prod.env
+//   bun scripts/rotate-vapid-keys.ts ~/apps/deckterm/shared/.env
 //
 // It keeps every other line, writes a mode-600 backup of the old file next to
 // it, swaps the file in atomically, and prints only the backup path and the

@@ -75,13 +75,20 @@ export function genCert(dir: string): { certPath: string; keyPath: string } {
   return { certPath, keyPath };
 }
 
+/** The runner's own home folder; never a guessed account path. */
+function requireHome(): string {
+  const home = process.env.HOME;
+  if (!home || !home.startsWith("/")) throw new Error("HOME must be set to an absolute folder");
+  return home;
+}
+
 /** Base env every SUT boot gets — nothing inherited from the parent. */
 function baseEnv(overrides: Record<string, string>): Record<string, string> {
   return {
     PATH:
       process.env.PATH ??
       "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-    HOME: process.env.HOME ?? "/home/deploy",
+    HOME: requireHome(),
     LANG: "C.UTF-8",
     ...overrides,
   };

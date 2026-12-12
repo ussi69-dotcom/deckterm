@@ -385,6 +385,29 @@ step("07", async () => {
   baseUrl = "http://127.0.0.1:" + parsed.port;
   check((await unitProperty("ActiveState")) === "active", UNIT + " is not active after the install");
   await waitForHealth(baseUrl, 20_000);
+  // --with-backup: the timer is installed, enabled and waiting, and one run of
+  // the backup service ends with exit 0 and leaves a backup set that the
+  // release's own restore tool verifies.
+  const timer = "deckterm-backup.timer";
+  const backup = "deckterm-backup.service";
+  const enabled = await as(["systemctl", "--user", "is-enabled", timer], { quiet: true });
+  check(enabled.out.trim() === "enabled", timer + " is " + JSON.stringify(enabled.out.trim()) + ", not enabled");
+  const waiting = await as(["systemctl", "--user", "is-active", timer], { quiet: true });
+  check(waiting.out.trim() === "active", timer + " is " + JSON.stringify(waiting.out.trim()) + ", not active");
+  const ran = await as(["systemctl", "--user", "start", backup], { timeoutMs: 90_000 });
+  check(ran.code === 0, "systemctl --user start " + backup + " exited " + ran.code);
+  const props = await as(["systemctl", "--user", "show", "-p", "ConditionResult", "-p", "Result", "-p", "ExecMainStatus", backup], { quiet: true });
+  const prop = (name: string) => (props.out.split("\n").find((line) => line.startsWith(name + "=")) ?? "").slice(name.length + 1).trim();
+  check(prop("ConditionResult") === "yes", backup + " was skipped by its conditions (ConditionResult=" + prop("ConditionResult") + ")");
+  check(prop("Result") === "success" && prop("ExecMainStatus") === "0", backup + " ended with Result=" + prop("Result") + ", exit " + prop("ExecMainStatus"));
+  const listed = await as(["find", home(".deckterm", "backups"), "-maxdepth", "1", "-type", "f", "-name", "deckterm-*.manifest.json"], { quiet: true });
+  const manifests = listed.out.split("\n").map((line) => line.trim()).filter(Boolean);
+  check(manifests.length === 1, "the backup run left " + manifests.length + " manifest(s) in ~/.deckterm/backups, not 1");
+  const verified = await as(
+    [home(".bun", "bin", "bun"), "--no-env-file", home("apps", "deckterm", "current", "scripts", "restore-state.ts"), "verify", manifests[0]!],
+    { cwd: me().home },
+  );
+  check(verified.code === 0, "restore-state.ts verify refused the backup the timer's service made (exit " + verified.code + ")");
 });
 
 step("08", async () => {

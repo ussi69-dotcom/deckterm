@@ -4,13 +4,18 @@
 # - protect hostname deckterm.example.com
 # - copy the Access application AUD into CF_ACCESS_AUD
 # - send traffic only to the local DeckTerm listener
+#
+# Replace <home> with the absolute home folder of the account that runs
+# cloudflared, and <tunnel id> with the tunnel's id. Use DeckTerm's own port
+# (PORT in the settings file; the installer prints it, the first free one
+# from 4173).
 
 tunnel: deckterm
-credentials-file: /home/deploy/.cloudflared/deckterm.json
+credentials-file: <home>/.cloudflared/<tunnel id>.json
 
 ingress:
   - hostname: deckterm.example.com
-    service: http://127.0.0.1:4174
+    service: http://127.0.0.1:4173
     originRequest:
       connectTimeout: 30s
       noHappyEyeballs: true
