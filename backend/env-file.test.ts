@@ -1,8 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, stat, symlink, writeFile, chmod, readdir } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, symlink, writeFile, chmod, readdir, chown, lstat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  EnvFileValueError,
+  ownershipChange,
   formatEnvAssignment,
   formatEnvValue,
   parseEnvFile,
@@ -181,4 +183,98 @@ test("the writer creates a new file 0600, keeps an existing file's mode, follows
   await writeEnvFileUpdates(link, { C: "3" });
   expect(await readFile(existing, "utf8")).toBe("A=1\nB=2\nC=3\n");
   expect((await readdir(dir)).sort()).toEqual(["existing.env", "fresh.env", "link.env"]);
+});
+
+// --- Review fixes (B2, B3, B4, B7) ---------------------------------------
+
+test("an update after a continued line and a blank line does not join the new setting to that line (B3)", () => {
+  const next = updateEnvContent("X=ok\\\n\n", { NEW_ONE: "1" });
+  expect(parseEnvFile(next).values).toEqual(Object.assign(Object.create(null), { X: "ok", NEW_ONE: "1" }));
+});
+
+test("a file that ends inside an open quote is refused and nothing is written (B3)", async () => {
+  expect(() => updateEnvContent("A='unterminated\n", { B: "1" })).toThrow(EnvFileValueError);
+  const dir = await tempDir();
+  const envFile = join(dir, "open.env");
+  await writeFile(envFile, "A='unterminated\n");
+  await expect(writeEnvFileUpdates(envFile, { B: "1" })).rejects.toThrow(EnvFileValueError);
+  expect(await readFile(envFile, "utf8")).toBe("A='unterminated\n");
+  expect(await readdir(dir)).toEqual(["open.env"]);
+});
+
+test("names such as __proto__, constructor and toString are kept as settings (B4)", () => {
+  const parsed = parseEnvFile("__proto__=a\nconstructor=b\ntoString=c\nHOST=127.0.0.1\n");
+  expect(Object.getPrototypeOf(parsed.values)).toBe(null);
+  for (const [key, value] of [["__proto__", "a"], ["constructor", "b"], ["toString", "c"]]) {
+    expect(Object.hasOwn(parsed.values, key)).toBe(true);
+    expect(parsed.values[key]).toBe(value);
+  }
+  const merged = { ...parsed.values };
+  expect(Object.hasOwn(merged, "__proto__")).toBe(true);
+  const updates = Object.fromEntries([["__proto__", "x y"], ["toString", "z"]]);
+  const next = updateEnvContent("__proto__=a\nconstructor=b\n", updates);
+  const back = parseEnvFile(next).values;
+  expect([back["__proto__"], back.constructor, back.toString]).toEqual(["x y", "b", "z"]);
+});
+
+test("ownership decision: same owner and group change nothing; a different group asks for the original's (B2)", () => {
+  expect(ownershipChange({ uid: 1, gid: 2 }, { uid: 1, gid: 2 })).toBe(null);
+  expect(ownershipChange({ uid: 1, gid: 3 }, { uid: 1, gid: 2 })).toEqual({ uid: 1, gid: 3 });
+  expect(ownershipChange(null, { uid: 1, gid: 2 })).toBe(null);
+});
+
+const otherGroup = (process.getgroups?.() ?? []).find((gid) => gid !== process.getgid?.());
+
+test.skipIf(otherGroup === undefined)(
+  "a file in another of the account's groups keeps that group and its mode after an update (B2; skipped when the account has only its primary group)",
+  async () => {
+    const dir = await tempDir();
+    const envFile = join(dir, "group.env");
+    await writeFile(envFile, "A=1\n");
+    await chown(envFile, process.getuid!(), otherGroup!);
+    await chmod(envFile, 0o640);
+    await writeEnvFileUpdates(envFile, { B: "2" });
+    const after = await stat(envFile);
+    expect(after.gid).toBe(otherGroup!);
+    expect(after.uid).toBe(process.getuid!());
+    expect(after.mode & 0o777).toBe(0o640);
+    expect(await readFile(envFile, "utf8")).toBe("A=1\nB=2\n");
+  },
+);
+
+test.skipIf(otherGroup === undefined)(
+  "when the owner and group cannot be kept the write is refused, the original is untouched and no temporary file is left (B2)",
+  async () => {
+    const dir = await tempDir();
+    const envFile = join(dir, "group.env");
+    await writeFile(envFile, "A=1\n");
+    await chown(envFile, process.getuid!(), otherGroup!);
+    await chmod(envFile, 0o640);
+    const failingChown = async () => {
+      throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+    };
+    await expect(writeEnvFileUpdates(envFile, { B: "2" }, { chown: failingChown })).rejects.toThrow(
+      /owner and group could not be kept/,
+    );
+    expect(await readFile(envFile, "utf8")).toBe("A=1\n");
+    expect((await stat(envFile)).gid).toBe(otherGroup!);
+    expect(await readdir(dir)).toEqual(["group.env"]);
+  },
+);
+
+test("a link whose target does not exist is refused, and the link stays a link (B7)", async () => {
+  const dir = await tempDir();
+  const link = join(dir, "link.env");
+  await symlink(join(dir, "missing-target.env"), link);
+  await expect(writeEnvFileUpdates(link, { A: "1" })).rejects.toThrow(/create the target first/);
+  expect((await lstat(link)).isSymbolicLink()).toBe(true);
+  expect(await readdir(dir)).toEqual(["link.env"]);
+});
+
+test("a missing plain path is still created 0600 (B7)", async () => {
+  const dir = await tempDir();
+  const envFile = join(dir, "new.env");
+  await writeEnvFileUpdates(envFile, { A: "1" });
+  expect((await lstat(envFile)).isFile()).toBe(true);
+  expect((await stat(envFile)).mode & 0o777).toBe(0o600);
 });

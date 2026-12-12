@@ -230,3 +230,83 @@ test("a runtime.json whose process is gone is reported and its port is not probe
   expect(run.output).toContain(`process ${gone.pid}) is not running, so no port was probed`);
   expect(probes).toBe(0);
 });
+
+// --- Review fixes (B1, B4, B5, B6) ---------------------------------------
+
+test("a PATH in the settings file is never used to run a program: a tmux found there is not run, and the doctor says the version was not checked (B1)", async () => {
+  const box = await sandbox();
+  const marker = join(box.root, "ran");
+  const fileBin = join(box.root, "file-bin");
+  await mkdir(fileBin);
+  await fakeTool(fileBin, "tmux", `touch ${marker}; echo "tmux 3.8"`);
+  await fakeTool(fileBin, "cloudflared", `touch ${marker}`);
+  const envFile = join(box.root, "settings.env");
+  await writeFile(
+    envFile,
+    settings(box, ["DECKTERM_RUNTIME_ENV=development", "TMUX_BACKEND=1", `PATH=${fileBin}`, `ALLOWED_FILE_ROOTS=${box.home}`]),
+  );
+  const run = await runDoctor(box, [envFile]);
+  expect(await Bun.file(marker).exists()).toBe(false);
+  expect(run.stdout).toMatch(/^WARN: the settings file sets PATH/m);
+  expect(run.stdout).toMatch(/tmux version was not checked/);
+  expect(failLines(run.stdout)).not.toContainEqual(expect.stringContaining("tmux is not installed"));
+});
+
+test("an unclosed quote that swallows the next lines prints neither the host nor what it swallowed, and names the setting and its line (B5)", async () => {
+  const box = await sandbox();
+  const envFile = join(box.root, "settings.env");
+  await writeFile(
+    envFile,
+    [
+      `DECKTERM_STATE_DIR=${box.state}`,
+      "DECKTERM_PUBLISH_MODE=cloudflare-tunnel",
+      "TRUSTED_ORIGINS=https://deckterm.example.test",
+      'HOST="127.0.0.1',
+      "API_TOKEN=fake-token-zz91",
+      "PORT=4291",
+      "",
+    ].join("\n"),
+  );
+  const run = await runDoctor(box, [envFile]);
+  expect(run.output).not.toContain("fake-token-zz91");
+  expect(run.stdout).toContain("host=(value not shown)");
+  expect(failLines(run.stdout)).toContainEqual(
+    expect.stringMatching(/^FAIL: HOST \(line 4\) .*quote is probably not closed/),
+  );
+  expect(run.exitCode).toBe(1);
+});
+
+test("names such as __proto__, constructor and toString in the settings file do not break the doctor (B4)", async () => {
+  const box = await sandbox();
+  const envFile = join(box.root, "settings.env");
+  await writeFile(
+    envFile,
+    settings(box, ["DECKTERM_RUNTIME_ENV=development", "__proto__=x", "constructor=y", "toString=z", "API_TOKEN__proto__=q"]),
+  );
+  const run = await runDoctor(box, [envFile]);
+  expect(run.output).not.toMatch(/TypeError|is not a function/);
+  expect(run.stdout).toContain("state_folder=from DECKTERM_STATE_DIR");
+});
+
+for (const [label, answer] of [
+  ["names no release", { status: "ok" }],
+  ["names another release", { status: "ok", release: "someone-else" }],
+] as const) {
+  test(`a health answer that ${label}, while runtime.json names one, is another program on that port: FAIL (B6)`, async () => {
+    const box = await sandbox();
+    const other = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json(answer) });
+    servers.push(other);
+    await writeFile(
+      join(box.state, "runtime.json"),
+      JSON.stringify({ pid: process.pid, host: "127.0.0.1", port: other.port, publishMode: "local", release: "r-test", startedAt: "" }),
+    );
+    const envFile = join(box.root, "settings.env");
+    await writeFile(envFile, settings(box, ["DECKTERM_RUNTIME_ENV=development", `ALLOWED_FILE_ROOTS=${box.home}`]));
+    const run = await runDoctor(box, [envFile]);
+    expect(failLines(run.stdout)).toContainEqual(
+      expect.stringMatching(new RegExp(`^FAIL: another program answers on port ${other.port}`)),
+    );
+    expect(run.stdout).not.toContain("OK: health endpoint responded");
+    expect(run.exitCode).toBe(1);
+  });
+}

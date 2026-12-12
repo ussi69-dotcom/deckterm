@@ -944,3 +944,40 @@ test("the Setup wizard writes the settings file in systemd's quoting, and a valu
   expect(payload.report.config.allowedFileRoots).toEqual([roots]);
   expect(await Bun.file(marker).exists()).toBe(false);
 });
+
+test("a value that swallowed the next lines through an unclosed quote is shown nowhere in the Setup report, and the report names the setting and its line (review B5)", async () => {
+  clearInheritedDoctorEnv();
+  const dir = await createTempDir(".deckterm-onboarding-open-quote-");
+  const envFile = join(dir, ".env");
+  await writeFile(
+    envFile,
+    [
+      "DECKTERM_PUBLISH_MODE=cloudflare-tunnel",
+      "TRUSTED_ORIGINS=https://deckterm.example.test",
+      'HOST="127.0.0.1',
+      "API_TOKEN=fake-token-zz92",
+      "PORT=4291",
+      "",
+    ].join("\n"),
+  );
+  // The real command-line doctor, so its output (kept in the report) is
+  // checked too.
+  process.env.DECKTERM_DOCTOR_SCRIPT = join(import.meta.dir, "..", "scripts", "doctor.sh");
+  process.env.DECKTERM_DOCTOR_ENV = envFile;
+
+  const { createWebApp } = await import("./server");
+  const res = await createWebApp().fetch(
+    new Request("http://deckterm.test/api/onboarding/doctor"),
+  );
+  expect(res.status).toBe(200);
+  const text = await res.text();
+  expect(text).not.toContain("fake-token-zz92");
+  const payload = JSON.parse(text);
+  expect(payload.config.host).toBe("");
+  expect(payload.checks).toContainEqual(
+    expect.objectContaining({
+      status: "failed",
+      message: expect.stringMatching(/^HOST \(line 3\) .*quote is probably not closed/),
+    }),
+  );
+});

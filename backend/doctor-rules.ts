@@ -88,3 +88,10 @@ export function portDiffersMessage(configured: string, running: string): string 
 export const TMUX_MISSING_MESSAGE = "TMUX_BACKEND=1 but tmux is not installed";
 export const TMUX_BACKEND_OFF_MESSAGE =
   "TMUX_BACKEND is disabled; terminal sessions will not survive server restarts";
+
+/** A setting whose value spans lines (read with systemd's rules): almost
+ *  always an unclosed quote that swallowed the following lines. The value is
+ *  never shown. */
+export function multiLineValueMessage(key: string, line: number): string {
+  return `${key} (line ${line}) has a value that runs over several lines; a quote is probably not closed, so the lines after it are part of this value. Close the quote`;
+}

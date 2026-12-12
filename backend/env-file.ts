@@ -24,7 +24,8 @@
 // value such as $(command) or `command` is only text.
 
 import { randomBytes } from "node:crypto";
-import { chmod, open, readFile, realpath, rename, stat, unlink } from "node:fs/promises";
+import { lstat, open, readFile, realpath, rename, stat, unlink } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
 export type EnvFileEntry = {
@@ -44,7 +45,9 @@ export type EnvFileIgnoredLine = {
 };
 
 export type ParsedEnvFile = {
-  /** What systemd hands the service: the last assignment of each name. */
+  /** What systemd hands the service: the last assignment of each name. An
+   *  object without a prototype, so names such as __proto__ or toString are
+   *  ordinary settings. */
   values: Record<string, string>;
   /** Every valid assignment in file order (duplicates included). */
   entries: EnvFileEntry[];
@@ -77,7 +80,7 @@ export function parseEnvFile(content: string): ParsedEnvFile {
     | "COMMENT"
     | "COMMENT_ESCAPE";
 
-  const values: Record<string, string> = {};
+  const values: Record<string, string> = Object.create(null);
   const entries: EnvFileEntry[] = [];
   const ignored: EnvFileIgnoredLine[] = [];
 
@@ -306,50 +309,112 @@ export function updateEnvContent(
     next = next.slice(0, r.start) + r.text + next.slice(r.end);
   }
 
+  // Line breaks at the end are kept as they are (a blank line can be what
+  // ends a continued line); one is added only when the text has none.
+  if (next && !next.endsWith("\n")) next += "\n";
   if (pending.size > 0) {
-    next = next.replace(/\n*$/, "");
     const added = [...pending].map(([key, value]) => formatEnvAssignment(key, value));
-    next = next ? `${next}\n${added.join("\n")}\n` : `${added.join("\n")}\n`;
-  } else if (next && !next.endsWith("\n")) {
-    next += "\n";
+    next += `${added.join("\n")}\n`;
+  }
+
+  // Check the result the way systemd will read it: every updated name has
+  // exactly its new value and every other name keeps its old one.
+  const before = parseEnvFile(content).values;
+  const after = parseEnvFile(next).values;
+  const names = new Set([...Object.keys(before), ...Object.keys(after), ...Object.keys(updates)]);
+  for (const name of names) {
+    const expected = Object.hasOwn(updates, name) ? updates[name] : before[name];
+    if (after[name] !== expected) {
+      throw new EnvFileValueError(
+        `the settings file cannot be updated safely: after the change ${name} would not read back as intended (the file probably ends inside an unfinished quoted value or a continued line); fix the file by hand first, nothing was written`,
+      );
+    }
   }
   return next;
 }
 
+/** The owner and group a replacement file must be given so that it matches
+ *  the file it replaces, or null when they already match (or there was no
+ *  file). */
+export function ownershipChange(
+  original: { uid: number; gid: number } | null,
+  created: { uid: number; gid: number },
+): { uid: number; gid: number } | null {
+  if (!original) return null;
+  if (original.uid === created.uid && original.gid === created.gid) return null;
+  return { uid: original.uid, gid: original.gid };
+}
+
 /**
  * Applies updateEnvContent to a file and replaces it atomically: a new file
- * in the same folder, then a rename. An existing file keeps its mode (a link
- * is followed, so the file it points to is the one replaced); a new file is
- * created 0600 because it may hold sign-in settings.
+ * in the same folder, then a rename.
+ * - An existing file keeps its mode, owner and group; when the owner and group
+ *   cannot be given to the new file, nothing is written.
+ * - A link is followed, so the file it points to is the one replaced; a link
+ *   whose target does not exist is refused (the rename would replace the link).
+ * - A missing plain path is created 0600, because it may hold sign-in settings.
  */
 export async function writeEnvFileUpdates(
   path: string,
   updates: Record<string, string>,
+  io: {
+    /** For tests: how the new file gets the original's owner and group. */
+    chown?: (handle: FileHandle, uid: number, gid: number) => Promise<void>;
+  } = {},
 ): Promise<void> {
   let target = path;
   let content = "";
   let mode = 0o600;
-  try {
-    target = await realpath(path);
+  let original: { uid: number; gid: number } | null = null;
+  const link = await lstat(path).catch((err: any) => {
+    if (err?.code === "ENOENT") return null;
+    throw err;
+  });
+  if (link?.isSymbolicLink()) {
+    try {
+      target = await realpath(path);
+    } catch (err: any) {
+      if (err?.code === "ENOENT") {
+        throw new EnvFileValueError(
+          "the settings path is a link to a file that does not exist; create the target first",
+        );
+      }
+      throw err;
+    }
+  }
+  if (link) {
     content = await readFile(target, "utf8");
-    mode = (await stat(target)).mode & 0o777;
-  } catch (err: any) {
-    if (err?.code !== "ENOENT") throw err;
+    const info = await stat(target);
+    mode = info.mode & 0o777;
+    original = { uid: info.uid, gid: info.gid };
   }
   const next = updateEnvContent(content, updates);
   const temp = join(
     dirname(target),
     `.${basename(target)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
   );
+  const chown =
+    io.chown ?? ((handle: FileHandle, uid: number, gid: number) => handle.chown(uid, gid));
   const handle = await open(temp, "wx", 0o600);
   try {
-    await handle.writeFile(next, "utf8");
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  try {
-    await chmod(temp, mode);
+    try {
+      await handle.writeFile(next, "utf8");
+      const created = await handle.stat();
+      const change = ownershipChange(original, { uid: created.uid, gid: created.gid });
+      if (change) {
+        try {
+          await chown(handle, change.uid, change.gid);
+        } catch (err) {
+          throw new EnvFileValueError(
+            `the settings file's owner and group could not be kept (${err instanceof Error ? err.message : String(err)}); nothing was written`,
+          );
+        }
+      }
+      await handle.chmod(mode);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
     await rename(temp, target);
   } catch (err) {
     await unlink(temp).catch(() => {});

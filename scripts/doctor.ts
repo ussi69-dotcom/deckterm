@@ -30,6 +30,7 @@ import { delimiter, join, resolve } from "node:path";
 import { parseEnvFile } from "../backend/env-file";
 import {
   isLoopbackBindHost,
+  shownHost,
   shownMode,
   validateStartupConfig,
 } from "../backend/startup-config";
@@ -38,6 +39,7 @@ import {
   TMUX_BACKEND_OFF_MESSAGE,
   TMUX_MISSING_MESSAGE,
   isPlaceholderValue,
+  multiLineValueMessage,
   portDiffersMessage,
   problemMessage,
   settingPresence,
@@ -110,7 +112,8 @@ function processIsRunning(pid: number): boolean {
 }
 
 // --- The settings file, as data -------------------------------------------
-let fileValues: Record<string, string> = {};
+let fileValues: Record<string, string> = Object.create(null);
+let fileEntries: Array<{ key: string; value: string; line: number }> = [];
 let fileKeys: string[] = [];
 let fileFound = false;
 let fileUnreadable = false;
@@ -118,6 +121,7 @@ let ignoredLines: Array<{ line: number; reason: string }> = [];
 try {
   const parsed = parseEnvFile(await readFile(settingsFile, "utf8"));
   fileValues = parsed.values;
+  fileEntries = parsed.entries;
   fileKeys = [...new Set(parsed.entries.map((entry) => entry.key))];
   ignoredLines = parsed.ignored;
   fileFound = true;
@@ -125,7 +129,16 @@ try {
   fileUnreadable = err?.code !== "ENOENT";
 }
 
-const values: Record<string, string | undefined> = { ...inherited, ...fileValues };
+// No prototype: a setting named __proto__ or toString is an ordinary name.
+const values: Record<string, string | undefined> = Object.assign(
+  Object.create(null),
+  inherited,
+  fileValues,
+);
+// Programs are run only from the doctor's own PATH. A PATH in the settings
+// file is used to look a program up, never to run one.
+const ownPath = inherited.PATH || "";
+const fileSetsPath = Object.hasOwn(fileValues, "PATH");
 const host = values.HOST || "127.0.0.1";
 const portText = values.PORT || "4174";
 const portValid = /^\d{1,5}$/.test(portText) && Number(portText) <= 65535;
@@ -134,7 +147,7 @@ const mode = values.DECKTERM_PUBLISH_MODE || "";
 
 console.log("DeckTerm doctor");
 console.log(`settings_file=${settingsFile}`);
-console.log(`host=${host}`);
+console.log(`host=${shownHost(host)}`);
 console.log(`port=${portValid ? portText : "(value not shown: it is not a port number)"}`);
 console.log(`publish_mode=${shownMode(mode || "local")}`);
 
@@ -157,6 +170,17 @@ for (const ignored of ignoredLines) {
   );
 }
 if (!portValid) fail("PORT is not a port number from 0 to 65535");
+// A value with a line break almost always means a quote that is not closed
+// and swallowed the following lines (which may hold a secret): name the
+// setting and its line, never the value.
+for (const entry of fileEntries) {
+  if (/[\r\n]/.test(entry.value)) fail(multiLineValueMessage(entry.key, entry.line));
+}
+if (fileSetsPath) {
+  warn(
+    "the settings file sets PATH: the service gets that PATH only if its unit passes this file, and the doctor runs no program found through it (tools are only looked up there)",
+  );
+}
 
 // --- Configuration: the start-up check ------------------------------------
 for (const problem of validateStartupConfig(values, { host, port: portValid ? port : 0 })) {
@@ -193,8 +217,12 @@ if (mode === "direct") {
 if (values.TMUX_BACKEND === "1") {
   const tmux = await findOnPath("tmux", values.PATH);
   if (!tmux) fail(TMUX_MISSING_MESSAGE);
-  else {
-    const verdict = tmuxVersionVerdict(await commandOutput(tmux, ["-V"], values.PATH || ""));
+  else if (fileSetsPath) {
+    warn(
+      "tmux version was not checked: tmux was found through the PATH the settings file sets, and the doctor does not run programs found that way",
+    );
+  } else {
+    const verdict = tmuxVersionVerdict(await commandOutput(tmux, ["-V"], ownPath));
     if (!verdict) warn("could not read the tmux version (tmux -V printed something unexpected); DeckTerm needs tmux 3.4 or newer");
     else if (verdict.status === "failed") fail(verdict.message);
     else ok(verdict.message);
@@ -252,9 +280,9 @@ if (runtime.status === "missing") {
     const health = (await res.json().catch(() => null)) as { status?: string; release?: string } | null;
     if (!res.ok || health?.status !== "ok") {
       fail(`health endpoint on port ${running.port} did not answer ok (HTTP ${res.status})`);
-    } else if (running.release && health.release && health.release !== running.release) {
+    } else if (running.release && health.release !== running.release) {
       fail(
-        `the server answering on port ${running.port} runs another release than the one that wrote ${RUNTIME_FILE}; it is not this server`,
+        `another program answers on port ${running.port}: its health answer does not name release ${running.release}, which ${RUNTIME_FILE} records, so it is not this server`,
       );
     } else {
       ok(`health endpoint responded on port ${running.port}${health.release ? ` (release ${health.release})` : ""}`);

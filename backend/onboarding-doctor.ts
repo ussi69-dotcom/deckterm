@@ -12,11 +12,12 @@ import {
 } from "./service-lifecycle";
 import { buildPathRedactor } from "./services/path-visibility";
 import type { BrokerHandshakeResult } from "./services/broker-client";
-import { parseEnvContent, writeEnvFileUpdates } from "./env-file";
+import { parseEnvFile, writeEnvFileUpdates } from "./env-file";
 import { PUBLISH_MODES, validateStartupConfig } from "./startup-config";
 import {
   TMUX_BACKEND_OFF_MESSAGE,
   TMUX_MISSING_MESSAGE,
+  multiLineValueMessage,
   portDiffersMessage,
   problemMessage,
   tmuxVersionVerdict,
@@ -312,12 +313,25 @@ async function readSettingsValues({
 }): Promise<{
   envFileExists: boolean;
   values: Record<string, string | undefined>;
+  /** Settings in the file whose value spans lines (an unclosed quote). */
+  multiLine: Array<{ key: string; line: number }>;
 }> {
+  // No prototype: a setting named __proto__ or toString is an ordinary name.
+  const values: Record<string, string | undefined> = Object.assign(
+    Object.create(null),
+    env,
+  );
   try {
-    const fileValues = parseEnvContent(await readFile(envFile, "utf8"));
-    return { envFileExists: true, values: { ...env, ...fileValues } };
+    const parsed = parseEnvFile(await readFile(envFile, "utf8"));
+    return {
+      envFileExists: true,
+      values: Object.assign(values, parsed.values),
+      multiLine: parsed.entries
+        .filter((entry) => /[\r\n]/.test(entry.value))
+        .map(({ key, line }) => ({ key, line })),
+    };
   } catch {
-    return { envFileExists: false, values: { ...env } };
+    return { envFileExists: false, values, multiLine: [] };
   }
 }
 
@@ -333,7 +347,12 @@ async function readEnvConfig({
     env,
   });
 
-  const value = (key: string, fallback = "") => envValues[key] ?? fallback;
+  // A value that spans lines is never shown (it may hold what an unclosed
+  // quote swallowed); settingsChecks reports the setting and its line.
+  const value = (key: string, fallback = "") => {
+    const found = envValues[key] ?? fallback;
+    return /[\r\n]/.test(found) ? "" : found;
+  };
 
   const trustedOrigins = splitCsv(value("TRUSTED_ORIGINS"));
 
@@ -1213,7 +1232,10 @@ async function settingsChecks({
   runtime?: { host: string; port: number } | null;
 }): Promise<DoctorCheck[]> {
   const checks: DoctorCheck[] = [];
-  const { values } = await readSettingsValues({ envFile, env });
+  const { values, multiLine } = await readSettingsValues({ envFile, env });
+  for (const { key, line } of multiLine) {
+    checks.push(createConfigCheck("failed", multiLineValueMessage(key, line)));
+  }
   const mode = values.DECKTERM_PUBLISH_MODE || "";
   if (!Object.hasOwn(PUBLISH_MODES, mode)) {
     const port = Number.parseInt(config.port, 10);

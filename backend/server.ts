@@ -23,6 +23,7 @@ import { acquireStateOwnership } from "./services/state-ownership";
 import {
   formatStartupWarnings,
   isLoopbackBindHost,
+  shownHost,
   StartupConfigError,
   validateStartupConfig,
 } from "./startup-config";
@@ -14027,7 +14028,7 @@ async function startOwnedWebServer(
     },
   });
 
-  console.log(`🚀 DeckTerm running at http://${host}:${port}`);
+  console.log(`🚀 DeckTerm running at http://${shownHost(host)}:${port}`);
   // Installer plan slice 5: record what this server is really bound to, so
   // the status answer and both doctors report the real port. runtime.json
   // (0600, replaced atomically) holds no secret and no token.
@@ -14054,7 +14055,8 @@ async function startOwnedWebServer(
   {
     const state = await getFoundationState();
     if (!isBootstrapComplete(state)) {
-      const origin = TRUSTED_ORIGINS[0] || `http://${host}:${server.port}`;
+      const origin =
+        TRUSTED_ORIGINS[0] || `http://${shownHost(host)}:${server.port}`;
       if (state.bootstrap.mode === "env_admin") {
         console.log(
           `[setup] first owner not created yet: open ${origin} and sign in as ${state.bootstrap.expectedEmail} to finish setup`,
