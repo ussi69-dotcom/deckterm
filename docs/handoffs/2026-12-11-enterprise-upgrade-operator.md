@@ -1,14 +1,14 @@
 ---
 status: active
 updated: 2026-12-12
-next: land look slice 1, show slice 2 before it merges; write the plan for reaching the company server from outside (he chose the Microsoft gate) with a short test for IT; then O6, O1, admin-typing-policy and the queue.
+next: show look slice 2 (neutral colours) before it merges; review the admin see-and-end design and build it; then O1, the installer and the queue.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (12 Dec 2026, 00:20 UTC):** Phase 1 is closed (report `docs/audits/2026-12-11-project-upgrade.md`; the S, M and R numbers are its items). `origin/main` = `b834134` (production, untouched). Phase 2: `dev` = `758a06c` holds the three plans, the security batch, the operator alert, the first-run card, logo B, the escaping fix, the look plan and the deploy lock, gated and served on 4174. The look is being built slice by slice. He has a terminal open on 4174: check `/api/health` before any restart.
+**Status (12 Dec 2026, 00:30 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M and R are its items) is closed. `origin/main` = `b834134` (production, untouched). Phase 2: `dev` = `39d5917`, gated and served on 4174; what it holds is in the Log below the card. He has a terminal open on 4174: check `/api/health` before any restart.
 
 ## Goal in the owner's words (each with its check)
 
@@ -23,15 +23,15 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 | "ve firme na novem AI serveru ... maturitni a hodny enterprisu" | Open: every line of the checklist in part (e) met. |
 | "polish, vic moderni iface, lepsi ux, logo, nejaky motions prvky" | Three pictures sent. Open: each change goes to him as a picture and lands after his click. |
 | "longterm session co to vypiluje na neco, co byste chteli i vy na serveru" | Open: this operator works the queue below. |
-| 12 Dec 00:06 UTC, reaching the company server from outside: "Myslim ze se interne domluvim na B (pokud to bude safe) Ale at jsem schopen rychle reagovat" (B = Microsoft's gate, Entra application proxy; A = company network and VPN, the fallback) | Open: plan document with the conditions for B and a short test for the company's IT. |
+| 12 Dec 00:06 UTC, reaching the company server from outside: "Myslim ze se interne domluvim na B (pokud to bude safe) Ale at jsem schopen rychle reagovat" (B = Microsoft Entra application proxy; A = network and VPN only, the fallback) | Plan on `dev` (`docs/plans/2026-12-12-company-server-exposure-design.md`), sent to him. Open: the company's test; its two needed slices (queue 4). |
 
 ## Constraints in force (authority: launch prompt of 11 Dec 2026 unless named)
 
 - `main` is production: no push or merge to `main` without his word for that one promotion. Never restart `deckterm.service`. Nothing on R9700 or the company server.
 - No Workflow tool. Agent subagents only, `model` ('opus' or 'haiku'; 'sonnet' is blocked until 14 Jan 2027) and `effort` on every call, each prompt ending "Do not call the advisor tool."
 - Phase 2 without asking: installation, multi-user, security. Branch flow `feature/*` to `dev`, validated on 4174, plan document and tests per larger slice. All else waits for his click.
-- Security code: one Codex review and one re-check per change (the batch has had both); `codex-budget status` first (11 Dec 23:59 UTC: 23 % of the week). Give Codex the text and say "do not read the repository": the re-check read the tree and took 2 million tokens.
-- Interface, logo and motion: pictures first (`owner-decisions note --image-file`); Codex is named for design proposals (owner, 22:50 UTC), one brief per design question; no paid image generation.
+- Security code: one Codex review and one re-check per change; `codex-budget status` first (11 Dec 23:59 UTC: 23 % of the week). Give Codex the text only and say "do not read the repository".
+- Interface, logo and motion: pictures first; Codex is named for design proposals (owner, 22:50 UTC), one brief per question; no paid image generation.
 - The Slack question about the push key is October bookkeeping, not an open decision.
 - While a weekly sweep unit (`op-upkeep-upgrade-deckterm*`) runs: no e2e suite, no restart of `deckterm-dev.service`. Do not repeat its items.
 - An approved proposal: do exactly what `upkeep take` printed, then `done --say` and `announce`.
@@ -45,11 +45,15 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 Audit folder (briefs, reports, Codex outputs, pictures): `~/.local/state/deckterm-operator/2026-12-11-audit/`.
 
 - Listener (background task): restart after every event with `listener.cmd`. It runs when `pgrep -f "^python3 /home/deploy/.claude/bin/operator-listen --session deckterm-operator "` prints a pid.
-- Look, slice 1 (tokens, no visible change): subagent `a3ce7aeccb6d2e4bc` in `/home/deploy/deckterm_wt/look-s01` (`feature/look-s01-tokens`, brief `_brief-look-s01.md`), uncommitted; pictures in the audit folder under `look/s01/`. Then: I check the pixel comparison, commit, gate, merge; then slice 2 (new neutral colours), whose before and after pictures go to him before it merges; then `ack` da6e9d30. Plan: `docs/plans/2026-12-12-session-signals-look*.md` (16 slices; its open points are decided by me, see "What needs the owner" there).
+- Look slice 2: built, gated, NOT merged (`feature/look-s02-neutrals`); waits for his answer to bf3954d9.
+- Look slice 3: subagent `ab73422247f1cf497`, tree `deckterm_wt/look-s03`.
+- `admin-typing-policy`: subagent `a87e03896a1e78c58` builds slices 1 to 5, tree `deckterm_wt/admin-policy`.
+- O1 fix: `feature/broker-socket-dirs` (`a1de310`) waits for one Codex review (with the admin diff) and the gate.
+- What to do when each returns: "Running work in detail" below the card.
 
 ## Open owner questions
 
-None open. Waiting on him (told 12 Dec 00:16 UTC, no question): one command, `~/.local/bin/deckterm-deploy-keys copy`, any time before the next promotion. One answer to carry out: look direction (da6e9d30: yes, 23:25 UTC, in parts, each shown on the real app before it lands); `ack` when the first part is shown. The logo answer is carried out and acknowledged.
+Open: bf3954d9 (look slice 2: `all` recommended, `green`, `no`). Waiting on him (no question): one command, `~/.local/bin/deckterm-deploy-keys copy`, before the next promotion. One answer to carry out: look direction (da6e9d30: yes, 23:25 UTC, in parts, each shown on the real app before it lands); `ack` when the first part is shown. The logo answer is carried out and acknowledged.
 
 All 15 audit proposals are approved and taken by me; the list and their state are below the card. Exact wording: `upkeep votes --scope project:deckterm --json`.
 
@@ -57,14 +61,14 @@ All 15 audit proposals are approved and taken by me; the list and their state ar
 
 1. The look in parts (above).
 2. The weekly sweep's list for me (below the card; O2 is done): O6 and O13 next, O1 before any isolation slice.
-3. Reaching the company server from outside: plan document for option B with the test for IT (promised to him 12 Dec).
-4. `admin-typing-policy`: small security slice, one Codex review (text only). `deploy-secrets-lock` is done on `dev`; its rest is on the promotion checklist.
+3. `admin-typing-policy` (above). `deploy-secrets-lock` is done on `dev`; its rest is on the promotion checklist.
+4. From the company-server plan: read the client address behind the connector (with the sign-in slice that adds per-address limits); task checks answer at once (with `tasks-what-next`).
 5. Installation plan (`docs/plans/2026-12-12-first-run-and-installer*.md`), then isolation I2 to I13, then sign-in O1 to O8.
 6. Features he approved; the long list and the promotion checklist are below the card.
 
 ## While waiting
 
-- The plan for reaching the company server from outside (queue item 3).
+- O1 (the root helper's race): read the helper and write the brief.
 - OpenKnowledge sync of tonight's milestones (`ok-project-sync`).
 
 ## Command recipes
@@ -90,6 +94,16 @@ Private instance: memory note `private-instance-recipe`.
 
 <!-- recovery-card-end -->
 
+## Running work in detail (12 Dec 2026, 00:45 UTC)
+
+Trees are under `/home/deploy/deckterm_wt/`.
+
+- Look, slice 2 (neutral colours): built and gated on `feature/look-s02-neutrals` (`bb61ded`, tree `/home/deploy/deckterm_wt/look-s02`), NOT merged: picture and question bf3954d9 sent 00:42 UTC. On `all`: merge into `dev`, push, `ack`, then `ack` da6e9d30. On `green`: put the green fill back on the primary button (tokens `--primary-fill*`, `--primary-ink`; the five extra buttons follow), gate, merge. On `no`: leave it unmerged and ask what to change.
+- Look, slice 3 (IDE shell colours to tokens): subagent `ab73422247f1cf497` in `/home/deploy/deckterm_wt/look-s03` (`feature/look-s03-ide`, stacked on slice 2), brief `_brief-look-s03.md`, pictures `look/s03/`. Slices 3 to 5 are shown to him together.
+- `admin-typing-policy`: design and plan committed on `feature/admin-see-and-end` (`6155f4b`, tree `/home/deploy/deckterm_wt/admin-policy`); subagent `a87e03896a1e78c58` builds slices 1 to 5 there (brief `_brief-admin-see-and-end-build.md`, report `admin-see-and-end-build-report.md`). Then: read the diff, gate, ONE Codex review (text only) of it together with the broker fix, then slices 6 and 7.
+- O1 fix: `feature/broker-socket-dirs` (`a1de310`, tree `/home/deploy/deckterm_wt/broker-dirs`), nine test cases, waits for that Codex review and the gate; then merge. The installed broker on this host changes only when `install-broker.sh` runs again (his word; promotion checklist).
+
+
 ## Relaunch command
 
 ```
@@ -113,11 +127,11 @@ Source: `~/myclaude/docs/2026-12-11-project-upgrade-deckterm.md`, part 5, list O
 - O2: DONE 11 Dec (`fdf2a26`, merge `937efa3`): names and attention text reach the Sessions sheet and the folder picker as text; hostile-value tests also guard the Agents panel and the launcher.
 - O3: the shell start-up file lives in the shared temporary folder and a failed write is kept for the life of the process. With S9.
 - O4, O5, O12: helper limits under isolation (refused tmux options, capture log kept for ever, helper details). With the isolation plan.
-- O6: demoting an admin leaves the wildcard grant rows. With M2, soon.
+- O6: NOT A DEFECT (checked 12 Dec): `setUserRole` deletes the wildcard rows in the same transaction since `5bb4ad8` (July 2026), and the `PATCH` route calls it; tests `backend/foundation-users.test.ts:401` and `backend/foundation-users-state.test.ts:445`.
 - O7: the WebSocket upgrade restores a session before it checks the right to attach. With S6.
 - O8, O11: caps counted after the slow create; settings and push rows unlimited per person. With M7.
 - O9, O10: file gates answer differently for existing and missing paths; deny rows against other people's homes under isolation. With S8 and S5.
-- O13: a workflow input goes straight into a shell line; branch protection does not require the isolation test. With `deploy-secrets-lock`.
+- O13: DONE 12 Dec (`900df17`): the input reaches the shell only through the environment and a dash-leading value is refused; the helper and documents name `isolation-e2e` (the live rule on `main` is the owner's at the next promotion).
 - O14, O15, O18: the installer's checks (python3, release and backup scripts, locale). With the installation plan.
 - O16, O17: Setup panel wording under isolation; a JSON null body answers 500 in ten routes. With M8 and R12.
 - Its list R (13 items) is the owner's: two proposals wait in the upkeep backlog; I carry them out when he approves.
@@ -178,6 +192,8 @@ All 15 proposals of the audit are approved (11 Dec) and taken by me. The exact w
 - 2026-12-11 23:49 UTC: `old-checkout-archive` done: `/home/deploy/deckterm` archived to `/home/deploy/archive/deckterm-old-checkout-20261211/` (bundle with all refs and both stashes, 11 commits that exist nowhere else, patch, tarball, checksums, README), verified, removed; only its environment file and a note remain for him to delete. `upkeep done` and `announce`.
 
 - **12 Dec 2026, 00:20 UTC. Deploy lock on `dev`; the owner chose how the company server is reached.** `feature/deploy-lock` (`900df17`, merge `758a06c`): actions pinned to commits, the deploy job accepts only the pinned host keys, a manual ref must be on `main`, the promotion input is guarded, the branch protection helper and documents name `isolation-e2e`. Gate: `tsc` 0, unit 0, 33 lines "0 fail"; the six new `ci-config` tests fail on the tree before. Codex review (text only, `codex-review-deploy-lock.txt`): P2 fixed; the conditional P1 rejected with evidence (one manual deploy run, 31 May 2026; a run can be re-run for 30 days; one collaborator), advisor agreed. Evidence that CI's SSH lands on this server's own sshd: two logins with the CI deploy key in the window of the 29 November deploy (`sudo -n journalctl -u ssh`, counted only). GitHub: environment policy set and read back (custom, `main`), `DEPLOY_KNOWN_HOSTS` stored in the environment. Helper for him: `~/.local/bin/deckterm-deploy-keys` (`copy` tried with `--dry-run`: the server accepted the deploy key at its detected public address with the pinned keys; that trial made one SSH login with the CI key from this host itself, which the host check may list). `upkeep done` and `announce` sent; milestone note sent. His two messages (23:59 and 00:06 UTC) about Cloudflare and exposure answered in the thread: Cloudflare is not needed on the company server; he leans to option B (Microsoft Entra application proxy) if it is safe, to be able to react quickly from anywhere.
+
+- **12 Dec 2026, 00:30 UTC. Look slice 1 and the company-server plan on `dev`.** Slice 1 (`9ea0134`, merge `b9018bd`): gate `tsc` 0, unit 0, 33 lines "0 fail"; the pixel comparison re-run by me gives 0 in all 11 pictures; no rule or script read any of the new token names before. The company-server plan (`2a047cc`, merge `d310f24`) was written by an Opus subagent from 16 Microsoft pages; I re-read nine of its claims against the pages (WebSocket support and its two limits, the 85 and 180 s time limit, the licence, the connector's `X-Forwarded-For`, Windows Server 2016, connector version 1.5.612.0, three settings, the consent change of 30 June 2026): all hold. Milestone note with the link sent 00:28 UTC. O6 of the sweep's list is not a defect (see the list).
 
 ## Traps
 
