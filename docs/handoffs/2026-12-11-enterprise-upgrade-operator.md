@@ -1,14 +1,14 @@
 ---
 status: active
-updated: 2026-12-11
-next: land logo B on dev and show it; plan and build the approved look in parts; then the weekly sweep's list O (O2 first) and the queue.
+updated: 2026-12-12
+next: land look slice 1, show slice 2 before it merges; write the plan for reaching the company server from outside (he chose the Microsoft gate) with a short test for IT; then O6, O1, admin-typing-policy and the queue.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (11 Dec 2026, 23:54 UTC):** Phase 1 is closed (report `docs/audits/2026-12-11-project-upgrade.md`; the S, M and R numbers are its items). `origin/main` = `b834134` (production, untouched). Phase 2: `dev` = `4b41531` holds the three plans, the security batch, the operator alert, the first-run card, logo B, the escaping fix and the look plan, gated and served on 4174. The look is being built slice by slice. He has a terminal open on 4174: check `/api/health` before any restart.
+**Status (12 Dec 2026, 00:20 UTC):** Phase 1 is closed (report `docs/audits/2026-12-11-project-upgrade.md`; the S, M and R numbers are its items). `origin/main` = `b834134` (production, untouched). Phase 2: `dev` = `758a06c` holds the three plans, the security batch, the operator alert, the first-run card, logo B, the escaping fix, the look plan and the deploy lock, gated and served on 4174. The look is being built slice by slice. He has a terminal open on 4174: check `/api/health` before any restart.
 
 ## Goal in the owner's words (each with its check)
 
@@ -23,16 +23,17 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 | "ve firme na novem AI serveru ... maturitni a hodny enterprisu" | Open: every line of the checklist in part (e) met. |
 | "polish, vic moderni iface, lepsi ux, logo, nejaky motions prvky" | Three pictures sent. Open: each change goes to him as a picture and lands after his click. |
 | "longterm session co to vypiluje na neco, co byste chteli i vy na serveru" | Open: this operator works the queue below. |
+| 12 Dec 00:06 UTC, reaching the company server from outside: "Myslim ze se interne domluvim na B (pokud to bude safe) Ale at jsem schopen rychle reagovat" (B = Microsoft's gate, Entra application proxy; A = company network and VPN, the fallback) | Open: plan document with the conditions for B and a short test for the company's IT. |
 
 ## Constraints in force (authority: launch prompt of 11 Dec 2026 unless named)
 
 - `main` is production: no push or merge to `main` without his word for that one promotion. Never restart `deckterm.service`. Nothing on R9700 or the company server.
 - No Workflow tool. Agent subagents only, `model` ('opus' or 'haiku'; 'sonnet' is blocked until 14 Jan 2027) and `effort` on every call, each prompt ending "Do not call the advisor tool."
 - Phase 2 without asking: installation, multi-user, security. Branch flow `feature/*` to `dev`, validated on 4174, plan document and tests per larger slice. All else waits for his click.
-- Security code: one Codex review and one re-check per change (the batch has had both); `codex-budget status` first (11 Dec 23:10 UTC: 21 % of the week). Give Codex the text and say "do not read the repository": the re-check read the tree and took 2 million tokens.
+- Security code: one Codex review and one re-check per change (the batch has had both); `codex-budget status` first (11 Dec 23:59 UTC: 23 % of the week). Give Codex the text and say "do not read the repository": the re-check read the tree and took 2 million tokens.
 - Interface, logo and motion: pictures first (`owner-decisions note --image-file`); Codex is named for design proposals (owner, 22:50 UTC), one brief per design question; no paid image generation.
-- The Slack question about the push key is October bookkeeping (rotated 23 Oct 2026), not an open decision.
-- While a weekly sweep unit (`op-upkeep-upgrade-deckterm*`) runs: no e2e suite, no restart of `deckterm-dev.service`. Tonight's ended; do not repeat its items.
+- The Slack question about the push key is October bookkeeping, not an open decision.
+- While a weekly sweep unit (`op-upkeep-upgrade-deckterm*`) runs: no e2e suite, no restart of `deckterm-dev.service`. Do not repeat its items.
 - An approved proposal: do exactly what `upkeep take` printed, then `done --say` and `announce`.
 - Shared host: nothing heavy beside my gate; tests against 4174 only. Secrets never in a prompt, log or diff.
 - `.omo/` is untracked and not mine. `web/preview/` is my untracked preview page (in `.git/info/exclude`): remove it once the look question is settled.
@@ -48,7 +49,7 @@ Audit folder (briefs, reports, Codex outputs, pictures): `~/.local/state/deckter
 
 ## Open owner questions
 
-None open. One answer to carry out: look direction (da6e9d30: yes, 23:25 UTC, in parts, each shown on the real app before it lands); `ack` when the first part is shown. The logo answer is carried out and acknowledged.
+None open. Waiting on him (told 12 Dec 00:16 UTC, no question): one command, `~/.local/bin/deckterm-deploy-keys copy`, any time before the next promotion. One answer to carry out: look direction (da6e9d30: yes, 23:25 UTC, in parts, each shown on the real app before it lands); `ack` when the first part is shown. The logo answer is carried out and acknowledged.
 
 All 15 audit proposals are approved and taken by me; the list and their state are below the card. Exact wording: `upkeep votes --scope project:deckterm --json`.
 
@@ -56,13 +57,14 @@ All 15 audit proposals are approved and taken by me; the list and their state ar
 
 1. The look in parts (above).
 2. The weekly sweep's list for me (below the card; O2 is done): O6 and O13 next, O1 before any isolation slice.
-3. `deploy-secrets-lock`, `admin-typing-policy`: small security slices, one Codex review (text only).
-4. Installation plan (`docs/plans/2026-12-12-first-run-and-installer*.md`), then isolation I2 to I13, then sign-in O1 to O8.
-5. Features he approved; the long list and the promotion checklist are below the card.
+3. Reaching the company server from outside: plan document for option B with the test for IT (promised to him 12 Dec).
+4. `admin-typing-policy`: small security slice, one Codex review (text only). `deploy-secrets-lock` is done on `dev`; its rest is on the promotion checklist.
+5. Installation plan (`docs/plans/2026-12-12-first-run-and-installer*.md`), then isolation I2 to I13, then sign-in O1 to O8.
+6. Features he approved; the long list and the promotion checklist are below the card.
 
 ## While waiting
 
-- `deploy-secrets-lock` with O13 (workflow hardening; the GitHub environment rule; steps for him to move the keys).
+- The plan for reaching the company server from outside (queue item 3).
 - OpenKnowledge sync of tonight's milestones (`ok-project-sync`).
 
 ## Command recipes
@@ -74,7 +76,7 @@ cat ~/.local/state/deckterm-operator/listener.cmd   (the listener: ONE backgroun
 ~/.claude/bin/owner-decisions note --kind milestone --session deckterm-operator --title "<hook>" --text-file <f> [--image-file F --image-alt "…"]
 ~/.claude/bin/owner-decisions status-line --session deckterm-operator --text-file <f>
 ~/.claude/bin/upkeep votes|take|done|hold --key project:deckterm/<key> --by deckterm-operator …
-~/.claude/bin/codex-caller review --base=dev security "<what to look for>"   (from the worktree)
+~/.claude/bin/codex-caller ask - security < prompt.txt   (text only, from <scratch>/codex-empty)
 ```
 
 Gate, outside the service environment:
@@ -100,6 +102,8 @@ Private instance: memory note `private-instance-recipe`.
 - The operator alert's identity rule first meets real data in production: check that his own user id passes `userIdentitiesResolveToUser`, and watch for one real alert on his phone.
 - Versions and a changelog (`licence-and-versions`).
 - `web/preview/` is untracked and does not ship; delete it when the look is settled.
+
+- Deploy lock (commit `900df17` on `dev`, 12 Dec 2026). Already live on GitHub: the environment `production` accepts `main` only, and holds the secret `DEPLOY_KNOWN_HOSTS` (this server's three host keys under the alias `deckterm-prod`). The hardened workflow needs that secret: it is there. After the promotion's deploy is green and production is checked live: run `~/.local/bin/deckterm-deploy-keys finish` (it checks that the environment holds all four secrets, that `main` has the new workflow and that the newest deploy is green and newer than the secrets, then deletes the three repository-level copies after he types "ano"). Until then a workflow on any branch can still read the repository-level copies: the lock is not complete. At the same promotion ask him about requiring `isolation-e2e` on `main` (the helper and the documents name it; the live rule still lists `unit` and `smoke-e2e`).
 
 ## The weekly sweep's list O (for me, no click needed)
 
@@ -172,6 +176,8 @@ All 15 proposals of the audit are approved (11 Dec) and taken by me. The exact w
 - 2026-12-11 23:44 UTC: logo B landed on `dev` (`f7b267d`, merge `5f80efe`; gate: tsc 0, unit 0, 33 lines 0 fail), picture sent, question 441c6879 acknowledged, `upkeep done` and `announce` for `logo-direction`. Done proposals so far: `public-repo-emails`, `operator-blocked-alert`, `logo-direction`.
 - 2026-12-11 23:51 UTC: the escaping fix landed on `dev` (`fdf2a26`, `8f7fd2a`, merge `937efa3`): one Codex review on the diff text from an empty git folder (one hardening point, applied); the first gate caught a clash with the logo (a guard test refused the brand mark's markup), fixed in the test, second gate green; checked in a browser on a private instance. The look plan landed (`72f1c47`, merge `4b41531`).
 - 2026-12-11 23:49 UTC: `old-checkout-archive` done: `/home/deploy/deckterm` archived to `/home/deploy/archive/deckterm-old-checkout-20261211/` (bundle with all refs and both stashes, 11 commits that exist nowhere else, patch, tarball, checksums, README), verified, removed; only its environment file and a note remain for him to delete. `upkeep done` and `announce`.
+
+- **12 Dec 2026, 00:20 UTC. Deploy lock on `dev`; the owner chose how the company server is reached.** `feature/deploy-lock` (`900df17`, merge `758a06c`): actions pinned to commits, the deploy job accepts only the pinned host keys, a manual ref must be on `main`, the promotion input is guarded, the branch protection helper and documents name `isolation-e2e`. Gate: `tsc` 0, unit 0, 33 lines "0 fail"; the six new `ci-config` tests fail on the tree before. Codex review (text only, `codex-review-deploy-lock.txt`): P2 fixed; the conditional P1 rejected with evidence (one manual deploy run, 31 May 2026; a run can be re-run for 30 days; one collaborator), advisor agreed. Evidence that CI's SSH lands on this server's own sshd: two logins with the CI deploy key in the window of the 29 November deploy (`sudo -n journalctl -u ssh`, counted only). GitHub: environment policy set and read back (custom, `main`), `DEPLOY_KNOWN_HOSTS` stored in the environment. Helper for him: `~/.local/bin/deckterm-deploy-keys` (`copy` tried with `--dry-run`: the server accepted the deploy key at its detected public address with the pinned keys; that trial made one SSH login with the CI key from this host itself, which the host check may list). `upkeep done` and `announce` sent; milestone note sent. His two messages (23:59 and 00:06 UTC) about Cloudflare and exposure answered in the thread: Cloudflare is not needed on the company server; he leans to option B (Microsoft Entra application proxy) if it is safe, to be able to react quickly from anywhere.
 
 ## Traps
 
