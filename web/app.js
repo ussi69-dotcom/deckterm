@@ -119,9 +119,6 @@ const FONT_METRIC_WAIT_MS = 350;
 const DESKTOP_MAX_TERMINAL_COLS = 240;
 const DESKTOP_MAX_TERMINAL_ROWS = 60;
 const DIRECTORY_DRAFT_LOCK_MS = 800;
-// /api/terminals telemetry poll cadence (see startTelemetryRefreshLoop).
-const TELEMETRY_VISIBLE_POLL_MS = 5000;
-const TELEMETRY_HIDDEN_POLL_MS = 30000;
 // Quick-open (Ctrl+P) file-tree cache TTL — the git branch cache never
 // expires (branch switches invalidate it explicitly), but the tree fetch
 // walks the live filesystem, so it is re-fetched after this window.
@@ -12752,30 +12749,46 @@ class TerminalManager {
 
   startTelemetryRefreshLoop() {
     this.queueTelemetryRefresh(0);
-    if (this.telemetryRefreshInterval) {
-      clearInterval(this.telemetryRefreshInterval);
-    }
-    // Visible tabs poll every 5 s. Hidden tabs slow down to every 30 s (each
-    // poll costs tmux queries on the server) but never stop: agent attention
-    // (needs-input / done) only arrives through this poll, and the local
-    // notification fallback for users without web push depends on it. A tab
-    // catches up immediately when it becomes visible again.
-    this.telemetryRefreshInterval = setInterval(() => {
-      if (document.hidden) {
-        const sinceLast = Date.now() - (this.telemetryLastStartedAt || 0);
-        if (sinceLast < TELEMETRY_HIDDEN_POLL_MS) return;
-      }
-      this.queueTelemetryRefresh(0);
-    }, TELEMETRY_VISIBLE_POLL_MS);
+    // The session list refreshes on the server's change signal, after output
+    // on a visible page (at most once per 5 s) and on a slow fallback poll
+    // (15 s visible, 30 s hidden). Each poll costs tmux and git work on the
+    // server for every live session. web/telemetry-refresh.js explains the
+    // timing. Hidden tabs never stop: the signal still refreshes them, so
+    // agent attention reaches the local notification fallback.
+    this.telemetryScheduler.start();
     if (!this.telemetryVisibilityHandler) {
-      this.telemetryVisibilityHandler = () => {
-        if (!document.hidden) this.queueTelemetryRefresh(0);
-      };
+      this.telemetryVisibilityHandler = () =>
+        this.telemetryScheduler.onVisibilityChange();
       document.addEventListener(
         "visibilitychange",
         this.telemetryVisibilityHandler,
       );
     }
+  }
+
+  // Created on first use: output can arrive before the refresh loop starts.
+  get telemetryScheduler() {
+    if (!this._telemetryScheduler) {
+      this._telemetryScheduler =
+        window.TelemetryRefresh.createTelemetryRefreshScheduler({
+          refresh: () => this.queueTelemetryRefresh(0),
+          isRefreshing: () => Boolean(this.telemetryRefreshPromise),
+          lastRefreshAt: () => this.telemetryLastStartedAt || 0,
+          isHidden: () => document.hidden,
+          // Every terminal socket opts in to the change signal (agents=1).
+          hasSignalChannel: () =>
+            [...this.terminals.values()].some(
+              (terminal) => terminal.ws?.ws?.readyState === WebSocket.OPEN,
+            ),
+        });
+    }
+    return this._telemetryScheduler;
+  }
+
+  // Terminal output: a visible page refreshes the session list soon (the
+  // live folder after "cd"), at most once per 5 s; a hidden page never does.
+  noteTerminalOutput() {
+    this.telemetryScheduler.onOutput();
   }
 
   queueTelemetryRefresh(delay = 150) {
@@ -12806,55 +12819,61 @@ class TerminalManager {
           : [];
         this._operatorCatalog = await operatorsPromise;
         this.updateSessionsAvailableBadge(this._sessionCatalog);
-        const telemetryById = new Map(
-          serverTerminals
-            .filter((terminal) => terminal?.id)
-            .map((terminal) => [terminal.id, terminal]),
-        );
-
-        this.terminals.forEach((terminal, id) => {
-          const next = telemetryById.get(id);
-          if (!next) return;
-          // Before the runtime-state render, so the tab badge dot uses this
-          // poll's screen status, not the previous one.
-          terminal.agentStatus = next.agentStatus ?? null;
-          this.applyTerminalRuntimeState(id, {
-            running: Boolean(next.running ?? next.busy),
-            lastExitCode:
-              typeof next.lastExitCode === "number" ? next.lastExitCode : null,
-            agentName: next.agentName || null,
-            agentState: next.agentState || null,
-            agentTurnCompletedAt: next.agentTurnCompletedAt || null,
-          });
-          terminal.ports = normalizeWorkspacePorts(next.ports);
-          terminal.isWorktree = Boolean(next.isWorktree);
-          terminal.backendMode = next.backendMode || null;
-          terminal.supportsLinkedView = Boolean(next.supportsLinkedView);
-          terminal.recentTools = Array.isArray(next.recentTools)
-            ? next.recentTools
-            : [];
-          this.applyTerminalAttention(terminal, next, id);
-          // Under tmux the server reads the pane's live cwd on every poll, so
-          // it is authoritative (bash emits no OSC 7 and tmux would not
-          // forward it). The raw backend only knows the spawn cwd, so there
-          // it just fills a missing client cwd.
-          const liveCwd = window.LiveCwd?.resolveServerLiveCwd?.({
-            clientCwd: terminal.cwd,
-            serverCwd: next.cwd,
-            backendMode: next.backendMode || terminal.backendMode,
-            clientCwdUpdatedAt: terminal.cwdUpdatedAt || 0,
-            requestStartedAt,
-          });
-          if (liveCwd) this.applyLiveCwd(id, liveCwd);
+        // Every row first, then one redraw of the tabs (not one per
+        // terminal).
+        window.TelemetryRefresh.applyTelemetryRows({
+          terminals: this.terminals,
+          rows: this._sessionCatalog,
+          render: () => {
+            this.pruneAttentionSeen(this._sessionCatalog);
+            this.updateTabGroups();
+          },
+          applyRow: (terminal, id, next) => {
+            // Before the runtime state, so the tab badge dot uses this poll's
+            // screen status, not the previous one.
+            terminal.agentStatus = next.agentStatus ?? null;
+            this.applyTerminalRuntimeState(
+              id,
+              {
+                running: Boolean(next.running ?? next.busy),
+                lastExitCode:
+                  typeof next.lastExitCode === "number"
+                    ? next.lastExitCode
+                    : null,
+                agentName: next.agentName || null,
+                agentState: next.agentState || null,
+                agentTurnCompletedAt: next.agentTurnCompletedAt || null,
+              },
+              { render: false },
+            );
+            terminal.ports = normalizeWorkspacePorts(next.ports);
+            terminal.isWorktree = Boolean(next.isWorktree);
+            terminal.backendMode = next.backendMode || null;
+            terminal.supportsLinkedView = Boolean(next.supportsLinkedView);
+            terminal.recentTools = Array.isArray(next.recentTools)
+              ? next.recentTools
+              : [];
+            this.applyTerminalAttention(terminal, next, id);
+            // Under tmux the server reads the pane's live cwd on every poll, so
+            // it is authoritative (bash emits no OSC 7 and tmux would not
+            // forward it). The raw backend only knows the spawn cwd, so there
+            // it just fills a missing client cwd.
+            const liveCwd = window.LiveCwd?.resolveServerLiveCwd?.({
+              clientCwd: terminal.cwd,
+              serverCwd: next.cwd,
+              backendMode: next.backendMode || terminal.backendMode,
+              clientCwdUpdatedAt: terminal.cwdUpdatedAt || 0,
+              requestStartedAt,
+            });
+            if (liveCwd) this.applyLiveCwd(id, liveCwd);
+          },
         });
-
-        this.pruneAttentionSeen(this._sessionCatalog);
-        this.updateTabGroups();
         this.updateLinkedViewButton();
       } catch (err) {
         dbg("telemetry refresh failed", err);
       } finally {
         this.telemetryRefreshPromise = null;
+        this.telemetryScheduler.refreshDone();
       }
     })();
     return this.telemetryRefreshPromise;
@@ -13142,7 +13161,9 @@ class TerminalManager {
     }
   }
 
-  applyTerminalRuntimeState(id, nextState = {}) {
+  // render: false lets the session-list poll apply every row first and
+  // redraw the tabs once at the end.
+  applyTerminalRuntimeState(id, nextState = {}, { render = true } = {}) {
     const terminal = this.terminals.get(id);
     if (!terminal) return;
 
@@ -13206,7 +13227,7 @@ class TerminalManager {
       this.maybeNotifyCommandFinished(terminal);
     }
 
-    this.updateTabGroups();
+    if (render) this.updateTabGroups();
   }
 
   maybeNotifyCommandFinished(terminal) {
@@ -14284,8 +14305,9 @@ class TerminalManager {
       void this.openSessionsPanel();
     });
 
+    // The server's change signal (agents_changed frame): refresh now.
     window.addEventListener("deckterm:agents-changed", () =>
-      this.queueTelemetryRefresh(0),
+      this.telemetryScheduler.onSignal(),
     );
     window.addEventListener("resize", () => {
       // Re-clamp (not saved) so the panel never exceeds half of a shrunken
@@ -16404,7 +16426,7 @@ class TerminalManager {
           dbg(`[reconnect] Received data for ${id}: ${data.length} bytes`);
         }
         terminal.write(data);
-        this.queueTelemetryRefresh();
+        this.noteTerminalOutput();
       },
       onStatusChange: (status, extra) => {
         dbg(`[reconnect] Status change for ${id}: ${status}`, extra);
@@ -18459,7 +18481,7 @@ class TerminalManager {
         {
           onMessage: (data) => {
             terminal.write(data);
-            this.queueTelemetryRefresh();
+            this.noteTerminalOutput();
           },
           onStatusChange: (status, extra) =>
             this.handleStatusChange(id, status, extra),
