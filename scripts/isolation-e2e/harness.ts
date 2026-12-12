@@ -123,6 +123,10 @@ export class Harness {
   private sut: SutHandle | null = null;
   private lastMode: BootMode | null = null;
   readonly aud = AUD;
+  /** Extra environment for every boot from now on, applied over the rest.
+   *  Isolation plan slice I9: small terminal caps for one case, which sets
+   *  it, restarts, and sets it back to {} before restarting again. */
+  bootEnv: Record<string, string> = {};
 
   get baseUrl(): string {
     if (!this.sut) throw new Error("SUT not booted");
@@ -235,7 +239,7 @@ export class Harness {
             DECKTERM_PUBLISH_MODE: "cloudflare-tunnel",
           };
 
-    const env = baseEnv({ ...common, ...modeEnv });
+    const env = baseEnv({ ...common, ...modeEnv, ...this.bootEnv });
     const child = spawn(
       "bun",
       ["run", "--preload", JWKS_REDIRECT_PRELOAD, join(REPO_ROOT, "backend", "index.ts")],

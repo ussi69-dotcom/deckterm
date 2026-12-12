@@ -1257,6 +1257,385 @@ describe("restart: adoption", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 18c · What an administrator of a shared server relies on (isolation plan
+// slice I9): an upload over the size limit, the Trash, taking a person's
+// access away while they have sessions, and the terminal caps with two
+// people. State on entry (left by "restart: adoption"): alice and bob mapped
+// and enabled; alice has one live terminal; bob has none and his tmux server
+// scope is stopped; charlie's mapping is suspended (drift). State on exit:
+// the same people, mappings and grants; no live terminal of alice or bob;
+// two small files and one Trash item in alice's home; the server running
+// with the harness's usual settings.
+// ---------------------------------------------------------------------------
+describe("upload, trash, offboarding and caps under isolation", () => {
+  type Who = { sub: string; email: string };
+  const sudo = (...args: string[]) =>
+    execFileSync("sudo", ["-n", ...args], { encoding: "utf8" });
+  const scopeActive = (uid: number) => {
+    try {
+      return sudo("systemctl", "is-active", `deckterm-tmuxsrv-${uid}.scope`).trim() === "active";
+    } catch {
+      return false;
+    }
+  };
+  const rowStatus = (id: string) =>
+    h.readDb("SELECT status FROM terminal_sessions WHERE id = ?", id)[0]?.status;
+  const newTerminal = async (persona: Who, cwd: string) => {
+    const res = await createTerminal(persona, cwd);
+    expect(res.status).toBe(200);
+    return (await res.json()).id as string;
+  };
+  const listTerminals = async (persona: Who) => {
+    const res = await h.fetchAs(persona, "/api/terminals");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    return (Array.isArray(body) ? body : (body.terminals ?? [])) as Array<{
+      id: string;
+      status: string;
+      activeConnectionCount?: number;
+    }>;
+  };
+  const endTerminal = (persona: Who, id: string) =>
+    h.fetchAs(persona, `/api/terminals/${id}`, { method: "DELETE" });
+  const setDisabled = (userId: string, disabled: boolean) =>
+    h.fetchAs(PERSONAS.owner, `/api/users/${userId}`, {
+      method: "PATCH",
+      headers: jsonHeaders,
+      body: JSON.stringify({ disabled }),
+    });
+  // A browser tab left open on a terminal: the socket stays attached until
+  // the server closes it.
+  const keepAttached = async (persona: Who, id: string) => {
+    const jwt = await h.mint(persona);
+    const ws = new WebSocket(
+      `${h.baseUrl.replace(/^http/, "ws")}/ws/terminals/${id}`,
+      { headers: { origin: h.baseUrl, "cf-access-jwt-assertion": jwt } } as never,
+    );
+    const texts: string[] = [];
+    ws.addEventListener("message", (e) => {
+      const data = (e as MessageEvent).data;
+      if (typeof data === "string") texts.push(data);
+    });
+    const closed = new Promise<number>((r) =>
+      ws.addEventListener("close", (e) => r((e as CloseEvent).code)),
+    );
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener("open", () => resolve());
+      ws.addEventListener("error", () => reject(new Error(`WS attach denied for ${id}`)));
+      setTimeout(() => reject(new Error(`WS attach timed out for ${id}`)), 8000);
+    });
+    return { ws, texts, closed };
+  };
+  // One terminal of alice's, used to look at her files as dtalice and as the
+  // second person whose terminal a disable of bob must not touch.
+  let aliceShell = "";
+  const aliceShellId = async () => {
+    if (!aliceShell) aliceShell = await newTerminal(PERSONAS.alice, ALICE_HOME);
+    return aliceShell;
+  };
+  const tag = () => String(Math.floor(Math.random() * 1e9));
+
+  test("an upload over 2 MiB is refused with the named limit and writes nothing; a small upload lands as alice's own file", async () => {
+    // Product rule: POST /api/files/upload caps a brokered upload at EDITOR_MAX_FILE_BYTES (2 MiB) before fx.write (createWebApp, backend/server.ts).
+    const n = tag();
+    const upload = (name: string, bytes: BlobPart) => {
+      const form = new FormData();
+      form.append("file", new File([bytes], name));
+      return h.fetchAs(
+        PERSONAS.alice,
+        `/api/files/upload?path=${encodeURIComponent(ALICE_HOME)}`,
+        { method: "POST", body: form },
+      );
+    };
+    const big = await upload(`e2e-big-${n}.bin`, new Uint8Array(2 * 1024 * 1024 + 1));
+    expect(big.status).toBe(413);
+    expect((await big.json()).error).toBe("File too large (max 2MB)");
+
+    const small = await upload(`e2e-small-${n}.txt`, new TextEncoder().encode(`small-${n}\n`));
+    expect(small.status).toBe(200);
+    expect((await small.json()).path).toBe(`${ALICE_HOME}/e2e-small-${n}.txt`);
+
+    const out = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        await aliceShellId(),
+        `stat -c 'OWNER=%U' ${ALICE_HOME}/e2e-small-${n}.txt; ls ${ALICE_HOME}/e2e-big-${n}.bin 2>&1`,
+      ),
+    );
+    expect(out).toContain("OWNER=dtalice");
+    expect(out).toContain("No such file or directory");
+  }, 60000);
+
+  test("a file alice deletes goes to her own Trash as dtalice and comes back where it was on restore", async () => {
+    // Product rule: DELETE /api/files moves into the actor-bound Trash and POST /api/files/trash/restore moves it back, through the brokered executor (trashPath, restoreTrashItem in backend/services/file-trash.ts).
+    const name = `e2e-trash-${tag()}.txt`;
+    const path = `${ALICE_HOME}/${name}`;
+    const content = `trash-content-${tag()}`;
+    const put = await h.fetchAs(PERSONAS.alice, "/api/files/content", {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify({ path, content }),
+    });
+    expect(put.status).toBe(200);
+
+    const del = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files?path=${encodeURIComponent(path)}`,
+      { method: "DELETE" },
+    );
+    expect(del.status).toBe(200);
+    const deleted = await del.json();
+    expect(deleted.root).toBe(ALICE_HOME);
+    expect(deleted.trash.originalRelPath).toBe(name);
+    expect(deleted.trash.status).toBe("ready");
+    const id = deleted.trash.id as string;
+
+    const gone = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files/content?path=${encodeURIComponent(path)}`,
+    );
+    expect(gone.status).toBeGreaterThanOrEqual(400);
+    const list = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files/trash?path=${encodeURIComponent(ALICE_HOME)}`,
+    );
+    expect(list.status).toBe(200);
+    expect((await list.json()).items.map((item: { id: string }) => item.id)).toContain(id);
+    // The Trash folder and the item in it belong to dtalice: the move ran as
+    // her account, not as the service account.
+    const inTrash = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        await aliceShellId(),
+        `stat -c 'DIR=%U:%a' ${ALICE_HOME}/.deckterm-trash; stat -c 'ITEM=%U' ${ALICE_HOME}/.deckterm-trash/${id}`,
+      ),
+    );
+    expect(inTrash).toContain("DIR=dtalice:700");
+    expect(inTrash).toContain("ITEM=dtalice");
+
+    const restore = await h.fetchAs(PERSONAS.alice, "/api/files/trash/restore", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ root: ALICE_HOME, id }),
+    });
+    expect(restore.status).toBe(200);
+    const restored = await restore.json();
+    expect(restored.path).toBe(path);
+    expect(restored.item.status).toBe("restored");
+    const back = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files/content?path=${encodeURIComponent(path)}`,
+    );
+    expect(back.status).toBe(200);
+    expect(await back.text()).toContain(content);
+    const owner = stripAnsi(
+      await h.runInTerminal(PERSONAS.alice, await aliceShellId(), `stat -c 'BACK=%U' ${path}`),
+    );
+    expect(owner).toContain("BACK=dtalice");
+    expect(
+      h.readAudit(
+        "action = 'file.trash.restore' AND decision = 'allow' AND actor_user_id = ? AND data LIKE ?",
+        userIds.alice,
+        `%${id}%`,
+      ),
+    ).toHaveLength(1);
+  }, 60000);
+
+  test("bob cannot list, restore or purge alice's Trash, nor read it from his own shell", async () => {
+    // Product rule: the Trash routes resolve the root through resolveScopedFsPath (root.use) and every item is bound to the actor who deleted it (trashRequest in backend/server.ts, findBoundRow in backend/services/file-trash.ts).
+    const name = `e2e-trash-kept-${tag()}.txt`;
+    const path = `${ALICE_HOME}/${name}`;
+    const put = await h.fetchAs(PERSONAS.alice, "/api/files/content", {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify({ path, content: "kept-in-trash" }),
+    });
+    expect(put.status).toBe(200);
+    const del = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files?path=${encodeURIComponent(path)}`,
+      { method: "DELETE" },
+    );
+    expect(del.status).toBe(200);
+    const id = (await del.json()).trash.id as string;
+    const leaks = (body: string) => body.includes(id) || body.includes(name);
+
+    const list = await h.fetchAs(
+      PERSONAS.bob,
+      `/api/files/trash?path=${encodeURIComponent(ALICE_HOME)}`,
+    );
+    expect(list.status).toBe(403);
+    expect(leaks(await list.text())).toBe(false);
+    for (const action of ["restore", "purge"]) {
+      // On alice's root: refused before any item is looked up.
+      const onHers = await h.fetchAs(PERSONAS.bob, `/api/files/trash/${action}`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ root: ALICE_HOME, id }),
+      });
+      expect(onHers.status).toBe(403);
+      expect(leaks(await onHers.text())).toBe(false);
+      // On his own root: alice's item is not his, so it does not exist.
+      const onHis = await h.fetchAs(PERSONAS.bob, `/api/files/trash/${action}`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ root: BOB_HOME, id }),
+      });
+      expect(onHis.status).toBe(404);
+      expect((await onHis.json()).reason).toBe("not_found");
+    }
+    const own = await h.fetchAs(
+      PERSONAS.bob,
+      `/api/files/trash?path=${encodeURIComponent(BOB_HOME)}`,
+    );
+    expect(own.status).toBe(200);
+    expect(leaks(await own.text())).toBe(false);
+    const direct = await h.fetchAs(
+      PERSONAS.bob,
+      `/api/files/content?path=${encodeURIComponent(`${ALICE_HOME}/.deckterm-trash/${id}`)}`,
+    );
+    expect(direct.status).toBe(403);
+    expect(await direct.text()).not.toContain("kept-in-trash");
+
+    const bobTerm = await newTerminal(PERSONAS.bob, BOB_HOME);
+    try {
+      const out = stripAnsi(
+        await h.runInTerminal(PERSONAS.bob, bobTerm, `ls ${ALICE_HOME}/.deckterm-trash 2>&1`),
+      );
+      expect(out).toContain("Permission denied");
+      expect(out).not.toContain(id);
+    } finally {
+      expect((await endTerminal(PERSONAS.bob, bobTerm)).status).toBe(200);
+    }
+    // Still in alice's Trash, untouched by bob's attempts.
+    const hers = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files/trash?path=${encodeURIComponent(ALICE_HOME)}`,
+    );
+    expect((await hers.json()).items.map((item: { id: string }) => item.id)).toContain(id);
+  }, 60000);
+
+  test("disabling bob ends his attached and his detached session, closes his socket and stops his tmux server; alice's terminal keeps running", async () => {
+    // Product rule: PATCH /api/users/:id {disabled: true} runs killUserSessions, which ends live terminals (killOwnedTerminalsFor) and every active brokered row, then stops the person's scope (endRecordedBrokeredSessionsFor, backend/server.ts).
+    const bobUid = h.unixUid("dtbob");
+    // "Attached": a browser socket is open on it. "Detached": no browser is
+    // connected and only the server's own attach client holds the session,
+    // as after closing a tab. (A session with no attach client at all does
+    // not last on a running server: slice I8 re-attaches it after about a
+    // second. Rows with nothing in memory are covered by "bob disabled while
+    // DeckTerm was stopped" above.)
+    const attachedId = await newTerminal(PERSONAS.bob, BOB_HOME);
+    const detachedId = await newTerminal(PERSONAS.bob, BOB_HOME);
+    const aliceId = await aliceShellId();
+    const socket = await keepAttached(PERSONAS.bob, attachedId);
+    try {
+      const connections = async () => {
+        const list = await listTerminals(PERSONAS.bob);
+        const count = (id: string) =>
+          list.find((t) => t.id === id)?.activeConnectionCount;
+        return { attached: count(attachedId), detached: count(detachedId) };
+      };
+      let seen = await connections();
+      for (let i = 0; i < 20 && seen.attached !== 1; i++) {
+        await new Promise((r) => setTimeout(r, 250));
+        seen = await connections();
+      }
+      expect(seen).toEqual({ attached: 1, detached: 0 });
+      expect(scopeActive(bobUid)).toBe(true);
+      const scopeStops = () =>
+        h.readAudit(
+          "action = 'tmux_server.stop' AND decision = 'allow' AND reason = 'user_disabled' AND resource_id = ?",
+          userIds.bob,
+        ).length;
+      const stopsBefore = scopeStops();
+
+      const disable = await setDisabled(userIds.bob, true);
+      expect(disable.status).toBe(200);
+
+      const code = await Promise.race([
+        socket.closed,
+        new Promise<null>((r) => setTimeout(() => r(null), 10_000)),
+      ]);
+      expect(code).not.toBeNull();
+      expect(socket.texts).toContain("user_disabled");
+      for (const id of [attachedId, detachedId]) {
+        expect(rowStatus(id)).toBe("ended");
+        expect(
+          h.readAudit(
+            "resource_id = ? AND action = 'terminal.revoked' AND decision = 'allow' AND reason = 'user_disabled'",
+            id,
+          ).length,
+        ).toBeGreaterThanOrEqual(1);
+      }
+      expect(scopeActive(bobUid)).toBe(false);
+      expect(scopeStops()).toBe(stopsBefore + 1);
+      const att = await h.attachTerminal(PERSONAS.bob, detachedId);
+      expect(att.opened).toBe(false);
+
+      // alice's terminal is not touched.
+      expect(rowStatus(aliceId)).toBe("active");
+      const out = stripAnsi(
+        await h.runInTerminal(PERSONAS.alice, aliceId, 'echo "STILL$((40+2))"'),
+      );
+      expect(out).toContain("STILL42");
+    } finally {
+      try {
+        socket.ws.close();
+      } catch {
+        // already closed
+      }
+      const enable = await setDisabled(userIds.bob, false);
+      expect(enable.status).toBe(200);
+    }
+  }, 90000);
+
+  test("terminal caps hold with two people: alice stops at the per-person cap, bob at the server-wide cap, and an ended terminal frees its place", async () => {
+    // Product rule: getTerminalCreationError (backend/server.ts) refuses a create with 429 at MAX_TERMINALS_PER_USER per person and OPENCODE_WEB_MAX_TERMINALS for the server, counting live terminals.
+    // Start from no live terminal of anyone: end alice's (her shell above
+    // and the one "restart: adoption" left) and any of bob's.
+    for (const persona of [PERSONAS.alice, PERSONAS.bob]) {
+      for (const t of await listTerminals(persona)) {
+        if (t.status === "active") expect((await endTerminal(persona, t.id)).status).toBe(200);
+      }
+    }
+    aliceShell = "";
+    const opened: Array<[Who, string]> = [];
+    const open = async (persona: Who) => {
+      const res = await createTerminal(persona, persona === PERSONAS.alice ? ALICE_HOME : BOB_HOME);
+      if (res.status === 200) opened.push([persona, (await res.json()).id as string]);
+      return res;
+    };
+    h.bootEnv = { MAX_TERMINALS_PER_USER: "2", OPENCODE_WEB_MAX_TERMINALS: "3" };
+    try {
+      await h.restart();
+      const health = await (await fetch(`${h.baseUrl}/api/health`)).json();
+      expect({ max: health.maxTerminals, live: health.terminals }).toEqual({ max: 3, live: 0 });
+
+      expect((await open(PERSONAS.alice)).status).toBe(200);
+      expect((await open(PERSONAS.alice)).status).toBe(200);
+      const thirdOfAlice = await open(PERSONAS.alice);
+      expect(thirdOfAlice.status).toBe(429);
+      expect((await thirdOfAlice.json()).error).toBe("Maximum terminals per user (2) reached.");
+
+      // bob has none yet, so only the server-wide cap can stop his second.
+      expect((await open(PERSONAS.bob)).status).toBe(200);
+      const secondOfBob = await open(PERSONAS.bob);
+      expect(secondOfBob.status).toBe(429);
+      expect((await secondOfBob.json()).error).toBe("Maximum terminals (3) reached.");
+
+      const [, firstOfAlice] = opened[0];
+      expect((await endTerminal(PERSONAS.alice, firstOfAlice)).status).toBe(200);
+      opened.shift();
+      expect((await open(PERSONAS.bob)).status).toBe(200);
+    } finally {
+      for (const [persona, id] of opened) await endTerminal(persona, id).catch(() => {});
+      h.bootEnv = {};
+      await h.restart();
+    }
+  }, 120000);
+});
+
+// ---------------------------------------------------------------------------
 // 17 · Phase B — tunnel actors are untrusted in isolation mode
 // ---------------------------------------------------------------------------
 describe("phase B: tunnel actors denied", () => {
