@@ -79,7 +79,7 @@ test("bootstrap_required points at finishing setup", () => {
   expect(out.text.toLowerCase()).toContain("bootstrap");
 });
 
-test("missing_capability names the grant and resource", () => {
+test("missing_capability on a folder says it plainly, without the grant name or the folder id", () => {
   const out = describeAccessDenied({
     error: "DeckTerm capability denied",
     reason: "missing_capability",
@@ -87,9 +87,12 @@ test("missing_capability names the grant and resource", () => {
     resourceType: "root",
     resourceId: "root-7",
   });
-  expect(out.showSetupCta).toBe(true);
-  expect(out.text).toContain("root.use");
-  expect(out.text).toContain("root-7");
+  expect(out.showSetupCta).toBe(false);
+  expect(out.text).toBe(
+    "You can't use this folder: you have not been given it yet. The DeckTerm owner or an administrator can give you a folder in Settings, Users.",
+  );
+  expect(out.text).not.toContain("root.use");
+  expect(out.text).not.toContain("root-7");
 });
 
 test("non-access payloads return null so callers keep their own formatting", () => {
@@ -351,4 +354,152 @@ test("team_requires_isolation: explained in words, with the setting that lifts i
   });
   expect(notice.body).toBe(out.text);
   expect(notice.key).toBe("refusal:team_requires_isolation");
+});
+
+// Settings, Users (slice U1): a colleague without a folder, or without a
+// Unix account link, reads what is missing, who can give it and where.
+
+test("opening a terminal without the folder: a plain sentence that names Settings, Users, with no id and no capability name", () => {
+  const payloads = [
+    {
+      error: "DeckTerm capability denied",
+      message: "The current user is missing the required DeckTerm capability grant.",
+      reason: "missing_capability",
+      capability: "terminal.create",
+      resourceType: "root",
+      resourceId: "root_0123abcd",
+    },
+    { reason: "missing_capability", capability: "root.use", resourceType: "root", resourceId: "root_0123abcd" },
+    {
+      error: "Forbidden terminal root",
+      reason: "forbidden_root",
+      path: null,
+      setting: "root_grants",
+      message:
+        "Cannot start a terminal there: the directory is outside the roots granted to you. Use a path inside one of your roots, or ask an admin to grant this root in Setup.",
+    },
+  ];
+  for (const payload of payloads) {
+    const notice = planRefusalNotice({
+      title: "Couldn't open a terminal",
+      status: 403,
+      payload,
+      scope: "terminal-create",
+    });
+    expect(notice.body).toBe(
+      "You can't open a terminal here: you have not been given this folder yet. The DeckTerm owner or an administrator can give you a folder in Settings, Users.",
+    );
+    expect(notice.body).not.toContain("root_0123abcd");
+    expect(notice.body).not.toContain("terminal.create");
+    expect(notice.body).not.toContain("root.use");
+    expect(notice.body).not.toContain("capability");
+    expect(notice.body).not.toContain("Setup");
+    expect(notice.action).toBe(null);
+    expect(notice.key).toBe("refusal:no_folder");
+  }
+  // Another capability, or the same refusal elsewhere, keeps its own words.
+  const attach = planRefusalNotice({
+    title: "Couldn't open a terminal",
+    status: 403,
+    payload: { reason: "missing_capability", capability: "terminal.attach", resourceType: "terminal", resourceId: "t1" },
+    scope: "terminal-create",
+  });
+  expect(attach.key).toBe("refusal:missing_capability");
+});
+
+test("a person whose Unix account is not linked or is suspended is told the owner links it in Settings, Users", () => {
+  for (const [reason, words] of [
+    ["os_mapping_required", "not linked to a Unix account"],
+    ["os_mapping_suspended", "is suspended"],
+    ["os_mapping_drift", "has changed since it was linked"],
+    ["os_mapping_ineligible", "no longer meets"],
+  ]) {
+    const notice = planRefusalNotice({
+      title: "Couldn't open a terminal",
+      status: 403,
+      payload: { error: "OS isolation denied", reason },
+      scope: "terminal-create",
+    });
+    expect(notice.body).toContain(words);
+    expect(notice.body).toContain("The DeckTerm owner can");
+    expect(notice.body).toContain("Settings, Users");
+    expect(notice.body).not.toContain(reason);
+    expect(notice.action).toBe(null);
+    expect(notice.key).toBe(`refusal:${reason}`);
+  }
+});
+
+test("the Unix account link refusals are plain sentences", () => {
+  const cases = [
+    ["account_missing", "There is no Unix account with that name on this server."],
+    ["ineligible:missing_required_group", "not in the group this server allows for DeckTerm people"],
+    ["ineligible:uid_zero", "root account"],
+    ["ineligible:privileged_group_member", "administrator rights"],
+    ["ineligible:something_new", "does not meet the rules"],
+    ["mapping_exists", "already linked to another Unix account"],
+    ["uid_already_mapped", "already linked to another person"],
+    ["account_held", "still holds this Unix account"],
+    ["account_has_processes", "still runs on the server outside DeckTerm"],
+    ["account_idle_unproven", "could not prove that nothing of this account still runs"],
+    ["live_brokered_sessions", "still running under that account"],
+    ["drift", "cannot be reactivated"],
+    ["no_mapping", "not linked to a Unix account any more"],
+    ["mapping_busy", "Wait a moment"],
+    ["missing_role", "Ask the DeckTerm owner"],
+  ];
+  for (const [reason, words] of cases) {
+    const out = describeAccessDenied({ error: reason, reason }, { status: 409 });
+    expect(out.text).toContain(words);
+    expect(out.text).not.toContain(reason);
+    expect(out.showSetupCta).toBe(false);
+    expect(out.action).toBe(null);
+    expect(out.code).toBe(reason);
+  }
+});
+
+// Round 2 of slice U1: Files, Git and Search say the same plainly.
+
+test("Files, Git and Search: a folder the person was not given is one plain sentence, other capability refusals keep their words", () => {
+  const sentence =
+    "You can't use this folder: you have not been given it yet. The DeckTerm owner or an administrator can give you a folder in Settings, Users.";
+  for (const payload of [
+    { error: "DeckTerm capability denied", reason: "missing_capability", capability: "root.use", resourceType: "root", resourceId: "root_9f8e7d" },
+    { reason: "missing_capability", capability: "terminal.create", resourceType: "root", resourceId: "root_9f8e7d" },
+    {
+      error: "Forbidden path",
+      reason: "forbidden_root",
+      path: "/srv/other",
+      setting: "root_grants",
+      message: '"/srv/other" is outside the roots granted to you. Use a path inside one of your roots, or ask an admin to grant this root in Setup.',
+    },
+  ]) {
+    const out = describeAccessDenied(payload);
+    expect(out.text).toBe(sentence);
+    expect(out.text).not.toContain("root_9f8e7d");
+    expect(out.text).not.toContain("Setup");
+    expect(out.showSetupCta).toBe(false);
+    expect(out.action).toBe(null);
+    for (const scope of ["file-explorer", "git-checkout", ""]) {
+      expect(planRefusalNotice({ title: "Couldn't open the folder", status: 403, payload, scope }).body).toBe(sentence);
+    }
+  }
+  // Not about a folder: today's text, with Setup.
+  const terminal = describeAccessDenied({
+    reason: "missing_capability",
+    capability: "terminal.attach",
+    resourceType: "terminal",
+    resourceId: "term_1",
+  });
+  expect(terminal.text).toBe(
+    'You\'re missing the "terminal.attach" capability grant for terminal term_1. An admin can grant it in Setup.',
+  );
+  expect(terminal.action).toBe("setup");
+  // The allowed-roots refusal (a setting, not a grant) keeps its own detail.
+  expect(
+    describeAccessDenied({
+      reason: "forbidden_root",
+      setting: "ALLOWED_FILE_ROOTS",
+      message: '"/opt/x" is outside the allowed roots (ALLOWED_FILE_ROOTS).',
+    }).text,
+  ).toContain("ALLOWED_FILE_ROOTS");
 });

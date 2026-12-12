@@ -113,6 +113,10 @@
       "Give an agent a job. It works in its own terminal (optionally its own git worktree), your checks run, and a second agent reviews the result.",
     compose:
       "Write a longer message here, then send it to the terminal in one piece. Handy for prompts on a phone.",
+    users:
+      "Add people and give each member a folder to work in: a member can open terminals only in the folders you give them.",
+    "users-isolation":
+      "Add people, give each member a folder to work in, and link each person to their Unix account: their shells run under that account.",
   });
 
   // Toolbar action id -> id of the row in keyboard-shortcuts.js that opens it.
