@@ -673,22 +673,113 @@ test("the changed-repository refusal reads as one line through the git error for
 // Every place in app.js that sends one of the path calls sends gitTop from
 // the status's top folder, shows the refusal through formatGitError and
 // refreshes the status after it.
+// Each sender reads the status's top folder once, as its first statement,
+// before any wait: a status that arrives during the action must not pair the
+// old path with a new top folder (the re-check of the review of tree K).
+function expectTopReadFirst(method) {
+  const read = method.indexOf("const seenTop = this.state.root;");
+  expect(read).toBeGreaterThan(0);
+  const firstWait = method.indexOf("await ");
+  expect(firstWait).toBeGreaterThan(read);
+  // nothing but the signature and comment lines comes before it
+  const before = method.slice(method.indexOf("{\n") + 2, read);
+  expect(before.split("\n").every((line) => line.trim() === "" || line.trim().startsWith("//"))).toBe(true);
+  // and the live value is not read again for the request
+  expect(method).not.toContain("gitTopBody(this.state.root)");
+  expect(method).not.toContain("withGitTopParam(params, this.state.root)");
+}
+
+test("app.js: no sender reads the top folder at the moment of the request", () => {
+  const src = require("node:fs").readFileSync(
+    new URL("./app.js", import.meta.url),
+    "utf8",
+  );
+  expect(src).not.toContain("gitTopBody(this.state.root)");
+  expect(src).not.toContain("withGitTopParam(params, this.state.root)");
+  expect(src.split("gitTopBody(seenTop)").length - 1).toBe(4);
+  expect(src.split("withGitTopParam(params, seenTop)").length - 1).toBe(2);
+});
+
+// The resolve flow reads and saves the file before it stages: a status that
+// arrives in between (a repository made in the subfolder, say) changes the
+// panel's top folder, and the stage step must still name the one the path
+// was listed by, so the server refuses it. The method's own text runs here
+// with a stand-in for the panel.
+test("app.js: the resolve's stage step names the top folder the path was listed by, also when a status arrives while the file is saved", async () => {
+  const text = appMethod("  async resolveConflict(path, mode) {") + "\n  }";
+  const requests = [];
+  const panel = {
+    state: { cwd: "/repo/sub", root: "/repo", selectedPath: null, rootUnknown: false },
+    currentCwd: "/repo/sub",
+    statusAbsPath(rel) {
+      return `${this.state.root}/${rel}`;
+    },
+    showCommitStatus() {},
+    async refresh() {},
+  };
+  const fetchStub = async (url, init = {}) => {
+    requests.push({ url: String(url), init });
+    if (String(url).startsWith("/api/files/content?")) {
+      return { ok: true, json: async () => ({ content: "x", mtimeMs: 1 }) };
+    }
+    if (url === "/api/files/content") {
+      // The status refresh lands while the save is on its way.
+      panel.state.root = "/repo/sub";
+      return { ok: true, json: async () => ({}) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  const make = new Function(
+    "fetch",
+    "window",
+    "formatGitError",
+    "gitTopBody",
+    "isGitTopChanged",
+    "notifyGitTopUnknown",
+    "GIT_TOP_UNKNOWN_NOTICE",
+    `return ({ ${text} }).resolveConflict;`,
+  );
+  const resolveConflict = make(
+    fetchStub,
+    { MergeConflicts: { resolveConflicts: () => ({ ok: true, content: "y" }) } },
+    (data, fallback) => fallback,
+    gitTopBody,
+    isGitTopChanged,
+    () => {},
+    "busy",
+  );
+  const result = await resolveConflict.call(panel, "a.txt", "ours");
+  expect(result).toEqual({ ok: true });
+  const read = requests[0];
+  expect(read.url).toBe("/api/files/content?path=%2Frepo%2Fa.txt");
+  const stage = requests.find((r) => r.url === "/api/git/resolve-stage");
+  expect(JSON.parse(stage.init.body)).toEqual({
+    cwd: "/repo/sub",
+    paths: ["a.txt"],
+    resolution: "ours",
+    gitTop: "/repo",
+  });
+});
+
 test("app.js: stage and unstage (stagePaths) send gitTop and refresh after the refusal", () => {
   const m = appMethod("  async stagePaths(paths, unstage) {");
-  expect(m).toContain("body: JSON.stringify({ cwd, paths, ...gitTopBody(this.state.root) }),");
+  expect(m).toContain("body: JSON.stringify({ cwd, paths, ...gitTopBody(seenTop) }),");
+  expectTopReadFirst(m);
   expect(m).toContain("formatGitError(data,");
   expect(m).toContain("if (isGitTopChanged(data)) await this.refresh();");
 });
 
 test("app.js: stage and unstage of one file (toggleStage) send gitTop and refresh after the refusal", () => {
   const m = appMethod("  async toggleStage(path, isCurrentlyStaged) {");
-  expect(m).toContain("...gitTopBody(this.state.root),");
+  expect(m).toContain("...gitTopBody(seenTop),");
+  expectTopReadFirst(m);
   expect(m).toContain("if (isGitTopChanged(data)) await this.refresh();");
 });
 
 test("app.js: discard sends gitTop and refreshes after the refusal", () => {
   const m = appMethod("  async discardFile(file) {");
-  expect(m).toContain("...gitTopBody(this.state.root),");
+  expect(m).toContain("...gitTopBody(seenTop),");
+  expectTopReadFirst(m);
   expect(m).toContain('formatGitError(data, "Discard failed")');
   expect(m).toContain("if (isGitTopChanged(data)) await this.refresh();");
 });
@@ -696,20 +787,23 @@ test("app.js: discard sends gitTop and refreshes after the refusal", () => {
 test("app.js: the resolve's stage step sends gitTop and refreshes after the refusal", () => {
   const m = appMethod("  async resolveConflict(path, mode) {");
   expect(m).toContain('fetch("/api/git/resolve-stage"');
-  expect(m).toContain("...gitTopBody(this.state.root),");
+  expect(m).toContain("...gitTopBody(seenTop),");
+  expectTopReadFirst(m);
   expect(m).toContain("if (isGitTopChanged(stageData)) await this.refresh();");
 });
 
 test("app.js: the diff of a path sends gitTop and refreshes after the refusal", () => {
   const m = appMethod("  async showPatchDiff(path) {");
-  expect(m).toContain('params.set("path", path);\n        withGitTopParam(params, this.state.root);');
+  expect(m).toContain('params.set("path", path);\n        withGitTopParam(params, seenTop);');
+  expectTopReadFirst(m);
   expect(m).toContain("if (isGitTopChanged(data)) void this.refresh();");
 });
 
 test("app.js: the history of a path sends gitTop and refreshes after the refusal", () => {
   const m = appMethod("  async showTimeline(path) {");
-  expect(m).toContain("withGitTopParam(params, this.state.root);");
+  expect(m).toContain("withGitTopParam(params, seenTop);");
   expect(m).toContain("if (isGitTopChanged(data)) void this.refresh();");
+  expectTopReadFirst(m);
 });
 
 test("app.js: no other place sends a path call without gitTop", () => {

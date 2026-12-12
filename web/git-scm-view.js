@@ -747,6 +747,12 @@ class GitScmViewController {
     const target =
       this.historyScope === "file" ? this.activeFileHistoryTarget() : null;
     const desiredPath = target?.state === "path" ? target.path : null;
+    // The top folder that path was named from, read in the same step as the
+    // path (activeFileHistoryTarget reads the same status): the controller
+    // keeps the pair, so a status that arrives later cannot change one of them.
+    const desiredTop = desiredPath
+      ? (this.gitManager?.state?.root ?? null)
+      : null;
     if (this.historyScope === "file" && !desiredPath) {
       if (this._historyCtl) {
         this._historyCtl.unmount();
@@ -763,8 +769,12 @@ class GitScmViewController {
       return;
     }
 
-    // Recreate the controller when the scope path changes (repo↔file, file→file).
-    if (this._historyCtl && this._historyPath !== desiredPath) {
+    // Recreate the controller when the scope path changes (repo↔file, file→file)
+    // or the top folder the path is named from.
+    if (
+      this._historyCtl &&
+      (this._historyPath !== desiredPath || this._historyTop !== desiredTop)
+    ) {
       this._historyCtl.unmount();
       this._historyCtl = null;
     }
@@ -774,14 +784,15 @@ class GitScmViewController {
       // own the whole body).
       body.innerHTML = "";
       this._historyPath = desiredPath;
+      this._historyTop = desiredTop;
       this._historyCtl = new ghv.GitHistoryViewController({
         document: this.doc,
         getTerminalManager: this.getTerminalManagerFn,
         getCwd: () => this.cwd(),
         path: desiredPath,
-        // The top folder the Git panel's status named (gitTop), and a status
+        // The top folder the path was named from (gitTop), and a status
         // refresh after the server says the repository changed since.
-        getGitTop: () => this.gitManager?.state?.root ?? null,
+        gitTop: desiredTop,
         onGitTopChanged: () => void this.refresh(),
       });
       this._historyCtl.mount(body);

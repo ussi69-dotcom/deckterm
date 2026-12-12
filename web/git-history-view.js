@@ -89,9 +89,11 @@ function resolveFormatGitError() {
 //   getTerminalManager () => TerminalManager (for openDiffTab on row click)
 //   getCwd             () => string — the current git repo cwd for /api/git/log
 //   path               optional repo-relative path to scope to a single file (6b)
-//   getGitTop          () => string|null — the top folder the Git panel's status
-//                      named; a file history sends it as `gitTop`, so the server
-//                      refuses (git_top_changed) when the repository changed
+//   gitTop             string|null — the top folder of the status `path` was named
+//                      from, taken together with the path (a value, never read
+//                      again later); a file history sends it as `gitTop`, so the
+//                      server refuses (git_top_changed) when the repository
+//                      changed
 //   onGitTopChanged    () => void — called after that refusal (refresh the status)
 class GitHistoryViewController {
   constructor(options = {}) {
@@ -110,8 +112,7 @@ class GitHistoryViewController {
         : () => options.cwd || "";
     // Optional: when set, history is scoped to this file's commits (6b)
     this.path = options.path || null;
-    this.getGitTopFn =
-      typeof options.getGitTop === "function" ? options.getGitTop : () => null;
+    this.gitTop = typeof options.gitTop === "string" ? options.gitTop : null;
     this.onGitTopChanged =
       typeof options.onGitTopChanged === "function"
         ? options.onGitTopChanged
@@ -188,9 +189,9 @@ class GitHistoryViewController {
       let url = `/api/git/log?cwd=${encodeURIComponent(cwd)}&limit=50`;
       if (this.path) {
         url += `&path=${encodeURIComponent(this.path)}`;
-        // The top folder the status named, so the server refuses the history
-        // of a path listed by a repository that has changed since.
-        const top = this.getGitTopFn();
+        // The top folder the path was named from, so the server refuses the
+        // history of a path listed by a repository that has changed since.
+        const top = this.gitTop;
         if (typeof top === "string" && top.startsWith("/")) {
           url += `&gitTop=${encodeURIComponent(top)}`;
         }

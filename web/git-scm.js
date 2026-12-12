@@ -402,8 +402,10 @@ function gitHistoryTarget(absPath, panelCwd, info) {
 }
 
 // The top folder the page's status named (the status answer's `root`, as the
-// server spelled it: GitManager's state.root, read through gitStatusTop()),
-// sent back with every Git panel path call (stage, unstage, discard, the
+// server spelled it: GitManager's state.root, read through gitStatusTop()).
+// Each action reads it once when it starts, in the same step as it takes the
+// path, and never again after a wait (a status that arrives meanwhile would
+// pair an old path with a new top folder). It is sent back with every Git panel path call (stage, unstage, discard, the
 // diff and the history of a path, the resolve's stage step) as `gitTop`. The
 // server refuses the call (`git_top_changed`) when the repository under the
 // folder changed since that status, so a path listed by the old one never

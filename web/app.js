@@ -4712,12 +4712,15 @@ class GitManager {
   }
 
   async stagePaths(paths, unstage) {
+    // The top folder of the status this path was listed by, read here before
+    // any wait: a status that arrives meanwhile must not change it (gitTopBody).
+    const seenTop = this.state.root;
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const res = await fetch(unstage ? "/api/git/unstage" : "/api/git/stage", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cwd, paths, ...gitTopBody(this.state.root) }),
+        body: JSON.stringify({ cwd, paths, ...gitTopBody(seenTop) }),
       });
       const data = await res.json();
       if (data.error) {
@@ -4735,6 +4738,9 @@ class GitManager {
   }
 
   async discardFile(file) {
+    // The top folder of the status this path was listed by, read here before
+    // any wait: a status that arrives meanwhile must not change it (gitTopBody).
+    const seenTop = this.state.root;
     const untracked = statusLetter(file) === "U";
     const question = untracked
       ? `Delete untracked file ${file.path}?`
@@ -4754,7 +4760,7 @@ class GitManager {
           cwd,
           paths: [file.path],
           confirm: true,
-          ...gitTopBody(this.state.root),
+          ...gitTopBody(seenTop),
         }),
       });
       const data = await res.json();
@@ -4781,6 +4787,9 @@ class GitManager {
   // POST /api/git/resolve-stage (writes the explicit merge.resolve audit row).
   // mode: "ours" | "theirs" | "both". Returns { ok, error? }; never throws.
   async resolveConflict(path, mode) {
+    // The top folder of the status this path was listed by, read here before
+    // any wait: a status that arrives meanwhile must not change it (gitTopBody).
+    const seenTop = this.state.root;
     const cwd = this.state.cwd || this.currentCwd;
     const abs = this.statusAbsPath(path);
     if (!abs) {
@@ -4836,7 +4845,7 @@ class GitManager {
           cwd,
           paths: [path],
           resolution: mode,
-          ...gitTopBody(this.state.root),
+          ...gitTopBody(seenTop),
         }),
       });
       const stageData = await stageRes.json().catch(() => ({}));
@@ -4999,13 +5008,16 @@ class GitManager {
 
   // Legacy unified-patch rendering (diff2html / plain text) — fallback path.
   async showPatchDiff(path) {
+    // The top folder of the status this path was listed by, read here before
+    // any wait: a status that arrives meanwhile must not change it (gitTopBody).
+    const seenTop = this.state.root;
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const mode = this.state.diffMode || "working";
       const params = new URLSearchParams({ cwd });
       if (path) {
         params.set("path", path);
-        withGitTopParam(params, this.state.root);
+        withGitTopParam(params, seenTop);
       }
       if (mode === "staged") {
         params.set("staged", "1");
@@ -5153,6 +5165,9 @@ class GitManager {
   // the user diff any revision against its previous revision (root commit ->
   // empty tree). Reuses renderMergeDiff for the diff itself.
   async showTimeline(path) {
+    // The top folder of the status this path was listed by, read here before
+    // any wait: a status that arrives meanwhile must not change it (gitTopBody).
+    const seenTop = this.state.root;
     const container = this.panel.querySelector("#git-timeline");
     if (!container) return;
     const resolvedPath = path || this.state.selectedPath;
@@ -5177,7 +5192,7 @@ class GitManager {
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const params = new URLSearchParams({ cwd, path: resolvedPath });
-      withGitTopParam(params, this.state.root);
+      withGitTopParam(params, seenTop);
       const res = await fetch(`/api/git/log?${params.toString()}`);
       const data = await res.json();
       if (data.error) {
@@ -5292,6 +5307,9 @@ class GitManager {
   }
 
   async toggleStage(path, isCurrentlyStaged) {
+    // The top folder of the status this path was listed by, read here before
+    // any wait: a status that arrives meanwhile must not change it (gitTopBody).
+    const seenTop = this.state.root;
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const endpoint = isCurrentlyStaged
@@ -5303,7 +5321,7 @@ class GitManager {
         body: JSON.stringify({
           cwd,
           paths: [path],
-          ...gitTopBody(this.state.root),
+          ...gitTopBody(seenTop),
         }),
       });
 
