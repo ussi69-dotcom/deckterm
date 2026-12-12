@@ -1634,3 +1634,85 @@ test("from a subfolder, a confirming call killed at the top folder is refused as
   expect((await git(top, "diff", "--cached", "--name-only")).trim()).toBe("");
   await rm(shimDir, { recursive: true, force: true });
 });
+
+// ── Branches: "not a repository" is an answer of its own ──────────────────
+//
+// The command palette keeps a "not a repository" answer for a short time,
+// like a good one, and asks again after a failure, so the branches route
+// must tell the three apart without changing what a repository gets.
+
+test("branches answers a folder that is not a repository with its own reason, and a repository as before", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const nonRepo = join(allowedRoot, "not-a-repository-branches");
+  await mkdir(nonRepo, { recursive: true });
+  const res = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/git/branches?cwd=${encodeURIComponent(nonRepo)}`,
+    ),
+  );
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({
+    reason: "not_a_repository",
+    isRepository: false,
+  });
+
+  const ok = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/git/branches?cwd=${encodeURIComponent(repo)}`,
+    ),
+  );
+  expect(ok.status).toBe(200);
+  const body = (await ok.json()) as Record<string, unknown>;
+  expect(Object.keys(body).sort()).toEqual(["branches", "cwd"]);
+  expect(body.branches).toContain("main");
+  expect(body.cwd).toBe(repo);
+
+  // A folder outside every allowed root stays a failure, without that reason.
+  const denied = await app.fetch(
+    new Request(`http://deckterm.test/api/git/branches?cwd=${encodeURIComponent("/")}`),
+  );
+  expect(denied.ok).toBe(false);
+  expect(((await denied.json()) as any).reason).not.toBe("not_a_repository");
+});
+
+test("branches answers any other git failure as a failure, not as an empty repository", async () => {
+  // A `git` shim earlier on PATH fails `git branch` the way a refused
+  // repository does; every other git call goes to the real git.
+  const { chmod } = await import("node:fs/promises");
+  const realGit = Bun.which("git");
+  if (!realGit) throw new Error("git not found on PATH");
+  const shimDir = await mkdtemp(join(allowedRoot, "failing-git-"));
+  await writeFile(
+    join(shimDir, "git"),
+    [
+      "#!/bin/sh",
+      'for arg in "$@"; do',
+      '  if [ "$arg" = "branch" ]; then',
+      "    echo \"fatal: detected dubious ownership in repository\" >&2",
+      "    exit 128",
+      "  fi",
+      "done",
+      `exec "${realGit}" "$@"`,
+      "",
+    ].join("\n"),
+  );
+  await chmod(join(shimDir, "git"), 0o755);
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${shimDir}:${savedPath}`;
+  try {
+    const res = await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/branches?cwd=${encodeURIComponent(repo)}`,
+      ),
+    );
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.error).toBe("Git branch failed");
+    expect(String(body.message)).toContain("dubious ownership");
+    expect(body.reason).not.toBe("not_a_repository");
+    expect(body.branches).toBeUndefined();
+  } finally {
+    process.env.PATH = savedPath;
+    await rm(shimDir, { recursive: true, force: true });
+  }
+});

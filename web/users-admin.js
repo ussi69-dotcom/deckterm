@@ -364,6 +364,12 @@ function filterUserRows(rows, query) {
   );
 }
 
+// What the Settings search box says: on the Users tab it searches people
+// and their sessions, everywhere else the settings.
+function settingsSearchLabel(onUsersTab) {
+  return onUsersTab ? "Search people and sessions" : "Search settings";
+}
+
 // ── Pure HTML renderers (DOM-free, unit-tested via string assertions) ───────
 
 // Company sign-in (design 6.3): a person is added by their Entra object ID,
@@ -870,6 +876,24 @@ function sessionPersonLabel(session) {
   );
 }
 
+// Settings search on the Users tab, for the sessions list: the sessions
+// whose person (as the row shows them), e-mail address or folder contain
+// the query, in any case. An empty query keeps every session.
+function filterAdminSessions(sessions, query) {
+  const list = Array.isArray(sessions) ? sessions : [];
+  const needle = String(query ?? "").trim().toLowerCase();
+  if (!needle) return list;
+  return list.filter(
+    (s) =>
+      s &&
+      typeof s === "object" &&
+      [sessionPersonLabel(s), s.email, s.folder].some(
+        (value) =>
+          typeof value === "string" && value.toLowerCase().includes(needle),
+      ),
+  );
+}
+
 // The design's wording. Ending your own session also clears its agent
 // Resume data (only another person's end keeps it), so that confirmation
 // promises no resume.
@@ -993,7 +1017,11 @@ function renderSessionsSection(doc, rows, state = {}) {
       el(
         "p",
         "users-admin-empty users-admin-sessions-empty",
-        state.loading ? "Loading…" : "No sessions are running.",
+        state.loading
+          ? "Loading…"
+          : state.searching
+            ? "No sessions match your search."
+            : "No sessions are running.",
       ),
     );
     return section;
@@ -1498,6 +1526,7 @@ class UsersAdminController {
   setFilter(query) {
     this.filter = String(query ?? "");
     this.render();
+    this.renderSessions();
   }
 
   // ── Render ───────────────────────────────────────────────────────────────────
@@ -1525,10 +1554,12 @@ class UsersAdminController {
 
   renderSessions() {
     if (!this.sessionsEl || !this.doc) return;
-    const rows = buildSessionRows(this.sessions, {
-      currentUserId: this.currentUser?.id || null,
-    });
+    const rows = buildSessionRows(
+      filterAdminSessions(this.sessions, this.filter),
+      { currentUserId: this.currentUser?.id || null },
+    );
     const section = renderSessionsSection(this.doc, rows, {
+      searching: Boolean(this.filter.trim()),
       loading: this.sessionsLoading,
       error: this.sessionsError,
       confirmingId: this.confirmingSessionId,
@@ -1984,6 +2015,7 @@ const UsersAdminModule = {
   buildUserRowView,
   buildUsersView,
   filterUserRows,
+  settingsSearchLabel,
   inviteFormHtml,
   isObjectId,
   buildOidcInvitePayload,
@@ -1998,6 +2030,7 @@ const UsersAdminModule = {
   createGrant,
   revokeGrant,
   buildSessionRows,
+  filterAdminSessions,
   formatSessionAge,
   sessionEndConfirmText,
   renderSessionsSection,
@@ -2031,6 +2064,7 @@ if (typeof exports !== "undefined") {
   exports.buildUserRowView = buildUserRowView;
   exports.buildUsersView = buildUsersView;
   exports.filterUserRows = filterUserRows;
+  exports.settingsSearchLabel = settingsSearchLabel;
   exports.inviteFormHtml = inviteFormHtml;
   exports.isObjectId = isObjectId;
   exports.buildOidcInvitePayload = buildOidcInvitePayload;
@@ -2045,6 +2079,7 @@ if (typeof exports !== "undefined") {
   exports.createGrant = createGrant;
   exports.revokeGrant = revokeGrant;
   exports.buildSessionRows = buildSessionRows;
+  exports.filterAdminSessions = filterAdminSessions;
   exports.formatSessionAge = formatSessionAge;
   exports.sessionEndConfirmText = sessionEndConfirmText;
   exports.renderSessionsSection = renderSessionsSection;

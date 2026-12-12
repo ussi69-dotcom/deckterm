@@ -184,6 +184,10 @@ function clampPanelHeightPercent({
 // ("bottom-right") drags two sides, and each neighbour is pushed only by the
 // side it touches: the tile beside moves sideways, the tile below moves down.
 // The amounts come from the tile's bounds before this step (`bounds`).
+// Where four tiles meet in the dragged corner (a two-by-two grid), the
+// meeting point moves for all four instead: each of the three other tiles
+// moves its own corner at that point to the new corner, so the four still
+// fill the same area (fourTileCornerPlan). A T shape keeps the pushes above.
 // Returns { pushes: [{ index, bounds }] } with the new bounds of each pushed
 // tile (`index` into `others`), or null when a push would leave a tile
 // smaller than the minimum (the resize is refused).
@@ -200,6 +204,13 @@ function planTileResize({
   const sides = ["right", "left", "bottom", "top"].filter((side) =>
     String(edge).includes(side),
   );
+  const corner = fourTileCornerPlan({
+    bounds,
+    newBounds,
+    sides,
+    others,
+    tolerance,
+  });
   const overlapsVertically = (a, b) =>
     !(a.y + a.height <= b.y || b.y + b.height <= a.y);
   const overlapsHorizontally = (a, b) =>
@@ -252,11 +263,67 @@ function planTileResize({
         }
       }
     }
+    if (corner && corner.has(index)) next = corner.get(index);
     if (!next) continue;
     if (next.width < minWidth || next.height < minHeight) return null;
     pushes.push({ index, bounds: next });
   }
   return { pushes };
+}
+
+// The three other tiles of a four-tile meeting point at the dragged corner,
+// each with its corner at that point moved to the new corner: Map(index ->
+// bounds). null when the corner is not one where exactly four tiles meet
+// (a plain edge, a T shape, a tile at the edge of the area).
+function fourTileCornerPlan({ bounds, newBounds, sides, others, tolerance }) {
+  const xSide = sides.find((side) => side === "right" || side === "left");
+  const ySide = sides.find((side) => side === "bottom" || side === "top");
+  if (!xSide || !ySide) return null;
+  const near = (a, b) => Math.abs(a - b) < tolerance;
+  const px = xSide === "right" ? bounds.x + bounds.width : bounds.x;
+  const py = ySide === "bottom" ? bounds.y + bounds.height : bounds.y;
+  const qx = xSide === "right" ? newBounds.x + newBounds.width : newBounds.x;
+  const qy = ySide === "bottom" ? newBounds.y + newBounds.height : newBounds.y;
+  // The dragged tile lies on the far side of the point from the side it
+  // drags; the others are named by the side of the point they lie on.
+  const draggedRight = xSide === "left";
+  const draggedBelow = ySide === "top";
+  const found = new Map(); // "beside" | "across" | "diagonal" -> index
+  for (let index = 0; index < others.length; index++) {
+    const other = others[index];
+    if (!other) continue;
+    const startsAtX = near(other.x, px);
+    const endsAtX = near(other.x + other.width, px);
+    const startsAtY = near(other.y, py);
+    const endsAtY = near(other.y + other.height, py);
+    if (!(startsAtX || endsAtX) || !(startsAtY || endsAtY)) continue;
+    const sameX = startsAtX === draggedRight;
+    const sameY = startsAtY === draggedBelow;
+    if (sameX && sameY) continue;
+    const role = sameY ? "beside" : sameX ? "across" : "diagonal";
+    if (found.has(role)) return null;
+    found.set(role, index);
+  }
+  if (found.size !== 3) return null;
+  const moved = new Map();
+  for (const index of found.values()) {
+    const other = others[index];
+    const next = { ...other };
+    if (near(other.x, px)) {
+      next.x = qx;
+      next.width = other.x + other.width - qx;
+    } else {
+      next.width = qx - other.x;
+    }
+    if (near(other.y, py)) {
+      next.y = qy;
+      next.height = other.y + other.height - qy;
+    } else {
+      next.height = qy - other.y;
+    }
+    moved.set(index, next);
+  }
+  return moved;
 }
 
 const TerminalSizing = {

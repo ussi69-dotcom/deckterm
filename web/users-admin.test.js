@@ -1321,3 +1321,69 @@ test("the Settings search box hands its text to the Users tab instead of renderi
   const panel = app.slice(app.indexOf("\n  renderUsersPanel() {"), app.indexOf("\n  async loadServerConfig() {"));
   expect(panel).toContain("this.usersAdminController.setFilter(this.query);");
 });
+
+// ── Settings search on the Users tab: the sessions list and the label ──────
+//
+// The search filtered the people table only, and the box still said
+// "Search settings". It now filters the sessions list too (by the person's
+// name or e-mail address and by the folder) and says what it searches.
+
+import { filterAdminSessions, settingsSearchLabel } from "./users-admin.js";
+
+test("filterAdminSessions keeps the sessions whose person, e-mail address or folder match", () => {
+  const legacy = { id: "term_legacy", userId: "legacy-actor", displayName: null, email: null, folder: "home" };
+  const sessions = [memberSession, ownSession, legacy];
+  const ids = (query) => filterAdminSessions(sessions, query).map((s) => s.id);
+  expect(ids("")).toEqual(["term_member", "term_own", "term_legacy"]);
+  expect(ids("   ")).toEqual(["term_member", "term_own", "term_legacy"]);
+  expect(ids("MEMBER ONE")).toEqual(["term_member"]);
+  expect(ids("owner@")).toEqual(["term_own"]);
+  expect(ids("projects")).toEqual(["term_member"]);
+  expect(ids("legacy")).toEqual(["term_legacy"]);
+  expect(ids("nobody")).toEqual([]);
+  expect(filterAdminSessions(undefined, "x")).toEqual([]);
+});
+
+test("renderSessionsSection says when no session matches the search", () => {
+  const doc = fakeDocument();
+  const text = renderSessionsSection(doc, [], { searching: true }).textContent;
+  expect(text).toContain("No sessions match your search.");
+  expect(text).not.toContain("No sessions are running.");
+});
+
+test("search on the Users tab also filters the sessions list without a request", () => {
+  const { calls, fetchImpl } = recordingFetch();
+  const owner = { id: "owner-1", role: "owner", disabled: false };
+  const controller = new UsersAdminController({ fetchImpl, currentUser: owner, document: fakeDocument() });
+  controller.root = { innerHTML: "" };
+  const host = { node: null, replaceChildren(node) { this.node = node; } };
+  controller.sessionsEl = host;
+  controller.sessions = [memberSession, ownSession];
+
+  controller.setFilter("projects");
+  expect(host.node.textContent).toContain("Member One");
+  expect(host.node.textContent).not.toContain("Owner Person");
+
+  controller.setFilter("nobody");
+  expect(host.node.textContent).toContain("No sessions match your search.");
+
+  controller.setFilter("");
+  expect(host.node.textContent).toContain("Member One");
+  expect(host.node.textContent).toContain("Owner Person");
+  expect(calls).toEqual([]);
+});
+
+test("the Settings search box says what it searches on the Users tab and goes back on another tab", () => {
+  expect(settingsSearchLabel(true)).toBe("Search people and sessions");
+  expect(settingsSearchLabel(false)).toBe("Search settings");
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  const start = app.indexOf("\n  renderList() {");
+  const body = app.slice(start, app.indexOf("\n  }\n", start));
+  expect(start).toBeGreaterThan(0);
+  const labelAt = body.indexOf("settingsSearchLabel?.(onUsersTab)");
+  expect(labelAt).toBeGreaterThan(0);
+  expect(body).toContain('setAttribute("placeholder", searchLabel)');
+  expect(body).toContain('setAttribute("aria-label", searchLabel)');
+  // Set before the Users tab returns early, so every tab sets its own label.
+  expect(labelAt).toBeLessThan(body.indexOf("this.renderUsersPanel()"));
+});
