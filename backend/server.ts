@@ -302,17 +302,22 @@ import {
 import {
   createOsMapping,
   deleteOsMapping,
+  deleteOsMappingRoots,
   getOsMapping,
+  listOsMappingRootIds,
   listOsMappings,
   provisionProjectRoot,
   reactivateOsMapping,
   recordIsolationDeny,
+  recordOsMappingRoot,
   revokeRootUseGrant,
   suspendOsMapping,
 } from "./services/foundation-state";
 import {
   gatherOsAccountFacts,
   evaluateOsAccountEligibility,
+  inspectMappedHome,
+  osMappingProtectedPathsFor,
   resolveEligibilityPolicy,
 } from "./services/os-mapping-eligibility";
 import {
@@ -8007,13 +8012,7 @@ export function createWebApp() {
     const stateDir =
       process.env.DECKTERM_STATE_DIR ||
       `${process.env.HOME || "/home/deploy"}/.deckterm`;
-    return [
-      stateDir,
-      "/usr/local/lib/deckterm/deckterm-broker",
-      "/etc/deckterm",
-      "/etc/deckterm/broker.json",
-      "/etc/sudoers.d/deckterm-broker",
-    ];
+    return osMappingProtectedPathsFor(stateDir);
   }
 
   app.get("/api/os-mappings", async (c) => {
@@ -8112,28 +8111,13 @@ export function createWebApp() {
       // resolver denies any unmapped/suspended actor before a grant is consulted.
       let rootProvisioned: string | null = null;
       const home = facts.home;
-      const homeEligible = (() => {
-        try {
-          if (!home || !home.startsWith("/") || home === "/") return false;
-          if (
-            osMappingProtectedPaths().some(
-              (p) =>
-                home === p ||
-                home.startsWith(p + "/") ||
-                p.startsWith(home + "/"),
-            )
-          )
-            return false;
-          if (home === "/tmp" || home.startsWith("/tmp/")) return false;
-          const st = lstatSync(home);
-          if (!st.isDirectory() || st.isSymbolicLink()) return false;
-          if (st.uid !== facts.uid) return false;
-          if (st.mode & 0o0022) return false; // group/world-writable
-          return true;
-        } catch {
-          return false;
-        }
-      })();
+      // The same check start-up repeats before loading the home back
+      // (isolation plan I3), shared in os-mapping-eligibility.
+      const homeEligible = inspectMappedHome(
+        home,
+        facts.uid,
+        osMappingProtectedPaths(),
+      ).ok;
       if (homeEligible) {
         try {
           const { rootId } = await provisionProjectRoot(
@@ -8147,6 +8131,12 @@ export function createWebApp() {
             resourceType: "root",
             resourceId: rootId,
           });
+          // Isolation plan I3: record that this root is the user's mapped
+          // home, so start-up loads it back (after re-checking it) and the
+          // delete route can revoke it after a restart.
+          if (isOsIsolationEnabled(process.env)) {
+            recordOsMappingRoot(state.db, { userId, rootId });
+          }
           rootProvisioned = rootId;
           writeAuditEvent(state.db, {
             actorUserId: gate.ownerId,
@@ -8335,29 +8325,43 @@ export function createWebApp() {
     deleteOsMapping(state.db, userId);
     // Revoke the auto-provisioned home-root grant (Codex integrated #1) so a later
     // remap to a DIFFERENT unix account cannot inherit root.use over this account's
-    // home. Best-effort: resolve the account's home → its project root → revoke.
+    // home. The home roots recorded for this user (isolation plan I3) are found
+    // after a restart too; the account's home in the live root list stays a
+    // second source (a home mapped while isolation was off has no record).
     try {
-      const facts = gatherOsAccountFacts(
-        mapping.osUsername,
-        osMappingProtectedPaths(),
-      );
+      const homeRootIds = new Set(listOsMappingRootIds(state.db, userId));
+      // The account lookup is the second source only: when it fails (the
+      // account is already gone), the recorded home roots are still revoked.
+      let facts: { home: string } = { home: "" };
+      try {
+        facts = gatherOsAccountFacts(
+          mapping.osUsername,
+          osMappingProtectedPaths(),
+        );
+      } catch (err) {
+        debug(`[os-mapping] account lookup failed for ${userId}`, err);
+      }
       const homeCanon = facts.home ? canonicalizeLexical(facts.home) : null;
       if (homeCanon) {
         const rootRow = state.roots.find(
           (r) => canonicalizeLexical(r.path) === homeCanon,
         );
-        if (rootRow && revokeRootUseGrant(state.db, userId, rootRow.id)) {
+        if (rootRow) homeRootIds.add(rootRow.id);
+      }
+      for (const rootId of homeRootIds) {
+        if (revokeRootUseGrant(state.db, userId, rootId)) {
           writeAuditEvent(state.db, {
             actorUserId: gate.ownerId,
             action: "root.revoke",
             resourceType: "root",
-            resourceId: rootRow.id,
+            resourceId: rootId,
             decision: "allow",
             reason: "os_mapping_deleted",
             data: { userId, home: facts.home },
           });
         }
       }
+      deleteOsMappingRoots(state.db, userId);
     } catch (err) {
       debug(`[os-mapping] home-root grant revoke failed for ${userId}`, err);
     }

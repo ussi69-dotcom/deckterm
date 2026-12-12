@@ -714,6 +714,50 @@ describe("audit", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 18a · Restart: mapped homes reload from the database (isolation plan I3).
+// The harness does not list the homes in ALLOWED_FILE_ROOTS, so after a
+// restart alice's home root can only come from the database. A restart still
+// ends every brokered session (until slice I7), so this runs after every
+// describe that uses aliceTermId / bobTermId.
+// ---------------------------------------------------------------------------
+describe("restart", () => {
+  test("after a restart alice browses her home and opens a terminal without re-mapping", async () => {
+    await h.restart();
+
+    const browse = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/browse?path=${encodeURIComponent(ALICE_HOME)}`,
+    );
+    expect(browse.status).toBe(200);
+
+    const created = await createTerminal(PERSONAS.alice, ALICE_HOME);
+    expect(created.status).toBe(200);
+    const term = await created.json();
+    expect(term.cwd).toBe(ALICE_HOME);
+    const out = stripAnsi(
+      await h.runInTerminal(PERSONAS.alice, term.id, "id -un"),
+    );
+    expect(out).toContain("dtalice");
+
+    // The reload is alice's alone: bob still cannot browse her home.
+    const cross = await h.fetchAs(
+      PERSONAS.bob,
+      `/api/browse?path=${encodeURIComponent(ALICE_HOME)}`,
+    );
+    expect(cross.status).toBeGreaterThanOrEqual(400);
+
+    // Nobody saved the mapping again: still the one create from setup.
+    const creates = h.readAudit(
+      "action = ? AND decision = ? AND resource_id = ?",
+      "os_mapping.create",
+      "allow",
+      userIds.alice,
+    );
+    expect(creates).toHaveLength(1);
+  }, 60000);
+});
+
+// ---------------------------------------------------------------------------
 // 17 · Phase B — tunnel actors are untrusted in isolation mode
 // ---------------------------------------------------------------------------
 describe("phase B: tunnel actors denied", () => {
