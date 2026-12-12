@@ -68,6 +68,9 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 - Dragging the corner where four tiles meet moves that point for all four tiles; the tile diagonal to the dragged one is no longer covered.
 - In a git panel opened in a subfolder whose repository's top folder lies above the folder you have access to, opening a file, the side-by-side diff and resolving a merge conflict now reach the file git listed, or say that it lies outside your folder, instead of a file of the same name in the subfolder.
 - The history of a file opened from a subfolder of a repository now lists that file's commits and shows its own revisions; where the repository's top folder cannot be used from there, the history says why instead of showing an empty list.
+- A Trash item whose restore or permanent delete failed now says why on its own row and in the failure message (also the Undo notice's), in a plain sentence with the code an administrator can look up, until the next action on it succeeds; every reason the Trash shows reads as a sentence instead of a bare code.
+- A permanent delete that fails on a read-only part, or one that belongs to another account, is reported as a permission problem instead of an input/output error.
+- A file that changed or disappeared while it was being moved to Trash no longer leaves a Trash item that "cannot be restored": the delete says that nothing was moved and why, and the Trash stays clean. An older record of a file that never reached the Trash says so and offers "Remove from list", which leaves your folders untouched.
 
 ### Security
 

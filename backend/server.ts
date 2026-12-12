@@ -2,6 +2,7 @@ import {
   initTrashSchema,
   isReservedTrashPath,
   containsManagedTrash,
+  trashItemAfterFailure,
   trashPath,
   listTrashItems,
   restoreTrashItem,
@@ -14209,7 +14210,7 @@ export function createWebApp(
       if (err instanceof FileTrashError)
         return c.json(
           { error: err.message, reason: err.code },
-          err.code === "collision" ? 409 : 403,
+          err.code === "collision" || err.code === "not_moved" ? 409 : 403,
         );
       if (err instanceof FsExecError)
         return fsErrorResponse(c, err, "Could not move to Trash");
@@ -14261,17 +14262,24 @@ export function createWebApp(
           : {}),
       });
     } catch (error) {
+      // A failed restore or purge that left the item listed with a reason
+      // answers that item, so the page shows the sentence its row will show.
+      const failedItem = trashItemAfterFailure(error);
+      const withItem = failedItem ? { item: failedItem } : {};
       if (error instanceof FileTrashError)
         return c.json(
-          { error: error.message, reason: error.code },
+          { error: error.message, reason: error.code, ...withItem },
           error.code === "not_found"
             ? 404
             : error.code === "binding_changed"
               ? 403
               : 409,
         );
-      if (error instanceof FsExecError)
-        return fsErrorResponse(c, error, "Trash operation failed");
+      if (error instanceof FsExecError) {
+        const res = fsErrorResponse(c, error, "Trash operation failed");
+        if (!failedItem) return res;
+        return c.json({ ...(await res.json()), ...withItem }, res.status as any);
+      }
       throw error;
     }
   };

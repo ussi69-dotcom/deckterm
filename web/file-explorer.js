@@ -139,6 +139,106 @@ function explainApiError(payload, fallback) {
   return (payload && payload.error) || fallback;
 }
 
+// One plain sentence for the reason the server stored on a Trash item
+// (lastError: "<operation>_<code>" or a fixed name), what the person can do,
+// and the actions the row offers. The page shows the code in brackets after
+// the sentence: it is what an administrator searches for.
+const TRASH_REASON_SENTENCES = {
+  restore_collision:
+    "Restore failed: something with this name is in the original place now. Rename or move it, then restore again.",
+  restore_not_found:
+    "Restore failed: something it needs was missing, most often the folder it came from. Restore or recreate that folder, then restore again.",
+  restore_permission:
+    "Restore failed: you are not allowed to put it back (the folder it came from, or the item itself, is read-only or belongs to another account). Fix the permissions, then restore again.",
+  restore_identity_changed:
+    "Restore failed: it changed while it was being put back. Try again; if it changed in Trash, it can no longer be restored.",
+  purge_isolation_busy:
+    "Permanent delete failed: the server's file helper was busy, and nothing was deleted. Try again in a moment.",
+  purge_broker_unavailable:
+    "Permanent delete failed: the server's file helper could not be reached, and nothing was deleted. Try again later, or ask an administrator.",
+  purge_permission:
+    "Permanent delete failed: part of it is read-only or belongs to another account. Make it writable (or ask an administrator), then try again.",
+  purge_source_remained:
+    "Permanent delete did not finish, and the item is still in Trash. Try again.",
+  purge_identity_changed:
+    "Cannot be restored: it changed while it was being deleted. You can still delete it permanently.",
+  trash_identity_changed:
+    "Cannot be restored: it changed while it was in Trash. You can still delete it permanently.",
+  trash_missing:
+    "Cannot be restored: it is no longer in Trash (it may have been put back already, or removed outside DeckTerm). Delete permanently removes only this record.",
+  restored_identity_changed:
+    "It was put back but changed at once, so the restore could not be confirmed. Check the folder it came from; Delete permanently removes only this record.",
+  trash_collision:
+    "Not moved to Trash: its place in Trash was taken. It is still in its folder.",
+  source_identity_changed:
+    "Not moved to Trash: it changed while it was being moved, so it was left in its folder.",
+  source_missing: "Not moved to Trash: it was no longer in its folder.",
+  move_permission:
+    "Not moved to Trash: you are not allowed to move it (its folder may be read-only, or it may belong to another account). It is still in its folder.",
+  move_not_found:
+    "Not moved to Trash: a folder the move needed was missing. Look for it in its folder.",
+};
+
+function describeTrashItem(item) {
+  const code =
+    typeof item?.lastError === "string" && item.lastError
+      ? item.lastError
+      : null;
+  const broken = item?.status === "error";
+  // An error row whose file never reached the Trash: the only action closes
+  // the record, and nothing in the person's folders is touched.
+  const neverMoved =
+    broken &&
+    code !== null &&
+    (code.startsWith("move_") ||
+      code.startsWith("source_") ||
+      code === "trash_collision");
+  let reason = code ? TRASH_REASON_SENTENCES[code] || null : null;
+  if (!reason && code?.startsWith("restore_"))
+    reason =
+      "Restore failed with an error the server reported. Try again; if it fails again, give an administrator the code shown here.";
+  else if (!reason && code?.startsWith("purge_"))
+    reason =
+      "Permanent delete failed with an error the server reported. Try again; if it fails again, give an administrator the code shown here.";
+  else if (!reason && neverMoved)
+    reason =
+      "Not moved to Trash: the server reported an error, and it is still in its folder. If it keeps failing, give an administrator the code shown here.";
+  else if (!reason && broken)
+    reason = "Cannot be restored. You can still delete it permanently.";
+  else if (!reason && code)
+    reason =
+      "The last action on it failed. Try again; if it fails again, give an administrator the code shown here.";
+  const name = item?.originalRelPath || "this item";
+  return {
+    broken,
+    neverMoved,
+    code,
+    reason,
+    // The sentence with the code in brackets: what the page shows.
+    text: reason && code ? `${reason} (${code})` : reason || "",
+    operations: neverMoved
+      ? [["purge", "Remove from list"]]
+      : broken
+        ? [["purge", "Delete permanently"]]
+        : [
+            ["restore", "Restore"],
+            ["purge", "Delete permanently"],
+          ],
+    purgeConfirm: neverMoved
+      ? `Remove the record of ${name} from Trash?\nNothing in your folders is touched.`
+      : `Permanently delete ${name}?\nThis cannot be undone.`,
+    purgeDone: neverMoved ? "Record removed." : "Item permanently deleted.",
+  };
+}
+
+// The message for a failed restore or purge: the sentence the item's row
+// will show, when the server answers the item as the failure left it;
+// otherwise the server's own message or the fallback.
+function trashFailureText(payload, fallback) {
+  const text = payload?.item ? describeTrashItem(payload.item).text : "";
+  return text || explainApiError(payload, fallback);
+}
+
 // Resolve the FileTreeStore constructor across browser (<script>) and bun:test
 // (require), then return a fresh store. Returns null only if the module is
 // somehow unavailable; the constructor treats that as a fatal error (fail fast)
@@ -1710,7 +1810,7 @@ class FileExplorerController {
           operation === "restore" && res.status === 409
             ? "A file already exists at the original path. Rename or move that file, then try restoring again."
             : `Could not ${operation === "restore" ? "restore" : "permanently delete"} the Trash item.`;
-        throw new Error(explainApiError(payload, fallback));
+        throw new Error(trashFailureText(payload, fallback));
       }
       // A dialog reopened while the mutation ran may have loaded its old
       // contents. Refresh that view before releasing the per-item guard.
@@ -1795,12 +1895,12 @@ class FileExplorerController {
     return this.loadTrashDialog(state);
   }
 
-  async loadTrashDialog(state) {
+  async loadTrashDialog(state, { keepError = false } = {}) {
     if (!this.isTrashDialogCurrent(state)) return false;
     const requestId = (state.loadGeneration || 0) + 1;
     state.loadGeneration = requestId;
     state.loading = true;
-    state.error = "";
+    if (!keepError) state.error = "";
     if (!state.busy) state.message = "Loading Trash…";
     this.renderTrashDialog(state);
     try {
@@ -1938,24 +2038,27 @@ class FileExplorerController {
       const cleanupDate = Number.isNaN(expiresAt.getTime())
         ? "Cleanup date unavailable"
         : `Eligible for cleanup from ${expiresAt.toLocaleString()}`;
-      const broken = item.status === "error";
-      detail.textContent = broken
-        ? `Cannot be restored (${item.lastError || "unknown reason"}). You can still delete it permanently.`
+      const view = describeTrashItem(item);
+      detail.textContent = view.broken
+        ? view.text
         : `Deleted ${Number.isNaN(deletedAt.getTime()) ? "recently" : deletedAt.toLocaleString()} · ${cleanupDate}`;
+      // A "ready" row keeps the reason of its last failed action until the
+      // next action on it succeeds.
+      const reason = document.createElement("span");
+      reason.className = "file-trash-detail";
+      if (!view.broken) reason.textContent = view.text;
       const actions = document.createElement("div");
       actions.className = "file-trash-actions";
       // An item in the error state can no longer be restored; deleting it for
-      // good is its only way out of the Trash.
-      const operations = broken
-        ? [["purge", "Delete permanently"]]
-        : [
-            ["restore", "Restore"],
-            ["purge", "Delete permanently"],
-          ];
-      for (const [operation, label] of operations) {
+      // good (or, if it never reached the Trash, removing its record) is its
+      // only way out of the Trash.
+      for (const [operation, label] of view.operations) {
         const button = document.createElement("button");
         button.type = "button";
-        button.className = operation === "purge" ? "btn danger" : "btn";
+        // "Remove from list" touches nothing in the person's folders, so it
+        // keeps the neutral style of Restore.
+        button.className =
+          operation === "purge" && !view.neverMoved ? "btn danger" : "btn";
         button.textContent = label;
         button.setAttribute("aria-label", `${label} ${item.originalRelPath}`);
         button.dataset.trashId = item.id;
@@ -1978,7 +2081,10 @@ class FileExplorerController {
         );
         actions.appendChild(button);
       }
-      for (const child of [name, detail, actions]) row.appendChild(child);
+      const children = [name, detail];
+      if (reason.textContent) children.push(reason);
+      children.push(actions);
+      for (const child of children) row.appendChild(child);
       state.listEl.appendChild(row);
     }
     if (focus) {
@@ -2003,12 +2109,8 @@ class FileExplorerController {
       !["restore", "purge"].includes(operation)
     )
       return false;
-    if (
-      operation === "purge" &&
-      !this.confirmImpl(
-        `Permanently delete ${item.originalRelPath}?\nThis cannot be undone.`,
-      )
-    )
+    const view = describeTrashItem(item);
+    if (operation === "purge" && !this.confirmImpl(view.purgeConfirm))
       return false;
     state.busy = true;
     state.error = "";
@@ -2025,9 +2127,7 @@ class FileExplorerController {
       state.items = state.items.filter((entry) => entry.id !== item.id);
       state.busy = false;
       state.message =
-        operation === "restore"
-          ? "Item restored."
-          : "Item permanently deleted.";
+        operation === "restore" ? "Item restored." : view.purgeDone;
       this.renderTrashDialog(state);
       return true;
     } catch (err) {
@@ -2037,6 +2137,8 @@ class FileExplorerController {
         state.error =
           err instanceof Error ? err.message : "The operation failed.";
         this.renderTrashDialog(state);
+        // The server stored why on the row: reload so the row shows it.
+        await this.loadTrashDialog(state, { keepError: true });
       }
       return false;
     }
@@ -2357,6 +2459,8 @@ const FileExplorerModule = {
   breadcrumbSegments,
   compactBreadcrumbs,
   fileIconName,
+  describeTrashItem,
+  trashFailureText,
 };
 
 if (typeof window !== "undefined") {
@@ -2374,4 +2478,6 @@ if (typeof exports !== "undefined") {
   exports.breadcrumbSegments = breadcrumbSegments;
   exports.compactBreadcrumbs = compactBreadcrumbs;
   exports.fileIconName = fileIconName;
+  exports.describeTrashItem = describeTrashItem;
+  exports.trashFailureText = trashFailureText;
 }
