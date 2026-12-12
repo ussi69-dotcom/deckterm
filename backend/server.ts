@@ -400,6 +400,7 @@ import {
   FsExecError,
   acquireBrokerSlot,
   releaseBrokerSlot,
+  type FsExecutor,
   type FsExecutorContext,
 } from "./services/fs-executor";
 import {
@@ -884,6 +885,14 @@ const ALLOWED_FILESYSTEM_ROOTS = (
 const CLIPBOARD_IMAGES_DIR = join(DECKTERM_STATE_DIR, "clipboard");
 const CLIPBOARD_IMAGE_MAX_SIZE = 10 * 1024 * 1024; // 10MB
 const CLIPBOARD_IMAGE_TTL_MS = 60 * 60 * 1000; // 1 hour
+// Isolation plan slice I11: under per-user isolation a pasted image goes into
+// this folder of the person's own home, written as that person, because their
+// shell cannot read the service's folder above.
+const CLIPBOARD_HOME_FOLDER = ".deckterm-clipboard";
+// The names this route gives pasted images; only such files are removed.
+const CLIPBOARD_IMAGE_NAME_RE = /^clipboard-\d+-[a-z0-9]*\.(png|jpg|gif|webp)$/;
+// At most this many old images are removed per paste (one helper call each).
+const CLIPBOARD_HOME_CLEANUP_MAX = 20;
 
 // Terminal sessions (PTY processes)
 const terminals = new Map<string, Terminal>();
@@ -1461,6 +1470,205 @@ async function cleanupClipboardImages() {
     }
   } catch {
     // Directory may not exist yet
+  }
+}
+
+/**
+ * Isolation plan slice I11: where a pasted image goes under per-user
+ * isolation. The same gates as a file upload there: `resolveExecFsContext`
+ * (a known, enabled person with an active Unix account link; each refusal is
+ * audited) and `root.use` on the root that is the account's own home (the
+ * real path of its passwd home, the path the mapping provisions as a root).
+ * Nothing is written here; the caller writes as the person.
+ */
+async function resolveClipboardHomeTarget(c: any): Promise<
+  | {
+      ok: true;
+      ctx: Extract<FsExecutorContext, { kind: "brokered" }>;
+      home: string;
+    }
+  | { ok: false; status: number; body: Record<string, unknown> }
+> {
+  const execCtx = await resolveExecFsContext(c, "clipboard");
+  if (!execCtx.ok) return execCtx;
+  const ctx = execCtx.ctx;
+  const state = await getFoundationState();
+  const actor = getCurrentActor(c);
+  const deny = (reason: string) => {
+    writeAuditEvent(state.db, {
+      actorUserId: actor.id,
+      action: "clipboard.write",
+      resourceType: "surface",
+      resourceId: "clipboard",
+      decision: "deny",
+      reason,
+      data: { osIsolation: true, actorSource: actor.source },
+    });
+    return {
+      ok: false as const,
+      status: 403,
+      body: {
+        error: "No home folder to paste into",
+        reason,
+        surface: "clipboard",
+      },
+    };
+  };
+  // Only reached with isolation on, where the context is never legacy.
+  if (ctx.kind !== "brokered") return deny("clipboard_not_brokered");
+  const stateDir =
+    process.env.DECKTERM_STATE_DIR ||
+    `${process.env.HOME || "/home/deploy"}/.deckterm`;
+  const facts = gatherOsAccountFacts(
+    ctx.osUsername,
+    osMappingProtectedPathsFor(stateDir),
+  );
+  if (!facts.exists || facts.uid !== ctx.uid || !facts.home.startsWith("/")) {
+    return deny("clipboard_home_missing");
+  }
+  let home: string | null = null;
+  try {
+    home = canonicalizeLexical(await realpath(facts.home));
+  } catch {
+    home = null;
+  }
+  if (!home || home === "/") return deny("clipboard_home_missing");
+  const root = state.roots.find((r) => canonicalizeLexical(r.path) === home);
+  if (!root) return deny("clipboard_home_not_root");
+  const rootAuth = await requireFoundationCapability({
+    actor,
+    capability: "root.use",
+    resourceType: "root",
+    resourceId: root.id,
+    data: { cwd: home, osIsolation: true, surface: "clipboard" },
+  });
+  if (!rootAuth.ok) {
+    return {
+      ok: false,
+      status: rootAuth.status,
+      body: foundationGateJson(rootAuth),
+    };
+  }
+  return { ok: true, ctx, home };
+}
+
+/**
+ * The paste gate with isolation off: only a known, enabled person may write a
+ * pasted image into the service's folder. The order follows
+ * `requireFoundationCapability`: the legacy bypass (CI, tests, development)
+ * allows everyone; an identity conflict is refused; a disabled person is
+ * refused, also in the edge-protected tunnel mode; that mode then allows an
+ * actor without a user row; otherwise a user row is required. Each refusal is
+ * audited; an allowed paste writes no audit row.
+ */
+async function requireClipboardWriter(
+  c: any,
+): Promise<
+  { ok: true } | { ok: false; status: 403; body: Record<string, unknown> }
+> {
+  if (isFoundationLegacyBypassEnabled()) return { ok: true };
+  const state = await getFoundationState();
+  const actor = getCurrentActor(c);
+  const deny = (reason: string, actorUserId: string) => {
+    writeAuditEvent(state.db, {
+      actorUserId,
+      action: "clipboard.write",
+      resourceType: "surface",
+      resourceId: "clipboard",
+      decision: "deny",
+      reason,
+      data: { osIsolation: false, actorSource: actor.source },
+    });
+    return {
+      ok: false as const,
+      status: 403 as const,
+      body: {
+        error: "Pasting an image needs a known, enabled DeckTerm account",
+        reason,
+        surface: "clipboard",
+      },
+    };
+  };
+  let canonical: { ownerId: string; user: FoundationUser | null };
+  try {
+    canonical = resolveCanonicalOwnerId(state, actor);
+  } catch (err) {
+    if (err instanceof IdentityConflictError) {
+      return deny("identity_conflict", actor.id);
+    }
+    throw err;
+  }
+  if (canonical.user?.disabled) return deny("user_disabled", canonical.ownerId);
+  if (isEdgeProtectedTunnelMode(process.env)) return { ok: true };
+  if (!canonical.user) return deny("known_user_required", canonical.ownerId);
+  return { ok: true };
+}
+
+/**
+ * Isolation plan slice I11: write a pasted image as the person, through the
+ * brokered file helper, into `<home>/.deckterm-clipboard` (created 0700; the
+ * file 0600, never replacing anything). The helper opens the home and the
+ * folder without following a link, so a link planted there is refused, and it
+ * runs as the person's uid, so at most it writes where that account may.
+ */
+async function pasteClipboardImageIntoHome(
+  c: any,
+  target: { ctx: Extract<FsExecutorContext, { kind: "brokered" }>; home: string },
+  extension: string,
+  imageData: Uint8Array,
+): Promise<Response> {
+  const fx = getFsExecutor(target.ctx);
+  const random = Math.random().toString(36).slice(2, 8);
+  const filename = `clipboard-${Date.now()}-${random}.${extension}`;
+  const relPath = `${CLIPBOARD_HOME_FOLDER}/${filename}`;
+  try {
+    try {
+      await fx.mkdir(target.home, CLIPBOARD_HOME_FOLDER, 0o700);
+    } catch (err) {
+      if (!(err instanceof FsExecError && err.code === "exists")) throw err;
+    }
+    await fx.create(target.home, relPath, Buffer.from(imageData), 0o600);
+  } catch (err) {
+    console.error("[Clipboard] Image upload error (isolation):", err);
+    if (err instanceof FsExecError) return fsErrorResponse(c, err, "Upload failed");
+    return c.json({ error: "Upload failed" }, 500);
+  }
+  // Old images are removed after the answer, as the person, best effort.
+  void removeOldClipboardImagesInHome(fx, target.home);
+  const path = `${target.home}/${relPath}`;
+  console.log(
+    `[Clipboard] Image saved as ${target.ctx.osUsername}: ${path} (${imageData.length} bytes)`,
+  );
+  return c.json({ success: true, path, filename, size: imageData.length });
+}
+
+/** The person's own pasted images older than the service's age limit, in the
+ *  home folder: regular files with this route's names only, at most
+ *  `CLIPBOARD_HOME_CLEANUP_MAX` per paste, each removed by the helper as the
+ *  person. Errors are ignored (the next paste tries again). */
+async function removeOldClipboardImagesInHome(
+  fx: FsExecutor,
+  home: string,
+): Promise<void> {
+  try {
+    const now = Date.now();
+    const old = (await fx.list(home, CLIPBOARD_HOME_FOLDER))
+      .filter(
+        (e) =>
+          e.kind === "file" &&
+          CLIPBOARD_IMAGE_NAME_RE.test(e.name) &&
+          now - e.mtimeMs > CLIPBOARD_IMAGE_TTL_MS,
+      )
+      .slice(0, CLIPBOARD_HOME_CLEANUP_MAX);
+    for (const entry of old) {
+      try {
+        await fx.remove(home, `${CLIPBOARD_HOME_FOLDER}/${entry.name}`, false);
+      } catch {
+        // gone already, or not removable: left for the next paste
+      }
+    }
+  } catch {
+    // the folder could not be listed: nothing to remove now
   }
 }
 
@@ -15055,6 +15263,26 @@ export function createWebApp(
 
   app.post("/api/clipboard/image", async (c) => {
     try {
+      // Isolation plan slice I11: under per-user isolation the person is
+      // checked first (the same gates as an upload), before the body is read
+      // and before anything is written.
+      let homeTarget: Extract<
+        Awaited<ReturnType<typeof resolveClipboardHomeTarget>>,
+        { ok: true }
+      > | null = null;
+      if (isOsIsolationEnabled(process.env)) {
+        const target = await resolveClipboardHomeTarget(c);
+        if (!target.ok) {
+          return c.json(target.body, { status: target.status as any });
+        }
+        homeTarget = target;
+      } else {
+        // With isolation off: a known, enabled person (or the legacy bypass,
+        // or the edge-protected tunnel mode), before the body is read.
+        const writer = await requireClipboardWriter(c);
+        if (!writer.ok) return c.json(writer.body, writer.status);
+      }
+
       const contentType = c.req.header("content-type") || "";
 
       // Validate content type against whitelist
@@ -15115,6 +15343,16 @@ export function createWebApp(
         } else if (contentType.includes("webp")) {
           extension = "webp";
         }
+      }
+
+      // Under isolation: written as the person into their home, never here.
+      if (homeTarget) {
+        return await pasteClipboardImageIntoHome(
+          c,
+          homeTarget,
+          extension,
+          imageData,
+        );
       }
 
       // Re-validate the dir per request (a symlink/owner swap could have happened

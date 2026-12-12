@@ -94,8 +94,15 @@ export interface FsExecutor {
     content: Buffer,
     expectedMode?: number,
   ): Promise<void>;
-  /** Create a complete regular file without ever replacing an existing entry. */
-  create(root: string, relPath: string, content: Buffer): Promise<void>;
+  /** Create a complete regular file without ever replacing an existing entry.
+   *  `mode` (the helper's own `create` field) sets the new file's permission
+   *  bits; without it the helper's default applies. */
+  create(
+    root: string,
+    relPath: string,
+    content: Buffer,
+    mode?: number,
+  ): Promise<void>;
   /** Inspect one entry without following a final symlink. */
   identity(root: string, relPath: string): Promise<FsIdentity>;
   mkdir(root: string, relPath: string, mode?: number): Promise<void>;
@@ -427,12 +434,18 @@ class LegacyFsExecutor implements FsExecutor {
       throw err;
     }
   }
-  async create(root: string, relPath: string, content: Buffer): Promise<void> {
+  async create(
+    root: string,
+    relPath: string,
+    content: Buffer,
+    mode?: number,
+  ): Promise<void> {
     await callLocalHelper({
       op: "create",
       root,
       path: relPath,
       contentB64: content.toString("base64"),
+      ...(mode === undefined ? {} : { mode }),
     });
   }
   async identity(root: string, relPath: string): Promise<FsIdentity> {
@@ -596,12 +609,18 @@ class BrokeredFsExecutor implements FsExecutor {
       expectedMode: expectedMode ?? null,
     });
   }
-  async create(root: string, relPath: string, content: Buffer): Promise<void> {
+  async create(
+    root: string,
+    relPath: string,
+    content: Buffer,
+    mode?: number,
+  ): Promise<void> {
     await this.call(root, {
       op: "create",
       root,
       path: relPath,
       contentB64: content.toString("base64"),
+      ...(mode === undefined ? {} : { mode }),
     });
   }
   async identity(root: string, relPath: string): Promise<FsIdentity> {
