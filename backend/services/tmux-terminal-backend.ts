@@ -308,7 +308,7 @@ export class TmuxTerminalBackend implements TerminalBackend {
         },
       },
     );
-    await createProc.exited;
+    const createCode = await createProc.exited;
 
     if (options.noPipe) {
       // Before the pipe is armed below: ensurePipeCapture reads this and
@@ -338,10 +338,25 @@ export class TmuxTerminalBackend implements TerminalBackend {
       }
     }
 
-    await this.hideStatusBar(sessionName);
-    await this.ensureServerOptions();
-    await this.resize(sessionName, cols, rows);
-    const { pipePath, pipeOffset } = await this.ensurePipeCapture(sessionName);
+    let pipe: { pipePath: string | null; pipeOffset: number };
+    try {
+      await this.hideStatusBar(sessionName);
+      await this.ensureServerOptions();
+      await this.resize(sessionName, cols, rows);
+      pipe = await this.ensurePipeCapture(sessionName);
+    } catch (err) {
+      // The caller records nothing for a create that failed, so a session
+      // this call has just made would run on with no row and no view of it.
+      // End it (bounded, best effort; only when new-session itself
+      // succeeded, so a session that was there before is never touched).
+      if (createCode === 0) {
+        await this.runBoundedTmux(["kill-session", "-t", sessionName], {
+          timeoutMs: this.queryTimeoutMs,
+        }).catch(() => undefined);
+      }
+      throw err;
+    }
+    const { pipePath, pipeOffset } = pipe;
 
     return {
       id,
