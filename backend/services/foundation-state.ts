@@ -84,6 +84,12 @@ export const AGENT_RESUME_RESERVATION_TTL_MS = 60_000;
 // user's home, so start-up can load it back and the mapping delete route can
 // revoke it after a restart. A new table, not columns (release driver rule).
 const OS_MAPPING_ROOTS_MIGRATION = 12;
+// Company sign-in slice O3: the server-side sign-in sessions and the sign-ins
+// in progress (backend/services/auth-sessions.ts). Two new tables, nothing
+// added to an existing one (release driver rule). Number 13 belongs to the
+// isolation plan's slice I6; every migration records its own row in
+// schema_migrations, so the two land in either order.
+const AUTH_SESSIONS_MIGRATION = 14;
 
 export type ScopedGrantCapability =
   | "terminal.create"
@@ -524,6 +530,54 @@ export function migrateFoundationDb(db: Database): void {
     db.query(
       "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
     ).run(OS_MAPPING_ROOTS_MIGRATION, new Date().toISOString());
+  }
+
+  // Migration 14 (sign-in slice O3, design 5.1-5.3 and 5.6). Times are
+  // milliseconds since 1970 (INTEGER), so the one statement that decides
+  // whether a session is still good compares numbers. Handles are stored
+  // only as their SHA-256 (hex). No foreign keys (release driver rule, as
+  // migrations 11 and 12): a session's person is re-checked at every use.
+  // Both tables stay empty unless company sign-in is configured.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS auth_sessions (
+      id TEXT PRIMARY KEY,
+      handle_hash TEXT NOT NULL UNIQUE,
+      user_id TEXT,
+      provider TEXT NOT NULL,
+      issuer TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      email TEXT,
+      user_agent TEXT,
+      config_fingerprint TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      last_activity_at INTEGER NOT NULL,
+      idle_expires_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      revoked_at INTEGER,
+      revoke_reason TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_auth_sessions_user_id
+      ON auth_sessions(user_id);
+
+    CREATE TABLE IF NOT EXISTS oidc_login_transactions (
+      handle_hash TEXT PRIMARY KEY,
+      state TEXT NOT NULL,
+      nonce TEXT NOT NULL,
+      code_verifier TEXT NOT NULL,
+      return_to TEXT,
+      config_fingerprint TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL
+    );
+  `);
+  const authSessionsExisting = db
+    .query("SELECT version FROM schema_migrations WHERE version = ?")
+    .get(AUTH_SESSIONS_MIGRATION);
+  if (!authSessionsExisting) {
+    db.query(
+      "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+    ).run(AUTH_SESSIONS_MIGRATION, new Date().toISOString());
   }
 }
 

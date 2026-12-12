@@ -16,9 +16,15 @@
  * being avoided is a long synchronous DELETE stalling live PTY traffic, not
  * lock contention (Codex #3). No VACUUM here, ever (I12): space reclaim is
  * the operator's `scripts/db-maintenance.ts --vacuum`.
+ *
+ * Sign-in slice O3 adds one call: the sign-in store's own sweep
+ * (auth-sessions.ts `sweepExpired`), which deletes sign-in session rows
+ * 30 days after they ended and sign-ins in progress once expired. Its
+ * deletes stay in that module, on its two tables only.
  */
 
 import type { Database } from "bun:sqlite";
+import { sweepExpired } from "./auth-sessions";
 import { writeAuditEvent } from "./foundation-state";
 
 const EVENTS_TABLE = "terminal_events";
@@ -58,6 +64,8 @@ export type RetentionPruneResult = {
   expiredEventsPruned: number;
   staleStateEventsPruned: number;
   endedSessionsPruned: number;
+  authSessionsPruned: number;
+  loginTransactionsPruned: number;
   runId: number;
 };
 
@@ -209,11 +217,17 @@ export async function runRetentionPrune(
       chunkSize,
     );
 
+    const signIn = sweepExpired(db, { now });
+    const authSessionsPruned = signIn.sessionsDeleted;
+    const loginTransactionsPruned = signIn.loginTransactionsDeleted;
+
     const counts = {
       outputEventsPurged,
       expiredEventsPruned,
       staleStateEventsPruned,
       endedSessionsPruned,
+      authSessionsPruned,
+      loginTransactionsPruned,
       eventCutoff,
       sessionCutoff,
       stateEventCutoff,
@@ -244,6 +258,8 @@ export async function runRetentionPrune(
       expiredEventsPruned,
       staleStateEventsPruned,
       endedSessionsPruned,
+      authSessionsPruned,
+      loginTransactionsPruned,
       runId,
     };
   } catch (err) {
