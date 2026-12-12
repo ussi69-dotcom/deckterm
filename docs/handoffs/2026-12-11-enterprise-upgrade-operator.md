@@ -1,14 +1,14 @@
 ---
 status: active
 updated: 2026-12-12
-next: (1) brief and start the next slices (queue item 1), the isolated pipe-log trim first; (2) look slices 7 and 8 after the owner's clicks; (3) takes lapse 01:03 UTC (13 Dec): re-take the three before 00:55; (4) tell the owner at the next promotion talk: GitHub's two security switches, the default limits.
+next: (1) tree Q (M6), see Running jobs; then one milestone note and the knowledge-base sync; (2) look slices 7 and 8 after the owner's clicks; (3) listener deadline 00:50 UTC (13 Dec): then re-take the three proposals (they lapse 01:03) and restart the listener; (4) at the next promotion talk: GitHub's two security switches, the default limits, the doctor on production's settings.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (12 Dec 2026, 20:30 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `4e1f96f` (production since 11:46 UTC). Phase 2: `dev` = `a136acf` (tree O landed 20:19 UTC: S10, M7, S11, S12, M8 and the restore on a clean machine; one fix after it at 20:52 UTC; before it trees M and N; evidence in the log below the card).
+**Status (12 Dec 2026, 22:30 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `4e1f96f` (production since 11:46 UTC). Phase 2: `dev` code tip `8d712cf` (trees M, N, O and P landed on 12 Dec; evidence in the log below the card).
 
 ## Goal in the owner's words (each with its check)
 
@@ -18,9 +18,9 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 | --- | --- |
 | "audit a da navrhy na opravy, refaktory, zrychleni, optimalizace, zlepseni ux a nove funkce", "herdr ... nebo jeste T3 code" | Met by the report. |
 | "minimalne lepsi instalaci na novy server" | On `dev`: one command, also with company sign-in (CI's two clean-machine jobs). Open: a published release. |
-| "dotahnout tu multiuserovost" | M1 to M13 of part (c). Left: M6, M11, and M8's follow-up (M8b). |
-| "zabezpecovaci vrstvu" | S1 to S12 of part (d) are on `dev`, each with tests and one Codex review. Left: the pipe-log bound under isolation (a helper command), clipboard writes from a terminal (S12b). |
-| "ve firme na novem AI serveru ... maturitni a hodny enterprisu" | The pilot bar of part (e): limits per person and one restore on a clean machine are on `dev` (CI proves both). Left: the pipe-log bound under isolation, which the company server runs with. |
+| "dotahnout tu multiuserovost" | M1 to M13 of part (c). M11 is on `dev`. Left: M6 (tree Q, in work) and M8's follow-up (M8b). |
+| "zabezpecovaci vrstvu" | S1 to S12 of part (d) and S11b are on `dev`, each with tests and one Codex review. Left: S12b. |
+| "ve firme na novem AI serveru ... maturitni a hodny enterprisu" | The pilot bar of part (e) is met on `dev`: limits per person, bounds against runaway output (also under isolation, proven by CI with two real accounts), one restore on a clean machine. |
 | "polish, vic moderni iface, lepsi ux, logo, nejaky motions prvky" | Logo and look slices 2 to 6 on `dev`. Each change goes to him as a picture and lands after his click. |
 | "longterm session co to vypiluje na neco, co byste chteli i vy na serveru" | This operator works the queue below. |
 | 12 Dec 00:06 UTC: "Myslim ze se interne domluvim na B (pokud to bude safe) Ale at jsem schopen rychle reagovat" (B = Microsoft Entra application proxy) | Plan on `dev` (`docs/plans/`, company-server-exposure). Open: the company's test; the client address behind the proxy. |
@@ -30,7 +30,7 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 - `main` is production: no push or merge to `main` without his word for that one promotion. Never restart `deckterm.service`. Nothing on R9700 or the company server.
 - No Workflow tool. Agent subagents only, `model` ('opus' or 'haiku'; 'sonnet' is blocked until 14 Jan 2027) and `effort` on every call, each prompt ending "Do not call the advisor tool."
 - Phase 2 without asking: installation, multi-user, security. Branch flow `feature/*` to `dev`, validated on 4174, plan document and tests per larger slice. All else waits for his click.
-- Security code: one Codex review and one re-check per change; `codex-budget status` first (17:32 UTC: 28 % of the week). Codex gets the text only: "do not read the repository".
+- Security code: one Codex review and one re-check per change; `codex-budget status` first (21:40 UTC: 30 % of the week). Codex gets the text only: "do not read the repository".
 - Interface, logo, motion: pictures first; Codex named for design proposals; no paid image generation.
 - The Slack question about the push key is October bookkeeping.
 - While a weekly sweep unit (`systemctl list-units 'op-upkeep-upgrade-deckterm*'`, no `--user`) runs: no e2e suite, no restart of `deckterm-dev.service`. Do not repeat its items.
@@ -38,14 +38,14 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 - Shared host: nothing heavy beside my gate; tests against 4174 only. Secrets never in a prompt, log or diff.
 - `.omo/` is not mine. The guard refuses `git checkout -- <file>` and `rm -rf`: write files back; leave old worktrees.
 
-**Host slots:** unit gate (3 min); a private instance on 4291-4299 when needed.
+**Host slots:** unit gate (10 min); a private instance on 4291-4299 when needed.
 
 ## Running jobs
 
 Audit folder (briefs, reports, Codex outputs, pictures, rulings): `~/.local/state/deckterm-operator/2026-12-11-audit/`.
 
 - Listener: background task, deadline 00:50 UTC (13 Dec; re-take the three then); restart after every event with `listener.cmd`; it ends at once while an approved proposal is not taken.
-- Nothing builds right now. Tree O is on `dev` (log below the card; rulings and the Codex review with its re-check: `rulings-tree-o.md`, `codex-tree-o-*.txt` in the audit folder). Old trees under `deckterm_wt/` stay.
+- Tree Q = M6 alone (`feature/identity-m6-per-user-data` tip `7f99cbc`: three fix rounds after the ONE Codex review and its ONE re-check, then the setup-page fix the advisor found; no Codex call is left for it; rulings and evidence in `rulings-tree-p.md`). Verified by me: tests alone, real-browser probes on private instances (`p-run.sh` person path, `p-run-legacy.sh` dev's path, `p-run-setup.sh` setup in an open page). Next: `mkTree('integ-q', …)` from `dev`, merge, gate, CI as `chore/tree-q-check`, the three probes on the merged tree, land by the recipe, e2e with command-palette, navigation and settings specs. Tree P (S11b + M11) landed 22:14 UTC.
 - Look: slice 7 `c5d4a79` and slice 8 (`270ac5c` headings, `b9f45e6` states) on `feature/look-s08-states`; both wait for the owner.
 - Automatic relaunch (`operator-reload`, opted in): hold until 03:03 UTC (13 Dec) while work runs (`operator-reload hold --name deckterm-operator --hours <N> --why "<reason>"`); `release` when idle.
 - Proposals taken by me (three): `own-look-direction`, `needs-you-card`, `agent-reports-own-status`.
@@ -57,13 +57,13 @@ Open: 4f99217f (look slice 8, 17:02 UTC, `pictures-look-s08.png`; go recommended
 
 ## Queue
 
-1. Next slices, each with a brief, tests and (security) one Codex review: (a) a helper command that trims a person's pipe log under isolation (pilot bar); (b) M6 (one identity key for per-user data); (c) M11 (a document for the server's admin); (d) M8b (Open Setup only for administrators, the socket overlay's reason); (e) S12b (clipboard writes from a terminal).
+1. In work: tree Q (M6). Then M8b (Open Setup only for administrators, the socket overlay's reason) and S12b (clipboard writes from a terminal).
 2. Approved features: `agent-reports-own-status`, `needs-you-card` (picture first); look slice 9.
 3. Security leftovers and older lists: below the card ("Carried items").
 
 ## While waiting
 
-- Write the briefs for M6 and for `agent-reports-own-status` (after `untrusted-s12`).
+- Brief `agent-reports-own-status` and `needs-you-card` (picture first).
 
 ## Command recipes
 
@@ -88,6 +88,15 @@ bun x tsc --noEmit
 Private instance: memory note `private-instance-recipe`.
 
 <!-- recovery-card-end -->
+
+### 12 Dec 2026, 22:30 UTC: tree P landed (S11b, M11); M6 split off as tree Q
+
+- `dev` 0860a9f to 8d712cf by fast-forward, restart 22:14:31 UTC. S11b (`013a551`): under per-user isolation the capture program frees all but the newest 8 MiB of a pipe log once 16 MiB is allocated, and the reader re-checks after each read and tells the marker parser when it skipped. M11 (`b6d4105`): the Setup doctor compares granted folders with Unix permissions for administrators.
+- Evidence (all in `rulings-tree-p.md` in the audit folder): gate 65 calls each "0 fail", 4,512 pass; CI run 49031547186 all six jobs, `isolation-e2e` 86/0 with "isolated pipe log bound" by name; the ONE Codex review (18 points) and its ONE re-check (P1 number 8 closed); browser and API probes on a private instance; e2e on dev 34 passed; journal clean.
+- M6 did not ride along: the review found the page's list handling unsafe across tabs, devices and sign-ins. Three fix rounds and one advisor finding later it is on its branch at `7f99cbc`.
+- Backlog from this stretch: a settings write the server refuses with 400 is retried by that tab on every later flush; after three version conflicts a background flush waits for the next write; leftover Playwright-run settings namespaces on dev (112) are never removed; the Unix-permissions doctor does not follow each hop of a chain of links.
+- For the next promotion: run `carry-dryrun.ts` (counts only) against the target's database first (checked for production on 12 Dec: every settings row would be carried); with isolation on, re-run the root step and have people close and reopen long-running terminals; put the capture folder on storage with a quota or apart from the database disk; after M6 a rollback shows empty saved-command lists in a browser whose lists were already imported (the data is in the account).
+
 
 Security leftovers (queue item 3): git read routes inside the granted folder; the rest of helper slice I10b (search count under isolation, limits, pace); an administrator at other people's home roots; the client address behind the proxy (with the sign-in ceiling per address); PUT /api/files/content without `expectedMtimeMs` still overwrites silently (files-r6 escalation).
 
