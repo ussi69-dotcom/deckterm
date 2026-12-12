@@ -498,6 +498,91 @@ export function keyBodyLines(pem: string): string[] {
     .filter((line) => /^[A-Za-z0-9+/=]{40,}$/.test(line));
 }
 
+// ── The restore pass (restore R2) ──────────────────────────────────────────
+//
+// A third CI job (fresh-install-restore) proves that a backup restores on a
+// clean machine (docs/install-dedicated-server.md, "Restore on a new
+// machine"). It installs with the company sign-in profile and the daily
+// backup, makes state worth restoring, takes a backup, loses the machine
+// (uninstall, then the deploy folder, the state folder and the key folder
+// moved out of the account's reach), installs the same release again as on a
+// new machine and restores with the guide's commands. It runs on its own
+// machine because two installs do not fit the 20 minutes of the first two
+// jobs' budget; it reuses their stand-in issuer and their helpers.
+
+/** The restore job's own timeout (ci.yml): two installs and a restore. */
+export const RESTORE_JOB_LIMIT_SECONDS = 25 * 60;
+/** Where the guide puts a backup set brought to the new machine:
+ *  ~/deckterm-restore/backups/. A folder of its own, outside the state folder. */
+export const RESTORE_FOLDER = "deckterm-restore";
+
+export const RESTORE_PHASES: Phase[] = [
+  { id: "R01", title: "the service account is created", expectedSeconds: 2, limitSeconds: 20 },
+  { id: "R02", title: "Bun is installed with the documented command and the version of .bun-version", expectedSeconds: 10, limitSeconds: 60 },
+  { id: "R03", title: "the commit is unpacked from git archive into the account's home", expectedSeconds: 3, limitSeconds: 20 },
+  { id: "R04", title: "the sign-in key and certificate are made with the guide's openssl command, and the stand-in issuer starts", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "R05", title: "install.sh prints the root step, the root step runs as root, and the account's own systemd answers", expectedSeconds: 50, limitSeconds: 180 },
+  { id: "R06", title: "install.sh with company sign-in and the daily backup installs and starts DeckTerm, with the test-only preload", expectedSeconds: 80, limitSeconds: 200 },
+  { id: "R07", title: "the first person signs in, becomes the owner with the setup token and types in a terminal", expectedSeconds: 8, limitSeconds: 45 },
+  { id: "R08", title: "state worth restoring: a trusted team declared, a second person, a folder grant, one setting and their audit rows", expectedSeconds: 12, limitSeconds: 60 },
+  { id: "R09", title: "the daily backup's service makes a backup that the restore tool verifies, and the set is copied off the machine", expectedSeconds: 10, limitSeconds: 60 },
+  { id: "R10", title: "the machine is lost: install.sh --uninstall, then the deploy folder, the state folder and the key folder are moved out of reach", expectedSeconds: 8, limitSeconds: 45 },
+  { id: "R11", title: "as on a new machine: the key brought back, install.sh with the same options runs a fresh DeckTerm that nobody owns yet", expectedSeconds: 80, limitSeconds: 200 },
+  { id: "R12", title: "the restore command refuses a damaged set and a running DeckTerm, and changes nothing", expectedSeconds: 6, limitSeconds: 45 },
+  { id: "R13", title: "the guide's restore: stop DeckTerm, restore-state.ts new-machine, start; the state folder keeps its mode and owner", expectedSeconds: 12, limitSeconds: 60 },
+  { id: "R14", title: "the old browser session is refused; the owner signs in again and finds both people, their roles, the grant, the setting and the audit rows", expectedSeconds: 6, limitSeconds: 45 },
+  { id: "R15", title: "the owner opens a terminal on the restored server and it echoes", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "R16", title: "the job log, the kept outputs and the journal hold neither setup token nor the private key", expectedSeconds: 3, limitSeconds: 30 },
+];
+
+export function restorePhase(id: string): Phase {
+  const found = RESTORE_PHASES.find((p) => p.id === id);
+  if (!found) throw new Error("unknown restore step " + id);
+  return found;
+}
+
+export function listRestoreSteps(): string[] {
+  const all = [PREFLIGHT, ...RESTORE_PHASES];
+  const lines = all.map(
+    (p) => p.id.padEnd(3) + " " + String(p.expectedSeconds).padStart(3) + " s (limit " + String(p.limitSeconds).padStart(3) + " s)  " + p.title,
+  );
+  const expected = all.reduce((sum, p) => sum + p.expectedSeconds, 0);
+  const limit = all.reduce((sum, p) => sum + p.limitSeconds, 0);
+  lines.push(
+    "restore pass (job fresh-install-restore): about " + Math.ceil(expected / 60) + " min expected; at most " + Math.ceil(limit / 60) +
+      " min of step limits, plus about " + JOB_OVERHEAD_SECONDS / 60 + " min of job set-up, inside the job's " + RESTORE_JOB_LIMIT_SECONDS / 60 + " min",
+  );
+  return lines;
+}
+
+/**
+ * The guide's restore command (install guide, "Restore on a new machine"),
+ * as the account runs it from ~/apps/deckterm/current. The settings file
+ * gives it the state folder; the job's own runner already starts every
+ * command with a clean environment (env -i), as the guide's line does.
+ */
+export function restoreCommand(home: string, manifest: string): string[] {
+  if (!home.startsWith("/") || !manifest.startsWith(home + "/" + RESTORE_FOLDER + "/backups/") || !manifest.endsWith(".manifest.json")) {
+    throw new Error("the manifest must lie in ~/" + RESTORE_FOLDER + "/backups/, as the guide says");
+  }
+  return [home + "/.bun/bin/bun", "--env-file=" + home + "/apps/deckterm/shared/.env", "scripts/restore-state.ts", "new-machine", manifest];
+}
+
+/** The line of the guide that restore-state.ts new-machine is run with. */
+export const GUIDE_RESTORE_LINE =
+  'env -i HOME="$HOME" PATH="$PATH" ~/.bun/bin/bun --env-file="$HOME/apps/deckterm/shared/.env" scripts/restore-state.ts new-machine ~/' +
+  RESTORE_FOLDER + "/backups/deckterm-<time>.manifest.json";
+
+/** What a successful restore prints first, and the number of sign-ins it ended. */
+export function restoredLines(output: string): { backupId: string; sessionsEnded: number; kept: string } | null {
+  const text = stripAnsi(output).replace(/\r/g, "");
+  const restored = /^Restored backup (\d{8}T\d{6}Z) into \/\S+\.$/m.exec(text);
+  const ended = /^Ended (\d+) company sign-in session\(s\)/m.exec(text);
+  const kept = /^The fresh install's state folder was kept as (\/\S+);/m.exec(text);
+  if (!restored || !ended || !kept) return null;
+  return { backupId: restored[1]!, sessionsEnded: Number(ended[1]), kept: kept[1]! };
+}
+
 if (import.meta.main) {
   if (process.argv.slice(2).join(" ") !== "--list") {
     console.error("usage: bun scripts/fresh-install-e2e/steps.ts --list");
@@ -506,4 +591,6 @@ if (import.meta.main) {
   console.log(listSteps().join("\n"));
   console.log("");
   console.log(listSigninSteps().join("\n"));
+  console.log("");
+  console.log(listRestoreSteps().join("\n"));
 }

@@ -224,6 +224,12 @@ users, grants, and OS mappings, and obtain the concrete recovery authorization b
 live path or service change. The restore tool intentionally provides no live overwrite
 mode.
 
+On a **new machine** (the old one is lost, or DeckTerm moves) the restore tool's
+`new-machine` command puts a set in place of the empty state of a fresh install of the same
+release, with the service stopped; it refuses a state folder that already has people in it.
+The commands, what the set does not hold and where that comes from:
+`docs/install-dedicated-server.md`, section 3, "Restore on a new machine".
+
 ## 6. Bootstrap-owner recovery
 
 Multiuser startup (`DECKTERM_OS_ISOLATION=1`) **refuses to start** when no user has

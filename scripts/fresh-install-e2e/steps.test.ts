@@ -521,3 +521,79 @@ describe("the company sign-in pass (installer slice 15)", () => {
     }
   });
 });
+
+describe("the restore pass (restore R2)", () => {
+  test("its steps R01 to R16, each named once, inside its own job's 25 minutes", () => {
+    expect(S.RESTORE_PHASES.map((p) => p.id)).toEqual(Array.from({ length: 16 }, (_, i) => "R" + String(i + 1).padStart(2, "0")));
+    expect(new Set(S.RESTORE_PHASES.map((p) => p.title)).size).toBe(S.RESTORE_PHASES.length);
+    for (const p of S.RESTORE_PHASES) expect(p.expectedSeconds).toBeLessThanOrEqual(p.limitSeconds);
+    const limits = [PREFLIGHT, ...S.RESTORE_PHASES].reduce((sum, p) => sum + p.limitSeconds, 0);
+    expect(limits + JOB_OVERHEAD_SECONDS).toBeLessThanOrEqual(S.RESTORE_JOB_LIMIT_SECONDS);
+    expect(S.listRestoreSteps().at(-1)).toContain("fresh-install-restore");
+    expect(S.listRestoreSteps().at(-1)).toContain("inside the job's 25 min");
+    expect(() => S.restorePhase("R99")).toThrow();
+  });
+
+  test("the privileged restore test defines every step once, in order, and is armed only by its own mark", () => {
+    const source = readFileSync(join(import.meta.dir, "restore.e2e.test.ts"), "utf8");
+    expect([...source.matchAll(/^step\("(R\d{2})"/gm)].map((m) => m[1])).toEqual(S.RESTORE_PHASES.map((p) => p.id));
+    expect(source).toContain('process.env.FRESH_INSTALL_E2E === "restore"');
+  });
+
+  test("a third CI job runs run.sh --restore on its own machine, with its own 25-minute limit", () => {
+    const ci = readFileSync(join(repoRoot, ".github", "workflows", "ci.yml"), "utf8");
+    const start = ci.indexOf("\n  fresh-install-restore:\n");
+    expect(start).toBeGreaterThan(0);
+    const rest = ci.slice(start + 1);
+    const next = rest.slice(1).search(/\n {2}[a-z][\w-]*:\n/);
+    const job = next < 0 ? rest : rest.slice(0, next + 1);
+    expect(job).toContain("needs: unit");
+    expect(job).toContain("runs-on: ubuntu-24.04");
+    expect(job).toContain("timeout-minutes: " + S.RESTORE_JOB_LIMIT_SECONDS / 60);
+    expect(job).toContain("run: bash scripts/fresh-install-e2e/run.sh --restore");
+    expect(job).not.toContain("apt-get");
+  });
+
+  test("run.sh --restore outside CI refuses as the other passes do; an extra argument gets the usage line", () => {
+    const env = { PATH: "/usr/bin:/bin", HOME: "/nonexistent", LANG: "C.UTF-8" };
+    const restore = Bun.spawnSync(["bash", join(import.meta.dir, "run.sh"), "--restore"], { env });
+    expect(restore.exitCode).toBe(1);
+    expect(restore.stderr.toString()).toContain("throwaway GitHub-hosted machine");
+    const bogus = Bun.spawnSync(["bash", join(import.meta.dir, "run.sh"), "--restore", "--extra"], { env });
+    expect(bogus.exitCode).toBe(2);
+    expect(bogus.stderr.toString()).toContain("--restore");
+  });
+
+  test("the job runs the guide's restore command, from a set in ~/deckterm-restore/backups/ only", () => {
+    const guide = readFileSync(join(repoRoot, "docs", "install-dedicated-server.md"), "utf8");
+    for (const line of ["## 3. Backups and restore", "### Restore on a new machine", S.GUIDE_RESTORE_LINE, "systemctl --user stop deckterm.service"]) {
+      expect([line, guide.includes(line)]).toEqual([line, true]);
+    }
+    const manifest = HOME + "/" + S.RESTORE_FOLDER + "/backups/deckterm-20261212T100000Z.manifest.json";
+    expect(S.restoreCommand(HOME, manifest)).toEqual([
+      HOME + "/.bun/bin/bun",
+      "--env-file=" + HOME + "/apps/deckterm/shared/.env",
+      "scripts/restore-state.ts",
+      "new-machine",
+      manifest,
+    ]);
+    expect(() => S.restoreCommand(HOME, HOME + "/.deckterm/backups/deckterm-20261212T100000Z.manifest.json")).toThrow();
+    expect(() => S.restoreCommand(HOME, HOME + "/" + S.RESTORE_FOLDER + "/backups/deckterm-20261212T100000Z.db")).toThrow();
+  });
+
+  test("what a restore prints is read back: the backup, the sign-ins it ended and the kept fresh folder", () => {
+    // The lines of scripts/restore-state.ts new-machine (backend/restore-state.test.ts checks them there).
+    const out = [
+      "Restored backup 20261212T100000Z into " + HOME + "/.deckterm.",
+      "Ended 1 company sign-in session(s) and removed 0 sign-in(s) in progress: everyone signs in again.",
+      "The fresh install's state folder was kept as " + HOME + "/.deckterm.before-restore-20261212T101500Z; delete it once DeckTerm runs with the restored state.",
+      "Next: systemctl --user start deckterm.service",
+    ].join("\n");
+    expect(S.restoredLines(out)).toEqual({
+      backupId: "20261212T100000Z",
+      sessionsEnded: 1,
+      kept: HOME + "/.deckterm.before-restore-20261212T101500Z",
+    });
+    expect(S.restoredLines("restore-state refused: DeckTerm is running on this state folder; nothing was changed")).toBeNull();
+  });
+});
