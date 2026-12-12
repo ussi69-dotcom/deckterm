@@ -161,7 +161,7 @@ raw backend has no controlling tty, so the marker is silently dropped there.
 
 ## Security and Access
 
-DeckTerm supports Cloudflare Access JWT validation and trusted origins. Production should be treated as a protected internal tool, not a public terminal exposed directly to the internet. The default bind address is loopback; public or proxy modes require exact `TRUSTED_ORIGINS` entries and Cloudflare Access requires both its team and audience settings.
+DeckTerm supports Cloudflare Access JWT validation, company sign-in with Microsoft Entra ID (`DECKTERM_OIDC_REQUIRED=1`, see [docs/install-dedicated-server.md](docs/install-dedicated-server.md) section 8), and trusted origins. Production should be treated as a protected internal tool, not a public terminal exposed directly to the internet. The default bind address is loopback; public or proxy modes require exact `TRUSTED_ORIGINS` entries and Cloudflare Access requires both its team and audience settings.
 
 Relevant variables include:
 
@@ -197,11 +197,17 @@ Common runtime variables:
 | `DECKTERM_STATE_DIR`                  | `$HOME/.deckterm`            | Task Runner metadata, control files, and worktree root                                                                                                                                                  |
 | `DECKTERM_TASK_MAX_ROUNDS`            | `5`                          | Cap for supervised worker/judge rounds (enforced by the task runner)                                                                                                                                    |
 | `DECKTERM_TASK_PROVIDERS`             | `codex,claude`               | Provider allow-list for task workflows (enforced by the task runner)                                                                                                                                    |
-| `DECKTERM_PUBLISH_MODE`               | `local`                      | Publish profile: `local`, `cloudflare-access` (server validates the Access JWT; `cloudflare` is its older name), `cloudflare-tunnel` (edge-authenticated tunnel, single-tenant), `nginx`, or `direct`. Any other value refuses to start. Outside development a server also needs a sign-in source, or it refuses to start: `CF_ACCESS_REQUIRED=1` with team and audience (any mode) or `cloudflare-tunnel`; `local`, `nginx` and `direct` alone sign nobody in. Start-up lists every configuration problem at once |
+| `DECKTERM_PUBLISH_MODE`               | `local`                      | Publish profile: `local`, `cloudflare-access` (server validates the Access JWT; `cloudflare` is its older name), `cloudflare-tunnel` (edge-authenticated tunnel, single-tenant), `nginx`, or `direct`. Any other value refuses to start. Outside development a server also needs a sign-in source, or it refuses to start: `CF_ACCESS_REQUIRED=1` with team and audience (any mode), `cloudflare-tunnel`, or `DECKTERM_OIDC_REQUIRED=1` (company sign-in, usually with `nginx`); `local`, `nginx` and `direct` alone sign nobody in. Start-up lists every configuration problem at once |
 | `CF_ACCESS_REQUIRED`                  | `0`                          | Require Cloudflare Access JWTs                                                                                                                                                                          |
 | `CF_ACCESS_TEAM_NAME`                 | empty                        | Cloudflare Access team name                                                                                                                                                                             |
 | `CF_ACCESS_AUD`                       | empty                        | Cloudflare Access application audience tag                                                                                                                                                              |
 | `TRUSTED_ORIGINS`                     | empty                        | Comma-separated allowed browser origins                                                                                                                                                                 |
+| `DECKTERM_OIDC_REQUIRED`              | unset                        | `1` switches on company sign-in with Microsoft Entra ID; set up as `docs/install-dedicated-server.md` section 8 describes |
+| `DECKTERM_OIDC_TENANT_ID`, `DECKTERM_OIDC_CLIENT_ID`, `DECKTERM_OIDC_ISSUER`, `DECKTERM_OIDC_REDIRECT_URI` | empty | Company sign-in: the directory, the app registration, the issuer address and the callback address (section 8.4 of the install guide) |
+| `DECKTERM_OIDC_CLIENT_KEY_FILE`, `DECKTERM_OIDC_CLIENT_CERT_FILE` | empty | Company sign-in: paths of the private key (mode 600) and of the certificate uploaded to Entra (section 8.3) |
+| `DECKTERM_SESSION_IDLE_MINUTES`       | `120`                        | Company sign-in: a sign-in ends after this many minutes without real use (section 8.8) |
+| `DECKTERM_SESSION_MAX_HOURS`          | `12`                         | Company sign-in: every sign-in ends after this many hours (section 8.8) |
+| `DECKTERM_OIDC_PROFILE`, `DECKTERM_OIDC_DEV_ALLOW_HTTP` | `entra`, unset | Company sign-in: the only profile is `entra`; plain http only for the development issuer (section 8.11) |
 | `DECKTERM_DOCTOR_ENV`                 | `.env`                       | Env file used by the Setup doctor endpoint                                                                                                                                                              |
 | `DECKTERM_DOCTOR_SCRIPT`              | `scripts/doctor.sh`          | Fixed local doctor script used by Setup                                                                                                                                                                 |
 | `DECKTERM_OS_ISOLATION`               | `0`                          | Multiuser enablement gate: startup refuses (fail-closed) on unreviewed legacy wildcard grants/admins or no owner when `1`; runs PTY/files/git as the mapped unix user via the broker (B2/B4), or denies |
@@ -262,6 +268,7 @@ Project rule: browser tests target the dev environment on `4174`.
 
 - Product guide: [docs/product-guide.md](docs/product-guide.md)
 - Operations and CI/CD: [docs/operations-guide.md](docs/operations-guide.md)
+- Install on a dedicated server, including company sign-in with Microsoft Entra ID: [docs/install-dedicated-server.md](docs/install-dedicated-server.md)
 - Deploy layout and rollback: [deploy/README.md](deploy/README.md)
 
 ## Tech Stack
