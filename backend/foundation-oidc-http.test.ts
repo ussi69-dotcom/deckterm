@@ -1,5 +1,5 @@
 import { ApiRequest as Request } from "./test-support/api-request";
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -8,6 +8,7 @@ import {
   createSession,
 } from "./services/auth-sessions";
 import { createTestClientCredential } from "./oidc-test-issuer";
+import { nodeOidcFileAccess } from "./services/oidc-config";
 
 // Company sign-in, slice O5a (design 5.1, 5.3, 5.5, 5.6 and 7; invariants I5,
 // I6, I7, I8, I9, I11, I15, I16): in OIDC mode every HTTP request is bound to
@@ -29,6 +30,8 @@ const ISSUER = `https://login.microsoftonline.com/${TENANT}/v2.0`;
 const OID_A = "1111aaaa-2222-4333-8444-55555555cafe";
 const OID_B = "66666666-7777-4888-8999-aaaaaaaaaaaa";
 const OID_C = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
+const OID_D = "dddddddd-eeee-4fff-8aaa-bbbbbbbbbbbb";
+const OID_E = "eeeeeeee-ffff-4aaa-8bbb-cccccccccccc";
 const BASE = "http://deckterm.test";
 const COOKIE = "__Host-deckterm_session";
 const MINUTE = 60 * 1000;
@@ -398,6 +401,46 @@ test("old cookie after logout is 401", async () => {
   ).toBe(401);
 });
 
+test("before bootstrap, wrong setup tokens from one waiting session leave at most five deny rows a minute, then one count row (review of the integrated pass, F5)", async () => {
+  const pending = newSession(null, OID_C);
+  const denyRows = () =>
+    query<{ n: number }>(
+      "SELECT count(*) AS n FROM audit_events WHERE action = 'bootstrap.admin.create' AND decision = 'deny'",
+    )[0].n;
+  const countRows = () =>
+    query<{ reason: string; data_json: string }>(
+      "SELECT reason, data_json FROM audit_events WHERE action = 'bootstrap.admin.create.suppressed'",
+    ).map((row) => [row.reason, JSON.parse(row.data_json)]);
+  const wrong = (i: number) =>
+    send("/api/bootstrap", {
+      method: "POST",
+      cookie: pending.handle,
+      body: { token: `not-the-setup-token-${i}` },
+    });
+  const before = denyRows();
+  for (let i = 0; i < 40; i++) {
+    const answer = await wrong(i);
+    // The token check itself is unchanged: every wrong token is refused.
+    expect(answer.res.status).toBe(403);
+    expect(answer.json).toMatchObject({ error: "Invalid bootstrap token" });
+  }
+  // Five full rows in the minute (design 5.1), the rest only counted.
+  expect(denyRows() - before).toBe(5);
+  expect(countRows()).toEqual([]);
+  // The first request of the next minute reports what was held back, once.
+  offsetMs = MINUTE + 1000;
+  try {
+    expect((await wrong(40)).res.status).toBe(403);
+    expect((await wrong(41)).res.status).toBe(403);
+    expect(denyRows() - before).toBe(7);
+    expect(countRows()).toEqual([["audit_capped", { suppressed: 35 }]]);
+  } finally {
+    offsetMs = 0;
+  }
+  // The setup token is still the one on disk.
+  expect((await readFile(join(stateDir, "bootstrap-token"), "utf8")).trim()).toBe(bootstrapToken);
+});
+
 // ── bootstrap ─────────────────────────────────────────────────────────────
 
 test("bootstrap through the gate makes the owner and answers with a fresh session cookie while the old cookie is dead", async () => {
@@ -581,6 +624,144 @@ test("disabling a user revokes all their sessions", async () => {
     expect((await send("/api/auth/me", { cookie: first.handle })).res.status).toBe(401);
   } finally {
     delete process.env.DECKTERM_TRUSTED_TEAM;
+  }
+});
+
+test("the revoke row of a disable names the administrator who disabled the person (review of the integrated pass, F4)", async () => {
+  process.env.DECKTERM_TRUSTED_TEAM = "1";
+  try {
+    const owner = newSession(ownerId, OID_A);
+    const added = await send("/api/users", {
+      method: "POST",
+      cookie: owner.handle,
+      body: { provider: "oidc", objectId: OID_D, role: "member", email: "person-d@example.test" },
+    });
+    expect(added.res.status).toBe(200);
+    const memberId = added.json.user.id as string;
+    newSession(memberId, OID_D);
+    const disabled = await send(`/api/users/${memberId}`, {
+      method: "PATCH",
+      cookie: owner.handle,
+      body: { disabled: true },
+    });
+    expect(disabled.res.status).toBe(200);
+    expect(
+      query(
+        "SELECT actor_user_id, reason FROM audit_events WHERE action = 'auth.sessions.revoke' AND resource_id = ?",
+        memberId,
+      ),
+    ).toEqual([{ actor_user_id: ownerId, reason: "user_disabled" }]);
+  } finally {
+    delete process.env.DECKTERM_TRUSTED_TEAM;
+  }
+});
+
+test("audit data of the people routes holds a fixed vocabulary, never the request's raw role or disabled value (review round 2)", async () => {
+  const owner = newSession(ownerId, OID_A);
+  const raw = { injected: "x".repeat(40) };
+  const created = await send("/api/users", {
+    method: "POST",
+    cookie: owner.handle,
+    body: { provider: "oidc", objectId: "not-a-guid", role: raw },
+  });
+  expect([400, 409]).toContain(created.res.status);
+  const updated = await send(`/api/users/${ownerId}`, {
+    method: "PATCH",
+    cookie: owner.handle,
+    body: { role: raw, disabled: raw },
+  });
+  expect(updated.res.status).toBe(400);
+  const rows = query<{ action: string; data_json: string }>(
+    "SELECT action, data_json FROM audit_events WHERE action IN ('users.create', 'users.update') AND decision = 'deny' ORDER BY created_at DESC, rowid DESC LIMIT 2",
+  );
+  expect(rows.map((row) => row.action).sort()).toEqual(["users.create", "users.update"]);
+  for (const row of rows) {
+    expect(row.data_json).not.toContain("injected");
+    expect(JSON.parse(row.data_json).role).toBe("invalid");
+  }
+  expect(JSON.parse(rows.find((row) => row.action === "users.update")!.data_json).disabled).toBe("invalid");
+});
+
+test("Setup doctor with company sign-in: a member's call opens no key or certificate file and no line names a sign-in file; the owner's still says what is wrong (review of the integrated pass, F3)", async () => {
+  const doctorDir = await mkdtemp(join(process.env.TMPDIR || "/tmp", "dk-o5-http-doctor-"));
+  process.env.DECKTERM_TRUSTED_TEAM = "1";
+  const lstat = spyOn(nodeOidcFileAccess, "lstat");
+  const open = spyOn(nodeOidcFileAccess, "openNoFollow");
+  try {
+    const owner = newSession(ownerId, OID_A);
+    const added = await send("/api/users", {
+      method: "POST",
+      cookie: owner.handle,
+      body: { provider: "oidc", objectId: OID_E, role: "member", email: "person-e@example.test" },
+    });
+    expect(added.res.status).toBe(200);
+    const member = newSession(added.json.user.id as string, OID_E);
+    // The settings file switches company sign-in on with key and certificate
+    // files that are not there, so a fresh check names both.
+    const keyOnFile = join(doctorDir, "settings-sign-in-key.pem");
+    const certOnFile = join(doctorDir, "settings-sign-in-cert.pem");
+    const settings = join(doctorDir, "settings.env");
+    await writeFile(
+      settings,
+      [
+        "DECKTERM_PUBLISH_MODE=nginx",
+        `TRUSTED_ORIGINS=${ORIGIN}`,
+        "DECKTERM_OIDC_REQUIRED=1",
+        "DECKTERM_OIDC_PROFILE=entra",
+        `DECKTERM_OIDC_ISSUER=${ISSUER}`,
+        `DECKTERM_OIDC_TENANT_ID=${TENANT}`,
+        `DECKTERM_OIDC_CLIENT_ID=${CLIENT}`,
+        `DECKTERM_OIDC_REDIRECT_URI=${ORIGIN}/auth/callback`,
+        `DECKTERM_OIDC_CLIENT_KEY_FILE=${keyOnFile}`,
+        `DECKTERM_OIDC_CLIENT_CERT_FILE=${certOnFile}`,
+        "",
+      ].join("\n"),
+    );
+    const script = join(doctorDir, "doctor.sh");
+    await writeFile(script, "#!/usr/bin/env bash\necho 'DeckTerm doctor'\n", { mode: 0o755 });
+    process.env.DECKTERM_DOCTOR_SCRIPT = script;
+    process.env.DECKTERM_DOCTOR_ENV = settings;
+    process.env.DECKTERM_DOCTOR_LIFECYCLE = "0";
+    const signInFiles = [
+      keyOnFile,
+      certOnFile,
+      join(credentialDir, "client-key.pem"),
+      join(credentialDir, "client-cert.pem"),
+    ];
+
+    // A member: what start-up established, and no file opened.
+    const asMember = await send("/api/onboarding/doctor", { cookie: member.handle });
+    expect(asMember.res.status).toBe(200);
+    expect(lstat).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+    const memberLines = (asMember.json.checks as Array<{ message: string }>).map((c) => c.message);
+    expect(memberLines).toContain(
+      "company sign-in settings are complete, and the certificate belongs to the private key",
+    );
+    for (const path of signInFiles) {
+      for (const line of memberLines) expect(line.includes(path)).toBe(false);
+      expect(asMember.body.includes(path)).toBe(false);
+    }
+
+    // The owner may see everything in Setup: the settings on file are
+    // checked afresh, and the check says what is wrong with them.
+    const asOwner = await send("/api/onboarding/doctor", { cookie: owner.handle });
+    expect(asOwner.res.status).toBe(200);
+    expect(lstat).toHaveBeenCalled();
+    const failed = (asOwner.json.checks as Array<{ status: string; message: string }>)
+      .filter((c) => c.status === "failed")
+      .map((c) => c.message);
+    for (const name of ["DECKTERM_OIDC_CLIENT_KEY_FILE", "DECKTERM_OIDC_CLIENT_CERT_FILE"]) {
+      expect(failed.some((message) => message.startsWith(`${name}: `))).toBe(true);
+    }
+  } finally {
+    lstat.mockRestore();
+    open.mockRestore();
+    delete process.env.DECKTERM_TRUSTED_TEAM;
+    delete process.env.DECKTERM_DOCTOR_SCRIPT;
+    delete process.env.DECKTERM_DOCTOR_ENV;
+    delete process.env.DECKTERM_DOCTOR_LIFECYCLE;
+    await rm(doctorDir, { recursive: true, force: true });
   }
 });
 

@@ -403,3 +403,208 @@ test("disable kills terminals and closes sockets", async () => {
   ownerSocket.ws.close();
   await ownerSocket.closed;
 });
+
+// Review round 2 (P1-2): at the server, only input that delivers at least one
+// character moves the session's idle time; an input whose data is not text is
+// dropped. The session starts five minutes back, so the once-a-minute touch
+// is due at the first real input.
+test("only input that delivers at least one character extends the session's idle time", async () => {
+  const db = openDb();
+  let session: { id: string; handle: string };
+  try {
+    const created = createSession(db, {
+      userId: ownerId,
+      identity: { provider: "oidc", issuer: ISSUER, subject: `oid:${OID_OWNER}` },
+      fingerprint,
+      now: new Date(Date.now() - 5 * 60 * 1000),
+    });
+    if (!created.ok) throw new Error(`session refused: ${created.reason}`);
+    session = { id: created.session.id, handle: created.handle };
+  } finally {
+    db.close();
+  }
+  const lastActivity = () =>
+    query<{ last_activity_at: number }>(
+      "SELECT last_activity_at FROM auth_sessions WHERE id = ?",
+      session.id,
+    )[0].last_activity_at;
+  const before = lastActivity();
+  const socket = await openSocket(terminalId, session.handle);
+  for (const message of [
+    { type: "input", data: "" },
+    { type: "input", data: 5 },
+    { type: "input", data: { text: "x" } },
+    { type: "input" },
+  ]) {
+    socket.ws.send(JSON.stringify(message));
+  }
+  // A ping after them: its pong proves the messages above were handled.
+  socket.ws.send(JSON.stringify({ type: "ping" }));
+  await waitFor(() => socket.output().includes('"pong"'), "the pong");
+  expect(lastActivity()).toBe(before);
+  type(socket, "\r");
+  await waitFor(() => lastActivity() > before, "the touch of a real key");
+  socket.ws.close();
+  await socket.closed;
+});
+
+/** Makes the next matching statement fail inside the server's database. */
+function failingTrigger(name: string, sql: string): () => void {
+  const db = openDb();
+  try {
+    db.exec(`CREATE TRIGGER ${name} ${sql}`);
+  } finally {
+    db.close();
+  }
+  return () => {
+    const cleanup = openDb();
+    try {
+      cleanup.exec(`DROP TRIGGER IF EXISTS ${name}`);
+    } finally {
+      cleanup.close();
+    }
+  };
+}
+
+function closedWithin(socket: OpenSocket, ms: number) {
+  return Promise.race([
+    socket.closed,
+    Bun.sleep(ms).then(() => null),
+  ]);
+}
+
+// Review round 2 (P2-1): the person's sockets close first, and a failing
+// sign-in revoke does not stop the terminal kill; the request still fails.
+test("a disable whose sign-in revoke fails still closes the person's sockets with 4401, ends their terminals and reports the failure", async () => {
+  const OID_SECOND = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+  process.env.DECKTERM_TRUSTED_TEAM = "1";
+  let adminId = "";
+  try {
+    const added = await api("/api/users", ownerHandle, {
+      method: "POST",
+      body: { provider: "oidc", role: "admin", objectId: OID_SECOND },
+    });
+    expect(added.res.status).toBe(200);
+    adminId = added.json.user.id;
+  } finally {
+    delete process.env.DECKTERM_TRUSTED_TEAM;
+  }
+  const admin = signIn(adminId, OID_SECOND);
+  const adminTerminal = await createTerminal(admin.handle);
+  const socket = await openSocket(adminTerminal, admin.handle);
+  const restore = failingTrigger(
+    "test_fail_disable_revoke",
+    "BEFORE UPDATE ON auth_sessions WHEN NEW.revoke_reason = 'user_disabled' BEGIN SELECT RAISE(ABORT, 'test: the sign-in revoke fails'); END",
+  );
+  try {
+    const disabled = await api(`/api/users/${adminId}`, ownerHandle, {
+      method: "PATCH",
+      body: { disabled: true },
+    });
+    expect(disabled.res.status).toBe(500);
+    const closed = await closedWithin(socket, 2000);
+    expect(closed?.code).toBe(4401);
+    expect(closed?.reason).toBe("session_ended");
+    const listed = await api("/api/terminals", ownerHandle);
+    expect(JSON.stringify(listed.json)).not.toContain(adminTerminal);
+    // The revoke did not commit, but the person is disabled: no request passes.
+    expect(
+      query<{ revoked_at: number | null }>(
+        "SELECT revoked_at FROM auth_sessions WHERE id = ?",
+        admin.id,
+      )[0].revoked_at,
+    ).toBeNull();
+    expect((await api("/api/auth/me", admin.handle)).res.status).toBe(401);
+  } finally {
+    restore();
+  }
+});
+
+// Review round 2, re-check: a sign-in session that outlived a disable (its
+// revoke failed, or the server stopped between the disable and the revoke)
+// must not come back when the person is enabled again.
+test("enabling a person again ends the sign-in sessions left from before the disable, with the revoke row", async () => {
+  const OID_THIRD = "88888888-9999-4aaa-8bbb-cccccccccccc";
+  process.env.DECKTERM_TRUSTED_TEAM = "1";
+  try {
+    const added = await api("/api/users", ownerHandle, {
+      method: "POST",
+      body: { provider: "oidc", role: "member", objectId: OID_THIRD },
+    });
+    expect(added.res.status).toBe(200);
+    const memberId = added.json.user.id as string;
+    const member = signIn(memberId, OID_THIRD);
+    expect((await api("/api/auth/me", member.handle)).res.status).toBe(200);
+    const restore = failingTrigger(
+      "test_fail_disable_revoke_reenable",
+      "BEFORE UPDATE ON auth_sessions WHEN NEW.revoke_reason = 'user_disabled' BEGIN SELECT RAISE(ABORT, 'test: the sign-in revoke fails'); END",
+    );
+    try {
+      const disabled = await api(`/api/users/${memberId}`, ownerHandle, {
+        method: "PATCH",
+        body: { disabled: true },
+      });
+      expect(disabled.res.status).toBe(500);
+    } finally {
+      restore();
+    }
+    const revokedAt = () =>
+      query<{ revoked_at: number | null }>(
+        "SELECT revoked_at FROM auth_sessions WHERE id = ?",
+        member.id,
+      )[0].revoked_at;
+    // Disabled, and the session row was left as it was.
+    expect(revokedAt()).toBeNull();
+    expect((await api("/api/auth/me", member.handle)).res.status).toBe(401);
+
+    const enabled = await api(`/api/users/${memberId}`, ownerHandle, {
+      method: "PATCH",
+      body: { disabled: false },
+    });
+    expect(enabled.res.status).toBe(200);
+    expect(enabled.json.user.disabled).toBe(false);
+    expect(revokedAt()).not.toBeNull();
+    expect((await api("/api/auth/me", member.handle)).res.status).toBe(401);
+    expect(
+      query(
+        "SELECT actor_user_id, reason FROM audit_events WHERE action = 'auth.sessions.revoke' AND resource_id = ?",
+        memberId,
+      ),
+    ).toEqual([{ actor_user_id: ownerId, reason: "user_disabled" }]);
+    // A new sign-in of the enabled person works.
+    const again = signIn(memberId, OID_THIRD);
+    expect((await api("/api/auth/me", again.handle)).res.status).toBe(200);
+  } finally {
+    delete process.env.DECKTERM_TRUSTED_TEAM;
+  }
+});
+
+// Review round 2 (P2-2): the sign-out and its audit row are one transaction;
+// the sockets close whatever the database does.
+test("a sign-out whose audit row cannot be written answers 500, leaves the session as it was and still closes its sockets with 4401", async () => {
+  const session = signIn(ownerId, OID_OWNER);
+  const socket = await openSocket(terminalId, session.handle);
+  const restore = failingTrigger(
+    "test_fail_signout_audit",
+    "BEFORE INSERT ON audit_events WHEN NEW.action = 'auth.signout' BEGIN SELECT RAISE(ABORT, 'test: the audit row fails'); END",
+  );
+  try {
+    const out = await api("/api/auth/logout", session.handle, { method: "POST" });
+    expect(out.res.status).toBe(500);
+    const closed = await closedWithin(socket, 2000);
+    expect(closed?.code).toBe(4401);
+    expect(
+      query<{ revoked_at: number | null }>(
+        "SELECT revoked_at FROM auth_sessions WHERE id = ?",
+        session.id,
+      )[0].revoked_at,
+    ).toBeNull();
+    expect(
+      query("SELECT 1 FROM audit_events WHERE action = 'auth.signout' AND resource_id = ?", session.id),
+    ).toEqual([]);
+  } finally {
+    restore();
+  }
+  // Nothing changed for the session: it is still good.
+  expect((await api("/api/auth/me", session.handle)).res.status).toBe(200);
+});

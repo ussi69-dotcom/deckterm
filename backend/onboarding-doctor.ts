@@ -13,7 +13,11 @@ import {
 import { buildPathRedactor } from "./services/path-visibility";
 import type { BrokerHandshakeResult } from "./services/broker-client";
 import { parseEnvFile, writeEnvFileUpdates } from "./env-file";
-import { PUBLISH_MODES, validateStartupConfig } from "./startup-config";
+import {
+  PUBLISH_MODES,
+  validateStartupConfig,
+  type StartupProblem,
+} from "./startup-config";
 import {
   TMUX_BACKEND_OFF_MESSAGE,
   TMUX_MISSING_MESSAGE,
@@ -213,7 +217,18 @@ type RunDoctorOptions = {
   /** This server's own tmux socket (TMUX_BACKEND=1 only): the running tmux
    *  server there is asked for its version to warn about a version split. */
   tmuxSocketPath?: string;
+  /** Inside the service (review of the integrated sign-in pass, F3): what
+   *  start-up established about company sign-in (its problems, no key
+   *  material; null when the service started without it), and whether this
+   *  caller may have the settings file's sign-in settings checked afresh,
+   *  which opens the key and certificate files. Omitted: checked afresh. */
+  companySignIn?: CompanySignInDoctorContext;
 };
+
+export type CompanySignInDoctorContext = Readonly<{
+  startup: Readonly<{ problems: readonly StartupProblem[] }> | null;
+  freshRead: boolean;
+}>;
 
 type ApplyOnboardingOptions = RunDoctorOptions & {
   allowedFileRoots?: string;
@@ -1465,10 +1480,12 @@ async function companySignInChecks({
   envFile,
   env,
   profile,
+  companySignIn,
 }: {
   envFile: string;
   env: NodeJS.ProcessEnv;
   profile?: string;
+  companySignIn?: CompanySignInDoctorContext;
 }): Promise<DoctorCheck[]> {
   const { values } = await readSettingsValues({ envFile, env });
   const switchedOn = oidcSignInRequested(values);
@@ -1483,10 +1500,28 @@ async function companySignInChecks({
       ),
     );
   }
-  const { problems } = await validateOidcConfig(
-    switchedOn ? values : { ...values, DECKTERM_OIDC_REQUIRED: "1" },
-  );
-  for (const problem of problems) {
+  // The running service read the key at start-up only (design 8). A fresh
+  // check of the settings file opens the key and certificate files, so only
+  // a caller who may see everything in Setup gets it: the next start reads
+  // these settings, which can differ from the ones this start read (a new
+  // certificate, an edited setting, the profile asked before switching on).
+  // Everyone else gets what start-up established, which names no file.
+  let problems: readonly StartupProblem[] | null = null;
+  if (!companySignIn || companySignIn.freshRead) {
+    ({ problems } = await validateOidcConfig(
+      switchedOn ? values : { ...values, DECKTERM_OIDC_REQUIRED: "1" },
+    ));
+  } else if (companySignIn.startup) {
+    problems = companySignIn.startup.problems;
+  } else {
+    checks.push(
+      createConfigCheck(
+        "warning",
+        "company sign-in: this server did not start with it, so its settings are checked when DeckTerm starts; an administrator who may see everything in Setup sees each setting here",
+      ),
+    );
+  }
+  for (const problem of problems ?? []) {
     checks.push(
       createConfigCheck(
         problem.level === "error" && switchedOn ? "failed" : "warning",
@@ -1494,7 +1529,7 @@ async function companySignInChecks({
       ),
     );
   }
-  if (!problems.some((problem) => problem.level === "error")) {
+  if (problems && !problems.some((problem) => problem.level === "error")) {
     checks.push(
       createConfigCheck(
         "ok",
@@ -1586,7 +1621,12 @@ export async function runOnboardingDoctor(
       needrestartConfigDir: options.needrestartConfigDir,
       tmuxSocketPath: options.tmuxSocketPath,
     })),
-    ...(await companySignInChecks({ envFile, env, profile: options.profile })),
+    ...(await companySignInChecks({
+      envFile,
+      env,
+      profile: options.profile,
+      companySignIn: options.companySignIn,
+    })),
   ].filter((check) => !scriptIds.has(check.id));
   checks = [...checks, ...ownChecks, ...(options.extraChecks ?? [])];
   applyLiveCloudflareEvidence(checks, requestContext);

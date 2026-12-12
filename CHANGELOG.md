@@ -80,3 +80,7 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 - Names and terminal text in the Sessions sheet and the folder picker are always shown as text, never as page markup.
 - The deploy pipeline pins every third-party step and trusts only the server's stored host key; only `main` can deploy.
 - Pasting an image needs a known, enabled account. The paste route had no access check: someone who passed the edge sign-in but was never invited, or was disabled, could write files into the server's folder.
+- With company sign-in, the health answer tells someone who is not signed in only that the server is up and which release it runs; the number of terminals, the limit and the uptime are for signed-in people.
+- With company sign-in, the Setup doctor no longer reads the sign-in key again for people who may not see everything in Setup: they see what start-up found, and no line names a sign-in file. An administrator who may see everything still gets the full check of the settings file.
+- When an administrator disables a person, the audit record of the sign-ins this ended now names that administrator.
+- Before the first owner exists, wrong setup tokens leave at most a few audit records a minute, then one record with the number held back.

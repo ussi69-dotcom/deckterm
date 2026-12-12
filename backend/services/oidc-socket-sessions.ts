@@ -72,21 +72,48 @@ export function validateSocketSession(
 }
 
 /**
- * Whether a terminal socket's message is input that reaches the terminal, in
- * the same reading as server.ts's message handler: binary data, text that is
- * not JSON (raw input), or JSON whose type is "input". Resize, ping, scroll
- * and resume messages are not input (design 5.3: they never extend the idle
- * time).
+ * Whether a terminal socket's message delivers at least one character to the
+ * terminal, in the same reading as server.ts's message handler (review round
+ * 2): binary data that decodes to at least one character; text that is not JSON, or JSON whose
+ * ".type" cannot be read (null), which the handler writes as it is, when not
+ * empty; JSON whose type is "input" with a non-empty string as data (the
+ * handler drops any other data). Resize, ping, scroll and resume messages,
+ * other JSON values and empty input are not input (design 5.3: they never
+ * extend the idle time).
  */
 export function isTerminalInputMessage(
   message: string | ArrayBuffer | ArrayBufferView,
 ): boolean {
-  if (typeof message !== "string") return true;
-  try {
-    return JSON.parse(message).type === "input";
-  } catch {
-    return true;
+  // The handler writes the decoded text: bytes that decode to nothing (a lone
+  // byte-order mark) deliver no character.
+  if (typeof message !== "string") {
+    return message.byteLength > 0 && new TextDecoder().decode(message).length > 0;
   }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(message);
+  } catch {
+    return message.length > 0;
+  }
+  if (parsed === null) return message.length > 0;
+  const { type, data } = parsed as { type?: unknown; data?: unknown };
+  return type === "input" && typeof data === "string" && data.length > 0;
+}
+
+/**
+ * The sign-in session a terminal socket is tied to (review of the integrated
+ * sign-in pass, F2: fail closed). With company sign-in on, the upgrade's actor
+ * must be an "oidc" actor carrying its session row id, or the upgrade is
+ * refused (ok: false); the socket carries only that id. With company sign-in
+ * off nothing is tied and nothing is refused.
+ */
+export function terminalSocketSessionBinding(
+  signInMode: boolean,
+  actor: Readonly<{ source: string; sessionId?: string }> | undefined,
+): { ok: true; authSessionId?: string } | { ok: false } {
+  if (!signInMode) return { ok: true };
+  if (actor?.source !== "oidc" || !actor.sessionId) return { ok: false };
+  return { ok: true, authSessionId: actor.sessionId };
 }
 
 /** What this module needs of a socket. */
