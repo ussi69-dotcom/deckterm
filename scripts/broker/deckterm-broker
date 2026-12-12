@@ -647,26 +647,25 @@ def _lstat_component_owned(path, uid, mode):
     return st
 
 
-def ensure_socket_dirs(pw):
+def ensure_socket_dirs_as_user(pw):
     """For a server-spawning op (new-session/start-server), create the socket
-    dirs if absent then verify. Root creates ~/.deckterm[/tmux] when missing and
-    chowns them to the mapped user 0700 (equivalent to the design's post-drop
-    create-as-user, without a second drop); an existing component is verified
-    user-owned 0700 non-symlink. The user's home is admin-created and user-owned,
-    so this is the user racing their own home at worst."""
-    for path in (
-        os.path.join(pw.pw_dir, ".deckterm"),
-        os.path.join(pw.pw_dir, ".deckterm", "tmux"),
-    ):
+    dirs ~/.deckterm and ~/.deckterm/tmux 0700 when missing, then verify each
+    (not a symlink, owned by the mapped uid, mode exactly 0700) — else refuse
+    socket_path_unsafe (design §3.5 / inv 10).
+
+    Runs ONLY in __drop, after assert_dropped_identity: the process is already
+    the mapped user with no capability left, so nothing here is privileged. A
+    component the user swaps for a link can at most redirect the user's own
+    mkdir, which the kernel checks against the user's own permissions; the
+    lstat verification then refuses it before tmux is started."""
+    base = os.path.join(pw.pw_dir, ".deckterm")
+    for path in (base, os.path.join(base, "tmux")):
         try:
-            st = os.lstat(path)
-        except OSError:
             os.mkdir(path, 0o700)
-            os.chown(path, pw.pw_uid, pw.pw_gid)
-            os.chmod(path, 0o700)
-            continue
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            die("socket_path_unsafe: %s not a real dir" % path)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            die("socket_path_unsafe: %s cannot be created (%s)" % (path, exc))
         _lstat_component_owned(path, pw.pw_uid, 0o700)
 
 
@@ -1159,14 +1158,14 @@ def do_spawn(cfg, args, is_exec):
         unit = "deckterm-%s.scope" % args.session
 
     # tmux socket-path safety (design §3.5, inv 10): the socket lives in the
-    # (untrusted) user's home. The server-starting op ensures+verifies the dirs;
-    # every connect (control op OR a new-session joining an existing server)
-    # verifies the dirs AND that the socket is a real user-owned socket, not a
-    # planted symlink/file redirecting the client to a foreign server.
+    # (untrusted) user's home. The server-starting op makes no folder here as
+    # root: it flags the drop record, and __drop creates+verifies the dirs as the
+    # user after the privilege drop (ensure_socket_dirs_as_user). Every connect
+    # (control op OR a new-session joining an existing server) verifies the dirs
+    # AND that the socket is a real user-owned socket, not a planted symlink/file
+    # redirecting the client to a foreign server.
     if kind == "tmux":
-        if starts_server:
-            ensure_socket_dirs(pw)
-        else:
+        if not starts_server:
             assert_socket_dirs_safe(pw)
             assert_socket_type_safe(user_socket_path(cfg, pw))
         # A new-session (first or subsequent) always provisions its own capture
@@ -1212,6 +1211,8 @@ def do_spawn(cfg, args, is_exec):
             child_env.pop("LINES", None)
     else:
         child_env = build_child_env(cfg, pw, args.cols, args.rows)
+    if kind == "tmux" and starts_server:
+        record_extra["ensure_socket_dirs"] = True
     token = write_drop_record(
         cfg, args.session, unit, pw, args.gid, groups, cwd, argv, child_env,
         profile.get("nofile"), extra=record_extra,
@@ -1343,6 +1344,11 @@ def do_drop(cfg, token):
     # allow re-escalation, and an unexpected supplementary group would widen
     # reach beyond what eligibility validated.
     assert_dropped_identity(uid, gid, want_groups)
+
+    # tmux server start: create+verify the socket dirs AS THE USER, now that no
+    # privilege is left (design §3.5). The re-resolved identity's home is used.
+    if record.get("ensure_socket_dirs"):
+        ensure_socket_dirs_as_user(pw_now)
 
     # rlimits from the record's profile were applied via scope properties where
     # possible; apply NOFILE here (scopes don't take Limit*).
