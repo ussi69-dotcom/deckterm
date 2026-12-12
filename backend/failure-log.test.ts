@@ -48,7 +48,7 @@ const FAILURE_MESSAGES: ReadonlyArray<[tag: string, text: string]> = [
   ["os-mapping", "mapping delete failed for ${userId}"],
   ["tasks", "message PTY write failed"],
   ["tasks", "message outcome append failed for ${msgId}"],
-  ["tmux", "runtime sync failed for ${restoredTerm.id}"],
+  ["tmux", "runtime sync failed for ${term.id}"],
   ["tmux", "runtime sync failed for ${t.id}"],
   ["operators", "discovery failed"],
   ["upload", "upload failed"],
