@@ -502,6 +502,57 @@ The owner's four approved parts map onto this order: colours and type are slices
   approval: `"--accent-orange": "#d29922"` in the token test's table of older names, because this slice deletes the
   property it pinned.
 
+- **Slice 7, 12 December 2026.** Two families, one scale, three weights. `--font-mono` is defined in `:root` as
+  "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace (every fallback the old stacks named, Menlo
+  included), and every interface monospace stack reads it: 27 literal "JetBrains Mono" stacks, 3 ui-monospace stacks,
+  6 `var(--font-mono, ...)` reads (the plan counted four; the sign-in page added two) and the 2 sign-in shorthands. The
+  terminal's own stack (the rule that names "Symbols Nerd Font") is unchanged. **How the tokens are read.** Each step of
+  the scale has a size token (`--type-micro-size: 11px` up to `--type-display-size: 23px`) and the pair token reads it
+  (`--type-micro: var(--type-micro-size)/14px`), so every size is written once. Chrome reads the size token: in 323
+  rules the old `font-size` line became `font-size: var(--type-<step>-size)` (micro 106, caption 98, small 65, body 22,
+  lead 16, heading 10, display 6) and nothing else in the rule changed, so each rule keeps its own family, weight and
+  line height and a form control keeps the browser's control face. Running text reads the pair through the shorthand
+  and takes its line height: 18 rules (descriptions, intros, hints, notes, help, the file-name dialog's text) read
+  `font: var(--type-<step>) var(--font-ui)` followed by `font-weight: inherit`, and 8 of them lose their own line
+  height (1.35 to 1.5). The sign-in page's six shorthands read pairs before this slice and still do. Two sizes stay
+  outside the scale: the 48px reconnect icon and the `0` that hides a tab badge in a narrow tab strip. `body` reads
+  `font-family: var(--font-ui)` and `font-size: var(--type-body-size)`. **Micro and caption.** Sizes from 9 to 11.5 px
+  take micro (11px) in 109 rules of dense desktop chrome (tab badges, counts, pills, kickers, IDE and git meta, the
+  toolbar, Setup, Tasks, help, Users admin) and caption (12px) in the 7 rules that belong to a phone surface: the tools
+  sheet kicker and button descriptions, the Sessions chips, the phone bar's tight labels, the extra keys under 400px,
+  the compose sheet's history heading and the Users admin session table under 768px. **Weights.** 26 `700`, 5 `800`
+  and 1 `bold` became 600. Headings, `strong` and `th` whose rule sets no weight keep the browser's bold (700). Ruling of 12 December: the goal's three weights is therefore not met for these fourteen rules yet; giving them `font-weight: var(--weight-strong)` is a visible change (700 to 600) and goes to the owner as its own picture with slice 8.
+  **Nothing shrank from the inherited 16 px.** `body` now sets 14px, so the two places that had no size of their own
+  and read 16px before, the command palette's title and the Sessions row names, read `--type-lead-size` (16px); the
+  pictures' type dump lists no element that was 16px by inheritance and is smaller now. **Mono with a weight above 400**
+  (JetBrains Mono ships only weight 400, so the browser synthesises it, as before): `.sessions-available-badge`,
+  `.tab-count`, `.tools-sheet-font-value` and its toolbar copy, `.git-file-status`, `.dimension-overlay`,
+  `.ide-history-file-status`, `.file-item .file-git-status`, `.file-item .file-git-folder-count` (600) and
+  `.agents-group-count` (500). **Tabular figures.** The keys (`.launcher-keys kbd`, `.command-palette-footer kbd`,
+  `.command-palette-item-key`, `.help-content kbd`, `.git-shortcuts kbd`, `.dock-placeholder-action kbd`), the counts
+  (`.tab-count`, `.sessions-available-badge`, `.agents-group-count`, `.git-file-group-count`, `.ide-scm-group-count`,
+  `.ide-search-group-count`, `.ide-replace-file-count`, `.file-item .file-git-folder-count`,
+  `.terminal-search-bar .search-count`) and the timestamps (`.item-time`, `.git-commit-date`) read the mono family with
+  `tabular-nums`. JetBrains Mono's normal line height is taller than the interface font's, so the five count pills in a
+  header (`.agents-group-count`, `.git-file-group-count`, `.ide-scm-group-count`, `.ide-search-group-count`,
+  `.ide-replace-file-count`) take `line-height: 1` and `.tab-count`, `.terminal-search-bar .search-count`,
+  `.item-time` and `.git-commit-date` take 1.15; rules with a line height of their own keep it.
+  `web/design-tokens.test.js` checks that the scale has seven size tokens and each pair reads its size token, that every
+  `font-size` reads a size token (or is `0` or the 48px icon), that every font shorthand is `inherit` or a pair token
+  followed by `var(--font-ui)` or `var(--font-mono)`, that only the 18 running-text rules and the sign-in page read a
+  pair, that no weight is above 600, that `--font-mono` is defined once, that no monospace stack is left outside
+  `:root` and the terminal's rule, what `body` reads, that the palette title and the Sessions row names stay 16px,
+  and the tabular places. **Where the plan and the stylesheet differ:** the stylesheet had 338 `font-size`
+  declarations (plus 5 in `web/interaction.css`), not 328; the plan defines the tokens as pairs only, and the size
+  tokens are added so chrome can read a size without the shorthand; `body` reads the size token, not the plan's
+  `font: var(--type-body) var(--font-ui)`, because the shorthand's line height (20px) would change every box that sizes
+  itself from the line height it inherits; `--font-ui` keeps today's stack (the design's `system-ui` first is not part
+  of this slice); `--font-mono` keeps Menlo; and the token test's list of names the token layer must not define no
+  longer holds `--font-mono` (thirteen names now, approved by the operator). In the pictures a control's box changes
+  only where its size moved onto the scale (keys, the history scope buttons, the tools sheet descriptions) or a key
+  turned mono (the palette's shortcut keys are up to 26 px wider, which cuts one more palette description at 1440px:
+  "Show or hide the Agents panel").
+
 ## What needs the owner
 
 | Decision | Recommendation in the design | Blocks |
