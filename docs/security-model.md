@@ -244,9 +244,21 @@ filesystem deletion into a general recovery service.
   deliberate: if two mapped Unix users share one writable root, the first owner's private Trash
   cannot be used by the second uid. The second operation fails closed with its source unchanged;
   there is no permanent-delete fallback and no cross-user Trash visibility.
-- Expired items are purged only in a bounded batch following a later authenticated delete.
+- Expired items are purged only in a bounded batch following a later authenticated delete, upload
+  with "replace", "keep mine" save or replace across files.
   Explicit restore and purge actions retain the actor/root/mapping binding and audit the item id,
   not a filesystem path.
+- Three other writes use the same Trash so that no content is lost without the person choosing
+  it (audit item R6). An upload onto a taken name is refused unless the request says
+  `onExists=keep_both` (a free numbered name, created without replacing anything) or
+  `onExists=replace` (the old file is moved to the Trash first; if the move fails nothing is
+  written). An editor save with `diskVersionToTrash` moves the version on disk to the Trash
+  first and is refused when the disk changed again. Replace across files keeps a private copy
+  (0600) of each file's earlier content as an ordinary Trash item before it writes the file (no
+  copy, no write); `POST /api/files/replace/undo` writes a copy back only while the file still
+  holds exactly what the replace wrote (SHA-256). Copies expire after 7 days, and only the
+  latest 20 replaces per person and root keep theirs. Under per-user isolation all of this runs
+  as the person through the root helper, as the Trash does.
 - Trash under per-user isolation relies on operations of the root helper's file part (identity,
   exact move, exact delete). The root helper is installed by root outside the release (§9.6); a
   release does not install or upgrade it. Do not infer Trash under isolation from behaviour with

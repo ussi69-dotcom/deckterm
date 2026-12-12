@@ -38,6 +38,9 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 
 ### Fixed
 
+- An upload no longer replaces a file of the same name without asking. The Files panel asks once per upload: keep both (yours gets a free name such as "notes (1).txt"), replace (the old file goes to the Trash first; if that fails, nothing is replaced) or cancel. A script or older page that sends no choice is refused with a plain answer and never overwrites (`onExists=keep_both` or `onExists=replace` on `POST /api/files/upload`).
+- Saving a file that changed on disk since you opened it now shows both versions side by side and lets you keep yours (the version on disk goes to the Trash first), use the disk version, or save yours as a new file. Before, the only advice was to close and reopen, which lost one of the two.
+- Replace across files can be undone. Before a file is changed its earlier content is kept in the Trash for 7 days (for the latest 20 replaces per person and folder), and the result offers Undo, which puts every changed file back and leaves alone, with a reason, a file that changed again since.
 - In replace across files, one file with more matches than the preview can show no longer blocks the replace in every other file; that file is left out and says why and what to do.
 - A search with a regular expression that is not valid now says so, with grep's reason for the pattern, instead of answering "No results". A folder with a file that cannot be read no longer makes a valid search look like an invalid pattern.
 - A file whose name holds a line break is now found by search and replace under its own name.

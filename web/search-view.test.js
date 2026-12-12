@@ -325,3 +325,90 @@ test("a replace preview shows the note under a file with too many matches, the o
   expect(html.match(/ide-replace-file-note/g) || []).toHaveLength(1);
   expect(html).toContain("Replace 1 file");
 });
+
+
+// ── Audit item R6: Undo after a replace ─────────────────────────────────────
+
+const { replaceUndoNote, undoResultBadge, formatUndoCounts } = require("./search-view.js");
+
+test("a finished replace with kept copies offers Undo and says how long the copies are kept", () => {
+  expect(replaceUndoNote({ id: "undo_abcdefgh", files: 2, keptDays: 7 })).toBe(
+    "The earlier version of each changed file is kept in the Trash for 7 days. Undo puts every changed file back.",
+  );
+  expect(replaceUndoNote(null)).toBe("");
+  expect(replaceUndoNote({})).toBe("");
+});
+
+test("each Undo result has a plain badge and the counts read as a sentence", () => {
+  expect(undoResultBadge("restored")).toBe("Put back");
+  expect(undoResultBadge("changed_since")).toBe("Not put back — changed since");
+  expect(undoResultBadge("missing")).toBe("Not put back — file is gone");
+  expect(undoResultBadge("nonsense")).toBe("");
+  expect(replaceResultBadge("error", "no_copy")).toBe(
+    "Not changed — no copy could be kept for Undo",
+  );
+  expect(formatUndoCounts({ restored: 2, changed_since: 1 })).toBe(
+    "2 files put back, 1 not put back (see the reason under each file)",
+  );
+  expect(formatUndoCounts({ restored: 1 })).toBe("1 file put back");
+  expect(formatUndoCounts(null)).toBe("Nothing was put back");
+});
+
+test("Undo calls the server with the replace's id and shows each file's result and reason", async () => {
+  const calls = [];
+  const ctrl = new SearchViewController({
+    document: null,
+    fetchImpl: async (url, opts) => {
+      calls.push([url, JSON.parse(opts.body)]);
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          results: [
+            { path: "/w/a.txt", state: "restored", reason: "Put back." },
+            { path: "/w/b.txt", state: "changed_since", reason: "It changed after the replace, so it was not put back." },
+          ],
+          counts: { restored: 1, changed_since: 1 },
+        }),
+      };
+    },
+  });
+  ctrl._replaceMode = true;
+  ctrl._replacePhase = "applied";
+  ctrl._replaceData = {
+    files: [
+      { path: "/w/a.txt", eligible: true, matchCount: 1, edits: [] },
+      { path: "/w/b.txt", eligible: true, matchCount: 1, edits: [] },
+    ],
+  };
+  ctrl._applyResult = {
+    results: [
+      { path: "/w/a.txt", state: "replaced" },
+      { path: "/w/b.txt", state: "replaced" },
+    ],
+    counts: { replaced: 2 },
+    undo: { id: "undo_abcdefgh", files: 2, keptDays: 7 },
+  };
+  const before = ctrl.renderReplacePreviewHtml();
+  expect(before).toContain("ide-replace-undo-btn");
+  expect(before).toContain("kept in the Trash for 7 days");
+
+  await ctrl.undoReplaceApply();
+  expect(calls).toEqual([["/api/files/replace/undo", { id: "undo_abcdefgh" }]]);
+  expect(ctrl._replacePhase).toBe("undone");
+  const after = ctrl.renderReplacePreviewHtml();
+  expect(after).not.toContain("ide-replace-undo-btn");
+  expect(after).toContain("Put back");
+  expect(after).toContain("Not put back — changed since");
+  expect(after).toContain("It changed after the replace, so it was not put back.");
+  expect(after).toContain("1 file put back, 1 not put back");
+});
+
+test("a replace without kept copies (an older server) offers no Undo", () => {
+  const ctrl = new SearchViewController({ document: null, fetchImpl: null });
+  ctrl._replaceMode = true;
+  ctrl._replacePhase = "applied";
+  ctrl._replaceData = { files: [{ path: "/w/a.txt", eligible: true, matchCount: 1, edits: [] }] };
+  ctrl._applyResult = { results: [{ path: "/w/a.txt", state: "replaced" }], counts: { replaced: 1 } };
+  expect(ctrl.renderReplacePreviewHtml()).not.toContain("ide-replace-undo-btn");
+});

@@ -93,7 +93,7 @@ re-attaches (test: `backend/attach-exit-liveness.test.ts`).
 | `/ws/terminals/:id`         | WS        | Terminal I/O stream                      |
 | `/api/browse?path=`         | GET       | List an authorized directory             |
 | `/api/files/download?path=` | GET       | Download an authorized regular file      |
-| `/api/files/upload?path=`   | POST      | Upload into an authorized directory      |
+| `/api/files/upload?path=`   | POST      | Upload into an authorized directory; a taken name is refused (409) unless `onExists=keep_both` or `onExists=replace` (old file to Trash first) |
 | `/api/files/mkdir?path=`    | POST      | Create a directory                       |
 | `/api/files`                | DELETE    | Move an item to same-root Trash          |
 | `/api/files/rename`         | POST      | Rename an item                           |

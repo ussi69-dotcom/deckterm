@@ -6,6 +6,9 @@ import {
   fileIconName,
   describeTrashItem,
   trashFailureText,
+  uploadConflictStep,
+  uploadConflictQuestion,
+  uploadOutcomeMessage,
 } from "./file-explorer";
 import { FileTreeStore } from "./file-tree-store";
 import { isViewController } from "./view-host";
@@ -2082,4 +2085,133 @@ test("a failed restore shows its row's sentence above the list and in the Undo n
   expect(trashFailureText({}, "Could not restore the Trash item.")).toBe(
     "Could not restore the Trash item.",
   );
+});
+
+
+// ── Audit item R6: an upload onto a taken name asks, never overwrites ───────
+
+test("an upload answer decides: done, ask, retry with the remembered choice, skip, or fail", () => {
+  const taken = { reason: "upload_exists", choices: ["keep_both", "replace"] };
+  const folder = { reason: "upload_exists", existingKind: "dir", choices: ["keep_both"] };
+  expect(uploadConflictStep(200, { ok: true })).toEqual({ action: "done" });
+  expect(uploadConflictStep(409, taken)).toEqual({ action: "ask" });
+  expect(uploadConflictStep(409, taken, "replace")).toEqual({ action: "retry", choice: "replace" });
+  expect(uploadConflictStep(409, taken, "skip")).toEqual({ action: "skip" });
+  // A remembered "replace" does not fit a folder: ask instead.
+  expect(uploadConflictStep(409, folder, "replace")).toEqual({ action: "ask" });
+  // A choice that was sent and met a taken name again: stop and say so.
+  expect(uploadConflictStep(409, taken, null, "keep_both")).toEqual({ action: "fail" });
+  expect(uploadConflictStep(409, folder, null, "replace")).toEqual({ action: "ask" });
+  expect(uploadConflictStep(413, { error: "too large" })).toEqual({ action: "fail" });
+});
+
+test("the upload question names the file, offers the two choices and Cancel, and the checkbox only when more files follow", () => {
+  const q = uploadConflictQuestion(
+    { name: "notes.txt", choices: ["keep_both", "replace"] },
+    2,
+  );
+  expect(q.title).toBe("This file already exists");
+  expect(q.message).toBe('"notes.txt" is already in this folder.');
+  expect(q.choices.map((c) => c.id)).toEqual(["replace", "keep_both"]);
+  expect(q.choices.map((c) => c.label)).toEqual(["Replace, old one to Trash", "Keep both"]);
+  expect(q.details.join(" ")).toContain('"notes (1).txt"');
+  expect(q.details.join(" ")).toContain("goes to the Trash");
+  expect(q.checkbox.label).toContain("other files in this upload");
+  expect(uploadConflictQuestion({ name: "a.txt", choices: ["keep_both", "replace"] }, 0).checkbox).toBeNull();
+  const folder = uploadConflictQuestion({ name: "build", existingKind: "dir", choices: ["keep_both"] });
+  expect(folder.choices.map((c) => c.id)).toEqual(["keep_both"]);
+});
+
+test("the notice after an upload says what was renamed, replaced or left out", () => {
+  expect(
+    uploadOutcomeMessage([
+      { name: "a.txt", savedAs: "a.txt", state: "new" },
+      { name: "b.txt", savedAs: "b (1).txt", state: "kept_both" },
+      { name: "c.txt", savedAs: "c.txt", state: "replaced" },
+      { name: "d.txt", state: "skipped" },
+    ]),
+  ).toBe(
+    '"b.txt" was saved as "b (1).txt". "c.txt" was replaced; the old one is in the Trash. Not uploaded, because the name is taken: "d.txt".',
+  );
+  expect(uploadOutcomeMessage([{ name: "a.txt", savedAs: "a.txt", state: "new" }])).toBe("");
+});
+
+function uploadServer(taken) {
+  const calls = [];
+  const fetchImpl = async (url, opts) => {
+    calls.push(String(url));
+    if (String(url).startsWith("/api/files/upload")) {
+      const params = new URL(String(url), "http://x").searchParams;
+      const name = opts.body.get("file").name;
+      const choice = params.get("onExists");
+      if (taken.has(name) && !choice)
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({ reason: "upload_exists", name, choices: ["keep_both", "replace"], error: "taken" }),
+        };
+      const savedAs = choice === "keep_both" ? name.replace(".", " (1).") : name;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, name: savedAs, ...(choice === "replace" ? { replaced: true } : {}) }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ dirs: [], files: [] }) };
+  };
+  return { calls, fetchImpl };
+}
+
+test("an upload asks once with 'the same for the rest' and sends that choice for every taken name", async () => {
+  const { calls, fetchImpl } = uploadServer(new Set(["a.txt", "c.txt"]));
+  const questions = [];
+  const controller = new FileExplorerController({
+    fetchImpl,
+    alertImpl: (m) => {
+      throw new Error(`unexpected alert: ${m}`);
+    },
+    choiceImpl: async (q) => {
+      questions.push(q);
+      return { choice: "keep_both", checked: true, value: "" };
+    },
+  });
+  const files = [new File(["1"], "a.txt"), new File(["2"], "b.txt"), new File(["3"], "c.txt")];
+  expect(await controller.uploadFiles(files, "/r", "w1")).toBe(true);
+  expect(questions).toHaveLength(1);
+  const uploads = calls.filter((u) => u.startsWith("/api/files/upload"));
+  expect(uploads.map((u) => new URL(u, "http://x").searchParams.get("onExists"))).toEqual([
+    null,
+    "keep_both",
+    null,
+    null,
+    "keep_both",
+  ]);
+  expect(controller.lastUploadOutcomes.map((o) => o.state)).toEqual(["kept_both", "new", "kept_both"]);
+});
+
+test("Cancel uploads nothing for that file and never sends a choice", async () => {
+  const { calls, fetchImpl } = uploadServer(new Set(["a.txt"]));
+  const controller = new FileExplorerController({
+    fetchImpl,
+    alertImpl: () => {},
+    choiceImpl: async () => ({ choice: null, checked: false, value: "" }),
+  });
+  expect(await controller.uploadFiles([new File(["1"], "a.txt")], "/r", "w1")).toBe(true);
+  const uploads = calls.filter((u) => u.startsWith("/api/files/upload"));
+  expect(uploads).toHaveLength(1);
+  expect(uploads[0]).not.toContain("onExists");
+  expect(controller.lastUploadOutcomes).toEqual([{ name: "a.txt", state: "skipped" }]);
+});
+
+test("Replace is sent only after the person picked it", async () => {
+  const { calls, fetchImpl } = uploadServer(new Set(["a.txt"]));
+  const controller = new FileExplorerController({
+    fetchImpl,
+    alertImpl: () => {},
+    choiceImpl: async () => ({ choice: "replace", checked: false, value: "" }),
+  });
+  await controller.uploadFiles([new File(["1"], "a.txt")], "/r", "w1");
+  const uploads = calls.filter((u) => u.startsWith("/api/files/upload"));
+  expect(uploads.map((u) => new URL(u, "http://x").searchParams.get("onExists"))).toEqual([null, "replace"]);
+  expect(controller.lastUploadOutcomes[0].state).toBe("replaced");
 });

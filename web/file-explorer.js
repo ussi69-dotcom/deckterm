@@ -407,6 +407,90 @@ function formatFileSize(bytes) {
 // Keep the root crumb and the deepest `maxVisible - 2` crumbs; everything in
 // between collapses into one non-interactive ellipsis entry whose `path` is
 // the deepest hidden folder (shown as its tooltip).
+// ── Upload onto a name that is taken (audit item R6) ─────────────────────────
+// The server refuses an upload whose name is taken (409, reason
+// "upload_exists") unless the request carries a choice: "keep_both" (saved
+// under a free name such as "notes (1).txt") or "replace" (the old file goes
+// to the Trash first). The page asks the person, once per file or once for
+// every taken name in this upload.
+
+// What to do with one upload answer. `remembered` is the choice the person
+// made for "every taken name in this upload" ("keep_both", "replace", "skip"
+// or null); `sentChoice` the choice this request already carried.
+// Returns { action: "done" | "ask" | "retry" | "skip" | "fail", choice? }.
+function uploadConflictStep(status, payload, remembered = null, sentChoice = null) {
+  if (status >= 200 && status < 300) return { action: "done" };
+  if (status !== 409 || !payload || payload.reason !== "upload_exists")
+    return { action: "fail" };
+  const offered = Array.isArray(payload.choices)
+    ? payload.choices.filter((c) => c === "keep_both" || c === "replace")
+    : [];
+  // The choice that was sent does not fit (a folder holds the name): ask.
+  // A choice that fits but met a taken name again (a race): stop and say so.
+  if (sentChoice) return offered.includes(sentChoice) ? { action: "fail" } : { action: "ask" };
+  if (remembered === "skip") return { action: "skip" };
+  if (remembered && offered.includes(remembered))
+    return { action: "retry", choice: remembered };
+  return { action: "ask" };
+}
+
+// The question for one taken name, as askChoice options (file-choice-dialog.js).
+function uploadConflictQuestion(payload, remaining = 0) {
+  const name = String(payload?.name || "this file");
+  const folder = payload?.existingKind === "dir";
+  const offered = Array.isArray(payload?.choices) ? payload.choices : ["keep_both"];
+  const choices = [];
+  if (offered.includes("replace"))
+    choices.push({ id: "replace", label: "Replace, old one to Trash" });
+  choices.push({ id: "keep_both", label: "Keep both", primary: true });
+  const details = [
+    `Keep both: your file is saved under a new name, such as "${uploadNumberedName(name)}".`,
+  ];
+  if (offered.includes("replace"))
+    details.push(
+      "Replace: the file that is there now goes to the Trash, where you can restore it, and yours takes its place.",
+    );
+  details.push("Cancel: this file is not uploaded.");
+  return {
+    title: folder ? "A folder has this name" : "This file already exists",
+    message: folder
+      ? `A folder named "${name}" is already in this folder.`
+      : `"${name}" is already in this folder.`,
+    details,
+    choices,
+    checkbox:
+      remaining > 0
+        ? { label: "Do the same for the other files in this upload whose names are taken" }
+        : null,
+    testId: "upload-conflict-dialog",
+  };
+}
+
+// "notes.txt" -> "notes (1).txt": only the example in the question; the
+// server picks the real free name.
+function uploadNumberedName(name) {
+  const dot = name.lastIndexOf(".");
+  return dot <= 0 ? `${name} (1)` : `${name.slice(0, dot)} (1)${name.slice(dot)}`;
+}
+
+// One plain line about what an upload did beyond plain new files, or "".
+function uploadOutcomeMessage(outcomes) {
+  const list = Array.isArray(outcomes) ? outcomes : [];
+  const parts = [];
+  for (const o of list) {
+    if (o.state === "kept_both")
+      parts.push(`"${o.name}" was saved as "${o.savedAs}".`);
+    else if (o.state === "replaced")
+      parts.push(`"${o.name}" was replaced; the old one is in the Trash.`);
+  }
+  const skipped = list.filter((o) => o.state === "skipped").map((o) => `"${o.name}"`);
+  if (skipped.length)
+    parts.push(
+      `Not uploaded, because the name is taken: ${skipped.join(", ")}.`,
+    );
+  return parts.join(" ");
+}
+
 function compactBreadcrumbs(crumbs, maxVisible = 4) {
   const list = Array.isArray(crumbs) ? crumbs : [];
   if (list.length <= maxVisible) return list;
@@ -429,6 +513,7 @@ class FileExplorerController {
     alertImpl = null,
     confirmImpl = null,
     promptImpl = null,
+    choiceImpl = null,
     openWindowImpl = null,
     store = null,
   } = {}) {
@@ -444,6 +529,13 @@ class FileExplorerController {
     // Explicit adapters remain available for callers/tests; the browser uses a
     // labelled modal form rather than a native prompt with no validation.
     this.promptImpl = promptImpl;
+    // The in-app question with choices (file-choice-dialog.js); tests inject one.
+    this.choiceImpl =
+      choiceImpl ||
+      ((options) =>
+        typeof window !== "undefined" && window.FileChoiceDialog
+          ? window.FileChoiceDialog.askChoice(options)
+          : Promise.resolve({ choice: null, checked: false, value: "" }));
     this.cancelNameDialog = null;
     this.focusPathByWorkspace = new Map();
     this.pendingListFocus = null;
@@ -2328,32 +2420,90 @@ class FileExplorerController {
       return false;
     }
 
-    for (const file of Array.from(files)) {
-      const formData = new FormData();
-      formData.append("file", file);
-
-      try {
-        const res = await this.fetchImpl(
-          `/api/files/upload?path=${encodeURIComponent(basePath)}`,
-          { method: "POST", body: formData },
-        );
-        const payload = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          this.alertImpl(explainApiError(payload, "Upload failed"));
-          return false;
+    // A taken name is never overwritten without asking (audit item R6): the
+    // server refuses it, the person picks "Keep both", "Replace, old one to
+    // Trash" or Cancel, once per file or once for the rest of this upload.
+    const list = Array.from(files);
+    const outcomes = [];
+    let remembered = null;
+    let failed = false;
+    for (let index = 0; index < list.length && !failed; index++) {
+      const file = list[index];
+      let choice = null;
+      for (;;) {
+        const formData = new FormData();
+        formData.append("file", file);
+        let res;
+        let payload;
+        try {
+          res = await this.fetchImpl(
+            `/api/files/upload?path=${encodeURIComponent(basePath)}${choice ? `&onExists=${choice}` : ""}`,
+            { method: "POST", body: formData },
+          );
+          payload = await res.json().catch(() => ({}));
+        } catch (err) {
+          this.alertImpl(
+            `Upload failed: ${err instanceof Error ? err.message : err}`,
+          );
+          failed = true;
+          break;
         }
-      } catch (err) {
-        this.alertImpl(
-          `Upload failed: ${err instanceof Error ? err.message : err}`,
+        const step = uploadConflictStep(
+          res.ok ? 200 : res.status,
+          payload,
+          remembered,
+          choice,
         );
-        return false;
+        if (step.action === "done") {
+          const savedAs = payload?.name || file.name;
+          outcomes.push({
+            name: file.name,
+            savedAs,
+            state: payload?.replaced
+              ? "replaced"
+              : savedAs !== file.name
+                ? "kept_both"
+                : "new",
+          });
+          break;
+        }
+        if (step.action === "retry") {
+          choice = step.choice;
+          continue;
+        }
+        if (step.action === "skip") {
+          outcomes.push({ name: file.name, state: "skipped" });
+          break;
+        }
+        if (step.action === "fail") {
+          this.alertImpl(explainApiError(payload, "Upload failed"));
+          failed = true;
+          break;
+        }
+        if (this.disposed) return false;
+        const answer = await this.choiceImpl(
+          uploadConflictQuestion(payload, list.length - index - 1),
+        );
+        if (!answer || !answer.choice) {
+          if (answer?.checked) remembered = "skip";
+          outcomes.push({ name: file.name, state: "skipped" });
+          break;
+        }
+        if (answer.checked) remembered = answer.choice;
+        choice = answer.choice;
       }
     }
 
     // Disposed mid-upload: loadDir() itself guards, but skip kicking it off.
     if (this.disposed) return false;
     await this.loadDir(basePath, normalizedWorkspaceId);
-    return true;
+    const message = uploadOutcomeMessage(outcomes);
+    if (message && this.isFileContextCurrent?.(this.fileContext?.())) {
+      this.fileNotice = { message };
+      this.renderFileNotice?.();
+    }
+    this.lastUploadOutcomes = outcomes;
+    return !failed;
   }
 
   // Create a new empty file in the current directory. Mirrors createFolder().
@@ -2461,6 +2611,9 @@ const FileExplorerModule = {
   fileIconName,
   describeTrashItem,
   trashFailureText,
+  uploadConflictStep,
+  uploadConflictQuestion,
+  uploadOutcomeMessage,
 };
 
 if (typeof window !== "undefined") {
@@ -2480,4 +2633,7 @@ if (typeof exports !== "undefined") {
   exports.fileIconName = fileIconName;
   exports.describeTrashItem = describeTrashItem;
   exports.trashFailureText = trashFailureText;
+  exports.uploadConflictStep = uploadConflictStep;
+  exports.uploadConflictQuestion = uploadConflictQuestion;
+  exports.uploadOutcomeMessage = uploadOutcomeMessage;
 }
