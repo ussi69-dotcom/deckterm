@@ -53,9 +53,13 @@ async function settlesWithin<T>(ms: number, work: Promise<T>) {
 test("session info and capture report no answer instead of hanging", async () => {
   const { dir, env } = await silentTmux();
   const b = backend(dir, env);
-  const calls: Promise<unknown>[] = [b.getSessionInfo("deckterm_noans_a"), b.capture("deckterm_noans_a")];
-  for (const work of calls) {
-    const result = await settlesWithin(3_000, work);
+  // Both are watched from the moment they start: the second one's rejection
+  // must not arrive while only the first is awaited (it would count as an
+  // unhandled rejection and fail the test now and then).
+  const started: Promise<unknown>[] = [b.getSessionInfo("deckterm_noans_a"), b.capture("deckterm_noans_a")];
+  const calls = started.map((work) => settlesWithin(3_000, work));
+  for (const watched of calls) {
+    const result = await watched;
     expect(result.settled).toBe(true);
     if (result.settled && !result.ok) {
       expect((result.error as Error).name).toBe("TmuxNoAnswerError");
