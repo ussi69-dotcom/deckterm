@@ -364,19 +364,27 @@ every hundredth with a full audit row):
 | --- | --- | --- |
 | Tasks (every `/api/tasks` route) | `os_isolation_unsupported` | Task workspaces live in the service account's state folder, which a person's account cannot write. |
 | Git push, pull and fetch | `os_isolation_unsupported` | They need credential helpers and network access that the root helper's git does not offer; use them in the terminal, with your own credentials. |
+| Attaching to an operator session (`POST /api/operators/:name/attach`) | `os_isolation_unsupported` | Operator sessions belong to the service account. |
 | The quick-open file list (`GET /api/files/tree`) | `os_isolation_pending` | Not yet run through the root helper. |
 | Any other file route without a form that runs through the root helper | `os_isolation_pending` | Refused rather than run as the service account. |
+
+`GET /api/foundation/status` lists these surfaces for everyone (`runtime.unavailableSurfaces`, empty with
+isolation off), so the page explains each one in a plain sentence, with what to use instead, before it
+sends a request that would be refused.
 
 Also different under isolation, without a 403:
 
 - An untracked file shows in the git panel without an inline preview (the preview needs
   `git diff --no-index`, which the root helper's git refuses).
-- An upload is limited to 2 MiB (the editor's file limit) instead of 25 MiB.
+- An upload is limited to 2 MiB (the editor's file limit) instead of 25 MiB; a larger one answers 413
+  with the reason `os_isolation_pending`, and the page says so before it sends anything.
 - The Agents panel lists no operator sessions: they run as the service account.
 - A pasted image goes into `.deckterm-clipboard/` in the person's own home, written as that
   person, instead of the service's folder.
 - Search does not say how many files with secret-looking names it left out; with isolation off
   the answer carries that count.
+- A search pattern that grep refuses reads as "No results"; with isolation off the answer says that
+  the pattern is not valid.
 
 ### 9.6 The root helper: install, and install again after an upgrade
 
