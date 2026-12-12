@@ -9133,7 +9133,7 @@ body.ide-mode #workspace-area {
   align-items: center;
   padding: 8px 0;
   gap: 4px;
-  background: var(--bg-tertiary, #1e1e1e);
+  background: var(--surface-2);
   border-right: 1px solid var(--border-primary);
 }
 
@@ -9145,7 +9145,7 @@ body.ide-mode #workspace-area {
   justify-content: center;
   border: none;
   background: transparent;
-  color: var(--text-secondary, #858585);
+  color: var(--secondary);
   cursor: pointer;
   border-left: 2px solid transparent;
   border-radius: 0;
@@ -9156,8 +9156,8 @@ body.ide-mode #workspace-area {
 }
 
 .ide-activity-item:hover {
-  color: var(--text-primary, #fff);
-  background: rgba(255, 255, 255, 0.07);
+  color: var(--text);
+  background: var(--surface-3);
 }
 
 .ide-activity-item:hover svg {
@@ -9174,11 +9174,11 @@ body.ide-mode #workspace-area {
   transform: translateY(-50%);
   z-index: 20;
   padding: 5px 9px;
-  border: 1px solid var(--border-hover, #484f58);
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
-  background: var(--bg-secondary, #161b22);
-  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45);
-  color: var(--text-primary, #e6edf3);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-float);
+  color: var(--text);
   font-size: 12px;
   font-weight: 500;
   line-height: 1.4;
@@ -9193,8 +9193,8 @@ body.ide-mode #workspace-area {
 }
 
 .ide-activity-item.active {
-  color: var(--text-primary, #fff);
-  border-left-color: var(--accent-blue);
+  color: var(--text);
+  border-left-color: var(--text);
 }
 
 .ide-activity-item i {
@@ -9209,7 +9209,7 @@ body.ide-mode #workspace-area {
   flex-direction: column;
   min-height: 0;
   position: relative;
-  background: var(--bg-secondary, #252526);
+  background: var(--surface-1);
   border-right: 1px solid var(--border-primary);
 }
 
@@ -9229,7 +9229,7 @@ body.ide-mode #workspace-area {
 
 .ide-sidebar-sash:hover,
 .ide-sidebar-sash.dragging {
-  background: rgba(88, 166, 255, 0.35);
+  background: var(--border-strong);
 }
 
 .ide-sidebar-header {
@@ -9241,7 +9241,7 @@ body.ide-mode #workspace-area {
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.08em;
-  color: var(--text-secondary, #858585);
+  color: var(--secondary);
   flex: 0 0 auto;
 }
 
@@ -9256,7 +9256,7 @@ body.ide-mode #workspace-area {
   flex: 0 0 auto;
   border: none;
   background: transparent;
-  color: var(--text-secondary, #858585);
+  color: var(--secondary);
   cursor: pointer;
   font-size: 14px;
   line-height: 1;
@@ -9265,12 +9265,12 @@ body.ide-mode #workspace-area {
 }
 
 .ide-sidebar-action:hover {
-  color: var(--text-primary, #fff);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  color: var(--text);
+  background: var(--surface-3);
 }
 
 .ide-sidebar-action.active {
-  color: var(--accent-blue);
+  color: var(--text);
 }
 
 .ide-sidebar-body {
@@ -9286,7 +9286,7 @@ body.ide-mode #workspace-area {
   display: none;
   padding: 16px 12px;
   font-size: 12px;
-  color: var(--text-secondary, #858585);
+  color: var(--secondary);
 }
 
 .ide-sidebar.explorer-detached .ide-sidebar-body {
@@ -9324,7 +9324,7 @@ body.ide-mode #workspace-area {
   min-height: 0;
   height: 100%;
   font-size: 13px;
-  color: var(--text-primary, #ddd);
+  color: var(--text);
 }
 
 .ide-scm-commit {
@@ -9337,8 +9337,8 @@ body.ide-mode #workspace-area {
   width: 100%;
   box-sizing: border-box;
   resize: vertical;
-  background: var(--bg-input, #1e1e1e);
-  color: var(--text-primary, #ddd);
+  background: var(--surface-2);
+  color: var(--text);
   border: 1px solid var(--border-primary);
   border-radius: 4px;
   padding: 6px 8px;
@@ -9359,7 +9359,7 @@ body.ide-mode #workspace-area {
   align-items: center;
   gap: 4px;
   font-size: 12px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
 }
 
 /* Primary action: the app's primary green, like every other primary button. */
@@ -9394,7 +9394,7 @@ body.ide-mode #workspace-area {
 .ide-scm-commit-status {
   margin-top: 4px;
   font-size: 11px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   min-height: 14px;
 }
 
@@ -9409,7 +9409,7 @@ body.ide-mode #workspace-area {
 
 .ide-scm-branch {
   font-size: 12px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -9418,7 +9418,7 @@ body.ide-mode #workspace-area {
 
 .ide-scm-sync {
   font-size: 11px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
 }
 
 .ide-scm-actions-spacer {
@@ -9431,7 +9431,7 @@ body.ide-mode #workspace-area {
   justify-content: center;
   border: none;
   background: transparent;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
   font-size: 14px;
   line-height: 1;
@@ -9450,8 +9450,8 @@ body.ide-mode #workspace-area {
 }
 
 .ide-scm-action:hover {
-  color: var(--text-primary, #fff);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  color: var(--text);
+  background: var(--surface-3);
 }
 
 .ide-scm-tree {
@@ -9463,7 +9463,7 @@ body.ide-mode #workspace-area {
 
 .ide-scm-empty {
   padding: 12px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   font-size: 12px;
   text-align: center;
 }
@@ -9476,11 +9476,11 @@ body.ide-mode #workspace-area {
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.06em;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
 }
 
 .ide-scm-group-count {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.1));
+  background: var(--surface-3);
   border-radius: 10px;
   padding: 0 6px;
   font-size: 10px;
@@ -9490,7 +9490,7 @@ body.ide-mode #workspace-area {
   margin-left: auto;
   border: none;
   background: transparent;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
   font-size: 14px;
   line-height: 1;
@@ -9511,7 +9511,7 @@ body.ide-mode #workspace-area {
 }
 
 .ide-scm-file:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.06));
+  background: var(--surface-3);
 }
 
 .ide-scm-file:focus-visible {
@@ -9543,7 +9543,7 @@ body.ide-mode #workspace-area {
   min-width: 0;
   overflow: hidden;
   font-size: 11px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -9562,7 +9562,7 @@ body.ide-mode #workspace-area {
 .ide-scm-file-action {
   border: none;
   background: transparent;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
   font-size: 13px;
   line-height: 1;
@@ -9571,8 +9571,8 @@ body.ide-mode #workspace-area {
 }
 
 .ide-scm-file-action:hover {
-  color: var(--text-primary, #fff);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.12));
+  color: var(--text);
+  background: var(--surface-3);
 }
 
 .ide-scm-file-status {
@@ -9592,7 +9592,7 @@ body.ide-mode #workspace-area {
 
 .ide-scm-merge-hint {
   font-size: 11px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   font-style: italic;
   white-space: nowrap;
   opacity: 0;
@@ -9617,12 +9617,12 @@ body.ide-mode #workspace-area {
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.06em;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
 }
 
 .ide-scm-section-header:hover {
-  color: var(--text-primary, #fff);
+  color: var(--text);
 }
 
 .ide-scm-branch-item,
@@ -9654,7 +9654,7 @@ body.ide-mode #workspace-area {
 .ide-scm-history-scope-btn {
   border: none;
   background: transparent;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
   font-size: 10px;
   text-transform: uppercase;
@@ -9664,13 +9664,13 @@ body.ide-mode #workspace-area {
 }
 
 .ide-scm-history-scope-btn:hover {
-  color: var(--text-primary, #fff);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.12));
+  color: var(--text);
+  background: var(--surface-3);
 }
 
 .ide-scm-history-scope-btn.active {
-  color: var(--text-primary, #fff);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.16));
+  color: var(--text);
+  background: var(--surface-3);
 }
 
 .ide-history-row {
@@ -9685,19 +9685,19 @@ body.ide-mode #workspace-area {
 }
 
 .ide-history-row:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.06));
+  background: var(--surface-3);
 }
 
 .ide-history-graph {
   font-family: "JetBrains Mono", monospace;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   white-space: pre;
   flex: 0 0 auto;
 }
 
 .ide-history-hash {
   font-family: "JetBrains Mono", monospace;
-  color: var(--accent-primary, #569cd6);
+  color: var(--secondary);
   flex: 0 0 auto;
   font-size: 11px;
 }
@@ -9710,7 +9710,7 @@ body.ide-mode #workspace-area {
 }
 
 .ide-history-meta {
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   font-size: 11px;
   flex: 0 0 auto;
 }
@@ -9718,7 +9718,7 @@ body.ide-mode #workspace-area {
 .ide-history-caret {
   flex: 0 0 auto;
   width: 10px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   font-size: 9px;
 }
 
@@ -9740,7 +9740,7 @@ body.ide-mode #workspace-area {
 }
 
 .ide-history-file:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.06));
+  background: var(--surface-3);
 }
 
 .ide-history-file-status {
@@ -9750,7 +9750,7 @@ body.ide-mode #workspace-area {
   font-family: "JetBrains Mono", monospace;
   font-size: 10px;
   font-weight: 700;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
 }
 
 .ide-history-file-name {
@@ -9759,11 +9759,11 @@ body.ide-mode #workspace-area {
 }
 
 .ide-scm-branch-item:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.06));
+  background: var(--surface-3);
 }
 
 .ide-scm-branch-item.current {
-  color: var(--accent-blue, #4ea1d3);
+  color: var(--text);
 }
 
 .ide-scm-branch-name,
@@ -9777,14 +9777,14 @@ body.ide-mode #workspace-area {
 .ide-scm-stash-action {
   border: none;
   background: transparent;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
   font-size: 11px;
   padding: 0 3px;
 }
 
 .ide-scm-stash-action:hover {
-  color: var(--text-primary, #fff);
+  color: var(--text);
 }
 
 /* ── Tasks sidebar view (slice 6) ────────────────────────────────────────── */
@@ -9794,7 +9794,7 @@ body.ide-mode #workspace-area {
   min-height: 0;
   height: 100%;
   font-size: 13px;
-  color: var(--text-primary, #ddd);
+  color: var(--text);
 }
 
 .ide-tasks-actions {
@@ -9813,7 +9813,7 @@ body.ide-mode #workspace-area {
 .ide-tasks-action {
   border: none;
   background: transparent;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
   font-size: 12px;
   line-height: 1;
@@ -9822,14 +9822,14 @@ body.ide-mode #workspace-area {
 }
 
 .ide-tasks-action:hover {
-  color: var(--text-primary, #fff);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  color: var(--text);
+  background: var(--surface-3);
 }
 
 .ide-tasks-status {
   flex: 0 0 auto;
   font-size: 11px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   padding: 0 8px;
   min-height: 0;
 }
@@ -9859,7 +9859,7 @@ body.ide-mode #workspace-area {
   padding: 28px 16px;
   text-align: center;
   font-size: 12px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
 }
 
 .ide-tasks-empty-icon,
@@ -9867,12 +9867,12 @@ body.ide-mode #workspace-area {
   width: 22px;
   height: 22px;
   stroke-width: 1.6;
-  color: var(--text-muted, #6e7681);
+  color: var(--muted);
 }
 
 .ide-tasks-empty-title {
   margin: 0;
-  color: var(--text-primary, #ddd);
+  color: var(--text);
   font-size: 13px;
   font-weight: 600;
 }
@@ -9889,9 +9889,9 @@ body.ide-mode #workspace-area {
   gap: 6px;
   margin-top: 6px;
   padding: 6px 12px;
-  border: 1px solid rgba(63, 185, 80, 0.4);
+  border: 1px solid var(--primary-fill);
   border-radius: 6px;
-  background: var(--btn-green, #238636);
+  background: var(--primary-fill);
   color: var(--primary-ink);
   font-size: 12px;
   font-weight: 600;
@@ -9923,18 +9923,19 @@ body.ide-mode #workspace-area {
   text-align: left;
   border: none;
   background: transparent;
-  color: var(--text-primary, #ddd);
+  color: var(--text);
   cursor: pointer;
   padding: 5px 12px;
   font-size: 13px;
 }
 
 .ide-tasks-item:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  background: var(--surface-3);
 }
 
 .ide-tasks-item.active {
-  background: var(--bg-selected, rgba(14, 99, 156, 0.35));
+  background: var(--surface-3);
+  box-shadow: inset 2px 0 0 var(--text);
 }
 
 .ide-tasks-item-header {
@@ -9952,7 +9953,7 @@ body.ide-mode #workspace-area {
 
 .ide-tasks-item-meta {
   font-size: 11px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -9963,8 +9964,8 @@ body.ide-mode #workspace-area {
   font-size: 10px;
   padding: 1px 5px;
   border-radius: 8px;
-  background: var(--bg-input, #1e1e1e);
-  color: var(--text-secondary, #999);
+  background: var(--surface-2);
+  color: var(--secondary);
 }
 
 .ide-tasks-column {
@@ -9977,7 +9978,7 @@ body.ide-mode #workspace-area {
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   padding: 2px 4px;
 }
 
@@ -10015,7 +10016,7 @@ body.ide-mode #workspace-area {
 
 .ide-tasks-detail-meta {
   font-size: 11px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   margin-top: 2px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -10027,7 +10028,7 @@ body.ide-mode #workspace-area {
   margin: 6px 0;
   padding: 0;
   font-size: 11px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
 }
 
 .ide-tasks-checks li {
@@ -10044,24 +10045,24 @@ body.ide-mode #workspace-area {
   border: 1px solid var(--border-primary);
   border-radius: 4px;
   background: transparent;
-  color: var(--text-primary, #ddd);
+  color: var(--text);
   cursor: pointer;
   padding: 4px 8px;
   font-size: 12px;
 }
 
 .ide-tasks-detail-action.primary {
-  background: var(--accent-blue, #0e639c);
-  border-color: var(--accent-blue, #0e639c);
-  color: #fff;
+  background: var(--primary-fill);
+  border-color: var(--primary-fill);
+  color: var(--primary-ink);
 }
 
 .ide-tasks-detail-action:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  background: var(--surface-3);
 }
 
 .ide-tasks-detail-action.primary:hover {
-  background: var(--accent-blue-hover, #1177bb);
+  background: var(--primary-fill-hover);
 }
 
 /* --- Task Board editor tab (full-width board variant of the Tasks view) ---
@@ -10090,7 +10091,7 @@ body.ide-mode #workspace-area {
   padding: 6px;
   border: 1px solid var(--border-primary);
   border-radius: 6px;
-  background: var(--bg-secondary, rgba(255, 255, 255, 0.03));
+  background: var(--surface-1);
 }
 
 .ide-tasks-board-view .ide-tasks-column-label {
@@ -10109,7 +10110,7 @@ body.ide-mode #workspace-area {
   min-height: 0;
   height: 100%;
   font-size: 13px;
-  color: var(--text-primary, #ddd);
+  color: var(--text);
 }
 
 .ide-search-header {
@@ -10125,8 +10126,8 @@ body.ide-mode #workspace-area {
   flex: 1 1 auto;
   min-width: 0;
   box-sizing: border-box;
-  background: var(--bg-input, #1e1e1e);
-  color: var(--text-primary, #ddd);
+  background: var(--surface-2);
+  color: var(--text);
   border: 1px solid var(--border-primary);
   border-radius: 4px;
   padding: 5px 8px;
@@ -10140,7 +10141,7 @@ body.ide-mode #workspace-area {
   align-items: center;
   gap: 3px;
   font-size: 11px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
   user-select: none;
 }
@@ -10148,7 +10149,7 @@ body.ide-mode #workspace-area {
 .ide-search-status {
   flex: 0 0 auto;
   font-size: 11px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   padding: 4px 8px;
 }
 
@@ -10173,10 +10174,10 @@ body.ide-mode #workspace-area {
   gap: 6px;
   padding: 3px 8px;
   font-weight: 600;
-  color: var(--text-primary, #ddd);
+  color: var(--text);
   position: sticky;
   top: 0;
-  background: var(--bg-sidebar, #181818);
+  background: var(--surface-1);
 }
 
 .ide-search-group-name {
@@ -10188,8 +10189,8 @@ body.ide-mode #workspace-area {
 .ide-search-group-count {
   flex: 0 0 auto;
   font-size: 11px;
-  color: var(--text-secondary, #999);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  color: var(--secondary);
+  background: var(--surface-3);
   border-radius: 8px;
   padding: 0 6px;
   min-width: 16px;
@@ -10207,14 +10208,14 @@ body.ide-mode #workspace-area {
 }
 
 .ide-search-match:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  background: var(--surface-3);
 }
 
 .ide-search-match-loc {
   flex: 0 0 auto;
   font-variant-numeric: tabular-nums;
   font-size: 11px;
-  color: var(--text-secondary, #888);
+  color: var(--secondary);
 }
 
 .ide-search-match-text {
@@ -10222,7 +10223,7 @@ body.ide-mode #workspace-area {
   overflow: hidden;
   text-overflow: ellipsis;
   font-family: var(--font-mono, monospace);
-  color: var(--text-secondary, #bbb);
+  color: var(--secondary);
 }
 
 /* ── Replace-in-files (D4) ────────────────────────────────────────────────── */
@@ -10232,7 +10233,7 @@ body.ide-mode #workspace-area {
   background: transparent;
   border: 1px solid transparent;
   border-radius: 4px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
   font-size: 13px;
   line-height: 1;
@@ -10240,13 +10241,13 @@ body.ide-mode #workspace-area {
 }
 
 .ide-search-replace-toggle:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
-  color: var(--text-primary, #ddd);
+  background: var(--surface-3);
+  color: var(--text);
 }
 
 .ide-search-replace-toggle.active {
-  color: var(--accent-primary, #4a9eff);
-  border-color: var(--accent-primary, #4a9eff);
+  color: var(--text);
+  border-color: var(--text);
 }
 
 .ide-search-replace-row {
@@ -10261,8 +10262,8 @@ body.ide-mode #workspace-area {
   flex: 1 1 auto;
   min-width: 0;
   box-sizing: border-box;
-  background: var(--bg-input, #1e1e1e);
-  color: var(--text-primary, #ddd);
+  background: var(--surface-2);
+  color: var(--text);
   border: 1px solid var(--border-primary);
   border-radius: 4px;
   padding: 5px 8px;
@@ -10274,8 +10275,8 @@ body.ide-mode #workspace-area {
 .ide-replace-confirm-btn,
 .ide-replace-cancel-btn {
   flex: 0 0 auto;
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
-  color: var(--text-primary, #ddd);
+  background: var(--surface-2);
+  color: var(--text);
   border: 1px solid var(--border-primary);
   border-radius: 4px;
   padding: 5px 10px;
@@ -10285,16 +10286,20 @@ body.ide-mode #workspace-area {
 }
 
 .ide-search-replace-btn:hover,
-.ide-replace-confirm-btn:not(:disabled):hover,
 .ide-replace-cancel-btn:not(:disabled):hover {
-  background: var(--bg-hover-strong, rgba(255, 255, 255, 0.14));
+  background: var(--surface-3);
 }
 
 .ide-replace-confirm-btn {
-  background: var(--accent-primary, #4a9eff);
-  color: var(--bg-primary, #1e1e1e);
-  border-color: var(--accent-primary, #4a9eff);
+  background: var(--primary-fill);
+  color: var(--primary-ink);
+  border-color: var(--primary-fill);
   font-weight: 600;
+}
+
+.ide-replace-confirm-btn:not(:disabled):hover {
+  background: var(--primary-fill-hover);
+  border-color: var(--primary-fill-hover);
 }
 
 .ide-replace-confirm-btn:disabled,
@@ -10307,11 +10312,11 @@ body.ide-mode #workspace-area {
 .ide-replace-banner {
   padding: 8px;
   font-size: 12px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
 }
 
 .ide-replace-banner {
-  color: var(--warning, #e0a030);
+  color: var(--text);
   font-weight: 600;
 }
 
@@ -10342,8 +10347,8 @@ body.ide-mode #workspace-area {
 .ide-replace-file-count {
   flex: 0 0 auto;
   font-size: 11px;
-  color: var(--text-secondary, #999);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  color: var(--secondary);
+  background: var(--surface-3);
   border-radius: 8px;
   padding: 0 6px;
   min-width: 16px;
@@ -10353,7 +10358,7 @@ body.ide-mode #workspace-area {
 .ide-replace-file-badge {
   flex: 0 0 auto;
   font-size: 11px;
-  color: var(--warning, #e0a030);
+  color: var(--secondary);
 }
 
 .ide-replace-file-result {
@@ -10363,14 +10368,17 @@ body.ide-mode #workspace-area {
 }
 
 .ide-replace-file-result-replaced {
-  color: var(--success, #4caf50);
+  color: var(--done);
 }
 
 .ide-replace-file-result-skipped_conflict,
 .ide-replace-file-result-skipped_truncated,
-.ide-replace-file-result-dropped_symlink,
+.ide-replace-file-result-dropped_symlink {
+  color: var(--secondary);
+}
+
 .ide-replace-file-result-error {
-  color: var(--warning, #e0a030);
+  color: var(--error);
 }
 
 .ide-replace-file-edits {
@@ -10394,12 +10402,12 @@ body.ide-mode #workspace-area {
 }
 
 .ide-replace-edit-before {
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   text-decoration: line-through;
 }
 
 .ide-replace-edit-after {
-  color: var(--success, #4caf50);
+  color: var(--done);
 }
 
 .ide-replace-actions {
@@ -10409,14 +10417,14 @@ body.ide-mode #workspace-area {
   padding: 8px;
   position: sticky;
   bottom: 0;
-  background: var(--bg-sidebar, #181818);
+  background: var(--surface-1);
   border-top: 1px solid var(--border-primary);
 }
 
 .ide-replace-summary {
   flex: 1 1 auto;
   font-size: 12px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
 }
 
 /* The IDE main column (grid-column 3): a vertical flex stack of the editor area,
@@ -10462,7 +10470,7 @@ body.ide-mode .ide-editor-area:not(.has-tabs) {
 }
 
 .ide-editor-placeholder {
-  color: var(--text-secondary, #858585);
+  color: var(--secondary);
   font-size: 13px;
   padding: 24px;
   text-align: center;
@@ -10478,7 +10486,7 @@ body.ide-mode .ide-editor-area:not(.has-tabs) {
   flex-wrap: nowrap;
   overflow-x: auto;
   flex: 0 0 auto;
-  background: var(--bg-tertiary, #1e1e1e);
+  background: var(--surface-2);
   border-bottom: 1px solid var(--border-primary);
   scrollbar-width: thin;
 }
@@ -10490,7 +10498,7 @@ body.ide-mode .ide-editor-area:not(.has-tabs) {
   max-width: 220px;
   padding: 6px 8px 6px 12px;
   font-size: 12px;
-  color: var(--text-secondary, #858585);
+  color: var(--secondary);
   background: transparent;
   border-right: 1px solid var(--border-primary);
   border-top: 1px solid transparent;
@@ -10500,14 +10508,14 @@ body.ide-mode .ide-editor-area:not(.has-tabs) {
 }
 
 .ide-editor-tab:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.05));
-  color: var(--text-primary, #fff);
+  background: var(--surface-3);
+  color: var(--text);
 }
 
 .ide-editor-tab.active {
-  color: var(--text-primary, #fff);
+  color: var(--text);
   background: var(--bg-primary);
-  border-top-color: var(--accent-blue);
+  border-top-color: var(--text);
 }
 
 /* Preview tabs render italic (VS Code single-click preview semantics). */
@@ -10521,7 +10529,7 @@ body.ide-mode .ide-editor-area:not(.has-tabs) {
 }
 
 .ide-editor-tab-diff-indicator {
-  color: var(--accent-blue);
+  color: var(--secondary);
   font-weight: 600;
 }
 
@@ -10539,7 +10547,7 @@ body.ide-mode .ide-editor-area:not(.has-tabs) {
 
 .ide-editor-tab-close:hover {
   opacity: 1;
-  background: var(--bg-hover, rgba(255, 255, 255, 0.12));
+  background: var(--surface-3);
 }
 
 /* Body host — fills the remaining editor-area height; one body visible. */
@@ -10576,7 +10584,7 @@ body.ide-mode .ide-activity-item {
 }
 
 body.ide-mode .ide-activity-item:focus-visible {
-  outline: 2px solid var(--accent-blue);
+  outline: 2px solid var(--focus);
   outline-offset: -2px;
   border-radius: 4px;
 }
@@ -10590,7 +10598,7 @@ body.ide-mode .ide-sidebar-action {
 
 /* Settings tab: gear indicator matching the diff indicator style */
 .ide-editor-tab.is-settings .ide-editor-tab-settings-indicator {
-  color: var(--text-secondary, #858585);
+  color: var(--secondary);
   font-size: 12px;
 }
 
@@ -10604,7 +10612,7 @@ body.ide-mode .ide-sidebar-action {
 
 /* Consistent focus ring on tab close buttons */
 body.ide-mode .ide-editor-tab-close:focus-visible {
-  outline: 2px solid var(--accent-blue);
+  outline: 2px solid var(--focus);
   outline-offset: 1px;
   opacity: 1;
 }
@@ -10653,7 +10661,7 @@ body.ide-mode .ide-terminal-sash {
 
 body.ide-mode .ide-terminal-sash:hover,
 body.ide-mode .ide-terminal-sash.dragging {
-  background: var(--accent-blue);
+  background: var(--border-strong);
 }
 
 /* In IDE mode the old full-width sessions-dock sash is hidden (the in-column
@@ -10726,19 +10734,19 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 }
 .git-status-added,
 .git-status-untracked {
-  color: #73c991;
+  color: var(--done);
 }
 .git-status-deleted {
-  color: #f48771;
+  color: var(--error);
 }
 .git-file-path.git-status-deleted {
   text-decoration: line-through;
 }
 .git-status-renamed {
-  color: #73c991;
+  color: var(--done);
 }
 .git-status-conflict {
-  color: #e4676b;
+  color: var(--error);
 }
 
 /* File explorer git decorations (Phase 3): VS Code-style status letter badge
@@ -10771,7 +10779,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   text-align: center;
   padding: 0 4px;
   border-radius: 8px;
-  background: var(--bg-hover, rgba(255, 255, 255, 0.1));
+  background: var(--surface-3);
 }
 
 /* Row hover actions (VS Code style: hidden until hover/selected). Hidden

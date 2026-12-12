@@ -379,6 +379,31 @@ The owner's four approved parts map onto this order: colours and type are slices
   in the file-trash dialog (`.btn.danger`, red text from `web/interaction.css:216` on the button fill) reads 2.71:1 on
   the light fill (1.38:1 on the old green), still below 4.5. In the pictures the light New button is now the brightest
   thing in the toolbar, brighter than the needs-you chip.
+- **Slice 3, 12 December 2026.** The IDE shell section and the git source-control section (from the `GIT SOURCE
+  CONTROL` banner to the Settings window rules) hold no colour literal any more: 129 of their 130 literals became
+  tokens, and `web/design-tokens.test.js` checks both sections, including `var()` fallbacks, and that none of the
+  eight undefined names the slice replaces is read there. 97 of the 129 were dead fallbacks behind properties that
+  are defined (`var(--text-secondary, #999)` and the like), so they became the token the property already gave and
+  nothing changed on screen; four more sat behind `--accent-blue` or `--bg-primary` and took the token of their
+  role (the current branch `--text`, the Start Worker fill and edge `--primary-fill`, the Replace ink
+  `--primary-ink`). The undefined names took tokens by role: `--bg-input` `--surface-2`, `--bg-sidebar`
+  `--surface-1`, `--bg-selected` `--surface-3` with a 2 px `--text` edge (the demo's selected row, so a selected
+  task no longer looks like a hovered one), `--bg-hover-strong` `--surface-3` (the three replace buttons rest on
+  `--surface-2` so the hover still shows), `--success` `--done`, `--warning` neutral (`--text` for the "too many
+  files" banner, `--secondary` for the eligibility badge and the skipped results; the failed result reads `--error`),
+  `--accent-primary` `--secondary` for the commit hash and `--text` for the active replace toggle, and the two blue
+  primary buttons (Start Worker, Replace) became the light primary button. Git letters keep their meaning: added,
+  untracked and renamed read `--done`, deleted and conflict `--error`. Git "modified" keeps #e2c08d, the one literal
+  the token test allows, until slice 6 decides it (design open point 10). On the operator's decision the seven
+  `--accent-blue` reads without a fallback moved too, by what they mark: the active activity-bar edge, the active
+  sidebar action (the Explorer pop-out toggle) and the active editor-tab edge read `--text`; the two keyboard focus
+  rings (activity items, tab close buttons) `--focus`; the diff tab's "±" `--secondary`, like the settings tab's
+  gear beside it; the terminal sash's hover and drag `--border-strong`, like the sidebar sash. Nothing in either
+  section marks working, so neither reads `--accent-blue` any more (checked by the token test). Only the two D3
+  pictures change: the commit message box (#1e1e1e to `--surface-2`) and the active activity-bar edge (blue to
+  `--text`); the other nine scenes differ in 0 pixels. Blue that still means "selected" in D3 comes from rules
+  outside these sections: the active toolbar buttons and the active pane outline (slice 4), and the selected Agents
+  row (the Agents panel section, which slice 4's file list leaves out and slice 9 touches only for its pills).
 
 ## What needs the owner
 

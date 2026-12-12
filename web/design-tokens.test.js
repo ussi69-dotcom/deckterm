@@ -358,3 +358,88 @@ test("every backdrop rule reads var(--scrim), with no literal colour", () => {
     expect(entry).toEqual({ ...entry, value: "var(--scrim)" });
   }
 });
+
+// Slice 3: the IDE shell and the git source-control section read tokens, not
+// their own VS Code grey palette. Both sections are found by their banner
+// comments; the source-control section ends where the Settings window rules
+// begin (slice 5). No colour literal is left in a declaration there, not even
+// as a var() fallback. The only var() fallbacks the plan keeps are the
+// font-mono ones that slice 7 removes, and those hold no colour.
+// One literal waits for slice 6: git "modified" has no token yet (design, open
+// point 10: neutral with its letter, decided together with amber in slice 6).
+const rawStyles = readFileSync(
+  fileURLToPath(new URL("./styles.css", import.meta.url)),
+  "utf8",
+);
+const sectionBetween = (startMarker, endMarker) => {
+  const marker = rawStyles.indexOf(startMarker);
+  const end = rawStyles.indexOf(endMarker, marker);
+  if (marker < 0 || end < 0) throw new Error(`section not found: ${startMarker}`);
+  const start = rawStyles.lastIndexOf("/*", marker);
+  return parseRules(
+    rawStyles.slice(start, rawStyles.lastIndexOf("/*", end)).replace(/\/\*[\s\S]*?\*\//g, ""),
+  );
+};
+const IDE_SECTIONS = {
+  "IDE shell": sectionBetween("IDE SHELL (Phase 5", "GIT SOURCE CONTROL (Phase 2)"),
+  "git source control": sectionBetween("GIT SOURCE CONTROL (Phase 2)", "── Settings window"),
+};
+const SLICE_6_LITERALS = [{ selector: ".git-status-modified", prop: "color", value: "#e2c08d" }];
+const COLOUR_LITERAL = /#[0-9a-f]{3,8}\b|\b(?:rgba?|hsla?)\(|(?<![\w-])(?:white|black|gr[ae]y)(?![\w-])/i;
+const withoutSlice7Fallbacks = (value) => value.replace(/var\(--font-mono,[^)]*\)/g, "var(--font-mono)");
+
+test("the IDE shell and source-control sections hold no colour literal", () => {
+  for (const [section, rules] of Object.entries(IDE_SECTIONS)) {
+    expect({ section, rules: rules.length > 10 }).toEqual({ section, rules: true });
+    const literals = rules.flatMap((rule) =>
+      rule.decls
+        .filter(([, value]) => COLOUR_LITERAL.test(withoutSlice7Fallbacks(value)))
+        .map(([prop, value]) => ({ selector: rule.selectors.join(", "), prop, value }))
+        .filter(
+          (found) =>
+            !SLICE_6_LITERALS.some(
+              (allowed) =>
+                allowed.selector === found.selector &&
+                allowed.prop === found.prop &&
+                allowed.value === found.value,
+            ),
+        ),
+    );
+    expect({ section, literals }).toEqual({ section, literals: [] });
+  }
+});
+
+test("the IDE sections read none of the undefined names that slice 3 replaces", () => {
+  const replaced = [
+    "--bg-input",
+    "--bg-sidebar",
+    "--bg-selected",
+    "--accent-primary",
+    "--accent-blue-hover",
+    "--bg-hover-strong",
+    "--warning",
+    "--success",
+  ];
+  for (const [section, rules] of Object.entries(IDE_SECTIONS)) {
+    const reads = rules.flatMap((rule) =>
+      rule.decls
+        .filter(([, value]) => replaced.some((name) => value.includes(`var(${name}`)))
+        .map(([prop, value]) => ({ selector: rule.selectors.join(", "), prop, value })),
+    );
+    expect({ section, reads }).toEqual({ section, reads: [] });
+  }
+});
+
+// Coordinator's decision for slice 3: the blue that marks "selected" or
+// "active" in these sections reads --text, keyboard focus reads --focus, and
+// nothing there reads --accent-blue (the working colour's old name) any more.
+test("the IDE sections read --accent-blue nowhere", () => {
+  for (const [section, rules] of Object.entries(IDE_SECTIONS)) {
+    const reads = rules.flatMap((rule) =>
+      rule.decls
+        .filter(([, value]) => value.includes("var(--accent-blue"))
+        .map(([prop, value]) => ({ selector: rule.selectors.join(", "), prop, value })),
+    );
+    expect({ section, reads }).toEqual({ section, reads: [] });
+  }
+});
