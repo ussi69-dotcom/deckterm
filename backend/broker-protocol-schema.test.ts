@@ -1516,3 +1516,129 @@ describe("B1 to B3", () => {
     expect(homefile!.value).toEqual([null, null]);
   });
 });
+
+// --- Hardening H1-1: a failed controlled start never leaves a server ---------
+
+describe("hardening H1-1: a controlled start that fails is undone under the lock", () => {
+  const SESSION = "deckterm_ptest_abc12345-0000-0000-0000-000000000000";
+  const NEW_SESSION = ["new-session", "-d", "-s", SESSION, "-x", "80", "-y", "24", "-c", "/tmp"];
+  const exec = (args: string[]) => [
+    "exec", "--session", SESSION, "--username", "alice", "--uid", "1003",
+    "--gid", "1003", "--cwd", "/tmp", "--profile", "tmux", "--", ...args,
+  ];
+  const STOP = [["stop", "deckterm-tmuxsrv-1003.scope"]];
+
+  test("the start fails with the unit still active, or its state unknown: stopped, nothing recorded, a failure", () => {
+    const [active, unknown, signalled] = runCases([
+      // scope_state: before the start (no server), then after the failure
+      { kind: "spawn", server_up: false, run_rc: 1, scope: [false, true], argv: exec(NEW_SESSION) },
+      { kind: "spawn", server_up: false, run_rc: 1, scope: [false, null], argv: exec(NEW_SESSION) },
+      // the tmux client was killed by a signal after the server was made
+      { kind: "spawn", server_up: false, run_rc: 137, scope: [false, true], argv: exec(NEW_SESSION) },
+    ]);
+    for (const [r, rc] of [[active!, 1], [unknown!, 1], [signalled!, 137]] as const) {
+      expect(r.error).toBeNull();
+      expect(r.locks).toBe(1);
+      expect(r.systemctl_runs).toEqual(STOP);
+      expect(r.recorded).toEqual([]);
+      expect(r.code ?? r.value).toBe(rc);
+      expect(r.stderr).toContain("server_start_failed");
+      expect(r.stderr).toContain("the start was undone");
+    }
+  });
+
+  test("a stop that fails after a failed start is a refusal (71) that says the server may still run", () => {
+    const [r] = runCases([
+      { kind: "spawn", server_up: false, run_rc: 1, scope: [false, true], systemctl_rc: 1, argv: exec(NEW_SESSION) },
+    ]);
+    expect(r!.error).toBeNull();
+    expect(r!.code).toBe(71);
+    expect(r!.systemctl_runs).toEqual(STOP);
+    expect(r!.stderr).toContain("undoing the start failed");
+  });
+
+  test("the redo after a vanished server fails too: the same undo", () => {
+    // -N refuses (no server), nobody listens, the old scope goes away, the
+    // controlled start then fails with its unit active.
+    const [r] = runCases([
+      { kind: "spawn", run_rc: [1, 1], scope: [true, false, true],
+        probe: [["none", null]], argv: exec(NEW_SESSION) },
+    ]);
+    expect(r!.error).toBeNull();
+    expect(r!.attempts!.map((a) => a.unit).at(-1)).toBe("deckterm-tmuxsrv-1003.scope");
+    expect(r!.systemctl_runs).toEqual(STOP);
+    expect(r!.recorded).toEqual([]);
+    expect(r!.stderr).toContain("server_start_failed");
+  });
+});
+
+// --- Hardening H1-5: the pipe-pane command is also time-expanded ------------
+
+describe("hardening H1-5: every % of the pipe command is doubled, the -c folder keeps its %", () => {
+  const SESSION = "deckterm_ptest_abc12345-0000-0000-0000-000000000000";
+  const pipeCase = (helper: string) => ({
+    kind: "spawn",
+    server_up: true,
+    cfg: { capture_helper: helper },
+    argv: [
+      "exec", "--session", SESSION, "--username", "alice", "--uid", "1003",
+      "--gid", "1003", "--cwd", "/tmp", "--profile", "tmux", "--",
+      "pipe-pane", "-o", "-t", SESSION,
+    ],
+  });
+
+  test("the built pipe command doubles % and #; new-session -c doubles only #", () => {
+    const [pipe, folder] = runCases([
+      pipeCase("/opt/deck%Y#term/cap%%ture"),
+      {
+        kind: "tmux",
+        sub: "new-session",
+        operands: ["-d", "-s", SESSION, "-x", "80", "-y", "24", "-c", "/ignored"],
+        cwd: "/srv/50%off#1",
+      },
+    ]);
+    expect(pipe!.error).toBeNull();
+    expect(pipe!.argv!.at(-1)).toBe(`/opt/deck%%Y##term/cap%%%%ture ${SESSION}`);
+    expect(folder!.value).toEqual([
+      "new-session", "-d", "-s", SESSION, "-x", "80", "-y", "24",
+      "-c", "/srv/50%off##1", "/bin/sh",
+    ]);
+  });
+
+  const TMUX = Bun.which("tmux");
+  test.skipIf(!TMUX)(
+    "a real tmux runs the helper from a folder whose name holds %Y and #",
+    () => {
+      const dir = mkdtempSync(join(tmpdir(), "dkp3h-"));
+      const helperDir = join(dir, "a%Yb#c");
+      mkdirSync(helperDir);
+      const helper = join(helperDir, "capture");
+      const marker = join(dir, "ran");
+      require("node:fs").writeFileSync(helper, `#!/bin/sh\necho "$1" > '${marker}'\n`);
+      require("node:fs").chmodSync(helper, 0o755);
+      const [pipe] = runCases([pipeCase(helper)]);
+      const sock = join(dir, "s.sock");
+      const env = { HOME: dir, PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C.UTF-8" };
+      const tmux = (args: string[]) =>
+        Bun.spawnSync([TMUX!, "-S", sock, ...args], { env, cwd: dir, stdout: "pipe", stderr: "pipe" });
+      try {
+        expect(tmux(["new-session", "-d", "-s", SESSION, "-x", "80", "-y", "24"]).exitCode).toBe(0);
+        // The broker's pipe-pane request as built (after tmux -N -S <socket>).
+        const args = pipe!.argv!.slice(4);
+        expect(args.slice(0, 4)).toEqual(["pipe-pane", "-o", "-t", SESSION]);
+        const piped = tmux(args);
+        expect(new TextDecoder().decode(piped.stderr)).toBe("");
+        expect(piped.exitCode).toBe(0);
+        let ran = "";
+        for (let i = 0; i < 40 && !ran; i++) {
+          Bun.sleepSync(50);
+          ran = existsSync(marker) ? readFileSync(marker, "utf8") : "";
+        }
+        expect(ran).toBe(`${SESSION}\n`);
+      } finally {
+        tmux(["kill-server"]);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+});

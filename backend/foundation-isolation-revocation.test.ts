@@ -9,6 +9,8 @@ import {
   createOsMapping,
   initializeFoundationState,
   recordTerminalSession,
+  setUserDisabled,
+  suspendOsMapping,
 } from "./services/foundation-state";
 
 /**
@@ -36,6 +38,8 @@ let killOutcome: (target: unknown) => Promise<number> = async () => 0;
 let onKill: ((target: unknown) => Promise<void>) | null = null;
 let allowSpawn = false;
 const spawnCalls: unknown[] = [];
+// Hardening H1-4: runs inside a brokerSpawn, after the call is recorded.
+let onSpawn: (() => void) | null = null;
 let execAnswer = () => ({ code: 1, stdout: "", stderr: "mocked" });
 const refuse = (name: string) => () => {
   throw new Error(`${name} must not run in this test`);
@@ -53,6 +57,7 @@ mock.module("./services/broker-client", () => ({
   brokerSpawn: (opts: unknown) => {
     if (!allowSpawn) return refuse("brokerSpawn")();
     spawnCalls.push(opts);
+    if (onSpawn) onSpawn();
     return { pid: 4242, exited: new Promise(() => {}), kill() {} } as any;
   },
   brokerCheck: refuse("brokerCheck"),
@@ -386,7 +391,7 @@ test("mapping suspend under isolation ends recorded sessions and stops the scope
   ]);
 });
 
-test("a scope the broker cannot stop is never silent: rows still end, an audit row and a log line say so", async () => {
+test("a scope the broker cannot stop is never silent: rows stay active for a retry, an audit row and a log line say so", async () => {
   process.env.DECKTERM_OS_ISOLATION = "1";
   killCalls.length = 0;
   const erin = member("erin-sub");
@@ -405,7 +410,8 @@ test("a scope the broker cannot stop is never silent: rows still end, an audit r
     killOutcome = async () => 1;
     const res = await disable(erin);
     expect(res.status).toBe(200);
-    expect(status("term_erin_1")).toBe("ended");
+    // Hardening H1-3: after a failed stop the row stays as it was (a retry finds it).
+    expect(status("term_erin_1")).toBe("active");
     expect(killCalls).toEqual([
       { session: "term_erin_1" },
       { tmuxServerUid: 61005 },
@@ -434,7 +440,7 @@ test("a scope the broker cannot stop is never silent: rows still end, an audit r
       throw new Error("spawn failed");
     };
     expect((await disable(frank)).status).toBe(200);
-    expect(status("term_frank_1")).toBe("ended");
+    expect(status("term_frank_1")).toBe("active");
     expect(scopeStopRows(frank).map((row) => row.reason)).toEqual([
       "scope_stop_failed",
     ]);
@@ -482,7 +488,8 @@ test("a scope stop that times out is recorded as a failure with reason timeout",
   try {
     killOutcome = async () => KILL_TIMED_OUT;
     expect((await disable(kim)).status).toBe(200);
-    expect(status("term_kim_1")).toBe("ended");
+    // Hardening H1-3: after a failed stop the row stays as it was (a retry finds it).
+    expect(status("term_kim_1")).toBe("active");
     const stops = scopeStopRows(kim);
     expect(stops.map((row) => row.reason)).toEqual(["scope_stop_failed"]);
     expect(JSON.parse(stops[0].data_json).error).toBe("timeout");
@@ -773,7 +780,8 @@ test("B4: a raw-mode session unit that cannot be stopped is recorded as a failur
   const errors = spyOn(console, "error").mockImplementation(() => {});
   try {
     expect((await disable(pia)).status).toBe(200);
-    expect(status("term_pia_1")).toBe("ended");
+    // Hardening H1-3: its unit stop failed, so the row stays active for a retry.
+    expect(status("term_pia_1")).toBe("active");
     expect(killCalls).toEqual([{ session: "term_pia_1" }, { tmuxServerUid: 61120 }]);
     const stops = scopeStopRows(pia);
     expect(stops.map((r) => [r.decision, r.reason])).toEqual([
@@ -874,7 +882,8 @@ test("second round: a raw brokered terminal held in memory has its unit stopped 
       body: JSON.stringify({ reason: "test" }),
     });
     expect(suspended.status).toBe(200);
-    expect(status(id)).toBe("ended");
+    // Hardening H1-3: its unit stop was refused, so the row stays active for a retry.
+    expect(status(id)).toBe("active");
     // The unit of the terminal that was in memory is stopped through the
     // broker, before the scope.
     expect(killCalls).toEqual([{ session: id }, { tmuxServerUid: 61150 }]);
@@ -989,4 +998,134 @@ test("third round: an account held by a mapping left blocked after a failed dele
     errors.mockRestore();
     killOutcome = async () => 0;
   }
+});
+
+// --- Hardening H1-4: a refused create stops what the broker started ----------
+
+test("H1-4: a raw brokered create refused after registration stops its broker unit (mapping suspended or person disabled meanwhile)", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  const ownerId = (
+    db
+      .query("SELECT user_id FROM auth_identities WHERE id = 'ident_owner_team'")
+      .get() as { user_id: string }
+  ).user_id;
+  standInAccounts.set("dk-map-h1", { uid: 61160, gid: 61160 });
+  allowSpawn = true;
+  execAnswer = () => ({ code: 0, stdout: "", stderr: "" });
+  killOutcome = async () => 0;
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  const cases: Array<[string, () => void, string]> = [
+    [
+      "mapping suspended",
+      () => suspendOsMapping(db, { userId: ownerId, reason: "test" }),
+      "os_mapping_postcheck",
+    ],
+    [
+      "person disabled",
+      () => setUserDisabled(db, { userId: ownerId, disabled: true }),
+      "user_disabled_postcheck",
+    ],
+  ];
+  try {
+    for (const [label, sideEffect, reason] of cases) {
+      createOsMapping(db, {
+        userId: ownerId,
+        osUsername: "dk-map-h1",
+        osUid: 61160,
+        osGid: 61160,
+        createdBy: "test",
+      });
+      killCalls.length = 0;
+      spawnCalls.length = 0;
+      // The revocation lands while the broker starts the shell.
+      onSpawn = sideEffect;
+      const res = await as(ownerSub, "/api/terminals", {
+        method: "POST",
+        body: JSON.stringify({ cwd: process.env.HOME || "/tmp", cols: 80, rows: 24 }),
+      });
+      onSpawn = null;
+      setUserDisabled(db, { userId: ownerId, disabled: false });
+      expect([label, res.status]).toEqual([label, 403]);
+      expect([label, (await res.json()).reason]).toEqual([label, reason]);
+      const id = (spawnCalls.at(-1) as { session: string }).session;
+      expect([label, killCalls.filter((t) => (t as { session?: string }).session === id)]).toEqual([
+        label,
+        [{ session: id }],
+      ]);
+      db.query("DELETE FROM user_os_mappings WHERE user_id = ?").run(ownerId);
+    }
+  } finally {
+    onSpawn = null;
+    setUserDisabled(db, { userId: ownerId, disabled: false });
+    errors.mockRestore();
+    allowSpawn = false;
+    execAnswer = () => ({ code: 1, stdout: "", stderr: "mocked" });
+    killOutcome = async () => 0;
+    db.query("DELETE FROM user_os_mappings WHERE user_id = ?").run(ownerId);
+  }
+});
+
+// --- Hardening H1-3, round 2: a delete repeats the stop itself ---------------
+
+test("round 2: a raw unit whose stop fails on the first delete is stopped by the second; the row stays active until then", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  const tess = member("tess-sub");
+  createOsMapping(db, {
+    userId: tess,
+    osUsername: "dk-tess-x",
+    osUid: 61170,
+    osGid: 61170,
+    createdBy: "test",
+  });
+  recordedRow("term_tess_1", tess, 61170);
+  let unitStops = false;
+  try {
+    killCalls.length = 0;
+    killOutcome = async (target) =>
+      (target as { session?: string }).session === "term_tess_1" && !unitStops ? 71 : 0;
+    const first = await deleteMapping(tess);
+    expect(first.status).toBe(409);
+    expect((await first.json()).reason).toBe("scope_stop_failed");
+    expect(status("term_tess_1")).toBe("active");
+    expect(mappingStatus(tess)).toBe("suspended");
+    expect(killCalls).toContainEqual({ session: "term_tess_1" });
+    expect(
+      auditRows("os_mapping.delete", tess)
+        .filter((r) => r.decision === "deny")
+        .map((r) => r.reason),
+    ).toEqual(["scope_stop_failed"]);
+
+    unitStops = true;
+    killCalls.length = 0;
+    const second = await deleteMapping(tess);
+    expect(second.status).toBe(200);
+    expect(killCalls).toEqual([{ session: "term_tess_1" }, { tmuxServerUid: 61170 }]);
+    expect(status("term_tess_1")).toBe("ended");
+    expect(revokedReasons("term_tess_1")).toEqual(["os_mapping_deleted"]);
+    expect(mappingStatus(tess)).toBeNull();
+  } finally {
+    errors.mockRestore();
+    killOutcome = async () => 0;
+  }
+});
+
+test("round 2 pin: with isolation off a delete still refuses up front while a brokered row is active", async () => {
+  delete process.env.DECKTERM_OS_ISOLATION;
+  killCalls.length = 0;
+  const uli = member("uli-sub");
+  createOsMapping(db, {
+    userId: uli,
+    osUsername: "dk-uli-x",
+    osUid: 61180,
+    osGid: 61180,
+    createdBy: "test",
+  });
+  recordedRow("term_uli_1", uli, 61180);
+  const res = await deleteMapping(uli);
+  expect(res.status).toBe(409);
+  expect((await res.json()).reason).toBe("live_brokered_sessions");
+  expect(killCalls).toEqual([]);
+  expect(status("term_uli_1")).toBe("active");
+  expect(mappingStatus(uli)).toBe("active");
 });

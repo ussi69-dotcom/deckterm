@@ -56,8 +56,15 @@ def run_case(case):
     record = None
     if case.get("record"):
         record = os.path.join(work, "unit-" + case["record"]["session"] + ".json")
-        with open(record, "w") as fh:
-            json.dump({"unit": case["record"]["unit"]}, fh)
+        if case.get("record_dir"):
+            # Hardening H1-3: an entry that cannot be read (a folder here).
+            os.mkdir(record)
+        elif "record_raw" in case:
+            with open(record, "w") as fh:
+                fh.write(case["record_raw"])
+        else:
+            with open(record, "w") as fh:
+                json.dump({"unit": case["record"]["unit"]}, fh)
     out, err = io.StringIO(), io.StringIO()
     old = sys.stdout, sys.stderr
     sys.stdout, sys.stderr = out, err
@@ -106,6 +113,8 @@ function standInSystemctl(
     controlGroup?: string;
     showCode?: number;
     stopHangs?: boolean;
+    // Hardening H1-2: `show` answers without a ControlGroup line.
+    omitControlGroup?: boolean;
   } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "dk-systemctl-"));
@@ -125,7 +134,9 @@ function standInSystemctl(
         ? `  stop) echo $$ > '${pidFile}'; exec sleep 8 ;;`
         : `  stop) exit ${stopCode} ;;`,
       `  is-active) exit ${activeCode} ;;`,
-      `  show) printf 'ActiveState=%s\\nControlGroup=%s\\n' '${activeState}' '${controlGroup}'; exit ${opts.showCode ?? 0} ;;`,
+      opts.omitControlGroup
+        ? `  show) printf 'ActiveState=%s\\n' '${activeState}'; exit ${opts.showCode ?? 0} ;;`
+        : `  show) printf 'ActiveState=%s\\nControlGroup=%s\\n' '${activeState}' '${controlGroup}'; exit ${opts.showCode ?? 0} ;;`,
       "esac",
       "exit 99",
       "",
@@ -296,8 +307,16 @@ describe("brokerKill gives the broker a time limit", () => {
 // --- Review fix B1: "stopped" needs systemd's word AND an empty control group --
 
 /** A cgroup tree in a temporary folder: the unit's group holds `procs`.
- *  `unified`: the root carries `cgroup.controllers`, as a cgroup v2 mount does. */
-function cgroupTree(controlGroup: string, procs: string | null, unified = true) {
+ *  `unified`: the root carries `cgroup.controllers`, as a cgroup v2 mount does.
+ *  `events` (hardening H1-2): the group's cgroup.events text; by default what
+ *  the kernel writes for `procs` ("populated 0" when empty, else 1), null for
+ *  no such file. */
+function cgroupTree(
+  controlGroup: string,
+  procs: string | null,
+  unified = true,
+  events?: string | null,
+) {
   const root = mkdtempSync(join(tmpdir(), "dk-cgroup-"));
   dirs.push(root);
   if (unified) writeFileSync(join(root, "cgroup.controllers"), "cpu memory pids\n");
@@ -305,6 +324,9 @@ function cgroupTree(controlGroup: string, procs: string | null, unified = true) 
     const dir = join(root, controlGroup);
     require("node:fs").mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "cgroup.procs"), procs);
+    const text =
+      events === undefined ? `populated ${procs.trim() ? 1 : 0}\nfrozen 0\n` : events;
+    if (text !== null) writeFileSync(join(dir, "cgroup.events"), text);
   }
   return root;
 }
@@ -430,4 +452,67 @@ describe("review fixes, second round: a control group is judged only on a cgroup
     ]);
     expect(res!.code).toBe(0);
   });
+});
+
+// --- Hardening H1-2 and H1-3: "stopped" needs explicit answers -----------------
+
+describe("hardening H1-2: a missing answer is 'cannot tell', never 'stopped'", () => {
+  const record = { session: "term_kill_schema4", unit: "deckterm-term-kill-schema4.scope" };
+  const sessionArgv = ["kill", "--session", record.session];
+  const GROUP = "/custom.slice/somewhere-else.scope";
+
+  test("a systemctl show answer without a ControlGroup line refuses (71) and keeps the record", () => {
+    const ctl = standInSystemctl(5, 3, { activeState: "inactive", omitControlGroup: true });
+    const [server, session] = runCases([
+      { systemctl: ctl.path, argv: SERVER_KILL },
+      { systemctl: ctl.path, argv: sessionArgv, record },
+    ]);
+    expect(server!.error).toBeNull();
+    expect(server!.code).toBe(71);
+    expect(session!.code).toBe(71);
+    expect(session!.record_kept).toBe(true);
+  });
+
+  test("an existing group with an empty process list is stopped only with an explicit 'populated 0'", () => {
+    const ctl = standInSystemctl(1, 3, { activeState: "failed", controlGroup: GROUP });
+    const [noEvents, noPopulated, emptyEvents, zero, one] = runCases([
+      { systemctl: ctl.path, argv: sessionArgv, record, cgroup_root: cgroupTree(GROUP, "", true, null) },
+      { systemctl: ctl.path, argv: sessionArgv, record, cgroup_root: cgroupTree(GROUP, "", true, "frozen 0\n") },
+      { systemctl: ctl.path, argv: sessionArgv, record, cgroup_root: cgroupTree(GROUP, "", true, "") },
+      { systemctl: ctl.path, argv: sessionArgv, record, cgroup_root: cgroupTree(GROUP, "", true, "populated 0\nfrozen 0\n") },
+      { systemctl: ctl.path, argv: sessionArgv, record, cgroup_root: cgroupTree(GROUP, "", true, "populated 1\nfrozen 0\n") },
+    ]);
+    // No cgroup.events file, no populated line, an empty file: cannot tell.
+    for (const r of [noEvents!, noPopulated!, emptyEvents!]) {
+      expect(r.error).toBeNull();
+      expect(r.code).toBe(71);
+      expect(r.record_kept).toBe(true);
+    }
+    expect(zero!.code).toBe(0);
+    expect(zero!.record_kept).toBe(false);
+    expect(one!.code).toBe(71);
+    expect(one!.record_kept).toBe(true);
+  });
+});
+
+describe("hardening H1-3: only a missing registry entry is 'nothing to kill'", () => {
+  const record = { session: "term_kill_schema5", unit: "deckterm-term-kill-schema5.scope" };
+  const argv = ["kill", "--session", record.session];
+
+  test("an entry that cannot be read, damaged JSON, no unit or a unit that is not text refuses (71), and systemctl is not called", () => {
+    const ctl = standInSystemctl(0, 3);
+    const results = runCases([
+      { systemctl: ctl.path, argv, record, record_dir: true },
+      { systemctl: ctl.path, argv, record, record_raw: "{not json" },
+      { systemctl: ctl.path, argv, record, record_raw: "{}" },
+      { systemctl: ctl.path, argv, record, record_raw: '{"unit": 7}' },
+      { systemctl: ctl.path, argv, record, record_raw: "[]" },
+    ]);
+    for (const [i, r] of results.entries()) {
+      expect({ i, error: r.error, code: r.code }).toEqual({ i, error: null, code: 71 });
+      expect(r.record_kept).toBe(true);
+    }
+    expect(ctl.calls()).toEqual([]);
+  });
+
 });

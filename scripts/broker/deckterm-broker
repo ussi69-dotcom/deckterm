@@ -119,9 +119,10 @@ def _run_limited(argv, timeout):
 
 def _control_group_empty(control_group):
     """True when the unit's control group holds no process (no group, the
-    group is gone, or its process list is empty and it is not populated);
-    None when that cannot be shown (processes left, an odd path, a read
-    error). The path is systemd's ControlGroup property, never a name."""
+    group is gone, or its process list is empty and cgroup.events says
+    "populated 0"); None when that cannot be shown (processes left, an odd
+    path, a read error, no populated line). The path is systemd's
+    ControlGroup property, never a name."""
     if control_group == "":
         return True
     # A path is judged only on a cgroup v2 unified mount (second review
@@ -154,15 +155,21 @@ def _control_group_empty(control_group):
         return True if not os.path.exists(group_dir) else None
     except OSError:
         return None
+    # Hardening H1-2: an existing group is empty only with an explicit
+    # "populated 0"; a missing file or line is "cannot tell", unless the
+    # folder itself is gone at a second look.
+    populated = None
     try:
         with open(os.path.join(group_dir, "cgroup.events"), "r") as fh:
             for line in fh:
                 key, _, value = line.strip().partition(" ")
-                if key == "populated" and value != "0":
-                    return None
+                if key == "populated":
+                    populated = value
     except FileNotFoundError:
-        pass
+        return True if not os.path.exists(group_dir) else None
     except OSError:
+        return None
+    if populated != "0":
         return None
     return True
 
@@ -202,7 +209,11 @@ def scope_state(cfg, unit):
         return True
     if state not in SCOPE_STOPPED_STATES:
         return None
-    if _control_group_empty(props.get("ControlGroup", "")) is not True:
+    # Hardening H1-2: an answer without a ControlGroup line is "cannot tell";
+    # only an explicit empty value means "no group".
+    if "ControlGroup" not in props:
+        return None
+    if _control_group_empty(props["ControlGroup"]) is not True:
         return None
     return False
 
@@ -625,6 +636,14 @@ def tmux_format_literal(value):
     -c, the pipe-pane command): every # doubled, so tmux prints it literally
     and never runs a #(...) or expands a #{...} found in it."""
     return value.replace("#", "##")
+
+
+def tmux_command_literal(value):
+    """The pipe-pane command (hardening H1-5): tmux runs it through strftime
+    as well as through its format expansion, so every % is doubled too (a
+    "%Y" would become the year). new-session -c is not time-expanded and
+    keeps tmux_format_literal alone."""
+    return tmux_format_literal(value).replace("%", "%%")
 
 # The options a per-user tmux server gets when the broker starts it (protocol
 # 3): the same values DeckTerm pins on its own tmux servers
@@ -1316,9 +1335,9 @@ def assemble_argv(cfg, profile, pw, cwd, cols, rows, extra_args, session,
                          value_flags={"-t": _t_name})
             if "-t" not in f:
                 die("pipe-pane requires -t <name>")
-            # tmux expands the pipe command as a format too.
+            # tmux expands the pipe command as a format and as a time.
             args = ["pipe-pane", "-o", "-t", f["-t"],
-                    "%s %s" % (tmux_format_literal(helper), session)]
+                    "%s %s" % (tmux_command_literal(helper), session)]
         else:
             args = build_tmux_subcmd_argv(sub, operands, pw, cwd, cols, rows)
             if starts_server:
@@ -1515,6 +1534,24 @@ def do_spawn(cfg, args, is_exec):
             wait_scope_inactive(cfg, tmuxsrv_unit)
             starts_server = True
             rc = run_scope_command(prepare(tmuxsrv_unit, True))
+    if starts_server and rc != 0:
+        # Hardening H1-1: a controlled start that failed (the tmux client may
+        # have died after the server and the session were made) never leaves
+        # a server behind: unless the unit is proven inactive, stop it under
+        # the same lock, then return the failure.
+        if scope_state(cfg, tmuxsrv_unit) is not False:
+            stopped, why = undo_controlled_start(cfg, tmuxsrv_unit)
+            if not stopped:
+                die("server_start_failed: the controlled start of %s exited %d, "
+                    "and undoing the start failed: %s; the server may still run"
+                    % (tmuxsrv_unit, rc, why))
+            sys.stderr.write(
+                "deckterm-broker: server_start_failed: the controlled start of "
+                "%s exited %d; the start was undone (scope stopped)\n"
+                % (tmuxsrv_unit, rc))
+            _log(verb="tmux-server-undo", uid=pw.pw_uid, unit=tmuxsrv_unit,
+                 rc=rc, verdict="refuse")
+        return rc
     if starts_server and rc == 0 and not record_controlled_server(
             cfg, pw, tmuxsrv_unit):
         # Never leave a server nothing can prove (A8): undo the start under
@@ -1756,10 +1793,17 @@ def do_kill(cfg, args):
         try:
             with open(unit_path, "r") as fh:
                 unit = json.load(fh)["unit"]
-        except (OSError, ValueError, KeyError):
+        except FileNotFoundError:
             # No registry entry — nothing to kill; treat as success (idempotent).
             _log(verb="kill", session=args.session, verdict="noop")
             return 0
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            # Hardening H1-3: an entry that exists but cannot be read or
+            # parsed is not "nothing to kill": the unit may still run.
+            die("registry entry unreadable for %s: %s"
+                % (args.session, type(exc).__name__))
+        if not isinstance(unit, str):
+            die("registry entry has no unit name for %s" % args.session)
     if not unit.startswith("deckterm-") or not unit.endswith(".scope"):
         die("refusing to stop non-deckterm unit: %r" % unit)
     _log(verb="kill", unit=unit, verdict="allow")
