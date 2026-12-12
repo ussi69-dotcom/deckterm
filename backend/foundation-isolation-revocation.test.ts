@@ -1,0 +1,1131 @@
+import { ApiRequest as Request } from "./test-support/api-request";
+import { afterAll, beforeAll, expect, mock, spyOn, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir, userInfo } from "node:os";
+import { join } from "node:path";
+import {
+  bootstrapFirstAdmin,
+  createInvitedUser,
+  createOsMapping,
+  initializeFoundationState,
+  recordTerminalSession,
+  setUserDisabled,
+  suspendOsMapping,
+} from "./services/foundation-state";
+
+/**
+ * Isolation plan slice I5 (design 5.7, invariant V9): taking a person's
+ * access away (disable, mapping suspend, account drift) ends every active
+ * brokered session of that person recorded in the database and stops their
+ * tmux server scope through the broker, also when no terminal of theirs is
+ * held in memory (after a restart, or a detached session). With isolation off
+ * nothing changes: no broker call, and the recorded rows stay as they were.
+ *
+ * Foundation-bearing and loads the server, so this file runs as its own
+ * chained `bun test` call in test:unit. The broker client is mocked for the
+ * whole file (the mock is process-wide): no test reaches the real broker.
+ *
+ * The drift path needs a verified person (only a Cloudflare Access identity
+ * may select a Unix account), so requests carry a JWT signed by a key this
+ * file makes, and the key set is served by a stubbed fetch.
+ */
+
+const realBrokerClient = await import("./services/broker-client");
+const KILL_TIMED_OUT = realBrokerClient.BROKER_KILL_TIMED_OUT;
+const killCalls: unknown[] = [];
+let killOutcome: (target: unknown) => Promise<number> = async () => 0;
+// Review fix B2: runs inside a broker call, before it answers (null: nothing).
+let onKill: ((target: unknown) => Promise<void>) | null = null;
+let allowSpawn = false;
+const spawnCalls: unknown[] = [];
+// Hardening H1-4: runs inside a brokerSpawn, after the call is recorded.
+let onSpawn: (() => void) | null = null;
+let execAnswer = () => ({ code: 1, stdout: "", stderr: "mocked" });
+const refuse = (name: string) => () => {
+  throw new Error(`${name} must not run in this test`);
+};
+mock.module("./services/broker-client", () => ({
+  ...realBrokerClient,
+  brokerKill: async (target: unknown) => {
+    killCalls.push(target);
+    if (onKill) await onKill(target);
+    return killOutcome(target);
+  },
+  brokerExec: async () => execAnswer(),
+  // Second round: a test that creates a raw brokered terminal sets
+  // allowSpawn; every other test still refuses a spawn.
+  brokerSpawn: (opts: unknown) => {
+    if (!allowSpawn) return refuse("brokerSpawn")();
+    spawnCalls.push(opts);
+    if (onSpawn) onSpawn();
+    return { pid: 4242, exited: new Promise(() => {}), kill() {} } as any;
+  },
+  brokerCheck: refuse("brokerCheck"),
+  brokerCheckDetailed: refuse("brokerCheckDetailed"),
+  brokerVerifyServer: refuse("brokerVerifyServer"),
+}));
+
+// Stand-in accounts for the mapping route (slice I5 follow-up: no re-map in
+// place). Names starting with "dk-map-" resolve to an eligible account from
+// this table; every other name goes to the real probe (the drift case uses the
+// real account this test runs as).
+const realEligibility = await import("./services/os-mapping-eligibility");
+// Held before the mock: the mock replaces the module's exports in place.
+const realGatherFacts = realEligibility.gatherOsAccountFacts;
+const realResolvePolicy = realEligibility.resolveEligibilityPolicy;
+const standInAccounts = new Map<string, { uid: number; gid: number }>();
+mock.module("./services/os-mapping-eligibility", () => ({
+  ...realEligibility,
+  gatherOsAccountFacts: (username: string, protectedPaths: string[]) => {
+    const account = standInAccounts.get(username);
+    if (!account) return realGatherFacts(username, protectedPaths);
+    const policy = realResolvePolicy(process.env);
+    return {
+      exists: true,
+      username,
+      uid: account.uid,
+      gid: account.gid,
+      loginShell: "/bin/bash",
+      home: "/nonexistent-dk-map-home",
+      groupGids: [account.gid, policy.requiredGroupGid],
+      canWriteProtectedPath: false,
+    };
+  },
+}));
+
+const TEAM = "test-team";
+const AUD = "our-app";
+const ME = {
+  name: userInfo().username,
+  uid: process.getuid?.() ?? -1,
+  gid: process.getgid?.() ?? -1,
+};
+
+const ENV_KEYS = [
+  "DECKTERM_STATE_DIR",
+  "ALLOWED_FILE_ROOTS",
+  "DECKTERM_RUNTIME_ENV",
+  "DECKTERM_PUBLISH_MODE",
+  "DECKTERM_LEGACY_NO_BOOTSTRAP",
+  "DECKTERM_OS_ISOLATION",
+  "CF_ACCESS_REQUIRED",
+  "CF_ACCESS_TEAM_NAME",
+  "CF_ACCESS_AUD",
+  "TMUX_BACKEND",
+] as const;
+const previousEnv: Record<string, string | undefined> = {};
+for (const key of ENV_KEYS) previousEnv[key] = process.env[key];
+const originalFetch = globalThis.fetch;
+const dirs: string[] = [];
+
+let app: { fetch: (req: Request) => Response | Promise<Response> };
+let db: import("bun:sqlite").Database;
+let signJwt: (sub: string) => Promise<string>;
+let ownerSub = "owner-sub";
+
+beforeAll(async () => {
+  const pair = await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"],
+  );
+  const jwk = {
+    ...(await crypto.subtle.exportKey("jwk", pair.publicKey)),
+    kid: "key-1",
+    use: "sig",
+  };
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (
+      String(input) === `https://${TEAM}.cloudflareaccess.com/cdn-cgi/access/certs`
+    ) {
+      return Response.json({ keys: [jwk] });
+    }
+    return originalFetch(input as RequestInfo, init);
+  }) as typeof fetch;
+  const encode = (value: unknown) =>
+    Buffer.from(JSON.stringify(value)).toString("base64url");
+  signJwt = async (sub: string) => {
+    const now = Math.floor(Date.now() / 1000);
+    const content = `${encode({ alg: "RS256", kid: "key-1" })}.${encode({
+      sub,
+      email: `${sub}@example.test`,
+      iss: `https://${TEAM}.cloudflareaccess.com`,
+      aud: [AUD],
+      iat: now,
+      exp: now + 3600,
+    })}`;
+    const signature = await crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      pair.privateKey,
+      Buffer.from(content),
+    );
+    return `${content}.${Buffer.from(signature).toString("base64url")}`;
+  };
+
+  const parent = mkdtempSync(join(tmpdir(), "dk-revoke-"));
+  dirs.push(parent);
+  const stateDir = join(parent, "s");
+  const home = process.env.HOME || "/tmp";
+  process.env.DECKTERM_STATE_DIR = stateDir;
+  process.env.ALLOWED_FILE_ROOTS = home;
+  process.env.DECKTERM_RUNTIME_ENV = "development";
+  process.env.CF_ACCESS_REQUIRED = "1";
+  process.env.CF_ACCESS_TEAM_NAME = TEAM;
+  process.env.CF_ACCESS_AUD = AUD;
+  process.env.TMUX_BACKEND = "0";
+  delete process.env.DECKTERM_PUBLISH_MODE;
+  delete process.env.DECKTERM_LEGACY_NO_BOOTSTRAP;
+  delete process.env.DECKTERM_OS_ISOLATION;
+
+  const seed = await initializeFoundationState({
+    stateDir,
+    allowedFileRoots: [home],
+    env: {},
+  });
+  const token = readFileSync(join(stateDir, "bootstrap-token"), "utf8").trim();
+  const bootstrapped = await bootstrapFirstAdmin({
+    state: seed,
+    stateDir,
+    actorUserId: ownerSub,
+    actorEmail: `${ownerSub}@example.test`,
+    token,
+    authIdentity: { provider: "cloudflare_access", providerSubject: ownerSub },
+    env: {},
+  });
+  if (!bootstrapped.ok) throw new Error(`bootstrap failed: ${bootstrapped.error}`);
+  // The owner signs in with a JWT of this team: give it that identity too.
+  const ts = new Date().toISOString();
+  seed.db
+    .query(
+      `INSERT INTO auth_identities (id, provider, issuer, provider_subject, user_id, email, created_at, updated_at)
+       VALUES ('ident_owner_team', 'cloudflare_access', ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(TEAM, ownerSub, bootstrapped.user.id, `${ownerSub}@example.test`, ts, ts);
+  seed.db.close();
+
+  const { createWebApp } = await import("./server");
+  app = createWebApp();
+  const state = await initializeFoundationState({
+    stateDir,
+    allowedFileRoots: [home],
+    env: {},
+  });
+  db = state.db;
+});
+
+afterAll(() => {
+  globalThis.fetch = originalFetch;
+  for (const key of ENV_KEYS) {
+    if (previousEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = previousEnv[key];
+  }
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function member(subject: string): string {
+  return createInvitedUser(db, {
+    provider: "cloudflare_access",
+    issuer: TEAM,
+    subject,
+    role: "member",
+  }).user.id;
+}
+
+/** An active brokered row with no terminal in memory: what a session looks
+ *  like after a restart, before anyone attaches to it. */
+function recordedRow(id: string, userId: string, osUid: number): void {
+  recordTerminalSession(db, {
+    id,
+    actorUserId: userId,
+    cwd: process.env.HOME || "/tmp",
+    status: "active",
+    execKind: "brokered",
+    osUid,
+  });
+}
+
+function status(id: string): string | null {
+  const row = db
+    .query("SELECT status FROM terminal_sessions WHERE id = ?")
+    .get(id) as { status: string } | null;
+  return row?.status ?? null;
+}
+
+function revokedReasons(id: string): string[] {
+  return (
+    db
+      .query(
+        "SELECT reason FROM audit_events WHERE action = 'terminal.revoked' AND resource_id = ?",
+      )
+      .all(id) as Array<{ reason: string }>
+  ).map((row) => row.reason);
+}
+
+function scopeStopRows(userId: string) {
+  return db
+    .query(
+      "SELECT decision, reason, data_json FROM audit_events WHERE action = 'tmux_server.stop' AND resource_id = ?",
+    )
+    .all(userId) as Array<{ decision: string; reason: string; data_json: string }>;
+}
+
+async function as(sub: string, path: string, init: RequestInit = {}) {
+  const headers = new Headers(init.headers);
+  headers.set("cf-access-jwt-assertion", await signJwt(sub));
+  if (init.body) headers.set("content-type", "application/json");
+  return app.fetch(new Request(`http://deckterm.test${path}`, { ...init, headers }));
+}
+
+async function disable(userId: string): Promise<Response> {
+  return as(ownerSub, `/api/users/${userId}`, {
+    method: "PATCH",
+    body: JSON.stringify({ disabled: true }),
+  });
+}
+
+test("disable under isolation ends a recorded brokered session with nothing in memory and stops the scope", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  killCalls.length = 0;
+  killOutcome = async () => 0;
+  const alice = member("alice-sub");
+  createOsMapping(db, {
+    userId: alice,
+    osUsername: "dk-alice-x",
+    osUid: 61001,
+    osGid: 61001,
+    createdBy: "test",
+  });
+  recordedRow("term_alice_1", alice, 61001);
+  recordedRow("term_alice_2", alice, 61001);
+  const bob = member("bob-sub");
+  recordedRow("term_bob_1", bob, 61002);
+
+  const res = await disable(alice);
+  expect(res.status).toBe(200);
+
+  expect(status("term_alice_1")).toBe("ended");
+  expect(status("term_alice_2")).toBe("ended");
+  expect(revokedReasons("term_alice_1")).toEqual(["user_disabled"]);
+  expect(revokedReasons("term_alice_2")).toEqual(["user_disabled"]);
+  // Another person's session is not touched.
+  expect(status("term_bob_1")).toBe("active");
+  // The scope of the mapping's recorded uid is stopped, once.
+  // Review fix B4: this file runs the raw backend (TMUX_BACKEND=0), where each
+  // recorded session has a broker unit of its own; it is stopped first.
+  expect(killCalls).toEqual([
+    { session: "term_alice_1" },
+    { session: "term_alice_2" },
+    { tmuxServerUid: 61001 },
+  ]);
+  const stops = scopeStopRows(alice);
+  expect(stops.map((row) => [row.decision, row.reason])).toEqual([
+    ["allow", "user_disabled"],
+  ]);
+});
+
+test("account drift under isolation ends the recorded sessions and stops the scope of the recorded uid", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  killCalls.length = 0;
+  killOutcome = async () => 0;
+  const carol = member("carol-sub");
+  // The mapping records a uid the account does not have (a deleted and
+  // re-used account): the next use finds the drift and suspends the mapping.
+  const recordedUid = ME.uid + 40000;
+  createOsMapping(db, {
+    userId: carol,
+    osUsername: ME.name,
+    osUid: recordedUid,
+    osGid: ME.gid,
+    createdBy: "test",
+  });
+  recordedRow("term_carol_1", carol, recordedUid);
+
+  const res = await as(
+    "carol-sub",
+    `/api/browse?path=${encodeURIComponent(process.env.HOME || "/tmp")}`,
+  );
+  expect(res.status).toBe(403);
+  expect((await res.json()).reason).toBe("os_mapping_drift");
+
+  const mapping = db
+    .query("SELECT status, os_uid FROM user_os_mappings WHERE user_id = ?")
+    .get(carol) as { status: string; os_uid: number };
+  expect(mapping.status).toBe("suspended");
+  expect(status("term_carol_1")).toBe("ended");
+  expect(revokedReasons("term_carol_1")).toEqual(["os_mapping:os_mapping_drift"]);
+  expect(killCalls).toEqual([
+    { session: "term_carol_1" },
+    { tmuxServerUid: recordedUid },
+  ]);
+});
+
+test("mapping suspend under isolation ends recorded sessions and stops the scope once", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  killCalls.length = 0;
+  killOutcome = async () => 0;
+  const dave = member("dave-sub");
+  createOsMapping(db, {
+    userId: dave,
+    osUsername: "dk-dave-x",
+    osUid: 61004,
+    osGid: 61004,
+    createdBy: "test",
+  });
+  recordedRow("term_dave_1", dave, 61004);
+
+  const res = await as(ownerSub, `/api/os-mappings/${dave}/suspend`, {
+    method: "POST",
+    body: JSON.stringify({ reason: "test" }),
+  });
+  expect(res.status).toBe(200);
+  expect(status("term_dave_1")).toBe("ended");
+  expect(revokedReasons("term_dave_1")).toEqual(["os_mapping_suspended:test"]);
+  expect(killCalls).toEqual([
+    { session: "term_dave_1" },
+    { tmuxServerUid: 61004 },
+  ]);
+});
+
+test("a scope the broker cannot stop is never silent: rows stay active for a retry, an audit row and a log line say so", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  killCalls.length = 0;
+  const erin = member("erin-sub");
+  createOsMapping(db, {
+    userId: erin,
+    osUsername: "dk-erin-x",
+    osUid: 61005,
+    osGid: 61005,
+    createdBy: "test",
+  });
+  recordedRow("term_erin_1", erin, 61005);
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    // A non-zero exit (sudo refused, broker refused) and a thrown error both
+    // count as a failed stop.
+    killOutcome = async () => 1;
+    const res = await disable(erin);
+    expect(res.status).toBe(200);
+    // Hardening H1-3: after a failed stop the row stays as it was (a retry finds it).
+    expect(status("term_erin_1")).toBe("active");
+    expect(killCalls).toEqual([
+      { session: "term_erin_1" },
+      { tmuxServerUid: 61005 },
+    ]);
+    const stops = scopeStopRows(erin);
+    expect(stops.map((row) => [row.decision, row.reason])).toEqual([
+      ["deny", "scope_stop_failed"],
+    ]);
+    expect(JSON.parse(stops[0].data_json)).toMatchObject({
+      osUid: 61005,
+      revocationReason: "user_disabled",
+    });
+    const lines = errors.mock.calls.map((call) => call.join(" "));
+    expect(lines.filter((line) => line.includes(erin))).toHaveLength(1);
+
+    const frank = member("frank-sub");
+    createOsMapping(db, {
+      userId: frank,
+      osUsername: "dk-frank-x",
+      osUid: 61006,
+      osGid: 61006,
+      createdBy: "test",
+    });
+    recordedRow("term_frank_1", frank, 61006);
+    killOutcome = async () => {
+      throw new Error("spawn failed");
+    };
+    expect((await disable(frank)).status).toBe(200);
+    expect(status("term_frank_1")).toBe("active");
+    expect(scopeStopRows(frank).map((row) => row.reason)).toEqual([
+      "scope_stop_failed",
+    ]);
+  } finally {
+    errors.mockRestore();
+    killOutcome = async () => 0;
+  }
+});
+
+test("isolation off: disable makes no broker call and leaves recorded rows as they were", async () => {
+  delete process.env.DECKTERM_OS_ISOLATION;
+  killCalls.length = 0;
+  killOutcome = async () => 0;
+  const gina = member("gina-sub");
+  createOsMapping(db, {
+    userId: gina,
+    osUsername: "dk-gina-x",
+    osUid: 61007,
+    osGid: 61007,
+    createdBy: "test",
+  });
+  recordedRow("term_gina_1", gina, 61007);
+
+  const res = await disable(gina);
+  expect(res.status).toBe(200);
+  expect(killCalls).toEqual([]);
+  expect(status("term_gina_1")).toBe("active");
+  expect(revokedReasons("term_gina_1")).toEqual([]);
+  expect(scopeStopRows(gina)).toEqual([]);
+});
+
+test("a scope stop that times out is recorded as a failure with reason timeout", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  killCalls.length = 0;
+  const kim = member("kim-sub");
+  createOsMapping(db, {
+    userId: kim,
+    osUsername: "dk-kim-x",
+    osUid: 61008,
+    osGid: 61008,
+    createdBy: "test",
+  });
+  recordedRow("term_kim_1", kim, 61008);
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    killOutcome = async () => KILL_TIMED_OUT;
+    expect((await disable(kim)).status).toBe(200);
+    // Hardening H1-3: after a failed stop the row stays as it was (a retry finds it).
+    expect(status("term_kim_1")).toBe("active");
+    const stops = scopeStopRows(kim);
+    expect(stops.map((row) => row.reason)).toEqual(["scope_stop_failed"]);
+    expect(JSON.parse(stops[0].data_json).error).toBe("timeout");
+    expect(
+      errors.mock.calls.map((call) => call.join(" ")).filter((l) => l.includes(kim)),
+    ).toHaveLength(1);
+  } finally {
+    errors.mockRestore();
+    killOutcome = async () => 0;
+  }
+});
+
+// --- No re-map in place (slice I5 follow-up, operator decision) -------------
+
+function mappingRow(userId: string) {
+  return db
+    .query(
+      "SELECT os_username, os_uid, os_gid, status, updated_at FROM user_os_mappings WHERE user_id = ?",
+    )
+    .get(userId) as {
+    os_username: string;
+    os_uid: number;
+    os_gid: number;
+    status: string;
+    updated_at: string;
+  } | null;
+}
+
+function mapRequest(userId: string, osUsername: string): Promise<Response> {
+  return as(ownerSub, "/api/os-mappings", {
+    method: "POST",
+    body: JSON.stringify({ userId, osUsername }),
+  });
+}
+
+function createDenials(userId: string): string[] {
+  return (
+    db
+      .query(
+        "SELECT reason FROM audit_events WHERE action = 'os_mapping.create' AND decision = 'deny' AND resource_id = ?",
+      )
+      .all(userId) as Array<{ reason: string }>
+  ).map((row) => row.reason);
+}
+
+test("mapping a person who already has a mapping to another account is refused and changes nothing", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  standInAccounts.set("dk-map-one", { uid: 62001, gid: 62001 });
+  standInAccounts.set("dk-map-two", { uid: 62002, gid: 62002 });
+  const hana = member("hana-sub");
+  expect((await mapRequest(hana, "dk-map-one")).status).toBe(200);
+  recordedRow("term_hana_1", hana, 62001);
+  const before = mappingRow(hana);
+  killCalls.length = 0;
+
+  const other = await mapRequest(hana, "dk-map-two");
+  expect(other.status).toBe(409);
+  const body = await other.json();
+  expect(body.reason).toBe("mapping_exists");
+  expect(String(body.message).toLowerCase()).toContain("delete the existing mapping");
+  expect(mappingRow(hana)).toEqual(before);
+  expect(status("term_hana_1")).toBe("active");
+  expect(killCalls).toEqual([]);
+  expect(createDenials(hana)).toEqual(["mapping_exists"]);
+
+  // The same name whose account now has another uid (deleted and made again)
+  // is another account too.
+  standInAccounts.set("dk-map-one", { uid: 62011, gid: 62001 });
+  const recreated = await mapRequest(hana, "dk-map-one");
+  expect(recreated.status).toBe(409);
+  expect((await recreated.json()).reason).toBe("mapping_exists");
+  expect(mappingRow(hana)).toEqual(before);
+  standInAccounts.set("dk-map-one", { uid: 62001, gid: 62001 });
+
+  // The same refusal with isolation off: the route is the same in both modes.
+  delete process.env.DECKTERM_OS_ISOLATION;
+  expect((await mapRequest(hana, "dk-map-two")).status).toBe(409);
+  expect(mappingRow(hana)).toEqual(before);
+});
+
+test("saving the same account again stays accepted and keeps the same account", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  standInAccounts.set("dk-map-three", { uid: 62003, gid: 62003 });
+  const ivan = member("ivan-sub");
+  expect((await mapRequest(ivan, "dk-map-three")).status).toBe(200);
+  const again = await mapRequest(ivan, "dk-map-three");
+  expect(again.status).toBe(200);
+  const row = mappingRow(ivan);
+  expect([row?.os_username, row?.os_uid, row?.os_gid, row?.status]).toEqual([
+    "dk-map-three",
+    62003,
+    62003,
+    "active",
+  ]);
+  expect(createDenials(ivan)).toEqual([]);
+});
+
+test("after the mapping is deleted, the new account is accepted", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  standInAccounts.set("dk-map-four", { uid: 62004, gid: 62004 });
+  standInAccounts.set("dk-map-five", { uid: 62005, gid: 62005 });
+  const jana = member("jana-sub");
+  expect((await mapRequest(jana, "dk-map-four")).status).toBe(200);
+  expect((await mapRequest(jana, "dk-map-five")).status).toBe(409);
+
+  killCalls.length = 0;
+  const removed = await as(ownerSub, `/api/os-mappings/${jana}`, {
+    method: "DELETE",
+  });
+  expect(removed.status).toBe(200);
+  // The delete route is the audited path that stops the old account's scope.
+  expect(killCalls).toEqual([{ tmuxServerUid: 62004 }]);
+
+  expect((await mapRequest(jana, "dk-map-five")).status).toBe(200);
+  const row = mappingRow(jana);
+  expect([row?.os_username, row?.os_uid]).toEqual(["dk-map-five", 62005]);
+});
+
+// --- Review fixes B2 to B5 -----------------------------------------------------
+
+function mappingStatus(userId: string): string | null {
+  const row = db
+    .query("SELECT status FROM user_os_mappings WHERE user_id = ?")
+    .get(userId) as { status: string } | null;
+  return row?.status ?? null;
+}
+
+function deleteMapping(userId: string): Promise<Response> {
+  return as(ownerSub, `/api/os-mappings/${userId}`, { method: "DELETE" });
+}
+
+function auditRows(action: string, resourceId: string) {
+  return db
+    .query(
+      "SELECT decision, reason, data_json FROM audit_events WHERE action = ? AND resource_id = ? ORDER BY created_at, rowid",
+    )
+    .all(action, resourceId) as Array<{ decision: string; reason: string; data_json: string }>;
+}
+
+test("B2: delete blocks the mapping before its first broker call; a re-check during the delete fails and a row written meanwhile is ended", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  killCalls.length = 0;
+  killOutcome = async () => 0;
+  const lena = member("lena-sub");
+  // An eligible stand-in account, so a re-check on an active mapping passes.
+  standInAccounts.set("dk-map-lena", { uid: 61140, gid: 61140 });
+  createOsMapping(db, {
+    userId: lena,
+    osUsername: "dk-map-lena",
+    osUid: 61140,
+    osGid: 61140,
+    createdBy: "test",
+  });
+  const seen: Array<{ status: string | null; recheck?: { status: number; reason: string } }> = [];
+  onKill = async () => {
+    const entry: (typeof seen)[number] = { status: mappingStatus(lena) };
+    if (seen.length === 0) {
+      // A terminal create that is in flight runs this same resolver as its
+      // post-registration re-check: it must fail now.
+      const res = await as(
+        "lena-sub",
+        `/api/browse?path=${encodeURIComponent(process.env.HOME || "/tmp")}`,
+      );
+      entry.recheck = { status: res.status, reason: (await res.json()).reason };
+      // ...and a create that already recorded its row before the block.
+      recordedRow("term_lena_late", lena, 61140);
+    }
+    seen.push(entry);
+  };
+  try {
+    const res = await deleteMapping(lena);
+    expect(res.status).toBe(200);
+  } finally {
+    onKill = null;
+  }
+  expect(seen[0]).toEqual({
+    status: "suspended",
+    recheck: { status: 403, reason: "os_mapping_suspended" },
+  });
+  expect(status("term_lena_late")).toBe("ended");
+  expect(mappingStatus(lena)).toBeNull();
+  // First pass stops the scope; the second look finds the late row, stops its
+  // unit and the scope again.
+  expect(killCalls).toEqual([
+    { tmuxServerUid: 61140 },
+    { session: "term_lena_late" },
+    { tmuxServerUid: 61140 },
+  ]);
+});
+
+test("B3: a delete whose scope stop fails or times out keeps the mapping blocked and refuses; a later delete retries", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    for (const [i, code] of [1, KILL_TIMED_OUT].entries()) {
+      const sub = `mona${i}-sub`;
+      const mona = member(sub);
+      createOsMapping(db, {
+        userId: mona,
+        osUsername: `dk-mona${i}-x`,
+        osUid: 61100 + i,
+        osGid: 61100 + i,
+        createdBy: "test",
+      });
+      killCalls.length = 0;
+      killOutcome = async () => code;
+      const refused = await deleteMapping(mona);
+      expect(refused.status).toBe(409);
+      const body = await refused.json();
+      expect(body.reason).toBe("scope_stop_failed");
+      expect(String(body.message).toLowerCase()).toContain("could not be stopped");
+      expect(mappingStatus(mona)).toBe("suspended");
+      expect(
+        auditRows("os_mapping.delete", mona)
+          .filter((r) => r.decision === "deny")
+          .map((r) => r.reason),
+      ).toEqual(["scope_stop_failed"]);
+      expect(scopeStopRows(mona).map((r) => r.reason)).toEqual(["scope_stop_failed"]);
+      expect(JSON.parse(scopeStopRows(mona)[0].data_json).error).toBe(
+        code === KILL_TIMED_OUT ? "timeout" : "exit 1",
+      );
+
+      killOutcome = async () => 0;
+      expect((await deleteMapping(mona)).status).toBe(200);
+      expect(mappingStatus(mona)).toBeNull();
+    }
+  } finally {
+    errors.mockRestore();
+    killOutcome = async () => 0;
+  }
+});
+
+test("B3 pins: on a failed stop, suspend and disable keep the person blocked", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    killOutcome = async () => 1;
+    const nora = member("nora-sub");
+    createOsMapping(db, {
+      userId: nora,
+      osUsername: "dk-nora-x",
+      osUid: 61110,
+      osGid: 61110,
+      createdBy: "test",
+    });
+    const suspended = await as(ownerSub, `/api/os-mappings/${nora}/suspend`, {
+      method: "POST",
+      body: JSON.stringify({ reason: "test" }),
+    });
+    expect(suspended.status).toBe(200);
+    expect(mappingStatus(nora)).toBe("suspended");
+    expect(scopeStopRows(nora).map((r) => r.reason)).toEqual(["scope_stop_failed"]);
+
+    const olga = member("olga-sub");
+    createOsMapping(db, {
+      userId: olga,
+      osUsername: "dk-olga-x",
+      osUid: 61111,
+      osGid: 61111,
+      createdBy: "test",
+    });
+    expect((await disable(olga)).status).toBe(200);
+    const user = db.query("SELECT disabled FROM users WHERE id = ?").get(olga) as {
+      disabled: number;
+    };
+    expect(user.disabled).toBe(1);
+    expect(scopeStopRows(olga).map((r) => r.reason)).toEqual(["scope_stop_failed"]);
+  } finally {
+    errors.mockRestore();
+    killOutcome = async () => 0;
+  }
+});
+
+test("B4: a raw-mode session unit that cannot be stopped is recorded as a failure like the scope's", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  killCalls.length = 0;
+  killOutcome = async (target) =>
+    (target as { session?: string }).session === "term_pia_1" ? 71 : 0;
+  const pia = member("pia-sub");
+  createOsMapping(db, {
+    userId: pia,
+    osUsername: "dk-pia-x",
+    osUid: 61120,
+    osGid: 61120,
+    createdBy: "test",
+  });
+  recordedRow("term_pia_1", pia, 61120);
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    expect((await disable(pia)).status).toBe(200);
+    // Hardening H1-3: its unit stop failed, so the row stays active for a retry.
+    expect(status("term_pia_1")).toBe("active");
+    expect(killCalls).toEqual([{ session: "term_pia_1" }, { tmuxServerUid: 61120 }]);
+    const stops = scopeStopRows(pia);
+    expect(stops.map((r) => [r.decision, r.reason])).toEqual([
+      ["deny", "scope_stop_failed"],
+    ]);
+    expect(JSON.parse(stops[0].data_json).unitFailures).toEqual([
+      { session: "term_pia_1", error: "exit 71" },
+    ]);
+    expect(
+      errors.mock.calls.map((c) => c.join(" ")).filter((l) => l.includes(pia)),
+    ).toHaveLength(1);
+  } finally {
+    errors.mockRestore();
+    killOutcome = async () => 0;
+  }
+});
+
+test("B5: a row that cannot be marked ended is not counted, and the outcome is a failure, never allow", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  killCalls.length = 0;
+  killOutcome = async () => 0;
+  const rita = member("rita-sub");
+  createOsMapping(db, {
+    userId: rita,
+    osUsername: "dk-rita-x",
+    osUid: 61130,
+    osGid: 61130,
+    createdBy: "test",
+  });
+  recordedRow("term_rita_ok", rita, 61130);
+  recordedRow("term_rita_stuck", rita, 61130);
+  db.exec(`CREATE TRIGGER dk_refuse_end BEFORE UPDATE ON terminal_sessions
+    WHEN NEW.id = 'term_rita_stuck' AND NEW.status = 'ended'
+    BEGIN SELECT RAISE(ABORT, 'test: end refused'); END;`);
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    expect((await disable(rita)).status).toBe(200);
+    expect(status("term_rita_ok")).toBe("ended");
+    expect(status("term_rita_stuck")).toBe("active");
+    // The scope is still stopped.
+    expect(killCalls).toContainEqual({ tmuxServerUid: 61130 });
+    const stops = scopeStopRows(rita);
+    expect(stops.map((r) => [r.decision, r.reason])).toEqual([
+      ["deny", "session_record_failed"],
+    ]);
+    expect(JSON.parse(stops[0].data_json)).toMatchObject({
+      osUid: 61130,
+      endedSessions: 1,
+      recordFailures: 1,
+    });
+    expect(
+      errors.mock.calls.map((c) => c.join(" ")).filter((l) => l.includes(rita)),
+    ).toHaveLength(1);
+  } finally {
+    db.exec("DROP TRIGGER dk_refuse_end");
+    errors.mockRestore();
+  }
+});
+
+// --- Review fixes, second round -----------------------------------------------
+
+test("second round: a raw brokered terminal held in memory has its unit stopped on revocation, and a refused stop is recorded", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  const ownerId = (
+    db
+      .query("SELECT user_id FROM auth_identities WHERE id = 'ident_owner_team'")
+      .get() as { user_id: string }
+  ).user_id;
+  standInAccounts.set("dk-map-owner", { uid: 61150, gid: 61150 });
+  createOsMapping(db, {
+    userId: ownerId,
+    osUsername: "dk-map-owner",
+    osUid: 61150,
+    osGid: 61150,
+    createdBy: "test",
+  });
+  allowSpawn = true;
+  execAnswer = () => ({ code: 0, stdout: "", stderr: "" });
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const created = await as(ownerSub, "/api/terminals", {
+      method: "POST",
+      body: JSON.stringify({ cwd: process.env.HOME || "/tmp", cols: 80, rows: 24 }),
+    });
+    expect(created.status).toBe(200);
+    const id = (await created.json()).id as string;
+    // A raw brokered terminal: one broker unit named by the terminal id.
+    expect(spawnCalls.map((call) => (call as { session: string }).session)).toContain(id);
+    expect(
+      db.query("SELECT status, exec_kind FROM terminal_sessions WHERE id = ?").get(id),
+    ).toEqual({ status: "active", exec_kind: "brokered" });
+
+    killCalls.length = 0;
+    killOutcome = async (target) =>
+      (target as { session?: string }).session === id ? 71 : 0;
+    const suspended = await as(ownerSub, `/api/os-mappings/${ownerId}/suspend`, {
+      method: "POST",
+      body: JSON.stringify({ reason: "test" }),
+    });
+    expect(suspended.status).toBe(200);
+    // Hardening H1-3: its unit stop was refused, so the row stays active for a retry.
+    expect(status(id)).toBe("active");
+    // The unit of the terminal that was in memory is stopped through the
+    // broker, before the scope.
+    expect(killCalls).toEqual([{ session: id }, { tmuxServerUid: 61150 }]);
+    const stops = scopeStopRows(ownerId);
+    expect(stops.map((r) => [r.decision, r.reason])).toEqual([
+      ["deny", "scope_stop_failed"],
+    ]);
+    expect(JSON.parse(stops[0].data_json).unitFailures).toEqual([
+      { session: id, error: "exit 71" },
+    ]);
+    expect(
+      errors.mock.calls.map((c) => c.join(" ")).filter((l) => l.includes(ownerId)),
+    ).toHaveLength(1);
+  } finally {
+    errors.mockRestore();
+    allowSpawn = false;
+    execAnswer = () => ({ code: 1, stdout: "", stderr: "mocked" });
+    killOutcome = async () => 0;
+    db.query("DELETE FROM user_os_mappings WHERE user_id = ?").run(ownerId);
+  }
+});
+
+// --- Review fixes, third round: an account held by another person's mapping --
+
+function heldDenials(userId: string) {
+  return db
+    .query(
+      "SELECT data_json FROM audit_events WHERE action = 'os_mapping.create' AND decision = 'deny' AND reason = 'account_held' AND resource_id = ?",
+    )
+    .all(userId) as Array<{ data_json: string }>;
+}
+
+function mappingOf(userId: string) {
+  return db
+    .query(
+      "SELECT os_username, os_uid, status, suspend_reason, updated_at FROM user_os_mappings WHERE user_id = ?",
+    )
+    .get(userId);
+}
+
+test("third round: an account held by another person's suspended mapping is refused; the holder can still save it again", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  killOutcome = async () => 0;
+  standInAccounts.set("dk-map-held", { uid: 62100, gid: 62100 });
+  const pete = member("pete-sub");
+  const quinn = member("quinn-sub");
+  expect((await mapRequest(pete, "dk-map-held")).status).toBe(200);
+  const suspended = await as(ownerSub, `/api/os-mappings/${pete}/suspend`, {
+    method: "POST",
+    body: JSON.stringify({ reason: "test" }),
+  });
+  expect(suspended.status).toBe(200);
+  const peteBefore = mappingOf(pete);
+
+  for (const isolation of ["1", undefined]) {
+    if (isolation) process.env.DECKTERM_OS_ISOLATION = isolation;
+    else delete process.env.DECKTERM_OS_ISOLATION;
+    const res = await mapRequest(quinn, "dk-map-held");
+    expect(res.status).toBe(409);
+    const body = await res.json();
+    expect(body.reason).toBe("account_held");
+    expect(String(body.message).toLowerCase()).toContain("delete that mapping first");
+    expect(mappingOf(quinn)).toBeNull();
+    expect(mappingOf(pete)).toEqual(peteBefore);
+  }
+  const denials = heldDenials(quinn);
+  expect(denials).toHaveLength(2);
+  expect(JSON.parse(denials[0].data_json)).toMatchObject({
+    userId: quinn,
+    holderUserId: pete,
+    osUid: 62100,
+    holderStatus: "suspended",
+  });
+
+  // The holder saving the same account again works as today (it becomes
+  // active again after the full eligibility check).
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  const again = await mapRequest(pete, "dk-map-held");
+  expect(again.status).toBe(200);
+  expect((mappingOf(pete) as { status: string }).status).toBe("active");
+});
+
+test("third round: an account held by a mapping left blocked after a failed delete is refused until the delete succeeds", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  standInAccounts.set("dk-map-held2", { uid: 62101, gid: 62101 });
+  const rosa = member("rosa-sub");
+  const sam = member("sam-sub");
+  expect((await mapRequest(rosa, "dk-map-held2")).status).toBe(200);
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    killOutcome = async () => 1;
+    expect((await deleteMapping(rosa)).status).toBe(409);
+    expect(mappingOf(rosa)).toMatchObject({
+      status: "suspended",
+      suspend_reason: "os_mapping_deleting",
+    });
+    const refused = await mapRequest(sam, "dk-map-held2");
+    expect(refused.status).toBe(409);
+    expect((await refused.json()).reason).toBe("account_held");
+    expect(mappingOf(sam)).toBeNull();
+    expect(JSON.parse(heldDenials(sam)[0].data_json)).toMatchObject({
+      holderUserId: rosa,
+      osUid: 62101,
+    });
+
+    // Once the stop is proven and the mapping is deleted, the account is free.
+    killOutcome = async () => 0;
+    expect((await deleteMapping(rosa)).status).toBe(200);
+    expect((await mapRequest(sam, "dk-map-held2")).status).toBe(200);
+    expect(mappingOf(sam)).toMatchObject({ os_username: "dk-map-held2", os_uid: 62101, status: "active" });
+  } finally {
+    errors.mockRestore();
+    killOutcome = async () => 0;
+  }
+});
+
+// --- Hardening H1-4: a refused create stops what the broker started ----------
+
+test("H1-4: a raw brokered create refused after registration stops its broker unit (mapping suspended or person disabled meanwhile)", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  const ownerId = (
+    db
+      .query("SELECT user_id FROM auth_identities WHERE id = 'ident_owner_team'")
+      .get() as { user_id: string }
+  ).user_id;
+  standInAccounts.set("dk-map-h1", { uid: 61160, gid: 61160 });
+  allowSpawn = true;
+  execAnswer = () => ({ code: 0, stdout: "", stderr: "" });
+  killOutcome = async () => 0;
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  const cases: Array<[string, () => void, string]> = [
+    [
+      "mapping suspended",
+      () => suspendOsMapping(db, { userId: ownerId, reason: "test" }),
+      "os_mapping_postcheck",
+    ],
+    [
+      "person disabled",
+      () => setUserDisabled(db, { userId: ownerId, disabled: true }),
+      "user_disabled_postcheck",
+    ],
+  ];
+  try {
+    for (const [label, sideEffect, reason] of cases) {
+      createOsMapping(db, {
+        userId: ownerId,
+        osUsername: "dk-map-h1",
+        osUid: 61160,
+        osGid: 61160,
+        createdBy: "test",
+      });
+      killCalls.length = 0;
+      spawnCalls.length = 0;
+      // The revocation lands while the broker starts the shell.
+      onSpawn = sideEffect;
+      const res = await as(ownerSub, "/api/terminals", {
+        method: "POST",
+        body: JSON.stringify({ cwd: process.env.HOME || "/tmp", cols: 80, rows: 24 }),
+      });
+      onSpawn = null;
+      setUserDisabled(db, { userId: ownerId, disabled: false });
+      expect([label, res.status]).toEqual([label, 403]);
+      expect([label, (await res.json()).reason]).toEqual([label, reason]);
+      const id = (spawnCalls.at(-1) as { session: string }).session;
+      expect([label, killCalls.filter((t) => (t as { session?: string }).session === id)]).toEqual([
+        label,
+        [{ session: id }],
+      ]);
+      db.query("DELETE FROM user_os_mappings WHERE user_id = ?").run(ownerId);
+    }
+  } finally {
+    onSpawn = null;
+    setUserDisabled(db, { userId: ownerId, disabled: false });
+    errors.mockRestore();
+    allowSpawn = false;
+    execAnswer = () => ({ code: 1, stdout: "", stderr: "mocked" });
+    killOutcome = async () => 0;
+    db.query("DELETE FROM user_os_mappings WHERE user_id = ?").run(ownerId);
+  }
+});
+
+// --- Hardening H1-3, round 2: a delete repeats the stop itself ---------------
+
+test("round 2: a raw unit whose stop fails on the first delete is stopped by the second; the row stays active until then", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  const tess = member("tess-sub");
+  createOsMapping(db, {
+    userId: tess,
+    osUsername: "dk-tess-x",
+    osUid: 61170,
+    osGid: 61170,
+    createdBy: "test",
+  });
+  recordedRow("term_tess_1", tess, 61170);
+  let unitStops = false;
+  try {
+    killCalls.length = 0;
+    killOutcome = async (target) =>
+      (target as { session?: string }).session === "term_tess_1" && !unitStops ? 71 : 0;
+    const first = await deleteMapping(tess);
+    expect(first.status).toBe(409);
+    expect((await first.json()).reason).toBe("scope_stop_failed");
+    expect(status("term_tess_1")).toBe("active");
+    expect(mappingStatus(tess)).toBe("suspended");
+    expect(killCalls).toContainEqual({ session: "term_tess_1" });
+    expect(
+      auditRows("os_mapping.delete", tess)
+        .filter((r) => r.decision === "deny")
+        .map((r) => r.reason),
+    ).toEqual(["scope_stop_failed"]);
+
+    unitStops = true;
+    killCalls.length = 0;
+    const second = await deleteMapping(tess);
+    expect(second.status).toBe(200);
+    expect(killCalls).toEqual([{ session: "term_tess_1" }, { tmuxServerUid: 61170 }]);
+    expect(status("term_tess_1")).toBe("ended");
+    expect(revokedReasons("term_tess_1")).toEqual(["os_mapping_deleted"]);
+    expect(mappingStatus(tess)).toBeNull();
+  } finally {
+    errors.mockRestore();
+    killOutcome = async () => 0;
+  }
+});
+
+test("round 2 pin: with isolation off a delete still refuses up front while a brokered row is active", async () => {
+  delete process.env.DECKTERM_OS_ISOLATION;
+  killCalls.length = 0;
+  const uli = member("uli-sub");
+  createOsMapping(db, {
+    userId: uli,
+    osUsername: "dk-uli-x",
+    osUid: 61180,
+    osGid: 61180,
+    createdBy: "test",
+  });
+  recordedRow("term_uli_1", uli, 61180);
+  const res = await deleteMapping(uli);
+  expect(res.status).toBe(409);
+  expect((await res.json()).reason).toBe("live_brokered_sessions");
+  expect(killCalls).toEqual([]);
+  expect(status("term_uli_1")).toBe("active");
+  expect(mappingStatus(uli)).toBe("active");
+});

@@ -20,6 +20,10 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import {
+  buildTmuxSessionName,
+  resolveTmuxSessionNamespace,
+} from "../../backend/tmux-session-names.ts";
 import { Harness, PERSONAS, type BootMode } from "./harness.ts";
 
 const ALICE_HOME = "/home/dtalice";
@@ -609,6 +613,70 @@ describe("settings scoping", () => {
     const bobGet = await h.fetchAs(PERSONAS.bob, "/api/settings");
     expect(await bobGet.text()).not.toContain(marker);
   });
+});
+
+// ---------------------------------------------------------------------------
+// 14a · Broker protocol 3 (isolation plan I4). alice's tmux server was
+// started by the broker with DeckTerm's fixed options, and the reconnect pipe
+// is armed only when the pane reports none open, so it survives the many
+// attaches the describes above made. Runs before "mapping suspend", which
+// stops alice's server scope.
+// ---------------------------------------------------------------------------
+describe("broker protocol 3", () => {
+  test("a marker printed by alice's shell after attach reaches the server (pipe stays open)", async () => {
+    // The reconnect spool the server reads: the broker's capture folder for
+    // this tmux session, readable by the service account's group.
+    const port = new URL(h.baseUrl).port;
+    const sessionName = buildTmuxSessionName({
+      namespace: resolveTmuxSessionNamespace({ port }),
+      terminalId: aliceTermId,
+    });
+    const spool = `/var/lib/deckterm/capture/${sessionName}/pipe.log`;
+    const readSpool = () => {
+      try {
+        return readFileSync(spool, "utf8");
+      } catch {
+        return "";
+      }
+    };
+    // Printed values, not the typed text: the typed line holds "%s", the
+    // output holds the number.
+    const markers: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      const n = Math.floor(Math.random() * 1e9);
+      markers.push(`PIPE${n}OK`);
+      // Each call is a fresh attach of the same session.
+      await h.runInTerminal(
+        PERSONAS.alice,
+        aliceTermId,
+        `printf 'PIPE%sOK\\n' ${n}`,
+      );
+    }
+    const deadline = Date.now() + 10_000;
+    while (
+      Date.now() < deadline &&
+      !markers.every((marker) => readSpool().includes(marker))
+    ) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    const text = readSpool();
+    for (const marker of markers) expect(text).toContain(marker);
+  }, 60000);
+
+  test("alice's tmux server keeps more than 2,000 lines of history", async () => {
+    const out = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        aliceTermId,
+        "seq 1 3000; tmux display-message -p 'HL=#{history_limit} HS=#{history_size}'",
+        { settleMs: 6000 },
+      ),
+    );
+    const m = out.match(/HL=(\d+) HS=(\d+)/);
+    expect(m).not.toBeNull();
+    expect(Number(m![1])).toBe(10000);
+    expect(Number(m![2])).toBeGreaterThan(2000);
+  }, 60000);
 });
 
 // ---------------------------------------------------------------------------

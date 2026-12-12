@@ -90,6 +90,11 @@ export const AGENT_RESUME_RESERVATION_TTL_MS = 60_000;
 // user's home, so start-up can load it back and the mapping delete route can
 // revoke it after a restart. A new table, not columns (release driver rule).
 const OS_MAPPING_ROOTS_MIGRATION = 12;
+// Isolation plan slice I6: the binding written when a brokered terminal is
+// created (who, which account, which mapping version, which tmux session),
+// which start-up adoption (slice I7) compares against. A new table, not
+// columns (release driver rule).
+const BROKERED_SESSION_BINDINGS_MIGRATION = 13;
 // Company sign-in slice O3: the server-side sign-in sessions and the sign-ins
 // in progress (backend/services/auth-sessions.ts). Two new tables, nothing
 // added to an existing one (release driver rule). Number 13 belongs to the
@@ -536,6 +541,37 @@ export function migrateFoundationDb(db: Database): void {
     db.query(
       "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
     ).run(OS_MAPPING_ROOTS_MIGRATION, new Date().toISOString());
+  }
+
+  // Migration 13 (isolation plan I6): one binding per brokered terminal,
+  // written once after the post-registration re-check of the mapping. No
+  // foreign keys (release driver rule, as migrations 11 and 12); the
+  // retention sweep deletes a binding with its ended row, and a binding
+  // whose row is gone anyway is deleted here at start.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS brokered_session_bindings (
+      terminal_id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      os_username TEXT NOT NULL,
+      os_uid INTEGER NOT NULL,
+      os_gid INTEGER NOT NULL,
+      mapping_updated_at TEXT NOT NULL,
+      tmux_session_name TEXT NOT NULL,
+      tmux_session_created INTEGER NOT NULL,
+      broker_protocol INTEGER,
+      created_at TEXT NOT NULL
+    );
+
+    DELETE FROM brokered_session_bindings
+    WHERE terminal_id NOT IN (SELECT id FROM terminal_sessions);
+  `);
+  const bindingsExisting = db
+    .query("SELECT version FROM schema_migrations WHERE version = ?")
+    .get(BROKERED_SESSION_BINDINGS_MIGRATION);
+  if (!bindingsExisting) {
+    db.query(
+      "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+    ).run(BROKERED_SESSION_BINDINGS_MIGRATION, new Date().toISOString());
   }
 
   // Migration 14 (sign-in slice O3, design 5.1-5.3 and 5.6). Times are
@@ -2661,6 +2697,161 @@ export function reactivateOsMapping(
 
 export function deleteOsMapping(db: Database, userId: string): void {
   db.query("DELETE FROM user_os_mappings WHERE user_id = ?").run(userId);
+}
+
+/**
+ * The mapping's version: its `updated_at` exactly as stored. Every create,
+ * suspend and reactivate changes it, so a binding that recorded it shows
+ * whether the mapping is still the one a terminal was started under.
+ */
+export function getOsMappingVersion(
+  db: Database,
+  userId: string,
+): string | null {
+  const row = db
+    .query("SELECT updated_at FROM user_os_mappings WHERE user_id = ?")
+    .get(userId) as { updated_at: string } | null;
+  return row?.updated_at ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// Brokered session bindings (isolation plan slice I6, design 5.1). Written
+// once when a brokered terminal is created; read by start-up adoption
+// (slice I7), which adopts a session only when the person, the mapping (with
+// its version), the account and the exact tmux session (name and tmux's own
+// creation time) still match.
+// ---------------------------------------------------------------------------
+
+export type BrokeredSessionBinding = {
+  terminalId: string;
+  userId: string;
+  osUsername: string;
+  osUid: number;
+  osGid: number;
+  /** `user_os_mappings.updated_at` when the terminal was made, as stored. */
+  mappingUpdatedAt: string;
+  tmuxSessionName: string;
+  /** tmux `#{session_created}` (seconds since 1970) of that session. */
+  tmuxSessionCreated: number;
+  /** The protocol the start-up handshake read; null when it did not run. */
+  brokerProtocol: number | null;
+  createdAt: string;
+};
+
+/**
+ * Write the binding of a brokered terminal. One statement, so every guard is
+ * checked at the moment of writing: the session row is active, brokered,
+ * belongs to `userId` and runs under `osUid`; the person is not disabled;
+ * the mapping is active, names the same account, uid and gid, and still has
+ * the version `mappingUpdatedAt` the caller read before the spawn. Returns
+ * false (nothing written) when a guard fails or the creation time is not a
+ * positive whole number of seconds that is not in the future. A second write
+ * for the same terminal replaces nothing: the primary key makes it throw.
+ */
+export function recordBrokeredSessionBinding(
+  db: Database,
+  input: {
+    terminalId: string;
+    userId: string;
+    osUsername: string;
+    osUid: number;
+    osGid: number;
+    mappingUpdatedAt: string;
+    tmuxSessionName: string;
+    tmuxSessionCreated: number;
+    brokerProtocol: number | null;
+    now?: Date;
+  },
+): boolean {
+  const now = input.now || new Date();
+  const created = input.tmuxSessionCreated;
+  if (
+    !Number.isSafeInteger(created) ||
+    created < 1 ||
+    created > Math.floor(now.getTime() / 1000)
+  ) {
+    return false;
+  }
+  const result = db
+    .query(
+      `INSERT INTO brokered_session_bindings
+         (terminal_id, user_id, os_username, os_uid, os_gid, mapping_updated_at,
+          tmux_session_name, tmux_session_created, broker_protocol, created_at)
+       SELECT s.id, m.user_id, m.os_username, m.os_uid, m.os_gid, m.updated_at,
+              ?, ?, ?, ?
+         FROM terminal_sessions s
+         JOIN user_os_mappings m ON m.user_id = s.actor_user_id
+         JOIN users u ON u.id = m.user_id
+        WHERE s.id = ?
+          AND s.status = 'active'
+          AND s.exec_kind = 'brokered'
+          AND s.os_uid = m.os_uid
+          AND u.disabled = 0
+          AND m.user_id = ?
+          AND m.status = 'active'
+          AND m.os_username = ?
+          AND m.os_uid = ?
+          AND m.os_gid = ?
+          AND m.updated_at = ?`,
+    )
+    .run(
+      input.tmuxSessionName,
+      created,
+      input.brokerProtocol,
+      isoDate(now),
+      input.terminalId,
+      input.userId,
+      input.osUsername,
+      input.osUid,
+      input.osGid,
+      input.mappingUpdatedAt,
+    );
+  return result.changes === 1;
+}
+
+/**
+ * The binding of an ACTIVE session row, or null. The binding of an ended row
+ * stays in the table until the retention sweep deletes it with the row, but
+ * it is never returned here, so nothing reads it as a live session.
+ */
+export function getBrokeredSessionBinding(
+  db: Database,
+  terminalId: string,
+): BrokeredSessionBinding | null {
+  const row = db
+    .query(
+      `SELECT b.terminal_id, b.user_id, b.os_username, b.os_uid, b.os_gid,
+              b.mapping_updated_at, b.tmux_session_name, b.tmux_session_created,
+              b.broker_protocol, b.created_at
+         FROM brokered_session_bindings b
+         JOIN terminal_sessions s ON s.id = b.terminal_id
+        WHERE b.terminal_id = ? AND s.status = 'active'`,
+    )
+    .get(terminalId) as {
+    terminal_id: string;
+    user_id: string;
+    os_username: string;
+    os_uid: number;
+    os_gid: number;
+    mapping_updated_at: string;
+    tmux_session_name: string;
+    tmux_session_created: number;
+    broker_protocol: number | null;
+    created_at: string;
+  } | null;
+  if (!row) return null;
+  return {
+    terminalId: row.terminal_id,
+    userId: row.user_id,
+    osUsername: row.os_username,
+    osUid: row.os_uid,
+    osGid: row.os_gid,
+    mappingUpdatedAt: row.mapping_updated_at,
+    tmuxSessionName: row.tmux_session_name,
+    tmuxSessionCreated: row.tmux_session_created,
+    brokerProtocol: row.broker_protocol,
+    createdAt: row.created_at,
+  };
 }
 
 /**
