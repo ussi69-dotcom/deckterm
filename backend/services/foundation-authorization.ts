@@ -200,11 +200,14 @@ export function isOsIsolationEnabled(env: FoundationEnv): boolean {
 /** Actor sources whose identity is NOT server-verified must never select a
  *  unix account in isolation mode (B1 §1.2, invariant §7.3). Exported so
  *  execution surfaces can deny untrusted sources BEFORE resolving a cwd/root
- *  (so the deny is attributed to the trust boundary, not a path check). */
+ *  (so the deny is attributed to the trust boundary, not a path check).
+ *  "oidc" is server-verified (company sign-in design 6.4): DeckTerm itself
+ *  checked the issuer's signed ID token and holds the session server-side,
+ *  and its user is found only by the exact identity triple. */
 export function isTrustedActorSourceForIsolation(
   source: DeckTermActor["source"],
 ): boolean {
-  return source === "cloudflare_access";
+  return source === "cloudflare_access" || source === "oidc";
 }
 
 /** DeckTerm-protected paths a mapped account must not be able to write. */

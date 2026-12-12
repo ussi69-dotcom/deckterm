@@ -13,7 +13,13 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
-import { actorIdentityTriple, type DeckTermActor } from "./foundation-actors";
+import {
+  actorIdentityTriple,
+  isOidcObjectIdSubject,
+  type DeckTermActor,
+} from "./foundation-actors";
+import type { AuthSessionRevokeReason } from "./auth-sessions";
+import { oidcSignInRequested } from "./oidc-config";
 import {
   inspectMappedHome,
   osMappingProtectedPathsFor,
@@ -2264,12 +2270,50 @@ export class IdentityConflictError extends Error {
   }
 }
 
+/** An identity DeckTerm refuses to store (company sign-in, design 6.1): an
+ * "oidc" identity whose issuer is not the configured one or whose subject is
+ * not "oid:" + a lower-case GUID. */
+export class InvalidIdentityError extends Error {
+  constructor(message = "invalid identity") {
+    super(message);
+    this.name = "InvalidIdentityError";
+  }
+}
+
+/**
+ * The company sign-in issuer this server is configured with (design 6.2), or
+ * "" when company sign-in is not requested. The start-up check refuses any
+ * DECKTERM_OIDC_ISSUER that is not exactly the single-tenant issuer, so a
+ * running server compares against the validated value.
+ */
+function configuredOidcIssuer(env: FoundationEnv): string {
+  return oidcSignInRequested(env) ? (env.DECKTERM_OIDC_ISSUER ?? "") : "";
+}
+
+/** True when the triple is an "oidc" identity this server may store or look
+ * up: the configured issuer character for character, and an oid: subject. */
+function isAcceptedOidcTriple(
+  triple: { issuer: string; subject: string },
+  env: FoundationEnv,
+): boolean {
+  const issuer = configuredOidcIssuer(env);
+  return (
+    issuer !== "" &&
+    triple.issuer === issuer &&
+    isOidcObjectIdSubject(triple.subject)
+  );
+}
+
 /**
  * Invite a new user by canonical identity in one transaction. Throws
  * IdentityConflictError (leaving no orphan user row) if the (provider,
  * issuer, subject) triple already exists — collisions never merge rows.
  * Inviting as 'admin' sets multiuser_reviewed_at at creation time: the owner
  * explicitly chose the role, so it does not need a later §1.6 review.
+ * Provider 'oidc' (company sign-in, design 6.3) is accepted only with the
+ * configured issuer and an "oid:<lower-case GUID>" subject; anything else
+ * throws InvalidIdentityError before any row is written. The e-mail is
+ * display only.
  */
 export function createInvitedUser(
   db: Database,
@@ -2282,9 +2326,16 @@ export function createInvitedUser(
     role: "admin" | "member";
     now?: Date;
   },
+  env: FoundationEnv = process.env,
 ): { user: FoundationUser; identityId: string } {
   const now = opts.now || new Date();
   const timestamp = isoDate(now);
+
+  if (opts.provider === "oidc" && !isAcceptedOidcTriple(opts, env)) {
+    throw new InvalidIdentityError(
+      "an oidc identity needs the configured issuer and an oid:<object id> subject",
+    );
+  }
 
   const existing = db
     .query(
@@ -2842,8 +2893,14 @@ export function listWildcardGrantPrincipals(db: Database): Array<{
  *    than ever merging two identity rows.
  * 3. If no identity row exists at all, fall back to a grandfathered
  *    `users.id === actor.id` row (pre-B3 single-tenant installs) and lazily
- *    synthesize the identity row for it.
+ *    synthesize the identity row for it. A user row that holds an 'oidc'
+ *    identity is never reached this way (company sign-in, design 6.1).
  * 4. Otherwise the actor is unknown: returns null.
+ *
+ * An 'oidc' actor (company sign-in, design 6.1) uses step 1 only, and only
+ * when its issuer is the configured issuer character for character and its
+ * subject is "oid:<lower-case GUID>": no issuer-less row, no users.id
+ * fallback, no e-mail, and nothing is written.
  */
 export function resolveUserForActor(
   db: Database,
@@ -2854,6 +2911,21 @@ export function resolveUserForActor(
   identity: Omit<FoundationIdentity, "email"> & { email?: string | null };
 } | null {
   const triple = actorIdentityTriple(actor, env);
+
+  if (actor.source === "oidc") {
+    if (!isAcceptedOidcTriple(triple, env)) return null;
+    const row = db
+      .query(
+        `SELECT id, provider, issuer, provider_subject, user_id, email
+         FROM auth_identities
+         WHERE provider = 'oidc' AND issuer = ? AND provider_subject = ?`,
+      )
+      .get(triple.issuer, triple.subject) as IdentityRowRaw | null;
+    if (!row) return null;
+    const user = getFoundationUserById(db, row.user_id);
+    if (!user) return null;
+    return { user, identity: mapIdentityRow(row) };
+  }
 
   const exact = db
     .query(
@@ -2969,7 +3041,11 @@ export function resolveUserForActor(
   // check is needed here — the exact-triple lookup above already established
   // no row holds this triple.
   const userRow = db
-    .query("SELECT id FROM users WHERE id = ?")
+    .query(
+      `SELECT id FROM users WHERE id = ?
+         AND NOT EXISTS (SELECT 1 FROM auth_identities
+           WHERE user_id = users.id AND provider = 'oidc')`,
+    )
     .get(actor.id) as { id: string } | null;
   if (userRow) {
     const identityId = createId("ident");
@@ -3052,6 +3128,181 @@ export function userIdentitiesResolveToUser(
   }
 }
 
+/** A live pre-bootstrap session (slice O3: no user yet, not revoked, before
+ * its absolute and idle expiry) exists for this company sign-in identity. */
+function hasPendingOidcSession(
+  db: Database,
+  identity: { issuer: string; subject: string },
+  now: Date,
+): boolean {
+  const nowMs = now.getTime();
+  return Boolean(
+    db
+      .query(
+        `SELECT 1 FROM auth_sessions
+         WHERE user_id IS NULL AND revoked_at IS NULL
+           AND provider = 'oidc' AND issuer = ? AND subject = ?
+           AND expires_at > ? AND idle_expires_at > ?
+         LIMIT 1`,
+      )
+      .get(identity.issuer, identity.subject, nowMs, nowMs),
+  );
+}
+
+/** Company sign-in bootstrap refusals checked before the token is read
+ * (design 6.3): never by e-mail, only a signed-in person with the configured
+ * issuer and an oid: subject who has a live pre-bootstrap session. */
+function refuseOidcBootstrap(
+  state: FoundationState,
+  identity: { issuer: string; subject: string } | null | undefined,
+  env: FoundationEnv,
+  now: Date,
+): { ok: false; status: 400 | 403; error: string } | null {
+  if (
+    state.bootstrap.mode === "env_admin" ||
+    (env.DECKTERM_BOOTSTRAP_ADMIN_EMAIL ?? "").trim() !== ""
+  ) {
+    return {
+      ok: false,
+      status: 403,
+      error: "Bootstrap by e-mail address is refused with company sign-in",
+    };
+  }
+  if (!identity) {
+    return {
+      ok: false,
+      status: 403,
+      error: "Sign in with the company account before bootstrapping",
+    };
+  }
+  if (!isAcceptedOidcTriple(identity, env)) {
+    return { ok: false, status: 400, error: "Invalid company sign-in identity" };
+  }
+  if (!hasPendingOidcSession(state.db, identity, now)) {
+    return {
+      ok: false,
+      status: 403,
+      error: "No sign-in in progress for this person",
+    };
+  }
+  return null;
+}
+
+/**
+ * The company sign-in owner (design 5.3, 6.3), after the token was checked
+ * and used up. One immediate transaction: re-checks that there is still no
+ * owner and that the person's pre-bootstrap session is still live, writes the
+ * owner with a new opaque user_<hex> id and the full ('oidc', issuer,
+ * 'oid:<object id>') identity, and revokes every pre-bootstrap session: the
+ * person's own with reason "rotated" (slice O5 gives them a fresh session as
+ * the owner) and everybody else's with reason "bootstrap_complete", so nobody
+ * who was signing in at that moment stays half-signed-in.
+ */
+function finishOidcBootstrap({
+  state,
+  identity,
+  email,
+  bootstrapMode,
+  now,
+}: {
+  state: FoundationState;
+  identity: { issuer: string; subject: string };
+  email: string;
+  bootstrapMode: FoundationBootstrapStatus["mode"];
+  now: Date;
+}):
+  | { ok: true; user: { id: string; email: string } }
+  | { ok: false; status: 403 | 409; error: string } {
+  const db = state.db;
+  const timestamp = isoDate(now);
+  const nowMs = now.getTime();
+  const displayEmail = email || null;
+  const rotated: AuthSessionRevokeReason = "rotated";
+  const endedByBootstrap: AuthSessionRevokeReason = "bootstrap_complete";
+  const run = db.transaction(():
+    | { ok: true; user: { id: string; email: string } }
+    | { ok: false; status: 403 | 409; error: string } => {
+    if (foundationHasOwner(db)) {
+      return { ok: false, status: 409, error: "Bootstrap already complete" };
+    }
+    if (!hasPendingOidcSession(db, identity, now)) {
+      return {
+        ok: false,
+        status: 403,
+        error: "No sign-in in progress for this person",
+      };
+    }
+    const taken = db
+      .query(
+        `SELECT 1 FROM auth_identities
+         WHERE provider = 'oidc' AND issuer = ? AND provider_subject = ?`,
+      )
+      .get(identity.issuer, identity.subject);
+    if (taken) {
+      return { ok: false, status: 409, error: "Identity already exists" };
+    }
+    const userId = generateUserId();
+    db.query(
+      `INSERT INTO users (id, email, display_name, role, created_at, updated_at)
+       VALUES (?, ?, ?, 'owner', ?, ?)`,
+    ).run(userId, displayEmail, displayEmail, timestamp, timestamp);
+    db.query(
+      `INSERT INTO auth_identities
+        (id, provider, issuer, provider_subject, user_id, email, created_at, updated_at)
+       VALUES (?, 'oidc', ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      createId("ident"),
+      identity.issuer,
+      identity.subject,
+      userId,
+      displayEmail,
+      timestamp,
+      timestamp,
+    );
+    const ownSessions = db
+      .query(
+        `UPDATE auth_sessions SET revoked_at = ?, revoke_reason = ?
+         WHERE user_id IS NULL AND revoked_at IS NULL
+           AND provider = 'oidc' AND issuer = ? AND subject = ?`,
+      )
+      .run(nowMs, rotated, identity.issuer, identity.subject).changes;
+    const otherSessions = db
+      .query(
+        `UPDATE auth_sessions SET revoked_at = ?, revoke_reason = ?
+         WHERE user_id IS NULL AND revoked_at IS NULL`,
+      )
+      .run(nowMs, endedByBootstrap).changes;
+    writeAuditEvent(db, {
+      actorUserId: userId,
+      action: "bootstrap.admin.create",
+      resourceType: "server",
+      resourceId: "*",
+      decision: "allow",
+      reason: bootstrapMode,
+      data: {
+        email: displayEmail,
+        provider: "oidc",
+        issuer: identity.issuer,
+        subject: identity.subject,
+        ownSessionsRotated: ownSessions,
+        otherSessionsRevoked: otherSessions,
+      },
+      now,
+    });
+    return { ok: true, user: { id: userId, email } };
+  });
+  const result = run.immediate();
+  if (result.ok) {
+    state.bootstrap = {
+      bootstrapped: true,
+      mode: "complete",
+      tokenPath: null,
+      expectedEmail: null,
+    };
+  }
+  return result;
+}
+
 export async function bootstrapFirstAdmin({
   state,
   stateDir,
@@ -3059,6 +3310,7 @@ export async function bootstrapFirstAdmin({
   actorEmail,
   token,
   authIdentity,
+  oidcIdentity,
   env = process.env,
   now = new Date(),
 }: {
@@ -3071,15 +3323,30 @@ export async function bootstrapFirstAdmin({
     provider: string;
     providerSubject: string;
   } | null;
+  /** Company sign-in (design 6.3): the signed-in person's issuer and
+   * "oid:<object id>" subject, from their pre-bootstrap session. */
+  oidcIdentity?: { issuer: string; subject: string } | null;
   env?: FoundationEnv;
   now?: Date;
 }): Promise<
   | { ok: true; user: { id: string; email: string } }
-  | { ok: false; status: 400 | 403 | 410; error: string }
+  | { ok: false; status: 400 | 403 | 409 | 410; error: string }
 > {
   const bootstrapMode = state.bootstrap.mode;
+  // Company sign-in (design 5.3, 6.3; slice O4): when it is requested, the
+  // only way to the owner role is the setup token plus a signed-in person
+  // who has a pre-bootstrap session. Checked before the token is read, so a
+  // refused attempt never uses the token up.
+  const oidcPath = Boolean(oidcIdentity) || oidcSignInRequested(env);
   if (state.bootstrap.bootstrapped) {
+    if (oidcPath) {
+      return { ok: false, status: 409, error: "Bootstrap already complete" };
+    }
     return { ok: true, user: { id: actorUserId, email: actorEmail } };
+  }
+  if (oidcPath) {
+    const refusal = refuseOidcBootstrap(state, oidcIdentity, env, now);
+    if (refusal) return refusal;
   }
 
   if (state.bootstrap.mode === "env_admin") {
@@ -3154,6 +3421,16 @@ export async function bootstrapFirstAdmin({
       return { ok: false, status: 410, error: "Bootstrap token expired" };
     }
     await unlink(tokenPath).catch(() => {});
+  }
+
+  if (oidcPath && oidcIdentity) {
+    return finishOidcBootstrap({
+      state,
+      identity: oidcIdentity,
+      email: actorEmail,
+      bootstrapMode,
+      now,
+    });
   }
 
   const timestamp = isoDate(now);

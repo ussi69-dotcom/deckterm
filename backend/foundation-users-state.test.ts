@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { DeckTermActor } from "./services/foundation-actors";
 import {
   IdentityConflictError,
+  InvalidIdentityError,
   bootstrapFirstAdmin,
   createInvitedUser,
   getFoundationUserById,
@@ -1177,4 +1178,307 @@ test("an operator alert goes only to a user id whose sign-in the listing accepts
 
   // No such user: no alert.
   expect(userIdentitiesResolveToUser(state.db, "user_missing")).toBe(false);
+});
+
+
+// ---------------------------------------------------------------------
+// Company sign-in, slice O4 (design 6.1 and 10, invariant I1): an "oidc"
+// actor resolves only through the exact triple ('oidc', configured issuer,
+// 'oid:<object id>'). The five I1 cases, then the boundaries around them.
+// ---------------------------------------------------------------------
+
+const OIDC_TENANT = "0a1b2c3d-0000-4000-8000-00000000c0de";
+const OIDC_ISSUER = `https://login.microsoftonline.com/${OIDC_TENANT}/v2.0`;
+const OTHER_TENANT_ISSUER =
+  "https://login.microsoftonline.com/0a1b2c3d-0000-4000-8000-00000000beef/v2.0";
+const OIDC_ENV = {
+  DECKTERM_OIDC_REQUIRED: "1",
+  DECKTERM_OIDC_ISSUER: OIDC_ISSUER,
+};
+const OID_A = "1111aaaa-2222-4333-8444-55555555cafe";
+const OID_B = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+
+function oidcActor(overrides: Partial<DeckTermActor> = {}): DeckTermActor {
+  return {
+    id: "oidc_pending_1",
+    email: "person-a@example.test",
+    source: "oidc",
+    issuer: OIDC_ISSUER,
+    subject: `oid:${OID_A}`,
+    ...overrides,
+  };
+}
+
+async function oidcStateDb(prefix: string) {
+  const stateDir = await createTempDir(prefix);
+  const state = await initializeFoundationState({
+    stateDir,
+    allowedFileRoots: [],
+    env: {},
+    now: new Date("2026-12-12T08:00:00Z"),
+  });
+  return state.db;
+}
+
+function insertRawUser(db: Database, id: string, email: string | null) {
+  db.query(
+    `INSERT INTO users (id, email, display_name, role, created_at, updated_at)
+     VALUES (?, ?, ?, 'member', '2026-12-12T08:00:00Z', '2026-12-12T08:00:00Z')`,
+  ).run(id, email, email);
+}
+
+function insertRawIdentity(
+  db: Database,
+  row: { provider: string; issuer: string; subject: string; userId: string; email?: string },
+) {
+  db.query(
+    `INSERT INTO auth_identities
+      (id, provider, issuer, provider_subject, user_id, email, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, '2026-12-12T08:00:00Z', '2026-12-12T08:00:00Z')`,
+  ).run(
+    `ident_raw_${row.provider}_${row.issuer.length}_${row.subject}`,
+    row.provider,
+    row.issuer,
+    row.subject,
+    row.userId,
+    row.email ?? null,
+  );
+}
+
+function identityRows(db: Database) {
+  return db
+    .query(
+      "SELECT provider, issuer, provider_subject, user_id FROM auth_identities ORDER BY provider, provider_subject",
+    )
+    .all();
+}
+
+test("I1 (e-mail is never a lookup key): oidc e-mail changed keeps the same user", async () => {
+  const db = await oidcStateDb(".deckterm-o4-email-changed-");
+  const { user } = createInvitedUser(
+    db,
+    {
+      provider: "oidc",
+      issuer: OIDC_ISSUER,
+      subject: `oid:${OID_A}`,
+      email: "old-address@example.test",
+      role: "member",
+    },
+    OIDC_ENV,
+  );
+
+  const resolved = resolveUserForActor(
+    db,
+    oidcActor({ id: user.id, email: "new-address@example.test" }),
+    OIDC_ENV,
+  );
+  expect(resolved?.user.id).toBe(user.id);
+  expect(resolved?.identity).toMatchObject({
+    provider: "oidc",
+    issuer: OIDC_ISSUER,
+    subject: `oid:${OID_A}`,
+  });
+  db.close();
+});
+
+test("I1 (e-mail is never a lookup key): same e-mail, different oid is unknown", async () => {
+  const db = await oidcStateDb(".deckterm-o4-same-email-");
+  createInvitedUser(
+    db,
+    {
+      provider: "oidc",
+      issuer: OIDC_ISSUER,
+      subject: `oid:${OID_A}`,
+      email: "shared@example.test",
+      role: "member",
+    },
+    OIDC_ENV,
+  );
+  // A Cloudflare identity and a users row with the same e-mail do not help.
+  createInvitedUser(db, {
+    provider: "cloudflare_access",
+    issuer: "team.cloudflareaccess.com",
+    subject: OID_B,
+    email: "shared@example.test",
+    role: "member",
+  });
+  const before = identityRows(db);
+
+  expect(
+    resolveUserForActor(
+      db,
+      oidcActor({ email: "shared@example.test", subject: `oid:${OID_B}` }),
+      OIDC_ENV,
+    ),
+  ).toBeNull();
+  expect(identityRows(db)).toEqual(before);
+  db.close();
+});
+
+test("I1 (the resolver ignores issuer-less rows): issuer-less oidc row never matches", async () => {
+  const db = await oidcStateDb(".deckterm-o4-issuerless-");
+  insertRawUser(db, "user_0000000000a1", "person-a@example.test");
+  insertRawIdentity(db, {
+    provider: "oidc",
+    issuer: "",
+    subject: `oid:${OID_A}`,
+    userId: "user_0000000000a1",
+  });
+  insertRawUser(db, "user_0000000000a2", "person-a@example.test");
+  insertRawIdentity(db, {
+    provider: "oidc",
+    issuer: OTHER_TENANT_ISSUER,
+    subject: `oid:${OID_A}`,
+    userId: "user_0000000000a2",
+  });
+  const before = identityRows(db);
+
+  expect(resolveUserForActor(db, oidcActor(), OIDC_ENV)).toBeNull();
+  // No self-heal: the issuer-less row keeps its empty issuer.
+  expect(identityRows(db)).toEqual(before);
+  db.close();
+});
+
+test("I1 (no users.id fallback): users.id equal to subject never matches", async () => {
+  const db = await oidcStateDb(".deckterm-o4-usersid-");
+  insertRawUser(db, `oid:${OID_A}`, null);
+  insertRawUser(db, OID_A, null);
+  insertRawUser(db, "user_0000000000b1", null);
+
+  expect(resolveUserForActor(db, oidcActor(), OIDC_ENV)).toBeNull();
+  expect(
+    resolveUserForActor(db, oidcActor({ id: "user_0000000000b1" }), OIDC_ENV),
+  ).toBeNull();
+  // Nothing was synthesized for any of them.
+  expect(identityRows(db)).toEqual([]);
+  db.close();
+});
+
+test("I1 (the claim kind is part of the key): a sub-kind identity never matches an oid-kind one with the same value", async () => {
+  const db = await oidcStateDb(".deckterm-o4-claim-kind-");
+  insertRawUser(db, "user_0000000000c1", null);
+  insertRawIdentity(db, {
+    provider: "oidc",
+    issuer: OIDC_ISSUER,
+    subject: `sub:${OID_A}`,
+    userId: "user_0000000000c1",
+  });
+  insertRawUser(db, "user_0000000000c2", null);
+  insertRawIdentity(db, {
+    provider: "oidc",
+    issuer: OIDC_ISSUER,
+    subject: OID_A,
+    userId: "user_0000000000c2",
+  });
+
+  // oid: actor against the sub: row and the unprefixed row.
+  expect(resolveUserForActor(db, oidcActor(), OIDC_ENV)).toBeNull();
+  // An actor whose subject is not oid:<GUID> is refused even where a row
+  // holds that exact value.
+  expect(
+    resolveUserForActor(db, oidcActor({ subject: `sub:${OID_A}` }), OIDC_ENV),
+  ).toBeNull();
+  expect(
+    resolveUserForActor(db, oidcActor({ subject: OID_A }), OIDC_ENV),
+  ).toBeNull();
+  db.close();
+});
+
+test("an oidc actor is unknown when company sign-in is off or its issuer is not the configured one", async () => {
+  const db = await oidcStateDb(".deckterm-o4-issuer-pin-");
+  createInvitedUser(
+    db,
+    { provider: "oidc", issuer: OIDC_ISSUER, subject: `oid:${OID_A}`, role: "member" },
+    OIDC_ENV,
+  );
+  expect(resolveUserForActor(db, oidcActor(), OIDC_ENV)).not.toBeNull();
+
+  expect(resolveUserForActor(db, oidcActor(), {})).toBeNull();
+  expect(
+    resolveUserForActor(db, oidcActor(), {
+      DECKTERM_OIDC_ISSUER: OIDC_ISSUER,
+    }),
+  ).toBeNull();
+  expect(
+    resolveUserForActor(db, oidcActor(), {
+      ...OIDC_ENV,
+      DECKTERM_OIDC_ISSUER: `${OIDC_ISSUER}/`,
+    }),
+  ).toBeNull();
+  expect(
+    resolveUserForActor(db, oidcActor({ issuer: undefined }), OIDC_ENV),
+  ).toBeNull();
+  expect(
+    resolveUserForActor(
+      db,
+      oidcActor({ subject: `oid:${OID_A.toUpperCase()}` }),
+      OIDC_ENV,
+    ),
+  ).toBeNull();
+  db.close();
+});
+
+test("a Cloudflare or tunnel actor never resolves to a person who holds an oidc identity", async () => {
+  const db = await oidcStateDb(".deckterm-o4-cf-to-oidc-");
+  const { user } = createInvitedUser(
+    db,
+    {
+      provider: "oidc",
+      issuer: OIDC_ISSUER,
+      subject: `oid:${OID_A}`,
+      email: "person-a@example.test",
+      role: "member",
+    },
+    OIDC_ENV,
+  );
+  const before = identityRows(db);
+  const env = { ...OIDC_ENV, CF_ACCESS_TEAM_NAME: "team.cloudflareaccess.com" };
+
+  for (const actor of [
+    { id: user.id, email: "person-a@example.test", source: "cloudflare_access" },
+    { id: `oid:${OID_A}`, email: "person-a@example.test", source: "cloudflare_access" },
+    { id: user.id, email: user.id, source: "cloudflare_tunnel" },
+    { id: "person-a@example.test", email: "person-a@example.test", source: "cloudflare_tunnel" },
+  ] as DeckTermActor[]) {
+    expect(resolveUserForActor(db, actor, env)).toBeNull();
+  }
+  // No Cloudflare identity was synthesized for the oidc person.
+  expect(identityRows(db)).toEqual(before);
+  db.close();
+});
+
+test("createInvitedUser refuses oidc with an empty or foreign issuer or an unprefixed subject", async () => {
+  const db = await oidcStateDb(".deckterm-o4-invite-refusals-");
+  const refused: Array<[string, { issuer: string; subject: string }, Record<string, string>]> = [
+    ["empty issuer", { issuer: "", subject: `oid:${OID_A}` }, OIDC_ENV],
+    ["foreign issuer", { issuer: OTHER_TENANT_ISSUER, subject: `oid:${OID_A}` }, OIDC_ENV],
+    ["unprefixed subject", { issuer: OIDC_ISSUER, subject: OID_A }, OIDC_ENV],
+    ["sub: subject", { issuer: OIDC_ISSUER, subject: `sub:${OID_A}` }, OIDC_ENV],
+    ["upper-case GUID", { issuer: OIDC_ISSUER, subject: `oid:${OID_A.toUpperCase()}` }, OIDC_ENV],
+    ["not a GUID", { issuer: OIDC_ISSUER, subject: "oid:person-a" }, OIDC_ENV],
+    ["company sign-in off", { issuer: OIDC_ISSUER, subject: `oid:${OID_A}` }, {}],
+  ];
+  for (const [label, identity, env] of refused) {
+    expect(() =>
+      createInvitedUser(
+        db,
+        { provider: "oidc", ...identity, email: "person-a@example.test", role: "member" },
+        env,
+      ),
+    ).toThrow(InvalidIdentityError);
+    expect({ label, users: db.query("SELECT count(*) AS n FROM users").get() }).toEqual({
+      label,
+      users: { n: 0 },
+    });
+  }
+  expect(identityRows(db)).toEqual([]);
+
+  // The configured issuer with an oid: subject is accepted.
+  const { user } = createInvitedUser(
+    db,
+    { provider: "oidc", issuer: OIDC_ISSUER, subject: `oid:${OID_A}`, role: "member" },
+    OIDC_ENV,
+  );
+  expect(user.id).toMatch(/^user_[0-9a-f]{12}$/);
+  db.close();
 });

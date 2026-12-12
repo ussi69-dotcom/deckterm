@@ -74,6 +74,9 @@ export const AUTH_SESSION_REVOKE_REASONS = [
   "config_changed",
   "command_line",
   "rotated",
+  // The first owner was made (slice O4): the sign-ins that were waiting
+  // without a person at that moment end, so nobody stays half-signed-in.
+  "bootstrap_complete",
 ] as const;
 export type AuthSessionRevokeReason =
   (typeof AUTH_SESSION_REVOKE_REASONS)[number];

@@ -283,6 +283,27 @@ test("POST /api/users rejects provider 'oidc'", async () => {
   expect(body.reason).toBe("provider_not_supported");
 });
 
+test("POST /api/users with provider oidc outside OIDC mode is still provider_not_supported", async () => {
+  // Company sign-in slice O4: only a validated OIDC configuration (OIDC
+  // mode) opens adding by object ID. Requested in the environment but never
+  // validated by this server, the route answers exactly as before.
+  process.env.DECKTERM_OIDC_REQUIRED = "1";
+  process.env.DECKTERM_OIDC_ISSUER =
+    "https://login.microsoftonline.com/0a1b2c3d-0000-4000-8000-00000000c0de/v2.0";
+  try {
+    const { res, body } = await invite("member", "", {
+      provider: "oidc",
+      issuer: process.env.DECKTERM_OIDC_ISSUER,
+      objectId: "11111111-2222-4333-8444-555555555555",
+    });
+    expect(res.status).toBe(400);
+    expect(body.reason).toBe("provider_not_supported");
+  } finally {
+    delete process.env.DECKTERM_OIDC_REQUIRED;
+    delete process.env.DECKTERM_OIDC_ISSUER;
+  }
+});
+
 test("POST /api/users rejects an empty subject", async () => {
   const { res, body } = await invite("member", "");
   expect(res.status).toBe(400);
