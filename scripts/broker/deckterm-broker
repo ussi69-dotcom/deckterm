@@ -34,8 +34,10 @@ import re
 import resource
 import subprocess
 import secrets
+import socket
 import stat
 import struct
+import subprocess
 import sys
 import termios
 import time
@@ -611,9 +613,18 @@ def _t_fmt(tok):
 DISPLAY_MESSAGE_FORMATS = frozenset((
     "#{pane_pipe}",
     "#{alternate_on}",
-    "#{pane_current_path}\t#{window_width}\t#{window_height}\t#{pane_pid}"
-    "\t#{pane_current_command}",
+    # Fixed-shape fields first, the free-text path last (read whole).
+    "#{window_width}\t#{window_height}\t#{pane_pid}\t#{pane_current_path}",
+    # The other free-text field on its own.
+    "#{pane_current_command}",
 ))
+
+
+def tmux_format_literal(value):
+    """A value for a tmux argument that tmux expands as a format (new-session
+    -c, the pipe-pane command): every # doubled, so tmux prints it literally
+    and never runs a #(...) or expands a #{...} found in it."""
+    return value.replace("#", "##")
 
 # The options a per-user tmux server gets when the broker starts it (protocol
 # 3): the same values DeckTerm pins on its own tmux servers
@@ -714,8 +725,10 @@ def build_tmux_subcmd_argv(sub, operands, pw, cwd, cols, rows):
         # -c is IGNORED in favor of the broker's validated cwd; the shell is the
         # target's login shell from passwd, never a caller operand.
         shell = pw.pw_shell or "/bin/bash"
+        # tmux expands -c as a format: every # is doubled so the folder name
+        # arrives literally (a "#(...)" in it must never run).
         return ["new-session", "-d", "-s", name, "-x", str(x), "-y", str(y),
-                "-c", cwd, shell]
+                "-c", tmux_format_literal(cwd), shell]
     if sub in ("attach-session", "kill-session", "has-session"):
         f = _t_flags(operands, bool_flags=set(), value_flags={"-t": _t_name})
         if "-t" not in f:
@@ -1303,19 +1316,38 @@ def assemble_argv(cfg, profile, pw, cwd, cols, rows, extra_args, session,
                          value_flags={"-t": _t_name})
             if "-t" not in f:
                 die("pipe-pane requires -t <name>")
+            # tmux expands the pipe command as a format too.
             args = ["pipe-pane", "-o", "-t", f["-t"],
-                    "%s %s" % (helper, session)]
+                    "%s %s" % (tmux_format_literal(helper), session)]
         else:
             args = build_tmux_subcmd_argv(sub, operands, pw, cwd, cols, rows)
             if starts_server:
                 args = tmux_server_start_argv(args)
-        return [tmux, "-S", sock] + args
+        # -N: tmux must never start a server on its own (it would run outside
+        # the per-user scope). Only the broker's controlled start may.
+        if starts_server:
+            return [tmux, "-S", sock] + args
+        return [tmux, "-N", "-S", sock] + args
     die("profile kind not supported: %r" % kind)
 
 
 # --------------------------------------------------------------------------
 # Verbs.
 # --------------------------------------------------------------------------
+
+
+# How every scope the broker starts is stopped (isolation plan I4 review A7).
+# systemd's defaults would send SIGTERM, which an interactive shell ignores,
+# and wait 90 s before SIGKILL. Instead: SIGTERM and right after it SIGHUP
+# (shells and their jobs end on a hang-up), and SIGKILL after 3 s, inside the
+# 5 s the broker's own stop allows. KillMode stays the default (control-group:
+# the whole cgroup). Fixed strings, set after the profile's own properties so
+# the configuration cannot loosen them; nothing comes from the caller.
+SCOPE_STOP_PROPERTIES = (
+    "--property=TimeoutStopSec=3",
+    "--property=SendSIGHUP=yes",
+)
+UNDO_STOP_TIMEOUT_SEC = 10
 
 
 def systemd_run_scope(cfg, unit, profile, token):
@@ -1325,10 +1357,34 @@ def systemd_run_scope(cfg, unit, profile, token):
     runtime_max = profile.get("runtime_max_sec")
     if runtime_max:
         props += ["--property=RuntimeMaxSec=%s" % runtime_max]
+    props += list(SCOPE_STOP_PROPERTIES)
     return [
         systemd_run_path(cfg), "--scope", "--collect", "--quiet",
         "--unit=%s" % unit,
     ] + props + ["--", SELF_PATH, "__drop", "--token", token]
+
+
+def undo_controlled_start(cfg, unit):
+    """Stop the server scope this request has just started (still under the
+    start lock), bounded in time. (True, "") when systemctl stop succeeded,
+    else (False, why)."""
+    if not unit.startswith("deckterm-tmuxsrv-") or not unit.endswith(".scope"):
+        return False, "refusing to stop %r" % unit
+    systemctl = systemctl_path(cfg)
+    try:
+        res = subprocess.run(
+            [systemctl, "stop", unit],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            timeout=UNDO_STOP_TIMEOUT_SEC, close_fds=True, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "systemctl stop did not finish within %d s" % UNDO_STOP_TIMEOUT_SEC
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, "systemctl stop could not run (%s)" % exc
+    if res.returncode != 0:
+        return False, "systemctl stop exited %d" % res.returncode
+    return True, ""
 
 
 def do_spawn(cfg, args, is_exec):
@@ -1351,13 +1407,24 @@ def do_spawn(cfg, args, is_exec):
     # new-session/start-server for this uid) runs in the per-user server scope;
     # everything else — control ops AND subsequent new-sessions once the server
     # is already up — connects to the running server in an anonymous scope.
+    # Isolation plan I4 review (A1, A3): a server-starting request holds the
+    # per-uid start lock for its whole run, reads the scope with scope_state
+    # ("cannot tell" refuses), waits for its tmux, and the controlled start
+    # records the server it started. Every other tmux command carries -N, so
+    # tmux itself never starts a server.
     tmuxsrv_unit = "deckterm-tmuxsrv-%d.scope" % pw.pw_uid
-    wants_server = (
+    wants_server = bool(
         kind == "tmux"
         and args.profile_args
         and args.profile_args[0] in ("new-session", "start-server")
     )
-    server_already_up = wants_server and scope_active(cfg, tmuxsrv_unit)
+    server_already_up = False
+    if wants_server:
+        server_start_lock(cfg, pw.pw_uid)
+        state = scope_state(cfg, tmuxsrv_unit)
+        if state is None:
+            die("server_state_unknown: %s" % tmuxsrv_unit)
+        server_already_up = state
     starts_server = wants_server and not server_already_up
 
     if starts_server:
@@ -1380,15 +1447,6 @@ def do_spawn(cfg, args, is_exec):
         # dir; start-server has no pane to capture.
         if args.profile_args and args.profile_args[0] == "new-session":
             provision_capture_dir(cfg, args.session, pw.pw_uid)
-
-    argv = assemble_argv(
-        cfg, profile, pw, cwd, args.cols, args.rows, args.profile_args, args.session,
-        starts_server=starts_server,
-    )
-    # For tmux ops that aren't the server-spawning ones, run in an anonymous
-    # per-invocation scope (no persistent unit) so they end with the client.
-    if kind == "tmux" and unit.startswith("deckterm-%s" % args.session):
-        unit = "deckterm-%s-%s.scope" % (args.session, secrets.token_hex(4))
 
     # cwd model. PTY/tmux/fs run in `cwd` (chdir post-drop). git/search instead
     # take a granted ROOT + a relative subdir and resolve it fd-safely BENEATH the
@@ -1420,19 +1478,56 @@ def do_spawn(cfg, args, is_exec):
             child_env.pop("LINES", None)
     else:
         child_env = build_child_env(cfg, pw, args.cols, args.rows)
-    if kind == "tmux" and starts_server:
-        record_extra["ensure_socket_dirs"] = True
-    token = write_drop_record(
-        cfg, args.session, unit, pw, args.gid, groups, cwd, argv, child_env,
-        profile.get("nofile"), extra=record_extra,
-    )
 
-    _log(verb="exec" if is_exec else "spawn", session=args.session,
-         uid=pw.pw_uid, username=pw.pw_name, profile=args.profile,
-         unit=unit, verdict="allow")
+    def prepare(unit, starts):
+        argv = assemble_argv(
+            cfg, profile, pw, cwd, args.cols, args.rows, args.profile_args,
+            args.session, starts_server=starts,
+        )
+        # For tmux ops that aren't the server-spawning ones, run in an
+        # anonymous per-invocation scope (no persistent unit) so they end with
+        # the client.
+        if kind == "tmux" and unit.startswith("deckterm-%s" % args.session):
+            unit = "deckterm-%s-%s.scope" % (args.session, secrets.token_hex(4))
+        extra = dict(record_extra)
+        if kind == "tmux" and starts:
+            extra["ensure_socket_dirs"] = True
+        token = write_drop_record(
+            cfg, args.session, unit, pw, args.gid, groups, cwd, argv, child_env,
+            profile.get("nofile"), extra=extra,
+        )
+        _log(verb="exec" if is_exec else "spawn", session=args.session,
+             uid=pw.pw_uid, username=pw.pw_name, profile=args.profile,
+             unit=unit, verdict="allow")
+        return systemd_run_scope(cfg, unit, profile, token)
 
-    cmd = systemd_run_scope(cfg, unit, profile, token)
-    os.execv(cmd[0], cmd)  # absolute path; replace self; scope runs on our stdio
+    cmd = prepare(unit, starts_server)
+    if not wants_server:
+        os.execv(cmd[0], cmd)  # absolute path; replace self; scope runs on our stdio
+
+    rc = run_scope_command(cmd)
+    if not starts_server and rc != 0:
+        # The server this request was to join is gone (-N refused to start
+        # one): redo the controlled start, still under the lock, once the old
+        # scope is gone. Anything else that failed is returned as it is.
+        listener, _ = probe_socket_listener(cfg, pw)
+        if listener == "none":
+            wait_scope_inactive(cfg, tmuxsrv_unit)
+            starts_server = True
+            rc = run_scope_command(prepare(tmuxsrv_unit, True))
+    if starts_server and rc == 0 and not record_controlled_server(
+            cfg, pw, tmuxsrv_unit):
+        # Never leave a server nothing can prove (A8): undo the start under
+        # the same lock, then refuse.
+        stopped, why = undo_controlled_start(cfg, tmuxsrv_unit)
+        if stopped:
+            die("server_record_failed: the started tmux server could not be "
+                "identified as %s's own; the start was undone (scope stopped)"
+                % tmuxsrv_unit)
+        die("server_record_failed: the started tmux server could not be "
+            "identified as %s's own, and undoing the start failed: %s; the "
+            "unrecorded server may still run" % (tmuxsrv_unit, why))
+    return rc
 
 
 def _fchdir_beneath_root(root_abs, reldir):
@@ -1668,6 +1763,14 @@ def do_kill(cfg, args):
     if not unit.startswith("deckterm-") or not unit.endswith(".scope"):
         die("refusing to stop non-deckterm unit: %r" % unit)
     _log(verb="kill", unit=unit, verdict="allow")
+    if args.tmux_server:
+        # Remove the server record BEFORE the stop, never after: a controlled
+        # start waiting for this scope to end (wait_scope_inactive) can only
+        # write its new record once the scope is inactive, i.e. after this
+        # stop, so removing first can never delete that new record. A stop
+        # that then fails leaves a running server without a record, which
+        # reads as "cannot prove" (unknown), the safe side.
+        remove_server_record(cfg, int(args.uid))
     systemctl = systemctl_path(cfg)
     # A stop that does not finish in time is killed and judged like any other
     # failed stop (review fix B3): the broker answers before the server's own
@@ -1694,18 +1797,27 @@ def do_kill(cfg, args):
 
 
 # --------------------------------------------------------------------------
-# verify-server (protocol 3, isolation plan slice I4). Read-only facts about a
-# per-user tmux server, so the server can tell DeckTerm's own server (started
-# by this broker in deckterm-tmuxsrv-<uid>.scope, running as that uid) from one
-# the account started itself on the same socket. Takes two numbers, sends no
-# signal, starts nothing, and opens only /proc/<pid>/status and
-# /proc/<pid>/cgroup of the validated pid.
+# The per-user tmux server and its proof (protocol 3, isolation plan slice I4,
+# with the review fixes A1-A3). The broker alone starts a person's tmux server
+# (the "controlled start": first new-session/start-server, under a per-uid
+# lock, in deckterm-tmuxsrv-<uid>.scope). Right after it, the broker finds the
+# server itself, from the kernel: it connects to the per-uid socket and reads
+# the listener's credentials (SO_PEERCRED; tmux creates its socket in the
+# server process). It checks that process (uid, exact cgroup) and writes a
+# root-only record (pid, start time, boot id, unit) in its own registry folder.
+# verify-server later repeats the kernel read and compares it with the record;
+# it takes no pid from the caller.
 # --------------------------------------------------------------------------
 
 _DECIMAL_RE = re.compile(r"[1-9][0-9]{0,9}")
 VERIFY_UID_MAX = 2147483647
 # The kernel's highest possible pid (PID_MAX_LIMIT on 64-bit Linux).
 VERIFY_PID_MAX = 4194304
+LISTENER_TIMEOUT_SEC = 2.0
+START_LOCK_TIMEOUT_SEC = 30.0
+SCOPE_GONE_TIMEOUT_SEC = 5.0
+BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
+_BOOT_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 def _positive_decimal(tok, upper, label):
@@ -1732,18 +1844,43 @@ def status_real_uid(status):
     return None
 
 
-def _read_proc_status_cgroup(pid):
-    """(status text, cgroup text) of /proc/<pid>, both read through one
-    directory fd so they describe the same process even if the pid is reused
-    in between; None when the process is gone or anything cannot be read."""
+def unified_cgroup_path(cgroup):
+    """The process's path in the unified (v2) hierarchy: the `0::<path>`
+    line of /proc/<pid>/cgroup, the hierarchy systemd's ControlGroup names.
+    None when there is no such line (or more than one)."""
+    paths = [line[3:] for line in cgroup.splitlines() if line.startswith("0::")]
+    if len(paths) != 1 or not paths[0].startswith("/"):
+        return None
+    return paths[0]
+
+
+def stat_start_time(stat_text):
+    """Field 22 of /proc/<pid>/stat (start time in clock ticks after boot).
+    The command name (field 2) may hold spaces and parentheses, so fields are
+    counted after its last ')'. None when the text does not have that shape."""
+    end = stat_text.rfind(")")
+    if end < 0:
+        return None
+    rest = stat_text[end + 1:].split()
+    # rest[0] is field 3, so field 22 is rest[19].
+    if len(rest) < 20 or not re.fullmatch(r"[0-9]{1,20}", rest[19]):
+        return None
+    return int(rest[19])
+
+
+def read_process_facts(pid):
+    """{"real_uid", "cgroup", "start_time"} of /proc/<pid>, all read through
+    one directory fd so they describe one process even if the pid is reused;
+    None when the process is gone or anything cannot be read. A field that
+    cannot be parsed is None."""
     try:
         dfd = os.open("/proc/%d" % pid,
                       os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError:
+    except (OSError, TypeError):
         return None
     try:
-        texts = []
-        for name in ("status", "cgroup"):
+        texts = {}
+        for name in ("status", "cgroup", "stat"):
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
                          dir_fd=dfd)
             try:
@@ -1759,50 +1896,355 @@ def _read_proc_status_cgroup(pid):
                     chunks.append(chunk)
             finally:
                 os.close(fd)
-            texts.append(b"".join(chunks).decode("utf-8", "replace"))
-        return texts[0], texts[1]
+            texts[name] = b"".join(chunks).decode("utf-8", "replace")
+        return {
+            "real_uid": status_real_uid(texts["status"]),
+            "cgroup": unified_cgroup_path(texts["cgroup"]),
+            "start_time": stat_start_time(texts["stat"]),
+        }
     except (OSError, ValueError):
         return None
     finally:
         os.close(dfd)
 
 
-def verify_server_facts(cfg, uid, pid, read_proc=None):
-    """The three facts verify-server answers, each true or false. scope_active
-    comes from systemd; when systemd cannot tell, the request is refused (exit
-    71) rather than answered false, because false is read as proof that the
-    server is gone. The process facts are false when no pid was given, or when
-    the process vanished or could not be read."""
+def unit_control_group(cfg, unit):
+    """The unit's ControlGroup as the SYSTEM manager reports it (systemctl
+    talks to the system manager when run as root), e.g.
+    /system.slice/deckterm-tmuxsrv-1003.scope. None when it cannot tell."""
+    systemctl = systemctl_path(cfg)
+    try:
+        res = subprocess.run(
+            [systemctl, "show", "--property=ControlGroup", "--value", unit],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            timeout=SYSTEMCTL_QUERY_TIMEOUT_S, close_fds=True, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    value = res.stdout.decode("utf-8", "replace").strip()
+    if not value.startswith("/") or "\n" in value:
+        return None
+    return value
+
+
+def read_boot_id():
+    try:
+        with open(BOOT_ID_PATH, "r") as fh:
+            value = fh.read().strip()
+    except OSError:
+        return None
+    return value if _BOOT_ID_RE.fullmatch(value) else None
+
+
+def probe_socket_listener(cfg, pw):
+    """Who listens on the per-uid tmux socket, read from the kernel.
+
+    Returns ("found", (pid, uid)), ("none", None) when there is no home, no
+    socket or nothing listens on it, or (None, None) when it cannot tell.
+
+    What is followed and what is not: the home folder itself is opened as the
+    password database names it, following links (its parents belong to root,
+    and a home reached through a root-made link such as /home -> /srv/home is
+    normal); it must be a directory. Inside it nothing is followed: ".deckterm"
+    and "tmux" are opened with O_NOFOLLOW and must be folders owned by the uid
+    with mode 0700 (the person owns them), and the socket is opened with
+    O_NOFOLLOW and must be a socket owned by the uid. The connect goes to that
+    very inode through /proc/self/fd/<O_PATH fd>, never to the path again. It
+    only connects and reads SO_PEERCRED: nothing is sent, time is bounded."""
+    sock_name = os.path.basename(user_socket_path(cfg, pw))
+    if not os.path.isabs(pw.pw_dir or ""):
+        return None, None
+    fds = []
+    try:
+        try:
+            home = os.open(pw.pw_dir, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return "none", None
+        except OSError:
+            return None, None
+        fds.append(home)
+        if not stat.S_ISDIR(os.fstat(home).st_mode):
+            return None, None
+        dirfd = home
+        for part in (".deckterm", "tmux"):
+            try:
+                nfd = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+                              | os.O_CLOEXEC, dir_fd=dirfd)
+            except FileNotFoundError:
+                return "none", None
+            except OSError:
+                return None, None
+            fds.append(nfd)
+            dirfd = nfd
+            st = os.fstat(nfd)
+            if st.st_uid != pw.pw_uid or stat.S_IMODE(st.st_mode) != 0o700:
+                return None, None
+        try:
+            sfd = os.open(sock_name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC,
+                          dir_fd=dirfd)
+        except FileNotFoundError:
+            return "none", None
+        except OSError:
+            return None, None
+        fds.append(sfd)
+        st = os.fstat(sfd)
+        if not stat.S_ISSOCK(st.st_mode) or st.st_uid != pw.pw_uid:
+            return None, None
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+        try:
+            conn.settimeout(LISTENER_TIMEOUT_SEC)
+            try:
+                conn.connect("/proc/self/fd/%d" % sfd)
+            except ConnectionRefusedError:
+                return "none", None
+            except OSError:
+                return None, None
+            raw = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                  struct.calcsize("iII"))
+            pid, uid, _gid = struct.unpack("iII", raw)
+        finally:
+            conn.close()
+        if pid <= 0:
+            return None, None
+        return "found", (pid, uid)
+    except OSError:
+        return None, None
+    finally:
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _server_record_path(cfg, uid):
+    return os.path.join(registry_dir(cfg), "tmuxsrv-%d.json" % uid)
+
+
+def write_server_record(cfg, uid, record):
+    """Write the record atomically (temporary file, then rename). Raises on
+    any failure, after removing a temporary file it left behind."""
+    d = _registry_ready(cfg)
+    final = os.path.join(d, "tmuxsrv-%d.json" % uid)
+    tmp = "%s.tmp-%s" % (final, secrets.token_hex(4))
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                     | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump(record, fh, sort_keys=True)
+        os.rename(tmp, final)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def read_server_record(cfg, uid):
+    """("absent", None), ("present", record) or (None, None) when it cannot
+    tell. The record must be a regular file owned by the broker's own user
+    (root), writable by nobody else, for this uid and its scope."""
+    path = _server_record_path(cfg, uid)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return "absent", None
+    except OSError:
+        return None, None
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
+                or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            return None, None
+        data = os.read(fd, 65536)
+        record = json.loads(data.decode("utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    finally:
+        os.close(fd)
+    if (not isinstance(record, dict) or record.get("uid") != uid
+            or record.get("unit") != "deckterm-tmuxsrv-%d.scope" % uid
+            or not isinstance(record.get("pid"), int)
+            or not isinstance(record.get("start_time"), int)
+            or not isinstance(record.get("boot_id"), str)):
+        return None, None
+    return "present", record
+
+
+def remove_server_record(cfg, uid):
+    try:
+        os.unlink(_server_record_path(cfg, uid))
+    except OSError:
+        pass
+
+
+def record_controlled_server(cfg, pw, unit):
+    """After a controlled start: find the listener from the kernel, check it
+    is this uid's process in exactly this unit's cgroup, and record it. False
+    when any of that cannot be read or does not hold (no record is written)."""
+    listener, cred = probe_socket_listener(cfg, pw)
+    if listener != "found":
+        return False
+    pid, peer_uid = cred
+    facts = read_process_facts(pid)
+    control_group = unit_control_group(cfg, unit)
+    boot_id = read_boot_id()
+    if facts is None or control_group is None or boot_id is None:
+        return False
+    if (peer_uid != pw.pw_uid or facts["real_uid"] != pw.pw_uid
+            or facts["cgroup"] != control_group or facts["start_time"] is None):
+        return False
+    try:
+        write_server_record(cfg, pw.pw_uid, {
+            "uid": pw.pw_uid,
+            "pid": pid,
+            "start_time": facts["start_time"],
+            "boot_id": boot_id,
+            "unit": unit,
+            "written_at": int(time.time()),
+        })
+    except (OSError, ValueError, SystemExit):
+        # A record that cannot be written (folder full, read-only, gone or
+        # refused by _registry_ready) is "could not record": the caller then
+        # undoes the start (A8) instead of leaving an unprovable server.
+        return False
+    _log(verb="tmux-server-record", uid=pw.pw_uid, pid=pid, unit=unit,
+         verdict="allow")
+    return True
+
+
+def server_start_lock(cfg, uid):
+    """The per-uid start lock (a root-only file in the registry folder), held
+    until this broker process exits. Bounded wait."""
+    d = _registry_ready(cfg)
+    path = os.path.join(d, "tmuxsrv-%d.lock" % uid)
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600)
+    except OSError as exc:
+        die("server_lock_unavailable: %s" % exc)
+    deadline = time.monotonic() + START_LOCK_TIMEOUT_SEC
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                die("server_lock_timeout for uid %d" % uid)
+            time.sleep(0.05)
+
+
+def run_scope_command(cmd):
+    """Run the systemd-run command and wait for it (instead of exec), so the
+    broker can act on the result. Returns its exit code (128+n for signal n)."""
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.execv(cmd[0], cmd)
+        finally:
+            os._exit(127)
+    _, status = os.waitpid(pid, 0)
+    code = os.waitstatus_to_exitcode(status)
+    return code if code >= 0 else 128 - code
+
+
+def wait_scope_inactive(cfg, unit):
+    """Wait (bounded) until systemd says the scope is no longer active, so a
+    controlled start can create it again. Refuses when it stays active or
+    systemd cannot tell."""
+    deadline = time.monotonic() + SCOPE_GONE_TIMEOUT_SEC
+    while True:
+        state = scope_state(cfg, unit)
+        if state is False:
+            return
+        # "Cannot tell" is also what a scope on its way down reads as
+        # (deactivating, the last processes not yet gone), so it is waited out
+        # like "active" and refused only when the time is up.
+        if time.monotonic() >= deadline:
+            if state is None:
+                die("server_state_unknown: %s" % unit)
+            die("server_gone_scope_active: %s has no tmux server" % unit)
+        time.sleep(0.1)
+
+
+def verify_server_facts(cfg, uid):
+    """What verify-server answers. scope_active comes from systemd; when
+    systemd cannot tell, the request is refused (exit 71). Every other fact is
+    true, false, or null (cannot tell). server_proven is true only when the
+    scope is active, the socket's listener (from the kernel) runs as the uid
+    in exactly the unit's cgroup, and it is the process this broker recorded
+    at the controlled start in this boot (same pid and start time). It is
+    false when something was read and does not hold (including no record, or
+    a record of another boot), and null when something could not be read."""
     unit = "deckterm-tmuxsrv-%d.scope" % uid
     active = scope_state(cfg, unit)
     if active is None:
         die("verify-server: scope_state_unknown for %s" % unit)
-    uid_matches = False
-    in_scope = False
-    if pid is not None:
-        texts = (read_proc or _read_proc_status_cgroup)(pid)
-        if texts is not None:
-            status, cgroup = texts
-            uid_matches = status_real_uid(status) == uid
-            in_scope = unit in cgroup_path_components(cgroup)
-    return {
+    out = {
         "uid": uid,
-        "pid": pid,
         "scope_active": bool(active),
-        "process_uid_matches": bool(uid_matches),
-        "process_in_scope": bool(in_scope),
+        "listener_pid": None,
+        "process_uid_matches": None,
+        "process_in_scope": None,
+        "record_present": None,
+        "record_boot_matches": None,
+        "process_is_recorded": None,
+        "server_proven": None,
     }
+    if not active:
+        out["server_proven"] = False
+        return out
+    try:
+        pw = pwd.getpwuid(uid)
+    except KeyError:
+        return out
+    listener, cred = probe_socket_listener(cfg, pw)
+    if listener != "found":
+        return out
+    pid, peer_uid = cred
+    out["listener_pid"] = pid
+    facts = read_process_facts(pid)
+    control_group = unit_control_group(cfg, unit)
+    boot_id = read_boot_id()
+    record_state, record = read_server_record(cfg, uid)
+    if facts is not None and facts["real_uid"] is not None:
+        out["process_uid_matches"] = peer_uid == uid and facts["real_uid"] == uid
+    if facts is not None and facts["cgroup"] is not None and control_group:
+        out["process_in_scope"] = facts["cgroup"] == control_group
+    if record_state == "absent":
+        out["record_present"] = False
+    elif record_state == "present":
+        out["record_present"] = True
+        if boot_id is not None:
+            out["record_boot_matches"] = record["boot_id"] == boot_id
+        if facts is not None and facts["start_time"] is not None:
+            out["process_is_recorded"] = (
+                record["pid"] == pid and record["start_time"] == facts["start_time"])
+    checks = [out[k] for k in ("process_uid_matches", "process_in_scope",
+                               "record_present", "record_boot_matches",
+                               "process_is_recorded")]
+    if any(v is False for v in checks):
+        out["server_proven"] = False
+    elif all(v is True for v in checks):
+        out["server_proven"] = True
+    return out
 
 
 def do_verify_server(cfg, args):
     uid = _positive_decimal(args.uid, VERIFY_UID_MAX, "--uid")
     if uid < int(cfg.get("min_uid", 1000)):
         die("verify-server: --uid below min_uid")
-    pid = None
+    # A --pid is still parsed (and must be well-formed) but plays no part:
+    # the listener's pid comes from the kernel, never from the caller.
     if args.pid is not None:
-        pid = _positive_decimal(args.pid, VERIFY_PID_MAX, "--pid")
-    facts = verify_server_facts(cfg, uid, pid)
-    _log(verb="verify-server", uid=uid, pid=pid, verdict="allow")
+        _positive_decimal(args.pid, VERIFY_PID_MAX, "--pid")
+    facts = verify_server_facts(cfg, uid)
+    _log(verb="verify-server", uid=uid, proven=facts["server_proven"],
+         verdict="allow")
     sys.stdout.write(json.dumps(facts, sort_keys=True, separators=(",", ":")) + "\n")
     return 0
 
@@ -1925,8 +2367,9 @@ def main(argv):
     if args.verb in ("spawn", "exec"):
         # spawn keeps stdio (PTY handed by server); close only >2.
         sanitize_process()
-        do_spawn(_CONFIG, args, is_exec=(args.verb == "exec"))
-        return 0  # unreachable (execvp)
+        # Returns only for a server-starting tmux request, which waits for
+        # its tmux (start lock, server record); everything else execs.
+        return do_spawn(_CONFIG, args, is_exec=(args.verb == "exec"))
 
     sanitize_process()
     if args.verb == "kill":
