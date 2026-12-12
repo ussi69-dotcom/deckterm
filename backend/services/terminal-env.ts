@@ -53,6 +53,12 @@ export const TERMINAL_ENV_DENY_LIST: readonly TerminalEnvDenyEntry[] =
       reason:
         "Cloudflare Access JWT validation config (audience tag, team, required flag, any secret): service-only auth material.",
     },
+    {
+      match: "DECKTERM_OIDC_",
+      kind: "prefix",
+      reason:
+        "Company sign-in (OIDC) config: issuer, tenant, client ID, redirect URI and the paths of the client key and certificate. The key itself is never in the environment, but a shell must not learn where it is or which app registration it signs for.",
+    },
     // --- All other DeckTerm service configuration ---------------------------
     {
       match: "DECKTERM_",

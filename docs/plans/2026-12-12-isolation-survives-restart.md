@@ -311,4 +311,7 @@ does not change, because it runs with isolation off.
   mapping is backfilled whatever its status; the mapping route checks and provisions the home's real path. Open
   follow-ups: a mapping suspended across a restart gets its home back only at the next start after it is
   reactivated; the delete route's second source (the account's current home) compares paths as written, so a home
-  behind a linked parent is found only through its record. The new restart case runs only in CI.
+  behind a linked parent is found only through its record. The new restart case runs only in CI: its first run
+  failed on its last line (it expected one `os_mapping.create` audit row where one mapping writes two) while
+  everything it is about passed; with the count taken before and after the restart, the suite ran 61 cases with
+  none failing.

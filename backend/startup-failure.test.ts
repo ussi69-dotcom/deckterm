@@ -5,6 +5,9 @@ import net from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { initializeFoundationState } from "./services/foundation-state";
+import { existsSync } from "node:fs";
+import { writeFile as writeOidcFile } from "node:fs/promises";
+import { createTestClientCredential } from "./oidc-test-issuer";
 
 const childProcesses = new Set<Bun.Subprocess>();
 const tempStateDirs: string[] = [];
@@ -668,3 +671,125 @@ for (const [label, extra] of [
     expect(output).toContain("(value not shown)");
   });
 }
+
+// Company sign-in plan, slice O1: the OIDC check runs next to the
+// configuration check, before the port opens and the foundation state exists.
+
+/** Every company sign-in setting, pinned so neither the parent shell nor the
+ * repository .env can leak one into the child. */
+function pinnedOidcEnv(values: Record<string, string> = {}): Record<string, string> {
+  return {
+    DECKTERM_OIDC_REQUIRED: "",
+    DECKTERM_OIDC_PROFILE: "",
+    DECKTERM_OIDC_ISSUER: "",
+    DECKTERM_OIDC_TENANT_ID: "",
+    DECKTERM_OIDC_CLIENT_ID: "",
+    DECKTERM_OIDC_CLIENT_KEY_FILE: "",
+    DECKTERM_OIDC_CLIENT_CERT_FILE: "",
+    DECKTERM_OIDC_REDIRECT_URI: "",
+    DECKTERM_OIDC_DEV_ALLOW_HTTP: "",
+    DECKTERM_SESSION_MAX_HOURS: "",
+    DECKTERM_SESSION_IDLE_MINUTES: "",
+    DECKTERM_BOOTSTRAP_ADMIN_EMAIL: "",
+    ...values,
+  };
+}
+
+async function runUntilExit(
+  env: Record<string, string | undefined>,
+): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
+  const child = Bun.spawn(["bun", "run", "backend/index.ts"], {
+    cwd: process.cwd(),
+    env,
+    stderr: "pipe",
+    stdout: "pipe",
+  });
+  childProcesses.add(child);
+  const exitCode = await Promise.race([
+    child.exited,
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
+  ]);
+  if (exitCode === null) {
+    // Still running: it started, which is the failure these tests look for.
+    child.kill();
+    await child.exited.catch(() => {});
+  }
+  childProcesses.delete(child);
+  const stdout = await new Response(child.stdout).text();
+  const stderr = await new Response(child.stderr).text();
+  return { exitCode, stdout, stderr };
+}
+
+test("OIDC with DECKTERM_LEGACY_NO_BOOTSTRAP=1 refuses to start", async () => {
+  const { exitCode, stderr } = await runUntilExit({
+    ...process.env,
+    HOST: "127.0.0.1",
+    PORT: String(await getFreePort()),
+    TMUX_BACKEND: "0",
+    CF_ACCESS_REQUIRED: "0",
+    CF_ACCESS_TEAM_NAME: "",
+    CF_ACCESS_AUD: "",
+    TRUSTED_ORIGINS: "",
+    DECKTERM_PUBLISH_MODE: "",
+    DECKTERM_OS_ISOLATION: "0",
+    DECKTERM_STATE_DIR: await isolatedStateDir(),
+    // Development honours the bypass, so without the OIDC check this would start.
+    DECKTERM_RUNTIME_ENV: "development",
+    DECKTERM_LEGACY_NO_BOOTSTRAP: "1",
+    ...pinnedOidcEnv({ DECKTERM_OIDC_REQUIRED: "1" }),
+  });
+  expect(exitCode).toBe(1);
+  expect(stderr).toContain("DECKTERM_LEGACY_NO_BOOTSTRAP");
+  expect(stderr).toContain("DECKTERM_OIDC_ISSUER");
+  expect(stderr).not.toMatch(/^\s+at\s/m);
+  expect(stderr).not.toContain("server.ts:");
+});
+
+test("a complete OIDC configuration still refuses to start while sign-in is not complete, before the foundation state is created", async () => {
+  const stateDir = await isolatedStateDir();
+  const keyDir = await isolatedStateDir();
+  const credential = await createTestClientCredential();
+  const keyPath = join(keyDir, "oidc-client-key.pem");
+  const certPath = join(keyDir, "oidc-client-cert.pem");
+  await writeOidcFile(keyPath, credential.privateKeyPem, { mode: 0o600 });
+  await writeOidcFile(certPath, credential.certificatePem, { mode: 0o644 });
+  const tenant = "4f7d1c2e-0000-4000-8000-00000000c0de";
+  const { exitCode, stdout, stderr } = await runUntilExit({
+    ...process.env,
+    HOST: "127.0.0.1",
+    PORT: String(await getFreePort()),
+    TMUX_BACKEND: "0",
+    CF_ACCESS_REQUIRED: "0",
+    CF_ACCESS_TEAM_NAME: "",
+    CF_ACCESS_AUD: "",
+    TRUSTED_ORIGINS: "https://deckterm.example.test",
+    DECKTERM_PUBLISH_MODE: "nginx",
+    DECKTERM_OS_ISOLATION: "0",
+    DECKTERM_STATE_DIR: stateDir,
+    // No development marker: a production-shaped start.
+    CI: "",
+    NODE_ENV: "",
+    BUN_ENV: "",
+    DECKTERM_RUNTIME_ENV: "",
+    DECKTERM_LEGACY_NO_BOOTSTRAP: "",
+    ...pinnedOidcEnv({
+      DECKTERM_OIDC_REQUIRED: "1",
+      DECKTERM_OIDC_ISSUER: `https://login.microsoftonline.com/${tenant}/v2.0`,
+      DECKTERM_OIDC_TENANT_ID: tenant,
+      DECKTERM_OIDC_CLIENT_ID: "6a1b2c3d-0000-4000-8000-000000000001",
+      DECKTERM_OIDC_CLIENT_KEY_FILE: keyPath,
+      DECKTERM_OIDC_CLIENT_CERT_FILE: certPath,
+      DECKTERM_OIDC_REDIRECT_URI: "https://deckterm.example.test/auth/callback",
+    }),
+  });
+  expect(exitCode).toBe(1);
+  expect(stderr).toContain("1 configuration problem");
+  expect(stderr).toContain("DECKTERM_OIDC_REQUIRED");
+  expect(stderr).toContain("not complete in this version");
+  expect(stderr).not.toMatch(/^\s+at\s/m);
+  // No key material anywhere in the output.
+  const body = credential.privateKeyPem.split("\n").filter((l) => l && !l.startsWith("-")).join("");
+  expect(`${stdout}${stderr}`).not.toContain(body.slice(100, 140));
+  // Refused before the foundation state was opened.
+  expect(existsSync(join(stateDir, "deckterm.db"))).toBe(false);
+});

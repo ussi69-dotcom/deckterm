@@ -1,0 +1,14 @@
+# Runs deckterm-backup.service once a day; a day missed while the machine was
+# off is caught up at the next start (Persistent=true).
+[Unit]
+Description=Run the verified DeckTerm state backup every day
+
+[Timer]
+OnCalendar=*-*-* 03:15:00 UTC
+RandomizedDelaySec=30m
+Persistent=true
+AccuracySec=5m
+Unit=deckterm-backup.service
+
+[Install]
+WantedBy=timers.target

@@ -428,3 +428,16 @@ Slices 1-5 are independent of 6-14 except that 3 needs 2's `tokenExpiresAt`, 5 b
   or the service account; the order of `mkdir` and `chmod` before the checks and the candidate log dump are
   unchanged shared code of the normal path. Known limit: when the service started and wrote its state before the
   failure, a retry refuses until a person has looked at that state folder.
+- **Slice 6, 12 December 2026.** Built as written, with one deliberate difference from the design: the unit does
+  NOT set `NoNewPrivileges=true`. Every shell DeckTerm starts would inherit it, so `sudo` and other setuid programs
+  would fail inside terminals, and per-user isolation reaches its root helper through `sudo` from the service
+  itself, so a server with isolation could not start a shell. Neither running unit ever had the setting; only the
+  removed example did. `deploy/README.md` shows the drop-in for a server that uses neither. Other differences: the
+  unit also carries `Type=simple`, `RestartSec=3` and `TimeoutStopSec=10` (as the old units) and no
+  `After=network-online.target` (a system target a user manager does not have); the optional tmux unit gets the
+  same `PATH` line; the backup pair assumes the default state folder and says so (the installer must write a
+  drop-in when another folder is used). The wizard shows the template whatever folder the server runs from, and one
+  line naming the file when it cannot be read. The one approved change to an existing test: the line that read the
+  removed example now reads the new unit, its two assertions word for word. For slice 8: the release driver's
+  default deploy root is one account's fixed path, so the installer must always pass `DEPLOY_ROOT`; and
+  `docs/install-dedicated-server.md` still carries a hand-written unit.
