@@ -29,7 +29,9 @@ backups, tmux), or any entry in the schema-contracts folder. It is also refused
 when the state folder is the same as, inside or around the releases folder, the
 schema-contracts folder, the candidate area or the current or previous link
 path; when something already listens on the target port; and when the service
-unit is already active. On a host that already has DeckTerm, run the driver
+unit is already active. DECKTERM_STATE_DIR must not pass through the deploy
+root: once the current link exists the path is resolved again, and a change
+stops the run before the service starts. On a host that already has DeckTerm, run the driver
 without the flag, or register the install with the installer's --adopt. The
 service is started with "start", never "restart". When a first install fails or
 is interrupted, it removes only what it created (the current link, the release
@@ -249,19 +251,66 @@ first_install_state_dir() {
   printf '%s' "$value"
 }
 
-# Refuses a state folder that is the same as, inside or around a place this
-# mode creates or removes, so a cleanup can never take the new state with it.
-first_install_state_overlap() {
-  local state=$1 protected=$2 label=$3
-  if [[ "$state" == / || "$state" == "$protected" || \
-        "$state" == "$protected"/* || "$protected" == "$state"/* ]]; then
-    first_install_refuse "the state folder $state_dir (resolved: $state) is the same as, inside or around $label $protected, which a first install creates or removes; set DECKTERM_STATE_DIR to a folder outside them"
+# What DeckTerm writes into its state folder when it runs. Any of them shows
+# an earlier install (checks) or state worth keeping (cleanup).
+first_install_state_names=(
+  deckterm.db deckterm.db-wal deckterm.db-shm deckterm.db-journal
+  bootstrap-token state-owner.lock.sqlite runtime.json backups tmux
+)
+# The state folder as given in the settings file and as resolved by the
+# checks; kept so the path can be resolved again once the current link exists.
+first_install_state_path=""
+first_install_state_resolved=""
+
+first_install_state_overlaps() {
+  local state=$1 protected=$2
+  [[ "$state" == / || "$state" == "$protected" || \
+     "$state" == "$protected"/* || "$protected" == "$state"/* ]]
+}
+
+# Prints the first place a first install creates or removes that the resolved
+# state folder is the same as, inside or around, and succeeds; fails when
+# there is none. The link paths are resolved without following the link
+# itself, so the answer is the same before and after the link exists.
+first_install_state_overlap_found() {
+  local state=$1 current_path previous_path
+  current_path="$(realpath -m -- "$(dirname "$current_link")")/$(basename "$current_link")"
+  previous_path="$(realpath -m -- "$(dirname "$previous_link")")/$(basename "$previous_link")"
+  if first_install_state_overlaps "$state" "$releases_dir"; then
+    printf 'the releases folder %s' "$releases_dir"
+  elif first_install_state_overlaps "$state" "$contracts_dir"; then
+    printf 'the schema-contracts folder %s' "$contracts_dir"
+  elif first_install_state_overlaps "$state" "$current_path"; then
+    printf 'the current link path %s' "$current_path"
+  elif first_install_state_overlaps "$state" "$previous_path"; then
+    printf 'the previous link path %s' "$previous_path"
+  elif [[ "$state" == "$shared_dir"/.candidate-* || \
+          "$shared_dir" == "$state" || "$shared_dir" == "$state"/* ]]; then
+    printf 'the candidate area %s/.candidate-*' "$shared_dir"
+  else
+    return 1
   fi
-  return 0
+}
+
+# Succeeds when the resolved state folder is this run's release folder or lies
+# inside it, and holds something: the folder itself (when it is not the
+# release folder) or any file DeckTerm writes into its state folder.
+first_install_state_in_release() {
+  local state=$1 name
+  [[ "$state" == "$release_dir" || "$state" == "$release_dir"/* ]] || return 1
+  if [[ "$state" != "$release_dir" ]] && [[ -e "$state" || -L "$state" ]]; then
+    return 0
+  fi
+  for name in "${first_install_state_names[@]}"; do
+    if [[ -e "$state/$name" || -L "$state/$name" ]]; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 first_install_checks() {
-  local deploy_root_real current_parent path state_dir state_real name unit_state
+  local deploy_root_real current_parent path state_dir state_real name unit_state hit
   deploy_root_real=$(cd "$deploy_root" 2>/dev/null && pwd -P) || \
     first_install_refuse "the deploy root $deploy_root is not a folder"
   current_parent=$(cd "$(dirname "$current_link")" 2>/dev/null && pwd -P) || \
@@ -281,16 +330,11 @@ first_install_checks() {
   # Canonical path, following links of the parts that exist (GNU realpath -m).
   state_real=$(realpath -m -- "$state_dir") || \
     first_install_refuse "cannot resolve the state folder $state_dir"
-  first_install_state_overlap "$state_real" "$releases_dir" "the releases folder"
-  first_install_state_overlap "$state_real" "$contracts_dir" "the schema-contracts folder"
-  first_install_state_overlap "$state_real" \
-    "$(realpath -m -- "$current_link")" "the current link path"
-  first_install_state_overlap "$state_real" \
-    "$(realpath -m -- "$previous_link")" "the previous link path"
-  if [[ "$state_real" == "$shared_dir"/.candidate-* || \
-        "$shared_dir" == "$state_real" || "$shared_dir" == "$state_real"/* ]]; then
-    first_install_refuse "the state folder $state_dir (resolved: $state_real) is the same as, inside or around the candidate area $shared_dir/.candidate-*, which a first install creates or removes; set DECKTERM_STATE_DIR to a folder outside them"
+  if hit=$(first_install_state_overlap_found "$state_real"); then
+    first_install_refuse "the state folder $state_dir (resolved: $state_real) is the same as, inside or around $hit, which a first install creates or removes; set DECKTERM_STATE_DIR to a folder outside them"
   fi
+  first_install_state_path=$state_dir
+  first_install_state_resolved=$state_real
   if [[ -L "$state_dir" && ! -e "$state_dir" ]] || \
      [[ -e "$state_dir" && ! -d "$state_dir" ]]; then
     first_install_refuse "the state folder path $state_dir exists but is not a folder"
@@ -298,8 +342,7 @@ first_install_checks() {
   if [[ -d "$state_dir" && ! -x "$state_dir" ]]; then
     first_install_refuse "cannot look inside the state folder $state_dir"
   fi
-  for name in deckterm.db deckterm.db-wal deckterm.db-shm deckterm.db-journal \
-              bootstrap-token state-owner.lock.sqlite runtime.json backups tmux; do
+  for name in "${first_install_state_names[@]}"; do
     if [[ -e "$state_dir/$name" || -L "$state_dir/$name" ]]; then
       first_install_refuse_found "found $state_dir/$name, so DeckTerm has already run with this state folder"
     fi
@@ -345,6 +388,19 @@ first_install_cleanup() {
   if (( first_install_started == 1 || first_install_start_pending == 1 )) && \
      [[ -n "$systemd_service" ]]; then
     XDG_RUNTIME_DIR="$xdg_runtime_dir" "$systemctl_bin" --user stop "$systemd_service" 9>&- || true
+  fi
+  # Second layer behind the check after the link: resolved again here, while
+  # the current link may still exist, the state folder may lie in this run's
+  # release folder. Then that folder is left in place (the release-folder
+  # removal below skips it), with one line; link and contract go as usual.
+  local state_now=""
+  if [[ -n "$first_install_state_path" ]]; then
+    state_now=$(realpath -m -- "$first_install_state_path" 2>/dev/null) || state_now=""
+  fi
+  if [[ -n "$state_now" ]] && (( release_created == 1 )) && \
+     first_install_state_in_release "$state_now"; then
+    release_created=0
+    echo "First install cleanup: the state folder $first_install_state_path resolves to $state_now, inside the release folder $release_dir, so that folder was left in place; move the state out by hand before you remove it." >&2
   fi
   if (( first_install_linked == 1 )) && [[ -L "$current_link" ]] && \
      [[ "$(readlink "$current_link")" == "$release_dir" ]]; then
@@ -521,6 +577,18 @@ if (( first_install == 1 )); then
   first_install_linked=1
   ln -sT "$release_dir" "$current_link"
   promoted=1
+
+  # A state path that passes through the new current link resolves differently
+  # now. Resolve it again before anything starts: a change, or an overlap with
+  # a place cleanup removes, stops here, so no state is ever written there.
+  first_install_state_after=$(realpath -m -- "$first_install_state_path") || \
+    first_install_state_after=""
+  if [[ -z "$first_install_state_after" || \
+        "$first_install_state_after" != "$first_install_state_resolved" ]] || \
+     first_install_state_overlap_found "$first_install_state_after" >/dev/null; then
+    echo "First install stopped: the path of the state folder $first_install_state_path changes once the current link exists (${first_install_state_resolved} before, ${first_install_state_after:-unresolvable} now); DECKTERM_STATE_DIR must not pass through the deploy root. Nothing was started; removing what this run created." >&2
+    exit 1
+  fi
 
   if [[ -n "$systemd_service" ]]; then
     first_install_start_pending=1

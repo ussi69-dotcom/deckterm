@@ -257,7 +257,9 @@ It refuses, with one line that says what it found and deletes nothing (exit 1), 
 - the state folder, with every link in its path followed, is the same as, inside or around a place a first
   install creates or removes: the releases folder, the schema-contracts folder, the candidate area
   (`shared/.candidate-*`) or the `current` or `previous` link path. Otherwise a failed first install could
-  delete the new server's state with the release folder;
+  delete the new server's state with the release folder. The path must not pass through the deploy root: once
+  `current` exists the driver resolves it again and stops before the start when it changed, and a cleanup that
+  still finds the state folder inside the release folder leaves that folder in place and says so;
 - that path exists but is not a folder, or cannot be entered;
 - the state folder holds anything DeckTerm writes when it runs: `deckterm.db`, `deckterm.db-wal`,
   `deckterm.db-shm`, `deckterm.db-journal`, `bootstrap-token`, `state-owner.lock.sqlite`, `runtime.json`,
