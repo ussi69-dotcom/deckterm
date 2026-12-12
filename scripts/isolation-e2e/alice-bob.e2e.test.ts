@@ -385,6 +385,68 @@ describe("git", () => {
     expect(res.status).toBe(200);
   });
 
+  test("from a subfolder of her repo alice stages, unstages and discards a file in another folder (brokered as dtalice)", async () => {
+    // Product rule: git status lists paths from the repository's top folder,
+    // and the panel's path calls start there only after the same-repository
+    // check (decideGitTop in backend/git-readonly.ts, through the root
+    // helper's rev-parse forms); the status says so with rootInGrant.
+    const id = String(Date.now());
+    const sub = `${ALICE_REPO}/e2e-sub-${id}`;
+    const relFile = `e2e-other-${id}/f.txt`;
+    const file = `${ALICE_REPO}/${relFile}`;
+    const seeded = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        aliceTermId,
+        // A subshell keeps the shell's own folder; the marker is computed so
+        // the echoed command line itself cannot satisfy the check.
+        `(cd ${ALICE_REPO} && mkdir -p e2e-sub-${id} e2e-other-${id} && printf 'base\\n' > ${relFile} && git add ${relFile} && git commit -q -m e2e-${id} && echo SEEDED-$((40+2))-${id})`,
+      ),
+    );
+    expect(seeded).toContain(`SEEDED-42-${id}`);
+    const put = await h.fetchAs(PERSONAS.alice, "/api/files/content", {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify({ path: file, content: "changed\n" }),
+    });
+    expect(put.status).toBe(200);
+
+    const statusOf = async () => {
+      const res = await h.fetchAs(
+        PERSONAS.alice,
+        `/api/git/status?cwd=${encodeURIComponent(sub)}`,
+      );
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      const entry = data.files.find((f: { path: string }) => f.path === relFile);
+      return { data, entry };
+    };
+    const before = await statusOf();
+    expect(before.data.root).toBe(ALICE_REPO);
+    expect(before.data.rootInGrant).toBe(true);
+    expect(before.entry?.section).toBe("changes");
+
+    const call = (route: string, body: Record<string, unknown>) =>
+      h.fetchAs(PERSONAS.alice, route, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ cwd: sub, paths: [relFile], ...body }),
+      });
+    expect((await call("/api/git/stage", {})).status).toBe(200);
+    expect((await statusOf()).entry?.section).toBe("staged");
+    expect((await call("/api/git/unstage", {})).status).toBe(200);
+    expect((await statusOf()).entry?.section).toBe("changes");
+    expect((await call("/api/git/discard", { confirm: true })).status).toBe(200);
+    expect((await statusOf()).entry).toBeUndefined();
+
+    const back = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files/content?path=${encodeURIComponent(file)}`,
+    );
+    expect(back.status).toBe(200);
+    expect((await back.json()).content).toBe("base\n");
+  }, 60000);
+
   // Every git route that reads repo state/content denies bob's repo (Codex #4 —
   // not a representative subset). Git read routes use `?cwd=`.
   for (const route of [

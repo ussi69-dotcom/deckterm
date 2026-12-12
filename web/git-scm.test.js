@@ -321,12 +321,13 @@ test("gitStatusFilePath ignores a root the panel's folder does not lie inside", 
   );
 });
 
-test("gitStatusRoot takes the answer's root unless it lies outside the granted root", () => {
+test("gitStatusRoot takes the answer's root only when the server says it lies inside the granted root", () => {
   expect(gitStatusRoot({ root: "/srv/repo", rootInGrant: true })).toBe(
     "/srv/repo",
   );
-  // An older answer without the flag still carries a usable root.
-  expect(gitStatusRoot({ root: "/srv/repo" })).toBe("/srv/repo");
+  // An older server sends root without the flag and does not run git from
+  // the top folder, so the page keeps joining to its own folder.
+  expect(gitStatusRoot({ root: "/srv/repo" })).toBe(null);
   expect(gitStatusRoot({ root: "/srv", rootInGrant: false })).toBe(null);
   expect(gitStatusRoot({ root: null })).toBe(null);
   expect(gitStatusRoot({ error: "Not a git repository" })).toBe(null);

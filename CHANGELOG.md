@@ -39,7 +39,7 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 - A request body that is valid JSON but not an object gets a clear answer instead of a server error.
 - A folder whose name contains `#` or `%` opens as named, and its terminal transcript is recorded.
 - Discarding changes in the git panel works for file names with spaces or other special characters, and the history keeps commit subjects that contain `|`.
-- The git panel works when its folder is a subfolder of the repository: staging, unstaging, discarding, the diff, opening a file and resolving a merge conflict reach the file git listed.
+- The git panel works when its folder is a subfolder of the repository and the repository's top folder lies inside the folder you have access to: staging, unstaging, discarding, the diff, opening a file and resolving a merge conflict reach the file git listed. With per-user isolation on, this needs the root helper of this release (run `scripts/broker/install-broker.sh` again as root); with an older one the panel in a subfolder behaves as before.
 - One failed restore, move to Trash or permanent delete no longer leaves the item stuck and the whole Trash of that folder unreadable: the item stays listed with the reason it failed.
 
 ### Security
