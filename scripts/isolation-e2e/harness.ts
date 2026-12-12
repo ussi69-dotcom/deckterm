@@ -303,7 +303,15 @@ export class Harness {
     const mode = this.lastMode;
     const port = this.sut?.port;
     await this.stop();
-    if (whileStopped) await whileStopped();
+    try {
+      if (whileStopped) await whileStopped();
+    } catch (err) {
+      // Boot again before reporting the callback's error, so one failed case
+      // does not leave the SUT stopped and fail every later case as a
+      // cascade ("SUT not booted").
+      await this.boot(mode, port).catch(() => {});
+      throw err;
+    }
     return this.boot(mode, port);
   }
 
