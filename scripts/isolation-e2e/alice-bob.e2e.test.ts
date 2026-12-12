@@ -789,8 +789,9 @@ describe("negative boots", () => {
         ["-n", "install", "-o", "root", "-g", "root", "-m", "0755", from, installed],
         { stdio: "ignore" },
       );
-    install(copy);
     try {
+      // Inside the try: a failed install may already have changed the file.
+      install(copy);
       const answer = execFileSync("sudo", ["-n", installed, "check", "--json"], {
         encoding: "utf8",
       });
