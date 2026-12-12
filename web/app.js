@@ -6936,6 +6936,10 @@ class TerminalManager {
 
   // Either surface finished setup: the launcher card moves to step 2.
   onBootstrapFinished(payload) {
+    // The same login now resolves to a person, so the server names a new
+    // settings owner. Tell the settings store, or its next write would be
+    // refused as another person's and this page would stop saving.
+    void this.settingsStore?.reidentify?.();
     this.setupJustFinished = true;
     this.setupRefused = false;
     this.setupBootstrapError = null;
@@ -9208,8 +9212,8 @@ class TerminalManager {
     this.notify({
       key: "settings-owner-changed",
       kind: "warning",
-      title: "Signed in as someone else",
-      body: "This browser is now signed in as another person, so this page no longer saves your changes. Reload the page to go on.",
+      title: "This page needs a reload",
+      body: "This browser is now signed in as another person, or your account was changed since this page opened, so this page no longer saves your changes. Reload the page to go on.",
       actions: [{ label: "Reload", run: () => window.location.reload() }],
     });
   }

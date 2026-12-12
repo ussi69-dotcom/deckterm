@@ -517,3 +517,80 @@ test("a whole-value set() pending under a later change is kept as the first step
   await store.flush();
   expect(server.settings[LIST]).toEqual([{ name: "c", command: "z" }]);
 });
+
+// The first-owner setup happens in a living tab: before it the server names
+// the login as the settings owner, after it the person. The page then calls
+// reidentify() (web/app.js onBootstrapFinished), or its next write would be
+// refused as another person's and the store would stop on the first screen.
+function createSetupServer() {
+  const accounts = {
+    "tag-login": { "dock.height": 7 },
+    "tag-person": { "dock.height": 7, [LIST]: [{ name: "kept", command: "x" }] },
+  };
+  const state = { who: "tag-login", puts: [] };
+  const fetchImpl = async (url, options = {}) => {
+    const who = state.who;
+    if ((options.method || "GET") === "PUT") {
+      const body = JSON.parse(options.body);
+      state.puts.push({ who, body });
+      if (body.owner && body.owner !== who) {
+        return jsonResponse({ reason: "settings_owner_changed" }, 409);
+      }
+      Object.assign(accounts[who], body.settings);
+    }
+    return jsonResponse({ settings: { ...accounts[who] }, owner: who, versions: {} });
+  };
+  return { accounts, state, fetchImpl };
+}
+
+test("after the first-owner setup the page reidentifies: the new owner is taken and writes go on", async () => {
+  const server = createSetupServer();
+  let notices = 0;
+  const store = createSettingsStore({
+    fetchImpl: server.fetchImpl,
+    storage: createFakeStorage(),
+    scheduler: createFakeScheduler(),
+    onOwnerChanged: () => {
+      notices += 1;
+    },
+  });
+  await store.load();
+  expect(store.owner).toBe("tag-login");
+  server.state.who = "tag-person"; // setup finished: the same login is a person now
+  expect(await store.reidentify()).toBe(true);
+  expect(store.owner).toBe("tag-person");
+  expect(store.ownerChanged).toBe(false);
+  expect(store.get(LIST)).toEqual([{ name: "kept", command: "x" }]);
+  expect(store.set("dock.height", 9)).toBe(true);
+  await store.flush();
+  expect(server.state.puts.at(-1).body.owner).toBe("tag-person");
+  expect(server.accounts["tag-person"]["dock.height"]).toBe(9);
+  expect(notices).toBe(0);
+});
+
+test("reidentify drops what was pending and restarts a store that had stopped", async () => {
+  const server = createSetupServer();
+  const store = createSettingsStore({
+    fetchImpl: server.fetchImpl,
+    storage: createFakeStorage(),
+    scheduler: createFakeScheduler(),
+  });
+  await store.load();
+  server.state.who = "tag-person";
+  // A write that went out between the setup and the page's call: refused, the store stops.
+  store.set("dock.height", 8);
+  await store.flush().catch(() => {});
+  expect(store.ownerChanged).toBe(true);
+  expect(server.accounts["tag-person"]["dock.height"]).toBe(7);
+  expect(await store.reidentify()).toBe(true);
+  expect(store.ownerChanged).toBe(false);
+  expect(store.owner).toBe("tag-person");
+  // Nothing from before is sent now.
+  const putsBefore = server.state.puts.length;
+  await store.flush();
+  expect(server.state.puts.length).toBe(putsBefore);
+  expect(store.get("dock.height")).toBe(7);
+  expect(store.set("dock.height", 5)).toBe(true);
+  await store.flush();
+  expect(server.accounts["tag-person"]["dock.height"]).toBe(5);
+});

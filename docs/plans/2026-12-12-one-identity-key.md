@@ -110,3 +110,14 @@ store), three E tests (another owner's page during an import, a kept-aside write
 over-long command whose name is saved); tests 4 and 6 rewritten (a list change is no longer taken
 before the page has reached the server). In `web/settings-store.test.js` two round-2 tests
 rewritten for the same reason.
+
+## After round 3: the setup page that stays open
+
+Found by running the first-owner setup in an open page (the earlier browser run had set the owner
+up before the page opened): the owner tag changes when the login becomes a person, the page is not
+reloaded, and its next write was refused, stopping the store with the reload notice on the first
+screen of a new server. `createSettingsStore` now has `reidentify()` and `onBootstrapFinished`
+calls it (design 2.6b); two tests in `web/settings-store.test.js` (seen failing first: the method
+did not exist, and the second replays the stop). The notice's words now also cover an account that
+changed since the page opened. A real-browser run on a private instance: setting and command saved
+before the setup are there after it, a write after it lands in the person's settings, no notice.

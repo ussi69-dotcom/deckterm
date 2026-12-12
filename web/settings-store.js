@@ -28,7 +28,10 @@
 // with every PUT. A stopped store drops everything pending and queued, removes
 // the lists from its cache, calls `onOwnerChanged` once, and every flush from
 // then on rejects with an error whose code is "settings_owner_changed",
-// without a request.
+// without a request. One exception, the page's own: when it has just
+// finished the first-owner setup (the same login now resolves to a person),
+// it calls reidentify(), which drops everything pending, forgets the owner
+// and the stop, and loads again.
 //
 // While the owner is unknown (the first load got no usable answer) a list
 // change is not taken (set/setRebased return false). The store then tries the
@@ -594,6 +597,35 @@ function createSettingsStore({
     return get(key);
   }
 
+  // The page itself just changed who this browser is: it finished the
+  // first-owner setup, so the same login now resolves to a person and the
+  // server names a new owner. Only the page may say so (web/app.js
+  // onBootstrapFinished). Everything pending and queued is dropped, the owner
+  // and a stop are forgotten, and the settings are loaded again for whoever
+  // the server names now, so nothing written under the old owner is sent.
+  // Resolves true when an owner is known afterwards.
+  async function reidentify() {
+    if (flushHandle !== null) {
+      cancel(flushHandle);
+      flushHandle = null;
+    }
+    if (flushInFlight) await flushInFlight.catch(() => {});
+    generation += 1;
+    pending = {};
+    queue = {};
+    for (const key of PERSON_PRIVATE_SETTINGS_KEYS) delete cache[key];
+    owner = null;
+    ownerChanged = false;
+    if (retryHandle !== null) {
+      cancel(retryHandle);
+      retryHandle = null;
+    }
+    retriesStopped = false;
+    retryCount = 0;
+    await load();
+    return owner !== null;
+  }
+
   return {
     load,
     get,
@@ -601,6 +633,7 @@ function createSettingsStore({
     setRebased,
     flush,
     refresh,
+    reidentify,
     get isLoaded() {
       return loaded;
     },

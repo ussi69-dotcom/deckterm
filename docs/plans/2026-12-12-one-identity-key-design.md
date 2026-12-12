@@ -167,6 +167,11 @@ a login that resolves to nobody are never copied anywhere.
   Writes made by the old release during a rollback are not carried again (the pair is already
   recorded); this is the one case where a change can be left behind, and only a change made
   during a rollback.
+- A rollback after the one-time import of the browser's lists (2.4): the previous release reads
+  saved commands and recent folders from the browser's local storage, where the import removed
+  them, so that browser shows empty lists until the newer release runs again. Nothing is lost:
+  the lists are in the person's settings on the server.
+
 
 ### 2.4 Saved commands and recent folders belong to the person
 
@@ -286,6 +291,19 @@ Every tab or device holds the lists it loaded, so a tab never writes its whole c
 - An ordinary setting (not one of the two lists) written while the owner is still unknown is sent
   without an owner tag; the answer of that PUT then sets the owner. That is the behaviour of every
   setting before this slice; only the two lists are held back.
+
+### 2.6b The first-owner setup in a page that stays open
+
+Before the first owner exists the server names the login as the settings owner; once the setup
+token has been accepted the same login resolves to a person, and the owner tag changes. The page
+that finished the setup is not reloaded, so without help its next write would be refused as
+another person's and the store would stop on the very first screen. So `onBootstrapFinished`
+(`web/app.js`) calls the store's `reidentify()`: everything pending and queued is dropped, the
+owner and a stop are forgotten, and the settings are loaded again for the owner the server names
+now. What the page saved before the setup sits under the login key and is carried over to the new
+person by 2.2 (the login key is the person's id). Only the page calls it, and only there. A page
+open while an administrator adds its login as a person is not told: its next write is refused and
+it shows the reload notice.
 
 ### 2.7 What a person or an administrator notices
 
