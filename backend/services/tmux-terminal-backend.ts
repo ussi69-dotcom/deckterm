@@ -47,6 +47,10 @@ export type TmuxSessionInfo = {
 export type TmuxPipeDelta = {
   chunk: string;
   offset: number;
+  /** True when the reader jumped over output it did not read (limits S11b:
+   *  a brokered log's freed part), so the chunk does not continue the
+   *  previous one: a caller drops any partial escape it carried. */
+  skipped?: boolean;
 };
 
 export type TmuxSessionLiveness = "alive" | "missing" | "unknown";

@@ -55,12 +55,15 @@ drop markers by design.
 **Limits of the bound.** The apparent size (`ls -l`) keeps growing; the disk use (`du`) is what is bounded. A file system
 without hole punching (rare on Linux: ext4, xfs, btrfs and tmpfs have it) is reported once in the journal and not trimmed.
 
-**Per-user isolation (not trimmed in this slice).** There the log is `<capture root>/<session>/pipe.log`, created by the root
-helper as `<person's uid>:<service group> 0640` in a `2750` folder the person owns, and written by `deckterm-capture`
-(`O_WRONLY|O_APPEND`). The server reads it itself (`brokered-tmux-backend.ts` `readPipeDelta`: `O_NOFOLLOW`, an fstat
-check of owner and link count, at most 1 MiB per read). The service account may only read it; punching a hole needs a
-file opened for writing, so the bound needs a helper change (see the report's escalate line). The same invariant holds
-there, since that writer also appends.
+**Per-user isolation (bounded by the writer, slice S11b).** There the log is `<capture root>/<session>/pipe.log`, created
+by the root helper as `<person's uid>:<service group> 0640` in a `2750` folder the person owns, and written by
+`deckterm-capture` (`O_WRONLY|O_APPEND`). The server reads it itself (`brokered-tmux-backend.ts` `readPipeDelta`:
+`O_NOFOLLOW`, an fstat check of owner and link count, at most 1 MiB per read). The service account may only read it,
+and punching a hole needs a file opened for writing, so the server's trimmer above skips it. Instead
+`deckterm-capture`, the only writer, keeps it bounded itself: past 16 MiB allocated it frees all but the newest 8 MiB
+through the descriptor it checked, and the server's reader moves a reader further behind than 8 MiB to the newest
+MiB. Those numbers are constants of the root-owned program; `DECKTERM_PIPE_LOG_MAX_MB` does not apply there. Design
+and proofs: `docs/plans/2026-12-12-isolated-pipe-log-bound-design.md`.
 
 ## 2. One person could fill the server
 

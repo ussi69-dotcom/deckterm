@@ -8869,6 +8869,17 @@ async function readTmuxPipeDeltaOnce(term: Terminal): Promise<string> {
   // that re-attaches, which resumes from this handle's offset.
   if (terminals.get(term.id) !== term) return "";
   term.tmuxPipeOffset = delta.offset;
+  // Limits S11b: the read jumped over output it did not read (a brokered
+  // log's freed part), so this chunk does not continue the last one. Every
+  // partial escape carried from the pipe is dropped, so none is completed by
+  // unrelated bytes: the shell-marker carry, the notification parser's carry
+  // and pending kitty notification, and the window-title carry. Parsed state
+  // (running, agent) is not a carry and stays as it was.
+  if (delta.skipped) {
+    term.shellIntegrationCarry = "";
+    term.notificationParse = createTerminalNotificationParseState();
+    term.oscTitleParse = createOscTitleParseState();
+  }
   return delta.chunk;
 }
 
@@ -9329,7 +9340,8 @@ const pipeLogTrimmer = createPipeLogTrimmer({
 
 async function trimTmuxPipeLogs(): Promise<void> {
   // Under isolation each person's log is theirs and the service may only
-  // read it; that case is not trimmed (see the design document).
+  // read it: the capture program that writes it keeps it bounded itself
+  // (limits S11b, docs/plans/2026-12-12-isolated-pipe-log-bound-design.md).
   if (!tmuxTerminalBackend || isOsIsolationEnabled(process.env)) return;
   await pipeLogTrimmer.run(await tmuxTerminalBackend.listPipeLogs());
 }

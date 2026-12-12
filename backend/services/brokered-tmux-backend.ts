@@ -55,7 +55,20 @@ export type BrokeredTmuxBackendOptions = {
   brokerProtocol?: () => number | null;
   /** The broker's verify-server; replaced only by tests. */
   verifyServer?: (uid: number) => Promise<BrokerServerFacts | null>;
+  /** The file calls readPipeDelta makes; replaced only by tests, which make
+   *  the log change between two of them as the capture program would. */
+  pipeFs?: PipeLogFs;
 };
+
+/** The synchronous file calls readPipeDelta makes on the pipe log. */
+export type PipeLogFs = {
+  openSync: typeof openSync;
+  fstatSync: typeof fstatSync;
+  readSync: typeof readSync;
+  closeSync: typeof closeSync;
+};
+
+const NODE_PIPE_LOG_FS: PipeLogFs = { openSync, fstatSync, readSync, closeSync };
 
 // Fixed-shape fields first, the free-text path last and read whole; the
 // command (also free text) is asked on its own (isolation plan I4 review A5).
@@ -142,6 +155,14 @@ const BROKER_SESSION_RE = /^[a-z0-9][a-z0-9_-]{7,63}$/;
 // huge/sparse allocation that pressures the service (Codex S3b size-safety).
 const MAX_PIPE_DELTA_BYTES = 1024 * 1024;
 
+// Limits S11b (docs/plans/2026-12-12-isolated-pipe-log-bound-design.md): the
+// capture program (scripts/broker/deckterm-capture, KEEP_BYTES) frees all but
+// the newest this many bytes of a big log with a punched hole, which reads as
+// zeros. A reader further behind than this cannot tell output from a hole, so
+// readPipeDelta moves it to the newest MAX_PIPE_DELTA_BYTES. Must equal
+// KEEP_BYTES in deckterm-capture (a test compares the two).
+export const BROKERED_PIPE_KEEP_BYTES = 8 * 1024 * 1024;
+
 export class BrokeredTmuxBackend implements TerminalBackend {
   readonly mode = "tmux" as const;
   // The broker refuses every display-message format operand, `goto-line` and
@@ -164,8 +185,10 @@ export class BrokeredTmuxBackend implements TerminalBackend {
   // concurrent calls could both read pane_pipe=0 and both run the toggling
   // `pipe-pane -o`, closing the pipe the first one opened.
   private readonly pipeArmLocks = new Map<string, Promise<unknown>>();
+  private readonly pipeFs: PipeLogFs;
 
   constructor(options: BrokeredTmuxBackendOptions) {
+    this.pipeFs = options.pipeFs ?? NODE_PIPE_LOG_FS;
     this.namespace = options.namespace;
     this.captureRoot = options.captureRoot;
     this.exec = options.exec;
@@ -611,6 +634,7 @@ export class BrokeredTmuxBackend implements TerminalBackend {
     currentOffset: number,
   ): Promise<TmuxPipeDelta> {
     if (!pipePath) return { chunk: "", offset: currentOffset };
+    const { openSync, fstatSync, readSync, closeSync } = this.pipeFs;
     let fd: number | null = null;
     try {
       fd = openSync(
@@ -624,17 +648,50 @@ export class BrokeredTmuxBackend implements TerminalBackend {
       let offset = currentOffset;
       if (st.size < offset) offset = 0;
       if (st.size === offset) return { chunk: "", offset };
+      // Further behind than the part the capture program keeps: what lies
+      // there may be a hole (zeros), and only a flood puts a reader that far
+      // behind. Resume at the newest MAX_PIPE_DELTA_BYTES, so the reader is
+      // at the end after this read and markers printed after the flood are
+      // seen at once. What is skipped was output of that flood; the delta
+      // says so (skipped), so the caller drops a partial escape it carried.
+      let skipped = false;
+      if (st.size - offset > BROKERED_PIPE_KEEP_BYTES) {
+        offset = st.size - MAX_PIPE_DELTA_BYTES;
+        skipped = true;
+      }
 
-      // Bound the allocation: the mapped user controls pipe.log's size, so read
-      // at most MAX_PIPE_DELTA_BYTES per call and advance the offset by what we
-      // read (replay is best-effort; the next poll picks up the remainder).
-      const length = Math.min(st.size - offset, MAX_PIPE_DELTA_BYTES);
-      const buf = Buffer.allocUnsafe(length);
-      const read = readSync(fd, buf, 0, length, offset);
-      return {
-        chunk: buf.subarray(0, read).toString("utf8"),
-        offset: offset + read,
-      };
+      // The capture program is another process: between the fstat above and
+      // the read it may add output and free the log's head. So after each
+      // read the same descriptor is asked again. The writer only ever frees
+      // [0, sizeThen - KEEP) with sizeThen no larger than the size seen after
+      // the read (the file only grows), so a chunk that starts within the
+      // newest KEEP bytes of THAT size was never freed before it was read.
+      // A chunk that starts further back may hold freed bytes (zeros): it is
+      // thrown away and the reader moves to the newest MAX_PIPE_DELTA_BYTES.
+      // After two discarded reads (a flood outrunning every read) the reader
+      // returns nothing at the new offset; the next poll goes on from there.
+      let size = st.size;
+      for (let discarded = 0; ; ) {
+        // Bound the allocation: the mapped user controls pipe.log's size, so
+        // read at most MAX_PIPE_DELTA_BYTES per call and advance the offset
+        // by what we read (the next poll picks up the remainder).
+        const length = Math.min(size - offset, MAX_PIPE_DELTA_BYTES);
+        const buf = Buffer.allocUnsafe(length);
+        const read = readSync(fd, buf, 0, length, offset);
+        const sizeAfter = fstatSync(fd).size;
+        if (sizeAfter - offset <= BROKERED_PIPE_KEEP_BYTES) {
+          const delta: TmuxPipeDelta = {
+            chunk: buf.subarray(0, read).toString("utf8"),
+            offset: offset + read,
+          };
+          if (skipped) delta.skipped = true;
+          return delta;
+        }
+        offset = sizeAfter - MAX_PIPE_DELTA_BYTES;
+        skipped = true;
+        size = sizeAfter;
+        if (++discarded >= 2) return { chunk: "", offset, skipped };
+      }
     } catch {
       return { chunk: "", offset: currentOffset };
     } finally {

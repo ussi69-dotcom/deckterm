@@ -681,5 +681,35 @@ Limits of the limits:
   their own `user-<uid>.slice` outside these limits.
 - A tmux server started by an older root helper (or with no `person_limits` block) runs outside the person's
   slice until it next starts; the Setup doctor names how many.
-- Disk space, disk speed and network use are not limited, and a GPU cannot be limited this way.
+- Disk space, disk speed and network use are not limited, and a GPU cannot be limited this way. The one exception
+  is the copy of a terminal's output DeckTerm keeps (§9.9).
 - The settings live in `/run`, like the sessions: a reboot clears both, and the next start sets them again.
+
+### 9.9 The capture spool (a terminal's output copy)
+
+The server learns a terminal's markers and notifications (a command started or ended, "needs input") from a copy of
+everything the terminal prints, its pipe log. Under isolation that copy is the capture spool:
+`/var/lib/deckterm/capture/<session>/pipe.log`. The root helper creates the session folder (`2750 <person>:<service
+group>`) and the file (`0640`, same owner and group) as root before the person's tmux starts, so the person cannot
+plant either; it sets no file attribute. The person's own tmux runs the root-owned `deckterm-capture` as the person;
+it opens the folder without following a link, opens `pipe.log` relative to it, checks with `fstat` that both are the
+person's and the file is a regular file, and then only appends. The server reads the file through its group: it
+opens it without following a link, without blocking, and reads only when `fstat` shows a regular file of the
+person's with one link, at most 1 MiB per read. Pipe output is used for markers and notifications only and never
+sent to a browser.
+
+**Bounded by its writer.** The service account cannot write the file, so `deckterm-capture` keeps it bounded itself:
+past 16 MiB on disk it frees all but the newest 8 MiB with a punched hole (the file keeps its size and every
+offset; the freed part reads as zeros), through the same descriptor it checked. The numbers are constants of the
+root-owned program, so the person cannot change them, and the server setting `DECKTERM_PIPE_LOG_MAX_MB` does not
+apply. The server moves a reader that is more than 8 MiB behind to the newest MiB, checks again after each read that
+what it read cannot have been freed meanwhile (else it moves again), and drops any partial escape it carried from
+before such a skip; zeros would be plain text to every reader of a pipe chunk anyway. A terminal opened before the root
+helper of this release was installed keeps the old program, and so an unbounded log, until it is closed. Design:
+`docs/plans/2026-12-12-isolated-pipe-log-bound-design.md`.
+
+**What the bound does not cover.** The person owns the folder, the file and their tmux server, so they can write to
+the file themselves or arm another pipe, as they can write anywhere their account may: the bound stops runaway
+output (`yes`, a log loop), not a person who means to fill a disk. For that, put the capture folder on a file system
+with per-person quotas or apart from the disk that holds DeckTerm's database. On a file system without hole punching
+(rare on Linux: ext4, xfs, btrfs and tmpfs have it) the log is not bounded and nothing reports it.

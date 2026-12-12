@@ -64,8 +64,9 @@ let holdInfoFor: string | null = null;
 // Per session: the PTY the server handed to the attach client (round 2: a
 // write to it echoes back as live output, as a browser-attached pane prints).
 const ptys = new Map<string, { write(data: string): unknown }>();
-// Per session: output the pane's pipe log holds for the next read.
-const pipeOutput = new Map<string, string>();
+// Per session: output the pane's pipe log holds for the next read; with
+// skipped, the read says it jumped over output it did not read (limits S11b).
+const pipeOutput = new Map<string, string | { chunk: string; skipped: true }>();
 // What the broker client does with a byte limit (round 2): past it the
 // broker is killed and the answer is an empty failure.
 const OUTPUT_TOO_LARGE = { code: 125, stdout: "", stderr: "" };
@@ -359,10 +360,11 @@ beforeAll(async () => {
     pipePath: string | null | undefined,
     offset: number,
   ) => {
-    for (const [name, chunk] of pipeOutput) {
+    for (const [name, held] of pipeOutput) {
       if (String(pipePath).includes(name)) {
         pipeOutput.delete(name);
-        return { chunk, offset: offset + chunk.length };
+        if (typeof held === "string") return { chunk: held, offset: offset + held.length };
+        return { chunk: held.chunk, offset: offset + held.chunk.length, skipped: true };
       }
     }
     return { chunk: "", offset };
@@ -877,4 +879,41 @@ describe("round 3", () => {
     await Bun.sleep(PAST_SYNC_TTL_MS);
     expect((await list(olga))?.cwd).toBe(after);
   }, 30_000);
+});
+
+// Limits S11b, fix round 1 (outside review): a pipe read that skipped over
+// output (the brokered log's freed part) does not continue the previous
+// chunk. The partial escapes carried from before the skip (a shell marker, a
+// notification) are dropped, so they are never glued to unrelated bytes.
+describe("limits S11b: a skipped pipe read", () => {
+  test("drops the partial marker and notification carried from before the skip; without a skip they join", async () => {
+    type Full = { lastExitCode: number | null; attention: { title: string } | null };
+    const entry = async (who: Opened) => (await list(who)) as unknown as Full;
+    const feed = async (who: Opened, held: string | { chunk: string; skipped: true }) => {
+      const name = sessionName(who.id);
+      pipeOutput.set(name, held);
+      await Bun.sleep(PAST_SYNC_TTL_MS);
+      await list(who);
+      expect(await until(() => !pipeOutput.has(name))).toBe(true);
+    };
+    const pia = await openSession("pia", 64016, paneAnswer(workDir, "bash", "$ \n"));
+    const quinn = await openSession("quinn", 64017, paneAnswer(workDir, "bash", "$ \n"));
+    // Each escape is split across two reads: the later read completes it.
+    // Control (no skip): the carried parts join the next read.
+    await feed(pia, "\x1b]9;9;deckterm;running;done;");
+    await feed(pia, "7\x07\x1b]777;notify;Glued;");
+    await feed(pia, "together\x07");
+    const joined = await entry(pia);
+    expect(joined.lastExitCode).toBe(7);
+    expect(joined.attention?.title).toBe("Glued");
+
+    // A skip between the reads: nothing from before the skip is completed.
+    await feed(quinn, "\x1b]9;9;deckterm;running;done;");
+    await feed(quinn, { chunk: "7\x07", skipped: true });
+    await feed(quinn, "\x1b]777;notify;Glued;");
+    await feed(quinn, { chunk: "together\x07", skipped: true });
+    const dropped = await entry(quinn);
+    expect(dropped.lastExitCode).not.toBe(7);
+    expect(dropped.attention).toBeNull();
+  }, 60_000);
 });

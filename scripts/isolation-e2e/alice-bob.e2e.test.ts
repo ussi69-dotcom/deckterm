@@ -18,11 +18,15 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
+  closeSync,
   existsSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -752,6 +756,93 @@ describe("broker protocol 3", () => {
     expect(Number(m![1])).toBe(10000);
     expect(Number(m![2])).toBeGreaterThan(2000);
   }, 60000);
+});
+
+// ---------------------------------------------------------------------------
+// 14b · Limits S11b: the capture program keeps alice's pipe log bounded. A
+// flood well past the 16 MiB trim point leaves at most about that much on
+// disk while the apparent size keeps growing; her terminal still answers and
+// the server, whose reader skips past the freed part, still sees an escape
+// printed after the flood; bob's log is untouched. Uses the installed
+// /usr/local/lib/deckterm/deckterm-capture of this run.
+// ---------------------------------------------------------------------------
+describe("isolated pipe log bound", () => {
+  test("alice floods 48 MiB: her log stays bounded on disk, she still answers, bob's log is untouched", async () => {
+    const port = new URL(h.baseUrl).port;
+    const spoolOf = (terminalId: string) =>
+      `/var/lib/deckterm/capture/${buildTmuxSessionName({
+        namespace: resolveTmuxSessionNamespace({ port }),
+        terminalId,
+      })}/pipe.log`;
+    const aliceSpool = spoolOf(aliceTermId);
+    const bobSpool = spoolOf(bobTermId);
+    // The service account reads these through the spool's group, as above.
+    const facts = (path: string) => {
+      const st = statSync(path);
+      return { size: st.size, allocated: st.blocks * 512 };
+    };
+    const tail = (path: string, bytes: number) => {
+      const fd = openSync(path, "r");
+      try {
+        const size = statSync(path).size;
+        const length = Math.min(bytes, size);
+        const buf = Buffer.alloc(length);
+        const n = readSync(fd, buf, 0, length, size - length);
+        return buf.subarray(0, n).toString("latin1");
+      } finally {
+        closeSync(fd);
+      }
+    };
+    const bobBefore = facts(bobSpool);
+    const aliceBefore = facts(aliceSpool);
+
+    const FLOOD = 48 * 1024 * 1024;
+    const n = Math.floor(Math.random() * 1e9);
+    // Printed value, not the typed text (the typed line holds "%s"). The
+    // flood starts after this attach has closed, so the harness does not
+    // collect it.
+    await h.runInTerminal(
+      PERSONAS.alice,
+      aliceTermId,
+      `sleep 4; yes | head -c ${FLOOD}; printf 'FLOOD%sEND\\n' ${n}`,
+    );
+    const deadline = Date.now() + 180_000;
+    while (Date.now() < deadline && !tail(aliceSpool, 4096).includes(`FLOOD${n}END`)) {
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    expect(tail(aliceSpool, 4096)).toContain(`FLOOD${n}END`);
+    const aliceAfter = facts(aliceSpool);
+    expect(aliceAfter.size - aliceBefore.size).toBeGreaterThanOrEqual(FLOOD);
+    // 16 MiB trim point + 1 MiB check interval + one read, with room for the
+    // file system's own blocks.
+    expect(aliceAfter.allocated).toBeLessThanOrEqual(18 * 1024 * 1024);
+
+    // Her terminal answers, and the server reads past the freed part: a
+    // notification printed after the flood reaches the session list.
+    const m = Math.floor(Math.random() * 1e9);
+    const answer = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        aliceTermId,
+        `printf 'ANSWER%sOK\\n' ${m}; printf '\\033]777;notify;Flood%s;over\\007' ${m}`,
+      ),
+    );
+    expect(answer).toContain(`ANSWER${m}OK`);
+    type Entry = { id: string; attention: { title: string } | null };
+    let entry: Entry | undefined;
+    const seenBy = Date.now() + 30_000;
+    while (Date.now() < seenBy) {
+      const list = await h.fetchAs(PERSONAS.alice, "/api/terminals");
+      expect(list.status).toBe(200);
+      entry = ((await list.json()) as Entry[]).find((t) => t.id === aliceTermId);
+      if (entry?.attention?.title === `Flood${m}`) break;
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    expect(entry?.attention?.title).toBe(`Flood${m}`);
+
+    // bob's log: not a byte written, not a block freed.
+    expect(facts(bobSpool)).toEqual(bobBefore);
+  }, 300000);
 });
 
 // ---------------------------------------------------------------------------
