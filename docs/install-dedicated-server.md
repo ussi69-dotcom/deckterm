@@ -784,22 +784,22 @@ database."
 What a newly added person can do at once:
 
 - A **member** can sign in and see DeckTerm, but cannot open a terminal or a
-  folder yet: a member has no rights until someone grants them. In Settings →
-  Users, under the person, add two grants per folder ("root") they should use:
-  capability `terminal.create` and capability `root.use`, each with resource
-  type `root` and the root's ID as resource ID. The root IDs are listed as
-  `roots[].id` in `https://deckterm.example.com/api/foundation/status`, opened
-  in the owner's signed-in browser.
-- An **admin** can open terminals and folders in every registered root at once,
-  and can add members.
+  folder yet: a member works only in the folders someone gives them. In
+  Settings → Users, in the person's row, choose the folder under **Folders** and
+  press **Give folder**: it gives the right to use the folder and to open
+  terminals in it. **Take away** removes both. The "Add a person" form can give
+  the first folder in the same step.
+- An **admin** can open terminals and folders in every registered folder at
+  once, and can add members.
 - **With per-user isolation on**, every person, the owner included, also needs
   their own Unix account (uid 1000 or above, in the group
-  `deckterm-users`) mapped to them before a terminal or folder opens; until then
-  DeckTerm refuses rather than use the service account. The owner makes the
-  mapping with `POST /api/os-mappings` (`{"userId": "...", "osUsername":
-  "..."}`); this version has no screen for it. A new mapping also grants
-  `root.use` on the person's own home folder when that folder passes DeckTerm's
-  checks; `terminal.create` is still granted as above.
+  `deckterm-users`) linked to them before a terminal or folder opens; until then
+  DeckTerm refuses rather than use the service account. The owner links it in
+  Settings → Users, in the person's row: enter the account name under **Unix
+  account** and press **Link** (the "Add a person" form can do it in the same
+  step). A refusal says which rule the account does not meet. A new link also
+  gives the right to use the person's own home folder when that folder passes
+  DeckTerm's checks; to let them open terminals there, give it under Folders.
 
 ### 8.8 Sessions and signing out
 
