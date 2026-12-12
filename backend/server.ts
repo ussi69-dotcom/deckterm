@@ -2400,6 +2400,9 @@ async function restoreIsolatedSessionNow(
       os_uid: recordedSession.osUid,
     },
   ]);
+  // Isolation plan slice I8 (round 3): a decision that comes back after
+  // shutdown began changes nothing.
+  if (shutdownInProgress) return null;
   const decision = judged.decision;
   if (decision.kind === "unknown" || decision.kind === "verify") {
     warnTmuxLivenessUnknown(id, sessionName);
@@ -2413,7 +2416,12 @@ async function restoreIsolatedSessionNow(
   if (getTerminalSession(state.db, id)?.status !== "active") return null;
   const applied = await applyIsolationDecisions(state.db, [judged]);
   if (decision.kind !== "adopt" || applied.adopted.length !== 1) {
-    forgetTmuxReattach(id);
+    // Isolation plan slice I8 (round 3): the retry state goes only with an
+    // ended row. A row kept active (a revocation whose stop was not proven)
+    // keeps its attempt count, so the re-attach policy still bounds it.
+    if (getTerminalSession(state.db, id)?.status !== "active") {
+      forgetTmuxReattach(id);
+    }
     return null;
   }
   // Hardening H1-4: the attach counts as a brokered create in flight of its
@@ -2430,7 +2438,8 @@ async function restoreIsolatedSessionNow(
       mapping.osUid !== decision.exec.uid ||
       mapping.osGid !== decision.exec.gid ||
       mapping.osUsername !== decision.exec.osUsername ||
-      getTerminalSession(state.db, id)?.status !== "active"
+      getTerminalSession(state.db, id)?.status !== "active" ||
+      shutdownInProgress
     ) {
       return null;
     }
@@ -2454,7 +2463,7 @@ async function attachRecordedBrokeredSession(
   recordedSession: RecordedTerminalSession,
   sessionName: string,
   exec: BrokeredExecContext,
-): Promise<Terminal> {
+): Promise<Terminal | null> {
   const backend = brokeredTmuxCache.get(exec);
   const ownerId = recordedSession.actorUserId || "unknown";
   const ownerEmail = resolveRecoveredOwnerEmail(
@@ -2481,6 +2490,25 @@ async function attachRecordedBrokeredSession(
 
   const raced = terminals.get(recordedSession.id);
   if (raced) return raced;
+
+  // Isolation plan slice I8 (round 3): the pane reads above are awaited, and a
+  // revocation that waited for this create may have given up meanwhile. The
+  // local checks the restore made once it counted the create are made again;
+  // if any fails, nothing is attached. (A revocation that lands after this
+  // point, during the attach itself, is a stated limit.)
+  const ownerUserId = recordedSession.actorUserId ?? "";
+  const mappingNow = readAdoptionMapping(state.db, ownerUserId);
+  if (
+    shutdownInProgress ||
+    getFoundationUserById(state.db, ownerUserId)?.disabled !== false ||
+    mappingNow?.status !== "active" ||
+    mappingNow.osUid !== exec.uid ||
+    mappingNow.osGid !== exec.gid ||
+    mappingNow.osUsername !== exec.osUsername ||
+    getTerminalSession(state.db, recordedSession.id)?.status !== "active"
+  ) {
+    return null;
+  }
 
   const restoredTerminal = await createManagedTerminal({
     id: recordedSession.id,
@@ -6577,6 +6605,15 @@ async function killTmuxSessionIfLast(
  */
 const rowsKeptForRevocation = new Set<string>();
 
+/**
+ * Isolation plan slice I8 (round 3): handle generations. Every handle that
+ * registers under a terminal id takes the next number; the map holds the
+ * latest per id, and finalizeTerminalExit drops the id when its owner ends
+ * the row. ownsTerminalSlot uses it for an empty slot.
+ */
+let terminalHandleGenerations = 0;
+const latestHandleGeneration = new Map<string, number>();
+
 async function killSingleTerminal(
   state: FoundationState,
   term: Terminal,
@@ -6685,6 +6722,15 @@ async function killOwnedTerminalsFor(
   const owned = [...terminals.values()].filter(
     (term) => term.ownerId === userId,
   );
+  // Isolation plan slice I8 (round 3): every brokered row of the snapshot is
+  // kept before the first await, so a terminal that exits by itself while an
+  // earlier one is being torn down does not end its row before the stop of
+  // the person's processes is proven.
+  if (keepBrokeredRows) {
+    for (const term of owned) {
+      if (term.exec) rowsKeptForRevocation.add(term.id);
+    }
+  }
   for (const term of owned) {
     await killSingleTerminal(state, term, reason, {
       keepRow: keepBrokeredRows && Boolean(term.exec),
@@ -7901,9 +7947,18 @@ async function createManagedTerminal({
 
   // Identity guard. A re-attach after a detach registers a NEWER handle under
   // the same id; this handle's exit must never end, close or remove that one.
+  //
+  // Isolation plan slice I8 (round 3): an EMPTY slot belongs to this handle
+  // only when it is the latest handle registered under the id. A handle
+  // superseded by a newer one that has since detached (slot empty, its retry
+  // pending) must not end the row or cancel that retry. A handle that never
+  // registered keeps the old answer.
+  let handleGeneration: number | null = null;
   const ownsTerminalSlot = () => {
     const current = terminals.get(id);
-    return !current || current.terminal === terminal;
+    if (current) return current.terminal === terminal;
+    if (handleGeneration === null) return true;
+    return latestHandleGeneration.get(id) === handleGeneration;
   };
 
   // `registered` flips when this call puts its handle into `terminals`;
@@ -7933,11 +7988,15 @@ async function createManagedTerminal({
     closeTerminalSockets(id, JSON.stringify({ type: "exit", code: exitCode }));
     // Isolation plan slice I8 (round 2): a row a revocation keeps until its
     // stop is proven is ended by that revocation, not by this exit.
-    if (!rowsKeptForRevocation.has(id)) {
-      getFoundationState()
-        .then((state) => markTerminalSessionEnded(state.db, id))
-        .catch((err) => debug("Failed to mark terminal session ended:", err));
-    }
+    // Read at the write itself (round 3): a revocation may keep the row
+    // while the foundation state is awaited.
+    getFoundationState()
+      .then((state) => {
+        if (rowsKeptForRevocation.has(id)) return;
+        markTerminalSessionEnded(state.db, id);
+      })
+      .catch((err) => debug("Failed to mark terminal session ended:", err));
+    latestHandleGeneration.delete(id);
     notifyTerminalExit(ownerId, id);
     removeTerminalState(id);
     forgetTmuxReattach(id);
@@ -8177,6 +8236,8 @@ async function createManagedTerminal({
 
   terminals.set(id, managedTerminal);
   registered = true;
+  handleGeneration = ++terminalHandleGenerations;
+  latestHandleGeneration.set(id, handleGeneration);
   // A row kept by a failed revocation stop and restored later: this handle's
   // real exit must end it again.
   rowsKeptForRevocation.delete(id);

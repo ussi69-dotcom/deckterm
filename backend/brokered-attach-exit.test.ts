@@ -65,6 +65,22 @@ const deferredVerify = new Map<number, Array<(answer: unknown) => void>>();
 // test says so). Default 0, a proven stop.
 const killAnswers = new Map<string, number | "defer">();
 const deferredKills = new Map<string, Array<(code: number) => void>>();
+// Per uid: how many of the next verify-server calls are held ("defer") whatever
+// the server's own answer is.
+const deferNextVerify = new Map<number, number>();
+// Broker exec calls the test holds until it releases them (then answered as
+// usual).
+type ExecHold = {
+  match: (call: ExecCall) => boolean;
+  left: number;
+  waiting: Array<() => void>;
+};
+const execHolds: ExecHold[] = [];
+function holdExec(match: ExecHold["match"]): ExecHold {
+  const hold = { match, left: 1, waiting: [] as Array<() => void> };
+  execHolds.push(hold);
+  return hold;
+}
 let nextPid = 7000;
 
 mock.module("./services/broker-client", () => ({
@@ -75,7 +91,9 @@ mock.module("./services/broker-client", () => ({
   brokerVerifyServer: async (uid: number) => {
     verifyCalls.push({ uid, at: Date.now() });
     const server = servers.get(uid);
-    if (server?.verify === "defer") {
+    const heldNext = deferNextVerify.get(uid) ?? 0;
+    if (heldNext > 0) deferNextVerify.set(uid, heldNext - 1);
+    if (server?.verify === "defer" || heldNext > 0) {
       return new Promise((resolve) => {
         const waiting = deferredVerify.get(uid) ?? [];
         waiting.push(resolve);
@@ -91,6 +109,11 @@ mock.module("./services/broker-client", () => ({
       profileArgs: [...opts.profileArgs],
       at: Date.now(),
     });
+    const hold = execHolds.find((h) => h.left > 0 && h.match(opts));
+    if (hold) {
+      hold.left--;
+      await new Promise<void>((resolve) => hold.waiting.push(resolve));
+    }
     const [sub, flag, format] = opts.profileArgs;
     const server = servers.get(opts.uid);
     if (sub === "list-sessions" && flag === "-F" && server) {
@@ -155,6 +178,22 @@ mock.module("./services/broker-client", () => ({
   brokerCheckDetailed: () => {
     throw new Error("brokerCheckDetailed must not run in this test");
   },
+}));
+
+// The server-side re-attach policy, with delays a test may shorten (the
+// real policy's 1 s, 5 s and 30 s otherwise).
+const realReattachPolicy = await import("./services/tmux-reattach-policy");
+// Taken before the mock: the mock replaces the module's exports in place.
+const realPlanTmuxReattach = realReattachPolicy.planTmuxReattach;
+let testReattachBackoff: number[] | null = null;
+mock.module("./services/tmux-reattach-policy", () => ({
+  ...realReattachPolicy,
+  planTmuxReattach: (previousAttempts: number, attachLivedMs: number) =>
+    realPlanTmuxReattach(
+      previousAttempts,
+      attachLivedMs,
+      testReattachBackoff ? { backoffMs: testReattachBackoff } : {},
+    ),
 }));
 
 /** The attach client exits (a signal, a broker hiccup). */
@@ -435,22 +474,32 @@ type Opened = { id: string; userId: string; uid: number; attach: SpawnCall };
  * a proven own tmux server that lists it, and the session attached through
  * the restore a GET /api/terminals of that person runs (slice I7).
  */
-async function openSession(name: string, uid: number): Promise<Opened> {
-  const userId = createInvitedUser(db, {
-    provider: "cloudflare_access",
-    issuer: TEAM,
-    subject: `${name}-sub`,
-    role: "member",
-  }).user.id;
-  standInAccounts.set(`dk-ae-${name}`, { uid, gid: uid });
-  createOsMapping(db, {
-    userId,
-    osUsername: `dk-ae-${name}`,
-    osUid: uid,
-    osGid: uid,
-    createdBy: "test",
-  });
-  const id = `ae-${name}-1`;
+async function openSession(
+  name: string,
+  uid: number,
+  // A second session of a person opened before: that person's id and the
+  // session's number.
+  more?: { userId: string; n: number },
+): Promise<Opened> {
+  const userId =
+    more?.userId ??
+    createInvitedUser(db, {
+      provider: "cloudflare_access",
+      issuer: TEAM,
+      subject: `${name}-sub`,
+      role: "member",
+    }).user.id;
+  if (!more) {
+    standInAccounts.set(`dk-ae-${name}`, { uid, gid: uid });
+    createOsMapping(db, {
+      userId,
+      osUsername: `dk-ae-${name}`,
+      osUid: uid,
+      osGid: uid,
+      createdBy: "test",
+    });
+  }
+  const id = `ae-${name}-${more?.n ?? 1}`;
   recordTerminalSession(db, {
     id,
     actorUserId: userId,
@@ -473,16 +522,21 @@ async function openSession(name: string, uid: number): Promise<Opened> {
   });
   if (!ok) throw new Error(`binding not written for ${id}`);
   const pid = 5000 + (uid % 1000);
-  servers.set(uid, {
-    verify: proven(pid),
-    pid,
-    // A second session keeps the list non-empty when the test removes the
-    // first one (tmux would list nothing on a server with no session).
-    sessions: new Map([
-      [sessionName(id), created],
-      [sessionName(`ae-${name}-other`), created],
-    ]),
-  });
+  const known = servers.get(uid);
+  if (more && known) {
+    known.sessions.set(sessionName(id), created);
+  } else {
+    servers.set(uid, {
+      verify: proven(pid),
+      pid,
+      // A second session keeps the list non-empty when the test removes the
+      // first one (tmux would list nothing on a server with no session).
+      sessions: new Map([
+        [sessionName(id), created],
+        [sessionName(`ae-${name}-other`), created],
+      ]),
+    });
+  }
   const res = await app.fetch(
     new Request("http://deckterm.test/api/terminals", {
       headers: { "cf-access-jwt-assertion": await signJwt(`${name}-sub`) },
@@ -750,6 +804,143 @@ describe("a revocation that kills a brokered attach client", () => {
   }, 15_000);
 });
 
+const scopeStops = (uid: number) =>
+  killCalls.filter((t) => JSON.stringify(t) === scopeKey(uid)).length;
+const scopeStopFailedRows = (userId: string) =>
+  userAudit(userId).filter(([, , reason]) => reason === "scope_stop_failed").length;
+
+// Round 3 of the slice: the fixes after the independent review.
+describe("after the review", () => {
+  test("a re-attach refused while the revocation's stop keeps failing is bounded by the policy (three attempts), not retried every second", async () => {
+    // Short delays for this case: 500 ms, then 200 ms, then 300 ms.
+    testReattachBackoff = [500, 200, 300];
+    try {
+      const sami = await openSession("sami", 63014);
+      killAnswers.set(scopeKey(63014), 71);
+      const since = Date.now();
+      die(sami.attach);
+      expect(await until(() => livenessProbes(since).some((c) => c.uid === 63014))).toBe(true);
+      // Disabled before the first retry fires; this revocation's stop fails.
+      await setDisabledByOwner(sami.userId, true);
+      expect(scopeStops(63014)).toBe(1);
+
+      // Each of the three retries judges the row, revokes again and fails
+      // again; then the policy stops.
+      await Bun.sleep(3000);
+      expect(scopeStops(63014)).toBe(4);
+      expect(scopeStopFailedRows(sami.userId)).toBe(4);
+      await Bun.sleep(1500);
+      expect(scopeStops(63014)).toBe(4);
+      expect(scopeStopFailedRows(sami.userId)).toBe(4);
+      expect(status(sami.id)).toBe("active");
+      expect(attachSpawnsOf(sami.id)).toHaveLength(1);
+    } finally {
+      testReattachBackoff = null;
+    }
+  }, 15_000);
+
+  test("a superseded handle whose probe answers late does not end the row or cancel the newer handle's re-attach", async () => {
+    const rosa = await openSession("rosa", 63015);
+    killAnswers.set(scopeKey(63015), 71);
+    // The probe of the attach client the revocation kills (handle A) is held.
+    deferNextVerify.set(63015, 1);
+    await setDisabledByOwner(rosa.userId, true);
+    expect(await until(() => (deferredVerify.get(63015)?.length ?? 0) === 1)).toBe(true);
+    expect(status(rosa.id)).toBe("active");
+
+    // Enabled again; the row is restored as handle B.
+    killAnswers.delete(scopeKey(63015));
+    await setDisabledByOwner(rosa.userId, false);
+    const res = await app.fetch(
+      new Request("http://deckterm.test/api/terminals", {
+        headers: { "cf-access-jwt-assertion": await signJwt("rosa-sub") },
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(await until(() => attachSpawnsOf(rosa.id).length === 2)).toBe(true);
+
+    // B's attach dies while the session lives: B detaches, its retry is due.
+    const since = Date.now();
+    die(attachSpawnsOf(rosa.id)[1]);
+    expect(await until(() => livenessProbes(since).some((c) => c.uid === 63015))).toBe(true);
+    await Bun.sleep(100);
+
+    // Now A's probe answers, with the slot empty.
+    for (const answer of deferredVerify.get(63015)!.splice(0)) {
+      answer(proven(servers.get(63015)!.pid));
+    }
+    await Bun.sleep(200);
+    expect(status(rosa.id)).toBe("active");
+    // B's retry still runs and re-attaches.
+    expect(await until(() => attachSpawnsOf(rosa.id).length === 3, 4000)).toBe(true);
+    expect(status(rosa.id)).toBe("active");
+  }, 15_000);
+
+  test("every brokered row of a revocation is kept from the start: a second terminal that exits by itself meanwhile is not ended before the stop is proven", async () => {
+    const tA = await openSession("tara", 63016);
+    const tB = await openSession("tara", 63016, { userId: tA.userId, n: 2 });
+    killAnswers.set(scopeKey(63016), 71);
+    // The revocation's cleanup of terminal A is held at its kill-session.
+    const held = holdExec(
+      (call) => call.profileArgs[0] === "kill-session" && call.session === sessionName(tA.id),
+    );
+    const revocation = setDisabledByOwner(tA.userId, true);
+    expect(await until(() => held.waiting.length === 1)).toBe(true);
+
+    // Meanwhile B exits by itself, and its own server proves it gone.
+    servers.get(63016)!.sessions.delete(sessionName(tB.id));
+    const since = Date.now();
+    die(tB.attach);
+    expect(await until(() => livenessProbes(since).some((c) => c.uid === 63016))).toBe(true);
+    await Bun.sleep(300);
+    expect(status(tB.id)).toBe("active");
+
+    // The cleanup goes on; the stop fails: both rows stay active.
+    for (const release of held.waiting.splice(0)) release();
+    await revocation;
+    expect(status(tA.id)).toBe("active");
+    expect(status(tB.id)).toBe("active");
+
+    // A later revocation with a proven stop ends both, each with its row.
+    killAnswers.delete(scopeKey(63016));
+    await setDisabledByOwner(tA.userId, true);
+    for (const t of [tA, tB]) {
+      expect(status(t.id)).toBe("ended");
+      expect(auditRows(t.id)).toEqual([
+        ADOPTED,
+        ["terminal.revoked", "allow", "user_disabled"],
+      ]);
+    }
+  }, 15_000);
+
+  test("a restore stalled at its pane reads while a revocation gives up waiting attaches nothing", async () => {
+    const uma = await openSession("uma", 63017);
+    const since = Date.now();
+    die(uma.attach);
+    expect(await until(() => livenessProbes(since).some((c) => c.uid === 63017))).toBe(true);
+    // The retry (about 1 s later) is adopted, counts its create, and stalls
+    // at the pane capture.
+    const held = holdExec(
+      (call) =>
+        call.profileArgs[0] === "capture-pane" &&
+        call.profileArgs.includes("-S") &&
+        call.session === sessionName(uma.id),
+    );
+    expect(await until(() => held.waiting.length === 1, 4000)).toBe(true);
+
+    // The disable waits for that create (10 s), gives up, and its stop fails.
+    killAnswers.set(scopeKey(63017), 71);
+    await setDisabledByOwner(uma.userId, true);
+    expect(status(uma.id)).toBe("active");
+
+    // The capture returns: nothing is attached.
+    for (const release of held.waiting.splice(0)) release();
+    await Bun.sleep(500);
+    expect(attachSpawnsOf(uma.id)).toHaveLength(1);
+    expect(status(uma.id)).toBe("active");
+  }, 20_000);
+});
+
 // Last in the file: a real web server in this process, for the idle reaper
 // (its timer callback is taken when the server starts and run by hand) and
 // for shutdown, which marks the whole process as shutting down, for good. It
@@ -819,7 +1010,7 @@ describe("with the web server started", () => {
     }
   }, 15_000);
 
-  test("during shutdown an attach client that dies, also one whose probe is still running when shutdown begins, ends nothing and re-attaches nothing", async () => {
+  test("during shutdown an attach client that dies, also one whose probe is still running when shutdown begins, and a retry whose decision is still running, ends nothing and re-attaches nothing", async () => {
     const gina = await openSession("gina", 63007);
     const hank = await openSession("hank", 63008);
     // hank's probe is still waiting for the broker when shutdown begins; the
@@ -827,6 +1018,32 @@ describe("with the web server started", () => {
     servers.get(63008)!.verify = "defer";
     die(hank.attach);
     expect(await until(() => (deferredVerify.get(63008)?.length ?? 0) === 1)).toBe(true);
+    // Round 3: olga's and pete's attach clients died while their sessions
+    // live; each server-side retry is waiting for the broker's decision when
+    // shutdown begins. olga's answer then says "missing", pete's "adopt".
+    const olga = await openSession("olga", 63018);
+    const pete = await openSession("pete", 63019);
+    const diedAt = Date.now();
+    die(olga.attach);
+    die(pete.attach);
+    expect(
+      await until(
+        () =>
+          livenessProbes(diedAt).some((c) => c.uid === 63018) &&
+          livenessProbes(diedAt).some((c) => c.uid === 63019),
+      ),
+    ).toBe(true);
+    await Bun.sleep(100);
+    deferNextVerify.set(63018, 1);
+    deferNextVerify.set(63019, 1);
+    expect(
+      await until(
+        () =>
+          (deferredVerify.get(63018)?.length ?? 0) === 1 &&
+          (deferredVerify.get(63019)?.length ?? 0) === 1,
+        4000,
+      ),
+    ).toBe(true);
 
     expect(sigterm).toBeDefined();
     const exit = spyOn(process, "exit").mockImplementation((() => undefined) as never);
@@ -834,12 +1051,20 @@ describe("with the web server started", () => {
     const spawnsBefore = spawnCalls.length;
     const ginaAudit = auditRows(gina.id);
     const hankAudit = auditRows(hank.id);
+    const olgaAudit = auditRows(olga.id);
+    const peteAudit = auditRows(pete.id);
     try {
       sigterm!("SIGTERM");
       // Shutdown killed every attach client (gina's among them).
       expect(await until(() => gina.attach.exited)).toBe(true);
       for (const answer of deferredVerify.get(63008)!) {
         answer({ ...proven(0), scopeActive: false, serverProven: null, listenerPid: null });
+      }
+      for (const answer of deferredVerify.get(63018)!) {
+        answer({ ...proven(0), scopeActive: false, serverProven: null, listenerPid: null });
+      }
+      for (const answer of deferredVerify.get(63019)!) {
+        answer(proven(servers.get(63019)!.pid));
       }
       await Bun.sleep(1500);
     } finally {
@@ -849,6 +1074,10 @@ describe("with the web server started", () => {
     expect(status(hank.id)).toBe("active");
     expect(auditRows(gina.id)).toEqual(ginaAudit);
     expect(auditRows(hank.id)).toEqual(hankAudit);
+    expect(status(olga.id)).toBe("active");
+    expect(status(pete.id)).toBe("active");
+    expect(auditRows(olga.id)).toEqual(olgaAudit);
+    expect(auditRows(pete.id)).toEqual(peteAudit);
     expect(livenessProbes(since)).toEqual([]);
     expect(spawnCalls.length).toBe(spawnsBefore);
     expect(sharedAsked(gina.id)).toEqual([]);
