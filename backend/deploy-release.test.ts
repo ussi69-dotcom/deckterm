@@ -724,6 +724,12 @@ import * as probePath from "node:path";
 const FAKE_SYSTEMCTL_VERBS = String.raw`#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >>"$FAKE_SYSTEMCTL_CALLS"
+if [[ "${"$"}{2:-}" == is-active ]]; then
+  active_state=${"$"}{FAKE_SYSTEMCTL_ACTIVE:-inactive}
+  printf '%s\n' "$active_state"
+  [[ "$active_state" == active ]] && exit 0
+  exit 3
+fi
 stop_service() {
   if [[ -f "$FAKE_SERVICE_PID_FILE" ]]; then
     old_pid=$(<"$FAKE_SERVICE_PID_FILE")
@@ -856,7 +862,10 @@ test("first install on an empty host promotes, records a schema contract and sta
   expect(installed.stdout).toContain("production is serving release first-release");
   expect(readlinkSync(setup.currentLink)).toBe(join(setup.releasesDir, "first-release"));
   expect(pathExists(join(setup.deployRoot, "previous"))).toBe(false);
-  expect(readCalls(setup)).toEqual(["--user restart fake-deckterm.service"]);
+  expect(readCalls(setup)).toEqual([
+    "--user is-active fake-deckterm.service",
+    "--user start fake-deckterm.service",
+  ]);
 
   // The new release's schema contract is the baseline of the next upgrade.
   const contractPath = join(setup.contractsDir, "first-release.json");
@@ -929,21 +938,6 @@ test("first install refuses when a state database exists", async () => {
       },
       expectText: (setup) => join(setup.liveState, "runtime.json"),
     },
-    {
-      // No DECKTERM_STATE_DIR: the service's default under HOME is checked,
-      // exactly as the normal path's backup finds it.
-      home: true,
-      prepare: (setup) => {
-        writeFileSync(
-          setup.sharedEnv,
-          readFileSync(setup.sharedEnv, "utf8").replace(/^DECKTERM_STATE_DIR=.*\n/m, ""),
-          { mode: 0o600 },
-        );
-        mkdirSync(join(setup.root, ".deckterm"), { mode: 0o700 });
-        writeFileSync(join(setup.root, ".deckterm", "deckterm.db"), "", { mode: 0o600 });
-      },
-      expectText: (setup) => join(setup.root, ".deckterm", "deckterm.db"),
-    },
   ];
   for (const refusal of refusals) {
     const setup = createFirstInstallFixture();
@@ -965,25 +959,57 @@ test("first install refuses when a state database exists", async () => {
     expect(readSpy(setup)).toEqual([]);
   }
 
-  // A state folder setting the driver cannot place refuses too.
-  const setup = createFirstInstallFixture();
-  writeFileSync(
-    setup.sharedEnv,
-    readFileSync(setup.sharedEnv, "utf8").replace(
-      /^DECKTERM_STATE_DIR=.*$/m,
-      "DECKTERM_STATE_DIR=relative/state",
-    ),
-    { mode: 0o600 },
-  );
-  const unknown = await runShell(
-    driver,
-    ["--first-install", "first-release"],
-    firstInstallEnv(setup, targetPort, candidatePort),
-  );
-  expect(unknown.exitCode).toBe(1);
-  expect(unknown.stderr).toContain("First install refused: cannot tell which state folder");
-  expect(pathExists(setup.currentLink)).toBe(false);
-  expect(pathExists(join(setup.releasesDir, "first-release"))).toBe(false);
+  // A state folder the driver cannot read from the settings file itself
+  // refuses: a relative path, a "$" reference, a missing line (even with an
+  // existing database under the default home folder, and even when the
+  // driver's own environment sets the variable).
+  const unknownCases: Array<{ line: string | null; prepare?: (setup: FirstInstallFixture) => void; env?: (setup: FirstInstallFixture, env: Record<string, string>) => void; keep?: (setup: FirstInstallFixture) => string }> = [
+    { line: "DECKTERM_STATE_DIR=relative/state" },
+    { line: "DECKTERM_STATE_DIR=$HOME/state" },
+    {
+      line: null,
+      prepare: (setup) => {
+        mkdirSync(join(setup.root, ".deckterm"), { mode: 0o700 });
+        writeFileSync(join(setup.root, ".deckterm", "deckterm.db"), "", { mode: 0o600 });
+      },
+      env: (setup, env) => {
+        env.HOME = setup.root;
+      },
+      keep: (setup) => join(setup.root, ".deckterm", "deckterm.db"),
+    },
+    {
+      line: null,
+      env: (setup, env) => {
+        env.DECKTERM_STATE_DIR = setup.liveState;
+      },
+    },
+  ];
+  for (const unknownCase of unknownCases) {
+    const setup = createFirstInstallFixture();
+    const original = readFileSync(setup.sharedEnv, "utf8");
+    writeFileSync(
+      setup.sharedEnv,
+      unknownCase.line === null
+        ? original.replace(/^DECKTERM_STATE_DIR=.*\n/m, "")
+        : original.replace(/^DECKTERM_STATE_DIR=.*$/m, unknownCase.line),
+      { mode: 0o600 },
+    );
+    unknownCase.prepare?.(setup);
+    const env = firstInstallEnv(setup, targetPort, candidatePort);
+    unknownCase.env?.(setup, env);
+    const unknown = await runShell(driver, ["--first-install", "first-release"], env);
+    expect(unknown.exitCode).toBe(1);
+    const lines = unknown.stderr.trim().split("\n");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toStartWith("First install refused: cannot tell which state folder");
+    expect(lines[0]).toContain(`set DECKTERM_STATE_DIR in ${setup.sharedEnv}`);
+    expect(lines[0]).toContain("Nothing was deleted.");
+    if (unknownCase.keep) expect(pathExists(unknownCase.keep(setup))).toBe(true);
+    expect(pathExists(setup.currentLink)).toBe(false);
+    expect(pathExists(join(setup.releasesDir, "first-release"))).toBe(false);
+    expect(readCalls(setup)).toEqual([]);
+    expect(readSpy(setup)).toEqual([]);
+  }
 }, 60_000);
 
 test("first install refuses when a current link exists", async () => {
@@ -1069,8 +1095,11 @@ test("a failed first install removes current and the release folder, and the sam
   // The shared settings file and the releases folder are left in place.
   expect(existsSync(setup.sharedEnv)).toBe(true);
   expect(existsSync(setup.releasesDir)).toBe(true);
+  // The failed start is followed by a stop: a unit that restarts itself on
+  // failure must not keep trying from the release folder cleanup removed.
   expect(readCalls(setup)).toEqual([
-    "--user restart fake-deckterm.service",
+    "--user is-active fake-deckterm.service",
+    "--user start fake-deckterm.service",
     "--user stop fake-deckterm.service",
   ]);
   await expectPortClosed(candidatePort);
@@ -1242,5 +1271,69 @@ test("first install refuses before creating anything when the target port is in 
     expect(readSpy(setup)).toEqual([]);
   } finally {
     await new Promise<void>((resolveClose) => holder.close(() => resolveClose()));
+  }
+}, 30_000);
+
+test("first install refuses a state folder inside, equal to or around what it creates or removes", async () => {
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const placements: Array<[string, (setup: FirstInstallFixture) => string]> = [
+    ["inside the release folder", (setup) => join(setup.releasesDir, "first-release", "state")],
+    ["equal to the releases folder", (setup) => setup.releasesDir],
+    [
+      "through a link into the releases folder",
+      (setup) => {
+        symlinkSync(setup.releasesDir, join(setup.root, "state-link"));
+        return join(setup.root, "state-link", "state");
+      },
+    ],
+    ["around the deploy layout", (setup) => setup.deployRoot],
+    ["inside the candidate area", (setup) => join(setup.deployRoot, "shared", ".candidate-first-release.x", "state")],
+    ["inside the schema-contracts folder", (setup) => join(setup.contractsDir, "state")],
+    ["at the current link path", (setup) => setup.currentLink],
+  ];
+  for (const [, place] of placements) {
+    const setup = createFirstInstallFixture();
+    const stateDir = place(setup);
+    writeFileSync(
+      setup.sharedEnv,
+      readFileSync(setup.sharedEnv, "utf8").replace(
+        /^DECKTERM_STATE_DIR=.*$/m,
+        `DECKTERM_STATE_DIR=${stateDir}`,
+      ),
+      { mode: 0o600 },
+    );
+    const env = firstInstallEnv(setup, targetPort, candidatePort);
+    env.FAKE_LIVE_STATE = stateDir;
+    const result = await runShell(driver, ["--first-install", "first-release"], env);
+    expect(result.exitCode).toBe(1);
+    const lines = result.stderr.trim().split("\n");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toStartWith(`First install refused: the state folder ${stateDir}`);
+    expect(lines[0]).toContain("Nothing was deleted.");
+    expect(pathExists(setup.currentLink)).toBe(false);
+    expect(pathExists(join(setup.releasesDir, "first-release"))).toBe(false);
+    expect(readCalls(setup)).toEqual([]);
+    expect(readSpy(setup)).toEqual([]);
+  }
+}, 60_000);
+
+test("first install refuses a unit that is already active and neither restarts nor stops it", async () => {
+  const [targetPort, candidatePort] = await twoFreePorts();
+  for (const activeState of ["active", "activating"]) {
+    const setup = createFirstInstallFixture();
+    const env = firstInstallEnv(setup, targetPort, candidatePort);
+    env.FAKE_SYSTEMCTL_ACTIVE = activeState;
+    const result = await runShell(driver, ["--first-install", "first-release"], env);
+    expect(result.exitCode).toBe(1);
+    const lines = result.stderr.trim().split("\n");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toStartWith("First install refused: the unit fake-deckterm.service is already");
+    expect(lines[0]).toContain(activeState);
+    expect(lines[0]).toContain("Nothing was deleted.");
+    expect(readCalls(setup)).toEqual(["--user is-active fake-deckterm.service"]);
+    expect(existsSync(setup.servicePidFile)).toBe(false);
+    expect(pathExists(setup.currentLink)).toBe(false);
+    expect(pathExists(join(setup.releasesDir, "first-release"))).toBe(false);
+    expect(readSpy(setup)).toEqual([]);
   }
 }, 30_000);
