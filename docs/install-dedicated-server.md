@@ -348,6 +348,7 @@ Important proxy settings:
 
 ```bash
 bash scripts/doctor.sh /path/to/the/settings/file
+bash scripts/doctor.sh --unit deckterm.service
 ```
 
 The doctor reads the settings file as data, with the same rules systemd uses
@@ -355,6 +356,18 @@ for `EnvironmentFile=`; it never runs anything written in it. Pass the file the
 service uses (the unit's `EnvironmentFile=`); without an argument it reads
 `DECKTERM_DOCTOR_ENV`, then `.env` in the current folder. Run it as the
 service account, so it finds the same state folder and the same `PATH`.
+
+A unit can set settings too, with `Environment=` lines in the unit or its
+drop-in files. With `--unit <name>` the doctor also asks the account's own
+systemd (`systemctl --user show`) for that unit's `Environment=` values and
+counts them as settings. When the unit and the settings file set the same name,
+the file wins, as it does for the service (systemd applies `EnvironmentFile=`
+after `Environment=`). Without a settings-file argument, a unit that names
+exactly one `EnvironmentFile=` gives the file to read. The first line of the
+output names what was read. If systemctl is missing, the account's systemd
+cannot be reached or the unit does not exist, that is one `FAIL:` line and
+the rest of the checks run on the file alone. The unit's values are never
+printed, only their names.
 
 It prints every problem in one run, one line each (`OK:`, `WARN:` or
 `FAIL:`), and exits 1 when any line is `FAIL:`:
@@ -365,6 +378,11 @@ It prints every problem in one run, one line each (`OK:`, `WARN:` or
   `your-team-name` or `deckterm.example.com`);
 - the tools the publish mode needs (`cloudflared`, `nginx`) and tmux 3.4 or
   newer when `TMUX_BACKEND=1`;
+- with `--unit`, the unit's `NoNewPrivileges=` setting: with per-user
+  isolation on (`DECKTERM_OS_ISOLATION=1`) it is a `FAIL:`, because isolation
+  reaches its root helper through `sudo`, which cannot work under it (start-up
+  refuses the same way); with isolation off it is a note that `sudo` does not
+  work in terminals;
 - the running server, found through `runtime.json` in the state folder, which
   the server writes (mode 0600) once it is bound. The doctor shows
   `running_port` next to the configured `port`, warns when they differ (the

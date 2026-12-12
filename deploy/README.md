@@ -121,7 +121,10 @@ Then run `systemctl --user daemon-reload` and
 `systemctl --user restart deckterm.service`.
 
 Per-user isolation does not work with this setting: the service could no longer
-start any shell.
+start any shell. With `DECKTERM_OS_ISOLATION=1` and no-new-privileges, start-up
+refuses with a line that says so, the Setup panel's doctor shows it as a failed
+check, and `bash scripts/doctor.sh --unit deckterm.service` reports it from the
+unit's settings.
 
 `KillMode=process` and the optional tmux unit below are belt and braces: the
 tmux unit keeps the tmux server out of the backend's control group in the first

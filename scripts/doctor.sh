@@ -3,7 +3,7 @@
 # Setup panel and the documents call it. The checks are in scripts/doctor.ts,
 # which reads the settings file as data; this wrapper never sources it.
 #
-#   bash scripts/doctor.sh [settings-file]
+#   bash scripts/doctor.sh [settings-file] [--unit <name>]
 set -euo pipefail
 
 if ! command -v bun >/dev/null 2>&1; then

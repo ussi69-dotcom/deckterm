@@ -27,6 +27,11 @@ import {
   tmuxSplitMessage,
   tmuxVersionVerdict,
 } from "./tmux-version";
+import {
+  NO_NEW_PRIVILEGES_ISOLATION,
+  NO_NEW_PRIVILEGES_NOTE,
+  type NoNewPrivsFact,
+} from "./no-new-privileges";
 
 // The settings file is read and written only through backend/env-file.ts
 // (systemd's rules, as data). Kept as an export for existing importers.
@@ -429,6 +434,26 @@ export function brokerVersionDoctorCheck(
     raw: `${status.toUpperCase()}: ${message}`,
     source: "config",
   };
+}
+
+/**
+ * The doctor line for no-new-privileges (backend/no-new-privileges.ts), from
+ * the service's own flag: with isolation on, a failed check with the start-up
+ * refusal's sentence (the command-line doctor with --unit prints the same
+ * text); with isolation off, a note that terminals cannot use sudo. Null when
+ * the flag is not set or not known.
+ */
+export function noNewPrivilegesDoctorCheck(
+  isolation: boolean,
+  fact: NoNewPrivsFact,
+): DoctorCheck | null {
+  if (fact !== "set") return null;
+  return isolation
+    ? createConfigCheck(
+        "failed",
+        problemMessage({ level: "error", key: "DECKTERM_OS_ISOLATION", ...NO_NEW_PRIVILEGES_ISOLATION }),
+      )
+    : createConfigCheck("ok", NO_NEW_PRIVILEGES_NOTE);
 }
 
 async function buildDeploymentChecks({
