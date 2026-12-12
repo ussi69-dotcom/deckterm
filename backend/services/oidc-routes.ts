@@ -337,6 +337,23 @@ export function createOidcSessionGate(deps: OidcHttpDeps): MiddlewareHandler {
   };
 }
 
+/**
+ * Whether the request carries the cookie of a session that is good now: the
+ * gate's own lookup, without a touch. For an open path, which the gate lets
+ * through without looking (review of the integrated pass, F7: /api/health).
+ */
+export async function requestHasLiveSession(
+  c: Context,
+  deps: OidcHttpDeps,
+): Promise<boolean> {
+  const handle = readSessionHandle(c.req.header("cookie"));
+  if (!handle) return false;
+  return lookupSession(await deps.db(), handle, {
+    now: deps.clock(),
+    fingerprint: deps.config.fingerprint,
+  }).ok;
+}
+
 /** Every /auth/* and /api/auth/* response (design 5.1, "Hygiene"). Installed
  * before every other middleware, so the refusals of the browser boundary and
  * of the gate get the headers too. */
@@ -458,11 +475,14 @@ export async function issueOwnerSessionAfterBootstrap(
 
 /** Disabling a person ends all their sign-in sessions (design 5.3, 6.3);
  * called from server.ts's killUserSessions. Writes one audit row when any
- * session ended. */
+ * session ended, with the canonical id of the person who disabled them
+ * (invariant I18, review of the integrated pass F4); null when the system
+ * itself disables (start-up's reconcile). */
 export function revokeSessionsOfDisabledUser(
   db: Database,
   userId: string,
   now: Date = new Date(),
+  actorUserId: string | null = null,
 ): number {
   const revoked = revokeAllSessionsForUser(db, userId, {
     now,
@@ -470,7 +490,7 @@ export function revokeSessionsOfDisabledUser(
   });
   if (revoked > 0) {
     writeAuditEvent(db, {
-      actorUserId: null,
+      actorUserId,
       action: "auth.sessions.revoke",
       resourceType: "user",
       resourceId: userId,

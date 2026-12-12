@@ -15,6 +15,7 @@ import {
   SESSION_ENDED_CLOSE_REASON,
   createSocketSessions,
   isTerminalInputMessage,
+  terminalSocketSessionBinding,
   validateSocketSession,
 } from "./oidc-socket-sessions";
 
@@ -416,4 +417,57 @@ test("server.ts checks the session before it discards a read-only socket's messa
   );
   // One check only.
   expect(handler.split("oidcSocketSessions?.allowMessage(").length).toBe(2);
+});
+
+// Review of the integrated sign-in pass (F2): with company sign-in on, a
+// terminal socket is always tied to the sign-in session it came through. An
+// actor without a session id (which the upgrade cannot produce today) gets the
+// answer an upgrade without a valid session gets, and open() closes a socket
+// without the tie should one ever arrive. With company sign-in off nothing
+// changes: no tie and no refusal.
+test("in company sign-in mode an upgrade whose actor has no session id is refused (fail closed); with sign-in off nothing changes", () => {
+  const actor = {
+    id: "user_0123456789ab",
+    email: "a@example.test",
+    source: "oidc" as const,
+    issuer: ISSUER,
+    subject: `oid:${OID_A}`,
+  };
+  expect(terminalSocketSessionBinding(true, { ...actor, sessionId: "auth_1" })).toEqual({
+    ok: true,
+    authSessionId: "auth_1",
+  });
+  for (const unbound of [
+    actor,
+    { ...actor, sessionId: "" },
+    { ...actor, source: "cloudflare_access" as const, sessionId: "auth_1" },
+    undefined,
+  ]) {
+    expect(terminalSocketSessionBinding(true, unbound)).toEqual({ ok: false });
+  }
+  const cloudflare = { id: "a@example.test", email: "a@example.test", source: "cloudflare_access" as const };
+  expect(terminalSocketSessionBinding(false, cloudflare)).toEqual({ ok: true });
+  expect(terminalSocketSessionBinding(false, undefined)).toEqual({ ok: true });
+
+  // server.ts uses it: the refusal comes right after authentication, with the
+  // answer of an upgrade without a valid session, and the socket carries only
+  // the session id it returned.
+  const source = readFileSync(join(import.meta.dir, "..", "server.ts"), "utf8");
+  const fetchStart = source.indexOf('if (url.pathname.startsWith("/ws/terminals/")) {');
+  const upgradeAt = source.indexOf("server.upgrade(req, {", fetchStart);
+  const route = source.slice(fetchStart, upgradeAt);
+  const binding = route.indexOf("terminalSocketSessionBinding(");
+  expect(binding).toBeGreaterThan(route.indexOf("authenticateWebSocketRequest(req)"));
+  expect(route.slice(binding, binding + 400)).toContain(
+    'new Response("signin_required", { status: 401 })',
+  );
+  const data = source.slice(upgradeAt, source.indexOf("if (success) return undefined;", upgradeAt));
+  expect(data).toContain("authSessionId: socketBinding.authSessionId");
+  expect(data).not.toContain("auth.actor.sessionId");
+  // open(): in sign-in mode a socket without the tie closes with 4401 before
+  // it does anything.
+  const openStart = source.indexOf("open(ws: ServerWebSocket<WsData>) {");
+  const open = source.slice(openStart, source.indexOf("handoffTmuxSession(", openStart));
+  expect(open).toContain("data.authSessionId === undefined");
+  expect(open).toContain("ws.close(SESSION_ENDED_CLOSE_CODE, SESSION_ENDED_CLOSE_REASON)");
 });

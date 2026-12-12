@@ -48,6 +48,7 @@ import {
   readSessionHandle,
   registerOidcAuthRoutes,
   registerOidcSignInRoutes,
+  requestHasLiveSession,
   revokeSessionsOfDisabledUser,
   revokeSessionsOfOtherConfigurations,
   revokeSessionsWithoutSignIn,
@@ -56,11 +57,15 @@ import {
   type OidcSignInClient,
 } from "./services/oidc-routes";
 import { createOidcClient } from "./services/oidc-client";
+import { createSigninLimits } from "./services/signin-limits";
 import { lookupSession } from "./services/auth-sessions";
 import {
   createSocketSessions,
   isTerminalInputMessage,
+  SESSION_ENDED_CLOSE_CODE,
+  SESSION_ENDED_CLOSE_REASON,
   SOCKET_SESSION_SWEEP_MS,
+  terminalSocketSessionBinding,
   type SocketSessions,
 } from "./services/oidc-socket-sessions";
 import {
@@ -164,6 +169,7 @@ import { isCloudflareAudienceAllowed } from "./cloudflare-access-guards";
 import {
   applyOnboardingProfile,
   runOnboardingDoctor,
+  type CompanySignInDoctorContext,
   brokerVersionDoctorCheck,
   noNewPrivilegesDoctorCheck,
   applyOnboardingRemediation,
@@ -2941,6 +2947,14 @@ function teamGuardRefuses(
 let oidcSignInConfig: OidcConfig | null = null;
 
 /**
+ * Company sign-in (review of the integrated pass, F3): what start-up's check
+ * established while this server is in OIDC mode (its problems, which never
+ * hold key material), for the Setup doctor, which does not read the key again
+ * for a caller who may not see everything in Setup. Null otherwise.
+ */
+let oidcStartupCheck: CompanySignInDoctorContext["startup"] = null;
+
+/**
  * Company sign-in (slice O5a): true once createWebApp has built an app with
  * the OIDC session gate. From then on getCurrentActor in this process gives
  * only "oidc" actors, read from the session the gate found; a request the gate
@@ -2967,9 +2981,9 @@ let oidcSocketSessions: SocketSessions | null = null;
 export async function loadOidcSignInConfig(
   env: Record<string, string | undefined> = process.env,
 ): Promise<OidcConfig | null> {
-  oidcSignInConfig = oidcSignInRequested(env)
-    ? (await validateOidcConfig(env)).config
-    : null;
+  const result = oidcSignInRequested(env) ? await validateOidcConfig(env) : null;
+  oidcSignInConfig = result?.config ?? null;
+  oidcStartupCheck = result?.config ? { problems: [...result.problems] } : null;
   return oidcSignInConfig;
 }
 
@@ -7393,13 +7407,21 @@ async function killUserSessions(
     // Hardening H1-4: the caller is itself a create in flight (the resolver
     // found drift inside a create), so the wait leaves that one create out.
     ownCreates?: number;
+    // Company sign-in (review of the integrated pass, F4): the canonical id
+    // of the person who disabled this one, for the sign-in revoke row.
+    actorUserId?: string;
   } = {},
 ): Promise<RevocationOutcome | null> {
   const state = await getFoundationState();
   // Company sign-in (slice O5a): disabling a person also ends their sign-in
   // sessions (none exist with company sign-in off).
   if (reason === "user_disabled") {
-    revokeSessionsOfDisabledUser(state.db, userId);
+    revokeSessionsOfDisabledUser(
+      state.db,
+      userId,
+      new Date(),
+      opts.actorUserId ?? null,
+    );
     // Slice O6: and closes their sessions' terminal sockets with 4401 now.
     oidcSocketSessions?.endSessionsOfUser(userId);
   }
@@ -9211,6 +9233,14 @@ export function createWebApp(
         sessionEnded: (sessionId) => oidcSocketSessions?.endSession(sessionId),
       }
     : null;
+  // Company sign-in (review of the integrated pass, F5): before the first
+  // owner exists, a signed-in person's wrong setup tokens leave deny rows
+  // within the caps of the sign-in routes (design 5.1, signin-limits.ts): a
+  // few full rows per waiting session and minute, at most 60 a minute in all,
+  // then one row with the number held back.
+  const bootstrapDenyLimits = oidcHttp
+    ? createSigninLimits({ now: () => oidcHttp.clock().getTime() })
+    : null;
   if (oidcHttp) {
     oidcHttpGateBuilt = true;
     oidcSocketClock = oidcHttp.clock;
@@ -9348,6 +9378,14 @@ export function createWebApp(
 
   // Health endpoint
   app.get("/api/health", async (c) => {
+    // Company sign-in (review of the integrated pass, F7): no edge stands in
+    // front, so without a valid sign-in session the answer holds only what
+    // its readers outside the app read: status and release (the release
+    // driver behind the installer, upgrade and rollback, and the doctor).
+    // The rest is for signed-in people.
+    if (oidcHttp && !(await requestHasLiveSession(c, oidcHttp))) {
+      return c.json({ status: "ok", release: DECKTERM_RELEASE });
+    }
     return c.json({
       status: "ok",
       version: DECKTERM_VERSION,
@@ -9366,6 +9404,18 @@ export function createWebApp(
     const ownerSource = actor.source;
     const body = await readJsonObjectBody(c.req);
     const state = await getFoundationState();
+    const heldBack = bootstrapDenyLimits?.takeSuppressedCount() ?? null;
+    if (heldBack !== null) {
+      writeAuditEvent(state.db, {
+        actorUserId: null,
+        action: "bootstrap.admin.create.suppressed",
+        resourceType: "server",
+        resourceId: "*",
+        decision: "deny",
+        reason: "audit_capped",
+        data: { suppressed: heldBack },
+      });
+    }
     const result = await bootstrapFirstAdmin({
       state,
       stateDir: DECKTERM_STATE_DIR,
@@ -9393,14 +9443,16 @@ export function createWebApp(
       env: process.env,
     });
     if (!result.ok) {
-      writeAuditEvent(state.db, {
-        actorUserId: ownerId,
-        action: "bootstrap.admin.create",
-        resourceType: "server",
-        resourceId: "*",
-        decision: "deny",
-        reason: result.error,
-      });
+      if (!bootstrapDenyLimits || bootstrapDenyLimits.allowDenyRow(ownerId)) {
+        writeAuditEvent(state.db, {
+          actorUserId: ownerId,
+          action: "bootstrap.admin.create",
+          resourceType: "server",
+          resourceId: "*",
+          decision: "deny",
+          reason: result.error,
+        });
+      }
       // The token matched and was used up, but the sign-in ended before
       // the owner was written: the page says so (slice O9).
       return c.json(
@@ -9738,7 +9790,9 @@ export function createWebApp(
     // The kill primitive runs AFTER the transaction commits (plan §5.1):
     // state before kill.
     if (wantsDisabled === true) {
-      await killUserSessions(targetId, "user_disabled");
+      await killUserSessions(targetId, "user_disabled", {
+        actorUserId: gate.ownerId,
+      });
     } else if (wasAdmin && wantsRole === "member") {
       await closeUserForeignAttachments(targetId, "role_demoted");
     }
@@ -9819,7 +9873,9 @@ export function createWebApp(
     })();
 
     if (decision === "disable") {
-      await killUserSessions(targetId, "user_disabled");
+      await killUserSessions(targetId, "user_disabled", {
+        actorUserId: gate.ownerId,
+      });
     } else if (decision === "make_member") {
       await closeUserForeignAttachments(targetId, "role_demoted");
     }
@@ -9908,7 +9964,9 @@ export function createWebApp(
     })();
 
     if (decision === "disable") {
-      await killUserSessions(principalId, "user_disabled");
+      await killUserSessions(principalId, "user_disabled", {
+        actorUserId: gate.ownerId,
+      });
     } else {
       await closeUserForeignAttachments(principalId, "grant_revoked");
     }
@@ -10804,6 +10862,10 @@ export function createWebApp(
       isOsIsolationEnabled(process.env),
       readNoNewPrivs(),
     );
+    // Who may see everything in Setup: that rule also decides whether the
+    // company sign-in check may read the key and certificate files again
+    // (review of the integrated pass, F3).
+    const visibility = await actorSetupPathVisibility(c);
     const report = await runOnboardingDoctor({
       runtime: getBoundRuntime(),
       tmuxSocketPath: TMUX_BACKEND ? TMUX_SOCKET_PATH : undefined,
@@ -10829,13 +10891,13 @@ export function createWebApp(
         host,
         forwardedProto,
       },
+      companySignIn: { startup: oidcStartupCheck, freshRead: visibility.all },
     });
     // Same rule as env-info: unless the actor may see everything, the report
     // keeps its shape, but the roots it may not see, the state folder and the
     // home folder are replaced by labels wherever they appear (checks,
     // config, snippets, script output). Roots it may see are listed first
     // with themselves as label, so they stay readable.
-    const visibility = await actorSetupPathVisibility(c);
     const state = await getFoundationState();
     const shown = visibility.all
       ? report
@@ -15902,6 +15964,9 @@ async function startOwnedWebServer(
     const oidcCheck = await checkOidcAtStartup(startupEnv);
     configProblems.push(...oidcCheck.problems);
     oidcSignInConfig = oidcCheck.config;
+    oidcStartupCheck = oidcCheck.config
+      ? { problems: [...oidcCheck.problems] }
+      : null;
   }
   const configWarnings = configProblems.filter((p) => p.level === "warning");
   if (configWarnings.length > 0)
@@ -16229,6 +16294,17 @@ async function startOwnedWebServer(
             status: auth.status || 401,
           });
         }
+        // Company sign-in (review of the integrated pass, F2): in OIDC mode a
+        // terminal socket is always tied to its sign-in session; an actor
+        // without a session id gets the answer of an upgrade without a valid
+        // session (fail closed).
+        const socketBinding = terminalSocketSessionBinding(
+          Boolean(oidcSignInConfig || oidcHttpGateBuilt),
+          auth.actor,
+        );
+        if (!socketBinding.ok) {
+          return new Response("signin_required", { status: 401 });
+        }
         const routeCapability = getRouteCapability(req.method, url.pathname);
         if (!routeCapability) {
           return new Response("Missing route capability", { status: 500 });
@@ -16407,8 +16483,8 @@ async function startOwnedWebServer(
             lastEventId: Number.isFinite(lastEventId) ? lastEventId : null,
             scroll: socketWantsScrollFrames(url),
             agents: socketWantsAgentsFrames(url),
-            ...(auth.actor?.source === "oidc" && auth.actor.sessionId
-              ? { authSessionId: auth.actor.sessionId }
+            ...(socketBinding.authSessionId
+              ? { authSessionId: socketBinding.authSessionId }
               : {}),
           },
         });
@@ -16431,6 +16507,16 @@ async function startOwnedWebServer(
 
         if (!term || !sockets) {
           ws.close();
+          return;
+        }
+
+        // Company sign-in (review of the integrated pass, F2): in OIDC mode
+        // a socket without the tie to its sign-in session is never served.
+        if (
+          data.authSessionId === undefined &&
+          (oidcSignInConfig || oidcHttpGateBuilt)
+        ) {
+          ws.close(SESSION_ENDED_CLOSE_CODE, SESSION_ENDED_CLOSE_REASON);
           return;
         }
 

@@ -818,6 +818,78 @@ test("a complete OIDC configuration gets past the configuration check and starts
   expect(existsSync(join(stateDir, "deckterm.db"))).toBe(true);
 });
 
+// Review of the integrated sign-in pass (F6, invariant I12): with company
+// sign-in not switched on, start-up does no sign-in work at all, even with
+// every other sign-in setting present: a spy put in place of fetch before the
+// server loads sees no request (no discovery, nothing else).
+test("flag unset performs no discovery fetch: with company sign-in not switched on, start-up makes no request", async () => {
+  const stateDir = await isolatedStateDir();
+  const port = await getFreePort();
+  const log = join(stateDir, "fetch.log");
+  const spy = join(stateDir, "fetch-spy.ts");
+  await Bun.write(
+    spy,
+    [
+      'import { appendFileSync } from "node:fs";',
+      "globalThis.fetch = (async (input: unknown) => {",
+      `  appendFileSync(${JSON.stringify(log)}, String(input instanceof Request ? input.url : input) + "\\n");`,
+      '  throw new Error("no network in this test");',
+      "}) as typeof fetch;",
+      "",
+    ].join("\n"),
+  );
+  const tenant = "4f7d1c2e-0000-4000-8000-00000000c0de";
+  const child = Bun.spawn(["bun", "--no-env-file", "--preload", spy, "backend/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      HOME: process.env.HOME || "/tmp",
+      PATH: process.env.PATH || "/usr/bin:/bin",
+      HOST: "127.0.0.1",
+      PORT: String(port),
+      TMUX_BACKEND: "0",
+      DECKTERM_RUNTIME_ENV: "development",
+      DECKTERM_STATE_DIR: join(stateDir, "state"),
+      DECKTERM_CAPTURE_ROOT: join(stateDir, "capture"),
+      ALLOWED_FILE_ROOTS: stateDir,
+      DECKTERM_RETENTION_DISABLED: "1",
+      DECKTERM_OS_ISOLATION: "0",
+      TRUSTED_ORIGINS: "https://deckterm.example.test",
+      ...pinnedOidcEnv({
+        // Everything but the switch.
+        DECKTERM_OIDC_PROFILE: "entra",
+        DECKTERM_OIDC_ISSUER: `https://login.microsoftonline.com/${tenant}/v2.0`,
+        DECKTERM_OIDC_TENANT_ID: tenant,
+        DECKTERM_OIDC_CLIENT_ID: "6a1b2c3d-0000-4000-8000-000000000001",
+        DECKTERM_OIDC_CLIENT_KEY_FILE: join(stateDir, "oidc-client-key.pem"),
+        DECKTERM_OIDC_CLIENT_CERT_FILE: join(stateDir, "oidc-client-cert.pem"),
+        DECKTERM_OIDC_REDIRECT_URI: "https://deckterm.example.test/auth/callback",
+      }),
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  childProcesses.add(child);
+  let healthy = false;
+  for (let attempt = 0; attempt < 60 && !healthy; attempt++) {
+    if (child.exitCode !== null) break;
+    try {
+      healthy = (await fetch(`http://127.0.0.1:${port}/api/health`)).ok;
+    } catch {
+      // Not listening yet.
+    }
+    if (!healthy) await new Promise((r) => setTimeout(r, 150));
+  }
+  // A moment for anything start-up might still send after it listens.
+  await new Promise((r) => setTimeout(r, 500));
+  const stillRunning = child.exitCode === null;
+  child.kill();
+  await child.exited.catch(() => {});
+  childProcesses.delete(child);
+  expect(stillRunning).toBe(true);
+  expect(healthy).toBe(true);
+  expect(existsSync(log) ? (await Bun.file(log).text()).trim().split("\n") : []).toEqual([]);
+}, 20_000);
+
 // Installer plan slice 9: start-up refuses a tmux older than 3.4 when
 // TMUX_BACKEND=1. The tmux here is a stand-in first on PATH that only answers
 // -V and logs every call: start-up must ask nothing else before it refuses.

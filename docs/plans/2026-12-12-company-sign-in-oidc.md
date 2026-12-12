@@ -632,3 +632,46 @@ The owner role can now be handed to another person with one command on the serve
 
 - **Checks:** `owner-transfer` 19 pass, `foundation-oidc-bootstrap` 9, `signin` 9, `auth-sessions-revoke` 6, `setup-token` 12; the type checks of `backend/` and `scripts/` pass. The command was run against seeded state folders by its tests, not against a server in use.
 - **Still owed before a promotion:** as under slice O8 (plan 12.9, R4); that look also reads this command.
+
+### After the integrated pass (12 December 2026)
+
+The independent look at the integrated result of all sign-in slices (plan 12.9, R4) found no broken invariant and seven
+small points. Six are built here, on `fix/signin-after-r4`, each with a test. The tests of the socket tie, the doctor,
+the revoke row, the bootstrap cap and the health answer fail without their change; those of the named tests and the
+public route list pin behaviour that was already right, and each was shown to catch a deliberate break. The seventh
+(the limits per address) is built together with reading the client's address behind a reverse proxy, in another slice.
+
+- **The terminal connection fails closed:** in company sign-in mode an upgrade whose actor carries no sign-in session id
+  is refused like an upgrade without a valid session (401 `signin_required`), and `open()` closes a socket without
+  the tie with 4401. Today's upgrade always carries the id; now a change that loses it cannot leave an unchecked socket.
+  With company sign-in off nothing changed.
+- **The Setup doctor does not read the key again:** for a person who may not see everything in Setup, its sign-in
+  check reports what start-up established (start-up's problem lines, kept without key material), never opens the key or
+  certificate file and names no sign-in file. A person who may see everything still gets a fresh check of the settings
+  file: the next start reads those settings, and they can differ from the ones this start read (a new certificate, an
+  edited setting, the profile asked before switching on). The apply and remediate routes, which only an administrator
+  reaches, keep the fresh check.
+- **The revoke row names who disabled:** when an administrator disables a person (Settings, Users, the review of an
+  admin and the review of a wildcard grant), the `auth.sessions.revoke` row carries that administrator's canonical id
+  (invariant I18). Rows the system writes keep what they carried: a disable found by start-up's reconcile and the
+  start-up revokes (another configuration, sign-in off) carry no actor; the revoke tool writes its own
+  `auth.sessions.revoke_all` row with no actor and the reason `command_line`; the socket sweep writes none.
+- **Bootstrap denials are capped:** before the first owner exists, wrong setup tokens leave at most five full deny rows
+  a minute per waiting session and sixty in all, then one `bootstrap.admin.create.suppressed` row with the number held
+  back, written by the next bootstrap request. It uses the sign-in routes' limiter (design 5.1, `signin-limits.ts`),
+  in a separate instance. The token check is unchanged. With company sign-in off nothing changed.
+- **The tests the design names:** the two that were missing exist (the env-info answer holds no sign-in key path or
+  value; with the switch off, start-up makes no request), and the table in design section 10 names the tests as they
+  are called today.
+- **What an anonymous caller reaches:** a test lists every route registered under `/auth/` and fails on one that is
+  not on its explicit public list; `/assets/` stays open by design (the app's versioned static files). With company
+  sign-in on, `/api/health` answers only `status` and `release` without a valid sign-in session: that is all the
+  release driver (behind the installer, the upgrade and the rollback) and the command-line doctor read; the wait loop
+  needs only the 200, and the sign-in page does not ask. Version, build, terminal count, maximum and uptime are for
+  signed-in people; the app's release watch reads `build` with its session. Cloudflare Access and the legacy modes
+  answer as before.
+- **Decided here:** a waiting session (signed in before the first owner exists) is a valid sign-in session for the
+  health answer.
+- **Checks:** every sign-in test file run alone, all green (`foundation-oidc-http` 17 pass, `foundation-oidc-signin`
+  28, `oidc-socket-sessions` 13, `health-allowlist` 5, `foundation-env-info` 2, `startup-failure` 19, the others
+  unchanged in count); `tsc`, the type check of `scripts/` and the test census 0. The whole unit gate was not run.

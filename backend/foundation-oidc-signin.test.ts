@@ -2,6 +2,7 @@ import { ApiRequest as Request } from "./test-support/api-request";
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { LOGIN_TRANSACTION_CAP, createLoginTransaction, createSession } from "./services/auth-sessions";
@@ -1025,6 +1026,30 @@ test("a start with sign-in off on empty tables writes nothing (review R3, F2)", 
   } finally {
     db.close();
   }
+});
+
+// Review of the integrated sign-in pass (F7a): the session gate opens every
+// path under /auth/ by its prefix, so every route registered there answers
+// anyone. This list is that decision; a new route under /auth/ fails here
+// until it is added on purpose. The middleware entry "ALL /auth/*" is the
+// hygiene wrapper (no-store, no-referrer), which answers nothing itself. A
+// path under /auth/ that no route answers falls to the static handler, which
+// serves only files under web/, and web/ has no auth folder. /assets/* is
+// open by its prefix too, by design: it holds only the app's versioned static
+// files (scripts, styles, fonts), the same for every visitor, nothing private.
+test("every route registered under /auth/ is on the explicit list of public sign-in routes", () => {
+  const PUBLIC_SIGN_IN_ROUTES = [
+    "ALL /auth/*",
+    "GET /auth/signed-out",
+    "GET /auth/login",
+    "GET /auth/callback",
+  ];
+  const registered = (app as unknown as { routes: Array<{ method: string; path: string }> }).routes
+    .filter((route) => route.path === "/auth" || route.path.startsWith("/auth/"))
+    .map((route) => `${route.method} ${route.path}`);
+  expect(registered).toContain("GET /auth/callback");
+  for (const route of registered) expect(PUBLIC_SIGN_IN_ROUTES).toContain(route);
+  expect(existsSync(join(import.meta.dir, "..", "web", "auth"))).toBe(false);
 });
 
 test("no token, code or key material in any response body, cookie or audit row", async () => {

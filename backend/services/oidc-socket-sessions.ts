@@ -89,6 +89,22 @@ export function isTerminalInputMessage(
   }
 }
 
+/**
+ * The sign-in session a terminal socket is tied to (review of the integrated
+ * sign-in pass, F2: fail closed). With company sign-in on, the upgrade's actor
+ * must be an "oidc" actor carrying its session row id, or the upgrade is
+ * refused (ok: false); the socket carries only that id. With company sign-in
+ * off nothing is tied and nothing is refused.
+ */
+export function terminalSocketSessionBinding(
+  signInMode: boolean,
+  actor: Readonly<{ source: string; sessionId?: string }> | undefined,
+): { ok: true; authSessionId?: string } | { ok: false } {
+  if (!signInMode) return { ok: true };
+  if (actor?.source !== "oidc" || !actor.sessionId) return { ok: false };
+  return { ok: true, authSessionId: actor.sessionId };
+}
+
 /** What this module needs of a socket. */
 export type SessionSocket = { close(code?: number, reason?: string): void };
 
