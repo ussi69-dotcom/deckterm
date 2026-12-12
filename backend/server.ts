@@ -123,6 +123,13 @@ import {
 import { readProcessOwnerUid } from "./services/proc-owner";
 import { createCpuUsageMeter } from "./services/cpu-usage";
 import { ATTENTION_SEEN_KEY, mergeSeenMaps } from "./services/attention-seen";
+import { createAgentDoneGate } from "./services/agent-done-gate";
+import {
+  createAgentResumeWriter,
+  queueAgentResumeEvents,
+  type AgentResumeWriter,
+} from "./services/agent-resume-writes";
+import { takeCompletionPush } from "./services/completion-push-pace";
 import {
   AUDIT_EXPORT_MAX_ROWS,
   AUDIT_PAGE_DEFAULT,
@@ -136,7 +143,6 @@ import {
   streamAuditExport,
 } from "./services/audit-trail";
 import {
-  isAgentSessionId,
   planAgentResume,
   typeAgentResumeCommand,
   type AgentResumeDecision,
@@ -617,6 +623,12 @@ type Terminal = {
   // forgeable in-band data — never feeds transitions or authz).
   recentTools: Array<{ name: string; summary: string; at: number }>;
   toolRate: { windowStart: number; count: number };
+  // S12: pacing of the stored state rows (see persistTerminalState).
+  statePersist?: {
+    lastAt: number;
+    pending: Record<string, unknown> | null;
+    timer: ReturnType<typeof setTimeout> | null;
+  };
   // Agent attention (OSC 9/777/99 notifications + OSC 9;4 progress) read
   // from raw pane output. In-memory only: untrusted in-band data that never
   // feeds transitions, authz, or the persisted event log.
@@ -665,6 +677,9 @@ type Terminal = {
   // S3: the session row's agent columns are written one after another per
   // terminal (a quick start + done must never end as a recorded agent).
   agentResumeWrite?: Promise<void>;
+  // S12: hands the agent-row writes to agentResumeWrite one at a time, the
+  // newest marker only (services/agent-resume-writes.ts).
+  agentResumeWriter?: AgentResumeWriter;
   // S3: the user closed this terminal (DELETE, or the close-later window
   // expired): a late agent start must not record resume data again.
   agentResumeClosedByUser?: boolean;
@@ -985,6 +1000,14 @@ function notifyAgentDone(
     logFailure("agent-status", "the agent-done bridge failed", err);
   }
 }
+// S12: the agent-done marker is terminal output, so anything printed can
+// forge it. An edge reaches the bridge only once no process of that agent
+// runs in the terminal any more (services/agent-done-gate.ts).
+const agentDoneGate = createAgentDoneGate<Terminal>({
+  readProcessTree: (term) => readTerminalProcessTree(term),
+  forward: (term, agentName) =>
+    notifyAgentDone(term.ownerId, term.id, agentName),
+});
 const terminalSockets = new Map<string, Set<ServerWebSocket<WsData>>>();
 type TerminalReconnectState = {
   pendingReady: boolean;
@@ -1056,7 +1079,7 @@ function broadcastTerminalState(term: Terminal) {
     agentState: term.agentState,
     agentTurnCompletedAt: term.agentTurnCompletedAt,
   };
-  appendTerminalRuntimeEvent(term.id, "state", { dataJson: statePayload });
+  persistTerminalState(term, statePayload);
   if (!sockets || sockets.size === 0) return;
   const payload = JSON.stringify(statePayload);
   for (const ws of sockets) {
@@ -1066,6 +1089,39 @@ function broadcastTerminalState(term: Terminal) {
       // WebSocket closed
     }
   }
+}
+
+// S12: the stored copy of a terminal's state (a terminal_events row, replayed
+// to a page that reconnects) is written at most once per
+// STATE_EVENT_MIN_SPACING_MS per terminal; changes in between fold into one
+// later row that holds the latest state. Open pages still get every change at
+// once. State changes come from markers in the output, so without this a
+// marker printed in a loop wrote one database row per marker.
+const STATE_EVENT_MIN_SPACING_MS = 1_000;
+function persistTerminalState(
+  term: Terminal,
+  statePayload: Record<string, unknown>,
+) {
+  const pace = (term.statePersist ??= { lastAt: 0, pending: null, timer: null });
+  const now = Date.now();
+  if (!pace.timer && now - pace.lastAt >= STATE_EVENT_MIN_SPACING_MS) {
+    pace.lastAt = now;
+    appendTerminalRuntimeEvent(term.id, "state", { dataJson: statePayload });
+    return;
+  }
+  pace.pending = statePayload;
+  if (pace.timer) return;
+  pace.timer = setTimeout(
+    () => {
+      pace.timer = null;
+      const pending = pace.pending;
+      pace.pending = null;
+      if (!pending) return;
+      pace.lastAt = Date.now();
+      appendTerminalRuntimeEvent(term.id, "state", { dataJson: pending });
+    },
+    Math.max(0, pace.lastAt + STATE_EVENT_MIN_SPACING_MS - now),
+  );
 }
 
 // S11: record a tool-used marker event into the terminal's display-only ring.
@@ -1173,7 +1229,7 @@ function applyParsedShellIntegrationState(
   // file before acting, so this stays a plain notification.
   for (const event of parsed.events) {
     if (event.type === "agent-done") {
-      notifyAgentDone(term.ownerId, term.id, event.agentName);
+      if (agentDoneBridge) agentDoneGate.edge(term, event.agentName);
     } else if (event.type === "tool-used") {
       recordToolEvent(term, event);
     }
@@ -1205,23 +1261,24 @@ function recordAgentResumeEvents(
 ) {
   // The resume record belongs to the session, not to each view of it.
   if (!isPrimaryHandle(term)) return;
-  for (const event of events) {
-    if (event.type === "agent-start") {
-      const agentName = event.agentName;
-      const sessionId = isAgentSessionId(event.sessionId)
-        ? event.sessionId
-        : null;
+  // S12: the last start or done of this read, one write at a time per
+  // terminal (services/agent-resume-writes.ts).
+  term.agentResumeWriter ??= createAgentResumeWriter((intent) => {
+    if (intent.type === "start") {
+      const { agentName, sessionId } = intent;
       queueAgentResumeWrite(term, async (db) => {
         const cwd = await resolveAgentStartCwd(term);
         if (term.agentResumeClosedByUser) return;
         recordAgentSession(db, term.id, { agentName, sessionId, cwd });
       });
-    } else if (event.type === "agent-done") {
+    } else {
       queueAgentResumeWrite(term, (db) => {
         clearAgentSession(db, term.id);
       });
     }
-  }
+    return term.agentResumeWrite ?? Promise.resolve();
+  });
+  queueAgentResumeEvents(term.agentResumeWriter, events);
 }
 
 function queueAgentResumeWrite(
@@ -3240,11 +3297,6 @@ async function runHealthChecks(): Promise<HealthCheck[]> {
  *  asks /api/health). */
 let activeHealthMonitor: HealthMonitor | null = null;
 
-// An agent's own "done" notification and DeckTerm's turn/command completion
-// detection often fire for the same moment; one push per burst is enough. A
-// needs-input push is never swallowed by an earlier completion push.
-const COMPLETION_PUSH_DEDUPE_MS = 5_000;
-
 // A linked view is a second handle on the same tmux session and reads the
 // same output: session-level effects go through one handle only.
 function isPrimaryHandle(term: Terminal): boolean {
@@ -3259,16 +3311,7 @@ function notifyCompletionPush(
   kind: "agent" | "command" | "input",
 ) {
   if (!isPrimaryHandle(term)) return;
-  const now = Date.now();
-  if (
-    kind !== "input" &&
-    term.lastCompletionPushAt &&
-    now - term.lastCompletionPushAt < COMPLETION_PUSH_DEDUPE_MS
-  ) {
-    return;
-  }
-  term.lastCompletionPushAt = now;
-  if (kind === "input") term.lastInputPushAt = now;
+  if (!takeCompletionPush(term, kind, Date.now())) return;
   void getFoundationState()
     .then((state) =>
       dispatchCompletionPush({
@@ -9273,6 +9316,37 @@ async function getProcessTreeArgs(
     await (snapshot ?? readProcessSnapshot()),
     rootPid,
   );
+}
+
+// S12: the argument lines of every process running in a terminal, read now
+// (a fresh ps, never a shared snapshot); null when they cannot be read. A tmux
+// terminal is read from its pane's process (a brokered one only when the
+// person owns it), a raw one from its shell.
+async function readTerminalProcessTree(
+  term: Terminal,
+): Promise<string[] | null> {
+  if (terminals.get(term.id) !== term) return null;
+  let rootPid = 0;
+  if (TMUX_BACKEND && term.sessionName) {
+    const ownBackend = term.exec
+      ? (term.backend as BrokeredTmuxBackend | undefined)
+      : undefined;
+    if (term.exec && !ownBackend) return null;
+    rootPid = (await getTmuxSessionInfo(term.sessionName, ownBackend)).panePid;
+    if (
+      rootPid > 0 &&
+      term.exec &&
+      !(await paneProcessOwnedBy(rootPid, term.exec.uid))
+    ) {
+      return null;
+    }
+  } else {
+    rootPid = term.proc?.pid ?? 0;
+  }
+  if (!(rootPid > 0)) return null;
+  const args = await getProcessTreeArgs(rootPid, readProcessSnapshot());
+  // The tree always holds the root process itself: empty means ps failed.
+  return args.length > 0 ? args : null;
 }
 
 // Isolation plan slice I10 (round 2): a folder claimed by a brokered pane is
