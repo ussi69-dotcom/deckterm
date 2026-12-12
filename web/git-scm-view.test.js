@@ -1050,3 +1050,45 @@ test("the file history sends the status's top folder as gitTop and refreshes the
     global.fetch = ORIGINAL_FETCH;
   }
 });
+
+// The re-check of the review of tree K: the controller keeps the top folder
+// together with the path it was named from. A status that arrives later (a
+// repository made in the subfolder) must not change the pair of a mounted
+// history; the next render makes a new one for the new pair.
+test("a mounted file history keeps the top folder its path was named from when the panel's status changes", async () => {
+  const urls = [];
+  global.fetch = async (url) => {
+    urls.push(String(url));
+    return { ok: true, status: 200, json: async () => ({ commits: [] }) };
+  };
+  try {
+    const { ctl, gm } = makeHistoryCtl(
+      { cwd: "/repo/sub", statusCwd: "/repo/sub", root: "/repo" },
+      "/repo/sub/a.txt",
+    );
+    ctl.renderHistory();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(urls.length).toBe(1);
+    expect(urls[0]).toContain("path=sub%2Fa.txt");
+    expect(urls[0]).toContain("gitTop=%2Frepo");
+    const first = ctl._historyCtl;
+
+    // The status now names the subfolder as its own repository.
+    gm.state.root = "/repo/sub";
+    await first.refresh();
+    expect(urls[1]).toContain("path=sub%2Fa.txt");
+    expect(urls[1]).toContain("gitTop=%2Frepo");
+
+    // The next render names the file from the new top folder, in a new
+    // controller with the new pair.
+    ctl.renderHistory();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(ctl._historyCtl).not.toBe(first);
+    const last = urls[urls.length - 1];
+    expect(last).toContain("path=a.txt");
+    expect(last).toContain("gitTop=%2Frepo%2Fsub");
+    ctl._historyCtl?.unmount();
+  } finally {
+    global.fetch = ORIGINAL_FETCH;
+  }
+});

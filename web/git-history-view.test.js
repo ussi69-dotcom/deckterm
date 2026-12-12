@@ -553,7 +553,7 @@ test("a file history the server refuses shows its reason instead of an empty lis
 // ── Review of tree K, item 2: the file history names the top folder its
 // status showed, and a refusal because it changed asks for a fresh status ──
 
-test("a file history sends gitTop from getGitTop; the repository history does not", async () => {
+test("a file history sends the gitTop it was made with, on every load; the repository history does not", async () => {
   const urls = [];
   const fetchStub = async (url) => {
     urls.push(String(url));
@@ -565,7 +565,7 @@ test("a file history sends gitTop from getGitTop; the repository history does no
       fetchImpl: fetchStub,
       getTerminalManager: () => null,
       getCwd: () => "/repo/sub",
-      getGitTop: () => "/repo",
+      gitTop: "/repo",
       path,
     });
   const file = make("sub/a.txt");
@@ -573,11 +573,16 @@ test("a file history sends gitTop from getGitTop; the repository history does no
   await new Promise((r) => setTimeout(r, 20));
   expect(urls[0]).toContain("path=sub%2Fa.txt");
   expect(urls[0]).toContain("gitTop=%2Frepo");
+  // A later load asks with the same pair: the top folder is a value kept
+  // with the path, not read again from the panel.
+  await file.refresh();
+  expect(urls[1]).toContain("path=sub%2Fa.txt");
+  expect(urls[1]).toContain("gitTop=%2Frepo");
   file.unmount();
   const repoWide = make(null);
   repoWide.mount(makeFakeEl());
   await new Promise((r) => setTimeout(r, 20));
-  expect(urls[1]).not.toContain("gitTop=");
+  expect(urls[2]).not.toContain("gitTop=");
   repoWide.unmount();
 });
 
@@ -598,7 +603,7 @@ test("a file history refused because the repository changed shows the message an
     }),
     getTerminalManager: () => null,
     getCwd: () => "/repo/sub",
-    getGitTop: () => "/repo",
+    gitTop: "/repo",
     onGitTopChanged: () => {
       changed += 1;
     },
