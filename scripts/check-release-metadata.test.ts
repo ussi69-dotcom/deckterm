@@ -95,3 +95,59 @@ test("this repository passes its own check", async () => {
   });
   expect(await child.exited).toBe(0);
 });
+
+// Strict mode (installer plan, slice 12): the release workflow passes the
+// pushed tag. The tag must name package.json's version and that version must
+// have its own heading; "Unreleased" alone no longer passes.
+
+test("strict: a tag that names the version, which has its own heading, passes", () => {
+  expect(
+    checkReleaseMetadata(pkg("1.0.0-rc.1"), changelog("## [Unreleased]", "## [1.0.0-rc.1] - 2026-12-20"), {
+      tag: "v1.0.0-rc.1",
+    }),
+  ).toEqual([]);
+});
+
+test("strict: Unreleased alone does not pass for a tag", () => {
+  expect(checkReleaseMetadata(pkg("1.0.0"), changelog("## [Unreleased]"), { tag: "v1.0.0" })).toEqual([
+    'a release needs its own heading: CHANGELOG.md has no heading "## [1.0.0]"',
+  ]);
+});
+
+test("strict: a tag that does not name package.json's version fails", () => {
+  const text = changelog("## [Unreleased]", "## [1.0.0] - 2026-12-20");
+  expect(checkReleaseMetadata(pkg("1.0.0"), text, { tag: "v1.0.1" })).toEqual([
+    'the tag "v1.0.1" does not name package.json\'s version: it must be "v1.0.0"',
+  ]);
+  expect(checkReleaseMetadata(pkg("1.0.0"), text, { tag: "1.0.0" })).toHaveLength(1);
+  expect(checkReleaseMetadata(pkg("1.0.0"), text, { tag: "v1.0.0-rc.1" })).toHaveLength(1);
+});
+
+test("strict: the command takes --tag and exits 1 with one line per problem", async () => {
+  const script = resolve(import.meta.dir, "check-release-metadata.ts");
+  const dir = mkdtempSync(join(tmpdir(), "release-metadata-strict-"));
+  try {
+    writeFileSync(join(dir, "package.json"), pkg("2.0.0"));
+    writeFileSync(join(dir, "CHANGELOG.md"), changelog("## [Unreleased]"));
+    const run = async (...args: string[]) => {
+      const child = Bun.spawn([process.execPath, script, ...args], { stdout: "pipe", stderr: "pipe" });
+      const [err, code] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+      return { err, code };
+    };
+    // Without --tag, Unreleased alone passes as before.
+    expect(await run(dir)).toEqual({ err: "", code: 0 });
+    let result = await run(dir, "--tag", "v2.0.0");
+    expect(result.code).toBe(1);
+    expect(result.err.trim()).toBe('a release needs its own heading: CHANGELOG.md has no heading "## [2.0.0]"');
+    result = await run("--tag", "v2.0.1", dir);
+    expect(result.code).toBe(1);
+    expect(result.err.trim().split("\n")).toHaveLength(2);
+    writeFileSync(join(dir, "CHANGELOG.md"), changelog("## [Unreleased]", "## [2.0.0] - 2026-12-21"));
+    expect(await run(dir, "--tag", "v2.0.0")).toEqual({ err: "", code: 0 });
+    result = await run(dir, "--tag");
+    expect(result.code).toBe(1);
+    expect(result.err.trim()).toBe("--tag needs a value, such as --tag v1.0.0-rc.1");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
