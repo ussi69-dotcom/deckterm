@@ -385,3 +385,45 @@ until slice O5 ships the routes, so nothing changes for a server that does not s
     sign-in when O5 lands.
   - The key and certificate text passes through a JavaScript string while it is parsed; a string cannot be
     wiped, only the byte buffers are.
+
+### Slices O3 and O4 with review R2 (12 December 2026)
+
+Both slices are on `dev` (merge `69d4de3`). Still no sign-in route: nothing creates a session row and nothing
+produces an `oidc` actor until slice O5, and a complete configuration still refuses to start.
+
+- **O3** (`6d6d13e`): `backend/services/auth-sessions.ts` and migration 14 (`auth_sessions`,
+  `oidc_login_transactions`, both with the configuration fingerprint; `return_to` added to the transaction
+  row). The raw handle is returned once and only its hash is stored; the touch is one atomic statement; a
+  sign-in in progress can be consumed once; at most 1,000 are in progress. `scripts/auth-sessions-revoke.ts
+  --all` ends every session from the command line under the private-state lock, with one audit row. Decided
+  here: ended session rows are kept 30 days (the default for ended terminal sessions), then the retention
+  sweep removes them; audit rows are separate.
+- **O4** (`68e9a27`): a new actor source `oidc` that carries its issuer, its subject
+  `oid:<lower-case object ID>` and the row id of its session; no request header, cookie, query or body can
+  make one. `resolveUserForActor` finds such a person only by the exact identity row with the configured
+  issuer; no issuer-less row, no `users.id` fallback, no e-mail, and the lookup writes nothing. `POST
+  /api/users` with provider `oidc` takes the Entra object ID (`objectId`, a bare GUID) and always takes the
+  issuer from the configuration. Bootstrap with company sign-in needs the setup token plus a signed-in person;
+  every refusal is checked before the token is read. Decided here: a second bootstrap attempt answers 409;
+  bootstrap revokes the person's own waiting sessions as `rotated` (O5 then issues the owner's session) and
+  everyone else's with the new reason `bootstrap_complete`; adding a Cloudflare identity while in OIDC mode
+  follows the unchanged Cloudflare path; an `oidc` actor counts as server-verified for per-user isolation.
+- **Review R2** (one independent review, text only; one P1, three P2, all fixed in `542a724`, each with a
+  test that failed before; the P1 was re-checked: fixed). P1: bootstrap was tied to "some live session of this
+  identity", so a request through a session revoked meanwhile could still make the owner while another session
+  of the same person was live, and the fingerprint was ignored; both checks now require the exact session row
+  the request came through and the current fingerprint. P2: the final transaction reads the clock again; one
+  rule for the subject in `createSession`; the revoke tool on a partly restored database ends what exists,
+  names the missing table and exits 1.
+- **Checks:** `auth-sessions-state` 13 pass, `auth-sessions-revoke` 6, `foundation-oidc-bootstrap` 8,
+  `foundation-oidc-users` 8, `foundation-actors` 16, `foundation-users-state` 32, `foundation-users` 35,
+  `foundation-authorization` 22; on the merged tree `tsc` 0, the unit gate 0 with 41 of 41 test calls at
+  "0 fail", the test census 0, and a trial start with the development settings.
+- **For the next slices:**
+  - O5 fills `actor.sessionId`, `issuer` and `subject` from the session row its lookup returned, never from
+    the request, and passes the validated configuration's fingerprint to bootstrap.
+  - O5 creates the owner's session after a successful bootstrap (the waiting one was revoked), and calls
+    `revokeForeignFingerprints` at start-up.
+  - When a session ends between the token check and the write, bootstrap is refused after the token was used
+    up: the administrator prints a new token. O8 says so in the guide.
+  - In OIDC mode `getCurrentActor` must produce only `oidc` actors.
