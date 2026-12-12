@@ -754,6 +754,14 @@ test("POST /api/grants rejects a wildcard resourceType or resourceId", async () 
 test("POST /api/grants grants a scoped capability to a member, then DELETE revokes it", async () => {
   const { body: invited } = await invite("member", "grant-scoped-subject-1");
   const targetId = invited.user.id;
+  // A terminal grant needs a recorded session (admin see-and-end, slice 3):
+  // record the id as a session of no person, where sharing still works.
+  recordTerminalSession(openDb(), {
+    id: "term-abc123",
+    actorUserId: "legacy-actor-without-user-row",
+    cwd: allowedRoot,
+    status: "active",
+  });
 
   const createRes = await app.fetch(
     new Request("http://deckterm.test/api/grants", {
