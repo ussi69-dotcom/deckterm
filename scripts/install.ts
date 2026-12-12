@@ -245,6 +245,10 @@ export type InstallFacts = {
    *  anything. gatherFacts always sets them; only plan tests leave them out. */
   ancestorProblems?: string[];
   ancestorGuard?: AncestorGuard;
+  /** F2 of the independent review: for ROOT_SCRIPT_SOURCE and each of
+   *  UNIT_SOURCES, the refusal line when another account could change it,
+   *  else null. gatherFacts always sets it; only plan tests leave it out. */
+  sourceProblems?: Record<string, string | null>;
   /** uninstalled.json as read and checked; null when there is none. */
   uninstalled: { valid: boolean } | null;
 };
@@ -553,41 +557,121 @@ export function groupIsPrivate(gid: number, user: string, groupText: string, pas
   return self;
 }
 
-/** Hardening slice H1, review C4: the first folder at or above dir that
- *  another account could change, or null. A link is followed: the folder it
- *  points to and every folder above that are checked too. */
+/** Hardening slice H1, review C4 (and F1 of the independent review): the
+ *  first folder that another account could change on the way to dir, or
+ *  null. The path is walked one name at a time from "/": each folder passed
+ *  through is checked and entered; a link is read and its target walked in
+ *  its place (an absolute target from "/", a relative one from the folder that
+ *  holds the link, which has just been checked), so every folder actually
+ *  passed through is checked, not only the written path and the final one.
+ *  More than MAX_LINKS links is a refusal (a loop). Only "does not exist" ends
+ *  the walk quietly (the rest will be created); any other error is a refusal. */
 export async function unsafeFolderAbove(dir: string, guard: AncestorGuard): Promise<{ dir: string; why: string } | null> {
-  const seen = new Set<string>();
-  const check = async (start: string): Promise<{ dir: string; why: string } | null> => {
-    for (let d = start; ; d = dirname(d)) {
-      if (!seen.has(d) && !guard.trusted.includes(d)) {
-        seen.add(d);
-        let info: Stats | null = null;
-        try {
-          info = await lstat(d);
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException)?.code ?? "error";
-          if (code !== "ENOENT") return { dir: d, why: "cannot be checked (" + code + ")" };
-        }
-        if (info?.isSymbolicLink()) {
-          const real = await realpath(d).catch(() => null);
-          if (real === null) return { dir: d, why: "is a link that cannot be resolved" };
-          const below = await check(real);
-          if (below) return below;
-        } else if (info && !info.isDirectory()) {
-          return { dir: d, why: "is not a folder" };
-        } else if (info) {
-          if (info.uid !== 0 && info.uid !== guard.uid) return { dir: d, why: "belongs to another account" };
-          if ((info.mode & 0o002) !== 0) return { dir: d, why: "can be written by other accounts" };
-          if ((info.mode & 0o020) !== 0 && info.gid !== guard.privateGid) {
-            return { dir: d, why: "can be written by its group, which is not this account's private group" };
-          }
-        }
-      }
-      if (d === "/" || d === "." || d === dirname(d)) return null;
+  const rule = (d: string, info: Stats): { dir: string; why: string } | null => {
+    if (guard.trusted.includes(d)) return null;
+    if (!info.isDirectory()) return { dir: d, why: "is not a folder" };
+    if (info.uid !== 0 && info.uid !== guard.uid) return { dir: d, why: "belongs to another account" };
+    if ((info.mode & 0o002) !== 0) return { dir: d, why: "can be written by other accounts" };
+    if ((info.mode & 0o020) !== 0 && info.gid !== guard.privateGid) {
+      return { dir: d, why: "can be written by its group, which is not this account's private group" };
+    }
+    return null;
+  };
+  const look = async (d: string): Promise<{ info: Stats; code: null } | { info: null; code: string }> => {
+    try {
+      return { info: await lstat(d), code: null };
+    } catch (err) {
+      return { info: null, code: (err as NodeJS.ErrnoException)?.code ?? "error" };
     }
   };
-  return check(dir);
+  const root = await look("/");
+  if (!root.info) return { dir: "/", why: "cannot be checked (" + root.code + ")" };
+  const atRoot = rule("/", root.info);
+  if (atRoot) return atRoot;
+  let current = "/";
+  let links = 0;
+  const pending = resolve(dir).split("/").filter(Boolean);
+  while (pending.length > 0) {
+    const name = pending.shift()!;
+    if (name === ".") continue;
+    if (name === "..") {
+      current = dirname(current); // a folder already checked on the way in
+      continue;
+    }
+    const next = current === "/" ? "/" + name : current + "/" + name;
+    const seen = await look(next);
+    if (!seen.info) {
+      if (seen.code === "ENOENT") return null; // not there yet: nothing below it to swap
+      return { dir: next, why: "cannot be checked (" + seen.code + ")" };
+    }
+    const info = seen.info;
+    if (info.isSymbolicLink()) {
+      if (++links > MAX_LINKS) return { dir: next, why: "leads through more than " + MAX_LINKS + " links (a loop of links)" };
+      let target: string;
+      try {
+        target = await readlink(next);
+      } catch (err) {
+        return { dir: next, why: "is a link that cannot be read (" + ((err as NodeJS.ErrnoException)?.code ?? "error") + ")" };
+      }
+      if (target.startsWith("/")) current = "/";
+      pending.unshift(...target.split("/").filter(Boolean));
+      continue;
+    }
+    const problem = rule(next, info);
+    if (problem) return problem;
+    current = next;
+  }
+  return null;
+}
+
+/** The kernel's own limit on links followed in one path. */
+const MAX_LINKS = 40;
+
+/** Hardening slice H1, F2 of the independent review: a file the installer
+ *  copies or runs as root, or installs as a unit, must be a regular file
+ *  (not a link) owned by root or this account, not writable by others, and
+ *  writable by its group only when that group is the account's private one;
+ *  and no other account may change a folder on the way to it. */
+export async function unsafeSourceFile(path: string, guard: AncestorGuard): Promise<{ path: string; why: string } | null> {
+  const above = await unsafeFolderAbove(dirname(path), guard);
+  if (above) return { path: above.dir, why: above.why };
+  let info: Stats;
+  try {
+    info = await lstat(path);
+  } catch (err) {
+    return { path, why: "cannot be checked (" + ((err as NodeJS.ErrnoException)?.code ?? "error") + ")" };
+  }
+  if (!info.isFile()) return { path, why: "is not a regular file (a link or something else)" };
+  if (info.uid !== 0 && info.uid !== guard.uid) return { path, why: "belongs to another account" };
+  if ((info.mode & 0o002) !== 0) return { path, why: "can be written by other accounts" };
+  if ((info.mode & 0o020) !== 0 && info.gid !== guard.privateGid) {
+    return { path, why: "can be written by its group, which is not this account's private group" };
+  }
+  return null;
+}
+
+/** The files of the release the installer copies or runs as root (the root
+ *  step without --isolation reads nothing else from the tree) and the unit
+ *  sources it installs, relative to the release folder (review F2). */
+export const ROOT_SCRIPT_SOURCE = "scripts/install-root.sh";
+export const UNIT_SOURCES = [UNIT_NAME, BACKUP_SERVICE, BACKUP_TIMER].map((name) => "deploy/systemd/" + name);
+
+/** The refusal for an unsafe release file (review F2): which file or
+ *  folder, who can write it, and the command that fixes it. */
+export function sourceRefusal(rel: string, problem: { path: string; why: string }, user: string): string {
+  const role = rel === ROOT_SCRIPT_SOURCE ? "the root step copies it and runs it as root" : "the installer installs it as a systemd unit of the service";
+  const fix =
+    problem.why === "belongs to another account"
+      ? "use a release this account owns, or have root run: chown " + user + " " + problem.path
+      : problem.why === "can be written by other accounts"
+        ? "chmod o-w " + problem.path
+        : problem.why.startsWith("can be written by its group")
+          ? "chmod g-w " + problem.path
+          : "use a release in folders only root and this account can write, with plain files";
+  return (
+    "the release you install from is not safe: " + problem.path + " " + problem.why + ", and " + rel + " is in it (" + role +
+    "), so another account could change it. Fix: " + fix + "; nothing was changed"
+  );
 }
 
 /** uninstalled.json as a plain --uninstall writes it (review C8). */
@@ -749,13 +833,31 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
   if (!facts.linger) rootMissing.push("lingering is off for " + facts.user + " (the service would stop at logout and not start at boot)");
   if (!facts.needrestartInstalled) rootMissing.push("the needrestart exemption is not installed");
   if (flags.isolation && !facts.brokerInstalled) rootMissing.push("the launch broker for per-user isolation is not installed");
-  const rootStep = rootMissing.length ? rootStepFor(facts, flags.isolation, rootMissing) : null;
+  let rootStep = rootMissing.length ? rootStepFor(facts, flags.isolation, rootMissing) : null;
+  // Review F2: without --isolation the root step copies and runs this tree's
+  // root script, so the script must be one only root and this account can
+  // change; otherwise neither the printed lines nor --sudo are offered.
+  // (With --isolation it runs from a root-owned copy, which it checks itself.)
+  const rootScriptProblem = facts.sourceProblems?.[ROOT_SCRIPT_SOURCE] ?? null;
+  if (rootStep && !flags.isolation && rootScriptProblem) {
+    refuse(rootScriptProblem);
+    rootStep = null;
+  }
+  const unitSourceProblems = (units: string[]) => {
+    for (const unit of units) {
+      const problem = facts.sourceProblems?.["deploy/systemd/" + unit] ?? null;
+      if (problem) refuse(problem);
+    }
+  };
   // The installer cannot make a root-owned copy of the release; a person does.
   if (rootStep && flags.isolation && flags.sudo) {
     refuse("--sudo cannot run this root step: " + ISOLATION_ROOT_COPY + ". Run it yourself from that copy, then run this installer again without --sudo");
   }
 
-  if (flags.mode === "adopt") return planAdopt(facts, flags, layout, refusals, rootStep, now);
+  if (flags.mode === "adopt") {
+    if (!facts.existing.unitFile && !facts.existing.unitKnown) unitSourceProblems([UNIT_NAME]);
+    return planAdopt(facts, flags, layout, refusals, rootStep, now);
+  }
 
   // A second run on an installed host: nothing to do, nothing written.
   const e = facts.existing;
@@ -781,6 +883,9 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
         " is missing. Run --uninstall first, or repair it by hand",
     );
   }
+
+  // Review F2: the unit sources it installs.
+  unitSourceProblems(flags.withBackup ? [UNIT_NAME, BACKUP_SERVICE, BACKUP_TIMER] : [UNIT_NAME]);
 
   // Nothing of an earlier install may be in the way (all listed at once).
   const found: string[] = [];
@@ -1191,7 +1296,7 @@ function planUninstall(facts: InstallFacts, flags: InstallFlags, layout: Layout,
   const systemctl = facts.tools.systemctl!;
   const steps: Step[] = [];
   const backup = hasRecord && facts.record!.backupInstalled;
-  const isActive = (unit: string): Action => ({ kind: "run", argv: [systemctl, "--user", "is-active", unit], expectInactive: unit });
+  const isActive = (unit: string, waitMs?: number): Action => ({ kind: "run", argv: [systemctl, "--user", "is-active", unit], expectInactive: unit, ...(waitMs ? { waitMs } : {}) });
   if (backup) {
     // A backup in progress is refused, not waited for: the run stops before
     // anything changed, and the person runs --uninstall again afterwards.
@@ -1205,7 +1310,7 @@ function planUninstall(facts: InstallFacts, flags: InstallFlags, layout: Layout,
     // no lock is taken here.
     steps.push({
       title: "Wait until no backup is running (at most " + BACKUP_WAIT_MS / 1000 + " s), now that no timer can start one",
-      action: { ...isActive(BACKUP_SERVICE), waitMs: BACKUP_WAIT_MS },
+      action: isActive(BACKUP_SERVICE, BACKUP_WAIT_MS),
     });
   }
   if (hasRecord && (e.unitFile || e.unitKnown)) {
@@ -1564,6 +1669,13 @@ export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promis
     );
   }
 
+  // Review F2: what is copied or run as root, and the unit sources.
+  const sourceProblems: Record<string, string | null> = {};
+  for (const rel of [ROOT_SCRIPT_SOURCE, ...UNIT_SOURCES]) {
+    const unsafe = await unsafeSourceFile(join(deps.sourceDir, rel), ancestorGuard);
+    sourceProblems[rel] = unsafe ? sourceRefusal(rel, unsafe, deps.user) : null;
+  }
+
   const roots = (flags.allowedRoots ?? deps.home).split(",").map((r) => r.trim()).filter(Boolean);
   const existingRoots: string[] = [];
   for (const root of roots) {
@@ -1636,6 +1748,7 @@ export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promis
     primaryGroupPrivate,
     ancestorGuard,
     ancestorProblems,
+    sourceProblems,
     uninstalled: uninstalledJson.found ? { valid: validUninstalledRecord(uninstalledJson.value) } : null,
   };
 }
@@ -2092,7 +2205,14 @@ export async function runInstaller(argv: string[], deps: MainDeps): Promise<numb
   if (plan.status === "root-step-needed" && flags.sudo && !plan.rootStep.note) {
     // Review C1: the same two lines as printed for a person: copy the one
     // root script to a place only root can write, then run that copy.
-    const commands = rootCopyCommands(join(facts.sourceDir, "scripts", "install-root.sh"), plan.rootStep.argv.slice(2));
+    const rootScript = join(facts.sourceDir, ROOT_SCRIPT_SOURCE);
+    // Review F2: the root script again, right before sudo copies it.
+    const unsafe = await unsafeSourceFile(rootScript, facts.ancestorGuard ?? { uid: deps.uid, privateGid: null, trusted: [] });
+    if (unsafe) {
+      deps.log("install: refused: " + sourceRefusal(ROOT_SCRIPT_SOURCE, unsafe, facts.user) + " (it changed after the check above; the root step was not run).");
+      return 1;
+    }
+    const commands = rootCopyCommands(rootScript, plan.rootStep.argv.slice(2));
     deps.log("Running the root step with sudo, exactly the two lines shown above:");
     for (const line of plan.rootStep.personLines) deps.log("  " + line);
     for (const argv of commands) {

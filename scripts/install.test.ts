@@ -861,3 +861,36 @@ describe("hardening slice H1", () => {
     });
   });
 });
+
+// Independent review of hardening slice H1, F2: the plan's side.
+describe("independent review F2: unsafe release files in the plan", () => {
+  test("an unsafe root script is a refusal and no root step is offered; with --isolation (a root-owned copy runs) it does not apply", () => {
+    const f = facts({ linger: false, sourceProblems: { "scripts/install-root.sh": "ROOT SCRIPT UNSAFE" } });
+    const plan = planInstall(f, flags());
+    expect(plan.status).toBe("refused");
+    expect(refusals(plan)).toContain("ROOT SCRIPT UNSAFE");
+    expect(plan.status === "refused" && plan.rootStep).toBeNull();
+    expect(formatPlan(plan, f).join("\n")).not.toContain("sudo bash");
+    expect(planInstall({ ...f, linger: false }, flags({ isolation: true })).status).toBe("root-step-needed");
+  });
+
+  test("an unsafe unit source is refused for an install, the backup pair only with --with-backup, and for --adopt only when it copies the unit", () => {
+    const unit = facts({ sourceProblems: { "deploy/systemd/deckterm.service": "UNIT UNSAFE" } });
+    expect(refusals(planInstall(unit, flags()))).toContain("UNIT UNSAFE");
+    const timer = facts({ sourceProblems: { "deploy/systemd/deckterm-backup.timer": "TIMER UNSAFE" } });
+    expect(planInstall(timer, flags()).status).toBe("ready");
+    expect(refusals(planInstall(timer, flags({ withBackup: true })))).toContain("TIMER UNSAFE");
+    const adopt = flags({ mode: "adopt", publicOrigin: undefined, cfTeam: undefined, cfAud: undefined });
+    const adoptFacts = (existing: Partial<InstallFacts["existing"]>) =>
+      facts(
+        {
+          settings: { PORT: "4300", DECKTERM_PUBLISH_MODE: "cloudflare-access", DECKTERM_STATE_DIR: "/srv/state" },
+          state: { path: "/srv/state", kind: "folder", deckTermFiles: ["deckterm.db"], entries: 2 },
+          sourceProblems: { "deploy/systemd/deckterm.service": "UNIT UNSAFE" },
+        },
+        { settingsFile: true, ...existing },
+      );
+    expect(refusals(planInstall(adoptFacts({}), adopt))).toContain("UNIT UNSAFE");
+    expect(planInstall(adoptFacts({ unitFile: true }), adopt).status).toBe("ready");
+  });
+});

@@ -10,6 +10,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { chmodSync, realpathSync, renameSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { SECRET_NAME_PATTERN } from "../backend/doctor-rules";
+import * as Inst from "./install";
 import { parseEnvFile } from "../backend/env-file";
 import {
   INSTALL_RECORD_KEYS,
@@ -1187,5 +1188,125 @@ describe("hardening slice H1, round 2", () => {
     expect(readFileSync(layout.unitFile, "utf8")).toBe("# someone else's unit\n");
     expect(lines).toContain("  - kept the file " + layout.unitFile + " (it is no longer the file this run created, so it was left in place)");
     expect(existsSync(layout.settingsFile)).toBe(false);
+  });
+});
+
+// Independent review of hardening slice H1: F1 (every folder a link passes
+// through is checked) and F2 (what is copied or run as root, and the unit
+// sources, must be changeable only by root and this account). The namespace
+// import keeps the named imports above as they were.
+describe("independent review F1: the walk through links", () => {
+  const guard = () => ({ uid: process.getuid!(), privateGid: null, trusted: TMP_CHAIN });
+
+  test("a two-link chain through a folder others can write is refused and names that folder; through safe folders it passes", async () => {
+    const p = await sandbox();
+    const a = join(p.root, "A");
+    const team = join(p.root, "team");
+    mkdirSync(a, { mode: 0o700 });
+    mkdirSync(team, { mode: 0o700 });
+    chmodSync(team, 0o777);
+    symlinkSync(a, join(team, "route"));
+    symlinkSync(join(team, "route"), join(p.root, "apps"));
+    expect(await Inst.unsafeFolderAbove(join(p.root, "apps", "deckterm"), guard())).toEqual({ dir: team, why: "can be written by other accounts" });
+    chmodSync(team, 0o700);
+    expect(await Inst.unsafeFolderAbove(join(p.root, "apps", "deckterm"), guard())).toBeNull();
+  });
+
+  test("a loop of links is refused", async () => {
+    const p = await sandbox();
+    symlinkSync(join(p.root, "l2"), join(p.root, "l1"));
+    symlinkSync(join(p.root, "l1"), join(p.root, "l2"));
+    const found = await Inst.unsafeFolderAbove(join(p.root, "l1", "x"), guard());
+    expect(found?.why).toBe("leads through more than 40 links (a loop of links)");
+  });
+
+  test("a relative link (../x) is resolved from the folder that holds it, and the folders it passes are checked", async () => {
+    const p = await sandbox();
+    const open = join(p.root, "open");
+    for (const dir of [join(p.root, "dirA"), join(p.root, "B"), open]) mkdirSync(dir, { mode: 0o700 });
+    chmodSync(open, 0o777);
+    symlinkSync("../B", join(open, "route"));
+    symlinkSync("../open/route", join(p.root, "dirA", "rel"));
+    expect(await Inst.unsafeFolderAbove(join(p.root, "dirA", "rel", "x"), guard())).toEqual({ dir: open, why: "can be written by other accounts" });
+    chmodSync(open, 0o700);
+    expect(await Inst.unsafeFolderAbove(join(p.root, "dirA", "rel", "x"), guard())).toBeNull();
+    // And it really ended in B: a B others can write is named.
+    chmodSync(join(p.root, "B"), 0o777);
+    expect(await Inst.unsafeFolderAbove(join(p.root, "dirA", "rel", "x"), guard())).toEqual({ dir: join(p.root, "B"), why: "can be written by other accounts" });
+  });
+});
+
+describe("independent review F2: the release the installer copies from", () => {
+  test("a root script others can write is refused in the printed flow and with --sudo: no root step is printed and sudo never runs", async () => {
+    const p = await sandbox();
+    await rm(join(p.root, "linger"));
+    const script = join(p.src, "scripts", "install-root.sh");
+    chmodSync(script, 0o757);
+    const before = snapshot(p.home);
+    const lines: string[] = [];
+    expect(await runInstaller(ARGS, deps(p, lines))).toBe(1);
+    const text = lines.join("\n");
+    expect(text).toContain("the release you install from is not safe: " + script + " can be written by other accounts");
+    expect(text).toContain("Fix: chmod o-w " + script);
+    expect(text).not.toContain("sudo bash /root/deckterm-install-root.sh");
+    const withSudo: string[] = [];
+    expect(await runInstaller([...ARGS, "--sudo"], deps(p, withSudo))).toBe(1);
+    expect(readLog(p, "sudo.log")).toBe("");
+    expect(snapshot(p.home)).toEqual(before);
+  });
+
+  test("a root script owned by another account is refused (the account id of the check is the seam)", async () => {
+    const p = await sandbox();
+    const script = join(p.src, "scripts", "install-root.sh");
+    const otherAccount = { uid: process.getuid!() + 4242, privateGid: null, trusted: [...TMP_CHAIN, p.root, p.src, join(p.src, "scripts")] };
+    const found = await Inst.unsafeSourceFile(script, otherAccount);
+    expect(found).toEqual({ path: script, why: "belongs to another account" });
+    expect(Inst.sourceRefusal("scripts/install-root.sh", found!, "svc")).toContain("Fix: use a release this account owns, or have root run: chown svc " + script);
+    // A link in place of the file is refused too.
+    await rename(script, script + ".real");
+    symlinkSync(script + ".real", script);
+    expect((await Inst.unsafeSourceFile(script, { ...otherAccount, uid: process.getuid!() }))?.why).toBe("is not a regular file (a link or something else)");
+  });
+
+  test("a unit source others can write is refused and nothing is written", async () => {
+    const p = await sandbox();
+    const unit = join(p.src, "deploy", "systemd", "deckterm.service");
+    chmodSync(unit, 0o646);
+    const before = snapshot(p.home);
+    const lines: string[] = [];
+    expect(await runInstaller(ARGS, deps(p, lines))).toBe(1);
+    expect(lines.join("\n")).toContain("the release you install from is not safe: " + unit + " can be written by other accounts, and deploy/systemd/deckterm.service is in it");
+    expect(snapshot(p.home)).toEqual(before);
+  });
+
+  test("a root script that becomes writable by others right before --sudo copies it is refused, and sudo never runs", async () => {
+    const p = await sandbox();
+    await rm(join(p.root, "linger"));
+    const script = join(p.src, "scripts", "install-root.sh");
+    const lines: string[] = [];
+    const code = await runInstaller([...ARGS, "--sudo"], deps(p, lines, {
+      log: (line) => {
+        lines.push(...line.split("\n"));
+        if (line.startsWith("Copy that one script")) chmodSync(script, 0o757);
+      },
+    }));
+    expect(code).toBe(1);
+    expect(readLog(p, "sudo.log")).toBe("");
+    expect(lines.join("\n")).toContain("it changed after the check above; the root step was not run");
+  });
+
+  test("an ordinary checkout (files 0664, folders 0775, a private group) installs, with --sudo", async () => {
+    const p = await sandbox();
+    await rm(join(p.root, "linger"));
+    const gid = process.getgid!();
+    writeFileSync(join(p.etc, "group"), "grp:x:" + gid + ":\n");
+    writeFileSync(join(p.etc, "passwd"), USER + ":x:" + process.getuid!() + ":" + gid + "::" + p.home + ":/bin/bash\n");
+    for (const dir of [p.src, join(p.src, "scripts"), join(p.src, "deploy"), join(p.src, "deploy", "systemd")]) chmodSync(dir, 0o775);
+    for (const rel of ["scripts/install-root.sh", "deploy/systemd/deckterm.service", "deploy/systemd/deckterm-backup.service", "deploy/systemd/deckterm-backup.timer"]) {
+      chmodSync(join(p.src, rel), 0o664);
+    }
+    const files = { groupFile: join(p.etc, "group"), passwdFile: join(p.etc, "passwd") };
+    expect(await runInstaller([...ARGS, "--sudo", "--with-backup"], deps(p, [], files))).toBe(0);
+    expect(readLog(p, "sudo.log").split("\n").filter(Boolean)).toHaveLength(2);
   });
 });

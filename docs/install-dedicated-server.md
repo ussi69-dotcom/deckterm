@@ -167,8 +167,26 @@ owned by root or the service account and not writable by group or others (the
 account's private group is fine); a shared temporary folder such as `/tmp` is
 not, so a state folder under it is refused. It checks these folders again right
 before `--uninstall` removes anything and before a failed run removes what it
-created. It does not read access control lists (ACLs), so a folder that an ACL
-opens to another account is not detected: keep ACLs off these folders.
+created. A link on the way is followed one step at a time, and every folder it
+passes through is checked too; more than 40 links in a row are refused. It does
+not read access control lists (ACLs), so a folder that an ACL opens to another
+account is not detected: keep ACLs off these folders. The group files are read
+as they are now, but a session that is already running keeps the groups it
+started with: after you remove somebody from the service account's group, end
+that person's sessions before you install or uninstall.
+
+The release you install from is checked the same way. `scripts/install-root.sh`
+(which the root step copies and runs as root) and the unit files in
+`deploy/systemd/` that the installer installs must be plain files (not links)
+owned by root or the service account, not writable by others, and writable by
+their group only when it is the account's private group; so must every folder on
+the way to them. Otherwise the installer names the file or folder, says who can
+write it and the command that fixes it (`chmod o-w`, `chmod g-w` or `chown`),
+and refuses; it then prints no root step to run. With `--sudo` it checks the
+root script once more right before the copy. The rest of the release (the code
+the service runs) is copied by the release driver with `rsync`, which checks no
+owners, so the service is only as safe as the checkout: keep it in a folder only
+the service account can write.
 
 ### Remove it
 
