@@ -1100,3 +1100,139 @@ test("log with a negative limit does not return more than the default 50 commits
   expect(data.commits.length).toBeGreaterThan(0);
   expect(data.commits.length).toBeLessThanOrEqual(50);
 });
+
+// ── The Git panel in a subfolder of the repository ──
+// The panel's folder follows the terminal or the Files window, so it can be a
+// subfolder of the repository. `git status` prints every path from the
+// repository's top folder wherever it runs, and the panel sends those same
+// paths back to stage, unstage, discard and diff.
+
+async function subfolderRepo(name: string): Promise<{ top: string; sub: string }> {
+  const { mkdir } = await import("node:fs/promises");
+  const top = join(allowedRoot, name);
+  await git(allowedRoot, "init", "-b", "main", name);
+  await git(top, "config", "user.email", "test@deckterm.local");
+  await git(top, "config", "user.name", "DeckTerm Test");
+  const sub = join(top, "sub");
+  await mkdir(sub);
+  await writeFile(join(sub, "a.txt"), "one\n");
+  await writeFile(join(sub, "b.txt"), "keep\n");
+  await git(top, "add", ".");
+  await git(top, "commit", "-m", "initial");
+  await writeFile(join(sub, "a.txt"), "two\n");
+  await writeFile(join(sub, "b.txt"), "changed\n");
+  await writeFile(join(sub, "new.txt"), "fresh\n");
+  return { top, sub };
+}
+
+async function subfolderDiff(sub: string, path: string, staged = false) {
+  const params = new URLSearchParams({ cwd: sub, path });
+  if (staged) params.set("staged", "1");
+  const res = await app.fetch(
+    new Request(`http://deckterm.test/api/git/diff?${params.toString()}`),
+  );
+  expect(res.status).toBe(200);
+  return ((await res.json()) as any).diff as string;
+}
+
+test("from a subfolder, stage and unstage take the paths status listed", async () => {
+  const { top, sub } = await subfolderRepo("subfolder-stage");
+  const status = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/git/status?cwd=${encodeURIComponent(sub)}`,
+    ),
+  );
+  expect(status.status).toBe(200);
+  const statusData = (await status.json()) as any;
+  const listed = statusData.files.map((f: any) => f.path);
+  expect(listed.sort()).toEqual(["sub/a.txt", "sub/b.txt", "sub/new.txt"]);
+  const staged = await post("/api/git/stage", {
+    cwd: sub,
+    paths: ["sub/a.txt"],
+  });
+  expect(staged.status).toBe(200);
+  expect((await git(top, "diff", "--cached", "--name-only")).trim()).toBe(
+    "sub/a.txt",
+  );
+
+  const unstaged = await post("/api/git/unstage", {
+    cwd: sub,
+    paths: ["sub/a.txt"],
+  });
+  expect(unstaged.status).toBe(200);
+  expect((await git(top, "diff", "--cached", "--name-only")).trim()).toBe("");
+});
+
+test("from a subfolder, the diff shows the change of a path status listed", async () => {
+  const { top, sub } = await subfolderRepo("subfolder-diff");
+  expect(await subfolderDiff(sub, "sub/a.txt")).toContain("+two");
+  // A new file that git does not track yet shows as a whole addition.
+  expect(await subfolderDiff(sub, "sub/new.txt")).toContain("+fresh");
+  await git(top, "add", "--", "sub/a.txt");
+  expect(await subfolderDiff(sub, "sub/a.txt", true)).toContain("+two");
+});
+
+test("from a subfolder, discard restores and removes the paths status listed", async () => {
+  const { sub } = await subfolderRepo("subfolder-discard");
+  const res = await post("/api/git/discard", {
+    cwd: sub,
+    paths: ["sub/b.txt", "sub/new.txt"],
+    confirm: true,
+  });
+  expect(res.status).toBe(200);
+  expect(await readFile(join(sub, "b.txt"), "utf8")).toBe("keep\n");
+  expect(await Bun.file(join(sub, "new.txt")).exists()).toBe(false);
+  // The other change in the folder is left alone.
+  expect(await readFile(join(sub, "a.txt"), "utf8")).toBe("two\n");
+});
+
+test("from a subfolder, status gives the top folder and says it lies inside the granted root", async () => {
+  // The page joins status paths to `root` only when `rootInGrant` is not
+  // false; the server's git calls use the same rule.
+  const { top, sub } = await subfolderRepo("subfolder-root");
+  const res = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/git/status?cwd=${encodeURIComponent(sub)}`,
+    ),
+  );
+  expect(res.status).toBe(200);
+  const data = (await res.json()) as any;
+  expect(data.root).toBe((await git(top, "rev-parse", "--show-toplevel")).trim());
+  expect(data.rootInGrant).toBe(true);
+});
+
+test("from a subfolder, the resolve flow reads, writes and stages the file status listed", async () => {
+  // The page's merge-conflict resolve joins the status path to the top folder,
+  // writes the file through the file route (the same granted root as the
+  // panel's subfolder) and stages it with the panel's own folder as cwd.
+  const { mkdir } = await import("node:fs/promises");
+  const { top, sub } = await subfolderRepo("subfolder-resolve");
+  await mkdir(join(top, "other"));
+  await writeFile(join(top, "other", "b.txt"), "conflicted\n");
+  const abs = join(top, "other", "b.txt");
+  const read = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/files/content?path=${encodeURIComponent(abs)}`,
+    ),
+  );
+  expect(read.status).toBe(200);
+  const { mtimeMs } = (await read.json()) as any;
+  const written = await app.fetch(
+    new Request("http://deckterm.test/api/files/content", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: abs, content: "resolved\n", expectedMtimeMs: mtimeMs }),
+    }),
+  );
+  expect(written.status).toBe(200);
+  const staged = await post("/api/git/resolve-stage", {
+    cwd: sub,
+    paths: ["other/b.txt"],
+    resolution: "ours",
+  });
+  expect(staged.status).toBe(200);
+  expect((await git(top, "diff", "--cached", "--name-only")).trim()).toBe(
+    "other/b.txt",
+  );
+  expect(await readFile(abs, "utf8")).toBe("resolved\n");
+});

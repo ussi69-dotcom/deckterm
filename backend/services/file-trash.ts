@@ -11,6 +11,11 @@ import {
 export const FILE_TRASH_DIR = ".deckterm-trash";
 export const FILE_TRASH_RETENTION_DAYS = 30;
 
+// A "pending_" state stays only while its operation can still finish: after
+// a crash, or when the root helper is busy or away (canPass below), and the
+// next list or action resumes it. Any other failure gives the item a final
+// state: a failed restore goes back to "ready" with its reason, a failed move
+// or purge goes to "error", where "Delete permanently" is the way out.
 type TrashStatus =
   | "pending_move"
   | "ready"
@@ -481,6 +486,20 @@ async function withItemLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
   }
 }
 
+/** An error that can pass: the root helper is busy or cannot be reached. */
+function canPass(err: unknown): boolean {
+  return (
+    err instanceof FsExecError &&
+    (err.code === "isolation_busy" || err.code === "broker_unavailable")
+  );
+}
+
+function failureReason(operation: string, err: unknown): string {
+  return err instanceof FsExecError
+    ? `${operation}_${err.code}`
+    : `${operation}_failed`;
+}
+
 function markError(
   db: Database,
   row: TrashRow,
@@ -541,6 +560,8 @@ async function reconcilePendingMove(
     }
     if (err instanceof FsExecError && err.code === "identity_changed") {
       markError(db, row, "source_identity_changed", now);
+    } else if (!canPass(err)) {
+      markError(db, row, failureReason("move", err), now);
     }
     throw err;
   }
@@ -609,6 +630,11 @@ async function reconcilePendingRestore(
         "restore destination already exists",
       );
     }
+    if (!canPass(err)) {
+      casStatus(db, row, "ready", now, {
+        lastError: failureReason("restore", err),
+      });
+    }
     throw err;
   }
   const restored = await maybeIdentity(
@@ -672,9 +698,14 @@ async function reconcilePendingPurge(
         lastError:
           err instanceof FsExecError ? `purge_${err.code}` : "purge_failed",
       });
+    } else if (!canPass(err)) {
+      // The quarantine exists and could not be emptied for a reason that will
+      // not pass by itself (a read-only subfolder, say). "Delete permanently"
+      // on the error row resumes from the quarantine.
+      markError(db, row, failureReason("purge", err), now);
     }
-    // If quarantine exists, leave pending_purge intact. A later reconciliation
-    // resumes deletion from its persisted path, including a partially emptied dir.
+    // Otherwise leave pending_purge intact: a later reconciliation resumes
+    // deletion from its persisted path, including a partially emptied dir.
     throw err;
   }
   const [trashAfter, purgeAfter] = await Promise.all([
@@ -838,10 +869,16 @@ export async function reconcileTrashItems(
     await checkTrashDirectory(executor, current, false);
   }
   for (const row of rows) {
-    await withItemLock(row.id, async () => {
-      const latest = findBoundRow(db, row.id, current);
-      await reconcileRow(db, latest, executor, now);
-    });
+    // One item that cannot be finished must not break the whole list: its
+    // failure is already on its row, or it stays pending for the next try.
+    try {
+      await withItemLock(row.id, async () => {
+        const latest = findBoundRow(db, row.id, current);
+        await reconcileRow(db, latest, executor, now);
+      });
+    } catch {
+      continue;
+    }
   }
 }
 

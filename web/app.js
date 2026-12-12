@@ -4145,6 +4145,9 @@ class GitManager {
             (r) => r.json(),
           );
       if (stale()) return;
+      // Status paths are relative to the repository's top folder; see
+      // statusAbsPath().
+      this.state.root = gitStatusRoot(statusData);
 
       if (statusData.error) {
         this.renderStatusFailure(statusData, cwd);
@@ -4471,12 +4474,8 @@ class GitManager {
         }
 
         if (action?.classList.contains("git-file-open")) {
-          const cwd = (this.state.cwd || this.currentCwd || "").replace(
-            /\/$/,
-            "",
-          );
           window.terminalManager?.openFileInEditor?.(
-            `${cwd}/${el.dataset.path}`,
+            this.statusAbsPath(el.dataset.path),
           );
           return;
         }
@@ -4753,8 +4752,7 @@ class GitManager {
   // mode: "ours" | "theirs" | "both". Returns { ok, error? }; never throws.
   async resolveConflict(path, mode) {
     const cwd = this.state.cwd || this.currentCwd;
-    const absCwd = (cwd || "").replace(/\/$/, "");
-    const abs = `${absCwd}/${path}`;
+    const abs = this.statusAbsPath(path);
     try {
       const getRes = await fetch(
         `/api/files/content?path=${encodeURIComponent(abs)}`,
@@ -4991,6 +4989,17 @@ class GitManager {
     }
   }
 
+  // The file path of a path the status listed: joined to the repository's
+  // top folder, which git status paths are relative to (gitStatusFilePath in
+  // git-scm.js), or to the panel's folder when that top is not known.
+  statusAbsPath(relPath) {
+    return gitStatusFilePath(
+      this.state.cwd || this.currentCwd || "",
+      relPath,
+      this.state.root,
+    );
+  }
+
   // Resolves a diffSources() descriptor to document text. null = unreadable
   // (binary, too large) → caller falls back to the patch view. A git-show 404
   // means "file absent at that ref" (new file) and maps to "".
@@ -4998,7 +5007,7 @@ class GitManager {
     const cwd = this.state.cwd || this.currentCwd;
     if (source.kind === "empty") return "";
     if (source.kind === "worktree") {
-      const abs = `${cwd.replace(/\/$/, "")}/${relPath}`;
+      const abs = this.statusAbsPath(relPath);
       const res = await fetch(
         `/api/files/content?path=${encodeURIComponent(abs)}`,
       );
@@ -15192,6 +15201,17 @@ class TerminalManager {
     }
   }
 
+  // The repository's top folder for a git panel folder, from the shared status
+  // cache (fetched once when absent); null when unknown. A diff tab's relPath
+  // is a status path, relative to that top folder.
+  async gitRepoRoot(cwd) {
+    try {
+      return gitStatusRoot(await this.gitStatusStore?.getStatus?.(cwd));
+    } catch {
+      return null;
+    }
+  }
+
   // Resolve a diff tab's two document sides through the gated git/file endpoints.
   async fetchDiffTabSources(ref) {
     const cwd = ref.cwd || this.currentCwd || "";
@@ -15206,7 +15226,7 @@ class TerminalManager {
       return typeof data.content === "string" ? data.content : "";
     };
     const worktree = async () => {
-      const abs = `${cwd.replace(/\/$/, "")}/${relPath}`;
+      const abs = gitStatusFilePath(cwd, relPath, await this.gitRepoRoot(cwd));
       const res = await fetch(
         `/api/files/content?path=${encodeURIComponent(abs)}`,
       );
@@ -15336,10 +15356,11 @@ class TerminalManager {
       probe(
         `/api/git/show?${new URLSearchParams({ cwd, commit, path: r.relPath }).toString()}`,
       );
-    const fileProbe = () =>
-      probe(
-        `/api/files/content?path=${encodeURIComponent(`${cwd}/${r.relPath}`)}`,
-      );
+    const fileProbe = async () => {
+      const root = await this.gitRepoRoot(cwd);
+      const abs = gitStatusFilePath(cwd, r.relPath, root);
+      return probe(`/api/files/content?path=${encodeURIComponent(abs)}`);
+    };
 
     // Map mode → the exact (endpoint, ref) probes the diff actually renders.
     let probes;
