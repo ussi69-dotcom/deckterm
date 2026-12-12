@@ -8,7 +8,7 @@ next: show look slice 2 (neutral colours) before it merges; review the admin see
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (12 Dec 2026, 00:30 UTC):** Phase 1 is closed (report `docs/audits/2026-12-11-project-upgrade.md`; the S, M and R numbers are its items). `origin/main` = `b834134` (production, untouched). Phase 2: `dev` = `d310f24` holds the three plans, the security batch, the operator alert, the first-run card, logo B, the escaping fix, the look plan with slice 1, the deploy lock and the plan for reaching the company server, gated and served on 4174. He has a terminal open on 4174: check `/api/health` before any restart.
+**Status (12 Dec 2026, 00:30 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M and R are its items) is closed. `origin/main` = `b834134` (production, untouched). Phase 2: `dev` = `39d5917`, gated and served on 4174; what it holds is in the Log below the card. He has a terminal open on 4174: check `/api/health` before any restart.
 
 ## Goal in the owner's words (each with its check)
 
@@ -23,15 +23,15 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 | "ve firme na novem AI serveru ... maturitni a hodny enterprisu" | Open: every line of the checklist in part (e) met. |
 | "polish, vic moderni iface, lepsi ux, logo, nejaky motions prvky" | Three pictures sent. Open: each change goes to him as a picture and lands after his click. |
 | "longterm session co to vypiluje na neco, co byste chteli i vy na serveru" | Open: this operator works the queue below. |
-| 12 Dec 00:06 UTC, reaching the company server from outside: "Myslim ze se interne domluvim na B (pokud to bude safe) Ale at jsem schopen rychle reagovat" (B = Microsoft's gate, Entra application proxy; A = company network and VPN, the fallback) | Plan on `dev` (`docs/plans/2026-12-12-company-server-exposure-design.md`), sent to him 00:28 UTC. Open: the company's test; two DeckTerm slices it names as needed (client address behind the connector; task checks that outlast the gate's 85 to 180 s limit). |
+| 12 Dec 00:06 UTC, reaching the company server from outside: "Myslim ze se interne domluvim na B (pokud to bude safe) Ale at jsem schopen rychle reagovat" (B = Microsoft Entra application proxy; A = network and VPN only, the fallback) | Plan on `dev` (`docs/plans/2026-12-12-company-server-exposure-design.md`), sent to him. Open: the company's test; its two needed slices (queue 4). |
 
 ## Constraints in force (authority: launch prompt of 11 Dec 2026 unless named)
 
 - `main` is production: no push or merge to `main` without his word for that one promotion. Never restart `deckterm.service`. Nothing on R9700 or the company server.
 - No Workflow tool. Agent subagents only, `model` ('opus' or 'haiku'; 'sonnet' is blocked until 14 Jan 2027) and `effort` on every call, each prompt ending "Do not call the advisor tool."
 - Phase 2 without asking: installation, multi-user, security. Branch flow `feature/*` to `dev`, validated on 4174, plan document and tests per larger slice. All else waits for his click.
-- Security code: one Codex review and one re-check per change (the batch has had both); `codex-budget status` first (11 Dec 23:59 UTC: 23 % of the week). Give Codex the text and say "do not read the repository": the re-check read the tree and took 2 million tokens.
-- Interface, logo and motion: pictures first (`owner-decisions note --image-file`); Codex is named for design proposals (owner, 22:50 UTC), one brief per design question; no paid image generation.
+- Security code: one Codex review and one re-check per change; `codex-budget status` first (11 Dec 23:59 UTC: 23 % of the week). Give Codex the text only and say "do not read the repository".
+- Interface, logo and motion: pictures first; Codex is named for design proposals (owner, 22:50 UTC), one brief per question; no paid image generation.
 - The Slack question about the push key is October bookkeeping, not an open decision.
 - While a weekly sweep unit (`op-upkeep-upgrade-deckterm*`) runs: no e2e suite, no restart of `deckterm-dev.service`. Do not repeat its items.
 - An approved proposal: do exactly what `upkeep take` printed, then `done --say` and `announce`.
@@ -45,8 +45,8 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 Audit folder (briefs, reports, Codex outputs, pictures): `~/.local/state/deckterm-operator/2026-12-11-audit/`.
 
 - Listener (background task): restart after every event with `listener.cmd`. It runs when `pgrep -f "^python3 /home/deploy/.claude/bin/operator-listen --session deckterm-operator "` prints a pid.
-- Look, slice 2 (neutral colours; picture: yes): subagent `a1f8400562eac412a` in `/home/deploy/deckterm_wt/look-s02` (`feature/look-s02-neutrals`, brief `_brief-look-s02.md`), pictures under `look/s02/`. When it returns: read the diff, gate, compose D2 and P2 before and after into one picture, send it with an ask; merge only after his yes; then `ack` da6e9d30. Slice 1 is on `dev` (`9ea0134`; 0 differing pixels in 11 pictures, re-run by me). Plan: `docs/plans/2026-12-12-session-signals-look*.md` (16 slices; "Delivery record" at its end).
-- `admin-typing-policy`, design first: subagent `a6ae4b2a37a478303` in `/home/deploy/deckterm_wt/admin-policy` (`feature/admin-see-and-end`, brief `_brief-admin-see-and-end-design.md`) writes the design and plan documents, no code. Then I settle its open points, an Opus subagent builds it, one Codex review (text only).
+- Look, slice 2 (neutral colours): subagent `a1f8400562eac412a`, tree `/home/deploy/deckterm_wt/look-s02` (`feature/look-s02-neutrals`), brief `_brief-look-s02.md`, pictures `look/s02/`. Then: read the diff, gate, one picture of D2 and P2 before and after, send it with an ask; merge only after his yes; then `ack` da6e9d30. Slice 1 is on `dev`. Plan: `docs/plans/2026-12-12-session-signals-look*.md` ("Delivery record" at its end).
+- `admin-typing-policy`, design first: subagent `a6ae4b2a37a478303`, tree `/home/deploy/deckterm_wt/admin-policy` (`feature/admin-see-and-end`), brief `_brief-admin-see-and-end-design.md`; documents only. Then I settle its open points, an Opus subagent builds it, one Codex review (text only).
 
 ## Open owner questions
 
