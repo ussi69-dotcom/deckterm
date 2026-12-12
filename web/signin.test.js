@@ -6,8 +6,10 @@ import {
   REASONS,
   bootstrapFailureSentence,
   cleanCallbackAddress,
+  COPY_FAILED,
   copyText,
   reasonText,
+  wireCopyButtons,
 } from "./signin";
 
 // Company sign-in, slice O5b: the pure parts of web/signin.js (the reason
@@ -95,6 +97,55 @@ test("copyText copies with the clipboard and reports a failure instead of throwi
   ).toBe(false);
   expect(await copyText("x", null)).toBe(false);
   expect(await copyText("x", {})).toBe(false);
+});
+
+test("a failed copy speaks beside the Copy button, which keeps its name; a page without a note says it on the button", async () => {
+  const OID = "1111aaaa-2222-4333-8444-55555555cafe";
+  const page = (withNote) => {
+    const listeners = [];
+    const target = { textContent: " " + OID + " " };
+    const note = { textContent: "" };
+    const button = {
+      hidden: true,
+      textContent: "Copy",
+      getAttribute: (name) =>
+        name === "data-copy-target" ? "id" : name === "data-copy-note" && withNote ? "note" : null,
+      addEventListener: (_type, fn) => listeners.push(fn),
+    };
+    const doc = {
+      querySelectorAll: () => [button],
+      getElementById: (id) => (id === "id" ? target : id === "note" && withNote ? note : null),
+    };
+    return { doc, button, note, click: () => listeners[0]() };
+  };
+  const denied = {
+    writeText: async () => {
+      throw new Error("denied");
+    },
+  };
+  const copied = [];
+  const works = { writeText: async (t) => copied.push(t) };
+
+  const refused = page(true);
+  wireCopyButtons(refused.doc, denied);
+  expect(refused.button.hidden).toBe(false);
+  await refused.click();
+  expect(refused.button.textContent).toBe("Copy");
+  expect(refused.note.textContent).toBe(COPY_FAILED);
+  expect(COPY_FAILED).toContain("Select the ID and copy it");
+
+  const done = page(true);
+  wireCopyButtons(done.doc, works);
+  done.note.textContent = COPY_FAILED;
+  await done.click();
+  expect(copied).toEqual([OID]);
+  expect(done.button.textContent).toBe("Copied");
+  expect(done.note.textContent).toBe("");
+
+  const bare = page(false);
+  wireCopyButtons(bare.doc, denied);
+  await bare.click();
+  expect(bare.button.textContent).toBe(COPY_FAILED);
 });
 
 test("signin.html loads signin.js as an external script, with no inline script or style", () => {

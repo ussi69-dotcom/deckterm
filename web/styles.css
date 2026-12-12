@@ -12018,8 +12018,39 @@ body.touch-input-mode.chrome-mobile .xterm .xterm-helper-textarea {
   word-break: break-all;
 }
 
+/* The object ID a person sends to the owner: one line of its own, never cut
+   in the middle on a desktop, and one click selects all of it. */
+.signin-card #signin-object-id {
+  display: block;
+  margin: var(--space-2) 0;
+  font: var(--type-small) var(--font-mono, monospace);
+  word-break: normal;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.signin-card .signin-note {
+  margin-left: var(--space-2);
+  font: var(--type-small) var(--font-ui);
+  color: var(--secondary);
+}
+
+.signin-card .signin-note:empty {
+  display: none;
+}
+
 .signin-card .signin-actions {
   margin: var(--space-6) 0 0;
+}
+
+@media (max-width: 480px) {
+  .signin-page {
+    padding: var(--space-3);
+  }
+
+  .signin-card {
+    padding: var(--space-6);
+  }
 }
 
 .signin-card a.btn {

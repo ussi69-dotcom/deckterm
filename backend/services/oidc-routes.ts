@@ -645,7 +645,7 @@ export function notInvitedPageHtml(person: {
     title: "You do not have a DeckTerm account yet",
     paragraphs: [
       who,
-      `Your object ID: <code id="signin-object-id">${escapeHtml(person.objectId)}</code> <button type="button" class="btn" data-copy-target="signin-object-id" hidden>Copy</button>`,
+      `Your object ID: <code id="signin-object-id">${escapeHtml(person.objectId)}</code> <button type="button" class="btn" data-copy-target="signin-object-id" data-copy-note="signin-copy-note" hidden>Copy</button> <span id="signin-copy-note" class="signin-note" role="status"></span>`,
       "Send this object ID to the DeckTerm owner, who can add you. When they have, sign in again.",
     ],
     action: SIGN_IN_AGAIN,

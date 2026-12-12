@@ -790,6 +790,9 @@ test("uninvited person after bootstrap: 403 page with escaped name and object ID
   expect(page.body).not.toContain("<img");
   expect(page.body).toContain('<code id="signin-object-id">' + STRANGER.oid + "</code>");
   expect(page.body).toContain('data-copy-target="signin-object-id"');
+  // A failed copy is said beside the button, in an element of its own.
+  expect(page.body).toContain('data-copy-note="signin-copy-note"');
+  expect(page.body).toContain('<span id="signin-copy-note" class="signin-note" role="status"></span>');
   expect(page.body).toContain('<script src="/signin.js" defer></script>');
   expect(page.body).toContain("Send this object ID to the DeckTerm owner, who can add you.");
   expect(page.body).not.toContain("<script>");

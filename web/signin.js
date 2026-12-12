@@ -127,6 +127,8 @@
     return loc.search || loc.hash ? "/auth/callback" : null;
   }
 
+  const COPY_FAILED = "Copy did not work. Select the ID and copy it.";
+
   /** Copies text with the given clipboard; true when it worked. */
   async function copyText(text, clipboard) {
     if (!clipboard || typeof clipboard.writeText !== "function") return false;
@@ -151,11 +153,16 @@
       const target = doc.getElementById(button.getAttribute("data-copy-target"));
       if (!target) continue;
       button.hidden = false;
+      const note = doc.getElementById(
+        button.getAttribute("data-copy-note") || "",
+      );
       button.addEventListener("click", async () => {
         const copied = await copyText(target.textContent.trim(), clipboard);
-        button.textContent = copied
-          ? "Copied"
-          : "Copy did not work; select the ID and copy it";
+        // A failed copy speaks beside the button (the button keeps its
+        // name); a page without a note element falls back to the button.
+        const failed = copied ? "" : COPY_FAILED;
+        if (note) note.textContent = failed;
+        button.textContent = copied ? "Copied" : note ? "Copy" : failed;
       });
     }
   }
@@ -266,6 +273,8 @@
       bootstrapFailureSentence,
       cleanCallbackAddress,
       copyText,
+      wireCopyButtons,
+      COPY_FAILED,
     };
   }
 })();
