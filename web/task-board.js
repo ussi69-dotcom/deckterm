@@ -2,7 +2,7 @@
 // docs/plans/2026-06-12-task-board-design.md). Rendering lives in app.js.
 
 const TASK_BOARD_COLUMNS = [
-  { id: "ready", label: "Ready", statuses: ["draft", "ready", "paused"] },
+  { id: "ready", label: "Ready", statuses: ["ready", "paused"] },
   {
     id: "running",
     label: "Running",

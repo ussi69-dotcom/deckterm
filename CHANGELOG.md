@@ -35,8 +35,12 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 - The systemd service file needs no editing; it is copied as it is. The example settings file now asks for Cloudflare Access sign-in by default.
 - The interface has a calmer look: neutral surfaces, one light primary button, and amber only where an agent needs you (agent badges, warnings and git "modified" are neutral now). The Accent setting no longer offers orange (a saved orange becomes blue), and a tab or tile-group colour that was amber or orange changed once.
 - With per-user isolation on, the features that do not work in that mode yet (Tasks, push, pull and fetch, operator sessions, the quick-open file list and uploads over 2 MB) say so in one plain sentence with what to use instead, rather than failing with an unexplained refusal.
+- Tasks (the supervised task runner) asks the server only while its panel, the IDE Tasks view or the Task Board tab is open on a visible page. With them closed, a page asks once when it loads and once each time you come back to it, so the toolbar badge and the "needs you" toast arrive then instead of within 15 seconds. Before, every open page asked every 15 seconds.
+- The task status "draft" is gone: nothing ever set it. For API clients: `PATCH /api/tasks/:id` with `"status": "draft"` is now refused with 400, and a stored task that still says "draft" reads as "needs-user".
 
 ### Fixed
+
+- Run Checks in Tasks no longer holds one request open for the whole run (up to two minutes per check). The page asks for an early answer and shows the result when the checks finish. For API clients: `POST /api/tasks/:id/run-checks` with the header `Prefer: respond-async` answers `202` with the task in "checks-running" as soon as the run starts; read the result from `GET /api/tasks/:id`. Without that header nothing changes: `200` with the finished result.
 
 - In replace across files, one file with more matches than the preview can show no longer blocks the replace in every other file; that file is left out and says why and what to do.
 - A search with a regular expression that is not valid now says so, with grep's reason for the pattern, instead of answering "No results". A folder with a file that cannot be read no longer makes a valid search look like an invalid pattern.

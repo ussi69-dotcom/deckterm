@@ -1234,3 +1234,130 @@ test("R4-5: deleting a task whose record names another task's worktree leaves th
     await killAllTerminals();
   }
 });
+
+// -- Tasks freeze (audit 2026-12-11, R13, F7) ---------------------------------
+// A check run can take minutes (each check up to 120 s). A client that sends
+// "Prefer: respond-async" gets 202 with the claimed task as soon as the run is
+// claimed; the result then shows in the task list. Without the header the
+// answer is unchanged (200 after the checks, the tests above).
+
+async function postPreferAsync(path: string): Promise<Response> {
+  return app.fetch(
+    new Request(`http://deckterm.test${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", prefer: "respond-async" },
+    }),
+  );
+}
+
+async function waitForTaskStatus(id: string, status: string): Promise<void> {
+  for (let i = 0; i < 200; i += 1) {
+    if ((await taskStatus(id)) === status) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  expect(await taskStatus(id)).toBe(status);
+}
+
+test("F7: with Prefer: respond-async, run-checks answers 202 with the claimed task while the checks still run", async () => {
+  const release = join(workDir, "f7-release");
+  const task = await createTask([
+    {
+      label: "wait",
+      command: `while [ ! -e ${JSON.stringify(release)} ]; do sleep 0.05; done; echo f7-done`,
+    },
+  ]);
+  const mark = auditMark();
+  const res = await postPreferAsync(`/api/tasks/${task.id}/run-checks`);
+  expect(res.status).toBe(202);
+  expect(res.headers.get("preference-applied")).toBe("respond-async");
+  const body = (await res.json()) as { id: string; status: string; lastCheckRun?: unknown };
+  expect(body.id).toBe(task.id);
+  expect(body.status).toBe("checks-running");
+  expect(body.lastCheckRun ?? null).toBeNull();
+  expect(
+    auditSince(mark).some(
+      (row) =>
+        row.action === "task.run-checks" &&
+        row.decision === "allow" &&
+        row.resource_id === task.id,
+    ),
+  ).toBe(true);
+  // The check is still waiting; the list shows the run as running.
+  expect(await taskStatus(task.id)).toBe("checks-running");
+  await writeFile(release, "");
+  await waitForTaskStatus(task.id, "needs-judge");
+  const done = await app.fetch(new Request(`http://deckterm.test/api/tasks/${task.id}`));
+  const record = (await done.json()) as {
+    lastCheckRun: { success: boolean; results: Array<{ stdout: string }> };
+  };
+  expect(record.lastCheckRun.success).toBe(true);
+  expect(record.lastCheckRun.results[0]?.stdout).toContain("f7-done");
+});
+
+test("F7: a refusal before the claim still answers at once with the refusal, also with Prefer: respond-async", async () => {
+  const release = join(workDir, "f7-release-busy");
+  const task = await createTask([
+    { label: "wait", command: `while [ ! -e ${JSON.stringify(release)} ]; do sleep 0.05; done` },
+  ]);
+  const first = await postPreferAsync(`/api/tasks/${task.id}/run-checks`);
+  expect(first.status).toBe(202);
+  const second = await postPreferAsync(`/api/tasks/${task.id}/run-checks`);
+  expect(second.status).toBe(409);
+  expect(second.headers.get("preference-applied")).toBeNull();
+  await writeFile(release, "");
+  await waitForTaskStatus(task.id, "needs-judge");
+});
+
+test("F7: access withdrawn during an accepted (202) run stops the later checks and writes the one deny row", async () => {
+  const repo = await createRepo("repo-f7-withdrawn");
+  const revoke = join(workDir, "revoke-f7.ts");
+  await writeFile(
+    revoke,
+    `import { Database } from "bun:sqlite";
+const db = new Database(${JSON.stringify(join(stateDir, "deckterm.db"))});
+db.query("DELETE FROM scoped_grants WHERE user_id = 'anonymous' AND capability = 'terminal.create'").run();
+db.close();
+`,
+  );
+  setRole("owner");
+  const { task } = await createTaskWith({
+    projectRoot: repo,
+    useWorktree: false,
+    checks: [
+      { label: "revoke", command: `${process.execPath} ${revoke}` },
+      { label: "marker", command: "touch f7-withdrawn.marker" },
+    ],
+  });
+  if (!task) throw new Error("no task");
+  setRole("member");
+  ungrantAll();
+  grant("terminal.create");
+  grant("root.use");
+  const mark = auditMark();
+  try {
+    const res = await postPreferAsync(`/api/tasks/${task.id}/run-checks`);
+    expect(res.status).toBe(202);
+    expect(((await res.json()) as { status: string }).status).toBe("checks-running");
+    // Only read the database while the run goes on: the run itself re-checks
+    // this member's grants, and the revoke script writes the same database.
+    for (let i = 0; i < 250; i += 1) {
+      if (auditSince(mark).some((row) => row.decision === "deny")) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(existsSync(join(repo, "f7-withdrawn.marker"))).toBe(false);
+    const denies = auditSince(mark).filter((row) => row.decision === "deny");
+    expect(denies).toEqual([
+      {
+        action: "task.run-checks",
+        resource_type: "task",
+        resource_id: task.id,
+        decision: "deny",
+        reason: "missing_capability",
+      },
+    ]);
+  } finally {
+    ungrantAll();
+  }
+  expect(await taskStatus(task.id)).toBe("needs-user");
+});

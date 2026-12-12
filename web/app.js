@@ -10163,9 +10163,23 @@ class TerminalManager {
   }
 
   // --- Global task-status badge + transition toasts -------------------------
-  // The task panel stays poll-on-open; this badge polls cheaply in the
-  // background so running/needs-user tasks are visible (and notable
-  // transitions toast) while the panel is closed. Logic: web/task-signals.js.
+  // Tasks asks the server only while a Tasks surface is open (the Tasks
+  // freeze, audit 2026-12-11, R13): every 15 s while the panel, the IDE Tasks
+  // view or the Task Board tab is open on a visible page. With all of them
+  // closed the page asks once when it is loaded and once each time it is shown
+  // again, so a task that started waiting on you while you were away still
+  // reaches the badge and a toast. Logic: web/task-signals.js.
+
+  // Is a Tasks surface open and on screen: the floating panel, or an IDE Tasks
+  // view (sidebar or Task Board tab) that is rendered? A view left mounted
+  // behind IDE mode or another editor tab has no layout boxes.
+  isTaskSurfaceOpen() {
+    const panel = this.getTaskPanel();
+    if (panel && !panel.classList.contains("hidden")) return true;
+    return Array.from(document.querySelectorAll(".ide-tasks-view")).some(
+      (view) => view.getClientRects().length > 0,
+    );
+  }
 
   initTaskSignalBadge() {
     const status = this.connectionStatus;
@@ -10179,10 +10193,20 @@ class TerminalManager {
     this.taskSignalBadge = badge;
     this.taskSignalLast = null;
 
-    const poll = async () => {
-      if (document.visibilityState !== "visible") return;
-      // Per-user isolation (slice I12): no Tasks, so nothing to poll.
-      if (window.AccessDenied?.unavailableSurface?.("tasks")) return;
+    const poll = async (trigger) => {
+      const ask = window.TaskSignals.shouldFetchTasks({
+        trigger,
+        visible: document.visibilityState === "visible",
+        surfaceOpen: this.isTaskSurfaceOpen(),
+        // Per-user isolation (slice I12): no Tasks, so nothing to poll.
+        unavailable: Boolean(
+          window.AccessDenied?.unavailableSurface?.("tasks"),
+        ),
+        now: Date.now(),
+        lastFetchAt: this.taskSignalFetchedAt ?? null,
+      });
+      if (!ask) return;
+      this.taskSignalFetchedAt = Date.now();
       try {
         const res = await fetch("/api/tasks");
         if (!res.ok) return;
@@ -10191,11 +10215,15 @@ class TerminalManager {
         // Offline/transient — the reconnect overlay owns that messaging.
       }
     };
-    this.taskSignalTimer = setInterval(() => void poll(), 15000);
-    void poll();
+    this.taskSignalTimer = setInterval(() => void poll("tick"), 15000);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") void poll("shown");
+    });
+    void poll("shown");
   }
 
   updateTaskSignals(tasks) {
+    this.taskSignalFetchedAt = Date.now();
     if (!this.taskSignalBadge || !window.TaskSignals) return;
     const signals = window.TaskSignals.computeTaskSignals(tasks);
     this.taskSignalBadge.classList.toggle("hidden", !signals.badgeText);
@@ -10752,9 +10780,14 @@ class TerminalManager {
       `${action === "checks" ? "Running checks" : "Starting"}...`,
     );
     try {
+      // Checks can run for minutes: ask the server to answer as soon as the
+      // run is claimed (202, status "checks-running") and follow the task
+      // below while the panel stays open.
       const payload = await this.fetchTaskJson(
         `/api/tasks/${encodeURIComponent(task.id)}/${endpoint}`,
-        { method: "POST" },
+        endpoint === "run-checks"
+          ? { method: "POST", headers: { Prefer: "respond-async" } }
+          : { method: "POST" },
       );
       if (payload.terminal) {
         await this.reconnectToTerminal(
@@ -10770,6 +10803,21 @@ class TerminalManager {
         );
       }
       await this.refreshTasks({ selectedId: task.id });
+      if (
+        endpoint === "run-checks" &&
+        payload?.status === "checks-running" &&
+        window.TaskSignals?.followTaskChecks
+      ) {
+        this.setTaskStatus("Running checks...");
+        const outcome = await window.TaskSignals.followTaskChecks(task.id, {
+          refresh: () => this.fetchTaskJson("/api/tasks"),
+          isWatching: () =>
+            document.visibilityState === "visible" && this.isTaskSurfaceOpen(),
+          sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+        });
+        if (outcome === "settled") await this.refreshTasks();
+        else this.setTaskStatus("");
+      }
     } catch (err) {
       this.setTaskStatus(
         err instanceof Error ? err.message : "Task action failed",
