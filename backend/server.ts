@@ -215,6 +215,7 @@ import {
 } from "./task-messages";
 import {
   bootstrapFirstAdmin,
+  bootstrapTokenExpiresAt,
   appendTerminalEvent,
   cancelTerminalSessionTermination,
   createInvitedUser,
@@ -5164,6 +5165,16 @@ async function getFoundationStatus(
       tokenPath: state.bootstrap.bootstrapped
         ? null
         : state.bootstrap.tokenPath,
+      // When the token in that file stops working (read from the file's
+      // time, so a renewal by scripts/setup-token.ts shows at once). Never
+      // the token itself.
+      tokenExpiresAt:
+        state.bootstrap.bootstrapped || !state.bootstrap.tokenPath
+          ? null
+          : await bootstrapTokenExpiresAt(
+              state.bootstrap.tokenPath,
+              process.env,
+            ),
     },
     roots: statusRoots(
       state.roots.map((root) => ({
@@ -14001,6 +14012,27 @@ async function startOwnedWebServer(
   });
 
   console.log(`🚀 DeckTerm running at http://${host}:${port}`);
+  // Installer plan slice 2: one line that says how to finish setup while no
+  // owner exists. It names the token file and its expiry, never the token.
+  {
+    const state = await getFoundationState();
+    if (!isBootstrapComplete(state)) {
+      const origin = TRUSTED_ORIGINS[0] || `http://${host}:${server.port}`;
+      if (state.bootstrap.mode === "env_admin") {
+        console.log(
+          `[setup] first owner not created yet: open ${origin} and sign in as ${state.bootstrap.expectedEmail} to finish setup`,
+        );
+      } else if (state.bootstrap.tokenPath) {
+        const expiresAt = await bootstrapTokenExpiresAt(
+          state.bootstrap.tokenPath,
+          process.env,
+        );
+        console.log(
+          `[setup] first owner not created yet: open ${origin} and paste the token from ${state.bootstrap.tokenPath} (${expiresAt ? `valid until ${expiresAt}` : "valid until it is used"})`,
+        );
+      }
+    }
+  }
   const reaperWindowLabel = (ms: number) =>
     isReaperEnabled(ms) ? `${Math.round(ms / 3_600_000)}h` : "never";
   console.log(
