@@ -9541,7 +9541,12 @@ class TerminalManager {
       ["Publishing mode", report.config?.publishMode || "local"],
       [
         "Network bind",
-        `${bindLabel} (${report.config?.host || "?"}:${report.config?.port || "?"})`,
+        // Both ports when the settings file names another port than the one
+        // the server is bound to (the next restart moves it).
+        report.runtime?.port &&
+        String(report.runtime.port) !== String(report.config?.port)
+          ? `${bindLabel} (${report.config?.host || "?"}:${report.config?.port || "?"} configured, running on port ${report.runtime.port} until the next restart)`
+          : `${bindLabel} (${report.config?.host || "?"}:${report.config?.port || "?"})`,
       ],
       ["Access path", accessPath],
       ["CF Access validation", accessValidation],

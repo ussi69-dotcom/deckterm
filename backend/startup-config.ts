@@ -106,7 +106,7 @@ export function isLoopbackBindHost(host: string): boolean {
  * spaces; anything else (a value pasted into the wrong setting) is not
  * echoed into the journal.
  */
-function shownMode(mode: string): string {
+export function shownMode(mode: string): string {
   return /^[A-Za-z][A-Za-z -]{0,31}$/.test(mode) ? `"${mode}"` : "(value not shown: it does not look like a mode name)";
 }
 

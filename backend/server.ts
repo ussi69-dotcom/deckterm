@@ -131,6 +131,12 @@ import {
   redactDoctorPaths,
 } from "./onboarding-doctor";
 import {
+  getBoundRuntime,
+  removeRuntimeFileSync,
+  setBoundRuntime,
+  writeRuntimeFile,
+} from "./services/runtime-file";
+import {
   canSeeRoot,
   statusRoots,
   type PathVisibility,
@@ -5147,7 +5153,12 @@ async function getFoundationStatus(
         process.env.NODE_ENV ||
         "production",
       backendMode: getBackendMode(),
-      port: process.env.PORT || "4174",
+      // The port this server is bound to (installer plan slice 5); the
+      // configured value only before binding (an app built without a server).
+      port: (() => {
+        const bound = getBoundRuntime();
+        return bound ? String(bound.port) : process.env.PORT || "4174";
+      })(),
     },
     auth: {
       actor,
@@ -8418,6 +8429,7 @@ export function createWebApp() {
       brokerHandshakeAtStartup,
     );
     const report = await runOnboardingDoctor({
+      runtime: getBoundRuntime(),
       extraChecks: [
         ...((await callerIsAdministrator(c))
           ? [adminPolicyDoctorCheck(await getFoundationState())]
@@ -14012,6 +14024,27 @@ async function startOwnedWebServer(
   });
 
   console.log(`🚀 DeckTerm running at http://${host}:${port}`);
+  // Installer plan slice 5: record what this server is really bound to, so
+  // the status answer and both doctors report the real port. runtime.json
+  // (0600, replaced atomically) holds no secret and no token.
+  {
+    const boundPort = server.port ?? port;
+    setBoundRuntime({ host, port: boundPort });
+    try {
+      await writeRuntimeFile(DECKTERM_STATE_DIR, {
+        pid: process.pid,
+        host,
+        port: boundPort,
+        publishMode: process.env.DECKTERM_PUBLISH_MODE || "local",
+        release: DECKTERM_RELEASE,
+        startedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.error(
+        `[runtime] could not write runtime.json in the state folder: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
   // Installer plan slice 2: one line that says how to finish setup while no
   // owner exists. It names the token file and its expiry, never the token.
   {
@@ -14293,6 +14326,7 @@ async function startOwnedWebServer(
         term.proc.kill();
       } catch {}
     }
+    removeRuntimeFileSync(DECKTERM_STATE_DIR);
     ownership.release();
     process.exit(0);
   };
@@ -14303,6 +14337,8 @@ async function startOwnedWebServer(
   const stop = server.stop.bind(server);
   server.stop = async (force) => {
     await stop(force);
+    setBoundRuntime(null);
+    removeRuntimeFileSync(DECKTERM_STATE_DIR);
     for (const timer of lifecycleTimers) clearTimeout(timer);
     process.off("SIGINT", onInt);
     process.off("SIGTERM", onTerm);

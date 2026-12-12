@@ -161,9 +161,33 @@ Important proxy settings:
 ## 7. Verify
 
 ```bash
-curl http://127.0.0.1:4174/api/health
-bash scripts/doctor.sh .env
+bash scripts/doctor.sh /path/to/the/settings/file
 ```
+
+The doctor reads the settings file as data, with the same rules systemd uses
+for `EnvironmentFile=`; it never runs anything written in it. Pass the file the
+service uses (the unit's `EnvironmentFile=`); without an argument it reads
+`DECKTERM_DOCTOR_ENV`, then `.env` in the current folder. Run it as the
+service account, so it finds the same state folder and the same `PATH`.
+
+It prints every problem in one run, one line each (`OK:`, `WARN:` or
+`FAIL:`), and exits 1 when any line is `FAIL:`:
+
+- configuration problems, from the same check the server runs at start-up, so
+  a file the doctor accepts is a file the server starts with;
+- settings still holding an example value from `.env.example` (such as
+  `your-team-name` or `deckterm.example.com`);
+- the tools the publish mode needs (`cloudflared`, `nginx`) and tmux 3.4 or
+  newer when `TMUX_BACKEND=1`;
+- the running server, found through `runtime.json` in the state folder, which
+  the server writes (mode 0600) once it is bound. The doctor shows
+  `running_port` next to the configured `port`, warns when they differ (the
+  next restart moves the server to the configured port), and asks that port's
+  `/api/health`. Without `runtime.json` it says so and probes no port.
+
+It never prints a secret: for values it shows only the bind host, the port and
+the publish mode; credential-like settings are listed as present, placeholder
+or missing. It writes no file.
 
 You can run the same deployment checks from the browser through
 `More -> Setup -> Run Doctor`. The Setup panel also lets you choose the target
