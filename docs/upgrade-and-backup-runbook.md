@@ -294,3 +294,76 @@ maintenance window; every backup is a compacted copy anyway). It never touches
 C2's export-gated flow) or recordings. A restored backup therefore "re-ages" — rows past TTL
 at restore time are pruned on the next daily run; take that into account when restoring for
 forensics (set `DECKTERM_RETENTION_DISABLED=1` on the scratch instance).
+
+## 8. Upgrade and rollback on a server set up by the installer
+
+This section is for a server installed with `scripts/install.sh` (a company server, for example), which does not
+deploy through this repository's `Deploy Main` workflow. Two commands do the work. Both run as the account
+DeckTerm runs under, never as root, and both take the port, the trial port and the unit name from
+`~/apps/deckterm/shared/install.json`, the record the installer wrote, so you type none of them.
+
+### Upgrade to a newer release
+
+With internet access to GitHub:
+
+```bash
+bash ~/apps/deckterm/current/scripts/upgrade.sh 1.0.1 --require-attestation
+```
+
+Without internet access, download `deckterm-<version>.tar.gz` and `SHA256SUMS` from the release page on another
+machine, copy both files to the server, and run:
+
+```bash
+bash ~/apps/deckterm/current/scripts/upgrade.sh \
+  --archive ~/deckterm-1.0.1.tar.gz --sums ~/SHA256SUMS
+```
+
+The command prints each step as it goes:
+
+1. It gets the archive and `SHA256SUMS` (downloads them from the project's GitHub release, or copies the files you
+   named into a private temporary folder).
+2. It checks that the archive's SHA-256 is the one `SHA256SUMS` lists for it.
+3. It checks the archive's provenance attestation (a signed record, kept by GitHub, of which workflow built the
+   archive from which tag) with `gh attestation verify` when the GitHub command-line tool `gh` is installed and
+   signed in. A failed check always refuses. With `--require-attestation` a missing or signed-out `gh` refuses
+   too; without it the command says "Not checked" and goes on.
+4. It reads the list of names in the archive before unpacking anything, and refuses a link, a device or any other
+   special file, an absolute path, a path with `..`, anything outside the one top folder `deckterm-<version>/`, and
+   an archive without its `MANIFEST.sha256` (the list of every file with its SHA-256). It also takes the SHA-256 of
+   that manifest straight from the checked archive.
+5. It unpacks the archive into `~/apps/deckterm/incoming/<version>`.
+6. It hands over to the release driver of the release that is running now (never the new release's own copy),
+   with `REQUIRE_RELEASE_MANIFEST=1` and the manifest's SHA-256. The driver checks every file against the
+   manifest, backs up the database, tries the new release on the trial port, then switches `current`, restarts
+   the service and checks that it answers; when a check fails it keeps or restores the running release.
+
+When it succeeds it ends with `Done: DeckTerm <version> is running (current -> releases/<version>). Release <old>
+stays installed (previous -> releases/<old>).` and updates `version` in `install.json`. A refusal in steps 1 to 5
+ends with `Nothing was installed: the incoming and releases folders and the current link are as they were.` and a
+`Next:` line. The unpacked copy in `incoming` is removed when the command ends, whatever the outcome; the driver
+keeps its own copy in `releases/<version>`.
+
+`upgrade.sh` refuses a version that is already installed (running or not) and a version older than the running
+one: going back is what `rollback.sh` is for.
+
+**What the checksum proves, and what it does not.** A `SHA256SUMS` file fetched from the same release page as the
+archive shows that the download is complete and undamaged. It does not protect against a tampered release page,
+because whoever could change the archive there could change `SHA256SUMS` too. The attestation is what ties the
+archive to this repository's release workflow and its tag. A company server should therefore always use
+`--require-attestation`, or have the archive checked on another machine (`gh attestation verify
+deckterm-<version>.tar.gz --repo ussi69-dotcom/deckterm`) and then copied in.
+
+### Roll back
+
+```bash
+bash ~/apps/deckterm/current/scripts/rollback.sh            # back to the previous release
+bash ~/apps/deckterm/current/scripts/rollback.sh 1.0.0      # back to a release still in ~/apps/deckterm/releases
+```
+
+`rollback.sh` runs the running release's own `scripts/rollback_release.sh` with the port and unit from
+`install.json` and this installation's folders. That script refuses when the older release cannot use the current
+database (its schema contract, section 2), switches `current`, restarts the service, checks that the older release
+answers, and switches back by itself when it does not. On success the command ends with `Done: DeckTerm <release> is
+running (current -> releases/<release>).` and updates `version` in `install.json`. The database is not restored:
+a rollback changes the program, not the data. The driver keeps the five newest releases, so a rollback can reach
+only those.
