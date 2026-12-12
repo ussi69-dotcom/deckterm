@@ -43,10 +43,20 @@ A release archive made by scripts/build-release.ts carries MANIFEST.sha256 and
 its runtime packages in node_modules. When SOURCE_DIR holds that file, the
 driver checks every file of SOURCE_DIR against it before it creates anything,
 copies the bundled node_modules with the release, checks the copy again and
-does not run "bun install". A missing, extra or different file, or any link,
+does not run "bun install"; it also removes group and other write permission
+from the copy. A missing, extra or different file, or any symbolic link,
 refuses the release before anything is promoted or started. Without the file
 the driver installs the packages from the lock file, as it always has, unless
 REQUIRE_RELEASE_MANIFEST=1 is set, which refuses such a release.
+
+On its own the manifest catches an incomplete or damaged copy and a file
+changed without its manifest line. RELEASE_MANIFEST_SHA256 is the SHA-256 of
+MANIFEST.sha256 as it is in the verified archive (the upgrade command
+computes it from the archive and passes it). When it is set, both checks also
+require the manifest to hash to it, which stops anyone who can write the
+incoming folder from changing a file and its manifest line together; it must
+be 64 lowercase hex digits and SOURCE_DIR must have a manifest, or the release
+is refused before anything changes.
 USAGE
   exit 1
 fi
@@ -160,8 +170,25 @@ done
 # always has, unless REQUIRE_RELEASE_MANIFEST=1 says that this release must be
 # an archive with a manifest (so a manifest removed from it cannot turn it
 # into an unchecked commit archive).
+#
+# What the check guards against: without RELEASE_MANIFEST_SHA256 the manifest
+# catches an incomplete or damaged copy and a change of a file alone; someone
+# who can write the incoming folder can change a file and its manifest line
+# together. RELEASE_MANIFEST_SHA256, the SHA-256 of MANIFEST.sha256 as it is in
+# the verified archive, held outside the folder, closes that: both checks then
+# also require the manifest's own bytes to hash to it. When the variable is set
+# at all (even empty) it must be 64 lowercase hex digits and the source must
+# have a manifest.
 release_manifest=0
 trusted_manifest_tool="${script_dir}/release-manifest.ts"
+release_manifest_pin=()
+if [[ -n "${RELEASE_MANIFEST_SHA256+set}" ]]; then
+  if [[ ! "$RELEASE_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "Release ${release_id} refused: RELEASE_MANIFEST_SHA256 must be the SHA-256 of MANIFEST.sha256, 64 lowercase hex digits. Nothing was changed." >&2
+    exit 1
+  fi
+  release_manifest_pin=(--manifest-sha256 "$RELEASE_MANIFEST_SHA256")
+fi
 if [[ -e "$source_dir/MANIFEST.sha256" || -L "$source_dir/MANIFEST.sha256" ]]; then
   release_manifest=1
   if [[ ! -f "$trusted_manifest_tool" || -L "$trusted_manifest_tool" ]]; then
@@ -171,12 +198,16 @@ if [[ -e "$source_dir/MANIFEST.sha256" || -L "$source_dir/MANIFEST.sha256" ]]; t
 elif [[ "${REQUIRE_RELEASE_MANIFEST:-}" == "1" ]]; then
   echo "Release ${release_id} refused: REQUIRE_RELEASE_MANIFEST=1, but $source_dir has no MANIFEST.sha256. Nothing was changed." >&2
   exit 1
+elif (( ${#release_manifest_pin[@]} > 0 )); then
+  echo "Release ${release_id} refused: RELEASE_MANIFEST_SHA256 is set, but $source_dir has no MANIFEST.sha256. Nothing was changed." >&2
+  exit 1
 fi
 
-# Exits when the folder differs from its MANIFEST.sha256 in any way. Run from
-# this driver's own folder, with no .env file loaded.
+# Exits when the folder differs from its MANIFEST.sha256 in any way (or, with
+# RELEASE_MANIFEST_SHA256, when the manifest itself is not the expected one).
+# Run from this driver's own folder, with no .env file loaded.
 verify_release_manifest() {
-  if ! (cd "$script_dir" && "$bun_bin" --no-env-file "$trusted_manifest_tool" verify "$1"); then
+  if ! (cd "$script_dir" && "$bun_bin" --no-env-file "$trusted_manifest_tool" verify "$1" "${release_manifest_pin[@]}"); then
     echo "Release ${release_id} refused: $2 does not match its MANIFEST.sha256. Nothing was promoted or started." >&2
     exit 1
   fi
@@ -537,9 +568,13 @@ rsync -a --delete \
 
 # A release archive: its bundled packages go with it (the copy above leaves
 # every node_modules out). The copy is what will run, so it is checked again:
-# a change to the incoming folder after the first check stops here.
+# a file changed after the first check stops here, and with
+# RELEASE_MANIFEST_SHA256 also a file changed together with its manifest line.
+# Modes come from the incoming folder; before that check, no file or folder of
+# the release may stay writable by its group or by other accounts.
 if (( release_manifest == 1 )); then
   rsync -a "$source_dir/node_modules/" "$release_dir/node_modules/"
+  chmod -R go-w "$release_dir"
   verify_release_manifest "$release_dir" "the copy in $release_dir"
   echo "Release ${release_id}: every file matches its manifest; using its bundled packages, not the package registry."
 fi

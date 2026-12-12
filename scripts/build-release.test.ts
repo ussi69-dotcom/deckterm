@@ -299,3 +299,124 @@ test("the command line refuses without a commit and prints one plain line", () =
   expect(run.exitCode).toBe(1);
   expect(run.stderr.toString().trim()).toStartWith("Usage: bun run scripts/build-release.ts --commit <commit>");
 });
+
+// ── Round 2 (review findings 3 to 6) ─────────────────────────────────────────
+
+function expectRefused(promise: Promise<unknown>, text: string) {
+  return expect(promise).rejects.toThrow(text);
+}
+
+test("an install step that adds or changes a file outside node_modules refuses the build", async () => {
+  const { repo, commit } = makeRepo();
+  const adds: InstallRuntimePackages = async (dir) => {
+    await fakeInstall(dir);
+    put(dir, "postinstall-payload.js", "payload\n");
+  };
+  await expectRefused(
+    buildRelease({ repo, commit, outDir: join(scratch(), "dist"), install: adds }),
+    'the install step changed files outside node_modules: "postinstall-payload.js"',
+  );
+  const changes: InstallRuntimePackages = async (dir) => {
+    await fakeInstall(dir);
+    put(dir, "backend/index.ts", "export const committed = 'changed by install';\n");
+  };
+  await expectRefused(
+    buildRelease({ repo, commit, outDir: join(scratch(), "dist"), install: changes }),
+    'the install step changed files outside node_modules: "backend/index.ts"',
+  );
+  const removes: InstallRuntimePackages = async (dir) => {
+    await fakeInstall(dir);
+    rmSync(join(dir, "web/app.js"));
+  };
+  await expectRefused(
+    buildRelease({ repo, commit, outDir: join(scratch(), "dist"), install: removes }),
+    'the install step changed files outside node_modules: "web/app.js"',
+  );
+}, 30_000);
+
+test("an entry starting with a dot inside any node_modules folder refuses the build", async () => {
+  const { repo, commit } = makeRepo();
+  const top: InstallRuntimePackages = async (dir) => {
+    await fakeInstall(dir);
+    put(dir, "node_modules/.payload/extra.js", "payload\n");
+  };
+  await expectRefused(
+    buildRelease({ repo, commit, outDir: join(scratch(), "dist"), install: top }),
+    'a node_modules folder holds an entry whose name starts with ".": "node_modules/.payload"',
+  );
+  const nested: InstallRuntimePackages = async (dir) => {
+    await fakeInstall(dir);
+    put(dir, "node_modules/alpha/node_modules/.hidden", "payload\n");
+  };
+  await expectRefused(
+    buildRelease({ repo, commit, outDir: join(scratch(), "dist"), install: nested }),
+    '"node_modules/alpha/node_modules/.hidden"',
+  );
+}, 30_000);
+
+test("a runtime package must be at node_modules/<name>, not only inside another package", async () => {
+  const { repo, commit } = makeRepo();
+  const tucked: InstallRuntimePackages = async (dir) => {
+    await fakeInstall(dir);
+    rmSync(join(dir, "node_modules/beta"), { recursive: true });
+    put(dir, "node_modules/alpha/node_modules/beta/package.json", pkg("beta"));
+  };
+  await expectRefused(
+    buildRelease({ repo, commit, outDir: join(scratch(), "dist"), install: tucked }),
+    "the runtime package beta is installed only inside another package, not at node_modules/beta",
+  );
+}, 30_000);
+
+test("a package's dependency must resolve from its own folder; an absent optional or peer one is fine", async () => {
+  const { repo, commit } = makeRepo();
+  // epsilon sits inside beta, where alpha's lookup never reaches.
+  const unreachable: InstallRuntimePackages = async (dir) => {
+    await fakeInstall(dir);
+    rmSync(join(dir, "node_modules/epsilon"), { recursive: true });
+    put(dir, "node_modules/beta/package.json", pkg("beta", { epsilon: "1.0.0" }));
+    put(dir, "node_modules/beta/node_modules/epsilon/package.json", pkg("epsilon"));
+    put(dir, "node_modules/beta/node_modules/epsilon/index.js", "epsilon\n");
+  };
+  await expectRefused(
+    buildRelease({ repo, commit, outDir: join(scratch(), "dist"), install: unreachable }),
+    "node_modules/alpha needs epsilon, which does not resolve from its folder",
+  );
+  // A nested copy found from the package's own folder, and absent optional and peer dependencies, pass.
+  const nestedAndOptional: InstallRuntimePackages = async (dir) => {
+    await fakeInstall(dir);
+    rmSync(join(dir, "node_modules/epsilon"), { recursive: true });
+    put(dir, "node_modules/alpha/node_modules/epsilon/package.json", pkg("epsilon"));
+    put(dir, "node_modules/alpha/node_modules/epsilon/index.js", "epsilon\n");
+    put(
+      dir,
+      "node_modules/beta/package.json",
+      JSON.stringify({ name: "beta", version: "1.0.0", optionalDependencies: { zeta: "1" }, peerDependencies: { eta: "1" } }) + "\n",
+    );
+  };
+  const built = await buildRelease({ repo, commit, outDir: join(scratch(), "dist"), install: nestedAndOptional });
+  expect(listArchive(built.archive)).toContain("deckterm-2.1.0-rc.1/node_modules/alpha/node_modules/epsilon/index.js");
+}, 30_000);
+
+test("node_modules as a link refuses before anything behind it is removed", async () => {
+  const { repo, commit } = makeRepo();
+  const outside = join(scratch(), "outside-modules");
+  put(outside, ".cache/keep", "keep\n");
+  put(outside, ".bin/keep", "keep\n");
+  const linked: InstallRuntimePackages = async (dir) => {
+    symlinkSync(outside, join(dir, "node_modules"));
+  };
+  await expectRefused(
+    buildRelease({ repo, commit, outDir: join(scratch(), "dist"), install: linked }),
+    "the install step left node_modules as a link or a file, not a folder",
+  );
+  expect(readFileSync(join(outside, ".cache/keep"), "utf8")).toBe("keep\n");
+  expect(readFileSync(join(outside, ".bin/keep"), "utf8")).toBe("keep\n");
+}, 30_000);
+
+test("a commit that holds RELEASE_ID, the driver's own file, refuses the build", async () => {
+  const marked = makeRepo((repo) => put(repo, "RELEASE_ID", "planted\n"));
+  await expectRefused(
+    buildRelease({ repo: marked.repo, commit: marked.commit, outDir: join(scratch(), "dist"), install: fakeInstall }),
+    'the commit already holds "RELEASE_ID"',
+  );
+}, 30_000);

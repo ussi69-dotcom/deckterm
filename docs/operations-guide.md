@@ -298,9 +298,14 @@ pass), runs the unit gate, builds `deckterm-<version>.tar.gz` and `SHA256SUMS` f
 changelog section as its notes. It deploys nothing. The archive holds the commit (without tests, `.github/` and
 `.env` files), the runtime packages in `node_modules`, `VERSION` and `MANIFEST.sha256` (every file with its
 SHA-256). The release driver checks every file against that manifest before it copies the release and again on its
-copy, installs nothing from the package registry, and refuses the release before anything changes when a file is
-missing, extra or different. To build an archive locally: `bun run scripts/build-release.ts --commit <commit> --out
-<empty folder>`.
+copy, removes group and other write permission from the copy, installs nothing from the package registry, and refuses
+the release before anything changes when a file is missing, extra or different. On its own the manifest catches an
+incomplete or damaged copy and a file changed without its manifest line; someone who can write the unpacked folder can
+change a file and its line together. Against that the driver takes `RELEASE_MANIFEST_SHA256`, the SHA-256 of
+`MANIFEST.sha256` as it is in the archive whose checksum was verified (the planned upgrade command computes it and
+passes it); with it, both checks also require the manifest itself to match.
+
+To build an archive locally: `bun run scripts/build-release.ts --commit <commit> --out <empty folder>`.
 
 ## Validation Commands
 

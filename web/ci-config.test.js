@@ -205,10 +205,10 @@ test("the release workflow checks the tag, then builds from the tagged commit, a
   }
   const order = [
     strict,
-    'bun run scripts/build-release.ts --commit "$GITHUB_SHA" --expect-version "${TAG#v}" --out dist',
+    'bun run scripts/build-release.ts --commit "$GITHUB_SHA" --expect-version "${TAG#v}" --out "$out"',
     "uses: actions/attest-build-provenance@",
-    "subject-path: dist/deckterm-*.tar.gz",
-    'gh release create "$TAG"',
+    "subject-path: ${{ steps.build.outputs.archive }}",
+    'gh release create "$TAG" "$ARCHIVE" "$SUMS"',
     "--verify-tag",
   ].map((text) => publish.indexOf(text));
   for (const at of order) expect(at).toBeGreaterThan(0);
@@ -237,4 +237,22 @@ test("the release workflow pastes no input or event field into a shell command",
     if (inRun && line.trim() !== "" && indent <= runIndent) inRun = false;
     if (inRun) expect(line).not.toContain("${{");
   }
+});
+
+test("the release workflow attests and publishes one exact archive built outside the checkout", () => {
+  const release = readText("../.github/workflows/release.yml");
+  const publish = release.slice(release.indexOf("\n  publish:\n"));
+  // A new, empty folder outside the checkout; mkdir fails if it exists.
+  expect(publish).toContain('out="$RUNNER_TEMP/release"\n          mkdir "$out"\n');
+  expect(publish).toContain('echo "archive=$out/deckterm-${TAG#v}.tar.gz" >>"$GITHUB_OUTPUT"');
+  // The attestation names the archive by its exact path: no wildcard anywhere.
+  const subjects = release.split("\n").filter((line) => /^\s*subject-(path|digest|name):/.test(line));
+  expect(subjects.map((line) => line.trim())).toEqual(["subject-path: ${{ steps.build.outputs.archive }}"]);
+  for (const line of subjects) expect(line).not.toMatch(/[*?[]/);
+  // gh uploads exactly the built archive and its SHA256SUMS, handed over through env.
+  expect(publish).toContain("ARCHIVE: ${{ steps.build.outputs.archive }}");
+  expect(publish).toContain("SUMS: ${{ steps.build.outputs.sums }}");
+  const create = publish.slice(publish.indexOf("gh release create"));
+  expect(create.slice(0, create.indexOf("--verify-tag"))).not.toMatch(/[*?]/);
+  expect(release).not.toMatch(/\bdist\//);
 });

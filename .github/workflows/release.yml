@@ -88,36 +88,45 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: bun run scripts/check-release-metadata.ts --tag "$TAG"
 
-      # From the tagged commit only (git archive), never the working tree.
+      # From the tagged commit only (git archive), never the working tree, into
+      # a new folder outside the checkout; the exact archive path goes on.
       - name: Build the release archive
+        id: build
         env:
           TAG: ${{ github.ref_name }}
-        run: bun run scripts/build-release.ts --commit "$GITHUB_SHA" --expect-version "${TAG#v}" --out dist
+        run: |
+          out="$RUNNER_TEMP/release"
+          mkdir "$out"
+          bun run scripts/build-release.ts --commit "$GITHUB_SHA" --expect-version "${TAG#v}" --out "$out"
+          echo "archive=$out/deckterm-${TAG#v}.tar.gz" >>"$GITHUB_OUTPUT"
+          echo "sums=$out/SHA256SUMS" >>"$GITHUB_OUTPUT"
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
         with:
-          subject-path: dist/deckterm-*.tar.gz
+          subject-path: ${{ steps.build.outputs.archive }}
 
       - name: Publish the GitHub release
         env:
           TAG: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ steps.build.outputs.archive }}
+          SUMS: ${{ steps.build.outputs.sums }}
         run: |
           version="${TAG#v}"
+          notes="$RUNNER_TEMP/release-notes.md"
           # The release notes are the version's own CHANGELOG.md section.
           awk -v heading="## [${version}]" '
             /^## \[/ { inside = (index($0, heading) == 1) }
             inside { print }
-          ' CHANGELOG.md >dist/notes.md
-          test -s dist/notes.md
+          ' CHANGELOG.md >"$notes"
+          test -s "$notes"
           prerelease=()
           case "$version" in
             *-*) prerelease=(--prerelease) ;;
           esac
-          gh release create "$TAG" \
-            "dist/deckterm-${version}.tar.gz" dist/SHA256SUMS \
+          gh release create "$TAG" "$ARCHIVE" "$SUMS" \
             --verify-tag \
             --title "DeckTerm ${version}" \
-            --notes-file dist/notes.md \
+            --notes-file "$notes" \
             "${prerelease[@]}"
