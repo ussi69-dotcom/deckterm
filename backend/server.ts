@@ -39,6 +39,17 @@ import {
   SECURITY_HEADERS,
 } from "./services/browser-boundary";
 import {
+  createOidcSessionGate,
+  issueOwnerSessionAfterBootstrap,
+  oidcActorFromSession,
+  oidcAuthResponseHygiene,
+  registerOidcAuthRoutes,
+  revokeSessionsOfDisabledUser,
+  revokeSessionsOfOtherConfigurations,
+  type OidcHttpDeps,
+  type OidcRequestState,
+} from "./services/oidc-routes";
+import {
   collectProcessTreeArgs,
   createLazyOnce,
   createSingleFlightCache,
@@ -1923,6 +1934,15 @@ function teamGuardRefuses(
  * OIDC start, so a running server keeps null and nothing here changes for it.
  */
 let oidcSignInConfig: OidcConfig | null = null;
+
+/**
+ * Company sign-in (slice O5a): true once createWebApp has built an app with
+ * the OIDC session gate. From then on getCurrentActor in this process gives
+ * only "oidc" actors, read from the session the gate found; a request the gate
+ * did not see has no actor. An app is in OIDC mode when oidcSignInConfig is
+ * set at the moment it is built (start-up sets it before building the app).
+ */
+let oidcHttpGateBuilt = false;
 
 /**
  * Validates the company sign-in settings in `env` and holds the result as
@@ -5063,7 +5083,8 @@ class UnauthorizedRequestError extends Error {
     readonly reason:
       | "cloudflare_access_required"
       | "e2e_run_cookie_invalid"
-      | "e2e_run_context_invalid" = "cloudflare_access_required",
+      | "e2e_run_context_invalid"
+      | "signin_required" = "cloudflare_access_required",
   ) {
     super(message);
     this.name = "UnauthorizedRequestError";
@@ -5077,6 +5098,18 @@ function getCurrentActor(c: {
     url?: string;
   };
 }): DeckTermActor {
+  // Company sign-in (slice O5a): in OIDC mode the actor comes only from the
+  // server-side session the gate looked up for this request; no Cloudflare
+  // header, tunnel header or legacy development actor is considered.
+  const oidcRequest = (c.get as (key: string) => unknown)("oidcRequest") as
+    | OidcRequestState
+    | undefined;
+  if (oidcHttpGateBuilt || oidcRequest !== undefined) {
+    if (!oidcRequest?.session) {
+      throw new UnauthorizedRequestError("Unauthorized", 401, "signin_required");
+    }
+    return oidcActorFromSession(oidcRequest.session);
+  }
   const actorResult = resolveActorFromAccessPayload({
     accessPayload: c.get("accessPayload") || null,
     tunnelUserEmail:
@@ -5200,7 +5233,8 @@ async function getFoundationStatus(
       })(),
     },
     auth: {
-      actor,
+      // Company sign-in (slice O5a): the session row id stays on the server.
+      actor: { ...actor, sessionId: undefined },
       user,
       cloudflareAccessRequired: CF_ACCESS_REQUIRED,
       cloudflareAccessTeamConfigured: Boolean(CF_ACCESS_TEAM_NAME),
@@ -5870,6 +5904,9 @@ function closeAllSocketsFor(
  */
 async function killUserSessions(userId: string, reason: string): Promise<void> {
   const state = await getFoundationState();
+  // Company sign-in (slice O5a): disabling a person also ends their sign-in
+  // sessions (none exist with company sign-in off).
+  if (reason === "user_disabled") revokeSessionsOfDisabledUser(state.db, userId);
   await killOwnedTerminalsFor(state, userId, reason);
   closeAllSocketsFor(state, userId, reason);
   await killOwnedTerminalsFor(state, userId, reason);
@@ -7147,7 +7184,12 @@ async function resolvePtyExecutionContext(
   };
 }
 
-export function createWebApp() {
+export function createWebApp(
+  options: {
+    /** Company sign-in: the session gate's clock (tests move it). */
+    oidcClock?: () => Date;
+  } = {},
+) {
   const app = new Hono();
   // Resolve at call time (not the frozen const) so task workspaces follow the
   // current DECKTERM_STATE_DIR — keeps tests that set a temp state dir after
@@ -7241,6 +7283,23 @@ export function createWebApp() {
     return c.json(response, 500);
   });
 
+  // Company sign-in (slice O5a): OIDC mode is fixed when the app is built,
+  // like the Cloudflare Access middleware below. Nothing is installed when
+  // company sign-in is off. The sign-in hygiene headers wrap everything else,
+  // so a refusal by the browser boundary or the gate carries them too.
+  const oidcHttp: OidcHttpDeps | null = oidcSignInConfig
+    ? {
+        config: oidcSignInConfig,
+        db: async () => (await getFoundationState()).db,
+        clock: options.oidcClock ?? (() => new Date()),
+      }
+    : null;
+  if (oidcHttp) {
+    oidcHttpGateBuilt = true;
+    app.use("/auth/*", oidcAuthResponseHygiene);
+    app.use("/api/auth/*", oidcAuthResponseHygiene);
+  }
+
   const browserBoundary = configuredBrowserBoundary(process.env);
   app.use("/*", async (c, next) => {
     for (const [name, value] of Object.entries(SECURITY_HEADERS))
@@ -7267,7 +7326,12 @@ export function createWebApp() {
               : null
         : "*",
       credentials: hasTrustedOrigins,
-      allowHeaders: ["Content-Type", "Authorization", "X-DeckTerm-Request"],
+      allowHeaders: [
+        "Content-Type",
+        "Authorization",
+        "X-DeckTerm-Request",
+        "X-DeckTerm-Active",
+      ],
       allowMethods: [
         "GET",
         "HEAD",
@@ -7306,6 +7370,11 @@ export function createWebApp() {
       await next();
     });
   }
+
+  // Company sign-in (slice O5a, design 5.3 and 7): in OIDC mode every request
+  // passes the session gate before any route reads an actor and before the
+  // static handler.
+  if (oidcHttp) app.use("/*", createOidcSessionGate(oidcHttp));
 
   app.use("/api/*", async (c, next) => {
     const limit =
@@ -7415,8 +7484,15 @@ export function createWebApp() {
       });
       return c.json({ error: result.error }, result.status);
     }
+    // Company sign-in (slice O5a): the owner's new session replaces the
+    // waiting one, which bootstrap revoked as "rotated".
+    if (oidcHttp && ownerSource === "oidc") {
+      await issueOwnerSessionAfterBootstrap(c, oidcHttp, result.user.id);
+    }
     return c.json({ ok: true, user: result.user });
   });
+
+  if (oidcHttp) registerOidcAuthRoutes(app, oidcHttp);
 
   // The env-info path rule for the status and doctor answers, except before
   // bootstrap: the first-time operator's Setup page shows the roots then, as
@@ -13591,6 +13667,15 @@ async function startOwnedWebServer(
         `[reconciliation] Reconciled ${reconciled} zombie session(s) on startup`,
       );
     }
+  }
+
+  // Company sign-in (slice O5a, design 5.6): sessions and sign-ins in progress
+  // of another configuration end before the first request is served.
+  if (oidcSignInConfig) {
+    revokeSessionsOfOtherConfigurations((await getFoundationState()).db, {
+      fingerprint: oidcSignInConfig.fingerprint,
+      now: new Date(),
+    });
   }
 
   // Slice I1 (M2): after the preflight return, so a release check of a
