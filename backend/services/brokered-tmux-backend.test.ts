@@ -574,3 +574,56 @@ test("the cache hands every backend the protocol the start-up handshake read", a
   expect((await alice.getSessionInfo(S1)).cwd).toBe("/home/alice");
   expect(calls).toHaveLength(1);
 });
+
+// Isolation plan slice I6: tmux's own creation time of a new session, read
+// right after new-session with one fixed format, as the mapped account.
+test("with a protocol-3 broker, create reads the session's creation time right after new-session", async () => {
+  const { SESSION_CREATED_FORMAT } = await import("./brokered-tmux-backend");
+  expect(SESSION_CREATED_FORMAT).toBe("#{session_name}\t#{session_created}\t#{pid}");
+  const { b } = backendWith(3);
+  const id = "abc12345-0000-0000-0000-000000000000";
+  const name = `deckterm_decktermdev_${id}`;
+  const created = Math.floor(Date.now() / 1000) - 3;
+  execResult = { code: 0, stdout: `${name}\t${created}\t4242\n`, stderr: "" };
+  const session = await b.createSession(id, "/home/alice", 80, 24, "user_a", "a@example.com");
+  expect(session.tmuxSessionCreated).toBe(created);
+  const args = execArgs();
+  expect(args[0][0]).toBe("new-session");
+  expect(args[1]).toEqual(["list-sessions", "-F", SESSION_CREATED_FORMAT]);
+  expect(args.filter((a) => a[0] === "list-sessions")).toHaveLength(1);
+  const read = calls.filter((c) => c.fn === "brokerExec")[1];
+  expect([read.opts.username, read.opts.uid, read.opts.session]).toEqual(["alice", 2000, name]);
+
+  // An answer that does not list the session is no creation time; the
+  // session is still made.
+  calls.length = 0;
+  execResult = { code: 0, stdout: "other\t5\t9\n", stderr: "" };
+  const refused = await b.createSession(id, "/home/alice", 80, 24, "user_a", "a@example.com");
+  expect(refused.tmuxSessionCreated).toBeNull();
+  expect(refused.sessionName).toBe(name);
+});
+
+test("parseSessionCreated accepts exactly one well-formed line for the session, never a future time", async () => {
+  const { parseSessionCreated } = await import("./brokered-tmux-backend");
+  const name = "deckterm_decktermdev_s1";
+  const now = 1_800_000_000;
+  expect(parseSessionCreated(`other\t5\t9\n${name}\t${now - 10}\t4242\n`, name, now)).toBe(now - 10);
+  expect(parseSessionCreated(`${name}\t${now}\t4242`, name, now)).toBe(now);
+  const refused = [
+    "",
+    "garbage",
+    `${name}\t${now + 1}\t4242\n`,
+    `${name}\tsoon\t4242\n`,
+    `${name}\t0\t4242\n`,
+    `${name}\t-5\t4242\n`,
+    `${name}\t12.5\t4242\n`,
+    `${name}\t${now - 1}\tpid\n`,
+    `${name}\t${now - 1}\n`,
+    `${name}\t${now - 1}\t4242\textra\n`,
+    `${name}\t${now - 1}\t4242\n${name}\t${now - 2}\t4242\n`,
+    `${name}x\t${now - 1}\t4242\n`,
+  ];
+  for (const text of refused) {
+    expect([text, parseSessionCreated(text, name, now)]).toEqual([text, null]);
+  }
+});

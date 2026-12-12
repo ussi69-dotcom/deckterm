@@ -305,10 +305,12 @@ import {
   deleteOsMapping,
   deleteOsMappingRoots,
   getOsMapping,
+  getOsMappingVersion,
   listOsMappingRootIds,
   listOsMappings,
   provisionProjectRoot,
   reactivateOsMapping,
+  recordBrokeredSessionBinding,
   recordIsolationDeny,
   recordOsMappingRoot,
   revokeRootUseGrant,
@@ -499,6 +501,9 @@ type Terminal = {
   // to the same broker path instead of the legacy service-account backend.
   exec?: BrokeredExecContext;
   backend?: TerminalBackend;
+  // Isolation plan slice I6: brokered tmux only, tmux's own creation time of
+  // the session this terminal created (null: unreadable). Feeds the binding.
+  tmuxSessionCreated?: number | null;
   // S3: the session row's agent columns are written one after another per
   // terminal (a quick start + done must never end as a recorded agent).
   agentResumeWrite?: Promise<void>;
@@ -6880,6 +6885,7 @@ async function createManagedTerminal({
 
   let tmuxPipePath: string | null = null;
   let tmuxPipeOffset = 0;
+  let tmuxSessionCreated: number | null = null;
 
   if (createTmuxSession || !TMUX_BACKEND) {
     let backendSession: Awaited<ReturnType<TerminalBackend["createSession"]>>;
@@ -6909,6 +6915,7 @@ async function createManagedTerminal({
     }
     tmuxPipePath = backendSession.pipePath || null;
     tmuxPipeOffset = backendSession.pipeOffset || 0;
+    tmuxSessionCreated = backendSession.tmuxSessionCreated ?? null;
   }
 
   const attachSessionName = activeSessionName || id;
@@ -7007,6 +7014,7 @@ async function createManagedTerminal({
     tmuxPipeOffset,
     exec,
     backend: exec ? backend : undefined,
+    ...(exec ? { tmuxSessionCreated } : {}),
   };
 
   terminals.set(id, managedTerminal);
@@ -9821,6 +9829,13 @@ export function createWebApp() {
       return fail(c.json(execResolution.body, execResolution.status));
     }
     const exec = execResolution.exec;
+    // Isolation plan slice I6: the mapping version this terminal is started
+    // under, read before the spawn. The binding is written only if the
+    // mapping still has it after the re-check (a re-map meanwhile, even of
+    // the same account, leaves the terminal without a binding).
+    const mappingVersionAtSpawn = exec
+      ? getOsMappingVersion(state.db, ownerId)
+      : null;
 
     rateLimitState.record(ownerId);
     if (paneOptions?.command && exec) {
@@ -9935,6 +9950,45 @@ export function createWebApp() {
           { error: "OS isolation denied", reason: "os_mapping_postcheck" },
           403,
         ));
+      }
+
+      // Isolation plan slice I6 (design 5.1): the binding, written only
+      // here, after both post-registration re-checks passed and with no
+      // await since the mapping one. The session row and the tmux session
+      // already exist, so a stop before this line leaves a session without
+      // a binding, which start-up never adopts; a refused create never
+      // reaches this line. No binding also when tmux's creation time could
+      // not be read: the terminal works, it is only not adopted after a
+      // restart. Raw (non-tmux) brokered terminals have no session to bind.
+      if (terminal.sessionName) {
+        let bound = false;
+        let why = "creation time unreadable";
+        if (
+          typeof terminal.tmuxSessionCreated === "number" &&
+          mappingVersionAtSpawn !== null
+        ) {
+          why = "the mapping or the session row changed";
+          try {
+            bound = recordBrokeredSessionBinding(state.db, {
+              terminalId: terminal.id,
+              userId: ownerId,
+              osUsername: exec.osUsername,
+              osUid: exec.uid,
+              osGid: exec.gid,
+              mappingUpdatedAt: mappingVersionAtSpawn,
+              tmuxSessionName: terminal.sessionName,
+              tmuxSessionCreated: terminal.tmuxSessionCreated,
+              brokerProtocol: brokerHandshakeAtStartup?.report.protocol ?? null,
+            });
+          } catch (err) {
+            why = `write failed: ${err instanceof Error ? err.message : String(err)}`;
+          }
+        }
+        if (!bound) {
+          console.warn(
+            `[isolation] terminal ${terminal.id} has no binding (${why}); it will not be adopted after a restart`,
+          );
+        }
       }
     }
 

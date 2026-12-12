@@ -63,6 +63,43 @@ export type BrokeredTmuxBackendOptions = {
 const PANE_INFO_FORMAT =
   "#{pane_current_path}\t#{window_width}\t#{window_height}\t#{pane_pid}\t#{pane_current_command}";
 const BROKERED_LIVENESS_TIMEOUT_MS = 5_000;
+// Isolation plan slice I6 (design 5.1): the fixed list-sessions format the
+// creation time of a new session is read with. The broker's tmux schema
+// already accepts `list-sessions -F <format>` (any format without `#(`);
+// only this constant is ever sent, never a caller-chosen format.
+export const SESSION_CREATED_FORMAT =
+  "#{session_name}\t#{session_created}\t#{pid}";
+const SESSION_CREATED_TIMEOUT_MS = 5_000;
+
+/**
+ * Reads tmux's creation time of `sessionName` from a
+ * `list-sessions -F SESSION_CREATED_FORMAT` answer. Null unless exactly one
+ * line names the session, its creation time is a positive whole number of
+ * seconds and it is not later than `nowSeconds`. The answer comes from the
+ * person's own tmux server, so a second line with the same name (which a
+ * crafted session name could fake) is no answer at all.
+ */
+export function parseSessionCreated(
+  stdout: string,
+  sessionName: string,
+  nowSeconds: number,
+): number | null {
+  let found: number | null = null;
+  let matches = 0;
+  for (const line of stdout.split("\n")) {
+    if (line === "") continue;
+    const fields = line.split("\t");
+    if (fields.length !== 3 || fields[0] !== sessionName) continue;
+    matches += 1;
+    const [, createdText, pidText] = fields;
+    if (!/^[1-9][0-9]{0,11}$/.test(createdText)) return null;
+    if (!/^[1-9][0-9]{0,9}$/.test(pidText)) return null;
+    found = Number(createdText);
+  }
+  if (matches !== 1 || found === null) return null;
+  if (!Number.isSafeInteger(found) || found > nowSeconds) return null;
+  return found;
+}
 
 /**
  * Reads `list-sessions -F "#{pid}\t#{session_name}"`: the server's pid (the
@@ -205,6 +242,9 @@ export class BrokeredTmuxBackend implements TerminalBackend {
         `brokered tmux new-session failed (${created.code}): ${created.stderr}`,
       );
     }
+    // Isolation plan slice I6: tmux's own creation time of this session,
+    // read at once, for the binding the server writes after its re-check.
+    const tmuxSessionCreated = await this.readSessionCreated(sessionName);
 
     // History (10,000 lines) and the other server options are set by the
     // broker itself when it starts the per-user server (protocol 3); a
@@ -224,7 +264,35 @@ export class BrokeredTmuxBackend implements TerminalBackend {
       ownerEmail,
       pipePath,
       pipeOffset,
+      tmuxSessionCreated,
     };
+  }
+
+  /**
+   * tmux's `#{session_created}` of one session, asked as the mapped account
+   * with the fixed SESSION_CREATED_FORMAT. Only a broker of protocol 3 or
+   * newer is asked (the binding exists for adoption, which needs that
+   * protocol); with an older broker, or no handshake, create sends exactly
+   * the requests it sent before. Null when unreadable: the terminal still
+   * works, it is only never adopted after a restart.
+   */
+  private async readSessionCreated(sessionName: string): Promise<number | null> {
+    if (!this.speaksServerProof()) return null;
+    try {
+      const res = await this.control(
+        sessionName,
+        ["list-sessions", "-F", SESSION_CREATED_FORMAT],
+        SESSION_CREATED_TIMEOUT_MS,
+      );
+      if (res.code !== 0) return null;
+      return parseSessionCreated(
+        res.stdout,
+        sessionName,
+        Math.floor(Date.now() / 1000),
+      );
+    } catch {
+      return null;
+    }
   }
 
   async attach(
