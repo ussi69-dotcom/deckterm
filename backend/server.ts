@@ -424,7 +424,7 @@ import {
   bashIntegrationRcPath,
   buildBashIntegrationRcContents,
 } from "./shell-integration";
-import { hardenGitInvocation } from "./git-readonly";
+import { gitTopReldir, hardenGitInvocation } from "./git-readonly";
 import {
   TMUX_REATTACH_BACKOFF_MS,
   planTmuxReattach,
@@ -13951,6 +13951,27 @@ export function createWebApp(
     };
   }
 
+  // The Git panel lists paths as `git status` prints them: from the
+  // repository's top folder, wherever git runs. Its stage, unstage, discard
+  // and diff calls send those paths back, so they run from that top folder
+  // too; from a subfolder git would read them as <subfolder>/<path>. The
+  // top folder is used only when gitTopReldir() finds it a clean folder
+  // inside the granted root (under isolation the root helper never looks
+  // above it); otherwise the call stays in the folder it was asked for.
+  async function gitCwdAtTop(git: GitCwd): Promise<GitCwd> {
+    if (!git.reldir) return git;
+    let top = "";
+    try {
+      const res = await runGit(git, ["rev-parse", "--show-toplevel"]);
+      if (!res.ok) return git;
+      top = res.output.replace(/\n$/, "");
+    } catch {
+      return git;
+    }
+    const reldir = gitTopReldir(git.root, top);
+    return reldir === null ? git : { ...git, reldir };
+  }
+
   // Shared runner for git child processes. Legacy: direct spawn with
   // GIT_TERMINAL_PROMPT=0 so credential prompts fail fast, read-only calls
   // hardened by hardenGitInvocation. Brokered: the broker
@@ -14442,7 +14463,19 @@ export function createWebApp(
         root = null;
       }
 
-      return c.json({ branch, upstream, ahead, behind, files, cwd, root });
+      // rootInGrant: the page joins status paths to `root` only when it is
+      // a folder inside the granted root, the rule gitCwdAtTop() follows.
+      const rootInGrant = root !== null && gitTopReldir(g.git.root, root) !== null;
+      return c.json({
+        branch,
+        upstream,
+        ahead,
+        behind,
+        files,
+        cwd,
+        root,
+        rootInGrant,
+      });
     } catch (err) {
       return c.json({ error: "Git status failed", message: String(err) }, 502);
     }
@@ -14484,6 +14517,7 @@ export function createWebApp(
       );
     }
 
+    g.git = await gitCwdAtTop(g.git);
     try {
       let args: string[];
       if (commit) {
@@ -14599,7 +14633,11 @@ export function createWebApp(
     git: GitCwd,
     paths: string[],
   ): Promise<{ ok: true } | { ok: false; message: string }> {
-    const result = await runGit(git, ["add", "--", ...paths]);
+    const result = await runGit(await gitCwdAtTop(git), [
+      "add",
+      "--",
+      ...paths,
+    ]);
     if (!result.ok) {
       return { ok: false, message: result.stderr.trim() };
     }
@@ -14735,7 +14773,7 @@ export function createWebApp(
     }
 
     try {
-      const result = await runGit(g.git, [
+      const result = await runGit(await gitCwdAtTop(g.git), [
         "restore",
         "--staged",
         "--",
@@ -15074,6 +15112,7 @@ export function createWebApp(
         400,
       );
     }
+    g.git = await gitCwdAtTop(g.git);
     // -z: names arrive raw; without it git C-quotes a name with a space or
     // a non-ASCII character and restore/clean would get the quoted text.
     const status = await runGit(g.git, [

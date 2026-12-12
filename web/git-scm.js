@@ -285,6 +285,32 @@ function compactFolders(node) {
   node.folders = next;
 }
 
+// The file path of an entry that /api/git/status listed. git prints status
+// paths from the repository's top folder (the answer's `root`), wherever the
+// panel's folder is, so the path is joined to that top folder. Without a
+// root (an older answer, or one gitStatusRoot() refused), or when the panel's
+// folder does not lie inside the root as spelled (a link in the path), the
+// path is joined to the panel's folder as before.
+function gitStatusFilePath(panelCwd, statusPath, root) {
+  const strip = (p) => (p.length > 1 && p.endsWith("/") ? p.slice(0, -1) : p);
+  const cwd = strip(typeof panelCwd === "string" ? panelCwd : "");
+  const top = typeof root === "string" && root.startsWith("/") ? strip(root) : "";
+  const base =
+    top && (cwd === top || cwd.startsWith(top === "/" ? "/" : `${top}/`))
+      ? top
+      : cwd;
+  return `${base === "/" ? "" : base}/${statusPath}`;
+}
+
+// The repository's top folder a status answer offers for gitStatusFilePath():
+// its `root`, unless the server says that folder is not inside the granted
+// root (`rootInGrant: false`); then the page keeps joining to its own folder.
+function gitStatusRoot(status) {
+  if (!status || typeof status.root !== "string" || !status.root) return null;
+  if (status.rootInGrant === false) return null;
+  return status.root;
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     statusLetter,
@@ -299,6 +325,8 @@ if (typeof module !== "undefined" && module.exports) {
     buildFileTree,
     notRepositoryStateHtml,
     statusWord,
+    gitStatusFilePath,
+    gitStatusRoot,
   };
 }
 
@@ -315,4 +343,6 @@ if (typeof exports !== "undefined") {
   exports.buildFileTree = buildFileTree;
   exports.notRepositoryStateHtml = notRepositoryStateHtml;
   exports.statusWord = statusWord;
+  exports.gitStatusFilePath = gitStatusFilePath;
+  exports.gitStatusRoot = gitStatusRoot;
 }

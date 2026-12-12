@@ -63,6 +63,7 @@ function getScm() {
       groupStatusFiles,
       ...(typeof splitRepoPath === "function" ? { splitRepoPath } : {}),
       ...(typeof statusWord === "function" ? { statusWord } : {}),
+      ...(typeof gitStatusFilePath === "function" ? { gitStatusFilePath } : {}),
       ...(typeof isNotRepositoryStatus === "function"
         ? { isNotRepositoryStatus }
         : {}),
@@ -671,9 +672,9 @@ class GitScmViewController {
   async fetchConflictEligibility(file, generation) {
     let eligible = false;
     try {
-      const cwd = (this.cwd() || "").replace(/\/$/, "");
+      const abs = this.statusFilePath(file.path);
       const res = await fetch(
-        `/api/files/content?path=${encodeURIComponent(`${cwd}/${file.path}`)}`,
+        `/api/files/content?path=${encodeURIComponent(abs)}`,
       );
       if (res.ok) {
         const data = await res.json().catch(() => ({}));
@@ -1073,6 +1074,16 @@ class GitScmViewController {
     return gm?.state?.cwd || gm?.currentCwd || "";
   }
 
+  // The file path of a path the status listed: joined to the repository's
+  // top folder the Git panel learned from the status (gitStatusFilePath in
+  // git-scm.js), or to the panel's folder when that top is not known.
+  statusFilePath(relPath) {
+    const join = getScm()?.gitStatusFilePath;
+    const cwd = (this.cwd() || "").replace(/\/$/, "");
+    if (typeof join !== "function") return `${cwd}/${relPath}`;
+    return join(this.cwd(), relPath, this.gitManager?.state?.root);
+  }
+
   // Open a file's diff as an editor tab (Slice-4 API). Staged files → mode
   // "staged" (diffs the INDEX side); everything else → "working".
   openDiff(relPath, mode) {
@@ -1085,8 +1096,7 @@ class GitScmViewController {
   openFile(relPath) {
     const tm = this.terminalManager;
     if (!tm || !relPath) return;
-    const cwd = (this.cwd() || "").replace(/\/$/, "");
-    const abs = `${cwd}/${relPath}`;
+    const abs = this.statusFilePath(relPath);
     if (tm.handleExplorerOpenFile)
       tm.handleExplorerOpenFile(abs, { pinned: false });
     else tm.openFileInEditor?.(abs);

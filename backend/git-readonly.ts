@@ -58,3 +58,22 @@ export function hardenGitInvocation(args: string[]): {
     env: { GIT_OPTIONAL_LOCKS: "0" },
   };
 }
+
+/** The folder below the granted root `root` that a `git rev-parse
+ * --show-toplevel` answer `top` names: "" for the root itself, or null when
+ * the answer is not to be used. The answer comes from git's own output, and a
+ * repository's own configuration can make git print another folder, so it is
+ * read as untrusted text: it must be an absolute path on one line, without a
+ * NUL, without an empty, "." or ".." segment, and inside the root on a whole
+ * segment (root /a/b holds /a/b/c, not /a/bc). */
+export function gitTopReldir(root: string, top: string): string | null {
+  if (typeof root !== "string" || typeof top !== "string") return null;
+  if (!top.startsWith("/") || /[\n\r\0]/.test(top)) return null;
+  const segments = top.slice(1).split("/");
+  if (segments.some((s) => s === "" || s === "." || s === "..")) return null;
+  const base = root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root;
+  if (top === base) return "";
+  const prefix = base === "/" ? "/" : `${base}/`;
+  if (!top.startsWith(prefix)) return null;
+  return top.slice(prefix.length);
+}

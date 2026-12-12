@@ -492,6 +492,142 @@ describe("the error state has a way out", () => {
   });
 });
 
+describe("a failed operation does not leave an item stuck", () => {
+  // An executor that runs every operation on the real files except the ones
+  // listed, which fail with the given error code.
+  function failing(
+    code: ConstructorParameters<typeof FsExecError>[0],
+    ops: Array<"atomicMove" | "removeExact">,
+  ) {
+    const real = getFsExecutor({ kind: "legacy" });
+    return new Proxy(real, {
+      get(target, prop, receiver) {
+        if (ops.includes(prop as "atomicMove" | "removeExact")) {
+          return async () => {
+            throw new FsExecError(code, `${String(prop)} failed: ${code}`);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  }
+
+  test("a restore into a deleted folder goes back to ready with its reason, and the list still answers", async () => {
+    const { db, binding, root } = setup();
+    mkdirSync(join(root, "docs"));
+    writeFileSync(join(root, "docs", "a.txt"), "a");
+    const file = await trashPath(db, binding, "docs/a.txt");
+    const folder = await trashPath(db, binding, "docs");
+
+    await expect(restoreTrashItem(db, binding, file.id)).rejects.toMatchObject({
+      code: "not_found",
+    });
+
+    const listed = await listTrashItems(db, binding);
+    expect(
+      listed.map((entry) => [entry.id, entry.status, entry.lastError]).sort(),
+    ).toEqual(
+      [
+        [file.id, "ready", "restore_not_found"],
+        [folder.id, "ready", null],
+      ].sort(),
+    );
+    expect(existsSync(join(root, FILE_TRASH_DIR, file.id))).toBe(true);
+
+    // The way back: restore the folder first, then the file.
+    await restoreTrashItem(db, binding, folder.id);
+    const restored = await restoreTrashItem(db, binding, file.id);
+    expect(restored.lastError).toBeNull();
+    expect(readFileSync(join(root, "docs", "a.txt"), "utf8")).toBe("a");
+    expect(await listTrashItems(db, binding)).toEqual([]);
+    db.close();
+  });
+
+  test("a move that keeps failing ends in error, leaves the file in place, and the list still answers", async () => {
+    const { db, binding, root } = setup();
+    writeFileSync(join(root, "locked.txt"), "locked");
+    const executor = failing("permission", ["atomicMove"]);
+
+    await expect(
+      trashPath(db, binding, "locked.txt", {
+        executor,
+        itemId: "trash_move_fails",
+      }),
+    ).rejects.toMatchObject({ code: "permission" });
+
+    const listed = await listTrashItems(db, binding, { executor });
+    expect(
+      listed.map((entry) => [entry.id, entry.status, entry.lastError]),
+    ).toEqual([["trash_move_fails", "error", "move_permission"]]);
+    expect(readFileSync(join(root, "locked.txt"), "utf8")).toBe("locked");
+
+    // "Delete permanently" closes the record and never touches the file.
+    const purged = await purgeTrashItem(db, binding, "trash_move_fails");
+    expect(purged.status).toBe("purged");
+    expect(readFileSync(join(root, "locked.txt"), "utf8")).toBe("locked");
+    db.close();
+  });
+
+  test("a purge that keeps failing ends in error, and the list still answers", async () => {
+    const { db, binding, root } = setup();
+    mkdirSync(join(root, "cache", "module"), { recursive: true });
+    writeFileSync(join(root, "cache", "module", "go.mod"), "module x");
+    const item = await trashPath(db, binding, "cache");
+    const trashed = join(root, FILE_TRASH_DIR, item.id);
+    // A read-only subfolder (as a Go module cache has) cannot be emptied.
+    chmodSync(join(trashed, "module"), 0o555);
+    try {
+      await expect(purgeTrashItem(db, binding, item.id)).rejects.toBeDefined();
+
+      const listed = await listTrashItems(db, binding);
+      expect(listed.map((entry) => [entry.id, entry.status])).toEqual([
+        [item.id, "error"],
+      ]);
+      expect(listed[0].lastError).toStartWith("purge_");
+    } finally {
+      for (const dir of [
+        join(trashed, "module"),
+        join(root, FILE_TRASH_DIR, `.purge-${item.id}`, "module"),
+      ]) {
+        if (existsSync(dir)) chmodSync(dir, 0o755);
+      }
+    }
+
+    // Once the folder can be emptied, "Delete permanently" finishes it.
+    const purged = await purgeTrashItem(db, binding, item.id);
+    expect(purged.status).toBe("purged");
+    expect(await listTrashItems(db, binding)).toEqual([]);
+    db.close();
+  });
+
+  test("an error that can pass (the helper busy) keeps the item pending, and a later list finishes it", async () => {
+    const { db, binding, root } = setup();
+    writeFileSync(join(root, "busy.txt"), "busy");
+    const busy = failing("isolation_busy", ["atomicMove"]);
+
+    await expect(
+      trashPath(db, binding, "busy.txt", {
+        executor: busy,
+        itemId: "trash_helper_busy",
+      }),
+    ).rejects.toMatchObject({ code: "isolation_busy" });
+
+    expect(await listTrashItems(db, binding, { executor: busy })).toEqual([]);
+    const row = db
+      .query("SELECT status FROM file_trash_items WHERE id = ?")
+      .get("trash_helper_busy") as { status: string };
+    expect(row.status).toBe("pending_move");
+
+    const listed = await listTrashItems(db, binding);
+    expect(listed.map((entry) => [entry.id, entry.status])).toEqual([
+      ["trash_helper_busy", "ready"],
+    ]);
+    expect(existsSync(join(root, "busy.txt"))).toBe(false);
+    db.close();
+  });
+});
+
 test("error types stay distinguishable for route mapping", () => {
   expect(new FileTrashError("collision", "x").code).toBe("collision");
   expect(new FsExecError("identity_changed", "x").code).toBe(

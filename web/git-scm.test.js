@@ -12,6 +12,8 @@ import {
   buildFileTree,
   notRepositoryStateHtml,
   statusWord,
+  gitStatusFilePath,
+  gitStatusRoot,
 } from "./git-scm.js";
 
 test("statusLetter follows VS Code letters", () => {
@@ -271,4 +273,62 @@ test("statusWord spells out a status letter for screen readers", () => {
   expect(statusWord("R")).toBe("renamed");
   expect(statusWord("C")).toBe("conflict");
   expect(statusWord("?")).toBe("changed");
+});
+
+// git status lists paths from the repository's top folder (the answer's
+// `root`), wherever the panel's folder is; a file path is joined to that top.
+test("gitStatusFilePath joins a status path to the repository's top folder", () => {
+  expect(gitStatusFilePath("/srv/repo/sub", "sub/a.txt", "/srv/repo")).toBe(
+    "/srv/repo/sub/a.txt",
+  );
+  expect(gitStatusFilePath("/srv/repo/sub", "other/b.txt", "/srv/repo")).toBe(
+    "/srv/repo/other/b.txt",
+  );
+  expect(gitStatusFilePath("/srv/repo/sub/", "sub/a.txt", "/srv/repo/")).toBe(
+    "/srv/repo/sub/a.txt",
+  );
+});
+
+test("gitStatusFilePath leaves a panel at the top folder as it was", () => {
+  expect(gitStatusFilePath("/srv/repo", "a.txt", "/srv/repo")).toBe(
+    "/srv/repo/a.txt",
+  );
+  expect(gitStatusFilePath("/srv/repo/", "sub/a.txt", "/srv/repo")).toBe(
+    "/srv/repo/sub/a.txt",
+  );
+});
+
+test("gitStatusFilePath without a root joins to the panel's folder as before", () => {
+  expect(gitStatusFilePath("/srv/repo/sub", "sub/a.txt", null)).toBe(
+    "/srv/repo/sub/sub/a.txt",
+  );
+  expect(gitStatusFilePath("/srv/repo/sub", "sub/a.txt", undefined)).toBe(
+    "/srv/repo/sub/sub/a.txt",
+  );
+  expect(gitStatusFilePath("/srv/repo/sub/", "a.txt", "")).toBe(
+    "/srv/repo/sub/a.txt",
+  );
+});
+
+test("gitStatusFilePath ignores a root the panel's folder does not lie inside", () => {
+  // Another spelling of the folder (a link in the path) or another repository:
+  // keep today's join rather than guess.
+  expect(gitStatusFilePath("/link/sub", "sub/a.txt", "/srv/repo")).toBe(
+    "/link/sub/sub/a.txt",
+  );
+  expect(gitStatusFilePath("/srv/repository/sub", "a.txt", "/srv/repo")).toBe(
+    "/srv/repository/sub/a.txt",
+  );
+});
+
+test("gitStatusRoot takes the answer's root unless it lies outside the granted root", () => {
+  expect(gitStatusRoot({ root: "/srv/repo", rootInGrant: true })).toBe(
+    "/srv/repo",
+  );
+  // An older answer without the flag still carries a usable root.
+  expect(gitStatusRoot({ root: "/srv/repo" })).toBe("/srv/repo");
+  expect(gitStatusRoot({ root: "/srv", rootInGrant: false })).toBe(null);
+  expect(gitStatusRoot({ root: null })).toBe(null);
+  expect(gitStatusRoot({ error: "Not a git repository" })).toBe(null);
+  expect(gitStatusRoot(null)).toBe(null);
 });

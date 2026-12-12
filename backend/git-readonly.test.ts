@@ -2,7 +2,11 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { hardenGitInvocation, isReadOnlyGitInvocation } from "./git-readonly";
+import {
+  gitTopReldir,
+  hardenGitInvocation,
+  isReadOnlyGitInvocation,
+} from "./git-readonly";
 
 describe("hardenGitInvocation", () => {
   test("read-only subcommands get fsmonitor/hooks off and no optional locks", () => {
@@ -138,4 +142,50 @@ describe("hardened git status in a hostile repository", () => {
       expect(existsSync(marker)).toBe(false);
     },
   );
+});
+
+// The top folder comes from git's own output, and a repository's own
+// configuration can make git print another folder: only a clean absolute
+// path inside the granted root is used.
+describe("gitTopReldir", () => {
+  test("gives the folder below the root, or an empty string for the root", () => {
+    expect(gitTopReldir("/a/b", "/a/b")).toBe("");
+    expect(gitTopReldir("/a/b", "/a/b/repo")).toBe("repo");
+    expect(gitTopReldir("/a/b", "/a/b/x/repo")).toBe("x/repo");
+    expect(gitTopReldir("/a/b/", "/a/b/repo")).toBe("repo");
+    expect(gitTopReldir("/a/b", "/a/b/my repo")).toBe("my repo");
+  });
+
+  test("refuses an empty or relative answer", () => {
+    expect(gitTopReldir("/a/b", "")).toBe(null);
+    expect(gitTopReldir("/a/b", "a/b/repo")).toBe(null);
+    expect(gitTopReldir("/a/b", "repo")).toBe(null);
+  });
+
+  test("refuses . and .. segments", () => {
+    expect(gitTopReldir("/a/b", "/a/b/..")).toBe(null);
+    expect(gitTopReldir("/a/b", "/a/b/../c")).toBe(null);
+    expect(gitTopReldir("/a/b", "/a/b/./repo")).toBe(null);
+    expect(gitTopReldir("/a/b", "/a/b/repo/.")).toBe(null);
+  });
+
+  test("refuses an empty segment (a double or trailing slash)", () => {
+    expect(gitTopReldir("/a/b", "/a/b//repo")).toBe(null);
+    expect(gitTopReldir("/a/b", "/a/b/repo/")).toBe(null);
+    expect(gitTopReldir("/a/b", "//a/b/repo")).toBe(null);
+  });
+
+  test("refuses a line break or a NUL", () => {
+    expect(gitTopReldir("/a/b", "/a/b/repo\n/etc")).toBe(null);
+    expect(gitTopReldir("/a/b", "/a/b/repo\r")).toBe(null);
+    expect(gitTopReldir("/a/b", "/a/b/repo\0")).toBe(null);
+  });
+
+  test("refuses a folder outside the root, including a sibling with a longer name", () => {
+    expect(gitTopReldir("/a/b", "/a")).toBe(null);
+    expect(gitTopReldir("/a/b", "/a/bc")).toBe(null);
+    expect(gitTopReldir("/a/b", "/a/bc/repo")).toBe(null);
+    expect(gitTopReldir("/a/b", "/etc")).toBe(null);
+    expect(gitTopReldir("/a/b", "/")).toBe(null);
+  });
 });
