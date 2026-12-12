@@ -4976,8 +4976,10 @@ class GitManager {
       const data = await res.json();
 
       if (data.error) {
+        // formatGitError adds the server's reason (a refused path call says
+        // why in `message`), which the bare `error` would leave out.
         this.panel.querySelector("#git-diff").innerHTML =
-          `<p class="error">${this.escapeHtml(data.error)}</p>`;
+          `<p class="error">${this.escapeHtml(formatGitError(data, "Git diff failed"))}</p>`;
         return;
       }
 
@@ -5246,6 +5248,14 @@ class GitManager {
 
       if (data.error) {
         console.error("Stage/unstage error:", data.error);
+        // The same line stagePaths() shows, so a refused call says why.
+        this.showCommitStatus(
+          formatGitError(
+            data,
+            isCurrentlyStaged ? "Unstage failed" : "Stage failed",
+          ),
+          "error",
+        );
         return;
       }
 

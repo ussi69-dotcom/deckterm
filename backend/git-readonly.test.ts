@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   decideGitTop,
+  gitStatusRoot,
   gitTopReldir,
   hardenGitInvocation,
   isReadOnlyGitInvocation,
@@ -193,9 +194,9 @@ describe("gitTopReldir", () => {
   });
 });
 
-// One decision for the status route's rootInGrant and for where the panel's
-// path calls start. `run` stands in for git (or the root helper): it gets
-// the folder below the root and the rev-parse arguments.
+// One decision for the status route's rootInGrant and root, and for where
+// the panel's path calls start. `run` stands in for git (or the root
+// helper): it gets the folder below the root and the rev-parse arguments.
 describe("decideGitTop", () => {
   type Answer = { ok: boolean; output: string };
   function runner(answers: Record<string, Answer>) {
@@ -207,14 +208,19 @@ describe("decideGitTop", () => {
     };
     return { run, calls };
   }
-  const BOTH = "rev-parse --show-toplevel --absolute-git-dir";
-  const GIT_DIR = "rev-parse --absolute-git-dir";
+  const FOUR =
+    "rev-parse --is-inside-work-tree --show-toplevel --show-prefix --absolute-git-dir";
+  const TOP = "rev-parse --show-toplevel";
+  const four = (inside: string, top: string, prefix: string, gitDir: string) => ({
+    ok: true,
+    output: `${inside}\n${top}\n${prefix}\n${gitDir}\n`,
+  });
   const asked = { root: "/r", reldir: "repo/sub" };
 
-  test("moves to the top folder when git started there reports the same git directory", async () => {
+  test("moves to the top folder by the prefix and confirms the same git directory there", async () => {
     const { run, calls } = runner({
-      [`repo/sub|${BOTH}`]: { ok: true, output: "/r/repo\n/r/repo/.git\n" },
-      [`repo|${GIT_DIR}`]: { ok: true, output: "/r/repo/.git\n" },
+      [`repo/sub|${FOUR}`]: four("true", "/r/repo", "sub/", "/r/repo/.git"),
+      [`repo|${FOUR}`]: four("true", "/r/repo", "", "/r/repo/.git"),
     });
     const d = await decideGitTop(asked, run);
     expect(d).toEqual({
@@ -222,74 +228,242 @@ describe("decideGitTop", () => {
       fromTop: true,
       start: { root: "/r", reldir: "repo" },
     });
-    expect(calls).toEqual([`repo/sub|${BOTH}`, `repo|${GIT_DIR}`]);
+    expect(gitStatusRoot(d)).toBe("/r/repo");
+    expect(calls).toEqual([`repo/sub|${FOUR}`, `repo|${FOUR}`]);
   });
 
   test("makes no second call when the asked folder is the top folder", async () => {
     const { run, calls } = runner({
-      [`repo|${BOTH}`]: { ok: true, output: "/r/repo\n/r/repo/.git\n" },
+      [`repo|${FOUR}`]: four("true", "/r/repo", "", "/r/repo/.git"),
     });
     const d = await decideGitTop({ root: "/r", reldir: "repo" }, run);
     expect(d.fromTop).toBe(true);
     expect(d.start).toEqual({ root: "/r", reldir: "repo" });
-    expect(calls).toEqual([`repo|${BOTH}`]);
+    expect(calls).toEqual([`repo|${FOUR}`]);
   });
 
-  test("stays when git started at the top finds another repository", async () => {
+  // A granted root kept as it is spelled, with a symbolic link in it (a home
+  // folder under a linked /home): git prints the real path, which never
+  // starts with the root's spelling.
+  test("a root spelled through a link, with the panel in the top folder, starts there after one call", async () => {
+    const linked = { root: "/home/u", reldir: "repo" };
+    const { run, calls } = runner({
+      [`repo|${FOUR}`]: four("true", "/data/home/u/repo", "", "/data/home/u/repo/.git"),
+    });
+    const d = await decideGitTop(linked, run);
+    expect(d).toEqual({ top: "/data/home/u/repo", fromTop: true, start: linked });
+    expect(gitStatusRoot(d)).toBe("/home/u/repo");
+    expect(calls).toEqual([`repo|${FOUR}`]);
+  });
+
+  test("a root spelled through a link, with the panel in a subfolder, moves to the top folder by the prefix", async () => {
+    const linked = { root: "/home/u", reldir: "repo/a/b" };
+    const { run, calls } = runner({
+      [`repo/a/b|${FOUR}`]: four("true", "/data/home/u/repo", "a/b/", "/data/home/u/repo/.git"),
+      [`repo|${FOUR}`]: four("true", "/data/home/u/repo", "", "/data/home/u/repo/.git"),
+    });
+    const d = await decideGitTop(linked, run);
+    expect(d).toEqual({
+      top: "/data/home/u/repo",
+      fromTop: true,
+      start: { root: "/home/u", reldir: "repo" },
+    });
+    // The status answers the top folder as the server spells it, so the
+    // page, which spells its own folder the same way, joins paths to it.
+    expect(gitStatusRoot(d)).toBe("/home/u/repo");
+    expect(calls).toEqual([`repo/a/b|${FOUR}`, `repo|${FOUR}`]);
+  });
+
+  test("the granted root that is itself the top folder: the status root is the granted root", async () => {
+    const atRoot = { root: "/home/u/", reldir: "a" };
     const { run } = runner({
-      [`repo/sub|${BOTH}`]: { ok: true, output: "/r\n/r/repo/.git\n" },
-      [`|${GIT_DIR}`]: { ok: true, output: "/r/.git\n" },
+      [`a|${FOUR}`]: four("true", "/data/u", "a/", "/data/u/.git"),
+      [`|${FOUR}`]: four("true", "/data/u", "", "/data/u/.git"),
+    });
+    const d = await decideGitTop(atRoot, run);
+    expect(d.start).toEqual({ root: "/home/u/", reldir: "" });
+    expect(gitStatusRoot(d)).toBe("/home/u");
+  });
+
+  test("refuses when the asked folder is not inside the work tree git names (first line false)", async () => {
+    // core.worktree pointing elsewhere: git answers false, that other
+    // folder, an empty prefix and its git directory, with exit code 0.
+    const { run, calls } = runner({
+      [`repo/sub|${FOUR}`]: four("false", "/elsewhere", "", "/r/repo/sub/.git"),
     });
     const d = await decideGitTop(asked, run);
-    expect(d).toEqual({ top: "/r", fromTop: false, start: asked });
+    expect(d).toEqual({ top: "/elsewhere", fromTop: false, start: null });
+    expect(gitStatusRoot(d)).toBe("/elsewhere");
+    expect(calls).toEqual([`repo/sub|${FOUR}`]);
   });
 
-  test("stays when the second call fails or throws", async () => {
-    const failing = runner({
-      [`repo/sub|${BOTH}`]: { ok: true, output: "/r/repo\n/r/repo/.git\n" },
-    });
-    expect(await decideGitTop(asked, failing.run)).toEqual({
-      top: "/r/repo",
-      fromTop: false,
-      start: asked,
-    });
-    const throwing = async (_at: unknown, args: string[]) => {
-      if (args.length === 3) return { ok: true, output: "/r/repo\n/r/repo/.git\n" };
+  test("refuses a prefix that is not the end of the asked folder: the top folder lies above the granted root", async () => {
+    for (const [reldir, prefix] of [
+      ["repo/sub", "other/"],
+      ["repo/sub", "repo/sub/x/"],
+      ["repo/xsub", "sub/"],
+      ["", "g/"],
+    ]) {
+      const { run, calls } = runner({
+        [`${reldir}|${FOUR}`]: four("true", "/top", prefix!, "/top/.git"),
+      });
+      const d = await decideGitTop({ root: "/r/g", reldir: reldir! }, run);
+      expect(d).toEqual({ top: "/top", fromTop: false, start: null });
+      expect(calls).toHaveLength(1);
+    }
+  });
+
+  test("refuses a prefix with .., ., an empty segment or no trailing slash", async () => {
+    for (const prefix of ["../", "./", "sub//", "a//sub/", "/sub/", "sub", "a/../sub/", "../sub/"]) {
+      const { run } = runner({
+        [`repo/sub|${FOUR}`]: four("true", "/r/repo", prefix, "/r/repo/.git"),
+        [`repo|${FOUR}`]: four("true", "/r/repo", "", "/r/repo/.git"),
+        [`|${FOUR}`]: four("true", "/r", "", "/r/repo/.git"),
+      });
+      const d = await decideGitTop(asked, run);
+      expect(d.start).toBeNull();
+      expect(d.fromTop).toBe(false);
+    }
+  });
+
+  test("refuses on an answer that is not exactly four clean lines", async () => {
+    for (const output of [
+      "true\n/r/repo\nsub/\n",
+      "true\n/r/repo\nsub/\n/r/repo/.git",
+      "true\n/r/repo\nsub/\n/r/repo/.git\nextra\n",
+      "yes\n/r/repo\nsub/\n/r/repo/.git\n",
+      "true\nrepo\nsub/\n/r/repo/.git\n",
+      "true\n/r/repo\nsub/\nrelative/.git\n",
+      "true\n/r/repo\r\nsub/\n/r/repo/.git\n",
+      "true\n/r/repo\nsub/\n/r/repo/.git\r\n",
+      "true\n/r/repo\nsub/\0\n/r/repo/.git\n",
+    ]) {
+      const { run } = runner({
+        [`repo/sub|${FOUR}`]: { ok: true, output },
+        [`repo|${FOUR}`]: four("true", "/r/repo", "", "/r/repo/.git"),
+      });
+      const d = await decideGitTop(asked, run);
+      expect(d.fromTop).toBe(false);
+      expect(d.start).toBeNull();
+    }
+  });
+
+  test("refuses when the confirming call does not answer the same repository's top folder", async () => {
+    const first = four("true", "/r/repo", "sub/", "/r/repo/.git");
+    for (const again of [
+      four("true", "/r/repo", "", "/r/.git"), // another git directory
+      four("true", "/r", "repo/", "/r/repo/.git"), // a non-empty prefix
+      four("false", "/r/repo", "", "/r/repo/.git"), // not inside a work tree
+      { ok: true, output: "true\n/r/repo\n\n" }, // not four lines
+      { ok: false, output: "" }, // the call failed
+    ]) {
+      const { run } = runner({
+        [`repo/sub|${FOUR}`]: first,
+        [`repo|${FOUR}`]: again,
+      });
+      expect(await decideGitTop(asked, run)).toEqual({
+        top: "/r/repo",
+        fromTop: false,
+        start: null,
+      });
+    }
+    const throwing = async (at: { reldir: string }) => {
+      if (at.reldir === "repo/sub") return first;
       throw new Error("helper away");
     };
-    expect((await decideGitTop(asked, throwing)).fromTop).toBe(false);
+    const d = await decideGitTop(asked, throwing);
+    expect(d.fromTop).toBe(false);
+    expect(d.start).toBeNull();
   });
 
-  test("an older root helper that refuses the two-line form leaves the call where it was asked", async () => {
-    // What a helper before this release answers: exit 71, "form not allowed".
+  test("a top folder above the granted root refuses, also with the panel at the granted root itself", async () => {
+    const atRoot = { root: "/r/g", reldir: "" };
+    const current = runner({
+      [`|${FOUR}`]: four("true", "/r", "g/", "/r/.git"),
+    });
+    expect(await decideGitTop(atRoot, current.run)).toEqual({
+      top: "/r",
+      fromTop: false,
+      start: null,
+    });
+    const older = runner({ [`|${TOP}`]: { ok: true, output: "/r\n" } });
+    expect(await decideGitTop(atRoot, older.run)).toEqual({
+      top: "/r",
+      fromTop: false,
+      start: null,
+    });
+    // The granted root that is itself the top folder starts there.
+    const own = runner({
+      [`|${FOUR}`]: four("true", "/r/g", "", "/r/g/.git"),
+    });
+    expect((await decideGitTop(atRoot, own.run)).start).toEqual(atRoot);
+  });
+
+  test("when neither form names a top folder (not a repository), the call starts where it was asked", async () => {
+    // git answers no top folder at all (not a repository, inside a .git
+    // folder, a bare or broken one): git started in the asked folder gives
+    // its own answer.
     const calls: string[][] = [];
-    const older = async (_at: unknown, args: string[]) => {
+    const none = async (_at: unknown, args: string[]) => {
       calls.push(args);
       return { ok: false, output: "" };
     };
-    expect(await decideGitTop(asked, older)).toEqual({
-      top: null,
-      fromTop: false,
-      start: asked,
-    });
-    expect(calls).toHaveLength(1);
+    const d = await decideGitTop(asked, none);
+    expect(d).toEqual({ top: null, fromTop: false, start: asked });
+    expect(gitStatusRoot(d)).toBeNull();
+    expect(calls).toEqual([FOUR.split(" "), TOP.split(" ")]);
+    const throwing = async () => {
+      throw new Error("helper away");
+    };
+    expect((await decideGitTop(asked, throwing)).start).toEqual(asked);
   });
 
-  test("stays on an answer that is not exactly two clean lines", async () => {
+  // An older root helper (or a very old git) refuses the four-line form and
+  // answers the one-flag form every helper version allows. That answer is
+  // compared with the root as spelled.
+  test("an older root helper with the panel in a subfolder: the top folder is known, so the calls are refused", async () => {
+    // The review's layout: changed a.txt at the top and sub/a.txt, panel in
+    // sub. Started in sub, git would read the status path a.txt as sub/a.txt.
+    const { run, calls } = runner({
+      [`repo/sub|${TOP}`]: { ok: true, output: "/r/repo\n" },
+    });
+    expect(await decideGitTop(asked, run)).toEqual({
+      top: "/r/repo",
+      fromTop: false,
+      start: null,
+    });
+    expect(calls).toEqual([`repo/sub|${FOUR}`, `repo/sub|${TOP}`]);
+  });
+
+  test("an older root helper with the panel in the top folder starts there after exactly two calls", async () => {
+    const atTop = { root: "/r", reldir: "repo" };
+    const { run, calls } = runner({
+      [`repo|${TOP}`]: { ok: true, output: "/r/repo\n" },
+    });
+    expect(await decideGitTop(atTop, run)).toEqual({
+      top: "/r/repo",
+      fromTop: true,
+      start: atTop,
+    });
+    expect(calls).toEqual([`repo|${FOUR}`, `repo|${TOP}`]);
+  });
+
+  test("an older root helper's answer that is not one clean line naming the asked folder is refused", async () => {
+    const atTop = { root: "/r", reldir: "repo" };
     for (const output of [
-      "/r/repo\n",
-      "/r/repo\n/r/repo/.git",
-      "/r/repo\n/r/repo/.git\nextra\n",
-      "/r/repo\nrelative/.git\n",
-      "/r/repo\n/r/repo/.git\r\n",
-      "/r/../etc\n/r/repo/.git\n",
-      "/elsewhere\n/elsewhere/.git\n",
+      "/r/repo",
+      "/r/repo\n\n",
+      "/r/repo\r\n",
+      "/r/repo\nextra\n",
+      "repo\n",
+      "/r/x/../repo\n",
+      "/r\n",
+      "/elsewhere\n",
     ]) {
-      const { run } = runner({
-        [`repo/sub|${BOTH}`]: { ok: true, output },
-        [`repo|${GIT_DIR}`]: { ok: true, output: "/r/repo/.git\n" },
-      });
-      expect((await decideGitTop(asked, run)).fromTop).toBe(false);
+      const { run } = runner({ [`repo|${TOP}`]: { ok: true, output } });
+      const d = await decideGitTop(atTop, run);
+      expect(d.fromTop).toBe(false);
+      expect(d.start).toBeNull();
     }
   });
 });

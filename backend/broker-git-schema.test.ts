@@ -70,11 +70,16 @@ const ACCEPT: Case[] = [
   ["status_paths", "git", ["status", "--porcelain", "--", "a.txt"]],
   ["rev_parse", "git", ["rev-parse", "--show-toplevel"]],
   [
-    "rev_parse_top_and_git_dir",
+    "rev_parse_top_form",
     "git",
-    ["rev-parse", "--show-toplevel", "--absolute-git-dir"],
+    [
+      "rev-parse",
+      "--is-inside-work-tree",
+      "--show-toplevel",
+      "--show-prefix",
+      "--absolute-git-dir",
+    ],
   ],
-  ["rev_parse_git_dir", "git", ["rev-parse", "--absolute-git-dir"]],
   ["diff_staged", "git", ["diff", "--staged", "--color=never", "--", "x/y.ts"]],
   ["show_diffroute", "git", ["show", "--format=", "--color=never", "HEAD~1"]],
   ["show_file", "git", ["show", "HEAD:a.txt", "--"]],
@@ -141,17 +146,53 @@ const REFUSE: Case[] = [
     ["log", "--max-count=5", "--format=%x(evil)", "--graph"],
   ],
   ["unknown_sub", "git", ["gc"]],
-  // rev-parse takes only its three fixed forms: no third flag, no operand,
-  // no other order.
+  // rev-parse takes only its two fixed forms: no missing or extra flag, no
+  // operand, no other order. The two forms added earlier are gone.
   [
-    "rev_parse_third_flag",
+    "rev_parse_old_two_line",
     "git",
-    ["rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-dir"],
+    ["rev-parse", "--show-toplevel", "--absolute-git-dir"],
+  ],
+  ["rev_parse_old_git_dir", "git", ["rev-parse", "--absolute-git-dir"]],
+  [
+    "rev_parse_form_missing_flag",
+    "git",
+    ["rev-parse", "--is-inside-work-tree", "--show-toplevel", "--show-prefix"],
   ],
   [
-    "rev_parse_reordered",
+    "rev_parse_form_extra_flag",
     "git",
-    ["rev-parse", "--absolute-git-dir", "--show-toplevel"],
+    [
+      "rev-parse",
+      "--is-inside-work-tree",
+      "--show-toplevel",
+      "--show-prefix",
+      "--absolute-git-dir",
+      "--git-dir",
+    ],
+  ],
+  [
+    "rev_parse_form_reordered",
+    "git",
+    [
+      "rev-parse",
+      "--show-toplevel",
+      "--is-inside-work-tree",
+      "--show-prefix",
+      "--absolute-git-dir",
+    ],
+  ],
+  [
+    "rev_parse_form_operand",
+    "git",
+    [
+      "rev-parse",
+      "--is-inside-work-tree",
+      "--show-toplevel",
+      "--show-prefix",
+      "--absolute-git-dir",
+      "HEAD",
+    ],
   ],
   ["rev_parse_operand", "git", ["rev-parse", "--absolute-git-dir", "HEAD"]],
   ["rev_parse_operand_top", "git", ["rev-parse", "--show-toplevel", "HEAD"]],
@@ -212,21 +253,24 @@ describe("broker git schema — rev-parse forms are rebuilt as fixed tokens", ()
   const res = runMatrix([
     ["top", "git", ["rev-parse", "--show-toplevel"]],
     [
-      "top_and_git_dir",
+      "top_form",
       "git",
-      ["rev-parse", "--show-toplevel", "--absolute-git-dir"],
+      [
+        "rev-parse",
+        "--is-inside-work-tree",
+        "--show-toplevel",
+        "--show-prefix",
+        "--absolute-git-dir",
+      ],
     ],
-    ["git_dir", "git", ["rev-parse", "--absolute-git-dir"]],
   ]);
   test("each accepted form reaches git exactly as asked", () => {
     expect(res.top?.argv?.slice(7)).toEqual(["rev-parse", "--show-toplevel"]);
-    expect(res.top_and_git_dir?.argv?.slice(7)).toEqual([
+    expect(res.top_form?.argv?.slice(7)).toEqual([
       "rev-parse",
+      "--is-inside-work-tree",
       "--show-toplevel",
-      "--absolute-git-dir",
-    ]);
-    expect(res.git_dir?.argv?.slice(7)).toEqual([
-      "rev-parse",
+      "--show-prefix",
       "--absolute-git-dir",
     ]);
   });

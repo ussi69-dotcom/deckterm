@@ -72,3 +72,14 @@ test("access-denial payloads format as the friendly explanation", () => {
   expect(text).toContain("/srv/elsewhere");
   expect(text.toLowerCase()).toContain("registered");
 });
+
+test("a Git panel path call refused for its top folder shows the server's sentence", () => {
+  const message =
+    "This folder is inside a repository whose top folder cannot be used from here (it lies outside the folder you have access to, belongs to another repository, or the server's root helper is older than this release). Open the Git panel in the repository's top folder.";
+  expect(
+    formatGitError(
+      { error: "Git restore failed", reason: "git_top_unavailable", message },
+      "Discard failed",
+    ),
+  ).toBe(`Git restore failed: ${message}`);
+});

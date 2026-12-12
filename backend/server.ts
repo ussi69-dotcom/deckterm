@@ -424,7 +424,13 @@ import {
   bashIntegrationRcPath,
   buildBashIntegrationRcContents,
 } from "./shell-integration";
-import { decideGitTop, hardenGitInvocation } from "./git-readonly";
+import {
+  decideGitTop,
+  gitStatusRoot,
+  GIT_TOP_UNAVAILABLE_MESSAGE,
+  GIT_TOP_UNAVAILABLE_REASON,
+  hardenGitInvocation,
+} from "./git-readonly";
 import {
   TMUX_REATTACH_BACKOFF_MS,
   planTmuxReattach,
@@ -4151,7 +4157,8 @@ async function runScopedSearch(opts: {
   // A newer search of the same person stopped this one (its answer is cut short).
   superseded: boolean;
   // How many matching files the secret-name policy left out, and whether
-  // that count is complete (false when either pass was stopped or cut short).
+  // that count is complete (false when either pass was stopped or cut short,
+  // or did not end by itself with exit code 0 or 1).
   secretFilesLeftOut: number;
   secretCountComplete: boolean;
 }> {
@@ -4318,6 +4325,12 @@ async function runScopedSearch(opts: {
     }
     const counted = await countPass;
     await proc.exited.catch(() => undefined);
+    // The variants only the main pass counts are complete only when the main
+    // grep also ended by itself with exit code 0 or 1: exit code 2 (a file or
+    // folder it could not read) may have hidden one. This changes only the
+    // count's flag; the matches it read are not cut short by it.
+    const mainEndedCleanly =
+      proc.signalCode === null && (proc.exitCode === 0 || proc.exitCode === 1);
     // A newer search of the same person removed this one from the map (and
     // killed its greps), so what was read is only part of the answer.
     superseded = inFlightSearches.get(ownerId) !== procs;
@@ -4374,6 +4387,7 @@ async function runScopedSearch(opts: {
       secretCountComplete:
         !superseded &&
         !mainStoppedEarly &&
+        mainEndedCleanly &&
         !countTimedOut &&
         counted.complete &&
         verified.complete,
@@ -14221,22 +14235,42 @@ export function createWebApp(
 
   // The Git panel lists paths as `git status` prints them: from the
   // repository's top folder, wherever git runs. Its stage, unstage, discard
-  // and diff calls send those paths back, so they are started in that top
-  // folder too; from a subfolder git would read them as <subfolder>/<path>.
-  // decideGitTop() (git-readonly.ts) makes the decision, the same one the
-  // status route reports as `rootInGrant`, so the page and the server cannot
-  // disagree. It decides only the folder git is STARTED in, which stays
-  // inside the granted root; otherwise, or when a call fails or an older root
-  // helper refuses it, the call starts in the folder it was asked for, as
-  // before. Git itself still follows the repository's own configuration (a
-  // .git file or core.worktree that points elsewhere), as it did before this
-  // change: under per-user isolation that is bounded by the person's own
-  // account; without isolation it is not bounded at all, the stated limit of
-  // running everyone as one account. From the granted root itself the folder
-  // cannot move inside the root, so no call is made.
-  async function gitCwdAtTop(git: GitCwd): Promise<GitCwd> {
-    if (!git.reldir) return git;
+  // and diff calls send those paths back; from a subfolder git would read
+  // them as <subfolder>/<path> and could act on another file of the same
+  // name. decideGitTop() (git-readonly.ts) makes the decision, the same one
+  // the status route reports as `rootInGrant`, so the page and the server
+  // cannot disagree. Three outcomes, also when the asked folder is the
+  // granted root itself:
+  // - the folder to start in is the top folder (already the asked folder, or
+  //   the move inside the granted root is confirmed as the same repository);
+  // - null: refuse. A top folder is known, is not the asked folder and
+  //   cannot be used (outside the granted root, another repository, the
+  //   confirming call failed, or an older root helper named it only through
+  //   the one-flag form). The caller answers gitTopRefusal() and starts no
+  //   git;
+  // - the asked folder: git names no top folder at all (not a repository),
+  //   so git started there gives its own answer, as before.
+  // It decides only the folder git is STARTED in, which stays inside the
+  // granted root. Git itself still follows the repository's own
+  // configuration (a .git file or core.worktree that points elsewhere), as
+  // it did before this change: under per-user isolation that is bounded by
+  // the person's own account; without isolation it is not bounded at all,
+  // the stated limit of running everyone as one account.
+  async function gitCwdAtTop(git: GitCwd): Promise<GitCwd | null> {
     return (await decideGitTop(git, (at, args) => runGit(at, args))).start;
+  }
+
+  // The answer of a path call that gitCwdAtTop() refused: 409, the route's
+  // own error wording, and one plain sentence for the page.
+  function gitTopRefusal(c: any, error: string) {
+    return c.json(
+      {
+        error,
+        reason: GIT_TOP_UNAVAILABLE_REASON,
+        message: GIT_TOP_UNAVAILABLE_MESSAGE,
+      },
+      409,
+    );
   }
 
   // Shared runner for git child processes. Legacy: direct spawn with
@@ -14724,21 +14758,19 @@ export function createWebApp(
       // null if the lookup fails, never breaks the status response.
       // rootInGrant: the panel's path calls really start in that top folder
       // (decideGitTop, the decision gitCwdAtTop() uses), so the page joins
-      // status paths to `root` only then.
+      // status paths to `root` only then; `root` is then that folder as the
+      // server spells it (gitStatusRoot), which the page compares with its
+      // own folder, not git's real path. Otherwise it is git's top folder
+      // line, also read through the one-flag form under a root helper older
+      // than this release, for the explorer colours.
       let root: string | null = null;
       let rootInGrant = false;
       try {
         const decision = await decideGitTop(g.git, (at, args) =>
           runGit(at, args),
         );
-        root = decision.top;
+        root = gitStatusRoot(decision);
         rootInGrant = decision.fromTop;
-        if (root === null) {
-          // A root helper older than this release refuses the two-line form:
-          // read the top folder alone, as before, for the explorer colours.
-          const rootRes = await runGit(g.git, ["rev-parse", "--show-toplevel"]);
-          if (rootRes.code === 0) root = rootRes.output.trim() || null;
-        }
       } catch {
         root = null;
         rootInGrant = false;
@@ -14795,7 +14827,11 @@ export function createWebApp(
       );
     }
 
-    g.git = await gitCwdAtTop(g.git);
+    // Without a path the diff names every change from the top folder
+    // wherever git starts, so only the diff of a path is refused.
+    const diffAt = await gitCwdAtTop(g.git);
+    if (diffAt) g.git = diffAt;
+    else if (path) return gitTopRefusal(c, "Git diff failed");
     try {
       let args: string[];
       if (commit) {
@@ -14910,12 +14946,12 @@ export function createWebApp(
   async function stagePathsInternal(
     git: GitCwd,
     paths: string[],
-  ): Promise<{ ok: true } | { ok: false; message: string }> {
-    const result = await runGit(await gitCwdAtTop(git), [
-      "add",
-      "--",
-      ...paths,
-    ]);
+  ): Promise<
+    { ok: true } | { ok: false; message: string } | { ok: false; refused: true }
+  > {
+    const at = await gitCwdAtTop(git);
+    if (!at) return { ok: false, refused: true };
+    const result = await runGit(at, ["add", "--", ...paths]);
     if (!result.ok) {
       return { ok: false, message: result.stderr.trim() };
     }
@@ -14939,6 +14975,7 @@ export function createWebApp(
     try {
       const result = await stagePathsInternal(g.git, paths);
       if (!result.ok) {
+        if ("refused" in result) return gitTopRefusal(c, "Git add failed");
         return c.json(
           { error: "Git add failed", message: result.message },
           400,
@@ -15001,14 +15038,16 @@ export function createWebApp(
     try {
       const result = await stagePathsInternal(g.git, paths);
       if (!result.ok) {
+        const refused = "refused" in result;
         writeAuditEvent(state.db, {
           actorUserId: actorId,
           action: "merge.resolve",
           resourceType: "root",
           decision: "deny",
-          reason: "stage_failed",
+          reason: refused ? GIT_TOP_UNAVAILABLE_REASON : "stage_failed",
           data: { pathCount, resolution },
         });
+        if (refused) return gitTopRefusal(c, "Git add failed");
         return c.json(
           { error: "Git add failed", message: result.message },
           400,
@@ -15051,7 +15090,9 @@ export function createWebApp(
     }
 
     try {
-      const result = await runGit(await gitCwdAtTop(g.git), [
+      const at = await gitCwdAtTop(g.git);
+      if (!at) return gitTopRefusal(c, "Git restore failed");
+      const result = await runGit(at, [
         "restore",
         "--staged",
         "--",
@@ -15390,7 +15431,9 @@ export function createWebApp(
         400,
       );
     }
-    g.git = await gitCwdAtTop(g.git);
+    const discardAt = await gitCwdAtTop(g.git);
+    if (!discardAt) return gitTopRefusal(c, "Git restore failed");
+    g.git = discardAt;
     // -z: names arrive raw; without it git C-quotes a name with a space or
     // a non-ASCII character and restore/clean would get the quoted text.
     const status = await runGit(g.git, [

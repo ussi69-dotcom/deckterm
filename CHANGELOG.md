@@ -55,7 +55,7 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 - In fullscreen, Escape in the scrollback search bar closes only the bar and no longer leaves fullscreen.
 - Typing in the toolbar's folder field no longer saves each keystroke as the default folder; the folder is saved when you confirm it.
 - A program that reports its folder with a malformed escape no longer stops that terminal's output.
-- The git panel works when its folder is a subfolder of the repository and the repository's top folder lies inside the folder you have access to: staging, unstaging, discarding, the diff, opening a file and resolving a merge conflict reach the file git listed. With per-user isolation on, this needs the root helper of this release (run `scripts/broker/install-broker.sh` again as root); with an older one the panel in a subfolder behaves as before.
+- The git panel works when its folder is a subfolder of the repository and the repository's top folder lies inside the folder you have access to: staging, unstaging, discarding, the diff, opening a file and resolving a merge conflict reach the file git listed. With per-user isolation on, this needs the root helper of this release (run `scripts/broker/install-broker.sh` again as root). Where the top folder cannot be used from there (it lies outside the folder you have access to, belongs to another repository, or the root helper is older), staging, unstaging, discarding and the diff of a file are refused with a reason instead of guessing which file was meant.
 - One failed restore, move to Trash or permanent delete no longer leaves the item stuck and the whole Trash of that folder unreadable: the item stays listed with the reason it failed.
 
 ### Security

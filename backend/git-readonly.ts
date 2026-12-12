@@ -67,7 +67,9 @@ export function hardenGitInvocation(args: string[]): {
  * repository's own configuration can make git print another folder, so it is
  * read as untrusted text: it must be an absolute path on one line, without a
  * NUL, without an empty, "." or ".." segment, and inside the root on a whole
- * segment (root /a/b holds /a/b/c, not /a/bc). */
+ * segment (root /a/b holds /a/b/c, not /a/bc). It compares by spelling, so
+ * decideGitTop() uses it only for the one-flag answer of an older root
+ * helper. */
 export function gitTopReldir(root: string, top: string): string | null {
   if (typeof root !== "string" || typeof top !== "string") return null;
   if (!top.startsWith("/") || /[\n\r\0]/.test(top)) return null;
@@ -81,49 +83,160 @@ export function gitTopReldir(root: string, top: string): string | null {
   return top.slice(prefix.length);
 }
 
+/** The refusal every Git panel path call (stage, unstage, discard, the diff
+ * of a path, the resolve's stage step) answers when decideGitTop() refuses. */
+export const GIT_TOP_UNAVAILABLE_REASON = "git_top_unavailable";
+export const GIT_TOP_UNAVAILABLE_MESSAGE =
+  "This folder is inside a repository whose top folder cannot be used from here (it lies outside the folder you have access to, belongs to another repository, or the server's root helper is older than this release). Open the Git panel in the repository's top folder.";
+
+/** The one rev-parse form decideGitTop() asks first, as fixed tokens (the
+ * root helper allows exactly this form and the one-flag `--show-toplevel`).
+ * It prints four lines: true or false (inside a work tree), the top folder,
+ * the prefix (the asked folder below the top folder: empty, or segments each
+ * followed by a slash) and the git directory. */
+export const GIT_TOP_FORM = [
+  "rev-parse",
+  "--is-inside-work-tree",
+  "--show-toplevel",
+  "--show-prefix",
+  "--absolute-git-dir",
+];
+
+function readTopForm(
+  output: string,
+): { inside: boolean; top: string; prefix: string; gitDir: string } | null {
+  const lines = output.split("\n");
+  if (lines.length !== 5 || lines[4] !== "") return null;
+  const [inside, top, prefix, gitDir] = lines as [string, string, string, string];
+  if ([inside, top, prefix, gitDir].some((l) => /[\r\0]/.test(l))) return null;
+  if (inside !== "true" && inside !== "false") return null;
+  if (!top.startsWith("/") || !gitDir.startsWith("/")) return null;
+  // Empty, or one or more segments each followed by a slash.
+  if (prefix !== "") {
+    if (!prefix.endsWith("/")) return null;
+    const segments = prefix.slice(0, -1).split("/");
+    if (segments.some((s) => s === "" || s === "." || s === "..")) return null;
+  }
+  return { inside: inside === "true", top, prefix, gitDir };
+}
+
 /** Where the Git panel's path calls start, decided once for both its users
- * (the status route's `rootInGrant` and the server's stage, unstage, discard
- * and diff calls), so the page and the server cannot disagree.
+ * (the status route's `root` and `rootInGrant`, and the server's stage,
+ * unstage, discard and diff calls), so the page and the server cannot
+ * disagree. git lists status paths from the repository's top folder and the
+ * path calls send them back, so git started anywhere else would read them as
+ * paths below that folder and could act on another file of the same name.
  *
  * `run` runs `git rev-parse …` started in a folder below the granted root
  * (directly, or through the root helper under per-user isolation). The first
- * call, in the asked folder, reads the top folder and the git directory as
- * two lines of untrusted text. The path calls start in the top folder
- * (`fromTop`) only when the asked folder already is that top folder, or when
- * the top folder passes gitTopReldir() and git started there reports exactly
- * the same git directory (a repository's own configuration can name a top
- * folder that belongs to another repository). In every other case, including
- * a failed or refused call (a root helper older than this release refuses
- * the two-line form), they start in the asked folder, as before. The second
- * call is made only when the folder would move. `top` is git's first line
- * when it read cleanly, else null. This decides only the folder git is
- * started in; git itself still follows the repository's own configuration. */
+ * call asks, in the asked folder, for four lines: whether that folder is
+ * inside a work tree, the top folder, the asked folder's place below the top
+ * folder (the prefix) and the git directory. Every line is untrusted text.
+ * The top folder is found from the prefix and OUR OWN `reldir`, never by
+ * comparing git's path with the granted root: git prints the real path, and
+ * a granted root can be kept as it is spelled, with a symbolic link in it.
+ * Three outcomes:
+ * - start in the top folder (`start` is that folder, `fromTop` true): the
+ *   prefix is empty (the asked folder is the top folder, one call), or the
+ *   prefix is the end of `reldir` and the same four-line form started in the
+ *   folder above it answers `true`, an empty prefix and the same git
+ *   directory (a repository's own configuration can name a top folder that
+ *   belongs to another repository);
+ * - refuse (`start` null): a top folder is known and the calls cannot be
+ *   started there: the asked folder is not inside the work tree git names,
+ *   the top folder lies above the granted root (also when the asked folder
+ *   is the granted root itself), it belongs to another repository, the
+ *   confirming call failed, an answer was not clean, or an older helper
+ *   named it only through the one-flag form and it is not the asked folder;
+ * - start in the asked folder (`start` is the asked folder, `top` null):
+ *   git names no top folder at all (not a repository, inside a .git folder,
+ *   a bare or broken one), so git started there gives its own answer.
+ * When the four-line call fails (a root helper older than this release, a
+ * very old git) the one-flag form every helper version allows is asked once;
+ * its answer must be one clean line that gitTopReldir() reads as the asked
+ * folder (a comparison by spelling, accepted there), else refuse. `top` is
+ * git's top folder line when it read cleanly, else null; gitStatusRoot()
+ * gives the folder the status route answers. This decides only the folder
+ * git is started in; git itself still follows the repository's own
+ * configuration. */
 export async function decideGitTop<T extends { root: string; reldir: string }>(
   git: T,
   run: (at: T, args: string[]) => Promise<{ ok: boolean; output: string }>,
-): Promise<{ top: string | null; fromTop: boolean; start: T }> {
-  const stay = (top: string | null) => ({ top, fromTop: false, start: git });
-  let first: { ok: boolean; output: string };
+): Promise<{ top: string | null; fromTop: boolean; start: T | null }> {
+  const refuse = (top: string | null) => ({ top, fromTop: false, start: null });
+  let first: { ok: boolean; output: string } | null;
   try {
-    first = await run(git, ["rev-parse", "--show-toplevel", "--absolute-git-dir"]);
+    first = await run(git, [...GIT_TOP_FORM]);
   } catch {
-    return stay(null);
+    first = null;
   }
-  if (!first.ok) return stay(null);
-  const lines = first.output.split("\n");
-  if (lines.length !== 3 || lines[2] !== "") return stay(null);
-  const [top, gitDir] = lines as [string, string, string];
-  if (/[\r\0]/.test(top)) return stay(null);
-  const reldir = gitTopReldir(git.root, top);
-  if (reldir === null) return stay(top);
-  if (reldir === git.reldir) return { top, fromTop: true, start: git };
-  if (!gitDir.startsWith("/") || /[\r\0]/.test(gitDir)) return stay(top);
-  const atTop = { ...git, reldir };
+  if (!first || !first.ok) {
+    // The one-flag form, for a root helper older than this release.
+    let one: { ok: boolean; output: string };
+    try {
+      one = await run(git, ["rev-parse", "--show-toplevel"]);
+    } catch {
+      return { top: null, fromTop: false, start: git };
+    }
+    if (!one.ok) return { top: null, fromTop: false, start: git };
+    const lines = one.output.split("\n");
+    if (lines.length !== 2 || lines[1] !== "" || /[\r\0]/.test(lines[0]!)) {
+      return refuse(null);
+    }
+    const top = lines[0]!;
+    // Equal: the asked folder is the top folder, nothing moves. Anything
+    // else is a known top folder this helper cannot confirm.
+    if (gitTopReldir(git.root, top) === git.reldir) {
+      return { top, fromTop: true, start: git };
+    }
+    return refuse(top);
+  }
+  const asked = readTopForm(first.output);
+  if (!asked) return refuse(null);
+  const { top } = asked;
+  // false: git names a work tree the asked folder is not inside.
+  if (!asked.inside) return refuse(top);
+  if (asked.prefix === "") return { top, fromTop: true, start: git };
+  // Our own folder below the root, the same shape the prefix must have.
+  const reldir = git.reldir;
+  if (
+    reldir !== "" &&
+    reldir.split("/").some((s) => s === "" || s === "." || s === "..")
+  ) {
+    return refuse(top);
+  }
+  const p = asked.prefix.slice(0, -1);
+  let topReldir: string;
+  if (reldir === p) topReldir = "";
+  else if (reldir.endsWith(`/${p}`)) topReldir = reldir.slice(0, -(p.length + 1));
+  else return refuse(top); // the top folder lies above the granted root
+  const atTop = { ...git, reldir: topReldir };
   try {
-    const again = await run(atTop, ["rev-parse", "--absolute-git-dir"]);
-    if (!again.ok || again.output !== `${gitDir}\n`) return stay(top);
+    const again = await run(atTop, [...GIT_TOP_FORM]);
+    const there = again.ok ? readTopForm(again.output) : null;
+    if (!there || !there.inside || there.prefix !== "" || there.gitDir !== asked.gitDir) {
+      return refuse(top);
+    }
   } catch {
-    return stay(top);
+    return refuse(top);
   }
   return { top, fromTop: true, start: atTop };
+}
+
+/** The top folder the status route answers as `root`. When the path calls
+ * start in the top folder it is that folder as the server spells it (the
+ * granted root joined with the start folder), because the page compares
+ * `root` with its own folder as spelled; git's real path would never match
+ * under a granted root with a symbolic link in it. Otherwise git's top folder
+ * line (for the explorer colours), or null. */
+export function gitStatusRoot(decision: {
+  top: string | null;
+  fromTop: boolean;
+  start: { root: string; reldir: string } | null;
+}): string | null {
+  if (!decision.fromTop || !decision.start) return decision.top;
+  const { root, reldir } = decision.start;
+  const base = root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root;
+  if (!reldir) return base;
+  return base === "/" ? `/${reldir}` : `${base}/${reldir}`;
 }

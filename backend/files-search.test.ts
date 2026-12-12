@@ -479,6 +479,33 @@ test("a secret-named file the count pass cannot read makes the count not complet
   }
 });
 
+test("a file the main pass cannot read, with a name only the server-side rule catches, makes the count not complete", async () => {
+  if (typeof process.getuid === "function" && process.getuid() === 0) return; // root reads everything
+  // The case-sensitive name globs miss LOCKED_TOKEN.TXT, so the names-only
+  // pass never opens it and ends cleanly; the main pass cannot read it
+  // (grep exit code 2), so a variant it would have counted may be missing.
+  const dir = join(allowedRoot, "unreadable-variant");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "one.txt"), "MARK_J2_UNREAD one\n");
+  await writeFile(join(dir, "two.txt"), "MARK_J2_UNREAD two\n");
+  const locked = join(dir, "LOCKED_TOKEN.TXT");
+  await writeFile(locked, "MARK_J2_UNREAD hidden\n");
+  await chmod(locked, 0o000);
+  try {
+    const res = await search({ cwd: dir, query: "MARK_J2_UNREAD" });
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as any;
+    expect(data.truncated).toBe(false);
+    expect(
+      data.matches.map((m: any) => m.path.split("/").pop()).sort(),
+    ).toEqual(["one.txt", "two.txt"]);
+    expect(data.leftOut.complete).toBe(false);
+  } finally {
+    await chmod(locked, 0o600);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("a count pass that cannot start leaves a working search and nothing running", async () => {
   const dir = join(allowedRoot, "count-spawn-fails");
   await mkdir(dir, { recursive: true });
