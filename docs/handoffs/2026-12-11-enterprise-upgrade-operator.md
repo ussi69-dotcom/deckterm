@@ -1,14 +1,14 @@
 ---
 status: active
 updated: 2026-12-12
-next: (1) look slice 7 after the owner's click on f6c17302; (2) the slices named under Running jobs (briefs in the audit folder), each with one Codex review before it lands; (3) takes lapse 20:52 UTC: re-take the six before 20:45; (4) the queue.
+next: (1) speed-r3: web diff, its tests, commit, tree N, gate, CI, land (Running jobs); (2) look slices 7 and 8 after the owner's clicks; (3) takes lapse 20:52 UTC: re-take the four before 20:45; (4) the queue.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (12 Dec 2026, 16:30 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `4e1f96f` (production since 11:46 UTC). Phase 2: `dev` = `8759823` (tree K+L landed 16:22 UTC: gate 42 with 3,905 tests, CI green, e2e 68 of 68; log below the card).
+**Status (12 Dec 2026, 18:12 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `4e1f96f` (production since 11:46 UTC). Phase 2: `dev` = `5b0ef68` (tree M landed 18:02 UTC: gate 63 calls with 4,297 tests, CI five jobs green on the tip, e2e 92 of 92; log below the card).
 
 ## Goal in the owner's words (each with its check)
 
@@ -17,56 +17,54 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 | His words | Check, and where it stands |
 | --- | --- |
 | "audit a da navrhy na opravy, refaktory, zrychleni, optimalizace, zlepseni ux a nove funkce", "herdr ... nebo jeste T3 code" | Met by the report. |
-| "minimalne lepsi instalaci na novy server" | Open: a first-time install on a clean machine passes from one documented command, proven by a test. |
-| "dotahnout tu multiuserovost" | Open: M1 to M13 of part (c), each closed with tests. |
-| "zabezpecovaci vrstvu" | Open: S1 to S12 of part (d), slices with tests and one Codex review. |
-| "ve firme na novem AI serveru ... maturitni a hodny enterprisu" | Open: every line of the checklist in part (e) met. |
-| "polish, vic moderni iface, lepsi ux, logo, nejaky motions prvky" | Three pictures sent. Open: each change goes to him as a picture and lands after his click. |
-| "longterm session co to vypiluje na neco, co byste chteli i vy na serveru" | Open: this operator works the queue below. |
-| 12 Dec 00:06 UTC, reaching the company server from outside: "Myslim ze se interne domluvim na B (pokud to bude safe) Ale at jsem schopen rychle reagovat" (B = Microsoft Entra application proxy) | Plan on `dev` (`docs/plans/2026-12-12-company-server-exposure-design.md`). Open: the company's test; two slices (queue 4). |
+| "minimalne lepsi instalaci na novy server" | On `dev`: one command, also with company sign-in (CI's two clean-machine jobs). Open: a published release. |
+| "dotahnout tu multiuserovost" | M1 to M13 of part (c). Left: M6 to M9, M11. |
+| "zabezpecovaci vrstvu" | S1 to S12 of part (d), each with tests and one Codex review. Left: S10, S11, S12. |
+| "ve firme na novem AI serveru ... maturitni a hodny enterprisu" | The pilot bar of part (e). Left: limits per person, one restore on a clean machine. |
+| "polish, vic moderni iface, lepsi ux, logo, nejaky motions prvky" | Logo and look slices 2 to 6 on `dev`. Each change goes to him as a picture and lands after his click. |
+| "longterm session co to vypiluje na neco, co byste chteli i vy na serveru" | This operator works the queue below. |
+| 12 Dec 00:06 UTC: "Myslim ze se interne domluvim na B (pokud to bude safe) Ale at jsem schopen rychle reagovat" (B = Microsoft Entra application proxy) | Plan on `dev` (`docs/plans/2026-12-12-company-server-exposure-design.md`). Open: the company's test; the client address behind the proxy. |
 
 ## Constraints in force (authority: launch prompt of 11 Dec 2026 unless named)
 
 - `main` is production: no push or merge to `main` without his word for that one promotion. Never restart `deckterm.service`. Nothing on R9700 or the company server.
 - No Workflow tool. Agent subagents only, `model` ('opus' or 'haiku'; 'sonnet' is blocked until 14 Jan 2027) and `effort` on every call, each prompt ending "Do not call the advisor tool."
 - Phase 2 without asking: installation, multi-user, security. Branch flow `feature/*` to `dev`, validated on 4174, plan document and tests per larger slice. All else waits for his click.
-- Security code: one Codex review and one re-check per change; `codex-budget status` first (14:42 UTC: 22 % of the week). Give Codex the text only and say "do not read the repository".
+- Security code: one Codex review and one re-check per change; `codex-budget status` first (17:32 UTC: 28 % of the week). Codex gets the text only: "do not read the repository".
 - Interface, logo, motion: pictures first; Codex named for design proposals; no paid image generation.
 - The Slack question about the push key is October bookkeeping.
-- While a weekly sweep unit (`op-upkeep-upgrade-deckterm*`) runs: no e2e suite, no restart of `deckterm-dev.service`. Do not repeat its items.
-- An approved proposal: do exactly what `upkeep take` printed, then `done --say`, `announce`. A take lapses after 6 h: all eight re-taken 14:52 UTC, again before 20:45 UTC.
+- While a weekly sweep unit (`systemctl list-units 'op-upkeep-upgrade-deckterm*'`, no `--user`) runs: no e2e suite, no restart of `deckterm-dev.service`. Do not repeat its items.
+- An approved proposal: do exactly what `upkeep take` printed, then `done --say`, `announce`. A take lapses after 6 h: re-taken 14:52 UTC, again before 20:45 UTC.
 - Shared host: nothing heavy beside my gate; tests against 4174 only. Secrets never in a prompt, log or diff.
-- `.omo/` is not mine. `web/preview/`: remove once the look is settled. The guard refuses `git checkout -- <file>` and `rm -rf`: write files back; leave old worktrees.
+- `.omo/` is not mine. The guard refuses `git checkout -- <file>` and `rm -rf`: write files back; leave old worktrees.
 
 **Host slots:** unit gate (3 min); a private instance on 4291-4299 when needed.
 
 ## Running jobs
 
-Audit folder (briefs `_brief-*.md`, reports `*-report.md`, Codex outputs, pictures, `rulings-tree-k.md`): `~/.local/state/deckterm-operator/2026-12-11-audit/`.
+Audit folder (briefs, reports, Codex outputs, pictures, rulings): `~/.local/state/deckterm-operator/2026-12-11-audit/`.
 
 - Listener: background task, deadline 20:30 UTC (re-take); restart after every event with `listener.cmd`; it ends at once while an approved proposal is not taken.
-- Agents started 16:31 UTC (they do not commit; I read, commit, one Codex review each for I14 and slice 15, CI on a `chore/*-check` branch): isolation I14 in `iso-i14` (`feature/iso-i14-linked-roots`), installer slice 15 in `inst-s15` (`feature/inst-s15-signin-profile`), look slice 8 in `look-s08` (`feature/look-s08-states`, pictures on port 4297). Briefs: `_brief-iso-i14.md`, `_brief-inst-s15.md`, `_brief-look-s08.md`; reports `<name>-report.md`.
-- Look slice 7: committed `c5d4a79` on `feature/look-s07-type`, waits for the owner's click (f6c17302). It lands as `feature/look-s08-states` up to `899c0fe` (dev + slice 7 + one rule from tree K made to read the scale).
+- `speed-r3` (approved `speed-polling`): the agent is done, nothing committed (tree `deckterm_wt/speed-r3`, branch `feature/speed-r3-polling`, report `speed-r3-report.md`); I read the backend diff (fine). Next: web diff, its tests alone, commit, tree N on `dev`, gate (`<scratch>/gate-m.sh <tree> <file>`), CI as `chore/tree-n-check`, land by the recipe below the card, `upkeep done` + `announce` with the before/after numbers. Not security code: no Codex call.
+- Remote check branches to delete: `chore/i14-check`, `chore/s15-check`, `chore/tree-m-check`.
+- Look: slice 7 `c5d4a79` and slice 8 (`270ac5c` headings, `b9f45e6` states) on `feature/look-s08-states`; both wait for the owner.
 - Automatic relaunch (`operator-reload`, opted in): hold until 22:50 UTC while agents run (`operator-reload hold --name deckterm-operator --hours <N> --why "<reason>"`); `release` when idle.
-- Proposals taken by me (six): `own-look-direction`, `needs-you-card`, `agent-reports-own-status`, `files-three-data-losses`, `tasks-what-next`, `speed-polling`. Closed today: `everyday-defects-2026-12-12`, `company-sign-in` (done and announced 16:26 UTC).
-
+- Proposals taken by me (four): `own-look-direction`, `needs-you-card`, `agent-reports-own-status`, `speed-polling`.
 ## Open owner questions
 
-He has `sudo ~/.local/bin/deckterm-remove-test-install` (12:09 UTC); once `id -u dtbroker1` no longer answers: unit gate, delete memory note `ovh-old-broker-fixture` and the script. Promotion: he runs `~/.local/bin/deckterm-deploy-keys copy` before, `finish` after; ask about requiring `isolation-e2e` on `main`.
-Open: f6c17302 (look slice 7, 16:10 UTC, picture `pictures-look-s07.png`; go11 recommended / go12 / violet / no). On a yes: merge `899c0fe` into a landing tree, for go11 also the third `GROUP_COLORS` slot `#39c5cf`, gate, land, `tests/navigation-surface.spec.ts`, `ack`.
+Owner-side steps that wait (removal of the old test install; the promotion's two key steps): below the card, "Owner-side steps".
+Open: f6c17302 (look slice 7, 16:10 UTC, `pictures-look-s07.png`; go11 recommended / go12 / violet / no). On a yes: for go11 also the third `GROUP_COLORS` slot `#39c5cf`; gate, land, `tests/navigation-surface.spec.ts`, `ack`.
+Open: 4f99217f (look slice 8, 17:02 UTC, `pictures-look-s08.png`; go recommended / go-bold = without `270ac5c` / no). Slice 8 lands only with slice 7.
 
 ## Queue
 
-1. The look: after slice 7, slice 8.
-2. The weekly sweep's list for me (below the card): O13 next.
-3. Admin rule: stop an administrator at other people's home roots (with isolation). The rest is in the promotion checklist.
-4. Company-server plan: read the client address behind the connector (with sign-in's per-address limits); task checks answer at once (with `tasks-what-next`).
-5. Plans: `docs/plans/2026-12-12-*.md`.
-6. Features he approved; the long list and the promotion checklist are below the card.
+1. Pilot bar left: limits per person (S11, M7), one restore on a clean machine; then M6, M8, M9, S10, S12.
+2. Approved features: `speed-polling` (in work), `agent-reports-own-status`, `needs-you-card` (picture first); look slice 9.
+3. Security leftovers and older lists: below the card ("Carried items").
 
 ## While waiting
 
-- Briefs: installer profile for company sign-in; git asked as the person for the Agents panel under isolation.
+- Write the brief for limits per person (S11 with M7).
 
 ## Command recipes
 
@@ -91,6 +89,14 @@ bun x tsc --noEmit
 Private instance: memory note `private-instance-recipe`.
 
 <!-- recovery-card-end -->
+
+Security leftovers (queue item 3): git read routes inside the granted folder; the rest of helper slice I10b (search count under isolation, limits, pace); an administrator at other people's home roots; the client address behind the proxy (with the sign-in ceiling per address); PUT /api/files/content without `expectedMtimeMs` still overwrites silently (files-r6 escalation).
+
+
+**Owner-side steps.** He has `sudo ~/.local/bin/deckterm-remove-test-install` (12:09 UTC); once `id -u dtbroker1` no longer answers: unit gate, delete memory note `ovh-old-broker-fixture` and the script. Promotion: he runs `~/.local/bin/deckterm-deploy-keys copy` before, `finish` after; ask about requiring `isolation-e2e` on `main`. Tell him about `DECKTERM_TRUSTED_TEAM=1`; after a promotion paste one image live and confirm a WebSocket attach in the production journal; with isolation on the root helper must be installed again.
+
+
+- **12 Dec 2026, 18:12 UTC. Tree M on `dev` (`5b0ef68`, fast-forward and restart at 18:02 UTC, pushed after the restart held).** Contents: installer slice 15 (company sign-in profile; `0444cd8`), audit S5 (the audit trail read and exported; `936cd6a`), files R6 (three places where a file could be lost; `c16b264`), ops R2 (health checks, graceful stop, checked settings, failures logged; `a051bd3`), isolation I14 (a granted folder reached through a link; `08df69a`), the Tasks freeze (`7ff07d1`). Codex: reviews of I14, S5, S15, R6 and re-checks of S5, R6, I14; rulings in `rulings-tree-m.md`. Evidence on the tip: gate 63 calls, each 0 fail, 4,297 pass; CI run on `chore/tree-m-check` with unit (4,323 pass), smoke-e2e 32, isolation-e2e 83 of 83 (both link-swap cases by name), fresh-install 21 of 21, fresh-install-signin 21 of 21; private instance probe (`m-run2.sh`); trial start with dev's settings and the settings check on dev's real values (0 problems); probes before and after the restart equal; e2e on dev 89 passed plus `tests/file-data-loss.spec.ts` 3 of 3 on a private instance (that spec refuses 4174 by design). `upkeep done` + `announce`: `files-three-data-losses`, `tasks-what-next`. Milestone note with the picture of the two file dialogs (names masked); status line rewritten. Not proven: the audit screen as the owner sees it through his own sign-in on dev (the local caller has no role: 403 by design); the production settings file against the new settings check (run the doctor on it before the next promotion).
 
 - **12 Dec 2026, 16:27 UTC. Tree K+L on `dev` (`8759823`, fast-forward at 16:22 UTC).** Tree K: isolation I12 (what is not available under per-user isolation says so; `fc2ebac`), the cannot-tell rule of the git top folder (`b3ef59f`), the eleven everyday defects (search `f207a60`, Trash `6eab6b0`, git `0454643`, page `fba7532`), installer documents 14 and isolation I13 (`d4cb075`), the backup timer finds Bun (`d49f4d6`). One Codex review (four P1, one P2, one P3, all built: `a6cf7a8`), one re-check (three fixed, one partly; the rest built by me: `1b69a77`). Tree L: sign-in hardening (`e5ed9ea`), one Codex review of the whole sign-in seam (two P1, three P2; `ed3f966`), one re-check (`2d658ff`). Rulings: `rulings-tree-k.md`, `rulings-tree-l.md`. Gate 42: tsc 0, scripts 0, census 0, unit 0, 55 calls "0 fail", 3,905 tests. CI on the tip (as `chore/tree-k-check`, branch deleted after): unit, smoke-e2e, isolation-e2e 79 of 79, fresh-install 21 of 21. Private instance probe on the tip: 30 lines as expected (stale `gitTop` 409, matching one 200, broken git configuration 503, plain folder "not a repository" 200, bad pattern 400, valid pattern beside an unreadable file 200). Advisor before landing (four checks, all done). Trial start, restart 16:22:36 UTC, same answers on 4174 before and after, journal clean, one session recovered. e2e on 4174: `git-panel` 16, `git-timeline` 1, then `ide-search`, `file-trash`, `command-palette`, `settings-ui`, `navigation-surface`, `terminal-basics`, `ide-shell-smoke`, `frontend-assets` 51: 68 passed. `upkeep done` and `announce` for `everyday-defects-2026-12-12` and `company-sign-in`. Status line rewritten.
 - Carried into the queue from this landing: (a) helper slice I10b also pins `LC_ALL=C` for the helper's git and adds an isolation-e2e case "status and branches in a folder that is not a repository" (the whole-line rule for git's message has run only in direct mode); (b) git read routes (show, commit files, whole-repository log, a diff without a path) do not reach above the granted folder; (c) the `HOME || "/home/deploy"` fallbacks in the backend and the Setup panel's example path; (d) the sign-in per-address ceiling with the client address behind the proxy; (e) the terminal emulator's own answers count as activity (design note only); (f) JetBrains Mono ships only in weight 400, so mono counts at weight 600 are synthesised; (g) `backend/foundation-onboarding.test.ts` leaves `~/.deckterm-onboarding-envfile-*` folders; (h) `/api/git/branches` never sends `current`.

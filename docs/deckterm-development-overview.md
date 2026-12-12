@@ -12,6 +12,12 @@ Od 11. prosince 2026 se DeckTerm chystá na sdílený firemní server: víc lid�
 - **Pravidlo pro správce.** Správce cizí sezení vidí a může je ukončit, ale neotevře je.
 - **Nový vzhled „Session signals“.** Neutrální barvy, jantarová jen tam, kde agent čeká na člověka; logo. Přichází po částech, každou vlastník nejdřív vidí na obrázku.
 - **Chyby z běžného používání.** Git panel z podsložky repozitáře, koš, hledání a nahrazování, dlaždice, paleta příkazů.
+- **Instalace i s firemním přihlášením.** Jeden příkaz nastaví i přihlášení firemním účtem (klíč a certifikát ze souborů); úloha `fresh-install-signin` v CI to zkouší na čistém stroji proti zástupnému přihlašovacímu serveru.
+- **Auditní záznamy.** Vlastník a správci je čtou v Nastavení a stáhnou jako CSV nebo JSONL; změna přes panely Soubory a Git se zapíše dřív, než se provede.
+- **Soubory bez tiché ztráty.** Nahrání přes existující jméno se zeptá (ponechat oba, nebo starý do koše), uložení přes soubor změněný na disku ukáže obě verze, hromadné nahrazení má Zpět.
+- **Provoz.** `/api/health` hlásí poruchu jen tehdy, když nejde zapisovat do databáze nebo stavové složky nebo chybí pomocník; zastavení služby nechá doběhnout rozdělané požadavky a otevřené stránky se hned připojí znovu; nastavení se kontroluje při startu a špatná hodnota start odmítne jednou větou.
+- **Udělená složka přes odkaz.** Při oddělení uživatelů funguje složka dosažená přes symbolický odkaz jen tehdy, když ten odkaz nemohl podstrčit jiný účet.
+- **Tasks zmrazené.** Dvě opravené chyby; stránka se na úkoly ptá jen při otevřeném panelu.
 - **Kde číst dál:** audit `docs/audits/2026-12-11-project-upgrade.md`, plány `docs/plans/2026-12-12-*.md`, `docs/security-model.md`, `CHANGELOG.md`.
 
 ## 0w. Delta 2026-11-14 — operátorské session v panelu Agents (na `dev`, ne v produkci)
