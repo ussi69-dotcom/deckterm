@@ -146,3 +146,95 @@ test("the branch protection helper requires the isolation test", () => {
 
   expect(script).toContain('"contexts": ["unit", "smoke-e2e", "isolation-e2e"]');
 });
+
+// --- The release workflow (installer plan, slice 12) ----------------------------
+
+test("the release workflow runs only on a version tag and deploys nothing", () => {
+  const release = readText("../.github/workflows/release.yml");
+
+  expect(release).toMatch(/^on:\n  push:\n    tags:\n      - "v\*"\n\n/m);
+  expect(release).not.toMatch(/branches:|pull_request|workflow_dispatch|workflow_run|schedule:/);
+  for (const word of ["deploy_release", "rollback_release", "ssh ", "scp ", "environment:", "ENABLE_PROD_DEPLOY"]) {
+    expect(release).not.toContain(word);
+  }
+  // No secret beyond the built-in token, and the token only for gh.
+  expect(release).not.toContain("secrets.");
+  expect(release.match(/github\.token/g)).toHaveLength(1);
+  expect(release).toContain("GH_TOKEN: ${{ github.token }}");
+});
+
+test("the release workflow pins every action and runs on the pinned runner image", () => {
+  const release = readText("../.github/workflows/release.yml");
+  const uses = release.split("\n").filter((line) => /^\s*(-\s+)?uses:/.test(line));
+  expect(uses.length).toBeGreaterThan(0);
+  for (const line of uses) {
+    expect(line).toMatch(/uses: [\w.-]+\/[\w.-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$/);
+  }
+  const runners = release.split("\n").filter((line) => /^\s*runs-on:/.test(line));
+  expect(runners.length).toBe(2);
+  for (const line of runners) expect(line.trim()).toBe("runs-on: ubuntu-24.04");
+  // Every checkout leaves no token behind in the git config.
+  const checkouts = release.split("\n").filter((line) => line.includes("uses: actions/checkout@")).length;
+  expect(release.match(/persist-credentials: false/g)).toHaveLength(checkouts);
+});
+
+test("the release workflow grants each job only what it needs", () => {
+  const release = readText("../.github/workflows/release.yml");
+  // Nothing by default; the test job reads; only the publish job writes.
+  expect(release).toMatch(/^permissions: \{\}$/m);
+  expect(release).not.toContain("write-all");
+  const jobs = release.slice(release.indexOf("\njobs:\n"));
+  const unit = jobs.slice(jobs.indexOf("\n  unit:\n"), jobs.indexOf("\n  publish:\n"));
+  const publish = jobs.slice(jobs.indexOf("\n  publish:\n"));
+  expect(unit).toContain("    permissions:\n      contents: read\n\n");
+  expect(unit).not.toContain(": write");
+  expect(publish).toContain(
+    "    permissions:\n      contents: write\n      id-token: write\n      attestations: write\n\n",
+  );
+  expect(publish).toContain("    needs: unit\n");
+});
+
+test("the release workflow checks the tag, then builds from the tagged commit, attests and publishes", () => {
+  const release = readText("../.github/workflows/release.yml");
+  const unit = release.slice(release.indexOf("\n  unit:\n"), release.indexOf("\n  publish:\n"));
+  const publish = release.slice(release.indexOf("\n  publish:\n"));
+  const strict = 'bun run scripts/check-release-metadata.ts --tag "$TAG"';
+  // The unit gate: the tag check, then the same steps as the CI unit job.
+  for (const step of [strict, "bun run typecheck", "bun run test:census", "bun run test:push", "bun run test:unit"]) {
+    expect(unit).toContain(step);
+  }
+  const order = [
+    strict,
+    'bun run scripts/build-release.ts --commit "$GITHUB_SHA" --expect-version "${TAG#v}" --out dist',
+    "uses: actions/attest-build-provenance@",
+    "subject-path: dist/deckterm-*.tar.gz",
+    'gh release create "$TAG"',
+    "--verify-tag",
+  ].map((text) => publish.indexOf(text));
+  for (const at of order) expect(at).toBeGreaterThan(0);
+  expect([...order].sort((a, b) => a - b)).toEqual(order);
+  expect(release.match(/gh release create/g)).toHaveLength(1);
+  // The tag reaches the shell only through an environment variable.
+  expect(release).not.toMatch(/run:.*\$\{\{/);
+  for (const line of release.split("\n")) {
+    if (line.includes("${{ github.ref_name }}")) expect(line.trim()).toBe("TAG: ${{ github.ref_name }}");
+  }
+});
+
+test("the release workflow pastes no input or event field into a shell command", () => {
+  const lines = readText("../.github/workflows/release.yml").split("\n");
+  let inRun = false;
+  let runIndent = 0;
+  for (const line of lines) {
+    const indent = line.length - line.trimStart().length;
+    const runStart = /^\s*(-\s+)?run:\s*(.*)$/.exec(line);
+    if (runStart) {
+      inRun = true;
+      runIndent = indent;
+      expect(runStart[2]).not.toContain("${{");
+      continue;
+    }
+    if (inRun && line.trim() !== "" && indent <= runIndent) inRun = false;
+    if (inRun) expect(line).not.toContain("${{");
+  }
+});

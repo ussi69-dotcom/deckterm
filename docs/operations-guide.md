@@ -287,8 +287,20 @@ To cut a release:
 4. Commit both files together, let CI pass on `dev`, and promote `dev` to `main` as usual.
 5. After `Deploy Main` has succeeded, check that `/api/health` on production shows the new `version`.
 
-Between releases `package.json` keeps the last released number. A git tag and a downloadable release archive are
-not made yet; a release workflow for them is planned.
+Between releases `package.json` keeps the last released number.
+
+A downloadable release is published by pushing the tag `v<version>` (for example `v1.0.0-rc.1`) on the commit that
+carries the changelog heading; tags are pushed only on the owner's word. The `Release` workflow
+(`.github/workflows/release.yml`) then checks that the tag names `package.json`'s version and that the version has
+its own changelog heading (`bun run scripts/check-release-metadata.ts --tag v<version>`; "Unreleased" alone does not
+pass), runs the unit gate, builds `deckterm-<version>.tar.gz` and `SHA256SUMS` from the tagged commit with
+`scripts/build-release.ts`, records a provenance attestation and creates the GitHub release with the version's
+changelog section as its notes. It deploys nothing. The archive holds the commit (without tests, `.github/` and
+`.env` files), the runtime packages in `node_modules`, `VERSION` and `MANIFEST.sha256` (every file with its
+SHA-256). The release driver checks every file against that manifest before it copies the release and again on its
+copy, installs nothing from the package registry, and refuses the release before anything changes when a file is
+missing, extra or different. To build an archive locally: `bun run scripts/build-release.ts --commit <commit> --out
+<empty folder>`.
 
 ## Validation Commands
 

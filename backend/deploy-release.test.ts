@@ -20,6 +20,7 @@ import {
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { MANIFEST_NAME, buildManifestText } from "../scripts/release-manifest";
 
 const repoRoot = resolve(import.meta.dir, "..");
 const roots: string[] = [];
@@ -1412,3 +1413,233 @@ test("first install cleanup keeps a release folder that holds the state folder",
     "--user stop fake-deckterm.service",
   ]);
 }, 60_000);
+
+// ── Release archives with a manifest (installer plan, slice 12) ─────────────
+
+// A bun wrapper that logs every call (one line of arguments, then the folder
+// for an install). An install exits with FAKE_BUN_INSTALL_EXIT, so a test that
+// must not install sets it to fail. When FAKE_BUN_AFTER_FIRST_VERIFY names a
+// file, the first manifest check runs as usual and then that file is changed:
+// a change between the check of the incoming folder and its copy.
+const LOGGING_BUN = String.raw`#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FAKE_BUN_CALLS"
+if [[ "${"$"}{1:-}" == install ]] || [[ "${"$"}{1:-}" == --no-env-file && "${"$"}{2:-}" == install ]]; then
+  printf 'install-cwd %s\n' "$PWD" >>"$FAKE_BUN_CALLS"
+  exit "${"$"}{FAKE_BUN_INSTALL_EXIT:-0}"
+fi
+if [[ -n "${"$"}{FAKE_BUN_AFTER_FIRST_VERIFY:-}" && "$*" == *release-manifest.ts\ verify* && ! -e "$FAKE_BUN_CALLS.verified" ]]; then
+  : >"$FAKE_BUN_CALLS.verified"
+  "$FAKE_REAL_BUN" "$@"
+  status=$?
+  printf 'changed after the check\n' >>"$FAKE_BUN_AFTER_FIRST_VERIFY"
+  exit "$status"
+fi
+exec "$FAKE_REAL_BUN" "$@"
+`;
+
+// The driver clears the environment for some bun calls, so the log, the real
+// bun and the install answer are written into the wrapper itself.
+function useLoggingBun(setup: DeployFixture, env: Record<string, string>, installExit: number): string {
+  const calls = join(setup.root, "bun-calls.log");
+  const [shebang, ...body] = LOGGING_BUN.split("\n");
+  writeExecutable(
+    setup.bunWrapper,
+    [
+      shebang,
+      "FAKE_BUN_CALLS=" + JSON.stringify(calls),
+      "FAKE_REAL_BUN=" + JSON.stringify(process.execPath),
+      "FAKE_BUN_INSTALL_EXIT=" + installExit,
+      ...body,
+    ].join("\n"),
+  );
+  env.FAKE_BUN_CALLS = calls;
+  return calls;
+}
+
+function bunCalls(calls: string): string[] {
+  return existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").filter(Boolean) : [];
+}
+
+function installCalls(calls: string): string[] {
+  return bunCalls(calls).filter((line) => /^(--no-env-file )?install( |$)/.test(line));
+}
+
+// Turns the fixture's incoming folder into what scripts/build-release.ts
+// makes: bundled runtime packages, VERSION and the manifest.
+function makeArchiveSource(setup: DeployFixture): void {
+  mkdirSync(join(setup.sourceDir, "node_modules", "fake-runtime"), { recursive: true });
+  writeFileSync(join(setup.sourceDir, "node_modules", "fake-runtime", "package.json"), '{"name":"fake-runtime"}\n');
+  writeFileSync(join(setup.sourceDir, "node_modules", "fake-runtime", "index.js"), "export const bundled = true;\n");
+  writeFileSync(join(setup.sourceDir, "VERSION"), "9.9.9\n0123456789abcdef0123456789abcdef01234567\n");
+  writeFileSync(join(setup.sourceDir, MANIFEST_NAME), buildManifestText(setup.sourceDir));
+}
+
+test("an archive with a manifest deploys without running bun install", async () => {
+  const [targetPort, candidatePort] = await twoFreePorts();
+
+  // An upgrade of a running server.
+  const setup = createDeployFixture(false);
+  const env = deployEnv(setup, targetPort, candidatePort);
+  const calls = useLoggingBun(setup, env, 97);
+  makeArchiveSource(setup);
+  const deployed = await runShell(driver, ["archive-release"], env);
+  expect(deployed.exitCode, deployed.stderr).toBe(0);
+  expect(deployed.stdout.trim().split("\n")).toEqual([
+    "Release archive-release: every file matches its manifest; using its bundled packages, not the package registry.",
+    "Verified: production is serving release archive-release.",
+  ]);
+  expect(installCalls(calls)).toEqual([]);
+  // Checked twice: the incoming folder, then the copy.
+  const releaseDir = join(setup.deployRoot, "releases", "archive-release");
+  expect(bunCalls(calls).filter((line) => line.includes("release-manifest.ts verify"))).toEqual([
+    "--no-env-file " + join(repoRoot, "scripts", "release-manifest.ts") + " verify " + setup.sourceDir,
+    "--no-env-file " + join(repoRoot, "scripts", "release-manifest.ts") + " verify " + releaseDir,
+  ]);
+  expect(readlinkSync(setup.currentLink)).toBe(releaseDir);
+  expect(readFileSync(join(releaseDir, "node_modules", "fake-runtime", "index.js"), "utf8")).toBe(
+    "export const bundled = true;\n",
+  );
+  await expectPortClosed(candidatePort);
+
+  // The first install on an empty host takes the same path (on other ports:
+  // the upgraded service above still runs until the test ends).
+  const [firstTarget, firstCandidate] = await twoFreePorts();
+  const first = createFirstInstallFixture();
+  const firstEnv = firstInstallEnv(first, firstTarget, firstCandidate);
+  const firstCalls = useLoggingBun(first, firstEnv, 97);
+  makeArchiveSource(first);
+  const installed = await runShell(driver, ["--first-install", "archive-release"], firstEnv);
+  expect(installed.exitCode, installed.stderr).toBe(0);
+  expect(installed.stdout).toContain("using its bundled packages, not the package registry");
+  expect(installed.stdout).toContain("production is serving release archive-release");
+  expect(installCalls(firstCalls)).toEqual([]);
+  expect(
+    existsSync(join(first.releasesDir, "archive-release", "node_modules", "fake-runtime", "index.js")),
+  ).toBe(true);
+  await expectPortClosed(firstCandidate);
+}, 60_000);
+
+test("an archive whose manifest does not match its files is refused before promotion", async () => {
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const cases: Array<{
+    name: string;
+    change: (setup: DeployFixture, env: Record<string, string>) => void;
+    stderr: (setup: DeployFixture) => string[];
+  }> = [
+    {
+      name: "a changed file",
+      change: (setup) => writeFileSync(join(setup.sourceDir, "backend", "index.ts"), FAKE_BACKEND + "\n// changed\n"),
+      stderr: () => ['different from the manifest: "backend/index.ts"'],
+    },
+    {
+      name: "an extra file",
+      change: (setup) => writeFileSync(join(setup.sourceDir, "node_modules", "fake-runtime", "extra.js"), "x\n"),
+      stderr: () => ['not in the manifest: "node_modules/fake-runtime/extra.js"'],
+    },
+    {
+      name: "an extra file the copy would leave out",
+      change: (setup) => writeFileSync(join(setup.sourceDir, ".env.local"), "X=1\n"),
+      stderr: () => ['not in the manifest: ".env.local"'],
+    },
+    {
+      name: "a missing file",
+      change: (setup) => rmSync(join(setup.sourceDir, "node_modules", "fake-runtime", "index.js")),
+      stderr: () => ['missing: "node_modules/fake-runtime/index.js"'],
+    },
+    {
+      name: "a link that stays inside the release",
+      change: (setup) =>
+        symlinkSync("index.js", join(setup.sourceDir, "node_modules", "fake-runtime", "alias.js")),
+      stderr: () => ['is a link (a release archive holds none): "node_modules/fake-runtime/alias.js"'],
+    },
+    {
+      name: "a manifest path that leaves the release",
+      change: (setup) => {
+        const path = join(setup.sourceDir, MANIFEST_NAME);
+        writeFileSync(path, "0".repeat(64) + "  ../outside\n" + readFileSync(path, "utf8"));
+      },
+      stderr: () => ['names a path that has a "." or ".." name: "../outside"'],
+    },
+    {
+      name: "a manifest that is a link",
+      change: (setup) => {
+        const path = join(setup.sourceDir, MANIFEST_NAME);
+        const elsewhere = join(setup.root, "manifest-elsewhere");
+        writeFileSync(elsewhere, readFileSync(path));
+        rmSync(path);
+        symlinkSync(elsewhere, path);
+      },
+      stderr: () => [MANIFEST_NAME + " is not a regular file (a link or a folder)"],
+    },
+    {
+      name: "a change after the incoming folder was checked",
+      change: (setup, env) => {
+        env.FAKE_BUN_AFTER_FIRST_VERIFY = join(setup.sourceDir, "backend", "index.ts");
+      },
+      stderr: (setup) => [
+        'different from the manifest: "backend/index.ts"',
+        "Release refused-release refused: the copy in " +
+          join(setup.deployRoot, "releases", "refused-release") +
+          " does not match its MANIFEST.sha256.",
+      ],
+    },
+    {
+      name: "a removed manifest when the caller requires one",
+      change: (setup, env) => {
+        rmSync(join(setup.sourceDir, MANIFEST_NAME));
+        env.REQUIRE_RELEASE_MANIFEST = "1";
+      },
+      stderr: (setup) => [
+        "Release refused-release refused: REQUIRE_RELEASE_MANIFEST=1, but " +
+          setup.sourceDir +
+          " has no MANIFEST.sha256. Nothing was changed.",
+      ],
+    },
+  ];
+  for (const refusal of cases) {
+    const setup = createDeployFixture(false);
+    const env = deployEnv(setup, targetPort, candidatePort);
+    const calls = useLoggingBun(setup, env, 97);
+    makeArchiveSource(setup);
+    refusal.change(setup, env);
+    const result = await runShell(driver, ["refused-release"], env);
+    const label = refusal.name + ": " + result.stderr;
+    expect(result.exitCode, label).toBe(1);
+    for (const text of refusal.stderr(setup)) expect(result.stderr, label).toContain(text);
+    if (!refusal.name.includes("requires one")) {
+      expect(result.stderr, label).toContain("does not match its MANIFEST.sha256. Nothing was promoted or started.");
+    }
+    // Nothing promoted, started, backed up or installed; no leftovers.
+    expect(readlinkSync(setup.currentLink), label).toBe(setup.oldRelease);
+    expect(pathExists(join(setup.deployRoot, "releases", "refused-release")), label).toBe(false);
+    expect(pathExists(join(setup.deployRoot, "previous")), label).toBe(false);
+    expect(existsSync(join(setup.liveState, "backups")), label).toBe(false);
+    expect(existsSync(setup.servicePidFile), label).toBe(false);
+    expect(installCalls(calls), label).toEqual([]);
+    expect(
+      readdirSync(join(setup.deployRoot, "shared")).filter((name) => name.startsWith(".candidate-")),
+      label,
+    ).toEqual([]);
+  }
+}, 90_000);
+
+test("a commit archive without a manifest installs dependencies as before", async () => {
+  const setup = createDeployFixture(false);
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const env = deployEnv(setup, targetPort, candidatePort);
+  const calls = useLoggingBun(setup, env, 0);
+  // A node_modules folder in the incoming folder is still left out without a manifest.
+  mkdirSync(join(setup.sourceDir, "node_modules", "stray"), { recursive: true });
+  writeFileSync(join(setup.sourceDir, "node_modules", "stray", "index.js"), "stray\n");
+
+  const deployed = await runShell(driver, ["commit-release"], env);
+  expect(deployed.exitCode).toBe(0);
+  expect(deployed.stdout.trim().split("\n")).toEqual(["Verified: production is serving release commit-release."]);
+  const releaseDir = join(setup.deployRoot, "releases", "commit-release");
+  expect(installCalls(calls)).toEqual(["--no-env-file install --frozen-lockfile --ignore-scripts"]);
+  expect(bunCalls(calls)).toContain("install-cwd " + releaseDir);
+  expect(bunCalls(calls).some((line) => line.includes("release-manifest.ts"))).toBe(false);
+  expect(existsSync(join(releaseDir, "node_modules"))).toBe(false);
+  expect(readlinkSync(setup.currentLink)).toBe(releaseDir);
+  await expectPortClosed(candidatePort);
+}, 30_000);

@@ -3,10 +3,14 @@
 // optionally followed by " - <date>"). Before the first release the changelog
 // has only "## [Unreleased]", and that alone is fine.
 //
+// Strict mode (installer plan, slice 12), for the release workflow: with
+// --tag <tag> the tag must be "v" followed by package.json's version, and that
+// version must have its own heading; "Unreleased" alone does not pass.
+//
 // Reads only package.json and CHANGELOG.md, uses no network, prints one plain
 // line per problem and exits 1 when there is any.
 //
-//   bun run scripts/check-release-metadata.ts [<folder>]   (default: this repository)
+//   bun run scripts/check-release-metadata.ts [<folder>] [--tag <tag>]   (default: this repository)
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -14,7 +18,11 @@ import { join, resolve } from "node:path";
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const HEADING_PATTERN = /^## \[([^\]]+)\]/gm;
 
-export function checkReleaseMetadata(packageJsonText: string, changelogText: string): string[] {
+export function checkReleaseMetadata(
+  packageJsonText: string,
+  changelogText: string,
+  options: { tag?: string } = {},
+): string[] {
   let pkg: unknown;
   try {
     pkg = JSON.parse(packageJsonText);
@@ -27,6 +35,16 @@ export function checkReleaseMetadata(packageJsonText: string, changelogText: str
     return [`package.json version "${version}" is not a version number like 1.2.3 or 1.0.0-rc.1`];
   }
   const headings = [...changelogText.matchAll(HEADING_PATTERN)].map((m) => m[1]!.trim());
+  if (options.tag !== undefined) {
+    const problems: string[] = [];
+    if (options.tag !== "v" + version) {
+      problems.push(`the tag ${JSON.stringify(options.tag)} does not name package.json's version: it must be "v${version}"`);
+    }
+    if (!headings.includes(version)) {
+      problems.push(`a release needs its own heading: CHANGELOG.md has no heading "## [${version}]"`);
+    }
+    return problems;
+  }
   if (headings.includes(version)) return [];
   // Nothing released yet: only the Unreleased section exists.
   if (headings.length > 0 && headings.every((h) => h === "Unreleased")) return [];
@@ -34,7 +52,22 @@ export function checkReleaseMetadata(packageJsonText: string, changelogText: str
 }
 
 if (import.meta.main) {
-  const root = resolve(process.argv[2] ?? join(import.meta.dir, ".."));
+  const args = process.argv.slice(2);
+  let tag: string | undefined;
+  const tagAt = args.indexOf("--tag");
+  if (tagAt !== -1) {
+    tag = args[tagAt + 1];
+    if (tag === undefined) {
+      console.error("--tag needs a value, such as --tag v1.0.0-rc.1");
+      process.exit(1);
+    }
+    args.splice(tagAt, 2);
+  }
+  if (args.length > 1 || args.some((arg) => arg.startsWith("--"))) {
+    console.error("Usage: bun run scripts/check-release-metadata.ts [<folder>] [--tag <tag>]");
+    process.exit(1);
+  }
+  const root = resolve(args[0] ?? join(import.meta.dir, ".."));
   const read = (name: string): string | null => {
     try {
       return readFileSync(join(root, name), "utf8");
@@ -48,7 +81,7 @@ if (import.meta.main) {
   if (packageJsonText === null) problems.push("package.json is missing or cannot be read");
   if (changelogText === null) problems.push("CHANGELOG.md is missing or cannot be read");
   if (packageJsonText !== null && changelogText !== null) {
-    problems.push(...checkReleaseMetadata(packageJsonText, changelogText));
+    problems.push(...checkReleaseMetadata(packageJsonText, changelogText, tag === undefined ? {} : { tag }));
   }
   for (const problem of problems) console.error(problem);
   process.exit(problems.length ? 1 : 0);

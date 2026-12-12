@@ -38,6 +38,15 @@ is interrupted, it removes only what it created (the current link, the release
 folder and the candidate's private state, and stops the service this run
 started or tried to start), never the state folder; run the same command again to retry
 with the same release id.
+
+A release archive made by scripts/build-release.ts carries MANIFEST.sha256 and
+its runtime packages in node_modules. When SOURCE_DIR holds that file, the
+driver checks every file of SOURCE_DIR against it before it creates anything,
+copies the bundled node_modules with the release, checks the copy again and
+does not run "bun install". A missing, extra or different file, or any link,
+refuses the release before anything is promoted or started. Without the file
+the driver installs the packages from the lock file, as it always has, unless
+REQUIRE_RELEASE_MANIFEST=1 is set, which refuses such a release.
 USAGE
   exit 1
 fi
@@ -143,6 +152,35 @@ for trusted_tool in \
     exit 1
   fi
 done
+
+# ── Release archive with a manifest (installer plan, slice 12) ───────────
+# Only when SOURCE_DIR holds MANIFEST.sha256 (a file, a link or anything else
+# at that name). The checker is this driver's own copy, never the incoming
+# release's. Without the file nothing below runs and the driver works as it
+# always has, unless REQUIRE_RELEASE_MANIFEST=1 says that this release must be
+# an archive with a manifest (so a manifest removed from it cannot turn it
+# into an unchecked commit archive).
+release_manifest=0
+trusted_manifest_tool="${script_dir}/release-manifest.ts"
+if [[ -e "$source_dir/MANIFEST.sha256" || -L "$source_dir/MANIFEST.sha256" ]]; then
+  release_manifest=1
+  if [[ ! -f "$trusted_manifest_tool" || -L "$trusted_manifest_tool" ]]; then
+    echo "Trusted release tool is missing or unsafe: $trusted_manifest_tool" >&2
+    exit 1
+  fi
+elif [[ "${REQUIRE_RELEASE_MANIFEST:-}" == "1" ]]; then
+  echo "Release ${release_id} refused: REQUIRE_RELEASE_MANIFEST=1, but $source_dir has no MANIFEST.sha256. Nothing was changed." >&2
+  exit 1
+fi
+
+# Exits when the folder differs from its MANIFEST.sha256 in any way. Run from
+# this driver's own folder, with no .env file loaded.
+verify_release_manifest() {
+  if ! (cd "$script_dir" && "$bun_bin" --no-env-file "$trusted_manifest_tool" verify "$1"); then
+    echo "Release ${release_id} refused: $2 does not match its MANIFEST.sha256. Nothing was promoted or started." >&2
+    exit 1
+  fi
+}
 
 is_direct_release_dir() {
   local target=$1
@@ -474,6 +512,9 @@ if [[ -e "$release_dir" || -L "$release_dir" ]]; then
   echo "Release already exists: $release_dir" >&2
   exit 1
 fi
+if (( release_manifest == 1 )); then
+  verify_release_manifest "$source_dir" "the incoming folder $source_dir"
+fi
 mkdir "$release_dir"
 release_created=1
 
@@ -494,14 +535,26 @@ rsync -a --delete \
   --exclude 'test-results' \
   "$source_dir"/ "$release_dir"/
 
+# A release archive: its bundled packages go with it (the copy above leaves
+# every node_modules out). The copy is what will run, so it is checked again:
+# a change to the incoming folder after the first check stops here.
+if (( release_manifest == 1 )); then
+  rsync -a "$source_dir/node_modules/" "$release_dir/node_modules/"
+  verify_release_manifest "$release_dir" "the copy in $release_dir"
+  echo "Release ${release_id}: every file matches its manifest; using its bundled packages, not the package registry."
+fi
+
 printf '%s\n' "$release_id" >"$release_dir/RELEASE_ID"
 chmod 600 "$release_dir/RELEASE_ID"
 
+# Without a manifest (a commit archive): install from the lock file, as always.
+if (( release_manifest == 0 )); then
 (
   cd "$release_dir"
   env -i HOME="${HOME:?}" PATH="$PATH" \
     "$bun_bin" --no-env-file install --frozen-lockfile --ignore-scripts
 )
+fi
 ln -sfn "$shared_env" "$release_dir/.env"
 
 if ss -ltnH "sport = :${candidate_port}" 2>/dev/null | grep -q .; then
