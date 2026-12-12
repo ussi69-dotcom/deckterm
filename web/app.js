@@ -5660,6 +5660,11 @@ class SettingsManager {
     // adds a person by object ID (web/users-admin.js).
     this.usersAdminSignInMode = null;
     this.usersAdminController = null;
+    // Audit S5: the "Audit trail" category, after "Users", for the same
+    // people (web/audit-trail.js; the server gates every request).
+    this.auditTrail = window.AuditTrail || null;
+    this.auditTrailVisible = false;
+    this.auditTrailController = null;
   }
 
   // The schema as this device sees it: per-device settings (the extra-keys
@@ -5693,6 +5698,10 @@ class SettingsManager {
     this.listEl = root.querySelector(".settings-list");
 
     this.searchInputEl.addEventListener("input", () => {
+      // The audit trail has its own filters; the search box is hidden there.
+      if (this.activeCategory === "Audit trail" && this.auditTrailVisible) {
+        return;
+      }
       this.query = this.searchInputEl.value || "";
       // The Users tab filters its own rows. Rendering the list again would
       // load every user and their grants again on each keystroke.
@@ -5737,6 +5746,7 @@ class SettingsManager {
     // Appended AFTER the schema-derived categories so their order/tests are
     // undisturbed; absent entirely for members/disabled/logged-out actors.
     if (this.usersAdminVisible) categories.push("Users");
+    if (this.auditTrailVisible) categories.push("Audit trail");
     if (!this.activeCategory && categories.length) {
       this.activeCategory = categories[0];
     }
@@ -5769,6 +5779,18 @@ class SettingsManager {
       this.usersAdmin?.settingsSearchLabel?.(onUsersTab) || "Search settings";
     this.searchInputEl?.setAttribute("placeholder", searchLabel);
     this.searchInputEl?.setAttribute("aria-label", searchLabel);
+
+    // The audit trail (S5) is its own panel with its own filters, so the
+    // settings search box is hidden while it shows.
+    const onAuditTab =
+      this.activeCategory === "Audit trail" && this.auditTrailVisible;
+    const searchBox = this.searchInputEl?.closest?.(".settings-search");
+    if (searchBox) searchBox.hidden = onAuditTab;
+    if (onAuditTab) {
+      this.renderSidebar();
+      this.renderAuditPanel();
+      return;
+    }
 
     // "Users" is a custom, non-schema category (B3-S5) — its panel is owned
     // by the users-admin module, not the settings-schema group/search view.
@@ -6019,6 +6041,7 @@ class SettingsManager {
   async loadUsersAdminStatus() {
     this.usersAdminVisible = false;
     this.usersAdminCurrentUser = null;
+    this.auditTrailVisible = false;
     if (!this.fetchImpl || !this.usersAdmin) return;
     try {
       const res = await this.fetchImpl("/api/foundation/status");
@@ -6029,6 +6052,9 @@ class SettingsManager {
         status?.auth?.actor?.source === "oidc" ? "oidc" : null;
       this.usersAdminVisible = Boolean(
         this.usersAdmin.shouldShowUsersCategory?.(status),
+      );
+      this.auditTrailVisible = Boolean(
+        this.auditTrail?.shouldShowAuditCategory?.(status),
       );
     } catch {
       // Non-fatal — the category is simply absent.
@@ -6052,6 +6078,21 @@ class SettingsManager {
     }
     this.usersAdminController.setFilter(this.query);
     this.usersAdminController.mount(host);
+  }
+
+  // Mounts the audit-trail controller (web/audit-trail.js), like the Users
+  // panel above. The controller keeps its filters and rows between visits.
+  renderAuditPanel() {
+    if (!this.auditTrail) return;
+    const host = document.createElement("div");
+    host.className = "audit-trail-host";
+    this.listEl.appendChild(host);
+    if (!this.auditTrailController) {
+      this.auditTrailController = new this.auditTrail.AuditTrailController({
+        fetchImpl: this.fetchImpl,
+      });
+    }
+    this.auditTrailController.mount(host);
   }
 
   async loadServerConfig() {
