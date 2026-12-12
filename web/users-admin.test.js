@@ -520,3 +520,132 @@ test("renderSessionsSection builds the list as text nodes, with End, Refresh and
   expect(empty.textContent).toContain("No sessions are running.");
   expect(empty.all().some((n) => n.getAttribute?.("role") === "alert")).toBe(true);
 });
+
+// ── Company sign-in (slice O7): adding a person by object ID ────────────────
+
+import {
+  UsersAdminController,
+  buildOidcInvitePayload,
+  inviteFormHtml,
+  isObjectId,
+} from "./users-admin.js";
+
+const OBJECT_ID = "1111aaaa-2222-4333-8444-55555555cafe";
+
+function inviteForm(values) {
+  const elements = {};
+  for (const [name, value] of Object.entries(values)) elements[name] = { value };
+  return { elements, reset() {} };
+}
+
+function recordingFetch() {
+  const calls = [];
+  const fetchImpl = async (path, init = {}) => {
+    calls.push({
+      path,
+      method: init.method || "GET",
+      body: init.body ? JSON.parse(init.body) : undefined,
+    });
+    return new Response(JSON.stringify(path === "/api/users" ? { users: [] } : {}), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  return { calls, fetchImpl };
+}
+
+test("OIDC mode shows the object ID form and rejects a non-GUID", async () => {
+  const owner = { id: "owner-1", role: "owner", disabled: false };
+  const model = buildUsersView({ currentUser: owner, users: [], signInMode: "oidc" });
+  expect(model.inviteProvider).toBe("oidc");
+  const html = usersAdminHtml(model);
+  expect(html).toContain('name="objectId"');
+  expect(html).toContain('data-invite-provider="oidc"');
+  expect(html).toContain("Add person");
+  // No Cloudflare fields: the issuer is the server's configured one.
+  expect(html).not.toContain('name="provider"');
+  expect(html).not.toContain('name="issuer"');
+  expect(html).not.toContain('name="subject"');
+  // The role choice follows the same owner rule as before.
+  expect(html).toContain('<option value="admin">admin</option>');
+  const asAdmin = usersAdminHtml(
+    buildUsersView({ currentUser: { id: "a", role: "admin", disabled: false }, signInMode: "oidc" }),
+  );
+  expect(asAdmin).not.toContain('<option value="admin">admin</option>');
+
+  expect(isObjectId(OBJECT_ID)).toBe(true);
+  expect(isObjectId(OBJECT_ID.toUpperCase())).toBe(true);
+  for (const bad of ["", "not-a-guid", `{${OBJECT_ID}}`, `oid:${OBJECT_ID}`, OBJECT_ID.slice(1), `${OBJECT_ID}x`, null]) {
+    expect(isObjectId(bad)).toBe(false);
+  }
+  expect(buildOidcInvitePayload({ objectId: "  " })).toEqual({ ok: false, reason: "object_id_required" });
+  expect(buildOidcInvitePayload({ objectId: "jane@example.com" })).toEqual({
+    ok: false,
+    reason: "object_id_invalid",
+  });
+  expect(buildOidcInvitePayload({ objectId: ` ${OBJECT_ID} `, role: "admin", email: "", displayName: " Jane " })).toEqual({
+    ok: true,
+    payload: { provider: "oidc", objectId: OBJECT_ID, email: undefined, displayName: "Jane", role: "admin" },
+  });
+
+  // The controller refuses a non-GUID before sending anything.
+  const refused = recordingFetch();
+  const controller = new UsersAdminController({
+    fetchImpl: refused.fetchImpl,
+    currentUser: owner,
+    signInMode: "oidc",
+  });
+  await controller.handleInvite(inviteForm({ objectId: "not-a-guid", role: "member" }));
+  expect(refused.calls).toEqual([]);
+  expect(controller.error).toBe("object_id_invalid");
+  const shown = usersAdminHtml(model, { error: controller.error });
+  expect(shown).toContain("That is not an object ID");
+  expect(shown).not.toContain(">object_id_invalid<");
+
+  // A GUID is sent as provider oidc with the object ID and the role.
+  const sent = recordingFetch();
+  const adding = new UsersAdminController({
+    fetchImpl: sent.fetchImpl,
+    getCurrentUser: () => owner,
+    getSignInMode: () => "oidc",
+  });
+  await adding.handleInvite(inviteForm({ objectId: OBJECT_ID, role: "member", email: "", displayName: "" }));
+  expect(sent.calls[0]).toEqual({
+    path: "/api/users",
+    method: "POST",
+    body: { provider: "oidc", objectId: OBJECT_ID, role: "member" },
+  });
+  expect(adding.error).toBe(null);
+});
+
+test("Cloudflare mode form unchanged", async () => {
+  const owner = { id: "owner-1", role: "owner", disabled: false };
+  const before = buildUsersView({ currentUser: owner, users: [] });
+  expect(before.inviteProvider).toBe("cloudflare_access");
+  for (const signInMode of [undefined, null, "cloudflare_access", "OIDC", "tunnel"]) {
+    const model = buildUsersView({ currentUser: owner, users: [], signInMode });
+    expect(model.inviteProvider).toBe("cloudflare_access");
+    expect(inviteFormHtml(model)).toBe(inviteFormHtml(before));
+  }
+  const html = inviteFormHtml(before);
+  expect(html).toContain('name="provider" class="users-admin-input" value="cloudflare_access" readonly');
+  expect(html).toContain('name="issuer"');
+  expect(html).toContain('name="subject"');
+  expect(html).not.toContain('name="objectId"');
+  expect(html).toContain("Invite user");
+
+  const { calls, fetchImpl } = recordingFetch();
+  const controller = new UsersAdminController({
+    fetchImpl,
+    currentUser: owner,
+    document: { contains: () => true },
+  });
+  await controller.handleInvite(
+    inviteForm({ issuer: " team ", subject: " sub-1 ", email: "", displayName: "", role: "member" }),
+  );
+  expect(calls[0]).toEqual({
+    path: "/api/users",
+    method: "POST",
+    body: { provider: "cloudflare_access", issuer: "team", subject: "sub-1", role: "member" },
+  });
+});

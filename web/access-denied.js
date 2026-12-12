@@ -5,8 +5,8 @@
 // an access denial so callers keep their own error formatting.
 //
 // `action` names what the person can do about it: "setup" (Open Setup),
-// "finish-setup" (become the first owner), "retry", "reload" (sign in again)
-// or null. `context.status` is the HTTP status: a 401 often arrives as a bare
+// "finish-setup" (become the first owner), "retry", "reload" (sign in again),
+// "signin" (company sign-in: the session ended, sign in again) or null. `context.status` is the HTTP status: a 401 often arrives as a bare
 // text body, and 429 bodies carry no reason field, only the server's words.
 function describeAccessDenied(payload, context = {}) {
   const status = Number(context?.status) || 0;
@@ -53,6 +53,31 @@ function describeAccessDenied(payload, context = {}) {
         code: "no_matching_root",
       };
     }
+    // Company sign-in (docs/plans/2026-12-12-company-sign-in-oidc.md, slice
+    // O7): the reasons the sign-in routes and the users API answer with.
+    case "signin_required":
+      return SIGNIN_ENDED;
+    case "not_invited":
+      return {
+        text: "You signed in, but you do not have a DeckTerm account yet. Send your object ID to the DeckTerm owner; once they add you, sign in again.",
+        showSetupCta: false,
+        action: null,
+        code: "not_invited",
+      };
+    case "user_disabled":
+      return {
+        text: "Your DeckTerm account is turned off. Ask the DeckTerm owner to turn it on again, then sign in again.",
+        showSetupCta: false,
+        action: null,
+        code: "user_disabled",
+      };
+    case "team_requires_isolation":
+      return {
+        text: "This server keeps everyone under one Unix account, so it does not add more people. The administrator can switch on per-user isolation, or declare a trusted team (DECKTERM_TRUSTED_TEAM=1).",
+        showSetupCta: false,
+        action: null,
+        code: "team_requires_isolation",
+      };
     case "bootstrap_required":
       return {
         text: "This server is not set up yet: nobody has become its owner (bootstrap). Finish setup to become the owner, then try again.",
@@ -87,6 +112,15 @@ function describeAccessDenied(payload, context = {}) {
   }
 }
 
+// Company sign-in: the sign-in session ended (signed out, idle, expired or
+// turned off). The terminals keep running; signing in again re-attaches them.
+const SIGNIN_ENDED = Object.freeze({
+  text: "Your sign-in has ended. Your terminals keep running on the server; sign in again to go on where you left off.",
+  showSetupCta: false,
+  action: "signin",
+  code: "signin_required",
+});
+
 // 401: the server found no identity on the request (no Cloudflare Access
 // token, an expired one, or a publish mode that cannot sign anyone in).
 // The reason code, when the body has one, is what an administrator searches
@@ -96,6 +130,7 @@ function describeSignInFailure(payload) {
     payload && typeof payload === "object" && typeof payload.reason === "string"
       ? payload.reason.trim()
       : "";
+  if (reason === "signin_required") return SIGNIN_ENDED;
   const code = reason ? ` (reason: ${reason})` : "";
   return {
     text:
@@ -167,7 +202,10 @@ function planRefusalNotice({
   if (denial) {
     if (denial.action === "finish-setup" && setupCardShowing) return null;
     return {
-      kind: denial.action === "finish-setup" ? "warning" : "error",
+      kind:
+        denial.action === "finish-setup" || denial.action === "signin"
+          ? "warning"
+          : "error",
       title: heading,
       body: denial.text,
       action: denial.action || null,

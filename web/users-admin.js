@@ -128,12 +128,15 @@ function buildUserRowView(user, currentUser, grants) {
 
 // Top-level view model: { currentUser, users, grantsByUser } -> a render-ready
 // structure. Pure — no DOM, no fetch. `grantsByUser` maps userId -> grant[].
-function buildUsersView({ currentUser, users, grantsByUser } = {}) {
+// `signInMode` "oidc" (company sign-in, reported by the server) switches the
+// invite form to adding a person by their Entra object ID.
+function buildUsersView({ currentUser, users, grantsByUser, signInMode } = {}) {
   const list = Array.isArray(users) ? users : [];
   const isOwner = currentUser?.role === "owner";
   return {
     isOwner,
     canInvite: Boolean(currentUser),
+    inviteProvider: signInMode === "oidc" ? "oidc" : "cloudflare_access",
     // The admin role option is owner-only (plan §7): non-owner admins can
     // only invite members.
     inviteRoleOptions: isOwner ? ["member", "admin"] : ["member"],
@@ -146,11 +149,64 @@ function buildUsersView({ currentUser, users, grantsByUser } = {}) {
 
 // ── Pure HTML renderers (DOM-free, unit-tested via string assertions) ───────
 
+// Company sign-in (design 6.3): a person is added by their Entra object ID,
+// a GUID. The server checks it again; this only refuses a typo before sending.
+const OBJECT_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isObjectId(value) {
+  return typeof value === "string" && OBJECT_ID_PATTERN.test(value.trim());
+}
+
+// The POST /api/users body for adding a person in company sign-in mode, or
+// { ok: false, reason } when the object ID is missing or not a GUID. The
+// issuer is never sent: the server uses its configured one.
+function buildOidcInvitePayload(fields = {}) {
+  const text = (value) => (typeof value === "string" ? value.trim() : "");
+  const objectId = text(fields.objectId);
+  if (!objectId) return { ok: false, reason: "object_id_required" };
+  if (!isObjectId(objectId)) return { ok: false, reason: "object_id_invalid" };
+  return {
+    ok: true,
+    payload: {
+      provider: "oidc",
+      objectId,
+      email: text(fields.email) || undefined,
+      displayName: text(fields.displayName) || undefined,
+      role: text(fields.role) || "member",
+    },
+  };
+}
+
+function oidcInviteFormHtml(roleOptions) {
+  return `
+    <form class="users-admin-invite" data-users-admin-form="invite" data-invite-provider="oidc">
+      <h3 class="users-admin-section-title">Add a person</h3>
+      <p class="users-admin-sessions-intro">Ask the person to sign in once: the page that says they are not invited shows their object ID with a Copy button. It is also in the Microsoft Entra admin center.</p>
+      <div class="users-admin-invite-grid">
+        <label class="users-admin-field users-admin-field-wide">Object ID
+          <input type="text" name="objectId" class="users-admin-input" placeholder="00000000-0000-0000-0000-000000000000" autocomplete="off" spellcheck="false" required />
+        </label>
+        <label class="users-admin-field">Email
+          <input type="email" name="email" class="users-admin-input" />
+        </label>
+        <label class="users-admin-field">Display name
+          <input type="text" name="displayName" class="users-admin-input" />
+        </label>
+        <label class="users-admin-field">Role
+          <select name="role" class="users-admin-input">${roleOptions}</select>
+        </label>
+      </div>
+      <button type="submit" class="users-admin-btn primary">Add person</button>
+    </form>`;
+}
+
 function inviteFormHtml(model) {
   if (!model.canInvite) return "";
   const roleOptions = model.inviteRoleOptions
     .map((r) => `<option value="${esc(r)}">${esc(r)}</option>`)
     .join("");
+  if (model.inviteProvider === "oidc") return oidcInviteFormHtml(roleOptions);
   return `
     <form class="users-admin-invite" data-users-admin-form="invite">
       <h3 class="users-admin-section-title">Invite user</h3>
@@ -263,6 +319,10 @@ function userRowHtml(row) {
 const ERROR_SENTENCES = {
   team_requires_isolation:
     "This server keeps everyone under one Unix account, so it does not add more people. The administrator can switch on per-user isolation, or declare a trusted team (DECKTERM_TRUSTED_TEAM=1).",
+  object_id_required:
+    "Enter the person's object ID: a GUID such as 1111aaaa-2222-4333-8444-55555555cafe.",
+  object_id_invalid:
+    "That is not an object ID. An object ID is a GUID such as 1111aaaa-2222-4333-8444-55555555cafe; copy it from the person's 'not invited' page.",
 };
 
 // Top-level panel renderer: view model (from buildUsersView) + transient
@@ -672,6 +732,11 @@ class UsersAdminController {
       typeof options.getCurrentUser === "function"
         ? options.getCurrentUser
         : () => options.currentUser || null;
+    // "oidc" when the server reports company sign-in, else null.
+    this.getSignInModeFn =
+      typeof options.getSignInMode === "function"
+        ? options.getSignInMode
+        : () => options.signInMode || null;
 
     this.root = null;
     this.container = null;
@@ -695,6 +760,10 @@ class UsersAdminController {
 
   get currentUser() {
     return this.getCurrentUserFn();
+  }
+
+  get signInMode() {
+    return this.getSignInModeFn();
   }
 
   // ── Lifecycle ──────────────────────────────────────────────────────────────
@@ -848,6 +917,7 @@ class UsersAdminController {
       currentUser: this.currentUser,
       users: this.users,
       grantsByUser: this.grantsByUser,
+      signInMode: this.signInMode,
     });
     (this.usersEl || this.root).innerHTML = usersAdminHtml(model, {
       loading: this.loading,
@@ -993,6 +1063,23 @@ class UsersAdminController {
 
   async handleInvite(form) {
     const els = form.elements;
+    if (this.signInMode === "oidc") {
+      const built = buildOidcInvitePayload({
+        objectId: els.objectId?.value,
+        email: els.email?.value,
+        displayName: els.displayName?.value,
+        role: els.role?.value,
+      });
+      if (!built.ok) {
+        // Refused before sending: nothing reaches the server.
+        this.error = built.reason;
+        this.render();
+        return;
+      }
+      await this.runAction(() => inviteUser(this.fetchImpl, built.payload));
+      if (this.doc?.contains?.(form) === false || !this.error) form.reset?.();
+      return;
+    }
     const payload = {
       provider: "cloudflare_access",
       issuer: els.issuer?.value?.trim() || "",
@@ -1026,6 +1113,8 @@ const UsersAdminModule = {
   buildUserRowView,
   buildUsersView,
   inviteFormHtml,
+  isObjectId,
+  buildOidcInvitePayload,
   grantsSectionHtml,
   userRowHtml,
   usersAdminHtml,
@@ -1059,6 +1148,8 @@ if (typeof exports !== "undefined") {
   exports.buildUserRowView = buildUserRowView;
   exports.buildUsersView = buildUsersView;
   exports.inviteFormHtml = inviteFormHtml;
+  exports.isObjectId = isObjectId;
+  exports.buildOidcInvitePayload = buildOidcInvitePayload;
   exports.grantsSectionHtml = grantsSectionHtml;
   exports.userRowHtml = userRowHtml;
   exports.usersAdminHtml = usersAdminHtml;

@@ -291,3 +291,64 @@ test("describeAccessDenied explains foreign_person_terminal without a Setup acti
   expect(notice.action).toBe(null);
   expect(notice.key).toBe("refusal:foreign_person_terminal");
 });
+
+// Company sign-in (slice O7): one plain sentence per new reason.
+
+test("signin_required: the sign-in ended, terminals keep running, the action is Sign in again", () => {
+  const payload = { error: "Sign-in required", reason: "signin_required" };
+  for (const out of [
+    describeAccessDenied(payload, { status: 401 }),
+    describeAccessDenied(payload),
+  ]) {
+    expect(out.text).toContain("Your sign-in has ended");
+    expect(out.text).toContain("keep running");
+    expect(out.action).toBe("signin");
+    expect(out.showSetupCta).toBe(false);
+    expect(out.code).toBe("signin_required");
+    expect(out.text).not.toContain("signin_required");
+  }
+  const notice = planRefusalNotice({ title: "Couldn't open a terminal", status: 401, payload });
+  expect(notice.action).toBe("signin");
+  expect(notice.kind).toBe("warning");
+  expect(notice.key).toBe("refusal:signin_required");
+  // Another 401 reason keeps the old wording and the reload.
+  expect(
+    describeAccessDenied({ reason: "cloudflare_access_required" }, { status: 401 }).action,
+  ).toBe("reload");
+});
+
+test("not_invited: send your object ID to the owner, then sign in again", () => {
+  const out = describeAccessDenied({ reason: "not_invited" }, { status: 403 });
+  expect(out.text).toContain("do not have a DeckTerm account");
+  expect(out.text).toContain("object ID");
+  expect(out.text).toContain("sign in again");
+  expect(out.action).toBe(null);
+  expect(out.showSetupCta).toBe(false);
+  expect(out.code).toBe("not_invited");
+});
+
+test("user_disabled: the account is turned off, ask the owner", () => {
+  const out = describeAccessDenied({ reason: "user_disabled" }, { status: 403 });
+  expect(out.text).toContain("turned off");
+  expect(out.text).toContain("owner");
+  expect(out.action).toBe(null);
+  expect(out.code).toBe("user_disabled");
+});
+
+test("team_requires_isolation: explained in words, with the setting that lifts it", () => {
+  const out = describeAccessDenied(
+    { error: "team_requires_isolation", reason: "team_requires_isolation" },
+    { status: 409 },
+  );
+  expect(out.text).toContain("one Unix account");
+  expect(out.text).toContain("DECKTERM_TRUSTED_TEAM=1");
+  expect(out.action).toBe(null);
+  expect(out.code).toBe("team_requires_isolation");
+  const notice = planRefusalNotice({
+    title: "Couldn't add the person",
+    status: 409,
+    payload: { error: "team_requires_isolation", reason: "team_requires_isolation" },
+  });
+  expect(notice.body).toBe(out.text);
+  expect(notice.key).toBe("refusal:team_requires_isolation");
+});

@@ -11323,6 +11323,11 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   color: var(--text-secondary);
 }
 
+/* A field whose value is long (an object ID is 36 characters): the whole row. */
+.users-admin-field-wide {
+  grid-column: 1 / -1;
+}
+
 .users-admin-input {
   font-size: 13px;
   color: var(--text-primary);

@@ -119,3 +119,163 @@ test("terminal listed in the catalog but ended is gone, not blocked", () => {
     }),
   ).toBe("gone");
 });
+
+// Company sign-in, slice O7: a socket closed because the sign-in ended stops
+// reconnecting; a failed connect asks /api/auth/me once before deciding.
+import { classifySocketClose } from "./reconnect-classify";
+
+test("close code 4401 is blocked: sign in again, no reconnect", () => {
+  for (const opened of [true, false]) {
+    for (const companySignIn of [true, false]) {
+      expect(classifySocketClose({ code: 4401, opened, companySignIn })).toBe(
+        "signin",
+      );
+    }
+  }
+});
+
+test("1006 then /api/auth/me 401 is blocked, 1006 then 200 reconnects", () => {
+  const failedConnect = { code: 1006, opened: false, companySignIn: true };
+  // First the one question to the server, then its answer decides.
+  expect(classifySocketClose(failedConnect)).toBe("probe");
+  expect(classifySocketClose({ ...failedConnect, authMeStatus: 401 })).toBe(
+    "signin",
+  );
+  expect(classifySocketClose({ ...failedConnect, authMeStatus: 200 })).toBe(
+    "retry",
+  );
+  // No answer or a server error is not proof of an ended sign-in.
+  for (const authMeStatus of [0, 403, 500, 502]) {
+    expect(classifySocketClose({ ...failedConnect, authMeStatus })).toBe(
+      "retry",
+    );
+  }
+});
+
+test("without company sign-in, or for a socket that had opened, a close reconnects as before", () => {
+  expect(
+    classifySocketClose({ code: 1006, opened: false, companySignIn: false }),
+  ).toBe("retry");
+  expect(
+    classifySocketClose({ code: 1006, opened: true, companySignIn: true }),
+  ).toBe("retry");
+  for (const code of [1000, 1001, 1011, 1012, undefined]) {
+    expect(
+      classifySocketClose({ code, opened: false, companySignIn: true }),
+    ).toBe("retry");
+  }
+});
+
+// The real ReconnectingWebSocket from app.js (evaluated with stubs, the way
+// web/scroll-indicator.test.js does): what it does with these decisions.
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import * as ReconnectClassifyModule from "./reconnect-classify";
+
+function loadReconnectingWebSocket(fetchStub) {
+  const source = readFileSync(join(import.meta.dir, "app.js"), "utf8");
+  const start = source.indexOf("class ReconnectingWebSocket {");
+  const end = source.indexOf("\nclass ", start + 1);
+  class Socket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    static made = [];
+    constructor(url) {
+      this.url = url;
+      this.readyState = Socket.CONNECTING;
+      Socket.made.push(this);
+    }
+    send() {}
+    close() {
+      this.readyState = Socket.CLOSED;
+    }
+    open() {
+      this.readyState = Socket.OPEN;
+      this.onopen?.();
+    }
+    closeWith(code) {
+      this.readyState = Socket.CLOSED;
+      this.onclose?.({ code, reason: "" });
+    }
+  }
+  const Rws = new Function(
+    "window",
+    "WebSocket",
+    "fetch",
+    `${source.slice(start, end)}\nreturn ReconnectingWebSocket;`,
+  )({ ReconnectClassify: ReconnectClassifyModule }, Socket, fetchStub);
+  return { Rws, Socket };
+}
+
+function openTerminalSocket({ companySignIn, authMeStatus }) {
+  const asked = [];
+  const fetchStub = async (url) => {
+    asked.push(String(url));
+    if (authMeStatus === "offline") throw new TypeError("network down");
+    return new Response("{}", { status: authMeStatus });
+  };
+  const { Rws, Socket } = loadReconnectingWebSocket(fetchStub);
+  const statuses = [];
+  const rws = new Rws("ws://h/ws/terminals/t1?clientId=c", "t1", {
+    onMessage: () => {},
+    onStatusChange: (status) => statuses.push(status),
+    isCompanySignIn: () => companySignIn,
+  });
+  rws.startHeartbeat = () => {};
+  return { rws, Socket, statuses, asked };
+}
+
+test("app.js: a socket closed with 4401 stops reconnecting and asks nothing", async () => {
+  const { rws, Socket, statuses, asked } = openTerminalSocket({
+    companySignIn: true,
+    authMeStatus: 200,
+  });
+  Socket.made[0].open();
+  Socket.made[0].closeWith(4401);
+  await Bun.sleep(5);
+  expect(statuses.at(-1)).toBe("signin_required");
+  expect(statuses).not.toContain("reconnecting");
+  expect(asked).toEqual([]);
+  expect(Socket.made).toHaveLength(1);
+  expect(rws.reconnectTimer).toBe(null);
+  rws.close();
+});
+
+test("app.js: a failed connect asks /api/auth/me once; 401 stops, 200 reconnects", async () => {
+  const ended = openTerminalSocket({ companySignIn: true, authMeStatus: 401 });
+  ended.Socket.made[0].closeWith(1006);
+  await Bun.sleep(5);
+  expect(ended.asked).toEqual(["/api/auth/me"]);
+  expect(ended.statuses).toEqual(["signin_required"]);
+  expect(ended.rws.reconnectTimer).toBe(null);
+  ended.rws.close();
+
+  for (const authMeStatus of [200, 500, "offline"]) {
+    const live = openTerminalSocket({ companySignIn: true, authMeStatus });
+    live.Socket.made[0].closeWith(1006);
+    await Bun.sleep(5);
+    expect(live.asked).toEqual(["/api/auth/me"]);
+    expect(live.statuses).toEqual(["reconnecting"]);
+    expect(live.rws.reconnectTimer).not.toBe(null);
+    live.rws.close();
+  }
+});
+
+test("app.js: without company sign-in, or after a dropped open socket, nothing is asked", async () => {
+  const plain = openTerminalSocket({ companySignIn: false, authMeStatus: 401 });
+  plain.Socket.made[0].closeWith(1006);
+  await Bun.sleep(5);
+  expect(plain.asked).toEqual([]);
+  expect(plain.statuses).toEqual(["reconnecting"]);
+  plain.rws.close();
+
+  const dropped = openTerminalSocket({ companySignIn: true, authMeStatus: 401 });
+  dropped.Socket.made[0].open();
+  dropped.Socket.made[0].closeWith(1006);
+  await Bun.sleep(5);
+  expect(dropped.asked).toEqual([]);
+  expect(dropped.statuses.at(-1)).toBe("reconnecting");
+  dropped.rws.close();
+});
