@@ -38,11 +38,11 @@ import { isLoopbackBindHost, type StartupProblem } from "../startup-config";
 type OidcEnv = Record<string, string | undefined>;
 
 /**
- * False until the sign-in routes exist (slice O5 flips it). Until then a
- * server started with DECKTERM_OIDC_REQUIRED=1 refuses to start even with a
+ * True since the sign-in routes exist (slice O5b). While it was false, a
+ * server started with DECKTERM_OIDC_REQUIRED=1 refused to start even with a
  * correct configuration, because it could sign nobody in.
  */
-export const OIDC_SIGN_IN_READY = false;
+export const OIDC_SIGN_IN_READY = true;
 
 /** The claim that identifies a person; version 1 uses Entra's object ID. */
 export const OIDC_SUBJECT_CLAIM = "oid";

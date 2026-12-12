@@ -27,8 +27,9 @@
 // timeout and a response-size bound. Discovery is cached for a bounded time.
 // Keys: see completeCallback (library cache plus one cap added here).
 //
-// No route uses this module yet (slice O5 will); backend/server.ts must not
-// import it before then (backend/services/oidc-client.test.ts checks).
+// backend/server.ts makes one client at start-up and hands it to the sign-in
+// routes (slice O5b); the routes module itself does not import this file
+// (backend/services/oidc-client.test.ts checks).
 
 import * as oauth from "oauth4webapi";
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -190,6 +191,8 @@ export type OidcClient = {
     callback: URL | string,
     transaction: OidcLoginTransaction,
   ): Promise<OidcCallbackResult>;
+  /** The issuer's sign-out address (design 5.5), or null. */
+  signOutUrl(postLogoutRedirectUri: string): Promise<string | null>;
 };
 
 function fail(reason: OidcFailureReason): OidcFailure {
@@ -696,5 +699,23 @@ export function createOidcClient(
     }
   }
 
-  return { startSignIn, completeCallback };
+  /**
+   * The issuer's end_session_endpoint with post_logout_redirect_uri (design
+   * 5.5; no id_token_hint, because no token is kept), or null when discovery
+   * fails or names no such address on the issuer's own origin. Sign-out has
+   * already happened on DeckTerm's side when this is asked.
+   */
+  async function signOutUrl(postLogoutRedirectUri: string): Promise<string | null> {
+    try {
+      const as = await discover();
+      if (!sameOriginEndpoint(as.end_session_endpoint, issuerUrl.origin)) return null;
+      const url = new URL(as.end_session_endpoint!);
+      url.searchParams.set("post_logout_redirect_uri", postLogoutRedirectUri);
+      return url.href;
+    } catch {
+      return null;
+    }
+  }
+
+  return { startSignIn, completeCallback, signOutUrl };
 }

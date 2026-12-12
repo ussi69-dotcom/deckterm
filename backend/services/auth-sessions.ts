@@ -663,31 +663,47 @@ export type ConsumeLoginTransactionResult =
       transaction: LoginTransactionValues;
       returnTo: string | null;
     }>
-  | Readonly<{ ok: false; reason: "not_found" | "expired" | "config_changed" }>;
+  | Readonly<{
+      ok: false;
+      reason: "not_found" | "state_invalid" | "expired" | "config_changed";
+    }>;
 
 /**
  * Takes a sign-in in progress for the callback (design 5.2 step 3). One
- * DELETE ... RETURNING removes the row and hands back its values, so only one
- * caller ever gets them; a replay finds nothing. The row is gone whatever
- * happens next; an expired row or one from another configuration is then
- * refused.
+ * DELETE ... RETURNING removes the row and hands back its values only when
+ * both the handle (from the browser's cookie) and the state (from the
+ * issuer's answer) match, so only one caller ever gets them and a replay
+ * finds nothing. A handle whose row holds another state is refused as
+ * state_invalid and its row is left as it is: another tab's sign-in, or a
+ * callback address made up by someone else, does not end the sign-in in
+ * progress (review R3, F6). Once taken, the row is gone whatever happens
+ * next; an expired row or one from another configuration is then refused.
  */
 export function consumeLoginTransaction(
   db: Database,
   handle: string,
-  opts: { now: Date; fingerprint: string },
+  opts: { now: Date; fingerprint: string; state: string | null | undefined },
 ): ConsumeLoginTransactionResult {
   const now = millis(opts.now);
   const fingerprint = requireFingerprint(opts.fingerprint);
   if (typeof handle !== "string" || !HANDLE.test(handle)) {
     return { ok: false, reason: "not_found" };
   }
+  const hash = hashHandle(handle);
+  const state = opts.state;
+  if (typeof state !== "string" || !RANDOM_VALUE.test(state)) {
+    return db
+      .query("SELECT 1 FROM oidc_login_transactions WHERE handle_hash = ?")
+      .get(hash)
+      ? { ok: false, reason: "state_invalid" }
+      : { ok: false, reason: "not_found" };
+  }
   const row = db
     .query(
-      `DELETE FROM oidc_login_transactions WHERE handle_hash = ?
+      `DELETE FROM oidc_login_transactions WHERE handle_hash = ? AND state = ?
        RETURNING state, nonce, code_verifier, return_to, config_fingerprint, expires_at`,
     )
-    .get(hashHandle(handle)) as {
+    .get(hash, state) as {
     state: string;
     nonce: string;
     code_verifier: string;
@@ -695,7 +711,13 @@ export function consumeLoginTransaction(
     config_fingerprint: string;
     expires_at: number;
   } | null;
-  if (!row) return { ok: false, reason: "not_found" };
+  if (!row) {
+    return db
+      .query("SELECT 1 FROM oidc_login_transactions WHERE handle_hash = ?")
+      .get(hash)
+      ? { ok: false, reason: "state_invalid" }
+      : { ok: false, reason: "not_found" };
+  }
   if (Number(row.expires_at) <= now) return { ok: false, reason: "expired" };
   if (row.config_fingerprint !== fingerprint) {
     return { ok: false, reason: "config_changed" };

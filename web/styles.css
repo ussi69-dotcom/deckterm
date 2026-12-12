@@ -11966,3 +11966,119 @@ body.touch-input-mode.chrome-mobile .xterm .xterm-helper-textarea {
   }
 }
 /* ===== end M0 TOUCH FOCUS ===== */
+
+/* =============================================================================
+   SIGN-IN PAGES (company sign-in, slice O5b): web/signin.html and the pages
+   the server renders for /auth/* (backend/services/oidc-routes.ts). Plain and
+   calm: the app's tokens and its .btn, no new colours, no animation.
+   ============================================================================= */
+
+.signin-body {
+  height: auto;
+  min-height: 100vh;
+  overflow: auto;
+}
+
+.signin-page {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  padding: var(--space-6);
+}
+
+.signin-card {
+  width: 100%;
+  max-width: 460px;
+  padding: var(--space-8);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.signin-card [hidden] {
+  display: none;
+}
+
+.signin-card h1 {
+  margin: 0 0 var(--space-4);
+  font: var(--type-heading) var(--font-ui);
+  font-weight: var(--weight-strong);
+  color: var(--text);
+}
+
+.signin-card p {
+  margin: 0 0 var(--space-4);
+  font: var(--type-body) var(--font-ui);
+  color: var(--text);
+}
+
+.signin-card code {
+  font-family: var(--font-mono, monospace);
+  word-break: break-all;
+}
+
+/* The object ID a person sends to the owner: one line of its own, never cut
+   in the middle on a desktop, and one click selects all of it. */
+.signin-card #signin-object-id {
+  display: block;
+  margin: var(--space-2) 0;
+  font: var(--type-small) var(--font-mono, monospace);
+  word-break: normal;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.signin-card .signin-note {
+  margin-left: var(--space-2);
+  font: var(--type-small) var(--font-ui);
+  color: var(--secondary);
+}
+
+.signin-card .signin-note:empty {
+  display: none;
+}
+
+.signin-card .signin-actions {
+  margin: var(--space-6) 0 0;
+}
+
+@media (max-width: 480px) {
+  .signin-page {
+    padding: var(--space-3);
+  }
+
+  .signin-card {
+    padding: var(--space-6);
+  }
+}
+
+.signin-card a.btn {
+  text-decoration: none;
+}
+
+.signin-bootstrap label {
+  display: block;
+  margin-bottom: var(--space-2);
+  font: var(--type-small) var(--font-ui);
+  color: var(--secondary);
+}
+
+.signin-bootstrap input {
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-0);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font: var(--type-body) var(--font-mono, monospace);
+}
+
+.signin-bootstrap input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+#signin-bootstrap-status:empty {
+  display: none;
+}

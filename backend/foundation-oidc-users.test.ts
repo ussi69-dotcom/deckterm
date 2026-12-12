@@ -3,6 +3,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { createSession } from "./services/auth-sessions";
 import {
   resolveUserForActor,
   setUserRole,
@@ -18,10 +19,11 @@ import { createTestClientCredential } from "./oidc-test-issuer";
 //
 // Foundation state is a module-level singleton in server.ts, so this file runs
 // as its own chained `bun test` call. It pins every variable it depends on:
-// the parent shell and the repository's .env must not leak in. No sign-in route
-// exists yet (slice O5), so the one HTTP-reachable actor is the legacy_dev
-// "anonymous" user, bootstrapped as the owner while company sign-in is not
-// requested; its role is toggled with setUserRole for the admin case.
+// the parent shell and the repository's .env must not leak in. The app is built
+// in OIDC mode, so every request's actor comes from a server-side session
+// (slice O5): the owner is made by bootstrap through a waiting session made by
+// the session store, as the sign-in callback makes it, and its role is toggled
+// with setUserRole for the admin case.
 
 const TENANT = "0a1b2c3d-0000-4000-8000-00000000c0de";
 const CLIENT = "6a1b2c3d-0000-4000-8000-000000000001";
@@ -30,6 +32,8 @@ const ISSUER = `https://login.microsoftonline.com/${TENANT}/v2.0`;
 const OID_A = "1111aaaa-2222-4333-8444-55555555cafe";
 const OID_B = "66666666-7777-4888-8999-aaaaaaaaaaaa";
 const OID_C = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
+const OID_OWNER = "eeeeeeee-cccc-4ddd-8eee-ffffffffffff";
+const SESSION_COOKIE = "__Host-deckterm_session";
 
 const PINNED_PREFIXES = ["DECKTERM_OIDC_", "DECKTERM_SESSION_", "CF_ACCESS_"];
 const PINNED_KEYS = [
@@ -55,6 +59,10 @@ let app: { fetch: (req: Request) => Response | Promise<Response> };
 let loadOidcSignInConfig: (
   env?: Record<string, string | undefined>,
 ) => Promise<unknown>;
+let fingerprint: string;
+/** The owner's session handle and user id, from the bootstrap test. */
+let ownerHandle = "";
+let ownerId = "";
 
 function openDb(): Database {
   return new Database(join(stateDir, "deckterm.db"));
@@ -89,7 +97,10 @@ async function addPerson(body: Record<string, unknown>) {
   const res = await app.fetch(
     new Request("http://deckterm.test/api/users", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        cookie: `${SESSION_COOKIE}=${ownerHandle}`,
+      },
       body: JSON.stringify({ provider: "oidc", role: "member", ...body }),
     }),
   );
@@ -139,9 +150,20 @@ beforeAll(async () => {
   process.env.SHELL = "/bin/bash";
 
   const serverModule = await import("./server");
-  app = serverModule.createWebApp();
   loadOidcSignInConfig = serverModule.loadOidcSignInConfig;
-  await app.fetch(new Request("http://deckterm.test/api/foundation/status"));
+  // OIDC mode before the app is built: every actor comes from a session.
+  requestCompanySignIn(true);
+  const config = (await loadOidcSignInConfig(oidcEnv)) as { fingerprint: string } | null;
+  if (!config) throw new Error("the OIDC test configuration did not validate");
+  fingerprint = config.fingerprint;
+  app = serverModule.createWebApp();
+  // Opens the foundation state (and writes the setup token) through a
+  // request that reaches the session lookup.
+  await app.fetch(
+    new Request("http://deckterm.test/api/foundation/status", {
+      headers: { cookie: `${SESSION_COOKIE}=${"A".repeat(43)}` },
+    }),
+  );
 });
 
 afterAll(async () => {
@@ -182,26 +204,50 @@ test("a request cannot claim to be an oidc actor: in OIDC mode a forged bootstra
       },
     ),
   );
-  expect(res.status).toBe(403);
+  // No server-side session: refused by the session gate.
+  expect(res.status).toBe(401);
   expect(userCount()).toBe(0);
   // Refused before the token was read: it is still there.
   expect((await readFile(tokenPath, "utf8")).trim()).toBe(token);
 });
 
-test("bootstrap the owner ('anonymous') while company sign-in is not requested", async () => {
-  requestCompanySignIn(false);
+test("bootstrap the owner through a signed-in waiting session", async () => {
   const token = (
     await readFile(join(stateDir, "bootstrap-token"), "utf8")
   ).trim();
+  const db = openDb();
+  let waiting = "";
+  try {
+    const created = createSession(db, {
+      userId: null,
+      identity: { provider: "oidc", issuer: ISSUER, subject: `oid:${OID_OWNER}` },
+      email: "owner@example.test",
+      fingerprint,
+      now: new Date(),
+    });
+    if (!created.ok) throw new Error(`session refused: ${created.reason}`);
+    waiting = created.handle;
+  } finally {
+    db.close();
+  }
   const res = await app.fetch(
     new Request("http://deckterm.test/api/bootstrap", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        cookie: `${SESSION_COOKIE}=${waiting}`,
+      },
       body: JSON.stringify({ token }),
     }),
   );
   expect(res.status).toBe(200);
-  requestCompanySignIn(true);
+  ownerId = ((await res.json()) as any).user.id;
+  // The owner's new session replaces the waiting one.
+  const header = res.headers
+    .getSetCookie()
+    .find((value) => value.startsWith(`${SESSION_COOKIE}=`));
+  ownerHandle = (header ?? "").split(";")[0].slice(SESSION_COOKIE.length + 1);
+  expect(ownerHandle).toMatch(/^[A-Za-z0-9_-]{43}$/);
 });
 
 test("owner adds a member by object ID", async () => {
@@ -252,7 +298,7 @@ test("owner adds a member by object ID", async () => {
       body.user.id,
     );
     expect(audit.length).toBe(1);
-    expect(audit[0].actor_user_id).toBe("anonymous");
+    expect(audit[0].actor_user_id).toBe(ownerId);
     expect(JSON.parse(audit[0].data_json)).toEqual({
       provider: "oidc",
       issuer: ISSUER,
@@ -272,7 +318,7 @@ test("owner adds a member by object ID", async () => {
 test("admin cannot add an admin (and can add a member)", async () => {
   process.env.DECKTERM_TRUSTED_TEAM = "1";
   const db = openDb();
-  setUserRole(db, { userId: "anonymous", role: "admin" });
+  setUserRole(db, { userId: ownerId, role: "admin" });
   try {
     const before = userCount();
     const admin = await addPerson({ objectId: OID_B, role: "admin" });
@@ -284,7 +330,7 @@ test("admin cannot add an admin (and can add a member)", async () => {
     expect(member.res.status).toBe(200);
     expect(member.body.user.role).toBe("member");
   } finally {
-    db.query("UPDATE users SET role = 'owner' WHERE id = 'anonymous'").run();
+    db.query("UPDATE users SET role = 'owner' WHERE id = ?").run(ownerId);
     db.close();
     delete process.env.DECKTERM_TRUSTED_TEAM;
   }
@@ -333,7 +379,7 @@ test("with isolation off and no trusted team, adding by object ID is 409 team_re
     "SELECT actor_user_id FROM audit_events WHERE action = 'users.create' AND decision = 'deny' AND reason = 'team_requires_isolation'",
   );
   expect(denied.length).toBe(1);
-  expect(denied[0].actor_user_id).toBe("anonymous");
+  expect(denied[0].actor_user_id).toBe(ownerId);
 });
 
 test("with DECKTERM_TRUSTED_TEAM=1 it succeeds", async () => {

@@ -752,7 +752,7 @@ describe("oidc client: each profile check on its own", () => {
   });
 });
 
-describe("oidc client: kept away from the running server for now", () => {
+describe("oidc client: who imports it", () => {
   const backend = resolve(import.meta.dir, "..");
 
   function reachableFrom(entries: string[]): Set<string> {
@@ -775,10 +775,12 @@ describe("oidc client: kept away from the running server for now", () => {
     return seen;
   }
 
-  test("nothing the server imports reaches oidc-client.ts, and the client never imports the test issuer", () => {
+  test("the server imports oidc-client.ts, the sign-in routes module does not, and the client never imports the test issuer", () => {
     const reachable = reachableFrom([join(backend, "index.ts"), join(backend, "server.ts")]);
     expect(reachable.has(join(backend, "services", "oidc-config.ts"))).toBe(true);
-    expect(reachable.has(join(backend, "services", "oidc-client.ts"))).toBe(false);
+    expect(reachable.has(join(backend, "services", "oidc-client.ts"))).toBe(true);
+    const fromRoutes = reachableFrom([join(backend, "services", "oidc-routes.ts")]);
+    expect(fromRoutes.has(join(backend, "services", "oidc-client.ts"))).toBe(false);
     const fromClient = reachableFrom([join(backend, "services", "oidc-client.ts")]);
     expect(fromClient.has(join(backend, "oidc-test-issuer.ts"))).toBe(false);
   });
@@ -913,5 +915,37 @@ describe("review R1 fixes", () => {
     const started = Date.now();
     expect(await client.startSignIn()).toEqual({ ok: false, reason: "issuer_timeout" });
     expect(Date.now() - started).toBeLessThan(300);
+  });
+});
+
+describe("slice O5b: the issuer's sign-out address", () => {
+  test("signOutUrl answers end_session_endpoint with post_logout_redirect_uri, and null when discovery names none or another origin", async () => {
+    const { issuer, client } = await setup();
+    const back = ORIGIN + "/auth/signed-out";
+    const url = new URL((await client.signOutUrl(back))!);
+    expect(url.origin + url.pathname).toBe(issuer.endSessionEndpoint);
+    expect([...url.searchParams.keys()]).toEqual(["post_logout_redirect_uri"]);
+    expect(url.searchParams.get("post_logout_redirect_uri")).toBe(back);
+
+    // Discovery edited on the way: no address, or one on another origin.
+    for (const endSession of [undefined, "https://elsewhere.example.test/logout"]) {
+      const edited: OidcFetch = async (target, init) => {
+        const answer = await issuer.fetch(target, init as RequestInit);
+        if (String(target) !== issuer.discoveryUrl) return answer;
+        const document = await answer.json();
+        if (endSession === undefined) delete document.end_session_endpoint;
+        else document.end_session_endpoint = endSession;
+        return Response.json(document);
+      };
+      const other = createOidcClient(config, { fetch: edited });
+      expect(await other.signOutUrl(back)).toBeNull();
+    }
+    // An issuer that cannot be reached: null, no throw.
+    const silent = createOidcClient(config, {
+      fetch: async () => {
+        throw new Error("offline");
+      },
+    });
+    expect(await silent.signOutUrl(back)).toBeNull();
   });
 });

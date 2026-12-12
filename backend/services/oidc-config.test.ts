@@ -766,19 +766,22 @@ describe("fingerprint and start-up", () => {
     expect(OIDC_SUBJECT_CLAIM).toBe("oid");
   });
 
-  test("a complete configuration still refuses at start-up while OIDC sign-in is not complete in this version", async () => {
-    expect(OIDC_SIGN_IN_READY).toBe(false);
+  test("a complete configuration passes the start-up check now that OIDC sign-in is complete in this version", async () => {
+    expect(OIDC_SIGN_IN_READY).toBe(true);
     const { problems, config } = await checkOidcAtStartup(validEnv(), { files: goodFiles().files });
-    expect(config).toBeNull();
-    expect(problems).toHaveLength(1);
-    const refusal = expectRefusal(problems, "DECKTERM_OIDC_REQUIRED");
+    expect(problems).toEqual([]);
+    expect(config).not.toBeNull();
+    // The readiness refusal itself still works when it is asked for.
+    const notReady = await checkOidcAtStartup(validEnv(), { files: goodFiles().files, signInReady: false });
+    expect(notReady.config).toBeNull();
+    expect(notReady.problems).toHaveLength(1);
+    const refusal = expectRefusal(notReady.problems, "DECKTERM_OIDC_REQUIRED");
     expect(refusal.problem).toContain("not complete in this version");
-    // Slice O5 flips the constant; the same configuration then passes.
-    const ready = await checkOidcAtStartup(validEnv(), { files: goodFiles().files, signInReady: true });
-    expect(ready.problems).toEqual([]);
-    expect(ready.config).not.toBeNull();
     // Other problems are reported together with it.
-    const both = await checkOidcAtStartup(validEnv({ CF_ACCESS_REQUIRED: "1" }), { files: goodFiles().files });
+    const both = await checkOidcAtStartup(validEnv({ CF_ACCESS_REQUIRED: "1" }), {
+      files: goodFiles().files,
+      signInReady: false,
+    });
     expect(both.problems.map((p) => p.key).sort()).toEqual(["CF_ACCESS_REQUIRED", "DECKTERM_OIDC_REQUIRED"]);
   });
 });
