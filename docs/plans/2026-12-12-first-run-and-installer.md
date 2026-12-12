@@ -369,3 +369,18 @@ Slices 1-5 are independent of 6-14 except that 3 needs 2's `tokenExpiresAt`, 5 b
 7. **Does the fresh-install CI job run on every push or only on `dev` and `main` and pull requests?** Recommended
    answer: on pull requests to `dev` and `main` and on pushes to `dev` and `main`, like the isolation job, to keep
    feature-branch CI fast.
+
+## Delivery record
+
+- **Slice 1, 12 December 2026.** Built as written, with these differences. The older mode name `cloudflare` stays
+  valid (the README, `scripts/doctor.sh` and the Setup wizard's text still use it). Each problem carries a level
+  (`error` refuses, `warning` is printed), so the warning about `DECKTERM_LEGACY_NO_BOOTSTRAP` travels in the same
+  list. A mode that differs from a valid one only by case or spaces is refused like any unknown mode and is told its
+  exact spelling, because the server matches the mode exactly everywhere else. One independent review (Codex, text
+  only) and one re-check: the loopback rule now takes only a numeric `127.0.0.0/8` address, `localhost` or `::1`
+  (a DNS name starting with `127.` passed before, in the old code too); a team name or audience made of spaces
+  counts as missing; a value that does not look like a mode name is never printed. Accepted as designed: a server
+  whose publish mode is an unknown string but which signs people in through Cloudflare Access works today (nothing
+  reads the mode there) and is refused after this slice. The release driver's trial start refuses it before the
+  switch, so the old release keeps running; a server updated by hand must run the check before its restart (slice
+  13). Only start-up uses the check so far; the two doctors move to it in slice 5.
