@@ -48,7 +48,7 @@ export const PHASES: Phase[] = [
   { id: "04", title: "install.sh stops before changing anything and prints the root step", expectedSeconds: 5, limitSeconds: 45 },
   { id: "05", title: "the printed root step runs as root, from a root-only copy", expectedSeconds: 40, limitSeconds: 150 },
   { id: "06", title: "the account's own systemd is reachable after the root step", expectedSeconds: 3, limitSeconds: 30 },
-  { id: "07", title: "install.sh installs and starts DeckTerm in cloudflare-access mode", expectedSeconds: 75, limitSeconds: 210 },
+  { id: "07", title: "install.sh installs and starts DeckTerm in cloudflare-access mode, and its daily backup timer runs a backup that leaves a checked archive", expectedSeconds: 85, limitSeconds: 210 },
   { id: "08", title: "the test-only preload is added through a drop-in and the service restarts with it", expectedSeconds: 10, limitSeconds: 45 },
   { id: "09", title: "systemd-analyze verify --user passes on the installed unit", expectedSeconds: 2, limitSeconds: 20 },
   { id: "10", title: "KillMode of the installed unit is process", expectedSeconds: 1, limitSeconds: 10 },
@@ -146,7 +146,8 @@ export function documentedBunCommand(bunVersionFile: string): string {
 /** The installer's options for this test: the guide's command in
  *  cloudflare-access mode, with values made for the test. */
 export function installerArgs(values: { origin: string; team: string; aud: string }): string[] {
-  return ["--public-origin", values.origin, "--cf-team", values.team, "--cf-aud", values.aud];
+  // --with-backup: step 07 also proves the daily backup timer and one backup run.
+  return ["--public-origin", values.origin, "--cf-team", values.team, "--cf-aud", values.aud, "--with-backup"];
 }
 
 /** An audience tag made for one run: letters and digits, as Access prints it. */

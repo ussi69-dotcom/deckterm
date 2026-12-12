@@ -573,7 +573,9 @@ if (import.meta.main) {
     const stateDir =
       process.env.DECKTERM_STATE_DIR ||
       (useServerStateDefault
-        ? join(process.env.HOME || "/home/deploy", ".deckterm")
+        ? process.env.HOME
+          ? join(process.env.HOME, ".deckterm")
+          : undefined
         : undefined);
     if (!stateDir) {
       console.error("DECKTERM_STATE_DIR must be set");

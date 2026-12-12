@@ -2,7 +2,17 @@
 // install is built from these files, not from the tuned production host —
 // so the things that host learned the hard way must be encoded here.
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -221,6 +231,108 @@ describe("installer backup pair", () => {
     expect(timer).toMatch(/^Unit=deckterm-backup\.service$/m);
     expect(timer).not.toMatch(ABSOLUTE_HOME);
   });
+
+  // Round 2 of the installer documentation sweep: the account's own systemd
+  // does not put ~/.bun/bin on a unit's PATH, so the unit names Bun itself.
+  test("tells the backup wrapper where Bun is, through %h", () => {
+    expect(service).toMatch(/^Environment=BUN_BIN=%h\/\.bun\/bin\/bun$/m);
+  });
+
+  // A home folder written out (/home/<account>, /Users/<account>): a fixed
+  // path of one account has no place in what every install runs. Test files
+  // keep their own fixtures. The file helper's header comment names an
+  // example folder ("/home/alice"); it is left as it is because every change
+  // to that root-owned program changes the hash the start-up check compares
+  // with the installed copy.
+  const HOME_PATH = /\/home\/[A-Za-z0-9_.-]+|\/Users\/[A-Za-z0-9_.-]+/;
+  const EXAMPLE_ONLY = new Set(["scripts/broker/deckterm-fs-helper"]);
+  const walk = (rel: string): string[] =>
+    readdirSync(join(repoRoot, rel), { withFileTypes: true }).flatMap((entry) =>
+      entry.isDirectory()
+        ? entry.name === "node_modules"
+          ? []
+          : walk(join(rel, entry.name))
+        : entry.isFile()
+          ? [join(rel, entry.name)]
+          : [],
+    );
+
+  test("no script under scripts/ and no file under deploy/ names an absolute home folder", () => {
+    const files = [...walk("scripts"), ...walk("deploy")].filter(
+      (rel) => !/\.test\.(ts|js)$/.test(rel) && !EXAMPLE_ONLY.has(rel),
+    );
+    expect(files).toContain("scripts/backup-state.sh");
+    expect(files).toContain("deploy/systemd/deckterm-backup.service");
+    const found = files.flatMap((rel) =>
+      read(rel)
+        .split("\n")
+        .map((line, i) => rel + ":" + (i + 1) + ": " + line.trim())
+        .filter((line) => HOME_PATH.test(line.slice(line.indexOf(": ") + 2))),
+    );
+    expect(found).toEqual([]);
+  });
+});
+
+// scripts/backup-state.sh finds Bun in this order: BUN_BIN when set, then bun
+// on PATH, then ~/.bun/bin/bun of the account running it. A stand-in bun
+// prints which one ran and exits, so no backup is taken.
+describe("backup wrapper finds Bun", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "dk-backup-bun-"));
+  afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+  const fake = (dir: string, label: string): string => {
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, "bun");
+    writeFileSync(path, "#!/bin/sh\necho ran:" + label + "\n");
+    chmodSync(path, 0o755);
+    return path;
+  };
+  // Only the one tool the wrapper needs besides bash builtins, so a bun the
+  // machine has elsewhere cannot answer.
+  const tools = join(scratch, "tools");
+  mkdirSync(tools, { recursive: true });
+  for (const tool of ["dirname"]) {
+    const found = ["/usr/bin/" + tool, "/bin/" + tool].find((p) => existsSync(p));
+    if (found) symlinkSync(found, join(tools, tool));
+  }
+  const explicit = fake(join(scratch, "explicit"), "BUN_BIN");
+  const onPath = join(scratch, "on-path");
+  fake(onPath, "PATH");
+  const home = join(scratch, "home");
+  fake(join(home, ".bun", "bin"), "home");
+  const emptyHome = join(scratch, "empty-home");
+  mkdirSync(emptyHome, { recursive: true });
+
+  const wrapper = (env: Record<string, string>) => {
+    const r = Bun.spawnSync(["/bin/bash", join(repoRoot, "scripts", "backup-state.sh")], {
+      env: { DECKTERM_STATE_DIR: join(scratch, "state"), ...env },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    return { code: r.exitCode, out: r.stdout.toString() + r.stderr.toString() };
+  };
+
+  test("BUN_BIN wins over bun on PATH and ~/.bun/bin/bun", () => {
+    const r = wrapper({ BUN_BIN: explicit, PATH: onPath + ":" + tools, HOME: home });
+    expect(r).toEqual({ code: 0, out: "ran:BUN_BIN\n" });
+  });
+
+  test("without BUN_BIN, bun on PATH comes next", () => {
+    const r = wrapper({ PATH: onPath + ":" + tools, HOME: home });
+    expect(r).toEqual({ code: 0, out: "ran:PATH\n" });
+  });
+
+  test("then ~/.bun/bin/bun of the account running it", () => {
+    const r = wrapper({ PATH: tools, HOME: home });
+    expect(r).toEqual({ code: 0, out: "ran:home\n" });
+  });
+
+  test("with none of the three it refuses and names all three places", () => {
+    const r = wrapper({ PATH: tools, HOME: emptyHome });
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("BUN_BIN");
+    expect(r.out).toContain("PATH");
+    expect(r.out).toContain("~/.bun/bin/bun");
+  });
 });
 
 describe("optional tmux unit template", () => {
@@ -261,4 +373,54 @@ describe("deploy/README.md", () => {
     expect(readme).toMatch(/\[Service\]\nNoNewPrivileges=true/);
     expect(readme).toMatch(/isolation/);
   });
+});
+
+// Installer plan, slice 14 (docs/plans/2026-12-12-first-run-and-installer.md):
+// the documents describe the one supported install and nothing host-specific.
+describe("documents for a first-time installer", () => {
+  test("the install guide names the installer, the token command and the upgrade command", () => {
+    const guide = read("docs/install-dedicated-server.md");
+    expect(guide).toContain("scripts/install.sh");
+    expect(guide).toContain("setup-token.ts");
+    expect(guide).toContain("upgrade.sh");
+  });
+
+  // A home folder written out (/home/<account>, /Users/<account>). The
+  // installer's own fixed path for root's copy of the root step
+  // (/root/deckterm-install-root.sh) is a system location every install
+  // prints, not a host's, so it is not counted here.
+  const HOME_PATH = /\/home\/[A-Za-z0-9_.-]+|\/Users\/[A-Za-z0-9_.-]+/;
+  const filesUnder = (rel: string): string[] =>
+    readdirSync(join(repoRoot, rel), { withFileTypes: true }).flatMap((entry) =>
+      entry.isDirectory()
+        ? filesUnder(join(rel, entry.name))
+        : entry.isFile()
+          ? [join(rel, entry.name)]
+          : [],
+    );
+  const documents = [
+    ...filesUnder("deploy"),
+    "docs/install-dedicated-server.md",
+    ".env.example",
+    "README.md",
+    "docs/operations-guide.md",
+    "docs/security-model.md",
+    "AGENTS.md",
+  ];
+
+  test("the list covers every file under deploy/", () => {
+    expect(documents).toContain("deploy/README.md");
+    expect(documents).toContain("deploy/systemd/deckterm.service");
+    expect(documents).toContain("deploy/cloudflared/config.example.yml");
+  });
+
+  for (const rel of documents) {
+    test(`${rel} names no absolute home folder`, () => {
+      const found = read(rel)
+        .split("\n")
+        .map((line, i) => `${i + 1}: ${line}`)
+        .filter((line) => HOME_PATH.test(line));
+      expect(found).toEqual([]);
+    });
+  }
 });
