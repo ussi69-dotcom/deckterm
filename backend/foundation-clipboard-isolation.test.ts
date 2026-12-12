@@ -552,3 +552,144 @@ test("with isolation off the route writes where it always has, and the helper is
     process.env.DECKTERM_OS_ISOLATION = "1";
   }
 });
+
+// The paste gate with isolation off: a known, enabled person, the legacy
+// bypass, or the edge-protected tunnel mode; everyone else is refused and
+// audited before the body is read and before anything is written. These run
+// after the case above, so the service's clipboard folder already exists.
+
+function clipboardWriteRows(): {
+  actor_user_id: string | null;
+  action: string;
+  resource_type: string;
+  resource_id: string;
+  decision: string;
+  reason: string;
+  data_json: string;
+}[] {
+  return db
+    .query(
+      `SELECT actor_user_id, action, resource_type, resource_id, decision, reason, data_json
+       FROM audit_events WHERE action = 'clipboard.write' ORDER BY rowid`,
+    )
+    .all() as any;
+}
+
+async function withEnv<T>(
+  changes: Record<string, string | undefined>,
+  run: () => Promise<T>,
+): Promise<T> {
+  const saved: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(changes)) {
+    saved[key] = process.env[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  try {
+    return await run();
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+const ISOLATION_OFF = {
+  DECKTERM_OS_ISOLATION: undefined,
+  DECKTERM_LEGACY_NO_BOOTSTRAP: undefined,
+  DECKTERM_PUBLISH_MODE: undefined,
+};
+
+for (const [who, sub, reason] of [
+  ["an uninvited identity", "mallory-sub", "known_user_required"],
+  ["a disabled person", "eve-sub", "user_disabled"],
+] as const) {
+  test(`with isolation off ${who} is refused before the body is read, audited, and nothing is written`, async () => {
+    await withEnv(ISOLATION_OFF, async () => {
+      fsCalls.length = 0;
+      const filesBefore = serviceClipboardEntries();
+      const rowsBefore = clipboardWriteRows().length;
+
+      const res = await paste(sub, PNG, "image/png");
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ reason, surface: "clipboard" });
+
+      // A wrong content type is refused by the gate (403), not by the body
+      // checks (400): the body is never looked at.
+      const wrongType = await paste(sub, "not an image", "text/plain");
+      expect(wrongType.status).toBe(403);
+      expect(((await wrongType.json()) as { reason: string }).reason).toBe(reason);
+
+      expect(serviceClipboardEntries()).toEqual(filesBefore);
+      expect(fsCalls).toEqual([]);
+      const rows = clipboardWriteRows().slice(rowsBefore);
+      expect(rows.length).toBe(2);
+      for (const row of rows) {
+        expect(row).toMatchObject({
+          action: "clipboard.write",
+          resource_type: "surface",
+          resource_id: "clipboard",
+          decision: "deny",
+          reason,
+        });
+        expect(JSON.parse(row.data_json)).toEqual({
+          osIsolation: false,
+          actorSource: "cloudflare_access",
+        });
+      }
+    });
+  });
+}
+
+test("with isolation off a known, enabled member pastes into the service's folder, with no audit row", async () => {
+  await withEnv(ISOLATION_OFF, async () => {
+    fsCalls.length = 0;
+    const rowsBefore = clipboardWriteRows().length;
+    const res = await paste("dee-sub", PNG, "image/png");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { path: string; filename: string };
+    expect(body.filename).toMatch(NAME_RE);
+    expect(body.path).toBe(join(stateDir, "clipboard", body.filename));
+    expect(new Uint8Array(readFileSync(body.path))).toEqual(PNG);
+    expect(serviceClipboardEntries()).toContain(body.filename);
+    expect(clipboardWriteRows().length).toBe(rowsBefore);
+    expect(fsCalls).toEqual([]);
+  });
+});
+
+test("with isolation off and the legacy bypass on, an identity without a user row still pastes", async () => {
+  await withEnv({ ...ISOLATION_OFF, DECKTERM_LEGACY_NO_BOOTSTRAP: "1" }, async () => {
+    const rowsBefore = clipboardWriteRows().length;
+    const res = await paste("mallory-sub", PNG, "image/png");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { path: string; filename: string };
+    expect(body.path).toBe(join(stateDir, "clipboard", body.filename));
+    expect(existsSync(body.path)).toBe(true);
+    expect(clipboardWriteRows().length).toBe(rowsBefore);
+  });
+});
+
+test("with isolation off in the edge-protected tunnel mode, an identity without a user row pastes and a disabled person is refused", async () => {
+  await withEnv({ ...ISOLATION_OFF, DECKTERM_PUBLISH_MODE: "cloudflare-tunnel" }, async () => {
+    const rowsBefore = clipboardWriteRows().length;
+    const allowed = await paste("mallory-sub", PNG, "image/png");
+    expect(allowed.status).toBe(200);
+    const body = (await allowed.json()) as { path: string; filename: string };
+    expect(body.path).toBe(join(stateDir, "clipboard", body.filename));
+    expect(existsSync(body.path)).toBe(true);
+    expect(clipboardWriteRows().length).toBe(rowsBefore);
+
+    const filesBefore = serviceClipboardEntries();
+    const refused = await paste("eve-sub", PNG, "image/png");
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toMatchObject({
+      reason: "user_disabled",
+      surface: "clipboard",
+    });
+    expect(serviceClipboardEntries()).toEqual(filesBefore);
+    const rows = clipboardWriteRows().slice(rowsBefore);
+    expect(rows.length).toBe(1);
+    expect(rows[0]).toMatchObject({ decision: "deny", reason: "user_disabled" });
+  });
+});

@@ -1529,6 +1529,58 @@ async function resolveClipboardHomeTarget(c: any): Promise<
 }
 
 /**
+ * The paste gate with isolation off: only a known, enabled person may write a
+ * pasted image into the service's folder. The order follows
+ * `requireFoundationCapability`: the legacy bypass (CI, tests, development)
+ * allows everyone; an identity conflict is refused; a disabled person is
+ * refused, also in the edge-protected tunnel mode; that mode then allows an
+ * actor without a user row; otherwise a user row is required. Each refusal is
+ * audited; an allowed paste writes no audit row.
+ */
+async function requireClipboardWriter(
+  c: any,
+): Promise<
+  { ok: true } | { ok: false; status: 403; body: Record<string, unknown> }
+> {
+  if (isFoundationLegacyBypassEnabled()) return { ok: true };
+  const state = await getFoundationState();
+  const actor = getCurrentActor(c);
+  const deny = (reason: string, actorUserId: string) => {
+    writeAuditEvent(state.db, {
+      actorUserId,
+      action: "clipboard.write",
+      resourceType: "surface",
+      resourceId: "clipboard",
+      decision: "deny",
+      reason,
+      data: { osIsolation: false, actorSource: actor.source },
+    });
+    return {
+      ok: false as const,
+      status: 403 as const,
+      body: {
+        error: "Pasting an image needs a known, enabled DeckTerm account",
+        reason,
+        surface: "clipboard",
+      },
+    };
+  };
+  let canonical: { ownerId: string; user: FoundationUser | null };
+  try {
+    canonical = resolveCanonicalOwnerId(state, actor);
+  } catch (err) {
+    if (err instanceof IdentityConflictError) {
+      return deny("identity_conflict", actor.id);
+    }
+    throw err;
+  }
+  if (canonical.user?.disabled) return deny("user_disabled", canonical.ownerId);
+  if (isEdgeProtectedTunnelMode(process.env)) return { ok: true };
+  if (!canonical.user) return deny("known_user_required", canonical.ownerId);
+  return { ok: true };
+}
+
+/**
  * Isolation plan slice I11: write a pasted image as the person, through the
  * brokered file helper, into `<home>/.deckterm-clipboard` (created 0700; the
  * file 0600, never replacing anything). The helper opens the home and the
@@ -15079,6 +15131,11 @@ export function createWebApp(
           return c.json(target.body, { status: target.status as any });
         }
         homeTarget = target;
+      } else {
+        // With isolation off: a known, enabled person (or the legacy bypass,
+        // or the edge-protected tunnel mode), before the body is read.
+        const writer = await requireClipboardWriter(c);
+        if (!writer.ok) return c.json(writer.body, writer.status);
       }
 
       const contentType = c.req.header("content-type") || "";
