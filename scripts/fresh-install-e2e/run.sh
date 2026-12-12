@@ -10,6 +10,10 @@
 #   bash scripts/fresh-install-e2e/run.sh --signin CI only: the same with the company
 #                                                  sign-in profile (signin.e2e.test.ts,
 #                                                  installer slice 15), on its own machine
+#   bash scripts/fresh-install-e2e/run.sh --restore CI only: install, back up, lose the
+#                                                  machine, install again and restore
+#                                                  (restore.e2e.test.ts, restore R2),
+#                                                  on its own machine
 #   bash scripts/fresh-install-e2e/run.sh --list   prints the steps and their time
 #                                                  budgets; changes nothing
 #
@@ -25,9 +29,12 @@ pass=cloudflare
 if [[ "${1:-}" == "--signin" && $# -eq 1 ]]; then
   pass=signin
   shift
+elif [[ "${1:-}" == "--restore" && $# -eq 1 ]]; then
+  pass=restore
+  shift
 fi
 if [[ $# -ne 0 ]]; then
-  echo "usage: bash scripts/fresh-install-e2e/run.sh [--signin | --list]" >&2
+  echo "usage: bash scripts/fresh-install-e2e/run.sh [--signin | --restore | --list]" >&2
   exit 2
 fi
 
@@ -93,6 +100,11 @@ if [[ "$pass" == "signin" ]]; then
   say "S01-S21 the documented install with company sign-in, step by step"
   export FRESH_INSTALL_E2E=signin FRESH_INSTALL_E2E_LOG_DIR="$LOG_DIR"
   exec bun test --timeout 300000 ./scripts/fresh-install-e2e/signin.e2e.test.ts
+fi
+if [[ "$pass" == "restore" ]]; then
+  say "R01-R16 install, back up, lose the machine, install again and restore, step by step"
+  export FRESH_INSTALL_E2E=restore FRESH_INSTALL_E2E_LOG_DIR="$LOG_DIR"
+  exec bun test --timeout 300000 ./scripts/fresh-install-e2e/restore.e2e.test.ts
 fi
 say "01-21 the documented install, step by step"
 export FRESH_INSTALL_E2E=1 FRESH_INSTALL_E2E_LOG_DIR="$LOG_DIR"

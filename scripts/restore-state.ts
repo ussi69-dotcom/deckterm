@@ -1,6 +1,15 @@
 // Verify a DeckTerm backup or restore it into a brand-new private directory.
 // This tool deliberately has no overwrite mode. Replacing production state is
 // a separate stopped-service recovery procedure.
+//
+// "new-machine" (restore R2, docs/install-dedicated-server.md, "Restore on a
+// new machine") is the one exception, and it still overwrites nothing: on a
+// new machine with a fresh, stopped install of the same release, it moves the
+// fresh install's state folder aside (kept, never deleted) and restores the
+// backup set in its place. It refuses, and changes nothing, when the set does
+// not fit (a missing file, a size or checksum that does not match, another
+// release's schema) or when the state folder is not a fresh, stopped install.
+import { Database } from "bun:sqlite";
 import { dlopen, FFIType } from "bun:ffi";
 import {
   chmodSync,
@@ -22,13 +31,16 @@ import {
   sha256OfFile,
   verifyBackup,
   verifySqliteIntegrity,
+  type VerifiedBackup,
 } from "./backup-state";
 
 export interface RestoreStateOptions {
   manifestPath: string;
   destinationDir: string;
   now?: Date;
-  beforePublish?: () => void;
+  /** Runs on the verified private copy, just before it is published; it gets
+   *  that copy's folder. */
+  beforePublish?: (stagingDir: string) => void;
 }
 
 export interface RestoreStateResult {
@@ -210,7 +222,7 @@ export function restoreStateBackup(
     );
 
     fsyncPath(stagingDir);
-    options.beforePublish?.();
+    options.beforePublish?.(stagingDir);
     renameDirectoryNoReplace(stagingDir, destinationDir);
     fsyncPath(parentDir);
     published = true;
@@ -227,9 +239,302 @@ export function restoreStateBackup(
   }
 }
 
+// ── Restore on a new machine (restore R2) ─────────────────────────────────
+
+// The server's own modules are loaded only by "new-machine", so "verify" and
+// "restore", which the release driver and the off-host copy run, still need
+// nothing but backup-state.ts beside this file.
+async function serverModules() {
+  const [sessions, foundation, ownership] = await Promise.all([
+    import("../backend/services/auth-sessions"),
+    import("../backend/services/foundation-state"),
+    import("../backend/services/state-ownership"),
+  ]);
+  return {
+    revokeAllSessions: sessions.revokeAllSessions,
+    migrateFoundationDb: foundation.migrateFoundationDb,
+    writeAuditEvent: foundation.writeAuditEvent,
+    acquireStateOwnership: ownership.acquireStateOwnership,
+  };
+}
+type ServerModules = Awaited<ReturnType<typeof serverModules>>;
+
+/** A refusal before anything was changed; the command line says so. */
+export class RestoreRefusedError extends Error {}
+
+function refuse(message: string): never {
+  throw new RestoreRefusedError(message);
+}
+
+function migrationVersions(db: Database): number[] {
+  return (
+    db.query("SELECT version FROM schema_migrations ORDER BY version").all() as Array<{
+      version: number;
+    }>
+  ).map((row) => Number(row.version));
+}
+
+/** The numbered schema steps this release's own code applies to a new
+ *  database (backend/services/foundation-state.ts), read from a database made
+ *  in memory: the release itself is the reference, not a file on disk. */
+export async function releaseMigrationVersions(): Promise<number[]> {
+  const { migrateFoundationDb } = await serverModules();
+  const db = new Database(":memory:");
+  try {
+    db.exec("PRAGMA foreign_keys = ON");
+    migrateFoundationDb(db);
+    return migrationVersions(db);
+  } finally {
+    db.close();
+  }
+}
+
+function archiveMigrationVersions(databasePath: string): number[] {
+  const db = new Database(databasePath, { readonly: true });
+  try {
+    const table = db
+      .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'")
+      .get();
+    if (!table) {
+      refuse("the backup's database is not a DeckTerm database (it has no schema_migrations table)");
+    }
+    return migrationVersions(db);
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Whether a backup's database fits this release: both must have applied
+ * exactly the same numbered schema steps. Returns the refusal in words, or
+ * null when it fits. A newer set cannot run on this release; an older one is
+ * moved forward by the upgrade path (which backs up and tries the release
+ * first), never by a restore.
+ */
+export function schemaFitProblem(archive: number[], release: number[]): string | null {
+  const unknown = archive.filter((v) => !release.includes(v));
+  const lacking = release.filter((v) => !archive.includes(v));
+  const steps = (list: number[]) => (list.length === 1 ? "schema step " : "schema steps ") + list.join(", ");
+  if (unknown.length > 0) {
+    return (
+      "the backup was made by a newer DeckTerm release: its database has " + steps(unknown) +
+      ", which this release does not know. Install the release the backup was made with, then restore"
+    );
+  }
+  if (lacking.length > 0) {
+    return (
+      "the backup was made by an older DeckTerm release: its database lacks " + steps(lacking) +
+      ". Install the release the backup was made with, restore there, then upgrade with scripts/upgrade.sh"
+    );
+  }
+  return null;
+}
+
+export interface NewMachineRestoreOptions {
+  manifestPath: string;
+  /** The fresh install's state folder (DECKTERM_STATE_DIR of its settings file). */
+  stateDir: string;
+  now?: Date;
+  /** For tests: the schema steps of "this release". */
+  releaseMigrations?: number[];
+}
+
+export interface NewMachineRestoreResult {
+  backupId: string;
+  stateDir: string;
+  /** Where the fresh install's own state folder was moved; never deleted. */
+  keptFreshStateDir: string;
+  receiptPath: string;
+  sessionsEnded: number;
+  signInsInProgressRemoved: number;
+}
+
+function compactUtc(now: Date): string {
+  return now.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+}
+
+function verifiedSet(manifestPath: string): VerifiedBackup {
+  try {
+    return verifyBackup(manifestPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    const path = (error as NodeJS.ErrnoException)?.path;
+    if (code === "ENOENT") {
+      refuse(
+        "a file of the backup set is missing: " + basename(String(path ?? manifestPath)) +
+          ". Copy the whole set into one folder: the manifest, the database and, when the manifest lists one, the audit anchor",
+      );
+    }
+    refuse("the backup set does not pass its check: " + (error instanceof Error ? error.message : String(error)));
+  }
+}
+
+/**
+ * The end of the restore: every company sign-in session in the restored
+ * database is ended and every sign-in in progress removed, in the private
+ * copy before it is published, with one audit row. The sign-in design keeps
+ * old sign-ins from coming back to life (install guide 8.10); a backup holds
+ * the sessions that were live when it ran, including ones ended since.
+ */
+function endSignIns(
+  server: ServerModules,
+  databasePath: string,
+  backupId: string,
+  now: Date,
+): { sessionsRevoked: number; loginTransactionsDeleted: number } {
+  const { revokeAllSessions, writeAuditEvent } = server;
+  const db = new Database(databasePath);
+  try {
+    return db.transaction(() => {
+      const counts = revokeAllSessions(db, { now, reason: "command_line" });
+      writeAuditEvent(db, {
+        action: "auth.sessions.revoke_all",
+        resourceType: "auth_session",
+        decision: "allow",
+        reason: "restore",
+        data: { ...counts, source: "scripts/restore-state.ts", backupId },
+        now,
+      });
+      return counts;
+    })();
+  } finally {
+    db.close();
+  }
+}
+
+export async function restoreOntoNewInstall(options: NewMachineRestoreOptions): Promise<NewMachineRestoreResult> {
+  const server = await serverModules();
+  const now = options.now ?? new Date();
+  const uid = process.getuid?.();
+
+  // The state folder: a real folder of this account, private, as the
+  // installer made it.
+  if (!isAbsolute(options.stateDir)) refuse("the state folder (DECKTERM_STATE_DIR) must be an absolute path");
+  const stateDir = resolve(options.stateDir);
+  const folder = lstatSync(stateDir, { throwIfNoEntry: false });
+  if (!folder) {
+    refuse(
+      "there is no state folder at " + stateDir +
+        ": install DeckTerm on this machine first (install.sh with the same options as on the old machine), stop it, then run this again",
+    );
+  }
+  if (
+    folder.isSymbolicLink() ||
+    !folder.isDirectory() ||
+    (uid != null && folder.uid !== uid) ||
+    (folder.mode & 0o077) !== 0
+  ) {
+    refuse(stateDir + " must be a real folder (not a link) owned by this account with mode 0700");
+  }
+  if (realpathSync(stateDir) !== stateDir) {
+    refuse("the path of the state folder " + stateDir + " passes through a link; use its real path");
+  }
+
+  // The backup set: complete, unchanged, and of this release's schema.
+  const manifestPath = resolve(options.manifestPath);
+  if (isWithin(stateDir, manifestPath)) {
+    refuse(
+      "the backup set lies inside the state folder, which this command moves aside; copy the set into a folder of its own, for example ~/deckterm-restore/backups/",
+    );
+  }
+  const verified = verifiedSet(manifestPath);
+  const setHolder = dirname(dirname(verified.manifestPath));
+  if (isWithin(setHolder, stateDir)) {
+    refuse(
+      "the set's folder " + dirname(verified.manifestPath) +
+        " sits in a folder that also holds the state folder; copy the set into a folder of its own, for example ~/deckterm-restore/backups/",
+    );
+  }
+  const problem = schemaFitProblem(
+    archiveMigrationVersions(verified.databasePath),
+    options.releaseMigrations ?? (await releaseMigrationVersions()),
+  );
+  if (problem) refuse(problem);
+
+  // A running server holds this lock for as long as it runs.
+  let lease: { release(): void };
+  try {
+    lease = server.acquireStateOwnership(stateDir);
+  } catch (error) {
+    if (String((error as Error).message).includes("already owned")) {
+      refuse(
+        "DeckTerm is running on this state folder: stop it first (systemctl --user stop deckterm.service), then run this again",
+      );
+    }
+    refuse((error as Error).message);
+  }
+
+  try {
+    // Only a fresh install: nobody in it yet, so nothing of value is set aside.
+    const freshDb = join(stateDir, "deckterm.db");
+    if (existsSync(freshDb)) {
+      let people = 0;
+      // Read-write but query-only: a read-only connection to a database in
+      // WAL mode leaves its -wal and -shm files behind; this one removes them
+      // again when it closes (no server runs: the lock above is ours).
+      const db = new Database(freshDb, { create: false, readwrite: true });
+      try {
+        db.exec("PRAGMA query_only = 1");
+        const table = db
+          .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'users'")
+          .get();
+        if (table) people = Number((db.query("SELECT COUNT(*) AS n FROM users").get() as { n: number }).n);
+      } finally {
+        db.close();
+      }
+      if (people > 0) {
+        refuse(
+          "the state folder " + stateDir + " already has " + people + (people === 1 ? " person" : " people") +
+            " in it: this command only replaces the empty state of a fresh install on a new machine. To go back to a backup on this server, follow docs/upgrade-and-backup-runbook.md, section 5",
+        );
+      }
+    }
+
+    const kept = stateDir + ".before-restore-" + compactUtc(now);
+    if (existsSync(kept)) refuse(kept + " exists already; move it away first");
+    renameDirectoryNoReplace(stateDir, kept);
+    fsyncPath(dirname(stateDir));
+
+    let counts = { sessionsRevoked: 0, loginTransactionsDeleted: 0 };
+    let restored: RestoreStateResult;
+    try {
+      restored = restoreStateBackup({
+        manifestPath: verified.manifestPath,
+        destinationDir: stateDir,
+        now,
+        beforePublish: (staging) => {
+          counts = endSignIns(server, join(staging, "deckterm.db"), verified.manifest.backupId, now);
+        },
+      });
+    } catch (error) {
+      // Nothing was published: put the fresh folder back where it was.
+      try {
+        renameDirectoryNoReplace(kept, stateDir);
+      } catch {
+        throw new Error(
+          (error instanceof Error ? error.message : String(error)) +
+            "; the fresh install's state folder is still at " + kept + ": move it back to " + stateDir + " by hand",
+        );
+      }
+      throw error;
+    }
+    return {
+      backupId: verified.manifest.backupId,
+      stateDir,
+      keptFreshStateDir: kept,
+      receiptPath: restored.receiptPath,
+      sessionsEnded: counts.sessionsRevoked,
+      signInsInProgressRemoved: counts.loginTransactionsDeleted,
+    };
+  } finally {
+    lease.release();
+  }
+}
+
 function usage(): never {
   console.error(
-    "Usage: bun scripts/restore-state.ts verify <manifest> | restore <manifest> <new-absolute-destination>",
+    "Usage: bun scripts/restore-state.ts verify <manifest> | restore <manifest> <new-absolute-destination> | new-machine <manifest>\n" +
+      "  new-machine: with DECKTERM_STATE_DIR from the settings file (bun --env-file=...), on a fresh, stopped install",
   );
   process.exit(2);
 }
@@ -262,10 +567,37 @@ if (import.meta.main) {
       console.log(
         JSON.stringify(restoreStateBackup({ manifestPath, destinationDir })),
       );
+    } else if (
+      command === "new-machine" &&
+      manifestPath &&
+      !destinationDir &&
+      extra.length === 0
+    ) {
+      const stateDir = process.env.DECKTERM_STATE_DIR;
+      if (!stateDir) {
+        refuse(
+          "DECKTERM_STATE_DIR is not set: run this with --env-file=$HOME/apps/deckterm/shared/.env, as the install guide shows",
+        );
+      }
+      const done = await restoreOntoNewInstall({ manifestPath, stateDir });
+      console.log(
+        [
+          "Restored backup " + done.backupId + " into " + done.stateDir + ".",
+          "Ended " + done.sessionsEnded + " company sign-in session(s) and removed " +
+            done.signInsInProgressRemoved + " sign-in(s) in progress: everyone signs in again.",
+          "The fresh install's state folder was kept as " + done.keptFreshStateDir +
+            "; delete it once DeckTerm runs with the restored state.",
+          "Next: systemctl --user start deckterm.service",
+        ].join("\n"),
+      );
     } else {
       usage();
     }
   } catch (error) {
+    if (error instanceof RestoreRefusedError) {
+      console.error(`restore-state refused: ${error.message}; nothing was changed`);
+      process.exit(1);
+    }
     console.error(
       `restore-state failed: ${error instanceof Error ? error.message : String(error)}`,
     );

@@ -31,6 +31,7 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 - A restart or a deploy no longer cuts requests and database writes in flight: DeckTerm waits up to 5 seconds (`DECKTERM_SHUTDOWN_GRACE_MS`) and tells open pages that the server is restarting, so they reconnect at once. tmux sessions keep running as before. A second stop signal exits at once.
 - Start-up checks every number and switch setting against its bounds and refuses a value it cannot read, naming the setting and the accepted form; a typo can no longer silently remove a limit such as the terminal cap.
 - About fifty kinds of failure (a failed write of a session row, a failed tmux kill, a failed audit row and others) are now logged as one error line each without debug mode.
+- A backup restores on a new machine with one documented sequence: install the same release, then `scripts/restore-state.ts new-machine` puts the backup in place of the fresh install's empty state, keeps that state beside it, and ends every company sign-in session from the backup, so everyone signs in again. It refuses, and changes nothing, a set with a missing or changed file, a set from another release, a running DeckTerm and a server that already has people. The install guide's "Restore on a new machine" lists what the backup does not hold (the settings file, the sign-in key, the push keys) and where each comes from; a CI job installs, backs up, loses the machine and restores to prove it.
 
 ### Changed
 

@@ -376,6 +376,107 @@ against the manifest and SQLite's integrity check again, and writes
 Putting a restored database in place of the live one is a separate step with the
 service stopped; `docs/upgrade-and-backup-runbook.md`, section 5, describes it.
 
+### Restore on a new machine
+
+When the server is lost, or DeckTerm moves to another machine, install the same
+release on the new machine and put the backup in place of its empty state. The
+project's CI proves this sequence on a clean machine (the job
+`fresh-install-restore`, below).
+
+**What the backup holds, and what you bring yourself.** A backup set is three
+files at most: the manifest, the database and, when the manifest lists one, the
+audit anchor. The database holds the people, their roles, their sign-in
+identities, the links to their Unix accounts, the folders and grants, each
+person's settings, the audit trail, the records of terminal sessions and the
+company sign-in sessions. It does not hold, on purpose:
+
+| What | Where it comes from on the new machine |
+|---|---|
+| The settings file `~/apps/deckterm/shared/.env` | The installer writes a new one from its options. Add back the lines you added by hand (for example `DECKTERM_TRUSTED_TEAM=1`, `DECKTERM_OS_ISOLATION=1`, the push keys below) from your own copy of the old file. |
+| The company sign-in key and certificate (8.3) | Your own safe copy, kept where your company keeps secrets, never next to the backup. Or make a new pair (8.3) and have the new certificate uploaded to Entra. |
+| The push-notification keys (`DECKTERM_VAPID_*` in the settings file) | Your copy of the old settings file. Without them, every phone and computer turns notifications on again in Settings → Notifications. |
+| `install.json`, the service unit, the backup timer | The installer writes them. |
+| The root helper and `/etc/deckterm/broker.json` (section 7) | The root step with `--isolation`. Each link to a Unix account records the account's name, user id and group id, and DeckTerm checks them again: make each person's account again with the same three values (`sudo useradd -u <uid> ...`), or link it again in Settings → Users. |
+| The running terminals (tmux) | Nothing: they ended with the old machine. Their records end at the first start. |
+| People's home folders and project folders | Your own server backup; DeckTerm's backup never holds them. |
+
+**The commands.** As the service account on the new machine:
+
+1. Set it up as a new server (1.1 to 1.3): the service account (same name as
+   before, so that paths stay the same), Bun at the version of `.bun-version`,
+   the root step. For company sign-in, put the key and certificate back first, at
+   the same paths and with the same modes (8.3).
+2. Install the same release with the same options as before (1.4 or 8.0,
+   including `--with-backup` when you used it), then add back your own lines of
+   the settings file. Do not sign in or finish setup: the restore needs a fresh
+   install that nobody owns yet.
+3. Copy the backup set into a folder of its own, outside the state folder:
+
+   ```bash
+   install -d -m 0700 ~/deckterm-restore/backups
+   install -m 0600 <where you keep it>/deckterm-<time>.* ~/deckterm-restore/backups/
+   ```
+
+4. Stop DeckTerm, restore, start:
+
+   ```bash
+   systemctl --user stop deckterm.service
+   cd ~/apps/deckterm/current
+   env -i HOME="$HOME" PATH="$PATH" ~/.bun/bin/bun --env-file="$HOME/apps/deckterm/shared/.env" scripts/restore-state.ts new-machine ~/deckterm-restore/backups/deckterm-<time>.manifest.json
+   systemctl --user start deckterm.service
+   ```
+
+What you should see: "Restored backup <time> into <state folder>.", how many
+company sign-in sessions it ended, where it kept the fresh install's state
+folder, and "Next: systemctl --user start deckterm.service".
+
+**What the restore command does.** It checks the set again (every file there,
+sizes and SHA-256 as the manifest says, SQLite's integrity check) and that its
+database has exactly the schema steps of this release. It takes the state
+folder's lock, which a running DeckTerm holds, and checks that the state folder
+belongs to a fresh install: nobody in it yet. Then it moves the fresh state folder
+aside to `<state folder>.before-restore-<time>` (it deletes nothing), restores
+the set into a new private folder at the state folder's path (mode 0700, files
+0600, owned by the service account), and ends every company sign-in session in
+it, with one audit row (`auth.sessions.revoke_all`, reason `restore`). Ending
+them follows the rule of 8.10: sign-ins from before must not come back to life,
+and a backup holds the ones that were live when it ran, including ones ended
+since. Everyone signs in again; their terminals are new ones.
+
+It refuses, says why and changes nothing, when:
+
+- a file of the set is missing, or its size or SHA-256 differs from the manifest;
+- the set was made by another release (its database has other schema steps):
+  install the release the backup was made with, restore there, and upgrade
+  afterwards with `upgrade.sh` (section 4);
+- DeckTerm is running on the state folder (stop it first);
+- the state folder already has people in it (it is not a fresh install; to go
+  back to a backup on the same server, see `docs/upgrade-and-backup-runbook.md`,
+  section 5);
+- the state folder is missing, a link, not the account's, or open to other
+  accounts; or the set lies inside the state folder.
+
+**Afterwards.** Sign in as the owner and check Settings → Users and the audit
+trail. Then delete the kept folder `<state folder>.before-restore-<time>` and
+`~/deckterm-restore`. The next daily backup runs as before.
+
+**How the project tests it.** The CI job `fresh-install-restore`
+(`bash scripts/fresh-install-e2e/run.sh --list` lists its steps) installs with
+company sign-in and the daily backup on a throwaway machine, makes the first
+owner, adds a second person, gives them a folder and saves a setting, lets the
+backup timer's service make a backup and copies it off the machine. Then it loses
+the machine (`--uninstall`, and the deploy folder, the state folder and the key
+folder moved out of reach), installs the same release again, restores with the
+commands above, and checks through the API that the people, roles, grant, setting
+and audit rows are back, that the owner opens a terminal, and that the browser
+session from before the loss is refused. It also checks that a damaged set and a
+running DeckTerm are refused and that no setup token or key reaches a log. What it
+cannot show: the account, its Bun and the root step's packages stay from the
+first install on the same runner. The job has a budget of 25 minutes; it prints
+how long the stop, restore and start took ("the restore ... took N s"). Its first
+measured time is recorded in `docs/plans/2026-12-12-restore-on-clean-machine.md`
+once the job has run.
+
 ## 4. Upgrade
 
 `scripts/upgrade.sh` moves the server to a newer published release. Run it as the
