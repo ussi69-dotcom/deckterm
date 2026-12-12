@@ -750,6 +750,10 @@ const DECKTERM_CAPTURE_ROOT =
 const brokeredTmuxCache = new BrokeredTmuxBackendCache({
   namespace: TMUX_SESSION_NAMESPACE,
   captureRoot: DECKTERM_CAPTURE_ROOT,
+  // Isolation plan slice I4: the protocol the start-up handshake read. Null
+  // when it did not run (isolation off, CI/test, preflight): the brokered
+  // backend then sends no protocol-3 request.
+  brokerProtocol: () => brokerHandshakeAtStartup?.report.protocol ?? null,
 });
 
 /**

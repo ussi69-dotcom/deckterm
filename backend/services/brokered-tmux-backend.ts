@@ -8,7 +8,14 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { buildTmuxSessionName } from "../tmux-session-names";
-import { brokerExec, brokerKill, brokerSpawn } from "./broker-client";
+import {
+  brokerExec,
+  brokerKill,
+  brokerSpawn,
+  brokerSpeaksServerProof,
+  brokerVerifyServer,
+  type BrokerServerFacts,
+} from "./broker-client";
 import type {
   TerminalCreateSessionOptions,
   BrokeredExecContext,
@@ -18,7 +25,11 @@ import type {
   TerminalBackendSession,
   TerminalScrollDirection,
 } from "./terminal-backend";
-import type { TmuxPipeDelta, TmuxSessionInfo } from "./tmux-terminal-backend";
+import type {
+  TmuxPipeDelta,
+  TmuxSessionInfo,
+  TmuxSessionLiveness,
+} from "./tmux-terminal-backend";
 import type { TmuxScrollState } from "./tmux-scroll-state";
 
 /**
@@ -37,7 +48,46 @@ export type BrokeredTmuxBackendOptions = {
   namespace: string;
   captureRoot: string;
   exec: BrokeredExecContext;
+  /** The protocol the installed broker reported at start-up (the version
+   *  handshake); null when the handshake did not run. Only a broker of
+   *  protocol 3 or newer is sent verify-server and the display-message
+   *  formats; with anything else this backend behaves as it did before. */
+  brokerProtocol?: () => number | null;
+  /** The broker's verify-server; replaced only by tests. */
+  verifyServer?: (
+    uid: number,
+    pid: number | null,
+  ) => Promise<BrokerServerFacts | null>;
 };
+
+const PANE_INFO_FORMAT =
+  "#{pane_current_path}\t#{window_width}\t#{window_height}\t#{pane_pid}\t#{pane_current_command}";
+const BROKERED_LIVENESS_TIMEOUT_MS = 5_000;
+
+/**
+ * Reads `list-sessions -F "#{pid}\t#{session_name}"`: the server's pid (the
+ * same on every line) and the session names. Null when the text does not have
+ * that shape.
+ */
+function parseServerSessionList(
+  stdout: string,
+): { pid: number; names: string[] } | null {
+  const lines = stdout.split("\n").filter((line) => line !== "");
+  if (lines.length === 0) return null;
+  let pid: number | null = null;
+  const names: string[] = [];
+  for (const line of lines) {
+    const tab = line.indexOf("\t");
+    if (tab <= 0) return null;
+    const pidText = line.slice(0, tab);
+    if (!/^[1-9][0-9]{0,9}$/.test(pidText)) return null;
+    const linePid = Number(pidText);
+    if (pid !== null && linePid !== pid) return null;
+    pid = linePid;
+    names.push(line.slice(tab + 1));
+  }
+  return pid === null ? null : { pid, names };
+}
 
 // The broker's session-id regex, re-asserted server-side before any path join
 // so capture-path safety never rests solely on broker-side validation.
@@ -61,11 +111,29 @@ export class BrokeredTmuxBackend implements TerminalBackend {
   readonly exec: BrokeredExecContext;
   // Per-session cwd so control ops pass a dir the mapped user can traverse.
   private readonly sessionCwds = new Map<string, string>();
+  private readonly brokerProtocol: () => number | null;
+  private readonly verifyServer: (
+    uid: number,
+    pid: number | null,
+  ) => Promise<BrokerServerFacts | null>;
+  // Serializes check-and-arm per session, as TmuxTerminalBackend does: two
+  // concurrent calls could both read pane_pipe=0 and both run the toggling
+  // `pipe-pane -o`, closing the pipe the first one opened.
+  private readonly pipeArmLocks = new Map<string, Promise<unknown>>();
 
   constructor(options: BrokeredTmuxBackendOptions) {
     this.namespace = options.namespace;
     this.captureRoot = options.captureRoot;
     this.exec = options.exec;
+    this.brokerProtocol = options.brokerProtocol ?? (() => null);
+    this.verifyServer =
+      options.verifyServer ?? ((uid, pid) => brokerVerifyServer(uid, pid));
+  }
+
+  /** Whether the installed broker knows the protocol-3 requests, as the
+   *  start-up handshake learned it. Never guessed from an error. */
+  private speaksServerProof(): boolean {
+    return brokerSpeaksServerProof(this.brokerProtocol());
   }
 
   private cwdFor(sessionName: string): string {
@@ -138,8 +206,10 @@ export class BrokeredTmuxBackend implements TerminalBackend {
       );
     }
 
+    // History (10,000 lines) and the other server options are set by the
+    // broker itself when it starts the per-user server (protocol 3); a
+    // `set-option -g` from here was always refused.
     await this.hideStatusBar(sessionName);
-    await this.ensureHistoryLimit(sessionName);
     await this.resize(sessionName, cols, rows);
     const { pipePath, pipeOffset } = await this.ensurePipeCapture(sessionName);
 
@@ -245,9 +315,9 @@ export class BrokeredTmuxBackend implements TerminalBackend {
     const count = Math.max(1, Math.min(100, Math.trunc(lines)));
     // Same guard as TmuxTerminalBackend.scrollHistory: the alternate screen
     // has no tmux history, and an empty copy-mode there steals input. Unlike
-    // there, an unreadable state does not refuse: the broker's display-message
-    // parser currently rejects every format operand, and refusing on that
-    // would take away the scrolling brokered terminals have today.
+    // there, an unreadable state does not refuse: a broker before protocol 3
+    // rejects every display-message format, and refusing on that would take
+    // away the scrolling brokered terminals have with it.
     const altState = await this.control(sessionName, [
       "display-message",
       "-t",
@@ -340,21 +410,66 @@ export class BrokeredTmuxBackend implements TerminalBackend {
     return res.code === 0;
   }
 
+  /**
+   * Tri-state liveness of one session, the same answers as
+   * TmuxTerminalBackend.sessionLiveness. "missing" only on proof of absence:
+   * the per-user server scope is inactive, or the server verified as
+   * DeckTerm's own (in the scope, running as the uid) does not list the
+   * session. Everything unclear is "unknown": a broker before protocol 3
+   * (no request is sent), a refusal (exit 71) or timeout of verify-server, a
+   * server that cannot be listed while the scope is active, or a server on
+   * the socket that is not DeckTerm's own. "unknown" must never end a row.
+   */
+  async sessionLiveness(
+    sessionName: string,
+    timeoutMs = BROKERED_LIVENESS_TIMEOUT_MS,
+  ): Promise<TmuxSessionLiveness> {
+    if (!this.speaksServerProof()) return "unknown";
+    let listed: { pid: number; names: string[] } | null = null;
+    try {
+      const res = await this.control(
+        sessionName,
+        ["list-sessions", "-F", "#{pid}\t#{session_name}"],
+        timeoutMs,
+      );
+      if (res.code === 0) listed = parseServerSessionList(res.stdout);
+    } catch {
+      listed = null;
+    }
+    let facts: BrokerServerFacts | null;
+    try {
+      facts = await this.verifyServer(this.exec.uid, listed?.pid ?? null);
+    } catch {
+      return "unknown";
+    }
+    if (!facts) return "unknown";
+    if (!facts.scopeActive) return "missing";
+    if (!listed) return "unknown";
+    if (!facts.processUidMatches || !facts.processInScope) return "unknown";
+    return listed.names.includes(sessionName) ? "alive" : "missing";
+  }
+
   async getSessionInfo(sessionName: string): Promise<TmuxSessionInfo> {
-    const res = await this.control(sessionName, [
-      "display-message",
-      "-t",
-      sessionName,
-      "-p",
-      "#{pane_current_path}\t#{window_width}\t#{window_height}\t#{pane_pid}\t#{pane_current_command}",
-    ]);
+    // No made-up folder: an unreadable answer leaves cwd empty (unknown). A
+    // broker before protocol 3 refuses the format, so it is not asked.
+    let text = "";
+    if (this.speaksServerProof()) {
+      const res = await this.control(sessionName, [
+        "display-message",
+        "-t",
+        sessionName,
+        "-p",
+        PANE_INFO_FORMAT,
+      ]);
+      if (res.code === 0) text = res.stdout.replace(/\r?\n$/, "");
+    }
     const [
-      cwd = "/home/deploy",
+      cwd = "",
       colsStr = "120",
       rowsStr = "30",
       panePidStr = "0",
       paneCurrentCommand = "",
-    ] = res.stdout.trim().split("\t");
+    ] = text === "" ? [] : text.split("\t");
     return {
       cwd,
       cols: parseInt(colsStr, 10) || 120,
@@ -423,25 +538,56 @@ export class BrokeredTmuxBackend implements TerminalBackend {
     ]);
   }
 
-  // See TmuxTerminalBackend.ensureHistoryLimit — same tmux default (2000
-  // lines) vs. frontend scrollback (10000) mismatch applies to brokered
-  // per-uid tmux servers too.
-  private async ensureHistoryLimit(sessionName: string): Promise<void> {
-    await this.control(sessionName, [
-      "set-option",
-      "-g",
-      "history-limit",
-      "10000",
-    ]);
+  private async ensurePipeCapture(
+    sessionName: string,
+  ): Promise<{ pipePath: string; pipeOffset: number }> {
+    const prev = this.pipeArmLocks.get(sessionName) ?? Promise.resolve();
+    const run = prev.then(
+      () => this.ensurePipeCaptureLocked(sessionName),
+      () => this.ensurePipeCaptureLocked(sessionName),
+    );
+    const guard = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.pipeArmLocks.set(sessionName, guard);
+    try {
+      return await run;
+    } finally {
+      if (this.pipeArmLocks.get(sessionName) === guard) {
+        this.pipeArmLocks.delete(sessionName);
+      }
+    }
   }
 
-  private async ensurePipeCapture(
+  /**
+   * `pipe-pane -o` toggles: a second call closes an open pipe, and this runs
+   * on create and on every attach. With a protocol-3 broker the pane is asked
+   * first and the pipe is armed only when it reports none open ("0"); an
+   * unreadable answer arms nothing. A broker before protocol 3 refuses that
+   * question, so the pipe is armed unconditionally, as before.
+   */
+  private async shouldArmPipe(sessionName: string): Promise<boolean> {
+    if (!this.speaksServerProof()) return true;
+    const state = await this.control(sessionName, [
+      "display-message",
+      "-t",
+      sessionName,
+      "-p",
+      "#{pane_pipe}",
+    ]);
+    return state.code === 0 && state.stdout.trim() === "0";
+  }
+
+  private async ensurePipeCaptureLocked(
     sessionName: string,
   ): Promise<{ pipePath: string; pipeOffset: number }> {
     const pipePath = this.pipePathFor(sessionName);
     // The broker owns the capture command (helper path + session id); we pass
     // only the fixed -o flag and the validated -t target.
-    await this.control(sessionName, ["pipe-pane", "-o", "-t", sessionName]);
+    if (await this.shouldArmPipe(sessionName)) {
+      await this.control(sessionName, ["pipe-pane", "-o", "-t", sessionName]);
+    }
     // Offset starts at the current spool size (fd-safe stat via readPipeDelta
     // machinery: a 0-return offset just means "start from 0").
     const delta = await this.readPipeDelta(pipePath, 0);
@@ -458,11 +604,17 @@ export class BrokeredTmuxBackend implements TerminalBackend {
 export class BrokeredTmuxBackendCache {
   private readonly namespace: string;
   private readonly captureRoot: string;
+  private readonly brokerProtocol?: () => number | null;
   private readonly byUid = new Map<number, BrokeredTmuxBackend>();
 
-  constructor(options: { namespace: string; captureRoot: string }) {
+  constructor(options: {
+    namespace: string;
+    captureRoot: string;
+    brokerProtocol?: () => number | null;
+  }) {
     this.namespace = options.namespace;
     this.captureRoot = options.captureRoot;
+    this.brokerProtocol = options.brokerProtocol;
   }
 
   get(exec: BrokeredExecContext): BrokeredTmuxBackend {
@@ -484,6 +636,7 @@ export class BrokeredTmuxBackendCache {
       namespace: this.namespace,
       captureRoot: this.captureRoot,
       exec,
+      brokerProtocol: this.brokerProtocol,
     });
     this.byUid.set(exec.uid, backend);
     return backend;

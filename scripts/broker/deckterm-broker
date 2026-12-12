@@ -11,6 +11,9 @@
 #   kill   --session <id> | --tmux-server --uid <n>
 #   check [--json]              (health probe: perms/config/systemd, rc 0/1;
 #                               --json adds the protocol and file hashes)
+#   verify-server --uid <n> [--pid <n>]
+#                               (read-only facts about a per-user tmux server
+#                               as JSON, protocol 3; see do_verify_server)
 #   __drop --token <key>        (internal re-exec stage; NOT for direct use)
 #
 # The broker NEVER trusts caller argv for the privileged action: spawn/exec
@@ -44,7 +47,7 @@ CONFIG_PATH = "/etc/deckterm/broker.json"
 # may still require of it. A server starts under isolation only when
 # COMPATIBLE_FROM <= its required protocol <= PROTOCOL. A broker without these
 # constants answers only plain `check` with `ok`, which counts as protocol 1.
-PROTOCOL = 2
+PROTOCOL = 3
 COMPATIBLE_FROM = 1
 
 # The installed files `check --json` hashes: fixed names in the folder of
@@ -76,6 +79,25 @@ def scope_active(cfg, unit):
         os.P_WAIT, systemctl, [systemctl, "is-active", "--quiet", unit]
     )
     return rc == 0
+
+
+def scope_state(cfg, unit):
+    """True when the unit is active, False when systemctl says it is not
+    (exit 3: inactive or failed; exit 4: no such unit, as a collected
+    transient scope is), None when systemctl could not tell (any other exit,
+    or it could not run). Only False is proof that the scope is gone."""
+    systemctl = systemctl_path(cfg)
+    try:
+        rc = os.spawnv(
+            os.P_WAIT, systemctl, [systemctl, "is-active", "--quiet", unit]
+        )
+    except OSError:
+        return None
+    if rc == 0:
+        return True
+    if rc in (3, 4):
+        return False
+    return None
 
 # libc prctl constants
 PR_SET_KEEPCAPS = 8
@@ -478,6 +500,61 @@ def _t_fmt(tok):
     return tok
 
 
+# The only formats `display-message` answers (protocol 3, isolation plan slice
+# I4): whether the pane's output pipe is open, whether the pane shows the
+# alternate screen, and the pane facts the server's runtime sync reads.
+DISPLAY_MESSAGE_FORMATS = frozenset((
+    "#{pane_pipe}",
+    "#{alternate_on}",
+    "#{pane_current_path}\t#{window_width}\t#{window_height}\t#{pane_pid}"
+    "\t#{pane_current_command}",
+))
+
+# The options a per-user tmux server gets when the broker starts it (protocol
+# 3): the same values DeckTerm pins on its own tmux servers
+# (TmuxTerminalBackend.ensureServerOptions). Constants only; no caller input.
+# -q keeps a tmux without the option (theme and copy-mode-line-numbers are
+# newer than tmux 3.4) from failing the command sequence.
+TMUX_SERVER_OPTIONS = (
+    ("-g", "history-limit", "10000"),
+    ("-g", "mouse", "off"),
+    ("-gq", "copy-mode-line-numbers", "off"),
+    ("-s", "set-clipboard", "on"),
+    ("-gq", "theme", "terminal"),
+)
+
+
+def tmux_server_start_argv(first):
+    """The tmux command sequence for the request that starts a per-user
+    server: start-server, then the fixed options, then the request itself
+    (`first`, already rebuilt by build_tmux_subcmd_argv). The options are set
+    before the first session exists, so its first pane already gets the
+    history limit. A lone ";" argument separates tmux commands."""
+    out = ["start-server"]
+    for flag, name, value in TMUX_SERVER_OPTIONS:
+        out += [";", "set-option", flag, name, value]
+    if first != ["start-server"]:
+        out += [";"] + list(first)
+    return out
+
+
+def refuse_tmux_semicolon_values(raw_cwd, cwd, profile_args, shell):
+    """tmux reads an argument that ENDS in ";" (also "\\;") as the end of a
+    command, so such a value could end the request early and turn the next
+    argument into a command of its own, behind the fixed options of a server
+    start. Every value that can reach tmux's command arguments is checked here,
+    once, before anything is started: the caller's --cwd (as given and as
+    resolved; it becomes new-session -c), every profile argument (subcommand,
+    flags, targets, numbers, -F formats, the ignored new-session -c), and the
+    account's login shell (new-session's command). A ";" elsewhere in a value
+    is harmless and stays allowed."""
+    values = [("--cwd", raw_cwd), ("--cwd", cwd), ("login shell", shell or "")]
+    values += [("tmux argument", tok) for tok in (profile_args or [])]
+    for label, value in values:
+        if isinstance(value, str) and value.endswith(";"):
+            die("tmux_arg_semicolon: %s ends in ';': %r" % (label, value))
+
+
 def _t_flags(tokens, bool_flags, value_flags, combined=()):
     """Parse `tokens` (subcommand operands) into a dict. `bool_flags` is a set of
     valueless flags; `value_flags` maps a flag → validator(next_token). `combined`
@@ -612,16 +689,16 @@ def build_tmux_subcmd_argv(sub, operands, pw, cwd, cols, rows):
                 % (option, value))
         return ["set-option", "-t", f["-t"], "status", value]
     if sub == "display-message":
-        f = _t_flags(operands, bool_flags={"-p"},
-                     value_flags={"-t": _t_name, "-F": _t_fmt})
-        # display-message prints a format with -p; the format follows as an
-        # operand. Accept a single trailing format operand, validated no `#(`.
-        trailing = [t for t in operands
-                    if t not in ("-p", "-t", f.get("-t"))]
-        if "-t" not in f or not f.get("-p") or len(trailing) != 1:
-            die("display-message only supports: -t <name> -p <format>")
-        fmt = _t_fmt(trailing[0])
-        return ["display-message", "-t", f["-t"], "-p", fmt]
+        # Protocol 3: exactly `-t <name> -p <format>`, and the format must be
+        # one of DISPLAY_MESSAGE_FORMATS, compared as a whole string. Nothing
+        # else is accepted (no other format, no `#(`, no other flag).
+        if len(operands) != 4 or operands[0] != "-t" or operands[2] != "-p":
+            die("display-message only supports: -t <name> -p <allowed format>")
+        name = _t_name(operands[1])
+        fmt = operands[3]
+        if fmt not in DISPLAY_MESSAGE_FORMATS or "#(" in fmt:
+            die("display-message format not allowed: %r" % fmt)
+        return ["display-message", "-p", "-t", name, fmt]
     if sub in ("start-server", "kill-server"):
         if operands:
             die("%s takes no arguments" % sub)
@@ -1066,7 +1143,8 @@ def build_search_argv(grep_path, operands, cfg):
     return argv
 
 
-def assemble_argv(cfg, profile, pw, cwd, cols, rows, extra_args, session):
+def assemble_argv(cfg, profile, pw, cwd, cols, rows, extra_args, session,
+                  starts_server=False):
     kind = profile.get("kind")
     if kind == "pty":
         if extra_args:
@@ -1119,6 +1197,8 @@ def assemble_argv(cfg, profile, pw, cwd, cols, rows, extra_args, session):
                     "%s %s" % (helper, session)]
         else:
             args = build_tmux_subcmd_argv(sub, operands, pw, cwd, cols, rows)
+            if starts_server:
+                args = tmux_server_start_argv(args)
         return [tmux, "-S", sock] + args
     die("profile kind not supported: %r" % kind)
 
@@ -1153,6 +1233,9 @@ def do_spawn(cfg, args, is_exec):
 
     profile = get_profile(cfg, args.profile)
     kind = profile.get("kind")
+    if kind == "tmux":
+        refuse_tmux_semicolon_values(args.cwd, cwd, args.profile_args,
+                                     pw.pw_shell)
 
     # A tmux subcommand that would START the per-user server (the FIRST
     # new-session/start-server for this uid) runs in the per-user server scope;
@@ -1189,7 +1272,8 @@ def do_spawn(cfg, args, is_exec):
             provision_capture_dir(cfg, args.session, pw.pw_uid)
 
     argv = assemble_argv(
-        cfg, profile, pw, cwd, args.cols, args.rows, args.profile_args, args.session
+        cfg, profile, pw, cwd, args.cols, args.rows, args.profile_args, args.session,
+        starts_server=starts_server,
     )
     # For tmux ops that aren't the server-spawning ones, run in an anonymous
     # per-invocation scope (no persistent unit) so they end with the client.
@@ -1283,6 +1367,20 @@ def _fchdir_beneath_root(root_abs, reldir):
         os.close(dirfd)
 
 
+def cgroup_path_components(cgroup):
+    """Every path component of every line of a /proc/<pid>/cgroup text
+    (format: hierarchy-id:controllers:/path). A unit counts as holding the
+    process only when its name is one of these WHOLE components, never a
+    substring. Shared by do_drop (am I inside my scope?) and verify-server
+    (is that process inside the per-user server scope?)."""
+    components = set()
+    for line in cgroup.strip().splitlines():
+        # format: hierarchy-id:controllers:/path
+        path = line.split(":", 2)[-1]
+        components.update(seg for seg in path.split("/") if seg)
+    return components
+
+
 def do_drop(cfg, token):
     record = read_consume_drop_record(cfg, token)
     uid = int(record["uid"])
@@ -1316,11 +1414,7 @@ def do_drop(cfg, token):
             cgroup = fh.read()
     except OSError as exc:
         die("cannot read cgroup: %s" % exc)
-    components = set()
-    for line in cgroup.strip().splitlines():
-        # format: hierarchy-id:controllers:/path
-        path = line.split(":", 2)[-1]
-        components.update(seg for seg in path.split("/") if seg)
+    components = cgroup_path_components(cgroup)
     if expected_unit not in components:
         die("cgroup mismatch: %r not a component of %r" % (expected_unit, cgroup.strip()))
 
@@ -1474,6 +1568,120 @@ def do_kill(cfg, args):
     return 0 if rc == 0 else 0  # stop of an already-gone unit is not an error
 
 
+# --------------------------------------------------------------------------
+# verify-server (protocol 3, isolation plan slice I4). Read-only facts about a
+# per-user tmux server, so the server can tell DeckTerm's own server (started
+# by this broker in deckterm-tmuxsrv-<uid>.scope, running as that uid) from one
+# the account started itself on the same socket. Takes two numbers, sends no
+# signal, starts nothing, and opens only /proc/<pid>/status and
+# /proc/<pid>/cgroup of the validated pid.
+# --------------------------------------------------------------------------
+
+_DECIMAL_RE = re.compile(r"[1-9][0-9]{0,9}")
+VERIFY_UID_MAX = 2147483647
+# The kernel's highest possible pid (PID_MAX_LIMIT on 64-bit Linux).
+VERIFY_PID_MAX = 4194304
+
+
+def _positive_decimal(tok, upper, label):
+    """A positive decimal integer written plainly (ASCII digits, no sign, no
+    space, no leading zero, nothing else) and at most `upper`; refuses
+    otherwise."""
+    if not isinstance(tok, str) or not _DECIMAL_RE.fullmatch(tok):
+        die("verify-server: %s must be a positive decimal integer" % label)
+    value = int(tok)
+    if value > upper:
+        die("verify-server: %s out of range" % label)
+    return value
+
+
+def status_real_uid(status):
+    """The real uid from a /proc/<pid>/status text (first number of the
+    `Uid:` line), or None when there is no such line."""
+    for line in status.splitlines():
+        if line.startswith("Uid:"):
+            fields = line.split()
+            if len(fields) >= 2 and re.fullmatch(r"[0-9]{1,10}", fields[1]):
+                return int(fields[1])
+            return None
+    return None
+
+
+def _read_proc_status_cgroup(pid):
+    """(status text, cgroup text) of /proc/<pid>, both read through one
+    directory fd so they describe the same process even if the pid is reused
+    in between; None when the process is gone or anything cannot be read."""
+    try:
+        dfd = os.open("/proc/%d" % pid,
+                      os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        texts = []
+        for name in ("status", "cgroup"):
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         dir_fd=dfd)
+            try:
+                chunks = []
+                size = 0
+                while True:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > 1024 * 1024:
+                        return None
+                    chunks.append(chunk)
+            finally:
+                os.close(fd)
+            texts.append(b"".join(chunks).decode("utf-8", "replace"))
+        return texts[0], texts[1]
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(dfd)
+
+
+def verify_server_facts(cfg, uid, pid, read_proc=None):
+    """The three facts verify-server answers, each true or false. scope_active
+    comes from systemd; when systemd cannot tell, the request is refused (exit
+    71) rather than answered false, because false is read as proof that the
+    server is gone. The process facts are false when no pid was given, or when
+    the process vanished or could not be read."""
+    unit = "deckterm-tmuxsrv-%d.scope" % uid
+    active = scope_state(cfg, unit)
+    if active is None:
+        die("verify-server: scope_state_unknown for %s" % unit)
+    uid_matches = False
+    in_scope = False
+    if pid is not None:
+        texts = (read_proc or _read_proc_status_cgroup)(pid)
+        if texts is not None:
+            status, cgroup = texts
+            uid_matches = status_real_uid(status) == uid
+            in_scope = unit in cgroup_path_components(cgroup)
+    return {
+        "uid": uid,
+        "pid": pid,
+        "scope_active": bool(active),
+        "process_uid_matches": bool(uid_matches),
+        "process_in_scope": bool(in_scope),
+    }
+
+
+def do_verify_server(cfg, args):
+    uid = _positive_decimal(args.uid, VERIFY_UID_MAX, "--uid")
+    if uid < int(cfg.get("min_uid", 1000)):
+        die("verify-server: --uid below min_uid")
+    pid = None
+    if args.pid is not None:
+        pid = _positive_decimal(args.pid, VERIFY_PID_MAX, "--pid")
+    facts = verify_server_facts(cfg, uid, pid)
+    _log(verb="verify-server", uid=uid, pid=pid, verdict="allow")
+    sys.stdout.write(json.dumps(facts, sort_keys=True, separators=(",", ":")) + "\n")
+    return 0
+
+
 def _installed_file_sha256(name):
     """sha256 (hex) of one installed file in the broker's own folder, or None
     when it is missing or not a regular file. `name` is one of the fixed
@@ -1564,6 +1772,12 @@ def build_parser():
     c = sub.add_parser("check", add_help=False)
     c.add_argument("--json", action="store_true")
 
+    # Strings, validated by do_verify_server itself (argparse's int() would
+    # accept "+1", " 1" and "01").
+    v = sub.add_parser("verify-server", add_help=False, allow_abbrev=False)
+    v.add_argument("--uid", required=True)
+    v.add_argument("--pid")
+
     dr = sub.add_parser("__drop", add_help=False)
     dr.add_argument("--token", required=True)
     return p
@@ -1594,6 +1808,8 @@ def main(argv):
         return do_kill(_CONFIG, args)
     if args.verb == "check":
         return do_check(_CONFIG, as_json=args.json)
+    if args.verb == "verify-server":
+        return do_verify_server(_CONFIG, args)
     die("unknown verb")
 
 

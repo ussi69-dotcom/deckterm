@@ -339,3 +339,238 @@ test("raw backend attach without exec never touches the broker (legacy)", async 
   });
   expect(calls.filter((c) => c.fn === "brokerSpawn")).toHaveLength(0);
 });
+
+// --- broker protocol 3 (isolation plan slice I4) ----------------------------
+
+type Facts = {
+  scopeActive: boolean;
+  processUidMatches: boolean;
+  processInScope: boolean;
+};
+const VERIFIED: Facts = {
+  scopeActive: true,
+  processUidMatches: true,
+  processInScope: true,
+};
+const S1 = "deckterm_decktermdev_s1";
+
+function backendWith(
+  protocol: number | null,
+  verify: (uid: number, pid: number | null) => Promise<Facts | null> = async () => {
+    throw new Error("verify-server must not be called");
+  },
+) {
+  const verifyCalls: [number, number | null][] = [];
+  const b = new BrokeredTmuxBackend({
+    namespace: "deckterm-dev",
+    captureRoot: "/var/lib/deckterm/capture",
+    exec: EXEC,
+    brokerProtocol: () => protocol,
+    verifyServer: async (uid, pid) => {
+      verifyCalls.push([uid, pid]);
+      return verify(uid, pid);
+    },
+  });
+  return { b, verifyCalls };
+}
+
+const execArgs = () =>
+  calls.filter((c) => c.fn === "brokerExec").map((c) => c.opts.profileArgs);
+
+test("liveness with a broker before protocol 3, or no handshake, asks nothing and is unknown", async () => {
+  for (const protocol of [null, 1, 2]) {
+    calls.length = 0;
+    const { b, verifyCalls } = backendWith(protocol);
+    expect(await b.sessionLiveness(S1)).toBe("unknown");
+    expect(calls).toHaveLength(0);
+    expect(verifyCalls).toHaveLength(0);
+  }
+});
+
+test("liveness is alive only when the verified DeckTerm server lists the session", async () => {
+  const { b, verifyCalls } = backendWith(3, async () => VERIFIED);
+  execResult = { code: 0, stdout: `4242\t${S1}\n4242\tdeckterm_decktermdev_s2\n`, stderr: "" };
+  expect(await b.sessionLiveness(S1)).toBe("alive");
+  // One list as the mapped user, then verify-server about that very pid.
+  expect(execArgs()).toEqual([["list-sessions", "-F", "#{pid}\t#{session_name}"]]);
+  expect(calls[0]!.opts.username).toBe("alice");
+  expect(verifyCalls).toEqual([[2000, 4242]]);
+  // A prefix of the name is not the session.
+  calls.length = 0;
+  execResult = { code: 0, stdout: `4242\t${S1}x\n`, stderr: "" };
+  expect(await b.sessionLiveness(S1)).toBe("missing");
+});
+
+test("liveness is missing when the verified server lacks the session", async () => {
+  const { b } = backendWith(3, async () => VERIFIED);
+  execResult = { code: 0, stdout: "4242\tdeckterm_decktermdev_s2\n", stderr: "" };
+  expect(await b.sessionLiveness(S1)).toBe("missing");
+});
+
+test("liveness is missing when the per-user server scope is inactive", async () => {
+  const inactive: Facts = { scopeActive: false, processUidMatches: false, processInScope: false };
+  // No server answers on the socket (tmux exit 1): asked without a pid.
+  const none = backendWith(3, async () => inactive);
+  execResult = { code: 1, stdout: "", stderr: "no server running" };
+  expect(await none.b.sessionLiveness(S1)).toBe("missing");
+  expect(none.verifyCalls).toEqual([[2000, null]]);
+  // Even if something answers on the socket, an inactive scope is proof.
+  const other = backendWith(3, async () => inactive);
+  execResult = { code: 0, stdout: `4242\t${S1}\n`, stderr: "" };
+  expect(await other.b.sessionLiveness(S1)).toBe("missing");
+});
+
+test("liveness is unknown on exit 71 or a timeout", async () => {
+  // The list is refused (exit 71) while the scope is active.
+  const refusedList = backendWith(3, async () => VERIFIED);
+  execResult = { code: 71, stdout: "", stderr: "deckterm-broker: tmux_server_foreign" };
+  expect(await refusedList.b.sessionLiveness(S1)).toBe("unknown");
+  expect(refusedList.verifyCalls).toEqual([[2000, null]]);
+  // The list is killed by the timeout while the scope is active.
+  const timedOutList = backendWith(3, async () => VERIFIED);
+  execResult = { code: 143, stdout: "", stderr: "" };
+  expect(await timedOutList.b.sessionLiveness(S1)).toBe("unknown");
+  // verify-server refused (exit 71) or timed out: the client gives null.
+  execResult = { code: 0, stdout: `4242\t${S1}\n`, stderr: "" };
+  expect(await backendWith(3, async () => null).b.sessionLiveness(S1)).toBe("unknown");
+  const slow = backendWith(3, () => new Promise((resolve) => setTimeout(() => resolve(null), 20)));
+  expect(await slow.b.sessionLiveness(S1)).toBe("unknown");
+  const thrown = backendWith(3, async () => {
+    throw new Error("spawn failed");
+  });
+  expect(await thrown.b.sessionLiveness(S1)).toBe("unknown");
+  // A list the backend cannot read.
+  execResult = { code: 0, stdout: "not a list\n", stderr: "" };
+  expect(await backendWith(3, async () => VERIFIED).b.sessionLiveness(S1)).toBe("unknown");
+  execResult = { code: 0, stdout: `4242\t${S1}\n4243\tdeckterm_decktermdev_s2\n`, stderr: "" };
+  expect(await backendWith(3, async () => VERIFIED).b.sessionLiveness(S1)).toBe("unknown");
+});
+
+test("liveness never calls a server that is not DeckTerm's own alive or missing", async () => {
+  execResult = { code: 0, stdout: `4242\t${S1}\n`, stderr: "" };
+  for (const facts of [
+    { scopeActive: true, processUidMatches: true, processInScope: false },
+    { scopeActive: true, processUidMatches: false, processInScope: true },
+  ]) {
+    expect(await backendWith(3, async () => facts).b.sessionLiveness(S1)).toBe("unknown");
+  }
+  execResult = { code: 0, stdout: "4242\tdeckterm_decktermdev_s2\n", stderr: "" };
+  expect(
+    await backendWith(3, async () => ({
+      scopeActive: true,
+      processUidMatches: true,
+      processInScope: false,
+    })).b.sessionLiveness(S1),
+  ).toBe("unknown");
+});
+
+test("the pipe is not re-armed when #{pane_pipe} is 1", async () => {
+  const { b } = backendWith(3);
+  execResult = { code: 0, stdout: "1\n", stderr: "" };
+  await b.attach(S1, { cwd: "/home/alice", cols: 80, rows: 24, terminal: {} });
+  expect(execArgs()).toContainEqual(["display-message", "-t", S1, "-p", "#{pane_pipe}"]);
+  expect(execArgs().filter((a) => a[0] === "pipe-pane")).toHaveLength(0);
+
+  calls.length = 0;
+  const session = await b.createSession(
+    "abc12345-0000-0000-0000-000000000000",
+    "/home/alice",
+    80,
+    24,
+    "user_a",
+    "a@example.com",
+  );
+  expect(execArgs()).toContainEqual([
+    "display-message",
+    "-t",
+    session.sessionName,
+    "-p",
+    "#{pane_pipe}",
+  ]);
+  expect(execArgs().filter((a) => a[0] === "pipe-pane")).toHaveLength(0);
+});
+
+test("the pipe is armed once when #{pane_pipe} is 0, and not at all when it cannot be read", async () => {
+  const { b } = backendWith(3);
+  execResult = { code: 0, stdout: "0\n", stderr: "" };
+  await b.attach(S1, { cwd: "/home/alice", cols: 80, rows: 24, terminal: {} });
+  const args = execArgs();
+  const asked = args.findIndex((a) => a[0] === "display-message");
+  const armed = args.findIndex((a) => a[0] === "pipe-pane");
+  expect(asked).toBeGreaterThanOrEqual(0);
+  expect(armed).toBeGreaterThan(asked);
+  expect(args.filter((a) => a[0] === "pipe-pane")).toEqual([["pipe-pane", "-o", "-t", S1]]);
+
+  calls.length = 0;
+  execResult = { code: 71, stdout: "", stderr: "not permitted" };
+  await b.attach(S1, { cwd: "/home/alice", cols: 80, rows: 24, terminal: {} });
+  expect(execArgs().filter((a) => a[0] === "pipe-pane")).toHaveLength(0);
+});
+
+test("with a broker before protocol 3, or no handshake, create sends today's requests without the refused history-limit call", async () => {
+  for (const protocol of [null, 2]) {
+    calls.length = 0;
+    const { b } = backendWith(protocol);
+    const session = await b.createSession(
+      "abc12345-0000-0000-0000-000000000000",
+      "/home/alice",
+      80,
+      24,
+      "user_a",
+      "a@example.com",
+    );
+    const name = session.sessionName;
+    expect(execArgs()).toEqual([
+      ["new-session", "-d", "-s", name, "-x", "80", "-y", "24", "-c", "/home/alice"],
+      ["set-option", "-t", name, "status", "off"],
+      ["resize-window", "-t", name, "-x", "80", "-y", "24"],
+      ["resize-pane", "-t", name, "-x", "80", "-y", "24"],
+      ["pipe-pane", "-o", "-t", name],
+    ]);
+  }
+});
+
+test("getSessionInfo reads the allowed format and never invents a folder", async () => {
+  const { b } = backendWith(3);
+  execResult = { code: 0, stdout: "/home/alice/repo\t100\t40\t777\tvim\n", stderr: "" };
+  expect(await b.getSessionInfo(S1)).toEqual({
+    cwd: "/home/alice/repo",
+    cols: 100,
+    rows: 40,
+    panePid: 777,
+    paneCurrentCommand: "vim",
+  });
+  expect(execArgs()).toEqual([
+    [
+      "display-message",
+      "-t",
+      S1,
+      "-p",
+      "#{pane_current_path}\t#{window_width}\t#{window_height}\t#{pane_pid}\t#{pane_current_command}",
+    ],
+  ]);
+  const unknown = { cwd: "", cols: 120, rows: 30, panePid: 0, paneCurrentCommand: "" };
+  execResult = { code: 71, stdout: "", stderr: "not permitted" };
+  expect(await b.getSessionInfo(S1)).toEqual(unknown);
+  // A broker before protocol 3 is not asked at all.
+  calls.length = 0;
+  expect(await backendWith(2).b.getSessionInfo(S1)).toEqual(unknown);
+  expect(await backendWith(null).b.getSessionInfo(S1)).toEqual(unknown);
+  expect(calls).toHaveLength(0);
+});
+
+test("the cache hands every backend the protocol the start-up handshake read", async () => {
+  let protocol: number | null = 2;
+  const cache = new BrokeredTmuxBackendCache({
+    namespace: "deckterm-dev",
+    captureRoot: "/var/lib/deckterm/capture",
+    brokerProtocol: () => protocol,
+  });
+  const alice = cache.get({ uid: 2000, gid: 2000, osUsername: "alice" });
+  execResult = { code: 0, stdout: "/home/alice\t80\t24\t1\tbash\n", stderr: "" };
+  expect((await alice.getSessionInfo(S1)).cwd).toBe("");
+  expect(calls).toHaveLength(0);
+  protocol = 3;
+  expect((await alice.getSessionInfo(S1)).cwd).toBe("/home/alice");
+  expect(calls).toHaveLength(1);
+});
