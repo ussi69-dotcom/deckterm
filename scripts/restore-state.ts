@@ -21,6 +21,8 @@ import {
   lstatSync,
   mkdtempSync,
   openSync,
+  readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   statSync,
@@ -349,6 +351,61 @@ export interface NewMachineRestoreResult {
   signInsInProgressRemoved: number;
 }
 
+/**
+ * Whether the private copy about to be published is the backup set that was
+ * checked: the same backup id in its receipt, and a database of this
+ * release's schema. The set is read twice (once to check it, once to copy
+ * it), so a set replaced in between must not be published under the first
+ * one's id. Returns the refusal in words, or null when the copy is the
+ * checked set.
+ */
+export function stagedCopyProblem(copy: {
+  /** backupId in the copy's RESTORE_RECEIPT.json */
+  receiptBackupId: unknown;
+  /** schema steps of the copy's database */
+  migrations: number[];
+  /** backupId of the set that was checked */
+  checkedBackupId: string;
+  /** schema steps of this release */
+  releaseMigrations: number[];
+}): string | null {
+  const changed = "the backup set changed while it was being restored: ";
+  if (copy.receiptBackupId !== copy.checkedBackupId) {
+    return (
+      changed + "the checked set is backup " + copy.checkedBackupId + ", the copy is of " +
+      (typeof copy.receiptBackupId === "string" ? "backup " + copy.receiptBackupId : "no known backup") +
+      ". Copy the set into a folder nothing else writes to and run this again"
+    );
+  }
+  const fit = schemaFitProblem(copy.migrations, copy.releaseMigrations);
+  if (fit) {
+    return changed + "the copy's database does not fit this release (" + fit + ")";
+  }
+  return null;
+}
+
+/** The newest folder an earlier run of "new-machine" moved the fresh state
+ *  folder to (`<state folder>.before-restore-<time>`), or null. */
+function keptFolderOfEarlierRun(stateDir: string): string | null {
+  const prefix = basename(stateDir) + ".before-restore-";
+  let names: string[];
+  try {
+    names = readdirSync(dirname(stateDir));
+  } catch {
+    return null;
+  }
+  // The time in the name sorts as text: the last one is the newest.
+  const kept = names.filter((name) => name.startsWith(prefix)).sort();
+  return kept.length > 0 ? join(dirname(stateDir), kept[kept.length - 1]!) : null;
+}
+
+/** The lock file every DeckTerm server (and this command) creates in the
+ *  state folder (backend/services/state-ownership.ts), with SQLite's journal
+ *  of it: present even in a folder that holds nothing else. */
+function isOwnershipLockFile(name: string): boolean {
+  return name === "state-owner.lock.sqlite" || name.startsWith("state-owner.lock.sqlite-");
+}
+
 function compactUtc(now: Date): string {
   return now.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
 }
@@ -413,6 +470,14 @@ export async function restoreOntoNewInstall(options: NewMachineRestoreOptions): 
   const stateDir = resolve(options.stateDir);
   const folder = lstatSync(stateDir, { throwIfNoEntry: false });
   if (!folder) {
+    const kept = keptFolderOfEarlierRun(stateDir);
+    if (kept) {
+      refuse(
+        "there is no state folder at " + stateDir + ", but " + kept +
+          " is there: an earlier restore stopped half-way. Move that folder back (mv " + kept + " " + stateDir +
+          "), then run this again",
+      );
+    }
     refuse(
       "there is no state folder at " + stateDir +
         ": install DeckTerm on this machine first (install.sh with the same options as on the old machine), stop it, then run this again",
@@ -428,6 +493,16 @@ export async function restoreOntoNewInstall(options: NewMachineRestoreOptions): 
   }
   if (realpathSync(stateDir) !== stateDir) {
     refuse("the path of the state folder " + stateDir + " passes through a link; use its real path");
+  }
+  // Only DeckTerm's own state folder is moved aside: a folder that holds
+  // something but no DeckTerm database is some other folder, most likely
+  // named by a wrong DECKTERM_STATE_DIR. An empty folder (or one with only the
+  // lock file a server leaves) is a fresh install that has not started yet.
+  const stray = readdirSync(stateDir).filter((name) => !isOwnershipLockFile(name));
+  if (stray.length > 0 && !stray.includes("deckterm.db")) {
+    refuse(
+      "the folder " + stateDir + " does not look like DeckTerm's state folder (it has files but no deckterm.db): check DECKTERM_STATE_DIR in the settings file",
+    );
   }
 
   // The backup set: complete, unchanged, and of this release's schema.
@@ -445,10 +520,8 @@ export async function restoreOntoNewInstall(options: NewMachineRestoreOptions): 
         " sits in a folder that also holds the state folder; copy the set into a folder of its own, for example ~/deckterm-restore/backups/",
     );
   }
-  const problem = schemaFitProblem(
-    archiveMigrationVersions(verified.databasePath),
-    options.releaseMigrations ?? (await releaseMigrationVersions()),
-  );
+  const release = options.releaseMigrations ?? (await releaseMigrationVersions());
+  const problem = schemaFitProblem(archiveMigrationVersions(verified.databasePath), release);
   if (problem) refuse(problem);
 
   // A running server holds this lock for as long as it runs.
@@ -493,16 +566,28 @@ export async function restoreOntoNewInstall(options: NewMachineRestoreOptions): 
     const kept = stateDir + ".before-restore-" + compactUtc(now);
     if (existsSync(kept)) refuse(kept + " exists already; move it away first");
     renameDirectoryNoReplace(stateDir, kept);
-    fsyncPath(dirname(stateDir));
 
     let counts = { sessionsRevoked: 0, loginTransactionsDeleted: 0 };
     let restored: RestoreStateResult;
     try {
+      // Inside this block, so a failure here also puts the fresh folder back.
+      fsyncPath(dirname(stateDir));
       restored = restoreStateBackup({
         manifestPath: verified.manifestPath,
         destinationDir: stateDir,
         now,
         beforePublish: (staging) => {
+          // What is published is what was checked above.
+          const receipt = JSON.parse(readFileSync(join(staging, "RESTORE_RECEIPT.json"), "utf8")) as {
+            backupId?: unknown;
+          };
+          const changed = stagedCopyProblem({
+            receiptBackupId: receipt.backupId,
+            migrations: archiveMigrationVersions(join(staging, "deckterm.db")),
+            checkedBackupId: verified.manifest.backupId,
+            releaseMigrations: release,
+          });
+          if (changed) refuse(changed);
           counts = endSignIns(server, join(staging, "deckterm.db"), verified.manifest.backupId, now);
         },
       });

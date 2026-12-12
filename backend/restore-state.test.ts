@@ -21,6 +21,7 @@ import {
   restoreOntoNewInstall,
   restoreStateBackup,
   schemaFitProblem,
+  stagedCopyProblem,
 } from "../scripts/restore-state";
 import {
   migrateFoundationDb,
@@ -435,6 +436,71 @@ describe("restore on a new machine", () => {
     chmodSync(state, 0o755);
     await expect(restoreOntoNewInstall({ manifestPath, stateDir: state, now: NOW })).rejects.toThrow(/mode 0700/);
     expect(statSync(state).mode & 0o777).toBe(0o755);
+  });
+
+  test("refuses a folder with files but no DeckTerm database and leaves it exactly as it was; an empty one is restored", async () => {
+    const root = fixture();
+    const { manifestPath, backupId } = await oldMachineSet(root);
+    // A wrong DECKTERM_STATE_DIR naming some other private folder.
+    const other = join(root, "notes");
+    mkdirSync(other, { mode: 0o700 });
+    writeFileSync(join(other, "todo.txt"), "keep me\n", { mode: 0o600 });
+    const before = snapshot(root, other);
+    await expect(restoreOntoNewInstall({ manifestPath, stateDir: other, now: NOW })).rejects.toThrow(
+      /the folder .*notes does not look like DeckTerm's state folder .*check DECKTERM_STATE_DIR/,
+    );
+    expect(snapshot(root, other)).toBe(before);
+    expect(readFileSync(join(other, "todo.txt"), "utf8")).toBe("keep me\n");
+
+    // A fresh install that never started: an empty folder, or one with only
+    // the lock file a server leaves behind, is accepted.
+    const empty = join(root, ".deckterm");
+    mkdirSync(empty, { mode: 0o700 });
+    acquireStateOwnership(empty).release();
+    const result = await restoreOntoNewInstall({ manifestPath, stateDir: empty, now: NOW });
+    expect(result.backupId).toBe(backupId);
+    expect(existsSync(join(empty, "deckterm.db"))).toBe(true);
+  });
+
+  test("publishes only the set that was checked: another backup id or another schema in the copy is refused", () => {
+    const release = [1, 2, 3];
+    const same = { receiptBackupId: "20261212T100000Z", migrations: [1, 2, 3], checkedBackupId: "20261212T100000Z", releaseMigrations: release };
+    expect(stagedCopyProblem(same)).toBeNull();
+    expect(stagedCopyProblem({ ...same, receiptBackupId: "20261213T100000Z" })).toMatch(
+      /^the backup set changed while it was being restored: the checked set is backup 20261212T100000Z, the copy is of backup 20261213T100000Z/,
+    );
+    expect(stagedCopyProblem({ ...same, receiptBackupId: undefined })).toContain("the copy is of no known backup");
+    expect(stagedCopyProblem({ ...same, migrations: [1, 2, 3, 4] })).toMatch(
+      /^the backup set changed while it was being restored: the copy's database does not fit this release \(.*schema step 4/,
+    );
+    expect(stagedCopyProblem({ ...same, migrations: [1, 2] })).toContain("lacks schema step 3");
+  });
+
+  test("a failure right after the fresh folder is moved aside puts it back (the parent folder's sync runs inside the guarded block)", () => {
+    // A failing fsync cannot be provoked without a seam, so this reads the
+    // code: the sync after the move must sit inside the try whose catch moves
+    // the folder back.
+    const code = readFileSync(join(import.meta.dir, "..", "scripts", "restore-state.ts"), "utf8");
+    const body = code.slice(code.indexOf("export async function restoreOntoNewInstall"));
+    expect(body).toMatch(
+      /renameDirectoryNoReplace\(stateDir, kept\);[^]*?try \{\s*(\/\/[^\n]*\n\s*)*fsyncPath\(dirname\(stateDir\)\);\s*restored = restoreStateBackup\(/,
+    );
+    expect(body).toContain("renameDirectoryNoReplace(kept, stateDir);");
+  });
+
+  test("a run after a crash between the move and the publish names the kept fresh folder", async () => {
+    const root = fixture();
+    const { manifestPath } = await oldMachineSet(root);
+    const state = join(root, ".deckterm");
+    mkdirSync(state + ".before-restore-20261211T090000Z", { mode: 0o700 });
+    mkdirSync(state + ".before-restore-20261212T090000Z", { mode: 0o700 });
+    const before = readdirSync(root).sort();
+    const newest = (state + ".before-restore-20261212T090000Z").replace(/[.]/g, "\\.");
+    await expect(restoreOntoNewInstall({ manifestPath, stateDir: state, now: NOW })).rejects.toThrow(
+      new RegExp("there is no state folder at .*, but " + newest + " is there: an earlier restore stopped half-way\\. Move that folder back .*then run this again"),
+    );
+    expect(readdirSync(root).sort()).toEqual(before);
+    expect(existsSync(state)).toBe(false);
   });
 
   test("the command line: new-machine reads DECKTERM_STATE_DIR and prints what it did, never a secret", async () => {
