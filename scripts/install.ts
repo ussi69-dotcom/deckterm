@@ -5,8 +5,16 @@
 //
 //   bash scripts/install.sh --public-origin https://deckterm.example.test \
 //     --cf-team <team> --cf-aud <aud tag>
+//   bash scripts/install.sh --public-origin https://deckterm.example.test \
+//     --entra-tenant <tenant id> --entra-client-id <client id> \
+//     --entra-key-file <key path> --entra-cert-file <certificate path>
 //   bash scripts/install.sh --uninstall [--purge]
 //   bash scripts/install.sh --adopt
+//
+// The second form is company sign-in with Microsoft Entra ID (installer slice
+// 15): DeckTerm's own company sign-in check (backend/services/oidc-config.ts,
+// the one the server runs at start-up) reads the key and certificate before
+// anything changes, and again on the written settings file.
 //
 // It is built in three parts, so each can be tested on its own:
 // - gatherFacts() looks at the machine and changes nothing;
@@ -56,6 +64,7 @@ import {
 } from "../backend/startup-config";
 import { SECRET_NAME_PATTERN, isPlaceholderValue } from "../backend/doctor-rules";
 import { TMUX_MINIMUM, isBelowTmuxMinimum, parseTmuxVersion } from "../backend/tmux-version";
+import { OIDC_CALLBACK_PATH, nodeOidcFileAccess, validateOidcConfig, type OidcFileAccess } from "../backend/services/oidc-config";
 
 // ── Fixed names ──────────────────────────────────────────────────────────
 
@@ -91,8 +100,37 @@ export const ROOT_OWNED_RELEASE_EXAMPLE = "/usr/local/src/deckterm";
 /** Where the printed root step copies the one root script without --isolation. */
 export const ROOT_SCRIPT_COPY = "/root/deckterm-install-root.sh";
 /** The publish modes the installer sets up. nginx, local and direct sign
- *  nobody in on their own (backend/startup-config.ts), so they are not offered. */
+ *  nobody in on their own (backend/startup-config.ts), so they are not offered;
+ *  nginx comes only with company sign-in (COMPANY_SIGN_IN_MODE, slice 15). */
 export const INSTALLER_MODES = ["cloudflare-access", "cloudflare-tunnel"] as const;
+/** Company sign-in (installer slice 15): the publish mode it uses. DeckTerm
+ *  sits behind the company's TLS reverse proxy on the same machine, as the
+ *  company sign-in design documents (section 7). */
+export const COMPANY_SIGN_IN_MODE = "nginx";
+/** The company sign-in options, each with where the administrator gets the
+ *  value (docs/install-dedicated-server.md, section 8). */
+export const COMPANY_SIGN_IN_OPTIONS = [
+  ["entraTenant", "--entra-tenant", "the Directory (tenant) ID from the Overview page of DeckTerm's app registration in the Microsoft Entra admin center; the company's Entra administrator sends it (install guide 8.2)"],
+  ["entraClientId", "--entra-client-id", "the Application (client) ID from the same Overview page; the company's Entra administrator sends it (install guide 8.2)"],
+  ["entraKeyFile", "--entra-key-file", "the full path of the private key you make on this server, as this account, with the install guide's openssl command (8.3); give the path, never the key itself"],
+  ["entraCertFile", "--entra-cert-file", "the full path of the certificate made by that same openssl command; the Entra administrator uploads this file to the app registration (install guide 8.3)"],
+] as const;
+/** Which installer option a company sign-in setting comes from, so a problem
+ *  that DeckTerm's own check names by setting is shown by option. */
+const COMPANY_SIGN_IN_SETTING_OPTION: Record<string, string> = {
+  DECKTERM_OIDC_TENANT_ID: "--entra-tenant",
+  DECKTERM_OIDC_ISSUER: "--entra-tenant",
+  DECKTERM_OIDC_CLIENT_ID: "--entra-client-id",
+  DECKTERM_OIDC_CLIENT_KEY_FILE: "--entra-key-file",
+  DECKTERM_OIDC_CLIENT_CERT_FILE: "--entra-cert-file",
+  DECKTERM_OIDC_REDIRECT_URI: "--public-origin",
+  TRUSTED_ORIGINS: "--public-origin",
+};
+const ENTRA_ISSUER_ORIGIN = "https://login.microsoftonline.com";
+/** A key or certificate path: absolute, characters that systemd and Bun read
+ *  the same way, so a pasted key (spaces, dashes and all) is never a path. */
+const SIGN_IN_FILE_PATTERN = /^\/[A-Za-z0-9._\/-]+$/;
+const LOWER_CASE_GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** Ports tried, in order, when --port is not given. */
 export const SERVICE_PORTS = Array.from({ length: 27 }, (_, i) => 4173 + i);
 export const CANDIDATE_PORTS = Array.from({ length: 27 }, (_, i) => 4273 + i);
@@ -140,6 +178,12 @@ export type InstallFlags = {
   purge: boolean;
   /** --purge only: the state folder's path as the person typed it back. */
   typedPath?: string | null;
+  /** Company sign-in (installer slice 15). Any of them chooses the profile. */
+  entraTenant?: string;
+  entraClientId?: string;
+  /** Paths only: the installer never takes a key as a value. */
+  entraKeyFile?: string;
+  entraCertFile?: string;
 };
 
 export type ToolName = "systemctl" | "loginctl" | "flock" | "rsync" | "ss" | "curl" | "sudo";
@@ -254,6 +298,12 @@ export type InstallFacts = {
   releaseTree?: ReleaseTreeProblems;
   /** uninstalled.json as read and checked; null when there is none. */
   uninstalled: { valid: boolean } | null;
+  /** Installer slice 15: what DeckTerm's own company sign-in check
+   *  (validateOidcConfig, the server's start-up check) said about the values
+   *  the installer would write, with the real key and certificate files.
+   *  gatherFacts sets it when the company sign-in options are complete and
+   *  well-formed; a plan without it never treats the files as checked. */
+  companySignIn?: { problems: StartupProblem[] } | null;
 };
 
 export type Layout = {
@@ -935,6 +985,7 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
     ["allowedRoots", "--allowed-roots"],
     ["ownerEmail", "--owner-email"],
     ["stateDir", "--state-dir"],
+    ...COMPANY_SIGN_IN_OPTIONS.map(([key, name]) => [key, name] as [keyof InstallFlags, string]),
   ];
   const givenSettingFlags = settingFlags.filter(([key]) => flags[key] !== undefined).map(([, name]) => name);
   if (flags.purge && flags.mode !== "uninstall") refuse("--purge works only together with --uninstall");
@@ -1078,8 +1129,11 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
   if (e.releases === null) refuse(t(layout.releasesDir) + " cannot be read, so the installer cannot tell whether releases are there");
   if (e.contracts === null) refuse(t(layout.contractsDir) + " cannot be read, so the installer cannot tell whether schema contracts are there");
 
-  // Settings from flags.
-  const mode = flags.publishMode ?? "cloudflare-access";
+  // Settings from flags. Any --entra-* option chooses company sign-in
+  // (installer slice 15), which runs behind the company's own TLS reverse
+  // proxy, so its publish mode is nginx.
+  const companySignIn = companySignInChosen(flags);
+  const mode = flags.publishMode ?? (companySignIn ? COMPANY_SIGN_IN_MODE : "cloudflare-access");
   const values: Record<string, string> = Object.create(null);
   const checkValue = (flag: string, value: string | undefined): value is string => {
     if (value === undefined) return false;
@@ -1095,12 +1149,23 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
     return true;
   };
 
-  if (!Object.hasOwn(PUBLISH_MODES, mode) || mode === "") {
-    refuse("unknown publish mode for --publish-mode; the installer sets up " + INSTALLER_MODES.join(" or "));
+  if (companySignIn) {
+    if (mode !== COMPANY_SIGN_IN_MODE) {
+      refuse(
+        "company sign-in runs behind your own TLS reverse proxy on this server (publish mode " + COMPANY_SIGN_IN_MODE + "), so --publish-mode " +
+          (Object.hasOwn(PUBLISH_MODES, mode) && mode !== "" ? mode : "with that value") +
+          " cannot be combined with it: leave --publish-mode out, or leave out the --entra-* options",
+      );
+    }
+  } else if (!Object.hasOwn(PUBLISH_MODES, mode) || mode === "") {
+    refuse("unknown publish mode for --publish-mode; the installer sets up " + INSTALLER_MODES.join(" or ") + " (and " + COMPANY_SIGN_IN_MODE + " with company sign-in, the --entra-* options)");
   } else if (!(INSTALLER_MODES as readonly string[]).includes(mode)) {
-    refuse("the installer sets up " + INSTALLER_MODES.join(" or ") + "; publish mode " + mode + " cannot sign anybody in on its own");
+    refuse(
+      "the installer sets up " + INSTALLER_MODES.join(" or ") + "; publish mode " + mode + " cannot sign anybody in on its own" +
+        (mode === COMPANY_SIGN_IN_MODE ? " (with company sign-in it can: give the --entra-* options)" : ""),
+    );
   }
-  if (mode === "cloudflare-tunnel") {
+  if (mode === "cloudflare-tunnel" && !companySignIn) {
     if (!flags.singleTenant) {
       refuse("cloudflare-tunnel trusts an e-mail header the tunnel adds, so it is for one person only: add --single-tenant to choose it, or use cloudflare-access");
     }
@@ -1110,11 +1175,42 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
   if (flags.publicOrigin === undefined) {
     refuse("--public-origin is required: the https address people open, such as https://deckterm.example.test");
   } else if (checkValue("--public-origin", flags.publicOrigin)) {
-    if (!/^https:\/\/[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?$/.test(flags.publicOrigin)) {
+    if (!PUBLIC_ORIGIN_PATTERN.test(flags.publicOrigin)) {
       refuse("--public-origin must be https://<host name>[:port] in lower case, without a path or a trailing slash");
     } else values.TRUSTED_ORIGINS = flags.publicOrigin;
   }
-  if (mode === "cloudflare-access") {
+  if (companySignIn) {
+    // Installer slice 15: one sign-in method per DeckTerm (company sign-in
+    // design, section 7); the first owner comes only from the setup token.
+    const cloudflare = [flags.cfTeam !== undefined && "--cf-team", flags.cfAud !== undefined && "--cf-aud"].filter(Boolean);
+    if (cloudflare.length > 0) {
+      refuse(
+        cloudflare.join(" and ") + " belong to Cloudflare Access, which cannot be combined with company sign-in (the --entra-* options): one DeckTerm uses exactly one sign-in method. Leave out one or the other",
+      );
+    }
+    if (flags.ownerEmail !== undefined) {
+      refuse("--owner-email does not work with company sign-in: the first owner is made only with the one-time setup token, because an e-mail address must never be the key to the owner role");
+    }
+    if (flags.singleTenant) {
+      refuse("--single-tenant is for cloudflare-tunnel (one person) and does not apply to company sign-in; the Entra app's own \"single tenant\" setting is made in Entra (install guide 8.2)");
+    }
+    const signIn = companySignInSettings(flags, { home: facts.home, sourceDir: facts.sourceDir, stateDir: facts.state.path });
+    for (const line of signIn.refusals) refuse(line);
+    if (signIn.values) {
+      // DeckTerm's own check of these values and of the key and certificate
+      // files (gatherFacts ran it; the plan itself reads no file).
+      if (!facts.companySignIn) {
+        refuse("DeckTerm's company sign-in check did not run on these values, so the key and certificate files are unchecked; nothing was changed");
+      } else {
+        for (const problem of facts.companySignIn.problems) {
+          if (problem.level !== "error") continue;
+          refuse((COMPANY_SIGN_IN_SETTING_OPTION[problem.key] ?? "company sign-in (" + problem.key + ")") + ": " + problem.problem + " Fix: " + problem.fix);
+        }
+      }
+      Object.assign(values, signIn.values);
+    }
+    values.CF_ACCESS_REQUIRED = "0";
+  } else if (mode === "cloudflare-access") {
     if (flags.cfTeam === undefined) refuse("--cf-team is required for cloudflare-access: the Cloudflare Zero Trust team name");
     else if (checkValue("--cf-team", flags.cfTeam)) {
       if (!/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(flags.cfTeam)) refuse("--cf-team must be the team name: lower-case letters, digits and -");
@@ -1130,7 +1226,7 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
     if (flags.cfTeam !== undefined || flags.cfAud !== undefined) refuse("--cf-team and --cf-aud belong to cloudflare-access");
     values.CF_ACCESS_REQUIRED = "0";
   }
-  if (flags.ownerEmail !== undefined) {
+  if (flags.ownerEmail !== undefined && !companySignIn) {
     if (mode !== "cloudflare-access") refuse("--owner-email works only with cloudflare-access");
     else if (checkValue("--owner-email", flags.ownerEmail)) {
       if (!/^[^\s@,;<>]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/.test(flags.ownerEmail)) refuse("--owner-email must be one e-mail address");
@@ -1261,7 +1357,9 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
     steps.push({ title: "Remove " + t(layout.uninstalledRecord) + ", left by an earlier --uninstall", action: { kind: "remove", path: layout.uninstalledRecord, what: "file" } });
   }
 
-  const finalLines = [
+  const finalLines = companySignIn
+    ? companySignInFinalLines(flags.publicOrigin!, port!, facts.user, tokenCommand(layout, facts.home))
+    : [
     "DeckTerm is installed and running: unit " + UNIT_NAME + ", port " + port + " on 127.0.0.1.",
     "Next:",
     "  1. Make " + flags.publicOrigin + " reach 127.0.0.1:" + port + " (your Cloudflare tunnel" + (mode === "cloudflare-access" ? " and Access application" : "") + "), then open " + flags.publicOrigin + " in a browser.",
@@ -1271,11 +1369,117 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
   ];
   if (flags.isolation) {
     finalLines.push(
-      "  3. Per-user isolation: once the first owner exists, add DECKTERM_OS_ISOLATION=1 to " + t(layout.settingsFile) +
+      "  " + (companySignIn ? 4 : 3) + ". Per-user isolation: once the first owner exists, add DECKTERM_OS_ISOLATION=1 to " + t(layout.settingsFile) +
         " and run systemctl --user restart " + UNIT_NAME + " (DeckTerm refuses isolation while nobody owns the server).",
     );
   }
   return { status: "ready", mode: "install", steps, finalLines, rootStep: null, ...guardOf(facts) };
+}
+
+/** Installer slice 15: whether the company sign-in profile is chosen (any
+ *  --entra-* option). */
+export function companySignInChosen(flags: InstallFlags): boolean {
+  return COMPANY_SIGN_IN_OPTIONS.some(([key]) => flags[key] !== undefined);
+}
+
+/** --public-origin as the installer accepts it: https://<host name>[:port]
+ *  in lower case, no path, no trailing slash. */
+export const PUBLIC_ORIGIN_PATTERN = /^https:\/\/[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?$/;
+
+/**
+ * Installer slice 15: the company sign-in settings from the options alone,
+ * and the refusals of their form (missing, not a lower-case GUID, not a
+ * path, in a place the installer or the release driver copies or deletes).
+ * Pure: whether the files are right is DeckTerm's own check's question
+ * (validateOidcConfig, which gatherFacts runs on these values). values is
+ * null while anything here is refused. No refusal repeats a value: a pasted
+ * key must never reach the screen or a log.
+ */
+export function companySignInSettings(
+  flags: InstallFlags,
+  places: { home: string; sourceDir: string; stateDir: string },
+): { values: Record<string, string> | null; refusals: string[] } {
+  const refusals: string[] = [];
+  for (const [key, name, where] of COMPANY_SIGN_IN_OPTIONS) {
+    if (flags[key] === undefined) refusals.push(name + " is required for company sign-in: " + where);
+  }
+  const guid = (name: string, value: string | undefined) => {
+    if (value === undefined) return;
+    const what = name === "--entra-tenant" ? "the Directory (tenant) ID" : "the Application (client) ID";
+    if (["common", "organizations", "consumers"].includes(value.trim().toLowerCase())) {
+      refusals.push(name + " names a multi-tenant endpoint, which would let accounts from any directory in; give " + what + ", a GUID");
+    } else if (LOWER_CASE_GUID.test(value.toLowerCase()) && value !== value.toLowerCase()) {
+      refusals.push(name + " must be written in lower case, the form Entra puts in its tokens");
+    } else if (!LOWER_CASE_GUID.test(value)) {
+      refusals.push(name + " must be " + what + ": a GUID such as 3f2b1c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d, in lower case");
+    } else if (new Set(value.replace(/-/g, "")).size === 1) {
+      refusals.push(name + " still holds an example value (a GUID of one repeated digit); give the real one");
+    }
+  };
+  guid("--entra-tenant", flags.entraTenant);
+  guid("--entra-client-id", flags.entraClientId);
+  const inside = (path: string, folder: string) => path === folder || path.startsWith(folder.endsWith("/") ? folder : folder + "/");
+  const file = (name: string, value: string | undefined) => {
+    if (value === undefined) return;
+    const what = name === "--entra-key-file" ? "the private key" : "the certificate";
+    if (!SIGN_IN_FILE_PATTERN.test(value) || normalize(value) !== value || value.endsWith("/") || forbiddenCharacter(value)) {
+      refusals.push(
+        name + " takes the full path of " + what + " file (starting with /, letters, digits and . _ - / only, without ..), never the file's contents; the value given is not such a path and is not shown",
+      );
+      return;
+    }
+    const layout = layoutFor(places.home);
+    for (const [folder, why] of [
+      [places.sourceDir, "the release you install from, which the release driver copies into every release"],
+      [layout.deployRoot, "~/apps/deckterm, whose release folders --uninstall deletes"],
+      [places.stateDir, "the state folder, which must be new or empty and which --uninstall --purge deletes"],
+    ] as const) {
+      if (inside(value, folder) || inside(folder, value)) {
+        refusals.push(name + ": " + what + " file must lie outside " + why + "; keep it, for example, in ~/.config/deckterm (install guide 8.3)");
+      }
+    }
+  };
+  file("--entra-key-file", flags.entraKeyFile);
+  file("--entra-cert-file", flags.entraCertFile);
+  if (flags.entraKeyFile !== undefined && flags.entraKeyFile === flags.entraCertFile) {
+    refusals.push("--entra-key-file and --entra-cert-file must name two different files: the certificate file must never hold the key");
+  }
+  const origin = flags.publicOrigin;
+  if (refusals.length > 0 || origin === undefined || !PUBLIC_ORIGIN_PATTERN.test(origin) || forbiddenCharacter(origin)) {
+    return { values: null, refusals };
+  }
+  return {
+    values: {
+      DECKTERM_OIDC_REQUIRED: "1",
+      DECKTERM_OIDC_TENANT_ID: flags.entraTenant!,
+      DECKTERM_OIDC_CLIENT_ID: flags.entraClientId!,
+      DECKTERM_OIDC_ISSUER: ENTRA_ISSUER_ORIGIN + "/" + flags.entraTenant! + "/v2.0",
+      DECKTERM_OIDC_REDIRECT_URI: origin + OIDC_CALLBACK_PATH,
+      DECKTERM_OIDC_CLIENT_KEY_FILE: flags.entraKeyFile!,
+      DECKTERM_OIDC_CLIENT_CERT_FILE: flags.entraCertFile!,
+    },
+    refusals,
+  };
+}
+
+/** Installer slice 15: everything company sign-in puts into the settings
+ *  file, as DeckTerm's own check reads it (gatherFacts and the executor). */
+export function companySignInEnvironment(flags: InstallFlags, values: Record<string, string>): Record<string, string> {
+  return { ...values, TRUSTED_ORIGINS: flags.publicOrigin!, CF_ACCESS_REQUIRED: "0", DECKTERM_PUBLISH_MODE: COMPANY_SIGN_IN_MODE };
+}
+
+/** Installer slice 15: what the administrator does next. It names the
+ *  public address and the port, never an ID, a file path or the token. */
+export function companySignInFinalLines(origin: string, port: number, user: string, showToken: string): string[] {
+  return [
+    "DeckTerm is installed and running with company sign-in (Microsoft Entra ID): unit " + UNIT_NAME + ", port " + port + " on 127.0.0.1.",
+    "Next:",
+    "  1. Make " + origin + " reach 127.0.0.1:" + port + " through your TLS reverse proxy on this server (nginx; install guide 8.5), and check with the company's Entra administrator that DeckTerm's app registration has exactly the redirect URIs " +
+      origin + OIDC_CALLBACK_PATH + " and " + origin + "/auth/signed-out and the certificate you gave with --entra-cert-file (install guide 8.2).",
+    "  2. Open " + origin + " and sign in with your company account. Back in DeckTerm the page asks for the one-time setup token; the first person who pastes it becomes the owner. To see it, run as " + user + " in a terminal on this server:\n       " +
+      showToken + "\n     Each run writes a new token, valid for one hour, and prints it only to a terminal.",
+    "  3. DeckTerm adds nobody but the owner until per-user isolation is on (install guide 7) or a trusted team is declared (8.7); then the owner adds colleagues by their Entra object ID in Settings, Users.",
+  ];
 }
 
 export function backupDropIn(stateDir: string): string {
@@ -1625,6 +1829,10 @@ export type GatherDeps = {
    *  read to tell whether the primary group is private (review C3). */
   groupFile?: string;
   passwdFile?: string;
+  /** Test seam only (installer slice 15): how DeckTerm's company sign-in
+   *  check reads the key and certificate (default: the real file system and
+   *  this process's account, as at the server's start-up). */
+  oidcFiles?: OidcFileAccess;
   /** Test seam only (hardening slice H1, review C4): folders accepted as
    *  they are when the folders above the state folder, the release folders and
    *  the shared folder are checked (the temporary folder a test runs in). The
@@ -1855,6 +2063,19 @@ export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promis
     sourceProblems[rel] = unsafe ? sourceRefusal(rel, unsafe, deps.user) : null;
   }
 
+  // Installer slice 15: DeckTerm's own company sign-in check (the server's
+  // start-up check) on the values this run would write, with the real key and
+  // certificate files, before anything changes. It reads the two files and
+  // keeps nothing: the key it imports is dropped with the result.
+  let companySignIn: InstallFacts["companySignIn"] = null;
+  if (flags.mode === "install" && companySignInChosen(flags)) {
+    const signIn = companySignInSettings(flags, { home: deps.home, sourceDir: deps.sourceDir, stateDir: statePath });
+    if (signIn.values) {
+      const checked = await validateOidcConfig(companySignInEnvironment(flags, signIn.values), { files: deps.oidcFiles ?? nodeOidcFileAccess });
+      companySignIn = { problems: checked.problems };
+    }
+  }
+
   const roots = (flags.allowedRoots ?? deps.home).split(",").map((r) => r.trim()).filter(Boolean);
   const existingRoots: string[] = [];
   for (const root of roots) {
@@ -1930,6 +2151,7 @@ export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promis
     sourceProblems,
     ...(releaseTree ? { releaseTree } : {}),
     uninstalled: uninstalledJson.found ? { valid: validUninstalledRecord(uninstalledJson.value) } : null,
+    companySignIn,
   };
 }
 
@@ -1949,6 +2171,9 @@ export type ExecDeps = {
   uid?: number;
   /** Waits between two questions to systemctl (review C7); default a timer. */
   sleep?: (ms: number) => Promise<void>;
+  /** Installer slice 15: DeckTerm's company sign-in check, run again on the
+   *  written settings file when it switches company sign-in on. */
+  validateCompanySignIn?: (env: Record<string, string>) => Promise<StartupProblem[]>;
 };
 
 class StopError extends Error {}
@@ -2027,6 +2252,7 @@ async function stateFolderProblem(path: string, check: { settingsFile: string; u
 export async function executePlan(plan: InstallPlan & { status: "ready" }, deps: ExecDeps): Promise<number> {
   const run = deps.run ?? defaultRun;
   const validate = deps.validate ?? validateStartupConfig;
+  const validateCompanySignIn = deps.validateCompanySignIn ?? (async (env: Record<string, string>) => (await validateOidcConfig(env)).problems);
   const log = deps.log;
   const created: Array<{ undo: () => Promise<void>; what: string; path?: string }> = [];
   const capture = deps.capture ?? captureOutput;
@@ -2108,6 +2334,17 @@ export async function executePlan(plan: InstallPlan & { status: "ready" }, deps:
             throw new StopError(
               "DeckTerm's start-up check refuses the written settings file:\n" + errors.map((p) => "  - " + p.key + ": " + p.problem).join("\n"),
             );
+          }
+          // Installer slice 15: with company sign-in, the server's own sign-in
+          // check on the file as written, key and certificate included, so the
+          // service is never started with a file it would refuse.
+          if (readBack.DECKTERM_OIDC_REQUIRED === "1") {
+            const signInErrors = (await validateCompanySignIn(readBack)).filter((p) => p.level === "error");
+            if (signInErrors.length > 0) {
+              throw new StopError(
+                "DeckTerm's company sign-in check refuses the written settings file:\n" + signInErrors.map((p) => "  - " + p.key + ": " + p.problem + " Fix: " + p.fix).join("\n"),
+              );
+            }
           }
           break;
         }
@@ -2291,6 +2528,13 @@ export const USAGE = [
   "  --isolation                                          (per-user isolation: adds the launch broker to the root step)",
   "  --with-backup                                        (installs the daily backup timer)",
   "  --sudo                                               (runs the two printed root-step lines with sudo, after showing them)",
+  "",
+  "company sign-in with Microsoft Entra ID instead of Cloudflare Access (install guide, section 8):",
+  "  --entra-tenant <Directory (tenant) ID>               (from the app registration's Overview page)",
+  "  --entra-client-id <Application (client) ID>          (from the same page)",
+  "  --entra-key-file <absolute path>                     (the private key made with the guide's openssl command, mode 600)",
+  "  --entra-cert-file <absolute path>                    (the certificate uploaded to the app registration)",
+  "  DeckTerm then runs behind your TLS reverse proxy (publish mode nginx); not with --cf-team, --cf-aud or --owner-email.",
 ].join("\n");
 
 export class UsageError extends Error {}
@@ -2313,6 +2557,10 @@ export function parseArgs(argv: string[]): InstallFlags {
     "--allowed-roots": "allowedRoots",
     "--owner-email": "ownerEmail",
     "--state-dir": "stateDir",
+    "--entra-tenant": "entraTenant",
+    "--entra-client-id": "entraClientId",
+    "--entra-key-file": "entraKeyFile",
+    "--entra-cert-file": "entraCertFile",
   };
   let uninstall = false;
   let adopt = false;
@@ -2351,6 +2599,7 @@ export type MainDeps = GatherDeps & {
   readLine: (prompt: string) => Promise<string | null>;
   run?: ExecDeps["run"];
   validate?: ExecDeps["validate"];
+  validateCompanySignIn?: ExecDeps["validateCompanySignIn"];
   now?: () => Date;
 };
 
@@ -2414,7 +2663,7 @@ export async function runInstaller(argv: string[], deps: MainDeps): Promise<numb
 
   if (plan.status === "refused" || plan.status === "root-step-needed") return 1;
   if (plan.status === "nothing-to-do") return 0;
-  return executePlan(plan, { log: deps.log, run: deps.run, validate: deps.validate, env });
+  return executePlan(plan, { log: deps.log, run: deps.run, validate: deps.validate, validateCompanySignIn: deps.validateCompanySignIn, env });
 }
 
 async function readLineFromStdin(prompt: string): Promise<string | null> {

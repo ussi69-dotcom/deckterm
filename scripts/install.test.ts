@@ -19,6 +19,7 @@ import {
   type InstallPlan,
 } from "./install";
 import { SECRET_NAME_PATTERN } from "../backend/doctor-rules";
+import { validateStartupConfig } from "../backend/startup-config";
 import * as H1 from "./install";
 
 const repoRoot = resolve(import.meta.dir, "..");
@@ -935,5 +936,161 @@ describe("round 3, R2: a release another account could change, in the plan", () 
     const lines = refusals(planInstall(facts({ linger: false, sourceProblems: { "scripts/install-root.sh": line }, releaseTree: one }), flags()));
     expect(lines.filter((r) => r.includes(script))).toEqual([line]);
     expect(lines.some((r) => r.startsWith("the release you install from has"))).toBe(false);
+  });
+});
+
+// Installer slice 15 (docs/plans/2026-12-12-first-run-and-installer.md): the
+// company sign-in profile. One command, with the values the company's Entra
+// administrator hands over, installs DeckTerm with company sign-in on
+// (docs/plans/2026-12-12-company-sign-in-oidc-design.md, sections 7 to 9).
+describe("company sign-in profile (installer slice 15)", () => {
+  const TENANT = "3f2b1c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
+  const CLIENT = "9a8b7c6d-5e4f-4321-8fed-cba987654321";
+  const KEY = HOME + "/.config/deckterm/deckterm-oidc-key.pem";
+  const CERT = HOME + "/.config/deckterm/deckterm-oidc-cert.pem";
+  const checked = { companySignIn: { problems: [] } } as Partial<InstallFacts>;
+  const entra = (over: Partial<InstallFlags> = {}): InstallFlags =>
+    flags({ cfTeam: undefined, cfAud: undefined, entraTenant: TENANT, entraClientId: CLIENT, entraKeyFile: KEY, entraCertFile: CERT, ...over } as Partial<InstallFlags>);
+
+  test("one command writes the company sign-in settings: nginx behind the proxy, the Entra issuer of the tenant, the callback of the public origin, and the file paths only", () => {
+    const plan = planInstall(facts(checked), entra());
+    const values = settingsOf(plan);
+    expect(values).toMatchObject({
+      HOST: "127.0.0.1",
+      DECKTERM_PUBLISH_MODE: "nginx",
+      TRUSTED_ORIGINS: ORIGIN,
+      CF_ACCESS_REQUIRED: "0",
+      DECKTERM_OIDC_REQUIRED: "1",
+      DECKTERM_OIDC_TENANT_ID: TENANT,
+      DECKTERM_OIDC_CLIENT_ID: CLIENT,
+      DECKTERM_OIDC_ISSUER: "https://login.microsoftonline.com/" + TENANT + "/v2.0",
+      DECKTERM_OIDC_REDIRECT_URI: ORIGIN + "/auth/callback",
+      DECKTERM_OIDC_CLIENT_KEY_FILE: KEY,
+      DECKTERM_OIDC_CLIENT_CERT_FILE: CERT,
+    });
+    for (const name of ["CF_ACCESS_TEAM_NAME", "CF_ACCESS_AUD", "DECKTERM_BOOTSTRAP_ADMIN_EMAIL", "DECKTERM_OIDC_DEV_ALLOW_HTTP", "DECKTERM_RUNTIME_ENV"]) {
+      expect(Object.hasOwn(values, name)).toBe(false);
+    }
+    // The start-up check (backend/startup-config.ts) takes these values as they are.
+    const errors = validateStartupConfig(values, { host: values.HOST!, port: Number(values.PORT) }).filter((p) => p.level === "error");
+    expect(errors).toEqual([]);
+  });
+
+  test("incomplete input is refused before anything, each missing value named with where the administrator gets it", () => {
+    const plan = planInstall(facts(checked), entra({ entraClientId: undefined, entraKeyFile: undefined, entraCertFile: undefined } as Partial<InstallFlags>));
+    expect(plan.status).toBe("refused");
+    const lines = refusals(plan);
+    expect(lines.some((r) => r.startsWith("--entra-client-id is required") && r.includes("Application (client) ID"))).toBe(true);
+    expect(lines.some((r) => r.startsWith("--entra-key-file is required") && r.includes("openssl"))).toBe(true);
+    expect(lines.some((r) => r.startsWith("--entra-cert-file is required") && r.includes("upload"))).toBe(true);
+    const noTenant = refusals(planInstall(facts(checked), entra({ entraTenant: undefined } as Partial<InstallFlags>)));
+    expect(noTenant.some((r) => r.startsWith("--entra-tenant is required") && r.includes("Directory (tenant) ID"))).toBe(true);
+    expect(refusals(planInstall(facts(checked), entra({ publicOrigin: undefined }))).some((r) => r.startsWith("--public-origin is required"))).toBe(true);
+  });
+
+  test("a tenant or client ID that is not a lower-case GUID, a multi-tenant name or an example GUID is refused", () => {
+    for (const bad of ["common", "organizations", TENANT.toUpperCase(), "not-a-guid", "00000000-0000-0000-0000-000000000000", "11111111-1111-1111-1111-111111111111"]) {
+      expect([bad, refusals(planInstall(facts(checked), entra({ entraTenant: bad } as Partial<InstallFlags>))).some((r) => r.startsWith("--entra-tenant"))]).toEqual([bad, true]);
+      expect([bad, refusals(planInstall(facts(checked), entra({ entraClientId: bad } as Partial<InstallFlags>))).some((r) => r.startsWith("--entra-client-id"))]).toEqual([bad, true]);
+    }
+  });
+
+  test("the key and certificate are taken only as absolute paths; a pasted key is refused and never echoed", () => {
+    // Built from parts, so this file holds no literal key header.
+    const dashes = "-".repeat(5);
+    const body = ["MIIEvg", "IBADAN", "Bgkqhk"].join("");
+    const pasted = dashes + "BEGIN PRIVATE " + "KEY" + dashes + " " + body + " " + dashes + "END PRIVATE " + "KEY" + dashes;
+    const plan = planInstall(facts(checked), entra({ entraKeyFile: pasted } as Partial<InstallFlags>));
+    expect(plan.status).toBe("refused");
+    expect(refusals(plan).some((r) => r.startsWith("--entra-key-file"))).toBe(true);
+    expect(printed(plan, facts(checked))).not.toContain(body);
+    expect(printed(plan, facts(checked))).not.toContain("BEGIN PRIVATE");
+    for (const bad of ["deckterm-oidc-key.pem", "~/.config/deckterm/key.pem", "/srv/a b/key.pem", "/srv/../etc/key.pem"]) {
+      expect([bad, refusals(planInstall(facts(checked), entra({ entraKeyFile: bad } as Partial<InstallFlags>))).some((r) => r.startsWith("--entra-key-file"))]).toEqual([bad, true]);
+    }
+    expect(refusals(planInstall(facts(checked), entra({ entraCertFile: KEY } as Partial<InstallFlags>))).some((r) => r.includes("two different files"))).toBe(true);
+  });
+
+  test("a key or certificate inside the release, the deploy folder or the state folder is refused (the driver copies the release; --uninstall deletes releases)", () => {
+    for (const path of ["/srv/src/deckterm/key.pem", HOME + "/apps/deckterm/shared/key.pem", HOME + "/.deckterm/key.pem"]) {
+      const lines = refusals(planInstall(facts(checked), entra({ entraKeyFile: path } as Partial<InstallFlags>)));
+      expect([path, lines.some((r) => r.startsWith("--entra-key-file") && r.includes("outside"))]).toEqual([path, true]);
+      const cert = refusals(planInstall(facts(checked), entra({ entraCertFile: path } as Partial<InstallFlags>)));
+      expect([path, cert.some((r) => r.startsWith("--entra-cert-file") && r.includes("outside"))]).toEqual([path, true]);
+    }
+  });
+
+  test("DeckTerm's own sign-in check runs on the values before anything changes: each error is a refusal named by its option, a warning is not", () => {
+    const problems = [
+      { level: "error" as const, key: "DECKTERM_OIDC_CLIENT_KEY_FILE", problem: "The private key file " + KEY + " (DECKTERM_OIDC_CLIENT_KEY_FILE) is not owned by the account DeckTerm runs as.", fix: "Make the service account the owner of " + KEY + " (chown)." },
+      { level: "error" as const, key: "DECKTERM_OIDC_CLIENT_CERT_FILE", problem: "The certificate file " + CERT + " (DECKTERM_OIDC_CLIENT_CERT_FILE) does not exist.", fix: "Put the certificate there." },
+      { level: "warning" as const, key: "DECKTERM_OIDC_DEV_ALLOW_HTTP", problem: "a warning", fix: "none" },
+    ];
+    const plan = planInstall(facts({ companySignIn: { problems } } as Partial<InstallFacts>), entra());
+    expect(plan.status).toBe("refused");
+    const lines = refusals(plan);
+    expect(lines.some((r) => r.startsWith("--entra-key-file: ") && r.includes("not owned by the account DeckTerm runs as") && r.includes("Fix: Make the service account the owner"))).toBe(true);
+    expect(lines.some((r) => r.startsWith("--entra-cert-file: ") && r.includes("does not exist"))).toBe(true);
+    expect(lines.some((r) => r.includes("a warning"))).toBe(false);
+    // Facts without the check (it never ran) are never taken as passed.
+    expect(planInstall(facts(), entra()).status).toBe("refused");
+  });
+
+  test("the profile refuses the Cloudflare Access flags, the other publish modes, --owner-email and --single-tenant", () => {
+    const refusedWith = (over: Partial<InstallFlags>) => refusals(planInstall(facts(checked), entra(over)));
+    expect(refusedWith({ cfTeam: TEAM }).some((r) => r.includes("company sign-in") && r.includes("--cf-team"))).toBe(true);
+    expect(refusedWith({ cfAud: AUD }).some((r) => r.includes("--cf-aud"))).toBe(true);
+    for (const mode of ["cloudflare-access", "cloudflare", "cloudflare-tunnel", "local", "direct"]) {
+      expect([mode, refusedWith({ publishMode: mode }).some((r) => r.includes("company sign-in"))]).toEqual([mode, true]);
+    }
+    expect(planInstall(facts(checked), entra({ publishMode: "nginx" })).status).toBe("ready");
+    expect(refusedWith({ ownerEmail: "first.owner@acme.test" }).some((r) => r.startsWith("--owner-email") && r.includes("setup token"))).toBe(true);
+    expect(refusedWith({ singleTenant: true }).some((r) => r.startsWith("--single-tenant"))).toBe(true);
+    // Without the profile nginx still signs nobody in and stays refused.
+    expect(planInstall(facts(), flags({ cfTeam: undefined, cfAud: undefined, publishMode: "nginx" })).status).toBe("refused");
+  });
+
+  test("a second run on an installed host is nothing to do", () => {
+    const installed = facts(checked, { installRecord: true, settingsFile: true, currentLink: true, unitFile: true });
+    expect(planInstall(installed, entra()).status).toBe("nothing-to-do");
+  });
+
+  test("--uninstall and --adopt take no sign-in option", () => {
+    for (const mode of ["uninstall", "adopt"] as const) {
+      const plan = planInstall(
+        facts(checked, { installRecord: true, settingsFile: true, currentLink: true, unitFile: true }),
+        flags({ mode, publicOrigin: undefined, cfTeam: undefined, cfAud: undefined, entraTenant: TENANT } as Partial<InstallFlags>),
+      );
+      expect([mode, refusals(plan).some((r) => r.includes("--entra-tenant"))]).toEqual([mode, true]);
+    }
+  });
+
+  test("install.json records publish mode nginx and none of the sign-in values", () => {
+    const plan = ready(planInstall(facts(checked), entra()));
+    const record = plan.steps.find((s) => s.action.kind === "record")!.action as Extract<Action, { kind: "record" }>;
+    expect(record.record.publishMode).toBe("nginx");
+    const text = JSON.stringify(record.record);
+    for (const value of [TENANT, CLIENT, KEY, CERT]) expect(text).not.toContain(value);
+  });
+
+  test("the last lines say what comes next: the proxy, the two redirect addresses, the company sign-in, the setup token command; never a token, an ID or a file path", () => {
+    const f = facts(checked);
+    const plan = planInstall(f, entra());
+    const text = printed(plan, f);
+    expect(text).toContain("company sign-in");
+    expect(text).toContain(ORIGIN + "/auth/callback");
+    expect(text).toContain(ORIGIN + "/auth/signed-out");
+    expect(text).toContain("reverse proxy");
+    expect(text).toContain("in a terminal on this server:\n       " + H1.tokenCommand(layoutFor(HOME), HOME));
+    expect(text).toContain("per-user isolation");
+    for (const value of [TENANT, CLIENT, KEY, CERT]) expect(text).not.toContain(value);
+    expect(text).not.toMatch(TOKEN_LIKE);
+  });
+
+  test("the options parse in both forms, and an option given twice is refused", () => {
+    const parsed = parseArgs(["--entra-tenant=" + TENANT, "--entra-client-id", CLIENT, "--entra-key-file", KEY, "--entra-cert-file=" + CERT]) as InstallFlags & Record<string, unknown>;
+    expect(parsed).toMatchObject({ entraTenant: TENANT, entraClientId: CLIENT, entraKeyFile: KEY, entraCertFile: CERT });
+    expect(() => parseArgs(["--entra-tenant", TENANT, "--entra-tenant", TENANT])).toThrow();
+    expect(H1.USAGE).toContain("--entra-tenant");
   });
 });

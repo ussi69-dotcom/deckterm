@@ -8,6 +8,9 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { isPlaceholderValue } from "../../backend/doctor-rules";
 import { MockEdge } from "../isolation-e2e/mock-edge";
+import { createTestClientCredential } from "../../backend/oidc-test-issuer";
+import * as S from "./steps";
+import { redirectedEntraUrl } from "./entra-redirect-preload";
 import { uncoveredTests } from "../check-test-census";
 import {
   formatPlan,
@@ -379,6 +382,142 @@ describe("the test census", () => {
       expect(await uncoveredTests(root)).toEqual(["scripts/fresh-install-e2e/steps.test.ts"]);
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+// Installer slice 15: the company sign-in pass (job fresh-install-signin).
+describe("the company sign-in pass (installer slice 15)", () => {
+  const tenant = "5d0c9e3a-7b21-4f6e-9a8d-2c4b6e8f0a13";
+  const client = "b7e1a2c3-4d5f-4061-8a7b-9c0d1e2f3a4b";
+  const keyFile = HOME + "/" + S.SIGN_IN_FILES_FOLDER + "/" + S.SIGN_IN_KEY_FILE;
+  const certFile = HOME + "/" + S.SIGN_IN_FILES_FOLDER + "/" + S.SIGN_IN_CERT_FILE;
+  const signinArgs = () => S.signinInstallerArgs({ origin: PUBLIC_ORIGIN, tenant, client, keyFile, certFile });
+  const checked = { companySignIn: { problems: [] } } as Partial<InstallFacts>;
+
+  test("its steps S01 to S21, each named once, inside its own job's 20 minutes", () => {
+    expect(S.SIGNIN_PHASES.map((p) => p.id)).toEqual(Array.from({ length: 21 }, (_, i) => "S" + String(i + 1).padStart(2, "0")));
+    expect(new Set(S.SIGNIN_PHASES.map((p) => p.title)).size).toBe(S.SIGNIN_PHASES.length);
+    for (const p of S.SIGNIN_PHASES) expect(p.expectedSeconds).toBeLessThanOrEqual(p.limitSeconds);
+    const limits = [PREFLIGHT, ...S.SIGNIN_PHASES].reduce((sum, p) => sum + p.limitSeconds, 0);
+    expect(limits + JOB_OVERHEAD_SECONDS).toBeLessThanOrEqual(JOB_LIMIT_SECONDS);
+    expect(S.listSigninSteps().at(-1)).toContain("fresh-install-signin");
+    expect(S.listSigninSteps().at(-1)).toContain("inside the job's 20 min");
+    expect(() => S.signinPhase("S99")).toThrow();
+  });
+
+  test("the privileged sign-in test defines every step once, in order", () => {
+    const source = readFileSync(join(import.meta.dir, "signin.e2e.test.ts"), "utf8");
+    expect([...source.matchAll(/^step\("(S\d{2})"/gm)].map((m) => m[1])).toEqual(S.SIGNIN_PHASES.map((p) => p.id));
+    // Armed by its own mark, so run.sh without --signin never starts it.
+    expect(source).toContain('process.env.FRESH_INSTALL_E2E === "signin"');
+  });
+
+  test("a second CI job runs run.sh --signin on its own machine, with the first job's runner, dependency and time limit", () => {
+    const ci = readFileSync(join(repoRoot, ".github", "workflows", "ci.yml"), "utf8");
+    const start = ci.indexOf("\n  fresh-install-signin:\n");
+    expect(start).toBeGreaterThan(0);
+    const rest = ci.slice(start + 1);
+    const next = rest.slice(1).search(/\n {2}[a-z][\w-]*:\n/);
+    const job = next < 0 ? rest : rest.slice(0, next + 1);
+    expect(job).toContain("needs: unit");
+    expect(job).toContain("runs-on: ubuntu-24.04");
+    expect(job).toContain("timeout-minutes: " + JOB_LIMIT_SECONDS / 60);
+    expect(job).toContain("run: bash scripts/fresh-install-e2e/run.sh --signin");
+    expect(job).not.toContain("apt-get");
+  });
+
+  test("run.sh --signin outside CI refuses as the first pass does; an unknown argument gets the usage line", () => {
+    // A clean environment: never GITHUB_ACTIONS, so nothing privileged can start.
+    const env = { PATH: "/usr/bin:/bin", HOME: "/nonexistent", LANG: "C.UTF-8" };
+    const signin = Bun.spawnSync(["bash", join(import.meta.dir, "run.sh"), "--signin"], { env });
+    expect(signin.exitCode).toBe(1);
+    expect(signin.stderr.toString()).toContain("throwaway GitHub-hosted machine");
+    const bogus = Bun.spawnSync(["bash", join(import.meta.dir, "run.sh"), "--signin", "--extra"], { env });
+    expect(bogus.exitCode).toBe(2);
+    expect(bogus.stderr.toString()).toContain("--signin");
+  });
+
+  test("the installer's company sign-in output is what the test reads: the root step before it, the token command after", () => {
+    const before = freshFacts(checked);
+    const refused = planInstall(before, parseArgs(signinArgs()));
+    const out = printed(refused, before);
+    expect(refusalLines(out).every((line) => NO_USER_MANAGER_YET.test(line))).toBe(true);
+    expect(printedRootStep(out).user).toBe(SERVICE_ACCOUNT);
+    const after = freshFacts({ ...afterRootStep, ...checked });
+    const plan = planInstall(after, parseArgs(signinArgs()));
+    expect(plan.status).toBe("ready");
+    expect(printedTokenCommand(printed(plan, after))).toBe(tokenCommand(layoutFor(HOME), HOME));
+    expect(printed(plan, after)).toContain("installed and running with company sign-in");
+  });
+
+  test("the test's values pass the installer's refusals honestly, and the key lies where the guide puts it", () => {
+    for (const value of [tenant, client, keyFile, certFile]) {
+      expect(isPlaceholderValue(value)).toBe(false);
+      expect(forbiddenCharacter(value)).toBeNull();
+    }
+    expect(parseArgs(signinArgs())).toMatchObject({ entraTenant: tenant, entraClientId: client, entraKeyFile: keyFile, entraCertFile: certFile });
+    expect(keyFile.startsWith(HOME + "/.config/deckterm/")).toBe(true);
+  });
+
+  test("the key commands are the install guide's own", () => {
+    const guide = readFileSync(join(repoRoot, "docs", "install-dedicated-server.md"), "utf8");
+    const commands = S.signInKeyCommands();
+    for (const part of [
+      "install -d -m 0700 ~/.config/deckterm",
+      'openssl req -x509 -newkey rsa:3072 -noenc -days 365 -subj "/CN=DeckTerm sign-in"',
+      "-keyout deckterm-oidc-key.pem -out deckterm-oidc-cert.pem",
+      "chmod 600 deckterm-oidc-key.pem",
+    ]) {
+      expect([part, commands.includes(part), guide.includes(part)]).toEqual([part, true, true]);
+    }
+  });
+
+  test("the test-only drop-in says it is scaffolding and takes only a loopback stand-in and an absolute preload", () => {
+    const text = S.signinTestOnlyDropIn({ preloadPath: HOME + "/.deckterm-e2e-test-only/entra-redirect-preload.ts", standIn: "http://127.0.0.1:41234" });
+    expect(text.startsWith("# TEST SCAFFOLDING")).toBe(true);
+    expect(text).toContain("Environment=BUN_OPTIONS=--preload=" + HOME + "/.deckterm-e2e-test-only/entra-redirect-preload.ts\n");
+    expect(text).toContain("Environment=DECKTERM_E2E_ENTRA_TO=http://127.0.0.1:41234\n");
+    expect(() => S.signinTestOnlyDropIn({ preloadPath: "p.ts", standIn: "http://127.0.0.1:1" })).toThrow();
+    expect(() => S.signinTestOnlyDropIn({ preloadPath: "/a/p.ts", standIn: "https://login.example.test" })).toThrow();
+    expect(() => S.signinTestOnlyDropIn({ preloadPath: "/a/p.ts", standIn: "http://10.0.0.1:80" })).toThrow();
+  });
+
+  test("addresses: Entra's go to the stand-in, the public origin's to the service; anything else is refused", () => {
+    expect(S.viaStandIn("https://login.microsoftonline.com/t/oauth2/v2.0/authorize?a=1", "http://127.0.0.1:4000")).toBe("http://127.0.0.1:4000/t/oauth2/v2.0/authorize?a=1");
+    expect(() => S.viaStandIn("https://login.microsoftonline.com.evil.test/x", "http://127.0.0.1:4000")).toThrow();
+    expect(S.viaService(PUBLIC_ORIGIN + "/auth/callback?code=c&state=s", PUBLIC_ORIGIN, "http://127.0.0.1:4173")).toBe("http://127.0.0.1:4173/auth/callback?code=c&state=s");
+    expect(() => S.viaService("https://other.test/auth/callback", PUBLIC_ORIGIN, "http://127.0.0.1:4173")).toThrow();
+    expect(() => S.viaService(PUBLIC_ORIGIN + ".evil.test/x", PUBLIC_ORIGIN, "http://127.0.0.1:4173")).toThrow();
+  });
+
+  test("cookies are kept as a browser keeps them: set, replaced, removed by an empty value or Max-Age=0", () => {
+    const jar = new Map<string, string>();
+    S.applySetCookies(jar, ["__Host-deckterm_login=abc; Max-Age=600; Path=/; HttpOnly; Secure; SameSite=Lax"]);
+    S.applySetCookies(jar, ["__Host-deckterm_session=s1; Max-Age=43200; Path=/", "__Host-deckterm_login=; Max-Age=0; Path=/"]);
+    expect([...jar]).toEqual([["__Host-deckterm_session", "s1"]]);
+    S.applySetCookies(jar, ["__Host-deckterm_session=s2; Path=/", "bad-header-without-value"]);
+    expect(S.cookieHeader(jar)).toBe("__Host-deckterm_session=s2");
+    S.applySetCookies(jar, ["__Host-deckterm_session=gone; max-age=0"]);
+    expect(jar.size).toBe(0);
+  });
+
+  test("the key's body lines are found for the leak check; its header and footer are not among them", async () => {
+    const credential = await createTestClientCredential();
+    const lines = S.keyBodyLines(credential.privateKeyPem);
+    expect(lines.length).toBeGreaterThan(10);
+    expect(lines.every((line) => credential.privateKeyPem.includes(line) && !line.includes("BEGIN") && !line.includes("END"))).toBe(true);
+    expect(S.keyBodyLines(credential.certificatePem).some((line) => lines.includes(line))).toBe(false);
+  });
+
+  test("the preload sends exactly Entra's address to a loopback stand-in, and nothing else anywhere", () => {
+    const to = "http://127.0.0.1:41234";
+    expect(redirectedEntraUrl("https://login.microsoftonline.com/t/v2.0/.well-known/openid-configuration", to)).toBe(to + "/t/v2.0/.well-known/openid-configuration");
+    expect(redirectedEntraUrl("https://login.microsoftonline.com.evil.test/t", to)).toBeNull();
+    expect(redirectedEntraUrl("https://graph.microsoft.com/v1.0/me", to)).toBeNull();
+    expect(redirectedEntraUrl("http://login.microsoftonline.com/t", to)).toBeNull();
+    for (const bad of [undefined, "", "https://127.0.0.1:1", "http://10.0.0.1:80", "http://127.0.0.1:1/x"]) {
+      expect(redirectedEntraUrl("https://login.microsoftonline.com/t", bad)).toBeNull();
     }
   });
 });

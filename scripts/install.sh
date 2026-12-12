@@ -7,6 +7,9 @@
 #
 #   bash scripts/install.sh --public-origin https://deckterm.example.test \
 #     --cf-team <team name> --cf-aud <AUD tag>
+#   bash scripts/install.sh --public-origin https://deckterm.example.test \
+#     --entra-tenant <tenant id> --entra-client-id <client id> \
+#     --entra-key-file <key path> --entra-cert-file <certificate path>
 #   bash scripts/install.sh --help
 #
 # It never downloads anything and never pipes a script into a shell: when Bun

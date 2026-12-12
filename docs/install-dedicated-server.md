@@ -94,6 +94,9 @@ a reboot of the machine.
   Tag").
 - The public address people will open, such as `https://deckterm.example.com`,
   and a way for it to reach the server: usually a Cloudflare Tunnel (1.5).
+- For company sign-in with Microsoft Entra ID instead of Cloudflare Access: the
+  values of 8.2 from the company's Entra administrator and a TLS reverse proxy on
+  the server; the one command is in 8.0.
 
 ### 1.2 Start the installer
 
@@ -291,6 +294,10 @@ From the public address, check that:
 | `--sudo` | Runs the two printed root-step lines with `sudo`, after showing them. |
 | `--uninstall [--purge]` | Removes the install (section 6). |
 | `--adopt` | Registers an install that was set up by hand (section 11). |
+| `--entra-tenant <tenant ID>` | Company sign-in (8.0): the Directory (tenant) ID. With it, DeckTerm runs behind your TLS reverse proxy (publish mode `nginx`). |
+| `--entra-client-id <client ID>` | Company sign-in: the Application (client) ID. |
+| `--entra-key-file <absolute path>` | Company sign-in: the private key's path (never the key itself). |
+| `--entra-cert-file <absolute path>` | Company sign-in: the certificate's path. |
 
 The installer always binds DeckTerm to `127.0.0.1` and never changes a firewall.
 Section 10 lists what it refuses.
@@ -538,22 +545,133 @@ Words used below:
 
 Two limits to know before you start:
 
-- The one-command installer of section 1 sets up only the two Cloudflare modes in
-  this version. For company sign-in, set the server up by hand as 8.0 describes,
-  with the settings of 8.4, and then register it with the installer.
+- The one-command installer of section 1 sets company sign-in up too (8.0): you
+  give it the two IDs and the paths of the key and certificate, and it checks
+  them with DeckTerm's own start-up check before it changes anything. It sets up
+  DeckTerm behind your own TLS reverse proxy on the same server; see the end of
+  8.0 for what is not decided yet.
 - Sign-in decides **who** a person is, not **what their shell can touch**. With
   per-user isolation off, every shell runs as the service account and can read the
   sign-in key and rewrite DeckTerm's user database. DeckTerm therefore adds nobody
   but the owner until you switch per-user isolation on (recommended) or declare a
   trusted team (8.7).
 
-### 8.0 Set the server up for company sign-in
+### 8.0 Install with company sign-in: one command
 
-The installer writes only the Cloudflare settings, so for company sign-in these
-steps do by hand what it does, and then register the result with the installer
-(`--adopt`), so that upgrade, rollback and removal work as for any other
-install. Do them as the service account, from a checkout of the repository, after
-everything in 1.1 is in place.
+Do 1.1 first (the service account and Bun). Then, as the service account, from
+a checkout of the repository:
+
+1. **Ask the company's Entra administrator** for the values of 8.2, and send them
+   the certificate of step 2. You can do step 2 while you wait for the IDs.
+2. **Make the key and certificate** with the commands of 8.3. They stay in
+   `~/.config/deckterm`; only the certificate goes to the administrator.
+3. **Run the installer** with the values the administrator sent:
+
+   ```bash
+   bash scripts/install.sh --public-origin https://<public host name> \
+     --entra-tenant <Directory (tenant) ID> \
+     --entra-client-id <Application (client) ID> \
+     --entra-key-file ~/.config/deckterm/deckterm-oidc-key.pem \
+     --entra-cert-file ~/.config/deckterm/deckterm-oidc-cert.pem
+   ```
+
+   Write the two paths as shown, after a space, or as full paths: the shell
+   turns `~` into the home folder only at the start of a word, and the installer
+   takes only absolute paths. On a new machine the installer first stops and
+   prints the root step (1.3); run it, then start the same command again.
+
+| Option | What to give | Where it comes from |
+|---|---|---|
+| `--public-origin` | The exact address people open, `https://<host name>` | Your host name, served over HTTPS by the reverse proxy (8.5) |
+| `--entra-tenant` | The Directory (tenant) ID, a GUID in lower case | The Entra administrator: the app registration's Overview page (8.2) |
+| `--entra-client-id` | The Application (client) ID, a GUID in lower case | The same page |
+| `--entra-key-file` | The full path of the private key: the path only, never the key | The openssl command of 8.3, run on this server |
+| `--entra-cert-file` | The full path of the certificate | The same command; the administrator uploads this file |
+
+What the installer writes: the settings of 8.4, with DeckTerm bound to
+`127.0.0.1` behind your TLS reverse proxy (`DECKTERM_PUBLISH_MODE=nginx`), the
+issuer `https://login.microsoftonline.com/<tenant ID>/v2.0` and the redirect
+address `<public origin>/auth/callback`, both made from your values. It copies
+neither the key nor the certificate: the settings file names their paths, and
+`install.json` holds none of these values.
+
+What it refuses before it changes anything, all listed at once:
+
+- a missing option, each with where its value comes from;
+- a tenant or client ID that is not a GUID in lower case, a multi-tenant name
+  (`common`, `organizations`, `consumers`), or an example GUID of one
+  repeated digit;
+- a key or certificate option that is not an absolute path (a pasted key is
+  refused and never shown), one file for both, or a file inside the release you
+  install from (the release driver copies that whole folder), inside
+  `~/apps/deckterm` or inside the state folder;
+- everything DeckTerm's own start-up check refuses about these settings and
+  files, in that check's words and named by the option: a missing file, a link,
+  a key not owned by the service account or readable by group or others (the fix
+  is `chmod 600`), a key in the old PKCS#1 form or with a pass phrase, a key
+  shorter than 2048 bits, a certificate that does not belong to the key (8.3);
+- `--cf-team`, `--cf-aud`, `--owner-email`, `--single-tenant` and any
+  `--publish-mode` other than `nginx`: one DeckTerm uses one sign-in method,
+  and the first owner comes only from the setup token.
+
+After it has written the settings file it runs the same check again on the file
+as written, key and certificate included, so the service never starts with a
+file it would refuse; if the check refuses then, the installer removes what this
+run created. A second run of the same command says "Nothing to do".
+
+What you see at the end:
+
+```text
+DeckTerm is installed and running with company sign-in (Microsoft Entra ID): unit deckterm.service, port 4173 on 127.0.0.1.
+Next:
+  1. Make https://<public host name> reach 127.0.0.1:4173 through your TLS reverse proxy on this server (nginx; install guide 8.5), and check with the company's Entra administrator that DeckTerm's app registration has exactly the redirect URIs https://<public host name>/auth/callback and https://<public host name>/auth/signed-out and the certificate you gave with --entra-cert-file (install guide 8.2).
+  2. Open https://<public host name> and sign in with your company account. Back in DeckTerm the page asks for the one-time setup token; the first person who pastes it becomes the owner. To see it, run as <service account> in a terminal on this server:
+       cd ~/apps/deckterm/current && env -i HOME="$HOME" PATH="$PATH" ~/.bun/bin/bun --env-file="$HOME/apps/deckterm/shared/.env" scripts/setup-token.ts --show
+     Each run writes a new token, valid for one hour, and prints it only to a terminal.
+  3. DeckTerm adds nobody but the owner until per-user isolation is on (install guide 7) or a trusted team is declared (8.7); then the owner adds colleagues by their Entra object ID in Settings, Users.
+```
+
+Then set up the reverse proxy (8.5) and make the first owner (8.6): open the
+address, sign in at Microsoft, and paste the token the printed command shows
+into "Setup token" on the page that says "Finish setting up DeckTerm".
+
+**Check that it works.** On the server, as the service account (use your port):
+
+```bash
+curl -s http://127.0.0.1:4173/api/health
+curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' http://127.0.0.1:4173/auth/login
+```
+
+The first answers only `{"status":"ok","release":"..."}`: without a sign-in
+DeckTerm says no more. The second prints `302` and an address that starts with
+`https://login.microsoftonline.com/<tenant ID>/oauth2/v2.0/authorize`, the
+company's sign-in. In a browser, the public address sends you to Microsoft; after
+the first owner exists, signing in opens DeckTerm and typing in a terminal works
+(the WebSocket passes the proxy). More → Setup → Run Doctor checks the sign-in
+settings by name (8.4).
+
+**Switch it off again**: 8.10 (stop, end every sign-in, change the settings,
+start). `bash scripts/install.sh --uninstall` removes the service as for any
+install and keeps the state folder, the settings file and the key and
+certificate, which the installer never created: delete those two files yourself
+when nothing uses them, and ask the Entra administrator to remove the
+certificate. `--adopt`, `upgrade.sh` and `rollback.sh` work on a server
+installed this way as on any other.
+
+**Not decided yet.** The installer sets up the direct case of the company
+server design: your own TLS reverse proxy on this server, reached directly or
+over the company network. Whether DeckTerm behind Microsoft's Entra application
+proxy (the "gate" of `docs/plans/2026-12-12-company-server-exposure-design.md`)
+keeps this publish mode, and from which address behind that gate it counts
+sign-in attempts, is still open with the owner and the company's network team.
+
+### 8.0a The same by hand
+
+The installer does all of this. To do it by hand instead (for example on a
+release older than the installer's company sign-in options), follow these steps
+and then register the result with the installer (`--adopt`), so that upgrade,
+rollback and removal work as for any other install. Do them as the service
+account, from a checkout of the repository, after everything in 1.1 is in place.
 
 1. **The root step.** Copy the root script to a place only root can write, read
    the copy, and run it (1.3 explains why):
@@ -824,6 +942,9 @@ Use the nginx example of 8.0 with three additions for company sign-in:
   cookie over the WebSocket.
 
 ### 8.6 Switch it on and make the first owner
+
+With the installer (8.0) DeckTerm is already running, and the command it printed
+shows the setup token (1.6); go on with step 3. By hand (8.0a):
 
 1. Restart DeckTerm (`systemctl --user restart deckterm.service`). If it does not
    come up, the log lists what to fix (8.4).
@@ -1169,8 +1290,9 @@ server on its own.
 
 It refuses, all listed at once and before anything is written: running as root;
 a placeholder value (such as `your-team-name` or an `example.com` address); an
-unknown publish mode, and the modes `nginx`, `local` and `direct`, which sign
-nobody in on their own; a value with `$`, a backtick, a quote, a backslash, a line
+unknown publish mode, and the modes `nginx` (except with company sign-in, 8.0),
+`local` and `direct`, which sign nobody in on their own; with company sign-in,
+everything 8.0 lists; a value with `$`, a backtick, a quote, a backslash, a line
 break or " #" (systemd and Bun read such values differently, and no setting needs
 them); a port in use; a state folder that is not new or empty, or that lies
 inside or around `~/apps/deckterm`; and anything left from an earlier install (a
@@ -1215,7 +1337,7 @@ account itself makes to the checkout between the check and the copy.
 ## 11. Register an install made by hand
 
 `bash scripts/install.sh --adopt` registers an install that was set up without
-the installer (section 8.0, or an older hand-made one) in the same layout: it
+the installer (section 8.0a, or an older hand-made one) in the same layout: it
 needs the settings file `~/apps/deckterm/shared/.env` and a state folder in
 which DeckTerm has already run, writes `install.json`, and writes nothing into
 the state folder. From then on `upgrade.sh`, `rollback.sh` and `--uninstall`

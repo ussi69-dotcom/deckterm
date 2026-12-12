@@ -348,10 +348,162 @@ export function frameText(data: unknown): string {
   return text;
 }
 
+// ── The company sign-in pass (installer slice 15) ─────────────────────────
+//
+// A second CI job (fresh-install-signin) installs on its own clean machine
+// with the installer's company sign-in profile (--entra-*), against a
+// stand-in for Microsoft Entra ID that runs inside the test process: the
+// in-process test issuer of backend/oidc-test-issuer.ts, the same one
+// scripts/oidc-dev-issuer.ts puts behind a port, here pretending to live at
+// https://login.microsoftonline.com. The service reaches it through a
+// test-only preload (entra-redirect-preload.ts) that sends exactly that
+// address to 127.0.0.1; the test itself plays the browser.
+
+/** Where Entra lives; the stand-in pretends to be it. */
+export const ENTRA_ORIGIN = "https://login.microsoftonline.com";
+/** The key and certificate folder of the install guide (8.3). */
+export const SIGN_IN_FILES_FOLDER = ".config/deckterm";
+export const SIGN_IN_KEY_FILE = "deckterm-oidc-key.pem";
+export const SIGN_IN_CERT_FILE = "deckterm-oidc-cert.pem";
+/** The drop-in that carries the sign-in pass's test-only preload. */
+export const SIGNIN_TEST_ONLY_DROP_IN = "deckterm.service.d/90-e2e-signin-test-only.conf";
+
+/** The sign-in pass's own steps (its job runs PREFLIGHT first, from run.sh). */
+export const SIGNIN_PHASES: Phase[] = [
+  { id: "S01", title: "the service account is created", expectedSeconds: 2, limitSeconds: 20 },
+  { id: "S02", title: "Bun is installed with the documented command and the version of .bun-version", expectedSeconds: 10, limitSeconds: 60 },
+  { id: "S03", title: "the commit is unpacked from git archive into the account's home", expectedSeconds: 3, limitSeconds: 20 },
+  { id: "S04", title: "the sign-in key and certificate are made as the account with the guide's openssl command", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "S05", title: "install.sh with company sign-in stops before changing anything and prints the root step", expectedSeconds: 5, limitSeconds: 45 },
+  { id: "S06", title: "the printed root step runs as root, from a root-only copy", expectedSeconds: 40, limitSeconds: 150 },
+  { id: "S07", title: "the account's own systemd is reachable after the root step", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "S08", title: "an install with a missing key file refuses with the installer's message and changes nothing", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "S09", title: "an install with a key file of another owner, or readable by its group, refuses and changes nothing", expectedSeconds: 6, limitSeconds: 45 },
+  { id: "S10", title: "install.sh installs and starts DeckTerm with company sign-in on", expectedSeconds: 70, limitSeconds: 180 },
+  { id: "S11", title: "the settings file switches company sign-in on, and no key material is in it, in install.json or in the installer's output", expectedSeconds: 2, limitSeconds: 15 },
+  { id: "S12", title: "/api/health gives a caller without a session only the short answer", expectedSeconds: 1, limitSeconds: 15 },
+  { id: "S13", title: "without a session an API request is 401 and a page is sent to /auth/login", expectedSeconds: 1, limitSeconds: 15 },
+  { id: "S14", title: "the test-only preload that sends Entra's address to the stand-in is added through a drop-in and the service restarts with it", expectedSeconds: 10, limitSeconds: 45 },
+  { id: "S15", title: "/auth/login sends the browser to the configured issuer", expectedSeconds: 2, limitSeconds: 20 },
+  { id: "S16", title: "the first person signs in at the stand-in issuer and comes back with a session that waits for setup", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "S17", title: "the setup token from setup-token.ts --show makes the signed-in person the owner", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "S18", title: "a terminal opens and echoes over its WebSocket with the owner's session", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "S19", title: "a second install.sh with the same options reports nothing to do", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "S20", title: "the job log, the installer's output and the journal hold neither the setup token nor the private key", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "S21", title: "install.sh --uninstall removes the service and keeps the state folder, the settings file and the key files", expectedSeconds: 5, limitSeconds: 45 },
+];
+
+export function signinPhase(id: string): Phase {
+  const found = SIGNIN_PHASES.find((p) => p.id === id);
+  if (!found) throw new Error("unknown sign-in step " + id);
+  return found;
+}
+
+export function listSigninSteps(): string[] {
+  const all = [PREFLIGHT, ...SIGNIN_PHASES];
+  const lines = all.map(
+    (p) => p.id.padEnd(3) + " " + String(p.expectedSeconds).padStart(3) + " s (limit " + String(p.limitSeconds).padStart(3) + " s)  " + p.title,
+  );
+  const expected = all.reduce((sum, p) => sum + p.expectedSeconds, 0);
+  const limit = all.reduce((sum, p) => sum + p.limitSeconds, 0);
+  lines.push(
+    "company sign-in pass (job fresh-install-signin): about " + Math.ceil(expected / 60) + " min expected; at most " + Math.ceil(limit / 60) +
+      " min of step limits, plus about " + JOB_OVERHEAD_SECONDS / 60 + " min of job set-up, inside the job's " + JOB_LIMIT_SECONDS / 60 + " min",
+  );
+  return lines;
+}
+
+/** The guide's commands (install guide 8.3) that make the key and the
+ *  certificate, run as the service account in its home folder. */
+export function signInKeyCommands(): string {
+  return [
+    "install -d -m 0700 ~/" + SIGN_IN_FILES_FOLDER,
+    "cd ~/" + SIGN_IN_FILES_FOLDER,
+    'openssl req -x509 -newkey rsa:3072 -noenc -days 365 -subj "/CN=DeckTerm sign-in" -keyout ' + SIGN_IN_KEY_FILE + " -out " + SIGN_IN_CERT_FILE,
+    "chmod 600 " + SIGN_IN_KEY_FILE,
+    "chmod 644 " + SIGN_IN_CERT_FILE,
+  ].join(" && ");
+}
+
+/** The installer's options for the sign-in pass: the guide's company sign-in
+ *  command (install guide 8.0), with values made for the test. */
+export function signinInstallerArgs(values: { origin: string; tenant: string; client: string; keyFile: string; certFile: string }): string[] {
+  return [
+    "--public-origin", values.origin,
+    "--entra-tenant", values.tenant,
+    "--entra-client-id", values.client,
+    "--entra-key-file", values.keyFile,
+    "--entra-cert-file", values.certFile,
+  ];
+}
+
+/**
+ * TEST SCAFFOLDING: the drop-in the sign-in job writes after the install, so
+ * the service's requests to Entra's address reach the stand-in on 127.0.0.1.
+ * Never part of the installer or a release.
+ */
+export function signinTestOnlyDropIn(values: { preloadPath: string; standIn: string }): string {
+  if (!DROP_IN_VALUE.test(values.preloadPath) || !values.preloadPath.startsWith("/")) throw new Error("preloadPath must be an absolute path a drop-in reads as it is");
+  if (!/^http:\/\/127\.0\.0\.1:[0-9]{1,5}$/.test(values.standIn)) throw new Error("the stand-in must be http://127.0.0.1:<port>");
+  return [
+    "# TEST SCAFFOLDING, written by the fresh-install-signin CI job (scripts/fresh-install-e2e),",
+    "# never by the installer or a release. It sends DeckTerm's requests to Microsoft",
+    "# Entra ID's address to the job's local stand-in issuer.",
+    "[Service]",
+    "Environment=BUN_OPTIONS=--preload=" + values.preloadPath,
+    "Environment=DECKTERM_E2E_ENTRA_TO=" + values.standIn,
+    "",
+  ].join("\n");
+}
+
+/** Where a browser goes for an address on Entra: the stand-in's own port. */
+export function viaStandIn(url: string, standIn: string): string {
+  if (!url.startsWith(ENTRA_ORIGIN + "/")) throw new Error("not an address on " + ENTRA_ORIGIN);
+  return standIn + url.slice(ENTRA_ORIGIN.length);
+}
+
+/** An address on the public origin, sent to the service's own port instead
+ *  (the test has no reverse proxy). */
+export function viaService(url: string, publicOrigin: string, base: string): string {
+  if (url !== publicOrigin && !url.startsWith(publicOrigin + "/")) throw new Error("not an address on " + publicOrigin);
+  return base + url.slice(publicOrigin.length);
+}
+
+/** Applies Set-Cookie headers to a cookie jar as a browser would: a value
+ *  sets the cookie, an empty value or Max-Age=0 removes it. Attributes are
+ *  not kept: the test sends every cookie to the one service. */
+export function applySetCookies(jar: Map<string, string>, setCookies: string[]): void {
+  for (const header of setCookies) {
+    const [pair = "", ...attributes] = header.split(";");
+    const eq = pair.indexOf("=");
+    if (eq <= 0) continue;
+    const name = pair.slice(0, eq).trim();
+    const value = pair.slice(eq + 1).trim();
+    const expired = attributes.some((a) => /^\s*max-age\s*=\s*0\s*$/i.test(a));
+    if (!value || expired) jar.delete(name);
+    else jar.set(name, value);
+  }
+}
+
+export function cookieHeader(jar: Map<string, string>): string {
+  return [...jar].map(([name, value]) => name + "=" + value).join("; ");
+}
+
+/** The private key's body lines (between its header and footer), to look
+ *  for where the key must not be. Returns lines, never prints them. */
+export function keyBodyLines(pem: string): string[] {
+  return pem
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => /^[A-Za-z0-9+/=]{40,}$/.test(line));
+}
+
 if (import.meta.main) {
   if (process.argv.slice(2).join(" ") !== "--list") {
     console.error("usage: bun scripts/fresh-install-e2e/steps.ts --list");
     process.exit(2);
   }
   console.log(listSteps().join("\n"));
+  console.log("");
+  console.log(listSigninSteps().join("\n"));
 }
