@@ -135,6 +135,23 @@ test("a clock set backwards, or a computer that slept, does not turn a poll into
   await slept.win.fetch("/api/terminals");
   expect(slept.headers().has(ACTIVITY_HEADER)).toBe(false);
 
+  // Both together: two minutes of sleep on a standing monotonic clock, then
+  // the wall clock corrected back by 100 seconds. Each clock alone reads
+  // "within the minute"; they disagree by 20 seconds, so it does not count.
+  const both = fakePage({ twoClocks: true });
+  both.input("keydown", true);
+  both.advance(120_000 - 100_000);
+  both.advanceMono(1_000);
+  await both.win.fetch("/api/terminals");
+  expect(both.headers().has(ACTIVITY_HEADER)).toBe(false);
+  // Clocks that differ by a few seconds (a small time correction) still count.
+  const small = fakePage({ twoClocks: true });
+  small.input("keydown", true);
+  small.advance(12_000);
+  small.advanceMono(8_000);
+  await small.win.fetch("/api/terminals");
+  expect(small.headers().get(ACTIVITY_HEADER)).toBe("1");
+
   // New real input counts again at once.
   slept.input("keydown", true);
   await slept.win.fetch("/api/terminals");
