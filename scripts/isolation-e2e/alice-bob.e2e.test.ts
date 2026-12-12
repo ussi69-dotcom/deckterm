@@ -1481,7 +1481,7 @@ describe("upload, trash, offboarding and caps under isolation", () => {
     expect(owner).toContain("BACK=dtalice");
     expect(
       h.readAudit(
-        "action = 'file.trash.restore' AND decision = 'allow' AND actor_user_id = ? AND data LIKE ?",
+        "action = 'file.trash.restore' AND decision = 'allow' AND actor_user_id = ? AND data_json LIKE ?",
         userIds.alice,
         `%${id}%`,
       ),
