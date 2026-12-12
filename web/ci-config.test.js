@@ -256,3 +256,21 @@ test("the release workflow attests and publishes one exact archive built outside
   expect(create.slice(0, create.indexOf("--verify-tag"))).not.toMatch(/[*?]/);
   expect(release).not.toMatch(/\bdist\//);
 });
+
+// 12 December 2026: a job failed at "Install tmux" because one third-party
+// package source on the runner answered 403 to the refresh. The refresh may
+// fail; the install and the version line still have to pass.
+test("a failed package-list refresh does not fail a job that installs tmux", () => {
+  for (const name of ["ci.yml", "deploy-main.yml", "release.yml"]) {
+    const workflow = readText(`../.github/workflows/${name}`);
+    const steps = workflow.split("- name: Install tmux").slice(1);
+    expect({ name, steps: steps.length > 0 }).toEqual({ name, steps: true });
+    for (const step of steps) {
+      const body = step.slice(0, step.indexOf("\n\n"));
+      expect(body).not.toMatch(/apt-get update\s*&&/);
+      expect(body).toContain("sudo apt-get update ||");
+      expect(body).toContain("sudo apt-get install -y tmux");
+      expect(body).toContain("tmux -V");
+    }
+  }
+});
