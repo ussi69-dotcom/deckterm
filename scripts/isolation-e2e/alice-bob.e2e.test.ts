@@ -17,7 +17,14 @@
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -1349,4 +1356,70 @@ describe("negative boots", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+// ---------------------------------------------------------------------------
+// Isolation plan slice I11 — pasting an image under isolation. The image is
+// written as the person into a folder of their own home, so their shell (and
+// the agent in it) can read it; nobody else's can, and the service's own
+// clipboard folder stays as it was.
+// ---------------------------------------------------------------------------
+describe("clipboard image paste", () => {
+  beforeAll(async () => {
+    // The describes before this one leave the SUT in tunnel mode.
+    await h.boot("cf");
+  }, 60000);
+
+  test("alice pastes an image: her shell reads it at the answered path, bob's shell cannot, the service's clipboard folder gains nothing", async () => {
+    const serviceFolder = join(h.stateDir, "clipboard");
+    const listService = () =>
+      existsSync(serviceFolder) ? readdirSync(serviceFolder).sort() : [];
+    const serviceBefore = listService();
+    const png = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      ...Array.from({ length: 29 }, (_, i) => i),
+    ]);
+    const res = await h.fetchAs(PERSONAS.alice, "/api/clipboard/image", {
+      method: "POST",
+      headers: { "content-type": "image/png" },
+      body: png,
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { path: string; size: number };
+    expect(body.path.startsWith(`${ALICE_HOME}/.deckterm-clipboard/clipboard-`)).toBe(true);
+    expect(body.path.endsWith(".png")).toBe(true);
+    expect(body.size).toBe(png.length);
+
+    const at = await createTerminal(PERSONAS.alice, ALICE_HOME);
+    expect(at.status).toBe(200);
+    const aliceTerm = (await at.json()).id as string;
+    // Markers are computed by the shell, so the echoed command line never
+    // matches them.
+    const aliceOut = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        aliceTerm,
+        `stat -c 'FILE=%U:%a' ${body.path}; stat -c 'DIR=%U:%a' ${ALICE_HOME}/.deckterm-clipboard; echo "SIZE=$(wc -c < ${body.path})"; cmp -s ${body.path} /dev/null || echo "ALICEREAD$((1+1))OK"`,
+      ),
+    );
+    expect(aliceOut).toContain("FILE=dtalice:600");
+    expect(aliceOut).toContain("DIR=dtalice:700");
+    expect(aliceOut).toContain(`SIZE=${png.length}`);
+    expect(aliceOut).toContain("ALICEREAD2OK");
+
+    const bt = await createTerminal(PERSONAS.bob, BOB_HOME);
+    expect(bt.status).toBe(200);
+    const bobTerm = (await bt.json()).id as string;
+    const bobOut = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.bob,
+        bobTerm,
+        `cat ${body.path} 2>&1 | head -c 200; echo; cat ${body.path} >/dev/null 2>&1 && echo "BOBREAD$((1+1))OK"`,
+      ),
+    );
+    expect(bobOut).toContain("Permission denied");
+    expect(bobOut).not.toContain("BOBREAD2OK");
+
+    expect(listService()).toEqual(serviceBefore);
+  }, 90000);
 });
