@@ -602,9 +602,13 @@ What it refuses before it changes anything, all listed at once:
   (`common`, `organizations`, `consumers`), or an example GUID of one
   repeated digit;
 - a key or certificate option that is not an absolute path (a pasted key is
-  refused and never shown), one file for both, or a file inside the release you
-  install from (the release driver copies that whole folder), inside
-  `~/apps/deckterm` or inside the state folder;
+  refused and never shown), one file for both (also under two names, as a hard
+  link), or a file inside the release you install from (the release driver
+  copies that whole folder), inside `~/apps/deckterm` or inside the state
+  folder, also when a linked folder on the way leads there;
+- a `--public-origin` that is not exactly an https origin: a path or a trailing
+  slash, a port outside 1 to 65535, or the default port `:443` written out
+  (leave it out: browsers send the address without it);
 - everything DeckTerm's own start-up check refuses about these settings and
   files, in that check's words and named by the option: a missing file, a link,
   a key not owned by the service account or readable by group or others (the fix

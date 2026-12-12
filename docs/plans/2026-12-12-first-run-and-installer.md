@@ -656,3 +656,13 @@ Slices 1-5 are independent of 6-14 except that 3 needs 2's `tokenExpiresAt`, 5 b
   server exposure design). Known limits: the key made by the guide's openssl command is exercised only in CI (the
   local rehearsal used a key made in memory); refusal lines from the server's check name the key's path, which the
   administrator typed.
+  Fix round 1 after the independent review (Codex, text only): the executor now takes from the plan, not from the
+  written file, that this is the company profile, requires the file to switch sign-in on with the planned tenant,
+  client ID, issuer and redirect address, and always runs the sign-in check then; the key and certificate are
+  compared with the release, `~/apps/deckterm` and the state folder also where every link leads, and as one file
+  by device and inode (a hard link); `--public-origin` is also parsed as a URL (port 1 to 65535, an explicit
+  `:443` refused, the value must be its own origin). Ruled not a defect: printing the installer's own fixed
+  locations; a test now pins the output rule (no byte of the key, no ID or absolute path the administrator did not
+  type, apart from the installer's own layout). Proven by a test, no change needed: DeckTerm's own check prints no
+  file content and no resolved path for malformed files under a linked folder. Checks: `install.test.ts` 90,
+  `install-exec.test.ts` 88.
