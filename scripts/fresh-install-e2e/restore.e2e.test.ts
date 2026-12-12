@@ -383,7 +383,12 @@ afterAll(async () => {
     show("the account's journal (last 120 lines, the tokens and key redacted)", journal.out.split("\n").slice(-120).join("\n"));
   }
   standIn?.stop();
-  if (scratch) rmSync(scratch, { recursive: true, force: true });
+  if (scratch) {
+    // The off-machine copy of R09 is a root-only folder: the runner's own
+    // account cannot remove it.
+    await run(["sudo", "-n", "rm", "-rf", "--", join(scratch, "offhost")], { quiet: true });
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });
 
 // ── The first machine ───────────────────────────────────────────────────────
@@ -638,7 +643,7 @@ step("R13", async () => {
   );
   check((await as(["systemctl", "--user", "start", UNIT])).code === 0, "starting " + UNIT + " failed");
   await waitForHealth(baseUrl, 30_000);
-  say("the restore (stop, restore, start, healthy) took " + Math.round((Date.now() - started) / 1000) + " s");
+  say("the restore (stop, restore, start, healthy) took " + ((Date.now() - started) / 1000).toFixed(1) + " s");
 });
 
 step("R14", async () => {
