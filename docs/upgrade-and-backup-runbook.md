@@ -229,7 +229,55 @@ mode.
 Multiuser startup (`DECKTERM_OS_ISOLATION=1`) **refuses to start** when no user has
 `role='owner'` (migration 5 promotes deterministically; when it cannot pick one it logs
 `could not deterministically promote an owner among admins (…)` and the startup gate reports
-`no_owner`). Recovery, as the service account, with the service stopped:
+`no_owner`). An owner can also be lost while one exists: the owner is disabled, or (with company
+sign-in) the owner's Entra account no longer signs in, because the person left or the account was
+removed or moved. No web page or API can make or change an owner, on purpose.
+
+The fix is `scripts/owner-transfer.ts`. Run it on the server, as the service account, in
+DeckTerm's folder, with the service's settings, while the service is stopped:
+
+```bash
+systemctl --user stop deckterm.service
+bun --env-file=<settings file> scripts/owner-transfer.ts --list
+bun --env-file=<settings file> scripts/owner-transfer.ts --to <user id>         # dry run
+bun --env-file=<settings file> scripts/owner-transfer.ts --to <user id> --yes   # does it
+systemctl --user start deckterm.service
+```
+
+`--env-file` gives the command the service's `DECKTERM_STATE_DIR` and sign-in settings (without
+it, set `DECKTERM_STATE_DIR` yourself; the default is `~/.deckterm`).
+
+- `--list` shows every person: id, e-mail or name, role, enabled or disabled, and how they sign
+  in (for company sign-in, the Entra object ID).
+- `--to <user id>` makes that person the owner and enables them if they were disabled. The
+  previous owner becomes an admin and keeps their sign-in, grants and enabled or disabled state;
+  their wildcard grants are removed and they count as reviewed, which is what the review "Keep admin"
+  in Settings, Users does, so a server with per-user isolation starts. A disabled owner is fixed with
+  `--to <the owner's id>`: it enables them.
+- `--to-object-id <object ID> [--email <address>] [--name <display name>]` is for company sign-in
+  when the person who should be the owner was never added. It adds them exactly as Settings, Users,
+  "Add a person" does (the same object ID rule, the issuer from the sign-in settings, the same
+  checks, so it is refused like there while per-user isolation is off and no trusted team is
+  declared) and makes them the owner.
+- Without `--yes` it changes nothing and prints what it would change. With `--yes` it does it in
+  one database transaction: exactly one owner afterwards, every sign-in session ended and every
+  sign-in in progress removed (as `scripts/auth-sessions-revoke.ts` does), and one audit row
+  `users.owner_transfer` with the previous and the new owner. Nobody is signed in, so the row has
+  no actor (`actor_user_id` is empty) and `data.source` names the script, as the revoke tool's
+  row does.
+- It refuses, changing nothing (exit 1), while a server runs on the state folder, for a missing or
+  unsafe state folder, an unknown id, a malformed object ID, an object ID that already belongs to
+  someone (it names the id to use with `--to`), sign-in settings that would not start DeckTerm, a
+  database with more than one owner, or a change that would not leave exactly one enabled owner.
+  When the person already is the enabled owner it says so and changes nothing (exit 0).
+- It prints ids, e-mail addresses, names and object IDs, never a session handle, a token or a key.
+
+Afterwards: start the service, and the new owner signs in. If the previous owner has left, the new
+owner disables them in Settings, Users.
+
+**Last resort: the database by hand.** Only when the command cannot be used (for example a
+database with two owners, which DeckTerm never makes), as the service account with the service
+stopped:
 
 ```bash
 bun -e '
@@ -246,10 +294,9 @@ db.query("UPDATE users SET role = ?, updated_at = ? WHERE id = ?")
 '
 ```
 
-Exactly one owner should exist. Restart the service; the enablement gate re-runs. If you
-were locked out entirely (owner disabled), the same procedure with
-`UPDATE users SET disabled = 0 …` applies — both edits are deliberately manual-DB-only:
-there is no API path that can mint an owner, and that is a feature.
+Exactly one owner should exist. A hand edit ends no sign-in session and writes no audit row; run
+`bun scripts/auth-sessions-revoke.ts --all` after it. Restart the service; the enablement gate
+re-runs. If the owner was disabled, `UPDATE users SET disabled = 0 …` applies the same way.
 
 Other startup refusals you may hit and their levers: `legacy_bypass_conflict` (unset
 `DECKTERM_LEGACY_NO_BOOTSTRAP` in multiuser mode), unreviewed legacy wildcard grants (run
@@ -274,8 +321,9 @@ DeckTerm's setup card becomes the first owner. The rules:
   mode); otherwise it asks for a restart.
 - With `DECKTERM_BOOTSTRAP_ADMIN_EMAIL` set, no token is used: the named account finishes setup
   with one click, and the command refuses.
-- Once an owner exists, no token is written and the command refuses. A lost owner is recovered
-  only by the manual procedure above. No web page or API creates, shows or extends a token.
+- Once an owner exists, no token is written and the command refuses. To give the owner role to
+  someone else, use `scripts/owner-transfer.ts` (above). No web page or API creates, shows or
+  extends a token.
 - A token file that other accounts can read, or a link or folder at its path, is refused (the
   server does not start); delete it and start DeckTerm again.
 

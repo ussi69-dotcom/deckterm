@@ -103,7 +103,7 @@ try {
 }
 
 const OWNER_EXISTS =
-  "this server already has an owner, so no setup token is written. A lost owner is recovered only by the manual procedure in docs/upgrade-and-backup-runbook.md, section 6.";
+  "this server already has an owner, so no setup token is written. To give the owner role to someone else, stop DeckTerm and run bun scripts/owner-transfer.ts (docs/upgrade-and-backup-runbook.md, section 6).";
 
 function ownerExists(): boolean {
   const reader = new Database(dbPath, { readonly: true });

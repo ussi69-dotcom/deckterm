@@ -182,3 +182,58 @@ test("the setup token form has no method or action, and its fetch names the page
   expect(source).toContain('credentials: "same-origin"');
   expect(source).toContain('"X-DeckTerm-Request": "1"');
 });
+
+// Slice O9: the setup token was used up although no owner was made (the
+// sign-in ended in between). The page says so and points to a restart, which
+// works while DeckTerm runs; a plain 403 keeps its sentence.
+test("a used-up setup token gets its own sentence and the Sign in again action", async () => {
+  const { showBootstrapForm } = await import("./signin");
+  const used = bootstrapFailureSentence(403, "token_used_up");
+  expect(used).toContain("used up");
+  expect(used).toContain("restart");
+  expect(used).not.toContain("not right");
+  expect(bootstrapFailureSentence(403)).toContain("not right");
+  expect(bootstrapFailureSentence(410)).toContain("restart DeckTerm");
+
+  function fakePage(answer) {
+    const elements = {};
+    for (const id of [
+      "signin-title",
+      "signin-message",
+      "signin-action",
+      "signin-bootstrap-status",
+    ]) {
+      elements[id] = { textContent: "" };
+    }
+    elements["signin-action-row"] = { hidden: false };
+    elements["signin-token"] = { value: " token-value " };
+    let submit = null;
+    elements["signin-bootstrap"] = {
+      hidden: true,
+      addEventListener: (type, handler) => {
+        if (type === "submit") submit = handler;
+      },
+    };
+    const doc = { getElementById: (id) => elements[id] || null };
+    const fetchFn = async () => answer;
+    showBootstrapForm(doc, fetchFn, () => {});
+    return { elements, submit: () => submit({ preventDefault() {} }) };
+  }
+
+  const usedUp = fakePage({
+    status: 403,
+    json: async () => ({ error: "No sign-in in progress for this person", reason: "token_used_up" }),
+  });
+  await usedUp.submit();
+  expect(usedUp.elements["signin-bootstrap-status"].textContent).toContain("used up");
+  expect(usedUp.elements["signin-action-row"].hidden).toBe(false);
+  expect(usedUp.elements["signin-action"].textContent).toBe("Sign in again");
+
+  const wrong = fakePage({
+    status: 403,
+    json: async () => ({ error: "Invalid bootstrap token" }),
+  });
+  await wrong.submit();
+  expect(wrong.elements["signin-bootstrap-status"].textContent).toContain("not right");
+  expect(wrong.elements["signin-action-row"].hidden).toBe(true);
+});

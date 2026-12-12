@@ -99,13 +99,21 @@
       : GENERAL;
   }
 
-  /** The sentence shown when posting the setup token did not work. */
-  function bootstrapFailureSentence(status) {
+  /** The sentence shown when posting the setup token did not work; reason
+   * is the answer's reason code, when it has one. */
+  function bootstrapFailureSentence(status, reason) {
+    // The token matched and was used up, but the sign-in ended before the
+    // owner was made (slice O9). A running DeckTerm with no owner and no token
+    // file makes a new token when it starts; scripts/setup-token.ts refuses
+    // while it runs in that state.
+    if (status === 403 && reason === "token_used_up") {
+      return "The setup token was used up, but your sign-in ended before you became the owner, so DeckTerm still has no owner. Sign in again, and ask the person who runs DeckTerm to restart it: with no owner it makes a new setup token when it starts. Paste the new token here.";
+    }
     if (status === 403) {
       return "That setup token is not right. Check that you pasted all of it, then try again.";
     }
     if (status === 410) {
-      return "The setup token has expired or is missing. Ask the person who installed DeckTerm to make a new one on the server (bun scripts/setup-token.ts), then paste it here.";
+      return "The setup token has expired or is missing. Ask the person who installed DeckTerm to make a new one on the server (bun scripts/setup-token.ts, or restart DeckTerm), then paste it here.";
     }
     if (status === 409) {
       return "DeckTerm already has an owner. Sign in again.";
@@ -182,6 +190,7 @@
       if (!token) return;
       setText(doc, "signin-bootstrap-status", "Checking the token...");
       let status = 0;
+      let reason = "";
       try {
         const answer = await fetchFn("/api/bootstrap", {
           method: "POST",
@@ -196,6 +205,10 @@
           body: JSON.stringify({ token }),
         });
         status = answer.status;
+        if (status === 403) {
+          const body = await answer.json().catch(() => null);
+          reason = body && typeof body.reason === "string" ? body.reason : "";
+        }
       } catch {
         status = 0;
       }
@@ -205,8 +218,12 @@
         go("/");
         return;
       }
-      setText(doc, "signin-bootstrap-status", bootstrapFailureSentence(status));
-      if (status === 401 || status === 409) {
+      setText(
+        doc,
+        "signin-bootstrap-status",
+        bootstrapFailureSentence(status, reason),
+      );
+      if (status === 401 || status === 409 || reason === "token_used_up") {
         if (actionRow) actionRow.hidden = false;
         setText(doc, "signin-action", "Sign in again");
       }
@@ -271,6 +288,7 @@
       GENERAL,
       reasonText,
       bootstrapFailureSentence,
+      showBootstrapForm,
       cleanCallbackAddress,
       copyText,
       wireCopyButtons,
