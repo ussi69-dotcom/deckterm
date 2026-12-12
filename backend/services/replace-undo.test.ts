@@ -3,6 +3,9 @@ import { Database } from "bun:sqlite";
 import {
   REPLACE_UNDO_KEEP_DAYS,
   REPLACE_UNDO_MAX_RECORDS,
+  closeReplaceUndo,
+  deleteClosedReplaceUndos,
+  deleteReplaceUndo,
   getReplaceUndo,
   initReplaceUndoSchema,
   recordReplaceUndo,
@@ -24,6 +27,7 @@ function db(): Database {
 const entry = (n: number) => ({
   relPath: `f${n}.txt`,
   trashItemId: `trash_item${n}xxxxxx`,
+  beforeSha256: sha256Hex(Buffer.from(`before ${n}`)),
   afterSha256: sha256Hex(Buffer.from(`after ${n}`)),
   state: "kept" as const,
 });
@@ -63,6 +67,36 @@ test("a record closes once every file is put back", () => {
   entries[1]!.state = "restored";
   saveReplaceUndoEntries(d, rec.id, entries);
   expect(getReplaceUndo(d, rec.id)?.status).toBe("closed");
+});
+
+test("saving entries never reopens a record the cleanup closed; closed records are deleted in bounded batches", () => {
+  const d = db();
+  const rec = recordReplaceUndo(d, {
+    actorId: "user_a",
+    rootId: "root_1",
+    rootPath: "/r",
+    execTag: "legacy",
+    entries: [entry(1), entry(2)],
+  });
+  closeReplaceUndo(d, rec.id);
+  const entries = rec.entries;
+  entries[0]!.state = "restored";
+  saveReplaceUndoEntries(d, rec.id, entries);
+  expect(getReplaceUndo(d, rec.id)?.status).toBe("closed");
+  expect(getReplaceUndo(d, rec.id)?.entries[0]?.state).toBe("restored");
+  const other = recordReplaceUndo(d, {
+    actorId: "user_b",
+    rootId: "root_1",
+    rootPath: "/r",
+    execTag: "legacy",
+    entries: [entry(3)],
+  });
+  closeReplaceUndo(d, other.id);
+  expect(deleteClosedReplaceUndos(d, "user_a", "/r")).toBe(1);
+  expect(getReplaceUndo(d, rec.id)).toBeNull();
+  expect(getReplaceUndo(d, other.id)?.status).toBe("closed");
+  deleteReplaceUndo(d, other.id);
+  expect(getReplaceUndo(d, other.id)).toBeNull();
 });
 
 test("expired records and those past the newest twenty are the ones to close, per person and root", () => {

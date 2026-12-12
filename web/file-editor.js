@@ -216,11 +216,14 @@ function saveConflictChoices(disk) {
 // The PUT /api/files/content body for a choice, or null when nothing is sent.
 function saveConflictRequest(choice, { path, mine, disk, newPath } = {}) {
   if (choice === "keep_mine") {
+    // The server moves the disk version into the Trash and saves only if
+    // what it moved has this time (and size, when known).
     if (disk && disk.exists)
       return {
         path,
         content: mine,
         expectedMtimeMs: disk.mtimeMs,
+        ...(Number.isFinite(disk.size) ? { expectedSize: disk.size } : {}),
         diskVersionToTrash: true,
       };
     return { path, content: mine, createOnly: true };
@@ -718,7 +721,12 @@ class FileEditor {
       );
       const body = await res.json().catch(() => ({}));
       if (res.ok && typeof body.content === "string")
-        return { exists: true, content: body.content, mtimeMs: body.mtimeMs };
+        return {
+          exists: true,
+          content: body.content,
+          mtimeMs: body.mtimeMs,
+          ...(Number.isFinite(body.size) ? { size: body.size } : {}),
+        };
       if (res.status === 404 || body.reason === "no_matching_root")
         return { exists: false };
       return { error: body.error || "The version on disk could not be read." };
@@ -873,8 +881,11 @@ class FileEditor {
           again = true;
           continue;
         }
+        const said = result.body.error || "Save failed.";
         this.alertImpl(
-          `${result.body.error || "Save failed."} Your version stays in the editor, unsaved.`,
+          said.includes("still in the editor")
+            ? said
+            : `${said} Your version stays in the editor, unsaved.`,
         );
         return { outcome: "cancelled" };
       }

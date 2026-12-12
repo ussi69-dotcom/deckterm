@@ -253,6 +253,20 @@ test("each choice sends what keeps both contents safe", () => {
   expect(
     saveConflictRequest("keep_mine", { path: "/w/a.md", mine: "mine", disk: { exists: false } }),
   ).toEqual({ path: "/w/a.md", content: "mine", createOnly: true });
+  // With the size the disk version had, the server checks it too.
+  expect(
+    saveConflictRequest("keep_mine", {
+      path: "/w/a.md",
+      mine: "mine",
+      disk: { exists: true, content: "theirs", mtimeMs: 222, size: 6 },
+    }),
+  ).toEqual({
+    path: "/w/a.md",
+    content: "mine",
+    expectedMtimeMs: 222,
+    expectedSize: 6,
+    diskVersionToTrash: true,
+  });
   expect(
     saveConflictRequest("save_as", { path: "/w/a.md", mine: "mine", disk, newPath: "/w/b.md" }),
   ).toEqual({ path: "/w/b.md", content: "mine", createOnly: true });

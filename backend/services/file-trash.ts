@@ -1179,104 +1179,153 @@ export async function purgeExpiredTrashItems(
 }
 
 
-/** How long a copy kept before a replace across files (keepCopyInTrash)
- * stays in the Trash: one of the two reviewed retention bands. */
-export const FILE_TRASH_COPY_RETENTION_DAYS = 7;
+/** How long the earlier version of a file changed by a replace across files
+ * stays in the Trash (one of the two reviewed retention bands). */
+export const FILE_TRASH_REPLACE_RETENTION_DAYS = 7;
 
-/** Keep a copy of a file's content in the Trash before something changes the
- * file in place (replace across files). The file itself stays where it is;
- * the copy is a new private file (0600) in the root's Trash folder and gets an
- * ordinary "ready" Trash row for the file's path, so it is listed in the
- * Trash, can be read back by readTrashCopy, and is cleaned up after
- * FILE_TRASH_COPY_RETENTION_DAYS like any other expired item. Works the same
- * under per-user isolation: the copy is written by the person's own account
- * through the file helper. */
-export async function keepCopyInTrash(
+/** What was at the path when swapThroughTrash moved it: read from the Trash,
+ * so it is what was really moved, whoever wrote it last. `content` is null
+ * for anything that is not a regular file within the read limit. */
+export type MovedEntry = {
+  kind: string;
+  size: number;
+  mtimeMs: number;
+  mode: number;
+  content: Buffer | null;
+};
+
+/** The caller's verdict on the moved entry: the new content to create, or a
+ * reason to refuse (the moved entry is then put back). */
+export type SwapDecision = { write: Buffer; mode?: number } | { refuse: string };
+
+export type SwapOutcome =
+  /** Nothing was at the path; nothing was moved or written. */
+  | { kind: "missing" }
+  /** The earlier entry is the Trash item; the new content is at the path. */
+  | { kind: "done"; item: FileTrashItem; moved: MovedEntry }
+  /** The caller refused what was moved. `restored`: it is back at its path;
+   *  otherwise something new has the name and it stays the Trash item. */
+  | { kind: "refused"; reason: string; restored: boolean; item: FileTrashItem }
+  /** A new entry appeared under the name between the move and the create:
+   *  it is kept, the new content was not written, the earlier entry is the
+   *  Trash item. */
+  | { kind: "appeared"; item: FileTrashItem }
+  /** The create failed for another reason (disk full, a refusal, a lost
+   *  answer). `restored` says whether the earlier entry is back at its path;
+   *  otherwise it is the Trash item. */
+  | { kind: "create_failed"; item: FileTrashItem; restored: boolean };
+
+/** Put new content where a file is, without a moment in which content can be
+ * lost (audit item R6, review round 1). Used by every writer that replaces a
+ * file: replace across files, its Undo, "keep mine" in the editor and an
+ * upload with "replace".
+ *
+ *   1. Move whatever is at the path into the Trash (one rename: whatever was
+ *      there at that instant is now safe, whoever wrote it).
+ *   2. Read what was moved, from the Trash, and let the caller decide on it
+ *      (its SHA-256, its time and size, or that it is a regular file).
+ *   3. Refused: put it back without replacing anything (if something new has
+ *      the name by now, it stays in the Trash).
+ *   4. Accepted: create the new content exclusively, never replacing; a file
+ *      that appeared meanwhile is kept and nothing is written.
+ *   5. A create that fails otherwise: try to put the moved entry back without
+ *      replacing; the answer names the Trash item either way.
+ *
+ * The path is absent for an instant between the move and the create. That is
+ * the price of never overwriting. Nothing here purges an item: the caller
+ * does that only when the path is known to hold the item's content again or
+ * the person no longer needs it. */
+export async function swapThroughTrash(
   db: Database,
   binding: FileTrashBinding,
   relPath: string,
-  content: Buffer,
-  options: FileTrashOptions = {},
-): Promise<FileTrashItem> {
+  decide: (moved: MovedEntry) => SwapDecision | Promise<SwapDecision>,
+  options: FileTrashOptions & { readMaxBytes?: number } = {},
+): Promise<SwapOutcome> {
   const current = snapshotBinding(binding);
-  const normalized = normalizeRelPath(relPath);
   const executor = executorFor(binding, options);
-  const now = options.now ?? new Date();
-  const retentionDays =
-    options.retentionDays === 30 ? 30 : FILE_TRASH_COPY_RETENTION_DAYS;
-  const id = options.itemId ?? `trash_${crypto.randomUUID().replace(/-/g, "")}`;
-  if (!/^trash_[a-zA-Z0-9_-]{8,80}$/.test(id)) {
-    throw new FileTrashError("invalid_path", "invalid trash item id");
+  const normalized = normalizeRelPath(relPath);
+  let item: FileTrashItem;
+  try {
+    item = await trashPath(db, binding, normalized, options);
+  } catch (err) {
+    if (
+      (err instanceof FsExecError && err.code === "not_found") ||
+      (err as { code?: string })?.code === "ENOENT" ||
+      (err instanceof FileTrashError &&
+        err.code === "not_moved" &&
+        err.message.includes("no longer in its folder"))
+    )
+      return { kind: "missing" };
+    throw err;
   }
-  const trashRelPath = `${FILE_TRASH_DIR}/${id}`;
-  const purgeRelPath = `${FILE_TRASH_DIR}/.purge-${id}`;
-  return withItemLock(id, async () => {
-    await checkTrashDirectory(executor, current, true);
-    await executor.create(current.rootPath, trashRelPath, content, 0o600);
-    const identity = await executor.identity(current.rootPath, trashRelPath);
-    if (identity.kind !== "file") {
-      throw new FileTrashError(
-        "unsupported_entry",
-        "the kept copy is not a regular file",
-      );
-    }
-    const expiresAt = new Date(
-      now.getTime() + retentionDays * 24 * 60 * 60 * 1000,
-    ).toISOString();
+  const putBack = async (): Promise<boolean> => {
     try {
-      db.query(
-        `INSERT INTO file_trash_items (
-          id, actor_id, root_id, root_path, exec_kind, os_uid, os_gid,
-          os_username, original_rel_path, trash_rel_path, purge_rel_path,
-          file_kind, file_dev,
-          file_ino, file_uid, file_gid, file_size, file_mtime_ns, file_mode,
-          status, operation_version, deleted_at, expires_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                  'ready', 0, ?, ?, ?)`,
-      ).run(
-        id,
-        current.actorId,
-        current.rootId,
-        current.rootPath,
-        current.execKind,
-        current.osUid,
-        current.osGid,
-        current.osUsername,
-        normalized,
-        trashRelPath,
-        purgeRelPath,
-        identity.kind,
-        identity.dev,
-        identity.ino,
-        identity.uid,
-        identity.gid,
-        identity.size,
-        identity.mtimeNs,
-        identity.mode,
-        now.toISOString(),
-        expiresAt,
-        now.toISOString(),
-      );
-    } catch (err) {
-      // No row, so no copy: take the new file away again.
-      await executor
-        .removeExact(current.rootPath, trashRelPath, identity, false, purgeRelPath)
-        .catch(() => {});
-      if (
-        String((err as { code?: string })?.code ?? "").startsWith(
-          "SQLITE_CONSTRAINT",
-        )
-      ) {
-        throw new FileTrashError("collision", "trash item id already exists");
-      }
-      throw err;
+      await restoreTrashItem(db, binding, item.id, options);
+      return true;
+    } catch {
+      return false;
     }
-    return publicItem(findRow(db, id)!, now);
-  });
+  };
+  let decision: SwapDecision;
+  let moved: MovedEntry;
+  try {
+    const st = await executor.statPath(
+      current.rootPath,
+      `${FILE_TRASH_DIR}/${item.id}`,
+    );
+    let content: Buffer | null = null;
+    const max = options.readMaxBytes ?? 0;
+    if (st.kind === "file" && st.size <= max) {
+      content = await readTrashCopy(db, binding, item.id, max, options).catch(
+        () => null,
+      );
+    }
+    moved = {
+      kind: st.kind,
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      mode: st.mode,
+      content,
+    };
+    decision = await decide(moved);
+  } catch (err) {
+    await putBack();
+    throw err;
+  }
+  if ("refuse" in decision) {
+    return {
+      kind: "refused",
+      reason: decision.refuse,
+      restored: await putBack(),
+      item,
+    };
+  }
+  try {
+    await executor.createExclusive(
+      current.rootPath,
+      normalized,
+      decision.write,
+      decision.mode ?? moved.mode,
+    );
+  } catch (err) {
+    if (err instanceof FsExecError && err.code === "exists")
+      return { kind: "appeared", item };
+    return { kind: "create_failed", item, restored: await putBack() };
+  }
+  return { kind: "done", item, moved };
+}
+
+/** True when the item no longer holds anything in the Trash (purged, put
+ * back, or never recorded). */
+export function trashItemGone(db: Database, id: string): boolean {
+  const row = findRow(db, id);
+  return !row || row.status === "purged" || row.status === "restored";
 }
 
 /** The content of a Trash item that is a file and still exactly what the
- * Trash recorded (a copy kept by keepCopyInTrash, or a deleted file). Refuses
+ * Trash recorded (the earlier version of a file moved by swapThroughTrash, or
+ * a deleted file). Refuses
  * an item of another person, root or Unix mapping, one that is not "ready",
  * and one whose file changed in the Trash. */
 export async function readTrashCopy(

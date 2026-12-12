@@ -1,4 +1,6 @@
 import {
+  open,
+  link,
   readFile,
   writeFile,
   readdir,
@@ -99,6 +101,19 @@ export interface FsExecutor {
    *  `mode` (the helper's own `create` field) sets the new file's permission
    *  bits; without it the helper's default applies. */
   create(
+    root: string,
+    relPath: string,
+    content: Buffer,
+    mode?: number,
+  ): Promise<void>;
+  /** Create a regular file under a name that must not exist yet, with no
+   *  size limit of the helper's request envelope: FsExecError "exists" when
+   *  the name is taken (also by something that appears meanwhile); an
+   *  existing entry is never replaced. Every writer that puts new content
+   *  where a file was (audit item R6) uses this after moving the old file to
+   *  the Trash. Brokered: the helper's exclusive `create`, as the person.
+   *  Legacy: see LegacyFsExecutor.createExclusive. */
+  createExclusive(
     root: string,
     relPath: string,
     content: Buffer,
@@ -452,6 +467,46 @@ class LegacyFsExecutor implements FsExecutor {
       ...(mode === undefined ? {} : { mode }),
     });
   }
+  /** Legacy (one service account): the same confinement as `write` above,
+   *  that is the path the route resolved inside a granted root (realpath of
+   *  the root and of the target's folder), then plain path operations; no
+   *  descriptor walk (security model §8.2). The content goes to a private
+   *  temporary file opened exclusively beside the target; its mode is set
+   *  through the open descriptor; link() publishes it under the name, which
+   *  never replaces anything; the temporary name is removed on every path,
+   *  and only when this call created it. */
+  async createExclusive(
+    root: string,
+    relPath: string,
+    content: Buffer,
+    mode?: number,
+  ): Promise<void> {
+    const target = this.abs(root, relPath);
+    const tmp = join(
+      dirname(target),
+      `.deckterm-create-${process.pid}-${Math.random().toString(36).slice(2)}`,
+    );
+    let created = false;
+    try {
+      const handle = await open(tmp, "wx", 0o600);
+      created = true;
+      try {
+        await handle.writeFile(content);
+        await handle.chmod(mode ?? 0o666 & ~process.umask());
+      } finally {
+        await handle.close();
+      }
+      try {
+        await link(tmp, target);
+      } catch (err) {
+        if ((err as { code?: string })?.code === "EEXIST")
+          throw new FsExecError("exists", "a file with that name already exists");
+        throw err;
+      }
+    } finally {
+      if (created) await rm(tmp, { force: true }).catch(() => {});
+    }
+  }
   async identity(root: string, relPath: string): Promise<FsIdentity> {
     return identityFromResponse(
       await callLocalHelper({ op: "identity", root, path: relPath }),
@@ -626,6 +681,14 @@ class BrokeredFsExecutor implements FsExecutor {
       contentB64: content.toString("base64"),
       ...(mode === undefined ? {} : { mode }),
     });
+  }
+  async createExclusive(
+    root: string,
+    relPath: string,
+    content: Buffer,
+    mode?: number,
+  ): Promise<void> {
+    await this.create(root, relPath, content, mode);
   }
   async identity(root: string, relPath: string): Promise<FsIdentity> {
     return identityFromResponse(

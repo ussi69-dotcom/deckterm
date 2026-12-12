@@ -347,6 +347,13 @@ test("each Undo result has a plain badge and the counts read as a sentence", () 
   expect(replaceResultBadge("error", "no_copy")).toBe(
     "Not changed — no copy could be kept for Undo",
   );
+  expect(replaceResultBadge("skipped_conflict", "appeared")).toBe(
+    "Not changed — a new file took the name; the earlier version is in the Trash",
+  );
+  expect(undoResultBadge("appeared")).toBe("Not put back — a new file took the name");
+  expect(undoResultBadge("copy_changed")).toBe(
+    "Not put back — earlier version changed in the Trash",
+  );
   expect(formatUndoCounts({ restored: 2, changed_since: 1 })).toBe(
     "2 files put back, 1 not put back (see the reason under each file)",
   );

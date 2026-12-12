@@ -149,6 +149,12 @@ function formatReplaceCounts(counts) {
 function replaceResultBadge(state, reason) {
   if (state === "error" && reason === "no_copy")
     return "Not changed — no copy could be kept for Undo";
+  if (reason === "appeared")
+    return "Not changed — a new file took the name; the earlier version is in the Trash";
+  if (reason === "left_in_trash")
+    return "Not changed — a new file has the name; the earlier version is in the Trash";
+  if (state === "error" && reason === "not_written")
+    return "Not changed — the new content could not be written";
   switch (state) {
     case "replaced":
       return "Replaced";
@@ -216,6 +222,10 @@ function undoResultBadge(state) {
       return "Not put back — changed since";
     case "missing":
       return "Not put back — file is gone";
+    case "appeared":
+      return "Not put back — a new file took the name";
+    case "copy_changed":
+      return "Not put back — earlier version changed in the Trash";
     case "copy_gone":
       return "Not put back — earlier version is gone";
     case "error":

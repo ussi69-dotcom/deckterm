@@ -1,5 +1,5 @@
 import { ApiRequest as Request } from "./test-support/api-request";
-import { afterAll, beforeAll, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, mock, test } from "bun:test";
 import {
   mkdirSync,
   mkdtempSync,
@@ -41,6 +41,16 @@ const REAL_GID = process.getgid!();
 const PERSON_UID = 64210;
 
 type FsCall = { uid: number; op: string; path: unknown; root: unknown };
+// Review round 1: deterministic boundaries. A one-shot hook on a helper op
+// whose path matches runs right before that helper call (a competing write,
+// a failure) or rewrites its answer.
+type OpHook = {
+  op: string;
+  path: string | ((path: string) => boolean);
+  run?: () => unknown | Promise<unknown>;
+  after?: (answer: Record<string, unknown>) => Record<string, unknown>;
+};
+const opHooks: OpHook[] = [];
 const fsCalls: FsCall[] = [];
 const otherProfiles: string[] = [];
 
@@ -77,6 +87,13 @@ mock.module("./services/broker-client", () => ({
       [REAL_UID, REAL_GID],
     ) as Record<string, unknown>;
     fsCalls.push({ uid: opts.uid, op: String(request.op), path: request.path, root: request.root });
+    const hi = opHooks.findIndex(
+      (h) =>
+        h.op === request.op &&
+        (typeof h.path === "function" ? h.path(String(request.path)) : h.path === request.path),
+    );
+    const hook = hi >= 0 ? opHooks.splice(hi, 1)[0] : null;
+    if (hook?.run) await hook.run();
     const proc = Bun.spawn(["python3", HELPER], {
       cwd: opts.cwd,
       stdin: Buffer.from(JSON.stringify(request), "utf8"),
@@ -90,9 +107,8 @@ mock.module("./services/broker-client", () => ({
     ]);
     let answer = stdout;
     try {
-      answer = JSON.stringify(
-        mapIds(JSON.parse(stdout), [REAL_UID, REAL_GID], [opts.uid, opts.gid]),
-      );
+      const parsed = mapIds(JSON.parse(stdout), [REAL_UID, REAL_GID], [opts.uid, opts.gid]) as Record<string, unknown>;
+      answer = JSON.stringify(hook?.after ? hook.after(parsed) : parsed);
     } catch {
       // not JSON: hand it on as it is
     }
@@ -156,6 +172,11 @@ const previousEnv: Record<string, string | undefined> = {};
 for (const key of ENV_KEYS) previousEnv[key] = process.env[key];
 const originalFetch = globalThis.fetch;
 const dirs: string[] = [];
+
+afterEach(() => {
+  const left = opHooks.splice(0).map((h) => h.op);
+  expect(left).toEqual([]);
+});
 
 let app: { fetch: (req: Request) => Response | Promise<Response> };
 let signJwt: (sub: string) => Promise<string>;
@@ -395,4 +416,220 @@ test("under isolation a replace keeps copies as the person and Undo puts the fil
   onlyAsThePerson();
   // The kept copies live in the Trash folder of the person's own root.
   expect(readdirSync(home).includes(".deckterm-trash")).toBe(true);
+});
+
+// ── Review round 1: a competing write at each boundary, through the helper ──
+
+const TRASH = ".deckterm-trash";
+
+async function trashOf(dir: string): Promise<string[]> {
+  const res = await call("GET", `/api/files/trash?path=${encodeURIComponent(home)}`);
+  const prefix = dir.slice(home.length + 1) + "/";
+  return (res.body.items as Array<{ id: string; originalRelPath: string }>)
+    .filter((i) => i.originalRelPath.startsWith(prefix))
+    .map((i) => readFileSync(join(home, TRASH, i.id), "utf8"))
+    .sort();
+}
+
+let raceN = 0;
+function raceDir(): string {
+  const dir = join(home, `race-${++raceN}`);
+  mkdirSync(dir);
+  return dir;
+}
+
+async function applyReplace(dir: string, files: string[], query: string, replacement: string) {
+  const preview = await call(
+    "POST",
+    "/api/files/replace",
+    JSON.stringify({ cwd: dir, query, replacement, preview: true, paths: files }),
+  );
+  expect(preview.status).toBe(200);
+  return call(
+    "POST",
+    "/api/files/replace",
+    JSON.stringify({
+      cwd: dir,
+      query,
+      replacement,
+      preview: false,
+      previewToken: preview.body.previewToken,
+      files: preview.body.files.map((f: any) => f.path),
+    }),
+  );
+}
+
+const relOf = (dir: string, name: string) => `${dir.slice(home.length + 1)}/${name}`;
+
+test("under isolation, replace: a save between the preview's read and the move is refused and kept", async () => {
+  const dir = raceDir();
+  writeFileSync(join(dir, "a.txt"), "p OLD q\n");
+  opHooks.push({
+    op: "identity",
+    path: relOf(dir, "a.txt"),
+    run: () => writeFileSync(join(dir, "a.txt"), "p OLD q, saved by somebody else\n"),
+  });
+  const applied = await applyReplace(dir, [join(dir, "a.txt")], "OLD", "NEW");
+  expect(applied.body.results[0].state).toBe("skipped_conflict");
+  expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("p OLD q, saved by somebody else\n");
+  expect(await trashOf(dir)).toEqual([]);
+});
+
+test("under isolation, replace: a file that appears between the move and the create is kept", async () => {
+  const dir = raceDir();
+  writeFileSync(join(dir, "a.txt"), "p OLD q\n");
+  opHooks.push({
+    op: "create",
+    path: relOf(dir, "a.txt"),
+    run: () => writeFileSync(join(dir, "a.txt"), "a new file\n"),
+  });
+  const applied = await applyReplace(dir, [join(dir, "a.txt")], "OLD", "NEW");
+  expect(applied.body.results[0]).toMatchObject({ state: "skipped_conflict", reason: "appeared" });
+  expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("a new file\n");
+  expect(await trashOf(dir)).toEqual(["p OLD q\n"]);
+});
+
+async function replacedOnceIso() {
+  const dir = raceDir();
+  writeFileSync(join(dir, "a.txt"), "p OLD q\n");
+  const applied = await applyReplace(dir, [join(dir, "a.txt")], "OLD", "NEW");
+  expect(applied.body.counts.replaced).toBe(1);
+  return { dir, id: applied.body.undo.id as string };
+}
+
+const undo = (id: string) => call("POST", "/api/files/replace/undo", JSON.stringify({ id }));
+
+test("under isolation, Undo: a save before the move is refused and kept", async () => {
+  const { dir, id } = await replacedOnceIso();
+  opHooks.push({
+    op: "identity",
+    path: relOf(dir, "a.txt"),
+    run: () => writeFileSync(join(dir, "a.txt"), "edited after the replace\n"),
+  });
+  expect((await undo(id)).body.results[0].state).toBe("changed_since");
+  expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("edited after the replace\n");
+  expect(await trashOf(dir)).toEqual(["p OLD q\n"]);
+});
+
+test("under isolation, Undo: a file that appears between the move and the create is kept", async () => {
+  const { dir, id } = await replacedOnceIso();
+  opHooks.push({
+    op: "create",
+    path: relOf(dir, "a.txt"),
+    run: () => writeFileSync(join(dir, "a.txt"), "a new file\n"),
+  });
+  expect((await undo(id)).body.results[0].state).toBe("appeared");
+  expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("a new file\n");
+  expect(await trashOf(dir)).toEqual(["p NEW q\n", "p OLD q\n"]);
+});
+
+test("under isolation, Undo: an earlier version that does not match its recorded sum is not put back", async () => {
+  const { dir, id } = await replacedOnceIso();
+  opHooks.push({
+    op: "read",
+    path: (p) => p.startsWith(`${TRASH}/`),
+    after: (answer) => ({ ...answer, contentB64: Buffer.from("not what was kept\n").toString("base64") }),
+  });
+  expect((await undo(id)).body.results[0].state).toBe("copy_changed");
+  expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("p NEW q\n");
+  expect(await trashOf(dir)).toEqual(["p OLD q\n"]);
+});
+
+test("under isolation, Undo: a second Undo while one runs gets 409", async () => {
+  const { dir, id } = await replacedOnceIso();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let reached!: () => void;
+  const atGate = new Promise<void>((resolve) => (reached = resolve));
+  opHooks.push({
+    op: "identity",
+    path: relOf(dir, "a.txt"),
+    run: async () => {
+      reached();
+      await gate;
+    },
+  });
+  const first = undo(id);
+  await atGate;
+  const second = await undo(id);
+  expect(second.status).toBe(409);
+  expect(second.body.reason).toBe("undo_in_progress");
+  release();
+  expect((await first).body.counts).toEqual({ restored: 1 });
+  expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("p OLD q\n");
+  expect(await trashOf(dir)).toEqual([]);
+});
+
+test("under isolation, keep mine: a disk change right before the move is refused and put back", async () => {
+  const dir = raceDir();
+  const path = join(dir, "s.md");
+  writeFileSync(path, "shown");
+  const shown = await call("GET", `/api/files/content?path=${encodeURIComponent(path)}`);
+  opHooks.push({
+    op: "identity",
+    path: relOf(dir, "s.md"),
+    run: () => {
+      writeFileSync(path, "changed again");
+      const later = new Date(Date.now() + 9000);
+      utimesSync(path, later, later);
+    },
+  });
+  const answer = await call(
+    "PUT",
+    "/api/files/content",
+    JSON.stringify({ path, content: "mine", expectedMtimeMs: shown.body.mtimeMs, diskVersionToTrash: true }),
+  );
+  expect(answer.status).toBe(409);
+  expect(answer.body.reason).toBe("mtime_conflict");
+  expect(readFileSync(path, "utf8")).toBe("changed again");
+  expect(await trashOf(dir)).toEqual([]);
+});
+
+test("under isolation, upload replace: a folder that appears is put back; a failed create puts the old file back", async () => {
+  const dir = raceDir();
+  writeFileSync(join(dir, "x.txt"), "old");
+  opHooks.push({
+    op: "identity",
+    path: relOf(dir, "x.txt"),
+    run: () => {
+      rmSync(join(dir, "x.txt"));
+      mkdirSync(join(dir, "x.txt"));
+    },
+  });
+  const folder = await upload(dir, "x.txt", "new", "replace");
+  expect(folder.status).toBe(409);
+  expect(folder.body).toMatchObject({ reason: "upload_exists", existingKind: "dir" });
+  rmSync(join(dir, "x.txt"), { recursive: true });
+  writeFileSync(join(dir, "x.txt"), "old");
+  opHooks.push({
+    op: "create",
+    path: relOf(dir, "x.txt"),
+    run: () => {
+      throw new Error("the broker went away at /private/path");
+    },
+  });
+  const failed = await upload(dir, "x.txt", "new", "replace");
+  expect(failed.status).toBe(409);
+  expect(failed.body).toMatchObject({ reason: "upload_create_failed", restored: true });
+  expect(typeof failed.body.trashItemId).toBe("string");
+  expect(JSON.stringify(failed.body)).not.toContain("/private/path");
+  expect(readFileSync(join(dir, "x.txt"), "utf8")).toBe("old");
+  expect(await trashOf(dir)).toEqual([]);
+});
+
+test("under isolation, upload replace: a create whose answer is lost never claims more than is known; the old file stays in the Trash", async () => {
+  const dir = raceDir();
+  writeFileSync(join(dir, "x.txt"), "old");
+  // The helper creates the file, but its answer says it failed.
+  opHooks.push({
+    op: "create",
+    path: relOf(dir, "x.txt"),
+    after: () => ({ ok: false, code: "io_error", message: "lost" }),
+  });
+  const answer = await upload(dir, "x.txt", "new", "replace");
+  expect(answer.status).toBe(409);
+  expect(answer.body).toMatchObject({ reason: "upload_create_failed", restored: false });
+  expect(answer.body.error).toContain("it is in the Trash");
+  expect(readFileSync(join(dir, "x.txt"), "utf8")).toBe("new");
+  expect(await trashOf(dir)).toEqual(["old"]);
 });
