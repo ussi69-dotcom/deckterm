@@ -6080,6 +6080,12 @@ async function getFoundationStatus(
         { path: process.env.HOME || "", label: "[home]" },
       ],
     ),
+    // Settings, Users (slice U1): whether per-user isolation is on, so the
+    // page shows the Unix account links. Only for an enabled owner, the one
+    // person who manages them; everyone else's answer is unchanged.
+    ...(user && user.role === "owner" && !user.disabled
+      ? { isolation: { enabled: isOsIsolationEnabled(process.env) } }
+      : {}),
   };
 }
 

@@ -11276,6 +11276,9 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 
 .users-admin-host {
   width: 100%;
+  /* The Users table stacks by the width it gets (the Settings window or the
+     phone sheet), not by the screen's. */
+  container: users-admin / inline-size;
 }
 
 .users-admin-error {
@@ -11403,6 +11406,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 
 .users-admin-user-email {
   color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 
 .users-admin-user-name {
@@ -11410,10 +11414,20 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   color: var(--text-muted);
 }
 
-.users-admin-role-cell {
+/* Role and Actions stay table cells (a flex cell is not one: its bottom edge
+   then sits at another height than its neighbours'); their content wraps
+   in an inner flex row. */
+.users-admin-cell-inline {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+}
+
+/* A person's main row and the section under it read as one block: no line
+   between them; the section's bottom line is the one line between people. */
+.users-admin-users .users-admin-row td {
+  border-bottom: none;
 }
 
 .users-admin-role-badge {
@@ -11439,6 +11453,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   font-size: 11px;
   padding: 2px 8px;
   border-radius: 999px;
+  white-space: nowrap;
 }
 
 .users-admin-badge.ok {
@@ -11460,12 +11475,6 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   text-align: center;
 }
 
-.users-admin-actions-cell {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  align-items: center;
-}
 
 .users-admin-review-actions {
   display: flex;
@@ -11508,6 +11517,137 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   flex-wrap: wrap;
   gap: 6px;
   align-items: center;
+}
+
+/* ── Users admin: a person's folders and Unix account (slice U1). The row
+   below each person says in words what they can do; same tokens as above. */
+
+.users-admin-detail {
+  margin: 0 0 var(--space-3);
+}
+
+.users-admin-detail-title {
+  margin: 0 0 var(--space-1);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.users-admin-detail-text {
+  margin: 0 0 var(--space-2);
+  font-size: 12px;
+  color: var(--secondary);
+}
+
+.users-admin-detail-text strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.users-admin-detail-warn {
+  color: var(--accent-orange);
+}
+
+.users-admin-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.users-admin-invite-hint {
+  margin: var(--space-2) 0 0;
+}
+
+/* A refused action pressed in a person's row, right below its buttons. */
+.users-admin-row-error {
+  margin: var(--space-2) 0;
+}
+
+.users-admin-advanced > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--secondary);
+}
+
+.users-admin-advanced[open] > summary {
+  margin-bottom: var(--space-1);
+}
+
+.users-admin-grant-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Narrow (the Settings window at its default width, or a phone): each person
+   becomes a card, label on the left, value on the right; nothing is cut off. */
+@container users-admin (max-width: 719px) {
+  .users-admin-users .users-admin-table thead {
+    display: none;
+  }
+
+  .users-admin-users .users-admin-table,
+  .users-admin-users .users-admin-table tbody,
+  .users-admin-users .users-admin-table tr,
+  .users-admin-users .users-admin-table td {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  .users-admin-users .users-admin-row {
+    margin-top: var(--space-3);
+    padding: var(--space-2) var(--space-3);
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-bottom: none;
+    border-radius: 6px 6px 0 0;
+  }
+
+  .users-admin-users .users-admin-row td {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    padding: 6px 0;
+    border-bottom: none;
+    text-align: right;
+  }
+
+  .users-admin-users .users-admin-row td[data-label]::before {
+    content: attr(data-label);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    text-align: left;
+  }
+
+  .users-admin-users .users-admin-row td.users-admin-actions-cell {
+    justify-content: flex-end;
+  }
+
+  .users-admin-users .users-admin-row td.users-admin-actions-cell::before {
+    content: none;
+  }
+
+  .users-admin-users .users-admin-user-cell {
+    min-width: 0;
+    align-items: flex-end;
+  }
+
+  .users-admin-users .users-admin-grants-row td {
+    padding: var(--space-2) var(--space-3) var(--space-3);
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-top: none;
+    border-radius: 0 0 6px 6px;
+  }
+
+  .users-admin-users .users-admin-grant-item {
+    flex-wrap: wrap;
+  }
 }
 
 /* ── Users admin: Sessions list (admin see-and-end, slice 6). An administrator

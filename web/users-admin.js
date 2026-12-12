@@ -51,6 +51,22 @@ function esc(text) {
   return resolveEscapeHtml()(text);
 }
 
+// The refusal sentences (web/access-denied.js) and the one-line feature
+// texts (web/feature-guide.js): browser globals, or CommonJS under bun.
+function resolveSharedModule(globalName, path) {
+  if (typeof window !== "undefined" && window[globalName]) {
+    return window[globalName];
+  }
+  if (typeof require !== "undefined") {
+    try {
+      return require(path);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 // The five real scoped-grant capabilities (B1/B3). No wildcard is ever
 // offered here — the server rejects '*' in resourceType/resourceId for every
 // target, and the UI must not pretend otherwise.
@@ -61,6 +77,12 @@ const CAPABILITY_OPTIONS = [
   "terminal.manage",
   "root.use",
 ];
+
+// What a member needs to work in a folder (a registered root): the right to
+// use the folder and the right to open terminals in it (server.ts terminal
+// create checks terminal.create and root.use on the folder's root). "Give
+// folder" grants both in one action; "Take away" revokes both.
+const FOLDER_CAPABILITIES = ["root.use", "terminal.create"];
 
 // ── Pure gate: is the "Users" category visible at all? ──────────────────────
 //
@@ -91,7 +113,7 @@ function canManageTarget(currentUser, targetUser) {
 // Per-user row: flags decide which controls the row renders, computed from
 // the same precedence the backend enforces so the UI never dangles an
 // affordance the API would reject anyway.
-function buildUserRowView(user, currentUser, grants) {
+function buildUserRowView(user, currentUser, grants, context = {}) {
   const isOwnerActor = currentUser?.role === "owner";
   const isTargetOwner = user.role === "owner";
   const managed = canManageTarget(currentUser, user);
@@ -123,17 +145,194 @@ function buildUserRowView(user, currentUser, grants) {
     // Grant add/revoke follows the same owner_required gate as user mutation.
     canManageGrants: managed,
     grants: Array.isArray(grants) ? grants : [],
+    ...folderRowView(user, managed, grants, context.folders),
+    // The Unix account link: only for the owner with per-user isolation on
+    // (the server lets only the owner manage links); null hides it.
+    // The signed-in person's own row speaks to them.
+    isSelf: Boolean(currentUser?.id) && currentUser.id === user.id,
+    // A refused action pressed in this row: shown in the row's own section.
+    rowError: rowErrorView(context.rowErrors?.[user.id]),
+    account: context.showAccounts
+      ? buildAccountView(
+          context.mappingsByUser === null
+            ? undefined
+            : context.mappingsByUser?.[user.id] || null,
+        )
+      : null,
   };
+}
+
+// { section, reason } from the controller -> { section, text } or null.
+// Sections: "row" (role, Disable, review), "grants" (the advanced list),
+// "folders" and "account".
+function rowErrorView(entry) {
+  if (!entry || typeof entry !== "object" || !entry.reason) return null;
+  return {
+    section: typeof entry.section === "string" ? entry.section : "row",
+    text: describeUsersError(entry.reason),
+  };
+}
+
+function rowErrorHtml(row, section) {
+  if (!row.rowError || row.rowError.section !== section) return "";
+  return `
+        <p class="users-admin-error users-admin-row-error" role="alert" data-row-error="${esc(section)}">${esc(row.rowError.text)}</p>`;
+}
+
+// ── Folders: what a person can do where, in words ──────────────────────────
+
+// Folders from GET /api/foundation/status `roots` (owners and admins see
+// every name and path). Only well-formed entries are kept.
+function normalizeFolders(roots) {
+  const pick = (value) =>
+    typeof value === "string" && value.trim() ? value.trim() : "";
+  return (Array.isArray(roots) ? roots : [])
+    .filter((root) => root && typeof root === "object" && pick(root.id))
+    .map((root) => ({
+      id: pick(root.id),
+      name: pick(root.name) || pick(root.path) || "a folder whose name is hidden",
+      path: pick(root.path),
+      active: root.active === true || root.status === "active",
+    }));
+}
+
+// A person's folder grants (resourceType "root", capability root.use or
+// terminal.create) grouped per folder, each with a sentence that says what
+// the person can do there. Other grants stay in the advanced list only.
+function buildFolderAccess(grants, folders) {
+  const known = normalizeFolders(folders);
+  const byRoot = new Map();
+  for (const grant of Array.isArray(grants) ? grants : []) {
+    if (!grant || grant.resourceType !== "root") continue;
+    if (!FOLDER_CAPABILITIES.includes(grant.capability)) continue;
+    if (!grant.resourceId || grant.resourceId === "*") continue;
+    const entry = byRoot.get(grant.resourceId) || {
+      rootId: grant.resourceId,
+      canUse: false,
+      canOpen: false,
+      grantIds: [],
+    };
+    if (grant.capability === "root.use") entry.canUse = true;
+    else entry.canOpen = true;
+    if (grant.id) entry.grantIds.push(grant.id);
+    byRoot.set(grant.resourceId, entry);
+  }
+  return [...byRoot.values()]
+    .map((entry) => {
+      const folder = known.find((f) => f.id === entry.rootId) || null;
+      const name = folder ? folder.name : "a folder that is no longer registered";
+      const complete = entry.canUse && entry.canOpen;
+      let sentence = complete
+        ? `Can open terminals in ${name}`
+        : entry.canUse
+          ? `Can use the files in ${name}, but cannot open terminals there`
+          : `Cannot work in ${name} yet: the right to use the folder is missing`;
+      if (folder && !folder.active) sentence += " (the folder is missing on the server)";
+      return { ...entry, name, path: folder?.path || "", complete, sentence };
+    })
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+// The folder part of a row: members get their folders in words, a Give form
+// (the registered folders they do not fully have) and Take away; owners and
+// administrators work in every folder through their role.
+function folderRowView(user, managed, grants, folders) {
+  if (user.role !== "member") {
+    return {
+      showFolders: false,
+      folderSummary: `Can open terminals in every folder (${
+        user.role === "owner" ? "owner" : "administrator"
+      }).`,
+      folderAccess: [],
+      folderChoices: [],
+      hasFolders: normalizeFolders(folders).length > 0,
+    };
+  }
+  const access = buildFolderAccess(grants, folders);
+  const complete = new Set(access.filter((a) => a.complete).map((a) => a.rootId));
+  const known = normalizeFolders(folders);
+  const choices = known.filter((f) => f.active && !complete.has(f.id));
+  // "No folder yet" only when there is no folder line at all; with folders
+  // that are only half given, one closing line says none of them is enough.
+  let folderClosing = "";
+  if (access.length && !complete.size) {
+    folderClosing =
+      managed && choices.length
+        ? "Cannot open a terminal yet: none of these folders allows it. Choose one below and press Give folder."
+        : "Cannot open a terminal yet: none of these folders allows it.";
+  }
+  return {
+    showFolders: true,
+    canManageFolders: managed,
+    folderSummary: access.length ? "" : "No folder yet: this person cannot open a terminal.",
+    folderClosing,
+    folderAccess: access,
+    folderChoices: choices,
+    hasFolders: known.length > 0,
+  };
+}
+
+// ── Unix account link (per-user isolation) ─────────────────────────────────
+
+// One row of GET /api/os-mappings -> what the row shows. `undefined` means
+// the links could not be read; null means "not linked".
+function buildAccountView(mapping) {
+  if (mapping === undefined) return { state: "unknown" };
+  if (!mapping || typeof mapping !== "object") return { state: "none" };
+  const osUsername = typeof mapping.osUsername === "string" ? mapping.osUsername : "";
+  if (mapping.status !== "active") {
+    const reason = typeof mapping.suspendReason === "string" ? mapping.suspendReason : "";
+    let note = "Suspended: this person cannot open a terminal until you reactivate the link.";
+    let selfNote = "Suspended: you cannot open a terminal until the link is reactivated.";
+    if (reason === "os_mapping_deleting") {
+      note = "A removal did not finish, so the link stays blocked. Press Remove link again.";
+      selfNote = note;
+    } else if (reason === "os_mapping_drift") {
+      note = "Suspended because the account changed on the server since it was linked.";
+      selfNote = note;
+    } else if (reason.startsWith("ineligible:")) {
+      note = `Suspended because the account no longer meets the rules. ${describeUsersError(reason)}`;
+      selfNote = note;
+    }
+    return { state: "suspended", osUsername, note, selfNote };
+  }
+  const probe = mapping.probe && typeof mapping.probe === "object" ? mapping.probe : null;
+  let warning = "";
+  if (probe?.drift) {
+    warning =
+      "The account has changed on the server since it was linked (it was removed, or its user or group number changed). DeckTerm suspends the link the next time it is used.";
+  } else if (probe && probe.eligible === false) {
+    warning = `This account no longer meets the rules: ${describeUsersError(
+      `ineligible:${probe.reason || "unknown"}`,
+    )}`;
+  }
+  return { state: "active", osUsername, warning };
 }
 
 // Top-level view model: { currentUser, users, grantsByUser } -> a render-ready
 // structure. Pure — no DOM, no fetch. `grantsByUser` maps userId -> grant[].
 // `signInMode` "oidc" (company sign-in, reported by the server) switches the
 // invite form to adding a person by their Entra object ID.
-function buildUsersView({ currentUser, users, grantsByUser, signInMode } = {}) {
+function buildUsersView({
+  currentUser,
+  users,
+  grantsByUser,
+  signInMode,
+  folders,
+  isolation,
+  mappingsByUser,
+  rowErrors,
+} = {}) {
   const list = Array.isArray(users) ? users : [];
   const isOwner = currentUser?.role === "owner";
+  // Per-user isolation on (GET /api/foundation/status tells the owner only):
+  // the owner links people to Unix accounts. Off, or anyone else: not shown.
+  const showAccounts = isolation === true && isOwner;
+  const known = normalizeFolders(folders);
   return {
+    showAccounts,
+    inviteFolderOptions: known.filter((f) => f.active),
+    inviteShowAccount: showAccounts,
     isOwner,
     canInvite: Boolean(currentUser),
     inviteProvider: signInMode === "oidc" ? "oidc" : "cloudflare_access",
@@ -142,7 +341,12 @@ function buildUsersView({ currentUser, users, grantsByUser, signInMode } = {}) {
     inviteRoleOptions: isOwner ? ["member", "admin"] : ["member"],
     capabilityOptions: CAPABILITY_OPTIONS.slice(),
     rows: list.map((u) =>
-      buildUserRowView(u, currentUser, grantsByUser?.[u.id]),
+      buildUserRowView(u, currentUser, grantsByUser?.[u.id], {
+        folders: known,
+        showAccounts,
+        mappingsByUser,
+        rowErrors,
+      }),
     ),
   };
 }
@@ -178,7 +382,7 @@ function buildOidcInvitePayload(fields = {}) {
   };
 }
 
-function oidcInviteFormHtml(roleOptions) {
+function oidcInviteFormHtml(roleOptions, extras) {
   return `
     <form class="users-admin-invite" data-users-admin-form="invite" data-invite-provider="oidc">
       <h3 class="users-admin-section-title">Add a person</h3>
@@ -195,10 +399,44 @@ function oidcInviteFormHtml(roleOptions) {
         </label>
         <label class="users-admin-field">Role
           <select name="role" class="users-admin-input">${roleOptions}</select>
-        </label>
-      </div>
+        </label>${extras.fields}
+      </div>${extras.hint}
       <button type="submit" class="users-admin-btn primary">Add person</button>
     </form>`;
+}
+
+// Both add-a-person forms: give the new member a folder and, with per-user
+// isolation on (owner only), link their Unix account in the same step.
+function inviteExtrasHtml(model) {
+  const folders = Array.isArray(model.inviteFolderOptions)
+    ? model.inviteFolderOptions
+    : [];
+  let fields = "";
+  if (folders.length) {
+    fields += `
+        <label class="users-admin-field">Folder
+          <select name="rootId" class="users-admin-input">
+            <option value="">No folder yet</option>${folders
+              .map((f) => `<option value="${esc(f.id)}">${esc(f.name)}</option>`)
+              .join("")}
+          </select>
+        </label>`;
+  }
+  if (model.inviteShowAccount) {
+    fields += `
+        <label class="users-admin-field">Unix account
+          <input type="text" name="osUsername" class="users-admin-input" placeholder="account name (optional)" autocomplete="off" spellcheck="false" />
+        </label>`;
+  }
+  if (!fields) return { fields: "", hint: "" };
+  const hint = model.inviteShowAccount
+    ? "A member can open terminals only in a folder you give them, and only once their Unix account is linked. You can also do both later from their row."
+    : "A member can open terminals only in a folder you give them. You can also give one later from their row.";
+  return {
+    fields,
+    hint: `
+      <p class="users-admin-detail-text users-admin-invite-hint">${esc(hint)}</p>`,
+  };
 }
 
 function inviteFormHtml(model) {
@@ -206,7 +444,8 @@ function inviteFormHtml(model) {
   const roleOptions = model.inviteRoleOptions
     .map((r) => `<option value="${esc(r)}">${esc(r)}</option>`)
     .join("");
-  if (model.inviteProvider === "oidc") return oidcInviteFormHtml(roleOptions);
+  const extras = inviteExtrasHtml(model);
+  if (model.inviteProvider === "oidc") return oidcInviteFormHtml(roleOptions, extras);
   return `
     <form class="users-admin-invite" data-users-admin-form="invite">
       <h3 class="users-admin-section-title">Invite user</h3>
@@ -228,8 +467,8 @@ function inviteFormHtml(model) {
         </label>
         <label class="users-admin-field">Role
           <select name="role" class="users-admin-input">${roleOptions}</select>
-        </label>
-      </div>
+        </label>${extras.fields}
+      </div>${extras.hint}
       <button type="submit" class="users-admin-btn primary">Invite</button>
     </form>`;
 }
@@ -284,7 +523,9 @@ function userRowHtml(row) {
            .join("")}
        </select>`
     : `<span class="users-admin-role-badge users-admin-role-${esc(row.role)}">${esc(row.role)}</span>`;
-  const disableBtn = row.showDisableButton
+  // While the review is open its three buttons are the only actions (its
+  // own Disable included), so the row's Disable is not shown twice.
+  const disableBtn = row.showDisableButton && !row.showReviewActions
     ? `<button type="button" class="users-admin-btn small${row.disabled ? "" : " danger"}" data-user-action="toggle-disabled" data-user-id="${esc(row.id)}">${row.disabled ? "Enable" : "Disable"}</button>`
     : "";
   const reviewButtons = row.showReviewActions
@@ -295,23 +536,141 @@ function userRowHtml(row) {
        </div>`
     : "";
   const identityLabel = row.email || row.displayName || row.id;
+  // The name line only when it says something the e-mail does not: a person
+  // whose display name is their e-mail (or empty) shows the e-mail once.
+  const showName =
+    row.displayName &&
+    row.email &&
+    row.displayName.trim().toLowerCase() !== row.email.trim().toLowerCase();
 
   return `
     <tr class="users-admin-row" data-user-row="${esc(row.id)}" data-user-role="${esc(row.role)}">
-      <td>
+      <td data-label="User">
         <div class="users-admin-user-cell">
           <span class="users-admin-user-email" title="${esc(identityLabel)}">${esc(identityLabel)}</span>
-          ${row.displayName && row.email ? `<span class="users-admin-user-name">${esc(row.displayName)}</span>` : ""}
+          ${showName ? `<span class="users-admin-user-name">${esc(row.displayName)}</span>` : ""}
         </div>
       </td>
-      <td class="users-admin-role-cell">${roleCell}${reviewBadge}</td>
-      <td>${row.disabled ? '<span class="users-admin-badge danger">Disabled</span>' : '<span class="users-admin-badge ok">Active</span>'}</td>
-      <td class="users-admin-count-cell">${row.liveTerminalCount}</td>
-      <td class="users-admin-actions-cell">${disableBtn}${reviewButtons}</td>
+      <td class="users-admin-role-cell" data-label="Role"><div class="users-admin-cell-inline">${roleCell}${reviewBadge}</div></td>
+      <td data-label="Status">${row.disabled ? '<span class="users-admin-badge danger">Disabled</span>' : '<span class="users-admin-badge ok">Active</span>'}</td>
+      <td class="users-admin-count-cell" data-label="Live terminals">${row.liveTerminalCount}</td>
+      <td class="users-admin-actions-cell" data-label="Actions"><div class="users-admin-cell-inline">${disableBtn}${reviewButtons}</div></td>
     </tr>
-    <tr class="users-admin-grants-row">
-      <td colspan="5">${grantsSectionHtml(row)}</td>
+    <tr class="users-admin-grants-row" data-user-details="${esc(row.id)}">
+      <td colspan="5">${rowErrorHtml(row, "row")}${accountSectionHtml(row)}${foldersSectionHtml(row)}
+        <details class="users-admin-advanced"${row.rowError?.section === "grants" ? " open" : ""}>
+          <summary>Individual permissions (advanced)</summary>
+          ${grantsSectionHtml(row)}${rowErrorHtml(row, "grants")}
+        </details>
+      </td>
     </tr>`;
+}
+
+// "Folders": what the person can do where, in words, with Give folder and
+// Take away for a member the signed-in person may manage.
+function foldersSectionHtml(row) {
+  if (!row.showFolders) {
+    return `
+      <div class="users-admin-detail users-admin-folders" data-user-folders="${esc(row.id)}">
+        <p class="users-admin-detail-title">Folders</p>
+        <p class="users-admin-detail-text">${esc(row.folderSummary || "")}</p>
+      </div>`;
+  }
+  const items = row.folderAccess
+    .map(
+      (a) => `
+          <li class="users-admin-grant-item" data-folder-id="${esc(a.rootId)}">
+            <span class="users-admin-grant-label"${a.path ? ` title="${esc(a.path)}"` : ""}>${esc(a.sentence)}</span>${
+              row.canManageFolders
+                ? `<button type="button" class="users-admin-btn small danger" data-folder-action="take" data-user-id="${esc(row.id)}" data-root-id="${esc(a.rootId)}">Take away</button>`
+                : ""
+            }
+          </li>`,
+    )
+    .join("");
+  const list = items
+    ? `
+        <ul class="users-admin-grants-list users-admin-folder-list">${items}
+        </ul>`
+    : "";
+  const summary = row.folderSummary
+    ? `
+        <p class="users-admin-detail-text">${esc(row.folderSummary)}</p>`
+    : "";
+  let give = "";
+  if (row.canManageFolders) {
+    if (row.folderChoices.length) {
+      give = `
+        <form class="users-admin-grant-add" data-users-admin-form="folder-give" data-user-id="${esc(row.id)}">
+          <select name="rootId" class="users-admin-input small" aria-label="Folder to give">${row.folderChoices
+            .map((f) => `<option value="${esc(f.id)}">${esc(f.name)}</option>`)
+            .join("")}
+          </select>
+          <button type="submit" class="users-admin-btn small">Give folder</button>
+        </form>`;
+    } else {
+      give = `
+        <p class="users-admin-detail-text">${
+          row.hasFolders
+            ? "Every registered folder is already given."
+            : "This server has no registered folders yet."
+        }</p>`;
+    }
+  }
+  const closing = row.folderClosing
+    ? `
+        <p class="users-admin-detail-text">${esc(row.folderClosing)}</p>`
+    : "";
+  return `
+      <div class="users-admin-detail users-admin-folders" data-user-folders="${esc(row.id)}">
+        <p class="users-admin-detail-title">Folders</p>${summary}${list}${closing}${give}${rowErrorHtml(row, "folders")}
+      </div>`;
+}
+
+// "Unix account" (per-user isolation on, owner only): linked or not, with
+// Link, Suspend, Reactivate and Remove link.
+function accountSectionHtml(row) {
+  const account = row.account;
+  if (!account) return "";
+  const id = esc(row.id);
+  const button = (action, label, danger = false) =>
+    `<button type="button" class="users-admin-btn small${danger ? " danger" : ""}" data-account-action="${action}" data-user-id="${id}">${label}</button>`;
+  let body = "";
+  if (account.state === "unknown") {
+    body = `
+        <p class="users-admin-detail-text">The link could not be read. Reload the list to try again.</p>`;
+  } else if (account.state === "none") {
+    body = `
+        <p class="users-admin-detail-text">${
+          row.isSelf
+            ? "Not linked. You cannot open a terminal until your Unix account is linked."
+            : "Not linked. This person cannot open a terminal until you link their Unix account."
+        }</p>
+        <form class="users-admin-grant-add" data-users-admin-form="account-link" data-user-id="${id}">
+          <input type="text" name="osUsername" class="users-admin-input small" placeholder="Unix account name" aria-label="Unix account name" autocomplete="off" spellcheck="false" required />
+          <button type="submit" class="users-admin-btn small">Link</button>
+        </form>`;
+  } else {
+    const active = account.state === "active";
+    const badge = active
+      ? '<span class="users-admin-badge ok">Active</span>'
+      : '<span class="users-admin-badge warn">Suspended</span>';
+    const note = active ? account.warning : row.isSelf ? account.selfNote || account.note : account.note;
+    body = `
+        <p class="users-admin-detail-text">Linked to <strong>${esc(account.osUsername)}</strong> ${badge}</p>${
+          note
+            ? `
+        <p class="users-admin-detail-text users-admin-detail-warn">${esc(note)}</p>`
+            : ""
+        }
+        <div class="users-admin-detail-actions">${
+          active ? button("suspend", "Suspend") : button("reactivate", "Reactivate")
+        }${button("remove", "Remove link", true)}</div>`;
+  }
+  return `
+      <div class="users-admin-detail users-admin-account" data-user-account="${id}">
+        <p class="users-admin-detail-title">Unix account</p>${body}${rowErrorHtml(row, "account")}
+      </div>`;
 }
 
 // Refusals a person cannot act on from the reason code alone get a sentence.
@@ -325,15 +684,99 @@ const ERROR_SENTENCES = {
     "That is not an object ID. An object ID is a GUID such as 1111aaaa-2222-4333-8444-55555555cafe; copy it from the person's 'not invited' page.",
 };
 
+// A refusal code (or a sentence) -> the sentence the panel shows. The
+// panel's own codes first, then the shared refusal sentences
+// (web/access-denied.js), then a bare HTTP failure; anything else is
+// already a sentence.
+function describeUsersError(error) {
+  if (!error) return "";
+  const code = String(error);
+  if (Object.hasOwn(ERROR_SENTENCES, code)) return ERROR_SENTENCES[code];
+  const denial = resolveSharedModule(
+    "AccessDenied",
+    "./access-denied",
+  )?.describeAccessDenied?.({ reason: code });
+  if (denial?.text) return denial.text;
+  const http = code.match(/^request_failed_(\d+)$/);
+  if (http) return `The server could not do it (HTTP ${http[1]}). Try again.`;
+  return code;
+}
+
+// Adding a person runs up to three steps: add, give the folder, link the
+// Unix account. The person stays added when a later step fails; the panel
+// then says which step did not happen and how to do it from their row.
+// Pure: returns the toast and, when a step failed, the panel's note.
+function describeInviteOutcome({
+  person,
+  folderName = "",
+  osUsername = "",
+  wantsFolder = false,
+  wantsAccount = false,
+  accountsShown = false,
+  isAdminRole = false,
+  failures = [],
+} = {}) {
+  const who = person || "The person";
+  const failed = (step) => failures.find((f) => f.step === step) || null;
+  const folderFailure = failed("folder");
+  const accountFailure = failed("account");
+  if (folderFailure || accountFailure) {
+    const parts = [`${who} was added.`];
+    if (folderFailure) {
+      parts.push(
+        `The folder ${folderName || "you chose"} was not given: ${describeUsersError(
+          folderFailure.reason,
+        )} To give it, choose the folder under Folders in their row below and press Give folder.`,
+      );
+    }
+    if (accountFailure) {
+      parts.push(
+        `The Unix account ${osUsername} was not linked: ${describeUsersError(
+          accountFailure.reason,
+        )} To link it, enter the account name under Unix account in their row below and press Link.`,
+      );
+    }
+    return {
+      note: parts.join(" "),
+      toast: {
+        key: "users-admin-added",
+        kind: "warning",
+        title: "Person added, not everything was done",
+        body: "The note at the top of Users says which step did not happen and how to do it from their row.",
+      },
+    };
+  }
+  let body = `${who} was added.`;
+  if (wantsFolder && isAdminRole) {
+    body += " Administrators can work in every folder, so no folder was given.";
+  } else if (wantsFolder) {
+    body += ` They can open terminals in ${folderName}.`;
+  } else if (!isAdminRole) {
+    body += " They cannot open a terminal until you give them a folder.";
+  }
+  if (wantsAccount) body += ` Linked to the Unix account ${osUsername}.`;
+  else if (accountsShown) {
+    body += " Link their Unix account from their row before they open a terminal.";
+  }
+  return {
+    note: null,
+    toast: { key: "users-admin-added", kind: "success", title: "Person added", body },
+  };
+}
+
 // Top-level panel renderer: view model (from buildUsersView) + transient
 // loading/error state -> a full HTML string for the panel. Pure/DOM-free.
 function usersAdminHtml(model, state = {}) {
   const errorHtml = state.error
     ? `<p class="users-admin-error" role="alert">${esc(
-        Object.hasOwn(ERROR_SENTENCES, state.error)
-          ? ERROR_SENTENCES[state.error]
-          : state.error,
+        describeUsersError(state.error),
       )}</p>`
+    : "";
+  const intros =
+    resolveSharedModule("FeatureGuide", "./feature-guide")?.PANEL_INTROS || {};
+  const intro = (model.showAccounts ? intros["users-isolation"] : intros.users) || "";
+  const introHtml = intro
+    ? `<p class="users-admin-sessions-intro users-admin-intro">${esc(intro)}</p>`
     : "";
   const loadingHtml = state.loading
     ? '<p class="users-admin-loading">Loading&hellip;</p>'
@@ -343,6 +786,7 @@ function usersAdminHtml(model, state = {}) {
     : '<tr><td colspan="5" class="users-admin-empty">No users</td></tr>';
 
   return `
+    ${introHtml}
     ${errorHtml}
     ${inviteFormHtml(model)}
     ${loadingHtml}
@@ -702,6 +1146,48 @@ function revokeGrant(fetchImpl, grantId) {
   });
 }
 
+// Settings, Users: the folders and whether per-user isolation is on (the
+// owner's answer only carries `isolation`), and the Unix account links
+// (owner only on the server).
+function loadFoundationStatus(fetchImpl) {
+  return apiRequest(fetchImpl, "/api/foundation/status");
+}
+
+function listOsMappings(fetchImpl) {
+  return apiRequest(fetchImpl, "/api/os-mappings");
+}
+
+function linkOsAccount(fetchImpl, payload) {
+  return apiRequest(fetchImpl, "/api/os-mappings", {
+    method: "POST",
+    body: payload,
+  });
+}
+
+function suspendOsAccount(fetchImpl, userId) {
+  return apiRequest(
+    fetchImpl,
+    `/api/os-mappings/${encodeURIComponent(userId)}/suspend`,
+    { method: "POST", body: {} },
+  );
+}
+
+function reactivateOsAccount(fetchImpl, userId) {
+  return apiRequest(
+    fetchImpl,
+    `/api/os-mappings/${encodeURIComponent(userId)}/reactivate`,
+    { method: "POST", body: {} },
+  );
+}
+
+function unlinkOsAccount(fetchImpl, userId) {
+  return apiRequest(
+    fetchImpl,
+    `/api/os-mappings/${encodeURIComponent(userId)}`,
+    { method: "DELETE" },
+  );
+}
+
 // Admin see-and-end: the session list (metadata only) and End.
 function listAdminSessions(fetchImpl) {
   return apiRequest(fetchImpl, "/api/admin/sessions");
@@ -738,10 +1224,22 @@ class UsersAdminController {
         ? options.getSignInMode
         : () => options.signInMode || null;
 
+    // Transient notices go through the shared toast service.
+    this.toastImpl = options.toast || null;
+
     this.root = null;
     this.container = null;
     this.users = [];
     this.grantsByUser = {};
+    // From GET /api/foundation/status (refreshed with the users): the
+    // registered folders and, for the owner, whether isolation is on.
+    this.folders = [];
+    this.isolation = false;
+    // userId -> mapping (GET /api/os-mappings); null when it could not be read.
+    this.mappingsByUser = {};
+    // userId -> { section, reason }: a refused action pressed in that row,
+    // shown in the row; cleared by the row's next action or a refresh.
+    this.rowErrors = {};
     this.loading = false;
     this.error = null;
     this._bound = false;
@@ -764,6 +1262,51 @@ class UsersAdminController {
 
   get signInMode() {
     return this.getSignInModeFn();
+  }
+
+  get toastService() {
+    return (
+      this.toastImpl ||
+      (typeof window !== "undefined" ? window.ToastService || null : null)
+    );
+  }
+
+  showToast(options) {
+    if (options) this.toastService?.show?.(options);
+  }
+
+  // Whether this page may manage Unix account links: the owner, with per-user
+  // isolation on. The server checks it again.
+  get managesAccounts() {
+    return this.isolation === true && this.currentUser?.role === "owner";
+  }
+
+  personLabel(userId) {
+    const user = this.users.find((u) => u.id === userId);
+    const pick = (value) =>
+      typeof value === "string" && value.trim() ? value.trim() : "";
+    return pick(user?.displayName) || pick(user?.email) || "This person";
+  }
+
+  folderLabel(rootId) {
+    const folder = normalizeFolders(this.folders).find((f) => f.id === rootId);
+    return folder ? folder.name : "the folder";
+  }
+
+  async loadMappings() {
+    if (!this.managesAccounts) return {};
+    try {
+      const res = await listOsMappings(this.fetchImpl);
+      const byUser = {};
+      for (const mapping of Array.isArray(res?.mappings) ? res.mappings : []) {
+        if (mapping && typeof mapping.userId === "string") {
+          byUser[mapping.userId] = mapping;
+        }
+      }
+      return byUser;
+    } catch {
+      return null;
+    }
   }
 
   // ── Lifecycle ──────────────────────────────────────────────────────────────
@@ -811,7 +1354,12 @@ class UsersAdminController {
     this.error = null;
     this.render();
     try {
-      const usersRes = await listUsers(this.fetchImpl);
+      const [usersRes, status] = await Promise.all([
+        listUsers(this.fetchImpl),
+        loadFoundationStatus(this.fetchImpl).catch(() => null),
+      ]);
+      this.folders = Array.isArray(status?.roots) ? status.roots : [];
+      this.isolation = status?.isolation?.enabled === true;
       const users = Array.isArray(usersRes?.users) ? usersRes.users : [];
       const grantsByUser = {};
       await Promise.all(
@@ -826,6 +1374,8 @@ class UsersAdminController {
       );
       this.users = users;
       this.grantsByUser = grantsByUser;
+      this.mappingsByUser = await this.loadMappings();
+      this.rowErrors = {};
     } catch (err) {
       this.error = err?.reason || err?.message || "load_failed";
     } finally {
@@ -898,15 +1448,32 @@ class UsersAdminController {
 
   // Runs a mutation, re-fetches on success, and surfaces `.reason` on failure
   // without throwing into the caller (event handlers never throw).
-  async runAction(fn) {
+  // `notice` (optional): the success toast, or a function of the answer
+  // that returns it. `refreshOnFailure`: an action of several requests
+  // re-reads the list on failure too, so the rows show what did happen.
+  // `userId` + `section`: the action was pressed in that person's row, so a
+  // refusal is shown there (not in the note at the top of the panel).
+  async runAction(
+    fn,
+    notice = null,
+    { refreshOnFailure = false, userId = null, section = "row" } = {},
+  ) {
     this.error = null;
+    if (userId) delete this.rowErrors[userId];
+    let result;
     try {
-      await fn();
-      await this.refresh();
+      result = await fn();
     } catch (err) {
-      this.error = err?.reason || err?.message || "action_failed";
+      const reason = err?.reason || err?.message || "action_failed";
+      if (refreshOnFailure) await this.refresh();
+      if (userId) this.rowErrors[userId] = { section, reason };
+      else this.error = reason;
       this.render();
+      return false;
     }
+    await this.refresh();
+    this.showToast(typeof notice === "function" ? notice(result) : notice);
+    return true;
   }
 
   // ── Render ───────────────────────────────────────────────────────────────────
@@ -918,6 +1485,10 @@ class UsersAdminController {
       users: this.users,
       grantsByUser: this.grantsByUser,
       signInMode: this.signInMode,
+      folders: this.folders,
+      isolation: this.isolation,
+      mappingsByUser: this.mappingsByUser,
+      rowErrors: this.rowErrors,
     });
     (this.usersEl || this.root).innerHTML = usersAdminHtml(model, {
       loading: this.loading,
@@ -1010,6 +1581,21 @@ class UsersAdminController {
     if (grantForm) {
       e.preventDefault();
       await this.handleGrantAdd(grantForm);
+      return;
+    }
+    const folderForm = e.target.closest?.('[data-users-admin-form="folder-give"]');
+    if (folderForm) {
+      e.preventDefault();
+      await this.handleFolderGive(folderForm.dataset.userId, folderForm.elements?.rootId?.value);
+      return;
+    }
+    const accountForm = e.target.closest?.('[data-users-admin-form="account-link"]');
+    if (accountForm) {
+      e.preventDefault();
+      await this.handleAccountLink(
+        accountForm.dataset.userId,
+        accountForm.elements?.osUsername?.value,
+      );
     }
   }
 
@@ -1018,7 +1604,9 @@ class UsersAdminController {
     if (!roleSelect) return;
     const userId = roleSelect.dataset.userId;
     const role = roleSelect.value;
-    await this.runAction(() => updateUser(this.fetchImpl, userId, { role }));
+    await this.runAction(() => updateUser(this.fetchImpl, userId, { role }), null, {
+      userId,
+    });
   }
 
   async onClick(e) {
@@ -1033,8 +1621,10 @@ class UsersAdminController {
       const verb = nextDisabled ? "disable" : "enable";
       if (!this.confirmAction(`Are you sure you want to ${verb} this user?`))
         return;
-      await this.runAction(() =>
-        updateUser(this.fetchImpl, userId, { disabled: nextDisabled }),
+      await this.runAction(
+        () => updateUser(this.fetchImpl, userId, { disabled: nextDisabled }),
+        null,
+        { userId },
       );
       return;
     }
@@ -1049,7 +1639,9 @@ class UsersAdminController {
       ) {
         return;
       }
-      await this.runAction(() => reviewUser(this.fetchImpl, userId, decision));
+      await this.runAction(() => reviewUser(this.fetchImpl, userId, decision), null, {
+        userId,
+      });
       return;
     }
 
@@ -1057,12 +1649,192 @@ class UsersAdminController {
     if (revokeBtn) {
       const grantId = revokeBtn.dataset.grantId;
       if (!this.confirmAction("Revoke this grant?")) return;
-      await this.runAction(() => revokeGrant(this.fetchImpl, grantId));
+      await this.runAction(() => revokeGrant(this.fetchImpl, grantId), null, {
+        userId: revokeBtn.dataset.userId || null,
+        section: "grants",
+      });
+      return;
+    }
+
+    const folderBtn = e.target.closest?.('[data-folder-action="take"]');
+    if (folderBtn) {
+      await this.handleFolderTake(folderBtn.dataset.userId, folderBtn.dataset.rootId);
+      return;
+    }
+
+    const accountBtn = e.target.closest?.("[data-account-action]");
+    if (accountBtn) {
+      await this.handleAccountAction(
+        accountBtn.dataset.accountAction,
+        accountBtn.dataset.userId,
+      );
+    }
+  }
+
+  // ── Folders ────────────────────────────────────────────────────────────────
+
+  folderGrants(userId, rootId) {
+    return (this.grantsByUser[userId] || []).filter(
+      (g) =>
+        g &&
+        g.resourceType === "root" &&
+        g.resourceId === rootId &&
+        FOLDER_CAPABILITIES.includes(g.capability),
+    );
+  }
+
+  // Grants what is missing of root.use and terminal.create on the folder.
+  async giveFolder(userId, rootId) {
+    const held = new Set(this.folderGrants(userId, rootId).map((g) => g.capability));
+    for (const capability of FOLDER_CAPABILITIES) {
+      if (held.has(capability)) continue;
+      await createGrant(this.fetchImpl, {
+        userId,
+        capability,
+        resourceType: "root",
+        resourceId: rootId,
+      });
+    }
+  }
+
+  async handleFolderGive(userId, rootId) {
+    if (!userId || !rootId) return;
+    const person = this.personLabel(userId);
+    const folder = this.folderLabel(rootId);
+    await this.runAction(
+      () => this.giveFolder(userId, rootId),
+      {
+        key: "users-admin-folder",
+        kind: "success",
+        title: "Folder given",
+        body: `${person} can now open terminals in ${folder}.`,
+      },
+      { refreshOnFailure: true, userId, section: "folders" },
+    );
+  }
+
+  async handleFolderTake(userId, rootId) {
+    if (!userId || !rootId) return;
+    const person = this.personLabel(userId);
+    const folder = this.folderLabel(rootId);
+    if (
+      !this.confirmAction(
+        `Take ${folder} away from ${person}? They can no longer open new terminals there; terminals already open keep running.`,
+      )
+    ) {
+      return;
+    }
+    const grantIds = this.folderGrants(userId, rootId)
+      .map((g) => g.id)
+      .filter(Boolean);
+    await this.runAction(
+      async () => {
+        for (const grantId of grantIds) await revokeGrant(this.fetchImpl, grantId);
+      },
+      {
+        key: "users-admin-folder",
+        kind: "success",
+        title: "Folder taken away",
+        body: `${person} can no longer open terminals in ${folder}.`,
+      },
+      { refreshOnFailure: true, userId, section: "folders" },
+    );
+  }
+
+  // ── Unix account link (owner, per-user isolation on) ────────────────────
+
+  linkedToastBody(userId, osUsername, answer) {
+    const person = this.personLabel(userId);
+    let body = `${person} is now linked to the Unix account ${osUsername}.`;
+    const user = this.users.find((u) => u.id === userId);
+    if (answer?.rootProvisioned && user?.role === "member") {
+      body +=
+        " Their home folder is registered and they may use its files; to let them open terminals there, give it under Folders.";
+    }
+    return body;
+  }
+
+  async handleAccountLink(userId, osUsername) {
+    const name = typeof osUsername === "string" ? osUsername.trim() : "";
+    if (!userId) return;
+    if (!name) {
+      // Refused before sending, like the server would (missing_fields).
+      this.rowErrors[userId] = { section: "account", reason: "missing_fields" };
+      this.render();
+      return;
+    }
+    await this.runAction(
+      () => linkOsAccount(this.fetchImpl, { userId, osUsername: name }),
+      (answer) => ({
+        key: "users-admin-account",
+        kind: "success",
+        title: "Unix account linked",
+        body: this.linkedToastBody(userId, name, answer),
+      }),
+      { userId, section: "account" },
+    );
+  }
+
+  async handleAccountAction(action, userId) {
+    if (!userId) return;
+    const person = this.personLabel(userId);
+    const mapping = this.mappingsByUser?.[userId] || null;
+    const account = mapping?.osUsername || "the Unix account";
+    if (action === "suspend") {
+      if (
+        !this.confirmAction(
+          `Suspend the link of ${person} to ${account}? Their sessions end now, and they cannot open a terminal until you reactivate it.`,
+        )
+      ) {
+        return;
+      }
+      await this.runAction(
+        () => suspendOsAccount(this.fetchImpl, userId),
+        {
+          key: "users-admin-account",
+          kind: "success",
+          title: "Link suspended",
+          body: `The link of ${person} to ${account} is suspended. Reactivate it to let them work again.`,
+        },
+        { userId, section: "account" },
+      );
+    } else if (action === "reactivate") {
+      await this.runAction(
+        () => reactivateOsAccount(this.fetchImpl, userId),
+        {
+          key: "users-admin-account",
+          kind: "success",
+          title: "Link reactivated",
+          body: `${person} can work under ${account} again.`,
+        },
+        { userId, section: "account" },
+      );
+    } else if (action === "remove") {
+      if (
+        !this.confirmAction(
+          `Remove the link of ${person} to ${account}? Their sessions under that account end, and the right to use their home folder is taken away.`,
+        )
+      ) {
+        return;
+      }
+      // A removal that was refused may leave the link blocked (suspended):
+      // read the list again so the row shows it.
+      await this.runAction(
+        () => unlinkOsAccount(this.fetchImpl, userId),
+        {
+          key: "users-admin-account",
+          kind: "success",
+          title: "Link removed",
+          body: `${person} is no longer linked to ${account}.`,
+        },
+        { refreshOnFailure: true, userId, section: "account" },
+      );
     }
   }
 
   async handleInvite(form) {
     const els = form.elements;
+    let payload;
     if (this.signInMode === "oidc") {
       const built = buildOidcInvitePayload({
         objectId: els.objectId?.value,
@@ -1076,20 +1848,78 @@ class UsersAdminController {
         this.render();
         return;
       }
-      await this.runAction(() => inviteUser(this.fetchImpl, built.payload));
-      if (this.doc?.contains?.(form) === false || !this.error) form.reset?.();
+      payload = built.payload;
+    } else {
+      payload = {
+        provider: "cloudflare_access",
+        issuer: els.issuer?.value?.trim() || "",
+        subject: els.subject?.value?.trim() || "",
+        email: els.email?.value?.trim() || undefined,
+        displayName: els.displayName?.value?.trim() || undefined,
+        role: els.role?.value || "member",
+      };
+    }
+    // The optional later steps: a folder, and (owner, isolation on) the
+    // Unix account. Read before the add, which re-renders the form.
+    const rootId = typeof els.rootId?.value === "string" ? els.rootId.value : "";
+    const osUsername =
+      this.managesAccounts && typeof els.osUsername?.value === "string"
+        ? els.osUsername.value.trim()
+        : "";
+    const isAdminRole = payload.role === "admin";
+
+    this.error = null;
+    let created;
+    try {
+      created = await inviteUser(this.fetchImpl, payload);
+    } catch (err) {
+      this.error = err?.reason || err?.message || "action_failed";
+      this.render();
       return;
     }
-    const payload = {
-      provider: "cloudflare_access",
-      issuer: els.issuer?.value?.trim() || "",
-      subject: els.subject?.value?.trim() || "",
-      email: els.email?.value?.trim() || undefined,
-      displayName: els.displayName?.value?.trim() || undefined,
-      role: els.role?.value || "member",
-    };
-    await this.runAction(() => inviteUser(this.fetchImpl, payload));
-    if (this.doc.contains?.(form) === false || !this.error) form.reset?.();
+    form.reset?.();
+
+    const userId = created?.user?.id || null;
+    const failures = [];
+    const wantsFolder = Boolean(userId && rootId);
+    const wantsAccount = Boolean(userId && osUsername);
+    // Administrators work in every folder through their role.
+    if (wantsFolder && !isAdminRole) {
+      try {
+        await this.giveFolder(userId, rootId);
+      } catch (err) {
+        failures.push({ step: "folder", reason: err?.reason || err?.message || "action_failed" });
+      }
+    }
+    if (wantsAccount) {
+      try {
+        await linkOsAccount(this.fetchImpl, { userId, osUsername });
+      } catch (err) {
+        failures.push({ step: "account", reason: err?.reason || err?.message || "action_failed" });
+      }
+    }
+    const pick = (value) =>
+      typeof value === "string" && value.trim() ? value.trim() : "";
+    const outcome = describeInviteOutcome({
+      person:
+        pick(created?.user?.displayName) ||
+        pick(payload.displayName) ||
+        pick(created?.user?.email) ||
+        pick(payload.email),
+      folderName: rootId ? this.folderLabel(rootId) : "",
+      osUsername,
+      wantsFolder,
+      wantsAccount,
+      accountsShown: this.managesAccounts,
+      isAdminRole,
+      failures,
+    });
+    await this.refresh();
+    if (outcome.note) {
+      this.error = outcome.note;
+      this.render();
+    }
+    this.showToast(outcome.toast);
   }
 
   async handleGrantAdd(form) {
@@ -1101,7 +1931,10 @@ class UsersAdminController {
       resourceType: els.resourceType?.value?.trim() || "",
       resourceId: els.resourceId?.value?.trim() || "",
     };
-    await this.runAction(() => createGrant(this.fetchImpl, payload));
+    await this.runAction(() => createGrant(this.fetchImpl, payload), null, {
+      userId: userId || null,
+      section: "grants",
+    });
   }
 }
 
@@ -1109,6 +1942,17 @@ class UsersAdminController {
 
 const UsersAdminModule = {
   CAPABILITY_OPTIONS,
+  FOLDER_CAPABILITIES,
+  buildFolderAccess,
+  buildAccountView,
+  describeUsersError,
+  describeInviteOutcome,
+  loadFoundationStatus,
+  listOsMappings,
+  linkOsAccount,
+  suspendOsAccount,
+  reactivateOsAccount,
+  unlinkOsAccount,
   shouldShowUsersCategory,
   buildUserRowView,
   buildUsersView,
@@ -1144,6 +1988,17 @@ if (typeof module !== "undefined" && module.exports) {
 
 if (typeof exports !== "undefined") {
   exports.CAPABILITY_OPTIONS = CAPABILITY_OPTIONS;
+  exports.FOLDER_CAPABILITIES = FOLDER_CAPABILITIES;
+  exports.buildFolderAccess = buildFolderAccess;
+  exports.buildAccountView = buildAccountView;
+  exports.describeUsersError = describeUsersError;
+  exports.describeInviteOutcome = describeInviteOutcome;
+  exports.loadFoundationStatus = loadFoundationStatus;
+  exports.listOsMappings = listOsMappings;
+  exports.linkOsAccount = linkOsAccount;
+  exports.suspendOsAccount = suspendOsAccount;
+  exports.reactivateOsAccount = reactivateOsAccount;
+  exports.unlinkOsAccount = unlinkOsAccount;
   exports.shouldShowUsersCategory = shouldShowUsersCategory;
   exports.buildUserRowView = buildUserRowView;
   exports.buildUsersView = buildUsersView;
