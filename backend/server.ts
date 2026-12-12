@@ -52,7 +52,16 @@ import {
   validateStartupConfig,
 } from "./startup-config";
 import { logFailure } from "./failure-log";
-import { numberSettingOrDefault } from "./settings-check";
+import {
+  effectivePerPersonTerminalCap,
+  numberSettingOrDefault,
+} from "./settings-check";
+import { createPipeLogTrimmer } from "./services/pipe-log-trim";
+import {
+  OUTPUT_OVERFLOW_CLOSE_CODE,
+  sendTerminalOutput,
+} from "./services/socket-output-flow";
+import { terminalCapRefusal } from "./services/terminal-caps";
 import { askTmuxServerVersion, gatherTmuxFacts } from "./tmux-version";
 import {
   HEALTH_CACHE_MS,
@@ -268,6 +277,7 @@ import {
 import {
   TmuxTerminalBackend,
   type TmuxSessionLiveness,
+  TmuxNoAnswerError,
 } from "./services/tmux-terminal-backend";
 import type {
   TerminalBackend,
@@ -701,7 +711,9 @@ const DEBUG = process.env.OPENCODE_WEB_DEBUG === "1";
 const envNumber = (name: string): number =>
   numberSettingOrDefault(process.env, name);
 const MAX_TERMINALS = envNumber("OPENCODE_WEB_MAX_TERMINALS");
-const MAX_TERMINALS_PER_USER = envNumber("MAX_TERMINALS_PER_USER");
+// Limits S11: never above the server-wide cap (start-up warns when the
+// settings say otherwise; services/settings-check.ts settingRelationWarnings).
+const MAX_TERMINALS_PER_USER = effectivePerPersonTerminalCap(process.env);
 // Cap on ended sessions in GET /api/terminals (recent-history rows in the
 // sessions drawer). Ended rows past the cap stay in the DB for their B6
 // retention TTL — this only bounds the listing and its per-row telemetry.
@@ -1803,6 +1815,20 @@ export async function reconcileSessionsOnStartup(
     if (isOsIsolationEnabled(process.env)) {
       return await reconcileIsolatedSessionsOnStartup(db, activeSessions);
     }
+    // Limits S11: ONE bounded list-sessions call decides every row. A probe
+    // per row (each allowed 5 s) kept the port closed for rows x 5 s when the
+    // tmux server did not answer. No answer leaves every row as it is.
+    const listing =
+      activeSessions.length > 0 && tmuxTerminalBackend
+        ? await tmuxTerminalBackend.listSessionLiveness(STARTUP_TMUX_TIMEOUT_MS)
+        : null;
+    if (listing?.kind === "unknown") {
+      startupTmuxNoAnswer.add("session reconciliation");
+      console.warn(
+        `[reconciliation] tmux did not answer list-sessions within ${STARTUP_TMUX_TIMEOUT_MS} ms (stopped or wedged server?); leaving all ${activeSessions.length} active row(s) as they are`,
+      );
+      return 0;
+    }
     for (const session of activeSessions) {
       const sessionName = buildTmuxSessionName({
         namespace: TMUX_SESSION_NAMESPACE,
@@ -1811,7 +1837,15 @@ export async function reconcileSessionsOnStartup(
       // Only proof of absence ends a row. An unreachable tmux server (EACCES,
       // protocol mismatch after a tmux upgrade, a wedged server) used to read
       // as "every session is missing" and ended live sessions wholesale.
-      const liveness = await tmuxSessionLiveness(sessionName);
+      const liveness: TmuxSessionLiveness = !listing
+        ? await tmuxSessionLiveness(sessionName)
+        : listing.kind === "no_server"
+          ? "missing"
+          : listing.kind === "listed"
+            ? listing.names.has(sessionName)
+              ? "alive"
+              : "missing"
+            : "unknown";
       if (liveness === "missing") {
         markTerminalSessionEnded(db, session.id);
         fixed++;
@@ -1838,6 +1872,9 @@ export async function reconcileSessionsOnStartup(
 // each, then opens the port anyway.
 const STARTUP_TMUX_TIMEOUT_MS = envNumber("DECKTERM_STARTUP_TMUX_TIMEOUT_MS");
 let startupTmuxRecoveryAbandoned = false;
+// Limits S11: the start-up steps that got no answer from tmux; start-up
+// reports them once with the health check's tmux line (reportStartupTmuxFault).
+const startupTmuxNoAnswer = new Set<string>();
 
 // Recover existing tmux sessions on startup (for TMUX_BACKEND)
 async function recoverTmuxSessions(): Promise<number> {
@@ -1874,6 +1911,13 @@ async function recoverTmuxSessions(): Promise<number> {
 
     return recovered;
   } catch (err) {
+    if (err instanceof TmuxNoAnswerError) {
+      // Limits S11: not "no sessions": the server did not answer. Lazy
+      // restore gives the sessions back once it does.
+      startupTmuxNoAnswer.add("session recovery");
+      console.error(`[tmux] session recovery: ${err.message}; recorded sessions are restored when they are next opened`);
+      return 0;
+    }
     // tmux not running or no sessions - that's fine
     console.log("[tmux] No existing sessions to recover");
     return 0;
@@ -3212,6 +3256,35 @@ async function readHelperForHealth(): Promise<HelperReading> {
   };
 }
 
+/** The health check's tmux line: does DeckTerm's own tmux server answer. */
+function checkOwnTmuxServer(): Promise<HealthCheck> {
+  return checkTmuxServer(TMUX_BACKEND, async (timeoutMs) => {
+    const binary = Bun.which("tmux", { PATH: process.env.PATH ?? "" });
+    if (!binary) return { status: "missing_client" };
+    return askTmuxServerVersion({
+      binary,
+      socketPath: TMUX_SOCKET_PATH,
+      env: sanitizeTerminalEnv(process.env),
+      timeoutMs,
+    });
+  });
+}
+
+/**
+ * Limits S11: start-up went on without an answer from tmux. Say so once,
+ * with the same tmux line the health check and the Setup doctor show, so the
+ * journal names the fault and what it means for the sessions.
+ */
+async function reportStartupTmuxFault(): Promise<void> {
+  if (startupTmuxNoAnswer.size === 0) return;
+  const check = await checkOwnTmuxServer().catch(
+    (err): HealthCheck => ({ id: "tmux", state: "degraded", detail: String(err) }),
+  );
+  console.error(
+    `[startup] tmux did not answer during ${Array.from(startupTmuxNoAnswer).join(", ")}; DeckTerm started without it. Health check tmux: ${check.state}: ${check.detail}. No session was ended for this; recorded sessions are restored when tmux answers again.`,
+  );
+}
+
 /** Every health check, each bounded on its own (services/health-checks.ts). */
 async function runHealthChecks(): Promise<HealthCheck[]> {
   const state = openedFoundationState;
@@ -3220,16 +3293,7 @@ async function runHealthChecks(): Promise<HealthCheck[]> {
   const [folder, disk, tmux, helper] = await Promise.all([
     checkStateFolder(stateDir),
     checkFreeSpace(stateDir, envNumber("DECKTERM_HEALTH_MIN_FREE_MB")),
-    checkTmuxServer(TMUX_BACKEND, async (timeoutMs) => {
-      const binary = Bun.which("tmux", { PATH: process.env.PATH ?? "" });
-      if (!binary) return { status: "missing_client" };
-      return askTmuxServerVersion({
-        binary,
-        socketPath: TMUX_SOCKET_PATH,
-        env: sanitizeTerminalEnv(process.env),
-        timeoutMs,
-      });
-    }),
+    checkOwnTmuxServer(),
     checkHelper(isOsIsolationEnabled(process.env), readHelperForHealth),
   ]);
   return [database, folder, disk, tmux, helper];
@@ -7680,19 +7744,19 @@ function getTerminalCreationError(ownerId: string) {
   const userTerminals = Array.from(terminals.values()).filter(
     (t) => t.ownerId === ownerId,
   );
+  // The `error` sentences stay as they were (the page and clients match
+  // them); the body also says which cap was hit and what to do (limits S11).
   if (userTerminals.length >= MAX_TERMINALS_PER_USER) {
     return {
       status: 429 as const,
-      body: {
-        error: `Maximum terminals per user (${MAX_TERMINALS_PER_USER}) reached.`,
-      },
+      body: terminalCapRefusal("per_person", MAX_TERMINALS_PER_USER),
     };
   }
 
   if (terminals.size >= MAX_TERMINALS) {
     return {
       status: 429 as const,
-      body: { error: `Maximum terminals (${MAX_TERMINALS}) reached.` },
+      body: terminalCapRefusal("server", MAX_TERMINALS),
     };
   }
 
@@ -7777,15 +7841,22 @@ function broadcastTerminalOutput(id: string, data: string) {
       continue;
     }
     try {
+      let frame = data;
       if (ws.data.type === "terminal" && ws.data.protocol === "v2") {
         v2Frame ??= JSON.stringify({
           type: "terminal_event",
           kind: "output",
           data,
         });
-        ws.send(v2Frame);
-      } else {
-        ws.send(data);
+        frame = v2Frame;
+      }
+      // Limits S11: a socket that cannot keep up is closed (1013) instead of
+      // queueing without bound or dropping frames silently; the page
+      // reconnects and the reconnect redraws the screen.
+      if (sendTerminalOutput(ws, frame) === "overflow") {
+        console.warn(
+          `[ws] terminal ${id}: a client fell more than its output limit behind; closed it (${OUTPUT_OVERFLOW_CLOSE_CODE}) so it reconnects and redraws`,
+        );
       }
     } catch {
       // WebSocket closed
@@ -9165,9 +9236,47 @@ async function pumpTmuxPipeOutput(): Promise<void> {
         scheduleScreen: scheduleAgentScreenStatus,
       },
     );
+    // After the reads, so every reader's offset is as far as it gets.
+    await trimTmuxPipeLogs();
   } finally {
     tmuxPipePumpRunning = false;
   }
+}
+
+// Limits S11, part 1: each pipe log is kept near DECKTERM_PIPE_LOG_MAX_MB on
+// disk by freeing what every reader has read (services/pipe-log-trim.ts has
+// the invariant). The readers of a log are the handles attached to it and the
+// offsets kept across a detach (tmuxPipeResume); both are in this process
+// only, and a restart starts every reader at the end of its log.
+const pipeLogTrimmer = createPipeLogTrimmer({
+  ceilingBytes: envNumber("DECKTERM_PIPE_LOG_MAX_MB") * 1024 * 1024,
+  onUnsupported: (why) =>
+    console.error(
+      `[tmux] pipe logs cannot be trimmed on this machine (${why}); each grows until its session ends`,
+    ),
+  onFailed: (path, why) =>
+    logFailure("tmux", `pipe log trim failed for ${basename(path)}`, new Error(why)),
+});
+
+async function trimTmuxPipeLogs(): Promise<void> {
+  // Under isolation each person's log is theirs and the service may only
+  // read it; that case is not trimmed (see the design document).
+  if (!tmuxTerminalBackend || isOsIsolationEnabled(process.env)) return;
+  const readers = new Map<string, number[]>();
+  const add = (path: string | null | undefined, offset: number) => {
+    if (!path) return;
+    const list = readers.get(path);
+    if (list) list.push(offset);
+    else readers.set(path, [offset]);
+  };
+  for (const term of terminals.values()) {
+    if (!term.exec) add(term.tmuxPipePath, term.tmuxPipeOffset);
+  }
+  for (const resume of tmuxPipeResume.values()) add(resume.pipePath, resume.offset);
+  const files = await tmuxTerminalBackend.listPipeLogs();
+  await pipeLogTrimmer.run(
+    files.map((path) => ({ path, readerOffsets: readers.get(path) ?? [] })),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -9298,6 +9407,29 @@ function paneProcessOwnedBy(pid: number, uid: number): Promise<boolean> {
   );
 }
 
+// Limits S11, part 3: how long GET /api/terminals waits for one row's tmux
+// work (a restore or a runtime sync). A healthy tmux answers in milliseconds;
+// past this the row is answered from what the server knows, with
+// `stale: true`, and the work finishes in the background (each tmux call in
+// it is bounded on its own, services/tmux-terminal-backend.ts).
+const CATALOG_TMUX_WAIT_MS = 2_500;
+
+async function withinCatalogWait<T>(
+  work: Promise<T>,
+): Promise<{ done: true; value: T } | { done: false }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work.then((value) => ({ done: true as const, value })),
+      new Promise<{ done: false }>((resolve) => {
+        timer = setTimeout(() => resolve({ done: false }), CATALOG_TMUX_WAIT_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Concurrent and back-to-back /api/terminals polls (every open tab polls)
 // share one tmux runtime sync per terminal for this long.
 const TMUX_RUNTIME_SYNC_TTL_MS = 2000;
@@ -9372,7 +9504,12 @@ async function syncTmuxRuntimeState(
       () => null,
     );
   const [capture, processTree] = await Promise.all([
-    captureTmuxPane(term.sessionName, ownBackend).catch(() => ""),
+    // No answer from tmux is not an empty screen: give up this sync and
+    // keep what is known (limits S11). Other failures read as before.
+    captureTmuxPane(term.sessionName, ownBackend).catch((err) => {
+      if (err instanceof TmuxNoAnswerError) throw err;
+      return "";
+    }),
     panePid > 0
       ? ownBackend
         ? // Brokered: only a pane process the person owns is read; any other
@@ -13633,24 +13770,40 @@ export function createWebApp(
 
     const list = await Promise.all(
       recordedSessions.map(async (recordedSession) => {
-        const restoredTerm =
-          terminals.get(recordedSession.id) ||
-          (recordedSession.status === "active"
-            ? await restoreRecordedTmuxSessionSafely(state, recordedSession)
-            : null);
+        // Limits S11: a restore or a runtime sync that tmux does not answer in
+        // time is not waited for; the row is answered with what the server
+        // knows and marked `stale`. The work goes on in the background
+        // (single-flight), and nothing here ends a row.
+        let stale = false;
+        let restoredTerm = terminals.get(recordedSession.id) || null;
+        if (!restoredTerm && recordedSession.status === "active") {
+          const restore = await withinCatalogWait(
+            restoreRecordedTmuxSessionSafely(state, recordedSession),
+          );
+          if (restore.done) restoredTerm = restore.value;
+          else stale = true;
+        }
 
         if (restoredTerm) {
           seenIds.add(restoredTerm.id);
           if (TMUX_BACKEND && restoredTerm.sessionName) {
-            await syncTmuxRuntimeStateShared(
-              restoredTerm,
-              getProcessSnapshot,
-            ).catch((err) => {
-              logFailure("tmux", `runtime sync failed for ${restoredTerm.id}`, err);
-            });
+            const term = restoredTerm;
+            // A sync that did not finish, or failed (tmux did not answer),
+            // leaves this row's runtime state as last known: stale.
+            const sync = await withinCatalogWait(
+              syncTmuxRuntimeStateShared(term, getProcessSnapshot).then(
+                () => true,
+                (err) => {
+                  logFailure("tmux", `runtime sync failed for ${term.id}`, err);
+                  return false;
+                },
+              ),
+            );
+            if (!sync.done || !sync.value) stale = true;
           }
 
           return {
+            ...(stale ? { stale: true } : {}),
             ...serializeTerminal(restoredTerm, requestingClientId),
             ...(await getTerminalTelemetry(
               restoredTerm,
@@ -13674,6 +13827,7 @@ export function createWebApp(
           resume: summarizeAgentResume(state.db, ownerId, effectiveSession),
         });
         return {
+          ...(stale ? { stale: true } : {}),
           ...serialized,
           ...(await getTerminalTelemetry(
             {
@@ -13703,14 +13857,21 @@ export function createWebApp(
         .filter((t) => t.ownerId === ownerId && !seenIds.has(t.id))
         .map(async (t) => {
           ensureTerminalSessionRecorded(state, t);
+          let stale = false;
           if (TMUX_BACKEND && t.sessionName) {
-            await syncTmuxRuntimeStateShared(t, getProcessSnapshot).catch(
-              (err) => {
-                logFailure("tmux", `runtime sync failed for ${t.id}`, err);
-              },
+            const sync = await withinCatalogWait(
+              syncTmuxRuntimeStateShared(t, getProcessSnapshot).then(
+                () => true,
+                (err) => {
+                  logFailure("tmux", `runtime sync failed for ${t.id}`, err);
+                  return false;
+                },
+              ),
             );
+            stale = !sync.done || !sync.value;
           }
           return {
+            ...(stale ? { stale: true } : {}),
             ...serializeTerminal(t, requestingClientId),
             ...(await getTerminalTelemetry(
               t,
@@ -18201,6 +18362,9 @@ async function startOwnedWebServer(
           );
         }, STARTUP_TMUX_TIMEOUT_MS)
       : null;
+    if (scrub && !scrub.ok && scrub.timedOut) {
+      startupTmuxNoAnswer.add("the environment scrub");
+    }
     if (scrub && !scrub.ok) {
       // Unverified, so every terminal creation re-runs the scrub and is
       // refused until one succeeds.
@@ -18234,12 +18398,15 @@ async function startOwnedWebServer(
     );
     if (!recovery.ok && recovery.timedOut) {
       startupTmuxRecoveryAbandoned = true;
+      startupTmuxNoAnswer.add("session recovery");
       console.error(
         `[tmux] session recovery got no answer from tmux within ${STARTUP_TMUX_TIMEOUT_MS} ms (stopped or wedged server?); starting without it. Recorded sessions are restored when they are next opened.`,
       );
     } else if (recovery.ok && recovery.value > 0) {
       console.log(`[tmux] Recovered ${recovery.value} session(s)`);
     }
+    // Not awaited: the port must not wait for one more question to tmux.
+    void reportStartupTmuxFault();
   }
 
   await ensureClipboardDir();

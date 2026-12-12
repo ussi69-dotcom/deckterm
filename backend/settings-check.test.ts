@@ -6,6 +6,7 @@ import {
   SETTINGS,
   checkSetting,
   checkSettings,
+  effectivePerPersonTerminalCap,
   numberSettingOrDefault,
   readNumberSetting,
   type NumberSetting,
@@ -126,7 +127,7 @@ describe("the refusal line", () => {
     expect(formatStartupProblems(problems)).toBe(
       [
         "DeckTerm did not start: 1 configuration problem. Fix it and start again.",
-        '- OPENCODE_WEB_MAX_TERMINALS: OPENCODE_WEB_MAX_TERMINALS is "2O", which is not a whole number. Fix: Write a whole number from 1 to 10000, or remove the line to use the default (10).',
+        '- OPENCODE_WEB_MAX_TERMINALS: OPENCODE_WEB_MAX_TERMINALS is "2O", which is not a whole number. Fix: Write a whole number from 1 to 10000, or remove the line to use the default (40).',
       ].join("\n"),
     );
   });
@@ -167,7 +168,7 @@ describe("the refusal line", () => {
 
 describe("readers never return NaN or no limit", () => {
   test("a refused value reads as the default", () => {
-    expect(numberSettingOrDefault({ OPENCODE_WEB_MAX_TERMINALS: "2O" }, "OPENCODE_WEB_MAX_TERMINALS")).toBe(10);
+    expect(numberSettingOrDefault({ OPENCODE_WEB_MAX_TERMINALS: "2O" }, "OPENCODE_WEB_MAX_TERMINALS")).toBe(40);
     expect(numberSettingOrDefault({ DECKTERM_ISOLATION_GLOBAL_CAP: "x" }, "DECKTERM_ISOLATION_GLOBAL_CAP")).toBe(64);
     expect(numberSettingOrDefault({}, "SCROLLBACK_MAX_BYTES")).toBe(1024 * 1024);
   });
@@ -280,4 +281,40 @@ describe("a real start refuses", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+});
+
+// Limits S11, part 2: one person must not be able to use up the server.
+describe("terminal caps that do not fit together", () => {
+  const start = (env: Record<string, string>) =>
+    validateStartupConfig({ DECKTERM_RUNTIME_ENV: "development", ...env }, { host: "127.0.0.1", port: 4174 });
+
+  test("a per-person cap above the server-wide one starts with one warning, and the smaller cap applies", () => {
+    const env = { MAX_TERMINALS_PER_USER: "20", OPENCODE_WEB_MAX_TERMINALS: "10" };
+    expect(checkSettings(env)).toEqual([]);
+    const problems = start(env);
+    expect(problems.filter((p) => p.level === "error")).toEqual([]);
+    const warnings = problems.filter((p) => p.level === "warning");
+    expect(warnings.map((p) => p.key)).toEqual(["MAX_TERMINALS_PER_USER"]);
+    expect(warnings[0]!.problem).toContain("each person may open at most 10");
+    expect(effectivePerPersonTerminalCap(env)).toBe(10);
+  });
+
+  test("against the default server-wide cap too", () => {
+    expect(start({ MAX_TERMINALS_PER_USER: "50" }).map((p) => [p.level, p.key])).toEqual([["warning", "MAX_TERMINALS_PER_USER"]]);
+    expect(effectivePerPersonTerminalCap({ MAX_TERMINALS_PER_USER: "50" })).toBe(numberSettingOrDefault({}, "OPENCODE_WEB_MAX_TERMINALS"));
+  });
+
+  test("equal or lower per-person caps, and unset ones, say nothing", () => {
+    const envs: Record<string, string>[] = [{}, { MAX_TERMINALS_PER_USER: "10", OPENCODE_WEB_MAX_TERMINALS: "10" }, { MAX_TERMINALS_PER_USER: "2", OPENCODE_WEB_MAX_TERMINALS: "3" }];
+    for (const env of envs) {
+      expect(start(env)).toEqual([]);
+    }
+    expect(effectivePerPersonTerminalCap({ MAX_TERMINALS_PER_USER: "2", OPENCODE_WEB_MAX_TERMINALS: "3" })).toBe(2);
+    expect(effectivePerPersonTerminalCap({})).toBe(10);
+  });
+
+  test("a value that is refused on its own is not also compared", () => {
+    const problems = start({ MAX_TERMINALS_PER_USER: "2O", OPENCODE_WEB_MAX_TERMINALS: "1" });
+    expect(problems.map((p) => [p.level, p.key])).toEqual([["error", "MAX_TERMINALS_PER_USER"]]);
+  });
 });

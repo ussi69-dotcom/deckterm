@@ -84,7 +84,7 @@ A refused value stops the start in the start-up check's words, for example:
 
 ```
 DeckTerm did not start: 1 configuration problem. Fix it and start again.
-- OPENCODE_WEB_MAX_TERMINALS: OPENCODE_WEB_MAX_TERMINALS is "2O", which is not a whole number. Fix: Write a whole number from 1 to 10000, or remove the line to use the default (10).
+- OPENCODE_WEB_MAX_TERMINALS: OPENCODE_WEB_MAX_TERMINALS is "2O", which is not a whole number. Fix: Write a whole number from 1 to 10000, or remove the line to use the default (40).
 ```
 
 Unset or empty always means the default. A value that does not look like a number or a word is not echoed. A switch also tolerates `false`, `no` and `off` (any letter case) as off, because older settings files have them and the server has always read them as off; `true`, `yes`, `on` and any other word are refused ("use 1; `true` has always been read as off"), since whoever wrote them believes the switch is on. Every reader of a switch in the server compares with `"1"` (checked by a test in `backend/settings-check.test.ts`).
@@ -92,7 +92,7 @@ Unset or empty always means the default. A value that does not look like a numbe
 | Setting | Kind | Accepted | Default | Meaning |
 | --- | --- | --- | --- | --- |
 | `PORT` | whole number | 0 to 65535; 0: any free port (tests only) | 4174 | HTTP port |
-| `OPENCODE_WEB_MAX_TERMINALS` | whole number | 1 to 10000 | 10 | terminals on the whole server |
+| `OPENCODE_WEB_MAX_TERMINALS` | whole number | 1 to 10000 | 40 | terminals on the whole server |
 | `MAX_TERMINALS_PER_USER` | whole number | 1 to 10000 | 10 | terminals per person |
 | `OPENCODE_WEB_TERMINAL_RATE_LIMIT_WINDOW_MS` | whole number | 1000 to 86400000 | 60000 | window of the terminal-create rate limit, in milliseconds |
 | `OPENCODE_WEB_TERMINAL_RATE_LIMIT_MAX_REQUESTS` | whole number | 1 to 1000000 | 40 | terminal creates per window (the per-person default) |

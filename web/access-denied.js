@@ -361,7 +361,7 @@ function describeTooMany(payload) {
   const perUser = message.match(/Maximum terminals per user \((\d+)\)/);
   if (perUser) {
     return {
-      text: `You already have the most terminals this server allows per person (${perUser[1]}). Close a terminal you no longer need, then open a new one.`,
+      text: `You already have the most terminals this server allows per person (${perUser[1]}). Close a terminal you no longer need, then open a new one, or ask an administrator to raise the limit.`,
       showSetupCta: false,
       action: null,
       code: "terminal-cap-user",

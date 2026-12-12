@@ -113,7 +113,7 @@ adds it through `web/api-client.js`; keep new client mutations on that path.
 | `PORT` | `4174` | HTTP port (the installer picks the first free one from 4173) |
 | `HOST` | `127.0.0.1` | Bind address; safe local default |
 | `OPENCODE_WEB_DEBUG` | unset | `1` turns debug logging on (compatibility name) |
-| `OPENCODE_WEB_MAX_TERMINALS` | `10` | Global PTY cap |
+| `OPENCODE_WEB_MAX_TERMINALS` | `40` | Server-wide terminal cap (per person: `MAX_TERMINALS_PER_USER`, 10) |
 | `MAX_TERMINALS_PER_USER` | `10` | Per-actor PTY cap |
 | `ALLOWED_FILE_ROOTS` | service home | Authorized legacy file roots, comma-separated |
 | `DECKTERM_STATE_DIR` | `~/.deckterm` | Private database, tmux and task state |

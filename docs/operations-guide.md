@@ -366,8 +366,8 @@ the default. A switch also tolerates `false`, `no` and `off` (any letter case) a
 | Setting | Kind | Accepted | Default | Meaning |
 | --- | --- | --- | --- | --- |
 | `PORT` | whole number | 0 to 65535; 0: any free port (tests only) | 4174 | HTTP port |
-| `OPENCODE_WEB_MAX_TERMINALS` | whole number | 1 to 10000 | 10 | terminals on the whole server |
-| `MAX_TERMINALS_PER_USER` | whole number | 1 to 10000 | 10 | terminals per person |
+| `OPENCODE_WEB_MAX_TERMINALS` | whole number | 1 to 10000 | 40 | terminals on the whole server |
+| `MAX_TERMINALS_PER_USER` | whole number | 1 to 10000 | 10 | terminals per person (never more than `OPENCODE_WEB_MAX_TERMINALS`: a higher value starts with one warning and the server-wide value applies) |
 | `OPENCODE_WEB_TERMINAL_RATE_LIMIT_WINDOW_MS` | whole number | 1000 to 86400000 | 60000 | window of the terminal-create rate limit, in milliseconds |
 | `OPENCODE_WEB_TERMINAL_RATE_LIMIT_MAX_REQUESTS` | whole number | 1 to 1000000 | 40 | terminal creates per window (the per-person default) |
 | `TERMINAL_RATE_LIMIT_PER_USER_MAX` | whole number | 1 to 1000000 | OPENCODE_WEB_TERMINAL_RATE_LIMIT_MAX_REQUESTS | terminal creates per person per window |
@@ -390,6 +390,7 @@ the default. A switch also tolerates `false`, `no` and `off` (any letter case) a
 | `DECKTERM_ISOLATION_GLOBAL_CAP` | whole number | 1 to 100000 | 64 | the same for the whole server |
 | `DECKTERM_MIN_UID` | whole number | 1 to 2147483647 | 1000 | lowest user id a person's Unix account may have |
 | `DECKTERM_SHUTDOWN_GRACE_MS` | whole number | 0 to 60000; 0: stop at once | 5000 | how long a stop waits for requests and writes in flight, in milliseconds (keep it below the unit's TimeoutStopSec) |
+| `DECKTERM_PIPE_LOG_MAX_MB` | whole number | 1 to 1048576 | 16 | disk space one tmux terminal's pipe log (the copy of its output DeckTerm reads for markers and notifications) may use before the part the server has already read is freed, in MiB |
 | `DECKTERM_HEALTH_MIN_FREE_MB` | whole number | 0 to 16777216; 0: no floor | 512 | free space in the state folder below which the health check reports degraded, in MiB |
 | `TMUX_BACKEND` | switch | `1` on; `0` or empty off | off | keep every terminal in tmux |
 | `TMUX_REQUIRE_EXTERNAL_SERVER` | switch | `1` on; `0` or empty off | off | never start the tmux server from the service |
