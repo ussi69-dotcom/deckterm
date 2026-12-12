@@ -4,9 +4,10 @@ import { fileURLToPath } from "node:url";
 
 // The token layer of the session-signals look (plan:
 // docs/plans/2026-12-12-session-signals-look.md, slice 1; design section 2).
-// Slice 1 adds the tokens without changing the look: tokens that a rule reads
-// hold today's values, the older custom properties are aliases of them, and
-// tokens nothing reads yet hold their final values. Later slices change the
+// Slice 1 added the tokens without changing the look: the older custom
+// properties are aliases of them. Slice 2 gives the surfaces, borders, text,
+// scrim and the primary button their final values; the state colours and the
+// font keep today's values until their slices. Later slices change the
 // expected values here together with the sheet.
 //
 // The sheet is parsed the way web/styles-cascade.test.js parses it: ordered
@@ -98,25 +99,27 @@ const hex = (value) => {
   return short ? `#${short[1]}${short[1]}${short[2]}${short[2]}${short[3]}${short[3]}` : raw;
 };
 
-// Design 2.1, with the value each token has after slice 1.
+// Design 2.1, with the value each token has after slice 2.
 const TOKENS = {
-  // Read today (through the aliases below): today's values.
-  "--surface-0": "#0d1117",
-  "--surface-1": "#161b22",
-  "--surface-2": "#21262d",
-  "--surface-3": "#30363d",
-  "--border": "#30363d",
+  // Slice 2: the neutral palette takes its final values.
+  "--surface-0": "#0e1016",
+  "--surface-1": "#12141b",
+  "--surface-2": "#1a1d27",
+  "--surface-3": "#232735",
+  "--border": "#343a4d",
   "--border-strong": "#484f58",
-  "--text": "#c9d1d9",
-  "--secondary": "#8b949e",
-  "--muted": "#6e7681",
+  "--text": "#e4e7ef",
+  "--secondary": "#9aa1b2",
+  "--muted": "#8992a7",
+  // The light primary button: --text, --secondary and --surface-0.
+  "--primary-fill": "#e4e7ef",
+  "--primary-fill-hover": "#9aa1b2",
+  "--primary-ink": "#0e1016",
+  // State colours and focus: today's values until their slices.
   "--working": "#58a6ff",
   "--done": "#3fb950",
   "--error": "#f85149",
   "--focus": "#58a6ff",
-  "--primary-fill": "#238636",
-  "--primary-fill-hover": "#2ea043",
-  "--primary-ink": "#ffffff",
   // body reads it: today's body stack (slice 7 changes it).
   "--font-ui": '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
   // Nothing reads these yet: final values.
@@ -161,23 +164,25 @@ const TOKENS = {
   "--ease-move": "cubic-bezier(0.4, 0, 0.2, 1)",
 };
 
-// Today's custom properties and the colour each one showed before slice 1.
+// The older custom properties and the colour each one gives after slice 2
+// (before slice 2: #0d1117, #161b22, #21262d, #30363d, #30363d, #c9d1d9,
+// #8b949e, #6e7681, and the green button #238636 / #2ea043).
 const TODAY = {
-  "--bg-primary": "#0d1117",
-  "--bg-secondary": "#161b22",
-  "--bg-tertiary": "#21262d",
-  "--bg-hover": "#30363d",
-  "--border-primary": "#30363d",
+  "--bg-primary": "#0e1016",
+  "--bg-secondary": "#12141b",
+  "--bg-tertiary": "#1a1d27",
+  "--bg-hover": "#232735",
+  "--border-primary": "#343a4d",
   "--border-hover": "#484f58",
-  "--text-primary": "#c9d1d9",
-  "--text-secondary": "#8b949e",
-  "--text-muted": "#6e7681",
+  "--text-primary": "#e4e7ef",
+  "--text-secondary": "#9aa1b2",
+  "--text-muted": "#8992a7",
   "--accent-blue": "#58a6ff",
   "--accent-green": "#3fb950",
   "--accent-red": "#f85149",
   "--accent-orange": "#d29922",
-  "--btn-green": "#238636",
-  "--btn-green-hover": "#2ea043",
+  "--btn-green": "#e4e7ef",
+  "--btn-green-hover": "#9aa1b2",
   "--focus-ring": "#58a6ff",
 };
 
@@ -240,7 +245,7 @@ test("every design token is defined exactly once, in the main :root", () => {
   }
 });
 
-test("each token holds its slice-1 value", () => {
+test("each token holds its slice-2 value", () => {
   for (const [name, expected] of Object.entries(TOKENS)) {
     const value = resolveRoot(name);
     expect({ name, value: isColour(expected) ? hex(value) : value }).toEqual({
@@ -250,7 +255,7 @@ test("each token holds its slice-1 value", () => {
   }
 });
 
-test("today's custom properties are aliases and resolve to today's colours", () => {
+test("the older custom properties are aliases and resolve to the expected colours", () => {
   for (const [name, alias] of Object.entries(ALIASES)) {
     expect({ name, value: rootValue(name) }).toEqual({
       name,
@@ -283,4 +288,73 @@ test("each --z- token keeps the number its layer uses today", () => {
 
 test("body reads the interface font from --font-ui", () => {
   expect(resolve("body", "font-family")).toBe("var(--font-ui)");
+});
+
+// Design 2.3: WCAG 2 contrast. Each sRGB channel is divided by 255 and
+// linearised (c / 12.92 up to 0.04045, else ((c + 0.055) / 1.055) ^ 2.4);
+// L = 0.2126 R + 0.7152 G + 0.0722 B; ratio = (lighter + 0.05) / (darker + 0.05).
+const luminance = (colour) => {
+  const value = hex(colour);
+  if (!/^#[0-9a-f]{6}$/.test(value)) throw new Error(`not a colour: ${colour}`);
+  const [r, g, b] = [1, 3, 5].map((at) => {
+    const c = parseInt(value.slice(at, at + 2), 16) / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+const contrast = (a, b) => {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+};
+
+const TEXT_TOKENS = ["--text", "--secondary", "--muted"];
+const SURFACE_TOKENS = ["--surface-0", "--surface-1", "--surface-2", "--surface-3"];
+
+test("every text token reads at 4.5:1 or more on every surface token", () => {
+  for (const text of TEXT_TOKENS) {
+    for (const surface of SURFACE_TOKENS) {
+      const ratio = contrast(resolveRoot(text), resolveRoot(surface));
+      expect({ text, surface, pass: ratio >= 4.5, ratio }).toMatchObject({
+        text,
+        surface,
+        pass: true,
+      });
+    }
+  }
+  // The primary button's ink on its fill and on its hover fill.
+  for (const fill of ["--primary-fill", "--primary-fill-hover"]) {
+    const ratio = contrast(resolveRoot("--primary-ink"), resolveRoot(fill));
+    expect({ fill, pass: ratio >= 4.5, ratio }).toMatchObject({ fill, pass: true });
+  }
+  // The formula itself, against two ratios the design lists.
+  expect(contrast("#e4e7ef", "#0e1016")).toBeCloseTo(15.37, 2);
+  expect(contrast("#8992a7", "#232735")).toBeCloseTo(4.76, 2);
+});
+
+// The nine backdrops ("scrims") share one value since slice 2: the six of
+// design 1.2, the command palette (desktop and phone) and the phone file
+// explorer. Every background these selectors set is var(--scrim).
+const BACKDROPS = [
+  ".tools-sheet-backdrop",
+  ".task-panel-backdrop",
+  ".setup-panel-backdrop",
+  ".modal",
+  ".compose-sheet-backdrop",
+  ".settings-sheet-backdrop",
+  ".command-palette",
+  ".file-explorer-backdrop",
+];
+
+test("every backdrop rule reads var(--scrim), with no literal colour", () => {
+  const backgrounds = styles.flatMap((rule) =>
+    rule.selectors.some((selector) => BACKDROPS.includes(selector))
+      ? rule.decls
+          .filter(([name]) => name === "background" || name === "background-color")
+          .map(([, value]) => ({ selectors: rule.selectors.join(", "), media: rule.media, value }))
+      : [],
+  );
+  expect(backgrounds.length).toBe(9);
+  for (const entry of backgrounds) {
+    expect(entry).toEqual({ ...entry, value: "var(--scrim)" });
+  }
 });

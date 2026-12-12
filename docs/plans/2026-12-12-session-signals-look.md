@@ -366,6 +366,19 @@ The owner's four approved parts map onto this order: colours and type are slices
   off Chromium's partial raster and fakes the server-load figures so that two runs of the same tree are identical. Its
   mask boxes cover whole terminals, so a window or sheet drawn over a terminal is inside a box: later slices compare
   with the boxes included as well.
+- **Slice 2, 12 December 2026.** The surfaces, `--border`, `--text`, `--secondary` and `--muted` took the values of
+  design 2.1, and the primary button became the light button (`--primary-fill` = `--text`, hover `--secondary`, ink
+  `--surface-0`); state colours, the terminal theme and the IDE shell's greys are unchanged. Every text token reads at
+  4.5 or more on every surface (lowest: `--muted` on `--surface-3`, 4.76; checked in `web/design-tokens.test.js`). Five
+  more buttons already read `--btn-green` with white text, so only their text took `--primary-ink`: `.item-copy`,
+  `.compose-sheet-btn-primary`, `.git-commit .btn-primary`, and in the IDE shell `.ide-scm-commit-btn` and
+  `.ide-tasks-empty-action` (that one keeps a green-tint border until slice 3). Nine backdrops, not six, read
+  `var(--scrim)`: the six of design 1.2 plus the command palette (desktop and phone) and the phone file-explorer
+  backdrop; the token test checks that none keeps a literal. The theme colour (`web/index.html`, the manifest's
+  `theme_color`) is #12141b; the manifest's `background_color` was left at #161b22. For slice 5: "Delete permanently"
+  in the file-trash dialog (`.btn.danger`, red text from `web/interaction.css:216` on the button fill) reads 2.71:1 on
+  the light fill (1.38:1 on the old green), still below 4.5. In the pictures the light New button is now the brightest
+  thing in the toolbar, brighter than the needs-you chip.
 
 ## What needs the owner
 
