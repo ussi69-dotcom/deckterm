@@ -1,3 +1,12 @@
+# Update notices: Dependabot checks once a week for newer versions of the
+# packages and GitHub Actions this repository uses and opens grouped pull
+# requests against dev (the integration branch; main only receives dev).
+# This file alone gives version updates. "Dependabot alerts" and "Dependabot
+# security updates" are repository settings the owner switches on; security
+# updates always target the default branch and ignore target-branch, and
+# Dependabot has no security updates for Bun's bun.lock (only version updates).
+# Files under web/vendor/ are not seen by Dependabot: third-party-inventory.json
+# lists them and how to update them.
 version: 2
 updates:
   - package-ecosystem: "bun"
@@ -8,13 +17,36 @@ updates:
       day: "monday"
       time: "04:00"
       timezone: "UTC"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 3
     commit-message:
       prefix: "chore(deps)"
     groups:
-      bun-root:
+      # What runs on the server (hono, oauth4webapi, web-push and the rest).
+      runtime:
+        dependency-type: "production"
         patterns:
           - "*"
+      # Packages whose files are copied into web/: a bump also needs
+      # "bun run assets:build" or a rebuild of web/vendor/codemirror.js (see
+      # scripts/build-codemirror-vendor.js) and fails CI until that is done,
+      # so it gets its own pull request and does not hold the others back.
+      browser-bundles:
+        patterns:
+          - "lucide"
+          - "diff2html"
+          - "@fontsource/*"
+          - "codemirror"
+          - "@codemirror/*"
+      development:
+        dependency-type: "development"
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "lucide"
+          - "diff2html"
+          - "@fontsource/*"
+          - "codemirror"
+          - "@codemirror/*"
 
   - package-ecosystem: "npm"
     directory: "/tests"

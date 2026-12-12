@@ -10,6 +10,9 @@ Microsoft Entra ID), and you become its owner by pasting a one-time token into
 the page. Later sections show backups, upgrades, rollback and removal. The most
 important limit: without per-user isolation (section 7) every shell runs as that
 one account, so give access only to people you would trust with it.
+Before you let several colleagues in, read `docs/threat-model.md`: one page on
+who could attack a shared server, what DeckTerm does about it and what is left
+to you. `SECURITY.md` says how to report a vulnerability.
 
 ## Words used in this guide
 
