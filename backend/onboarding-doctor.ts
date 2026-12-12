@@ -137,6 +137,9 @@ type RunDoctorOptions = {
   lifecycle?: ServiceLifecycle | null;
   /** needrestart config directory (default /etc/needrestart). */
   needrestartConfigDir?: string;
+  /** Checks computed by the server from its own state (for example
+   *  `admin-see-and-end`), appended to the report as they are. */
+  extraChecks?: DoctorCheck[];
 };
 
 type ApplyOnboardingOptions = RunDoctorOptions & {
@@ -1197,6 +1200,7 @@ export async function runOnboardingDoctor(
       lifecycle,
       needrestartConfigDir: options.needrestartConfigDir,
     })),
+    ...(options.extraChecks ?? []),
   ];
   applyLiveCloudflareEvidence(checks, requestContext);
   const liveJwtRescue =
