@@ -408,12 +408,13 @@ test("a replace keeps every file's earlier content and Undo puts every file back
   expect(undo.body.counts).toEqual({ restored: 2 });
   expect(await readFile(join(dir, "one.txt"), "utf8")).toBe("alpha OLDNAME one\n");
   expect(await readFile(join(dir, "two.txt"), "utf8")).toBe("beta OLDNAME two\n");
-  // The copies are not needed any more.
-  expect(
-    (await trashItems()).filter((i) =>
-      i.originalRelPath.startsWith(dir.slice(root.length + 1)),
-    ),
-  ).toEqual([]);
+  // Round 2: nothing is purged when an Undo succeeds. Each file's earlier
+  // version and the content the replace wrote stay in the Trash until expiry.
+  const kept = (await trashItems())
+    .filter((i) => i.originalRelPath.startsWith(dir.slice(root.length + 1)))
+    .map((i) => i.originalRelPath.split("/").pop())
+    .sort();
+  expect(kept).toEqual(["one.txt", "one.txt", "two.txt", "two.txt"]);
 
   // A second Undo changes nothing and says so.
   const again = await send("POST", "/api/files/replace/undo", { id: applied.body.undo.id });
@@ -449,7 +450,7 @@ test("Undo refuses a file that changed since the replace, keeps its newer conten
     .filter((i) => i.originalRelPath.startsWith(dir.slice(root.length + 1)))
     .map((i) => i.originalRelPath.split("/").pop())
     .sort();
-  expect(left).toEqual(["edited.txt", "gone.txt"]);
+  expect(left).toEqual(["edited.txt", "gone.txt", "kept.txt", "kept.txt"]);
 });
 
 test("Undo with an unknown id is refused in plain words", async () => {
@@ -628,7 +629,10 @@ test("Undo: a second Undo of the same replace while one runs is refused with 409
   release();
   expect((await first).body.counts).toEqual({ restored: 1 });
   expect(await readFile(join(dir, "a.txt"), "utf8")).toBe(before);
-  expect(await itemsOf(dir)).toEqual([]);
+  // Round 2: both versions stay in the Trash after a successful Undo.
+  expect((await itemsOf(dir)).map((i) => i.content).sort()).toEqual(
+    [before, before.replace("TOK_U4", "TOK_U4_NEW")].sort(),
+  );
 });
 
 test("keep mine: a disk change right before the move is refused (409), the change is back in place, nothing saved", async () => {
@@ -747,15 +751,107 @@ test("cleanup: past the newest twenty replaces the earlier versions are removed,
   // The 21st replace made f01 the oldest past twenty; its removal failed, so
   // its earlier version is still listed and its record is kept for later.
   expect((await listed()).includes("f01.txt")).toBe(true);
-  expect((await listed()).length).toBe(21);
-  // The finished record was deleted.
-  expect((await send("POST", "/api/files/replace/undo", { id: done.body.undo.id })).status).toBe(404);
+  // f00 was undone: both of its items live until their expiry (round 2).
+  expect((await listed()).length).toBe(23);
+  // The finished record is kept while its items live, and still answers.
+  const again = await send("POST", "/api/files/replace/undo", { id: done.body.undo.id });
+  expect(again.status).toBe(200);
+  expect(again.body.counts).toEqual({ already_restored: 1 });
   // The next replace tries f01 again and also removes f02.
   await writeFile(join(dir, "f22.txt"), "W22X y\n");
   await previewAndApply(dir, "W22X", "D22X");
   const after = await listed();
   expect(after.includes("f01.txt")).toBe(false);
   expect(after.includes("f02.txt")).toBe(false);
-  expect(after.length).toBe(20);
+  expect(after.length).toBe(22);
+  // Once the person removes the finished record's items from the Trash, the
+  // next cleanup deletes that record.
+  const trashList = await app.fetch(
+    new Request(`http://deckterm.test/api/files/trash?path=${encodeURIComponent(root)}`),
+  );
+  const listBody = (await trashList.json()) as any;
+  for (const item of listBody.items.filter((i: any) => i.originalRelPath === `${prefix}f00.txt`))
+    expect((await send("POST", "/api/files/trash/purge", { root: listBody.root, id: item.id })).status).toBe(200);
+  await writeFile(join(dir, "f23.txt"), "W23X y\n");
+  await previewAndApply(dir, "W23X", "D23X");
+  expect((await send("POST", "/api/files/replace/undo", { id: done.body.undo.id })).status).toBe(404);
   expect((await send("POST", "/api/files/replace/undo", { id: ids[0] })).status).toBe(404);
 }, 60_000);
+
+// ── Review round 2: a program that keeps the file open ──────────────────────
+
+test("a writer holding the file open across a replace and an Undo: everything it writes stays in a Trash item", async () => {
+  const { open } = await import("node:fs/promises");
+  const dir = await freshDir("fd-");
+  const path = join(dir, "a.txt");
+  await writeFile(path, "x FD_OLD y\n");
+  // Opened before the replace: its writes go to the inode that is moved.
+  const before = await open(path, "r+");
+  const applied = await previewAndApply(dir, "FD_OLD", "FD_NEW");
+  expect(applied.body.counts.replaced).toBe(1);
+  await before.write("WRITTEN-AFTER-REPLACE", 0);
+  await before.close();
+  expect(await readFile(path, "utf8")).toBe("x FD_NEW y\n");
+  expect((await itemsOf(dir)).map((i) => i.content)).toEqual([
+    "WRITTEN-AFTER-REPLACE",
+  ]);
+  // Undo refuses that file now (its earlier version changed in the Trash):
+  // both versions are in the Trash for the person to choose from.
+  const refused = await send("POST", "/api/files/replace/undo", { id: applied.body.undo.id });
+  expect(refused.body.results[0].state).toBe("copy_changed");
+
+  // Again with a writer that opens the file after the replace and keeps it
+  // open across the Undo.
+  const dir2 = await freshDir("fd2-");
+  const path2 = join(dir2, "a.txt");
+  await writeFile(path2, "x FD2_OLD y\n");
+  const applied2 = await previewAndApply(dir2, "FD2_OLD", "FD2_NEW");
+  const during = await open(path2, "r+");
+  const undo = await send("POST", "/api/files/replace/undo", { id: applied2.body.undo.id });
+  expect(undo.body.counts).toEqual({ restored: 1 });
+  await during.write("WRITTEN-AFTER-UNDO", 0);
+  await during.close();
+  expect(await readFile(path2, "utf8")).toBe("x FD2_OLD y\n");
+  // Nothing was purged: the earlier version's item and the moved file (with
+  // the writer's bytes) are both in the Trash.
+  expect((await itemsOf(dir2)).map((i) => i.content).sort()).toEqual(
+    ["WRITTEN-AFTER-UNDO", "x FD2_OLD y\n"].sort(),
+  );
+});
+
+test("keep mine: a version with the same time and size but other content is refused when the page sends its SHA-256", async () => {
+  const { utimes: setTimes } = await import("node:fs/promises");
+  const dir = await freshDir("sha-");
+  const path = join(dir, "a.txt");
+  await writeFile(path, "shown AAAA");
+  await setTimes(path, 1_700_000_000, 1_700_000_000);
+  const res = await app.fetch(
+    new Request(`http://deckterm.test/api/files/content?path=${encodeURIComponent(path)}`),
+  );
+  const shown = (await res.json()) as { mtimeMs: number; size: number; sha256: string };
+  expect(shown.sha256).toBe(new Bun.CryptoHasher("sha256").update("shown AAAA").digest("hex"));
+  // Somebody else writes other bytes of the same length with the same time.
+  await writeFile(path, "other BBBB");
+  await setTimes(path, 1_700_000_000, 1_700_000_000);
+  const refused = await send("PUT", "/api/files/content", {
+    path,
+    content: "mine",
+    expectedMtimeMs: shown.mtimeMs,
+    expectedSize: shown.size,
+    expectedSha256: shown.sha256,
+    diskVersionToTrash: true,
+  });
+  expect(refused.status).toBe(409);
+  expect(refused.body.reason).toBe("mtime_conflict");
+  expect(await readFile(path, "utf8")).toBe("other BBBB");
+  expect(await itemsOf(dir)).toEqual([]);
+  // An older page without the field: time and size decide, as before.
+  const older = await send("PUT", "/api/files/content", {
+    path,
+    content: "mine",
+    expectedMtimeMs: shown.mtimeMs,
+    diskVersionToTrash: true,
+  });
+  expect(older.status).toBe(200);
+  expect(await readFile(path, "utf8")).toBe("mine");
+});

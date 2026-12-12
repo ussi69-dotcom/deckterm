@@ -12,8 +12,11 @@ import type { Database } from "bun:sqlite";
 // Lifetime: a record and its Trash items last REPLACE_UNDO_KEEP_DAYS (the
 // Trash cleans the items up as expired ones), and only the newest
 // REPLACE_UNDO_MAX_RECORDS open records per person and root keep their items;
-// at the next replace older ones have their items removed and the record is
-// deleted, and a removal that failed is tried again at the next replace. The
+// at the next replace older ones have their not-yet-undone items removed and
+// the record is deleted once its items are gone or it expired; a removal that
+// failed is tried again at the next replace. An Undo purges nothing: items of
+// files put back live until their expiry, and a closed record is kept while
+// they live (a later Undo answers "already put back"). The
 // bound is a count, not bytes: disk limits belong to the limits slice (audit
 // S11).
 
@@ -31,6 +34,10 @@ export type ReplaceUndoEntry = {
   afterSha256: string;
   /** "kept" until undone; then "restored". */
   state: "kept" | "restored";
+  /** After a successful Undo: the Trash item that holds the content the
+   * replace wrote (moved away by the Undo). Nothing is purged when an Undo
+   * succeeds; both items live until their expiry. */
+  undoTrashItemId?: string;
 };
 
 export type ReplaceUndoRecord = {
@@ -170,6 +177,26 @@ export function closeReplaceUndo(db: Database, id: string): void {
 
 export function deleteReplaceUndo(db: Database, id: string): void {
   db.query("DELETE FROM file_replace_undo WHERE id = ?").run(id);
+}
+
+/** Up to `limit` closed records (every file put back) of one person and
+ * root, oldest first. The caller deletes each once its Trash items are gone
+ * or it expired. */
+export function closedReplaceUndos(
+  db: Database,
+  actorId: string,
+  rootPath: string,
+  limit = 50,
+): ReplaceUndoRecord[] {
+  return (
+    db
+      .query(
+        `SELECT * FROM file_replace_undo
+          WHERE actor_id = ? AND root_path = ? AND status = 'closed'
+          ORDER BY created_at, id LIMIT ?`,
+      )
+      .all(actorId, rootPath, limit) as UndoRow[]
+  ).map(fromRow);
 }
 
 /** Delete up to `limit` closed records of one person and root (every file

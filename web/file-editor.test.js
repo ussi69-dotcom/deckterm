@@ -315,8 +315,16 @@ test("keep mine sends the disk version's time and asks the server to move it to 
   const { editor, questions } = editorWith(server.fetchImpl, [{ choice: "keep_mine" }]);
   const result = await editor.resolveSaveConflict("/w/a.md", "mine");
   expect(result).toEqual({ outcome: "saved", mtimeMs: 333, trashed: true });
+  // Round 2: the page also sends the SHA-256 of the exact bytes it showed (here
+  // computed in the page, because this fake server's read answer has none).
   expect(server.puts).toEqual([
-    { path: "/w/a.md", content: "mine", expectedMtimeMs: 222, diskVersionToTrash: true },
+    {
+      path: "/w/a.md",
+      content: "mine",
+      expectedMtimeMs: 222,
+      expectedSha256: new Bun.CryptoHasher("sha256").update("theirs").digest("hex"),
+      diskVersionToTrash: true,
+    },
   ]);
   expect(questions[0].title).toBe("The file changed on disk");
   expect(questions[0].testId).toBe("save-conflict-dialog");
@@ -396,4 +404,35 @@ test("an outcome is applied to the open editor; Cancel leaves it unsaved", () =>
   expect(seen.status).toBe("Saved. The version from disk is in the Trash.");
   expect(editor.applyConflictResult({ outcome: "cancelled" }, hooks)).toBe(false);
   expect(seen.dirty).toBe(true);
+});
+
+
+test("keep mine sends the SHA-256 the server's read answer carries", async () => {
+  const sha = "a".repeat(64);
+  const puts = [];
+  const editor = new FileEditor({
+    fetchImpl: async (url, opts = {}) => {
+      if (opts.method === "PUT") {
+        puts.push(JSON.parse(opts.body));
+        return { ok: true, status: 200, json: async () => ({ ok: true, mtimeMs: 3 }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ content: "theirs", mtimeMs: 2, size: 6, sha256: sha }) };
+    },
+    alertImpl: () => {},
+    confirmImpl: () => true,
+    choiceImpl: async () => ({ choice: "keep_mine" }),
+    notifyImpl: () => {},
+  });
+  editor.ensureModule = async () => null;
+  await editor.resolveSaveConflict("/w/a.md", "mine");
+  expect(puts).toEqual([
+    {
+      path: "/w/a.md",
+      content: "mine",
+      expectedMtimeMs: 2,
+      expectedSize: 6,
+      expectedSha256: sha,
+      diskVersionToTrash: true,
+    },
+  ]);
 });

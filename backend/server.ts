@@ -28,7 +28,7 @@ import {
 } from "./services/transfers";
 import { acquireStateOwnership } from "./services/state-ownership";
 import {
-  deleteClosedReplaceUndos,
+  closedReplaceUndos,
   deleteReplaceUndo,
   getReplaceUndo,
   initReplaceUndoSchema,
@@ -5917,29 +5917,51 @@ async function applyReplace(
   };
 }
 
-// Remove the Trash items of this person's and root's undo records that are
-// expired or past the newest REPLACE_UNDO_MAX_RECORDS, and delete those
-// records once every item is gone; a removal that failed leaves its record
-// for the next cleanup to try again. Records closed because every file was
-// put back are deleted too. A record whose Undo is running is left alone.
+// The Trash items one undo record refers to: each file's earlier version,
+// and after a successful Undo the content the replace wrote.
+function replaceUndoItemIds(entries: ReplaceUndoEntry[]): string[] {
+  return entries.flatMap((e) =>
+    e.undoTrashItemId ? [e.trashItemId, e.undoTrashItemId] : [e.trashItemId],
+  );
+}
+
+// Bounded cleanup at each replace, for one person and root:
+// - Open records that are expired or past the newest REPLACE_UNDO_MAX_RECORDS:
+//   the earlier versions of files not put back are purged (a purge that
+//   failed is tried again next time). Items of files already put back are not
+//   purged here: they live until their own expiry.
+// - Any record is deleted once every item it refers to is gone, or once the
+//   record itself expired (its items are then expired too, and the Trash's
+//   own expiry removes them). So a record with live items is kept and never
+//   retried in a loop.
+// A record whose Undo is running is left alone.
 async function closeOldReplaceUndos(
   db: import("bun:sqlite").Database,
   keep: FileTrashBinding,
 ): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const settle = (record: { id: string; expiresAt: string; entries: ReplaceUndoEntry[] }) => {
+    if (
+      record.expiresAt <= nowIso ||
+      replaceUndoItemIds(record.entries).every((id) => trashItemGone(db, id))
+    )
+      deleteReplaceUndo(db, record.id);
+  };
   for (const record of replaceUndoRecordsToClose(db, keep.actorId, keep.root)) {
     if (replaceUndoRunning.has(record.id)) continue;
-    let allGone = true;
     for (const entry of record.entries) {
       if (entry.state !== "kept") continue;
       if (!trashItemGone(db, entry.trashItemId))
         await purgeTrashItem(db, keep, entry.trashItemId).catch((err) =>
           debug("replace undo cleanup: a Trash item was not removed:", err),
         );
-      if (!trashItemGone(db, entry.trashItemId)) allGone = false;
     }
-    if (allGone) deleteReplaceUndo(db, record.id);
+    settle(record);
   }
-  deleteClosedReplaceUndos(db, keep.actorId, keep.root);
+  for (const record of closedReplaceUndos(db, keep.actorId, keep.root)) {
+    if (replaceUndoRunning.has(record.id)) continue;
+    settle(record);
+  }
 }
 
 // The undo ids whose Undo runs right now. A second request for one of them
@@ -6024,8 +6046,15 @@ async function undoReplace(
         entry.trashItemId,
         REPLACE_MAX_FILE_BYTES,
       );
-    } catch {
-      push(entry.relPath, "copy_gone");
+    } catch (err) {
+      // A copy that is still in the Trash but was written to since (a program
+      // kept the file open across the replace) is "changed", not "gone".
+      push(
+        entry.relPath,
+        err instanceof FileTrashError && err.code === "identity_changed"
+          ? "copy_changed"
+          : "copy_gone",
+      );
       continue;
     }
     if (!entry.beforeSha256 || sha256Hex(before) !== entry.beforeSha256) {
@@ -6100,14 +6129,10 @@ async function undoReplace(
         brokered: fx.brokered,
       },
     });
-    // The file holds its earlier version again: neither the replaced content
-    // (the person undid it) nor the earlier version's item is needed.
-    await purgeTrashItem(state.db, keep, outcome.item.id).catch((err) =>
-      debug("replace undo: a Trash item was not removed:", err),
-    );
-    await purgeTrashItem(state.db, keep, entry.trashItemId).catch((err) =>
-      debug("replace undo: a Trash item was not removed:", err),
-    );
+    // Nothing is purged here: a program that had the file open before the
+    // move may still write into the moved file (now a Trash item). Both items
+    // live until their expiry; the cleanup above removes them then.
+    entry.undoTrashItemId = outcome.item.id;
     push(entry.relPath, "restored");
   }
   return out;
@@ -14901,6 +14926,9 @@ export function createWebApp(
         content: data.toString("utf8"),
         mtimeMs: fileStat.mtimeMs,
         size: fileStat.size,
+        // Of the exact bytes above: "keep mine" sends it back so the server
+        // can tell this version from another with the same time and size.
+        sha256: sha256Hex(data),
       });
     } catch (err) {
       if (err instanceof FsExecError)
@@ -14956,6 +14984,13 @@ export function createWebApp(
         const expectedSize = Number.isFinite(Number(body.expectedSize))
           ? Number(body.expectedSize)
           : null;
+        // The SHA-256 of the exact bytes the page was shown (the read answer
+        // carries it). Older pages do not send it; then time and size decide.
+        const expectedSha256 =
+          typeof body.expectedSha256 === "string" &&
+          /^[0-9a-f]{64}$/.test(body.expectedSha256)
+            ? body.expectedSha256
+            : null;
         const state = await getFoundationState();
         const binding: FileTrashBinding = {
           actorId: resolveCanonicalOwnerId(state, getCurrentActor(c)).ownerId,
@@ -14980,9 +15015,14 @@ export function createWebApp(
             (moved) =>
               moved.kind === "file" &&
               moved.mtimeMs === expected &&
-              (expectedSize === null || moved.size === expectedSize)
+              (expectedSize === null || moved.size === expectedSize) &&
+              (expectedSha256 === null ||
+                (moved.content === null
+                  ? moved.size > EDITOR_MAX_FILE_BYTES
+                  : sha256Hex(moved.content) === expectedSha256))
                 ? { write: Buffer.from(content, "utf8"), mode: moved.mode }
                 : { refuse: "mtime_conflict" },
+            { readMaxBytes: expectedSha256 ? EDITOR_MAX_FILE_BYTES : 0 },
           );
         } catch (err) {
           debug("keep mine: the version on disk was not moved to the Trash:", err);
