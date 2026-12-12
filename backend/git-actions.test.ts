@@ -1716,3 +1716,93 @@ test("branches answers any other git failure as a failure, not as an empty repos
     await rm(shimDir, { recursive: true, force: true });
   }
 });
+
+// ── The file history from a subfolder ──
+// The page names a file for its history as git status does: from the
+// repository's top folder. The history therefore starts where the panel's
+// path calls start (the same decision), and a revision is read from the top
+// folder by git itself (`<commit>:<path>`).
+
+async function historyRepo(name: string) {
+  const { mkdir } = await import("node:fs/promises");
+  const top = join(allowedRoot, name);
+  await git(allowedRoot, "init", "-b", "main", name);
+  await git(top, "config", "user.email", "test@deckterm.local");
+  await git(top, "config", "user.name", "DeckTerm Test");
+  const sub = join(top, "sub");
+  await mkdir(sub);
+  await mkdir(join(top, "other"));
+  // a.txt at the top folder and a file of the same name in the subfolder.
+  await writeFile(join(top, "a.txt"), "top one\n");
+  await writeFile(join(sub, "a.txt"), "sub one\n");
+  await writeFile(join(top, "other", "b.txt"), "other one\n");
+  await git(top, "add", ".");
+  await git(top, "commit", "-m", "add files");
+  const commitOf = async (path: string, text: string, message: string) => {
+    await writeFile(join(top, path), text);
+    await git(top, "add", "--", path);
+    await git(top, "commit", "-m", message);
+    return (await git(top, "rev-parse", "HEAD")).trim();
+  };
+  const topA = await commitOf("a.txt", "top two\n", "top a only");
+  const subA = await commitOf("sub/a.txt", "sub two\n", "sub a only");
+  const otherB = await commitOf("other/b.txt", "other two\n", "other b only");
+  return { top, sub, topA, subA, otherB };
+}
+
+async function historyOf(cwd: string, path: string) {
+  const res = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/git/log?${new URLSearchParams({ cwd, path })}`,
+    ),
+  );
+  expect(res.status).toBe(200);
+  return ((await res.json()) as any).commits.map((c: any) => c.message);
+}
+
+async function revisionOf(cwd: string, commit: string, path: string) {
+  const res = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/git/show?${new URLSearchParams({ cwd, commit, path })}`,
+    ),
+  );
+  expect(res.status).toBe(200);
+  return ((await res.json()) as any).content;
+}
+
+test("from a subfolder, the file history lists the commits of the file git means", async () => {
+  const { sub } = await historyRepo("subfolder-history");
+  // The subfolder's own file, named from the top folder.
+  expect(await historyOf(sub, "sub/a.txt")).toEqual(["sub a only", "add files"]);
+  // The top folder's file of the same name, not the subfolder's.
+  expect(await historyOf(sub, "a.txt")).toEqual(["top a only", "add files"]);
+  // A file in another folder.
+  expect(await historyOf(sub, "other/b.txt")).toEqual(["other b only", "add files"]);
+});
+
+test("from a subfolder, a revision of the file history reads the file git means", async () => {
+  const { sub, topA, subA, otherB } = await historyRepo("subfolder-revision");
+  expect(await revisionOf(sub, subA, "sub/a.txt")).toBe("sub two\n");
+  expect(await revisionOf(sub, topA, "a.txt")).toBe("top two\n");
+  expect(await revisionOf(sub, otherB, "other/b.txt")).toBe("other two\n");
+});
+
+test("from a subfolder whose top folder cannot be used, the file history is refused with the reason", async () => {
+  const { sub } = await unusableTopRepo("unusable-top-history");
+  await expectTopRefusal(
+    await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/log?${new URLSearchParams({ cwd: sub, path: "a.txt" })}`,
+      ),
+    ),
+    "Git log failed",
+  );
+  // The history of the whole repository is the same wherever git starts.
+  const whole = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/git/log?${new URLSearchParams({ cwd: sub })}`,
+    ),
+  );
+  expect(whole.status).toBe(200);
+  expect(((await whole.json()) as any).commits.length).toBeGreaterThan(0);
+});

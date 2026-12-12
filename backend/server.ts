@@ -14952,14 +14952,14 @@ export function createWebApp(
       // server spells it (gitStatusRoot), which the page compares with its
       // own folder, not git's real path. Otherwise it is git's top folder
       // line, also read through the one-flag form under a root helper older
-      // than this release, for the explorer colours. When the decision
-      // cannot tell (a busy helper, a call killed at its time limit, git
-      // that could not start) it is root null, rootInGrant false and
-      // rootUnknown true; the path calls then refuse with git_top_unknown.
+      // than this release, for the explorer colours and for the page, which
+      // builds a status path's file place from it and lets the file routes
+      // refuse a place outside the granted folder.
       // rootUnknown (only when true): the decision could not tell where the
-      // path calls belong (busy, killed, could not start), so the page must
-      // not join status paths onto any folder; its path calls are refused
-      // with git_top_unknown until a later status knows.
+      // path calls belong (a busy helper, a call killed at its time limit, git
+      // that could not start). root is then null and rootInGrant false, the
+      // page must not join status paths onto any folder, and its path calls
+      // are refused with git_top_unknown until a later status knows.
       let root: string | null = null;
       let rootInGrant = false;
       let rootUnknown = false;
@@ -15411,6 +15411,18 @@ export function createWebApp(
 
     if (path && (path.startsWith("/") || path.includes(".."))) {
       return c.json({ error: "Invalid path" }, 400);
+    }
+
+    // A file's history names the file as git status does, from the
+    // repository's top folder (the page sends that path), so it starts where
+    // the panel's path calls start (gitCwdAtTop, the same decision) and is
+    // refused with the same reason when that folder cannot be used. The
+    // history of the whole repository is the same wherever git starts, so it
+    // stays in the asked folder.
+    if (path) {
+      const logAt = await gitCwdAtTop(g.git);
+      if (!logAt.at) return gitTopRefusal(c, "Git log failed", logAt.reason);
+      g.git = logAt.at;
     }
 
     try {

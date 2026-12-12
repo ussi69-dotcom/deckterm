@@ -67,6 +67,20 @@ function historyRows(commits) {
     });
 }
 
+// The shared formatter of a failed /api/git/* answer (git-error.js: browser
+// global OR CommonJS under bun), or null when it is not loaded.
+function resolveFormatGitError() {
+  if (typeof formatGitError === "function") return formatGitError;
+  if (typeof require !== "undefined") {
+    try {
+      return require("./git-error").formatGitError;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 // ── DOM controller ────────────────────────────────────────────────────────────
 
 // Options:
@@ -166,7 +180,14 @@ class GitHistoryViewController {
       const res = await fetchFn(url);
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        throw new Error(body.error || `HTTP ${res.status}`);
+        // The server's reason, too (a file history refused from a folder
+        // whose top folder cannot be used says what to do instead).
+        const format = resolveFormatGitError();
+        throw new Error(
+          format
+            ? format(body, `HTTP ${res.status}`)
+            : body.error || `HTTP ${res.status}`,
+        );
       }
       const data = await res.json();
       this._rows = historyRows(data.commits || []);

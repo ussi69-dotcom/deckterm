@@ -516,7 +516,7 @@ test("historyScope defaults to repo and renderSignature includes histScope", () 
 
 test("activeFileRelPath() strips the repo cwd prefix from the active file path", () => {
   const ctl = makeScmCtlWithActiveFile("/repo/src/app.js", "/repo");
-  expect(ctl.activeFileRelPath()).toBe("src/app.js");
+  expect(ctl.activeFileRelPath()).toBeNull();
 });
 
 test("activeFileRelPath() returns null when no file is active or it's outside the repo", () => {
@@ -818,4 +818,201 @@ test("the choose-folder action opens the working-directory picker", () => {
     stopPropagation() {},
   });
   expect(pickerOpened).toBe(1);
+});
+
+// ── Status paths and the file history from the top folder git named ──
+
+test("openFile opens the file at the top folder git named, also when the panel's folder is spelled another way", () => {
+  const opened = [];
+  const gm = makeFakeGm({ cwd: "/link/sub", root: "/srv/repo" });
+  const ctl = new GitScmViewController({
+    document: makeFakeDoc(),
+    getGitManager: () => gm,
+    getStatusStore: () => makeFakeStore(),
+    getTerminalManager: () => ({
+      openFileInEditor: (abs) => opened.push(abs),
+    }),
+  });
+  ctl.openFile("sub/a.txt");
+  expect(opened).toEqual(["/srv/repo/sub/a.txt"]);
+});
+
+test("activeFileRelPath() names the active file from the top folder git named, not the panel's subfolder", () => {
+  const make = (active) => {
+    const gm = makeFakeGm({ cwd: "/repo/sub", statusCwd: "/repo/sub", root: "/repo" });
+    return new GitScmViewController({
+      document: makeFakeDoc(),
+      getGitManager: () => gm,
+      getStatusStore: () => makeFakeStore(),
+      getTerminalManager: () => ({ getActiveEditorFilePath: () => active }),
+    });
+  };
+  expect(make("/repo/sub/a.txt").activeFileRelPath()).toBe("sub/a.txt");
+  expect(make("/repo/a.txt").activeFileRelPath()).toBe("a.txt");
+  expect(make("/repo/other/b.txt").activeFileRelPath()).toBe("other/b.txt");
+  expect(make("/elsewhere/x.js").activeFileRelPath()).toBeNull();
+});
+
+// ── Round 2: no file place or history from a guessed folder ──
+
+function makeHistoryCtl(state, active) {
+  const gm = makeFakeGm(state);
+  const ctl = new GitScmViewController({
+    document: makeFakeDoc(),
+    getGitManager: () => gm,
+    getStatusStore: () => makeFakeStore(),
+    getTerminalManager: () => ({ getActiveEditorFilePath: () => active }),
+  });
+  const els = {
+    ".ide-scm-history-body": makeFakeEl(),
+    ".ide-scm-history": makeFakeEl(),
+  };
+  ctl.q = (sel) => els[sel] || null;
+  ctl.historyScope = "file";
+  ctl.collapsed.history = false;
+  return { ctl, gm, body: els[".ide-scm-history-body"] };
+}
+
+test("the file history waits for the status: no request, it says it is loading, then asks with the path from the top folder", async () => {
+  const urls = [];
+  global.fetch = async (url) => {
+    urls.push(String(url));
+    return { ok: true, status: 200, json: async () => ({ commits: [] }) };
+  };
+  try {
+    const { ctl, gm, body } = makeHistoryCtl({ cwd: "/repo/sub" }, "/repo/sub/a.txt");
+    ctl.renderHistory();
+    expect(body.innerHTML).toContain("Loading history");
+    expect(ctl._historyCtl).toBeNull();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(urls).toEqual([]);
+
+    // The status for this folder arrives.
+    gm.state.statusCwd = "/repo/sub";
+    gm.state.root = "/repo";
+    ctl.renderHistory();
+    expect(ctl._historyPath).toBe("sub/a.txt");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(urls.length).toBe(1);
+    expect(urls[0]).toContain("path=sub%2Fa.txt");
+    ctl._historyCtl?.unmount();
+  } finally {
+    global.fetch = ORIGINAL_FETCH;
+  }
+});
+
+test("the file history of a status for another folder still waits", () => {
+  const { ctl, body } = makeHistoryCtl(
+    { cwd: "/repo/sub", statusCwd: "/repo", root: "/repo" },
+    "/repo/sub/a.txt",
+  );
+  ctl.renderHistory();
+  expect(body.innerHTML).toContain("Loading history");
+  expect(ctl._historyCtl).toBeNull();
+});
+
+test("the file history says git is busy in place when the status could not tell the top folder", async () => {
+  const urls = [];
+  global.fetch = async (url) => {
+    urls.push(String(url));
+    return { ok: true, status: 200, json: async () => ({ commits: [] }) };
+  };
+  try {
+    const { ctl, gm, body } = makeHistoryCtl(
+      { cwd: "/repo/sub", statusCwd: "/repo/sub", root: null, rootUnknown: true },
+      "/repo/sub/a.txt",
+    );
+    ctl.renderHistory();
+    expect(body.innerHTML).toContain("Git is busy");
+    expect(ctl._historyCtl).toBeNull();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(urls).toEqual([]);
+    // The next status without the flag restores the history.
+    gm.state.rootUnknown = false;
+    gm.state.root = "/repo";
+    ctl.renderHistory();
+    expect(ctl._historyPath).toBe("sub/a.txt");
+    ctl._historyCtl?.unmount();
+  } finally {
+    global.fetch = ORIGINAL_FETCH;
+  }
+});
+
+test("the history part of the render signature changes when the status arrives", () => {
+  const { ctl, gm } = makeHistoryCtl({ cwd: "/repo/sub" }, "/repo/sub/a.txt");
+  const scm = require("./git-scm");
+  const before = ctl.renderSignature(gm, gm.state.files, scm);
+  gm.state.statusCwd = "/repo/sub";
+  gm.state.root = "/repo";
+  expect(ctl.renderSignature(gm, gm.state.files, scm)).not.toBe(before);
+});
+
+test("openFile says git is busy and opens nothing when the status could not tell the top folder", () => {
+  const opened = [];
+  const toasts = [];
+  const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, "window");
+  const oldWindow = globalThis.window;
+  globalThis.window = { ToastService: { show: (o) => toasts.push(o) } };
+  try {
+    const gm = makeFakeGm({
+      cwd: "/repo/sub",
+      statusCwd: "/repo/sub",
+      root: null,
+      rootUnknown: true,
+    });
+    const ctl = new GitScmViewController({
+      document: makeFakeDoc(),
+      getGitManager: () => gm,
+      getStatusStore: () => makeFakeStore(),
+      getTerminalManager: () => ({
+        openFileInEditor: (abs) => opened.push(abs),
+      }),
+    });
+    ctl.openFile("a.txt");
+    expect(opened).toEqual([]);
+    expect(toasts.length).toBe(1);
+    expect(toasts[0].title).toMatch(/^Git is busy/);
+    // The next status without the flag restores Open.
+    gm.state.rootUnknown = false;
+    gm.state.root = "/repo";
+    ctl.openFile("a.txt");
+    expect(opened).toEqual(["/repo/a.txt"]);
+  } finally {
+    if (hadWindow) globalThis.window = oldWindow;
+    else delete globalThis.window;
+  }
+});
+
+test("the conflict check reads no guessed file when the status could not tell the top folder", async () => {
+  const urls = [];
+  global.fetch = async (url) => {
+    urls.push(String(url));
+    return { ok: true, json: async () => ({ content: "" }) };
+  };
+  try {
+    const gm = makeFakeGm({
+      cwd: "/repo/sub",
+      statusCwd: "/repo/sub",
+      root: null,
+      rootUnknown: true,
+    });
+    const { ctl } = makeScmController({ gm });
+    await ctl.fetchConflictEligibility({ path: "a.txt", status: "UU" }, 0);
+    expect(urls).toEqual([]);
+  } finally {
+    global.fetch = ORIGINAL_FETCH;
+  }
+});
+
+test("activeFileRelPath() strips the repo cwd prefix once the status of that folder is known", () => {
+  const gm = makeFakeGm({ cwd: "/repo", statusCwd: "/repo", root: "/repo" });
+  const ctl = new GitScmViewController({
+    document: makeFakeDoc(),
+    getGitManager: () => gm,
+    getStatusStore: () => makeFakeStore(),
+    getTerminalManager: () => ({
+      getActiveEditorFilePath: () => "/repo/src/app.js",
+    }),
+  });
+  expect(ctl.activeFileRelPath()).toBe("src/app.js");
 });
