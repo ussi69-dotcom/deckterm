@@ -1751,6 +1751,92 @@ describe("upload, trash, offboarding and caps under isolation", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 16b · Per-person limits (audit M7; docs/plans/2026-12-12-per-person-limits-design.md)
+// ---------------------------------------------------------------------------
+describe("per-person limits", () => {
+  const BROKER_BIN = "/usr/local/lib/deckterm/deckterm-broker";
+  const BROKER_CONFIG = "/etc/deckterm/broker.json";
+  const sudo = (...args: string[]) =>
+    execFileSync("sudo", ["-n", ...args], { encoding: "utf8" });
+  const show = (unit: string, properties: string[]) => {
+    const out = sudo("systemctl", "show", ...properties.map((p) => `--property=${p}`), unit);
+    const values: Record<string, string> = {};
+    for (const line of out.split("\n")) {
+      const eq = line.indexOf("=");
+      if (eq > 0) values[line.slice(0, eq)] = line.slice(eq + 1);
+    }
+    return values;
+  };
+
+  test("alice's tmux server runs in her own slice, and the kernel has the shipped limits in force on it", async () => {
+    // Product rule: the broker starts every scope of a person with --slice=deckterm-u<uid>.slice after systemctl set-property --runtime of person_limits (scripts/broker/deckterm-broker, do_spawn); shipped defaults CPUWeight 100, MemoryHigh 40%, MemoryMax 50%, TasksMax 10%, OOMPolicy continue (scripts/broker/broker.json).
+    const res = await createTerminal(PERSONAS.alice, ALICE_HOME);
+    expect(res.status).toBe(200);
+    const id = (await res.json()).id as string;
+    try {
+      const slice = `deckterm-u${DTALICE_UID}.slice`;
+      expect(
+        show(`deckterm-tmuxsrv-${DTALICE_UID}.scope`, ["ActiveState", "Slice", "OOMPolicy"]),
+      ).toEqual({ ActiveState: "active", Slice: slice, OOMPolicy: "continue" });
+      const limits = show(slice, ["ActiveState", "ControlGroup", "CPUWeight", "MemoryHigh", "MemoryMax", "TasksMax"]);
+      expect(limits.ActiveState).toBe("active");
+      expect(limits.CPUWeight).toBe("100");
+      const memTotal =
+        Number(/^MemTotal:\s+(\d+) kB$/m.exec(readFileSync("/proc/meminfo", "utf8"))![1]) * 1024;
+      const high = Number(limits.MemoryHigh);
+      const max = Number(limits.MemoryMax);
+      const tasks = Number(limits.TasksMax);
+      // systemd turns a percentage into bytes of the machine's memory.
+      expect({ high: high / memTotal > 0.35 && high / memTotal < 0.45 }).toEqual({ high: true });
+      expect({ max: max / memTotal > 0.45 && max / memTotal < 0.55 }).toEqual({ max: true });
+      expect(Number.isSafeInteger(tasks) && tasks > 0).toBe(true);
+      // What the kernel enforces on that control group.
+      const group = `/sys/fs/cgroup${limits.ControlGroup}`;
+      expect(readFileSync(`${group}/memory.max`, "utf8").trim()).toBe(String(max));
+      expect(readFileSync(`${group}/memory.high`, "utf8").trim()).toBe(String(high));
+      expect(readFileSync(`${group}/pids.max`, "utf8").trim()).toBe(String(tasks));
+    } finally {
+      await h.fetchAs(PERSONAS.alice, `/api/terminals/${id}`, { method: "DELETE" });
+    }
+  }, 60000);
+
+  test("a refused value in the root helper's configuration stops its check with a plain sentence", () => {
+    // Product rule: person_limits values are checked by the broker itself; a refused one makes `check` exit 1 with one sentence (scripts/broker/deckterm-broker, person_limits).
+    const original = readFileSync(BROKER_CONFIG, "utf8");
+    const bad = JSON.parse(original);
+    bad.person_limits = { ...bad.person_limits, MemoryMax: "50 percent" };
+    const dir = mkdtempSync(join(tmpdir(), "dk-limits-"));
+    const badFile = join(dir, "bad.json");
+    const keptFile = join(dir, "kept.json");
+    writeFileSync(badFile, JSON.stringify(bad, null, 2));
+    writeFileSync(keptFile, original);
+    let code: number | null = 0;
+    let stderr = "";
+    try {
+      sudo("install", "-o", "root", "-g", "root", "-m", "0644", badFile, BROKER_CONFIG);
+      try {
+        execFileSync("sudo", ["-n", BROKER_BIN, "check"], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch (err) {
+        code = (err as { status: number | null }).status;
+        stderr = String((err as { stderr: unknown }).stderr ?? "");
+      }
+    } finally {
+      sudo("install", "-o", "root", "-g", "root", "-m", "0644", keptFile, BROKER_CONFIG);
+      rmSync(dir, { recursive: true, force: true });
+    }
+    expect(code).toBe(1);
+    expect(stderr).toContain(
+      'person_limits: MemoryMax must be infinity, a percentage of the machine\'s memory from 1% to 100%, or a size of at least 64M such as 8G; found "50 percent"',
+    );
+    expect(readFileSync(BROKER_CONFIG, "utf8")).toBe(original);
+    expect(sudo(BROKER_BIN, "check")).toBe("ok\n");
+  });
+});
+
+// ---------------------------------------------------------------------------
 // 17 · Phase B — tunnel actors are untrusted in isolation mode
 // ---------------------------------------------------------------------------
 describe("phase B: tunnel actors denied", () => {

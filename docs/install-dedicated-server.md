@@ -504,6 +504,53 @@ which features are unavailable under it, and what survives a restart:
 Run only one DeckTerm with isolation on per machine: the root helper names each
 person's tmux unit by their user id, not by DeckTerm instance.
 
+### Limits per person
+
+So that one colleague cannot take the whole server, the root helper puts
+everything it starts for a person (their tmux server and terminals, file
+operations, git and search) into one systemd group of that person's own, the
+slice `deckterm-u<uid>.slice`, and sets limits on it. They are set only here, in
+`/etc/deckterm/broker.json`, in the `person_limits` block; a person, the service
+account and the browser cannot change them. The installer writes these defaults
+on a first install and keeps your block when it runs again:
+
+```json
+"person_limits": {
+  "CPUWeight": 100,
+  "MemoryHigh": "40%",
+  "MemoryMax": "50%",
+  "TasksMax": "10%",
+  "OOMPolicy": "continue"
+}
+```
+
+- `CPUWeight`: each person's share of the CPU when it is busy (1 to 10000; equal
+  values give equal shares; an idle CPU is still free to use).
+- `MemoryHigh`: above this a person's programs are slowed down and memory is
+  taken back from them first. `MemoryMax`: the hard ceiling; past it the kernel
+  ends one of their programs. Either is a percentage of the machine's memory, a
+  size such as `8G` (at least `64M`), or `infinity`.
+- `MemorySwapMax` (not in the defaults): most swap per person, a size such as
+  `2G`, `0` for none, or `infinity`.
+- `TasksMax`: most processes and threads per person, a percentage of the
+  system's limit, a number from 16 to 4194304, or `infinity`.
+- `OOMPolicy`: `continue` (only the program that ran out of memory ends; the
+  person's other terminals keep running) or `stop`. It needs systemd 253 or newer
+  (Ubuntu 24.04 has 255); on an older systemd remove the line.
+
+After a change, run `sudo /usr/local/lib/deckterm/deckterm-broker check`: it
+refuses a value it does not accept with one sentence that names it, and then
+every request is refused too (and DeckTerm, with isolation on, refuses its next
+start) until the value is fixed. A new value is set on a person's slice the next
+time anything of theirs starts, and from then on it holds for everything of
+theirs that is already running in that slice. To lift one limit, set it to
+`"infinity"`; without the block the root helper uses no person slice at all, as
+before this release. The Setup panel's doctor shows, for owners and
+administrators, what systemd has in force for each person who has something
+running, and warns about a person's tmux server that still runs without them (one
+started by an older root helper gets them when it next starts). A GPU cannot be
+limited this way. Background: `docs/security-model.md`, section 9.8.
+
 ### After every upgrade
 
 The root helper is installed outside the release, so an upgrade does not change

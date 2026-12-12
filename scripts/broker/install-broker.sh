@@ -45,12 +45,22 @@ install -o root -g root -m 0755 "$SRC_DIR/deckterm-capture" "$LIB_DIR/deckterm-c
 install -o root -g root -m 0755 "$SRC_DIR/deckterm-fs-helper" "$LIB_DIR/deckterm-fs-helper"
 
 # 3. Config → root:root 0644, with service_uid pinned to the real account.
+# Everything comes from this release's copy, except the per-person limits
+# ("person_limits", docs/install-dedicated-server.md): an installed block is
+# the administrator's choice and is kept as it is; a first install gets the
+# release's defaults. The broker's check below refuses a bad block.
 install -d -o root -g root -m 0755 "$ETC_DIR"
 python3 - "$SRC_DIR/broker.json" "$ETC_DIR/broker.json" "$SERVICE_UID" "$NAMESPACE" <<'PY'
-import json, sys
+import json, os, sys
 src, dst, service_uid, namespace = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
 with open(src) as fh:
     cfg = json.load(fh)
+installed = None
+if os.path.isfile(dst):
+    with open(dst) as fh:
+        installed = json.load(fh)
+if isinstance(installed, dict) and "person_limits" in installed:
+    cfg["person_limits"] = installed["person_limits"]
 cfg["service_uid"] = service_uid
 cfg["namespace"] = namespace
 with open(dst, "w") as fh:

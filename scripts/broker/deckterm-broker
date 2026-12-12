@@ -1495,18 +1495,236 @@ SCOPE_STOP_PROPERTIES = (
 UNDO_STOP_TIMEOUT_SEC = 10
 
 
-def systemd_run_scope(cfg, unit, profile, token):
+# --------------------------------------------------------------------------
+# Per-person limits (audit M7; design
+# docs/plans/2026-12-12-per-person-limits-design.md). Every scope the broker
+# starts for a person goes into that person's own slice,
+# deckterm-u<uid>.slice (inside deckterm.slice), and the slice gets the
+# limits of the root-owned configuration's "person_limits" block, so they
+# bound everything the person runs through DeckTerm at once, however many
+# sessions they open. The broker checks every value itself against a fixed
+# list of property names and forms and sends only its own spelling of it;
+# nothing the server sends names a slice or a limit. Without the block the
+# broker starts scopes exactly as before (no slice, no limits).
+# --------------------------------------------------------------------------
+
+# The properties that go on the person's slice, in the order they are sent.
+# A property missing from the block is sent as "lifted" (CPUWeight as 100,
+# the kernel's own default), so removing a value takes effect at the next
+# start.
+PERSON_SLICE_PROPERTIES = (
+    ("CPUWeight", "100"),
+    ("MemoryHigh", "infinity"),
+    ("MemoryMax", "infinity"),
+    ("MemorySwapMax", "infinity"),
+    ("TasksMax", "infinity"),
+)
+# The properties that go on each of the person's scopes (a slice has no OOM
+# policy): what systemd does to the scope after the kernel ended one of its
+# programs for lack of memory.
+PERSON_SCOPE_PROPERTIES = ("OOMPolicy",)
+PERSON_LIMITS_TIMEOUT_S = 3
+# Scopes honour OOMPolicy= since systemd 253; an older systemd-run refuses it.
+SCOPE_OOM_POLICY_SINCE = 253
+# Profile properties that would undo the person's limits without a word.
+PROFILE_PROPERTIES_RESERVED = ("Slice", "OOMPolicy")
+
+_LIMIT_PERCENT_RE = re.compile(r"([1-9][0-9]{0,2})%")
+_LIMIT_SIZE_RE = re.compile(r"(0|[1-9][0-9]{0,15})([KMGT]?)")
+_LIMIT_NUMBER_RE = re.compile(r"[1-9][0-9]{0,9}")
+_SIZE_UNITS = {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}
+_MEMORY_MIN_BYTES = 64 * 1024 ** 2
+_TASKS_MIN, _TASKS_MAX = 16, 4194304
+
+
+def person_slice_unit(uid):
+    return "deckterm-u%d.slice" % int(uid)
+
+
+def _shown(value):
+    text = json.dumps(value)
+    return text if len(text) <= 60 else text[:57] + "..."
+
+
+def _limit_whole(value):
+    """A whole number from a JSON number or a plain decimal string, else
+    None (a bool, a float, a sign, spaces or leading zeros are refused)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and _LIMIT_NUMBER_RE.fullmatch(value):
+        return int(value)
+    return None
+
+
+def _limit_percent(value):
+    if isinstance(value, str):
+        m = _LIMIT_PERCENT_RE.fullmatch(value)
+        if m and 1 <= int(m.group(1)) <= 100:
+            return int(m.group(1))
+    return None
+
+
+def _limit_size(value):
+    """(canonical text, bytes) for a size: a whole number of bytes (JSON
+    number or string) or a whole number with K, M, G or T; else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return (str(value), value) if value >= 0 else None
+    if isinstance(value, str):
+        m = _LIMIT_SIZE_RE.fullmatch(value)
+        if m:
+            n = int(m.group(1))
+            return "%d%s" % (n, m.group(2)), n * _SIZE_UNITS[m.group(2)]
+    return None
+
+
+def _limit_memory(key, value, code):
+    """MemoryHigh, MemoryMax: ("infinity" | ("%", n) | ("bytes", n), text)."""
+    if value == "infinity":
+        return None, "infinity"
+    pct = _limit_percent(value)
+    if pct is not None:
+        return ("%", pct), "%d%%" % pct
+    size = _limit_size(value)
+    if size is not None and size[1] >= _MEMORY_MIN_BYTES:
+        return ("bytes", size[1]), size[0]
+    die("person_limits: %s must be infinity, a percentage of the machine's "
+        "memory from 1%% to 100%%, or a size of at least 64M such as 8G; "
+        "found %s" % (key, _shown(value)), code=code)
+
+
+def person_limits(cfg, code=71):
+    """The checked "person_limits" block: None when the configuration has
+    none, else {"slice": [[name, text], ...], "scope": [[name, text], ...]}
+    with every value in the broker's own spelling. A refused value stops the
+    broker with one sentence that names it (exit `code`)."""
+    if "person_limits" not in cfg:
+        return None
+    block = cfg["person_limits"]
+    if not isinstance(block, dict):
+        die("person_limits must be an object of property names and values; "
+            "found %s" % _shown(block), code=code)
+    allowed = [name for name, _ in PERSON_SLICE_PROPERTIES] + list(PERSON_SCOPE_PROPERTIES)
+    for key in block:
+        if key not in allowed:
+            die("person_limits: %s is not a property the broker sets; allowed: %s"
+                % (_shown(key), ", ".join(allowed)), code=code)
+    slice_props = []
+    memory = {}
+    for name, lifted in PERSON_SLICE_PROPERTIES:
+        if name not in block:
+            slice_props.append([name, lifted])
+            continue
+        value = block[name]
+        if name == "CPUWeight":
+            n = _limit_whole(value)
+            if n is None or not 1 <= n <= 10000:
+                die("person_limits: CPUWeight must be a whole number from 1 to "
+                    "10000; found %s" % _shown(value), code=code)
+            text = str(n)
+        elif name in ("MemoryHigh", "MemoryMax"):
+            memory[name], text = _limit_memory(name, value, code)
+        elif name == "MemorySwapMax":
+            size = None if value == "infinity" else _limit_size(value)
+            if value != "infinity" and size is None:
+                die("person_limits: MemorySwapMax must be infinity or a size such "
+                    "as 2G (0 for no swap); found %s" % _shown(value), code=code)
+            text = "infinity" if size is None else size[0]
+        else:  # TasksMax
+            pct = _limit_percent(value)
+            n = None if pct is not None or value == "infinity" else _limit_whole(value)
+            if value == "infinity":
+                text = "infinity"
+            elif pct is not None:
+                text = "%d%%" % pct
+            elif n is not None and _TASKS_MIN <= n <= _TASKS_MAX:
+                text = str(n)
+            else:
+                die("person_limits: TasksMax must be infinity, a percentage of "
+                    "the system's process limit from 1%% to 100%%, or a whole "
+                    "number from %d to %d; found %s"
+                    % (_TASKS_MIN, _TASKS_MAX, _shown(value)), code=code)
+        slice_props.append([name, text])
+    high, top = memory.get("MemoryHigh"), memory.get("MemoryMax")
+    if high and top and high[0] == top[0] and high[1] > top[1]:
+        die("person_limits: MemoryHigh (%s) is above MemoryMax (%s); the "
+            "slow-down must start at or below the ceiling"
+            % (dict(slice_props)["MemoryHigh"], dict(slice_props)["MemoryMax"]),
+            code=code)
+    scope_props = []
+    if "OOMPolicy" in block:
+        if block["OOMPolicy"] not in ("continue", "stop"):
+            die("person_limits: OOMPolicy must be continue or stop; found %s"
+                % _shown(block["OOMPolicy"]), code=code)
+        scope_props.append(["OOMPolicy", block["OOMPolicy"]])
+    profiles = cfg.get("profiles", {})
+    if isinstance(profiles, dict):
+        for pname in sorted(profiles):
+            pprops = profiles[pname].get("properties", {}) if isinstance(profiles[pname], dict) else {}
+            for reserved in PROFILE_PROPERTIES_RESERVED:
+                if isinstance(pprops, dict) and reserved in pprops:
+                    die("person_limits: profile %s sets %s in its properties, "
+                        "which would undo the person's limits; remove it"
+                        % (_shown(pname), reserved), code=code)
+    return {"slice": slice_props, "scope": scope_props}
+
+
+def apply_person_limits(cfg, uid, limits):
+    """Set the person's slice limits before a scope starts in it. --runtime:
+    kept in /run until the next reboot, like the sessions themselves. A
+    failure or a timeout refuses the request: nothing runs without its
+    limits."""
+    unit = person_slice_unit(uid)
+    argv = [systemctl_path(cfg), "set-property", "--runtime", unit] + [
+        "%s=%s" % (name, text) for name, text in limits["slice"]]
+    rc, _ = _run_limited(argv, PERSON_LIMITS_TIMEOUT_S)
+    if rc is None:
+        die("person_limits_not_applied: systemctl set-property %s did not "
+            "finish within %d s; nothing was started"
+            % (unit, PERSON_LIMITS_TIMEOUT_S))
+    if rc != 0:
+        die("person_limits_not_applied: systemctl set-property %s exited %d; "
+            "nothing was started" % (unit, rc))
+
+
+def check_scope_oom_policy_supported(cfg):
+    """check only: an OOMPolicy for scopes needs systemd 253 or newer."""
+    rc, out = _run_limited([systemctl_path(cfg), "--version"],
+                           SYSTEMCTL_QUERY_TIMEOUT_S)
+    m = re.match(r"systemd ([0-9]{1,6})\b", out or "") if rc == 0 else None
+    if m is None:
+        die("person_limits: OOMPolicy needs systemd %d or newer, and the version "
+            "could not be read (systemctl --version)" % SCOPE_OOM_POLICY_SINCE,
+            code=1)
+    if int(m.group(1)) < SCOPE_OOM_POLICY_SINCE:
+        die("person_limits: OOMPolicy needs systemd %d or newer, and this host "
+            "has systemd %s; remove OOMPolicy from person_limits in %s"
+            % (SCOPE_OOM_POLICY_SINCE, m.group(1), CONFIG_PATH), code=1)
+
+
+def systemd_run_scope(cfg, unit, profile, token, person=None):
+    """The systemd-run command for one scope. `person`: (uid, checked
+    person_limits) when the configuration has the block; the scope then
+    starts in the person's slice with the block's scope properties."""
     props = []
     for key, val in profile.get("properties", {}).items():
         props += ["--property=%s=%s" % (key, val)]
     runtime_max = profile.get("runtime_max_sec")
     if runtime_max:
         props += ["--property=RuntimeMaxSec=%s" % runtime_max]
+    placement = []
+    if person is not None:
+        uid, limits = person
+        placement = ["--slice=%s" % person_slice_unit(uid)]
+        props += ["--property=%s=%s" % (name, text) for name, text in limits["scope"]]
     props += list(SCOPE_STOP_PROPERTIES)
     return [
         systemd_run_path(cfg), "--scope", "--collect", "--quiet",
         "--unit=%s" % unit,
-    ] + props + ["--", SELF_PATH, "__drop", "--token", token]
+    ] + placement + props + ["--", SELF_PATH, "__drop", "--token", token]
 
 
 def undo_controlled_start(cfg, unit):
@@ -1542,6 +1760,10 @@ def do_spawn(cfg, args, is_exec):
         die("--cwd must be absolute")
     profile = get_profile(cfg, args.profile)
     kind = profile.get("kind")
+    # Per-person limits (M7): checked before anything else happens; set on
+    # the person's slice right before the first scope of this request starts.
+    limits = person_limits(cfg)
+    person = None if limits is None else (pw.pw_uid, limits)
     # A granted folder that git, search or the file helper acts on for the
     # person is resolved by the trusted walk (resolve_granted_path): a link on
     # its path is followed only when nobody but root or the person could have
@@ -1656,8 +1878,10 @@ def do_spawn(cfg, args, is_exec):
         _log(verb="exec" if is_exec else "spawn", session=args.session,
              uid=pw.pw_uid, username=pw.pw_name, profile=args.profile,
              unit=unit, verdict="allow")
-        return systemd_run_scope(cfg, unit, profile, token)
+        return systemd_run_scope(cfg, unit, profile, token, person)
 
+    if person is not None:
+        apply_person_limits(cfg, pw.pw_uid, limits)
     cmd = prepare(unit, starts_server)
     if not wants_server:
         os.execv(cmd[0], cmd)  # absolute path; replace self; scope runs on our stdio
@@ -2558,6 +2782,10 @@ def do_check(cfg, as_json=False):
         int(cfg["service_uid"])
     except (KeyError, ValueError):
         die("config missing/invalid service_uid", code=1)
+    # Per-person limits (M7): a refused value stops check with its sentence.
+    limits = person_limits(cfg, code=1)
+    if limits is not None and limits["scope"]:
+        check_scope_oom_policy_supported(cfg)
     _registry_ready(cfg)
     if as_json:
         # Same checks as plain `check`; the answer adds only facts about this

@@ -9,6 +9,13 @@
   "log_path": "/var/log/deckterm-broker.log",
   "capture_root": "/var/lib/deckterm/capture",
   "capture_helper": "/usr/local/lib/deckterm/deckterm-capture",
+  "person_limits": {
+    "CPUWeight": 100,
+    "MemoryHigh": "40%",
+    "MemoryMax": "50%",
+    "TasksMax": "10%",
+    "OOMPolicy": "continue"
+  },
   "protected_paths": [
     "/usr/local/lib/deckterm/deckterm-broker",
     "/etc/deckterm",
