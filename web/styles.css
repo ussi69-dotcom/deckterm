@@ -4,21 +4,21 @@
 :root {
   /* Design tokens of the session-signals look
      (docs/plans/2026-12-12-session-signals-look-design.md, section 2.1).
-     Tokens that a rule reads (directly or through an older name below) hold
-     today's values; tokens nothing reads yet hold their final values.
-     web/design-tokens.test.js keeps both tables. */
+     Surfaces, borders, text, scrim and the primary button hold their final
+     values (slice 2); the state colours and the font still hold today's
+     values until their slices. web/design-tokens.test.js keeps the table. */
 
   /* Surfaces, borders and text */
-  --surface-0: #0d1117;
-  --surface-1: #161b22;
-  --surface-2: #21262d;
-  --surface-3: #30363d;
+  --surface-0: #0e1016;
+  --surface-1: #12141b;
+  --surface-2: #1a1d27;
+  --surface-3: #232735;
   --border-subtle: #1f2330;
-  --border: #30363d;
+  --border: #343a4d;
   --border-strong: #484f58;
-  --text: #c9d1d9;
-  --secondary: #8b949e;
-  --muted: #6e7681;
+  --text: #e4e7ef;
+  --secondary: #9aa1b2;
+  --muted: #8992a7;
 
   /* States, focus, scrim and the primary button */
   --needs: #f5a524;
@@ -28,9 +28,10 @@
   --offline: #a4a8ba;
   --focus: #58a6ff;
   --scrim: rgb(3 5 10 / 0.64);
-  --primary-fill: #238636;
-  --primary-fill-hover: #2ea043;
-  --primary-ink: #fff;
+  /* The light primary button: text-coloured fill, dark ink. */
+  --primary-fill: var(--text);
+  --primary-fill-hover: var(--secondary);
+  --primary-ink: var(--surface-0);
 
   /* Type (size/line height). --font-mono is defined in slice 7, not here:
      rules already read it with a fallback that is on screen today. */
@@ -155,12 +156,8 @@ body {
   justify-content: center;
   gap: 6px;
   padding: 8px 16px;
-  background: linear-gradient(
-    135deg,
-    var(--btn-green) 0%,
-    var(--btn-green-hover) 100%
-  );
-  color: #fff;
+  background: var(--primary-fill);
+  color: var(--primary-ink);
   border: none;
   border-radius: 8px;
   font-size: 13px;
@@ -171,11 +168,7 @@ body {
 }
 
 .btn:hover {
-  background: linear-gradient(
-    135deg,
-    var(--btn-green-hover) 0%,
-    var(--accent-green) 100%
-  );
+  background: var(--primary-fill-hover);
   box-shadow: 0 4px 8px rgba(0, 0, 0, 0.3);
   transform: translateY(-1px);
 }
@@ -186,7 +179,7 @@ body {
 }
 
 .btn-primary {
-  background: var(--btn-green);
+  background: var(--primary-fill);
 }
 
 .btn-new {
@@ -2084,7 +2077,7 @@ body.touch-input-mode .xterm .composition-view.active {
   right: 0;
   bottom: 0;
   top: var(--toolbar-overlay-offset);
-  background: rgba(3, 7, 12, 0.58);
+  background: var(--scrim);
   pointer-events: auto;
 }
 
@@ -2590,7 +2583,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .task-panel-backdrop {
   position: absolute;
   inset: var(--toolbar-overlay-offset) 0 0 0;
-  background: rgba(3, 7, 12, 0.54);
+  background: var(--scrim);
   pointer-events: auto;
 }
 
@@ -3136,7 +3129,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-panel-backdrop {
   position: absolute;
   inset: var(--toolbar-overlay-offset) 0 0 0;
-  background: rgba(3, 7, 12, 0.54);
+  background: var(--scrim);
   pointer-events: auto;
 }
 
@@ -4134,7 +4127,7 @@ body.touch-input-mode .xterm .composition-view.active {
   align-items: flex-start;
   justify-content: center;
   padding: clamp(24px, 8vh, 80px) 16px 24px;
-  background: rgba(3, 7, 12, 0.5);
+  background: var(--scrim);
   backdrop-filter: blur(6px);
 }
 
@@ -4466,7 +4459,7 @@ body.touch-input-mode .xterm .composition-view.active {
   left: 0;
   right: 0;
   bottom: 0;
-  background: rgba(0, 0, 0, 0.7);
+  background: var(--scrim);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -5504,7 +5497,7 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
     display: block;
     position: absolute;
     inset: 0;
-    background: rgba(3, 7, 12, 0.7);
+    background: var(--scrim);
   }
 
   .file-explorer-shell {
@@ -5627,7 +5620,7 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
     height: var(--app-vvh, 100dvh);
     align-items: flex-start;
     padding: 0;
-    background: rgba(3, 7, 12, 0.7);
+    background: var(--scrim);
   }
 
   .command-palette-panel {
@@ -5884,7 +5877,7 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
   background: var(--btn-green);
   border: none;
   border-radius: 4px;
-  color: white;
+  color: var(--primary-ink);
   font-size: 11px;
   font-weight: 500;
   cursor: pointer;
@@ -6174,7 +6167,7 @@ body.chrome-mobile .toast-dismiss {
 .compose-sheet-backdrop {
   position: absolute;
   inset: 0;
-  background: rgba(3, 7, 12, 0.6);
+  background: var(--scrim);
 }
 
 .compose-sheet-panel {
@@ -6317,7 +6310,7 @@ body.chrome-mobile .toast-dismiss {
 .compose-sheet-btn-primary {
   border-color: var(--btn-green);
   background: var(--btn-green);
-  color: #fff;
+  color: var(--primary-ink);
 }
 
 .compose-sheet-btn-primary:hover:not(:disabled),
@@ -6657,7 +6650,7 @@ body.chrome-mobile .compose-sheet-history-item {
   background: var(--btn-green);
   border: none;
   border-radius: 6px;
-  color: white;
+  color: var(--primary-ink);
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
@@ -9375,7 +9368,7 @@ body.ide-mode #workspace-area {
   border: none;
   border-radius: 4px;
   background: var(--btn-green);
-  color: #fff;
+  color: var(--primary-ink);
   cursor: pointer;
   padding: 5px 10px;
   font-size: 13px;
@@ -9899,7 +9892,7 @@ body.ide-mode #workspace-area {
   border: 1px solid rgba(63, 185, 80, 0.4);
   border-radius: 6px;
   background: var(--btn-green, #238636);
-  color: #fff;
+  color: var(--primary-ink);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -11529,7 +11522,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 .settings-sheet-backdrop {
   position: absolute;
   inset: 0;
-  background: rgba(3, 7, 12, 0.7);
+  background: var(--scrim);
 }
 
 .settings-sheet-shell {
