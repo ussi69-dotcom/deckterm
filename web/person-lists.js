@@ -10,9 +10,14 @@
 // key names onto those two settings keys.
 //
 // importBrowserListsOnce moves what the browser held before this change into
-// the signed-in person's lists, once: it merges, saves, and only after the
-// save succeeded removes the old local storage keys, so the browser's lists go
-// to one person only (whoever opens DeckTerm first in this browser).
+// the signed-in person's lists, once: it runs only when the settings store
+// knows whose settings it holds (a successful load), merges, saves, and only
+// after the save succeeded removes the old local storage keys, so the
+// browser's lists go to one person only (whoever opens DeckTerm first in this
+// browser). A save that met another person rejects, so nothing is removed
+// then. Saved commands the bounds refuse are not dropped silently: they are
+// kept aside under NOT_IMPORTED_COMMANDS_KEY (never read by the page again)
+// and counted in the result.
 //
 // Several tabs or devices of one person: every write sends only its change.
 // setItem compares the list it is given with the list the store holds and
@@ -32,6 +37,9 @@ const LEGACY_BROWSER_LIST_KEYS = Object.freeze({
   "deckterm-saved-commands": "palette.savedCommands",
   "deckterm.recentWorkspaces.v1": "workspace.recentFolders",
 });
+
+// Where the import keeps the saved commands it could not import.
+const NOT_IMPORTED_COMMANDS_KEY = "deckterm-saved-commands.not-imported.v1";
 
 const PERSON_LIST_BOUNDS = Object.freeze({
   savedCommands: 100,
@@ -212,12 +220,54 @@ function mergeLists(settingsKey, own, imported) {
   return normalizeRecentFolders([...mine, ...added]);
 }
 
+// The browser's old saved commands as entries with a name and a command
+// (trimmed), whatever their length; anything else is not a command at all.
+function legacyCommandEntries(parsed) {
+  if (!Array.isArray(parsed)) return [];
+  const out = [];
+  for (const entry of parsed) {
+    if (!isPlainObject(entry)) continue;
+    const name = typeof entry.name === "string" ? entry.name.trim() : "";
+    const command = typeof entry.command === "string" ? entry.command.trim() : "";
+    if (name && command) out.push({ name, command });
+  }
+  return out;
+}
+
+function keepAside(storage, entries) {
+  if (!entries.length) return;
+  let previous = [];
+  try {
+    const parsed = JSON.parse(storage.getItem(NOT_IMPORTED_COMMANDS_KEY) || "[]");
+    if (Array.isArray(parsed)) previous = parsed;
+  } catch {
+    previous = [];
+  }
+  const names = new Set(entries.map((entry) => entry.name));
+  const kept = [...previous.filter((entry) => !names.has(entry?.name)), ...entries];
+  try {
+    storage.setItem(NOT_IMPORTED_COMMANDS_KEY, JSON.stringify(kept));
+  } catch {
+    // Quota: the count in the result still tells the person.
+  }
+}
+
 // One-time import of the browser's old lists into the signed-in person's
-// settings. Resolves to the old key names that were imported and removed; a
-// failed save removes nothing, and the next page load tries again.
+// settings. Resolves to { imported: old key names imported and removed,
+// notImported: how many saved commands were kept aside, waiting: true when
+// the store does not know its owner yet }. A failed save removes nothing,
+// and the next page load tries again.
 async function importBrowserListsOnce(storage, store) {
-  if (!storage || !store) return [];
+  const result = { imported: [], notImported: 0, waiting: false };
+  if (!storage || !store) return result;
+  // Only for a known person: after a failed load the store does not know
+  // whose settings it holds, and the import waits for the next page load.
+  if (!store.owner) {
+    result.waiting = true;
+    return result;
+  }
   const found = [];
+  let legacyCommands = [];
   for (const [name, settingsKey] of Object.entries(LEGACY_BROWSER_LIST_KEYS)) {
     const raw = readLegacy(storage, name);
     if (raw === null || raw === undefined) continue;
@@ -228,6 +278,7 @@ async function importBrowserListsOnce(storage, store) {
     } catch {
       continue; // unreadable: nothing to import, the key is removed below
     }
+    if (settingsKey === "palette.savedCommands") legacyCommands = legacyCommandEntries(parsed);
     const own = store.get(settingsKey, undefined);
     const merged = mergeLists(settingsKey, own, parsed);
     if (JSON.stringify(merged) !== JSON.stringify(own ?? [])) {
@@ -238,12 +289,20 @@ async function importBrowserListsOnce(storage, store) {
       );
     }
   }
-  if (!found.length) return [];
+  if (!found.length) return result;
   try {
     await store.flush();
   } catch {
-    return [];
+    return result;
   }
+  // The flush resolved: everything pending was saved for this store's owner
+  // (an owner change rejects). What the saved list does not hold by name was
+  // refused by the bounds or cut by the count or size limit.
+  const saved = new Set(
+    normalizeSavedCommands(store.get("palette.savedCommands", [])).map((entry) => entry.name),
+  );
+  const left = legacyCommands.filter((entry) => !saved.has(entry.name));
+  keepAside(storage, left);
   for (const name of found) {
     try {
       storage.removeItem(name);
@@ -251,11 +310,14 @@ async function importBrowserListsOnce(storage, store) {
       // A key that cannot be removed is imported again (merged, no duplicates).
     }
   }
-  return found;
+  result.imported = found;
+  result.notImported = left.length;
+  return result;
 }
 
 const PersonLists = {
   LEGACY_BROWSER_LIST_KEYS,
+  NOT_IMPORTED_COMMANDS_KEY,
   PERSON_LIST_BOUNDS,
   normalizeSavedCommands,
   normalizeRecentFolders,

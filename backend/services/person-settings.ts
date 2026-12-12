@@ -21,7 +21,7 @@ import {
   getE2ERunIdFromActorId,
   type DeckTermActor,
 } from "./foundation-actors";
-import { getUserSettings, resolveUserForActor, setUserSettings } from "./foundation-state";
+import { resolveUserForActor } from "./foundation-state";
 
 export type SettingsOwner =
   | {
@@ -147,10 +147,24 @@ export function carryOverLoginSettings(
   return run();
 }
 
-function readPersonSettings(db: Database, personId: string): Record<string, unknown> {
-  const rows = db
+/** The owner's stored rows as JSON text; a person's old rows are carried
+ * over first. */
+export function readSettingsRows(
+  db: Database,
+  owner: SettingsOwner,
+): Array<{ key: string; value_json: string }> {
+  if (owner.kind === "login") {
+    return db
+      .query("SELECT key, value_json FROM user_settings WHERE user_id = ?")
+      .all(owner.loginKey) as Array<{ key: string; value_json: string }>;
+  }
+  carryOverLoginSettings(db, owner);
+  return db
     .query("SELECT key, value_json FROM person_settings WHERE person_id = ?")
-    .all(personId) as Array<{ key: string; value_json: string }>;
+    .all(owner.personId) as Array<{ key: string; value_json: string }>;
+}
+
+function parseRows(rows: Array<{ key: string; value_json: string }>): Record<string, unknown> {
   const settings: Record<string, unknown> = {};
   for (const row of rows) {
     try {
@@ -167,43 +181,95 @@ export function readSettings(
   db: Database,
   owner: SettingsOwner,
 ): Record<string, unknown> {
-  if (owner.kind === "login") return getUserSettings(db, owner.loginKey);
-  carryOverLoginSettings(db, owner);
-  return readPersonSettings(db, owner.personId);
+  return parseRows(readSettingsRows(db, owner));
 }
+
+/** A short fingerprint of a stored value's JSON text. */
+function versionOf(valueJson: string): string {
+  return createHash("sha256").update(valueJson).digest("hex").slice(0, 16);
+}
+
+/**
+ * The version of each of the two lists that has a stored value. The page
+ * sends back what it read as `expect`, and a write made on a list that has
+ * changed since is refused (see writeSettings).
+ */
+export function settingsVersions(
+  rows: Array<{ key: string; value_json: string }>,
+): Record<string, string> {
+  const versions: Record<string, string> = {};
+  for (const row of rows) {
+    if (row.key === SAVED_COMMANDS_SETTING || row.key === RECENT_FOLDERS_SETTING) {
+      versions[row.key] = versionOf(row.value_json);
+    }
+  }
+  return versions;
+}
+
+/** Null when `expect` of a PUT is acceptable (absent, or an object naming
+ * only the two lists, each with a version string or null); else a reason. */
+export function validateSettingsExpect(expectValue: unknown): string | null {
+  if (expectValue === undefined) return null;
+  if (!expectValue || typeof expectValue !== "object" || Array.isArray(expectValue)) {
+    return "expect must be an object";
+  }
+  for (const [key, value] of Object.entries(expectValue)) {
+    if (key !== SAVED_COMMANDS_SETTING && key !== RECENT_FOLDERS_SETTING) {
+      return `expect may name only ${SAVED_COMMANDS_SETTING} and ${RECENT_FOLDERS_SETTING}`;
+    }
+    if (value !== null && typeof value !== "string") {
+      return "an expected version is text or null";
+    }
+  }
+  return null;
+}
+
+export type WriteSettingsResult = { ok: true } | { ok: false; reason: "settings_changed" };
 
 /**
  * Merges entries into the owner's settings (null deletes a key). A person's
  * old rows are carried over first, so a later carry-over can never shadow or
  * undo this write.
+ *
+ * `expectVersions` (key -> version, or null for "no value"): when a stored
+ * list's version differs, nothing of this call is written and the result is
+ * `settings_changed`. The compare and the writes run in one synchronous
+ * transaction, so no other write can come between them.
  */
 export function writeSettings(
   db: Database,
   owner: SettingsOwner,
   entries: Record<string, unknown>,
   now: Date = new Date(),
-): void {
-  if (owner.kind === "login") {
-    setUserSettings(db, owner.loginKey, entries, now);
-    return;
-  }
-  carryOverLoginSettings(db, owner, now);
+  expectVersions: Record<string, string | null> = {},
+): WriteSettingsResult {
+  if (owner.kind === "person") carryOverLoginSettings(db, owner, now);
   const timestamp = now.toISOString();
+  const table = owner.kind === "person" ? "person_settings" : "user_settings";
+  const idColumn = owner.kind === "person" ? "person_id" : "user_id";
+  const id = owner.kind === "person" ? owner.personId : owner.loginKey;
+  const current = db.query(
+    `SELECT value_json FROM ${table} WHERE ${idColumn} = ? AND key = ?`,
+  );
   const upsert = db.query(
-    `INSERT INTO person_settings (person_id, key, value_json, updated_at)
+    `INSERT INTO ${table} (${idColumn}, key, value_json, updated_at)
      VALUES (?, ?, ?, ?)
-     ON CONFLICT(person_id, key) DO UPDATE SET
+     ON CONFLICT(${idColumn}, key) DO UPDATE SET
        value_json = excluded.value_json,
        updated_at = excluded.updated_at`,
   );
-  const remove = db.query(
-    "DELETE FROM person_settings WHERE person_id = ? AND key = ?",
-  );
-  db.transaction(() => {
-    for (const [key, value] of Object.entries(entries)) {
-      if (value === null) remove.run(owner.personId, key);
-      else upsert.run(owner.personId, key, JSON.stringify(value), timestamp);
+  const remove = db.query(`DELETE FROM ${table} WHERE ${idColumn} = ? AND key = ?`);
+  return db.transaction((): WriteSettingsResult => {
+    for (const [key, expected] of Object.entries(expectVersions)) {
+      const row = current.get(id, key) as { value_json: string } | null;
+      const actual = row ? versionOf(row.value_json) : null;
+      if (actual !== expected) return { ok: false, reason: "settings_changed" };
     }
+    for (const [key, value] of Object.entries(entries)) {
+      if (value === null) remove.run(id, key);
+      else upsert.run(id, key, JSON.stringify(value), timestamp);
+    }
+    return { ok: true };
   })();
 }
 

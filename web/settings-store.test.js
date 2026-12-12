@@ -334,58 +334,174 @@ test("the offline copy's saved commands and recent folders are left out in a tab
   expect(store.get("workspace.recentFolders")).toBeUndefined();
 });
 
-// Fix round 1: a load the server REFUSED (401 or 403) means this browser is
-// not signed in as that person now: the lists stay out and both tags go, even
-// when they match. A load that got no answer, or a 5xx, may still use them.
-function taggedCopy() {
-  const storage = createFakeStorage();
-  storage.setItem(
-    "deckterm.settings.cache.v1",
-    JSON.stringify({
-      "dock.height": 30,
-      "palette.savedCommands": [{ name: "deploy", command: "git push" }],
-    }),
-  );
-  storage.setItem("deckterm.settings.cache.owner.v1", "tag-ann");
-  const tab = createFakeStorage();
-  tab.setItem("deckterm.settings.owner.v1", "tag-ann");
-  return { storage, tab };
+// Fix round 2: the browser's offline copy never holds the two lists, and the
+// store keeps the owner tag in memory only.
+const LIST = "palette.savedCommands";
+const FOLDERS = "workspace.recentFolders";
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), { status });
 }
 
-test("a refused load (401 or 403) leaves the lists out and drops both tags", async () => {
-  for (const status of [401, 403]) {
-    const { storage, tab } = taggedCopy();
-    const store = createSettingsStore({
-      fetchImpl: async () => new Response("{}", { status }),
-      storage,
-      tabStorage: tab,
-      scheduler: createFakeScheduler(),
-    });
-    await store.load();
-    expect(store.get("dock.height")).toBe(30);
-    expect(store.get("palette.savedCommands")).toBeUndefined();
-    expect(storage.getItem("deckterm.settings.cache.owner.v1")).toBeNull();
-    expect(tab.getItem("deckterm.settings.owner.v1")).toBeNull();
-  }
+test("the browser copy never holds the lists, whatever is loaded or written", async () => {
+  const storage = createFakeStorage();
+  const store = createSettingsStore({
+    fetchImpl: async () =>
+      jsonResponse({
+        settings: { "dock.height": 30, [LIST]: [{ name: "a", command: "x" }], [FOLDERS]: [] },
+        owner: "tag-ann",
+      }),
+    storage,
+    scheduler: createFakeScheduler(),
+  });
+  await store.load();
+  expect(store.get(LIST)).toEqual([{ name: "a", command: "x" }]);
+  const copy = () => JSON.parse(storage.getItem("deckterm.settings.cache.v1"));
+  expect(copy()).toEqual({ "dock.height": 30 });
+  store.setRebased(LIST, [{ name: "b", command: "y" }], (list) => list);
+  store.set(FOLDERS, [{ cwd: "/a", label: "a", lastUsedAt: 1 }]);
+  store.set("dock.height", 31);
+  expect(copy()).toEqual({ "dock.height": 31 });
+  expect(storage.getItem("deckterm.settings.cache.owner.v1")).toBeNull();
 });
 
-test("a load that got a 5xx or no answer keeps the lists of a matching tab", async () => {
+test("an old copy that holds the lists never yields them, even with matching tags", async () => {
   for (const fetchImpl of [
-    async () => new Response("{}", { status: 503 }),
+    async () => jsonResponse({}, 503),
     async () => {
       throw new Error("network down");
     },
   ]) {
-    const { storage, tab } = taggedCopy();
+    const storage = createFakeStorage();
+    storage.setItem(
+      "deckterm.settings.cache.v1",
+      JSON.stringify({ "dock.height": 30, [LIST]: [{ name: "deploy", command: "git push" }] }),
+    );
+    storage.setItem("deckterm.settings.cache.owner.v1", "tag-ann");
+    const tab = createFakeStorage();
+    tab.setItem("deckterm.settings.owner.v1", "tag-ann");
+    const store = createSettingsStore({ fetchImpl, storage, tabStorage: tab, scheduler: createFakeScheduler() });
+    await store.load();
+    expect(store.get("dock.height")).toBe(30);
+    expect(store.get(LIST)).toBeUndefined();
+    expect(store.owner).toBeNull();
+  }
+});
+
+test("every PUT carries the owner the store read; a failed load learns it from the flush's read", async () => {
+  const puts = [];
+  let loadFails = false;
+  const fetchImpl = async (url, options = {}) => {
+    if ((options.method || "GET") === "PUT") {
+      puts.push(JSON.parse(options.body));
+      return jsonResponse({ settings: {}, owner: "tag-ann", versions: {} });
+    }
+    if (loadFails) throw new Error("network down");
+    return jsonResponse({ settings: {}, owner: "tag-ann", versions: {} });
+  };
+  const store = createSettingsStore({ fetchImpl, storage: createFakeStorage(), scheduler: createFakeScheduler() });
+  await store.load();
+  expect(store.owner).toBe("tag-ann");
+  store.set("dock.height", 1);
+  await store.flush();
+  expect(puts.at(-1).owner).toBe("tag-ann");
+
+  loadFails = true;
+  const late = createSettingsStore({ fetchImpl, storage: createFakeStorage(), scheduler: createFakeScheduler() });
+  await late.load();
+  expect(late.owner).toBeNull();
+  loadFails = false;
+  late.setRebased(LIST, [{ name: "a", command: "x" }], (list) => [...(list || []), { name: "a", command: "x" }]);
+  await late.flush();
+  expect(late.owner).toBe("tag-ann");
+  expect(puts.at(-1).owner).toBe("tag-ann");
+  expect(puts.at(-1).expect).toEqual({ [LIST]: null });
+});
+
+test("a refused load (401 or 403) drops the queued list changes: nobody is signed in", async () => {
+  for (const status of [401, 403]) {
+    const requests = [];
     const store = createSettingsStore({
-      fetchImpl,
-      storage,
-      tabStorage: tab,
+      fetchImpl: async (url, options = {}) => {
+        requests.push(options.method || "GET");
+        return jsonResponse({}, status);
+      },
+      storage: createFakeStorage(),
       scheduler: createFakeScheduler(),
     });
+    store.setRebased(LIST, [{ name: "a", command: "x" }], (list) => [...(list || []), { name: "a", command: "x" }]);
     await store.load();
-    expect(store.get("palette.savedCommands")).toEqual([
-      { name: "deploy", command: "git push" },
-    ]);
+    expect(store.get(LIST)).toBeUndefined();
+    requests.length = 0;
+    await store.flush();
+    expect(requests).toEqual([]);
   }
+});
+
+// A fake server for one person with versions and a held PUT.
+function versionedServer(initial = {}) {
+  const settings = { ...initial };
+  const puts = [];
+  let held = null;
+  const answer = () =>
+    jsonResponse({
+      settings: structuredClone(settings),
+      owner: "tag-ann",
+      versions: Object.fromEntries(
+        [LIST, FOLDERS].filter((k) => k in settings).map((k) => [k, JSON.stringify(settings[k])]),
+      ),
+    });
+  return {
+    settings,
+    puts,
+    holdNextPut() {
+      held = { arrived: null, gate: null };
+      held.arrived = new Promise((r) => (held.arrive = r));
+      held.gate = new Promise((r) => (held.release = r));
+      return held;
+    },
+    fetchImpl: async (url, options = {}) => {
+      if ((options.method || "GET") !== "PUT") return answer();
+      const body = JSON.parse(options.body);
+      puts.push(body);
+      if (held) {
+        const h = held;
+        held = null;
+        h.arrive();
+        await h.gate;
+      }
+      for (const [k, v] of Object.entries(body.settings)) {
+        if (v === null) delete settings[k];
+        else settings[k] = v;
+      }
+      return answer();
+    },
+  };
+}
+
+test("the same change function queued again during a flush is not taken out with its first enqueue", async () => {
+  const server = versionedServer({ [LIST]: [] });
+  const store = createSettingsStore({ fetchImpl: server.fetchImpl, storage: createFakeStorage(), scheduler: createFakeScheduler() });
+  await store.load();
+  const addX = (list) => [...(list || []), { name: `x${(list || []).length}`, command: "x" }];
+  store.setRebased(LIST, addX([]), addX);
+  const held = server.holdNextPut();
+  const flushing = store.flush();
+  await held.arrived;
+  store.setRebased(LIST, [{ name: "stale", command: "copy" }], addX);
+  held.release();
+  await flushing;
+  await store.flush();
+  expect(server.settings[LIST].map((e) => e.name)).toEqual(["x0", "x1"]);
+});
+
+test("a whole-value set() pending under a later change is kept as the first step", async () => {
+  const server = versionedServer({ [LIST]: [{ name: "a", command: "x" }, { name: "b", command: "y" }] });
+  const store = createSettingsStore({ fetchImpl: server.fetchImpl, storage: createFakeStorage(), scheduler: createFakeScheduler() });
+  await store.load();
+  store.set(LIST, null);
+  const addC = (list) => [...(list || []), { name: "c", command: "z" }];
+  store.setRebased(LIST, addC([]), addC);
+  await store.flush();
+  expect(server.settings[LIST]).toEqual([{ name: "c", command: "z" }]);
 });

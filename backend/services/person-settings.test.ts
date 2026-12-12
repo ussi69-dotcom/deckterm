@@ -15,7 +15,9 @@ import {
   carryOverLoginSettings,
   PERSON_LIST_LIMITS,
   readSettings,
+  readSettingsRows,
   resolveSettingsOwner,
+  settingsVersions,
   settingsOwnerTag,
   validatePersonListSetting,
   writeSettings,
@@ -345,4 +347,29 @@ test("saved commands and recent folders are bounded and shaped; other keys are n
   expect(ok("workspace.recentFolders", [{ ...folder, lastUsedAt: Number.NaN }])).not.toBeNull();
   expect(ok("workspace.recentFolders", [{ ...folder, extra: 1 }])).not.toBeNull();
   expect(ok("workspace.recentFolders", "x")).not.toBeNull();
+});
+
+test("a write whose expected list version is stale writes none of its keys, for a person and for a login", async () => {
+  const db = await freshDb();
+  addUser(db, "owner@example.com");
+  const person = resolveSettingsOwner(db, tunnel("owner@example.com"), {});
+  const login = { kind: "login" as const, loginKey: "nobody@example.com" };
+  for (const owner of [person, login]) {
+    expect(writeSettings(db, owner, { "palette.savedCommands": [{ name: "a", command: "x" }] })).toEqual({ ok: true });
+    const version = settingsVersions(readSettingsRows(db, owner))["palette.savedCommands"];
+    expect(typeof version).toBe("string");
+    const refused = writeSettings(
+      db,
+      owner,
+      { "palette.savedCommands": [], "dock.height": 3 },
+      new Date(),
+      { "palette.savedCommands": null },
+    );
+    expect(refused).toEqual({ ok: false, reason: "settings_changed" });
+    expect(readSettings(db, owner)).toEqual({ "palette.savedCommands": [{ name: "a", command: "x" }] });
+    expect(
+      writeSettings(db, owner, { "dock.height": 3 }, new Date(), { "palette.savedCommands": version }),
+    ).toEqual({ ok: true });
+    expect(readSettings(db, owner)["dock.height"]).toBe(3);
+  }
 });

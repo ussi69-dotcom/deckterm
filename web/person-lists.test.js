@@ -136,7 +136,9 @@ test("two people on one browser do not see each other's saved commands or recent
   expect(browser.getItem(LEGACY_RECENT)).toBeNull();
 });
 
-test("offline, the browser copy shows the lists only in a tab of the person they belong to", async () => {
+// Fix round 2 (replaces the two round-0 offline tests): the browser copy never
+// holds the lists, so no tab gets them while the server cannot be reached.
+test("offline, no tab gets the lists from the browser copy; ordinary settings still come from it", async () => {
   const server = createFakeServer();
   const browser = createFakeStorage();
   const annTab = createFakeStorage();
@@ -144,33 +146,14 @@ test("offline, the browser copy shows the lists only in a tab of the person they
   ann.commands.save("deploy", "git push");
   ann.store.set("dock.height", 40);
   await ann.store.flush();
+  expect(browser.getItem("deckterm.settings.cache.v1")).not.toContain("deploy");
 
   server.setDown(true);
-  // A new tab on the same browser while the server cannot be reached: we
-  // cannot tell who is at the keyboard, so the lists are left out; ordinary
-  // settings are used from the copy as before.
-  const unknown = await openTab({ server, who: "ben", browser, tab: createFakeStorage() });
-  expect(unknown.commands.list()).toEqual([]);
-  expect(unknown.store.get("palette.savedCommands")).toBeUndefined();
-  expect(unknown.store.get("dock.height")).toBe(40);
-
-  // A list that tab writes is never offered to anybody offline later, not
-  // even to the person whose tab last loaded from the server.
-  unknown.commands.save("ben-secret", "echo hi");
-  const annOffline = await openTab({ server, who: "ann", browser, tab: annTab });
-  expect(annOffline.commands.list()).toEqual([]);
-});
-
-test("offline, the same person's tab keeps its lists", async () => {
-  const server = createFakeServer();
-  const browser = createFakeStorage();
-  const annTab = createFakeStorage();
-  const ann = await openTab({ server, who: "ann", browser, tab: annTab });
-  ann.commands.save("deploy", "git push");
-  await ann.store.flush();
-  server.setDown(true);
-  const reloaded = await openTab({ server, who: "ann", browser, tab: annTab });
-  expect(reloaded.commands.list()).toEqual([{ name: "deploy", command: "git push" }]);
+  for (const tab of [createFakeStorage(), annTab]) {
+    const offline = await openTab({ server, who: "ann", browser, tab });
+    expect(offline.commands.list()).toEqual([]);
+    expect(offline.store.get("dock.height")).toBe(40);
+  }
 });
 
 test("the import merges into the person's lists, keeps their own entry on a clash, and waits for the save", async () => {
@@ -283,15 +266,27 @@ function createSyncServer() {
   let down = false;
   let heldGet = null;
   let heldPut = null;
+  let conflictPuts = 0;
   const settingsOf = (who) => {
     if (!people.has(who)) people.set(who, {});
     return people.get(who);
   };
+  const versionsOf = (who) =>
+    Object.fromEntries(
+      ["palette.savedCommands", "workspace.recentFolders"]
+        .filter((key) => key in settingsOf(who))
+        .map((key) => [key, JSON.stringify(settingsOf(who)[key])]),
+    );
   const answer = (who) =>
     new Response(
-      JSON.stringify({ settings: structuredClone(settingsOf(who)), owner: `tag-${who}` }),
+      JSON.stringify({
+        settings: structuredClone(settingsOf(who)),
+        owner: `tag-${who}`,
+        versions: versionsOf(who),
+      }),
       { status: 200 },
     );
+  const refuse = (reason) => new Response(JSON.stringify({ error: reason, reason }), { status: 409 });
   return {
     settingsOf,
     requests,
@@ -300,6 +295,10 @@ function createSyncServer() {
     },
     set down(value) {
       down = value;
+    },
+    // The next n PUTs answer 409 settings_changed (another tab won the race).
+    set conflictPuts(value) {
+      conflictPuts = value;
     },
     holdNextGet() {
       heldGet = deferred();
@@ -323,7 +322,19 @@ function createSyncServer() {
             held.arrived.resolve();
             await held.gate.promise;
           }
-          const entries = JSON.parse(options.body).settings;
+          const body = JSON.parse(options.body);
+          if (body.owner !== undefined && body.owner !== `tag-${who}`) {
+            return refuse("settings_owner_changed");
+          }
+          if (conflictPuts > 0) {
+            conflictPuts -= 1;
+            return refuse("settings_changed");
+          }
+          const versions = versionsOf(who);
+          for (const [key, expected] of Object.entries(body.expect || {})) {
+            if ((versions[key] ?? null) !== expected) return refuse("settings_changed");
+          }
+          const entries = body.settings;
           const settings = settingsOf(who);
           for (const [key, value] of Object.entries(entries)) {
             if (value === null) delete settings[key];
@@ -349,11 +360,16 @@ function syncTab(server, who, { browser = createFakeStorage(), tab = createFakeS
     storage: browser,
     tabStorage: tab,
     scheduler: createFakeScheduler(),
+    onOwnerChanged: () => {
+      ownerChanges.count += 1;
+    },
   });
+  const ownerChanges = { count: 0 };
   const lists = createSettingsListStorage(store);
   return {
     store,
     browser,
+    ownerChanges,
     commands: createSavedCommandsStore(lists),
     recent: () => loadRecentWorkspaceEntries(lists),
     saveRecent: (entries) => saveRecentWorkspaceEntries(lists, entries),
@@ -507,7 +523,9 @@ test("8: a write made while a flush is in flight is kept and sent next, on top o
   expect(names(server.settingsOf("ann")["palette.savedCommands"])).toEqual(["elsewhere", "first", "old", "second"]);
 });
 
-test("9: a stale tab after another person signed in on the browser writes none of its lists into that person's account", async () => {
+// Rewritten in fix round 2: the tab now stops for good instead of taking the
+// other person's lists.
+test("9: a stale tab after another person signed in writes nothing into that account, any key, and stops", async () => {
   const server = createSyncServer();
   server.settingsOf("ann")["palette.savedCommands"] = [cmd("ann-cmd")];
   server.settingsOf("ben")["palette.savedCommands"] = [cmd("ben-cmd")];
@@ -518,13 +536,53 @@ test("9: a stale tab after another person signed in on the browser writes none o
   signedIn = "ben";
   t.commands.save("leak", "secret of ann");
   t.store.set("dock.height", 40);
-  await t.store.flush();
-  expect(server.settingsOf("ben")["palette.savedCommands"]).toEqual([cmd("ben-cmd")]);
-  expect(names(t.commands.list())).toEqual(["ben-cmd"]);
+  const error = await t.store.flush().then(() => null, (e) => e);
+  expect(error?.code).toBe("settings_owner_changed");
+  expect(server.settingsOf("ben")).toEqual({ "palette.savedCommands": [cmd("ben-cmd")] });
   expect(server.settingsOf("ann")["palette.savedCommands"]).toEqual([cmd("ann-cmd")]);
+  expect(t.commands.list()).toEqual([]);
+  expect(t.ownerChanges.count).toBe(1);
+  // Every later flush rejects the same way without a request.
+  server.requests.length = 0;
+  t.store.set("dock.height", 41);
+  const again = await t.store.flush().then(() => null, (e) => e);
+  expect(again?.code).toBe("settings_owner_changed");
+  expect(server.requests).toEqual([]);
+  expect(t.ownerChanges.count).toBe(1);
 });
 
-test("10: the browser-list import after a failed load does not wipe the server list", async () => {
+test("9b: a PUT the server refuses as another owner's also stops the tab", async () => {
+  const server = createSyncServer();
+  let signedIn = "ann";
+  const t = syncTab(server, "ann", { whoFn: () => signedIn });
+  await t.store.load();
+  t.store.set("dock.height", 40); // no list: the flush does not read first
+  signedIn = "ben";
+  const error = await t.store.flush().then(() => null, (e) => e);
+  expect(error?.code).toBe("settings_owner_changed");
+  expect(server.settingsOf("ben")).toEqual({});
+  expect(t.ownerChanges.count).toBe(1);
+});
+
+test("9c: a later load that answers for another person stops the tab", async () => {
+  const server = createSyncServer();
+  server.settingsOf("ann")["palette.savedCommands"] = [cmd("ann-cmd")];
+  let signedIn = "ann";
+  const t = syncTab(server, "ann", { whoFn: () => signedIn });
+  await t.store.load();
+  t.commands.save("pending", "run pending");
+  signedIn = "ben";
+  await t.store.load();
+  expect(t.ownerChanges.count).toBe(1);
+  expect(t.commands.list()).toEqual([]);
+  const error = await t.store.flush().then(() => null, (e) => e);
+  expect(error?.code).toBe("settings_owner_changed");
+  expect(server.settingsOf("ben")).toEqual({});
+});
+
+// Rewritten in fix round 2: the import waits for a page load that knows its
+// owner, then merges without wiping.
+test("10: the browser-list import waits after a failed load, and later merges without wiping", async () => {
   const server = createSyncServer();
   server.settingsOf("ann")["palette.savedCommands"] = [cmd("server-cmd")];
   const browser = createFakeStorage({
@@ -534,7 +592,16 @@ test("10: the browser-list import after a failed load does not wipe the server l
   server.down = true;
   await t.store.load();
   server.down = false;
-  await importBrowserListsOnce(browser, t.store);
+  server.requests.length = 0;
+  const waited = await importBrowserListsOnce(browser, t.store);
+  expect(waited.imported).toEqual([]);
+  expect(server.requests).toEqual([]);
+  expect(browser.getItem("deckterm-saved-commands")).not.toBeNull();
+
+  const next = syncTab(server, "ann", { browser });
+  await next.store.load();
+  const done = await importBrowserListsOnce(browser, next.store);
+  expect(done.imported).toEqual(["deckterm-saved-commands"]);
   expect(names(server.settingsOf("ann")["palette.savedCommands"])).toEqual(["browser-cmd", "server-cmd"]);
   expect(browser.getItem("deckterm-saved-commands")).toBeNull();
 });
@@ -568,4 +635,80 @@ test("the list bounds are the same on the server, in person-lists.js and in the 
   expect(SAVED_COMMANDS_LIMITS.nameLength).toBe(PERSON_LIST_LIMITS.commandNameLength);
   expect(SAVED_COMMANDS_LIMITS.commandLength).toBe(PERSON_LIST_LIMITS.commandLength);
   expect(SAVED_COMMANDS_LIMITS.totalBytes).toBe(SETTINGS_MAX_VALUE_BYTES);
+});
+
+// ── Fix round 2: the server's check, retries, the import ────────────────────
+
+test("the true two-tab race: both read [X], A saves, B's PUT is refused, B re-reads and the server ends with all three", async () => {
+  const server = createSyncServer();
+  server.settingsOf("ann")["palette.savedCommands"] = [cmd("X")];
+  const a = syncTab(server, "ann");
+  const b = syncTab(server, "ann");
+  await a.store.load();
+  await b.store.load();
+  a.commands.save("A", "run A");
+  b.commands.save("B", "run B");
+  const held = server.holdNextPut();
+  const bFlush = b.store.flush();
+  await held.arrived.promise; // B has read [X] and sent its PUT
+  await a.store.flush(); // A reads [X] and saves [A, X]
+  held.gate.resolve();
+  await bFlush;
+  expect(names(server.settingsOf("ann")["palette.savedCommands"])).toEqual(["A", "B", "X"]);
+  expect(server.requests.filter((m) => m === "PUT").length).toBe(3);
+});
+
+test("three conflicts in a row fail the flush and keep the change queued for the next one", async () => {
+  const server = createSyncServer();
+  server.settingsOf("ann")["palette.savedCommands"] = [cmd("old")];
+  const t = syncTab(server, "ann");
+  await t.store.load();
+  t.commands.save("x", "run x");
+  server.conflictPuts = 3;
+  server.requests.length = 0;
+  await expect(t.store.flush()).rejects.toThrow();
+  expect(server.requests.filter((m) => m === "PUT").length).toBe(3);
+  expect(names(server.settingsOf("ann")["palette.savedCommands"])).toEqual(["old"]);
+  server.settingsOf("ann")["palette.savedCommands"].push(cmd("y"));
+  await t.store.flush();
+  expect(names(server.settingsOf("ann")["palette.savedCommands"])).toEqual(["old", "x", "y"]);
+});
+
+test("the import keeps the browser's lists when its save met another person", async () => {
+  const server = createSyncServer();
+  const browser = createFakeStorage({
+    "deckterm-saved-commands": JSON.stringify([cmd("browser-cmd")]),
+  });
+  let signedIn = "ann";
+  const t = syncTab(server, "ann", { browser, whoFn: () => signedIn });
+  await t.store.load();
+  signedIn = "ben";
+  const result = await importBrowserListsOnce(browser, t.store);
+  expect(result.imported).toEqual([]);
+  expect(browser.getItem("deckterm-saved-commands")).not.toBeNull();
+  expect(server.settingsOf("ben")).toEqual({});
+});
+
+test("the import keeps aside and counts the saved commands it could not import", async () => {
+  const server = createSyncServer();
+  const many = Array.from({ length: 99 }, (_, i) => cmd(`s${String(i).padStart(2, "0")}`, "ls"));
+  server.settingsOf("ann")["palette.savedCommands"] = many;
+  const browser = createFakeStorage({
+    "deckterm-saved-commands": JSON.stringify([
+      cmd("fits", "ls"),
+      cmd("n".repeat(121), "ls"),
+      cmd("long", "x".repeat(2001)),
+      cmd("zz-cut", "ls"),
+    ]),
+  });
+  const t = syncTab(server, "ann", { browser });
+  await t.store.load();
+  const result = await importBrowserListsOnce(browser, t.store);
+  expect(result.notImported).toBe(3);
+  const stored = names(server.settingsOf("ann")["palette.savedCommands"]);
+  expect(stored.length).toBe(100);
+  expect(stored).toContain("fits");
+  const aside = JSON.parse(browser.getItem("deckterm-saved-commands.not-imported.v1"));
+  expect(aside.map((entry) => entry.name).sort()).toEqual(["long", "n".repeat(121), "zz-cut"].sort());
+  expect(browser.getItem("deckterm-saved-commands")).toBeNull();
 });

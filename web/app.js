@@ -6316,7 +6316,10 @@ class TerminalManager {
     this.tileManager = new TileManager(this.container);
     // Server-side actor-scoped settings (window layout, dock, prefs). The
     // load races nothing: window/dock consumers await settingsReady first.
-    this.settingsStore = window.SettingsStore?.createSettingsStore?.() || null;
+    this.settingsStore =
+      window.SettingsStore?.createSettingsStore?.({
+        onOwnerChanged: () => this.showSettingsOwnerChanged(),
+      }) || null;
     // Load server-side settings, then run the one-time legacy-localStorage
     // migration BEFORE any consumer reads, so canonical keys are populated and
     // consumers never need a legacy fallback. The migrated flag is only set
@@ -9172,11 +9175,36 @@ class TerminalManager {
   // person (old local storage keys) into the signed-in person's settings. The
   // old keys are removed only after the save succeeded, so they go to one
   // person only; a failed save leaves them for the next page load.
+  // It runs only when the settings store knows whose settings it holds (a
+  // successful load); otherwise it waits for the next page load.
   async importBrowserLists() {
     const lists = window.PersonLists;
     const storage = typeof localStorage !== "undefined" ? localStorage : null;
     if (!lists?.importBrowserListsOnce || !this.settingsStore || !storage) return;
-    await lists.importBrowserListsOnce(storage, this.settingsStore);
+    if (!this.settingsStore.owner) return;
+    const result = await lists.importBrowserListsOnce(storage, this.settingsStore);
+    const left = Number(result?.notImported) || 0;
+    if (left > 0) {
+      const limits = lists.PERSON_LIST_BOUNDS || {};
+      this.notify({
+        key: "saved-commands-not-imported",
+        kind: "warning",
+        title: "Some saved commands were not moved to your account",
+        body: `${left} saved ${left === 1 ? "command was" : "commands were"} too long or over the limit (a name up to ${limits.commandNameLength} characters, a command up to ${limits.commandLength}, at most ${limits.savedCommands} commands). ${left === 1 ? "It is" : "They are"} still in this browser but no longer shown.`,
+      });
+    }
+  }
+
+  // The settings store found that this browser is now signed in as someone
+  // else: this page saves nothing more. One notice with a Reload action.
+  showSettingsOwnerChanged() {
+    this.notify({
+      key: "settings-owner-changed",
+      kind: "warning",
+      title: "Signed in as someone else",
+      body: "This browser is now signed in as another person, so this page no longer saves your changes. Reload the page to go on.",
+      actions: [{ label: "Reload", run: () => window.location.reload() }],
+    });
   }
 
   initSettingsRuntime() {

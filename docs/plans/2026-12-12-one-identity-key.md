@@ -73,3 +73,20 @@ Found while reading that round and fixed with it: an empty list given over a non
 treated as "clear all" for saved commands too, so removing the only command a stale tab knew
 emptied the server's list, commands saved elsewhere included. "Clear all" now applies to recent
 folders only (test 11 in `web/person-lists.test.js`, seen failing first).
+
+## Fix round 2: the offline copy, the owner, the server's check
+
+After the outside review of round 1 (design 2.4, 2.5 and 2.6):
+
+| File | Change |
+|---|---|
+| `backend/services/person-settings.ts` | `readSettingsRows`, `settingsVersions` (a 16-character SHA-256 fingerprint of each list's stored JSON), `validateSettingsExpect`; `writeSettings` takes the expected versions and compares and writes in one synchronous transaction, answering `settings_changed` without writing anything when a list changed. |
+| `backend/server.ts` | GET and PUT answer with `versions`; a PUT may carry `owner` (another owner's tag: 409 `settings_owner_changed`) and `expect` (only the two lists, a version or null; anything else 400; a stale one 409 `settings_changed`); nothing of a refused request is written. |
+| `web/access-denied.js` | A plain sentence for each of the two new reasons. |
+| `web/settings-store.js` | The offline copy never holds the lists (left out on write and on read); the two tag keys and the `tabStorage` option are gone; the owner tag lives in memory (`store.owner`), is sent with every PUT, and `expect` with every list write; up to three attempts on `settings_changed`; an owner change drops everything pending and queued, removes the lists, calls `onOwnerChanged` once and makes every flush reject with code `settings_owner_changed` without a request; a refused load drops queued list changes; queue entries are distinct per enqueue; a pending whole-value `set()` stays the first step under a later change. |
+| `web/person-lists.js` | The import runs only for a store that knows its owner, answers `{ imported, notImported, waiting }`, and keeps saved commands it could not import under `deckterm-saved-commands.not-imported.v1`. |
+| `web/app.js` | One notice with a Reload action when another person signed in; one notice with the count and the limits when saved commands could not be imported; the import waits for a known owner. |
+
+Tests: HTTP (`backend/foundation-person-settings.test.ts` +1): another owner's tag is refused and writes nothing, a matching `expect` writes, a stale one (a version or null) writes none of the request's keys, a bad `expect` or `owner` is 400, answers carry `versions`. Database (`backend/services/person-settings.test.ts` +1): a stale expected version writes none of the keys, for a person and for a login. Store (`web/settings-store.test.js`, the two round-1 tag tests replaced by six): the copy never holds the lists; an old copy that holds them yields nothing, tags or not; every PUT carries the owner and a failed load learns it from the flush's read; a refused load drops queued list changes; the same function queued twice; a pending `set(key, null)` under a later change. Lists (`web/person-lists.test.js`): two round-0 offline tests replaced by one, tests 9 and 10 rewritten for the new behaviour, and new: 9b and 9c (owner change through a PUT refusal and through a later load), the two-tab race with held requests, three conflicts in a row, the import after a save that met another person, the import's kept-aside count.
+
+Two assumptions written down as limits (design 2.6): login keys come from the identity edge, never from a user; no tombstones for a key deleted before a second login is first used.

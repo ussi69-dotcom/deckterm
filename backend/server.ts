@@ -134,10 +134,13 @@ import { createCpuUsageMeter } from "./services/cpu-usage";
 import { ATTENTION_SEEN_KEY, mergeSeenMaps } from "./services/attention-seen";
 import {
   readSettings,
+  readSettingsRows,
   resolveSettingsOwner,
   SETTINGS_MAX_VALUE_BYTES,
   settingsOwnerTag,
+  settingsVersions,
   validatePersonListSetting,
+  validateSettingsExpect,
   writeSettings,
   type SettingsOwner,
 } from "./services/person-settings";
@@ -16608,21 +16611,34 @@ export function createWebApp(
   const settingsIdentityConflict = (c: any) =>
     c.json({ error: "Identity conflict", reason: "identity_conflict" }, 403);
 
+  // The answer of GET and PUT: the settings, the owner tag (the page keeps
+  // it in memory and sends it with every PUT) and the versions of the two
+  // lists (the page sends them back as `expect` with a list write).
+  const settingsAnswer = (c: any, db: FoundationState["db"], owner: SettingsOwner) => {
+    const rows = readSettingsRows(db, owner);
+    return c.json({
+      settings: readSettings(db, owner),
+      owner: settingsOwnerTag(owner),
+      versions: settingsVersions(rows),
+    });
+  };
+
   // GET /api/settings — the person's UI settings (windows layout, dock,
-  // prefs, saved commands, recent folders) and an opaque owner tag the page
-  // stores next to its offline copy (web/settings-store.js).
+  // prefs, saved commands, recent folders), the owner tag and list versions.
   app.get("/api/settings", async (c) => {
     const found = await settingsOwnerFor(c);
     if (!found.ok) return settingsIdentityConflict(c);
-    return c.json({
-      settings: readSettings(found.db, found.owner),
-      owner: settingsOwnerTag(found.owner),
-    });
+    return settingsAnswer(c, found.db, found.owner);
   });
 
-  // PUT /api/settings { settings: { key: value | null } } — merge semantics,
-  // null deletes a key. Values are opaque JSON owned by the frontend; only
-  // the saved-commands and recent-folders lists have a checked shape.
+  // PUT /api/settings { settings: { key: value | null }, owner?, expect? } —
+  // merge semantics, null deletes a key. Values are opaque JSON owned by the
+  // frontend; only the saved-commands and recent-folders lists have a checked
+  // shape. `owner`: the tag the page read; another owner's tag (someone else
+  // signed in on this browser since) is refused with 409
+  // settings_owner_changed. `expect`: { list key: version | null } from the
+  // page's last read; a list changed since is refused with 409
+  // settings_changed. Either way nothing of the request is written.
   app.put("/api/settings", async (c) => {
     // Refuse an unauthenticated request (401) before its body is read.
     getCurrentActor(c);
@@ -16631,6 +16647,13 @@ export function createWebApp(
     if (!entries || typeof entries !== "object" || Array.isArray(entries)) {
       return c.json({ error: "settings object required" }, 400);
     }
+    const ownerClaim = (body as { owner?: unknown }).owner;
+    if (ownerClaim !== undefined && typeof ownerClaim !== "string") {
+      return c.json({ error: "owner must be text" }, 400);
+    }
+    const expectValue = (body as { expect?: unknown }).expect;
+    const expectProblem = validateSettingsExpect(expectValue);
+    if (expectProblem) return c.json({ error: expectProblem }, 400);
     const record = entries as Record<string, unknown>;
     const keys = Object.keys(record);
     if (keys.length > SETTINGS_MAX_KEYS) {
@@ -16662,6 +16685,15 @@ export function createWebApp(
     }
     const found = await settingsOwnerFor(c);
     if (!found.ok) return settingsIdentityConflict(c);
+    if (ownerClaim !== undefined && ownerClaim !== settingsOwnerTag(found.owner)) {
+      return c.json(
+        {
+          error: "This page was loaded for someone else; nothing was saved",
+          reason: "settings_owner_changed",
+        },
+        409,
+      );
+    }
     // `attention.seen` merges per id by max against the stored value, so a
     // stale page cannot undo another device's "seen" (null still deletes).
     if (
@@ -16673,11 +16705,23 @@ export function createWebApp(
         record[ATTENTION_SEEN_KEY],
       );
     }
-    writeSettings(found.db, found.owner, record);
-    return c.json({
-      settings: readSettings(found.db, found.owner),
-      owner: settingsOwnerTag(found.owner),
-    });
+    const written = writeSettings(
+      found.db,
+      found.owner,
+      record,
+      new Date(),
+      (expectValue as Record<string, string | null> | undefined) ?? {},
+    );
+    if (!written.ok) {
+      return c.json(
+        {
+          error: "The settings changed since this page read them; nothing was saved",
+          reason: "settings_changed",
+        },
+        409,
+      );
+    }
+    return settingsAnswer(c, found.db, found.owner);
   });
 
   // Which registered roots may the resolved actor see exactly (all of them,

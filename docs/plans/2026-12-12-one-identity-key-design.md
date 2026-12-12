@@ -191,15 +191,22 @@ a login that resolves to nobody are never copied anywhere.
   into the signed-in person's lists (the person's own entries win on a name or folder clash),
   the merge is saved, and only after the save succeeded the two old local storage keys are
   removed. So the browser's lists go to exactly one person: whoever opens DeckTerm first in that
-  browser after the upgrade (today that person already sees them). A failed save keeps the old
-  keys and the import runs again next time.
-- The browser copy that remains is the settings client's existing offline copy. It now records
-  whose copy it is: the server sends an opaque `owner` tag (a hash of the settings key) with
-  every settings answer; the client stores it next to the copy and in the tab's session storage.
-  When the server cannot be reached, the copy's saved commands and recent folders are used only
-  if the copy's tag equals the tag this tab last received; otherwise they are left out (the other
-  cached settings are used as today). A successful load always replaces the whole copy with the
-  signed-in person's settings.
+  browser after the upgrade (today that person already sees them). The import runs only when the
+  settings store knows whose settings it holds (a successful load); after a failed load it waits
+  for the next page load. A failed save, or a save that met another person, keeps the old keys and
+  the import runs again next time. Saved commands the bounds refuse (a name over 120 or a command
+  over 2000 characters, or cut by the count or size limit) are not dropped silently: they are kept
+  in one browser key, `deckterm-saved-commands.not-imported.v1`, that the page never reads again,
+  and the page says how many with the two limits.
+- The browser's offline copy of the settings (`deckterm.settings.cache.v1`) never holds the two
+  lists: they are left out when the copy is written and when it is read (an older copy that still
+  holds them yields nothing). Offline the lists are of no use anyway (a saved command needs a
+  terminal, a recent folder the server). After a failed load the lists are absent until a flush or
+  a reload brings them.
+- The owner tag: the server sends an opaque `owner` tag (a hash of the settings key) with every
+  settings answer. The store keeps it in memory only: from its successful load, or after a failed
+  load from the first successful read a flush makes. Every PUT carries it, and the server refuses a
+  PUT whose tag is not the resolved owner's (409 `settings_owner_changed`, nothing written).
 
 ### 2.5 Several tabs and devices of one person
 
@@ -215,25 +222,44 @@ Every tab or device holds the lists it loaded, so a tab never writes its whole c
   another tab. The one-time import is such a change too: the browser's old
   entries merged into the server's list, the person's own entry winning.
 - Before a flush sends a list (or any person-private key), the store reads the server and sends the
-  queued changes applied, in order, to the server's list as it is then. If that read fails, nothing
-  is sent and everything stays queued. A change made while a flush is in flight is applied on top
+  queued changes applied, in order, to the server's list as it is then, with `expect`: the list
+  versions of that read (a short fingerprint of the stored JSON, sent in every GET and PUT answer as
+  `versions`). The server compares them with what it holds and writes in one synchronous
+  transaction; a list changed in between (another tab saved first) is refused with 409
+  `settings_changed` and nothing of the request is written. The store then reads again, applies its
+  changes again and sends again, at most three attempts in one flush; after that the flush fails and
+  everything stays queued. If the read fails, nothing is sent and everything stays queued. Each
+  queued change is its own entry, so the same change function queued twice counts twice, and a
+  whole value `set()` still pending when a change is queued on top stays the first step (a delete
+  followed by an add keeps the delete). A change made while a flush is in flight is applied on top
   of what that flush saved and sent by the next one. A change made before the first load finished
   is applied to the loaded list.
 - What wins: on a name or folder both tabs changed, the change saved last wins; every other entry
   either tab added, changed or removed is kept. A plain `set()` of a list key is still a
   whole-value overwrite and drops that key's queued changes (the page does not use it for lists).
-- If the read before a flush answers for another person than the tab's last answer (someone else
-  signed in on this browser), the tab's queued and pending lists are dropped, the tab takes that
-  person's lists from the server, and nothing of the old lists is written.
-- A load the server refused (401 or 403) leaves the lists out of the offline copy and drops both
-  tags; only a load that got no answer or a 5xx may use them from the copy under the tag rule.
+- A stale tab after another person signed in on this browser: when the flush's read, a PUT answer
+  (409 `settings_owner_changed`) or a later load names another owner than the store's, the store
+  drops everything the tab has pending and queued (all keys), removes the two lists from its cache,
+  and stops: that flush and every later one reject with the code `settings_owner_changed` without a
+  request. The page shows one notice with a Reload action. Nothing of the old person reaches the
+  new person's account, whatever the key.
+- A load the server refused (401 or 403) drops queued list changes: nobody is signed in.
 - Limit: when a change applied to a server list that grew meanwhile passes the bounds (100 commands
   or 16 KB, 10 folders), the list is cut to the bounds: for saved commands the alphabetically last
   entries go, for recent folders the oldest.
 - The bounds are written three times (server, `web/person-lists.js`, `web/palette-providers.js`);
   a unit test fails when they differ.
 
-### 2.6 What a person or an administrator notices
+### 2.6 Two assumptions, written down as limits
+
+- A login key is issued by the identity edge (the Cloudflare Access token's subject, the edge's
+  e-mail header, the company sign-in session's person id) and is never chosen by a user. That is
+  why "all rows when the login key is the person's id" cannot hand over rows another login wrote.
+- No tombstones: a key a person deleted before they first use a second login comes back from that
+  second login's old rows when it is carried over (the neighbouring case, "the login used first
+  wins a key both had", is in 2.2).
+
+### 2.7 What a person or an administrator notices
 
 - Settings, saved commands and recent folders follow the person across logins and browsers.
 - Two people sharing one browser profile no longer see each other's saved commands or recent
@@ -250,4 +276,4 @@ Every tab or device holds the lists it loaded, so a tab never writes its whole c
 - `backend/foundation-person-settings.test.ts` (HTTP, its own `bun test` run): the routes keyed
   by the person in tunnel mode, the owner tag, the bounds.
 - `web/person-lists.test.js` (page modules): two people on one browser, the import, the offline
-  copy.
+  copy (never the lists), several tabs, the two-tab race, another person signed in.

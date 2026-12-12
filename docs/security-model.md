@@ -134,9 +134,12 @@ to (`resolveUserForActor`), and by the login only where no person resolves:
 
 Still kept per browser, so shared by everyone who uses one browser profile: the palette's
 recently used entries, the phone compose history, the tab order and the toolbar layout. The
-settings page keeps an offline copy of the settings in the browser; the saved commands and
-recent folders in it are used only in a tab whose last answer from the server came for the
-same person.
+settings page keeps an offline copy of the settings in the browser; it never holds the saved
+commands or recent folders. A page left open by one person after another person signed in on the
+same browser saves nothing more: the server refuses its writes (409 `settings_owner_changed`) and
+the page asks for a reload. Two tabs or devices of one person send only their own changes to a
+list, and the server refuses a list write made on a list that changed since it was read (409
+`settings_changed`), so the page re-reads and applies its change again.
 
 ## 5. Deployment modes and their trust assumptions
 

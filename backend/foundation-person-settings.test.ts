@@ -214,3 +214,80 @@ test("saved commands and recent folders are stored per person and bounded by the
   }
   expect((await getAs("member@example.com")).settings["palette.savedCommands"]).toBeUndefined();
 });
+
+test("a PUT that names another owner, or changes a list someone else changed since it was read, is refused and writes nothing", async () => {
+  const put = (email: string, body: Record<string, unknown>) =>
+    app.fetch(
+      new Request("http://deckterm.test/api/settings", {
+        method: "PUT",
+        headers: {
+          "cf-access-authenticated-user-email": email,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+      }),
+    );
+  type Answer = SettingsBody & { versions?: Record<string, string>; reason?: string };
+  const LIST = "palette.savedCommands";
+  const owner = (await getAs("owner@example.com")) as Answer;
+  const member = (await getAs("member@example.com")) as Answer;
+
+  // Answers carry a version per list that has a value.
+  const first = await put("owner@example.com", {
+    settings: { [LIST]: [{ name: "a", command: "x" }] },
+    owner: owner.owner,
+  });
+  expect(first.status).toBe(200);
+  const firstBody = (await first.json()) as Answer;
+  const v1 = firstBody.versions?.[LIST];
+  expect(typeof v1).toBe("string");
+  // A person with no list has no version for it.
+  expect(member.versions).toEqual({});
+  expect(((await getAs("owner@example.com")) as Answer).versions?.[LIST]).toBe(v1);
+
+  // Another owner's tag: 409, nothing written, whatever the key.
+  const foreign = await put("owner@example.com", {
+    settings: { "fix2.marker": 1, [LIST]: [] },
+    owner: member.owner,
+  });
+  expect(foreign.status).toBe(409);
+  expect(((await foreign.json()) as Answer).reason).toBe("settings_owner_changed");
+  const afterForeign = await getAs("owner@example.com");
+  expect(afterForeign.settings["fix2.marker"]).toBeUndefined();
+  expect(afterForeign.settings[LIST]).toEqual([{ name: "a", command: "x" }]);
+
+  // expect that matches what is stored: written.
+  const ok = await put("owner@example.com", {
+    settings: { [LIST]: [{ name: "a", command: "x" }, { name: "b", command: "y" }] },
+    expect: { [LIST]: v1, "workspace.recentFolders": firstBody.versions?.["workspace.recentFolders"] ?? null },
+  });
+  expect(ok.status).toBe(200);
+  const v2 = ((await ok.json()) as Answer).versions?.[LIST];
+  expect(v2).not.toBe(v1);
+
+  // expect that no longer matches: 409 and none of the request's keys.
+  for (const stale of [v1, null]) {
+    const conflict = await put("owner@example.com", {
+      settings: { [LIST]: [{ name: "c", command: "z" }], "fix2.other": true },
+      expect: { [LIST]: stale },
+    });
+    expect(conflict.status).toBe(409);
+    expect(((await conflict.json()) as Answer).reason).toBe("settings_changed");
+  }
+  const afterConflict = await getAs("owner@example.com");
+  expect(afterConflict.settings[LIST]).toEqual([
+    { name: "a", command: "x" },
+    { name: "b", command: "y" },
+  ]);
+  expect(afterConflict.settings["fix2.other"]).toBeUndefined();
+
+  // expect may name only the two lists, with a version or null; owner is text.
+  for (const bad of [
+    { settings: { "dock.height": 1 }, expect: { "dock.height": null } },
+    { settings: { "dock.height": 1 }, expect: [] },
+    { settings: { "dock.height": 1 }, expect: { [LIST]: 5 } },
+    { settings: { "dock.height": 1 }, owner: 7 },
+  ]) {
+    expect((await put("owner@example.com", bad)).status).toBe(400);
+  }
+});

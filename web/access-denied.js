@@ -143,6 +143,15 @@ const OTHER_REFUSALS = Object.freeze({
     text: "DeckTerm found more than one account that could be yours, so it refused rather than guess. Ask an administrator to check your account in Settings, Users.",
   },
   user_disabled_postcheck: { same: "user_disabled" },
+  // Settings (saved commands, recent folders and the rest).
+  settings_owner_changed: {
+    text: "This browser is now signed in as someone else, so this page's changes were not saved. Reload the page to go on as the person signed in now.",
+    action: "reload",
+  },
+  settings_changed: {
+    text: "Your settings changed in another tab or on another device at the same moment, so nothing was saved this time. Try again; DeckTerm keeps the other change too.",
+    action: "retry",
+  },
   terminal_session_not_found: {
     text: "This session is not on the server's list any more. Reload the page to see the sessions that are running.",
     action: "reload",
