@@ -21,6 +21,7 @@ import {
   NO_NEW_PRIVILEGES_ISOLATION,
   type NoNewPrivsFact,
 } from "./no-new-privileges";
+import { checkSettings } from "./settings-check";
 import {
   checkTmuxClient,
   tmuxClientFinding,
@@ -272,6 +273,11 @@ export function validateStartupConfig(
   if (env.DECKTERM_OS_ISOLATION === "1" && noNewPrivileges === "set") {
     error("DECKTERM_OS_ISOLATION", NO_NEW_PRIVILEGES_ISOLATION.problem, NO_NEW_PRIVILEGES_ISOLATION.fix);
   }
+
+  // Checked settings (audit item R2, backend/settings-check.ts): every number
+  // and choice setting with its bounds; a value that cannot be read refuses
+  // instead of silently meaning "no limit" or "off".
+  problems.push(...checkSettings(env));
 
   // tmux (installer plan slice 9): below the minimum refuses; an unreadable
   // or silent tmux -V and a client/server version split are warnings; tmux

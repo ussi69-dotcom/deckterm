@@ -586,6 +586,10 @@ class ReconnectingWebSocket {
     this.reconnectGeneration = 0;
     this.openedOnce = false;
     this.awaitingReconnectReady = false;
+    // Set when the server closed the socket with 1012 ("server restarting",
+    // its graceful stop): when that happened and how many quick tries since.
+    this.restartSince = null;
+    this.restartTries = 0;
     // Input typed while the transport is connecting/reconnecting is held here
     // (bounded: 8 KB / 15 s) and flushed in order once the connection is
     // ready, instead of being silently dropped. Never replayed after an
@@ -634,6 +638,8 @@ class ReconnectingWebSocket {
     socket.onopen = () => {
       if (!this.isCurrentSocket(socket)) return;
       socketOpened = true;
+      this.restartSince = null;
+      this.restartTries = 0;
       this.startHeartbeat(socket);
       // A new transport may restart the server's scroll-position sequence.
       this.scrollState?.resetSequence();
@@ -747,6 +753,16 @@ class ReconnectingWebSocket {
       this.awaitingReconnectReady = false;
       this.stopHeartbeat(socket);
       if (this.intentionallyClosed) return;
+      // Graceful stop: the server is restarting. Reconnect at once, then
+      // quickly while the new server starts (scheduleReconnect), without
+      // using up the retry budget meant for real outages.
+      if (window.ReconnectClassify?.isServerRestartClose?.(event?.code)) {
+        this.restartSince = Date.now();
+        this.restartTries = 0;
+        this.retryCount = 0;
+        this.scheduleReconnect(socket);
+        return;
+      }
       // Company sign-in (design 5.4): 4401 means the sign-in session ended;
       // a failed connect (1006) asks /api/auth/me once before deciding.
       const decision =
@@ -829,6 +845,34 @@ class ReconnectingWebSocket {
       );
       return;
     }
+    // After a "server restarting" close: quick, steady tries for a while,
+    // outside the normal backoff and retry budget (reconnect-classify.js).
+    const restartDelay =
+      this.restartSince === null
+        ? null
+        : (window.ReconnectClassify?.restartReconnectDelay?.({
+            tries: this.restartTries,
+            sinceMs: Date.now() - this.restartSince,
+          }) ?? null);
+    if (restartDelay !== null) {
+      this.restartTries++;
+      this.callbacks.onStatusChange("reconnecting", {
+        attempt: 1,
+        maxRetries: this.maxRetries,
+        delay: restartDelay,
+        restarting: true,
+      });
+      this.reconnectTimer = setTimeout(() => {
+        if (
+          this.isCurrentSocket(socket) &&
+          generation === this.reconnectGeneration &&
+          (this.callbacks.getReconnectBehavior?.() || "auto") === "auto"
+        )
+          this.connect();
+      }, restartDelay);
+      return;
+    }
+    this.restartSince = null;
     if (this.retryCount >= this.maxRetries) {
       this.awaitingReconnectReady = false;
       this.discardQueuedInput({ notify: true });

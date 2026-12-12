@@ -37,6 +37,31 @@ function classifyReconnectFailure({
 // Overlay copy for the reconnecting state. Backoff is exponential (1s→30s
 // cap), so without the countdown a user can stare at "attempt 6/10" for half
 // a minute with no sign anything is happening.
+// Graceful stop (backend/server.ts): the server closes every terminal socket
+// with 1012 ("Service Restart") when it stops for a restart or a deploy. The
+// page then reconnects at once and keeps trying quickly while the new server
+// starts, without using up the normal retry budget. Older servers never send
+// it; older pages treat it as any other close.
+const SERVER_RESTART_CLOSE_CODE = 1012;
+
+function isServerRestartClose(code) {
+  return code === SERVER_RESTART_CLOSE_CODE;
+}
+
+// While the server restarts (close code 1012): quick, steady tries for up to
+// a minute. Each try that fails while the new server is not up yet waits
+// this long; the first one goes at once.
+const RESTART_RECONNECT_DELAY_MS = 500;
+const RESTART_RECONNECT_WINDOW_MS = 60_000;
+
+/** The wait before the next try after a "restart" close: 0 for the first,
+ *  then RESTART_RECONNECT_DELAY_MS until the window ends; null afterwards
+ *  (back to the normal backoff). */
+function restartReconnectDelay({ tries, sinceMs }) {
+  if (sinceMs > RESTART_RECONNECT_WINDOW_MS) return null;
+  return tries === 0 ? 0 : RESTART_RECONNECT_DELAY_MS;
+}
+
 function formatReconnectAttempt({ attempt, maxRetries, secondsLeft }) {
   const base = `Reconnecting... (attempt ${attempt}/${maxRetries}`;
   if (Number.isFinite(secondsLeft) && secondsLeft > 0) {
@@ -55,6 +80,8 @@ function formatReconnectAttempt({ attempt, maxRetries, secondsLeft }) {
 //     its status back: 401 is "signin", anything else (200, an error, no
 //     answer) is "retry", the normal reconnect logic.
 //   - Everything else, and every close outside company sign-in, is "retry".
+//     (A 1012 close is "retry" here too; the socket asks
+//     isServerRestartClose first, see below.)
 function classifySocketClose({ code, opened, companySignIn, authMeStatus }) {
   if (code === 4401) return "signin";
   if (!companySignIn || opened || code !== 1006) return "retry";
@@ -66,6 +93,9 @@ const ReconnectClassify = {
   classifyReconnectFailure,
   classifySocketClose,
   formatReconnectAttempt,
+  isServerRestartClose,
+  restartReconnectDelay,
+  SERVER_RESTART_CLOSE_CODE,
 };
 
 if (typeof window !== "undefined") {

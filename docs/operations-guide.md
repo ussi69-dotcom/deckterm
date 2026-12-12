@@ -321,6 +321,88 @@ curl -s http://127.0.0.1:4173/api/health | grep -o '"release":"[^"]*"'
 readlink <DEPLOY_ROOT>/prod/current   # should end in the same commit
 ```
 
+### What the health answer means
+
+`/api/health` runs a few cheap checks, each with a time limit, and reuses one result for five seconds:
+
+- **HTTP 200, `status: "ok"`**: DeckTerm can do its job. This includes warnings ("degraded"): free space in
+  the state folder below `DECKTERM_HEALTH_MIN_FREE_MB`, a database busy for longer than 250 ms, a tmux server that does
+  not answer within 2 seconds, or root-helper files that differ from the release's copy. A deploy or an upgrade does
+  not roll back because of a warning.
+- **HTTP 503, `status: "failing"`**: the database or the state folder cannot be written, or (with per-user
+  isolation) the root helper is missing, does not answer or speaks a protocol this release cannot use. The release
+  driver's wait and identity check refuse such an answer, so a deploy, an upgrade or a rollback does not go ahead on it.
+
+The answer never says which check failed. An administrator sees it in Setup (the `server-health` line), and the
+journal has one `[health]` line whenever a check changes state (the checks also run once a minute on their own):
+
+```bash
+journalctl --user -u deckterm.service | grep '\[health\]'
+```
+
+What each reader of the answer does in each case is in `docs/plans/2026-12-12-operator-visibility.md`.
+
+### What a stop does
+
+On `systemctl stop` or `restart` (SIGTERM) DeckTerm stops taking new connections, closes every terminal socket with
+"server restarting" (open pages reconnect at once and keep trying every half second for a minute), detaches from the
+tmux sessions without ending them, lets requests and database writes in flight finish for up to
+`DECKTERM_SHUTDOWN_GRACE_MS` (default 5000 ms), then exits. Keep that value below the unit's `TimeoutStopSec` (10 s
+in `deploy/systemd/deckterm.service`). A second signal during the wait exits at once. The journal shows
+`[shutdown] SIGTERM: detaching ...` and then `[shutdown] told N open page(s) to reconnect; ...; exiting after ... ms`.
+
+### Failures in the journal
+
+Failures print as one error line each, `[tag] what failed: ErrorName: message`, whether or not
+`OPENCODE_WEB_DEBUG=1` is set; a failure that repeats prints once a minute with a count of the ones held back. The list
+is in the plan note above. `OPENCODE_WEB_DEBUG=1` adds only traffic and lifecycle detail.
+
+### Checked settings
+
+Start-up checks every number and choice setting below (so do the installer and both doctors). A value that cannot be
+read refuses the start with one line that names the setting, what is wrong and the accepted form; unset or empty means
+the default. A switch also tolerates `false`, `no` and `off` (any letter case) as off, because older settings files have them and the server has always read them as off; `true`, `yes`, `on` and any other word are refused ("use 1; `true` has always been read as off"), since whoever wrote them believes the switch is on. Code: `backend/settings-check.ts`.
+
+| Setting | Kind | Accepted | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `PORT` | whole number | 0 to 65535; 0: any free port (tests only) | 4174 | HTTP port |
+| `OPENCODE_WEB_MAX_TERMINALS` | whole number | 1 to 10000 | 10 | terminals on the whole server |
+| `MAX_TERMINALS_PER_USER` | whole number | 1 to 10000 | 10 | terminals per person |
+| `OPENCODE_WEB_TERMINAL_RATE_LIMIT_WINDOW_MS` | whole number | 1000 to 86400000 | 60000 | window of the terminal-create rate limit, in milliseconds |
+| `OPENCODE_WEB_TERMINAL_RATE_LIMIT_MAX_REQUESTS` | whole number | 1 to 1000000 | 40 | terminal creates per window (the per-person default) |
+| `TERMINAL_RATE_LIMIT_PER_USER_MAX` | whole number | 1 to 1000000 | OPENCODE_WEB_TERMINAL_RATE_LIMIT_MAX_REQUESTS | terminal creates per person per window |
+| `TERMINAL_RATE_LIMIT_GLOBAL_MAX` | whole number | 1 to 1000000 | 4 times the per-person value | terminal creates on the whole server per window (never below the per-person value) |
+| `TERMINAL_IDLE_TIMEOUT_MS` | number | 0 to 31536000000; 0: never | unset (never) | end an attached terminal after this many milliseconds with no input and no output |
+| `DECKTERM_ORPHAN_TTL_HOURS` | number | 0 to 8760; 0: never | unset (never) | end a detached terminal after this many hours with no input and no output |
+| `DECKTERM_TAB_CLOSE_GRACE_MS` | whole number | 10000 (250 in development) to 2592000000 | 900000 | how long a tab closed with its X can be restored, in milliseconds (at least 10000 outside development) |
+| `SCROLLBACK_MAX_LINES` | whole number | 1 to 1000000 | 2000 | lines replayed on reconnect |
+| `SCROLLBACK_MAX_BYTES` | whole number | 1024 to 268435456 | 1048576 | bytes replayed on reconnect |
+| `AGENT_RESPONDING_IDLE_MS` | whole number | 10 to 600000 | 700 | quiet time after which an agent badge stops showing responding, in milliseconds |
+| `CLAUDE_AGENT_RESPONDING_IDLE_MS` | whole number | 10 to 600000 | the larger of AGENT_RESPONDING_IDLE_MS and 3000 | the same for Claude |
+| `DECKTERM_TERMINAL_LIST_ENDED_LIMIT` | whole number | 0 to 1000; 0: active sessions only | 10 | ended sessions listed in the sessions drawer |
+| `DECKTERM_TASK_MAX_ROUNDS` | whole number | 1 to 100 | 5 | worker and judge rounds of a task |
+| `DECKTERM_STARTUP_TMUX_TIMEOUT_MS` | whole number | 100 to 600000 | 15000 | how long start-up waits for the tmux server, in milliseconds |
+| `DECKTERM_EVENT_RETENTION_DAYS` | whole number | 0 to 3650; 0: prune every event that is not live | 30 | days terminal events are kept |
+| `DECKTERM_SESSION_RETENTION_DAYS` | whole number | 0 to 3650; 0: prune every ended session | 30 | days ended session rows are kept |
+| `DECKTERM_STATE_EVENT_RETENTION_DAYS` | whole number | 0 to 3650; 0: prune them all | 2 | days replay-only state events are kept |
+| `DECKTERM_BOOTSTRAP_TOKEN_TTL_MS` | whole number | 0 to 2592000000; 0: never expires | 3600000 (one hour) | how long a setup token is valid, in milliseconds |
+| `DECKTERM_ISOLATION_PER_UID_CAP` | whole number | 1 to 1000 | 8 | file, git and search operations at once per person under isolation |
+| `DECKTERM_ISOLATION_GLOBAL_CAP` | whole number | 1 to 100000 | 64 | the same for the whole server |
+| `DECKTERM_MIN_UID` | whole number | 1 to 2147483647 | 1000 | lowest user id a person's Unix account may have |
+| `DECKTERM_SHUTDOWN_GRACE_MS` | whole number | 0 to 60000; 0: stop at once | 5000 | how long a stop waits for requests and writes in flight, in milliseconds (keep it below the unit's TimeoutStopSec) |
+| `DECKTERM_HEALTH_MIN_FREE_MB` | whole number | 0 to 16777216; 0: no floor | 512 | free space in the state folder below which the health check reports degraded, in MiB |
+| `TMUX_BACKEND` | switch | `1` on; `0` or empty off | off | keep every terminal in tmux |
+| `TMUX_REQUIRE_EXTERNAL_SERVER` | switch | `1` on; `0` or empty off | off | never start the tmux server from the service |
+| `OPENCODE_WEB_DEBUG` | switch | `1` on; `0` or empty off | off | debug logging |
+| `CF_ACCESS_REQUIRED` | switch | `1` on; `0` or empty off | off | every request needs a valid Cloudflare Access token |
+| `DECKTERM_OS_ISOLATION` | switch | `1` on; `0` or empty off | off | per-user isolation |
+| `DECKTERM_TRUSTED_TEAM` | switch | `1` on; `0` or empty off | off | the trusted-team declaration |
+| `DECKTERM_RETENTION_DISABLED` | switch | `1` on; `0` or empty off | off | turn the retention job off |
+| `DECKTERM_ALLOW_ROOT_FILESYSTEM` | switch | `1` on; `0` or empty off | off | allow / itself in ALLOWED_FILE_ROOTS |
+| `DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS` | switch | `1` on; `0` or empty off | off | let cloudflare-tunnel bind an address that is not loopback |
+| `DECKTERM_LEGACY_NO_BOOTSTRAP` | switch | `1` on; `0` or empty off | off | switch database authorization off (development, CI and tests only) |
+| `DECKTERM_TASK_PROVIDERS` | list | one or more of `codex`, `claude`, comma-separated | `codex,claude` | agents tasks may use |
+
 ## Known operational notes
 
 - Production deploys from `main` through GitHub Actions; it does not run from a

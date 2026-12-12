@@ -46,7 +46,22 @@ import {
   StartupConfigError,
   validateStartupConfig,
 } from "./startup-config";
-import { gatherTmuxFacts } from "./tmux-version";
+import { logFailure } from "./failure-log";
+import { numberSettingOrDefault } from "./settings-check";
+import { askTmuxServerVersion, gatherTmuxFacts } from "./tmux-version";
+import {
+  HEALTH_CACHE_MS,
+  checkDatabase,
+  checkFreeSpace,
+  checkHelper,
+  checkStateFolder,
+  checkTmuxServer,
+  createHealthMonitor,
+  healthDoctorCheck,
+  type HealthCheck,
+  type HealthMonitor,
+  type HelperReading,
+} from "./services/health-checks";
 import { readNoNewPrivs } from "./no-new-privileges";
 import {
   checkOidcAtStartup,
@@ -424,6 +439,8 @@ import {
 } from "./services/os-mapping-eligibility";
 import {
   brokerCheckDetailed,
+  decideBrokerCompatibility,
+  REQUIRED_BROKER_PROTOCOL,
   BROKER_KILL_TIMED_OUT,
   brokerKill,
   brokerUidIdle,
@@ -662,14 +679,13 @@ export type WsData = TerminalWsData;
 
 // Configuration
 const DEBUG = process.env.OPENCODE_WEB_DEBUG === "1";
-const MAX_TERMINALS = parseInt(
-  process.env.OPENCODE_WEB_MAX_TERMINALS || "10",
-  10,
-);
-const MAX_TERMINALS_PER_USER = parseInt(
-  process.env.MAX_TERMINALS_PER_USER || "10",
-  10,
-);
+// Numbers read from the environment go through the checked settings
+// (backend/settings-check.ts): start-up refuses a value outside its bounds,
+// and the reader never returns NaN, so a typo cannot remove a cap.
+const envNumber = (name: string): number =>
+  numberSettingOrDefault(process.env, name);
+const MAX_TERMINALS = envNumber("OPENCODE_WEB_MAX_TERMINALS");
+const MAX_TERMINALS_PER_USER = envNumber("MAX_TERMINALS_PER_USER");
 // Cap on ended sessions in GET /api/terminals (recent-history rows in the
 // sessions drawer). Ended rows past the cap stay in the DB for their B6
 // retention TTL — this only bounds the listing and its per-row telemetry.
@@ -687,45 +703,17 @@ const CODEX_RESUME_HANDOFF_MS = 30_000;
 function codexHandoffKey(ownerId: string, cwd: string): string {
   return `${ownerId}\u0000${cwd}`;
 }
-const TERMINAL_LIST_ENDED_LIMIT = (() => {
-  const parsed = parseInt(
-    process.env.DECKTERM_TERMINAL_LIST_ENDED_LIMIT || "10",
-    10,
-  );
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 10;
-})();
-const RATE_LIMIT_WINDOW_MS = Math.max(
-  1_000,
-  parseInt(
-    process.env.OPENCODE_WEB_TERMINAL_RATE_LIMIT_WINDOW_MS || "60000",
-    10,
-  ) || 60_000,
-);
-const RATE_LIMIT_MAX_REQUESTS = Math.max(
-  1,
-  parseInt(
-    process.env.OPENCODE_WEB_TERMINAL_RATE_LIMIT_MAX_REQUESTS || "40",
-    10,
-  ) || 40,
-);
+const TERMINAL_LIST_ENDED_LIMIT = envNumber("DECKTERM_TERMINAL_LIST_ENDED_LIMIT");
+const RATE_LIMIT_WINDOW_MS = envNumber("OPENCODE_WEB_TERMINAL_RATE_LIMIT_WINDOW_MS");
+const RATE_LIMIT_MAX_REQUESTS = envNumber("OPENCODE_WEB_TERMINAL_RATE_LIMIT_MAX_REQUESTS");
 // B7: the terminal-create budget is per-owner (one user must not exhaust
 // everyone's budget) with a global backstop against aggregate abuse. Defaults
 // preserve the pre-B7 observable limit for a single-user install.
-const RATE_LIMIT_PER_USER_MAX = Math.max(
-  1,
-  parseInt(
-    process.env.TERMINAL_RATE_LIMIT_PER_USER_MAX ||
-      String(RATE_LIMIT_MAX_REQUESTS),
-    10,
-  ) || RATE_LIMIT_MAX_REQUESTS,
-);
+const RATE_LIMIT_PER_USER_MAX = envNumber("TERMINAL_RATE_LIMIT_PER_USER_MAX");
+// Never below the per-person value (as before).
 const RATE_LIMIT_GLOBAL_MAX = Math.max(
   RATE_LIMIT_PER_USER_MAX,
-  parseInt(
-    process.env.TERMINAL_RATE_LIMIT_GLOBAL_MAX ||
-      String(4 * RATE_LIMIT_PER_USER_MAX),
-    10,
-  ) || 4 * RATE_LIMIT_PER_USER_MAX,
+  envNumber("TERMINAL_RATE_LIMIT_GLOBAL_MAX"),
 );
 // Both time-based reapers are disabled unless a deployment configures a
 // window; closing the tab is what ends a session. See session-reaper-policy.ts
@@ -736,28 +724,15 @@ const {
   idleTimeoutMs: TERMINAL_IDLE_TIMEOUT_MS,
   detachedTtlMs: DECKTERM_ORPHAN_TTL_MS_DEFAULT,
 } = resolveReaperWindows(process.env);
-const TERMINAL_TAB_CLOSE_GRACE_MS = (() => {
-  const parsed = parseInt(
-    process.env.DECKTERM_TAB_CLOSE_GRACE_MS || String(15 * 60 * 1000),
-    10,
-  );
-  const minimum =
-    process.env.DECKTERM_RUNTIME_ENV === "development" ? 250 : 10_000;
-  return Number.isFinite(parsed) && parsed >= minimum ? parsed : 15 * 60 * 1000;
-})();
+// At least 10000 ms outside development (250 in development); a shorter
+// value refuses the start (backend/settings-check.ts).
+const TERMINAL_TAB_CLOSE_GRACE_MS = envNumber("DECKTERM_TAB_CLOSE_GRACE_MS");
 const TERMINAL_TAB_CLOSE_SWEEP_MS = Math.min(
   10_000,
   Math.max(250, Math.floor(TERMINAL_TAB_CLOSE_GRACE_MS / 2)),
 );
-const AGENT_RESPONDING_IDLE_MS = parseInt(
-  process.env.AGENT_RESPONDING_IDLE_MS || "700",
-  10,
-);
-const CLAUDE_AGENT_RESPONDING_IDLE_MS = parseInt(
-  process.env.CLAUDE_AGENT_RESPONDING_IDLE_MS ||
-    String(Math.max(AGENT_RESPONDING_IDLE_MS, 3000)),
-  10,
-);
+const AGENT_RESPONDING_IDLE_MS = envNumber("AGENT_RESPONDING_IDLE_MS");
+const CLAUDE_AGENT_RESPONDING_IDLE_MS = envNumber("CLAUDE_AGENT_RESPONDING_IDLE_MS");
 
 const CF_ACCESS_REQUIRED = process.env.CF_ACCESS_REQUIRED === "1";
 const CF_ACCESS_TEAM_NAME = process.env.CF_ACCESS_TEAM_NAME || "";
@@ -821,10 +796,7 @@ declare module "hono" {
     staticCacheManaged: boolean;
   }
 }
-const DECKTERM_TASK_MAX_ROUNDS = parseInt(
-  process.env.DECKTERM_TASK_MAX_ROUNDS || "5",
-  10,
-);
+const DECKTERM_TASK_MAX_ROUNDS = envNumber("DECKTERM_TASK_MAX_ROUNDS");
 const DECKTERM_TASK_PROVIDERS = (
   process.env.DECKTERM_TASK_PROVIDERS || "codex,claude"
 )
@@ -913,14 +885,8 @@ const brokeredTmuxCache = new BrokeredTmuxBackendCache({
 function backendForExec(exec: BrokeredExecContext): TerminalBackend {
   return TMUX_BACKEND ? brokeredTmuxCache.get(exec) : terminalBackend;
 }
-const SCROLLBACK_MAX_LINES = parseInt(
-  process.env.SCROLLBACK_MAX_LINES || "2000",
-  10,
-);
-const SCROLLBACK_MAX_BYTES = parseInt(
-  process.env.SCROLLBACK_MAX_BYTES || String(1024 * 1024),
-  10,
-); // 1MB default
+const SCROLLBACK_MAX_LINES = envNumber("SCROLLBACK_MAX_LINES");
+const SCROLLBACK_MAX_BYTES = envNumber("SCROLLBACK_MAX_BYTES"); // 1MB default
 const SETTINGS_MAX_KEYS = 200;
 const SETTINGS_MAX_KEY_LENGTH = 128;
 const SETTINGS_MAX_VALUE_BYTES = 16 * 1024;
@@ -970,7 +936,7 @@ function notifyTerminalExit(ownerId: string, terminalId: string) {
     try {
       listener(ownerId, terminalId);
     } catch (err) {
-      debug("Terminal exit listener failed:", err);
+      logFailure("terminal", "an exit listener failed", err);
     }
   }
 }
@@ -1000,7 +966,7 @@ function notifyAgentDone(
   try {
     agentDoneBridge(ownerId, terminalId, agentName);
   } catch (err) {
-    debug("Agent done bridge failed:", err);
+    logFailure("agent-status", "the agent-done bridge failed", err);
   }
 }
 const terminalSockets = new Map<string, Set<ServerWebSocket<WsData>>>();
@@ -1049,7 +1015,7 @@ function appendTerminalRuntimeEvent(
     dataJson?: Record<string, unknown> | null;
   } = {},
 ): void {
-  void getFoundationState()
+  void trackShutdownWrite(getFoundationState()
     .then((state) => {
       if (!getTerminalSession(state.db, terminalId)) return;
       appendTerminalEvent(state.db, {
@@ -1060,8 +1026,8 @@ function appendTerminalRuntimeEvent(
       });
     })
     .catch((err) =>
-      debug(`[events] Failed to append ${kind} event for ${terminalId}:`, err),
-    );
+      logFailure("events", `failed to append ${kind} event for ${terminalId}`, err),
+    ));
 }
 
 function broadcastTerminalState(term: Terminal) {
@@ -1247,14 +1213,16 @@ function queueAgentResumeWrite(
   write: (db: FoundationState["db"]) => Promise<void> | void,
 ) {
   const previous = term.agentResumeWrite || Promise.resolve();
-  term.agentResumeWrite = previous
-    .then(async () => {
-      const state = await getFoundationState();
-      await write(state.db);
-    })
-    .catch((err) => {
-      debug(`[resume] agent row write failed for ${term.id}:`, err);
-    });
+  term.agentResumeWrite = trackShutdownWrite(
+    previous
+      .then(async () => {
+        const state = await getFoundationState();
+        await write(state.db);
+      })
+      .catch((err) => {
+        logFailure("resume", `agent row write failed for ${term.id}`, err);
+      }),
+  );
 }
 
 // The folder the agent runs in: the tmux pane's current path (the agent's own
@@ -1438,7 +1406,7 @@ async function finalizeReconnectReady(
           reason: "refresh",
         });
       } catch (err) {
-        debug(`[reconnect] tmux refresh capture failed for ${terminalId}`, err);
+        logFailure("reconnect", `tmux refresh capture failed for ${terminalId}`, err);
       }
     }
     sendReconnectLifecycle(ws, "ready");
@@ -1452,7 +1420,7 @@ async function finalizeReconnectReady(
     await sleep(120);
     term.terminal.resize(originalCols, originalRows);
   } catch (err) {
-    debug(`[reconnect] redraw resize failed for ${terminalId}`, err);
+    logFailure("reconnect", `redraw resize failed for ${terminalId}`, err);
   } finally {
     sendReconnectLifecycle(ws, "ready");
   }
@@ -1838,10 +1806,7 @@ export async function reconcileSessionsOnStartup(
 // A stopped or wedged tmux server whose socket still exists never answers;
 // startup waits this long for the environment scrub and for session recovery
 // each, then opens the port anyway.
-const STARTUP_TMUX_TIMEOUT_MS =
-  Number(process.env.DECKTERM_STARTUP_TMUX_TIMEOUT_MS) > 0
-    ? Number(process.env.DECKTERM_STARTUP_TMUX_TIMEOUT_MS)
-    : 15_000;
+const STARTUP_TMUX_TIMEOUT_MS = envNumber("DECKTERM_STARTUP_TMUX_TIMEOUT_MS");
 let startupTmuxRecoveryAbandoned = false;
 
 // Recover existing tmux sessions on startup (for TMUX_BACKEND)
@@ -3156,11 +3121,94 @@ async function getFoundationState(): Promise<FoundationState> {
     }).then((state) => {
       initTrashSchema(state.db);
       initReplaceUndoSchema(state.db);
+      openedFoundationState = state;
       return state;
     });
   }
   return foundationStatePromise;
 }
+
+/** The foundation state once this process has opened it; the health checks
+ *  look only at an open state and never open it themselves (a test's app
+ *  must not create a state folder by asking /api/health). */
+let openedFoundationState: FoundationState | null = null;
+
+/** sha256 of this release's copies of the root helper's files, read once. */
+let releaseBrokerHashes: Promise<Record<string, string | null>> | null = null;
+
+/**
+ * The root helper as the health check reads it: the start-up handshake's
+ * self-check and protocol decision, asked again, without its audit row or
+ * warning line. Not asked in CI, test and trial runs, where start-up does
+ * not ask either.
+ */
+async function readHelperForHealth(): Promise<HelperReading> {
+  if (
+    process.env.CI === "true" ||
+    process.env.NODE_ENV === "test" ||
+    process.env.BUN_ENV === "test" ||
+    process.env.DECKTERM_PREFLIGHT === "1"
+  ) {
+    return {
+      kind: "not_checked",
+      why: "the root helper is not asked in CI, test and trial runs (start-up does not ask it there either)",
+    };
+  }
+  const report = await brokerCheckDetailed(process.env);
+  if (!report) return { kind: "missing" };
+  releaseBrokerHashes ??= hashReleaseBrokerFiles();
+  const required = REQUIRED_BROKER_PROTOCOL;
+  const compatibility = decideBrokerCompatibility(
+    report,
+    required,
+    await releaseBrokerHashes,
+  );
+  if (compatibility.decision === "start") {
+    return { kind: "fits", protocol: report.protocol, required };
+  }
+  if (compatibility.decision === "start_warn") {
+    return {
+      kind: "files_differ",
+      protocol: report.protocol,
+      required,
+      differing: compatibility.differing,
+    };
+  }
+  return {
+    kind: "wrong_protocol",
+    protocol: report.protocol,
+    required,
+    reason: compatibility.reason,
+  };
+}
+
+/** Every health check, each bounded on its own (services/health-checks.ts). */
+async function runHealthChecks(): Promise<HealthCheck[]> {
+  const state = openedFoundationState;
+  const stateDir = state ? DECKTERM_STATE_DIR : null;
+  const database = checkDatabase(state?.db ?? null);
+  const [folder, disk, tmux, helper] = await Promise.all([
+    checkStateFolder(stateDir),
+    checkFreeSpace(stateDir, envNumber("DECKTERM_HEALTH_MIN_FREE_MB")),
+    checkTmuxServer(TMUX_BACKEND, async (timeoutMs) => {
+      const binary = Bun.which("tmux", { PATH: process.env.PATH ?? "" });
+      if (!binary) return { status: "missing_client" };
+      return askTmuxServerVersion({
+        binary,
+        socketPath: TMUX_SOCKET_PATH,
+        env: sanitizeTerminalEnv(process.env),
+        timeoutMs,
+      });
+    }),
+    checkHelper(isOsIsolationEnabled(process.env), readHelperForHealth),
+  ]);
+  return [database, folder, disk, tmux, helper];
+}
+
+/** The health monitor of the app startWebServer serves (its lifecycle timer
+ *  runs it once a minute, so a problem reaches the journal even when nobody
+ *  asks /api/health). */
+let activeHealthMonitor: HealthMonitor | null = null;
 
 // An agent's own "done" notification and DeckTerm's turn/command completion
 // detection often fire for the same moment; one push per burst is enough. A
@@ -7521,6 +7569,87 @@ function createTerminalHandle(id: string, cols: number, rows: number) {
 // reconcileSessionsOnStartup/recoverTmuxSessions on the next boot.
 let shutdownInProgress = false;
 
+/** WebSocket close code 1012 ("Service Restart"): the server is restarting
+ *  and the page should reconnect at once (web/reconnect-classify.js). */
+export const SERVER_RESTART_CLOSE_CODE = 1012;
+const SERVER_RESTART_CLOSE_REASON = "server restarting";
+/** How often the health checks run for the journal (audit item R2). */
+const HEALTH_JOURNAL_INTERVAL_MS = 60_000;
+
+/** Database writes queued in promise chains (the session catalogue, audit
+ *  rows, agent resume rows, task transitions). A graceful stop waits for
+ *  them, within its bound. */
+const pendingShutdownWrites = new Set<Promise<unknown>>();
+function trackShutdownWrite<T>(promise: Promise<T>): Promise<T> {
+  pendingShutdownWrites.add(promise);
+  promise.then(
+    () => pendingShutdownWrites.delete(promise),
+    () => pendingShutdownWrites.delete(promise),
+  );
+  return promise;
+}
+
+/** Closes every open terminal socket with "server restarting"; returns how
+ *  many were open. */
+function closeTerminalSocketsForRestart(): number {
+  let count = 0;
+  for (const sockets of terminalSockets.values()) {
+    for (const ws of [...sockets]) {
+      try {
+        ws.close(SERVER_RESTART_CLOSE_CODE, SERVER_RESTART_CLOSE_REASON);
+        count++;
+      } catch {
+        // Already closing.
+      }
+    }
+  }
+  return count;
+}
+
+/**
+ * Waits until every connection has closed and every queued write has
+ * settled, or `graceMs` has passed, whichever is first. Resolves with a
+ * plain phrase for the shutdown line.
+ */
+async function drainForShutdown(
+  pendingRequests: () => number,
+  graceMs: number,
+): Promise<string> {
+  // Requests in flight: Bun's own count. (The promise of server.stop() is
+  // not awaited: a closed WebSocket can keep it pending well past the last
+  // request, as backend/brokered-attach-exit.test.ts notes.)
+  const requestsDone = (async () => {
+    while (pendingRequests() > 0) await Bun.sleep(25);
+  })();
+  const writesSettled = (async () => {
+    // A write queued behind another (agent resume rows) joins the set while
+    // the first settles; a few rounds pick those up.
+    for (let round = 0; round < 10 && pendingShutdownWrites.size > 0; round++) {
+      await Promise.allSettled([...pendingShutdownWrites]);
+    }
+  })();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<string>((resolve) => {
+    timer = setTimeout(
+      () =>
+        resolve(
+          `stopped waiting after ${graceMs} ms (${pendingShutdownWrites.size} write(s) still queued)`,
+        ),
+      graceMs,
+    );
+  });
+  try {
+    return await Promise.race([
+      Promise.all([requestsDone, writesSettled]).then(
+        () => "requests and writes in flight finished",
+      ),
+      timedOut,
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function closeTerminalSockets(id: string, message?: string) {
   const sockets = terminalSockets.get(id);
   if (!sockets) return;
@@ -7575,7 +7704,7 @@ async function killTmuxSessionIfLast(
   try {
     await backend.kill(sessionName);
   } catch (err) {
-    debug(`[tmux] kill-session failed for ${sessionName}`, err);
+    logFailure("tmux", `kill-session failed for ${sessionName}`, err);
     return false;
   }
   return true;
@@ -7628,33 +7757,33 @@ async function killSingleTerminal(
     try {
       markTerminalSessionEnded(state.db, term.id);
     } catch (err) {
-      debug(`[revocation] markTerminalSessionEnded failed for ${term.id}`, err);
+      logFailure("revocation", `markTerminalSessionEnded failed for ${term.id}`, err);
     }
   }
   try {
     closeTerminalSockets(term.id, reason);
   } catch (err) {
-    debug(`[revocation] closeTerminalSockets failed for ${term.id}`, err);
+    logFailure("revocation", `closeTerminalSockets failed for ${term.id}`, err);
   }
   try {
     removeTerminalState(term.id);
   } catch (err) {
-    debug(`[revocation] removeTerminalState failed for ${term.id}`, err);
+    logFailure("revocation", `removeTerminalState failed for ${term.id}`, err);
   }
   try {
     await killTmuxSessionIfLast(term.sessionName, undefined, term.backend);
   } catch (err) {
-    debug(`[revocation] killTmuxSessionIfLast failed for ${term.id}`, err);
+    logFailure("revocation", `killTmuxSessionIfLast failed for ${term.id}`, err);
   }
   try {
     term.proc.kill();
   } catch (err) {
-    debug(`[revocation] proc.kill failed for ${term.id}`, err);
+    logFailure("revocation", `proc.kill failed for ${term.id}`, err);
   }
   try {
     term.terminal.close();
   } catch (err) {
-    debug(`[revocation] terminal.close failed for ${term.id}`, err);
+    logFailure("revocation", `terminal.close failed for ${term.id}`, err);
   }
   if (opts.keepRow) return;
   try {
@@ -7667,7 +7796,7 @@ async function killSingleTerminal(
       reason,
     });
   } catch (err) {
-    debug(`[revocation] audit write failed for ${term.id}`, err);
+    logFailure("revocation", `audit write failed for ${term.id}`, err);
   }
 }
 
@@ -7698,7 +7827,7 @@ async function stopRefusedBrokeredUnit(
       markTerminalSessionEnded(state.db, term.id);
       rowsKeptForRevocation.delete(term.id);
     } catch (err) {
-      debug(`[revocation] markTerminalSessionEnded failed for ${term.id}`, err);
+      logFailure("revocation", `markTerminalSessionEnded failed for ${term.id}`, err);
     }
     return;
   }
@@ -7769,7 +7898,7 @@ function closeAllSocketsFor(
           reason,
         });
       } catch (err) {
-        debug(`[revocation] audit write failed for ${terminalId}`, err);
+        logFailure("revocation", `audit write failed for ${terminalId}`, err);
       }
     }
   }
@@ -7989,7 +8118,7 @@ function hasBrokeredSessionBinding(
         .get(terminalId),
     );
   } catch (err) {
-    debug(`[revocation] binding lookup failed for ${terminalId}`, err);
+    logFailure("revocation", `binding lookup failed for ${terminalId}`, err);
     return false;
   }
 }
@@ -8044,7 +8173,7 @@ async function endRecordedBrokeredSessionsFor(
     }>;
   } catch (err) {
     recordFailures++;
-    debug(`[revocation] recorded session lookup failed for ${userId}`, err);
+    logFailure("revocation", `recorded session lookup failed for ${userId}`, err);
   }
   // Review fix B4: raw mode, one broker unit per session, named by the id
   // the row records. Hardening H1-3: not decided from today's backend setting
@@ -8095,7 +8224,7 @@ async function endRecordedBrokeredSessionsFor(
       ended++;
     } catch (err) {
       recordFailures++;
-      debug(`[revocation] markTerminalSessionEnded failed for ${row.id}`, err);
+      logFailure("revocation", `markTerminalSessionEnded failed for ${row.id}`, err);
     }
     try {
       writeAuditEvent(state.db, {
@@ -8109,7 +8238,7 @@ async function endRecordedBrokeredSessionsFor(
       });
     } catch (err) {
       recordFailures++;
-      debug(`[revocation] audit write failed for ${row.id}`, err);
+      logFailure("revocation", `audit write failed for ${row.id}`, err);
     }
   }
 
@@ -8148,7 +8277,7 @@ async function endRecordedBrokeredSessionsFor(
         data: { osUid: scopeUid, endedSessions: ended },
       });
     } catch (err) {
-      debug(`[revocation] audit write failed for ${userId}`, err);
+      logFailure("revocation", `audit write failed for ${userId}`, err);
       return { stopped, recordFailures: recordFailures + 1 };
     }
   }
@@ -8173,7 +8302,7 @@ function reportRevocationFailure(
       data: { ...data, revocationReason: reason },
     });
   } catch (err) {
-    debug(`[revocation] audit write failed for ${userId}`, err);
+    logFailure("revocation", `audit write failed for ${userId}`, err);
   }
   console.error(
     failure === "scope_stop_failed"
@@ -8217,7 +8346,7 @@ async function closeUserForeignAttachments(
           reason,
         });
       } catch (err) {
-        debug(`[revocation] audit write failed for ${terminalId}`, err);
+        logFailure("revocation", `audit write failed for ${terminalId}`, err);
       }
     }
   }
@@ -8375,7 +8504,7 @@ function requestTerminalResize(
         }
         term.terminal.resize(size.cols, size.rows);
       },
-      (err) => debug(`Resize error for ${term.id}:`, err),
+      (err) => logFailure("terminal", `resize failed for ${term.id}`, err),
     );
     terminalResizeRunners.set(term, run);
   }
@@ -8405,7 +8534,7 @@ function writeTerminalInputNow(term: Terminal, data: string) {
   try {
     term.terminal.write(data);
   } catch (err) {
-    debug(`Write error for ${term.id}:`, err);
+    logFailure("terminal", `write failed for ${term.id}`, err);
   }
 }
 
@@ -8435,7 +8564,7 @@ function getScrollController(term: Terminal): TerminalScrollController | null {
       // history scrolling only, no frames, no input barrier.
       scrollControl: backend.supportsScrollControl,
       onError: (err) =>
-        debug(`[tmux] scroll control failed for ${term.id}:`, err),
+        logFailure("tmux", `scroll control failed for ${term.id}`, err),
       // Drops and degraded exits; byte counts only, never input content.
       log: (message) => console.warn(`[scroll] ${term.id}: ${message}`),
     },
@@ -8574,10 +8703,7 @@ async function completeTmuxReconnectReplay(
       requiresRedraw: false,
     });
   } catch (err) {
-    debug(
-      `[reconnect] tmux replay failed for ${terminalId}, falling back to in-memory buffer`,
-      err,
-    );
+    logFailure("reconnect", `tmux replay failed for ${terminalId}, falling back to in-memory buffer`, err);
     replayScrollbackFallback(ws, term, terminalId);
     sendReconnectLifecycle(ws, "replay-complete", {
       requiresRedraw: false,
@@ -8591,7 +8717,7 @@ async function completeTmuxReconnectReplay(
       try {
         await getScrollController(term)?.emit(ws);
       } catch (err) {
-        debug(`[reconnect] scroll position failed for ${terminalId}`, err);
+        logFailure("reconnect", `scroll position failed for ${terminalId}`, err);
       }
     }
     sendReconnectLifecycle(ws, "ready");
@@ -8773,7 +8899,7 @@ const agentScreenScheduler = createBoundedScheduler<Terminal>({
     await runAgentScreenEvaluation(term, agentScreenDeps);
   },
   onError: (term, err) =>
-    debug(`[agent-status] evaluation failed for ${term.id}`, err),
+    logFailure("agent-status", `evaluation failed for ${term.id}`, err),
 });
 
 function scheduleAgentScreenStatus(term: Terminal) {
@@ -9103,12 +9229,12 @@ async function createManagedTerminal({
     // this exit stays kept for this handle even if a later handle clears the
     // mark before the write runs (the reviewer's re-check).
     const keptAtExit = rowsKeptForRevocation.has(id);
-    getFoundationState()
+    void trackShutdownWrite(getFoundationState()
       .then((state) => {
         if (keptAtExit || rowsKeptForRevocation.has(id)) return;
         markTerminalSessionEnded(state.db, id);
       })
-      .catch((err) => debug("Failed to mark terminal session ended:", err));
+      .catch((err) => logFailure("sessions", `failed to mark session ${id} ended`, err)));
     latestHandleGeneration.delete(id);
     notifyTerminalExit(ownerId, id);
     removeTerminalState(id);
@@ -9621,9 +9747,16 @@ export function createWebApp(
     /** Company sign-in, tests only: runs in the callback between resolving
      * the person and inserting the session. */
     oidcBeforeSessionInsert?: () => void | Promise<void>;
+    /** Tests only: how long one health result is reused (default 5 s). */
+    healthCacheMs?: number;
   } = {},
 ) {
   const app = new Hono();
+  const healthMonitor = createHealthMonitor({
+    run: runHealthChecks,
+    cacheMs: options.healthCacheMs ?? HEALTH_CACHE_MS,
+  });
+  activeHealthMonitor = healthMonitor;
   // Resolve at call time (not the frozen const) so task workspaces follow the
   // current DECKTERM_STATE_DIR — keeps tests that set a temp state dir after
   // import from leaking api-task-* dirs into the live ~/.deckterm.
@@ -9648,7 +9781,7 @@ export function createWebApp(
       processedVerdictAtRound: number | null;
     },
   ) => {
-    getFoundationState()
+    void trackShutdownWrite(getFoundationState()
       .then((state) => {
         writeAuditEvent(state.db, {
           actorUserId: ownerId,
@@ -9663,7 +9796,7 @@ export function createWebApp(
           },
         });
       })
-      .catch((err) => debug("Task transition audit failed:", err));
+      .catch((err) => logFailure("tasks", "transition audit failed", err)));
   };
 
   // Advance worker/judge tasks when their agent terminal exits.
@@ -9675,7 +9808,7 @@ export function createWebApp(
           auditTaskTransition(ownerId, "task.terminal-exit", terminalId, task);
         }
       })
-      .catch((err) => debug("Task terminal-exit sync failed:", err));
+      .catch((err) => logFailure("tasks", "terminal-exit sync failed", err));
   });
 
   // Primary judge-verdict trigger: the judge agent finished while its
@@ -9694,7 +9827,7 @@ export function createWebApp(
           );
         }
       })
-      .catch((err) => debug("Task judge-completion sync failed:", err));
+      .catch((err) => logFailure("tasks", "judge-completion sync failed", err));
   });
 
   app.onError((err, c) => {
@@ -9877,6 +10010,20 @@ export function createWebApp(
 
   // Health endpoint
   app.get("/api/health", async (c) => {
+    // The checks (audit item R2, services/health-checks.ts): "failing" (the
+    // database or the state folder cannot be written, the root helper is
+    // missing or speaks another protocol) answers 503 with status "failing",
+    // so a deploy, an upgrade or a rollback does not go ahead on it.
+    // "degraded" (free space below the floor, a busy database, a tmux server
+    // that does not answer, differing helper files) keeps 200 and status
+    // "ok": a warning must not roll a release back, and the tmux server
+    // outlives every release, so no deploy or rollback could fix it. The fields stay the ones
+    // the readers read; which check failed and why goes only to the Setup
+    // doctor (administrators) and the journal. Reader by reader:
+    // docs/plans/2026-12-12-operator-visibility.md.
+    const report = await healthMonitor.get();
+    const status = report.status === "failing" ? "failing" : "ok";
+    const httpStatus = report.status === "failing" ? 503 : 200;
     // Company sign-in (review of the integrated pass, F7): no edge stands in
     // front, so without a valid sign-in session of a person the answer holds
     // only what its readers outside the app read: status and release (the
@@ -9884,17 +10031,17 @@ export function createWebApp(
     // doctor). The rest is for signed-in people; a waiting session before the
     // first owner is not one (I8, review round 2).
     if (oidcHttp && !(await requestHasPersonSession(c, oidcHttp))) {
-      return c.json({ status: "ok", release: DECKTERM_RELEASE });
+      return c.json({ status, release: DECKTERM_RELEASE }, httpStatus);
     }
     return c.json({
-      status: "ok",
+      status,
       version: DECKTERM_VERSION,
       release: DECKTERM_RELEASE,
       build: await webBuildFingerprint.get().catch(() => null),
       terminals: terminals.size,
       maxTerminals: MAX_TERMINALS,
       uptime: process.uptime(),
-    });
+    }, httpStatus);
   });
 
   app.post("/api/bootstrap", async (c) => {
@@ -11084,7 +11231,7 @@ export function createWebApp(
       try {
         await brokerKill({ tmuxServerUid: suspendMapping.osUid });
       } catch (err) {
-        debug(`[os-mapping] brokerKill tmux-server failed for ${userId}`, err);
+        logFailure("os-mapping", `brokerKill tmux-server failed for ${userId}`, err);
       }
     }
     writeAuditEvent(state.db, {
@@ -11250,7 +11397,7 @@ export function createWebApp(
       try {
         await brokerKill({ tmuxServerUid: mapping.osUid });
       } catch (err) {
-        debug(`[os-mapping] brokerKill tmux-server failed for ${userId}`, err);
+        logFailure("os-mapping", `brokerKill tmux-server failed for ${userId}`, err);
       }
     } else {
       // B2: look once more. A row (or terminal) written while the first pass
@@ -11378,7 +11525,7 @@ export function createWebApp(
         osMappingProtectedPaths(),
       );
     } catch (err) {
-      debug(`[os-mapping] account lookup failed for ${userId}`, err);
+      logFailure("os-mapping", `account lookup failed for ${userId}`, err);
     }
     const homeCanon = facts.home ? canonicalizeLexical(facts.home) : null;
     const accountHomeRootId = homeCanon
@@ -11411,7 +11558,7 @@ export function createWebApp(
         deleteOsMappingRoots(state.db, userId);
       })();
     } catch (err) {
-      debug(`[os-mapping] mapping delete failed for ${userId}`, err);
+      logFailure("os-mapping", `mapping delete failed for ${userId}`, err);
       writeAuditEvent(state.db, {
         actorUserId: gate.ownerId,
         action: "os_mapping.delete",
@@ -11499,12 +11646,18 @@ export function createWebApp(
     // company sign-in check may read the key and certificate files again
     // (review of the integrated pass, F3).
     const visibility = await actorSetupPathVisibility(c);
+    const isAdministrator = await callerIsAdministrator(c);
     const report = await runOnboardingDoctor({
       runtime: getBoundRuntime(),
       tmuxSocketPath: TMUX_BACKEND ? TMUX_SOCKET_PATH : undefined,
       extraChecks: [
-        ...((await callerIsAdministrator(c))
-          ? [adminPolicyDoctorCheck(await getFoundationState())]
+        // Administrators only: which server check fails and why (audit
+        // item R2; /api/health itself says only ok or failing).
+        ...(isAdministrator
+          ? [
+              adminPolicyDoctorCheck(await getFoundationState()),
+              healthDoctorCheck(await healthMonitor.get()),
+            ]
           : []),
         ...(brokerLine ? [brokerLine] : []),
         ...(noNewPrivilegesLine ? [noNewPrivilegesLine] : []),
@@ -11871,7 +12024,7 @@ export function createWebApp(
           } catch (err) {
             // PTY closed between the lookup and the write: a failed delivery,
             // not a route error (the message itself is already recorded).
-            debug("Task message PTY write failed:", err);
+            logFailure("tasks", "message PTY write failed", err);
             reason = "terminal_write_failed";
           }
         }
@@ -11891,7 +12044,7 @@ export function createWebApp(
         if (!appendTaskMessageEvent(taskMessagesPath(fresh.taskDir), outcome)) {
           // The message stays "pending" in the fold; the audit row below
           // still records the true outcome.
-          debug("Task message outcome append failed for", msgId);
+          logFailure("tasks", `message outcome append failed for ${msgId}`);
         }
         return {
           msgId,
@@ -13091,7 +13244,7 @@ export function createWebApp(
               restoredTerm,
               getProcessSnapshot,
             ).catch((err) => {
-              debug(`[tmux] runtime sync failed for ${restoredTerm.id}:`, err);
+              logFailure("tmux", `runtime sync failed for ${restoredTerm.id}`, err);
             });
           }
 
@@ -13151,7 +13304,7 @@ export function createWebApp(
           if (TMUX_BACKEND && t.sessionName) {
             await syncTmuxRuntimeStateShared(t, getProcessSnapshot).catch(
               (err) => {
-                debug(`[tmux] runtime sync failed for ${t.id}:`, err);
+                logFailure("tmux", `runtime sync failed for ${t.id}`, err);
               },
             );
           }
@@ -13483,7 +13636,7 @@ export function createWebApp(
     try {
       operators = await operatorDiscovery.get();
     } catch (err) {
-      debug("[operators] discovery failed:", err);
+      logFailure("operators", "discovery failed", err);
     }
     const visible = [];
     for (const operator of operators) {
@@ -15009,7 +15162,7 @@ export function createWebApp(
         ...(replacedItem ? { replaced: true, trashItemId: replacedItem.id } : {}),
       });
     } catch (err) {
-      debug(`Upload error:`, err);
+      logFailure("upload", "upload failed", err, { detail: false });
       if (err instanceof FsExecError)
         return fsErrorResponse(c, err, "Failed to upload file");
       return c.json({ error: "Failed to upload file" }, 500);
@@ -17089,13 +17242,13 @@ export async function reapScheduledTerminalClosures(
     try {
       await killTmuxSessionIfLast(term.sessionName, undefined, term.backend);
     } catch (err) {
-      debug(`[close-later] tmux kill-session error for ${id}:`, err);
+      logFailure("close-later", `tmux kill-session error for ${id}`, err);
     }
     try {
       term.proc.kill();
       term.terminal.close();
     } catch (err) {
-      debug(`[close-later] cleanup error for ${id}:`, err);
+      logFailure("close-later", `cleanup error for ${id}`, err);
     }
   }
 }
@@ -17154,7 +17307,14 @@ async function startOwnedWebServer(
     process.env.DECKTERM_PREFLIGHT !== "1";
   const startupEnv = {
     ...process.env,
-    CF_ACCESS_REQUIRED: CF_ACCESS_REQUIRED ? "1" : "0",
+    // The value this module captured at import, which the middleware uses;
+    // a value that is not a switch value is passed on as it is, so the
+    // settings check refuses it instead of it silently meaning off.
+    CF_ACCESS_REQUIRED: CF_ACCESS_REQUIRED
+      ? "1"
+      : ["", "0", "1", undefined].includes(process.env.CF_ACCESS_REQUIRED)
+        ? "0"
+        : process.env.CF_ACCESS_REQUIRED,
     CF_ACCESS_TEAM_NAME,
     CF_ACCESS_AUD,
     TRUSTED_ORIGINS: TRUSTED_ORIGINS.join(","),
@@ -17794,10 +17954,7 @@ async function startOwnedWebServer(
                   reason: validation.reason,
                 });
               } catch (err) {
-                debug(
-                  `[ws] post-registration audit write failed for ${terminalId}`,
-                  err,
-                );
+                logFailure("ws", `post-registration audit write failed for ${terminalId}`, err);
               }
               try {
                 ws.close();
@@ -17892,10 +18049,7 @@ async function startOwnedWebServer(
                   : null;
                 if (scrollMessage && controller) {
                   void controller.handle(scrollMessage).catch((err) => {
-                    debug(
-                      `[tmux] ${scrollMessage.type} failed for ${terminalId}:`,
-                      err,
-                    );
+                    logFailure("tmux", `${scrollMessage.type} failed for ${terminalId}`, err);
                   });
                 }
                 return;
@@ -17915,10 +18069,7 @@ async function startOwnedWebServer(
                 ) {
                   void scrollTmuxSessionHistory(term, direction, lines).catch(
                     (err) => {
-                      debug(
-                        `[tmux] scrollback ${direction} failed for ${terminalId}:`,
-                        err,
-                      );
+                      logFailure("tmux", `scrollback ${direction} failed for ${terminalId}`, err);
                     },
                   );
                 }
@@ -18119,7 +18270,7 @@ async function startOwnedWebServer(
             );
           } catch (err) {
             if (term.sessionName) {
-              debug(`[cleanup] tmux kill-session error for ${id}:`, err);
+              logFailure("cleanup", `tmux kill-session error for ${id}`, err);
             }
           }
 
@@ -18127,7 +18278,7 @@ async function startOwnedWebServer(
             term.proc.kill();
             term.terminal.close();
           } catch (err) {
-            debug(`Cleanup error for ${id}:`, err);
+            logFailure("cleanup", `cleanup failed for ${id}`, err);
           }
         }
       }
@@ -18166,7 +18317,7 @@ async function startOwnedWebServer(
           try {
             await markTerminalSessionEnded(state.db, id);
           } catch (err) {
-            debug(`[reaper] Failed to mark session ${id} ended in DB:`, err);
+            logFailure("reaper", `failed to mark session ${id} ended in DB`, err);
           }
 
           removeTerminalState(id);
@@ -18179,7 +18330,7 @@ async function startOwnedWebServer(
             );
           } catch (err) {
             if (term.sessionName) {
-              debug(`[reaper] tmux kill-session error for ${id}:`, err);
+              logFailure("reaper", `tmux kill-session error for ${id}`, err);
             }
           }
 
@@ -18187,7 +18338,7 @@ async function startOwnedWebServer(
             term.proc.kill();
             term.terminal.close();
           } catch (err) {
-            debug(`[reaper] Cleanup error for ${id}:`, err);
+            logFailure("reaper", `cleanup error for ${id}`, err);
           }
         }
       }
@@ -18204,7 +18355,7 @@ async function startOwnedWebServer(
     ),
     setInterval(() => {
       void pumpTmuxPipeOutput().catch((err) =>
-        debug("[tmux] pipe pump failed:", err),
+        logFailure("tmux", "pipe pump failed", err),
       );
     }, TMUX_PIPE_PUMP_INTERVAL_MS),
     setInterval(() => {
@@ -18212,7 +18363,7 @@ async function startOwnedWebServer(
       if (!operatorsAvailable() || shutdownInProgress) return;
       if (!resolveWebPushConfig(process.env)) return;
       void operatorBlockedAlerts.tick().catch((err) =>
-        debug("[operators] blocked alert check failed:", err),
+        logFailure("operators", "blocked alert check failed", err),
       );
     }, OPERATOR_ALERT_POLL_INTERVAL_MS),
   ];
@@ -18236,21 +18387,9 @@ async function startOwnedWebServer(
   // daily-restarted service still prunes daily and checkpoints weekly. No
   // VACUUM anywhere in-process (I12).
   const RETENTION_DISABLED = process.env.DECKTERM_RETENTION_DISABLED === "1";
-  const EVENT_RETENTION_DAYS = parseInt(
-    process.env.DECKTERM_EVENT_RETENTION_DAYS || "30",
-    10,
-  );
-  const SESSION_RETENTION_DAYS = parseInt(
-    process.env.DECKTERM_SESSION_RETENTION_DAYS || "30",
-    10,
-  );
-  const STATE_EVENT_RETENTION_DAYS = (() => {
-    const parsed = parseInt(
-      process.env.DECKTERM_STATE_EVENT_RETENTION_DAYS || "2",
-      10,
-    );
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 2;
-  })();
+  const EVENT_RETENTION_DAYS = envNumber("DECKTERM_EVENT_RETENTION_DAYS");
+  const SESSION_RETENTION_DAYS = envNumber("DECKTERM_SESSION_RETENTION_DAYS");
+  const STATE_EVENT_RETENTION_DAYS = envNumber("DECKTERM_STATE_EVENT_RETENTION_DAYS");
   const retentionTick = async () => {
     if (RETENTION_DISABLED) return;
     try {
@@ -18289,26 +18428,73 @@ async function startOwnedWebServer(
     setTimeout(retentionTick, 60 * 1000),
   );
 
-  // Deliberate service shutdown (deploy/restart). Tmux-backed sessions
-  // survive the restart (state-dir-scoped socket + KillMode=process), so we
-  // only detach: close client sockets WITHOUT an exit message (a plain close
-  // lets ReconnectingWebSocket reconnect into the recovered session) and kill
-  // the attach clients. Their DB rows stay active — startup reconciliation is
-  // the single source of truth for tmux liveness. Raw-mode PTYs genuinely die
-  // with the process and nothing reconciles raw rows at startup, so those are
-  // marked ended HERE, synchronously — the old async .then() write raced
-  // process.exit() in both directions (a006ae6 incident).
+  // Health in the journal (audit item R2): the checks run once a minute even
+  // when nobody asks /api/health, so a check that starts failing is logged
+  // (services/health-checks.ts logs each change of state once).
+  lifecycleTimers.push(
+    setInterval(() => {
+      if (shutdownInProgress) return;
+      void activeHealthMonitor
+        ?.get()
+        .catch((err) => logFailure("health", "the health checks failed", err));
+    }, HEALTH_JOURNAL_INTERVAL_MS),
+  );
+
+  // Deliberate service shutdown (deploy/restart), a graceful stop (audit
+  // item R2). Tmux-backed sessions survive the restart (state-dir-scoped
+  // socket + KillMode=process), so we only detach, and the people's shells
+  // and tmux sessions are never ended here:
+  //   1. stop taking new connections (Bun's stop without force: requests in
+  //      flight go on, idle keep-alive connections close);
+  //   2. close every terminal socket with code 1012 "server restarting", so
+  //      open pages reconnect at once into the recovered session instead of
+  //      waiting for a time-out (web/reconnect-classify.js); never an exit
+  //      message;
+  //   3. kill the attach clients. Their DB rows stay active: startup
+  //      reconciliation is the single source of truth for tmux liveness. Raw
+  //      PTYs die with the process, so their rows are marked ended HERE,
+  //      synchronously (startup reconciliation would end them too; this
+  //      keeps the row honest if the next start never comes). The old async
+  //      .then() write raced process.exit() in both directions (a006ae6
+  //      incident);
+  //   4. wait for requests in flight and the queued database writes (audit
+  //      rows, the session catalogue, agent resume rows, task transitions),
+  //      at most DECKTERM_SHUTDOWN_GRACE_MS (default 5000, below the unit's
+  //      TimeoutStopSec=10), then remove runtime.json, release the state
+  //      folder and exit 0.
+  // A second SIGTERM or SIGINT while waiting exits at once (exit code 1).
   const shutdownState = await getFoundationState();
+  const stopListening = server.stop.bind(server);
+  const shutdownGraceMs = envNumber("DECKTERM_SHUTDOWN_GRACE_MS");
+  let exitCalled = false;
+  const exitNow = (code: number) => {
+    if (exitCalled) return;
+    exitCalled = true;
+    removeRuntimeFileSync(DECKTERM_STATE_DIR);
+    ownership.release();
+    process.exit(code);
+  };
   const shutdownGracefully = (signal: string) => {
-    if (shutdownInProgress) return;
+    if (shutdownInProgress) {
+      console.warn(
+        `[shutdown] second ${signal}: stopping at once; requests and writes still in flight are cut`,
+      );
+      exitNow(1);
+      return;
+    }
     shutdownInProgress = true;
+    const startedAt = Date.now();
     console.log(
-      `[shutdown] ${signal}: detaching ${terminals.size} terminal(s) (${TMUX_BACKEND ? "tmux sessions preserved" : "raw sessions ended"})`,
+      `[shutdown] ${signal}: detaching ${terminals.size} terminal(s) (${TMUX_BACKEND ? "tmux sessions preserved" : "raw sessions ended"}); waiting up to ${shutdownGraceMs} ms for requests and writes in flight`,
     );
+    for (const timer of lifecycleTimers) clearTimeout(timer);
+    try {
+      void Promise.resolve(stopListening(false)).catch(() => {});
+    } catch {
+      // Already stopped.
+    }
+    const notified = closeTerminalSocketsForRestart();
     for (const term of terminals.values()) {
-      try {
-        closeTerminalSockets(term.id);
-      } catch {}
       if (!TMUX_BACKEND) {
         try {
           markTerminalSessionEnded(shutdownState.db, term.id);
@@ -18325,9 +18511,12 @@ async function startOwnedWebServer(
         term.proc.kill();
       } catch {}
     }
-    removeRuntimeFileSync(DECKTERM_STATE_DIR);
-    ownership.release();
-    process.exit(0);
+    void drainForShutdown(() => server.pendingRequests, shutdownGraceMs).then((outcome) => {
+      console.log(
+        `[shutdown] told ${notified} open page(s) to reconnect; ${outcome}; exiting after ${Date.now() - startedAt} ms`,
+      );
+      exitNow(0);
+    });
   };
   const onInt = () => shutdownGracefully("SIGINT");
   const onTerm = () => shutdownGracefully("SIGTERM");

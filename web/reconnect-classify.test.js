@@ -279,3 +279,43 @@ test("app.js: without company sign-in, or after a dropped open socket, nothing i
   expect(dropped.statuses.at(-1)).toBe("reconnecting");
   dropped.rws.close();
 });
+
+// Graceful stop (audit item R2): the server closes terminal sockets with 1012
+// ("server restarting"). The page reconnects at once and then quickly, and
+// keeps its normal retry budget for real outages.
+import { isServerRestartClose, restartReconnectDelay } from "./reconnect-classify";
+
+test("1012 is the server restarting; every other code is not", () => {
+  expect(isServerRestartClose(1012)).toBe(true);
+  for (const code of [1000, 1001, 1006, 1011, 4401, undefined]) {
+    expect(isServerRestartClose(code)).toBe(false);
+  }
+});
+
+test("after a restart close: the first try at once, then every 500 ms for a minute, then the normal backoff", () => {
+  expect(restartReconnectDelay({ tries: 0, sinceMs: 0 })).toBe(0);
+  expect(restartReconnectDelay({ tries: 1, sinceMs: 400 })).toBe(500);
+  expect(restartReconnectDelay({ tries: 40, sinceMs: 59_000 })).toBe(500);
+  expect(restartReconnectDelay({ tries: 41, sinceMs: 60_001 })).toBe(null);
+});
+
+test("app.js: a socket closed with 1012 reconnects at once and a failed try during the restart keeps the retry budget", async () => {
+  const { rws, Socket, statuses } = openTerminalSocket({
+    companySignIn: false,
+    authMeStatus: 200,
+  });
+  Socket.made[0].open();
+  Socket.made[0].closeWith(1012);
+  await Bun.sleep(20);
+  // A new socket already, not after the 1 s first backoff step.
+  expect(Socket.made).toHaveLength(2);
+  expect(statuses).toContain("reconnecting");
+  // The new server is not up yet: the connect fails.
+  for (let i = 0; i < 12; i++) {
+    Socket.made.at(-1).closeWith(1006);
+  }
+  expect(rws.retryCount).toBe(0);
+  expect(statuses).not.toContain("failed");
+  expect(rws.reconnectTimer).not.toBe(null);
+  rws.close();
+});

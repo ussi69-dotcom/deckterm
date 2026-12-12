@@ -9,6 +9,7 @@ import {
   rename as fsRename,
   chmod,
 } from "node:fs/promises";
+import { numberSettingOrDefault } from "../settings-check";
 import { join, dirname } from "node:path";
 import { brokerExec } from "./broker-client";
 
@@ -294,8 +295,11 @@ export function matchGrantedRootCandidates(
 // cap ⇒ FsExecError("isolation_busy") → 429 at the route. Legacy has no cap.
 // ---------------------------------------------------------------------------
 
-const PER_UID_CAP = Number(process.env.DECKTERM_ISOLATION_PER_UID_CAP || "8");
-const GLOBAL_CAP = Number(process.env.DECKTERM_ISOLATION_GLOBAL_CAP || "64");
+// Checked settings (backend/settings-check.ts): a value that is not a number
+// refuses the start, and the reader never returns NaN, which would have made
+// `inflight >= cap` false and removed the cap.
+const PER_UID_CAP = numberSettingOrDefault(process.env, "DECKTERM_ISOLATION_PER_UID_CAP");
+const GLOBAL_CAP = numberSettingOrDefault(process.env, "DECKTERM_ISOLATION_GLOBAL_CAP");
 const perUidInflight = new Map<number, number>();
 let globalInflight = 0;
 

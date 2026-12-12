@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { numberSettingOrDefault } from "../settings-check";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 
 /**
@@ -237,7 +238,7 @@ export function resolveEligibilityPolicy(
   getuid: () => number = () => process.getuid?.() ?? -1,
   getgid: () => number = () => process.getgid?.() ?? -1,
 ): EligibilityPolicy {
-  const minUid = Number(env.DECKTERM_MIN_UID || "1000");
+  const minUid = numberSettingOrDefault(env, "DECKTERM_MIN_UID");
   const requiredGroupName = env.DECKTERM_OS_USERS_GROUP || "deckterm-users";
   const requiredGroupGid = resolveGroupGid(requiredGroupName) ?? -1;
 

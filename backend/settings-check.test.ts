@@ -1,0 +1,283 @@
+import { describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  SETTINGS,
+  checkSetting,
+  checkSettings,
+  numberSettingOrDefault,
+  readNumberSetting,
+  type NumberSetting,
+} from "./settings-check";
+import { formatStartupProblems, validateStartupConfig } from "./startup-config";
+
+// Part C of the operator-visibility work (audit of 11 December, item R2):
+// every number and choice setting has bounds, and a value that cannot be
+// read refuses the start with one plain line.
+
+const repo = join(import.meta.dir, "..");
+const numbers = SETTINGS.filter(
+  (s): s is NumberSetting => s.kind === "integer" || s.kind === "number",
+);
+
+function minOf(setting: NumberSetting, env: Record<string, string> = {}): number {
+  return typeof setting.min === "function" ? setting.min(env) : setting.min;
+}
+
+describe("each number setting's bounds", () => {
+  test.each(numbers.map((s) => [s.name, s] as const))("%s", (_name, setting) => {
+    const min = minOf(setting);
+    const ok = (value: string) => checkSetting(setting, { [setting.name]: value });
+    expect(ok(String(min))).toBeNull();
+    expect(ok(String(setting.max))).toBeNull();
+    expect(ok(` ${setting.max} `)).toBeNull();
+    expect(ok("")).toBeNull();
+    expect(ok(String(min - 1))).toContain("outside the accepted range");
+    expect(ok(String(setting.max + 1))).toContain("outside the accepted range");
+    expect(ok("2O")).toContain("not a");
+    expect(ok("10abc")).toContain("not a");
+    expect(ok("1e3")).toContain("not a");
+    expect(ok("NaN")).toContain("not a");
+    if (setting.kind === "integer") expect(ok("1.5")).toContain("not a whole number");
+  });
+
+  test("the tab-close grace is at least 250 ms in development and 10000 ms elsewhere", () => {
+    const grace = numbers.find((s) => s.name === "DECKTERM_TAB_CLOSE_GRACE_MS")!;
+    expect(checkSetting(grace, { DECKTERM_TAB_CLOSE_GRACE_MS: "300", DECKTERM_RUNTIME_ENV: "development" })).toBeNull();
+    expect(checkSetting(grace, { DECKTERM_TAB_CLOSE_GRACE_MS: "300" })).toContain("10000");
+  });
+});
+
+describe("switches and lists", () => {
+  const switches = SETTINGS.filter((s) => s.kind === "switch");
+  test.each(switches.map((s) => [s.name] as const))("%s takes 1, 0 or nothing; tolerates false, no and off; refuses the rest", (name) => {
+    const setting = switches.find((s) => s.name === name)!;
+    for (const value of ["1", "0", ""]) expect(checkSetting(setting, { [name]: value })).toBeNull();
+    // The words that have always meant off (the server reads only 1 as on),
+    // in any letter case: older settings files have them.
+    for (const value of ["false", "no", "off", "FALSE", "No", "OFF"]) {
+      expect([value, checkSetting(setting, { [name]: value })]).toEqual([value, null]);
+    }
+    // Words that read as on, but have always been read as off: refused.
+    for (const value of ["true", "yes", "on", "TRUE", "Yes"]) {
+      expect(checkSetting(setting, { [name]: value })).toBe(
+        `${name} is "${value}": use 1; \`${value}\` has always been read as off.`,
+      );
+    }
+    for (const value of [" 1", "2", "enabled"]) {
+      expect(checkSetting(setting, { [name]: value })).toContain("has always been read as off.");
+    }
+  });
+
+  test("the refusal of an on-word in the start-up check's words, with the accepted form unchanged", () => {
+    expect(formatStartupProblems(checkSettings({ DECKTERM_OS_ISOLATION: "true" }))).toBe(
+      [
+        "DeckTerm did not start: 1 configuration problem. Fix it and start again.",
+        "- DECKTERM_OS_ISOLATION: DECKTERM_OS_ISOLATION is \"true\": use 1; `true` has always been read as off. Fix: Write 1 to switch it on, or 0 (or nothing) to leave it off.",
+      ].join("\n"),
+    );
+  });
+
+  test("the server's own readers of every switch compare with \"1\", so false, no and off really are off", () => {
+    // Every read of a switch in backend/ and scripts/ (tests aside) must be
+    // followed by === "1" or !== "1". Allowed otherwise: an assignment that
+    // writes a value, and start-up handing the raw CF_ACCESS_REQUIRED value
+    // to this check (backend/server.ts, startupEnv).
+    const names = switches.map((s) => s.name).join("|");
+    const read = new RegExp(`(?:process\\.env|\\benv|values|startupEnv)\\s*(?:\\.|\\[")(${names})\\b"?\\]?`, "g");
+    const offenders: string[] = [];
+    let reads = 0;
+    const scan = (path: string, source: string) => {
+      for (const match of source.matchAll(read)) {
+        reads++;
+        const after = source.slice(match.index! + match[0].length, match.index! + match[0].length + 40);
+        if (/^\s*[!=]==?\s*"1"/.test(after)) continue;
+        if (/^\s*=\s*"/.test(after)) continue;
+        if (path === "backend/server.ts" && match[0] === "process.env.CF_ACCESS_REQUIRED" && /^(\)\s*\?\s*"0"|,\s*CF_ACCESS_TEAM_NAME)/.test(after.trimStart().replace(/^\s+/, ""))) continue;
+        offenders.push(`${path}: ${match[0]}${after.split("\n")[0]}`);
+      }
+    };
+    // The scan catches a reader that treats any non-empty value as on.
+    scan("synthetic.ts", "const on = Boolean(process.env.DECKTERM_OS_ISOLATION);\nif (env.TMUX_BACKEND) run();");
+    expect(offenders).toHaveLength(2);
+    offenders.length = 0;
+    reads = 0;
+    for (const path of new Bun.Glob("{backend,scripts}/**/*.ts").scanSync({ cwd: repo })) {
+      if (/\.test\.ts$|test-support\/|isolation-e2e\//.test(path)) continue;
+      scan(path, readFileSync(join(repo, path), "utf8"));
+    }
+    expect(reads).toBeGreaterThan(25);
+    expect(offenders).toEqual([]);
+  });
+
+  test("DECKTERM_TASK_PROVIDERS takes codex and claude only", () => {
+    const setting = SETTINGS.find((s) => s.name === "DECKTERM_TASK_PROVIDERS")!;
+    expect(checkSetting(setting, { DECKTERM_TASK_PROVIDERS: "codex,claude" })).toBeNull();
+    expect(checkSetting(setting, { DECKTERM_TASK_PROVIDERS: " claude " })).toBeNull();
+    expect(checkSetting(setting, { DECKTERM_TASK_PROVIDERS: "codex,gpt" })).toContain('"gpt"');
+    expect(checkSetting(setting, { DECKTERM_TASK_PROVIDERS: "," })).toContain("lists nothing");
+  });
+});
+
+describe("the refusal line", () => {
+  test("names the setting, the value's problem and the accepted form, in the start-up check's words", () => {
+    const problems = checkSettings({ OPENCODE_WEB_MAX_TERMINALS: "2O" });
+    expect(formatStartupProblems(problems)).toBe(
+      [
+        "DeckTerm did not start: 1 configuration problem. Fix it and start again.",
+        '- OPENCODE_WEB_MAX_TERMINALS: OPENCODE_WEB_MAX_TERMINALS is "2O", which is not a whole number. Fix: Write a whole number from 1 to 10000, or remove the line to use the default (10).',
+      ].join("\n"),
+    );
+  });
+
+  test("0 that means never is said in the accepted form", () => {
+    const [problem] = checkSettings({ TERMINAL_IDLE_TIMEOUT_MS: "-5" });
+    expect(problem.fix).toContain("(0: never)");
+  });
+
+  test("a value that does not look like a number or a word is not echoed", () => {
+    const [problem] = checkSettings({ SCROLLBACK_MAX_LINES: "abc\"; rm -rf" });
+    expect(problem.problem).toContain("(value not shown)");
+    expect(problem.problem).not.toContain("rm -rf");
+  });
+
+  test("every problem at once", () => {
+    const problems = checkSettings({
+      OPENCODE_WEB_MAX_TERMINALS: "0",
+      TMUX_BACKEND: "true",
+      DECKTERM_ISOLATION_PER_UID_CAP: "eight",
+    });
+    expect(problems.map((p) => p.key).sort()).toEqual(
+      ["DECKTERM_ISOLATION_PER_UID_CAP", "OPENCODE_WEB_MAX_TERMINALS", "TMUX_BACKEND"].sort(),
+    );
+    expect(problems.every((p) => p.level === "error")).toBe(true);
+  });
+
+  test("the start-up check (installer and doctors run it too) refuses a refused value", () => {
+    const problems = validateStartupConfig(
+      { DECKTERM_RUNTIME_ENV: "development", MAX_TERMINALS_PER_USER: "1O" },
+      { host: "127.0.0.1", port: 4174 },
+    );
+    expect(problems.filter((p) => p.level === "error").map((p) => p.key)).toEqual([
+      "MAX_TERMINALS_PER_USER",
+    ]);
+  });
+});
+
+describe("readers never return NaN or no limit", () => {
+  test("a refused value reads as the default", () => {
+    expect(numberSettingOrDefault({ OPENCODE_WEB_MAX_TERMINALS: "2O" }, "OPENCODE_WEB_MAX_TERMINALS")).toBe(10);
+    expect(numberSettingOrDefault({ DECKTERM_ISOLATION_GLOBAL_CAP: "x" }, "DECKTERM_ISOLATION_GLOBAL_CAP")).toBe(64);
+    expect(numberSettingOrDefault({}, "SCROLLBACK_MAX_BYTES")).toBe(1024 * 1024);
+  });
+
+  test("dependent defaults follow the setting they depend on", () => {
+    expect(numberSettingOrDefault({ OPENCODE_WEB_TERMINAL_RATE_LIMIT_MAX_REQUESTS: "7" }, "TERMINAL_RATE_LIMIT_PER_USER_MAX")).toBe(7);
+    expect(numberSettingOrDefault({ TERMINAL_RATE_LIMIT_PER_USER_MAX: "5" }, "TERMINAL_RATE_LIMIT_GLOBAL_MAX")).toBe(20);
+    expect(numberSettingOrDefault({ AGENT_RESPONDING_IDLE_MS: "5000" }, "CLAUDE_AGENT_RESPONDING_IDLE_MS")).toBe(5000);
+  });
+
+  test("never-settings: unset and 0 read as null (never)", () => {
+    expect(readNumberSetting({}, "TERMINAL_IDLE_TIMEOUT_MS")).toBeNull();
+    expect(readNumberSetting({ TERMINAL_IDLE_TIMEOUT_MS: "0" }, "TERMINAL_IDLE_TIMEOUT_MS")).toBeNull();
+    expect(readNumberSetting({ DECKTERM_ORPHAN_TTL_HOURS: "1.5" }, "DECKTERM_ORPHAN_TTL_HOURS")).toBe(1.5);
+  });
+});
+
+// The settings every current install uses must still pass: the example file,
+// the unit templates under deploy/ and ops/, what the installer writes and
+// what the release driver gives its trial start.
+function keyValues(text: string): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const raw of text.split("\n")) {
+    const commented = /^\s*#/.test(raw);
+    const line = raw.replace(/^\s*#\s?/, "").replace(/^Environment=/, "").trim();
+    const match = /^([A-Z][A-Z0-9_]*)=(.*)$/.exec(line);
+    if (!match) continue;
+    // A commented line is an example only when it is KEY=VALUE alone, not
+    // prose that mentions a setting.
+    if (commented && /\s/.test(match[2].trim())) continue;
+    let value = match[2].trim();
+    if (/^".*"$/.test(value)) value = value.slice(1, -1);
+    // Placeholders such as <home> are not values.
+    if (value.includes("<")) continue;
+    env[match[1]] = value;
+  }
+  return env;
+}
+
+describe("current installs still pass", () => {
+  test(".env.example, its commented examples included", () => {
+    const env = keyValues(readFileSync(join(repo, ".env.example"), "utf8"));
+    expect(Object.keys(env).length).toBeGreaterThan(20);
+    expect(checkSettings(env)).toEqual([]);
+  });
+
+  test("the unit templates under deploy/ and ops/", () => {
+    for (const dir of ["deploy/systemd", "ops/systemd"]) {
+      for (const name of readdirSync(join(repo, dir))) {
+        const env = keyValues(readFileSync(join(repo, dir, name), "utf8"));
+        expect([dir, name, checkSettings(env)]).toEqual([dir, name, []]);
+      }
+    }
+  });
+
+  test("the installer's written values and the release driver's trial start", () => {
+    for (const env of [
+      { PORT: "4173", HOST: "127.0.0.1", TMUX_BACKEND: "1", CF_ACCESS_REQUIRED: "1", DECKTERM_PUBLISH_MODE: "cloudflare-access" },
+      { PORT: "4180", HOST: "127.0.0.1", TMUX_BACKEND: "1", CF_ACCESS_REQUIRED: "0", DECKTERM_PUBLISH_MODE: "cloudflare-tunnel" },
+      { PORT: "4273", DECKTERM_PREFLIGHT: "1", DECKTERM_RETENTION_DISABLED: "1", TMUX_BACKEND: "0" },
+    ]) {
+      expect(checkSettings(env)).toEqual([]);
+    }
+    // The installer's source writes these switch values and nothing else.
+    const installer = readFileSync(join(repo, "scripts/install.ts"), "utf8");
+    for (const [, key, value] of installer.matchAll(/values\.([A-Z_]+) = "([^"]*)"/g)) {
+      expect([key, checkSettings({ [key]: value })]).toEqual([key, []]);
+    }
+  });
+});
+
+describe("a real start refuses", () => {
+  test("a typo in a cap stops the start with the line, before the database is opened", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "dk-set-"));
+    try {
+      // --no-env-file: a checkout's .env must not add settings to this start.
+      const child = Bun.spawn(["bun", "--no-env-file", "run", "backend/index.ts"], {
+        cwd: repo,
+        env: {
+          HOME: process.env.HOME,
+          PATH: process.env.PATH,
+          LANG: "C.UTF-8",
+          // Pinned: Bun's .env auto-load must not point this child at a real
+          // state folder.
+          DECKTERM_STATE_DIR: join(dir, "state"),
+          PORT: "0",
+          HOST: "127.0.0.1",
+          DECKTERM_RUNTIME_ENV: "development",
+          DECKTERM_PUBLISH_MODE: "local",
+          CF_ACCESS_REQUIRED: "0",
+          TMUX_BACKEND: "0",
+          DECKTERM_OS_ISOLATION: "0",
+          DECKTERM_LEGACY_NO_BOOTSTRAP: "1",
+          OPENCODE_WEB_MAX_TERMINALS: "2O",
+          TMUX_SESSION_NAMESPACE: "settingscheck",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const timer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+      const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+      clearTimeout(timer);
+      expect(code).toBe(1);
+      expect(stderr).toContain("DeckTerm did not start: 1 configuration problem.");
+      expect(stderr).toContain('- OPENCODE_WEB_MAX_TERMINALS: OPENCODE_WEB_MAX_TERMINALS is "2O", which is not a whole number.');
+      expect(stderr).not.toContain("    at ");
+      // Refused before the database was created.
+      expect(existsSync(join(dir, "state", "deckterm.db"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
