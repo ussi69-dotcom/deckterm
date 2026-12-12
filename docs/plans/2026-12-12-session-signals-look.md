@@ -431,6 +431,32 @@ The owner's four approved parts map onto this order: colours and type are slices
   Agents panel section. In the pictures the terminal boxes differ only at the active pane's ring and where the toast
   lies over a terminal (P1: 0 pixels). The Sessions button keeps its green tint, and the three end-to-end specs named
   above run after the merge.
+- **Slice 5, 12 December 2026.** The git panel (both parts: the old panel rules and the lazygit layout), the file
+  explorer, the extra keys, the Settings sheet and `web/interaction.css` read tokens by the slice 4 role rules: 73
+  declarations changed and three were added. Selected, current and latched read `--surface-3` with a `--text` edge
+  (the git file row, the timeline row, the active segmented button, the current branch, which gained an inset 2 px edge,
+  the latched modifier key, and the open extra-keys toggle, which gained the selected fill); focus rings, links and the
+  focused text fields read `--focus`; commit hashes, hunk headers and git icons read `--secondary`; the lazygit
+  `.panel-active` ring reads `--secondary` like the active pane. Dead fallbacks went (`var(--accent-red, #ff7b72)`
+  and the like became the token the property already gave), the undefined `--border-color` became `--border`, the
+  file dialog's backdrop reads `--scrim` and its primary button is the light primary button. Git letters keep their
+  meaning (deleted reads `--error`, added keeps its green), diff lines keep green and red, and git "modified" stays as
+  it is for slice 6. The Settings and Users admin rules are unchanged: they keep reading `--color-accent`, and the
+  one literal there (white ink on the Accent fill) waits for slice 6. Inside the terminal box the scrollbar, the phone
+  edge fades and the input-method underline read tokens; in the pictures only the edge fades show (one colour step,
+  the 14 px strips at both sides of the phone terminal), because headless Chromium hides scrollbars and no scene
+  composes text. "Delete permanently" in the file-trash dialog is now a red danger button (`--error` fill, the white
+  ink of the other red confirm buttons): 3.35:1, still below 4.5 until slice 8 decides that ink. The extra-keys toggle
+  rule that read three undefined properties is removed: `web/index.html` has no `#extra-keys-toggle-btn` and no
+  script creates one (`web/app.js` only looks it up with optional chaining). `web/design-tokens.test.js` now checks
+  both sheets whole, including `@keyframes` and `@container` blocks: no colour literal outside `:root` except 149
+  listed declarations, each with its owner (slices 6 to 13, or kept for good: diff lines, git added and deleted, the
+  reconnect overlay), plus two kinds recognised by shape (black-only shadows for slice 13, `#000` in mask images).
+  Twenty-six declarations sit in rules no slice's file list names; the operator assigned them to slice 8 (the Setup
+  check colours and two error tints, 10), slice 12 (the Sessions button, server load chips and phone action bars, 9)
+  and slice 13 (floating bars and the file editor's backdrop, 7). Ten more had no owner: touch scrolling (3) and the
+  developer debug overlay (5) go to slice 13, the app panel's pills (2) to slice 8. The ten terminal-box entries that
+  slice 4 handed to this slice are gone from slice 4's kept list.
 
 ## What needs the owner
 

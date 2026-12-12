@@ -1728,8 +1728,8 @@ body {
     left: 0;
     background: linear-gradient(
       90deg,
-      rgba(13, 17, 23, 0.9),
-      rgba(13, 17, 23, 0)
+      color-mix(in srgb, var(--surface-0) 90%, transparent),
+      transparent
     );
   }
 
@@ -1737,8 +1737,8 @@ body {
     right: 0;
     background: linear-gradient(
       270deg,
-      rgba(13, 17, 23, 0.9),
-      rgba(13, 17, 23, 0)
+      color-mix(in srgb, var(--surface-0) 90%, transparent),
+      transparent
     );
   }
 }
@@ -1761,7 +1761,7 @@ body {
 .terminal-wrapper .xterm .xterm-viewport,
 .xterm .xterm-viewport {
   scrollbar-width: auto !important;
-  scrollbar-color: #6e7681 #161b22 !important;
+  scrollbar-color: var(--muted) var(--surface-1) !important;
 }
 
 .terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar,
@@ -1772,26 +1772,26 @@ body {
 
 .terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-track,
 .xterm .xterm-viewport::-webkit-scrollbar-track {
-  background: #161b22 !important;
-  border-left: 1px solid #30363d !important;
+  background: var(--surface-1) !important;
+  border-left: 1px solid var(--border) !important;
 }
 
 .terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-thumb,
 .xterm .xterm-viewport::-webkit-scrollbar-thumb {
-  background: #6e7681 !important;
+  background: var(--muted) !important;
   border-radius: 7px !important;
-  border: 3px solid #161b22 !important;
+  border: 3px solid var(--surface-1) !important;
   min-height: 40px !important;
 }
 
 .terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-thumb:hover,
 .xterm .xterm-viewport::-webkit-scrollbar-thumb:hover {
-  background: #8b949e !important;
+  background: var(--secondary) !important;
 }
 
 .terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-thumb:active,
 .xterm .xterm-viewport::-webkit-scrollbar-thumb:active {
-  background: #58a6ff !important;
+  background: var(--text) !important;
 }
 
 body.touch-input-mode .xterm .xterm-helper-textarea {
@@ -1817,7 +1817,7 @@ body.touch-input-mode .xterm .composition-view.active {
   background: var(--bg-tertiary) !important;
   opacity: 1 !important;
   text-decoration: underline;
-  text-decoration-color: var(--accent-blue);
+  text-decoration-color: var(--focus);
   text-underline-offset: 2px;
   z-index: 5;
 }
@@ -3622,7 +3622,7 @@ body.touch-input-mode .xterm .composition-view.active {
   background: var(--bg-secondary);
   box-shadow:
     0 24px 60px rgba(0, 0, 0, 0.45),
-    0 0 0 1px rgba(255, 255, 255, 0.03) inset;
+    0 0 0 1px var(--surface-2) inset;
   overflow: hidden;
 }
 
@@ -3742,7 +3742,7 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 6px;
   margin: 8px 6px;
   padding: 12px;
-  border: 1px dashed rgba(139, 148, 158, 0.28);
+  border: 1px dashed var(--border);
   border-radius: 8px;
   color: var(--text-secondary);
   line-height: 1.5;
@@ -4016,12 +4016,12 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 /* Modifiers look like any other key at rest; latched (applies to the next
-   key) is an unmistakable solid accent with an inner ring. */
+   key) is unmistakable: the selected fill with a doubled text-coloured edge. */
 .ek-btn.ek-modifier.active {
-  background: #1f6feb;
-  color: #fff;
-  border-color: #58a6ff;
-  box-shadow: inset 0 0 0 1px #58a6ff;
+  background: var(--surface-3);
+  color: var(--text);
+  border-color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--text);
   font-weight: 700;
 }
 
@@ -4065,8 +4065,9 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .ek-toggle[aria-expanded="true"] {
-  border-color: var(--accent-blue);
-  color: var(--accent-blue);
+  background: var(--surface-3);
+  border-color: var(--text);
+  color: var(--text);
 }
 
 /* Agent quick replies: compact pill chips in the first extra-keys row,
@@ -4112,12 +4113,12 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .btn-icon-action-palette {
-  border-color: rgba(88, 166, 255, 0.24);
-  color: var(--accent-blue);
+  border-color: var(--border);
+  color: var(--text);
 }
 
 .btn-icon-action-palette:hover {
-  border-color: rgba(88, 166, 255, 0.45);
+  border-color: var(--border-strong);
 }
 
 /* =============================================================================
@@ -6487,7 +6488,7 @@ body.chrome-mobile .compose-sheet-history-item {
 
 .git-branch {
   font-size: 12px;
-  color: var(--accent-blue);
+  color: var(--text);
   font-family: "JetBrains Mono", monospace;
   flex: 1 1 auto;
   min-width: 40px;
@@ -6564,7 +6565,7 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-file-status.untracked {
-  background: rgba(139, 148, 158, 0.2);
+  background: var(--surface-3);
   color: var(--text-secondary);
 }
 
@@ -6642,7 +6643,7 @@ body.chrome-mobile .compose-sheet-history-item {
 
 .git-commit textarea:focus {
   outline: none;
-  border-color: var(--accent-blue);
+  border-color: var(--focus);
 }
 
 .git-commit textarea:focus-visible {
@@ -6936,15 +6937,6 @@ body.chrome-mobile .compose-sheet-history-item {
 /* =============================================================================
    EXTRA KEYS TOGGLE BUTTON
    ============================================================================= */
-
-#extra-keys-toggle-btn.active {
-  background: var(--accent-color);
-  color: var(--bg-color);
-}
-
-#extra-keys-toggle-btn.active:hover {
-  background: var(--accent-hover);
-}
 
 /* Hide toggle button on mobile (extra keys managed by keyboard) */
 @media (pointer: coarse) and (hover: none) {
@@ -7292,7 +7284,7 @@ body.chrome-mobile .compose-sheet-history-item {
 .git-file-group-count {
   padding: 0 6px;
   border-radius: 10px;
-  background: var(--bg-hover, rgba(255, 255, 255, 0.1));
+  background: var(--surface-3);
   font-size: 10px;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0;
@@ -7328,10 +7320,10 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 .git-file-group-icon.deleted {
   background: rgba(248, 81, 73, 0.2);
-  color: #f85149;
+  color: var(--error);
 }
 .git-file-group-icon.untracked {
-  background: rgba(139, 148, 158, 0.2);
+  background: var(--surface-3);
   color: var(--text-secondary);
 }
 
@@ -7406,8 +7398,8 @@ body.chrome-mobile .compose-sheet-history-item {
 
 /* File items - lazygit style */
 .git-file.selected {
-  background: rgba(88, 166, 255, 0.15);
-  outline: 1px solid var(--accent-blue);
+  background: var(--surface-3);
+  outline: 1px solid var(--text);
 }
 
 .git-file {
@@ -7421,7 +7413,7 @@ body.chrome-mobile .compose-sheet-history-item {
   color: #e3b341;
 }
 .git-file-status.deleted {
-  color: #f85149;
+  color: var(--error);
 }
 .git-file-status.untracked {
   color: var(--text-secondary);
@@ -7518,8 +7510,8 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-segmented > button.active {
-  background: rgba(88, 166, 255, 0.16);
-  color: var(--accent-blue);
+  background: var(--surface-3);
+  color: var(--text);
 }
 
 .git-segmented > button:focus-visible {
@@ -7562,17 +7554,17 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-timeline-row:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.05));
+  background: var(--surface-3);
 }
 
 .git-timeline-row.selected {
-  background: rgba(88, 166, 255, 0.12);
-  border-left-color: var(--accent-blue);
+  background: var(--surface-3);
+  border-left-color: var(--text);
 }
 
 .git-timeline-hash {
   font-family: var(--font-mono, monospace);
-  color: var(--accent-blue);
+  color: var(--secondary);
   flex: 0 0 auto;
 }
 
@@ -7619,8 +7611,8 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .d2h-info {
-  background: rgba(88, 166, 255, 0.1) !important;
-  color: var(--accent-blue) !important;
+  background: var(--surface-2) !important;
+  color: var(--secondary) !important;
 }
 
 /* Plain diff fallback */
@@ -7641,7 +7633,7 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .diff-line.diff-hunk {
-  color: var(--accent-blue);
+  color: var(--secondary);
   font-weight: 600;
 }
 
@@ -7710,12 +7702,13 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-branch-item.current {
-  background: rgba(88, 166, 255, 0.1);
+  background: var(--surface-3);
+  box-shadow: inset 2px 0 0 var(--text);
   cursor: default;
 }
 
 .git-branch-icon {
-  color: var(--accent-blue);
+  color: var(--secondary);
 }
 
 .git-branch-name {
@@ -7756,7 +7749,7 @@ body.chrome-mobile .compose-sheet-history-item {
 
 .git-amend input {
   margin: 0;
-  accent-color: var(--accent-blue);
+  accent-color: var(--text);
 }
 
 .git-amend input:focus-visible {
@@ -7791,7 +7784,7 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-stash-icon {
-  color: var(--accent-blue);
+  color: var(--secondary);
 }
 
 .git-stash-msg {
@@ -7806,7 +7799,7 @@ body.chrome-mobile .compose-sheet-history-item {
   font-size: 10px;
   padding: 1px 6px;
   background: transparent;
-  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.15));
+  border: 1px solid var(--border);
   border-radius: 3px;
   color: var(--text-secondary);
   cursor: pointer;
@@ -7824,7 +7817,7 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-stash-drop:hover {
-  color: var(--accent-red, #f85149);
+  color: var(--error);
 }
 
 .git-branch.clickable:hover {
@@ -7859,11 +7852,11 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-commit-status.error {
-  color: var(--accent-red, #e06c75);
+  color: var(--error);
 }
 
 .git-commit-status.success {
-  color: var(--accent-green, #98c379);
+  color: var(--done);
 }
 
 .git-commit-area textarea {
@@ -7881,7 +7874,7 @@ body.chrome-mobile .compose-sheet-history-item {
 
 .git-commit-area textarea:focus {
   outline: none;
-  border-color: var(--accent-blue);
+  border-color: var(--focus);
 }
 
 .git-commit-area textarea:focus-visible {
@@ -7942,7 +7935,7 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .panel-active {
-  box-shadow: inset 0 0 0 1px var(--accent-blue);
+  box-shadow: inset 0 0 0 1px var(--secondary);
 }
 
 /* =============================================================================
@@ -11557,7 +11550,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   justify-content: space-between;
   gap: 12px;
   padding: 18px 16px 14px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  border-bottom: 1px solid var(--border-subtle);
   flex: 0 0 auto;
 }
 
@@ -11580,11 +11573,11 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
     width: min(720px, calc(100vw - 32px));
     height: calc(100vh - var(--toolbar-height) - 28px);
     margin: calc(var(--toolbar-height) + 12px) 16px 16px auto;
-    border: 1px solid rgba(48, 54, 61, 0.92);
+    border: 1px solid var(--border);
     border-radius: 24px;
     box-shadow:
       0 24px 60px rgba(0, 0, 0, 0.45),
-      0 0 0 1px rgba(255, 255, 255, 0.03) inset;
+      0 0 0 1px var(--surface-2) inset;
   }
 }
 

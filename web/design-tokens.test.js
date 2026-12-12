@@ -523,19 +523,6 @@ const SLICE_4_KEPT = [
   // colour (slice 8).
   ["terminal container and tiles", ".tile-close-btn:hover, .tile-close-btn:focus-visible", "color"],
   ["terminal container and tiles", ".tile-close-confirm .confirm-close", "color"],
-  // Drawn inside the terminal box, which this slice must leave unchanged:
-  // the terminal's scrollbar, the phone's edge fades over the terminal (they
-  // fade to transparent) and the input-method underline.
-  ["terminal container and tiles", ".terminal-wrapper::before", "background"],
-  ["terminal container and tiles", ".terminal-wrapper::after", "background"],
-  ["terminal container and tiles", ".terminal-wrapper .xterm .xterm-viewport, .xterm .xterm-viewport", "scrollbar-color"],
-  ["terminal container and tiles", ".terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-track, .xterm .xterm-viewport::-webkit-scrollbar-track", "background"],
-  ["terminal container and tiles", ".terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-track, .xterm .xterm-viewport::-webkit-scrollbar-track", "border-left"],
-  ["terminal container and tiles", ".terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-thumb, .xterm .xterm-viewport::-webkit-scrollbar-thumb", "background"],
-  ["terminal container and tiles", ".terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-thumb, .xterm .xterm-viewport::-webkit-scrollbar-thumb", "border"],
-  ["terminal container and tiles", ".terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-thumb:hover, .xterm .xterm-viewport::-webkit-scrollbar-thumb:hover", "background"],
-  ["terminal container and tiles", ".terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-thumb:active, .xterm .xterm-viewport::-webkit-scrollbar-thumb:active", "background"],
-  ["terminal container and tiles", "body.touch-input-mode .xterm .composition-view.active", "text-decoration-color"],
 ];
 
 const ANY_LITERAL = /#[0-9a-f]{3,8}\b|\brgba?\([^)]*\)|(?<![\w-])(?:white|black|gr[ae]y)(?![\w-])/gi;
@@ -661,4 +648,315 @@ test("keyboard focus keeps a --focus ring where hover and focus share a rule", (
 test("the active pane reads a --secondary ring", () => {
   expect(resolve(".tile.active", "border-color")).toBe("var(--secondary)");
   expect(resolve(".tile.active", "box-shadow")).toBe("0 0 0 1px var(--secondary)");
+});
+
+// Slice 5: the last neutral and blue literals of the git panel, the file
+// explorer, the extra keys, the Settings sheet and web/interaction.css read
+// tokens, and so do the three things slice 4 left inside the terminal box
+// (the terminal's scrollbar, the phone edge fades, the input-method
+// underline). From here on no colour literal is left in either sheet outside
+// :root, except the declarations below. Every entry names its owner: a later
+// slice, or "kept" for the exceptions the plan keeps for good. Two kinds are
+// recognised by shape instead of listed: a shadow made only of black (slice
+// 13, one shadow pair) and #000 inside a mask image (opacity, never painted).
+// Every block counts: top level, @media, @container and @keyframes frames.
+function everyDeclaration(text, at = "", out = []) {
+  let i = 0;
+  while (i < text.length) {
+    const open = text.indexOf("{", i);
+    if (open < 0) break;
+    const prelude = text.slice(i, open).replace(/\s+/g, " ").trim();
+    let depth = 1;
+    let j = open + 1;
+    while (j < text.length && depth > 0) {
+      if (text[j] === "{") depth += 1;
+      else if (text[j] === "}") depth -= 1;
+      j += 1;
+    }
+    const body = text.slice(open + 1, j - 1);
+    if (prelude.startsWith("@keyframes")) {
+      // A frame's selector is written after its animation's name.
+      everyDeclaration(body, prelude, out);
+    } else if (prelude.startsWith("@")) {
+      everyDeclaration(body, at, out);
+    } else {
+      const selector = at ? `${at} ${prelude}` : prelude;
+      for (const part of body.split(";")) {
+        const colon = part.indexOf(":");
+        if (colon < 0) continue;
+        out.push({
+          selector,
+          prop: part.slice(0, colon).trim(),
+          value: part.slice(colon + 1).replace(/\s+/g, " ").trim(),
+        });
+      }
+    }
+    i = j;
+  }
+  return out;
+}
+
+const SHEETS = {
+  "styles.css": readSheet("./styles.css"),
+  "interaction.css": readSheet("./interaction.css"),
+};
+const sheetLiterals = (sheet) =>
+  everyDeclaration(SHEETS[sheet])
+    .filter((d) => d.selector !== ":root")
+    .map((d) => ({ sheet, ...d, literals: d.value.match(ANY_LITERAL) ?? [] }))
+    .filter((d) => d.literals.length > 0);
+const isBlack = (literal) =>
+  /^rgba\(0, 0, 0,/.test(literal) || /^#000[0-9a-f]?$/i.test(literal) || /^#000000([0-9a-f]{2})?$/i.test(literal);
+const shapeOwner = (d) => {
+  if (/shadow$/.test(d.prop) && d.literals.every(isBlack)) return "blackShadow";
+  if (/mask-image$/.test(d.prop) && d.literals.every((l) => /^#000$/i.test(l))) return "maskAlpha";
+  return null;
+};
+
+// Who owns each kept literal. "kept": stays for good (plan, slice 5: search
+// highlights, diff lines, git added and deleted, the reconnect overlay; the
+// search highlights live in web/search-overlay.js, not in a sheet). "open": no
+// slice names it yet. None is open now: the operator gave touch scrolling and
+// the debug overlay to slice 13 and the app panel's pills to slice 8.
+const OWNERS = {
+  blackShadow: [13, "a shadow made only of black: one shadow pair"],
+  maskAlpha: ["kept", "#000 in a mask image is opacity, never painted"],
+  diff: ["kept", "diff lines keep their green and red"],
+  gitAddDel: ["kept", "git added and deleted keep their green and red tints"],
+  reconnect: ["kept", "the reconnect overlay over a terminal"],
+  amber: [6, "amber means only needs you: warnings, the agent badge and chip, paused, Monitor, needs-you places"],
+  palette: [6, "the tab colour palette and its legend"],
+  gitModified: [6, 'git "modified" (design, open point 10)'],
+  accentInk: [6, "ink on the Accent setting's fill, decided with the Accent options"],
+  errorInk: [8, "white ink and hover fill of the red confirm buttons, decided with the error colour"],
+  setupState: [8, "done and error colours of the Setup checks, decided with the state colours"],
+  stateTint: [8, "error tints of the error box and the delete hover, decided with the error colour"],
+  lists: [9, "state colours in the Sessions list, the Agents tier pills and the phone summary chip"],
+  tabs: [10, "tab signals, attention dot, progress line and the connecting chip"],
+  next: [11, "the Next button's needs-you look"],
+  quickReplies: [11, "the quick-reply chips while the agent waits"],
+  brand: [12, "the brand mark: one colour"],
+  topBar: [12, "the Sessions button, server load chips and the phone action bars (top bar look)"],
+  overlays: [13, "floating bars over the terminal area and the file editor's backdrop"],
+  touchScroll: [13, "touch scrolling thumb and jump button, drawn inside the terminal box"],
+  debug: [13, "the developer debug overlay and panel"],
+  appStatus: [8, "the app panel's online and offline pills, decided with the state colours"],
+};
+
+const SLICE_5_ALLOWED = [
+  ["styles.css", ".d2h-del", "background", "diff"],
+  ["styles.css", ".d2h-ins", "background", "diff"],
+  ["styles.css", ".diff-line.diff-add", "background", "diff"],
+  ["styles.css", ".diff-line.diff-del", "background", "diff"],
+  ["styles.css", ".diff-line.diff-del", "color", "diff"],
+  ["styles.css", ".git-file-status.added", "background", "gitAddDel"],
+  ["styles.css", ".git-file-status.deleted", "background", "gitAddDel"],
+  ["styles.css", ".git-file-group-icon.staged", "background", "gitAddDel"],
+  ["styles.css", ".git-file-group-icon.deleted", "background", "gitAddDel"],
+  ["styles.css", ".terminal-overlay", "background", "reconnect"],
+  ["styles.css", ".tab[data-mode=\"read\"]", "border-color", "amber"],
+  ["styles.css", ".tab[data-mode=\"read\"] .tab-label::after", "color", "amber"],
+  ["styles.css", ".tab-attention[data-kind=\"needs-input\"]", "background", "amber"],
+  ["styles.css", "@keyframes tab-attention-ring 0%", "box-shadow", "amber"],
+  ["styles.css", "@keyframes tab-attention-ring 100%", "box-shadow", "amber"],
+  ["styles.css", ".tab-progress[data-state=\"paused\"]::after", "background", "amber"],
+  ["styles.css", ".tab[data-primary-signal=\"agent\"]", "border-color", "amber"],
+  ["styles.css", ".tab[data-primary-signal=\"agent\"] .tab-signal-badge", "background", "amber"],
+  ["styles.css", ".tab[data-primary-signal=\"agent\"] .tab-signal-badge", "border-color", "amber"],
+  ["styles.css", ".tab[data-primary-signal=\"agent\"] .tab-signal-badge", "color", "amber"],
+  ["styles.css", ".session-row small.session-termination-countdown", "color", "amber"],
+  ["styles.css", ".session-chip-agent", "border-color", "amber"],
+  ["styles.css", ".session-chip-agent", "background", "amber"],
+  ["styles.css", ".session-chip-agent", "color", "amber"],
+  ["styles.css", ".session-chip-attention[data-kind=\"needs-input\"]", "border-color", "amber"],
+  ["styles.css", ".session-chip-attention[data-kind=\"needs-input\"]", "background", "amber"],
+  ["styles.css", ".session-chip-attention[data-kind=\"needs-input\"]", "color", "amber"],
+  ["styles.css", ".session-row[data-attention=\"needs-input\"]", "border-color", "amber"],
+  ["styles.css", ".setup-status-badge.warning", "background", "amber"],
+  ["styles.css", ".setup-status-badge.warning", "color", "amber"],
+  ["styles.css", ".setup-check.warning span", "background", "amber"],
+  ["styles.css", ".setup-check.warning span", "color", "amber"],
+  ["styles.css", ".file-item.is-dir .file-icon", "color", "amber"],
+  ["styles.css", ".size-warning", "background", "amber"],
+  ["styles.css", ".terminal-search-bar.no-results .search-count", "color", "amber"],
+  ["styles.css", ".terminal-search-bar.no-results .search-input", "border-color", "amber"],
+  ["styles.css", "[data-tier=\"0\"].agents-row-status, .agent-tier-icon[data-tier=\"0\"]", "border-color", "amber"],
+  ["styles.css", "[data-tier=\"0\"].agents-row-status, .agent-tier-icon[data-tier=\"0\"]", "background", "amber"],
+  ["styles.css", "[data-tier=\"0\"].agents-row-status, .agent-tier-icon[data-tier=\"0\"]", "color", "amber"],
+  ["styles.css", ".agents-summary-chip[data-attention=\"needs-you\"]", "border-color", "amber"],
+  ["styles.css", ".agents-summary-chip[data-attention=\"needs-you\"]", "background", "amber"],
+  ["styles.css", ".agents-summary-chip[data-attention=\"needs-you\"]", "color", "amber"],
+  ["styles.css", ".tab.multicolor", "background", "palette"],
+  ["styles.css", ".tab.multicolor", "border-color", "palette"],
+  ["styles.css", ".tab.multicolor:hover", "background", "palette"],
+  ["styles.css", ".tab.multicolor.active", "background", "palette"],
+  ["styles.css", ".tab.multicolor.active", "box-shadow", "palette"],
+  ["styles.css", ".tab.multicolor .tab-dot", "background", "palette"],
+  ["styles.css", ".legend-gradient", "background", "palette"],
+  ["styles.css", ".git-file-status.modified", "background", "gitModified"],
+  ["styles.css", ".git-file-group-icon.modified", "background", "gitModified"],
+  ["styles.css", ".git-file-group-icon.modified", "color", "gitModified"],
+  ["styles.css", ".git-file-status.modified", "color", "gitModified"],
+  ["styles.css", ".git-status-modified", "color", "gitModified"],
+  ["styles.css", ".users-admin-btn.primary", "color", "accentInk"],
+  ["styles.css", ".tile-close-btn:hover, .tile-close-btn:focus-visible", "color", "errorInk"],
+  ["styles.css", ".tile-close-confirm .confirm-close", "color", "errorInk"],
+  ["styles.css", ".tile-close-confirm .confirm-close:hover", "background", "errorInk"],
+  ["interaction.css", ".file-trash-actions .danger", "color", "errorInk"],
+  ["styles.css", ".setup-status-badge.ok", "background", "setupState"],
+  ["styles.css", ".setup-status-badge.ok", "color", "setupState"],
+  ["styles.css", ".setup-status-badge.failed", "background", "setupState"],
+  ["styles.css", ".setup-status-badge.failed", "color", "setupState"],
+  ["styles.css", ".setup-check.ok span", "background", "setupState"],
+  ["styles.css", ".setup-check.ok span", "color", "setupState"],
+  ["styles.css", ".setup-check.failed span", "background", "setupState"],
+  ["styles.css", ".setup-check.failed span", "color", "setupState"],
+  ["styles.css", ".file-item .file-actions button.danger:hover", "background", "stateTint"],
+  ["styles.css", ".error", "background", "stateTint"],
+  ["styles.css", ".session-chip-running", "border-color", "lists"],
+  ["styles.css", ".session-chip-running", "background", "lists"],
+  ["styles.css", ".session-chip-running", "color", "lists"],
+  ["styles.css", ".session-chip-attention[data-kind=\"done\"]", "border-color", "lists"],
+  ["styles.css", ".session-chip-attention[data-kind=\"done\"]", "background", "lists"],
+  ["styles.css", ".session-chip-attention[data-kind=\"done\"]", "color", "lists"],
+  ["styles.css", ".session-chip-attention[data-kind=\"error\"]", "border-color", "lists"],
+  ["styles.css", ".session-chip-attention[data-kind=\"error\"]", "background", "lists"],
+  ["styles.css", ".session-chip-attention[data-kind=\"error\"]", "color", "lists"],
+  ["styles.css", "[data-tier=\"1\"].agents-row-status, .agent-tier-icon[data-tier=\"1\"]", "border-color", "lists"],
+  ["styles.css", "[data-tier=\"1\"].agents-row-status, .agent-tier-icon[data-tier=\"1\"]", "background", "lists"],
+  ["styles.css", "[data-tier=\"1\"].agents-row-status, .agent-tier-icon[data-tier=\"1\"]", "color", "lists"],
+  ["styles.css", "[data-tier=\"2\"].agents-row-status, .agent-tier-icon[data-tier=\"2\"]", "border-color", "lists"],
+  ["styles.css", "[data-tier=\"2\"].agents-row-status, .agent-tier-icon[data-tier=\"2\"]", "background", "lists"],
+  ["styles.css", "[data-tier=\"2\"].agents-row-status, .agent-tier-icon[data-tier=\"2\"]", "color", "lists"],
+  ["styles.css", "[data-tier=\"5\"].agents-row-status, .agent-tier-icon[data-tier=\"5\"]", "border-color", "lists"],
+  ["styles.css", "[data-tier=\"5\"].agents-row-status, .agent-tier-icon[data-tier=\"5\"]", "background", "lists"],
+  ["styles.css", "[data-tier=\"5\"].agents-row-status, .agent-tier-icon[data-tier=\"5\"]", "color", "lists"],
+  ["styles.css", ".agents-summary-chip[data-attention=\"done\"]", "border-color", "lists"],
+  ["styles.css", ".agents-summary-chip[data-attention=\"done\"]", "background", "lists"],
+  ["styles.css", ".agents-summary-chip[data-attention=\"done\"]", "color", "lists"],
+  ["styles.css", ".tab[data-primary-signal=\"running\"]", "border-color", "tabs"],
+  ["styles.css", ".tab[data-primary-signal=\"running\"] .tab-signal-badge", "background", "tabs"],
+  ["styles.css", ".tab[data-primary-signal=\"running\"] .tab-signal-badge", "border-color", "tabs"],
+  ["styles.css", ".tab[data-primary-signal=\"running\"] .tab-signal-badge", "color", "tabs"],
+  ["styles.css", ".tab[data-primary-signal=\"running\"] .tab-signal-badge::before", "background", "tabs"],
+  ["styles.css", ".tab[data-exit-status=\"error\"]", "border-color", "tabs"],
+  ["styles.css", ".tab-attention[data-kind=\"done\"]", "background", "tabs"],
+  ["styles.css", ".tab-attention[data-kind=\"error\"]", "background", "tabs"],
+  ["styles.css", ".tab-attention[data-kind=\"info\"]", "background", "tabs"],
+  ["styles.css", ".tab-progress", "background", "tabs"],
+  ["styles.css", ".tab-progress::after", "background", "tabs"],
+  ["styles.css", ".tab-progress[data-state=\"error\"]::after", "background", "tabs"],
+  ["styles.css", ".tab[data-primary-signal=\"agent-responding\"]", "border-color", "tabs"],
+  ["styles.css", ".tab[data-primary-signal=\"agent-responding\"] .tab-signal-badge", "background", "tabs"],
+  ["styles.css", ".tab[data-primary-signal=\"agent-responding\"] .tab-signal-badge", "border-color", "tabs"],
+  ["styles.css", ".tab[data-primary-signal=\"agent-responding\"] .tab-signal-badge", "color", "tabs"],
+  ["styles.css", ".tab[data-primary-signal=\"ports\"]", "border-color", "tabs"],
+  ["styles.css", ".tab[data-primary-signal=\"ports\"] .tab-signal-badge", "background", "tabs"],
+  ["styles.css", ".tab[data-primary-signal=\"ports\"] .tab-signal-badge", "border-color", "tabs"],
+  ["styles.css", ".tab[data-primary-signal=\"ports\"] .tab-signal-badge", "color", "tabs"],
+  ["styles.css", ".tab[data-primary-signal=\"worktree\"]", "border-color", "tabs"],
+  ["styles.css", ".tab[data-primary-signal=\"worktree\"] .tab-signal-badge", "background", "tabs"],
+  ["styles.css", ".tab[data-primary-signal=\"worktree\"] .tab-signal-badge", "border-color", "tabs"],
+  ["styles.css", ".tab[data-primary-signal=\"worktree\"] .tab-signal-badge", "color", "tabs"],
+  ["styles.css", ".tile[data-connection-status=\"connecting\"]::after, .tile[data-connection-status=\"reconnecting\"]::after", "background", "tabs"],
+  ["styles.css", ".agents-next-btn", "border", "next"],
+  ["styles.css", ".agents-next-btn", "background", "next"],
+  ["styles.css", ".agents-next-btn", "color", "next"],
+  ["styles.css", ".agents-next-btn:hover:not(:disabled)", "background", "next"],
+  ["styles.css", ".quick-replies-row[data-state=\"waiting\"] .ek-chip", "background", "quickReplies"],
+  ["styles.css", ".quick-replies-row[data-state=\"waiting\"] .ek-chip", "border-color", "quickReplies"],
+  ["styles.css", ".quick-replies-row[data-state=\"waiting\"] .ek-chip", "color", "quickReplies"],
+  ["styles.css", ".toolbar-brand", "color", "brand"],
+  ["styles.css", ".sessions-trigger", "border-color", "topBar"],
+  ["styles.css", ".sessions-trigger", "background", "topBar"],
+  ["styles.css", ".server-stats .stat", "background", "topBar"],
+  ["styles.css", ".server-stats .stat", "border", "topBar"],
+  ["styles.css", ".toolbar-toggle:hover", "background", "topBar"],
+  ["styles.css", "body.chrome-mobile .mobile-action-bar", "background", "topBar"],
+  ["styles.css", ".landscape-action-btn.active", "border-color", "topBar"],
+  ["styles.css", ".landscape-action-btn.active", "background", "topBar"],
+  ["styles.css", ".mobile-action-bar", "background", "topBar"],
+  ["styles.css", ".fullscreen-exit", "background", "overlays"],
+  ["styles.css", ".dimension-overlay", "background", "overlays"],
+  ["styles.css", ".terminal-search-bar", "border", "overlays"],
+  ["styles.css", ".terminal-search-bar .search-btn", "background", "overlays"],
+  ["styles.css", ".terminal-search-bar .search-btn:hover", "border-color", "overlays"],
+  ["styles.css", ".terminal-search-bar .search-btn:focus-visible", "outline", "overlays"],
+  ["styles.css", ".file-editor-modal", "background", "overlays"],
+  ["styles.css", ".touch-scroll-thumb", "box-shadow", "touchScroll"],
+  ["styles.css", ".touch-scroll-thumb::after", "background", "touchScroll"],
+  ["styles.css", ".touch-scroll-latest", "background", "touchScroll"],
+  ["styles.css", ".debug-overlay", "background", "debug"],
+  ["styles.css", ".debug-panel", "background", "debug"],
+  ["styles.css", ".debug-panel", "color", "debug"],
+  ["styles.css", ".debug-panel-close", "background", "debug"],
+  ["styles.css", ".debug-panel-close", "color", "debug"],
+  ["styles.css", ".app-status.online", "background", "appStatus"],
+  ["styles.css", ".app-status.offline", "background", "appStatus"],
+];
+
+const allowedOwner = (d) =>
+  SLICE_5_ALLOWED.find(
+    ([sheet, selector, prop]) => sheet === d.sheet && selector === d.selector && prop === d.prop,
+  )?.[3];
+
+test("no colour literal is left outside :root except the owned list", () => {
+  const unexpected = [];
+  for (const sheet of Object.keys(SHEETS)) {
+    for (const d of sheetLiterals(sheet)) {
+      if (!shapeOwner(d) && !allowedOwner(d)) {
+        unexpected.push({ sheet, selector: d.selector, prop: d.prop, value: d.value });
+      }
+    }
+  }
+  expect(unexpected).toEqual([]);
+});
+
+test("every owned entry still holds a literal and names its owner", () => {
+  const found = Object.keys(SHEETS).flatMap(sheetLiterals);
+  for (const [sheet, selector, prop, owner] of SLICE_5_ALLOWED) {
+    const present = found.some((d) => d.sheet === sheet && d.selector === selector && d.prop === prop);
+    expect({ sheet, selector, prop, present }).toEqual({ sheet, selector, prop, present: true });
+    expect({ selector, owner, known: owner in OWNERS }).toEqual({ selector, owner, known: true });
+  }
+  for (const [owner, [slice, why]] of Object.entries(OWNERS)) {
+    const named = slice === "kept" || slice === "open" || (slice >= 6 && slice <= 13);
+    expect({ owner, named, why: why.length > 10 }).toEqual({ owner, named: true, why: true });
+  }
+});
+
+// Selected, pressed, current and latched read --surface-3 with a --text edge,
+// as in slice 4.
+const SELECTED_5 = [
+  [".git-file.selected", { background: "var(--surface-3)", outline: "1px solid var(--text)" }],
+  [".git-timeline-row.selected", { background: "var(--surface-3)", "border-left-color": "var(--text)" }],
+  [".git-segmented > button.active", { background: "var(--surface-3)", color: "var(--text)" }],
+  [".git-branch-item.current", { background: "var(--surface-3)", "box-shadow": "inset 2px 0 0 var(--text)" }],
+  [".ek-btn.ek-modifier.active", { background: "var(--surface-3)", "border-color": "var(--text)" }],
+  ['.ek-toggle[aria-expanded="true"]', { background: "var(--surface-3)", "border-color": "var(--text)" }],
+];
+
+test("slice 5's selected and pressed states read --surface-3 with a --text edge", () => {
+  for (const [selector, expected] of SELECTED_5) {
+    for (const [prop, value] of Object.entries(expected)) {
+      expect({ selector, prop, value: resolve(selector, prop) }).toEqual({ selector, prop, value });
+    }
+  }
+});
+
+test('"Delete permanently" is a red danger button, and the dead toggle rule is gone', () => {
+  const danger = everyDeclaration(SHEETS["interaction.css"]).filter(
+    (d) => d.selector === ".file-trash-actions .danger",
+  );
+  expect(Object.fromEntries(danger.map((d) => [d.prop, d.value]))).toEqual({
+    background: "var(--error)",
+    color: "#fff",
+  });
+  // No element carries the id, so the rule that read three undefined
+  // properties is removed rather than given tokens.
+  const html = readFileSync(fileURLToPath(new URL("./index.html", import.meta.url)), "utf8");
+  expect(html.includes('id="extra-keys-toggle-btn"')).toBe(false);
+  expect(SHEETS["styles.css"].includes("#extra-keys-toggle-btn.active")).toBe(false);
+  expect(customDeclarations.some((d) => /^--(accent-color|bg-color|accent-hover)$/.test(d.name))).toBe(false);
+  expect(/var\(--(accent-color|bg-color|accent-hover)\)/.test(SHEETS["styles.css"])).toBe(false);
 });
