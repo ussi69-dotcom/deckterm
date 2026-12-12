@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import {
   IDE_MIN_PANEL_ROWS,
   clampPanelHeightPercent,
@@ -6,6 +6,7 @@ import {
   minPanelHeightPx,
   minTerminalRows,
   normalizeTerminalGrid,
+  planTileResize,
   predictInitialTilePixels,
 } from "./terminal-sizing";
 
@@ -246,4 +247,84 @@ test("clampPanelHeightPercent is a no-op passthrough when there is no pixel floo
       minHeightPx: 0,
     }),
   ).toBe(35);
+});
+
+// Tile resize with push on a two-by-two grid: top-left (TL), top-right
+// (TR), bottom-left (BL) and bottom-right (BR), each 50 by 50 percent.
+describe("planTileResize", () => {
+  const TL = { x: 0, y: 0, width: 50, height: 50 };
+  const TR = { x: 50, y: 0, width: 50, height: 50 };
+  const BL = { x: 0, y: 50, width: 50, height: 50 };
+  const BR = { x: 50, y: 50, width: 50, height: 50 };
+  const limits = { minWidth: 10, minHeight: 10 };
+  const byIndex = (plan) =>
+    Object.fromEntries(plan.pushes.map(({ index, bounds }) => [index, bounds]));
+
+  test("a plain right edge pushes only the tile beside it", () => {
+    const plan = planTileResize({
+      bounds: TL,
+      newBounds: { x: 0, y: 0, width: 60, height: 50 },
+      edge: "right",
+      others: [TR, BL, BR],
+      ...limits,
+    });
+    expect(byIndex(plan)).toEqual({
+      0: { x: 60, y: 0, width: 40, height: 50 },
+    });
+  });
+
+  test("the bottom-right corner of the top-left tile pushes the right tile sideways and the lower tile down", () => {
+    const plan = planTileResize({
+      bounds: TL,
+      newBounds: { x: 0, y: 0, width: 60, height: 60 },
+      edge: "bottom-right",
+      others: [TR, BL, BR],
+      ...limits,
+    });
+    expect(plan).not.toBeNull();
+    expect(byIndex(plan)).toEqual({
+      0: { x: 60, y: 0, width: 40, height: 50 },
+      1: { x: 0, y: 60, width: 50, height: 40 },
+    });
+  });
+
+  test("the top-left corner of the bottom-right tile shrinks the left tile's width and the upper tile's height", () => {
+    const plan = planTileResize({
+      bounds: BR,
+      newBounds: { x: 40, y: 40, width: 60, height: 60 },
+      edge: "top-left",
+      others: [TL, TR, BL],
+      ...limits,
+    });
+    expect(plan).not.toBeNull();
+    expect(byIndex(plan)).toEqual({
+      1: { x: 50, y: 0, width: 50, height: 40 },
+      2: { x: 0, y: 50, width: 40, height: 50 },
+    });
+  });
+
+  test("a left edge push is measured from the tile's bounds before the step", () => {
+    const plan = planTileResize({
+      bounds: BR,
+      newBounds: { x: 45, y: 50, width: 55, height: 50 },
+      edge: "left",
+      others: [TL, TR, BL],
+      ...limits,
+    });
+    expect(byIndex(plan)).toEqual({
+      2: { x: 0, y: 50, width: 45, height: 50 },
+    });
+  });
+
+  test("a push that would leave a neighbour below the minimum refuses the resize", () => {
+    expect(
+      planTileResize({
+        bounds: TL,
+        newBounds: { x: 0, y: 0, width: 95, height: 50 },
+        edge: "right",
+        others: [TR, BL, BR],
+        ...limits,
+      }),
+    ).toBeNull();
+  });
 });

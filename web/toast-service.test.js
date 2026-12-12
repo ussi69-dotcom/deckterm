@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import {
   TOAST_ACTION_MIN_TIMEOUT_MS,
   TOAST_DEFAULT_TIMEOUT_MS,
@@ -7,6 +8,7 @@ import {
   createToastTimer,
   normalizeToast,
   planToastStack,
+  shouldDropRepeatedNotice,
 } from "./toast-service.js";
 
 const noop = () => {};
@@ -230,5 +232,35 @@ describe("createToastTimer", () => {
     timer.resume("hover");
     clock.advance(5000);
     expect(expired).toBe(0);
+  });
+});
+
+describe("shouldDropRepeatedNotice", () => {
+  const base = { now: 10_000, lastShownAt: 9_000, cooldownMs: 2000 };
+
+  test("drops a success notice that follows another within the cooldown", () => {
+    expect(shouldDropRepeatedNotice({ ...base, type: "success" })).toBe(true);
+    expect(
+      shouldDropRepeatedNotice({ ...base, type: "success", lastShownAt: 7_000 }),
+    ).toBe(false);
+  });
+
+  test("never drops other kinds of notice", () => {
+    expect(shouldDropRepeatedNotice({ ...base, type: "error" })).toBe(false);
+    expect(shouldDropRepeatedNotice({ ...base, type: "info" })).toBe(false);
+  });
+
+  test("never drops a notice that replaces one that stays until closed", () => {
+    // "Uploading image…" stays until the result replaces it; dropping the
+    // result left it on screen for good.
+    expect(
+      shouldDropRepeatedNotice({ ...base, type: "success", replacesSticky: true }),
+    ).toBe(false);
+  });
+
+  test("the clipboard notices use the rule and remember a notice that stays", () => {
+    const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+    expect(app).toContain("window.ToastService?.shouldDropRepeatedNotice?.({");
+    expect(app).toContain("this.stickyToastShown = timeoutMs === null;");
   });
 });

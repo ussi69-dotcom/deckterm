@@ -348,3 +348,28 @@ test("app.js has no escape helper that hands its input back unchanged", () => {
   // e.g. (v) => (this.escapeHtml ? this.escapeHtml(v) : v)
   expect(app).not.toMatch(/\?\s*this\.escapeHtml\(\s*(\w+)\s*\)\s*:\s*\1\s*\)/);
 });
+
+// A double click must not mount one session twice: the attach from the Agents
+// panel and from the Sessions sheet both hold the same "in flight" guard the
+// resume and operator paths have, before their first network request.
+test("attaching a session from the Agents panel or the Sessions sheet is guarded against a double click", () => {
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  const between = (from, to) => {
+    const start = app.indexOf(from);
+    expect(start).toBeGreaterThan(-1);
+    const end = app.indexOf(to, start);
+    expect(end).toBeGreaterThan(start);
+    return app.slice(start, end);
+  };
+  const guard = "if (this.sessionAttachesInFlight.has(sessionId))";
+  for (const body of [
+    between("  async activateAgentSession(sessionId) {", "  async goToNextAgent("),
+    between("  async handleSessionRowActivate(sessionId) {", '      case "open-here":'),
+  ]) {
+    expect(body).toContain(guard);
+    expect(body.indexOf(guard)).toBeLessThan(
+      body.indexOf("cancelScheduledTerminalClose"),
+    );
+    expect(body).toContain("this.sessionAttachesInFlight.delete(sessionId);");
+  }
+});

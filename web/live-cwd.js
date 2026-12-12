@@ -132,10 +132,33 @@ function planLiveCwdAdoption({
   };
 }
 
+// The folder in an OSC 7 report ("file://host/path" or a bare "/path"), or
+// null. The path is percent-encoded; a malformed escape ("%zz") gives null
+// instead of an error inside the terminal's parser, which stops its output.
+function parseOsc7Cwd(data) {
+  if (typeof data !== "string" || !data) return null;
+  let path = null;
+  if (data.startsWith("file://")) {
+    const withoutScheme = data.slice("file://".length);
+    const slashIndex = withoutScheme.indexOf("/");
+    if (slashIndex === -1) return null;
+    path = withoutScheme.slice(slashIndex);
+  } else if (data.startsWith("/")) {
+    path = data;
+  }
+  if (path === null) return null;
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    return null;
+  }
+}
+
 const LiveCwd = {
   acceptsOsc7Cwd,
   isCwdWithinRoots,
   normalizeLiveCwd,
+  parseOsc7Cwd,
   planLiveCwdAdoption,
   resolveServerLiveCwd,
   shouldRetryCreateWithoutCwd,
