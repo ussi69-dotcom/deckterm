@@ -291,6 +291,7 @@ import {
   buildJudgeCommand,
   buildWorkerCommand,
   createTaskRunner,
+  type TaskRecord,
 } from "./task-runner";
 import {
   createLatestWinsRunner,
@@ -12602,6 +12603,16 @@ export function createWebApp(
     return { ok: true, authorized, spawnIn: worktree, runIn: worktree };
   }
 
+  // True when the client's Prefer header (RFC 7240) asks for an answer before
+  // the work is done: "respond-async" among its comma-separated preferences.
+  function prefersRespondAsync(header: string | undefined): boolean {
+    if (!header) return false;
+    return header.split(",").some((part) => {
+      const token = part.split(";")[0]?.trim().toLowerCase();
+      return token === "respond-async";
+    });
+  }
+
   // The run-checks gate repeated before each check command, decided without
   // audit rows: the same person still passes the preflight, terminal.create
   // and root.use on the root of exactly this folder, as the task's owner.
@@ -12733,28 +12744,57 @@ export function createWebApp(
       // writes the one deny row below.
       const requested = task.useWorktree ? task.projectRoot : task.workingDirectory;
       const withdrawn: { reason?: string } = {};
-      const checked = await taskRunner.runChecks(
-        task.id,
-        { ownerId },
-        run.runIn,
-        async () => {
-          const decision = await taskChecksStillAllowed(c, requested, ownerId);
-          if (!decision.ok) withdrawn.reason = decision.reason;
-          return decision.ok;
-        },
-      );
-      if (withdrawn.reason) {
-        writeAuditEvent(run.authorized.state.db, {
-          actorUserId: run.authorized.ownerId,
-          action: "task.run-checks",
-          resourceType: "task",
-          resourceId: task.id,
-          decision: "deny",
-          reason: withdrawn.reason,
-          data: { cwd: run.runIn, during: "checks" },
+      // A check run can take minutes (each check up to 120 s). A client that
+      // sends "Prefer: respond-async" (the page does) gets 202 with the
+      // claimed task as soon as the run is claimed, and reads the result from
+      // the task list later. Without it the answer is unchanged: 200 with the
+      // task after the last check (audit 2026-12-11, R13).
+      const respondAsync = prefersRespondAsync(c.req.header("prefer"));
+      let claimedTask: Promise<TaskRecord> | null = null;
+      let onClaimed: ((claimed: TaskRecord) => void) | undefined;
+      if (respondAsync) {
+        claimedTask = new Promise<TaskRecord>((resolve) => {
+          onClaimed = resolve;
         });
       }
-      return c.json(checked);
+      const finished = (async () => {
+        const checked = await taskRunner.runChecks(
+          task.id,
+          { ownerId },
+          run.runIn,
+          async () => {
+            const decision = await taskChecksStillAllowed(c, requested, ownerId);
+            if (!decision.ok) withdrawn.reason = decision.reason;
+            return decision.ok;
+          },
+          onClaimed,
+        );
+        if (withdrawn.reason) {
+          writeAuditEvent(run.authorized.state.db, {
+            actorUserId: run.authorized.ownerId,
+            action: "task.run-checks",
+            resourceType: "task",
+            resourceId: task.id,
+            decision: "deny",
+            reason: withdrawn.reason,
+            data: { cwd: run.runIn, during: "checks" },
+          });
+        }
+        return checked;
+      })();
+      if (!claimedTask) return c.json(await finished);
+      // Whichever comes first: the claim (answer 202 now), or a refusal before
+      // the claim (answered below as before). A failure after the claim has no
+      // request left to answer, so it is logged.
+      const first = await Promise.race([
+        claimedTask.then((claimed) => ({ claimed })),
+        finished.then(() => ({ claimed: null })),
+      ]);
+      finished.catch((err) => {
+        console.error(`[tasks] check run of ${task.id} failed after it was accepted:`, err);
+      });
+      if (!first.claimed) return c.json(await finished);
+      return c.json(first.claimed, 202, { "Preference-Applied": "respond-async" });
     } catch (err) {
       return taskErrorResponse(c, err);
     }

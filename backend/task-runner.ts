@@ -1199,11 +1199,17 @@ export function createTaskRunner(options: TaskRunnerOptions) {
     // Before each command the folder is verified again, and stillAllowed (the
     // route's authorization, repeated quietly) is asked; once either says no,
     // that command and every later one is recorded as not run.
+    //
+    // onClaimed: called once with the task as soon as the run is claimed
+    // (status "checks-running"), before the first check runs, so the route can
+    // answer at once instead of holding the request for the whole run. A run
+    // refused before the claim never calls it.
     async runChecks(
       id: string,
       actor: ActorContext,
       verifiedFolder?: string,
       stillAllowed?: () => Promise<boolean>,
+      onClaimed?: (claimed: TaskRecord) => void,
     ): Promise<TaskRecord> {
       const runId = crypto.randomUUID();
       const startedAt = new Date().toISOString();
@@ -1216,6 +1222,7 @@ export function createTaskRunner(options: TaskRunnerOptions) {
         liveCheckRuns.add(runId);
         return saveTask(task);
       });
+      onClaimed?.(claimed);
 
       try {
         const results: NonNullable<TaskRecord["lastCheckRun"]>["results"] = [];

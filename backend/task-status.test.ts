@@ -7,10 +7,15 @@ import {
   TASK_STATUSES,
   TASK_TRANSITIONS,
   canSetTaskStatusManually,
+  isTaskStatus,
   nextTaskStatus,
   type TaskStatus,
 } from "./task-status";
-import { createTaskRunner, type CommandResult } from "./task-runner";
+import {
+  createTaskRunner,
+  type CommandResult,
+  type TaskRecord,
+} from "./task-runner";
 
 // The browser modules are plain JS with no type declarations.
 const { taskActionAvailability, RUNNING_STATUSES } = require("../web/task-signals.js") as {
@@ -357,4 +362,55 @@ test("a worker terminal surviving a restart stays running", async () => {
     runCommand: async () => OK,
   });
   expect((await restarted.getTask(task.id, OWNER)).status).toBe("worker-running");
+});
+
+// -- Tasks freeze (audit 2026-12-11, R13) ------------------------------------
+
+// F8: "draft" was declared and shown, but no event and no route ever wrote it
+// (a new task starts as "ready"). Only a hand-made status edit could reach it.
+test('"draft" is not a task status, and a status edit to it is refused', async () => {
+  expect(isTaskStatus("draft")).toBe(false);
+  expect(canSetTaskStatusManually("draft")).toBe(false);
+  const { runner, task } = await makeRunner();
+  expect(task.status).toBe("ready");
+  await expect(
+    runner.updateTask(task.id, OWNER, { status: "draft" as TaskStatus }),
+  ).rejects.toMatchObject({ status: 400 });
+  expect((await runner.getTask(task.id, OWNER)).status).toBe("ready");
+});
+
+// F7: the run-checks route can answer as soon as the run is claimed, so it
+// needs the claimed task before any check has finished.
+test("runChecks hands over the claimed task before the first check finishes", async () => {
+  const gate = deferred<CommandResult>();
+  const { runner, task } = await makeRunner(() => gate.promise);
+  let claimed: TaskRecord | null = null;
+  const finished = runner.runChecks(
+    task.id,
+    OWNER,
+    undefined,
+    undefined,
+    (record: TaskRecord) => {
+      claimed = record;
+    },
+  );
+  await waitFor(() => claimed !== null);
+  expect((claimed as TaskRecord | null)?.status).toBe("checks-running");
+  expect((claimed as TaskRecord | null)?.lastCheckRun ?? null).toBeNull();
+  gate.resolve(OK);
+  expect((await finished).status).toBe("needs-judge");
+});
+
+test("runChecks that is refused before the claim never hands over a task", async () => {
+  const { runner, task, gate, checks: first } =
+    await makeRunnerWithBlockedChecks();
+  let claimed = 0;
+  await expect(
+    runner.runChecks(task.id, OWNER, undefined, undefined, () => {
+      claimed += 1;
+    }),
+  ).rejects.toMatchObject({ status: 409 });
+  expect(claimed).toBe(0);
+  gate.resolve(OK);
+  await first;
 });

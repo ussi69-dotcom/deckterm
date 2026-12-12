@@ -8,6 +8,7 @@ import {
   formatTaskMessageRow,
   taskMessagesSignature,
   renderTasksViewIcons,
+  TasksViewController,
 } from "./tasks-view.js";
 
 test("tasksBoardColumns groups tasks into kanban columns, dropping empties", () => {
@@ -346,4 +347,36 @@ test("renderTasksViewIcons hydrates only the given root and no-ops without one",
     if (hadWindow) globalThis.window = previous;
     else delete globalThis.window;
   }
+});
+
+// Tasks freeze (audit 2026-12-11, R13): the mounted IDE Tasks view and the Task
+// Board tab poll every 15 s; a tick asks the server nothing while the page is
+// hidden or the view is not on screen (IDE mode left, board tab behind another).
+test("the Tasks view poll asks nothing while the page is hidden or the view is off screen", async () => {
+  let fetched = 0;
+  const tm = {
+    taskState: { items: [], selectedId: null },
+    refreshTasks: async () => {
+      fetched += 1;
+    },
+  };
+  const doc = { visibilityState: "visible" };
+  const view = new TasksViewController({ document: doc, getTaskManager: () => tm });
+  view.render = () => {};
+  view.root = { getClientRects: () => [{}] };
+  await view.pollTick();
+  expect(fetched).toBe(1);
+
+  doc.visibilityState = "hidden";
+  await view.pollTick();
+  expect(fetched).toBe(1);
+
+  doc.visibilityState = "visible";
+  view.root = { getClientRects: () => [] };
+  await view.pollTick();
+  expect(fetched).toBe(1);
+
+  view.root = null;
+  await view.pollTick();
+  expect(fetched).toBe(1);
 });

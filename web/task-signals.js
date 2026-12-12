@@ -1,7 +1,8 @@
 // Pure signal logic for the global task-status badge + transition toasts.
-// The task panel itself stays poll-on-open; this module lets the toolbar show
-// "something is running / waiting on you" while the panel is closed. Wiring
-// (poll loop, badge DOM, toast) lives in app.js.
+// Tasks asks the server only while a Tasks surface is open (the freeze of
+// December 2026, audit R13); with the panel closed the badge and the toasts
+// are brought up to date once each time the page is loaded or shown again
+// (shouldFetchTasks). Wiring (poll loop, badge DOM, toast) lives in app.js.
 
 const RUNNING_STATUSES = new Set([
   "worker-running",
@@ -26,6 +27,62 @@ function taskActionAvailability(status) {
 // Transitions worth a toast: a previously running task that now needs the
 // user or reached a terminal state.
 const NOTABLE_TARGETS = new Set(["needs-user", "complete", "failed"]);
+
+// May the page ask the server for the task list now? (Tasks freeze, audit
+// 2026-12-11, R13: Tasks is hardly used, so it no longer polls on every page.)
+//   trigger "tick":  the 15-second timer. Asks only while a Tasks surface (the
+//                    floating panel, the IDE Tasks view or the Task Board tab)
+//                    is open on a visible page.
+//   trigger "shown": the page was loaded or became visible again. Asks once even
+//                    with the panel closed, so a task that started waiting on
+//                    you while you were away still reaches the toolbar badge
+//                    and a toast; at most once per minGapMs (now and
+//                    lastFetchAt in milliseconds, lastFetchAt null = never).
+// unavailable: Tasks is switched off for this person (per-user isolation).
+function shouldFetchTasks({
+  trigger,
+  visible,
+  surfaceOpen,
+  unavailable,
+  now = 0,
+  lastFetchAt = null,
+  minGapMs = 15000,
+} = {}) {
+  if (unavailable || !visible) return false;
+  if (trigger === "tick") return Boolean(surfaceOpen);
+  if (trigger === "shown") {
+    return lastFetchAt === null || now - lastFetchAt >= minGapMs;
+  }
+  return false;
+}
+
+// After the server accepted a check run and answered at once (202), follow that
+// one task until it has left "checks-running", so its result shows as soon as
+// it exists, as it did when the request waited for the checks. Stops as soon as
+// isWatching() is false (the Tasks panel closed or the page hidden), after
+// maxMs, when the task is gone, or on a failed request. refresh() fetches and
+// returns the task list; sleep(ms) waits. Returns why it stopped.
+async function followTaskChecks(
+  taskId,
+  { refresh, isWatching, sleep, intervalMs = 2000, maxMs = 15 * 60 * 1000 },
+) {
+  for (let waited = 0; waited < maxMs; waited += intervalMs) {
+    await sleep(intervalMs);
+    if (!isWatching()) return "stopped";
+    let tasks;
+    try {
+      tasks = await refresh();
+    } catch {
+      return "failed";
+    }
+    const task = (Array.isArray(tasks) ? tasks : []).find(
+      (item) => item.id === taskId,
+    );
+    if (!task) return "gone";
+    if (task.status !== "checks-running") return "settled";
+  }
+  return "timeout";
+}
 
 function computeTaskSignals(tasks) {
   const list = Array.isArray(tasks) ? tasks : [];
@@ -292,6 +349,8 @@ function describeAttentionToast(attention, { sessionId = "", label = "" } = {}) 
 const TaskSignals = {
   RUNNING_STATUSES,
   taskActionAvailability,
+  shouldFetchTasks,
+  followTaskChecks,
   computeTaskSignals,
   diffTaskTransitions,
   ATTENTION_SEEN_STORAGE_KEY,
@@ -323,6 +382,8 @@ if (typeof module !== "undefined" && module.exports) {
 if (typeof exports !== "undefined") {
   exports.RUNNING_STATUSES = RUNNING_STATUSES;
   exports.taskActionAvailability = taskActionAvailability;
+  exports.shouldFetchTasks = shouldFetchTasks;
+  exports.followTaskChecks = followTaskChecks;
   exports.computeTaskSignals = computeTaskSignals;
   exports.diffTaskTransitions = diffTaskTransitions;
   exports.ATTENTION_SEEN_STORAGE_KEY = ATTENTION_SEEN_STORAGE_KEY;
