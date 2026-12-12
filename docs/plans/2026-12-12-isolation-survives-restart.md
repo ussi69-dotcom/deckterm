@@ -404,3 +404,31 @@ does not change, because it runs with isolation off.
   for a stop (a server without a broker must still be able to delete a mapping). For a server with isolation on:
   install the broker again from this release before the server moves to it, or every mapping delete answers
   `account_idle_unproven`.
+- **Slice I7, 12 December 2026.** Under isolation a restart no longer ends every session and stops every person's
+  tmux server. Each recorded session is judged by a pure decision module (`backend/services/isolation-adoption.ts`):
+  it is given back and attached in the background only when it is brokered, has its binding, the person exists and is
+  not disabled, the mapping is exactly the one the binding recorded, the account still has that uid and gid and is
+  eligible, the broker proves the tmux server is its own, and that server lists the session once, well formed, with
+  the recorded creation time. Every other row is ended with one `isolation_reconcile_*` reason; a scope is stopped
+  only for a revocation reason, through the existing revocation path; a row the broker cannot tell about stays active
+  and unattached and is judged again when it is next opened. A brokered row is never asked about on the shared tmux
+  server. The server now requires broker protocol 3 under isolation (an older broker refuses start-up with
+  `broker_too_old`), so "an older broker leaves every row unknown" cannot happen after a successful start. Differences
+  from the plan: the test harness keeps its port across a restart (session names follow the port); the background
+  attach starts when the start-up step returns; a missing or changed mapping never stops a scope; a session named on
+  two lines or on a malformed line is ended as replaced without a kill. One independent review (Codex, text only)
+  found no way a session reaches another person, and five points. Fixed: decisions that need no broker answer are
+  applied before the first broker question and each account's rows as soon as that account answers, so one slow
+  account no longer holds back taking access away from another person; the session list is indexed once and a list
+  over 1 MiB reads as unreadable; a row with no binding has its own broker unit stopped first and is ended only on
+  proof; a person found disabled at start-up also loses their sign-in rows. Rejected and written into
+  `docs/security-model.md` as a limit: a person who renames their own sessions right after the check can make their
+  own row show another of their own sessions, as they can on a running server at any time. The one re-check confirmed
+  the fixes and the ruling and found one more case, fixed: two paths that prove the stop of the same row's unit ended
+  it twice in the audit log. Checks: the decision module 42 cases, the restart file 17, the Alice-and-Bob suite in CI
+  70 cases with none failing (six new restart cases with real accounts, all passing on their first run). Known limits:
+  rows left unknown are retried only when someone opens them; a session ended as "mapping changed" keeps running
+  unreachable in the person's own server until their next revocation or a reboot; an attach client that dies still
+  ends its row (slice I8); after a restore the runtime sync still asks the shared tmux server for pane details of a
+  brokered terminal (slice I10); the session namespace must stay the same across a restart. For a server with
+  isolation on: install the broker of this release before the server moves to it.

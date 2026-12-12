@@ -18,13 +18,14 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 - An agent session started outside DeckTerm that is waiting for an answer now sends the "needs input" push notification.
 - DeckTerm has its own logo: app icons, the browser tab icon and the mark in the toolbar and launcher.
 - The health answer (`/api/health`) includes the version number.
-- Company sign-in with a Microsoft account (Entra ID) is built but switched off: no server uses it yet, and terminals do not connect in that mode until the remaining parts are finished.
-- Per-user isolation (each person's shells run as their own Unix account) gained a version check with its root helper, home folders that come back after a restart, and ending all of a person's sessions when their access is taken away. It stays off unless a server turns it on.
+- Company sign-in with a Microsoft account (Entra ID) is built but switched off: no server uses it yet. Signing in, signing out and terminals work in that mode; the app's own sign-out control and its "sign in again" notice are still to come.
+- Per-user isolation (each person's shells run as their own Unix account) gained a version check with its root helper, home folders that come back after a restart, ending all of a person's sessions when their access is taken away, and sessions that keep running across a restart of DeckTerm (each is given back only after its owner, account and tmux session are verified). It stays off unless a server turns it on.
 
 ### Changed
 
 - A second person can be invited only when per-user isolation is on or the server declares a trusted team (`DECKTERM_TRUSTED_TEAM=1`). Without it, everyone shares one account's power. People who already exist keep working.
 - A misspelled or unknown sign-in mode (`DECKTERM_PUBLISH_MODE`) now stops start-up with a plain message; it used to be ignored. Check yours before you upgrade.
+- With per-user isolation on, DeckTerm needs the root helper of this release. Install it again before you upgrade (`scripts/broker/install-broker.sh`); with an older one the server refuses to start and says so.
 - A refused request shows a message with the reason and what fixes it, instead of a bare browser alert.
 - The systemd service file needs no editing; it is copied as it is. The example settings file now asks for Cloudflare Access sign-in by default.
 

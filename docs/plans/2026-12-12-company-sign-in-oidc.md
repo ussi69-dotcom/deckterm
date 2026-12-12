@@ -503,3 +503,35 @@ session, so the mode is not yet usable for work. No server sets these settings.
     that follows the `redirect` the sign-out answer names.
   - O8 tells the operator of the reverse proxy not to log query strings on `/auth/callback`, and describes
     the development issuer for a browser rehearsal.
+
+### Slice O6 with its review (12 December 2026)
+
+In company sign-in mode a terminal now connects: a WebSocket upgrade gets its actor only from the sign-in session,
+and the socket lives only as long as that session. The mode is usable for work on a private instance; the app's own
+sign-out control and its "sign in again" notice are slice O7. No server sets these settings.
+
+- **What it does:** the upgrade reads the session cookie and looks the session up as the HTTP gate does; no Bearer
+  token, Cloudflare header, tunnel header or development actor is considered, and a session without a person gets
+  403 `bootstrap_required`. The socket carries the session's row id only. The session is checked again right after
+  the socket is registered and before every message. Input after the session ended is not delivered; only input
+  extends the idle time, at most once a minute. A session that ends closes its sockets with 4401 `session_ended`:
+  at once on sign-out and when the person is disabled, by one timer per session at idle or absolute expiry, and by a
+  60-second sweep as the backstop. A closed socket is a detach: the terminal keeps running and is there again after
+  the next sign-in. New module `backend/services/oidc-socket-sessions.ts`; `lookupSessionById` reuses the gate's
+  query and reasons.
+- **Review** (one independent review, text only, and one re-check; the plan's R4, done for O6 alone so that it
+  could land; O7's security-relevant parts ride with the next review). One P1, fixed and confirmed: the session
+  check came after the filter that discards a read-only socket's input, so such a message did not close the socket
+  of a session that had just expired; the check now comes first and a read-only socket's message never counts as
+  input. Two smaller points were ruled not worth a change, and the re-check agreed: a failed registration refreshes
+  the terminal's own last-detached time, and HTTP activity and socket input can each write the activity time within
+  one minute.
+- **Checks:** `oidc-socket-sessions` 12 pass, `foundation-oidc-ws` 5 (a real server: sign-out closes the socket
+  within a second, the command keeps running and the terminal re-attaches after signing in again), `ws-auth-boundary`
+  3, `foundation-oidc-signin` 27; two tests that described the old refusal now state the new rule.
+- **Known limits:** a session ended by a direct database edit while the server runs is noticed at the next
+  once-a-minute input check, the session's timer or the sweep; between two touches input is allowed on the state held
+  in memory; terminal output keeps flowing to an open socket until it is closed.
+- **For slice O7:** the browser must treat close code 4401 like a 401 (stop reconnecting, show "Sign in again"), ask
+  `GET /api/auth/me` after a failed connect (a refused upgrade arrives as 1006 with no reason), and send the
+  activity header only within a minute of real input.

@@ -523,3 +523,12 @@ Slices 1-5 are independent of 6-14 except that 3 needs 2's `tokenExpiresAt`, 5 b
   registry by the lock file are not checked; ACLs and directory-service groups are not read; the repository's type
   check covers `backend/` only, so `scripts/` is checked by a separate command for now (one type error in the
   uninstall plan was found that way and fixed).
+- **Slice 11, 12 December 2026.** `/api/health` reports `version` from `package.json`; `CHANGELOG.md` starts with
+  an Unreleased section in plain words; `scripts/check-release-metadata.ts` runs in the unit job and fails when the
+  version in `package.json` has no heading in the changelog (before the first numbered release the Unreleased section
+  alone passes); the operations guide says how to cut a release. Differences from the plan: the version stays
+  `1.0.0` until the first tag (slice 12 sets `1.0.0-rc.1`); the start-up check's own health answer gets no
+  `version` (a test pins its fields and the deploy gate does not need it). Only the installer reads the version
+  today (the release folder name when a release has no `VERSION` file). For slice 12: a pushed tag must have its own
+  heading, so the release workflow needs a strict mode, because "Unreleased only" passes this check. This slice also
+  starts what the owner approved on 11 December (versions with a list of changes from the next promotion).
