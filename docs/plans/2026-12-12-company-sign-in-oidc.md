@@ -535,3 +535,38 @@ sign-out control and its "sign in again" notice are slice O7. No server sets the
 - **For slice O7:** the browser must treat close code 4401 like a 401 (stop reconnecting, show "Sign in again"), ask
   `GET /api/auth/me` after a failed connect (a refused upgrade arrives as 1006 with no reason), and send the
   activity header only within a minute of real input.
+
+### Slice O7 with its review (12 December 2026)
+
+In company sign-in mode the app itself now handles the sign-in: a person can sign out from the app, is told once when
+their sign-in has ended and can sign in again, and an owner adds a colleague by their Entra object ID in Settings. With
+this the mode can be used for a whole working day on a private instance; the administrator's guide and the Setup
+doctor's profile are slice O8. No server sets these settings.
+
+- **What it does:** every same-origin `/api/` request carries `X-DeckTerm-Active: 1` only within 60 seconds of a
+  real key, pointer or touch event (`event.isTrusted`); the minute is measured on the wall clock and on the monotonic
+  clock, which must both say "within the minute" and agree with each other to within five seconds
+  (`web/api-client.js`). A 401 `signin_required` raises one window event. A socket closed with 4401 stops the
+  reconnect loop; a connect that never opened asks `GET /api/auth/me` once before deciding
+  (`web/reconnect-classify.js`, wired in `web/app.js`). The app shows one notice, "Your sign-in has ended", with
+  "Sign in again"; terminals keep running. "Sign out" is in the More sheet and the command palette, says who is signed
+  in and follows the address the sign-out answer names. Settings, Users has "Add a person" for company sign-in: object
+  ID (anything that is not a GUID is refused in the form), e-mail, name and role (`web/users-admin.js`).
+- **Review:** the two security-relevant files (the activity header and the socket-close decision) went with the
+  review of installer slice 12: one independent review, text only, and one re-check. One P1, fixed in two steps. The
+  minute was measured on the wall clock alone, so a clock set backwards made every poll count as the person's
+  activity; it is now measured on two clocks. The re-check then showed a sleep combined with a clock correction that
+  each clock alone accepted, so the two must also agree with each other. Two points were rejected and the re-check
+  agreed: the reviewer had not seen `web/app.js`, where the close decision is wired to the socket's close handler
+  and where a probe that got no answer passes status 0.
+- **Checks:** `api-client` 5 pass, `reconnect-classify` 14, `users-admin` 18, `access-denied` 25,
+  `feature-guide` 15; a real-browser walk-through against the development issuer on a private instance, 13 steps at
+  desktop and phone width (sign-out from the app; adding a colleague by object ID; a sign-in that ended elsewhere
+  gives one notice, and "Sign in again" brings the same terminal back with its earlier output).
+- **Known limits:** time that neither browser clock saw pass (a sleep and a clock correction that cancel out to
+  within five seconds) cannot be noticed by a browser; the activity header is sent in every access mode and the
+  server uses it only in company sign-in mode; a colleague who was just added can sign in but can open no terminal
+  until an owner grants a folder, and the notice names the missing permission with an internal id; in Settings, Users
+  the table is cut off on the right at the default window width.
+- **For slice O8:** describe the Sign out control, the notice and adding a person, and say truthfully what a newly
+  added member can do at once.
