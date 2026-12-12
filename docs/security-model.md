@@ -84,9 +84,10 @@ Out of scope (documented, not defended):
    granted folder without following any link below it (the file helper resolves with
    `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)`); git and search start below the granted
    folder through a walk that follows no link. A link on the granted folder's own path (a
-   home under a linked `/home`) is resolved once by the root helper, as root, before it
-   drops to the person's account, and the folder it leads to is then opened as the person by
-   a walk that follows no link (§9.7). The **terminal start folder is bound only by Unix
+   home under a linked `/home`) is followed by the root helper, as root, before it drops to
+   the person's account, only when nobody but root or the person could have put it there or
+   replace it; the folder it leads to is then opened as the person by a walk that follows no
+   link (§9.7). The **terminal start folder is bound only by Unix
    permissions**: a link the person owns inside their folder is followed by the launcher's
    `chdir` after it has dropped to the person's account, so a person can start their own shell
    wherever their account may `cd`. Confinement within one user id (a mount namespace or
@@ -390,8 +391,9 @@ Also different under isolation, without a 403:
   the pattern is not valid.
 - A symbolic link inside a granted folder is never followed by file operations, git or search; with
   isolation off, one that stays inside an allowed folder is. A link on the granted folder's own path
-  (a folder in a home under a linked `/home`) works, with the root helper of this release (§9.6,
-  §9.7).
+  (a folder in a home under a linked `/home`) works with the root helper of this release when only
+  root or the person could have put it there; otherwise the request answers 403
+  `cwd_link_untrusted` (§9.6, §9.7).
 
 ### 9.6 The root helper: install, and install again after an upgrade
 
@@ -413,25 +415,42 @@ hashes of its installed files:
   logs a warning that begins "[broker] warning: the installed launch broker's files differ from
   this release's copy", writes an audit row, and the Setup panel's doctor shows it.
 
-A root helper installed before this release refuses every file operation in a granted folder whose
-own path goes through a symbolic link (§9.7), although its protocol fits. Installing the root
-helper of this release again fixes it; until then the Setup panel's doctor names such folders (the
-line "granted folder … is reached through a symbolic link") to an owner or admin, when the link is
-where the service account can see it, as a linked `/home` is.
+A root helper whose installed files differ from this release's copy may refuse every file
+operation in a granted folder whose own path goes through a symbolic link (§9.7), although its
+protocol fits: only this release's copy opens such a folder. Installing the root helper of this
+release again fixes it; until then the Setup panel's doctor names such folders (the line "granted
+folder … is reached through a symbolic link") to an owner or admin, when the link is where the
+service account can see it, as a linked `/home` is. The line also gives the advice for a link
+another account could change (below).
 
 ### 9.7 Known limits
 
-- **Links on the way into a folder.** Under isolation a link on the granted folder's own path
-  (a folder in a home under a linked `/home`) is followed: the root helper resolves that path
-  once, as root, before it drops to the person's account, and the folder it leads to is opened
-  as the person by a walk from `/` that follows no link, for file operations, git and search
-  alike. A link put on that resolved path afterwards makes the request fail; whoever can change
-  the link on the granted folder's own path (root for a linked `/home`, the person for a link
-  in their own folder) decides where it leads, and the person still reaches only what their own
-  account may. Everything **below** the granted folder is opened without following any link, so
-  a folder or file reached through a link inside the granted folder is refused for file
-  operations, git and search. A root helper older than this release refuses file operations in
-  a granted folder whose own path holds a link (§9.6).
+- **Links on the way into a folder.** Under isolation the root helper resolves a granted
+  folder's own path for file operations, git and search itself, as root, before it drops to the
+  person's account, one name at a time, and follows a link only when nobody but root or the
+  person could have put it there or replace it: every folder from `/` down to the folder that
+  holds the link belongs to root or the person and is not writable by its group or by others
+  (no exception for the sticky bit or a private group), and the link itself belongs to root or
+  the person. A linked `/home` made by root qualifies. A link in a shared or group-writable
+  folder, or below one, or a link another account owns, is refused with 403
+  `cwd_link_untrusted` and the sentence "This folder is reached through a link that another
+  account could change. Ask an administrator to grant the folder by its real path." Nothing
+  runs. The fix for an administrator: grant the folder by its real path, or make the folder that
+  holds the link (and every folder above it) writable only by its owner. A path without a link
+  is never refused by this rule, shared folders included. The folder the walk reaches is opened
+  as the person by a walk from `/` that follows no link, so a link put there afterwards makes
+  the request fail. Everything **below** the granted folder is opened without following any
+  link, so a folder or file reached through a link inside the granted folder is refused for file
+  operations, git and search. A terminal's start folder is not affected (it is resolved as before
+  and bound by Unix permissions, §4). A root helper whose files differ from this release's copy
+  may refuse file operations in a granted folder whose own path holds a link (§9.6).
+- **Where DeckTerm resolves a link itself.** Under isolation DeckTerm resolves a link on a granted
+  folder's path, when it stores the folder (the `ALLOWED_FILE_ROOTS` folders at every start, a
+  person's home when their account is linked or loaded back), only if the root helper's rule
+  would follow it; otherwise it keeps the folder as spelled, so the root helper refuses every
+  request there (also an owner's or an administrator's) and the Setup doctor names the folder.
+  Per request DeckTerm sends the stored spelling, so a link swapped in before or after a start is
+  judged by the same rule.
 - **Search** under isolation does not report how many files with secret-looking names it left
   out (§9.5).
 - **Stops that cannot be proven**: after a failed stop the person's tmux server may run on until

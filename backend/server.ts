@@ -174,6 +174,7 @@ import {
   brokerVersionDoctorCheck,
   grantedRootsReachedThroughLink,
   linkedRootDoctorCheck,
+  untrustedLinkRootDoctorChecks,
   noNewPrivilegesDoctorCheck,
   applyOnboardingRemediation,
   redactDoctorPaths,
@@ -405,11 +406,15 @@ import {
   brokerSpeaksServerProof,
   brokerVerifyServer,
   buildBrokerArgv,
+  BROKER_LINK_UNTRUSTED_MESSAGE,
+  BROKER_LINK_UNTRUSTED_REASON,
+  brokerRefusedUntrustedLink,
   enforceBrokerHandshake,
   hashReleaseBrokerFiles,
   resolveBrokerPath,
   type BrokerHandshakeResult,
 } from "./services/broker-client";
+import { resolveTrustedPath } from "./services/trusted-path";
 import {
   getFsExecutor,
   matchGrantedRoot,
@@ -1565,9 +1570,19 @@ async function resolveClipboardHomeTarget(c: any): Promise<
   if (!facts.exists || facts.uid !== ctx.uid || !facts.home.startsWith("/")) {
     return deny("clipboard_home_missing");
   }
+  // The person's home as the server stored it: through links the root helper
+  // would follow only (root and this person; slice I14, fix round 2), else as
+  // spelled. The folder must exist.
   let home: string | null = null;
   try {
-    home = canonicalizeLexical(await realpath(facts.home));
+    await realpath(facts.home);
+    const walk = resolveTrustedPath(facts.home, { trustedUids: [0, ctx.uid] });
+    home =
+      walk.kind === "resolved"
+        ? canonicalizeLexical(walk.path)
+        : walk.kind === "untrusted_link"
+          ? canonicalizeLexical(facts.home)
+          : null;
   } catch {
     home = null;
   }
@@ -4720,6 +4735,32 @@ function postFilterBrokeredMatches(
   return filtered;
 }
 
+/** The first `limit` bytes of a stream as text; the rest is read and
+ *  dropped, so the writer never blocks on a full pipe. Never throws. */
+async function readBoundedText(
+  stream: ReadableStream<Uint8Array>,
+  limit: number,
+): Promise<string> {
+  const kept: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for await (const chunk of stream) {
+      if (size < limit) {
+        const part = chunk.subarray(0, limit - size);
+        kept.push(part);
+        size += part.byteLength;
+      }
+    }
+  } catch {
+    // torn down by kill(): keep what we have
+  }
+  return new TextDecoder().decode(Buffer.concat(kept));
+}
+
+/** How much of the brokered search's error output is kept: enough for the
+ *  broker's own one-line refusal, which comes before grep starts. */
+const SEARCH_BROKER_STDERR_BYTES = 4096;
+
 /** Server-generated broker session id for the `search` profile (matches the
  *  broker's SESSION_RE, same shape as runGit's git session ids). */
 function searchSessionId(): string {
@@ -4764,7 +4805,9 @@ async function runBrokeredScopedSearch(opts: {
   try {
     proc = Bun.spawn(argv, {
       stdout: "pipe",
-      stderr: "ignore",
+      // Read (bounded) only to tell the broker's refusal of the folder from
+      // an ordinary end of grep (slice I14, fix round 1).
+      stderr: "pipe",
       stdin: "ignore",
     });
   } catch (err) {
@@ -4788,6 +4831,10 @@ async function runBrokeredScopedSearch(opts: {
   const acc = createSearchAccumulator(maxResults);
   let buffer = "";
   let bytesRead = 0;
+  const errorHead = readBoundedText(
+    proc.stderr as ReadableStream<Uint8Array>,
+    SEARCH_BROKER_STDERR_BYTES,
+  );
 
   try {
     const decoder = new TextDecoder();
@@ -4829,6 +4876,11 @@ async function runBrokeredScopedSearch(opts: {
     clearTimeout(timeout);
     await proc.exited.catch(() => undefined);
     releaseBrokerSlot(ctx.uid);
+  }
+  // The broker refused the granted folder before grep started: a link on its
+  // path that another account could change. Not "no results".
+  if (proc.exitCode !== 0 && brokerRefusedUntrustedLink(await errorHead)) {
+    throw new FsExecError("cwd_link_untrusted", BROKER_LINK_UNTRUSTED_MESSAGE);
   }
 
   const filtered = postFilterBrokeredMatches(acc.matches, root, reldir);
@@ -5094,6 +5146,19 @@ export function parseGitStatusPorcelainZ(output: string): {
 
 export function classifyGitStatusFailure(exitCode: number, stderr: string) {
   const message = stderr.trim() || "git status failed";
+  // The root helper refused the granted folder before git started: a link on
+  // its path that another account could change (slice I14, fix round 1;
+  // runGit rewrites that refusal to this reason and sentence).
+  if (message.startsWith(`${BROKER_LINK_UNTRUSTED_REASON}:`)) {
+    return {
+      status: 403 as const,
+      body: {
+        error: "Git status failed",
+        reason: BROKER_LINK_UNTRUSTED_REASON,
+        message: BROKER_LINK_UNTRUSTED_MESSAGE,
+      },
+    };
+  }
   // git's own message at the start of a line, not the words anywhere (a
   // folder name inside another message could hold them).
   if (gitNoWorkTreeMessage(stderr) === "not_a_repository") {
@@ -6348,8 +6413,21 @@ function fsErrorResponse(c: any, err: unknown, fallbackMsg: string): Response {
       unsupported: 503,
       identity_changed: 409,
       io_error: 400,
+      cwd_link_untrusted: 403,
     };
     const status = map[err.code] ?? 400;
+    // A granted folder reached through a link another account could change
+    // (slice I14, fix round 1): the sentence says what to do.
+    if (err.code === "cwd_link_untrusted") {
+      return c.json(
+        {
+          error: fallbackMsg,
+          reason: BROKER_LINK_UNTRUSTED_REASON,
+          message: BROKER_LINK_UNTRUSTED_MESSAGE,
+        },
+        403,
+      );
+    }
     return c.json({ error: fallbackMsg, reason: err.code }, status as any);
   }
   return c.json({ error: fallbackMsg }, 400);
@@ -10602,10 +10680,16 @@ export function createWebApp(
       // The same check start-up repeats before loading the home back
       // (isolation plan I3), run on the home's REAL path, which is also the
       // path provisioned (shared in os-mapping-eligibility).
+      // Under isolation a link on the home's path is resolved only when the
+      // root helper would follow it (root and this person are the trusted
+      // owners, slice I14 fix round 2); otherwise the home is stored as
+      // spelled and every request there is refused by the root helper.
+      const isolationOn = isOsIsolationEnabled(process.env);
       const resolvedHome = resolveMappedHome(
         home,
         facts.uid,
         osMappingProtectedPaths(),
+        { isolation: isolationOn },
       );
       if (resolvedHome.ok) {
         try {
@@ -10613,6 +10697,8 @@ export function createWebApp(
             state,
             resolvedHome.path,
             process.env,
+            undefined,
+            isolationOn ? { trustedUids: [0, facts.uid] } : {},
           );
           grantScopedCapability(state.db, {
             userId,
@@ -11124,6 +11210,12 @@ export function createWebApp(
             ),
           )
         : null;
+    // Granted folders kept as spelled because a link on their way could be
+    // changed by another account (slice I14, fix round 2): administrators only.
+    const untrustedLinkLines =
+      administrator && isOsIsolationEnabled(process.env)
+        ? untrustedLinkRootDoctorChecks(true, (await getFoundationState()).roots)
+        : [];
     const report = await runOnboardingDoctor({
       runtime: getBoundRuntime(),
       tmuxSocketPath: TMUX_BACKEND ? TMUX_SOCKET_PATH : undefined,
@@ -11133,6 +11225,7 @@ export function createWebApp(
           : []),
         ...(brokerLine ? [brokerLine] : []),
         ...(linkedRootLine ? [linkedRootLine] : []),
+        ...untrustedLinkLines,
         ...(noNewPrivilegesLine ? [noNewPrivilegesLine] : []),
       ],
       profile: c.req.query("profile"),
@@ -13698,6 +13791,17 @@ export function createWebApp(
             429,
           );
         }
+        if (err instanceof FsExecError && err.code === "cwd_link_untrusted") {
+          return c.json(
+            {
+              error: "Search refused",
+              reason: BROKER_LINK_UNTRUSTED_REASON,
+              message: BROKER_LINK_UNTRUSTED_MESSAGE,
+              requestId,
+            },
+            403,
+          );
+        }
         throw err;
       }
 
@@ -14222,6 +14326,9 @@ export function createWebApp(
       if (err instanceof FsExecError && err.code === "isolation_busy") {
         return c.json({ error: "Too many concurrent operations" }, 429);
       }
+      if (err instanceof FsExecError && err.code === "cwd_link_untrusted") {
+        return fsErrorResponse(c, err, "Replace refused");
+      }
       throw err;
     }
 
@@ -14628,12 +14735,26 @@ export function createWebApp(
   type GitTopReason =
     | typeof GIT_TOP_UNAVAILABLE_REASON
     | typeof GIT_TOP_UNKNOWN_REASON
-    | typeof GIT_TOP_CHANGED_REASON;
+    | typeof GIT_TOP_CHANGED_REASON
+    | typeof BROKER_LINK_UNTRUSTED_REASON;
   async function gitCwdAtTop(
     git: GitCwd,
     seenTop?: string,
   ): Promise<{ at: GitCwd; reason: null } | { at: null; reason: GitTopReason }> {
-    const decision = await decideGitTop(git, runGitTopProbe);
+    // A root helper that refused the folder itself (a link another account
+    // could change, slice I14 fix round 1) is named as such, not as "cannot
+    // tell".
+    let linkUntrusted = false;
+    const decision = await decideGitTop(git, async (at, args) => {
+      const result = await runGitTopProbe(at, args);
+      if (result.stderr.startsWith(`${BROKER_LINK_UNTRUSTED_REASON}:`)) {
+        linkUntrusted = true;
+      }
+      return result;
+    });
+    if (linkUntrusted) {
+      return { at: null, reason: BROKER_LINK_UNTRUSTED_REASON };
+    }
     if (decision.start) {
       if (seenTop !== undefined && gitStatusRoot(decision) !== seenTop) {
         return { at: null, reason: GIT_TOP_CHANGED_REASON };
@@ -14676,6 +14797,12 @@ export function createWebApp(
   // "cannot tell" is 503, a temporary state of git or the root helper that a
   // retry can clear.
   function gitTopRefusal(c: any, error: string, reason: GitTopReason) {
+    if (reason === BROKER_LINK_UNTRUSTED_REASON) {
+      return c.json(
+        { error, reason, message: BROKER_LINK_UNTRUSTED_MESSAGE },
+        403,
+      );
+    }
     if (reason === GIT_TOP_UNKNOWN_REASON) {
       return c.json(
         { error, reason, message: GIT_TOP_UNKNOWN_MESSAGE },
@@ -14743,6 +14870,19 @@ export function createWebApp(
           process.env,
           timeoutMs,
         );
+        if (res.code !== 0 && brokerRefusedUntrustedLink(res.stderr)) {
+          // The broker refused the granted folder before git started (a link
+          // on its path that another account could change): one fixed reason
+          // and sentence that the routes pass on (classifyGitStatusFailure,
+          // the branches route, gitCwdAtTop); other routes show the sentence
+          // as their message.
+          return {
+            ok: false,
+            output: "",
+            stderr: `${BROKER_LINK_UNTRUSTED_REASON}: ${BROKER_LINK_UNTRUSTED_MESSAGE}`,
+            code: res.code,
+          };
+        }
         return {
           ok: res.code === 0,
           output: res.stdout,
@@ -15637,6 +15777,17 @@ export function createWebApp(
           reason: "not_a_repository",
           isRepository: false,
         });
+      }
+      // The root helper refused the folder (slice I14, fix round 1).
+      if (!ok && stderr.startsWith(`${BROKER_LINK_UNTRUSTED_REASON}:`)) {
+        return c.json(
+          {
+            error: "Git branch failed",
+            reason: BROKER_LINK_UNTRUSTED_REASON,
+            message: BROKER_LINK_UNTRUSTED_MESSAGE,
+          },
+          403,
+        );
       }
       // Any other git failure is a failure, not an empty repository: the
       // same answer as this route's own catch and the neighbouring git

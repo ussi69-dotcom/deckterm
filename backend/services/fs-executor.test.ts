@@ -7,6 +7,8 @@ import {
   readFileSync,
   statSync,
   chmodSync,
+  realpathSync,
+  symlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -359,6 +361,74 @@ describe("brokered executor: the granted folder travels as one spelling", () => 
       });
       expect(typeof req.path).toBe("string");
       expect(req.path.startsWith("/")).toBe(false);
+    }
+  });
+});
+
+// Isolation plan slice I14, fix round 1: the broker's refusal of a granted
+// folder reached through a link another account could change has its own
+// code, and the legacy executor (the file helper run WITHOUT the broker) never
+// passes the broker's two root spellings on to the helper.
+describe("fix round 1: the broker's link refusal and the legacy executor's environment", () => {
+  test("a broker refusal cwd_link_untrusted becomes FsExecError cwd_link_untrusted with the plain sentence", async () => {
+    const { fn } = mockBroker(() => ({
+      code: 71,
+      stdout: "",
+      stderr:
+        "deckterm-broker: cwd_link_untrusted: the folder's path goes through a link that another account could change\n",
+    }));
+    const ex = getFsExecutor(
+      { kind: "brokered", ...IDENT },
+      { brokerExecFn: fn, sessionFn: () => "fs0123456789" },
+    );
+    const err = await ex.write("/srv/shared/w", "a.txt", Buffer.from("x")).catch((e) => e);
+    expect(err).toBeInstanceOf(FsExecError);
+    expect(err.code).toBe("cwd_link_untrusted");
+    expect(err.message).toBe(
+      "This folder is reached through a link that another account could change. Ask an administrator to grant the folder by its real path.",
+    );
+  });
+
+  test("another broker refusal that only mentions the words stays broker_unavailable", async () => {
+    const { fn } = mockBroker(() => ({
+      code: 71,
+      stdout: "",
+      stderr: "deckterm-broker: cwd_unsafe: cwd_link_untrusted (No such file or directory)\n",
+    }));
+    const ex = getFsExecutor(
+      { kind: "brokered", ...IDENT },
+      { brokerExecFn: fn, sessionFn: () => "fs0123456789" },
+    );
+    const err = await ex.list("/srv/x", "").catch((e) => e);
+    expect(err.code).toBe("broker_unavailable");
+  });
+
+  test("the legacy executor removes DECKTERM_FS_ROOT_GIVEN and DECKTERM_FS_ROOT_REAL from the helper's environment", async () => {
+    const base = mkdtempSync(join(tmpdir(), "deckterm-legacy-env-"));
+    const saved = {
+      given: process.env.DECKTERM_FS_ROOT_GIVEN,
+      real: process.env.DECKTERM_FS_ROOT_REAL,
+    };
+    try {
+      mkdirSync(join(base, "data", "work"), { recursive: true });
+      writeFileSync(join(base, "data", "work", "a.txt"), "a");
+      symlinkSync(join(base, "data"), join(base, "linked"));
+      const linked = join(base, "linked", "work");
+      // As if the service's own environment carried the broker's spellings:
+      // the helper would then open the linked root. It must not.
+      process.env.DECKTERM_FS_ROOT_GIVEN = linked;
+      process.env.DECKTERM_FS_ROOT_REAL = realpathSync(linked);
+      const err = await getFsExecutor({ kind: "legacy" })
+        .identity(linked, "a.txt")
+        .catch((e) => e);
+      expect(err).toBeInstanceOf(FsExecError);
+      expect(err.code).toBe("escape_denied");
+    } finally {
+      if (saved.given === undefined) delete process.env.DECKTERM_FS_ROOT_GIVEN;
+      else process.env.DECKTERM_FS_ROOT_GIVEN = saved.given;
+      if (saved.real === undefined) delete process.env.DECKTERM_FS_ROOT_REAL;
+      else process.env.DECKTERM_FS_ROOT_REAL = saved.real;
+      rmSync(base, { recursive: true, force: true });
     }
   });
 });

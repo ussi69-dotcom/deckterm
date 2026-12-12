@@ -449,46 +449,129 @@ operation there was refused with `escape_denied`, while git and search in the sa
 resolves the granted folder's own path (`os.path.realpath`, as root, before it drops to the person's account) and
 then walks every folder below it without following a link (`_fchdir_beneath_root`).
 
-**The rule (the same split as git and search).**
+**The rule (who may have put the link there decides; fix round 1 after the independent review).**
 
 1. The server names the granted folder and the path below it as two values, as it already did: `--cwd <granted
-   folder>` to the broker and `{"root": <granted folder>, "path": <below it>}` to the file helper. Nothing changes on
-   the server's side and no request gains a field.
-2. The broker resolves the granted folder's own path once (`os.path.realpath`, as it does for every request) and
-   hands the file helper both spellings in two environment variables it builds itself: `DECKTERM_FS_ROOT_GIVEN` (the
-   folder as the server named it) and `DECKTERM_FS_ROOT_REAL` (the resolved folder). They travel in the root-only drop
-   record with the rest of the fixed environment; nothing in them comes from the person.
-3. The file helper uses the resolved folder only when the request's `root` is exactly the given spelling. It checks
-   the resolved folder against its own rules first (absolute, no NUL, not `/`) and then opens it by the same walk from
-   `/` that follows no link. In every other case it walks the request's `root` as before; run without the broker (the
-   legacy executor, a test) it never follows a link at all.
-4. Everything below the granted folder is opened exactly as before: `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`,
+   folder>` to the broker and `{"root": <granted folder>, "path": <below it>}` to the file helper. Nothing changes in
+   what the server sends and no request gains a field.
+2. For the profiles that act on a granted folder for the person (`git`, `search`, and `exec_stdin`, the file
+   helper) the broker no longer calls `os.path.realpath`, which follows any link, also one another account put there.
+   It walks the given path itself (`resolve_granted_path`), from `/`, one name at a time, holding each folder open:
+   every name is opened `O_PATH | O_NOFOLLOW` relative to the folder before it and judged by `fstat` of that
+   descriptor (one object, no gap between check and use); a link's target is read through the link's own descriptor.
+3. A folder is **trusted** when it belongs to root or to the person and neither its group nor others may write it
+   (`mode & 0o022 == 0`); no exception for the sticky bit or for a private group. A link is followed only when every
+   folder walked so far, from `/` down to the folder that holds the link, is trusted, and the link itself belongs to
+   root or the person. Otherwise the broker refuses before anything is started (`cwd_link_untrusted`).
+4. A path with no link on it is never refused by this rule: shared, group-writable folders without links work as
+   before.
+5. An absolute link target starts the walk again at `/`; a relative one goes on from the folder that holds the link;
+   `..` steps back to the folder walked before (a stack of descriptors, `..` is never opened), which restores that
+   folder's trust. After 40 links the walk refuses (`cwd_unsafe`). A name the broker cannot open (missing, or refused
+   to root as on a home folder from a file server that maps root to nobody: `ENOENT`, `EACCES`, `ENOTDIR`) stops
+   the walk: the rest of the path is kept as given, and refused only when it holds `.` or `..`. That fails closed,
+   because the person's own walk afterwards follows no link, and a missing granted folder gets the same answer as
+   before (the spelling `realpath` gave it, then the person's walk or `chdir` fails).
+6. The result names no link. From there nothing changed: the root-owned rules are checked after it (not `/`), the
+   drop record carries it, git and search walk it again without following a link as the person
+   (`_fchdir_beneath_root`), and the file helper gets it as `DECKTERM_FS_ROOT_REAL` beside the given spelling
+   `DECKTERM_FS_ROOT_GIVEN` (both built by the broker; nothing in them comes from the person). The helper uses the
+   resolution only when the request's `root` is exactly the given spelling, checks it (absolute, no NUL, not `/`) and
+   opens it by its walk from `/` that follows no link; run without the broker (the legacy executor, which also strips
+   both variables, or a test) it follows no link at all.
+7. Everything below the granted folder is opened exactly as before: `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`,
    or a walk with `O_NOFOLLOW` on older kernels. A link inside the granted folder is still refused.
 
-**Why it is safe.** The final open is still a walk that follows no link, of a path that contains none, run as the
-person's own account after the privilege drop. That root resolved the path gives the person nothing: every name on it
-is then opened with the person's own permissions, so they reach only what their account reaches, as with git and
-search (security model §8.1). The boundary between people (Unix accounts) is unchanged.
+8. **The server never resolves a link the broker would refuse (fix round 2).** Under per-user isolation the server
+   resolves a link on a granted folder's path, when it stores that folder, only if the broker's rule would follow it;
+   otherwise it stores the folder as spelled, marked `link_untrusted`, so the broker's walk meets the link on every
+   request and refuses it. The server's walk is `resolveTrustedPath` in `backend/services/trusted-path.ts`: the same
+   rule as `resolve_granted_path`, on path names (`lstat`, `readlink`) instead of descriptors. That is enough there:
+   inside a trusted chain nobody but root or the trusted accounts can swap a name; after the first untrusted folder
+   the walk follows nothing; and whatever spelling the server stores is judged again by the broker's descriptor walk
+   on every request, so a swap during the server's walk can at worst store a spelling the broker then refuses. The
+   two walks run over one table of layouts and answers (`backend/test-support/granted-walk-cases.ts`); a case where
+   they disagree fails. Where the server resolves, and with which trusted owners:
+   - the allowed-folder list (`normalizeAllowedRoot` in `foundation-state.ts`, at every start): root and the service
+     account (it already controls that list);
+   - a person's home when their Unix account is linked (`resolveMappedHome`, then `provisionProjectRoot` with the
+     same owners), when it is loaded back at a start (`mappedHomeRefusal`), and where the clipboard route finds the
+     home among the stored folders: root and that person.
+
+   Legacy mode keeps `realpath`: there is no wall between people there. A folder reached through a link only root
+   controls (a linked `/home`) stays resolved, so the parts of the server that compare a terminal's real folder with
+   the granted folders keep finding it. An untrusted link refuses nothing at start; the service starts, and the Setup
+   doctor names each folder kept as spelled for an administrator (which folder, where the link is when the server can
+   still see it, that file, git and search calls there are refused, and the two ways out). A home stored as spelled
+   is loaded back at the next start (its real folder must still pass the home checks); a home whose path now resolves
+   through a trusted link to another folder is not loaded, as before.
+
+**Every profile kind, by name.** `assemble_argv` knows five kinds:
+
+- `git`: the trusted walk. git runs an operation on the granted folder for the person.
+- `search`: the trusted walk. grep reads the granted folder for the person.
+- `exec_stdin` (the `fs` profile, the file helper): the trusted walk. Every file list, read, write and Trash move.
+- `pty` (a raw terminal): `os.path.realpath` as before. A shell starting in a folder is like `cd`: no operation runs
+  on a path for the person, and the person sees where they are.
+- `tmux`: `os.path.realpath` as before. The folder is used only by `new-session -c` (the start folder of the
+  person's shell, the same as `pty`) and as the working folder of the tmux client for the other subcommands
+  (`attach-session`, `kill-session`, `has-session`, `list-sessions`, `list-clients`, `capture-pane`, `copy-mode`,
+  `send-keys`, `set-option`, `display-message`, `pipe-pane`, `start-server`, `kill-server`), none of which acts on a
+  path in it. No other tmux subcommand takes `-c`.
+
+**What the person sees.** The refusal reaches the routes as `deckterm-broker: cwd_link_untrusted: …` on the broker's
+error output. File routes (`fsErrorResponse`), git status (`classifyGitStatusFailure`), git branches, the git path
+calls (`gitCwdAtTop`) and search and replace answer 403 with reason `cwd_link_untrusted` and one sentence: "This folder
+is reached through a link that another account could change. Ask an administrator to grant the folder by its real
+path." Other git routes show that sentence as their error message.
+
+**Why it is safe.** A link is followed only when nobody but root or the person could have put it there or could
+replace it: another account can place or replace a link only in a folder it may write, or under a folder it may
+swap, and either makes the chain untrusted, so the link is refused. A link in a chain that only root and the person
+can change reaches only what the person's own terminal reaches. The final open is still a walk that follows no link,
+run as the person after the privilege drop, so root's walk gives the person no reach beyond their own permissions.
+The boundary between people (Unix accounts) is unchanged.
 
 **Races considered.**
 
-- A link swapped into the resolved path after the broker resolved it: the walk refuses (`escape_denied`), nothing
-  runs.
-- The link on the granted folder's own path pointed elsewhere between the server's check and the broker's
-  resolution: the operation reaches the new place, as the asking person and only with their permissions. Only someone
-  who can write the folder that holds the link can do this: root for a linked `/home`; the person themselves for a
-  link in their own folder, which reaches nothing their terminal does not. Git and search have behaved the same since
-  they first ran under the person's account.
+- Another account places or swaps a link on the granted folder's path (the independent review's P1: Bob's granted
+  folder in a shared folder, replaced by Alice with a link to Bob's private folder): the chain or the link is not
+  trusted, so the broker refuses and nothing runs.
+- A folder on the walked path replaced after the broker held it open: the broker goes on from its descriptor, and its
+  result is walked again by the person without following a link, so a link placed there is refused.
+- A link swapped into the resolved path after the walk: the person's walk refuses (`escape_denied` for files,
+  `cwd_unsafe` for git and search), nothing runs.
+- The person retargets a link in a trusted chain (their own): they reach what their own account reaches anyway.
+- A real folder replaced by another real folder after the walk: the person's walk opens the new one with their own
+  permissions; this race existed before and gives nobody more reach.
 - A link inside the granted folder swapped in during an operation: refused, as before.
 - A request whose `root` differs from the broker's `--cwd` (a server fault): the helper does not use a resolution
   made for another folder and falls back to the old rule.
-- A link that resolves the granted folder to `/`: refused, as git and search refuse it.
+- A link that resolves the granted folder to `/`: refused after the walk, as before.
+- A swap before the folder is stored (an allowed-folder entry replaced by a link while DeckTerm is stopped, or a home
+  replaced before the owner links the account): the server's own walk sees the link at that moment; if another
+  account could have placed it, the folder is stored as spelled, so the broker meets the link on every request and
+  refuses it, also for an owner or administrator, who holds `root.use` on every stored folder; no folder is stored
+  for the link's target. A link only root or the person controls is resolved, as the broker would follow it anyway.
+
+**Where the server resolves a path itself (the trace of fix round 1).** The server resolves a granted folder only
+when it stores it, never per request: the folders of `ALLOWED_FILE_ROOTS` at every start (`normalizeAllowedRoot`,
+`foundation-state.ts`), a person's home once, when their Unix account is linked (`resolveMappedHome`), and a stored
+home is checked again at every start (`mappedHomeRefusal`). Per request `resolveScopedFsPath` (`server.ts`) matches the
+client path against the stored spellings without touching the disk and sends the stored spelling as `--cwd` and as
+the request's `root`, for files, git and search alike. Rule 8 makes every one of those moments follow the broker's
+rule.
+
+**Left as it is.** Git routes other than status, branches and the path calls (diff, log, show, stash, commit, …)
+answer the broker's refusal with their own error code and the plain sentence as their message, without the
+`cwd_link_untrusted` reason. `pty` and `tmux` keep `realpath` (above).
 
 **Versions.** The requests the server sends do not change, so the broker protocol stays 3 and so does the protocol the
 server requires. With a broker and file helper installed before this slice, file operations in such a folder are
 refused as before; the start-up handshake already reports that the installed files differ from the release's copy,
-and a doctor line names the case: a granted folder reached through a link while the installed root helper is not
-this release's copy. The fix is the usual step after an upgrade: run the root step with `--isolation` again (security
+and a doctor line names the case: a granted folder reached through a link while the installed root helper files differ
+from this release's copy, with the advice for a link another account could change (grant the folder by its real path,
+or make the folder that holds the link writable only by its owner). The fix is the usual step after an upgrade: run the root step with `--isolation` again (security
 model §9.6).
 
 **Also in this slice.** The broker starts git with `LC_ALL=C`, so git's messages are English whatever language
@@ -512,7 +595,7 @@ repository" from a failure. Search already ran with `LC_ALL=C`.
 | V11 | Every adoption decision writes an audit row with a specific reason. | Unit and restart tests assert the rows (I7). |
 | V12 | Isolation off behaves as before: legacy reconcile, roots and broker check unchanged; only the three guarded routes change. | Existing suite green including `foundation-c1-multisession.test.ts` (reconcile test at line 175); legacy branch untouched in diff review. |
 | V13 | With isolation off and no trusted-team declaration, no second person can be added. | `team-guard.test.ts`, `foundation-team-guard.test.ts` (I1). |
-| V14 | Under isolation a symbolic link is followed only on the granted folder's own path, as the broker resolved it; never below it, and the final open follows no link. | `fs-helper-contract.test.ts` and `broker-child-env.test.ts` (I14); e2e "a granted folder reached through a link" (I14). |
+| V14 | Under isolation a symbolic link on the granted folder's own path is followed only when every folder on its way and the link itself belong to root or the person and no one else may write them (the broker's trusted walk, for git, search and the file helper); never below the granted folder, and the final open follows no link. | `broker-granted-walk.test.ts`, `trusted-path.test.ts` (both walks, one table), `foundation-trusted-roots.test.ts`, `broker-child-env.test.ts`, `fs-helper-contract.test.ts` (I14); e2e "a granted folder reached through a link" and "a granted folder that another account replaced with a link" and "a link swapped in before a start" (I14). |
 
 ## 7. Testing in CI where root exists
 

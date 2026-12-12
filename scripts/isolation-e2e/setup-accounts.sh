@@ -49,21 +49,62 @@ for u in "${USERS[@]}"; do
   echo "account ready: $u (uid=$(id -u "$u"), home=$home)"
 done
 
-# A granted folder reached through a link made by root (isolation plan slice
-# I14), as on a server whose /home is a link to a data volume: the harness
-# lists /srv/deckterm-e2e-homes/dtalice/linked-work in ALLOWED_FILE_ROOTS
-# (LINKED_GRANTED_ROOT in harness.ts). Inside it, inner-link points back at
-# dtalice's own home: a link BELOW a granted folder must stay refused, even
-# though dtalice could read what it points at.
+# A granted folder reached through a link (isolation plan slice I14): the
+# harness lists $alice_home/linked-link in ALLOWED_FILE_ROOTS
+# (LINKED_GRANTED_ROOT in harness.ts), a link dtalice made in her own home to
+# her folder linked-work. The service account cannot enter her home (0700),
+# so the server keeps that spelling; the broker follows the link because
+# every folder from / to it (/, /home, her home) belongs to root or dtalice
+# and nobody else may write it, and the link is hers (fix rounds 1 and 2: a
+# link the SERVER can see is resolved by the server only when the broker
+# would follow it, so a link to be tested in the broker must sit where the
+# service account cannot look). Inside linked-work, inner-link points back at
+# her home: a link BELOW a granted folder must stay refused, even though
+# dtalice could read what it points at.
 alice_home="$(getent passwd dtalice | cut -d: -f6)"
-mkdir -p /srv
-ln -sfn "$(dirname "$alice_home")" /srv/deckterm-e2e-homes
+# Check the whole chain from / to the link, so a host where it does not hold
+# fails loudly here instead of in the suite.
+for dir in / "$(dirname "$alice_home")"; do
+  owner="$(stat -c %u "$dir")"
+  mode="$(stat -c %a "$dir")"
+  if [[ "$owner" != "0" ]] || (( 8#$mode & 8#022 )); then
+    echo "setup-accounts.sh: $dir must be root's and not writable by group or others (owner $owner, mode $mode)" >&2
+    exit 1
+  fi
+done
+# An older run left a root-made link here; it is not used any more.
+if [[ -L /srv/deckterm-e2e-homes ]]; then rm -f /srv/deckterm-e2e-homes; fi
 sudo -u dtalice bash -c "
   set -e
   umask 077
   mkdir -p '$alice_home/linked-work'
   ln -sfn '$alice_home' '$alice_home/linked-work/inner-link'
+  ln -sfn linked-work '$alice_home/linked-link'
 "
-echo "linked granted folder ready: /srv/deckterm-e2e-homes/$(basename "$alice_home")/linked-work"
+echo "linked granted folder ready: $alice_home/linked-link"
+
+# A granted folder of dtbob's inside a folder every account may write (fix
+# round 1 of slice I14): the suite lets dtalice replace it with a link to
+# dtbob's private folder, and the broker must then refuse dtbob's file, git
+# and search requests there (cwd_link_untrusted). Reset on every run: the
+# shared folder (no sticky bit, so dtalice may rename dtbob's entry), dtbob's
+# real folder in it, and his private folder with its one file.
+bob_home="$(getent passwd dtbob | cut -d: -f6)"
+shared=/srv/deckterm-e2e-shared
+mkdir -p "$shared"
+chown root:root "$shared"
+chmod 0777 "$shared"
+if [[ -L "$shared/bobwork" ]]; then rm -f "$shared/bobwork"; fi
+for moved in "$shared"/bobwork.moved-*; do
+  [[ -e "$moved" ]] && rm -rf "$moved"
+done
+sudo -u dtbob bash -c "
+  set -e
+  mkdir -p '$shared/bobwork' '$bob_home/private'
+  chmod 0755 '$shared/bobwork'
+  chmod 0700 '$bob_home/private'
+  printf 'BOB-PRIVATE-ORIGINAL\n' > '$bob_home/private/note.txt'
+"
+echo "shared granted folder ready: $shared/bobwork"
 
 echo "setup-accounts: done"

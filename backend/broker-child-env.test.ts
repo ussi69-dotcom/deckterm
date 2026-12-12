@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -23,6 +24,12 @@ import { join } from "node:path";
  * - git runs with LC_ALL=C whatever language broker.json configures, because
  *   the server reads two of git's messages letter for letter
  *   (gitNoWorkTreeMessage in backend/git-readonly.ts); search already did.
+ *
+ * Fix round 1: git, search and the file helper get the granted folder through
+ * the broker's trusted walk (resolve_granted_path). The real /tmp is world-
+ * writable, so no link below it could ever be followed; the driver therefore
+ * starts the walk at a temporary folder of this account (GRANTED_WALK_START)
+ * and names every folder from there, and the person is this account.
  */
 
 const BROKER = join(import.meta.dir, "..", "scripts", "broker", "deckterm-broker");
@@ -30,6 +37,7 @@ const BROKER = join(import.meta.dir, "..", "scripts", "broker", "deckterm-broker
 const DRIVER = String.raw`
 import importlib.machinery, json, sys
 b = importlib.machinery.SourceFileLoader('b', ${JSON.stringify(BROKER)}).load_module()
+import os
 
 class Refused(Exception):
     pass
@@ -65,6 +73,8 @@ def started(path, argv):
 b.os.execv = started
 
 req = json.load(sys.stdin)
+b.GRANTED_WALK_START = req["start"]
+me = str(os.getuid())
 cfg = {
     "lang": req["lang"],
     "profiles": {
@@ -79,7 +89,7 @@ for profile in ("fs", "git", "search", "pty"):
     seen.clear()
     args = b.build_parser().parse_args([
         "exec", "--session", "fs0123456789", "--username", "someone",
-        "--uid", "1500", "--gid", "1500", "--cwd", req["cwd"],
+        "--uid", me, "--gid", me, "--cwd", req["cwd"],
         "--profile", profile,
     ])
     try:
@@ -106,7 +116,7 @@ function runDriver(cwd: string, lang: string): Record<string, Spawned> & {
   git_env: Record<string, string>;
 } {
   const proc = Bun.spawnSync(["python3", "-I", "-c", DRIVER], {
-    stdin: Buffer.from(JSON.stringify({ cwd, lang }), "utf8"),
+    stdin: Buffer.from(JSON.stringify({ cwd, lang, start: base }), "utf8"),
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -121,15 +131,22 @@ function runDriver(cwd: string, lang: string): Record<string, Spawned> & {
 }
 
 let base = "";
+// Both spelled from the walk's start (base), as the broker spells them from /.
 let granted = "";
 let real = "";
 
 beforeAll(() => {
   base = mkdtempSync(join(tmpdir(), "deckterm-broker-env-"));
+  chmodSync(base, 0o755);
   mkdirSync(join(base, "data", "home", "person", "work"), { recursive: true });
-  symlinkSync(join(base, "data", "home"), join(base, "home"));
-  granted = join(base, "home", "person", "work");
-  real = realpathSync(granted);
+  // A link made by the owner of a folder nobody else may write: trusted.
+  symlinkSync("data/home", join(base, "home"));
+  granted = "/home/person/work";
+  real = realpathSync(join(base, granted)).slice(realpathSync(base).length);
+  // A folder others may write, holding a link to the same place.
+  mkdirSync(join(base, "shared"));
+  chmodSync(join(base, "shared"), 0o777);
+  symlinkSync("../data/home/person/work", join(base, "shared", "work"));
 });
 
 afterAll(() => {
@@ -171,5 +188,33 @@ describe("git and search under the broker speak English", () => {
   test("search keeps LC_ALL=C", () => {
     const out = runDriver(granted, "de_DE.UTF-8");
     expect(out.search!.env!.LC_ALL).toBe("C");
+  });
+});
+
+describe("fix round 1: whose link is it", () => {
+  test("a link another account could change is refused for the file helper, git and search before anything starts", () => {
+    const out = runDriver("/shared/work", "C.UTF-8");
+    for (const profile of ["fs", "git", "search"]) {
+      expect({ profile, error: out[profile]!.error }).toEqual({
+        profile,
+        error: expect.stringContaining("cwd_link_untrusted"),
+      });
+      expect(out[profile]!.cwd).toBeUndefined();
+    }
+  });
+
+  test("a terminal's start folder keeps realpath: the same path is not refused for pty", () => {
+    const out = runDriver("/shared/work", "C.UTF-8");
+    expect(out.pty!.error).toBeUndefined();
+  });
+
+  test("a granted folder that does not exist keeps the spelling realpath gave it", () => {
+    // Today's answer stays the same in kind: the folder goes on as given and
+    // the person's own walk (or chdir) after the drop fails on it.
+    const out = runDriver("/data/missing/work", "C.UTF-8");
+    expect(out.fs!.cwd).toBe("/data/missing/work");
+    expect(out.fs!.env!.DECKTERM_FS_ROOT_REAL).toBe("/data/missing/work");
+    expect(out.git!.extra!.root_abs).toBe("/data/missing/work");
+    expect(out.search!.extra!.root_abs).toBe("/data/missing/work");
   });
 });

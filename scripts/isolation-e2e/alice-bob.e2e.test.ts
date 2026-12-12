@@ -35,6 +35,7 @@ import {
   Harness,
   LINKED_GRANTED_ROOT,
   PERSONAS,
+  SHARED_GRANTED_ROOT,
   type BootMode,
 } from "./harness.ts";
 
@@ -2080,4 +2081,192 @@ describe("a granted folder reached through a link", () => {
     );
     expect(listThrough.status).toBeGreaterThanOrEqual(400);
   }, 60000);
+});
+
+// ---------------------------------------------------------------------------
+// Isolation plan slice I14, fix round 1 — a link another account could
+// change. dtbob's granted folder sits in a folder every account may write.
+// After dtalice (her own rights, through sudo -u dtalice) replaces it with a
+// link to dtbob's private folder, the broker refuses bob's file, git and
+// search requests there before anything starts (cwd_link_untrusted), and the
+// private file is unchanged. The server keeps the folder as it was stored at
+// start-up (lexical match per request), so the link reaches the broker as a
+// link. State on exit: as on entry, plus bob holds root.use on
+// SHARED_GRANTED_ROOT; the folder is put back.
+// ---------------------------------------------------------------------------
+describe("a granted folder that another account replaced with a link", () => {
+  test("is refused for bob's write, git status and search, and his private file stays unchanged", async () => {
+    // Product rule: resolve_granted_path in scripts/broker/deckterm-broker
+    // follows a link only when every folder on its way and the link itself
+    // belong to root or the person and no one else may write them; the
+    // routes answer the refusal with 403 cwd_link_untrusted.
+    const sudo = (...args: string[]) =>
+      execFileSync("sudo", ["-n", ...args], { encoding: "utf8" });
+    const SENTENCE =
+      "This folder is reached through a link that another account could change. Ask an administrator to grant the folder by its real path.";
+    const rows = h.readDb(
+      "SELECT id FROM project_roots WHERE path = ?",
+      SHARED_GRANTED_ROOT,
+    );
+    expect(rows).toHaveLength(1);
+    const grant = await h.fetchAs(PERSONAS.owner, "/api/grants", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        userId: userIds.bob,
+        capability: "root.use",
+        resourceType: "root",
+        resourceId: rows[0]!.id as string,
+      }),
+    });
+    expect(grant.status).toBe(200);
+
+    const target = `${SHARED_GRANTED_ROOT}/note.txt`;
+    const first = await h.fetchAs(PERSONAS.bob, "/api/files/content", {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify({ path: target, content: "bob-before-the-swap" }),
+    });
+    expect(first.status).toBe(200);
+
+    const moved = `bobwork.moved-${Date.now()}`;
+    sudo(
+      "-u",
+      "dtalice",
+      "bash",
+      "-c",
+      `cd /srv/deckterm-e2e-shared && mv bobwork ${moved} && ln -s ${BOB_HOME}/private bobwork`,
+    );
+    try {
+      const expectRefused = async (res: Response) => {
+        const body = await res.json();
+        expect({ status: res.status, reason: body.reason, message: body.message }).toEqual({
+          status: 403,
+          reason: "cwd_link_untrusted",
+          message: SENTENCE,
+        });
+      };
+      await expectRefused(
+        await h.fetchAs(PERSONAS.bob, "/api/files/content", {
+          method: "PUT",
+          headers: jsonHeaders,
+          body: JSON.stringify({ path: target, content: "redirected-write" }),
+        }),
+      );
+      expect(sudo("cat", `${BOB_HOME}/private/note.txt`)).toBe("BOB-PRIVATE-ORIGINAL\n");
+      await expectRefused(
+        await h.fetchAs(
+          PERSONAS.bob,
+          `/api/git/status?cwd=${encodeURIComponent(SHARED_GRANTED_ROOT)}`,
+        ),
+      );
+      await expectRefused(
+        await h.fetchAs(PERSONAS.bob, "/api/files/search", {
+          method: "POST",
+          headers: jsonHeaders,
+          body: JSON.stringify({ cwd: SHARED_GRANTED_ROOT, query: "BOB-PRIVATE" }),
+        }),
+      );
+    } finally {
+      sudo(
+        "-u",
+        "dtalice",
+        "bash",
+        "-c",
+        `cd /srv/deckterm-e2e-shared && rm -f bobwork && mv ${moved} bobwork`,
+      );
+    }
+  }, 60000);
+});
+
+// ---------------------------------------------------------------------------
+// Isolation plan slice I14, fix round 2 — a link swapped in before a start.
+// While DeckTerm is stopped, dtalice (her own rights, sudo -u dtalice)
+// replaces dtbob's granted folder in the shared folder with a link to his
+// private folder, and bob is made an administrator (reviewed for multiuser),
+// who holds root.use on every stored folder. At the start the server must NOT
+// resolve that link (another account could have placed it): it keeps the
+// folder as spelled, marked link_untrusted, and stores no folder for the
+// link's target; bob's write, git status and search there get 403
+// cwd_link_untrusted; the private file is unchanged. A second restart puts
+// the folder back and bob back to member. State on exit: as on entry.
+// ---------------------------------------------------------------------------
+describe("a link swapped in before a start", () => {
+  test("is refused for an administrator too, and the server stores no folder for its target", async () => {
+    // Product rule: normalizeAllowedRoot (backend/services/foundation-state.ts)
+    // resolves a link under isolation only when resolveTrustedPath
+    // (backend/services/trusted-path.ts) says the root helper would follow it.
+    const sudo = (...args: string[]) =>
+      execFileSync("sudo", ["-n", ...args], { encoding: "utf8" });
+    const SENTENCE =
+      "This folder is reached through a link that another account could change. Ask an administrator to grant the folder by its real path.";
+    const moved = `bobwork.moved-${Date.now()}`;
+    const target = `${SHARED_GRANTED_ROOT}/note.txt`;
+    try {
+      await h.restart(() => {
+        sudo(
+          "-u",
+          "dtalice",
+          "bash",
+          "-c",
+          `cd /srv/deckterm-e2e-shared && mv bobwork ${moved} && ln -s ${BOB_HOME}/private bobwork`,
+        );
+        h.writeDb(
+          "UPDATE users SET role = 'admin', multiuser_reviewed_at = ? WHERE id = ?",
+          new Date().toISOString(),
+          userIds.bob,
+        );
+      });
+      const stored = h.readDb(
+        "SELECT path, warning FROM project_roots WHERE path IN (?, ?)",
+        SHARED_GRANTED_ROOT,
+        `${BOB_HOME}/private`,
+      );
+      expect(stored).toEqual([{ path: SHARED_GRANTED_ROOT, warning: "link_untrusted" }]);
+
+      const expectRefused = async (res: Response) => {
+        const body = await res.json();
+        expect({ status: res.status, reason: body.reason, message: body.message }).toEqual({
+          status: 403,
+          reason: "cwd_link_untrusted",
+          message: SENTENCE,
+        });
+      };
+      await expectRefused(
+        await h.fetchAs(PERSONAS.bob, "/api/files/content", {
+          method: "PUT",
+          headers: jsonHeaders,
+          body: JSON.stringify({ path: target, content: "redirected-after-restart" }),
+        }),
+      );
+      expect(sudo("cat", `${BOB_HOME}/private/note.txt`)).toBe("BOB-PRIVATE-ORIGINAL\n");
+      await expectRefused(
+        await h.fetchAs(
+          PERSONAS.bob,
+          `/api/git/status?cwd=${encodeURIComponent(SHARED_GRANTED_ROOT)}`,
+        ),
+      );
+      await expectRefused(
+        await h.fetchAs(PERSONAS.bob, "/api/files/search", {
+          method: "POST",
+          headers: jsonHeaders,
+          body: JSON.stringify({ cwd: SHARED_GRANTED_ROOT, query: "BOB-PRIVATE" }),
+        }),
+      );
+    } finally {
+      await h.restart(() => {
+        sudo(
+          "-u",
+          "dtalice",
+          "bash",
+          "-c",
+          `cd /srv/deckterm-e2e-shared && rm -f bobwork && (test -e ${moved} && mv ${moved} bobwork || true)`,
+        );
+        h.writeDb(
+          "UPDATE users SET role = 'member' WHERE id = ?",
+          userIds.bob,
+        );
+      });
+    }
+  }, 120000);
 });

@@ -472,3 +472,25 @@ describe("doctor line: a granted folder reached through a link", () => {
     }
   });
 });
+
+describe("doctor line: a granted folder reached through a link (fix round 1)", () => {
+  test("says the installed files differ, not that they are older, and gives the advice for a link another account could change", () => {
+    const line = linkedRootDoctorCheck(
+      true,
+      {
+        report: report(3, 1),
+        required: 3,
+        compatibility: {
+          decision: "start_warn",
+          reason: "files_differ",
+          differing: ["deckterm-fs-helper"],
+        },
+      },
+      ["/home/someone/work"],
+    );
+    expect(line?.message).toContain("differ from this release's copy");
+    expect(line?.message).not.toMatch(/\bolder\b/);
+    expect(line?.message).toContain("cwd_link_untrusted");
+    expect(line?.message).toContain("grant the folder by its real path");
+  });
+});
