@@ -180,13 +180,12 @@ const TODAY = {
   "--accent-blue": "#58a6ff",
   "--accent-green": "#3fb950",
   "--accent-red": "#f85149",
-  "--accent-orange": "#d29922",
   "--btn-green": "#e4e7ef",
   "--btn-green-hover": "#9aa1b2",
   "--focus-ring": "#58a6ff",
 };
 
-// Which token each older name is an alias of (--accent-orange has none).
+// Which token each older name is an alias of.
 const ALIASES = {
   "--bg-primary": "--surface-0",
   "--bg-secondary": "--surface-1",
@@ -365,8 +364,8 @@ test("every backdrop rule reads var(--scrim), with no literal colour", () => {
 // begin (slice 5). No colour literal is left in a declaration there, not even
 // as a var() fallback. The only var() fallbacks the plan keeps are the
 // font-mono ones that slice 7 removes, and those hold no colour.
-// One literal waits for slice 6: git "modified" has no token yet (design, open
-// point 10: neutral with its letter, decided together with amber in slice 6).
+// Slice 6 took the one literal that waited here: git "modified" reads
+// --secondary with its letter (design, open point 10), so nothing is allowed.
 const rawStyles = readFileSync(
   fileURLToPath(new URL("./styles.css", import.meta.url)),
   "utf8",
@@ -384,7 +383,7 @@ const IDE_SECTIONS = {
   "IDE shell": sectionBetween("IDE SHELL (Phase 5", "GIT SOURCE CONTROL (Phase 2)"),
   "git source control": sectionBetween("GIT SOURCE CONTROL (Phase 2)", "── Settings window"),
 };
-const SLICE_6_LITERALS = [{ selector: ".git-status-modified", prop: "color", value: "#e2c08d" }];
+const SLICE_6_LITERALS = [];
 const COLOUR_LITERAL = /#[0-9a-f]{3,8}\b|\b(?:rgba?|hsla?)\(|(?<![\w-])(?:white|black|gr[ae]y)(?![\w-])/i;
 const withoutSlice7Fallbacks = (value) => value.replace(/var\(--font-mono,[^)]*\)/g, "var(--font-mono)");
 
@@ -493,7 +492,8 @@ const CHROME_SECTIONS = {
 // selector list and property.
 const SLICE_4_KEPT = [
   // The workspace colour of a tab (set by script; these are its fallbacks)
-  // and the colour legend: the tab palettes are decided in slice 6.
+  // and the colour legend: the palette's first three colours, without amber
+  // since slice 6 (blue, green, violet: the third slot's substitute).
   ["tabs", ".tab-dot", "background"],
   ["tabs", ".tab.multicolor", "background"],
   ["tabs", ".tab.multicolor", "border-color"],
@@ -724,16 +724,15 @@ const OWNERS = {
   diff: ["kept", "diff lines keep their green and red"],
   gitAddDel: ["kept", "git added and deleted keep their green and red tints"],
   reconnect: ["kept", "the reconnect overlay over a terminal"],
-  amber: [6, "amber means only needs you: warnings, the agent badge and chip, paused, Monitor, needs-you places"],
-  palette: [6, "the tab colour palette and its legend"],
-  gitModified: [6, 'git "modified" (design, open point 10)'],
-  accentInk: [6, "ink on the Accent setting's fill, decided with the Accent options"],
+  // Slice 6 emptied its four owners (amber, git "modified", the Accent ink)
+  // and slice 11's Next button: they read tokens now. The palette fallbacks
+  // stay literal on purpose.
+  palette: ["kept", "the workspace palette's first three colours (no amber since slice 6) and its legend"],
   errorInk: [8, "white ink and hover fill of the red confirm buttons, decided with the error colour"],
   setupState: [8, "done and error colours of the Setup checks, decided with the state colours"],
   stateTint: [8, "error tints of the error box and the delete hover, decided with the error colour"],
   lists: [9, "state colours in the Sessions list, the Agents tier pills and the phone summary chip"],
   tabs: [10, "tab signals, attention dot, progress line and the connecting chip"],
-  next: [11, "the Next button's needs-you look"],
   quickReplies: [11, "the quick-reply chips while the agent waits"],
   brand: [12, "the brand mark: one colour"],
   topBar: [12, "the Sessions button, server load chips and the phone action bars (top bar look)"],
@@ -754,38 +753,6 @@ const SLICE_5_ALLOWED = [
   ["styles.css", ".git-file-group-icon.staged", "background", "gitAddDel"],
   ["styles.css", ".git-file-group-icon.deleted", "background", "gitAddDel"],
   ["styles.css", ".terminal-overlay", "background", "reconnect"],
-  ["styles.css", ".tab[data-mode=\"read\"]", "border-color", "amber"],
-  ["styles.css", ".tab[data-mode=\"read\"] .tab-label::after", "color", "amber"],
-  ["styles.css", ".tab-attention[data-kind=\"needs-input\"]", "background", "amber"],
-  ["styles.css", "@keyframes tab-attention-ring 0%", "box-shadow", "amber"],
-  ["styles.css", "@keyframes tab-attention-ring 100%", "box-shadow", "amber"],
-  ["styles.css", ".tab-progress[data-state=\"paused\"]::after", "background", "amber"],
-  ["styles.css", ".tab[data-primary-signal=\"agent\"]", "border-color", "amber"],
-  ["styles.css", ".tab[data-primary-signal=\"agent\"] .tab-signal-badge", "background", "amber"],
-  ["styles.css", ".tab[data-primary-signal=\"agent\"] .tab-signal-badge", "border-color", "amber"],
-  ["styles.css", ".tab[data-primary-signal=\"agent\"] .tab-signal-badge", "color", "amber"],
-  ["styles.css", ".session-row small.session-termination-countdown", "color", "amber"],
-  ["styles.css", ".session-chip-agent", "border-color", "amber"],
-  ["styles.css", ".session-chip-agent", "background", "amber"],
-  ["styles.css", ".session-chip-agent", "color", "amber"],
-  ["styles.css", ".session-chip-attention[data-kind=\"needs-input\"]", "border-color", "amber"],
-  ["styles.css", ".session-chip-attention[data-kind=\"needs-input\"]", "background", "amber"],
-  ["styles.css", ".session-chip-attention[data-kind=\"needs-input\"]", "color", "amber"],
-  ["styles.css", ".session-row[data-attention=\"needs-input\"]", "border-color", "amber"],
-  ["styles.css", ".setup-status-badge.warning", "background", "amber"],
-  ["styles.css", ".setup-status-badge.warning", "color", "amber"],
-  ["styles.css", ".setup-check.warning span", "background", "amber"],
-  ["styles.css", ".setup-check.warning span", "color", "amber"],
-  ["styles.css", ".file-item.is-dir .file-icon", "color", "amber"],
-  ["styles.css", ".size-warning", "background", "amber"],
-  ["styles.css", ".terminal-search-bar.no-results .search-count", "color", "amber"],
-  ["styles.css", ".terminal-search-bar.no-results .search-input", "border-color", "amber"],
-  ["styles.css", "[data-tier=\"0\"].agents-row-status, .agent-tier-icon[data-tier=\"0\"]", "border-color", "amber"],
-  ["styles.css", "[data-tier=\"0\"].agents-row-status, .agent-tier-icon[data-tier=\"0\"]", "background", "amber"],
-  ["styles.css", "[data-tier=\"0\"].agents-row-status, .agent-tier-icon[data-tier=\"0\"]", "color", "amber"],
-  ["styles.css", ".agents-summary-chip[data-attention=\"needs-you\"]", "border-color", "amber"],
-  ["styles.css", ".agents-summary-chip[data-attention=\"needs-you\"]", "background", "amber"],
-  ["styles.css", ".agents-summary-chip[data-attention=\"needs-you\"]", "color", "amber"],
   ["styles.css", ".tab.multicolor", "background", "palette"],
   ["styles.css", ".tab.multicolor", "border-color", "palette"],
   ["styles.css", ".tab.multicolor:hover", "background", "palette"],
@@ -793,12 +760,6 @@ const SLICE_5_ALLOWED = [
   ["styles.css", ".tab.multicolor.active", "box-shadow", "palette"],
   ["styles.css", ".tab.multicolor .tab-dot", "background", "palette"],
   ["styles.css", ".legend-gradient", "background", "palette"],
-  ["styles.css", ".git-file-status.modified", "background", "gitModified"],
-  ["styles.css", ".git-file-group-icon.modified", "background", "gitModified"],
-  ["styles.css", ".git-file-group-icon.modified", "color", "gitModified"],
-  ["styles.css", ".git-file-status.modified", "color", "gitModified"],
-  ["styles.css", ".git-status-modified", "color", "gitModified"],
-  ["styles.css", ".users-admin-btn.primary", "color", "accentInk"],
   ["styles.css", ".tile-close-btn:hover, .tile-close-btn:focus-visible", "color", "errorInk"],
   ["styles.css", ".tile-close-confirm .confirm-close", "color", "errorInk"],
   ["styles.css", ".tile-close-confirm .confirm-close:hover", "background", "errorInk"],
@@ -859,10 +820,6 @@ const SLICE_5_ALLOWED = [
   ["styles.css", ".tab[data-primary-signal=\"worktree\"] .tab-signal-badge", "border-color", "tabs"],
   ["styles.css", ".tab[data-primary-signal=\"worktree\"] .tab-signal-badge", "color", "tabs"],
   ["styles.css", ".tile[data-connection-status=\"connecting\"]::after, .tile[data-connection-status=\"reconnecting\"]::after", "background", "tabs"],
-  ["styles.css", ".agents-next-btn", "border", "next"],
-  ["styles.css", ".agents-next-btn", "background", "next"],
-  ["styles.css", ".agents-next-btn", "color", "next"],
-  ["styles.css", ".agents-next-btn:hover:not(:disabled)", "background", "next"],
   ["styles.css", ".quick-replies-row[data-state=\"waiting\"] .ek-chip", "background", "quickReplies"],
   ["styles.css", ".quick-replies-row[data-state=\"waiting\"] .ek-chip", "border-color", "quickReplies"],
   ["styles.css", ".quick-replies-row[data-state=\"waiting\"] .ek-chip", "color", "quickReplies"],
@@ -959,4 +916,134 @@ test('"Delete permanently" is a red danger button, and the dead toggle rule is g
   expect(SHEETS["styles.css"].includes("#extra-keys-toggle-btn.active")).toBe(false);
   expect(customDeclarations.some((d) => /^--(accent-color|bg-color|accent-hover)$/.test(d.name))).toBe(false);
   expect(/var\(--(accent-color|bg-color|accent-hover)\)/.test(SHEETS["styles.css"])).toBe(false);
+});
+
+// Slice 6: amber means only "needs you" (design 1.6 and open points 2, 3, 10
+// and 11). Outside the --needs definition in :root, neither sheet holds an
+// amber-family value: the needs-you places read var(--needs) (their tints are
+// color-mix() of it, with the alpha they had), and every other former amber
+// use (warnings, the agent badge and chip, paused progress, the Monitor tab,
+// git "modified", the folder icon, the palette's amber) reads a neutral token.
+// The one recorded exception, the scrollback-search highlight, keeps its
+// yellow; it is drawn by web/search-overlay.js, not by a sheet.
+const AMBER_HEX = [
+  "#f5a524", "#f0b429", "#f7d27a", "#f2cf7f", "#d29922", "#f59e0b",
+  "#e3b341", "#e2c08d", "#e0a030", "#d9a441", "#ffa657", "#bb8009",
+];
+const AMBER_RGB = [
+  [245, 165, 36], [240, 180, 41], [247, 210, 122], [242, 207, 127],
+  [210, 153, 34], [245, 158, 11], [227, 179, 65], [226, 192, 141],
+  [224, 160, 48], [217, 164, 65], [255, 166, 87], [187, 128, 9],
+];
+const literalRgb = (literal) => {
+  const value = literal.toLowerCase();
+  if (value.startsWith("#")) {
+    let digits = value.slice(1);
+    if (digits.length <= 4) digits = [...digits].map((c) => c + c).join("");
+    return [0, 2, 4].map((at) => parseInt(digits.slice(at, at + 2), 16));
+  }
+  if (value.startsWith("rgb")) {
+    return value.slice(value.indexOf("(") + 1, -1).split(/[\s,/]+/).slice(0, 3).map(Number);
+  }
+  return null;
+};
+// Amber family: a hue from 25 to 60 degrees that is not a near-neutral.
+const amberFamily = (rgb) => {
+  const max = Math.max(...rgb);
+  const spread = max - Math.min(...rgb);
+  if (spread <= 24) return false;
+  const [r, g, b] = rgb;
+  const sector =
+    max === r ? ((g - b) / spread + 6) % 6 : max === g ? (b - r) / spread + 2 : (r - g) / spread + 4;
+  const hue = sector * 60;
+  return hue >= 25 && hue <= 60;
+};
+const amberFindings = () =>
+  Object.keys(SHEETS).flatMap((sheet) =>
+    everyDeclaration(SHEETS[sheet])
+      .filter((d) => !(d.selector === ":root" && d.prop === "--needs"))
+      .flatMap((d) =>
+        (d.value.match(ANY_LITERAL) ?? [])
+          .map((literal) => ({ literal, rgb: literalRgb(literal) }))
+          .filter(({ literal, rgb }) =>
+            AMBER_HEX.includes(hex(literal)) ||
+            (rgb && (AMBER_RGB.some((a) => a.every((c, i) => c === rgb[i])) || amberFamily(rgb))),
+          )
+          .map(({ literal }) => ({ sheet, selector: d.selector, prop: d.prop, literal })),
+      ),
+  );
+
+test("the classifier knows the amber family", () => {
+  for (const literal of ["#f5a524", "#d29922", "rgba(240, 180, 41, 0.14)", "#e2c08d", "#ffa657", "#d9a441"]) {
+    expect({ literal, amber: amberFamily(literalRgb(literal)) }).toEqual({ literal, amber: true });
+  }
+  for (const literal of ["#3fb950", "#f85149", "#ff7b72", "#58a6ff", "#bc8cff", "#f778ba", "#9aa1b2", "#2b0f0e"]) {
+    expect({ literal, amber: amberFamily(literalRgb(literal)) }).toEqual({ literal, amber: false });
+  }
+});
+
+test("the only amber-family values in our stylesheets are var(--needs) and the search-highlight exception", () => {
+  expect(rootValue("--needs")).toBe("#f5a524");
+  expect(amberFindings()).toEqual([]);
+  // Nothing reads the old warning colour any more, in a sheet or in script.
+  const appJs = readFileSync(fileURLToPath(new URL("./app.js", import.meta.url)), "utf8");
+  for (const [name, text] of [...Object.entries(SHEETS), ["app.js", appJs]]) {
+    expect({ name, reads: /var\(--accent-orange\b/.test(text) }).toEqual({ name, reads: false });
+  }
+  // The recorded exception: search matches inside the terminal stay yellow.
+  const search = readFileSync(fileURLToPath(new URL("./search-overlay.js", import.meta.url)), "utf8");
+  expect(/#(?:ffd33d|f2cc60|e3b341|d29922|ffa657|ffff00|ff0)|yellow/i.test(search)).toBe(true);
+  // No kept entry names slice 6 as its owner any more.
+  expect(Object.entries(OWNERS).filter(([, [slice]]) => slice === 6)).toEqual([]);
+});
+
+// The needs-you places read var(--needs); nothing else about them changed
+// (each tint keeps the alpha its amber literal had).
+const NEEDS_YOU = [
+  ['.tab-attention[data-kind="needs-input"]', "background", "var(--needs)"],
+  ["@keyframes tab-attention-ring 0%", "box-shadow", "0 0 0 2px var(--bg-tertiary), 0 0 0 2px color-mix(in srgb, var(--needs) 55%, transparent)"],
+  ["@keyframes tab-attention-ring 100%", "box-shadow", "0 0 0 2px var(--bg-tertiary), 0 0 0 7px color-mix(in srgb, var(--needs) 0%, transparent)"],
+  ['.session-chip-attention[data-kind="needs-input"]', "border-color", "color-mix(in srgb, var(--needs) 50%, transparent)"],
+  ['.session-chip-attention[data-kind="needs-input"]', "background", "color-mix(in srgb, var(--needs) 14%, transparent)"],
+  ['.session-chip-attention[data-kind="needs-input"]', "color", "var(--needs)"],
+  ['.session-row[data-attention="needs-input"]', "border-color", "color-mix(in srgb, var(--needs) 40%, transparent)"],
+  [".agents-next-btn", "border", "1px solid color-mix(in srgb, var(--needs) 55%, transparent)"],
+  [".agents-next-btn", "background", "color-mix(in srgb, var(--needs) 16%, transparent)"],
+  [".agents-next-btn", "color", "var(--needs)"],
+  [".agents-next-btn:hover:not(:disabled)", "background", "color-mix(in srgb, var(--needs) 26%, transparent)"],
+  ['[data-tier="0"].agents-row-status, .agent-tier-icon[data-tier="0"]', "border-color", "color-mix(in srgb, var(--needs) 55%, transparent)"],
+  ['[data-tier="0"].agents-row-status, .agent-tier-icon[data-tier="0"]', "background", "color-mix(in srgb, var(--needs) 14%, transparent)"],
+  ['[data-tier="0"].agents-row-status, .agent-tier-icon[data-tier="0"]', "color", "var(--needs)"],
+  ['.agents-summary-chip[data-attention="needs-you"]', "border-color", "color-mix(in srgb, var(--needs) 60%, transparent)"],
+  ['.agents-summary-chip[data-attention="needs-you"]', "background", "color-mix(in srgb, var(--needs) 16%, transparent)"],
+  ['.agents-summary-chip[data-attention="needs-you"]', "color", "var(--needs)"],
+];
+
+test("every needs-you place reads var(--needs)", () => {
+  const all = everyDeclaration(SHEETS["styles.css"]);
+  for (const [selector, prop, value] of NEEDS_YOU) {
+    const found = all.filter((d) => d.selector === selector && d.prop === prop).map((d) => d.value);
+    expect({ selector, prop, found }).toEqual({ selector, prop, found: [value] });
+  }
+});
+
+// Design open point 3: a warning is neutral text with a warning sign (a
+// triangle); the warning toast's edge, icon and action read --secondary.
+const WARNING_SIGNS = [
+  ".setup-status-badge.warning::before",
+  ".setup-check.warning span::before",
+  ".server-stats .stat.warning::before",
+  ".size-warning::before",
+  ".session-row small.session-termination-countdown::before",
+  ".users-admin-badge.warn::before",
+  ".users-admin-detail-warn::before",
+];
+
+test("warnings are neutral with a warning sign", () => {
+  expect(resolve('.toast[data-kind="warning"]', "--toast-accent")).toBe("var(--secondary)");
+  const all = everyDeclaration(SHEETS["styles.css"]);
+  const sign = all.filter((d) => d.prop === "content" && d.value === '"\\26A0\\FE0E"').map((d) => d.selector);
+  for (const selector of WARNING_SIGNS) {
+    expect({ selector, sign: sign.some((s) => s.split(", ").includes(selector)) }).toEqual({ selector, sign: true });
+  }
 });

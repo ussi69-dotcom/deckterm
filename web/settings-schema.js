@@ -26,7 +26,6 @@ const SETTINGS_SCHEMA = [
       { value: "blue", label: "Blue" },
       { value: "green", label: "Green" },
       { value: "purple", label: "Purple" },
-      { value: "orange", label: "Orange" },
       { value: "pink", label: "Pink" },
     ],
     searchText: "theme accent color highlight brand tint",

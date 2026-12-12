@@ -199,6 +199,24 @@ test("moves the old git.diffLayout choice to canonical git.diffMode", () => {
   expect(store.get("git.diffLayout")).toBeNull();
 });
 
+test("orange migrates to blue: a stored orange accent becomes blue, other accents stay", () => {
+  const store = fakeStore({ "appearance.accent": "orange" });
+  const result = migrateDeprecatedStoreSettings(store, SCHEMA);
+  expect(store.get("appearance.accent")).toBe("blue");
+  expect(result.migrated).toContain("appearance.accent");
+  // A second load finds nothing to move.
+  expect(migrateDeprecatedStoreSettings(store, SCHEMA).migrated).toEqual([]);
+  for (const accent of ["blue", "green", "purple", "pink"]) {
+    const kept = fakeStore({ "appearance.accent": accent });
+    expect(migrateDeprecatedStoreSettings(kept, SCHEMA).migrated).not.toContain("appearance.accent");
+    expect(kept.get("appearance.accent")).toBe(accent);
+  }
+  // No accent stored: nothing is written.
+  const empty = fakeStore();
+  migrateDeprecatedStoreSettings(empty, SCHEMA);
+  expect(empty.has("appearance.accent")).toBe(false);
+});
+
 test("requires an explicit auto-fetch re-enable after the formerly inert value", () => {
   const store = fakeStore({
     "git.autoFetchInterval": 60,

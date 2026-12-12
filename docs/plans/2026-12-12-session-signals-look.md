@@ -458,6 +458,50 @@ The owner's four approved parts map onto this order: colours and type are slices
   developer debug overlay (5) go to slice 13, the app panel's pills (2) to slice 8. The ten terminal-box entries that
   slice 4 handed to this slice are gone from slice 4's kept list.
 
+- **Slice 6, 12 December 2026.** Amber now means only "needs you": outside the `--needs` definition neither sheet
+  holds an amber-family value (checked in `web/design-tokens.test.js`: a list of amber hex values and rgb triples plus
+  every literal with a hue from 25 to 60 degrees), and nothing reads `--accent-orange`. Lost their amber: the toast
+  warning edge, icon and action (`--secondary`); the Setup warning badge and check label, the high-load server chip, the
+  "Terminal too small" banner (it was red on a dark red fill, not orange: now `--text` on `--surface-2` with a
+  `--border-strong` edge) and the session termination countdown (neutral `--text`, each with a warning sign: the text
+  glyph U+26A0 in one new `::before` rule of seven selectors); the Users admin "Needs review" and "Suspended" badges and the account
+  warning line (`--text`, with the same sign); the agent tab badge (`--text` on `--surface-3` with a
+  `--border-strong` edge, the tab edge `--border`) and the Sessions agent chip (the same pill); paused progress
+  (`--secondary`); the "(Monitor)" label (`--secondary`, its edge `--border-strong`); git "modified" in the old panel,
+  the lazygit layout and Source Control (`--secondary` with its letter, the badge tint a 20 % `color-mix()` of it);
+  the commit hash (`--secondary`); the launcher's Restore action, the paste size and the "no results" search count
+  (`--text`; the search field's edge `--border-strong`); the owner role badge (`--text`); the debug overlay's edge and
+  text; the folder icon in the file explorer (`--secondary`, it was #d9a441 and not in design 1.6); the connecting dot
+  in the toolbar (`--offline`, as the token table says; slice 10 gives it its shape). The needs-you places read
+  `var(--needs)`, their tints a `color-mix()` of it with the alpha they had: the tab attention dot and its ring, the
+  needs-input chip and row edge in Sessions, the tier 0 pill, the phone summary chip and the Next button. Their text
+  was #f7d27a, which the token table maps to `--needs` as well, so the text step is larger than the hue step: lighter
+  yellow to amber, 9.2 to 9.8:1 before and 6.3 to 7.1:1 now. The palettes lost #d29922 and #ffa657
+  without moving any other folder: the working-folder colour is the hash modulo the list length, so
+  `web/terminal-colors.js` and its copy in `web/app.js` keep their ten slots, and the two slots that held amber and
+  orange now hold fixed substitutes far from amber (amber to violet #a371f7, orange to light blue #79c0ff); eight
+  distinct colours remain, and only a folder that hashed to one of those two slots changes colour, once
+  (`web/terminal-colors.test.js` checks this against the old ten-colour list for 1,201 folder names, and that the copy
+  in `web/app.js` holds the same slots). The tile-group list in `web/app.js` is picked by a running group index, so it
+  keeps its seven slots too; its amber third slot is now violet #a371f7, which no other group slot uses. The tab
+  gradient fallbacks and the colour legend show the first three slots (blue, green, violet): they stay listed, now as
+  kept for good. In the pictures no tab dot changed.
+  The Accent setting offers blue, green, purple and pink; `migrateDeprecatedStoreSettings` moves a stored "orange" to
+  "blue" on every load (a no-op once moved), and both settings test files gained an "orange migrates to blue" case.
+  The Users admin primary buttons (Add person, Invite) are the light primary button (`--primary-fill`, ink
+  `--primary-ink`, 15.37:1, hover `--primary-fill-hover` in one new rule); they had white on the Accent fill. Accent colours where the Accent still shows (the active
+  category edge, focused fields, the checked toggle with its `--surface-0` knob, the admin role badge's text on
+  `--surface-2`): blue 6.66:1 as text and 7.53:1 under the knob, green 6.62 and 7.49, purple 5.01 and 5.67, pink 6.69
+  and 7.56 (white ink would have read 2.53, 2.54, 3.35 and 2.51). Still amber: the needs-you places; the scrollback
+  search highlight (`web/search-overlay.js`, the recorded exception); the terminal's own ANSI yellow and bright yellow
+  (design 1.3); the vendored diff2html sheet under `/assets/` (its "changed" colours; a versioned file is never edited);
+  Chromium's own focus ring, which is orange on Linux and shows on the Sessions sheet's close button, a control with no
+  `:focus-visible` rule of ours. Kept list: the 38 entries owned by slice 6 (amber, git "modified", the Accent ink) and the four
+  of the Next button (slice 11; it reads `--needs` now) are gone, the seven palette entries are kept for good, 107
+  entries remain. One existing assertion entry was removed, with the operator's
+  approval: `"--accent-orange": "#d29922"` in the token test's table of older names, because this slice deletes the
+  property it pinned.
+
 ## What needs the owner
 
 | Decision | Recommendation in the design | Blocks |
