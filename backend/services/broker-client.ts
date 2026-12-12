@@ -735,3 +735,85 @@ export async function brokerVerifyServer(
   if (result.code !== 0) return null;
   return parseVerifyServerOutput(result.stdout, uid);
 }
+
+// ---------------------------------------------------------------------------
+// uid-idle (protocol 3, isolation hardening H1 round 3, review G1): before a
+// mapping delete frees a Unix account, whether anything of that account still
+// runs anywhere on the machine, also outside DeckTerm's own units.
+// ---------------------------------------------------------------------------
+
+const UID_IDLE_TIMEOUT_MS = 5_000;
+
+/** argv of `uid-idle`. Throws on a uid the broker would refuse. */
+export function buildUidIdleArgv(brokerPath: string, uid: number): string[] {
+  if (!isBoundedPositiveInteger(uid, VERIFY_UID_MAX)) {
+    throw new Error(`uid-idle: bad uid ${uid}`);
+  }
+  return ["sudo", "-n", brokerPath, "uid-idle", "--uid", String(uid)];
+}
+
+/** The broker's answer. `idle` is true only on a clear yes (exit 0).
+ *  `processes` is set (above 0) only on a clear "processes exist" answer.
+ *  `refusal` says why there is no clear answer otherwise: "cannot_tell"
+ *  (the broker could not find out), "unknown_request" (an older broker that
+ *  does not know the verb: argparse's usage exit), "timeout", "bad_uid", or
+ *  "exit_<code>" for any other refusal (sudo refused, for example). */
+export type BrokerUidIdleAnswer = {
+  idle: boolean;
+  processes: number | null;
+  refusal: string | null;
+};
+
+/** Reads the count from the broker's one JSON line, or null. */
+export function parseUidIdleOutput(stdout: string, uid: number): number | null {
+  try {
+    const body = JSON.parse(stdout.trim()) as Record<string, unknown>;
+    if (
+      body &&
+      typeof body === "object" &&
+      body.uid === uid &&
+      Number.isSafeInteger(body.processes) &&
+      (body.processes as number) >= 0
+    ) {
+      return body.processes as number;
+    }
+  } catch {
+    // no usable count
+  }
+  return null;
+}
+
+/**
+ * Asks the broker whether no process on the machine has `uid` as any of its
+ * uids. Anything but exit 0 (processes found, "cannot tell", a timeout, a
+ * broker that does not know the request) is not idle.
+ */
+export async function brokerUidIdle(
+  uid: number,
+  env: Record<string, string | undefined> = process.env,
+  timeoutMs = UID_IDLE_TIMEOUT_MS,
+  run: BrokerCommandRunner = runBrokerCommand,
+): Promise<BrokerUidIdleAnswer> {
+  let argv: string[];
+  try {
+    argv = buildUidIdleArgv(resolveBrokerPath(env), uid);
+  } catch {
+    return { idle: false, processes: null, refusal: "bad_uid" };
+  }
+  const result = await run(argv, timeoutMs);
+  if (result.code === 0) return { idle: true, processes: 0, refusal: null };
+  if (result.code === null) {
+    return { idle: false, processes: null, refusal: "timeout" };
+  }
+  if (result.code === 71) {
+    const processes = parseUidIdleOutput(result.stdout, uid);
+    if (processes !== null && processes > 0) {
+      return { idle: false, processes, refusal: null };
+    }
+    return { idle: false, processes: null, refusal: "cannot_tell" };
+  }
+  if (result.code === 2) {
+    return { idle: false, processes: null, refusal: "unknown_request" };
+  }
+  return { idle: false, processes: null, refusal: `exit_${result.code}` };
+}

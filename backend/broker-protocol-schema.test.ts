@@ -5,7 +5,9 @@ import { join, resolve } from "node:path";
 import {
   BROKER_PROTOCOL_SERVER_PROOF,
   brokerSpeaksServerProof,
+  brokerUidIdle,
   brokerVerifyServer,
+  buildUidIdleArgv,
   buildVerifyServerArgv,
   parseVerifyServerOutput,
   runBrokerCommand,
@@ -1641,4 +1643,54 @@ describe("hardening H1-5: every % of the pipe command is doubled, the -c folder 
       }
     },
   );
+});
+
+// --- Hardening H1 round 3 (review G1): uid-idle, protocol 3 -------------------
+
+describe("hardening H1 round 3: uid-idle", () => {
+  test("the verb is listed in the broker's header, and its code is read-only (no signal, stop, write or command line)", () => {
+    expect(SOURCE.slice(0, SOURCE.indexOf("import argparse"))).toContain("uid-idle --uid <n>");
+    const body = ["count_uid_processes", "do_uid_idle"].map(functionBody).join("\n");
+    expect({
+      acts: /os\.kill|killpg|signal\.|execv|systemd_run|"stop"|unlink|write_drop_record|cmdline|"w"/.test(body),
+    }).toEqual({ acts: false });
+    expect(functionBody("count_uid_processes")).toContain('"status"');
+  });
+
+  test("the client asks with a checked uid and reads only a clear 0 as idle", async () => {
+    expect(buildUidIdleArgv("/x/broker", 1003)).toEqual([
+      "sudo", "-n", "/x/broker", "uid-idle", "--uid", "1003",
+    ]);
+    expect(() => buildUidIdleArgv("/x/broker", 0)).toThrow();
+    expect(() => buildUidIdleArgv("/x/broker", 1.5)).toThrow();
+    const env = { DECKTERM_BROKER_PATH: "/x/broker", NODE_ENV: "test" };
+    const answer = (code: number | null, stdout = "") => async () => ({ code, stdout });
+    expect(await brokerUidIdle(1003, env, 1000, answer(0, '{"processes":0,"uid":1003}\n'))).toEqual({
+      idle: true,
+      processes: 0,
+      refusal: null,
+    });
+    // A clear "processes exist", with the count.
+    expect(await brokerUidIdle(1003, env, 1000, answer(71, '{"processes":3,"uid":1003}\n'))).toEqual({
+      idle: false,
+      processes: 3,
+      refusal: null,
+    });
+    // No clear answer: not idle, no count, and the class of the refusal.
+    const unclear: Array<[ReturnType<typeof answer>, string]> = [
+      [answer(71), "cannot_tell"],
+      [answer(71, '{"processes":3,"uid":1004}\n'), "cannot_tell"],
+      [answer(null), "timeout"],
+      [answer(2, "usage"), "unknown_request"],
+      [answer(1), "exit_1"],
+    ];
+    for (const [run, refusal] of unclear) {
+      expect(await brokerUidIdle(1003, env, 1000, run)).toEqual({ idle: false, processes: null, refusal });
+    }
+    expect(await brokerUidIdle(0, env, 1000, answer(0))).toEqual({
+      idle: false,
+      processes: null,
+      refusal: "bad_uid",
+    });
+  });
 });

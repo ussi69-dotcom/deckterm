@@ -14,6 +14,9 @@
 #   verify-server --uid <n> [--pid <n>]
 #                               (read-only facts about a per-user tmux server
 #                               as JSON, protocol 3; see do_verify_server)
+#   uid-idle --uid <n>          (read-only, protocol 3: 0 only when no process
+#                               on the machine has <n> as its real, effective,
+#                               saved or filesystem uid; see do_uid_idle)
 #   __drop --token <key>        (internal re-exec stage; NOT for direct use)
 #
 # The broker NEVER trusts caller argv for the privileged action: spawn/exec
@@ -1794,9 +1797,17 @@ def do_kill(cfg, args):
             with open(unit_path, "r") as fh:
                 unit = json.load(fh)["unit"]
         except FileNotFoundError:
-            # No registry entry — nothing to kill; treat as success (idempotent).
-            _log(verb="kill", session=args.session, verdict="noop")
-            return 0
+            # Hardening H1 round 3 (review G2): no registry entry is not proof
+            # that nothing runs. The unit the broker gives a raw terminal is
+            # derived from the checked session id; "nothing to kill" only when
+            # that unit is proven stopped, else it is stopped and proven like
+            # a recorded unit. (A brokered tmux client's per-request scope has
+            # a random suffix and cannot be derived; it ends with the person's
+            # tmux server, and a mapping delete also asks uid-idle.)
+            unit = "deckterm-%s.scope" % args.session
+            if scope_state(cfg, unit) is False:
+                _log(verb="kill", session=args.session, verdict="noop")
+                return 0
         except (OSError, ValueError, KeyError, TypeError) as exc:
             # Hardening H1-3: an entry that exists but cannot be read or
             # parsed is not "nothing to kill": the unit may still run.
@@ -2293,6 +2304,79 @@ def do_verify_server(cfg, args):
     return 0
 
 
+# --------------------------------------------------------------------------
+# uid-idle (protocol 3, isolation hardening H1 round 3, review G1). Before a
+# mapping delete frees a Unix account, the server asks whether anything of that
+# account still runs anywhere on the machine, also outside DeckTerm's units (a
+# job the person started through their own service manager, at or cron). Read
+# only: it lists /proc and reads each process's "Uid:" line, nothing else.
+# --------------------------------------------------------------------------
+
+PROC_ROOT = "/proc"
+
+
+def count_uid_processes(uid):
+    """How many processes have `uid` as their real, effective, saved or
+    filesystem uid, or None when that cannot be told (/proc cannot be listed,
+    a status file cannot be read for another reason than the process being
+    gone, or it does not hold exactly one Uid: line that parses). A process
+    that vanished between the listing and the read is skipped.
+
+    The file is read as bytes and split on "\n" only (re-check of H1): the
+    kernel escapes only "\n" and "\\" in the Name: line, so a process name
+    may hold "\r" or other characters a text reader takes for a line end, and
+    need not be valid UTF-8. A name can therefore neither show a false Uid:
+    line nor make the read fail.
+
+    This is one look at one moment, not a proof: a chain of short-lived
+    processes can slip between the listing and the reads, and a job
+    scheduled for later leaves nothing to see (docs/security-model.md)."""
+    try:
+        entries = os.listdir(PROC_ROOT)
+    except OSError:
+        return None
+    count = 0
+    for entry in entries:
+        if not (entry.isascii() and entry.isdigit()):
+            continue
+        try:
+            with open(os.path.join(PROC_ROOT, entry, "status"), "rb") as fh:
+                data = fh.read()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            return None
+        uid_lines = [line for line in data.split(b"\n")
+                     if line.startswith(b"Uid:")]
+        if len(uid_lines) != 1:
+            return None
+        fields = uid_lines[0][4:].split()
+        if len(fields) != 4 or not all(f.isdigit() for f in fields):
+            return None
+        ids = [int(f) for f in fields]
+        if uid in ids:
+            count += 1
+    return count
+
+
+def do_uid_idle(cfg, args):
+    # --uid is validated exactly as kill --tmux-server validates it.
+    if args.uid is None or int(args.uid) <= 0:
+        die("bad --uid for uid-idle")
+    uid = int(args.uid)
+    count = count_uid_processes(uid)
+    if count is None:
+        die("uid-idle: cannot tell whether uid %d has processes" % uid)
+    # The answer is the count only, never a command line.
+    sys.stdout.write(json.dumps({"uid": uid, "processes": count},
+                                sort_keys=True, separators=(",", ":")) + "\n")
+    if count:
+        _log(verb="uid-idle", uid=uid, processes=count, verdict="refuse")
+        die("uid-idle: %d process(es) of uid %d still run" % (count, uid))
+    _log(verb="uid-idle", uid=uid, processes=0, verdict="allow")
+    return 0
+
+
 def _installed_file_sha256(name):
     """sha256 (hex) of one installed file in the broker's own folder, or None
     when it is missing or not a regular file. `name` is one of the fixed
@@ -2389,6 +2473,9 @@ def build_parser():
     v.add_argument("--uid", required=True)
     v.add_argument("--pid")
 
+    u = sub.add_parser("uid-idle", add_help=False, allow_abbrev=False)
+    u.add_argument("--uid", type=int, required=True)
+
     dr = sub.add_parser("__drop", add_help=False)
     dr.add_argument("--token", required=True)
     return p
@@ -2422,6 +2509,8 @@ def main(argv):
         return do_check(_CONFIG, as_json=args.json)
     if args.verb == "verify-server":
         return do_verify_server(_CONFIG, args)
+    if args.verb == "uid-idle":
+        return do_uid_idle(_CONFIG, args)
     die("unknown verb")
 
 

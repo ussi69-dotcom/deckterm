@@ -35,6 +35,8 @@ import {
  */
 
 const realBrokerClient = await import("./services/broker-client");
+// Held before the mock: the mock replaces the module's exports in place.
+const realBrokerUidIdle = realBrokerClient.brokerUidIdle;
 type ExecCall = { username: string; uid: number; session: string; profileArgs: string[] };
 const execCalls: ExecCall[] = [];
 const killCalls: unknown[] = [];
@@ -43,6 +45,14 @@ let newSessionGate: Promise<void> | null = null;
 // Runs inside a broker kill, before it answers (null: nothing).
 let onKill: ((target: unknown) => Promise<void>) | null = null;
 let killOutcome: (target: unknown) => number = () => 0;
+// Round 3 (G1): what uid-idle answers, and the uids it was asked about.
+type IdleAnswer = { idle: boolean; processes: number | null; refusal: string | null };
+let idleAnswer: (uid: number) => IdleAnswer | Promise<IdleAnswer> = () => ({
+  idle: true,
+  processes: 0,
+  refusal: null,
+});
+const idleCalls: number[] = [];
 mock.module("./services/broker-client", () => ({
   ...realBrokerClient,
   brokerSpeaksServerProof: () => true,
@@ -78,6 +88,10 @@ mock.module("./services/broker-client", () => ({
   },
   brokerVerifyServer: () => {
     throw new Error("brokerVerifyServer must not run in this test");
+  },
+  brokerUidIdle: async (uid: number) => {
+    idleCalls.push(uid);
+    return await idleAnswer(uid);
   },
 }));
 
@@ -584,6 +598,171 @@ test("round 2: a tmux scope whose stop fails on the first delete is stopped by t
     expect(mappingOf(abel)).toBeNull();
   } finally {
     errors.mockRestore();
+    killOutcome = () => 0;
+  }
+});
+
+// --- Round 3 (review G1): a delete frees the account only when it is idle -----
+
+test("round 3: a delete whose stops are all proven but whose account still has processes answers 409 account_has_processes; the next one succeeds", async () => {
+  killCalls.length = 0;
+  idleCalls.length = 0;
+  killOutcome = () => 0;
+  const cleo = member("cleo-sub");
+  mapTo(cleo, "dk-hard-cleo", 64070);
+  try {
+    idleAnswer = () => ({ idle: false, processes: 2, refusal: null });
+    const first = await deleteMapping(cleo);
+    expect(first.status).toBe(409);
+    const body = await first.json();
+    expect(body.reason).toBe("account_has_processes");
+    expect(String(body.message)).toContain("loginctl terminate-user");
+    expect(mappingOf(cleo)).toMatchObject({ status: "suspended", os_uid: 64070 });
+    expect(scopeKills(64070)).toBe(1);
+    expect(idleCalls).toEqual([64070]);
+    const deny = db
+      .query(
+        "SELECT data_json FROM audit_events WHERE action = 'os_mapping.delete' AND decision = 'deny' AND reason = 'account_has_processes' AND resource_id = ?",
+      )
+      .all(cleo) as Array<{ data_json: string }>;
+    expect(deny).toHaveLength(1);
+    expect(JSON.parse(deny[0]!.data_json)).toEqual({ osUid: 64070, processes: 2 });
+
+    // "Cannot tell" is not idle either, and is told apart.
+    idleAnswer = () => ({ idle: false, processes: null, refusal: "cannot_tell" });
+    const unproven = await deleteMapping(cleo);
+    expect(unproven.status).toBe(409);
+    expect((await unproven.json()).reason).toBe("account_idle_unproven");
+    expect(mappingOf(cleo)?.status).toBe("suspended");
+
+    idleAnswer = () => ({ idle: true, processes: 0, refusal: null });
+    expect((await deleteMapping(cleo)).status).toBe(200);
+    expect(mappingOf(cleo)).toBeNull();
+    expect(idleCalls).toEqual([64070, 64070, 64070]);
+  } finally {
+    idleAnswer = () => ({ idle: true, processes: 0, refusal: null });
+  }
+});
+
+test("round 3: a broker that does not know uid-idle (an older one) answers 409 account_idle_unproven with its refusal class; the mapping stays suspended", async () => {
+  idleCalls.length = 0;
+  killOutcome = () => 0;
+  const gus = member("gus-sub");
+  mapTo(gus, "dk-hard-gus", 64110);
+  // The real client against a stand-in broker run that refuses the unknown
+  // verb the way argparse does (usage text, exit 2).
+  idleAnswer = (uid) =>
+    realBrokerUidIdle(
+      uid,
+      { DECKTERM_BROKER_PATH: "/x/broker", NODE_ENV: "test" },
+      1000,
+      async () => ({ code: 2, stdout: "" }),
+    );
+  try {
+    const res = await deleteMapping(gus);
+    expect(res.status).toBe(409);
+    const body = await res.json();
+    expect(body.reason).toBe("account_idle_unproven");
+    expect(String(body.message)).toContain("install it again from this release as root");
+    expect(body.processes).toBeUndefined();
+    expect(mappingOf(gus)).toMatchObject({ status: "suspended", os_uid: 64110 });
+    const deny = db
+      .query(
+        "SELECT data_json FROM audit_events WHERE action = 'os_mapping.delete' AND decision = 'deny' AND reason = 'account_idle_unproven' AND resource_id = ?",
+      )
+      .all(gus) as Array<{ data_json: string }>;
+    expect(deny).toHaveLength(1);
+    expect(JSON.parse(deny[0]!.data_json)).toEqual({ osUid: 64110, refusal: "unknown_request" });
+  } finally {
+    idleAnswer = () => ({ idle: true, processes: 0, refusal: null });
+  }
+});
+
+test("round 3: disable and suspend do not ask whether the account is idle, and with isolation off a delete does not either", async () => {
+  idleCalls.length = 0;
+  killOutcome = () => 0;
+  const dina = member("dina-sub");
+  mapTo(dina, "dk-hard-dina", 64080);
+  expect(
+    (
+      await as(ownerSub, `/api/os-mappings/${dina}/suspend`, {
+        method: "POST",
+        body: JSON.stringify({ reason: "test" }),
+      })
+    ).status,
+  ).toBe(200);
+  expect(
+    (
+      await as(ownerSub, `/api/users/${dina}`, {
+        method: "PATCH",
+        body: JSON.stringify({ disabled: true }),
+      })
+    ).status,
+  ).toBe(200);
+  expect(idleCalls).toEqual([]);
+
+  const erik = member("erik-sub");
+  mapTo(erik, "dk-hard-erik", 64090);
+  delete process.env.DECKTERM_OS_ISOLATION;
+  try {
+    expect((await deleteMapping(erik)).status).toBe(200);
+  } finally {
+    process.env.DECKTERM_OS_ISOLATION = "1";
+  }
+  expect(idleCalls).toEqual([]);
+  expect(mappingOf(erik)).toBeNull();
+});
+
+// --- Round 3 (review G3): a refused tmux create keeps its row for the retry ---
+
+test("round 3: a tmux create refused after a disable keeps its row when the scope stop fails; a later revocation that stops it ends the row", async () => {
+  killCalls.length = 0;
+  const finn = member("finn-sub");
+  mapTo(finn, "dk-hard-finn", 64100);
+  const held = gate();
+  newSessionGate = held.promise;
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  let scopeStops = false;
+  killOutcome = (target) =>
+    (target as { tmuxServerUid?: number }).tmuxServerUid === 64100 && !scopeStops ? 71 : 0;
+  try {
+    const create = createTerminal("finn-sub");
+    await until(() => newSessionsOf(64100) === 1);
+    const disable = as(ownerSub, `/api/users/${finn}`, {
+      method: "PATCH",
+      body: JSON.stringify({ disabled: true }),
+    });
+    await Bun.sleep(50);
+    held.open();
+    const created = await create;
+    expect(created.status).toBe(403);
+    expect((await created.json()).reason).toBe("user_disabled_postcheck");
+    expect((await disable).status).toBe(200);
+    const refused = db
+      .query(
+        "SELECT resource_id FROM audit_events WHERE action = 'terminal.create' AND reason = 'user_disabled_postcheck' AND actor_user_id = ?",
+      )
+      .get(finn) as { resource_id: string };
+    const rowStatus = () =>
+      (db.query("SELECT status FROM terminal_sessions WHERE id = ?").get(refused.resource_id) as {
+        status: string;
+      }).status;
+    // The scope stop failed: the refused terminal's row is still there for a retry.
+    expect(scopeKills(64100)).toBe(1);
+    expect(rowStatus()).toBe("active");
+
+    scopeStops = true;
+    const suspended = await as(ownerSub, `/api/os-mappings/${finn}/suspend`, {
+      method: "POST",
+      body: JSON.stringify({ reason: "retry" }),
+    });
+    expect(suspended.status).toBe(200);
+    expect(scopeKills(64100)).toBe(2);
+    expect(rowStatus()).toBe("ended");
+  } finally {
+    errors.mockRestore();
+    newSessionGate = null;
+    held.open();
     killOutcome = () => 0;
   }
 });

@@ -236,6 +236,18 @@ isolation (or deny). Specific 1.0 scoping:
   world-readable) _before_ deleting the DeckTerm mapping, the home lookup fails and the grant may
   linger — mitigated by the resolver denying the now-unmapped/drifted actor. Suspension needs no
   revoke: the resolver denies a suspended mapping before any grant is consulted.
+- **What a mapping delete proves, and what it cannot.** Under isolation a mapping is deleted only
+  when the person's DeckTerm sessions are proven stopped and the broker finds no process on the
+  machine running as that account at that moment, including one the person started outside
+  DeckTerm through the system's own tools. Otherwise the delete answers `account_has_processes`
+  (or `account_idle_unproven` when the root helper could not tell, for example because it is older
+  than this release) and the mapping stays blocked until an administrator ends those processes (for example
+  `loginctl terminate-user <account>` as root). This is one look at one moment, not a proof: a
+  person who sets out to dodge it can (a chain of short-lived processes can slip past the look).
+  The delete also cannot see jobs scheduled for later (cron, at, timers of the person's own
+  service manager) or files the person left behind (shell start-up files, keys). So an account one
+  person has used is never given to another person: make a new account for the new person, and
+  lock or remove the old one with the system's own tools.
 
 ### 8.2 Current reversible-file-delete boundary
 
