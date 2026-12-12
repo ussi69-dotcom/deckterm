@@ -249,7 +249,10 @@ describe("installer backup pair", () => {
   const walk = (rel: string): string[] =>
     readdirSync(join(repoRoot, rel), { withFileTypes: true }).flatMap((entry) =>
       entry.isDirectory()
-        ? entry.name === "node_modules"
+        ? // __pycache__: the Python interpreter's own cache of the root helper,
+          // written beside it when a test imports it; never part of a release,
+          // and it holds the absolute path of this checkout.
+          entry.name === "node_modules" || entry.name === "__pycache__"
           ? []
           : walk(join(rel, entry.name))
         : entry.isFile()
