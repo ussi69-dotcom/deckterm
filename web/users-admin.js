@@ -351,6 +351,19 @@ function buildUsersView({
   };
 }
 
+// Settings search on the Users tab: the rows whose name, e-mail address or
+// role contain the query, in any case. An empty query keeps every row.
+function filterUserRows(rows, query) {
+  const list = Array.isArray(rows) ? rows : [];
+  const needle = String(query ?? "").trim().toLowerCase();
+  if (!needle) return list;
+  return list.filter((row) =>
+    [row?.displayName, row?.email, row?.role].some(
+      (value) => typeof value === "string" && value.toLowerCase().includes(needle),
+    ),
+  );
+}
+
 // ── Pure HTML renderers (DOM-free, unit-tested via string assertions) ───────
 
 // Company sign-in (design 6.3): a person is added by their Entra object ID,
@@ -783,7 +796,9 @@ function usersAdminHtml(model, state = {}) {
     : "";
   const rowsHtml = model.rows.length
     ? model.rows.map(userRowHtml).join("")
-    : '<tr><td colspan="5" class="users-admin-empty">No users</td></tr>';
+    : `<tr><td colspan="5" class="users-admin-empty">${
+        state.searching ? "No users match your search." : "No users"
+      }</td></tr>`;
 
   return `
     ${introHtml}
@@ -1243,6 +1258,8 @@ class UsersAdminController {
     this.loading = false;
     this.error = null;
     this._bound = false;
+    // The Settings search text; it filters the users table without loading.
+    this.filter = "";
 
     // Sessions list (admin see-and-end): its own host inside the panel, so
     // the users table's innerHTML render never touches it.
@@ -1476,6 +1493,13 @@ class UsersAdminController {
     return true;
   }
 
+  // Settings search typed on the Users tab: shows the matching rows of what
+  // is already loaded. It never fetches.
+  setFilter(query) {
+    this.filter = String(query ?? "");
+    this.render();
+  }
+
   // ── Render ───────────────────────────────────────────────────────────────────
 
   render() {
@@ -1490,9 +1514,12 @@ class UsersAdminController {
       mappingsByUser: this.mappingsByUser,
       rowErrors: this.rowErrors,
     });
+    const searching = Boolean(this.filter.trim());
+    if (searching) model.rows = filterUserRows(model.rows, this.filter);
     (this.usersEl || this.root).innerHTML = usersAdminHtml(model, {
       loading: this.loading,
       error: this.error,
+      searching,
     });
   }
 
@@ -1956,6 +1983,7 @@ const UsersAdminModule = {
   shouldShowUsersCategory,
   buildUserRowView,
   buildUsersView,
+  filterUserRows,
   inviteFormHtml,
   isObjectId,
   buildOidcInvitePayload,
@@ -2002,6 +2030,7 @@ if (typeof exports !== "undefined") {
   exports.shouldShowUsersCategory = shouldShowUsersCategory;
   exports.buildUserRowView = buildUserRowView;
   exports.buildUsersView = buildUsersView;
+  exports.filterUserRows = filterUserRows;
   exports.inviteFormHtml = inviteFormHtml;
   exports.isObjectId = isObjectId;
   exports.buildOidcInvitePayload = buildOidcInvitePayload;

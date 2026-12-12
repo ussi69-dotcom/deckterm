@@ -5593,6 +5593,16 @@ class SettingsManager {
 
     this.searchInputEl.addEventListener("input", () => {
       this.query = this.searchInputEl.value || "";
+      // The Users tab filters its own rows. Rendering the list again would
+      // load every user and their grants again on each keystroke.
+      if (
+        this.activeCategory === "Users" &&
+        this.usersAdminVisible &&
+        this.usersAdminController
+      ) {
+        this.usersAdminController.setFilter(this.query);
+        return;
+      }
       this.renderList();
       this.loadServerConfigForCurrentView();
     });
@@ -5930,6 +5940,7 @@ class SettingsManager {
         getSignInMode: () => this.usersAdminSignInMode,
       });
     }
+    this.usersAdminController.setFilter(this.query);
     this.usersAdminController.mount(host);
   }
 
@@ -5990,7 +6001,8 @@ class TerminalManager {
       ) || 10000;
     this.reconnectBehavior = "auto";
     this.confirmDestructive = true;
-    this.autoFetchBlocked = false;
+    // Folders whose background git fetch the server refused (401, 403, 423).
+    this.autoFetchBlockedCwds = new Set();
     this.autoFetchController = null;
     this.draggingTabId = null;
     this.draggingWorkspaceId = null;
@@ -9161,11 +9173,12 @@ class TerminalManager {
   }
 
   isAutoFetchEligible() {
+    const cwd = this.getCurrentDirectoryValue?.();
     return Boolean(
-      !this.autoFetchBlocked &&
+      cwd &&
+      !this.autoFetchBlockedCwds.has(cwd) &&
       document.visibilityState === "visible" &&
-      navigator.onLine !== false &&
-      this.getCurrentDirectoryValue?.(),
+      navigator.onLine !== false,
     );
   }
 
@@ -9177,8 +9190,11 @@ class TerminalManager {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ cwd }),
     });
-    // Access/isolation blocks must not create a periodic error loop.
-    if ([401, 403, 423].includes(response.status)) this.autoFetchBlocked = true;
+    // Access/isolation blocks must not create a periodic error loop. A
+    // refusal stops the fetch for this folder only; others keep fetching.
+    if ([401, 403, 423].includes(response.status)) {
+      this.autoFetchBlockedCwds.add(cwd);
+    }
     if (!response.ok) throw new Error(`Git fetch failed: ${response.status}`);
     if (
       window.gitManager &&
@@ -9190,7 +9206,7 @@ class TerminalManager {
   }
 
   applyAutoFetchInterval(value) {
-    this.autoFetchBlocked = false; // changing the control explicitly re-enables
+    this.autoFetchBlockedCwds.clear(); // changing the control explicitly re-enables
     this.autoFetchController ||=
       window.SettingsBehavior?.createAutoFetchController?.({
         fetchNow: () => this.runAutoFetch(),
@@ -9540,7 +9556,10 @@ class TerminalManager {
     summary.replaceChildren();
     wizard.replaceChildren();
     remediations.replaceChildren();
-    snippets.replaceChildren();
+    // A good report moves the checks and recommendations into the details
+    // section; keep them there when emptying it, or a failed check after a
+    // good one would drop them from the page until a reload.
+    snippets.replaceChildren(checks, recommendations);
     snippets.setAttribute("hidden", "");
     checks.replaceChildren();
     recommendations.replaceChildren();
@@ -12147,7 +12166,15 @@ class TerminalManager {
 
   async ensureCommandPaletteGitContext(cwd) {
     const nextCwd = String(cwd || "").trim();
-    if (!nextCwd || this.commandPaletteGitCache.has(nextCwd)) {
+    // A good answer is kept for a short time only, so new branches appear;
+    // a failed one is never kept, so the next open asks again.
+    if (
+      !nextCwd ||
+      window.CommandPaletteController?.isGitContextFresh?.(
+        this.commandPaletteGitCache.get(nextCwd),
+        Date.now(),
+      )
+    ) {
       return (
         this.commandPaletteGitCache.get(nextCwd) || {
           isGitRepo: false,
@@ -12168,6 +12195,7 @@ class TerminalManager {
               isGitRepo: true,
               gitBranches: Array.isArray(data.branches) ? data.branches : [],
               currentGitBranch: String(data.current || ""),
+              fetchedAt: Date.now(),
             }
           : {
               isGitRepo: false,
@@ -12175,7 +12203,8 @@ class TerminalManager {
               currentGitBranch: "",
             };
 
-      this.commandPaletteGitCache.set(nextCwd, payload);
+      if (payload.isGitRepo) this.commandPaletteGitCache.set(nextCwd, payload);
+      else this.commandPaletteGitCache.delete(nextCwd);
       return payload;
     } catch {
       const payload = {
@@ -12183,7 +12212,7 @@ class TerminalManager {
         gitBranches: [],
         currentGitBranch: "",
       };
-      this.commandPaletteGitCache.set(nextCwd, payload);
+      this.commandPaletteGitCache.delete(nextCwd);
       return payload;
     }
   }

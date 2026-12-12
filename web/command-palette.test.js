@@ -590,3 +590,84 @@ test("the description does not disturb title match highlighting", () => {
   expect(detail.children.length).toBe(0);
   expect(detail.textContent).toBe("Review changes and commit");
 });
+
+// ── The palette's git answer per folder ─────────────────────────────────────
+//
+// web/app.js used to keep a folder's git answer for the life of the tab,
+// failures included: one failed request hid the git commands for that folder
+// until a reload, and new branches never appeared.
+
+import { readFileSync } from "node:fs";
+import { COMMAND_PALETTE_GIT_TTL_MS, isGitContextFresh } from "./command-palette";
+
+function appMethod(name, params, { isAsync = false, globals = {} } = {}) {
+  const src = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  const head = `\n  ${isAsync ? "async " : ""}${name}(${params}) {\n`;
+  const start = src.indexOf(head);
+  if (start < 0) throw new Error(`app.js has no method ${name}`);
+  const bodyStart = start + head.length;
+  const body = src.slice(bodyStart, src.indexOf("\n  }\n", bodyStart));
+  const names = Object.keys(globals);
+  return new Function(
+    ...names,
+    `return ${isAsync ? "async " : ""}function (${params}) {\n${body}\n};`,
+  )(...names.map((key) => globals[key]));
+}
+
+test("isGitContextFresh reuses only a good answer younger than the time limit", () => {
+  const now = 1_000_000;
+  const good = { isGitRepo: true, gitBranches: ["main"], fetchedAt: now - 1000 };
+  expect(COMMAND_PALETTE_GIT_TTL_MS).toBeGreaterThan(0);
+  expect(isGitContextFresh(good, now)).toBe(true);
+  expect(isGitContextFresh({ ...good, fetchedAt: now - COMMAND_PALETTE_GIT_TTL_MS }, now)).toBe(false);
+  // A failed answer, an entry without a time and a time ahead of the clock
+  // are asked again.
+  expect(isGitContextFresh({ isGitRepo: false, fetchedAt: now }, now)).toBe(false);
+  expect(isGitContextFresh({ isGitRepo: true, currentGitBranch: "main" }, now)).toBe(false);
+  expect(isGitContextFresh({ ...good, fetchedAt: now + 5000 }, now)).toBe(false);
+  expect(isGitContextFresh(undefined, now)).toBe(false);
+  expect(isGitContextFresh(null, now)).toBe(false);
+});
+
+test("the palette asks again after a failed git answer and refreshes a good one after the time limit", async () => {
+  const answers = [];
+  const calls = [];
+  const fetchStub = async (url) => {
+    calls.push(url);
+    const next = answers.shift();
+    if (next instanceof Error) throw next;
+    return new Response(JSON.stringify(next.body), { status: next.status });
+  };
+  const owner = { commandPaletteGitCache: new Map() };
+  const ensure = appMethod("ensureCommandPaletteGitContext", "cwd", {
+    isAsync: true,
+    globals: { fetch: fetchStub, window: { CommandPaletteController: { isGitContextFresh } } },
+  });
+  const ask = () => ensure.call(owner, "/work/repo");
+
+  answers.push({ status: 500, body: { error: "busy" } });
+  expect((await ask()).isGitRepo).toBe(false);
+  expect(owner.commandPaletteGitCache.has("/work/repo")).toBe(false);
+
+  answers.push(new Error("offline"));
+  expect((await ask()).isGitRepo).toBe(false);
+  expect(owner.commandPaletteGitCache.has("/work/repo")).toBe(false);
+
+  answers.push({ status: 200, body: { branches: ["main"], current: "main" } });
+  const good = await ask();
+  expect(good.isGitRepo).toBe(true);
+  expect(good.gitBranches).toEqual(["main"]);
+  expect(calls.length).toBe(3);
+
+  // Within the time limit the kept answer is used without a request.
+  expect((await ask()).gitBranches).toEqual(["main"]);
+  expect(calls.length).toBe(3);
+
+  // After it, a new branch appears.
+  owner.commandPaletteGitCache.get("/work/repo").fetchedAt -= COMMAND_PALETTE_GIT_TTL_MS;
+  answers.push({ status: 200, body: { branches: ["main", "feature"], current: "feature" } });
+  const fresh = await ask();
+  expect(fresh.gitBranches).toEqual(["main", "feature"]);
+  expect(fresh.currentGitBranch).toBe("feature");
+  expect(calls.length).toBe(4);
+});
