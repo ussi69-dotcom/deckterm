@@ -70,6 +70,12 @@ import {
   parseProcessTable,
   type ProcessSnapshot,
 } from "./services/runtime-sync-cache";
+import {
+  newBrokeredSyncPace,
+  shouldAskBrokeredPane,
+  type BrokeredSyncPace,
+} from "./services/brokered-sync-pace";
+import { readProcessOwnerUid } from "./services/proc-owner";
 import { createCpuUsageMeter } from "./services/cpu-usage";
 import { ATTENTION_SEEN_KEY, mergeSeenMaps } from "./services/attention-seen";
 import {
@@ -554,6 +560,16 @@ type Terminal = {
   // to the same broker path instead of the legacy service-account backend.
   exec?: BrokeredExecContext;
   backend?: TerminalBackend;
+  // Isolation plan slice I10 (round 2), brokered only: the folder the
+  // person's own tmux server last claimed for the pane. Display only (the
+  // shown cwd, an agent's start folder); `cwd` stays the folder the server
+  // checked at create or restore, and nothing else reads this one.
+  reportedCwd?: string;
+  // Brokered only: when the runtime sync may ask the pane next.
+  brokeredSyncPace?: BrokeredSyncPace;
+  // Counts every chunk the pane printed (live output and the pipe log); the
+  // brokered sync compares it to decide whether there is anything new to ask.
+  paneOutputSeq?: number;
   // Isolation plan slice I6: brokered tmux only, tmux's own creation time of
   // the session this terminal created (null: unreadable). Feeds the binding.
   tmuxSessionCreated?: number | null;
@@ -1186,7 +1202,14 @@ async function resolveAgentStartCwd(term: Terminal): Promise<string> {
       // Fall back to the last known cwd below.
     }
   }
-  return term.cwd;
+  return shownTerminalCwd(term);
+}
+
+// Isolation plan slice I10 (round 2): the folder shown for a terminal. For a
+// brokered terminal, the folder its own tmux server last claimed (display
+// only), else the folder the server checked; for a legacy terminal, its cwd.
+function shownTerminalCwd(term: Terminal): string {
+  return term.exec ? (term.reportedCwd ?? term.cwd) : term.cwd;
 }
 
 // S3 (operator decision): Resume is only for sessions that ended without
@@ -1214,6 +1237,7 @@ function processShellIntegrationChunk(
     agentState: term.agentState || null,
   });
   applyParsedShellIntegrationState(term, parsed, options);
+  if (chunk) term.paneOutputSeq = (term.paneOutputSeq ?? 0) + 1;
   if (options.source === "pipe" && chunk) term.agentScreenDirty = true;
   processTerminalNotifications(term, chunk, options.source || "live");
   if (
@@ -2473,7 +2497,16 @@ async function attachRecordedBrokeredSession(
   const { cwd, cols, rows, panePid, paneCurrentCommand } =
     await backend.getSessionInfo(sessionName);
   const paneCapture = await backend.capture(sessionName);
-  const processTree = panePid > 0 ? await getProcessTreeArgs(panePid) : [];
+  // Isolation plan slice I10 (round 2): the tree is read only when the pane
+  // process the person's own server names is that person's.
+  // Round 3: a pane process that is not the person's is "inconclusive"
+  // (null), as in the sync, not an empty tree.
+  const processTree =
+    panePid > 0
+      ? (await paneProcessOwnedBy(panePid, exec.uid))
+        ? await getProcessTreeArgs(panePid)
+        : null
+      : [];
   const recoveredRuntimeState = inferTmuxRuntimeState({
     paneCurrentCommand,
     processTree,
@@ -2510,10 +2543,15 @@ async function attachRecordedBrokeredSession(
     return null;
   }
 
+  // Isolation plan slice I10 (round 2): the pane's folder is the person's
+  // claim. It is where their own attach client starts (the root helper enters
+  // it only as that person) and what the list shows; the terminal's folder
+  // stays the recorded one.
+  const claimedCwd = isUsableReportedCwd(cwd) ? cwd : undefined;
   const restoredTerminal = await createManagedTerminal({
     id: recordedSession.id,
-    cwd: recordedSession.cwd || cwd || "/",
-    attachCwd: cwd || undefined,
+    cwd: recordedSession.cwd || "/",
+    attachCwd: claimedCwd,
     cols,
     rows,
     ownerId,
@@ -2525,6 +2563,7 @@ async function attachRecordedBrokeredSession(
     exec,
   });
   restoredTerminal.hadSocketConnection = true;
+  restoredTerminal.reportedCwd = claimedCwd;
   restoredTerminal.terminationScheduledAt =
     recordedSession.terminationScheduledAt
       ? parseSessionTimestamp(recordedSession.terminationScheduledAt)
@@ -5662,6 +5701,19 @@ const detectGitProjectRoot = createGitProjectRootDetector({
   resolveAllowedPath,
 });
 
+// Isolation plan slice I10 (round 2): the terminal list runs git as the
+// service account in a terminal's folder; never for a brokered terminal (a
+// mapped person's file work never runs as the service account, invariant
+// 17). Its entry then has no worktree flag and no project root.
+function terminalGitDetectors(brokered: boolean) {
+  return brokered
+    ? {}
+    : {
+        detectWorktree: detectGitWorktree,
+        detectProjectRoot: detectGitProjectRoot,
+      };
+}
+
 let accessVerifier: ReturnType<typeof cloudflareAccess> | undefined;
 function getAccessVerifier() {
   return (accessVerifier ??= cloudflareAccess(
@@ -6146,7 +6198,7 @@ function serializeTerminal(term: Terminal, requestingClientId?: string | null) {
     id: term.id,
     cols: term.cols,
     rows: term.rows,
-    cwd: term.cwd,
+    cwd: shownTerminalCwd(term),
     createdAt: term.createdAt,
     running: term.running,
     lastExitCode: term.lastExitCode,
@@ -6250,7 +6302,7 @@ function codexFolderShared(
       term.id !== session.id &&
       term.ownerId === ownerId &&
       term.agentName === "codex" &&
-      term.cwd === cwd
+      shownTerminalCwd(term) === cwd
     ) {
       return true;
     }
@@ -7240,13 +7292,21 @@ export async function validateLiveSocket(
   return { ok: true };
 }
 
-async function getTmuxSessionInfo(sessionName: string): Promise<{
+// Isolation plan slice I10: `backend` is a brokered terminal's own per-user
+// backend (the account its attach runs as); every question then goes to that
+// account's tmux server. Without one, the shared tmux server is asked, as
+// before.
+async function getTmuxSessionInfo(
+  sessionName: string,
+  backend?: BrokeredTmuxBackend,
+): Promise<{
   cwd: string;
   cols: number;
   rows: number;
   panePid: number;
   paneCurrentCommand: string;
 }> {
+  if (backend) return backend.getSessionInfo(sessionName);
   if (!tmuxTerminalBackend) {
     return {
       cwd: process.env.HOME || "/home/deploy",
@@ -7259,7 +7319,11 @@ async function getTmuxSessionInfo(sessionName: string): Promise<{
   return tmuxTerminalBackend.getSessionInfo(sessionName);
 }
 
-async function captureTmuxPane(sessionName: string): Promise<string> {
+async function captureTmuxPane(
+  sessionName: string,
+  backend?: BrokeredTmuxBackend,
+): Promise<string> {
+  if (backend) return backend.capture(sessionName);
   return tmuxTerminalBackend ? tmuxTerminalBackend.capture(sessionName) : "";
 }
 
@@ -7808,6 +7872,29 @@ async function getProcessTreeArgs(
   );
 }
 
+// Isolation plan slice I10 (round 2): a folder claimed by a brokered pane is
+// shown only when it is an absolute path of at most 4096 characters with no
+// control character (C0, DEL, and since round 3 C1: U+0080 to U+009F).
+const REPORTED_CWD_MAX_LENGTH = 4096;
+function isUsableReportedCwd(path: string): boolean {
+  if (!path.startsWith("/") || path.length > REPORTED_CWD_MAX_LENGTH) {
+    return false;
+  }
+  for (let i = 0; i < path.length; i++) {
+    const code = path.charCodeAt(i);
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return false;
+  }
+  return true;
+}
+
+/** Whether the process the person's own tmux server names is that person's. */
+function paneProcessOwnedBy(pid: number, uid: number): Promise<boolean> {
+  return readProcessOwnerUid(pid).then(
+    (owner) => owner === uid,
+    () => false,
+  );
+}
+
 // Concurrent and back-to-back /api/terminals polls (every open tab polls)
 // share one tmux runtime sync per terminal for this long.
 const TMUX_RUNTIME_SYNC_TTL_MS = 2000;
@@ -7829,6 +7916,14 @@ async function syncTmuxRuntimeState(
   getProcessSnapshot: () => Promise<ProcessSnapshot> = readProcessSnapshot,
 ): Promise<void> {
   if (!TMUX_BACKEND || !term.sessionName) return;
+  // Isolation plan slice I10: a brokered terminal's pane lives in its own
+  // account's tmux server, so pane info and capture are asked of the backend
+  // its attach runs through, never the shared server. A brokered terminal
+  // without that backend is not asked about at all.
+  const ownBackend = term.exec
+    ? (term.backend as BrokeredTmuxBackend | undefined)
+    : undefined;
+  if (term.exec && !ownBackend) return;
 
   const pipeDelta = await readTmuxPipeDelta(term);
   if (pipeDelta) {
@@ -7838,24 +7933,61 @@ async function syncTmuxRuntimeState(
     });
   }
 
+  // Brokered (round 2): every question is a sudo run of the root helper, so
+  // the pane is asked at the pace of brokered-sync-pace. The output count is
+  // taken before asking, so output that arrives during the questions makes
+  // the next sync ask again.
+  const outputMark = term.paneOutputSeq ?? 0;
+  if (ownBackend) {
+    const pace = (term.brokeredSyncPace ??= newBrokeredSyncPace());
+    const now = Date.now();
+    if (!shouldAskBrokeredPane(pace, { now, outputSeq: outputMark })) return;
+    pace.lastAskedAt = now;
+  }
+
   const { cwd, panePid, paneCurrentCommand } = await getTmuxSessionInfo(
     term.sessionName,
+    ownBackend,
   );
-  if (cwd) {
+  if (ownBackend) {
+    // Brokered: the answer is the person's claim. An unusable one (a broker
+    // before protocol 3, a refusal, a wrong shape, a folder that is not a
+    // plain absolute path) changes nothing, and no capture is asked for. A
+    // usable folder is shown, never trusted: `term.cwd` keeps the folder the
+    // server checked. (Round 3: it is shown only once the capture is usable
+    // too, below.)
+    if (panePid <= 0 || !isUsableReportedCwd(cwd)) return;
+  } else if (cwd) {
     term.cwd = cwd;
   }
 
+  const readProcessTree = () =>
+    getProcessTreeArgs(panePid, getProcessSnapshot()).then(
+      // The tree always contains the pane process itself; an empty one
+      // means the ps snapshot failed, so the sample is inconclusive.
+      (args) => (args.length > 0 ? args : null),
+      () => null,
+    );
   const [capture, processTree] = await Promise.all([
-    captureTmuxPane(term.sessionName).catch(() => ""),
+    captureTmuxPane(term.sessionName, ownBackend).catch(() => ""),
     panePid > 0
-      ? getProcessTreeArgs(panePid, getProcessSnapshot()).then(
-          // The tree always contains the pane process itself; an empty one
-          // means the ps snapshot failed, so the sample is inconclusive.
-          (args) => (args.length > 0 ? args : null),
-          () => null,
-        )
+      ? ownBackend
+        ? // Brokered: only a pane process the person owns is read; any other
+          // answer is inconclusive, like a failed ps.
+          paneProcessOwnedBy(panePid, term.exec!.uid).then((owned) =>
+            owned ? readProcessTree() : null,
+          )
+        : readProcessTree()
       : Promise.resolve([]),
   ]);
+  // Brokered: a live pane always prints its rows, so an empty capture is a
+  // refused or failed one; the running and agent state stay as they were.
+  // The folder is part of that state: a failed capture changes no part of it.
+  if (ownBackend && !capture) return;
+  if (ownBackend) {
+    term.reportedCwd = cwd;
+    term.brokeredSyncPace!.lastUsableOutputSeq = outputMark;
+  }
   const nextRuntimeState = inferTmuxRuntimeState({
     paneCurrentCommand,
     processTree,
@@ -7886,7 +8018,8 @@ async function syncTmuxRuntimeState(
   term.agentMissedSamples = nextRuntimeState.agentMissedSamples || 0;
   // null = the ps snapshot failed, no pane pid = the tmux read failed: both
   // inconclusive, keep what was known.
-  if (processTree && panePid > 0 && operatorConfig) {
+  // Brokered: not re-read from a tree the person's own server pointed at.
+  if (!term.exec && processTree && panePid > 0 && operatorConfig) {
     term.attachedOperator = parseOperatorAttachClient(
       processTree,
       operatorConfig.dir,
@@ -11796,10 +11929,11 @@ export function createWebApp(
 
           return {
             ...serializeTerminal(restoredTerm, requestingClientId),
-            ...(await getTerminalTelemetry(restoredTerm, backendMode, {
-              detectWorktree: detectGitWorktree,
-              detectProjectRoot: detectGitProjectRoot,
-            })),
+            ...(await getTerminalTelemetry(
+              restoredTerm,
+              backendMode,
+              terminalGitDetectors(Boolean(restoredTerm.exec)),
+            )),
           };
         }
 
@@ -11832,10 +11966,7 @@ export function createWebApp(
               agentState: null,
             },
             backendMode,
-            {
-              detectWorktree: detectGitWorktree,
-              detectProjectRoot: detectGitProjectRoot,
-            },
+            terminalGitDetectors(effectiveSession.execKind === "brokered"),
           )),
           active: serialized.active,
           status: serialized.status,
@@ -11858,10 +11989,11 @@ export function createWebApp(
           }
           return {
             ...serializeTerminal(t, requestingClientId),
-            ...(await getTerminalTelemetry(t, backendMode, {
-              detectWorktree: detectGitWorktree,
-              detectProjectRoot: detectGitProjectRoot,
-            })),
+            ...(await getTerminalTelemetry(
+              t,
+              backendMode,
+              terminalGitDetectors(Boolean(t.exec)),
+            )),
           };
         }),
     );

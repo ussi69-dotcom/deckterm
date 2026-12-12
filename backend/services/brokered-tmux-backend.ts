@@ -63,6 +63,14 @@ const PANE_INFO_FORMAT =
   "#{window_width}\t#{window_height}\t#{pane_pid}\t#{pane_current_path}";
 const PANE_COMMAND_FORMAT = "#{pane_current_command}";
 const BROKERED_LIVENESS_TIMEOUT_MS = 5_000;
+// Isolation plan slice I10 (round 2): every answer comes from a tmux server
+// the person controls, so what the service reads of it is capped. The
+// history capture (capture()) gets 16 MiB; everything else 256 KiB (the
+// default of control()).
+export const BROKERED_CAPTURE_MAX_BYTES = 16 * 1024 * 1024;
+export const BROKERED_CONTROL_MAX_BYTES = 256 * 1024;
+// Round 3: the visible screen only (captureVisible), no history.
+export const BROKERED_VISIBLE_CAPTURE_MAX_BYTES = 1024 * 1024;
 // Isolation plan slice I6 (design 5.1): the fixed list-sessions format the
 // creation time of a new session is read with. The broker's tmux schema
 // already accepts `list-sessions -F <format>` (any format without `#(`);
@@ -188,6 +196,7 @@ export class BrokeredTmuxBackend implements TerminalBackend {
     sessionName: string,
     tmuxArgs: string[],
     timeoutMs = 15_000,
+    maxStdoutBytes = BROKERED_CONTROL_MAX_BYTES,
   ): Promise<{ code: number; stdout: string; stderr: string }> {
     return brokerExec(
       {
@@ -201,6 +210,7 @@ export class BrokeredTmuxBackend implements TerminalBackend {
       },
       undefined,
       timeoutMs,
+      { maxStdoutBytes, maxStderrBytes: BROKERED_CONTROL_MAX_BYTES },
     );
   }
 
@@ -323,15 +333,12 @@ export class BrokeredTmuxBackend implements TerminalBackend {
   }
 
   async capture(sessionName: string): Promise<string> {
-    const res = await this.control(sessionName, [
-      "capture-pane",
-      "-e",
-      "-p",
-      "-S",
-      "-10000",
-      "-t",
+    const res = await this.control(
       sessionName,
-    ]);
+      ["capture-pane", "-e", "-p", "-S", "-10000", "-t", sessionName],
+      undefined,
+      BROKERED_CAPTURE_MAX_BYTES,
+    );
     return res.code === 0 ? res.stdout : "";
   }
 
@@ -342,6 +349,7 @@ export class BrokeredTmuxBackend implements TerminalBackend {
       sessionName,
       ["capture-pane", "-p", "-t", sessionName],
       5_000,
+      BROKERED_VISIBLE_CAPTURE_MAX_BYTES,
     );
     return res.code === 0 ? res.stdout : null;
   }
