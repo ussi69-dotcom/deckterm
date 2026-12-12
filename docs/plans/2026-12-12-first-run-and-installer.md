@@ -441,3 +441,85 @@ Slices 1-5 are independent of 6-14 except that 3 needs 2's `tokenExpiresAt`, 5 b
   removed example now reads the new unit, its two assertions word for word. For slice 8: the release driver's
   default deploy root is one account's fixed path, so the installer must always pass `DEPLOY_ROOT`; and
   `docs/install-dedicated-server.md` still carries a hand-written unit.
+- **Slice 8, 12 December 2026.** Built as written, with these differences. `scripts/install.sh` (run as the service
+  account, the Unix account DeckTerm runs under) refuses root, needs exactly the Bun named in the new `.bun-version`
+  (one exact version, readable by plain bash, which `engines` is not) and starts `scripts/install.ts` without loading
+  a `.env` or installing a package. The root step (`scripts/install-root.sh`, the only part that needs root) installs
+  tmux, curl and rsync, turns on lingering and writes the needrestart exemption from text inside the script, so root
+  reads nothing else from the release tree. The installer offers only `cloudflare-access` and, with `--single-tenant`,
+  `cloudflare-tunnel`; `nginx`, `local` and `direct` sign nobody in and are refused. `--isolation` does not write
+  `DECKTERM_OS_ISOLATION=1`, because start-up refuses isolation before an owner exists; it adds the broker (the root
+  helper that starts each person's shells as their own Unix account) to the root step, which must then run from a copy
+  of the release only root can write, and `--sudo` is refused for it. The unit name is fixed (`deckterm.service`, one
+  install per account); `install.json` holds only non-secret facts; `--uninstall` refuses a host without that record,
+  so a hand-made install cannot be removed by mistake. Setting values with `$`, quotes, a backtick, a backslash, a
+  line break or ` #` are refused, not escaped, which closes slice 5's limit about the two settings readers.
+  `.env.example` now defaults to `cloudflare-access` with `CF_ACCESS_REQUIRED=1`. One independent review (Codex, text
+  only) of slices I4, I5 and 8 together raised C1 to C7 as serious and C8, C9 as smaller for the installer. The slice
+  fixed all nine; the re-check found C2 (the root script's ownership walk) closed and C1 and C3 to C7 still open,
+  which went to installer hardening H1 (below). Not run for real: the root step as root and the release driver (the
+  script that copies and starts a release) against the package registry; the tests use stand-ins for systemctl,
+  loginctl, sudo and the driver.
+- **Slice 9, 12 December 2026.** Built as written, with these differences. `backend/tmux-version.ts` is now the one
+  home of the minimum (3.4), the parser and the verdicts; `backend/doctor-rules.ts` no longer holds them. With
+  `TMUX_BACKEND=1` start-up refuses an older tmux with one line under the key `PATH`, because the fix is which tmux
+  comes first on the service's `PATH`; output it cannot read, or no answer within 2 seconds, is a warning. The version
+  split (a tmux client and a running tmux server of different versions, which cannot always talk to each other) is a
+  warning at start-up and in both doctors (the command-line and Setup-panel health checks); the server is asked on the
+  instance's own socket only when the socket exists. The Setup panel shows the split line only where the server passes
+  its socket; the command-line doctor skips the split check when the settings file sets `PATH`.
+  `scripts/build-tmux.sh` reproduces the private tmux 3.8 build without root, compares the pinned checksum before
+  unpacking, finds libevent with `find` instead of a fixed path, works on Debian and Ubuntu only, and prints the
+  drop-in lines without writing them. Known limits: the server question was not tried against real 3.4 and 3.8
+  servers, and the build script was run only with stand-ins (no download, no build). For promotion: a server with
+  `TMUX_BACKEND=1` whose first tmux is older than 3.4 (3.2a on Ubuntu 22.04) refuses at its next start, and the
+  release driver's trial start runs with `TMUX_BACKEND=0`, so it does not catch this before the switch.
+- **Slice 10, 12 December 2026.** Built as written, with these differences. The CI job `fresh-install` (a test that
+  installs DeckTerm on a clean hosted Ubuntu 24.04 machine) runs `scripts/fresh-install-e2e/run.sh`, which first
+  proves on a throwaway account that a new account gets its own systemd once lingering is on, so a runner problem is
+  never reported as an installer problem. It reaches the new account's systemd with `sudo -u` and a clean environment
+  that sets `XDG_RUNTIME_DIR`, not `machinectl`, which would need a package the guide does not ask for. The run is 21
+  named steps after the preflight, one per promise in the plan's order; after the first failure the later steps report
+  which step broke. The root step runs as the two lines `install.sh` prints for a person. Three gaps the job met are
+  now in `docs/install-dedicated-server.md`: how to make the service account, that Bun's install script needs `unzip`
+  (the runner has it, so CI does not prove that sentence), and that the installer needs the account's own systemd,
+  which a login starts and `su` or `sudo -u` do not. The test census skips only the privileged test file; its 22
+  helper tests run in `test:unit`. The job runs on every push and pull request; the plan's open question 7 (only
+  `dev`, `main` and pull requests) is still open, and whether `fresh-install` becomes a required status check is an
+  open decision. The job passed on its first run and on every later commit of this stack. Known limit: the token leak
+  check looks only for the token the test read, not the one the server wrote at its first start.
+- **Doctor follow-ups, 12 December 2026.** Two follow-ups to slice 5's doctor (the health check on the command line
+  and in the Setup panel), which read settings from the settings file only. First, `scripts/doctor.ts --unit <name>`
+  also reads the unit's `Environment=` values (drop-ins included) from the account's own systemd, so a server whose
+  unit sets the runtime environment no longer gets a false "no sign-in source". When both set a name, the settings
+  file wins, as systemd documents. Second, per-user isolation with no-new-privileges (a process flag that makes `sudo`
+  fail, and isolation reaches the broker, its root helper, through `sudo`) is said plainly: start-up refuses with one
+  line naming the reason and the fix instead of the generic broker self-check failure, the Setup panel shows a failed
+  check, and the command-line doctor with `--unit` reports it from the unit's `NoNewPrivileges=`. With isolation off
+  the doctors only note that terminals cannot use `sudo`. The development and production units both report
+  `NoNewPrivileges=no` and were not changed. Differences: start-up reads the flag only where the broker handshake runs
+  (not in CI, tests or preflight); a tmux found only through the unit's `PATH` is run only when it is the same file as
+  the doctor's own first tmux; two warnings were added (the unit names several settings files and none was given, or
+  the given file is not the unit's); the doctor's first line now names what it read. Known limits: the reader of
+  systemd's answer was checked against systemd 255 only (an older systemd is read as unreadable, not misread); the
+  command-line doctor sees only an explicit `NoNewPrivileges=`, while the Setup panel reads the real process flag.
+- **Installer hardening H1, 12 December 2026.** The follow-up to slice 8's review. C3 to C7 were fixed (a private
+  primary group for group-writable unit folders, a check of every folder above what is written or removed, an install
+  record that lists the files it created, the database and settings files kept out of the release folders, and the
+  backup timer stopped before uninstall). C1 was kept as: `--sudo` runs exactly the two printed lines (copy the root
+  script to a root-owned place, run the copy). One independent review (Codex, text only) of H1 found three serious
+  points. (1) The folder check looked at the written path and the final path only, not at folders passed through a
+  chain of links: fixed, the path is now walked one name at a time and every folder passed is checked. (2) A running
+  session keeps a group it was removed from: ruled a stated limit, the same kind as directory-service groups; the
+  guide tells the administrator to end that person's sessions first, because refusing every group-writable folder
+  would lock out ordinary Ubuntu accounts. (3) The release the installer copies and runs as root was never checked:
+  fixed for the root script and the unit files. The one re-check found two gaps in those fixes, both fixed: a link
+  target that is not valid UTF-8 was read lossily (now read as bytes and refused), and only two kinds of files were
+  checked while the release driver (the script that copies and starts a release) copies the whole checkout (the
+  installer now walks everything the driver copies, with the same exclude list, kept equal by a test). Four smaller
+  points were ruled outside the claim, because the actor in each is the trusted administrator, not another account: a
+  file with identical content put at a recorded path, an empty drop-in folder, names starting with `.candidate-` in
+  the shared folder, and a hand-made link that `systemctl disable` removes. Known limits: packages installed from the
+  registry by the lock file are not checked; ACLs and directory-service groups are not read; the repository's type
+  check covers `backend/` only, so `scripts/` is checked by a separate command for now (one type error in the
+  uninstall plan was found that way and fixed).

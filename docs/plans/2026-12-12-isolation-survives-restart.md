@@ -315,3 +315,92 @@ does not change, because it runs with isolation off.
   failed on its last line (it expected one `os_mapping.create` audit row where one mapping writes two) while
   everything it is about passed; with the count taken before and after the restart, the suite ran 61 cases with
   none failing.
+- **Slice I4, 12 December 2026.** Built as written, with these differences. The broker (the root helper that starts
+  each person's shells as their own Unix account) now speaks protocol 3, and the server sends the new requests only
+  when the start-up handshake read 3 or newer; with an older broker everything behaves as before. `verify-server`
+  became a proof the broker owns: a request that may start a person's tmux server takes a per-account lock, starts the
+  server in its scope (the systemd unit that holds that person's tmux server) and records the listening process (from
+  the kernel's peer credentials, with its start time and the boot id) in a root-only file. `verify-server --uid N`
+  takes no pid for the proof; it answers proven, not proven or "cannot tell", never turning "cannot tell" into proven.
+  The fixed options are the five DeckTerm pins on its own servers, not three. `display-message` accepts four exact
+  formats (the pane path is read last and whole). A tmux value ending in `;` is refused, every scope gets a 3-second
+  stop timeout with SIGHUP, and a start that cannot be recorded is stopped again. One approved assertion changed
+  (protocol 2 to 3). One independent review (Codex, text only) and one re-check. A1 (a person can replace their own
+  tmux server inside their own scope) was rejected as an accepted limit, because every consumer of the "proven" answer
+  touches only that same account's own terminals (liveness, the capture pipe, later adoption); slice I7's brief must
+  keep that rule. Fixed in the slice: A2 (the process's control group must equal the unit's, exactly) and A4 (every
+  `#` of a folder name is doubled, so tmux opens it literally and runs nothing); the smaller A5 and A6 were fixed too.
+  A3 (a tmux server that starts outside its scope) went to hardening H1. Known limits: the proof holds at one moment,
+  because the socket folder is the person's own; a host with only cgroup v1 always answers "cannot tell". The two new
+  Alice-and-Bob cases (the CI suite that runs real accounts as root) check that the capture pipe stays open and that
+  history keeps more than 2,000 lines.
+- **Slice I5, 12 December 2026.** Built as written, with these differences. Under isolation, disable, mapping suspend,
+  mapping delete and drift (DeckTerm finds the person's Unix account changed) now end every recorded active brokered
+  session of the person, also those with no terminal in memory, and ask the broker (the root helper that runs each
+  person's shells as their own Unix account) to stop the person's tmux server scope (the systemd unit that holds their
+  shells). A stop that fails still ends the rows, and writes a deny audit row `scope_stop_failed` and one log line; a
+  success also writes an allow row. The suspend and delete routes changed too, so the scope is stopped once, with the
+  uid read before the mapping changed. Added after the first report: mapping a person who already has another account
+  (another name, uid or gid) is refused with 409 `mapping_exists`, and an account still held by another person's
+  mapping with 409 `account_held`; the broker's `kill` no longer reports a failed stop as success; the server's kill
+  call has a 10-second limit. One independent review (Codex, text only) raised B1 to B5; the slice fixed them (a stop
+  counts only when systemd says inactive or failed and the control group is empty on a cgroup v2 host; delete blocks
+  the mapping before its first wait and deletes only after a proven stop; units of raw-mode sessions (terminals
+  without tmux) are stopped one by one; only rows really ended are counted). The re-check closed B5 and found further
+  cases of B1 to B4, which went to hardening H1. Known limits: a broker installed before this slice still reports a
+  failed stop as success and the server cannot tell, so reinstall the broker from this release; after a failed stop
+  the person's tmux server may run on until the next revocation or a reboot; in raw mode the idle reaper still leaves
+  a row active.
+- **Slice I6, 12 December 2026.** Built as written, with these differences. Every new brokered terminal (isolation on,
+  tmux backend) gets one row in the new table `brokered_session_bindings` (migration 13, a new table only, so a
+  rollback still works), written in one guarded statement after the post-registration re-checks. The binding records
+  who made the terminal, the Unix account, the mapping version and the tmux session; slice I7 will read it to decide
+  which sessions to adopt after a restart. The table also stores the tmux session name, which the design left
+  implicit. When the creation time cannot be read, no row is written (the design wrote a row with an empty time); the
+  terminal keeps working and will not be adopted. `broker_protocol` may be empty, because the start-up handshake does
+  not run in CI, tests or preflight. The creation time is asked only of a protocol-3 broker, so no binding is written
+  where the handshake is skipped; the Alice-and-Bob harness (the CI suite that runs real accounts as root) builds its
+  own environment, so the handshake runs there, and I7 must keep it so. The mapping version must be unchanged from
+  before the spawn to the write. Retention deletes a binding with its ended row. Raw (non-tmux) brokered terminals and
+  linked views get no binding. No broker change was needed. Two smaller notes of the re-check are kept for slice I7's
+  brief: a session renamed between `new-session` and `list-sessions`, and `parseSessionCreated` with a malformed
+  second line. The Alice-and-Bob job in CI ran green on the merged stack.
+- **Isolation hardening H1, 12 December 2026.** The follow-up to the review of slices I4 and I5 (its points A3 and B1
+  to B4). In the broker (the root helper that starts each person's shells as their own Unix account): a controlled
+  start of a person's tmux server that fails is undone under the same lock; a stop counts as proven only on an explicit
+  answer (a status without a `ControlGroup` line, or a group without `populated 0`, is "cannot tell"); a registry
+  entry that exists but cannot be read is a refusal; the pipe command is handed to tmux literally, percent signs too.
+  In the server: revocation stops first and ends a session row only after every stop that covers it is proven, so a
+  row whose stop failed stays active and the next attempt finds it; a row without a binding gets its own unit stop
+  whatever today's backend setting is; terminal creates in flight are counted per person and a revocation waits for
+  them (at most 10 seconds) before it stops; one lock per Unix account runs around a mapping delete, a mapping create
+  and every other revocation, so a late stop never reaches an account already given to someone else; with isolation
+  on, a mapping delete goes through the revocation itself and keeps the mapping suspended until the stop is proven
+  (delete again retries); a create refused after registration stops its own unit and keeps its row. Existing tests
+  changed: the slice I5 tests that expected a row `ended` after a failed stop now expect `active` (the same
+  unreleased slice); the broker test for a missing registry entry now also asks systemd; and the part of
+  `backend/foundation-os-isolation.test.ts` that reaches a broker installed on the machine runs only when that broker
+  speaks protocol 3. One independent review (Codex, text only) found one serious and two smaller points. Serious: a
+  person can start something under their account outside DeckTerm's units through the system's own tools (their
+  service manager, at, cron), and it survived a mapping delete. The broker has a new read-only request, `uid-idle`,
+  and a mapping delete asks it after the stops are proven: processes found answer 409 `account_has_processes`, "could
+  not find out" (also a broker older than this release) answers 409 `account_idle_unproven`; the mapping stays
+  suspended either way. Smaller, both fixed: `kill` with a missing registry entry now checks the unit derived from
+  the session id; both refusals after registration keep the row of every brokered terminal. The one re-check closed
+  the two smaller points and found two faults in `uid-idle`, both fixed: a process name could show a false `Uid`
+  line, and a name that is not valid UTF-8 made every delete answer 409 (the status file is now read as bytes, split
+  on the newline only, and must hold exactly one `Uid` line). Its third point was ruled a stated limit, not fixed:
+  the look is one moment, and a chain of short-lived processes can slip past it. Evidence for the ruling: a job
+  scheduled for later (one crontab line) leaves no process at all, so even a count the kernel keeps atomically could
+  not make a used account safe to hand over; disable, the real off-boarding step, does not ask the question; and
+  `docs/security-model.md` now says that an account one person used is never given to another person. A count
+  through the kernel's per-user task limit stays a possible later slice with a review of its own. The Alice-and-Bob
+  suite in CI (real accounts, as root) ran 64 cases with none failing, among them the new one: a job started through
+  the person's own service manager blocks the delete until root ends it. Known limits: a row kept active after a
+  failed stop has no terminal in memory, and slice I7 decides what start-up does with it; disable and suspend answer
+  200 when a stop was not proven (an audit row and a log line say so, and the person stays blocked); with no mapping
+  no scope is stopped and the rows stay active; a process of another tenant of the machine under the same number (a
+  container without user namespaces) is counted too, which only blocks; with isolation off, a delete does not wait
+  for a stop (a server without a broker must still be able to delete a mapping). For a server with isolation on:
+  install the broker again from this release before the server moves to it, or every mapping delete answers
+  `account_idle_unproven`.
