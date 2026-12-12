@@ -1,14 +1,14 @@
 ---
 status: active
 updated: 2026-12-12
-next: show look slice 2 (neutral colours) before it merges; review the admin see-and-end design and build it; then O1, the installer and the queue.
+next: his answer to look slice 2; look slices 3 to 5 as one picture set; installer slice 1 (agent running), its Codex review; then the queue.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (12 Dec 2026, 01:05 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M and R are its items) is closed. `origin/main` = `b834134` (production, untouched). Phase 2: `dev` = `5369ffd`, gated; what it holds is in the Log below the card. `deckterm-dev.service` still runs the code of 23:28 UTC (static files are current): restart it when the admin screens land, after a look at `/api/health` (he has a terminal open on 4174).
+**Status (12 Dec 2026, 01:30 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M and R are its items) is closed. `origin/main` = `b834134` (production, untouched). Phase 2: `dev` = `b0583d9`, gated (gate 19); what it holds is in the Log below the card. `deckterm-dev.service` was restarted at 01:25 UTC and runs that code.
 
 ## Goal in the owner's words (each with its check)
 
@@ -46,14 +46,14 @@ Audit folder (briefs, reports, Codex outputs, pictures): `~/.local/state/deckter
 
 - Listener (background task): restart after every event with `listener.cmd`. It runs when `pgrep -f "^python3 /home/deploy/.claude/bin/operator-listen --session deckterm-operator "` prints a pid.
 - Look slice 2: built, gated, NOT merged (`feature/look-s02-neutrals`); waits for his answer to bf3954d9.
-- Look slice 3: built and committed (`feature/look-s03-ide`, `fce274d`), stacked on 2. Slice 4: subagent `ad6de7a2fc626ce5c`, tree `deckterm_wt/look-s04`.
-- `admin-typing-policy`: slices 1 to 5 are on `dev`; a subagent builds slices 6 and 7 (screens, documents) in `deckterm_wt/admin-policy` (brief `_brief-admin-see-and-end-screens.md`).
-- CI on `dev` `5369ffd`: its `isolation-e2e` job is the live proof of the broker fix; read its result.
+- Look slices 3 and 4: committed (`fce274d`, `82f84c2`), stacked on 2. Slice 5: subagent `a62063aadbc798338`, tree `deckterm_wt/look-s05`.
+- Installer slice 1 (start-up configuration check): subagent `a089fa79ea89c7e1a`, tree `deckterm_wt/inst-s01`, brief `_brief-inst-s01.md`.
+- CI on `dev` `b0583d9` (admin screens): read its result.
 - What to do when each returns: "Running work in detail" below the card.
 
 ## Open owner questions
 
-Open: bf3954d9 (look slice 2: `all` recommended, `green`, `no`). Waiting on him (no question): one command, `~/.local/bin/deckterm-deploy-keys copy`, before the next promotion. One answer to carry out: look direction (da6e9d30: yes, 23:25 UTC, in parts, each shown on the real app before it lands); `ack` when the first part is shown. The logo answer is carried out and acknowledged.
+Open: bf3954d9 (look slice 2: `all` recommended, `green`, `no`). Waiting on him (no question): one command, `~/.local/bin/deckterm-deploy-keys copy`, before the next promotion. One answer to carry out: look direction (da6e9d30: yes, in parts, each shown on the real app before it lands); `ack` when the first part lands. Decided for him and reported 01:27 UTC (he can change both): sharing a terminal stays off; with per-user accounts an administrator also stops at other people's home roots.
 
 All 15 audit proposals are approved and taken by me; the list and their state are below the card. Exact wording: `upkeep votes --scope project:deckterm --json`.
 
@@ -61,14 +61,14 @@ All 15 audit proposals are approved and taken by me; the list and their state ar
 
 1. The look in parts (above).
 2. The weekly sweep's list for me (below the card; O2 is done): O6 and O13 next, O1 before any isolation slice.
-3. `admin-typing-policy` (above). `deploy-secrets-lock` is done on `dev`; its rest is on the promotion checklist.
+3. `admin-typing-policy` and `deploy-secrets-lock` are done on `dev`; their rest is on the promotion checklist. Left from the admin rule: stop an administrator at other people's home roots (a slice with the isolation plan).
 4. From the company-server plan: read the client address behind the connector (with the sign-in slice that adds per-address limits); task checks answer at once (with `tasks-what-next`).
-5. Installation plan (`docs/plans/2026-12-12-first-run-and-installer*.md`), then isolation I2 to I13, then sign-in O1 to O8.
+5. Installation plan (`docs/plans/2026-12-12-first-run-and-installer*.md`; slice 1 runs, then 2, 5, 6), then isolation I2 to I13, then sign-in O1 to O8.
 6. Features he approved; the long list and the promotion checklist are below the card.
 
 ## While waiting
 
-- O1 (the root helper's race): read the helper and write the brief.
+- O13 of the sweep's list (below the card).
 - OpenKnowledge sync of tonight's milestones (`ok-project-sync`).
 
 ## Command recipes
@@ -94,14 +94,15 @@ Private instance: memory note `private-instance-recipe`.
 
 <!-- recovery-card-end -->
 
-## Running work in detail (12 Dec 2026, 01:05 UTC)
+## Running work in detail (12 Dec 2026, 01:30 UTC)
 
 Trees are under `/home/deploy/deckterm_wt/`. Briefs and reports are in the audit folder.
 
-- Look, slice 2 (neutral colours): `feature/look-s02-neutrals` (`bb61ded`, tree `look-s02`), gate green, NOT merged: picture and question bf3954d9 sent 00:42 UTC. On `all`: merge into `dev`, push, `ack`, then `ack` da6e9d30. On `green`: put the green fill back on the primary button (tokens `--primary-fill*`, `--primary-ink`; the five extra buttons follow), gate, merge. On `no`: leave it unmerged and ask what to change. Slices 3 and 4 are stacked on it: after a change to slice 2, merge it into them.
-- Look, slice 3 (IDE shell to tokens): `feature/look-s03-ide` (`fce274d`, tree `look-s03`), unit tests of the slice green, full gate not yet run. Slice 4 (toolbar, tabs, sheets, modals, palette, toasts, and the Agents panel's selected row): subagent `ad6de7a2fc626ce5c`, tree `look-s04`, brief `_brief-look-s04.md`. Then slice 5. Slices 3 to 5 go to him as ONE set of pictures (D2, D3, D5, P2, P3 before and after) with one question; after his yes run the three end-to-end specs the plan names against 4174 and merge.
-- `admin-typing-policy`: slices 1 to 5 merged (`231e3b8`, `82ed582`, merge `2a66e08`). Slices 6 and 7: a subagent in tree `admin-policy` (brief `_brief-admin-see-and-end-screens.md`, report `admin-see-and-end-screens-report.md`, pictures `admin/`). Then: read the diff, look at the pictures, gate, merge, restart `deckterm-dev.service`, read the `[admin-policy]` line in its journal, `upkeep done --say` with a picture of the list, `announce`. Tell him with the result: root and the service account on a server read everything whatever DeckTerm does; sharing a terminal stays off (decided for him); and propose the folder question (design section 12, question 2) through `upkeep propose --requested`.
-- O1: fixed and merged (`a1de310`, `50c8141`, merge `5369ffd`). CI's `isolation-e2e` on that commit is its live proof.
+- Look, slice 2 (neutral colours): `feature/look-s02-neutrals` (`bb61ded`, tree `look-s02`), gate green, NOT merged: picture and question bf3954d9 sent 00:42 UTC. On `all`: merge into `dev`, push, `ack`, then `ack` da6e9d30. On `green`: put the green fill back on the primary button (tokens `--primary-fill*`, `--primary-ink`; the five extra buttons follow), gate, merge. On `no`: leave it unmerged and ask what to change. Slices 3 to 5 are stacked on it: after a change to slice 2, merge it into them. `dev` moved since (admin screens added rules to the Users section of `web/styles.css`): merge `dev` into the stack before its gate.
+- Look, slices 3 and 4: `feature/look-s03-ide` (`fce274d`), `feature/look-s04-chrome` (`82f84c2`); unit tests of each slice green, full gate not yet run. Slice 5 (the rest of the colours): subagent `a62063aadbc798338`, tree `look-s05`, brief `_brief-look-s05.md`. When it returns: read the diff, look at the pictures, settle its escalations, commit, run the full gate on the stack. Slices 3 to 5 go to him as ONE set of pictures (D2, D3, D5, P2, P3 before and after; no paths or amounts in a picture) with one question; after his yes run the end-to-end specs the plan names against 4174 and merge.
+- Installer, slice 1 (one start-up configuration check; a security slice): subagent `a089fa79ea89c7e1a`, tree `inst-s01` (`feature/inst-s01-startup-config`), brief `_brief-inst-s01.md`, report `inst-s01-report.md`. When it returns: read the diff and the table of refusals before and after (none may be lost), one Codex review as text only (put the admin screens commit `45eff1a` into the same review: it changed who gets the doctor's admin check), gate, merge. `codex-budget status` first: at 00:56 UTC the 5-hour window stood at 99 %.
+- `admin-typing-policy`: DONE on `dev` (slices 1 to 5: merge `2a66e08`; slices 6 and 7: `45eff1a`, merge `b0583d9`), `upkeep done` and `announce` at 01:27 UTC, milestone with a picture sent. The journal on `dev` reads `[admin-policy] sessions of other people, per administrator: tunnel=0; terminal grants on other people's terminals: 0`. Added by me on review: the doctor's `admin-see-and-end` check reaches only an actor that may see everything in Setup (it names the administrators), with a test.
+- O1: fixed and merged (`a1de310`, `50c8141`, merge `5369ffd`); CI on `d9ea2f8` passed `unit`, `smoke-e2e` and `isolation-e2e` (the live proof with real accounts).
 
 ## Relaunch command
 
@@ -118,7 +119,7 @@ Trees are under `/home/deploy/deckterm_wt/`. Briefs and reports are in the audit
 
 - Deploy lock (commit `900df17` on `dev`, 12 Dec 2026). Already live on GitHub: the environment `production` accepts `main` only, and holds the secret `DEPLOY_KNOWN_HOSTS` (this server's three host keys under the alias `deckterm-prod`). The hardened workflow needs that secret: it is there. After the promotion's deploy is green and production is checked live: run `~/.local/bin/deckterm-deploy-keys finish` (it checks that the environment holds all four secrets, that `main` has the new workflow and that the newest deploy is green and newer than the secrets, then deletes the three repository-level copies after he types "ano"). Until then a workflow on any branch can still read the repository-level copies: the lock is not complete. At the same promotion ask him about requiring `isolation-e2e` on `main` (the helper and the documents name it; the live rule still lists `unit` and `smoke-e2e`).
 
-- Admin rule (12 Dec 2026): production's database, read without writing, has two user rows: the owner, and a leftover admin row `anonymous` with a legacy identity. All five active sessions are the owner's, so he loses nothing; the start-up line will show that the `anonymous` row loses reach to five. Before the promotion decide with him what happens to that row (it may be what the deploy's health check signs in as: read `scripts/deploy_release.sh` first).
+- Admin rule (12 Dec 2026): production's database, read without writing, has two user rows: the owner, and a leftover admin row `anonymous` with a legacy identity. All five active sessions are the owner's, so he loses nothing; the start-up line gives the number per administrator and will show `anonymous=5` and 0 for him. The check after the promotion: every administrator who signs in shows 0 or was told first; a number on a leftover row nobody signs in with does not block, but settle that row first. Before the promotion decide with him what happens to that row (it may be what the deploy's health check signs in as: read `scripts/deploy_release.sh` first).
 - Broker (12 Dec 2026): the fix of O1 reaches a server only when `scripts/broker/install-broker.sh` runs there again as root. This host has the old copy installed under `/usr/local/lib/deckterm/`; it is harmless while per-user accounts are off. Reinstalling needs his word.
 
 ## The weekly sweep's list O (for me, no click needed)
@@ -198,6 +199,9 @@ All 15 proposals of the audit are approved (11 Dec) and taken by me. The exact w
 - **12 Dec 2026, 00:30 UTC. Look slice 1 and the company-server plan on `dev`.** Slice 1 (`9ea0134`, merge `b9018bd`): gate `tsc` 0, unit 0, 33 lines "0 fail"; the pixel comparison re-run by me gives 0 in all 11 pictures; no rule or script read any of the new token names before. The company-server plan (`2a047cc`, merge `d310f24`) was written by an Opus subagent from 16 Microsoft pages; I re-read nine of its claims against the pages (WebSocket support and its two limits, the 85 and 180 s time limit, the licence, the connector's `X-Forwarded-For`, Windows Server 2016, connector version 1.5.612.0, three settings, the consent change of 30 June 2026): all hold. Milestone note with the link sent 00:28 UTC. O6 of the sweep's list is not a defect (see the list).
 
 - **12 Dec 2026, 01:05 UTC. The admin rule (slices 1 to 5) and the broker fix on `dev`.** One Codex review, text only, of both diffs (`codex-review-admin-broker.txt`): the admin rule sound; P2 on the administrator's list (agent names from a fixed list, folder only as a plain label) and a note on the end notice, all fixed (`82ed582`); P1 on the broker (a root-owned empty directory could be moved into place between `mkdir` and the open), fixed by creating the folders after the privilege drop (`50c8141`); re-check: closed, nothing new (`codex-recheck-broker.txt`). Gates on the merged results: admin `tsc` 0, unit 0, 34 lines "0 fail"; broker the same. Two existing tests that asserted the replaced decision were changed on my decision (a member on another member's terminal now gets `foreign_person_terminal`; a legacy grant counts only on a terminal of no person). The count run read-only on both databases: development 0 and 0; production 5 sessions, all the owner's, seen from the leftover `anonymous` admin row (promotion checklist). Codex budget after the two calls: 27 % of the week, the 5-hour window at 99 %.
+
+- **12 Dec 2026, 01:30 UTC. The admin rule is complete on `dev` (slices 6 and 7).** `45eff1a`, merge `b0583d9`: the Sessions list in Settings, Users with one End action behind a confirmation in the row, the wording of a `foreign_person_terminal` refusal, counts per administrator in the start-up line, the audit row and the doctor check, and the rule in the security model, the product guide and the operations guide. Built by an Opus subagent; I read the whole diff and the nine screenshots. Added on review: the doctor's `admin-see-and-end` check reaches only an actor that may see everything in Setup, because it names the administrators (new test, red when the check goes to everyone). Gate 19: `tsc` 0, unit 0, 34 lines "0 fail". `deckterm-dev.service` restarted 01:25 UTC; its journal shows the per-administrator line with 0 and 0. No Codex call for these two slices alone: their diff rides with the installer slice's review. `upkeep done`, `announce` and a milestone with a picture sent 01:27 UTC. Decided for him and reported there: sharing a terminal stays off; with per-user accounts an administrator also stops at other people's home roots (design section 12). Installer slice 1 started (subagent, tree `inst-s01`).
+
 
 ## Traps
 

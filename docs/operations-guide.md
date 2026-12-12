@@ -323,8 +323,9 @@ start` leaked its server child onto the candidate port; that stale process
 DeckTerm enforces multiuser boundaries at the **application level**:
 
 - Each terminal session (`terminal_sessions`) is owned by a specific user identity resolved via Cloudflare Access (`sub`).
-- Attaching to a terminal session requires owner status or a matching `terminal.attach` scoped grant.
-- Writing to a terminal session (sending input) requires owner status or a matching `terminal.write` scoped grant.
+- Attaching to a terminal session requires being its owner. A `terminal.attach` scoped grant counts only on a session that belongs to no person (its recorded owner has no user row); on another person's session it is ignored.
+- Writing to a terminal session (sending input) follows the same rule with `terminal.write`.
+- The roles `owner` and `admin` see everyone's sessions in Settings, Users and can end one, but cannot open, read or type into another person's session (`docs/plans/2026-12-12-admin-see-and-end-design.md`).
 
 ### OS-Level Isolation Disclaimer
 

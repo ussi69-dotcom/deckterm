@@ -21,7 +21,10 @@ export type ForeignSessionCount = {
 };
 
 export type AdminPolicyCounts = {
+  /** Distinct sessions of other people (the audit row's total). */
   foreignSessions: number;
+  /** Per enabled owner or admin (user id): sessions of other people. */
+  perAdmin: Record<string, number>;
   ignoredGrants: number;
 };
 
@@ -109,19 +112,41 @@ export function countIgnoredTerminalGrants(db: Database): number {
   return row?.c ?? 0;
 }
 
-/** Both counts of the start-up line, audit row and doctor check. */
+/** The counts of the start-up line, audit row and doctor check. */
 export function countAdminPolicy(
   db: Database,
   liveTerminals: LiveTerminalRef[] = [],
 ): AdminPolicyCounts {
+  const sessions = countForeignPersonSessions(db, liveTerminals);
   return {
-    foreignSessions: countForeignPersonSessions(db, liveTerminals).total,
+    foreignSessions: sessions.total,
+    perAdmin: sessions.perAdmin,
     ignoredGrants: countIgnoredTerminalGrants(db),
   };
 }
 
-export function formatAdminPolicyCounts(counts: AdminPolicyCounts): string {
-  return `sessions of other people: ${counts.foreignSessions}; terminal grants on other people's terminals: ${counts.ignoredGrants}`;
+/**
+ * The counts in words, per administrator: a total alone misleads when a
+ * leftover admin row sits beside the owner (the owner's own sessions are
+ * "other people's" for that row). Pairs are in user id order and name each
+ * administrator by user id, or by display name and user id when `names`
+ * has one; never by e-mail address.
+ */
+export function formatAdminPolicyCounts(
+  counts: Pick<AdminPolicyCounts, "perAdmin" | "ignoredGrants">,
+  names: Record<string, string | null | undefined> = {},
+): string {
+  const ids = Object.keys(counts.perAdmin ?? {}).sort();
+  const pairs = ids.length
+    ? ids
+        .map((id) => {
+          const name = names[id];
+          const label = name ? `${name} (${id})` : id;
+          return `${label}=${counts.perAdmin[id]}`;
+        })
+        .join(", ")
+    : "none";
+  return `sessions of other people, per administrator: ${pairs}; terminal grants on other people's terminals: ${counts.ignoredGrants}`;
 }
 
 /** The start-up journal line. */
@@ -132,15 +157,20 @@ export function adminPolicyBootLine(counts: AdminPolicyCounts): string {
 /**
  * Doctor check `admin-see-and-end` (design section 6): ok when both counts
  * are 0, or when isolation is on with more than one person (the rule is the
- * intended state there); a warning naming both counts otherwise.
+ * intended state there); a warning naming the counts otherwise. The message
+ * lists the numbers per administrator with display names; `raw` keeps the
+ * user ids only, like the start-up line.
  */
 export function evaluateAdminPolicyCheck(input: {
   foreignSessions: number;
+  perAdmin: Record<string, number>;
   ignoredGrants: number;
   isolation: boolean;
   personCount: number;
+  names?: Record<string, string | null | undefined>;
 }): DoctorCheck {
-  const counts = formatAdminPolicyCounts(input);
+  const counts = formatAdminPolicyCounts(input, input.names);
+  const raw = formatAdminPolicyCounts(input);
   const zero = input.foreignSessions === 0 && input.ignoredGrants === 0;
   const intended = input.isolation && input.personCount > 1;
   if (zero || intended) {
@@ -148,7 +178,7 @@ export function evaluateAdminPolicyCheck(input: {
       id: "admin-see-and-end",
       status: "ok",
       message: `Administrators see and end other people's sessions but do not open them (${counts}).`,
-      raw: counts,
+      raw,
       source: "config",
     };
   }
@@ -156,7 +186,7 @@ export function evaluateAdminPolicyCheck(input: {
     id: "admin-see-and-end",
     status: "warning",
     message: `Administrators can no longer open or type into other people's sessions; find out whose these are (${counts}).`,
-    raw: counts,
+    raw,
     source: "config",
   };
 }

@@ -243,9 +243,13 @@ The last row is the only real risk, and it can only arise once identities are li
 - **Start-up log line** (and one audit row `policy.admin_see_and_end`): for each enabled owner or admin, how many
   live or recorded-active sessions belong to another existing person, and how many terminal grants would stop
   counting. Pattern: `announceTrustedTeamAtBoot` (`server.ts:1885-1903`).
-  Example: `[admin-policy] sessions of other people: 0; terminal grants on other people's terminals: 0`.
+  Example: `[admin-policy] sessions of other people, per administrator: <user id>=0, <user id>=5; terminal grants on
+  other people's terminals: 0` (user ids, never e-mail addresses; the audit row keeps the totals and the same
+  per-administrator map, and the doctor check lists the pairs with display names). A total alone misleads when a
+  leftover admin row sits beside the owner.
 - **Doctor check** `admin-see-and-end` in `backend/onboarding-doctor.ts`: "ok" when both counts are 0 or isolation
-  is on with more than one person; a warning naming the counts otherwise.
+  is on with more than one person; a warning naming the counts otherwise. Only an actor that may see everything in
+  Setup (owner, admin, or anyone before bootstrap) gets this check: it names the administrators.
 - **Promotion checklist line** for the operator's handoff "Before a promotion to main": "Before the admin rule
   reaches production: the start-up line `[admin-policy]` on dev and production shows 0 sessions of other people.
   If not, find out whose they are before promoting."
@@ -352,7 +356,9 @@ The actor is always the caller's canonical id, as today (`server.ts:2607-2622`).
   their Resume data and is told who ended the session) are taken as written.
 - Question 1 is a fact to tell the owner with the result, not a choice: root and the service account read
   everything, whatever DeckTerm does.
-- Question 2 goes to the owner as its own proposal; nothing in this slice depends on it.
+- Question 2 is decided for now and reported back to the owner with the result (12 December 2026): an administrator's
+  role stops at other people's home roots, as it does at their terminals. It is its own small slice, built with the
+  isolation plan; nothing in this slice depends on it, and he can change it.
 - Question 3 is decided for now and reported back to the owner: sharing stays off (nobody uses it, no screen offers
   it); it returns as design 5 option B when he asks for it.
 
