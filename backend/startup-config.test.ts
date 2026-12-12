@@ -266,3 +266,64 @@ test("a host is shown only when it is one line of host characters; the tunnel re
   expect(JSON.stringify(problems)).not.toContain("fake-token-zz93");
   expect(problems.filter((p) => p.level === "error").map((p) => p.key)).toEqual(["HOST"]);
 });
+
+// Installer plan slice 9: the tmux version, gathered by start-up's caller
+// (backend/server.ts) and passed in as a fact, so the check stays pure.
+describe("validateStartupConfig: the tmux version (TMUX_BACKEND=1)", () => {
+  const DEV = { DECKTERM_RUNTIME_ENV: "development", TMUX_BACKEND: "1" };
+  const answered = (output: string) => ({ client: { status: "answered" as const, output }, server: null });
+  const withTmux = (env: Record<string, string>, tmux: Parameters<typeof validateStartupConfig>[1]["tmux"]) =>
+    validateStartupConfig(env, { ...LOOPBACK, tmux });
+
+  test("a tmux older than 3.4 is one refusal line with the version found, the minimum and the fix", () => {
+    const found = withTmux(DEV, answered("tmux 3.2\n"));
+    expect(found).toHaveLength(1);
+    expect(found[0].level).toBe("error");
+    expect(found[0].key).toBe("PATH");
+    expect(found[0].problem).toContain("tmux 3.2 is older than 3.4");
+    expect(found[0].fix).toContain("first on the service's PATH");
+    expect(withTmux(DEV, answered("tmux 3.3a"))[0].problem).toContain("tmux 3.3a is older than 3.4");
+    // 3.4, 3.8a and next-3.9 pass; tmux missing and no fact (the doctors) add
+    // nothing; with TMUX_BACKEND off the version does not matter.
+    for (const ok of ["tmux 3.4", "tmux 3.8a", "tmux next-3.9"]) expect(withTmux(DEV, answered(ok))).toEqual([]);
+    expect(withTmux(DEV, { client: { status: "missing" }, server: null })).toEqual([]);
+    expect(validateStartupConfig(DEV, LOOPBACK)).toEqual([]);
+    expect(withTmux({ DECKTERM_RUNTIME_ENV: "development" }, answered("tmux 3.2"))).toEqual([]);
+  });
+
+  test("it joins the other problems: every problem at once", () => {
+    const found = withTmux({ ...DEV, DECKTERM_RUNTIME_ENV: "", CF_ACCESS_REQUIRED: "1" }, answered("tmux 3.2"))
+      .filter((p) => p.level === "error")
+      .map((p) => p.key)
+      .sort();
+    expect(found).toEqual(["CF_ACCESS_AUD", "CF_ACCESS_TEAM_NAME", "PATH", "TRUSTED_ORIGINS"]);
+  });
+
+  test("unreadable output or a tmux that does not answer is a warning, never a refusal", () => {
+    const garbage = withTmux(DEV, answered("tmux master"));
+    expect(garbage).toHaveLength(1);
+    expect(garbage[0].level).toBe("warning");
+    expect(garbage[0].problem).toContain("could not be read");
+    const hung = withTmux(DEV, { client: { status: "no_answer" }, server: null });
+    expect(hung).toHaveLength(1);
+    expect(hung[0].level).toBe("warning");
+    expect(hung[0].problem).toContain("did not answer");
+  });
+
+  test("a client/server version split is a warning, not a refusal", () => {
+    const found = withTmux(DEV, {
+      client: { status: "answered", output: "tmux 3.8" },
+      server: { status: "answered", version: "3.4" },
+    });
+    expect(found).toHaveLength(1);
+    expect(found[0].level).toBe("warning");
+    expect(found[0].problem).toContain("tmux 3.4");
+    expect(found[0].problem).toContain("tmux 3.8");
+    expect(
+      withTmux(DEV, { client: { status: "answered", output: "tmux 3.8" }, server: { status: "unreachable" } })[0].level,
+    ).toBe("warning");
+    expect(
+      withTmux(DEV, { client: { status: "answered", output: "tmux 3.8" }, server: { status: "answered", version: "3.8" } }),
+    ).toEqual([]);
+  });
+});

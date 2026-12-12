@@ -10,9 +10,6 @@
 
 import type { StartupProblem } from "./startup-config";
 
-/** The oldest tmux DeckTerm supports (Ubuntu 24.04's version). */
-export const TMUX_MINIMUM = { major: 3, minor: 4 } as const;
-
 /** One configuration problem from validateStartupConfig as a doctor line
  *  (without the OK/WARN/FAIL prefix). */
 export function problemMessage(problem: StartupProblem): string {
@@ -46,38 +43,7 @@ export function settingPresence(value: string | undefined): SettingPresence {
   return isPlaceholderValue(value) ? "placeholder" : "present";
 }
 
-export type TmuxVersion = { major: number; minor: number; text: string };
-
-/** Reads the output of `tmux -V`: "tmux 3.4", "tmux 3.8a", "tmux next-3.9".
- *  Anything else (for example "tmux master") is null: unknown. */
-export function parseTmuxVersion(output: string): TmuxVersion | null {
-  const match = /^tmux\s+(?:next-)?(\d+)\.(\d+)([a-z]?)\s*$/.exec(output.trim());
-  if (!match) return null;
-  return {
-    major: Number(match[1]),
-    minor: Number(match[2]),
-    text: `${match[1]}.${match[2]}${match[3] || ""}`,
-  };
-}
-
 export type DoctorVerdict = { status: "ok" | "warning" | "failed"; message: string };
-
-/** The verdict on the tmux the service would start; null when the version
- *  could not be read (the caller decides whether that is worth a line). */
-export function tmuxVersionVerdict(output: string): DoctorVerdict | null {
-  const version = parseTmuxVersion(output);
-  if (!version) return null;
-  const minimum = `${TMUX_MINIMUM.major}.${TMUX_MINIMUM.minor}`;
-  const old =
-    version.major < TMUX_MINIMUM.major ||
-    (version.major === TMUX_MINIMUM.major && version.minor < TMUX_MINIMUM.minor);
-  return old
-    ? {
-        status: "failed",
-        message: `tmux ${version.text} is older than ${minimum}, the oldest version DeckTerm supports; install tmux ${minimum} or newer first on the service's PATH`,
-      }
-    : { status: "ok", message: `tmux ${version.text} meets the minimum ${minimum}` };
-}
 
 /** The verdict on the Bun that runs the doctor, against the version the
  *  release pins in .bun-version (the installer requires exactly that one in

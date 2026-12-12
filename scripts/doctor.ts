@@ -44,8 +44,14 @@ import {
   portDiffersMessage,
   problemMessage,
   settingPresence,
-  tmuxVersionVerdict,
 } from "../backend/doctor-rules";
+import {
+  askTmuxServerVersion,
+  parseTmuxVersion,
+  tmuxSplitMessage,
+  tmuxVersionVerdict,
+} from "../backend/tmux-version";
+import { getTmuxSocketPath, resolveTmuxSessionNamespace } from "../backend/tmux-session-names";
 import { RUNTIME_FILE, readRuntimeFile } from "../backend/services/runtime-file";
 
 const USAGE = "usage: bash scripts/doctor.sh [settings-file]";
@@ -214,6 +220,11 @@ if (mode === "direct") {
   warn("direct publishing exposes the Bun app port; prefer a cloudflare-* or nginx mode");
 }
 
+// The state folder (the server's default when the settings name none): it
+// holds the tmux socket and runtime.json.
+const stateDirFromSettings = values.DECKTERM_STATE_DIR?.trim();
+const stateDir = stateDirFromSettings || join(values.HOME || homedir(), ".deckterm");
+
 // --- tmux, from the PATH the service gets ---------------------------------
 if (values.TMUX_BACKEND === "1") {
   const tmux = await findOnPath("tmux", values.PATH);
@@ -223,10 +234,31 @@ if (values.TMUX_BACKEND === "1") {
       "tmux version was not checked: tmux was found through the PATH the settings file sets, and the doctor does not run programs found that way",
     );
   } else {
-    const verdict = tmuxVersionVerdict(await commandOutput(tmux, ["-V"], ownPath));
+    const versionOutput = await commandOutput(tmux, ["-V"], ownPath);
+    const verdict = tmuxVersionVerdict(versionOutput);
     if (!verdict) warn("could not read the tmux version (tmux -V printed something unexpected); DeckTerm needs tmux 3.4 or newer");
     else if (verdict.status === "failed") fail(verdict.message);
     else ok(verdict.message);
+    // A tmux server already running on DeckTerm's own socket with another
+    // version (installer plan slice 9). It is only asked, never touched.
+    const clientVersion = parseTmuxVersion(versionOutput);
+    if (clientVersion) {
+      const split = tmuxSplitMessage(
+        clientVersion,
+        await askTmuxServerVersion({
+          binary: tmux,
+          socketPath: getTmuxSocketPath({
+            namespace: resolveTmuxSessionNamespace({
+              namespace: values.TMUX_SESSION_NAMESPACE,
+              port: values.PORT,
+            }),
+            stateDir,
+          }),
+          env: { PATH: ownPath },
+        }),
+      );
+      if (split) warn(split);
+    }
   }
 } else {
   warn(TMUX_BACKEND_OFF_MESSAGE);
@@ -255,8 +287,6 @@ for (const [index, root] of roots.entries()) {
 }
 
 // --- The running server, only through runtime.json ------------------------
-const stateDirFromSettings = values.DECKTERM_STATE_DIR?.trim();
-const stateDir = stateDirFromSettings || join(values.HOME || homedir(), ".deckterm");
 console.log(
   `state_folder=${stateDirFromSettings ? "from DECKTERM_STATE_DIR" : "default (~/.deckterm)"}`,
 );

@@ -196,6 +196,36 @@ compatibility — prefer the explicit name in new installs.) The Setup doctor
 uses that value to check the expected binary, auth, and bind-address
 requirements.
 
+### 2.3 Supported tmux versions
+
+DeckTerm keeps every terminal inside tmux (`TMUX_BACKEND=1`) and needs **tmux
+3.4 or newer**. Ubuntu 24.04 ships 3.4 (`apt-get install tmux`), which is
+enough. Ubuntu 22.04 ships 3.2a: with `TMUX_BACKEND=1` DeckTerm refuses to
+start on it and says which tmux it found and the minimum. Start-up, the
+command-line doctor (`bash scripts/doctor.sh`) and the Setup panel all ask the
+first `tmux` on the service's `PATH`, the same one the server runs.
+
+**One version per instance.** A tmux client of one version cannot reliably talk
+to a tmux server of another: a 3.4 client fails against a 3.8 server, and a 3.8
+client cannot attach to a 3.4 server. DeckTerm attaches on every terminal open,
+so when a tmux server is already running on DeckTerm's socket with another
+version than the first `tmux` on the service's `PATH`, the doctor and the
+Setup panel show one warning naming both versions, and start-up writes the same
+warning to the log (it still starts: the sessions in that server keep
+running). To fix it, stop that tmux server before switching versions (its
+sessions end), or put the matching tmux first on the service's `PATH`.
+
+**Optional: a newer tmux without root.** `scripts/build-tmux.sh` builds the
+pinned tmux release (3.8) into `~/opt/tmux-3.8` as the service account. It
+checks the release archive's SHA-256 against the value pinned in the script
+before unpacking, lists missing build tools with their package names instead
+of installing them, and prints the systemd drop-in that puts the new tmux
+first on the service's `PATH`; it writes no drop-in and restarts nothing.
+
+```bash
+bash scripts/build-tmux.sh            # or --prefix <absolute folder>
+```
+
 ## 3. Firewall
 
 Recommended public firewall:

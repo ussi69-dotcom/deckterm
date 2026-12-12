@@ -51,7 +51,8 @@ import {
   validateStartupConfig,
   type StartupProblem,
 } from "../backend/startup-config";
-import { SECRET_NAME_PATTERN, TMUX_MINIMUM, isPlaceholderValue, parseTmuxVersion } from "../backend/doctor-rules";
+import { SECRET_NAME_PATTERN, isPlaceholderValue } from "../backend/doctor-rules";
+import { TMUX_MINIMUM, isBelowTmuxMinimum, parseTmuxVersion } from "../backend/tmux-version";
 
 // ── Fixed names ──────────────────────────────────────────────────────────
 
@@ -411,7 +412,7 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
     const version = parseTmuxVersion(facts.tmux.versionOutput);
     const minimum = TMUX_MINIMUM.major + "." + TMUX_MINIMUM.minor;
     if (!version) refuse("tmux -V printed something unexpected; DeckTerm needs tmux " + minimum + " or newer");
-    else if (version.major < TMUX_MINIMUM.major || (version.major === TMUX_MINIMUM.major && version.minor < TMUX_MINIMUM.minor)) {
+    else if (isBelowTmuxMinimum(version)) {
       refuse("tmux " + version.text + " is older than " + minimum + ", the oldest version DeckTerm supports");
     }
   }

@@ -27,6 +27,7 @@ import {
   StartupConfigError,
   validateStartupConfig,
 } from "./startup-config";
+import { gatherTmuxFacts } from "./tmux-version";
 import {
   browserRequestAllowed,
   configuredBrowserBoundary,
@@ -8453,6 +8454,7 @@ export function createWebApp() {
     );
     const report = await runOnboardingDoctor({
       runtime: getBoundRuntime(),
+      tmuxSocketPath: TMUX_BACKEND ? TMUX_SOCKET_PATH : undefined,
       extraChecks: [
         ...((await callerIsAdministrator(c))
           ? [adminPolicyDoctorCheck(await getFoundationState())]
@@ -13278,6 +13280,18 @@ async function startOwnedWebServer(
   // unknown publish mode, no sign-in source outside development). The
   // Cloudflare and origin values are the ones this module captured at import,
   // which the request middleware uses.
+  //
+  // Installer plan slice 9: the tmux version is a fact gathered here, so the
+  // check itself stays pure. It asks the tmux this server will run (the first
+  // tmux on PATH, with the environment the backend gives tmux) and, when one
+  // is running, the tmux server on this instance's own socket; both with a
+  // short timeout, and neither starts a server.
+  const tmuxFacts = TMUX_BACKEND
+    ? await gatherTmuxFacts({
+        env: sanitizeTerminalEnv(process.env),
+        socketPath: TMUX_SOCKET_PATH,
+      })
+    : null;
   const configProblems = validateStartupConfig(
     {
       ...process.env,
@@ -13286,7 +13300,7 @@ async function startOwnedWebServer(
       CF_ACCESS_AUD,
       TRUSTED_ORIGINS: TRUSTED_ORIGINS.join(","),
     },
-    { host, port },
+    { host, port, tmux: tmuxFacts },
   );
   const configWarnings = configProblems.filter((p) => p.level === "warning");
   if (configWarnings.length > 0)

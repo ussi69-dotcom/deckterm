@@ -20,8 +20,13 @@ import {
   multiLineValueMessage,
   portDiffersMessage,
   problemMessage,
-  tmuxVersionVerdict,
 } from "./doctor-rules";
+import {
+  askTmuxServerVersion,
+  parseTmuxVersion,
+  tmuxSplitMessage,
+  tmuxVersionVerdict,
+} from "./tmux-version";
 
 // The settings file is read and written only through backend/env-file.ts
 // (systemd's rules, as data). Kept as an export for existing importers.
@@ -161,6 +166,9 @@ type RunDoctorOptions = {
   extraChecks?: DoctorCheck[];
   /** The address the running server is bound to (backend/services/runtime-file.ts). */
   runtime?: { host: string; port: number } | null;
+  /** This server's own tmux socket (TMUX_BACKEND=1 only): the running tmux
+   *  server there is asked for its version to warn about a version split. */
+  tmuxSocketPath?: string;
 };
 
 type ApplyOnboardingOptions = RunDoctorOptions & {
@@ -428,11 +436,13 @@ async function buildDeploymentChecks({
   env,
   lifecycle,
   needrestartConfigDir,
+  tmuxSocketPath,
 }: {
   config: DoctorConfig;
   env: NodeJS.ProcessEnv;
   lifecycle: ServiceLifecycle | null;
   needrestartConfigDir?: string;
+  tmuxSocketPath?: string;
 }): Promise<DoctorCheck[]> {
   const checks: DoctorCheck[] = [];
   const proxyMode =
@@ -481,11 +491,27 @@ async function buildDeploymentChecks({
     // The version the service would start (same rule as the command-line
     // doctor). An unreadable version adds no line here.
     const tmuxPath = tmuxAvailable ? await commandPath("tmux", env) : null;
-    const verdict = tmuxPath
-      ? tmuxVersionVerdict(await commandOutput(tmuxPath, ["-V"], env))
-      : null;
+    const versionOutput = tmuxPath
+      ? await commandOutput(tmuxPath, ["-V"], env)
+      : "";
+    const verdict = tmuxPath ? tmuxVersionVerdict(versionOutput) : null;
     if (verdict) {
       checks.push(createConfigCheck(verdict.status, verdict.message));
+    }
+    // A tmux server already running on this server's socket with another
+    // version (installer plan slice 9): one warning line, the same text the
+    // command-line doctor prints. It only asks; it never touches the server.
+    const clientVersion = parseTmuxVersion(versionOutput);
+    if (tmuxPath && clientVersion && tmuxSocketPath) {
+      const split = tmuxSplitMessage(
+        clientVersion,
+        await askTmuxServerVersion({
+          binary: tmuxPath,
+          socketPath: tmuxSocketPath,
+          env: { PATH: env.PATH || "" },
+        }),
+      );
+      if (split) checks.push(createConfigCheck("warning", split));
     }
   } else {
     checks.push(createConfigCheck("warning", TMUX_BACKEND_OFF_MESSAGE));
@@ -1330,6 +1356,7 @@ export async function runOnboardingDoctor(
       env,
       lifecycle,
       needrestartConfigDir: options.needrestartConfigDir,
+      tmuxSocketPath: options.tmuxSocketPath,
     })),
   ].filter((check) => !scriptIds.has(check.id));
   checks = [...checks, ...ownChecks, ...(options.extraChecks ?? [])];
