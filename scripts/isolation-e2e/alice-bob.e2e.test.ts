@@ -922,6 +922,74 @@ describe("restart", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 18a · An attach client that dies is a detach (isolation plan slice I8).
+// The tmux client the broker runs as dtalice is killed while her session
+// lives on in her own tmux server; the row stays active and the server
+// re-attaches.
+// ---------------------------------------------------------------------------
+describe("attach exit under isolation", () => {
+  test("killing alice's attach client keeps her row active; the server re-attaches and the same shell answers", async () => {
+    const sudo = (...args: string[]) =>
+      execFileSync("sudo", ["-n", ...args], { encoding: "utf8" });
+    const res = await createTerminal(PERSONAS.alice, ALICE_HOME);
+    expect(res.status).toBe(200);
+    const id = (await res.json()).id as string;
+    const where = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        id,
+        "echo \"SOCK=${TMUX%%,*} NAME=$(tmux display-message -p '#S') PID=$$\"",
+      ),
+    );
+    const found = where.match(/SOCK=(\/\S+) NAME=(\S+) PID=(\d+)/);
+    expect(found).not.toBeNull();
+    const [, sock, name, pid] = found!;
+    // The attach clients of that session in alice's own tmux server.
+    const clients = () => {
+      try {
+        return sudo("-u", "dtalice", "tmux", "-S", sock, "list-clients", "-t", name, "-F", "#{client_pid}")
+          .split("\n")
+          .map((line) => Number.parseInt(line, 10))
+          .filter((n) => n > 0);
+      } catch {
+        return [];
+      }
+    };
+    const first = clients();
+    expect(first).toHaveLength(1);
+
+    sudo("kill", "-KILL", String(first[0]));
+
+    // With no browser attached, the server re-attaches by itself (first
+    // retry after about 1 s): one new client, not the killed one.
+    let now = clients();
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline && !(now.length === 1 && now[0] !== first[0])) {
+      await new Promise((r) => setTimeout(r, 250));
+      now = clients();
+    }
+    expect(now).toHaveLength(1);
+    expect(now[0]).not.toBe(first[0]);
+    expect(
+      h.readDb("SELECT status FROM terminal_sessions WHERE id = ?", id)[0]?.status,
+    ).toBe("active");
+    // The re-attach went through the adoption decision (its allow row), and
+    // nothing ended the row.
+    expect(
+      h.readAudit("resource_id = ? AND reason = 'isolation_reconcile_adopted'", id).length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(
+      h.readAudit("resource_id = ? AND action = 'session.reconcile_denied'", id),
+    ).toEqual([]);
+    // The same shell answers on a new connection.
+    const after = stripAnsi(
+      await h.runInTerminal(PERSONAS.alice, id, 'echo "AGAIN PID=$$"'),
+    );
+    expect(after).toContain(`AGAIN PID=${pid}`);
+  }, 90000);
+});
+
+// ---------------------------------------------------------------------------
 // 18b · Restart: verified sessions are adopted (isolation plan slice I7).
 // After a restart DeckTerm gives a session back only when the person, the
 // mapping, the account and the tmux session in the broker's own server all
@@ -1024,15 +1092,19 @@ describe("restart: adoption", () => {
       // In a few seconds, from inside his own scope, bob replaces the server
       // DeckTerm's broker started with one of his own, under the same session
       // name. DeckTerm is stopped by then, so nothing sees the attach end.
+      // A new-session sent right after kill-server can still reach the dying
+      // server and fail, so it is retried (20 tries, 0.5 s apart). What the
+      // script prints goes to a file in bob's home, read when it fails.
+      const replaceLog = `${BOB_HOME}/replace-server.log`;
       await h.runInTerminal(
         PERSONAS.bob,
         id,
-        `setsid nohup sh -c 'sleep 10; tmux -S "$0" kill-server; tmux -S "$0" new-session -d -s "$1" sleep 3600' '${sock}' '${name}' >/dev/null 2>&1 </dev/null &`,
+        `setsid nohup sh -c 'sleep 10; tmux -S "$0" kill-server; i=0; until tmux -S "$0" new-session -d -s "$1" sleep 3600; do i=$((i+1)); echo "new-session failed (try $i)"; if [ "$i" -ge 20 ]; then echo "giving up"; exit 1; fi; sleep 0.5; done; echo "replaced after $i failed tries"' '${sock}' '${name}' >${replaceLog} 2>&1 </dev/null &`,
       );
       await h.restart(async () => {
         // The broker's server ran bob's shell in that session; the server bob
         // started himself runs `sleep` there.
-        const deadline = Date.now() + 30_000;
+        const deadline = Date.now() + 40_000;
         let replaced = false;
         while (Date.now() < deadline && !replaced) {
           await new Promise((r) => setTimeout(r, 500));
@@ -1054,7 +1126,17 @@ describe("restart: adoption", () => {
             replaced = false;
           }
         }
-        expect(replaced).toBe(true);
+        if (!replaced) {
+          let printed: string;
+          try {
+            printed = sudo("cat", replaceLog);
+          } catch (err) {
+            printed = `(could not read ${replaceLog}: ${err instanceof Error ? err.message : err})`;
+          }
+          throw new Error(
+            `bob's own server never ran sleep in ${name}; his script printed:\n${printed}`,
+          );
+        }
       });
       expect(rowStatus(id)).toBe("ended");
       expect(adoptionRows(id)).toEqual([

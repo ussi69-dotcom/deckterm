@@ -9,6 +9,16 @@
 // script made never moves that time. The header grants nothing; the server
 // uses it only to decide whether to extend the idle time.
 //
+// The minute is measured on two clocks: the wall clock (it keeps counting
+// while the computer sleeps, but can be set) and the monotonic clock (it
+// cannot be set, but may stand still during sleep). Input counts as recent
+// only when both say "within the minute" and they agree with each other to
+// within five seconds. So a clock that was set, a computer that slept, or
+// both together, never turn a poll into activity; the next real input counts
+// again at once. What no browser clock can show is time that neither clock
+// saw pass (a sleep and a correction that cancel out to within those five
+// seconds).
+//
 // A 401 answer with reason "signin_required" (the sign-in session has ended)
 // is announced once per answer as the window event "deckterm:signin-required";
 // app.js turns it into one "Sign in again" notice. Nothing here reads, copies
@@ -16,24 +26,44 @@
 (function () {
   const ACTIVITY_HEADER = "X-DeckTerm-Active";
   const ACTIVITY_WINDOW_MS = 60_000;
+  const CLOCK_AGREEMENT_MS = 5_000;
   const SIGNIN_REQUIRED_EVENT = "deckterm:signin-required";
   const TRUSTED_INPUT_EVENTS = ["keydown", "pointerdown", "touchstart"];
 
-  function installApiClient(win, loc, now = () => Date.now()) {
+  // `clocks` is for tests: one function (both clocks), or { wall, mono }.
+  function installApiClient(win, loc, clocks) {
     const nativeFetch = win.fetch.bind(win);
-    let lastTrustedInputAt = null;
+    const wall =
+      typeof clocks === "function" ? clocks : clocks?.wall || (() => Date.now());
+    const mono =
+      typeof clocks === "function"
+        ? clocks
+        : clocks?.mono ||
+          (() => (win.performance ? win.performance.now() : Date.now()));
+    let lastTrustedInput = null;
 
     const noteInput = (event) => {
       // Only the browser sets isTrusted; dispatchEvent from a script cannot.
-      if (event && event.isTrusted === true) lastTrustedInputAt = now();
+      if (event && event.isTrusted === true) {
+        lastTrustedInput = { wall: wall(), mono: mono() };
+      }
     };
     for (const type of TRUSTED_INPUT_EVENTS) {
       win.addEventListener(type, noteInput, { capture: true, passive: true });
     }
 
-    const recentlyActive = () =>
-      lastTrustedInputAt !== null &&
-      now() - lastTrustedInputAt <= ACTIVITY_WINDOW_MS;
+    const withinWindow = (elapsed) =>
+      elapsed >= 0 && elapsed <= ACTIVITY_WINDOW_MS;
+    const recentlyActive = () => {
+      if (lastTrustedInput === null) return false;
+      const byWall = wall() - lastTrustedInput.wall;
+      const byMono = mono() - lastTrustedInput.mono;
+      return (
+        withinWindow(byWall) &&
+        withinWindow(byMono) &&
+        Math.abs(byWall - byMono) <= CLOCK_AGREEMENT_MS
+      );
+    };
 
     const announceSignInRequired = (response) => {
       if (!response || response.status !== 401) return;

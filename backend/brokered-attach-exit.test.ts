@@ -1,0 +1,1086 @@
+import { ApiRequest as Request } from "./test-support/api-request";
+import { afterAll, beforeAll, describe, expect, mock, spyOn, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  bootstrapFirstAdmin,
+  createInvitedUser,
+  createOsMapping,
+  getOsMappingVersion,
+  initializeFoundationState,
+  recordBrokeredSessionBinding,
+  recordTerminalSession,
+  setUserDisabled,
+} from "./services/foundation-state";
+import { buildTmuxSessionName } from "./tmux-session-names";
+
+/**
+ * Isolation plan slice I8 (design 5.6): under isolation, the attach client of
+ * a brokered terminal (the tmux client the broker runs as the person's own
+ * Unix account) can die while the tmux session in that account's own server
+ * lives on. That is a detach, as it is without isolation
+ * (attach-exit-liveness.test.ts): the row ends only when the person's own
+ * server proves the session gone; otherwise the row stays active and the
+ * server re-attaches through the restore of slice I7, which judges the row
+ * again by the adoption decision. The shared tmux server is never asked, and
+ * during shutdown nothing is ended or re-attached.
+ *
+ * Foundation-bearing and loads the server, so this file runs as its own
+ * chained `bun test` call in test:unit. The broker client is mocked for the
+ * whole file (the mock is process-wide): no test reaches the real broker. An
+ * attach client "dies" when a test calls the exit callback the server handed
+ * to the mocked spawn, as the real process would on a signal.
+ */
+
+const realBrokerClient = await import("./services/broker-client");
+const SESSION_CREATED_FORMAT = "#{session_name}\t#{session_created}\t#{pid}";
+// The format of BrokeredTmuxBackend.sessionLiveness: the liveness probe.
+const LIVENESS_FORMAT = "#{pid}\t#{session_name}";
+type ExecCall = { uid: number; session: string; profileArgs: string[] };
+type SpawnCall = {
+  uid: number;
+  profileArgs: string[];
+  proc: { pid: number; kill: () => void };
+  onExit?: (proc: unknown, exitCode: number | null, signalCode?: number | null) => void;
+  exited: boolean;
+  at: number;
+};
+const execCalls: Array<ExecCall & { at: number }> = [];
+const spawnCalls: SpawnCall[] = [];
+const killCalls: unknown[] = [];
+const verifyCalls: Array<{ uid: number; at: number }> = [];
+// Per uid, the person's own tmux server as the broker sees it. verify null:
+// no usable answer (as after a timeout); "defer": the answer comes when the
+// test gives it.
+type OwnServer = {
+  verify: unknown;
+  pid: number;
+  sessions: Map<string, number>;
+};
+const servers = new Map<number, OwnServer>();
+const deferredVerify = new Map<number, Array<(answer: unknown) => void>>();
+// Per brokerKill target (JSON): its exit code, or "defer" (answers when the
+// test says so). Default 0, a proven stop.
+const killAnswers = new Map<string, number | "defer">();
+const deferredKills = new Map<string, Array<(code: number) => void>>();
+// Per uid: how many of the next verify-server calls are held ("defer") whatever
+// the server's own answer is.
+const deferNextVerify = new Map<number, number>();
+// Broker exec calls the test holds until it releases them (then answered as
+// usual).
+type ExecHold = {
+  match: (call: ExecCall) => boolean;
+  left: number;
+  waiting: Array<() => void>;
+};
+const execHolds: ExecHold[] = [];
+function holdExec(match: ExecHold["match"]): ExecHold {
+  const hold = { match, left: 1, waiting: [] as Array<() => void> };
+  execHolds.push(hold);
+  return hold;
+}
+let nextPid = 7000;
+
+mock.module("./services/broker-client", () => ({
+  ...realBrokerClient,
+  // The handshake does not run in tests; the server is told the broker speaks
+  // protocol 3, as an installed broker of this release does.
+  brokerSpeaksServerProof: () => true,
+  brokerVerifyServer: async (uid: number) => {
+    verifyCalls.push({ uid, at: Date.now() });
+    const server = servers.get(uid);
+    const heldNext = deferNextVerify.get(uid) ?? 0;
+    if (heldNext > 0) deferNextVerify.set(uid, heldNext - 1);
+    if (server?.verify === "defer" || heldNext > 0) {
+      return new Promise((resolve) => {
+        const waiting = deferredVerify.get(uid) ?? [];
+        waiting.push(resolve);
+        deferredVerify.set(uid, waiting);
+      });
+    }
+    return server?.verify ?? null;
+  },
+  brokerExec: async (opts: ExecCall) => {
+    execCalls.push({
+      uid: opts.uid,
+      session: opts.session,
+      profileArgs: [...opts.profileArgs],
+      at: Date.now(),
+    });
+    const hold = execHolds.find((h) => h.left > 0 && h.match(opts));
+    if (hold) {
+      hold.left--;
+      await new Promise<void>((resolve) => hold.waiting.push(resolve));
+    }
+    const [sub, flag, format] = opts.profileArgs;
+    const server = servers.get(opts.uid);
+    if (sub === "list-sessions" && flag === "-F" && server) {
+      const names = [...server.sessions.keys()];
+      if (format === SESSION_CREATED_FORMAT) {
+        return {
+          code: 0,
+          stdout: names
+            .map((name) => `${name}\t${server.sessions.get(name)}\t${server.pid}\n`)
+            .join(""),
+          stderr: "",
+        };
+      }
+      if (format === LIVENESS_FORMAT) {
+        return {
+          code: 0,
+          stdout: names.map((name) => `${server.pid}\t${name}\n`).join(""),
+          stderr: "",
+        };
+      }
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  },
+  brokerSpawn: (opts: {
+    uid: number;
+    profileArgs: string[];
+    onExit?: SpawnCall["onExit"];
+  }) => {
+    const call = {
+      uid: opts.uid,
+      profileArgs: [...opts.profileArgs],
+      onExit: opts.onExit,
+      exited: false,
+      at: Date.now(),
+    } as SpawnCall;
+    // A killed attach client exits, as the real process does.
+    call.proc = {
+      pid: nextPid++,
+      kill() {
+        setTimeout(() => die(call, 15), 0);
+      },
+    };
+    spawnCalls.push(call);
+    return { ...call.proc, exited: new Promise(() => {}) } as any;
+  },
+  brokerKill: async (target: unknown) => {
+    killCalls.push(target);
+    const key = JSON.stringify(target);
+    const answer = killAnswers.get(key) ?? 0;
+    if (answer === "defer") {
+      return new Promise<number>((resolve) => {
+        const waiting = deferredKills.get(key) ?? [];
+        waiting.push(resolve);
+        deferredKills.set(key, waiting);
+      });
+    }
+    return answer;
+  },
+  brokerCheck: () => {
+    throw new Error("brokerCheck must not run in this test");
+  },
+  brokerCheckDetailed: () => {
+    throw new Error("brokerCheckDetailed must not run in this test");
+  },
+}));
+
+// The server-side re-attach policy, with delays a test may shorten (the
+// real policy's 1 s, 5 s and 30 s otherwise).
+const realReattachPolicy = await import("./services/tmux-reattach-policy");
+// Taken before the mock: the mock replaces the module's exports in place.
+const realPlanTmuxReattach = realReattachPolicy.planTmuxReattach;
+let testReattachBackoff: number[] | null = null;
+mock.module("./services/tmux-reattach-policy", () => ({
+  ...realReattachPolicy,
+  planTmuxReattach: (previousAttempts: number, attachLivedMs: number) =>
+    realPlanTmuxReattach(
+      previousAttempts,
+      attachLivedMs,
+      testReattachBackoff ? { backoffMs: testReattachBackoff } : {},
+    ),
+}));
+
+/** The attach client exits (a signal, a broker hiccup). */
+function die(call: SpawnCall, signal = 9) {
+  if (call.exited) return;
+  call.exited = true;
+  call.onExit?.(call.proc, null, signal);
+}
+
+// Stand-in Unix accounts: names starting with "dk-ae-" resolve to an eligible
+// account from this table.
+const realEligibility = await import("./services/os-mapping-eligibility");
+const realGatherFacts = realEligibility.gatherOsAccountFacts;
+const realResolvePolicy = realEligibility.resolveEligibilityPolicy;
+const standInAccounts = new Map<string, { uid: number; gid: number }>();
+mock.module("./services/os-mapping-eligibility", () => ({
+  ...realEligibility,
+  gatherOsAccountFacts: (username: string, protectedPaths: string[]) => {
+    const account = standInAccounts.get(username);
+    if (!account) return realGatherFacts(username, protectedPaths);
+    const policy = realResolvePolicy(process.env);
+    return {
+      exists: true,
+      username,
+      uid: account.uid,
+      gid: account.gid,
+      loginShell: "/bin/bash",
+      home: "/nonexistent-dk-ae-home",
+      groupGids: [account.gid, policy.requiredGroupGid],
+      canWriteProtectedPath: false,
+    };
+  },
+}));
+
+const TEAM = "test-team";
+const AUD = "our-app";
+const NAMESPACE = "dkattach";
+const ENV_KEYS = [
+  "DECKTERM_STATE_DIR",
+  "ALLOWED_FILE_ROOTS",
+  "DECKTERM_RUNTIME_ENV",
+  "DECKTERM_PUBLISH_MODE",
+  "DECKTERM_LEGACY_NO_BOOTSTRAP",
+  "DECKTERM_OS_ISOLATION",
+  "DECKTERM_PREFLIGHT",
+  "DECKTERM_TRUSTED_TEAM",
+  "DECKTERM_OIDC_REQUIRED",
+  "CF_ACCESS_REQUIRED",
+  "CF_ACCESS_TEAM_NAME",
+  "CF_ACCESS_AUD",
+  "TRUSTED_ORIGINS",
+  "TMUX_BACKEND",
+  "TMUX_SESSION_NAMESPACE",
+  "DECKTERM_STARTUP_TMUX_TIMEOUT_MS",
+  "TERMINAL_IDLE_TIMEOUT_MS",
+] as const;
+const previousEnv: Record<string, string | undefined> = {};
+for (const key of ENV_KEYS) previousEnv[key] = process.env[key];
+const originalFetch = globalThis.fetch;
+const dirs: string[] = [];
+
+let app: { fetch: (req: Request) => Response | Promise<Response> };
+let db: import("bun:sqlite").Database;
+let signJwt: (sub: string) => Promise<string>;
+let startWebServer: (
+  host: string,
+  port: number,
+) => Promise<{ port?: number; stop: (force?: boolean) => unknown }>;
+let stateDir = "";
+let workDir = "";
+const sharedCalls: string[] = [];
+const ownerSub = "owner-sub";
+const NOW = Math.floor(Date.now() / 1000);
+
+const sessionName = (id: string) =>
+  buildTmuxSessionName({ namespace: NAMESPACE, terminalId: id });
+
+beforeAll(async () => {
+  const pair = await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"],
+  );
+  const jwk = {
+    ...(await crypto.subtle.exportKey("jwk", pair.publicKey)),
+    kid: "key-1",
+    use: "sig",
+  };
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) === `https://${TEAM}.cloudflareaccess.com/cdn-cgi/access/certs`) {
+      return Response.json({ keys: [jwk] });
+    }
+    return originalFetch(input as RequestInfo, init);
+  }) as typeof fetch;
+  const encode = (value: unknown) =>
+    Buffer.from(JSON.stringify(value)).toString("base64url");
+  signJwt = async (sub: string) => {
+    const now = Math.floor(Date.now() / 1000);
+    const content = `${encode({ alg: "RS256", kid: "key-1" })}.${encode({
+      sub,
+      email: `${sub}@example.test`,
+      iss: `https://${TEAM}.cloudflareaccess.com`,
+      aud: [AUD],
+      iat: now,
+      exp: now + 3600,
+    })}`;
+    const signature = await crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      pair.privateKey,
+      Buffer.from(content),
+    );
+    return `${content}.${Buffer.from(signature).toString("base64url")}`;
+  };
+
+  const parent = mkdtempSync(join(tmpdir(), "dk-ae-"));
+  dirs.push(parent);
+  stateDir = join(parent, "s");
+  workDir = join(parent, "w");
+  mkdirSync(workDir);
+  process.env.DECKTERM_STATE_DIR = stateDir;
+  process.env.ALLOWED_FILE_ROOTS = workDir;
+  process.env.DECKTERM_RUNTIME_ENV = "development";
+  process.env.CF_ACCESS_REQUIRED = "1";
+  process.env.CF_ACCESS_TEAM_NAME = TEAM;
+  process.env.CF_ACCESS_AUD = AUD;
+  process.env.TMUX_BACKEND = "1";
+  process.env.TMUX_SESSION_NAMESPACE = NAMESPACE;
+  delete process.env.DECKTERM_PUBLISH_MODE;
+  delete process.env.DECKTERM_LEGACY_NO_BOOTSTRAP;
+  delete process.env.DECKTERM_OS_ISOLATION;
+  delete process.env.DECKTERM_PREFLIGHT;
+  delete process.env.DECKTERM_TRUSTED_TEAM;
+  delete process.env.DECKTERM_OIDC_REQUIRED;
+  // Read when the server loads; start-up requires it with Access on.
+  process.env.TRUSTED_ORIGINS = "https://deckterm.example.test";
+  // Read when the server loads: the start-up of the last block does not wait
+  // long for the account whose broker answer is held back there.
+  process.env.DECKTERM_STARTUP_TMUX_TIMEOUT_MS = "1500";
+  // Read when the server loads: the idle reaper (run by hand in the last
+  // block, never by its 5-minute timer here) treats 50 ms as idle.
+  process.env.TERMINAL_IDLE_TIMEOUT_MS = "50";
+
+  const seed = await initializeFoundationState({
+    stateDir,
+    allowedFileRoots: [workDir],
+    env: {},
+  });
+  const token = readFileSync(join(stateDir, "bootstrap-token"), "utf8").trim();
+  const bootstrapped = await bootstrapFirstAdmin({
+    state: seed,
+    stateDir,
+    actorUserId: ownerSub,
+    actorEmail: `${ownerSub}@example.test`,
+    token,
+    authIdentity: { provider: "cloudflare_access", providerSubject: ownerSub },
+    env: {},
+  });
+  if (!bootstrapped.ok) throw new Error(`bootstrap failed: ${bootstrapped.error}`);
+  seed.db.close();
+
+  const server = await import("./server");
+  startWebServer = server.startWebServer as typeof startWebServer;
+  app = server.createWebApp();
+  const state = await initializeFoundationState({
+    stateDir,
+    allowedFileRoots: [workDir],
+    env: {},
+  });
+  db = state.db;
+
+  // Every question to the shared tmux server is recorded and refused: none
+  // may be about a brokered row.
+  const { TmuxTerminalBackend } = await import("./services/tmux-terminal-backend");
+  for (const method of [
+    "sessionLiveness",
+    "getSessionInfo",
+    "capture",
+    "attach",
+    "listSessions",
+    "sessionExists",
+    "kill",
+  ] as const) {
+    spyOn(TmuxTerminalBackend.prototype, method).mockImplementation((async (
+      ...args: unknown[]
+    ) => {
+      sharedCalls.push(`${method}:${String(args[0])}`);
+      throw new Error(`the shared tmux backend was asked: ${method}`);
+    }) as never);
+  }
+  process.env.DECKTERM_OS_ISOLATION = "1";
+});
+
+afterAll(() => {
+  globalThis.fetch = originalFetch;
+  // A tmux server the start-up of the last block may have reached on this
+  // file's own socket.
+  const socket = join(stateDir, "tmux", `deckterm_${NAMESPACE}.sock`);
+  if (existsSync(socket)) spawnSync("tmux", ["-S", socket, "kill-server"]);
+  for (const key of ENV_KEYS) {
+    if (previousEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = previousEnv[key];
+  }
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+const proven = (pid: number) => ({
+  scopeActive: true,
+  serverProven: true,
+  listenerPid: pid,
+  processUidMatches: true,
+  processInScope: true,
+  recordPresent: true,
+  recordBootMatches: true,
+  processIsRecorded: true,
+});
+
+function status(id: string): string | null {
+  const found = db
+    .query("SELECT status FROM terminal_sessions WHERE id = ?")
+    .get(id) as { status: string } | null;
+  return found?.status ?? null;
+}
+
+function auditRows(id: string): Array<[string, string, string]> {
+  return (
+    db
+      .query(
+        "SELECT action, decision, reason FROM audit_events WHERE resource_id = ? ORDER BY rowid",
+      )
+      .all(id) as Array<{ action: string; decision: string; reason: string }>
+  ).map((r) => [r.action, r.decision, r.reason]);
+}
+
+const ADOPTED: [string, string, string] = [
+  "session.reconcile_adopted",
+  "allow",
+  "isolation_reconcile_adopted",
+];
+
+async function until(check: () => boolean, ms = 5000) {
+  const deadline = Date.now() + ms;
+  while (!check() && Date.now() < deadline) await Bun.sleep(20);
+  return check();
+}
+
+const attachSpawnsOf = (id: string) =>
+  spawnCalls.filter(
+    (call) =>
+      call.profileArgs[0] === "attach-session" &&
+      call.profileArgs.includes(sessionName(id)),
+  );
+
+/** Liveness probes (BrokeredTmuxBackend.sessionLiveness) since `since`. */
+const livenessProbes = (since: number) =>
+  execCalls.filter(
+    (call) =>
+      call.at >= since &&
+      call.profileArgs[0] === "list-sessions" &&
+      call.profileArgs[2] === LIVENESS_FORMAT,
+  );
+
+const sharedAsked = (id: string) =>
+  sharedCalls.filter(
+    (call) =>
+      /^(sessionLiveness|attach|listSessions|sessionExists|kill):/.test(call) &&
+      call.includes(sessionName(id)),
+  );
+
+type Opened = { id: string; userId: string; uid: number; attach: SpawnCall };
+
+/**
+ * A person with a mapping, one recorded brokered session with its binding,
+ * a proven own tmux server that lists it, and the session attached through
+ * the restore a GET /api/terminals of that person runs (slice I7).
+ */
+async function openSession(
+  name: string,
+  uid: number,
+  // A second session of a person opened before: that person's id and the
+  // session's number.
+  more?: { userId: string; n: number },
+): Promise<Opened> {
+  const userId =
+    more?.userId ??
+    createInvitedUser(db, {
+      provider: "cloudflare_access",
+      issuer: TEAM,
+      subject: `${name}-sub`,
+      role: "member",
+    }).user.id;
+  if (!more) {
+    standInAccounts.set(`dk-ae-${name}`, { uid, gid: uid });
+    createOsMapping(db, {
+      userId,
+      osUsername: `dk-ae-${name}`,
+      osUid: uid,
+      osGid: uid,
+      createdBy: "test",
+    });
+  }
+  const id = `ae-${name}-${more?.n ?? 1}`;
+  recordTerminalSession(db, {
+    id,
+    actorUserId: userId,
+    cwd: workDir,
+    status: "active",
+    execKind: "brokered",
+    osUid: uid,
+  });
+  const created = NOW - 100;
+  const ok = recordBrokeredSessionBinding(db, {
+    terminalId: id,
+    userId,
+    osUsername: `dk-ae-${name}`,
+    osUid: uid,
+    osGid: uid,
+    mappingUpdatedAt: getOsMappingVersion(db, userId)!,
+    tmuxSessionName: sessionName(id),
+    tmuxSessionCreated: created,
+    brokerProtocol: 3,
+  });
+  if (!ok) throw new Error(`binding not written for ${id}`);
+  const pid = 5000 + (uid % 1000);
+  const known = servers.get(uid);
+  if (more && known) {
+    known.sessions.set(sessionName(id), created);
+  } else {
+    servers.set(uid, {
+      verify: proven(pid),
+      pid,
+      // A second session keeps the list non-empty when the test removes the
+      // first one (tmux would list nothing on a server with no session).
+      sessions: new Map([
+        [sessionName(id), created],
+        [sessionName(`ae-${name}-other`), created],
+      ]),
+    });
+  }
+  const res = await app.fetch(
+    new Request("http://deckterm.test/api/terminals", {
+      headers: { "cf-access-jwt-assertion": await signJwt(`${name}-sub`) },
+    }),
+  );
+  expect(res.status).toBe(200);
+  expect(await until(() => attachSpawnsOf(id).length === 1)).toBe(true);
+  const attach = attachSpawnsOf(id)[0];
+  expect(attach.uid).toBe(uid);
+  expect(status(id)).toBe("active");
+  expect(auditRows(id)).toEqual([ADOPTED]);
+  return { id, userId, uid, attach };
+}
+
+describe("under isolation, a brokered attach client that dies", () => {
+  test("while its session lives in the person's own server: the row stays active and the server re-attaches through the adoption decision", async () => {
+    const alice = await openSession("alice", 63001);
+    const since = Date.now();
+    die(alice.attach);
+
+    // The probe went to alice's own server only.
+    expect(await until(() => livenessProbes(since).length > 0)).toBe(true);
+    expect(livenessProbes(since).map((call) => call.uid)).toEqual([63001]);
+    // Re-attached server-side (first retry after about 1 s), as alice.
+    expect(await until(() => attachSpawnsOf(alice.id).length === 2, 6000)).toBe(true);
+    const again = attachSpawnsOf(alice.id)[1];
+    expect(again.uid).toBe(63001);
+    expect(again.exited).toBe(false);
+    expect(status(alice.id)).toBe("active");
+    // The re-attach was judged again by the adoption decision: one more
+    // adopted row, nothing ended.
+    expect(auditRows(alice.id)).toEqual([ADOPTED, ADOPTED]);
+    // Every broker question about alice's session since the exit was asked
+    // as alice's own account.
+    const aboutAlice = execCalls.filter(
+      (c) => c.at >= since && c.session === sessionName(alice.id),
+    );
+    expect(aboutAlice.length).toBeGreaterThan(0);
+    expect(new Set(aboutAlice.map((c) => c.uid))).toEqual(new Set([63001]));
+    expect(verifyCalls.some((c) => c.at >= since && c.uid === 63001)).toBe(true);
+    expect(sharedAsked(alice.id)).toEqual([]);
+  }, 15_000);
+
+  test("when the person's own server proves the session gone: the row ends, nothing re-attaches, and another person's row is untouched", async () => {
+    const bob = await openSession("bob", 63002);
+    const carol = await openSession("carol", 63003);
+    servers.get(63002)!.sessions.delete(sessionName(bob.id));
+    const since = Date.now();
+    die(bob.attach);
+
+    expect(await until(() => status(bob.id) === "ended")).toBe(true);
+    expect(livenessProbes(since).map((call) => call.uid)).toEqual([63002]);
+    // An attach exit is not an adoption decision: no audit row of its own.
+    expect(auditRows(bob.id)).toEqual([ADOPTED]);
+    await Bun.sleep(1500);
+    expect(attachSpawnsOf(bob.id)).toHaveLength(1);
+    expect(status(carol.id)).toBe("active");
+    expect(carol.attach.exited).toBe(false);
+    expect(sharedAsked(bob.id)).toEqual([]);
+  }, 15_000);
+
+  test("when the person's server scope is stopped (proof of absence): the row ends", async () => {
+    const dora = await openSession("dora", 63004);
+    servers.get(63004)!.verify = {
+      ...proven(0),
+      scopeActive: false,
+      serverProven: null,
+      listenerPid: null,
+    };
+    const since = Date.now();
+    die(dora.attach);
+
+    expect(await until(() => status(dora.id) === "ended")).toBe(true);
+    expect(verifyCalls.some((c) => c.at >= since && c.uid === 63004)).toBe(true);
+    // A stopped scope is the answer: no session list is asked for.
+    expect(livenessProbes(since)).toEqual([]);
+    await Bun.sleep(1500);
+    expect(attachSpawnsOf(dora.id)).toHaveLength(1);
+    expect(sharedAsked(dora.id)).toEqual([]);
+  }, 15_000);
+
+  test("when the broker gives no answer: the row stays active, the server keeps trying, and re-attaches once the server is proven again", async () => {
+    const erin = await openSession("erin", 63005);
+    servers.get(63005)!.verify = null;
+    const since = Date.now();
+    die(erin.attach);
+
+    expect(await until(() => verifyCalls.some((c) => c.at >= since && c.uid === 63005))).toBe(
+      true,
+    );
+    // The first retry (after about 1 s) asks again and still gets no answer.
+    // (Only the retry asks in this window; the probe and the pipe check of
+    // the dead attach asked right at the exit.)
+    await Bun.sleep(1600);
+    expect(
+      verifyCalls.filter((c) => c.at >= since + 500 && c.uid === 63005).length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(status(erin.id)).toBe("active");
+    expect(auditRows(erin.id)).toEqual([ADOPTED]);
+    expect(attachSpawnsOf(erin.id)).toHaveLength(1);
+
+    // The next retry (5 s later) finds the server proven and re-attaches.
+    servers.get(63005)!.verify = proven(servers.get(63005)!.pid);
+    expect(await until(() => attachSpawnsOf(erin.id).length === 2, 9000)).toBe(true);
+    expect(attachSpawnsOf(erin.id)[1].uid).toBe(63005);
+    expect(status(erin.id)).toBe("active");
+    expect(auditRows(erin.id)).toEqual([ADOPTED, ADOPTED]);
+    expect(sharedAsked(erin.id)).toEqual([]);
+  }, 20_000);
+
+  test("of a person disabled meanwhile: the session lives, but the re-attach's adoption decision revokes the row and stops that person's scope", async () => {
+    const finn = await openSession("finn", 63006);
+    const since = Date.now();
+    die(finn.attach);
+    // Disabled before the re-attach runs (the person record only: the route's
+    // own revocation is not what this case is about).
+    setUserDisabled(db, { userId: finn.userId, disabled: true });
+
+    expect(await until(() => status(finn.id) === "ended", 6000)).toBe(true);
+    expect(livenessProbes(since).map((call) => call.uid)).toEqual([63006]);
+    expect(auditRows(finn.id)).toEqual([
+      ADOPTED,
+      ["terminal.revoked", "allow", "isolation_reconcile_user_disabled"],
+    ]);
+    expect(killCalls).toContainEqual({ tmuxServerUid: 63006 });
+    expect(killCalls).not.toContainEqual({ tmuxServerUid: 63001 });
+    expect(attachSpawnsOf(finn.id)).toHaveLength(1);
+    expect(sharedAsked(finn.id)).toEqual([]);
+  }, 15_000);
+});
+
+/** PATCH /api/users/:id as the owner: a disable runs the revocation. */
+async function setDisabledByOwner(userId: string, disabled: boolean): Promise<void> {
+  const res = await app.fetch(
+    new Request(`http://deckterm.test/api/users/${userId}`, {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        "cf-access-jwt-assertion": await signJwt(ownerSub),
+      },
+      body: JSON.stringify({ disabled }),
+    }),
+  );
+  expect(res.status).toBe(200);
+}
+
+function userAudit(userId: string): Array<[string, string, string]> {
+  return (
+    db
+      .query(
+        "SELECT action, decision, reason FROM audit_events WHERE resource_type = 'user' AND resource_id = ? ORDER BY rowid",
+      )
+      .all(userId) as Array<{ action: string; decision: string; reason: string }>
+  ).map((r) => [r.action, r.decision, r.reason]);
+}
+
+const scopeKey = (uid: number) => JSON.stringify({ tmuxServerUid: uid });
+
+// Round 2 of the slice: revocation removes a live brokered handle but keeps
+// its row until the stop of the person's tmux server is proven (hardening
+// H1-3). The attach client it kills exits, and that exit (fired here by the
+// mocked kill, as the real process does) must not end the row on its own.
+describe("a revocation that kills a brokered attach client", () => {
+  test("whose scope stop fails: the exit does not end the row; a later revocation whose stop succeeds ends it with its terminal.revoked row", async () => {
+    const ivan = await openSession("ivan", 63009);
+    killAnswers.set(scopeKey(63009), 71);
+    await setDisabledByOwner(ivan.userId, true);
+    expect(await until(() => ivan.attach.exited)).toBe(true);
+    // Time for the exit's probe and its handling to finish.
+    await Bun.sleep(600);
+
+    expect(status(ivan.id)).toBe("active");
+    expect(auditRows(ivan.id)).toEqual([ADOPTED]);
+    expect(userAudit(ivan.userId)).toContainEqual([
+      "tmux_server.stop",
+      "deny",
+      "scope_stop_failed",
+    ]);
+    expect(attachSpawnsOf(ivan.id)).toHaveLength(1);
+
+    // The next revocation (the same disable, sent again) is proven.
+    killAnswers.delete(scopeKey(63009));
+    await setDisabledByOwner(ivan.userId, true);
+    expect(status(ivan.id)).toBe("ended");
+    expect(auditRows(ivan.id)).toEqual([
+      ADOPTED,
+      ["terminal.revoked", "allow", "user_disabled"],
+    ]);
+    expect(attachSpawnsOf(ivan.id)).toHaveLength(1);
+  }, 15_000);
+
+  test("whose scope stop succeeds after the exit fired: the row is ended once, by the revocation, with its terminal.revoked row", async () => {
+    const jack = await openSession("jack", 63010);
+    killAnswers.set(scopeKey(63010), "defer");
+    const revocation = setDisabledByOwner(jack.userId, true);
+    expect(await until(() => (deferredKills.get(scopeKey(63010))?.length ?? 0) === 1)).toBe(
+      true,
+    );
+    expect(await until(() => jack.attach.exited)).toBe(true);
+    await Bun.sleep(600);
+    // The exit has been handled; the stop is not proven yet.
+    expect(status(jack.id)).toBe("active");
+
+    for (const answer of deferredKills.get(scopeKey(63010))!) answer(0);
+    await revocation;
+    expect(status(jack.id)).toBe("ended");
+    expect(auditRows(jack.id)).toEqual([
+      ADOPTED,
+      ["terminal.revoked", "allow", "user_disabled"],
+    ]);
+    expect(userAudit(jack.userId)).toContainEqual([
+      "tmux_server.stop",
+      "allow",
+      "user_disabled",
+    ]);
+    expect(attachSpawnsOf(jack.id)).toHaveLength(1);
+  }, 15_000);
+
+  test("after a detach whose re-attach is still pending: the re-attach's adoption decision revokes again instead of attaching", async () => {
+    const lena = await openSession("lena", 63012);
+    killAnswers.set(scopeKey(63012), 71);
+    // The attach dies while the session lives: a detach, re-attach due in
+    // about 1 s. The disable lands before it.
+    die(lena.attach);
+    expect(await until(() => livenessProbes(0).some((c) => c.uid === 63012))).toBe(true);
+    await setDisabledByOwner(lena.userId, true);
+    const stopsAfterDisable = killCalls.filter(
+      (t) => JSON.stringify(t) === scopeKey(63012),
+    ).length;
+    expect(status(lena.id)).toBe("active");
+
+    // The retry runs, judges the row (person disabled) and revokes again.
+    expect(
+      await until(
+        () =>
+          killCalls.filter((t) => JSON.stringify(t) === scopeKey(63012)).length >
+          stopsAfterDisable,
+        4000,
+      ),
+    ).toBe(true);
+    expect(attachSpawnsOf(lena.id)).toHaveLength(1);
+    expect(status(lena.id)).toBe("active");
+
+    // Once a stop is proven the row ends, and nothing attaches it.
+    killAnswers.delete(scopeKey(63012));
+    await setDisabledByOwner(lena.userId, true);
+    expect(status(lena.id)).toBe("ended");
+    await Bun.sleep(300);
+    expect(attachSpawnsOf(lena.id)).toHaveLength(1);
+  }, 15_000);
+
+  test("unchanged: DELETE of a brokered terminal ends its row when the killed attach client exits", async () => {
+    const mona = await openSession("mona", 63013);
+    const res = await app.fetch(
+      new Request(`http://deckterm.test/api/terminals/${mona.id}`, {
+        method: "DELETE",
+        headers: { "cf-access-jwt-assertion": await signJwt("mona-sub") },
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(await until(() => mona.attach.exited)).toBe(true);
+    await Bun.sleep(600);
+    expect(status(mona.id)).toBe("ended");
+    expect(attachSpawnsOf(mona.id)).toHaveLength(1);
+  }, 15_000);
+});
+
+const scopeStops = (uid: number) =>
+  killCalls.filter((t) => JSON.stringify(t) === scopeKey(uid)).length;
+const scopeStopFailedRows = (userId: string) =>
+  userAudit(userId).filter(([, , reason]) => reason === "scope_stop_failed").length;
+
+// Round 3 of the slice: the fixes after the independent review.
+describe("after the review", () => {
+  test("a re-attach refused while the revocation's stop keeps failing is bounded by the policy (three attempts), not retried every second", async () => {
+    // Short delays for this case: 500 ms, then 200 ms, then 300 ms.
+    testReattachBackoff = [500, 200, 300];
+    try {
+      const sami = await openSession("sami", 63014);
+      killAnswers.set(scopeKey(63014), 71);
+      const since = Date.now();
+      die(sami.attach);
+      expect(await until(() => livenessProbes(since).some((c) => c.uid === 63014))).toBe(true);
+      // Disabled before the first retry fires; this revocation's stop fails.
+      await setDisabledByOwner(sami.userId, true);
+      expect(scopeStops(63014)).toBe(1);
+
+      // Each of the three retries judges the row, revokes again and fails
+      // again; then the policy stops.
+      await Bun.sleep(3000);
+      expect(scopeStops(63014)).toBe(4);
+      expect(scopeStopFailedRows(sami.userId)).toBe(4);
+      await Bun.sleep(1500);
+      expect(scopeStops(63014)).toBe(4);
+      expect(scopeStopFailedRows(sami.userId)).toBe(4);
+      expect(status(sami.id)).toBe("active");
+      expect(attachSpawnsOf(sami.id)).toHaveLength(1);
+    } finally {
+      testReattachBackoff = null;
+    }
+  }, 15_000);
+
+  test("a superseded handle whose probe answers late does not end the row or cancel the newer handle's re-attach", async () => {
+    const rosa = await openSession("rosa", 63015);
+    killAnswers.set(scopeKey(63015), 71);
+    // The probe of the attach client the revocation kills (handle A) is held.
+    deferNextVerify.set(63015, 1);
+    await setDisabledByOwner(rosa.userId, true);
+    expect(await until(() => (deferredVerify.get(63015)?.length ?? 0) === 1)).toBe(true);
+    expect(status(rosa.id)).toBe("active");
+
+    // Enabled again; the row is restored as handle B.
+    killAnswers.delete(scopeKey(63015));
+    await setDisabledByOwner(rosa.userId, false);
+    const res = await app.fetch(
+      new Request("http://deckterm.test/api/terminals", {
+        headers: { "cf-access-jwt-assertion": await signJwt("rosa-sub") },
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(await until(() => attachSpawnsOf(rosa.id).length === 2)).toBe(true);
+
+    // B's attach dies while the session lives: B detaches, its retry is due.
+    const since = Date.now();
+    die(attachSpawnsOf(rosa.id)[1]);
+    expect(await until(() => livenessProbes(since).some((c) => c.uid === 63015))).toBe(true);
+    await Bun.sleep(100);
+
+    // Now A's probe answers, with the slot empty.
+    for (const answer of deferredVerify.get(63015)!.splice(0)) {
+      answer(proven(servers.get(63015)!.pid));
+    }
+    await Bun.sleep(200);
+    expect(status(rosa.id)).toBe("active");
+    // B's retry still runs and re-attaches.
+    expect(await until(() => attachSpawnsOf(rosa.id).length === 3, 4000)).toBe(true);
+    expect(status(rosa.id)).toBe("active");
+  }, 15_000);
+
+  test("every brokered row of a revocation is kept from the start: a second terminal that exits by itself meanwhile is not ended before the stop is proven", async () => {
+    const tA = await openSession("tara", 63016);
+    const tB = await openSession("tara", 63016, { userId: tA.userId, n: 2 });
+    killAnswers.set(scopeKey(63016), 71);
+    // The revocation's cleanup of terminal A is held at its kill-session.
+    const held = holdExec(
+      (call) => call.profileArgs[0] === "kill-session" && call.session === sessionName(tA.id),
+    );
+    const revocation = setDisabledByOwner(tA.userId, true);
+    expect(await until(() => held.waiting.length === 1)).toBe(true);
+
+    // Meanwhile B exits by itself, and its own server proves it gone.
+    servers.get(63016)!.sessions.delete(sessionName(tB.id));
+    const since = Date.now();
+    die(tB.attach);
+    expect(await until(() => livenessProbes(since).some((c) => c.uid === 63016))).toBe(true);
+    await Bun.sleep(300);
+    expect(status(tB.id)).toBe("active");
+
+    // The cleanup goes on; the stop fails: both rows stay active.
+    for (const release of held.waiting.splice(0)) release();
+    await revocation;
+    expect(status(tA.id)).toBe("active");
+    expect(status(tB.id)).toBe("active");
+
+    // A later revocation with a proven stop ends both, each with its row.
+    killAnswers.delete(scopeKey(63016));
+    await setDisabledByOwner(tA.userId, true);
+    for (const t of [tA, tB]) {
+      expect(status(t.id)).toBe("ended");
+      expect(auditRows(t.id)).toEqual([
+        ADOPTED,
+        ["terminal.revoked", "allow", "user_disabled"],
+      ]);
+    }
+  }, 15_000);
+
+  test("a restore stalled at its pane reads while a revocation gives up waiting attaches nothing", async () => {
+    const uma = await openSession("uma", 63017);
+    const since = Date.now();
+    die(uma.attach);
+    expect(await until(() => livenessProbes(since).some((c) => c.uid === 63017))).toBe(true);
+    // The retry (about 1 s later) is adopted, counts its create, and stalls
+    // at the pane capture.
+    const held = holdExec(
+      (call) =>
+        call.profileArgs[0] === "capture-pane" &&
+        call.profileArgs.includes("-S") &&
+        call.session === sessionName(uma.id),
+    );
+    expect(await until(() => held.waiting.length === 1, 4000)).toBe(true);
+
+    // The disable waits for that create (10 s), gives up, and its stop fails.
+    killAnswers.set(scopeKey(63017), 71);
+    await setDisabledByOwner(uma.userId, true);
+    expect(status(uma.id)).toBe("active");
+
+    // The capture returns: nothing is attached.
+    for (const release of held.waiting.splice(0)) release();
+    await Bun.sleep(500);
+    expect(attachSpawnsOf(uma.id)).toHaveLength(1);
+    expect(status(uma.id)).toBe("active");
+  }, 20_000);
+});
+
+// Last in the file: a real web server in this process, for the idle reaper
+// (its timer callback is taken when the server starts and run by hand) and
+// for shutdown, which marks the whole process as shutting down, for good. It
+// runs through the real SIGTERM handler of startWebServer, with process.exit
+// held.
+describe("with the web server started", () => {
+  let server: { port?: number; stop: (force?: boolean) => unknown };
+  let sigterm: ((signal: string) => void) | undefined;
+  let cleanupIdleTerminals: (() => Promise<void>) | undefined;
+
+  beforeAll(async () => {
+    const before = new Set(process.listeners("SIGTERM"));
+    const realSetInterval = globalThis.setInterval;
+    globalThis.setInterval = ((fn: (...args: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+      if (fn.name === "cleanupIdleTerminals") {
+        cleanupIdleTerminals = fn as unknown as () => Promise<void>;
+      }
+      return realSetInterval(fn, ms, ...rest);
+    }) as typeof setInterval;
+    try {
+      server = await startWebServer("127.0.0.1", 0);
+    } finally {
+      globalThis.setInterval = realSetInterval;
+    }
+    sigterm = process.listeners("SIGTERM").find((l) => !before.has(l)) as
+      | ((signal: string) => void)
+      | undefined;
+  });
+
+  afterAll(() => {
+    // Not awaited (as in foundation-oidc-ws.test.ts): the closed reaper
+    // socket can keep the stop pending past the hook's time limit.
+    try {
+      void server?.stop(true);
+    } catch {
+      // already stopped
+    }
+  });
+
+  test("unchanged: the idle reaper ends the row of an idle brokered terminal when the killed attach client exits", async () => {
+    expect(cleanupIdleTerminals).toBeDefined();
+    const kate = await openSession("kate", 63011);
+    // The idle reaper looks only at terminals with an open socket.
+    const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/terminals/${kate.id}`, {
+      headers: {
+        origin: "https://deckterm.example.test",
+        "cf-access-jwt-assertion": await signJwt("kate-sub"),
+      },
+    } as never);
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener("open", () => resolve());
+      ws.addEventListener("error", () => reject(new Error("socket refused")));
+      ws.addEventListener("close", (e) =>
+        reject(new Error(`socket closed: ${(e as CloseEvent).code}`)),
+      );
+    });
+    await Bun.sleep(200);
+    await cleanupIdleTerminals!();
+    expect(await until(() => kate.attach.exited)).toBe(true);
+    expect(await until(() => status(kate.id) === "ended")).toBe(true);
+    await Bun.sleep(1500);
+    expect(attachSpawnsOf(kate.id)).toHaveLength(1);
+    try {
+      ws.close();
+    } catch {
+      // already closed by the reaper
+    }
+  }, 15_000);
+
+  test("during shutdown an attach client that dies, also one whose probe is still running when shutdown begins, and a retry whose decision is still running, ends nothing and re-attaches nothing", async () => {
+    const gina = await openSession("gina", 63007);
+    const hank = await openSession("hank", 63008);
+    // hank's probe is still waiting for the broker when shutdown begins; the
+    // answer then says his session is gone.
+    servers.get(63008)!.verify = "defer";
+    die(hank.attach);
+    expect(await until(() => (deferredVerify.get(63008)?.length ?? 0) === 1)).toBe(true);
+    // Round 3: olga's and pete's attach clients died while their sessions
+    // live; each server-side retry is waiting for the broker's decision when
+    // shutdown begins. olga's answer then says "missing", pete's "adopt".
+    const olga = await openSession("olga", 63018);
+    const pete = await openSession("pete", 63019);
+    const diedAt = Date.now();
+    die(olga.attach);
+    die(pete.attach);
+    expect(
+      await until(
+        () =>
+          livenessProbes(diedAt).some((c) => c.uid === 63018) &&
+          livenessProbes(diedAt).some((c) => c.uid === 63019),
+      ),
+    ).toBe(true);
+    await Bun.sleep(100);
+    deferNextVerify.set(63018, 1);
+    deferNextVerify.set(63019, 1);
+    expect(
+      await until(
+        () =>
+          (deferredVerify.get(63018)?.length ?? 0) === 1 &&
+          (deferredVerify.get(63019)?.length ?? 0) === 1,
+        4000,
+      ),
+    ).toBe(true);
+
+    expect(sigterm).toBeDefined();
+    const exit = spyOn(process, "exit").mockImplementation((() => undefined) as never);
+    const since = Date.now();
+    const spawnsBefore = spawnCalls.length;
+    const ginaAudit = auditRows(gina.id);
+    const hankAudit = auditRows(hank.id);
+    const olgaAudit = auditRows(olga.id);
+    const peteAudit = auditRows(pete.id);
+    try {
+      sigterm!("SIGTERM");
+      // Shutdown killed every attach client (gina's among them).
+      expect(await until(() => gina.attach.exited)).toBe(true);
+      for (const answer of deferredVerify.get(63008)!) {
+        answer({ ...proven(0), scopeActive: false, serverProven: null, listenerPid: null });
+      }
+      for (const answer of deferredVerify.get(63018)!) {
+        answer({ ...proven(0), scopeActive: false, serverProven: null, listenerPid: null });
+      }
+      for (const answer of deferredVerify.get(63019)!) {
+        answer(proven(servers.get(63019)!.pid));
+      }
+      await Bun.sleep(1500);
+    } finally {
+      exit.mockRestore();
+    }
+    expect(status(gina.id)).toBe("active");
+    expect(status(hank.id)).toBe("active");
+    expect(auditRows(gina.id)).toEqual(ginaAudit);
+    expect(auditRows(hank.id)).toEqual(hankAudit);
+    expect(status(olga.id)).toBe("active");
+    expect(status(pete.id)).toBe("active");
+    expect(auditRows(olga.id)).toEqual(olgaAudit);
+    expect(auditRows(pete.id)).toEqual(peteAudit);
+    expect(livenessProbes(since)).toEqual([]);
+    expect(spawnCalls.length).toBe(spawnsBefore);
+    expect(sharedAsked(gina.id)).toEqual([]);
+    expect(sharedAsked(hank.id)).toEqual([]);
+  }, 30_000);
+});
