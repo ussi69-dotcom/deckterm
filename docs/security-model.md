@@ -113,6 +113,38 @@ Out of scope (documented, not defended):
    request kind. No shell interpolation, no user-chosen unit names, no arbitrary arguments. App
    code never runs as root and holds no setuid logic.
 
+### 4.1 What is kept per person
+
+A *person* is a row in the `users` table; a *login* is how a request arrives (a Cloudflare Access
+token, the tunnel's e-mail header, a company sign-in session, or the legacy development mode).
+One person can have several logins. Everything below is keyed by the person the login resolves
+to (`resolveUserForActor`), and by the login only where no person resolves:
+
+- terminals, capability grants, push devices, the link to a Unix account, sign-in sessions;
+- settings (`GET/PUT /api/settings`), including the **saved commands** and **recent folders** of
+  the command palette. Since 12 December 2026 these are stored with the person, not in the
+  browser, so two people who share a browser profile do not see each other's lists. The server
+  stores them as data only and bounds their count, size and shape; it never runs a saved
+  command or opens a recent folder. Only a request that resolves to the same person receives
+  them, and the page types a saved command only when its person picks it in the palette. A
+  recent folder is a suggestion: opening it goes through the usual folder and grant checks.
+  Rows a login stored before that date are copied to its person once, and only when the login
+  is the person's own id or the row was written after the login was linked to the person
+  (design: `docs/plans/2026-12-12-one-identity-key-design.md`).
+
+Still kept per browser, so shared by everyone who uses one browser profile: the palette's
+recently used entries, the phone compose history, the tab order and the toolbar layout. The
+settings page keeps an offline copy of the settings in the browser; it never holds the saved
+commands or recent folders. A page left open by one person after another person signed in on the
+same browser saves nothing more: every answer of the settings route names its owner, a page that
+sees another owner stops, the server refuses its writes (409 `settings_owner_changed`) and the
+page asks for a reload. A page changes the two lists only while it knows whose settings it holds,
+and a refused request (401, 403) drops its unsent list changes. The one-time import of a browser's
+old lists records whose import is under way, so a page of another person on the same browser
+never takes them. Two tabs or devices of one person send only their own changes to a
+list, and the server refuses a list write made on a list that changed since it was read (409
+`settings_changed`), so the page re-reads and applies its change again.
+
 ## 5. Deployment modes and their trust assumptions
 
 | Mode                                                     | Identity trust                                    | Multiuser?                                | Notes                                                                                                                                    |

@@ -70,7 +70,7 @@ To install DeckTerm on a server of your own with one command
 - Tasks opens a supervised Agent Runner surface for creating task workspaces, running checks, and launching worker/judge terminals
 - Desktop Files opens as a persistent right-side explorer while mobile Files opens as an overlay
 - Command palette stays focused on jump-layer and advanced commands rather than basic visible navigation
-- Search, font scaling, fullscreen, line wrap toggle, reconnect lifecycle overlay, and actor-scoped settings
+- Search, font scaling, fullscreen, line wrap toggle, reconnect lifecycle overlay, and per-person settings (saved commands and recent folders included)
 - Linked view for tmux-backed sessions
 
 ### Mobile workflow

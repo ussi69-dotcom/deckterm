@@ -107,6 +107,13 @@ const BROKERED_SESSION_BINDINGS_MIGRATION = 13;
 // isolation plan's slice I6; every migration records its own row in
 // schema_migrations, so the two land in either order.
 const AUTH_SESSIONS_MIGRATION = 14;
+// Audit row M6 (docs/plans/2026-12-12-one-identity-key-design.md): settings
+// kept per person (users.id) instead of per login, and a record of which
+// login's old user_settings rows were already carried over to which person.
+// Two new tables, nothing changed in an existing one, no foreign keys into
+// old tables (release driver rule); rows of a person who no longer exists
+// are removed at every start.
+const PERSON_SETTINGS_MIGRATION = 15;
 
 export type ScopedGrantCapability =
   | "terminal.create"
@@ -626,6 +633,39 @@ export function migrateFoundationDb(db: Database): void {
     db.query(
       "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
     ).run(AUTH_SESSIONS_MIGRATION, new Date().toISOString());
+  }
+
+  // Migration 15 (audit row M6): see PERSON_SETTINGS_MIGRATION.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS person_settings (
+      person_id TEXT NOT NULL,
+      key TEXT NOT NULL,
+      value_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (person_id, key)
+    );
+
+    CREATE TABLE IF NOT EXISTS person_settings_carryover (
+      person_id TEXT NOT NULL,
+      login_key TEXT NOT NULL,
+      carried_at TEXT NOT NULL,
+      rows_carried INTEGER NOT NULL,
+      PRIMARY KEY (person_id, login_key)
+    );
+
+    -- A person id that is ever used again must start with no settings.
+    DELETE FROM person_settings
+    WHERE person_id NOT IN (SELECT id FROM users);
+    DELETE FROM person_settings_carryover
+    WHERE person_id NOT IN (SELECT id FROM users);
+  `);
+  const personSettingsExisting = db
+    .query("SELECT version FROM schema_migrations WHERE version = ?")
+    .get(PERSON_SETTINGS_MIGRATION);
+  if (!personSettingsExisting) {
+    db.query(
+      "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+    ).run(PERSON_SETTINGS_MIGRATION, new Date().toISOString());
   }
 }
 

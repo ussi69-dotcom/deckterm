@@ -1,20 +1,87 @@
-// Client for the actor-scoped settings KV at GET/PUT /api/settings.
+// Client for the person's settings at GET/PUT /api/settings (the server keys
+// them by the signed-in person, or by the login where no person exists).
 //
-// Reads are served from an in-memory cache populated once by load(); writes
-// update the cache synchronously, mirror into localStorage (so window layout
-// survives an API outage or a legacy deploy without the endpoint), and flush
-// to the server in one debounced, batched PUT. Values are opaque JSON owned
-// by the caller; the server only enforces size limits and merge semantics
-// (null deletes a key).
+// THE INVARIANT (audit row M6, fix round 3): a change to a person-private key
+// (the two lists: saved commands, recent folders) exists in this store only
+// as queued steps, only while the store knows its owner, and only inside one
+// "generation". A refusal (401 or 403 on any settings request) or an owner
+// change ends the generation, and nothing from an older generation is sent,
+// restored or put back into the cache. So a list is never sent as a whole
+// value saved from earlier: every flush re-applies its steps to what the
+// server holds at that moment.
+//
+// Reads are served from an in-memory cache populated by load(); writes update
+// the cache synchronously and flush to the server in one debounced, batched
+// PUT. Ordinary keys are mirrored into localStorage (so window layout survives
+// an API outage or a legacy deploy without the endpoint). Values are opaque
+// JSON owned by the caller; the server only enforces size limits and merge
+// semantics (null deletes a key).
+//
+// The localStorage copy is shared by everyone who uses this browser, so it
+// never holds the two lists: they are left out when the copy is written and
+// when it is read.
+//
+// The owner: every answer of /api/settings carries an opaque `owner` tag.
+// Every successful answer goes through one check (load, the flush's read,
+// refresh, the answer of a PUT): the first one that names an owner sets it, a
+// different one stops the store. The tag lives in memory only and is sent
+// with every PUT. A stopped store drops everything pending and queued, removes
+// the lists from its cache, calls `onOwnerChanged` once, and every flush from
+// then on rejects with an error whose code is "settings_owner_changed",
+// without a request. One exception, the page's own: when it has just
+// finished the first-owner setup (the same login now resolves to a person),
+// it calls reidentify(), which drops everything pending, forgets the owner
+// and the stop, and loads again.
+//
+// While the owner is unknown (the first load got no usable answer) a list
+// change is not taken (set/setRebased return false). The store then tries the
+// load again in the background (5 s, 15 s, 30 s, then every 60 s, at most 10
+// tries); a try that succeeds checks the owner and takes the two lists (only
+// them) into the cache, a refused try stops the retries.
+//
+// Lists from several tabs or devices: setRebased(key, value, rebase) queues
+// `rebase(serverValue)`, a pure function that applies just this change. A
+// flush that carries steps first reads the server, applies the steps to its
+// values and sends them with `expect`: the list versions of that read. A list
+// changed in between is refused (409 settings_changed); the flush reads and
+// applies again, at most three attempts, then fails and keeps the steps for
+// the next flush (a limit: three other writers would have to land in between).
 
 const SETTINGS_CACHE_STORAGE_KEY = "deckterm.settings.cache.v1";
+const PERSON_PRIVATE_SETTINGS_KEYS = Object.freeze([
+  "palette.savedCommands",
+  "workspace.recentFolders",
+]);
 const SETTINGS_FLUSH_DEBOUNCE_MS = 250;
+const SETTINGS_CONFLICT_ATTEMPTS = 3;
+const SETTINGS_OWNER_CHANGED = "settings_owner_changed";
+// The background load tries after a first load without a usable answer.
+const SETTINGS_RETRY_DELAYS_MS = Object.freeze([
+  5000, 15000, 30000, 60000, 60000, 60000, 60000, 60000, 60000, 60000,
+]);
+
+function isPersonPrivateSetting(key) {
+  return PERSON_PRIVATE_SETTINGS_KEYS.includes(key);
+}
+
+function settingsOwnerChangedError() {
+  const error = new Error(
+    "This browser is now signed in as someone else; reload the page to go on.",
+  );
+  error.code = SETTINGS_OWNER_CHANGED;
+  return error;
+}
+
+function isSettingsRefusal(status) {
+  return status === 401 || status === 403;
+}
 
 function createSettingsStore({
   fetchImpl = typeof fetch === "function" ? fetch.bind(globalThis) : null,
   storage = typeof localStorage !== "undefined" ? localStorage : null,
   scheduler = null,
   debounceMs = SETTINGS_FLUSH_DEBOUNCE_MS,
+  onOwnerChanged = null,
 } = {}) {
   const schedule = scheduler
     ? scheduler.schedule.bind(scheduler)
@@ -24,15 +91,39 @@ function createSettingsStore({
     : (id) => clearTimeout(id);
 
   let cache = {};
+  // Whole values of ordinary keys not yet sent. Never a person-private key.
   let pending = {};
+  // key -> [{ rebase }], oldest first, not yet saved on the server. Each
+  // enqueue is its own object, so the same function queued twice is two steps.
+  // A key is either in `pending` or has steps, never both.
+  let queue = {};
   let flushHandle = null;
   let flushInFlight = null;
   let loaded = false;
+  let owner = null;
+  let ownerChanged = false;
+  // Raised by every drop of list changes and by an owner change.
+  let generation = 0;
+  let retryHandle = null;
+  let retryCount = 0;
+  let retriesStopped = false;
 
-  // A failed request must not discard its snapshot: values written while it
-  // was in flight already live in `pending`, and therefore win on merge.
+  // A failed request must not discard its ordinary values: values written
+  // while it was in flight already live in `pending` and win. A
+  // person-private key is never put back (its steps never left the queue).
   function requeue(entries) {
-    pending = { ...entries, ...pending };
+    if (ownerChanged) return;
+    for (const [key, value] of Object.entries(entries)) {
+      if (isPersonPrivateSetting(key)) continue;
+      if (Object.prototype.hasOwnProperty.call(pending, key) || hasQueue(key)) continue;
+      pending[key] = value;
+    }
+  }
+
+  function withoutPrivate(values) {
+    const out = { ...values };
+    for (const key of PERSON_PRIVATE_SETTINGS_KEYS) delete out[key];
+    return out;
   }
 
   function readStorageCache() {
@@ -42,7 +133,7 @@ function createSettingsStore({
       if (!raw) return null;
       const parsed = JSON.parse(raw);
       return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? parsed
+        ? withoutPrivate(parsed)
         : null;
     } catch {
       return null;
@@ -52,37 +143,187 @@ function createSettingsStore({
   function writeStorageCache() {
     if (!storage) return;
     try {
-      storage.setItem(SETTINGS_CACHE_STORAGE_KEY, JSON.stringify(cache));
+      storage.setItem(SETTINGS_CACHE_STORAGE_KEY, JSON.stringify(withoutPrivate(cache)));
     } catch {
       // Quota or privacy-mode failures must never break the caller.
     }
   }
 
+  function hasQueue(key) {
+    return Array.isArray(queue[key]) && queue[key].length > 0;
+  }
+
+  function applySteps(steps, base) {
+    let value = base;
+    for (const step of steps) value = step.rebase(value);
+    return value;
+  }
+
+  function putInCache(key, value) {
+    if (value === null || value === undefined) delete cache[key];
+    else cache[key] = value;
+  }
+
+  // Steps queued before a load are applied to the loaded value.
+  function reapplyQueuedChanges() {
+    for (const key of Object.keys(queue)) {
+      if (hasQueue(key)) putInCache(key, applySteps(queue[key], get(key)));
+    }
+  }
+
+  // Ends the generation of list changes: steps, pending values and cached
+  // values of the two lists go.
+  function dropListChanges() {
+    generation += 1;
+    for (const key of PERSON_PRIVATE_SETTINGS_KEYS) {
+      delete queue[key];
+      delete pending[key];
+      delete cache[key];
+    }
+  }
+
+  function stopRetries() {
+    retriesStopped = true;
+    if (retryHandle !== null) {
+      cancel(retryHandle);
+      retryHandle = null;
+    }
+  }
+
+  // Another person is signed in on this browser now: nothing of this tab may
+  // reach their account, now or later.
+  function markOwnerChanged() {
+    if (ownerChanged) return;
+    ownerChanged = true;
+    generation += 1;
+    pending = {};
+    queue = {};
+    for (const key of PERSON_PRIVATE_SETTINGS_KEYS) delete cache[key];
+    if (flushHandle !== null) {
+      cancel(flushHandle);
+      flushHandle = null;
+    }
+    stopRetries();
+    if (typeof onOwnerChanged === "function") {
+      try {
+        onOwnerChanged();
+      } catch {
+        // The page's notice must never break the store.
+      }
+    }
+  }
+
+  // The owner check every successful answer goes through. False when the
+  // store is (now) stopped.
+  function acceptOwner(answerOwner) {
+    if (ownerChanged) return false;
+    if (typeof answerOwner !== "string" || !answerOwner) return true;
+    if (owner === null) {
+      owner = answerOwner;
+      return true;
+    }
+    if (answerOwner === owner) return true;
+    markOwnerChanged();
+    return false;
+  }
+
+  // GET /api/settings: { status, body } with a body only for a usable answer
+  // (one with a settings object). Throws when there is no answer.
+  async function readSettingsAnswer() {
+    const res = await fetchImpl("/api/settings");
+    const status = Number(res?.status) || 0;
+    if (!res || !res.ok) return { status, body: null };
+    try {
+      const body = await res.json();
+      if (
+        body &&
+        body.settings &&
+        typeof body.settings === "object" &&
+        !Array.isArray(body.settings)
+      ) {
+        return { status, body };
+      }
+    } catch {
+      // An unreadable answer is not usable.
+    }
+    return { status, body: null };
+  }
+
+  function scheduleRetry() {
+    if (retriesStopped || ownerChanged || retryHandle !== null) return;
+    if (retryCount >= SETTINGS_RETRY_DELAYS_MS.length) return;
+    const delay = SETTINGS_RETRY_DELAYS_MS[retryCount];
+    retryCount += 1;
+    retryHandle = schedule(() => {
+      retryHandle = null;
+      return retryLoad();
+    }, delay);
+  }
+
+  // A background try after a first load without a usable answer. It takes
+  // the two lists (only them) into the cache; ordinary keys may hold local
+  // changes made meanwhile and stay as they are.
+  async function retryLoad() {
+    if (retriesStopped || ownerChanged || !fetchImpl) return;
+    let answer;
+    try {
+      answer = await readSettingsAnswer();
+    } catch {
+      scheduleRetry();
+      return;
+    }
+    if (isSettingsRefusal(answer.status)) {
+      dropListChanges();
+      stopRetries();
+      return;
+    }
+    if (!answer.body) {
+      scheduleRetry();
+      return;
+    }
+    stopRetries();
+    if (!acceptOwner(answer.body.owner)) return;
+    for (const key of PERSON_PRIVATE_SETTINGS_KEYS) {
+      const server = answer.body.settings[key];
+      putInCache(key, hasQueue(key) ? applySteps(queue[key], server) : server);
+    }
+    loaded = true;
+  }
+
   async function load() {
+    let answer = null;
     if (fetchImpl) {
       try {
-        const res = await fetchImpl("/api/settings");
-        if (res && res.ok) {
-          const body = await res.json();
-          if (
-            body &&
-            body.settings &&
-            typeof body.settings === "object" &&
-            !Array.isArray(body.settings)
-          ) {
-            cache = { ...body.settings };
-            loaded = true;
-            writeStorageCache();
-            return cache;
-          }
-        }
+        answer = await readSettingsAnswer();
       } catch {
-        // Fall through to the local cache below.
+        answer = null; // no answer: the local copy below
       }
+    }
+    if (answer && answer.body) {
+      stopRetries();
+      if (!acceptOwner(answer.body.owner)) {
+        loaded = true;
+        writeStorageCache();
+        return cache;
+      }
+      cache = { ...answer.body.settings };
+      reapplyQueuedChanges();
+      loaded = true;
+      writeStorageCache();
+      return cache;
+    }
+    const refused = Boolean(answer) && isSettingsRefusal(answer.status);
+    // A refused load: nobody is signed in, so this tab's list changes have
+    // nobody to go to.
+    if (refused) {
+      dropListChanges();
+      stopRetries();
     }
     const fallback = readStorageCache();
     if (fallback) cache = { ...fallback };
+    reapplyQueuedChanges();
     loaded = true;
+    if (!refused && owner === null) scheduleRetry();
     return cache;
   }
 
@@ -92,27 +333,138 @@ function createSettingsStore({
       : fallback;
   }
 
+  async function refusalReason(response) {
+    try {
+      const body = await response.json();
+      return body && typeof body.reason === "string" ? body.reason : "";
+    } catch {
+      return "";
+    }
+  }
+
+  async function answerOwnerOf(response) {
+    try {
+      const body = await response.json();
+      return body && typeof body.owner === "string" ? body.owner : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // The list keys of `steps` leave this flush when the generation moved.
+  function forgetOldGenerationLists(gen, steps, entries) {
+    if (generation === gen) return;
+    for (const key of PERSON_PRIVATE_SETTINGS_KEYS) {
+      delete steps[key];
+      delete entries[key];
+    }
+  }
+
   async function performFlush() {
-    const entries = pending;
+    if (ownerChanged) throw settingsOwnerChangedError();
+    const gen = generation;
+    const plain = {};
+    for (const [key, value] of Object.entries(pending)) {
+      if (!isPersonPrivateSetting(key)) plain[key] = value;
+    }
     pending = {};
-    if (Object.keys(entries).length === 0) return;
+    // The steps this flush applies, per key (a snapshot: steps queued while
+    // it is in flight stay for the next flush).
+    const steps = {};
+    for (const key of Object.keys(queue)) {
+      if (hasQueue(key)) steps[key] = queue[key].slice();
+    }
+    if (!Object.keys(plain).length && !Object.keys(steps).length) return;
     if (!fetchImpl) {
-      requeue(entries);
+      requeue(plain);
       throw new Error("Settings sync is unavailable");
     }
+    let entries = {};
     try {
-      const response = await fetchImpl("/api/settings", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ settings: entries }),
-      });
-      if (!response?.ok) {
-        throw new Error(`Settings sync failed: HTTP ${response?.status || 0}`);
+      for (let attempt = 1; ; attempt += 1) {
+        entries = { ...plain };
+        let expectVersions = null;
+        if (Object.keys(steps).length) {
+          const read = await readSettingsAnswer();
+          if (isSettingsRefusal(read.status)) {
+            dropListChanges();
+            throw new Error(`Settings sync refused: HTTP ${read.status}`);
+          }
+          if (!read.body) throw new Error(`Settings sync failed: HTTP ${read.status}`);
+          if (!acceptOwner(read.body.owner)) throw settingsOwnerChangedError();
+          forgetOldGenerationLists(gen, steps, entries);
+          for (const key of Object.keys(steps)) {
+            entries[key] = applySteps(steps[key], read.body.settings[key]) ?? null;
+          }
+          const versions = read.body.versions;
+          if (versions && typeof versions === "object" && !Array.isArray(versions)) {
+            expectVersions = {};
+            for (const key of Object.keys(entries)) {
+              if (isPersonPrivateSetting(key)) {
+                expectVersions[key] = typeof versions[key] === "string" ? versions[key] : null;
+              }
+            }
+          }
+        }
+        if (!Object.keys(entries).length) return;
+        const body = { settings: entries };
+        if (owner) body.owner = owner;
+        if (expectVersions && Object.keys(expectVersions).length) body.expect = expectVersions;
+        const response = await fetchImpl("/api/settings", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        forgetOldGenerationLists(gen, steps, {});
+        if (response?.ok) {
+          if (!acceptOwner(await answerOwnerOf(response))) throw settingsOwnerChangedError();
+          break;
+        }
+        const status = Number(response?.status) || 0;
+        if (isSettingsRefusal(status)) {
+          dropListChanges();
+          throw new Error(`Settings sync refused: HTTP ${status}`);
+        }
+        if (status === 409) {
+          const reason = await refusalReason(response);
+          if (reason === SETTINGS_OWNER_CHANGED) {
+            markOwnerChanged();
+            throw settingsOwnerChangedError();
+          }
+          if (
+            reason === "settings_changed" &&
+            Object.keys(steps).length &&
+            attempt < SETTINGS_CONFLICT_ATTEMPTS
+          ) {
+            continue;
+          }
+        }
+        throw new Error(`Settings sync failed: HTTP ${status}`);
       }
     } catch (error) {
-      requeue(entries);
+      requeue(plain);
       throw error;
     }
+    if (ownerChanged) return;
+    // Saved: the applied steps leave the queue; steps queued while this
+    // flush was in flight are applied on top of the saved value and stay
+    // queued for the next flush. Nothing of an older generation comes back.
+    let anyRemaining = false;
+    for (const key of Object.keys(steps)) {
+      if (isPersonPrivateSetting(key) && generation !== gen) continue;
+      const done = steps[key];
+      const remaining = (queue[key] || []).filter((step) => !done.includes(step));
+      if (remaining.length) {
+        queue[key] = remaining;
+        anyRemaining = true;
+      } else {
+        delete queue[key];
+      }
+      if (Object.prototype.hasOwnProperty.call(pending, key)) continue;
+      putInCache(key, remaining.length ? applySteps(remaining, entries[key]) : entries[key]);
+    }
+    if (Object.keys(steps).length) writeStorageCache();
+    if (anyRemaining) scheduleFlush();
   }
 
   function flush() {
@@ -120,6 +472,7 @@ function createSettingsStore({
       cancel(flushHandle);
       flushHandle = null;
     }
+    if (ownerChanged) return Promise.reject(settingsOwnerChangedError());
     // Server merges are not revisioned. Serialize every PUT so an earlier
     // request cannot complete after a newer write and restore stale values.
     if (flushInFlight) {
@@ -132,24 +485,66 @@ function createSettingsStore({
     });
   }
 
+  function scheduleFlush() {
+    if (flushHandle !== null || ownerChanged) return;
+    flushHandle = schedule(() => {
+      flushHandle = null;
+      // A background persistence failure remains queued for the next write
+      // or explicit flush; never create an unhandled async rejection.
+      void flush().catch(() => {});
+    }, debounceMs);
+  }
+
+  // A person-private key: one queued step, only while the owner is known.
+  function queueListStep(key, value, rebase) {
+    if (ownerChanged) {
+      putInCache(key, value); // the page shows it; nothing is ever sent
+      return false;
+    }
+    if (owner === null) return false;
+    (queue[key] ||= []).push({ rebase });
+    putInCache(key, value);
+    scheduleFlush();
+    return true;
+  }
+
+  // A whole-value write. For a person-private key it is one queued step that
+  // replaces the value. True when the change was taken.
   function set(key, value) {
-    if (typeof key !== "string" || !key) return;
-    if (value === null || value === undefined) {
-      delete cache[key];
-      pending[key] = null;
-    } else {
-      cache[key] = value;
-      pending[key] = value;
+    if (typeof key !== "string" || !key) return false;
+    if (isPersonPrivateSetting(key)) {
+      const whole = value === undefined ? null : value;
+      return queueListStep(key, value, () => whole);
     }
+    putInCache(key, value);
+    if (ownerChanged) return false;
+    delete queue[key];
+    pending[key] = value === undefined ? null : value;
     writeStorageCache();
-    if (flushHandle === null) {
-      flushHandle = schedule(() => {
-        flushHandle = null;
-        // A background persistence failure remains queued for the next write
-        // or explicit flush; never create an unhandled async rejection.
-        void flush().catch(() => {});
-      }, debounceMs);
+    scheduleFlush();
+    return true;
+  }
+
+  // Like set(), and queues `rebase`, a pure function (serverValue) => value
+  // that applies just this change to a fresh server value (see the header).
+  // True when the change was taken.
+  function setRebased(key, value, rebase) {
+    if (typeof key !== "string" || !key) return false;
+    if (typeof rebase !== "function") return set(key, value);
+    if (isPersonPrivateSetting(key)) return queueListStep(key, value, rebase);
+    putInCache(key, value);
+    if (ownerChanged) return false;
+    const steps = (queue[key] ||= []);
+    // A whole value set() and not yet sent becomes the first step.
+    if (!steps.length && Object.prototype.hasOwnProperty.call(pending, key)) {
+      const whole = pending[key];
+      steps.push({ rebase: () => whole });
+      delete pending[key];
     }
+    steps.push({ rebase });
+    writeStorageCache();
+    scheduleFlush();
+    return true;
   }
 
   // Refetch the server copy of one key and fold it into the cache without
@@ -157,24 +552,34 @@ function createSettingsStore({
   // (attention.seen merges by max); without it a pending local value wins,
   // otherwise the server value is taken. A merged value that differs from a
   // pending one replaces it in the next PUT. Resolves to the new cached value
-  // (undefined when absent); a failed fetch leaves the cache untouched.
+  // (undefined when absent); a failed fetch leaves the cache untouched. The
+  // answer goes through the owner check; a stopped store asks nothing.
   async function refresh(key, merge = null) {
-    if (typeof key !== "string" || !key || !fetchImpl) return get(key);
+    if (typeof key !== "string" || !key || !fetchImpl || ownerChanged) return get(key);
     // An in-flight PUT may hold this key; read after it lands.
     if (flushInFlight) await flushInFlight.catch(() => {});
-    let server;
+    if (ownerChanged) return get(key);
+    const gen = generation;
+    let answer;
     try {
-      const res = await fetchImpl("/api/settings");
-      if (!res || !res.ok) return get(key);
-      const body = await res.json();
-      const settings = body && body.settings;
-      if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
-        return get(key);
-      }
-      server = Object.prototype.hasOwnProperty.call(settings, key)
-        ? settings[key]
-        : undefined;
+      answer = await readSettingsAnswer();
     } catch {
+      return get(key);
+    }
+    if (isSettingsRefusal(answer.status)) {
+      dropListChanges();
+      return get(key);
+    }
+    if (!answer.body) return get(key);
+    if (!acceptOwner(answer.body.owner)) return get(key);
+    const settings = answer.body.settings;
+    const server = Object.prototype.hasOwnProperty.call(settings, key)
+      ? settings[key]
+      : undefined;
+    if (isPersonPrivateSetting(key) || hasQueue(key)) {
+      if (generation !== gen) return get(key);
+      putInCache(key, hasQueue(key) ? applySteps(queue[key], server) : server);
+      writeStorageCache();
       return get(key);
     }
     const hasPending = Object.prototype.hasOwnProperty.call(pending, key);
@@ -192,19 +597,64 @@ function createSettingsStore({
     return get(key);
   }
 
+  // The page itself just changed who this browser is: it finished the
+  // first-owner setup, so the same login now resolves to a person and the
+  // server names a new owner. Only the page may say so (web/app.js
+  // onBootstrapFinished). Everything pending and queued is dropped, the owner
+  // and a stop are forgotten, and the settings are loaded again for whoever
+  // the server names now, so nothing written under the old owner is sent.
+  // Resolves true when an owner is known afterwards.
+  async function reidentify() {
+    if (flushHandle !== null) {
+      cancel(flushHandle);
+      flushHandle = null;
+    }
+    if (flushInFlight) await flushInFlight.catch(() => {});
+    generation += 1;
+    pending = {};
+    queue = {};
+    for (const key of PERSON_PRIVATE_SETTINGS_KEYS) delete cache[key];
+    owner = null;
+    ownerChanged = false;
+    if (retryHandle !== null) {
+      cancel(retryHandle);
+      retryHandle = null;
+    }
+    retriesStopped = false;
+    retryCount = 0;
+    await load();
+    return owner !== null;
+  }
+
   return {
     load,
     get,
     set,
+    setRebased,
     flush,
     refresh,
+    reidentify,
     get isLoaded() {
       return loaded;
+    },
+    /** The owner tag this store works for, or null before an answer named one. */
+    get owner() {
+      return owner;
+    },
+    /** True once an answer named another owner; nothing is sent any more. */
+    get ownerChanged() {
+      return ownerChanged;
     },
   };
 }
 
-const SettingsStore = { createSettingsStore, SETTINGS_CACHE_STORAGE_KEY };
+const SettingsStore = {
+  createSettingsStore,
+  SETTINGS_CACHE_STORAGE_KEY,
+  PERSON_PRIVATE_SETTINGS_KEYS,
+  SETTINGS_OWNER_CHANGED,
+  SETTINGS_RETRY_DELAYS_MS,
+};
 
 if (typeof window !== "undefined") {
   window.SettingsStore = SettingsStore;
