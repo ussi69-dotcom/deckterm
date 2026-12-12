@@ -214,6 +214,92 @@ bash scripts/configure_github_branch_protection.sh
 14. restart `deckterm.service`
 15. verify exact live release identity on `4173`
 
+## First install on an empty server
+
+Without a flag, the release driver (`scripts/deploy_release.sh`) upgrades a host that already runs DeckTerm. Its
+first step on the live data is a backup of the state database, so on a new, empty host it stops with "state DB not
+found". For the very first release on such a host, run it once with `--first-install`. Deploy Main never passes
+this flag, and without it the driver behaves exactly as described above.
+
+```bash
+DEPLOY_ROOT=<deploy root> \
+SHARED_ENV=<deploy root>/shared/.env \
+SOURCE_DIR=<the release to install> \
+TARGET_PORT=<service port> \
+CANDIDATE_PORT=<a spare port> \
+SYSTEMD_SERVICE=deckterm.service \
+bash <the release to install>/scripts/deploy_release.sh --first-install <release-id>
+```
+
+There is no active release yet, so the driver and its safety tools come from the release being installed.
+
+What it does differently from an upgrade:
+
+- it takes the same host lock as deploy and rollback first (exit 75 when another one is running);
+- it skips the backup and the comparison with an earlier schema, because there is neither;
+- the candidate starts on an empty private state folder inside its private candidate folder (mode 0700, umask
+  077). A setup token the candidate writes stays in that folder and is deleted with it;
+- the new release's schema contract is saved as `shared/schema-contracts/<release-id>.json`, the baseline the
+  next normal upgrade checks against;
+- it creates `current`, starts the service with `systemctl --user start` (not `restart`) and checks that the
+  live server reports this release. The live
+  server writes its own one-time setup token on its first start; the driver never reads or prints a token or
+  the settings file.
+
+It refuses, with one line that says what it found and deletes nothing (exit 1), when:
+
+- anything is at the `current` or `previous` path: a link, a broken link, a file or a folder;
+- it cannot tell which state folder the service would use. Unlike an upgrade, a first install never guesses:
+  `DECKTERM_STATE_DIR` must be set in the shared settings file itself, to an absolute path without a `$`
+  reference. A value only in the caller's environment, the default `.deckterm` in the home folder (the service
+  may run with another home folder than the driver), a relative path or a `$HOME`-style reference all count as
+  "cannot tell", and the line says to set `DECKTERM_STATE_DIR` in the settings file;
+- the state folder, with every link in its path followed, is the same as, inside or around a place a first
+  install creates or removes: the releases folder, the schema-contracts folder, the candidate area
+  (`shared/.candidate-*`) or the `current` or `previous` link path. Otherwise a failed first install could
+  delete the new server's state with the release folder. The path must not pass through the deploy root: once
+  `current` exists the driver resolves it again and stops before the start when it changed, and a cleanup that
+  still finds the state folder inside the release folder leaves that folder in place and says so;
+- that path exists but is not a folder, or cannot be entered;
+- the state folder holds anything DeckTerm writes when it runs: `deckterm.db`, `deckterm.db-wal`,
+  `deckterm.db-shm`, `deckterm.db-journal`, `bootstrap-token`, `state-owner.lock.sqlite`, `runtime.json`,
+  `backups` or `tmux`. An empty state folder is accepted;
+- the `shared/schema-contracts` folder holds any entry (a contract of any release, a link or anything else): it
+  is the record of an earlier install. A failed first install removes the contract it wrote, so a retry still finds
+  the folder empty;
+- something already listens on the target port. On an empty host nothing should; if something does, the new
+  service would fail after it had already written its state folder, which a retry cannot undo by itself. This
+  refusal names the port;
+- the service unit is already running (`systemctl --user is-active` answers `active`, `activating`,
+  `reloading`, `refreshing` or `deactivating`), for example an older hand install on another port. A first
+  install never restarts or stops a unit it did not start; a failing or unknown answer counts as not running;
+- the releases, shared or schema-contract folder, or the `current` link, is outside `DEPLOY_ROOT`.
+
+On a host where it refuses because DeckTerm is already there, run the driver without `--first-install`, or
+register the existing install with the installer's `--adopt`.
+
+When a first install fails or is interrupted (Ctrl-C, TERM or HUP), it removes only what that run created:
+it stops the service this run started or tried to start (also after a start command that failed, so the unit
+does not keep retrying from a folder that is gone),
+removes the `current` link if it made it and the link still points at
+this release, and removes the schema contract it wrote, the release folder it created and the candidate's
+private folder. It never removes the state folder, the shared settings file, the `previous` link or other
+releases, never follows a link to delete, and never deletes outside the deploy root. A release folder that was
+already there is never used or removed: the driver refuses with "Release already exists" before it changes
+anything, as it does without the flag.
+
+To retry, run the same command again with the same release id. If the service had already started and written
+its state folder before the failure, that folder now holds a database, so the retry refuses: find out why the
+service failed (its journal), and only if this new server holds nothing you need, empty the state folder
+yourself before trying again.
+
+If the run was killed hard (power loss, `kill -9`), no cleanup ran. Then any of these may be left behind: the
+release folder `releases/<release-id>`, the contract `shared/schema-contracts/<release-id>.json`, the
+`current` link, and the candidate's private folder `shared/.candidate-<release-id>.<random>`. The next
+`--first-install` refuses because of them. Remove each by hand, and only after checking that it belongs to that
+release id: the folder and file names carry the id, and `current` must point at `releases/<release-id>`. Leave
+the state folder alone unless the service is known never to have started.
+
 ## Hardening Notes
 
 The deploy chain currently includes these important fixes:

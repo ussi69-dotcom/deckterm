@@ -730,3 +730,254 @@ test("onboarding apply API writes safe Cloudflare settings without placeholders"
   expect(content).not.toContain("your-team-name");
   expect(content).not.toContain("your-cloudflare-access-application-aud");
 });
+
+test("the doctor reports the configured port and the port the server is bound to, and warns when they differ", async () => {
+  clearInheritedDoctorEnv();
+  const dir = await createTempDir(".deckterm-onboarding-port-");
+  const envFile = join(dir, ".env");
+  const doctorScript = join(dir, "doctor.sh");
+  await writeFile(
+    envFile,
+    ["PORT=4291", "HOST=127.0.0.1", "CF_ACCESS_REQUIRED=0", ""].join("\n"),
+  );
+  await writeFile(
+    doctorScript,
+    ["#!/usr/bin/env bash", "echo 'DeckTerm doctor'", ""].join("\n"),
+  );
+  await chmod(doctorScript, 0o755);
+  process.env.DECKTERM_DOCTOR_SCRIPT = doctorScript;
+  process.env.DECKTERM_DOCTOR_ENV = envFile;
+
+  const { setBoundRuntime } = await import("./services/runtime-file");
+  setBoundRuntime({ host: "127.0.0.1", port: 4292 });
+  try {
+    const { createWebApp } = await import("./server");
+    const app = createWebApp();
+    const res = await app.fetch(
+      new Request("http://deckterm.test/api/onboarding/doctor"),
+    );
+    expect(res.status).toBe(200);
+    const payload = await res.json();
+    expect(payload.config.port).toBe("4291");
+    expect(payload.runtime.port).toBe("4292");
+    expect(payload.foundation.runtime.port).toBe("4292");
+    expect(payload.checks).toContainEqual(
+      expect.objectContaining({
+        status: "warning",
+        message: expect.stringMatching(
+          /^port differs: the settings file says PORT=4291, but the running server is bound to port 4292/,
+        ),
+      }),
+    );
+  } finally {
+    setBoundRuntime(null);
+  }
+});
+
+test("the doctor treats an unknown publish mode as an error with the start-up check's own words", async () => {
+  clearInheritedDoctorEnv();
+  const dir = await createTempDir(".deckterm-onboarding-mode-");
+  const envFile = join(dir, ".env");
+  const doctorScript = join(dir, "doctor.sh");
+  await writeFile(
+    envFile,
+    [
+      "PORT=4291",
+      "HOST=127.0.0.1",
+      "DECKTERM_PUBLISH_MODE=cloudflare-acess",
+      "",
+    ].join("\n"),
+  );
+  await writeFile(
+    doctorScript,
+    ["#!/usr/bin/env bash", "echo 'DeckTerm doctor'", ""].join("\n"),
+  );
+  await chmod(doctorScript, 0o755);
+  process.env.DECKTERM_DOCTOR_SCRIPT = doctorScript;
+  process.env.DECKTERM_DOCTOR_ENV = envFile;
+
+  const { createWebApp } = await import("./server");
+  const res = await createWebApp().fetch(
+    new Request("http://deckterm.test/api/onboarding/doctor"),
+  );
+  const payload = await res.json();
+  expect(payload.status).toBe("failed");
+  expect(payload.checks).toContainEqual(
+    expect.objectContaining({
+      status: "failed",
+      message: expect.stringMatching(
+        /^DECKTERM_PUBLISH_MODE: Unknown publish mode "cloudflare-acess"\./,
+      ),
+    }),
+  );
+});
+
+test("a line the command-line doctor printed is not repeated by the Setup panel's own checks", async () => {
+  clearInheritedDoctorEnv();
+  const dir = await createTempDir(".deckterm-onboarding-dedupe-");
+  const envFile = join(dir, ".env");
+  const doctorScript = join(dir, "doctor.sh");
+  await writeFile(
+    envFile,
+    ["PORT=4291", "HOST=127.0.0.1", "TMUX_BACKEND=0", ""].join("\n"),
+  );
+  await writeFile(
+    doctorScript,
+    [
+      "#!/usr/bin/env bash",
+      "echo 'WARN: TMUX_BACKEND is disabled; terminal sessions will not survive server restarts'",
+      "",
+    ].join("\n"),
+  );
+  await chmod(doctorScript, 0o755);
+  process.env.DECKTERM_DOCTOR_SCRIPT = doctorScript;
+  process.env.DECKTERM_DOCTOR_ENV = envFile;
+
+  const { createWebApp } = await import("./server");
+  const payload = await (
+    await createWebApp().fetch(
+      new Request("http://deckterm.test/api/onboarding/doctor"),
+    )
+  ).json();
+  const tmuxLines = payload.checks.filter((c: { message: string }) =>
+    c.message.startsWith("TMUX_BACKEND is disabled"),
+  );
+  expect(tmuxLines).toHaveLength(1);
+});
+
+test("a live Access JWT also softens the command-line doctor's new missing team and audience lines", async () => {
+  clearInheritedDoctorEnv();
+  const dir = await createTempDir(".deckterm-onboarding-live-jwt-new-");
+  const binDir = join(dir, "bin");
+  const envFile = join(dir, ".env");
+  const doctorScript = join(dir, "doctor.sh");
+  await mkdir(binDir, { recursive: true });
+  await writeFile(
+    envFile,
+    [
+      "PORT=4174",
+      "HOST=127.0.0.1",
+      "TMUX_BACKEND=1",
+      "DECKTERM_PUBLISH_MODE=cloudflare",
+      "CF_ACCESS_REQUIRED=1",
+      "TRUSTED_ORIGINS=https://deckterm.example.com",
+      `ALLOWED_FILE_ROOTS=${dir}`,
+      "",
+    ].join("\n"),
+  );
+  await writeFile(
+    doctorScript,
+    [
+      "#!/usr/bin/env bash",
+      "echo 'FAIL: CF_ACCESS_TEAM_NAME: CF_ACCESS_REQUIRED=1 but CF_ACCESS_TEAM_NAME is empty. Server-side JWT validation cannot run; refusing to start in a silently-unprotected state. Fix: Set CF_ACCESS_TEAM_NAME or unset CF_ACCESS_REQUIRED.'",
+      "echo 'FAIL: CF_ACCESS_AUD: CF_ACCESS_REQUIRED=1 but CF_ACCESS_AUD is empty. Server-side audience pinning cannot run; refusing to start in a silently-unprotected state. Fix: Set CF_ACCESS_AUD or unset CF_ACCESS_REQUIRED.'",
+      "exit 1",
+      "",
+    ].join("\n"),
+  );
+  await chmod(doctorScript, 0o755);
+  await Bun.write(join(binDir, "tmux"), "#!/usr/bin/env bash\nexit 0\n");
+  await Bun.write(join(binDir, "cloudflared"), "#!/usr/bin/env bash\nexit 0\n");
+  await chmod(join(binDir, "tmux"), 0o755);
+  await chmod(join(binDir, "cloudflared"), 0o755);
+  process.env.DECKTERM_DOCTOR_SCRIPT = doctorScript;
+  process.env.DECKTERM_DOCTOR_ENV = envFile;
+  process.env.PATH = `${binDir}:${previousPath || ""}`;
+
+  const { createWebApp } = await import("./server");
+  const res = await createWebApp().fetch(
+    new Request("https://deckterm.example.com/api/onboarding/doctor?profile=cloudflare", {
+      headers: {
+        "cf-ray": "live-ray",
+        "cf-access-jwt-assertion": "header.payload.signature",
+        "x-forwarded-proto": "https",
+      },
+    }),
+  );
+  const payload = await res.json();
+  expect(payload.status).toBe("warning");
+  for (const key of ["CF_ACCESS_TEAM_NAME", "CF_ACCESS_AUD"]) {
+    const line = payload.checks.find((c: { message: string }) =>
+      c.message.startsWith(`${key}: CF_ACCESS_REQUIRED=1 but`),
+    );
+    expect(line?.status).toBe("warning");
+  }
+});
+
+test("the Setup wizard writes the settings file in systemd's quoting, and a value in it is read back exactly and never run", async () => {
+  clearInheritedDoctorEnv();
+  const dir = await createTempDir(".deckterm-onboarding-apply-quoting-");
+  const envFile = join(dir, ".env");
+  const doctorScript = join(dir, "doctor.sh");
+  const marker = join(dir, "pwned");
+  await writeFile(
+    envFile,
+    [
+      "PORT=4174",
+      "HOST=0.0.0.0",
+      `OTHER='$(touch ${marker}) \`touch ${marker}\`'`,
+      "",
+    ].join("\n"),
+  );
+  await writeFile(
+    doctorScript,
+    ["#!/usr/bin/env bash", "echo 'DeckTerm doctor'", ""].join("\n"),
+  );
+  await chmod(doctorScript, 0o755);
+  process.env.DECKTERM_DOCTOR_SCRIPT = doctorScript;
+  process.env.DECKTERM_DOCTOR_ENV = envFile;
+
+  const roots = `${dir}/a folder with spaces`;
+  const { createWebApp } = await import("./server");
+  const res = await createWebApp().fetch(
+    new Request("http://deckterm.test/api/onboarding/apply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ profile: "nginx", allowedFileRoots: roots }),
+    }),
+  );
+  expect(res.status).toBe(200);
+  const payload = await res.json();
+  const content = await readFile(envFile, "utf8");
+  expect(content).toContain(`ALLOWED_FILE_ROOTS='${roots}'`);
+  expect(content).toContain(`OTHER='$(touch ${marker}) \`touch ${marker}\`'`);
+  expect(payload.report.config.allowedFileRoots).toEqual([roots]);
+  expect(await Bun.file(marker).exists()).toBe(false);
+});
+
+test("a value that swallowed the next lines through an unclosed quote is shown nowhere in the Setup report, and the report names the setting and its line (review B5)", async () => {
+  clearInheritedDoctorEnv();
+  const dir = await createTempDir(".deckterm-onboarding-open-quote-");
+  const envFile = join(dir, ".env");
+  await writeFile(
+    envFile,
+    [
+      "DECKTERM_PUBLISH_MODE=cloudflare-tunnel",
+      "TRUSTED_ORIGINS=https://deckterm.example.test",
+      'HOST="127.0.0.1',
+      "API_TOKEN=fake-token-zz92",
+      "PORT=4291",
+      "",
+    ].join("\n"),
+  );
+  // The real command-line doctor, so its output (kept in the report) is
+  // checked too.
+  process.env.DECKTERM_DOCTOR_SCRIPT = join(import.meta.dir, "..", "scripts", "doctor.sh");
+  process.env.DECKTERM_DOCTOR_ENV = envFile;
+
+  const { createWebApp } = await import("./server");
+  const res = await createWebApp().fetch(
+    new Request("http://deckterm.test/api/onboarding/doctor"),
+  );
+  expect(res.status).toBe(200);
+  const text = await res.text();
+  expect(text).not.toContain("fake-token-zz92");
+  const payload = JSON.parse(text);
+  expect(payload.config.host).toBe("");
+  expect(payload.checks).toContainEqual(
+    expect.objectContaining({
+      status: "failed",
+      message: expect.stringMatching(/^HOST \(line 3\) .*quote is probably not closed/),
+    }),
+  );
+});

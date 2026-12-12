@@ -297,3 +297,18 @@ does not change, because it runs with isolation off.
   release (the new broker still answers older servers with `ok`). No server runs with isolation on today. One
   independent review (Codex, text only): no P1; the new Alice-and-Bob case now restores the broker after a failed
   install too. That case needs root and runs only in CI.
+- **Slice I2 in CI, 12 December 2026.** The Alice-and-Bob suite ran 60 cases with none failing, the new
+  protocol-1 refusal among them.
+- **Slice I3, 12 December 2026.** Built as written, with these differences. Start-up also requires the exact
+  `root.use` grant and that the stored path still resolves to itself (no symbolic link on the way). A record is
+  written only with isolation on; databases from before the migration, and mappings made with isolation off, are
+  recorded by a backfill from the `root.provision` audit rows at every start with isolation on. The home check
+  moved to `os-mapping-eligibility.ts`, one rule for the mapping route and start-up. The end-to-end harness no
+  longer lists the homes in `ALLOWED_FILE_ROOTS` (the old value used a colon and named no real folder), and gains
+  `restart()`. One independent review (Codex, text only), four findings fixed with tests: the backfill ignores
+  audit rows older than the current mapping; the delete route removes the mapping, revokes the home grants and
+  removes the records in one transaction, and start-up revokes the grant of a record whose mapping is gone; every
+  mapping is backfilled whatever its status; the mapping route checks and provisions the home's real path. Open
+  follow-ups: a mapping suspended across a restart gets its home back only at the next start after it is
+  reactivated; the delete route's second source (the account's current home) compares paths as written, so a home
+  behind a linked parent is found only through its record. The new restart case runs only in CI.

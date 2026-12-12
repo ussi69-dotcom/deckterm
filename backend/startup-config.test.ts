@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   isLoopbackBindHost,
+  shownHost,
   PUBLISH_MODES,
   SIGN_IN_SOURCES,
   StartupConfigError,
@@ -249,4 +250,19 @@ describe("tables and output", () => {
     expect(error.problems).toEqual(problems);
     expect(error.message).toBe(text);
   });
+});
+
+test("a host is shown only when it is one line of host characters; the tunnel refusal never echoes anything else (review B5)", () => {
+  expect(shownHost("127.0.0.1")).toBe("127.0.0.1");
+  expect(shownHost("[::1]")).toBe("[::1]");
+  expect(shownHost("deckterm-host.example.test")).toBe("deckterm-host.example.test");
+  expect(shownHost("127.0.0.1\nAPI_TOKEN=fake-token-zz93")).toBe("(value not shown)");
+  expect(shownHost("a b")).toBe("(value not shown)");
+  expect(shownHost("x".repeat(256))).toBe("(value not shown)");
+  const problems = validateStartupConfig(
+    { DECKTERM_PUBLISH_MODE: "cloudflare-tunnel", TRUSTED_ORIGINS: "https://deckterm.example.test" },
+    { host: "127.0.0.1\nAPI_TOKEN=fake-token-zz93", port: 4291 },
+  );
+  expect(JSON.stringify(problems)).not.toContain("fake-token-zz93");
+  expect(problems.filter((p) => p.level === "error").map((p) => p.key)).toEqual(["HOST"]);
 });

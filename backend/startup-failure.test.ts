@@ -631,3 +631,40 @@ test("the release driver's preflight start with a complete cloudflare-access set
     terminals: 0,
   });
 });
+
+for (const [label, extra] of [
+  ["a tunnel-mode refusal", { DECKTERM_PUBLISH_MODE: "cloudflare-tunnel" }],
+  ["a failed listen in development", { DECKTERM_RUNTIME_ENV: "development" }],
+] as const) {
+  test(`a HOST that swallowed another line is not echoed by start-up (${label}, review B5)`, async () => {
+    const stateDir = await isolatedStateDir();
+    const port = await getFreePort();
+    const child = Bun.spawn(["bun", "--no-env-file", "backend/index.ts"], {
+      cwd: process.cwd(),
+      env: {
+        HOME: process.env.HOME || "/tmp",
+        PATH: process.env.PATH || "/usr/bin:/bin",
+        HOST: "127.0.0.1\nAPI_TOKEN=fake-token-zz94",
+        PORT: String(port),
+        TRUSTED_ORIGINS: "https://deckterm.example.test",
+        TMUX_BACKEND: "0",
+        DECKTERM_STATE_DIR: join(stateDir, "state"),
+        ...extra,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    childProcesses.add(child);
+    const exitCode = await Promise.race([
+      child.exited,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 10_000)),
+    ]);
+    child.kill();
+    childProcesses.delete(child);
+    const output =
+      (await new Response(child.stdout).text()) + (await new Response(child.stderr).text());
+    expect(exitCode).toBe(1);
+    expect(output).not.toContain("fake-token-zz94");
+    expect(output).toContain("(value not shown)");
+  });
+}

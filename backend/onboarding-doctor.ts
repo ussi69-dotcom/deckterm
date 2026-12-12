@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { access, readFile, writeFile, stat, chmod } from "node:fs/promises";
+import { access, readFile, stat } from "node:fs/promises";
 import { delimiter, join, resolve } from "node:path";
 import {
   evaluateHomeRootCoverage,
@@ -12,6 +12,20 @@ import {
 } from "./service-lifecycle";
 import { buildPathRedactor } from "./services/path-visibility";
 import type { BrokerHandshakeResult } from "./services/broker-client";
+import { parseEnvFile, writeEnvFileUpdates } from "./env-file";
+import { PUBLISH_MODES, validateStartupConfig } from "./startup-config";
+import {
+  TMUX_BACKEND_OFF_MESSAGE,
+  TMUX_MISSING_MESSAGE,
+  multiLineValueMessage,
+  portDiffersMessage,
+  problemMessage,
+  tmuxVersionVerdict,
+} from "./doctor-rules";
+
+// The settings file is read and written only through backend/env-file.ts
+// (systemd's rules, as data). Kept as an export for existing importers.
+export { parseEnvContent } from "./env-file";
 
 export type DoctorCheckStatus = "ok" | "warning" | "failed";
 export type DoctorPublishMode =
@@ -108,6 +122,10 @@ export type OnboardingDoctorResult = {
   checks: DoctorCheck[];
   config: DoctorConfig;
   requestContext: DoctorRequestContext;
+  /** What this server is really bound to (null before binding, for example
+   *  in tests that only build the app). `config.port` is what the settings
+   *  file says; the two differ until the next restart. */
+  runtime: { host: string | null; port: string | null };
   recommendations: string[];
   wizard: SetupWizardPlan;
 };
@@ -141,6 +159,8 @@ type RunDoctorOptions = {
   /** Checks computed by the server from its own state (for example
    *  `admin-see-and-end`), appended to the report as they are. */
   extraChecks?: DoctorCheck[];
+  /** The address the running server is bound to (backend/services/runtime-file.ts). */
+  runtime?: { host: string; port: number } | null;
 };
 
 type ApplyOnboardingOptions = RunDoctorOptions & {
@@ -158,74 +178,6 @@ function slugifyCheckId(value: string) {
       .replace(/^-+|-+$/g, "")
       .slice(0, 64) || "check"
   );
-}
-
-function stripEnvValueQuotes(value: string) {
-  const trimmed = value.trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    return trimmed.slice(1, -1);
-  }
-  return trimmed;
-}
-
-function serializeEnvValue(value: string) {
-  if (/^[A-Za-z0-9_./:,@+=-]*$/.test(value)) {
-    return value;
-  }
-  return JSON.stringify(value);
-}
-
-export function parseEnvContent(content: string): Record<string, string> {
-  const values: Record<string, string> = {};
-  for (const rawLine of content.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
-
-    const withoutExport = line.startsWith("export ")
-      ? line.slice(7).trim()
-      : line;
-    const separatorIndex = withoutExport.indexOf("=");
-    if (separatorIndex <= 0) continue;
-
-    const key = withoutExport.slice(0, separatorIndex).trim();
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
-
-    values[key] = stripEnvValueQuotes(withoutExport.slice(separatorIndex + 1));
-  }
-  return values;
-}
-
-function upsertEnvContent(content: string, updates: Record<string, string>) {
-  const pending = new Map(Object.entries(updates));
-  const lines = content.split(/\r?\n/);
-  const nextLines = lines.map((rawLine) => {
-    const line = rawLine.trim();
-    const withoutExport = line.startsWith("export ")
-      ? line.slice(7).trim()
-      : line;
-    const separatorIndex = withoutExport.indexOf("=");
-    if (separatorIndex <= 0) return rawLine;
-
-    const key = withoutExport.slice(0, separatorIndex).trim();
-    if (!pending.has(key)) return rawLine;
-
-    const value = pending.get(key) || "";
-    pending.delete(key);
-    return `${key}=${serializeEnvValue(value)}`;
-  });
-
-  while (nextLines.length && nextLines[nextLines.length - 1] === "") {
-    nextLines.pop();
-  }
-
-  for (const [key, value] of pending) {
-    nextLines.push(`${key}=${serializeEnvValue(value)}`);
-  }
-
-  return `${nextLines.join("\n")}\n`;
 }
 
 export function parseDoctorChecks(output: string): DoctorCheck[] {
@@ -301,6 +253,42 @@ function getProfileLabel(profile: DoctorPublishMode) {
   );
 }
 
+async function commandPath(command: string, env: NodeJS.ProcessEnv) {
+  for (const dir of String(env.PATH || "").split(delimiter)) {
+    if (!dir) continue;
+    try {
+      await access(join(dir, command), constants.X_OK);
+      return join(dir, command);
+    } catch {
+      // Try the next PATH entry.
+    }
+  }
+  return null;
+}
+
+async function commandOutput(
+  binary: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+): Promise<string> {
+  try {
+    const proc = Bun.spawn([binary, ...args], {
+      stdout: "pipe",
+      stderr: "ignore",
+      env: { PATH: env.PATH || "" },
+    });
+    const timer = setTimeout(() => proc.kill(), 3_000);
+    const [out] = await Promise.all([
+      new Response(proc.stdout).text(),
+      proc.exited,
+    ]);
+    clearTimeout(timer);
+    return out;
+  } catch {
+    return "";
+  }
+}
+
 async function commandExists(command: string, env: NodeJS.ProcessEnv) {
   for (const dir of String(env.PATH || "").split(delimiter)) {
     if (!dir) continue;
@@ -314,6 +302,39 @@ async function commandExists(command: string, env: NodeJS.ProcessEnv) {
   return false;
 }
 
+// The settings file's values (read as data, systemd's rules) over the
+// process environment: the same merge the command-line doctor uses.
+async function readSettingsValues({
+  envFile,
+  env,
+}: {
+  envFile: string;
+  env: NodeJS.ProcessEnv;
+}): Promise<{
+  envFileExists: boolean;
+  values: Record<string, string | undefined>;
+  /** Settings in the file whose value spans lines (an unclosed quote). */
+  multiLine: Array<{ key: string; line: number }>;
+}> {
+  // No prototype: a setting named __proto__ or toString is an ordinary name.
+  const values: Record<string, string | undefined> = Object.assign(
+    Object.create(null),
+    env,
+  );
+  try {
+    const parsed = parseEnvFile(await readFile(envFile, "utf8"));
+    return {
+      envFileExists: true,
+      values: Object.assign(values, parsed.values),
+      multiLine: parsed.entries
+        .filter((entry) => /[\r\n]/.test(entry.value))
+        .map(({ key, line }) => ({ key, line })),
+    };
+  } catch {
+    return { envFileExists: false, values, multiLine: [] };
+  }
+}
+
 async function readEnvConfig({
   envFile,
   env,
@@ -321,17 +342,17 @@ async function readEnvConfig({
   envFile: string;
   env: NodeJS.ProcessEnv;
 }): Promise<DoctorConfig> {
-  let envFileExists = false;
-  let envValues: Record<string, string> = {};
-  try {
-    envValues = parseEnvContent(await readFile(envFile, "utf8"));
-    envFileExists = true;
-  } catch {
-    envValues = {};
-  }
+  const { envFileExists, values: envValues } = await readSettingsValues({
+    envFile,
+    env,
+  });
 
-  const value = (key: string, fallback = "") =>
-    envValues[key] ?? env[key] ?? fallback;
+  // A value that spans lines is never shown (it may hold what an unclosed
+  // quote swallowed); settingsChecks reports the setting and its line.
+  const value = (key: string, fallback = "") => {
+    const found = envValues[key] ?? fallback;
+    return /[\r\n]/.test(found) ? "" : found;
+  };
 
   const trustedOrigins = splitCsv(value("TRUSTED_ORIGINS"));
 
@@ -454,18 +475,20 @@ async function buildDeploymentChecks({
     checks.push(
       createConfigCheck(
         tmuxAvailable ? "ok" : "failed",
-        tmuxAvailable
-          ? "tmux is installed"
-          : "TMUX_BACKEND=1 but tmux is not installed",
+        tmuxAvailable ? "tmux is installed" : TMUX_MISSING_MESSAGE,
       ),
     );
+    // The version the service would start (same rule as the command-line
+    // doctor). An unreadable version adds no line here.
+    const tmuxPath = tmuxAvailable ? await commandPath("tmux", env) : null;
+    const verdict = tmuxPath
+      ? tmuxVersionVerdict(await commandOutput(tmuxPath, ["-V"], env))
+      : null;
+    if (verdict) {
+      checks.push(createConfigCheck(verdict.status, verdict.message));
+    }
   } else {
-    checks.push(
-      createConfigCheck(
-        "warning",
-        "TMUX_BACKEND is disabled; terminal sessions will not survive server restarts",
-      ),
-    );
+    checks.push(createConfigCheck("warning", TMUX_BACKEND_OFF_MESSAGE));
   }
 
   if (isCloudflareMode(config.publishMode)) {
@@ -624,6 +647,12 @@ const LIVE_JWT_DOWNGRADE_IDS = new Set([
   "cf-access-required-1-but-cf-access-aud-is-empty",
   "cloudflare-access-credentials-are-incomplete",
 ]);
+// The same two findings as the command-line doctor prints them since slice 5
+// (the start-up check's problem, prefixed with the setting's name).
+const LIVE_JWT_DOWNGRADE_PREFIXES = [
+  "CF_ACCESS_TEAM_NAME: CF_ACCESS_REQUIRED=1 but CF_ACCESS_TEAM_NAME is empty",
+  "CF_ACCESS_AUD: CF_ACCESS_REQUIRED=1 but CF_ACCESS_AUD is empty",
+];
 
 function applyLiveCloudflareEvidence(
   checks: DoctorCheck[],
@@ -633,7 +662,13 @@ function applyLiveCloudflareEvidence(
     return;
   }
   for (const check of checks) {
-    if (check.status === "failed" && LIVE_JWT_DOWNGRADE_IDS.has(check.id)) {
+    if (
+      check.status === "failed" &&
+      (LIVE_JWT_DOWNGRADE_IDS.has(check.id) ||
+        LIVE_JWT_DOWNGRADE_PREFIXES.some((prefix) =>
+          check.message.startsWith(prefix),
+        ))
+    ) {
       check.status = "warning";
       check.raw = check.raw.replace(/^FAIL(ED)?:/i, "WARN:");
     }
@@ -1178,6 +1213,55 @@ async function resolveDoctorContext(options: RunDoctorOptions) {
   return { cwd, env, lifecycle, envFile };
 }
 
+/**
+ * Checks on the settings file that the generic config above cannot show:
+ * an unknown publish mode is an error (the slice 1 start-up check's own
+ * problem, so the server, this report and the command-line doctor say the
+ * same; DoctorConfig.publishMode falls back to "local" for display), and the
+ * port the file names against the port this server is bound to.
+ */
+async function settingsChecks({
+  envFile,
+  env,
+  config,
+  runtime,
+}: {
+  envFile: string;
+  env: NodeJS.ProcessEnv;
+  config: DoctorConfig;
+  runtime?: { host: string; port: number } | null;
+}): Promise<DoctorCheck[]> {
+  const checks: DoctorCheck[] = [];
+  const { values, multiLine } = await readSettingsValues({ envFile, env });
+  for (const { key, line } of multiLine) {
+    checks.push(createConfigCheck("failed", multiLineValueMessage(key, line)));
+  }
+  const mode = values.DECKTERM_PUBLISH_MODE || "";
+  if (!Object.hasOwn(PUBLISH_MODES, mode)) {
+    const port = Number.parseInt(config.port, 10);
+    for (const problem of validateStartupConfig(values, {
+      host: config.host,
+      port: Number.isFinite(port) ? port : 0,
+    })) {
+      if (
+        problem.key === "DECKTERM_PUBLISH_MODE" &&
+        problem.problem.startsWith("Unknown publish mode")
+      ) {
+        checks.push(createConfigCheck("failed", problemMessage(problem)));
+      }
+    }
+  }
+  if (runtime && String(runtime.port) !== String(config.port)) {
+    checks.push(
+      createConfigCheck(
+        "warning",
+        portDiffersMessage(String(config.port), String(runtime.port)),
+      ),
+    );
+  }
+  return checks;
+}
+
 export async function runOnboardingDoctor(
   options: RunDoctorOptions = {},
 ): Promise<OnboardingDoctorResult> {
@@ -1231,16 +1315,24 @@ export async function runOnboardingDoctor(
     ];
   }
 
-  checks = [
-    ...checks,
+  // The server's own checks. A line the command-line doctor already printed
+  // (the same message, so the same id) is not repeated.
+  const scriptIds = new Set(checks.map((check) => check.id));
+  const ownChecks = [
+    ...(await settingsChecks({
+      envFile,
+      env,
+      config,
+      runtime: options.runtime,
+    })),
     ...(await buildDeploymentChecks({
       config,
       env,
       lifecycle,
       needrestartConfigDir: options.needrestartConfigDir,
     })),
-    ...(options.extraChecks ?? []),
-  ];
+  ].filter((check) => !scriptIds.has(check.id));
+  checks = [...checks, ...ownChecks, ...(options.extraChecks ?? [])];
   applyLiveCloudflareEvidence(checks, requestContext);
   const liveJwtRescue =
     requestContext.viaCloudflare &&
@@ -1264,6 +1356,10 @@ export async function runOnboardingDoctor(
     checks,
     config,
     requestContext,
+    runtime: {
+      host: options.runtime?.host ?? null,
+      port: options.runtime ? String(options.runtime.port) : null,
+    },
     recommendations: buildRecommendations(config, checks, requestContext),
     wizard: buildSetupWizard({
       config,
@@ -1316,14 +1412,7 @@ export async function applyOnboardingProfile(
   const config = await readEnvConfig({ envFile, env });
   const updates = buildApplyEnvUpdates({ config, env, profile, options });
 
-  let currentContent = "";
-  try {
-    currentContent = await readFile(envFile, "utf8");
-  } catch {
-    currentContent = "";
-  }
-
-  await writeFile(envFile, upsertEnvContent(currentContent, updates));
+  await writeEnvFileUpdates(envFile, updates);
 
   return {
     profile,
@@ -1373,14 +1462,7 @@ export async function applyOnboardingRemediation(
     updates.TRUSTED_ORIGINS = String(options.publicOrigin).trim();
   }
 
-  let currentContent = "";
-  try {
-    currentContent = await readFile(envFile, "utf8");
-  } catch {
-    currentContent = "";
-  }
-
-  await writeFile(envFile, upsertEnvContent(currentContent, updates));
+  await writeEnvFileUpdates(envFile, updates);
 
   const report = await runOnboardingDoctor({
     ...options,

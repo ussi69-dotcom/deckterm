@@ -14,6 +14,10 @@ import {
 } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { actorIdentityTriple, type DeckTermActor } from "./foundation-actors";
+import {
+  inspectMappedHome,
+  osMappingProtectedPathsFor,
+} from "./os-mapping-eligibility";
 
 export type FoundationEnv = Record<string, string | undefined>;
 
@@ -76,6 +80,10 @@ const PUSH_SUBSCRIPTIONS_MIGRATION = 10;
 const AGENT_RESUME_MIGRATION = 11;
 // A reservation left behind by a process that died frees itself after this.
 export const AGENT_RESUME_RESERVATION_TTL_MS = 60_000;
+// Isolation plan slice I3: which project root was provisioned as a mapped
+// user's home, so start-up can load it back and the mapping delete route can
+// revoke it after a restart. A new table, not columns (release driver rule).
+const OS_MAPPING_ROOTS_MIGRATION = 12;
 
 export type ScopedGrantCapability =
   | "terminal.create"
@@ -495,6 +503,28 @@ export function migrateFoundationDb(db: Database): void {
       "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
     ).run(AGENT_RESUME_MIGRATION, new Date().toISOString());
   }
+
+  // Migration 12 (isolation plan I3): a record that a root was provisioned
+  // as a mapped user's home. A record of what was allowed, never the
+  // permission: start-up re-checks the mapping, the grant and the real
+  // folder before loading it. No foreign keys (release driver rule, as
+  // migration 11); rows of a user without a mapping are removed at start-up.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS os_mapping_roots (
+      user_id TEXT NOT NULL,
+      root_id TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, root_id)
+    );
+  `);
+  const osMappingRootsExisting = db
+    .query("SELECT version FROM schema_migrations WHERE version = ?")
+    .get(OS_MAPPING_ROOTS_MIGRATION);
+  if (!osMappingRootsExisting) {
+    db.query(
+      "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+    ).run(OS_MAPPING_ROOTS_MIGRATION, new Date().toISOString());
+  }
 }
 
 // Migration 5 (B3 S1): canonical (provider, issuer, subject) identity rows
@@ -781,6 +811,243 @@ export async function provisionProjectRoot(
   return { rootId: id, created: true };
 }
 
+// ── Mapped home roots (isolation plan slice I3) ───────────────────────────
+
+/** Record that `rootId` was provisioned as `userId`'s mapped home. */
+export function recordOsMappingRoot(
+  db: Database,
+  opts: { userId: string; rootId: string; now?: Date },
+): void {
+  db.query(
+    `INSERT OR IGNORE INTO os_mapping_roots (user_id, root_id, created_at)
+     VALUES (?, ?, ?)`,
+  ).run(opts.userId, opts.rootId, isoDate(opts.now || new Date()));
+}
+
+/** The roots recorded as `userId`'s mapped home (any mapping status). */
+export function listOsMappingRootIds(db: Database, userId: string): string[] {
+  return (
+    db
+      .query(
+        "SELECT root_id FROM os_mapping_roots WHERE user_id = ? ORDER BY created_at",
+      )
+      .all(userId) as Array<{ root_id: string }>
+  ).map((row) => row.root_id);
+}
+
+export function deleteOsMappingRoots(db: Database, userId: string): void {
+  db.query("DELETE FROM os_mapping_roots WHERE user_id = ?").run(userId);
+}
+
+function hasExactRootUseGrant(
+  db: Database,
+  userId: string,
+  rootId: string,
+): boolean {
+  return Boolean(
+    db
+      .query(
+        `SELECT 1 FROM scoped_grants
+         WHERE user_id = ? AND capability = 'root.use'
+           AND resource_type = 'root' AND resource_id = ?`,
+      )
+      .get(userId, rootId),
+  );
+}
+
+/**
+ * Databases from before migration 12 have mapped homes without a record. The
+ * mapping route wrote a `root.provision` audit row for each (audit rows are
+ * never pruned), so a home is recorded when that row names this user and
+ * this mapping's account, was written at or after this mapping row was
+ * created (`user_os_mappings.created_at`, so a row from an earlier mapping
+ * of the same person never counts), the root still exists and the user still
+ * holds root.use on it. Every mapping is backfilled whatever its status, so a
+ * later delete finds the home; only loading requires an active mapping.
+ * Nothing else qualifies: a root that came only from ALLOWED_FILE_ROOTS
+ * never has such a row.
+ */
+function backfillOsMappingRoots(db: Database, now: Date): void {
+  const mappings = db
+    .query("SELECT user_id, os_username, created_at FROM user_os_mappings")
+    .all() as Array<{
+    user_id: string;
+    os_username: string;
+    created_at: string;
+  }>;
+  if (mappings.length === 0) return;
+  const provisions = db
+    .query(
+      `SELECT resource_id, data_json, created_at FROM audit_events
+       WHERE action = 'root.provision' AND decision = 'allow'
+         AND resource_type = 'root' AND resource_id IS NOT NULL
+       ORDER BY created_at`,
+    )
+    .all() as Array<{
+    resource_id: string;
+    data_json: string;
+    created_at: string;
+  }>;
+  for (const provision of provisions) {
+    let data: { userId?: unknown; osUsername?: unknown };
+    try {
+      data = JSON.parse(provision.data_json);
+    } catch {
+      continue;
+    }
+    // Both times are ISO-8601 UTC strings from isoDate, so they compare as text.
+    const mapping = mappings.find(
+      (m) =>
+        m.user_id === data.userId &&
+        m.os_username === data.osUsername &&
+        provision.created_at >= m.created_at,
+    );
+    if (!mapping) continue;
+    const rootExists = db
+      .query("SELECT 1 FROM project_roots WHERE id = ?")
+      .get(provision.resource_id);
+    if (!rootExists) continue;
+    if (!hasExactRootUseGrant(db, mapping.user_id, provision.resource_id)) {
+      continue;
+    }
+    recordOsMappingRoot(db, {
+      userId: mapping.user_id,
+      rootId: provision.resource_id,
+      now,
+    });
+  }
+}
+
+/**
+ * A record whose user has no mapping any more is what a mapping delete that
+ * stopped half-way leaves behind (or a user removed with the mapping). Its
+ * exact root.use grant is revoked, with the same root.revoke audit row the
+ * delete route writes (reason: found at start-up), and the record removed,
+ * all in one transaction.
+ */
+function revokeOrphanOsMappingRoots(db: Database, now: Date): void {
+  const orphans = db
+    .query(
+      `SELECT user_id, root_id FROM os_mapping_roots
+       WHERE user_id NOT IN (SELECT user_id FROM user_os_mappings)
+       ORDER BY created_at, root_id`,
+    )
+    .all() as Array<{ user_id: string; root_id: string }>;
+  if (orphans.length === 0) return;
+  db.transaction(() => {
+    for (const orphan of orphans) {
+      const revoked = db
+        .query(
+          `DELETE FROM scoped_grants
+           WHERE user_id = ? AND capability = 'root.use'
+             AND resource_type = 'root' AND resource_id = ?`,
+        )
+        .run(orphan.user_id, orphan.root_id);
+      if (revoked.changes > 0) {
+        writeAuditEvent(db, {
+          actorUserId: null,
+          action: "root.revoke",
+          resourceType: "root",
+          resourceId: orphan.root_id,
+          decision: "allow",
+          reason: "os_mapping_missing_at_startup",
+          data: { userId: orphan.user_id },
+          now,
+        });
+      }
+      db.query(
+        "DELETE FROM os_mapping_roots WHERE user_id = ? AND root_id = ?",
+      ).run(orphan.user_id, orphan.root_id);
+    }
+  })();
+}
+
+/**
+ * Start-up under isolation only: load each recorded mapped home whose
+ * mapping is active, whose root.use grant still exists, and whose real
+ * folder still passes the home check a new mapping must pass, reached with
+ * no symbolic link on the way. A record that fails is not loaded and gets
+ * one log line naming the root and user ids and the reason, never the path.
+ */
+async function loadMappedHomeRoots({
+  db,
+  stateDir,
+  env,
+  now,
+  loadedIds,
+}: {
+  db: Database;
+  stateDir: string;
+  env: FoundationEnv;
+  now: Date;
+  loadedIds: Set<string>;
+}): Promise<FoundationRoot[]> {
+  revokeOrphanOsMappingRoots(db, now);
+  backfillOsMappingRoots(db, now);
+
+  const records = db
+    .query(
+      `SELECT r.user_id, r.root_id, m.status, m.os_uid, p.path
+       FROM os_mapping_roots r
+       JOIN user_os_mappings m ON m.user_id = r.user_id
+       LEFT JOIN project_roots p ON p.id = r.root_id
+       ORDER BY r.created_at, r.root_id`,
+    )
+    .all() as Array<{
+    user_id: string;
+    root_id: string;
+    status: string;
+    os_uid: number;
+    path: string | null;
+  }>;
+  const protectedPaths = osMappingProtectedPathsFor(stateDir);
+  const loaded: FoundationRoot[] = [];
+  for (const record of records) {
+    // Already loaded from ALLOWED_FILE_ROOTS (the administrator listed it).
+    if (loadedIds.has(record.root_id)) continue;
+    const reason = await mappedHomeRefusal(db, record, protectedPaths);
+    if (reason) {
+      console.warn(
+        `[foundation] mapped home root ${record.root_id} of user ${record.user_id} not loaded at start-up: ${reason}`,
+      );
+      continue;
+    }
+    const path = record.path as string;
+    loadedIds.add(record.root_id);
+    loaded.push({
+      id: record.root_id,
+      name: basename(path) || path,
+      path,
+      status: "active",
+      warning: isHomeRoot(path, env) ? "broad_home_root" : null,
+    });
+  }
+  return loaded;
+}
+
+async function mappedHomeRefusal(
+  db: Database,
+  record: { user_id: string; root_id: string; status: string; os_uid: number; path: string | null },
+  protectedPaths: string[],
+): Promise<string | null> {
+  if (record.status !== "active") return "mapping_not_active";
+  if (!record.path) return "root_missing";
+  if (!hasExactRootUseGrant(db, record.user_id, record.root_id)) {
+    return "no_root_use_grant";
+  }
+  // The stored path was canonical when it was provisioned; if resolving it
+  // now gives another path, a symbolic link was put somewhere on the way.
+  let real: string;
+  try {
+    real = await realpath(record.path);
+  } catch {
+    return "folder_missing";
+  }
+  if (real !== record.path) return "symbolic_link_on_path";
+  const home = inspectMappedHome(record.path, record.os_uid, protectedPaths);
+  return home.ok ? null : home.reason;
+}
+
 // ── The first-owner (bootstrap) token ─────────────────────────────────────
 // Installer plan slice 2. The token is a secret that makes its holder the
 // owner of the server: it lives only in `<state dir>/bootstrap-token` (0600
@@ -977,6 +1244,17 @@ export async function initializeFoundationState({
   migrateFoundationDb(db);
 
   const roots = await importProjectRoots({ db, allowedFileRoots, env, now });
+  if (env.DECKTERM_OS_ISOLATION === "1") {
+    roots.push(
+      ...(await loadMappedHomeRoots({
+        db,
+        stateDir,
+        env,
+        now,
+        loadedIds: new Set(roots.map((root) => root.id)),
+      })),
+    );
+  }
   const bootstrap = await ensureBootstrapToken({ db, stateDir, env, now });
 
   return { db, bootstrap, roots };

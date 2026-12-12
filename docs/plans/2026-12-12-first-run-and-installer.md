@@ -398,3 +398,33 @@ Slices 1-5 are independent of 6-14 except that 3 needs 2's `tokenExpiresAt`, 5 b
   had opened the old file refuses after a renewal instead of using up the new one, with a test that forces that
   order; the command checks for an owner again after writing; the command says when its expiry assumes the default
   lifetime).
+- **Slice 5, 12 December 2026.** Built as written, with these differences. The Setup panel gets configuration
+  problems from the command-line doctor's lines and calls the start-up check itself only for an unknown publish
+  mode: calling it for every problem would turn an existing test red, and that test pins what the panel shows when
+  the script is replaced. A placeholder value is the doctors' finding only; start-up still accepts it. The tmux
+  rule (3.4 or newer) lives in `backend/doctor-rules.ts` until slice 9; the warning about a client and a server of
+  different versions is left to slice 9. A missing `runtime.json` is a warning, so the doctor can run before the
+  first start. One independent review (Codex, text only) found two serious and five smaller defects, all fixed with
+  tests: programs are run only from the doctor's own `PATH`, never one the settings file sets; a rewrite keeps the
+  file's owner and group or writes nothing; every rewrite is checked by parsing the result; a value that runs over
+  several lines (an unclosed quote) is shown nowhere, and start-up lines print the bind host only when it looks like
+  one; the health answer must name the release that `runtime.json` records; a link to a missing file is refused.
+  The re-check closed both serious ones. Known limit: the doctor reports what systemd gives the service. Bun's own
+  reader (the release driver's trial start, a development checkout) expands `$NAME` even inside single quotes and
+  cuts an unquoted value at ` #`, so a value with `$` can read differently there. The installer (slice 8) must
+  write values both readers take the same way.
+- **Slice 7, 12 December 2026.** Built as written, with these differences, all on the side of refusing. Besides
+  the plan's two conditions the mode refuses on: a `previous` link; any DeckTerm file in the state folder
+  (`runtime.json` from slice 5 among them); any entry in the schema-contracts folder; something listening on the
+  target port; a unit that is already active; a state folder that is not set in the settings file itself (it is
+  never guessed, because the service may get another home folder than the driver); and a state folder that is the
+  same as, inside or around a place the mode creates or removes. The unit is started with `start`, and stopped
+  again after a failed or interrupted start. A release folder that was there before the run is never used or
+  removed. "Verify on dev" was not run with the real backend (the driver installs packages from the registry);
+  the test that installs and then upgrades with a backup covers the same sequence with stand-ins. One independent
+  review (Codex, text only): one serious finding (a state folder inside the release folder would be removed by
+  cleanup) fixed in two layers after the re-check, two smaller ones fixed. Not changed, with the reason: a release
+  tree that plants a `RELEASE_ID` link and a racing rename of the release folder both need the release's own code
+  or the service account; the order of `mkdir` and `chmod` before the checks and the candidate log dump are
+  unchanged shared code of the normal path. Known limit: when the service started and wrote its state before the
+  failure, a retry refuses until a person has looked at that state folder.

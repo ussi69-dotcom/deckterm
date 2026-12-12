@@ -121,6 +121,7 @@ export class Harness {
   private certPath!: string;
   private keyPath!: string;
   private sut: SutHandle | null = null;
+  private lastMode: BootMode | null = null;
   readonly aud = AUD;
 
   get baseUrl(): string {
@@ -132,11 +133,22 @@ export class Harness {
     return this.edge.teamName;
   }
 
+  /**
+   * ALLOWED_FILE_ROOTS for every boot: one folder of the harness's own,
+   * comma-separated as the server splits it. The mapped homes are NOT listed,
+   * so a home root can only come from the mapping (live) or from the
+   * database (after a restart, isolation plan slice I3).
+   */
+  private get allowedFileRoots(): string {
+    return [join(this.tmpRoot, "projects")].join(",");
+  }
+
   /** One-time setup: temp dirs, cert, mock edge, offline owner seed. */
   async setup(): Promise<void> {
     this.tmpRoot = mkdtempSync(join(tmpdir(), "deckterm-iso-e2e-"));
     this.stateDir = join(this.tmpRoot, "state");
     mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
+    mkdirSync(join(this.tmpRoot, "projects"), { recursive: true, mode: 0o700 });
 
     const cert = genCert(this.tmpRoot);
     this.certPath = cert.certPath;
@@ -200,7 +212,7 @@ export class Harness {
       // Public and proxy modes refuse to start without explicit origins.
       TRUSTED_ORIGINS: `http://127.0.0.1:${port}`,
       DECKTERM_STATE_DIR: this.stateDir,
-      ALLOWED_FILE_ROOTS: "/home/dtalice:/home/dtbob",
+      ALLOWED_FILE_ROOTS: this.allowedFileRoots,
       DECKTERM_OS_ISOLATION: "1",
       TMUX_BACKEND: "1",
       NODE_EXTRA_CA_CERTS: this.certPath,
@@ -271,7 +283,20 @@ export class Harness {
     }
 
     this.sut = { baseUrl, port, stop, logPath };
+    this.lastMode = mode;
     return this.sut;
+  }
+
+  /**
+   * Stop the SUT with SIGTERM and start it again in the same mode on the same
+   * state folder, as a service restart does. The per-user tmux servers live in
+   * their own systemd scopes, outside this child process.
+   */
+  async restart(): Promise<SutHandle> {
+    if (!this.lastMode) throw new Error("SUT was never booted");
+    const mode = this.lastMode;
+    await this.stop();
+    return this.boot(mode);
   }
 
   /**
@@ -290,7 +315,7 @@ export class Harness {
       TRUSTED_ORIGINS: `http://127.0.0.1:${port}`,
       DECKTERM_STATE_DIR:
         stateDir ?? mkdtempSync(join(this.tmpRoot, "negstate-")),
-      ALLOWED_FILE_ROOTS: "/home/dtalice:/home/dtbob",
+      ALLOWED_FILE_ROOTS: this.allowedFileRoots,
       DECKTERM_OS_ISOLATION: "1",
       CF_ACCESS_REQUIRED: "1",
       CF_ACCESS_TEAM_NAME: this.edge.teamName,

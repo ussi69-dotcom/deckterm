@@ -106,8 +106,18 @@ export function isLoopbackBindHost(host: string): boolean {
  * spaces; anything else (a value pasted into the wrong setting) is not
  * echoed into the journal.
  */
-function shownMode(mode: string): string {
+export function shownMode(mode: string): string {
   return /^[A-Za-z][A-Za-z -]{0,31}$/.test(mode) ? `"${mode}"` : "(value not shown: it does not look like a mode name)";
+}
+
+/**
+ * The bind host as it may be printed: one line of host-name or address
+ * characters (letters, digits, dots, colons, hyphens, square brackets), at
+ * most 255 of them. Anything else, such as a value that swallowed the next
+ * lines of a settings file through an unclosed quote, is not echoed.
+ */
+export function shownHost(host: string): string {
+  return /^[A-Za-z0-9.:[\]-]{1,255}$/.test(host) ? host : "(value not shown)";
 }
 
 function validModesText(): string {
@@ -194,7 +204,7 @@ export function validateStartupConfig(
   ) {
     error(
       "HOST",
-      `DECKTERM_PUBLISH_MODE=cloudflare-tunnel refuses to bind non-loopback host ${host}: ` +
+      `DECKTERM_PUBLISH_MODE=cloudflare-tunnel refuses to bind non-loopback host ${shownHost(host)}: ` +
         "in tunnel mode identity is edge-asserted, so a public bind is only safe behind a trusted proxy.",
       "Bind a loopback address (HOST=127.0.0.1), or set DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS=1 to accept the risk.",
     );

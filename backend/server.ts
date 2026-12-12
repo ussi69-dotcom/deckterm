@@ -23,6 +23,7 @@ import { acquireStateOwnership } from "./services/state-ownership";
 import {
   formatStartupWarnings,
   isLoopbackBindHost,
+  shownHost,
   StartupConfigError,
   validateStartupConfig,
 } from "./startup-config";
@@ -130,6 +131,12 @@ import {
   applyOnboardingRemediation,
   redactDoctorPaths,
 } from "./onboarding-doctor";
+import {
+  getBoundRuntime,
+  removeRuntimeFileSync,
+  setBoundRuntime,
+  writeRuntimeFile,
+} from "./services/runtime-file";
 import {
   canSeeRoot,
   statusRoots,
@@ -296,18 +303,23 @@ import {
 import {
   createOsMapping,
   deleteOsMapping,
+  deleteOsMappingRoots,
   getOsMapping,
+  listOsMappingRootIds,
   listOsMappings,
   provisionProjectRoot,
   reactivateOsMapping,
   recordIsolationDeny,
+  recordOsMappingRoot,
   revokeRootUseGrant,
   suspendOsMapping,
 } from "./services/foundation-state";
 import {
   gatherOsAccountFacts,
   evaluateOsAccountEligibility,
+  osMappingProtectedPathsFor,
   resolveEligibilityPolicy,
+  resolveMappedHome,
 } from "./services/os-mapping-eligibility";
 import {
   brokerCheckDetailed,
@@ -5147,7 +5159,12 @@ async function getFoundationStatus(
         process.env.NODE_ENV ||
         "production",
       backendMode: getBackendMode(),
-      port: process.env.PORT || "4174",
+      // The port this server is bound to (installer plan slice 5); the
+      // configured value only before binding (an app built without a server).
+      port: (() => {
+        const bound = getBoundRuntime();
+        return bound ? String(bound.port) : process.env.PORT || "4174";
+      })(),
     },
     auth: {
       actor,
@@ -7996,13 +8013,7 @@ export function createWebApp() {
     const stateDir =
       process.env.DECKTERM_STATE_DIR ||
       `${process.env.HOME || "/home/deploy"}/.deckterm`;
-    return [
-      stateDir,
-      "/usr/local/lib/deckterm/deckterm-broker",
-      "/etc/deckterm",
-      "/etc/deckterm/broker.json",
-      "/etc/sudoers.d/deckterm-broker",
-    ];
+    return osMappingProtectedPathsFor(stateDir);
   }
 
   app.get("/api/os-mappings", async (c) => {
@@ -8101,33 +8112,19 @@ export function createWebApp() {
       // resolver denies any unmapped/suspended actor before a grant is consulted.
       let rootProvisioned: string | null = null;
       const home = facts.home;
-      const homeEligible = (() => {
-        try {
-          if (!home || !home.startsWith("/") || home === "/") return false;
-          if (
-            osMappingProtectedPaths().some(
-              (p) =>
-                home === p ||
-                home.startsWith(p + "/") ||
-                p.startsWith(home + "/"),
-            )
-          )
-            return false;
-          if (home === "/tmp" || home.startsWith("/tmp/")) return false;
-          const st = lstatSync(home);
-          if (!st.isDirectory() || st.isSymbolicLink()) return false;
-          if (st.uid !== facts.uid) return false;
-          if (st.mode & 0o0022) return false; // group/world-writable
-          return true;
-        } catch {
-          return false;
-        }
-      })();
-      if (homeEligible) {
+      // The same check start-up repeats before loading the home back
+      // (isolation plan I3), run on the home's REAL path, which is also the
+      // path provisioned (shared in os-mapping-eligibility).
+      const resolvedHome = resolveMappedHome(
+        home,
+        facts.uid,
+        osMappingProtectedPaths(),
+      );
+      if (resolvedHome.ok) {
         try {
           const { rootId } = await provisionProjectRoot(
             state,
-            home,
+            resolvedHome.path,
             process.env,
           );
           grantScopedCapability(state.db, {
@@ -8136,6 +8133,12 @@ export function createWebApp() {
             resourceType: "root",
             resourceId: rootId,
           });
+          // Isolation plan I3: record that this root is the user's mapped
+          // home, so start-up loads it back (after re-checking it) and the
+          // delete route can revoke it after a restart.
+          if (isOsIsolationEnabled(process.env)) {
+            recordOsMappingRoot(state.db, { userId, rootId });
+          }
           rootProvisioned = rootId;
           writeAuditEvent(state.db, {
             actorUserId: gate.ownerId,
@@ -8321,34 +8324,64 @@ export function createWebApp() {
     } catch (err) {
       debug(`[os-mapping] brokerKill tmux-server failed for ${userId}`, err);
     }
-    deleteOsMapping(state.db, userId);
     // Revoke the auto-provisioned home-root grant (Codex integrated #1) so a later
     // remap to a DIFFERENT unix account cannot inherit root.use over this account's
-    // home. Best-effort: resolve the account's home → its project root → revoke.
+    // home. The home roots recorded for this user (isolation plan I3) are found
+    // after a restart too; the account's home in the live root list stays a
+    // second source (a home mapped while isolation was off has no record).
+    // The account lookup is the second source only and runs before the
+    // transaction: when it fails (the account is already gone), the recorded
+    // home roots are still revoked.
+    let facts: { home: string } = { home: "" };
     try {
-      const facts = gatherOsAccountFacts(
+      facts = gatherOsAccountFacts(
         mapping.osUsername,
         osMappingProtectedPaths(),
       );
-      const homeCanon = facts.home ? canonicalizeLexical(facts.home) : null;
-      if (homeCanon) {
-        const rootRow = state.roots.find(
-          (r) => canonicalizeLexical(r.path) === homeCanon,
-        );
-        if (rootRow && revokeRootUseGrant(state.db, userId, rootRow.id)) {
-          writeAuditEvent(state.db, {
-            actorUserId: gate.ownerId,
-            action: "root.revoke",
-            resourceType: "root",
-            resourceId: rootRow.id,
-            decision: "allow",
-            reason: "os_mapping_deleted",
-            data: { userId, home: facts.home },
-          });
-        }
-      }
     } catch (err) {
-      debug(`[os-mapping] home-root grant revoke failed for ${userId}`, err);
+      debug(`[os-mapping] account lookup failed for ${userId}`, err);
+    }
+    const homeCanon = facts.home ? canonicalizeLexical(facts.home) : null;
+    const accountHomeRootId = homeCanon
+      ? (state.roots.find((r) => canonicalizeLexical(r.path) === homeCanon)
+          ?.id ?? null)
+      : null;
+    // Removing the mapping, revoking every home grant (with its audit row)
+    // and removing the records happen in ONE transaction: a failure part-way
+    // leaves all of it as it was, never a deleted mapping whose home grant
+    // stays behind. Start-up also revokes the grant of any record whose
+    // mapping is gone (foundation-state, revokeOrphanOsMappingRoots).
+    try {
+      state.db.transaction(() => {
+        deleteOsMapping(state.db, userId);
+        const homeRootIds = new Set(listOsMappingRootIds(state.db, userId));
+        if (accountHomeRootId) homeRootIds.add(accountHomeRootId);
+        for (const rootId of homeRootIds) {
+          if (revokeRootUseGrant(state.db, userId, rootId)) {
+            writeAuditEvent(state.db, {
+              actorUserId: gate.ownerId,
+              action: "root.revoke",
+              resourceType: "root",
+              resourceId: rootId,
+              decision: "allow",
+              reason: "os_mapping_deleted",
+              data: { userId, home: facts.home },
+            });
+          }
+        }
+        deleteOsMappingRoots(state.db, userId);
+      })();
+    } catch (err) {
+      debug(`[os-mapping] mapping delete failed for ${userId}`, err);
+      writeAuditEvent(state.db, {
+        actorUserId: gate.ownerId,
+        action: "os_mapping.delete",
+        resourceType: "user",
+        resourceId: userId,
+        decision: "deny",
+        reason: "delete_failed",
+      });
+      return c.json({ error: "delete_failed", reason: "delete_failed" }, 500);
     }
     writeAuditEvent(state.db, {
       actorUserId: gate.ownerId,
@@ -8418,6 +8451,7 @@ export function createWebApp() {
       brokerHandshakeAtStartup,
     );
     const report = await runOnboardingDoctor({
+      runtime: getBoundRuntime(),
       extraChecks: [
         ...((await callerIsAdministrator(c))
           ? [adminPolicyDoctorCheck(await getFoundationState())]
@@ -14011,13 +14045,35 @@ async function startOwnedWebServer(
     },
   });
 
-  console.log(`🚀 DeckTerm running at http://${host}:${port}`);
+  console.log(`🚀 DeckTerm running at http://${shownHost(host)}:${port}`);
+  // Installer plan slice 5: record what this server is really bound to, so
+  // the status answer and both doctors report the real port. runtime.json
+  // (0600, replaced atomically) holds no secret and no token.
+  {
+    const boundPort = server.port ?? port;
+    setBoundRuntime({ host, port: boundPort });
+    try {
+      await writeRuntimeFile(DECKTERM_STATE_DIR, {
+        pid: process.pid,
+        host,
+        port: boundPort,
+        publishMode: process.env.DECKTERM_PUBLISH_MODE || "local",
+        release: DECKTERM_RELEASE,
+        startedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.error(
+        `[runtime] could not write runtime.json in the state folder: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
   // Installer plan slice 2: one line that says how to finish setup while no
   // owner exists. It names the token file and its expiry, never the token.
   {
     const state = await getFoundationState();
     if (!isBootstrapComplete(state)) {
-      const origin = TRUSTED_ORIGINS[0] || `http://${host}:${server.port}`;
+      const origin =
+        TRUSTED_ORIGINS[0] || `http://${shownHost(host)}:${server.port}`;
       if (state.bootstrap.mode === "env_admin") {
         console.log(
           `[setup] first owner not created yet: open ${origin} and sign in as ${state.bootstrap.expectedEmail} to finish setup`,
@@ -14293,6 +14349,7 @@ async function startOwnedWebServer(
         term.proc.kill();
       } catch {}
     }
+    removeRuntimeFileSync(DECKTERM_STATE_DIR);
     ownership.release();
     process.exit(0);
   };
@@ -14303,6 +14360,8 @@ async function startOwnedWebServer(
   const stop = server.stop.bind(server);
   server.stop = async (force) => {
     await stop(force);
+    setBoundRuntime(null);
+    removeRuntimeFileSync(DECKTERM_STATE_DIR);
     for (const timer of lifecycleTimers) clearTimeout(timer);
     process.off("SIGINT", onInt);
     process.off("SIGTERM", onTerm);
