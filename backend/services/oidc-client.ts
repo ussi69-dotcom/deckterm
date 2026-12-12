@@ -33,6 +33,7 @@
 import * as oauth from "oauth4webapi";
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { OidcConfig } from "./oidc-config";
+import { isLoopbackBindHost } from "../startup-config";
 
 // ── fixed values ──────────────────────────────────────────────────────────
 
@@ -61,6 +62,11 @@ export const OIDC_DISCOVERY_TTL_MS = 60 * 60 * 1000;
 
 /** design 5.2 step 1: oid needs the profile scope. */
 export const OIDC_SCOPE = "openid profile";
+
+/** A body that yields this many empty chunks in a row is given up on as a
+ * stalled answer (issuer_timeout): no data is arriving, which is what a
+ * timeout reports; the size bound is not involved (nothing was read). */
+const MAX_EMPTY_CHUNKS_IN_A_ROW = 16;
 
 /** At most this many key-set downloads inside one completeCallback. */
 const MAX_KEY_DOWNLOADS_PER_SIGN_IN = 1;
@@ -105,6 +111,9 @@ export const OIDC_FAILURE_REASONS = [
   "nonce_mismatch",
   /** oid missing or not a lower-case GUID. */
   "subject_invalid",
+  /** The issuer is not https, and plain http is not allowed for it (only a
+   * loopback issuer in development, with DECKTERM_OIDC_DEV_ALLOW_HTTP). */
+  "issuer_insecure",
   /** Anything this module did not expect. */
   "internal_error",
 ] as const;
@@ -142,8 +151,28 @@ export type OidcFetch = (url: string, init: RequestInit) => Promise<Response>;
 
 export type OidcClientConfig = Pick<
   OidcConfig,
-  "issuer" | "tenantId" | "clientId" | "redirectUri" | "credential"
+  "issuer" | "tenantId" | "clientId" | "redirectUri" | "credential" | "devAllowHttp"
 >;
+
+/**
+ * True only when the configuration allows plain http (slice O1 sets
+ * devAllowHttp only in development or test, for a loopback issuer, with
+ * DECKTERM_OIDC_DEV_ALLOW_HTTP=1) AND the issuer is http on a loopback host.
+ * Only then is oauth4webapi told to allow http requests; checked here again
+ * so a hand-made configuration cannot widen it.
+ */
+export function insecureRequestsAllowed(
+  config: Pick<OidcClientConfig, "issuer" | "devAllowHttp">,
+): boolean {
+  if (config.devAllowHttp !== true) return false;
+  let url: URL;
+  try {
+    url = new URL(config.issuer);
+  } catch {
+    return false;
+  }
+  return url.protocol === "http:" && isLoopbackBindHost(url.hostname);
+}
 
 export type OidcClientOptions = {
   /** Default: the global fetch. Tests pass the test issuer's fetch. */
@@ -274,7 +303,12 @@ function displayText(value: unknown): string | null {
 
 // ── the fetch seam ────────────────────────────────────────────────────────
 
-type TransportReason = "issuer_timeout" | "issuer_unreachable" | "response_too_large" | "signature_invalid";
+type TransportReason =
+  | "issuer_timeout"
+  | "issuer_unreachable"
+  | "issuer_insecure"
+  | "response_too_large"
+  | "signature_invalid";
 
 /** Thrown by the seam into the library; carries only a reason. */
 class OidcTransportError extends Error {
@@ -284,7 +318,11 @@ class OidcTransportError extends Error {
   }
 }
 
-async function readBounded(response: Response, maxBytes: number): Promise<Uint8Array<ArrayBuffer>> {
+async function readBounded(
+  response: Response,
+  maxBytes: number,
+  deadlineAtMs: number,
+): Promise<Uint8Array<ArrayBuffer>> {
   const declared = Number(response.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > maxBytes) {
     await response.body?.cancel().catch(() => {});
@@ -294,9 +332,24 @@ async function readBounded(response: Response, maxBytes: number): Promise<Uint8A
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  let emptyInARow = 0;
   for (;;) {
+    // Checked here too: a stream that answers at once (empty chunks, say)
+    // can keep the timer in boundedFetch from ever running.
+    if (Date.now() >= deadlineAtMs) {
+      await reader.cancel().catch(() => {});
+      throw new OidcTransportError("issuer_timeout");
+    }
     const { done, value } = await reader.read();
     if (done) break;
+    if (value.byteLength === 0) {
+      if (++emptyInARow >= MAX_EMPTY_CHUNKS_IN_A_ROW) {
+        await reader.cancel().catch(() => {});
+        throw new OidcTransportError("issuer_timeout");
+      }
+      continue;
+    }
+    emptyInARow = 0;
     total += value.byteLength;
     if (total > maxBytes) {
       await reader.cancel().catch(() => {});
@@ -325,6 +378,7 @@ const DROPPED_HEADERS = new Set(["content-encoding", "content-length", "transfer
 function boundedFetch(base: OidcFetch, timeoutMs: number, maxBytes: number): OidcFetch {
   return async (url, init) => {
     const controller = new AbortController();
+    const deadlineAtMs = Date.now() + timeoutMs;
     const upstream = init?.signal;
     if (upstream) {
       if (upstream.aborted) controller.abort();
@@ -344,7 +398,7 @@ function boundedFetch(base: OidcFetch, timeoutMs: number, maxBytes: number): Oid
       } catch {
         throw new OidcTransportError(controller.signal.aborted ? "issuer_timeout" : "issuer_unreachable");
       }
-      const body = await readBounded(response, maxBytes);
+      const body = await readBounded(response, maxBytes, deadlineAtMs);
       const headers = new Headers();
       response.headers.forEach((value, name) => {
         if (!DROPPED_HEADERS.has(name.toLowerCase())) headers.set(name, value);
@@ -364,12 +418,13 @@ function boundedFetch(base: OidcFetch, timeoutMs: number, maxBytes: number): Oid
   };
 }
 
-/** Wraps the seam for one sign-in: a key-set download beyond
- * MAX_KEY_DOWNLOADS_PER_SIGN_IN is refused without a request. */
+/** Wraps the seam for the signature check of one sign-in: a key-set
+ * download beyond MAX_KEY_DOWNLOADS_PER_SIGN_IN is refused without a
+ * request. Only a request for exactly the key-set address counts. */
 export function limitKeyDownloads(seam: OidcFetch, jwksUri: string): OidcFetch {
   let keyDownloads = 0;
   return (target, init) => {
-    if (target.split("?")[0] === jwksUri.split("?")[0] && ++keyDownloads > MAX_KEY_DOWNLOADS_PER_SIGN_IN) {
+    if (target === jwksUri && ++keyDownloads > MAX_KEY_DOWNLOADS_PER_SIGN_IN) {
       return Promise.reject(new OidcTransportError("signature_invalid"));
     }
     return seam(target, init);
@@ -442,6 +497,13 @@ export function createOidcClient(
   const now = options.now ?? (() => Date.now());
   const seam = boundedFetch(baseFetch, timeoutMs, maxBytes);
   const issuerUrl = new URL(config.issuer);
+  // Plain http only for a loopback development issuer (see
+  // insecureRequestsAllowed); any other non-https issuer is refused before
+  // a request is made. The option object is the only place the library is
+  // told to allow http.
+  const allowHttp = insecureRequestsAllowed(config);
+  const issuerRefused = !(issuerUrl.protocol === "https:" || allowHttp);
+  const httpOption = allowHttp ? { [oauth.allowInsecureRequests]: true } : {};
 
   const client: oauth.Client = {
     client_id: config.clientId,
@@ -457,9 +519,13 @@ export function createOidcClient(
   let discovering: Promise<oauth.AuthorizationServer> | null = null;
 
   async function discover(): Promise<oauth.AuthorizationServer> {
+    if (issuerRefused) throw new OidcTransportError("issuer_insecure");
     if (discovered && now() < discovered.expiresAtMs) return discovered.as;
     discovering ??= (async () => {
-      const response = await oauth.discoveryRequest(issuerUrl, { [oauth.customFetch]: seam });
+      const response = await oauth.discoveryRequest(issuerUrl, {
+        [oauth.customFetch]: seam,
+        ...httpOption,
+      });
       const as = await oauth.processDiscoveryResponse(issuerUrl, response);
       // The library compares normalised URLs; DeckTerm wants the exact text,
       // because the ID token's iss is compared with as.issuer.
@@ -559,7 +625,9 @@ export function createOidcClient(
         return fail(reasonFor("discovery", err));
       }
 
-      const perSignIn = limitKeyDownloads(seam, as.jwks_uri!);
+      // The cap applies to the signature check only; the code exchange
+      // uses the plain seam.
+      const keyFetch = limitKeyDownloads(seam, as.jwks_uri!);
 
       let params: URLSearchParams;
       try {
@@ -578,7 +646,7 @@ export function createOidcClient(
           params,
           config.redirectUri,
           transaction.codeVerifier,
-          { [oauth.customFetch]: perSignIn },
+          { [oauth.customFetch]: seam, ...httpOption },
         );
         tokens = await oauth.processAuthorizationCodeResponse(as, client, tokenResponse, {
           expectedNonce: transaction.nonce,
@@ -593,7 +661,8 @@ export function createOidcClient(
       // section 3, "One fact needs care").
       try {
         await oauth.validateApplicationLevelSignature(as, tokenResponse, {
-          [oauth.customFetch]: perSignIn,
+          [oauth.customFetch]: keyFetch,
+          ...httpOption,
         });
       } catch (err) {
         return fail(reasonFor("signature", err));

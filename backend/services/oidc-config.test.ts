@@ -782,3 +782,175 @@ describe("fingerprint and start-up", () => {
     expect(both.problems.map((p) => p.key).sort()).toEqual(["CF_ACCESS_REQUIRED", "DECKTERM_OIDC_REQUIRED"]);
   });
 });
+
+describe("review R1 fixes", () => {
+  test("A1: the certificate file must hold exactly one PEM block, a CERTIFICATE", async () => {
+    const dashes = "-".repeat(5);
+    const ecKeyBlock = pemText("EC PRIVATE KEY", "c2VjcmV0LWVjLWtleS1ieXRlcw==");
+    const cases: Record<string, string> = {
+      "certificate and its private key": credential.certificatePem + credential.privateKeyPem,
+      "private key first": credential.privateKeyPem + credential.certificatePem,
+      "two certificates": credential.certificatePem + otherCredential.certificatePem,
+      "certificate and an EC key": credential.certificatePem + ecKeyBlock,
+      "certificate and an unknown block": credential.certificatePem + pemText("SOMETHING ELSE", "AAAA"),
+      "certificate and a block without its end line":
+        credential.certificatePem + dashes + "BEGIN PRIVATE KEY" + dashes + "\nAAAA\n",
+    };
+    for (const [name, content] of Object.entries(cases)) {
+      const found = await errorsFor(validEnv(), goodFiles({ [CERT_PATH]: { content, stat: { mode: 0o100644 } } }).files);
+      expect({ name, keys: found.map((p) => p.key) }).toEqual({ name, keys: ["DECKTERM_OIDC_CLIENT_CERT_FILE"] });
+      const refusal = expectRefusal(found, "DECKTERM_OIDC_CLIENT_CERT_FILE");
+      expect(refusal.problem).toContain("only the certificate");
+      const text = JSON.stringify(found);
+      expect(text).not.toContain(keyBodySample(credential.privateKeyPem));
+      expect(text).not.toContain("c2VjcmV0LWVjLWtleS1ieXRlcw");
+    }
+    // The plain certificate alone still passes.
+    expect(await errorsFor(validEnv())).toEqual([]);
+  });
+
+  test("A2: a client secret in the environment is refused and its value never printed", async () => {
+    for (const name of ["DECKTERM_OIDC_CLIENT_SECRET", "DECKTERM_OIDC_CLIENT_SECRET_FILE"]) {
+      const value = "do-not-print-this-" + name.length;
+      const { problems, config } = await validateOidcConfig(validEnv({ [name]: value }), {
+        files: goodFiles().files,
+      });
+      const found = problems.filter((p) => p.level === "error");
+      expect(config).toBeNull();
+      expect(found.map((p) => p.key)).toEqual([name]);
+      expectRefusal(found, name);
+      expect(JSON.stringify(problems)).not.toContain(value);
+      // Empty means unset.
+      expect(await errorsFor(validEnv({ [name]: "" }))).toEqual([]);
+    }
+  });
+
+  test("A3: TRUSTED_ORIGINS that yields no usable origin is refused and never skips the redirect check", async () => {
+    for (const origins of [",", " , ", "not a url", "ftp://deckterm.example.test"]) {
+      const { problems, config } = await validateOidcConfig(validEnv({ TRUSTED_ORIGINS: origins }), {
+        files: goodFiles().files,
+      });
+      expect({ origins, config }).toEqual({ origins, config: null });
+      const found = problems.filter((p) => p.level === "error");
+      expect(found.map((p) => p.key)).toContain("TRUSTED_ORIGINS");
+      expectRefusal(found, "TRUSTED_ORIGINS");
+    }
+  });
+
+  test("A4: a redirect address longer than 256 characters is refused with the number in the line", async () => {
+    const path = "/auth/callback";
+    const hostFor = (total: number) => {
+      const room = total - "https://".length - ".example.test".length - path.length;
+      const labels: string[] = [];
+      let left = room;
+      while (left > 0) {
+        const size = Math.min(60, left === 61 ? 59 : left);
+        labels.push("a".repeat(size));
+        left -= size + 1;
+      }
+      return labels.join(".").slice(0, room) + ".example.test";
+    };
+    const make = (total: number) => {
+      const origin = "https://" + hostFor(total);
+      return { origin, redirect: origin + path };
+    };
+    const ok = make(256);
+    expect(ok.redirect.length).toBe(256);
+    expect(
+      await errorsFor(validEnv({ DECKTERM_OIDC_REDIRECT_URI: ok.redirect, TRUSTED_ORIGINS: ok.origin })),
+    ).toEqual([]);
+    const long = make(257);
+    expect(long.redirect.length).toBe(257);
+    const found = await errorsFor(
+      validEnv({ DECKTERM_OIDC_REDIRECT_URI: long.redirect, TRUSTED_ORIGINS: long.origin }),
+    );
+    expect(found.map((p) => p.key)).toEqual(["DECKTERM_OIDC_REDIRECT_URI"]);
+    expect(expectRefusal(found, "DECKTERM_OIDC_REDIRECT_URI").problem).toContain("256");
+  });
+
+  /** A file seam that keeps every buffer it hands out. */
+  function keepingFiles(options: { keyContent?: string; failOn?: { path: string; step: "stat" | "read" | "close" } } = {}) {
+    const handedOut: Uint8Array[] = [];
+    const contents: Record<string, string> = {
+      [KEY_PATH]: options.keyContent ?? credential.privateKeyPem,
+      [CERT_PATH]: credential.certificatePem,
+    };
+    const inode: Record<string, number> = { [KEY_PATH]: 1, [CERT_PATH]: 2 };
+    const stat = (path: string): OidcFileStat => ({
+      isFile: true,
+      isSymbolicLink: false,
+      mode: path === KEY_PATH ? 0o100600 : 0o100644,
+      uid: SERVICE_UID,
+      dev: 1,
+      ino: inode[path],
+      size: Buffer.byteLength(contents[path]),
+    });
+    const fail = (path: string, step: string) => {
+      if (options.failOn?.path === path && options.failOn.step === step) {
+        throw Object.assign(new Error("disk failed at a secret place"), { code: "EIO" });
+      }
+    };
+    const files: OidcFileAccess = {
+      lstat: (path) => (path in contents ? stat(path) : null),
+      openNoFollow: (path) => ({
+        stat() {
+          fail(path, "stat");
+          return stat(path);
+        },
+        read(max) {
+          fail(path, "read");
+          const bytes = new Uint8Array(Buffer.from(contents[path]).subarray(0, max));
+          handedOut.push(bytes);
+          return bytes;
+        },
+        close() {
+          fail(path, "close");
+        },
+      }),
+      serviceUid: () => SERVICE_UID,
+    };
+    return { files, handedOut };
+  }
+
+  const allZero = (bytes: Uint8Array) => bytes.length > 0 && bytes.every((b) => b === 0);
+
+  test("A5: the buffers handed out by the file seam are wiped after validation, on success and on refusal", async () => {
+    const good = keepingFiles();
+    const ok = await validateOidcConfig(validEnv(), { files: good.files });
+    expect(ok.config).not.toBeNull();
+    expect(good.handedOut).toHaveLength(2);
+    for (const bytes of good.handedOut) expect(allZero(bytes)).toBe(true);
+
+    // Refused: the key file holds the old PKCS#1 form.
+    const pkcs1 = keepingFiles({ keyContent: pemText("RSA PRIVATE KEY", "c2VjcmV0") });
+    const refused = await validateOidcConfig(validEnv(), { files: pkcs1.files });
+    expect(refused.config).toBeNull();
+    expect(pkcs1.handedOut.length).toBeGreaterThan(0);
+    for (const bytes of pkcs1.handedOut) expect(allZero(bytes)).toBe(true);
+
+    // Refused: the key file is not a key at all.
+    const junk = keepingFiles({ keyContent: "just some text that is not a key" });
+    expect((await validateOidcConfig(validEnv(), { files: junk.files })).config).toBeNull();
+    for (const bytes of junk.handedOut) expect(allZero(bytes)).toBe(true);
+  });
+
+  test("A6: an error from stat, read or close after a successful open is one problem line, never an exception", async () => {
+    for (const path of [KEY_PATH, CERT_PATH]) {
+      for (const step of ["stat", "read", "close"] as const) {
+        const seam = keepingFiles({ failOn: { path, step } });
+        const result = await validateOidcConfig(validEnv(), { files: seam.files });
+        const key = path === KEY_PATH ? "DECKTERM_OIDC_CLIENT_KEY_FILE" : "DECKTERM_OIDC_CLIENT_CERT_FILE";
+        const found = result.problems.filter((p) => p.level === "error");
+        expect({ path, step, config: result.config, keys: found.map((p) => p.key) }).toEqual({
+          path,
+          step,
+          config: null,
+          keys: [key],
+        });
+        expect(expectRefusal(found, key).problem).toContain("EIO");
+        expect(JSON.stringify(found)).not.toContain("secret place");
+        for (const bytes of seam.handedOut) expect(allZero(bytes)).toBe(true);
+      }
+    }
+  });
+});

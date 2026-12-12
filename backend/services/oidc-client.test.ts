@@ -16,6 +16,7 @@ import {
   checkTenant,
   checkTokenTimes,
   createOidcClient,
+  insecureRequestsAllowed,
   limitKeyDownloads,
   type OidcClient,
   type OidcClientOptions,
@@ -780,5 +781,137 @@ describe("oidc client: kept away from the running server for now", () => {
     expect(reachable.has(join(backend, "services", "oidc-client.ts"))).toBe(false);
     const fromClient = reachableFrom([join(backend, "services", "oidc-client.ts")]);
     expect(fromClient.has(join(backend, "oidc-test-issuer.ts"))).toBe(false);
+  });
+});
+
+describe("review R1 fixes", () => {
+  const LOOPBACK = "http://127.0.0.1:8765";
+
+  /** A test issuer under another base address; still answered in process
+   * through fetch, no port is opened. */
+  async function issuerAt(baseUrl: string, devAllowHttp: boolean) {
+    const issuer = await createTestIssuer({
+      clientId: CLIENT,
+      tenantId: TENANT,
+      baseUrl,
+      redirectUris: [REDIRECT_URI],
+      clientCertificate: { der: credential.certificateDer, publicKey: credential.publicKey },
+    });
+    const calls: string[] = [];
+    const fetch: OidcFetch = async (url, init) => {
+      calls.push(url);
+      if (!url.startsWith(baseUrl + "/")) throw new Error("test tried to reach " + url);
+      return issuer.fetch(url, init as RequestInit);
+    };
+    const client = createOidcClient({ ...config, issuer: issuer.issuer, devAllowHttp }, { fetch });
+    return { issuer, client, calls };
+  }
+
+  const someTransaction = { state: "s".repeat(43), nonce: "n".repeat(43), codeVerifier: "v".repeat(43) };
+  const someCallback = REDIRECT_URI + "?state=" + "s".repeat(43) + "&code=abc";
+
+  test("B1: an http loopback issuer with the development flag signs in", async () => {
+    const { issuer, client, calls } = await issuerAt(LOOPBACK, true);
+    expect(issuer.issuer).toBe(LOOPBACK + "/" + TENANT + "/v2.0");
+    const result = await signIn(client, issuer);
+    expect(result.ok && result.identity).toEqual({
+      issuer: issuer.issuer,
+      subject: "oid:" + TEST_PERSON.oid,
+      email: TEST_PERSON.email,
+      displayName: TEST_PERSON.name,
+      tenantId: TENANT,
+    });
+    // Discovery, the code exchange and the key download all went over http.
+    expect(calls).toEqual([issuer.discoveryUrl, issuer.tokenEndpoint, issuer.jwksUri]);
+  });
+
+  test("B1: the same http loopback issuer without the flag is refused with a typed reason", async () => {
+    const { client, calls } = await issuerAt(LOOPBACK, false);
+    expect(await client.startSignIn()).toEqual({ ok: false, reason: "issuer_insecure" });
+    expect(await client.completeCallback(someCallback, someTransaction)).toEqual({
+      ok: false,
+      reason: "issuer_insecure",
+    });
+    expect(calls).toEqual([]);
+  });
+
+  test("B1: a non-loopback http issuer with the flag set by hand is refused by the client itself", async () => {
+    for (const base of ["http://issuer.example.test", "http://127.0.0.1.example.test", "http://10.0.0.5"]) {
+      const { client, calls } = await issuerAt(base, true);
+      expect(await client.startSignIn()).toEqual({ ok: false, reason: "issuer_insecure" });
+      expect(await client.completeCallback(someCallback, someTransaction)).toEqual({
+        ok: false,
+        reason: "issuer_insecure",
+      });
+      expect(calls).toEqual([]);
+    }
+  });
+
+  test("B1: the library is told to allow http only for an http loopback issuer with the flag", async () => {
+    const at = (issuer: string, devAllowHttp: boolean) => insecureRequestsAllowed({ issuer, devAllowHttp });
+    expect(at(ISSUER, true)).toBe(false);
+    expect(at(ISSUER, false)).toBe(false);
+    expect(at(LOOPBACK + "/" + TENANT + "/v2.0", true)).toBe(true);
+    expect(at("http://localhost:8765/" + TENANT + "/v2.0", true)).toBe(true);
+    expect(at("http://[::1]:8765/" + TENANT + "/v2.0", true)).toBe(true);
+    expect(at(LOOPBACK + "/" + TENANT + "/v2.0", false)).toBe(false);
+    expect(at("http://issuer.example.test/" + TENANT + "/v2.0", true)).toBe(false);
+    // An https issuer with the flag set by hand behaves exactly as without it.
+    const { issuer, rec } = await setup();
+    const client = createOidcClient({ ...config, devAllowHttp: true }, { fetch: rec.fetch });
+    expect((await signIn(client, issuer)).ok).toBe(true);
+    // The option is built in one place only.
+    const source = readFileSync(join(import.meta.dir, "oidc-client.ts"), "utf8");
+    expect(source.match(/oauth\.allowInsecureRequests\]/g)?.length).toBe(1);
+  });
+
+  test("B2: a token endpoint and a key-set address that differ only in the query do not share the key-download cap", async () => {
+    const seen: string[] = [];
+    const base: OidcFetch = async (url) => {
+      seen.push(url);
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    };
+    const keys = "https://login.microsoftonline.com/" + TENANT + "/oauth2/v2.0/token?keys=1";
+    const token = "https://login.microsoftonline.com/" + TENANT + "/oauth2/v2.0/token";
+    const limited = limitKeyDownloads(base, keys);
+    expect((await limited(token, {})).status).toBe(200);
+    expect((await limited(token + "?other=1", {})).status).toBe(200);
+    expect((await limited(keys, {})).status).toBe(200);
+    await expect(limited(keys, {})).rejects.toBeDefined();
+    expect(seen).toEqual([token, token + "?other=1", keys]);
+
+    // End to end: discovery names such a pair; the sign-in succeeds.
+    const { issuer, rec } = await setup();
+    const keysAddress = issuer.tokenEndpoint + "?keys=1";
+    const fetch: OidcFetch = async (url, init) => {
+      if (url === issuer.discoveryUrl) {
+        const doc = await (await rec.fetch(url, init)).json();
+        doc.jwks_uri = keysAddress;
+        return new Response(JSON.stringify(doc), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url === keysAddress) return rec.fetch(issuer.jwksUri, init);
+      return rec.fetch(url, init);
+    };
+    const client = createOidcClient(config, { fetch });
+    expect((await signIn(client, issuer)).ok).toBe(true);
+  });
+
+  test("B3: a body of endless empty chunks ends within the deadline with a typed failure", async () => {
+    const endlessEmpty: OidcFetch = async () =>
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            controller.enqueue(new Uint8Array(0));
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    const client = createOidcClient(config, { fetch: endlessEmpty, requestTimeoutMs: 300 });
+    const started = Date.now();
+    expect(await client.startSignIn()).toEqual({ ok: false, reason: "issuer_timeout" });
+    expect(Date.now() - started).toBeLessThan(300);
   });
 });

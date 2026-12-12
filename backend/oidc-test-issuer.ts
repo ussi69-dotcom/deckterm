@@ -279,6 +279,11 @@ export type TestIssuerOptions = {
   clientCertificate: { der: Uint8Array; publicKey: CryptoKey };
   /** Default: a random GUID. */
   tenantId?: string;
+  /** Where the issuer pretends to live. Default: Entra's
+   * https://login.microsoftonline.com. A loopback http address stands in
+   * for the development rehearsal; requests still arrive through fetch, no
+   * port is opened. */
+  baseUrl?: string;
   /** Default: Date.now. */
   now?: () => number;
 };
@@ -369,8 +374,9 @@ export const TEST_PERSON: TestPerson = {
 export async function createTestIssuer(options: TestIssuerOptions): Promise<TestIssuer> {
   const tenantId = options.tenantId ?? randomUUID();
   const now = options.now ?? (() => Date.now());
-  const issuer = `${ENTRA_HOST}/${tenantId}/v2.0`;
-  const base = `${ENTRA_HOST}/${tenantId}`;
+  const host = options.baseUrl ?? ENTRA_HOST;
+  const issuer = `${host}/${tenantId}/v2.0`;
+  const base = `${host}/${tenantId}`;
   const endpoints = {
     discoveryUrl: `${issuer}/.well-known/openid-configuration`,
     authorizationEndpoint: `${base}/oauth2/v2.0/authorize`,
@@ -500,7 +506,7 @@ export async function createTestIssuer(options: TestIssuerOptions): Promise<Test
     const tid = knobs.tenantId ?? tenantId;
     const claims: Record<string, unknown> = {
       aud: knobs.audience ?? options.clientId,
-      iss: knobs.issuer ?? `${ENTRA_HOST}/${tid}/v2.0`,
+      iss: knobs.issuer ?? `${host}/${tid}/v2.0`,
       iat: nowSeconds,
       nbf: nowSeconds + (knobs.notBeforeInSeconds ?? 0),
       exp: nowSeconds + (knobs.expiresInSeconds ?? 3600),

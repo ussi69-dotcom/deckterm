@@ -64,6 +64,8 @@ const LOWER_CASE_GUID =
 const ANY_CASE_GUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MIN_RSA_BITS = 2048;
+/** Entra's limit for a redirect URI (Microsoft Learn, "Redirect URI restrictions"). */
+const MAX_REDIRECT_URI_LENGTH = 256;
 /** A PEM key or certificate is a few kilobytes; anything far larger is not one. */
 const MAX_PEM_BYTES = 64 * 1024;
 
@@ -337,7 +339,11 @@ function readCheckedFile(
       `Make ${path} a regular file readable by the account DeckTerm runs as, then start again.`,
     );
   }
-  try {
+  // Everything after a successful open runs inside inspect(); an error from
+  // stat, read or close (EIO, say) becomes one problem line, and the one
+  // buffer the read handed out is wiped on every path but success (the
+  // caller wipes it then).
+  const inspect = (): { bytes: Buffer } | { problem: Omit<StartupProblem, "level" | "key"> } => {
     const opened = handle.stat();
     if (!opened.isFile || opened.dev !== entry.dev || opened.ino !== entry.ino) {
       return refuse(
@@ -365,10 +371,33 @@ function readCheckedFile(
         `Point ${key} at the PEM file made as the administrator guide describes.`,
       );
     }
-    return { bytes: Buffer.from(handle.read(opened.size)) };
-  } finally {
-    handle.close();
+    const raw = handle.read(opened.size);
+    // A view on the same memory, not a copy: wiping it wipes what was read.
+    return { bytes: Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength) };
+  };
+  let outcome: ReturnType<typeof inspect> | null = null;
+  let failed: unknown = null;
+  let didFail = false;
+  try {
+    outcome = inspect();
+  } catch (err) {
+    didFail = true;
+    failed = err;
   }
+  try {
+    handle.close();
+  } catch (err) {
+    if (!didFail) failed = err;
+    didFail = true;
+  }
+  if (didFail || !outcome) {
+    if (outcome && "bytes" in outcome) outcome.bytes.fill(0);
+    return refuse(
+      `The ${what} ${path} (${key}) could not be read (${errorCode(failed)}).`,
+      `Check that ${path} is a readable regular file on a working disk, then start again.`,
+    );
+  }
+  return outcome;
 }
 
 /** Imports the key; the PEM text never appears in a message. */
@@ -482,6 +511,15 @@ export async function validateOidcConfig(
       "Remove DECKTERM_BOOTSTRAP_ADMIN_EMAIL; the first person to sign in becomes the owner with the setup token (bun run scripts/setup-token.ts).",
     );
   }
+  for (const secretKey of ["DECKTERM_OIDC_CLIENT_SECRET", "DECKTERM_OIDC_CLIENT_SECRET_FILE"]) {
+    if (trimmed(env, secretKey)) {
+      error(
+        secretKey,
+        `${secretKey} is set, but DeckTerm signs in to Entra only with a certificate; a client secret in the environment would also be inherited by every process DeckTerm starts.`,
+        `Remove ${secretKey} from this server's settings (and delete the secret in the app registration); use DECKTERM_OIDC_CLIENT_KEY_FILE and DECKTERM_OIDC_CLIENT_CERT_FILE.`,
+      );
+    }
+  }
   const profile = trimmed(env, "DECKTERM_OIDC_PROFILE");
   if (profile !== "" && profile !== "entra") {
     error(
@@ -495,6 +533,12 @@ export async function validateOidcConfig(
     error(
       "TRUSTED_ORIGINS",
       "Company sign-in needs TRUSTED_ORIGINS: the redirect URI must belong to an origin listed there.",
+      "Set TRUSTED_ORIGINS to the public address people open, for example https://deckterm.example.test.",
+    );
+  } else if (trustedOrigins.length === 0) {
+    error(
+      "TRUSTED_ORIGINS",
+      "TRUSTED_ORIGINS holds no usable http or https origin, so the redirect URI cannot belong to one.",
       "Set TRUSTED_ORIGINS to the public address people open, for example https://deckterm.example.test.",
     );
   }
@@ -620,8 +664,15 @@ export async function validateOidcConfig(
   // ── redirect URI: from configuration only; its origin must be trusted ──
   const redirectUri = env.DECKTERM_OIDC_REDIRECT_URI ?? "";
   const redirectFix = `Set DECKTERM_OIDC_REDIRECT_URI to exactly <public origin>${OIDC_CALLBACK_PATH}, for example https://deckterm.example.test${OIDC_CALLBACK_PATH}, using an origin listed in TRUSTED_ORIGINS.`;
+  let redirectTrusted = false;
   if (!redirectUri.trim()) {
     error("DECKTERM_OIDC_REDIRECT_URI", "DECKTERM_OIDC_REDIRECT_URI is empty.", redirectFix);
+  } else if (redirectUri.length > MAX_REDIRECT_URI_LENGTH) {
+    error(
+      "DECKTERM_OIDC_REDIRECT_URI",
+      `DECKTERM_OIDC_REDIRECT_URI is ${redirectUri.length} characters long; Microsoft Entra ID accepts at most ${MAX_REDIRECT_URI_LENGTH}.`,
+      "Use a shorter public host name for DeckTerm.",
+    );
   } else {
     const url = parseUrl(redirectUri);
     if (!url) {
@@ -640,12 +691,19 @@ export async function validateOidcConfig(
         `DECKTERM_OIDC_REDIRECT_URI is not exactly an origin followed by ${OIDC_CALLBACK_PATH}: another path, user info, a query, a fragment or upper case are refused.`,
         redirectFix,
       );
-    } else if (trustedOrigins.length > 0 && !trustedOrigins.includes(url.origin)) {
-      error(
-        "DECKTERM_OIDC_REDIRECT_URI",
-        "The origin of DECKTERM_OIDC_REDIRECT_URI is not listed in TRUSTED_ORIGINS.",
-        "Add that origin to TRUSTED_ORIGINS, or correct DECKTERM_OIDC_REDIRECT_URI.",
-      );
+    } else if (!trustedOrigins.includes(url.origin)) {
+      // Checked whatever the list holds. With an empty list the
+      // TRUSTED_ORIGINS refusal above already stops start-up, so this line
+      // would only repeat it.
+      if (trustedOrigins.length > 0) {
+        error(
+          "DECKTERM_OIDC_REDIRECT_URI",
+          "The origin of DECKTERM_OIDC_REDIRECT_URI is not listed in TRUSTED_ORIGINS.",
+          "Add that origin to TRUSTED_ORIGINS, or correct DECKTERM_OIDC_REDIRECT_URI.",
+        );
+      }
+    } else {
+      redirectTrusted = true;
     }
   }
 
@@ -711,13 +769,16 @@ export async function validateOidcConfig(
     if ("problem" in read) {
       error("DECKTERM_OIDC_CLIENT_KEY_FILE", read.problem.problem, read.problem.fix);
     } else {
-      const imported = await importClientKey(read.bytes, keyFile);
-      read.bytes.fill(0);
-      if ("problem" in imported) {
-        error("DECKTERM_OIDC_CLIENT_KEY_FILE", imported.problem, imported.fix);
-      } else {
-        clientKey = imported.key;
-        keyDer = imported.der;
+      try {
+        const imported = await importClientKey(read.bytes, keyFile);
+        if ("problem" in imported) {
+          error("DECKTERM_OIDC_CLIENT_KEY_FILE", imported.problem, imported.fix);
+        } else {
+          clientKey = imported.key;
+          keyDer = imported.der;
+        }
+      } finally {
+        read.bytes.fill(0);
       }
     }
   }
@@ -729,18 +790,34 @@ export async function validateOidcConfig(
       if ("problem" in read) {
         error("DECKTERM_OIDC_CLIENT_CERT_FILE", read.problem.problem, read.problem.fix);
       } else {
-        const blocks = pemBlocks(read.bytes.toString("latin1")).filter(
-          (block) => block.label === "CERTIFICATE",
-        );
+        const text = read.bytes.toString("latin1");
+        read.bytes.fill(0);
+        const all = pemBlocks(text);
+        const beginLines = text.match(/-----BEGIN /g)?.length ?? 0;
+        const blocks = all.filter((block) => block.label === "CERTIFICATE");
+        // Exactly one PEM block, and it is the certificate: a private key (of
+        // any kind) here would sit under the certificate file's looser mode.
+        const onlyCertificate =
+          all.length === 1 && blocks.length === 1 && beginLines === 1;
+        for (const block of all) if (block.label !== "CERTIFICATE") block.der.fill(0);
         let certificate: X509Certificate | null = null;
-        if (blocks.length === 1) {
+        const otherBlocks = beginLines > 1 || (all.length > 0 && !onlyCertificate);
+        if (otherBlocks) {
+          error(
+            "DECKTERM_OIDC_CLIENT_CERT_FILE",
+            `The certificate file ${certFile} (DECKTERM_OIDC_CLIENT_CERT_FILE) must hold only the certificate: one BEGIN CERTIFICATE block and nothing else, but it holds another PEM block.`,
+            "Keep only the certificate in this file; the private key belongs only in DECKTERM_OIDC_CLIENT_KEY_FILE (mode 600). If the key was in this file, make a new key and certificate.",
+          );
+        } else if (blocks.length === 1) {
           try {
             certificate = new X509Certificate(blocks[0].der);
           } catch {
             certificate = null;
           }
         }
-        if (!certificate) {
+        if (otherBlocks) {
+          // Refused above, with its own line.
+        } else if (!certificate) {
           error(
             "DECKTERM_OIDC_CLIENT_CERT_FILE",
             `The certificate file ${certFile} (DECKTERM_OIDC_CLIENT_CERT_FILE) does not hold exactly one readable PEM certificate (BEGIN CERTIFICATE).`,
@@ -772,7 +849,7 @@ export async function validateOidcConfig(
     keyDer?.fill(0);
   }
 
-  if (problems.some((p) => p.level === "error") || !clientKey || !thumbprint) {
+  if (problems.some((p) => p.level === "error") || !clientKey || !thumbprint || !redirectTrusted) {
     return { problems, config: null };
   }
   const config: OidcConfig = Object.freeze({
