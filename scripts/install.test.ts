@@ -894,3 +894,46 @@ describe("independent review F2: unsafe release files in the plan", () => {
     expect(planInstall(adoptFacts({ unitFile: true }), adopt).status).toBe("ready");
   });
 });
+
+// Round 3, R2: the plan's side of the whole-release check.
+describe("round 3, R2: a release another account could change, in the plan", () => {
+  const tree = (path: string) => ({
+    count: 7,
+    problems: [{ path, why: "can be written by other accounts", fix: "chmod o-w " + path }],
+    fixAll: "chmod -R o-w /srv/src/deckterm",
+  });
+
+  test("an install is refused with the named entries and one line for the whole release; an uninstall is not", () => {
+    const plan = planInstall(facts({ releaseTree: tree("/srv/src/deckterm/web/app.js") }), flags());
+    const lines = refusals(plan);
+    expect(lines.some((r) => r.startsWith("the release you install from is not safe: /srv/src/deckterm/web/app.js can be written by other accounts") && r.includes("Fix: chmod o-w /srv/src/deckterm/web/app.js"))).toBe(true);
+    expect(lines).toContain("the release you install from has 7 files, folders or links that another account could change (the first 1 are listed above); to fix the usual case for the whole release at once: chmod -R o-w /srv/src/deckterm; nothing was changed");
+    const uninstall = flags({ mode: "uninstall", publicOrigin: undefined, cfTeam: undefined, cfAud: undefined });
+    const installed = facts({ releaseTree: tree("/srv/src/deckterm/web/app.js") }, { installRecord: true, settingsFile: true, currentLink: true, unitFile: true });
+    expect(refusals(planInstall(installed, uninstall)).some((r) => r.includes("/web/app.js"))).toBe(false);
+  });
+
+  test("--adopt is refused only when it copies a release (no current link yet)", () => {
+    const adopt = flags({ mode: "adopt", publicOrigin: undefined, cfTeam: undefined, cfAud: undefined });
+    const adoptFacts = (existing: Partial<InstallFacts["existing"]>) =>
+      facts(
+        {
+          settings: { PORT: "4300", DECKTERM_PUBLISH_MODE: "cloudflare-access", DECKTERM_STATE_DIR: "/srv/state" },
+          state: { path: "/srv/state", kind: "folder", deckTermFiles: ["deckterm.db"], entries: 2 },
+          releaseTree: tree("/srv/src/deckterm/web/app.js"),
+        },
+        { settingsFile: true, ...existing },
+      );
+    expect(refusals(planInstall(adoptFacts({}), adopt)).some((r) => r.includes("/web/app.js"))).toBe(true);
+    expect(planInstall(adoptFacts({ currentLink: true }), adopt).status).toBe("ready");
+  });
+
+  test("a path the root-script check already names is not named twice", () => {
+    const script = "/srv/src/deckterm/scripts/install-root.sh";
+    const line = "the release you install from is not safe: " + script + " can be written by other accounts, and scripts/install-root.sh is in it";
+    const one = { count: 1, problems: [{ path: script, why: "can be written by other accounts", fix: "chmod o-w " + script }], fixAll: "chmod -R o-w /srv/src/deckterm" };
+    const lines = refusals(planInstall(facts({ linger: false, sourceProblems: { "scripts/install-root.sh": line }, releaseTree: one }), flags()));
+    expect(lines.filter((r) => r.includes(script))).toEqual([line]);
+    expect(lines.some((r) => r.startsWith("the release you install from has"))).toBe(false);
+  });
+});

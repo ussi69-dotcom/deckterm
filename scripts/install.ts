@@ -249,6 +249,9 @@ export type InstallFacts = {
    *  UNIT_SOURCES, the refusal line when another account could change it,
    *  else null. gatherFacts always sets it; only plan tests leave it out. */
   sourceProblems?: Record<string, string | null>;
+  /** Round 3, R2: what another account could change in the whole release
+   *  the driver copies. gatherFacts sets it for install and --adopt. */
+  releaseTree?: ReleaseTreeProblems;
   /** uninstalled.json as read and checked; null when there is none. */
   uninstalled: { valid: boolean } | null;
 };
@@ -607,12 +610,9 @@ export async function unsafeFolderAbove(dir: string, guard: AncestorGuard): Prom
     const info = seen.info;
     if (info.isSymbolicLink()) {
       if (++links > MAX_LINKS) return { dir: next, why: "leads through more than " + MAX_LINKS + " links (a loop of links)" };
-      let target: string;
-      try {
-        target = await readlink(next);
-      } catch (err) {
-        return { dir: next, why: "is a link that cannot be read (" + ((err as NodeJS.ErrnoException)?.code ?? "error") + ")" };
-      }
+      const read = await readLinkTarget(next);
+      if (read.target === null) return { dir: next, why: read.why };
+      const target = read.target;
       if (target.startsWith("/")) current = "/";
       pending.unshift(...target.split("/").filter(Boolean));
       continue;
@@ -626,6 +626,178 @@ export async function unsafeFolderAbove(dir: string, guard: AncestorGuard): Prom
 
 /** The kernel's own limit on links followed in one path. */
 const MAX_LINKS = 40;
+
+/** A link's target, read as bytes (round 3, R1): a target that is not valid
+ *  UTF-8 would be read lossily as text and then point somewhere else than it
+ *  does for the kernel, so it is refused. */
+async function readLinkTarget(path: string): Promise<{ target: string; why: null } | { target: null; why: string }> {
+  let bytes: Buffer;
+  try {
+    bytes = await readlink(path, { encoding: "buffer" });
+  } catch (err) {
+    return { target: null, why: "is a link that cannot be read (" + ((err as NodeJS.ErrnoException)?.code ?? "error") + ")" };
+  }
+  const text = bytes.toString("utf8");
+  if (!Buffer.from(text, "utf8").equals(bytes)) return { target: null, why: "is a link whose target is not plain text (not valid UTF-8)" };
+  return { target: text, why: null };
+}
+
+/** What the release driver does not copy (scripts/deploy_release.sh, its
+ *  rsync --exclude list; a test keeps the two the same). A name without a "/"
+ *  matches an entry of that name at any depth; one with a "/" matches a path
+ *  that ends with it, as rsync reads it. */
+export const RELEASE_EXCLUDES = [
+  ".git",
+  ".github",
+  ".worktrees",
+  ".env",
+  ".env.local",
+  ".env.development",
+  ".env.production",
+  ".env.test",
+  "node_modules",
+  "tests/node_modules",
+  "tests/test-results",
+  "playwright-report",
+  "blob-report",
+  "test-results",
+] as const;
+
+function excludedFromRelease(rel: string): boolean {
+  const base = rel.slice(rel.lastIndexOf("/") + 1);
+  return RELEASE_EXCLUDES.some((pattern) => (pattern.includes("/") ? rel === pattern || rel.endsWith("/" + pattern) : base === pattern));
+}
+
+export type ReleaseTreeProblems = {
+  /** How many files, folders or links another account could change. */
+  count: number;
+  /** The first few of them, each with the command that fixes it. */
+  problems: Array<{ path: string; why: string; fix: string }>;
+  /** One command that fixes the usual case for the whole release, or null. */
+  fixAll: string | null;
+};
+
+/** Round 3, R2: the release driver copies the whole release (except
+ *  RELEASE_EXCLUDES) and the service runs it, so no other account may be able
+ *  to change any of it. The folders above the release are walked first
+ *  (unsafeFolderAbove); then every entry: a folder or a regular file must be
+ *  owned by root or this account, not writable by others, and writable by its
+ *  group only when that group is the account's private one; a link must stay
+ *  inside the release; anything else, and any error (also "does not exist":
+ *  the entry was just listed), is a problem. */
+export async function unsafeReleaseTree(sourceDir: string, guard: AncestorGuard, user: string, keep = 5): Promise<ReleaseTreeProblems> {
+  const out: ReleaseTreeProblems = { count: 0, problems: [], fixAll: null };
+  const whys = new Set<string>();
+  const add = (path: string, why: string) => {
+    out.count++;
+    whys.add(why);
+    if (out.problems.length < keep) out.problems.push({ path, why, fix: releaseFix(path, why, user) });
+  };
+  const above = await unsafeFolderAbove(sourceDir, guard);
+  if (above) {
+    add(above.dir, above.why);
+    return out;
+  }
+  const ownerMode = (info: Stats): string | null => {
+    if (info.uid !== 0 && info.uid !== guard.uid) return "belongs to another account";
+    if ((info.mode & 0o002) !== 0) return "can be written by other accounts";
+    if ((info.mode & 0o020) !== 0 && info.gid !== guard.privateGid) return "can be written by its group, which is not this account's private group";
+    return null;
+  };
+  const top = resolve(sourceDir);
+  const realTop = await realpath(top).catch(() => top);
+  const folders = [""];
+  while (folders.length > 0) {
+    const rel = folders.shift()!;
+    const dir = rel ? join(top, rel) : top;
+    let names: string[];
+    try {
+      names = (await readdir(dir)).sort();
+    } catch (err) {
+      add(dir, "cannot be listed (" + ((err as NodeJS.ErrnoException)?.code ?? "error") + ")");
+      continue;
+    }
+    for (const name of names) {
+      const childRel = rel ? rel + "/" + name : name;
+      if (excludedFromRelease(childRel)) continue;
+      const path = join(dir, name);
+      let info: Stats;
+      try {
+        info = await lstat(path);
+      } catch (err) {
+        // It was just listed: gone, or a name that does not read back, cannot be vouched for.
+        add(path, "cannot be checked (" + ((err as NodeJS.ErrnoException)?.code ?? "error") + ")");
+        continue;
+      }
+      if (info.isSymbolicLink()) {
+        const read = await readLinkTarget(path);
+        if (read.target === null) {
+          add(path, read.why);
+          continue;
+        }
+        const real = await realpath(path).then(
+          (p) => ({ p, code: null as string | null }),
+          (err: NodeJS.ErrnoException) => ({ p: null as string | null, code: err?.code ?? "error" }),
+        );
+        if (real.code && real.code !== "ENOENT") add(path, "is a link that cannot be resolved (" + real.code + ")");
+        // Both as written (rsync copies the link as it is, so the copy follows
+        // the same names) and, when it resolves, where the kernel ends up.
+        else if (!inside(resolve(dir, read.target), top) || (real.p !== null && !inside(real.p, realTop))) add(path, "is a link that leads out of the release");
+        continue;
+      }
+      if (info.isDirectory()) {
+        const problem = ownerMode(info);
+        if (problem) add(path, problem);
+        folders.push(childRel);
+      } else if (info.isFile()) {
+        const problem = ownerMode(info);
+        if (problem) add(path, problem);
+      } else {
+        add(path, "is not a file, folder or link (a socket, pipe or device)");
+      }
+    }
+  }
+  const all: string[] = [];
+  if (whys.has("belongs to another account")) all.push("sudo chown -R " + user + " " + top);
+  if (whys.has("can be written by other accounts")) all.push("chmod -R o-w " + top);
+  if ([...whys].some((w) => w.startsWith("can be written by its group"))) all.push("chmod -R g-w " + top);
+  out.fixAll = all.length ? all.join(" && ") : null;
+  return out;
+}
+
+function releaseFix(path: string, why: string, user: string): string {
+  if (why === "can be written by other accounts") return "chmod o-w " + path;
+  if (why.startsWith("can be written by its group")) return "chmod g-w " + path;
+  if (why === "belongs to another account") return "have root run: chown " + user + " " + path;
+  if (why.startsWith("is a link")) return "remove the link: rm " + path;
+  if (why.startsWith("is not a file")) return "remove it: rm " + path;
+  return "make it readable by this account, or remove it";
+}
+
+/** The refusal lines for a release that another account could change
+ *  (round 3, R2), leaving out a path another refusal already names. */
+function releaseTreeRefusals(facts: InstallFacts, refusals: string[]): void {
+  const tree = facts.releaseTree;
+  if (!tree || tree.count === 0) return;
+  let named = 0;
+  for (const p of tree.problems) {
+    if (refusals.some((line) => line.includes(p.path + " " + p.why))) {
+      named++;
+      continue;
+    }
+    refusals.push(
+      "the release you install from is not safe: " + p.path + " " + p.why +
+        "; the release driver copies the whole release and the service runs it, so another account could change it. Fix: " + p.fix + "; nothing was changed",
+    );
+  }
+  if (named === tree.count) return;
+  refusals.push(
+    "the release you install from has " + tree.count + " file" + (tree.count === 1 ? "" : "s") + ", folder" + (tree.count === 1 ? "" : "s") +
+      " or link" + (tree.count === 1 ? "" : "s") + " that another account could change" +
+      (tree.count > tree.problems.length ? " (the first " + tree.problems.length + " are listed above)" : "") +
+      (tree.fixAll ? "; to fix the usual case for the whole release at once: " + tree.fixAll : "") + "; nothing was changed",
+  );
+}
 
 /** Hardening slice H1, F2 of the independent review: a file the installer
  *  copies or runs as root, or installs as a unit, must be a regular file
@@ -886,6 +1058,8 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
 
   // Review F2: the unit sources it installs.
   unitSourceProblems(flags.withBackup ? [UNIT_NAME, BACKUP_SERVICE, BACKUP_TIMER] : [UNIT_NAME]);
+  // Round 3, R2: the release driver copies the whole release (--first-install).
+  releaseTreeRefusals(facts, refusals);
 
   // Nothing of an earlier install may be in the way (all listed at once).
   const found: string[] = [];
@@ -1185,6 +1359,8 @@ function planAdopt(
   if (!facts.tmux.path) refuse("tmux is not installed");
   if (stateInReleases(facts, layout)) refuse(STATE_IN_RELEASES);
   for (const line of releaseLinkRefusals(facts, layout)) refuse(line);
+  // Round 3, R2: without a current link, the release driver copies the release.
+  if (!e.currentLink) releaseTreeRefusals(facts, refusals);
   if (refusals.length) return { status: "refused", refusals, rootStep };
   if (rootStep) return { status: "root-step-needed", rootStep };
 
@@ -1669,6 +1845,9 @@ export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promis
     );
   }
 
+  // Round 3, R2: the whole release the driver copies (install and --adopt only).
+  const releaseTree = flags.mode === "uninstall" ? undefined : await unsafeReleaseTree(deps.sourceDir, ancestorGuard, deps.user);
+
   // Review F2: what is copied or run as root, and the unit sources.
   const sourceProblems: Record<string, string | null> = {};
   for (const rel of [ROOT_SCRIPT_SOURCE, ...UNIT_SOURCES]) {
@@ -1749,6 +1928,7 @@ export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promis
     ancestorGuard,
     ancestorProblems,
     sourceProblems,
+    ...(releaseTree ? { releaseTree } : {}),
     uninstalled: uninstalledJson.found ? { valid: validUninstalledRecord(uninstalledJson.value) } : null,
   };
 }

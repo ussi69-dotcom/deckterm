@@ -182,11 +182,20 @@ owned by root or the service account, not writable by others, and writable by
 their group only when it is the account's private group; so must every folder on
 the way to them. Otherwise the installer names the file or folder, says who can
 write it and the command that fixes it (`chmod o-w`, `chmod g-w` or `chown`),
-and refuses; it then prints no root step to run. With `--sudo` it checks the
-root script once more right before the copy. The rest of the release (the code
-the service runs) is copied by the release driver with `rsync`, which checks no
-owners, so the service is only as safe as the checkout: keep it in a folder only
-the service account can write.
+and refuses; it then prints no root step to run. With `--sudo` it checks the root script once more right before the copy.
+
+Before it installs a release (every install, and `--adopt` when there is no
+`current` link yet), it also checks everything the release driver copies, that
+is, the whole checkout except what the driver leaves out (`.git`, `node_modules`,
+`.env` files and test output). Every folder and file must be owned by root or
+the service account and not writable by others (by its group only when that
+group is the account's private one); a link must stay inside the release;
+anything else is refused. The installer names the first five problems and gives
+one command that fixes the usual case, such as `chmod -R o-w <release>`. Not
+covered: the packages in `node_modules`, which the release driver installs into
+the new release from the package registry (`bun install --frozen-lockfile
+--ignore-scripts`, the versions pinned in `bun.lock`), and a change the service
+account itself makes to the checkout between the check and the copy.
 
 ### Remove it
 

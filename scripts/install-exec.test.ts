@@ -1310,3 +1310,125 @@ describe("independent review F2: the release the installer copies from", () => {
     expect(readLog(p, "sudo.log").split("\n").filter(Boolean)).toHaveLength(2);
   });
 });
+
+// Round 3 of hardening slice H1: link targets are read as bytes (R1), and the
+// whole release the driver copies is checked (R2).
+describe("round 3, R1: a link target that is not valid UTF-8", () => {
+  test("a link whose target holds the byte 0xff, through a folder others can write, is refused", async () => {
+    const p = await sandbox();
+    const open = join(p.root, "open");
+    mkdirSync(open, { mode: 0o700 });
+    chmodSync(open, 0o777);
+    // The folder name and the link target are bytes (Buffer paths), not text.
+    const odd = Buffer.concat([Buffer.from(open + "/A"), Buffer.from([0xff])]);
+    mkdirSync(odd, { mode: 0o700 });
+    symlinkSync(odd, join(p.root, "apps"));
+    const guard = { uid: process.getuid!(), privateGid: null, trusted: TMP_CHAIN };
+    expect(await Inst.unsafeFolderAbove(join(p.root, "apps", "deckterm"), guard)).toEqual({
+      dir: join(p.root, "apps"),
+      why: "is a link whose target is not plain text (not valid UTF-8)",
+    });
+  });
+});
+
+describe("round 3, R2: the whole release the driver copies", () => {
+  const guard = (over: Record<string, unknown> = {}) => ({ uid: process.getuid!(), privateGid: null, trusted: TMP_CHAIN, ...over });
+
+  test("one file mode 0666 deep in the tree is refused and named, and nothing is written", async () => {
+    const p = await sandbox();
+    const deep = join(p.src, "web", "a", "b");
+    mkdirSync(deep, { recursive: true, mode: 0o700 });
+    const loose = join(deep, "app.js");
+    writeFileSync(loose, "x");
+    chmodSync(loose, 0o666);
+    expect(await Inst.unsafeReleaseTree(p.src, guard(), "svc")).toEqual({
+      count: 1,
+      problems: [{ path: loose, why: "can be written by other accounts", fix: "chmod o-w " + loose }],
+      fixAll: "chmod -R o-w " + p.src,
+    });
+    const before = snapshot(p.home);
+    const lines: string[] = [];
+    expect(await runInstaller(ARGS, deps(p, lines))).toBe(1);
+    const text = lines.join("\n");
+    expect(text).toContain("the release you install from is not safe: " + loose + " can be written by other accounts; the release driver copies the whole release");
+    expect(text).toContain("to fix the usual case for the whole release at once: chmod -R o-w " + p.src);
+    expect(snapshot(p.home)).toEqual(before);
+  });
+
+  test("a folder mode 0777 inside the release is refused", async () => {
+    const p = await sandbox();
+    const open = join(p.src, "web");
+    mkdirSync(open, { mode: 0o700 });
+    chmodSync(open, 0o777);
+    const lines: string[] = [];
+    expect(await runInstaller(ARGS, deps(p, lines))).toBe(1);
+    expect(lines.join("\n")).toContain("the release you install from is not safe: " + open + " can be written by other accounts");
+  });
+
+  test("a file of another owner is refused (the account id of the check is the seam)", async () => {
+    const p = await sandbox();
+    const other = guard({ uid: process.getuid!() + 4242, trusted: [...TMP_CHAIN, p.root, p.src] });
+    const found = await Inst.unsafeReleaseTree(p.src, other, "svc");
+    expect(found.count).toBeGreaterThan(5);
+    expect(found.problems).toHaveLength(5);
+    for (const problem of found.problems) {
+      expect(problem.why).toBe("belongs to another account");
+      expect(problem.fix).toBe("have root run: chown svc " + problem.path);
+    }
+    expect(found.fixAll).toBe("sudo chown -R svc " + p.src);
+  });
+
+  test("a link that leaves the release is refused; a link that stays inside passes", async () => {
+    const p = await sandbox();
+    symlinkSync("../scripts", join(p.src, "deploy", "in"));
+    symlinkSync(join(p.src, "package.json"), join(p.src, "pkg"));
+    expect((await Inst.unsafeReleaseTree(p.src, guard(), "svc")).count).toBe(0);
+    symlinkSync(p.root, join(p.src, "deploy", "out"));
+    symlinkSync("../../log", join(p.src, "scripts", "up"));
+    const found = await Inst.unsafeReleaseTree(p.src, guard(), "svc");
+    expect(found.problems.map((x) => [x.path, x.why, x.fix])).toEqual([
+      [join(p.src, "deploy", "out"), "is a link that leads out of the release", "remove the link: rm " + join(p.src, "deploy", "out")],
+      [join(p.src, "scripts", "up"), "is a link that leads out of the release", "remove the link: rm " + join(p.src, "scripts", "up")],
+    ]);
+  });
+
+  test("a 0666 file inside an excluded name (.git, node_modules, at any depth) is ignored", async () => {
+    const p = await sandbox();
+    for (const dir of [join(p.src, ".git", "objects"), join(p.src, "node_modules", "x"), join(p.src, "web", "node_modules", "y"), join(p.src, "tests", "test-results")]) {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(dir, "loose"), "x");
+      chmodSync(join(dir, "loose"), 0o666);
+    }
+    writeFileSync(join(p.src, ".env"), "PORT=1\n");
+    chmodSync(join(p.src, ".env"), 0o666);
+    expect((await Inst.unsafeReleaseTree(p.src, guard(), "svc")).count).toBe(0);
+    expect(await runInstaller(ARGS, deps(p, []))).toBe(0);
+  });
+
+  test("an ordinary checkout (files 0664, folders 0775, a private group) passes the whole-tree check (a guard)", async () => {
+    const p = await sandbox();
+    const gid = process.getgid!();
+    writeFileSync(join(p.etc, "group"), "grp:x:" + gid + ":\n");
+    writeFileSync(join(p.etc, "passwd"), USER + ":x:" + process.getuid!() + ":" + gid + "::" + p.home + ":/bin/bash\n");
+    mkdirSync(join(p.src, "web", "a"), { recursive: true, mode: 0o775 });
+    writeFileSync(join(p.src, "web", "a", "app.js"), "x");
+    const walk = (dir: string) => {
+      chmodSync(dir, 0o775);
+      for (const name of readdirSync(dir)) {
+        const full = join(dir, name);
+        if (lstatSync(full).isDirectory()) walk(full);
+        else chmodSync(full, (statSync(full).mode & 0o111) ? 0o775 : 0o664);
+      }
+    };
+    walk(p.src);
+    expect((await Inst.unsafeReleaseTree(p.src, guard({ privateGid: gid }), "svc")).count).toBe(0);
+    expect(await runInstaller(ARGS, deps(p, [], { groupFile: join(p.etc, "group"), passwdFile: join(p.etc, "passwd") }))).toBe(0);
+  });
+
+  test("the exclude list is the one scripts/deploy_release.sh gives rsync", () => {
+    const driver = readFileSync(join(repoRoot, "scripts", "deploy_release.sh"), "utf8");
+    const excludes = [...driver.matchAll(/--exclude '([^']+)'/g)].map((m) => m[1]);
+    expect(excludes.length).toBeGreaterThan(5);
+    expect([...Inst.RELEASE_EXCLUDES] as string[]).toEqual(excludes);
+  });
+});
