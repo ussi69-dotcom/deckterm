@@ -9869,6 +9869,7 @@ class TerminalManager {
       : "Unknown";
     const warningLabels = {
       broad_home_root: "home root grant",
+      link_untrusted: "refused: a link another account could change",
     };
     const roots = Array.isArray(foundation.roots) ? foundation.roots : [];
     const rootSummary = roots.length

@@ -24,7 +24,9 @@
 # Containment (design §2.3, Codex #1/#2):
 #   - the root fd is opened by a FULL component-wise symlink-rejecting walk from
 #     "/" (never lstat-then-open, which races ancestors), or one openat2 from "/"
-#     with RESOLVE_NO_SYMLINKS where the kernel supports it;
+#     with RESOLVE_NO_SYMLINKS where the kernel supports it. The one link this
+#     helper accepts is on the granted folder's OWN path, and only as the broker
+#     resolved it before the privilege drop (see granted_root_to_open);
 #   - every path beneath the root is resolved with openat2(RESOLVE_BENEATH |
 #     RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS), or a component-wise O_NOFOLLOW
 #     openat walk on older kernels;
@@ -196,11 +198,42 @@ def _validate_root(root):
         raise HelperError("bad_request", "root must not be the filesystem root")
 
 
+# A granted folder whose own path goes through a symbolic link (a folder in a
+# home under a linked /home; isolation plan slice I14, design 5.13). The broker
+# (root, before it drops to the person's account) resolves the granted folder's
+# own path with os.path.realpath, as it does for git and search, and hands this
+# helper both spellings in two variables of the environment it builds itself:
+# the folder as the server named it (its --cwd, which the server also sends as
+# the request's "root") and the resolved folder. Nothing in them comes from the
+# person. Run without the broker (the server's legacy executor, a test), the
+# variables are absent and no link is followed at all.
+FS_ROOT_GIVEN_ENV = "DECKTERM_FS_ROOT_GIVEN"
+FS_ROOT_REAL_ENV = "DECKTERM_FS_ROOT_REAL"
+
+
+def granted_root_to_open(root):
+    """The folder to open for the request's granted root: the broker's
+    resolution when it was made for exactly this root, else the root as given.
+    The resolution is checked by the same rules as a given root (absolute, no
+    NUL, not "/") AFTER it was resolved, and open_root_fd still opens it by a
+    walk that follows no link, so a link swapped into it later is refused. A
+    resolution made for another folder is never used."""
+    given = os.environ.get(FS_ROOT_GIVEN_ENV)
+    real = os.environ.get(FS_ROOT_REAL_ENV)
+    if given is None or real is None or given != root:
+        return root
+    _validate_root(real)
+    return real
+
+
 def open_root_fd(root):
     """Open the granted root directory as an O_PATH fd via a symlink-rejecting
     walk from '/'. Every ancestor component is opened O_NOFOLLOW and fstat-checked
-    to be a real directory, so no ancestor can be a swapped symlink."""
+    to be a real directory, so no ancestor can be a swapped symlink. The path
+    walked is granted_root_to_open(root): the broker's resolution of the granted
+    folder's own path when there is one for this root."""
     _validate_root(root)
+    root = granted_root_to_open(root)
     segments = [seg for seg in os.path.normpath(root).split("/") if seg]
 
     if _have_openat2():

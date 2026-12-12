@@ -226,6 +226,48 @@ Rules for every slice:
 - Tests: none; the docs follow the code merged in I1-I12.
 - Undo: revert.
 
+### Slice I14. A granted folder reached through a link; git under the broker speaks English
+
+- Goal: file operations work in a granted folder whose own path goes through a symbolic link (a folder in a home
+  under a linked `/home`), with the same safety as git and search; links below the granted folder stay refused. The
+  broker starts git with `LC_ALL=C`, so "not a repository" is read correctly whatever language `broker.json` sets.
+  Design: section 5.13 of the design document.
+- Security code: yes (broker and file helper). Size: S.
+- Files: `scripts/broker/deckterm-broker` (the two root spellings for the file helper; `LC_ALL=C` for git),
+  `scripts/broker/deckterm-fs-helper` (uses the broker's resolution for the root it was made for),
+  `backend/onboarding-doctor.ts` and `backend/server.ts` (a doctor line for a linked granted folder with an installed
+  root helper that is not this release's copy), `backend/git-readonly.ts` (comment), `scripts/isolation-e2e/`
+  (`setup-accounts.sh`, `harness.ts`, `alice-bob.e2e.test.ts`), `docs/security-model.md`,
+  `docs/install-dedicated-server.md`, `docs/product-guide.md`, `CHANGELOG.md`, `package.json`.
+- Tests that fail first:
+  - `backend/fs-helper-contract.test.ts` gains: with the broker's two spellings a linked granted folder is listed,
+    read, written and moved; a link inside it is still refused; a resolution to `/` is refused; a resolution named
+    for another root is not used. The existing "refuses a symlinked ROOT" case stays as it is: without the broker the
+    helper follows no link.
+  - `backend/broker-child-env.test.ts` (pure, first list): `spawn` with the `fs` profile records both spellings in
+    the child's environment, other profiles do not; git's environment has `LC_ALL=C` with any configured language.
+  - `backend/broker-version.test.ts` gains the doctor line's cases.
+  - Alice-and-Bob: git status and branches in a folder of alice's that is not a repository answer "not a repository",
+    and a path call there gets git's own error; a granted folder reached through a root-made link is listed, read,
+    written and trashed, and a link inside it is refused.
+- Fix round 1 (the independent review's P1, a link another account can place): for git, search and the file helper
+  the broker resolves the granted folder by its own trusted walk (`resolve_granted_path`) instead of
+  `os.path.realpath` and refuses a link that anyone but root or the person could have put there or could replace
+  (`cwd_link_untrusted`, 403 with one sentence in the file, git and search routes); the legacy executor strips the two
+  root variables. Tests: `backend/broker-granted-walk.test.ts` (pure, first list), `backend/foundation-link-untrusted.test.ts`
+  (own call, mocked broker client), new cases in `broker-child-env`, `fs-executor`, `broker-version`; Alice-and-Bob "a
+  granted folder that another account replaced with a link".
+- Fix round 2: the server never resolves a link the broker would refuse. Under isolation the allowed-folder list
+  (root and the service account trusted) and a person's home (root and the person) are resolved, when stored, by
+  `backend/services/trusted-path.ts` (the broker's rule on path names); a folder behind an untrusted link is stored as
+  spelled, marked `link_untrusted`, and named by the Setup doctor. Tests: `backend/trusted-path.test.ts` (pure, both
+  walks over one table in `backend/test-support/granted-walk-cases.ts`), `backend/foundation-trusted-roots.test.ts`
+  (own call); Alice-and-Bob "a link swapped in before a start"; the I14 linked-folder case now uses a link in
+  dtalice's own home.
+- Development instance: no change (isolation off).
+- Undo: revert. The broker protocol stays 3, so a server before this slice works with the new broker and the new
+  broker with it.
+
 Order and dependencies: I1 (independent) · I2 → I4 → I7 · I3 (independent, needs the harness restart helper it
 adds) · I5 before I7 · I6 before I7 · I8 after I7 · I9 after I8 · I10 after I4 · I11, I12, I13 last. All broker
 changes (I2, I4) land before anyone installs the broker on the company server, so the administrator installs it

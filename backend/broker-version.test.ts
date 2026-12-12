@@ -9,7 +9,14 @@ import {
   parseBrokerCheckOutput,
   type BrokerCheckReport,
 } from "./services/broker-client";
-import { brokerVersionDoctorCheck } from "./onboarding-doctor";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  brokerVersionDoctorCheck,
+  grantedRootsReachedThroughLink,
+  linkedRootDoctorCheck,
+} from "./onboarding-doctor";
 
 /**
  * Broker version handshake (isolation plan slice I2, audit M13). The server
@@ -375,5 +382,115 @@ describe("doctor line", () => {
     const line = brokerVersionDoctorCheck(true, null);
     expect(line?.id).toBe("broker-version");
     expect(line?.status).toBe("warning");
+  });
+});
+
+/**
+ * Isolation plan slice I14 (design 5.13): a granted folder whose own path
+ * goes through a symbolic link works for file operations only with this
+ * release's root helper (the broker hands the file helper its resolution of
+ * the folder). The doctor names a linked granted folder while the installed
+ * root helper is not this release's copy, from what start-up found; it never
+ * calls the broker itself.
+ */
+describe("doctor line: a granted folder reached through a link", () => {
+  const differ = (...differing: string[]) => ({
+    report: report(3, 1),
+    required: 3,
+    compatibility: {
+      decision: "start_warn" as const,
+      reason: "files_differ" as const,
+      differing,
+    },
+  });
+
+  test("names the folder, the old file and the installer when the file helper is not this release's", () => {
+    const line = linkedRootDoctorCheck(true, differ("deckterm-fs-helper"), [
+      "/home/someone/work",
+    ]);
+    expect(line?.id).toBe("linked-root-helper");
+    expect(line?.status).toBe("warning");
+    expect(line?.message).toContain("/home/someone/work");
+    expect(line?.message).toContain("symbolic link");
+    expect(line?.message).toContain("deckterm-fs-helper");
+    expect(line?.message).toContain("scripts/broker/install-broker.sh");
+  });
+
+  test("the broker itself not being this release's copy counts too; many folders are shortened", () => {
+    const line = linkedRootDoctorCheck(true, differ("deckterm-broker"), [
+      "/a/1",
+      "/a/2",
+      "/a/3",
+      "/a/4",
+      "/a/5",
+    ]);
+    expect(line?.status).toBe("warning");
+    expect(line?.message).toContain("deckterm-broker");
+    expect(line?.message).toContain("/a/3");
+    expect(line?.message).not.toContain("/a/4");
+    expect(line?.message).toContain("2 more");
+  });
+
+  test("no line when nothing is wrong or nothing is known", () => {
+    const folders = ["/home/someone/work"];
+    expect(linkedRootDoctorCheck(false, differ("deckterm-fs-helper"), folders)).toBeNull();
+    expect(linkedRootDoctorCheck(true, null, folders)).toBeNull();
+    expect(linkedRootDoctorCheck(true, differ("deckterm-fs-helper"), [])).toBeNull();
+    expect(
+      linkedRootDoctorCheck(
+        true,
+        { report: report(3, 1), required: 3, compatibility: { decision: "start" } },
+        folders,
+      ),
+    ).toBeNull();
+    // Only the capture helper differs: file operations do not use it.
+    expect(linkedRootDoctorCheck(true, differ("deckterm-capture"), folders)).toBeNull();
+  });
+
+  test("finds a link on a granted folder's own path, and only there", () => {
+    const base = mkdtempSync(join(tmpdir(), "deckterm-linked-root-"));
+    try {
+      mkdirSync(join(base, "data", "home", "person", "work"), { recursive: true });
+      symlinkSync(join(base, "data", "home"), join(base, "home"));
+      mkdirSync(join(base, "data", "plain"), { recursive: true });
+      // A link INSIDE a granted folder is not on its own path.
+      symlinkSync(join(base, "data", "home"), join(base, "data", "plain", "inside"));
+      const linked = join(base, "home", "person", "work");
+      const direct = join(base, "data", "home", "person", "work");
+      const plain = join(base, "data", "plain");
+      const missing = join(base, "no-such-folder", "work");
+      expect(grantedRootsReachedThroughLink([linked, direct, plain, missing])).toEqual([
+        linked,
+      ]);
+      // The folder itself being a link counts.
+      symlinkSync(direct, join(base, "work-link"));
+      expect(grantedRootsReachedThroughLink([join(base, "work-link")])).toEqual([
+        join(base, "work-link"),
+      ]);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("doctor line: a granted folder reached through a link (fix round 1)", () => {
+  test("says the installed files differ, not that they are older, and gives the advice for a link another account could change", () => {
+    const line = linkedRootDoctorCheck(
+      true,
+      {
+        report: report(3, 1),
+        required: 3,
+        compatibility: {
+          decision: "start_warn",
+          reason: "files_differ",
+          differing: ["deckterm-fs-helper"],
+        },
+      },
+      ["/home/someone/work"],
+    );
+    expect(line?.message).toContain("differ from this release's copy");
+    expect(line?.message).not.toMatch(/\bolder\b/);
+    expect(line?.message).toContain("cwd_link_untrusted");
+    expect(line?.message).toContain("grant the folder by its real path");
   });
 });

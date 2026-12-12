@@ -13,7 +13,11 @@ import {
 } from "node:fs/promises";
 import { numberSettingOrDefault } from "../settings-check";
 import { join, dirname } from "node:path";
-import { brokerExec } from "./broker-client";
+import {
+  BROKER_LINK_UNTRUSTED_MESSAGE,
+  brokerExec,
+  brokerRefusedUntrustedLink,
+} from "./broker-client";
 
 /**
  * B4-S3 filesystem execution seam. Every fs surface (files/browse/editor/upload)
@@ -39,7 +43,8 @@ export type FsErrorCode =
   | "identity_changed"
   | "unsupported"
   | "isolation_busy"
-  | "broker_unavailable";
+  | "broker_unavailable"
+  | "cwd_link_untrusted";
 
 export class FsExecError extends Error {
   code: FsErrorCode;
@@ -201,6 +206,25 @@ const LOCAL_FS_HELPER = join(
   "deckterm-fs-helper",
 );
 
+/** The environment of the file helper run WITHOUT the broker: the service's
+ *  own, minus the two variables by which only the broker hands the helper its
+ *  resolution of a granted folder (DECKTERM_FS_ROOT_GIVEN and
+ *  DECKTERM_FS_ROOT_REAL, slice I14). Run this way the helper never follows a
+ *  link on a root's path, whatever the service's environment holds. */
+export function localHelperEnv(
+  env: Record<string, string | undefined>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (value === undefined) continue;
+    if (name === "DECKTERM_FS_ROOT_GIVEN" || name === "DECKTERM_FS_ROOT_REAL") {
+      continue;
+    }
+    out[name] = value;
+  }
+  return out;
+}
+
 /** Run the fd-contained helper directly as the service uid. This is used only
  * for operations whose legacy node:fs equivalent cannot provide an atomic
  * no-replace/CAS contract. It does not cross an OS privilege boundary. */
@@ -213,6 +237,7 @@ async function callLocalHelper(
       stdin: Buffer.from(JSON.stringify(req), "utf8"),
       stdout: "pipe",
       stderr: "pipe",
+      env: localHelperEnv(process.env),
     });
   } catch (err) {
     throw new FsExecError("io_error", `cannot start fs helper: ${String(err)}`);
@@ -609,6 +634,14 @@ class BrokeredFsExecutor implements FsExecutor {
         },
         this.env,
       );
+      if (res.code !== 0 && brokerRefusedUntrustedLink(res.stderr)) {
+        // The broker refused the granted folder: a link on its path that
+        // another account could change (slice I14, fix round 1). Nothing ran.
+        throw new FsExecError(
+          "cwd_link_untrusted",
+          BROKER_LINK_UNTRUSTED_MESSAGE,
+        );
+      }
       if (res.code !== 0) {
         // Non-zero broker exit = a broker/validation refusal or transient failure,
         // never a helper response. Surface as broker_unavailable (→ 503 at route).

@@ -25,6 +25,7 @@ import {
   inspectMappedHome,
   osMappingProtectedPathsFor,
 } from "./os-mapping-eligibility";
+import { resolveTrustedPath } from "./trusted-path";
 
 export type FoundationEnv = Record<string, string | undefined>;
 
@@ -33,7 +34,11 @@ export type FoundationRoot = {
   name: string;
   path: string;
   status: "active" | "missing";
-  warning: "broad_home_root" | null;
+  /** broad_home_root: the folder is the service's own home. link_untrusted
+   *  (isolation only, slice I14): kept as spelled because a symbolic link on
+   *  its way could be changed by another account; the root helper refuses
+   *  every request there and the Setup doctor names it. */
+  warning: "broad_home_root" | "link_untrusted" | null;
 };
 
 export type FoundationBootstrapStatus = {
@@ -788,9 +793,17 @@ function isHomeRoot(pathValue: string, env: FoundationEnv): boolean {
   return Boolean(home) && resolve(pathValue) === resolve(home as string);
 }
 
+/** The accounts whose links on an allowed folder's path the server follows
+ *  under isolation: root and the service account itself (it already controls
+ *  the allowed-folder list). */
+function serviceTrustedUids(): number[] {
+  return [0, process.getuid?.() ?? 0];
+}
+
 async function normalizeAllowedRoot(
   inputPath: string,
   env: FoundationEnv,
+  trustedUids: number[] = serviceTrustedUids(),
 ): Promise<Omit<FoundationRoot, "id">> {
   const absolute = resolve(inputPath);
   if (
@@ -800,6 +813,34 @@ async function normalizeAllowedRoot(
     throw new Error(
       "Refusing to import / as an allowed project root without DECKTERM_ALLOW_ROOT_FILESYSTEM=1",
     );
+  }
+
+  // Under per-user isolation (slice I14, fix round 2) a link on the folder's
+  // path is resolved here only when the root helper would follow it (the
+  // trusted walk, backend/services/trusted-path.ts); otherwise the folder is
+  // stored as spelled and marked, so the root helper meets the link on every
+  // request and refuses it (cwd_link_untrusted). Legacy mode keeps realpath:
+  // there is no wall between people there.
+  if (env.DECKTERM_OS_ISOLATION === "1") {
+    const walk = resolveTrustedPath(absolute, { trustedUids });
+    const path = walk.kind === "resolved" ? walk.path : absolute;
+    let exists = true;
+    try {
+      await realpath(path);
+    } catch {
+      exists = false;
+    }
+    return {
+      name: basename(path) || path,
+      path,
+      status: exists ? "active" : "missing",
+      warning:
+        walk.kind === "untrusted_link"
+          ? "link_untrusted"
+          : isHomeRoot(path, env)
+            ? "broad_home_root"
+            : null,
+    };
   }
 
   try {
@@ -877,8 +918,12 @@ export async function provisionProjectRoot(
   inputPath: string,
   env: FoundationEnv = process.env,
   now: Date = new Date(),
+  /** Under isolation, whose links on the path are followed: a person's home
+   *  passes root and that person (slice I14, fix round 2); the default is
+   *  root and the service account. */
+  opts: { trustedUids?: number[] } = {},
 ): Promise<{ rootId: string; created: boolean }> {
-  const normalized = await normalizeAllowedRoot(inputPath, env);
+  const normalized = await normalizeAllowedRoot(inputPath, env, opts.trustedUids);
   const existing = state.db
     .query("SELECT id FROM project_roots WHERE path = ?")
     .get(normalized.path) as { id: string } | null;
@@ -1102,10 +1147,10 @@ async function loadMappedHomeRoots({
   for (const record of records) {
     // Already loaded from ALLOWED_FILE_ROOTS (the administrator listed it).
     if (loadedIds.has(record.root_id)) continue;
-    const reason = await mappedHomeRefusal(db, record, protectedPaths);
-    if (reason) {
+    const checked = await mappedHomeRefusal(db, record, protectedPaths);
+    if ("refusal" in checked) {
       console.warn(
-        `[foundation] mapped home root ${record.root_id} of user ${record.user_id} not loaded at start-up: ${reason}`,
+        `[foundation] mapped home root ${record.root_id} of user ${record.user_id} not loaded at start-up: ${checked.refusal}`,
       );
       continue;
     }
@@ -1116,7 +1161,8 @@ async function loadMappedHomeRoots({
       name: basename(path) || path,
       path,
       status: "active",
-      warning: isHomeRoot(path, env) ? "broad_home_root" : null,
+      warning:
+        checked.warning ?? (isHomeRoot(path, env) ? "broad_home_root" : null),
     });
   }
   return loaded;
@@ -1126,23 +1172,35 @@ async function mappedHomeRefusal(
   db: Database,
   record: { user_id: string; root_id: string; status: string; os_uid: number; path: string | null },
   protectedPaths: string[],
-): Promise<string | null> {
-  if (record.status !== "active") return "mapping_not_active";
-  if (!record.path) return "root_missing";
+): Promise<{ refusal: string } | { warning: "link_untrusted" | null }> {
+  if (record.status !== "active") return { refusal: "mapping_not_active" };
+  if (!record.path) return { refusal: "root_missing" };
   if (!hasExactRootUseGrant(db, record.user_id, record.root_id)) {
-    return "no_root_use_grant";
+    return { refusal: "no_root_use_grant" };
   }
-  // The stored path was canonical when it was provisioned; if resolving it
-  // now gives another path, a symbolic link was put somewhere on the way.
   let real: string;
   try {
     real = await realpath(record.path);
   } catch {
-    return "folder_missing";
+    return { refusal: "folder_missing" };
   }
-  if (real !== record.path) return "symbolic_link_on_path";
+  // A link on the way that the root helper would not follow (root and the
+  // person are the trusted owners; slice I14, fix round 2): the home stays as
+  // stored, marked, and every request there is refused by the root helper.
+  // Its real folder must still pass the home checks (not under /tmp, not a
+  // protected path).
+  const walk = resolveTrustedPath(record.path, { trustedUids: [0, record.os_uid] });
+  if (walk.kind === "untrusted_link") {
+    const target = inspectMappedHome(real, record.os_uid, protectedPaths);
+    if (!target.ok) return { refusal: target.reason };
+    const home = inspectMappedHome(record.path, record.os_uid, protectedPaths);
+    return home.ok ? { warning: "link_untrusted" } : { refusal: home.reason };
+  }
+  // The stored path was canonical when it was provisioned; if resolving it
+  // now gives another path, a symbolic link was put somewhere on the way.
+  if (real !== record.path) return { refusal: "symbolic_link_on_path" };
   const home = inspectMappedHome(record.path, record.os_uid, protectedPaths);
-  return home.ok ? null : home.reason;
+  return home.ok ? { warning: null } : { refusal: home.reason };
 }
 
 // ── The first-owner (bootstrap) token ─────────────────────────────────────

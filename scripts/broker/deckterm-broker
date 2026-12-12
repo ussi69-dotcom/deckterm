@@ -27,6 +27,7 @@
 
 import argparse
 import ctypes
+import errno
 import fcntl
 import grp
 import hashlib
@@ -1261,6 +1262,10 @@ def build_git_env(cfg, pw, root_abs):
     # climb above it (Codex S2 #1). root_abs is already canonical (see do_spawn).
     parent = os.path.dirname(root_abs.rstrip("/")) or "/"
     env.update({
+        # git's messages in English whatever language broker.json sets: the
+        # server reads two of them letter for letter (gitNoWorkTreeMessage in
+        # backend/git-readonly.ts) to tell "not a repository" from a failure.
+        "LC_ALL": "C",
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_CONFIG_SYSTEM": "/dev/null",
         "GIT_TERMINAL_PROMPT": "0",
@@ -1271,6 +1276,117 @@ def build_git_env(cfg, pw, root_abs):
     env.pop("COLUMNS", None)
     env.pop("LINES", None)
     return env
+
+
+# Isolation plan slice I14, fix round 1 (design 5.13): the granted folder's own
+# path is resolved for git, search and the file helper by this walk, never by
+# os.path.realpath, which follows ANY link, also one another account put
+# there. A link is followed only when nobody but root or the person could have
+# put it there or could replace it: every folder walked so far (from the start
+# down to the folder that holds the link) is TRUSTED, meaning owned by root or
+# the person and not writable by group or others (no exception for the sticky
+# bit or a private group), and the link itself is owned by root or the person.
+# Otherwise the request is refused with cwd_link_untrusted before anything
+# starts. A path with no link on it is never refused by this rule. Each name is
+# opened O_PATH|O_NOFOLLOW relative to the folder held open before it and
+# judged by fstat of that descriptor (one object, no check-then-use gap); a
+# link's target is read through its own descriptor. The result names no link;
+# the person's own walk after the drop follows no link either.
+GRANTED_WALK_START = "/"
+GRANTED_WALK_MAX_LINKS = 40
+# The profile kinds that act on a granted folder for the person.
+GRANTED_FOLDER_KINDS = ("git", "search", "exec_stdin")
+CWD_LINK_UNTRUSTED = "cwd_link_untrusted"
+
+
+def _granted_folder_trusted(st, trusted_uids):
+    return st.st_uid in trusted_uids and (st.st_mode & 0o022) == 0
+
+
+def resolve_granted_path(path, trusted_uids, start=GRANTED_WALK_START):
+    """The canonical spelling of the absolute `path` below `start` (the broker
+    passes "/"; a test passes a folder of its own), following a link only as
+    the rule above allows. A name that cannot be opened (missing, or refused to
+    root, as on a home folder from a file server that maps root to nobody)
+    stops the walk: the rest is kept as given, but must not hold "." or "..".
+    The person's own walk after the drop follows no link, so a link in that
+    rest is refused there."""
+    if not isinstance(path, str) or not path.startswith("/") or "\x00" in path:
+        die("cwd_unsafe: the folder must be an absolute path")
+    root_fd = os.open(start, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    # stack of (name, fd, trusted): trusted means this folder and every folder
+    # above it on the stack are trusted.
+    stack = [("", root_fd, _granted_folder_trusted(os.fstat(root_fd), trusted_uids))]
+    todo = [s for s in path.split("/") if s]
+    links = 0
+    rest = []
+    try:
+        while todo:
+            name = todo.pop(0)
+            if name == ".":
+                continue
+            if name == "..":
+                if len(stack) > 1:
+                    os.close(stack.pop()[1])
+                continue
+            try:
+                fd = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC,
+                             dir_fd=stack[-1][1])
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.EACCES, errno.ENOTDIR):
+                    die("cwd_unsafe: %s (%s)" % (name, os.strerror(exc.errno)))
+                rest = [name] + todo
+                break
+            st = os.fstat(fd)
+            if stat.S_ISLNK(st.st_mode):
+                links += 1
+                try:
+                    if links > GRANTED_WALK_MAX_LINKS:
+                        die("cwd_unsafe: more than %d links on the folder's path"
+                            % GRANTED_WALK_MAX_LINKS)
+                    if not (stack[-1][2] and st.st_uid in trusted_uids):
+                        die("%s: the folder's path goes through a link that "
+                            "another account could change" % CWD_LINK_UNTRUSTED)
+                    target = os.readlink("", dir_fd=fd)
+                finally:
+                    os.close(fd)
+                if not target:
+                    die("cwd_unsafe: an empty link on the folder's path")
+                if target.startswith("/"):
+                    while len(stack) > 1:
+                        os.close(stack.pop()[1])
+                todo = [s for s in target.split("/") if s] + todo
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                trusted = stack[-1][2] and _granted_folder_trusted(st, trusted_uids)
+                stack.append((name, fd, trusted))
+                continue
+            # Not a folder: what follows cannot be below it; keep it as given.
+            os.close(fd)
+            rest = [name] + todo
+            break
+        if any(seg in (".", "..") for seg in rest):
+            die("cwd_unsafe: '.' or '..' after a name that could not be opened")
+        return "/" + "/".join([entry[0] for entry in stack[1:]] + rest)
+    finally:
+        for entry in stack:
+            os.close(entry[1])
+
+
+# The file helper (exec_stdin profile) gets the granted folder twice: as the
+# server named it (--cwd; the server sends the same value as the request's
+# "root") and as resolved here by the trusted walk, as root, before the drop
+# (isolation plan slice I14, design 5.13). The helper uses the resolved folder only for that exact
+# root and still opens it by a walk that follows no link, so a granted folder
+# whose own path goes through a link (a folder in a home under a linked /home)
+# works as it does for git and search, and every folder BELOW it is still
+# opened without following a link. Names fixed here and in the helper.
+FS_ROOT_GIVEN_ENV = "DECKTERM_FS_ROOT_GIVEN"
+FS_ROOT_REAL_ENV = "DECKTERM_FS_ROOT_REAL"
+
+
+def fs_root_env(given, real):
+    return {FS_ROOT_GIVEN_ENV: given, FS_ROOT_REAL_ENV: real}
 
 
 def build_search_argv(grep_path, operands, cfg):
@@ -1424,10 +1540,18 @@ def do_spawn(cfg, args, is_exec):
 
     if not os.path.isabs(args.cwd):
         die("--cwd must be absolute")
-    cwd = os.path.realpath(args.cwd)
-
     profile = get_profile(cfg, args.profile)
     kind = profile.get("kind")
+    # A granted folder that git, search or the file helper acts on for the
+    # person is resolved by the trusted walk (resolve_granted_path): a link on
+    # its path is followed only when nobody but root or the person could have
+    # put it there. A terminal's start folder (pty, tmux) keeps realpath: a
+    # shell starting there is like `cd`, it runs no operation on a path for
+    # the person, and the person sees where they are.
+    if kind in GRANTED_FOLDER_KINDS:
+        cwd = resolve_granted_path(args.cwd, {0, pw.pw_uid}, GRANTED_WALK_START)
+    else:
+        cwd = os.path.realpath(args.cwd)
     if kind == "tmux":
         refuse_tmux_semicolon_values(args.cwd, cwd, args.profile_args,
                                      pw.pw_shell)
@@ -1477,7 +1601,8 @@ def do_spawn(cfg, args, is_exec):
         if args.profile_args and args.profile_args[0] == "new-session":
             provision_capture_dir(cfg, args.session, pw.pw_uid)
 
-    # cwd model. PTY/tmux/fs run in `cwd` (chdir post-drop). git/search instead
+    # cwd model. PTY/tmux/fs run in `cwd` (chdir post-drop; the fs helper also
+    # gets the given and the resolved spelling, fs_root_env). git/search instead
     # take a granted ROOT + a relative subdir and resolve it fd-safely BENEATH the
     # root as the dropped user (B4 §3/§4, D-B4-5) — a symlinked/swapped component
     # cannot redirect the tool outside the root. The server passes the granted root
@@ -1487,8 +1612,9 @@ def do_spawn(cfg, args, is_exec):
         reldir = args.reldir if args.reldir is not None else ""
         # Validate reldir as a contained relative path (empty ⇒ the root itself).
         # Reject empty/'.'/'..' segments so the recorded contract is strict and
-        # auditable (Codex S2 quality note); `cwd` (already realpath-canonical, not
-        # raw args.cwd) is the root so the fd walk and git's ceiling agree (S2 #3).
+        # auditable (Codex S2 quality note); `cwd` (already canonical by the
+        # trusted walk, not raw args.cwd) is the root so the fd walk and git's
+        # ceiling agree (S2 #3).
         if reldir.startswith("/") or "\x00" in reldir:
             die("--reldir must be relative and NUL-free")
         if reldir != "":
@@ -1507,6 +1633,8 @@ def do_spawn(cfg, args, is_exec):
             child_env.pop("LINES", None)
     else:
         child_env = build_child_env(cfg, pw, args.cols, args.rows)
+        if kind == "exec_stdin":
+            child_env.update(fs_root_env(args.cwd, cwd))
 
     def prepare(unit, starts):
         argv = assemble_argv(
@@ -1744,7 +1872,7 @@ def do_drop(cfg, token):
     # cwd. git/search resolve their working dir fd-safely BENEATH the granted root
     # as the now-dropped user (B4 §3/§4) — a symlinked/swapped component cannot
     # redirect the tool outside the root. Everything else chdir's to the recorded
-    # cwd (already validated/realpath'd pre-drop).
+    # cwd (already validated and resolved pre-drop).
     if record.get("cwd_mode") == "fd_beneath":
         _fchdir_beneath_root(record["root_abs"], record.get("reldir", ""))
     else:

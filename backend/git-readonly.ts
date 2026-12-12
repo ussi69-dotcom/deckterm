@@ -125,10 +125,13 @@ export const GIT_NO_WORK_TREE_EXIT = 128;
  * the start of a line: a folder name can hold a line break, and git prints
  * such names inside other fatal messages (an unsafe repository, a file it
  * cannot read). The message is git's English one: direct calls run with
- * LC_ALL=C (GIT_PROBE_ENV in server.ts); the root helper starts git with its
- * configured LANG (C.UTF-8 unless an administrator changed it), and a
- * translated message reads as null, which the callers treat as "cannot tell"
- * or an ordinary failure, never as "no repository". */
+ * LC_ALL=C (GIT_PROBE_ENV in server.ts), and under per-user isolation the
+ * root helper starts git with LC_ALL=C too (build_git_env in
+ * scripts/broker/deckterm-broker), whatever language its configuration sets.
+ * A root helper installed before that pin follows its configured LANG
+ * (C.UTF-8 unless an administrator changed it). A translated message reads as
+ * null, which the callers treat as "cannot tell" or an ordinary failure, never
+ * as "no repository". */
 const GIT_NOT_A_REPOSITORY_LINE =
   "fatal: not a git repository (or any of the parent directories): .git";
 const GIT_NOT_A_REPOSITORY_MOUNT_LINE =

@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { numberSettingOrDefault } from "../settings-check";
 import { lstatSync, realpathSync, statSync } from "node:fs";
+import { resolveTrustedPath } from "./trusted-path";
 
 /**
  * B2 OS-isolation account eligibility (design: docs/plans/2026-07-03-b2-run-as-user-broker.md
@@ -371,6 +372,12 @@ export function resolveMappedHome(
   home: string,
   ownerUid: number,
   protectedPaths: string[],
+  /** isolation: under per-user isolation (slice I14, fix round 2) the path
+   *  provisioned is resolved only through links the root helper would follow
+   *  (root and the person are the trusted owners); a home behind another
+   *  link keeps its spelling, so the root helper refuses it on every
+   *  request. Its real folder is checked either way. */
+  opts: { isolation?: boolean } = {},
 ):
   | { ok: true; path: string }
   | { ok: false; reason: MappedHomeReason } {
@@ -384,5 +391,11 @@ export function resolveMappedHome(
     return { ok: false, reason: "folder_missing" };
   }
   const checked = inspectMappedHome(real, ownerUid, protectedPaths);
-  return checked.ok ? { ok: true, path: real } : checked;
+  if (!checked.ok) return checked;
+  if (!opts.isolation) return { ok: true, path: real };
+  const walk = resolveTrustedPath(home, { trustedUids: [0, ownerUid] });
+  if (walk.kind === "unsafe") return { ok: false, reason: "folder_missing" };
+  if (walk.kind === "resolved") return { ok: true, path: walk.path };
+  const spelled = inspectMappedHome(home, ownerUid, protectedPaths);
+  return spelled.ok ? { ok: true, path: home } : spelled;
 }

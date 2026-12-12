@@ -375,6 +375,25 @@ export async function brokerCheck(
  *  local checks would stay recorded as active and never be given back. */
 export const REQUIRED_BROKER_PROTOCOL = 3;
 
+/** The broker's refusal of a granted folder whose path goes through a link
+ *  that another account could change (isolation plan slice I14, fix round 1:
+ *  resolve_granted_path in scripts/broker/deckterm-broker). The broker exits
+ *  before anything starts and writes `deckterm-broker: cwd_link_untrusted: …`
+ *  to its error output; file, git and search routes answer it with this
+ *  reason and sentence. */
+export const BROKER_LINK_UNTRUSTED_REASON = "cwd_link_untrusted";
+export const BROKER_LINK_UNTRUSTED_MESSAGE =
+  "This folder is reached through a link that another account could change. Ask an administrator to grant the folder by its real path.";
+
+/** True when a failed broker call's error output is that refusal: the
+ *  broker's own line, at the start of a line, never the words elsewhere. */
+export function brokerRefusedUntrustedLink(stderr: unknown): boolean {
+  return (
+    typeof stderr === "string" &&
+    /^deckterm-broker: cwd_link_untrusted:/m.test(stderr)
+  );
+}
+
 /** The installed files the broker hashes (broker.json is rewritten by the
  *  installer and never compared). Same list as INSTALLED_FILES in the broker. */
 export const BROKER_INSTALLED_FILES = [

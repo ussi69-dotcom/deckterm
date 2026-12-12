@@ -36,6 +36,23 @@ export const PERSONAS = {
 
 export type BootMode = "cf" | "tunnel";
 
+/**
+ * A granted folder whose own path goes through a link (isolation plan slice
+ * I14): setup-accounts.sh makes linked-link in dtalice's home, a link of hers
+ * to her folder linked-work. The service account cannot enter her home
+ * (0700), so the server keeps this spelling, link included, and the broker
+ * follows the link (every folder on the way and the link belong to root or
+ * dtalice; fix rounds 1 and 2).
+ */
+export const LINKED_GRANTED_ROOT = "/home/dtalice/linked-link";
+
+/**
+ * A granted folder of dtbob's inside a folder every account may write
+ * (setup-accounts.sh, slice I14 fix round 1). The suite lets dtalice replace
+ * it with a link; the broker must then refuse dtbob's requests there.
+ */
+export const SHARED_GRANTED_ROOT = "/srv/deckterm-e2e-shared/bobwork";
+
 export async function findFreePort(): Promise<number> {
   return await new Promise((resolve, reject) => {
     const srv = Bun.listen({
@@ -145,13 +162,21 @@ export class Harness {
   }
 
   /**
-   * ALLOWED_FILE_ROOTS for every boot: one folder of the harness's own,
-   * comma-separated as the server splits it. The mapped homes are NOT listed,
-   * so a home root can only come from the mapping (live) or from the
-   * database (after a restart, isolation plan slice I3).
+   * ALLOWED_FILE_ROOTS for every boot: one folder of the harness's own and
+   * the linked granted folder (LINKED_GRANTED_ROOT, slice I14), comma-
+   * separated as the server splits it. The mapped homes are NOT listed, so a
+   * home root can only come from the mapping (live) or from the database
+   * (after a restart, isolation plan slice I3). Nobody holds root.use on the
+   * linked folder until the slice I14 case grants it to alice, nor on the
+   * shared folder (SHARED_GRANTED_ROOT) until fix round 1's case grants it to
+   * bob.
    */
   private get allowedFileRoots(): string {
-    return [join(this.tmpRoot, "projects")].join(",");
+    return [
+      join(this.tmpRoot, "projects"),
+      LINKED_GRANTED_ROOT,
+      SHARED_GRANTED_ROOT,
+    ].join(",");
   }
 
   /** One-time setup: temp dirs, cert, mock edge, offline owner seed. */
