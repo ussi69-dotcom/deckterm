@@ -418,8 +418,8 @@ Audit rows never contain codes or tokens.
   closed at once (5.4). Causes: sign-out, user disabled, admin "end all sessions" (primitive only in this
   plan), idle or absolute expiry, configuration change (5.6), the command-line tool (7.1).
 - **Pre-bootstrap session only (review).** Before DeckTerm has an owner, a person who signed in
-  successfully gets a session with `user_id = NULL`. It can call only `/api/auth/*`, `/api/bootstrap`
-  and `/api/foundation/status`; every other route answers 403. Bootstrap turns it into the owner's
+  successfully gets a session with `user_id = NULL`. It can call only `/api/auth/logout`, `/api/bootstrap`
+  and `/api/foundation/status`; every other route (`/api/auth/me` included) answers 403. Bootstrap turns it into the owner's
   session (with rotation) and revokes every other pre-bootstrap session. After bootstrap no such session
   is ever created (5.2 step 6). This also closes, for OIDC mode, the audit finding that uninvited
   identities reach settings and other routes (report B, F11).
@@ -630,7 +630,9 @@ is readable by group or others (the same rule the bootstrap token file uses, `fo
 4. Start the service.
 
 Step 2 matters for switching **back**: an unchanged configuration has an unchanged fingerprint (5.6), so
-without it a session from before the switch could become valid again. A server with no sign-in source
+without it a session from before the switch could become valid again. Step 2 ends them at once; in addition,
+every start of a server without company sign-in ends every sign-in session and deletes every sign-in in
+progress (one audit row when anything ended), so a forgotten step 2 is caught at the next start. A server with no sign-in source
 refuses to start (the installation plan's single configuration check: outside development "a
 configuration with no sign-in source ... refuses to start"), so switching OIDC off without configuring
 another source cannot fall back to an open server.

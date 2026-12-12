@@ -22,8 +22,8 @@ export const SIGNIN_WINDOW_MS = 60 * 1000;
 export const SIGNIN_ATTEMPTS_PER_ADDRESS = 20;
 export const SIGNIN_DENY_ROWS_PER_ADDRESS = 5;
 export const SIGNIN_DENY_ROWS_OVERALL = 60;
-/** Addresses tracked at once; past this, new addresses share one bucket,
- * so a spray of addresses cannot grow memory without bound. */
+/** Addresses tracked at once; past this, new addresses share one bucket
+ * per route, so a spray of addresses cannot grow memory without bound. */
 export const SIGNIN_TRACKED_ADDRESSES_MAX = 10_000;
 /** The bucket an address goes to when it cannot be told, or when the table
  * is full. */
@@ -87,14 +87,20 @@ export function createSigninLimits(options: { now: () => number }): SigninLimits
   const ended = (window: Window, now: number) =>
     now - window.start >= SIGNIN_WINDOW_MS;
 
-  /** The window of one key, with old windows dropped when the table fills. */
-  function windowFor(table: Map<string, Window>, key: string, now: number): Window {
+  /** The window of one key, with old windows dropped when the table fills;
+   * past that, new keys use sharedKey (one per route, review R3 F7). */
+  function windowFor(
+    table: Map<string, Window>,
+    key: string,
+    sharedKey: string,
+    now: number,
+  ): Window {
     let window = table.get(key);
     if (window && !ended(window, now)) return window;
     if (!window && table.size >= SIGNIN_TRACKED_ADDRESSES_MAX) {
       for (const [k, w] of table) if (ended(w, now)) table.delete(k);
       if (table.size >= SIGNIN_TRACKED_ADDRESSES_MAX) {
-        key = SHARED_ADDRESS;
+        key = sharedKey;
         window = table.get(key);
         if (window && !ended(window, now)) return window;
       }
@@ -114,7 +120,12 @@ export function createSigninLimits(options: { now: () => number }): SigninLimits
   return {
     allowAttempt(route, address) {
       const now = options.now();
-      const window = windowFor(attempts, `${route} ${address}`, now);
+      const window = windowFor(
+        attempts,
+        `${route} ${address}`,
+        `${route} ${SHARED_ADDRESS}`,
+        now,
+      );
       if (window.count >= SIGNIN_ATTEMPTS_PER_ADDRESS) return false;
       window.count += 1;
       return true;
@@ -122,7 +133,7 @@ export function createSigninLimits(options: { now: () => number }): SigninLimits
     allowDenyRow(address) {
       const now = options.now();
       rollOverall(now);
-      const own = windowFor(denyRows, address, now);
+      const own = windowFor(denyRows, address, SHARED_ADDRESS, now);
       if (
         own.count >= SIGNIN_DENY_ROWS_PER_ADDRESS ||
         overall.count >= SIGNIN_DENY_ROWS_OVERALL

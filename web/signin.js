@@ -116,6 +116,17 @@
     return "Setup did not work. Try again; if it keeps failing, tell the person who runs DeckTerm.";
   }
 
+  /**
+   * The address to put in the address bar instead of the current one, or
+   * null to leave it: on /auth/callback (the "not invited" page is answered
+   * there) the issuer's code and state must not stay in the address bar or
+   * the history (review R3, F4).
+   */
+  function cleanCallbackAddress(loc) {
+    if (!loc || loc.pathname !== "/auth/callback") return null;
+    return loc.search || loc.hash ? "/auth/callback" : null;
+  }
+
   /** Copies text with the given clipboard; true when it worked. */
   async function copyText(text, clipboard) {
     if (!clipboard || typeof clipboard.writeText !== "function") return false;
@@ -168,6 +179,9 @@
         const answer = await fetchFn("/api/bootstrap", {
           method: "POST",
           credentials: "same-origin",
+          // The page itself has no-referrer; this request names its own
+          // origin so the server's Origin check sees it (review R3, F5).
+          referrerPolicy: "same-origin",
           headers: {
             "Content-Type": "application/json",
             "X-DeckTerm-Request": "1",
@@ -231,6 +245,11 @@
   }
 
   if (typeof document !== "undefined" && typeof location !== "undefined") {
+    // First thing: the code and state leave the address bar and the history.
+    const clean = cleanCallbackAddress(location);
+    if (clean !== null && typeof history !== "undefined") {
+      history.replaceState(null, "", clean);
+    }
     start(
       document,
       location,
@@ -245,6 +264,7 @@
       GENERAL,
       reasonText,
       bootstrapFailureSentence,
+      cleanCallbackAddress,
       copyText,
     };
   }

@@ -5,6 +5,7 @@ import {
   GENERAL,
   REASONS,
   bootstrapFailureSentence,
+  cleanCallbackAddress,
   copyText,
   reasonText,
 } from "./signin";
@@ -104,4 +105,29 @@ test("signin.html loads signin.js as an external script, with no inline script o
   expect(html).toContain('href="/auth/login"');
   // No global for index.html to wire: the page is its own entry point.
   expect(readText("./signin.js")).not.toMatch(/window\.[A-Za-z0-9_]+\s*=/);
+});
+
+test("on /auth/callback the address loses its query and fragment; nowhere else is it touched (review R3, F4)", () => {
+  const at = (href) => new URL(href, "https://deckterm.example.test");
+  expect(cleanCallbackAddress(at("/auth/callback?code=abc&state=def"))).toBe("/auth/callback");
+  expect(cleanCallbackAddress(at("/auth/callback#x"))).toBe("/auth/callback");
+  expect(cleanCallbackAddress(at("/auth/callback"))).toBeNull();
+  expect(cleanCallbackAddress(at("/signin.html?reason=user_disabled"))).toBeNull();
+  expect(cleanCallbackAddress(at("/auth/login?return_to=%2F"))).toBeNull();
+  expect(cleanCallbackAddress(null)).toBeNull();
+  // It runs before anything else on the page.
+  const source = readText("./signin.js");
+  const browserPart = source.slice(source.indexOf('if (typeof document !== "undefined"'));
+  expect(browserPart.indexOf("history.replaceState")).toBeGreaterThan(-1);
+  expect(browserPart.indexOf("history.replaceState")).toBeLessThan(browserPart.indexOf("start("));
+});
+
+test("the setup token form has no method or action, and its fetch names the page's own origin (review R3, F5)", () => {
+  const html = readText("./signin.html");
+  const form = /<form\b[^>]*>/.exec(html)[0];
+  expect(form).not.toMatch(/\b(method|action)=/);
+  const source = readText("./signin.js");
+  expect(source).toContain('referrerPolicy: "same-origin"');
+  expect(source).toContain('credentials: "same-origin"');
+  expect(source).toContain('"X-DeckTerm-Request": "1"');
 });

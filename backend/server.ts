@@ -49,6 +49,7 @@ import {
   registerOidcSignInRoutes,
   revokeSessionsOfDisabledUser,
   revokeSessionsOfOtherConfigurations,
+  revokeSessionsWithoutSignIn,
   type OidcHttpDeps,
   type OidcRequestState,
   type OidcSignInClient,
@@ -14513,6 +14514,13 @@ async function startOwnedWebServer(
   if (oidcSignInConfig) {
     revokeSessionsOfOtherConfigurations((await getFoundationState()).db, {
       fingerprint: oidcSignInConfig.fingerprint,
+      now: new Date(),
+    });
+  } else {
+    // Review R3 (F2, design 7.1): with company sign-in off, no sign-in
+    // session or sign-in in progress survives this start, so none can come
+    // back when sign-in is switched on again with the same configuration.
+    revokeSessionsWithoutSignIn((await getFoundationState()).db, {
       now: new Date(),
     });
   }

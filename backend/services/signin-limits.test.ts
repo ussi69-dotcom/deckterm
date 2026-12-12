@@ -3,6 +3,7 @@ import {
   SIGNIN_ATTEMPTS_PER_ADDRESS,
   SIGNIN_DENY_ROWS_OVERALL,
   SIGNIN_DENY_ROWS_PER_ADDRESS,
+  SIGNIN_TRACKED_ADDRESSES_MAX,
   SIGNIN_UNKNOWN_ADDRESS,
   SIGNIN_WINDOW_MS,
   createSigninLimits,
@@ -129,5 +130,25 @@ describe("signin limits: counting", () => {
     // The next minute starts empty.
     expect(limits.allowDenyRow("192.0.2.1")).toBe(true);
     expect(limits.allowDenyRow("203.0.113.1")).toBe(true);
+  });
+});
+
+describe("signin limits: review R3", () => {
+  test("with the address table full, each route gets its own shared bucket (F7)", () => {
+    const time = clock();
+    const limits = createSigninLimits({ now: time.now });
+    for (let i = 0; i < SIGNIN_TRACKED_ADDRESSES_MAX; i += 1) {
+      limits.allowAttempt("login", `a${i}`);
+    }
+    // New addresses on /auth/login share one allowance...
+    for (let i = 0; i < SIGNIN_ATTEMPTS_PER_ADDRESS; i += 1) {
+      expect(limits.allowAttempt("login", `new-login-${i}`)).toBe(true);
+    }
+    expect(limits.allowAttempt("login", "new-login-x")).toBe(false);
+    // ...which callbacks from new addresses do not use up.
+    for (let i = 0; i < SIGNIN_ATTEMPTS_PER_ADDRESS; i += 1) {
+      expect(limits.allowAttempt("callback", `new-callback-${i}`)).toBe(true);
+    }
+    expect(limits.allowAttempt("callback", "new-callback-x")).toBe(false);
   });
 });

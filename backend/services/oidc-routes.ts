@@ -10,7 +10,7 @@
 //   signin_required, anything else 302 to /auth/login. /api/health, /auth/*
 //   and /assets/* need no session (design 7).
 // - A session without a person (before the first owner) reaches only
-//   /api/auth/*, /api/bootstrap and /api/foundation/status (design 5.3).
+//   /api/auth/logout, /api/bootstrap and /api/foundation/status (design 5.3).
 // - Only a request that carries "X-DeckTerm-Active: 1" moves the idle expiry,
 //   through the one-statement touch, at most once a minute (design 5.3).
 // - GET /api/auth/me and POST /api/auth/logout.
@@ -33,6 +33,7 @@ import type { Context, Hono, MiddlewareHandler } from "hono";
 import {
   AUTH_SESSION_TOUCH_INTERVAL_MS,
   LOGIN_TRANSACTION_LIFETIME_MS,
+  revokeAllSessions,
   consumeLoginTransaction,
   createLoginTransaction,
   createSession,
@@ -263,12 +264,13 @@ export function isOidcOpenPath(path: string): boolean {
   );
 }
 
-/** The only paths a session without a person may reach (design 5.3). */
+/** The only paths a session without a person may reach (design 5.3 and
+ * invariant I8): sign-out, the status and bootstrap (review R3, F3). */
 export function isPreBootstrapPath(path: string): boolean {
   return (
+    path === "/api/auth/logout" ||
     path === "/api/bootstrap" ||
-    path === "/api/foundation/status" ||
-    path.startsWith("/api/auth/")
+    path === "/api/foundation/status"
   );
 }
 
@@ -494,6 +496,38 @@ export function revokeSessionsOfOtherConfigurations(
       resourceType: "auth_session",
       decision: "allow",
       reason: "config_changed",
+      data: { ...result },
+      now: opts.now,
+    });
+  }
+  return result;
+}
+
+/**
+ * Start-up step of a server whose company sign-in is OFF (design 7.1, review
+ * R3 F2): ends every sign-in session that is not yet revoked (reason
+ * config_changed: the sign-in configuration changed, to none) and deletes
+ * every sign-in in progress, with one audit row when anything ended. So a
+ * session cannot come back when sign-in is later switched on again with the
+ * same configuration (same fingerprint). On a server that never used company
+ * sign-in both tables are empty: one read each, no write, no audit row.
+ */
+export function revokeSessionsWithoutSignIn(
+  db: Database,
+  opts: { now: Date },
+): { sessionsRevoked: number; loginTransactionsDeleted: number } {
+  const anything =
+    db.query("SELECT 1 FROM auth_sessions WHERE revoked_at IS NULL LIMIT 1").get() ||
+    db.query("SELECT 1 FROM oidc_login_transactions LIMIT 1").get();
+  if (!anything) return { sessionsRevoked: 0, loginTransactionsDeleted: 0 };
+  const result = revokeAllSessions(db, { now: opts.now, reason: "config_changed" });
+  if (result.sessionsRevoked > 0 || result.loginTransactionsDeleted > 0) {
+    writeAuditEvent(db, {
+      actorUserId: null,
+      action: "auth.sessions.revoke",
+      resourceType: "auth_session",
+      decision: "allow",
+      reason: "signin_off",
       data: { ...result },
       now: opts.now,
     });
@@ -729,8 +763,12 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
       now,
     });
     if (!stored.ok) {
-      // A full table writes nothing (design 5.1).
-      if (stored.reason === "table_full") return c.html(signInBusyPageHtml(), 503);
+      // A full table stores no transaction (design 5.1); the refusal is
+      // audited like every other, inside the caps (review R3, F1).
+      if (stored.reason === "table_full") {
+        auditRefusal(db, address, "table_full", now);
+        return c.html(signInBusyPageHtml(), 503);
+      }
       auditRefusal(db, address, "internal_error", now);
       return c.redirect(signinFailureLocation("internal_error"), 302);
     }
@@ -739,24 +777,34 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
   });
 
   /** Design 5.2 steps 3 to 7; one outcome, never a throw. */
-  async function completeSignIn(c: Context, db: Database): Promise<CallbackOutcome> {
+  async function completeSignIn(
+    c: Context,
+    db: Database,
+    progress: { ended: boolean },
+  ): Promise<CallbackOutcome> {
     const refused = (reason: string): CallbackOutcome => ({ kind: "refused", reason });
     try {
       const fingerprint = deps.config.fingerprint;
       const handle = readSingleCookie(c.req.header("cookie"), OIDC_LOGIN_COOKIE);
       if (!handle) return refused("state_invalid");
-      // Single use: the row is deleted by the statement that reads it.
+      // Single use: the row is deleted by the statement that reads it, and
+      // only when the state of this answer is the row's own (review R3, F6):
+      // another tab's answer or a made-up address leaves it in place.
       const taken = consumeLoginTransaction(db, handle, {
         now: deps.clock(),
         fingerprint,
+        state: new URL(c.req.url).searchParams.get("state"),
       });
+      if (taken.ok || taken.reason === "expired" || taken.reason === "config_changed") {
+        progress.ended = true;
+      }
       if (!taken.ok) {
         return refused(
-          taken.reason === "not_found"
-            ? "state_invalid"
-            : taken.reason === "expired"
-              ? "transaction_expired"
-              : "config_changed",
+          taken.reason === "expired"
+            ? "transaction_expired"
+            : taken.reason === "config_changed"
+              ? "config_changed"
+              : "state_invalid",
         );
       }
       // The configured redirect address plus this request's query string,
@@ -822,17 +870,24 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
   }
 
   app.get("/auth/callback", async (c) => {
-    // The sign-in in progress ends here, whatever happens.
-    c.header("Set-Cookie", clearedLoginCookieHeader(), { append: true });
     const db = await deps.db();
     const now = deps.clock();
     const address = addressOf(c);
     reportSuppressed(db, now);
     if (!limits.allowAttempt("callback", address)) {
       auditRefusal(db, address, "rate_limited", now);
-      return c.html(tooManyAttemptsPageHtml(), 429);
+      // A redirect, not a page at this address: the code and state the
+      // issuer put in it must not stay in the address bar (review R3, F4).
+      return c.redirect(signinFailureLocation("rate_limited"), 302);
     }
-    const outcome = await completeSignIn(c, db);
+    const progress = { ended: false };
+    const outcome = await completeSignIn(c, db, progress);
+    // The transaction cookie is cleared only when its sign-in ended here:
+    // taken, expired or of another configuration. A wrong or missing state
+    // leaves the sign-in in progress (and its cookie) alone.
+    if (progress.ended) {
+      c.header("Set-Cookie", clearedLoginCookieHeader(), { append: true });
+    }
     if (outcome.kind === "refused") {
       auditRefusal(db, address, outcome.reason, now);
       return c.redirect(signinFailureLocation(outcome.reason), 302);

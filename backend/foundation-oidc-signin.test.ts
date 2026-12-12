@@ -6,6 +6,8 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { LOGIN_TRANSACTION_CAP, createLoginTransaction, createSession } from "./services/auth-sessions";
 import { createOidcClient } from "./services/oidc-client";
+import { migrateFoundationDb } from "./services/foundation-state";
+import { revokeSessionsWithoutSignIn } from "./services/oidc-routes";
 import {
   createTestClientCredential,
   createTestIssuer,
@@ -378,12 +380,37 @@ test("a first sign-in before bootstrap gets a waiting session and lands on the b
   expect(
     query("SELECT user_id, subject, email FROM auth_sessions WHERE revoked_at IS NULL"),
   ).toEqual([{ user_id: null, subject: "oid:" + WAITING.oid, email: WAITING.email }]);
-  const me = await send("/api/auth/me", { cookies: { [SESSION_COOKIE]: flow.sessionHandle! } });
-  expect(me.res.status).toBe(200);
-  expect(me.json).toMatchObject({ role: null, email: WAITING.email });
+  const status = await send("/api/foundation/status", { cookies: { [SESSION_COOKIE]: flow.sessionHandle! } });
+  expect(status.res.status).toBe(200);
+  expect(status.json.auth).toMatchObject({ user: null, actor: { email: WAITING.email } });
   expect(
     query("SELECT decision, reason FROM audit_events WHERE action = 'auth.signin' AND decision = 'allow'"),
   ).toEqual([{ decision: "allow", reason: "bootstrap_pending" }]);
+});
+
+test("a waiting session reaches only sign-out, the status and bootstrap: /api/auth/me is 403 bootstrap_required (review R3, F3)", async () => {
+  const db = openDb();
+  let waiting = "";
+  try {
+    const created = createSession(db, {
+      userId: null,
+      identity: { provider: "oidc", issuer: ISSUER, subject: "oid:" + WAITING.oid },
+      fingerprint,
+      now: clockNow(),
+    });
+    if (!created.ok) throw new Error("session refused: " + created.reason);
+    waiting = created.handle;
+    secrets.add(waiting);
+  } finally {
+    db.close();
+  }
+  const me = await send("/api/auth/me", { cookies: { [SESSION_COOKIE]: waiting } });
+  expect(me.res.status).toBe(403);
+  expect(me.json).toMatchObject({ reason: "bootstrap_required" });
+  expect((await send("/api/auth/unknown", { cookies: { [SESSION_COOKIE]: waiting } })).res.status).toBe(403);
+  expect((await send("/api/foundation/status", { cookies: { [SESSION_COOKIE]: waiting } })).res.status).toBe(200);
+  const out = await send("/api/auth/logout", { method: "POST", cookies: { [SESSION_COOKIE]: waiting } });
+  expect(out.res.status).toBe(200);
 });
 
 test("the sign-in page, its script and the stylesheet open without a session and for a waiting session; the app's pages do not", async () => {
@@ -613,13 +640,58 @@ test("callback with another browser's transaction fails", async () => {
   expect(crossed.location).toBe("/signin.html?reason=state_invalid");
   expect(cookieValue(crossed.cookies, SESSION_COOKIE)).toBeUndefined();
   expect(count("SELECT count(*) AS n FROM auth_sessions")).toBe(sessions);
-  // A's transaction is used up by that attempt; B's own browser still works.
+  // Neither sign-in is used up by that attempt (review R3, F6): A's own
+  // answer and B's own answer still work in their own browsers.
   const again = await send(browserA.callbackPath, { cookies: { [LOGIN_COOKIE]: browserA.loginHandle } });
-  expect(again.location).toBe("/signin.html?reason=state_invalid");
+  expect(again.location).toBe("/");
+  secrets.add(cookieValue(again.cookies, SESSION_COOKIE)!);
   const own = await send(browserB.callbackPath, { cookies: { [LOGIN_COOKIE]: browserB.loginHandle } });
   expect(own.location).toBe("/");
   expect(cookieValue(own.cookies, SESSION_COOKIE)).toMatch(/^[A-Za-z0-9_-]{43}$/);
   secrets.add(cookieValue(own.cookies, SESSION_COOKIE)!);
+});
+
+test("two sign-ins in one browser: the older tab's callback is refused with state_invalid and the newer one still succeeds afterwards (review R3, F6)", async () => {
+  // Both tabs share the browser's one cookie, which now names the newer tab.
+  const older = await startSignIn(OWNER);
+  const newer = await startSignIn(OWNER);
+  const olderAnswer = await send(older.callbackPath, { cookies: { [LOGIN_COOKIE]: newer.loginHandle } });
+  expect(olderAnswer.location).toBe("/signin.html?reason=state_invalid");
+  expect(cookieValue(olderAnswer.cookies, SESSION_COOKIE)).toBeUndefined();
+  // The newer tab's sign-in and its cookie are left alone.
+  expect(cookieValue(olderAnswer.cookies, LOGIN_COOKIE)).toBeUndefined();
+  const newerAnswer = await send(newer.callbackPath, { cookies: { [LOGIN_COOKIE]: newer.loginHandle } });
+  expect(newerAnswer.location).toBe("/");
+  expect(cookieValue(newerAnswer.cookies, SESSION_COOKIE)).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  secrets.add(cookieValue(newerAnswer.cookies, SESSION_COOKIE)!);
+  expect(cookieValue(newerAnswer.cookies, LOGIN_COOKIE)).toBe("");
+});
+
+test("a callback with a wrong or missing state does not end the sign-in in progress; a replay of the right state still finds nothing (review R3, F6)", async () => {
+  const started = await startSignIn(OWNER);
+  const hash = createHash("sha256").update(started.loginHandle).digest("hex");
+  const row = () =>
+    query("SELECT state, expires_at FROM oidc_login_transactions WHERE handle_hash = ?", hash);
+  const before = row();
+  expect(before).toHaveLength(1);
+  // What a cross-site page could send this browser to.
+  for (const path of [
+    "/auth/callback?state=" + "x".repeat(43) + "&code=forged",
+    "/auth/callback?code=forged",
+    "/auth/callback",
+  ]) {
+    const answer = await send(path, { cookies: { [LOGIN_COOKIE]: started.loginHandle } });
+    expect(answer.location).toBe("/signin.html?reason=state_invalid");
+    expect(answer.cookies).toEqual([]);
+    expect(row()).toEqual(before);
+  }
+  const good = await send(started.callbackPath, { cookies: { [LOGIN_COOKIE]: started.loginHandle } });
+  expect(good.location).toBe("/");
+  secrets.add(cookieValue(good.cookies, SESSION_COOKIE)!);
+  expect(row()).toEqual([]);
+  const replay = await send(started.callbackPath, { cookies: { [LOGIN_COOKIE]: started.loginHandle } });
+  expect(replay.location).toBe("/signin.html?reason=state_invalid");
+  expect(cookieValue(replay.cookies, SESSION_COOKIE)).toBeUndefined();
 });
 
 test("callback with a transaction from another configuration fails", async () => {
@@ -791,7 +863,12 @@ test("21st login per address per minute is 429, and the callback has its own cou
   // Another address is not affected.
   expect((await send("/auth/login", { peer: "198.51.100.200" })).res.status).toBe(302);
   for (let i = 0; i < 20; i += 1) expect((await send("/auth/callback")).res.status).toBe(302);
-  expect((await send("/auth/callback")).res.status).toBe(429);
+  // The 21st callback is sent away from its own address, so the issuer's
+  // code and state do not stay in the address bar (review R3, F4).
+  const callbackRefused = await send("/auth/callback?code=abc&state=" + "s".repeat(43));
+  expect(callbackRefused.res.status).toBe(302);
+  expect(callbackRefused.location).toBe("/signin.html?reason=rate_limited");
+  expect(callbackRefused.body).toBe("");
 
   // Behind the local proxy the rightmost X-Forwarded-For entry counts; the
   // entries a client can write are never used.
@@ -860,15 +937,83 @@ test("the 1,000 transaction cap answers 503 and writes nothing", async () => {
     db.close();
   }
   const rows = count("SELECT count(*) AS n FROM oidc_login_transactions");
-  const audit = count("SELECT count(*) AS n FROM audit_events");
   const answer = await send("/auth/login");
   expect(answer.res.status).toBe(503);
   expect(answer.body).toContain("Sign-in is busy");
   expect(answer.cookies).toEqual([]);
+  // No transaction row; one deny row (review R3, F1).
   expect(count("SELECT count(*) AS n FROM oidc_login_transactions")).toBe(rows);
   expect(rows).toBe(LOGIN_TRANSACTION_CAP);
-  expect(count("SELECT count(*) AS n FROM audit_events")).toBe(audit);
+  expect(denyRows("table_full")).toBe(1);
+  // And still none past the caps (5 per address per minute).
+  for (let i = 0; i < 6; i += 1) expect((await send("/auth/login")).res.status).toBe(503);
+  expect(denyRows("table_full")).toBe(5);
+  expect(count("SELECT count(*) AS n FROM oidc_login_transactions")).toBe(rows);
   run("DELETE FROM oidc_login_transactions");
+});
+
+test("a start with sign-in off ends every sign-in session and sign-in in progress; sign-in on again with the same configuration brings none back (review R3, F2)", async () => {
+  const live = await signIn(OWNER);
+  expect(live.callback.location).toBe("/");
+  const pending = await startSignIn(OWNER);
+  const handleHash = createHash("sha256").update(pending.loginHandle).digest("hex");
+  expect(count("SELECT count(*) AS n FROM oidc_login_transactions WHERE handle_hash = ?", handleHash)).toBe(1);
+  const liveSessions = count("SELECT count(*) AS n FROM auth_sessions WHERE revoked_at IS NULL");
+  const transactions = count("SELECT count(*) AS n FROM oidc_login_transactions");
+  expect(liveSessions).toBeGreaterThan(0);
+
+  // The start-up step of a server without company sign-in.
+  const db = openDb();
+  try {
+    expect(revokeSessionsWithoutSignIn(db, { now: clockNow() })).toEqual({
+      sessionsRevoked: liveSessions,
+      loginTransactionsDeleted: transactions,
+    });
+  } finally {
+    db.close();
+  }
+  // Sign-in on again (this app, same fingerprint): nothing comes back.
+  const me = await send("/api/auth/me", { cookies: { [SESSION_COOKIE]: live.sessionHandle! } });
+  expect(me.res.status).toBe(401);
+  expect(count("SELECT count(*) AS n FROM oidc_login_transactions")).toBe(0);
+  const late = await send(pending.callbackPath, { cookies: { [LOGIN_COOKIE]: pending.loginHandle } });
+  expect(late.location).toBe("/signin.html?reason=state_invalid");
+  expect(query("SELECT revoke_reason FROM auth_sessions WHERE revoked_at IS NULL")).toEqual([]);
+  expect(
+    query<{ reason: string; data_json: string }>(
+      "SELECT reason, data_json FROM audit_events WHERE action = 'auth.sessions.revoke' AND reason = 'signin_off'",
+    ).map((row) => JSON.parse(row.data_json)),
+  ).toEqual([{ sessionsRevoked: liveSessions, loginTransactionsDeleted: transactions }]);
+
+  // A second start finds nothing: no audit row.
+  const again = openDb();
+  try {
+    expect(revokeSessionsWithoutSignIn(again, { now: clockNow() })).toEqual({
+      sessionsRevoked: 0,
+      loginTransactionsDeleted: 0,
+    });
+  } finally {
+    again.close();
+  }
+  expect(count("SELECT count(*) AS n FROM audit_events WHERE reason = 'signin_off'")).toBe(1);
+});
+
+test("a start with sign-in off on empty tables writes nothing (review R3, F2)", () => {
+  const db = new Database(":memory:");
+  try {
+    db.exec("PRAGMA foreign_keys = ON");
+    migrateFoundationDb(db);
+    const changes = () => (db.query("SELECT total_changes() AS n").get() as { n: number }).n;
+    const before = changes();
+    expect(revokeSessionsWithoutSignIn(db, { now: new Date() })).toEqual({
+      sessionsRevoked: 0,
+      loginTransactionsDeleted: 0,
+    });
+    expect(changes()).toBe(before);
+    expect((db.query("SELECT count(*) AS n FROM audit_events").get() as { n: number }).n).toBe(0);
+  } finally {
+    db.close();
+  }
 });
 
 test("no token, code or key material in any response body, cookie or audit row", async () => {

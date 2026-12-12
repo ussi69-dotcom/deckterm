@@ -312,15 +312,17 @@ test("a forged Cloudflare, tunnel or legacy development actor in OIDC mode makes
     // With a good session the same headers change nothing: the actor is the
     // session's person.
     const pending = newSession(null, OID_C, { email: "person-c@example.test" });
-    const me = await send("/api/auth/me", {
+    // (A waiting session reaches the status answer, not /api/auth/me:
+    // review R3, F3.)
+    const status = await send("/api/foundation/status", {
       cookie: pending.handle,
       headers: {
         "cf-access-jwt-assertion": "eyJhbGciOiJSUzI1NiJ9.e30.c2ln",
         "cf-access-authenticated-user-email": "someone@example.test",
       },
     });
-    expect(me.res.status).toBe(200);
-    expect(me.json.email).toBe("person-c@example.test");
+    expect(status.res.status).toBe(200);
+    expect(status.json.auth.actor.email).toBe("person-c@example.test");
   } finally {
     delete process.env.DECKTERM_PUBLISH_MODE;
   }
@@ -344,10 +346,11 @@ test("pre-bootstrap session is 403 on settings, terminals, files and tasks", asy
   }
   // A page of the app is refused too.
   expect((await send("/", { cookie: pending.handle })).res.status).toBe(403);
-  // What bootstrap needs stays reachable.
+  // Only sign-out, the status and bootstrap stay reachable (review R3, F3):
+  // /api/auth/me is refused like every other route.
   const me = await send("/api/auth/me", { cookie: pending.handle });
-  expect(me.res.status).toBe(200);
-  expect(me.json).toMatchObject({ role: null, email: "person-c@example.test" });
+  expect(me.res.status).toBe(403);
+  expect(me.json).toMatchObject({ reason: "bootstrap_required" });
   expect((await send("/api/foundation/status", { cookie: pending.handle })).res.status).toBe(200);
   expect(query("SELECT 1 FROM terminal_sessions")).toEqual([]);
 });
@@ -369,7 +372,7 @@ test("logout without marker is 403", async () => {
   });
   expect(answer.res.status).toBe(403);
   expect(sessionRow(pending.session.id).revoked_at).toBeNull();
-  expect((await send("/api/auth/me", { cookie: pending.handle })).res.status).toBe(200);
+  expect((await send("/api/foundation/status", { cookie: pending.handle })).res.status).toBe(200);
 });
 
 test("old cookie after logout is 401", async () => {

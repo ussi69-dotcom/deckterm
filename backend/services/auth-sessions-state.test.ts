@@ -334,7 +334,7 @@ test("a login transaction can be consumed once", () => {
   const login = createLoginTransaction(db, { transaction: tx, returnTo: "/work", fingerprint: FP, now: T0 });
   if (!login.ok) throw new Error(login.reason);
   expect(login.expiresAt).toBe(T0.getTime() + LOGIN_TRANSACTION_LIFETIME_MS);
-  const first = consumeLoginTransaction(db, login.handle, { now: at(MINUTE), fingerprint: FP });
+  const first = consumeLoginTransaction(db, login.handle, { now: at(MINUTE), fingerprint: FP, state: tx.state });
   expect(first.ok).toBe(true);
   if (first.ok) {
     expect(first.transaction.state === tx.state).toBe(true);
@@ -342,7 +342,7 @@ test("a login transaction can be consumed once", () => {
     expect(first.transaction.codeVerifier === tx.codeVerifier).toBe(true);
     expect(first.returnTo).toBe("/work");
   }
-  expect(consumeLoginTransaction(db, login.handle, { now: at(MINUTE), fingerprint: FP })).toEqual({
+  expect(consumeLoginTransaction(db, login.handle, { now: at(MINUTE), fingerprint: FP, state: tx.state })).toEqual({
     ok: false,
     reason: "not_found",
   });
@@ -358,10 +358,11 @@ test("a login transaction can be consumed once", () => {
   migrateFoundationDb(a);
   const b = new Database(path);
   b.exec("PRAGMA busy_timeout = 5000");
-  const shared = createLoginTransaction(a, { transaction: txValues(), fingerprint: FP, now: T0 });
+  const sharedTx = txValues();
+  const shared = createLoginTransaction(a, { transaction: sharedTx, fingerprint: FP, now: T0 });
   if (!shared.ok) throw new Error(shared.reason);
   const results = [a, b].map((conn) =>
-    consumeLoginTransaction(conn, shared.handle, { now: at(MINUTE), fingerprint: FP }).ok,
+    consumeLoginTransaction(conn, shared.handle, { now: at(MINUTE), fingerprint: FP, state: sharedTx.state }).ok,
   );
   expect(results.filter(Boolean)).toHaveLength(1);
   a.close();
@@ -370,17 +371,27 @@ test("a login transaction can be consumed once", () => {
 
 test("expired transaction refused", () => {
   const db = freshDb();
-  const login = createLoginTransaction(db, { transaction: txValues(), fingerprint: FP, now: T0 });
+  const loginTx = txValues();
+  const login = createLoginTransaction(db, { transaction: loginTx, fingerprint: FP, now: T0 });
   if (!login.ok) throw new Error(login.reason);
   expect(
-    consumeLoginTransaction(db, login.handle, { now: at(LOGIN_TRANSACTION_LIFETIME_MS), fingerprint: FP }),
+    consumeLoginTransaction(db, login.handle, {
+      now: at(LOGIN_TRANSACTION_LIFETIME_MS),
+      fingerprint: FP,
+      state: loginTx.state,
+    }),
   ).toEqual({ ok: false, reason: "expired" });
   // Refused and gone.
   expect((db.query("SELECT COUNT(*) AS n FROM oidc_login_transactions").get() as { n: number }).n).toBe(0);
-  const fresh = createLoginTransaction(db, { transaction: txValues(), fingerprint: FP, now: T0 });
+  const freshTx = txValues();
+  const fresh = createLoginTransaction(db, { transaction: freshTx, fingerprint: FP, now: T0 });
   if (!fresh.ok) throw new Error(fresh.reason);
   expect(
-    consumeLoginTransaction(db, fresh.handle, { now: at(LOGIN_TRANSACTION_LIFETIME_MS - 1), fingerprint: FP }).ok,
+    consumeLoginTransaction(db, fresh.handle, {
+      now: at(LOGIN_TRANSACTION_LIFETIME_MS - 1),
+      fingerprint: FP,
+      state: freshTx.state,
+    }).ok,
   ).toBe(true);
   // Malformed values are never stored.
   expect(
@@ -397,11 +408,12 @@ test("transaction table cap: expired rows go first, then new transactions are re
   for (let i = 0; i < 400; i++) {
     expect(createLoginTransaction(db, { transaction: txValues(), fingerprint: FP, now: T0 }).ok).toBe(true);
   }
-  const live: string[] = [];
+  const live: Array<{ handle: string; state: string }> = [];
   for (let i = 0; i < 600; i++) {
-    const made = createLoginTransaction(db, { transaction: txValues(), fingerprint: FP, now: at(5 * MINUTE) });
+    const values = txValues();
+    const made = createLoginTransaction(db, { transaction: values, fingerprint: FP, now: at(5 * MINUTE) });
     if (!made.ok) throw new Error(made.reason);
-    live.push(made.handle);
+    live.push({ handle: made.handle, state: values.state });
   }
   expect(count()).toBe(1000);
   expect(createLoginTransaction(db, { transaction: txValues(), fingerprint: FP, now: at(5 * MINUTE) })).toEqual({
@@ -421,8 +433,8 @@ test("transaction table cap: expired rows go first, then new transactions are re
     reason: "table_full",
   });
   // No live transaction was evicted.
-  for (const handle of live.slice(0, 5)) {
-    expect(consumeLoginTransaction(db, handle, { now: later, fingerprint: FP }).ok).toBe(true);
+  for (const { handle, state } of live.slice(0, 5)) {
+    expect(consumeLoginTransaction(db, handle, { now: later, fingerprint: FP, state }).ok).toBe(true);
   }
   db.close();
 });
@@ -433,14 +445,19 @@ test("start-up revokes sessions and deletes transactions with another fingerprin
   const old = signIn(db, "user_alice", alice, { fingerprint: OTHER_FP });
   const current = signIn(db, "user_alice", alice);
   if (!old.ok || !current.ok) throw new Error("setup");
-  const oldTx = createLoginTransaction(db, { transaction: txValues(), fingerprint: OTHER_FP, now: T0 });
-  const currentTx = createLoginTransaction(db, { transaction: txValues(), fingerprint: FP, now: T0 });
+  const oldValues = txValues();
+  const currentValues = txValues();
+  const oldTx = createLoginTransaction(db, { transaction: oldValues, fingerprint: OTHER_FP, now: T0 });
+  const currentTx = createLoginTransaction(db, { transaction: currentValues, fingerprint: FP, now: T0 });
   if (!oldTx.ok || !currentTx.ok) throw new Error("setup");
 
   // The callback refuses a transaction from another configuration on its own.
-  const probe = createLoginTransaction(db, { transaction: txValues(), fingerprint: OTHER_FP, now: T0 });
+  const probeValues = txValues();
+  const probe = createLoginTransaction(db, { transaction: probeValues, fingerprint: OTHER_FP, now: T0 });
   if (!probe.ok) throw new Error("setup");
-  expect(consumeLoginTransaction(db, probe.handle, { now: at(MINUTE), fingerprint: FP })).toEqual({
+  expect(
+    consumeLoginTransaction(db, probe.handle, { now: at(MINUTE), fingerprint: FP, state: probeValues.state }),
+  ).toEqual({
     ok: false,
     reason: "config_changed",
   });
@@ -458,11 +475,15 @@ test("start-up revokes sessions and deletes transactions with another fingerprin
     reason: "revoked",
   });
   expect(lookupSession(db, current.handle, { now: at(2 * MINUTE), fingerprint: FP }).ok).toBe(true);
-  expect(consumeLoginTransaction(db, oldTx.handle, { now: at(2 * MINUTE), fingerprint: OTHER_FP })).toEqual({
+  expect(
+    consumeLoginTransaction(db, oldTx.handle, { now: at(2 * MINUTE), fingerprint: OTHER_FP, state: oldValues.state }),
+  ).toEqual({
     ok: false,
     reason: "not_found",
   });
-  expect(consumeLoginTransaction(db, currentTx.handle, { now: at(2 * MINUTE), fingerprint: FP }).ok).toBe(true);
+  expect(
+    consumeLoginTransaction(db, currentTx.handle, { now: at(2 * MINUTE), fingerprint: FP, state: currentValues.state }).ok,
+  ).toBe(true);
   // Running it again finds nothing more.
   expect(revokeForeignFingerprints(db, { now: at(3 * MINUTE), fingerprint: FP })).toEqual({
     sessionsRevoked: 0,
@@ -522,7 +543,8 @@ test("sweepExpired keeps live and recently ended sessions and removes expired tr
   // The second is made before the first expires, so neither is cleared on
   // creation; at `now` only the first has expired.
   const oldTx = createLoginTransaction(db, { transaction: txValues(), fingerprint: FP, now: at(31 * DAY - 10 * MINUTE - 30_000) });
-  const newTx = createLoginTransaction(db, { transaction: txValues(), fingerprint: FP, now: at(31 * DAY - 10 * MINUTE + 10_000) });
+  const newValues = txValues();
+  const newTx = createLoginTransaction(db, { transaction: newValues, fingerprint: FP, now: at(31 * DAY - 10 * MINUTE + 10_000) });
   if (!oldTx.ok || !newTx.ok) throw new Error("setup");
 
   expect(AUTH_SESSION_RETENTION_MS).toBe(30 * DAY);
@@ -530,7 +552,7 @@ test("sweepExpired keeps live and recently ended sessions and removes expired tr
   const left = (db.query("SELECT id FROM auth_sessions ORDER BY id").all() as Array<{ id: string }>).map((r) => r.id);
   expect(left.sort()).toEqual([live, recent].sort());
   expect(left.includes(idleLongAgo)).toBe(false);
-  expect(consumeLoginTransaction(db, newTx.handle, { now, fingerprint: FP }).ok).toBe(true);
+  expect(consumeLoginTransaction(db, newTx.handle, { now, fingerprint: FP, state: newValues.state }).ok).toBe(true);
   db.close();
 });
 
@@ -550,4 +572,41 @@ test("createSession refuses a subject that is not oid:<lower-case GUID> and leav
   expect(db.query("SELECT count(*) AS n FROM auth_sessions").get()).toEqual({ n: 0 });
   // The proper form still works (a person exists, so with that person).
   expect(signIn(db, "user_r2a1", { provider: "oidc", issuer: ISSUER, subject: `oid:${guid}` }).ok).toBe(true);
+});
+
+// Review R3 (F6): the state from the issuer's answer is part of the key, so
+// another tab's sign-in or a made-up callback address cannot use up or end
+// the sign-in in progress.
+test("a login transaction is taken only with its own state; another state or none leaves it as it is", () => {
+  const db = freshDb();
+  const tx = txValues();
+  const login = createLoginTransaction(db, { transaction: tx, returnTo: "/work", fingerprint: FP, now: T0 });
+  if (!login.ok) throw new Error(login.reason);
+  const row = () =>
+    db
+      .query("SELECT state, expires_at FROM oidc_login_transactions WHERE handle_hash = ?")
+      .get(createHash("sha256").update(login.handle).digest("hex"));
+  const before = row();
+  expect(before).not.toBeNull();
+  for (const state of [txValues().state, null, undefined, "", "short", tx.state + "x"]) {
+    expect(consumeLoginTransaction(db, login.handle, { now: at(MINUTE), fingerprint: FP, state })).toEqual({
+      ok: false,
+      reason: "state_invalid",
+    });
+    expect(row()).toEqual(before);
+  }
+  // An unknown handle is not found, whatever the state.
+  expect(consumeLoginTransaction(db, "Z".repeat(43), { now: at(MINUTE), fingerprint: FP, state: tx.state })).toEqual({
+    ok: false,
+    reason: "not_found",
+  });
+  // Its own state takes it, once.
+  const taken = consumeLoginTransaction(db, login.handle, { now: at(MINUTE), fingerprint: FP, state: tx.state });
+  expect(taken.ok).toBe(true);
+  expect(row()).toBeNull();
+  expect(consumeLoginTransaction(db, login.handle, { now: at(MINUTE), fingerprint: FP, state: tx.state })).toEqual({
+    ok: false,
+    reason: "not_found",
+  });
+  db.close();
 });

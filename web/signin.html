@@ -20,13 +20,9 @@
         <p class="signin-actions" id="signin-action-row">
           <a class="btn btn-primary" id="signin-action" href="/auth/login">Sign in</a>
         </p>
-        <form
-          id="signin-bootstrap"
-          class="signin-bootstrap"
-          method="post"
-          action="/api/bootstrap"
-          hidden
-        >
+        <!-- No method or action: only web/signin.js sends the token, with the
+             request marker; the form is shown only by that script. -->
+        <form id="signin-bootstrap" class="signin-bootstrap" hidden>
           <p>
             This DeckTerm has no owner yet. The person who installed it has a one-time
             setup token on the server. Paste it here to become the owner.
