@@ -223,7 +223,39 @@ describe("start-up broker handshake under isolation", () => {
       ]);
       expect(JSON.parse(rows[0]!.data_json)).toMatchObject({
         protocol: 1,
-        required: 2,
+        required: 3,
+      });
+    },
+    30_000,
+  );
+
+  test(
+    "a protocol-2 broker (it cannot prove a tmux server) refuses broker_too_old: slice I7 needs protocol 3",
+    async () => {
+      const fx = fixture({
+        kind: "json",
+        body: {
+          ok: true,
+          protocol: 2,
+          compatible_from: 1,
+          namespace: "deckterm",
+          files: releaseHashes(),
+        },
+      });
+      const r = await startChild(fx, true);
+      expect(r.healthy).toBe(false);
+      expect(r.exitCode).toBe(1);
+      expect(r.output).toContain("broker_too_old");
+      expect(r.output).toContain("scripts/broker/install-broker.sh");
+      expect(r.output).not.toContain("[FATAL]");
+      expect(r.output).not.toContain("no_owner");
+      const rows = brokerAuditRows(fx.stateDir);
+      expect(rows.map((row) => [row.decision, row.reason])).toEqual([
+        ["deny", "broker_too_old"],
+      ]);
+      expect(JSON.parse(rows[0]!.data_json)).toMatchObject({
+        protocol: 2,
+        required: 3,
       });
     },
     30_000,
@@ -236,8 +268,8 @@ describe("start-up broker handshake under isolation", () => {
         kind: "json",
         body: {
           ok: true,
-          protocol: 4,
-          compatible_from: 3,
+          protocol: 5,
+          compatible_from: 4,
           namespace: "deckterm",
           files: releaseHashes(),
         },
@@ -261,7 +293,7 @@ describe("start-up broker handshake under isolation", () => {
       const files = { ...releaseHashes(), "deckterm-capture": "0".repeat(64) };
       const fx = fixture({
         kind: "json",
-        body: { ok: true, protocol: 2, compatible_from: 1, namespace: "deckterm", files },
+        body: { ok: true, protocol: 3, compatible_from: 1, namespace: "deckterm", files },
       });
       const r = await startChild(fx, true);
       const warnings = r.output
@@ -290,7 +322,7 @@ describe("start-up broker handshake under isolation", () => {
         kind: "json",
         body: {
           ok: true,
-          protocol: 2,
+          protocol: 3,
           compatible_from: 1,
           namespace: "deckterm",
           files: releaseHashes(),
