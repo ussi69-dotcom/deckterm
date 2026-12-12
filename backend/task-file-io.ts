@@ -85,6 +85,51 @@ export function readTaskFileSafe(
 }
 
 /**
+ * Like `readTaskFileSafe`, for an append-only log of lines: a file over
+ * `maxBytes` is not refused but read from its end. At most its last
+ * `maxBytes` bytes are returned, starting after a line break, so a line cut
+ * by the window is left out whole. Same checks, through the same fd.
+ *
+ * Returns null on any violation or error; never throws.
+ */
+export function readTaskFileTailSafe(
+  path: string,
+  opts: { maxBytes: number },
+): string | null {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    const st = fstatSync(fd);
+    if (!st.isFile()) return null;
+    // One byte before the window shows whether the window starts a line.
+    const start = Math.max(0, st.size - opts.maxBytes - 1);
+    const buf = Buffer.alloc(Math.min(st.size, opts.maxBytes + 1));
+    let total = 0;
+    while (total < buf.length) {
+      const n = readSync(fd, buf, total, buf.length - total, start + total);
+      if (n === 0) break;
+      total += n;
+    }
+    let text = buf.subarray(0, total);
+    if (start > 0 || total > opts.maxBytes) {
+      const lineBreak = text.indexOf(0x0a);
+      text = lineBreak === -1 ? text.subarray(0, 0) : text.subarray(lineBreak + 1);
+    }
+    return text.toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+}
+
+/**
  * Append a line/chunk of data to a task file safely: creates the file if
  * missing, refuses symlinks, refuses non-regular existing files. Writes
  * through the fd validated by fstat.

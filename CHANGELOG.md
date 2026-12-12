@@ -36,6 +36,10 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 
 ### Fixed
 
+- Your own prompt tools (starship, for example) again see whether the last command failed; DeckTerm's prompt hook used to report every command as a success to them.
+- Screen output and a "command finished" or "agent done" signal are no longer lost when DeckTerm's shell signal arrives split across two reads.
+- One stopped operator session no longer makes the Agents panel's operator list hang for everyone.
+- A long task conversation keeps its newest messages once its message log passes 1 MiB; they used to disappear all at once, and a new message got an empty answer.
 - A request body that is valid JSON but not an object gets a clear answer instead of a server error.
 - A folder whose name contains `#` or `%` opens as named, and its terminal transcript is recorded.
 - Discarding changes in the git panel works for file names with spaces or other special characters, and the history keeps commit subjects that contain `|`.

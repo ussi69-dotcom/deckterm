@@ -14,6 +14,21 @@ export const PROJECT_ROOT_CACHE_TTL_MS = 60_000;
 const SHELL_MARKER_PREFIX = "\x1b]9;9;deckterm;";
 const SHELL_MARKER_SUFFIX = "\x07";
 const TOOL_MARKER_MAX_PAYLOAD_LENGTH = 2048;
+// An unterminated marker is held for the next read at most this long, as the
+// notification parser does; past it the held text is screen output.
+const SHELL_MARKER_MAX_CARRY = 8192;
+
+// The length of the longest end of `input` that is the start of the marker
+// prefix (a read that ends inside the prefix), else 0.
+function partialShellMarkerPrefixLength(input: string, from: number): number {
+  const longest = Math.min(SHELL_MARKER_PREFIX.length - 1, input.length - from);
+  for (let length = longest; length > 0; length--) {
+    if (SHELL_MARKER_PREFIX.startsWith(input.slice(input.length - length))) {
+      return length;
+    }
+  }
+  return 0;
+}
 const TOOL_MARKER_NAME_RE = /^[A-Za-z][\w.-]{0,63}$/;
 // Strict grouped base64 (length multiple of 4, valid padding):
 // Buffer.from(..., "base64") is forgiving, and a lax check would swallow
@@ -518,11 +533,22 @@ export function parseShellIntegrationChunk(
     agentName: null,
     agentState: null,
   },
+  // `markers: false`: this source is not the one that reads the markers (the
+  // live stream of a terminal whose markers come from its tmux pipe log). Its
+  // chunk is screen output as it is, and the carry stays for the other source.
+  { markers = true }: { markers?: boolean } = {},
 ): {
   output: string;
   events: ShellIntegrationEvent[];
   state: ShellIntegrationParseState;
 } {
+  if (!markers) {
+    const passEvents: ShellIntegrationEvent[] = [];
+    if (state.agentName === "codex" && hasCodexTurnCompleteTitle(chunk || "")) {
+      passEvents.push({ type: "agent-turn-complete", agentName: "codex" });
+    }
+    return { output: chunk || "", events: passEvents, state: { ...state } };
+  }
   const input = `${state.carry || ""}${chunk || ""}`;
   const events: ShellIntegrationEvent[] = [];
   const codexWasActive = state.agentName === "codex";
@@ -537,7 +563,10 @@ export function parseShellIntegrationChunk(
   while (cursor < input.length) {
     const prefixIndex = input.indexOf(SHELL_MARKER_PREFIX, cursor);
     if (prefixIndex === -1) {
-      output += input.slice(cursor);
+      // A read that ends inside the prefix is held for the next read.
+      const partial = partialShellMarkerPrefixLength(input, cursor);
+      output += input.slice(cursor, input.length - partial);
+      carry = input.slice(input.length - partial);
       cursor = input.length;
       break;
     }
@@ -546,6 +575,12 @@ export function parseShellIntegrationChunk(
     const payloadStart = prefixIndex + SHELL_MARKER_PREFIX.length;
     const suffixIndex = input.indexOf(SHELL_MARKER_SUFFIX, payloadStart);
     if (suffixIndex === -1) {
+      if (input.length - prefixIndex > SHELL_MARKER_MAX_CARRY) {
+        // Too long to be a marker: let it through and read on after it.
+        output += SHELL_MARKER_PREFIX;
+        cursor = payloadStart;
+        continue;
+      }
       carry = input.slice(prefixIndex);
       cursor = input.length;
       break;

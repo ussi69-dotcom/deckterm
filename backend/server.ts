@@ -1239,14 +1239,22 @@ function processShellIntegrationChunk(
   chunk: string,
   options: { emitOutput?: boolean; source?: "live" | "pipe" } = {},
 ) {
-  const parsed = parseShellIntegrationChunk(chunk, {
-    carry: term.shellIntegrationCarry || "",
-    running: term.running || false,
-    lastExitCode:
-      typeof term.lastExitCode === "number" ? term.lastExitCode : null,
-    agentName: term.agentName || null,
-    agentState: term.agentState || null,
-  });
+  // Markers are read from one source per terminal, like notifications below:
+  // the pipe log of a tmux terminal, else the live stream. The carry belongs
+  // to that source, so a live chunk is never held in a marker the pipe split.
+  const markerSource = term.tmuxPipePath ? "pipe" : "live";
+  const parsed = parseShellIntegrationChunk(
+    chunk,
+    {
+      carry: term.shellIntegrationCarry || "",
+      running: term.running || false,
+      lastExitCode:
+        typeof term.lastExitCode === "number" ? term.lastExitCode : null,
+      agentName: term.agentName || null,
+      agentState: term.agentState || null,
+    },
+    { markers: (options.source || "live") === markerSource },
+  );
   applyParsedShellIntegrationState(term, parsed, options);
   if (chunk) term.paneOutputSeq = (term.paneOutputSeq ?? 0) + 1;
   if (options.source === "pipe" && chunk) term.agentScreenDirty = true;
