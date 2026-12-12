@@ -520,6 +520,65 @@ test("a disable whose sign-in revoke fails still closes the person's sockets wit
   }
 });
 
+// Review round 2, re-check: a sign-in session that outlived a disable (its
+// revoke failed, or the server stopped between the disable and the revoke)
+// must not come back when the person is enabled again.
+test("enabling a person again ends the sign-in sessions left from before the disable, with the revoke row", async () => {
+  const OID_THIRD = "88888888-9999-4aaa-8bbb-cccccccccccc";
+  process.env.DECKTERM_TRUSTED_TEAM = "1";
+  try {
+    const added = await api("/api/users", ownerHandle, {
+      method: "POST",
+      body: { provider: "oidc", role: "member", objectId: OID_THIRD },
+    });
+    expect(added.res.status).toBe(200);
+    const memberId = added.json.user.id as string;
+    const member = signIn(memberId, OID_THIRD);
+    expect((await api("/api/auth/me", member.handle)).res.status).toBe(200);
+    const restore = failingTrigger(
+      "test_fail_disable_revoke_reenable",
+      "BEFORE UPDATE ON auth_sessions WHEN NEW.revoke_reason = 'user_disabled' BEGIN SELECT RAISE(ABORT, 'test: the sign-in revoke fails'); END",
+    );
+    try {
+      const disabled = await api(`/api/users/${memberId}`, ownerHandle, {
+        method: "PATCH",
+        body: { disabled: true },
+      });
+      expect(disabled.res.status).toBe(500);
+    } finally {
+      restore();
+    }
+    const revokedAt = () =>
+      query<{ revoked_at: number | null }>(
+        "SELECT revoked_at FROM auth_sessions WHERE id = ?",
+        member.id,
+      )[0].revoked_at;
+    // Disabled, and the session row was left as it was.
+    expect(revokedAt()).toBeNull();
+    expect((await api("/api/auth/me", member.handle)).res.status).toBe(401);
+
+    const enabled = await api(`/api/users/${memberId}`, ownerHandle, {
+      method: "PATCH",
+      body: { disabled: false },
+    });
+    expect(enabled.res.status).toBe(200);
+    expect(enabled.json.user.disabled).toBe(false);
+    expect(revokedAt()).not.toBeNull();
+    expect((await api("/api/auth/me", member.handle)).res.status).toBe(401);
+    expect(
+      query(
+        "SELECT actor_user_id, reason FROM audit_events WHERE action = 'auth.sessions.revoke' AND resource_id = ?",
+        memberId,
+      ),
+    ).toEqual([{ actor_user_id: ownerId, reason: "user_disabled" }]);
+    // A new sign-in of the enabled person works.
+    const again = signIn(memberId, OID_THIRD);
+    expect((await api("/api/auth/me", again.handle)).res.status).toBe(200);
+  } finally {
+    delete process.env.DECKTERM_TRUSTED_TEAM;
+  }
+});
+
 // Review round 2 (P2-2): the sign-out and its audit row are one transaction;
 // the sockets close whatever the database does.
 test("a sign-out whose audit row cannot be written answers 500, leaves the session as it was and still closes its sockets with 4401", async () => {

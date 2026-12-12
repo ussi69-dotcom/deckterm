@@ -74,7 +74,7 @@ export function validateSocketSession(
 /**
  * Whether a terminal socket's message delivers at least one character to the
  * terminal, in the same reading as server.ts's message handler (review round
- * 2): binary data of at least one byte; text that is not JSON, or JSON whose
+ * 2): binary data that decodes to at least one character; text that is not JSON, or JSON whose
  * ".type" cannot be read (null), which the handler writes as it is, when not
  * empty; JSON whose type is "input" with a non-empty string as data (the
  * handler drops any other data). Resize, ping, scroll and resume messages,
@@ -84,7 +84,11 @@ export function validateSocketSession(
 export function isTerminalInputMessage(
   message: string | ArrayBuffer | ArrayBufferView,
 ): boolean {
-  if (typeof message !== "string") return message.byteLength > 0;
+  // The handler writes the decoded text: bytes that decode to nothing (a lone
+  // byte-order mark) deliver no character.
+  if (typeof message !== "string") {
+    return message.byteLength > 0 && new TextDecoder().decode(message).length > 0;
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(message);

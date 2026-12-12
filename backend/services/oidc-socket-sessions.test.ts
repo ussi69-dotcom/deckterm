@@ -491,6 +491,10 @@ test("only a message that delivers at least one character counts as input", () =
   const cases: Array<[string, string | Uint8Array, boolean]> = [
     ["empty binary", new Uint8Array(0), false],
     ["one byte", new Uint8Array([97]), true],
+    // The handler writes the decoded text, and a lone byte-order mark decodes
+    // to nothing.
+    ["a lone byte-order mark", new Uint8Array([0xef, 0xbb, 0xbf]), false],
+    ["a byte-order mark and one character", new Uint8Array([0xef, 0xbb, 0xbf, 97]), true],
     ["empty text", "", false],
     ["plain text", "ls -la", true],
     ["JSON null", "null", true],

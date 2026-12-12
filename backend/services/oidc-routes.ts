@@ -488,7 +488,9 @@ export async function issueOwnerSessionAfterBootstrap(
 // ── ending sessions ───────────────────────────────────────────────────────
 
 /** Disabling a person ends all their sign-in sessions (design 5.3, 6.3);
- * called from server.ts's killUserSessions. Writes one audit row when any
+ * called from server.ts's killUserSessions, and again inside the transaction
+ * that enables the person, so a session whose revoke failed at the disable
+ * never comes back (review round 2, re-check). Writes one audit row when any
  * session ended, with the canonical id of the person who disabled them
  * (invariant I18, review of the integrated pass F4); null when the system
  * itself disables (start-up's reconcile). */

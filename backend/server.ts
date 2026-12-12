@@ -9816,6 +9816,18 @@ export function createWebApp(
           userId: targetId,
           disabled: wantsDisabled,
         });
+        if (wantsDisabled === false) {
+          // Company sign-in (review round 2, re-check): a sign-in session
+          // left from before the disable (its revoke failed, or the server
+          // stopped between the disable and the revoke) must not come back
+          // with the person. Ended in this same transaction, with its row.
+          revokeSessionsOfDisabledUser(
+            state.db,
+            targetId,
+            new Date(),
+            gate.ownerId,
+          );
+        }
       }
       writeAuditEvent(state.db, {
         actorUserId: gate.ownerId,
