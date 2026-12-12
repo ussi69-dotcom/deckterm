@@ -1,7 +1,7 @@
 ---
 status: active
 updated: 2026-12-12
-next: (1) the five agents' work into tree J (Running jobs); (2) KB sync for tree I; (3) takes lapse 17:30 UTC: re-take; (4) isolation I12, I13, installer 14, look slice 6 as pictures.
+next: (1) the five agents' work into tree J (Running jobs); (2) takes lapse 19:05 UTC: re-take the nine before 19:00; (3) isolation I12, I13, installer 14, look slice 6 as pictures.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
@@ -34,7 +34,7 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 - Interface, logo, motion: pictures first; Codex named for design proposals; no paid image generation.
 - The Slack question about the push key is October bookkeeping, not an open decision.
 - While a weekly sweep unit (`op-upkeep-upgrade-deckterm*`) runs: no e2e suite, no restart of `deckterm-dev.service`. Do not repeat its items.
-- An approved proposal: do exactly what `upkeep take` printed, then `done --say`, `announce`. A take lapses after 6 h: re-taken 11:31 UTC, again before 17:30 UTC.
+- An approved proposal: do exactly what `upkeep take` printed, then `done --say`, `announce`. A take lapses after 6 h: re-taken 13:05 UTC, again before 19:00 UTC.
 - Shared host: nothing heavy beside my gate; tests against 4174 only. Secrets never in a prompt, log or diff.
 - `.omo/` is not mine. `web/preview/`: remove once the look is settled. The guard refuses `git checkout -- <file>`: write files back; leave old worktrees.
 
@@ -47,13 +47,12 @@ Audit folder (briefs, reports, Codex outputs, pictures): `~/.local/state/deckter
 - Listener (background task, restarted 12:27 UTC; it also wakes on operator mail): restart after every event with `listener.cmd`; it ends at once while an approved proposal is not taken.
 - Production: no WebSocket attach in its journal since the deploy (12:09 UTC); look again later.
 - Five agents started 13:03 UTC on the approved everyday defects and the search count (E1 to E5; trees `ev-e1` to `ev-e5`; what each holds is below the card). When back: read report and diff, run its tests and every `web/*.test.js`, merge into ONE tree J, gate, CI, the e2e specs the reports name, land; then `upkeep done --say` and `announce` for both proposals.
-- OWED from tree I: KB sync.
-- Proposals: nine re-taken 11:31 UTC, two new taken 11:35 UTC (`everyday-defects-2026-12-11`: 16 defects with tests; `replace-hidden-files`: `say-count`; texts: `approved-2026-12-12-*.json`).
+- Proposals: nine approved and taken by me, among them `everyday-defects-2026-12-11` (16 defects with tests) and `replace-hidden-files` (`say-count`). Done and announced 13:06 UTC: `company-unix-accounts` (I12, I13 go on as ordinary work), `licence-and-versions`. `company-sign-in` waits for the review R4.
 
 ## Open owner questions
 
 fb9efbdc (`remove`) acked: he has the one command `sudo ~/.local/bin/deckterm-remove-test-install` (my dry run passed; sent 12:09 UTC). Once `id -u dtbroker1` no longer answers: run the unit gate once, delete the memory note `ovh-old-broker-fixture` and the script. Before the dev promotion he runs `~/.local/bin/deckterm-deploy-keys copy`, after it `finish`; ask then about requiring `isolation-e2e` on `main`.
-All 15 audit proposals and the two of 12 December are approved and taken by me (list below the card).
+Nine approved proposals are taken by me, two more are closed as done (Running jobs; list below the card).
 
 ## Queue
 
@@ -278,7 +277,7 @@ Found on 12 Dec 2026 (08:20 UTC) while building sign-in O7/O8, to be sliced; eac
 - 2026-12-12 11:52 UTC: tree H landed (`dev` = `25b740c`): look slices 2 to 5 on his answers (bf3954d9 `all`, 77444c6f `yes`). Gate 36: 50 calls "0 fail", 3,538 pass. CI: four jobs green. Of the seven e2e specs one case failed (`navigation-surface.spec.ts:378`).
 - 2026-12-12 12:13 UTC: that case was the logo's toolbar mark (30px; the same result with the old stylesheets served by a route), not slices 2 to 5. Fix `dfadacd` landed: the mark gives way when the tab strip is under its reserve. CI four jobs green; e2e navigation-surface, workspace-pane-ux and ide-shell-smoke 26 of 26 on 4174. Three look questions acked; milestone 12:15 UTC; pinned status line rewritten. Temp remote branches `feature/integ-2026-12-12-g` and `-h` deleted.
 - 2026-12-12 12:09 UTC: fb9efbdc (`remove`): the July test install is larger than the question named (helper files, sudo rule, config, tmpfiles entry, log, 53 capture folders, three accounts `dtbroker1`, `dtalice`, `dtbob`, group `deckterm-users`); neither DeckTerm service uses it. One command written (`~/.local/bin/deckterm-remove-test-install`: checks first, stops on anything unexpected), tried as a dry run under sudo, handed to him in Slack with the two extra accounts named.
-- 2026-12-12 13:02 UTC: tree I landed (`dev` = `7ad98a2`): back-merge of `main` (no file differs), isolation I9 (five Alice-and-Bob cases), I10 (runtime state from the person's own tmux server, bounded and paced) with its follow-up, I11 (a pasted image lands in the person's home) with the paste gate for servers without isolation, installer 13 (upgrade and rollback commands), the fixes after one shared review, records and changelog. Reviews: I10 one review and one re-check (five fixed, pace worded, pid-reuse rejected as a stated limit); I11 + installer 13 + the I10 follow-up one shared review (nine findings: seven fixed, two rejected and the re-check agreed) and one re-check (one "not fixed" kept as a stated limit: the moment between the last read of the link and the driver's lock; one new point fixed). Gate 37 on `440fef8`: tsc 0, scripts 0, census 0, unit 0, 53 calls "0 fail", 3,606 pass (the tip adds one e2e test line and two docs files). CI on `7ad98a2`: four jobs green; isolation-e2e 78 of 78, the seven new cases read by name; the first run had failed in I9's Trash case on a wrong column name in the test's own query. Installer walk repeated on the merged tree by its agent (all steps, plus a wrong manifest SHA-256 refused by the driver). Trial start ok, doctor 0, no sweep unit, probes and a paste probe identical before and after, journal clean, one session recovered, `phase3-clipboard.spec.ts` 15 of 15. Advisor consulted before the landing (the void first gate run, the paste probe, the stale card, the record's wording and the offline case came from it). Milestone 13:03 UTC with two "decided for you" items; status line rewritten; temp remote branch deleted. Codex after it: 15 % of the week (12:22 UTC, before the last two calls).
+- 2026-12-12 13:02 UTC: tree I landed (`dev` = `7ad98a2`): back-merge of `main` (no file differs), isolation I9 (five Alice-and-Bob cases), I10 (runtime state from the person's own tmux server, bounded and paced) with its follow-up, I11 (a pasted image lands in the person's home) with the paste gate for servers without isolation, installer 13 (upgrade and rollback commands), the fixes after one shared review, records and changelog. Reviews: I10 one review and one re-check (five fixed, pace worded, pid-reuse rejected as a stated limit); I11 + installer 13 + the I10 follow-up one shared review (eight findings: five fixed, one fixed in part, two rejected and the re-check agreed) and one re-check (one "not fixed" kept as a stated limit: the moment between the last read of the link and the driver's lock; one new point fixed). Gate 37 on `440fef8`: tsc 0, scripts 0, census 0, unit 0, 53 calls "0 fail", 3,606 pass (the tip adds one e2e test line and two docs files). CI on `7ad98a2`: four jobs green; isolation-e2e 78 of 78, the seven new cases read by name; the first run had failed in I9's Trash case on a wrong column name in the test's own query. Installer walk repeated on the merged tree by its agent (all steps, plus a wrong manifest SHA-256 refused by the driver). Trial start ok, doctor 0, no sweep unit, probes and a paste probe identical before and after, journal clean, one session recovered, `phase3-clipboard.spec.ts` 15 of 15. Advisor consulted before the landing (the void first gate run, the paste probe, the stale card, the record's wording and the offline case came from it). Milestone 13:03 UTC with two "decided for you" items; status line rewritten; temp remote branch deleted. Codex after it: 15 % of the week (12:22 UTC, before the last two calls).
 
 ## Traps
 
