@@ -68,8 +68,8 @@ All 15 audit proposals are approved and taken by me; the list and their state ar
 
 ## While waiting
 
-- O13 of the sweep's list (below the card).
-- OpenKnowledge sync of tonight's milestones (`ok-project-sync`).
+- Briefs for installer slice 5 and isolation I3.
+- O17 (a JSON null body answers 500 in ten routes): a small fix of my own.
 
 ## Command recipes
 
@@ -144,19 +144,20 @@ Source: `~/myclaude/docs/2026-12-11-project-upgrade-deckterm.md`, part 5, list O
 
 ## Approved proposals (all 15, 11 Dec 2026)
 
-All 15 proposals of the audit are approved (11 Dec) and taken by me. The exact wording he approved: `upkeep votes --scope project:deckterm --json`. Each ends with `upkeep done --say`, then `announce`. Done: `public-repo-emails`. Open: `company-sign-in` (Entra), `company-unix-accounts` (isolation), `admin-typing-policy` (see and end only), `logo-direction` (B), `own-look-direction` (pictures first), `deploy-secrets-lock` (he moves the keys), `needs-you-card` (picture first), `agent-reports-own-status`, `operator-blocked-alert`, `files-three-data-losses`, `tasks-what-next` (freeze), `licence-and-versions` (versions still open), `speed-polling`, `old-checkout-archive`. The weekly sweep's two proposals in this scope: carry out once he approves them.
+All 15 proposals of the audit are approved (11 Dec) and taken by me. The exact wording he approved: `upkeep votes --scope project:deckterm --json`. Each ends with `upkeep done --say`, then `announce`.
 
-## Queue in full
+- Done and announced: `public-repo-emails`, `operator-blocked-alert`, `logo-direction` (B), `old-checkout-archive`, `deploy-secrets-lock` (on `dev` and in GitHub's settings; he still moves the keys: promotion checklist), `admin-typing-policy` (on `dev`).
+- Open: `company-sign-in` (Entra; plan O1 to O8), `company-unix-accounts` (isolation; I2 runs), `own-look-direction` (slices 2 to 5 wait for his answers), `needs-you-card` (picture first), `agent-reports-own-status`, `files-three-data-losses`, `tasks-what-next` (freeze), `licence-and-versions` (with a promotion), `speed-polling`.
+- The weekly sweep's two proposals in this scope (`everyday-defects-2026-12-11`, `replace-hidden-files`) are in the backlog: carry them out once he approves them.
 
-1. Security batch (above), then S12. Merge into `dev`; restart the development service when no sweep runs; tell him.
-2. `deploy-secrets-lock`, `admin-typing-policy`: small security slices, one Codex review.
-3. Installation: `docs/plans/2026-12-12-first-run-and-installer*.md` (slices 3 and 4 in progress; S3 in slice 1, S9 in slice 5).
-4. Isolation: `docs/plans/2026-12-12-isolation-survives-restart*.md`, I2 to I13.
-5. Sign-in: `docs/plans/2026-12-12-company-sign-in-oidc*.md`, O1 to O8, four Codex reviews.
-6. Features: `files-three-data-losses` (read the weekly sweep's report first), `agent-reports-own-status`, `needs-you-card`, `speed-polling`, `tasks-what-next`; `old-checkout-archive`.
-7. Logo set on `dev` after his yes; the look in parts, as pictures.
-8. M4, M6 to M9, M11; S5, S6 for Cloudflare, S10, S11.
+## Queue in full (12 Dec 2026, 01:50 UTC)
 
+1. Installation (`docs/plans/2026-12-12-first-run-and-installer*.md`): slices 1, 3 and 4 are on `dev` (3 and 4 as `5abd97e`: check its leftovers against the plan before closing them); 2 runs; next 5 (the doctor, security, closes S9), 6 (one unit template), then 7 to 14. O14, O15, O18 of the sweep go with it.
+2. Isolation (`docs/plans/2026-12-12-isolation-survives-restart*.md`): I1 is on `dev`; I2 runs; next I3 to I13. With it: O4, O5, O12, and stopping an administrator at other people's home roots.
+3. Sign-in (`docs/plans/2026-12-12-company-sign-in-oidc*.md`): O1 to O8, four Codex reviews. With it from the company-server plan: read the client address behind the connector.
+4. The look: his two answers, then slice 6 (amber, the Accent setting) to 16, each with pictures first.
+5. Features: `files-three-data-losses` (read the weekly sweep's report first), `agent-reports-own-status`, `needs-you-card`, `speed-polling`, `tasks-what-next` (with it: task checks answer at once).
+6. Left of the audit: M4, M6 to M9, M11; S5, S6 for Cloudflare, S10, S11, S12; of the sweep: O3, O7 to O11, O16, O17.
 
 ## The owner's message in full
 
