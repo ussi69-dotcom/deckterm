@@ -1,14 +1,14 @@
 ---
 status: active
 updated: 2026-12-12
-next: (1) tree Q (M6), see Running jobs; then one milestone note and the knowledge-base sync; (2) look slices 7 and 8 after the owner's clicks; (3) listener deadline 00:50 UTC (13 Dec): then re-take the three proposals (they lapse 01:03) and restart the listener; (4) at the next promotion talk: GitHub's two security switches, the default limits, the doctor on production's settings.
+next: (1) brief M8b and S12b, then `agent-reports-own-status` and `needs-you-card` (picture first); (2) look slices 7 and 8 after the owner's clicks; (3) listener deadline 00:50 UTC (13 Dec): then re-take the three proposals (they lapse 01:03) and restart the listener; (4) at the next promotion talk: GitHub's two security switches, the default limits, the doctor on production's settings.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (12 Dec 2026, 22:30 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `4e1f96f` (production since 11:46 UTC). Phase 2: `dev` code tip `8d712cf` (trees M, N, O and P landed on 12 Dec; evidence in the log below the card).
+**Status (12 Dec 2026, 22:50 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `4e1f96f` (production since 11:46 UTC). Phase 2: `dev` code tip `ed72a25` (trees M, N, O, P and Q landed on 12 Dec; evidence in the log below the card).
 
 ## Goal in the owner's words (each with its check)
 
@@ -18,7 +18,7 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 | --- | --- |
 | "audit a da navrhy na opravy, refaktory, zrychleni, optimalizace, zlepseni ux a nove funkce", "herdr ... nebo jeste T3 code" | Met by the report. |
 | "minimalne lepsi instalaci na novy server" | On `dev`: one command, also with company sign-in (CI's two clean-machine jobs). Open: a published release. |
-| "dotahnout tu multiuserovost" | M1 to M13 of part (c). M11 is on `dev`. Left: M6 (tree Q, in work) and M8's follow-up (M8b). |
+| "dotahnout tu multiuserovost" | M1 to M13 of part (c) are on `dev` (M6 and M11 since 12 Dec night). Left: M8's follow-up (M8b). |
 | "zabezpecovaci vrstvu" | S1 to S12 of part (d) and S11b are on `dev`, each with tests and one Codex review. Left: S12b. |
 | "ve firme na novem AI serveru ... maturitni a hodny enterprisu" | The pilot bar of part (e) is met on `dev`: limits per person, bounds against runaway output (also under isolation, proven by CI with two real accounts), one restore on a clean machine. |
 | "polish, vic moderni iface, lepsi ux, logo, nejaky motions prvky" | Logo and look slices 2 to 6 on `dev`. Each change goes to him as a picture and lands after his click. |
@@ -45,7 +45,7 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 Audit folder (briefs, reports, Codex outputs, pictures, rulings): `~/.local/state/deckterm-operator/2026-12-11-audit/`.
 
 - Listener: background task, deadline 00:50 UTC (13 Dec; re-take the three then); restart after every event with `listener.cmd`; it ends at once while an approved proposal is not taken.
-- Tree Q = M6 alone (`feature/identity-m6-per-user-data` tip `7f99cbc`: three fix rounds after the ONE Codex review and its ONE re-check, then the setup-page fix the advisor found; no Codex call is left for it; rulings and evidence in `rulings-tree-p.md`). Verified by me: tests alone, real-browser probes on private instances (`p-run.sh` person path, `p-run-legacy.sh` dev's path, `p-run-setup.sh` setup in an open page). Next: `mkTree('integ-q', …)` from `dev`, merge, gate, CI as `chore/tree-q-check`, the three probes on the merged tree, land by the recipe, e2e with command-palette, navigation and settings specs. Tree P (S11b + M11) landed 22:14 UTC.
+- No build agent runs. Trees P (S11b, M11; 22:14 UTC) and Q (M6; 22:43 UTC) are on `dev`; evidence, the Codex review with its rulings and the advisor's finding in `rulings-tree-p.md`. No Codex call is left for either.
 - Look: slice 7 `c5d4a79` and slice 8 (`270ac5c` headings, `b9f45e6` states) on `feature/look-s08-states`; both wait for the owner.
 - Automatic relaunch (`operator-reload`, opted in): hold until 03:03 UTC (13 Dec) while work runs (`operator-reload hold --name deckterm-operator --hours <N> --why "<reason>"`); `release` when idle.
 - Proposals taken by me (three): `own-look-direction`, `needs-you-card`, `agent-reports-own-status`.
@@ -57,7 +57,7 @@ Open: 4f99217f (look slice 8, 17:02 UTC, `pictures-look-s08.png`; go recommended
 
 ## Queue
 
-1. In work: tree Q (M6). Then M8b (Open Setup only for administrators, the socket overlay's reason) and S12b (clipboard writes from a terminal).
+1. Next: M8b (Open Setup only for administrators, the socket overlay's reason) and S12b (clipboard writes from a terminal).
 2. Approved features: `agent-reports-own-status`, `needs-you-card` (picture first); look slice 9.
 3. Security leftovers and older lists: below the card ("Carried items").
 
@@ -88,6 +88,13 @@ bun x tsc --noEmit
 Private instance: memory note `private-instance-recipe`.
 
 <!-- recovery-card-end -->
+
+### 12 Dec 2026, 22:50 UTC: tree Q landed (M6: settings, saved commands and recent folders per person)
+
+- `dev` b2ae4b2 to ed72a25 by fast-forward, restart 22:43:17 UTC. M6 = `feature/identity-m6-per-user-data` at 7f99cbc: new tables `person_settings` and `person_settings_carryover` (migration 15, additive), the settings routes keyed by the person, the two lists as checked settings keys, list changes sent as changes with the owner tag and list versions, the one-time import of the browser's lists.
+- How it got there: the ONE Codex review (with tree P) found the page side unsafe, three fix rounds followed, its ONE re-check left points that round 3 closed, and the advisor found the setup page that stays open (fixed as 7f99cbc). Evidence in `rulings-tree-p.md`: gate 66 calls each "0 fail", 4,576 pass; CI run 49034412137 all six jobs; three real-browser probes on private instances (`p-run.sh`, `p-run-legacy.sh`, `p-run-setup.sh` in the scratch folder; rebuild them from the rulings file if the scratch folder is gone); dev's own settings identical before and after (19 keys); e2e on dev 80 passed; journal clean.
+- Limits written into the design (2.5, 2.6): no tombstones for a key deleted before a second login is first used; a login key is assumed to be issued by the identity edge; after three version conflicts a background flush waits for the next write; a page open while an administrator adds its login as a person shows the reload notice.
+
 
 ### 12 Dec 2026, 22:30 UTC: tree P landed (S11b, M11); M6 split off as tree Q
 
