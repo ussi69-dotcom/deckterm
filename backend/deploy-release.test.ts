@@ -1798,3 +1798,77 @@ test("an archive's release copy has no group or other write permission, whatever
   expect(statSync(join(releaseDir, "node_modules", "fake-runtime", "index.js")).mode & 0o777).toBe(0o644);
   await expectPortClosed(candidatePort);
 }, 30_000);
+
+// ── Round 3: an archive's copy is never writable by another account ──────────
+
+// An rsync stand-in next to the bun wrapper (the driver puts that folder first
+// on PATH): it logs each command line, runs the real rsync, and right after it
+// lists every entry of the destination that its group or others may write.
+function useWatchingRsync(setup: DeployFixture): string {
+  const log = join(setup.root, "rsync-calls.log");
+  const realRsync = Bun.which("rsync");
+  if (!realRsync) throw new Error("rsync is not installed");
+  writeExecutable(
+    join(setup.bunWrapper, "..", "rsync"),
+    [
+      "#!/usr/bin/env bash",
+      "printf 'rsync %s\\n' \"$*\" >>" + JSON.stringify(log),
+      JSON.stringify(realRsync) + ' "$@"',
+      "status=$?",
+      'dest="${@: -1}"',
+      "find \"$dest\" ! -type l -perm /022 -printf 'writable-after-rsync %p %m\\n' >>" + JSON.stringify(log) + " 2>/dev/null",
+      'exit "$status"',
+      "",
+    ].join("\n"),
+  );
+  return log;
+}
+
+function openModes(setup: DeployFixture): void {
+  chmodSync(join(setup.sourceDir, "backend", "index.ts"), 0o666);
+  chmodSync(join(setup.sourceDir, "backend"), 0o777);
+  chmodSync(setup.sourceDir, 0o777);
+  if (existsSync(join(setup.sourceDir, "node_modules", "fake-runtime"))) {
+    chmodSync(join(setup.sourceDir, "node_modules", "fake-runtime", "index.js"), 0o666);
+    chmodSync(join(setup.sourceDir, "node_modules", "fake-runtime"), 0o777);
+  }
+}
+
+test("an archive's copy is never writable by group or others; without a manifest rsync runs as before", async () => {
+  const [targetPort, candidatePort] = await twoFreePorts();
+
+  const setup = createDeployFixture(false);
+  const env = deployEnv(setup, targetPort, candidatePort);
+  useLoggingBun(setup, env, 97);
+  makeArchiveSource(setup);
+  openModes(setup);
+  const log = useWatchingRsync(setup);
+  const deployed = await runShell(driver, ["never-open-release"], env);
+  expect(deployed.exitCode, deployed.stderr).toBe(0);
+  const lines = readFileSync(log, "utf8").trim().split("\n");
+  const calls = lines.filter((line) => line.startsWith("rsync "));
+  expect(calls).toHaveLength(2);
+  for (const call of calls) expect(call).toStartWith("rsync -a ");
+  for (const call of calls) expect(call.split(" ")).toContain("--chmod=go-w");
+  // Right after each copy, nothing in the release could be written by another account.
+  expect(lines.filter((line) => line.startsWith("writable-after-rsync"))).toEqual([]);
+  const releaseDir = join(setup.deployRoot, "releases", "never-open-release");
+  expect(statSync(join(releaseDir, "backend", "index.ts")).mode & 0o777).toBe(0o644);
+  expect(statSync(join(releaseDir, "backend")).mode & 0o777).toBe(0o755);
+  expect(statSync(join(releaseDir, "node_modules", "fake-runtime")).mode & 0o777).toBe(0o755);
+  await expectPortClosed(candidatePort);
+
+  // A commit archive: the one rsync of before, without the option.
+  const [commitTarget, commitCandidate] = await twoFreePorts();
+  const plain = createDeployFixture(false);
+  const plainEnv = deployEnv(plain, commitTarget, commitCandidate);
+  useLoggingBun(plain, plainEnv, 0);
+  const plainLog = useWatchingRsync(plain);
+  const plainDeployed = await runShell(driver, ["plain-release"], plainEnv);
+  expect(plainDeployed.exitCode, plainDeployed.stderr).toBe(0);
+  const plainCalls = readFileSync(plainLog, "utf8").trim().split("\n").filter((line) => line.startsWith("rsync "));
+  expect(plainCalls).toHaveLength(1);
+  expect(plainCalls[0]).toStartWith("rsync -a --delete --exclude .git ");
+  expect(plainCalls[0]).not.toContain("--chmod");
+  await expectPortClosed(commitCandidate);
+}, 60_000);

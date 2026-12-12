@@ -420,3 +420,35 @@ test("a commit that holds RELEASE_ID, the driver's own file, refuses the build",
     'the commit already holds "RELEASE_ID"',
   );
 }, 30_000);
+
+// ── Round 3 ──────────────────────────────────────────────────────────────────
+
+test("an install step that changes a file's executable bit outside node_modules refuses the build", async () => {
+  const { repo, commit } = makeRepo();
+  const dropsExec: InstallRuntimePackages = async (dir) => {
+    await fakeInstall(dir);
+    chmodSync(join(dir, "scripts/deploy_release.sh"), 0o644);
+  };
+  await expectRefused(
+    buildRelease({ repo, commit, outDir: join(scratch(), "dist"), install: dropsExec }),
+    'the install step changed files outside node_modules: "scripts/deploy_release.sh" (its executable bit changed)',
+  );
+  const addsExec: InstallRuntimePackages = async (dir) => {
+    await fakeInstall(dir);
+    chmodSync(join(dir, "web/app.js"), 0o755);
+  };
+  await expectRefused(
+    buildRelease({ repo, commit, outDir: join(scratch(), "dist"), install: addsExec }),
+    'the install step changed files outside node_modules: "web/app.js" (its executable bit changed)',
+  );
+}, 30_000);
+
+test("a commit that holds RELEASE_ID, VERSION or MANIFEST.sha256 as a folder refuses the build", async () => {
+  for (const name of ["RELEASE_ID", "VERSION", MANIFEST_NAME]) {
+    const marked = makeRepo((repo) => put(repo, name + "/x", "planted\n"));
+    await expectRefused(
+      buildRelease({ repo: marked.repo, commit: marked.commit, outDir: join(scratch(), "dist"), install: fakeInstall }),
+      "the commit already holds " + JSON.stringify(name + "/x"),
+    );
+  }
+}, 30_000);

@@ -182,6 +182,11 @@ done
 release_manifest=0
 trusted_manifest_tool="${script_dir}/release-manifest.ts"
 release_manifest_pin=()
+# rsync options for an archive's copy: no file or folder of the release is ever
+# created writable by its group or by other accounts (modes come from the
+# incoming folder). Empty without a manifest, so that path runs the same rsync
+# as before.
+release_rsync_modes=()
 if [[ -n "${RELEASE_MANIFEST_SHA256+set}" ]]; then
   if [[ ! "$RELEASE_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
     echo "Release ${release_id} refused: RELEASE_MANIFEST_SHA256 must be the SHA-256 of MANIFEST.sha256, 64 lowercase hex digits. Nothing was changed." >&2
@@ -191,6 +196,7 @@ if [[ -n "${RELEASE_MANIFEST_SHA256+set}" ]]; then
 fi
 if [[ -e "$source_dir/MANIFEST.sha256" || -L "$source_dir/MANIFEST.sha256" ]]; then
   release_manifest=1
+  release_rsync_modes=(--chmod=go-w)
   if [[ ! -f "$trusted_manifest_tool" || -L "$trusted_manifest_tool" ]]; then
     echo "Trusted release tool is missing or unsafe: $trusted_manifest_tool" >&2
     exit 1
@@ -549,7 +555,7 @@ fi
 mkdir "$release_dir"
 release_created=1
 
-rsync -a --delete \
+rsync -a --delete "${release_rsync_modes[@]}" \
   --exclude '.git' \
   --exclude '.github' \
   --exclude '.worktrees' \
@@ -570,10 +576,11 @@ rsync -a --delete \
 # every node_modules out). The copy is what will run, so it is checked again:
 # a file changed after the first check stops here, and with
 # RELEASE_MANIFEST_SHA256 also a file changed together with its manifest line.
-# Modes come from the incoming folder; before that check, no file or folder of
-# the release may stay writable by its group or by other accounts.
+# Both copies already drop group and other write (--chmod=go-w), so no file
+# or folder of the release is ever writable by another account; the chmod
+# below is a second line before that check.
 if (( release_manifest == 1 )); then
-  rsync -a "$source_dir/node_modules/" "$release_dir/node_modules/"
+  rsync -a "${release_rsync_modes[@]}" "$source_dir/node_modules/" "$release_dir/node_modules/"
   chmod -R go-w "$release_dir"
   verify_release_manifest "$release_dir" "the copy in $release_dir"
   echo "Release ${release_id}: every file matches its manifest; using its bundled packages, not the package registry."

@@ -15,7 +15,8 @@
 //      (no package's own scripts run), then node_modules/.cache and
 //      node_modules/.bin (links) are removed. node_modules must be a real
 //      folder; nothing outside it may have been added or changed (checked
-//      against the SHA-256 of every file taken before the install); no entry
+//      against the SHA-256 and the owner's executable bit of every file taken
+//      before the install); no entry
 //      directly inside any node_modules folder may start with "."; the
 //      installed packages must be exactly package.json's "dependencies" and
 //      what they depend on, each runtime package at node_modules/<name>, and
@@ -359,12 +360,11 @@ export async function buildRelease(options: BuildOptions): Promise<BuildResult> 
     if (entry.type !== "blob") refuse("the commit holds a submodule or another non-file entry: " + JSON.stringify(entry.path));
     const why = manifestPathProblem(entry.path);
     if (why) refuse("a path of the commit " + why + ": " + JSON.stringify(entry.path));
+    // The names the builder or the driver write, as a file or as a folder.
     if (
-      entry.path === MANIFEST_NAME ||
-      entry.path === "VERSION" ||
-      entry.path === "RELEASE_ID" ||
-      entry.path === "node_modules" ||
-      entry.path.startsWith("node_modules/")
+      [MANIFEST_NAME, "VERSION", "RELEASE_ID", "node_modules"].some(
+        (reserved) => entry.path === reserved || entry.path.startsWith(reserved + "/"),
+      )
     ) {
       refuse("the commit already holds " + JSON.stringify(entry.path) + ", which the builder writes");
     }
@@ -406,12 +406,15 @@ export async function buildRelease(options: BuildOptions): Promise<BuildResult> 
       refuse("git archive did not give exactly the files of the commit");
     }
 
-    // Everything outside node_modules, with its SHA-256, before the install:
-    // the install step may add packages and nothing else.
+    // Everything outside node_modules, with its SHA-256 and whether its owner
+    // may execute it, before the install: the install step may add packages
+    // and nothing else.
     const outsideModules = () => {
-      const files = new Map<string, string>();
+      const files = new Map<string, { sha256: string; executable: boolean }>();
       for (const path of listTree(root).files) {
-        if (!path.startsWith("node_modules/")) files.set(path, sha256Of(join(root, path)));
+        if (path.startsWith("node_modules/")) continue;
+        const executable = (lstatSync(join(root, path)).mode & 0o100) !== 0;
+        files.set(path, { sha256: sha256Of(join(root, path)), executable });
       }
       return files;
     };
@@ -434,14 +437,18 @@ export async function buildRelease(options: BuildOptions): Promise<BuildResult> 
     removeEmptyFolders(root);
 
     const afterInstall = outsideModules();
-    const changed = [
-      ...[...afterInstall.keys()].filter((path) => beforeInstall.get(path) !== afterInstall.get(path)),
-      ...[...beforeInstall.keys()].filter((path) => !afterInstall.has(path)),
-    ].sort();
+    const changed: string[] = [];
+    for (const path of new Set([...beforeInstall.keys(), ...afterInstall.keys()])) {
+      const before = beforeInstall.get(path);
+      const after = afterInstall.get(path);
+      if (!before || !after || before.sha256 !== after.sha256) changed.push(JSON.stringify(path));
+      else if (before.executable !== after.executable) changed.push(JSON.stringify(path) + " (its executable bit changed)");
+    }
+    changed.sort();
     if (changed.length) {
       refuse(
         "the install step changed files outside node_modules: " +
-          changed.slice(0, 5).map((path) => JSON.stringify(path)).join(", ") +
+          changed.slice(0, 5).join(", ") +
           (changed.length > 5 ? " and " + (changed.length - 5) + " more" : ""),
       );
     }
