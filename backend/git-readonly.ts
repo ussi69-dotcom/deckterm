@@ -97,13 +97,64 @@ export const GIT_TOP_UNKNOWN_REASON = "git_top_unknown";
 export const GIT_TOP_UNKNOWN_MESSAGE =
   "Git is busy, did not answer in time or could not be started, so DeckTerm could not tell which folder this path belongs to. Nothing was changed. Try again in a moment.";
 
-/** git's own failure exit for `rev-parse` (its fatal error): the only answer
- * that proves "there is no work tree to name" (a plain folder, inside a .git
- * folder, a bare repository). The root helper refuses with 71 (its own die),
- * 2 (its argument parser) or 1 (sudo, an uncaught error), a busy helper is
- * 429 (the server's own slot limit) and a call killed at its time limit ends
- * by a signal (143 for SIGTERM, 137 for SIGKILL); none of them is 128. */
+/** The refusal of the same path calls when the page names the top folder its
+ * status showed and the fresh decision names another one: the repository
+ * under the panel's folder changed since the list was made (somebody ran
+ * `git init` in the subfolder, say), so the path the person clicked was
+ * listed by the old one. Nothing ran; a refreshed status lists the paths
+ * again. */
+export const GIT_TOP_CHANGED_REASON = "git_top_changed";
+export const GIT_TOP_CHANGED_MESSAGE =
+  "The repository under this folder changed since this list was made. Nothing was changed. Refresh the Git panel and try again.";
+
+/** git's own failure exit for `rev-parse` (its fatal error). The root helper
+ * refuses with 71 (its own die), 2 (its argument parser) or 1 (sudo, an
+ * uncaught error), a busy helper is 429 (the server's own slot limit) and a
+ * call killed at its time limit ends by a signal (143 for SIGTERM, 137 for
+ * SIGKILL); none of them is 128. But git answers 128 for every fatal error
+ * (a configuration file it cannot read, an unsafe repository, a lock), so
+ * 128 alone does not prove "there is no work tree to name": git's own
+ * message must say so too (gitNoWorkTreeMessage). */
 export const GIT_NO_WORK_TREE_EXIT = 128;
+
+/** git's own statement in its error output that a folder has no work tree:
+ * "not_a_repository" for a plain folder, "no_work_tree" inside a .git folder
+ * or a bare repository, else null. Only the FIRST line that is not a warning
+ * or a hint decides, and it must be one of git's whole lines below, letter
+ * for letter. So the words inside another message do not count, also not at
+ * the start of a line: a folder name can hold a line break, and git prints
+ * such names inside other fatal messages (an unsafe repository, a file it
+ * cannot read). The message is git's English one: direct calls run with
+ * LC_ALL=C (GIT_PROBE_ENV in server.ts); the root helper starts git with its
+ * configured LANG (C.UTF-8 unless an administrator changed it), and a
+ * translated message reads as null, which the callers treat as "cannot tell"
+ * or an ordinary failure, never as "no repository". */
+const GIT_NOT_A_REPOSITORY_LINE =
+  "fatal: not a git repository (or any of the parent directories): .git";
+const GIT_NOT_A_REPOSITORY_MOUNT_LINE =
+  /^fatal: not a git repository \(or any parent up to mount point [^\n]*\)$/;
+const GIT_NO_WORK_TREE_LINE = "fatal: this operation must be run in a work tree";
+
+export function gitNoWorkTreeMessage(
+  stderr: unknown,
+): "not_a_repository" | "no_work_tree" | null {
+  if (typeof stderr !== "string") return null;
+  for (const raw of stderr.split("\n")) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (line === "" || line.startsWith("warning: ") || line.startsWith("hint: ")) {
+      continue;
+    }
+    if (
+      line === GIT_NOT_A_REPOSITORY_LINE ||
+      GIT_NOT_A_REPOSITORY_MOUNT_LINE.test(line)
+    ) {
+      return "not_a_repository";
+    }
+    if (line === GIT_NO_WORK_TREE_LINE) return "no_work_tree";
+    return null;
+  }
+  return null;
+}
 
 /** The one rev-parse form decideGitTop() asks first, as fixed tokens (the
  * root helper allows exactly this form and the one-flag `--show-toplevel`).
@@ -177,9 +228,12 @@ function readTopForm(
  * is asked once; its answer must be one clean line that gitTopReldir() reads
  * as the asked folder (a comparison by spelling, accepted there), else
  * refuse. That one-flag call decides: only git's own failure exit
- * (GIT_NO_WORK_TREE_EXIT, passed as `code`) starts in the asked folder; any
- * other failure (busy, killed at its time limit, a signal, a refusal by the
- * root helper, a thrown error, an answer without a code) cannot tell, and the
+ * (GIT_NO_WORK_TREE_EXIT, passed as `code`) together with git's own message
+ * that there is no work tree (gitNoWorkTreeMessage on `stderr`) starts in
+ * the asked folder; any other failure (another fatal error of git with the
+ * same exit, such as a configuration file it cannot read, a message in
+ * another language, busy, killed at its time limit, a signal, a refusal by
+ * the root helper, a thrown error, an answer without a code) cannot tell, and the
  * decision refuses with `cannotTell` set, so the caller answers
  * GIT_TOP_UNKNOWN_REASON instead of GIT_TOP_UNAVAILABLE_REASON. The confirming
  * call at the top folder follows the same rule: git's own 128 or an answer
@@ -193,7 +247,7 @@ export async function decideGitTop<T extends { root: string; reldir: string }>(
   run: (
     at: T,
     args: string[],
-  ) => Promise<{ ok: boolean; output: string; code?: number }>,
+  ) => Promise<{ ok: boolean; output: string; code?: number; stderr?: string }>,
 ): Promise<{
   top: string | null;
   fromTop: boolean;
@@ -215,16 +269,18 @@ export async function decideGitTop<T extends { root: string; reldir: string }>(
   }
   if (!first || !first.ok) {
     // The one-flag form, for a root helper older than this release.
-    let one: { ok: boolean; output: string; code?: number };
+    let one: { ok: boolean; output: string; code?: number; stderr?: string };
     try {
       one = await run(git, ["rev-parse", "--show-toplevel"]);
     } catch {
       return cannotTell;
     }
     if (!one.ok) {
-      // git itself says there is no work tree: git started in the asked
-      // folder gives its own answer. Anything else cannot tell.
-      return one.code === GIT_NO_WORK_TREE_EXIT
+      // git itself says there is no work tree (its exit AND its message):
+      // git started in the asked folder gives its own answer. Anything else,
+      // also another fatal error with the same exit, cannot tell.
+      return one.code === GIT_NO_WORK_TREE_EXIT &&
+        gitNoWorkTreeMessage(one.stderr) !== null
         ? { top: null, fromTop: false, start: git }
         : cannotTell;
     }

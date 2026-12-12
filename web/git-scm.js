@@ -401,6 +401,32 @@ function gitHistoryTarget(absPath, panelCwd, info) {
   return { state: "path", path: gitTopRelPath(absPath, panelCwd, info.top) };
 }
 
+// The top folder the page's status named (the status answer's `root`, as the
+// server spelled it: GitManager's state.root, read through gitStatusTop()),
+// sent back with every Git panel path call (stage, unstage, discard, the
+// diff and the history of a path, the resolve's stage step) as `gitTop`. The
+// server refuses the call (`git_top_changed`) when the repository under the
+// folder changed since that status, so a path listed by the old one never
+// reaches another file. No top folder known: nothing is sent, and the server
+// behaves as before.
+function gitTopBody(top) {
+  return typeof top === "string" && top.startsWith("/") ? { gitTop: top } : {};
+}
+
+// The same for a path call sent as a query (the diff and the history of a
+// path): sets `gitTop` on the URLSearchParams when a top folder is known.
+function withGitTopParam(params, top) {
+  if (typeof top === "string" && top.startsWith("/")) params.set("gitTop", top);
+  return params;
+}
+
+// True when the server refused a path call because the repository under the
+// folder changed since the list was made: the page shows the server's
+// message (formatGitError) and refreshes its status.
+function isGitTopChanged(data) {
+  return !!data && typeof data === "object" && data.reason === "git_top_changed";
+}
+
 // Shows GIT_TOP_UNKNOWN_NOTICE through the shared toast service.
 function notifyGitTopUnknown() {
   if (typeof window === "undefined") return;
@@ -434,6 +460,9 @@ if (typeof module !== "undefined" && module.exports) {
     gitStatusRootUnknown,
     gitHistoryTarget,
     notifyGitTopUnknown,
+    gitTopBody,
+    withGitTopParam,
+    isGitTopChanged,
   };
 }
 
@@ -459,4 +488,7 @@ if (typeof exports !== "undefined") {
   exports.gitStatusRootUnknown = gitStatusRootUnknown;
   exports.gitHistoryTarget = gitHistoryTarget;
   exports.notifyGitTopUnknown = notifyGitTopUnknown;
+  exports.gitTopBody = gitTopBody;
+  exports.withGitTopParam = withGitTopParam;
+  exports.isGitTopChanged = isGitTopChanged;
 }

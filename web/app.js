@@ -4717,7 +4717,7 @@ class GitManager {
       const res = await fetch(unstage ? "/api/git/unstage" : "/api/git/stage", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cwd, paths }),
+        body: JSON.stringify({ cwd, paths, ...gitTopBody(this.state.root) }),
       });
       const data = await res.json();
       if (data.error) {
@@ -4725,6 +4725,7 @@ class GitManager {
           formatGitError(data, unstage ? "Unstage failed" : "Stage failed"),
           "error",
         );
+        if (isGitTopChanged(data)) await this.refresh();
         return;
       }
       await this.refresh();
@@ -4749,11 +4750,17 @@ class GitManager {
       const res = await fetch("/api/git/discard", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cwd, paths: [file.path], confirm: true }),
+        body: JSON.stringify({
+          cwd,
+          paths: [file.path],
+          confirm: true,
+          ...gitTopBody(this.state.root),
+        }),
       });
       const data = await res.json();
       if (data.error) {
         this.showCommitStatus(formatGitError(data, "Discard failed"), "error");
+        if (isGitTopChanged(data)) await this.refresh();
         return;
       }
       if (this.state.selectedPath === file.path) {
@@ -4825,7 +4832,12 @@ class GitManager {
       const stageRes = await fetch("/api/git/resolve-stage", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cwd, paths: [path], resolution: mode }),
+        body: JSON.stringify({
+          cwd,
+          paths: [path],
+          resolution: mode,
+          ...gitTopBody(this.state.root),
+        }),
       });
       const stageData = await stageRes.json().catch(() => ({}));
       if (!stageRes.ok) {
@@ -4833,6 +4845,7 @@ class GitManager {
           formatGitError(stageData, "Resolved file saved, but staging failed"),
           "error",
         );
+        if (isGitTopChanged(stageData)) await this.refresh();
         return { ok: false, error: stageData?.error };
       }
 
@@ -4992,6 +5005,7 @@ class GitManager {
       const params = new URLSearchParams({ cwd });
       if (path) {
         params.set("path", path);
+        withGitTopParam(params, this.state.root);
       }
       if (mode === "staged") {
         params.set("staged", "1");
@@ -5007,6 +5021,7 @@ class GitManager {
         // why in `message`), which the bare `error` would leave out.
         this.panel.querySelector("#git-diff").innerHTML =
           `<p class="error">${this.escapeHtml(formatGitError(data, "Git diff failed"))}</p>`;
+        if (isGitTopChanged(data)) void this.refresh();
         return;
       }
 
@@ -5162,10 +5177,12 @@ class GitManager {
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const params = new URLSearchParams({ cwd, path: resolvedPath });
+      withGitTopParam(params, this.state.root);
       const res = await fetch(`/api/git/log?${params.toString()}`);
       const data = await res.json();
       if (data.error) {
         container.innerHTML = `<p class="error">${this.escapeHtml(formatGitError(data, "Git log failed"))}</p>`;
+        if (isGitTopChanged(data)) void this.refresh();
         return;
       }
       const entries = window.GitTimeline.buildTimelineEntries(data.commits);
@@ -5283,7 +5300,11 @@ class GitManager {
       const res = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cwd, paths: [path] }),
+        body: JSON.stringify({
+          cwd,
+          paths: [path],
+          ...gitTopBody(this.state.root),
+        }),
       });
 
       const data = await res.json();
@@ -5298,6 +5319,7 @@ class GitManager {
           ),
           "error",
         );
+        if (isGitTopChanged(data)) await this.refresh();
         return;
       }
 

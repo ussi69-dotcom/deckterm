@@ -1016,3 +1016,37 @@ test("activeFileRelPath() strips the repo cwd prefix once the status of that fol
   });
   expect(ctl.activeFileRelPath()).toBe("src/app.js");
 });
+
+// ── Review of tree K, item 2: the file history the SCM view mounts names the
+// top folder of the Git panel's status and refreshes after the refusal ─────
+
+test("the file history sends the status's top folder as gitTop and refreshes the panel after git_top_changed", async () => {
+  const urls = [];
+  global.fetch = async (url) => {
+    urls.push(String(url));
+    return {
+      ok: false,
+      status: 409,
+      json: async () => ({ error: "Git log failed", reason: "git_top_changed" }),
+    };
+  };
+  try {
+    const { ctl, gm } = makeHistoryCtl(
+      { cwd: "/repo/sub", statusCwd: "/repo/sub", root: "/repo" },
+      "/repo/sub/a.txt",
+    );
+    let refreshed = 0;
+    gm.refresh = async () => {
+      refreshed += 1;
+    };
+    ctl.renderHistory();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(urls.length).toBe(1);
+    expect(urls[0]).toContain("path=sub%2Fa.txt");
+    expect(urls[0]).toContain("gitTop=%2Frepo");
+    expect(refreshed).toBeGreaterThanOrEqual(1);
+    ctl._historyCtl?.unmount();
+  } finally {
+    global.fetch = ORIGINAL_FETCH;
+  }
+});

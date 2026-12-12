@@ -549,3 +549,64 @@ test("a file history the server refuses shows its reason instead of an empty lis
   expect(root.innerHTML).not.toContain("No history");
   ctl.unmount();
 });
+
+// ── Review of tree K, item 2: the file history names the top folder its
+// status showed, and a refusal because it changed asks for a fresh status ──
+
+test("a file history sends gitTop from getGitTop; the repository history does not", async () => {
+  const urls = [];
+  const fetchStub = async (url) => {
+    urls.push(String(url));
+    return { ok: true, json: async () => ({ commits: [] }) };
+  };
+  const make = (path) =>
+    new GitHistoryViewController({
+      document: makeFakeDoc(),
+      fetchImpl: fetchStub,
+      getTerminalManager: () => null,
+      getCwd: () => "/repo/sub",
+      getGitTop: () => "/repo",
+      path,
+    });
+  const file = make("sub/a.txt");
+  file.mount(makeFakeEl());
+  await new Promise((r) => setTimeout(r, 20));
+  expect(urls[0]).toContain("path=sub%2Fa.txt");
+  expect(urls[0]).toContain("gitTop=%2Frepo");
+  file.unmount();
+  const repoWide = make(null);
+  repoWide.mount(makeFakeEl());
+  await new Promise((r) => setTimeout(r, 20));
+  expect(urls[1]).not.toContain("gitTop=");
+  repoWide.unmount();
+});
+
+test("a file history refused because the repository changed shows the message and calls onGitTopChanged", async () => {
+  let changed = 0;
+  const message =
+    "The repository under this folder changed since this list was made. Nothing was changed. Refresh the Git panel and try again.";
+  const ctl = new GitHistoryViewController({
+    document: makeFakeDoc(),
+    fetchImpl: async () => ({
+      ok: false,
+      status: 409,
+      json: async () => ({
+        error: "Git log failed",
+        reason: "git_top_changed",
+        message,
+      }),
+    }),
+    getTerminalManager: () => null,
+    getCwd: () => "/repo/sub",
+    getGitTop: () => "/repo",
+    onGitTopChanged: () => {
+      changed += 1;
+    },
+    path: "sub/a.txt",
+  });
+  ctl.mount(makeFakeEl());
+  await new Promise((r) => setTimeout(r, 20));
+  expect(changed).toBe(1);
+  expect(ctl._error).toBe(`Git log failed: ${message}`);
+  ctl.unmount();
+});

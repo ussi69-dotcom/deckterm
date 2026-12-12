@@ -895,3 +895,28 @@ test("preview: a file whose name holds a line break is previewed and replaced un
   expect(applyRes.status).toBe(200);
   expect(await readFile(odd, "utf8")).toBe("a E b\n");
 });
+
+// Review of tree K, item 4: the replace preview decides a refused pattern the
+// same way: a folder with an unreadable file whose name holds a line break
+// is not a refused pattern.
+test("preview: a valid query beside an unreadable file whose name holds a line break is not refused", async () => {
+  if (process.getuid?.() === 0) return; // root reads every file
+  const { chmod } = await import("node:fs/promises");
+  const dir = await mkdtemp(join(allowedRoot, "unreadable-nl-"));
+  await writeFile(join(dir, "a.txt"), "nothing to replace here\n");
+  const locked = join(dir, "private\nsensitive-name.txt");
+  await writeFile(locked, "nothing\n");
+  await chmod(locked, 0o000);
+  try {
+    const { res, data } = await preview({
+      cwd: dir,
+      query: "NEEDLE_K4_PREVIEW",
+      replacement: "Z",
+    });
+    expect(res.status).toBe(200);
+    expect(data.reason).toBeUndefined();
+    expect(JSON.stringify(data)).not.toContain("sensitive-name");
+  } finally {
+    await chmod(locked, 0o600);
+  }
+});

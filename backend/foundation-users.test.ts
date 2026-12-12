@@ -927,6 +927,34 @@ test("GET /api/foundation/status tells only an enabled owner whether per-user is
 // surfaces that are unavailable in this mode, for everyone (the buttons of
 // every person read it), under runtime: empty with isolation off, one entry
 // per refused surface with the surface name and reason the deny body uses.
+// Review of tree K, item 7: one upload limit. The upload limit listed under
+// isolation (services/isolation-surfaces.ts) is the limit the editor routes
+// answer, so the two cannot drift apart.
+test("the upload limit under per-user isolation is the editor's file limit", async () => {
+  const { writeFile: write } = await import("node:fs/promises");
+  const { ISOLATION_UPLOAD_MAX_BYTES } = await import(
+    "./services/isolation-surfaces"
+  );
+  const big = join(allowedRoot, "one-byte-over-the-limit.txt");
+  await write(big, Buffer.alloc(ISOLATION_UPLOAD_MAX_BYTES + 1, 0x61));
+  try {
+    const res = await app.fetch(
+      new Request(
+        "http://deckterm.test/api/files/content?" +
+          new URLSearchParams({ path: big }),
+      ),
+    );
+    expect(res.status).toBe(413);
+    expect(((await res.json()) as any).maxBytes).toBe(ISOLATION_UPLOAD_MAX_BYTES);
+  } finally {
+    await rm(big, { force: true });
+  }
+  const source = await readFile(new URL("./server.ts", import.meta.url), "utf8");
+  expect(source).toContain(
+    "const EDITOR_MAX_FILE_BYTES = ISOLATION_UPLOAD_MAX_BYTES;",
+  );
+});
+
 test("GET /api/foundation/status lists the surfaces unavailable under per-user isolation", async () => {
   const read = async () =>
     json(
