@@ -277,11 +277,11 @@ class AlreadyOwner extends Error {
 
 /** Every value from the database or the settings goes through this before it
  * is printed: control characters (C0, DEL, C1), line and paragraph separators
- * and direction marks become "?", so a stored name cannot forge lines or turn
+ * and direction marks (U+061C among them) become "?", so a stored name cannot forge lines or turn
  * text around; a value longer than 200 characters is cut. */
 function printable(value: string): string {
   const safe = value.replace(
-    /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
+    /[\u0000-\u001f\u007f-\u009f\u061c\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
     "?",
   );
   return safe.length > 200 ? `${safe.slice(0, 200)}…` : safe;
@@ -613,6 +613,11 @@ function report(outcome: Outcome, dryRun: boolean) {
     if (previousLine) out.push(`  - ${previousLine}`);
     out.push(`  - Every sign-in ends: ${sessions} and ${inProgress} now; everyone signs in again.`);
     if (tokenFilePresent) out.push("  - The setup token file is removed: with an owner it can never be used.");
+    if (!targetBefore && (email || displayName)) {
+      out.push(
+        "  - What you gave with --email and --name is stored as typed and shown to administrators (Settings, Users, and --list): check it before --yes.",
+      );
+    }
     out.push("  - One audit row records it (users.owner_transfer).");
   } else {
     out.push(`Done: ${newOwnerName} is now the owner of this DeckTerm server.`);
@@ -630,7 +635,7 @@ function report(outcome: Outcome, dryRun: boolean) {
   }
   for (const record of outcome.otherIssuerRecords) {
     out.push(
-      `Note: this object ID is also recorded for ${record.user ? who(record.user) : printable(record.userId)} under another issuer (${printable(record.issuer)}). With the current sign-in settings that record cannot sign in, so a new person is added. Once the new owner works, disable the old record in Settings, Users.`,
+      `Note: this object ID is also recorded for ${record.user ? who(record.user) : printable(record.userId)} under another issuer (${printable(record.issuer)}). That identity does not sign in with the current settings, so a new person is added. Once the new owner works, look at the old record in Settings, Users and disable it if it is no longer needed.`,
     );
   }
   if (outcome.noCompanySignIn) {

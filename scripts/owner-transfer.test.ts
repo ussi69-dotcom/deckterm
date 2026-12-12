@@ -506,7 +506,7 @@ test("round 2: the same object ID under another issuer is added anyway, and said
   db.query("INSERT INTO auth_identities (id, provider, issuer, provider_subject, user_id, email, created_at, updated_at) VALUES ('ident_rehearsal', 'oidc', ?, ?, 'user_rehearsal', NULL, ?, ?)").run(OLD_ISSUER, `oid:${OID_NEW}`, iso, iso);
   db.close();
   const env = await oidcEnv();
-  const note = `Note: this object ID is also recorded for user_rehearsal (old@example.test) under another issuer (${OLD_ISSUER}). With the current sign-in settings that record cannot sign in, so a new person is added. Once the new owner works, disable the old record in Settings, Users.`;
+  const note = `Note: this object ID is also recorded for user_rehearsal (old@example.test) under another issuer (${OLD_ISSUER}). That identity does not sign in with the current settings, so a new person is added. Once the new owner works, look at the old record in Settings, Users and disable it if it is no longer needed.`;
   const dry = await runTool(stateDir, ["--to-object-id", OID_NEW], env);
   expect(dry.exitCode).toBe(0);
   expect(dry.stdout).toContain(note);
@@ -543,6 +543,8 @@ test("round 2: --email and --name are checked and never repeated, in the dry run
   const dry = await runTool(stateDir, ["--to-object-id", OID_NEW, "--name", secretName], env);
   expect(dry.exitCode).toBe(0);
   expect(dry.stdout).toContain("with the name given on the command line");
+  // The dry run reminds that the value will be stored and shown (re-check of the review).
+  expect(dry.stdout).toContain("is stored as typed and shown to administrators (Settings, Users, and --list): check it before --yes.");
   expect(dry.output).not.toContain(secretName);
   const real = await runTool(stateDir, ["--to-object-id", OID_NEW, "--email", "only@example.test", "--name", secretName, "--yes"], env);
   expect(real.exitCode).toBe(0);
@@ -601,7 +603,7 @@ test("round 2: stored text is made printable: no forged lines, no direction mark
   const db = new Database(join(stateDir, "deckterm.db"));
   const iso = new Date().toISOString();
   db.query("INSERT INTO users (id, email, display_name, role, disabled, created_at, updated_at) VALUES ('user_evil', NULL, ?, 'member', 0, ?, ?)").run(
-    "Eve\n  user_fake: owner, enabled, fake@example.test\u2028x‮y\u0085z\u007f",
+    "Eve\n  user_fake: owner, enabled, fake@example.test\u2028x‮y\u0085z\u007f\u061cw",
     iso,
     iso,
   );
@@ -616,8 +618,8 @@ test("round 2: stored text is made printable: no forged lines, no direction mark
   const lines = run.stdout.trimEnd().split("\n");
   expect(lines).toHaveLength(1 + 5);
   expect(lines.some((line) => line.startsWith("  user_fake"))).toBe(false);
-  expect(run.stdout).toContain("Eve?  user_fake: owner, enabled, fake@example.test?x?y?z?");
-  expect(/[\u2028‮\u0085\u007f]/.test(run.stdout)).toBe(false);
+  expect(run.stdout).toContain("Eve?  user_fake: owner, enabled, fake@example.test?x?y?z??w");
+  expect(/[\u2028‮\u0085\u007f\u061c]/.test(run.stdout)).toBe(false);
   expect(run.stdout).toContain(`  user_long: member, enabled, ${"l".repeat(200)}…; signs in with`);
 
   const dry = await runTool(stateDir, ["--to", "user_evil"]);

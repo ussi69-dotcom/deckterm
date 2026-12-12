@@ -274,8 +274,10 @@ it, set `DECKTERM_STATE_DIR` yourself; the default is `~/.deckterm`).
   direction characters shown as `?` and long values cut, never a session handle, a token or a key.
   It checks `--email` and `--name` and does not repeat them; `--list` shows what was stored.
 - When the object ID is also recorded under another issuer (for example a rehearsal issuer that was
-  replaced by the company's), `--to-object-id` still adds the person and says so; disable the old
-  record in Settings, Users once the new owner works. When company sign-in is on, the command warns
+  replaced by the company's), `--to-object-id` still adds the person and says so; once the new owner
+  works, look at the old record in Settings, Users and disable it if it is no longer needed. What
+  you give with `--email` and `--name` is stored as typed and shown to administrators, so check it
+  in the dry run. When company sign-in is on, the command warns
   if the new owner has no identity under the current issuer, and so could not sign in.
 
 Afterwards: start the service, and the new owner signs in. If the previous owner has left, the new
