@@ -18,6 +18,7 @@ Od 11. prosince 2026 se DeckTerm chystá na sdílený firemní server: víc lid�
 - **Provoz.** `/api/health` hlásí poruchu jen tehdy, když nejde zapisovat do databáze nebo stavové složky nebo chybí pomocník; zastavení služby nechá doběhnout rozdělané požadavky a otevřené stránky se hned připojí znovu; nastavení se kontroluje při startu a špatná hodnota start odmítne jednou větou.
 - **Udělená složka přes odkaz.** Při oddělení uživatelů funguje složka dosažená přes symbolický odkaz jen tehdy, když ten odkaz nemohl podstrčit jiný účet.
 - **Tasks zmrazené.** Dvě opravené chyby; stránka se na úkoly ptá jen při otevřeném panelu.
+- **Méně dotazů na server.** Stránka obnovuje seznam sezení na signál serveru, hned po odpovědi na odeslaný řádek, jinak nejvýš jednou za 5 s při výstupu a jednou za 15 s; při osmi terminálech spouští server pětinu až čtyřiadvacetinu procesů co dřív (`web/telemetry-refresh.js`, měření `tests/measure-polling.ts`).
 - **Kde číst dál:** audit `docs/audits/2026-12-11-project-upgrade.md`, plány `docs/plans/2026-12-12-*.md`, `docs/security-model.md`, `CHANGELOG.md`.
 
 ## 0w. Delta 2026-11-14 — operátorské session v panelu Agents (na `dev`, ne v produkci)

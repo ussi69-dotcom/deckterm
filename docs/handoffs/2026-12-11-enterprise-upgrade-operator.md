@@ -1,14 +1,14 @@
 ---
 status: active
 updated: 2026-12-12
-next: (1) speed-r3: web diff, its tests, commit, tree N, gate, CI, land (Running jobs); (2) look slices 7 and 8 after the owner's clicks; (3) takes lapse 20:52 UTC: re-take the four before 20:45; (4) the queue.
+next: (1) read the three agents' reports as they end (Running jobs), one Codex review for the two limits slices together; (2) look slices 7 and 8 after the owner's clicks; (3) takes lapse 20:52 UTC: re-take the three before 20:45; (4) the queue.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (12 Dec 2026, 18:12 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `4e1f96f` (production since 11:46 UTC). Phase 2: `dev` = `5b0ef68` (tree M landed 18:02 UTC: gate 63 calls with 4,297 tests, CI five jobs green on the tip, e2e 92 of 92; log below the card).
+**Status (12 Dec 2026, 19:00 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `4e1f96f` (production since 11:46 UTC). Phase 2: `dev` = `a81572e` (tree M landed 18:02 UTC, tree N with the page speed-up 18:26 and its fix 18:53 UTC; evidence in the log below the card).
 
 ## Goal in the owner's words (each with its check)
 
@@ -45,11 +45,10 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 Audit folder (briefs, reports, Codex outputs, pictures, rulings): `~/.local/state/deckterm-operator/2026-12-11-audit/`.
 
 - Listener: background task, deadline 20:30 UTC (re-take); restart after every event with `listener.cmd`; it ends at once while an approved proposal is not taken.
-- `speed-r3` (approved `speed-polling`): the agent is done, nothing committed (tree `deckterm_wt/speed-r3`, branch `feature/speed-r3-polling`, report `speed-r3-report.md`); I read the backend diff (fine). Next: web diff, its tests alone, commit, tree N on `dev`, gate (`<scratch>/gate-m.sh <tree> <file>`), CI as `chore/tree-n-check`, land by the recipe below the card, `upkeep done` + `announce` with the before/after numbers. Not security code: no Codex call.
-- Remote check branches to delete: `chore/i14-check`, `chore/s15-check`, `chore/tree-m-check`.
+- Three agents (Opus, high; trees from `dev` `a81572e` under `deckterm_wt/`; each ends with a report in the audit folder and commits nothing): `limits-s11` (`feature/limits-s11-runaway`, brief `_brief-limits-s11.md`: output files bounded, server-wide and per-person terminal caps, a tmux server that does not answer, a slow client; port 4291), `limits-m7` (`feature/limits-m7-per-person`, `_brief-limits-m7.md`: CPU, memory and process limits per person through the root helper's systemd scope; its new isolation cases are unproven until CI), `restore-r2` (`feature/restore-r2-clean-machine`, `_brief-restore-r2.md`: one restore on a clean machine proven by CI). When one ends: read report and diff, run its tests alone, commit, CI as a `chore/*-check` branch (the CI-only cases), one Codex review for the two limits slices together (security code; text only), then a landing tree by the recipe below the card.
 - Look: slice 7 `c5d4a79` and slice 8 (`270ac5c` headings, `b9f45e6` states) on `feature/look-s08-states`; both wait for the owner.
 - Automatic relaunch (`operator-reload`, opted in): hold until 22:50 UTC while agents run (`operator-reload hold --name deckterm-operator --hours <N> --why "<reason>"`); `release` when idle.
-- Proposals taken by me (four): `own-look-direction`, `needs-you-card`, `agent-reports-own-status`, `speed-polling`.
+- Proposals taken by me (three): `own-look-direction`, `needs-you-card`, `agent-reports-own-status`.
 ## Open owner questions
 
 Owner-side steps that wait (removal of the old test install; the promotion's two key steps): below the card, "Owner-side steps".
@@ -58,13 +57,13 @@ Open: 4f99217f (look slice 8, 17:02 UTC, `pictures-look-s08.png`; go recommended
 
 ## Queue
 
-1. Pilot bar left: limits per person (S11, M7), one restore on a clean machine; then M6, M8, M9, S10, S12.
-2. Approved features: `speed-polling` (in work), `agent-reports-own-status`, `needs-you-card` (picture first); look slice 9.
+1. Pilot bar left: limits per person (S11, M7) and one restore on a clean machine (all three run); then M6, M8, M9, S10, S12.
+2. Approved features: `agent-reports-own-status`, `needs-you-card` (picture first); look slice 9.
 3. Security leftovers and older lists: below the card ("Carried items").
 
 ## While waiting
 
-- Write the brief for limits per person (S11 with M7).
+- Write the briefs for M6, M8, M9, S10 and S12 (small slices), and for `agent-reports-own-status`.
 
 ## Command recipes
 
@@ -95,6 +94,8 @@ Security leftovers (queue item 3): git read routes inside the granted folder; th
 
 **Owner-side steps.** He has `sudo ~/.local/bin/deckterm-remove-test-install` (12:09 UTC); once `id -u dtbroker1` no longer answers: unit gate, delete memory note `ovh-old-broker-fixture` and the script. Promotion: he runs `~/.local/bin/deckterm-deploy-keys copy` before, `finish` after; ask about requiring `isolation-e2e` on `main`. Tell him about `DECKTERM_TRUSTED_TEAM=1`; after a promotion paste one image live and confirm a WebSocket attach in the production journal; with isolation on the root helper must be installed again.
 
+
+- **12 Dec 2026, 19:00 UTC. Tree N on `dev` (`a81572e`): the page asks the server far less often (speed R3, approved `speed-polling`).** `a46ac74` landed as `f927cd0` at 18:26 UTC (gate 64 calls, 4,322 tests; CI five jobs green). The e2e run on dev then failed one case, a real defect: the page spent its one output refresh per 5 s on typing echo, so the port badge of a just-started command came up to 5 s late. Fix `da696b5` (a submitted line opens a 3 s window in which its answer refreshes the list once quiet, plus one follow-up 2.5 s after the submit), failing tests first, proven in a headless browser on a private instance (`<scratch>/tab-run.sh <tree>`: port badge 1.5 s before, 0.3 s after), landed as `a81572e` at 18:53 UTC (gate 64 calls, 4,332 tests; CI five jobs green on the tip; 95 browser cases on dev, the failed one included). `upkeep done` + `announce`: `speed-polling`. Lesson: the smoke job in CI does not run `workspace-signals`; a change to when the page polls needs that spec before landing, and it can only run against 4174, so a headless probe on a private instance is the check before the gate. Left open by the agent's `escalate`: the 10,000-line capture per live terminal per poll (needs tests of the prefix comparison first).
 
 - **12 Dec 2026, 18:12 UTC. Tree M on `dev` (`5b0ef68`, fast-forward and restart at 18:02 UTC, pushed after the restart held).** Contents: installer slice 15 (company sign-in profile; `0444cd8`), audit S5 (the audit trail read and exported; `936cd6a`), files R6 (three places where a file could be lost; `c16b264`), ops R2 (health checks, graceful stop, checked settings, failures logged; `a051bd3`), isolation I14 (a granted folder reached through a link; `08df69a`), the Tasks freeze (`7ff07d1`). Codex: reviews of I14, S5, S15, R6 and re-checks of S5, R6, I14; rulings in `rulings-tree-m.md`. Evidence on the tip: gate 63 calls, each 0 fail, 4,297 pass; CI run on `chore/tree-m-check` with unit (4,323 pass), smoke-e2e 32, isolation-e2e 83 of 83 (both link-swap cases by name), fresh-install 21 of 21, fresh-install-signin 21 of 21; private instance probe (`m-run2.sh`); trial start with dev's settings and the settings check on dev's real values (0 problems); probes before and after the restart equal; e2e on dev 89 passed plus `tests/file-data-loss.spec.ts` 3 of 3 on a private instance (that spec refuses 4174 by design). `upkeep done` + `announce`: `files-three-data-losses`, `tasks-what-next`. Milestone note with the picture of the two file dialogs (names masked); status line rewritten. Not proven: the audit screen as the owner sees it through his own sign-in on dev (the local caller has no role: 403 by design); the production settings file against the new settings check (run the doctor on it before the next promotion).
 
