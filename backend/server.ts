@@ -45,6 +45,7 @@ import {
   issueOwnerSessionAfterBootstrap,
   oidcActorFromSession,
   oidcAuthResponseHygiene,
+  readSessionHandle,
   registerOidcAuthRoutes,
   registerOidcSignInRoutes,
   revokeSessionsOfDisabledUser,
@@ -55,6 +56,13 @@ import {
   type OidcSignInClient,
 } from "./services/oidc-routes";
 import { createOidcClient } from "./services/oidc-client";
+import { lookupSession } from "./services/auth-sessions";
+import {
+  createSocketSessions,
+  isTerminalInputMessage,
+  SOCKET_SESSION_SWEEP_MS,
+  type SocketSessions,
+} from "./services/oidc-socket-sessions";
 import {
   collectProcessTreeArgs,
   createLazyOnce,
@@ -555,6 +563,11 @@ type TerminalWsData = {
   // `agents=1` in the socket URL: this page understands the content-free
   // `agents_changed` frame (same opt-in mechanism as `scroll=1`).
   agents?: boolean;
+  // Company sign-in (slice O6): in OIDC mode, the row id of the sign-in
+  // session this socket was opened with (never the handle). Unset in every
+  // other mode, and such a socket is never checked or closed by the sign-in
+  // session code.
+  authSessionId?: string;
 };
 export type WsData = TerminalWsData;
 
@@ -1961,6 +1974,15 @@ let oidcSignInConfig: OidcConfig | null = null;
  * set at the moment it is built (start-up sets it before building the app).
  */
 let oidcHttpGateBuilt = false;
+
+/**
+ * Company sign-in (slice O6, design 5.4): the session gate's clock of the OIDC
+ * app, which terminal sockets use too, and the record of sign-in sessions with
+ * open terminal sockets (made at the first such upgrade; null while there was
+ * none, and always with company sign-in off).
+ */
+let oidcSocketClock: () => Date = () => new Date();
+let oidcSocketSessions: SocketSessions | null = null;
 
 /**
  * Validates the company sign-in settings in `env` and holds the result as
@@ -4947,18 +4969,11 @@ export async function authenticateWebSocketRequest(req: Request): Promise<{
   ownerEmail: string;
   actor?: DeckTermActor;
 }> {
-  // Company sign-in (slice O5b): binding a terminal socket to a sign-in
-  // session is slice O6. Until then a server in OIDC mode refuses every
-  // upgrade here, before any other actor source (Bearer, Cloudflare, tunnel
-  // header, the development actor) is considered.
+  // Company sign-in (slice O6, design 5.4): in OIDC mode the sign-in session
+  // is the only way an upgrade gets an actor. No other actor source (Bearer,
+  // Cloudflare, tunnel header, the development actor) is considered.
   if (oidcSignInConfig || oidcHttpGateBuilt) {
-    return {
-      ok: false,
-      status: 401,
-      message: "signin_websocket_unavailable",
-      ownerId: "",
-      ownerEmail: "",
-    };
+    return authenticateOidcWebSocket(req);
   }
   const bearer = /^Bearer\s+(\S+)$/i.exec(
     req.headers.get("authorization") || "",
@@ -5072,6 +5087,52 @@ export async function authenticateWebSocketRequest(req: Request): Promise<{
     ownerEmail: namespacedActor.actor.email,
     actor: namespacedActor.actor,
   };
+}
+
+/**
+ * Company sign-in (slice O6, design 5.4): the session cookie of the upgrade,
+ * looked up as the HTTP gate looks it up (lookupSession: live, not revoked,
+ * before both expiries, person enabled, same configuration). A waiting session
+ * (no person yet) gets no socket. The actor carries the session's row id,
+ * which the upgrade puts on the socket. The browser boundary's Origin check
+ * has already run.
+ */
+async function authenticateOidcWebSocket(req: Request): Promise<{
+  ok: boolean;
+  status?: number;
+  message?: string;
+  ownerId: string;
+  ownerEmail: string;
+  actor?: DeckTermActor;
+}> {
+  const refused = (status: number, message: string) => ({
+    ok: false,
+    status,
+    message,
+    ownerId: "",
+    ownerEmail: "",
+  });
+  const config = oidcSignInConfig;
+  // A Bearer token is never a credential in this mode, not even beside a
+  // good cookie.
+  if (req.headers.get("authorization")) return refused(401, "signin_required");
+  const handle = readSessionHandle(req.headers.get("cookie"));
+  if (!config || !handle) return refused(401, "signin_required");
+  const db = (await getFoundationState()).db;
+  const check = lookupSession(db, handle, {
+    now: oidcSocketClock(),
+    fingerprint: config.fingerprint,
+  });
+  if (!check.ok) return refused(401, "signin_required");
+  if (check.session.userId === null) return refused(403, "bootstrap_required");
+  oidcSocketSessions ??= createSocketSessions({
+    db,
+    fingerprint: config.fingerprint,
+    idleTimeoutMs: config.sessionIdleMinutes * 60 * 1000,
+    clock: () => oidcSocketClock(),
+  });
+  const actor = oidcActorFromSession(check.session);
+  return { ok: true, ownerId: actor.id, ownerEmail: actor.email, actor };
 }
 
 function appendScrollback(terminalId: string, data: string) {
@@ -6064,7 +6125,11 @@ async function killUserSessions(
   const state = await getFoundationState();
   // Company sign-in (slice O5a): disabling a person also ends their sign-in
   // sessions (none exist with company sign-in off).
-  if (reason === "user_disabled") revokeSessionsOfDisabledUser(state.db, userId);
+  if (reason === "user_disabled") {
+    revokeSessionsOfDisabledUser(state.db, userId);
+    // Slice O6: and closes their sessions' terminal sockets with 4401 now.
+    oidcSocketSessions?.endSessionsOfUser(userId);
+  }
   // Isolation plan I5: the uid whose tmux server scope is stopped is the
   // mapping's recorded uid, read before anything changes here. A caller that
   // changes or removes the mapping row passes the uid it read before that.
@@ -7740,10 +7805,13 @@ export function createWebApp(
         client: options.oidcClient ?? null,
         publishMode: () => process.env.DECKTERM_PUBLISH_MODE,
         beforeSessionInsert: options.oidcBeforeSessionInsert,
+        // Slice O6: sign-out closes the session's terminal sockets at once.
+        sessionEnded: (sessionId) => oidcSocketSessions?.endSession(sessionId),
       }
     : null;
   if (oidcHttp) {
     oidcHttpGateBuilt = true;
+    oidcSocketClock = oidcHttp.clock;
     app.use("/auth/*", oidcAuthResponseHygiene);
     app.use("/api/auth/*", oidcAuthResponseHygiene);
   }
@@ -14803,6 +14871,9 @@ async function startOwnedWebServer(
             lastEventId: Number.isFinite(lastEventId) ? lastEventId : null,
             scroll: socketWantsScrollFrames(url),
             agents: socketWantsAgentsFrames(url),
+            ...(auth.actor?.source === "oidc" && auth.actor.sessionId
+              ? { authSessionId: auth.actor.sessionId }
+              : {}),
           },
         });
         if (success) return undefined;
@@ -14824,6 +14895,17 @@ async function startOwnedWebServer(
 
         if (!term || !sockets) {
           ws.close();
+          return;
+        }
+
+        // Company sign-in (slice O6, design 5.4): added to its session's
+        // list, then the session is checked once more; one that ended since
+        // the upgrade closes the socket (4401) before it does anything.
+        if (
+          data.authSessionId !== undefined &&
+          !oidcSocketSessions?.register(data.authSessionId, ws)
+        ) {
+          if (!oidcSocketSessions) ws.close();
           return;
         }
 
@@ -14936,6 +15018,20 @@ async function startOwnedWebServer(
               );
               return;
             }
+          }
+
+          // Company sign-in (slice O6, design 5.3 and 5.4): nothing is
+          // handled after the session ended (the socket closes with 4401);
+          // only input extends the idle time.
+          if (
+            data.authSessionId !== undefined &&
+            !oidcSocketSessions?.allowMessage(
+              data.authSessionId,
+              ws,
+              isTerminalInputMessage(message),
+            )
+          ) {
+            return;
           }
 
           const term = terminals.get(terminalId);
@@ -15053,6 +15149,9 @@ async function startOwnedWebServer(
       close(ws: ServerWebSocket<WsData>) {
         const data = ws.data;
         socketReconnectState.delete(ws);
+        if (data.authSessionId !== undefined) {
+          oidcSocketSessions?.unregister(data.authSessionId, ws);
+        }
 
         const { terminalId } = data;
         const sockets = terminalSockets.get(terminalId);
@@ -15278,6 +15377,20 @@ async function startOwnedWebServer(
       );
     }, OPERATOR_ALERT_POLL_INTERVAL_MS),
   ];
+  // Company sign-in (slice O6, design 5.4): the backstop for a missed
+  // per-session timer. Only in OIDC mode; it reads only sessions that have
+  // open terminal sockets.
+  if (oidcSignInConfig) {
+    lifecycleTimers.push(
+      setInterval(() => {
+        try {
+          oidcSocketSessions?.sweep();
+        } catch (err) {
+          console.error("[ws] sign-in session sweep failed:", err);
+        }
+      }, SOCKET_SESSION_SWEEP_MS),
+    );
+  }
 
   // B6 retention scheduler (plan D-B6-5): an hourly tick consults the
   // durable `retention_runs` bookkeeping, so cadence survives restarts and a

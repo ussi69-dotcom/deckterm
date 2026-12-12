@@ -474,7 +474,7 @@ test("a waiting session's /api/foundation/status says that bootstrap is needed a
   }
 });
 
-test("WebSocket upgrades in OIDC mode are refused before any other actor source", async () => {
+test("a WebSocket upgrade in OIDC mode gets an actor only from the sign-in session of an admitted person; no other actor source is considered", async () => {
   const authenticate = serverModule.authenticateWebSocketRequest as (req: Request) => Promise<any>;
   const db = openDb();
   let handle = "";
@@ -499,22 +499,30 @@ test("WebSocket upgrades in OIDC mode are refused before any other actor source"
   // development actor. The tunnel mode makes the e-mail header an actor.
   process.env.DECKTERM_PUBLISH_MODE = "cloudflare-tunnel";
   try {
-    const variants: Record<string, string>[] = [
-      {},
-      { cookie: SESSION_COOKIE + "=" + handle },
-      { authorization: "Bearer eyJhbGciOiJSUzI1NiJ9.e30.c2ln" },
-      { "cf-access-jwt-assertion": "eyJhbGciOiJSUzI1NiJ9.e30.c2ln" },
-      { "cf-access-authenticated-user-email": "someone@example.test" },
+    // Since slice O6 the session decides. None of these is the session of an
+    // admitted person, so each is refused; no header of another mode helps.
+    const refused = (status: number, message: string) => ({
+      ok: false,
+      status,
+      message,
+      ownerId: "",
+      ownerEmail: "",
+    });
+    const variants: Array<[Record<string, string>, ReturnType<typeof refused>]> = [
+      [{}, refused(401, "signin_required")],
+      // A session before the first owner exists has no person: no socket.
+      [{ cookie: SESSION_COOKIE + "=" + handle }, refused(403, "bootstrap_required")],
+      [{ authorization: "Bearer eyJhbGciOiJSUzI1NiJ9.e30.c2ln" }, refused(401, "signin_required")],
+      // A Bearer token beside a cookie is refused too.
+      [
+        { cookie: SESSION_COOKIE + "=" + handle, authorization: "Bearer eyJhbGciOiJSUzI1NiJ9.e30.c2ln" },
+        refused(401, "signin_required"),
+      ],
+      [{ "cf-access-jwt-assertion": "eyJhbGciOiJSUzI1NiJ9.e30.c2ln" }, refused(401, "signin_required")],
+      [{ "cf-access-authenticated-user-email": "someone@example.test" }, refused(401, "signin_required")],
     ];
-    for (const headers of variants) {
-      const answer = await authenticate(upgrade(headers));
-      expect(answer).toEqual({
-        ok: false,
-        status: 401,
-        message: "signin_websocket_unavailable",
-        ownerId: "",
-        ownerEmail: "",
-      });
+    for (const [headers, expected] of variants) {
+      expect(await authenticate(upgrade(headers))).toEqual(expected);
     }
   } finally {
     delete process.env.DECKTERM_PUBLISH_MODE;

@@ -411,6 +411,31 @@ export function lookupSession(
   return reason ? { ok: false, reason } : { ok: true, session: mapSession(flags) };
 }
 
+/**
+ * The same check as lookupSession, for a session's row id instead of its
+ * handle (slice O6: a terminal socket carries only the row id, design 5.4).
+ * The same SELECT and the same conditions; changes nothing.
+ */
+export function lookupSessionById(
+  db: Database,
+  sessionId: string,
+  opts: { now: Date; fingerprint: string },
+): SessionCheck {
+  const now = millis(opts.now);
+  const fingerprint = requireFingerprint(opts.fingerprint);
+  if (typeof sessionId !== "string" || sessionId === "") {
+    return { ok: false, reason: "not_found" };
+  }
+  const flags = db
+    .query(`${FLAGS_SELECT} WHERE s.id = $id`)
+    .get({ $id: sessionId, $now: now, $fingerprint: fingerprint }) as
+    | SessionFlags
+    | null;
+  if (!flags) return { ok: false, reason: "not_found" };
+  const reason = endReason(flags);
+  return reason ? { ok: false, reason } : { ok: true, session: mapSession(flags) };
+}
+
 export type TouchResult =
   | Readonly<{ ok: true; idleExpiresAt: number }>
   | Readonly<{ ok: false; reason: AuthSessionEndReason }>;

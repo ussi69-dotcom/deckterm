@@ -127,6 +127,9 @@ export type OidcHttpDeps = Readonly<{
    * before the session is inserted, so a test can change the person in
    * between (design 5.2 step 7). */
   beforeSessionInsert?: () => void | Promise<void>;
+  /** Slice O6: told the row id of a session sign-out just ended, so that its
+   * terminal sockets close at once (design 5.4, 5.5). */
+  sessionEnded?: (sessionId: string) => void;
 }>;
 
 const COOKIE_ATTRIBUTES = "Path=/; HttpOnly; Secure; SameSite=Lax";
@@ -379,6 +382,7 @@ export function registerOidcAuthRoutes(app: Hono, deps: OidcHttpDeps): void {
     const db = await deps.db();
     const now = deps.clock();
     revokeSession(db, session.id, { now, reason: "signed_out" });
+    deps.sessionEnded?.(session.id);
     writeAuditEvent(db, {
       actorUserId: oidcActorFromSession(session).id,
       action: "auth.signout",
