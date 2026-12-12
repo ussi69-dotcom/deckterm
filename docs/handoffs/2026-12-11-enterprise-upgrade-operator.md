@@ -1,14 +1,14 @@
 ---
 status: active
 updated: 2026-12-12
-next: tree G = sign-in O8 (guide and Setup doctor profile; agent done, tree `oidc-o8` uncommitted: test, commit, merge O7's final tip, browser rehearsal by the guide) + installer 13 (agent `a10324259df2ba384` in tree `inst-s13`; security: ONE Codex review); then isolation I9 and the four found gaps; his answers (919c8cc4, bf3954d9, 77444c6f, fb9efbdc); re-take proposals before 12:40 UTC.
+next: (1) tree I = back-merge of `main` + I10 (`cf55d5e`: read its CI, ONE Codex re-check alone) + I11 + installer 13 (one shared review) + I9, ONE combined e2e push; (2) the two proposals taken 11:35 UTC; takes lapse 17:30 UTC; (3) look slice 6 as pictures.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (12 Dec 2026, 09:00 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M and R are its items) is closed. `origin/main` = `b834134` (production, untouched). Phase 2: `dev` = `ba30317` (installer 1-12, isolation I2-I8, sign-in O1-O7 with a development issuer; the tmux format fix), gated (gate 34: 49 calls, 3,485 tests) and green in CI; the Log below the card says what it holds.
+**Status (12 Dec 2026, 12:16 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `4e1f96f`: production since 11:46 UTC (PR #53, the one tmux fix; deploy verified, five sessions kept). Phase 2: `dev` = `dfadacd` (installer 1-12, isolation I2-I8, sign-in O1-O9 with a development issuer, users screen U1, look slices 2-5, the toolbar-mark fix), gate 36 on `25b740c` (50 calls, 3,538 tests), CI green on `dfadacd`. `dev` does not hold `main`'s merge `4e1f96f` yet: back-merge in tree I.
 
 ## Goal in the owner's words (each with its check)
 
@@ -30,11 +30,11 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 - `main` is production: no push or merge to `main` without his word for that one promotion. Never restart `deckterm.service`. Nothing on R9700 or the company server.
 - No Workflow tool. Agent subagents only, `model` ('opus' or 'haiku'; 'sonnet' is blocked until 14 Jan 2027) and `effort` on every call, each prompt ending "Do not call the advisor tool."
 - Phase 2 without asking: installation, multi-user, security. Branch flow `feature/*` to `dev`, validated on 4174, plan document and tests per larger slice. All else waits for his click.
-- Security code: one Codex review and one re-check per change; `codex-budget status` first (12 Dec 07:14 UTC: 4 % of the week). Give Codex the text only and say "do not read the repository".
+- Security code: one Codex review and one re-check per change; `codex-budget status` first (12 Dec 09:45 UTC: 10 % of the week). Give Codex the text only and say "do not read the repository".
 - Interface, logo, motion: pictures first; Codex named for design proposals; no paid image generation.
 - The Slack question about the push key is October bookkeeping, not an open decision.
 - While a weekly sweep unit (`op-upkeep-upgrade-deckterm*`) runs: no e2e suite, no restart of `deckterm-dev.service`. Do not repeat its items.
-- An approved proposal: do exactly what `upkeep take` printed, then `done --say`, `announce`. A take lapses after 6 h: re-taken 06:46 UTC, again before 12:40 UTC.
+- An approved proposal: do exactly what `upkeep take` printed, then `done --say`, `announce`. A take lapses after 6 h: re-taken 11:31 UTC, again before 17:30 UTC.
 - Shared host: nothing heavy beside my gate; tests against 4174 only. Secrets never in a prompt, log or diff.
 - `.omo/` is not mine. `web/preview/`: remove once the look is settled. The guard refuses `git checkout -- <file>`: write files back; leave old worktrees.
 
@@ -44,28 +44,30 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 
 Audit folder (briefs, reports, Codex outputs, pictures): `~/.local/state/deckterm-operator/2026-12-11-audit/`.
 
-- Listener (background task): restart after every event with `listener.cmd`.
-- Tree F landed 08:58 UTC (`dev` = `ba30317`: sign-in O7, installer 12, isolation I8, `scripts/` type check); gate 34; milestone 09:00 UTC; KB synced.
-- Running: installer 13 (agent `a10324259df2ba384`, `_brief-inst-s13.md`; it passes `RELEASE_MANIFEST_SHA256` to the driver; it may hold port 4297). Back, untested by me: sign-in O8 (`oidc-o8-report.md`).
-- Look slices 2 to 5: built, NOT merged (`feature/look-s05-rest`); they wait for bf3954d9 and 77444c6f.
+- Listener (background task): restart after every event with `listener.cmd`; it ends at once while an approved proposal is not taken.
+- OWED from the landings of today (trees G, H, the toolbar fix): KB sync.
+- Look: slices 2-5 and the toolbar-mark fix are on `dev` (12:13 UTC); its three questions acked; milestone 12:15 UTC.
+- Production: no WebSocket attach in its journal since the deploy (seen 12:09 UTC); look again once he opens DeckTerm.
+- Built, NOT landed (detail below the card): I10 (`cf55d5e` pushed 12:11 UTC; ONE re-check owed), I11 and installer 13 (uncommitted, unread), I9 (uncommitted, CI-only).
+- Proposals: nine re-taken 11:31 UTC, two new taken 11:35 UTC (`everyday-defects-2026-12-11`: 16 defects with tests; `replace-hidden-files`: `say-count`; texts: `approved-2026-12-12-*.json`).
 
 ## Open owner questions
 
-Open: fb9efbdc (July test install of the root helper here: `remove` recommended, `update`, `keep`; on `remove` hand him ONE tried root command); 919c8cc4 (the tmux fix to production: `now` recommended, `wait`; on `now` follow "Promotion of the tmux fix" below the card); bf3954d9 (look slice 2: `all` recommended, `green`, `no`); 77444c6f (look slices 3 to 5: `yes` recommended, `no`). Waiting on him: one command, `~/.local/bin/deckterm-deploy-keys copy`, before the next promotion. To carry out: look direction (da6e9d30: yes, in parts, each shown first); `ack` when the first part lands.
-All 15 audit proposals are approved and taken by me (list below the card).
+fb9efbdc (`remove`) acked: he has the one command `sudo ~/.local/bin/deckterm-remove-test-install` (my dry run passed; sent 12:09 UTC). Once `id -u dtbroker1` no longer answers: run the unit gate once, delete the memory note `ovh-old-broker-fixture` and the script. Before the dev promotion he runs `~/.local/bin/deckterm-deploy-keys copy`, after it `finish`; ask then about requiring `isolation-e2e` on `main`.
+All 15 audit proposals and the two of 12 December are approved and taken by me (list below the card).
 
 ## Queue
 
-1. The look in parts (above).
+1. The look: slice 6 (amber and the Accent setting) as pictures first; the blue "Add person" button.
 2. The weekly sweep's list for me (below the card): O13 next.
 3. Admin rule: stop an administrator at other people's home roots (with isolation). The rest is in the promotion checklist.
 4. Company-server plan: read the client address behind the connector (with sign-in's per-address limits); task checks answer at once (with `tasks-what-next`).
-5. Installation (1 to 12 on `dev`; 13 runs, then 14), isolation (I1 to I8 on `dev`; then I9 to I13), sign-in (O1 to O7 on `dev`; O8 back from its agent). Plans: `docs/plans/2026-12-12-*.md`. Then the four gaps found on 12 Dec (Queue in full).
+5. Installation (1-12 on `dev`; 13 built, then 14), isolation (I1-I8 on `dev`; I9-I11 built; I12, I13), sign-in (O1-O9 on `dev`; R4 review owed). Plans: `docs/plans/2026-12-12-*.md`. Then the gaps found on 12 Dec (Queue in full).
 6. Features he approved; the long list and the promotion checklist are below the card.
 
 ## While waiting
 
-- Brief for isolation I9 and for the four found gaps (owner recovery first).
+- Briefs: installer profile for company sign-in; git asked as the person for the Agents panel under isolation.
 
 ## Command recipes
 
@@ -90,11 +92,20 @@ Private instance: memory note `private-instance-recipe`.
 
 <!-- recovery-card-end -->
 
-## Promotion of the tmux fix (question 919c8cc4)
+## Running work in detail (12 Dec 2026, 12:05 UTC)
 
-Ready: branch `fix/tmux-format-literal-main` `2d66aac` = production (`b834134`) plus that one commit; on that tree tsc 0, census 0, unit 0 with 28 of 28 calls at "0 fail"; pushed (CI on `fix/**`). On his `now`: (1) he runs `~/.local/bin/deckterm-deploy-keys copy` (send him the command in the question's thread; the deploy lock needs it once); (2) open a PR from that branch to `main`, wait for its checks, merge; (3) watch `Deploy Main`; (4) verify live as the memory notes `verify-prod-live-after-deploy` and `deploy-candidate-port-zombie-gate` say (current symlink, pid cwd, journal; never curl 4173 through the hook: `bun -e fetch`); (5) `deckterm-deploy-keys finish`; (6) merge `main` back into `dev` so the next dev-to-main PR contains main; (7) `ack` the question, tell him, and that R9700 still needs it (not mine). Never restart `deckterm.service` by hand. On `wait`: `ack`, keep the branch for the next promotion.
+Trees are under `/home/deploy/deckterm_wt/`; briefs `_brief-<name>.md`, reports `<name>-report.md` and Codex outputs are in the audit folder.
 
-## Running work in detail (12 Dec 2026, 04:20 UTC)
+- **Promotion of the tmux fix: done.** PR #53 (`fix/tmux-format-literal-main` `2d66aac`) merged 11:46 UTC as `4e1f96f`; `Deploy Main` green; `prod/current` and the service's working folder are that release; the journal shows five sessions detached and five recovered. `deckterm-deploy-keys copy` and `finish` were not needed (main's old workflow reads the repository secrets); they belong to the dev promotion. Owed: back-merge `origin/main` into tree I (conflicts expected in the tmux-format files and the `test:unit` line; `dev` carries the same fix as another commit). R9700 still lacks the fix (not mine; he was told).
+- **Toolbar fix: landed** (`dfadacd`, 12:13 UTC): `shouldToolbarBrandGiveWay` in `web/toolbar-layout.js`, applied in `syncDesktopToolbarDensity()` (`web/app.js`), style rule `.toolbar[data-brand="hidden"] .toolbar-brand`. Tree `fix-brand` can be removed.
+- **I10** (runtime sync under isolation): `feature/iso-i10-runtime-sync` @ `cf55d5e` (round 3 committed and pushed 12:11 UTC; my run: brokered-runtime-sync 11, broker-exec-limit 8, brokered-sync-pace 6, brokered-tmux-backend 30, tsc 0, scripts 0, census 0; diff read whole). Codex review `codex-review-iso-i10.txt` (5 P1, 2 P2); rulings in `_brief-iso-i10-round3.md` (rejected: the pid-reuse race of the owner check). Owed: read its CI with the e2e case by name, ONE Codex re-check alone, the delivery record with the claim wording ("one sync = three sudo runs per 10 s") and the limits (SIGKILL reaches `sudo` only: a helper child that ignores SIGTERM stays until it ends by itself; follow-up I10b).
+- **I11** (image paste): tree `iso-i11`, branch `feature/iso-i11-image-paste` from `d8274a7`, UNCOMMITTED, unread; report `iso-i11-report.md`. Open point: with isolation off any signed-in identity can still paste into the service folder (fix or record).
+- **Installer 13** (upgrade and rollback): tree `inst-s13`, branch `feature/inst-s13-upgrade-rollback` from `d3f487f`, UNCOMMITTED, unread; report `inst-s13-report.md`. Merge `dev` first and repeat its end-to-end walk (it ran against the pre-final slice-12 driver). Decision pending: a failed attestation refuses even without `--require-attestation` (the agent's safer reading).
+- **I9** (e2e coverage): tree `iso-i09`, UNCOMMITTED (`scripts/isolation-e2e/alice-bob.e2e.test.ts` section 18c, `harness.ts`); CI-only.
+- **Tree I plan:** back-merge of `main`, I10, I11, installer 13, I9. I11 and installer 13 share ONE Codex review; I10's re-check goes alone. ONE combined e2e push of I9+I10+I11, cases read by name. Advisor before the landing.
+- **Follow-ups queued:** "I10b" (pace the agent screen capture under isolation; byte limits for the file helper and the git helper calls; sudo log volume; what a stopped helper child costs the service); the folder picker should not offer other people's home folders; the blue "Add person" button; R4 integrated sign-in review with an `esc()` pass over `web/users-admin.js`.
+
+## Earlier detail (12 Dec 2026, 04:20 to 06:55 UTC; all of it is on `dev`, kept for its records)
 
 Trees are under `/home/deploy/deckterm_wt/`. Briefs and reports are in the audit folder.
 
@@ -260,12 +271,20 @@ Found on 12 Dec 2026 (08:20 UTC) while building sign-in O7/O8, to be sliced; eac
 - 2026-12-12 07:35 UTC: tree E on `dev` (`cafa3ee`, fast-forward at 07:30 UTC). Isolation I7 (`e906827`, protocol 3 required `d350774`, review fixes `670f621`, re-check fix `f7d7bda`): one review (three P1, two P2: four fixed, P1-1 rejected as a stated limit and confirmed by the re-check, one new case from the re-check fixed); CI's Alice-and-Bob suite 70 of 70 with six new restart cases. Sign-in O6 (`b864541`, review fix `dbc27c9`): one review (one P1 fixed, two P2 ruled, both confirmed by the re-check). Installer 11 (`c09d7eb`): version in the health answer, CHANGELOG.md, a release-metadata check in CI. Records and the changelog `cafa3ee`. Gate 33: census 0, `tsc` 0, unit 0, 48 calls "0 fail", 3,405 tests. CI on the merge result (pushed as `feature/integ-2026-12-12-e`): all four jobs green. Browser rehearsal on the merge result: every step ok, the terminal answers after sign-in and is back with its output after sign-out and a new sign-in. Trial start, restart, the same answers on 4174 before and after (the health answer now has `version`). Codex: 4 % of the week used. Decided for him and reported in the 07:31 UTC milestone: protocol 3 required under isolation; the rename limit.
 - 2026-12-12 08:58 UTC: tree F landed (`dev` = `ba30317`): sign-in O7 (`3373a46`: browser side; review with installer 12: the activity minute on two clocks that must agree), installer 12 (`c3d6e4c`: release archive, manifest, release workflow; review and re-check: `RELEASE_MANIFEST_SHA256`, `rsync --chmod=go-w`, stricter builder), isolation I8 (`cd3bbe8`: a brokered attach exit is a detach; a revocation keeps its row; review and re-check: bounded retries, handle generations, marks before the first wait), the type check for `scripts/` (`e313760`) and its step in the release workflow. Gate 34: census 0, tsc 0, typecheck:scripts 0, unit 0, 49 calls "0 fail", 3,485 pass. CI run on `ba30317`: four jobs green; isolation-e2e 71 pass (the attach-exit case and six restart cases by name). Rehearsal on tree F: every step ok incl. 9c (the request after a key is marked; three background requests after an idle minute, none marked). Doctor 0, trial start ok, no sweep unit, probes before and after identical, one session recovered. Codex outputs: `codex-review-inst-s12-o7.txt`, `codex-recheck-inst-s12-o7.txt`, `codex-review-iso-i08.txt`, `codex-recheck-iso-i08.txt`. Advisor consulted before the landing (three merged-tree checks and the header step came from it).
 - 2026-12-12 08:45 UTC: a stray DeckTerm of the installer-11 agent (port 4293, tree `inst-s11`, started 07:00) was found and stopped with SIGTERM; installer 13's agent holds 4297 for its own scratch install. CI on `dev` `94550ed` had failed once in isolation-e2e (a `kill-server; new-session` race in the test, fixed with I8) and passed on re-run; one run failed at `apt-get update` (a third-party source answered 403) and passed on re-run.
+- 2026-12-12 11:30 UTC: tree G landed (`dev` = `1843018`): sign-in O8 (guide and doctor profile) and O9 (owner transfer; a used-up setup token says so), users screen U1 (accounts and folders in Settings), CI "Install tmux" hardening, and the state-lock test helpers keep their lease. Gate 35: 50 calls "0 fail", 3,523 pass. CI: four jobs green, isolation-e2e 71 pass. Rehearsal: every step ok. Milestone with the Users picture sent 11:31 UTC.
+- 2026-12-12 11:46 UTC: the tmux fix is in production on his word (919c8cc4 `now`): PR #53 merged as `4e1f96f`, `Deploy Main` green, release folder and service working folder verified, five sessions kept. Advisor consulted before it (card rewrite first, review count, host quiet during the deploy, back-merge into the next tree).
+- 2026-12-12 11:52 UTC: tree H landed (`dev` = `25b740c`): look slices 2 to 5 on his answers (bf3954d9 `all`, 77444c6f `yes`). Gate 36: 50 calls "0 fail", 3,538 pass. CI: four jobs green. Of the seven e2e specs one case failed (`navigation-surface.spec.ts:378`).
+- 2026-12-12 12:13 UTC: that case was the logo's toolbar mark (30px; the same result with the old stylesheets served by a route), not slices 2 to 5. Fix `dfadacd` landed: the mark gives way when the tab strip is under its reserve. CI four jobs green; e2e navigation-surface, workspace-pane-ux and ide-shell-smoke 26 of 26 on 4174. Three look questions acked; milestone 12:15 UTC; pinned status line rewritten. Temp remote branches `feature/integ-2026-12-12-g` and `-h` deleted.
+- 2026-12-12 12:09 UTC: fb9efbdc (`remove`): the July test install is larger than the question named (helper files, sudo rule, config, tmpfiles entry, log, 53 capture folders, three accounts `dtbroker1`, `dtalice`, `dtbob`, group `deckterm-users`); neither DeckTerm service uses it. One command written (`~/.local/bin/deckterm-remove-test-install`: checks first, stops on anything unexpected), tried as a dry run under sudo, handed to him in Slack with the two extra accounts named.
 
 ## Traps
+
+- **A shell command the safety check cannot resolve waits for a person** (12 Dec, 85 minutes lost 09:53 to 11:18 UTC on a `grep`; installer 13's agent lost 2 hours on an `rm -rf "$D"`): never put text that looks like `${...}` into a shell command, never `rm -rf` a shell variable. Search with a fixed string from a file or in JavaScript; remove a scratch folder by its literal path. Say so in every agent brief.
 
 - A secret the owner must save (told by `myclaude-operator`, 12 Dec 2026): hand him the one line `~/.claude/bin/save-secret <service> <VARIABLE>` (hidden prompt, `~/.config/<service>/env` mode 600, prints the length only); check with `save-secret --check <service> <VARIABLE>`. No helper of my own, no pasted value, never read the env file.
 
 - The owner's message carried a picture: his frontier-model credit, 30 % used, period ends 16 Dec 2026. It explains "pojdme bomby"; it is not a task.
+- `git rev-parse --short` takes ONE revision; with two it fails and an `&&` chain after it never runs (12 Dec: a landing script restarted dev without having merged).
 - `systemctl --user` needs `XDG_RUNTIME_DIR=/run/user/1001`; the operators' units are system units (`systemctl list-units 'op-*'`).
 - A background agent "ovh-operator stuck-task unblock" (blocked since 9 Nov) has this folder as its cwd; it writes nothing.
 - `upkeep propose` refuses a button label over 40 characters and a `yes` line over 160; the host asks 15 questions a day across all scopes.
