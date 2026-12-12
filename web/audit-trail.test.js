@@ -321,3 +321,14 @@ test("the controller shows a refusal as a sentence and keeps no rows", async () 
   await controller.exportAs("jsonl");
   expect(host.textContent).toContain("Your DeckTerm role does not allow this. Ask the DeckTerm owner.");
 });
+
+
+// M8: the busy export and an unrecorded change are the server's sentences,
+// not "could not be loaded".
+test("describeAuditError explains the busy export and the other shared refusals", () => {
+  expect(describeAuditError({ reason: "export_busy" })).toBe(
+    "An export is already running. Wait until it has finished, then try again.",
+  );
+  expect(describeAuditError({ reason: "user_disabled" })).toContain("turned off");
+  expect(describeAuditError({ reason: "identity_conflict" })).toContain("Settings, Users");
+});

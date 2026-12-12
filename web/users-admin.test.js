@@ -1387,3 +1387,30 @@ test("the Settings search box says what it searches on the Users tab and goes ba
   // Set before the Users tab returns early, so every tab sets its own label.
   expect(labelAt).toBeLessThan(body.indexOf("this.renderUsersPanel()"));
 });
+
+
+// M8: the people screen never shows a reason code as it is.
+test("describeUsersError: the shared refusals explain identity, disabled and owner refusals", () => {
+  const { describeUsersError } = require("./users-admin.js");
+  expect(describeUsersError("identity_conflict")).toContain("Settings, Users");
+  expect(describeUsersError("owner_immutable")).toBe(
+    "The DeckTerm owner's own account cannot be changed or turned off.",
+  );
+  expect(describeUsersError("user_disabled")).toContain("turned off");
+  // A code nobody explained yet: one plain sentence, not the code.
+  const unknown = describeUsersError("reactivate_refused");
+  expect(unknown).not.toContain("reactivate_refused");
+  expect(unknown).toContain("Try again");
+  // A sentence stays as it is.
+  expect(describeUsersError("The person was not found.")).toBe("The person was not found.");
+});
+
+test("sessionErrorText: a refusal reads as a sentence, a bare HTTP failure without its code", () => {
+  const { sessionErrorText } = require("./users-admin.js");
+  expect(sessionErrorText("session_gone")).toBe("This session has already ended.");
+  expect(sessionErrorText("missing_role")).toBe(
+    "Your DeckTerm role does not allow this. Ask the DeckTerm owner.",
+  );
+  expect(sessionErrorText("request_failed_403")).toBe("Could not load or end the session. Try again.");
+  expect(sessionErrorText("terminal_session_not_found")).toContain("Reload the page");
+});
