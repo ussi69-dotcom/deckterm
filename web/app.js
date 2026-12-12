@@ -4151,9 +4151,14 @@ class GitManager {
             (r) => r.json(),
           );
       if (stale()) return;
-      // Status paths are relative to the repository's top folder; see
-      // statusAbsPath().
-      this.state.root = gitStatusRoot(statusData);
+      // Status paths are relative to the repository's top folder git named,
+      // also when the path calls cannot start there; see statusAbsPath().
+      this.state.root = gitStatusTop(statusData);
+      // The server could not tell where the path calls belong: no file place
+      // is built from a guessed folder until a status without the flag.
+      this.state.rootUnknown = gitStatusRootUnknown(statusData);
+      // The file history asks only once the status of this folder is known.
+      this.state.statusCwd = cwd;
 
       if (statusData.error) {
         this.renderStatusFailure(statusData, cwd);
@@ -4480,9 +4485,9 @@ class GitManager {
         }
 
         if (action?.classList.contains("git-file-open")) {
-          window.terminalManager?.openFileInEditor?.(
-            this.statusAbsPath(el.dataset.path),
-          );
+          const abs = this.statusAbsPath(el.dataset.path);
+          if (!abs) notifyGitTopUnknown();
+          else window.terminalManager?.openFileInEditor?.(abs);
           return;
         }
 
@@ -4759,6 +4764,10 @@ class GitManager {
   async resolveConflict(path, mode) {
     const cwd = this.state.cwd || this.currentCwd;
     const abs = this.statusAbsPath(path);
+    if (!abs) {
+      notifyGitTopUnknown();
+      return { ok: false, error: GIT_TOP_UNKNOWN_NOTICE };
+    }
     try {
       const getRes = await fetch(
         `/api/files/content?path=${encodeURIComponent(abs)}`,
@@ -4998,10 +5007,13 @@ class GitManager {
   }
 
   // The file path of a path the status listed: joined to the repository's
-  // top folder, which git status paths are relative to (gitStatusFilePath in
-  // git-scm.js), or to the panel's folder when that top is not known.
+  // top folder git named, which git status paths are relative to
+  // (gitTopFilePath in git-scm.js), or to the panel's folder when that top is
+  // not known. The file routes decide whether the person may open it. null
+  // when the status could not tell the top folder (rootUnknown): no guess.
   statusAbsPath(relPath) {
-    return gitStatusFilePath(
+    if (this.state.rootUnknown) return null;
+    return gitTopFilePath(
       this.state.cwd || this.currentCwd || "",
       relPath,
       this.state.root,
@@ -5016,6 +5028,10 @@ class GitManager {
     if (source.kind === "empty") return "";
     if (source.kind === "worktree") {
       const abs = this.statusAbsPath(relPath);
+      if (!abs) {
+        notifyGitTopUnknown();
+        return null;
+      }
       const res = await fetch(
         `/api/files/content?path=${encodeURIComponent(abs)}`,
       );
@@ -5122,6 +5138,14 @@ class GitManager {
       return;
     }
 
+    // The status could not tell the top folder: say so in place, ask nothing.
+    if (this.state.rootUnknown) {
+      this.state.timelineEntries = [];
+      this.state.timelinePath = null;
+      container.innerHTML = `<p class="muted centered">${this.escapeHtml(GIT_TOP_UNKNOWN_NOTICE)}</p>`;
+      return;
+    }
+
     container.innerHTML = '<p class="muted centered">Loading history…</p>';
     try {
       const cwd = this.state.cwd || this.currentCwd;
@@ -5129,7 +5153,7 @@ class GitManager {
       const res = await fetch(`/api/git/log?${params.toString()}`);
       const data = await res.json();
       if (data.error) {
-        container.innerHTML = `<p class="error">${this.escapeHtml(data.error)}</p>`;
+        container.innerHTML = `<p class="error">${this.escapeHtml(formatGitError(data, "Git log failed"))}</p>`;
         return;
       }
       const entries = window.GitTimeline.buildTimelineEntries(data.commits);
@@ -15216,14 +15240,24 @@ class TerminalManager {
     }
   }
 
-  // The repository's top folder for a git panel folder, from the shared status
-  // cache (fetched once when absent); null when unknown. A diff tab's relPath
-  // is a status path, relative to that top folder.
+  // The repository's top folder git named for a git panel folder, from the
+  // shared status cache (fetched once when absent); null when unknown. A diff
+  // tab's relPath is a status path, relative to that top folder.
   async gitRepoRoot(cwd) {
     try {
-      return gitStatusRoot(await this.gitStatusStore?.getStatus?.(cwd));
+      return gitStatusTop(await this.gitStatusStore?.getStatus?.(cwd));
     } catch {
       return null;
+    }
+  }
+
+  // True when the cached status of a git panel folder says the server could
+  // not tell where its paths belong (rootUnknown): no file place is built.
+  async gitRepoRootUnknown(cwd) {
+    try {
+      return gitStatusRootUnknown(await this.gitStatusStore?.getStatus?.(cwd));
+    } catch {
+      return false;
     }
   }
 
@@ -15241,7 +15275,11 @@ class TerminalManager {
       return typeof data.content === "string" ? data.content : "";
     };
     const worktree = async () => {
-      const abs = gitStatusFilePath(cwd, relPath, await this.gitRepoRoot(cwd));
+      if (await this.gitRepoRootUnknown(cwd)) {
+        notifyGitTopUnknown();
+        return "";
+      }
+      const abs = gitTopFilePath(cwd, relPath, await this.gitRepoRoot(cwd));
       const res = await fetch(
         `/api/files/content?path=${encodeURIComponent(abs)}`,
       );
@@ -15372,8 +15410,10 @@ class TerminalManager {
         `/api/git/show?${new URLSearchParams({ cwd, commit, path: r.relPath }).toString()}`,
       );
     const fileProbe = async () => {
+      // No guessed place: keep the tab; opening it says git is busy.
+      if (await this.gitRepoRootUnknown(cwd)) return true;
       const root = await this.gitRepoRoot(cwd);
-      const abs = gitStatusFilePath(cwd, r.relPath, root);
+      const abs = gitTopFilePath(cwd, r.relPath, root);
       return probe(`/api/files/content?path=${encodeURIComponent(abs)}`);
     };
 

@@ -520,3 +520,32 @@ test("row click does nothing when terminalManager has no openDiffTab", async () 
   }).not.toThrow();
   ctl.unmount();
 });
+
+// ── A refused file history says why ──
+
+test("a file history the server refuses shows its reason instead of an empty list", async () => {
+  const message =
+    "This folder is inside a repository whose top folder cannot be used from here (it lies outside the folder you have access to, belongs to another repository, or the server's root helper is older than this release). Open the Git panel in the repository's top folder.";
+  const fetchStub = async () => ({
+    ok: false,
+    status: 409,
+    json: async () => ({
+      error: "Git log failed",
+      reason: "git_top_unavailable",
+      message,
+    }),
+  });
+  const { ctl, container } = makeController({
+    fetchImpl: fetchStub,
+    path: "a.txt",
+  });
+  ctl.mount(container);
+  await new Promise((r) => setTimeout(r, 20));
+  const root = container._children[0];
+  expect(root.innerHTML).toContain("Git log failed");
+  expect(root.innerHTML).toContain(
+    "Open the Git panel in the repository&#39;s top folder.",
+  );
+  expect(root.innerHTML).not.toContain("No history");
+  ctl.unmount();
+});

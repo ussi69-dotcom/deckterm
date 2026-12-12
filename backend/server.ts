@@ -14762,7 +14762,9 @@ export function createWebApp(
       // server spells it (gitStatusRoot), which the page compares with its
       // own folder, not git's real path. Otherwise it is git's top folder
       // line, also read through the one-flag form under a root helper older
-      // than this release, for the explorer colours.
+      // than this release, for the explorer colours and for the page, which
+      // builds a status path's file place from it and lets the file routes
+      // refuse a place outside the granted folder.
       let root: string | null = null;
       let rootInGrant = false;
       try {
@@ -15183,6 +15185,18 @@ export function createWebApp(
 
     if (path && (path.startsWith("/") || path.includes(".."))) {
       return c.json({ error: "Invalid path" }, 400);
+    }
+
+    // A file's history names the file as git status does, from the
+    // repository's top folder (the page sends that path), so it starts where
+    // the panel's path calls start (gitCwdAtTop, the same decision) and is
+    // refused with the same reason when that folder cannot be used. The
+    // history of the whole repository is the same wherever git starts, so it
+    // stays in the asked folder.
+    if (path) {
+      const logAt = await gitCwdAtTop(g.git);
+      if (!logAt) return gitTopRefusal(c, "Git log failed");
+      g.git = logAt;
     }
 
     try {
