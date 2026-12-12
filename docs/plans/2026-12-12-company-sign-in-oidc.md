@@ -427,3 +427,79 @@ produces an `oidc` actor until slice O5, and a complete configuration still refu
   - When a session ends between the token check and the write, bootstrap is refused after the token was used
     up: the administrator prints a new token. O8 says so in the guide.
   - In OIDC mode `getCurrentActor` must produce only `oidc` actors.
+
+
+### Slice O5 with review R3 (12 December 2026)
+
+Company sign-in now works end to end over HTTP: a browser is sent to the issuer, comes back and gets a session,
+or a plain page that says why not. The readiness switch (`OIDC_SIGN_IN_READY`) is on, so a server with a
+complete configuration starts. Terminal connections are refused in this mode until slice O6 binds them to a
+session, so the mode is not yet usable for work. No server sets these settings.
+
+- **O5a** (`a8ff8a8`): `backend/services/oidc-routes.ts` holds the session gate (before every route and the
+  static handler), the session cookie (`__Host-deckterm_session`), `/api/auth/me` and
+  `/api/auth/logout`. In OIDC mode the actor comes only from the session row the gate found. Disabling a
+  person ends their sessions; start-up ends sessions of another configuration. Decided here: OIDC mode is fixed
+  when the app is built (like the Cloudflare Access middleware); the activity header must have the value `1`;
+  the owner's new session after bootstrap keeps the absolute expiry of the sign-in it replaces; `/assets/*`
+  needs no session; the status answer no longer echoes the session row id.
+- **O5b** (`084164c`): `/auth/login`, `/auth/callback`, `/auth/signed-out`, the limits
+  (`backend/services/signin-limits.ts`), the pages (`web/signin.html`, `web/signin.js`, the server-rendered
+  "not invited", "too many attempts", "busy" and "signed out" pages), sign-out with the issuer's sign-out
+  address, and the wiring of the O2 client at start-up. Decided here: before the first owner exists a
+  successful sign-in always lands on the setup token form; `/styles.css`, `/signin.html` and `/signin.js`
+  need no session; `return_to` is kept only when it is printable ASCII; the minute of a limit starts with the
+  first request it counts; the token form sets the request marker itself; a person waiting for bootstrap sees
+  the roots by id only, with no folder path and no token path. Three existing tests changed to the new truth
+  (the server now imports the client; a complete configuration starts; the start-up test checks a healthy
+  child and no key material in its output), and `backend/foundation-oidc-users.test.ts` now uses real
+  sessions.
+- **Review R3** (one independent review, text only: four P1, four P2; fixes in `a09eacd`, each with a test
+  that failed before; one re-check).
+  - Fixed and confirmed by the re-check: a sign-in refused because 1,000 are in progress now leaves a deny row;
+    every start WITHOUT company sign-in ends every sign-in session and deletes every sign-in in progress, so
+    none comes back when sign-in is switched on again with the same configuration (design 7.1 keeps its manual
+    step for "at once"); a person waiting for bootstrap reaches exactly `/api/auth/logout`,
+    `/api/bootstrap` and `/api/foundation/status`; the setup token request names its own origin; each
+    route has its own shared allowance when the table of addresses is full.
+  - Fixed: a sign-in in progress is taken only when both the browser's cookie and the state of the answer
+    match, so another tab's answer or a made-up callback address no longer ends it.
+  - Ruled, not fixed further. The issuer's code and state stay in the address of the "not invited" page when
+    its script does not run: that page must be a direct answer (the person's name and object ID are never put
+    in a URL or stored), the code there is already used, and it was never usable without the verifier kept on
+    the server and the client's certificate; invariant I5 is about tokens. A rate-limited callback, where the
+    code is still unused, now redirects to the sign-in page, and the script cleans the address where it runs.
+    Two smaller points go to the backlog: a second sign-in started in another tab during the half second of a
+    callback loses its cookie (the person is signed in by the first; design 5.2 step 7 deletes the cookie),
+    and a sign-out's audit row is written after the sign-out, not in one transaction with it (so is every
+    audit row in the product).
+- **Development issuer** (`73afef4`): `scripts/oidc-dev-issuer.ts` is a small stand-in for the company
+  issuer, for a rehearsal on one machine: it listens on loopback only, lists two test people to choose from,
+  and prints the settings DeckTerm needs. It is a development tool and refuses to bind any other address.
+- **Browser rehearsal** (12 December 2026, a private instance beside the development issuer, a real browser):
+  eight steps, all passed, run before and after the page change below. No session opens the issuer's page; the
+  first person gets the setup token form; the token makes them the owner and opens DeckTerm; sign-out goes
+  through the issuer and ends on the signed-out page; a second person gets the "not invited" page with their
+  object ID and has no session; the sign-in page turns a reason code into a sentence; the 21st sign-in start
+  in a minute is refused; the owner signs in again without the form. DeckTerm's log had no warning or error
+  line. Seen and expected: the terminal of a new owner says "Reconnecting" until O6, and the app has no
+  sign-out control until O7.
+- **Page change after the rehearsal:** on the "not invited" page the object ID has a line of its own (it was cut
+  in the middle), one click selects all of it, and a failed copy is said beside the Copy button, which keeps its
+  name. Looked at in the browser at desktop width and at two phone widths.
+- **Checks:** `foundation-oidc-signin` 27 pass, `foundation-oidc-http` 14, `foundation-oidc-users` 8,
+  `auth-sessions-state` 14, `signin-limits` 5, `oidc-client` 52, `oidc-config` 36,
+  `startup-failure` 18, `ws-auth-boundary` 2, `web/signin` 8, `oidc-dev-issuer` 12; `tsc` 0 and the
+  test census 0 on the branch merged with `dev`.
+- **Known limits:** the limits live in memory and a restart forgets them; the "suppressed" audit row of a
+  minute is written when the next sign-in request arrives; signing in again leaves the browser's older session
+  valid on the server until it expires or is signed out.
+- **For the next slices:**
+  - O6 replaces the refusal at the top of `authenticateWebSocketRequest` with the session binding (read the
+    session cookie, the same lookup as HTTP, refuse a waiting session, carry the session row id on the
+    socket), keeps it before every other actor source, and closes the sockets of a session ended by sign-out
+    or disable with 4401.
+  - O7 adds the activity header and the "your sign-in has ended" handling to the app, and a sign-out control
+    that follows the `redirect` the sign-out answer names.
+  - O8 tells the operator of the reverse proxy not to log query strings on `/auth/callback`, and describes
+    the development issuer for a browser rehearsal.
