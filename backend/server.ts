@@ -2128,6 +2128,7 @@ async function applyIsolationDecisions(
     // reach the same row (re-check of the review).
     if (getTerminalSession(db, row.id)?.status !== "active") return;
     markTerminalSessionEnded(db, row.id);
+    rowsKeptForRevocation.delete(row.id);
     result.ended++;
     writeAuditEvent(db, {
       actorUserId: row.actor_user_id,
@@ -6565,6 +6566,17 @@ async function killTmuxSessionIfLast(
  * Shared by `killOwnedTerminalsFor`'s sweep loop and the post-registration
  * single-terminal kill on a disable race (Fix 2, POST /api/terminals).
  */
+/**
+ * Isolation plan slice I8 (round 2): ids of terminals whose row a revocation
+ * keeps until its broker stop is proven (killSingleTerminal with keepRow).
+ * The attach client that revocation kills then exits; that exit must not end
+ * the row (finalizeTerminalExit skips only the row write for these ids). An
+ * id leaves the set when its row's owner ends the row
+ * (endRecordedBrokeredSessionsFor, stopRefusedBrokeredUnit, the adoption
+ * decision's endRow) or when a new handle registers under it.
+ */
+const rowsKeptForRevocation = new Set<string>();
+
 async function killSingleTerminal(
   state: FoundationState,
   term: Terminal,
@@ -6573,6 +6585,7 @@ async function killSingleTerminal(
   // caller, which ends it only after the broker stop is proven.
   opts: { keepRow?: boolean } = {},
 ): Promise<void> {
+  if (opts.keepRow) rowsKeptForRevocation.add(term.id);
   if (!opts.keepRow) {
     try {
       markTerminalSessionEnded(state.db, term.id);
@@ -6645,6 +6658,7 @@ async function stopRefusedBrokeredUnit(
     // Hardening H1-3: the row is ended only now, after the proven stop.
     try {
       markTerminalSessionEnded(state.db, term.id);
+      rowsKeptForRevocation.delete(term.id);
     } catch (err) {
       debug(`[revocation] markTerminalSessionEnded failed for ${term.id}`, err);
     }
@@ -7001,6 +7015,7 @@ async function endRecordedBrokeredSessionsFor(
     let marked = false;
     try {
       markTerminalSessionEnded(state.db, row.id);
+      rowsKeptForRevocation.delete(row.id);
       marked = true;
       ended++;
     } catch (err) {
@@ -7916,9 +7931,13 @@ async function createManagedTerminal({
       `Terminal ${id}${activeSessionName ? ` (tmux: ${activeSessionName})` : ""} exited: code=${exitCode}, signal=${signalCode}`,
     );
     closeTerminalSockets(id, JSON.stringify({ type: "exit", code: exitCode }));
-    getFoundationState()
-      .then((state) => markTerminalSessionEnded(state.db, id))
-      .catch((err) => debug("Failed to mark terminal session ended:", err));
+    // Isolation plan slice I8 (round 2): a row a revocation keeps until its
+    // stop is proven is ended by that revocation, not by this exit.
+    if (!rowsKeptForRevocation.has(id)) {
+      getFoundationState()
+        .then((state) => markTerminalSessionEnded(state.db, id))
+        .catch((err) => debug("Failed to mark terminal session ended:", err));
+    }
     notifyTerminalExit(ownerId, id);
     removeTerminalState(id);
     forgetTmuxReattach(id);
@@ -7957,28 +7976,50 @@ async function createManagedTerminal({
     // Deploy detach, not a real terminal exit: the shutdown routine already
     // closed the sockets and (raw mode only) persisted ended synchronously.
     if (shutdownInProgress) return;
-    // Legacy tmux: the PTY is a `tmux attach-session` client, and its exit is
-    // not proof the session ended — detach-client, a stray or child-first
-    // kill, or the OOM killer all leave the pane running. Probe before any
-    // DB write; only a session proven missing is a terminal exit. Raw and
-    // brokered terminals, and linked views (a second client on another
-    // terminal's session, which restore cannot re-attach), keep the direct
-    // path.
+    // tmux: the PTY is a `tmux attach-session` client, and its exit is not
+    // proof the session ended — detach-client, a stray or child-first kill,
+    // or the OOM killer all leave the pane running. Probe before any DB
+    // write; only a session proven missing is a terminal exit. Raw terminals,
+    // and linked views (a second client on another terminal's session, which
+    // restore cannot re-attach), keep the direct path.
     const probedSessionName = activeSessionName;
     const reattachable =
       TMUX_BACKEND &&
-      !exec &&
       probedSessionName !== undefined &&
       probedSessionName ===
         buildTmuxSessionName({
           namespace: TMUX_SESSION_NAMESPACE,
           terminalId: id,
         });
-    if (!reattachable || !tmuxTerminalBackend) {
+    if (!reattachable) {
       finalizeTerminalExit(exitCode, signalCode);
       return;
     }
-    const probe = tmuxTerminalBackend.sessionLiveness(probedSessionName);
+    let probe: Promise<TmuxSessionLiveness>;
+    if (exec) {
+      // Isolation plan slice I8 (design 5.6): a brokered session is probed
+      // only through its own account's backend (the account this attach ran
+      // as), never on the shared tmux server. "missing" is proven absence
+      // there; no answer, a timeout or a failed probe is "unknown", which
+      // detaches. The re-attach goes through restoreRecordedTmuxSession,
+      // whose brokered branch judges the row again by the adoption decision
+      // and counts the attach as a create in flight of its person. With
+      // isolation off a brokered handle keeps the direct path.
+      if (!isOsIsolationEnabled(process.env)) {
+        finalizeTerminalExit(exitCode, signalCode);
+        return;
+      }
+      probe = brokeredTmuxCache
+        .get(exec)
+        .sessionLiveness(probedSessionName)
+        .catch((): TmuxSessionLiveness => "unknown");
+    } else {
+      if (!tmuxTerminalBackend) {
+        finalizeTerminalExit(exitCode, signalCode);
+        return;
+      }
+      probe = tmuxTerminalBackend.sessionLiveness(probedSessionName);
+    }
     void Promise.all([probe, handleSettled])
       .then(([liveness]) => {
         if (shutdownInProgress) return;
@@ -8136,6 +8177,9 @@ async function createManagedTerminal({
 
   terminals.set(id, managedTerminal);
   registered = true;
+  // A row kept by a failed revocation stop and restored later: this handle's
+  // real exit must end it again.
+  rowsKeptForRevocation.delete(id);
   if (pipeResume) tmuxPipeResume.delete(id);
   getTerminalSockets(id);
   markHandleSettled();
