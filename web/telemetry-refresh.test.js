@@ -4,10 +4,15 @@ import { join } from "node:path";
 import {
   FALLBACK_POLL_MS,
   HIDDEN_POLL_MS,
+  INTERACTIVE_MAX_WAIT_MS,
+  INTERACTIVE_MIN_GAP_MS,
   NO_SIGNAL_POLL_MS,
   OUTPUT_REFRESH_DELAY_MS,
   OUTPUT_REFRESH_MIN_GAP_MS,
+  SUBMIT_ANSWER_WINDOW_MS,
+  SUBMIT_FOLLOW_UP_MS,
   applyTelemetryRows,
+  isSubmittingInput,
   createTelemetryRefreshScheduler,
 } from "./telemetry-refresh.js";
 
@@ -208,6 +213,137 @@ test("one poll redraws the tabs once, not once per terminal", () => {
   expect(renders).toBe(1);
 });
 
+// Output that answers a line the person just submitted (Enter, Ctrl-C):
+// the folder after "cd", the port a just-started server printed, a command
+// that is now running. The page must not sit out the 5 s gap for it.
+test("output that answers a submitted line refreshes as soon as it goes quiet", () => {
+  const h = harness();
+  // A refresh 2 s ago: plain output would now wait 3 more seconds.
+  h.advance(2_000);
+  h.scheduler.onSubmit();
+  h.scheduler.onOutput();
+  h.advance(OUTPUT_REFRESH_DELAY_MS - 1);
+  expect(h.state.starts).toHaveLength(0);
+  h.advance(1);
+  expect(h.state.starts).toHaveLength(1);
+});
+
+test("the answer's refresh replaces a refresh that plain output had waiting", () => {
+  const h = harness();
+  h.advance(1_000);
+  // Typing echo: plain output, a refresh waits for the 5 s gap.
+  h.scheduler.onOutput();
+  expect(h.scheduler.hasPendingOutputRefresh()).toBe(true);
+  h.advance(500);
+  h.scheduler.onSubmit();
+  const submittedAt = h.now();
+  h.scheduler.onOutput();
+  h.advance(OUTPUT_REFRESH_DELAY_MS);
+  expect(h.state.starts).toEqual([submittedAt + OUTPUT_REFRESH_DELAY_MS]);
+  // The replaced wait does not fire: the only later refresh is the one
+  // every submitted line gets.
+  h.advance(OUTPUT_REFRESH_MIN_GAP_MS);
+  expect(h.state.starts).toEqual([
+    submittedAt + OUTPUT_REFRESH_DELAY_MS,
+    submittedAt + SUBMIT_FOLLOW_UP_MS,
+  ]);
+});
+
+test("a submitted line gets one more refresh after the server's own sampling", () => {
+  const h = harness();
+  h.advance(OUTPUT_REFRESH_MIN_GAP_MS);
+  h.scheduler.onSubmit();
+  const submittedAt = h.now();
+  // No output at all (a silent command): the follow-up still comes.
+  h.advance(SUBMIT_FOLLOW_UP_MS - 1);
+  expect(h.state.starts).toEqual([]);
+  h.advance(1);
+  expect(h.state.starts).toEqual([submittedAt + SUBMIT_FOLLOW_UP_MS]);
+});
+
+test("lines submitted in quick succession share one follow-up refresh", () => {
+  const h = harness();
+  h.advance(OUTPUT_REFRESH_MIN_GAP_MS);
+  for (let i = 0; i < 3; i++) {
+    h.scheduler.onSubmit();
+    h.advance(100);
+  }
+  h.advance(SUBMIT_FOLLOW_UP_MS);
+  expect(h.state.starts).toHaveLength(1);
+  h.scheduler.onSubmit();
+  h.scheduler.stop();
+  h.advance(SUBMIT_FOLLOW_UP_MS);
+  expect(h.state.starts).toHaveLength(1);
+});
+
+test("an answer that keeps printing is refreshed after at most one second", () => {
+  const h = harness();
+  h.advance(OUTPUT_REFRESH_MIN_GAP_MS);
+  h.scheduler.onSubmit();
+  const submittedAt = h.now();
+  // A chunk every 100 ms: the output never goes quiet for 150 ms.
+  for (let i = 0; i < 20; i++) {
+    h.scheduler.onOutput();
+    h.advance(100);
+  }
+  expect(h.state.starts.length).toBeGreaterThanOrEqual(1);
+  expect(h.state.starts[0] - submittedAt).toBeLessThanOrEqual(
+    INTERACTIVE_MAX_WAIT_MS,
+  );
+  for (let i = 1; i < h.state.starts.length; i++) {
+    expect(h.state.starts[i] - h.state.starts[i - 1]).toBeGreaterThanOrEqual(
+      INTERACTIVE_MIN_GAP_MS,
+    );
+  }
+});
+
+test("an answer's refresh keeps one second from the last refresh", () => {
+  const h = harness();
+  const lastRefresh = h.now();
+  h.advance(300);
+  h.scheduler.onSubmit();
+  h.scheduler.onOutput();
+  h.advance(OUTPUT_REFRESH_DELAY_MS);
+  expect(h.state.starts).toHaveLength(0);
+  h.advance(INTERACTIVE_MIN_GAP_MS - 300 - OUTPUT_REFRESH_DELAY_MS);
+  expect(h.state.starts).toEqual([lastRefresh + INTERACTIVE_MIN_GAP_MS]);
+});
+
+test("after the answer window, output is back to one refresh per 5 s", () => {
+  const h = harness();
+  h.scheduler.onSubmit();
+  h.advance(SUBMIT_ANSWER_WINDOW_MS + 1);
+  // One burst a second for a minute, nothing submitted.
+  const before = h.state.starts.length;
+  for (let second = 0; second < 60; second++) {
+    h.scheduler.onOutput();
+    h.advance(1_000);
+  }
+  expect(h.state.starts.length - before).toBeLessThanOrEqual(13);
+});
+
+test("a hidden page does not refresh for an answer either", () => {
+  const h = harness({ hidden: true });
+  h.scheduler.onSubmit();
+  h.scheduler.onOutput();
+  h.advance(5_000);
+  expect(h.state.starts).toEqual([]);
+});
+
+test("only input that submits or interrupts counts, not typing", () => {
+  expect(isSubmittingInput("\r")).toBe(true);
+  expect(isSubmittingInput("ls -la\r")).toBe(true);
+  expect(isSubmittingInput("\n")).toBe(true);
+  expect(isSubmittingInput("\x03")).toBe(true);
+  expect(isSubmittingInput("\x04")).toBe(true);
+  expect(isSubmittingInput("\x1a")).toBe(true);
+  expect(isSubmittingInput("a")).toBe(false);
+  expect(isSubmittingInput("cd /tmp")).toBe(false);
+  expect(isSubmittingInput("\x1b[A")).toBe(false);
+  expect(isSubmittingInput("")).toBe(false);
+  expect(isSubmittingInput(undefined)).toBe(false);
+});
+
 // The page wiring in app.js (no browser here): output and the signal go
 // through the scheduler, and the poll applies its rows without a redraw per
 // terminal.
@@ -219,6 +355,16 @@ test("app.js hands output and the change signal to the scheduler", () => {
   expect(app.match(/this\.noteTerminalOutput\(\);/g)?.length).toBe(2);
   expect(app).toContain("this.telemetryScheduler.onSignal()");
   expect(app).toContain("this.telemetryScheduler.refreshDone()");
+});
+
+test("app.js tells the scheduler about every input a terminal socket takes", () => {
+  // One funnel: ReconnectingWebSocket.sendInput reports the input, sent or
+  // queued, and both places that open a terminal socket pass it on.
+  const start = app.indexOf("  sendInput(data) {");
+  const body = app.slice(start, app.indexOf("\n  flushQueuedInput(", start));
+  expect(body).toContain("this.callbacks.onInput?.(data)");
+  expect(app.match(/onInput: \(data\) => this\.noteTerminalInput\(data\),/g)?.length).toBe(2);
+  expect(app).toContain("this.telemetryScheduler.onSubmit()");
 });
 
 test("the poll applies rows with render: false and redraws once", () => {
