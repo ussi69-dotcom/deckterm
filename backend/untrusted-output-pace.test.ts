@@ -272,3 +272,98 @@ test("forged agent-done markers in a loop start one process-list read at a time,
   await Bun.sleep(80);
   expect(forwarded).toEqual(["claude"]);
 });
+
+test("a marker for another agent that arrives before the later look does not cost the real agent its edge", async () => {
+  type Term = { id: string };
+  const term: Term = { id: "t4" };
+  let reads = 0;
+  // First look: a helper of claude is still on its way out. Before the later
+  // look a program prints the marker for codex. At the later look the helper
+  // is gone.
+  const trees: string[][] = [
+    ["bash", "node /usr/local/bin/claude --resume"],
+    ["bash"],
+  ];
+  const forwarded: string[] = [];
+  const gate = createAgentDoneGate<Term>({
+    readProcessTree: async () => {
+      reads += 1;
+      return trees.length > 1 ? trees.shift()! : trees[0];
+    },
+    forward: (_term, agentName) => forwarded.push(agentName),
+    spacingMs: 30,
+  });
+  gate.edge(term, "claude");
+  await Bun.sleep(5);
+  gate.edge(term, "codex");
+  await Bun.sleep(120);
+  expect(forwarded.filter((name) => name === "claude")).toEqual(["claude"]);
+  // claude's later look and codex's first look share one read.
+  expect(reads).toBe(2);
+});
+
+test("two agent names that wait for the same round cost one read of the process list", async () => {
+  type Term = { id: string };
+  const term: Term = { id: "t5" };
+  let reads = 0;
+  const forwarded: string[] = [];
+  const gate = createAgentDoneGate<Term>({
+    readProcessTree: async () => {
+      reads += 1;
+      await Bun.sleep(5);
+      return ["bash"];
+    },
+    forward: (_term, agentName) => forwarded.push(agentName),
+    spacingMs: 30,
+  });
+  // The first edge starts a read at once; the next two arrive while it runs
+  // and wait together for the next round.
+  gate.edge(term, "codex");
+  gate.edge(term, "claude");
+  gate.edge(term, "codex");
+  await Bun.sleep(120);
+  expect(reads).toBe(2);
+  expect(forwarded).toEqual(["codex", "claude", "codex"]);
+});
+
+test("agent-done markers of several names printed in a loop still start at most one read per spacing", async () => {
+  type Term = { id: string };
+  const term: Term = { id: "t6" };
+  const spacingMs = 25;
+  const readStarts: number[] = [];
+  const forwarded: string[] = [];
+  const gate = createAgentDoneGate<Term>({
+    readProcessTree: async () => {
+      readStarts.push(Date.now());
+      await Bun.sleep(2);
+      // Both agents still run: every marker here is forged.
+      return [
+        "bash",
+        "node /usr/local/bin/claude --resume",
+        "node /usr/local/bin/codex",
+      ];
+    },
+    forward: (_term, agentName) => forwarded.push(agentName),
+    spacingMs,
+  });
+  const names = ["claude", "codex"] as const;
+  const start = Date.now();
+  for (let i = 0; i < 100; i++) {
+    gate.edge(term, names[i % 2]);
+    await Bun.sleep(2);
+  }
+  const loopMs = Date.now() - start;
+  // Let the rounds the loop left behind finish.
+  await Bun.sleep(spacingMs * 4);
+  expect(forwarded).toEqual([]);
+  // The loop and the two later looks it may leave behind.
+  expect(readStarts.length).toBeLessThanOrEqual(
+    Math.ceil(loopMs / spacingMs) + 3,
+  );
+  for (let i = 1; i < readStarts.length; i++) {
+    // A timer may fire a millisecond early; never a whole spacing early.
+    expect(readStarts[i] - readStarts[i - 1]).toBeGreaterThanOrEqual(
+      spacingMs - 2,
+    );
+  }
+});
