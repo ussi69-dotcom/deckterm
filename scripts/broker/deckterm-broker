@@ -20,7 +20,6 @@
 
 import argparse
 import ctypes
-import errno
 import fcntl
 import grp
 import json
@@ -648,85 +647,26 @@ def _lstat_component_owned(path, uid, mode):
     return st
 
 
-def _socket_dir_at(parent_fd, name, path, pw):
-    """Create-or-adopt one socket-dir component `name` beneath the open handle
-    `parent_fd`, and return an open handle on it. Every step works on a handle,
-    never on a path: mkdir and open are relative to the parent handle, the open
-    refuses a symlink (O_NOFOLLOW) or a non-directory (O_DIRECTORY), and the
-    checks, chown and chmod apply to the opened handle. A link swapped in after
-    the mkdir therefore makes the open fail instead of redirecting the chown and
-    chmod. A component this call created must still be owned by the broker and
-    empty when reopened; an existing one must be the mapped user's own 0700
-    directory."""
-    created = True
-    try:
-        os.mkdir(name, 0o700, dir_fd=parent_fd)
-    except FileExistsError:
-        created = False
-    except OSError as exc:
-        die("socket_path_unsafe: %s cannot be created (%s)" % (path, exc))
-    try:
-        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                     dir_fd=parent_fd)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            die("socket_path_unsafe: %s is a symlink" % path)
-        if exc.errno == errno.ENOTDIR:
-            die("socket_path_unsafe: %s not a real dir" % path)
-        die("socket_path_unsafe: %s missing (%s)" % (path, exc))
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISDIR(st.st_mode):
-            die("socket_path_unsafe: %s not a real dir" % path)
-        if created:
-            # Freshly made by this call: it is ours and empty. Anything else
-            # was swapped in after the mkdir and is not handed over.
-            if st.st_uid != os.geteuid() or os.listdir(fd):
-                die("socket_path_unsafe: %s replaced after create (uid=%d)"
-                    % (path, st.st_uid))
-            os.fchown(fd, pw.pw_uid, pw.pw_gid)
-            os.fchmod(fd, 0o700)
-        else:
-            if st.st_uid != pw.pw_uid:
-                die("socket_path_unsafe: %s not owned by uid %d (uid=%d)"
-                    % (path, pw.pw_uid, st.st_uid))
-            if stat.S_IMODE(st.st_mode) != 0o700:
-                die("socket_path_unsafe: %s mode=%o expected %o"
-                    % (path, stat.S_IMODE(st.st_mode), 0o700))
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
-
-
-def ensure_socket_dirs(pw):
+def ensure_socket_dirs_as_user(pw):
     """For a server-spawning op (new-session/start-server), create the socket
-    dirs if absent then verify. Root creates ~/.deckterm[/tmux] when missing and
-    hands them to the mapped user 0700 (equivalent to the design's post-drop
-    create-as-user, without a second drop); an existing component is verified
-    user-owned 0700 non-symlink. The home is user-writable, so nothing here acts
-    on a path: the home is opened O_NOFOLLOW and verified on its handle (a real
-    directory owned by the mapped uid), and each component is created, opened,
-    verified, chowned and chmodded relative to its parent's handle."""
-    try:
-        home_fd = os.open(pw.pw_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except OSError as exc:
-        die("socket_path_unsafe: home %s not a real dir (%s)" % (pw.pw_dir, exc))
-    base_fd = None
-    try:
-        hst = os.fstat(home_fd)
-        if not stat.S_ISDIR(hst.st_mode):
-            die("socket_path_unsafe: home %s not a real dir" % pw.pw_dir)
-        if hst.st_uid != pw.pw_uid:
-            die("socket_path_unsafe: home %s not owned by uid %d (uid=%d)"
-                % (pw.pw_dir, pw.pw_uid, hst.st_uid))
-        base = os.path.join(pw.pw_dir, ".deckterm")
-        base_fd = _socket_dir_at(home_fd, ".deckterm", base, pw)
-        os.close(_socket_dir_at(base_fd, "tmux", os.path.join(base, "tmux"), pw))
-    finally:
-        if base_fd is not None:
-            os.close(base_fd)
-        os.close(home_fd)
+    dirs ~/.deckterm and ~/.deckterm/tmux 0700 when missing, then verify each
+    (not a symlink, owned by the mapped uid, mode exactly 0700) — else refuse
+    socket_path_unsafe (design §3.5 / inv 10).
+
+    Runs ONLY in __drop, after assert_dropped_identity: the process is already
+    the mapped user with no capability left, so nothing here is privileged. A
+    component the user swaps for a link can at most redirect the user's own
+    mkdir, which the kernel checks against the user's own permissions; the
+    lstat verification then refuses it before tmux is started."""
+    base = os.path.join(pw.pw_dir, ".deckterm")
+    for path in (base, os.path.join(base, "tmux")):
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            die("socket_path_unsafe: %s cannot be created (%s)" % (path, exc))
+        _lstat_component_owned(path, pw.pw_uid, 0o700)
 
 
 def assert_socket_dirs_safe(pw):
@@ -1218,14 +1158,14 @@ def do_spawn(cfg, args, is_exec):
         unit = "deckterm-%s.scope" % args.session
 
     # tmux socket-path safety (design §3.5, inv 10): the socket lives in the
-    # (untrusted) user's home. The server-starting op ensures+verifies the dirs;
-    # every connect (control op OR a new-session joining an existing server)
-    # verifies the dirs AND that the socket is a real user-owned socket, not a
-    # planted symlink/file redirecting the client to a foreign server.
+    # (untrusted) user's home. The server-starting op makes no folder here as
+    # root: it flags the drop record, and __drop creates+verifies the dirs as the
+    # user after the privilege drop (ensure_socket_dirs_as_user). Every connect
+    # (control op OR a new-session joining an existing server) verifies the dirs
+    # AND that the socket is a real user-owned socket, not a planted symlink/file
+    # redirecting the client to a foreign server.
     if kind == "tmux":
-        if starts_server:
-            ensure_socket_dirs(pw)
-        else:
+        if not starts_server:
             assert_socket_dirs_safe(pw)
             assert_socket_type_safe(user_socket_path(cfg, pw))
         # A new-session (first or subsequent) always provisions its own capture
@@ -1271,6 +1211,8 @@ def do_spawn(cfg, args, is_exec):
             child_env.pop("LINES", None)
     else:
         child_env = build_child_env(cfg, pw, args.cols, args.rows)
+    if kind == "tmux" and starts_server:
+        record_extra["ensure_socket_dirs"] = True
     token = write_drop_record(
         cfg, args.session, unit, pw, args.gid, groups, cwd, argv, child_env,
         profile.get("nofile"), extra=record_extra,
@@ -1402,6 +1344,11 @@ def do_drop(cfg, token):
     # allow re-escalation, and an unexpected supplementary group would widen
     # reach beyond what eligibility validated.
     assert_dropped_identity(uid, gid, want_groups)
+
+    # tmux server start: create+verify the socket dirs AS THE USER, now that no
+    # privilege is left (design §3.5). The re-resolved identity's home is used.
+    if record.get("ensure_socket_dirs"):
+        ensure_socket_dirs_as_user(pw_now)
 
     # rlimits from the record's profile were applied via scope properties where
     # possible; apply NOFILE here (scopes don't take Limit*).
