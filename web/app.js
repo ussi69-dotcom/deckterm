@@ -693,12 +693,15 @@ class ReconnectingWebSocket {
           return;
         }
         if (data.type === "terminal_ended") {
-          // Someone else (an administrator) ended this session; the server
-          // closes the socket right after this frame.
+          // Someone else ended this session (`by`: an administrator or
+          // another person); the server closes the socket right after this.
           window.ToastService?.show?.({
-            key: "terminal-ended-by-administrator",
+            key: "terminal-ended-by-someone-else",
             kind: "warning",
-            title: "An administrator ended this session.",
+            title:
+              data.by === "administrator"
+                ? "An administrator ended this session."
+                : "Another person ended this session.",
           });
           this.intentionallyClosed = true;
           this.awaitingReconnectReady = false;

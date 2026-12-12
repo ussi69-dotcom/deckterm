@@ -10555,7 +10555,15 @@ export function createWebApp() {
     if (!endedBySomeoneElse) forgetAgentResumeOnUserClose(state.db, term);
     closeTerminalSockets(
       id,
-      endedBySomeoneElse ? terminalEndedFrame() : undefined,
+      endedBySomeoneElse
+        ? terminalEndedFrame(
+            ["owner", "admin"].includes(
+              getFoundationUserById(state.db, access.ownerId)?.role ?? "",
+            )
+              ? "administrator"
+              : "another-person",
+          )
+        : undefined,
     );
     removeTerminalState(id);
     await killTmuxSessionIfLast(term.sessionName, undefined, term.backend);

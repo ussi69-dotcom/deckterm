@@ -176,11 +176,21 @@ test("evaluateAdminPolicyCheck: ok at zero, warning naming both counts otherwise
 // ---------------------------------------------------------------------------
 
 test("terminalEndedFrame: names the administrator and nothing else", () => {
-  const frame = terminalEndedFrame();
+  const frame = terminalEndedFrame("administrator");
   expect(typeof frame).toBe("string");
   const parsed = JSON.parse(frame);
   expect(parsed).toEqual({ type: "terminal_ended", by: "administrator" });
   expect(Object.keys(parsed).sort()).toEqual(["by", "type"]);
+});
+
+test("terminalEndedFrame: names another person when the caller is not an administrator, and nothing else", () => {
+  const parsed = JSON.parse(terminalEndedFrame("another-person"));
+  expect(parsed).toEqual({ type: "terminal_ended", by: "another-person" });
+  expect(Object.keys(parsed).sort()).toEqual(["by", "type"]);
+  // Anything else never reaches the frame as written.
+  expect(
+    JSON.parse(terminalEndedFrame("SECRET-free-text" as never)).by,
+  ).toBe("another-person");
 });
 
 // ---------------------------------------------------------------------------
@@ -292,6 +302,22 @@ test("serializeSessionForAdmin: folder is the allowed root's name, never the pat
   expect(folderOf("/srv")).toBe("home");
   expect(folderOf("/elsewhere/private")).toBeNull();
   expect(folderOf("")).toBeNull();
+
+  // A root's name is carried only as a plain label: no slash, no backslash,
+  // at most 64 characters (the filesystem root is named "/").
+  const labelOf = (name: string) =>
+    serializeSessionForAdmin(richTerminal({ cwd: "/data/x" }) as never, {
+      ownerId: "member_1",
+      person: null,
+      roots: [{ name, path: "/data" }],
+      attached: false,
+    }).folder;
+  expect(labelOf("/")).toBeNull();
+  expect(labelOf("srv/data")).toBeNull();
+  expect(labelOf("C:\\data")).toBeNull();
+  expect(labelOf("a".repeat(65))).toBeNull();
+  expect(labelOf("a".repeat(64))).toBe("a".repeat(64));
+  expect(labelOf("data")).toBe("data");
 });
 
 test("serializeSessionForAdmin: status is working, needs-you, idle or null", () => {

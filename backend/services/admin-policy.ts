@@ -7,6 +7,7 @@
 
 import type { Database } from "bun:sqlite";
 import type { DoctorCheck } from "../onboarding-doctor";
+import type { AgentName } from "../telemetry";
 
 /** A live terminal as the server holds it: only its id and owner are read. */
 export type LiveTerminalRef = { id: string; ownerId: string };
@@ -160,10 +161,16 @@ export function evaluateAdminPolicyCheck(input: {
   };
 }
 
+export type TerminalEndedBy = "administrator" | "another-person";
+
 /** The socket frame a person's sockets get when someone else ends their
- *  session: it names the administrator and nothing else. */
-export function terminalEndedFrame(): string {
-  return JSON.stringify({ type: "terminal_ended", by: "administrator" });
+ *  session: it says whether that was an administrator (role owner or admin)
+ *  or another person, and nothing else. */
+export function terminalEndedFrame(by: TerminalEndedBy): string {
+  return JSON.stringify({
+    type: "terminal_ended",
+    by: by === "administrator" ? "administrator" : "another-person",
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -208,7 +215,23 @@ export type AdminSessionRow = {
 };
 
 const MINUTE_MS = 60_000;
-const AGENT_NAME_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
+// The agent names the server can ever set on a terminal: telemetry.ts
+// `AgentName` ("codex" | "claude"), produced by `normalizeAgentName` (shell
+// integration agent markers) and `RECOVERED_AGENT_CMD_PATTERNS` (process
+// table). The `satisfies` keeps this list inside that type.
+const ADMIN_LIST_AGENT_NAMES: ReadonlyArray<string> = [
+  "claude",
+  "codex",
+] as const satisfies ReadonlyArray<AgentName>;
+// A root's name is shown only as a plain label (never a path).
+const ROOT_LABEL_MAX_CHARS = 64;
+
+function plainRootLabel(name: unknown): string | null {
+  if (typeof name !== "string" || !name) return null;
+  if (name.length > ROOT_LABEL_MAX_CHARS) return null;
+  if (name.includes("/") || name.includes("\\")) return null;
+  return name;
+}
 
 function adminSessionStatus(
   source: AdminSessionSource,
@@ -241,7 +264,7 @@ function adminSessionFolder(
       best = { name: root.name, path: base };
     }
   }
-  return best ? best.name : null;
+  return best ? plainRootLabel(best.name) : null;
 }
 
 function finiteOrZero(value: unknown): number {
@@ -262,7 +285,8 @@ export function serializeSessionForAdmin(
     finiteOrZero(term.lastOutputAt),
   );
   const agentName =
-    typeof term.agentName === "string" && AGENT_NAME_PATTERN.test(term.agentName)
+    typeof term.agentName === "string" &&
+    ADMIN_LIST_AGENT_NAMES.includes(term.agentName)
       ? term.agentName
       : null;
   return {
