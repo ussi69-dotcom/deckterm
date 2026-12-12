@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -328,4 +328,209 @@ test("names the Bun version this release pins in .bun-version, and warns when an
   expect(bunVersionVerdict("1.3.4", "1.3.5").status).toBe("warning");
   expect(bunVersionVerdict("1.3.5", "1.3.5").status).toBe("ok");
   expect(bunVersionVerdict("1.3.5", null).status).toBe("warning");
+});
+
+// --- --unit: the unit's own settings (doctor follow-up to installer slice 9) --
+// A stand-in systemctl on the doctor's own PATH answers like
+// `systemctl --user show <unit> -p ...`, and records every call. No test
+// reaches the real systemctl: the stand-in comes first on PATH, and the
+// "systemctl missing" case runs with a PATH that has no systemctl at all.
+
+const UNIT = "deckterm-test.service";
+
+async function fakeSystemctl(box: Awaited<ReturnType<typeof sandbox>>, answer: string, exitCode = 0) {
+  const calls = join(box.root, "systemctl-calls");
+  const answerFile = join(box.root, "systemctl-answer");
+  await writeFile(answerFile, answer);
+  await fakeTool(
+    box.bin,
+    "systemctl",
+    [
+      `printf '%s\\n' "$*" >> '${calls}'`,
+      `[ "$1" = "--user" ] && [ "$2" = "show" ] || exit 64`,
+      `[ ${exitCode} -eq 0 ] || { echo "Failed to connect to bus: No medium found" >&2; exit ${exitCode}; }`,
+      `if [ "$3" = "${UNIT}" ]; then cat '${answerFile}'; else printf 'LoadState=not-found\\nNoNewPrivileges=no\\n'; fi`,
+    ].join("\n"),
+  );
+  return calls;
+}
+
+function unitAnswer({ environment = "", files = [] as string[], noNewPrivileges = "no" } = {}) {
+  return [
+    `NoNewPrivileges=${noNewPrivileges}`,
+    `Environment=${environment}`,
+    ...files.map((path) => `EnvironmentFiles=${path} (ignore_errors=no)`),
+    "LoadState=loaded",
+    "",
+  ].join("\n");
+}
+
+const verdictLines = (output: string) => output.split("\n").filter((line) => /^(OK|WARN|FAIL): /.test(line));
+
+test("--unit: a unit that sets the runtime environment and the bypass gives the verdict the file would give with them in it", async () => {
+  const box = await sandbox();
+  const envFile = join(box.root, "settings.env");
+  await writeFile(envFile, settings(box, []));
+  const calls = await fakeSystemctl(
+    box,
+    unitAnswer({ environment: "DECKTERM_RUNTIME_ENV=development DECKTERM_LEGACY_NO_BOOTSTRAP=1", files: [envFile] }),
+  );
+
+  const fileOnly = await runDoctor(box, [envFile]);
+  expect(failLines(fileOnly.stdout)).toContainEqual(expect.stringMatching(/^FAIL: DECKTERM_PUBLISH_MODE: No sign-in source/));
+
+  const withUnit = await runDoctor(box, [envFile, "--unit", UNIT]);
+  expect(withUnit.stdout.split("\n")[0]).toBe(`DeckTerm doctor: read the settings file ${envFile} and the systemd user unit ${UNIT}`);
+  expect(withUnit.stdout).toContain("unit_settings=DECKTERM_LEGACY_NO_BOOTSTRAP,DECKTERM_RUNTIME_ENV");
+  expect(failLines(withUnit.stdout)).toEqual([]);
+  expect(withUnit.exitCode).toBe(0);
+  expect((await Bun.file(calls).text()).trim()).toBe(
+    `--user show ${UNIT} -p LoadState -p Environment -p EnvironmentFiles -p NoNewPrivileges`,
+  );
+
+  // The same verdicts as with both settings in the file itself.
+  const inFile = join(box.root, "in-file.env");
+  await writeFile(inFile, settings(box, ["DECKTERM_RUNTIME_ENV=development", "DECKTERM_LEGACY_NO_BOOTSTRAP=1"]));
+  const both = await runDoctor(box, [inFile]);
+  expect(verdictLines(withUnit.stdout)).toEqual(verdictLines(both.stdout));
+});
+
+test("--unit: when the unit and the settings file set the same name, the file wins, as systemd's EnvironmentFile= does", async () => {
+  const box = await sandbox();
+  const envFile = join(box.root, "settings.env");
+  await writeFile(envFile, settings(box, []));
+  await fakeSystemctl(box, unitAnswer({ environment: "PORT=4299 DECKTERM_RUNTIME_ENV=development", files: [envFile] }));
+  const run = await runDoctor(box, [envFile, "--unit", UNIT]);
+  expect(run.stdout).toContain("port=4291");
+  expect(run.stdout).not.toContain("port=4299");
+  expect(run.stdout).toContain("settings_file_wins=PORT");
+  // A name only the unit sets is used.
+  expect(failLines(run.stdout)).toEqual([]);
+});
+
+test("--unit with no settings file: the unit's one EnvironmentFile= is the settings file", async () => {
+  const box = await sandbox();
+  const envFile = join(box.root, "from-unit.env");
+  await writeFile(envFile, settings(box, ["DECKTERM_RUNTIME_ENV=development"]));
+  await fakeSystemctl(box, unitAnswer({ files: [envFile] }));
+  const run = await runDoctor(box, ["--unit", UNIT]);
+  expect(run.stdout).toContain(`settings_file=${envFile}`);
+  expect(run.exitCode).toBe(0);
+});
+
+test("--unit: an unknown unit is one FAIL line and the rest of the doctor runs on the file alone", async () => {
+  const box = await sandbox();
+  const envFile = join(box.root, "settings.env");
+  await writeFile(envFile, settings(box, ["DECKTERM_RUNTIME_ENV=development"]));
+  await fakeSystemctl(box, unitAnswer());
+  const run = await runDoctor(box, [envFile, "--unit", "no-such-unit"]);
+  const fails = failLines(run.stdout);
+  expect(fails).toHaveLength(1);
+  expect(fails[0]).toContain("unit no-such-unit.service does not exist");
+  expect(run.stdout).toContain(".bun-version");
+  expect(run.stdout).toContain("state_folder=from DECKTERM_STATE_DIR");
+  expect(run.exitCode).toBe(1);
+});
+
+test("--unit: a user manager that cannot be reached is one FAIL line, and the doctor goes on", async () => {
+  const box = await sandbox();
+  const envFile = join(box.root, "settings.env");
+  await writeFile(envFile, settings(box, ["DECKTERM_RUNTIME_ENV=development"]));
+  await fakeSystemctl(box, "", 1);
+  const run = await runDoctor(box, [envFile, "--unit", UNIT]);
+  const fails = failLines(run.stdout);
+  expect(fails).toHaveLength(1);
+  expect(fails[0]).toContain("systemd user manager could not be reached");
+  expect(run.stdout).toContain(".bun-version");
+});
+
+test("--unit: systemctl missing is one FAIL line, and the doctor goes on", async () => {
+  const box = await sandbox();
+  // A PATH with no systemctl at all: only the stand-ins the wrapper needs.
+  for (const tool of ["bash", "dirname"]) {
+    const found = Bun.which(tool, { PATH: "/usr/bin:/bin" });
+    if (!found) throw new Error(`${tool} not found`);
+    await symlink(found, join(box.bin, tool));
+  }
+  const envFile = join(box.root, "settings.env");
+  await writeFile(envFile, settings(box, ["DECKTERM_RUNTIME_ENV=development"]));
+  const run = await runDoctor(box, [envFile, "--unit", UNIT], { PATH: `${box.bin}:${BUN_DIR}` });
+  const fails = failLines(run.stdout);
+  expect(fails).toHaveLength(1);
+  expect(fails[0]).toContain("systemctl is not on the doctor's PATH");
+  expect(run.stdout).toContain(".bun-version");
+});
+
+test("--unit: a hostile unit name is refused before anything runs", async () => {
+  const box = await sandbox();
+  const marker = join(box.root, "pwned");
+  const envFile = join(box.root, "settings.env");
+  await writeFile(envFile, settings(box, ["DECKTERM_RUNTIME_ENV=development"]));
+  const calls = await fakeSystemctl(box, unitAnswer());
+  for (const name of [`x;touch ${marker}`, `$(touch ${marker})`, "--host=elsewhere", "../unit", "a b", "x\\x2d"]) {
+    const run = await runDoctor(box, [envFile, "--unit", name]);
+    expect(run.exitCode).toBe(2);
+    expect(run.stderr).toContain("the unit name was refused");
+    expect(run.stdout).toBe("");
+  }
+  expect(await Bun.file(calls).exists()).toBe(false);
+  expect(await Bun.file(marker).exists()).toBe(false);
+});
+
+test("--unit: an Environment answer that runs over several lines is a warning, and none of its values are used", async () => {
+  const box = await sandbox();
+  const envFile = join(box.root, "settings.env");
+  await writeFile(envFile, settings(box, []));
+  await fakeSystemctl(box, "LoadState=loaded\nEnvironment=DECKTERM_RUNTIME_ENV=development A=two\nlines\nNoNewPrivileges=no\n");
+  const run = await runDoctor(box, [envFile, "--unit", UNIT]);
+  expect(run.stdout).toMatch(/^WARN: the Environment= answer of unit deckterm-test\.service could not be read exactly/m);
+  expect(failLines(run.stdout)).toContainEqual(expect.stringMatching(/^FAIL: DECKTERM_PUBLISH_MODE: No sign-in source/));
+});
+
+test("--unit: a tmux found only through the PATH the unit sets is not run (review rule B1)", async () => {
+  const box = await sandbox();
+  const marker = join(box.root, "ran");
+  const unitBin = join(box.root, "unit-bin");
+  await mkdir(unitBin);
+  await fakeTool(unitBin, "tmux", `touch ${marker}; echo "tmux 3.8"`);
+  const envFile = join(box.root, "settings.env");
+  await writeFile(envFile, settings(box, ["DECKTERM_RUNTIME_ENV=development", "TMUX_BACKEND=1", `ALLOWED_FILE_ROOTS=${box.home}`]));
+  await fakeSystemctl(box, unitAnswer({ environment: `PATH=${unitBin}`, files: [envFile] }));
+  const run = await runDoctor(box, [envFile, "--unit", UNIT]);
+  expect(await Bun.file(marker).exists()).toBe(false);
+  expect(run.stdout).toMatch(/^WARN: tmux version was not checked: the tmux first on the PATH the unit sets/m);
+});
+
+// --- --unit: no-new-privileges and isolation -------------------------------
+
+test("--unit: isolation on and NoNewPrivileges=yes in the unit is a FAIL with the start-up sentence", async () => {
+  const box = await sandbox();
+  const envFile = join(box.root, "settings.env");
+  await writeFile(envFile, settings(box, ["DECKTERM_RUNTIME_ENV=development", "DECKTERM_OS_ISOLATION=1"]));
+  await fakeSystemctl(box, unitAnswer({ files: [envFile], noNewPrivileges: "yes" }));
+  const run = await runDoctor(box, [envFile, "--unit", UNIT]);
+  expect(failLines(run.stdout)).toEqual([
+    expect.stringMatching(/^FAIL: DECKTERM_OS_ISOLATION: .*needs sudo to reach its root helper.*runs with no-new-privileges.* Fix: Remove NoNewPrivileges=yes/),
+  ]);
+  expect(run.exitCode).toBe(1);
+  // Without --unit the doctor says nothing about it: its own shell's flag
+  // says nothing about the service.
+  const plain = await runDoctor(box, [envFile]);
+  expect(plain.stdout).not.toContain("no-new-privileges");
+  expect(plain.exitCode).toBe(0);
+});
+
+test("--unit: isolation off and NoNewPrivileges=yes is one note that terminals cannot use sudo", async () => {
+  const box = await sandbox();
+  const envFile = join(box.root, "settings.env");
+  await writeFile(envFile, settings(box, ["DECKTERM_RUNTIME_ENV=development"]));
+  await fakeSystemctl(box, unitAnswer({ files: [envFile], noNewPrivileges: "yes" }));
+  const run = await runDoctor(box, [envFile, "--unit", UNIT]);
+  const notes = run.stdout.split("\n").filter((line) => line.includes("no-new-privileges"));
+  expect(notes).toHaveLength(1);
+  expect(notes[0]).toMatch(/^OK: note: .*sudo and other setuid programs cannot gain privileges in its terminals/);
+  expect(failLines(run.stdout)).toEqual([]);
+  // NoNewPrivileges=no: no line at all.
+  await fakeSystemctl(box, unitAnswer({ files: [envFile], noNewPrivileges: "no" }));
+  expect((await runDoctor(box, [envFile, "--unit", UNIT])).stdout).not.toContain("no-new-privileges");
 });

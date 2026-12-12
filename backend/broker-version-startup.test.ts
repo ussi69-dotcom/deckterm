@@ -124,6 +124,8 @@ type ChildResult = {
 async function startChild(
   fx: ReturnType<typeof fixture>,
   isolation: boolean,
+  /** A program that starts the child, such as setpriv --no-new-privs. */
+  wrapper: string[] = [],
 ): Promise<ChildResult> {
   const port = await freePort();
   const env: Record<string, string> = {
@@ -140,7 +142,7 @@ async function startChild(
     DECKTERM_BROKER_PATH: fx.brokerPath,
   };
   if (isolation) env.DECKTERM_OS_ISOLATION = "1";
-  const child = Bun.spawn(["bun", INDEX], {
+  const child = Bun.spawn([...wrapper, "bun", INDEX], {
     cwd: fx.work,
     env,
     stdout: "pipe",
@@ -328,6 +330,42 @@ describe("isolation off", () => {
       expect(r.output).not.toContain("[broker]");
       expect(r.output).not.toContain("broker_too_");
       expect(brokerAuditRows(fx.stateDir)).toEqual([]);
+    },
+    30_000,
+  );
+});
+
+// No-new-privileges (doctor follow-up to installer slice 9): sudo cannot work
+// under it, so start-up says that plainly before, and instead of, the broker
+// refusal. setpriv (util-linux) starts the child with the flag set.
+const SETPRIV = Bun.which("setpriv");
+
+describe("no-new-privileges", () => {
+  test.skipIf(!SETPRIV)(
+    "with isolation on, start-up refuses with the plain reason and never calls sudo or the broker",
+    async () => {
+      const fx = fixture({ kind: "failing" });
+      const r = await startChild(fx, true, [SETPRIV!, "--no-new-privs"]);
+      expect(r.healthy).toBe(false);
+      expect(r.exitCode).toBe(1);
+      expect(r.output).toContain("DeckTerm did not start:");
+      expect(r.output).toMatch(/- DECKTERM_OS_ISOLATION: .*needs sudo to reach its root helper.*runs with no-new-privileges/);
+      expect(r.output).toContain("Remove NoNewPrivileges=yes");
+      expect(r.output).not.toContain("launch broker self-check failed");
+      expect(r.output).not.toContain("[FATAL]");
+      expect(sudoCalls(fx.marker)).toEqual([]);
+    },
+    30_000,
+  );
+
+  test.skipIf(!SETPRIV)(
+    "with isolation off, the flag changes nothing at start-up",
+    async () => {
+      const fx = fixture({ kind: "old" });
+      const r = await startChild(fx, false, [SETPRIV!, "--no-new-privs"]);
+      expect(r.healthy).toBe(true);
+      expect(r.output).not.toContain("no-new-privileges");
+      expect(existsSync(fx.marker)).toBe(false);
     },
     30_000,
   );

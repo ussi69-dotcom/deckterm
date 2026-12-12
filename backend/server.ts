@@ -28,6 +28,7 @@ import {
   validateStartupConfig,
 } from "./startup-config";
 import { gatherTmuxFacts } from "./tmux-version";
+import { readNoNewPrivs } from "./no-new-privileges";
 import {
   browserRequestAllowed,
   configuredBrowserBoundary,
@@ -129,6 +130,7 @@ import {
   applyOnboardingProfile,
   runOnboardingDoctor,
   brokerVersionDoctorCheck,
+  noNewPrivilegesDoctorCheck,
   applyOnboardingRemediation,
   redactDoctorPaths,
 } from "./onboarding-doctor";
@@ -8452,6 +8454,12 @@ export function createWebApp() {
       isOsIsolationEnabled(process.env),
       brokerHandshakeAtStartup,
     );
+    // The panel runs inside the service, so this process's own flag is the
+    // service's.
+    const noNewPrivilegesLine = noNewPrivilegesDoctorCheck(
+      isOsIsolationEnabled(process.env),
+      readNoNewPrivs(),
+    );
     const report = await runOnboardingDoctor({
       runtime: getBoundRuntime(),
       tmuxSocketPath: TMUX_BACKEND ? TMUX_SOCKET_PATH : undefined,
@@ -8460,6 +8468,7 @@ export function createWebApp() {
           ? [adminPolicyDoctorCheck(await getFoundationState())]
           : []),
         ...(brokerLine ? [brokerLine] : []),
+        ...(noNewPrivilegesLine ? [noNewPrivilegesLine] : []),
       ],
       profile: c.req.query("profile"),
       publicOrigin: c.req.query("publicOrigin"),
@@ -13292,6 +13301,19 @@ async function startOwnedWebServer(
         socketPath: TMUX_SOCKET_PATH,
       })
     : null;
+  // The broker check below runs only with isolation on, outside CI and test,
+  // and not in a preflight run. Where it runs, this process's no-new-privileges
+  // flag is a fact for the configuration check: with the flag set, sudo
+  // cannot reach the broker, and the person reads that plain reason instead
+  // of the broker refusal (backend/no-new-privileges.ts).
+  const isCiOrTestEnv =
+    process.env.CI === "true" ||
+    process.env.NODE_ENV === "test" ||
+    process.env.BUN_ENV === "test";
+  const brokerCheckRuns =
+    process.env.DECKTERM_OS_ISOLATION === "1" &&
+    !isCiOrTestEnv &&
+    process.env.DECKTERM_PREFLIGHT !== "1";
   const configProblems = validateStartupConfig(
     {
       ...process.env,
@@ -13300,7 +13322,12 @@ async function startOwnedWebServer(
       CF_ACCESS_AUD,
       TRUSTED_ORIGINS: TRUSTED_ORIGINS.join(","),
     },
-    { host, port, tmux: tmuxFacts },
+    {
+      host,
+      port,
+      tmux: tmuxFacts,
+      noNewPrivileges: brokerCheckRuns ? readNoNewPrivs() : null,
+    },
   );
   const configWarnings = configProblems.filter((p) => p.level === "warning");
   if (configWarnings.length > 0)
@@ -13325,15 +13352,7 @@ async function startOwnedWebServer(
   // are byte-identical). Exempt ONLY CI/test (integrated-review #5), where no
   // broker is installed and a brokered spawn would still fail closed at
   // runtime — a real dev/prod deploy with isolation on DOES check the broker.
-  const isCiOrTestEnv =
-    process.env.CI === "true" ||
-    process.env.NODE_ENV === "test" ||
-    process.env.BUN_ENV === "test";
-  if (
-    process.env.DECKTERM_OS_ISOLATION === "1" &&
-    !isCiOrTestEnv &&
-    process.env.DECKTERM_PREFLIGHT !== "1"
-  ) {
+  if (brokerCheckRuns) {
     // Isolation plan slice I2 (M13): the check now also reads the broker's
     // protocol. Out of range refuses with plain lines (BrokerStartupError,
     // printed by backend/index.ts); differing files only warn.

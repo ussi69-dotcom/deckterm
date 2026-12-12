@@ -327,3 +327,34 @@ describe("validateStartupConfig: the tmux version (TMUX_BACKEND=1)", () => {
     ).toEqual([]);
   });
 });
+
+describe("no-new-privileges with isolation (doctor follow-up to installer slice 9)", () => {
+  const DEV_ENV = { DECKTERM_RUNTIME_ENV: "development" };
+  const ISOLATED = { ...DEV_ENV, DECKTERM_OS_ISOLATION: "1" };
+
+  test("isolation on and the flag set is one refusal that names the reason and the fix", () => {
+    const found = validateStartupConfig(ISOLATED, { ...LOOPBACK, noNewPrivileges: "set" });
+    expect(found).toHaveLength(1);
+    expect(found[0].level).toBe("error");
+    expect(found[0].key).toBe("DECKTERM_OS_ISOLATION");
+    expect(found[0].problem).toContain("needs sudo to reach its root helper");
+    expect(found[0].problem).toContain("runs with no-new-privileges");
+    expect(found[0].fix).toContain("Remove NoNewPrivileges=yes");
+    expect(found[0].fix).toContain("run without isolation");
+    expect(formatStartupProblems(found)).toContain("- DECKTERM_OS_ISOLATION: ");
+  });
+
+  test("isolation on without the flag, or with it unknown or not given, adds nothing", () => {
+    expect(validateStartupConfig(ISOLATED, { ...LOOPBACK, noNewPrivileges: "not_set" })).toEqual([]);
+    expect(validateStartupConfig(ISOLATED, { ...LOOPBACK, noNewPrivileges: "unknown" })).toEqual([]);
+    expect(validateStartupConfig(ISOLATED, { ...LOOPBACK, noNewPrivileges: null })).toEqual([]);
+    expect(validateStartupConfig(ISOLATED, LOOPBACK)).toEqual([]);
+  });
+
+  test("isolation off and the flag set adds nothing at start-up", () => {
+    expect(validateStartupConfig(DEV_ENV, { ...LOOPBACK, noNewPrivileges: "set" })).toEqual([]);
+    expect(
+      validateStartupConfig({ ...DEV_ENV, DECKTERM_OS_ISOLATION: "0" }, { ...LOOPBACK, noNewPrivileges: "set" }),
+    ).toEqual([]);
+  });
+});
