@@ -214,8 +214,8 @@ body {
 }
 
 .sessions-trigger[aria-expanded="true"] {
-  border-color: rgba(88, 166, 255, 0.58);
-  background: rgba(88, 166, 255, 0.16);
+  border-color: var(--text);
+  background: var(--surface-3);
   color: var(--text-primary);
 }
 
@@ -229,9 +229,9 @@ body {
 /* The default mode ("unfocused") looks like any other icon button; only the
    non-default "always" mode is tinted, and "off" is struck through below. */
 .notification-sound-toggle[data-mode="always"] {
-  border-color: rgba(88, 166, 255, 0.34);
-  background: rgba(88, 166, 255, 0.08);
-  color: var(--accent-blue);
+  border-color: var(--text);
+  background: var(--surface-3);
+  color: var(--text);
 }
 
 .notification-sound-toggle[data-mode="off"] {
@@ -261,8 +261,8 @@ body {
   justify-content: center;
   border: 2px solid var(--bg-secondary);
   border-radius: 999px;
-  background: var(--accent-blue);
-  color: #fff;
+  background: var(--text);
+  color: var(--surface-0);
   font-size: 9px;
   font-weight: 800;
   line-height: 1;
@@ -280,7 +280,7 @@ body {
   width: 36px;
   height: 36px;
   padding: 0;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
   border: 1px solid var(--border-primary);
   border-radius: 8px;
   color: var(--text-secondary);
@@ -290,16 +290,16 @@ body {
 }
 
 .btn-icon:hover {
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--surface-3);
   border-color: var(--border-hover);
   color: var(--text-primary);
   transform: translateY(-1px);
 }
 
 .btn-icon.active {
-  border-color: var(--accent-blue);
+  border-color: var(--text);
   color: var(--text-primary);
-  box-shadow: 0 0 6px rgba(88, 166, 255, 0.25);
+  background: var(--surface-3);
 }
 
 .btn-icon svg {
@@ -309,12 +309,12 @@ body {
 }
 
 .btn-icon-tmux:not([hidden]) {
-  border-color: rgba(88, 166, 255, 0.3);
-  color: var(--accent-blue);
+  border-color: var(--border-strong);
+  color: var(--text);
 }
 
 .btn-icon-tmux:not([hidden]):hover {
-  border-color: rgba(88, 166, 255, 0.5);
+  border-color: var(--text);
 }
 
 /* =============================================================================
@@ -344,7 +344,7 @@ body {
 
 .tabs[data-layout="scroll"] {
   scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+  scrollbar-color: var(--border) transparent;
 }
 
 .tabs[data-layout="wrapped"] .tab {
@@ -384,12 +384,12 @@ body {
 }
 
 .tabs[data-layout="scroll"]::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.16);
+  background: var(--border);
   border-radius: 999px;
 }
 
 .tabs[data-layout="scroll"]::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.24);
+  background: var(--border-strong);
 }
 
 .tab {
@@ -455,14 +455,14 @@ body {
 }
 
 .tab:focus-visible {
-  outline: 2px solid rgba(88, 166, 255, 0.9);
+  outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
 
 .tab.active {
   background: var(--bg-primary);
   border-color: var(--border-primary);
-  box-shadow: 0 0 8px rgba(88, 166, 255, 0.2);
+  box-shadow: inset 0 2px 0 var(--text);
 }
 
 .tab.dragging {
@@ -472,8 +472,8 @@ body {
 }
 
 .tab.drop-target {
-  border-color: var(--accent-blue);
-  background: rgba(88, 166, 255, 0.1);
+  border-color: var(--text);
+  background: var(--surface-3);
 }
 
 /* Tab dot - singlecolor (1 terminal) */
@@ -544,11 +544,11 @@ body {
   min-width: 18px;
   height: 18px;
   padding: 0 4px;
-  background: rgba(0, 0, 0, 0.5);
+  background: var(--surface-0);
   border-radius: 9px;
   font-size: 10px;
   font-weight: 600;
-  color: #fff;
+  color: var(--text);
 }
 
 .tab.multicolor .tab-count {
@@ -580,7 +580,7 @@ body {
   padding: 0 6px;
   border-radius: 999px;
   border: 1px solid transparent;
-  background: rgba(110, 118, 129, 0.14);
+  background: var(--surface-3);
   color: var(--text-secondary);
   font-size: 10px;
   font-weight: 600;
@@ -677,7 +677,7 @@ body {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #8b949e;
+  background: var(--secondary);
   box-shadow: 0 0 0 2px var(--bg-tertiary);
   pointer-events: none;
 }
@@ -1052,9 +1052,9 @@ body {
 }
 
 .launcher-new kbd {
-  background: rgba(0, 0, 0, 0.18);
-  border-color: rgba(255, 255, 255, 0.25);
-  color: #fff;
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--text);
 }
 
 .launcher-columns {
@@ -1096,9 +1096,15 @@ body {
 
 .launcher-row:hover,
 .launcher-row:focus-visible {
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--surface-3);
   border-color: var(--border-primary);
   outline: none;
+}
+
+/* Hover stays neutral; keyboard focus keeps its ring (as .agents-row). */
+.launcher-row:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
 }
 
 .launcher-row > svg {
@@ -1133,7 +1139,7 @@ body {
 
 .launcher-row-action {
   flex: 0 0 auto;
-  color: var(--accent-blue);
+  color: var(--focus);
   font-size: 12px;
   font-weight: 600;
   opacity: 0.85;
@@ -1423,10 +1429,8 @@ body {
 }
 
 .tile.active {
-  border-color: var(--accent-blue);
-  box-shadow:
-    0 0 0 1px var(--accent-blue),
-    0 4px 12px rgba(88, 166, 255, 0.15);
+  border-color: var(--secondary);
+  box-shadow: 0 0 0 1px var(--secondary);
   z-index: 10;
 }
 
@@ -1483,7 +1487,7 @@ body {
 .tile-detach-btn {
   width: 24px;
   height: 24px;
-  background: rgba(22, 27, 34, 0.9);
+  background: var(--surface-1);
   border: 1px solid var(--border-primary);
   border-radius: 4px;
   color: var(--text-muted);
@@ -1506,9 +1510,9 @@ body {
 
 .tile-detach-btn:hover,
 .tile-detach-btn:focus-visible {
-  background: var(--accent-blue);
-  border-color: var(--accent-blue);
-  color: #fff;
+  background: var(--surface-3);
+  border-color: var(--text);
+  color: var(--text);
 }
 
 .tile-close-btn:hover,
@@ -1630,7 +1634,7 @@ body {
 }
 
 .tile-resize-handle:hover {
-  background: rgba(88, 166, 255, 0.2);
+  background: var(--border-strong);
 }
 
 .tile-resize-top {
@@ -1928,8 +1932,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .toolbar-action-btn:hover {
-  border-color: rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.06);
+  border-color: var(--border-subtle);
+  background: var(--surface-3);
   color: var(--text-primary);
 }
 
@@ -1994,13 +1998,13 @@ body.touch-input-mode .xterm .composition-view.active {
    the single ghost style above for every action. */
 .toolbar-action-btn.active,
 .toolbar-action-btn.active:hover {
-  border-color: rgba(88, 166, 255, 0.45);
-  background: rgba(88, 166, 255, 0.14);
+  border-color: var(--text);
+  background: var(--surface-3);
   color: var(--text-primary);
 }
 
 .toolbar-action-btn.active svg {
-  color: var(--accent-blue);
+  color: var(--text);
 }
 
 #ide-toggle-btn[hidden] {
@@ -2053,7 +2057,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .dir-input input:focus {
   outline: none;
-  border-color: var(--accent-blue);
+  border-color: var(--focus);
 }
 
 /* Explicitly opened sheets (More, Tasks/Sessions, Setup) stack ABOVE the
@@ -2090,13 +2094,9 @@ body.touch-input-mode .xterm .composition-view.active {
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 18px;
-  border: 1px solid rgba(48, 54, 61, 0.92);
+  border: 1px solid var(--border);
   border-radius: 22px;
-  background: linear-gradient(
-    180deg,
-    rgba(22, 27, 34, 0.98),
-    rgba(13, 17, 23, 0.98)
-  );
+  background: var(--surface-1);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
   pointer-events: auto;
 }
@@ -2120,7 +2120,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .tools-sheet-kicker {
-  color: var(--accent-blue);
+  color: var(--secondary);
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.12em;
@@ -2148,9 +2148,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 12px;
   min-height: 52px;
   padding: 8px 10px 8px 14px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 14px;
-  background: rgba(255, 255, 255, 0.035);
+  background: var(--surface-2);
 }
 
 .toolbar-font-stepper {
@@ -2167,9 +2167,9 @@ body.touch-input-mode .xterm .composition-view.active {
 .toolbar-font-stepper .tools-sheet-font-controls {
   grid-template-columns: 30px 36px 30px;
   height: 36px;
-  border-color: rgba(255, 255, 255, 0.1);
+  border-color: var(--border-subtle);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--surface-2);
 }
 
 .toolbar-font-stepper .tools-sheet-font-button {
@@ -2183,8 +2183,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .toolbar-font-stepper:hover .tools-sheet-font-controls {
-  border-color: rgba(88, 166, 255, 0.35);
-  background: rgba(88, 166, 255, 0.08);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
 }
 
 .tools-sheet-font-label {
@@ -2198,9 +2198,9 @@ body.touch-input-mode .xterm .composition-view.active {
   grid-template-columns: 36px minmax(52px, auto) 36px;
   align-items: center;
   overflow: hidden;
-  border: 1px solid rgba(88, 166, 255, 0.24);
+  border: 1px solid var(--border);
   border-radius: 10px;
-  background: rgba(13, 17, 23, 0.72);
+  background: var(--surface-0);
 }
 
 .tools-sheet-font-button {
@@ -2218,7 +2218,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .tools-sheet-font-button:hover:not(:disabled),
 .tools-sheet-font-button:focus-visible {
-  background: rgba(88, 166, 255, 0.14);
+  background: var(--surface-3);
   color: var(--text-primary);
   outline: none;
 }
@@ -2260,9 +2260,9 @@ body.touch-input-mode .xterm .composition-view.active {
   min-width: 0;
   height: 40px;
   padding: 0 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border);
   border-radius: 12px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
   color: var(--text-primary);
   font-size: 13px;
   text-overflow: ellipsis;
@@ -2272,7 +2272,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .tools-sheet-directory:focus {
   outline: none;
-  border-color: rgba(88, 166, 255, 0.5);
+  border-color: var(--focus);
 }
 
 .tools-sheet-browse {
@@ -2287,9 +2287,9 @@ body.touch-input-mode .xterm .composition-view.active {
   min-height: 44px;
   margin-bottom: 12px;
   padding: 10px 12px;
-  border: 1px solid rgba(88, 166, 255, 0.22);
+  border: 1px solid var(--border-subtle);
   border-radius: 14px;
-  background: rgba(88, 166, 255, 0.08);
+  background: var(--surface-2);
   color: var(--text-primary);
   cursor: pointer;
   transition:
@@ -2299,8 +2299,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .tools-sheet-edit-layout:hover {
-  border-color: rgba(88, 166, 255, 0.42);
-  background: rgba(88, 166, 255, 0.14);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
   transform: translateY(-1px);
 }
 
@@ -2346,9 +2346,9 @@ body.touch-input-mode .xterm .composition-view.active {
   display: inline-flex;
   gap: 6px;
   padding: 4px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
 }
 
 .tools-sheet-layout-toggle-btn,
@@ -2378,8 +2378,8 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .tools-sheet-layout-toggle-btn.active,
 .tools-sheet-layout-toggle-btn[aria-pressed="true"] {
-  border-color: rgba(88, 166, 255, 0.36);
-  background: rgba(88, 166, 255, 0.12);
+  border-color: var(--text);
+  background: var(--surface-3);
 }
 
 .tools-sheet-layout-actions {
@@ -2392,15 +2392,15 @@ body.touch-input-mode .xterm .composition-view.active {
 .tools-sheet-layout-action-btn {
   min-height: 34px;
   padding: 0 12px;
-  border-color: rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.03);
+  border-color: var(--border-subtle);
+  background: var(--surface-2);
   font-size: 13px;
   font-weight: 700;
 }
 
 .tools-sheet-layout-action-btn:hover {
-  border-color: rgba(88, 166, 255, 0.32);
-  background: rgba(88, 166, 255, 0.08);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
 }
 
 .tools-sheet-layout-section {
@@ -2422,9 +2422,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 8px;
   min-height: 52px;
   padding: 10px;
-  border: 1px dashed rgba(255, 255, 255, 0.12);
+  border: 1px dashed var(--border-subtle);
   border-radius: 16px;
-  background: rgba(255, 255, 255, 0.02);
+  background: var(--surface-2);
   transition:
     border-color 0.2s ease,
     background 0.2s ease,
@@ -2432,13 +2432,13 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .tools-sheet-layout-chips.is-drop-target {
-  border-color: rgba(88, 166, 255, 0.28);
+  border-color: var(--border-strong);
 }
 
 .tools-sheet-layout-chips.is-drop-active {
-  border-color: rgba(88, 166, 255, 0.48);
-  background: rgba(88, 166, 255, 0.08);
-  box-shadow: 0 0 0 1px rgba(88, 166, 255, 0.14) inset;
+  border-color: var(--text);
+  background: var(--surface-3);
+  box-shadow: none;
 }
 
 .tools-sheet-layout-chip {
@@ -2447,9 +2447,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 8px;
   min-height: 34px;
   padding: 8px 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--surface-2);
   color: var(--text-primary);
   cursor: grab;
   font-size: 13px;
@@ -2464,8 +2464,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .tools-sheet-layout-chip:hover {
-  border-color: rgba(88, 166, 255, 0.32);
-  background: rgba(88, 166, 255, 0.08);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
 }
 
 .tools-sheet-layout-chip.is-dragging {
@@ -2487,9 +2487,9 @@ body.touch-input-mode .xterm .composition-view.active {
 .tools-sheet-layout-placeholder {
   min-width: 78px;
   min-height: 34px;
-  border: 1px dashed rgba(88, 166, 255, 0.45);
+  border: 1px dashed var(--border-strong);
   border-radius: 999px;
-  background: rgba(88, 166, 255, 0.08);
+  background: var(--surface-3);
 }
 
 .tools-sheet-layout-ghost {
@@ -2502,9 +2502,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 8px;
   min-height: 34px;
   padding: 8px 12px;
-  border: 1px solid rgba(88, 166, 255, 0.45);
+  border: 1px solid var(--text);
   border-radius: 999px;
-  background: rgba(22, 27, 34, 0.96);
+  background: var(--surface-1);
   box-shadow: 0 14px 30px rgba(0, 0, 0, 0.28);
   color: var(--text-primary);
   font-size: 13px;
@@ -2519,9 +2519,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 10px;
   min-height: 48px;
   padding: 12px 14px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 14px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
   color: var(--text-primary);
   cursor: pointer;
   transition:
@@ -2531,8 +2531,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .tools-sheet-btn:hover {
-  border-color: rgba(88, 166, 255, 0.35);
-  background: rgba(88, 166, 255, 0.1);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
   transform: translateY(-1px);
 }
 
@@ -2661,9 +2661,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 14px;
   overflow: auto;
   padding: 18px;
-  border: 1px solid rgba(48, 54, 61, 0.92);
+  border: 1px solid var(--border);
   border-radius: 18px;
-  background: rgba(13, 17, 23, 0.98);
+  background: var(--surface-1);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
   pointer-events: auto;
 }
@@ -2684,7 +2684,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .task-panel-kicker {
-  color: var(--accent-blue);
+  color: var(--secondary);
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.12em;
@@ -2729,9 +2729,9 @@ body.touch-input-mode .xterm .composition-view.active {
 .task-form select {
   width: 100%;
   min-width: 0;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
   color: var(--text-primary);
   font: inherit;
 }
@@ -2752,7 +2752,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .task-form textarea:focus,
 .task-form select:focus {
   outline: none;
-  border-color: rgba(88, 166, 255, 0.5);
+  border-color: var(--focus);
 }
 
 .task-form input:focus-visible,
@@ -2779,7 +2779,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .task-checkbox input {
   width: auto;
   height: auto;
-  accent-color: var(--accent-blue);
+  accent-color: var(--text);
 }
 
 .task-checkbox input:focus-visible {
@@ -2800,9 +2800,9 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .task-item,
 .task-detail {
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
 }
 
 .task-item {
@@ -2816,8 +2816,8 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .task-item:hover,
 .task-item.active {
-  border-color: rgba(88, 166, 255, 0.38);
-  background: rgba(88, 166, 255, 0.08);
+  border-color: var(--text);
+  background: var(--surface-3);
 }
 
 .task-item:focus-visible {
@@ -2831,18 +2831,23 @@ body.touch-input-mode .xterm .composition-view.active {
   align-items: center;
   gap: 10px;
   padding: 10px 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
   color: var(--text-primary);
   cursor: pointer;
 }
 
 .session-row:hover,
 .session-row:focus-visible {
-  border-color: rgba(88, 166, 255, 0.38);
-  background: rgba(88, 166, 255, 0.08);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
   outline: none;
+}
+
+/* Hover stays neutral; keyboard focus keeps its ring (as .task-item). */
+.session-row:focus-visible {
+  box-shadow: 0 0 0 2px var(--focus);
 }
 
 .session-row-main {
@@ -2874,7 +2879,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .session-badge.active {
-  color: var(--accent-green, #3fb950);
+  color: var(--done);
 }
 
 .session-badge.ended {
@@ -2902,8 +2907,8 @@ body.touch-input-mode .xterm .composition-view.active {
   height: 18px;
   padding: 0 7px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(110, 118, 129, 0.14);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-3);
   color: var(--text-secondary);
   font-size: 11px;
   font-weight: 600;
@@ -2954,10 +2959,10 @@ body.touch-input-mode .xterm .composition-view.active {
 .session-row-action {
   flex: 0 0 auto;
   padding: 6px 12px;
-  border: 1px solid rgba(88, 166, 255, 0.38);
+  border: 1px solid var(--border);
   border-radius: 8px;
-  background: rgba(88, 166, 255, 0.12);
-  color: var(--accent-blue);
+  background: var(--surface-2);
+  color: var(--text);
   font-size: 12px;
   font-weight: 700;
 }
@@ -2974,8 +2979,8 @@ body.touch-input-mode .xterm .composition-view.active {
   flex: 0 0 auto;
   padding: 3px 7px;
   border-radius: 999px;
-  background: rgba(88, 166, 255, 0.12);
-  color: var(--accent-blue);
+  background: var(--surface-3);
+  color: var(--text);
   font-size: 11px;
   font-weight: 800;
 }
@@ -3021,7 +3026,7 @@ body.touch-input-mode .xterm .composition-view.active {
   justify-items: center;
   gap: 6px;
   padding: 22px 16px;
-  border: 1px dashed rgba(255, 255, 255, 0.08);
+  border: 1px dashed var(--border-subtle);
   border-radius: 10px;
   text-align: center;
   color: var(--text-secondary);
@@ -3094,9 +3099,9 @@ body.touch-input-mode .xterm .composition-view.active {
   margin: 0;
   overflow: auto;
   padding: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  background: rgba(0, 0, 0, 0.22);
+  background: var(--surface-0);
   color: var(--text-primary);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
@@ -3144,9 +3149,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 14px;
   overflow: auto;
   padding: 18px;
-  border: 1px solid rgba(48, 54, 61, 0.92);
+  border: 1px solid var(--border);
   border-radius: 18px;
-  background: rgba(13, 17, 23, 0.98);
+  background: var(--surface-1);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
   pointer-events: auto;
 }
@@ -3166,7 +3171,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .setup-panel-kicker {
-  color: var(--accent-blue);
+  color: var(--secondary);
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.12em;
@@ -3212,9 +3217,9 @@ body.touch-input-mode .xterm .composition-view.active {
   height: 38px;
   min-width: 0;
   padding: 0 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
   color: var(--text-primary);
   font: inherit;
 }
@@ -3226,9 +3231,9 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-summary {
   display: block;
   padding: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
 }
 
 .setup-current,
@@ -3282,9 +3287,9 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .setup-config span {
   padding: 4px 7px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
   color: var(--text-secondary);
 }
 
@@ -3300,9 +3305,9 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-check {
   align-items: flex-start;
   padding: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
 }
 
 .setup-check span {
@@ -3339,7 +3344,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-recommendations li::before {
   position: absolute;
   left: 0;
-  color: var(--accent-blue);
+  color: var(--secondary);
   content: ">";
 }
 
@@ -3356,9 +3361,9 @@ body.touch-input-mode .xterm .composition-view.active {
   display: grid;
   gap: 7px;
   padding: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
 }
 
 .setup-remediation-list {
@@ -3378,8 +3383,8 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-target-badge {
   padding: 4px 8px;
   border-radius: 999px;
-  background: rgba(88, 166, 255, 0.12);
-  color: var(--accent-blue);
+  background: var(--surface-3);
+  color: var(--text);
   font-size: 11px;
   font-weight: 800;
 }
@@ -3399,9 +3404,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 6px;
   min-width: 0;
   padding: 10px 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  background: rgba(0, 0, 0, 0.14);
+  background: var(--surface-0);
   align-content: start;
 }
 
@@ -3429,7 +3434,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-bootstrap-action {
   margin-top: 0.85rem;
   padding: 0.75rem;
-  border: 1px solid var(--border-color, #30363d);
+  border: 1px solid var(--border);
   border-radius: 8px;
 }
 
@@ -3460,9 +3465,9 @@ body.touch-input-mode .xterm .composition-view.active {
   margin: 0;
   overflow: auto;
   padding: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  background: rgba(0, 0, 0, 0.22);
+  background: var(--surface-0);
   color: var(--text-primary);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
@@ -3486,9 +3491,9 @@ body.touch-input-mode .xterm .composition-view.active {
   margin: 0;
   overflow: auto;
   padding: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  background: rgba(0, 0, 0, 0.22);
+  background: var(--surface-0);
   color: var(--text-primary);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
@@ -3508,9 +3513,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 6px;
   min-height: 60px;
   padding: 8px 6px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 16px;
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--surface-2);
   color: var(--text-primary);
   cursor: pointer;
   transition:
@@ -3523,8 +3528,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .mobile-action-btn:hover {
-  border-color: rgba(88, 166, 255, 0.35);
-  background: rgba(88, 166, 255, 0.12);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
   transform: translateY(-1px);
 }
 
@@ -3540,8 +3545,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .mobile-action-btn.active {
-  border-color: rgba(88, 166, 255, 0.55);
-  background: rgba(88, 166, 255, 0.15);
+  border-color: var(--text);
+  background: var(--surface-3);
 }
 
 .mobile-action-bar[data-density="compact"] {
@@ -4147,7 +4152,7 @@ body.touch-input-mode .xterm .composition-view.active {
   background: var(--bg-secondary);
   box-shadow:
     0 18px 48px rgba(0, 0, 0, 0.5),
-    0 0 0 1px rgba(255, 255, 255, 0.03) inset;
+    0 0 0 1px var(--surface-2) inset;
 }
 
 .command-palette-header {
@@ -4186,7 +4191,7 @@ body.touch-input-mode .xterm .composition-view.active {
   width: 100%;
   height: 34px;
   padding: 0 10px 0 34px;
-  border: 1px solid rgba(88, 166, 255, 0.35);
+  border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--bg-primary);
   color: var(--text-primary);
@@ -4200,13 +4205,13 @@ body.touch-input-mode .xterm .composition-view.active {
 
 #command-palette-input:focus {
   outline: none;
-  border-color: var(--accent-blue);
-  box-shadow: 0 0 0 2px rgba(88, 166, 255, 0.18);
+  border-color: var(--focus);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus) 18%, transparent);
 }
 
 #command-palette-input:focus-visible {
   box-shadow:
-    0 0 0 2px rgba(88, 166, 255, 0.18),
+    0 0 0 2px color-mix(in srgb, var(--focus) 18%, transparent),
     0 0 0 1px var(--focus-ring);
 }
 
@@ -4233,7 +4238,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .command-palette-section + .command-palette-section {
   margin-top: 4px;
   padding-top: 4px;
-  border-top: 1px solid rgba(255, 255, 255, 0.05);
+  border-top: 1px solid var(--border-subtle);
 }
 
 .command-palette-section-label {
@@ -4268,13 +4273,13 @@ body.touch-input-mode .xterm .composition-view.active {
    second highlighted row next to the selected one. */
 @media (hover: hover) {
   .command-palette-item:hover {
-    background: rgba(255, 255, 255, 0.04);
+    background: var(--surface-3);
   }
 }
 
 .command-palette-item.selected {
-  background: rgba(56, 139, 253, 0.2);
-  box-shadow: inset 2px 0 0 var(--accent-blue);
+  background: var(--surface-3);
+  box-shadow: inset 2px 0 0 var(--text);
 }
 
 .command-palette-item:focus-visible {
@@ -4332,7 +4337,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .command-palette-match {
   background: none;
-  color: var(--accent-blue);
+  color: var(--text);
   font-weight: 600;
 }
 
@@ -4437,7 +4442,7 @@ body.touch-input-mode .xterm .composition-view.active {
     border: none;
     border-radius: 6px;
     background: transparent;
-    color: var(--accent-blue);
+    color: var(--focus);
     font: inherit;
     font-size: 15px;
     cursor: pointer;
@@ -4577,7 +4582,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .breadcrumb a {
-  color: var(--accent-blue);
+  color: var(--focus);
   text-decoration: none;
   cursor: pointer;
 }
@@ -4605,8 +4610,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .dir-item.selected {
-  background: rgba(31, 111, 235, 0.2);
-  border: 1px solid rgba(31, 111, 235, 0.5);
+  background: var(--surface-3);
+  border: 1px solid var(--text);
 }
 
 /* File Manager */
@@ -4643,8 +4648,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .file-item.selected {
-  background: rgba(88, 166, 255, 0.14);
-  border-color: rgba(88, 166, 255, 0.35);
+  background: var(--surface-3);
+  border-color: var(--text);
 }
 
 .file-item .file-icon {
@@ -4760,13 +4765,13 @@ body.touch-input-mode .xterm .composition-view.active {
   left: 0;
   right: 0;
   bottom: 0;
-  background: rgba(31, 111, 235, 0.15);
-  border: 3px dashed #1f6feb;
+  background: var(--surface-3);
+  border: 3px dashed var(--text);
   display: flex;
   align-items: center;
   justify-content: center;
   font-size: 18px;
-  color: var(--accent-blue);
+  color: var(--text);
   z-index: 10;
 }
 
@@ -5953,7 +5958,7 @@ body.chrome-mobile .toast-region {
 }
 
 .toast {
-  --toast-accent: var(--accent-blue);
+  --toast-accent: var(--secondary);
   position: relative;
   display: flex;
   align-items: flex-start;
@@ -6081,7 +6086,7 @@ body.chrome-mobile .toast-region {
   right: 0;
   bottom: 0;
   height: 2px;
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--surface-3);
 }
 
 .toast-progress-bar {
@@ -6273,7 +6278,7 @@ body.chrome-mobile .toast-dismiss {
 .compose-sheet-input:focus {
   outline: none;
   border-color: var(--focus-ring);
-  box-shadow: 0 0 0 2px rgba(88, 166, 255, 0.25);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus) 25%, transparent);
 }
 
 .compose-sheet-actions {
@@ -8298,8 +8303,9 @@ body.fullscreen .agents-panel-sash {
 }
 
 .agents-panel-toggle[aria-pressed="true"] {
-  border-color: var(--accent-blue);
+  border-color: var(--text);
   color: var(--text-primary);
+  background: var(--surface-3);
 }
 
 body.chrome-mobile .agents-panel-toggle {
@@ -8469,8 +8475,8 @@ body.chrome-mobile .toolbar-brand {
 }
 
 .agents-row.active {
-  border-left-color: var(--accent-blue);
-  background: rgba(88, 166, 255, 0.08);
+  border-left-color: var(--text);
+  background: var(--surface-3);
 }
 
 .agents-row:focus-visible {
@@ -8731,7 +8737,7 @@ body.chrome-mobile .toolbar-brand {
 }
 
 .surface-window-resize:hover {
-  background: rgba(88, 166, 255, 0.2);
+  background: var(--border-strong);
 }
 
 .surface-window-resize-top {
@@ -8802,8 +8808,8 @@ body.chrome-mobile .toolbar-brand {
 
 .surface-window-snap-preview {
   position: absolute;
-  background: rgba(88, 166, 255, 0.15);
-  border: 1px solid var(--accent-blue);
+  background: var(--surface-3);
+  border: 1px solid var(--text);
   border-radius: 8px;
   pointer-events: none;
   transition:

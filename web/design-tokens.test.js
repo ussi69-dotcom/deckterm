@@ -443,3 +443,222 @@ test("the IDE sections read --accent-blue nowhere", () => {
     expect({ section, reads }).toEqual({ section, reads: [] });
   }
 });
+
+// Slice 4: the main chrome reads tokens. In the toolbar, tabs, terminal
+// container and tiles, toolbar rows (tools sheet, Session Manager, Setup and
+// task panels), command palette, modals, toasts, compose sheet and surface
+// windows, no neutral or blue colour literal is left and nothing reads
+// --accent-blue (the working colour's old name) or the undefined
+// --border-color, except the declarations listed in SLICE_4_KEPT. Other hues
+// (green, red, amber, purple) are state colours that later slices own, and a
+// shadow made only of black is left for slice 13 (one shadow pair).
+// Each part is found by its banner comment; the surface windows have two
+// parts because the Agents panel section sits between their banner and
+// their rules.
+const slicePart = (startMarker, endMarker) => {
+  const from = rawStyles.indexOf(startMarker);
+  const to = from < 0 ? -1 : rawStyles.indexOf(endMarker, from);
+  if (from < 0 || to < 0) throw new Error(`section not found: ${startMarker}`);
+  // A marker inside a comment starts (or ends) the part at that comment.
+  const back = (at) => {
+    const open = rawStyles.lastIndexOf("/*", at);
+    return open > rawStyles.lastIndexOf("*/", at) ? open : at;
+  };
+  return parseRules(
+    rawStyles.slice(back(from), back(to)).replace(/\/\*[\s\S]*?\*\//g, ""),
+  );
+};
+const CHROME_SECTIONS = {
+  toolbar: slicePart("\n   TOOLBAR\n", "\n   TABS\n"),
+  tabs: slicePart("\n   TABS\n", "\n   TERMINAL CONTAINER & TILES\n"),
+  "terminal container and tiles": slicePart(
+    "\n   TERMINAL CONTAINER & TILES\n",
+    "\n   TERMINAL OVERLAY (reconnect/error states)",
+  ),
+  "toolbar rows": slicePart("\n   TOOLBAR ROWS - Desktop", "\n   FILE EXPLORER SURFACE\n"),
+  "command palette": slicePart("\n   COMMAND PALETTE\n", "\n   MODALS\n"),
+  modals: slicePart("\n   MODALS\n", "\n   FULLSCREEN MODE\n"),
+  toasts: slicePart("\n   TOASTS (qol/toasts-compose)", "/* ===== end TOASTS ===== */"),
+  "compose sheet": slicePart(
+    "\n   COMPOSE SHEET (qol/toasts-compose)",
+    "/* ===== end COMPOSE SHEET ===== */",
+  ),
+  "surface windows": [
+    ...slicePart("\n   SURFACE WINDOWS —", "\n   AGENTS PANEL —"),
+    ...slicePart("#surface-windows-layer {", "\n   SESSIONS BOTTOM DOCK —"),
+  ],
+};
+
+// Kept on purpose, each with the slice that owns it. Matched by section,
+// selector list and property.
+const SLICE_4_KEPT = [
+  // The workspace colour of a tab (set by script; these are its fallbacks)
+  // and the colour legend: the tab palettes are decided in slice 6.
+  ["tabs", ".tab-dot", "background"],
+  ["tabs", ".tab.multicolor", "background"],
+  ["tabs", ".tab.multicolor", "border-color"],
+  ["tabs", ".tab.multicolor:hover", "background"],
+  ["tabs", ".tab.multicolor.active", "background"],
+  ["tabs", ".tab.multicolor.active", "box-shadow"],
+  ["tabs", ".tab.multicolor .tab-dot", "background"],
+  ["modals", ".legend-gradient", "background"],
+  // Blue that means running or a tab signal: state shapes on tabs, slice 10.
+  ["tabs", '.tab[data-primary-signal="running"]', "border-color"],
+  ["tabs", '.tab[data-primary-signal="running"] .tab-signal-badge', "background"],
+  ["tabs", '.tab[data-primary-signal="running"] .tab-signal-badge', "border-color"],
+  ["tabs", '.tab[data-primary-signal="running"] .tab-signal-badge', "color"],
+  ["tabs", '.tab[data-primary-signal="running"] .tab-signal-badge::before', "background"],
+  ["tabs", '.tab-attention[data-kind="info"]', "background"],
+  ["tabs", ".tab-progress", "background"],
+  ["tabs", ".tab-progress::after", "background"],
+  ["tabs", '.tab[data-primary-signal="ports"]', "border-color"],
+  ["tabs", '.tab[data-primary-signal="ports"] .tab-signal-badge', "background"],
+  ["tabs", '.tab[data-primary-signal="ports"] .tab-signal-badge', "border-color"],
+  ["tabs", '.tab[data-primary-signal="ports"] .tab-signal-badge', "color"],
+  // Running in the Sessions list: state shapes in the lists, slice 9.
+  ["toolbar rows", ".session-chip-running", "border-color"],
+  ["toolbar rows", ".session-chip-running", "background"],
+  ["toolbar rows", ".session-chip-running", "color"],
+  // White ink on the red close and confirm fills: decided with the error
+  // colour (slice 8).
+  ["terminal container and tiles", ".tile-close-btn:hover, .tile-close-btn:focus-visible", "color"],
+  ["terminal container and tiles", ".tile-close-confirm .confirm-close", "color"],
+  // Drawn inside the terminal box, which this slice must leave unchanged:
+  // the terminal's scrollbar, the phone's edge fades over the terminal (they
+  // fade to transparent) and the input-method underline.
+  ["terminal container and tiles", ".terminal-wrapper::before", "background"],
+  ["terminal container and tiles", ".terminal-wrapper::after", "background"],
+  ["terminal container and tiles", ".terminal-wrapper .xterm .xterm-viewport, .xterm .xterm-viewport", "scrollbar-color"],
+  ["terminal container and tiles", ".terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-track, .xterm .xterm-viewport::-webkit-scrollbar-track", "background"],
+  ["terminal container and tiles", ".terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-track, .xterm .xterm-viewport::-webkit-scrollbar-track", "border-left"],
+  ["terminal container and tiles", ".terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-thumb, .xterm .xterm-viewport::-webkit-scrollbar-thumb", "background"],
+  ["terminal container and tiles", ".terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-thumb, .xterm .xterm-viewport::-webkit-scrollbar-thumb", "border"],
+  ["terminal container and tiles", ".terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-thumb:hover, .xterm .xterm-viewport::-webkit-scrollbar-thumb:hover", "background"],
+  ["terminal container and tiles", ".terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-thumb:active, .xterm .xterm-viewport::-webkit-scrollbar-thumb:active", "background"],
+  ["terminal container and tiles", "body.touch-input-mode .xterm .composition-view.active", "text-decoration-color"],
+];
+
+const ANY_LITERAL = /#[0-9a-f]{3,8}\b|\brgba?\([^)]*\)|(?<![\w-])(?:white|black|gr[ae]y)(?![\w-])/gi;
+// Neutral: the channels differ by 24 or less. Blue: a hue from 190 to 260
+// degrees. A colour keyword counts as neutral.
+function neutralOrBlue(literal) {
+  const value = literal.toLowerCase();
+  let rgb;
+  if (value.startsWith("#")) {
+    let digits = value.slice(1);
+    if (digits.length <= 4) digits = [...digits].map((c) => c + c).join("");
+    rgb = [0, 2, 4].map((at) => parseInt(digits.slice(at, at + 2), 16));
+  } else if (value.startsWith("rgb")) {
+    rgb = value
+      .slice(value.indexOf("(") + 1, -1)
+      .split(/[\s,/]+/)
+      .slice(0, 3)
+      .map(Number);
+  } else {
+    return true;
+  }
+  const max = Math.max(...rgb);
+  const spread = max - Math.min(...rgb);
+  if (spread <= 24) return true;
+  const [r, g, b] = rgb;
+  const sector =
+    max === r ? ((g - b) / spread + 6) % 6 : max === g ? (b - r) / spread + 2 : (r - g) / spread + 4;
+  const hue = sector * 60;
+  return hue >= 190 && hue <= 260;
+}
+const blackShadowOnly = (prop, literals) =>
+  /shadow$/.test(prop) &&
+  literals.length > 0 &&
+  literals.every((literal) => /^rgba\(0, 0, 0,/.test(literal));
+
+const chromeFindings = (section, rules) =>
+  rules.flatMap((rule) =>
+    rule.decls
+      .filter(([prop, value]) => {
+        const literals = value.match(ANY_LITERAL) ?? [];
+        if (blackShadowOnly(prop, literals)) return false;
+        return (
+          literals.some(neutralOrBlue) || /var\(--(?:accent-blue|border-color)\b/.test(value)
+        );
+      })
+      .map(([prop, value]) => ({ section, selector: rule.selectors.join(", "), prop, value })),
+  );
+
+test("the classifier sorts the chrome's colours as the slice means", () => {
+  for (const literal of ["#fff", "#8b949e", "rgba(255, 255, 255, 0.08)", "rgba(13, 17, 23, 0.98)", "#58a6ff", "rgba(31, 111, 235, 0.2)", "#79c0ff"]) {
+    expect({ literal, flagged: neutralOrBlue(literal) }).toEqual({ literal, flagged: true });
+  }
+  for (const literal of ["#3fb950", "#f85149", "#d29922", "rgba(240, 180, 41, 0.14)", "#d2b8ff"]) {
+    expect({ literal, flagged: neutralOrBlue(literal) }).toEqual({ literal, flagged: false });
+  }
+});
+
+test("the main chrome holds no neutral or blue literal outside the kept list", () => {
+  const unexpected = [];
+  for (const [section, rules] of Object.entries(CHROME_SECTIONS)) {
+    expect({ section, rules: rules.length > 5 }).toEqual({ section, rules: true });
+    for (const found of chromeFindings(section, rules)) {
+      const kept = SLICE_4_KEPT.some(
+        ([s, selector, prop]) => s === section && selector === found.selector && prop === found.prop,
+      );
+      if (!kept) unexpected.push(found);
+    }
+  }
+  expect(unexpected).toEqual([]);
+});
+
+test("every kept declaration still exists, so the list cannot go stale", () => {
+  for (const [section, selector, prop] of SLICE_4_KEPT) {
+    const present = chromeFindings(section, CHROME_SECTIONS[section]).some(
+      (found) => found.selector === selector && found.prop === prop,
+    );
+    expect({ section, selector, prop, present }).toEqual({ section, selector, prop, present: true });
+  }
+});
+
+// Selected looks the same everywhere: the third surface with a text-coloured
+// edge (the demo's selected row), the Agents panel's selected row included.
+const SELECTED = [
+  [".agents-row.active", { background: "var(--surface-3)", "border-left-color": "var(--text)" }],
+  [".command-palette-item.selected", { background: "var(--surface-3)", "box-shadow": "inset 2px 0 0 var(--text)" }],
+  [".file-item.selected", { background: "var(--surface-3)", "border-color": "var(--text)" }],
+  [".dir-item.selected", { background: "var(--surface-3)", border: "1px solid var(--text)" }],
+  [".toolbar-action-btn.active", { background: "var(--surface-3)", "border-color": "var(--text)" }],
+  [".mobile-action-btn.active", { background: "var(--surface-3)", "border-color": "var(--text)" }],
+  ['.tools-sheet-layout-toggle-btn[aria-pressed="true"]', { background: "var(--surface-3)", "border-color": "var(--text)" }],
+  [".btn-icon.active", { background: "var(--surface-3)", "border-color": "var(--text)" }],
+  // The Agents panel toggle sits in the toolbar with the other pressed buttons.
+  ['.agents-panel-toggle[aria-pressed="true"]', { background: "var(--surface-3)", "border-color": "var(--text)" }],
+];
+
+test("a selected row or pressed control reads --surface-3 with a --text edge", () => {
+  for (const [selector, expected] of SELECTED) {
+    for (const [prop, value] of Object.entries(expected)) {
+      expect({ selector, prop, value: resolve(selector, prop) }).toEqual({ selector, prop, value });
+    }
+  }
+});
+
+// Where one rule gives hover and keyboard focus the same neutral look, a
+// later :focus-visible rule keeps a ring in the focus colour (--focus-ring is
+// the alias of --focus).
+const FOCUS_MARKS = [
+  [".launcher-row:focus-visible", "outline", "2px solid var(--focus)"],
+  [".session-row:focus-visible", "box-shadow", "0 0 0 2px var(--focus)"],
+  [".tools-sheet-font-button:focus-visible", "box-shadow", "inset 0 0 0 2px var(--focus-ring)"],
+  [".tile-detach-btn:focus-visible", "outline", "2px solid var(--focus-ring)"],
+];
+
+test("keyboard focus keeps a --focus ring where hover and focus share a rule", () => {
+  expect(rootValue("--focus-ring")).toBe("var(--focus)");
+  for (const [selector, prop, value] of FOCUS_MARKS) {
+    expect({ selector, prop, value: resolve(selector, prop) }).toEqual({ selector, prop, value });
+  }
+});
+
+// The active pane's ring is --secondary: clearly apart from an inactive
+// pane's --border without being the loudest thing on screen.
+test("the active pane reads a --secondary ring", () => {
+  expect(resolve(".tile.active", "border-color")).toBe("var(--secondary)");
+  expect(resolve(".tile.active", "box-shadow")).toBe("0 0 0 1px var(--secondary)");
+});

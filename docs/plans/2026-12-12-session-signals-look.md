@@ -404,6 +404,33 @@ The owner's four approved parts map onto this order: colours and type are slices
   `--text`); the other nine scenes differ in 0 pixels. Blue that still means "selected" in D3 comes from rules
   outside these sections: the active toolbar buttons and the active pane outline (slice 4), and the selected Agents
   row (the Agents panel section, which slice 4's file list leaves out and slice 9 touches only for its pills).
+- **Slice 4, 12 December 2026.** The toolbar, tabs, terminal container and tiles, toolbar rows (tools sheet, Session
+  Manager, Setup and task panels), command palette, modals, toasts, compose sheet and surface windows read tokens, and
+  so do the Agents panel's selected row and its toolbar toggle: 171 declarations changed (139 held a neutral or blue
+  literal, 30 read `--accent-blue`, one read the undefined `--border-color` with the old border grey, one dropped a
+  dead `#3fb950` fallback behind `--accent-green`). Tokens were chosen by role: a control's resting fill
+  `--surface-2`, hover and selected `--surface-3`, a card or divider edge `--border-subtle`, a text field's edge
+  `--border`, a hover edge `--border-strong`, deep wells (code output, counts) `--surface-0`, the old near-opaque
+  panel fills `--surface-1` (design 2.1), kicker labels and bullets `--secondary`, links and focus `--focus` (the
+  three soft focus halos keep their look as `color-mix()` of `--focus`). Selected, pressed and active read
+  `--surface-3` with a `--text` edge, also the Agents panel's selected row, the Agents panel toggle and the active
+  tab (its blue glow became a 2 px `--text` top edge, as the IDE editor tab). The active pane's ring is `--secondary`
+  (its blue glow dropped): clearly apart from an inactive pane's `--border` without being the loudest thing on the
+  screen. Where one rule gives hover and keyboard focus the same look, hover stays neutral and keyboard focus keeps a
+  `--focus` ring: `.launcher-row` and `.session-row` gained a `:focus-visible` rule; the font buttons and the pane
+  detach button already had one. The info toast's edge, icon and action read `--secondary`. Kept on purpose, and
+  listed with their owner in `web/design-tokens.test.js`: the tab colour fallbacks and the colour legend (slice 6),
+  blue that means running, the "ports" tab signal and the info attention dot (slices 9 and 10), and white ink on the
+  red close fills (slice 8). The terminal's own scrollbar (still the pre-slice-2 greys), the phone edge fades over the
+  terminal and the input-method underline are drawn inside the terminal box, which this slice had to leave unchanged:
+  slice 5 owns them, as the last neutral-colour slice, with its own picture check of the terminal box. Shadows made
+  only of black wait for slice 13, and green, red, amber and purple are state colours. The token test checks every part
+  for neutral or blue literals and `--accent-blue` reads outside that list, that the list does not go stale, that nine
+  selected or pressed rules read `--surface-3` with a `--text` edge, the four focus rings and the active pane's ring.
+  The surface windows have two parts: their banner holds only the workspace-row rules, and the window rules follow the
+  Agents panel section. In the pictures the terminal boxes differ only at the active pane's ring and where the toast
+  lies over a terminal (P1: 0 pixels). The Sessions button keeps its green tint, and the three end-to-end specs named
+  above run after the merge.
 
 ## What needs the owner
 
