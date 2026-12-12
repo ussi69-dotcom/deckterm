@@ -859,25 +859,35 @@ function hasExactRootUseGrant(
  * Databases from before migration 12 have mapped homes without a record. The
  * mapping route wrote a `root.provision` audit row for each (audit rows are
  * never pruned), so a home is recorded when that row names this user and
- * this mapping's account, the root still exists and the user still holds
- * root.use on it. Nothing else qualifies: in particular a root that came only
- * from ALLOWED_FILE_ROOTS never has such a row.
+ * this mapping's account, was written at or after this mapping row was
+ * created (`user_os_mappings.created_at`, so a row from an earlier mapping
+ * of the same person never counts), the root still exists and the user still
+ * holds root.use on it. Every mapping is backfilled whatever its status, so a
+ * later delete finds the home; only loading requires an active mapping.
+ * Nothing else qualifies: a root that came only from ALLOWED_FILE_ROOTS
+ * never has such a row.
  */
 function backfillOsMappingRoots(db: Database, now: Date): void {
   const mappings = db
-    .query(
-      "SELECT user_id, os_username FROM user_os_mappings WHERE status = 'active'",
-    )
-    .all() as Array<{ user_id: string; os_username: string }>;
+    .query("SELECT user_id, os_username, created_at FROM user_os_mappings")
+    .all() as Array<{
+    user_id: string;
+    os_username: string;
+    created_at: string;
+  }>;
   if (mappings.length === 0) return;
   const provisions = db
     .query(
-      `SELECT resource_id, data_json FROM audit_events
+      `SELECT resource_id, data_json, created_at FROM audit_events
        WHERE action = 'root.provision' AND decision = 'allow'
          AND resource_type = 'root' AND resource_id IS NOT NULL
        ORDER BY created_at`,
     )
-    .all() as Array<{ resource_id: string; data_json: string }>;
+    .all() as Array<{
+    resource_id: string;
+    data_json: string;
+    created_at: string;
+  }>;
   for (const provision of provisions) {
     let data: { userId?: unknown; osUsername?: unknown };
     try {
@@ -885,8 +895,12 @@ function backfillOsMappingRoots(db: Database, now: Date): void {
     } catch {
       continue;
     }
+    // Both times are ISO-8601 UTC strings from isoDate, so they compare as text.
     const mapping = mappings.find(
-      (m) => m.user_id === data.userId && m.os_username === data.osUsername,
+      (m) =>
+        m.user_id === data.userId &&
+        m.os_username === data.osUsername &&
+        provision.created_at >= m.created_at,
     );
     if (!mapping) continue;
     const rootExists = db
@@ -902,6 +916,50 @@ function backfillOsMappingRoots(db: Database, now: Date): void {
       now,
     });
   }
+}
+
+/**
+ * A record whose user has no mapping any more is what a mapping delete that
+ * stopped half-way leaves behind (or a user removed with the mapping). Its
+ * exact root.use grant is revoked, with the same root.revoke audit row the
+ * delete route writes (reason: found at start-up), and the record removed,
+ * all in one transaction.
+ */
+function revokeOrphanOsMappingRoots(db: Database, now: Date): void {
+  const orphans = db
+    .query(
+      `SELECT user_id, root_id FROM os_mapping_roots
+       WHERE user_id NOT IN (SELECT user_id FROM user_os_mappings)
+       ORDER BY created_at, root_id`,
+    )
+    .all() as Array<{ user_id: string; root_id: string }>;
+  if (orphans.length === 0) return;
+  db.transaction(() => {
+    for (const orphan of orphans) {
+      const revoked = db
+        .query(
+          `DELETE FROM scoped_grants
+           WHERE user_id = ? AND capability = 'root.use'
+             AND resource_type = 'root' AND resource_id = ?`,
+        )
+        .run(orphan.user_id, orphan.root_id);
+      if (revoked.changes > 0) {
+        writeAuditEvent(db, {
+          actorUserId: null,
+          action: "root.revoke",
+          resourceType: "root",
+          resourceId: orphan.root_id,
+          decision: "allow",
+          reason: "os_mapping_missing_at_startup",
+          data: { userId: orphan.user_id },
+          now,
+        });
+      }
+      db.query(
+        "DELETE FROM os_mapping_roots WHERE user_id = ? AND root_id = ?",
+      ).run(orphan.user_id, orphan.root_id);
+    }
+  })();
 }
 
 /**
@@ -924,9 +982,7 @@ async function loadMappedHomeRoots({
   now: Date;
   loadedIds: Set<string>;
 }): Promise<FoundationRoot[]> {
-  db.query(
-    "DELETE FROM os_mapping_roots WHERE user_id NOT IN (SELECT user_id FROM user_os_mappings)",
-  ).run();
+  revokeOrphanOsMappingRoots(db, now);
   backfillOsMappingRoots(db, now);
 
   const records = db

@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { lstatSync, statSync } from "node:fs";
+import { lstatSync, realpathSync, statSync } from "node:fs";
 
 /**
  * B2 OS-isolation account eligibility (design: docs/plans/2026-07-03-b2-run-as-user-broker.md
@@ -355,4 +355,33 @@ export function inspectMappedHome(
     }
   }
   return evaluateMappedHome(home, ownerUid, protectedPaths, entry);
+}
+
+/**
+ * The mapping route's home check on the REAL path: the account database's
+ * home is resolved first (a failure means not eligible), then checked, and
+ * the resolved path is the one to provision. A home whose real path lies
+ * under /tmp or a protected path is refused even when the given path is
+ * not; a home reached through a linked parent (say a linked /home) whose
+ * real path passes is accepted under its real path, which is what start-up
+ * checks again.
+ */
+export function resolveMappedHome(
+  home: string,
+  ownerUid: number,
+  protectedPaths: string[],
+):
+  | { ok: true; path: string }
+  | { ok: false; reason: MappedHomeReason } {
+  if (!home || !home.startsWith("/") || home === "/") {
+    return { ok: false, reason: "not_absolute" };
+  }
+  let real: string;
+  try {
+    real = realpathSync(home);
+  } catch {
+    return { ok: false, reason: "folder_missing" };
+  }
+  const checked = inspectMappedHome(real, ownerUid, protectedPaths);
+  return checked.ok ? { ok: true, path: real } : checked;
 }
