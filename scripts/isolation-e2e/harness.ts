@@ -36,7 +36,7 @@ export const PERSONAS = {
 
 export type BootMode = "cf" | "tunnel";
 
-async function findFreePort(): Promise<number> {
+export async function findFreePort(): Promise<number> {
   return await new Promise((resolve, reject) => {
     const srv = Bun.listen({
       hostname: "127.0.0.1",
@@ -50,7 +50,7 @@ async function findFreePort(): Promise<number> {
   });
 }
 
-function genCert(dir: string): { certPath: string; keyPath: string } {
+export function genCert(dir: string): { certPath: string; keyPath: string } {
   const certPath = join(dir, "mock-cert.pem");
   const keyPath = join(dir, "mock-key.pem");
   // SAN=IP:127.0.0.1 is mandatory (Codex #3) — Bun's TLS SAN check rejects the
@@ -94,7 +94,7 @@ export type SutHandle = {
   logPath: string;
 };
 
-async function waitForHealth(
+export async function waitForHealth(
   baseUrl: string,
   timeoutMs = 20000,
 ): Promise<void> {

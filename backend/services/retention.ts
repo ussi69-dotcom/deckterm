@@ -3,7 +3,9 @@
  * docs/plans/2026-07-04-b6-b7-retention-limits.md, B1 design §3.1).
  *
  * Structural separation (invariants I1/I2): this module DELETES from exactly
- * two tables — `terminal_events` and `terminal_sessions` — plus its own
+ * two tables — `terminal_events` and `terminal_sessions` — plus the
+ * `brokered_session_bindings` of the ended sessions it removes (isolation
+ * plan slice I6) and its own
  * `retention_runs` bookkeeping, and exposes no way to point the destructive
  * path at anything else. It never prunes/deletes `audit_events` (it only
  * APPENDS an allow row there via `writeAuditEvent`, I10); audit pruning does
@@ -29,6 +31,7 @@ import { writeAuditEvent } from "./foundation-state";
 
 const EVENTS_TABLE = "terminal_events";
 const SESSIONS_TABLE = "terminal_sessions";
+const BINDINGS_TABLE = "brokered_session_bindings";
 const RUNS_TABLE = "retention_runs";
 
 export const RETENTION_JOB_PRUNE = "prune";
@@ -66,6 +69,7 @@ export type RetentionPruneResult = {
   endedSessionsPruned: number;
   authSessionsPruned: number;
   loginTransactionsPruned: number;
+  endedSessionBindingsPruned: number;
   runId: number;
 };
 
@@ -121,7 +125,7 @@ export function getLastSuccessfulRunAt(db: Database, job: string): Date | null {
  */
 async function deleteChunked(
   db: Database,
-  table: typeof EVENTS_TABLE | typeof SESSIONS_TABLE,
+  table: typeof EVENTS_TABLE | typeof SESSIONS_TABLE | typeof BINDINGS_TABLE,
   where: string,
   params: (string | number)[],
   chunkSize: number,
@@ -209,10 +213,21 @@ export async function runRetentionPrune(
     );
 
     const liveSessions = notLiveClause("id", liveIds);
+    const endedSessionWhere = `status = 'ended' AND ended_at IS NOT NULL AND ended_at < ?${liveSessions.clause}`;
+    // Isolation plan slice I6: the bindings of exactly the rows deleted next,
+    // first, so a binding never outlives its row (a stop between the two
+    // steps leaves ended rows without bindings, which nothing adopts).
+    const endedSessionBindingsPruned = await deleteChunked(
+      db,
+      BINDINGS_TABLE,
+      `terminal_id IN (SELECT id FROM ${SESSIONS_TABLE} WHERE ${endedSessionWhere})`,
+      [sessionCutoff, ...liveSessions.params],
+      chunkSize,
+    );
     const endedSessionsPruned = await deleteChunked(
       db,
       SESSIONS_TABLE,
-      `status = 'ended' AND ended_at IS NOT NULL AND ended_at < ?${liveSessions.clause}`,
+      endedSessionWhere,
       [sessionCutoff, ...liveSessions.params],
       chunkSize,
     );
@@ -228,6 +243,7 @@ export async function runRetentionPrune(
       endedSessionsPruned,
       authSessionsPruned,
       loginTransactionsPruned,
+      endedSessionBindingsPruned,
       eventCutoff,
       sessionCutoff,
       stateEventCutoff,
@@ -260,6 +276,7 @@ export async function runRetentionPrune(
       endedSessionsPruned,
       authSessionsPruned,
       loginTransactionsPruned,
+      endedSessionBindingsPruned,
       runId,
     };
   } catch (err) {

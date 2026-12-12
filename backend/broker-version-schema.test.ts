@@ -162,7 +162,7 @@ describe("broker check --json", () => {
       "protocol",
     ]);
     expect(body.ok).toBe(true);
-    expect(body.protocol).toBe(2);
+    expect(body.protocol).toBe(3);
     expect(body.compatible_from).toBe(1);
     expect(body.protocol).toBe(out.protocol);
     expect(body.compatible_from).toBe(out.compatible_from);

@@ -10,6 +10,46 @@ The repository now uses:
 
 Production is deployed from GitHub Actions into immutable release directories. It does not run from a mutable live checkout.
 
+## Install on a new server
+
+On a new Linux server with systemd, one command sets DeckTerm up in the layout
+below. Run it as the service account (the ordinary account DeckTerm runs under,
+never root), from a checkout or an unpacked release:
+
+```bash
+bash scripts/install.sh --public-origin https://<public host name> \
+  --cf-team <team name> --cf-aud <Access audience tag>
+```
+
+It lists every problem with the machine at once before it writes anything. When
+it is ready, it writes `shared/.env` (mode 0600) and checks it with DeckTerm's
+own start-up check, copies `deploy/systemd/deckterm.service` and enables it,
+installs the first release with the release driver's `--first-install` (below),
+records the install in `shared/install.json` and prints the address to open and
+the command that shows the one-time setup token. It always passes the driver
+`DEPLOY_ROOT` (`~/apps/deckterm`) and every other location, so nothing depends on
+the driver's built-in defaults. A second run says "Nothing to do".
+
+The few steps that need root are in one script, `scripts/install-root.sh`: the
+packages `tmux curl rsync`, lingering for the account, the needrestart exemption,
+and with `--isolation` the launch broker. Without `--isolation` the installer
+prints two commands: copy that one script to `/root/deckterm-install-root.sh`
+(only root can write there), then, after reading the copy, run it as root. With
+`--sudo` the installer runs the script straight from its own checkout with one
+`sudo`, after showing it; use that only where the service account is already
+trusted with root. Options, removal (`--uninstall`, `--purge`) and
+registering an existing install (`--adopt`): `docs/install-dedicated-server.md`.
+
+With `--isolation`, the root step installs programs that root will run, so
+`install-root.sh` refuses unless it runs from a copy of the release that only
+root can write (the script, `scripts/broker` and everything in it, and every
+folder above it: owned by root, not writable by group or others). Fetch the
+release as root into a root-owned folder such as `/usr/local/src/deckterm`,
+check it there, and run that copy's `scripts/install-root.sh`. The installer
+refuses `--sudo` for this root step, because only a person can make that copy.
+
+The sections below describe the same layout and files for a manual install.
+
 ## Server layout
 
 DeckTerm runs as an ordinary account on the server (the service account), not as
@@ -81,7 +121,10 @@ Then run `systemctl --user daemon-reload` and
 `systemctl --user restart deckterm.service`.
 
 Per-user isolation does not work with this setting: the service could no longer
-start any shell.
+start any shell. With `DECKTERM_OS_ISOLATION=1` and no-new-privileges, start-up
+refuses with a line that says so, the Setup panel's doctor shows it as a failed
+check, and `bash scripts/doctor.sh --unit deckterm.service` reports it from the
+unit's settings.
 
 `KillMode=process` and the optional tmux unit below are belt and braces: the
 tmux unit keeps the tmux server out of the backend's control group in the first
@@ -187,6 +230,10 @@ Copy both files unchanged to `~/.config/systemd/user/`, then run
 `systemctl --user daemon-reload` and
 `systemctl --user enable --now deckterm-backup.timer`. The state folder in
 `deckterm-backup.service` must match `DECKTERM_STATE_DIR` in the settings file.
+The installer's `--with-backup` does this, and when the install uses another
+state folder than `~/.deckterm` it adds the drop-in
+`~/.config/systemd/user/deckterm-backup.service.d/state-folder.conf`, which names
+that folder (and nothing else from the settings file).
 
 The files under `ops/systemd/` describe the owner's current production host:
 production uses `deckterm-backup.{service,timer}` and development uses the

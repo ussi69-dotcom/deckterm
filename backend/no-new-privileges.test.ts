@@ -1,0 +1,72 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  NO_NEW_PRIVILEGES_NOTE,
+  parseNoNewPrivs,
+  readNoNewPrivs,
+  unitNoNewPrivileges,
+} from "./no-new-privileges";
+import { noNewPrivilegesDoctorCheck } from "./onboarding-doctor";
+
+const STATUS = (flag: string) =>
+  ["Name:\tbun", "Umask:\t0022", "State:\tS (sleeping)", `NoNewPrivs:\t${flag}`, "Seccomp:\t0", ""].join("\n");
+
+describe("parseNoNewPrivs", () => {
+  test("reads the NoNewPrivs: line of /proc/<pid>/status", () => {
+    expect(parseNoNewPrivs(STATUS("1"))).toBe("set");
+    expect(parseNoNewPrivs(STATUS("0"))).toBe("not_set");
+  });
+
+  test("a missing or odd line is unknown", () => {
+    expect(parseNoNewPrivs("Name:\tbun\nSeccomp:\t0\n")).toBe("unknown");
+    expect(parseNoNewPrivs(STATUS("yes"))).toBe("unknown");
+    expect(parseNoNewPrivs(STATUS("10"))).toBe("unknown");
+    expect(parseNoNewPrivs("")).toBe("unknown");
+    expect(parseNoNewPrivs("XNoNewPrivs:\t1\n")).toBe("unknown");
+  });
+
+  test("an unreadable status file is unknown; a readable one is read", () => {
+    const dir = mkdtempSync(join(tmpdir(), "dk-nnp-"));
+    try {
+      expect(readNoNewPrivs(join(dir, "missing"))).toBe("unknown");
+      writeFileSync(join(dir, "status"), STATUS("1"));
+      expect(readNoNewPrivs(join(dir, "status"))).toBe("set");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    expect(["set", "not_set", "unknown"]).toContain(readNoNewPrivs());
+  });
+
+  test("a unit's NoNewPrivileges= property: yes, no, anything else unknown", () => {
+    expect(unitNoNewPrivileges("yes")).toBe("set");
+    expect(unitNoNewPrivileges("no")).toBe("not_set");
+    expect(unitNoNewPrivileges("")).toBe("unknown");
+    expect(unitNoNewPrivileges(null)).toBe("unknown");
+  });
+});
+
+describe("the Setup panel's check (noNewPrivilegesDoctorCheck)", () => {
+  test("isolation on and the flag set is a failed check with the start-up sentence", () => {
+    const check = noNewPrivilegesDoctorCheck(true, "set");
+    expect(check?.status).toBe("failed");
+    expect(check?.message).toMatch(/^DECKTERM_OS_ISOLATION: .*needs sudo to reach its root helper.*runs with no-new-privileges/);
+    expect(check?.message).toContain("Fix: Remove NoNewPrivileges=yes");
+    expect(check?.raw.startsWith("FAILED: ")).toBe(true);
+  });
+
+  test("isolation off and the flag set is one note that terminals cannot use sudo", () => {
+    const check = noNewPrivilegesDoctorCheck(false, "set");
+    expect(check?.status).toBe("ok");
+    expect(check?.message).toBe(NO_NEW_PRIVILEGES_NOTE);
+    expect(check?.message).toContain("sudo and other setuid programs");
+  });
+
+  test("without the flag, or when it is unknown, there is no line", () => {
+    for (const isolation of [true, false]) {
+      expect(noNewPrivilegesDoctorCheck(isolation, "not_set")).toBeNull();
+      expect(noNewPrivilegesDoctorCheck(isolation, "unknown")).toBeNull();
+    }
+  });
+});

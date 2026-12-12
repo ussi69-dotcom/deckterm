@@ -22,6 +22,12 @@ export type TerminalBackendSession = {
   ownerEmail: string;
   pipePath?: string | null;
   pipeOffset?: number;
+  /**
+   * Brokered tmux only (isolation plan slice I6): tmux's own creation time
+   * of the session just made (`#{session_created}`, seconds), read through
+   * the broker right after new-session. Null when it could not be read.
+   */
+  tmuxSessionCreated?: number | null;
 };
 
 /**

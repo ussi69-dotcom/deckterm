@@ -1,0 +1,58 @@
+// No-new-privileges and per-user isolation (doctor follow-up to installer
+// slice 9). Isolation (DECKTERM_OS_ISOLATION=1) reaches its root helper, the
+// launch broker, through `sudo -n`. A process with the kernel's
+// no-new-privileges flag (systemd's NoNewPrivileges=yes, set in the unit or a
+// drop-in such as the README's "Hardening" one) and everything it starts can
+// never gain privileges, so sudo fails for the service and its terminals.
+// Without this module that showed up only as "the broker cannot be reached".
+//
+// Start-up (backend/server.ts gathers the fact, backend/startup-config.ts
+// refuses), the Setup panel's doctor (backend/onboarding-doctor.ts, which
+// runs inside the service and so sees the service's own flag) and the
+// command-line doctor with --unit (scripts/doctor.ts, which reads the unit's
+// NoNewPrivileges property instead, as it runs in a person's shell) read the
+// fact and the sentences from here.
+
+import { readFileSync } from "node:fs";
+
+/** Whether a process runs with no-new-privileges. */
+export type NoNewPrivsFact = "set" | "not_set" | "unknown";
+
+/** Reads the "NoNewPrivs:" line of /proc/<pid>/status. Pure. */
+export function parseNoNewPrivs(statusText: string): NoNewPrivsFact {
+  const match = /^NoNewPrivs:[ \t]*(\S*)[ \t]*$/m.exec(String(statusText || ""));
+  if (match?.[1] === "1") return "set";
+  if (match?.[1] === "0") return "not_set";
+  return "unknown";
+}
+
+/** This process's flag; "unknown" when the status file cannot be read. */
+export function readNoNewPrivs(statusPath = "/proc/self/status"): NoNewPrivsFact {
+  try {
+    return parseNoNewPrivs(readFileSync(statusPath, "utf8"));
+  } catch {
+    return "unknown";
+  }
+}
+
+/** A unit's NoNewPrivileges= property as `systemctl show` prints it. It is
+ *  the unit's own setting: a flag another sandboxing setting turns on is not
+ *  in it (the Setup panel, which reads the real flag, sees that too). */
+export function unitNoNewPrivileges(value: string | null | undefined): NoNewPrivsFact {
+  if (value === "yes") return "set";
+  if (value === "no") return "not_set";
+  return "unknown";
+}
+
+/** The refusal (start-up) and failed check (both doctors) when isolation is
+ *  on and the flag is set. The caller adds the setting name. */
+export const NO_NEW_PRIVILEGES_ISOLATION = {
+  problem:
+    "Per-user isolation (DECKTERM_OS_ISOLATION=1) needs sudo to reach its root helper, the launch broker, but this service runs with no-new-privileges, so sudo cannot work for it or for anything it starts.",
+  fix: "Remove NoNewPrivileges=yes (or =true) from the unit and its drop-in files (systemctl --user cat <unit> shows them all), run systemctl --user daemon-reload and start again; or run without isolation (remove DECKTERM_OS_ISOLATION=1).",
+} as const;
+
+/** The doctors' note when isolation is off and the flag is set: it explains
+ *  a surprise people hit in terminals. */
+export const NO_NEW_PRIVILEGES_NOTE =
+  "note: this service runs with no-new-privileges (NoNewPrivileges=yes in its unit or a drop-in, as in the Hardening section of deploy/README.md), so sudo and other setuid programs cannot gain privileges in its terminals";

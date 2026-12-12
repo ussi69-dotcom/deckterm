@@ -20,6 +20,10 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import {
+  buildTmuxSessionName,
+  resolveTmuxSessionNamespace,
+} from "../../backend/tmux-session-names.ts";
 import { Harness, PERSONAS, type BootMode } from "./harness.ts";
 
 const ALICE_HOME = "/home/dtalice";
@@ -612,6 +616,70 @@ describe("settings scoping", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 14a · Broker protocol 3 (isolation plan I4). alice's tmux server was
+// started by the broker with DeckTerm's fixed options, and the reconnect pipe
+// is armed only when the pane reports none open, so it survives the many
+// attaches the describes above made. Runs before "mapping suspend", which
+// stops alice's server scope.
+// ---------------------------------------------------------------------------
+describe("broker protocol 3", () => {
+  test("a marker printed by alice's shell after attach reaches the server (pipe stays open)", async () => {
+    // The reconnect spool the server reads: the broker's capture folder for
+    // this tmux session, readable by the service account's group.
+    const port = new URL(h.baseUrl).port;
+    const sessionName = buildTmuxSessionName({
+      namespace: resolveTmuxSessionNamespace({ port }),
+      terminalId: aliceTermId,
+    });
+    const spool = `/var/lib/deckterm/capture/${sessionName}/pipe.log`;
+    const readSpool = () => {
+      try {
+        return readFileSync(spool, "utf8");
+      } catch {
+        return "";
+      }
+    };
+    // Printed values, not the typed text: the typed line holds "%s", the
+    // output holds the number.
+    const markers: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      const n = Math.floor(Math.random() * 1e9);
+      markers.push(`PIPE${n}OK`);
+      // Each call is a fresh attach of the same session.
+      await h.runInTerminal(
+        PERSONAS.alice,
+        aliceTermId,
+        `printf 'PIPE%sOK\\n' ${n}`,
+      );
+    }
+    const deadline = Date.now() + 10_000;
+    while (
+      Date.now() < deadline &&
+      !markers.every((marker) => readSpool().includes(marker))
+    ) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    const text = readSpool();
+    for (const marker of markers) expect(text).toContain(marker);
+  }, 60000);
+
+  test("alice's tmux server keeps more than 2,000 lines of history", async () => {
+    const out = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        aliceTermId,
+        "seq 1 3000; tmux display-message -p 'HL=#{history_limit} HS=#{history_size}'",
+        { settleMs: 6000 },
+      ),
+    );
+    const m = out.match(/HL=(\d+) HS=(\d+)/);
+    expect(m).not.toBeNull();
+    expect(Number(m![1])).toBe(10000);
+    expect(Number(m![2])).toBeGreaterThan(2000);
+  }, 60000);
+});
+
+// ---------------------------------------------------------------------------
 // 15 · Disabled-wins + live revocation
 // ---------------------------------------------------------------------------
 describe("disable revocation", () => {
@@ -677,6 +745,93 @@ describe("mapping suspend", () => {
     const ok = await createTerminal(PERSONAS.alice, ALICE_HOME);
     expect(ok.status).toBe(200);
   });
+});
+
+// ---------------------------------------------------------------------------
+// Isolation hardening H1 round 3 (review G1): a process the person started
+// outside DeckTerm's units (here through their own service manager, which
+// lingering gives them) keeps the account from being freed. Uses bob, whose
+// mapping is deleted at the end; later describes do not need it.
+// ---------------------------------------------------------------------------
+describe("mapping delete and processes outside DeckTerm", () => {
+  test("a job bob started through systemd-run --user blocks the delete (account_has_processes) until root ends it", async () => {
+    const uid = h.unixUid("dtbob");
+    const sudo = (...args: string[]) =>
+      execFileSync("sudo", ["-n", ...args], { encoding: "utf8" });
+    const escaped = () => {
+      try {
+        return execFileSync("pgrep", ["-u", String(uid), "-f", "(^|/)sleep 4321$"], {
+          encoding: "utf8",
+        }).trim();
+      } catch {
+        return "";
+      }
+    };
+    const deleteBob = () =>
+      h.fetchAs(PERSONAS.owner, `/api/os-mappings/${userIds.bob}`, { method: "DELETE" });
+    try {
+      sudo("loginctl", "enable-linger", "dtbob");
+      const bus = `/run/user/${uid}/systemd/private`;
+      for (let i = 0; i < 60; i++) {
+        try {
+          sudo("test", "-S", bus);
+          break;
+        } catch {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+      const term = await createTerminal(PERSONAS.bob, BOB_HOME);
+      expect(term.status).toBe(200);
+      const termId = (await term.json()).id;
+      const typed = stripAnsi(
+        await h.runInTerminal(
+          PERSONAS.bob,
+          termId,
+          `XDG_RUNTIME_DIR=/run/user/${uid} systemd-run --user --unit=dk-escape-probe sleep 4321; echo RC=$?`,
+          { settleMs: 4000 },
+        ),
+      );
+      // Precondition: the job really runs outside DeckTerm's units.
+      let pid = escaped();
+      for (let i = 0; i < 40 && !pid; i++) {
+        await new Promise((r) => setTimeout(r, 250));
+        pid = escaped();
+      }
+      expect({ started: Boolean(pid), terminal: pid ? "" : typed }).toEqual({
+        started: true,
+        terminal: "",
+      });
+
+      const blocked = await deleteBob();
+      expect(blocked.status).toBe(409);
+      expect((await blocked.json()).reason).toBe("account_has_processes");
+
+      sudo("loginctl", "terminate-user", "dtbob");
+      sudo("loginctl", "disable-linger", "dtbob");
+      // The user manager takes a moment to go; delete again until it has.
+      let status = 0;
+      for (let i = 0; i < 40; i++) {
+        const res = await deleteBob();
+        status = res.status;
+        if (status === 200) break;
+        expect((await res.json()).reason).toBe("account_has_processes");
+        await new Promise((r) => setTimeout(r, 500));
+      }
+      expect(status).toBe(200);
+      expect(escaped()).toBe("");
+    } finally {
+      try {
+        sudo("loginctl", "terminate-user", "dtbob");
+      } catch {
+        // no session left
+      }
+      try {
+        sudo("loginctl", "disable-linger", "dtbob");
+      } catch {
+        // already off
+      }
+    }
+  }, 90000);
 });
 
 // ---------------------------------------------------------------------------

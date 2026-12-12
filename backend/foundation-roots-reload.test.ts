@@ -56,6 +56,8 @@ mock.module("./services/broker-client", () => ({
   brokerSpawn: () => {
     throw new Error("brokerSpawn must not run in this test");
   },
+  // Hardening H1 round 3: the account of a deleted mapping is idle here.
+  brokerUidIdle: async () => ({ idle: true, processes: 0, refusal: null }),
 }));
 
 const HOME = process.env.HOME || "/tmp";

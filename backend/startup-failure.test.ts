@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { once } from "node:events";
 import net from "node:net";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { initializeFoundationState } from "./services/foundation-state";
 import { existsSync } from "node:fs";
@@ -817,3 +817,52 @@ test("a complete OIDC configuration gets past the configuration check and starts
   // Past the configuration check the foundation state is opened.
   expect(existsSync(join(stateDir, "deckterm.db"))).toBe(true);
 });
+
+// Installer plan slice 9: start-up refuses a tmux older than 3.4 when
+// TMUX_BACKEND=1. The tmux here is a stand-in first on PATH that only answers
+// -V and logs every call: start-up must ask nothing else before it refuses.
+test("start-up with TMUX_BACKEND=1 refuses a tmux older than 3.4 as one plain line, and only asks tmux -V", async () => {
+  const stateDir = await isolatedStateDir();
+  const port = await getFreePort();
+  const bin = join(stateDir, "bin");
+  const log = join(stateDir, "tmux.log");
+  await mkdir(bin, { recursive: true });
+  await Bun.write(
+    join(bin, "tmux"),
+    `#!/bin/bash\nprintf '%s\\n' "$*" >> '${log}'\nif [ "$1" = "-V" ]; then echo "tmux 3.2"; exit 0; fi\nexit 1\n`,
+  );
+  await chmod(join(bin, "tmux"), 0o755);
+  const child = Bun.spawn(["bun", "--no-env-file", "backend/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      HOME: process.env.HOME || "/tmp",
+      PATH: `${bin}:${process.env.PATH || "/usr/bin:/bin"}`,
+      HOST: "127.0.0.1",
+      PORT: String(port),
+      TMUX_BACKEND: "1",
+      TMUX_SESSION_NAMESPACE: "startup-tmux-old",
+      DECKTERM_RUNTIME_ENV: "development",
+      DECKTERM_STATE_DIR: join(stateDir, "state"),
+      DECKTERM_CAPTURE_ROOT: join(stateDir, "capture"),
+      ALLOWED_FILE_ROOTS: stateDir,
+      DECKTERM_RETENTION_DISABLED: "1",
+      DECKTERM_OS_ISOLATION: "0",
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  childProcesses.add(child);
+  const exitCode = await Promise.race([
+    child.exited,
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), 10_000)),
+  ]);
+  child.kill();
+  childProcesses.delete(child);
+  const stderr = await new Response(child.stderr).text();
+
+  expect(exitCode).toBe(1);
+  expect(stderr).toContain("DeckTerm did not start: 1 configuration problem.");
+  expect(stderr).toContain("PATH: tmux 3.2 is older than 3.4");
+  expect(stderr).not.toMatch(/^\s+at\s/m);
+  expect((await Bun.file(log).text()).trim().split("\n")).toEqual(["-V"]);
+}, 20_000);
