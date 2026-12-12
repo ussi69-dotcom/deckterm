@@ -514,3 +514,120 @@ test("server starts when DECKTERM_OS_ISOLATION is unset regardless of unreviewed
   expect(exitCode).toBe(0);
   expect(stderr).not.toContain("multiuser enablement gate refused startup");
 });
+
+// Installer plan slice 1: one start-up configuration check.
+
+test("server reports every missing Cloudflare Access setting at once as plain lines, without a stack trace", async () => {
+  const child = Bun.spawn(["bun", "run", "backend/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      HOST: "127.0.0.1",
+      PORT: "0",
+      TMUX_BACKEND: "0",
+      CF_ACCESS_REQUIRED: "1",
+      CF_ACCESS_TEAM_NAME: "",
+      CF_ACCESS_AUD: "",
+      TRUSTED_ORIGINS: "",
+      DECKTERM_PUBLISH_MODE: "",
+      DECKTERM_OS_ISOLATION: "0",
+      DECKTERM_STATE_DIR: await isolatedStateDir(),
+    },
+    stderr: "pipe",
+    stdout: "pipe",
+  });
+  childProcesses.add(child);
+
+  const exitCode = await Promise.race([
+    child.exited,
+    new Promise<number>((_, reject) =>
+      setTimeout(() => reject(new Error("Startup process did not exit")), 3000),
+    ),
+  ]);
+  const stderr = await new Response(child.stderr).text();
+  childProcesses.delete(child);
+
+  expect(exitCode).toBe(1);
+  expect(stderr).toContain("CF_ACCESS_TEAM_NAME");
+  expect(stderr).toContain("CF_ACCESS_AUD");
+  expect(stderr).toContain("TRUSTED_ORIGINS");
+  // No stack frame ("    at fn (file:line:col)") and no source excerpt.
+  expect(stderr).not.toMatch(/^\s+at\s/m);
+  expect(stderr).not.toContain("server.ts:");
+});
+
+test("the release driver's preflight start with a complete cloudflare-access set still starts", async () => {
+  const stateDir = await isolatedStateDir();
+  const port = await getFreePort();
+  // Same shape as scripts/deploy_release.sh: a clean environment plus the
+  // shared settings file passed with --env-file, no development flags.
+  const sharedEnv = join(stateDir, "shared.env");
+  await Bun.write(
+    sharedEnv,
+    [
+      "DECKTERM_PUBLISH_MODE=cloudflare-access",
+      "CF_ACCESS_REQUIRED=1",
+      "CF_ACCESS_TEAM_NAME=example-team",
+      "CF_ACCESS_AUD=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "TRUSTED_ORIGINS=https://deckterm.example.test",
+      "",
+    ].join("\n"),
+  );
+  const child = Bun.spawn(
+    ["bun", `--env-file=${sharedEnv}`, "backend/index.ts"],
+    {
+      cwd: process.cwd(),
+      env: {
+        HOME: process.env.HOME || "/tmp",
+        PATH: process.env.PATH || "/usr/bin:/bin",
+        PORT: String(port),
+        HOST: "127.0.0.1",
+        DECKTERM_PREFLIGHT: "1",
+        DECKTERM_RELEASE: "startup-config-preflight",
+        DECKTERM_STATE_DIR: join(stateDir, "state"),
+        DECKTERM_CAPTURE_ROOT: join(stateDir, "capture"),
+        ALLOWED_FILE_ROOTS: stateDir,
+        DECKTERM_RETENTION_DISABLED: "1",
+        TMUX_BACKEND: "0",
+        TMUX_SESSION_NAMESPACE: "startup-config-preflight",
+        // Pinned empty so an ambient or .env value cannot make this a
+        // development start.
+        CI: "",
+        NODE_ENV: "",
+        BUN_ENV: "",
+        DECKTERM_RUNTIME_ENV: "",
+        DECKTERM_LEGACY_NO_BOOTSTRAP: "",
+        DECKTERM_OS_ISOLATION: "0",
+      },
+      stderr: "pipe",
+      stdout: "pipe",
+    },
+  );
+  childProcesses.add(child);
+
+  let health: unknown = null;
+  for (let attempt = 0; attempt < 40 && health === null; attempt++) {
+    if (child.exitCode !== null) break;
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/health`);
+      if (res.ok) health = await res.json();
+    } catch {
+      // Not listening yet.
+    }
+    if (health === null) await new Promise((r) => setTimeout(r, 150));
+  }
+  const stillRunning = child.exitCode === null;
+  child.kill();
+  await child.exited.catch(() => {});
+  childProcesses.delete(child);
+  const stderr = await new Response(child.stderr).text();
+
+  expect(stderr).toBe("");
+  expect(stillRunning).toBe(true);
+  expect(health).toEqual({
+    status: "ok",
+    release: "startup-config-preflight",
+    preflight: true,
+    terminals: 0,
+  });
+});

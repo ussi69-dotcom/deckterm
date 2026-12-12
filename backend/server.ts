@@ -21,6 +21,12 @@ import {
 } from "./services/transfers";
 import { acquireStateOwnership } from "./services/state-ownership";
 import {
+  formatStartupWarnings,
+  isLoopbackBindHost,
+  StartupConfigError,
+  validateStartupConfig,
+} from "./startup-config";
+import {
   browserRequestAllowed,
   configuredBrowserBoundary,
   SECURITY_HEADERS,
@@ -332,7 +338,6 @@ import {
   getE2ERunIdFromActorId,
   resolveActorFromAccessPayload,
   isEdgeProtectedTunnelMode,
-  hasExplicitLegacyDevActorMode,
   type DeckTermActor,
 } from "./services/foundation-actors";
 import {
@@ -6998,19 +7003,9 @@ async function denyIfOsIsolationUnsupported(
 }
 
 /** Loopback bind targets (B2 §4.4.1): the tunnel fail-closed guard treats these
- *  as safe because only local processes can reach them. */
-function isLoopbackHost(host: string): boolean {
-  const h = (host || "")
-    .trim()
-    .toLowerCase()
-    .replace(/^\[|\]$/g, "");
-  return (
-    h === "localhost" ||
-    h === "::1" ||
-    h === "0:0:0:0:0:0:0:1" ||
-    /^127\./.test(h)
-  );
-}
+ *  as safe because only local processes can reach them. One rule, shared with
+ *  the start-up configuration check. */
+const isLoopbackHost = isLoopbackBindHost;
 
 /**
  * B2 (§4.3): resolve the execution context for a PTY surface and, on deny,
@@ -13187,16 +13182,26 @@ async function startOwnedWebServer(
   port: number,
   ownership: { release(): void },
 ) {
-  if (CF_ACCESS_REQUIRED && !CF_ACCESS_TEAM_NAME) {
-    throw new Error(
-      "CF_ACCESS_REQUIRED=1 but CF_ACCESS_TEAM_NAME is empty. Server-side JWT validation cannot run; refusing to start in a silently-unprotected state. Set CF_ACCESS_TEAM_NAME or unset CF_ACCESS_REQUIRED.",
-    );
-  }
-  if (CF_ACCESS_REQUIRED && !CF_ACCESS_AUD) {
-    throw new Error(
-      "CF_ACCESS_REQUIRED=1 but CF_ACCESS_AUD is empty. Server-side audience pinning cannot run; refusing to start in a silently-unprotected state. Set CF_ACCESS_AUD or unset CF_ACCESS_REQUIRED.",
-    );
-  }
+  // Installer plan slice 1: every configuration problem at once (missing
+  // Access team/audience, trusted origins, tunnel on a public bind, an
+  // unknown publish mode, no sign-in source outside development). The
+  // Cloudflare and origin values are the ones this module captured at import,
+  // which the request middleware uses.
+  const configProblems = validateStartupConfig(
+    {
+      ...process.env,
+      CF_ACCESS_REQUIRED: CF_ACCESS_REQUIRED ? "1" : "0",
+      CF_ACCESS_TEAM_NAME,
+      CF_ACCESS_AUD,
+      TRUSTED_ORIGINS: TRUSTED_ORIGINS.join(","),
+    },
+    { host, port },
+  );
+  const configWarnings = configProblems.filter((p) => p.level === "warning");
+  if (configWarnings.length > 0)
+    console.warn(formatStartupWarnings(configWarnings));
+  const configErrors = configProblems.filter((p) => p.level === "error");
+  if (configErrors.length > 0) throw new StartupConfigError(configErrors);
 
   if (CF_ACCESS_TEAM_NAME) getAccessVerifier();
   const boundary = configuredBrowserBoundary({
@@ -13204,33 +13209,10 @@ async function startOwnedWebServer(
     HOST: host,
     PORT: String(port),
   });
-  if (
-    (CF_ACCESS_REQUIRED ||
-      !["", "local"].includes(process.env.DECKTERM_PUBLISH_MODE || "") ||
-      !isLoopbackHost(host)) &&
-    TRUSTED_ORIGINS.length === 0
-  ) {
-    throw new Error("Public and proxy modes require explicit TRUSTED_ORIGINS");
-  }
-  // B2 (§4.4.1, B1 §1.2, invariant §7.15): `cloudflare-tunnel` publish mode
-  // trusts an edge proxy for identity. On a NON-loopback bind that trust is
-  // only sound if a real proxy fronts the port; refuse to start bound to a
-  // public interface unless the operator explicitly accepts that
-  // (DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS=1). Dev/CI (loopback) and prod
-  // (access mode, not tunnel) are unaffected.
-  if (
-    !hasExplicitLegacyDevActorMode(process.env) &&
-    isEdgeProtectedTunnelMode(process.env) &&
-    !isLoopbackHost(host) &&
-    process.env.DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS !== "1"
-  ) {
-    throw new Error(
-      `DECKTERM_PUBLISH_MODE=cloudflare-tunnel refuses to bind non-loopback host ${host}: ` +
-        "in tunnel mode identity is edge-asserted, so a public bind is only safe " +
-        "behind a trusted proxy. Bind a loopback address, or set " +
-        "DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS=1 to accept the risk.",
-    );
-  }
+  // "Public and proxy modes require explicit TRUSTED_ORIGINS" and the B2
+  // (§4.4.1, B1 §1.2, invariant §7.15) refusal of `cloudflare-tunnel` on a
+  // non-loopback bind without DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS=1 are
+  // part of validateStartupConfig above (backend/startup-config.ts).
 
   // B2 (§4.4.2, invariant §7.15): isolation mode has no meaning without a
   // working broker — fail closed rather than silently run every mapped user on
