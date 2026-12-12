@@ -70,6 +70,15 @@ test("an upload larger than the file helper's request limit is still created exc
   expect(statSync(join(dir, "big.bin")).size).toBe(big.length);
 });
 
+test("a create that fails after its temporary file was made leaves no temporary file behind", async () => {
+  const dir = folder();
+  const fx = getFsExecutor({ kind: "legacy" });
+  const longName = "n".repeat(300);
+  const err = await createNoReplace(fx, dir, longName, Buffer.from("x")).catch((e) => e);
+  expect(err?.code).toBe("ENAMETOOLONG");
+  expect(readdirSync(dir)).toEqual([]);
+});
+
 test("keep both picks the first free numbered name in the folder", async () => {
   const dir = folder();
   mkdirSync(join(dir, "sub"));

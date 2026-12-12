@@ -248,17 +248,30 @@ filesystem deletion into a general recovery service.
   with "replace", "keep mine" save or replace across files.
   Explicit restore and purge actions retain the actor/root/mapping binding and audit the item id,
   not a filesystem path.
-- Three other writes use the same Trash so that no content is lost without the person choosing
-  it (audit item R6). An upload onto a taken name is refused unless the request says
-  `onExists=keep_both` (a free numbered name, created without replacing anything) or
-  `onExists=replace` (the old file is moved to the Trash first; if the move fails nothing is
-  written). An editor save with `diskVersionToTrash` moves the version on disk to the Trash
-  first and is refused when the disk changed again. Replace across files keeps a private copy
-  (0600) of each file's earlier content as an ordinary Trash item before it writes the file (no
-  copy, no write); `POST /api/files/replace/undo` writes a copy back only while the file still
-  holds exactly what the replace wrote (SHA-256). Copies expire after 7 days, and only the
-  latest 20 replaces per person and root keep theirs. Under per-user isolation all of this runs
-  as the person through the root helper, as the Trash does.
+- Four other writers use the same Trash so that no content is lost without the person choosing
+  it (audit item R6): an upload with `onExists=replace`, an editor save with
+  `diskVersionToTrash` ("keep mine"), replace across files, and its Undo
+  (`POST /api/files/replace/undo`). An upload onto a taken name without a choice is refused;
+  `onExists=keep_both` creates a free numbered name without replacing anything. All four put new
+  content where a file is in one way (`swapThroughTrash`, `backend/services/file-trash.ts`):
+  move whatever is at the path into the Trash (one rename), check the thing that was moved (a
+  regular file for the upload; the time and size the person was shown for "keep mine"; the
+  SHA-256 the preview read for replace; the SHA-256 the replace wrote for Undo), put it back
+  without replacing anything when the check fails (it stays in the Trash if something new has the
+  name), and otherwise create the new content with an exclusive create that never replaces an
+  entry. A file written by somebody else at any moment is therefore either refused and kept, or
+  kept with the earlier version in the Trash; nothing is overwritten. **The path is absent for an
+  instant between the move and the create**: that is the price of never overwriting. Undo also
+  checks the earlier version's SHA-256 before it is put back. Every answer after a move names the
+  Trash item (`trashItemId`); answers carry fixed reasons and sentences, never an internal error
+  text. Earlier versions kept by a replace expire after 7 days, and only the latest 20 open
+  replaces per person and root keep theirs; the bound is a count, not bytes (disk limits belong
+  to audit item S11). Without per-user isolation the exclusive create (`createExclusive` in the
+  file executor) works on the path the route resolved inside the granted root, like every other
+  legacy file write: a folder above it swapped for a link by a concurrent writer is not a
+  boundary in that mode, because every person's terminal already runs as the service account
+  there. Under per-user isolation all of this runs as the person through the root helper, as the
+  Trash does.
 - Trash under per-user isolation relies on operations of the root helper's file part (identity,
   exact move, exact delete). The root helper is installed by root outside the release (§9.6); a
   release does not install or upgrade it. Do not infer Trash under isolation from behaviour with

@@ -1,5 +1,5 @@
 import { ApiRequest as Request } from "./test-support/api-request";
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, mock, test } from "bun:test";
 import {
   chmod,
   mkdir,
@@ -31,6 +31,48 @@ import {
 // chained `bun test` call in test:unit. Without isolation (one service
 // account); files-data-loss-isolation.test.ts runs the same rules through the
 // file helper as a mapped person.
+
+// Review round 1: deterministic boundaries. Every file executor the server
+// makes is wrapped; a test registers a one-shot hook on one executor method
+// whose arguments match, and the hook runs right before that call (a
+// competing write, a new folder, a failure) or rewrites its answer. This is
+// how a write by somebody else is put exactly between two steps.
+type FxHook = {
+  method: string;
+  when: (args: any[]) => boolean;
+  run?: (args: any[]) => unknown | Promise<unknown>;
+  after?: (result: any) => any;
+};
+const fxHooks: FxHook[] = [];
+const realFsExecutor = await import("./services/fs-executor");
+const realGetFsExecutor = realFsExecutor.getFsExecutor;
+mock.module("./services/fs-executor", () => ({
+  ...realFsExecutor,
+  getFsExecutor: (...args: Parameters<typeof realGetFsExecutor>) => {
+    const base = realGetFsExecutor(...args) as any;
+    return new Proxy(base, {
+      get(target, prop) {
+        const value = target[prop];
+        if (typeof value !== "function") return value;
+        return async (...callArgs: any[]) => {
+          const i = fxHooks.findIndex(
+            (h) => h.method === prop && h.when(callArgs),
+          );
+          const hook = i >= 0 ? fxHooks.splice(i, 1)[0] : null;
+          if (hook?.run) await hook.run(callArgs);
+          const result = await value.apply(target, callArgs);
+          return hook?.after ? hook.after(result) : result;
+        };
+      },
+    });
+  },
+}));
+
+// A hook that never ran means its boundary was never reached: fail loudly.
+afterEach(() => {
+  const left = fxHooks.splice(0).map((h) => h.method);
+  expect(left).toEqual([]);
+});
 
 let stateDir: string;
 let root: string;
@@ -449,3 +491,271 @@ test("a replace whose copy cannot be kept changes nothing in that file", async (
     await chmod(trash, 0o700);
   }
 });
+
+// ── Review round 1: a competing write at each boundary ──────────────────────
+// Each test asserts the final content at the path AND every Trash item of the
+// test's folder.
+
+const rel = (dir: string, name: string) => `${dir.slice(root.length + 1)}/${name}`;
+const onPath = (relPath: string) => (args: any[]) => args[1] === relPath;
+
+async function itemsOf(dir: string): Promise<Array<{ id: string; name: string; content: string }>> {
+  const prefix = dir.slice(root.length + 1) + "/";
+  const out = [];
+  for (const item of await trashItems()) {
+    if (!item.originalRelPath.startsWith(prefix)) continue;
+    out.push({
+      id: item.id,
+      name: item.originalRelPath.slice(prefix.length),
+      content: await readFile(join(root, TRASH, item.id), "utf8").catch(() => "<not a file>"),
+    });
+  }
+  return out.sort((a, b) => (a.name + a.content < b.name + b.content ? -1 : 1));
+}
+
+async function previewAndApply(cwd: string, query: string, replacement: string) {
+  const preview = await send("POST", "/api/files/replace", { cwd, query, replacement, preview: true });
+  expect(preview.status).toBe(200);
+  return send("POST", "/api/files/replace", {
+    cwd,
+    query,
+    replacement,
+    preview: false,
+    previewToken: preview.body.previewToken,
+    files: preview.body.files.map((f: any) => f.path),
+  });
+}
+
+test("replace: a save by somebody else between the preview's read and the move is refused and kept; nothing in the Trash", async () => {
+  const dir = await freshDir("race-rep-1-");
+  await writeFile(join(dir, "a.txt"), "one OLD_R1 two\n");
+  fxHooks.push({
+    method: "identity",
+    when: onPath(rel(dir, "a.txt")),
+    run: () => writeFile(join(dir, "a.txt"), "one OLD_R1 two, saved by somebody else\n"),
+  });
+  const applied = await previewAndApply(dir, "OLD_R1", "NEW_R1");
+  expect(applied.status).toBe(200);
+  expect(applied.body.results).toEqual([{ path: join(dir, "a.txt"), state: "skipped_conflict" }]);
+  expect(applied.body.undo).toBeUndefined();
+  expect(await readFile(join(dir, "a.txt"), "utf8")).toBe("one OLD_R1 two, saved by somebody else\n");
+  expect(await itemsOf(dir)).toEqual([]);
+});
+
+test("replace: a file that appears between the move and the create is kept; the earlier version is in the Trash", async () => {
+  const dir = await freshDir("race-rep-2-");
+  await writeFile(join(dir, "a.txt"), "one OLD_R2 two\n");
+  fxHooks.push({
+    method: "createExclusive",
+    when: onPath(rel(dir, "a.txt")),
+    run: () => writeFile(join(dir, "a.txt"), "a new file\n"),
+  });
+  const applied = await previewAndApply(dir, "OLD_R2", "NEW_R2");
+  const result = applied.body.results[0];
+  expect(result).toMatchObject({ state: "skipped_conflict", reason: "appeared" });
+  expect(await readFile(join(dir, "a.txt"), "utf8")).toBe("a new file\n");
+  expect(await itemsOf(dir)).toEqual([
+    { id: result.trashItemId, name: "a.txt", content: "one OLD_R2 two\n" },
+  ]);
+});
+
+async function replacedOnce(prefix: string, token: string) {
+  const dir = await freshDir(prefix);
+  await writeFile(join(dir, "a.txt"), `x ${token} y\n`);
+  const applied = await previewAndApply(dir, token, `${token}_NEW`);
+  expect(applied.body.counts.replaced).toBe(1);
+  return { dir, id: applied.body.undo.id as string, before: `x ${token} y\n`, after: `x ${token}_NEW y\n` };
+}
+
+test("Undo: a save after the replace and before the move is refused and kept; the earlier version stays in the Trash", async () => {
+  const { dir, id, before } = await replacedOnce("race-undo-1-", "TOK_U1");
+  fxHooks.push({
+    method: "identity",
+    when: onPath(rel(dir, "a.txt")),
+    run: () => writeFile(join(dir, "a.txt"), "edited after the replace\n"),
+  });
+  const undo = await send("POST", "/api/files/replace/undo", { id });
+  expect(undo.body.results[0].state).toBe("changed_since");
+  expect(await readFile(join(dir, "a.txt"), "utf8")).toBe("edited after the replace\n");
+  expect((await itemsOf(dir)).map((i) => [i.name, i.content])).toEqual([["a.txt", before]]);
+});
+
+test("Undo: a file that appears between the move and the create is kept; both earlier contents are in the Trash", async () => {
+  const { dir, id, before, after } = await replacedOnce("race-undo-2-", "TOK_U2");
+  fxHooks.push({
+    method: "createExclusive",
+    when: onPath(rel(dir, "a.txt")),
+    run: () => writeFile(join(dir, "a.txt"), "a new file\n"),
+  });
+  const undo = await send("POST", "/api/files/replace/undo", { id });
+  expect(undo.body.results[0]).toMatchObject({ state: "appeared" });
+  expect(await readFile(join(dir, "a.txt"), "utf8")).toBe("a new file\n");
+  expect((await itemsOf(dir)).map((i) => i.content).sort()).toEqual([after, before].sort());
+});
+
+test("Undo: an earlier version whose content does not match the recorded sum is not put back; nothing moves", async () => {
+  const { dir, id, before, after } = await replacedOnce("race-undo-3-", "TOK_U3");
+  fxHooks.push({
+    method: "read",
+    when: (args) => String(args[1]).startsWith(`${TRASH}/`),
+    after: (result: any) => ({ ...result, content: Buffer.from("not what was kept\n") }),
+  });
+  const undo = await send("POST", "/api/files/replace/undo", { id });
+  expect(undo.body.results[0].state).toBe("copy_changed");
+  expect(await readFile(join(dir, "a.txt"), "utf8")).toBe(after);
+  expect((await itemsOf(dir)).map((i) => i.content)).toEqual([before]);
+});
+
+test("Undo: a second Undo of the same replace while one runs is refused with 409, not queued", async () => {
+  const { dir, id, before } = await replacedOnce("race-undo-4-", "TOK_U4");
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let reached!: () => void;
+  const atGate = new Promise<void>((resolve) => (reached = resolve));
+  fxHooks.push({
+    method: "identity",
+    when: onPath(rel(dir, "a.txt")),
+    run: async () => {
+      reached();
+      await gate;
+    },
+  });
+  const first = send("POST", "/api/files/replace/undo", { id });
+  await atGate;
+  const second = await send("POST", "/api/files/replace/undo", { id });
+  expect(second.status).toBe(409);
+  expect(second.body.reason).toBe("undo_in_progress");
+  release();
+  expect((await first).body.counts).toEqual({ restored: 1 });
+  expect(await readFile(join(dir, "a.txt"), "utf8")).toBe(before);
+  expect(await itemsOf(dir)).toEqual([]);
+});
+
+test("keep mine: a disk change right before the move is refused (409), the change is back in place, nothing saved", async () => {
+  const dir = await freshDir("race-mine-");
+  const path = join(dir, "a.txt");
+  await writeFile(path, "shown");
+  const shown = await openForEdit(path);
+  fxHooks.push({
+    method: "identity",
+    when: onPath(rel(dir, "a.txt")),
+    run: () => changeOnDisk(path, "changed again right before the move"),
+  });
+  const answer = await send("PUT", "/api/files/content", {
+    path,
+    content: "mine",
+    expectedMtimeMs: shown.mtimeMs,
+    diskVersionToTrash: true,
+  });
+  expect(answer.status).toBe(409);
+  expect(answer.body.reason).toBe("mtime_conflict");
+  expect(await readFile(path, "utf8")).toBe("changed again right before the move");
+  expect(await itemsOf(dir)).toEqual([]);
+});
+
+test("upload replace: a folder that appears under the name is put back, never replaced", async () => {
+  const dir = await freshDir("race-up-1-");
+  await writeFile(join(dir, "x.txt"), "old");
+  fxHooks.push({
+    method: "identity",
+    when: onPath(rel(dir, "x.txt")),
+    run: async () => {
+      await rm(join(dir, "x.txt"));
+      await mkdir(join(dir, "x.txt"));
+      await writeFile(join(dir, "x.txt", "inside"), "kept");
+    },
+  });
+  const answer = await upload(dir, "x.txt", "new", "replace");
+  expect(answer.status).toBe(409);
+  expect(answer.body).toMatchObject({ reason: "upload_exists", existingKind: "dir" });
+  expect(await readFile(join(dir, "x.txt", "inside"), "utf8")).toBe("kept");
+  expect(await itemsOf(dir)).toEqual([]);
+});
+
+test("upload replace: a create that fails after the move puts the old file back and names its Trash item", async () => {
+  const dir = await freshDir("race-up-2-");
+  await writeFile(join(dir, "x.txt"), "old");
+  fxHooks.push({
+    method: "createExclusive",
+    when: onPath(rel(dir, "x.txt")),
+    run: () => {
+      throw new realFsExecutor.FsExecError("io_error", "No space left on device /private/path");
+    },
+  });
+  const answer = await upload(dir, "x.txt", "new", "replace");
+  expect(answer.status).toBe(409);
+  expect(answer.body).toMatchObject({ reason: "upload_create_failed", restored: true });
+  expect(typeof answer.body.trashItemId).toBe("string");
+  expect(JSON.stringify(answer.body)).not.toContain("/private/path");
+  expect(await readFile(join(dir, "x.txt"), "utf8")).toBe("old");
+  expect(await itemsOf(dir)).toEqual([]);
+});
+
+test("no answer of these writers carries an internal error text", async () => {
+  const dir = await freshDir("race-detail-");
+  await writeFile(join(dir, "k.txt"), "keep");
+  const trash = join(root, TRASH);
+  await mkdir(trash, { recursive: true });
+  await chmod(trash, 0o755);
+  try {
+    const up = await upload(dir, "k.txt", "new", "replace");
+    expect(up.body.reason).toBe("upload_replace_not_trashed");
+    expect(up.body.detail).toBeUndefined();
+    const shown = await openForEdit(join(dir, "k.txt"));
+    const save = await send("PUT", "/api/files/content", {
+      path: join(dir, "k.txt"),
+      content: "mine",
+      expectedMtimeMs: shown.mtimeMs,
+      diskVersionToTrash: true,
+    });
+    expect(save.body.reason).toBe("save_trash_failed");
+    expect(save.body.detail).toBeUndefined();
+  } finally {
+    await chmod(trash, 0o700);
+  }
+  expect(await readFile(join(dir, "k.txt"), "utf8")).toBe("keep");
+});
+
+test("cleanup: past the newest twenty replaces the earlier versions are removed, a failed removal is tried again, finished records are deleted", async () => {
+  const dir = await freshDir("cleanup-");
+  const prefix = dir.slice(root.length + 1) + "/";
+  const listed = async () =>
+    (await trashItems())
+      .filter((i) => i.originalRelPath.startsWith(prefix))
+      .map((i) => i.originalRelPath.slice(prefix.length))
+      .sort();
+  // One replace that is undone at once: its record is closed.
+  await writeFile(join(dir, "f00.txt"), "W00 x\n");
+  const done = await previewAndApply(dir, "W00", "D00");
+  expect((await send("POST", "/api/files/replace/undo", { id: done.body.undo.id })).body.counts).toEqual({ restored: 1 });
+  // Twenty-one more, one file each.
+  const ids: string[] = [];
+  for (let n = 1; n <= 21; n++) {
+    const name = `f${String(n).padStart(2, "0")}.txt`;
+    await writeFile(join(dir, name), `W${n}X y\n`);
+    if (n === 21)
+      // The first removal of this cleanup fails once.
+      fxHooks.push({
+        method: "removeExact",
+        when: () => true,
+        run: () => {
+          throw new realFsExecutor.FsExecError("io_error", "busy");
+        },
+      });
+    ids.push((await previewAndApply(dir, `W${n}X`, `D${n}X`)).body.undo.id);
+  }
+  // The 21st replace made f01 the oldest past twenty; its removal failed, so
+  // its earlier version is still listed and its record is kept for later.
+  expect((await listed()).includes("f01.txt")).toBe(true);
+  expect((await listed()).length).toBe(21);
+  // The finished record was deleted.
+  expect((await send("POST", "/api/files/replace/undo", { id: done.body.undo.id })).status).toBe(404);
+  // The next replace tries f01 again and also removes f02.
+  await writeFile(join(dir, "f22.txt"), "W22X y\n");
+  await previewAndApply(dir, "W22X", "D22X");
+  const after = await listed();
+  expect(after.includes("f01.txt")).toBe(false);
+  expect(after.includes("f02.txt")).toBe(false);
+  expect(after.length).toBe(20);
+  expect((await send("POST", "/api/files/replace/undo", { id: ids[0] })).status).toBe(404);
+}, 60_000);

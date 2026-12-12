@@ -1,5 +1,3 @@
-import { chmod, link, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
 import { FsExecError, type FsExecutor } from "./fs-executor";
 
 // What happens when an upload (POST /api/files/upload) meets a name that is
@@ -45,12 +43,11 @@ export function firstFreeNumberedName(
 }
 
 /** Create a file that must not exist yet; FsExecError "exists" when it does.
- * Never replaces an entry, also not one that appears meanwhile. Under
- * isolation it is the file helper's exclusive create, as the person. Without
- * isolation (one service account) the content is written to a private
- * temporary file beside the target and hard-linked to the name (link() never
- * replaces anything), because the helper's request limit (32 MiB, base64)
- * is smaller than the 25 MiB upload limit. */
+ * Never replaces an entry, also not one that appears meanwhile. This is the
+ * file executor's exclusive create (fs-executor.ts, createExclusive): under
+ * isolation the file helper's, as the person; without isolation a private
+ * temporary file published with link(), so the 25 MiB upload limit is not
+ * bound by the helper's 32 MiB (base64) request envelope. */
 export async function createNoReplace(
   fx: FsExecutor,
   root: string,
@@ -58,28 +55,7 @@ export async function createNoReplace(
   content: Buffer,
   mode?: number,
 ): Promise<void> {
-  if (fx.brokered) {
-    await fx.create(root, relPath, content, mode);
-    return;
-  }
-  const target = relPath ? join(root, relPath) : root;
-  const tmp = join(
-    dirname(target),
-    `.deckterm-upload-${process.pid}-${Math.random().toString(36).slice(2)}`,
-  );
-  await writeFile(tmp, content, { mode: 0o600, flag: "wx" });
-  try {
-    await chmod(tmp, mode ?? 0o666 & ~process.umask());
-    try {
-      await link(tmp, target);
-    } catch (err) {
-      if ((err as { code?: string })?.code === "EEXIST")
-        throw new FsExecError("exists", "a file with that name already exists");
-      throw err;
-    }
-  } finally {
-    await rm(tmp, { force: true }).catch(() => {});
-  }
+  await fx.createExclusive(root, relPath, content, mode);
 }
 
 /** Create the upload under the first free name of the kind "name (1).ext"

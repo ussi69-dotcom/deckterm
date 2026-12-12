@@ -1,19 +1,21 @@
 import type { Database } from "bun:sqlite";
 
 // Undo for replace across files (POST /api/files/replace, then
-// POST /api/files/replace/undo). Before a replace changes a file, the server
-// keeps a copy of the file's content in the Trash (keepCopyInTrash in
-// file-trash.ts). This module records, per replace, which files changed and
-// which Trash copy holds each one's earlier content, so "Undo" can put every
-// file back. A file is put back only while it still holds exactly what the
-// replace wrote (its SHA-256 is recorded here); a file changed again since is
-// refused with a plain reason and keeps its newer content.
+// POST /api/files/replace/undo). A replace moves each file into the Trash and
+// creates the new content in its place (swapThroughTrash in file-trash.ts), so
+// the earlier version IS a Trash item. This module records, per replace,
+// which files changed, which Trash item holds each one's earlier version, and
+// two SHA-256 sums: of the earlier version (checked before it is put back) and
+// of what the replace wrote (a file that no longer holds exactly that changed
+// again since and is refused with a plain reason, keeping its newer content).
 //
-// Lifetime: a record and its copies last REPLACE_UNDO_KEEP_DAYS (the Trash
-// cleans the copies up as expired items), and only the newest
-// REPLACE_UNDO_MAX_RECORDS records per person and root keep their copies;
-// older ones are closed and their copies removed at the next replace. So the
-// kept copies cannot grow without bound.
+// Lifetime: a record and its Trash items last REPLACE_UNDO_KEEP_DAYS (the
+// Trash cleans the items up as expired ones), and only the newest
+// REPLACE_UNDO_MAX_RECORDS open records per person and root keep their items;
+// at the next replace older ones have their items removed and the record is
+// deleted, and a removal that failed is tried again at the next replace. The
+// bound is a count, not bytes: disk limits belong to the limits slice (audit
+// S11).
 
 export const REPLACE_UNDO_KEEP_DAYS = 7;
 export const REPLACE_UNDO_MAX_RECORDS = 20;
@@ -23,6 +25,8 @@ export type ReplaceUndoEntry = {
   relPath: string;
   /** The Trash item that holds the content from before the replace. */
   trashItemId: string;
+  /** SHA-256 (hex) of the content from before the replace. */
+  beforeSha256: string;
   /** SHA-256 (hex) of the content the replace wrote. */
   afterSha256: string;
   /** "kept" until undone; then "restored". */
@@ -149,14 +153,41 @@ export function saveReplaceUndoEntries(
   const status = entries.every((e) => e.state === "restored")
     ? "closed"
     : "open";
+  // A record closed meanwhile (by the cleanup) stays closed.
   db.query(
-    "UPDATE file_replace_undo SET entries_json = ?, status = ? WHERE id = ?",
+    `UPDATE file_replace_undo
+        SET entries_json = ?,
+            status = CASE WHEN status = 'closed' THEN 'closed' ELSE ? END
+      WHERE id = ?`,
   ).run(JSON.stringify(entries), status, id);
 }
 
 export function closeReplaceUndo(db: Database, id: string): void {
   db.query("UPDATE file_replace_undo SET status = 'closed' WHERE id = ?").run(
     id,
+  );
+}
+
+export function deleteReplaceUndo(db: Database, id: string): void {
+  db.query("DELETE FROM file_replace_undo WHERE id = ?").run(id);
+}
+
+/** Delete up to `limit` closed records of one person and root (every file
+ * was put back). Bounded, like the rest of the cleanup. */
+export function deleteClosedReplaceUndos(
+  db: Database,
+  actorId: string,
+  rootPath: string,
+  limit = 50,
+): number {
+  db.query(
+    `DELETE FROM file_replace_undo WHERE id IN (
+       SELECT id FROM file_replace_undo
+        WHERE actor_id = ? AND root_path = ? AND status = 'closed'
+        LIMIT ?)`,
+  ).run(actorId, rootPath, limit);
+  return Number(
+    (db.query("SELECT changes() AS n").get() as { n: number }).n,
   );
 }
 
