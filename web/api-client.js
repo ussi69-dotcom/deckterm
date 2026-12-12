@@ -9,6 +9,12 @@
 // script made never moves that time. The header grants nothing; the server
 // uses it only to decide whether to extend the idle time.
 //
+// The minute is measured on two clocks, and both must agree: the wall clock
+// (it keeps counting while the computer sleeps, but can be set backwards) and
+// the monotonic clock (it cannot be set, but may stand still during sleep).
+// So neither a clock moved backwards nor a computer that slept turns a poll
+// into activity.
+//
 // A 401 answer with reason "signin_required" (the sign-in session has ended)
 // is announced once per answer as the window event "deckterm:signin-required";
 // app.js turns it into one "Sign in again" notice. Nothing here reads, copies
@@ -19,21 +25,34 @@
   const SIGNIN_REQUIRED_EVENT = "deckterm:signin-required";
   const TRUSTED_INPUT_EVENTS = ["keydown", "pointerdown", "touchstart"];
 
-  function installApiClient(win, loc, now = () => Date.now()) {
+  // `clocks` is for tests: one function (both clocks), or { wall, mono }.
+  function installApiClient(win, loc, clocks) {
     const nativeFetch = win.fetch.bind(win);
-    let lastTrustedInputAt = null;
+    const wall =
+      typeof clocks === "function" ? clocks : clocks?.wall || (() => Date.now());
+    const mono =
+      typeof clocks === "function"
+        ? clocks
+        : clocks?.mono ||
+          (() => (win.performance ? win.performance.now() : Date.now()));
+    let lastTrustedInput = null;
 
     const noteInput = (event) => {
       // Only the browser sets isTrusted; dispatchEvent from a script cannot.
-      if (event && event.isTrusted === true) lastTrustedInputAt = now();
+      if (event && event.isTrusted === true) {
+        lastTrustedInput = { wall: wall(), mono: mono() };
+      }
     };
     for (const type of TRUSTED_INPUT_EVENTS) {
       win.addEventListener(type, noteInput, { capture: true, passive: true });
     }
 
+    const withinWindow = (elapsed) =>
+      elapsed >= 0 && elapsed <= ACTIVITY_WINDOW_MS;
     const recentlyActive = () =>
-      lastTrustedInputAt !== null &&
-      now() - lastTrustedInputAt <= ACTIVITY_WINDOW_MS;
+      lastTrustedInput !== null &&
+      withinWindow(wall() - lastTrustedInput.wall) &&
+      withinWindow(mono() - lastTrustedInput.mono);
 
     const announceSignInRequired = (response) => {
       if (!response || response.status !== 401) return;

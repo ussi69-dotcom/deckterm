@@ -13,11 +13,13 @@ import {
 
 const ORIGIN = "https://deckterm.example.test";
 
-function fakePage({ answer } = {}) {
+function fakePage({ answer, twoClocks = false } = {}) {
   const listeners = {};
   const calls = [];
   const announced = [];
   let clock = 1_000_000;
+  // With twoClocks the wall clock and the monotonic clock move separately.
+  let monoClock = 5_000;
   const win = {
     fetch: async (input, init) => {
       calls.push({ input, init });
@@ -32,7 +34,11 @@ function fakePage({ answer } = {}) {
     },
     Event,
   };
-  installApiClient(win, { href: `${ORIGIN}/`, origin: ORIGIN }, () => clock);
+  installApiClient(
+    win,
+    { href: `${ORIGIN}/`, origin: ORIGIN },
+    twoClocks ? { wall: () => clock, mono: () => monoClock } : () => clock,
+  );
   return {
     win,
     calls,
@@ -40,6 +46,9 @@ function fakePage({ answer } = {}) {
     listeners,
     advance: (ms) => {
       clock += ms;
+    },
+    advanceMono: (ms) => {
+      monoClock += ms;
     },
     input: (type, isTrusted) => {
       for (const { fn } of listeners[type] || []) fn({ type, isTrusted });
@@ -90,6 +99,46 @@ test("header only within 60 s of a trusted input event", async () => {
   await page.win.fetch("https://other.example.test/api/terminals");
   expect(page.calls.at(-1).init).toBeUndefined();
   expect(ACTIVITY_WINDOW_MS).toBe(60_000);
+});
+
+test("a clock set backwards, or a computer that slept, does not turn a poll into activity", async () => {
+  // Both clocks agree: the header is there.
+  const ok = fakePage({ twoClocks: true });
+  ok.input("keydown", true);
+  ok.advance(30_000);
+  ok.advanceMono(30_000);
+  await ok.win.fetch("/api/terminals");
+  expect(ok.headers().get(ACTIVITY_HEADER)).toBe("1");
+
+  // The wall clock was set back ten minutes after the input. Six real
+  // minutes later the wall clock still reads "before the input".
+  const setBack = fakePage({ twoClocks: true });
+  setBack.input("keydown", true);
+  setBack.advance(-600_000 + 360_000);
+  setBack.advanceMono(360_000);
+  await setBack.win.fetch("/api/terminals");
+  expect(setBack.headers().has(ACTIVITY_HEADER)).toBe(false);
+  // Even a moment after the input, a wall clock that reads earlier than the
+  // input is no proof of recent input.
+  const justSetBack = fakePage({ twoClocks: true });
+  justSetBack.input("keydown", true);
+  justSetBack.advance(-600_000);
+  justSetBack.advanceMono(1_000);
+  await justSetBack.win.fetch("/api/terminals");
+  expect(justSetBack.headers().has(ACTIVITY_HEADER)).toBe(false);
+
+  // The computer slept for ten minutes and its monotonic clock stood still.
+  const slept = fakePage({ twoClocks: true });
+  slept.input("pointerdown", true);
+  slept.advance(600_000);
+  slept.advanceMono(1_000);
+  await slept.win.fetch("/api/terminals");
+  expect(slept.headers().has(ACTIVITY_HEADER)).toBe(false);
+
+  // New real input counts again at once.
+  slept.input("keydown", true);
+  await slept.win.fetch("/api/terminals");
+  expect(slept.headers().get(ACTIVITY_HEADER)).toBe("1");
 });
 
 test("untrusted (script-made) events do not count", async () => {
