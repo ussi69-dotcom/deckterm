@@ -337,7 +337,7 @@ test("foundation C1 exposes a minimal route capability registry", () => {
     resourceId: "term_123",
   });
   expect(getRouteCapability("DELETE", "/api/terminals/term_123")).toEqual({
-    capability: "terminal.manage",
+    capability: "terminal.end",
     resourceType: "terminal",
     resourceId: "term_123",
   });
