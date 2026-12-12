@@ -1,0 +1,379 @@
+import { describe, expect, test } from "bun:test";
+import {
+  BROKER_INSTALLED_FILES,
+  BrokerStartupError,
+  REQUIRED_BROKER_PROTOCOL,
+  brokerCheckDetailed,
+  decideBrokerCompatibility,
+  enforceBrokerHandshake,
+  parseBrokerCheckOutput,
+  type BrokerCheckReport,
+} from "./services/broker-client";
+import { brokerVersionDoctorCheck } from "./onboarding-doctor";
+
+/**
+ * Broker version handshake (isolation plan slice I2, audit M13). The server
+ * asks the installed launch broker which protocol it speaks and refuses to
+ * start under isolation when that is outside its range. These cases are
+ * pure: no broker, no sudo, no foundation state.
+ */
+
+const HASH_A = "a".repeat(64);
+const HASH_B = "b".repeat(64);
+const HASH_C = "c".repeat(64);
+const SAME: Record<string, string> = {
+  "deckterm-broker": HASH_A,
+  "deckterm-capture": HASH_B,
+  "deckterm-fs-helper": HASH_C,
+};
+
+function report(
+  protocol: number,
+  compatibleFrom: number,
+  files: Record<string, string | null> | null = SAME,
+): BrokerCheckReport {
+  return { protocol, compatibleFrom, namespace: "deckterm", files };
+}
+
+describe("decideBrokerCompatibility", () => {
+  test("broker {protocol 2, from 1} with a server needing 2 starts", () => {
+    expect(decideBrokerCompatibility(report(2, 1), 2, SAME)).toEqual({
+      decision: "start",
+    });
+  });
+
+  test("broker {1, 1} refuses broker_too_old", () => {
+    expect(decideBrokerCompatibility(report(1, 1), 2, SAME)).toEqual({
+      decision: "refuse",
+      reason: "broker_too_old",
+    });
+  });
+
+  test("broker {3, 3} refuses broker_too_new", () => {
+    expect(decideBrokerCompatibility(report(3, 3), 2, SAME)).toEqual({
+      decision: "refuse",
+      reason: "broker_too_new",
+    });
+  });
+
+  test("the range is inclusive at both ends", () => {
+    expect(decideBrokerCompatibility(report(2, 2), 2, SAME).decision).toBe(
+      "start",
+    );
+    expect(decideBrokerCompatibility(report(3, 2), 2, SAME).decision).toBe(
+      "start",
+    );
+  });
+
+  test("different hashes with a compatible protocol start with a warning", () => {
+    const theirs = { ...SAME, "deckterm-capture": HASH_A };
+    expect(decideBrokerCompatibility(report(2, 1, theirs), 2, SAME)).toEqual({
+      decision: "start_warn",
+      reason: "files_differ",
+      differing: ["deckterm-capture"],
+    });
+  });
+
+  test("a file either side could not hash counts as different", () => {
+    const theirs = { ...SAME, "deckterm-fs-helper": null };
+    const ours = { ...SAME, "deckterm-broker": null };
+    expect(decideBrokerCompatibility(report(2, 1, theirs), 2, ours)).toEqual({
+      decision: "start_warn",
+      reason: "files_differ",
+      differing: ["deckterm-broker", "deckterm-fs-helper"],
+    });
+  });
+
+  test("a file missing from the broker's list counts as different", () => {
+    const theirs: Record<string, string> = { ...SAME };
+    delete theirs["deckterm-capture"];
+    expect(
+      decideBrokerCompatibility(report(2, 1, theirs), 2, SAME),
+    ).toMatchObject({ decision: "start_warn", differing: ["deckterm-capture"] });
+  });
+
+  test("the protocol is decided before the files", () => {
+    const theirs = { ...SAME, "deckterm-broker": HASH_C };
+    expect(decideBrokerCompatibility(report(1, 1, theirs), 2, SAME)).toEqual({
+      decision: "refuse",
+      reason: "broker_too_old",
+    });
+  });
+
+  test("the server in this slice requires protocol 2", () => {
+    expect(REQUIRED_BROKER_PROTOCOL).toBe(2);
+    expect([...BROKER_INSTALLED_FILES]).toEqual([
+      "deckterm-broker",
+      "deckterm-capture",
+      "deckterm-fs-helper",
+    ]);
+  });
+});
+
+describe("parseBrokerCheckOutput", () => {
+  test("plain ok output (an older broker) reads as protocol 1", () => {
+    const parsed = parseBrokerCheckOutput("ok\n");
+    expect(parsed).toEqual({
+      protocol: 1,
+      compatibleFrom: 1,
+      namespace: null,
+      files: null,
+    });
+    expect(
+      decideBrokerCompatibility(parsed!, REQUIRED_BROKER_PROTOCOL, SAME),
+    ).toEqual({ decision: "refuse", reason: "broker_too_old" });
+  });
+
+  test("check --json output is read field by field", () => {
+    const out = JSON.stringify({
+      ok: true,
+      protocol: 2,
+      compatible_from: 1,
+      namespace: "deckterm",
+      files: { ...SAME, "deckterm-capture": null },
+    });
+    expect(parseBrokerCheckOutput(out + "\n")).toEqual({
+      protocol: 2,
+      compatibleFrom: 1,
+      namespace: "deckterm",
+      files: { ...SAME, "deckterm-capture": null },
+    });
+  });
+
+  test("anything else is not a usable answer", () => {
+    for (const out of [
+      "",
+      "ok ok",
+      "OK",
+      "{}",
+      "[]",
+      "null",
+      JSON.stringify({ ok: false, protocol: 2, compatible_from: 1 }),
+      JSON.stringify({ ok: true, protocol: "2", compatible_from: 1 }),
+      JSON.stringify({ ok: true, protocol: 2 }),
+      JSON.stringify({ ok: true, protocol: 0, compatible_from: 0 }),
+      JSON.stringify({ ok: true, protocol: 2.5, compatible_from: 1 }),
+    ]) {
+      expect(parseBrokerCheckOutput(out)).toBeNull();
+    }
+  });
+
+  test("a hash that is not 64 hex characters is dropped to null", () => {
+    const out = JSON.stringify({
+      ok: true,
+      protocol: 2,
+      compatible_from: 1,
+      files: { "deckterm-broker": "not-a-hash", "deckterm-capture": HASH_B },
+    });
+    expect(parseBrokerCheckOutput(out)?.files).toEqual({
+      "deckterm-broker": null,
+      "deckterm-capture": HASH_B,
+    });
+  });
+});
+
+describe("brokerCheckDetailed", () => {
+  type Call = string[];
+  function runner(answers: Record<string, { code: number; stdout: string }>) {
+    const calls: Call[] = [];
+    const run = async (args: string[]) => {
+      calls.push(args);
+      return answers[args.join(" ")] ?? { code: 1, stdout: "" };
+    };
+    return { calls, run };
+  }
+
+  test("asks check --json first and reads its answer", async () => {
+    const r = runner({
+      "check --json": {
+        code: 0,
+        stdout: JSON.stringify({ ok: true, protocol: 2, compatible_from: 1, files: SAME }),
+      },
+    });
+    const out = await brokerCheckDetailed({}, r.run);
+    expect(r.calls).toEqual([["check", "--json"]]);
+    expect(out?.protocol).toBe(2);
+  });
+
+  test("an older broker refuses --json and answers plain check with ok: protocol 1", async () => {
+    const r = runner({
+      "check --json": { code: 2, stdout: "" },
+      check: { code: 0, stdout: "ok\n" },
+    });
+    const out = await brokerCheckDetailed({}, r.run);
+    expect(r.calls).toEqual([["check", "--json"], ["check"]]);
+    expect(out).toEqual({ protocol: 1, compatibleFrom: 1, namespace: null, files: null });
+  });
+
+  test("a failing broker is no answer at all", async () => {
+    const r = runner({
+      "check --json": { code: 1, stdout: "" },
+      check: { code: 1, stdout: "" },
+    });
+    expect(await brokerCheckDetailed({}, r.run)).toBeNull();
+  });
+
+  test("plain check that exits 0 without exactly ok is no answer", async () => {
+    const r = runner({
+      "check --json": { code: 2, stdout: "" },
+      check: { code: 0, stdout: "fine\n" },
+    });
+    expect(await brokerCheckDetailed({}, r.run)).toBeNull();
+  });
+
+  test("check --json that exits 0 with unreadable output is no answer", async () => {
+    const r = runner({
+      "check --json": { code: 0, stdout: "garbage" },
+      check: { code: 0, stdout: "ok\n" },
+    });
+    expect(await brokerCheckDetailed({}, r.run)).toBeNull();
+  });
+});
+
+describe("enforceBrokerHandshake (start-up under isolation)", () => {
+  function deps(answer: BrokerCheckReport | null) {
+    const audits: Array<{ decision: string; reason: string; data: Record<string, unknown> }> = [];
+    const warnings: string[] = [];
+    return {
+      audits,
+      warnings,
+      deps: {
+        check: async () => answer,
+        releaseFiles: async () => SAME,
+        audit: (row: { decision: "allow" | "deny"; reason: string; data: Record<string, unknown> }) => {
+          audits.push(row);
+        },
+        warn: (line: string) => warnings.push(line),
+        brokerPath: "/usr/local/lib/deckterm/deckterm-broker",
+        required: 2,
+      },
+    };
+  }
+
+  test("a failed check returns null and writes nothing (the caller keeps its own refusal)", async () => {
+    const d = deps(null);
+    expect(await enforceBrokerHandshake(d.deps)).toBeNull();
+    expect(d.audits).toEqual([]);
+    expect(d.warnings).toEqual([]);
+  });
+
+  test("a matching broker starts silently", async () => {
+    const d = deps(report(2, 1));
+    const out = await enforceBrokerHandshake(d.deps);
+    expect(out?.compatibility).toEqual({ decision: "start" });
+    expect(d.audits).toEqual([]);
+    expect(d.warnings).toEqual([]);
+  });
+
+  test("broker_too_old: audit deny, then a plain refusal naming the installer", async () => {
+    const d = deps(parseBrokerCheckOutput("ok")!);
+    let caught: unknown = null;
+    try {
+      await enforceBrokerHandshake(d.deps);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(BrokerStartupError);
+    const err = caught as BrokerStartupError;
+    expect(err.reason).toBe("broker_too_old");
+    expect(err.message.split("\n")[0]).toStartWith("DeckTerm did not start:");
+    expect(err.message).toContain("broker_too_old");
+    expect(err.message).toContain("protocol 1");
+    expect(err.message).toContain("protocol 2");
+    expect(err.message).toContain("scripts/broker/install-broker.sh");
+    expect(err.message).toContain("as root");
+    expect(err.message).toContain("/usr/local/lib/deckterm/deckterm-broker");
+    expect(d.audits).toEqual([
+      {
+        decision: "deny",
+        reason: "broker_too_old",
+        data: { protocol: 1, compatibleFrom: 1, required: 2 },
+      },
+    ]);
+  });
+
+  test("broker_too_new: audit deny and a plain refusal", async () => {
+    const d = deps(report(3, 3));
+    await expect(enforceBrokerHandshake(d.deps)).rejects.toThrow(
+      /broker_too_new[\s\S]*install-broker\.sh/,
+    );
+    expect(d.audits.map((a) => [a.decision, a.reason])).toEqual([
+      ["deny", "broker_too_new"],
+    ]);
+  });
+
+  test("files differ with a fitting protocol: one warning line, audit allow files_differ, start", async () => {
+    const d = deps(report(2, 1, { ...SAME, "deckterm-fs-helper": HASH_A }));
+    const out = await enforceBrokerHandshake(d.deps);
+    expect(out?.compatibility).toEqual({
+      decision: "start_warn",
+      reason: "files_differ",
+      differing: ["deckterm-fs-helper"],
+    });
+    expect(d.warnings).toHaveLength(1);
+    expect(d.warnings[0]).toStartWith("[broker] warning:");
+    expect(d.warnings[0]).toContain("deckterm-fs-helper");
+    expect(d.warnings[0]).toContain("scripts/broker/install-broker.sh");
+    expect(d.audits).toEqual([
+      {
+        decision: "allow",
+        reason: "files_differ",
+        data: {
+          protocol: 2,
+          compatibleFrom: 1,
+          required: 2,
+          differing: ["deckterm-fs-helper"],
+        },
+      },
+    ]);
+  });
+
+  test("an audit write that fails never turns a refusal into a start", async () => {
+    const d = deps(report(1, 1));
+    d.deps.audit = () => {
+      throw new Error("database is locked");
+    };
+    await expect(enforceBrokerHandshake(d.deps)).rejects.toBeInstanceOf(
+      BrokerStartupError,
+    );
+    expect(d.warnings.join("\n")).toContain("database is locked");
+  });
+});
+
+describe("doctor line", () => {
+  test("isolation off: no line", () => {
+    expect(brokerVersionDoctorCheck(false, null)).toBeNull();
+  });
+
+  test("isolation on, matching broker: ok", () => {
+    const line = brokerVersionDoctorCheck(true, {
+      report: report(2, 1),
+      required: 2,
+      compatibility: { decision: "start" },
+    });
+    expect(line?.id).toBe("broker-version");
+    expect(line?.status).toBe("ok");
+    expect(line?.message).toContain("protocol 2");
+  });
+
+  test("isolation on, files differ: warning naming the files and the installer", () => {
+    const line = brokerVersionDoctorCheck(true, {
+      report: report(2, 1),
+      required: 2,
+      compatibility: {
+        decision: "start_warn",
+        reason: "files_differ",
+        differing: ["deckterm-capture"],
+      },
+    });
+    expect(line?.status).toBe("warning");
+    expect(line?.message).toContain("deckterm-capture");
+    expect(line?.message).toContain("scripts/broker/install-broker.sh");
+  });
+
+  test("isolation on but the start-up check was skipped (CI, test, preflight): warning", () => {
+    const line = brokerVersionDoctorCheck(true, null);
+    expect(line?.id).toBe("broker-version");
+    expect(line?.status).toBe("warning");
+  });
+});

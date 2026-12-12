@@ -11,6 +11,7 @@ import {
   type ServiceLifecycle,
 } from "./service-lifecycle";
 import { buildPathRedactor } from "./services/path-visibility";
+import type { BrokerHandshakeResult } from "./services/broker-client";
 
 export type DoctorCheckStatus = "ok" | "warning" | "failed";
 export type DoctorPublishMode =
@@ -356,6 +357,44 @@ function createConfigCheck(
 ): DoctorCheck {
   return {
     id: slugifyCheckId(message),
+    status,
+    message,
+    raw: `${status.toUpperCase()}: ${message}`,
+    source: "config",
+  };
+}
+
+/**
+ * The doctor line for the launch broker's version (isolation plan slice I2).
+ * Reports what the start-up handshake found; it never calls the broker
+ * itself. Null with isolation off: no broker is used, so no line.
+ */
+export function brokerVersionDoctorCheck(
+  isolation: boolean,
+  handshake: BrokerHandshakeResult | null,
+): DoctorCheck | null {
+  if (!isolation) return null;
+  let status: DoctorCheckStatus;
+  let message: string;
+  if (!handshake) {
+    status = "warning";
+    message =
+      "launch broker version was not checked at start-up (CI, test and preflight runs skip the check)";
+  } else {
+    const { report, required, compatibility } = handshake;
+    if (compatibility.decision === "start") {
+      status = "ok";
+      message = `launch broker speaks protocol ${report.protocol} (this release needs ${required}) and its installed files match this release`;
+    } else if (compatibility.decision === "start_warn") {
+      status = "warning";
+      message = `launch broker protocol ${report.protocol} fits this release (needs ${required}), but its installed files differ from this release's copy: ${compatibility.differing.join(", ")}. As root, run scripts/broker/install-broker.sh from this release`;
+    } else {
+      status = "failed";
+      message = `launch broker protocol ${report.protocol} does not fit this release (needs ${required}): ${compatibility.reason}. As root, run scripts/broker/install-broker.sh from this release`;
+    }
+  }
+  return {
+    id: "broker-version",
     status,
     message,
     raw: `${status.toUpperCase()}: ${message}`,

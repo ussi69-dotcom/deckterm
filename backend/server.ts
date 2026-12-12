@@ -126,6 +126,7 @@ import { isCloudflareAudienceAllowed } from "./cloudflare-access-guards";
 import {
   applyOnboardingProfile,
   runOnboardingDoctor,
+  brokerVersionDoctorCheck,
   applyOnboardingRemediation,
   redactDoctorPaths,
 } from "./onboarding-doctor";
@@ -308,11 +309,14 @@ import {
   resolveEligibilityPolicy,
 } from "./services/os-mapping-eligibility";
 import {
-  brokerCheck,
+  brokerCheckDetailed,
   brokerKill,
   brokerExec,
   buildBrokerArgv,
+  enforceBrokerHandshake,
+  hashReleaseBrokerFiles,
   resolveBrokerPath,
+  type BrokerHandshakeResult,
 } from "./services/broker-client";
 import {
   getFsExecutor,
@@ -1966,6 +1970,10 @@ async function callerIsAdministrator(c: any): Promise<boolean> {
     return false;
   }
 }
+
+/** What the start-up broker handshake found (isolation only; the doctor
+ *  reports it). Null until it ran, and always with isolation off. */
+let brokerHandshakeAtStartup: BrokerHandshakeResult | null = null;
 
 /** The doctor check `admin-see-and-end` for the current state. */
 function adminPolicyDoctorCheck(state: FoundationState) {
@@ -8394,10 +8402,17 @@ export function createWebApp() {
     // people's sessions, so only an enabled owner or admin gets it. The role
     // is asked on its own: the path rule below also answers "all" in tunnel
     // mode and before bootstrap, for anyone.
+    const brokerLine = brokerVersionDoctorCheck(
+      isOsIsolationEnabled(process.env),
+      brokerHandshakeAtStartup,
+    );
     const report = await runOnboardingDoctor({
-      extraChecks: (await callerIsAdministrator(c))
-        ? [adminPolicyDoctorCheck(await getFoundationState())]
-        : [],
+      extraChecks: [
+        ...((await callerIsAdministrator(c))
+          ? [adminPolicyDoctorCheck(await getFoundationState())]
+          : []),
+        ...(brokerLine ? [brokerLine] : []),
+      ],
       profile: c.req.query("profile"),
       publicOrigin: c.req.query("publicOrigin"),
       requestContext: {
@@ -13259,8 +13274,25 @@ async function startOwnedWebServer(
     !isCiOrTestEnv &&
     process.env.DECKTERM_PREFLIGHT !== "1"
   ) {
-    const brokerOk = await brokerCheck(process.env);
-    if (!brokerOk) {
+    // Isolation plan slice I2 (M13): the check now also reads the broker's
+    // protocol. Out of range refuses with plain lines (BrokerStartupError,
+    // printed by backend/index.ts); differing files only warn.
+    const handshake = await enforceBrokerHandshake({
+      check: () => brokerCheckDetailed(process.env),
+      releaseFiles: () => hashReleaseBrokerFiles(),
+      audit: async (row) => {
+        writeAuditEvent((await getFoundationState()).db, {
+          actorUserId: null,
+          action: "broker.version",
+          resourceType: "system",
+          resourceId: null,
+          ...row,
+        });
+      },
+      warn: (line) => console.warn(line),
+      brokerPath: resolveBrokerPath(process.env),
+    });
+    if (!handshake) {
       throw new Error(
         "DECKTERM_OS_ISOLATION=1 but the launch broker self-check failed. Install/repair it " +
           "(scripts/broker/install-broker.sh --service-user <acct>) so `sudo -n " +
@@ -13268,6 +13300,7 @@ async function startOwnedWebServer(
           "start in a half-isolated state where mapped users would fall back to the service account.",
       );
     }
+    brokerHandshakeAtStartup = handshake;
   }
 
   // B3 §1.6 multiuser enablement gate (fail-closed startup, plan
