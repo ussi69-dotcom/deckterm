@@ -6,6 +6,7 @@
 import { ApiRequest as Request } from "./test-support/api-request";
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
+import { renameSync, writeFileSync } from "node:fs";
 import {
   chmod,
   mkdtemp,
@@ -196,6 +197,66 @@ test("a symbolic link at the token path is refused and never followed", async ()
   });
   expect(result.ok).toBe(false);
   expect(result).toMatchObject({ status: 403 });
+  state.db.close();
+});
+
+test("a token replaced while a setup request reads it is refused, and the new file is kept", async () => {
+  const stateDir = await createTempDir("dk-tok-");
+  const tokenPath = join(stateDir, "bootstrap-token");
+  const state = await initializeFoundationState({
+    stateDir,
+    allowedFileRoots: [],
+    env: {},
+  });
+  const oldToken = (await readFile(tokenPath, "utf8")).trim();
+  const newToken = "b".repeat(32);
+
+  // The renewal lands between the moment the request has opened the old file
+  // and the moment it reads it: the clock the request asks for the expiry is
+  // the one point in between that a test can hook.
+  class RenewingClock extends Date {
+    private renewed = false;
+    override getTime(): number {
+      if (!this.renewed) {
+        this.renewed = true;
+        const next = join(stateDir, ".bootstrap-token.next");
+        writeFileSync(next, newToken + "\n", { mode: 0o600 });
+        renameSync(next, tokenPath);
+      }
+      return super.getTime();
+    }
+  }
+
+  const result = await bootstrapFirstAdmin({
+    state,
+    stateDir,
+    actorUserId: "user_first",
+    actorEmail: "first@example.test",
+    token: oldToken,
+    env: {},
+    now: new RenewingClock(),
+  });
+  expect(result).toEqual({
+    ok: false,
+    status: 410,
+    error: "Bootstrap token expired",
+  });
+  // The new token is still there and nobody became the owner.
+  expect((await readFile(tokenPath, "utf8")).trim() === newToken).toBe(true);
+  const owners = state.db
+    .query("SELECT COUNT(*) AS c FROM users WHERE role = 'owner'")
+    .get() as { c: number };
+  expect(owners.c).toBe(0);
+
+  const accepted = await bootstrapFirstAdmin({
+    state,
+    stateDir,
+    actorUserId: "user_first",
+    actorEmail: "first@example.test",
+    token: newToken,
+    env: {},
+  });
+  expect(accepted.ok).toBe(true);
   state.db.close();
 });
 

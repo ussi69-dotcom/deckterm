@@ -18,7 +18,7 @@
 // to take no token and would ignore a new one (restart it instead). Usage
 // errors exit 2.
 import { Database } from "bun:sqlite";
-import { lstat } from "node:fs/promises";
+import { lstat, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   BOOTSTRAP_TOKEN_FILE,
@@ -102,19 +102,20 @@ try {
   }
 }
 
-try {
+const OWNER_EXISTS =
+  "this server already has an owner, so no setup token is written. A lost owner is recovered only by the manual procedure in docs/upgrade-and-backup-runbook.md, section 6.";
+
+function ownerExists(): boolean {
   const reader = new Database(dbPath, { readonly: true });
-  let hasOwner: boolean;
   try {
-    hasOwner = foundationHasOwner(reader);
+    return foundationHasOwner(reader);
   } finally {
     reader.close();
   }
-  if (hasOwner) {
-    fail(
-      "this server already has an owner, so no setup token is written. A lost owner is recovered only by the manual procedure in docs/upgrade-and-backup-runbook.md, section 6.",
-    );
-  }
+}
+
+try {
+  if (ownerExists()) fail(OWNER_EXISTS);
 
   let existing: Awaited<ReturnType<typeof inspectBootstrapTokenFile>>;
   try {
@@ -135,12 +136,25 @@ try {
   }
 
   const written = await writeBootstrapTokenFile(stateDir);
+  // A running server may have finished its setup between the check above and
+  // this write. The file is then an unused secret: remove it and say so.
+  if (ownerExists()) {
+    await unlink(written.tokenPath).catch(() => {});
+    fail(OWNER_EXISTS);
+  }
   const expiresAt = await bootstrapTokenExpiresAt(written.tokenPath, process.env);
   const lines = [
     "New one-time setup token written. The previous token no longer works.",
     `  File:        ${written.tokenPath}`,
     `  Valid until: ${expiresAt ?? "it is used (no lifetime set)"}`,
   ];
+  // The lifetime is the server's setting. Without it in this command's own
+  // environment the time above assumes the default.
+  if (!process.env.DECKTERM_BOOTSTRAP_TOKEN_TTL_MS) {
+    lines.push(
+      "               (the default of one hour; if the service sets DECKTERM_BOOTSTRAP_TOKEN_TTL_MS, its value decides and DeckTerm's page shows the real time)",
+    );
+  }
   if (show) lines.push(`  Token:       ${written.token}`);
   else lines.push(`Read it on this server, as this account: cat ${written.tokenPath}`);
   lines.push("Paste it into DeckTerm's setup card to become the server's first owner.");

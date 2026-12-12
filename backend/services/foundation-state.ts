@@ -2785,8 +2785,10 @@ export async function bootstrapFirstAdmin({
       return { ok: false, status: 410, error: "Bootstrap token not found" };
     }
     let expectedToken: string;
+    let readFile: { dev: number; ino: number };
     try {
       const tokenStat = await handle.stat();
+      readFile = { dev: tokenStat.dev, ino: tokenStat.ino };
       if (!tokenStat.isFile()) {
         return {
           ok: false,
@@ -2811,6 +2813,13 @@ export async function bootstrapFirstAdmin({
     }
     if (!bootstrapTokenMatches(token, expectedToken)) {
       return { ok: false, status: 403, error: "Invalid bootstrap token" };
+    }
+    // The file may have been replaced while this request read it (a renewal
+    // by scripts/setup-token.ts). The value just checked is then the previous
+    // token, which no longer works, and the new file must not be used up.
+    const current = await lstat(tokenPath).catch(() => null);
+    if (!current || current.dev !== readFile.dev || current.ino !== readFile.ino) {
+      return { ok: false, status: 410, error: "Bootstrap token expired" };
     }
     await unlink(tokenPath).catch(() => {});
   }
