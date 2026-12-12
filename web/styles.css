@@ -8327,6 +8327,13 @@ body.chrome-mobile .agents-panel-toggle {
   height: 22px;
 }
 
+/* Decoration gives way to work: when the tab strip is short of its reserve
+   even at the tightest toolbar tier, syncDesktopToolbarDensity() sets this
+   attribute and the mark hands its room to the tabs. */
+.toolbar[data-brand="hidden"] .toolbar-brand {
+  display: none;
+}
+
 body.chrome-mobile .toolbar-brand {
   display: none;
 }

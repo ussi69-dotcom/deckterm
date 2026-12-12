@@ -60,6 +60,24 @@
     return total;
   }
 
+  // The brand mark in the desktop toolbar is decoration. It keeps its place
+  // while the tab strip has its reserve, and gives its room to the tabs only
+  // when the strip is still short of that reserve at the chosen density tier
+  // (every other elastic group has shrunk by then). Widths are measured with
+  // the mark shown. Without this a fifth tab wrapped at 1400px.
+  function shouldToolbarBrandGiveWay({
+    tabsWidth,
+    reserveWidth,
+    brandWidth,
+  } = {}) {
+    const brand = Number(brandWidth);
+    const tabs = Number(tabsWidth);
+    const reserve = Number(reserveWidth);
+    if (!Number.isFinite(brand) || brand <= 0) return false;
+    if (!Number.isFinite(tabs) || !Number.isFinite(reserve)) return false;
+    return tabs < reserve;
+  }
+
   const STATUS_LABELS = {
     connected: "Connected",
     connecting: "Connecting",
@@ -146,6 +164,7 @@
     TOOLBAR_DENSITY_TIERS,
     getDesktopTabReserveWidth,
     sumTierWidths,
+    shouldToolbarBrandGiveWay,
     getToolbarStatusIndicator,
     TAB_ORDER_STORAGE_KEY,
     normalizeTabOrder,

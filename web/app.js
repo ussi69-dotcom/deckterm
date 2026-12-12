@@ -7683,11 +7683,16 @@ class TerminalManager {
 
     if (this.getActiveChromeMode() !== "desktop") {
       delete toolbar.dataset.tabDensity;
+      delete toolbar.dataset.brand;
       this.lastDesktopDensityTier = null;
       this.syncDesktopTabLayout();
       this.syncToolbarOverlayOffset();
       return;
     }
+
+    // Every width below is measured with the brand mark shown, so the tier
+    // does not depend on whether the mark gave way last time.
+    if (toolbar.dataset.brand) delete toolbar.dataset.brand;
 
     // Budget: the elastic groups (actions, IDE toggle, server-load chips)
     // plus the tab strip share one width; the tabs keep their reserve and
@@ -7729,6 +7734,18 @@ class TerminalManager {
     if (nextDensity) this.lastDesktopDensityTier = nextDensity;
     actionBar.dataset.density = density;
     toolbar.dataset.tabDensity = density;
+
+    // The brand mark is decoration: it gives its room to the tab strip only
+    // when the strip is still short of its reserve at the chosen tier.
+    const brand = toolbar.querySelector(".toolbar-brand");
+    const brandGivesWay = window.ToolbarLayout?.shouldToolbarBrandGiveWay?.({
+      tabsWidth: Math.floor(this.tabs?.getBoundingClientRect().width || 0),
+      reserveWidth: this.getDesktopTabReserveWidth(tabCount),
+      brandWidth: brand
+        ? Math.ceil(brand.getBoundingClientRect().width || 0)
+        : 0,
+    });
+    if (brandGivesWay) toolbar.dataset.brand = "hidden";
 
     const tabLayoutChanged = this.syncDesktopTabLayout();
     const tabCopyFitChanged = this.syncDesktopTabCopyFits();
