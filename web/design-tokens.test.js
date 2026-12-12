@@ -73,14 +73,17 @@ const root = styles.find(
 const rootValue = (name) =>
   root.decls.filter(([key]) => key === name).map(([, value]) => value).at(-1);
 
-// Follows var(--x) chains inside :root to a literal.
+// Follows var(--x) chains inside :root to a literal. A var() inside a longer
+// value is replaced too: since slice 7 a pair token reads its size token
+// (--type-micro: var(--type-micro-size)/14px resolves to 11px/14px).
 function resolveRoot(name, seen = new Set()) {
   if (seen.has(name)) throw new Error(`var() cycle at ${name}`);
   seen.add(name);
   const value = rootValue(name);
   if (value === undefined) return undefined;
   const alias = /^var\((--[\w-]+)\)$/.exec(value);
-  return alias ? resolveRoot(alias[1], seen) : value;
+  if (alias) return resolveRoot(alias[1], seen);
+  return value.replace(/var\((--[\w-]+)\)/g, (_, inner) => resolveRoot(inner, new Set(seen)));
 }
 
 // Last value of `prop` for an exact selector at the top level.
@@ -205,10 +208,9 @@ const ALIASES = {
 };
 
 // Design 2.2: rules read these with a fallback that is on screen today, so
-// defining one would change the look (--font-mono is defined in slice 7).
+// defining one would change the look (--font-mono, defined in slice 7, left the list then).
 // --color-accent is set by script from the Accent setting, never in a sheet.
 const FORBIDDEN = [
-  "--font-mono",
   "--bg-input",
   "--accent-primary",
   "--bg-selected",
@@ -268,8 +270,8 @@ test("the older custom properties are aliases and resolve to the expected colour
   }
 });
 
-test("none of the fourteen names the design forbids is defined", () => {
-  expect(FORBIDDEN.length).toBe(14);
+test("none of the thirteen names the design forbids is defined", () => {
+  expect(FORBIDDEN.length).toBe(13);
   const defined = customDeclarations
     .map((d) => d.name)
     .filter((name) => FORBIDDEN.includes(name));
@@ -1045,5 +1047,194 @@ test("warnings are neutral with a warning sign", () => {
   const sign = all.filter((d) => d.prop === "content" && d.value === '"\\26A0\\FE0E"').map((d) => d.selector);
   for (const selector of WARNING_SIGNS) {
     expect({ selector, sign: sign.some((s) => s.split(", ").includes(selector)) }).toEqual({ selector, sign: true });
+  }
+});
+
+// Slice 7: type. Two families, one scale, three weights (design section 4).
+// Each step of the scale has a size token (--type-micro-size: 11px) and a
+// size/line-height pair that reads it (--type-micro: var(--type-micro-size)/14px).
+// Chrome reads the size token, font-size: var(--type-<step>-size), and keeps
+// its own family, weight and line height; running text reads the pair through
+// the font shorthand and takes its line height. The only other sizes allowed
+// are 0 and the 48px reconnect overlay icon. Both sheets, every block (top
+// level, @media, @container, @keyframes), outside :root.
+const STEPS = ["micro", "caption", "small", "body", "lead", "heading", "display"];
+const SIZE_TOKENS = STEPS.map((step) => "--type-" + step + "-size");
+const PAIR_TOKENS = STEPS.map((step) => "--type-" + step);
+const ownDeclarations = () =>
+  Object.keys(SHEETS).flatMap((sheet) =>
+    everyDeclaration(SHEETS[sheet])
+      .filter((d) => d.selector !== ":root")
+      .map((d) => ({ sheet, ...d })),
+  );
+const SIZE_READ = new RegExp("^var\\((" + SIZE_TOKENS.join("|") + ")\\)$");
+const TOKEN_FONT = new RegExp(
+  "^var\\((" + PAIR_TOKENS.join("|") + ")\\) var\\(--font-(ui|mono)\\)$",
+);
+
+test("the scale has seven size tokens, and each pair token reads its size token", () => {
+  expect(SIZE_TOKENS.map((name) => rootValue(name))).toEqual([
+    "11px",
+    "12px",
+    "13px",
+    "14px",
+    "16px",
+    "19px",
+    "23px",
+  ]);
+  for (const name of SIZE_TOKENS) {
+    expect({ name, count: customDeclarations.filter((d) => d.name === name).length }).toEqual({
+      name,
+      count: 1,
+    });
+  }
+  for (const step of STEPS) {
+    const pair = rootValue("--type-" + step);
+    expect({ step, pair: /^var\(--type-[\w-]+-size\)\/\d+px$/.test(pair) && pair.startsWith("var(--type-" + step + "-size)/") }).toEqual({ step, pair: true });
+  }
+});
+
+test("every font size in our stylesheets reads a size token of the scale", () => {
+  const off = ownDeclarations()
+    .filter((d) => d.prop === "font-size")
+    .filter(
+      (d) =>
+        !SIZE_READ.test(d.value) &&
+        d.value !== "0" &&
+        !(d.value === "48px" && d.selector === ".overlay-icon"),
+    )
+    .map(({ sheet, selector, value }) => ({ sheet, selector, value }));
+  expect(off).toEqual([]);
+  const shorthands = ownDeclarations()
+    .filter((d) => d.prop === "font")
+    .filter((d) => d.value !== "inherit" && !TOKEN_FONT.test(d.value))
+    .map(({ sheet, selector, value }) => ({ sheet, selector, value }));
+  expect(shorthands).toEqual([]);
+});
+
+// Only running text reads a pair through the font shorthand: the eighteen
+// rules of slice 7 and the sign-in page, which read pairs before it. Chrome
+// gives nothing back after a shorthand, so no rule reverts a font property.
+const RUNNING_TEXT = [
+  ".launcher-setup-text, .launcher-setup-error",
+  ".launcher-setup-note",
+  ".task-panel-intro",
+  ".task-empty-hint",
+  ".setup-bootstrap-hint",
+  ".help-note",
+  ".help-footnote",
+  ".compose-sheet-intro",
+  ".git-empty-text",
+  ".dock-placeholder-hint",
+  ".ide-sidebar-detached-hint",
+  ".settings-row-desc",
+  ".settings-env-desc",
+  ".users-admin-sessions-intro",
+  ".users-admin-detail-text",
+  ".users-admin-session-confirm-text",
+  ".overlay-message",
+  ".file-name-dialog p",
+];
+const SIGN_IN_PAIRS = [
+  ".signin-card h1",
+  ".signin-card p",
+  ".signin-card #signin-object-id",
+  ".signin-card .signin-note",
+  ".signin-bootstrap label",
+  ".signin-bootstrap input",
+];
+test("only running text reads a pair through the font shorthand", () => {
+  const readers = ownDeclarations()
+    .filter((d) => d.prop === "font" && d.value !== "inherit")
+    .map((d) => d.selector);
+  expect([...readers].sort()).toEqual([...RUNNING_TEXT, ...SIGN_IN_PAIRS].sort());
+  const reverted = ownDeclarations()
+    .filter((d) => /^(font|line-height)/.test(d.prop) && /\brevert\b/.test(d.value))
+    .map(({ sheet, selector, prop }) => ({ sheet, selector, prop }));
+  expect(reverted).toEqual([]);
+});
+
+test("no font weight above 600 and no bold", () => {
+  const heavy = ownDeclarations()
+    .filter((d) => d.prop === "font-weight")
+    .filter((d) => !/^var\(--weight-(regular|medium|strong)\)$/.test(d.value))
+    // Running text gives back the weight it inherits after the shorthand.
+    .filter((d) => d.value !== "inherit")
+    .filter((d) => !/^\d+$/.test(d.value) || Number(d.value) > 600)
+    .map(({ sheet, selector, value }) => ({ sheet, selector, value }));
+  expect(heavy).toEqual([]);
+});
+
+test("--font-mono is defined once, in :root, with JetBrains Mono first", () => {
+  const defined = customDeclarations.filter((d) => d.name === "--font-mono");
+  expect(defined.length).toBe(1);
+  expect(defined[0].rule).toBe(root);
+  expect(defined[0].value.startsWith('"JetBrains Mono",')).toBe(true);
+  expect(defined[0].value.endsWith("monospace")).toBe(true);
+});
+
+// The terminal's own stack (it also names the Nerd Font symbols) belongs to
+// the terminal and stays a literal; nothing else names a monospace family or
+// reads --font-mono with a fallback.
+const TERMINAL_FONT_RULE = ".terminal-wrapper .xterm";
+test("no literal monospace stack outside :root and the terminal's own rule", () => {
+  const literal = ownDeclarations()
+    .filter((d) => d.prop === "font-family" || d.prop === "font")
+    .filter((d) => /monospace|JetBrains|SFMono|Menlo|Consolas|var\(--font-mono,/.test(d.value))
+    .filter((d) => d.selector !== TERMINAL_FONT_RULE)
+    .map(({ sheet, selector, value }) => ({ sheet, selector, value }));
+  expect(literal).toEqual([]);
+  const terminal = ownDeclarations().filter(
+    (d) => d.selector === TERMINAL_FONT_RULE && d.prop === "font-family",
+  );
+  expect(terminal.map((d) => d.value)).toEqual([
+    '"JetBrains Mono", "Symbols Nerd Font", "Cascadia Code", "Fira Code", monospace',
+  ]);
+});
+
+// body reads the body size; it sets no shorthand and no line height, because
+// the pair's 22px line height would change every box that sizes itself from
+// the inherited line height.
+test("body reads --type-body-size and --font-ui, with no shorthand", () => {
+  expect(resolve("body", "font-size")).toBe("var(--type-body-size)");
+  expect(resolve("body", "font-family")).toBe("var(--font-ui)");
+  expect(resolve("body", "font")).toBeUndefined();
+  expect(resolve("body", "line-height")).toBeUndefined();
+});
+
+// The two places that were 16px only because body set no size keep it.
+test("the command palette title and the Sessions row names stay 16px", () => {
+  expect(resolve(".command-palette-title", "font-size")).toBe("var(--type-lead-size)");
+  expect(resolve(".session-row-name", "font-size")).toBe("var(--type-lead-size)");
+});
+
+// Timestamps, counts and keyboard keys read the mono family with tabular
+// figures, so a number column does not jitter.
+const TABULAR = [
+  ".launcher-keys kbd",
+  ".command-palette-footer kbd",
+  ".command-palette-item-key",
+  ".help-content kbd",
+  ".git-shortcuts kbd",
+  ".dock-placeholder-action kbd",
+  ".tab-count",
+  ".sessions-available-badge",
+  ".agents-group-count",
+  ".git-file-group-count",
+  ".ide-scm-group-count",
+  ".ide-search-group-count",
+  ".ide-replace-file-count",
+  ".file-item .file-git-folder-count",
+  ".terminal-search-bar .search-count",
+  ".item-time",
+  ".git-commit-date",
+];
+test("timestamps, counts and kbd read the mono family with tabular figures", () => {
+  for (const selector of TABULAR) {
+    expect({
+      selector,
+      family: resolve(selector, "font-family"),
+      numeric: resolve(selector, "font-variant-numeric"),
+    }).toEqual({ selector, family: "var(--font-mono)", numeric: "tabular-nums" });
   }
 });

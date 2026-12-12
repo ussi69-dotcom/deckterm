@@ -86,12 +86,13 @@
 
 .file-name-dialog h2 {
   margin: 0;
-  font-size: 18px;
+  font-size: var(--type-heading-size);
 }
 
 .file-name-dialog p {
   margin: 0;
-  font-size: 13px;
+  font: var(--type-small) var(--font-ui);
+  font-weight: inherit;
   overflow-wrap: anywhere;
 }
 
@@ -149,7 +150,7 @@
   padding: 10px 14px;
   border-bottom: 1px solid var(--border);
   background: var(--surface-1);
-  font-size: 13px;
+  font-size: var(--type-small-size);
   overflow-wrap: anywhere;
 }
 
@@ -193,7 +194,7 @@
 }
 
 .file-trash-detail {
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   color: var(--muted);
 }
 
@@ -241,7 +242,7 @@
   grid-column: 1 / -1;
   margin: 12px 0 0;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   font-weight: 600;
 }
 .tools-sheet-group-title:first-child {
