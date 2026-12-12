@@ -206,9 +206,11 @@ refusal, `missing_role`, and the refusal is itself audited as `audit.read` or `a
   it), decision and resource. Each row comes with the person's display name beside the id.
   Reading writes no row, so paging through the trail does not grow it.
 - `GET /api/audit/export?format=csv` or `format=jsonl`: the same filter as a download, CSV
-  for a spreadsheet (a value that starts with `=`, `+`, `-`, `@`, a tab or a carriage
-  return gets a leading apostrophe, so a spreadsheet shows it as text and never runs it) or JSON
-  Lines for tools (one row per line). At most 50,000 rows per export; the answer's headers say
+  for a spreadsheet (a value that starts with `=`, `+`, `-` or `@`, also after leading white
+  space or control characters, or that starts with a tab, carriage return or line feed, gets a
+  leading apostrophe, so a spreadsheet shows it as text and never runs it) or JSON Lines for
+  tools (one row per line). One export at a time per person and two for the whole server; a
+  further request gets 429 `export_busy` and writes no row. At most 50,000 rows per export; the answer's headers say
   how many rows it holds (`X-DeckTerm-Audit-Rows`), the limit (`X-DeckTerm-Audit-Limit`) and
   whether the limit left older rows out (`X-DeckTerm-Audit-Limit-Reached: 1`). Each export
   writes one `audit.export` row: who, the range and filter, the format and how many rows. The
@@ -220,15 +222,26 @@ next steps (how long rows are kept, tamper evidence): `docs/plans/2026-12-12-aud
 ### 7.2 What the trail records
 
 The action names in use, grouped. "Change rows" (marked \*) were added by the audit slice of
-12 December 2026; their details are a fixed vocabulary and counts only, never a path, file
-content, commit message, branch or remote name, or another value from the request.
+12 December 2026. Their details are fixed words, counts and ids of registered folders only
+(the destination folder of a move between folders, say), checked at run time before the row is
+written; never a path, a file's content, a commit message, a branch or remote name.
+
+**A change row is written before the change.** If it cannot be written (a locked or broken
+database), the change is not made and the request is answered 503 `audit_unavailable`: "The
+change was not made because it could not be recorded. Try again." Its reason is `change`
+(shown as "Change made"). If the change then fails, a second row for the same action with the
+reason `change_failed` ("Change failed") follows it, tried up to five times 200 ms apart; if
+every try fails, the server logs `[audit] could not record that <action> failed after 5 tries`
+and answers the change's own error. So a `change` row without a
+`change_failed` row after it means the change was made (see §7.3 for the one case it cannot
+tell).
 
 | Area | Actions | Allow and deny? |
 | --- | --- | --- |
 | Folder and terminal gates | `root.use`, `terminal.create`, `terminal.attach`, `terminal.write`, `terminal.manage`, `terminal.end`, `file.access`, `surface.access` | Both. An allow names why: `role_bundle` (owner or administrator), `scoped_grant` (a grant to this person on this folder; added 12 December 2026), `owner` (their own terminal), `granted`, `role_end`, `edge_trusted_tunnel`. |
 | Terminals | `terminal.resume`, `terminal.revoked`, `terminal.operator_attach`, `tmux_server.stop`, `session.reconcile_adopted`, `session.reconcile_denied` | As each happens. |
-| Files | `file.write` (editor save), `file.trash`, `file.trash.restore`, `file.trash.purge`, `files.replace`, `files.search`, `files.tree`, `clipboard.write`, `file.upload`\*, `file.mkdir`\*, `file.rename`\* | A change writes an allow row after it succeeded. `files.replace`, `files.search` and `files.tree` also record their own refusals, `clipboard.write` records refusals only; the folder gate records the rest. |
-| Git | `merge.resolve`, `git.stage`\*, `git.unstage`\*, `git.commit`\*, `git.checkout`\*, `git.branch`\*, `git.stash`\*, `git.discard`\*, `git.push`\*, `git.pull`\*, `git.fetch`\* | Allow after the change; the folder gate records refusals. |
+| Files | `file.write` (editor save), `file.trash`, `file.trash.restore`, `file.trash.purge`, `files.replace`, `files.search`, `files.tree`, `clipboard.write`, `file.upload`\*, `file.mkdir`\*, `file.rename`\* | A change row (\*) is written before the change (`change`), with a `change_failed` row when it then fails; the older rows are written after the change. `files.replace`, `files.search` and `files.tree` also record their own refusals, `clipboard.write` records refusals only; the folder gate records the rest. |
+| Git | `merge.resolve`, `git.stage`\*, `git.unstage`\*, `git.commit`\*, `git.checkout`\*, `git.branch`\*, `git.stash`\*, `git.discard`\*, `git.push`\*, `git.pull`\*, `git.fetch`\* | A change row before the change (`change`), a `change_failed` row when it then fails; the folder gate records refusals. |
 | People and access | `users.list`, `users.create`, `users.update`, `users.review`, `grants.list`, `grants.create`, `grants.revoke`, `grants.review`, `sessions.list`, `os_mapping.list`, `os_mapping.create`, `os_mapping.suspend`, `os_mapping.reactivate`, `os_mapping.delete`, `root.provision`, `root.provision_skipped`, `root.revoke` | Both. |
 | Sign-in and the owner | `auth.signin`, `auth.signin.suppressed`, `auth.signout`, `auth.sessions.revoke`, `bootstrap.admin.create`, `bootstrap.admin.create.suppressed` | Both. Refusals held back in a burst are counted in one `.suppressed` row. |
 | Setup and the server | `onboarding.apply`, `onboarding.remediate`, `team.trusted_declared`, `policy.admin_see_and_end`, `multiuser.gate`, `broker.version`, `retention.prune` | As each happens. |
@@ -255,6 +268,15 @@ in it.
   It is as strong as the sign-in mode (§5): in `cloudflare-tunnel` mode it is a header nobody
   verified.
 - **No request metadata.** A row has no client address, browser or request id.
+- **A change row says the change was started, not that it finished.** It is written before the
+  change. When the change fails, a `change_failed` row follows; when the server stops in the
+  middle of a change (a crash, a kill), neither the outcome nor a `change_failed` row is
+  recorded, so a lone `change` row means "made, or interrupted".
+- **A failure row can be missing.** When the database cannot be written for about a second right
+  after a change failed (five tries, 200 ms apart), the `change_failed` row is missing, the lone
+  `change` row over-states what happened, and the service's journal has the line
+  `[audit] could not record that <action> failed after 5 tries`. The trail errs on the side of
+  showing a change that was not made, never on the side of hiding one that was.
 
 ## 8. Residual risks and honest limitations
 

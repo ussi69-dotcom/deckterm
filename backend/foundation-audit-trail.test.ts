@@ -43,6 +43,7 @@ const previousEnv: Record<string, string | undefined> = {};
 let baseDir: string;
 let stateDir: string;
 let allowedRoot: string;
+let secondRoot: string;
 let repo: string;
 let rootId: string;
 let demoPerson: string;
@@ -159,10 +160,11 @@ beforeAll(async () => {
   // A state folder that does not exist yet.
   stateDir = join(baseDir, "state");
   allowedRoot = await realpath(await mkdtemp(join(tmp, "dk-audit-root-")));
+  secondRoot = await realpath(await mkdtemp(join(tmp, "dk-audit-root2-")));
   repo = join(allowedRoot, "repo");
 
   process.env.DECKTERM_STATE_DIR = stateDir;
-  process.env.ALLOWED_FILE_ROOTS = allowedRoot;
+  process.env.ALLOWED_FILE_ROOTS = `${allowedRoot},${secondRoot}`;
   process.env.CF_ACCESS_TEAM_NAME = "test-team";
   process.env.CF_ACCESS_REQUIRED = "0";
   delete process.env.CF_ACCESS_AUD;
@@ -222,7 +224,9 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await Promise.all(
-    [baseDir, allowedRoot].map((dir) => rm(dir, { recursive: true, force: true })),
+    [baseDir, allowedRoot, secondRoot].map((dir) =>
+      rm(dir, { recursive: true, force: true }),
+    ),
   );
   for (const key of PRESERVED_ENV) {
     if (previousEnv[key] === undefined) delete process.env[key];
@@ -568,7 +572,9 @@ function expectChangeRow(action: string, data: Record<string, unknown>) {
     resource_type: "root",
     resource_id: rootId,
     decision: "allow",
-    reason: "ok",
+    // Fix round 1: the row is written before the change, so its reason is
+    // "change" (was "ok", written after the change).
+    reason: "change",
   });
   expect(row!.data).toEqual(data);
 }
@@ -638,11 +644,15 @@ test("git push, pull and fetch each leave a row", async () => {
   expectChangeRow("git.pull", { brokered: false });
 });
 
-test("a failed git change leaves no change row", async () => {
+test("a failed git change leaves its change row and a change_failed row after it", async () => {
   const before = auditRows("action = ?", "git.checkout").length;
   const res = await post("/api/git/checkout", { cwd: repo, branch: "no-such-branch" });
   expect(res.status).toBe(400);
-  expect(auditRows("action = ?", "git.checkout").length).toBe(before);
+  // Fix round 1: was "no new row" (the row used to be written after a success).
+  const rows = auditRows("action = ?", "git.checkout");
+  expect(rows.length).toBe(before + 2);
+  expect(rows.slice(-2).map((r) => r.reason)).toEqual(["change", "change_failed"]);
+  expect(rows.at(-1)!.data).toEqual(rows.at(-2)!.data);
 });
 
 test("upload, new folder and rename each leave a row without the names", async () => {
@@ -658,12 +668,10 @@ test("upload, new folder and rename each leave a row without the names", async (
   expectChangeRow("file.upload", {
     bytes: 12,
     onExists: "ask",
-    renamed: false,
-    replaced: false,
     brokered: false,
   });
 
-  // The same name again with "keep both": the row says it was renamed, and
+  // The same name again with "keep both": the row names the choice, and
   // still holds no name.
   const again = new FormData();
   again.append("file", new File(["hello upload"], "uploaded-name.txt"));
@@ -677,8 +685,6 @@ test("upload, new folder and rename each leave a row without the names", async (
   expectChangeRow("file.upload", {
     bytes: 12,
     onExists: "keep_both",
-    renamed: true,
-    replaced: false,
     brokered: false,
   });
 
@@ -734,4 +740,294 @@ test("access allowed by a scoped grant leaves an allow row naming the grant", as
     decision: "allow",
     reason: "scoped_grant",
   });
+});
+
+// ---------------------------------------------------------------------------
+// Fix round 1 (review of 12 December): the row before the change
+// ---------------------------------------------------------------------------
+
+// A trigger in this test's own database that refuses every change row: the
+// smallest honest way to make the audit insert fail for these routes only.
+function breakChangeRows() {
+  withDb((db) =>
+    db.run(`CREATE TRIGGER audit_s5_fail_change BEFORE INSERT ON audit_events
+             WHEN NEW.reason = 'change'
+             BEGIN SELECT RAISE(ABORT, 'audit store unavailable'); END`),
+  );
+}
+function repairChangeRows() {
+  withDb((db) => db.run("DROP TRIGGER IF EXISTS audit_s5_fail_change"));
+}
+
+const AUDIT_UNAVAILABLE = {
+  error: "The change was not made because it could not be recorded. Try again.",
+  reason: "audit_unavailable",
+};
+
+test("when the row cannot be written, a commit is not made and the answer is 503 audit_unavailable", async () => {
+  await writeFile(join(repo, "c.txt"), "to commit\n");
+  await git(repo, "add", "c.txt");
+  const head = (await git(repo, "rev-parse", "HEAD")).trim();
+  const rowsBefore = auditRows("action = ?", "git.commit").length;
+  breakChangeRows();
+  try {
+    const res = await post("/api/git/commit", { cwd: repo, message: "must not land" });
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual(AUDIT_UNAVAILABLE);
+  } finally {
+    repairChangeRows();
+  }
+  expect((await git(repo, "rev-parse", "HEAD")).trim()).toBe(head);
+  expect(auditRows("action = ?", "git.commit").length).toBe(rowsBefore);
+  await git(repo, "reset", "-q", "HEAD", "--", "c.txt");
+  await rm(join(repo, "c.txt"));
+});
+
+test("when the row cannot be written, a stash is not made and the change stays in the work tree", async () => {
+  await writeFile(join(repo, "a.txt"), "keep me\n");
+  const stashesBefore = await git(repo, "stash", "list");
+  const rowsBefore = auditRows("action = ?", "git.stash").length;
+  breakChangeRows();
+  try {
+    const res = await post("/api/git/stash", { cwd: repo, action: "push" });
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual(AUDIT_UNAVAILABLE);
+  } finally {
+    repairChangeRows();
+  }
+  expect(await git(repo, "stash", "list")).toBe(stashesBefore);
+  expect(await readFile(join(repo, "a.txt"), "utf8")).toBe("keep me\n");
+  expect(auditRows("action = ?", "git.stash").length).toBe(rowsBefore);
+  await git(repo, "checkout", "-q", "--", "a.txt");
+});
+
+test("when the row cannot be written, a folder is not made", async () => {
+  const dir = join(allowedRoot, "never-made");
+  const rowsBefore = auditRows("action = ?", "file.mkdir").length;
+  breakChangeRows();
+  try {
+    const res = await app.fetch(
+      new Request(`http://deckterm.test/api/files/mkdir?path=${encodeURIComponent(dir)}`, {
+        method: "POST",
+      }),
+    );
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual(AUDIT_UNAVAILABLE);
+  } finally {
+    repairChangeRows();
+  }
+  expect(await realpath(dir).then(() => true, () => false)).toBe(false);
+  expect(auditRows("action = ?", "file.mkdir").length).toBe(rowsBefore);
+});
+
+test("a commit that fails (nothing staged) leaves its change row and a change_failed row", async () => {
+  const before = auditRows("action = ?", "git.commit").length;
+  const res = await post("/api/git/commit", { cwd: repo, message: "nothing here" });
+  expect(res.status).toBe(400);
+  const rows = auditRows("action = ?", "git.commit");
+  expect(rows.length).toBe(before + 2);
+  expect(rows.slice(-2).map((r) => [r.reason, r.data])).toEqual([
+    ["change", { amend: false, brokered: false }],
+    ["change_failed", { amend: false, brokered: false }],
+  ]);
+});
+
+test("a rename into another registered folder names that folder by its id, never by its path", async () => {
+  await writeFile(join(allowedRoot, "moving.txt"), "x");
+  const res = await post("/api/files/rename", {
+    from: join(allowedRoot, "moving.txt"),
+    to: join(secondRoot, "moved.txt"),
+  });
+  expect(res.status).toBe(200);
+  const secondRootId = withDb(
+    (db) =>
+      (db.query("SELECT id FROM project_roots WHERE path = ?").get(secondRoot) as {
+        id: string;
+      }).id,
+  );
+  expectChangeRow("file.rename", {
+    crossRoot: true,
+    toRootId: secondRootId,
+    brokered: false,
+  });
+});
+
+// Written here, separately from the server's own list, on purpose.
+const CHANGE_ACTIONS = [
+  "git.stage",
+  "git.unstage",
+  "git.commit",
+  "git.checkout",
+  "git.branch",
+  "git.stash",
+  "git.discard",
+  "git.push",
+  "git.pull",
+  "git.fetch",
+  "file.upload",
+  "file.mkdir",
+  "file.rename",
+];
+const CHANGE_KEYS = [
+  "paths",
+  "brokered",
+  "amend",
+  "op",
+  "checkout",
+  "force",
+  "tracked",
+  "untracked",
+  "setUpstream",
+  "bytes",
+  "onExists",
+  "crossRoot",
+  "toRootId",
+];
+const CHANGE_WORDS = [
+  "create",
+  "delete",
+  "push",
+  "pop",
+  "apply",
+  "drop",
+  // The choice of an upload onto a taken name (files R6).
+  "ask",
+  "keep_both",
+  "replace",
+];
+
+test("every key and value of every change row is a boolean, a count, a listed word or a registered folder's id", async () => {
+  const rootIds = withDb((db) =>
+    (db.query("SELECT id FROM project_roots").all() as Array<{ id: string }>).map(
+      (r) => r.id,
+    ),
+  );
+  // Rows written by the routes (the demo rows of 2020 are left out).
+  const rows = auditRows(
+    `created_at >= '2021' AND action IN (${CHANGE_ACTIONS.map(() => "?").join(",")})`,
+    ...CHANGE_ACTIONS,
+  );
+  // Every change action this file exercises is in the sample.
+  expect(new Set(rows.map((r) => r.action))).toEqual(new Set(CHANGE_ACTIONS));
+  for (const row of rows) {
+    expect(["change", "change_failed"]).toContain(row.reason ?? "");
+    for (const [key, value] of Object.entries(row.data)) {
+      expect(CHANGE_KEYS).toContain(key);
+      const ok =
+        typeof value === "boolean" ||
+        (typeof value === "number" && Number.isInteger(value) && value >= 0) ||
+        (typeof value === "string" &&
+          (CHANGE_WORDS.includes(value) || rootIds.includes(value)));
+      if (!ok) throw new Error(`${row.action}.${key} holds ${JSON.stringify(value)}`);
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Fix round 1: export slots and the listing's cache header
+// ---------------------------------------------------------------------------
+
+test("one export at a time per person: a second gets 429 export_busy and writes no row; the slot is freed when the stream is cancelled or read to its end", async () => {
+  const first = await get(`/api/audit/export?format=jsonl&${YEAR_2020}`);
+  expect(first.status).toBe(200);
+  const exportRows = auditRows("action = ?", "audit.export").length;
+  const busy = await get(`/api/audit/export?format=csv&${YEAR_2020}`);
+  expect(busy.status).toBe(429);
+  expect(await busy.json()).toEqual({
+    error: "An export is already running. Wait until it has finished, then try again.",
+    reason: "export_busy",
+  });
+  expect(auditRows("action = ?", "audit.export").length).toBe(exportRows);
+
+  // Cancelled: the slot is free again.
+  await first.body!.cancel();
+  const second = await get(`/api/audit/export?format=jsonl&${YEAR_2020}`);
+  expect(second.status).toBe(200);
+  expect((await get(`/api/audit/export?format=csv&${YEAR_2020}`)).status).toBe(429);
+
+  // Read to its end: free again.
+  expect((await second.text()).trimEnd().split("\n").length).toBe(10);
+  const third = await get(`/api/audit/export?format=csv&${YEAR_2020}`);
+  expect(third.status).toBe(200);
+  await third.text();
+});
+
+test("the listing answers Cache-Control: no-store", async () => {
+  const res = await get(`/api/audit?${YEAR_2020}`);
+  expect(res.status).toBe(200);
+  expect(res.headers.get("cache-control") || "").toContain("no-store");
+});
+
+// ---------------------------------------------------------------------------
+// Fix round 2: the change_failed row is tried five times
+// ---------------------------------------------------------------------------
+
+// Counts each try of a change_failed row and refuses the first `refusals`
+// of them. RAISE(FAIL) keeps the count the trigger wrote before it refused.
+function refuseChangeFailedRows(refusals: number) {
+  withDb((db) => {
+    db.run("CREATE TABLE IF NOT EXISTS audit_s5_tries (n INTEGER NOT NULL)");
+    db.run("DELETE FROM audit_s5_tries");
+    db.run("INSERT INTO audit_s5_tries (n) VALUES (0)");
+    db.run(`CREATE TRIGGER audit_s5_refuse_failed BEFORE INSERT ON audit_events
+             WHEN NEW.reason = 'change_failed'
+             BEGIN
+               UPDATE audit_s5_tries SET n = n + 1;
+               SELECT RAISE(FAIL, 'database is locked')
+                 WHERE (SELECT n FROM audit_s5_tries) <= ${refusals};
+             END`);
+  });
+}
+function allowChangeFailedRows(): number {
+  return withDb((db) => {
+    const tries = (db.query("SELECT n FROM audit_s5_tries").get() as { n: number }).n;
+    db.run("DROP TRIGGER IF EXISTS audit_s5_refuse_failed");
+    db.run("DROP TABLE IF EXISTS audit_s5_tries");
+    return tries;
+  });
+}
+
+test("a change_failed row refused twice is written on the third try, before the route answers", async () => {
+  (await import("./server")).setChangeFailedRetryMsForTests?.(5);
+  const before = auditRows("action = ?", "git.commit").length;
+  refuseChangeFailedRows(2);
+  let tries = 0;
+  try {
+    const res = await post("/api/git/commit", { cwd: repo, message: "nothing staged" });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as any).error).toBe("Commit failed");
+  } finally {
+    tries = allowChangeFailedRows();
+  }
+  expect(tries).toBe(3);
+  const rows = auditRows("action = ?", "git.commit");
+  expect(rows.length).toBe(before + 2);
+  expect(rows.slice(-2).map((r) => r.reason)).toEqual(["change", "change_failed"]);
+});
+
+test("a change_failed row refused every time: the route answers the change's own error, no failure row, and one log line after 5 tries", async () => {
+  (await import("./server")).setChangeFailedRetryMsForTests?.(5);
+  const before = auditRows("action = ?", "git.checkout").length;
+  const logged: string[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map(String).join(" "));
+  };
+  refuseChangeFailedRows(1000);
+  let tries = 0;
+  try {
+    const res = await post("/api/git/checkout", { cwd: repo, branch: "no-such-branch-2" });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as any).error).toBe("Checkout failed");
+  } finally {
+    tries = allowChangeFailedRows();
+    console.error = originalError;
+  }
+  expect(tries).toBe(5);
+  const rows = auditRows("action = ?", "git.checkout");
+  expect(rows.length).toBe(before + 1);
+  expect(rows.at(-1)!.reason).toBe("change");
+  const lines = logged.filter((line) => line.startsWith("[audit] could not record that"));
+  expect(lines.length).toBe(1);
+  expect(lines[0]).toStartWith("[audit] could not record that git.checkout failed after 5 tries:");
 });

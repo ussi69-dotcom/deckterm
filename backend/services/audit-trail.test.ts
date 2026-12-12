@@ -1,7 +1,12 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { writeAuditEvent } from "./foundation-state";
 import {
   AUDIT_CSV_COLUMNS,
+  createAuditExportSlots,
+  panelChangeDataProblem,
   auditRowToCsv,
   csvField,
   decodeAuditCursor,
@@ -178,4 +183,124 @@ test("an export covers the rows that existed when it was planned, in steps, up t
     .split("\r\n");
   expect(csv.length).toBe(101);
   expect(csv[0]).toBe(AUDIT_CSV_COLUMNS.join(","));
+});
+
+// ---------------------------------------------------------------------------
+// Fix round 1 (review of 12 December)
+// ---------------------------------------------------------------------------
+
+test("csvField also neutralises a formula after leading white space or control characters, and a leading line feed", () => {
+  expect(csvField(" =1+1")).toBe(`"' =1+1"`);
+  expect(csvField("\n=1+1")).toBe(`"'\n=1+1"`);
+  expect(csvField("\t@x")).toBe(`"'\t@x"`);
+  expect(csvField("\u00a0=1")).toBe(`"'\u00a0=1"`);
+  expect(csvField("\nplain")).toBe(`"'\nplain"`);
+  expect(csvField("  plain")).toBe(`"  plain"`);
+  expect(csvField("a\n=b")).toBe(`"a\n=b"`);
+});
+
+test("export slots: one per person, two for the server, freed once", () => {
+  const slots = createAuditExportSlots();
+  const a1 = slots.acquire("a");
+  expect(a1).not.toBeNull();
+  expect(slots.acquire("a")).toBeNull();
+  const b1 = slots.acquire("b");
+  expect(b1).not.toBeNull();
+  expect(slots.acquire("c")).toBeNull();
+  expect(slots.running).toBe(2);
+  a1!();
+  a1!();
+  expect(slots.running).toBe(1);
+  const c1 = slots.acquire("c");
+  expect(c1).not.toBeNull();
+  expect(slots.acquire("a")).toBeNull();
+  b1!();
+  expect(slots.acquire("a")).not.toBeNull();
+});
+
+function exportDb(rows: number): Database {
+  const db = makeDb();
+  for (let i = 0; i < rows; i++) {
+    insert(db, { id: `audit_${String(i).padStart(5, "0")}`, at: new Date(Date.UTC(2020, 0, 1, 0, 0, i)).toISOString() });
+  }
+  return db;
+}
+
+test("the export stream calls its done hook once when it ends, is cancelled or fails", async () => {
+  // Ends.
+  let ended = 0;
+  const db1 = exportDb(3);
+  const all = await new Response(
+    streamAuditExport(db1, {}, planAuditExport(db1, {}, 100), "jsonl", () => ended++),
+  ).text();
+  expect(all.trimEnd().split("\n").length).toBe(3);
+  expect(ended).toBe(1);
+
+  // Cancelled after the first piece.
+  let cancelled = 0;
+  const db2 = exportDb(1200);
+  const reader = streamAuditExport(db2, {}, planAuditExport(db2, {}, 5000), "csv", () => cancelled++).getReader();
+  await reader.read();
+  await reader.cancel();
+  expect(cancelled).toBe(1);
+
+  // Fails: the database goes away in the middle of the export.
+  let failed = 0;
+  const db3 = exportDb(1200);
+  const failing = streamAuditExport(db3, {}, planAuditExport(db3, {}, 5000), "jsonl", () => failed++).getReader();
+  await failing.read();
+  db3.close();
+  await expect(failing.read()).rejects.toBeDefined();
+  expect(failed).toBe(1);
+});
+
+test("panelChangeDataProblem: only listed keys, and values of each key's own kind", () => {
+  const roots = ["root_a", "root_b"];
+  expect(panelChangeDataProblem("git.stash", { op: "pop", brokered: false }, roots)).toBeNull();
+  expect(panelChangeDataProblem("git.stash", { op: "clear", brokered: false }, roots)).toMatch(/op/);
+  expect(panelChangeDataProblem("git.commit", { amend: "yes" }, roots)).toMatch(/amend/);
+  expect(panelChangeDataProblem("git.commit", { message: "x" }, roots)).toMatch(/unknown key/);
+  expect(panelChangeDataProblem("git.discard", { tracked: -1, untracked: 0 }, roots)).toMatch(/tracked/);
+  expect(panelChangeDataProblem("git.discard", { tracked: 1.5, untracked: 0 }, roots)).toMatch(/tracked/);
+  expect(panelChangeDataProblem("file.rename", { crossRoot: true, toRootId: "root_b", brokered: false }, roots)).toBeNull();
+  expect(panelChangeDataProblem("file.rename", { crossRoot: true, toRootId: "/srv/x" }, roots)).toMatch(/toRootId/);
+  expect(panelChangeDataProblem("file.delete", {}, roots)).toMatch(/unknown action/);
+  expect(panelChangeDataProblem("toString", {}, roots)).toMatch(/unknown action/);
+});
+
+// Review P3-2: the cursor keeps the stored time exactly and accepts only the
+// form toISOString() writes. That holds because every audit row is written
+// through writeAuditEvent, which stores new Date().toISOString() (or the
+// toISOString() of the Date a caller passes). Pin both.
+test("every audit row is written by writeAuditEvent, in the toISOString form the cursor reads", () => {
+  const root = join(import.meta.dir, "..", "..");
+  const sources: string[] = [];
+  const walk = (dir: string) => {
+    for (const name of readdirSync(dir)) {
+      if (name === "node_modules" || name.startsWith(".")) continue;
+      const path = join(dir, name);
+      if (statSync(path).isDirectory()) walk(path);
+      else if (/\.(ts|js)$/.test(name) && !/\.test\.(ts|js)$/.test(name)) sources.push(path);
+    }
+  };
+  walk(join(root, "backend"));
+  walk(join(root, "scripts"));
+  const writers = sources.filter((path) =>
+    /INSERT\s+(OR\s+\w+\s+)?INTO\s+audit_events/i.test(readFileSync(path, "utf8")),
+  );
+  expect(writers.map((p) => p.slice(root.length + 1))).toEqual([
+    "backend/services/foundation-state.ts",
+  ]);
+
+  const db = makeDb();
+  const when = new Date(Date.UTC(2026, 11, 11, 12, 0, 0));
+  const id = writeAuditEvent(db, {
+    action: "git.commit",
+    resourceType: "root",
+    decision: "allow",
+    now: when,
+  });
+  const stored = (db.query("SELECT created_at FROM audit_events WHERE id = ?").get(id) as { created_at: string }).created_at;
+  expect(stored).toBe("2026-12-11T12:00:00.000Z");
+  expect(decodeAuditCursor(encodeAuditCursor({ at: stored, id }))).toEqual({ at: stored, id });
 });
