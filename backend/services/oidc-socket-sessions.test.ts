@@ -6,6 +6,8 @@
 // foundation singleton), so it runs in the first list of test:unit.
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { migrateFoundationDb } from "./foundation-state";
 import { createSession, revokeSession } from "./auth-sessions";
 import {
@@ -391,4 +393,27 @@ test("a closed socket is forgotten, and the session's timer goes with its last s
   h.sessions.unregister(session.id, s2);
   expect(h.sessions.size()).toBe(0);
   expect(h.timers.size).toBe(0);
+});
+
+// Review of slice O6: in server.ts the session check must come before the
+// message is looked at in any other way. A read-only socket's input is
+// discarded early; placed after that, the check would not close the socket of
+// an ended session on such a message. And input that is discarded must never
+// extend the idle time. (The window is the few milliseconds between an expiry
+// and its timer, so the order is pinned here, in the source.)
+test("server.ts checks the session before it discards a read-only socket's message, and a read-only socket never counts as input", () => {
+  const source = readFileSync(join(import.meta.dir, "..", "server.ts"), "utf8");
+  const start = source.indexOf("message(ws: ServerWebSocket<WsData>, message) {");
+  expect(start).toBeGreaterThan(-1);
+  const handler = source.slice(start, source.indexOf("close(ws: ServerWebSocket<WsData>) {", start));
+  const check = handler.indexOf("oidcSocketSessions?.allowMessage(");
+  const readOnlyFilter = handler.indexOf('data.mode === "read"');
+  expect(check).toBeGreaterThan(-1);
+  expect(readOnlyFilter).toBeGreaterThan(-1);
+  expect(check).toBeLessThan(readOnlyFilter);
+  expect(handler.slice(check, check + 220)).toContain(
+    'data.mode !== "read" && isTerminalInputMessage(message)',
+  );
+  // One check only.
+  expect(handler.split("oidcSocketSessions?.allowMessage(").length).toBe(2);
 });

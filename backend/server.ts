@@ -14993,6 +14993,24 @@ async function startOwnedWebServer(
 
           const { terminalId } = data;
 
+          // Company sign-in (slice O6, design 5.3 and 5.4): nothing is
+          // handled after the session ended (the socket closes with 4401).
+          // This comes before every other check of the message, so a message
+          // that is discarded below (a read-only socket's input) still closes
+          // the socket of an ended session (review of slice O6). Only input
+          // that will be delivered extends the idle time: a read-only socket
+          // never does.
+          if (
+            data.authSessionId !== undefined &&
+            !oidcSocketSessions?.allowMessage(
+              data.authSessionId,
+              ws,
+              data.mode !== "read" && isTerminalInputMessage(message),
+            )
+          ) {
+            return;
+          }
+
           if (data.type === "terminal" && data.mode === "read") {
             // Discard any non-ping/non-resume message for read-only mode
             if (typeof message === "string") {
@@ -15018,20 +15036,6 @@ async function startOwnedWebServer(
               );
               return;
             }
-          }
-
-          // Company sign-in (slice O6, design 5.3 and 5.4): nothing is
-          // handled after the session ended (the socket closes with 4401);
-          // only input extends the idle time.
-          if (
-            data.authSessionId !== undefined &&
-            !oidcSocketSessions?.allowMessage(
-              data.authSessionId,
-              ws,
-              isTerminalInputMessage(message),
-            )
-          ) {
-            return;
           }
 
           const term = terminals.get(terminalId);
