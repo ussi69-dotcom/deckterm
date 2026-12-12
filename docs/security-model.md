@@ -563,6 +563,16 @@ another account could change (below).
   request there (also an owner's or an administrator's) and the Setup doctor names the folder.
   Per request DeckTerm sends the stored spelling, so a link swapped in before or after a start is
   judged by the same rule.
+- **A granted folder inside a folder that other accounts can rearrange.** A grant names a
+  path, not one particular folder. In a parent folder that another account may write and that has
+  no sticky bit, that account can rename the entries, yours included: it can put another folder
+  where the granted one was, and your next save, git call or search runs in the folder that now
+  has the name. This is what the parent's Unix permissions allow, and a shell in that folder
+  meets the same; no link is involved, so the rule above does not refuse it. What reaches the
+  other folder is still only what your own account may write. For an administrator: let only
+  root write the folder that holds granted folders, or give it the sticky bit (as `/tmp` has), so
+  that only an entry's owner can rename it. The review of slice I14 named this case; a Setup
+  doctor line for it is planned and not built.
 - **Search** under isolation does not report how many files with secret-looking names it left
   out (§9.5).
 - **Stops that cannot be proven**: after a failed stop the person's tmux server may run on until
