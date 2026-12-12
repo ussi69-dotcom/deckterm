@@ -26,8 +26,14 @@ export const OPERATOR_NAME_RE = /^[a-z0-9][a-z0-9-]{0,40}$/;
 export const OPERATOR_SOCKET_PREFIX = "op-";
 /** One discovery is shared by every poll of every actor for this long. */
 export const OPERATOR_DISCOVERY_TTL_MS = 3_000;
-/** Per tmux call; a wedged operator server must not stall a poll. */
+/**
+ * Per tmux call, and again for its output after it exits; a wedged operator
+ * server must not stall a poll (runOperatorArgv never waits for the output
+ * of a killed client to close).
+ */
 export const OPERATOR_TMUX_TIMEOUT_MS = 2_000;
+/** A discovery still running after this long is not handed to a later poll. */
+export const OPERATOR_DISCOVERY_MAX_IN_FLIGHT_MS = 10_000;
 /** At most this many sockets are probed per discovery. */
 export const OPERATOR_MAX_CANDIDATES = 64;
 
@@ -407,26 +413,38 @@ export async function discoverOperators(
   return [...read, ...unanswered];
 }
 
-/** One discovery at a time, its result shared for `ttlMs`. Failures are not cached. */
+/**
+ * One discovery at a time, its result shared for `ttlMs`. Failures are not
+ * cached. A discovery older than `maxInFlightMs` is left to finish on its own
+ * and a later call starts a new one, so one stuck discovery cannot hang every
+ * later poll.
+ */
 export function createOperatorDiscoveryCache(
   discover: () => Promise<OperatorInfo[]>,
-  { ttlMs = OPERATOR_DISCOVERY_TTL_MS, now = Date.now } = {},
+  {
+    ttlMs = OPERATOR_DISCOVERY_TTL_MS,
+    maxInFlightMs = OPERATOR_DISCOVERY_MAX_IN_FLIGHT_MS,
+    now = Date.now,
+  } = {},
 ) {
-  let inFlight: Promise<OperatorInfo[]> | null = null;
+  let inFlight: { at: number; promise: Promise<OperatorInfo[]> } | null = null;
   let last: { at: number; value: OperatorInfo[] } | null = null;
   return {
     get(): Promise<OperatorInfo[]> {
       if (last && now() - last.at < ttlMs) return Promise.resolve(last.value);
-      if (inFlight) return inFlight;
-      inFlight = discover()
+      if (inFlight && now() - inFlight.at < maxInFlightMs) return inFlight.promise;
+      const at = now();
+      const promise: Promise<OperatorInfo[]> = discover()
         .then((value) => {
-          last = { at: now(), value };
+          // A discovery that was given up on does not overwrite a newer one.
+          if (inFlight?.promise === promise) last = { at: now(), value };
           return value;
         })
         .finally(() => {
-          inFlight = null;
+          if (inFlight?.promise === promise) inFlight = null;
         });
-      return inFlight;
+      inFlight = { at, promise };
+      return promise;
     },
     invalidate() {
       last = null;
@@ -466,17 +484,46 @@ export async function runOperatorArgv(
       // already gone
     }
   }, timeoutMs);
+  // A tmux client hands its output to its server, so a client killed while
+  // that server is stopped leaves the output open: read it beside the exit
+  // (as runScrollTmux does), never wait for it to close after a kill, and
+  // bound the wait after a normal exit too.
+  const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+  const chunks: Uint8Array[] = [];
+  const reading = (async () => {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return true;
+      if (value) chunks.push(value);
+    }
+  })().catch(() => false);
+  let graceTimer: ReturnType<typeof setTimeout> | null = null;
   try {
-    const [stdout, code] = await Promise.all([
-      new Response(proc.stdout as ReadableStream).text(),
-      proc.exited,
+    const code = await proc.exited;
+    clearTimeout(timer);
+    if (timedOut || code !== 0) {
+      // A non-zero exit is tmux's own answer; its output is not needed.
+      void reader.cancel().catch(() => {});
+      return timedOut
+        ? { ok: false, stdout: "", unanswered: true }
+        : { ok: false, stdout: "" };
+    }
+    const finished = await Promise.race([
+      reading,
+      new Promise<false>((resolve) => {
+        graceTimer = setTimeout(() => resolve(false), timeoutMs);
+      }),
     ]);
-    if (code === 0) return { ok: true, stdout };
-    return timedOut ? { ok: false, stdout: "", unanswered: true } : { ok: false, stdout: "" };
+    if (!finished) {
+      void reader.cancel().catch(() => {});
+      return { ok: false, stdout: "", unanswered: true };
+    }
+    return { ok: true, stdout: Buffer.concat(chunks).toString("utf8") };
   } catch {
     return { ok: false, stdout: "", unanswered: true };
   } finally {
     clearTimeout(timer);
+    if (graceTimer) clearTimeout(graceTimer);
   }
 }
 

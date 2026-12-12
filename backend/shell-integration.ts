@@ -246,9 +246,11 @@ export function buildBashIntegrationRcContents(
     "  local exit_code=$?",
     '  if [ "${__deckterm_prompt_seen:-0}" -eq 0 ]; then',
     "    __deckterm_prompt_seen=1",
-    "    return",
+    // Hand the status on: the person's own prompt hooks run after this one.
+    '    return "$exit_code"',
     "  fi",
     "  printf '\\033]9;9;deckterm;running;done;%s\\a' \"$exit_code\"",
+    '  return "$exit_code"',
     "}",
     ...buildAgentWrapperShell(options),
     'case ";${PROMPT_COMMAND};" in',

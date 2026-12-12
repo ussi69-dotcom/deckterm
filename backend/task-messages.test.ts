@@ -320,3 +320,80 @@ describe("renderWorkerPrompt", () => {
     );
   });
 });
+
+// Audit R9: the message file is append-only and never trimmed. Past the read
+// cap the whole fold used to read as empty, so every message disappeared and a
+// new one could not be found right after it was written.
+describe("a task-messages file past the read cap", () => {
+  function filler(i: number): TaskMessageEvent {
+    return {
+      type: "message-created",
+      id: `old-${i}`,
+      at: "2026-01-01T00:00:00.000Z",
+      from: "user",
+      to: "worker",
+      body: "x".repeat(8 * 1024),
+    };
+  }
+
+  test("the newest messages are still read, and a new one is found", () => {
+    const dir = createTempDir();
+    const file = join(dir, "messages.jsonl");
+    // About 1.1 MiB of old messages: past the default 1 MiB cap.
+    const lines: string[] = [];
+    for (let i = 0; i < 140; i++) lines.push(JSON.stringify(filler(i)));
+    writeFileSync(file, `${lines.join("\n")}\n`);
+
+    const before = readTaskMessages(file);
+    expect(before.length).toBeGreaterThan(100);
+    expect(before.at(-1)?.id).toBe("old-139");
+
+    expect(
+      appendTaskMessageEvent(file, {
+        type: "message-created",
+        id: "new",
+        at: "2026-01-02T00:00:00.000Z",
+        from: "user",
+        to: "worker",
+        body: "hello",
+      }),
+    ).toBe(true);
+    const after = readTaskMessages(file);
+    expect(after.find((m) => m.id === "new")).toMatchObject({
+      body: "hello",
+      delivery: "pending",
+    });
+  });
+
+  test("a cut through a line skips that line and keeps the whole ones", () => {
+    const dir = createTempDir();
+    const file = join(dir, "messages.jsonl");
+    const events: TaskMessageEvent[] = ["a", "b", "c"].map((id) => ({
+      type: "message-created",
+      id,
+      at: "2026-01-01T00:00:00.000Z",
+      from: "user",
+      to: "worker",
+      body: id.repeat(40),
+    }));
+    events.push({ type: "message-delivered", id: "c", at: "2026-01-01T00:00:01.000Z" });
+    const text = events.map((e) => `${JSON.stringify(e)}\n`).join("");
+    writeFileSync(file, text);
+    const lastTwo = events
+      .slice(2)
+      .map((e) => `${JSON.stringify(e)}\n`)
+      .join("");
+
+    // A window that starts inside the line of "b": "b" is skipped, whole.
+    const cutInside = readTaskMessages(file, {
+      maxBytes: Buffer.byteLength(lastTwo) + 5,
+    });
+    expect(cutInside.map((m) => [m.id, m.delivery])).toEqual([["c", "delivered"]]);
+
+    // A window that starts exactly at a line: that line is kept.
+    const cutAtLine = readTaskMessages(file, {
+      maxBytes: Buffer.byteLength(lastTwo),
+    });
+    expect(cutAtLine.map((m) => [m.id, m.delivery])).toEqual([["c", "delivered"]]);
+  });
+});
