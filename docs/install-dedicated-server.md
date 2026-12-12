@@ -751,11 +751,12 @@ When the token stops working:
 - **Used up without making an owner.** DeckTerm deletes the token file once the
   token matched, before it writes the owner. If your sign-in ended in the moment
   between the two (an idle or absolute expiry, or a sign-out in another tab), no
-  owner is made and the token is gone; the page may say the token is not right.
-  Sign in again and make a new token. While DeckTerm runs and has no token file,
-  `bun scripts/setup-token.ts` refuses and says so; restart DeckTerm instead
+  owner is made and the token is gone. The page then says "The setup token was
+  used up, but your sign-in ended before you became the owner" and offers "Sign
+  in again". Make a new token by restarting DeckTerm
   (`systemctl --user restart deckterm.service`): with no owner it writes a new
-  token when it starts. With the service stopped, `bun scripts/setup-token.ts`
+  token when it starts. While DeckTerm runs and has no token file,
+  `bun scripts/setup-token.ts` refuses and says so; with the service stopped it
   also works.
 
 ### 8.7 Add a colleague
@@ -881,13 +882,32 @@ If you locked yourself out:
 - **Nobody can sign in** although DeckTerm runs: the sign-in page shows a reason
   code; 8.12 says what to do. An expired or replaced certificate is the most
   common cause (8.3).
-- **The owner is disabled or no owner exists**: follow
-  `docs/upgrade-and-backup-runbook.md`, section 6 (a manual database step with
-  the service stopped; no web page or API can make an owner).
-- **The owner's own Entra account can no longer sign in** (removed, or moved to
-  another directory): this version has no supported way to give the owner role
-  to another Entra account. Keep the owner's account active, and add at least one
-  admin so that people can still be added and disabled.
+- **The owner is disabled, no owner exists, or the owner's own Entra account can
+  no longer sign in** (the person left, or the account was removed or moved to
+  another directory): give the owner role to someone else from the server. No
+  web page or API can make or change an owner. As the service account, in
+  DeckTerm's release folder:
+
+  ```bash
+  systemctl --user stop deckterm.service
+  cd ~/apps/deckterm/current
+  bun --env-file=$HOME/apps/deckterm/shared/.env scripts/owner-transfer.ts --list
+  bun --env-file=$HOME/apps/deckterm/shared/.env scripts/owner-transfer.ts --to <user id>
+  bun --env-file=$HOME/apps/deckterm/shared/.env scripts/owner-transfer.ts --to <user id> --yes
+  systemctl --user start deckterm.service
+  ```
+
+  `--list` shows everyone with their id, role and object ID. Without `--yes` the
+  command only prints what it would change. With `--yes` the chosen person
+  becomes the owner (and is enabled if they were disabled), the previous owner
+  becomes an admin, every sign-in ends, and one audit row records it. If the
+  person who should be the owner was never added, use
+  `--to-object-id <their object ID>` instead of `--to` (optionally with
+  `--email` and `--name`): it adds them as "Add a person" would (8.7) and makes
+  them the owner; like 8.7 it needs per-user isolation or a trusted team. Then
+  the new owner signs in, and disables the previous owner in Settings, Users if
+  they left. Details and the last-resort database step:
+  `docs/upgrade-and-backup-runbook.md`, section 6.
 
 ### 8.11 A rehearsal without Entra: the development issuer
 

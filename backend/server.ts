@@ -8795,7 +8795,14 @@ export function createWebApp(
         decision: "deny",
         reason: result.error,
       });
-      return c.json({ error: result.error }, result.status);
+      // The token matched and was used up, but the sign-in ended before
+      // the owner was written: the page says so (slice O9).
+      return c.json(
+        result.reason
+          ? { error: result.error, reason: result.reason }
+          : { error: result.error },
+        result.status,
+      );
     }
     // Company sign-in (slice O5a): the owner's new session replaces the
     // waiting one, which bootstrap revoked as "rotated".
@@ -15277,7 +15284,7 @@ async function startOwnedWebServer(
       const details: string[] = [];
       if (!owner) {
         details.push(
-          "no_owner: no user with role 'owner' exists. DECKTERM_OS_ISOLATION=1 refuses to start until an owner is established via the manual owner-recovery repair procedure (plan §1.3/E3).",
+          "no_owner: no user with role 'owner' exists. DECKTERM_OS_ISOLATION=1 refuses to start until an owner is established: stop the service and run bun scripts/owner-transfer.ts --list, then --to <user id> (docs/upgrade-and-backup-runbook.md, section 6).",
         );
       }
       if (unreviewedAdmins.length > 0) {
