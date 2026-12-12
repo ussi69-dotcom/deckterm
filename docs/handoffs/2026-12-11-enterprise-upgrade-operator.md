@@ -1,7 +1,7 @@
 ---
 status: active
 updated: 2026-12-12
-next: sign-in O1, isolation I4 and installer slice 8 (agents running); read CI `isolation-e2e` (the restart case); his answers on the look; then the queue.
+next: sign-in O1 and installer slice 8 (agents running); isolation I4 is built and waits for the next Codex review with them; his answers on the look; then the queue.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
@@ -48,8 +48,8 @@ Audit folder (briefs, reports, Codex outputs, pictures): `~/.local/state/deckter
 - Look slices 2 to 5: built and gated, NOT merged; top of the stack `feature/look-s05-rest` (tree `look-s05`). They wait for his answers bf3954d9 and 77444c6f.
 - Subagents (Opus, high; briefs `_brief-<name>.md`, reports `<name>-report.md` in the audit folder; trees under `/home/deploy/deckterm_wt/`):
   - `oidc-r1` sign-in O1 (settings, refusals, test issuer; then O2 on the same branch, then Codex review R1), `a3869a7c7771e6913`
-  - `iso-i04` isolation I4 (broker protocol 3; security), `ad2ac8bb3177ba36b`
-  - `inst-s08` installer slice 8 (the installer and its root step; security, large): id in the Log
+  - `iso-i04` isolation I4: built, committed on its branch (`1ed0242`), waits for the Codex review
+  - `inst-s08` installer slice 8 (the installer and its root step; security, large), `a5845c1028a4f83ee`
 - What to do when each returns: "Running work in detail" below the card.
 
 ## Open owner questions
@@ -217,6 +217,7 @@ All 15 proposals of the audit are approved (11 Dec) and taken by me. The exact w
 - 2026-12-12 03:00 UTC: installer slices 5 and 7 and isolation I3 are on `dev` (one merge, `37cf9b0`). All review findings fixed by the same subagents with tests and read by me: slice 5 `2471ae0`, I3 `006942a`, slice 7 `4bf7993` and `edbec24`. Codex re-check (`codex-recheck-s05-i03-s07.txt`): B1 and B2 closed, the two rejected findings accepted, no new P1; C1 still open in one made-up case (a state path through the future `current` link), closed in two layers with tests and my own reading, no third Codex call. My own change in slice 7: the unit is stopped also after a failed start. Gate 25 on the merged tree: `tsc` 0, unit 0, 37 lines "0 fail", census 0; trial start with dev's settings passed. Delivery records in both plans. Codex after two calls: 29 % of the week.
 - 2026-12-12 03:10 UTC: installer slice 6 built (subagent); its escalation showed a conflict in the design: `NoNewPrivileges=true` in the service unit is inherited by every shell (no `sudo` in a terminal) and blocks the `sudo -n` call to the isolation broker, so an installer-made server with isolation could not start a shell. Both running units on this host have it off; only the old example had it on. Decided for him (to report): the shipped unit leaves it out, with a comment and a documented drop-in for servers that use neither. Follow-up for the isolation plan: start-up and the doctor should say plainly when isolation is on and the service runs with no-new-privileges (`NoNewPrivs: 1` in `/proc/self/status`). The sweep's O17 is built (`feature/o17-null-json-body`, 30 routes and the resize route; a JSON body that is not an object reads as an empty object), gate running. Brief for installer slice 8 written (`_brief-inst-s08.md`).
 - 2026-12-12 03:16 UTC: installer slice 6 (`ab35107`), the sweep's O17 (`19e39eb`) and a fix of I3's restart case are on `dev` (merge `8b7154a`); gate 27: `tsc` 0, unit 0, 38 lines "0 fail", census 0; trial start passed. CI on `c4af326` had failed in `isolation-e2e` only: the new restart case passed everything it is about (home answered after the restart, terminal ran as her account, bob refused) and failed its last line, which assumed one `os_mapping.create` allow row where one mapping writes two; the case now counts the rows before and after the restart (`e4457af`). Unit and smoke were green. Read `isolation-e2e` on the new head.
+- 2026-12-12 03:25 UTC: CI on `7c6ed9f` is green in all three jobs; the Alice-and-Bob suite ran 61 cases with none failing, the restart case among them. Isolation I4 is built, read by me and committed on its branch (`1ed0242`, tree `iso-i04`): protocol 3 approved (the one assertion of I2's test that pins the number changed from 2 to 3), plus my addition that the broker refuses a tmux argument ending in a semicolon. It waits for the next Codex review (with sign-in O1 and installer slice 8). Found by its agent, not changed: the broker refuses `set-option -t <name> status off`, so hiding the tmux status bar never worked under isolation (small follow-up for the isolation plan). The sign-in O1 subagent had stalled at 02:32 UTC on a shell command that never started; stopped (`TaskStop`) and resumed by a message at 03:24 UTC; its tree was intact and its tests pass. Installer slice 8 started (subagent `a5845c1028a4f83ee`).
 
 ## Traps
 
@@ -241,3 +242,4 @@ All 15 proposals of the audit are approved (11 Dec) and taken by me. The exact w
 - A plain-string `$(...)` shell call does not quote JS values: pass owner-facing text through `$.escape()` (an unquoted Czech sentence with a semicolon ran its second half as a command).
 - Two branches that are each green can clash: gate the merge result, not only the branches.
 - A shell command started without `await` cannot save its output in a `.then` once the script has returned (the write is refused and the output is lost). Await `codex-caller` inside the script that saves its answer. A lost Codex answer is the last assistant message of the newest `~/.codex/sessions/<yyyy>/<mm>/<dd>/rollout-*.jsonl`.
+- A subagent can stall on a shell command that never starts: its transcript (`readlink -f` of the task's `.output` file) stops growing while `ListAgents` still says running. After about 15 minutes without growth: `TaskStop` with its id, check its tree, then `SendMessage` to the same id resumes it from its transcript.
