@@ -173,6 +173,7 @@ import {
   normalizeTerminalSize,
   resolveTerminalSize,
 } from "./services/terminal-size";
+import { readJsonObjectBody } from "./services/json-object-body";
 import {
   TaskRunnerError,
   buildJudgeCommand,
@@ -7340,7 +7341,7 @@ export function createWebApp() {
 
   app.post("/api/bootstrap", async (c) => {
     const { ownerId, ownerEmail, ownerSource } = getCurrentUser(c);
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const state = await getFoundationState();
     const result = await bootstrapFirstAdmin({
       state,
@@ -7430,7 +7431,7 @@ export function createWebApp() {
   });
 
   app.post("/api/users", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const requestedRole =
       body.role === "admin"
         ? "admin"
@@ -7530,7 +7531,7 @@ export function createWebApp() {
 
   app.patch("/api/users/:id", async (c) => {
     const targetId = c.req.param("id");
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const gate = await requireRole(c, ["owner", "admin"], "users.update", {
       targetId,
       role: body.role,
@@ -7659,7 +7660,7 @@ export function createWebApp() {
 
   app.post("/api/users/:id/review", async (c) => {
     const targetId = c.req.param("id");
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const decision = typeof body.decision === "string" ? body.decision : "";
     const gate = await requireRole(c, ["owner"], "users.review", {
       targetId,
@@ -7739,7 +7740,7 @@ export function createWebApp() {
   });
 
   app.post("/api/grants/review", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const principalId =
       typeof body.principalId === "string" ? body.principalId.trim() : "";
     const decision = typeof body.decision === "string" ? body.decision : "";
@@ -7840,7 +7841,7 @@ export function createWebApp() {
   });
 
   app.post("/api/grants", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const userId = typeof body.userId === "string" ? body.userId.trim() : "";
     const capability =
       typeof body.capability === "string" ? body.capability : "";
@@ -8045,7 +8046,7 @@ export function createWebApp() {
   });
 
   app.post("/api/os-mappings", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const userId = typeof body.userId === "string" ? body.userId.trim() : "";
     const osUsername =
       typeof body.osUsername === "string" ? body.osUsername.trim() : "";
@@ -8173,7 +8174,7 @@ export function createWebApp() {
 
   app.post("/api/os-mappings/:userId/suspend", async (c) => {
     const userId = c.req.param("userId");
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const reason =
       typeof body.reason === "string" && body.reason.trim()
         ? body.reason.trim()
@@ -8505,7 +8506,7 @@ export function createWebApp() {
   });
 
   app.post("/api/onboarding/apply", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const gate = await requireOnboardingAdmin(c, "onboarding.apply", {
       profile: body.profile,
       publicOrigin: body.publicOrigin,
@@ -8525,7 +8526,7 @@ export function createWebApp() {
   });
 
   app.post("/api/onboarding/remediate", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const remediationId = String(body.remediationId || "").trim();
     if (!remediationId) {
       return c.json({ error: "remediationId is required" }, 400);
@@ -8574,7 +8575,7 @@ export function createWebApp() {
 
   app.post("/api/tasks", async (c) => {
     const { ownerId } = getCurrentUser(c);
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
 
     // B4-S6: task workspaces/worktrees live under the service-owned state dir —
     // permanently unsupported under isolation (deny BEFORE createTask touches it).
@@ -8647,7 +8648,7 @@ export function createWebApp() {
 
   app.patch("/api/tasks/:id", async (c) => {
     const { ownerId } = getCurrentUser(c);
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     try {
       return c.json(
         await taskRunner.updateTask(c.req.param("id"), { ownerId }, body),
@@ -8690,7 +8691,7 @@ export function createWebApp() {
     const { ownerId } = getCurrentUser(c);
     const deny = await denyIfOsIsolationUnsupported(c, "tasks");
     if (deny) return c.json(deny.body, deny.status);
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     try {
       // Ownership gate first: foreign/missing tasks 404 like every task route.
       const task = await taskRunner.getTask(c.req.param("id"), { ownerId });
@@ -9777,7 +9778,7 @@ export function createWebApp() {
 
   // Create new terminal running shell
   app.post("/api/terminals", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const routeCapability = getRouteCapability(c.req.method, c.req.url);
     // terminal.end is check-only and never a create route's capability.
     if (!routeCapability || routeCapability.capability === "terminal.end") {
@@ -10030,7 +10031,7 @@ export function createWebApp() {
   // creates nothing.
   app.post("/api/terminals/:id/resume", async (c) => {
     const id = c.req.param("id");
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const dryRun = body?.dryRun === true;
     const actor = getCurrentActor(c);
     const state = await getFoundationState();
@@ -10365,7 +10366,7 @@ export function createWebApp() {
     if (!isValidOperatorName(name)) {
       return c.json({ error: "Not an operator name", reason: "invalid_operator_name" }, 400);
     }
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const actor = getCurrentActor(c);
     if (getE2ERunIdFromActorId(actor.id)) {
       return c.json({ error: "Operator not running", reason: "operator_not_running" }, 404);
@@ -10685,7 +10686,7 @@ export function createWebApp() {
       return c.json(foundationGateJson(access), access.status);
     }
 
-    const body = await c.req.json();
+    const body = await readJsonObjectBody(c.req);
     const { cols, rows } = resolveTerminalSize(body?.cols, body?.rows);
     term.cols = cols;
     term.rows = rows;
@@ -10816,7 +10817,7 @@ export function createWebApp() {
   //    only queryLength/regex/matchCount/truncated are logged on allow.
   app.post("/api/files/search", async (c) => {
     const { ownerId } = getCurrentUser(c);
-    const body = (await c.req.json().catch(() => ({}))) as {
+    const body = (await readJsonObjectBody(c.req)) as {
       cwd?: unknown;
       query?: unknown;
       regex?: unknown;
@@ -11223,7 +11224,7 @@ export function createWebApp() {
   });
 
   app.put("/api/files/content", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const requestedPath = typeof body.path === "string" ? body.path : "";
     const content = typeof body.content === "string" ? body.content : null;
     if (!requestedPath || content === null) {
@@ -11313,7 +11314,7 @@ export function createWebApp() {
   app.post("/api/files/replace", async (c) => {
     const { ownerId } = getCurrentUser(c);
     const actor = getCurrentActor(c);
-    const body = (await c.req.json().catch(() => ({}))) as {
+    const body = (await readJsonObjectBody(c.req)) as {
       cwd?: unknown;
       query?: unknown;
       replacement?: unknown;
@@ -11586,7 +11587,7 @@ export function createWebApp() {
   });
 
   const trashRequest = async (c: any, action: "list" | "restore" | "purge") => {
-    const body = action === "list" ? {} : await c.req.json().catch(() => ({}));
+    const body = action === "list" ? {} : await readJsonObjectBody(c.req);
     const requestedRoot = action === "list" ? c.req.query("path") : body.root;
     if (typeof requestedRoot !== "string" || !requestedRoot)
       return c.json({ error: "Root path required" }, 400);
@@ -11649,7 +11650,7 @@ export function createWebApp() {
 
   // Rename file or directory
   app.post("/api/files/rename", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const { from: fromInput, to: toInput } = body;
 
     if (!fromInput || !toInput) {
@@ -12420,7 +12421,7 @@ export function createWebApp() {
 
   // POST /api/git/stage { cwd, paths: string[] }
   app.post("/api/git/stage", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const { cwd, paths } = body;
 
     const g = await resolveGitCwd(c, cwd);
@@ -12458,7 +12459,7 @@ export function createWebApp() {
   // (Codex F10): decision (allow/deny), path count + resolution mode — NEVER
   // file content.
   app.post("/api/git/resolve-stage", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const { cwd, paths, resolution } = body;
 
     const g = await resolveGitCwd(c, cwd);
@@ -12534,7 +12535,7 @@ export function createWebApp() {
 
   // POST /api/git/unstage { cwd, paths: string[] }
   app.post("/api/git/unstage", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const { cwd, paths } = body;
 
     const g = await resolveGitCwd(c, cwd);
@@ -12567,7 +12568,7 @@ export function createWebApp() {
 
   // POST /api/git/commit { cwd, message }
   app.post("/api/git/commit", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const { cwd, message, amend } = body;
 
     const g = await resolveGitCwd(c, cwd);
@@ -12738,7 +12739,7 @@ export function createWebApp() {
 
   // POST /api/git/checkout { cwd, branch }
   app.post("/api/git/checkout", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const { cwd, branch } = body;
 
     const g = await resolveGitCwd(c, cwd);
@@ -12779,7 +12780,7 @@ export function createWebApp() {
 
   // POST /api/git/branch { cwd, action: "create"|"delete", name, checkout?, force? }
   app.post("/api/git/branch", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const { cwd, action, name, checkout, force } = body;
     const g = await resolveGitCwd(c, cwd);
     if (!g.ok) {
@@ -12833,7 +12834,7 @@ export function createWebApp() {
 
   // POST /api/git/stash { cwd, action: "push"|"pop"|"apply"|"drop", message?, index? }
   app.post("/api/git/stash", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const { cwd, action, message, index } = body;
     const g = await resolveGitCwd(c, cwd);
     if (!g.ok) {
@@ -12867,7 +12868,7 @@ export function createWebApp() {
   // Destructive: confirm is required by contract; untracked files are removed
   // via `git clean` (restore can't touch them), tracked via `git restore`.
   app.post("/api/git/discard", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readJsonObjectBody(c.req);
     const { cwd, paths, confirm } = body;
     const g = await resolveGitCwd(c, cwd);
     if (!g.ok) {
@@ -12946,7 +12947,7 @@ export function createWebApp() {
   const GIT_REF_RE = /^(?!-)[\w\-\/\.]+$/;
   for (const op of ["push", "pull", "fetch"] as const) {
     app.post(`/api/git/${op}`, async (c) => {
-      const body = await c.req.json().catch(() => ({}));
+      const body = await readJsonObjectBody(c.req);
       const { cwd, remote, branch, setUpstream } = body;
       const g = await resolveGitCwd(c, cwd);
       if (!g.ok) {
