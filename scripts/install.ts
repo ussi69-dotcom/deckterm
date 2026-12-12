@@ -39,11 +39,13 @@ import {
   readFile,
   readdir,
   readlink,
+  realpath,
   rm,
   rmdir,
   stat,
   unlink,
 } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join, normalize, resolve } from "node:path";
 import { parseEnvFile, writeEnvFileUpdates } from "../backend/env-file";
 import {
@@ -73,7 +75,16 @@ export const INSTALL_RECORD_KEYS = [
   "publishMode",
   "tmuxPath",
   "installedAt",
+  "backupInstalled",
 ] as const;
+/** What shared/uninstalled.json holds after a plain --uninstall: enough for
+ *  --uninstall --purge to know the host was this installer's, and no secret. */
+export const UNINSTALLED_RECORD_KEYS = ["unit", "stateKept", "settingsKept", "uninstalledAt"] as const;
+/** The example root-owned copy of the release for the root step with
+ *  --isolation (the installer never makes it; a person does). */
+export const ROOT_OWNED_RELEASE_EXAMPLE = "/usr/local/src/deckterm";
+/** Where the printed root step copies the one root script without --isolation. */
+export const ROOT_SCRIPT_COPY = "/root/deckterm-install-root.sh";
 /** The publish modes the installer sets up. nginx, local and direct sign
  *  nobody in on their own (backend/startup-config.ts), so they are not offered. */
 export const INSTALLER_MODES = ["cloudflare-access", "cloudflare-tunnel"] as const;
@@ -134,13 +145,29 @@ export type StateFolderFacts = {
   kind: "missing" | "folder" | "not-a-folder";
   /** Entries of STATE_FILE_NAMES found in it. */
   deckTermFiles: string[];
-  /** Number of entries in it (0 for missing). */
-  entries: number;
+  /** Number of entries in it (0 for missing, null when it cannot be read). */
+  entries: number | null;
+};
+
+/** An existing folder the installer uses: it must be this account's own, a
+ *  real folder, not writable by group or others (the unit folder may be
+ *  writable by the account's own primary group), and readable. */
+export type FolderFacts = {
+  path: string;
+  role: "state" | "deployRoot" | "shared" | "unitDir";
+  kind: "missing" | "folder" | "link" | "not-a-folder";
+  uid: number | null;
+  /** The folder's group (only the unit folder's matters). */
+  gid: number | null;
+  mode: number | null;
+  readable: boolean;
 };
 
 export type InstallFacts = {
   euid: number;
   uid: number;
+  /** The account's primary group. */
+  gid: number;
   user: string;
   home: string;
   platform: string;
@@ -166,14 +193,17 @@ export type InstallFacts = {
     installRecord: boolean;
     currentLink: boolean;
     previousLink: boolean;
-    releases: number;
-    contracts: number;
+    /** null: the folder exists but cannot be read. */
+    releases: number | null;
+    contracts: number | null;
     unitFile: boolean;
     /** The user manager knows a unit of this name (from any folder). */
     unitKnown: boolean;
     backupService: boolean;
     backupTimer: boolean;
     backupDropIn: boolean;
+    /** shared/uninstalled.json, left by a plain --uninstall. */
+    uninstalledRecord: boolean;
   };
   /** The state folder this run would use: --state-dir, the settings file's
    *  DECKTERM_STATE_DIR (adopt, uninstall), or ~/.deckterm. */
@@ -182,6 +212,14 @@ export type InstallFacts = {
   existingRoots: string[];
   /** Drop-in files of the unit that set NoNewPrivileges to true. */
   noNewPrivilegesDropIns: string[];
+  /** The state folder, the deploy root, its shared folder and the unit folder. */
+  folders: FolderFacts[];
+  /** Real paths (every link followed), null when the path does not exist. */
+  realPaths: { state: string | null; releasesDir: string | null; current: string | null; previous: string | null };
+  /** install.json as read and checked; null when there is none. */
+  record: { valid: boolean; backupInstalled: boolean } | null;
+  /** uninstalled.json as read and checked; null when there is none. */
+  uninstalled: { valid: boolean } | null;
 };
 
 export type Layout = {
@@ -192,6 +230,7 @@ export type Layout = {
   sharedDir: string;
   settingsFile: string;
   installRecord: string;
+  uninstalledRecord: string;
   contractsDir: string;
   unitDir: string;
   unitFile: string;
@@ -213,6 +252,7 @@ export function layoutFor(home: string): Layout {
     sharedDir,
     settingsFile: join(sharedDir, ".env"),
     installRecord: join(sharedDir, "install.json"),
+    uninstalledRecord: join(sharedDir, "uninstalled.json"),
     contractsDir: join(sharedDir, "schema-contracts"),
     unitDir,
     unitFile: join(unitDir, UNIT_NAME),
@@ -231,6 +271,8 @@ export type InstallRecord = {
   publishMode: string;
   tmuxPath: string;
   installedAt: string;
+  /** The installer installed the backup pair (and its drop-in, if any). */
+  backupInstalled: boolean;
 };
 
 export type Action =
@@ -248,9 +290,19 @@ export type Action =
       lenient?: boolean;
       /** The release is live once this step succeeded. */
       commits?: boolean;
+      /** For "systemctl --user is-active <unit>": the unit must be inactive
+       *  (inactive, failed or unknown), or the run stops here. */
+      expectInactive?: string;
     }
   | { kind: "record"; path: string; record: InstallRecord }
-  | { kind: "remove"; path: string; what: "file" | "link" | "tree" | "empty-folder" }
+  | {
+      kind: "remove";
+      path: string;
+      what: "file" | "link" | "tree" | "empty-folder";
+      /** The state folder: checked again before anything runs and right
+       *  before the delete (real path, owner, and still the settings file's). */
+      verifyState?: { settingsFile: string; uid: number };
+    }
   | { kind: "remove-candidates"; sharedDir: string };
 
 export type Step = { title: string; action: Action };
@@ -264,6 +316,9 @@ export type RootStep = {
   does: string[];
   /** Why it is needed now. */
   missing: string[];
+  /** The command lines printed for a person: without --isolation, copy the
+   *  one script to /root and run the copy; with it, the root-owned copy's. */
+  personLines: string[];
   /** With --isolation only: ISOLATION_ROOT_COPY, printed before the command. */
   note?: string;
 };
@@ -316,16 +371,101 @@ function inside(path: string, folder: string): boolean {
   return path === folder || path.startsWith(folder.endsWith("/") ? folder : folder + "/");
 }
 
+/** Refusals for existing folders the installer uses (review C3). The state
+ *  folder is a value of the settings file, so it is not named by path. */
+function folderRefusals(facts: InstallFacts): string[] {
+  const out: string[] = [];
+  for (const f of facts.folders) {
+    if (f.kind === "missing") continue;
+    const name = f.role === "state" ? "the state folder" : tilde(f.path, facts.home);
+    if (f.kind === "link") out.push(name + " is a link; DeckTerm uses only a real folder there");
+    else if (f.kind === "not-a-folder") {
+      if (f.role !== "state") out.push(name + " exists and is not a folder");
+    } else {
+      if (f.uid !== facts.uid) out.push(name + " is not owned by this account");
+      if (f.mode !== null && f.role === "unitDir") {
+        // Ubuntu gives an account's folders the group write bit, with the
+        // account's own private group, so that is accepted for the unit
+        // folder; any other group, or everyone, is not.
+        if ((f.mode & 0o002) !== 0) out.push(name + " can be written by others; make it private (chmod o-w)");
+        if ((f.mode & 0o020) !== 0 && f.gid !== facts.gid) {
+          out.push(name + " can be written by a group other than this account's own; make it private (chmod g-w)");
+        }
+      } else if (f.mode !== null && (f.mode & 0o022) !== 0) {
+        // The state folder, ~/apps/deckterm and its shared folder hold secrets
+        // or code the service runs, and the installer creates them private.
+        out.push(name + " can be written by group or others; make it private (chmod go-w)");
+      }
+      if (!f.readable) out.push(name + " cannot be read by this account");
+    }
+  }
+  return out;
+}
+
+/** The state folder lies inside something a plain --uninstall deletes: the
+ *  release folders, or the target of the current or previous link (review C6). */
+function stateInReleases(facts: InstallFacts, layout: Layout): boolean {
+  const state = facts.realPaths.state ?? facts.state.path;
+  const places = [layout.releasesDir, facts.realPaths.releasesDir, facts.realPaths.current, facts.realPaths.previous];
+  return places.some((place) => place !== null && inside(state, place));
+}
+
+const STATE_IN_RELEASES =
+  "the state folder lies inside the release folders or inside a release that the current or previous link points to, which --uninstall deletes; move the state out (and change DECKTERM_STATE_DIR) first; nothing was changed";
+
+/** install.json as this installer writes it: exactly its keys, this unit,
+ *  sane types (review C5). */
+export function validInstallRecord(value: unknown): value is InstallRecord {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
+  if (Object.keys(r).sort().join() !== [...INSTALL_RECORD_KEYS].sort().join()) return false;
+  const port = (v: unknown) => Number.isInteger(v) && (v as number) >= 1 && (v as number) <= 65535;
+  return (
+    r.unit === UNIT_NAME &&
+    typeof r.version === "string" && RELEASE_ID_PATTERN.test(r.version) &&
+    port(r.port) && port(r.candidatePort) &&
+    typeof r.publishMode === "string" && Object.hasOwn(PUBLISH_MODES, r.publishMode) &&
+    typeof r.tmuxPath === "string" && isAbsolute(r.tmuxPath) &&
+    typeof r.installedAt === "string" && !Number.isNaN(Date.parse(r.installedAt)) &&
+    typeof r.backupInstalled === "boolean"
+  );
+}
+
+/** uninstalled.json as a plain --uninstall writes it (review C8). */
+export function validUninstalledRecord(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
+  return (
+    Object.keys(r).sort().join() === [...UNINSTALLED_RECORD_KEYS].sort().join() &&
+    r.unit === UNIT_NAME && r.stateKept === true && r.settingsKept === true &&
+    typeof r.uninstalledAt === "string" && !Number.isNaN(Date.parse(r.uninstalledAt))
+  );
+}
+
 export function rootStepFor(facts: InstallFacts, isolation: boolean, missing: string[]): RootStep {
-  const script = join(facts.sourceDir, "scripts", "install-root.sh");
-  const argv = ["bash", script, "--user", facts.user, ...(isolation ? ["--isolation"] : [])];
+  const treeScript = join(facts.sourceDir, "scripts", "install-root.sh");
+  // With --isolation the root step must run from a root-owned copy of the
+  // release, so the command names the example copy, never this tree.
+  const script = isolation ? ROOT_OWNED_RELEASE_EXAMPLE + "/scripts/install-root.sh" : treeScript;
+  const args = ["--user", facts.user, ...(isolation ? ["--isolation"] : [])];
+  const argv = ["bash", script, ...args];
   const does = [
     "install the distribution packages " + ROOT_PACKAGES.join(" "),
     "loginctl enable-linger " + facts.user,
     "write /etc/needrestart/conf.d/deckterm.conf (its text is inside the script)",
   ];
   if (isolation) does.push("run scripts/broker/install-broker.sh --service-user " + facts.user + " (per-user isolation)");
-  const step: RootStep = { argv, display: ["sudo", ...argv].map(shellWord).join(" "), does, missing };
+  const display = ["sudo", ...argv].map(shellWord).join(" ");
+  // Without --isolation the script needs nothing else from the release, so a
+  // person copies that one file where only root can write, reads the copy and
+  // runs it: nothing the service account can change runs as root.
+  const personLines = isolation
+    ? [display]
+    : [
+        ["sudo", "install", "-o", "root", "-g", "root", "-m", "0700", treeScript, ROOT_SCRIPT_COPY].map(shellWord).join(" "),
+        ["sudo", "bash", ROOT_SCRIPT_COPY, ...args].map(shellWord).join(" "),
+      ];
+  const step: RootStep = { argv, display, does, missing, personLines };
   if (isolation) step.note = ISOLATION_ROOT_COPY;
   return step;
 }
@@ -387,7 +527,10 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
     refuse("--uninstall takes only --purge");
   }
 
-  if (flags.mode === "uninstall") return planUninstall(facts, flags, layout, refusals);
+  // Existing folders it uses must be this account's own and private (review C3).
+  for (const line of folderRefusals(facts)) refuse(line);
+
+  if (flags.mode === "uninstall") return planUninstall(facts, flags, layout, refusals, now);
 
   // Machine checks shared by install and adopt.
   if (facts.platform !== "linux") refuse("DeckTerm installs on Linux only");
@@ -476,14 +619,17 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
   if (e.settingsFile) found.push("the settings file " + t(layout.settingsFile));
   if (e.currentLink) found.push("the current link " + t(layout.currentLink));
   if (e.previousLink) found.push("the previous link " + t(layout.previousLink));
-  if (e.releases > 0) found.push("release folders in " + t(layout.releasesDir));
-  if (e.contracts > 0) found.push("schema contracts in " + t(layout.contractsDir));
+  if (e.releases !== null && e.releases > 0) found.push("release folders in " + t(layout.releasesDir));
+  if (e.contracts !== null && e.contracts > 0) found.push("schema contracts in " + t(layout.contractsDir));
   if (e.unitFile) found.push("the unit file " + t(layout.unitFile));
   else if (e.unitKnown) found.push("a unit named " + UNIT_NAME + " that systemd already knows");
   if (flags.withBackup && (e.backupService || e.backupTimer || e.backupDropIn)) found.push("backup unit files in " + t(layout.unitDir));
   if (!e.installRecord) {
     for (const what of found) refuse("found " + what + ": DeckTerm is (or was) installed here. Use --adopt to register it, or --uninstall a host the installer set up; nothing was changed");
   }
+  // A folder that cannot be read is never counted as empty (review C3).
+  if (e.releases === null) refuse(t(layout.releasesDir) + " cannot be read, so the installer cannot tell whether releases are there");
+  if (e.contracts === null) refuse(t(layout.contractsDir) + " cannot be read, so the installer cannot tell whether schema contracts are there");
 
   // Settings from flags.
   const mode = flags.publishMode ?? "cloudflare-access";
@@ -555,9 +701,10 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
     refuse("the state folder must not be the home folder, and must not be inside or around " + t(layout.deployRoot));
   } else {
     if (state.kind === "not-a-folder") refuse("the state folder path exists and is not a folder");
+    if (state.entries === null) refuse("the state folder cannot be read, so the installer cannot tell whether it is empty");
     if (state.deckTermFiles.length > 0) {
       refuse("the state folder already holds DeckTerm state (" + state.deckTermFiles.join(", ") + "): another install uses it. Use --adopt, or choose another --state-dir; nothing was changed");
-    } else if (state.kind === "folder" && state.entries > 0) {
+    } else if (state.kind === "folder" && state.entries !== null && state.entries > 0) {
       refuse("the state folder is not empty; choose an empty or new folder with --state-dir");
     }
     values.DECKTERM_STATE_DIR = state.path;
@@ -653,6 +800,7 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
     publishMode: mode,
     tmuxPath: facts.tmux.path!,
     installedAt: now.toISOString(),
+    backupInstalled: flags.withBackup,
   };
   steps.push({ title: "Record the install in " + t(layout.installRecord) + " (0600)", action: { kind: "record", path: layout.installRecord, record } });
   if (flags.withBackup) {
@@ -660,6 +808,9 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
       title: "Start the daily backup timer " + BACKUP_TIMER,
       action: { kind: "run", argv: [systemctl, "--user", "enable", "--now", BACKUP_TIMER] },
     });
+  }
+  if (e.uninstalledRecord) {
+    steps.push({ title: "Remove " + t(layout.uninstalledRecord) + ", left by an earlier --uninstall", action: { kind: "remove", path: layout.uninstalledRecord, what: "file" } });
   }
 
   const finalLines = [
@@ -758,6 +909,7 @@ function planAdopt(
   const candidatePort = pickPort(CANDIDATE_PORTS.filter((p) => p !== port), used);
   if (candidatePort === null) refuse("no free trial port in " + CANDIDATE_PORTS[0] + "-" + CANDIDATE_PORTS.at(-1));
   if (!facts.tmux.path) refuse("tmux is not installed");
+  if (stateInReleases(facts, layout)) refuse(STATE_IN_RELEASES);
   if (refusals.length) return { status: "refused", refusals, rootStep };
   if (rootStep) return { status: "root-step-needed", rootStep };
 
@@ -799,9 +951,13 @@ function planAdopt(
         publishMode: mode,
         tmuxPath: facts.tmux.path!,
         installedAt: now.toISOString(),
+        backupInstalled: false,
       },
     },
   });
+  if (e.uninstalledRecord) {
+    steps.push({ title: "Remove " + t(layout.uninstalledRecord) + ", left by an earlier --uninstall", action: { kind: "remove", path: layout.uninstalledRecord, what: "file" } });
+  }
   return {
     status: "ready",
     mode: "adopt",
@@ -811,13 +967,29 @@ function planAdopt(
   };
 }
 
-function planUninstall(facts: InstallFacts, flags: InstallFlags, layout: Layout, refusals: string[]): InstallPlan {
+function planUninstall(facts: InstallFacts, flags: InstallFlags, layout: Layout, refusals: string[], now: Date): InstallPlan {
   const refuse = (line: string) => refusals.push(line);
   const t = (path: string) => tilde(path, facts.home);
-  if (!facts.existing.installRecord) {
+  const e = facts.existing;
+  const hasRecord = e.installRecord;
+  const afterUninstall = !hasRecord && e.uninstalledRecord;
+  if (!hasRecord && !afterUninstall) {
     refuse("--uninstall removes only an install the installer made, and " + t(layout.installRecord) + " is not there; nothing was changed");
   }
+  // Review C5 and C8: act only on a record this installer wrote.
+  if (hasRecord && !facts.record?.valid) {
+    refuse(t(layout.installRecord) + " is not a record this installer understands (other keys, another unit or wrong types); nothing was changed");
+  }
+  if (afterUninstall && !facts.uninstalled?.valid) {
+    refuse(t(layout.uninstalledRecord) + " is not a record this installer understands; nothing was changed");
+  }
   if (!facts.tools.systemctl) refuse("systemctl is missing");
+  // Review C7: the service is stopped through the account's systemd first.
+  if (!facts.systemd || !facts.userManager) {
+    refuse("the account's own systemd (systemctl --user) cannot be reached, and --uninstall stops the service through it before it removes anything: log in as the account itself (not through su or sudo)");
+  }
+  // Review C6: a plain uninstall never deletes state.
+  if (stateInReleases(facts, layout)) refuse(STATE_IN_RELEASES);
   const state = facts.state.path;
   if (flags.purge) {
     const fromSettings = facts.settings?.DECKTERM_STATE_DIR;
@@ -825,43 +997,76 @@ function planUninstall(facts: InstallFacts, flags: InstallFlags, layout: Layout,
       refuse("--purge needs DECKTERM_STATE_DIR in the settings file as an absolute path, to know which folder to delete; nothing was changed");
     } else if (state === "/" || state === facts.home || inside(facts.home, state) || inside(layout.deployRoot, state)) {
       refuse("--purge refuses to delete a state folder that is the home folder or holds it; nothing was changed");
+    } else if (facts.realPaths.state !== null && facts.realPaths.state !== state) {
+      // Review C4: no link in any part of the path.
+      refuse("--purge refuses: the state folder's path passes through a link (its real path differs); nothing was changed");
     } else if (typeof flags.typedPath !== "string" || flags.typedPath !== state) {
       refuse("--purge deletes the state folder only when its path is typed back exactly; what was typed does not match, so nothing was changed");
     }
   }
   if (refusals.length) return { status: "refused", refusals, rootStep: null };
+  if (afterUninstall && !flags.purge) {
+    return {
+      status: "nothing-to-do",
+      lines: [
+        "Nothing to do: DeckTerm was already uninstalled here (" + t(layout.uninstalledRecord) + "); its state folder and settings file were kept.",
+        "To delete them too: bash scripts/install.sh --uninstall --purge.",
+      ],
+    };
+  }
 
   const systemctl = facts.tools.systemctl!;
-  const e = facts.existing;
   const steps: Step[] = [];
-  if (e.backupTimer) {
-    steps.push({ title: "Stop and disable " + BACKUP_TIMER, action: { kind: "run", argv: [systemctl, "--user", "disable", "--now", BACKUP_TIMER], lenient: true } });
+  const backup = hasRecord && facts.record!.backupInstalled;
+  const isActive = (unit: string): Action => ({ kind: "run", argv: [systemctl, "--user", "is-active", unit], expectInactive: unit });
+  if (backup) {
+    // A backup in progress is refused, not waited for: the run stops before
+    // anything changed, and the person runs --uninstall again afterwards.
+    steps.push({ title: "Check that no backup is running (" + BACKUP_SERVICE + ")", action: isActive(BACKUP_SERVICE) });
+    if (e.backupTimer) steps.push({ title: "Stop and disable " + BACKUP_TIMER, action: { kind: "run", argv: [systemctl, "--user", "disable", "--now", BACKUP_TIMER] } });
   }
-  steps.push({ title: "Stop and disable " + UNIT_NAME, action: { kind: "run", argv: [systemctl, "--user", "disable", "--now", UNIT_NAME], lenient: true } });
-  if (e.unitFile) steps.push({ title: "Remove " + t(layout.unitFile), action: { kind: "remove", path: layout.unitFile, what: "file" } });
-  if (e.backupService) steps.push({ title: "Remove " + t(layout.backupService), action: { kind: "remove", path: layout.backupService, what: "file" } });
-  if (e.backupTimer) steps.push({ title: "Remove " + t(layout.backupTimer), action: { kind: "remove", path: layout.backupTimer, what: "file" } });
-  if (e.backupDropIn) {
-    steps.push({ title: "Remove " + t(layout.backupDropIn), action: { kind: "remove", path: layout.backupDropIn, what: "file" } });
-    steps.push({ title: "(its folder, when empty)", action: { kind: "remove", path: dirname(layout.backupDropIn), what: "empty-folder" } });
+  if (hasRecord && (e.unitFile || e.unitKnown)) {
+    steps.push({ title: "Stop and disable " + UNIT_NAME, action: { kind: "run", argv: [systemctl, "--user", "disable", "--now", UNIT_NAME] } });
   }
-  steps.push({ title: "Reload the user manager", action: { kind: "run", argv: [systemctl, "--user", "daemon-reload"], lenient: true } });
-  if (e.currentLink) steps.push({ title: "Remove the current link", action: { kind: "remove", path: layout.currentLink, what: "link" } });
-  if (e.previousLink) steps.push({ title: "Remove the previous link", action: { kind: "remove", path: layout.previousLink, what: "link" } });
-  steps.push({ title: "Remove the release folders " + t(layout.releasesDir), action: { kind: "remove", path: layout.releasesDir, what: "tree" } });
-  steps.push({ title: "Remove trial leftovers in " + t(layout.sharedDir), action: { kind: "remove-candidates", sharedDir: layout.sharedDir } });
-  steps.push({ title: "Remove " + t(layout.installRecord), action: { kind: "remove", path: layout.installRecord, what: "file" } });
+  steps.push({ title: "Check that " + UNIT_NAME + " is no longer active", action: isActive(UNIT_NAME) });
+  if (hasRecord) {
+    if (e.unitFile) steps.push({ title: "Remove " + t(layout.unitFile), action: { kind: "remove", path: layout.unitFile, what: "file" } });
+    if (backup && e.backupService) steps.push({ title: "Remove " + t(layout.backupService), action: { kind: "remove", path: layout.backupService, what: "file" } });
+    if (backup && e.backupTimer) steps.push({ title: "Remove " + t(layout.backupTimer), action: { kind: "remove", path: layout.backupTimer, what: "file" } });
+    if (backup && e.backupDropIn) {
+      steps.push({ title: "Remove " + t(layout.backupDropIn), action: { kind: "remove", path: layout.backupDropIn, what: "file" } });
+      steps.push({ title: "(its folder, when empty)", action: { kind: "remove", path: dirname(layout.backupDropIn), what: "empty-folder" } });
+    }
+    steps.push({ title: "Reload the user manager", action: { kind: "run", argv: [systemctl, "--user", "daemon-reload"], lenient: true } });
+    if (e.currentLink) steps.push({ title: "Remove the current link", action: { kind: "remove", path: layout.currentLink, what: "link" } });
+    if (e.previousLink) steps.push({ title: "Remove the previous link", action: { kind: "remove", path: layout.previousLink, what: "link" } });
+    steps.push({ title: "Remove the release folders " + t(layout.releasesDir), action: { kind: "remove", path: layout.releasesDir, what: "tree" } });
+    steps.push({ title: "Remove trial leftovers in " + t(layout.sharedDir), action: { kind: "remove-candidates", sharedDir: layout.sharedDir } });
+    steps.push({ title: "Remove " + t(layout.installRecord), action: { kind: "remove", path: layout.installRecord, what: "file" } });
+  }
 
   const finalLines: string[] = [];
   if (flags.purge) {
-    steps.push({ title: "Delete the state folder (the path you typed)", action: { kind: "remove", path: state, what: "tree" } });
+    steps.push({
+      title: "Delete the state folder (the path you typed)",
+      action: { kind: "remove", path: state, what: "tree", verifyState: { settingsFile: layout.settingsFile, uid: facts.uid } },
+    });
     steps.push({ title: "Delete the settings file " + t(layout.settingsFile), action: { kind: "remove", path: layout.settingsFile, what: "file" } });
     steps.push({ title: "Delete the schema contracts " + t(layout.contractsDir), action: { kind: "remove", path: layout.contractsDir, what: "tree" } });
     steps.push({ title: "Delete " + t(join(layout.sharedDir, ".release-operation.lock")), action: { kind: "remove", path: join(layout.sharedDir, ".release-operation.lock"), what: "file" } });
+    steps.push({ title: "Delete " + t(layout.uninstalledRecord) + " (when there is one)", action: { kind: "remove", path: layout.uninstalledRecord, what: "file" } });
     steps.push({ title: "Remove " + t(layout.sharedDir) + " when empty", action: { kind: "remove", path: layout.sharedDir, what: "empty-folder" } });
     steps.push({ title: "Remove " + t(layout.deployRoot) + " when empty", action: { kind: "remove", path: layout.deployRoot, what: "empty-folder" } });
     finalLines.push("DeckTerm is removed, with its state folder and settings file.");
   } else {
+    if (e.uninstalledRecord) {
+      steps.push({ title: "(an older uninstalled.json)", action: { kind: "remove", path: layout.uninstalledRecord, what: "file" } });
+    }
+    const kept = { unit: UNIT_NAME, stateKept: true, settingsKept: true, uninstalledAt: now.toISOString() };
+    steps.push({
+      title: "Record what was kept in " + t(layout.uninstalledRecord) + " (0600)",
+      action: { kind: "write", path: layout.uninstalledRecord, content: JSON.stringify(kept, null, 2) + "\n", mode: 0o600 },
+    });
     finalLines.push(
       "DeckTerm is removed. Kept: the state folder (DECKTERM_STATE_DIR in the settings file), the settings file " +
         t(layout.settingsFile) + " and the schema contracts. To delete them too: bash scripts/install.sh --uninstall --purge.",
@@ -882,14 +1087,20 @@ export function formatPlan(plan: InstallPlan, facts: InstallFacts): string[] {
     for (const why of step.missing) lines.push("  - " + why);
     lines.push("It does exactly this, and nothing else:");
     for (const what of step.does) lines.push("  - " + what);
-    if (step.note) lines.push("Before you run it: " + step.note + ".");
-    lines.push("Read the script first, then run:");
-    lines.push("  " + step.display);
-    lines.push(
-      step.note
-        ? "(from that root-owned copy; --sudo cannot run this one, because only a person can make the copy)."
-        : "or run this installer again with --sudo to have it run that one command after showing it.",
-    );
+    if (step.note) {
+      lines.push("Before you run it: " + step.note + ".");
+      lines.push("Read the script first, then run:");
+      for (const line of step.personLines) lines.push("  " + line);
+      lines.push("(from that root-owned copy; --sudo cannot run this one, because only a person can make the copy).");
+    } else {
+      lines.push("Copy that one script to a place only root can write, read the copy there, then run the copy:");
+      for (const line of step.personLines) lines.push("  " + line);
+      lines.push("(To read the copy: sudo less " + ROOT_SCRIPT_COPY + ". Without --isolation the script needs nothing else from the release.)");
+      lines.push(
+        "Or, only where this account is already trusted with root, run this installer again with --sudo: it then runs " +
+          step.display + " straight from this tree, after showing it.",
+      );
+    }
   };
   switch (plan.status) {
     case "refused":
@@ -927,6 +1138,8 @@ export type GatherDeps = {
   user: string;
   uid: number;
   euid: number;
+  /** The account's primary group (default: this process's group id). */
+  gid?: number;
   sourceDir: string;
   platform?: string;
   xdgRuntimeDir?: string;
@@ -972,8 +1185,35 @@ async function capture(argv: string[], env: Record<string, string>): Promise<{ c
   }
 }
 
-async function countEntries(dir: string): Promise<number> {
-  return readdir(dir).then((names) => names.length, () => 0);
+/** Entries in a folder: 0 when it does not exist, null when it exists but
+ *  cannot be read (never 0 then: review C3). */
+async function countEntries(dir: string): Promise<number | null> {
+  return readdir(dir).then(
+    (names) => names.length,
+    (err: NodeJS.ErrnoException) => (err?.code === "ENOENT" ? 0 : null),
+  );
+}
+
+async function folderFacts(path: string, role: FolderFacts["role"]): Promise<FolderFacts> {
+  const info = await lstat(path).catch(() => null);
+  if (!info) return { path, role, kind: "missing", uid: null, gid: null, mode: null, readable: false };
+  const kind = info.isSymbolicLink() ? "link" : info.isDirectory() ? "folder" : "not-a-folder";
+  const readable = kind === "folder" ? await readdir(path).then(() => true, () => false) : false;
+  return { path, role, kind, uid: info.uid, gid: info.gid, mode: info.mode & 0o7777, readable };
+}
+
+async function realPathOrNull(path: string): Promise<string | null> {
+  return realpath(path).catch(() => null);
+}
+
+async function readJson(path: string): Promise<{ found: boolean; value: unknown }> {
+  const text = await readFile(path, "utf8").catch(() => null);
+  if (text === null) return { found: await exists(path), value: null };
+  try {
+    return { found: true, value: JSON.parse(text) };
+  } catch {
+    return { found: true, value: null };
+  }
 }
 
 export async function readPinnedBunVersion(sourceDir: string): Promise<string | null> {
@@ -1023,7 +1263,7 @@ export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promis
   }
   const stateInfo = await lstat(statePath).catch(() => null);
   const deckTermFiles: string[] = [];
-  let entries = 0;
+  let entries: number | null = 0;
   if (stateInfo?.isDirectory()) {
     for (const name of STATE_FILE_NAMES) if (await exists(join(statePath, name))) deckTermFiles.push(name);
     entries = await countEntries(statePath);
@@ -1078,6 +1318,9 @@ export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promis
     }
   }
 
+  const installJson = await readJson(layout.installRecord);
+  const uninstalledJson = await readJson(layout.uninstalledRecord);
+
   const roots = (flags.allowedRoots ?? deps.home).split(",").map((r) => r.trim()).filter(Boolean);
   const existingRoots: string[] = [];
   for (const root of roots) {
@@ -1087,6 +1330,7 @@ export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promis
   return {
     euid: deps.euid,
     uid: deps.uid,
+    gid: deps.gid ?? process.getgid?.() ?? -1,
     user: deps.user,
     home: deps.home,
     platform: deps.platform ?? process.platform,
@@ -1116,10 +1360,30 @@ export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promis
       backupService: await exists(layout.backupService),
       backupTimer: await exists(layout.backupTimer),
       backupDropIn: await exists(layout.backupDropIn),
+      uninstalledRecord: uninstalledJson.found,
     },
     state,
     existingRoots,
     noNewPrivilegesDropIns,
+    folders: [
+      await folderFacts(statePath, "state"),
+      await folderFacts(layout.deployRoot, "deployRoot"),
+      await folderFacts(layout.sharedDir, "shared"),
+      await folderFacts(layout.unitDir, "unitDir"),
+    ],
+    realPaths: {
+      state: await realPathOrNull(statePath),
+      releasesDir: await realPathOrNull(layout.releasesDir),
+      current: await realPathOrNull(layout.currentLink),
+      previous: await realPathOrNull(layout.previousLink),
+    },
+    record: installJson.found
+      ? {
+          valid: validInstallRecord(installJson.value),
+          backupInstalled: validInstallRecord(installJson.value) && installJson.value.backupInstalled,
+        }
+      : null,
+    uninstalled: uninstalledJson.found ? { valid: validUninstalledRecord(uninstalledJson.value) } : null,
   };
 }
 
@@ -1133,24 +1397,64 @@ export type ExecDeps = {
   validate?: (env: Record<string, string>, bind: { host: string; port: number }) => StartupProblem[];
   /** The environment for commands without their own (systemctl). */
   env: Record<string, string>;
+  /** Runs a command and returns what it printed (for "is-active"). */
+  capture?: (argv: string[], env: Record<string, string>) => Promise<{ code: number; stdout: string }>;
+  /** Not used by the executor: the state check carries its own account id. */
+  uid?: number;
 };
 
 class StopError extends Error {}
+
+async function captureOutput(argv: string[], env: Record<string, string>): Promise<{ code: number; stdout: string }> {
+  return capture(argv, env);
+}
 
 async function defaultRun(argv: string[], env: Record<string, string> | undefined): Promise<number> {
   const proc = Bun.spawn(argv, { env, stdin: "ignore", stdout: "inherit", stderr: "inherit" });
   return proc.exited;
 }
 
-/** Creates a file that must not exist yet; fails when anything is there. */
-async function createExclusive(path: string, content: string, mode: number): Promise<void> {
-  const handle = await open(path, "wx", mode);
+/**
+ * Creates a file that must not exist yet; fails when anything is there. The
+ * undo is registered right after the file exists, and a write that fails (a
+ * full disk) removes the file at once, so no half-written file stays behind
+ * to make the next run refuse (review C9).
+ */
+export async function createExclusive(
+  path: string,
+  content: string,
+  mode: number,
+  register: (undo: () => Promise<void>) => void = () => {},
+  io: { open?: (path: string, flags: string, mode: number) => Promise<FileHandle> } = {},
+): Promise<void> {
+  const handle = await (io.open ?? open)(path, "wx", mode);
+  register(() => rm(path, { force: true }));
   try {
     await handle.writeFile(content, "utf8");
     await handle.chmod(mode);
-  } finally {
-    await handle.close();
+  } catch (err) {
+    await handle.close().catch(() => {});
+    await unlink(path).catch(() => {});
+    throw err;
   }
+  await handle.close();
+}
+
+/** The state folder is still what the plan saw: its real path is its path
+ *  (no link anywhere in it), it is a folder this account owns, and the
+ *  settings file still names it (review C4). Returns why not, or null. */
+async function stateFolderProblem(path: string, check: { settingsFile: string; uid: number }): Promise<string | null> {
+  const real = await realpath(path).catch(() => null);
+  if (real === null) return null; // gone already: nothing to delete
+  if (real !== path) return "the state folder's path now passes through a link";
+  const info = await lstat(path).catch(() => null);
+  if (!info || !info.isDirectory() || info.isSymbolicLink()) return "the state folder is no longer a folder";
+  if (info.uid !== check.uid) return "the state folder is not owned by this account";
+  const text = await readFile(check.settingsFile, "utf8").catch(() => null);
+  if (text === null || parseEnvFile(text).values.DECKTERM_STATE_DIR !== path) {
+    return "the settings file no longer names this state folder";
+  }
+  return null;
 }
 
 export async function executePlan(plan: InstallPlan & { status: "ready" }, deps: ExecDeps): Promise<number> {
@@ -1158,8 +1462,22 @@ export async function executePlan(plan: InstallPlan & { status: "ready" }, deps:
   const validate = deps.validate ?? validateStartupConfig;
   const log = deps.log;
   const created: Array<{ undo: () => Promise<void>; what: string }> = [];
+  const capture = deps.capture ?? captureOutput;
   let committed = false;
   let n = 0;
+
+  // Before anything runs: the state folder a --purge would delete is checked
+  // now, and again right before the delete.
+  for (const step of plan.steps) {
+    const a = step.action;
+    if (a.kind === "remove" && a.verifyState) {
+      const problem = await stateFolderProblem(a.path, a.verifyState);
+      if (problem) {
+        log("Stopped: " + problem + "; nothing was deleted.");
+        return 1;
+      }
+    }
+  }
 
   try {
     for (const step of plan.steps) {
@@ -1189,8 +1507,7 @@ export async function executePlan(plan: InstallPlan & { status: "ready" }, deps:
             "# for the service (EnvironmentFile=); the release driver reads it too.\n" +
             "# Keep it mode 0600: it holds sign-in settings.\n";
           // Created exclusively, so an existing file is never overwritten.
-          await createExclusive(a.path, header, 0o600);
-          created.push({ what: "the settings file " + a.path, undo: () => unlink(a.path) });
+          await createExclusive(a.path, header, 0o600, (undo) => created.push({ what: "the settings file " + a.path, undo }));
           await writeEnvFileUpdates(a.path, a.values);
           const info = await stat(a.path);
           if ((info.mode & 0o777) !== 0o600) throw new StopError("the settings file is not mode 0600");
@@ -1213,11 +1530,23 @@ export async function executePlan(plan: InstallPlan & { status: "ready" }, deps:
           break;
         }
         case "write": {
-          await createExclusive(a.path, a.content, a.mode);
-          created.push({ what: "the file " + a.path, undo: () => unlink(a.path) });
+          await createExclusive(a.path, a.content, a.mode, (undo) => created.push({ what: "the file " + a.path, undo }));
           break;
         }
         case "run": {
+          if (a.expectInactive) {
+            const unit = a.expectInactive;
+            const answer = (await capture(a.argv, a.env ?? deps.env)).stdout.trim();
+            if (!["inactive", "failed", "unknown"].includes(answer)) {
+              const shown = /^[a-z-]{1,20}$/.test(answer) ? answer : "in an unknown state";
+              throw new StopError(
+                unit === BACKUP_SERVICE
+                  ? "a backup is running (" + unit + " is " + shown + "); wait for it to finish, then run --uninstall again; nothing was removed"
+                  : unit + " is still " + shown + "; stop it first; nothing was removed",
+              );
+            }
+            break;
+          }
           const code = await run(a.argv, a.env ?? deps.env);
           if (code !== 0) {
             if (a.lenient) {
@@ -1238,11 +1567,14 @@ export async function executePlan(plan: InstallPlan & { status: "ready" }, deps:
         case "record": {
           const keys = Object.keys(a.record).sort();
           if (keys.join() !== [...INSTALL_RECORD_KEYS].sort().join()) throw new StopError("install.json would hold other facts than the design lists");
-          await createExclusive(a.path, JSON.stringify(a.record, null, 2) + "\n", 0o600);
-          created.push({ what: "the file " + a.path, undo: () => unlink(a.path) });
+          await createExclusive(a.path, JSON.stringify(a.record, null, 2) + "\n", 0o600, (undo) => created.push({ what: "the file " + a.path, undo }));
           break;
         }
         case "remove":
+          if (a.verifyState) {
+            const problem = await stateFolderProblem(a.path, a.verifyState);
+            if (problem) throw new StopError(problem + "; the state folder was not deleted");
+          }
           await removePath(a.path, a.what);
           break;
         case "remove-candidates": {
@@ -1450,6 +1782,7 @@ if (import.meta.main) {
     user: userName,
     uid: process.getuid?.() ?? -1,
     euid: process.geteuid?.() ?? -1,
+    gid: process.getgid?.() ?? -1,
     sourceDir: resolve(import.meta.dir, ".."),
     xdgRuntimeDir: process.env.XDG_RUNTIME_DIR,
     log: (line) => console.log(line),

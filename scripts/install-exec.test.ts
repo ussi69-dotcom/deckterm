@@ -4,7 +4,7 @@
 // no test calls the real ones, installs a unit, binds a port or runs as root.
 import { afterEach, describe, expect, test } from "bun:test";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { SECRET_NAME_PATTERN } from "../backend/doctor-rules";
@@ -12,6 +12,7 @@ import { parseEnvFile } from "../backend/env-file";
 import {
   INSTALL_RECORD_KEYS,
   ISOLATION_ROOT_COPY,
+  createExclusive,
   executePlan,
   gatherFacts,
   layoutFor,
@@ -68,6 +69,10 @@ const FAKE_SYSTEMCTL = [
   "  \"--user cat deckterm.service\") [[ -e \"$box/unit-known\" ]] && exit 0; exit 1 ;;",
   "esac",
   "if [[ -f \"$box/systemctl-fail\" && \"$*\" == \"$(cat \"$box/systemctl-fail\")\" ]]; then exit 1; fi",
+  "if [[ \"$1 $2\" == \"--user is-active\" ]]; then",
+  "  if [[ -e \"$box/active-$3\" ]]; then echo active; exit 0; fi",
+  "  echo inactive; exit 3",
+  "fi",
   "exit 0",
 ].join("\n");
 
@@ -368,7 +373,9 @@ describe("refusals change nothing", () => {
     await rm(join(p.root, "linger"));
     const lines: string[] = [];
     expect(await runInstaller([...ARGS, "--sudo"], deps(p, lines))).toBe(0);
-    const printedLine = lines.find((l) => l.trim().startsWith("sudo bash "))!.trim();
+    const shown = lines.indexOf("Running the root step with sudo, exactly as shown above:");
+    const printedLine = lines[shown + 1]!.trim();
+    expect(printedLine).toBe("sudo bash " + join(p.src, "scripts", "install-root.sh") + " --user " + USER);
     expect(readLog(p, "sudo.log")).toBe(printedLine.slice("sudo ".length) + "\n");
   });
 });
@@ -653,5 +660,232 @@ describe("the installer needs no package and fetches nothing", () => {
     expect(code).toBe(0);
     expect(out).toContain("usage: bash scripts/install.sh");
     expect(existsSync(join(copy, "node_modules"))).toBe(false);
+  });
+});
+
+// Review fixes C1 to C9 (slice 8).
+describe("review C1: the root script works as one copied file without --isolation", () => {
+  test("a copy of install-root.sh alone, in another folder, runs its argument checks and stops at the root check", async () => {
+    const p = await sandbox();
+    const alone = join(p.root, "alone");
+    mkdirSync(alone);
+    copyFileSync(join(repoRoot, "scripts", "install-root.sh"), join(alone, "deckterm-install-root.sh"));
+    const runCopy = async (args: string[]) => {
+      const proc = Bun.spawn(["bash", join(alone, "deckterm-install-root.sh"), ...args], { cwd: alone, env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" }, stdout: "pipe", stderr: "pipe" });
+      const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+      return { code, output: out + err };
+    };
+    const bad = await runCopy(["--user", "bad;name"]);
+    expect(bad.code).toBe(1);
+    expect(bad.output).toContain("refused");
+    if (process.geteuid!() === 0) return;
+    const good = await runCopy(["--user", USER]);
+    expect(good.code).toBe(1);
+    expect(good.output).toContain("run it as root");
+    expect(good.output).not.toContain("No such file");
+    const text = readFileSync(join(repoRoot, "scripts", "install-root.sh"), "utf8");
+    const scriptDirLine = text.indexOf("script_dir=$(");
+    expect(text.lastIndexOf('if [[ "$isolation" -eq 1 ]]; then', scriptDirLine)).toBeGreaterThan(-1);
+    expect(text.slice(text.lastIndexOf('if [[ "$isolation" -eq 1 ]]; then', scriptDirLine), scriptDirLine)).not.toContain("\nfi\n");
+  });
+});
+
+describe("review C2: the ownership walk notices failures and checks the broker files by name", () => {
+  const text = readFileSync(join(repoRoot, "scripts", "install-root.sh"), "utf8");
+  const commands = text.split("\n").filter((l) => !l.trim().startsWith("#")).join("\n");
+
+  test("find and stat are not read through a process substitution, and their exit status is required", () => {
+    expect(commands).not.toMatch(/<\s*<\(\s*(find|stat)\b/);
+    expect(commands).toMatch(/if ! listing=\$\(find "\$broker_dir" -mindepth 1 -printf '%p\\n'\); then/);
+    expect(commands).toMatch(/if ! info=\$\(stat -c '%u %a' -- "\$path"\); then/);
+  });
+
+  test("the files checked by name are exactly the ones install-broker.sh installs or runs", () => {
+    const broker = readFileSync(join(repoRoot, "scripts", "broker", "install-broker.sh"), "utf8");
+    const used = [...new Set([...broker.matchAll(/\$SRC_DIR\/([A-Za-z0-9._-]+)/g)].map((m) => m[1]!))];
+    const listed = /broker_files=\(([^)]*)\)/.exec(commands)![1]!.trim().split(/\s+/);
+    expect(listed.sort()).toEqual(["install-broker.sh", ...used].sort());
+  });
+});
+
+describe("review C3 to C9 in a temporary home", () => {
+  test("C3: an existing ~/apps/deckterm that group or others can write is refused by name, and nothing is written", async () => {
+    const p = await sandbox();
+    const deployRoot = layoutFor(p.home).deployRoot;
+    mkdirSync(deployRoot, { recursive: true, mode: 0o700 });
+    await chmod(deployRoot, 0o775);
+    const before = snapshot(p.home);
+    const lines: string[] = [];
+    expect(await runInstaller(ARGS, deps(p, lines))).toBe(1);
+    expect(lines.join("\n")).toContain("~/apps/deckterm can be written by group or others");
+    expect(snapshot(p.home)).toEqual(before);
+  });
+
+  test("C4: when the state folder became a link after planning, --purge stops and deletes nothing", async () => {
+    const p = await sandbox();
+    expect(await runInstaller(ARGS, deps(p, []))).toBe(0);
+    const state = join(p.home, ".deckterm");
+    const flags = { ...parseArgs(["--uninstall", "--purge"]), typedPath: state };
+    const d = deps(p, []);
+    const plan = planInstall(await gatherFacts(flags, d), flags);
+    expect(plan.status).toBe("ready");
+    const moved = join(p.root, "moved-state");
+    await rename(state, moved);
+    symlinkSync(moved, state);
+    const lines: string[] = [];
+    expect(await executePlan(plan as Extract<typeof plan, { status: "ready" }>, { log: (l) => lines.push(l), run: d.run, env: {}, uid: process.getuid!() })).toBe(1);
+    expect(existsSync(join(moved, "deckterm.db"))).toBe(true);
+    expect(existsSync(layoutFor(p.home).currentLink)).toBe(true);
+    expect(existsSync(layoutFor(p.home).installRecord)).toBe(true);
+    expect(lines.join("\n")).toContain("nothing was deleted");
+  });
+
+  test("C4: when the settings file names another state folder by then, --purge stops and deletes nothing", async () => {
+    const p = await sandbox();
+    expect(await runInstaller(ARGS, deps(p, []))).toBe(0);
+    const state = join(p.home, ".deckterm");
+    const flags = { ...parseArgs(["--uninstall", "--purge"]), typedPath: state };
+    const d = deps(p, []);
+    const plan = planInstall(await gatherFacts(flags, d), flags);
+    const settingsFile = layoutFor(p.home).settingsFile;
+    writeFileSync(settingsFile, readFileSync(settingsFile, "utf8").replace("DECKTERM_STATE_DIR=" + state, "DECKTERM_STATE_DIR=" + join(p.root, "other")));
+    expect(await executePlan(plan as Extract<typeof plan, { status: "ready" }>, { log: () => {}, run: d.run, env: {}, uid: process.getuid!() })).toBe(1);
+    expect(existsSync(join(state, "deckterm.db"))).toBe(true);
+    expect(existsSync(layoutFor(p.home).currentLink)).toBe(true);
+  });
+
+  test("C5: uninstall leaves backup units the installer did not install", async () => {
+    const p = await sandbox();
+    expect(await runInstaller(ARGS, deps(p, []))).toBe(0);
+    const unitDir = layoutFor(p.home).unitDir;
+    writeFileSync(join(unitDir, "deckterm-backup.service"), "# the owner's own\n");
+    writeFileSync(join(unitDir, "deckterm-backup.timer"), "# the owner's own\n");
+    expect(JSON.parse(readFileSync(layoutFor(p.home).installRecord, "utf8")).backupInstalled).toBe(false);
+    expect(await runInstaller(["--uninstall"], deps(p, []))).toBe(0);
+    expect(readFileSync(join(unitDir, "deckterm-backup.service"), "utf8")).toBe("# the owner's own\n");
+    expect(existsSync(join(unitDir, "deckterm-backup.timer"))).toBe(true);
+    expect(readLog(p, "systemctl.log")).not.toContain("deckterm-backup.timer");
+  });
+
+  test("C5: uninstall refuses an install.json it does not understand", async () => {
+    const p = await sandbox();
+    expect(await runInstaller(ARGS, deps(p, []))).toBe(0);
+    const record = layoutFor(p.home).installRecord;
+    writeFileSync(record, JSON.stringify({ ...JSON.parse(readFileSync(record, "utf8")), unit: "other.service" }));
+    const lines: string[] = [];
+    expect(await runInstaller(["--uninstall"], deps(p, lines))).toBe(1);
+    expect(existsSync(layoutFor(p.home).currentLink)).toBe(true);
+    expect(lines.join("\n")).toContain("install.json");
+  });
+
+  test("C6: --adopt refuses a state folder inside the release folders", async () => {
+    const p = await sandbox();
+    const layout = layoutFor(p.home);
+    const state = join(layout.releasesDir, "r1", "state");
+    mkdirSync(state, { recursive: true, mode: 0o700 });
+    mkdirSync(layout.sharedDir, { mode: 0o700 });
+    writeFileSync(join(state, "deckterm.db"), "db");
+    writeFileSync(join(layout.sharedDir, ".env"), "PORT=4300\nDECKTERM_PUBLISH_MODE=cloudflare-access\nDECKTERM_STATE_DIR=" + state + "\n", { mode: 0o600 });
+    const lines: string[] = [];
+    expect(await runInstaller(["--adopt"], deps(p, lines))).toBe(1);
+    expect(existsSync(layout.installRecord)).toBe(false);
+    expect(lines.join("\n")).toContain("release folders");
+  });
+
+  test("C7: a failing stop leaves everything in place", async () => {
+    const p = await sandbox();
+    expect(await runInstaller(ARGS, deps(p, []))).toBe(0);
+    writeFileSync(join(p.root, "systemctl-fail"), "--user disable --now deckterm.service");
+    expect(await runInstaller(["--uninstall"], deps(p, []))).toBe(1);
+    const layout = layoutFor(p.home);
+    expect(existsSync(layout.currentLink)).toBe(true);
+    expect(existsSync(layout.releasesDir)).toBe(true);
+    expect(existsSync(layout.installRecord)).toBe(true);
+    expect(existsSync(layout.unitFile)).toBe(true);
+  });
+
+  test("C7: a unit that is still active after the stop leaves everything in place", async () => {
+    const p = await sandbox();
+    expect(await runInstaller(ARGS, deps(p, []))).toBe(0);
+    writeFileSync(join(p.root, "active-deckterm.service"), "");
+    const lines: string[] = [];
+    expect(await runInstaller(["--uninstall"], deps(p, lines))).toBe(1);
+    expect(existsSync(layoutFor(p.home).currentLink)).toBe(true);
+    expect(existsSync(layoutFor(p.home).unitFile)).toBe(true);
+    expect(lines.join("\n")).toContain("deckterm.service is still active");
+  });
+
+  test("C7: a backup in progress is refused before the timer is touched", async () => {
+    const p = await sandbox();
+    expect(await runInstaller([...ARGS, "--with-backup"], deps(p, []))).toBe(0);
+    writeFileSync(join(p.root, "active-deckterm-backup.service"), "");
+    const callsBefore = readLog(p, "systemctl.log");
+    const lines: string[] = [];
+    expect(await runInstaller(["--uninstall"], deps(p, lines))).toBe(1);
+    expect(readLog(p, "systemctl.log").slice(callsBefore.length)).not.toContain("disable");
+    expect(existsSync(layoutFor(p.home).currentLink)).toBe(true);
+    expect(lines.join("\n")).toContain("a backup is running");
+  });
+
+  test("C8: install, uninstall, uninstall again, purge, install again", async () => {
+    const p = await sandbox();
+    const layout = layoutFor(p.home);
+    const state = join(p.home, ".deckterm");
+    expect(await runInstaller(ARGS, deps(p, []))).toBe(0);
+    const first: string[] = [];
+    expect(await runInstaller(["--uninstall"], deps(p, first))).toBe(0);
+    const kept = JSON.parse(readFileSync(join(layout.sharedDir, "uninstalled.json"), "utf8"));
+    expect(kept).toEqual({ unit: "deckterm.service", stateKept: true, settingsKept: true, uninstalledAt: "2026-12-12T10:00:00.000Z" });
+    expect(mode(join(layout.sharedDir, "uninstalled.json"))).toBe(0o600);
+    expect(first.join("\n")).toContain("bash scripts/install.sh --uninstall --purge");
+    const again: string[] = [];
+    expect(await runInstaller(["--uninstall"], deps(p, again))).toBe(0);
+    expect(again.join("\n")).toContain("Nothing to do");
+    expect(await runInstaller(["--uninstall", "--purge"], deps(p, [], { readLine: async () => state }))).toBe(0);
+    expect(existsSync(state)).toBe(false);
+    expect(existsSync(layout.settingsFile)).toBe(false);
+    expect(existsSync(layout.deployRoot)).toBe(false);
+    expect(await runInstaller(ARGS, deps(p, []))).toBe(0);
+    expect(existsSync(join(layout.sharedDir, "uninstalled.json"))).toBe(false);
+  });
+
+  test("C8: --adopt after a plain uninstall registers the install and removes uninstalled.json", async () => {
+    const p = await sandbox();
+    const layout = layoutFor(p.home);
+    expect(await runInstaller(ARGS, deps(p, []))).toBe(0);
+    expect(await runInstaller(["--uninstall"], deps(p, []))).toBe(0);
+    expect(existsSync(join(layout.sharedDir, "uninstalled.json"))).toBe(true);
+    expect(await runInstaller(["--adopt"], deps(p, []))).toBe(0);
+    expect(existsSync(layout.installRecord)).toBe(true);
+    expect(existsSync(join(layout.sharedDir, "uninstalled.json"))).toBe(false);
+  });
+
+  test("C9: a write that fails after the file was created removes the file, and the undo is registered first", async () => {
+    const p = await sandbox();
+    const path = join(p.root, "half.json");
+    const order: string[] = [];
+    let thrown: unknown = null;
+    try {
+      await createExclusive(path, "content", 0o600, () => order.push("registered"), {
+        open: async (file: string, flags: string, m: number) => {
+          const { open } = await import("node:fs/promises");
+          const handle = await open(file, flags, m);
+          order.push("created");
+          return Object.assign(Object.create(Object.getPrototypeOf(handle)), handle, {
+            writeFile: async () => {
+              order.push("write failed");
+              throw new Error("ENOSPC: no space left on device");
+            },
+            chmod: (x: number) => handle.chmod(x),
+            close: () => handle.close(),
+          });
+        },
+      });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(String(thrown)).toContain("ENOSPC");
+    expect(order).toEqual(["created", "registered", "write failed"]);
+    expect(existsSync(path)).toBe(false);
   });
 });
