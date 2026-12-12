@@ -124,3 +124,25 @@ test("edge-trusted tunnel mode does not widen filesystem scope: a forbidden root
   );
   expect(res.status).toBe(403);
 });
+
+test("the doctor in tunnel mode does not hand the admin check to whoever the edge let in", async () => {
+  // Edge trust opens host access, not the administrators' overview: the
+  // admin-see-and-end check names the administrators and counts other
+  // people's sessions, so it needs an enabled owner or admin. None exists
+  // here (the foundation is not bootstrapped), for a named tunnel person and
+  // for the default tunnel actor alike.
+  for (const headers of [
+    { "Cf-Access-Authenticated-User-Email": "lukas@example.com" },
+    {} as Record<string, string>,
+  ]) {
+    const res = await app.fetch(
+      new Request("http://deckterm.test/api/onboarding/doctor", { headers }),
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { checks: Array<{ id: string }> };
+    expect(Array.isArray(body.checks)).toBe(true);
+    expect(body.checks.map((check) => check.id)).not.toContain(
+      "admin-see-and-end",
+    );
+  }
+});

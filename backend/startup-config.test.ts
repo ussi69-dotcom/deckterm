@@ -1,0 +1,252 @@
+import { describe, expect, test } from "bun:test";
+import {
+  isLoopbackBindHost,
+  PUBLISH_MODES,
+  SIGN_IN_SOURCES,
+  StartupConfigError,
+  formatStartupProblems,
+  validateStartupConfig,
+} from "./startup-config";
+import { isLegacyBootstrapBypassAllowed } from "./services/foundation-authorization";
+
+// Pure validator: every case passes its own env object, so nothing here reads
+// process.env, the repository .env or any state folder.
+const LOOPBACK = { host: "127.0.0.1", port: 4291 };
+const AUD = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const COMPLETE_ACCESS = {
+  DECKTERM_PUBLISH_MODE: "cloudflare-access",
+  CF_ACCESS_REQUIRED: "1",
+  CF_ACCESS_TEAM_NAME: "example-team",
+  CF_ACCESS_AUD: AUD,
+  TRUSTED_ORIGINS: "https://deckterm.example.test",
+};
+
+function errors(env: Record<string, string>, opts = LOOPBACK) {
+  return validateStartupConfig(env, opts).filter((p) => p.level === "error");
+}
+function warnings(env: Record<string, string>, opts = LOOPBACK) {
+  return validateStartupConfig(env, opts).filter((p) => p.level === "warning");
+}
+
+describe("validateStartupConfig", () => {
+  test("CF_ACCESS_REQUIRED=1 alone reports all three missing settings at once", () => {
+    const found = errors({ CF_ACCESS_REQUIRED: "1" });
+    expect(found.map((p) => p.key).sort()).toEqual([
+      "CF_ACCESS_AUD",
+      "CF_ACCESS_TEAM_NAME",
+      "TRUSTED_ORIGINS",
+    ]);
+    for (const p of found) {
+      expect(p.problem.length).toBeGreaterThan(0);
+      expect(p.fix.length).toBeGreaterThan(0);
+    }
+  });
+
+  test("a misspelt publish mode is an unknown mode that lists the valid ones", () => {
+    const found = errors({
+      ...COMPLETE_ACCESS,
+      DECKTERM_PUBLISH_MODE: "cloudflare-acess",
+    });
+    const unknown = found.find((p) => p.key === "DECKTERM_PUBLISH_MODE");
+    expect(unknown).toBeDefined();
+    expect(unknown!.problem.toLowerCase()).toContain("unknown publish mode");
+    expect(unknown!.problem).toContain("cloudflare-acess");
+    for (const mode of [
+      "local",
+      "cloudflare-access",
+      "cloudflare-tunnel",
+      "nginx",
+      "direct",
+    ]) {
+      expect(unknown!.fix).toContain(mode);
+    }
+  });
+
+  test("a mode that differs only by case or spaces is unknown and names the exact spelling", () => {
+    const found = errors({
+      ...COMPLETE_ACCESS,
+      DECKTERM_PUBLISH_MODE: "Cloudflare-Access ",
+    });
+    expect(found).toHaveLength(1);
+    expect(found[0].key).toBe("DECKTERM_PUBLISH_MODE");
+    expect(found[0].problem).toContain('exactly as "cloudflare-access"');
+    // A plain typo gets no such hint.
+    const typo = errors({
+      ...COMPLETE_ACCESS,
+      DECKTERM_PUBLISH_MODE: "cloudflare-acess",
+    });
+    expect(typo[0].problem).not.toContain("exactly as");
+  });
+
+  test("nginx with trusted origins and no development flags has no sign-in source", () => {
+    const found = errors({
+      DECKTERM_PUBLISH_MODE: "nginx",
+      TRUSTED_ORIGINS: "https://deckterm.example.test",
+    });
+    expect(found).toHaveLength(1);
+    expect(found[0].problem.toLowerCase()).toContain("no sign-in source");
+    expect(`${found[0].problem} ${found[0].fix}`).toContain("cloudflare-access");
+  });
+
+  test("local mode on loopback without development flags has no sign-in source either", () => {
+    const found = errors({});
+    expect(found).toHaveLength(1);
+    expect(found[0].problem.toLowerCase()).toContain("no sign-in source");
+  });
+
+  test("the same nginx set in development reports nothing", () => {
+    expect(
+      validateStartupConfig(
+        {
+          DECKTERM_PUBLISH_MODE: "nginx",
+          TRUSTED_ORIGINS: "https://deckterm.example.test",
+          DECKTERM_RUNTIME_ENV: "development",
+        },
+        LOOPBACK,
+      ),
+    ).toEqual([]);
+  });
+
+  test("a complete cloudflare-access set reports nothing", () => {
+    expect(validateStartupConfig(COMPLETE_ACCESS, LOOPBACK)).toEqual([]);
+  });
+
+  test("the older mode name cloudflare is still a valid mode", () => {
+    expect(
+      validateStartupConfig(
+        { ...COMPLETE_ACCESS, DECKTERM_PUBLISH_MODE: "cloudflare" },
+        LOOPBACK,
+      ),
+    ).toEqual([]);
+  });
+
+  test("nginx behind Cloudflare Access (CF_ACCESS_REQUIRED=1) has a sign-in source", () => {
+    expect(
+      validateStartupConfig(
+        { ...COMPLETE_ACCESS, DECKTERM_PUBLISH_MODE: "nginx" },
+        LOOPBACK,
+      ),
+    ).toEqual([]);
+  });
+
+  test("cloudflare-tunnel on 0.0.0.0 without the trust override keeps the existing refusal", () => {
+    const env = {
+      DECKTERM_PUBLISH_MODE: "cloudflare-tunnel",
+      TRUSTED_ORIGINS: "https://deckterm.example.test",
+    };
+    const open = { host: "0.0.0.0", port: 4291 };
+    const found = errors(env, open);
+    expect(found).toHaveLength(1);
+    expect(found[0].key).toBe("HOST");
+    expect(found[0].problem).toContain(
+      "DECKTERM_PUBLISH_MODE=cloudflare-tunnel refuses to bind non-loopback host 0.0.0.0",
+    );
+    expect(
+      errors({ ...env, DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS: "1" }, open),
+    ).toEqual([]);
+    expect(errors(env, LOOPBACK)).toEqual([]);
+  });
+
+  test("DECKTERM_LEGACY_NO_BOOTSTRAP=1 outside development is a warning that grants nothing", () => {
+    const env = { ...COMPLETE_ACCESS, DECKTERM_LEGACY_NO_BOOTSTRAP: "1" };
+    expect(errors(env)).toEqual([]);
+    const found = warnings(env);
+    expect(found).toHaveLength(1);
+    expect(found[0].key).toBe("DECKTERM_LEGACY_NO_BOOTSTRAP");
+    expect(isLegacyBootstrapBypassAllowed(env)).toBe(false);
+    // In development the bypass is honoured, so there is nothing to warn about.
+    expect(
+      warnings({ ...env, DECKTERM_RUNTIME_ENV: "development" }),
+    ).toEqual([]);
+  });
+
+  test("a DNS name that starts with 127. is not a loopback bind", () => {
+    for (const host of ["127.0.0.1", "127.1.2.3", "localhost", "::1", "[::1]"])
+      expect(isLoopbackBindHost(host)).toBe(true);
+    for (const host of [
+      "127.edge.example.test",
+      "127.0.0.256",
+      "127.0.0",
+      "0.0.0.0",
+      "localhost.example.test",
+      "",
+    ])
+      expect(isLoopbackBindHost(host)).toBe(false);
+    // In tunnel mode such a name is refused like any public bind.
+    const found = errors(
+      {
+        DECKTERM_PUBLISH_MODE: "cloudflare-tunnel",
+        TRUSTED_ORIGINS: "https://deckterm.example.test",
+      },
+      { host: "127.edge.example.test", port: 4291 },
+    );
+    expect(found.map((p) => p.key)).toEqual(["HOST"]);
+  });
+
+  test("a team name or audience made of spaces counts as missing", () => {
+    const found = errors({
+      ...COMPLETE_ACCESS,
+      CF_ACCESS_TEAM_NAME: "   ",
+      CF_ACCESS_AUD: " ",
+    });
+    expect(found.map((p) => p.key).sort()).toEqual([
+      "CF_ACCESS_AUD",
+      "CF_ACCESS_TEAM_NAME",
+    ]);
+  });
+
+  test("a value that does not look like a mode name is never printed", () => {
+    const pasted = "sk_live_0123456789abcdef";
+    const found = errors({ ...COMPLETE_ACCESS, DECKTERM_PUBLISH_MODE: pasted });
+    expect(found).toHaveLength(1);
+    expect(JSON.stringify(found)).not.toContain(pasted);
+    expect(found[0].problem).toContain("value not shown");
+    // Without a sign-in source the second message does not print it either.
+    const both = errors({
+      DECKTERM_PUBLISH_MODE: pasted,
+      TRUSTED_ORIGINS: "https://deckterm.example.test",
+    });
+    expect(both).toHaveLength(2);
+    expect(JSON.stringify(both)).not.toContain(pasted);
+  });
+
+  test("an invalid TRUSTED_ORIGINS entry is reported in the list, not thrown", () => {
+    const found = errors({
+      ...COMPLETE_ACCESS,
+      TRUSTED_ORIGINS: "https://deckterm.example.test/path",
+    });
+    expect(found).toHaveLength(1);
+    expect(found[0].key).toBe("TRUSTED_ORIGINS");
+  });
+});
+
+describe("tables and output", () => {
+  test("the sign-in source table names Cloudflare Access and the tunnel", () => {
+    const ids = SIGN_IN_SOURCES.map((s) => s.id);
+    expect(ids).toContain("cloudflare-access");
+    expect(ids).toContain("cloudflare-tunnel");
+    expect(ids).toContain("development");
+  });
+
+  test("the publish mode table holds every mode start-up accepts", () => {
+    expect(Object.keys(PUBLISH_MODES).sort()).toEqual([
+      "",
+      "cloudflare",
+      "cloudflare-access",
+      "cloudflare-tunnel",
+      "direct",
+      "local",
+      "nginx",
+    ]);
+  });
+
+  test("a configuration error carries every problem as plain lines", () => {
+    const problems = errors({ CF_ACCESS_REQUIRED: "1" });
+    const text = formatStartupProblems(problems);
+    for (const key of ["CF_ACCESS_TEAM_NAME", "CF_ACCESS_AUD", "TRUSTED_ORIGINS"])
+      expect(text).toContain(key);
+    const error = new StartupConfigError(problems);
+    expect(error.problems).toEqual(problems);
+    expect(error.message).toBe(text);
+  });
+});
