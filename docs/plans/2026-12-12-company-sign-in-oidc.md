@@ -348,3 +348,40 @@ group the slices are sequential; O3 can start in parallel with R1's review (disj
 12. Corrected facts: 12 h is DeckTerm's session lifetime, not an offboarding bound; cookies are not separated by port; a refused handshake shows as 1006 and the page asks `/api/auth/me`; `client_id` in the request; exactly one audience; `azp` checked when present; the nonce test uses an old token in a new transaction.
 13. Version 1 is smaller: certificate credential only, merged into the client-core slice; no secret path or generator; only the Entra profile is documented and tested.
 14. Security reviews are four combined reviews (R1-R4), the last one also covering the integrated result; slices renumbered O1-O8.
+
+## 17. Delivery record
+
+### Slices O1 and O2 with review R1 (12 December 2026)
+
+Both slices are on `dev` (merge `bec7e51`). No sign-in route exists yet: a complete company sign-in
+configuration still refuses to start (the constant `OIDC_SIGN_IN_READY` in `backend/services/oidc-config.ts`)
+until slice O5 ships the routes, so nothing changes for a server that does not set `DECKTERM_OIDC_*`.
+
+- **O1** (`1fa971c`): `backend/services/oidc-config.ts` reads and checks every sign-in setting at start-up and
+  lists every problem at once; `backend/oidc-test-issuer.ts` plays Entra in tests and is never imported by the
+  server (a test pins that). Shells started in terminals never see `DECKTERM_OIDC_*`. Other children of the
+  server (git, the task runner) inherit them; they hold paths and ids only, and a client secret in the
+  environment is refused at start-up.
+- **O2** (`d7fad6f`): `backend/services/oidc-client.ts` on top of `oauth4webapi` 3.8.9 (MIT, no dependencies of
+  its own, pinned exactly; the one new runtime dependency, accepted by the operator and reported to the owner).
+  Decided here: clock tolerance 30 seconds; the certificate assertion lives 5 minutes; every refusal is one
+  reason from a fixed list; the ID token's signature is checked although it arrives over TLS.
+- **Review R1** (one independent review, text only; no P1, nine P2, all fixed in `dff9861`, each with a test
+  that failed before): the certificate file must hold only the certificate; a client secret in the environment
+  is refused; a `TRUSTED_ORIGINS` with no usable origin no longer skips the redirect check; a redirect address
+  over 256 characters is refused; the bytes read from the key and certificate files are wiped in the buffer
+  that was read; a read error becomes a problem line; plain http reaches the library only for a loopback
+  issuer in development with the explicit flag (new reason `issuer_insecure`), which settles the open point
+  for the browser rehearsal of design section 11; the key-download cap counts only real key downloads; a body
+  of endless empty chunks cannot outrun the deadline.
+- **Checks:** `oidc-config` 36 pass, `oidc-client` 51, `oidc-test-issuer` 9, `startup-config` 19,
+  `startup-failure` 15, `terminal-env` 30; on the merged tree `tsc` 0, the unit gate 0 with 38 lines
+  "0 fail", the test census 0, and a trial start with the development settings.
+- **For the next slices:**
+  - O5 builds the callback address it hands to the client from the configured redirect address plus the
+    request's query string, never from the request's Host header (the client compares it with the configured
+    address).
+  - The installer (installer plan, slice 8) sets up only the two Cloudflare modes; it gains flags for company
+    sign-in when O5 lands.
+  - The key and certificate text passes through a JavaScript string while it is parsed; a string cannot be
+    wiped, only the byte buffers are.

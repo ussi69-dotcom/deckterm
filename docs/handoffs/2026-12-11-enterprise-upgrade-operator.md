@@ -1,14 +1,14 @@
 ---
 status: active
 updated: 2026-12-12
-next: sign-in O1 and installer slice 8 (agents running); isolation I4 is built and waits for the next Codex review with them; his answers on the look; then the queue.
+next: review fixes of isolation I4 and I5 and installer slice 8 (three agents), then ONE Codex re-check, merge, gate, dev; I6 and slice 9 run; sign-in O3; his answers on the look.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (12 Dec 2026, 03:16 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M and R are its items) is closed. `origin/main` = `b834134` (production, untouched). Phase 2: `dev` code = `8b7154a`, gated (gate 27), running on 4174 since 03:16 UTC; the Log below the card says what it holds.
+**Status (12 Dec 2026, 04:00 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M and R are its items) is closed. `origin/main` = `b834134` (production, untouched). Phase 2: `dev` code = `bec7e51` (sign-in O1 and O2 added), gated (gate 28); the Log below the card says what it holds.
 
 ## Goal in the owner's words (each with its check)
 
@@ -30,7 +30,7 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 - `main` is production: no push or merge to `main` without his word for that one promotion. Never restart `deckterm.service`. Nothing on R9700 or the company server.
 - No Workflow tool. Agent subagents only, `model` ('opus' or 'haiku'; 'sonnet' is blocked until 14 Jan 2027) and `effort` on every call, each prompt ending "Do not call the advisor tool."
 - Phase 2 without asking: installation, multi-user, security. Branch flow `feature/*` to `dev`, validated on 4174, plan document and tests per larger slice. All else waits for his click.
-- Security code: one Codex review and one re-check per change; `codex-budget status` first (12 Dec 01:38 UTC: 28 % of the week). Give Codex the text only and say "do not read the repository".
+- Security code: one Codex review and one re-check per change; `codex-budget status` first (12 Dec 03:44 UTC: 29 % of the week). Give Codex the text only and say "do not read the repository".
 - Interface, logo and motion: pictures first; Codex is named for design proposals (owner, 22:50 UTC), one brief per question; no paid image generation.
 - The Slack question about the push key is October bookkeeping, not an open decision.
 - While a weekly sweep unit (`op-upkeep-upgrade-deckterm*`) runs: no e2e suite, no restart of `deckterm-dev.service`. Do not repeat its items.
@@ -44,19 +44,19 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 
 Audit folder (briefs, reports, Codex outputs, pictures): `~/.local/state/deckterm-operator/2026-12-11-audit/`.
 
-- Listener (background task): restart after every event with `listener.cmd`; it runs when `pgrep -f "operator-listen --session deckterm-operator "` prints a pid.
+- Listener (background task): restart after every event with `listener.cmd`.
 - Look slices 2 to 5: built and gated, NOT merged; top of the stack `feature/look-s05-rest` (tree `look-s05`). They wait for his answers bf3954d9 and 77444c6f.
 - Subagents (Opus, high; briefs `_brief-<name>.md`, reports `<name>-report.md` in the audit folder; trees under `/home/deploy/deckterm_wt/`):
-  - `oidc-r1` sign-in O1 (settings, refusals, test issuer; then O2 on the same branch, then Codex review R1), `a3869a7c7771e6913`
-  - `iso-i04` isolation I4: built, committed on its branch (`1ed0242`), waits for the Codex review
-  - `inst-s08` installer slice 8 (the installer and its root step; security, large), `a5845c1028a4f83ee`
+  - Sign-in O1, O2 and the R1 fixes (`dff9861`) are on `dev` (`bec7e51`, gate 28). Next there: O3
+  - Isolation: review fixes run in two trees: `iso-i04` A1-A6 (`ad2ac8bb3177ba36b`), `iso-i05` B1-B5 (`a3332bbbb6637e2f9`); `iso-i06` I6 runs (`a2a005235154696f5`)
+  - Installer: `inst-s08` review fixes C1-C9 run (`a5845c1028a4f83ee`); `inst-s09` slice 9 runs (`a7628e3cbec606b02`). Then ONE Codex re-check of the P1s of I4, I5 and slice 8
 - What to do when each returns: "Running work in detail" below the card.
 
 ## Open owner questions
 
-Open: bf3954d9 (look slice 2: `all` recommended, `green`, `no`); 77444c6f (look slices 3 to 5: `yes` recommended, `no`). Waiting on him: one command, `~/.local/bin/deckterm-deploy-keys copy`, before the next promotion. To carry out: look direction (da6e9d30: yes, in parts, each shown first); `ack` when the first part lands. Decided for him, reported 01:27 UTC: sharing a terminal stays off; an administrator also stops at other people's home roots.
+Open: bf3954d9 (look slice 2: `all` recommended, `green`, `no`); 77444c6f (look slices 3 to 5: `yes` recommended, `no`). Waiting on him: one command, `~/.local/bin/deckterm-deploy-keys copy`, before the next promotion. To carry out: look direction (da6e9d30: yes, in parts, each shown first); `ack` when the first part lands. Decided for him and NOT yet reported: the list is in "Running work in detail" below the card.
 
-All 15 audit proposals are approved and taken by me (list below the card; wording: `upkeep votes --scope project:deckterm --json`).
+All 15 audit proposals are approved and taken by me (list below the card).
 
 ## Queue
 
@@ -64,13 +64,13 @@ All 15 audit proposals are approved and taken by me (list below the card; wordin
 2. The weekly sweep's list for me (below the card): O13 next.
 3. Admin rule: stop an administrator at other people's home roots (with isolation). The rest is in the promotion checklist.
 4. Company-server plan: read the client address behind the connector (with sign-in's per-address limits); task checks answer at once (with `tasks-what-next`).
-5. Installation (`docs/plans/2026-12-12-first-run-and-installer*.md`: 1 to 7 on `dev`, 8 runs, then 9 to 14), isolation (I1 to I3 on `dev`, I4 runs, then I5 to I13), sign-in (O1 runs, then O2 to O8).
+5. Installation (`docs/plans/2026-12-12-first-run-and-installer*.md`: 1 to 7 on `dev`, 8 built; then 9 to 14), isolation (I1 to I3 on `dev`, I4 built, I5 runs; then I6 to I13), sign-in (O1, O2 built; then O3 to O8).
 6. Features he approved; the long list and the promotion checklist are below the card.
 
 ## While waiting
 
-- Isolation on and the unit run with no-new-privileges: say it plainly at start-up and in the doctor (small, mine).
-- The command-line doctor does not see what a unit sets with `Environment=` (on dev it says "no sign-in source"; the Setup panel is right): let it take a unit name and read that unit's environment.
+- Isolation on while the unit runs with no-new-privileges: say it plainly at start-up and in the doctor (small, mine).
+- The command-line doctor does not see what a unit sets with `Environment=` (false "no sign-in source" on dev): let it take a unit name.
 
 ## Command recipes
 
@@ -95,7 +95,7 @@ Private instance: memory note `private-instance-recipe`.
 
 <!-- recovery-card-end -->
 
-## Running work in detail (12 Dec 2026, 03:00 UTC)
+## Running work in detail (12 Dec 2026, 04:00 UTC)
 
 Trees are under `/home/deploy/deckterm_wt/`. Briefs and reports are in the audit folder.
 
@@ -104,8 +104,17 @@ Trees are under `/home/deploy/deckterm_wt/`. Briefs and reports are in the audit
   - Slice 2 `all`, slices 3 to 5 not answered or `no`: merge `dev` into `feature/look-s02-neutrals`, gate, merge only it.
   - Slice 2 `green`: put the green fill back on the primary button on the slice 2 branch (tokens `--primary-fill*`, `--primary-ink`; the five extra buttons follow), merge it up the stack, gate. Slice 2 `no`: leave all unmerged and ask what to change.
   - Then slice 6 (amber and the Accent setting; its owner list is in `web/design-tokens.test.js` on the slice 5 branch), again with pictures first.
-- Agents and briefs (each brief `_brief-<name>.md`, each report `<name>-report.md`): sign-in O1 in tree `oidc-r1` (`feature/oidc-r1-config-client`; then O2 on the same branch, then Codex review R1 for both); installer slice 6 in tree `inst-s06` (one unit template, not security); isolation I4 in tree `iso-i04` (broker protocol 3, security). When a security slice is back: read its diff whole, commit it on its branch, collect what is ready into ONE Codex review as text only from `<scratch>/codex-empty` (`codex-budget status` first; 02:48 UTC: 29 % of the week) and one re-check of its P1s, send the findings back to the same subagent (`SendMessage` to its id resumes it), merge the branches into one tree (`mergeUnitLine(<tree>)` settles the test list of `package.json`, then the census), ONE full gate (37 lines "0 fail" on `37cf9b0`), the trial start with dev's settings (`<scratch>/dev-rehearsal.sh <tree>`: port 4296), merge into `dev`, push, restart `deckterm-dev.service`, read CI (`isolation-e2e` is the only run of the Alice-and-Bob cases).
-- Next briefs to write: installer slice 8 (the installer and its root step; it must write settings values that systemd and Bun's own reader take the same way, see the slice 5 delivery record), isolation I5, look slice 6 (after his answers).
+- Security slices, state at 04:00 UTC (each brief `_brief-<name>.md`, each report `<name>-report.md`):
+  - Sign-in O1 (`1fa971c`), O2 (`d7fad6f`) and the fixes of review R1 (`dff9861`; `codex-review-oidc-r1.txt`: no P1, nine P2, all fixed) are on `dev` by fast-forward to `bec7e51` (integration tree `integ-b`, branch `integration/2026-12-12-b`; gate 28: `tsc` 0, unit 0, 38 lines, census 0; trial start ok). Delivery record: section 17 of the sign-in plan. Tree `oidc-r1` can go once O3 has its own tree from `dev`.
+  - Codex review of isolation I4 + I5 and installer slice 8 (`codex-review-i04-i05-s08.txt`, 03:52 UTC; prompt `<scratch>/codex-review-i04-i05-s08-prompt.txt`): it asks for A1-A4, B1-B4 and C1-C7 before these land. I checked each against the code (and confirmed on tmux 3.8 that `new-session -c` expands formats). Rulings sent to the three agents at 03:57 UTC:
+    - I4, tree `iso-i04` (`97a5bbd`), agent `ad2ac8bb3177ba36b`: A1 the proof uses the listener's pid from the kernel and a root-only record made at the controlled start (pid, start time, boot id), no pid from the caller; A2 exact cgroup path from the system manager; A3 tmux `-N` on everything but the controlled start; A4 every `#` doubled where tmux expands a format; A5 a field layout a tab cannot shift; A6 the time limit ends the wait.
+    - I5, tree `iso-i05` (`571fcfa`), agent `a3332bbbb6637e2f9`: B1 "stopped" needs ActiveState and an empty cgroup; B2 the delete route blocks the mapping before its first wait; B3 a mapping is deleted only when the stop is proven, and the broker's own stop has a time limit; B4 brokered terminals outside tmux, if they can exist; B5 no "allow" row with a count that is not true.
+    - Slice 8, tree `inst-s08` (`e2f5402`), agent `a5845c1028a4f83ee`: C1 in part (the root step is printed as "copy the script to a root-owned place, read it, run it"; `--sudo` stays, with a plain warning), C2, C3, C4 in part (real-path and owner check right before a purge; no descriptor walk), C5 in part (install.json records the backup pair; adopt-then-uninstall removing releases is intended), C6, C7, C8 (a small record of a plain uninstall so purge still works), C9.
+  - When they return: read each diff whole, run its tests, commit on its branch; merge `feature/iso-i04-broker-protocol-3` into `feature/iso-i05-revocation` (both touch the broker and `broker-client.ts`, different functions); ONE Codex re-check of the P1s only (text only; `codex-budget status` first: 30 % of the week at 03:52 UTC); then a fresh integration tree from `dev` with I4+I5 and slice 8 (`mergeUnitLine(<tree>)`, census), ONE full gate (38 lines "0 fail" today), the trial start (`<scratch>/dev-rehearsal.sh <tree>`), fast-forward `dev`, push, restart `deckterm-dev.service` (no sweep unit running), journal, CI (`isolation-e2e` is the only run of the Alice-and-Bob cases).
+  - Stacked work that must take the fixes afterwards: I6 in tree `iso-i06` (agent `a2a005235154696f5`: merge the fixed I5 branch into its branch and resolve), slice 9 in tree `inst-s09` (agent `a7628e3cbec606b02`: merge the fixed slice 8 branch; it must not download or build tmux here).
+- Decided for him and NOT yet reported (put them in the next milestone, in plain Czech): the shipped unit leaves no-new-privileges out (it would break sudo in terminals and the isolation helper; a hardening drop-in is documented); a complete company sign-in configuration refuses to start until the sign-in pages ship; re-mapping a person to another Unix account in place is refused (delete the mapping first); the sign-in code brings one new library (oauth4webapi, MIT, no dependencies); the isolation root step must run from a root-owned copy of the release; the installer sets up only the two Cloudflare modes until company sign-in ships.
+- To write into the plans with the delivery records: installer plan: flags for company sign-in once slice O5 lands; `install-broker.sh` itself should make the same root-owned check (isolation I13) once CI's isolation job installs from a root-owned copy. Sign-in plan: O5 builds the callback address from the configured redirect address plus the query, never from the request's Host header; the O1 note that children other than shells inherit `DECKTERM_OIDC_*` (paths and ids only; a client secret is now refused). Isolation plan: a mapping suspended across a restart gets its home at the next start after reactivation; an older installed broker keeps answering 0 to a failed stop, so a server with isolation needs the broker reinstalled as root before a release with I2/I4/I5.
+- Next briefs to write: isolation I6 (binding row at create; stacked on I5) and I7, installer slice 9 (tmux version check; stacked on slice 8) and 10 (fresh-install CI job), sign-in O3, look slice 6 (after his answers).
 - Done on `dev`: `admin-typing-policy` (merges `2a66e08`, `b0583d9`; the doctor's admin check by role: `5d72def`), O1 (`5369ffd`), installer slices 1 (`f8f19a5`), 2 (`b26f0b9`), 5 and 7 and isolation I3 (one merge, `37cf9b0`), isolation I2 (`1fc311c`).
 
 ## Relaunch command
@@ -218,6 +227,7 @@ All 15 proposals of the audit are approved (11 Dec) and taken by me. The exact w
 - 2026-12-12 03:10 UTC: installer slice 6 built (subagent); its escalation showed a conflict in the design: `NoNewPrivileges=true` in the service unit is inherited by every shell (no `sudo` in a terminal) and blocks the `sudo -n` call to the isolation broker, so an installer-made server with isolation could not start a shell. Both running units on this host have it off; only the old example had it on. Decided for him (to report): the shipped unit leaves it out, with a comment and a documented drop-in for servers that use neither. Follow-up for the isolation plan: start-up and the doctor should say plainly when isolation is on and the service runs with no-new-privileges (`NoNewPrivs: 1` in `/proc/self/status`). The sweep's O17 is built (`feature/o17-null-json-body`, 30 routes and the resize route; a JSON body that is not an object reads as an empty object), gate running. Brief for installer slice 8 written (`_brief-inst-s08.md`).
 - 2026-12-12 03:16 UTC: installer slice 6 (`ab35107`), the sweep's O17 (`19e39eb`) and a fix of I3's restart case are on `dev` (merge `8b7154a`); gate 27: `tsc` 0, unit 0, 38 lines "0 fail", census 0; trial start passed. CI on `c4af326` had failed in `isolation-e2e` only: the new restart case passed everything it is about (home answered after the restart, terminal ran as her account, bob refused) and failed its last line, which assumed one `os_mapping.create` allow row where one mapping writes two; the case now counts the rows before and after the restart (`e4457af`). Unit and smoke were green. Read `isolation-e2e` on the new head.
 - 2026-12-12 03:25 UTC: CI on `7c6ed9f` is green in all three jobs; the Alice-and-Bob suite ran 61 cases with none failing, the restart case among them. Isolation I4 is built, read by me and committed on its branch (`1ed0242`, tree `iso-i04`): protocol 3 approved (the one assertion of I2's test that pins the number changed from 2 to 3), plus my addition that the broker refuses a tmux argument ending in a semicolon. It waits for the next Codex review (with sign-in O1 and installer slice 8). Found by its agent, not changed: the broker refuses `set-option -t <name> status off`, so hiding the tmux status bar never worked under isolation (small follow-up for the isolation plan). The sign-in O1 subagent had stalled at 02:32 UTC on a shell command that never started; stopped (`TaskStop`) and resumed by a message at 03:24 UTC; its tree was intact and its tests pass. Installer slice 8 started (subagent `a5845c1028a4f83ee`).
+- 2026-12-12 03:58 UTC: sign-in O1 and O2 with the fixes of review R1 on `dev` (`bec7e51`; gate 28: `tsc` 0, unit 0, 38 lines, census 0; trial start ok). Second Codex review (isolation I4 and I5, installer slice 8) asked for fixes before landing: three agents work on them. Isolation I6 and installer slice 9 started on stacked branches. Codex: 30 % of the week.
 
 ## Traps
 
