@@ -1261,3 +1261,63 @@ test("round 2: wide layout keeps Role and Actions as table cells, no line betwee
   expect(wide).toMatch(/\.users-admin-grants-row td \{[^}]*border-bottom: 1px solid/);
   expect(wide).toMatch(/\.users-admin-badge \{[^}]*white-space: nowrap;/);
 });
+
+// ── Settings search on the Users tab ───────────────────────────────────────
+//
+// The search box did nothing on the Users tab, and each keystroke mounted the
+// panel again, which loaded every user and each user's grants again. Now the
+// search filters the rows already loaded and makes no request.
+
+import { readFileSync } from "node:fs";
+import { filterUserRows } from "./users-admin.js";
+
+test("filterUserRows keeps the rows whose name, e-mail address or role match", () => {
+  const rows = [
+    { id: "1", displayName: "Jana Nova", email: "jana@example.com", role: "admin" },
+    { id: "2", displayName: "", email: "petr@example.com", role: "member" },
+    { id: "3", displayName: "Owner", email: "", role: "owner" },
+  ];
+  expect(filterUserRows(rows, "").map((r) => r.id)).toEqual(["1", "2", "3"]);
+  expect(filterUserRows(rows, "   ").map((r) => r.id)).toEqual(["1", "2", "3"]);
+  expect(filterUserRows(rows, "JANA").map((r) => r.id)).toEqual(["1"]);
+  expect(filterUserRows(rows, "petr@").map((r) => r.id)).toEqual(["2"]);
+  expect(filterUserRows(rows, "member").map((r) => r.id)).toEqual(["2"]);
+  expect(filterUserRows(rows, "nobody")).toEqual([]);
+  expect(filterUserRows(undefined, "x")).toEqual([]);
+});
+
+test("search on the Users tab filters the loaded rows without a request", () => {
+  const { calls, fetchImpl } = recordingFetch();
+  const owner = { id: "owner-1", role: "owner", disabled: false };
+  const controller = new UsersAdminController({ fetchImpl, currentUser: owner });
+  controller.root = { innerHTML: "" };
+  controller.users = [
+    { id: "u1", displayName: "Jana Nova", email: "jana@example.com", role: "member" },
+    { id: "u2", displayName: "Petr Svoboda", email: "petr@example.com", role: "member" },
+  ];
+  controller.setFilter("jana");
+  expect(calls).toEqual([]);
+  expect(controller.root.innerHTML).toContain("Jana Nova");
+  expect(controller.root.innerHTML).not.toContain("Petr Svoboda");
+
+  controller.setFilter("nobody");
+  expect(controller.root.innerHTML).toContain("No users match your search.");
+
+  controller.setFilter("");
+  expect(controller.root.innerHTML).toContain("Jana Nova");
+  expect(controller.root.innerHTML).toContain("Petr Svoboda");
+  expect(calls).toEqual([]);
+});
+
+test("the Settings search box hands its text to the Users tab instead of rendering it again", () => {
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  const start = app.indexOf('this.searchInputEl.addEventListener("input"');
+  const handler = app.slice(start, app.indexOf("\n    });", start));
+  expect(start).toBeGreaterThan(0);
+  const filterAt = handler.indexOf("this.usersAdminController.setFilter(this.query)");
+  expect(filterAt).toBeGreaterThan(0);
+  expect(handler.indexOf("return;", filterAt)).toBeLessThan(handler.indexOf("this.renderList()"));
+  // Opening the tab again starts from the search box's current text.
+  const panel = app.slice(app.indexOf("\n  renderUsersPanel() {"), app.indexOf("\n  async loadServerConfig() {"));
+  expect(panel).toContain("this.usersAdminController.setFilter(this.query);");
+});

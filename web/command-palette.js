@@ -424,10 +424,23 @@ class CommandPaletteController {
   }
 }
 
+// The palette keeps a folder's git answer (is it a repository, its
+// branches) for a short time only, so new branches appear, and never keeps a
+// failed answer: only a good answer younger than the time limit is reused.
+const COMMAND_PALETTE_GIT_TTL_MS = 30000;
+
+function isGitContextFresh(entry, now, ttlMs = COMMAND_PALETTE_GIT_TTL_MS) {
+  if (!entry || entry.isGitRepo !== true) return false;
+  const age = Number(now) - Number(entry.fetchedAt);
+  return Number.isFinite(age) && age >= 0 && age < ttlMs;
+}
+
 const CommandPaletteModule = {
   CommandPaletteController,
+  COMMAND_PALETTE_GIT_TTL_MS,
   formatResultDetail,
   getHighlightQuery,
+  isGitContextFresh,
 };
 
 if (typeof window !== "undefined") {

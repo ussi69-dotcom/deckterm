@@ -36,6 +36,10 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 
 ### Fixed
 
+- The Setup panel shows the result of a new check after a failed check that followed a good one, instead of staying blank until a reload.
+- The command palette asks again whether a folder is a git repository after a failed answer, and shows new branches after a short while, instead of keeping its first answer until a reload.
+- A refused background git fetch stops for that folder only; other folders keep fetching.
+- Settings search on the Users tab filters the list of people, and typing no longer loads every person and their access again on each key.
 - A request body that is valid JSON but not an object gets a clear answer instead of a server error.
 - A folder whose name contains `#` or `%` opens as named, and its terminal transcript is recorded.
 - Discarding changes in the git panel works for file names with spaces or other special characters, and the history keeps commit subjects that contain `|`.
