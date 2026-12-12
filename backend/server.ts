@@ -85,6 +85,16 @@ import { readProcessOwnerUid } from "./services/proc-owner";
 import { createCpuUsageMeter } from "./services/cpu-usage";
 import { ATTENTION_SEEN_KEY, mergeSeenMaps } from "./services/attention-seen";
 import {
+  AUDIT_EXPORT_MAX_ROWS,
+  AUDIT_PAGE_DEFAULT,
+  AUDIT_PAGE_MAX,
+  describeAuditFilter,
+  listAuditPage,
+  parseAuditQuery,
+  planAuditExport,
+  streamAuditExport,
+} from "./services/audit-trail";
+import {
   isAgentSessionId,
   planAgentResume,
   typeAgentResumeCommand,
@@ -3374,6 +3384,18 @@ async function requireFoundationCapability({
     };
   }
 
+  // Allowed by a grant to this person on this resource (a member's folder,
+  // say). Audited like the role-bundle allow above, so the trail shows the
+  // grant at work and not only its refusals (audit S5).
+  if (audit) writeAuditEvent(state.db, {
+    actorUserId,
+    action: capability,
+    resourceType,
+    resourceId,
+    decision: "allow",
+    reason: "scoped_grant",
+    data,
+  });
   return { ok: true, ownerId: actorUserId };
 }
 
@@ -3548,16 +3570,25 @@ async function requireOnboardingAdmin(
 // 403 missing_role (role not in `roles`) -> allow. Every attempt is audited;
 // `action` doubles as the audit_events.action value (e.g. "users.create",
 // "grants.revoke") and its "grants." prefix selects the audit resourceType.
+//
+// opts.auditAllow false: a refusal is still audited, an allowed call writes
+// no row. Used by the audit-trail reader (S5), whose every page would
+// otherwise add a row to the trail it shows; its export writes its own row.
 async function requireRole(
   c: any,
   roles: FoundationUserRole[],
   action: string,
   data: Record<string, unknown> = {},
+  opts: { auditAllow?: boolean } = {},
 ): Promise<
   | { ok: true; user: FoundationUser; ownerId: string }
   | { ok: false; status: 401 | 403; body: any }
 > {
-  const resourceType = action.startsWith("grants.") ? "grant" : "user";
+  const resourceType = action.startsWith("grants.")
+    ? "grant"
+    : action.startsWith("audit.")
+      ? "audit"
+      : "user";
   const resourceId = (data.targetId as string | undefined) || null;
 
   let actor: DeckTermActor;
@@ -3709,15 +3740,17 @@ async function requireRole(
     };
   }
 
-  writeAuditEvent(state.db, {
-    actorUserId: ownerId,
-    action,
-    resourceType,
-    resourceId,
-    decision: "allow",
-    reason: `role_${user.role}`,
-    data,
-  });
+  if (opts.auditAllow !== false) {
+    writeAuditEvent(state.db, {
+      actorUserId: ownerId,
+      action,
+      resourceType,
+      resourceId,
+      decision: "allow",
+      reason: `role_${user.role}`,
+      data,
+    });
+  }
   return { ok: true, user, ownerId };
 }
 
@@ -6036,6 +6069,39 @@ async function requireFileAccess(
   );
 
   return { ok: true };
+}
+
+/**
+ * Audit S5: one allow row for a change a person made through the Files or
+ * Git panel, written after the change succeeded (the gate's own rows say
+ * the person could use the folder; this one says what they changed there).
+ * The data holds a fixed vocabulary and counts only: never a path, a file's
+ * content, a commit message, a branch or remote name, or another value from
+ * the request.
+ */
+async function auditPanelChange(
+  c: any,
+  action: string,
+  rootId: string,
+  data: Record<string, unknown>,
+): Promise<void> {
+  const state = await getFoundationState();
+  const actor = getCurrentActor(c);
+  let actorUserId = actor.id;
+  try {
+    actorUserId = resolveCanonicalOwnerId(state, actor).ownerId;
+  } catch {
+    // An identity conflict was refused at the gate; keep the raw id here.
+  }
+  writeAuditEvent(state.db, {
+    actorUserId,
+    action,
+    resourceType: "root",
+    resourceId: rootId || null,
+    decision: "allow",
+    reason: "ok",
+    data,
+  });
 }
 
 /**
@@ -9765,6 +9831,124 @@ export function createWebApp(
       });
     });
     return c.json({ sessions });
+  });
+
+  // Audit S5: the audit trail, read and exported. Owner and administrators
+  // only, through the same gate as the people routes (a member gets the same
+  // refusal; a refusal is audited). Reading writes no row, so paging through
+  // the trail does not grow it; each export writes one row (who, the range
+  // and filter, how many rows). Every value is answered as data; the page
+  // inserts it as text. Rule and filter: backend/services/audit-trail.ts.
+  app.get("/api/audit", async (c) => {
+    const gate = await requireRole(
+      c,
+      ["owner", "admin"],
+      "audit.read",
+      {},
+      { auditAllow: false },
+    );
+    if (!gate.ok) return c.json(gate.body, gate.status as never);
+    const parsed = parseAuditQuery(c.req.query());
+    if (!parsed.ok) {
+      return c.json(
+        {
+          error: "Invalid audit filter",
+          reason: "invalid_filter",
+          field: parsed.field,
+        },
+        400,
+      );
+    }
+    const state = await getFoundationState();
+    const page = listAuditPage(state.db, parsed.filter, {
+      limit: parsed.limit,
+      cursor: parsed.cursor,
+    });
+    return c.json({
+      rows: page.rows,
+      nextCursor: page.nextCursor,
+      limit: parsed.limit,
+      maxLimit: AUDIT_PAGE_MAX,
+      defaultLimit: AUDIT_PAGE_DEFAULT,
+    });
+  });
+
+  app.get("/api/audit/export", async (c) => {
+    const format = c.req.query("format");
+    const auditFormat =
+      format === "csv" || format === "jsonl" ? format : "invalid";
+    const gate = await requireRole(
+      c,
+      ["owner", "admin"],
+      "audit.export",
+      { format: auditFormat },
+      { auditAllow: false },
+    );
+    if (!gate.ok) return c.json(gate.body, gate.status as never);
+    if (auditFormat === "invalid") {
+      return c.json(
+        {
+          error: "Invalid audit filter",
+          reason: "invalid_filter",
+          field: "format",
+        },
+        400,
+      );
+    }
+    const { cursor: _cursor, ...query } = c.req.query();
+    const parsed = parseAuditQuery(query, {
+      defaultLimit: AUDIT_EXPORT_MAX_ROWS,
+      maxLimit: AUDIT_EXPORT_MAX_ROWS,
+    });
+    if (!parsed.ok) {
+      return c.json(
+        {
+          error: "Invalid audit filter",
+          reason: "invalid_filter",
+          field: parsed.field,
+        },
+        400,
+      );
+    }
+    const state = await getFoundationState();
+    // The rows the export covers are fixed first; the export's own row is
+    // written after that, so it is not part of the file it describes.
+    const plan = planAuditExport(state.db, parsed.filter, parsed.limit);
+    writeAuditEvent(state.db, {
+      actorUserId: gate.ownerId,
+      action: "audit.export",
+      resourceType: "audit",
+      resourceId: null,
+      decision: "allow",
+      reason: `role_${gate.user.role}`,
+      data: {
+        format: auditFormat,
+        filter: describeAuditFilter(parsed.filter),
+        rows: plan.rows,
+        limit: parsed.limit,
+        limitReached: plan.limitReached,
+      },
+    });
+    const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
+    return new Response(
+      streamAuditExport(state.db, parsed.filter, plan, auditFormat),
+      {
+        status: 200,
+        headers: {
+          "Content-Type":
+            auditFormat === "csv"
+              ? "text/csv; charset=utf-8"
+              : "application/x-ndjson; charset=utf-8",
+          "Content-Disposition": `attachment; filename="deckterm-audit-${stamp}Z.${auditFormat}"`,
+          "Cache-Control": "no-store",
+          // How many rows the file holds, the most one export answers, and
+          // whether that limit left older matching rows out.
+          "X-DeckTerm-Audit-Rows": String(plan.rows),
+          "X-DeckTerm-Audit-Limit": String(parsed.limit),
+          "X-DeckTerm-Audit-Limit-Reached": plan.limitReached ? "1" : "0",
+        },
+      },
+    );
   });
 
   app.post("/api/users", async (c) => {
@@ -14270,6 +14454,10 @@ export function createWebApp(
         return c.json({ error: "Trash path is reserved" }, 403);
       const buffer = await file.arrayBuffer();
       await fx.write(scoped.root, destRel, Buffer.from(buffer));
+      await auditPanelChange(c, "file.upload", scoped.rootId, {
+        bytes: buffer.byteLength,
+        brokered: fx.brokered,
+      });
 
       const destDisplay = `${scoped.root}/${destRel}`;
       debug(`File uploaded: ${destDisplay}`);
@@ -14305,6 +14493,9 @@ export function createWebApp(
 
     try {
       await fx.mkdir(scoped.root, scoped.relPath);
+      await auditPanelChange(c, "file.mkdir", scoped.rootId, {
+        brokered: fx.brokered,
+      });
       return c.json({ ok: true, path: dirDisplay });
     } catch (err: unknown) {
       const error = err as { code?: string };
@@ -14521,10 +14712,19 @@ export function createWebApp(
           relative(common, fromAbs),
           relative(common, toAbs),
         );
+        await auditPanelChange(c, "file.rename", scopedFrom.rootId, {
+          crossRoot: true,
+          toRootId: scopedTo.rootId || null,
+          brokered: fx.brokered,
+        });
         return c.json({ ok: true });
       }
       const fx = getFsExecutor(execCtx.ctx);
       await fx.rename(scopedFrom.root, scopedFrom.relPath, scopedTo.relPath);
+      await auditPanelChange(c, "file.rename", scopedFrom.rootId, {
+        crossRoot: false,
+        brokered: fx.brokered,
+      });
       return c.json({ ok: true });
     } catch (err) {
       if (err instanceof FsExecError && err.code === "exists")
@@ -14550,7 +14750,7 @@ export function createWebApp(
     c: any,
     cwd: string | undefined,
   ): Promise<
-    | { ok: true; git: GitCwd }
+    | { ok: true; git: GitCwd; rootId: string }
     | { ok: false; status: number; body: Record<string, unknown> }
   > {
     if (!cwd) {
@@ -14567,6 +14767,9 @@ export function createWebApp(
     return {
       ok: true,
       git: { ctx: execCtx.ctx, root: scoped.root, reldir: scoped.relPath },
+      // The registered root the folder lies in, for the audit row of a
+      // change (audit S5).
+      rootId: scoped.rootId,
     };
   }
 
@@ -15412,6 +15615,10 @@ export function createWebApp(
           400,
         );
       }
+      await auditPanelChange(c, "git.stage", g.rootId, {
+        paths: paths.length,
+        brokered: g.git.ctx.kind === "brokered",
+      });
       return c.json({ ok: true });
     } catch (err) {
       return c.json({ error: "Git add failed", message: String(err) }, 400);
@@ -15551,6 +15758,10 @@ export function createWebApp(
           400,
         );
       }
+      await auditPanelChange(c, "git.unstage", g.rootId, {
+        paths: paths.length,
+        brokered: g.git.ctx.kind === "brokered",
+      });
       return c.json({ ok: true });
     } catch (err) {
       return c.json({ error: "Git restore failed", message: String(err) }, 400);
@@ -15586,6 +15797,10 @@ export function createWebApp(
         return c.json({ error: "Commit failed", message: reason }, 400);
       }
 
+      await auditPanelChange(c, "git.commit", g.rootId, {
+        amend: Boolean(amend),
+        brokered: g.git.ctx.kind === "brokered",
+      });
       return c.json({ ok: true, output: result.output });
     } catch (err) {
       return c.json({ error: "Git commit failed", message: String(err) }, 400);
@@ -15797,6 +16012,9 @@ export function createWebApp(
         return c.json({ error: "Checkout failed", message: stderr }, 400);
       }
 
+      await auditPanelChange(c, "git.checkout", g.rootId, {
+        brokered: g.git.ctx.kind === "brokered",
+      });
       return c.json({ success: true, branch });
     } catch (err) {
       return c.json(
@@ -15832,6 +16050,12 @@ export function createWebApp(
         result.stderr.trim() || result.output.trim() || "git branch failed";
       return c.json({ error: "Git branch failed", message: reason }, 400);
     }
+    await auditPanelChange(c, "git.branch", g.rootId, {
+      op: action === "create" ? "create" : "delete",
+      checkout: action === "create" && Boolean(checkout),
+      force: action === "delete" && Boolean(force),
+      brokered: g.git.ctx.kind === "brokered",
+    });
     return c.json({ ok: true, name, action });
   });
 
@@ -15889,6 +16113,10 @@ export function createWebApp(
         result.stderr.trim() || result.output.trim() || "git stash failed";
       return c.json({ error: "Git stash failed", message: reason }, 400);
     }
+    await auditPanelChange(c, "git.stash", g.rootId, {
+      op: action as string,
+      brokered: g.git.ctx.kind === "brokered",
+    });
     return c.json({ ok: true, output: result.output });
   });
 
@@ -15968,6 +16196,11 @@ export function createWebApp(
         );
       }
     }
+    await auditPanelChange(c, "git.discard", g.rootId, {
+      tracked: tracked.length,
+      untracked: untracked.length,
+      brokered: g.git.ctx.kind === "brokered",
+    });
     return c.json({ ok: true, discarded: { tracked, untracked } });
   });
 
@@ -16035,6 +16268,10 @@ export function createWebApp(
           result.stderr.trim() || result.output.trim() || `git ${op} failed`;
         return c.json({ error: `Git ${op} failed`, message: reason }, 400);
       }
+      await auditPanelChange(c, `git.${op}`, g.rootId, {
+        ...(op === "push" ? { setUpstream: Boolean(setUpstream) } : {}),
+        brokered: false,
+      });
       return c.json({ ok: true, output: result.output + result.stderr });
     });
   }

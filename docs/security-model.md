@@ -179,25 +179,90 @@ Security-relevant configuration fails **closed**:
 - Public, proxy or Cloudflare Access mode with no explicit `TRUSTED_ORIGINS` ⇒ refuses to
   start. Local loopback mode derives only loopback browser origins; it is not a public CORS
   default.
-- Planned: refusing to start with isolation on when no audit anchor outside the database is
-  configured, and refusing an audit prune without a completed export. Today retention never
-  deletes audit rows.
+- Not built, only designed (`docs/plans/2026-12-12-audit-trail-design.md`): a start-up refusal
+  when isolation is on and no copy of the audit trail's hash chain is kept outside the database,
+  and a refusal to prune audit rows that were not exported first. No code checks for an audit
+  anchor at start-up today, and retention never deletes audit rows (§7.3).
 
 ## 7. Auditability
 
-Every host-access decision (terminal create, attach, write and manage, folder use, file access,
-git, tasks, Setup apply and remediate, user administration) writes an audit row, allow **and**
-deny, with actor, action, resource, decision and reason. Planned hardening: a monotonic sequence
-and hash chain anchored to an append-only file outside the database, NDJSON export for SIEM
-ingestion, and retention with export before pruning.
+DeckTerm writes one **audit row** into its database (the `audit_events` table) for each
+security-relevant decision and for each change a person makes to files, git or sessions through
+DeckTerm. A row holds: when (`created_at`, UTC), who (`actor_user_id`, the person's id; empty
+when nobody was signed in), what (`action`), on what (`resource_type` and `resource_id`),
+allowed or refused (`decision`), why (`reason`, a fixed code), and a small JSON object of
+details (`data_json`). Reading a file, a git status or a folder listing writes no row of its
+own; the gate rows below record that the person was allowed into the folder.
+
+### 7.1 Who reads and exports it
+
+The owner and administrators, in Settings, **Audit trail**, or through the API (both use the
+same gate as the people routes, `requireRole` in `backend/server.ts`; a member gets the same
+refusal, `missing_role`, and the refusal is itself audited as `audit.read` or `audit.export`):
+
+- `GET /api/audit`: the rows newest first, 50 per page by default and at most 200, with a cursor
+  for the next page and filters for a time range (`from` inclusive, `to` exclusive), person,
+  action (an action ending in `.`, such as `git.`, matches every action that starts with
+  it), decision and resource. Each row comes with the person's display name beside the id.
+  Reading writes no row, so paging through the trail does not grow it.
+- `GET /api/audit/export?format=csv` or `format=jsonl`: the same filter as a download, CSV
+  for a spreadsheet (a value that starts with `=`, `+`, `-`, `@`, a tab or a carriage
+  return gets a leading apostrophe, so a spreadsheet shows it as text and never runs it) or JSON
+  Lines for tools (one row per line). At most 50,000 rows per export; the answer's headers say
+  how many rows it holds (`X-DeckTerm-Audit-Rows`), the limit (`X-DeckTerm-Audit-Limit`) and
+  whether the limit left older rows out (`X-DeckTerm-Audit-Limit-Reached: 1`). Each export
+  writes one `audit.export` row: who, the range and filter, the format and how many rows. The
+  export covers the rows that existed when it started, so its own row is not in it.
+
+Code: `backend/services/audit-trail.ts` (reader), `web/audit-trail.js` (screen). Design and the
+next steps (how long rows are kept, tamper evidence): `docs/plans/2026-12-12-audit-trail-design.md`.
+
+### 7.2 What the trail records
+
+The action names in use, grouped. "Change rows" (marked \*) were added by the audit slice of
+12 December 2026; their details are a fixed vocabulary and counts only, never a path, file
+content, commit message, branch or remote name, or another value from the request.
+
+| Area | Actions | Allow and deny? |
+| --- | --- | --- |
+| Folder and terminal gates | `root.use`, `terminal.create`, `terminal.attach`, `terminal.write`, `terminal.manage`, `terminal.end`, `file.access`, `surface.access` | Both. An allow names why: `role_bundle` (owner or administrator), `scoped_grant` (a grant to this person on this folder; added 12 December 2026), `owner` (their own terminal), `granted`, `role_end`, `edge_trusted_tunnel`. |
+| Terminals | `terminal.resume`, `terminal.revoked`, `terminal.operator_attach`, `tmux_server.stop`, `session.reconcile_adopted`, `session.reconcile_denied` | As each happens. |
+| Files | `file.write` (editor save), `file.trash`, `file.trash.restore`, `file.trash.purge`, `files.replace`, `files.search`, `files.tree`, `clipboard.write`, `file.upload`\*, `file.mkdir`\*, `file.rename`\* | A change writes an allow row after it succeeded. `files.replace`, `files.search` and `files.tree` also record their own refusals, `clipboard.write` records refusals only; the folder gate records the rest. |
+| Git | `merge.resolve`, `git.stage`\*, `git.unstage`\*, `git.commit`\*, `git.checkout`\*, `git.branch`\*, `git.stash`\*, `git.discard`\*, `git.push`\*, `git.pull`\*, `git.fetch`\* | Allow after the change; the folder gate records refusals. |
+| People and access | `users.list`, `users.create`, `users.update`, `users.review`, `grants.list`, `grants.create`, `grants.revoke`, `grants.review`, `sessions.list`, `os_mapping.list`, `os_mapping.create`, `os_mapping.suspend`, `os_mapping.reactivate`, `os_mapping.delete`, `root.provision`, `root.provision_skipped`, `root.revoke` | Both. |
+| Sign-in and the owner | `auth.signin`, `auth.signin.suppressed`, `auth.signout`, `auth.sessions.revoke`, `bootstrap.admin.create`, `bootstrap.admin.create.suppressed` | Both. Refusals held back in a burst are counted in one `.suppressed` row. |
+| Setup and the server | `onboarding.apply`, `onboarding.remediate`, `team.trusted_declared`, `policy.admin_see_and_end`, `multiuser.gate`, `broker.version`, `retention.prune` | As each happens. |
+| Tasks and push | `task.create`, `task.start`, `task.judge`, `task.run-checks`, `task.message`, `task.delete`, `push.subscribe`, `push.unsubscribe` | A task's refusals; a task that starts an agent records its terminal as `terminal.create`. `task.run-checks`, `task.message` and `push.subscribe` both; `push.unsubscribe` allow. |
+| The trail itself | `audit.read` (refusals only), `audit.export` | Refusals, and one allow row per export. |
+
+Not recorded: a person's own display settings (`PUT /api/settings`), a task's status change
+(edit, pause, reset), a terminal resize beyond its `terminal.write` gate row, a download (its
+folder gate row only), and anything a person does inside a shell. A shell is a program the person
+runs; DeckTerm records that the terminal was opened, attached and ended, not the commands typed
+in it.
+
+### 7.3 What the trail does not prove
+
+- **It is not tamper-evident yet.** The rows live in the same SQLite file as everything else, so
+  anyone who can write that file (root, the service account, and without per-user isolation any
+  shell DeckTerm starts) can change or delete rows and nothing would show it. A hash chain with
+  a copy outside the database is designed, not built (design note above).
+- **It is kept for ever.** Nothing deletes audit rows today; how long to keep them, and recording
+  a prune in the trail itself, is designed, not built.
+- **It records DeckTerm's decisions, not what a shell did.** Commands typed in a terminal, and
+  files a shell changes, are not in it.
+- **Ids, not proofs of identity.** `actor_user_id` is the id DeckTerm resolved for the request.
+  It is as strong as the sign-in mode (§5): in `cloudflare-tunnel` mode it is a header nobody
+  verified.
+- **No request metadata.** A row has no client address, browser or request id.
 
 ## 8. Residual risks and honest limitations
 
 - The server can read and inject into any terminal (§2). Mitigation is operational: harden the
-  host, restrict admin access, review audit logs.
+  host, restrict admin access, review the audit trail (Settings, Audit trail, or its export, §7.1).
 - SQLite is the trust store; an attacker with the service account's file access can alter
-  grants. Detection through an externally anchored audit chain is planned; until then nothing
-  detects it.
+  grants and audit rows. Detection through a hash chain kept outside the database is designed
+  (§7.3), not built; until then nothing detects it.
 - `cloudflare-tunnel` mode's header trust is a documented single-person convenience; the doctor
   warns when its loopback precondition is violated.
 - Recordings and transcripts must be treated as sensitive, with their own retention.

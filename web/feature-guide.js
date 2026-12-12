@@ -120,6 +120,8 @@
       "Add people and give each member a folder to work in: a member can open terminals only in the folders you give them.",
     "users-isolation":
       "Add people, give each member a folder to work in, and link each person to their Unix account: their shells run under that account.",
+    "audit-trail":
+      "Who was allowed or refused what, newest first. Filter the rows, then export them as CSV for a spreadsheet or JSON Lines for tools.",
   });
 
   // Toolbar action id -> id of the row in keyboard-shortcuts.js that opens it.

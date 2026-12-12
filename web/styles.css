@@ -12261,3 +12261,165 @@ body.touch-input-mode.chrome-mobile .xterm .xterm-helper-textarea {
 #signin-bootstrap-status:empty {
   display: none;
 }
+
+/* ── Audit trail category (audit S5, web/audit-trail.js). Reuses the Users
+   panel's buttons, fields and table; design tokens only. Narrow widths (the
+   phone sheet) show each row as a card. */
+
+.audit-trail-host {
+  width: 100%;
+  container: audit-trail / inline-size;
+}
+
+.audit-trail-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.audit-trail-intro {
+  margin: 0 0 var(--space-3);
+  font: var(--type-caption) var(--font-ui);
+  color: var(--secondary);
+}
+
+.audit-trail-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: var(--space-2) var(--space-3);
+  margin-bottom: var(--space-3);
+  padding: var(--space-3);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.audit-trail-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-2);
+}
+
+.audit-trail-form-actions .users-admin-btn.primary {
+  margin-top: 0;
+}
+
+.audit-trail-export {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+
+.audit-trail-export-label {
+  font: var(--type-caption) var(--font-ui);
+  color: var(--secondary);
+}
+
+.audit-trail-notice {
+  margin: 0 0 var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  font: var(--type-caption) var(--font-ui);
+  color: var(--text);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.audit-trail-empty,
+.audit-trail-end {
+  margin: 0;
+  padding: var(--space-3);
+  font: var(--type-caption) var(--font-ui);
+  color: var(--muted);
+}
+
+.audit-trail-empty {
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.audit-trail-row td {
+  color: var(--text);
+  vertical-align: top;
+}
+
+/* Ids are long and have no spaces; let them wrap inside their cell. */
+.audit-trail-row td[data-label="On what"] {
+  overflow-wrap: anywhere;
+}
+
+.audit-trail-when {
+  white-space: nowrap;
+  color: var(--secondary);
+}
+
+.audit-trail-result.allow {
+  color: var(--done);
+  border: 1px solid var(--done);
+}
+
+.audit-trail-result.deny {
+  color: var(--error);
+  border: 1px solid var(--error);
+}
+
+.audit-trail-more {
+  display: flex;
+  justify-content: center;
+  padding: var(--space-3) 0;
+}
+
+.audit-trail-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.audit-trail-btn:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+/* The Settings window on a desktop is about 600px wide and keeps the table;
+   the phone sheet is narrower and shows cards. */
+@container audit-trail (max-width: 539px) {
+  .audit-trail-table thead {
+    display: none;
+  }
+
+  .audit-trail-table,
+  .audit-trail-table tbody,
+  .audit-trail-table tr,
+  .audit-trail-table td {
+    display: block;
+    width: 100%;
+  }
+
+  .audit-trail-row {
+    padding: var(--space-2) 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .audit-trail-row td {
+    padding: var(--space-1) var(--space-2);
+    border-bottom: 0;
+  }
+
+  .audit-trail-row td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    font: var(--type-micro) var(--font-ui);
+    color: var(--muted);
+  }
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .audit-trail-btn {
+    min-height: 44px;
+    padding: var(--space-2) var(--space-4);
+  }
+}
