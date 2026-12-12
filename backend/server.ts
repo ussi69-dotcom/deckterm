@@ -7388,12 +7388,19 @@ export function createWebApp() {
         ownerSource === "cloudflare_access"
           ? { provider: "cloudflare_access", providerSubject: ownerId }
           : null,
-      // Company sign-in (slice O4): the triple of the signed-in person's
-      // pre-bootstrap session. Only an "oidc" actor carries one, and only
-      // the server-side session makes such an actor (slice O5).
+      // Company sign-in (slice O4): the triple and row id of the signed-in
+      // person's pre-bootstrap session, and the current configuration
+      // fingerprint. Only an "oidc" actor carries them, and only the
+      // server-side session makes such an actor (slice O5). An empty session
+      // id or fingerprint is refused by bootstrapFirstAdmin.
       oidcIdentity:
         ownerSource === "oidc" && actor.issuer && actor.subject
-          ? { issuer: actor.issuer, subject: actor.subject }
+          ? {
+              issuer: actor.issuer,
+              subject: actor.subject,
+              sessionId: actor.sessionId ?? "",
+              fingerprint: oidcSignInConfig?.fingerprint ?? "",
+            }
           : null,
       env: process.env,
     });

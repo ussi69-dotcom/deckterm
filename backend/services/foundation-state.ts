@@ -3128,33 +3128,70 @@ export function userIdentitiesResolveToUser(
   }
 }
 
-/** A live pre-bootstrap session (slice O3: no user yet, not revoked, before
- * its absolute and idle expiry) exists for this company sign-in identity. */
-function hasPendingOidcSession(
+/**
+ * Company sign-in bootstrap input (design 5.3, 6.3): the person's issuer and
+ * "oid:<object id>" subject, the row id of the one server-verified
+ * pre-bootstrap session the request came through, and the current
+ * configuration fingerprint. Slice O5 takes the first three from the session
+ * its getCurrentActor looked up (actor.issuer, actor.subject,
+ * actor.sessionId) and the fingerprint from the server's validated OIDC
+ * configuration (oidcSignInConfig.fingerprint).
+ */
+export type OidcBootstrapIdentity = {
+  issuer: string;
+  subject: string;
+  sessionId: string;
+  fingerprint: string;
+};
+
+const CONFIG_FINGERPRINT = /^[0-9a-f]{64}$/;
+
+/** That one session row is still a live pre-bootstrap session of this
+ * person at `now` (slice O3: same id, no user yet, not revoked, the same
+ * identity, the current configuration fingerprint, before its absolute and
+ * idle expiry). Another live session of the same person does not count. */
+function isLiveBootstrapSession(
   db: Database,
-  identity: { issuer: string; subject: string },
+  identity: OidcBootstrapIdentity,
   now: Date,
 ): boolean {
+  if (
+    typeof identity.sessionId !== "string" ||
+    identity.sessionId === "" ||
+    typeof identity.fingerprint !== "string" ||
+    !CONFIG_FINGERPRINT.test(identity.fingerprint)
+  ) {
+    return false;
+  }
   const nowMs = now.getTime();
   return Boolean(
     db
       .query(
         `SELECT 1 FROM auth_sessions
-         WHERE user_id IS NULL AND revoked_at IS NULL
+         WHERE id = ? AND user_id IS NULL AND revoked_at IS NULL
            AND provider = 'oidc' AND issuer = ? AND subject = ?
-           AND expires_at > ? AND idle_expires_at > ?
-         LIMIT 1`,
+           AND config_fingerprint = ?
+           AND expires_at > ? AND idle_expires_at > ?`,
       )
-      .get(identity.issuer, identity.subject, nowMs, nowMs),
+      .get(
+        identity.sessionId,
+        identity.issuer,
+        identity.subject,
+        identity.fingerprint,
+        nowMs,
+        nowMs,
+      ),
   );
 }
 
 /** Company sign-in bootstrap refusals checked before the token is read
  * (design 6.3): never by e-mail, only a signed-in person with the configured
- * issuer and an oid: subject who has a live pre-bootstrap session. */
+ * issuer and an oid: subject, coming through one live pre-bootstrap session
+ * of the current configuration (a missing session id or fingerprint is a
+ * refusal). */
 function refuseOidcBootstrap(
   state: FoundationState,
-  identity: { issuer: string; subject: string } | null | undefined,
+  identity: OidcBootstrapIdentity | null | undefined,
   env: FoundationEnv,
   now: Date,
 ): { ok: false; status: 400 | 403; error: string } | null {
@@ -3178,7 +3215,7 @@ function refuseOidcBootstrap(
   if (!isAcceptedOidcTriple(identity, env)) {
     return { ok: false, status: 400, error: "Invalid company sign-in identity" };
   }
-  if (!hasPendingOidcSession(state.db, identity, now)) {
+  if (!isLiveBootstrapSession(state.db, identity, now)) {
     return {
       ok: false,
       status: 403,
@@ -3190,8 +3227,10 @@ function refuseOidcBootstrap(
 
 /**
  * The company sign-in owner (design 5.3, 6.3), after the token was checked
- * and used up. One immediate transaction: re-checks that there is still no
- * owner and that the person's pre-bootstrap session is still live, writes the
+ * and used up. One immediate transaction reads the clock again (the token
+ * work took time), re-checks that there is still no owner and that the very
+ * session the request came through is still a live pre-bootstrap session of
+ * the current configuration at that moment, writes the
  * owner with a new opaque user_<hex> id and the full ('oidc', issuer,
  * 'oid:<object id>') identity, and revokes every pre-bootstrap session: the
  * person's own with reason "rotated" (slice O5 gives them a fresh session as
@@ -3203,29 +3242,32 @@ function finishOidcBootstrap({
   identity,
   email,
   bootstrapMode,
-  now,
+  clock,
 }: {
   state: FoundationState;
-  identity: { issuer: string; subject: string };
+  identity: OidcBootstrapIdentity;
   email: string;
   bootstrapMode: FoundationBootstrapStatus["mode"];
-  now: Date;
+  clock: () => Date;
 }):
   | { ok: true; user: { id: string; email: string } }
   | { ok: false; status: 403 | 409; error: string } {
   const db = state.db;
-  const timestamp = isoDate(now);
-  const nowMs = now.getTime();
   const displayEmail = email || null;
   const rotated: AuthSessionRevokeReason = "rotated";
   const endedByBootstrap: AuthSessionRevokeReason = "bootstrap_complete";
   const run = db.transaction(():
     | { ok: true; user: { id: string; email: string } }
     | { ok: false; status: 403 | 409; error: string } => {
+    // The time at this moment, inside the write lock, not at the request's
+    // start: the session may have ended while the token was read.
+    const now = clock();
+    const timestamp = isoDate(now);
+    const nowMs = now.getTime();
     if (foundationHasOwner(db)) {
       return { ok: false, status: 409, error: "Bootstrap already complete" };
     }
-    if (!hasPendingOidcSession(db, identity, now)) {
+    if (!isLiveBootstrapSession(db, identity, now)) {
       return {
         ok: false,
         status: 403,
@@ -3313,6 +3355,7 @@ export async function bootstrapFirstAdmin({
   oidcIdentity,
   env = process.env,
   now = new Date(),
+  clock = () => new Date(),
 }: {
   state: FoundationState;
   stateDir: string;
@@ -3323,11 +3366,16 @@ export async function bootstrapFirstAdmin({
     provider: string;
     providerSubject: string;
   } | null;
-  /** Company sign-in (design 6.3): the signed-in person's issuer and
-   * "oid:<object id>" subject, from their pre-bootstrap session. */
-  oidcIdentity?: { issuer: string; subject: string } | null;
+  /** Company sign-in (design 6.3): the signed-in person's identity, the
+   * row id of their pre-bootstrap session and the current configuration
+   * fingerprint (see OidcBootstrapIdentity). */
+  oidcIdentity?: OidcBootstrapIdentity | null;
   env?: FoundationEnv;
+  /** The time at entry: the first checks and the token expiry use it. */
   now?: Date;
+  /** Read again inside the company sign-in write transaction (tests pass a
+   * clock that moves). */
+  clock?: () => Date;
 }): Promise<
   | { ok: true; user: { id: string; email: string } }
   | { ok: false; status: 400 | 403 | 409 | 410; error: string }
@@ -3429,7 +3477,7 @@ export async function bootstrapFirstAdmin({
       identity: oidcIdentity,
       email: actorEmail,
       bootstrapMode,
-      now,
+      clock,
     });
   }
 

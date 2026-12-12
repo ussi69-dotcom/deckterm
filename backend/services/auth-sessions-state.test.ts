@@ -533,3 +533,21 @@ test("sweepExpired keeps live and recently ended sessions and removes expired tr
   expect(consumeLoginTransaction(db, newTx.handle, { now, fingerprint: FP }).ok).toBe(true);
   db.close();
 });
+
+// Review R2 (A1): one rule for the subject everywhere, isOidcObjectIdSubject
+// (foundation-actors.ts): "oid:" plus a lower-case GUID.
+test("createSession refuses a subject that is not oid:<lower-case GUID> and leaves no row", () => {
+  const db = freshDb();
+  const guid = "abcdef12-3456-4789-8abc-def123456789";
+  addPerson(db, "user_r2a1", guid);
+  for (const subject of ["oid:xyz", `oid:${guid.toUpperCase()}`, guid, `sub:${guid}`, `oid:${guid} `]) {
+    for (const userId of [null, "user_r2a1"]) {
+      expect(
+        signIn(db, userId, { provider: "oidc", issuer: ISSUER, subject }),
+      ).toEqual({ ok: false, reason: "identity_invalid" });
+    }
+  }
+  expect(db.query("SELECT count(*) AS n FROM auth_sessions").get()).toEqual({ n: 0 });
+  // The proper form still works (a person exists, so with that person).
+  expect(signIn(db, "user_r2a1", { provider: "oidc", issuer: ISSUER, subject: `oid:${guid}` }).ok).toBe(true);
+});

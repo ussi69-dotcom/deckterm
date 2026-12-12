@@ -100,6 +100,15 @@ function pendingSession(db: Database, oid: string, email: string) {
   return created;
 }
 
+/** The row id of this person's newest session: the one the request comes
+ * through (review R2: bootstrap is tied to one concrete session). */
+function newestSessionId(db: Database, oid: string): string {
+  const row = db
+    .query("SELECT id FROM auth_sessions WHERE subject = ? ORDER BY rowid DESC LIMIT 1")
+    .get(`oid:${oid}`) as { id: string } | null;
+  return row?.id ?? "asess_none";
+}
+
 function bootstrapAs(
   state: FoundationState,
   stateDir: string,
@@ -113,7 +122,12 @@ function bootstrapAs(
     actorUserId: "oidc_pending_1",
     actorEmail: "person-a@example.test",
     token,
-    oidcIdentity: { issuer: ISSUER, subject: `oid:${oid}` },
+    oidcIdentity: {
+      issuer: ISSUER,
+      subject: `oid:${oid}`,
+      sessionId: newestSessionId(state.db, oid),
+      fingerprint: FINGERPRINT,
+    },
     env: OIDC_ENV,
     now: new Date(),
     ...extra,
@@ -320,8 +334,22 @@ test("in OIDC mode, bootstrap needs a signed-in person with a live pre-bootstrap
     // No pre-bootstrap session for this person.
     {},
     // A foreign issuer, an unprefixed subject.
-    { oidcIdentity: { issuer: ISSUER.replace("c0de", "beef"), subject: `oid:${OID_A}` } },
-    { oidcIdentity: { issuer: ISSUER, subject: OID_A } },
+    {
+      oidcIdentity: {
+        issuer: ISSUER.replace("c0de", "beef"),
+        subject: `oid:${OID_A}`,
+        sessionId: "asess_none",
+        fingerprint: FINGERPRINT,
+      },
+    },
+    {
+      oidcIdentity: {
+        issuer: ISSUER,
+        subject: OID_A,
+        sessionId: "asess_none",
+        fingerprint: FINGERPRINT,
+      },
+    },
   ];
   for (const extra of attempts) {
     const result = await bootstrapAs(state, stateDir, OID_A, token, extra);
@@ -351,5 +379,101 @@ test("in OIDC mode, bootstrap needs a signed-in person with a live pre-bootstrap
 
   // With the live session and the right token it works.
   expect((await bootstrapAs(state, stateDir, OID_A, token)).ok).toBe(true);
+  state.db.close();
+});
+
+// ---------------------------------------------------------------------
+// Review R2 (B1, B2): bootstrap is tied to the one session the request came
+// through, of the current configuration, live at the moment of the write.
+// ---------------------------------------------------------------------
+
+function identityFor(oid: string, sessionId: string, fingerprint = FINGERPRINT) {
+  return { issuer: ISSUER, subject: `oid:${oid}`, sessionId, fingerprint };
+}
+
+function isLive(db: Database, sessionId: string): boolean {
+  const row = db
+    .query("SELECT revoked_at FROM auth_sessions WHERE id = ?")
+    .get(sessionId) as { revoked_at: number | null } | null;
+  return row !== null && row.revoked_at === null;
+}
+
+test("R2-B1: the request's session S1 is revoked after the first check while S2 of the same person is live: refused, no owner, and the token is already used up (recorded decision)", async () => {
+  const { state, stateDir } = await freshState();
+  const s1 = pendingSession(state.db, OID_A, "person-a@example.test");
+  const s2 = pendingSession(state.db, OID_A, "person-a@example.test");
+  const result = await bootstrapAs(state, stateDir, OID_A, await readToken(stateDir), {
+    oidcIdentity: identityFor(OID_A, s1.session.id),
+    // The clock is read inside the final transaction; this one first revokes
+    // S1 there, as a sign-out between the token check and the write would.
+    clock: () => {
+      state.db
+        .query("UPDATE auth_sessions SET revoked_at = ?, revoke_reason = 'signed_out' WHERE id = ?")
+        .run(Date.now(), s1.session.id);
+      return new Date();
+    },
+  });
+  expect(result).toMatchObject({ ok: false, status: 403 });
+  expect(foundationHasOwner(state.db)).toBe(false);
+  expect(state.bootstrap.bootstrapped).toBe(false);
+  expect(state.db.query("SELECT count(*) AS n FROM auth_identities").get()).toEqual({ n: 0 });
+  // S2 was not used and is not touched.
+  expect(isLive(state.db, s2.session.id)).toBe(true);
+  // The token was checked and removed before the write: a new one is needed
+  // (scripts/setup-token.ts). This is the recorded decision.
+  await expect(stat(join(stateDir, "bootstrap-token"))).rejects.toThrow();
+  state.db.close();
+});
+
+test("R2-B1: a session of another configuration, another person's session, or a missing session id or fingerprint is refused before the token is read", async () => {
+  const { state, stateDir } = await freshState();
+  const token = await readToken(stateDir);
+  const foreign = createSession(state.db, {
+    userId: null,
+    identity: { provider: "oidc", issuer: ISSUER, subject: `oid:${OID_A}` },
+    fingerprint: "b".repeat(64),
+    now: new Date(),
+  });
+  if (!foreign.ok) throw new Error(foreign.reason);
+  const otherPerson = pendingSession(state.db, OID_B, "person-b@example.test");
+  const before = snapshot(state.db);
+  for (const identity of [
+    identityFor(OID_A, foreign.session.id),
+    identityFor(OID_A, foreign.session.id, "b".repeat(64).replace(/^b/, "c")),
+    identityFor(OID_A, otherPerson.session.id),
+    identityFor(OID_A, ""),
+    identityFor(OID_A, foreign.session.id, ""),
+  ]) {
+    const result = await bootstrapAs(state, stateDir, OID_A, token, { oidcIdentity: identity });
+    expect(result).toMatchObject({ ok: false, status: 403 });
+    expect(snapshot(state.db)).toEqual(before);
+    expect(await readToken(stateDir)).toBe(token);
+  }
+  // The same session presented with its own configuration's fingerprint is
+  // accepted (it is a live pre-bootstrap session of that configuration).
+  const accepted = await bootstrapAs(state, stateDir, OID_A, token, {
+    oidcIdentity: identityFor(OID_A, foreign.session.id, "b".repeat(64)),
+  });
+  expect(accepted.ok).toBe(true);
+  state.db.close();
+});
+
+test("R2-B2: the clock passes the session's expiry between the first check and the write: refused, no owner (the token is used up)", async () => {
+  const { state, stateDir } = await freshState();
+  const s1 = pendingSession(state.db, OID_A, "person-a@example.test");
+  const expiresAt = (
+    state.db.query("SELECT expires_at FROM auth_sessions WHERE id = ?").get(s1.session.id) as {
+      expires_at: number;
+    }
+  ).expires_at;
+  const result = await bootstrapAs(state, stateDir, OID_A, await readToken(stateDir), {
+    oidcIdentity: identityFor(OID_A, s1.session.id),
+    now: new Date(),
+    clock: () => new Date(Number(expiresAt) + 1),
+  });
+  expect(result).toMatchObject({ ok: false, status: 403 });
+  expect(foundationHasOwner(state.db)).toBe(false);
+  expect(state.db.query("SELECT count(*) AS n FROM users").get()).toEqual({ n: 0 });
+  await expect(stat(join(stateDir, "bootstrap-token"))).rejects.toThrow();
   state.db.close();
 });

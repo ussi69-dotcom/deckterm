@@ -206,3 +206,72 @@ test("refuses a state folder that does not exist, and does not create it", async
   expect(run.stderr).toContain("DECKTERM_STATE_DIR");
   await expect(stat(stateDir)).rejects.toMatchObject({ code: "ENOENT" });
 });
+
+// Review R2 (A2): a partly restored database still gets what can be ended,
+// but the run is not reported as a success.
+function readTable(stateDir: string, sql: string) {
+  const db = new Database(join(stateDir, "deckterm.db"), { readonly: true });
+  try {
+    return db.query(sql).all() as Array<Record<string, unknown>>;
+  } finally {
+    db.close();
+  }
+}
+
+function dropTable(stateDir: string, table: string) {
+  const db = new Database(join(stateDir, "deckterm.db"));
+  try {
+    db.exec(`DROP TABLE ${table}`);
+  } finally {
+    db.close();
+  }
+}
+
+test("only auth_sessions present: both live sessions are revoked, the audit row says incomplete, exit 1", async () => {
+  const { stateDir, handles } = await seededStateDir();
+  dropTable(stateDir, "oidc_login_transactions");
+  const run = await runTool(stateDir);
+  expect(run.exitCode).toBe(1);
+  expect(run.stdout).toContain("Revoked 2 sign-in session(s) and removed 0 sign-in(s) in progress.");
+  expect(run.stderr).toContain("the database is incomplete");
+  expect(run.stderr).toContain("oidc_login_transactions");
+  const hashes = readTable(stateDir, "SELECT handle_hash FROM auth_sessions").map((row) => row.handle_hash as string);
+  expect([...handles, ...hashes].some((value) => run.output.includes(value))).toBe(false);
+  const sessions = readTable(stateDir, "SELECT revoked_at, revoke_reason FROM auth_sessions ORDER BY rowid");
+  expect(sessions.map((row) => row.revoke_reason)).toEqual(["signed_out", "command_line", "command_line"]);
+  const audits = readTable(
+    stateDir,
+    "SELECT decision, reason, data_json FROM audit_events WHERE action = 'auth.sessions.revoke_all'",
+  );
+  expect(audits).toHaveLength(1);
+  expect(audits[0].reason).toBe("database_incomplete");
+  expect(JSON.parse(audits[0].data_json as string)).toEqual({
+    sessionsRevoked: 2,
+    loginTransactionsDeleted: 0,
+    source: "scripts/auth-sessions-revoke.ts",
+    databaseIncomplete: true,
+    missingTable: "oidc_login_transactions",
+  });
+});
+
+test("only oidc_login_transactions present: the sign-ins in progress are deleted, exit 1", async () => {
+  const { stateDir } = await seededStateDir();
+  dropTable(stateDir, "auth_sessions");
+  const run = await runTool(stateDir);
+  expect(run.exitCode).toBe(1);
+  expect(run.stdout).toContain("Revoked 0 sign-in session(s) and removed 1 sign-in(s) in progress.");
+  expect(run.stderr).toContain("auth_sessions");
+  expect(readTable(stateDir, "SELECT COUNT(*) AS n FROM oidc_login_transactions")).toEqual([{ n: 0 }]);
+  const audits = readTable(
+    stateDir,
+    "SELECT reason, data_json FROM audit_events WHERE action = 'auth.sessions.revoke_all'",
+  );
+  expect(audits).toHaveLength(1);
+  expect(audits[0].reason).toBe("database_incomplete");
+  expect(JSON.parse(audits[0].data_json as string)).toMatchObject({
+    sessionsRevoked: 0,
+    loginTransactionsDeleted: 1,
+    databaseIncomplete: true,
+    missingTable: "auth_sessions",
+  });
+});

@@ -32,6 +32,7 @@
 
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import { isOidcObjectIdSubject } from "./foundation-actors";
 import { foundationHasOwner } from "./foundation-state";
 import { OIDC_SESSION_DEFAULTS } from "./oidc-config";
 
@@ -316,8 +317,7 @@ export function createSession(
     provider !== "oidc" ||
     typeof issuer !== "string" ||
     issuer === "" ||
-    typeof subject !== "string" ||
-    !/^oid:\S+$/.test(subject) ||
+    !isOidcObjectIdSubject(subject) ||
     (input.userId !== null &&
       (typeof input.userId !== "string" || input.userId === ""))
   ) {

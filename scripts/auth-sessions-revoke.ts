@@ -14,6 +14,11 @@
 //
 // Refusals (exit 1): the state folder or its database is missing or unsafe;
 // a server holds the lock. Usage errors exit 2.
+//
+// A partly restored database (review R2): when only one of the two sign-in
+// tables exists, it still ends what it can (revokes the sessions, or deletes
+// the sign-ins in progress), says which table is missing, records the
+// incomplete database in the audit row, and exits 1.
 import { Database } from "bun:sqlite";
 import { lstat } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -83,30 +88,61 @@ try {
   fail((err as Error).message);
 }
 
+let incomplete = false;
 try {
   const db = new Database(dbPath);
   try {
     db.exec("PRAGMA busy_timeout = 5000");
-    const hasTables =
+    const present = new Set(
       (
         db
           .query(
-            "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('auth_sessions', 'oidc_login_transactions')",
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('auth_sessions', 'oidc_login_transactions')",
           )
-          .get() as { n: number }
-      ).n === 2;
+          .all() as Array<{ name: string }>
+      ).map((row) => row.name),
+    );
+    const hasSessions = present.has("auth_sessions");
+    const hasTransactions = present.has("oidc_login_transactions");
+    // Exactly one of the two: a partly restored database. Both missing is a
+    // database from before the sign-in tables, with no session to revoke.
+    const missingTable =
+      hasSessions === hasTransactions
+        ? null
+        : hasSessions
+          ? "oidc_login_transactions"
+          : "auth_sessions";
     const now = new Date();
     const counts = db.transaction(() => {
-      // A database from before the sign-in tables has no session to revoke.
-      const result = hasTables
-        ? revokeAllSessions(db, { now, reason: "command_line" })
-        : { sessionsRevoked: 0, loginTransactionsDeleted: 0 };
+      let result: { sessionsRevoked: number; loginTransactionsDeleted: number };
+      if (hasSessions && hasTransactions) {
+        result = revokeAllSessions(db, { now, reason: "command_line" });
+      } else {
+        // End what exists, as revokeAllSessions does for each table.
+        result = {
+          sessionsRevoked: hasSessions
+            ? db
+                .query(
+                  `UPDATE auth_sessions SET revoked_at = ?, revoke_reason = 'command_line'
+                   WHERE revoked_at IS NULL`,
+                )
+                .run(now.getTime()).changes
+            : 0,
+          loginTransactionsDeleted: hasTransactions
+            ? db.query("DELETE FROM oidc_login_transactions").run().changes
+            : 0,
+        };
+      }
       writeAuditEvent(db, {
         action: "auth.sessions.revoke_all",
         resourceType: "auth_session",
         decision: "allow",
-        reason: "command_line",
-        data: { ...result, source: "scripts/auth-sessions-revoke.ts" },
+        reason: missingTable ? "database_incomplete" : "command_line",
+        data: {
+          ...result,
+          source: "scripts/auth-sessions-revoke.ts",
+          ...(missingTable ? { databaseIncomplete: true, missingTable } : {}),
+        },
         now,
       });
       return result;
@@ -117,9 +153,16 @@ try {
         "One audit row written (auth.sessions.revoke_all).",
       ].join("\n"),
     );
+    if (missingTable) {
+      console.error(
+        `auth-sessions-revoke: the database is incomplete: the table ${missingTable} is missing (a partly restored database?). What exists was ended as counted above; restore the database fully before starting the service.`,
+      );
+      incomplete = true;
+    }
   } finally {
     db.close();
   }
 } finally {
   lease.release();
 }
+if (incomplete) process.exit(1);

@@ -19,6 +19,13 @@ export type DeckTermActor = {
    */
   issuer?: string;
   subject?: string;
+  /**
+   * Company sign-in only: the row id of the server-side session this request
+   * came through (slice O5 sets it from lookupSession's session.id in
+   * getCurrentActor, slice O6 in the WebSocket upgrade). Bootstrap is tied to
+   * this one session. Unset for every other source.
+   */
+  sessionId?: string;
 };
 
 /** The claim kind in an OIDC subject (design 6.1): version 1 uses Entra's
