@@ -384,3 +384,17 @@ Slices 1-5 are independent of 6-14 except that 3 needs 2's `tokenExpiresAt`, 5 b
   reads the mode there) and is refused after this slice. The release driver's trial start refuses it before the
   switch, so the old release keeps running; a server updated by hand must run the check before its restart (slice
   13). Only start-up uses the check so far; the two doctors move to it in slice 5.
+- **Slices 3 and 4, 11 December 2026** (`5abd97e`). Delivered together before this record existed: the empty
+  workspace shows the two-step setup card, and every refusal that used a browser alert raises one toast with the
+  reason and the fixing action. The card's expiry and renewal command came with slice 2.
+- **Slice 2, 12 December 2026.** Built as written, with these differences. `tokenExpiresAt` is not stored: the status
+  answer and the start-up line read it from the token file's time on each call, so a renewal shows at once. Start-up
+  in `env_admin` mode removes a token file left over from token mode (an unused secret, and the sign the command
+  uses to tell that a running server takes no token). A link or a folder at the token path is refused. The command
+  needs an initialised state folder, and while a server runs it writes only when that server keeps a token file;
+  otherwise it asks for a restart. The log and the command print UTC times; the page shows local time. The
+  first-run card (`web/workspace-launcher.js`) shows the expiry and the renewal command, and asks for a new token
+  once the time has passed. One independent review (Codex, text only): no P1; three P2s fixed (a setup request that
+  had opened the old file refuses after a renewal instead of using up the new one, with a test that forces that
+  order; the command checks for an owner again after writing; the command says when its expiry assumes the default
+  lifetime).

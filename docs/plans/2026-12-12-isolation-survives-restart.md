@@ -284,3 +284,16 @@ does not change, because it runs with isolation off.
    adding people is enough to stop the problem growing.
 7. **Q7. Name the server scope per DeckTerm instance so two instances can share a machine?** Recommended: not now.
    Document one isolation instance per machine; revisit when the broker protocol next changes for another reason.
+
+## Delivery record
+
+- **Slice I2, 12 December 2026.** Built as written, with these differences. A third test file,
+  `backend/broker-version-startup.test.ts`, runs the real entry point with a stand-in `sudo` and broker, so the
+  start-up path is proven without root. The refusal prints as plain lines, like a configuration refusal, through its
+  own error class. The doctor line reports what start-up found and does not call the broker again. A file that either
+  side could not hash counts as differing: a warning, never a refusal. The start-up broker calls have a 10 second
+  limit. Consequence for a server with isolation on: this release needs protocol 2 and a broker installed before it
+  counts as protocol 1, so run `scripts/broker/install-broker.sh` again as root BEFORE the server moves to this
+  release (the new broker still answers older servers with `ok`). No server runs with isolation on today. One
+  independent review (Codex, text only): no P1; the new Alice-and-Bob case now restores the broker after a failed
+  install too. That case needs root and runs only in CI.

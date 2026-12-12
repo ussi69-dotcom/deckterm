@@ -16,6 +16,10 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { Harness, PERSONAS, type BootMode } from "./harness.ts";
 
 const ALICE_HOME = "/home/dtalice";
@@ -764,5 +768,42 @@ describe("negative boots", () => {
       DECKTERM_BOOTSTRAP_ADMIN_EMAIL: "",
     });
     expect(log).toContain("no_owner");
+  });
+
+  test("isolation with a protocol-1 broker refuses (broker_too_old)", async () => {
+    // Isolation plan slice I2 (M13). Install a copy of this release's broker
+    // that reports protocol 1 over the installed one, boot, then put this
+    // release's broker back (run.sh installed exactly that file).
+    const installed = "/usr/local/lib/deckterm/deckterm-broker";
+    const release = resolve(import.meta.dir, "../broker/deckterm-broker");
+    const source = readFileSync(release, "utf8");
+    const protocolOne = source.replace(/^PROTOCOL = \d+$/m, "PROTOCOL = 1");
+    expect(protocolOne).not.toBe(source);
+    expect(protocolOne).toMatch(/^COMPATIBLE_FROM = 1$/m);
+    const dir = mkdtempSync(join(tmpdir(), "dk-broker-p1-"));
+    const copy = join(dir, "deckterm-broker");
+    writeFileSync(copy, protocolOne);
+    const install = (from: string) =>
+      execFileSync(
+        "sudo",
+        ["-n", "install", "-o", "root", "-g", "root", "-m", "0755", from, installed],
+        { stdio: "ignore" },
+      );
+    try {
+      // Inside the try: a failed install may already have changed the file.
+      install(copy);
+      const answer = execFileSync("sudo", ["-n", installed, "check", "--json"], {
+        encoding: "utf8",
+      });
+      expect(JSON.parse(answer).protocol).toBe(1);
+      const log = await h.expectBootFailure({});
+      expect(log).toContain("broker_too_old");
+      expect(log).toContain("scripts/broker/install-broker.sh");
+      // The broker refusal comes before the multi-user gate.
+      expect(log).not.toContain("no_owner");
+    } finally {
+      install(release);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

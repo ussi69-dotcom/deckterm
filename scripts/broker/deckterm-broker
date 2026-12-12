@@ -9,7 +9,8 @@
 #          --profile pty|tmux [--cols N --rows M] [-- <profile-args…>]
 #   exec   … (same, non-PTY; stdout/stderr piped to the caller)
 #   kill   --session <id> | --tmux-server --uid <n>
-#   check                       (health probe: perms/config/systemd, rc 0/1)
+#   check [--json]              (health probe: perms/config/systemd, rc 0/1;
+#                               --json adds the protocol and file hashes)
 #   __drop --token <key>        (internal re-exec stage; NOT for direct use)
 #
 # The broker NEVER trusts caller argv for the privileged action: spawn/exec
@@ -22,6 +23,7 @@ import argparse
 import ctypes
 import fcntl
 import grp
+import hashlib
 import json
 import os
 import pwd
@@ -36,6 +38,19 @@ import time
 
 SELF_PATH = "/usr/local/lib/deckterm/deckterm-broker"
 CONFIG_PATH = "/etc/deckterm/broker.json"
+
+# Version handshake (isolation plan slice I2, audit M13). PROTOCOL is the
+# protocol this broker speaks; COMPATIBLE_FROM is the oldest protocol a server
+# may still require of it. A server starts under isolation only when
+# COMPATIBLE_FROM <= its required protocol <= PROTOCOL. A broker without these
+# constants answers only plain `check` with `ok`, which counts as protocol 1.
+PROTOCOL = 2
+COMPATIBLE_FROM = 1
+
+# The installed files `check --json` hashes: fixed names in the folder of
+# SELF_PATH, where install-broker.sh puts them. broker.json is not hashed
+# because the installer rewrites it.
+INSTALLED_FILES = ("deckterm-broker", "deckterm-capture", "deckterm-fs-helper")
 
 # Absolute tool paths — a root privilege-boundary must NOT depend on sudo's
 # secure_path/env_reset for the executables it invokes (Codex #1). Overridable
@@ -1459,7 +1474,42 @@ def do_kill(cfg, args):
     return 0 if rc == 0 else 0  # stop of an already-gone unit is not an error
 
 
-def do_check(cfg):
+def _installed_file_sha256(name):
+    """sha256 (hex) of one installed file in the broker's own folder, or None
+    when it is missing or not a regular file. `name` is one of the fixed
+    INSTALLED_FILES, never caller input. A symbolic link is never followed
+    (lstat first, then O_NOFOLLOW), and nothing that is not a regular file (a
+    fifo, a device, a folder) is read; O_NONBLOCK keeps a fifo swapped in
+    between the two steps from blocking the open."""
+    path = os.path.join(os.path.dirname(SELF_PATH), name)
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+            return None
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def do_check(cfg, as_json=False):
     # Packaging already asserted in main(); verify systemd + config reachability.
     # Absolute paths only (Codex #1) — no PATH search.
     if not os.access(systemd_run_path(cfg), os.X_OK):
@@ -1471,6 +1521,20 @@ def do_check(cfg):
     except (KeyError, ValueError):
         die("config missing/invalid service_uid", code=1)
     _registry_ready(cfg)
+    if as_json:
+        # Same checks as plain `check`; the answer adds only facts about this
+        # installation (constants, the root-written config's namespace, hashes
+        # of the installed files), nothing about the caller.
+        report = {
+            "ok": True,
+            "protocol": PROTOCOL,
+            "compatible_from": COMPATIBLE_FROM,
+            "namespace": str(cfg.get("namespace", "")),
+            "files": {name: _installed_file_sha256(name) for name in INSTALLED_FILES},
+        }
+        sys.stdout.write(json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n")
+        return 0
+    # Older DeckTerm server code reads exactly this line.
     sys.stdout.write("ok\n")
     return 0
 
@@ -1497,7 +1561,8 @@ def build_parser():
     k.add_argument("--tmux-server", dest="tmux_server", action="store_true")
     k.add_argument("--uid", type=int)
 
-    sub.add_parser("check", add_help=False)
+    c = sub.add_parser("check", add_help=False)
+    c.add_argument("--json", action="store_true")
 
     dr = sub.add_parser("__drop", add_help=False)
     dr.add_argument("--token", required=True)
@@ -1528,7 +1593,7 @@ def main(argv):
     if args.verb == "kill":
         return do_kill(_CONFIG, args)
     if args.verb == "check":
-        return do_check(_CONFIG)
+        return do_check(_CONFIG, as_json=args.json)
     die("unknown verb")
 
 

@@ -1,4 +1,7 @@
 import type { Subprocess } from "bun";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { sanitizeTerminalEnv } from "./terminal-env";
 
 /**
@@ -206,4 +209,292 @@ export async function brokerCheck(
   } catch {
     return false;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Version handshake (isolation plan slice I2, audit M13;
+// docs/plans/2026-12-12-isolation-survives-restart-design.md section 5.2).
+// Under isolation, start-up asks the installed broker `check --json` for the
+// protocol it speaks and the oldest protocol it still serves, and compares
+// the installed files with this release's own scripts/broker copies. A broker
+// from before the handshake has no `--json` and answers plain `check` with
+// `ok`; it counts as protocol 1.
+// ---------------------------------------------------------------------------
+
+/** The broker protocol this server needs. Slice I4 raises the broker to 3;
+ *  from slice I7 on the server requires 3. */
+export const REQUIRED_BROKER_PROTOCOL = 2;
+
+/** The installed files the broker hashes (broker.json is rewritten by the
+ *  installer and never compared). Same list as INSTALLED_FILES in the broker. */
+export const BROKER_INSTALLED_FILES = [
+  "deckterm-broker",
+  "deckterm-capture",
+  "deckterm-fs-helper",
+] as const;
+
+const RELEASE_BROKER_DIR = resolve(import.meta.dir, "../../scripts/broker");
+const BROKER_INSTALLER = "scripts/broker/install-broker.sh";
+const BROKER_CHECK_TIMEOUT_MS = 10_000;
+
+export type BrokerCheckReport = {
+  protocol: number;
+  compatibleFrom: number;
+  /** The broker configuration's namespace; null for an old broker. */
+  namespace: string | null;
+  /** sha256 per installed file (null: the broker could not hash it); null as
+   *  a whole for an old broker that only says `ok`. */
+  files: Record<string, string | null> | null;
+};
+
+export type BrokerCompatibility =
+  | { decision: "start" }
+  | { decision: "start_warn"; reason: "files_differ"; differing: string[] }
+  | { decision: "refuse"; reason: "broker_too_old" | "broker_too_new" };
+
+export type BrokerHandshakeResult = {
+  report: BrokerCheckReport;
+  required: number;
+  compatibility: BrokerCompatibility;
+};
+
+function isProtocolNumber(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 1;
+}
+
+/**
+ * Reads the broker's answer to `check --json`, or to plain `check` (exactly
+ * `ok`: protocol 1). Anything else is null: not a usable answer.
+ */
+export function parseBrokerCheckOutput(stdout: string): BrokerCheckReport | null {
+  const text = stdout.trim();
+  if (text === "ok") {
+    return { protocol: 1, compatibleFrom: 1, namespace: null, files: null };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const body = parsed as Record<string, unknown>;
+  if (
+    body.ok !== true ||
+    !isProtocolNumber(body.protocol) ||
+    !isProtocolNumber(body.compatible_from)
+  ) {
+    return null;
+  }
+  let files: Record<string, string | null> | null = null;
+  if (body.files && typeof body.files === "object" && !Array.isArray(body.files)) {
+    files = {};
+    for (const [name, hash] of Object.entries(body.files as Record<string, unknown>)) {
+      files[name] =
+        typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash) ? hash : null;
+    }
+  }
+  return {
+    protocol: body.protocol,
+    compatibleFrom: body.compatible_from,
+    namespace: typeof body.namespace === "string" ? body.namespace : null,
+    files,
+  };
+}
+
+type BrokerCheckRunner = (
+  args: string[],
+  env: Record<string, string | undefined>,
+) => Promise<{ code: number; stdout: string }>;
+
+async function runBrokerCheckCommand(
+  args: string[],
+  env: Record<string, string | undefined>,
+): Promise<{ code: number; stdout: string }> {
+  try {
+    const proc = Bun.spawn(["sudo", "-n", resolveBrokerPath(env), ...args], {
+      stdout: "pipe",
+      stderr: "ignore",
+      stdin: "ignore",
+      env: sanitizeTerminalEnv(process.env),
+    });
+    const timer = setTimeout(() => {
+      try {
+        proc.kill();
+      } catch {
+        // already gone
+      }
+    }, BROKER_CHECK_TIMEOUT_MS);
+    try {
+      const [stdout, code] = await Promise.all([
+        new Response(proc.stdout).text(),
+        proc.exited,
+      ]);
+      return { code, stdout };
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return { code: -1, stdout: "" };
+  }
+}
+
+/**
+ * The broker's self-check with its version: `check --json` first; when that
+ * fails (an old broker refuses the flag), plain `check`, which must print
+ * exactly `ok`. Null when the broker fails both, as `brokerCheck` is false.
+ */
+export async function brokerCheckDetailed(
+  env: Record<string, string | undefined> = process.env,
+  run: BrokerCheckRunner = runBrokerCheckCommand,
+): Promise<BrokerCheckReport | null> {
+  const detailed = await run(["check", "--json"], env);
+  if (detailed.code === 0) return parseBrokerCheckOutput(detailed.stdout);
+  const plain = await run(["check"], env);
+  if (plain.code === 0 && plain.stdout.trim() === "ok") {
+    return parseBrokerCheckOutput(plain.stdout);
+  }
+  return null;
+}
+
+/**
+ * The handshake decision. Pure. The protocol decides first: too old when the
+ * broker speaks less than `required`, too new when it no longer serves
+ * `required`. Inside the range, a file whose hash differs from this
+ * release's copy, or that either side could not hash, is a warning only.
+ */
+export function decideBrokerCompatibility(
+  report: BrokerCheckReport,
+  required: number,
+  releaseFiles: Record<string, string | null>,
+): BrokerCompatibility {
+  if (report.protocol < required) {
+    return { decision: "refuse", reason: "broker_too_old" };
+  }
+  if (report.compatibleFrom > required) {
+    return { decision: "refuse", reason: "broker_too_new" };
+  }
+  const differing = BROKER_INSTALLED_FILES.filter((name) => {
+    const ours = releaseFiles[name] ?? null;
+    const theirs = report.files?.[name] ?? null;
+    return ours === null || theirs === null || ours !== theirs;
+  });
+  if (differing.length > 0) {
+    return { decision: "start_warn", reason: "files_differ", differing };
+  }
+  return { decision: "start" };
+}
+
+/** sha256 of this release's own copies of the installed broker files; null
+ *  for a file that cannot be read. */
+export async function hashReleaseBrokerFiles(
+  dir: string = RELEASE_BROKER_DIR,
+): Promise<Record<string, string | null>> {
+  const out: Record<string, string | null> = {};
+  for (const name of BROKER_INSTALLED_FILES) {
+    try {
+      out[name] = createHash("sha256")
+        .update(await readFile(resolve(dir, name)))
+        .digest("hex");
+    } catch {
+      out[name] = null;
+    }
+  }
+  return out;
+}
+
+/** A start-up refusal because of the broker's version. backend/index.ts
+ *  prints it as plain lines without a stack trace, like StartupConfigError. */
+export class BrokerStartupError extends Error {
+  readonly reason: "broker_too_old" | "broker_too_new";
+  constructor(
+    reason: "broker_too_old" | "broker_too_new",
+    report: BrokerCheckReport,
+    required: number,
+    brokerPath: string,
+  ) {
+    const reinstall = `as root, run ${BROKER_INSTALLER} --service-user <the account DeckTerm runs as> from this release, then start DeckTerm again.`;
+    const problem =
+      reason === "broker_too_old"
+        ? `The launch broker at ${brokerPath} speaks protocol ${report.protocol}; this release needs protocol ${required}.`
+        : `The launch broker at ${brokerPath} speaks protocol ${report.protocol} and no longer serves anything older than protocol ${report.compatibleFrom}; this release needs protocol ${required}.`;
+    const fix =
+      reason === "broker_too_old"
+        ? `Fix: ${reinstall}`
+        : `Fix: ${reinstall} Or run the DeckTerm release that installed this broker.`;
+    super(
+      [
+        "DeckTerm did not start: the installed launch broker does not fit this release. Reinstall it and start again.",
+        `- ${reason}: ${problem} ${fix}`,
+      ].join("\n"),
+    );
+    this.name = "BrokerStartupError";
+    this.reason = reason;
+  }
+}
+
+export type BrokerAuditRow = {
+  decision: "allow" | "deny";
+  reason: string;
+  data: Record<string, unknown>;
+};
+
+/**
+ * Start-up under isolation: run the check, decide, and act. Returns null when
+ * the broker check itself failed (the caller keeps its own refusal for that);
+ * throws BrokerStartupError after a deny audit row when the protocol is out
+ * of range; prints one warning line and writes an allow audit row
+ * (files_differ) when only the files differ. A failing audit write is
+ * reported as a warning and never changes the decision.
+ */
+export async function enforceBrokerHandshake(deps: {
+  check: () => Promise<BrokerCheckReport | null>;
+  releaseFiles: () => Promise<Record<string, string | null>>;
+  audit: (row: BrokerAuditRow) => void | Promise<void>;
+  warn: (line: string) => void;
+  brokerPath: string;
+  required?: number;
+}): Promise<BrokerHandshakeResult | null> {
+  const report = await deps.check();
+  if (!report) return null;
+  const required = deps.required ?? REQUIRED_BROKER_PROTOCOL;
+  const compatibility = decideBrokerCompatibility(
+    report,
+    required,
+    await deps.releaseFiles(),
+  );
+  const audit = async (row: BrokerAuditRow) => {
+    try {
+      await deps.audit(row);
+    } catch (err) {
+      deps.warn(
+        `[broker] warning: could not write the broker.version audit row: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  };
+  const data = {
+    protocol: report.protocol,
+    compatibleFrom: report.compatibleFrom,
+    required,
+  };
+  if (compatibility.decision === "refuse") {
+    await audit({ decision: "deny", reason: compatibility.reason, data });
+    throw new BrokerStartupError(
+      compatibility.reason,
+      report,
+      required,
+      deps.brokerPath,
+    );
+  }
+  if (compatibility.decision === "start_warn") {
+    deps.warn(
+      `[broker] warning: the installed launch broker's files differ from this release's copy (${compatibility.differing.join(", ")}). Protocol ${report.protocol} fits this release, so DeckTerm starts. Fix: as root, run ${BROKER_INSTALLER} from this release to install the matching files.`,
+    );
+    await audit({
+      decision: "allow",
+      reason: "files_differ",
+      data: { ...data, differing: compatibility.differing },
+    });
+  }
+  return { report, required, compatibility };
 }
