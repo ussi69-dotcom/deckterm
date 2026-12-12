@@ -156,11 +156,30 @@ Behavior:
 
 ## GitHub Configuration
 
-### Secrets
+### Secrets of the `production` environment
+
+The deploy job runs in the GitHub environment `production`, which accepts runs from the `main` branch only. Keep the
+deploy secrets in that environment, not at repository level: a workflow on any other branch then cannot read them.
 
 - `DEPLOY_HOST`
 - `DEPLOY_USER`
 - `DEPLOY_SSH_KEY`
+- `DEPLOY_KNOWN_HOSTS`: the server's public host keys under the alias `deckterm-prod`, one line per key type. The
+  job accepts only these keys and never asks the network who the server is. Produce the lines on the server itself,
+  from its own host-key files:
+
+  ```bash
+  for f in /etc/ssh/ssh_host_*_key.pub; do awk '{print "deckterm-prod", $1, $2}' "$f"; done
+  ```
+
+  When the server's host keys change, update this secret first, or the deploy refuses to connect.
+
+Moving secrets that still sit at repository level: store the copies in the environment first (an environment secret
+wins over a repository secret of the same name), deploy once from `main`, check production, and only then delete the
+repository-level copies. Until they are deleted, a workflow on any branch can still read them.
+
+Every action in the workflows is pinned to a commit, with its version in a comment. To update one, look up the commit
+of the new version tag and change both.
 
 ### Variables
 
@@ -173,19 +192,19 @@ Behavior:
 
 ### Branch protections
 
-Recommended and currently used model:
+Recommended model (`scripts/configure_github_branch_protection.sh` applies it):
 
 - `dev`
   - PR required
-  - `unit` and `smoke-e2e` required
+  - `unit`, `smoke-e2e` and `isolation-e2e` required
 - `main`
   - PR required
-  - `unit` and `smoke-e2e` required
+  - `unit`, `smoke-e2e` and `isolation-e2e` required
   - one approval required
 
 ## Deployment Script Behavior
 
-Primary script: [scripts/deploy_release.sh](/home/deploy/deckterm_dev/scripts/deploy_release.sh)
+Primary script: [scripts/deploy_release.sh](../scripts/deploy_release.sh)
 
 Current deployment flow:
 
