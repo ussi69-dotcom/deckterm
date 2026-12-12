@@ -24,7 +24,7 @@ import {
 const BROKER = resolve(import.meta.dir, "../scripts/broker/deckterm-broker");
 
 const DRIVER = String.raw`
-import importlib.machinery, io, json, os, sys, tempfile
+import importlib.machinery, io, json, os, sys, tempfile, time
 
 b = importlib.machinery.SourceFileLoader("deckterm_broker", sys.argv[1]).load_module()
 cases = json.loads(sys.argv[2])
@@ -49,6 +49,10 @@ def run_case(case):
     b.assert_packaging = lambda: None
     b.sanitize_process = lambda: None
     b._registry_ready = lambda c: work
+    # Review fixes B1 and B3: per-case cgroup root and stop limit.
+    for key, attr in (("cgroup_root", "CGROUP_ROOT"), ("stop_timeout", "STOP_TIMEOUT_S")):
+        if key in case:
+            setattr(b, attr, case[key])
     record = None
     if case.get("record"):
         record = os.path.join(work, "unit-" + case["record"]["session"] + ".json")
@@ -58,6 +62,7 @@ def run_case(case):
     old = sys.stdout, sys.stderr
     sys.stdout, sys.stderr = out, err
     res = {"code": None, "error": None}
+    started = time.time()
     try:
         res["code"] = b.main(case["argv"])
     except SystemExit as exc:
@@ -68,6 +73,7 @@ def run_case(case):
         sys.stdout, sys.stderr = old
     res["stderr"] = err.getvalue()
     res["record_kept"] = bool(record) and os.path.exists(record)
+    res["seconds"] = time.time() - started
     return res
 
 
@@ -79,6 +85,7 @@ type Result = {
   error: string | null;
   stderr: string;
   record_kept: boolean;
+  seconds: number;
 };
 
 const dirs: string[] = [];
@@ -87,20 +94,38 @@ afterAll(() => {
 });
 
 /** A stand-in systemctl: `stop` exits with stopCode, `is-active` with
- *  activeCode; every call is appended to a log the test reads back. */
-function standInSystemctl(stopCode: number, activeCode: number) {
+ *  activeCode; every call is appended to a log the test reads back.
+ *  `show` (review fix B1) prints ActiveState and ControlGroup; by default
+ *  they agree with activeCode (0: active; 3 or 4: inactive, no control group).
+ *  `stopHangs` makes `stop` never return (review fix B3). */
+function standInSystemctl(
+  stopCode: number,
+  activeCode: number,
+  opts: {
+    activeState?: string;
+    controlGroup?: string;
+    showCode?: number;
+    stopHangs?: boolean;
+  } = {},
+) {
   const dir = mkdtempSync(join(tmpdir(), "dk-systemctl-"));
   dirs.push(dir);
   const log = join(dir, "calls.log");
+  const pidFile = join(dir, "stop.pid");
   const path = join(dir, "systemctl");
+  const activeState = opts.activeState ?? (activeCode === 0 ? "active" : "inactive");
+  const controlGroup = opts.controlGroup ?? "";
   writeFileSync(
     path,
     [
       "#!/bin/sh",
       `echo "$*" >> '${log}'`,
       'case "$1" in',
-      `  stop) exit ${stopCode} ;;`,
+      opts.stopHangs
+        ? `  stop) echo $$ > '${pidFile}'; exec sleep 8 ;;`
+        : `  stop) exit ${stopCode} ;;`,
       `  is-active) exit ${activeCode} ;;`,
+      `  show) printf 'ActiveState=%s\\nControlGroup=%s\\n' '${activeState}' '${controlGroup}'; exit ${opts.showCode ?? 0} ;;`,
       "esac",
       "exit 99",
       "",
@@ -109,6 +134,13 @@ function standInSystemctl(stopCode: number, activeCode: number) {
   chmodSync(path, 0o755);
   return {
     path,
+    stopPid: () => {
+      try {
+        return Number(require("node:fs").readFileSync(pidFile, "utf8").trim());
+      } catch {
+        return null;
+      }
+    },
     calls: () => {
       try {
         return require("node:fs")
@@ -145,7 +177,12 @@ describe("kill --tmux-server answers 0 only when the scope is gone", () => {
     const [res] = runCases([{ systemctl: ctl.path, argv: SERVER_KILL }]);
     expect(res!.error).toBeNull();
     expect(res!.code).toBe(0);
-    expect(ctl.calls()).toEqual([`stop ${SCOPE}`, `is-active --quiet ${SCOPE}`]);
+    // Review fix B1: after is-active, the unit's state and control group.
+    expect(ctl.calls()).toEqual([
+      `stop ${SCOPE}`,
+      `is-active --quiet ${SCOPE}`,
+      `show --property=ActiveState --property=ControlGroup ${SCOPE}`,
+    ]);
   });
 
   test("stop fails and the scope is still active: a refusal, not 0", () => {
@@ -253,5 +290,144 @@ describe("brokerKill gives the broker a time limit", () => {
       );
     expect(await run(0)).toBe(0);
     expect(await run(71)).toBe(71);
+  });
+});
+
+// --- Review fix B1: "stopped" needs systemd's word AND an empty control group --
+
+/** A cgroup tree in a temporary folder: the unit's group holds `procs`.
+ *  `unified`: the root carries `cgroup.controllers`, as a cgroup v2 mount does. */
+function cgroupTree(controlGroup: string, procs: string | null, unified = true) {
+  const root = mkdtempSync(join(tmpdir(), "dk-cgroup-"));
+  dirs.push(root);
+  if (unified) writeFileSync(join(root, "cgroup.controllers"), "cpu memory pids\n");
+  if (procs !== null) {
+    const dir = join(root, controlGroup);
+    require("node:fs").mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "cgroup.procs"), procs);
+  }
+  return root;
+}
+
+describe("review fix B1: kill proves the scope is stopped", () => {
+  const record = { session: "term_kill_schema2", unit: "deckterm-term-kill-schema2.scope" };
+  const sessionArgv = ["kill", "--session", record.session];
+  // Not derivable from the unit name: the path must come from systemd.
+  const GROUP = "/custom.slice/somewhere-else.scope";
+
+  test("deactivating is 'cannot tell': kill refuses and the record is kept", () => {
+    const ctl = standInSystemctl(1, 3, { activeState: "deactivating", controlGroup: GROUP });
+    const root = cgroupTree(GROUP, "");
+    const [server, session] = runCases([
+      { systemctl: ctl.path, argv: SERVER_KILL, cgroup_root: root },
+      { systemctl: ctl.path, argv: sessionArgv, record, cgroup_root: root },
+    ]);
+    expect(server!.error).toBeNull();
+    expect(server!.code).toBe(71);
+    expect(session!.code).toBe(71);
+    expect(session!.record_kept).toBe(true);
+  });
+
+  test("failed with processes left in its control group refuses", () => {
+    const ctl = standInSystemctl(1, 3, { activeState: "failed", controlGroup: GROUP });
+    const [res] = runCases([
+      { systemctl: ctl.path, argv: sessionArgv, record, cgroup_root: cgroupTree(GROUP, "4242\n") },
+    ]);
+    expect(res!.code).toBe(71);
+    expect(res!.record_kept).toBe(true);
+  });
+
+  test("failed and empty, or its control group gone: 0", () => {
+    const ctl = standInSystemctl(1, 3, { activeState: "failed", controlGroup: GROUP });
+    const [empty, gone] = runCases([
+      { systemctl: ctl.path, argv: sessionArgv, record, cgroup_root: cgroupTree(GROUP, "") },
+      { systemctl: ctl.path, argv: sessionArgv, record, cgroup_root: cgroupTree(GROUP, null) },
+    ]);
+    expect(empty!.code).toBe(0);
+    expect(empty!.record_kept).toBe(false);
+    expect(gone!.code).toBe(0);
+  });
+
+  test("no such unit (inactive, no control group): 0", () => {
+    const ctl = standInSystemctl(5, 4, { activeState: "inactive", controlGroup: "" });
+    const [res] = runCases([{ systemctl: ctl.path, argv: SERVER_KILL }]);
+    expect(res!.code).toBe(0);
+  });
+
+  test("an unknown state, a failing show or a control group with '..' is 'cannot tell'", () => {
+    const odd = standInSystemctl(0, 3, { activeState: "maintenance" });
+    const failing = standInSystemctl(0, 3, { showCode: 1 });
+    const dotted = standInSystemctl(0, 3, { activeState: "inactive", controlGroup: "/a/../../etc" });
+    const results = runCases([
+      { systemctl: odd.path, argv: SERVER_KILL },
+      { systemctl: failing.path, argv: SERVER_KILL },
+      { systemctl: dotted.path, argv: SERVER_KILL, cgroup_root: cgroupTree("/x", "") },
+    ]);
+    expect(results.map((r) => r.code)).toEqual([71, 71, 71]);
+  });
+});
+
+describe("review fix B3: the broker's own stop has a time limit below the client's", () => {
+  test("a systemctl stop that hangs is killed, then judged by the state check", () => {
+    const ctl = standInSystemctl(0, 0, { stopHangs: true });
+    const [res] = runCases([{ systemctl: ctl.path, argv: SERVER_KILL, stop_timeout: 0.5 }]);
+    expect(res!.error).toBeNull();
+    expect(res!.code).toBe(71);
+    expect(res!.seconds).toBeLessThan(4);
+    const pid = ctl.stopPid();
+    expect(pid).not.toBeNull();
+    let alive = true;
+    try {
+      process.kill(pid!, 0);
+    } catch {
+      alive = false;
+    }
+    expect(alive).toBe(false);
+  });
+
+  test("the limits add up to less than the client's 10 seconds", () => {
+    const proc = Bun.spawnSync(
+      [
+        "python3",
+        "-c",
+        "import importlib.machinery,sys; b=importlib.machinery.SourceFileLoader('b', sys.argv[1]).load_module(); print(b.STOP_TIMEOUT_S + 2 * b.SYSTEMCTL_QUERY_TIMEOUT_S)",
+        BROKER,
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    expect(proc.exitCode).toBe(0);
+    const total = Number(new TextDecoder().decode(proc.stdout).trim());
+    expect(total).toBeGreaterThan(0);
+    expect(total * 1000).toBeLessThan(BROKER_KILL_TIMEOUT_MS - 1000);
+  });
+});
+
+describe("review fixes, second round: a control group is judged only on a cgroup v2 mount", () => {
+  const record = { session: "term_kill_schema3", unit: "deckterm-term-kill-schema3.scope" };
+  const sessionArgv = ["kill", "--session", record.session];
+  const GROUP = "/custom.slice/somewhere-else.scope";
+
+  test("no cgroup.controllers at the root and a non-empty ControlGroup is 'cannot tell'", () => {
+    const ctl = standInSystemctl(1, 3, { activeState: "failed", controlGroup: GROUP });
+    const [gone, empty, server] = runCases([
+      // v1 or hybrid: the path is not found, which must not read as "gone".
+      { systemctl: ctl.path, argv: sessionArgv, record, cgroup_root: cgroupTree(GROUP, null, false) },
+      { systemctl: ctl.path, argv: sessionArgv, record, cgroup_root: cgroupTree(GROUP, "", false) },
+      { systemctl: ctl.path, argv: SERVER_KILL, cgroup_root: cgroupTree(GROUP, null, false) },
+    ]);
+    expect(gone!.error).toBeNull();
+    expect(gone!.code).toBe(71);
+    expect(gone!.record_kept).toBe(true);
+    expect(empty!.code).toBe(71);
+    expect(empty!.record_kept).toBe(true);
+    expect(server!.code).toBe(71);
+  });
+
+  test("an empty ControlGroup from systemd is still 'no group' on any host", () => {
+    const ctl = standInSystemctl(5, 3, { activeState: "inactive", controlGroup: "" });
+    const [res] = runCases([
+      { systemctl: ctl.path, argv: SERVER_KILL, cgroup_root: cgroupTree("/x", null, false) },
+    ]);
+    expect(res!.code).toBe(0);
   });
 });

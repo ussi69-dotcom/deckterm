@@ -32,6 +32,7 @@ import os
 import pwd
 import re
 import resource
+import subprocess
 import secrets
 import stat
 import struct
@@ -81,23 +82,127 @@ def scope_active(cfg, unit):
     return rc == 0
 
 
-def scope_state(cfg, unit):
-    """True when the unit is active, False when systemctl says it is not
-    (exit 3: inactive or failed; exit 4: no such unit, as a collected
-    transient scope is), None when systemctl could not tell (any other exit,
-    or it could not run). Only False is proof that the scope is gone."""
-    systemctl = systemctl_path(cfg)
+# Isolation plan I5 review fixes B1 and B3. Time limits of the systemctl calls
+# kill makes; together they stay below the server's 10 second limit on the
+# whole broker call (brokerKill), so no answer is still pending after the
+# server gave up. The cgroup v2 mount the ControlGroup property is relative to.
+STOP_TIMEOUT_S = 5
+SYSTEMCTL_QUERY_TIMEOUT_S = 1.5
+CGROUP_ROOT = "/sys/fs/cgroup"
+SCOPE_ACTIVE_STATES = ("active", "activating", "reloading")
+SCOPE_STOPPED_STATES = ("inactive", "failed")
+
+
+def _run_limited(argv, timeout):
+    """Run argv with a time limit. (exit code, stdout text), or (None, "")
+    when it could not run or ran out of time (it is killed then)."""
     try:
-        rc = os.spawnv(
-            os.P_WAIT, systemctl, [systemctl, "is-active", "--quiet", unit]
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
         )
     except OSError:
+        return None, ""
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        return None, ""
+    return proc.returncode, out.decode("utf-8", "replace")
+
+
+def _control_group_empty(control_group):
+    """True when the unit's control group holds no process (no group, the
+    group is gone, or its process list is empty and it is not populated);
+    None when that cannot be shown (processes left, an odd path, a read
+    error). The path is systemd's ControlGroup property, never a name."""
+    if control_group == "":
+        return True
+    # A path is judged only on a cgroup v2 unified mount (second review
+    # round): on a v1 or hybrid host the path would not be found under
+    # CGROUP_ROOT, which must not read as "gone".
+    if not os.path.isfile(os.path.join(CGROUP_ROOT, "cgroup.controllers")):
+        return None
+    if (
+        not control_group.startswith("/")
+        or "\0" in control_group
+        or os.path.normpath(control_group) != control_group
+        or ".." in control_group.split("/")
+    ):
+        return None
+    group_dir = CGROUP_ROOT + control_group
+    try:
+        st = os.lstat(group_dir)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    try:
+        with open(os.path.join(group_dir, "cgroup.procs"), "r") as fh:
+            if fh.read().strip():
+                return None
+    except FileNotFoundError:
+        # Removed between the two looks: gone.
+        return True if not os.path.exists(group_dir) else None
+    except OSError:
+        return None
+    try:
+        with open(os.path.join(group_dir, "cgroup.events"), "r") as fh:
+            for line in fh:
+                key, _, value = line.strip().partition(" ")
+                if key == "populated" and value != "0":
+                    return None
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
+    return True
+
+
+def scope_state(cfg, unit):
+    """True when the unit is active (active, activating, reloading); False
+    only with proof that it stopped: systemd reports it inactive or failed (or
+    it does not exist) AND its control group holds no process; None when that
+    cannot be shown (deactivating, a state not known here, processes left in
+    the group, systemctl failing or too slow). Only False is proof that the
+    scope is gone."""
+    systemctl = systemctl_path(cfg)
+    rc, _ = _run_limited(
+        [systemctl, "is-active", "--quiet", unit], SYSTEMCTL_QUERY_TIMEOUT_S
+    )
+    if rc is None:
         return None
     if rc == 0:
         return True
-    if rc in (3, 4):
-        return False
-    return None
+    if rc not in (3, 4):
+        return None
+    # is-active answers 3 for deactivating too: read the state itself.
+    rc, out = _run_limited(
+        [systemctl, "show", "--property=ActiveState", "--property=ControlGroup",
+         unit],
+        SYSTEMCTL_QUERY_TIMEOUT_S,
+    )
+    if rc != 0:
+        return None
+    props = {}
+    for line in out.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            props[key] = value
+    state = props.get("ActiveState")
+    if state in SCOPE_ACTIVE_STATES:
+        return True
+    if state not in SCOPE_STOPPED_STATES:
+        return None
+    if _control_group_empty(props.get("ControlGroup", "")) is not True:
+        return None
+    return False
 
 # libc prctl constants
 PR_SET_KEEPCAPS = 8
@@ -1564,21 +1669,22 @@ def do_kill(cfg, args):
         die("refusing to stop non-deckterm unit: %r" % unit)
     _log(verb="kill", unit=unit, verdict="allow")
     systemctl = systemctl_path(cfg)
-    try:
-        os.spawnv(os.P_WAIT, systemctl, [systemctl, "stop", unit])
-    except OSError:
-        pass  # judged by the state check below, like any other failed stop
+    # A stop that does not finish in time is killed and judged like any other
+    # failed stop (review fix B3): the broker answers before the server's own
+    # limit runs out.
+    _run_limited([systemctl, "stop", unit], STOP_TIMEOUT_S)
     # The stop's own exit code is not the answer (isolation plan I5): stopping
     # a unit that does not exist fails although nothing is left, and a scope
-    # that refused to stop is still running. Only systemd saying the unit is
-    # not active (stopped, failed or no such unit) proves the processes are
-    # gone; still active, or systemd could not tell, is a refusal, so the
-    # server records the failure instead of reporting success.
+    # that refused to stop is still running. Only proof that the unit stopped
+    # and its control group is empty (scope_state False) is success; still
+    # active, or not provable (deactivating, processes left), is a refusal,
+    # so the server records the failure. The registry record stays for a
+    # retry.
     state = scope_state(cfg, unit)
     if state is True:
         die("scope still active after stop: %s" % unit)
     if state is None:
-        die("systemd could not tell whether %s stopped" % unit)
+        die("could not prove that %s stopped" % unit)
     try:
         if not args.tmux_server:
             os.unlink(os.path.join(d, "unit-" + args.session + ".json"))
