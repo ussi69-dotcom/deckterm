@@ -1,14 +1,14 @@
 ---
 status: active
 updated: 2026-12-12
-next: (1) the five agents' work into tree J (Running jobs); (2) takes lapse 19:05 UTC: re-take the nine before 19:00; (3) isolation I12, I13, installer 14, look slice 6 as pictures.
+next: (1) takes lapse 19:05 UTC: re-take the seven before 19:00; (2) look slice 7 (type) as pictures; (3) isolation I12, I13, installer 14; (4) the findings list of 12 Dec as proposals.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (12 Dec 2026, 13:05 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `4e1f96f`: production since 11:46 UTC (PR #53, the one tmux fix). Phase 2: `dev` = `7ad98a2` (tree I landed 13:02 UTC: installer 1-13, isolation I2-I11, sign-in O1-O9, users screen U1, look 2-5, the paste gate; contains `main`), gate 37 (53 calls, 3,606 tests), CI green on the tip (isolation-e2e 78 of 78).
+**Status (12 Dec 2026, 14:40 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `4e1f96f`: production since 11:46 UTC (PR #53, the one tmux fix). Phase 2: `dev` = `85f07bc` (tree J landed 14:26 UTC: the 16 everyday defects, the search count, look slice 6; before it tree I: installer 1-13, isolation I2-I11, sign-in O1-O9, users screen U1, look 2-5, the paste gate; contains `main`), gate 39 (53 calls, 3,719 tests), CI green on the tip (isolation-e2e 79 of 79).
 
 ## Goal in the owner's words (each with its check)
 
@@ -30,7 +30,7 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 - `main` is production: no push or merge to `main` without his word for that one promotion. Never restart `deckterm.service`. Nothing on R9700 or the company server.
 - No Workflow tool. Agent subagents only, `model` ('opus' or 'haiku'; 'sonnet' is blocked until 14 Jan 2027) and `effort` on every call, each prompt ending "Do not call the advisor tool."
 - Phase 2 without asking: installation, multi-user, security. Branch flow `feature/*` to `dev`, validated on 4174, plan document and tests per larger slice. All else waits for his click.
-- Security code: one Codex review and one re-check per change; `codex-budget status` first (12:22 UTC: 15 % of the week). Give Codex the text only and say "do not read the repository".
+- Security code: one Codex review and one re-check per change; `codex-budget status` first (13:50 UTC: 17 % of the week). Give Codex the text only and say "do not read the repository".
 - Interface, logo, motion: pictures first; Codex named for design proposals; no paid image generation.
 - The Slack question about the push key is October bookkeeping, not an open decision.
 - While a weekly sweep unit (`op-upkeep-upgrade-deckterm*`) runs: no e2e suite, no restart of `deckterm-dev.service`. Do not repeat its items.
@@ -44,19 +44,17 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 
 Audit folder (briefs, reports, Codex outputs, pictures): `~/.local/state/deckterm-operator/2026-12-11-audit/`.
 
-- Listener (background task, restarted 12:27 UTC; it also wakes on operator mail): restart after every event with `listener.cmd`; it ends at once while an approved proposal is not taken.
-- Production: no WebSocket attach in its journal since the deploy (12:09 UTC); look again later.
-- Five agents started 13:03 UTC on the approved everyday defects and the search count (E1 to E5; trees `ev-e1` to `ev-e5`; what each holds is below the card). When back: read report and diff, run its tests and every `web/*.test.js`, merge into ONE tree J, gate, CI, the e2e specs the reports name, land; then `upkeep done --say` and `announce` for both proposals.
-- Proposals: nine approved and taken by me, among them `everyday-defects-2026-12-11` (16 defects with tests) and `replace-hidden-files` (`say-count`). Done and announced 13:06 UTC: `company-unix-accounts` (I12, I13 go on as ordinary work), `licence-and-versions`. `company-sign-in` waits for the review R4.
+- Listener (background task since 14:05 UTC; wakes on operator mail too): restart after every event with `listener.cmd`; it ends at once while an approved proposal is not taken.
+- No agent runs. Proposals: seven approved and taken by me (`own-look-direction`, `needs-you-card`, `agent-reports-own-status`, `files-three-data-losses`, `tasks-what-next`, `speed-polling`, `company-sign-in`, which waits for the review R4). Done: `company-unix-accounts`, `licence-and-versions`, `everyday-defects-2026-12-11`, `replace-hidden-files`.
 
 ## Open owner questions
 
-fb9efbdc (`remove`) acked: he has the one command `sudo ~/.local/bin/deckterm-remove-test-install` (my dry run passed; sent 12:09 UTC). Once `id -u dtbroker1` no longer answers: run the unit gate once, delete the memory note `ovh-old-broker-fixture` and the script. Before the dev promotion he runs `~/.local/bin/deckterm-deploy-keys copy`, after it `finish`; ask then about requiring `isolation-e2e` on `main`.
-Nine approved proposals are taken by me, two more are closed as done (Running jobs; list below the card).
+He has `sudo ~/.local/bin/deckterm-remove-test-install` (sent 12:09 UTC). Once `id -u dtbroker1` no longer answers: unit gate once, delete memory note `ovh-old-broker-fixture` and the script. Before the dev promotion he runs `~/.local/bin/deckterm-deploy-keys copy`, after it `finish`; ask then about requiring `isolation-e2e` on `main`.
+No question is open (2b7aa59a answered `neutral` and acked).
 
 ## Queue
 
-1. The look: slice 6 (amber and the Accent setting) as pictures first; the blue "Add person" button.
+1. The look: slice 7 (type) as pictures (open point 1: dense chrome at 11 px shown both ways).
 2. The weekly sweep's list for me (below the card): O13 next.
 3. Admin rule: stop an administrator at other people's home roots (with isolation). The rest is in the promotion checklist.
 4. Company-server plan: read the client address behind the connector (with sign-in's per-address limits); task checks answer at once (with `tasks-what-next`).
@@ -90,6 +88,30 @@ bun x tsc --noEmit
 Private instance: memory note `private-instance-recipe`.
 
 <!-- recovery-card-end -->
+
+## Look slice 6: landed with tree J (he chose `neutral` at 14:05 UTC; the recipe below is kept for the record)
+
+- `neutral`: merge `dev` into `feature/look-s06-amber` (tree `look-s06`, `d54b7cd`; expect conflicts with tree J in `web/app.js` and `web/styles.css` only where both touched the same lines), run every `web/*.test.js`, the gate, CI on a temp branch, land, then the e2e specs the plan names for slice 6 against 4174 (workspace-pane-ux, navigation-surface, git-panel, settings-ui, agents-panel, agents-phone, sessions-attach), `ack`.
+- `yellow`: first put git "modified" back to its yellow (#e2c08d) in every rule the slice changed for it (`.git-file-status.modified` both rules, `.git-file-group-icon.modified`, IDE `.git-status-modified`), add those declarations to the token test's kept list as a second recorded exception beside the search highlight, correct the delivery record bullet; then as above.
+- `no` or his own words: leave the branch unmerged and do what he says.
+- Report (with the list of everything that lost its amber, the accent contrasts and what reads badly): `look-s06-report.md`; pictures `look/s06/`; board `pictures-look-s06.png` (script `<scratch>/look6_pic.py`). Shown to him: tabs, Agents panel, phone Sessions rows, the git row. Not shown: no scene holds a warning, so the neutral warnings with the sign are checked by the token test only.
+
+
+## Found while fixing the everyday defects (12 Dec 2026, 13:15 UTC; none is approved work yet)
+
+- Tiles: a corner drag where four tiles meet still overlaps the diagonal tile (as before the fix). Decide: push the diagonal tile too, or limit corner handles there.
+- Search under per-user isolation gives no count of left-out files: the root helper has its own skip list (`search_secret_excludes`); needs a helper change (with "I10b").
+- Search: R2 (c) the 50-lines-per-file limit makes every file of a preview not replaceable; (d) a grep error (an invalid regex) answers "No results"; (f) a line break in a file name breaks a result line. All three hold; not approved.
+- Trash page: a failure reason shows only on `error` rows, so a `ready` row with a failed restore's reason looks like any other; a permission failure during a permanent delete reads `purge_io_error`. The audit's "second defect" of R3 (a file that changed during the move leaves an `error` row for a file that never moved) is still there.
+- Settings search on the Users tab filters people only, not the sessions list below; the field still says "Search settings".
+- The command palette asks once per open for a folder that is not a git repository (the server answers a non-repository like an error).
+- R5 (split markers) rests on the code's note that tmux does not pass DeckTerm's markers into the live stream; the page handles only OSC 7 and 52, so a marker that did arrive would be ignored. After landing: run a command in a tmux terminal on dev and see the running badge and the exit status.
+- R5 was checked before the landing on a private tmux-backed instance: the markers do not reach the live stream and the running state and exit status arrive (the line above is settled).
+- Git panel, left open on purpose (rulings in `rulings-tree-j.md`): (1) a repository whose top folder lies above the granted root: path actions are refused with a reason, and the page still joins status paths to its own folder there (Open can show a same-named file of the subfolder); remedy: join to the top folder and let the file route answer. (2) File names with pathspec magic or glob characters: the root helper already disables pathspec magic, the direct mode does not; remedy: the same setting for the direct mode's path calls. (3) The file history of the active editor file sends a path relative to the panel's folder, so from a subfolder its revision diff shows the wrong or a missing file. (4) Direct mode starts git by path after the check (a folder can be swapped for a link in between) and git follows the repository's own configuration: the stated limits of running everyone as one account. (5) When a path has no registered root (the legacy fallback where the path is its own root), a panel in a subfolder is refused rather than fixed.
+- Per-user isolation: the root helper walks the granted root itself with O_NOFOLLOW, so a root spelled through a symbolic link (a home under a linked /home) is refused for git and search altogether. The install guide and the doctor should say so, or the root should be stored as its real path (I12, I13). The git fix needs this release's helper: after an upgrade the administrator runs the helper's install step again (the start-up check already warns when the helper files differ).
+- Search: grep's own memory depends on the longest line it reads (both passes); a memory limit for the search children is not there. The main pass still ignores grep's exit code (cause (d)); only the count's flag reads it now. No end-to-end spec opens the IDE search and replace view.
+- The guard of this repository refuses `rm -rf` also for a literal path under my own state folder: create probe folders only where a script's own teardown removes them (the private-instance scripts do).
+
 
 ## Running work in detail (12 Dec 2026, 12:05 UTC)
 
@@ -278,6 +300,7 @@ Found on 12 Dec 2026 (08:20 UTC) while building sign-in O7/O8, to be sliced; eac
 - 2026-12-12 12:13 UTC: that case was the logo's toolbar mark (30px; the same result with the old stylesheets served by a route), not slices 2 to 5. Fix `dfadacd` landed: the mark gives way when the tab strip is under its reserve. CI four jobs green; e2e navigation-surface, workspace-pane-ux and ide-shell-smoke 26 of 26 on 4174. Three look questions acked; milestone 12:15 UTC; pinned status line rewritten. Temp remote branches `feature/integ-2026-12-12-g` and `-h` deleted.
 - 2026-12-12 12:09 UTC: fb9efbdc (`remove`): the July test install is larger than the question named (helper files, sudo rule, config, tmpfiles entry, log, 53 capture folders, three accounts `dtbroker1`, `dtalice`, `dtbob`, group `deckterm-users`); neither DeckTerm service uses it. One command written (`~/.local/bin/deckterm-remove-test-install`: checks first, stops on anything unexpected), tried as a dry run under sudo, handed to him in Slack with the two extra accounts named.
 - 2026-12-12 13:02 UTC: tree I landed (`dev` = `7ad98a2`): back-merge of `main` (no file differs), isolation I9 (five Alice-and-Bob cases), I10 (runtime state from the person's own tmux server, bounded and paced) with its follow-up, I11 (a pasted image lands in the person's home) with the paste gate for servers without isolation, installer 13 (upgrade and rollback commands), the fixes after one shared review, records and changelog. Reviews: I10 one review and one re-check (five fixed, pace worded, pid-reuse rejected as a stated limit); I11 + installer 13 + the I10 follow-up one shared review (eight findings: five fixed, one fixed in part, two rejected and the re-check agreed) and one re-check (one "not fixed" kept as a stated limit: the moment between the last read of the link and the driver's lock; one new point fixed). Gate 37 on `440fef8`: tsc 0, scripts 0, census 0, unit 0, 53 calls "0 fail", 3,606 pass (the tip adds one e2e test line and two docs files). CI on `7ad98a2`: four jobs green; isolation-e2e 78 of 78, the seven new cases read by name; the first run had failed in I9's Trash case on a wrong column name in the test's own query. Installer walk repeated on the merged tree by its agent (all steps, plus a wrong manifest SHA-256 refused by the driver). Trial start ok, doctor 0, no sweep unit, probes and a paste probe identical before and after, journal clean, one session recovered, `phase3-clipboard.spec.ts` 15 of 15. Advisor consulted before the landing (the void first gate run, the paste probe, the stale card, the record's wording and the offline case came from it). Milestone 13:03 UTC with two "decided for you" items; status line rewritten; temp remote branch deleted. Codex after it: 15 % of the week (12:22 UTC, before the last two calls).
+- 2026-12-12 14:26 UTC: tree J landed (`dev` = `85f07bc`): the approved everyday defects (list R of the weekly sweep: git panel in a subfolder, Trash, the exit status for a person's own prompt hooks, split shell markers, the operator list hang, long task message files, tile resize, double attach, four page defects, the Setup panel, the palette's git answer, git fetch per folder, search on Users), the approved "say how many" for search and replace, and look slice 6 after the owner's click (2b7aa59a: `neutral`, 14:05 UTC). Reviews: one Codex review and one re-check of E1's and E5's server diff (thirteen points: six fixed, one wording, six rejected or kept as stated limits; the re-check opened two points), then a FRESH slice for those two (three-round rule) with its own one review and one re-check (two P1s: one rejected and "rejection holds", one tightened and "fixed"; "no new P1"). Rulings with reasons: `rulings-tree-j.md`. The design of the git fix changed twice under review: from "run in the top folder" to "same repository confirmed" to "reach the right file or refuse (409 `git_top_unavailable`)", with the top folder found from git's prefix and the server's own folder, never from git's path text; the root helper allows two fixed rev-parse forms (reinstall needed where isolation is on; none is installed anywhere). Gate 39 on `85f07bc`: tsc 0, scripts 0, census 0, unit 0, 53 calls "0 fail", 3,719 pass. CI on `85f07bc` (run 48984196890): four jobs green, isolation-e2e 79 of 79 with the new git case read by name, smoke 32. Before the landing, on a private tmux-backed instance from the tree: a command's running state and exit status 1, 0, 7 arrive and no marker is in the live stream (R5); stage, unstage, diff and discard from a subfolder reach the right file with a same-named file beside it, the nested repository is refused, and the search answer carries the count without a name. Trial start ok, doctor 0, no sweep unit, probes and the paste probe identical before and after, journal clean, one session recovered. After it: 129 end-to-end cases in 16 specs green against 4174; the diff of a top-relative path asked from a subfolder of this repository answers the right file on dev. Advisor consulted before the rulings (13:35 UTC: narrowed claims, two hand checks, R5 before the landing, limits into the `--say`). Codex after it: 21 % of the week. The guard refused one `rm -rf` of a probe folder under my state folder; not retried (the folder was never created).
 
 ## Traps
 
