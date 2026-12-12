@@ -587,3 +587,20 @@ test("the unavailable list from the status explains a surface before any request
   setUnavailableSurfaces(undefined);
   expect(unavailableSurface("tasks")).toBeNull();
 });
+
+// Limits S11: both cap refusals say what to do, including asking an
+// administrator, and which cap it was.
+test("429 terminal caps name the cap and both ways out", () => {
+  const perUser = describeAccessDenied(
+    { error: "Maximum terminals per user (10) reached." },
+    { status: 429 },
+  );
+  expect(perUser.text).toContain("per person (10)");
+  expect(perUser.text.toLowerCase()).toContain("ask an administrator");
+  const server = describeAccessDenied(
+    { error: "Maximum terminals (40) reached." },
+    { status: 429 },
+  );
+  expect(server.text).toContain("for everyone (40)");
+  expect(server.text.toLowerCase()).toContain("ask an administrator");
+});

@@ -77,7 +77,7 @@ function sw(name: string, meaning: string): SwitchSetting {
 /** Every checked setting, in the order the documents list them. */
 export const SETTINGS: readonly Setting[] = [
   int("PORT", 0, 65535, 4174, "4174", "HTTP port", "any free port (tests only)"),
-  int("OPENCODE_WEB_MAX_TERMINALS", 1, 10_000, 10, "10", "terminals on the whole server"),
+  int("OPENCODE_WEB_MAX_TERMINALS", 1, 10_000, 40, "40", "terminals on the whole server"),
   int("MAX_TERMINALS_PER_USER", 1, 10_000, 10, "10", "terminals per person"),
   int(
     "OPENCODE_WEB_TERMINAL_RATE_LIMIT_WINDOW_MS",
@@ -252,6 +252,14 @@ export const SETTINGS: readonly Setting[] = [
     "stop at once",
   ),
   int(
+    "DECKTERM_PIPE_LOG_MAX_MB",
+    1,
+    1024 * 1024,
+    16,
+    "16",
+    "disk space one tmux terminal's pipe log (the copy of its output DeckTerm reads for markers and notifications) may use before the part the server has already read is freed, in MiB",
+  ),
+  int(
     "DECKTERM_HEALTH_MIN_FREE_MB",
     0,
     16 * 1024 * 1024,
@@ -423,4 +431,42 @@ export function numberSettingOrDefault(env: Env, name: string): number {
   const value = readNumberSetting(env, name);
   if (value === null) throw new Error(`${name} has no default`);
   return value;
+}
+
+/**
+ * The per-person terminal cap that is really applied: MAX_TERMINALS_PER_USER,
+ * but never above the server-wide OPENCODE_WEB_MAX_TERMINALS (limits S11). A
+ * per-person cap above the server-wide one used to let one person take every
+ * terminal on the server.
+ */
+export function effectivePerPersonTerminalCap(env: Env): number {
+  return Math.min(
+    numberSettingOrDefault(env, "MAX_TERMINALS_PER_USER"),
+    numberSettingOrDefault(env, "OPENCODE_WEB_MAX_TERMINALS"),
+  );
+}
+
+/**
+ * Warnings about settings that are each fine but do not fit together. Never
+ * a refusal: a server that runs today with such a pair must still start after
+ * an upgrade. Start-up prints them once to the journal; the doctors (command
+ * line and Setup) show them as warning lines.
+ */
+export function settingRelationWarnings(env: Env): StartupProblem[] {
+  const warnings: StartupProblem[] = [];
+  const perPerson = BY_NAME.get("MAX_TERMINALS_PER_USER") as NumberSetting;
+  const server = BY_NAME.get("OPENCODE_WEB_MAX_TERMINALS") as NumberSetting;
+  if (checkSetting(perPerson, env) === null && checkSetting(server, env) === null) {
+    const perPersonValue = numberSettingOrDefault(env, perPerson.name);
+    const serverValue = numberSettingOrDefault(env, server.name);
+    if (perPersonValue > serverValue) {
+      warnings.push({
+        level: "warning",
+        key: perPerson.name,
+        problem: `MAX_TERMINALS_PER_USER (${perPersonValue}) is above the server-wide cap OPENCODE_WEB_MAX_TERMINALS (${serverValue}), so one person could open every terminal the server allows. DeckTerm applies the smaller value: each person may open at most ${serverValue}.`,
+        fix: `Set MAX_TERMINALS_PER_USER below OPENCODE_WEB_MAX_TERMINALS (or raise OPENCODE_WEB_MAX_TERMINALS) so one person cannot use up the server.`,
+      });
+    }
+  }
+  return warnings;
 }

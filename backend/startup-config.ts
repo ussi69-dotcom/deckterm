@@ -21,7 +21,7 @@ import {
   NO_NEW_PRIVILEGES_ISOLATION,
   type NoNewPrivsFact,
 } from "./no-new-privileges";
-import { checkSettings } from "./settings-check";
+import { checkSettings, settingRelationWarnings } from "./settings-check";
 import {
   checkTmuxClient,
   tmuxClientFinding,
@@ -278,6 +278,9 @@ export function validateStartupConfig(
   // and choice setting with its bounds; a value that cannot be read refuses
   // instead of silently meaning "no limit" or "off".
   problems.push(...checkSettings(env));
+  // Settings that are each fine but do not fit together: warnings only
+  // (limits S11: a per-person terminal cap above the server-wide one).
+  problems.push(...settingRelationWarnings(env));
 
   // tmux (installer plan slice 9): below the minimum refuses; an unreadable
   // or silent tmux -V and a client/server version split are warnings; tmux

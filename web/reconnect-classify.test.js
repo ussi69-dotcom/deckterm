@@ -319,3 +319,20 @@ test("app.js: a socket closed with 1012 reconnects at once and a failed try duri
   expect(rws.reconnectTimer).not.toBe(null);
   rws.close();
 });
+
+// Limits S11: a socket closed for falling behind on output (1013) reconnects
+// like any dropped connection, also in company sign-in mode; it is not a
+// server restart and not a sign-in end. The server's code matches the page's.
+test("an output-overflow close (1013) is an ordinary reconnect", async () => {
+  const classify = await import("./reconnect-classify");
+  const { OUTPUT_OVERFLOW_CLOSE_CODE: serverCode } = await import(
+    "../backend/services/socket-output-flow"
+  );
+  expect(classify.OUTPUT_OVERFLOW_CLOSE_CODE).toBe(serverCode);
+  for (const companySignIn of [false, true]) {
+    expect(
+      classify.classifySocketClose({ code: 1013, opened: true, companySignIn }),
+    ).toBe("retry");
+  }
+  expect(classify.isServerRestartClose(1013)).toBe(false);
+});

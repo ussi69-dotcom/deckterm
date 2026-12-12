@@ -20,6 +20,7 @@ import {
   getTmuxSessionPrefix,
 } from "../tmux-session-names";
 import { tmuxFormatLiteral, tmuxPipeCommandLiteral } from "../tmux-format";
+import { runBoundedCommand, type BoundedCommandResult } from "./bounded-command";
 import {
   parseTmuxScrollState,
   TMUX_SCROLL_STATE_FORMAT,
@@ -53,6 +54,26 @@ export type TmuxSessionLiveness = "alive" | "missing" | "unknown";
 // A healthy server answers has-session in milliseconds; a wedged one (e.g.
 // SIGSTOPped) would otherwise block the caller forever.
 export const TMUX_LIVENESS_TIMEOUT_MS = 5_000;
+
+// Limits S11, part 3: every tmux call on the session list, start-up and
+// attach paths is bounded. A healthy server answers in milliseconds; past this
+// the tmux client (never the server) is killed and the call reports no answer.
+export const TMUX_QUERY_TIMEOUT_MS = 5_000;
+
+/** The tmux server did not answer within the time limit. "Cannot tell" is
+ *  never "missing": a caller must not end a session because of this. */
+export class TmuxNoAnswerError extends Error {
+  constructor(what: string, timeoutMs: number) {
+    super(`tmux did not answer ${what} within ${timeoutMs} ms (stopped or wedged server?)`);
+    this.name = "TmuxNoAnswerError";
+  }
+}
+
+/** What one list-sessions call says about every session at once. */
+export type TmuxSessionListing =
+  | { kind: "listed"; names: Set<string> }
+  | { kind: "no_server" }
+  | { kind: "unknown" };
 
 /**
  * Classifies one `tmux has-session` run. tmux exits 1 both when the session
@@ -125,6 +146,9 @@ export type TmuxTerminalBackendOptions = {
   // Hard deadline for each tmux call the scroll controller makes; past it the
   // tmux client is killed (SIGKILL). Default SCROLL_TMUX_TIMEOUT_MS.
   scrollCommandTimeoutMs?: number;
+  // Hard deadline for each other bounded tmux call (session info, capture,
+  // listing, attach preparation). Default TMUX_QUERY_TIMEOUT_MS.
+  queryTimeoutMs?: number;
 };
 
 // A tmux scroll call (display-message, copy-mode, send -X) answers in
@@ -160,6 +184,7 @@ export class TmuxTerminalBackend implements TerminalBackend {
   private readonly requireExternalServer: boolean;
   private readonly configFile: string | undefined;
   private readonly scrollCommandTimeoutMs: number;
+  private readonly queryTimeoutMs: number;
   private socketDirectoryReady: Promise<void> | null = null;
   // Gate in front of new-session: refuses to create a shell while the
   // server's environment has not been verified free of service secrets.
@@ -190,6 +215,7 @@ export class TmuxTerminalBackend implements TerminalBackend {
     this.configFile = options.configFile;
     this.scrollCommandTimeoutMs =
       options.scrollCommandTimeoutMs ?? SCROLL_TMUX_TIMEOUT_MS;
+    this.queryTimeoutMs = options.queryTimeoutMs ?? TMUX_QUERY_TIMEOUT_MS;
   }
 
   /**
@@ -365,14 +391,13 @@ export class TmuxTerminalBackend implements TerminalBackend {
     return { proc, pipePath, pipeOffset };
   }
 
+  /** Throws TmuxNoAnswerError when the server does not answer in time. */
   async capture(sessionName: string): Promise<string> {
-    const captureProc = await this.spawnTmux(
+    const res = await this.queryTmux(
       ["capture-pane", "-ep", "-S", "-10000", "-t", sessionName],
-      { stdout: "pipe", stderr: "pipe" },
+      "capture-pane",
     );
-    const output = await new Response((captureProc as any).stdout).text();
-    await captureProc.exited;
-    return output;
+    return res.stdout;
   }
 
   // Bounded like the scroll commands: a wedged tmux server must not stall the
@@ -398,6 +423,8 @@ export class TmuxTerminalBackend implements TerminalBackend {
     await syncTmuxSessionClients(sessionName, cols, rows, {
       waitForClient: options.waitForClient,
       socketPath: this.socketPath,
+      timeoutMs: this.queryTimeoutMs,
+      env: this.shellEnv,
     });
   }
 
@@ -482,27 +509,14 @@ export class TmuxTerminalBackend implements TerminalBackend {
     cols: number,
     rows: number,
   ): Promise<void> {
-    const resizeWindowProc = await this.spawnTmux([
+    await this.queryTmux(
+      ["resize-window", "-t", sessionName, "-x", String(cols), "-y", String(rows)],
       "resize-window",
-      "-t",
-      sessionName,
-      "-x",
-      String(cols),
-      "-y",
-      String(rows),
-    ]);
-    await resizeWindowProc.exited;
-
-    const resizePaneProc = await this.spawnTmux([
+    );
+    await this.queryTmux(
+      ["resize-pane", "-t", sessionName, "-x", String(cols), "-y", String(rows)],
       "resize-pane",
-      "-t",
-      sessionName,
-      "-x",
-      String(cols),
-      "-y",
-      String(rows),
-    ]);
-    await resizePaneProc.exited;
+    );
   }
 
   /**
@@ -515,54 +529,50 @@ export class TmuxTerminalBackend implements TerminalBackend {
     args: string[],
     options: TerminalScrollCallOptions = {},
   ): Promise<ScrollTmuxResult> {
-    const { signal } = options;
-    if (signal?.aborted) return { code: null, stdout: "" };
-    let proc: Subprocess;
-    try {
-      proc = await this.spawnTmux(args, {
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "ignore",
-        timeout: this.scrollCommandTimeoutMs,
-        killSignal: "SIGKILL",
-        ...(signal ? { signal } : {}),
-      });
-    } catch {
-      return { code: null, stdout: "" };
-    }
-    // The tmux client hands its stdout to the server, so a client killed
-    // while the server is wedged leaves the pipe open: never wait for EOF on
-    // a killed client, and bound the wait after a normal exit too.
-    const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
-    const chunks: Uint8Array[] = [];
-    const reading = (async () => {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) return true;
-        if (value) chunks.push(value);
-      }
-    })().catch(() => false);
-    const exitCode = await proc.exited;
-    if (proc.signalCode != null || signal?.aborted === true) {
-      void reader.cancel().catch(() => {});
-      return { code: null, stdout: "" };
-    }
-    let graceTimer: ReturnType<typeof setTimeout> | null = null;
-    const finished = await Promise.race([
-      reading,
-      new Promise<false>((resolve) => {
-        graceTimer = setTimeout(
-          () => resolve(false),
-          this.scrollCommandTimeoutMs,
-        );
-      }),
-    ]);
-    if (graceTimer) clearTimeout(graceTimer);
-    if (!finished) {
-      void reader.cancel().catch(() => {});
-      return { code: null, stdout: "" };
-    }
-    return { code: exitCode, stdout: Buffer.concat(chunks).toString("utf8") };
+    const res = await this.runBoundedTmux(args, {
+      timeoutMs: this.scrollCommandTimeoutMs,
+      signal: options.signal,
+    });
+    return { code: res.code, stdout: res.stdout };
+  }
+
+  /**
+   * One tmux call with a hard timeout (and the caller's abort signal): either
+   * kills the tmux client (SIGKILL), never the server, and the result only
+   * arrives once the client is gone. The client hands its stdout to the
+   * server, so a client killed while the server is wedged leaves the pipe
+   * open: the read after exit is bounded too (services/bounded-command.ts).
+   */
+  private async runBoundedTmux(
+    args: string[],
+    {
+      timeoutMs,
+      signal,
+      stderr = false,
+    }: { timeoutMs: number; signal?: AbortSignal; stderr?: boolean },
+  ): Promise<BoundedCommandResult> {
+    await this.ensureSocketDirectory();
+    const config = this.configFile ? ["-f", this.configFile] : [];
+    return runBoundedCommand(["tmux", ...config, "-S", this.socketPath, ...args], {
+      env: this.shellEnv,
+      timeoutMs,
+      signal,
+      stderr,
+    });
+  }
+
+  /** A bounded tmux call that throws TmuxNoAnswerError on no answer. */
+  private async queryTmux(
+    args: string[],
+    what: string,
+    { stderr = false }: { stderr?: boolean } = {},
+  ): Promise<BoundedCommandResult> {
+    const res = await this.runBoundedTmux(args, {
+      timeoutMs: this.queryTimeoutMs,
+      stderr,
+    });
+    if (res.timedOut) throw new TmuxNoAnswerError(what, this.queryTimeoutMs);
+    return res;
   }
 
   async scrollHistory(
@@ -694,12 +704,12 @@ export class TmuxTerminalBackend implements TerminalBackend {
    * which must not be read as "every log is an orphan". Returns the count.
    */
   async pruneOrphanPipeLogs(): Promise<number> {
-    const listProc = await this.spawnTmux(
+    const listing = await this.runBoundedTmux(
       ["list-sessions", "-F", "#{session_name}"],
-      { stdout: "pipe", stderr: "pipe" },
+      { timeoutMs: this.queryTimeoutMs },
     );
-    const output = await new Response((listProc as any).stdout).text();
-    if ((await listProc.exited) !== 0) return 0;
+    if (listing.code !== 0) return 0;
+    const output = listing.stdout;
     const live = new Set(
       output
         .trim()
@@ -726,19 +736,60 @@ export class TmuxTerminalBackend implements TerminalBackend {
     return removed;
   }
 
+  /** Throws TmuxNoAnswerError when the server does not answer in time. */
   async listSessions(prefix?: string): Promise<string[]> {
-    const result = await this.spawnTmux([
+    const result = await this.queryTmux(
+      ["list-sessions", "-F", "#{session_name}"],
       "list-sessions",
-      "-F",
-      "#{session_name}",
-    ]);
-    const output = await new Response((result as any).stdout).text();
-    await result.exited;
+    );
+    const output = result.stdout;
     return output
       .trim()
       .split("\n")
       .filter(Boolean)
       .filter((sessionName) => !prefix || sessionName.startsWith(`${prefix}_`));
+  }
+
+  /**
+   * Every session at once, from one bounded list-sessions call (start-up
+   * reconciliation: one call for all rows instead of one has-session per
+   * row). The same proof rule as sessionLiveness: only an answering server
+   * without the name, or no server at all, proves a session missing; a server
+   * that does not answer, or any other failure, is "unknown". Never starts a
+   * server.
+   */
+  async listSessionLiveness(
+    timeoutMs = TMUX_LIVENESS_TIMEOUT_MS,
+  ): Promise<TmuxSessionListing> {
+    const res = await this.runBoundedTmux(
+      ["list-sessions", "-F", "#{session_name}"],
+      { timeoutMs, stderr: true },
+    );
+    if (res.timedOut || res.code === null) return { kind: "unknown" };
+    if (res.code === 0) {
+      return {
+        kind: "listed",
+        names: new Set(res.stdout.split("\n").map((line) => line.trim()).filter(Boolean)),
+      };
+    }
+    return classifyTmuxHasSession({ exitCode: res.code, stderr: res.stderr }) ===
+      "missing"
+      ? { kind: "no_server" }
+      : { kind: "unknown" };
+  }
+
+  /** Paths of this namespace's pipe logs in the pipe folder (none: []). */
+  async listPipeLogs(): Promise<string[]> {
+    let entries: string[];
+    try {
+      entries = await readdir(this.pipeDir);
+    } catch {
+      return [];
+    }
+    const prefix = `${getTmuxSessionPrefix(this.namespace)}_`;
+    return entries
+      .filter((entry) => entry.startsWith(prefix) && entry.endsWith(".log"))
+      .map((entry) => join(this.pipeDir, entry));
   }
 
   async sessionExists(sessionName: string): Promise<boolean> {
@@ -783,16 +834,20 @@ export class TmuxTerminalBackend implements TerminalBackend {
     }
   }
 
+  /** Throws TmuxNoAnswerError when the server does not answer in time, so a
+   *  caller never takes the fallback values below for the pane's own. */
   async getSessionInfo(sessionName: string): Promise<TmuxSessionInfo> {
-    const infoResult = await this.spawnTmux([
+    const infoResult = await this.queryTmux(
+      [
+        "display-message",
+        "-t",
+        sessionName,
+        "-p",
+        "#{pane_current_path}\t#{window_width}\t#{window_height}\t#{pane_pid}\t#{pane_current_command}",
+      ],
       "display-message",
-      "-t",
-      sessionName,
-      "-p",
-      "#{pane_current_path}\t#{window_width}\t#{window_height}\t#{pane_pid}\t#{pane_current_command}",
-    ]);
-    const infoOutput = await new Response((infoResult as any).stdout).text();
-    await infoResult.exited;
+    );
+    const infoOutput = infoResult.stdout;
     const [
       cwd = "/home/deploy",
       colsStr = "120",
@@ -877,14 +932,10 @@ export class TmuxTerminalBackend implements TerminalBackend {
   }
 
   private async hideStatusBar(sessionName: string): Promise<void> {
-    const hideStatusProc = await this.spawnTmux([
-      "set-option",
-      "-t",
-      sessionName,
-      "status",
-      "off",
-    ]);
-    await hideStatusProc.exited;
+    await this.queryTmux(
+      ["set-option", "-t", sessionName, "status", "off"],
+      "set-option status",
+    );
   }
 
   // Server-wide options DeckTerm depends on. -g applies server-wide, so this
@@ -978,31 +1029,18 @@ export class TmuxTerminalBackend implements TerminalBackend {
     // CLOSED after any create→attach sequence, silently dropping every
     // shell-integration marker in tmux mode (S9 spike finding). Only arm the
     // pipe when the pane reports none is open.
-    const checkProc = await this.spawnTmux(
-      [
-        "display-message",
-        "-p",
-        "-t",
-        sessionName,
-        `#{pane_pipe} #{${NO_PIPE_OPTION}}`,
-      ],
-      { stdout: "pipe", stderr: "pipe" },
+    // Bounded: no answer throws (the attach fails and is retried later)
+    // instead of reading "no pipe" and toggling an open one shut.
+    const check = await this.queryTmux(
+      ["display-message", "-p", "-t", sessionName, `#{pane_pipe} #{${NO_PIPE_OPTION}}`],
+      "display-message pane_pipe",
     );
-    const [pipeState = "", noPipe = ""] = (
-      await new Response((checkProc as any).stdout).text()
-    )
-      .trim()
-      .split(" ");
-    await checkProc.exited;
+    const [pipeState = "", noPipe = ""] = check.stdout.trim().split(" ");
     // An operator's attached view: no transcript, ever. Close a pipe that is
     // open anyway (an older release armed it) and report none.
     if (noPipe === "1") {
       if (pipeState === "1") {
-        const closeProc = await this.spawnTmux(["pipe-pane", "-t", sessionName], {
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        await closeProc.exited;
+        await this.queryTmux(["pipe-pane", "-t", sessionName], "pipe-pane close");
       }
       return { pipePath: null, pipeOffset: 0 };
     }
@@ -1011,26 +1049,23 @@ export class TmuxTerminalBackend implements TerminalBackend {
     // release's /tmp location. Close that pipe and re-arm it here.
     const pipeOpenHere = pipeState === "1" && (await fileExists(pipePath));
     if (pipeState === "1" && !pipeOpenHere) {
-      const closeProc = await this.spawnTmux(["pipe-pane", "-t", sessionName], {
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      await closeProc.exited;
+      await this.queryTmux(["pipe-pane", "-t", sessionName], "pipe-pane close");
     }
     if (!pipeOpenHere) {
       await writeFile(pipePath, "", { flag: "a", mode: 0o600 });
-      const pipeProc = await this.spawnTmux(
+      await this.queryTmux(
         [
           "pipe-pane",
           "-o",
           "-t",
           sessionName,
           // tmux expands the pipe command as a format and as a time format.
+          // The writer opens the log with O_APPEND (`>>`): the pipe-log trim
+          // (services/pipe-log-trim.ts) relies on that.
           tmuxPipeCommandLiteral(`umask 077; exec cat >> ${shellQuote(pipePath)}`),
         ],
-        { stdout: "pipe", stderr: "pipe" },
+        "pipe-pane",
       );
-      await pipeProc.exited;
     }
 
     try {

@@ -181,8 +181,8 @@ form; switches take only `1` or `0`. The bounds are in
 | `TMUX_BACKEND` | unset (off) | `1` keeps every terminal in tmux, so sessions survive reconnects and restarts. The installer sets `1`. |
 | `TMUX_SESSION_NAMESPACE` | `p<PORT>` | Name part of DeckTerm's tmux socket and sessions; two instances must differ. |
 | `TMUX_REQUIRE_EXTERNAL_SERVER` | unset | `1`: never start the tmux server from the service; it must come from the optional tmux unit (`deploy/README.md`). |
-| `OPENCODE_WEB_MAX_TERMINALS` | `10` | Terminals on the whole server. |
-| `MAX_TERMINALS_PER_USER` | `10` | Terminals per person. |
+| `OPENCODE_WEB_MAX_TERMINALS` | `40` | Terminals on the whole server, for everyone together. |
+| `MAX_TERMINALS_PER_USER` | `10` | Terminals per person; never more than `OPENCODE_WEB_MAX_TERMINALS` (a higher value starts with a warning and the server-wide value applies). |
 | `OPENCODE_WEB_TERMINAL_RATE_LIMIT_WINDOW_MS` | `60000` | Window of the terminal-create rate limit. |
 | `TERMINAL_RATE_LIMIT_PER_USER_MAX` | `OPENCODE_WEB_TERMINAL_RATE_LIMIT_MAX_REQUESTS`, which defaults to `40` | Terminal creates per person per window. |
 | `TERMINAL_RATE_LIMIT_GLOBAL_MAX` | 4 × the per-person value | Terminal creates on the whole server per window. |
@@ -200,6 +200,7 @@ form; switches take only `1` or `0`. The bounds are in
 | `DECKTERM_OPERATOR_TMUX_BIN` | `/usr/bin/tmux` | tmux program of the operator sessions. |
 | `OPENCODE_WEB_DEBUG` | unset | `1` turns debug logging on (traffic and lifecycle detail). Failures print as one error line each without it. |
 | `DECKTERM_SHUTDOWN_GRACE_MS` | `5000` | On a stop, how long DeckTerm waits for requests and database writes in flight before it exits (0 to 60000; keep it below the unit's `TimeoutStopSec`). tmux sessions are never ended by a stop. |
+| `DECKTERM_PIPE_LOG_MAX_MB` | `16` | Disk space, in MiB, one tmux terminal's pipe log (the copy of its output DeckTerm reads for markers and notifications) may use before what the server has already read is freed. |
 | `DECKTERM_HEALTH_MIN_FREE_MB` | `512` | Free space in the state folder, in MiB, below which the health check reports a warning (`0`: no floor). A warning keeps `/api/health` at 200. |
 | `DECKTERM_RELEASE` | the release folder's `RELEASE_ID` file, else `dev` | Release identity that `/api/health` reports. |
 

@@ -89,7 +89,15 @@ function classifySocketClose({ code, opened, companySignIn, authMeStatus }) {
   return authMeStatus === 401 ? "signin" : "retry";
 }
 
+// Limits S11: the server closes a terminal socket that fell too far behind on
+// output with 1013 ("Try Again Later", reason "output-overflow"), instead of
+// queueing without bound or dropping output silently. For the page it is an
+// ordinary dropped connection ("retry" above): it reconnects, the reconnect
+// redraws the screen, and input typed meanwhile waits in the input queue.
+const OUTPUT_OVERFLOW_CLOSE_CODE = 1013;
+
 const ReconnectClassify = {
+  OUTPUT_OVERFLOW_CLOSE_CODE,
   classifyReconnectFailure,
   classifySocketClose,
   formatReconnectAttempt,
