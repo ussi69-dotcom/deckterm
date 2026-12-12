@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 // The token layer of the session-signals look (plan:
@@ -1163,6 +1163,80 @@ test("no font weight above 600 and no bold", () => {
     .filter((d) => !/^\d+$/.test(d.value) || Number(d.value) > 600)
     .map(({ sheet, selector, value }) => ({ sheet, selector, value }));
   expect(heavy).toEqual([]);
+});
+
+// A heading, strong, b or th whose rules set no weight keeps the browser's
+// bold, 700, which is not one of the three weights (slice 7 left fourteen such
+// rules, and the Sessions row title and the git panel title had no rule with a
+// size at all). A rule is a heading rule when the last part of its selector
+// (what it styles) names one of those elements: by its tag (".modal-header h3",
+// ".users-admin-table th") or by a class that the markup puts on such an
+// element (an h3 with class "settings-group-heading" made in web/app.js, a
+// strong with class "session-row-title" in web/session-actions.js). The class
+// list is read from web/index.html and the scripts of web/, in three forms:
+// a tag written with class="...", el("h3", "class", ...) and
+// createElement("h3") followed by className = "...". Rules for one element
+// are grouped by that class, or by the tag and the last class or id before it
+// (".surface-window-body > .task-panel .task-panel-header h3" belongs with
+// ".task-panel-header h3"); one rule of the group setting a weight, or the
+// font shorthand, is enough.
+const BOLD_BY_DEFAULT = "(h[1-6]|strong|b|th)";
+function boldClassesInMarkup() {
+  const dir = fileURLToPath(new URL("./", import.meta.url));
+  const names = readdirSync(dir).filter(
+    (name) => name === "index.html" || (name.endsWith(".js") && !name.endsWith(".test.js")),
+  );
+  const classes = new Set();
+  const add = (list) => {
+    for (const name of list.split(/\s+/)) if (name && !/[${}]/.test(name)) classes.add(name);
+  };
+  for (const name of names) {
+    const source = readFileSync(dir + name, "utf8");
+    for (const m of source.matchAll(new RegExp("<" + BOLD_BY_DEFAULT + "\\b[^>]*?\\bclass=\"([^\"]*)\"", "g"))) add(m[2]);
+    for (const m of source.matchAll(new RegExp("\\bel\\(\\s*\"" + BOLD_BY_DEFAULT + "\"\\s*,\\s*\"([^\"]*)\"", "g"))) add(m[2]);
+    for (const m of source.matchAll(
+      new RegExp("(?:const|let) (\\w+) = (?:doc|document)\\.createElement\\(\"" + BOLD_BY_DEFAULT + "\"\\);([\\s\\S]{0,400})", "g"),
+    )) {
+      const set = new RegExp("\\b" + m[1] + "\\.className = \"([^\"]+)\"").exec(m[3]);
+      if (set) add(set[1]);
+    }
+  }
+  return classes;
+}
+const BOLD_CLASSES = boldClassesInMarkup();
+function headingKey(selector) {
+  const parts = selector.split(/\s*[>+~]\s*|\s+/).filter(Boolean);
+  const subject = parts[parts.length - 1].replace(/::?[\w-]+(\([^)]*\))?/g, "");
+  const named = [...subject.matchAll(/\.([\w-]+)/g)].map((m) => m[1]).find((name) => BOLD_CLASSES.has(name));
+  if (named) return "." + named;
+  const tag = new RegExp("^" + BOLD_BY_DEFAULT + "(?![\\w-])").exec(subject);
+  if (!tag) return null;
+  const before = parts.length > 1 ? (parts[parts.length - 2].match(/[.#][\w-]+/g) || []).at(-1) : "";
+  return (before ? before + " " : "") + tag[1];
+}
+
+test("the markup scan finds the classes put on headings, strong and th", () => {
+  for (const name of ["settings-group-heading", "session-row-title", "users-admin-section-title", "launcher-tips-title"]) {
+    expect({ name, found: BOLD_CLASSES.has(name) }).toEqual({ name, found: true });
+  }
+});
+
+test("every heading, strong and th rule sets a weight of the three", () => {
+  const groups = new Map();
+  for (const d of ownDeclarations()) {
+    for (const selector of d.selector.replace(/^@keyframes \S+ /, "").split(",")) {
+      const key = headingKey(selector.trim());
+      if (!key) continue;
+      const group = groups.get(key) || { sheet: d.sheet, selector: selector.trim(), weight: false };
+      if (d.prop === "font-weight" || d.prop === "font") group.weight = true;
+      groups.set(key, group);
+    }
+  }
+  expect(groups.size).toBeGreaterThan(20);
+  const unweighted = [...groups.entries()]
+    .filter(([, group]) => !group.weight)
+    .map(([key, group]) => ({ sheet: group.sheet, key }));
+  expect(unweighted).toEqual([]);
 });
 
 test("--font-mono is defined once, in :root, with JetBrains Mono first", () => {

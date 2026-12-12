@@ -87,6 +87,7 @@
 .file-name-dialog h2 {
   margin: 0;
   font-size: var(--type-heading-size);
+  font-weight: var(--weight-strong);
 }
 
 .file-name-dialog p {

@@ -2154,6 +2154,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .tools-sheet-header h2 {
   margin: 0;
   font-size: var(--type-display-size);
+  font-weight: var(--weight-strong);
   line-height: 1.1;
 }
 
@@ -2435,6 +2436,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .tools-sheet-layout-section-header h3 {
   margin: 0;
   font-size: var(--type-body-size);
+  font-weight: var(--weight-strong);
   line-height: 1.2;
   color: var(--text-primary);
 }
@@ -2718,6 +2720,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .task-panel-header h3 {
   margin: 0;
   font-size: var(--type-display-size);
+  font-weight: var(--weight-strong);
   line-height: 1.1;
 }
 
@@ -2915,6 +2918,7 @@ body.touch-input-mode .xterm .composition-view.active {
   flex-wrap: wrap;
   gap: 6px;
   min-width: 0;
+  font-weight: var(--weight-strong);
 }
 
 .session-row-name {
@@ -3107,6 +3111,7 @@ body.touch-input-mode .xterm .composition-view.active {
   margin: 0;
   color: var(--text-primary);
   font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
 }
 
 .task-check-result {
@@ -3207,6 +3212,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-panel-header h3 {
   margin: 0;
   font-size: var(--type-display-size);
+  font-weight: var(--weight-strong);
   line-height: 1.1;
 }
 
@@ -3280,6 +3286,7 @@ body.touch-input-mode .xterm .composition-view.active {
   margin: 0;
   color: var(--text-primary);
   font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
 }
 
 .setup-status-badge {
@@ -3462,6 +3469,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-state-row strong {
   color: var(--text-primary);
   font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
   line-height: 1.35;
   overflow-wrap: break-word;
 }
@@ -3523,6 +3531,7 @@ body.touch-input-mode .xterm .composition-view.active {
   margin: 0;
   color: var(--text-primary);
   font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
 }
 
 .setup-output pre {
@@ -3790,6 +3799,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .file-explorer-empty strong {
   color: var(--text-primary);
   font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
 }
 
 .file-explorer-empty span {
@@ -4548,6 +4558,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .modal-header h3 {
   margin: 0;
   font-size: var(--type-lead-size);
+  font-weight: var(--weight-strong);
 }
 
 .modal-close {
@@ -7107,6 +7118,7 @@ body.chrome-mobile .compose-sheet-history-item {
 
 .git-panel-header h3 {
   margin-right: 4px;
+  font-weight: var(--weight-strong);
 }
 
 .git-panel-header .git-branch {
@@ -11116,6 +11128,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 .settings-group-heading {
   margin: 16px 0 8px;
   font-size: var(--type-micro-size);
+  font-weight: var(--weight-strong);
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--text-muted);
@@ -11481,6 +11494,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 .users-admin-table th {
   text-align: left;
   font-size: var(--type-micro-size);
+  font-weight: var(--weight-strong);
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--text-muted);
@@ -11975,6 +11989,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 .settings-sheet-header h3 {
   margin: 0;
   font-size: var(--type-heading-size);
+  font-weight: var(--weight-strong);
   line-height: 1.1;
   color: var(--text-primary);
 }
