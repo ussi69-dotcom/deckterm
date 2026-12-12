@@ -161,39 +161,61 @@ export type BrokerOutputLimits = {
 };
 
 /** Reads a stream to the end, or stops once it holds more than `maxBytes`
- *  (then null). Without a limit it reads everything, as before. */
-async function readLimited(
+ *  (then null). Without a limit it reads everything, as before. With one, the
+ *  bytes go into one buffer that doubles as needed and never grows past the
+ *  limit (round 3), so however small the chunks, the memory held stays within
+ *  about twice the limit. `cancels` collects a way to stop this read, so that
+ *  going over on one stream stops the other too. */
+export async function readLimited(
   stream: ReadableStream<Uint8Array>,
   maxBytes: number | undefined,
   onOver: () => void,
+  cancels: Array<() => void> = [],
 ): Promise<string | null> {
   if (maxBytes === undefined) return new Response(stream).text();
   const reader = stream.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
+  cancels.push(() => {
+    reader.cancel().catch(() => {});
+  });
+  let buffer = Buffer.allocUnsafe(Math.min(maxBytes, 64 * 1024));
+  let used = 0;
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      total += value.byteLength;
+      const total = used + value.byteLength;
       if (total > maxBytes) {
         onOver();
-        reader.cancel().catch(() => {});
         return null;
       }
-      chunks.push(value);
+      if (total > buffer.length) {
+        const grown = Buffer.allocUnsafe(
+          Math.min(maxBytes, Math.max(buffer.length * 2, total)),
+        );
+        buffer.copy(grown, 0, 0, used);
+        buffer = grown;
+      }
+      buffer.set(value, used);
+      used = total;
     }
   } finally {
     reader.releaseLock();
   }
-  return Buffer.concat(chunks).toString("utf8");
+  return buffer.subarray(0, used).toString("utf8");
 }
+
+/** Round 3: after a SIGTERM (over the limit, or the timeout when limits were
+ *  given), a broker that has not exited is sent SIGKILL this much later. */
+export const BROKER_KILL_AFTER_TERM_MS = 2_000;
 
 /**
  * Run a non-PTY broker `exec` (e.g. a tmux control command), capturing output.
  * A hard timeout (default 30s) kills a hung invocation (design §3.3). With
  * `limits`, a broker that prints more than a limit on stdout or stderr is
- * killed and answered as BROKER_OUTPUT_TOO_LARGE with empty output.
+ * killed and answered as BROKER_OUTPUT_TOO_LARGE with empty output, at once:
+ * both reads are stopped, the broker gets SIGTERM, and SIGKILL 2 s later if it
+ * has not exited. With limits the timeout escalates the same way; without
+ * them everything behaves as before.
  */
 export async function brokerExec(
   opts: BrokerSpawnOptions,
@@ -211,35 +233,57 @@ export async function brokerExec(
     stderr: "pipe",
     env: sanitizeTerminalEnv(process.env),
   });
-  const timer = setTimeout(() => {
+  const limited =
+    limits.maxStdoutBytes !== undefined || limits.maxStderrBytes !== undefined;
+  let exited = false;
+  proc.exited.then(
+    () => {
+      exited = true;
+    },
+    () => {
+      exited = true;
+    },
+  );
+  // SIGTERM (sudo passes it on to the broker); with limits, SIGKILL follows
+  // when the broker has not exited 2 s later. That timer outlives the call.
+  const terminate = () => {
     try {
       proc.kill();
     } catch {
       // already gone
     }
-  }, timeoutMs);
-  // Past a limit: stop reading (the cancelled pipe makes the writer fail on
-  // its next write), end the broker the way the timeout does (sudo passes
-  // SIGTERM on to it), and answer at once, without waiting for the rest.
+    if (!limited) return;
+    const killTimer = setTimeout(() => {
+      if (exited) return;
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // already gone
+      }
+    }, BROKER_KILL_AFTER_TERM_MS);
+    (killTimer as { unref?: () => void }).unref?.();
+  };
+  const timer = setTimeout(terminate, timeoutMs);
+  // Past a limit: stop both reads (the cancelled pipes make the writer fail
+  // on its next write), end the broker, and answer at once, without waiting
+  // for the rest.
   let tooLarge = false;
   let markTooLarge!: () => void;
   const overLimit = new Promise<null>((resolve) => {
     markTooLarge = () => resolve(null);
   });
+  const cancels: Array<() => void> = [];
   const stop = () => {
     if (tooLarge) return;
     tooLarge = true;
-    try {
-      proc.kill();
-    } catch {
-      // already gone
-    }
+    for (const cancel of cancels) cancel();
+    terminate();
     markTooLarge();
   };
   try {
     const read = Promise.all([
-      readLimited(proc.stdout, limits.maxStdoutBytes, stop),
-      readLimited(proc.stderr, limits.maxStderrBytes, stop),
+      readLimited(proc.stdout, limits.maxStdoutBytes, stop, cancels),
+      readLimited(proc.stderr, limits.maxStderrBytes, stop, cancels),
       proc.exited,
     ]);
     const done = await Promise.race([read, overLimit]);

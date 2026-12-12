@@ -706,6 +706,9 @@ describe("round 2: a brokered pane's answers are claims", () => {
       `${project}\nX`,
       `${project}/\u001b[31m`,
       `${project}/\u007f`,
+      // Round 3: C1 control characters too.
+      `${project}/\u0085`,
+      `${project}/\u009f`,
       `/${"a".repeat(4096)}`,
     ]) {
       panes.set(sessionName(kim.id), paneAnswer(claim, "bash", "$ \n"));
@@ -843,4 +846,35 @@ describe("round 2: a brokered pane's answers are claims", () => {
     }
     expect(sharedAsked(nora.id)).toEqual([]);
   }, 60_000);
+});
+
+// Round 3 of the slice: the review's points.
+describe("round 3", () => {
+  test("usable pane info naming a new folder with a refused, empty or oversized capture leaves the shown folder as it was", async () => {
+    const before = join(workDir, "olga-before");
+    const after = join(workDir, "olga-after");
+    mkdirSync(before);
+    mkdirSync(after);
+    const olga = await openSession("olga", 64015, paneAnswer(workDir, "bash", "$ \n"));
+    panes.set(sessionName(olga.id), paneAnswer(before, "bash", "$ \n"));
+    await Bun.sleep(PAST_SYNC_TTL_MS);
+    expect((await list(olga))?.cwd).toBe(before);
+
+    for (const capture of [
+      { code: 1, stdout: "" },
+      { code: 0, stdout: "" },
+      { code: 0, stdout: "x".repeat(16 * 1024 * 1024 + 1) },
+      "throw",
+    ] as Answer[]) {
+      panes.set(sessionName(olga.id), { ...paneAnswer(after, "bash", ""), capture });
+      await Bun.sleep(PAST_SYNC_TTL_MS);
+      const since = Date.now();
+      expect((await list(olga))?.cwd).toBe(before);
+      expect(captureQuestions(olga.id, since)).toHaveLength(1);
+    }
+    // A usable capture: now the new folder is shown.
+    panes.set(sessionName(olga.id), paneAnswer(after, "bash", "$ \n"));
+    await Bun.sleep(PAST_SYNC_TTL_MS);
+    expect((await list(olga))?.cwd).toBe(after);
+  }, 30_000);
 });

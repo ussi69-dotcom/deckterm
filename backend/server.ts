@@ -2499,9 +2499,13 @@ async function attachRecordedBrokeredSession(
   const paneCapture = await backend.capture(sessionName);
   // Isolation plan slice I10 (round 2): the tree is read only when the pane
   // process the person's own server names is that person's.
+  // Round 3: a pane process that is not the person's is "inconclusive"
+  // (null), as in the sync, not an empty tree.
   const processTree =
-    panePid > 0 && (await paneProcessOwnedBy(panePid, exec.uid))
-      ? await getProcessTreeArgs(panePid)
+    panePid > 0
+      ? (await paneProcessOwnedBy(panePid, exec.uid))
+        ? await getProcessTreeArgs(panePid)
+        : null
       : [];
   const recoveredRuntimeState = inferTmuxRuntimeState({
     paneCurrentCommand,
@@ -7864,7 +7868,7 @@ async function getProcessTreeArgs(
 
 // Isolation plan slice I10 (round 2): a folder claimed by a brokered pane is
 // shown only when it is an absolute path of at most 4096 characters with no
-// control character.
+// control character (C0, DEL, and since round 3 C1: U+0080 to U+009F).
 const REPORTED_CWD_MAX_LENGTH = 4096;
 function isUsableReportedCwd(path: string): boolean {
   if (!path.startsWith("/") || path.length > REPORTED_CWD_MAX_LENGTH) {
@@ -7872,7 +7876,7 @@ function isUsableReportedCwd(path: string): boolean {
   }
   for (let i = 0; i < path.length; i++) {
     const code = path.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) return false;
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return false;
   }
   return true;
 }
@@ -7944,9 +7948,9 @@ async function syncTmuxRuntimeState(
     // before protocol 3, a refusal, a wrong shape, a folder that is not a
     // plain absolute path) changes nothing, and no capture is asked for. A
     // usable folder is shown, never trusted: `term.cwd` keeps the folder the
-    // server checked.
+    // server checked. (Round 3: it is shown only once the capture is usable
+    // too, below.)
     if (panePid <= 0 || !isUsableReportedCwd(cwd)) return;
-    term.reportedCwd = cwd;
   } else if (cwd) {
     term.cwd = cwd;
   }
@@ -7972,8 +7976,12 @@ async function syncTmuxRuntimeState(
   ]);
   // Brokered: a live pane always prints its rows, so an empty capture is a
   // refused or failed one; the running and agent state stay as they were.
+  // The folder is part of that state: a failed capture changes no part of it.
   if (ownBackend && !capture) return;
-  if (ownBackend) term.brokeredSyncPace!.lastUsableOutputSeq = outputMark;
+  if (ownBackend) {
+    term.reportedCwd = cwd;
+    term.brokeredSyncPace!.lastUsableOutputSeq = outputMark;
+  }
   const nextRuntimeState = inferTmuxRuntimeState({
     paneCurrentCommand,
     processTree,

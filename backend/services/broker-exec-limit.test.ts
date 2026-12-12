@@ -2,7 +2,13 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BROKER_OUTPUT_TOO_LARGE, brokerExec } from "./broker-client";
+import { BROKER_OUTPUT_TOO_LARGE, brokerExec, readLimited } from "./broker-client";
+import {
+  BROKERED_CAPTURE_MAX_BYTES,
+  BROKERED_CONTROL_MAX_BYTES,
+  BROKERED_VISIBLE_CAPTURE_MAX_BYTES,
+  BrokeredTmuxBackend,
+} from "./brokered-tmux-backend";
 
 /**
  * Isolation plan slice I10 (round 2): brokerExec reads a broker's answer with
@@ -14,8 +20,12 @@ import { BROKER_OUTPUT_TOO_LARGE, brokerExec } from "./broker-client";
  * points at a stand-in broker, as backend/broker-version-startup.test.ts does.
  * The stand-in records its pid, prints as many bytes as its second-last
  * argument says, then waits as many seconds as its last one (30 s: only the
- * limit can end it early). This file changes
- * PATH for its own process, so it runs as its own chained `bun test` call.
+ * limit can end it early). Round 3 adds modes chosen by environment
+ * variables the stand-in inherits: STANDIN_BYTES (print that many bytes and
+ * exit, whatever the arguments), and STANDIN_MODE "stubborn-print" / "stubborn-
+ * quiet" (ignore SIGTERM and print forever, or print nothing forever). This
+ * file changes PATH and other variables of its own process, so it runs as its
+ * own chained `bun test` call.
  */
 
 let root = "";
@@ -35,8 +45,11 @@ beforeAll(() => {
     brokerPath,
     [
       "#!/bin/sh",
+      `echo $$ >> ${join(root, "pid")}`,
+      'if [ -n "$STANDIN_BYTES" ]; then head -c "$STANDIN_BYTES" /dev/zero | tr "\\0" a; exit 0; fi',
+      'if [ "$STANDIN_MODE" = stubborn-print ]; then trap "" TERM PIPE; while :; do head -c 65536 /dev/zero | tr "\\0" a; done; fi',
+      'if [ "$STANDIN_MODE" = stubborn-quiet ]; then trap "" TERM; while :; do sleep 1; done; fi',
       'bytes=0; wait=0; for arg in "$@"; do bytes=$wait; wait=$arg; done',
-      `echo $$ > ${join(root, "pid")}`,
       'head -c "$bytes" /dev/zero | tr "\\0" a',
       'exec sleep "$wait"',
       "",
@@ -47,6 +60,18 @@ beforeAll(() => {
 });
 
 afterAll(() => {
+  // A stand-in still running after a failed case is ended here.
+  for (const pid of existsSync(join(root, "pid")) ? standInPids() : []) {
+    try {
+      process.kill(Number(pid), "SIGKILL");
+    } catch {
+      // already gone
+    }
+  }
+  delete process.env.STANDIN_MODE;
+  delete process.env.STANDIN_BYTES;
+  delete process.env.DECKTERM_BROKER_PATH;
+  delete process.env.DECKTERM_RUNTIME_ENV;
   process.env.PATH = previousPath;
   rmSync(root, { recursive: true, force: true });
 });
@@ -61,8 +86,13 @@ const request = (bytes: number, waitSeconds = 30) => ({
   profileArgs: ["capture-pane", String(bytes), String(waitSeconds)],
 });
 
+/** The pids of every stand-in started, oldest first. */
+const standInPids = () =>
+  readFileSync(join(root, "pid"), "utf8").trim().split("\n").filter(Boolean);
+
+/** Whether the latest stand-in still runs. */
 function brokerAlive(): boolean {
-  const pid = readFileSync(join(root, "pid"), "utf8").trim();
+  const pid = standInPids().at(-1);
   const stat = `/proc/${pid}/stat`;
   if (!existsSync(stat)) return false;
   // A zombie has ended too.
@@ -105,4 +135,119 @@ describe("brokerExec byte limit", () => {
     expect(res.code).toBe(0);
     expect(res.stdout.length).toBe(300 * 1024);
   }, 15_000);
+});
+
+// Round 3 of the slice: the review's points.
+describe("round 3", () => {
+  async function waitGone(ms: number): Promise<boolean> {
+    const deadline = Date.now() + ms;
+    while (brokerAlive() && Date.now() < deadline) await Bun.sleep(50);
+    return !brokerAlive();
+  }
+
+  test("a broker that ignores SIGTERM and keeps printing gets SIGKILL: gone within about 3 s of the limit, and the call answered long before", async () => {
+    process.env.STANDIN_MODE = "stubborn-print";
+    try {
+      const started = Date.now();
+      const res = await brokerExec(request(0), env(), 20_000, {
+        maxStdoutBytes: 64 * 1024,
+        maxStderrBytes: 64 * 1024,
+      });
+      const answeredAfter = Date.now() - started;
+      expect(res).toEqual({ code: BROKER_OUTPUT_TOO_LARGE, stdout: "", stderr: "" });
+      expect(answeredAfter).toBeLessThan(1_000);
+      // It ignored the SIGTERM: still there a second later.
+      await Bun.sleep(1_000);
+      expect(brokerAlive()).toBe(true);
+      expect(await waitGone(2_500)).toBe(true);
+      expect(Date.now() - started).toBeLessThan(4_000);
+    } finally {
+      delete process.env.STANDIN_MODE;
+    }
+  }, 15_000);
+
+  test("with limits, the timeout escalates the same way: a broker that ignores SIGTERM and prints nothing is ended", async () => {
+    process.env.STANDIN_MODE = "stubborn-quiet";
+    try {
+      const started = Date.now();
+      const res = await brokerExec(request(0), env(), 500, {
+        maxStdoutBytes: 64 * 1024,
+        maxStderrBytes: 64 * 1024,
+      });
+      expect(res.code).not.toBe(0);
+      // SIGTERM at 0.5 s is ignored; SIGKILL 2 s later; its last `sleep 1`
+      // child closes the pipes at most 1 s after that.
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(await waitGone(1_000)).toBe(true);
+    } finally {
+      delete process.env.STANDIN_MODE;
+    }
+  }, 15_000);
+
+  test("many one-byte chunks are read whole and right, and one byte over is still too large", async () => {
+    const text = Array.from({ length: 50_000 }, (_, i) => String.fromCharCode(97 + (i % 26))).join("");
+    const oneByteChunks = () =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const byte of Buffer.from(text)) controller.enqueue(Uint8Array.of(byte));
+          controller.close();
+        },
+      });
+    let over = 0;
+    expect(await readLimited(oneByteChunks(), text.length, () => over++)).toBe(text);
+    expect(over).toBe(0);
+    expect(await readLimited(oneByteChunks(), text.length - 1, () => over++)).toBeNull();
+    expect(over).toBe(1);
+    // A multi-byte character split across chunks is put back together.
+    const accented = "Žluťoučký kůň ".repeat(500);
+    const split = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const byte of Buffer.from(accented)) controller.enqueue(Uint8Array.of(byte));
+        controller.close();
+      },
+    });
+    expect(await readLimited(split, Buffer.byteLength(accented), () => over++)).toBe(accented);
+  });
+
+  test("the brokered backend reads the history capture up to 16 MiB, the visible screen up to 1 MiB, everything else up to 256 KiB", async () => {
+    expect(BROKERED_CAPTURE_MAX_BYTES).toBe(16 * 1024 * 1024);
+    expect(BROKERED_VISIBLE_CAPTURE_MAX_BYTES).toBe(1024 * 1024);
+    expect(BROKERED_CONTROL_MAX_BYTES).toBe(256 * 1024);
+    process.env.DECKTERM_RUNTIME_ENV = "development";
+    process.env.DECKTERM_BROKER_PATH = brokerPath;
+    const backend = new BrokeredTmuxBackend({
+      namespace: "test",
+      captureRoot: root,
+      exec: { uid: 65534, gid: 65534, osUsername: "nobody" },
+    });
+    const session = "deckterm_test_limit";
+    const sized = async <T,>(bytes: number, ask: () => Promise<T>): Promise<T> => {
+      process.env.STANDIN_BYTES = String(bytes);
+      try {
+        return await ask();
+      } finally {
+        delete process.env.STANDIN_BYTES;
+      }
+    };
+    try {
+      // The visible screen: 1 MiB whole, one byte more refused.
+      expect((await sized(1024 * 1024, () => backend.captureVisible(session)))?.length).toBe(
+        1024 * 1024,
+      );
+      expect(await sized(1024 * 1024 + 1, () => backend.captureVisible(session))).toBeNull();
+      // The history capture: over 1 MiB is fine; 16 MiB whole, one byte more refused.
+      expect((await sized(16 * 1024 * 1024, () => backend.capture(session))).length).toBe(
+        16 * 1024 * 1024,
+      );
+      expect(await sized(16 * 1024 * 1024 + 1, () => backend.capture(session))).toBe("");
+      // Anything else (here the session list of slice I7): 256 KiB.
+      expect((await sized(256 * 1024, () => backend.listSessionsWithCreated()))?.length).toBe(
+        256 * 1024,
+      );
+      expect(await sized(256 * 1024 + 1, () => backend.listSessionsWithCreated())).toBeNull();
+    } finally {
+      delete process.env.DECKTERM_RUNTIME_ENV;
+      delete process.env.DECKTERM_BROKER_PATH;
+    }
+  }, 30_000);
 });
