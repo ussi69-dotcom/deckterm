@@ -148,14 +148,58 @@ export type BrokerExecResult = {
   stderr: string;
 };
 
+/** What `brokerExec` answers when the broker printed more than the caller's
+ *  byte limit: it was killed, and its output is thrown away. The broker never
+ *  exits 125 itself. */
+export const BROKER_OUTPUT_TOO_LARGE = 125;
+
+/** Byte limits for what `brokerExec` reads (isolation plan slice I10, round
+ *  2): the answer may come from a server the person controls. */
+export type BrokerOutputLimits = {
+  maxStdoutBytes?: number;
+  maxStderrBytes?: number;
+};
+
+/** Reads a stream to the end, or stops once it holds more than `maxBytes`
+ *  (then null). Without a limit it reads everything, as before. */
+async function readLimited(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes: number | undefined,
+  onOver: () => void,
+): Promise<string | null> {
+  if (maxBytes === undefined) return new Response(stream).text();
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        onOver();
+        reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 /**
  * Run a non-PTY broker `exec` (e.g. a tmux control command), capturing output.
- * A hard timeout (default 30s) kills a hung invocation (design §3.3).
+ * A hard timeout (default 30s) kills a hung invocation (design §3.3). With
+ * `limits`, a broker that prints more than a limit on stdout or stderr is
+ * killed and answered as BROKER_OUTPUT_TOO_LARGE with empty output.
  */
 export async function brokerExec(
   opts: BrokerSpawnOptions,
   env: Record<string, string | undefined> = process.env,
   timeoutMs = 30_000,
+  limits: BrokerOutputLimits = {},
 ): Promise<BrokerExecResult> {
   const argv = buildBrokerArgv(resolveBrokerPath(env), "exec", opts);
   const proc = Bun.spawn(argv, {
@@ -174,12 +218,36 @@ export async function brokerExec(
       // already gone
     }
   }, timeoutMs);
+  // Past a limit: stop reading (the cancelled pipe makes the writer fail on
+  // its next write), end the broker the way the timeout does (sudo passes
+  // SIGTERM on to it), and answer at once, without waiting for the rest.
+  let tooLarge = false;
+  let markTooLarge!: () => void;
+  const overLimit = new Promise<null>((resolve) => {
+    markTooLarge = () => resolve(null);
+  });
+  const stop = () => {
+    if (tooLarge) return;
+    tooLarge = true;
+    try {
+      proc.kill();
+    } catch {
+      // already gone
+    }
+    markTooLarge();
+  };
   try {
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
+    const read = Promise.all([
+      readLimited(proc.stdout, limits.maxStdoutBytes, stop),
+      readLimited(proc.stderr, limits.maxStderrBytes, stop),
       proc.exited,
     ]);
+    const done = await Promise.race([read, overLimit]);
+    if (done === null || tooLarge || done[0] === null || done[1] === null) {
+      read.catch(() => {});
+      return { code: BROKER_OUTPUT_TOO_LARGE, stdout: "", stderr: "" };
+    }
+    const [stdout, stderr, code] = done;
     return { code, stdout, stderr };
   } finally {
     clearTimeout(timer);

@@ -990,6 +990,46 @@ describe("attach exit under isolation", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 18a2 · Agent signals and the live folder under isolation (isolation plan
+// slice I10). The runtime sync asks alice's own tmux server, through the
+// broker, what runs in her terminal and where her shell is: a known agent
+// command started in her shell sets the running and agent state, and her
+// terminal's folder follows her shell.
+// ---------------------------------------------------------------------------
+describe("agent signals under isolation", () => {
+  test("a known agent command in alice's shell sets the running state, and her live folder follows her shell", async () => {
+    const res = await createTerminal(PERSONAS.alice, ALICE_HOME);
+    expect(res.status).toBe(200);
+    const id = (await res.json()).id as string;
+    const project = `${ALICE_HOME}/i10-project`;
+    // "claude" is a small script in her home: an agent-like command line
+    // (the process tree shows "/bin/sh $HOME/claude"), started in the
+    // background so the shell stays free and its folder is the pane's.
+    await h.runInTerminal(
+      PERSONAS.alice,
+      id,
+      `mkdir -p ${project}; cd ${project}; printf '#!/bin/sh\\nwhile :; do sleep 1; done\\n' > "$HOME/claude"; chmod +x "$HOME/claude"; "$HOME/claude" &`,
+    );
+    type Entry = { id: string; cwd: string; running: boolean; agentName: string | null };
+    let entry: Entry | undefined;
+    // A brokered pane is asked at most every 10 s, and only after it printed
+    // something (or once a minute): 60 s covers the slowest case.
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline) {
+      const list = await h.fetchAs(PERSONAS.alice, "/api/terminals");
+      expect(list.status).toBe(200);
+      entry = ((await list.json()) as Entry[]).find((t) => t.id === id);
+      if (entry?.agentName === "claude" && entry.running && entry.cwd === project) break;
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    expect(entry?.cwd).toBe(project);
+    expect(entry?.running).toBe(true);
+    expect(entry?.agentName).toBe("claude");
+    await h.runInTerminal(PERSONAS.alice, id, 'kill %1; rm -f "$HOME/claude"');
+  }, 120000);
+});
+
+// ---------------------------------------------------------------------------
 // 18b · Restart: verified sessions are adopted (isolation plan slice I7).
 // After a restart DeckTerm gives a session back only when the person, the
 // mapping, the account and the tmux session in the broker's own server all
