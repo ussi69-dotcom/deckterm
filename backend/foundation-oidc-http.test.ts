@@ -656,6 +656,32 @@ test("the revoke row of a disable names the administrator who disabled the perso
   }
 });
 
+test("audit data of the people routes holds a fixed vocabulary, never the request's raw role or disabled value (review round 2)", async () => {
+  const owner = newSession(ownerId, OID_A);
+  const raw = { injected: "x".repeat(40) };
+  const created = await send("/api/users", {
+    method: "POST",
+    cookie: owner.handle,
+    body: { provider: "oidc", objectId: "not-a-guid", role: raw },
+  });
+  expect([400, 409]).toContain(created.res.status);
+  const updated = await send(`/api/users/${ownerId}`, {
+    method: "PATCH",
+    cookie: owner.handle,
+    body: { role: raw, disabled: raw },
+  });
+  expect(updated.res.status).toBe(400);
+  const rows = query<{ action: string; data_json: string }>(
+    "SELECT action, data_json FROM audit_events WHERE action IN ('users.create', 'users.update') AND decision = 'deny' ORDER BY created_at DESC, rowid DESC LIMIT 2",
+  );
+  expect(rows.map((row) => row.action).sort()).toEqual(["users.create", "users.update"]);
+  for (const row of rows) {
+    expect(row.data_json).not.toContain("injected");
+    expect(JSON.parse(row.data_json).role).toBe("invalid");
+  }
+  expect(JSON.parse(rows.find((row) => row.action === "users.update")!.data_json).disabled).toBe("invalid");
+});
+
 test("Setup doctor with company sign-in: a member's call opens no key or certificate file and no line names a sign-in file; the owner's still says what is wrong (review of the integrated pass, F3)", async () => {
   const doctorDir = await mkdtemp(join(process.env.TMPDIR || "/tmp", "dk-o5-http-doctor-"));
   process.env.DECKTERM_TRUSTED_TEAM = "1";

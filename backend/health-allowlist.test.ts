@@ -3,7 +3,7 @@ import { afterAll, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { createSession } from "./services/auth-sessions";
+import { createSession, revokeSession } from "./services/auth-sessions";
 import { createTestClientCredential } from "./oidc-test-issuer";
 
 // /api/health must stay reachable without a Cloudflare Access JWT: the deploy
@@ -110,13 +110,14 @@ test("company sign-in: without a valid sign-in session /api/health answers only 
   ] as Record<string, string>[]) {
     const res = await app.fetch(new Request("http://deckterm.test/api/health", { headers }));
     expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control") ?? "").toContain("no-store");
     const body = await res.json();
     expect(Object.keys(body).sort()).toEqual(["release", "status"]);
     expect(body.status).toBe("ok");
   }
 });
 
-test("company sign-in: with a valid sign-in session /api/health also answers the terminal count, the maximum and the uptime", async () => {
+test("company sign-in: only a session with a person gets the full health answer; a waiting, a revoked and an expired session get status and release, and both answers are no-store (review round 2)", async () => {
   const app = await companySignInApp();
   // Opens the foundation state through a session lookup.
   await app.fetch(
@@ -124,27 +125,59 @@ test("company sign-in: with a valid sign-in session /api/health also answers the
       headers: { cookie: `__Host-deckterm_session=${"A".repeat(43)}` },
     }),
   );
+  const subject = "oid:1111aaaa-2222-4333-8444-55555555cafe";
+  const identity = { provider: "oidc", issuer: ISSUER, subject };
   const db = new Database(join(scratch, "state", "deckterm.db"));
-  let handle = "";
+  const handles: Record<string, string> = {};
   try {
-    const created = createSession(db, {
-      userId: null,
-      identity: { provider: "oidc", issuer: ISSUER, subject: "oid:1111aaaa-2222-4333-8444-55555555cafe" },
-      fingerprint,
-      now: new Date(),
+    const make = (name: string, userId: string | null, extra: { now?: Date; maxLifetimeMs?: number } = {}) => {
+      const created = createSession(db, {
+        userId,
+        identity,
+        fingerprint,
+        now: extra.now ?? new Date(),
+        maxLifetimeMs: extra.maxLifetimeMs,
+      });
+      if (!created.ok) throw new Error(`session refused: ${created.reason}`);
+      handles[name] = created.handle;
+      return created.session;
+    };
+    // Before anyone is added: the waiting session of the first sign-in.
+    make("waiting", null);
+    // A person (a member is enough; no owner is needed for this answer).
+    const at = new Date().toISOString();
+    db.query(
+      `INSERT INTO users (id, email, display_name, role, disabled, created_at, updated_at)
+       VALUES ('user_health_a', NULL, NULL, 'member', 0, ?, ?)`,
+    ).run(at, at);
+    db.query(
+      `INSERT INTO auth_identities (id, provider, issuer, provider_subject, user_id, email, created_at, updated_at)
+       VALUES ('ident_health_a', 'oidc', ?, ?, 'user_health_a', NULL, ?, ?)`,
+    ).run(ISSUER, subject, at, at);
+    make("person", "user_health_a");
+    const revoked = make("revoked", "user_health_a");
+    revokeSession(db, revoked.id, { now: new Date(), reason: "signed_out" });
+    make("expired", "user_health_a", {
+      now: new Date(Date.now() - 2 * 60 * 60 * 1000),
+      maxLifetimeMs: 60 * 1000,
     });
-    if (!created.ok) throw new Error(`session refused: ${created.reason}`);
-    handle = created.handle;
   } finally {
     db.close();
   }
-  const res = await app.fetch(
-    new Request("http://deckterm.test/api/health", {
-      headers: { cookie: `__Host-deckterm_session=${handle}` },
-    }),
-  );
-  expect(res.status).toBe(200);
-  const body = await res.json();
+  const health = async (handle: string) => {
+    const res = await app.fetch(
+      new Request("http://deckterm.test/api/health", {
+        headers: { cookie: `__Host-deckterm_session=${handle}` },
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control") ?? "").toContain("no-store");
+    return res.json();
+  };
+  for (const name of ["waiting", "revoked", "expired"]) {
+    expect([name, Object.keys(await health(handles[name])).sort()]).toEqual([name, ["release", "status"]]);
+  }
+  const body = await health(handles.person);
   expect(Object.keys(body).sort()).toEqual(
     ["build", "maxTerminals", "release", "status", "terminals", "uptime", "version"].sort(),
   );

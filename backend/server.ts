@@ -48,7 +48,7 @@ import {
   readSessionHandle,
   registerOidcAuthRoutes,
   registerOidcSignInRoutes,
-  requestHasLiveSession,
+  requestHasPersonSession,
   revokeSessionsOfDisabledUser,
   revokeSessionsOfOtherConfigurations,
   revokeSessionsWithoutSignIn,
@@ -7414,17 +7414,37 @@ async function killUserSessions(
 ): Promise<RevocationOutcome | null> {
   const state = await getFoundationState();
   // Company sign-in (slice O5a): disabling a person also ends their sign-in
-  // sessions (none exist with company sign-in off).
+  // sessions (none exist with company sign-in off). Review round 2: their
+  // terminal sockets close with 4401 first, whatever the database does, and a
+  // failed revoke does not stop the kill below; it is thrown at the end, so
+  // the caller still fails.
+  let revokeFailed = false;
+  let revokeError: unknown = null;
   if (reason === "user_disabled") {
-    revokeSessionsOfDisabledUser(
-      state.db,
-      userId,
-      new Date(),
-      opts.actorUserId ?? null,
-    );
-    // Slice O6: and closes their sessions' terminal sockets with 4401 now.
     oidcSocketSessions?.endSessionsOfUser(userId);
+    try {
+      revokeSessionsOfDisabledUser(
+        state.db,
+        userId,
+        new Date(),
+        opts.actorUserId ?? null,
+      );
+    } catch (err) {
+      revokeFailed = true;
+      revokeError = err;
+    }
   }
+  const outcome = await revokeUserSessionsUnderLock(state, userId, reason, opts);
+  if (revokeFailed) throw revokeError;
+  return outcome;
+}
+
+async function revokeUserSessionsUnderLock(
+  state: FoundationState,
+  userId: string,
+  reason: string,
+  opts: { osUid?: number; uidLockHeld?: boolean; ownCreates?: number },
+): Promise<RevocationOutcome | null> {
   // Isolation plan I5: the uid whose tmux server scope is stopped is the
   // mapping's recorded uid, read before anything changes here. A caller that
   // changes or removes the mapping row passes the uid it read before that.
@@ -9112,6 +9132,24 @@ async function resolvePtyExecutionContext(
   };
 }
 
+/**
+ * Review round 2: the audit data of the people routes holds a fixed
+ * vocabulary, never the request's raw value. A role is "owner", "admin",
+ * "member" or "invalid"; disabled is a boolean or "invalid". An absent value
+ * stays absent.
+ */
+function auditRole(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  return value === "owner" || value === "admin" || value === "member"
+    ? value
+    : "invalid";
+}
+
+function auditDisabled(value: unknown): boolean | "invalid" | undefined {
+  if (value === undefined) return undefined;
+  return typeof value === "boolean" ? value : "invalid";
+}
+
 export function createWebApp(
   options: {
     /** Company sign-in: the session gate's clock (tests move it). */
@@ -9379,11 +9417,12 @@ export function createWebApp(
   // Health endpoint
   app.get("/api/health", async (c) => {
     // Company sign-in (review of the integrated pass, F7): no edge stands in
-    // front, so without a valid sign-in session the answer holds only what
-    // its readers outside the app read: status and release (the release
-    // driver behind the installer, upgrade and rollback, and the doctor).
-    // The rest is for signed-in people.
-    if (oidcHttp && !(await requestHasLiveSession(c, oidcHttp))) {
+    // front, so without a valid sign-in session of a person the answer holds
+    // only what its readers outside the app read: status and release (the
+    // release driver behind the installer, upgrade and rollback, and the
+    // doctor). The rest is for signed-in people; a waiting session before the
+    // first owner is not one (I8, review round 2).
+    if (oidcHttp && !(await requestHasPersonSession(c, oidcHttp))) {
       return c.json({ status: "ok", release: DECKTERM_RELEASE });
     }
     return c.json({
@@ -9555,7 +9594,7 @@ export function createWebApp(
       c,
       requestedRole === "admin" ? ["owner"] : ["owner", "admin"],
       "users.create",
-      { role: body.role },
+      { role: auditRole(body.role) },
     );
     if (!gate.ok) return c.json(gate.body, gate.status as never);
 
@@ -9594,7 +9633,7 @@ export function createWebApp(
         resourceId: null,
         decision: "deny",
         reason,
-        data: { ...auditIdentity, role: body.role },
+        data: { ...auditIdentity, role: auditRole(body.role) },
       });
       return c.json({ error: reason, reason }, status);
     };
@@ -9674,8 +9713,8 @@ export function createWebApp(
     const body = await readJsonObjectBody(c.req);
     const gate = await requireRole(c, ["owner", "admin"], "users.update", {
       targetId,
-      role: body.role,
-      disabled: body.disabled,
+      role: auditRole(body.role),
+      disabled: auditDisabled(body.disabled),
     });
     if (!gate.ok) return c.json(gate.body, gate.status as never);
 
@@ -9688,7 +9727,10 @@ export function createWebApp(
         resourceId: targetId,
         decision: "deny",
         reason,
-        data: { role: body.role, disabled: body.disabled },
+        data: {
+          role: auditRole(body.role),
+          disabled: auditDisabled(body.disabled),
+        },
       });
       return c.json({ error: reason, reason }, status);
     };
@@ -16728,6 +16770,9 @@ async function startOwnedWebServer(
                 return;
               }
               if (parsed.type === "input") {
+                // Review round 2: input whose data is not text is dropped
+                // (it never counted as activity either).
+                if (typeof parsed.data !== "string") return;
                 debug(`Input ${terminalId}`);
                 term.lastActivityAt = Date.now();
                 if (term.agentName && hasVisibleUserInput(parsed.data)) {

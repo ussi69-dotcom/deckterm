@@ -338,20 +338,24 @@ export function createOidcSessionGate(deps: OidcHttpDeps): MiddlewareHandler {
 }
 
 /**
- * Whether the request carries the cookie of a session that is good now: the
- * gate's own lookup, without a touch. For an open path, which the gate lets
- * through without looking (review of the integrated pass, F7: /api/health).
+ * Whether the request carries the cookie of a session that is good now AND
+ * has a person: the gate's own lookup, without a touch. A waiting session
+ * (before the first owner) has no person and reaches only sign-out, status
+ * and bootstrap (invariant I8), so it does not count. For an open path, which
+ * the gate lets through without looking (review of the integrated pass, F7
+ * and round 2: /api/health).
  */
-export async function requestHasLiveSession(
+export async function requestHasPersonSession(
   c: Context,
   deps: OidcHttpDeps,
 ): Promise<boolean> {
   const handle = readSessionHandle(c.req.header("cookie"));
   if (!handle) return false;
-  return lookupSession(await deps.db(), handle, {
+  const check = lookupSession(await deps.db(), handle, {
     now: deps.clock(),
     fingerprint: deps.config.fingerprint,
-  }).ok;
+  });
+  return check.ok && check.session.userId !== null;
 }
 
 /** Every /auth/* and /api/auth/* response (design 5.1, "Hygiene"). Installed
@@ -398,17 +402,27 @@ export function registerOidcAuthRoutes(app: Hono, deps: OidcHttpDeps): void {
     if (!session) return signInRequired(c);
     const db = await deps.db();
     const now = deps.clock();
-    revokeSession(db, session.id, { now, reason: "signed_out" });
-    deps.sessionEnded?.(session.id);
-    writeAuditEvent(db, {
-      actorUserId: oidcActorFromSession(session).id,
-      action: "auth.signout",
-      resourceType: "auth_session",
-      resourceId: session.id,
-      decision: "allow",
-      reason: "signed_out",
-      now,
-    });
+    // The revoke and its audit row are one transaction (invariant I18,
+    // review round 2); the session's sockets close whatever it did.
+    try {
+      db.transaction(() => {
+        revokeSession(db, session.id, { now, reason: "signed_out" });
+        writeAuditEvent(db, {
+          actorUserId: oidcActorFromSession(session).id,
+          action: "auth.signout",
+          resourceType: "auth_session",
+          resourceId: session.id,
+          decision: "allow",
+          reason: "signed_out",
+          now,
+        });
+      }).immediate();
+    } catch {
+      noStore(c);
+      return c.json({ error: "Sign-out failed", reason: "internal_error" }, 500);
+    } finally {
+      deps.sessionEnded?.(session.id);
+    }
     c.header("Set-Cookie", sessionCookieHeader(null), { append: true });
     c.header("Set-Cookie", clearedLoginCookieHeader(), { append: true });
     const redirect = deps.client
@@ -484,23 +498,51 @@ export function revokeSessionsOfDisabledUser(
   now: Date = new Date(),
   actorUserId: string | null = null,
 ): number {
-  const revoked = revokeAllSessionsForUser(db, userId, {
-    now,
-    reason: "user_disabled",
-  });
-  if (revoked > 0) {
-    writeAuditEvent(db, {
-      actorUserId,
-      action: "auth.sessions.revoke",
-      resourceType: "user",
-      resourceId: userId,
-      decision: "allow",
-      reason: "user_disabled",
-      data: { sessionsRevoked: revoked },
+  // One transaction with its audit row (invariant I18, review round 2).
+  return db.transaction(() => {
+    const revoked = revokeAllSessionsForUser(db, userId, {
       now,
+      reason: "user_disabled",
     });
-  }
-  return revoked;
+    if (revoked > 0) {
+      writeAuditEvent(db, {
+        actorUserId,
+        action: "auth.sessions.revoke",
+        resourceType: "user",
+        resourceId: userId,
+        decision: "allow",
+        reason: "user_disabled",
+        data: { sessionsRevoked: revoked },
+        now,
+      });
+    }
+    return revoked;
+  }).immediate();
+}
+
+/** A start-up revoke and its one audit row (when anything ended) in one
+ * transaction (invariant I18, review round 2). */
+function revokeWithAuditRow(
+  db: Database,
+  revoke: () => { sessionsRevoked: number; loginTransactionsDeleted: number },
+  reason: string,
+  now: Date,
+): { sessionsRevoked: number; loginTransactionsDeleted: number } {
+  return db.transaction(() => {
+    const result = revoke();
+    if (result.sessionsRevoked > 0 || result.loginTransactionsDeleted > 0) {
+      writeAuditEvent(db, {
+        actorUserId: null,
+        action: "auth.sessions.revoke",
+        resourceType: "auth_session",
+        decision: "allow",
+        reason,
+        data: { ...result },
+        now,
+      });
+    }
+    return result;
+  }).immediate();
 }
 
 /**
@@ -512,19 +554,12 @@ export function revokeSessionsOfOtherConfigurations(
   db: Database,
   opts: { fingerprint: string; now: Date },
 ): { sessionsRevoked: number; loginTransactionsDeleted: number } {
-  const result = revokeForeignFingerprints(db, opts);
-  if (result.sessionsRevoked > 0 || result.loginTransactionsDeleted > 0) {
-    writeAuditEvent(db, {
-      actorUserId: null,
-      action: "auth.sessions.revoke",
-      resourceType: "auth_session",
-      decision: "allow",
-      reason: "config_changed",
-      data: { ...result },
-      now: opts.now,
-    });
-  }
-  return result;
+  return revokeWithAuditRow(
+    db,
+    () => revokeForeignFingerprints(db, opts),
+    "config_changed",
+    opts.now,
+  );
 }
 
 /**
@@ -544,19 +579,12 @@ export function revokeSessionsWithoutSignIn(
     db.query("SELECT 1 FROM auth_sessions WHERE revoked_at IS NULL LIMIT 1").get() ||
     db.query("SELECT 1 FROM oidc_login_transactions LIMIT 1").get();
   if (!anything) return { sessionsRevoked: 0, loginTransactionsDeleted: 0 };
-  const result = revokeAllSessions(db, { now: opts.now, reason: "config_changed" });
-  if (result.sessionsRevoked > 0 || result.loginTransactionsDeleted > 0) {
-    writeAuditEvent(db, {
-      actorUserId: null,
-      action: "auth.sessions.revoke",
-      resourceType: "auth_session",
-      decision: "allow",
-      reason: "signin_off",
-      data: { ...result },
-      now: opts.now,
-    });
-  }
-  return result;
+  return revokeWithAuditRow(
+    db,
+    () => revokeAllSessions(db, { now: opts.now, reason: "config_changed" }),
+    "signin_off",
+    opts.now,
+  );
 }
 
 // ── the way in: /auth/login, /auth/callback, /auth/signed-out (O5b) ────────
@@ -862,20 +890,37 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
       // Re-checks the person and the identity inside the insert's own
       // transaction; before bootstrap it makes the waiting session.
       const now = deps.clock();
-      const created = createSession(db, {
-        userId: resolved?.user.id ?? null,
-        identity: {
-          provider: "oidc",
-          issuer: identity.issuer,
-          subject: identity.subject,
-        },
-        email: identity.email,
-        userAgent: c.req.header("user-agent") ?? null,
-        fingerprint,
-        now,
-        maxLifetimeMs: maxLifetimeMs(deps.config),
-        idleTimeoutMs: idleTimeoutMs(deps.config),
-      });
+      // The session and its "auth.signin" row are one transaction (invariant
+      // I18, review round 2): when the row cannot be written no session
+      // stays, and the catch below answers internal_error.
+      const created = db.transaction(() => {
+        const made = createSession(db, {
+          userId: resolved?.user.id ?? null,
+          identity: {
+            provider: "oidc",
+            issuer: identity.issuer,
+            subject: identity.subject,
+          },
+          email: identity.email,
+          userAgent: c.req.header("user-agent") ?? null,
+          fingerprint,
+          now,
+          maxLifetimeMs: maxLifetimeMs(deps.config),
+          idleTimeoutMs: idleTimeoutMs(deps.config),
+        });
+        if (made.ok) {
+          writeAuditEvent(db, {
+            actorUserId: oidcActorFromSession(made.session).id,
+            action: "auth.signin",
+            resourceType: "auth_session",
+            resourceId: made.session.id,
+            decision: "allow",
+            reason: made.session.userId === null ? "bootstrap_pending" : "signed_in",
+            now,
+          });
+        }
+        return made;
+      }).immediate();
       if (!created.ok) return refused(created.reason);
       return {
         kind: "signed_in",
@@ -922,15 +967,6 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
       return c.html(notInvitedPageHtml(outcome), 403);
     }
     const signedInAt = deps.clock();
-    writeAuditEvent(db, {
-      actorUserId: oidcActorFromSession(outcome.session).id,
-      action: "auth.signin",
-      resourceType: "auth_session",
-      resourceId: outcome.session.id,
-      decision: "allow",
-      reason: outcome.session.userId === null ? "bootstrap_pending" : "signed_in",
-      now: signedInAt,
-    });
     c.header(
       "Set-Cookie",
       sessionCookieHeader({

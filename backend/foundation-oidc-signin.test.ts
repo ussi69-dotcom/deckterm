@@ -1052,6 +1052,63 @@ test("every route registered under /auth/ is on the explicit list of public sign
   expect(existsSync(join(import.meta.dir, "..", "web", "auth"))).toBe(false);
 });
 
+// Review round 2 (P2-2, invariant I18): the session row and its audit row
+// commit together. When the audit row cannot be written, no session stays,
+// no session cookie is set and the browser gets the internal_error refusal.
+test("a sign-in whose audit row cannot be written leaves no session and sets no session cookie", async () => {
+  const sessionsBefore = count("SELECT count(*) AS n FROM auth_sessions");
+  const trigger = openDb();
+  try {
+    trigger.exec(
+      "CREATE TRIGGER test_fail_signin_audit BEFORE INSERT ON audit_events WHEN NEW.action = 'auth.signin' AND NEW.decision = 'allow' BEGIN SELECT RAISE(ABORT, 'test: the audit row fails'); END",
+    );
+  } finally {
+    trigger.close();
+  }
+  try {
+    const attempt = await signIn(OWNER);
+    expect(attempt.callback.res.status).toBe(302);
+    expect(attempt.callback.location).toBe("/signin.html?reason=internal_error");
+    expect(attempt.sessionHandle).toBeUndefined();
+    expect(count("SELECT count(*) AS n FROM auth_sessions")).toBe(sessionsBefore);
+  } finally {
+    run("DROP TRIGGER IF EXISTS test_fail_signin_audit");
+  }
+  // The same sign-in works once the audit row can be written.
+  const ok = await signIn(OWNER);
+  expect(ok.sessionHandle).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  expect(count("SELECT count(*) AS n FROM auth_sessions")).toBe(sessionsBefore + 1);
+});
+
+test("a start-up revoke whose audit row cannot be written changes nothing (one transaction)", () => {
+  const db = new Database(":memory:");
+  try {
+    db.exec("PRAGMA foreign_keys = ON");
+    migrateFoundationDb(db);
+    const created = createSession(db, {
+      userId: null,
+      identity: { provider: "oidc", issuer: ISSUER, subject: "oid:" + WAITING.oid },
+      fingerprint,
+      now: new Date(),
+    });
+    if (!created.ok) throw new Error("session refused: " + created.reason);
+    db.exec(
+      "CREATE TRIGGER test_fail_revoke_audit BEFORE INSERT ON audit_events WHEN NEW.reason = 'signin_off' BEGIN SELECT RAISE(ABORT, 'test: the audit row fails'); END",
+    );
+    expect(() => revokeSessionsWithoutSignIn(db, { now: new Date() })).toThrow();
+    const revokedAt = () =>
+      (db.query("SELECT revoked_at FROM auth_sessions WHERE id = ?").get(created.session.id) as {
+        revoked_at: number | null;
+      }).revoked_at;
+    expect(revokedAt()).toBeNull();
+    db.exec("DROP TRIGGER test_fail_revoke_audit");
+    expect(revokeSessionsWithoutSignIn(db, { now: new Date() }).sessionsRevoked).toBe(1);
+    expect(revokedAt()).not.toBeNull();
+  } finally {
+    db.close();
+  }
+});
+
 test("no token, code or key material in any response body, cookie or audit row", async () => {
   // One more full sign-in, so the issuer's tokens exist.
   await signIn(OWNER);

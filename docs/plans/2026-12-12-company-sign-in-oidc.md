@@ -670,8 +670,12 @@ public route list pin behaviour that was already right, and each was shown to ca
   needs only the 200, and the sign-in page does not ask. Version, build, terminal count, maximum and uptime are for
   signed-in people; the app's release watch reads `build` with its session. Cloudflare Access and the legacy modes
   answer as before.
-- **Decided here:** a waiting session (signed in before the first owner exists) is a valid sign-in session for the
-  health answer.
+- **Review round 2** (the second model's review of this pass): a waiting session (signed in before the first owner
+  exists) gets only the short health answer, since it reaches nothing but sign-out, status and bootstrap (I8); only
+  input that delivers at least one character counts as activity, and an input whose data is not text is dropped; a
+  disable closes the person's sockets first and a failed sign-in revoke no longer stops the terminal kill (the request
+  still fails); a sign-in, a sign-out, the revoke of a disable and the start-up revokes commit with their audit row in
+  one transaction (I18); the audit data of the people routes holds a fixed vocabulary for role and disabled.
 - **Checks:** every sign-in test file run alone, all green (`foundation-oidc-http` 17 pass, `foundation-oidc-signin`
   28, `oidc-socket-sessions` 13, `health-allowlist` 5, `foundation-env-info` 2, `startup-failure` 19, the others
   unchanged in count); `tsc`, the type check of `scripts/` and the test census 0. The whole unit gate was not run.

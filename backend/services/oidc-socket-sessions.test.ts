@@ -305,7 +305,7 @@ test("a timer that finds the idle time moved over HTTP sets itself again", () =>
   expectEnded(s);
 });
 
-test("resize, ping and output do not extend, input does (at most once a minute)", () => {
+test("resize, ping, output and empty input do not extend, input does (at most once a minute)", () => {
   // How the server tells input from the rest of a terminal socket's messages.
   expect(isTerminalInputMessage(JSON.stringify({ type: "input", data: "ls\r" }))).toBe(true);
   expect(isTerminalInputMessage("plain text")).toBe(true);
@@ -313,6 +313,10 @@ test("resize, ping and output do not extend, input does (at most once a minute)"
   for (const type of ["resize", "ping", "scrollback", "scroll-to", "resume-ready"]) {
     expect(isTerminalInputMessage(JSON.stringify({ type, cols: 80, rows: 24 }))).toBe(false);
   }
+  // Review round 2: input that delivers nothing is not activity.
+  const emptyInput = JSON.stringify({ type: "input", data: "" });
+  expect(isTerminalInputMessage(emptyInput)).toBe(false);
+  expect(isTerminalInputMessage(new Uint8Array(0))).toBe(false);
 
   const h = harness();
   const a = addPerson(h.db, "user_a", OID_A);
@@ -324,6 +328,9 @@ test("resize, ping and output do not extend, input does (at most once a minute)"
   for (let i = 0; i < 5; i += 1) {
     expect(h.sessions.allowMessage(session.id, s, false)).toBe(true);
   }
+  expect(h.row(session.id)).toEqual(before);
+  // Empty input, read as the server reads it, does not extend either.
+  expect(h.sessions.allowMessage(session.id, s, isTerminalInputMessage(emptyInput))).toBe(true);
   expect(h.row(session.id)).toEqual(before);
 
   expect(h.sessions.allowMessage(session.id, s, true)).toBe(true);
@@ -470,4 +477,45 @@ test("in company sign-in mode an upgrade whose actor has no session id is refuse
   const open = source.slice(openStart, source.indexOf("handoffTmuxSession(", openStart));
   expect(open).toContain("data.authSessionId === undefined");
   expect(open).toContain("ws.close(SESSION_ENDED_CLOSE_CODE, SESSION_ENDED_CLOSE_REASON)");
+});
+
+// Review round 2 of the integrated sign-in pass (P1-2): a message counts as
+// activity exactly when the message handler in server.ts writes at least one
+// character to the terminal. Read against the handler line by line: binary is
+// decoded and written; text that is not JSON is written as it is (the catch);
+// JSON null makes the handler's ".type" read throw, so its catch writes the
+// text as it is; JSON whose type is "input" writes its data, and the handler
+// drops an input whose data is not a string; everything else (other JSON
+// values, resize, ping, scroll, resume) writes nothing.
+test("only a message that delivers at least one character counts as input", () => {
+  const cases: Array<[string, string | Uint8Array, boolean]> = [
+    ["empty binary", new Uint8Array(0), false],
+    ["one byte", new Uint8Array([97]), true],
+    ["empty text", "", false],
+    ["plain text", "ls -la", true],
+    ["JSON null", "null", true],
+    ["JSON number", "5", false],
+    ["JSON string", JSON.stringify("x"), false],
+    ["JSON array", "[]", false],
+    ["JSON object", "{}", false],
+    ["input with an empty string", JSON.stringify({ type: "input", data: "" }), false],
+    ["input with one character", JSON.stringify({ type: "input", data: "a" }), true],
+    ["input with a number", JSON.stringify({ type: "input", data: 5 }), false],
+    ["input with an object", JSON.stringify({ type: "input", data: { a: 1 } }), false],
+    ["input without data", JSON.stringify({ type: "input" }), false],
+    ["resize", JSON.stringify({ type: "resize", cols: 80, rows: 24 }), false],
+    ["ping", JSON.stringify({ type: "ping" }), false],
+  ];
+  const answers = cases.map(([name, message]) => [name, isTerminalInputMessage(message)]);
+  expect(answers).toEqual(cases.map(([name, , expected]) => [name, expected]));
+
+  // server.ts drops an input message whose data is not a string before it
+  // touches the terminal (no activity time, no prompt state, no write).
+  const source = readFileSync(join(import.meta.dir, "..", "server.ts"), "utf8");
+  const branch = source.indexOf('if (parsed.type === "input") {');
+  expect(branch).toBeGreaterThan(-1);
+  const body = source.slice(branch, source.indexOf("writeTerminalInput(", branch));
+  const guard = body.indexOf('if (typeof parsed.data !== "string") return;');
+  expect(guard).toBeGreaterThan(-1);
+  expect(guard).toBeLessThan(body.indexOf("term.lastActivityAt = Date.now();"));
 });
