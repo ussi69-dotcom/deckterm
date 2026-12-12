@@ -356,7 +356,9 @@ The actor is always the caller's canonical id, as today (`server.ts:2607-2622`).
   their Resume data and is told who ended the session) are taken as written.
 - Question 1 is a fact to tell the owner with the result, not a choice: root and the service account read
   everything, whatever DeckTerm does.
-- Question 2 goes to the owner as its own proposal; nothing in this slice depends on it.
+- Question 2 is decided for now and reported back to the owner with the result (12 December 2026): an administrator's
+  role stops at other people's home roots, as it does at their terminals. It is its own small slice, built with the
+  isolation plan; nothing in this slice depends on it, and he can change it.
 - Question 3 is decided for now and reported back to the owner: sharing stays off (nobody uses it, no screen offers
   it); it returns as design 5 option B when he asks for it.
 
