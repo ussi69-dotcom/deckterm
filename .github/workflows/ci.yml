@@ -43,6 +43,9 @@ jobs:
       - name: Test census
         run: bun run test:census
 
+      - name: Release metadata (package.json version has a CHANGELOG.md heading)
+        run: bun run scripts/check-release-metadata.ts
+
       - name: Build
         run: bun run build
 

@@ -1,0 +1,42 @@
+# Changelog
+
+What changed in DeckTerm, for the people who run it and use it. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and version numbers follow
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html). DeckTerm has had no numbered release yet; the first will be
+`1.0.0-rc.1`.
+
+## [Unreleased]
+
+### Added
+
+- One command installs DeckTerm on a clean Debian or Ubuntu server under an ordinary account (`scripts/install.sh`). The few steps that need root are a separate, short script it prints for you. It can also uninstall what it installed.
+- A setup card in the empty workspace guides the first owner. The one-time setup token renews itself, is never shown on the page or in the log, and the card says when it expires and which command prints a new one.
+- Start-up checks the whole configuration and lists every problem at once instead of stopping at the first.
+- The doctor (the health check on the command line and in the Setup panel) reports every problem at once, finds the port the server really uses, and with `--unit` also reads the settings of the systemd service.
+- Start-up refuses a tmux older than 3.4 and warns when the tmux program and the running tmux server are different versions. A script builds tmux 3.8 in your home folder without root.
+- Administrators see a list of everyone's sessions and can end one, but cannot read or type into another person's terminal. A person whose session was ended is told who ended it.
+- An agent session started outside DeckTerm that is waiting for an answer now sends the "needs input" push notification.
+- DeckTerm has its own logo: app icons, the browser tab icon and the mark in the toolbar and launcher.
+- The health answer (`/api/health`) includes the version number.
+- Company sign-in with a Microsoft account (Entra ID) is built but switched off: no server uses it yet, and terminals do not connect in that mode until the remaining parts are finished.
+- Per-user isolation (each person's shells run as their own Unix account) gained a version check with its root helper, home folders that come back after a restart, and ending all of a person's sessions when their access is taken away. It stays off unless a server turns it on.
+
+### Changed
+
+- A second person can be invited only when per-user isolation is on or the server declares a trusted team (`DECKTERM_TRUSTED_TEAM=1`). Without it, everyone shares one account's power. People who already exist keep working.
+- A misspelled or unknown sign-in mode (`DECKTERM_PUBLISH_MODE`) now stops start-up with a plain message; it used to be ignored. Check yours before you upgrade.
+- A refused request shows a message with the reason and what fixes it, instead of a bare browser alert.
+- The systemd service file needs no editing; it is copied as it is. The example settings file now asks for Cloudflare Access sign-in by default.
+
+### Fixed
+
+- A request body that is valid JSON but not an object gets a clear answer instead of a server error.
+- A folder whose name contains `#` or `%` opens as named, and its terminal transcript is recorded.
+- Discarding changes in the git panel works for file names with spaces or other special characters, and the history keeps commit subjects that contain `|`.
+
+### Security
+
+- Tasks need the same permission as opening a terminal, and their folder checks hold against links, a folder that disappears and access withdrawn while they run.
+- The setup answers no longer show folder paths to people who do not need them.
+- Names and terminal text in the Sessions sheet and the folder picker are always shown as text, never as page markup.
+- The deploy pipeline pins every third-party step and trusts only the server's stored host key; only `main` can deploy.

@@ -690,6 +690,18 @@ const DECKTERM_RELEASE = ((): string => {
   }
   return "dev";
 })();
+// The version number of this checkout or release, from package.json (shown by
+// /api/health). null when the file cannot be read.
+const DECKTERM_VERSION = ((): string | null => {
+  try {
+    const pkg = JSON.parse(
+      readFileSync(resolve(import.meta.dir, "../package.json"), "utf8"),
+    );
+    return typeof pkg?.version === "string" ? pkg.version : null;
+  } catch {
+    return null;
+  }
+})();
 // Served web files: ETag/304 + gzip for static assets, and a short build
 // fingerprint (/api/health `build`) so open tabs notice a new version. Both
 // resolve ./web against the working directory, as serveStatic did.
@@ -7880,6 +7892,7 @@ export function createWebApp(
   app.get("/api/health", async (c) => {
     return c.json({
       status: "ok",
+      version: DECKTERM_VERSION,
       release: DECKTERM_RELEASE,
       build: await webBuildFingerprint.get().catch(() => null),
       terminals: terminals.size,

@@ -48,6 +48,15 @@ test("API responses stay no-store and /api/health reports a build fingerprint", 
   expect(body.build).toMatch(/^[0-9a-f]{12}$/);
 });
 
+// Installer plan, slice 11: the health answer names the version of this
+// checkout, read from package.json (release and build stay as they are).
+test("/api/health reports the version from package.json", async () => {
+  const { version } = await Bun.file(join(import.meta.dir, "..", "package.json")).json();
+  const body = await (await fetchPath("/api/health")).json();
+  expect(typeof version).toBe("string");
+  expect(body.version).toBe(version);
+});
+
 test("HTML documents stay no-store", async () => {
   for (const path of ["/", "/index.html"]) {
     const res = await fetchPath(path);
