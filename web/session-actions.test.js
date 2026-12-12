@@ -373,3 +373,36 @@ test("attaching a session from the Agents panel or the Sessions sheet is guarded
     expect(body).toContain("this.sessionAttachesInFlight.delete(sessionId);");
   }
 });
+
+// Look slice 8: the Sessions sheet draws the Error tier's icon with the
+// existing red chip colours (the classes of the red "Error" attention chip);
+// a row without that kind is drawn exactly as before.
+test("an Error tier icon wears the red chip colours, other tier icons do not", () => {
+  const view = {
+    id: "t9",
+    actionKind: "attach",
+    actionLabel: "Attach",
+    statusClass: "active",
+    tier: 7,
+    tierIcon: { tier: 7, icon: "×", label: "Error", tooltip: "Reported an error", kind: "error" },
+    rowTitle: "Session t9",
+    title: "proj",
+  };
+  expect(SA.renderSessionRowHtml(view)).toContain(
+    '<span class="agent-tier-icon session-chip-attention" data-kind="error" data-tier="7" role="img" aria-label="Error" title="Reported an error">×</span>',
+  );
+  const plain = SA.renderSessionRowHtml({ ...view, tier: 1, tierIcon: { tier: 1, icon: "✓", label: "Done", tooltip: "Finished" } });
+  expect(plain).toContain(
+    '<span class="agent-tier-icon" data-tier="1" role="img" aria-label="Done" title="Finished">✓</span>',
+  );
+  // Only the one known kind becomes a class token.
+  const hostile = SA.renderSessionRowHtml({ ...view, tierIcon: { ...view.tierIcon, kind: '" onclick="x' } });
+  expect(hostile).not.toContain("onclick");
+  expect(hostile).not.toContain("session-chip-attention");
+});
+
+test("the Sessions sheet gives the Error tier its icon, in the red chip colours", () => {
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  expect(app).toContain("tier === overview.TIER_ERROR");
+  expect(app).toContain('kind: tier === overview.TIER_ERROR ? "error" : ""');
+});

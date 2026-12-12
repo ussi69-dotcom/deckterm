@@ -34,6 +34,7 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 - A refused request shows a message with the reason and what fixes it, instead of a bare browser alert.
 - The systemd service file needs no editing; it is copied as it is. The example settings file now asks for Cloudflare Access sign-in by default.
 - The interface has a calmer look: neutral surfaces, one light primary button, and amber only where an agent needs you (agent badges, warnings and git "modified" are neutral now). The Accent setting no longer offers orange (a saved orange becomes blue), and a tab or tile-group colour that was amber or orange changed once.
+- An agent that reports an error (for example a "Build failed" notification) now shows as "Error" with a red cross (×) in the Agents panel, the IDE Agents view and the Sessions list, sorts between "Needs you" and "Done", and is counted as an error in the summary and the phone chip (the phone chip shows the three most urgent counts, its label all of them); it used to show as "Done". Next visits it after the sessions that need you and before the finished ones.
 - With per-user isolation on, the features that do not work in that mode yet (Tasks, push, pull and fetch, operator sessions, the quick-open file list and uploads over 2 MB) say so in one plain sentence with what to use instead, rather than failing with an unexplained refusal.
 
 ### Fixed

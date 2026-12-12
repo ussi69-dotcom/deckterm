@@ -101,7 +101,8 @@ function resolveEscapeHtml() {
 // One row of the Sessions sheet for a DeckTerm terminal. view fields (all raw):
 //   id, actionKind, actionLabel, statusClass ("active" | "ended"),
 //   attentionKind, attentionLabel, attentionText, tier (number or null),
-//   tierIcon (null or { tier, icon, label, tooltip }), rowTitle, title, cwd,
+//   tierIcon (null or { tier, icon, label, tooltip, kind }), rowTitle, title,
+//   cwd (kind "error": the icon wears the red "Error" chip colours),
 //   agentChip (null, { kind: "agent", name, state },
 //              { kind: "resume", agent } or { kind: "running" }),
 //   meta (array of words joined with " · "), terminationAt (ms or 0).
@@ -111,8 +112,13 @@ function renderSessionRowHtml(view) {
   // A class token: chosen from the two known values, never taken from the view.
   const statusClass = v.statusClass === "active" ? "active" : "ended";
   const dot = statusClass === "active" ? "●" : "○";
+  // A class token: only the one known kind, never taken from the view.
+  const iconClass =
+    v.tierIcon?.kind === "error"
+      ? 'agent-tier-icon session-chip-attention" data-kind="error'
+      : "agent-tier-icon";
   const icon = v.tierIcon
-    ? `<span class="agent-tier-icon" data-tier="${esc(v.tierIcon.tier)}" role="img" aria-label="${esc(v.tierIcon.label)}" title="${esc(v.tierIcon.tooltip)}">${esc(v.tierIcon.icon)}</span>`
+    ? `<span class="${iconClass}" data-tier="${esc(v.tierIcon.tier)}" role="img" aria-label="${esc(v.tierIcon.label)}" title="${esc(v.tierIcon.tooltip)}">${esc(v.tierIcon.icon)}</span>`
     : "";
   const attentionChip = v.attentionKind
     ? `<span class="session-chip session-chip-attention" data-kind="${esc(v.attentionKind)}">${esc(v.attentionLabel)}</span>`

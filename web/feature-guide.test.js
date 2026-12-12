@@ -245,3 +245,10 @@ test("the sign-out action has one plain line, the same in the tools sheet and th
   expect(describePaletteAction("sign-out")).toBe(text);
   expect(toolbarActionIds()).toContain("sign-out");
 });
+
+// Look slice 8: the phone summary chip counts errors too, and its line says so.
+test("the agents-chip line names the error count", () => {
+  const text = describeAction("agents-chip");
+  expect(text).toContain("error (×)");
+  expect(text.length).toBeLessThanOrEqual(MAX_DESCRIPTION_LENGTH);
+});

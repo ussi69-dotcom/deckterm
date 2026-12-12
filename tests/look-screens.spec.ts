@@ -35,7 +35,9 @@
 // Agent states are seeded the way tests/agents-panel.spec.ts seeds them: the
 // shell-integration start marker, captured Claude screens from
 // backend/fixtures/agent-screens/ and OSC 9 notifications, each held open with
-// `sleep 300`. No real agent runs.
+// `sleep 300`. No real agent runs. From slice 8 on a fifth session reports an
+// error: its notification says "Build failed", which the server classifies as
+// an error. Before slice 8 that session is counted and shown as done.
 import { test, expect, type Page, type BrowserContext } from "@playwright/test";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -119,6 +121,17 @@ const SEEDS = {
     "clear",
     printFixture(IDLE_PROMPT),
     "printf '\\033]9;Task completed\\a'",
+    "sleep 300",
+  ].join("; "),
+  // Error: like done, but the notification reports a failure.
+  error: [
+    "clear",
+    AGENT_START,
+    printFixture(WORKING_SPINNER),
+    "sleep 6",
+    "clear",
+    printFixture(IDLE_PROMPT),
+    "printf '\\033]9;Build failed\\a'",
     "sleep 300",
   ].join("; "),
   // Idle: an agent at its prompt with nothing to report.
@@ -254,12 +267,13 @@ async function switchTo(page: Page, id: string) {
     .toBe(id);
 }
 
-// Four sessions: needs you, working, done and idle. The idle one is created
-// first and ends up active, so the others are never the visible session while
-// their state arrives (looking at a done session marks it seen).
-async function seedFourSessions(page: Page, { phone = false } = {}) {
-  while ((await terminalIds(page)).length < 4) await newTerminal(page);
-  const [idleId, needsYouId, workingId, doneId] = await terminalIds(page);
+// Five sessions: needs you, working, done, error and idle. The idle one is
+// created first and ends up active, so the others are never the visible
+// session while their state arrives (looking at a done session marks it seen).
+async function seedSessions(page: Page, { phone = false } = {}) {
+  while ((await terminalIds(page)).length < 5) await newTerminal(page);
+  const [idleId, needsYouId, workingId, doneId, errorId] =
+    await terminalIds(page);
   await switchTo(page, idleId);
   await sendToTerminal(
     page,
@@ -268,21 +282,26 @@ async function seedFourSessions(page: Page, { phone = false } = {}) {
   );
   await sendToTerminal(page, workingId, `${SEEDS.working}\r`);
   await sendToTerminal(page, doneId, `${SEEDS.done}\r`);
+  await sendToTerminal(page, errorId, `${SEEDS.error}\r`);
   await sendToTerminal(page, idleId, `${SEEDS.idle}\r`);
-  return { idleId, needsYouId, workingId, doneId };
+  return { idleId, needsYouId, workingId, doneId, errorId };
 }
 
+// One needs you, and the done and the error session counted: as two done
+// before slice 8, as one done and one error (data-error) from slice 8 on.
 async function waitForSummary(page: Page, selector: string) {
   const summary = page.locator(selector);
   await expect
     .poll(
       async () => ({
         needsYou: await summary.getAttribute("data-needs-you"),
-        done: await summary.getAttribute("data-done"),
+        doneOrError:
+          Number(await summary.getAttribute("data-done")) +
+          Number((await summary.getAttribute("data-error")) || 0),
       }),
       { timeout: 40_000, intervals: [500] },
     )
-    .toEqual({ needsYou: "1", done: "1" });
+    .toEqual({ needsYou: "1", doneOrError: 2 });
 }
 
 // Waits until the page is still: fonts loaded, no pending frame, and a short
@@ -539,8 +558,8 @@ test.describe("look pictures", () => {
       await page.mouse.move(0, 899);
       await shoot(page, "D1-launcher");
 
-      // D2: four seeded sessions, the Agents panel and one toast.
-      await seedFourSessions(page);
+      // D2: five seeded sessions, the Agents panel and one toast.
+      await seedSessions(page);
       await waitForSummary(page, "#agents-panel .agents-summary");
       // The seeded notifications raise their own timed toasts; one fixed
       // toast that stays until dismissed replaces them.
@@ -689,11 +708,12 @@ test.describe("look pictures", () => {
     });
 
     test("P1 to P4", async ({ page }) => {
-      const { needsYouId } = await seedFourSessions(page, { phone: true });
+      const { needsYouId } = await seedSessions(page, { phone: true });
       const chip = page.locator("#agents-summary-chip");
+      // Before slice 8 the error session counts as done.
       await expect
         .poll(() => chip.getAttribute("aria-label"), { timeout: 40_000 })
-        .toMatch(/1 needs you.*1 done|1 done.*1 needs you/);
+        .toMatch(/1 needs you · (2 done|1 error · 1 done)/);
       // The seeded notifications raise timed toasts over the sheets.
       await page.evaluate(() =>
         // @ts-ignore

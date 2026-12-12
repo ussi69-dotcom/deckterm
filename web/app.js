@@ -8756,14 +8756,19 @@ class TerminalManager {
           const title =
             signals?.sessionDisplayTitle?.(s) || s.cwd || "Terminal";
           const tier = overview?.statusTier?.(s, seen, tierOptions) ?? null;
+          // Tier numbers are not in sort order (Error is 7), so the tiers
+          // with an icon are named one by one.
           const tierIcon =
             tier !== null &&
-            (tier <= overview.TIER_IDLE || tier === overview.TIER_RESUMABLE)
+            (tier <= overview.TIER_IDLE ||
+              tier === overview.TIER_RESUMABLE ||
+              tier === overview.TIER_ERROR)
               ? {
                   tier,
                   icon: overview.TIER_ICONS[tier],
                   label: overview.TIER_LABELS[tier],
                   tooltip: overview.tooltipFor(s, tier),
+                  kind: tier === overview.TIER_ERROR ? "error" : "",
                 }
               : null;
           const unseen = signals?.hasUnseenAttention?.(s, seen[s.id], {
@@ -14601,7 +14606,13 @@ class TerminalManager {
         chip.setAttribute("aria-label", `${phone.label}. Open Sessions`);
         chip.title = phone.label;
         chip.dataset.attention =
-          counts.needsYou > 0 ? "needs-you" : counts.done > 0 ? "done" : "";
+          counts.needsYou > 0
+            ? "needs-you"
+            : counts.error > 0
+              ? "error"
+              : counts.done > 0
+                ? "done"
+                : "";
       }
     }
 
@@ -14702,8 +14713,8 @@ class TerminalManager {
     return true;
   }
 
-  // "Next": needs you first, then done-unseen, skipping the active, visible
-  // session. Visiting a done session marks it seen, so the next press moves
+  // "Next": needs you first, then an unseen error, then done-unseen, skipping
+  // the active, visible session. Visiting a done session marks it seen, so the next press moves
   // on. Returns whether it went somewhere.
   async goToNextAgent() {
     const overview = window.AgentOverview;

@@ -26,7 +26,7 @@
     "next-agent":
       "Jump to the next session that needs your answer or finished while you were away",
     "agents-chip":
-      "Counts the sessions that need you (●), are done (✓) or are working (◐); tap for the list",
+      "Counts the sessions that need you (●), have an error (×), are done (✓) or are working (◐); tap for the list",
     files:
       "Browse and edit files on the server; the list follows the terminal's current folder",
     git: "Review changes, stage and commit, switch branches and browse history of the current repo",

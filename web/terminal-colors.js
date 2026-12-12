@@ -199,6 +199,50 @@ function agentActivityWord(signals) {
   return AGENT_ACTIVITY_WORDS[agentActivity(signals)] || "";
 }
 
+// The one state a session shows on every surface (look slice 8, design
+// section 3.1 of docs/plans/2026-12-12-session-signals-look-design.md):
+// "offline", "needs-you", "error", "done", "working" or "idle", or null for a
+// plain shell with nothing to report (a running build is not a state).
+// signals:
+//   connection   "connected", "connecting", "reconnecting" or "disconnected";
+//                left out = not known, which is not Offline
+//   agentName, agentStatus (the server's screen status), agentState,
+//   running      as the session catalog has them
+//   attention    the kind of the session's UNSEEN attention, or null
+// Offline wins whatever the agent says. Then it reads like the Agents tiers
+// (web/agent-overview.js statusTier, kept in step by a unit test): a screen
+// status wins over a notification the agent has moved on from, so Needs you,
+// Error, Done, Working, Idle in that order otherwise.
+function sessionState({
+  connection = null,
+  agentName = null,
+  agentStatus = null,
+  agentState = null,
+  running = false,
+  attention = null,
+} = {}) {
+  const link = String(connection || "").trim().toLowerCase();
+  if (link && link !== "connected") return "offline";
+  const hasAgent =
+    typeof agentName === "string" && agentName.trim().length > 0;
+  const status = String(agentStatus || "").trim().toLowerCase();
+  if (hasAgent && (status === "blocked" || status === "working" || status === "idle")) {
+    if (status === "blocked") return "needs-you";
+    if (status === "working") return "working";
+    if (attention === "error") return "error";
+    return attention === "done" || attention === "needs-input" ? "done" : "idle";
+  }
+  if (attention === "needs-input") return "needs-you";
+  if (attention === "error") return "error";
+  if (attention === "done") return "done";
+  if (!hasAgent) return null;
+  const state = String(agentState || "").trim().toLowerCase();
+  if (running === true || state === "thinking" || state === "responding") {
+    return "working";
+  }
+  return "idle";
+}
+
 function isAgentWorking(signals) {
   const activity = agentActivity(signals);
   return (
@@ -219,6 +263,7 @@ if (typeof window !== "undefined") {
     isAgentWorking,
     agentActivity,
     agentActivityWord,
+    sessionState,
   };
 }
 
@@ -233,6 +278,7 @@ if (typeof module !== "undefined" && module.exports) {
     isAgentWorking,
     agentActivity,
     agentActivityWord,
+    sessionState,
   };
 }
 
@@ -246,4 +292,5 @@ if (typeof exports !== "undefined") {
   exports.isAgentWorking = isAgentWorking;
   exports.agentActivity = agentActivity;
   exports.agentActivityWord = agentActivityWord;
+  exports.sessionState = sessionState;
 }
