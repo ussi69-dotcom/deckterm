@@ -11,6 +11,11 @@ account controls every live session. Per-user isolation (section 9) separates
 the people who use DeckTerm from each other; it does not protect them from the
 server itself. Items marked **(planned)** are not built yet.
 
+For a shared company server, `docs/threat-model.md` is the one-page version for
+administrators: who the attackers are, what DeckTerm does about each (with links
+to the sections below) and what is left to the company. To report a
+vulnerability, see `SECURITY.md`.
+
 ## 1. What DeckTerm is, security-wise
 
 DeckTerm is a browser-based terminal workspace: it spawns shells, reads and writes files, runs
