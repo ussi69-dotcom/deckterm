@@ -7988,11 +7988,14 @@ async function createManagedTerminal({
     closeTerminalSockets(id, JSON.stringify({ type: "exit", code: exitCode }));
     // Isolation plan slice I8 (round 2): a row a revocation keeps until its
     // stop is proven is ended by that revocation, not by this exit.
-    // Read at the write itself (round 3): a revocation may keep the row
-    // while the foundation state is awaited.
+    // Read here and again at the write itself (round 3): a revocation may
+    // keep the row while the foundation state is awaited, and a row kept at
+    // this exit stays kept for this handle even if a later handle clears the
+    // mark before the write runs (the reviewer's re-check).
+    const keptAtExit = rowsKeptForRevocation.has(id);
     getFoundationState()
       .then((state) => {
-        if (rowsKeptForRevocation.has(id)) return;
+        if (keptAtExit || rowsKeptForRevocation.has(id)) return;
         markTerminalSessionEnded(state.db, id);
       })
       .catch((err) => debug("Failed to mark terminal session ended:", err));
