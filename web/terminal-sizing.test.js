@@ -283,8 +283,9 @@ describe("planTileResize", () => {
     });
     expect(plan).not.toBeNull();
     expect(byIndex(plan)).toEqual({
-      0: { x: 60, y: 0, width: 40, height: 50 },
-      1: { x: 0, y: 60, width: 50, height: 40 },
+      0: { x: 60, y: 0, width: 40, height: 60 },
+      1: { x: 0, y: 60, width: 60, height: 40 },
+      2: { x: 60, y: 60, width: 40, height: 40 },
     });
   });
 
@@ -298,8 +299,9 @@ describe("planTileResize", () => {
     });
     expect(plan).not.toBeNull();
     expect(byIndex(plan)).toEqual({
-      1: { x: 50, y: 0, width: 50, height: 40 },
-      2: { x: 0, y: 50, width: 40, height: 50 },
+      0: { x: 0, y: 0, width: 40, height: 40 },
+      1: { x: 40, y: 0, width: 60, height: 40 },
+      2: { x: 0, y: 40, width: 40, height: 60 },
     });
   });
 
@@ -327,4 +329,124 @@ describe("planTileResize", () => {
       }),
     ).toBeNull();
   });
+});
+
+// Where four tiles meet in one point, a corner drag moves that point for all
+// four: the tile diagonal to the dragged one used to stay put and be covered.
+describe("planTileResize where four tiles meet", () => {
+  const TL = { x: 0, y: 0, width: 50, height: 50 };
+  const TR = { x: 50, y: 0, width: 50, height: 50 };
+  const BL = { x: 0, y: 50, width: 50, height: 50 };
+  const BR = { x: 50, y: 50, width: 50, height: 50 };
+  const grid = { TL, TR, BL, BR };
+  const limits = { minWidth: 10, minHeight: 10 };
+  // The inner corner of each tile is the grid's middle point.
+  const innerCorner = { TL: "bottom-right", TR: "bottom-left", BL: "top-right", BR: "top-left" };
+  // The four tiles with the middle point moved to (px, py).
+  const expected = (px, py) => ({
+    TL: { x: 0, y: 0, width: px, height: py },
+    TR: { x: px, y: 0, width: 100 - px, height: py },
+    BL: { x: 0, y: py, width: px, height: 100 - py },
+    BR: { x: px, y: py, width: 100 - px, height: 100 - py },
+  });
+  const dragTo = (name, px, py) => {
+    const names = Object.keys(grid).filter((n) => n !== name);
+    const plan = planTileResize({
+      bounds: grid[name],
+      newBounds: expected(px, py)[name],
+      edge: innerCorner[name],
+      others: names.map((n) => grid[n]),
+      ...limits,
+    });
+    if (!plan) return null;
+    const result = { [name]: expected(px, py)[name] };
+    for (const { index, bounds } of plan.pushes) result[names[index]] = bounds;
+    return result;
+  };
+  const area = (b) => b.width * b.height;
+  const overlap = (a, b) =>
+    Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x)) *
+    Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
+
+  for (const name of ["TL", "TR", "BL", "BR"]) {
+    for (const [px, py, how] of [
+      [60, 65, "out and down"],
+      [35, 40, "in and up"],
+      [62, 30, "one way on each axis"],
+    ]) {
+      test(`dragging the inner corner of ${name} ${how} moves the point for all four, with no gap and no overlap`, () => {
+        const result = dragTo(name, px, py);
+        expect(result).toEqual(expected(px, py));
+        const tiles = Object.values(result);
+        expect(tiles.reduce((sum, b) => sum + area(b), 0)).toBe(100 * 100);
+        for (let i = 0; i < tiles.length; i++) {
+          for (let j = i + 1; j < tiles.length; j++) {
+            expect(overlap(tiles[i], tiles[j])).toBe(0);
+          }
+        }
+      });
+    }
+  }
+
+  test("a corner drag that would leave any of the four below the minimum is refused for all", () => {
+    // The tiles across and diagonal would be 5 high.
+    expect(dragTo("TL", 60, 95)).toBeNull();
+    // The tile beside and the diagonal one would be 5 wide.
+    expect(dragTo("BR", 5, 50)).toBeNull();
+    // Exactly at the limit still moves.
+    expect(dragTo("TL", 90, 90)).toEqual(expected(90, 90));
+  });
+
+  test("a T shape keeps today's pushes", () => {
+    // Left column split in two, one tall tile on the right: three tiles
+    // meet at the left column's split point, not four.
+    const top = { x: 0, y: 0, width: 50, height: 50 };
+    const bottom = { x: 0, y: 50, width: 50, height: 50 };
+    const tall = { x: 50, y: 0, width: 50, height: 100 };
+    const plan = planTileResize({
+      bounds: top,
+      newBounds: { x: 0, y: 0, width: 60, height: 60 },
+      edge: "bottom-right",
+      others: [bottom, tall],
+      ...limits,
+    });
+    expect(plan.pushes).toEqual([
+      { index: 0, bounds: { x: 0, y: 60, width: 50, height: 40 } },
+      { index: 1, bounds: { x: 60, y: 0, width: 40, height: 100 } },
+    ]);
+  });
+});
+
+// TileManager.handleTileResize (web/app.js) applies every push of the plan,
+// so a corner drag where four tiles meet moves all four tiles.
+test("handleTileResize applies a plan that moves four tiles", async () => {
+  const { readFileSync } = await import("node:fs");
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  const head = "\n  handleTileResize(tile, newBounds, edge) {\n";
+  const start = app.indexOf(head);
+  expect(start).toBeGreaterThan(0);
+  const bodyStart = start + head.length;
+  const body = app.slice(bodyStart, app.indexOf("\n  }\n", bodyStart));
+  const handleTileResize = new Function(
+    "window",
+    "TILE_CONFIG",
+    `return function (tile, newBounds, edge) {\n${body}\n};`,
+  )({ TerminalSizing: { planTileResize } }, { MIN_WIDTH: 100, MIN_HEIGHT: 100 });
+  const tiles = {
+    TL: { bounds: { x: 0, y: 0, width: 50, height: 50 } },
+    TR: { bounds: { x: 50, y: 0, width: 50, height: 50 } },
+    BL: { bounds: { x: 0, y: 50, width: 50, height: 50 } },
+    BR: { bounds: { x: 50, y: 50, width: 50, height: 50 } },
+  };
+  const manager = {
+    container: { getBoundingClientRect: () => ({ width: 1000, height: 1000 }) },
+    normalizeBounds: (b) => ({ ...b }),
+    getWorkspaceTiles: () => Object.values(tiles),
+    normalizeWorkspaceTiles: () => {},
+  };
+  handleTileResize.call(manager, tiles.TL, { x: 0, y: 0, width: 60, height: 60 }, "bottom-right");
+  expect(tiles.TL.bounds).toEqual({ x: 0, y: 0, width: 60, height: 60 });
+  expect(tiles.TR.bounds).toEqual({ x: 60, y: 0, width: 40, height: 60 });
+  expect(tiles.BL.bounds).toEqual({ x: 0, y: 60, width: 60, height: 40 });
+  expect(tiles.BR.bounds).toEqual({ x: 60, y: 60, width: 40, height: 40 });
 });

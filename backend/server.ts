@@ -15154,11 +15154,32 @@ export function createWebApp(
     }
 
     try {
-      const { output } = await runGit(g.git, [
-        "branch",
-        "-a",
-        "--format=%(refname:short)",
-      ]);
+      // LC_ALL=C keeps git's "not a git repository" in English (see the
+      // status route); branch names are never translated.
+      const { ok, output, stderr } = await runGit(
+        g.git,
+        ["branch", "-a", "--format=%(refname:short)"],
+        undefined,
+        GIT_PROBE_ENV,
+      );
+      // A folder that is not a repository is an answer, not a failure: the
+      // command palette keeps it for a short time, like a good answer.
+      if (!ok && /not a git repository/i.test(stderr)) {
+        return c.json({
+          error: "Not a git repository",
+          reason: "not_a_repository",
+          isRepository: false,
+        });
+      }
+      // Any other git failure is a failure, not an empty repository: the
+      // same answer as this route's own catch and the neighbouring git
+      // routes, so the page drops it and asks again.
+      if (!ok) {
+        return c.json(
+          { error: "Git branch failed", message: stderr.trim() || "git failed" },
+          400,
+        );
+      }
       const branches = output.trim().split("\n").filter(Boolean);
       return c.json({ branches, cwd });
     } catch (err) {

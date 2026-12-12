@@ -671,3 +671,79 @@ test("the palette asks again after a failed git answer and refreshes a good one 
   expect(fresh.currentGitBranch).toBe("feature");
   expect(calls.length).toBe(4);
 });
+
+// A folder that is not a git repository is an answer, not a failure: the
+// palette keeps it for the same time as a good answer instead of asking on
+// every opening.
+test("isGitContextFresh keeps a not-a-repository answer for the time limit", () => {
+  const now = 1_000_000;
+  const notRepo = { isGitRepo: false, notGitRepo: true, fetchedAt: now - 1000 };
+  expect(isGitContextFresh(notRepo, now)).toBe(true);
+  expect(isGitContextFresh({ ...notRepo, fetchedAt: now - COMMAND_PALETTE_GIT_TTL_MS }, now)).toBe(false);
+  expect(isGitContextFresh({ ...notRepo, fetchedAt: undefined }, now)).toBe(false);
+});
+
+test("the palette keeps a not-a-repository answer and asks again only after the time limit", async () => {
+  const answers = [];
+  const calls = [];
+  const fetchStub = async (url) => {
+    calls.push(url);
+    const next = answers.shift();
+    if (next instanceof Error) throw next;
+    return new Response(JSON.stringify(next.body), { status: next.status });
+  };
+  const owner = { commandPaletteGitCache: new Map() };
+  const ensure = appMethod("ensureCommandPaletteGitContext", "cwd", {
+    isAsync: true,
+    globals: { fetch: fetchStub, window: { CommandPaletteController: { isGitContextFresh } } },
+  });
+  const ask = () => ensure.call(owner, "/work/plain");
+  const notRepo = {
+    status: 200,
+    body: { error: "Not a git repository", reason: "not_a_repository", isRepository: false },
+  };
+
+  answers.push(notRepo);
+  const first = await ask();
+  expect(first.isGitRepo).toBe(false);
+  expect(first.gitBranches).toEqual([]);
+  expect(calls.length).toBe(1);
+
+  // The next opening within the time limit asks nothing.
+  expect((await ask()).isGitRepo).toBe(false);
+  expect(calls.length).toBe(1);
+
+  // After it, the folder is asked again (it may have become a repository).
+  owner.commandPaletteGitCache.get("/work/plain").fetchedAt -= COMMAND_PALETTE_GIT_TTL_MS;
+  answers.push({ status: 200, body: { branches: ["main"], current: "main" } });
+  expect((await ask()).isGitRepo).toBe(true);
+  expect(calls.length).toBe(2);
+
+  // A failure is still never kept.
+  owner.commandPaletteGitCache.clear();
+  answers.push({ status: 400, body: { error: "Git branch failed" } });
+  expect((await ask()).isGitRepo).toBe(false);
+  expect(owner.commandPaletteGitCache.has("/work/plain")).toBe(false);
+});
+
+test("the palette drops a failing git answer from the branches route and asks again on the next opening", async () => {
+  const calls = [];
+  const fetchStub = async (url) => {
+    calls.push(url);
+    return new Response(
+      JSON.stringify({ error: "Git branch failed", message: "fatal: detected dubious ownership in repository" }),
+      { status: 400 },
+    );
+  };
+  const owner = { commandPaletteGitCache: new Map() };
+  const ensure = appMethod("ensureCommandPaletteGitContext", "cwd", {
+    isAsync: true,
+    globals: { fetch: fetchStub, window: { CommandPaletteController: { isGitContextFresh } } },
+  });
+  const first = await ensure.call(owner, "/work/refused");
+  expect(first.isGitRepo).toBe(false);
+  expect(first.notGitRepo).toBeUndefined();
+  expect(owner.commandPaletteGitCache.has("/work/refused")).toBe(false);
+  await ensure.call(owner, "/work/refused");
+  expect(calls.length).toBe(2);
+});

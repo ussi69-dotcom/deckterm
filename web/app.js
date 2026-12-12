@@ -5685,6 +5685,15 @@ class SettingsManager {
     if (!this.listEl || !this.ui) return;
     this.listEl.replaceChildren();
 
+    // The search box says what it searches: people and sessions on the
+    // Users tab, the settings on every other tab.
+    const onUsersTab =
+      this.activeCategory === "Users" && this.usersAdminVisible;
+    const searchLabel =
+      this.usersAdmin?.settingsSearchLabel?.(onUsersTab) || "Search settings";
+    this.searchInputEl?.setAttribute("placeholder", searchLabel);
+    this.searchInputEl?.setAttribute("aria-label", searchLabel);
+
     // "Users" is a custom, non-schema category (B3-S5) — its panel is owned
     // by the users-admin module, not the settings-schema group/search view.
     if (this.activeCategory === "Users" && this.usersAdminVisible) {
@@ -12190,8 +12199,9 @@ class TerminalManager {
 
   async ensureCommandPaletteGitContext(cwd) {
     const nextCwd = String(cwd || "").trim();
-    // A good answer is kept for a short time only, so new branches appear;
-    // a failed one is never kept, so the next open asks again.
+    // A good answer, or "not a repository", is kept for a short time only,
+    // so new branches appear; a failed one is never kept, so the next open
+    // asks again.
     if (
       !nextCwd ||
       window.CommandPaletteController?.isGitContextFresh?.(
@@ -12213,6 +12223,7 @@ class TerminalManager {
         `/api/git/branches?cwd=${encodeURIComponent(nextCwd)}`,
       );
       const data = await res.json().catch(() => ({}));
+      const notGitRepo = res.ok && data?.reason === "not_a_repository";
       const payload =
         res.ok && !data.error
           ? {
@@ -12225,10 +12236,12 @@ class TerminalManager {
               isGitRepo: false,
               gitBranches: [],
               currentGitBranch: "",
+              ...(notGitRepo ? { notGitRepo: true, fetchedAt: Date.now() } : {}),
             };
 
-      if (payload.isGitRepo) this.commandPaletteGitCache.set(nextCwd, payload);
-      else this.commandPaletteGitCache.delete(nextCwd);
+      if (payload.isGitRepo || payload.notGitRepo) {
+        this.commandPaletteGitCache.set(nextCwd, payload);
+      } else this.commandPaletteGitCache.delete(nextCwd);
       return payload;
     } catch {
       const payload = {

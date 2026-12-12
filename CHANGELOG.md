@@ -58,6 +58,9 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 - A program that reports its folder with a malformed escape no longer stops that terminal's output.
 - The git panel works when its folder is a subfolder of the repository and the repository's top folder lies inside the folder you have access to: staging, unstaging, discarding, the diff, opening a file and resolving a merge conflict reach the file git listed. With per-user isolation on, this needs the root helper of this release (run `scripts/broker/install-broker.sh` again as root). Where the top folder cannot be used from there (it lies outside the folder you have access to, belongs to another repository, or the root helper is older), staging, unstaging, discarding and the diff of a file are refused with a reason instead of guessing which file was meant.
 - One failed restore, move to Trash or permanent delete no longer leaves the item stuck and the whole Trash of that folder unreadable: the item stays listed with the reason it failed.
+- On the Users tab of Settings, the search box says "Search people and sessions" and filters the sessions list as well as the people, and each list says when nothing matches.
+- The command palette no longer offers git branch commands for a folder that is not a git repository, or where git fails to list the branches.
+- Dragging the corner where four tiles meet moves that point for all four tiles; the tile diagonal to the dragged one is no longer covered.
 
 ### Security
 
