@@ -409,6 +409,12 @@ archive to this repository's release workflow and its tag. A company server shou
 `--require-attestation`, or have the archive checked on another machine (`gh attestation verify
 deckterm-<version>.tar.gz --repo ussi69-dotcom/deckterm`) and then copied in.
 
+**A server that holds a GitHub login but cannot reach GitHub.** With a stored login the check always runs, and
+without a route to GitHub it fails, so the upgrade is refused. Check the archive on a machine that can reach
+GitHub, copy the archive and `SHA256SUMS` in, and run the upgrade with the tool signed out for that account
+(`gh auth logout`) or as an account that has no `gh` login; the command then says "Not checked" and goes on. Do
+this only for an archive you have checked elsewhere.
+
 ### Roll back
 
 ```bash

@@ -594,13 +594,17 @@ Slices 1-5 are independent of 6-14 except that 3 needs 2's `tokenExpiresAt`, 5 b
   it not fixed: between that last read and the driver taking the deploy lock, another upgrade or rollback by the
   same account could still switch the release, and the older driver would run (closing the moment needs the lock to
   be taken by the command and handed to the driver, a driver change). Checks: `scripts/upgrade.test.ts` 20 cases
-  with stand-ins; an end-to-end walk in a scratch home on the merged tree, with the real drivers: install 1.0.0, a
+  with stand-ins; an end-to-end walk in a scratch home with the real drivers: install 1.0.0, a
   refused upgrade, a driver call with a wrong manifest SHA-256 (refused before anything was switched), an upgrade
-  to 1.0.1, a rollback to 1.0.0, each step checked against the link, the live health answer and the record. Known
+  to 1.0.1, a rollback to 1.0.0, each step checked against the link, the live health answer and the record. That
+  walk ran on the tree as it was merged with `dev`, before the review's fixes changed `upgrade.sh`; the changed
+  parts (the sign-in question, the name check, the last read of the link, the cleanup) lie before the hand-over or
+  in the cleanup and are covered by the stand-in tests, not by a second walk. Known
   limits: `SHA256SUMS` comes from the same page as the archive, so it shows that the file is complete, not who
   built it (the attestation does; a company server should always pass `--require-attestation`); a server that
   cannot reach GitHub checks the attestation on another machine and copies the files in; only GNU tar is
   supported and a name that needs an escape is refused; the attestation flags have never run against a real
-  release, because none is published yet; a server installed before this slice has no upgrade command in its
+  release, because none is published yet; a server that holds a GitHub login but has no route to GitHub is refused
+  (the check runs and fails), and the runbook names the way out; a server installed before this slice has no upgrade command in its
   running release and moves to one the way it was installed. For slice 14: the install guide should point to
   section 8 of the runbook, and the layout in `deploy/README.md` should name `incoming/`.
