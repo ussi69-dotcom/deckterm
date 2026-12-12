@@ -492,19 +492,25 @@ describe("the installer keeps an administrator's limits", () => {
   const script = readFileSync(INSTALLER, "utf8");
   const merge = /<<'PY'\n([\s\S]*?)\nPY\n/.exec(script)?.[1] ?? "";
 
-  const install = (installed: unknown | undefined) => {
+  // `systemdVersion`: the fifth argument the shell hands over (the number
+  // from the first line of `systemctl --version`, or "" when it could not be
+  // read); left out, the step is called with four arguments as before.
+  const installWith = (installed: unknown | undefined, systemdVersion?: string) => {
     const dir = mkdtempSync(join(work, "inst-"));
     const dst = join(dir, "broker.json");
     if (installed !== undefined) writeFileSync(dst, JSON.stringify(installed));
+    const args = [SHIPPED_CONFIG, dst, "1234", "deckterm-x"];
+    if (systemdVersion !== undefined) args.push(systemdVersion);
     const proc = Bun.spawnSync(
-      ["python3", "-I", "-", SHIPPED_CONFIG, dst, "1234", "deckterm-x"],
+      ["python3", "-I", "-", ...args],
       { stdin: new TextEncoder().encode(merge), stdout: "pipe", stderr: "pipe" },
     );
     expect(new TextDecoder().decode(proc.stderr)).toBe("");
     expect(proc.exitCode).toBe(0);
     expect(existsSync(dst)).toBe(true);
-    return JSON.parse(readFileSync(dst, "utf8"));
+    return { written: JSON.parse(readFileSync(dst, "utf8")), stdout: new TextDecoder().decode(proc.stdout), dst };
   };
+  const install = (installed: unknown | undefined) => installWith(installed).written;
 
   test("a first install and an install over a file without the block write the release's defaults", () => {
     expect(merge).not.toBe("");
@@ -521,6 +527,35 @@ describe("the installer keeps an administrator's limits", () => {
     const written = install({ namespace: "old", person_limits: mine, profiles: { stale: {} } });
     expect(written.person_limits).toEqual(mine);
     expect(Object.keys(written.profiles).sort()).toEqual(["fs", "git", "pty", "search", "tmux"]);
+  });
+
+  test("systemd 252 on a first install: the defaults are written without OOMPolicy, and the step says why", () => {
+    expect(DEFAULTS).toHaveProperty("OOMPolicy");
+    const { OOMPolicy: _left, ...withoutPolicy } = DEFAULTS as Record<string, unknown>;
+    for (const installed of [undefined, { namespace: "old", service_uid: 9 }]) {
+      const { written, stdout, dst } = installWith(installed, "252");
+      expect(written.person_limits).toEqual(withoutPolicy);
+      expect(written.service_uid).toBe(1234);
+      expect(written.namespace).toBe("deckterm-x");
+      expect(stdout).toBe(
+        `OOMPolicy was left out of person_limits in ${dst} because this host's systemd (252) is older than 253, which it needs.\n`,
+      );
+    }
+  });
+
+  test("systemd 253, 255, or a version that could not be read: every default is written, nothing is said", () => {
+    for (const version of ["253", "255", "", undefined]) {
+      const { written, stdout } = installWith(undefined, version);
+      expect(written.person_limits).toEqual(DEFAULTS);
+      expect(stdout).toBe("");
+    }
+  });
+
+  test("an installed block with OOMPolicy is kept as written on systemd 252 (the broker's check refuses it by name)", () => {
+    const mine = { MemoryMax: "12G", OOMPolicy: "continue" };
+    const { written, stdout } = installWith({ namespace: "old", person_limits: mine }, "252");
+    expect(written.person_limits).toEqual(mine);
+    expect(stdout).toBe("");
   });
 });
 

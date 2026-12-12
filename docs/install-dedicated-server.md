@@ -637,7 +637,10 @@ on a first install and keeps your block when it runs again:
   system's limit, a number from 16 to 4194304, or `infinity`.
 - `OOMPolicy`: `continue` (only the program that ran out of memory ends; the
   person's other terminals keep running) or `stop`. It needs systemd 253 or newer
-  (Ubuntu 24.04 has 255); on an older systemd remove the line.
+  (Ubuntu 24.04 has 255). On an older systemd the root step leaves this line out
+  of the defaults it writes and prints one line that says so. An `OOMPolicy` line
+  you wrote there yourself is kept, and the root helper's check then refuses it
+  with a sentence that names it and your systemd version; remove the line.
 
 After a change, run `sudo /usr/local/lib/deckterm/deckterm-broker check`: it
 refuses a value it does not accept with one sentence that names it, and then
