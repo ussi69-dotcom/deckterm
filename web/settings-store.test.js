@@ -306,3 +306,86 @@ test("refresh leaves the cache alone when the fetch fails", async () => {
   fail = true;
   expect(await store.refresh("k")).toBe(1);
 });
+
+// Audit row M6: the offline copy in local storage is shared by everyone who
+// uses this browser. Its saved commands and recent folders are used only in
+// a tab whose last answer from the server came for the same person.
+test("the offline copy's saved commands and recent folders are left out in a tab of unknown person", async () => {
+  const storage = createFakeStorage();
+  storage.setItem(
+    "deckterm.settings.cache.v1",
+    JSON.stringify({
+      "dock.height": 30,
+      "palette.savedCommands": [{ name: "deploy", command: "git push" }],
+      "workspace.recentFolders": [{ cwd: "/srv/a", label: "a", lastUsedAt: 1 }],
+    }),
+  );
+  const store = createSettingsStore({
+    fetchImpl: async () => {
+      throw new Error("network down");
+    },
+    storage,
+    tabStorage: createFakeStorage(),
+    scheduler: createFakeScheduler(),
+  });
+  await store.load();
+  expect(store.get("dock.height")).toBe(30);
+  expect(store.get("palette.savedCommands")).toBeUndefined();
+  expect(store.get("workspace.recentFolders")).toBeUndefined();
+});
+
+// Fix round 1: a load the server REFUSED (401 or 403) means this browser is
+// not signed in as that person now: the lists stay out and both tags go, even
+// when they match. A load that got no answer, or a 5xx, may still use them.
+function taggedCopy() {
+  const storage = createFakeStorage();
+  storage.setItem(
+    "deckterm.settings.cache.v1",
+    JSON.stringify({
+      "dock.height": 30,
+      "palette.savedCommands": [{ name: "deploy", command: "git push" }],
+    }),
+  );
+  storage.setItem("deckterm.settings.cache.owner.v1", "tag-ann");
+  const tab = createFakeStorage();
+  tab.setItem("deckterm.settings.owner.v1", "tag-ann");
+  return { storage, tab };
+}
+
+test("a refused load (401 or 403) leaves the lists out and drops both tags", async () => {
+  for (const status of [401, 403]) {
+    const { storage, tab } = taggedCopy();
+    const store = createSettingsStore({
+      fetchImpl: async () => new Response("{}", { status }),
+      storage,
+      tabStorage: tab,
+      scheduler: createFakeScheduler(),
+    });
+    await store.load();
+    expect(store.get("dock.height")).toBe(30);
+    expect(store.get("palette.savedCommands")).toBeUndefined();
+    expect(storage.getItem("deckterm.settings.cache.owner.v1")).toBeNull();
+    expect(tab.getItem("deckterm.settings.owner.v1")).toBeNull();
+  }
+});
+
+test("a load that got a 5xx or no answer keeps the lists of a matching tab", async () => {
+  for (const fetchImpl of [
+    async () => new Response("{}", { status: 503 }),
+    async () => {
+      throw new Error("network down");
+    },
+  ]) {
+    const { storage, tab } = taggedCopy();
+    const store = createSettingsStore({
+      fetchImpl,
+      storage,
+      tabStorage: tab,
+      scheduler: createFakeScheduler(),
+    });
+    await store.load();
+    expect(store.get("palette.savedCommands")).toEqual([
+      { name: "deploy", command: "git push" },
+    ]);
+  }
+});

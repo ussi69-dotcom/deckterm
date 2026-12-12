@@ -132,6 +132,15 @@ import {
 import { readProcessOwnerUid } from "./services/proc-owner";
 import { createCpuUsageMeter } from "./services/cpu-usage";
 import { ATTENTION_SEEN_KEY, mergeSeenMaps } from "./services/attention-seen";
+import {
+  readSettings,
+  resolveSettingsOwner,
+  SETTINGS_MAX_VALUE_BYTES,
+  settingsOwnerTag,
+  validatePersonListSetting,
+  writeSettings,
+  type SettingsOwner,
+} from "./services/person-settings";
 import { createAgentDoneGate } from "./services/agent-done-gate";
 import {
   createAgentResumeWriter,
@@ -367,7 +376,6 @@ import {
   getScopedGrantById,
   getTerminalSession,
   getUserById,
-  getUserSettings,
   grantScopedCapability,
   hasScopedGrant,
   IdentityConflictError,
@@ -394,7 +402,6 @@ import {
   scheduleTerminalSessionTermination,
   setUserDisabled,
   setUserRole,
-  setUserSettings,
   userIdentitiesResolveToUser,
   upsertPushSubscription,
   listPushSubscriptionUserIds,
@@ -936,7 +943,6 @@ const SCROLLBACK_MAX_LINES = envNumber("SCROLLBACK_MAX_LINES");
 const SCROLLBACK_MAX_BYTES = envNumber("SCROLLBACK_MAX_BYTES"); // 1MB default
 const SETTINGS_MAX_KEYS = 200;
 const SETTINGS_MAX_KEY_LENGTH = 128;
-const SETTINGS_MAX_VALUE_BYTES = 16 * 1024;
 const TRUSTED_ORIGINS = (process.env.TRUSTED_ORIGINS || "")
   .split(",")
   .map((origin) => origin.trim())
@@ -16577,17 +16583,49 @@ export function createWebApp(
     return c.json({ ok: true, removed });
   });
 
-  // GET /api/settings — actor-scoped UI settings (windows layout, dock, prefs)
-  app.get("/api/settings", async (c) => {
+  // Whose settings this request reads and writes (audit row M6, design
+  // docs/plans/2026-12-12-one-identity-key-design.md): the person the login
+  // resolves to, or the login itself where no person resolves. An identity
+  // conflict fails closed with 403, as on every route that resolves the person.
+  async function settingsOwnerFor(c: any): Promise<
+    | { ok: true; db: FoundationState["db"]; owner: SettingsOwner }
+    | { ok: false }
+  > {
     const actor = getCurrentActor(c);
     const state = await getFoundationState();
-    return c.json({ settings: getUserSettings(state.db, actor.id) });
+    try {
+      return {
+        ok: true,
+        db: state.db,
+        owner: resolveSettingsOwner(state.db, actor, process.env),
+      };
+    } catch (err) {
+      if (err instanceof IdentityConflictError) return { ok: false };
+      throw err;
+    }
+  }
+
+  const settingsIdentityConflict = (c: any) =>
+    c.json({ error: "Identity conflict", reason: "identity_conflict" }, 403);
+
+  // GET /api/settings — the person's UI settings (windows layout, dock,
+  // prefs, saved commands, recent folders) and an opaque owner tag the page
+  // stores next to its offline copy (web/settings-store.js).
+  app.get("/api/settings", async (c) => {
+    const found = await settingsOwnerFor(c);
+    if (!found.ok) return settingsIdentityConflict(c);
+    return c.json({
+      settings: readSettings(found.db, found.owner),
+      owner: settingsOwnerTag(found.owner),
+    });
   });
 
   // PUT /api/settings { settings: { key: value | null } } — merge semantics,
-  // null deletes a key. Values are opaque JSON owned by the frontend.
+  // null deletes a key. Values are opaque JSON owned by the frontend; only
+  // the saved-commands and recent-folders lists have a checked shape.
   app.put("/api/settings", async (c) => {
-    const actor = getCurrentActor(c);
+    // Refuse an unauthenticated request (401) before its body is read.
+    getCurrentActor(c);
     const body = await c.req.json().catch(() => null);
     const entries = (body as { settings?: unknown } | null)?.settings;
     if (!entries || typeof entries !== "object" || Array.isArray(entries)) {
@@ -16615,8 +16653,15 @@ export function createWebApp(
       ) {
         return c.json({ error: `settings value too large: ${key}` }, 400);
       }
+      // Saved commands and recent folders: bounded count, size and shape.
+      // The server never runs or opens them; see services/person-settings.ts.
+      const listProblem = validatePersonListSetting(key, value);
+      if (listProblem) {
+        return c.json({ error: `invalid ${key}: ${listProblem}` }, 400);
+      }
     }
-    const state = await getFoundationState();
+    const found = await settingsOwnerFor(c);
+    if (!found.ok) return settingsIdentityConflict(c);
     // `attention.seen` merges per id by max against the stored value, so a
     // stale page cannot undo another device's "seen" (null still deletes).
     if (
@@ -16624,12 +16669,15 @@ export function createWebApp(
       record[ATTENTION_SEEN_KEY] !== null
     ) {
       record[ATTENTION_SEEN_KEY] = mergeSeenMaps(
-        getUserSettings(state.db, actor.id)[ATTENTION_SEEN_KEY],
+        readSettings(found.db, found.owner)[ATTENTION_SEEN_KEY],
         record[ATTENTION_SEEN_KEY],
       );
     }
-    setUserSettings(state.db, actor.id, record);
-    return c.json({ settings: getUserSettings(state.db, actor.id) });
+    writeSettings(found.db, found.owner, record);
+    return c.json({
+      settings: readSettings(found.db, found.owner),
+      owner: settingsOwnerTag(found.owner),
+    });
   });
 
   // Which registered roots may the resolved actor see exactly (all of them,

@@ -113,6 +113,31 @@ Out of scope (documented, not defended):
    request kind. No shell interpolation, no user-chosen unit names, no arbitrary arguments. App
    code never runs as root and holds no setuid logic.
 
+### 4.1 What is kept per person
+
+A *person* is a row in the `users` table; a *login* is how a request arrives (a Cloudflare Access
+token, the tunnel's e-mail header, a company sign-in session, or the legacy development mode).
+One person can have several logins. Everything below is keyed by the person the login resolves
+to (`resolveUserForActor`), and by the login only where no person resolves:
+
+- terminals, capability grants, push devices, the link to a Unix account, sign-in sessions;
+- settings (`GET/PUT /api/settings`), including the **saved commands** and **recent folders** of
+  the command palette. Since 12 December 2026 these are stored with the person, not in the
+  browser, so two people who share a browser profile do not see each other's lists. The server
+  stores them as data only and bounds their count, size and shape; it never runs a saved
+  command or opens a recent folder. Only a request that resolves to the same person receives
+  them, and the page types a saved command only when its person picks it in the palette. A
+  recent folder is a suggestion: opening it goes through the usual folder and grant checks.
+  Rows a login stored before that date are copied to its person once, and only when the login
+  is the person's own id or the row was written after the login was linked to the person
+  (design: `docs/plans/2026-12-12-one-identity-key-design.md`).
+
+Still kept per browser, so shared by everyone who uses one browser profile: the palette's
+recently used entries, the phone compose history, the tab order and the toolbar layout. The
+settings page keeps an offline copy of the settings in the browser; the saved commands and
+recent folders in it are used only in a tab whose last answer from the server came for the
+same person.
+
 ## 5. Deployment modes and their trust assumptions
 
 | Mode                                                     | Identity trust                                    | Multiuser?                                | Notes                                                                                                                                    |

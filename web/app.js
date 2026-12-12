@@ -6321,11 +6321,17 @@ class TerminalManager {
     // migration BEFORE any consumer reads, so canonical keys are populated and
     // consumers never need a legacy fallback. The migrated flag is only set
     // after the flush resolves (so the debounced PUT can't be lost).
+    // Saved commands and recent folders belong to the signed-in person: they
+    // are kept in the person's settings (web/person-lists.js), never in this
+    // browser's local storage, where the next person on the browser would
+    // see them.
+    this.personListStorage = this.createPersonListStorage();
     this.settingsReady = this.settingsStore
       ? this.settingsStore
           .load()
           .catch(() => ({}))
           .then(() => this.runSettingsMigration())
+          .then(() => this.importBrowserLists())
           .catch(() => {})
       : Promise.resolve({});
     this.surfaceWindowManager = null;
@@ -9145,6 +9151,34 @@ class TerminalManager {
     }
   }
 
+  // The storage object the saved-commands and recent-folder modules write
+  // through: the person's settings. Without the settings store or the module
+  // (a stale cached script) the lists live in this tab's memory only, never
+  // in the browser's shared local storage.
+  createPersonListStorage() {
+    const lists = window.PersonLists;
+    if (lists?.createSettingsListStorage && this.settingsStore) {
+      return lists.createSettingsListStorage(this.settingsStore);
+    }
+    const memory = new Map();
+    return {
+      getItem: (key) => (memory.has(key) ? memory.get(key) : null),
+      setItem: (key, value) => memory.set(key, String(value)),
+      removeItem: (key) => memory.delete(key),
+    };
+  }
+
+  // One-time move of the lists this browser held before they belonged to the
+  // person (old local storage keys) into the signed-in person's settings. The
+  // old keys are removed only after the save succeeded, so they go to one
+  // person only; a failed save leaves them for the next page load.
+  async importBrowserLists() {
+    const lists = window.PersonLists;
+    const storage = typeof localStorage !== "undefined" ? localStorage : null;
+    if (!lists?.importBrowserListsOnce || !this.settingsStore || !storage) return;
+    await lists.importBrowserListsOnce(storage, this.settingsStore);
+  }
+
   initSettingsRuntime() {
     if (!window.SettingsRuntime?.createSettingsRuntime || !this.settingsStore) {
       return;
@@ -11535,7 +11569,7 @@ class TerminalManager {
       return [];
     }
 
-    return loadRecentWorkspaceEntries(window.localStorage);
+    return loadRecentWorkspaceEntries(this.personListStorage);
   }
 
   saveRecentWorkspaceEntries(entries) {
@@ -11545,7 +11579,7 @@ class TerminalManager {
       return Array.isArray(entries) ? [...entries] : [];
     }
 
-    return saveRecentWorkspaceEntries(window.localStorage, entries);
+    return saveRecentWorkspaceEntries(this.personListStorage, entries);
   }
 
   rememberRecentWorkspace({ cwd, label } = {}) {
@@ -12359,9 +12393,10 @@ class TerminalManager {
       });
     });
 
-    // "$" mode — saved commands (localStorage), run in the active terminal.
+    // "$" mode — the person's saved commands (kept in their settings on the
+    // server), typed into the active terminal only when they pick one here.
     this.savedCommandsStore = window.PaletteProviders.createSavedCommandsStore(
-      window.localStorage,
+      this.personListStorage,
     );
     this.commandPaletteRegistry.registerProvider(() => {
       const query = this.getCommandPaletteQuery();
@@ -12430,7 +12465,17 @@ class TerminalManager {
       existing?.command || "",
     );
     if (!command?.trim()) return;
-    this.savedCommandsStore.save(name, command);
+    if (!this.savedCommandsStore.save(name, command)) {
+      const limits = window.PaletteProviders.SAVED_COMMANDS_LIMITS;
+      this.notify({
+        key: "saved-command-refused",
+        kind: "error",
+        title: "Command not saved",
+        body: limits
+          ? `A name can be up to ${limits.nameLength} characters, a command up to ${limits.commandLength}, and you can keep up to ${limits.count} commands.`
+          : "The name, the command or the list is too long.",
+      });
+    }
   }
 
   promptRemoveCommand() {

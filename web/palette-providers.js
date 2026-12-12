@@ -1,6 +1,7 @@
 // Pure logic for the command-palette prefix modes:
 //   "@" — fuzzy session switch (entries from the server session catalog),
-//   "$" — saved commands (localStorage-backed, run in the active terminal).
+//   "$" — saved commands (the signed-in person's, kept in their settings on
+//         the server through web/person-lists.js; run in the active terminal).
 // DOM wiring and the actual run side-effects live in app.js; the providers
 // there pass the post-prefix text through these filters and decorate the
 // results into ActionRegistry actions.
@@ -42,6 +43,16 @@ function filterSessions({ sessions, text, isLocallyOpen, planAction }) {
 }
 
 const SAVED_COMMANDS_KEY = "deckterm-saved-commands";
+// Saved commands belong to the signed-in person and are stored in their
+// settings on the server (web/person-lists.js maps this key there), which
+// refuses a list beyond these bounds (backend/services/person-settings.ts).
+// save() refuses instead of sending such a list.
+const SAVED_COMMANDS_LIMITS = Object.freeze({
+  count: 100,
+  nameLength: 120,
+  commandLength: 2000,
+  totalBytes: 16 * 1024,
+});
 
 function createSavedCommandsStore(storage) {
   function read() {
@@ -72,9 +83,19 @@ function createSavedCommandsStore(storage) {
       const trimmedName = String(name || "").trim();
       const trimmedCommand = String(command || "").trim();
       if (!trimmedName || !trimmedCommand) return false;
+      if (
+        trimmedName.length > SAVED_COMMANDS_LIMITS.nameLength ||
+        trimmedCommand.length > SAVED_COMMANDS_LIMITS.commandLength
+      ) {
+        return false;
+      }
       const commands = read().filter((entry) => entry.name !== trimmedName);
+      if (commands.length >= SAVED_COMMANDS_LIMITS.count) return false;
       commands.push({ name: trimmedName, command: trimmedCommand });
       commands.sort((a, b) => a.name.localeCompare(b.name));
+      if (JSON.stringify(commands).length > SAVED_COMMANDS_LIMITS.totalBytes) {
+        return false;
+      }
       write(commands);
       return true;
     },
@@ -389,6 +410,7 @@ const PaletteProviders = {
   parsePrefixQuery,
   filterSessions,
   createSavedCommandsStore,
+  SAVED_COMMANDS_LIMITS,
   filterSavedCommands,
   fuzzyScoreFilePath,
   filterQuickOpenFiles,
@@ -412,6 +434,7 @@ if (typeof exports !== "undefined") {
   exports.parsePrefixQuery = parsePrefixQuery;
   exports.filterSessions = filterSessions;
   exports.createSavedCommandsStore = createSavedCommandsStore;
+  exports.SAVED_COMMANDS_LIMITS = SAVED_COMMANDS_LIMITS;
   exports.filterSavedCommands = filterSavedCommands;
   exports.fuzzyScoreFilePath = fuzzyScoreFilePath;
   exports.filterQuickOpenFiles = filterQuickOpenFiles;
