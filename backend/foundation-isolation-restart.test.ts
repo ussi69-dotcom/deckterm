@@ -45,7 +45,9 @@ const spawnCalls: Array<{ uid: number; profileArgs: string[] }> = [];
 const killCalls: unknown[] = [];
 // Per session id: what brokerKill answers for that unit (default 0, proven),
 // and the row's status at the moment its unit stop was asked.
-const unitKillAnswers = new Map<string, number | "hang">();
+const unitKillAnswers = new Map<string, number | "hang" | "defer">();
+// "defer": the stop of this unit answers 0 only when the test says so.
+const deferredUnitKills = new Map<string, Array<(code: number) => void>>();
 const statusAtUnitKill = new Map<string, string | null>();
 let statusOf: (id: string) => string | null = () => null;
 const verifyCalls: number[] = [];
@@ -87,6 +89,13 @@ mock.module("./services/broker-client", () => ({
       const answer = unitKillAnswers.get(target.session) ?? 0;
       // "hang": the stop of this unit never answers.
       if (answer === "hang") return new Promise<number>(() => {});
+      if (answer === "defer") {
+        return new Promise<number>((resolve) => {
+          const waiting = deferredUnitKills.get(target.session!) ?? [];
+          waiting.push(resolve);
+          deferredUnitKills.set(target.session!, waiting);
+        });
+      }
       return answer;
     }
     return 0;
@@ -685,5 +694,32 @@ describe("one account that never answers does not hold back the others (review P
     expect(status("rs-stuck-1")).toBe("active");
     expect(auditRows("rs-stuck-1")).toEqual([]);
     expect(status("rs-dis-1")).toBe("ended");
+  });
+});
+
+describe("two paths that prove the stop of the same row's unit end the row once (re-check of the review)", () => {
+  test("one isolation_reconcile_unbound row, not two", async () => {
+    process.env.DECKTERM_OS_ISOLATION = "1";
+    db.query("UPDATE terminal_sessions SET status = 'ended' WHERE status = 'active'").run();
+    const twice = person("twice", 62201);
+    row("rs-twice-1", twice, 62201);
+    unitKillAnswers.set("rs-twice-1", "defer");
+
+    // Start-up, and beside it a second judgement of the same still active
+    // row (as a restore does when the person opens it): both ask for the stop.
+    const first = reconcileSessionsOnStartup(db);
+    const second = reconcileSessionsOnStartup(db);
+    const asked = () => deferredUnitKills.get("rs-twice-1")?.length ?? 0;
+    const deadline = Date.now() + 1000;
+    while (asked() < 2 && Date.now() < deadline) await Bun.sleep(10);
+    expect(asked()).toBe(2);
+    expect(status("rs-twice-1")).toBe("active");
+    for (const answer of deferredUnitKills.get("rs-twice-1")!) answer(0);
+    await Promise.all([first, second]);
+
+    expect(status("rs-twice-1")).toBe("ended");
+    expect(auditRows("rs-twice-1")).toEqual([
+      ["session.reconcile_denied", "deny", "isolation_reconcile_unbound"],
+    ]);
   });
 });

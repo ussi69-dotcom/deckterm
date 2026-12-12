@@ -2098,6 +2098,10 @@ async function applyIsolationDecisions(
     sessionName: string,
     decision: EndDecision,
   ) => {
+    // Only the call that really ends the row writes its audit row: a restore
+    // and the tail of start-up (a unit stop proven after the deadline) can
+    // reach the same row (re-check of the review).
+    if (getTerminalSession(db, row.id)?.status !== "active") return;
     markTerminalSessionEnded(db, row.id);
     result.ended++;
     writeAuditEvent(db, {
