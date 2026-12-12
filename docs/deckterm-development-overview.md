@@ -2,6 +2,18 @@
 
 > **Datum:** 2026-05-29 · **Delta 2026-10-22 viz sekce 0x** (mezitím: QoL 2026-10-12 a tmux 3.8 2026-10-13 jsou v `docs/handoffs/` a v OpenKnowledge)
 
+## 0v. Delta 2026-12-12 — příprava na firemní server (na `dev`, ne v produkci)
+
+Od 11. prosince 2026 se DeckTerm chystá na sdílený firemní server: víc lidí, každý pod svým účtem, přihlášení firemním účtem. Vše níže je na větvi `dev`; v produkci je z toho jen oprava složek se znakem `#` nebo `%`.
+
+- **Instalace jedním příkazem.** `scripts/install.sh` nainstaluje DeckTerm na čistý stroj, umí povýšení a návrat verze a denní zálohu; úloha `fresh-install` v CI to dokazuje na čistém stroji. Návod: `docs/install-dedicated-server.md`.
+- **Oddělení uživatelů (per-user isolation).** Terminály, soubory, git i hledání každého člověka běží pod jeho vlastním unixovým účtem přes malého pomocníka s právy roota (`scripts/broker/`). Sezení přežijí restart služby; co v tomto režimu zatím nejde, to řekne jednou větou. Úloha `isolation-e2e` v CI to zkouší na dvou skutečných účtech. Zatím vypnuto na všech serverech.
+- **Přihlášení firemním účtem Microsoft (Entra ID).** Vlastní přihlášení DeckTermu přes OpenID Connect, správa lidí v Nastavení, předání role vlastníka z příkazové řádky. Zapíná se nastavením; bez něj se nic nemění.
+- **Pravidlo pro správce.** Správce cizí sezení vidí a může je ukončit, ale neotevře je.
+- **Nový vzhled „Session signals“.** Neutrální barvy, jantarová jen tam, kde agent čeká na člověka; logo. Přichází po částech, každou vlastník nejdřív vidí na obrázku.
+- **Chyby z běžného používání.** Git panel z podsložky repozitáře, koš, hledání a nahrazování, dlaždice, paleta příkazů.
+- **Kde číst dál:** audit `docs/audits/2026-12-11-project-upgrade.md`, plány `docs/plans/2026-12-12-*.md`, `docs/security-model.md`, `CHANGELOG.md`.
+
 ## 0w. Delta 2026-11-14 — operátorské session v panelu Agents (na `dev`, ne v produkci)
 
 Na přání vlastníka (14. 11. 2026) panel Agents, pohled Agents v IDE, štítek na telefonu a Sessions sheet ukazují i běžící **operátory**: dlouhé session Claude Code spuštěné přes `operator-tmux` mimo DeckTerm (vlastní unit, vlastní tmux server se systémovým tmux 3.4). Řádek má jméno, složku, stav (čeká na tebe / pracuje / nečinný z pravidel obrazovky) a štítek „operator“. Klik otevře terminál, který je k operátorovi jen připojený (klient systémového tmux spuštěný jako argv, bez přepisu do pipe logu); zavření ho jen odpojí. DeckTerm operátory nikdy nespouští, nezastavuje ani do nich nepíše. Návrh a plán: `docs/plans/2026-11-14-operator-sessions-panel{-design,}.md`.
@@ -518,5 +530,3 @@ Nejbližší logické pokračování po C2: dotáhnout multisession backlog (sek
 - `docs/operations-guide.md` — prostředí, CI/CD, deploy/rollback, security model.
 - `docs/product-guide.md` — produktový pohled.
 - `docs/plans/2026-05-12-comparable-projects-research.md` — srovnání s konkurencí.
-  </content>
-  </invoke>
