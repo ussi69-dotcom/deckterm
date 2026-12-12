@@ -214,8 +214,8 @@ body {
 }
 
 .sessions-trigger[aria-expanded="true"] {
-  border-color: rgba(88, 166, 255, 0.58);
-  background: rgba(88, 166, 255, 0.16);
+  border-color: var(--text);
+  background: var(--surface-3);
   color: var(--text-primary);
 }
 
@@ -229,9 +229,9 @@ body {
 /* The default mode ("unfocused") looks like any other icon button; only the
    non-default "always" mode is tinted, and "off" is struck through below. */
 .notification-sound-toggle[data-mode="always"] {
-  border-color: rgba(88, 166, 255, 0.34);
-  background: rgba(88, 166, 255, 0.08);
-  color: var(--accent-blue);
+  border-color: var(--text);
+  background: var(--surface-3);
+  color: var(--text);
 }
 
 .notification-sound-toggle[data-mode="off"] {
@@ -261,8 +261,8 @@ body {
   justify-content: center;
   border: 2px solid var(--bg-secondary);
   border-radius: 999px;
-  background: var(--accent-blue);
-  color: #fff;
+  background: var(--text);
+  color: var(--surface-0);
   font-size: 9px;
   font-weight: 800;
   line-height: 1;
@@ -280,7 +280,7 @@ body {
   width: 36px;
   height: 36px;
   padding: 0;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
   border: 1px solid var(--border-primary);
   border-radius: 8px;
   color: var(--text-secondary);
@@ -290,16 +290,16 @@ body {
 }
 
 .btn-icon:hover {
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--surface-3);
   border-color: var(--border-hover);
   color: var(--text-primary);
   transform: translateY(-1px);
 }
 
 .btn-icon.active {
-  border-color: var(--accent-blue);
+  border-color: var(--text);
   color: var(--text-primary);
-  box-shadow: 0 0 6px rgba(88, 166, 255, 0.25);
+  background: var(--surface-3);
 }
 
 .btn-icon svg {
@@ -309,12 +309,12 @@ body {
 }
 
 .btn-icon-tmux:not([hidden]) {
-  border-color: rgba(88, 166, 255, 0.3);
-  color: var(--accent-blue);
+  border-color: var(--border-strong);
+  color: var(--text);
 }
 
 .btn-icon-tmux:not([hidden]):hover {
-  border-color: rgba(88, 166, 255, 0.5);
+  border-color: var(--text);
 }
 
 /* =============================================================================
@@ -344,7 +344,7 @@ body {
 
 .tabs[data-layout="scroll"] {
   scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+  scrollbar-color: var(--border) transparent;
 }
 
 .tabs[data-layout="wrapped"] .tab {
@@ -384,12 +384,12 @@ body {
 }
 
 .tabs[data-layout="scroll"]::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.16);
+  background: var(--border);
   border-radius: 999px;
 }
 
 .tabs[data-layout="scroll"]::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.24);
+  background: var(--border-strong);
 }
 
 .tab {
@@ -455,14 +455,14 @@ body {
 }
 
 .tab:focus-visible {
-  outline: 2px solid rgba(88, 166, 255, 0.9);
+  outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
 
 .tab.active {
   background: var(--bg-primary);
   border-color: var(--border-primary);
-  box-shadow: 0 0 8px rgba(88, 166, 255, 0.2);
+  box-shadow: inset 0 2px 0 var(--text);
 }
 
 .tab.dragging {
@@ -472,8 +472,8 @@ body {
 }
 
 .tab.drop-target {
-  border-color: var(--accent-blue);
-  background: rgba(88, 166, 255, 0.1);
+  border-color: var(--text);
+  background: var(--surface-3);
 }
 
 /* Tab dot - singlecolor (1 terminal) */
@@ -544,11 +544,11 @@ body {
   min-width: 18px;
   height: 18px;
   padding: 0 4px;
-  background: rgba(0, 0, 0, 0.5);
+  background: var(--surface-0);
   border-radius: 9px;
   font-size: 10px;
   font-weight: 600;
-  color: #fff;
+  color: var(--text);
 }
 
 .tab.multicolor .tab-count {
@@ -580,7 +580,7 @@ body {
   padding: 0 6px;
   border-radius: 999px;
   border: 1px solid transparent;
-  background: rgba(110, 118, 129, 0.14);
+  background: var(--surface-3);
   color: var(--text-secondary);
   font-size: 10px;
   font-weight: 600;
@@ -677,7 +677,7 @@ body {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #8b949e;
+  background: var(--secondary);
   box-shadow: 0 0 0 2px var(--bg-tertiary);
   pointer-events: none;
 }
@@ -1052,9 +1052,9 @@ body {
 }
 
 .launcher-new kbd {
-  background: rgba(0, 0, 0, 0.18);
-  border-color: rgba(255, 255, 255, 0.25);
-  color: #fff;
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--text);
 }
 
 .launcher-columns {
@@ -1096,9 +1096,15 @@ body {
 
 .launcher-row:hover,
 .launcher-row:focus-visible {
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--surface-3);
   border-color: var(--border-primary);
   outline: none;
+}
+
+/* Hover stays neutral; keyboard focus keeps its ring (as .agents-row). */
+.launcher-row:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
 }
 
 .launcher-row > svg {
@@ -1133,7 +1139,7 @@ body {
 
 .launcher-row-action {
   flex: 0 0 auto;
-  color: var(--accent-blue);
+  color: var(--focus);
   font-size: 12px;
   font-weight: 600;
   opacity: 0.85;
@@ -1423,10 +1429,8 @@ body {
 }
 
 .tile.active {
-  border-color: var(--accent-blue);
-  box-shadow:
-    0 0 0 1px var(--accent-blue),
-    0 4px 12px rgba(88, 166, 255, 0.15);
+  border-color: var(--secondary);
+  box-shadow: 0 0 0 1px var(--secondary);
   z-index: 10;
 }
 
@@ -1483,7 +1487,7 @@ body {
 .tile-detach-btn {
   width: 24px;
   height: 24px;
-  background: rgba(22, 27, 34, 0.9);
+  background: var(--surface-1);
   border: 1px solid var(--border-primary);
   border-radius: 4px;
   color: var(--text-muted);
@@ -1506,9 +1510,9 @@ body {
 
 .tile-detach-btn:hover,
 .tile-detach-btn:focus-visible {
-  background: var(--accent-blue);
-  border-color: var(--accent-blue);
-  color: #fff;
+  background: var(--surface-3);
+  border-color: var(--text);
+  color: var(--text);
 }
 
 .tile-close-btn:hover,
@@ -1630,7 +1634,7 @@ body {
 }
 
 .tile-resize-handle:hover {
-  background: rgba(88, 166, 255, 0.2);
+  background: var(--border-strong);
 }
 
 .tile-resize-top {
@@ -1724,8 +1728,8 @@ body {
     left: 0;
     background: linear-gradient(
       90deg,
-      rgba(13, 17, 23, 0.9),
-      rgba(13, 17, 23, 0)
+      color-mix(in srgb, var(--surface-0) 90%, transparent),
+      transparent
     );
   }
 
@@ -1733,8 +1737,8 @@ body {
     right: 0;
     background: linear-gradient(
       270deg,
-      rgba(13, 17, 23, 0.9),
-      rgba(13, 17, 23, 0)
+      color-mix(in srgb, var(--surface-0) 90%, transparent),
+      transparent
     );
   }
 }
@@ -1757,7 +1761,7 @@ body {
 .terminal-wrapper .xterm .xterm-viewport,
 .xterm .xterm-viewport {
   scrollbar-width: auto !important;
-  scrollbar-color: #6e7681 #161b22 !important;
+  scrollbar-color: var(--muted) var(--surface-1) !important;
 }
 
 .terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar,
@@ -1768,26 +1772,26 @@ body {
 
 .terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-track,
 .xterm .xterm-viewport::-webkit-scrollbar-track {
-  background: #161b22 !important;
-  border-left: 1px solid #30363d !important;
+  background: var(--surface-1) !important;
+  border-left: 1px solid var(--border) !important;
 }
 
 .terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-thumb,
 .xterm .xterm-viewport::-webkit-scrollbar-thumb {
-  background: #6e7681 !important;
+  background: var(--muted) !important;
   border-radius: 7px !important;
-  border: 3px solid #161b22 !important;
+  border: 3px solid var(--surface-1) !important;
   min-height: 40px !important;
 }
 
 .terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-thumb:hover,
 .xterm .xterm-viewport::-webkit-scrollbar-thumb:hover {
-  background: #8b949e !important;
+  background: var(--secondary) !important;
 }
 
 .terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-thumb:active,
 .xterm .xterm-viewport::-webkit-scrollbar-thumb:active {
-  background: #58a6ff !important;
+  background: var(--text) !important;
 }
 
 body.touch-input-mode .xterm .xterm-helper-textarea {
@@ -1813,7 +1817,7 @@ body.touch-input-mode .xterm .composition-view.active {
   background: var(--bg-tertiary) !important;
   opacity: 1 !important;
   text-decoration: underline;
-  text-decoration-color: var(--accent-blue);
+  text-decoration-color: var(--focus);
   text-underline-offset: 2px;
   z-index: 5;
 }
@@ -1928,8 +1932,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .toolbar-action-btn:hover {
-  border-color: rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.06);
+  border-color: var(--border-subtle);
+  background: var(--surface-3);
   color: var(--text-primary);
 }
 
@@ -1994,13 +1998,13 @@ body.touch-input-mode .xterm .composition-view.active {
    the single ghost style above for every action. */
 .toolbar-action-btn.active,
 .toolbar-action-btn.active:hover {
-  border-color: rgba(88, 166, 255, 0.45);
-  background: rgba(88, 166, 255, 0.14);
+  border-color: var(--text);
+  background: var(--surface-3);
   color: var(--text-primary);
 }
 
 .toolbar-action-btn.active svg {
-  color: var(--accent-blue);
+  color: var(--text);
 }
 
 #ide-toggle-btn[hidden] {
@@ -2053,7 +2057,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .dir-input input:focus {
   outline: none;
-  border-color: var(--accent-blue);
+  border-color: var(--focus);
 }
 
 /* Explicitly opened sheets (More, Tasks/Sessions, Setup) stack ABOVE the
@@ -2090,13 +2094,9 @@ body.touch-input-mode .xterm .composition-view.active {
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 18px;
-  border: 1px solid rgba(48, 54, 61, 0.92);
+  border: 1px solid var(--border);
   border-radius: 22px;
-  background: linear-gradient(
-    180deg,
-    rgba(22, 27, 34, 0.98),
-    rgba(13, 17, 23, 0.98)
-  );
+  background: var(--surface-1);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
   pointer-events: auto;
 }
@@ -2120,7 +2120,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .tools-sheet-kicker {
-  color: var(--accent-blue);
+  color: var(--secondary);
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.12em;
@@ -2148,9 +2148,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 12px;
   min-height: 52px;
   padding: 8px 10px 8px 14px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 14px;
-  background: rgba(255, 255, 255, 0.035);
+  background: var(--surface-2);
 }
 
 .toolbar-font-stepper {
@@ -2167,9 +2167,9 @@ body.touch-input-mode .xterm .composition-view.active {
 .toolbar-font-stepper .tools-sheet-font-controls {
   grid-template-columns: 30px 36px 30px;
   height: 36px;
-  border-color: rgba(255, 255, 255, 0.1);
+  border-color: var(--border-subtle);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--surface-2);
 }
 
 .toolbar-font-stepper .tools-sheet-font-button {
@@ -2183,8 +2183,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .toolbar-font-stepper:hover .tools-sheet-font-controls {
-  border-color: rgba(88, 166, 255, 0.35);
-  background: rgba(88, 166, 255, 0.08);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
 }
 
 .tools-sheet-font-label {
@@ -2198,9 +2198,9 @@ body.touch-input-mode .xterm .composition-view.active {
   grid-template-columns: 36px minmax(52px, auto) 36px;
   align-items: center;
   overflow: hidden;
-  border: 1px solid rgba(88, 166, 255, 0.24);
+  border: 1px solid var(--border);
   border-radius: 10px;
-  background: rgba(13, 17, 23, 0.72);
+  background: var(--surface-0);
 }
 
 .tools-sheet-font-button {
@@ -2218,7 +2218,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .tools-sheet-font-button:hover:not(:disabled),
 .tools-sheet-font-button:focus-visible {
-  background: rgba(88, 166, 255, 0.14);
+  background: var(--surface-3);
   color: var(--text-primary);
   outline: none;
 }
@@ -2260,9 +2260,9 @@ body.touch-input-mode .xterm .composition-view.active {
   min-width: 0;
   height: 40px;
   padding: 0 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border);
   border-radius: 12px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
   color: var(--text-primary);
   font-size: 13px;
   text-overflow: ellipsis;
@@ -2272,7 +2272,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .tools-sheet-directory:focus {
   outline: none;
-  border-color: rgba(88, 166, 255, 0.5);
+  border-color: var(--focus);
 }
 
 .tools-sheet-browse {
@@ -2287,9 +2287,9 @@ body.touch-input-mode .xterm .composition-view.active {
   min-height: 44px;
   margin-bottom: 12px;
   padding: 10px 12px;
-  border: 1px solid rgba(88, 166, 255, 0.22);
+  border: 1px solid var(--border-subtle);
   border-radius: 14px;
-  background: rgba(88, 166, 255, 0.08);
+  background: var(--surface-2);
   color: var(--text-primary);
   cursor: pointer;
   transition:
@@ -2299,8 +2299,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .tools-sheet-edit-layout:hover {
-  border-color: rgba(88, 166, 255, 0.42);
-  background: rgba(88, 166, 255, 0.14);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
   transform: translateY(-1px);
 }
 
@@ -2346,9 +2346,9 @@ body.touch-input-mode .xterm .composition-view.active {
   display: inline-flex;
   gap: 6px;
   padding: 4px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
 }
 
 .tools-sheet-layout-toggle-btn,
@@ -2378,8 +2378,8 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .tools-sheet-layout-toggle-btn.active,
 .tools-sheet-layout-toggle-btn[aria-pressed="true"] {
-  border-color: rgba(88, 166, 255, 0.36);
-  background: rgba(88, 166, 255, 0.12);
+  border-color: var(--text);
+  background: var(--surface-3);
 }
 
 .tools-sheet-layout-actions {
@@ -2392,15 +2392,15 @@ body.touch-input-mode .xterm .composition-view.active {
 .tools-sheet-layout-action-btn {
   min-height: 34px;
   padding: 0 12px;
-  border-color: rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.03);
+  border-color: var(--border-subtle);
+  background: var(--surface-2);
   font-size: 13px;
   font-weight: 700;
 }
 
 .tools-sheet-layout-action-btn:hover {
-  border-color: rgba(88, 166, 255, 0.32);
-  background: rgba(88, 166, 255, 0.08);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
 }
 
 .tools-sheet-layout-section {
@@ -2422,9 +2422,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 8px;
   min-height: 52px;
   padding: 10px;
-  border: 1px dashed rgba(255, 255, 255, 0.12);
+  border: 1px dashed var(--border-subtle);
   border-radius: 16px;
-  background: rgba(255, 255, 255, 0.02);
+  background: var(--surface-2);
   transition:
     border-color 0.2s ease,
     background 0.2s ease,
@@ -2432,13 +2432,13 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .tools-sheet-layout-chips.is-drop-target {
-  border-color: rgba(88, 166, 255, 0.28);
+  border-color: var(--border-strong);
 }
 
 .tools-sheet-layout-chips.is-drop-active {
-  border-color: rgba(88, 166, 255, 0.48);
-  background: rgba(88, 166, 255, 0.08);
-  box-shadow: 0 0 0 1px rgba(88, 166, 255, 0.14) inset;
+  border-color: var(--text);
+  background: var(--surface-3);
+  box-shadow: none;
 }
 
 .tools-sheet-layout-chip {
@@ -2447,9 +2447,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 8px;
   min-height: 34px;
   padding: 8px 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--surface-2);
   color: var(--text-primary);
   cursor: grab;
   font-size: 13px;
@@ -2464,8 +2464,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .tools-sheet-layout-chip:hover {
-  border-color: rgba(88, 166, 255, 0.32);
-  background: rgba(88, 166, 255, 0.08);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
 }
 
 .tools-sheet-layout-chip.is-dragging {
@@ -2487,9 +2487,9 @@ body.touch-input-mode .xterm .composition-view.active {
 .tools-sheet-layout-placeholder {
   min-width: 78px;
   min-height: 34px;
-  border: 1px dashed rgba(88, 166, 255, 0.45);
+  border: 1px dashed var(--border-strong);
   border-radius: 999px;
-  background: rgba(88, 166, 255, 0.08);
+  background: var(--surface-3);
 }
 
 .tools-sheet-layout-ghost {
@@ -2502,9 +2502,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 8px;
   min-height: 34px;
   padding: 8px 12px;
-  border: 1px solid rgba(88, 166, 255, 0.45);
+  border: 1px solid var(--text);
   border-radius: 999px;
-  background: rgba(22, 27, 34, 0.96);
+  background: var(--surface-1);
   box-shadow: 0 14px 30px rgba(0, 0, 0, 0.28);
   color: var(--text-primary);
   font-size: 13px;
@@ -2519,9 +2519,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 10px;
   min-height: 48px;
   padding: 12px 14px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 14px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
   color: var(--text-primary);
   cursor: pointer;
   transition:
@@ -2531,8 +2531,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .tools-sheet-btn:hover {
-  border-color: rgba(88, 166, 255, 0.35);
-  background: rgba(88, 166, 255, 0.1);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
   transform: translateY(-1px);
 }
 
@@ -2661,9 +2661,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 14px;
   overflow: auto;
   padding: 18px;
-  border: 1px solid rgba(48, 54, 61, 0.92);
+  border: 1px solid var(--border);
   border-radius: 18px;
-  background: rgba(13, 17, 23, 0.98);
+  background: var(--surface-1);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
   pointer-events: auto;
 }
@@ -2684,7 +2684,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .task-panel-kicker {
-  color: var(--accent-blue);
+  color: var(--secondary);
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.12em;
@@ -2729,9 +2729,9 @@ body.touch-input-mode .xterm .composition-view.active {
 .task-form select {
   width: 100%;
   min-width: 0;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
   color: var(--text-primary);
   font: inherit;
 }
@@ -2752,7 +2752,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .task-form textarea:focus,
 .task-form select:focus {
   outline: none;
-  border-color: rgba(88, 166, 255, 0.5);
+  border-color: var(--focus);
 }
 
 .task-form input:focus-visible,
@@ -2779,7 +2779,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .task-checkbox input {
   width: auto;
   height: auto;
-  accent-color: var(--accent-blue);
+  accent-color: var(--text);
 }
 
 .task-checkbox input:focus-visible {
@@ -2800,9 +2800,9 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .task-item,
 .task-detail {
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
 }
 
 .task-item {
@@ -2816,8 +2816,8 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .task-item:hover,
 .task-item.active {
-  border-color: rgba(88, 166, 255, 0.38);
-  background: rgba(88, 166, 255, 0.08);
+  border-color: var(--text);
+  background: var(--surface-3);
 }
 
 .task-item:focus-visible {
@@ -2831,18 +2831,23 @@ body.touch-input-mode .xterm .composition-view.active {
   align-items: center;
   gap: 10px;
   padding: 10px 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
   color: var(--text-primary);
   cursor: pointer;
 }
 
 .session-row:hover,
 .session-row:focus-visible {
-  border-color: rgba(88, 166, 255, 0.38);
-  background: rgba(88, 166, 255, 0.08);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
   outline: none;
+}
+
+/* Hover stays neutral; keyboard focus keeps its ring (as .task-item). */
+.session-row:focus-visible {
+  box-shadow: 0 0 0 2px var(--focus);
 }
 
 .session-row-main {
@@ -2874,7 +2879,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .session-badge.active {
-  color: var(--accent-green, #3fb950);
+  color: var(--done);
 }
 
 .session-badge.ended {
@@ -2902,8 +2907,8 @@ body.touch-input-mode .xterm .composition-view.active {
   height: 18px;
   padding: 0 7px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(110, 118, 129, 0.14);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-3);
   color: var(--text-secondary);
   font-size: 11px;
   font-weight: 600;
@@ -2954,10 +2959,10 @@ body.touch-input-mode .xterm .composition-view.active {
 .session-row-action {
   flex: 0 0 auto;
   padding: 6px 12px;
-  border: 1px solid rgba(88, 166, 255, 0.38);
+  border: 1px solid var(--border);
   border-radius: 8px;
-  background: rgba(88, 166, 255, 0.12);
-  color: var(--accent-blue);
+  background: var(--surface-2);
+  color: var(--text);
   font-size: 12px;
   font-weight: 700;
 }
@@ -2974,8 +2979,8 @@ body.touch-input-mode .xterm .composition-view.active {
   flex: 0 0 auto;
   padding: 3px 7px;
   border-radius: 999px;
-  background: rgba(88, 166, 255, 0.12);
-  color: var(--accent-blue);
+  background: var(--surface-3);
+  color: var(--text);
   font-size: 11px;
   font-weight: 800;
 }
@@ -3021,7 +3026,7 @@ body.touch-input-mode .xterm .composition-view.active {
   justify-items: center;
   gap: 6px;
   padding: 22px 16px;
-  border: 1px dashed rgba(255, 255, 255, 0.08);
+  border: 1px dashed var(--border-subtle);
   border-radius: 10px;
   text-align: center;
   color: var(--text-secondary);
@@ -3094,9 +3099,9 @@ body.touch-input-mode .xterm .composition-view.active {
   margin: 0;
   overflow: auto;
   padding: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  background: rgba(0, 0, 0, 0.22);
+  background: var(--surface-0);
   color: var(--text-primary);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
@@ -3144,9 +3149,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 14px;
   overflow: auto;
   padding: 18px;
-  border: 1px solid rgba(48, 54, 61, 0.92);
+  border: 1px solid var(--border);
   border-radius: 18px;
-  background: rgba(13, 17, 23, 0.98);
+  background: var(--surface-1);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
   pointer-events: auto;
 }
@@ -3166,7 +3171,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .setup-panel-kicker {
-  color: var(--accent-blue);
+  color: var(--secondary);
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.12em;
@@ -3212,9 +3217,9 @@ body.touch-input-mode .xterm .composition-view.active {
   height: 38px;
   min-width: 0;
   padding: 0 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
   color: var(--text-primary);
   font: inherit;
 }
@@ -3226,9 +3231,9 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-summary {
   display: block;
   padding: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
 }
 
 .setup-current,
@@ -3282,9 +3287,9 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .setup-config span {
   padding: 4px 7px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
   color: var(--text-secondary);
 }
 
@@ -3300,9 +3305,9 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-check {
   align-items: flex-start;
   padding: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
 }
 
 .setup-check span {
@@ -3339,7 +3344,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-recommendations li::before {
   position: absolute;
   left: 0;
-  color: var(--accent-blue);
+  color: var(--secondary);
   content: ">";
 }
 
@@ -3356,9 +3361,9 @@ body.touch-input-mode .xterm .composition-view.active {
   display: grid;
   gap: 7px;
   padding: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
 }
 
 .setup-remediation-list {
@@ -3378,8 +3383,8 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-target-badge {
   padding: 4px 8px;
   border-radius: 999px;
-  background: rgba(88, 166, 255, 0.12);
-  color: var(--accent-blue);
+  background: var(--surface-3);
+  color: var(--text);
   font-size: 11px;
   font-weight: 800;
 }
@@ -3399,9 +3404,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 6px;
   min-width: 0;
   padding: 10px 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  background: rgba(0, 0, 0, 0.14);
+  background: var(--surface-0);
   align-content: start;
 }
 
@@ -3429,7 +3434,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-bootstrap-action {
   margin-top: 0.85rem;
   padding: 0.75rem;
-  border: 1px solid var(--border-color, #30363d);
+  border: 1px solid var(--border);
   border-radius: 8px;
 }
 
@@ -3460,9 +3465,9 @@ body.touch-input-mode .xterm .composition-view.active {
   margin: 0;
   overflow: auto;
   padding: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  background: rgba(0, 0, 0, 0.22);
+  background: var(--surface-0);
   color: var(--text-primary);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
@@ -3486,9 +3491,9 @@ body.touch-input-mode .xterm .composition-view.active {
   margin: 0;
   overflow: auto;
   padding: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  background: rgba(0, 0, 0, 0.22);
+  background: var(--surface-0);
   color: var(--text-primary);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
@@ -3508,9 +3513,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 6px;
   min-height: 60px;
   padding: 8px 6px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 16px;
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--surface-2);
   color: var(--text-primary);
   cursor: pointer;
   transition:
@@ -3523,8 +3528,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .mobile-action-btn:hover {
-  border-color: rgba(88, 166, 255, 0.35);
-  background: rgba(88, 166, 255, 0.12);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
   transform: translateY(-1px);
 }
 
@@ -3540,8 +3545,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .mobile-action-btn.active {
-  border-color: rgba(88, 166, 255, 0.55);
-  background: rgba(88, 166, 255, 0.15);
+  border-color: var(--text);
+  background: var(--surface-3);
 }
 
 .mobile-action-bar[data-density="compact"] {
@@ -3617,7 +3622,7 @@ body.touch-input-mode .xterm .composition-view.active {
   background: var(--bg-secondary);
   box-shadow:
     0 24px 60px rgba(0, 0, 0, 0.45),
-    0 0 0 1px rgba(255, 255, 255, 0.03) inset;
+    0 0 0 1px var(--surface-2) inset;
   overflow: hidden;
 }
 
@@ -3737,7 +3742,7 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 6px;
   margin: 8px 6px;
   padding: 12px;
-  border: 1px dashed rgba(139, 148, 158, 0.28);
+  border: 1px dashed var(--border);
   border-radius: 8px;
   color: var(--text-secondary);
   line-height: 1.5;
@@ -4011,12 +4016,12 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 /* Modifiers look like any other key at rest; latched (applies to the next
-   key) is an unmistakable solid accent with an inner ring. */
+   key) is unmistakable: the selected fill with a doubled text-coloured edge. */
 .ek-btn.ek-modifier.active {
-  background: #1f6feb;
-  color: #fff;
-  border-color: #58a6ff;
-  box-shadow: inset 0 0 0 1px #58a6ff;
+  background: var(--surface-3);
+  color: var(--text);
+  border-color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--text);
   font-weight: 700;
 }
 
@@ -4060,8 +4065,9 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .ek-toggle[aria-expanded="true"] {
-  border-color: var(--accent-blue);
-  color: var(--accent-blue);
+  background: var(--surface-3);
+  border-color: var(--text);
+  color: var(--text);
 }
 
 /* Agent quick replies: compact pill chips in the first extra-keys row,
@@ -4107,12 +4113,12 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .btn-icon-action-palette {
-  border-color: rgba(88, 166, 255, 0.24);
-  color: var(--accent-blue);
+  border-color: var(--border);
+  color: var(--text);
 }
 
 .btn-icon-action-palette:hover {
-  border-color: rgba(88, 166, 255, 0.45);
+  border-color: var(--border-strong);
 }
 
 /* =============================================================================
@@ -4147,7 +4153,7 @@ body.touch-input-mode .xterm .composition-view.active {
   background: var(--bg-secondary);
   box-shadow:
     0 18px 48px rgba(0, 0, 0, 0.5),
-    0 0 0 1px rgba(255, 255, 255, 0.03) inset;
+    0 0 0 1px var(--surface-2) inset;
 }
 
 .command-palette-header {
@@ -4186,7 +4192,7 @@ body.touch-input-mode .xterm .composition-view.active {
   width: 100%;
   height: 34px;
   padding: 0 10px 0 34px;
-  border: 1px solid rgba(88, 166, 255, 0.35);
+  border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--bg-primary);
   color: var(--text-primary);
@@ -4200,13 +4206,13 @@ body.touch-input-mode .xterm .composition-view.active {
 
 #command-palette-input:focus {
   outline: none;
-  border-color: var(--accent-blue);
-  box-shadow: 0 0 0 2px rgba(88, 166, 255, 0.18);
+  border-color: var(--focus);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus) 18%, transparent);
 }
 
 #command-palette-input:focus-visible {
   box-shadow:
-    0 0 0 2px rgba(88, 166, 255, 0.18),
+    0 0 0 2px color-mix(in srgb, var(--focus) 18%, transparent),
     0 0 0 1px var(--focus-ring);
 }
 
@@ -4233,7 +4239,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .command-palette-section + .command-palette-section {
   margin-top: 4px;
   padding-top: 4px;
-  border-top: 1px solid rgba(255, 255, 255, 0.05);
+  border-top: 1px solid var(--border-subtle);
 }
 
 .command-palette-section-label {
@@ -4268,13 +4274,13 @@ body.touch-input-mode .xterm .composition-view.active {
    second highlighted row next to the selected one. */
 @media (hover: hover) {
   .command-palette-item:hover {
-    background: rgba(255, 255, 255, 0.04);
+    background: var(--surface-3);
   }
 }
 
 .command-palette-item.selected {
-  background: rgba(56, 139, 253, 0.2);
-  box-shadow: inset 2px 0 0 var(--accent-blue);
+  background: var(--surface-3);
+  box-shadow: inset 2px 0 0 var(--text);
 }
 
 .command-palette-item:focus-visible {
@@ -4332,7 +4338,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .command-palette-match {
   background: none;
-  color: var(--accent-blue);
+  color: var(--text);
   font-weight: 600;
 }
 
@@ -4437,7 +4443,7 @@ body.touch-input-mode .xterm .composition-view.active {
     border: none;
     border-radius: 6px;
     background: transparent;
-    color: var(--accent-blue);
+    color: var(--focus);
     font: inherit;
     font-size: 15px;
     cursor: pointer;
@@ -4577,7 +4583,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .breadcrumb a {
-  color: var(--accent-blue);
+  color: var(--focus);
   text-decoration: none;
   cursor: pointer;
 }
@@ -4605,8 +4611,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .dir-item.selected {
-  background: rgba(31, 111, 235, 0.2);
-  border: 1px solid rgba(31, 111, 235, 0.5);
+  background: var(--surface-3);
+  border: 1px solid var(--text);
 }
 
 /* File Manager */
@@ -4643,8 +4649,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .file-item.selected {
-  background: rgba(88, 166, 255, 0.14);
-  border-color: rgba(88, 166, 255, 0.35);
+  background: var(--surface-3);
+  border-color: var(--text);
 }
 
 .file-item .file-icon {
@@ -4760,13 +4766,13 @@ body.touch-input-mode .xterm .composition-view.active {
   left: 0;
   right: 0;
   bottom: 0;
-  background: rgba(31, 111, 235, 0.15);
-  border: 3px dashed #1f6feb;
+  background: var(--surface-3);
+  border: 3px dashed var(--text);
   display: flex;
   align-items: center;
   justify-content: center;
   font-size: 18px;
-  color: var(--accent-blue);
+  color: var(--text);
   z-index: 10;
 }
 
@@ -5953,7 +5959,7 @@ body.chrome-mobile .toast-region {
 }
 
 .toast {
-  --toast-accent: var(--accent-blue);
+  --toast-accent: var(--secondary);
   position: relative;
   display: flex;
   align-items: flex-start;
@@ -6081,7 +6087,7 @@ body.chrome-mobile .toast-region {
   right: 0;
   bottom: 0;
   height: 2px;
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--surface-3);
 }
 
 .toast-progress-bar {
@@ -6273,7 +6279,7 @@ body.chrome-mobile .toast-dismiss {
 .compose-sheet-input:focus {
   outline: none;
   border-color: var(--focus-ring);
-  box-shadow: 0 0 0 2px rgba(88, 166, 255, 0.25);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus) 25%, transparent);
 }
 
 .compose-sheet-actions {
@@ -6482,7 +6488,7 @@ body.chrome-mobile .compose-sheet-history-item {
 
 .git-branch {
   font-size: 12px;
-  color: var(--accent-blue);
+  color: var(--text);
   font-family: "JetBrains Mono", monospace;
   flex: 1 1 auto;
   min-width: 40px;
@@ -6559,7 +6565,7 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-file-status.untracked {
-  background: rgba(139, 148, 158, 0.2);
+  background: var(--surface-3);
   color: var(--text-secondary);
 }
 
@@ -6637,7 +6643,7 @@ body.chrome-mobile .compose-sheet-history-item {
 
 .git-commit textarea:focus {
   outline: none;
-  border-color: var(--accent-blue);
+  border-color: var(--focus);
 }
 
 .git-commit textarea:focus-visible {
@@ -6931,15 +6937,6 @@ body.chrome-mobile .compose-sheet-history-item {
 /* =============================================================================
    EXTRA KEYS TOGGLE BUTTON
    ============================================================================= */
-
-#extra-keys-toggle-btn.active {
-  background: var(--accent-color);
-  color: var(--bg-color);
-}
-
-#extra-keys-toggle-btn.active:hover {
-  background: var(--accent-hover);
-}
 
 /* Hide toggle button on mobile (extra keys managed by keyboard) */
 @media (pointer: coarse) and (hover: none) {
@@ -7287,7 +7284,7 @@ body.chrome-mobile .compose-sheet-history-item {
 .git-file-group-count {
   padding: 0 6px;
   border-radius: 10px;
-  background: var(--bg-hover, rgba(255, 255, 255, 0.1));
+  background: var(--surface-3);
   font-size: 10px;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0;
@@ -7323,10 +7320,10 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 .git-file-group-icon.deleted {
   background: rgba(248, 81, 73, 0.2);
-  color: #f85149;
+  color: var(--error);
 }
 .git-file-group-icon.untracked {
-  background: rgba(139, 148, 158, 0.2);
+  background: var(--surface-3);
   color: var(--text-secondary);
 }
 
@@ -7401,8 +7398,8 @@ body.chrome-mobile .compose-sheet-history-item {
 
 /* File items - lazygit style */
 .git-file.selected {
-  background: rgba(88, 166, 255, 0.15);
-  outline: 1px solid var(--accent-blue);
+  background: var(--surface-3);
+  outline: 1px solid var(--text);
 }
 
 .git-file {
@@ -7416,7 +7413,7 @@ body.chrome-mobile .compose-sheet-history-item {
   color: #e3b341;
 }
 .git-file-status.deleted {
-  color: #f85149;
+  color: var(--error);
 }
 .git-file-status.untracked {
   color: var(--text-secondary);
@@ -7513,8 +7510,8 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-segmented > button.active {
-  background: rgba(88, 166, 255, 0.16);
-  color: var(--accent-blue);
+  background: var(--surface-3);
+  color: var(--text);
 }
 
 .git-segmented > button:focus-visible {
@@ -7557,17 +7554,17 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-timeline-row:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.05));
+  background: var(--surface-3);
 }
 
 .git-timeline-row.selected {
-  background: rgba(88, 166, 255, 0.12);
-  border-left-color: var(--accent-blue);
+  background: var(--surface-3);
+  border-left-color: var(--text);
 }
 
 .git-timeline-hash {
   font-family: var(--font-mono, monospace);
-  color: var(--accent-blue);
+  color: var(--secondary);
   flex: 0 0 auto;
 }
 
@@ -7614,8 +7611,8 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .d2h-info {
-  background: rgba(88, 166, 255, 0.1) !important;
-  color: var(--accent-blue) !important;
+  background: var(--surface-2) !important;
+  color: var(--secondary) !important;
 }
 
 /* Plain diff fallback */
@@ -7636,7 +7633,7 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .diff-line.diff-hunk {
-  color: var(--accent-blue);
+  color: var(--secondary);
   font-weight: 600;
 }
 
@@ -7705,12 +7702,13 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-branch-item.current {
-  background: rgba(88, 166, 255, 0.1);
+  background: var(--surface-3);
+  box-shadow: inset 2px 0 0 var(--text);
   cursor: default;
 }
 
 .git-branch-icon {
-  color: var(--accent-blue);
+  color: var(--secondary);
 }
 
 .git-branch-name {
@@ -7751,7 +7749,7 @@ body.chrome-mobile .compose-sheet-history-item {
 
 .git-amend input {
   margin: 0;
-  accent-color: var(--accent-blue);
+  accent-color: var(--text);
 }
 
 .git-amend input:focus-visible {
@@ -7786,7 +7784,7 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-stash-icon {
-  color: var(--accent-blue);
+  color: var(--secondary);
 }
 
 .git-stash-msg {
@@ -7801,7 +7799,7 @@ body.chrome-mobile .compose-sheet-history-item {
   font-size: 10px;
   padding: 1px 6px;
   background: transparent;
-  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.15));
+  border: 1px solid var(--border);
   border-radius: 3px;
   color: var(--text-secondary);
   cursor: pointer;
@@ -7819,7 +7817,7 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-stash-drop:hover {
-  color: var(--accent-red, #f85149);
+  color: var(--error);
 }
 
 .git-branch.clickable:hover {
@@ -7854,11 +7852,11 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-commit-status.error {
-  color: var(--accent-red, #e06c75);
+  color: var(--error);
 }
 
 .git-commit-status.success {
-  color: var(--accent-green, #98c379);
+  color: var(--done);
 }
 
 .git-commit-area textarea {
@@ -7876,7 +7874,7 @@ body.chrome-mobile .compose-sheet-history-item {
 
 .git-commit-area textarea:focus {
   outline: none;
-  border-color: var(--accent-blue);
+  border-color: var(--focus);
 }
 
 .git-commit-area textarea:focus-visible {
@@ -7937,7 +7935,7 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .panel-active {
-  box-shadow: inset 0 0 0 1px var(--accent-blue);
+  box-shadow: inset 0 0 0 1px var(--secondary);
 }
 
 /* =============================================================================
@@ -8298,8 +8296,9 @@ body.fullscreen .agents-panel-sash {
 }
 
 .agents-panel-toggle[aria-pressed="true"] {
-  border-color: var(--accent-blue);
+  border-color: var(--text);
   color: var(--text-primary);
+  background: var(--surface-3);
 }
 
 body.chrome-mobile .agents-panel-toggle {
@@ -8469,8 +8468,8 @@ body.chrome-mobile .toolbar-brand {
 }
 
 .agents-row.active {
-  border-left-color: var(--accent-blue);
-  background: rgba(88, 166, 255, 0.08);
+  border-left-color: var(--text);
+  background: var(--surface-3);
 }
 
 .agents-row:focus-visible {
@@ -8731,7 +8730,7 @@ body.chrome-mobile .toolbar-brand {
 }
 
 .surface-window-resize:hover {
-  background: rgba(88, 166, 255, 0.2);
+  background: var(--border-strong);
 }
 
 .surface-window-resize-top {
@@ -8802,8 +8801,8 @@ body.chrome-mobile .toolbar-brand {
 
 .surface-window-snap-preview {
   position: absolute;
-  background: rgba(88, 166, 255, 0.15);
-  border: 1px solid var(--accent-blue);
+  background: var(--surface-3);
+  border: 1px solid var(--text);
   border-radius: 8px;
   pointer-events: none;
   transition:
@@ -9133,7 +9132,7 @@ body.ide-mode #workspace-area {
   align-items: center;
   padding: 8px 0;
   gap: 4px;
-  background: var(--bg-tertiary, #1e1e1e);
+  background: var(--surface-2);
   border-right: 1px solid var(--border-primary);
 }
 
@@ -9145,7 +9144,7 @@ body.ide-mode #workspace-area {
   justify-content: center;
   border: none;
   background: transparent;
-  color: var(--text-secondary, #858585);
+  color: var(--secondary);
   cursor: pointer;
   border-left: 2px solid transparent;
   border-radius: 0;
@@ -9156,8 +9155,8 @@ body.ide-mode #workspace-area {
 }
 
 .ide-activity-item:hover {
-  color: var(--text-primary, #fff);
-  background: rgba(255, 255, 255, 0.07);
+  color: var(--text);
+  background: var(--surface-3);
 }
 
 .ide-activity-item:hover svg {
@@ -9174,11 +9173,11 @@ body.ide-mode #workspace-area {
   transform: translateY(-50%);
   z-index: 20;
   padding: 5px 9px;
-  border: 1px solid var(--border-hover, #484f58);
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
-  background: var(--bg-secondary, #161b22);
-  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45);
-  color: var(--text-primary, #e6edf3);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-float);
+  color: var(--text);
   font-size: 12px;
   font-weight: 500;
   line-height: 1.4;
@@ -9193,8 +9192,8 @@ body.ide-mode #workspace-area {
 }
 
 .ide-activity-item.active {
-  color: var(--text-primary, #fff);
-  border-left-color: var(--accent-blue);
+  color: var(--text);
+  border-left-color: var(--text);
 }
 
 .ide-activity-item i {
@@ -9209,7 +9208,7 @@ body.ide-mode #workspace-area {
   flex-direction: column;
   min-height: 0;
   position: relative;
-  background: var(--bg-secondary, #252526);
+  background: var(--surface-1);
   border-right: 1px solid var(--border-primary);
 }
 
@@ -9229,7 +9228,7 @@ body.ide-mode #workspace-area {
 
 .ide-sidebar-sash:hover,
 .ide-sidebar-sash.dragging {
-  background: rgba(88, 166, 255, 0.35);
+  background: var(--border-strong);
 }
 
 .ide-sidebar-header {
@@ -9241,7 +9240,7 @@ body.ide-mode #workspace-area {
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.08em;
-  color: var(--text-secondary, #858585);
+  color: var(--secondary);
   flex: 0 0 auto;
 }
 
@@ -9256,7 +9255,7 @@ body.ide-mode #workspace-area {
   flex: 0 0 auto;
   border: none;
   background: transparent;
-  color: var(--text-secondary, #858585);
+  color: var(--secondary);
   cursor: pointer;
   font-size: 14px;
   line-height: 1;
@@ -9265,12 +9264,12 @@ body.ide-mode #workspace-area {
 }
 
 .ide-sidebar-action:hover {
-  color: var(--text-primary, #fff);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  color: var(--text);
+  background: var(--surface-3);
 }
 
 .ide-sidebar-action.active {
-  color: var(--accent-blue);
+  color: var(--text);
 }
 
 .ide-sidebar-body {
@@ -9286,7 +9285,7 @@ body.ide-mode #workspace-area {
   display: none;
   padding: 16px 12px;
   font-size: 12px;
-  color: var(--text-secondary, #858585);
+  color: var(--secondary);
 }
 
 .ide-sidebar.explorer-detached .ide-sidebar-body {
@@ -9324,7 +9323,7 @@ body.ide-mode #workspace-area {
   min-height: 0;
   height: 100%;
   font-size: 13px;
-  color: var(--text-primary, #ddd);
+  color: var(--text);
 }
 
 .ide-scm-commit {
@@ -9337,8 +9336,8 @@ body.ide-mode #workspace-area {
   width: 100%;
   box-sizing: border-box;
   resize: vertical;
-  background: var(--bg-input, #1e1e1e);
-  color: var(--text-primary, #ddd);
+  background: var(--surface-2);
+  color: var(--text);
   border: 1px solid var(--border-primary);
   border-radius: 4px;
   padding: 6px 8px;
@@ -9359,7 +9358,7 @@ body.ide-mode #workspace-area {
   align-items: center;
   gap: 4px;
   font-size: 12px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
 }
 
 /* Primary action: the app's primary green, like every other primary button. */
@@ -9394,7 +9393,7 @@ body.ide-mode #workspace-area {
 .ide-scm-commit-status {
   margin-top: 4px;
   font-size: 11px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   min-height: 14px;
 }
 
@@ -9409,7 +9408,7 @@ body.ide-mode #workspace-area {
 
 .ide-scm-branch {
   font-size: 12px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -9418,7 +9417,7 @@ body.ide-mode #workspace-area {
 
 .ide-scm-sync {
   font-size: 11px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
 }
 
 .ide-scm-actions-spacer {
@@ -9431,7 +9430,7 @@ body.ide-mode #workspace-area {
   justify-content: center;
   border: none;
   background: transparent;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
   font-size: 14px;
   line-height: 1;
@@ -9450,8 +9449,8 @@ body.ide-mode #workspace-area {
 }
 
 .ide-scm-action:hover {
-  color: var(--text-primary, #fff);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  color: var(--text);
+  background: var(--surface-3);
 }
 
 .ide-scm-tree {
@@ -9463,7 +9462,7 @@ body.ide-mode #workspace-area {
 
 .ide-scm-empty {
   padding: 12px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   font-size: 12px;
   text-align: center;
 }
@@ -9476,11 +9475,11 @@ body.ide-mode #workspace-area {
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.06em;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
 }
 
 .ide-scm-group-count {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.1));
+  background: var(--surface-3);
   border-radius: 10px;
   padding: 0 6px;
   font-size: 10px;
@@ -9490,7 +9489,7 @@ body.ide-mode #workspace-area {
   margin-left: auto;
   border: none;
   background: transparent;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
   font-size: 14px;
   line-height: 1;
@@ -9511,7 +9510,7 @@ body.ide-mode #workspace-area {
 }
 
 .ide-scm-file:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.06));
+  background: var(--surface-3);
 }
 
 .ide-scm-file:focus-visible {
@@ -9543,7 +9542,7 @@ body.ide-mode #workspace-area {
   min-width: 0;
   overflow: hidden;
   font-size: 11px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -9562,7 +9561,7 @@ body.ide-mode #workspace-area {
 .ide-scm-file-action {
   border: none;
   background: transparent;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
   font-size: 13px;
   line-height: 1;
@@ -9571,8 +9570,8 @@ body.ide-mode #workspace-area {
 }
 
 .ide-scm-file-action:hover {
-  color: var(--text-primary, #fff);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.12));
+  color: var(--text);
+  background: var(--surface-3);
 }
 
 .ide-scm-file-status {
@@ -9592,7 +9591,7 @@ body.ide-mode #workspace-area {
 
 .ide-scm-merge-hint {
   font-size: 11px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   font-style: italic;
   white-space: nowrap;
   opacity: 0;
@@ -9617,12 +9616,12 @@ body.ide-mode #workspace-area {
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.06em;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
 }
 
 .ide-scm-section-header:hover {
-  color: var(--text-primary, #fff);
+  color: var(--text);
 }
 
 .ide-scm-branch-item,
@@ -9654,7 +9653,7 @@ body.ide-mode #workspace-area {
 .ide-scm-history-scope-btn {
   border: none;
   background: transparent;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
   font-size: 10px;
   text-transform: uppercase;
@@ -9664,13 +9663,13 @@ body.ide-mode #workspace-area {
 }
 
 .ide-scm-history-scope-btn:hover {
-  color: var(--text-primary, #fff);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.12));
+  color: var(--text);
+  background: var(--surface-3);
 }
 
 .ide-scm-history-scope-btn.active {
-  color: var(--text-primary, #fff);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.16));
+  color: var(--text);
+  background: var(--surface-3);
 }
 
 .ide-history-row {
@@ -9685,19 +9684,19 @@ body.ide-mode #workspace-area {
 }
 
 .ide-history-row:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.06));
+  background: var(--surface-3);
 }
 
 .ide-history-graph {
   font-family: "JetBrains Mono", monospace;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   white-space: pre;
   flex: 0 0 auto;
 }
 
 .ide-history-hash {
   font-family: "JetBrains Mono", monospace;
-  color: var(--accent-primary, #569cd6);
+  color: var(--secondary);
   flex: 0 0 auto;
   font-size: 11px;
 }
@@ -9710,7 +9709,7 @@ body.ide-mode #workspace-area {
 }
 
 .ide-history-meta {
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   font-size: 11px;
   flex: 0 0 auto;
 }
@@ -9718,7 +9717,7 @@ body.ide-mode #workspace-area {
 .ide-history-caret {
   flex: 0 0 auto;
   width: 10px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   font-size: 9px;
 }
 
@@ -9740,7 +9739,7 @@ body.ide-mode #workspace-area {
 }
 
 .ide-history-file:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.06));
+  background: var(--surface-3);
 }
 
 .ide-history-file-status {
@@ -9750,7 +9749,7 @@ body.ide-mode #workspace-area {
   font-family: "JetBrains Mono", monospace;
   font-size: 10px;
   font-weight: 700;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
 }
 
 .ide-history-file-name {
@@ -9759,11 +9758,11 @@ body.ide-mode #workspace-area {
 }
 
 .ide-scm-branch-item:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.06));
+  background: var(--surface-3);
 }
 
 .ide-scm-branch-item.current {
-  color: var(--accent-blue, #4ea1d3);
+  color: var(--text);
 }
 
 .ide-scm-branch-name,
@@ -9777,14 +9776,14 @@ body.ide-mode #workspace-area {
 .ide-scm-stash-action {
   border: none;
   background: transparent;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
   font-size: 11px;
   padding: 0 3px;
 }
 
 .ide-scm-stash-action:hover {
-  color: var(--text-primary, #fff);
+  color: var(--text);
 }
 
 /* ── Tasks sidebar view (slice 6) ────────────────────────────────────────── */
@@ -9794,7 +9793,7 @@ body.ide-mode #workspace-area {
   min-height: 0;
   height: 100%;
   font-size: 13px;
-  color: var(--text-primary, #ddd);
+  color: var(--text);
 }
 
 .ide-tasks-actions {
@@ -9813,7 +9812,7 @@ body.ide-mode #workspace-area {
 .ide-tasks-action {
   border: none;
   background: transparent;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
   font-size: 12px;
   line-height: 1;
@@ -9822,14 +9821,14 @@ body.ide-mode #workspace-area {
 }
 
 .ide-tasks-action:hover {
-  color: var(--text-primary, #fff);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  color: var(--text);
+  background: var(--surface-3);
 }
 
 .ide-tasks-status {
   flex: 0 0 auto;
   font-size: 11px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   padding: 0 8px;
   min-height: 0;
 }
@@ -9859,7 +9858,7 @@ body.ide-mode #workspace-area {
   padding: 28px 16px;
   text-align: center;
   font-size: 12px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
 }
 
 .ide-tasks-empty-icon,
@@ -9867,12 +9866,12 @@ body.ide-mode #workspace-area {
   width: 22px;
   height: 22px;
   stroke-width: 1.6;
-  color: var(--text-muted, #6e7681);
+  color: var(--muted);
 }
 
 .ide-tasks-empty-title {
   margin: 0;
-  color: var(--text-primary, #ddd);
+  color: var(--text);
   font-size: 13px;
   font-weight: 600;
 }
@@ -9889,9 +9888,9 @@ body.ide-mode #workspace-area {
   gap: 6px;
   margin-top: 6px;
   padding: 6px 12px;
-  border: 1px solid rgba(63, 185, 80, 0.4);
+  border: 1px solid var(--primary-fill);
   border-radius: 6px;
-  background: var(--btn-green, #238636);
+  background: var(--primary-fill);
   color: var(--primary-ink);
   font-size: 12px;
   font-weight: 600;
@@ -9923,18 +9922,19 @@ body.ide-mode #workspace-area {
   text-align: left;
   border: none;
   background: transparent;
-  color: var(--text-primary, #ddd);
+  color: var(--text);
   cursor: pointer;
   padding: 5px 12px;
   font-size: 13px;
 }
 
 .ide-tasks-item:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  background: var(--surface-3);
 }
 
 .ide-tasks-item.active {
-  background: var(--bg-selected, rgba(14, 99, 156, 0.35));
+  background: var(--surface-3);
+  box-shadow: inset 2px 0 0 var(--text);
 }
 
 .ide-tasks-item-header {
@@ -9952,7 +9952,7 @@ body.ide-mode #workspace-area {
 
 .ide-tasks-item-meta {
   font-size: 11px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -9963,8 +9963,8 @@ body.ide-mode #workspace-area {
   font-size: 10px;
   padding: 1px 5px;
   border-radius: 8px;
-  background: var(--bg-input, #1e1e1e);
-  color: var(--text-secondary, #999);
+  background: var(--surface-2);
+  color: var(--secondary);
 }
 
 .ide-tasks-column {
@@ -9977,7 +9977,7 @@ body.ide-mode #workspace-area {
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   padding: 2px 4px;
 }
 
@@ -10015,7 +10015,7 @@ body.ide-mode #workspace-area {
 
 .ide-tasks-detail-meta {
   font-size: 11px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   margin-top: 2px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -10027,7 +10027,7 @@ body.ide-mode #workspace-area {
   margin: 6px 0;
   padding: 0;
   font-size: 11px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
 }
 
 .ide-tasks-checks li {
@@ -10044,24 +10044,24 @@ body.ide-mode #workspace-area {
   border: 1px solid var(--border-primary);
   border-radius: 4px;
   background: transparent;
-  color: var(--text-primary, #ddd);
+  color: var(--text);
   cursor: pointer;
   padding: 4px 8px;
   font-size: 12px;
 }
 
 .ide-tasks-detail-action.primary {
-  background: var(--accent-blue, #0e639c);
-  border-color: var(--accent-blue, #0e639c);
-  color: #fff;
+  background: var(--primary-fill);
+  border-color: var(--primary-fill);
+  color: var(--primary-ink);
 }
 
 .ide-tasks-detail-action:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  background: var(--surface-3);
 }
 
 .ide-tasks-detail-action.primary:hover {
-  background: var(--accent-blue-hover, #1177bb);
+  background: var(--primary-fill-hover);
 }
 
 /* --- Task Board editor tab (full-width board variant of the Tasks view) ---
@@ -10090,7 +10090,7 @@ body.ide-mode #workspace-area {
   padding: 6px;
   border: 1px solid var(--border-primary);
   border-radius: 6px;
-  background: var(--bg-secondary, rgba(255, 255, 255, 0.03));
+  background: var(--surface-1);
 }
 
 .ide-tasks-board-view .ide-tasks-column-label {
@@ -10109,7 +10109,7 @@ body.ide-mode #workspace-area {
   min-height: 0;
   height: 100%;
   font-size: 13px;
-  color: var(--text-primary, #ddd);
+  color: var(--text);
 }
 
 .ide-search-header {
@@ -10125,8 +10125,8 @@ body.ide-mode #workspace-area {
   flex: 1 1 auto;
   min-width: 0;
   box-sizing: border-box;
-  background: var(--bg-input, #1e1e1e);
-  color: var(--text-primary, #ddd);
+  background: var(--surface-2);
+  color: var(--text);
   border: 1px solid var(--border-primary);
   border-radius: 4px;
   padding: 5px 8px;
@@ -10140,7 +10140,7 @@ body.ide-mode #workspace-area {
   align-items: center;
   gap: 3px;
   font-size: 11px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
   user-select: none;
 }
@@ -10148,7 +10148,7 @@ body.ide-mode #workspace-area {
 .ide-search-status {
   flex: 0 0 auto;
   font-size: 11px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   padding: 4px 8px;
 }
 
@@ -10173,10 +10173,10 @@ body.ide-mode #workspace-area {
   gap: 6px;
   padding: 3px 8px;
   font-weight: 600;
-  color: var(--text-primary, #ddd);
+  color: var(--text);
   position: sticky;
   top: 0;
-  background: var(--bg-sidebar, #181818);
+  background: var(--surface-1);
 }
 
 .ide-search-group-name {
@@ -10188,8 +10188,8 @@ body.ide-mode #workspace-area {
 .ide-search-group-count {
   flex: 0 0 auto;
   font-size: 11px;
-  color: var(--text-secondary, #999);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  color: var(--secondary);
+  background: var(--surface-3);
   border-radius: 8px;
   padding: 0 6px;
   min-width: 16px;
@@ -10207,14 +10207,14 @@ body.ide-mode #workspace-area {
 }
 
 .ide-search-match:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  background: var(--surface-3);
 }
 
 .ide-search-match-loc {
   flex: 0 0 auto;
   font-variant-numeric: tabular-nums;
   font-size: 11px;
-  color: var(--text-secondary, #888);
+  color: var(--secondary);
 }
 
 .ide-search-match-text {
@@ -10222,7 +10222,7 @@ body.ide-mode #workspace-area {
   overflow: hidden;
   text-overflow: ellipsis;
   font-family: var(--font-mono, monospace);
-  color: var(--text-secondary, #bbb);
+  color: var(--secondary);
 }
 
 /* ── Replace-in-files (D4) ────────────────────────────────────────────────── */
@@ -10232,7 +10232,7 @@ body.ide-mode #workspace-area {
   background: transparent;
   border: 1px solid transparent;
   border-radius: 4px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
   font-size: 13px;
   line-height: 1;
@@ -10240,13 +10240,13 @@ body.ide-mode #workspace-area {
 }
 
 .ide-search-replace-toggle:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
-  color: var(--text-primary, #ddd);
+  background: var(--surface-3);
+  color: var(--text);
 }
 
 .ide-search-replace-toggle.active {
-  color: var(--accent-primary, #4a9eff);
-  border-color: var(--accent-primary, #4a9eff);
+  color: var(--text);
+  border-color: var(--text);
 }
 
 .ide-search-replace-row {
@@ -10261,8 +10261,8 @@ body.ide-mode #workspace-area {
   flex: 1 1 auto;
   min-width: 0;
   box-sizing: border-box;
-  background: var(--bg-input, #1e1e1e);
-  color: var(--text-primary, #ddd);
+  background: var(--surface-2);
+  color: var(--text);
   border: 1px solid var(--border-primary);
   border-radius: 4px;
   padding: 5px 8px;
@@ -10274,8 +10274,8 @@ body.ide-mode #workspace-area {
 .ide-replace-confirm-btn,
 .ide-replace-cancel-btn {
   flex: 0 0 auto;
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
-  color: var(--text-primary, #ddd);
+  background: var(--surface-2);
+  color: var(--text);
   border: 1px solid var(--border-primary);
   border-radius: 4px;
   padding: 5px 10px;
@@ -10285,16 +10285,20 @@ body.ide-mode #workspace-area {
 }
 
 .ide-search-replace-btn:hover,
-.ide-replace-confirm-btn:not(:disabled):hover,
 .ide-replace-cancel-btn:not(:disabled):hover {
-  background: var(--bg-hover-strong, rgba(255, 255, 255, 0.14));
+  background: var(--surface-3);
 }
 
 .ide-replace-confirm-btn {
-  background: var(--accent-primary, #4a9eff);
-  color: var(--bg-primary, #1e1e1e);
-  border-color: var(--accent-primary, #4a9eff);
+  background: var(--primary-fill);
+  color: var(--primary-ink);
+  border-color: var(--primary-fill);
   font-weight: 600;
+}
+
+.ide-replace-confirm-btn:not(:disabled):hover {
+  background: var(--primary-fill-hover);
+  border-color: var(--primary-fill-hover);
 }
 
 .ide-replace-confirm-btn:disabled,
@@ -10307,11 +10311,11 @@ body.ide-mode #workspace-area {
 .ide-replace-banner {
   padding: 8px;
   font-size: 12px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
 }
 
 .ide-replace-banner {
-  color: var(--warning, #e0a030);
+  color: var(--text);
   font-weight: 600;
 }
 
@@ -10342,8 +10346,8 @@ body.ide-mode #workspace-area {
 .ide-replace-file-count {
   flex: 0 0 auto;
   font-size: 11px;
-  color: var(--text-secondary, #999);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  color: var(--secondary);
+  background: var(--surface-3);
   border-radius: 8px;
   padding: 0 6px;
   min-width: 16px;
@@ -10353,7 +10357,7 @@ body.ide-mode #workspace-area {
 .ide-replace-file-badge {
   flex: 0 0 auto;
   font-size: 11px;
-  color: var(--warning, #e0a030);
+  color: var(--secondary);
 }
 
 .ide-replace-file-result {
@@ -10363,14 +10367,17 @@ body.ide-mode #workspace-area {
 }
 
 .ide-replace-file-result-replaced {
-  color: var(--success, #4caf50);
+  color: var(--done);
 }
 
 .ide-replace-file-result-skipped_conflict,
 .ide-replace-file-result-skipped_truncated,
-.ide-replace-file-result-dropped_symlink,
+.ide-replace-file-result-dropped_symlink {
+  color: var(--secondary);
+}
+
 .ide-replace-file-result-error {
-  color: var(--warning, #e0a030);
+  color: var(--error);
 }
 
 .ide-replace-file-edits {
@@ -10394,12 +10401,12 @@ body.ide-mode #workspace-area {
 }
 
 .ide-replace-edit-before {
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   text-decoration: line-through;
 }
 
 .ide-replace-edit-after {
-  color: var(--success, #4caf50);
+  color: var(--done);
 }
 
 .ide-replace-actions {
@@ -10409,14 +10416,14 @@ body.ide-mode #workspace-area {
   padding: 8px;
   position: sticky;
   bottom: 0;
-  background: var(--bg-sidebar, #181818);
+  background: var(--surface-1);
   border-top: 1px solid var(--border-primary);
 }
 
 .ide-replace-summary {
   flex: 1 1 auto;
   font-size: 12px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
 }
 
 /* The IDE main column (grid-column 3): a vertical flex stack of the editor area,
@@ -10462,7 +10469,7 @@ body.ide-mode .ide-editor-area:not(.has-tabs) {
 }
 
 .ide-editor-placeholder {
-  color: var(--text-secondary, #858585);
+  color: var(--secondary);
   font-size: 13px;
   padding: 24px;
   text-align: center;
@@ -10478,7 +10485,7 @@ body.ide-mode .ide-editor-area:not(.has-tabs) {
   flex-wrap: nowrap;
   overflow-x: auto;
   flex: 0 0 auto;
-  background: var(--bg-tertiary, #1e1e1e);
+  background: var(--surface-2);
   border-bottom: 1px solid var(--border-primary);
   scrollbar-width: thin;
 }
@@ -10490,7 +10497,7 @@ body.ide-mode .ide-editor-area:not(.has-tabs) {
   max-width: 220px;
   padding: 6px 8px 6px 12px;
   font-size: 12px;
-  color: var(--text-secondary, #858585);
+  color: var(--secondary);
   background: transparent;
   border-right: 1px solid var(--border-primary);
   border-top: 1px solid transparent;
@@ -10500,14 +10507,14 @@ body.ide-mode .ide-editor-area:not(.has-tabs) {
 }
 
 .ide-editor-tab:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.05));
-  color: var(--text-primary, #fff);
+  background: var(--surface-3);
+  color: var(--text);
 }
 
 .ide-editor-tab.active {
-  color: var(--text-primary, #fff);
+  color: var(--text);
   background: var(--bg-primary);
-  border-top-color: var(--accent-blue);
+  border-top-color: var(--text);
 }
 
 /* Preview tabs render italic (VS Code single-click preview semantics). */
@@ -10521,7 +10528,7 @@ body.ide-mode .ide-editor-area:not(.has-tabs) {
 }
 
 .ide-editor-tab-diff-indicator {
-  color: var(--accent-blue);
+  color: var(--secondary);
   font-weight: 600;
 }
 
@@ -10539,7 +10546,7 @@ body.ide-mode .ide-editor-area:not(.has-tabs) {
 
 .ide-editor-tab-close:hover {
   opacity: 1;
-  background: var(--bg-hover, rgba(255, 255, 255, 0.12));
+  background: var(--surface-3);
 }
 
 /* Body host — fills the remaining editor-area height; one body visible. */
@@ -10576,7 +10583,7 @@ body.ide-mode .ide-activity-item {
 }
 
 body.ide-mode .ide-activity-item:focus-visible {
-  outline: 2px solid var(--accent-blue);
+  outline: 2px solid var(--focus);
   outline-offset: -2px;
   border-radius: 4px;
 }
@@ -10590,7 +10597,7 @@ body.ide-mode .ide-sidebar-action {
 
 /* Settings tab: gear indicator matching the diff indicator style */
 .ide-editor-tab.is-settings .ide-editor-tab-settings-indicator {
-  color: var(--text-secondary, #858585);
+  color: var(--secondary);
   font-size: 12px;
 }
 
@@ -10604,7 +10611,7 @@ body.ide-mode .ide-sidebar-action {
 
 /* Consistent focus ring on tab close buttons */
 body.ide-mode .ide-editor-tab-close:focus-visible {
-  outline: 2px solid var(--accent-blue);
+  outline: 2px solid var(--focus);
   outline-offset: 1px;
   opacity: 1;
 }
@@ -10653,7 +10660,7 @@ body.ide-mode .ide-terminal-sash {
 
 body.ide-mode .ide-terminal-sash:hover,
 body.ide-mode .ide-terminal-sash.dragging {
-  background: var(--accent-blue);
+  background: var(--border-strong);
 }
 
 /* In IDE mode the old full-width sessions-dock sash is hidden (the in-column
@@ -10726,19 +10733,19 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 }
 .git-status-added,
 .git-status-untracked {
-  color: #73c991;
+  color: var(--done);
 }
 .git-status-deleted {
-  color: #f48771;
+  color: var(--error);
 }
 .git-file-path.git-status-deleted {
   text-decoration: line-through;
 }
 .git-status-renamed {
-  color: #73c991;
+  color: var(--done);
 }
 .git-status-conflict {
-  color: #e4676b;
+  color: var(--error);
 }
 
 /* File explorer git decorations (Phase 3): VS Code-style status letter badge
@@ -10771,7 +10778,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   text-align: center;
   padding: 0 4px;
   border-radius: 8px;
-  background: var(--bg-hover, rgba(255, 255, 255, 0.1));
+  background: var(--surface-3);
 }
 
 /* Row hover actions (VS Code style: hidden until hover/selected). Hidden
@@ -11862,7 +11869,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   justify-content: space-between;
   gap: 12px;
   padding: 18px 16px 14px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  border-bottom: 1px solid var(--border-subtle);
   flex: 0 0 auto;
 }
 
@@ -11885,11 +11892,11 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
     width: min(720px, calc(100vw - 32px));
     height: calc(100vh - var(--toolbar-height) - 28px);
     margin: calc(var(--toolbar-height) + 12px) 16px 16px auto;
-    border: 1px solid rgba(48, 54, 61, 0.92);
+    border: 1px solid var(--border);
     border-radius: 24px;
     box-shadow:
       0 24px 60px rgba(0, 0, 0, 0.45),
-      0 0 0 1px rgba(255, 255, 255, 0.03) inset;
+      0 0 0 1px var(--surface-2) inset;
   }
 }
 

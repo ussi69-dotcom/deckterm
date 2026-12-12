@@ -379,6 +379,84 @@ The owner's four approved parts map onto this order: colours and type are slices
   in the file-trash dialog (`.btn.danger`, red text from `web/interaction.css:216` on the button fill) reads 2.71:1 on
   the light fill (1.38:1 on the old green), still below 4.5. In the pictures the light New button is now the brightest
   thing in the toolbar, brighter than the needs-you chip.
+- **Slice 3, 12 December 2026.** The IDE shell section and the git source-control section (from the `GIT SOURCE
+  CONTROL` banner to the Settings window rules) hold no colour literal any more: 129 of their 130 literals became
+  tokens, and `web/design-tokens.test.js` checks both sections, including `var()` fallbacks, and that none of the
+  eight undefined names the slice replaces is read there. 97 of the 129 were dead fallbacks behind properties that
+  are defined (`var(--text-secondary, #999)` and the like), so they became the token the property already gave and
+  nothing changed on screen; four more sat behind `--accent-blue` or `--bg-primary` and took the token of their
+  role (the current branch `--text`, the Start Worker fill and edge `--primary-fill`, the Replace ink
+  `--primary-ink`). The undefined names took tokens by role: `--bg-input` `--surface-2`, `--bg-sidebar`
+  `--surface-1`, `--bg-selected` `--surface-3` with a 2 px `--text` edge (the demo's selected row, so a selected
+  task no longer looks like a hovered one), `--bg-hover-strong` `--surface-3` (the three replace buttons rest on
+  `--surface-2` so the hover still shows), `--success` `--done`, `--warning` neutral (`--text` for the "too many
+  files" banner, `--secondary` for the eligibility badge and the skipped results; the failed result reads `--error`),
+  `--accent-primary` `--secondary` for the commit hash and `--text` for the active replace toggle, and the two blue
+  primary buttons (Start Worker, Replace) became the light primary button. Git letters keep their meaning: added,
+  untracked and renamed read `--done`, deleted and conflict `--error`. Git "modified" keeps #e2c08d, the one literal
+  the token test allows, until slice 6 decides it (design open point 10). On the operator's decision the seven
+  `--accent-blue` reads without a fallback moved too, by what they mark: the active activity-bar edge, the active
+  sidebar action (the Explorer pop-out toggle) and the active editor-tab edge read `--text`; the two keyboard focus
+  rings (activity items, tab close buttons) `--focus`; the diff tab's "±" `--secondary`, like the settings tab's
+  gear beside it; the terminal sash's hover and drag `--border-strong`, like the sidebar sash. Nothing in either
+  section marks working, so neither reads `--accent-blue` any more (checked by the token test). Only the two D3
+  pictures change: the commit message box (#1e1e1e to `--surface-2`) and the active activity-bar edge (blue to
+  `--text`); the other nine scenes differ in 0 pixels. Blue that still means "selected" in D3 comes from rules
+  outside these sections: the active toolbar buttons and the active pane outline (slice 4), and the selected Agents
+  row (the Agents panel section, which slice 4's file list leaves out and slice 9 touches only for its pills).
+- **Slice 4, 12 December 2026.** The toolbar, tabs, terminal container and tiles, toolbar rows (tools sheet, Session
+  Manager, Setup and task panels), command palette, modals, toasts, compose sheet and surface windows read tokens, and
+  so do the Agents panel's selected row and its toolbar toggle: 171 declarations changed (139 held a neutral or blue
+  literal, 30 read `--accent-blue`, one read the undefined `--border-color` with the old border grey, one dropped a
+  dead `#3fb950` fallback behind `--accent-green`). Tokens were chosen by role: a control's resting fill
+  `--surface-2`, hover and selected `--surface-3`, a card or divider edge `--border-subtle`, a text field's edge
+  `--border`, a hover edge `--border-strong`, deep wells (code output, counts) `--surface-0`, the old near-opaque
+  panel fills `--surface-1` (design 2.1), kicker labels and bullets `--secondary`, links and focus `--focus` (the
+  three soft focus halos keep their look as `color-mix()` of `--focus`). Selected, pressed and active read
+  `--surface-3` with a `--text` edge, also the Agents panel's selected row, the Agents panel toggle and the active
+  tab (its blue glow became a 2 px `--text` top edge, as the IDE editor tab). The active pane's ring is `--secondary`
+  (its blue glow dropped): clearly apart from an inactive pane's `--border` without being the loudest thing on the
+  screen. Where one rule gives hover and keyboard focus the same look, hover stays neutral and keyboard focus keeps a
+  `--focus` ring: `.launcher-row` and `.session-row` gained a `:focus-visible` rule; the font buttons and the pane
+  detach button already had one. The info toast's edge, icon and action read `--secondary`. Kept on purpose, and
+  listed with their owner in `web/design-tokens.test.js`: the tab colour fallbacks and the colour legend (slice 6),
+  blue that means running, the "ports" tab signal and the info attention dot (slices 9 and 10), and white ink on the
+  red close fills (slice 8). The terminal's own scrollbar (still the pre-slice-2 greys), the phone edge fades over the
+  terminal and the input-method underline are drawn inside the terminal box, which this slice had to leave unchanged:
+  slice 5 owns them, as the last neutral-colour slice, with its own picture check of the terminal box. Shadows made
+  only of black wait for slice 13, and green, red, amber and purple are state colours. The token test checks every part
+  for neutral or blue literals and `--accent-blue` reads outside that list, that the list does not go stale, that nine
+  selected or pressed rules read `--surface-3` with a `--text` edge, the four focus rings and the active pane's ring.
+  The surface windows have two parts: their banner holds only the workspace-row rules, and the window rules follow the
+  Agents panel section. In the pictures the terminal boxes differ only at the active pane's ring and where the toast
+  lies over a terminal (P1: 0 pixels). The Sessions button keeps its green tint, and the three end-to-end specs named
+  above run after the merge.
+- **Slice 5, 12 December 2026.** The git panel (both parts: the old panel rules and the lazygit layout), the file
+  explorer, the extra keys, the Settings sheet and `web/interaction.css` read tokens by the slice 4 role rules: 73
+  declarations changed and three were added. Selected, current and latched read `--surface-3` with a `--text` edge
+  (the git file row, the timeline row, the active segmented button, the current branch, which gained an inset 2 px edge,
+  the latched modifier key, and the open extra-keys toggle, which gained the selected fill); focus rings, links and the
+  focused text fields read `--focus`; commit hashes, hunk headers and git icons read `--secondary`; the lazygit
+  `.panel-active` ring reads `--secondary` like the active pane. Dead fallbacks went (`var(--accent-red, #ff7b72)`
+  and the like became the token the property already gave), the undefined `--border-color` became `--border`, the
+  file dialog's backdrop reads `--scrim` and its primary button is the light primary button. Git letters keep their
+  meaning (deleted reads `--error`, added keeps its green), diff lines keep green and red, and git "modified" stays as
+  it is for slice 6. The Settings and Users admin rules are unchanged: they keep reading `--color-accent`, and the
+  one literal there (white ink on the Accent fill) waits for slice 6. Inside the terminal box the scrollbar, the phone
+  edge fades and the input-method underline read tokens; in the pictures only the edge fades show (one colour step,
+  the 14 px strips at both sides of the phone terminal), because headless Chromium hides scrollbars and no scene
+  composes text. "Delete permanently" in the file-trash dialog is now a red danger button (`--error` fill, the white
+  ink of the other red confirm buttons): 3.35:1, still below 4.5 until slice 8 decides that ink. The extra-keys toggle
+  rule that read three undefined properties is removed: `web/index.html` has no `#extra-keys-toggle-btn` and no
+  script creates one (`web/app.js` only looks it up with optional chaining). `web/design-tokens.test.js` now checks
+  both sheets whole, including `@keyframes` and `@container` blocks: no colour literal outside `:root` except 149
+  listed declarations, each with its owner (slices 6 to 13, or kept for good: diff lines, git added and deleted, the
+  reconnect overlay), plus two kinds recognised by shape (black-only shadows for slice 13, `#000` in mask images).
+  Twenty-six declarations sit in rules no slice's file list names; the operator assigned them to slice 8 (the Setup
+  check colours and two error tints, 10), slice 12 (the Sessions button, server load chips and phone action bars, 9)
+  and slice 13 (floating bars and the file editor's backdrop, 7). Ten more had no owner: touch scrolling (3) and the
+  developer debug overlay (5) go to slice 13, the app panel's pills (2) to slice 8. The ten terminal-box entries that
+  slice 4 handed to this slice are gone from slice 4's kept list.
 
 ## What needs the owner
 
