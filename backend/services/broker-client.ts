@@ -185,10 +185,14 @@ export async function readLimited(
       if (done) break;
       const total = used + value.byteLength;
       if (total > maxBytes) {
-        onOver();
-        // Stop this source here too: a caller whose `onOver` does not run
-        // the `cancels` must not leave it producing.
-        reader.cancel().catch(() => {});
+        // Stop this source here too, whatever the callback does (also when
+        // it throws): a caller whose `onOver` does not run the `cancels`
+        // must not leave it producing.
+        try {
+          onOver();
+        } finally {
+          reader.cancel().catch(() => {});
+        }
         return null;
       }
       if (total > buffer.length) {

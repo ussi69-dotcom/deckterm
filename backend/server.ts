@@ -890,7 +890,9 @@ const CLIPBOARD_IMAGE_TTL_MS = 60 * 60 * 1000; // 1 hour
 // shell cannot read the service's folder above.
 const CLIPBOARD_HOME_FOLDER = ".deckterm-clipboard";
 // The names this route gives pasted images; only such files are removed.
-const CLIPBOARD_IMAGE_NAME_RE = /^clipboard-\d+-[a-z0-9]*\.(png|jpg|gif|webp)$/;
+// (a time, then at most six letters or digits, as the route writes them).
+const CLIPBOARD_IMAGE_NAME_RE =
+  /^clipboard-\d+-[a-z0-9]{0,6}\.(png|jpg|gif|webp)$/;
 // At most this many old images are removed per paste (one helper call each).
 const CLIPBOARD_HOME_CLEANUP_MAX = 20;
 

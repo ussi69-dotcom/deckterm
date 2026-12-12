@@ -238,6 +238,9 @@ cleanup() {
     rm -rf -- "$work_dir"
   fi
   if (( incoming_version_created == 1 )) && [[ -d "$incoming_version_dir" && ! -L "$incoming_version_dir" ]]; then
+    # An archive may hold a folder without write permission; make the copy
+    # removable first, or it would block the next attempt at this version.
+    chmod -R u+rwX -- "$incoming_version_dir" 2>/dev/null || true
     rm -rf -- "$incoming_version_dir"
   fi
   if (( incoming_created == 1 )); then
@@ -301,9 +304,13 @@ say "Checked: the SHA-256 of $archive_name matches SHA256SUMS ($actual_sha)."
 
 # ── 3. Attestation ────────────────────────────────────────────────────────
 say "Step 3 of 6: checking the provenance attestation (which workflow built the archive)."
+# "Signed in" means gh holds a login for github.com. (gh auth status is not
+# asked: it also fails when some other account or host it knows is stale,
+# and the check would then be skipped although it could run.) With a login
+# the check always runs, and a failed check refuses.
 gh_bin=$(command -v gh || true)
 gh_usable=0
-if [[ -n "$gh_bin" ]] && GH_PROMPT_DISABLED=1 "$gh_bin" auth status >/dev/null 2>&1; then
+if [[ -n "$gh_bin" ]] && GH_PROMPT_DISABLED=1 "$gh_bin" auth token --hostname github.com >/dev/null 2>&1; then
   gh_usable=1
 fi
 if (( gh_usable == 1 )); then
@@ -320,12 +327,12 @@ elif (( require_attestation == 1 )); then
   if [[ -z "$gh_bin" ]]; then
     refuse "--require-attestation was given, but the GitHub CLI (gh) is not installed, so the attestation cannot be checked" "install gh and sign it in (gh auth login), or check the archive on another machine with gh attestation verify."
   fi
-  refuse "--require-attestation was given, but gh is not signed in or cannot reach GitHub, so the attestation cannot be checked" "run gh auth login as this account, or check the archive on another machine with gh attestation verify."
+  refuse "--require-attestation was given, but gh is not signed in to github.com, so the attestation cannot be checked" "run gh auth login as this account, or check the archive on another machine with gh attestation verify."
 else
   if [[ -z "$gh_bin" ]]; then
     say "Not checked: the GitHub CLI (gh) is not installed. The checksum shows the file is complete, not who built it; use --require-attestation on a company server."
   else
-    say "Not checked: gh is installed but not signed in or cannot reach GitHub. The checksum shows the file is complete, not who built it; use --require-attestation on a company server."
+    say "Not checked: gh is installed but not signed in to github.com. The checksum shows the file is complete, not who built it; use --require-attestation on a company server."
   fi
 fi
 
@@ -355,6 +362,11 @@ while IFS= read -r line; do
     refuse "the archive holds an absolute path"
   fi
   path=${name%/}
+  # A second slash at the end or two in a row is an empty part (the split
+  # below would drop one at the end).
+  if [[ "$path" == */ || "$path" == *//* ]]; then
+    refuse "the archive holds a path with an empty, \".\" or \"..\" part"
+  fi
   if [[ "$path" != "$top" && "$path" != "$top"/* ]]; then
     refuse "the archive holds a path outside its one top folder $top/"
   fi
@@ -423,6 +435,12 @@ fi
 # ── 6. The running release's own driver ───────────────────────────────────
 # Run from the running release's folder (never the incoming one, whose
 # bunfig.toml Bun would read), with a clean environment.
+# The driver chosen at the start must still be the running release's: a
+# rollback or another upgrade may have moved "current" meanwhile.
+still_dir=$(readlink -f -- "$current_link" 2>/dev/null || true)
+if [[ "$still_dir" != "$active_dir" ]]; then
+  refuse "the running release changed while this command was working (it was $active_release at the start)" "run this command again."
+fi
 say "Step 6 of 6: handing over to the release driver of the running release $active_release ($driver)."
 say "It checks every file against the manifest, backs up the database, tries $version on port $candidate_port, then switches current and restarts $unit on port $target_port; if a check fails it keeps or restores $active_release. Its own lines follow."
 set +e

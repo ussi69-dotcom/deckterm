@@ -148,7 +148,12 @@ function sandbox(opts: { gh?: boolean } = {}) {
       [
         BOX,
         "printf '%s\\n' \"$*\" >>\"$box/log/gh.log\"",
-        "if [[ \"$1 $2\" == \"auth status\" ]]; then [[ -e \"$box/gh-signed-in\" ]] && exit 0; exit 1; fi",
+        // "auth token": a login for github.com exists. "auth status" also
+        // fails when some other account gh knows is stale (gh-status-broken).
+        "if [[ \"$1 $2\" == \"auth token\" ]]; then [[ \"$3 $4\" == \"--hostname github.com\" && -e \"$box/gh-signed-in\" ]] && { echo not-a-real-token; exit 0; }; exit 1; fi",
+        "if [[ \"$1 $2\" == \"auth status\" ]]; then [[ -e \"$box/gh-signed-in\" && ! -e \"$box/gh-status-broken\" ]] && exit 0; exit 1; fi",
+        // A rollback by someone else while this command works (gh-moves-current).
+        "if [[ \"$1 $2\" == \"attestation verify\" && -e \"$box/gh-moves-current\" ]]; then ln -sfnT \"$HOME/apps/deckterm/releases/0.9.0\" \"$HOME/apps/deckterm/current\"; fi",
         "if [[ \"$1 $2\" == \"attestation verify\" ]]; then [[ -e \"$box/gh-verifies\" ]] && { echo 'Verification succeeded!'; exit 0; }; echo 'no matching attestation' >&2; exit 1; fi",
         "exit 2",
       ].join("\n"),
@@ -391,6 +396,96 @@ describe("upgrade.sh", () => {
       expect(existsSync("/tmp/evil")).toBe(false);
       expect(readLog(p, "driver.log")).toBe("");
     }
+  });
+
+  test("a login for github.com is enough for the attestation check: it runs, and refuses, even when gh's overall status fails for another account", () => {
+    const p = sandbox({ gh: true });
+    writeFileSync(join(p.root, "gh-signed-in"), "");
+    writeFileSync(join(p.root, "gh-status-broken"), "");
+    const a = makeArchive(p, "2.0.0");
+    const before = snapshot(p);
+    const r = run(p, UPGRADE, copyIn(p, a));
+    expect(r.code).toBe(1);
+    expect(r.out).not.toContain("Not checked");
+    expect(r.err).toContain("gh could not verify that deckterm-2.0.0.tar.gz was built by the release workflow");
+    expect(readLog(p, "gh.log")).toContain("attestation verify");
+    expect(r.all).not.toContain("not-a-real-token");
+    expect(snapshot(p)).toEqual(before);
+    expect(readLog(p, "driver.log")).toBe("");
+  });
+
+  test("a folder name with a second slash at its end is an empty part and is refused before unpacking", () => {
+    const p = sandbox();
+    const a = makeArchive(p, "2.0.0");
+    // GNU tar never writes such a name itself, so the member is added by hand:
+    // one ustar header for the folder "deckterm-2.0.0/docs//".
+    const tarBytes = Bun.gunzipSync(readFileSync(a.archive));
+    let end = tarBytes.length;
+    while (end >= 512 && tarBytes.subarray(end - 512, end).every((b) => b === 0)) end -= 512;
+    const header = Buffer.alloc(512);
+    const put = (text: string, at: number) => header.write(text, at, "latin1");
+    put("deckterm-2.0.0/docs//", 0);
+    put("0000755\0", 100);
+    put("0000000\0", 108);
+    put("0000000\0", 116);
+    put("00000000000\0", 124);
+    put("00000000000\0", 136);
+    put("        ", 148);
+    put("5", 156);
+    put("ustar\0" + "00", 257);
+    const sum = header.reduce((total, byte) => total + byte, 0);
+    put(sum.toString(8).padStart(6, "0") + "\0 ", 148);
+    const crafted = Bun.gzipSync(Buffer.concat([tarBytes.subarray(0, end), header, Buffer.alloc(1024)]));
+    writeFileSync(a.archive, crafted);
+    writeFileSync(a.sums, sha256(Buffer.from(crafted)) + "  deckterm-2.0.0.tar.gz\n");
+    const listing = Bun.spawnSync(["tar", "--list", "--gzip", "--file=" + a.archive]).stdout.toString();
+    expect(listing).toContain("deckterm-2.0.0/docs//");
+    const before = snapshot(p);
+    const r = run(p, UPGRADE, copyIn(p, a));
+    expect(r.code).toBe(1);
+    expect(r.err).toContain('empty, "." or ".." part');
+    expect(snapshot(p)).toEqual(before);
+    expect(existsSync(join(p.deploy, "incoming"))).toBe(false);
+    expect(readLog(p, "driver.log")).toBe("");
+  });
+
+  test("when the running release changes while the command works, nothing is handed to the old driver", () => {
+    const p = sandbox({ gh: true });
+    installRelease(join(p.deploy, "releases"), "0.9.0");
+    writeFileSync(join(p.root, "gh-signed-in"), "");
+    writeFileSync(join(p.root, "gh-verifies"), "");
+    writeFileSync(join(p.root, "gh-moves-current"), "");
+    const a = makeArchive(p, "2.0.0");
+    const r = run(p, UPGRADE, copyIn(p, a));
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("the running release changed while this command was working (it was 1.0.0 at the start)");
+    expect(readLog(p, "driver.log")).toBe("");
+    expect(readlinkSync(join(p.deploy, "current"))).toBe(join(p.deploy, "releases", "0.9.0"));
+    expect(existsSync(join(p.deploy, "incoming"))).toBe(false);
+    expect(existsSync(join(p.deploy, "releases", "2.0.0"))).toBe(false);
+    expect(JSON.parse(readFileSync(join(p.deploy, "shared", "install.json"), "utf8")).version).toBe("1.0.0");
+  });
+
+  test("a refused archive with a folder nobody may write into is still removed, so the next attempt is not blocked", () => {
+    const p = sandbox();
+    const locked = join(p.build, "2.0.0", "deckterm-2.0.0", "locked");
+    const a = makeArchive(p, "2.0.0", {
+      versionLine: "2.0.1",
+      extra: (top) => {
+        mkdirSync(join(top, "locked"));
+        writeFileSync(join(top, "locked", "file"), "x");
+        chmodSync(join(top, "locked"), 0o555);
+      },
+    });
+    chmodSync(locked, 0o755);
+    const before = snapshot(p);
+    const r = run(p, UPGRADE, copyIn(p, a));
+    // Whatever the outcome, leave the box removable for afterEach.
+    Bun.spawnSync(["chmod", "-R", "u+rwX", p.deploy]);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("the archive's VERSION file does not name release 2.0.0");
+    expect(existsSync(join(p.deploy, "incoming"))).toBe(false);
+    expect(snapshot(p)).toEqual(before);
   });
 
   test("an archive whose VERSION names another release is removed again and refused", () => {

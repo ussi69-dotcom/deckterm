@@ -455,6 +455,26 @@ test("a paste removes the person's own clipboard images older than an hour, as t
   rmSync(target);
 });
 
+test("an old file whose name this route could not have given (seven characters after the time) is kept", async () => {
+  const folder = join(homes.ada, FOLDER);
+  const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  const old = join(folder, "clipboard-1002-old2.png");
+  const notOurs = join(folder, "clipboard-1003-abcdefg.png");
+  writeFileSync(old, "old");
+  writeFileSync(notOurs, "keep");
+  utimesSync(old, twoHoursAgo, twoHoursAgo);
+  utimesSync(notOurs, twoHoursAgo, twoHoursAgo);
+  fsCalls.length = 0;
+  const res = await paste("ada-sub", PNG, "image/png");
+  expect(res.status).toBe(200);
+  await until(() => !existsSync(old));
+  expect(existsSync(notOurs)).toBe(true);
+  expect(fsCalls.filter((c) => c.request.op === "delete").map((c) => c.request.path)).toEqual([
+    `${FOLDER}/clipboard-1002-old2.png`,
+  ]);
+  rmSync(notOurs);
+});
+
 test("a link planted where the folder should be is refused by the helper; nothing is written anywhere", async () => {
   fsCalls.length = 0;
   const res = await paste("ben-sub", PNG, "image/png");

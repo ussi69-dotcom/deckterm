@@ -381,7 +381,7 @@ The command prints each step as it goes:
 2. It checks that the archive's SHA-256 is the one `SHA256SUMS` lists for it.
 3. It checks the archive's provenance attestation (a signed record, kept by GitHub, of which workflow built the
    archive from which tag) with `gh attestation verify` when the GitHub command-line tool `gh` is installed and
-   signed in. A failed check always refuses. With `--require-attestation` a missing or signed-out `gh` refuses
+   signed in to github.com. A failed check always refuses. With `--require-attestation` a missing or signed-out `gh` refuses
    too; without it the command says "Not checked" and goes on.
 4. It reads the list of names in the archive before unpacking anything, and refuses a link, a device or any other
    special file, an absolute path, a path with `..`, anything outside the one top folder `deckterm-<version>/`, and

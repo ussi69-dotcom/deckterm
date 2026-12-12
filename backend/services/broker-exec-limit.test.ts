@@ -228,6 +228,25 @@ describe("round 3", () => {
     expect(cancelled).toBe(true);
   });
 
+  test("a read that goes over stops its own source even when the caller's callback throws", async () => {
+    let cancelled = false;
+    const endless = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(1024));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    await expect(
+      readLimited(endless, 4096, () => {
+        throw new Error("callback failed");
+      }),
+    ).rejects.toThrow("callback failed");
+    await Bun.sleep(10);
+    expect(cancelled).toBe(true);
+  });
+
   test("with a limit on one stream only, going over still ends the call and the broker; a read without a limit of its own ends when it is stopped", async () => {
     // The stand-in ignores SIGTERM and prints to stdout forever; its stderr
     // stays open and silent. Only stdout has a limit.
