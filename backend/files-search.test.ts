@@ -7,6 +7,7 @@ import {
   mkdir,
   symlink,
   readFile,
+  chmod,
 } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -422,5 +423,134 @@ test("a search that reaches its result cap answers without waiting for the count
   } finally {
     spy.mockRestore();
     await rm(dir, { recursive: true, force: true });
+  }
+}, 20000);
+
+// ── Slice E5 review fixes ───────────────────────────────────────────────────
+
+test("the hidden-file count verifies every candidate of both sources once", async () => {
+  const { countSecretNamedFiles } = await import("./server");
+  const resolver = async (p: string) => (p.includes("/outside/") ? null : p);
+  const result = await countSecretNamedFiles(
+    // from the main pass: a variant, and one the resolver refuses
+    ["/r/Token.JS", "/r/outside/.env", "/r/both_token.txt"],
+    // from the names-only pass: one also reported by the main pass
+    ["/r/both_token.txt", "/r/app_secret.txt", "/r/plain.txt"],
+    resolver,
+  );
+  // Token.JS, both_token.txt (once), app_secret.txt; the refused one and the
+  // file whose name does not look like a secret are not counted.
+  expect(result).toEqual({ count: 3, complete: true });
+});
+
+test("the hidden-file count verifies at most a fixed number of candidates", async () => {
+  const { countSecretNamedFiles } = await import("./server");
+  const many = Array.from({ length: 2001 }, (_, i) => `/r/f${i}_token.txt`);
+  let calls = 0;
+  const result = await countSecretNamedFiles(many, [], async (p: string) => {
+    calls++;
+    return p;
+  });
+  expect(result).toEqual({ count: 2000, complete: false });
+  expect(calls).toBe(2000);
+});
+
+test("a secret-named file the count pass cannot read makes the count not complete", async () => {
+  if (typeof process.getuid === "function" && process.getuid() === 0) return; // root reads everything
+  const dir = join(allowedRoot, "unreadable-name");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "one.txt"), "MARK_E5_UNREAD one\n");
+  await writeFile(join(dir, "two.txt"), "MARK_E5_UNREAD two\n");
+  const locked = join(dir, "locked_token.txt");
+  await writeFile(locked, "MARK_E5_UNREAD hidden\n");
+  await chmod(locked, 0o000);
+  try {
+    const res = await search({ cwd: dir, query: "MARK_E5_UNREAD" });
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as any;
+    expect(data.truncated).toBe(false);
+    expect(
+      data.matches.map((m: any) => m.path.split("/").pop()).sort(),
+    ).toEqual(["one.txt", "two.txt"]);
+    expect(data.leftOut.complete).toBe(false);
+  } finally {
+    await chmod(locked, 0o600);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a count pass that cannot start leaves a working search and nothing running", async () => {
+  const dir = join(allowedRoot, "count-spawn-fails");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "one.txt"), "MARK_E5_NOSPAWN one\n");
+  const realSpawn = Bun.spawn;
+  const started: any[] = [];
+  const spy = spyOn(Bun, "spawn").mockImplementation(((
+    args: any,
+    opts: any,
+  ) => {
+    if (
+      Array.isArray(args) &&
+      args.includes("MARK_E5_NOSPAWN") &&
+      args.includes("-rlIZ")
+    ) {
+      throw new Error("EMFILE: too many open files (test)");
+    }
+    const p = realSpawn(args, opts);
+    started.push(p);
+    return p;
+  }) as any);
+  try {
+    const res = await search({ cwd: dir, query: "MARK_E5_NOSPAWN" });
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as any;
+    expect(data.matches.map((m: any) => m.path.split("/").pop())).toEqual([
+      "one.txt",
+    ]);
+    expect(data.leftOut.complete).toBe(false);
+    expect(started.length).toBeGreaterThan(0);
+    expect(started.every((p) => p.exitCode !== null || p.signalCode !== null)).toBe(true);
+  } finally {
+    spy.mockRestore();
+  }
+  try {
+    const next = await search({ cwd: dir, query: "MARK_E5_NOSPAWN" });
+    expect(next.status).toBe(200);
+    const data = (await next.json()) as any;
+    expect(data.matches).toHaveLength(1);
+    expect(data.leftOut.complete).toBe(true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a search stopped by a newer one that then fails still answers as stopped", async () => {
+  const slowDir = join(allowedRoot, "slow-then-fail");
+  await mkdir(slowDir, { recursive: true });
+  await writeFile(join(slowDir, "long.txt"), "abcdefghij".repeat(300) + "\n");
+  const realSpawn = Bun.spawn;
+  const spy = spyOn(Bun, "spawn").mockImplementation(((
+    args: any,
+    opts: any,
+  ) => {
+    if (Array.isArray(args) && args.includes("MARK_E5_FAILNEXT")) {
+      throw new Error("EMFILE: too many open files (test)");
+    }
+    return realSpawn(args, opts);
+  }) as any);
+  try {
+    const first = search({ cwd: slowDir, query: "^(.*)(.*)\\2\\1\\1$", regex: true });
+    await new Promise((r) => setTimeout(r, 400));
+    // The newer search stops the first one, then fails to start its own grep.
+    const second = await search({ cwd: slowDir, query: "MARK_E5_FAILNEXT" });
+    expect(second.status).toBe(500);
+    const res = await first;
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as any;
+    expect(data.superseded).toBe(true);
+    expect(data.truncated).toBe(true);
+  } finally {
+    spy.mockRestore();
+    await rm(slowDir, { recursive: true, force: true });
   }
 }, 20000);
