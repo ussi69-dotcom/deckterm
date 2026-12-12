@@ -387,7 +387,8 @@ to that account. A person can reach only what their own account can reach, so th
 permissions of each home and shared folder are the wall between people. It does **not**
 protect anyone from the DeckTerm server process (§2), from root or the service account, or from
 the person's own programs; it does not limit what a person's own account can read outside the
-folders DeckTerm gave them (§8.1); and it does not survive a reboot of the machine (§9.4). The
+folders DeckTerm gave them (§8.1); and it does not survive a reboot of the machine (§9.4). How
+much memory, CPU time and processes one person may take is bounded per person (§9.8). The
 administrator keeps groups and shared folders in line with the grants: give shared project
 folders a group of their own, and never make a home writable by its group.
 
@@ -592,3 +593,33 @@ another account could change (below).
 - **Pasted images**: old images are removed only at the next paste, and a disable that lands
   while a paste is in flight does not stop that paste.
 - **Answer limits**: the answers of the file helper and of the git helper have no byte limit yet.
+
+### 9.8 Per-person limits
+
+So that one person cannot take the machine's memory, its process table or most of its CPU time from the
+others, the root helper starts every scope of a person (their tmux server, every tmux client, a raw terminal,
+each file operation, git command and search) inside that person's own systemd slice, `deckterm-u<uid>.slice`
+(all of them inside `deckterm.slice`), and before each start sets that slice's limits with
+`systemctl set-property --runtime`. The limits therefore bound the person as a whole, however many sessions
+they open. The values come only from the `person_limits` block of the root-owned `/etc/deckterm/broker.json`
+(defaults: `CPUWeight=100`, `MemoryHigh=40%`, `MemoryMax=50%`, `TasksMax=10%`, and `OOMPolicy=continue` on
+each scope); the server sends no limit and no slice name, and the root helper takes neither from its command
+line. The root helper checks every value itself against a fixed list of property names and forms and sends only
+its own spelling of it; a refused value stops its `check` and every request with one sentence, so a typo
+never silently removes a limit. When the limits cannot be set, the request is refused and nothing starts. The
+existing per-profile scope limits stay as a ceiling for each unit inside the person's ceiling.
+
+What a person sees at a limit: under CPU contention their programs get an equal share, no less; above
+`MemoryHigh` their programs slow down; at `MemoryMax` the kernel ends one of their programs (normally the
+biggest; the shell prints `Killed`) and, with `OOMPolicy=continue`, the rest of their sessions keep running;
+at `TasksMax` starting another process fails with "Resource temporarily unavailable". Other people see none of
+it.
+
+Limits of the limits:
+
+- They cover only what DeckTerm starts. A person's SSH login, cron jobs or `systemd-run --user` units run in
+  their own `user-<uid>.slice` outside these limits.
+- A tmux server started by an older root helper (or with no `person_limits` block) runs outside the person's
+  slice until it next starts; the Setup doctor names how many.
+- Disk space, disk speed and network use are not limited, and a GPU cannot be limited this way.
+- The settings live in `/run`, like the sessions: a reboot clears both, and the next start sets them again.

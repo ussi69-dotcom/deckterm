@@ -231,6 +231,10 @@ import {
   redactDoctorPaths,
 } from "./onboarding-doctor";
 import {
+  personLimitsDoctorCheck,
+  readPersonLimitFacts,
+} from "./services/person-limits";
+import {
   getBoundRuntime,
   removeRuntimeFileSync,
   setBoundRuntime,
@@ -12008,6 +12012,13 @@ export function createWebApp(
       administrator && isOsIsolationEnabled(process.env)
         ? untrustedLinkRootDoctorChecks(true, (await getFoundationState()).roots)
         : [];
+    // What systemd has in force on each person's slice (per-person limits,
+    // audit M7): read-only systemctl calls; it names uids, so administrators
+    // only.
+    const personLimitsLine =
+      administrator && isOsIsolationEnabled(process.env)
+        ? personLimitsDoctorCheck(true, await readPersonLimitFacts())
+        : null;
     const report = await runOnboardingDoctor({
       runtime: getBoundRuntime(),
       tmuxSocketPath: TMUX_BACKEND ? TMUX_SOCKET_PATH : undefined,
@@ -12023,6 +12034,7 @@ export function createWebApp(
         ...(brokerLine ? [brokerLine] : []),
         ...(linkedRootLine ? [linkedRootLine] : []),
         ...untrustedLinkLines,
+        ...(personLimitsLine ? [personLimitsLine] : []),
         ...(noNewPrivilegesLine ? [noNewPrivilegesLine] : []),
       ],
       profile: c.req.query("profile"),
