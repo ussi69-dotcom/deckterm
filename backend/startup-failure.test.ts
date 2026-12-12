@@ -745,7 +745,7 @@ test("OIDC with DECKTERM_LEGACY_NO_BOOTSTRAP=1 refuses to start", async () => {
   expect(stderr).not.toContain("server.ts:");
 });
 
-test("a complete OIDC configuration still refuses to start while sign-in is not complete, before the foundation state is created", async () => {
+test("a complete OIDC configuration gets past the configuration check and starts, printing nothing secret", async () => {
   const stateDir = await isolatedStateDir();
   const keyDir = await isolatedStateDir();
   const credential = await createTestClientCredential();
@@ -754,42 +754,66 @@ test("a complete OIDC configuration still refuses to start while sign-in is not 
   await writeOidcFile(keyPath, credential.privateKeyPem, { mode: 0o600 });
   await writeOidcFile(certPath, credential.certificatePem, { mode: 0o644 });
   const tenant = "4f7d1c2e-0000-4000-8000-00000000c0de";
-  const { exitCode, stdout, stderr } = await runUntilExit({
-    ...process.env,
-    HOST: "127.0.0.1",
-    PORT: String(await getFreePort()),
-    TMUX_BACKEND: "0",
-    CF_ACCESS_REQUIRED: "0",
-    CF_ACCESS_TEAM_NAME: "",
-    CF_ACCESS_AUD: "",
-    TRUSTED_ORIGINS: "https://deckterm.example.test",
-    DECKTERM_PUBLISH_MODE: "nginx",
-    DECKTERM_OS_ISOLATION: "0",
-    DECKTERM_STATE_DIR: stateDir,
-    // No development marker: a production-shaped start.
-    CI: "",
-    NODE_ENV: "",
-    BUN_ENV: "",
-    DECKTERM_RUNTIME_ENV: "",
-    DECKTERM_LEGACY_NO_BOOTSTRAP: "",
-    ...pinnedOidcEnv({
-      DECKTERM_OIDC_REQUIRED: "1",
-      DECKTERM_OIDC_ISSUER: `https://login.microsoftonline.com/${tenant}/v2.0`,
-      DECKTERM_OIDC_TENANT_ID: tenant,
-      DECKTERM_OIDC_CLIENT_ID: "6a1b2c3d-0000-4000-8000-000000000001",
-      DECKTERM_OIDC_CLIENT_KEY_FILE: keyPath,
-      DECKTERM_OIDC_CLIENT_CERT_FILE: certPath,
-      DECKTERM_OIDC_REDIRECT_URI: "https://deckterm.example.test/auth/callback",
-    }),
+  const port = await getFreePort();
+  const child = Bun.spawn(["bun", "run", "backend/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      HOST: "127.0.0.1",
+      PORT: String(port),
+      TMUX_BACKEND: "0",
+      CF_ACCESS_REQUIRED: "0",
+      CF_ACCESS_TEAM_NAME: "",
+      CF_ACCESS_AUD: "",
+      TRUSTED_ORIGINS: "https://deckterm.example.test",
+      DECKTERM_PUBLISH_MODE: "nginx",
+      DECKTERM_OS_ISOLATION: "0",
+      DECKTERM_STATE_DIR: stateDir,
+      // No development marker: a production-shaped start.
+      CI: "",
+      NODE_ENV: "",
+      BUN_ENV: "",
+      DECKTERM_RUNTIME_ENV: "",
+      DECKTERM_LEGACY_NO_BOOTSTRAP: "",
+      ...pinnedOidcEnv({
+        DECKTERM_OIDC_REQUIRED: "1",
+        DECKTERM_OIDC_ISSUER: `https://login.microsoftonline.com/${tenant}/v2.0`,
+        DECKTERM_OIDC_TENANT_ID: tenant,
+        DECKTERM_OIDC_CLIENT_ID: "6a1b2c3d-0000-4000-8000-000000000001",
+        DECKTERM_OIDC_CLIENT_KEY_FILE: keyPath,
+        DECKTERM_OIDC_CLIENT_CERT_FILE: certPath,
+        DECKTERM_OIDC_REDIRECT_URI: "https://deckterm.example.test/auth/callback",
+      }),
+    },
+    stderr: "pipe",
+    stdout: "pipe",
   });
-  expect(exitCode).toBe(1);
-  expect(stderr).toContain("1 configuration problem");
-  expect(stderr).toContain("DECKTERM_OIDC_REQUIRED");
-  expect(stderr).toContain("not complete in this version");
+  childProcesses.add(child);
+  // It starts: /api/health answers (it needs no session in OIDC mode).
+  let healthy = false;
+  for (let attempt = 0; attempt < 40 && !healthy; attempt++) {
+    if (child.exitCode !== null) break;
+    try {
+      healthy = (await fetch(`http://127.0.0.1:${port}/api/health`)).ok;
+    } catch {
+      // Not listening yet.
+    }
+    if (!healthy) await new Promise((r) => setTimeout(r, 150));
+  }
+  const stillRunning = child.exitCode === null;
+  child.kill();
+  await child.exited.catch(() => {});
+  childProcesses.delete(child);
+  const stdout = await new Response(child.stdout).text();
+  const stderr = await new Response(child.stderr).text();
+  expect(stillRunning).toBe(true);
+  expect(healthy).toBe(true);
+  expect(stderr).not.toContain("configuration problem");
+  expect(stderr).not.toContain("not complete in this version");
   expect(stderr).not.toMatch(/^\s+at\s/m);
   // No key material anywhere in the output.
   const body = credential.privateKeyPem.split("\n").filter((l) => l && !l.startsWith("-")).join("");
   expect(`${stdout}${stderr}`).not.toContain(body.slice(100, 140));
-  // Refused before the foundation state was opened.
-  expect(existsSync(join(stateDir, "deckterm.db"))).toBe(false);
+  // Past the configuration check the foundation state is opened.
+  expect(existsSync(join(stateDir, "deckterm.db"))).toBe(true);
 });

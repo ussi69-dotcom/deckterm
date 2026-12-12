@@ -18,14 +18,23 @@
 //   when the callback signs a person in).
 // - Disabling a person and a configuration change end sessions.
 //
+// Slice O5b adds the way in (design 5.1, 5.2, 5.5, 6.3): GET /auth/login,
+// GET /auth/callback, GET /auth/signed-out, the issuer's sign-out address on
+// sign-out, the limits of signin-limits.ts, and the server-rendered "not
+// invited", "too many attempts", "busy" and "signed out" pages.
+//
 // Nothing here logs, stores or answers a raw handle except the Set-Cookie
-// header that hands a new one to its browser.
+// header that hands a new one to its browser. The callback logs nothing at
+// all, so its query string (code, state) never reaches a log.
 
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import type { Context, Hono, MiddlewareHandler } from "hono";
 import {
   AUTH_SESSION_TOUCH_INTERVAL_MS,
+  LOGIN_TRANSACTION_LIFETIME_MS,
+  consumeLoginTransaction,
+  createLoginTransaction,
   createSession,
   lookupSession,
   revokeAllSessionsForUser,
@@ -33,10 +42,17 @@ import {
   revokeSession,
   touchSession,
   type AuthSession,
+  type LoginTransactionValues,
 } from "./auth-sessions";
 import type { DeckTermActor } from "./foundation-actors";
-import { getFoundationUserById, writeAuditEvent } from "./foundation-state";
+import {
+  foundationHasOwner,
+  getFoundationUserById,
+  resolveUserForActor,
+  writeAuditEvent,
+} from "./foundation-state";
 import type { OidcConfig } from "./oidc-config";
+import { createSigninLimits, signinClientAddress } from "./signin-limits";
 
 /** The session cookie (design 5.3). The __Host- prefix makes the browser
  * refuse it unless it is Secure, host-only and on Path=/. */
@@ -62,11 +78,54 @@ declare module "hono" {
   }
 }
 
+/**
+ * What the sign-in routes need from the OIDC client of slice O2
+ * (backend/services/oidc-client.ts, createOidcClient, which has this shape).
+ * Written here as a shape, as auth-sessions.ts does for the transaction
+ * values, so that this module does not import the client: whoever builds the
+ * app hands one in.
+ */
+export type OidcSignInClient = {
+  startSignIn(): Promise<
+    | Readonly<{
+        ok: true;
+        authorizationUrl: string;
+        transaction: LoginTransactionValues;
+      }>
+    | Readonly<{ ok: false; reason: string }>
+  >;
+  completeCallback(
+    callback: string,
+    transaction: LoginTransactionValues,
+  ): Promise<
+    | Readonly<{
+        ok: true;
+        identity: Readonly<{
+          issuer: string;
+          subject: string;
+          email: string | null;
+          displayName: string | null;
+        }>;
+      }>
+    | Readonly<{ ok: false; reason: string }>
+  >;
+  signOutUrl(postLogoutRedirectUri: string): Promise<string | null>;
+};
+
 export type OidcHttpDeps = Readonly<{
   config: OidcConfig;
   db: () => Promise<Database>;
   /** The gate's clock; tests pass one they move. */
   clock: () => Date;
+  /** The OIDC client. Without one, /auth/login and /auth/callback are not
+   * registered and sign-out answers no issuer address. */
+  client?: OidcSignInClient | null;
+  /** DECKTERM_PUBLISH_MODE, read per request (signin-limits.ts). */
+  publishMode?: () => string | undefined;
+  /** Tests only: runs in the callback after the person is resolved and
+   * before the session is inserted, so a test can change the person in
+   * between (design 5.2 step 7). */
+  beforeSessionInsert?: () => void | Promise<void>;
 }>;
 
 const COOKIE_ATTRIBUTES = "Path=/; HttpOnly; Secure; SameSite=Lax";
@@ -105,20 +164,36 @@ export function clearedLoginCookieHeader(): string {
   return `${OIDC_LOGIN_COOKIE}=; Max-Age=0; ${COOKIE_ATTRIBUTES}`;
 }
 
-/** The session handle from a Cookie header: exactly one cookie of that name,
- * or none (two values are refused rather than guessed between). */
-export function readSessionHandle(
+/** Sets the sign-in-in-progress cookie (design 5.2 step 1): the transaction
+ * handle, for as long as the transaction lives (10 minutes). */
+export function loginCookieHeader(handle: string): string {
+  if (!HANDLE.test(handle)) throw new TypeError("not a transaction handle");
+  const maxAge = Math.floor(LOGIN_TRANSACTION_LIFETIME_MS / 1000);
+  return `${OIDC_LOGIN_COOKIE}=${handle}; Max-Age=${maxAge}; ${COOKIE_ATTRIBUTES}`;
+}
+
+/** The one value of a cookie, or null when it is missing or there are two. */
+function readSingleCookie(
   cookieHeader: string | null | undefined,
+  name: string,
 ): string | null {
   if (!cookieHeader) return null;
   const values: string[] = [];
   for (const part of cookieHeader.split(";")) {
     const separator = part.indexOf("=");
     if (separator < 0) continue;
-    if (part.slice(0, separator).trim() !== OIDC_SESSION_COOKIE) continue;
+    if (part.slice(0, separator).trim() !== name) continue;
     values.push(part.slice(separator + 1).trim());
   }
   return values.length === 1 && values[0] ? values[0] : null;
+}
+
+/** The session handle from a Cookie header: exactly one cookie of that name,
+ * or none (two values are refused rather than guessed between). */
+export function readSessionHandle(
+  cookieHeader: string | null | undefined,
+): string | null {
+  return readSingleCookie(cookieHeader, OIDC_SESSION_COOKIE);
 }
 
 // ── where a refused browser is sent ───────────────────────────────────────
@@ -175,12 +250,16 @@ export function oidcActorFromSession(session: AuthSession): DeckTermActor {
 // ── the gate ──────────────────────────────────────────────────────────────
 
 /** Paths that need no session (design 7): the health check, the sign-in
- * routes and versioned static assets. */
+ * routes, versioned static assets, and the sign-in page with its script and
+ * the app's stylesheet (slice O5b; none of them holds anything private). */
 export function isOidcOpenPath(path: string): boolean {
   return (
     path === "/api/health" ||
     path.startsWith("/auth/") ||
-    path.startsWith("/assets/")
+    path.startsWith("/assets/") ||
+    path === "/signin.html" ||
+    path === "/signin.js" ||
+    path === "/styles.css"
   );
 }
 
@@ -290,6 +369,8 @@ export function registerOidcAuthRoutes(app: Hono, deps: OidcHttpDeps): void {
 
   // Sign-out: the browser boundary already refused a call without the
   // request marker (403), and the gate one without a good session (401).
+  // With a client, the answer also names the issuer's sign-out address
+  // (design 5.5), which brings the browser back to /auth/signed-out.
   app.post("/api/auth/logout", async (c) => {
     const session = requestSession(c);
     if (!session) return signInRequired(c);
@@ -307,8 +388,17 @@ export function registerOidcAuthRoutes(app: Hono, deps: OidcHttpDeps): void {
     });
     c.header("Set-Cookie", sessionCookieHeader(null), { append: true });
     c.header("Set-Cookie", clearedLoginCookieHeader(), { append: true });
-    return c.json({ ok: true });
+    const redirect = deps.client
+      ? await deps.client.signOutUrl(signedOutAddress(deps.config))
+      : null;
+    return c.json(redirect ? { ok: true, redirect } : { ok: true });
   });
+}
+
+/** Where the issuer sends the browser after sign-out: the configured origin
+ * (never the request's Host) plus /auth/signed-out (design 5.5, 9). */
+export function signedOutAddress(config: Pick<OidcConfig, "redirectUri">): string {
+  return `${new URL(config.redirectUri).origin}/auth/signed-out`;
 }
 
 /**
@@ -409,4 +499,368 @@ export function revokeSessionsOfOtherConfigurations(
     });
   }
   return result;
+}
+
+// ── the way in: /auth/login, /auth/callback, /auth/signed-out (O5b) ────────
+
+/** The static sign-in page every refusal of the callback ends on
+ * (web/signin.html; its script turns the reason into a sentence). */
+export const SIGNIN_PAGE_PATH = "/signin.html";
+
+/** Printable ASCII only: a return_to that becomes a Location header. */
+const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
+
+/** Escapes text for HTML element content and attribute values. */
+export function escapeHtml(value: string): string {
+  return value.replace(
+    /[&<>"']/g,
+    (ch) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        ch
+      ] as string,
+  );
+}
+
+/**
+ * One server-rendered sign-in page: plain, calm, the app's own stylesheet and
+ * the external web/signin.js (no inline script or style, design 7). Every
+ * value is escaped by the caller's use of escapeHtml; paragraphs are trusted
+ * HTML built in this file only.
+ */
+function signinPageHtml(page: {
+  title: string;
+  paragraphs: string[];
+  action: { href: string; label: string };
+}): string {
+  return [
+    "<!doctype html>",
+    '<html lang="en">',
+    "<head>",
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    '<meta name="referrer" content="no-referrer">',
+    `<title>${escapeHtml(page.title)} - DeckTerm</title>`,
+    '<link rel="stylesheet" href="/styles.css">',
+    '<script src="/signin.js" defer></script>',
+    "</head>",
+    '<body class="signin-body">',
+    '<main class="signin-page">',
+    '<section class="signin-card" aria-labelledby="signin-title">',
+    `<h1 id="signin-title">${escapeHtml(page.title)}</h1>`,
+    ...page.paragraphs.map((html) => `<p>${html}</p>`),
+    `<p class="signin-actions"><a class="btn btn-primary" href="${escapeHtml(page.action.href)}">${escapeHtml(page.action.label)}</a></p>`,
+    "</section>",
+    "</main>",
+    "</body>",
+    "</html>",
+    "",
+  ].join("\n");
+}
+
+const SIGN_IN_AGAIN = { href: "/auth/login", label: "Sign in again" };
+
+/** GET /auth/signed-out: the address the issuer returns to after sign-out. */
+export function signedOutPageHtml(): string {
+  return signinPageHtml({
+    title: "You are signed out",
+    paragraphs: [
+      "You have signed out of DeckTerm. Programs you started in your terminals keep running on the server.",
+      "To use DeckTerm again, sign in.",
+    ],
+    action: { href: "/auth/login", label: "Sign in" },
+  });
+}
+
+/** 429 on /auth/login and /auth/callback (design 5.1). */
+export function tooManyAttemptsPageHtml(): string {
+  return signinPageHtml({
+    title: "Too many sign-in attempts",
+    paragraphs: [
+      "DeckTerm received too many sign-in attempts from your network in the last minute.",
+      "Wait one minute, then sign in again.",
+    ],
+    action: SIGN_IN_AGAIN,
+  });
+}
+
+/** 503 on /auth/login when 1,000 sign-ins are in progress (design 5.1). */
+export function signInBusyPageHtml(): string {
+  return signinPageHtml({
+    title: "Sign-in is busy",
+    paragraphs: [
+      "Too many sign-ins are in progress on this DeckTerm right now, so yours was not started.",
+      "Wait a few minutes, then sign in again.",
+    ],
+    action: SIGN_IN_AGAIN,
+  });
+}
+
+/**
+ * 403 after bootstrap for a person DeckTerm does not know (design 5.2 step 6,
+ * 6.3): their name and object ID, escaped, in this answer only, with a Copy
+ * button that web/signin.js shows and runs.
+ */
+export function notInvitedPageHtml(person: {
+  displayName: string | null;
+  objectId: string;
+}): string {
+  const who = person.displayName
+    ? `You signed in as <strong>${escapeHtml(person.displayName)}</strong>, but nobody has added you to this DeckTerm yet.`
+    : "You signed in with your company account, but nobody has added you to this DeckTerm yet.";
+  return signinPageHtml({
+    title: "You do not have a DeckTerm account yet",
+    paragraphs: [
+      who,
+      `Your object ID: <code id="signin-object-id">${escapeHtml(person.objectId)}</code> <button type="button" class="btn" data-copy-target="signin-object-id" hidden>Copy</button>`,
+      "Send this object ID to the DeckTerm owner, who can add you. When they have, sign in again.",
+    ],
+    action: SIGN_IN_AGAIN,
+  });
+}
+
+/** Every refusal of the callback (and of a sign-in that could not start)
+ * ends here, with exactly one reason code in the address. */
+function signinFailureLocation(reason: string): string {
+  return `${SIGNIN_PAGE_PATH}?reason=${encodeURIComponent(reason)}`;
+}
+
+/** The connection's peer address, when the app runs inside Bun.serve (the
+ * server is the app's env, server.ts passes it to app.fetch). */
+function peerAddress(c: Context): string | null {
+  const server = c.env as
+    | { requestIP?: (request: Request) => { address?: string } | null }
+    | undefined;
+  try {
+    return typeof server?.requestIP === "function"
+      ? (server.requestIP(c.req.raw)?.address ?? null)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+type CallbackOutcome =
+  | { kind: "refused"; reason: string }
+  | { kind: "not_invited"; displayName: string | null; objectId: string }
+  | {
+      kind: "signed_in";
+      session: AuthSession;
+      handle: string;
+      location: string;
+    };
+
+/**
+ * GET /auth/login, GET /auth/callback and GET /auth/signed-out (design 5.1,
+ * 5.2). /auth/signed-out is always there in OIDC mode; the two sign-in
+ * routes only when the app has an OIDC client. None of them reads an actor:
+ * the gate lets /auth/* through without a session.
+ */
+export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
+  app.get("/auth/signed-out", (c) => c.html(signedOutPageHtml()));
+
+  const client = deps.client;
+  if (!client) return;
+  const limits = createSigninLimits({ now: () => deps.clock().getTime() });
+
+  const addressOf = (c: Context) =>
+    signinClientAddress({
+      peer: peerAddress(c),
+      forwardedFor: c.req.header("x-forwarded-for"),
+      publishMode: deps.publishMode?.(),
+    });
+
+  /** One auth.signin.suppressed row for a minute that ended with deny rows
+   * held back (design 5.1). */
+  function reportSuppressed(db: Database, now: Date): void {
+    const suppressed = limits.takeSuppressedCount();
+    if (suppressed === null) return;
+    writeAuditEvent(db, {
+      actorUserId: null,
+      action: "auth.signin.suppressed",
+      resourceType: "auth_session",
+      decision: "deny",
+      reason: "audit_capped",
+      data: { suppressed },
+      now,
+    });
+  }
+
+  /** A deny row with the reason only (never a code, state, name or object
+   * ID), within the caps of signin-limits.ts. */
+  function auditRefusal(db: Database, address: string, reason: string, now: Date): void {
+    if (!limits.allowDenyRow(address)) return;
+    writeAuditEvent(db, {
+      actorUserId: null,
+      action: "auth.signin",
+      resourceType: "auth_session",
+      decision: "deny",
+      reason,
+      now,
+    });
+  }
+
+  app.get("/auth/login", async (c) => {
+    const db = await deps.db();
+    const now = deps.clock();
+    const address = addressOf(c);
+    reportSuppressed(db, now);
+    if (!limits.allowAttempt("login", address)) {
+      auditRefusal(db, address, "rate_limited", now);
+      return c.html(tooManyAttemptsPageHtml(), 429);
+    }
+    const start = await client.startSignIn();
+    if (!start.ok) {
+      auditRefusal(db, address, start.reason, now);
+      return c.redirect(signinFailureLocation(start.reason), 302);
+    }
+    // Kept only when it is a same-site path (I13) in plain ASCII.
+    const requested = c.req.query("return_to");
+    const returnTo =
+      typeof requested === "string" &&
+      requested !== "/" &&
+      safeReturnTo(requested) === requested &&
+      PRINTABLE_ASCII.test(requested)
+        ? requested
+        : null;
+    const stored = createLoginTransaction(db, {
+      transaction: start.transaction,
+      returnTo,
+      fingerprint: deps.config.fingerprint,
+      now,
+    });
+    if (!stored.ok) {
+      // A full table writes nothing (design 5.1).
+      if (stored.reason === "table_full") return c.html(signInBusyPageHtml(), 503);
+      auditRefusal(db, address, "internal_error", now);
+      return c.redirect(signinFailureLocation("internal_error"), 302);
+    }
+    c.header("Set-Cookie", loginCookieHeader(stored.handle), { append: true });
+    return c.redirect(start.authorizationUrl, 302);
+  });
+
+  /** Design 5.2 steps 3 to 7; one outcome, never a throw. */
+  async function completeSignIn(c: Context, db: Database): Promise<CallbackOutcome> {
+    const refused = (reason: string): CallbackOutcome => ({ kind: "refused", reason });
+    try {
+      const fingerprint = deps.config.fingerprint;
+      const handle = readSingleCookie(c.req.header("cookie"), OIDC_LOGIN_COOKIE);
+      if (!handle) return refused("state_invalid");
+      // Single use: the row is deleted by the statement that reads it.
+      const taken = consumeLoginTransaction(db, handle, {
+        now: deps.clock(),
+        fingerprint,
+      });
+      if (!taken.ok) {
+        return refused(
+          taken.reason === "not_found"
+            ? "state_invalid"
+            : taken.reason === "expired"
+              ? "transaction_expired"
+              : "config_changed",
+        );
+      }
+      // The configured redirect address plus this request's query string,
+      // never the request's Host (delivery record of O1 and O2).
+      const callbackUrl = deps.config.redirectUri + new URL(c.req.url).search;
+      const result = await client!.completeCallback(callbackUrl, taken.transaction);
+      if (!result.ok) return refused(result.reason);
+      const identity = result.identity;
+
+      // Section 6: only the exact identity triple finds a person.
+      const resolved = resolveUserForActor(
+        db,
+        {
+          id: "",
+          email: identity.email ?? "",
+          source: "oidc",
+          issuer: identity.issuer,
+          subject: identity.subject,
+        },
+        process.env,
+      );
+      if (resolved?.user.disabled) return refused("user_disabled");
+      if (!resolved && foundationHasOwner(db)) {
+        return {
+          kind: "not_invited",
+          displayName: identity.displayName,
+          objectId: identity.subject.replace(/^oid:/, ""),
+        };
+      }
+      await deps.beforeSessionInsert?.();
+      // Re-checks the person and the identity inside the insert's own
+      // transaction; before bootstrap it makes the waiting session.
+      const now = deps.clock();
+      const created = createSession(db, {
+        userId: resolved?.user.id ?? null,
+        identity: {
+          provider: "oidc",
+          issuer: identity.issuer,
+          subject: identity.subject,
+        },
+        email: identity.email,
+        userAgent: c.req.header("user-agent") ?? null,
+        fingerprint,
+        now,
+        maxLifetimeMs: maxLifetimeMs(deps.config),
+        idleTimeoutMs: idleTimeoutMs(deps.config),
+      });
+      if (!created.ok) return refused(created.reason);
+      return {
+        kind: "signed_in",
+        session: created.session,
+        handle: created.handle,
+        // Before bootstrap the only place a waiting session can go is the
+        // bootstrap form on the sign-in page (every other page is 403).
+        location:
+          created.session.userId === null
+            ? SIGNIN_PAGE_PATH
+            : safeReturnTo(taken.returnTo),
+      };
+    } catch {
+      return refused("internal_error");
+    }
+  }
+
+  app.get("/auth/callback", async (c) => {
+    // The sign-in in progress ends here, whatever happens.
+    c.header("Set-Cookie", clearedLoginCookieHeader(), { append: true });
+    const db = await deps.db();
+    const now = deps.clock();
+    const address = addressOf(c);
+    reportSuppressed(db, now);
+    if (!limits.allowAttempt("callback", address)) {
+      auditRefusal(db, address, "rate_limited", now);
+      return c.html(tooManyAttemptsPageHtml(), 429);
+    }
+    const outcome = await completeSignIn(c, db);
+    if (outcome.kind === "refused") {
+      auditRefusal(db, address, outcome.reason, now);
+      return c.redirect(signinFailureLocation(outcome.reason), 302);
+    }
+    if (outcome.kind === "not_invited") {
+      // Nothing about the person is stored: the row has the reason only.
+      auditRefusal(db, address, "user_unknown", now);
+      return c.html(notInvitedPageHtml(outcome), 403);
+    }
+    const signedInAt = deps.clock();
+    writeAuditEvent(db, {
+      actorUserId: oidcActorFromSession(outcome.session).id,
+      action: "auth.signin",
+      resourceType: "auth_session",
+      resourceId: outcome.session.id,
+      decision: "allow",
+      reason: outcome.session.userId === null ? "bootstrap_pending" : "signed_in",
+      now: signedInAt,
+    });
+    c.header(
+      "Set-Cookie",
+      sessionCookieHeader({
+        handle: outcome.handle,
+        expiresAt: outcome.session.expiresAt,
+        now: signedInAt.getTime(),
+      }),
+      { append: true },
+    );
+    return c.redirect(outcome.location, 302);
+  });
 }

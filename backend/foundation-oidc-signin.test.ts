@@ -1,0 +1,903 @@
+import { ApiRequest as Request } from "./test-support/api-request";
+import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { LOGIN_TRANSACTION_CAP, createLoginTransaction, createSession } from "./services/auth-sessions";
+import { createOidcClient } from "./services/oidc-client";
+import {
+  createTestClientCredential,
+  createTestIssuer,
+  type TestIssuer,
+  type TestPerson,
+} from "./oidc-test-issuer";
+
+// Company sign-in, slice O5b (design 5.1, 5.2, 5.5, 6 and 7; invariants I3,
+// I5, I7, I8, I9, I13): the way in. A browser is sent to the issuer by
+// /auth/login, comes back to /auth/callback and gets a session, or a plain
+// page that says why not. The issuer is the in-process test issuer
+// (backend/oidc-test-issuer.ts), reached through the OIDC client's fetch seam:
+// no port is opened and nothing reaches the network.
+//
+// Foundation state is a module-level singleton in server.ts, so this file runs
+// as its own chained `bun test` call and its tests run in order (before and
+// after bootstrap). It pins every variable it depends on. Every test starts a
+// minute later on the app's clock and from its own client address, so the
+// per-minute limits of one test never reach the next.
+
+const TENANT = "0a1b2c3d-0000-4000-8000-00000000c0de";
+const CLIENT = "6a1b2c3d-0000-4000-8000-000000000001";
+const ORIGIN = "https://deckterm.example.test";
+const REDIRECT_URI = ORIGIN + "/auth/callback";
+const ISSUER = "https://login.microsoftonline.com/" + TENANT + "/v2.0";
+const BASE = "http://deckterm.test";
+const SESSION_COOKIE = "__Host-deckterm_session";
+const LOGIN_COOKIE = "__Host-deckterm_login";
+const MINUTE = 60 * 1000;
+
+const OWNER: TestPerson = {
+  oid: "1111aaaa-2222-4333-8444-55555555cafe",
+  name: "Person A",
+  email: "person-a@example.test",
+};
+const MEMBER: TestPerson = {
+  oid: "66666666-7777-4888-8999-aaaaaaaaaaaa",
+  name: "Person B",
+  email: "person-b@example.test",
+};
+const STRANGER: TestPerson = {
+  oid: "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+  name: '<img src=x onerror="alert(1)"> & \'Q\'',
+  email: "person-c@example.test",
+};
+const WAITING: TestPerson = {
+  oid: "dddddddd-cccc-4ddd-8eee-ffffffffffff",
+  name: "Person D",
+  email: "person-d@example.test",
+};
+
+const PINNED_PREFIXES = ["DECKTERM_OIDC_", "DECKTERM_SESSION_", "CF_ACCESS_"];
+const PINNED_KEYS = [
+  "DECKTERM_STATE_DIR",
+  "ALLOWED_FILE_ROOTS",
+  "DECKTERM_PUBLISH_MODE",
+  "DECKTERM_LEGACY_NO_BOOTSTRAP",
+  "DECKTERM_BOOTSTRAP_ADMIN_EMAIL",
+  "DECKTERM_BOOTSTRAP_TOKEN_TTL_MS",
+  "DECKTERM_OS_ISOLATION",
+  "DECKTERM_TRUSTED_TEAM",
+  "DECKTERM_RUNTIME_ENV",
+  "TRUSTED_ORIGINS",
+  "TMUX_BACKEND",
+  "SHELL",
+];
+const savedEnv: Record<string, string | undefined> = {};
+
+let stateDir: string;
+let allowedRoot: string;
+let credentialDir: string;
+let privateKeyPem: string;
+let fingerprint: string;
+let issuer: TestIssuer;
+let serverModule: any;
+let app: {
+  fetch: (req: Request, env?: unknown) => Response | Promise<Response>;
+};
+/** The app's clock is real time plus this offset. */
+let offsetMs = 0;
+const clockNow = () => new Date(Date.now() + offsetMs);
+/** The connection address of the next requests (one per test). */
+let peer = "192.0.2.1";
+let peerCount = 0;
+/** Runs between resolving the person and inserting the session. */
+let raceHook: () => void = () => {};
+
+// Everything the server answered and every secret value a test saw, for the
+// "no secret material" test at the end.
+const answers: Array<{ path: string; body: string; cookies: string[]; location: string | null }> = [];
+const secrets = new Set<string>();
+let bootstrapToken = "";
+let ownerId = "";
+let memberId = "";
+let ownerHandle = "";
+
+function openDb(): Database {
+  return new Database(join(stateDir, "deckterm.db"));
+}
+
+function query<T>(sql: string, ...params: unknown[]): T[] {
+  const db = new Database(join(stateDir, "deckterm.db"), { readonly: true });
+  try {
+    return db.query(sql).all(...(params as any[])) as T[];
+  } finally {
+    db.close();
+  }
+}
+
+function count(sql: string, ...params: unknown[]): number {
+  return query<{ n: number }>(sql, ...params)[0].n;
+}
+
+function run(sql: string, ...params: unknown[]): void {
+  const db = openDb();
+  try {
+    db.query(sql).run(...(params as any[]));
+  } finally {
+    db.close();
+  }
+}
+
+async function send(
+  path: string,
+  init: {
+    method?: string;
+    cookies?: Record<string, string>;
+    headers?: Record<string, string>;
+    body?: unknown;
+    peer?: string;
+  } = {},
+) {
+  const headers: Record<string, string> = { ...(init.headers ?? {}) };
+  const cookiePairs = Object.entries(init.cookies ?? {}).map(([name, value]) => name + "=" + value);
+  if (cookiePairs.length > 0) headers.cookie = cookiePairs.join("; ");
+  if (init.body !== undefined) headers["content-type"] = "application/json";
+  const address = init.peer ?? peer;
+  // The app's env is the Bun server in production; only requestIP is read.
+  const res = await app.fetch(
+    new Request(BASE + path, {
+      method: init.method ?? "GET",
+      headers,
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+    }),
+    { requestIP: () => ({ address, family: "IPv4", port: 40000 }) },
+  );
+  const body = await res.text();
+  const cookies = res.headers.getSetCookie();
+  const location = res.headers.get("location");
+  answers.push({ path, body, cookies, location });
+  let json: any = null;
+  try {
+    json = JSON.parse(body);
+  } catch {}
+  return { res, body, json, cookies, location };
+}
+
+/** Parses one Set-Cookie value into its name, value and attributes. */
+function parseSetCookie(header: string) {
+  const [pair, ...rest] = header.split(";").map((part) => part.trim());
+  const separator = pair.indexOf("=");
+  const attributes = new Map<string, string>();
+  for (const part of rest) {
+    const eq = part.indexOf("=");
+    if (eq < 0) attributes.set(part.toLowerCase(), "");
+    else attributes.set(part.slice(0, eq).toLowerCase(), part.slice(eq + 1));
+  }
+  return { name: pair.slice(0, separator), value: pair.slice(separator + 1), attributes };
+}
+
+function cookieValue(cookies: string[], name: string): string | undefined {
+  const header = cookies.find((value) => value.startsWith(name + "="));
+  return header === undefined ? undefined : parseSetCookie(header).value;
+}
+
+function expectCookieAttributes(header: string, name: string) {
+  const cookie = parseSetCookie(header);
+  expect(cookie.name).toBe(name);
+  expect(cookie.attributes.has("secure")).toBe(true);
+  expect(cookie.attributes.has("httponly")).toBe(true);
+  expect(cookie.attributes.get("samesite")).toBe("Lax");
+  expect(cookie.attributes.get("path")).toBe("/");
+  expect(cookie.attributes.has("domain")).toBe(false);
+  return cookie;
+}
+
+/** Starts a sign-in: /auth/login, then the issuer's authorization step. */
+async function startSignIn(person: TestPerson, returnTo?: string) {
+  issuer.signInAs(person);
+  const login = await send(
+    "/auth/login" + (returnTo === undefined ? "" : "?return_to=" + encodeURIComponent(returnTo)),
+  );
+  expect(login.res.status).toBe(302);
+  const loginHandle = cookieValue(login.cookies, LOGIN_COOKIE)!;
+  expect(loginHandle).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  secrets.add(loginHandle);
+  const authorization = new URL(login.location!);
+  secrets.add(authorization.searchParams.get("state")!);
+  secrets.add(authorization.searchParams.get("nonce")!);
+  const verifier = query<{ code_verifier: string }>(
+    "SELECT code_verifier FROM oidc_login_transactions WHERE handle_hash = ?",
+    createHash("sha256").update(loginHandle).digest("hex"),
+  )[0]?.code_verifier;
+  if (verifier) secrets.add(verifier);
+  const answer = await issuer.fetch(login.location!, { redirect: "manual" });
+  const back = new URL(answer.headers.get("location")!);
+  const code = back.searchParams.get("code");
+  if (code) secrets.add(code);
+  return { login, loginHandle, callbackPath: "/auth/callback" + back.search, code, state: back.searchParams.get("state") };
+}
+
+/** A whole sign-in: start, then the callback with this browser's cookie. */
+async function signIn(person: TestPerson, returnTo?: string) {
+  const started = await startSignIn(person, returnTo);
+  const callback = await send(started.callbackPath, {
+    cookies: { [LOGIN_COOKIE]: started.loginHandle },
+  });
+  const sessionHandle = cookieValue(callback.cookies, SESSION_COOKIE);
+  if (sessionHandle) secrets.add(sessionHandle);
+  return { ...started, callback, sessionHandle };
+}
+
+function denyRows(reason: string): number {
+  return count(
+    "SELECT count(*) AS n FROM audit_events WHERE action = 'auth.signin' AND decision = 'deny' AND reason = ?",
+    reason,
+  );
+}
+
+beforeAll(async () => {
+  for (const key of Object.keys(process.env)) {
+    if (PINNED_PREFIXES.some((prefix) => key.startsWith(prefix))) PINNED_KEYS.push(key);
+  }
+  for (const key of PINNED_KEYS) {
+    savedEnv[key] = process.env[key];
+    delete process.env[key];
+  }
+  const tmp = process.env.TMPDIR || "/tmp";
+  stateDir = await mkdtemp(join(tmp, "dk-o5b-state-"));
+  allowedRoot = await mkdtemp(join(tmp, "dk-o5b-root-"));
+  credentialDir = await mkdtemp(join(tmp, "dk-o5b-cred-"));
+
+  // A key and certificate made in memory for this run (no file is committed).
+  const credential = await createTestClientCredential();
+  privateKeyPem = credential.privateKeyPem;
+  const keyFile = join(credentialDir, "client-key.pem");
+  const certFile = join(credentialDir, "client-cert.pem");
+  await writeFile(keyFile, credential.privateKeyPem, { mode: 0o600 });
+  await writeFile(certFile, credential.certificatePem, { mode: 0o644 });
+  const oidcEnv = {
+    DECKTERM_OIDC_REQUIRED: "1",
+    DECKTERM_OIDC_PROFILE: "entra",
+    DECKTERM_OIDC_ISSUER: ISSUER,
+    DECKTERM_OIDC_TENANT_ID: TENANT,
+    DECKTERM_OIDC_CLIENT_ID: CLIENT,
+    DECKTERM_OIDC_CLIENT_KEY_FILE: keyFile,
+    DECKTERM_OIDC_CLIENT_CERT_FILE: certFile,
+    DECKTERM_OIDC_REDIRECT_URI: REDIRECT_URI,
+    DECKTERM_PUBLISH_MODE: "nginx",
+    TRUSTED_ORIGINS: ORIGIN,
+  };
+
+  process.env.DECKTERM_STATE_DIR = stateDir;
+  process.env.ALLOWED_FILE_ROOTS = allowedRoot;
+  process.env.DECKTERM_RUNTIME_ENV = "development";
+  process.env.TMUX_BACKEND = "0";
+  process.env.SHELL = "/bin/bash";
+  // The state code (identity lookup, bootstrap) reads these two.
+  process.env.DECKTERM_OIDC_REQUIRED = "1";
+  process.env.DECKTERM_OIDC_ISSUER = ISSUER;
+
+  issuer = await createTestIssuer({
+    clientId: CLIENT,
+    tenantId: TENANT,
+    redirectUris: [REDIRECT_URI],
+    clientCertificate: { der: credential.certificateDer, publicKey: credential.publicKey },
+  });
+  serverModule = await import("./server");
+  const config = await serverModule.loadOidcSignInConfig(oidcEnv);
+  if (!config) throw new Error("the OIDC test configuration did not validate");
+  fingerprint = config.fingerprint;
+  const client = createOidcClient(config, {
+    fetch: (url, init) => issuer.fetch(url, init),
+  });
+  app = serverModule.createWebApp({
+    oidcClock: clockNow,
+    oidcClient: client,
+    oidcBeforeSessionInsert: () => raceHook(),
+  });
+  // Opens the foundation state (and writes the setup token).
+  await send("/api/foundation/status", { cookies: { [SESSION_COOKIE]: "A".repeat(43) } });
+  bootstrapToken = (await readFile(join(stateDir, "bootstrap-token"), "utf8")).trim();
+});
+
+beforeEach(() => {
+  offsetMs += MINUTE + 1000;
+  peerCount += 1;
+  peer = "192.0.2." + peerCount;
+  raceHook = () => {};
+});
+
+afterAll(async () => {
+  for (const [key, value] of Object.entries(savedEnv)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  await Promise.all(
+    [stateDir, allowedRoot, credentialDir].map((dir) => rm(dir, { recursive: true, force: true })),
+  );
+});
+
+// ── before bootstrap ──────────────────────────────────────────────────────
+
+test("login redirects to the issuer with client_id, code, query mode, openid profile, S256, state, nonce and the configured redirect address", async () => {
+  issuer.signInAs(WAITING);
+  const login = await send("/auth/login?return_to=" + encodeURIComponent("/index.html?view=git"), {
+    // Neither the Host nor a forwarded host makes the redirect address.
+    headers: { host: "evil.example", "x-forwarded-host": "evil.example", "x-forwarded-proto": "http" },
+  });
+  expect(login.res.status).toBe(302);
+  const url = new URL(login.location!);
+  expect(url.origin + url.pathname).toBe(issuer.authorizationEndpoint);
+  const p = url.searchParams;
+  expect(p.get("client_id")).toBe(CLIENT);
+  expect(p.get("response_type")).toBe("code");
+  expect(p.get("response_mode")).toBe("query");
+  expect(p.get("scope")).toBe("openid profile");
+  expect(p.get("code_challenge_method")).toBe("S256");
+  expect(p.get("code_challenge")).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  expect(p.get("state")).toMatch(/^[A-Za-z0-9_-]{43,}$/);
+  expect(p.get("nonce")).toMatch(/^[A-Za-z0-9_-]{43,}$/);
+  expect(p.get("redirect_uri")).toBe(REDIRECT_URI);
+  secrets.add(p.get("state")!);
+  secrets.add(p.get("nonce")!);
+
+  // The sign-in in progress: a __Host- cookie for ten minutes, a row that
+  // keeps the same-site return_to, keyed by the handle's hash only.
+  const header = login.cookies.find((value) => value.startsWith(LOGIN_COOKIE + "="))!;
+  const cookie = expectCookieAttributes(header, LOGIN_COOKIE);
+  expect(cookie.attributes.get("max-age")).toBe("600");
+  secrets.add(cookie.value);
+  const rows = query<{ handle_hash: string; return_to: string | null; config_fingerprint: string }>(
+    "SELECT handle_hash, return_to, config_fingerprint FROM oidc_login_transactions",
+  );
+  expect(rows).toEqual([
+    {
+      handle_hash: createHash("sha256").update(cookie.value).digest("hex"),
+      return_to: "/index.html?view=git",
+      config_fingerprint: fingerprint,
+    },
+  ]);
+});
+
+test("a first sign-in before bootstrap gets a waiting session and lands on the bootstrap form", async () => {
+  const flow = await signIn(WAITING, "/index.html");
+  expect(flow.callback.res.status).toBe(302);
+  // Not the page it asked for: every page but the sign-in page is 403 for a
+  // waiting session, so it goes to the bootstrap form.
+  expect(flow.callback.location).toBe("/signin.html");
+  const header = flow.callback.cookies.find((value) => value.startsWith(SESSION_COOKIE + "="))!;
+  expectCookieAttributes(header, SESSION_COOKIE);
+  // The sign-in in progress is over: its cookie is cleared, its row is gone.
+  expect(parseSetCookie(flow.callback.cookies.find((v) => v.startsWith(LOGIN_COOKIE + "="))!).attributes.get("max-age")).toBe("0");
+  expect(
+    count(
+      "SELECT count(*) AS n FROM oidc_login_transactions WHERE handle_hash = ?",
+      createHash("sha256").update(flow.loginHandle).digest("hex"),
+    ),
+  ).toBe(0);
+  expect(
+    query("SELECT user_id, subject, email FROM auth_sessions WHERE revoked_at IS NULL"),
+  ).toEqual([{ user_id: null, subject: "oid:" + WAITING.oid, email: WAITING.email }]);
+  const me = await send("/api/auth/me", { cookies: { [SESSION_COOKIE]: flow.sessionHandle! } });
+  expect(me.res.status).toBe(200);
+  expect(me.json).toMatchObject({ role: null, email: WAITING.email });
+  expect(
+    query("SELECT decision, reason FROM audit_events WHERE action = 'auth.signin' AND decision = 'allow'"),
+  ).toEqual([{ decision: "allow", reason: "bootstrap_pending" }]);
+});
+
+test("the sign-in page, its script and the stylesheet open without a session and for a waiting session; the app's pages do not", async () => {
+  const db = openDb();
+  let waiting = "";
+  try {
+    const created = createSession(db, {
+      userId: null,
+      identity: { provider: "oidc", issuer: ISSUER, subject: "oid:" + WAITING.oid },
+      fingerprint,
+      now: clockNow(),
+    });
+    if (!created.ok) throw new Error("session refused: " + created.reason);
+    waiting = created.handle;
+    secrets.add(waiting);
+  } finally {
+    db.close();
+  }
+  for (const cookies of [undefined, { [SESSION_COOKIE]: waiting }]) {
+    const page = await send("/signin.html?reason=user_disabled", { cookies });
+    expect(page.res.status).toBe(200);
+    expect(page.body).toContain('<script src="/signin.js" defer></script>');
+    // The reason code is never written into the page by the server.
+    expect(page.body.includes("user_disabled")).toBe(false);
+    expect((await send("/signin.js", { cookies })).res.status).toBe(200);
+    expect((await send("/styles.css", { cookies })).res.status).toBe(200);
+  }
+  expect((await send("/index.html")).res.status).toBe(302);
+  expect((await send("/app.js")).res.status).toBe(302);
+  expect((await send("/index.html", { cookies: { [SESSION_COOKIE]: waiting } })).res.status).toBe(403);
+});
+
+test("a waiting session's /api/foundation/status says that bootstrap is needed and how, with no folder path and no token path", async () => {
+  const db = openDb();
+  let handle = "";
+  try {
+    const created = createSession(db, {
+      userId: null,
+      identity: { provider: "oidc", issuer: ISSUER, subject: "oid:" + WAITING.oid },
+      email: WAITING.email,
+      fingerprint,
+      now: clockNow(),
+    });
+    if (!created.ok) throw new Error("session refused: " + created.reason);
+    handle = created.handle;
+    secrets.add(handle);
+  } finally {
+    db.close();
+  }
+  const status = await send("/api/foundation/status", { cookies: { [SESSION_COOKIE]: handle } });
+  expect(status.res.status).toBe(200);
+  expect(status.json.bootstrap).toMatchObject({ bootstrapped: false, mode: "token", tokenPath: null });
+  expect(status.json.auth.user).toBeNull();
+  expect(status.json.roots.length).toBeGreaterThan(0);
+  for (const root of status.json.roots) {
+    expect(root.path).toBeNull();
+    expect(root.name).toBeNull();
+  }
+  for (const folder of [stateDir, allowedRoot, "bootstrap-token"]) {
+    expect(status.body.includes(folder)).toBe(false);
+  }
+});
+
+test("WebSocket upgrades in OIDC mode are refused before any other actor source", async () => {
+  const authenticate = serverModule.authenticateWebSocketRequest as (req: Request) => Promise<any>;
+  const db = openDb();
+  let handle = "";
+  try {
+    const created = createSession(db, {
+      userId: null,
+      identity: { provider: "oidc", issuer: ISSUER, subject: "oid:" + WAITING.oid },
+      fingerprint,
+      now: clockNow(),
+    });
+    if (!created.ok) throw new Error("session refused: " + created.reason);
+    handle = created.handle;
+    secrets.add(handle);
+  } finally {
+    db.close();
+  }
+  const upgrade = (headers: Record<string, string>) =>
+    new globalThis.Request(BASE + "/ws/terminals/some-terminal", {
+      headers: { origin: ORIGIN, upgrade: "websocket", ...headers },
+    }) as Request;
+  // The development runtime is set: on its own it would make the legacy
+  // development actor. The tunnel mode makes the e-mail header an actor.
+  process.env.DECKTERM_PUBLISH_MODE = "cloudflare-tunnel";
+  try {
+    const variants: Record<string, string>[] = [
+      {},
+      { cookie: SESSION_COOKIE + "=" + handle },
+      { authorization: "Bearer eyJhbGciOiJSUzI1NiJ9.e30.c2ln" },
+      { "cf-access-jwt-assertion": "eyJhbGciOiJSUzI1NiJ9.e30.c2ln" },
+      { "cf-access-authenticated-user-email": "someone@example.test" },
+    ];
+    for (const headers of variants) {
+      const answer = await authenticate(upgrade(headers));
+      expect(answer).toEqual({
+        ok: false,
+        status: 401,
+        message: "signin_websocket_unavailable",
+        ownerId: "",
+        ownerEmail: "",
+      });
+    }
+  } finally {
+    delete process.env.DECKTERM_PUBLISH_MODE;
+  }
+});
+
+test("bootstrap from the sign-in page: the signed-in waiting person who pastes the token becomes the owner", async () => {
+  const flow = await signIn(OWNER);
+  expect(flow.callback.location).toBe("/signin.html");
+  const answer = await send("/api/bootstrap", {
+    method: "POST",
+    cookies: { [SESSION_COOKIE]: flow.sessionHandle! },
+    body: { token: bootstrapToken },
+  });
+  expect(answer.res.status).toBe(200);
+  ownerId = answer.json.user.id;
+  expect(ownerId).toMatch(/^user_[0-9a-f]{12}$/);
+  ownerHandle = cookieValue(answer.cookies, SESSION_COOKIE)!;
+  expect(ownerHandle).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  secrets.add(ownerHandle);
+  expect((await send("/api/auth/me", { cookies: { [SESSION_COOKIE]: ownerHandle } })).json).toMatchObject({
+    role: "owner",
+  });
+});
+
+// ── after bootstrap ───────────────────────────────────────────────────────
+
+test("a signed-in owner returns to the page they asked for", async () => {
+  const flow = await signIn(OWNER, "/index.html?view=git");
+  expect(flow.callback.res.status).toBe(302);
+  expect(flow.callback.location).toBe("/index.html?view=git");
+  const me = await send("/api/auth/me", { cookies: { [SESSION_COOKIE]: flow.sessionHandle! } });
+  expect(me.json).toMatchObject({ role: "owner", email: OWNER.email });
+  const allow = query<{ actor_user_id: string; reason: string }>(
+    "SELECT actor_user_id, reason FROM audit_events WHERE action = 'auth.signin' AND decision = 'allow' ORDER BY created_at DESC LIMIT 1",
+  );
+  expect(allow).toEqual([{ actor_user_id: ownerId, reason: "signed_in" }]);
+});
+
+test("absolute, protocol-relative and backslash return_to fall back to /", async () => {
+  for (const returnTo of [
+    "https://evil.example/x",
+    "//evil.example/x",
+    "/\\evil.example/x",
+    "\\\\evil.example\\x",
+    "javascript:alert(1)",
+  ]) {
+    const flow = await signIn(OWNER, returnTo);
+    expect(flow.callback.res.status).toBe(302);
+    expect(flow.callback.location).toBe("/");
+  }
+  // A stored value is checked again before it is used.
+  const started = await startSignIn(OWNER, "/index.html");
+  run(
+    "UPDATE oidc_login_transactions SET return_to = '//evil.example/x' WHERE handle_hash = ?",
+    createHash("sha256").update(started.loginHandle).digest("hex"),
+  );
+  const callback = await send(started.callbackPath, { cookies: { [LOGIN_COOKIE]: started.loginHandle } });
+  expect(callback.location).toBe("/");
+});
+
+test("callback logs no code or state on success or failure", async () => {
+  const logged: string[] = [];
+  const methods = ["log", "info", "warn", "error", "debug", "trace"] as const;
+  const original = methods.map((name) => console[name]);
+  for (const name of methods) {
+    (console as any)[name] = (...args: unknown[]) => {
+      logged.push(args.map((arg) => (typeof arg === "string" ? arg : Bun.inspect(arg))).join(" "));
+    };
+  }
+  const values: string[] = [];
+  try {
+    const good = await signIn(OWNER);
+    expect(good.callback.location).toBe("/");
+    values.push(good.code!, good.state!);
+    // A replay, a mismatched state and an error answer from the issuer.
+    const replay = await send(good.callbackPath, { cookies: { [LOGIN_COOKIE]: good.loginHandle } });
+    expect(replay.location).toBe("/signin.html?reason=state_invalid");
+    const other = await startSignIn(OWNER);
+    values.push(other.code!, other.state!);
+    const wrong = await send(other.callbackPath.replace(/state=[^&]+/, "state=" + "x".repeat(43)), {
+      cookies: { [LOGIN_COOKIE]: other.loginHandle },
+    });
+    expect(wrong.location).toBe("/signin.html?reason=state_invalid");
+    const denied = await startSignIn(OWNER);
+    const errorAnswer = await send(
+      "/auth/callback?error=access_denied&error_description=secret-description&state=" + denied.state,
+      { cookies: { [LOGIN_COOKIE]: denied.loginHandle } },
+    );
+    expect(errorAnswer.location).toBe("/signin.html?reason=authorization_denied");
+    values.push(denied.state!, "secret-description");
+  } finally {
+    methods.forEach((name, index) => ((console as any)[name] = original[index]));
+  }
+  const text = logged.join("\n");
+  for (const value of values) expect(text.includes(value)).toBe(false);
+  expect(text.includes("/auth/callback?")).toBe(false);
+});
+
+test("replayed callback fails and writes a deny row", async () => {
+  const flow = await signIn(OWNER);
+  expect(flow.callback.location).toBe("/");
+  const sessions = count("SELECT count(*) AS n FROM auth_sessions");
+  const before = denyRows("state_invalid");
+  // Same callback, same browser cookie: the transaction was used up.
+  const replay = await send(flow.callbackPath, { cookies: { [LOGIN_COOKIE]: flow.loginHandle } });
+  expect(replay.res.status).toBe(302);
+  expect(replay.location).toBe("/signin.html?reason=state_invalid");
+  expect(cookieValue(replay.cookies, SESSION_COOKIE)).toBeUndefined();
+  // And without the cookie, which the first callback cleared.
+  const bare = await send(flow.callbackPath);
+  expect(bare.location).toBe("/signin.html?reason=state_invalid");
+  expect(count("SELECT count(*) AS n FROM auth_sessions")).toBe(sessions);
+  expect(denyRows("state_invalid")).toBe(before + 2);
+});
+
+test("callback with another browser's transaction fails", async () => {
+  const browserA = await startSignIn(OWNER);
+  const browserB = await startSignIn(OWNER);
+  const sessions = count("SELECT count(*) AS n FROM auth_sessions");
+  // B's answer from the issuer, presented with A's cookie.
+  const crossed = await send(browserB.callbackPath, { cookies: { [LOGIN_COOKIE]: browserA.loginHandle } });
+  expect(crossed.location).toBe("/signin.html?reason=state_invalid");
+  expect(cookieValue(crossed.cookies, SESSION_COOKIE)).toBeUndefined();
+  expect(count("SELECT count(*) AS n FROM auth_sessions")).toBe(sessions);
+  // A's transaction is used up by that attempt; B's own browser still works.
+  const again = await send(browserA.callbackPath, { cookies: { [LOGIN_COOKIE]: browserA.loginHandle } });
+  expect(again.location).toBe("/signin.html?reason=state_invalid");
+  const own = await send(browserB.callbackPath, { cookies: { [LOGIN_COOKIE]: browserB.loginHandle } });
+  expect(own.location).toBe("/");
+  expect(cookieValue(own.cookies, SESSION_COOKIE)).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  secrets.add(cookieValue(own.cookies, SESSION_COOKIE)!);
+});
+
+test("callback with a transaction from another configuration fails", async () => {
+  const started = await startSignIn(OWNER);
+  const hash = createHash("sha256").update(started.loginHandle).digest("hex");
+  run("UPDATE oidc_login_transactions SET config_fingerprint = ? WHERE handle_hash = ?", "c".repeat(64), hash);
+  const before = denyRows("config_changed");
+  const answer = await send(started.callbackPath, { cookies: { [LOGIN_COOKIE]: started.loginHandle } });
+  expect(answer.location).toBe("/signin.html?reason=config_changed");
+  expect(cookieValue(answer.cookies, SESSION_COOKIE)).toBeUndefined();
+  expect(count("SELECT count(*) AS n FROM oidc_login_transactions WHERE handle_hash = ?", hash)).toBe(0);
+  expect(denyRows("config_changed")).toBe(before + 1);
+
+  // A transaction older than ten minutes is refused the same way.
+  const late = await startSignIn(OWNER);
+  offsetMs += 10 * MINUTE + 1000;
+  const expired = await send(late.callbackPath, { cookies: { [LOGIN_COOKIE]: late.loginHandle } });
+  expect(expired.location).toBe("/signin.html?reason=transaction_expired");
+});
+
+test("disabled user gets no session", async () => {
+  process.env.DECKTERM_TRUSTED_TEAM = "1";
+  const added = await send("/api/users", {
+    method: "POST",
+    cookies: { [SESSION_COOKIE]: ownerHandle },
+    body: { provider: "oidc", objectId: MEMBER.oid, role: "member", email: MEMBER.email },
+  });
+  expect(added.res.status).toBe(200);
+  memberId = added.json.user.id;
+  const first = await signIn(MEMBER);
+  expect(first.callback.location).toBe("/");
+  const disabled = await send("/api/users/" + memberId, {
+    method: "PATCH",
+    cookies: { [SESSION_COOKIE]: ownerHandle },
+    body: { disabled: true },
+  });
+  expect(disabled.res.status).toBe(200);
+  const sessions = count("SELECT count(*) AS n FROM auth_sessions WHERE user_id = ?", memberId);
+  const flow = await signIn(MEMBER);
+  expect(flow.callback.location).toBe("/signin.html?reason=user_disabled");
+  expect(flow.sessionHandle).toBeUndefined();
+  expect(count("SELECT count(*) AS n FROM auth_sessions WHERE user_id = ?", memberId)).toBe(sessions);
+  expect(denyRows("user_disabled")).toBe(1);
+  // Enabled again for the next tests.
+  const enabled = await send("/api/users/" + memberId, {
+    method: "PATCH",
+    cookies: { [SESSION_COOKIE]: ownerHandle },
+    body: { disabled: false },
+  });
+  expect(enabled.res.status).toBe(200);
+});
+
+test("user disabled between resolve and insert gets no session", async () => {
+  const sessions = count("SELECT count(*) AS n FROM auth_sessions WHERE user_id = ?", memberId);
+  raceHook = () => run("UPDATE users SET disabled = 1 WHERE id = ?", memberId);
+  try {
+    const flow = await signIn(MEMBER);
+    expect(flow.callback.location).toBe("/signin.html?reason=user_disabled");
+    expect(flow.sessionHandle).toBeUndefined();
+  } finally {
+    raceHook = () => {};
+    run("UPDATE users SET disabled = 0 WHERE id = ?", memberId);
+  }
+  expect(count("SELECT count(*) AS n FROM auth_sessions WHERE user_id = ?", memberId)).toBe(sessions);
+});
+
+test("identity re-mapped between resolve and insert gets no session", async () => {
+  const sessions = count("SELECT count(*) AS n FROM auth_sessions");
+  raceHook = () =>
+    run("UPDATE auth_identities SET user_id = ? WHERE provider_subject = ?", ownerId, "oid:" + MEMBER.oid);
+  try {
+    const flow = await signIn(MEMBER);
+    expect(flow.callback.location).toBe("/signin.html?reason=identity_changed");
+    expect(flow.sessionHandle).toBeUndefined();
+  } finally {
+    raceHook = () => {};
+    run("UPDATE auth_identities SET user_id = ? WHERE provider_subject = ?", memberId, "oid:" + MEMBER.oid);
+  }
+  expect(count("SELECT count(*) AS n FROM auth_sessions")).toBe(sessions);
+  // Mapped back, the person signs in.
+  expect((await signIn(MEMBER)).callback.location).toBe("/");
+});
+
+test("uninvited person after bootstrap: 403 page with escaped name and object ID, no session row, no user row, audit row without subject", async () => {
+  const before = {
+    users: count("SELECT count(*) AS n FROM users"),
+    identities: count("SELECT count(*) AS n FROM auth_identities"),
+    sessions: count("SELECT count(*) AS n FROM auth_sessions"),
+  };
+  const flow = await signIn(STRANGER, "/index.html");
+  const page = flow.callback;
+  expect(page.res.status).toBe(403);
+  expect(page.res.headers.get("content-type")).toContain("text/html");
+  expect(page.location).toBeNull();
+  expect(page.body).toContain("&lt;img src=x onerror=&quot;alert(1)&quot;&gt; &amp; &#39;Q&#39;");
+  expect(page.body).not.toContain("<img");
+  expect(page.body).toContain('<code id="signin-object-id">' + STRANGER.oid + "</code>");
+  expect(page.body).toContain('data-copy-target="signin-object-id"');
+  expect(page.body).toContain('<script src="/signin.js" defer></script>');
+  expect(page.body).toContain("Send this object ID to the DeckTerm owner, who can add you.");
+  expect(page.body).not.toContain("<script>");
+  expect(page.body).not.toContain(" style=");
+  // No session: the only cookie is the cleared sign-in-in-progress one.
+  expect(flow.sessionHandle).toBeUndefined();
+  expect(page.cookies.map((header) => parseSetCookie(header).name)).toEqual([LOGIN_COOKIE]);
+  expect({
+    users: count("SELECT count(*) AS n FROM users"),
+    identities: count("SELECT count(*) AS n FROM auth_identities"),
+    sessions: count("SELECT count(*) AS n FROM auth_sessions"),
+  }).toEqual(before);
+  const rows = query<Record<string, unknown>>(
+    "SELECT actor_user_id, resource_id, data_json FROM audit_events WHERE action = 'auth.signin' AND reason = 'user_unknown'",
+  );
+  expect(rows).toEqual([{ actor_user_id: null, resource_id: null, data_json: "{}" }]);
+  const audit = JSON.stringify(query("SELECT * FROM audit_events"));
+  for (const value of [STRANGER.oid, STRANGER.email, "Q'", "onerror"]) {
+    expect(audit.includes(value)).toBe(false);
+  }
+});
+
+test("sign-out names the issuer's sign-out address, which returns to /auth/signed-out, a static page", async () => {
+  const flow = await signIn(OWNER);
+  const out = await send("/api/auth/logout", {
+    method: "POST",
+    cookies: { [SESSION_COOKIE]: flow.sessionHandle! },
+  });
+  expect(out.res.status).toBe(200);
+  expect(Object.keys(out.json).sort()).toEqual(["ok", "redirect"]);
+  const redirect = new URL(out.json.redirect);
+  expect(redirect.origin + redirect.pathname).toBe(issuer.endSessionEndpoint);
+  expect([...redirect.searchParams.entries()]).toEqual([
+    ["post_logout_redirect_uri", ORIGIN + "/auth/signed-out"],
+  ]);
+  expect((await send("/api/auth/me", { cookies: { [SESSION_COOKIE]: flow.sessionHandle! } })).res.status).toBe(401);
+
+  const page = await send("/auth/signed-out");
+  expect(page.res.status).toBe(200);
+  expect(page.res.headers.get("content-type")).toContain("text/html");
+  expect(page.body).toContain("You are signed out");
+  expect(page.body).toContain('href="/auth/login"');
+  expect(page.cookies).toEqual([]);
+});
+
+test("the hygiene headers on /auth/login, /auth/callback and /auth/signed-out", async () => {
+  const good = await signIn(OWNER);
+  const responses = [
+    good.login,
+    good.callback,
+    await send("/auth/callback?code=abc&state=def"),
+    await send("/auth/signed-out"),
+    (await signIn(STRANGER)).callback,
+  ];
+  expect(responses.map((answer) => answer.res.status)).toEqual([302, 302, 302, 200, 403]);
+  for (const { res } of responses) {
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("referrer-policy")).toBe("no-referrer");
+  }
+});
+
+test("21st login per address per minute is 429, and the callback has its own count", async () => {
+  for (let i = 0; i < 20; i += 1) expect((await send("/auth/login")).res.status).toBe(302);
+  const refused = await send("/auth/login");
+  expect(refused.res.status).toBe(429);
+  expect(refused.body).toContain("Too many sign-in attempts");
+  expect(refused.res.headers.get("cache-control")).toBe("no-store");
+  expect(refused.res.headers.get("referrer-policy")).toBe("no-referrer");
+  expect(refused.cookies.some((header) => header.startsWith(LOGIN_COOKIE + "=") && !header.startsWith(LOGIN_COOKIE + "=;"))).toBe(false);
+  expect(denyRows("rate_limited")).toBe(1);
+  // Another address is not affected.
+  expect((await send("/auth/login", { peer: "198.51.100.200" })).res.status).toBe(302);
+  for (let i = 0; i < 20; i += 1) expect((await send("/auth/callback")).res.status).toBe(302);
+  expect((await send("/auth/callback")).res.status).toBe(429);
+
+  // Behind the local proxy the rightmost X-Forwarded-For entry counts; the
+  // entries a client can write are never used.
+  process.env.DECKTERM_PUBLISH_MODE = "nginx";
+  try {
+    for (let i = 0; i < 20; i += 1) {
+      const answer = await send("/auth/login", {
+        peer: "127.0.0.1",
+        headers: { "x-forwarded-for": "10.0.0." + i + ", 203.0.113.50" },
+      });
+      expect(answer.res.status).toBe(302);
+    }
+    const proxied = await send("/auth/login", {
+      peer: "127.0.0.1",
+      headers: { "x-forwarded-for": "10.9.9.9, 203.0.113.50" },
+    });
+    expect(proxied.res.status).toBe(429);
+    const neighbour = await send("/auth/login", {
+      peer: "127.0.0.1",
+      headers: { "x-forwarded-for": "203.0.113.51" },
+    });
+    expect(neighbour.res.status).toBe(302);
+  } finally {
+    delete process.env.DECKTERM_PUBLISH_MODE;
+  }
+});
+
+test("deny audit rows are capped per address, then one auth.signin.suppressed row for the minute", async () => {
+  // A first request reports what earlier tests held back.
+  await send("/auth/callback", { peer: "198.51.100.1" });
+  const rows = () => count("SELECT count(*) AS n FROM audit_events WHERE action = 'auth.signin' AND decision = 'deny'");
+  const suppressedRows = () =>
+    query<{ data_json: string }>(
+      "SELECT data_json FROM audit_events WHERE action = 'auth.signin.suppressed' ORDER BY created_at",
+    ).map((row) => JSON.parse(row.data_json));
+  const before = rows();
+  const reported = suppressedRows().length;
+  for (let i = 0; i < 9; i += 1) {
+    expect((await send("/auth/callback")).location).toBe("/signin.html?reason=state_invalid");
+  }
+  expect(rows()).toBe(before + 5);
+  expect(suppressedRows().length).toBe(reported);
+  offsetMs += MINUTE + 1000;
+  await send("/auth/login", { peer: "198.51.100.2" });
+  expect(suppressedRows().slice(reported)).toEqual([{ suppressed: 4 }]);
+});
+
+test("the 1,000 transaction cap answers 503 and writes nothing", async () => {
+  const db = openDb();
+  try {
+    const now = clockNow();
+    const existing = count("SELECT count(*) AS n FROM oidc_login_transactions WHERE expires_at > ?", now.getTime());
+    const value = (n: number) => ("v" + n).padEnd(43, "x");
+    // One outer transaction only to make the thousand writes quick.
+    db.transaction(() => {
+      for (let n = existing; n < LOGIN_TRANSACTION_CAP; n += 1) {
+        const made = createLoginTransaction(db, {
+          transaction: { state: value(n), nonce: value(n), codeVerifier: value(n) },
+          fingerprint,
+          now,
+        });
+        if (!made.ok) throw new Error("could not fill the table: " + made.reason);
+      }
+    })();
+  } finally {
+    db.close();
+  }
+  const rows = count("SELECT count(*) AS n FROM oidc_login_transactions");
+  const audit = count("SELECT count(*) AS n FROM audit_events");
+  const answer = await send("/auth/login");
+  expect(answer.res.status).toBe(503);
+  expect(answer.body).toContain("Sign-in is busy");
+  expect(answer.cookies).toEqual([]);
+  expect(count("SELECT count(*) AS n FROM oidc_login_transactions")).toBe(rows);
+  expect(rows).toBe(LOGIN_TRANSACTION_CAP);
+  expect(count("SELECT count(*) AS n FROM audit_events")).toBe(audit);
+  run("DELETE FROM oidc_login_transactions");
+});
+
+test("no token, code or key material in any response body, cookie or audit row", async () => {
+  // One more full sign-in, so the issuer's tokens exist.
+  await signIn(OWNER);
+  for (const token of issuer.issuedIdTokens) secrets.add(token);
+  const keyBody = privateKeyPem
+    .split("\n")
+    .filter((line) => line && !line.startsWith("-----"))
+    .join("");
+  const material = [...secrets, ...issuer.issuedIdTokens, bootstrapToken, fingerprint, keyBody.slice(0, 40), "PRIVATE KEY"];
+  const handleLike = /^[A-Za-z0-9_-]{43}$/;
+  expect(answers.length).toBeGreaterThan(50);
+  for (const answer of answers) {
+    for (const secret of material) expect(answer.body.includes(secret)).toBe(false);
+    for (const header of answer.cookies) {
+      // A Set-Cookie carries only a fresh handle or nothing.
+      const cookie = parseSetCookie(header);
+      expect(cookie.value === "" || handleLike.test(cookie.value)).toBe(true);
+      for (const secret of [...issuer.issuedIdTokens, bootstrapToken, fingerprint, keyBody.slice(0, 40)]) {
+        expect(header.includes(secret)).toBe(false);
+      }
+    }
+    // Only the redirect to the issuer carries state and nonce; no other
+    // address the server answers holds a code, state or token.
+    if (answer.location && !answer.location.startsWith(issuer.authorizationEndpoint)) {
+      for (const secret of material) expect(answer.location.includes(secret)).toBe(false);
+    }
+  }
+  const auditText = JSON.stringify(query("SELECT * FROM audit_events"));
+  for (const secret of material) expect(auditText.includes(secret)).toBe(false);
+});
