@@ -10,49 +10,84 @@ The repository now uses:
 
 Production is deployed from GitHub Actions into immutable release directories. It does not run from a mutable live checkout.
 
-## Current server layout
+## Server layout
+
+DeckTerm runs as an ordinary account on the server (the service account), not as
+root. Everything lives under that account's home folder (`~`):
 
 ```text
-/home/deploy/apps/deckterm/
-├── incoming/
-├── prod/
-│   ├── current -> /home/deploy/apps/deckterm/prod/releases/<sha>
-│   ├── previous -> /home/deploy/apps/deckterm/prod/releases/<sha>
-│   ├── releases/
-│   └── shared/
+~/apps/deckterm/
+├── releases/<release-id>/   one folder per installed version, never changed after install
+├── current -> releases/<release-id>    the version the service runs
+├── previous -> releases/<release-id>   the version before it, for rollback
 └── shared/
-    └── prod.env
+    ├── .env                 the settings file (mode 0600), kept across upgrades
+    ├── install.json         written by the installer: version, ports, unit name, publish mode, tmux path
+    └── schema-contracts/    one small JSON file per release
+~/.deckterm/                 the state folder: database, setup token file, tmux sockets
 ```
 
-`prod.env` is the shared production environment file. It should include `PORT=4173`.
-Release schema contracts are stored under `prod/shared/schema-contracts/`; they are inert
-JSON snapshots used to decide whether an older release can safely ignore a newer schema.
+The schema contracts are inert JSON snapshots used to decide whether an older
+release can safely ignore a newer database schema (rollback).
 
-## Production service
+The owner's first production server predates this layout: Deploy Main reaches it
+through the `DEPLOY_ROOT` repository variable (see below), and its units were
+installed by hand.
 
-The production systemd units are:
+## The service unit
 
-- `deckterm.service` — the backend and web UI
-- `deckterm-tmux.service` — the tmux server that holds terminal sessions
+DeckTerm runs as a systemd **user** unit: it belongs to the service account's own
+systemd (`systemctl --user`), so installing and restarting it needs no root. The
+release driver and the rollback script restart it with `systemctl --user` too.
 
-Both run from:
+The unit is `deploy/systemd/deckterm.service`. Every path in it starts with
+`%h`, systemd's placeholder for the account's home folder, so the file is copied
+as it is and never edited:
 
-- working directory: `/home/deploy/apps/deckterm/prod/current`
-- environment file: `/home/deploy/apps/deckterm/shared/prod.env`
+```bash
+mkdir -p ~/.config/systemd/user
+cp ~/apps/deckterm/current/deploy/systemd/deckterm.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable deckterm.service
+```
 
-The template is `deploy/systemd/deckterm-prod.service.example`. Two lines in it
-are load-bearing for persistent sessions and must survive local edits:
-`KillMode=process` (tmux outlives a restart) and the `Environment=PATH=` line
-(agent CLIs in `~/.local/bin`). Pair it with
-`deploy/needrestart/deckterm.conf` so unattended upgrades never restart the
-unit — see `docs/install-dedicated-server.md` §4b.
+A user unit normally stops when its account logs out. To keep it running and to
+start it at boot, an administrator enables "lingering" for the account once:
+`sudo loginctl enable-linger <service account>`.
 
-`KillMode=process` and the tmux unit below are belt and braces, and both
-are worth having: the unit keeps the server out of the backend's control
-group in the first place, while `KillMode=process` protects a host that has
-not adopted the unit yet.
+Two lines in the unit are load-bearing for persistent sessions:
+`KillMode=process` (the tmux server and its shells outlive a restart of the
+service) and the `Environment=PATH=` line (the agent command-line tools in
+`~/.local/bin`). Pair the unit with `deploy/needrestart/deckterm.conf` so
+unattended upgrades never restart it — see `docs/install-dedicated-server.md`
+§4b. The Setup panel's wizard shows this same file.
 
-## The tmux server runs in its own unit
+### Hardening
+
+systemd's `NoNewPrivileges=true` stops the service and everything it starts from
+ever gaining privileges. The shipped unit leaves it out on purpose: every shell
+DeckTerm starts inherits it, so `sudo` and other setuid programs would fail
+inside terminals, and per-user isolation reaches its root helper through `sudo`.
+On a server without per-user accounts, where nobody needs `sudo` in a terminal,
+add it with a drop-in file instead of editing the unit. Create
+`~/.config/systemd/user/deckterm.service.d/hardening.conf` with:
+
+```ini
+[Service]
+NoNewPrivileges=true
+```
+
+Then run `systemctl --user daemon-reload` and
+`systemctl --user restart deckterm.service`.
+
+Per-user isolation does not work with this setting: the service could no longer
+start any shell.
+
+`KillMode=process` and the optional tmux unit below are belt and braces: the
+tmux unit keeps the tmux server out of the backend's control group in the first
+place, while `KillMode=process` protects a host that does not use it.
+
+## The tmux server can run in its own unit
 
 Terminal sessions live in a tmux server. If that server is started implicitly by
 the backend — which is what happens the first time a terminal is created — tmux
@@ -68,18 +103,27 @@ eighteen minutes into an unattended job. The backend's shutdown line says
 
 `deckterm-tmux.service` puts the server in its own control group, so restarting,
 redeploying or crashing the backend leaves sessions alone. Stopping the tmux unit
-is what ends them, which is the point.
+is what ends them, which is the point. It is optional and not installed by
+default; `KillMode=process` in `deckterm.service` already keeps sessions alive
+across ordinary restarts.
 
 ### Installing it
 
+It is a user unit too, with `%h` paths, so it is copied as it is. A small
+drop-in file tells `deckterm.service` to start after it, without editing the
+main unit:
+
 ```bash
-sudo cp deploy/systemd/deckterm-tmux.service.example \
-        /etc/systemd/system/deckterm-tmux.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now deckterm-tmux.service
+cp ~/apps/deckterm/current/deploy/systemd/deckterm-tmux.service.example \
+   ~/.config/systemd/user/deckterm-tmux.service
+mkdir -p ~/.config/systemd/user/deckterm.service.d
+printf '[Unit]\nWants=deckterm-tmux.service\nAfter=deckterm-tmux.service\n' \
+  > ~/.config/systemd/user/deckterm.service.d/tmux-unit.conf
+systemctl --user daemon-reload
+systemctl --user enable --now deckterm-tmux.service
 ```
 
-Then add to `prod.env`:
+Then add to the settings file (`shared/.env`):
 
 ```
 TMUX_REQUIRE_EXTERNAL_SERVER=1
@@ -90,8 +134,8 @@ not running it fails terminal creation with a message naming the unit, instead o
 silently recreating the original problem. Leave it unset for local checkouts,
 where no unit is installed and the implicit start is what you want.
 
-`deckterm.service` gains `Wants=`/`After=deckterm-tmux.service`. `Wants=` rather
-than `Requires=` so a broken tmux server does not take the web UI down with it.
+The drop-in uses `Wants=` rather than `Requires=` so a broken tmux server does
+not take the web UI down with it.
 
 ### Migrating a running box
 
@@ -105,7 +149,7 @@ once the session is gone — on close, or at the latest on the next startup.
 
 `ExecStart` runs `backend/tmux-server-launch.ts`, which computes the socket path
 with `getTmuxSocketPath()` and `resolveTmuxSessionNamespace()` — the same
-functions the backend uses — from the same `prod.env`.
+functions the backend uses — from the same settings file.
 
 Do not replace it with a literal `tmux -S /path/... start-server`. Without a
 namespace the backend falls back to `p<PORT>`, not to `default`, so a hardcoded
@@ -135,9 +179,19 @@ The cost is that both keep an old library mapped until restarted deliberately.
 
 ## State backups
 
-Daily local state-backup unit templates live under `ops/systemd/`. Production uses
-`deckterm-backup.{service,timer}` and development uses the separate
-`deckterm-backup-dev.{service,timer}` pair. They are not installed by deployment.
+A host set up by the installer uses the user-unit pair
+`deploy/systemd/deckterm-backup.{service,timer}`: `%h` paths, a private umask
+(`UMask=0077`), the verified backup wrapper `scripts/backup-state.sh` of the
+current release, once a day, and a missed day is caught up at the next start.
+Copy both files unchanged to `~/.config/systemd/user/`, then run
+`systemctl --user daemon-reload` and
+`systemctl --user enable --now deckterm-backup.timer`. The state folder in
+`deckterm-backup.service` must match `DECKTERM_STATE_DIR` in the settings file.
+
+The files under `ops/systemd/` describe the owner's current production host:
+production uses `deckterm-backup.{service,timer}` and development uses the
+separate `deckterm-backup-dev.{service,timer}` pair. None of them is installed by
+deployment.
 
 ## GitHub configuration
 

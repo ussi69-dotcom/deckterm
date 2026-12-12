@@ -1,0 +1,16 @@
+# Daily state backup for a host set up by the installer, as a user service.
+# Copy unchanged to ~/.config/systemd/user/ together with deckterm-backup.timer;
+# %h is systemd's placeholder for the home folder of the account that runs
+# DeckTerm. DECKTERM_STATE_DIR below must match the one in the settings file.
+[Unit]
+Description=Create and verify a DeckTerm state backup
+ConditionPathIsDirectory=%h/.deckterm
+ConditionPathExists=%h/.deckterm/deckterm.db
+
+[Service]
+Type=oneshot
+UMask=0077
+Environment=DECKTERM_STATE_DIR=%h/.deckterm
+Environment=DECKTERM_BACKUP_KEEP=7
+ExecStart=%h/apps/deckterm/current/scripts/backup-state.sh
+NoNewPrivileges=true

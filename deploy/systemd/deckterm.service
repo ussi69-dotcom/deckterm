@@ -1,0 +1,29 @@
+# DeckTerm as a user service. Copy this file unchanged to
+# ~/.config/systemd/user/deckterm.service of the account that runs DeckTerm;
+# %h is systemd's placeholder for that account's home folder.
+#
+# KillMode=process is deliberate: terminal sessions live in a tmux server that
+# DeckTerm starts as its child, and only this setting lets that tmux server and
+# its shells outlive a restart of the service.
+[Unit]
+Description=DeckTerm browser terminal workspace
+
+[Service]
+Type=simple
+WorkingDirectory=%h/apps/deckterm/current
+EnvironmentFile=%h/apps/deckterm/shared/.env
+# ~/.local/bin holds the agent command-line tools (claude, codex) that the
+# Setup panel looks for; without it they are reported as unavailable.
+Environment=PATH=%h/.local/bin:%h/.bun/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.bun/bin/bun run start
+Restart=on-failure
+RestartSec=3
+KillMode=process
+TimeoutStopSec=10
+# NoNewPrivileges is left out on purpose: every shell DeckTerm starts inherits
+# it (sudo and other setuid programs would fail inside terminals), and per-user
+# isolation reaches its root helper through sudo. A server that uses neither
+# can add it in a drop-in file, as the README's "Hardening" section shows.
+
+[Install]
+WantedBy=default.target

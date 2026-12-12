@@ -158,7 +158,7 @@ max. pro task runs, až po UX. Plán noci: `docs/plans/2026-06-10-overnight-qol-
   `docs/plans/2026-08-26-fresh-install-parity.md`):** tyhle opravy žily jen v konfiguraci
   OVH boxu (ručně editované unity, drop-iny) — první čistá instalace (dedikace) je
   všechny znovu objevila. Teď jsou v produktu: shipnutá
-  unita `deploy/systemd/deckterm-prod.service.example` má `KillMode=process` + PATH,
+  unita (dnes `deploy/systemd/deckterm.service`, user unit s `%h`) má `KillMode=process` + PATH,
   `deploy/needrestart/deckterm.conf`, `backend/service-lifecycle.ts` (startup `[lifecycle]`
   warning + Setup Doctor checky KillMode/needrestart/home root), terminál bez cwd startuje
   v prvním povoleném rootu, tlačítko „Finish setup" volá `POST /api/bootstrap`, doctor čte

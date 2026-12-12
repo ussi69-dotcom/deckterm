@@ -1,4 +1,4 @@
-import { constants } from "node:fs";
+import { constants, readFileSync } from "node:fs";
 import { access, readFile, stat } from "node:fs/promises";
 import { delimiter, join, resolve } from "node:path";
 import {
@@ -907,28 +907,32 @@ function buildWizardEnv({
   return `${lines.join("\n")}\n`;
 }
 
-function buildSystemdSnippet({
-  cwd,
-  envFile,
-}: {
-  cwd: string;
-  envFile: string;
-}) {
-  return `[Unit]
-Description=DeckTerm
-After=network-online.target
+// The wizard shows the shipped unit template as it is (installer plan,
+// slice 6), read from this release's own tree, never from the working folder.
+const SYSTEMD_UNIT_TEMPLATE = "deploy/systemd/deckterm.service";
+const SYSTEMD_UNIT_TEMPLATE_PATH = resolve(
+  import.meta.dir,
+  "..",
+  SYSTEMD_UNIT_TEMPLATE,
+);
 
-[Service]
-Type=simple
-WorkingDirectory=${cwd}
-EnvironmentFile=${envFile}
-ExecStart=${process.env.HOME || "/home/deploy"}/.bun/bin/bun run start
-Restart=on-failure
-RestartSec=3
+/** The unit template's text, or, when it cannot be read, one comment line
+ *  that names the file (no host path), so the wizard still says where it is. */
+export function readSystemdUnitTemplate(
+  path: string = SYSTEMD_UNIT_TEMPLATE_PATH,
+): string {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return `# The unit template ${SYSTEMD_UNIT_TEMPLATE} could not be read from this release; copy that file from the release folder to ~/.config/systemd/user/deckterm.service.\n`;
+  }
+}
 
-[Install]
-WantedBy=default.target
-`;
+let systemdUnitSnippet: string | undefined;
+
+function buildSystemdSnippet() {
+  systemdUnitSnippet ??= readSystemdUnitTemplate();
+  return systemdUnitSnippet;
 }
 
 function buildCloudflaredSnippet(config: DoctorConfig, publicOrigin?: string) {
@@ -1086,15 +1090,11 @@ function buildWizardRemediations({
 function buildSetupWizard({
   config,
   env,
-  cwd,
-  envFile,
   requestedProfile,
   publicOrigin,
 }: {
   config: DoctorConfig;
   env: NodeJS.ProcessEnv;
-  cwd: string;
-  envFile: string;
   requestedProfile?: string;
   publicOrigin?: string;
 }): SetupWizardPlan {
@@ -1103,7 +1103,7 @@ function buildSetupWizard({
     : config.publishMode;
   const snippets: SetupWizardPlan["snippets"] = {
     env: buildWizardEnv({ config, env, profile, publicOrigin }),
-    systemd: buildSystemdSnippet({ cwd, envFile }),
+    systemd: buildSystemdSnippet(),
     firewall: buildFirewallSnippet(),
   };
 
@@ -1364,8 +1364,6 @@ export async function runOnboardingDoctor(
     wizard: buildSetupWizard({
       config,
       env,
-      cwd,
-      envFile,
       requestedProfile: options.profile,
       publicOrigin: requestContext.publicOrigin,
     }),
