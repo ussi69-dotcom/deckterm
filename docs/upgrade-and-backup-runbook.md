@@ -256,6 +256,29 @@ Other startup refusals you may hit and their levers: `legacy_bypass_conflict` (u
 the grant review via the Users admin view / `/api/users` per B3 §1.6), `cloudflare-tunnel`
 on a non-loopback bind (bind loopback or switch to `cloudflare-access`).
 
+### The one-time setup token (before any owner exists)
+
+A new server has no owner. Until someone becomes the owner, DeckTerm keeps a one-time token in
+`$DECKTERM_STATE_DIR/bootstrap-token` (mode 0600, in the 0700 state folder); whoever pastes it into
+DeckTerm's setup card becomes the first owner. The rules:
+
+- The token works for one hour after it is written (`DECKTERM_BOOTSTRAP_TOKEN_TTL_MS` changes this).
+- While no owner exists, DeckTerm replaces a missing or expired token when it starts, and the
+  start-up log says where the file is and until when it is valid:
+  `[setup] first owner not created yet: open <origin> and paste the token from <path> (valid until <time>)`.
+  The log never contains the token itself.
+- `bun scripts/setup-token.ts`, run in DeckTerm's folder as the service account with the service's
+  `DECKTERM_STATE_DIR`, writes a new token at once and prints the file and its expiry. It prints the
+  token only with `--show` and only when its output is a terminal. The previous token stops working.
+  While a server runs, the command replaces the file only when that server keeps a token file (token
+  mode); otherwise it asks for a restart.
+- With `DECKTERM_BOOTSTRAP_ADMIN_EMAIL` set, no token is used: the named account finishes setup
+  with one click, and the command refuses.
+- Once an owner exists, no token is written and the command refuses. A lost owner is recovered
+  only by the manual procedure above. No web page or API creates, shows or extends a token.
+- A token file that other accounts can read, or a link or folder at its path, is refused (the
+  server does not start); delete it and start DeckTerm again.
+
 ## 7. Retention interplay (B6)
 
 The retention scheduler prunes only `terminal_events` and ended `terminal_sessions` past
