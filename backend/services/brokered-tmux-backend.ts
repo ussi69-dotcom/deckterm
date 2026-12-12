@@ -468,6 +468,29 @@ export class BrokeredTmuxBackend implements TerminalBackend {
       .filter((name) => !prefix || name.startsWith(`${prefix}_`));
   }
 
+  /**
+   * Isolation plan slice I7: every session of this account's tmux server
+   * with its creation time and the server's pid, read as the mapped account
+   * with the fixed SESSION_CREATED_FORMAT (the same request slice I6 sends
+   * after new-session). The raw answer, or null when the broker refused or
+   * did not answer within timeoutMs. Start-up adoption reads it only after
+   * verify-server proved the server, and parses it itself.
+   */
+  async listSessionsWithCreated(
+    timeoutMs = SESSION_CREATED_TIMEOUT_MS,
+  ): Promise<string | null> {
+    try {
+      const res = await this.control(
+        "deckterm_probe_listsessions",
+        ["list-sessions", "-F", SESSION_CREATED_FORMAT],
+        timeoutMs,
+      );
+      return res.code === 0 ? res.stdout : null;
+    } catch {
+      return null;
+    }
+  }
+
   async sessionExists(sessionName: string): Promise<boolean> {
     const res = await this.control(sessionName, [
       "has-session",

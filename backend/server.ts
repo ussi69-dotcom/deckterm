@@ -154,6 +154,20 @@ import {
 import { supportsLinkedView as supportsTerminalLinkedView } from "./terminal-capabilities";
 import { isPrimarySessionHandle } from "./services/session-handles";
 import { runWithDeadline } from "./services/startup-deadline";
+import {
+  ADOPTED_REASON,
+  decideBeforeServer,
+  decideFromServer,
+  parseAdoptionSessionList,
+  type AdoptionAccount,
+  type AdoptionBinding,
+  type AdoptionDecision,
+  type AdoptionExec,
+  type AdoptionMapping,
+  type AdoptionServer,
+  type AdoptionSessionList,
+  type AdoptionUser,
+} from "./services/isolation-adoption";
 import { RawTerminalBackend } from "./services/raw-terminal-backend";
 import {
   sanitizeTerminalEnv,
@@ -322,6 +336,7 @@ import {
   provisionProjectRoot,
   reactivateOsMapping,
   recordBrokeredSessionBinding,
+  getBrokeredSessionBinding,
   recordIsolationDeny,
   recordOsMappingRoot,
   revokeRootUseGrant,
@@ -340,6 +355,8 @@ import {
   brokerKill,
   brokerUidIdle,
   brokerExec,
+  brokerSpeaksServerProof,
+  brokerVerifyServer,
   buildBrokerArgv,
   enforceBrokerHandshake,
   hashReleaseBrokerFiles,
@@ -1438,49 +1455,18 @@ export async function reconcileSessionsOnStartup(
       exec_kind: "legacy" | "brokered" | null;
       os_uid: number | null;
     }[];
-    // B2 (§4.4.3, Codex #8 + integrated-review #3/#6): under isolation, END
-    // EVERY pre-existing active session rather than adopt any of them. Brokered
-    // sessions live on a per-uid broker socket the shared tmux backend can't
-    // see, and a legacy row would otherwise be resurrected on the service
-    // account. Recovering brokered sessions across a restart is deferred (needs
-    // per-uid backend rebuild + broker-side liveness); ending them is the safe
-    // B2 behavior — the session is simply recreated. This closes both the
-    // "uid-only mapping match" and "misrouted brokered recovery" gaps at once.
+    // Isolation plan slice I7 (design 5.4): under isolation no row is ended
+    // wholesale any more and no scope is stopped just because the server
+    // restarted. Each row is judged by the adoption decision: a session that
+    // passes every check (brokered, bound at creation, same person, same
+    // mapping, same account, the broker's own server, the same tmux session)
+    // is kept and attached in the background; every other row is ended with
+    // one audit reason, a scope is stopped only for a revocation reason, and a
+    // row the broker cannot tell about is left active. A legacy row is never
+    // resurrected under isolation, and nothing here asks the shared tmux
+    // server (B2 §4.4.3, Codex #8 + integrated-review #3/#6 still hold).
     if (isOsIsolationEnabled(process.env)) {
-      const orphanUids = new Set<number>();
-      for (const session of activeSessions) {
-        markTerminalSessionEnded(db, session.id);
-        fixed++;
-        if (session.exec_kind === "brokered" && session.os_uid != null) {
-          orphanUids.add(session.os_uid);
-        }
-        writeAuditEvent(db, {
-          actorUserId: session.actor_user_id,
-          action: "session.reconcile_denied",
-          resourceType: "terminal",
-          resourceId: session.id,
-          decision: "deny",
-          reason: "isolation_reconcile_end_all",
-          data: { execKind: session.exec_kind, osUid: session.os_uid },
-        });
-      }
-      // Stop each orphaned per-uid tmux-server scope (integrated-review
-      // residual #3): brokered tmux servers survive a service restart
-      // (KillMode=process), so ending the DB rows alone would leave shells
-      // running until a later suspend/delete. Reap them now.
-      for (const uid of orphanUids) {
-        try {
-          await brokerKill({ tmuxServerUid: uid });
-        } catch (err) {
-          debug(`[reconciliation] brokerKill tmux-server ${uid} failed`, err);
-        }
-      }
-      if (fixed > 0) {
-        console.log(
-          `[reconciliation] Ended ${fixed} pre-existing session(s) under OS isolation (reaped ${orphanUids.size} broker server scope(s))`,
-        );
-      }
-      return fixed;
+      return await reconcileIsolatedSessionsOnStartup(db, activeSessions);
     }
     for (const session of activeSessions) {
       const sessionName = buildTmuxSessionName({
@@ -1771,6 +1757,11 @@ async function restoreRecordedTmuxSessionNow(
     namespace: TMUX_SESSION_NAMESPACE,
     terminalId: id,
   });
+  // Isolation plan slice I7: under isolation no row is probed or attached
+  // through the shared tmux server; the adoption decision judges it.
+  if (isOsIsolationEnabled(process.env)) {
+    return restoreIsolatedSessionNow(state, recordedSession, sessionName);
+  }
   const liveness = await tmuxSessionLiveness(sessionName);
   if (liveness === "unknown") {
     // Not proof the session ended: keep the row, try again on the next ask.
@@ -1791,6 +1782,549 @@ async function restoreRecordedTmuxSessionNow(
   if (getTerminalSession(state.db, id)?.status !== "active") return null;
 
   return attachRecordedTmuxSession(state, recordedSession, sessionName);
+}
+
+// ---------------------------------------------------------------------------
+// Isolation plan slice I7 (design docs/plans/2026-12-12-isolation-survives-
+// restart-design.md, sections 5.4 and 5.5): under isolation a recorded
+// session is given back after a restart only when the pure decision in
+// services/isolation-adoption.ts adopts it; every other row is ended with one
+// audit reason, or left alone when the broker cannot tell. A brokered row is
+// never probed or attached through the shared tmux server.
+// ---------------------------------------------------------------------------
+
+/** One terminal_sessions row as reconcile reads it. */
+type IsolationRecordedRow = {
+  id: string;
+  actor_user_id: string | null;
+  exec_kind: "legacy" | "brokered" | null;
+  os_uid: number | null;
+};
+
+type JudgedIsolationRow = {
+  row: IsolationRecordedRow;
+  sessionName: string;
+  decision: AdoptionDecision;
+};
+
+/** Broker calls of the adoption step run this many at a time. */
+const ADOPTION_CONCURRENCY = 4;
+/** The bound of each list-sessions read of the adoption step. */
+const ADOPTION_LIST_TIMEOUT_MS = 5_000;
+
+/** Ids whose adoption start-up already audited: the background attach that
+ *  follows does not write a second row for the same adoption. */
+const adoptionAuditedAtStartup = new Set<string>();
+
+async function mapWithLimit<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let next = 0;
+  const workers = Array.from(
+    { length: Math.min(limit, items.length) },
+    async () => {
+      while (next < items.length) {
+        const index = next++;
+        results[index] = await fn(items[index]);
+      }
+    },
+  );
+  await Promise.all(workers);
+  return results;
+}
+
+function readAdoptionMapping(db: Database, userId: string): AdoptionMapping {
+  const mapping = getOsMapping(db, userId);
+  const updatedAt = getOsMappingVersion(db, userId);
+  if (!mapping || updatedAt === null) return null;
+  return {
+    osUsername: mapping.osUsername,
+    osUid: mapping.osUid,
+    osGid: mapping.osGid,
+    status: mapping.status,
+    updatedAt,
+  };
+}
+
+function readAdoptionBinding(db: Database, terminalId: string): AdoptionBinding {
+  const binding = getBrokeredSessionBinding(db, terminalId);
+  if (!binding) return null;
+  return {
+    userId: binding.userId,
+    osUsername: binding.osUsername,
+    osUid: binding.osUid,
+    osGid: binding.osGid,
+    mappingUpdatedAt: binding.mappingUpdatedAt,
+    tmuxSessionName: binding.tmuxSessionName,
+    tmuxSessionCreated: binding.tmuxSessionCreated,
+  };
+}
+
+/** The live account probe resolveExecutionContext runs before every spawn:
+ *  the same facts, the same protected paths and the same policy. */
+function probeAdoptionAccount(osUsername: string): AdoptionAccount {
+  const stateDir =
+    process.env.DECKTERM_STATE_DIR ||
+    `${process.env.HOME || "/home/deploy"}/.deckterm`;
+  return {
+    facts: gatherOsAccountFacts(
+      osUsername,
+      osMappingProtectedPathsFor(stateDir),
+    ),
+    policy: resolveEligibilityPolicy(process.env),
+  };
+}
+
+/**
+ * The broker's proof for one account and, only when the server is proven,
+ * that account's session list read as the account. No request is sent to a
+ * broker whose start-up handshake did not report protocol 3 (the answer is
+ * then "no usable answer": unknown). verify-server has its own 5-second
+ * bound, the list ADOPTION_LIST_TIMEOUT_MS.
+ */
+async function readAdoptionServerFacts(exec: AdoptionExec): Promise<{
+  server: AdoptionServer;
+  sessions: AdoptionSessionList | null;
+}> {
+  if (!brokerSpeaksServerProof(brokerHandshakeAtStartup?.report.protocol ?? null)) {
+    return { server: null, sessions: null };
+  }
+  let facts: Awaited<ReturnType<typeof brokerVerifyServer>> = null;
+  try {
+    facts = await brokerVerifyServer(exec.uid);
+  } catch {
+    facts = null;
+  }
+  if (!facts) return { server: null, sessions: null };
+  const server: AdoptionServer = {
+    scopeActive: facts.scopeActive,
+    serverProven: facts.serverProven,
+    listenerPid: facts.listenerPid,
+  };
+  if (!facts.scopeActive || facts.serverProven !== true) {
+    return { server, sessions: null };
+  }
+  const stdout = await brokeredTmuxCache
+    .get(exec)
+    .listSessionsWithCreated(ADOPTION_LIST_TIMEOUT_MS);
+  return {
+    server,
+    sessions: stdout === null ? null : parseAdoptionSessionList(stdout),
+  };
+}
+
+/**
+ * Judges recorded rows. Facts are gathered once per person (user, mapping,
+ * account probe) and once per account (verify-server, session list), and an
+ * account's facts decide only rows recorded, bound and mapped to that same
+ * account (decideBeforeServer requires all three to agree).
+ */
+async function judgeIsolatedRows(
+  db: Database,
+  rows: IsolationRecordedRow[],
+): Promise<JudgedIsolationRow[]> {
+  const people = new Map<
+    string,
+    { user: AdoptionUser; mapping: AdoptionMapping; account: AdoptionAccount | null }
+  >();
+  const personFacts = (userId: string | null) => {
+    if (!userId) return { user: null, mapping: null, account: null };
+    let found = people.get(userId);
+    if (!found) {
+      const user = getFoundationUserById(db, userId);
+      const mapping = readAdoptionMapping(db, userId);
+      found = {
+        user: user ? { disabled: user.disabled } : null,
+        mapping,
+        account:
+          user && !user.disabled && mapping?.status === "active"
+            ? probeAdoptionAccount(mapping.osUsername)
+            : null,
+      };
+      people.set(userId, found);
+    }
+    return found;
+  };
+
+  const judged: JudgedIsolationRow[] = rows.map((row) => {
+    const sessionName = buildTmuxSessionName({
+      namespace: TMUX_SESSION_NAMESPACE,
+      terminalId: row.id,
+    });
+    const person = personFacts(row.actor_user_id);
+    const decision = decideBeforeServer({
+      row: {
+        id: row.id,
+        actorUserId: row.actor_user_id,
+        execKind: row.exec_kind,
+        osUid: row.os_uid,
+      },
+      expectedSessionName: sessionName,
+      user: person.user,
+      mapping: person.mapping,
+      account: person.account,
+      binding:
+        row.exec_kind === "brokered" ? readAdoptionBinding(db, row.id) : null,
+    });
+    return { row, sessionName, decision };
+  });
+
+  const accounts = new Map<string, AdoptionExec>();
+  for (const item of judged) {
+    if (item.decision.kind !== "verify") continue;
+    const exec = item.decision.exec;
+    accounts.set(`${exec.uid}:${exec.gid}:${exec.osUsername}`, exec);
+  }
+  const serverFacts = new Map<
+    string,
+    { server: AdoptionServer; sessions: AdoptionSessionList | null }
+  >();
+  await mapWithLimit([...accounts.entries()], ADOPTION_CONCURRENCY, async ([key, exec]) => {
+    serverFacts.set(key, await readAdoptionServerFacts(exec));
+  });
+
+  for (const item of judged) {
+    if (item.decision.kind !== "verify") continue;
+    const exec = item.decision.exec;
+    const facts = serverFacts.get(`${exec.uid}:${exec.gid}:${exec.osUsername}`);
+    const binding = readAdoptionBinding(db, item.row.id);
+    item.decision =
+      facts && binding?.tmuxSessionCreated != null
+        ? decideFromServer({
+            exec,
+            expectedSessionName: item.sessionName,
+            bindingCreated: binding.tmuxSessionCreated,
+            server: facts.server,
+            sessions: facts.sessions,
+          })
+        : { kind: "unknown", detail: "facts_missing" };
+  }
+  return judged;
+}
+
+type AppliedIsolationDecisions = {
+  ended: number;
+  adopted: Array<{ id: string; exec: AdoptionExec }>;
+  unknown: number;
+};
+
+/**
+ * Carries out judged decisions. "end": the row is marked ended with one
+ * `session.reconcile_denied` audit row naming the reason. "revoke": once per
+ * person, the mapping is suspended first when the decision says so (drift, as
+ * the resolver does), then the person's revocation path runs (killUserSessions:
+ * the scope of the mapping's own uid is stopped under that uid's lock, and each
+ * row is ended with a `terminal.revoked` row naming the reason only once the
+ * stop is proven). "adopt": one `session.reconcile_adopted` allow row unless
+ * start-up already wrote it. "unknown": nothing is written. Sessions to kill
+ * (rows made before the upgrade, replaced sessions) are killed in the
+ * background as the mapped account. `stillWanted` turns false when start-up
+ * stopped waiting; nothing more is applied then.
+ */
+async function applyIsolationDecisions(
+  db: Database,
+  judged: JudgedIsolationRow[],
+  stillWanted: () => boolean = () => true,
+): Promise<AppliedIsolationDecisions> {
+  const result: AppliedIsolationDecisions = { ended: 0, adopted: [], unknown: 0 };
+  const revocations = new Map<
+    string,
+    { reason: string; suspendReason: string | null; ids: string[] }
+  >();
+  const kills: Array<{ userId: string; exec: AdoptionExec; sessionName: string }> = [];
+  for (const { row, sessionName, decision } of judged) {
+    if (!stillWanted()) break;
+    if (decision.kind === "unknown" || decision.kind === "verify") {
+      result.unknown++;
+      console.warn(
+        `[reconciliation] isolation: session ${row.id} is unknown (${decision.kind === "unknown" ? decision.detail : "not_verified"}); leaving the row active and unattached`,
+      );
+      continue;
+    }
+    if (decision.kind === "adopt") {
+      if (!adoptionAuditedAtStartup.delete(row.id)) {
+        writeAuditEvent(db, {
+          actorUserId: row.actor_user_id,
+          action: "session.reconcile_adopted",
+          resourceType: "terminal",
+          resourceId: row.id,
+          decision: "allow",
+          reason: ADOPTED_REASON,
+          data: { osUid: decision.exec.uid, sessionName },
+        });
+      }
+      result.adopted.push({ id: row.id, exec: decision.exec });
+      continue;
+    }
+    if (decision.effect === "revoke" && row.actor_user_id) {
+      const entry = revocations.get(row.actor_user_id);
+      if (entry) entry.ids.push(row.id);
+      else {
+        revocations.set(row.actor_user_id, {
+          reason: decision.reason,
+          suspendReason: decision.suspendReason,
+          ids: [row.id],
+        });
+      }
+      continue;
+    }
+    markTerminalSessionEnded(db, row.id);
+    result.ended++;
+    writeAuditEvent(db, {
+      actorUserId: row.actor_user_id,
+      action: "session.reconcile_denied",
+      resourceType: "terminal",
+      resourceId: row.id,
+      decision: "deny",
+      reason: decision.reason,
+      data: {
+        execKind: row.exec_kind,
+        osUid: row.os_uid,
+        detail: decision.detail,
+      },
+    });
+    if (
+      decision.effect === "end_and_kill_session" &&
+      decision.exec &&
+      row.actor_user_id
+    ) {
+      kills.push({ userId: row.actor_user_id, exec: decision.exec, sessionName });
+    }
+  }
+
+  // One revocation per person; different people run side by side (each
+  // scope stop takes its own account's lock inside killUserSessions).
+  await mapWithLimit(
+    [...revocations.entries()],
+    ADOPTION_CONCURRENCY,
+    async ([userId, revocation]) => {
+      if (!stillWanted()) return;
+      if (revocation.suspendReason) {
+        suspendOsMapping(db, { userId, reason: revocation.suspendReason });
+      }
+      await killUserSessions(userId, revocation.reason);
+      for (const id of revocation.ids) {
+        if (getTerminalSession(db, id)?.status === "ended") result.ended++;
+      }
+    },
+  );
+
+  if (kills.length > 0) killAdoptionSessionsInBackground(db, kills);
+  return result;
+}
+
+/**
+ * Kills tmux sessions whose rows were just ended (made before the upgrade,
+ * or replaced), one by one as the mapped account, through that account's own
+ * backend, never as a scope stop. Each kill runs only if the person's mapping
+ * still names exactly that account; a failure is logged and left alone.
+ */
+function killAdoptionSessionsInBackground(
+  db: Database,
+  kills: Array<{ userId: string; exec: AdoptionExec; sessionName: string }>,
+): void {
+  void mapWithLimit(kills, ADOPTION_CONCURRENCY, async (kill) => {
+    const mapping = readAdoptionMapping(db, kill.userId);
+    if (
+      !mapping ||
+      mapping.status !== "active" ||
+      mapping.osUid !== kill.exec.uid ||
+      mapping.osGid !== kill.exec.gid ||
+      mapping.osUsername !== kill.exec.osUsername
+    ) {
+      return;
+    }
+    try {
+      await brokeredTmuxCache.get(kill.exec).kill(kill.sessionName);
+    } catch (err) {
+      console.warn(
+        `[reconciliation] isolation: could not kill tmux session ${kill.sessionName} of uid ${kill.exec.uid}:`,
+        err instanceof Error ? err.message : err,
+      );
+    }
+  }).catch((err) =>
+    console.error("[reconciliation] isolation: session kills failed:", err),
+  );
+}
+
+/**
+ * The isolation branch of reconcileSessionsOnStartup. The whole step runs
+ * inside STARTUP_TMUX_TIMEOUT_MS: when it runs out, nothing more is applied,
+ * the remaining rows stay active and are judged again when next opened, and
+ * the port opens. Adopted sessions are attached in the background (at most
+ * ADOPTION_CONCURRENCY at a time), so the port never waits for an attach.
+ */
+async function reconcileIsolatedSessionsOnStartup(
+  db: Database,
+  rows: IsolationRecordedRow[],
+): Promise<number> {
+  let wanted = true;
+  const outcome = await runWithDeadline(async () => {
+    const judged = await judgeIsolatedRows(db, rows);
+    return applyIsolationDecisions(db, judged, () => wanted);
+  }, STARTUP_TMUX_TIMEOUT_MS);
+  if (!outcome.ok) {
+    wanted = false;
+    console.error(
+      outcome.timedOut
+        ? `[reconciliation] isolation: no decision within ${STARTUP_TMUX_TIMEOUT_MS} ms (slow broker?); starting without it. Sessions not judged yet stay active and are judged when next opened.`
+        : `[reconciliation] isolation: start-up adoption failed; sessions not judged yet stay active and are judged when next opened:`,
+      outcome.timedOut ? "" : outcome.error,
+    );
+    return 0;
+  }
+  const { ended, adopted, unknown } = outcome.value;
+  for (const { id } of adopted) adoptionAuditedAtStartup.add(id);
+  if (rows.length > 0) {
+    console.log(
+      `[reconciliation] isolation: adopted ${adopted.length}, ended ${ended}, left ${unknown} unknown of ${rows.length} recorded session(s)`,
+    );
+  }
+  attachAdoptedSessionsInBackground(adopted.map((item) => item.id));
+  return ended;
+}
+
+/** Attaches adopted sessions after start-up, through the single-flight
+ *  restore (whose brokered branch judges the row again). Not awaited. */
+function attachAdoptedSessionsInBackground(ids: string[]): void {
+  if (ids.length === 0) return;
+  void (async () => {
+    const state = await getFoundationState();
+    await mapWithLimit(ids, ADOPTION_CONCURRENCY, async (id) => {
+      if (shutdownInProgress || terminals.has(id)) return;
+      const recorded = getTerminalSession(state.db, id);
+      if (!recorded || recorded.status !== "active") return;
+      await restoreRecordedTmuxSessionSafely(state, recorded);
+    });
+  })().catch((err) =>
+    console.error("[reconciliation] isolation: background attach failed:", err),
+  );
+}
+
+/**
+ * The brokered branch of restoreRecordedTmuxSessionNow: the row is judged
+ * again (the same decision as start-up), and only an adopted row is
+ * attached, through the per-user backend of the account the mapping names.
+ */
+async function restoreIsolatedSessionNow(
+  state: FoundationState,
+  recordedSession: RecordedTerminalSession,
+  sessionName: string,
+): Promise<Terminal | null> {
+  const id = recordedSession.id;
+  const [judged] = await judgeIsolatedRows(state.db, [
+    {
+      id,
+      actor_user_id: recordedSession.actorUserId,
+      exec_kind: recordedSession.execKind,
+      os_uid: recordedSession.osUid,
+    },
+  ]);
+  const decision = judged.decision;
+  if (decision.kind === "unknown" || decision.kind === "verify") {
+    warnTmuxLivenessUnknown(id, sessionName);
+    return null;
+  }
+  tmuxLivenessUnknownWarnedAt.delete(id);
+  // Re-check after the broker calls: another path may have attached the id
+  // or ended the row meanwhile.
+  const raced = terminals.get(id);
+  if (raced) return raced;
+  if (getTerminalSession(state.db, id)?.status !== "active") return null;
+  const applied = await applyIsolationDecisions(state.db, [judged]);
+  if (decision.kind !== "adopt" || applied.adopted.length !== 1) {
+    forgetTmuxReattach(id);
+    return null;
+  }
+  // Hardening H1-4: the attach counts as a brokered create in flight of its
+  // person, so a revocation that starts now waits for it and then finds the
+  // registered terminal. Checked again once counted: a revocation that
+  // began before has already disabled the person or changed the mapping.
+  const ownerId = recordedSession.actorUserId ?? "";
+  const release = beginBrokeredCreate(ownerId);
+  try {
+    const mapping = readAdoptionMapping(state.db, ownerId);
+    if (
+      getFoundationUserById(state.db, ownerId)?.disabled !== false ||
+      mapping?.status !== "active" ||
+      mapping.osUid !== decision.exec.uid ||
+      mapping.osGid !== decision.exec.gid ||
+      mapping.osUsername !== decision.exec.osUsername ||
+      getTerminalSession(state.db, id)?.status !== "active"
+    ) {
+      return null;
+    }
+    return await attachRecordedBrokeredSession(
+      state,
+      recordedSession,
+      sessionName,
+      decision.exec,
+    );
+  } finally {
+    release();
+  }
+}
+
+/**
+ * attachRecordedTmuxSession for an adopted brokered session: every tmux
+ * question goes to the account's own backend, never the shared server.
+ */
+async function attachRecordedBrokeredSession(
+  state: FoundationState,
+  recordedSession: RecordedTerminalSession,
+  sessionName: string,
+  exec: BrokeredExecContext,
+): Promise<Terminal> {
+  const backend = brokeredTmuxCache.get(exec);
+  const ownerId = recordedSession.actorUserId || "unknown";
+  const ownerEmail = resolveRecoveredOwnerEmail(
+    state,
+    recordedSession.actorUserId,
+  );
+  const { cwd, cols, rows, panePid, paneCurrentCommand } =
+    await backend.getSessionInfo(sessionName);
+  const paneCapture = await backend.capture(sessionName);
+  const processTree = panePid > 0 ? await getProcessTreeArgs(panePid) : [];
+  const recoveredRuntimeState = inferTmuxRuntimeState({
+    paneCurrentCommand,
+    processTree,
+    capture: paneCapture,
+    previousCapture: "",
+    previousState: {
+      running: false,
+      lastExitCode: null,
+      agentName: null,
+      agentState: null,
+    },
+    hasUserPrompted: true,
+  });
+
+  const raced = terminals.get(recordedSession.id);
+  if (raced) return raced;
+
+  const restoredTerminal = await createManagedTerminal({
+    id: recordedSession.id,
+    cwd: recordedSession.cwd || cwd || "/",
+    attachCwd: cwd || undefined,
+    cols,
+    rows,
+    ownerId,
+    ownerEmail,
+    sessionName,
+    initialRuntimeState: recoveredRuntimeState,
+    initialLastExitCode: recoveredRuntimeState.lastExitCode,
+    initialScrollback: paneCapture,
+    exec,
+  });
+  restoredTerminal.hadSocketConnection = true;
+  restoredTerminal.terminationScheduledAt =
+    recordedSession.terminationScheduledAt
+      ? parseSessionTimestamp(recordedSession.terminationScheduledAt)
+      : undefined;
+  return restoredTerminal;
 }
 
 // Pipe-log hand-off across a detach. When an attach client dies while its

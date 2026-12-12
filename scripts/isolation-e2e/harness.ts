@@ -198,10 +198,12 @@ export class Harness {
     state.db.close();
   }
 
-  /** Spawn the SUT in the given mode; resolves once healthy. */
-  async boot(mode: BootMode): Promise<SutHandle> {
+  /** Spawn the SUT in the given mode; resolves once healthy. `port` is
+   *  given only by restart(), which keeps the port (and so the tmux session
+   *  namespace, which follows the port) the way a service restart does. */
+  async boot(mode: BootMode, port?: number): Promise<SutHandle> {
     if (this.sut) await this.stop();
-    const port = await findFreePort();
+    port ??= await findFreePort();
     const logPath = join(this.tmpRoot, `sut-${mode}-${port}.log`);
 
     const common: Record<string, string> = {
@@ -289,14 +291,20 @@ export class Harness {
 
   /**
    * Stop the SUT with SIGTERM and start it again in the same mode on the same
-   * state folder, as a service restart does. The per-user tmux servers live in
-   * their own systemd scopes, outside this child process.
+   * state folder and the same port, as a service restart does. The per-user
+   * tmux servers live in their own systemd scopes, outside this child process.
+   * `whileStopped` runs between the stop and the start (isolation plan slice
+   * I7: changes "while DeckTerm was stopped" are written then, with writeDb).
    */
-  async restart(): Promise<SutHandle> {
+  async restart(
+    whileStopped?: () => void | Promise<void>,
+  ): Promise<SutHandle> {
     if (!this.lastMode) throw new Error("SUT was never booted");
     const mode = this.lastMode;
+    const port = this.sut?.port;
     await this.stop();
-    return this.boot(mode);
+    if (whileStopped) await whileStopped();
+    return this.boot(mode, port);
   }
 
   /**
@@ -527,6 +535,34 @@ export class Harness {
           `SELECT * FROM audit_events WHERE ${where} ORDER BY created_at DESC`,
         )
         .all(...(params as never[])) as Array<Record<string, unknown>>;
+    } finally {
+      db.close();
+    }
+  }
+
+  /** Read rows from the SUT's sqlite DB (read-only). */
+  readDb(sql: string, ...params: unknown[]): Array<Record<string, unknown>> {
+    const { Database } = require("bun:sqlite") as typeof import("bun:sqlite");
+    const db = new Database(join(this.stateDir, "deckterm.db"), {
+      readonly: true,
+    });
+    try {
+      return db.query(sql).all(...(params as never[])) as Array<
+        Record<string, unknown>
+      >;
+    } finally {
+      db.close();
+    }
+  }
+
+  /** Write to the SUT's sqlite DB. Only while the SUT is stopped (inside a
+   *  restart's whileStopped), as an administrator would edit it offline. */
+  writeDb(sql: string, ...params: unknown[]): void {
+    if (this.sut) throw new Error("writeDb: stop the SUT first");
+    const { Database } = require("bun:sqlite") as typeof import("bun:sqlite");
+    const db = new Database(join(this.stateDir, "deckterm.db"));
+    try {
+      db.query(sql).run(...(params as never[]));
     } finally {
       db.close();
     }
