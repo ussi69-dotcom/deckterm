@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { syncTmuxSessionClients } from "../tmux-client-size";
@@ -87,6 +87,51 @@ test("listing sessions, pruning logs and preparing an attach are bounded", async
   );
   expect(attach).toMatchObject({ settled: true, ok: false });
 });
+
+/**
+ * A tmux that answers every call at once, except the pipe question
+ * (display-message ... #{pane_pipe} ...), which fails as told. Every call is
+ * written to a file, so a test can see whether pipe-pane was ever called.
+ */
+async function tmuxFailingPipeQuestion(
+  pipeQuestion: "exit 1" | "say nothing",
+): Promise<{ dir: string; env: Record<string, string>; calls: string }> {
+  const dir = await mkdtemp(join(tmpdir(), "dk-pipeq-"));
+  roots.push(dir);
+  const bin = join(dir, "bin");
+  const calls = join(dir, "calls");
+  await Bun.write(join(bin, ".keep"), "");
+  await writeFile(calls, "");
+  const answer = pipeQuestion === "exit 1" ? "exit 1" : "exit 0";
+  await writeFile(
+    join(bin, "tmux"),
+    `#!/bin/sh\necho "$*" >> '${calls}'\ncase "$*" in\n  *pane_pipe*) ${answer} ;;\nesac\nexit 0\n`,
+  );
+  await chmod(join(bin, "tmux"), 0o755);
+  return { dir, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: dir }, calls };
+}
+
+for (const pipeQuestion of ["exit 1", "say nothing"] as const) {
+  test(`a pipe question that fails (${pipeQuestion}) rejects the attach and never arms or closes a pipe`, async () => {
+    const { dir, env, calls } = await tmuxFailingPipeQuestion(pipeQuestion);
+    const b = backend(dir, env);
+    const attach = await settlesWithin(
+      5_000,
+      b.attach("deckterm_noans_p", { cols: 80, rows: 24, cwd: dir } as any),
+    );
+    expect(attach).toMatchObject({ settled: true, ok: false });
+    if (attach.settled && !attach.ok) {
+      expect((attach.error as Error).message).toContain("tmux did not report the pipe state");
+    }
+    const said = await readFile(calls, "utf8");
+    // The question was asked, and nothing after it touched the pipe.
+    expect(said).toContain("pane_pipe");
+    expect(said).not.toContain("pipe-pane");
+    expect(said).not.toContain("attach-session");
+    // No log file was made for it either.
+    expect(await Bun.file(join(dir, "pipes", "deckterm_noans_p.log")).exists()).toBe(false);
+  });
+}
 
 test("the client-size sync gives up on a server that does not answer", async () => {
   const { dir, env } = await silentTmux();

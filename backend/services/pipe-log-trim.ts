@@ -16,18 +16,29 @@
 //   the current end and never rewrites an earlier byte;
 // - a punched hole frees the disk blocks of a range but keeps every offset and
 //   the file's size; reading a hole gives zeros;
-// - the range freed ends at or below the lowest offset any reader of that file
-//   holds (live handles and the offsets kept across a detach), so no reader
-//   ever reads a freed byte, and no offset has to move.
+// - the range freed ends at or below the offset of every LIVE reader of that
+//   file (a terminal attached in this server, whose offset the pump advances
+//   every 2 s), so a live reader never reads a freed byte;
+// - a HELD offset (one kept across a detach until the terminal is attached
+//   again, which may never happen) protects only the newest half ceiling: a
+//   held offset further back would pin the log and let a flood fill the disk.
+//   When the freed range ends above a held offset, the caller is told the end
+//   (onFree) BEFORE the punch starts and raises that held offset to the end,
+//   so a re-attach resumes after the hole, never inside it;
+// - the readers' offsets are asked for after the file was measured and right
+//   before fallocate is started, with no await in between, so a reader that
+//   attaches while the trimmer runs is counted.
 //
-// So nothing is lost or read twice, a reader that resumes from a stored offset
-// reads the bytes it would have read before, and readPipeDelta's rule "a file
-// shorter than the offset starts again at 0" never fires because the size never
-// shrinks. A log no reader in this server follows (a session nothing is
-// attached to) is never read from its start again: the next attach starts at
-// the end of the file. Of such a log the newest half ceiling is kept.
+// So no live reader loses or re-reads a byte, no offset of a live reader moves,
+// and readPipeDelta's rule "a file shorter than the offset starts again at 0"
+// never fires because the size never shrinks. A detached reader whose held
+// offset was raised skips the output it had not read yet. A log nobody reads
+// (a session nothing is attached to) is never read from its start again: the
+// next attach starts at the end of the file. Of such a log the newest half
+// ceiling is kept. Only regular files are touched: a symbolic link or anything
+// else in the pipe folder is left alone.
 
-import { stat } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 
 /** Freed ranges end on a whole block (the file system's usual 4 KiB). */
 export const PIPE_LOG_BLOCK_BYTES = 4096;
@@ -38,23 +49,27 @@ const PUNCH_TIMEOUT_MS = 5_000;
 /**
  * Where to free a log up to, or null when nothing needs freeing: the log holds
  * no more than ceilingBytes on disk, or nothing below the lowest reader is left.
+ * readerOffsets are the live readers (each counts as it is); heldOffsets are
+ * offsets kept across a detach, which count only down to the newest half
+ * ceiling (size - ceilingBytes / 2), the same floor a log nobody reads gets.
  */
 export function pipeLogTrimEnd({
   size,
   allocatedBytes,
   readerOffsets,
+  heldOffsets = [],
   ceilingBytes,
 }: {
   size: number;
   allocatedBytes: number;
   readerOffsets: readonly number[];
+  heldOffsets?: readonly number[];
   ceilingBytes: number;
 }): number | null {
   if (allocatedBytes <= ceilingBytes) return null;
-  const keepFrom =
-    readerOffsets.length > 0
-      ? Math.min(...readerOffsets)
-      : size - Math.floor(ceilingBytes / 2);
+  const floor = size - Math.floor(ceilingBytes / 2);
+  const counted = [...readerOffsets, ...heldOffsets.map((offset) => Math.max(offset, floor))];
+  const keepFrom = counted.length > 0 ? Math.min(...counted) : floor;
   const end =
     Math.floor(Math.min(Math.max(keepFrom, 0), size) / PIPE_LOG_BLOCK_BYTES) *
     PIPE_LOG_BLOCK_BYTES;
@@ -101,14 +116,36 @@ async function punchHole(
   return { result: "failed", said: said.trim() };
 }
 
+/** The readers of one log, as they are at the moment of asking. */
+export type PipeLogReaders = {
+  /** Offsets of handles attached now; the pump advances them. */
+  live: readonly number[];
+  /** Offsets kept across a detach for a later re-attach. */
+  held: readonly number[];
+};
+
 export function createPipeLogTrimmer({
   ceilingBytes,
+  readersOf,
+  onFree = () => {},
   fallocatePath = Bun.which("fallocate", { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" }) ??
     "fallocate",
   onUnsupported = () => {},
   onFailed = () => {},
 }: {
   ceilingBytes: number;
+  /**
+   * The readers of a log. Called synchronously right before fallocate is
+   * started, so it must read the current state, not a copy made earlier.
+   */
+  readersOf: (path: string) => PipeLogReaders;
+  /**
+   * Called synchronously with the end of the range about to be freed, before
+   * fallocate starts: a held offset below it must be raised to it. If the
+   * punch then fails the raised offset stays; that reader skips output it had
+   * not read, and nothing is ever read from a hole.
+   */
+  onFree?: (path: string, end: number) => void;
   fallocatePath?: string;
   /** Called once: this machine cannot free part of a file. */
   onUnsupported?: (why: string) => void;
@@ -119,24 +156,32 @@ export function createPipeLogTrimmer({
   const freedTo = new Map<string, number>();
   let unsupported = false;
 
-  async function trimOne(path: string, readerOffsets: readonly number[]): Promise<PipeLogTrimOutcome> {
+  async function trimOne(path: string): Promise<PipeLogTrimOutcome> {
     if (unsupported) return { path, outcome: "unsupported" };
     let info;
     try {
-      info = await stat(path);
+      // lstat: a symbolic link is not followed, so only the log itself is
+      // ever punched.
+      info = await lstat(path);
     } catch {
       freedTo.delete(path);
       return { path, outcome: "unchanged" };
     }
+    if (!info.isFile()) return { path, outcome: "unchanged" };
+    // From here to the start of fallocate there is no await: a reader that
+    // attached while the file was measured is in this answer.
+    const readers = readersOf(path);
     const end = pipeLogTrimEnd({
       size: info.size,
       allocatedBytes: info.blocks * 512,
-      readerOffsets,
+      readerOffsets: readers.live,
+      heldOffsets: readers.held,
       ceilingBytes,
     });
     if (end === null || end <= (freedTo.get(path) ?? 0)) {
       return { path, outcome: "unchanged" };
     }
+    onFree(path, end);
     const punched = await punchHole(fallocatePath, path, end);
     if (punched.result === "unsupported") {
       unsupported = true;
@@ -153,13 +198,11 @@ export function createPipeLogTrimmer({
 
   return {
     /** Frees what every reader has read, for each log over its ceiling. */
-    async run(
-      files: ReadonlyArray<{ path: string; readerOffsets: readonly number[] }>,
-    ): Promise<PipeLogTrimOutcome[]> {
-      const seen = new Set(files.map((file) => file.path));
+    async run(paths: readonly string[]): Promise<PipeLogTrimOutcome[]> {
+      const seen = new Set(paths);
       for (const path of freedTo.keys()) if (!seen.has(path)) freedTo.delete(path);
       const outcomes: PipeLogTrimOutcome[] = [];
-      for (const file of files) outcomes.push(await trimOne(file.path, file.readerOffsets));
+      for (const path of paths) outcomes.push(await trimOne(path));
       return outcomes;
     },
   };

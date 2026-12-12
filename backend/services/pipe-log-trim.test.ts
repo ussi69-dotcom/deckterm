@@ -1,10 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, open, rm, stat } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, open, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TmuxTerminalBackend } from "./tmux-terminal-backend";
 import {
   PIPE_LOG_BLOCK_BYTES,
+  type PipeLogReaders,
   createPipeLogTrimmer,
   pipeLogTrimEnd,
 } from "./pipe-log-trim";
@@ -27,6 +29,9 @@ const roots: string[] = [];
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
+
+/** No reader of any log. */
+const noReaders = (): PipeLogReaders => ({ live: [], held: [] });
 
 async function tempDir(): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "dk-pipe-"));
@@ -120,8 +125,11 @@ test("a flooded log stays under its ceiling on disk while the reader gets every 
   await Bun.write(path, "");
   const writer = startWriter(path);
   const ceiling = 256 * 1024;
-  const trimmer = createPipeLogTrimmer({ ceilingBytes: ceiling });
   let offset = 0;
+  const trimmer = createPipeLogTrimmer({
+    ceilingBytes: ceiling,
+    readersOf: () => ({ live: [offset], held: [] }),
+  });
   let expected = "";
   let received = "";
   let maxAllocated = 0;
@@ -133,7 +141,7 @@ test("a flooded log stays under its ceiling on disk while the reader gets every 
       const delta = await backend.readPipeDelta(path, offset);
       received += delta.chunk;
       offset = delta.offset;
-      await trimmer.run([{ path, readerOffsets: [offset] }]);
+      await trimmer.run([path]);
       maxAllocated = Math.max(maxAllocated, await allocatedBytes(path));
     }
     // Writing goes on after the trims: new bytes land at the end.
@@ -187,12 +195,16 @@ test("bytes appended while the server reads and trims are neither lost nor read 
     writerDone = true;
   });
   const ceiling = 64 * 1024;
-  const trimmer = createPipeLogTrimmer({ ceilingBytes: ceiling });
   let live = 0;
   let received = "";
-  // A second handle detaches part way (its offset is stored, as
-  // rememberTmuxPipeResume does) and re-attaches later from that offset.
+  // A second attached handle stops reading part way (a live reader far
+  // behind; its offset stays where it stopped) and reads on later from that
+  // offset. A live reader is always honoured, however far behind.
   let stored: number | null = null;
+  const trimmer = createPipeLogTrimmer({
+    ceilingBytes: ceiling,
+    readersOf: () => ({ live: stored === null ? [live] : [live, stored], held: [] }),
+  });
   let freedWhileWriting = 0;
   let rounds = 0;
   while (true) {
@@ -201,8 +213,7 @@ test("bytes appended while the server reads and trims are neither lost nor read 
     received += delta.chunk;
     live = delta.offset;
     if (stored === null && live > 1_000_000) stored = live;
-    const readers = stored === null ? [live] : [live, stored];
-    for (const outcome of await trimmer.run([{ path, readerOffsets: readers }])) {
+    for (const outcome of await trimmer.run([path])) {
       if (outcome.outcome === "freed" && !finished) freedWhileWriting++;
     }
     rounds++;
@@ -215,7 +226,7 @@ test("bytes appended while the server reads and trims are neither lost nor read 
   // Trims really ran while the writer was appending.
   expect(freedWhileWriting).toBeGreaterThan(0);
   expect(rounds).toBeGreaterThan(2);
-  // The stored offset is still valid: the re-attached handle reads exactly
+  // The stored offset is still valid: the handle reading on reads exactly
   // the bytes from there on, nothing freed, nothing shifted.
   expect(stored).not.toBeNull();
   const resumed = await backend.readPipeDelta(path, stored!);
@@ -232,26 +243,35 @@ test("a reader resuming from a stored offset still reads the original bytes", as
   await Bun.write(path, "");
   const writer = startWriter(path);
   const ceiling = 128 * 1024;
-  const trimmer = createPipeLogTrimmer({ ceilingBytes: ceiling });
   let expected = "";
   let live = 0;
+  let behind: number[] = [];
+  const trimmer = createPipeLogTrimmer({
+    ceilingBytes: ceiling,
+    readersOf: () => ({ live: [live, ...behind], held: [] }),
+  });
   try {
     for (let i = 0; i < 8; i++) {
       const text = piece(i, 64 * 1024);
       await writer.write(text);
       expected += text;
     }
-    // A detached handle stored its offset here (the pipe resume hand-off);
-    // the live handle has read everything since.
+    // A second handle stopped reading here and reads on later from this
+    // stored offset; the first handle has read everything since. Both are
+    // attached (live readers), and a live reader is honoured however far
+    // behind. (An offset HELD across a detach is honoured only inside the
+    // newest half ceiling: see the held-offset tests below.)
     const stored = 300_000;
+    behind = [stored];
     live = (await backend.readPipeDelta(path, 0)).offset;
-    await trimmer.run([{ path, readerOffsets: [live, stored] }]);
+    await trimmer.run([path]);
     // Something was freed, but not past the stored offset.
     expect((await readRange(path, 0, 4096)).every((byte) => byte === 0)).toBe(true);
     const resumed = await backend.readPipeDelta(path, stored);
     expect(resumed.chunk === expected.slice(stored)).toBe(true);
     // Once that reader is gone the rest can go too.
-    await trimmer.run([{ path, readerOffsets: [live] }]);
+    behind = [];
+    await trimmer.run([path]);
     expect(await allocatedBytes(path)).toBeLessThanOrEqual(PIPE_LOG_BLOCK_BYTES * 2);
   } finally {
     await writer.stop();
@@ -264,7 +284,7 @@ test("a log no reader in this process follows keeps only its newest part", async
   await Bun.write(path, "");
   const writer = startWriter(path);
   const ceiling = 128 * 1024;
-  const trimmer = createPipeLogTrimmer({ ceilingBytes: ceiling });
+  const trimmer = createPipeLogTrimmer({ ceilingBytes: ceiling, readersOf: noReaders });
   let expected = "";
   try {
     for (let i = 0; i < 6; i++) {
@@ -275,7 +295,7 @@ test("a log no reader in this process follows keeps only its newest part", async
   } finally {
     await writer.stop();
   }
-  const outcomes = await trimmer.run([{ path, readerOffsets: [] }]);
+  const outcomes = await trimmer.run([path]);
   expect(outcomes).toEqual([{ path, outcome: "freed", freedTo: Math.floor((expected.length - ceiling / 2) / PIPE_LOG_BLOCK_BYTES) * PIPE_LOG_BLOCK_BYTES }]);
   const size = (await stat(path)).size;
   expect(size).toBe(expected.length);
@@ -283,26 +303,128 @@ test("a log no reader in this process follows keeps only its newest part", async
   expect((await readRange(path, keptFrom, size)).toString() === expected.slice(keptFrom)).toBe(true);
   expect(await allocatedBytes(path)).toBeLessThanOrEqual(ceiling / 2 + 2 * PIPE_LOG_BLOCK_BYTES);
   // The same point is not punched again on the next tick.
-  expect(await trimmer.run([{ path, readerOffsets: [] }])).toEqual([{ path, outcome: "unchanged" }]);
+  expect(await trimmer.run([path])).toEqual([{ path, outcome: "unchanged" }]);
 });
 
 test("a missing file or a missing fallocate is reported, never thrown", async () => {
   const dir = await tempDir();
   const gone = join(dir, "deckterm_pipetrim_gone.log");
-  const trimmer = createPipeLogTrimmer({ ceilingBytes: 4096 });
-  expect(await trimmer.run([{ path: gone, readerOffsets: [] }])).toEqual([{ path: gone, outcome: "unchanged" }]);
+  const trimmer = createPipeLogTrimmer({ ceilingBytes: 4096, readersOf: noReaders });
+  expect(await trimmer.run([gone])).toEqual([{ path: gone, outcome: "unchanged" }]);
 
   const path = join(dir, "deckterm_pipetrim_d.log");
   await Bun.write(path, "y".repeat(64 * 1024));
   const unsupported: string[] = [];
   const noTool = createPipeLogTrimmer({
     ceilingBytes: 4096,
+    readersOf: noReaders,
     fallocatePath: join(dir, "no-such-fallocate"),
     onUnsupported: (why) => unsupported.push(why),
   });
-  expect(await noTool.run([{ path, readerOffsets: [] }])).toEqual([{ path, outcome: "unsupported" }]);
+  expect(await noTool.run([path])).toEqual([{ path, outcome: "unsupported" }]);
   // Said once, then the trimmer stops trying.
-  expect(await noTool.run([{ path, readerOffsets: [] }])).toEqual([{ path, outcome: "unsupported" }]);
+  expect(await noTool.run([path])).toEqual([{ path, outcome: "unsupported" }]);
   expect(unsupported).toHaveLength(1);
   expect((await stat(path)).size).toBe(64 * 1024);
+});
+
+/** A stand-in for fallocate that only notes that it was started. */
+async function fakeFallocate(dir: string): Promise<{ path: string; marker: string }> {
+  const path = join(dir, "fake-fallocate");
+  const marker = join(dir, "fallocate-ran");
+  await writeFile(path, `#!/bin/sh\necho ran >> '${marker}'\nexit 0\n`);
+  await chmod(path, 0o755);
+  return { path, marker };
+}
+
+async function exists(path: string): Promise<boolean> {
+  return stat(path).then(
+    () => true,
+    () => false,
+  );
+}
+
+test("held offsets count only down to the newest half ceiling; live offsets always count", () => {
+  const ceiling = 1024 * 1024;
+  const size = 3_000_000;
+  const floorEnd = Math.floor((size - ceiling / 2) / PIPE_LOG_BLOCK_BYTES) * PIPE_LOG_BLOCK_BYTES;
+  const base = { size, allocatedBytes: size, ceilingBytes: ceiling };
+  // A held offset far behind does not pin the log: the end is the floor.
+  expect(pipeLogTrimEnd({ ...base, readerOffsets: [], heldOffsets: [100] })).toBe(floorEnd);
+  expect(pipeLogTrimEnd({ ...base, readerOffsets: [2_999_000], heldOffsets: [100] })).toBe(floorEnd);
+  // A held offset inside the newest half ceiling is honoured.
+  expect(pipeLogTrimEnd({ ...base, readerOffsets: [2_999_000], heldOffsets: [2_700_001] })).toBe(
+    Math.floor(2_700_001 / PIPE_LOG_BLOCK_BYTES) * PIPE_LOG_BLOCK_BYTES,
+  );
+  // A live offset is honoured however far behind, held offsets or not.
+  expect(pipeLogTrimEnd({ ...base, readerOffsets: [100_000], heldOffsets: [100] })).toBe(
+    Math.floor(100_000 / PIPE_LOG_BLOCK_BYTES) * PIPE_LOG_BLOCK_BYTES,
+  );
+  expect(pipeLogTrimEnd({ ...base, readerOffsets: [100], heldOffsets: [] })).toBeNull();
+});
+
+test("a symbolic link or a folder in the pipe folder is never punched", async () => {
+  const dir = await tempDir();
+  const target = join(dir, "big-file");
+  await Bun.write(target, "y".repeat(512 * 1024));
+  const link = join(dir, "deckterm_pipetrim_link.log");
+  await symlink(target, link);
+  const folder = join(dir, "deckterm_pipetrim_folder.log");
+  await mkdir(folder);
+  const fake = await fakeFallocate(dir);
+  const trimmer = createPipeLogTrimmer({
+    ceilingBytes: 64 * 1024,
+    readersOf: noReaders,
+    fallocatePath: fake.path,
+  });
+  expect(await trimmer.run([link, folder])).toEqual([
+    { path: link, outcome: "unchanged" },
+    { path: folder, outcome: "unchanged" },
+  ]);
+  expect(await exists(fake.marker)).toBe(false);
+  expect(await allocatedBytes(target)).toBeGreaterThanOrEqual(512 * 1024);
+});
+
+test("a reader that attaches while the trimmer runs is honoured", async () => {
+  const dir = await tempDir();
+  const path = join(dir, "deckterm_pipetrim_late.log");
+  const content = piece(0, 6 * 64 * 1024);
+  await Bun.write(path, content);
+  let readers: PipeLogReaders = { live: [], held: [] };
+  const trimmer = createPipeLogTrimmer({ ceilingBytes: 128 * 1024, readersOf: () => readers });
+  // run() has started (it is measuring the file) when a reader attaches at
+  // an offset far below what a log nobody reads would keep.
+  const running = trimmer.run([path]);
+  const late = 100_000;
+  readers = { live: [late], held: [] };
+  const [outcome] = await running;
+  expect(outcome).toEqual({ path, outcome: "freed", freedTo: Math.floor(late / PIPE_LOG_BLOCK_BYTES) * PIPE_LOG_BLOCK_BYTES });
+  expect((outcome as { freedTo: number }).freedTo).toBeLessThanOrEqual(late);
+  expect((await readRange(path, late, content.length)).toString() === content.slice(late)).toBe(true);
+});
+
+test("a held offset far behind is raised to the freed end before the punch starts", async () => {
+  const dir = await tempDir();
+  const path = join(dir, "deckterm_pipetrim_held.log");
+  const size = 6 * 64 * 1024;
+  await Bun.write(path, piece(0, size));
+  const ceiling = 128 * 1024;
+  const fake = await fakeFallocate(dir);
+  let held = [10];
+  const calls: Array<{ path: string; end: number; punchStarted: boolean }> = [];
+  const trimmer = createPipeLogTrimmer({
+    ceilingBytes: ceiling,
+    readersOf: () => ({ live: [], held }),
+    fallocatePath: fake.path,
+    onFree: (freedPath, end) => {
+      calls.push({ path: freedPath, end, punchStarted: existsSync(fake.marker) });
+      // What the server does: raise every held offset below the end.
+      held = held.map((offset) => Math.max(offset, end));
+    },
+  });
+  const floorEnd = Math.floor((size - ceiling / 2) / PIPE_LOG_BLOCK_BYTES) * PIPE_LOG_BLOCK_BYTES;
+  expect(await trimmer.run([path])).toEqual([{ path, outcome: "freed", freedTo: floorEnd }]);
+  expect(calls).toEqual([{ path, end: floorEnd, punchStarted: false }]);
+  expect(await exists(fake.marker)).toBe(true);
+  expect(held).toEqual([floorEnd]);
 });

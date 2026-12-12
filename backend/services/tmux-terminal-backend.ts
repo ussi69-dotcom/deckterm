@@ -1036,6 +1036,16 @@ export class TmuxTerminalBackend implements TerminalBackend {
       "display-message pane_pipe",
     );
     const [pipeState = "", noPipe = ""] = check.stdout.trim().split(" ");
+    // A failed question (an exit code other than 0, or a program that could
+    // not be started and so said nothing) is not "no pipe": reading it so
+    // would start a transcript on an operator's view, or toggle an open pipe
+    // shut. Fail before any file or pipe-pane call; the attach or create is
+    // tried again later, as after no answer.
+    if (check.code !== 0 || (pipeState !== "0" && pipeState !== "1")) {
+      throw new Error(
+        `tmux did not report the pipe state of session ${sessionName} (exit code ${check.code})`,
+      );
+    }
     // An operator's attached view: no transcript, ever. Close a pipe that is
     // open anyway (an older release armed it) and report none.
     if (noPipe === "1") {

@@ -9292,11 +9292,33 @@ async function pumpTmuxPipeOutput(): Promise<void> {
 
 // Limits S11, part 1: each pipe log is kept near DECKTERM_PIPE_LOG_MAX_MB on
 // disk by freeing what every reader has read (services/pipe-log-trim.ts has
-// the invariant). The readers of a log are the handles attached to it and the
-// offsets kept across a detach (tmuxPipeResume); both are in this process
-// only, and a restart starts every reader at the end of its log.
+// the invariant). The readers of a log are the handles attached to it (live)
+// and the offsets kept across a detach (tmuxPipeResume, held); both are in
+// this process only, and a restart starts every reader at the end of its log.
 const pipeLogTrimmer = createPipeLogTrimmer({
   ceilingBytes: envNumber("DECKTERM_PIPE_LOG_MAX_MB") * 1024 * 1024,
+  // Asked right before each punch, so it walks the maps as they are then.
+  readersOf: (path) => {
+    const live: number[] = [];
+    const held: number[] = [];
+    for (const term of terminals.values()) {
+      if (!term.exec && term.tmuxPipePath === path) live.push(term.tmuxPipeOffset);
+    }
+    for (const resume of tmuxPipeResume.values()) {
+      if (resume.pipePath === path) held.push(resume.offset);
+    }
+    return { live, held };
+  },
+  // Before the punch starts: a held offset inside the range about to be freed
+  // moves to its end, so a re-attach (even one while the punch runs) resumes
+  // after the hole. If the punch then fails the raised offset stays: that
+  // detached reader skips output it had not read, and nothing is read from a
+  // hole.
+  onFree: (path, end) => {
+    for (const resume of tmuxPipeResume.values()) {
+      if (resume.pipePath === path && resume.offset < end) resume.offset = end;
+    }
+  },
   onUnsupported: (why) =>
     console.error(
       `[tmux] pipe logs cannot be trimmed on this machine (${why}); each grows until its session ends`,
@@ -9309,21 +9331,7 @@ async function trimTmuxPipeLogs(): Promise<void> {
   // Under isolation each person's log is theirs and the service may only
   // read it; that case is not trimmed (see the design document).
   if (!tmuxTerminalBackend || isOsIsolationEnabled(process.env)) return;
-  const readers = new Map<string, number[]>();
-  const add = (path: string | null | undefined, offset: number) => {
-    if (!path) return;
-    const list = readers.get(path);
-    if (list) list.push(offset);
-    else readers.set(path, [offset]);
-  };
-  for (const term of terminals.values()) {
-    if (!term.exec) add(term.tmuxPipePath, term.tmuxPipeOffset);
-  }
-  for (const resume of tmuxPipeResume.values()) add(resume.pipePath, resume.offset);
-  const files = await tmuxTerminalBackend.listPipeLogs();
-  await pipeLogTrimmer.run(
-    files.map((path) => ({ path, readerOffsets: readers.get(path) ?? [] })),
-  );
+  await pipeLogTrimmer.run(await tmuxTerminalBackend.listPipeLogs());
 }
 
 // ---------------------------------------------------------------------------

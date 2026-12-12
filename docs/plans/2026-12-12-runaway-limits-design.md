@@ -22,17 +22,28 @@ next attach starts at the end of the file. Linked views are more handles on the 
 
 **The bound.** A new setting `DECKTERM_PIPE_LOG_MAX_MB` (checked in `backend/settings-check.ts`, default 16 MiB, at
 least 1). After each pump tick the server lists its namespace's logs; for each one holding more than the ceiling on disk
-it frees, with `fallocate --punch-hole`, everything below the lowest offset any reader of that file holds
-(`services/pipe-log-trim.ts`). A log no reader in this process follows keeps its newest half ceiling.
+it frees, with `fallocate --punch-hole`, everything below the lowest offset its readers hold
+(`services/pipe-log-trim.ts`). Readers are of two kinds. A live reader is a handle attached now (`tmuxPipeOffset`,
+moved on by the pump every 2 s); its offset counts as it is, however far behind. A held offset is a hand-off kept
+across a detach (`tmuxPipeResume`) until the terminal is attached again, which may never happen; it counts only down
+to the newest half ceiling (`size - ceiling / 2`), so a held offset far behind cannot pin the log while a flood fills the
+disk. A log no reader in this process follows keeps its newest half ceiling too. When the freed range ends above a held
+offset, the trimmer tells the server the end before `fallocate` starts and the server raises that held offset to it, so
+a re-attach (even one during the punch) resumes after the hole; that detached reader skips the output it had not read.
+If the punch then fails, the raised offset stays. The readers' offsets are asked for after the file was measured and
+right before `fallocate` starts, with no wait in between, so a reader that attaches during a trim is counted. Only
+regular files are punched (`lstat`): a symbolic link or anything else in the pipe folder is left alone.
 
 **Invariant it relies on.**
 - The writer opened the file with `O_APPEND` (`>>`): it writes only at the current end and never rewrites an earlier byte.
 - A punched hole frees the disk blocks of a range and keeps every offset and the file size; a hole reads as zeros.
-- The freed range ends at or below the lowest offset of every reader of that file (handles and stored hand-offs), rounded
-  down to a 4 KiB block.
+- The freed range ends at or below the offset of every live reader of that file, and at or below every held offset
+  inside the newest half ceiling, rounded down to a 4 KiB block. A held offset below the freed end is raised to it
+  before the punch starts.
 
-So a byte appended between a read and a trim lies above the reader's offset and is never freed; no offset moves, so no
-reader skips or re-reads a byte; a stored offset stays valid as it is (no correction step is needed anywhere); and
+So a byte appended between a read and a trim lies above the reader's offset and is never freed; no live reader's offset
+moves, so no live reader skips or re-reads a byte; a held offset inside the newest half ceiling stays valid as it is,
+and one further back is raised past the hole (its reader skips what it had not read, never reads zeros); and
 `readPipeDelta`'s rule "a file shorter than the offset starts again at 0" never fires, because the size never shrinks.
 
 **Dropped alternatives.** Truncating to 0 loses whatever the writer appends between the last read and the truncate (no
