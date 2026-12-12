@@ -17,6 +17,16 @@ import {
   hasExplicitLegacyDevActorMode,
   isEdgeProtectedTunnelMode,
 } from "./services/foundation-actors";
+import {
+  NO_NEW_PRIVILEGES_ISOLATION,
+  type NoNewPrivsFact,
+} from "./no-new-privileges";
+import {
+  checkTmuxClient,
+  tmuxClientFinding,
+  tmuxSplitFinding,
+  type TmuxFacts,
+} from "./tmux-version";
 
 type StartupEnv = Record<string, string | undefined>;
 
@@ -132,7 +142,24 @@ function validModesText(): string {
 
 export function validateStartupConfig(
   env: StartupEnv,
-  { host, port }: { host: string; port: number },
+  {
+    host,
+    port,
+    tmux,
+    noNewPrivileges,
+  }: {
+    host: string;
+    port: number;
+    /** What asking tmux found (installer plan slice 9). Start-up gathers it
+     *  in backend/server.ts (gatherTmuxFacts) and passes it in, so this check
+     *  stays pure; the doctors pass none and print their own tmux lines. */
+    tmux?: TmuxFacts | null;
+    /** Whether the service runs with no-new-privileges
+     *  (backend/no-new-privileges.ts). Start-up passes its own flag when the
+     *  broker check runs; the command-line doctor with --unit passes the
+     *  unit's NoNewPrivileges property; none means not known. */
+    noNewPrivileges?: NoNewPrivsFact | null;
+  },
 ): StartupProblem[] {
   const problems: StartupProblem[] = [];
   const error = (key: string, problem: string, fix: string) =>
@@ -234,6 +261,29 @@ export function validateStartupConfig(
       "DECKTERM_LEGACY_NO_BOOTSTRAP=1 is set outside development, CI and tests, where it is ignored and grants nothing.",
       "Remove DECKTERM_LEGACY_NO_BOOTSTRAP from this server's settings.",
     );
+  }
+
+  // Isolation reaches the launch broker through sudo, which no-new-privileges
+  // makes fail. This refusal comes before the broker handshake in server.ts,
+  // so the plain reason is printed instead of "the broker self-check failed".
+  // DECKTERM_OS_ISOLATION=1 is the switch (isOsIsolationEnabled in
+  // services/foundation-authorization.ts, not imported here to keep this
+  // module free of the foundation state). Isolation off: nothing here.
+  if (env.DECKTERM_OS_ISOLATION === "1" && noNewPrivileges === "set") {
+    error("DECKTERM_OS_ISOLATION", NO_NEW_PRIVILEGES_ISOLATION.problem, NO_NEW_PRIVILEGES_ISOLATION.fix);
+  }
+
+  // tmux (installer plan slice 9): below the minimum refuses; an unreadable
+  // or silent tmux -V and a client/server version split are warnings; tmux
+  // missing adds nothing here (start-up says what it said before).
+  if (env.TMUX_BACKEND === "1" && tmux) {
+    const client = checkTmuxClient(tmux.client);
+    const finding = tmuxClientFinding(client);
+    if (finding) problems.push({ ...finding, key: "PATH" });
+    if (client.kind === "supported" || client.kind === "too_old") {
+      const split = tmux.server ? tmuxSplitFinding(client.version, tmux.server) : null;
+      if (split) problems.push({ ...split, key: "PATH" });
+    }
   }
 
   return problems;

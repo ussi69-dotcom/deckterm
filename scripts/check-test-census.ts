@@ -20,6 +20,15 @@ export async function uncoveredTests(
       // Explicitly privileged Alice/Bob installation test, with its own harness.
       if (directory === "scripts" && file.startsWith("isolation-e2e/"))
         continue;
+      // Explicitly privileged fresh-install test (it creates an account and
+      // runs the root step), with its own harness; only run.sh in CI starts it.
+      // Its pure helper test (steps.test.ts) stays counted.
+      if (
+        directory === "scripts" &&
+        file.startsWith("fresh-install-e2e/") &&
+        file.endsWith(".e2e.test.ts")
+      )
+        continue;
       const path = `${directory}/${file}`;
       if (!mentioned.has(path)) uncovered.push(path);
     }
