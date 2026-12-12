@@ -10445,7 +10445,7 @@ body.ide-mode #workspace-area {
 
 .ide-replace-file-note {
   padding: 0 8px 4px;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   color: var(--secondary);
 }
 
