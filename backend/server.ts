@@ -1947,6 +1947,26 @@ export async function announceAdminPolicyAtBoot(): Promise<AdminPolicyCounts> {
   return counts;
 }
 
+/**
+ * Whether the caller is an enabled owner or admin. Quiet on purpose: reading
+ * the doctor is not a gated action, so this writes no audit row and never
+ * throws; anything it cannot resolve is "no".
+ */
+async function callerIsAdministrator(c: any): Promise<boolean> {
+  try {
+    const state = await getFoundationState();
+    if (!isBootstrapComplete(state)) return false;
+    const { user } = resolveCanonicalOwnerId(state, getCurrentActor(c));
+    return Boolean(
+      user &&
+        !user.disabled &&
+        (user.role === "owner" || user.role === "admin"),
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** The doctor check `admin-see-and-end` for the current state. */
 function adminPolicyDoctorCheck(state: FoundationState) {
   const people = listFoundationUsers(state.db);
@@ -8371,11 +8391,11 @@ export function createWebApp() {
     const host = c.req.header("x-forwarded-host") || c.req.header("host") || "";
     const forwardedProto = c.req.header("x-forwarded-proto") || cfVisitorScheme;
     // The admin-policy check names the administrators and counts other
-    // people's sessions, so only an actor that may see everything in Setup
-    // (the path rule below: owner, admin, or before bootstrap) gets it.
-    const visibility = await actorSetupPathVisibility(c);
+    // people's sessions, so only an enabled owner or admin gets it. The role
+    // is asked on its own: the path rule below also answers "all" in tunnel
+    // mode and before bootstrap, for anyone.
     const report = await runOnboardingDoctor({
-      extraChecks: visibility.all
+      extraChecks: (await callerIsAdministrator(c))
         ? [adminPolicyDoctorCheck(await getFoundationState())]
         : [],
       profile: c.req.query("profile"),
@@ -8399,6 +8419,7 @@ export function createWebApp() {
     // home folder are replaced by labels wherever they appear (checks,
     // config, snippets, script output). Roots it may see are listed first
     // with themselves as label, so they stay readable.
+    const visibility = await actorSetupPathVisibility(c);
     const state = await getFoundationState();
     const shown = visibility.all
       ? report

@@ -248,8 +248,9 @@ The last row is the only real risk, and it can only arise once identities are li
   per-administrator map, and the doctor check lists the pairs with display names). A total alone misleads when a
   leftover admin row sits beside the owner.
 - **Doctor check** `admin-see-and-end` in `backend/onboarding-doctor.ts`: "ok" when both counts are 0 or isolation
-  is on with more than one person; a warning naming the counts otherwise. Only an actor that may see everything in
-  Setup (owner, admin, or anyone before bootstrap) gets this check: it names the administrators.
+  is on with more than one person; a warning naming the counts otherwise. Only an enabled owner or admin gets this
+  check, because it names the administrators; the role is asked on its own, not through the path rule of Setup
+  (which answers "everything" to anyone in tunnel mode and before bootstrap).
 - **Promotion checklist line** for the operator's handoff "Before a promotion to main": "Before the admin rule
   reaches production: the start-up line `[admin-policy]` on dev and production shows 0 sessions of other people.
   If not, find out whose they are before promoting."
