@@ -14,7 +14,7 @@ import * as Inst from "./install";
 import { parseEnvFile } from "../backend/env-file";
 import { createTestClientCredential } from "../backend/oidc-test-issuer";
 import { nodeOidcFileAccess, validateOidcConfig } from "../backend/services/oidc-config";
-import { rmSync } from "node:fs";
+import { linkSync, rmSync } from "node:fs";
 import {
   INSTALL_RECORD_KEYS,
   ISOLATION_ROOT_COPY,
@@ -1614,5 +1614,207 @@ describe("company sign-in profile in a temporary home (installer slice 15)", () 
     const record = JSON.parse(readFileSync(layout.installRecord, "utf8"));
     expect(Inst.validInstallRecord(record)).toBe(true);
     expect(record.publishMode).toBe("nginx");
+  });
+});
+
+// Installer slice 15, fix round 1 (the independent review): the output rule,
+// the executor's check of the written sign-in settings, physical file places,
+// and what DeckTerm's own check may print.
+describe("installer slice 15, fix round 1", () => {
+  const TENANT = "3f2b1c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
+  const CLIENT = "9a8b7c6d-5e4f-4321-8fed-cba987654321";
+  const OTHER_TENANT = "7e6d5c4b-3a29-4180-9f7e-6d5c4b3a2918";
+
+  async function files(p: Box, opts: { dir?: string; keyMode?: number; certFor?: Awaited<ReturnType<typeof createTestClientCredential>> } = {}) {
+    const dir = opts.dir ?? join(p.home, ".config", "deckterm");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const credential = await createTestClientCredential();
+    const key = join(dir, "deckterm-oidc-key.pem");
+    const cert = join(dir, "deckterm-oidc-cert.pem");
+    writeFileSync(key, credential.privateKeyPem, { mode: 0o600 });
+    chmodSync(key, opts.keyMode ?? 0o600);
+    writeFileSync(cert, (opts.certFor ?? credential).certificatePem, { mode: 0o644 });
+    const keyLines = credential.privateKeyPem.split("\n").filter((line) => /^[A-Za-z0-9+/=]{40,}$/.test(line));
+    return { dir, key, cert, keyLines };
+  }
+  const entraArgs = (f: { key: string; cert: string }, extra: string[] = []) => [
+    "--public-origin", ORIGIN, "--entra-tenant", TENANT, "--entra-client-id", CLIENT,
+    "--entra-key-file", f.key, "--entra-cert-file", f.cert, ...extra,
+  ];
+  function nothingWritten(p: Box) {
+    const layout = layoutFor(p.home);
+    expect(existsSync(layout.deployRoot)).toBe(false);
+    expect(existsSync(join(p.home, ".deckterm"))).toBe(false);
+    expect(readLog(p, "driver.log")).toBe("");
+  }
+
+  /** The output rule as the coordinator ruled it: no byte of the key file,
+   *  no ID but the typed ones, no absolute path but the typed ones and the
+   *  installer's own fixed layout. Returns what broke it, never the key. */
+  function ruleBreaks(output: string, p: Box, typed: string[], keyLines: string[]): string[] {
+    const out: string[] = [];
+    if (keyLines.some((line) => output.includes(line))) out.push("a line of the key file");
+    for (const m of output.matchAll(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi)) {
+      if (m[0] !== TENANT && m[0] !== CLIENT) out.push("the ID " + m[0]);
+    }
+    const layout = layoutFor(p.home);
+    // The installer's own fixed layout, with the folders it makes on the way
+    // (an undo names the ones it removes), and root's copy of the root step.
+    const own = [
+      ...Object.values(layout),
+      join(p.home, ".deckterm"),
+      join(p.home, "apps"),
+      join(p.home, ".config"),
+      join(p.home, ".config", "systemd"),
+      "/root/deckterm-install-root.sh",
+    ];
+    for (const m of output.matchAll(/(?<![A-Za-z0-9_:\/.~-])\/[A-Za-z0-9_.\/-]+/g)) {
+      const path = m[0].replace(/[.,]+$/, "");
+      if (typed.includes(path) || own.includes(path)) continue;
+      out.push("the path " + path);
+    }
+    return out;
+  }
+
+  test("F1: refusals and the last lines of the company profile hold no byte of the key, no ID not typed, no absolute path not typed and not the installer's own", async () => {
+    const scenarios: Array<[string, (p: Box) => Promise<{ f: { key: string; cert: string; keyLines: string[] }; over?: Partial<MainDeps>; extra?: string[] }>]> = [
+      ["installs", async (p) => ({ f: await files(p) })],
+      ["installs with --with-backup and another state folder", async (p) => ({ f: await files(p), extra: ["--with-backup", "--state-dir", join(p.root, "dk-state")] })],
+      ["a missing key", async (p) => { const f = await files(p); rmSync(f.key); return { f }; }],
+      ["a group-readable key", async (p) => ({ f: await files(p, { keyMode: 0o640 }) })],
+      ["a linked key", async (p) => { const f = await files(p); const linked = join(f.dir, "linked.pem"); symlinkSync(f.key, linked); return { f: { ...f, key: linked } }; }],
+      ["a key of another owner", async (p) => ({ f: await files(p), over: { oidcFiles: { ...nodeOidcFileAccess, serviceUid: () => process.getuid!() + 1 } } as Partial<MainDeps> })],
+      ["a certificate of another key", async (p) => ({ f: await files(p, { certFor: await createTestClientCredential() }) })],
+      ["the written file refused by the check", async (p) => ({ f: await files(p), over: { validateCompanySignIn: async () => [{ level: "error" as const, key: "DECKTERM_OIDC_CLIENT_KEY_FILE", problem: "The key changed.", fix: "Run again." }] } as Partial<MainDeps> })],
+      ["a key value that is no path", async (p) => { const f = await files(p); return { f: { ...f, key: "not a path" } }; }],
+    ];
+    for (const [name, make] of scenarios) {
+      const p = await sandbox();
+      const { f, over, extra } = await make(p);
+      const lines: string[] = [];
+      await runInstaller(entraArgs(f, extra ?? []), deps(p, lines, over ?? {}));
+      const typed = [f.key, f.cert, ...(extra ?? []).filter((a) => a.startsWith("/"))];
+      expect([name, ruleBreaks(lines.join("\n"), p, typed, f.keyLines)]).toEqual([name, []]);
+    }
+  });
+
+  test("F2: a planned company profile whose written file does not switch sign-in on is stopped before the release driver, and nothing stays", async () => {
+    const p = await sandbox();
+    const f = await files(p);
+    const lines: string[] = [];
+    const d = deps(p, lines);
+    const flagsNow = parseArgs(entraArgs(f));
+    const plan = planInstall(await gatherFacts(flagsNow, d), flagsNow, new Date("2026-12-12T10:00:00Z"));
+    if (plan.status !== "ready") throw new Error("expected a ready plan: " + JSON.stringify(plan));
+    const settings = plan.steps.find((s) => s.action.kind === "settings")!.action as Extract<Inst.Action, { kind: "settings" }>;
+    delete settings.values.DECKTERM_OIDC_REQUIRED;
+    const code = await executePlan(plan, { log: (l) => lines.push(l), run: d.run, validate: () => [], env: { PATH: d.path, HOME: p.home } });
+    expect(code).toBe(1);
+    expect(lines.some((l) => l.includes("DECKTERM_OIDC_REQUIRED") && l.includes("company sign-in"))).toBe(true);
+    expect(readLog(p, "driver.log")).toBe("");
+    expect(existsSync(layoutFor(p.home).settingsFile)).toBe(false);
+  });
+
+  test("F2: a written file with another tenant (and its matching issuer) than planned is stopped, though DeckTerm's check alone would take it", async () => {
+    const p = await sandbox();
+    const f = await files(p);
+    const lines: string[] = [];
+    const d = deps(p, lines);
+    const flagsNow = parseArgs(entraArgs(f));
+    const plan = planInstall(await gatherFacts(flagsNow, d), flagsNow, new Date("2026-12-12T10:00:00Z"));
+    if (plan.status !== "ready") throw new Error("expected a ready plan");
+    const settings = plan.steps.find((s) => s.action.kind === "settings")!.action as Extract<Inst.Action, { kind: "settings" }>;
+    settings.values.DECKTERM_OIDC_TENANT_ID = OTHER_TENANT;
+    settings.values.DECKTERM_OIDC_ISSUER = "https://login.microsoftonline.com/" + OTHER_TENANT + "/v2.0";
+    const code = await executePlan(plan, { log: (l) => lines.push(l), run: d.run, env: { PATH: d.path, HOME: p.home } });
+    expect(code).toBe(1);
+    expect(lines.some((l) => l.includes("DECKTERM_OIDC_TENANT_ID") && l.includes("company sign-in"))).toBe(true);
+    expect(readLog(p, "driver.log")).toBe("");
+  });
+
+  test("F2: a read-back that lost DECKTERM_OIDC_REQUIRED (injected through the executor's deps) stops the run and removes what it made", async () => {
+    const p = await sandbox();
+    const f = await files(p);
+    const lines: string[] = [];
+    const lose = async (path: string) => readFileSync(path, "utf8").split("\n").filter((l) => !l.startsWith("DECKTERM_OIDC_REQUIRED=")).join("\n");
+    expect(await runInstaller(entraArgs(f), deps(p, lines, { readSettings: lose } as Partial<MainDeps>))).toBe(1);
+    expect(lines.some((l) => l.includes("DECKTERM_OIDC_REQUIRED"))).toBe(true);
+    nothingWritten(p);
+    expect(existsSync(layoutFor(p.home).settingsFile)).toBe(false);
+  });
+
+  test("F3: a key and certificate under a linked folder that points into the release are refused, and the real place is not printed", async () => {
+    const p = await sandbox();
+    const inSource = join(p.src, "signin-files");
+    mkdirSync(inSource, { mode: 0o700 });
+    mkdirSync(join(p.home, ".config"), { mode: 0o700 });
+    symlinkSync(inSource, join(p.home, ".config", "deckterm"));
+    const f = await files(p, { dir: join(p.home, ".config", "deckterm") });
+    const lines: string[] = [];
+    expect(await runInstaller(entraArgs(f), deps(p, lines))).toBe(1);
+    expect(lines.some((l) => l.includes("--entra-key-file") && l.includes("outside the release you install from"))).toBe(true);
+    expect(lines.some((l) => l.includes("--entra-cert-file") && l.includes("outside the release you install from"))).toBe(true);
+    expect(lines.join("\n")).not.toContain(inSource);
+    nothingWritten(p);
+  });
+
+  test("F3: a certificate that is a hard link of the key is refused as one file for both", async () => {
+    const p = await sandbox();
+    const f = await files(p);
+    rmSync(f.cert);
+    linkSync(f.key, f.cert);
+    const lines: string[] = [];
+    expect(await runInstaller(entraArgs(f), deps(p, lines))).toBe(1);
+    expect(lines.some((l) => l.includes("two different files"))).toBe(true);
+    nothingWritten(p);
+  });
+
+  test("F4: malformed key and certificate files with a marker, under a linked folder: no marker and no resolved path reach the output", async () => {
+    const dashes = "-".repeat(5);
+    const header = (label: string) => dashes + "BEGIN " + label + dashes;
+    const footer = (label: string) => dashes + "END " + label + dashes;
+    const marker = "MARKERq7Zx" + "Kp2Vw9";
+    const keys = [
+      "garbage " + marker + "\n",
+      header("RSA PRIVATE " + "KEY") + "\n" + marker + "\n" + footer("RSA PRIVATE " + "KEY") + "\n",
+      header("ENCRYPTED PRIVATE " + "KEY") + "\n" + marker + "\n" + footer("ENCRYPTED PRIVATE " + "KEY") + "\n",
+      header("PRIVATE " + "KEY") + "\n" + marker + "AAAA\n" + footer("PRIVATE " + "KEY") + "\n",
+    ];
+    const certs = ["garbage " + marker + "\n", header("CERTIFICATE") + "\n" + marker + "AAAA\n" + footer("CERTIFICATE") + "\n"];
+    for (const [i, keyText] of keys.entries()) {
+      for (const [j, certText] of certs.entries()) {
+        const p = await sandbox();
+        const real = join(p.root, "real-signin-folder");
+        mkdirSync(real, { mode: 0o700 });
+        mkdirSync(join(p.home, ".config"), { mode: 0o700 });
+        symlinkSync(real, join(p.home, ".config", "deckterm"));
+        const key = join(p.home, ".config", "deckterm", "k.pem");
+        const cert = join(p.home, ".config", "deckterm", "c.pem");
+        writeFileSync(key, keyText, { mode: 0o600 });
+        chmodSync(key, 0o600);
+        writeFileSync(cert, certText, { mode: 0o644 });
+        const lines: string[] = [];
+        expect(await runInstaller(entraArgs({ key, cert }), deps(p, lines))).toBe(1);
+        const out = lines.join("\n");
+        expect([i, j, out.includes(marker), out.includes(real)]).toEqual([i, j, false, false]);
+        expect([i, j, lines.some((l) => l.startsWith("  - --entra-key-file: ") || l.startsWith("  - --entra-cert-file: "))]).toEqual([i, j, true]);
+      }
+    }
+    // An unreadable key: the reason is an error code, never a message with a path.
+    const p = await sandbox();
+    const real = join(p.root, "real-signin-folder");
+    mkdirSync(real, { mode: 0o700 });
+    mkdirSync(join(p.home, ".config"), { mode: 0o700 });
+    symlinkSync(real, join(p.home, ".config", "deckterm"));
+    const f = await files(p, { dir: join(p.home, ".config", "deckterm") });
+    chmodSync(f.key, 0o000);
+    const lines: string[] = [];
+    try {
+      expect(await runInstaller(entraArgs(f), deps(p, lines))).toBe(1);
+    } finally {
+      chmodSync(f.key, 0o600);
+    }
+    expect(lines.join("\n")).not.toContain(real);
+    expect(ruleBreaks(lines.join("\n"), p, [f.key, f.cert], f.keyLines)).toEqual([]);
   });
 });

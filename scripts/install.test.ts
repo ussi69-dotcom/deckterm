@@ -1094,3 +1094,24 @@ describe("company sign-in profile (installer slice 15)", () => {
     expect(H1.USAGE).toContain("--entra-tenant");
   });
 });
+
+// Installer slice 15, fix round 1, finding 5: --public-origin is parsed as a
+// URL as well: https only, a port from 1 to 65535, and written as its
+// canonical origin, so an explicit default port is refused ("leave it out").
+describe("installer slice 15, fix round 1: --public-origin", () => {
+  const refusedOrigin = (origin: string) => refusals(planInstall(facts(), flags({ publicOrigin: origin }))).filter((r) => r.startsWith("--public-origin"));
+  test("a port above 65535, or port 0, is refused", () => {
+    expect(refusedOrigin("https://deck.acme.test:99999").length).toBe(1);
+    expect(refusedOrigin("https://deck.acme.test:0").length).toBe(1);
+    expect(refusedOrigin("https://deck.acme.test:00443").length).toBe(1);
+  });
+  test("the default port written out is refused with 'leave the port out'", () => {
+    const lines = refusedOrigin("https://deck.acme.test:443");
+    expect(lines.length).toBe(1);
+    expect(lines[0]).toContain("leave the port out");
+  });
+  test("a trailing slash is refused; an ordinary port is kept as written", () => {
+    expect(refusedOrigin("https://deck.acme.test/").length).toBe(1);
+    expect(settingsOf(planInstall(facts(), flags({ publicOrigin: "https://deck.acme.test:8443" }))).TRUSTED_ORIGINS).toBe("https://deck.acme.test:8443");
+  });
+});

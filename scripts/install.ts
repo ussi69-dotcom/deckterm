@@ -55,7 +55,7 @@ import {
   unlink,
 } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
-import { delimiter, dirname, isAbsolute, join, normalize, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, normalize, resolve } from "node:path";
 import { parseEnvFile, writeEnvFileUpdates } from "../backend/env-file";
 import {
   PUBLISH_MODES,
@@ -304,6 +304,21 @@ export type InstallFacts = {
    *  gatherFacts sets it when the company sign-in options are complete and
    *  well-formed; a plan without it never treats the files as checked. */
   companySignIn?: { problems: StartupProblem[] } | null;
+  /** Installer slice 15, fix round 1: where the key, the certificate and the
+   *  folders they must stay out of really are (every link followed), and
+   *  whether key and certificate are one file (same device and inode, so a
+   *  hard link counts). gatherFacts sets it for the company profile; the plan
+   *  never prints these resolved paths. */
+  companySignInFiles?: CompanySignInFiles | null;
+};
+
+export type CompanySignInFiles = {
+  key: string | null;
+  cert: string | null;
+  sourceDir: string;
+  deployRoot: string;
+  stateDir: string;
+  sameFile: boolean;
 };
 
 export type Layout = {
@@ -376,7 +391,18 @@ export type AncestorGuard = { uid: number; privateGid: number | null; trusted: s
 
 export type Action =
   | { kind: "mkdir"; path: string; mode: number }
-  | { kind: "settings"; path: string; values: Record<string, string>; host: string; port: number }
+  | {
+      kind: "settings";
+      path: string;
+      values: Record<string, string>;
+      host: string;
+      port: number;
+      /** Installer slice 15, fix round 1: set for the company sign-in profile.
+       *  The executor then requires the written file to switch sign-in on with
+       *  exactly these values and runs DeckTerm's sign-in check on it, whatever
+       *  the file itself says. */
+      companySignIn?: CompanySignInExpected;
+    }
   | { kind: "copy"; from: string; to: string; mode: number }
   | { kind: "write"; path: string; content: string; mode: number }
   | {
@@ -412,6 +438,9 @@ export type Action =
   | { kind: "remove-candidates"; sharedDir: string };
 
 export type Step = { title: string; action: Action };
+
+/** What the company sign-in profile must have written (fix round 1). */
+export type CompanySignInExpected = { tenantId: string; clientId: string; issuer: string; redirectUri: string };
 
 export type RootStep = {
   /** The command the administrator runs, as an argument list (without sudo). */
@@ -1175,10 +1204,11 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
   if (flags.publicOrigin === undefined) {
     refuse("--public-origin is required: the https address people open, such as https://deckterm.example.test");
   } else if (checkValue("--public-origin", flags.publicOrigin)) {
-    if (!PUBLIC_ORIGIN_PATTERN.test(flags.publicOrigin)) {
-      refuse("--public-origin must be https://<host name>[:port] in lower case, without a path or a trailing slash");
-    } else values.TRUSTED_ORIGINS = flags.publicOrigin;
+    const originProblem = publicOriginProblem(flags.publicOrigin);
+    if (originProblem) refuse(originProblem);
+    else values.TRUSTED_ORIGINS = flags.publicOrigin;
   }
+  let signInExpected: CompanySignInExpected | null = null;
   if (companySignIn) {
     // Installer slice 15: one sign-in method per DeckTerm (company sign-in
     // design, section 7); the first owner comes only from the setup token.
@@ -1194,7 +1224,7 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
     if (flags.singleTenant) {
       refuse("--single-tenant is for cloudflare-tunnel (one person) and does not apply to company sign-in; the Entra app's own \"single tenant\" setting is made in Entra (install guide 8.2)");
     }
-    const signIn = companySignInSettings(flags, { home: facts.home, sourceDir: facts.sourceDir, stateDir: facts.state.path });
+    const signIn = companySignInSettings(flags, { home: facts.home, sourceDir: facts.sourceDir, stateDir: facts.state.path, real: facts.companySignInFiles ?? null });
     for (const line of signIn.refusals) refuse(line);
     if (signIn.values) {
       // DeckTerm's own check of these values and of the key and certificate
@@ -1208,6 +1238,12 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
         }
       }
       Object.assign(values, signIn.values);
+      signInExpected = {
+        tenantId: signIn.values.DECKTERM_OIDC_TENANT_ID!,
+        clientId: signIn.values.DECKTERM_OIDC_CLIENT_ID!,
+        issuer: signIn.values.DECKTERM_OIDC_ISSUER!,
+        redirectUri: signIn.values.DECKTERM_OIDC_REDIRECT_URI!,
+      };
     }
     values.CF_ACCESS_REQUIRED = "0";
   } else if (mode === "cloudflare-access") {
@@ -1296,7 +1332,7 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
   steps.push({ title: "Create the state folder (0700)", action: { kind: "mkdir", path: state.path, mode: 0o700 } });
   steps.push({
     title: "Write the settings file " + t(layout.settingsFile) + " (0600; port " + port + ", other values not shown) and check it with DeckTerm's start-up check",
-    action: { kind: "settings", path: layout.settingsFile, values, host: "127.0.0.1", port: port! },
+    action: { kind: "settings", path: layout.settingsFile, values, host: "127.0.0.1", port: port!, ...(signInExpected ? { companySignIn: signInExpected } : {}) },
   });
   steps.push({ title: "Create " + t(layout.unitDir), action: { kind: "mkdir", path: layout.unitDir, mode: 0o755 } });
   steps.push({
@@ -1387,6 +1423,39 @@ export function companySignInChosen(flags: InstallFlags): boolean {
 export const PUBLIC_ORIGIN_PATTERN = /^https:\/\/[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?$/;
 
 /**
+ * Fix round 1 (finding 5): --public-origin must also parse as a URL, use
+ * https, carry a port only from 1 to 65535 without a leading zero, and be
+ * exactly its own origin, so the value written into TRUSTED_ORIGINS and the
+ * redirect address is the one browsers send. The default port 443 written out
+ * is refused ("leave the port out"): browsers drop it from the origin, so it
+ * would never match. Returns the refusal, or null.
+ */
+export function publicOriginProblem(value: string): string | null {
+  const shape = "--public-origin must be https://<host name>[:port] in lower case, without a path or a trailing slash";
+  if (!PUBLIC_ORIGIN_PATTERN.test(value)) return shape;
+  const port = /:([0-9]+)$/.exec(value)?.[1];
+  if (port !== undefined) {
+    const number = Number(port);
+    if (String(number) !== port || number < 1 || number > 65535) {
+      return "--public-origin has a port outside 1 to 65535, or one written with a leading zero; give the port as browsers show it, or leave it out";
+    }
+    if (number === 443) {
+      return "--public-origin names the default HTTPS port 443: leave the port out (https://<host name>), because browsers leave it out of the address they send";
+    }
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return shape;
+  }
+  if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash || url.origin !== value) {
+    return shape;
+  }
+  return null;
+}
+
+/**
  * Installer slice 15: the company sign-in settings from the options alone,
  * and the refusals of their form (missing, not a lower-case GUID, not a
  * path, in a place the installer or the release driver copies or deletes).
@@ -1397,7 +1466,7 @@ export const PUBLIC_ORIGIN_PATTERN = /^https:\/\/[a-z0-9]([a-z0-9-]*[a-z0-9])?(\
  */
 export function companySignInSettings(
   flags: InstallFlags,
-  places: { home: string; sourceDir: string; stateDir: string },
+  places: { home: string; sourceDir: string; stateDir: string; real?: CompanySignInFiles | null },
 ): { values: Record<string, string> | null; refusals: string[] } {
   const refusals: string[] = [];
   for (const [key, name, where] of COMPANY_SIGN_IN_OPTIONS) {
@@ -1429,23 +1498,31 @@ export function companySignInSettings(
       return;
     }
     const layout = layoutFor(places.home);
-    for (const [folder, why] of [
-      [places.sourceDir, "the release you install from, which the release driver copies into every release"],
-      [layout.deployRoot, "~/apps/deckterm, whose release folders --uninstall deletes"],
-      [places.stateDir, "the state folder, which must be new or empty and which --uninstall --purge deletes"],
+    // Fix round 1 (finding 3): compared as written and where every link
+    // leads (gatherFacts resolves both), so a linked folder cannot carry the
+    // file into a place it must stay out of. The resolved paths are never shown.
+    const real = places.real ?? null;
+    const realValue = real ? (name === "--entra-key-file" ? real.key : real.cert) : null;
+    const values = [value, ...(realValue ? [realValue] : [])];
+    for (const [folder, realFolder, why] of [
+      [places.sourceDir, real?.sourceDir, "the release you install from, which the release driver copies into every release"],
+      [layout.deployRoot, real?.deployRoot, "~/apps/deckterm, whose release folders --uninstall deletes"],
+      [places.stateDir, real?.stateDir, "the state folder, which must be new or empty and which --uninstall --purge deletes"],
     ] as const) {
-      if (inside(value, folder) || inside(folder, value)) {
+      const folders = [folder, ...(realFolder ? [realFolder] : [])];
+      if (values.some((v) => folders.some((f) => inside(v, f) || inside(f, v)))) {
         refusals.push(name + ": " + what + " file must lie outside " + why + "; keep it, for example, in ~/.config/deckterm (install guide 8.3)");
       }
     }
   };
   file("--entra-key-file", flags.entraKeyFile);
   file("--entra-cert-file", flags.entraCertFile);
-  if (flags.entraKeyFile !== undefined && flags.entraKeyFile === flags.entraCertFile) {
+  const sameReal = places.real ? places.real.sameFile || (places.real.key !== null && places.real.key === places.real.cert) : false;
+  if (flags.entraKeyFile !== undefined && (flags.entraKeyFile === flags.entraCertFile || sameReal)) {
     refusals.push("--entra-key-file and --entra-cert-file must name two different files: the certificate file must never hold the key");
   }
   const origin = flags.publicOrigin;
-  if (refusals.length > 0 || origin === undefined || !PUBLIC_ORIGIN_PATTERN.test(origin) || forbiddenCharacter(origin)) {
+  if (refusals.length > 0 || origin === undefined || forbiddenCharacter(origin) || publicOriginProblem(origin)) {
     return { values: null, refusals };
   }
   return {
@@ -2068,8 +2145,10 @@ export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promis
   // certificate files, before anything changes. It reads the two files and
   // keeps nothing: the key it imports is dropped with the result.
   let companySignIn: InstallFacts["companySignIn"] = null;
+  let companySignInFiles: InstallFacts["companySignInFiles"] = null;
   if (flags.mode === "install" && companySignInChosen(flags)) {
-    const signIn = companySignInSettings(flags, { home: deps.home, sourceDir: deps.sourceDir, stateDir: statePath });
+    companySignInFiles = await signInFilePlaces(flags, { sourceDir: deps.sourceDir, deployRoot: layout.deployRoot, stateDir: statePath });
+    const signIn = companySignInSettings(flags, { home: deps.home, sourceDir: deps.sourceDir, stateDir: statePath, real: companySignInFiles });
     if (signIn.values) {
       const checked = await validateOidcConfig(companySignInEnvironment(flags, signIn.values), { files: deps.oidcFiles ?? nodeOidcFileAccess });
       companySignIn = { problems: checked.problems };
@@ -2152,6 +2231,48 @@ export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promis
     ...(releaseTree ? { releaseTree } : {}),
     uninstalled: uninstalledJson.found ? { valid: validUninstalledRecord(uninstalledJson.value) } : null,
     companySignIn,
+    companySignInFiles,
+  };
+}
+
+/** The real path (every link followed) of a path that may not exist yet:
+ *  the nearest existing folder above is resolved and the rest added. */
+async function realPathLoose(path: string): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch {
+    const parent = dirname(path);
+    if (parent === path) return path;
+    return join(await realPathLoose(parent), basename(path));
+  }
+}
+
+/**
+ * Fix round 1 (finding 3): where the key and certificate options really lead
+ * and whether they are one file. There is no adversary at install time (the
+ * administrator runs it on their own files), so a resolve-then-compare is
+ * enough; the server's start-up check still opens each file without
+ * following a link.
+ */
+export async function signInFilePlaces(
+  flags: InstallFlags,
+  places: { sourceDir: string; deployRoot: string; stateDir: string },
+): Promise<CompanySignInFiles> {
+  const usable = (p: string | undefined): p is string => typeof p === "string" && isAbsolute(p);
+  const key = usable(flags.entraKeyFile) ? await realPathLoose(flags.entraKeyFile) : null;
+  const cert = usable(flags.entraCertFile) ? await realPathLoose(flags.entraCertFile) : null;
+  let sameFile = false;
+  if (usable(flags.entraKeyFile) && usable(flags.entraCertFile)) {
+    const [a, b] = await Promise.all([stat(flags.entraKeyFile).catch(() => null), stat(flags.entraCertFile).catch(() => null)]);
+    sameFile = a !== null && b !== null && a.dev === b.dev && a.ino === b.ino;
+  }
+  return {
+    key,
+    cert,
+    sourceDir: await realPathLoose(places.sourceDir),
+    deployRoot: await realPathLoose(places.deployRoot),
+    stateDir: isAbsolute(places.stateDir) ? await realPathLoose(places.stateDir) : places.stateDir,
+    sameFile,
   };
 }
 
@@ -2174,6 +2295,9 @@ export type ExecDeps = {
   /** Installer slice 15: DeckTerm's company sign-in check, run again on the
    *  written settings file when it switches company sign-in on. */
   validateCompanySignIn?: (env: Record<string, string>) => Promise<StartupProblem[]>;
+  /** Test seam only (fix round 1): how the written settings file is read
+   *  back (default: the file itself). */
+  readSettings?: (path: string) => Promise<string>;
 };
 
 class StopError extends Error {}
@@ -2325,9 +2449,30 @@ export async function executePlan(plan: InstallPlan & { status: "ready" }, deps:
           for (const item of created) if (item.path === a.path) item.undo = () => removeIfSame(a.path, rewritten);
           const info = await stat(a.path);
           if ((info.mode & 0o777) !== 0o600) throw new StopError("the settings file is not mode 0600");
-          const readBack = parseEnvFile(await readFile(a.path, "utf8")).values;
+          const readBack = parseEnvFile(await (deps.readSettings ?? ((path: string) => readFile(path, "utf8")))(a.path)).values;
           for (const [key, value] of Object.entries(a.values)) {
             if (readBack[key] !== value) throw new StopError("the settings file does not read back as written (" + key + ")");
+          }
+          // Fix round 1 (finding 2): the plan, not the written file, decides
+          // that this is the company sign-in profile; the file must switch
+          // sign-in on with exactly the planned values.
+          const expected = a.companySignIn;
+          if (expected) {
+            const differ: string[] = [];
+            if (readBack.DECKTERM_OIDC_REQUIRED !== "1") differ.push("DECKTERM_OIDC_REQUIRED");
+            for (const [key, want] of [
+              ["DECKTERM_OIDC_TENANT_ID", expected.tenantId],
+              ["DECKTERM_OIDC_CLIENT_ID", expected.clientId],
+              ["DECKTERM_OIDC_ISSUER", expected.issuer],
+              ["DECKTERM_OIDC_REDIRECT_URI", expected.redirectUri],
+            ] as const) {
+              if (readBack[key] !== want) differ.push(key);
+            }
+            if (differ.length > 0) {
+              throw new StopError(
+                "the written settings file does not switch company sign-in on as planned (" + differ.join(", ") + " differ from the plan); nothing was started",
+              );
+            }
           }
           const errors = validate(readBack, { host: a.host, port: a.port }).filter((p) => p.level === "error");
           if (errors.length > 0) {
@@ -2338,7 +2483,7 @@ export async function executePlan(plan: InstallPlan & { status: "ready" }, deps:
           // Installer slice 15: with company sign-in, the server's own sign-in
           // check on the file as written, key and certificate included, so the
           // service is never started with a file it would refuse.
-          if (readBack.DECKTERM_OIDC_REQUIRED === "1") {
+          if (expected || readBack.DECKTERM_OIDC_REQUIRED === "1") {
             const signInErrors = (await validateCompanySignIn(readBack)).filter((p) => p.level === "error");
             if (signInErrors.length > 0) {
               throw new StopError(
@@ -2600,6 +2745,7 @@ export type MainDeps = GatherDeps & {
   run?: ExecDeps["run"];
   validate?: ExecDeps["validate"];
   validateCompanySignIn?: ExecDeps["validateCompanySignIn"];
+  readSettings?: ExecDeps["readSettings"];
   now?: () => Date;
 };
 
@@ -2663,7 +2809,7 @@ export async function runInstaller(argv: string[], deps: MainDeps): Promise<numb
 
   if (plan.status === "refused" || plan.status === "root-step-needed") return 1;
   if (plan.status === "nothing-to-do") return 0;
-  return executePlan(plan, { log: deps.log, run: deps.run, validate: deps.validate, validateCompanySignIn: deps.validateCompanySignIn, env });
+  return executePlan(plan, { log: deps.log, run: deps.run, validate: deps.validate, validateCompanySignIn: deps.validateCompanySignIn, readSettings: deps.readSettings, env });
 }
 
 async function readLineFromStdin(prompt: string): Promise<string | null> {
