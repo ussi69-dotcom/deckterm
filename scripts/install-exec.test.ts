@@ -12,6 +12,9 @@ import { createHash } from "node:crypto";
 import { SECRET_NAME_PATTERN } from "../backend/doctor-rules";
 import * as Inst from "./install";
 import { parseEnvFile } from "../backend/env-file";
+import { createTestClientCredential } from "../backend/oidc-test-issuer";
+import { nodeOidcFileAccess, validateOidcConfig } from "../backend/services/oidc-config";
+import { rmSync } from "node:fs";
 import {
   INSTALL_RECORD_KEYS,
   ISOLATION_ROOT_COPY,
@@ -1430,5 +1433,186 @@ describe("round 3, R2: the whole release the driver copies", () => {
     const excludes = [...driver.matchAll(/--exclude '([^']+)'/g)].map((m) => m[1]);
     expect(excludes.length).toBeGreaterThan(5);
     expect([...Inst.RELEASE_EXCLUDES] as string[]).toEqual(excludes);
+  });
+});
+
+// Installer slice 15 (docs/plans/2026-12-12-first-run-and-installer.md): the
+// company sign-in profile in a temporary home, with a real key and certificate
+// made in memory (backend/oidc-test-issuer.ts) and the same stand-ins as above.
+describe("company sign-in profile in a temporary home (installer slice 15)", () => {
+  const TENANT = "3f2b1c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
+  const CLIENT = "9a8b7c6d-5e4f-4321-8fed-cba987654321";
+
+  async function signInFiles(p: Box, opts: { keyMode?: number; certFor?: Awaited<ReturnType<typeof createTestClientCredential>> } = {}) {
+    const dir = join(p.home, ".config", "deckterm");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const credential = await createTestClientCredential();
+    const key = join(dir, "deckterm-oidc-key.pem");
+    const cert = join(dir, "deckterm-oidc-cert.pem");
+    writeFileSync(key, credential.privateKeyPem, { mode: 0o600 });
+    chmodSync(key, opts.keyMode ?? 0o600);
+    writeFileSync(cert, (opts.certFor ?? credential).certificatePem, { mode: 0o644 });
+    // One line from the middle of the key: none of it may appear anywhere else.
+    const keyLine = credential.privateKeyPem.split("\n")[4]!;
+    expect(keyLine.length).toBeGreaterThan(40);
+    return { dir, key, cert, keyLine };
+  }
+
+  const entraArgs = (files: { key: string; cert: string }) => [
+    "--public-origin", ORIGIN,
+    "--entra-tenant", TENANT,
+    "--entra-client-id", CLIENT,
+    "--entra-key-file", files.key,
+    "--entra-cert-file", files.cert,
+  ];
+
+  function nothingWritten(p: Box) {
+    const layout = layoutFor(p.home);
+    expect(existsSync(layout.deployRoot)).toBe(false);
+    expect(existsSync(join(p.home, ".deckterm"))).toBe(false);
+    expect(existsSync(layout.unitFile)).toBe(false);
+    expect(readLog(p, "driver.log")).toBe("");
+    expect(readLog(p, "systemctl.log")).not.toContain("enable");
+  }
+
+  test("installs with company sign-in: a 0600 settings file DeckTerm's own sign-in check accepts, and the key nowhere but in its file", async () => {
+    const p = await sandbox();
+    const files = await signInFiles(p);
+    const lines: string[] = [];
+    expect(await runInstaller(entraArgs(files), deps(p, lines))).toBe(0);
+    const layout = layoutFor(p.home);
+    expect(mode(layout.settingsFile)).toBe(0o600);
+    const text = readFileSync(layout.settingsFile, "utf8");
+    const settings = parseEnvFile(text).values;
+    expect(settings).toMatchObject({
+      DECKTERM_PUBLISH_MODE: "nginx",
+      CF_ACCESS_REQUIRED: "0",
+      DECKTERM_OIDC_REQUIRED: "1",
+      DECKTERM_OIDC_TENANT_ID: TENANT,
+      DECKTERM_OIDC_CLIENT_ID: CLIENT,
+      DECKTERM_OIDC_ISSUER: "https://login.microsoftonline.com/" + TENANT + "/v2.0",
+      DECKTERM_OIDC_REDIRECT_URI: ORIGIN + "/auth/callback",
+      DECKTERM_OIDC_CLIENT_KEY_FILE: files.key,
+      DECKTERM_OIDC_CLIENT_CERT_FILE: files.cert,
+      TRUSTED_ORIGINS: ORIGIN,
+    });
+    // The server's own check, on the file as written, with the real key files.
+    const checkedNow = await validateOidcConfig(settings);
+    expect(checkedNow.problems.filter((x) => x.level === "error")).toEqual([]);
+    expect(checkedNow.config).not.toBeNull();
+    for (const [where, body] of [
+      ["the settings file", text],
+      ["install.json", readFileSync(layout.installRecord, "utf8")],
+      ["the driver's environment", readLog(p, "driver.log")],
+      ["the output", lines.join("\n")],
+    ] as const) {
+      expect([where, body.includes(files.keyLine)]).toEqual([where, false]);
+    }
+    expect(JSON.parse(readFileSync(layout.installRecord, "utf8")).publishMode).toBe("nginx");
+    // The output names the port, the unit and the URL, never the files or the IDs.
+    for (const value of [files.key, files.cert, TENANT, CLIENT]) expect(lines.join("\n")).not.toContain(value);
+    expect(lines.join("\n")).toContain(ORIGIN + "/auth/signed-out");
+    expect(lines.join("\n")).not.toContain(FAKE_TOKEN);
+  });
+
+  test("a missing key file is refused before anything is written, with DeckTerm's own sentence and what to do", async () => {
+    const p = await sandbox();
+    const files = await signInFiles(p);
+    rmSync(files.key);
+    const lines: string[] = [];
+    expect(await runInstaller(entraArgs(files), deps(p, lines))).toBe(1);
+    const out = lines.join("\n");
+    expect(out).toContain("refused, nothing was changed");
+    expect(lines.some((l) => l.includes("--entra-key-file: ") && l.includes("does not exist") && l.includes("Fix: "))).toBe(true);
+    nothingWritten(p);
+  });
+
+  test("a key file readable by its group, or a link, is refused the same way", async () => {
+    const p = await sandbox();
+    const files = await signInFiles(p, { keyMode: 0o640 });
+    const lines: string[] = [];
+    expect(await runInstaller(entraArgs(files), deps(p, lines))).toBe(1);
+    expect(lines.some((l) => l.includes("--entra-key-file: ") && l.includes("chmod 600"))).toBe(true);
+    nothingWritten(p);
+
+    chmodSync(files.key, 0o600);
+    const linked = join(files.dir, "linked-key.pem");
+    symlinkSync(files.key, linked);
+    const again: string[] = [];
+    expect(await runInstaller(entraArgs({ key: linked, cert: files.cert }), deps(p, again))).toBe(1);
+    expect(again.some((l) => l.includes("--entra-key-file: ") && l.includes("symbolic link"))).toBe(true);
+    nothingWritten(p);
+  });
+
+  test("a key file owned by another account is refused (the account id of the check is the seam)", async () => {
+    const p = await sandbox();
+    const files = await signInFiles(p);
+    const lines: string[] = [];
+    const otherAccount = { ...nodeOidcFileAccess, serviceUid: () => process.getuid!() + 1 };
+    expect(await runInstaller(entraArgs(files), deps(p, lines, { oidcFiles: otherAccount } as Partial<MainDeps>))).toBe(1);
+    expect(lines.some((l) => l.includes("--entra-key-file: ") && l.includes("not owned by the account DeckTerm runs as") && l.includes("chown"))).toBe(true);
+    nothingWritten(p);
+  });
+
+  test("a certificate that does not belong to the key is refused", async () => {
+    const p = await sandbox();
+    const files = await signInFiles(p, { certFor: await createTestClientCredential() });
+    const lines: string[] = [];
+    expect(await runInstaller(entraArgs(files), deps(p, lines))).toBe(1);
+    expect(lines.some((l) => l.includes("--entra-cert-file: ") && l.includes("does not belong"))).toBe(true);
+    nothingWritten(p);
+  });
+
+  test("the written file is checked again with DeckTerm's sign-in check: a refusal then removes what this run created", async () => {
+    const p = await sandbox();
+    const files = await signInFiles(p);
+    const lines: string[] = [];
+    const seen: Array<Record<string, string>> = [];
+    const refuse = async (env: Record<string, string>) => {
+      seen.push(env);
+      return [{ level: "error" as const, key: "DECKTERM_OIDC_CLIENT_KEY_FILE", problem: "The key changed after the check.", fix: "Run the installer again." }];
+    };
+    expect(await runInstaller(entraArgs(files), deps(p, lines, { validateCompanySignIn: refuse } as Partial<MainDeps>))).toBe(1);
+    expect(seen.length).toBe(1);
+    expect(seen[0]!.DECKTERM_OIDC_CLIENT_KEY_FILE).toBe(files.key);
+    expect(lines.some((l) => l.includes("company sign-in check refuses the written settings file"))).toBe(true);
+    const layout = layoutFor(p.home);
+    expect(existsSync(layout.settingsFile)).toBe(false);
+    expect(existsSync(join(p.home, ".deckterm"))).toBe(false);
+    expect(readLog(p, "driver.log")).toBe("");
+    // The key files were never the installer's to remove.
+    expect(existsSync(files.key) && existsSync(files.cert)).toBe(true);
+  });
+
+  test("a second run is nothing to do; --uninstall keeps the state folder, the settings file and the key files", async () => {
+    const p = await sandbox();
+    const files = await signInFiles(p);
+    expect(await runInstaller(entraArgs(files), deps(p, []))).toBe(0);
+    const layout = layoutFor(p.home);
+    const before = snapshot(p.home);
+    const second: string[] = [];
+    expect(await runInstaller(entraArgs(files), deps(p, second))).toBe(0);
+    expect(second[0]).toStartWith("Nothing to do");
+    expect(snapshot(p.home)).toEqual(before);
+    expect(await runInstaller(["--uninstall"], deps(p, []))).toBe(0);
+    expect(existsSync(layout.unitFile)).toBe(false);
+    expect(existsSync(layout.settingsFile)).toBe(true);
+    expect(existsSync(join(p.home, ".deckterm", "deckterm.db"))).toBe(true);
+    expect(readFileSync(files.key, "utf8")).toContain(files.keyLine);
+    expect(existsSync(files.cert)).toBe(true);
+  });
+
+  test("--adopt registers a company sign-in install made by hand (guide 8.0) without touching its settings", async () => {
+    const p = await sandbox();
+    const files = await signInFiles(p);
+    expect(await runInstaller(entraArgs(files), deps(p, []))).toBe(0);
+    const layout = layoutFor(p.home);
+    rmSync(layout.installRecord);
+    const settingsBefore = readFileSync(layout.settingsFile, "utf8");
+    expect(await runInstaller(["--adopt"], deps(p, []))).toBe(0);
+    expect(readFileSync(layout.settingsFile, "utf8")).toBe(settingsBefore);
+    const record = JSON.parse(readFileSync(layout.installRecord, "utf8"));
+    expect(Inst.validInstallRecord(record)).toBe(true);
+    expect(record.publishMode).toBe("nginx");
   });
 });

@@ -7,6 +7,9 @@
 #
 #   bash scripts/fresh-install-e2e/run.sh          CI only: creates accounts,
 #                                                  installs packages, runs the root step
+#   bash scripts/fresh-install-e2e/run.sh --signin CI only: the same with the company
+#                                                  sign-in profile (signin.e2e.test.ts,
+#                                                  installer slice 15), on its own machine
 #   bash scripts/fresh-install-e2e/run.sh --list   prints the steps and their time
 #                                                  budgets; changes nothing
 #
@@ -18,8 +21,13 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 if [[ "${1:-}" == "--list" && $# -eq 1 ]]; then
   exec bun "$REPO_ROOT/scripts/fresh-install-e2e/steps.ts" --list
 fi
+pass=cloudflare
+if [[ "${1:-}" == "--signin" && $# -eq 1 ]]; then
+  pass=signin
+  shift
+fi
 if [[ $# -ne 0 ]]; then
-  echo "usage: bash scripts/fresh-install-e2e/run.sh [--list]" >&2
+  echo "usage: bash scripts/fresh-install-e2e/run.sh [--signin | --list]" >&2
   exit 2
 fi
 
@@ -79,8 +87,13 @@ for _ in $(seq 1 10); do
 done
 
 # ── The test ───────────────────────────────────────────────────────────────
-say "01-21 the documented install, step by step"
 cd "$REPO_ROOT"
+# Each step has its own limit (steps.ts); --timeout only bounds a hung hook.
+if [[ "$pass" == "signin" ]]; then
+  say "S01-S21 the documented install with company sign-in, step by step"
+  export FRESH_INSTALL_E2E=signin FRESH_INSTALL_E2E_LOG_DIR="$LOG_DIR"
+  exec bun test --timeout 300000 ./scripts/fresh-install-e2e/signin.e2e.test.ts
+fi
+say "01-21 the documented install, step by step"
 export FRESH_INSTALL_E2E=1 FRESH_INSTALL_E2E_LOG_DIR="$LOG_DIR"
-# Each step has its own limit (steps.ts); this one only bounds a hung hook.
 exec bun test --timeout 300000 ./scripts/fresh-install-e2e/fresh-install.e2e.test.ts

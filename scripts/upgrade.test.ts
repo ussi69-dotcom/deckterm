@@ -660,3 +660,36 @@ describe("install-record.ts", () => {
     expect(isOlderVersion("abc", "1.0.0")).toBe(false);
   });
 });
+
+// Installer slice 15: a server installed with the company sign-in profile has
+// publish mode nginx in install.json; upgrade and rollback read only the
+// port, the trial port and the unit from it, and keep the rest as it is.
+describe("a server installed with company sign-in (installer slice 15)", () => {
+  const nginxRecord = (p: Box) => {
+    const record = { ...RECORD, publishMode: "nginx" };
+    writeFileSync(join(p.deploy, "shared", "install.json"), JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
+    return record;
+  };
+
+  test("upgrades the same way, and install.json keeps publish mode nginx", () => {
+    const p = sandbox();
+    const record = nginxRecord(p);
+    const up = run(p, UPGRADE, copyIn(p, makeArchive(p, "2.0.0")));
+    expect(up.code).toBe(0);
+    expect(envOf(readLog(p, "driver.log"))).toMatchObject({ TARGET_PORT: String(PORT), CANDIDATE_PORT: String(CANDIDATE), SYSTEMD_SERVICE: "deckterm.service" });
+    expect(JSON.parse(readFileSync(join(p.deploy, "shared", "install.json"), "utf8"))).toEqual({ ...record, version: "2.0.0" });
+  });
+
+  test("rolls back the same way, and install.json keeps publish mode nginx", () => {
+    const p = sandbox();
+    const record = nginxRecord(p);
+    const releases = join(p.deploy, "releases");
+    installRelease(releases, "0.9.0");
+    symlinkSync(join(releases, "0.9.0"), join(p.deploy, "previous"));
+    const back = run(p, ROLLBACK, []);
+    expect(back.code).toBe(0);
+    expect(envOf(readLog(p, "rollback.log"))).toMatchObject({ TARGET_PORT: String(PORT), SYSTEMD_SERVICE: "deckterm.service" });
+    expect(readlinkSync(join(p.deploy, "current"))).toBe(join(releases, "0.9.0"));
+    expect(JSON.parse(readFileSync(join(p.deploy, "shared", "install.json"), "utf8"))).toEqual({ ...record, version: "0.9.0" });
+  });
+});

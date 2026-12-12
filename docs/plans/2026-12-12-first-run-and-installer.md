@@ -296,6 +296,28 @@ one independent review before they land. Production, real servers and repository
 - **Verify on dev:** read-through by a fresh agent session following only the guide in a scratch home with fakes.
 - **Undo:** revert.
 
+### Slice 15. Company sign-in profile of the installer [security], size M
+
+- **Goal:** one documented command, with the values the company's Entra administrator hands over, installs
+  DeckTerm with company sign-in (Microsoft Entra ID through OpenID Connect, built in the company sign-in plan,
+  slices O1 to O7) switched on; the installer never writes a settings file the server then refuses.
+- **Files:** `scripts/install.ts` (options `--entra-tenant`, `--entra-client-id`, `--entra-key-file`,
+  `--entra-cert-file`; the pure `companySignInSettings`; `gatherFacts` runs DeckTerm's own company sign-in check,
+  `validateOidcConfig` of `backend/services/oidc-config.ts`, on the values and the real key and certificate files;
+  the executor runs it again on the written file; the last lines); `docs/install-dedicated-server.md` (8.0 becomes
+  the one command, the hand-made steps move to 8.0a); `scripts/fresh-install-e2e/` (a second CI pass);
+  `.github/workflows/ci.yml` (job `fresh-install-signin`); `CHANGELOG.md`.
+- **Tests that fail first:** `scripts/install.test.ts` (the settings written, every refusal of the options, the
+  check's errors as refusals by option, the last lines); `scripts/install-exec.test.ts` (a temporary home with a real
+  key made in memory: install, a missing, group-readable, linked or foreign key, a certificate of another key, the
+  check of the written file, a second run, `--uninstall`, `--adopt`); `scripts/fresh-install-e2e/steps.test.ts`
+  (the pure helpers of the CI pass); `scripts/upgrade.test.ts` (upgrade and rollback of such a server, a guard).
+- **Verify on dev:** a private instance in production mode (no development flag) with the settings the installer
+  writes, the test-only preload and the stand-in issuer of the CI pass: the short health answer, `/auth/login` to
+  the configured issuer, a first sign-in, the setup token, a terminal echo.
+- **Undo:** revert; nothing is stored. A server installed with the profile keeps running; `--uninstall` removes it
+  as any other.
+
 ### Order and sizes at a glance
 
 | # | Slice | Part | Size | Security review |
@@ -314,6 +336,7 @@ one independent review before they land. Production, real servers and repository
 | 12 | Release workflow and archive install | releases | M | yes |
 | 13 | Upgrade and rollback commands | releases | M | yes |
 | 14 | Documentation sweep | all | S | no |
+| 15 | Company sign-in profile of the installer | installer | M | yes |
 
 Slices 1-5 are independent of 6-14 except that 3 needs 2's `tokenExpiresAt`, 5 builds on 1, 8 needs 6 and 7,
 10 needs 8, 12 needs 7, and 13 needs 12. Rough total: four to six weeks of slices.
@@ -608,3 +631,28 @@ Slices 1-5 are independent of 6-14 except that 3 needs 2's `tokenExpiresAt`, 5 b
   (the check runs and fails), and the runbook names the way out; a server installed before this slice has no upgrade command in its
   running release and moves to one the way it was installed. For slice 14: the install guide should point to
   section 8 of the runbook, and the layout in `deploy/README.md` should name `incoming/`.
+- **Slice 15, 12 December 2026.** Built as written, with these differences. The profile is chosen by its four
+  options (`--entra-tenant`, `--entra-client-id`, `--entra-key-file`, `--entra-cert-file`) together with the
+  existing `--public-origin`; there is no separate switch. It writes publish mode `nginx` with
+  `DECKTERM_OIDC_REQUIRED=1` (the company sign-in design, section 7), not the publish mode `oidc` the design's word
+  list foresaw: no such mode exists. The issuer (`https://login.microsoftonline.com/<tenant>/v2.0`) and the redirect
+  address (`<public origin>/auth/callback`) are made from the values, so there is no option for them. Before anything
+  changes, `gatherFacts` runs the server's own check (`validateOidcConfig`) on the values with the real key and
+  certificate, and each of its errors becomes a refusal named by the option; the executor runs it again on the
+  written settings file and removes what the run created if it refuses. The installer refuses besides: a missing
+  option (with where its value comes from), an ID that is not a lower-case GUID, a multi-tenant name or a GUID of
+  one repeated digit, a key or certificate value that is not an absolute path (never echoed), one file for both, a
+  file inside the release, `~/apps/deckterm` or the state folder, and `--cf-team`, `--cf-aud`, `--owner-email`,
+  `--single-tenant` or another `--publish-mode` with the profile. The CI proof is a second job,
+  `fresh-install-signin`, on its own machine, not a second pass inside `fresh-install`: that job's 21 steps and its
+  step budget (17 of 20 minutes) are pinned by tests. Its 21 steps (S01 to S21) follow guide 8.0 with a stand-in for
+  Entra inside the test process (the in-process test issuer behind 127.0.0.1, reached through a test-only preload),
+  DeckTerm in production mode with exactly the installer's settings, and script the first person's whole sign-in
+  without a browser: `/auth/login`, the issuer's authorization step, the callback, the setup token, a terminal echo.
+  Checks: `install.test.ts` 87 (12 new), `install-exec.test.ts` 81 (8 new), `fresh-install-e2e/steps.test.ts` 34
+  (12 new), `upgrade.test.ts` 22 (2 new guards). The sign-in walk was rehearsed against a private instance in
+  production mode with the stand-in and the preload; the CI jobs themselves have not run. Not decided here, and
+  named in guide 8.0: the publish mode and the client address behind Microsoft's application proxy (the company
+  server exposure design). Known limits: the key made by the guide's openssl command is exercised only in CI (the
+  local rehearsal used a key made in memory); refusal lines from the server's check name the key's path, which the
+  administrator typed.
