@@ -44,7 +44,20 @@ export type BootMode = "cf" | "tunnel";
  * follows the link (every folder on the way and the link belong to root or
  * dtalice; fix rounds 1 and 2).
  */
-export const LINKED_GRANTED_ROOT = "/home/dtalice/linked-link";
+export const LINKED_GRANTED_ROOT = join(homeOfAccount("dtalice"), "linked-link");
+
+/** An account's home as the account database gives it (setup-accounts.sh
+ *  reads it the same way), so no home path is written into this file. A
+ *  machine without the account (one that only type-checks the suite) gets a
+ *  folder that does not exist. */
+function homeOfAccount(name: string): string {
+  try {
+    const entry = execFileSync("getent", ["passwd", name], { encoding: "utf8" });
+    return entry.trim().split(":")[5] || "/nonexistent-" + name;
+  } catch {
+    return "/nonexistent-" + name;
+  }
+}
 
 /**
  * A granted folder of dtbob's inside a folder every account may write
