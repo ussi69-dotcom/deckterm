@@ -1,14 +1,14 @@
 ---
 status: active
 updated: 2026-12-12
-next: sign-in O1, installer slice 6 and isolation I4 (agents running); his answers on the look (slice 2, then slices 3 to 5); then the queue.
+next: sign-in O1, isolation I4 and installer slice 8 (agents running); read CI `isolation-e2e` (the restart case); his answers on the look; then the queue.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (12 Dec 2026, 03:00 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M and R are its items) is closed. `origin/main` = `b834134` (production, untouched). Phase 2: `dev` code = `37cf9b0`, gated (gate 25), running on 4174 since 03:02 UTC; the Log below the card says what it holds.
+**Status (12 Dec 2026, 03:16 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M and R are its items) is closed. `origin/main` = `b834134` (production, untouched). Phase 2: `dev` code = `8b7154a`, gated (gate 27), running on 4174 since 03:16 UTC; the Log below the card says what it holds.
 
 ## Goal in the owner's words (each with its check)
 
@@ -48,7 +48,8 @@ Audit folder (briefs, reports, Codex outputs, pictures): `~/.local/state/deckter
 - Look slices 2 to 5: built and gated, NOT merged; top of the stack `feature/look-s05-rest` (tree `look-s05`). They wait for his answers bf3954d9 and 77444c6f.
 - Subagents (Opus, high; briefs `_brief-<name>.md`, reports `<name>-report.md` in the audit folder; trees under `/home/deploy/deckterm_wt/`):
   - `oidc-r1` sign-in O1 (settings, refusals, test issuer; then O2 on the same branch, then Codex review R1), `a3869a7c7771e6913`
-  - `inst-s06` installer slice 6 (one unit template) and `iso-i04` isolation I4 (broker protocol 3): ids in the Log
+  - `iso-i04` isolation I4 (broker protocol 3; security), `ad2ac8bb3177ba36b`
+  - `inst-s08` installer slice 8 (the installer and its root step; security, large): id in the Log
 - What to do when each returns: "Running work in detail" below the card.
 
 ## Open owner questions
@@ -63,12 +64,13 @@ All 15 audit proposals are approved and taken by me (list below the card; wordin
 2. The weekly sweep's list for me (below the card): O13 next.
 3. Admin rule: stop an administrator at other people's home roots (with isolation). The rest is in the promotion checklist.
 4. Company-server plan: read the client address behind the connector (with sign-in's per-address limits); task checks answer at once (with `tasks-what-next`).
-5. Installation (`docs/plans/2026-12-12-first-run-and-installer*.md`: 1 to 5 and 7 on `dev`, 6 runs, then 8 to 14), isolation (I1 to I3 on `dev`, I4 runs, then I5 to I13), sign-in (O1 runs, then O2 to O8).
+5. Installation (`docs/plans/2026-12-12-first-run-and-installer*.md`: 1 to 7 on `dev`, 8 runs, then 9 to 14), isolation (I1 to I3 on `dev`, I4 runs, then I5 to I13), sign-in (O1 runs, then O2 to O8).
 6. Features he approved; the long list and the promotion checklist are below the card.
 
 ## While waiting
 
-- O17 (a JSON null body answers 500 in about thirty routes): a small fix of my own, after the running `server.ts` slices merge.
+- Isolation on and the unit run with no-new-privileges: say it plainly at start-up and in the doctor (small, mine).
+- The command-line doctor does not see what a unit sets with `Environment=` (on dev it says "no sign-in source"; the Setup panel is right): let it take a unit name and read that unit's environment.
 
 ## Command recipes
 
@@ -213,6 +215,8 @@ All 15 proposals of the audit are approved (11 Dec) and taken by me. The exact w
 - 2026-12-12 02:15 UTC: CI on `e7823a8` (the code of `1fc311c`): unit, smoke and `isolation-e2e` green; the Alice-and-Bob suite ran 60 cases, 0 failed, with I2's new case ("isolation with a protocol-1 broker refuses (broker_too_old)") passing. Milestone for installer slice 2 and isolation I2 sent, status line and knowledge base updated. Briefs written for installer slice 6 and isolation I4 (start when a lane frees). Sign-in slice O1 started as a third lane (subagent, tree `oidc-r1`); my decision in its brief: until slice O5 ships the sign-in routes, a server with a fully valid OIDC configuration still refuses to start (one constant, flipped by O5), so the gap between the slices cannot leave a server that starts with no working way in.
 - 2026-12-12 02:40 UTC: installer slice 5 (`a1070ad`), isolation I3 (`61280c9`) and installer slice 7 (`81a24e4`) are built, read whole by me and committed on their branches; the combined tree is `feature/inst-s05-doctor` in tree `inst-s05` (the other two merged in). Gate 23 on it: `tsc` 0, unit 0, 37 lines "0 fail"; trial start with dev's settings passed. My own additions before the review: I3's delete route revokes recorded roots also when the account lookup throws; slice 7 refuses on a leftover schema contract, a busy target port and `runtime.json`. ONE Codex review of all three, text only (`codex-review-s05-i03-s07.txt`): P1s B1 (the doctor ran `tmux` found through a `PATH` the settings file sets), B2 (the atomic rewrite of the settings file lost a restricted group), C1 (a state folder inside the release folder would be removed by cleanup), and P2s A1 to A4, B3 to B7, C4, C6: all sent back to the three subagents as fixes with tests. Rejected with the reason: C2 (a release tree that plants a `RELEASE_ID` link is the code about to run as the service: trusted input), C3 (a racing rename of the release folder needs the service account itself), C5 and C7 (order of `mkdir`/`chmod` and a signal during `mkdir`: unchanged shared code of the normal path, the paths are the operator's own), C8 (a state-folder path in a refusal is not a secret; the candidate log dump is the normal path's). Decided on the agents' escalations: the Setup panel keeps getting configuration problems from the command-line doctor (no existing test changed); the unit tests that reach this host's installed broker for the throwaway account stay as they are. Next: read the three fix diffs, merge again, ONE gate, one Codex re-check of the P1s, merge into `dev`.
 - 2026-12-12 03:00 UTC: installer slices 5 and 7 and isolation I3 are on `dev` (one merge, `37cf9b0`). All review findings fixed by the same subagents with tests and read by me: slice 5 `2471ae0`, I3 `006942a`, slice 7 `4bf7993` and `edbec24`. Codex re-check (`codex-recheck-s05-i03-s07.txt`): B1 and B2 closed, the two rejected findings accepted, no new P1; C1 still open in one made-up case (a state path through the future `current` link), closed in two layers with tests and my own reading, no third Codex call. My own change in slice 7: the unit is stopped also after a failed start. Gate 25 on the merged tree: `tsc` 0, unit 0, 37 lines "0 fail", census 0; trial start with dev's settings passed. Delivery records in both plans. Codex after two calls: 29 % of the week.
+- 2026-12-12 03:10 UTC: installer slice 6 built (subagent); its escalation showed a conflict in the design: `NoNewPrivileges=true` in the service unit is inherited by every shell (no `sudo` in a terminal) and blocks the `sudo -n` call to the isolation broker, so an installer-made server with isolation could not start a shell. Both running units on this host have it off; only the old example had it on. Decided for him (to report): the shipped unit leaves it out, with a comment and a documented drop-in for servers that use neither. Follow-up for the isolation plan: start-up and the doctor should say plainly when isolation is on and the service runs with no-new-privileges (`NoNewPrivs: 1` in `/proc/self/status`). The sweep's O17 is built (`feature/o17-null-json-body`, 30 routes and the resize route; a JSON body that is not an object reads as an empty object), gate running. Brief for installer slice 8 written (`_brief-inst-s08.md`).
+- 2026-12-12 03:16 UTC: installer slice 6 (`ab35107`), the sweep's O17 (`19e39eb`) and a fix of I3's restart case are on `dev` (merge `8b7154a`); gate 27: `tsc` 0, unit 0, 38 lines "0 fail", census 0; trial start passed. CI on `c4af326` had failed in `isolation-e2e` only: the new restart case passed everything it is about (home answered after the restart, terminal ran as her account, bob refused) and failed its last line, which assumed one `os_mapping.create` allow row where one mapping writes two; the case now counts the rows before and after the restart (`e4457af`). Unit and smoke were green. Read `isolation-e2e` on the new head.
 
 ## Traps
 
