@@ -1,5 +1,5 @@
 import { ApiRequest as Request } from "./test-support/api-request";
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import {
   mkdtemp,
   rm,
@@ -258,3 +258,169 @@ test("echoes the requestId back for client-side staleness matching", async () =>
   const data = (await res.json()) as any;
   expect(data.requestId).toBe(42);
 });
+
+// ── Everyday slice E5: a cut-short search says so; hidden files are counted ──
+
+test("a search that a newer search of the same person stops answers as cut short", async () => {
+  // GNU grep takes many seconds for a back-referencing pattern on a long line,
+  // so the first search is still running when the second one arrives.
+  const slowDir = join(allowedRoot, "slow-grep");
+  await mkdir(slowDir, { recursive: true });
+  await writeFile(join(slowDir, "long.txt"), "abcdefghij".repeat(300) + "\n");
+  try {
+    const started = Date.now();
+    const first = search({
+      cwd: slowDir,
+      query: "^(.*)(.*)\\2\\1\\1$",
+      regex: true,
+    });
+    await new Promise((r) => setTimeout(r, 400));
+    const second = await search({
+      cwd: join(allowedRoot, "sub"),
+      query: "NEEDLE_MARKER",
+    });
+    expect(second.status).toBe(200);
+    const res = await first;
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as any;
+    // Stopped by the newer search, not by the 5-second limit.
+    expect(Date.now() - started).toBeLessThan(4000);
+    expect(data.truncated).toBe(true);
+    expect(data.superseded).toBe(true);
+    // The count of hidden files of a stopped search is not complete either.
+    expect(data.leftOut.complete).toBe(false);
+  } finally {
+    await rm(slowDir, { recursive: true, force: true });
+  }
+}, 20000);
+
+test("files left out because their names look like secrets are counted, never named", async () => {
+  const res = await search({ cwd: allowedRoot, query: "NEEDLE_MARKER" });
+  expect(res.status).toBe(200);
+  const data = (await res.json()) as any;
+  // .env, .ENV, app_token.txt, id_rsa, ID_RSA, github-token.txt, token.json,
+  // secrets/notes.txt, vault.gpg, pub.asc and .kube/config all hold the marker.
+  expect(data.leftOut).toEqual({
+    count: 11,
+    reason: "secret_name",
+    complete: true,
+  });
+  const text = JSON.stringify(data);
+  for (const name of [
+    ".env",
+    ".ENV",
+    "app_token",
+    "id_rsa",
+    "ID_RSA",
+    "github-token",
+    "token.json",
+    "/secrets/",
+    "vault.gpg",
+    "pub.asc",
+    ".kube",
+  ]) {
+    expect(text).not.toContain(name);
+  }
+});
+
+test("a big secret-named file with one long matching line neither cuts the search short nor leaks", async () => {
+  // A tokenizer.json with one very long line is common on a machine-learning
+  // server; its matching line is over the 2 MB output budget.
+  const dir = join(allowedRoot, "big-secret-name");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "tokenizer.json"), "x".repeat(2 * 1024 * 1024 + 100) + " MARK_E5_BIG " + "y".repeat(1000) + "\n");
+  await writeFile(join(dir, "plain.txt"), "an ordinary MARK_E5_BIG line\n");
+  try {
+    const res = await search({ cwd: dir, query: "MARK_E5_BIG" });
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as any;
+    expect(data.truncated).toBe(false);
+    expect(data.matches.map((m: any) => m.path.split("/").pop())).toEqual([
+      "plain.txt",
+    ]);
+    expect(data.leftOut).toEqual({
+      count: 1,
+      reason: "secret_name",
+      complete: true,
+    });
+    expect(JSON.stringify(data)).not.toContain("tokenizer");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("each hidden file is counted once, whichever pass found it", async () => {
+  // Token.JS and .ENV slip past the case-sensitive name globs and are dropped
+  // by the server-side check; app_token.txt is hidden by the globs and found
+  // by the names-only pass.
+  const dir = join(allowedRoot, "mixed-case-names");
+  await mkdir(dir, { recursive: true });
+  for (const name of ["Token.JS", ".ENV", "app_token.txt", "plain.txt"]) {
+    await writeFile(join(dir, name), "x MARK_E5_CASE\n");
+  }
+  try {
+    const res = await search({ cwd: dir, query: "MARK_E5_CASE" });
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as any;
+    expect(data.matches).toHaveLength(1);
+    expect(data.leftOut).toEqual({
+      count: 3,
+      reason: "secret_name",
+      complete: true,
+    });
+    const text = JSON.stringify(data);
+    for (const name of ["Token.JS", ".ENV", "app_token"]) {
+      expect(text).not.toContain(name);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a search that reaches its result cap answers without waiting for the count pass", async () => {
+  // The names-only count pass is made slow (a back-referencing pattern on a
+  // long line of a secret-named file runs far longer than the 5-second search
+  // limit), while the main pass is fast and reaches maxResults at once.
+  const dir = join(allowedRoot, "cap-vs-count");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "one.txt"), "MARK_E5_CAP one\n");
+  await writeFile(join(dir, "two.txt"), "MARK_E5_CAP two\n");
+  await writeFile(join(dir, "slow_token.txt"), "abcdefghij".repeat(300) + "\n");
+  const realSpawn = Bun.spawn;
+  const countProcs: any[] = [];
+  const spy = spyOn(Bun, "spawn").mockImplementation(((
+    args: any,
+    opts: any,
+  ) => {
+    if (
+      Array.isArray(args) &&
+      args.includes("MARK_E5_CAP") &&
+      args.includes("-rlIZ")
+    ) {
+      const slowed = args.map((a: string) =>
+        a === "-F" ? "-E" : a === "MARK_E5_CAP" ? "^(.*)(.*)\\2\\1\\1$" : a,
+      );
+      const p = realSpawn(slowed, opts);
+      countProcs.push(p);
+      return p;
+    }
+    return realSpawn(args, opts);
+  }) as any);
+  try {
+    const started = Date.now();
+    const res = await search({ cwd: dir, query: "MARK_E5_CAP", maxResults: 1 });
+    const elapsed = Date.now() - started;
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as any;
+    expect(data.truncated).toBe(true);
+    expect(data.leftOut.complete).toBe(false);
+    expect(countProcs).toHaveLength(1);
+    // The count pass was stopped (killed), not left to end by itself.
+    expect(countProcs[0].signalCode).not.toBeNull();
+    // Without the early stop the answer waits for the 5-second limit.
+    expect(elapsed).toBeLessThan(2500);
+  } finally {
+    spy.mockRestore();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 20000);

@@ -10315,7 +10315,8 @@ body.ide-mode #workspace-area {
 }
 
 .ide-replace-empty,
-.ide-replace-banner {
+.ide-replace-banner,
+.ide-search-leftout {
   padding: 8px;
   font-size: 12px;
   color: var(--secondary);

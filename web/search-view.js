@@ -153,6 +153,33 @@ function replaceResultBadge(state) {
   }
 }
 
+// One plain line about the files the server left out because their names
+// look like secrets. The server sends a count and a reason only, never the
+// names; complete:false means the search was stopped or cut short, so the
+// count is a lower bound ("At least"). Empty when nothing was counted or the
+// answer carries no count (a cut-short search already says it was cut short).
+function leftOutNotice(leftOut) {
+  if (!leftOut || leftOut.reason !== "secret_name") return "";
+  const count = Number.isInteger(leftOut.count) ? leftOut.count : 0;
+  if (count <= 0) return "";
+  const line =
+    count === 1
+      ? "1 file was left out because its name looks like a secret"
+      : `${count} files were left out because their names look like secrets`;
+  return leftOut.complete === false ? `At least ${line}` : line;
+}
+
+// The banner over a replace preview. A preview whose file search a newer
+// search stopped is incomplete and offers nothing to apply; one with too many
+// matching files asks for a narrower query.
+function replacePreviewBanner(data) {
+  if (data && data.superseded)
+    return "A newer search stopped this preview before it finished — press Replace again.";
+  if (data && data.globallyTruncated)
+    return "Too many matching files — narrow your query to replace.";
+  return "";
+}
+
 // ── DOM controller (browser-only) ────────────────────────────────────────────
 
 // Options:
@@ -188,6 +215,7 @@ class SearchViewController {
     this._requestSeq = 0;
     this._latestRequestId = 0;
     this._results = []; // grouped results last rendered
+    this._leftOut = null; // last search answer's count of files left out
     this._regex = false;
 
     // ── Replace-in-files state (D4) ────────────────────────────────────────
@@ -294,11 +322,15 @@ class SearchViewController {
       return;
     }
     const groups = this._results;
+    const notice = leftOutNotice(this._leftOut);
+    const noticeHtml = notice
+      ? `<div class="ide-search-leftout">${this.esc(notice)}</div>`
+      : "";
     if (!Array.isArray(groups) || groups.length === 0) {
-      host.innerHTML = "";
+      host.innerHTML = noticeHtml;
       return;
     }
-    let html = "";
+    let html = noticeHtml;
     for (const group of groups) {
       const fileName = (group.path || "").split("/").pop() || group.path || "";
       const rows = group.matches
@@ -330,8 +362,17 @@ class SearchViewController {
   // user-supplied string (paths, before/after text) goes through this.esc().
   renderReplacePreviewHtml() {
     const data = this._replaceData;
+    // A preview whose file search was stopped is incomplete: no file list and
+    // nothing to apply, only the banner.
+    if (data && data.superseded) {
+      return `<div class="ide-replace-banner">${this.esc(replacePreviewBanner(data))}</div>`;
+    }
+    const notice = leftOutNotice(data && data.leftOut);
+    const noticeHtml = notice
+      ? `<div class="ide-search-leftout">${this.esc(notice)}</div>`
+      : "";
     if (!data || !Array.isArray(data.files) || data.files.length === 0) {
-      return `<div class="ide-replace-empty">No matches to replace.</div>`;
+      return `<div class="ide-replace-empty">No matches to replace.</div>${noticeHtml}`;
     }
     const applying = this._replacePhase === "applying";
     const applied = this._replacePhase === "applied";
@@ -346,6 +387,7 @@ class SearchViewController {
     if (data.globallyTruncated) {
       html += `<div class="ide-replace-banner">Too many matching files — narrow your query to replace.</div>`;
     }
+    html += noticeHtml;
     for (const file of data.files) {
       const fileName = (file.path || "").split("/").pop() || file.path || "";
       const eligibilityLabel = replaceFileEligibilityLabel(
@@ -480,6 +522,7 @@ class SearchViewController {
     const requestId = ++this._requestSeq;
     this._latestRequestId = requestId;
 
+    this._leftOut = null;
     if (!query) {
       this._results = [];
       this.renderResults();
@@ -524,6 +567,7 @@ class SearchViewController {
       if (isStaleResponse(requestId, this._latestRequestId)) return;
       const groups = groupSearchResults(body.matches);
       this._results = groups;
+      this._leftOut = body.leftOut || null;
       this.renderResults();
       const total = searchTotalMatches(groups);
       if (total === 0) {
@@ -659,7 +703,9 @@ class SearchViewController {
       const files = Array.isArray(body.files) ? body.files : [];
       const eligible = files.filter((f) => f.eligible).length;
       this.setStatus(
-        body.globallyTruncated
+        body.superseded
+          ? replacePreviewBanner(body)
+          : body.globallyTruncated
           ? "Too many matches — narrow your query to replace."
           : `${files.length} file${files.length === 1 ? "" : "s"} match (${eligible} replaceable)`,
       );
@@ -783,6 +829,8 @@ const SearchViewModule = {
   buildReplaceApplyFileList,
   formatReplaceCounts,
   replaceResultBadge,
+  leftOutNotice,
+  replacePreviewBanner,
   SearchViewController,
 };
 
@@ -804,5 +852,7 @@ if (typeof exports !== "undefined") {
   exports.buildReplaceApplyFileList = buildReplaceApplyFileList;
   exports.formatReplaceCounts = formatReplaceCounts;
   exports.replaceResultBadge = replaceResultBadge;
+  exports.leftOutNotice = leftOutNotice;
+  exports.replacePreviewBanner = replacePreviewBanner;
   exports.SearchViewController = SearchViewController;
 }

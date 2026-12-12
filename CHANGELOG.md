@@ -36,6 +36,8 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 
 ### Fixed
 
+- A search that a newer search stops now says it was cut short, and a replace preview built from it offers nothing to apply and asks you to press Replace again, so a replace can no longer change only some of the matching files and call itself complete.
+- Search and replace still hide files whose names look like secrets, but now say how many files they left out for that reason (a count only, never their names; "at least" when the search was cut short). With per-user isolation on, search and replace do not give this count yet.
 - A request body that is valid JSON but not an object gets a clear answer instead of a server error.
 - A folder whose name contains `#` or `%` opens as named, and its terminal transcript is recorded.
 - Discarding changes in the git panel works for file names with spaces or other special characters, and the history keeps commit subjects that contain `|`.
