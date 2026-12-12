@@ -33,6 +33,7 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 - With per-user isolation on, DeckTerm needs the root helper of this release. Install it again before you upgrade (`scripts/broker/install-broker.sh`); with an older one the server refuses to start and says so.
 - A refused request shows a message with the reason and what fixes it, instead of a bare browser alert.
 - The systemd service file needs no editing; it is copied as it is. The example settings file now asks for Cloudflare Access sign-in by default.
+- The interface has a calmer look: neutral surfaces, one light primary button, and amber only where an agent needs you (agent badges, warnings and git "modified" are neutral now). The Accent setting no longer offers orange (a saved orange becomes blue), and a tab or tile-group colour that was amber or orange changed once.
 
 ### Fixed
 
