@@ -1,14 +1,14 @@
 ---
 status: active
 updated: 2026-12-12
-next: read the two hardening slices when their agents return (tests, commit, ONE Codex review each), land isolation and installer; brief sign-in O5; his answers (919c8cc4 promotion of the tmux fix, two look questions); re-take proposals before 10:45 UTC.
+next: isolation I7 (branch pushed: read CI's isolation-e2e, gate 32, ONE Codex review, land); then brief sign-in O6 and installer 11; his answers (919c8cc4, bf3954d9, 77444c6f, fb9efbdc); re-take proposals before 10:45 UTC.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (12 Dec 2026, 05:00 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M and R are its items) is closed. `origin/main` = `b834134` (production, untouched). Phase 2: `dev` code = `69d4de3` (sign-in O1 to O4 and the tmux format fix), gated (gate 29, 41 calls); the Log below the card says what it holds.
+**Status (12 Dec 2026, 06:45 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M and R are its items) is closed. `origin/main` = `b834134` (production, untouched). Phase 2: `dev` = `22afc4f` (installer 1-10, isolation I2-I6, both hardened; sign-in O1-O5 with a development issuer; the tmux format fix), gated (gate 31: 46 calls, 3,317 tests) and green in CI; the Log below the card says what it holds.
 
 ## Goal in the owner's words (each with its check)
 
@@ -16,7 +16,7 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 
 | His words | Check, and where it stands |
 | --- | --- |
-| "audit a da navrhy na opravy, refaktory, zrychleni, optimalizace, zlepseni ux a nove funkce", "podle naseho upgrade skillu", "herdr ... nebo jeste T3 code" | Met by the report. No second Codex round. |
+| "audit a da navrhy na opravy, refaktory, zrychleni, optimalizace, zlepseni ux a nove funkce", "herdr ... nebo jeste T3 code" | Met by the report. No second Codex round. |
 | "minimalne lepsi instalaci na novy server" | Open: a first-time install on a clean machine passes from one documented command, proven by a test. |
 | "dotahnout tu multiuserovost" | Open: M1 to M13 of part (c), each closed with tests. |
 | "zabezpecovaci vrstvu" | Open: S1 to S12 of part (d), slices with tests and one Codex review. |
@@ -30,13 +30,13 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 - `main` is production: no push or merge to `main` without his word for that one promotion. Never restart `deckterm.service`. Nothing on R9700 or the company server.
 - No Workflow tool. Agent subagents only, `model` ('opus' or 'haiku'; 'sonnet' is blocked until 14 Jan 2027) and `effort` on every call, each prompt ending "Do not call the advisor tool."
 - Phase 2 without asking: installation, multi-user, security. Branch flow `feature/*` to `dev`, validated on 4174, plan document and tests per larger slice. All else waits for his click.
-- Security code: one Codex review and one re-check per change; `codex-budget status` first (12 Dec 03:44 UTC: 29 % of the week). Give Codex the text only and say "do not read the repository".
-- Interface, logo and motion: pictures first; Codex is named for design proposals (owner, 22:50 UTC), one brief per question; no paid image generation.
+- Security code: one Codex review and one re-check per change; `codex-budget status` first (12 Dec 06:17 UTC: 3 % of the week). Give Codex the text only and say "do not read the repository".
+- Interface, logo, motion: pictures first; Codex named for design proposals; no paid image generation.
 - The Slack question about the push key is October bookkeeping, not an open decision.
 - While a weekly sweep unit (`op-upkeep-upgrade-deckterm*`) runs: no e2e suite, no restart of `deckterm-dev.service`. Do not repeat its items.
-- An approved proposal: do exactly what `upkeep take` printed, then `done --say` and `announce`.
+- An approved proposal: do exactly what `upkeep take` printed, then `done --say`, `announce`. A take lapses after 6 h: re-take before 10:45 UTC.
 - Shared host: nothing heavy beside my gate; tests against 4174 only. Secrets never in a prompt, log or diff.
-- `.omo/` is untracked and not mine. `web/preview/` is my untracked preview (excluded): remove it once the look is settled.
+- `.omo/` is not mine. `web/preview/`: remove once the look is settled. The guard refuses `git checkout -- <file>`: write files back; leave old worktrees.
 
 **Host slots:** unit gate (3 min); a private instance on 4291-4299 when needed.
 
@@ -45,17 +45,14 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 Audit folder (briefs, reports, Codex outputs, pictures): `~/.local/state/deckterm-operator/2026-12-11-audit/`.
 
 - Listener (background task): restart after every event with `listener.cmd`.
-- Look slices 2 to 5: built and gated, NOT merged; top of the stack `feature/look-s05-rest` (tree `look-s05`). They wait for his answers bf3954d9 and 77444c6f.
-- Subagents (Opus, high; briefs `_brief-<name>.md`, reports `<name>-report.md` in the audit folder; trees under `/home/deploy/deckterm_wt/`):
-  - Sign-in O1 to O4 with reviews R1 and R2 are on `dev` (`69d4de3`, gate 29). O5a (session gate, sign-out, `/api/auth/me`; brief `_brief-oidc-o5a.md`, tree `oidc-o5`, branch `feature/oidc-r3-routes`) runs, `a50eff1fe9a8f6990`; O5b (login, callback, limits, pages) after it; review R3 covers both
-  - Isolation I4-I6 with fixes: `feature/iso-i06-binding` `c706d7e` (CI green), NOT landed; hardening H1 runs (tree `iso-h1`, `a1ba4f6b7302655d5`)
-  - Installer 8-10 + doctor follow-ups: `feature/inst-s10-fresh-install-ci` `d26731f` (CI green before the merge), NOT landed; hardening H1 runs (tree `inst-h1`, `a252fcdee19c56b12`). Each hardening slice gets its own ONE Codex review, then both stacks land
-- What to do when each returns: "Running work in detail" below the card.
+- Sign-in O5 landed 06:38 UTC (`dev` = `22afc4f`); browser rehearsal: `rehearse-signin.ts <tree>` and `signin-shots/` in the audit folder; milestone 06:39 UTC. Owed: KB sync.
+- Isolation I7: `feature/iso-i07-adoption` @ `d350774`, tree `iso-i07` (read whole; `dev` merged; helper protocol 3 required), pushed 06:43 UTC. Owed: CI (six new root restart cases run only there), gate 32, ONE Codex review (claim in `_brief-iso-i07.md`, report `iso-i07-report.md`), land, delivery record.
+- Look slices 2 to 5: built, NOT merged (`feature/look-s05-rest`); they wait for bf3954d9 and 77444c6f.
+- Hardening rulings: the two plans' delivery records. Atomic account count (a possible slice H2): partial patch in the audit folder.
 
 ## Open owner questions
 
-Open: 919c8cc4 (the tmux format fix to production: `now` recommended = a separate small promotion of that one commit, `wait`); bf3954d9 (look slice 2: `all` recommended, `green`, `no`); 77444c6f (look slices 3 to 5: `yes` recommended, `no`). Waiting on him: one command, `~/.local/bin/deckterm-deploy-keys copy`, before the next promotion. To carry out: look direction (da6e9d30: yes, in parts, each shown first); `ack` when the first part lands. The decided-for-him list was reported in the 04:55 UTC milestone.
-
+Open: fb9efbdc (July test install of the root helper here: `remove` recommended, `update`, `keep`; on `remove` hand him ONE tried root command); 919c8cc4 (the tmux fix to production: `now` recommended, `wait`; on `now` follow "Promotion of the tmux fix" below the card); bf3954d9 (look slice 2: `all` recommended, `green`, `no`); 77444c6f (look slices 3 to 5: `yes` recommended, `no`). Waiting on him: one command, `~/.local/bin/deckterm-deploy-keys copy`, before the next promotion. To carry out: look direction (da6e9d30: yes, in parts, each shown first); `ack` when the first part lands.
 All 15 audit proposals are approved and taken by me (list below the card).
 
 ## Queue
@@ -64,12 +61,12 @@ All 15 audit proposals are approved and taken by me (list below the card).
 2. The weekly sweep's list for me (below the card): O13 next.
 3. Admin rule: stop an administrator at other people's home roots (with isolation). The rest is in the promotion checklist.
 4. Company-server plan: read the client address behind the connector (with sign-in's per-address limits); task checks answer at once (with `tasks-what-next`).
-5. Installation (`docs/plans/2026-12-12-first-run-and-installer*.md`: 1 to 7 on `dev`, 8 built; then 9 to 14), isolation (I1 to I3 on `dev`, I4 built, I5 runs; then I6 to I13), sign-in (O1, O2 built; then O3 to O8).
+5. Installation (1 to 10 on `dev`; then 11 to 14), isolation (I1 to I6 on `dev`, I7 built; then I8 to I13), sign-in (O1 to O5 on `dev`; then O6 to O8). Plans: `docs/plans/2026-12-12-*.md`.
 6. Features he approved; the long list and the promotion checklist are below the card.
 
 ## While waiting
 
-- Brief for isolation I7 (with the rule that a server's answers decide only that uid's own terminals, and the two I6 notes from the re-check); KB sync; remove trees `oidc-r1`, `integ-b`, `integ-c`.
+- Brief for sign-in O6 (the notes "For the next slices" in the O5 record of the sign-in plan) and for installer 11; type check for `scripts/` (the tsc gate reads `backend/` only; 9 errors in the two e2e harnesses).
 
 ## Command recipes
 
@@ -93,6 +90,10 @@ bun x tsc --noEmit
 Private instance: memory note `private-instance-recipe`.
 
 <!-- recovery-card-end -->
+
+## Promotion of the tmux fix (question 919c8cc4)
+
+Ready: branch `fix/tmux-format-literal-main` `2d66aac` = production (`b834134`) plus that one commit; on that tree tsc 0, census 0, unit 0 with 28 of 28 calls at "0 fail"; pushed (CI on `fix/**`). On his `now`: (1) he runs `~/.local/bin/deckterm-deploy-keys copy` (send him the command in the question's thread; the deploy lock needs it once); (2) open a PR from that branch to `main`, wait for its checks, merge; (3) watch `Deploy Main`; (4) verify live as the memory notes `verify-prod-live-after-deploy` and `deploy-candidate-port-zombie-gate` say (current symlink, pid cwd, journal; never curl 4173 through the hook: `bun -e fetch`); (5) `deckterm-deploy-keys finish`; (6) merge `main` back into `dev` so the next dev-to-main PR contains main; (7) `ack` the question, tell him, and that R9700 still needs it (not mine). Never restart `deckterm.service` by hand. On `wait`: `ack`, keep the branch for the next promotion.
 
 ## Running work in detail (12 Dec 2026, 04:20 UTC)
 
@@ -128,6 +129,8 @@ Trees are under `/home/deploy/deckterm_wt/`. Briefs and reports are in the audit
 - Promotion checklist additions: check `tmux -V` on R9700 before a release with slice 9 (older than 3.4 refuses to start; the release driver's trial start runs with `TMUX_BACKEND=0` and does not catch it); reinstall the broker from the release on any server with isolation.
 - Next briefs to write: isolation I7 (adoption; depends on the new proof) and I8, sign-in O5 (routes), installer slices 11 to 14, look slice 6 (after his answers).
 - Done on `dev`: `admin-typing-policy` (merges `2a66e08`, `b0583d9`; the doctor's admin check by role: `5d72def`), O1 (`5369ffd`), installer slices 1 (`f8f19a5`), 2 (`b26f0b9`), 5 and 7 and isolation I3 (one merge, `37cf9b0`), isolation I2 (`1fc311c`).
+
+- State at 06:45 UTC (supersedes the lines above where they differ): everything named above is on `dev` (`22afc4f`) except the look slices and isolation I7. Sign-in O5: branch `feature/oidc-r3-routes` (O5a `a8ff8a8`, O5b `084164c`, review fixes `a09eacd`, development issuer `73afef4`, page fix `97ae270`, record `22afc4f`); the rulings on the review are in the plan's delivery record. Isolation I7 as on the card; the agent's open points for I8 are in `iso-i07-report.md` ("For slice I8").
 
 ## Relaunch command
 
@@ -240,6 +243,7 @@ All 15 proposals of the audit are approved (11 Dec) and taken by me. The exact w
 - 2026-12-12 03:16 UTC: installer slice 6 (`ab35107`), the sweep's O17 (`19e39eb`) and a fix of I3's restart case are on `dev` (merge `8b7154a`); gate 27: `tsc` 0, unit 0, 38 lines "0 fail", census 0; trial start passed. CI on `c4af326` had failed in `isolation-e2e` only: the new restart case passed everything it is about (home answered after the restart, terminal ran as her account, bob refused) and failed its last line, which assumed one `os_mapping.create` allow row where one mapping writes two; the case now counts the rows before and after the restart (`e4457af`). Unit and smoke were green. Read `isolation-e2e` on the new head.
 - 2026-12-12 03:25 UTC: CI on `7c6ed9f` is green in all three jobs; the Alice-and-Bob suite ran 61 cases with none failing, the restart case among them. Isolation I4 is built, read by me and committed on its branch (`1ed0242`, tree `iso-i04`): protocol 3 approved (the one assertion of I2's test that pins the number changed from 2 to 3), plus my addition that the broker refuses a tmux argument ending in a semicolon. It waits for the next Codex review (with sign-in O1 and installer slice 8). Found by its agent, not changed: the broker refuses `set-option -t <name> status off`, so hiding the tmux status bar never worked under isolation (small follow-up for the isolation plan). The sign-in O1 subagent had stalled at 02:32 UTC on a shell command that never started; stopped (`TaskStop`) and resumed by a message at 03:24 UTC; its tree was intact and its tests pass. Installer slice 8 started (subagent `a5845c1028a4f83ee`).
 - 2026-12-12 03:58 UTC: sign-in O1 and O2 with the fixes of review R1 on `dev` (`bec7e51`; gate 28: `tsc` 0, unit 0, 38 lines, census 0; trial start ok). Second Codex review (isolation I4 and I5, installer slice 8) asked for fixes before landing: three agents work on them. Isolation I6 and installer slice 9 started on stacked branches. Codex: 30 % of the week.
+- 2026-12-12 06:45 UTC: sign-in O5 on `dev` (`22afc4f`, fast-forward): review R3 (four P1, four P2; seven fixed, one P1 rejected with evidence, two points to the backlog; one re-check), a development issuer (`scripts/oidc-dev-issuer.ts`), a browser rehearsal of eight steps that passed before and after a small page fix, gate 31 (census 0, `tsc` 0, unit 0, 46 calls "0 fail", 3,317 tests), CI green on the same commit (all four jobs), trial start, restart at 06:38 UTC, the same answers on 4174 before and after (pages 200, terminal list 200, a new terminal's WebSocket 101). Isolation I7 came back from its agent, read whole, committed, merged with `dev`, protocol 3 made required in its own commit, pushed for CI.
 
 ## Traps
 
