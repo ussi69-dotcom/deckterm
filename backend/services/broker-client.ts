@@ -524,54 +524,66 @@ export function brokerSpeaksServerProof(
   );
 }
 
-/** Same bounds as the broker's verify-server. */
+/** Same bound as the broker's verify-server. */
 const VERIFY_UID_MAX = 2_147_483_647;
-const VERIFY_PID_MAX = 4_194_304;
 const VERIFY_SERVER_TIMEOUT_MS = 5_000;
 
-/** The broker's answer to `verify-server`, each fact true or false. */
+/**
+ * The broker's answer to `verify-server --uid N`. The broker reads the tmux
+ * socket's listener from the kernel itself and compares it with the record it
+ * wrote when it started that server; the server never passes a pid. Each
+ * fact other than scopeActive is true, false or null ("cannot tell").
+ */
 export type BrokerServerFacts = {
   /** deckterm-tmuxsrv-<uid>.scope is active (false: systemd says it is not). */
   scopeActive: boolean;
-  /** The process runs with real uid <uid>. False without a pid. */
-  processUidMatches: boolean;
-  /** The process's cgroup path holds deckterm-tmuxsrv-<uid>.scope as a whole
-   *  component. False without a pid. */
-  processInScope: boolean;
+  /** True only when every fact below is true; false when one was read and
+   *  does not hold; null when one could not be read. */
+  serverProven: boolean | null;
+  /** The listener's pid as the kernel reports it (SO_PEERCRED). */
+  listenerPid: number | null;
+  /** The listener runs as <uid> (kernel credentials and real uid). */
+  processUidMatches: boolean | null;
+  /** The listener's cgroup is exactly the unit's ControlGroup. */
+  processInScope: boolean | null;
+  /** The broker has a record of a controlled start for this uid. */
+  recordPresent: boolean | null;
+  /** The record was written in this boot. */
+  recordBootMatches: boolean | null;
+  /** The listener is the recorded process (same pid and start time). */
+  processIsRecorded: boolean | null;
 };
 
 function isBoundedPositiveInteger(value: unknown, max: number): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 1 && (value as number) <= max;
 }
 
-/** argv of `verify-server`. Throws on a uid or pid the broker would refuse,
- *  so a bad number never reaches sudo. */
-export function buildVerifyServerArgv(
-  brokerPath: string,
-  uid: number,
-  pid: number | null,
-): string[] {
+/** argv of `verify-server`. Throws on a uid the broker would refuse, so a bad
+ *  number never reaches sudo. No pid is ever passed. */
+export function buildVerifyServerArgv(brokerPath: string, uid: number): string[] {
   if (!isBoundedPositiveInteger(uid, VERIFY_UID_MAX)) {
     throw new Error(`verify-server: bad uid ${uid}`);
   }
-  if (pid !== null && !isBoundedPositiveInteger(pid, VERIFY_PID_MAX)) {
-    throw new Error(`verify-server: bad pid ${pid}`);
-  }
-  const argv = ["sudo", "-n", brokerPath, "verify-server", "--uid", String(uid)];
-  if (pid !== null) argv.push("--pid", String(pid));
-  return argv;
+  return ["sudo", "-n", brokerPath, "verify-server", "--uid", String(uid)];
 }
+
+const PROOF_FACT_KEYS = [
+  "process_uid_matches",
+  "process_in_scope",
+  "record_present",
+  "record_boot_matches",
+  "process_is_recorded",
+] as const;
 
 /**
  * Reads the broker's `verify-server` answer: one JSON object that echoes the
- * uid and pid asked about and carries three true/false facts. Anything else
- * (another shape, another uid or pid, a fact that is not a boolean) is null:
- * no usable answer.
+ * uid and carries the facts above. Anything else (another shape, another uid,
+ * a fact that is neither a boolean nor null, or a proof that is true while one
+ * of its facts is not) is null: no usable answer.
  */
 export function parseVerifyServerOutput(
   stdout: string,
   uid: number,
-  pid: number | null,
 ): BrokerServerFacts | null {
   let parsed: unknown;
   try {
@@ -581,19 +593,34 @@ export function parseVerifyServerOutput(
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const body = parsed as Record<string, unknown>;
-  if (body.uid !== uid || body.pid !== pid) return null;
-  const { scope_active, process_uid_matches, process_in_scope } = body;
+  if (body.uid !== uid || typeof body.scope_active !== "boolean") return null;
+  const triState = (value: unknown): value is boolean | null =>
+    value === null || typeof value === "boolean";
+  if (!triState(body.server_proven)) return null;
+  for (const key of PROOF_FACT_KEYS) {
+    if (!triState(body[key])) return null;
+  }
+  const listenerPid = body.listener_pid;
+  if (listenerPid !== null && !isBoundedPositiveInteger(listenerPid, 4_194_304)) {
+    return null;
+  }
   if (
-    typeof scope_active !== "boolean" ||
-    typeof process_uid_matches !== "boolean" ||
-    typeof process_in_scope !== "boolean"
+    body.server_proven === true &&
+    (!body.scope_active ||
+      listenerPid === null ||
+      PROOF_FACT_KEYS.some((key) => body[key] !== true))
   ) {
     return null;
   }
   return {
-    scopeActive: scope_active,
-    processUidMatches: process_uid_matches,
-    processInScope: process_in_scope,
+    scopeActive: body.scope_active,
+    serverProven: body.server_proven,
+    listenerPid: listenerPid as number | null,
+    processUidMatches: body.process_uid_matches as boolean | null,
+    processInScope: body.process_in_scope as boolean | null,
+    recordPresent: body.record_present as boolean | null,
+    recordBootMatches: body.record_boot_matches as boolean | null,
+    processIsRecorded: body.process_is_recorded as boolean | null,
   };
 }
 
@@ -602,61 +629,85 @@ export type BrokerCommandRunner = (
   timeoutMs: number,
 ) => Promise<{ code: number | null; stdout: string }>;
 
-async function runBrokerCommand(
+/**
+ * Runs a broker command and reads its stdout, bounded by `timeoutMs` as a
+ * whole: when the limit passes, the wait itself ends, the stdout read is
+ * cancelled and the process is killed, and the result is { code: null }
+ * ("unknown"). Killing sudo alone would not do: a child that keeps stdout
+ * open would keep the read waiting.
+ */
+export async function runBrokerCommand(
   argv: string[],
   timeoutMs: number,
 ): Promise<{ code: number | null; stdout: string }> {
+  let proc: ReturnType<typeof Bun.spawn>;
   try {
-    const proc = Bun.spawn(argv, {
+    proc = Bun.spawn(argv, {
       stdout: "pipe",
       stderr: "ignore",
       stdin: "ignore",
       env: sanitizeTerminalEnv(process.env),
     });
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
+  } catch {
+    return { code: null, stdout: "" };
+  }
+  const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+  const decoder = new TextDecoder();
+  let stdout = "";
+  const readAll = (async () => {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      stdout += decoder.decode(value, { stream: true });
+    }
+  })();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<"timeout">((resolveTimeout) => {
+    timer = setTimeout(() => resolveTimeout("timeout"), timeoutMs);
+  });
+  try {
+    const outcome = await Promise.race([
+      Promise.all([readAll, proc.exited]).then(([, code]) => code),
+      timedOut,
+    ]);
+    if (outcome === "timeout") {
       try {
         proc.kill("SIGKILL");
       } catch {
         // already gone
       }
-    }, timeoutMs);
-    try {
-      const [stdout, code] = await Promise.all([
-        new Response(proc.stdout).text(),
-        proc.exited,
-      ]);
-      return { code: timedOut ? null : code, stdout };
-    } finally {
-      clearTimeout(timer);
+      reader.cancel().catch(() => {});
+      readAll.catch(() => {});
+      return { code: null, stdout: "" };
     }
+    return { code: outcome, stdout: stdout + decoder.decode() };
   } catch {
     return { code: null, stdout: "" };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
 /**
- * Asks the broker (protocol 3) what it knows about uid's tmux server and, when
- * `pid` is given, about that process. Null when there is no usable answer: a
- * refusal (exit 71, including "systemd could not tell"), a timeout, a broker
- * that does not know the request, or output that does not parse. Callers
- * treat null as "unknown", never as "missing".
+ * Asks the broker (protocol 3) whether uid's tmux server is the one it
+ * started and recorded. Null when there is no usable answer: a refusal (exit
+ * 71, including "systemd could not tell"), a timeout, a broker that does not
+ * know the request, or output that does not parse. Callers treat null, and a
+ * proof that is not true, as "unknown", never as "missing".
  */
 export async function brokerVerifyServer(
   uid: number,
-  pid: number | null,
   env: Record<string, string | undefined> = process.env,
   timeoutMs = VERIFY_SERVER_TIMEOUT_MS,
   run: BrokerCommandRunner = runBrokerCommand,
 ): Promise<BrokerServerFacts | null> {
   let argv: string[];
   try {
-    argv = buildVerifyServerArgv(resolveBrokerPath(env), uid, pid);
+    argv = buildVerifyServerArgv(resolveBrokerPath(env), uid);
   } catch {
     return null;
   }
   const result = await run(argv, timeoutMs);
   if (result.code !== 0) return null;
-  return parseVerifyServerOutput(result.stdout, uid, pid);
+  return parseVerifyServerOutput(result.stdout, uid);
 }
