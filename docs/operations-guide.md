@@ -261,6 +261,35 @@ SYSTEMD_SERVICE=deckterm.service \
 bash /home/deploy/apps/deckterm/prod/current/scripts/rollback_release.sh
 ```
 
+## Versions and Releases
+
+DeckTerm's version number is the `version` in `package.json`; `/api/health` reports it as `version`. It is
+separate from `release` (the release folder's identity, which the deploy and rollback scripts check) and from
+`build` (the fingerprint of the web files, which tells open tabs to reload); neither of those changes meaning.
+
+Every change a person who runs or uses DeckTerm would notice gets a line under `## [Unreleased]` in
+[`CHANGELOG.md`](../CHANGELOG.md), in plain words, grouped as Added, Changed, Fixed or Security. No commit hashes or
+internal slice names.
+
+The CI `unit` job runs `bun run scripts/check-release-metadata.ts`, which fails when the version in
+`package.json` has no `## [<version>]` heading in `CHANGELOG.md`. Before the first release the changelog has only
+the Unreleased section, and that passes.
+
+To cut a release:
+
+1. On `dev`, pick the next number by [Semantic Versioning](https://semver.org/spec/v2.0.0.html): the first one is
+   `1.0.0-rc.1`; then a fix raises the last number, a new feature the middle one, and a change that needs
+   people to act before they upgrade the first one.
+2. In `CHANGELOG.md`, rename `## [Unreleased]` to `## [<version>] - <YYYY-MM-DD>`, read it as a first-time
+   user would, and put a new empty `## [Unreleased]` above it.
+3. Set `version` in `package.json` to the same number and run `bun run scripts/check-release-metadata.ts`
+   (exit 0, no output).
+4. Commit both files together, let CI pass on `dev`, and promote `dev` to `main` as usual.
+5. After `Deploy Main` has succeeded, check that `/api/health` on production shows the new `version`.
+
+Between releases `package.json` keeps the last released number. A git tag and a downloadable release archive are
+not made yet; a release workflow for them is planned.
+
 ## Validation Commands
 
 ### Local development validation
