@@ -846,6 +846,20 @@ async function getLinkedWorktreeRoots(
   return linkedRoots;
 }
 
+/**
+ * Whether a process of `agentName` runs in this process tree (the argument
+ * lines of a terminal's processes, as getProcessTreeArgs reads them). Same
+ * name rule as the agent badge's process detection.
+ */
+export function processTreeRunsAgent(
+  processTree: string[],
+  agentName: AgentName,
+): boolean {
+  const entry = RECOVERED_AGENT_CMD_PATTERNS.find(([name]) => name === agentName);
+  if (!entry) return false;
+  return processTree.some((args) => Boolean(args) && entry[1].test(args));
+}
+
 function detectRecoveredAgentName(values: string[]): AgentName | null {
   for (const value of values) {
     if (!value) continue;

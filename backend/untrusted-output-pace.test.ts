@@ -1,0 +1,274 @@
+// Terminal output is untrusted (audit 2026-12-11, row S12): a program can
+// print DeckTerm's markers and notification escapes as often as it likes.
+// These tests feed crafted output through the same parsers the server uses
+// and check that what the server does with it (a push to the person's phone,
+// a write to the database) stays within a stated bound, while honest output
+// keeps its push.
+import { expect, test } from "bun:test";
+import {
+  applyTerminalNotificationEvents,
+  createAttentionTracker,
+  createTerminalNotificationParseState,
+  parseShellIntegrationChunk,
+  parseTerminalNotifications,
+  type ShellIntegrationParseState,
+} from "./telemetry";
+import {
+  createAgentStatusRecord,
+  shouldSendNotificationInputPush,
+} from "./agent-status";
+import {
+  COMPLETION_PUSH_DEDUPE_MS,
+  INPUT_PUSH_MIN_SPACING_MS,
+  takeCompletionPush,
+  type CompletionPushPace,
+} from "./services/completion-push-pace";
+import { createAgentDoneGate } from "./services/agent-done-gate";
+import {
+  createAgentResumeWriter,
+  queueAgentResumeEvents,
+  type AgentResumeIntent,
+} from "./services/agent-resume-writes";
+
+const NEEDS_INPUT = "\x1b]9;Claude needs your permission to use Bash\x07";
+const DONE_NOTE = "\x1b]777;notify;Claude;Task finished\x07";
+const marker = (payload: string) => "\x1b]9;9;deckterm;" + payload + "\x07";
+
+// The input-push path of processTerminalNotifications (server.ts), with a
+// clock the test drives: parse, accept as attention, push needs-input unless
+// the blocked episode already pushed, within the push pace.
+function notificationPusher() {
+  let parse = createTerminalNotificationParseState();
+  let tracker = createAttentionTracker();
+  const record = createAgentStatusRecord();
+  const pace: CompletionPushPace = {};
+  const pushes: Array<{ kind: string; at: number }> = [];
+  return {
+    pushes,
+    pace,
+    feed(chunk: string, now: number) {
+      const parsed = parseTerminalNotifications(chunk, parse);
+      parse = parsed.state;
+      const applied = applyTerminalNotificationEvents(tracker, parsed.events, {
+        now,
+        agentName: null,
+      });
+      tracker = applied.tracker;
+      for (const attention of applied.accepted) {
+        if (attention.kind === "needs-input") {
+          if (
+            shouldSendNotificationInputPush(record) &&
+            takeCompletionPush(pace, "input", now)
+          ) {
+            pushes.push({ kind: "input", at: now });
+          }
+        } else if (attention.kind === "done") {
+          if (takeCompletionPush(pace, "agent", now)) {
+            pushes.push({ kind: "agent", at: now });
+          }
+        }
+      }
+    },
+  };
+}
+
+test("a needs-input notification printed in a loop pushes at most once per input spacing", () => {
+  const pusher = notificationPusher();
+  const start = 1_000_000;
+  // Every 500 ms for a minute, as `while :; do printf ...; sleep 0.5; done`.
+  for (let t = 0; t < 60_000; t += 500) pusher.feed(NEEDS_INPUT, start + t);
+  // The first one goes out; after it, one per 10 s at most (6 a minute).
+  expect(pusher.pushes.length).toBeGreaterThan(0);
+  expect(pusher.pushes.length).toBeLessThanOrEqual(6);
+  for (let i = 1; i < pusher.pushes.length; i++) {
+    expect(pusher.pushes[i].at - pusher.pushes[i - 1].at).toBeGreaterThanOrEqual(
+      10_000,
+    );
+  }
+  expect(INPUT_PUSH_MIN_SPACING_MS).toBe(10_000);
+});
+
+test("honest output keeps its pushes: a done, then a question one second later, then another question after the spacing", () => {
+  const pusher = notificationPusher();
+  const start = 2_000_000;
+  pusher.feed(DONE_NOTE, start);
+  pusher.feed(NEEDS_INPUT, start + 1_000);
+  pusher.feed(NEEDS_INPUT, start + 12_000);
+  expect(pusher.pushes.map((p) => p.kind)).toEqual(["agent", "input", "input"]);
+});
+
+test("forged command-finished markers push at most once per completion window", () => {
+  const pace: CompletionPushPace = {};
+  let state: ShellIntegrationParseState = {
+    carry: "",
+    running: false,
+    lastExitCode: null,
+    agentName: null,
+    agentState: null,
+  };
+  let pushes = 0;
+  const start = 3_000_000;
+  for (let t = 0; t < 60_000; t += 100) {
+    const wasRunning = state.running;
+    const startParsed = parseShellIntegrationChunk(marker("running;start"), state);
+    state = startParsed.state;
+    const doneParsed = parseShellIntegrationChunk(marker("running;done;0"), state);
+    state = doneParsed.state;
+    // server.ts: a running -> not running edge of live output pushes.
+    if ((wasRunning || startParsed.state.running) && !state.running) {
+      if (takeCompletionPush(pace, "command", start + t)) pushes += 1;
+    }
+  }
+  expect(pushes).toBeGreaterThan(0);
+  expect(pushes).toBeLessThanOrEqual(60_000 / COMPLETION_PUSH_DEDUPE_MS);
+});
+
+test("forged agent start and done markers do not queue a database write for each one", async () => {
+  const runs: AgentResumeIntent[] = [];
+  let running = 0;
+  let maxRunning = 0;
+  const writer = createAgentResumeWriter(async (intent) => {
+    running += 1;
+    maxRunning = Math.max(maxRunning, running);
+    runs.push(intent);
+    await Promise.resolve();
+    running -= 1;
+  });
+  const sid = "0f0e0d0c-1111-2222-3333-444455556666";
+  let state: ShellIntegrationParseState = {
+    carry: "",
+    running: false,
+    lastExitCode: null,
+    agentName: null,
+    agentState: null,
+  };
+  const pair = marker("agent;claude;start;sid=" + sid) + marker("agent;claude;done;0");
+  // 200 reads of 50 forged pairs each, then one last start.
+  for (let i = 0; i < 200; i++) {
+    const parsed = parseShellIntegrationChunk(pair.repeat(50), state);
+    state = parsed.state;
+    queueAgentResumeEvents(writer, parsed.events);
+  }
+  const last = parseShellIntegrationChunk(marker("agent;claude;start;sid=" + sid), state);
+  queueAgentResumeEvents(writer, last.events);
+  // Let every queued write run.
+  let seen = -1;
+  while (seen !== runs.length) {
+    seen = runs.length;
+    await Bun.sleep(20);
+  }
+  expect(maxRunning).toBe(1);
+  // One running write and one waiting one at most, whatever was printed.
+  expect(runs.length).toBeLessThanOrEqual(3);
+  // The last write holds the last marker.
+  expect(runs[runs.length - 1]).toEqual({
+    type: "start",
+    agentName: "claude",
+    sessionId: sid,
+  });
+});
+
+test("honest agent markers in two reads still write start, then done, in that order", async () => {
+  const runs: AgentResumeIntent[] = [];
+  const writer = createAgentResumeWriter(async (intent) => {
+    runs.push(intent);
+    await Bun.sleep(5);
+  });
+  const first = parseShellIntegrationChunk(marker("agent;codex;start"));
+  queueAgentResumeEvents(writer, first.events);
+  const second = parseShellIntegrationChunk(marker("agent;codex;done;0"), first.state);
+  queueAgentResumeEvents(writer, second.events);
+  await Bun.sleep(50);
+  expect(runs).toEqual([
+    { type: "start", agentName: "codex", sessionId: null },
+    { type: "done" },
+  ]);
+});
+
+test("a done edge that arrives while a helper of the agent is still exiting is forwarded by one later look, and a running agent is looked at twice, then dropped", async () => {
+  type Term = { id: string };
+  const term: Term = { id: "t2" };
+  let reads = 0;
+  // The wrapper printed its marker; one helper process of the agent is still
+  // on its way out at the first look and gone at the second.
+  const trees: Array<string[] | null> = [
+    ["bash", "node /usr/local/bin/claude --resume"],
+    ["bash"],
+  ];
+  const forwarded: string[] = [];
+  const gate = createAgentDoneGate<Term>({
+    readProcessTree: async () => {
+      reads += 1;
+      return trees.length > 1 ? trees.shift()! : trees[0];
+    },
+    forward: (_term, agentName) => forwarded.push(agentName),
+    spacingMs: 20,
+  });
+  gate.edge(term, "claude");
+  await Bun.sleep(100);
+  expect(reads).toBe(2);
+  expect(forwarded).toEqual(["claude"]);
+
+  // An agent that keeps running: two looks, nothing forwarded, and no third
+  // look without a new edge.
+  const other: Term = { id: "t3" };
+  let otherReads = 0;
+  const stuck = createAgentDoneGate<Term>({
+    readProcessTree: async () => {
+      otherReads += 1;
+      return ["bash", "node /usr/local/bin/claude --resume"];
+    },
+    forward: (_term, agentName) => forwarded.push("stuck:" + agentName),
+    spacingMs: 20,
+  });
+  stuck.edge(other, "claude");
+  await Bun.sleep(150);
+  expect(otherReads).toBe(2);
+  expect(forwarded).toEqual(["claude"]);
+});
+
+test("forged agent-done markers in a loop start one process-list read at a time, spaced, and only a gone agent is forwarded", async () => {
+  type Term = { id: string };
+  const term: Term = { id: "t1" };
+  let reads = 0;
+  let tree: string[] | null = ["bash", "node /usr/local/bin/claude --resume"];
+  const forwarded: string[] = [];
+  const gate = createAgentDoneGate<Term>({
+    readProcessTree: async () => {
+      reads += 1;
+      await Bun.sleep(2);
+      return tree;
+    },
+    forward: (_term, agentName) => forwarded.push(agentName),
+    spacingMs: 30,
+  });
+  let state: ShellIntegrationParseState = {
+    carry: "",
+    running: false,
+    lastExitCode: null,
+    agentName: "claude",
+    agentState: "thinking",
+  };
+  // 1000 forged done markers in one read, while claude still runs.
+  const parsed = parseShellIntegrationChunk(
+    marker("agent;claude;done;0").repeat(1000),
+    state,
+  );
+  state = parsed.state;
+  for (const event of parsed.events) {
+    if (event.type === "agent-done") gate.edge(term, event.agentName);
+  }
+  await Bun.sleep(120);
+  expect(reads).toBeLessThanOrEqual(2);
+  expect(forwarded).toEqual([]);
+  // The process list cannot be read: still not forwarded.
+  tree = null;
+  gate.edge(term, "claude");
+  await Bun.sleep(80);
+  expect(forwarded).toEqual([]);
+  // The agent has ended (the wrapper's own marker): forwarded once.
+  tree = ["bash"];
+  gate.edge(term, "claude");
+  await Bun.sleep(80);
+  expect(forwarded).toEqual(["claude"]);
+});

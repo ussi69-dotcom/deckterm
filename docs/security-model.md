@@ -382,6 +382,61 @@ filesystem deletion into a general recovery service.
   release does not install or upgrade it. Do not infer Trash under isolation from behaviour with
   isolation off.
 
+### 8.3 Terminal output is untrusted
+
+What a program prints reaches DeckTerm as bytes, and anyone can put bytes there: a colleague's
+file shown with `cat`, a tool printing what a web page said, an agent quoting untrusted text.
+So DeckTerm treats everything in terminal output (its own shell markers `ESC ] 9 ; 9 ; deckterm
+; …`, the notification escapes OSC 9, 777 and 99, progress OSC 9;4, the window title OSC 0/2,
+links, OSC 7 and OSC 52, and the screen text the agent status rules read) as the program's
+claim. A status is the program's claim: the page may show it, never act on it.
+
+Output may change only what is shown, as text, within a cap:
+
+- the command and agent badges of its own terminal (running, exit code, agent name, thinking or
+  responding, the status working, blocked or idle) and the one-tap Resume offer of its own
+  session row, which acts only when the person taps it and is checked again by the server;
+- the attention mark, toast and browser notification of its own session: the program's text is
+  shown as text under the session's name and DeckTerm's own wording, with control and
+  direction characters removed and at most 200 characters; one new mark per 2 s per terminal
+  unless it ranks higher;
+- a push to the person's phone, whose text is always DeckTerm's fixed wording, never the
+  output: at most one "needs your input" per 10 s and one "finished" per 5 s per terminal;
+- the progress bar (a known state, 0 to 100 %), the tool list (at most 20 a second, the last 50
+  kept), the port badge (numbers from 1 to 65535, shown as text, never a link), and the signal
+  that makes open pages refresh the session list (at most one per 500 ms per person);
+- in the raw backend only (not the tmux one that servers run), the folder label of its own
+  terminal and the page's list of recent folders through OSC 7; opening one of those is a
+  click, checked by the server. Files and Git follow only the folder the server reads from
+  tmux, and only inside the allowed roots.
+
+Output may never, by itself: type into any terminal, start, stop or end a session, start,
+advance or end a task step, change a file, a grant or a setting, or raise anything for another person: session lists,
+toasts and pushes follow only the person's own sessions.
+The reply chips are DeckTerm's fixed list and send only on a tap. One edge used to act: the
+agent-done marker ended a supervised task's judge step. The server now passes it on only after
+it has checked that no process of that agent still runs in the terminal; a forged marker
+printed while the agent runs is dropped (`backend/services/agent-done-gate.ts`). Database
+writes caused by markers are bounded too: at most one stored state row per second per terminal,
+and one agent-row write at a time per terminal, for the newest marker only.
+
+Two effects act on a person's click, or without one, by design:
+
+- A plain `https://` address in the output opens in a new tab on a click, without a question;
+  an OSC 8 link first shows its real address in a confirmation.
+- OSC 52 (a program's copy, also from a tmux inside a DeckTerm terminal, because DeckTerm runs
+  tmux with `set-clipboard on`) writes the browser clipboard without a click. The bounds: at
+  most 200 KB, a "Clipboard updated by terminal" notice, and the browser's own rules for
+  clipboard access. There is no rate limit, and any terminal open in the page can do it, so a
+  printed sequence can replace what the person pastes next. It is kept because copying from a
+  nested tmux or a remote shell depends on it.
+
+The terminal area itself is the program's: it can draw anything there, including text that
+looks like DeckTerm. Tests with crafted output: `backend/untrusted-output.test.ts` (a real
+terminal of a real server), `backend/untrusted-output-pace.test.ts` (pushes, database writes,
+the agent-done check), `web/untrusted-output.test.js` (the page shows it as text), and the
+parser tests in `backend/telemetry.test.ts` and `web/live-cwd.test.js`.
+
 ## 9. Per-user isolation
 
 ### 9.1 What it does and does not do
