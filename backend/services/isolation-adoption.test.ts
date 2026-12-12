@@ -4,6 +4,7 @@ import {
   decideBrokeredAdoption,
   decideFromServer,
   parseAdoptionSessionList,
+  ADOPTION_SESSION_LIST_MAX_BYTES,
   type AdoptionAccount,
   type AdoptionBinding,
   type AdoptionMapping,
@@ -393,22 +394,107 @@ describe("the two steps", () => {
 
 describe("parseAdoptionSessionList", () => {
   test("reads each line and the one server pid", () => {
-    expect(list(`a\t1\t7\nb\t2\t7\n`)).toEqual({
-      serverPid: 7,
-      lines: [
-        { name: "a", created: 1, pid: 7 },
-        { name: "b", created: 2, pid: 7 },
-      ],
-    });
+    const parsed = list(`a\t1\t7\nb\t2\t7\n`)!;
+    expect(parsed.serverPid).toBe(7);
+    expect(parsed.lines).toEqual([
+      { name: "a", created: 1, pid: 7 },
+      { name: "b", created: 2, pid: 7 },
+    ]);
   });
 
   test("two different server pids, or none, give no server pid", () => {
-    expect(list(`a\t1\t7\nb\t2\t8\n`).serverPid).toBeNull();
-    expect(list(`a\tx\t7\n`).serverPid).toBeNull();
-    expect(list("").serverPid).toBeNull();
+    expect(list(`a\t1\t7\nb\t2\t8\n`)!.serverPid).toBeNull();
+    expect(list(`a\tx\t7\n`)!.serverPid).toBeNull();
+    expect(list("")!.serverPid).toBeNull();
   });
 
   test("a malformed line keeps its name and has no numbers", () => {
-    expect(list(`a\t01\t7\n`).lines).toEqual([{ name: "a", created: null, pid: null }]);
+    expect(list(`a\t01\t7\n`)!.lines).toEqual([{ name: "a", created: null, pid: null }]);
+  });
+});
+
+describe("a long session list (review P1-3)", () => {
+  test("the list is indexed by session name once, and a row is decided by looking its name up", () => {
+    const parsed = list(`a\t1\t7\nb\t2\t7\na\tx\t7\n`)!;
+    expect(parsed.byName.get("a")).toEqual([
+      { name: "a", created: 1, pid: 7 },
+      { name: "a", created: null, pid: null },
+    ]);
+    expect(parsed.byName.get("b")).toEqual([{ name: "b", created: 2, pid: 7 }]);
+    // The decision reads the index, not the line list: an index that holds
+    // the session decides it even when the line list is empty.
+    const indexed = {
+      serverPid: PID,
+      lines: [],
+      byName: new Map([[NAME, [{ name: NAME, created: CREATED, pid: PID }]]]),
+    };
+    expect(decide({ sessions: indexed }).kind).toBe("adopt");
+  });
+
+  test("a list of 50,000 lines decides ten rows through the index", () => {
+    // Short names and times keep 50,000 lines under the 1 MiB bound.
+    const names = Array.from({ length: 50_000 }, (_, i) => `s${i}`);
+    const text = names.map((name, i) => `${name}\t${i + 1}\t${PID}`).join("\n") + "\n";
+    expect(Buffer.byteLength(text)).toBeLessThan(ADOPTION_SESSION_LIST_MAX_BYTES);
+    const sessions = list(text)!;
+    expect(sessions.byName.size).toBe(50_000);
+    for (let k = 0; k < 10; k++) {
+      const i = k * 4_999;
+      const d = decide({
+        sessions,
+        row: row({ id: `t${i}` }),
+        expectedSessionName: names[i],
+        binding: binding({
+          tmuxSessionName: names[i],
+          tmuxSessionCreated: k % 2 === 0 ? i + 1 : i + 2,
+        }),
+      });
+      expect(d.kind === "adopt" ? "adopt" : d.kind === "end" ? d.reason : d.kind).toBe(
+        k % 2 === 0 ? "adopt" : "isolation_reconcile_session_replaced",
+      );
+    }
+  });
+
+  test("a list longer than 1 MiB is not parsed: unknown, like a refused read", () => {
+    const line = `${NAME}\t${CREATED}\t${PID}\n`;
+    const big = line + "x".repeat(ADOPTION_SESSION_LIST_MAX_BYTES);
+    expect(list(big)).toBeNull();
+    expect(decide({ sessions: list(big) })).toEqual({
+      kind: "unknown",
+      detail: "session_list_unreadable",
+    });
+    // Exactly at the bound it is still read.
+    const atBound = line + "y".repeat(ADOPTION_SESSION_LIST_MAX_BYTES - Buffer.byteLength(line) - 1) + "\n";
+    expect(Buffer.byteLength(atBound)).toBe(ADOPTION_SESSION_LIST_MAX_BYTES);
+    expect(decide({ sessions: list(atBound) }).kind).toBe("adopt");
+  });
+});
+
+describe("a row without a binding may be a terminal started without tmux (review P2-1)", () => {
+  test("both no_binding lines ask for the row's own unit to be stopped first", () => {
+    for (const d of [decide({ binding: null }), decide({ binding: null, row: row({ osUid: 61005 }) })]) {
+      expect(d.kind === "end" && d.detail).toBe("no_binding");
+      expect(d.kind === "end" && d.stopRowUnit).toBe(true);
+    }
+  });
+
+  test("no other reason asks for a unit stop", () => {
+    for (const d of [
+      decide({ row: row({ execKind: "legacy" }) }),
+      decide({ user: { disabled: true } }),
+      decide({ mapping: null }),
+      decide({ mapping: mapping({ status: "suspended" }) }),
+      decide({ account: account({ uid: 61009 }) }),
+      decide({ binding: binding({ tmuxSessionCreated: null }) }),
+      decide({ binding: binding({ userId: "user-bob" }) }),
+      decide({ mapping: mapping({ updatedAt: "2026-12-12T11:00:00.000Z" }) }),
+      decide({ server: { scopeActive: false, serverProven: null, listenerPid: null } }),
+      decide({ server: { scopeActive: true, serverProven: false, listenerPid: 5151 } }),
+      decide({ sessions: list(`other\t${CREATED}\t${PID}\n`) }),
+      decide({ sessions: list(`${NAME}\t${CREATED + 5}\t${PID}\n`) }),
+    ]) {
+      expect(d.kind).toBe("end");
+      expect(d.kind === "end" && d.stopRowUnit).toBe(false);
+    }
   });
 });

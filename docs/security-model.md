@@ -266,7 +266,9 @@ isolation (or deny). Specific 1.0 scoping:
   looked up on DeckTerm's own shared tmux server. Accepted limit: inside their own scope a person
   can replace their own tmux server or rename their own sessions; what that server says is the
   person's own word and decides only that person's own rows (a replaced server is never adopted, a
-  renamed session is ended). A reboot ends every session (the scopes do not survive it); run only
+  renamed session is ended). The check is one moment: a person who renames their own sessions right
+  after it can make their own row show another of their own sessions, exactly as they can on a
+  running server; it never reaches another person's row. A reboot ends every session (the scopes do not survive it); run only
   one isolation-mode DeckTerm per machine, because scope names are per account, not per instance.
 
 ### 8.2 Current reversible-file-delete boundary

@@ -1931,16 +1931,21 @@ async function readAdoptionServerFacts(exec: AdoptionExec): Promise<{
   };
 }
 
+/** One answer per account: uid, gid and name together. */
+function adoptionAccountKey(exec: AdoptionExec): string {
+  return `${exec.uid}:${exec.gid}:${exec.osUsername}`;
+}
+
 /**
- * Judges recorded rows. Facts are gathered once per person (user, mapping,
- * account probe) and once per account (verify-server, session list), and an
- * account's facts decide only rows recorded, bound and mapped to that same
- * account (decideBeforeServer requires all three to agree).
+ * Step 1 of judging recorded rows: every check that needs no broker
+ * (decideBeforeServer), with the person's facts (user, mapping, account
+ * probe) read once per person. A row whose decision is "verify" waits for
+ * its account's server facts (step 2); every other decision is final here.
  */
-async function judgeIsolatedRows(
+function judgeIsolatedRowsLocally(
   db: Database,
   rows: IsolationRecordedRow[],
-): Promise<JudgedIsolationRow[]> {
+): JudgedIsolationRow[] {
   const people = new Map<
     string,
     { user: AdoptionUser; mapping: AdoptionMapping; account: AdoptionAccount | null }
@@ -1964,7 +1969,7 @@ async function judgeIsolatedRows(
     return found;
   };
 
-  const judged: JudgedIsolationRow[] = rows.map((row) => {
+  return rows.map((row) => {
     const sessionName = buildTmuxSessionName({
       namespace: TMUX_SESSION_NAMESPACE,
       terminalId: row.id,
@@ -1986,28 +1991,41 @@ async function judgeIsolatedRows(
     });
     return { row, sessionName, decision };
   });
+}
 
-  const accounts = new Map<string, AdoptionExec>();
-  for (const item of judged) {
-    if (item.decision.kind !== "verify") continue;
-    const exec = item.decision.exec;
-    accounts.set(`${exec.uid}:${exec.gid}:${exec.osUsername}`, exec);
-  }
-  const serverFacts = new Map<
+/** The rows still at "verify", grouped by the account whose facts decide
+ *  them (decideBeforeServer requires the row, its binding and the mapping to
+ *  name that same account). */
+function groupAdoptionRowsByAccount(
+  judged: JudgedIsolationRow[],
+): Map<string, { exec: AdoptionExec; items: JudgedIsolationRow[] }> {
+  const accounts = new Map<
     string,
-    { server: AdoptionServer; sessions: AdoptionSessionList | null }
+    { exec: AdoptionExec; items: JudgedIsolationRow[] }
   >();
-  await mapWithLimit([...accounts.entries()], ADOPTION_CONCURRENCY, async ([key, exec]) => {
-    serverFacts.set(key, await readAdoptionServerFacts(exec));
-  });
-
   for (const item of judged) {
     if (item.decision.kind !== "verify") continue;
     const exec = item.decision.exec;
-    const facts = serverFacts.get(`${exec.uid}:${exec.gid}:${exec.osUsername}`);
+    const key = adoptionAccountKey(exec);
+    const group = accounts.get(key);
+    if (group) group.items.push(item);
+    else accounts.set(key, { exec, items: [item] });
+  }
+  return accounts;
+}
+
+/** Step 2 for one account: its waiting rows decided from that account's
+ *  own facts only. */
+function decideAdoptionRowsOfAccount(
+  db: Database,
+  exec: AdoptionExec,
+  items: JudgedIsolationRow[],
+  facts: { server: AdoptionServer; sessions: AdoptionSessionList | null },
+): void {
+  for (const item of items) {
     const binding = readAdoptionBinding(db, item.row.id);
     item.decision =
-      facts && binding?.tmuxSessionCreated != null
+      binding?.tmuxSessionCreated != null
         ? decideFromServer({
             exec,
             expectedSessionName: item.sessionName,
@@ -2016,6 +2034,17 @@ async function judgeIsolatedRows(
             sessions: facts.sessions,
           })
         : { kind: "unknown", detail: "facts_missing" };
+  }
+}
+
+/** Both steps, for the rows of one restore (not start-up). */
+async function judgeIsolatedRows(
+  db: Database,
+  rows: IsolationRecordedRow[],
+): Promise<JudgedIsolationRow[]> {
+  const judged = judgeIsolatedRowsLocally(db, rows);
+  for (const { exec, items } of groupAdoptionRowsByAccount(judged).values()) {
+    decideAdoptionRowsOfAccount(db, exec, items, await readAdoptionServerFacts(exec));
   }
   return judged;
 }
@@ -2028,64 +2057,47 @@ type AppliedIsolationDecisions = {
 
 /**
  * Carries out judged decisions. "end": the row is marked ended with one
- * `session.reconcile_denied` audit row naming the reason. "revoke": once per
- * person, the mapping is suspended first when the decision says so (drift, as
- * the resolver does), then the person's revocation path runs (killUserSessions:
- * the scope of the mapping's own uid is stopped under that uid's lock, and each
- * row is ended with a `terminal.revoked` row naming the reason only once the
- * stop is proven). "adopt": one `session.reconcile_adopted` allow row unless
- * start-up already wrote it. "unknown": nothing is written. Sessions to kill
- * (rows made before the upgrade, replaced sessions) are killed in the
- * background as the mapped account. `stillWanted` turns false when start-up
- * stopped waiting; nothing more is applied then.
+ * `session.reconcile_denied` audit row naming the reason. A row without a
+ * binding first has its own broker unit stopped (it may be a terminal started
+ * without tmux, review P2-1): only a proven stop ends it; otherwise it stays
+ * active with one log line and no audit row, and is judged again later.
+ * "revoke": once per person, the mapping is suspended first when the
+ * decision says so (drift, as the resolver does), then the person's
+ * revocation path runs (killUserSessions: the scope of the mapping's own uid
+ * is stopped under that uid's lock, and each row is ended with a
+ * `terminal.revoked` row naming the reason only once the stop is proven). A
+ * disabled person's sign-in sessions are revoked too (review P2-2), as the
+ * disable route does. "adopt": one `session.reconcile_adopted` allow row
+ * (on a restore, unless start-up already wrote it). "unknown": nothing is
+ * written. Sessions to kill (rows made before the upgrade, replaced
+ * sessions) are killed in the background as the mapped account.
+ * `stillWanted` turns false when start-up stopped waiting; nothing new is
+ * started then.
  */
 async function applyIsolationDecisions(
   db: Database,
   judged: JudgedIsolationRow[],
-  stillWanted: () => boolean = () => true,
+  opts: { stillWanted?: () => boolean; startup?: boolean } = {},
 ): Promise<AppliedIsolationDecisions> {
+  const stillWanted = opts.stillWanted ?? (() => true);
   const result: AppliedIsolationDecisions = { ended: 0, adopted: [], unknown: 0 };
   const revocations = new Map<
     string,
     { reason: string; suspendReason: string | null; ids: string[] }
   >();
+  const signInsRevoked = new Set<string>();
   const kills: Array<{ userId: string; exec: AdoptionExec; sessionName: string }> = [];
-  for (const { row, sessionName, decision } of judged) {
-    if (!stillWanted()) break;
-    if (decision.kind === "unknown" || decision.kind === "verify") {
-      result.unknown++;
-      console.warn(
-        `[reconciliation] isolation: session ${row.id} is unknown (${decision.kind === "unknown" ? decision.detail : "not_verified"}); leaving the row active and unattached`,
-      );
-      continue;
-    }
-    if (decision.kind === "adopt") {
-      if (!adoptionAuditedAtStartup.delete(row.id)) {
-        writeAuditEvent(db, {
-          actorUserId: row.actor_user_id,
-          action: "session.reconcile_adopted",
-          resourceType: "terminal",
-          resourceId: row.id,
-          decision: "allow",
-          reason: ADOPTED_REASON,
-          data: { osUid: decision.exec.uid, sessionName },
-        });
-      }
-      result.adopted.push({ id: row.id, exec: decision.exec });
-      continue;
-    }
-    if (decision.effect === "revoke" && row.actor_user_id) {
-      const entry = revocations.get(row.actor_user_id);
-      if (entry) entry.ids.push(row.id);
-      else {
-        revocations.set(row.actor_user_id, {
-          reason: decision.reason,
-          suspendReason: decision.suspendReason,
-          ids: [row.id],
-        });
-      }
-      continue;
-    }
+  type EndDecision = Extract<AdoptionDecision, { kind: "end" }>;
+  const unitStops: Array<{
+    row: IsolationRecordedRow;
+    sessionName: string;
+    decision: EndDecision;
+  }> = [];
+  const endRow = (
+    row: IsolationRecordedRow,
+    sessionName: string,
+    decision: EndDecision,
+  ) => {
     markTerminalSessionEnded(db, row.id);
     result.ended++;
     writeAuditEvent(db, {
@@ -2108,6 +2120,61 @@ async function applyIsolationDecisions(
     ) {
       kills.push({ userId: row.actor_user_id, exec: decision.exec, sessionName });
     }
+  };
+  for (const { row, sessionName, decision } of judged) {
+    if (!stillWanted()) break;
+    if (decision.kind === "unknown" || decision.kind === "verify") {
+      result.unknown++;
+      console.warn(
+        `[reconciliation] isolation: session ${row.id} is unknown (${decision.kind === "unknown" ? decision.detail : "not_verified"}); leaving the row active and unattached`,
+      );
+      continue;
+    }
+    if (decision.kind === "adopt") {
+      const auditedAtStartup = !opts.startup && adoptionAuditedAtStartup.delete(row.id);
+      if (!auditedAtStartup) {
+        writeAuditEvent(db, {
+          actorUserId: row.actor_user_id,
+          action: "session.reconcile_adopted",
+          resourceType: "terminal",
+          resourceId: row.id,
+          decision: "allow",
+          reason: ADOPTED_REASON,
+          data: { osUid: decision.exec.uid, sessionName },
+        });
+        if (opts.startup) adoptionAuditedAtStartup.add(row.id);
+      }
+      result.adopted.push({ id: row.id, exec: decision.exec });
+      continue;
+    }
+    // Review P2-2: killUserSessions ends sign-in sessions only for the
+    // disable route's own reason; a person found disabled here gets the same.
+    if (
+      decision.reason === "isolation_reconcile_user_disabled" &&
+      decision.detail === "user_disabled" &&
+      row.actor_user_id &&
+      !signInsRevoked.has(row.actor_user_id)
+    ) {
+      signInsRevoked.add(row.actor_user_id);
+      revokeSessionsOfDisabledUser(db, row.actor_user_id);
+    }
+    if (decision.effect === "revoke" && row.actor_user_id) {
+      const entry = revocations.get(row.actor_user_id);
+      if (entry) entry.ids.push(row.id);
+      else {
+        revocations.set(row.actor_user_id, {
+          reason: decision.reason,
+          suspendReason: decision.suspendReason,
+          ids: [row.id],
+        });
+      }
+      continue;
+    }
+    if (decision.stopRowUnit) {
+      unitStops.push({ row, sessionName, decision });
+      continue;
+    }
+    endRow(row, sessionName, decision);
   }
 
   // One revocation per person; different people run side by side (each
@@ -2126,6 +2193,23 @@ async function applyIsolationDecisions(
       }
     },
   );
+
+  // Rows without a binding (review P2-1): the row's own broker unit is
+  // stopped first and the row is ended only on proof. These stops come after
+  // the revocations, so a unit that is slow to stop never delays taking
+  // access away from a person.
+  await mapWithLimit(unitStops, ADOPTION_CONCURRENCY, async (item) => {
+    if (!stillWanted()) return;
+    const error = await brokerKillOutcome({ session: item.row.id });
+    if (error !== null) {
+      result.unknown++;
+      console.warn(
+        `[reconciliation] isolation: could not prove the unit of session ${item.row.id} stopped (${error}); leaving the row active, it is judged again later`,
+      );
+      return;
+    }
+    endRow(item.row, item.sessionName, item.decision);
+  });
 
   if (kills.length > 0) killAdoptionSessionsInBackground(db, kills);
   return result;
@@ -2166,40 +2250,88 @@ function killAdoptionSessionsInBackground(
 }
 
 /**
- * The isolation branch of reconcileSessionsOnStartup. The whole step runs
- * inside STARTUP_TMUX_TIMEOUT_MS: when it runs out, nothing more is applied,
- * the remaining rows stay active and are judged again when next opened, and
- * the port opens. Adopted sessions are attached in the background (at most
- * ADOPTION_CONCURRENCY at a time), so the port never waits for an attach.
+ * The isolation branch of reconcileSessionsOnStartup, in two steps inside
+ * STARTUP_TMUX_TIMEOUT_MS (review P1-2). Step 1: every decision that needs no
+ * broker answer is applied before the first broker question is sent, so a
+ * disabled person is revoked and a row with a local reason is ended whatever
+ * any account's broker answers do (a row without a binding, which waits for
+ * the stop of its own unit, is applied beside step 2). Step 2: the server facts per account; the
+ * rows of one account are decided and applied as soon as that account's
+ * facts are in, so one slow account delays only its own rows. When the
+ * deadline runs out, what was applied stays applied (and is counted in the
+ * log line), nothing new is started, the rows not decided yet stay active and
+ * are judged again when next opened, and the port opens. Adopted sessions are
+ * attached in the background (at most ADOPTION_CONCURRENCY at a time) as
+ * soon as their account is done, so the port never waits for an attach.
  */
 async function reconcileIsolatedSessionsOnStartup(
   db: Database,
   rows: IsolationRecordedRow[],
 ): Promise<number> {
   let wanted = true;
+  const stillWanted = () => wanted;
+  const totals = { ended: 0, adopted: 0, unknown: 0, waiting: 0 };
+  const count = (applied: AppliedIsolationDecisions) => {
+    totals.ended += applied.ended;
+    totals.adopted += applied.adopted.length;
+    totals.unknown += applied.unknown;
+    attachAdoptedSessionsInBackground(applied.adopted.map((item) => item.id));
+  };
   const outcome = await runWithDeadline(async () => {
-    const judged = await judgeIsolatedRows(db, rows);
-    return applyIsolationDecisions(db, judged, () => wanted);
+    const judged = judgeIsolatedRowsLocally(db, rows);
+    const accounts = groupAdoptionRowsByAccount(judged);
+    for (const { items } of accounts.values()) totals.waiting += items.length;
+    const local = judged.filter((item) => item.decision.kind !== "verify");
+    // A row without a binding waits for the stop of its own unit, which the
+    // person can make slow: those rows are applied beside step 2, so they
+    // hold back nobody else.
+    const needsUnitStop = (item: JudgedIsolationRow) =>
+      item.decision.kind === "end" && item.decision.stopRowUnit;
+    count(
+      await applyIsolationDecisions(
+        db,
+        local.filter((item) => !needsUnitStop(item)),
+        { stillWanted, startup: true },
+      ),
+    );
+    await Promise.all([
+      applyIsolationDecisions(db, local.filter(needsUnitStop), {
+        stillWanted,
+        startup: true,
+      }).then(count),
+      mapWithLimit(
+        [...accounts.values()],
+        ADOPTION_CONCURRENCY,
+        async ({ exec, items }) => {
+          if (!wanted) return;
+          const facts = await readAdoptionServerFacts(exec);
+          if (!wanted) return;
+          decideAdoptionRowsOfAccount(db, exec, items, facts);
+          count(
+            await applyIsolationDecisions(db, items, { stillWanted, startup: true }),
+          );
+          totals.waiting -= items.length;
+        },
+      ),
+    ]);
   }, STARTUP_TMUX_TIMEOUT_MS);
+  const summary = `adopted ${totals.adopted}, ended ${totals.ended}, left ${totals.unknown} unknown`;
   if (!outcome.ok) {
     wanted = false;
     console.error(
       outcome.timedOut
-        ? `[reconciliation] isolation: no decision within ${STARTUP_TMUX_TIMEOUT_MS} ms (slow broker?); starting without it. Sessions not judged yet stay active and are judged when next opened.`
-        : `[reconciliation] isolation: start-up adoption failed; sessions not judged yet stay active and are judged when next opened:`,
+        ? `[reconciliation] isolation: not every account answered within ${STARTUP_TMUX_TIMEOUT_MS} ms (slow broker?); starting without them. Applied so far: ${summary}; ${totals.waiting} session(s) not judged yet stay active and are judged when next opened.`
+        : `[reconciliation] isolation: start-up adoption failed after ${summary}; sessions not judged yet stay active and are judged when next opened:`,
       outcome.timedOut ? "" : outcome.error,
     );
-    return 0;
+    return totals.ended;
   }
-  const { ended, adopted, unknown } = outcome.value;
-  for (const { id } of adopted) adoptionAuditedAtStartup.add(id);
   if (rows.length > 0) {
     console.log(
-      `[reconciliation] isolation: adopted ${adopted.length}, ended ${ended}, left ${unknown} unknown of ${rows.length} recorded session(s)`,
+      `[reconciliation] isolation: ${summary} of ${rows.length} recorded session(s)`,
     );
   }
-  attachAdoptedSessionsInBackground(adopted.map((item) => item.id));
-  return ended;
+  return totals.ended;
 }
 
 /** Attaches adopted sessions after start-up, through the single-flight

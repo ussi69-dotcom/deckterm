@@ -27,6 +27,11 @@ import {
  * A proof decides only its own account: the server facts passed in must be
  * the answer for the uid the mapping names, and they are used only for a row
  * whose binding and record name that same uid.
+ *
+ * The check is one moment. A person who renames their own sessions right
+ * after it can make their own row show another of their own sessions,
+ * exactly as they can on a running server (which re-attaches by name); it
+ * never reaches another person's row.
  */
 
 export type AdoptionEndReason =
@@ -101,7 +106,15 @@ export type AdoptionSessionList = {
    *  name none or more than one. */
   serverPid: number | null;
   lines: AdoptionSessionLine[];
+  /** Every line by the session name it names, built once per list, so each
+   *  row is looked up instead of scanning the whole list. */
+  byName: Map<string, AdoptionSessionLine[]>;
 };
+
+/** A session list longer than this (UTF-8 bytes) is not parsed at all: it
+ *  reads as unreadable, like a refused read. The list is the person's own
+ *  word and can be made as long as they like. */
+export const ADOPTION_SESSION_LIST_MAX_BYTES = 1024 * 1024;
 
 export type AdoptionExec = { uid: number; gid: number; osUsername: string };
 
@@ -122,6 +135,13 @@ export type AdoptionDecision =
       effect: "end" | "end_and_kill_session" | "revoke";
       suspendReason: string | null;
       exec: AdoptionExec | null;
+      /**
+       * True only for a row with no binding: it may be a terminal started
+       * without tmux, whose own broker unit is named by the terminal id. The
+       * caller stops that unit first and ends the row only when the stop is
+       * proven.
+       */
+      stopRowUnit: boolean;
     }
   | { kind: "unknown"; detail: string }
   /** Only from decideBeforeServer: every check that needs no broker passed;
@@ -136,9 +156,17 @@ const PID_RE = /^[1-9][0-9]{0,9}$/;
  * text before its first tab is that name, so a line that names the session
  * but is malformed (a missing or extra field, a creation time that is not a
  * whole number) is still seen and can never be skipped in favour of another.
+ * Null (unreadable) when the text is longer than
+ * ADOPTION_SESSION_LIST_MAX_BYTES.
  */
-export function parseAdoptionSessionList(stdout: string): AdoptionSessionList {
+export function parseAdoptionSessionList(
+  stdout: string,
+): AdoptionSessionList | null {
+  if (Buffer.byteLength(stdout, "utf8") > ADOPTION_SESSION_LIST_MAX_BYTES) {
+    return null;
+  }
   const lines: AdoptionSessionLine[] = [];
+  const byName = new Map<string, AdoptionSessionLine[]>();
   const pids = new Set<number>();
   for (const line of stdout.split("\n")) {
     if (line === "") continue;
@@ -148,11 +176,16 @@ export function parseAdoptionSessionList(stdout: string): AdoptionSessionList {
     const created = wellFormed ? Number(fields[1]) : null;
     const pid = wellFormed ? Number(fields[2]) : null;
     if (pid !== null) pids.add(pid);
-    lines.push({ name: fields[0], created, pid });
+    const entry = { name: fields[0], created, pid };
+    lines.push(entry);
+    const named = byName.get(entry.name);
+    if (named) named.push(entry);
+    else byName.set(entry.name, [entry]);
   }
   return {
     serverPid: pids.size === 1 ? [...pids][0] : null,
     lines,
+    byName,
   };
 }
 
@@ -169,6 +202,7 @@ function end(
     effect,
     suspendReason: extra.suspendReason ?? null,
     exec: extra.exec ?? null,
+    stopRowUnit: detail === "no_binding",
   };
 }
 
@@ -305,9 +339,7 @@ export function decideFromServer(input: {
   if (sessions.serverPid === null || sessions.serverPid !== server.listenerPid) {
     return { kind: "unknown", detail: "session_list_not_from_proven_server" };
   }
-  const named = sessions.lines.filter(
-    (line) => line.name === input.expectedSessionName,
-  );
+  const named = sessions.byName.get(input.expectedSessionName) ?? [];
   if (named.length === 0) {
     return end("isolation_reconcile_missing", "session_absent");
   }
