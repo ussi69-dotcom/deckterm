@@ -692,6 +692,24 @@ class ReconnectingWebSocket {
           this.callbacks.onStatusChange("dead");
           return;
         }
+        if (data.type === "terminal_ended") {
+          // Someone else ended this session (`by`: an administrator or
+          // another person); the server closes the socket right after this.
+          window.ToastService?.show?.({
+            key: "terminal-ended-by-someone-else",
+            kind: "warning",
+            title:
+              data.by === "administrator"
+                ? "An administrator ended this session."
+                : "Another person ended this session.",
+          });
+          this.intentionallyClosed = true;
+          this.awaitingReconnectReady = false;
+          this.discardQueuedInput({ notify: true });
+          this.stopHeartbeat(socket);
+          this.callbacks.onStatusChange("dead");
+          return;
+        }
         if (data.type === "session_handoff") {
           this.intentionallyClosed = true;
           this.awaitingReconnectReady = false;

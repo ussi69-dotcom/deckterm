@@ -22,6 +22,7 @@ export type FoundationCapability =
   | "terminal.attach"
   | "terminal.write"
   | "terminal.manage"
+  | "terminal.end"
   | "root.use";
 
 // The check-time role bundle (plan §3): owner/admin imply exactly these five
@@ -45,11 +46,17 @@ export function roleImpliesCapability(
   return false;
 }
 
-export type RouteCapability = {
-  capability: FoundationCapability;
+type RouteCapabilityOf<C extends FoundationCapability> = {
+  capability: C;
   resourceType: "terminal" | "root";
   resourceId?: string;
 };
+
+// A union on the capability, so a route that checks it is not the
+// check-only "terminal.end" gets a grantable capability back.
+export type RouteCapability =
+  | RouteCapabilityOf<Exclude<FoundationCapability, "terminal.end">>
+  | RouteCapabilityOf<"terminal.end">;
 
 export function isLegacyBootstrapBypassAllowed(env: FoundationEnv): boolean {
   if (env.DECKTERM_LEGACY_NO_BOOTSTRAP !== "1") return false;
@@ -68,14 +75,21 @@ export function authorizeTerminalSessionAccess(
   request: {
     actorUserId: string;
     terminalId: string;
-    capability: "terminal.attach" | "terminal.write" | "terminal.manage";
+    capability:
+      | "terminal.attach"
+      | "terminal.write"
+      | "terminal.manage"
+      | "terminal.end";
   },
 ):
-  | { allow: true; reason: "owner" | "role_bundle" | "granted" }
+  | { allow: true; reason: "owner" | "role_bundle" | "granted" | "role_end" }
   | {
       allow: false;
       reason:
-        "user_disabled" | "missing_capability" | "terminal_session_not_found";
+        | "user_disabled"
+        | "missing_capability"
+        | "terminal_session_not_found"
+        | "foreign_person_terminal";
     } {
   // Precedence (plan §3, invariant §9.2): disabled wins over everything —
   // checked before the owner short-circuit, before the role bundle, before
@@ -93,16 +107,40 @@ export function authorizeTerminalSessionAccess(
   if (session.actorUserId === request.actorUserId) {
     return { allow: true, reason: "owner" };
   }
+  // An administrator sees and ends, but never reads or types (design
+  // docs/plans/2026-12-12-admin-see-and-end-design.md §3, §5): on a terminal
+  // whose recorded owner is an existing person other than the caller, the
+  // role bundle and grants no longer count for attach, write or manage. Only
+  // the check-only `terminal.end` passes, for owner and admin.
+  const sessionOwner = session.actorUserId
+    ? getFoundationUserById(db, session.actorUserId)
+    : null;
+  if (sessionOwner) {
+    if (
+      request.capability === "terminal.end" &&
+      user &&
+      (user.role === "owner" || user.role === "admin")
+    ) {
+      return { allow: true, reason: "role_end" };
+    }
+    return { allow: false, reason: "foreign_person_terminal" };
+  }
+  // A terminal of no person keeps today's order. `terminal.end` is not a
+  // grantable capability: the role bundle and a terminal.manage grant pass it.
+  const capability =
+    request.capability === "terminal.end"
+      ? "terminal.manage"
+      : request.capability;
   // Role bundle, evaluated at check time — not materialized (invariant §9.3):
   // owner/admin imply the five capabilities on any resource; member gets no
   // wildcards, scoped grants only.
-  if (user && roleImpliesCapability(user.role, request.capability)) {
+  if (user && roleImpliesCapability(user.role, capability)) {
     return { allow: true, reason: "role_bundle" };
   }
   if (
     hasScopedGrant(db, {
       userId: request.actorUserId,
-      capability: request.capability,
+      capability,
       resourceType: "terminal",
       resourceId: request.terminalId,
     })
@@ -284,7 +322,7 @@ export function getRouteCapability(
     if (!resourceId) return null;
     if (normalizedMethod === "DELETE" && !action) {
       return {
-        capability: "terminal.manage",
+        capability: "terminal.end",
         resourceType: "terminal",
         resourceId,
       };

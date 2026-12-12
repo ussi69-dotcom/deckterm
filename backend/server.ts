@@ -278,6 +278,14 @@ import {
   type TeamGuardAction,
 } from "./services/team-guard";
 import {
+  adminPolicyBootLine,
+  countAdminPolicy,
+  evaluateAdminPolicyCheck,
+  serializeSessionForAdmin,
+  terminalEndedFrame,
+  type AdminPolicyCounts,
+} from "./services/admin-policy";
+import {
   createOsMapping,
   deleteOsMapping,
   getOsMapping,
@@ -1900,6 +1908,48 @@ export async function announceTrustedTeamAtBoot(): Promise<boolean> {
   return true;
 }
 
+function liveTerminalRefs(): Array<{ id: string; ownerId: string }> {
+  return [...terminals.values()].map((term) => ({
+    id: term.id,
+    ownerId: term.ownerId,
+  }));
+}
+
+/**
+ * Admin see-and-end, slice 1 (docs/plans/2026-12-12-admin-see-and-end.md):
+ * at every boot, count the sessions of other people and the terminal grants
+ * on other people's terminals that the rule takes out of an administrator's
+ * reach, log one line and write one audit row. Exported so the test can run
+ * the boot step without binding a port.
+ */
+export async function announceAdminPolicyAtBoot(): Promise<AdminPolicyCounts> {
+  const state = await getFoundationState();
+  const counts = countAdminPolicy(state.db, liveTerminalRefs());
+  writeAuditEvent(state.db, {
+    actorUserId: null,
+    action: "policy.admin_see_and_end",
+    resourceType: "system",
+    resourceId: null,
+    decision: "allow",
+    reason: "counted",
+    data: {
+      foreignSessions: counts.foreignSessions,
+      ignoredGrants: counts.ignoredGrants,
+    },
+  });
+  console.log(adminPolicyBootLine(counts));
+  return counts;
+}
+
+/** The doctor check `admin-see-and-end` for the current state. */
+function adminPolicyDoctorCheck(state: FoundationState) {
+  return evaluateAdminPolicyCheck({
+    ...countAdminPolicy(state.db, liveTerminalRefs()),
+    isolation: isOsIsolationEnabled(process.env),
+    personCount: listFoundationUsers(state.db).length,
+  });
+}
+
 /**
  * Canonical ownership (plan §2, invariant §9.9): terminal create, attach, WS
  * upgrade, and live-count checks store/compare the resolved `users.id`, not
@@ -2542,7 +2592,11 @@ async function requireTerminalSessionAccess({
 }: {
   actor: DeckTermActor;
   term: Terminal;
-  capability: "terminal.attach" | "terminal.write" | "terminal.manage";
+  capability:
+    | "terminal.attach"
+    | "terminal.write"
+    | "terminal.manage"
+    | "terminal.end";
 }): Promise<
   | { ok: true; ownerId: string }
   | { ok: false; status: 403; reason: string; message: string }
@@ -2609,6 +2663,9 @@ async function requireTerminalSessionAccess({
     terminalId: term.id,
     capability,
   });
+  // Admin see-and-end: name whose session it was when it is not the caller's.
+  const sessionOwnerId =
+    getTerminalSession(state.db, term.id)?.actorUserId ?? null;
   writeAuditEvent(state.db, {
     actorUserId: ownerId,
     action: capability,
@@ -2616,6 +2673,9 @@ async function requireTerminalSessionAccess({
     resourceId: term.id,
     decision: decision.allow ? "allow" : "deny",
     reason: decision.reason,
+    ...(sessionOwnerId && sessionOwnerId !== ownerId
+      ? { data: { sessionOwnerId } }
+      : {}),
   });
   if (!decision.allow) {
     return {
@@ -7292,6 +7352,27 @@ export function createWebApp() {
     return c.json({ users });
   });
 
+  // Admin see-and-end, slice 5: one row per live terminal, metadata only.
+  // Rows come from the allow-list serializer and fields already in memory;
+  // no runtime sync, pipe read or pane capture runs for this list.
+  app.get("/api/admin/sessions", async (c) => {
+    const gate = await requireRole(c, ["owner", "admin"], "sessions.list");
+    if (!gate.ok) return c.json(gate.body, gate.status as never);
+
+    const state = await getFoundationState();
+    const sessions = [...terminals.values()].map((term) => {
+      const ownerId =
+        getTerminalSession(state.db, term.id)?.actorUserId ?? term.ownerId;
+      return serializeSessionForAdmin(term, {
+        ownerId,
+        person: getFoundationUserById(state.db, ownerId),
+        roots: state.roots,
+        attached: getTerminalSocketStats(term).activeConnectionCount > 0,
+      });
+    });
+    return c.json({ sessions });
+  });
+
   app.post("/api/users", async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const requestedRole =
@@ -7765,6 +7846,24 @@ export function createWebApp() {
     ];
     if (!VALID_CAPS.includes(capability as ScopedGrantCapability)) {
       return deny("invalid_capability");
+    }
+    // Admin see-and-end, slice 3: no new grant reaches another person's
+    // terminal, and a terminal grant needs a recorded session.
+    if (
+      resourceType === "terminal" &&
+      (capability === "terminal.attach" ||
+        capability === "terminal.write" ||
+        capability === "terminal.manage")
+    ) {
+      const session = getTerminalSession(state.db, resourceId);
+      if (!session) return deny("terminal_session_not_found");
+      if (
+        session.actorUserId &&
+        session.actorUserId !== userId &&
+        getFoundationUserById(state.db, session.actorUserId)
+      ) {
+        return deny("foreign_person_terminal", 403);
+      }
     }
     if (teamGuardRefuses("grant", target.role === "owner")) {
       return deny("team_requires_isolation", 409);
@@ -8271,7 +8370,9 @@ export function createWebApp() {
       cfVisitor.match(/"scheme"\s*:\s*"([^"]+)"/)?.[1] || "";
     const host = c.req.header("x-forwarded-host") || c.req.header("host") || "";
     const forwardedProto = c.req.header("x-forwarded-proto") || cfVisitorScheme;
+    const adminPolicyCheck = adminPolicyDoctorCheck(await getFoundationState());
     const report = await runOnboardingDoctor({
+      extraChecks: [adminPolicyCheck],
       profile: c.req.query("profile"),
       publicOrigin: c.req.query("publicOrigin"),
       requestContext: {
@@ -9593,7 +9694,8 @@ export function createWebApp() {
   app.post("/api/terminals", async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const routeCapability = getRouteCapability(c.req.method, c.req.url);
-    if (!routeCapability) {
+    // terminal.end is check-only and never a create route's capability.
+    if (!routeCapability || routeCapability.capability === "terminal.end") {
       return c.json({ error: "Missing route capability" }, 500);
     }
     const created = await createTerminalThroughCreatePath(
@@ -9926,7 +10028,8 @@ export function createWebApp() {
     }
 
     const routeCapability = getRouteCapability(c.req.method, c.req.url);
-    if (!routeCapability) {
+    // terminal.end is check-only and never a create route's capability.
+    if (!routeCapability || routeCapability.capability === "terminal.end") {
       return c.json({ error: "Missing route capability" }, 500);
     }
     // One hand-over per row: an in-process reservation (this server) plus a
@@ -10192,7 +10295,8 @@ export function createWebApp() {
       );
     }
     const routeCapability = getRouteCapability(c.req.method, c.req.url);
-    if (!routeCapability) {
+    // terminal.end is check-only and never a create route's capability.
+    if (!routeCapability || routeCapability.capability === "terminal.end") {
       return c.json({ error: "Missing route capability" }, 500);
     }
     const state = await getFoundationState();
@@ -10435,16 +10539,32 @@ export function createWebApp() {
     const access = await requireTerminalSessionAccess({
       actor,
       term,
-      capability: "terminal.manage",
+      capability: "terminal.end",
     });
     if (!access.ok) {
       return c.json(foundationGateJson(access), access.status);
     }
 
     const state = await getFoundationState();
+    // Admin see-and-end, slice 4: when someone else ends the session, the
+    // person keeps their agent Resume data and is told who ended it.
+    const endedBySomeoneElse =
+      (getTerminalSession(state.db, id)?.actorUserId ?? term.ownerId) !==
+      access.ownerId;
     markTerminalSessionEnded(state.db, id);
-    forgetAgentResumeOnUserClose(state.db, term);
-    closeTerminalSockets(id);
+    if (!endedBySomeoneElse) forgetAgentResumeOnUserClose(state.db, term);
+    closeTerminalSockets(
+      id,
+      endedBySomeoneElse
+        ? terminalEndedFrame(
+            ["owner", "admin"].includes(
+              getFoundationUserById(state.db, access.ownerId)?.role ?? "",
+            )
+              ? "administrator"
+              : "another-person",
+          )
+        : undefined,
+    );
     removeTerminalState(id);
     await killTmuxSessionIfLast(term.sessionName, undefined, term.backend);
 
@@ -13298,6 +13418,7 @@ async function startOwnedWebServer(
   // Slice I1 (M2): after the preflight return, so a release check of a
   // snapshot never records a boot.
   await announceTrustedTeamAtBoot();
+  await announceAdminPolicyAtBoot();
 
   // Recover existing tmux sessions before starting server
   if (TMUX_BACKEND) {
