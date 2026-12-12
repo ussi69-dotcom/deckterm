@@ -77,3 +77,18 @@ given a folder); the restored module passes all 20.
 
 - The planned doctor line for a granted folder inside a folder other accounts may write without the sticky bit
   (`docs/security-model.md` section 9.7) would fit this module.
+
+## Fix round 1 (outside review)
+
+- A stat error other than "not there" (ENOENT, ENOTDIR) or "may not look" (EACCES, EPERM) is now its own probe
+  kind, `fault`: one warning line per folder names the folder and the error code, and the summary line is a
+  warning. Before, such an error counted as "may not look" and the summary could read "they agree".
+- Every distinct folder that one of the three checks (own folders, open to everyone, members not given it) could
+  not judge is counted in the summary; before, checks 2 and 3 skipped such a folder silently.
+- When something could not be checked and no mismatch was found, the summary says "no mismatch in what could be
+  checked" instead of "they agree". One assertion of this branch's own test was changed for that (the case
+  "folders the service account may not look into, or that are missing, are counted, not judged").
+- Written down (module header, install guide section 7): a chain of links is not followed hop by hop, so a middle
+  link in a folder the account cannot pass is not seen.
+- Three new cases, written first and seen failing (4 fail with the changed assertion), then 23 pass; four
+  mutations of the new code each turned their case red.

@@ -11,7 +11,11 @@
 // account. It reads only what the service account may already see: stat of
 // each folder on the way (owner, group, mode bits) and the account's group
 // list from the system's account database. It never runs anything as the
-// person and never asks the root helper.
+// person and never asks the root helper. Not read: POSIX ACLs, a network file
+// server's own rules, and each hop of a chain of links: only the folders of
+// the path as spelled and of its final real path are looked at, so when a link
+// leads to another link that sits in a folder the account cannot pass, the
+// doctor can say the account may enter a folder its terminal then refuses.
 
 import { realpathSync, statSync } from "node:fs";
 import type { DoctorCheck } from "../onboarding-doctor";
@@ -62,12 +66,16 @@ export type FolderAccess =
   | { kind: "no_read"; facts: FolderFacts }
   | { kind: "missing" }
   /** The service account may not look at `at`, so nothing can be said. */
-  | { kind: "unseen"; at: string };
+  | { kind: "unseen"; at: string }
+  /** Reading `at` failed for another reason (EIO, ELOOP, ENAMETOOLONG, a
+   *  stale network handle): an operational fault, not a permission. */
+  | { kind: "fault"; at: string; code: string };
 
 type Probe =
   | { kind: "seen"; facts: FolderFacts }
   | { kind: "missing" }
-  | { kind: "unseen" };
+  | { kind: "unseen" }
+  | { kind: "fault"; code: string };
 
 function probe(fs: UnixWallFs, path: string): Probe {
   try {
@@ -76,7 +84,8 @@ function probe(fs: UnixWallFs, path: string): Probe {
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === "ENOENT" || code === "ENOTDIR") return { kind: "missing" };
-    return { kind: "unseen" };
+    if (code === "EACCES" || code === "EPERM") return { kind: "unseen" };
+    return { kind: "fault", code: typeof code === "string" && code ? code : "an unknown error" };
   }
 }
 
@@ -136,6 +145,7 @@ export function accountFolderAccess(
     const seen = probe(fs, folder);
     if (seen.kind === "missing") return { kind: "missing" };
     if (seen.kind === "unseen") return { kind: "unseen", at: folder };
+    if (seen.kind === "fault") return { kind: "fault", at: folder, code: seen.code };
     if (!(classOf(seen.facts, account).bits & 1)) {
       return { kind: "no_enter", at: folder, facts: seen.facts };
     }
@@ -143,6 +153,7 @@ export function accountFolderAccess(
   const target = probe(fs, path);
   if (target.kind === "missing") return { kind: "missing" };
   if (target.kind === "unseen") return { kind: "unseen", at: path };
+  if (target.kind === "fault") return { kind: "fault", at: path, code: target.code };
   if (!target.facts.isDirectory) return { kind: "missing" };
   const { bits, via } = classOf(target.facts, account);
   if (!(bits & 1)) return { kind: "no_enter", at: path, facts: target.facts };
@@ -150,20 +161,31 @@ export function accountFolderAccess(
   return { kind: "ok", facts: target.facts, via };
 }
 
-/** What every account on the server may do with `path`: null when the
- *  service account cannot tell or a folder on the way stops the others. */
+/** What every account on the server may do with `path`: "closed" when a
+ *  folder on the way stops the others; "missing", "unseen" or "fault" when
+ *  the service account cannot judge it. */
 function openToEveryone(
   path: string,
   fs: UnixWallFs,
-): { facts: FolderFacts; readable: boolean; writable: boolean } | null {
+):
+  | { kind: "judged"; facts: FolderFacts; readable: boolean; writable: boolean }
+  | { kind: "closed" }
+  | { kind: "missing" }
+  | { kind: "unseen" }
+  | { kind: "fault"; at: string; code: string } {
   for (const folder of wayInto(path, fs)) {
     const seen = probe(fs, folder);
-    if (seen.kind !== "seen" || !(seen.facts.mode & 1)) return null;
+    if (seen.kind === "fault") return { kind: "fault", at: folder, code: seen.code };
+    if (seen.kind !== "seen") return { kind: seen.kind };
+    if (!(seen.facts.mode & 1)) return { kind: "closed" };
   }
   const target = probe(fs, path);
-  if (target.kind !== "seen" || !target.facts.isDirectory) return null;
+  if (target.kind === "fault") return { kind: "fault", at: path, code: target.code };
+  if (target.kind !== "seen") return { kind: target.kind };
+  if (!target.facts.isDirectory) return { kind: "missing" };
   const others = target.facts.mode & 7;
   return {
+    kind: "judged",
     facts: target.facts,
     readable: Boolean(others & 4),
     writable: Boolean(others & 2) && Boolean(others & 1),
@@ -300,8 +322,21 @@ export function unixWallDoctorChecks(
     ];
   }
   const problems: string[] = [];
-  let unseen = 0;
-  let missing = 0;
+  let mismatches = 0;
+  // Each distinct folder that one of the three checks could not judge, and
+  // why; a fault outranks "may not look", which outranks "not found".
+  const unjudged = new Map<string, "fault" | "unseen" | "missing">();
+  const rank = { fault: 3, unseen: 2, missing: 1 } as const;
+  const notJudged = (path: string, why: "fault" | "unseen" | "missing") => {
+    const was = unjudged.get(path);
+    if (!was || rank[why] > rank[was]) unjudged.set(path, why);
+  };
+  // The folder whose stat failed, and the error code: one warning each.
+  const faults = new Map<string, string>();
+  const mismatch = (message: string) => {
+    mismatches += 1;
+    problems.push(message);
+  };
   const checked = people.filter((p) => p.account);
   const grantedPaths: string[] = [];
   for (const p of checked) {
@@ -314,25 +349,28 @@ export function unixWallDoctorChecks(
   for (const p of people) {
     const who = `the Unix account ${p.username} (uid ${p.uid})`;
     if (!p.account) {
-      problems.push(
+      mismatch(
         `${who} linked to a person no longer matches the system's account database (removed, or its user or group id changed), so its folders were not checked (docs/security-model.md, section 9.2)`,
       );
       continue;
     }
     for (const folder of p.folders) {
       const access = accountFolderAccess(p.account, folder, fs);
-      if (access.kind === "unseen") unseen += 1;
-      else if (access.kind === "missing") missing += 1;
-      else if (access.kind === "no_enter" && access.at !== folder) {
-        problems.push(
+      if (access.kind === "unseen") notJudged(folder, "unseen");
+      else if (access.kind === "missing") notJudged(folder, "missing");
+      else if (access.kind === "fault") {
+        notJudged(folder, "fault");
+        if (!faults.has(access.at)) faults.set(access.at, access.code);
+      } else if (access.kind === "no_enter" && access.at !== folder) {
+        mismatch(
           `${who} cannot enter the folder ${folder} it was given: the folder ${access.at} on the way (${modeText(access.facts)}) does not let it pass. Give the account that folder's group, or take the folder away in Settings → Users`,
         );
       } else if (access.kind === "no_enter") {
-        problems.push(
+        mismatch(
           `${who} cannot enter the folder ${folder} it was given (${modeText(access.facts)}). Give the account the folder's group, or take the folder away in Settings → Users`,
         );
       } else if (access.kind === "no_read") {
-        problems.push(
+        mismatch(
           `${who} can enter but not list the folder ${folder} it was given (${modeText(access.facts)}). Give the account read permission on it, or take the folder away in Settings → Users`,
         );
       }
@@ -346,7 +384,16 @@ export function unixWallDoctorChecks(
   const worldReadable = new Set<string>();
   for (const path of everyonePaths) {
     const open = openToEveryone(path, fs);
-    if (!open || (!open.readable && !open.writable)) continue;
+    if (open.kind === "fault") {
+      notJudged(path, "fault");
+      if (!faults.has(open.at)) faults.set(open.at, open.code);
+      continue;
+    }
+    if (open.kind === "unseen" || open.kind === "missing") {
+      notJudged(path, open.kind);
+      continue;
+    }
+    if (open.kind === "closed" || (!open.readable && !open.writable)) continue;
     if (open.readable) worldReadable.add(path);
     const owner = homes.get(path);
     const label = owner
@@ -363,7 +410,7 @@ export function unixWallDoctorChecks(
         : open.readable
           ? "can still read it from their own terminal, as far as the files inside allow"
           : `can ${writeText} from their own terminal`;
-    problems.push(
+    mismatch(
       `${label} can be ${can} by every account on the server (${modeText(open.facts)}): a colleague who was not given it in DeckTerm ${effect}. Remove the others' permissions (chmod o-rwx)`,
     );
   }
@@ -375,6 +422,15 @@ export function unixWallDoctorChecks(
     for (const p of checked) {
       if (p.role !== "member" || p.folders.includes(path)) continue;
       const access = accountFolderAccess(p.account!, path, fs);
+      if (access.kind === "unseen" || access.kind === "missing") {
+        notJudged(path, access.kind);
+        continue;
+      }
+      if (access.kind === "fault") {
+        notJudged(path, "fault");
+        if (!faults.has(access.at)) faults.set(access.at, access.code);
+        continue;
+      }
       if (access.kind !== "ok") continue;
       const how =
         access.via === "owner"
@@ -385,10 +441,17 @@ export function unixWallDoctorChecks(
       readers.push(`${p.username} (uid ${p.uid}, ${how})`);
     }
     if (readers.length > 0) {
-      problems.push(
+      mismatch(
         `the granted folder ${path} can also be read by Unix accounts of people who were not given it in DeckTerm: ${readers.join(", ")}. Give them the folder in Settings → Users, or take their accounts out of the folder's group`,
       );
     }
+  }
+
+  // 4. Folders that could not be read at all: an operational fault.
+  for (const [at, code] of faults) {
+    problems.push(
+      `the folder ${at} could not be read (stat failed with ${code}), so the folders given to people behind it could not be checked. That points to a fault such as a failing disk, a stale network mount or a loop of links, not to permissions`,
+    );
   }
 
   const lines: DoctorCheck[] = problems
@@ -403,16 +466,26 @@ export function unixWallDoctorChecks(
       ),
     );
   }
+  const why = (kind: "fault" | "unseen" | "missing") =>
+    [...unjudged.values()].filter((value) => value === kind).length;
+  const unseen = why("unseen");
+  const failed = why("fault");
+  const missing = why("missing");
   const notChecked = [
     unseen > 0
       ? `; ${count(unseen, "folder", "folders")} could not be checked because the service account may not look inside the folder that holds ${unseen === 1 ? "it" : "them"} (normal inside a home closed to others)`
       : "",
+    failed > 0
+      ? `; ${count(failed, "folder", "folders")} could not be checked because reading a folder on the way failed (listed in this report)`
+      : "",
     missing > 0 ? `; ${count(missing, "folder was", "folders were")} not found` : "",
   ].join("");
   const verdict =
-    problems.length === 0
-      ? "they agree"
-      : `${count(problems.length, "mismatch", "mismatches")} listed in this report`;
+    mismatches > 0
+      ? `${count(mismatches, "mismatch", "mismatches")} listed in this report`
+      : unjudged.size > 0
+        ? "no mismatch in what could be checked"
+        : "they agree";
   lines.push(
     line(
       "unix-wall",

@@ -708,13 +708,18 @@ active, how the folders given to that person by name compare with what their acc
 - a granted folder or a person's home can be read or changed by every account on the server;
 - a granted folder can be read by the account of a member who was not given it (through the folder's group, or as
   its owner);
-- an account no longer matches what was linked (removed, or its user or group id changed).
+- an account no longer matches what was linked (removed, or its user or group id changed);
+- a folder could not be read at all for a reason other than "not there" or "not allowed" (for example a failing
+  disk, a stale network mount or a loop of links); the line names the folder and the error code.
 
 A last line, "Unix permissions compared with the folders given by name …", says how many people and folders were
-compared and how many folders could not be checked. The doctor reads owner, group and mode with `stat`, as the
+compared and how many folders could not be checked; when some could not be checked and nothing else was found,
+it says "no mismatch in what could be checked", not that grants and permissions agree. The doctor reads owner, group and mode with `stat`, as the
 service account sees them, and each account's groups with `getent` and `id`, the lookup the link itself uses. It
 runs nothing as the person and asks the root helper nothing. So it does not see ACLs or a file server's own
-rules and can be wrong on such folders; a folder inside a home closed to the service account is counted as not
+rules and can be wrong on such folders; it looks at the folders of the path as spelled and of its final real
+path, not at each hop of a chain of links, so when a link leads to another link that sits in a folder the account
+cannot pass, it can say the account may enter a folder that its terminal then refuses; a folder inside a home closed to the service account is counted as not
 checked, not judged; and for owners and administrators only the folders given to them by name are compared, not
 every folder their role lets them use.
 

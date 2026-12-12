@@ -31,10 +31,10 @@ const dir = (mode: number, uid = 0, gid = 0): FolderFacts => ({
 });
 
 /** A made-up file system: stat answers from the table; a path marked
- *  "unseen" throws EACCES (the service account may not look there), a path
- *  not in the table throws ENOENT. No links unless realpath is given. */
+ *  "unseen" throws EACCES (the service account may not look there), one
+ *  marked { fault } throws that code, a path not in the table throws ENOENT. No links unless realpath is given. */
 function fakeFs(
-  table: Record<string, FolderFacts | "unseen">,
+  table: Record<string, FolderFacts | "unseen" | { fault: string }>,
   realpath: Record<string, string> = {},
 ): UnixWallFs {
   return {
@@ -43,6 +43,9 @@ function fakeFs(
       const entry = table[target];
       if (entry === "unseen") {
         throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+      }
+      if (entry && "fault" in entry) {
+        throw Object.assign(new Error(entry.fault), { code: entry.fault });
       }
       if (!entry) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
       return entry;
@@ -278,8 +281,65 @@ describe("unixWallDoctorChecks", () => {
     expect(lines).toHaveLength(1);
     expect(lines[0]!.status).toBe("ok");
     expect(lines[0]!.message).toBe(
-      "Unix permissions compared with the folders given by name to 2 people (2 folders): they agree; 1 folder could not be checked because the service account may not look inside the folder that holds it (normal inside a home closed to others); 1 folder was not found. Read from owner, group and mode bits as the service account sees them; ACLs and a network file server's own rules are not read, and a shell still reaches whatever its account may (docs/install-dedicated-server.md, section 7)",
+      "Unix permissions compared with the folders given by name to 2 people (2 folders): no mismatch in what could be checked; 1 folder could not be checked because the service account may not look inside the folder that holds it (normal inside a home closed to others); 1 folder was not found. Read from owner, group and mode bits as the service account sees them; ACLs and a network file server's own rules are not read, and a shell still reaches whatever its account may (docs/install-dedicated-server.md, section 7)",
     );
+  });
+
+  test("a stat error other than not-there or not-allowed is a fault with its own warning", () => {
+    const fs = fakeFs({ ...BASE, "/srv/projects": { fault: "EIO" } });
+    expect(accountFolderAccess(alice, "/srv/projects/a", fs)).toEqual({
+      kind: "fault",
+      at: "/srv/projects",
+      code: "EIO",
+    });
+    const lines = unixWallDoctorChecks(true, [person(alice, ["/srv/projects/a"])], fs);
+    expect(lines.map((l) => l.id)).toEqual(["unix-wall-1", "unix-wall"]);
+    expect(lines[0]!.status).toBe("warning");
+    expect(lines[0]!.message).toBe(
+      "the folder /srv/projects could not be read (stat failed with EIO), so the folders given to people behind it could not be checked. That points to a fault such as a failing disk, a stale network mount or a loop of links, not to permissions",
+    );
+    expect(lines[1]!.status).toBe("warning");
+    expect(
+      lines[1]!.message.startsWith(
+        "Unix permissions compared with the folders given by name to 1 person (1 folder): no mismatch in what could be checked; 1 folder could not be checked because reading a folder on the way failed (listed in this report).",
+      ),
+    ).toBe(true);
+  });
+
+  test("a home the open-to-everyone check cannot judge is counted, and the verdict is not that they agree", () => {
+    const fs = fakeFs({
+      ...BASE,
+      "/home/alice": "unseen",
+      "/srv/projects/a": dir(0o2770, 0, 2000),
+    });
+    const lines = unixWallDoctorChecks(true, [person(alice, ["/srv/projects/a"])], fs);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!.status).toBe("ok");
+    expect(
+      lines[0]!.message.startsWith(
+        "Unix permissions compared with the folders given by name to 1 person (1 folder): no mismatch in what could be checked; 1 folder could not be checked because the service account may not look inside the folder that holds it (normal inside a home closed to others).",
+      ),
+    ).toBe(true);
+  });
+
+  test("a folder only the check of members who were not given it cannot judge is counted", () => {
+    // alice cannot pass /srv/projects, so her own check stops there; bob can
+    // pass it through group 3000 and meets a folder the service may not see.
+    const bobInGroup = { ...bob, groupGids: [1002, 3000] };
+    const fs = fakeFs({
+      ...BASE,
+      "/srv/projects": dir(0o750, 0, 3000),
+      "/srv/projects/a": "unseen",
+    });
+    const lines = unixWallDoctorChecks(
+      true,
+      [person(alice, ["/srv/projects/a"]), person(bobInGroup, [])],
+      fs,
+    );
+    expect(lines.map((l) => l.id)).toEqual(["unix-wall-1", "unix-wall"]);
+    expect(lines[1]!.message.startsWith(
+      "Unix permissions compared with the folders given by name to 2 people (1 folder): 1 mismatch listed in this report; 1 folder could not be checked because the service account may not look inside the folder that holds it (normal inside a home closed to others).",
+    )).toBe(true);
   });
 
   test("an account that no longer matches its link is a warning and is not checked", () => {
