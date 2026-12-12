@@ -252,10 +252,14 @@ properties per B1 §2.3 (per-user quota is the enterprise-meaningful bound anywa
 ### 3.5 tmux profile
 
 - Socket **computed by the broker**: `<passwd home>/.deckterm/tmux/deckterm_<ns>.sock`, ns
-  from broker config (`deckterm` prod / `deckterm-dev` dev). Broker creates `~/.deckterm`,
-  `~/.deckterm/tmux` **as the user** (in `__drop`d helper call), 0700, and before every
-  connect `lstat`s each component: owned by target uid, mode 0700, not a symlink — else
-  refuse (`socket_path_unsafe`).
+  from broker config (`deckterm` prod / `deckterm-dev` dev). On the server-starting op the
+  broker (still root) creates `~/.deckterm`, `~/.deckterm/tmux` **by handle, never by path**:
+  the home is opened `O_DIRECTORY|O_NOFOLLOW` and must be a directory owned by the target uid;
+  each component is `mkdir`ed and opened `O_DIRECTORY|O_NOFOLLOW` relative to its parent's
+  handle, then `fchown`ed to the target uid and `fchmod`ed 0700 (one the broker just created
+  must still be its own and empty when reopened; an existing one must already be the target
+  uid's 0700 directory). Before every connect the broker `lstat`s each
+  component: owned by target uid, mode 0700, not a symlink — else refuse (`socket_path_unsafe`).
 - Subcommand allowlist (validated against a table; every `-t` target must match
   `^deckterm[a-z0-9_-]*$` session-name pattern): `new-session -d -s <name> -x -y -c <cwd>
 [shell argv from passwd]`, `attach-session -t`, `kill-session -t`, `has-session -t`,
@@ -275,7 +279,8 @@ properties per B1 §2.3 (per-user quota is the enterprise-meaningful bound anywa
   - all sessions die (used by `killUserSessions`/`suspendOsMapping` when the user has a mapping);
     single-terminal kill stays `tmux kill-session` via exec.
 - **Socket path safety:** socket is `<passwd home>/.deckterm/tmux/deckterm_<ns>.sock`; the broker
-  creates `~/.deckterm`, `~/.deckterm/tmux` **as the user** post-drop, 0700, and before every
+  creates `~/.deckterm`, `~/.deckterm/tmux` as root **by handle** (see above), 0700, owned by
+  the target uid, and before every
   connect `lstat`s each path component: owned by the target uid, mode 0700, not a symlink — else
   refuse `socket_path_unsafe`.
 - **Reconnect spool (B1 §2.4 tier 1) — capture via a fixed helper, not a shell string
