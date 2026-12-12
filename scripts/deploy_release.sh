@@ -19,18 +19,23 @@ database shape, switches the current link, restarts the service and rolls back
 by itself when a check fails.
 
 --first-install puts the very first release on an empty host, where there is no
-database to back up and no earlier release to roll back to. It is refused when
-anything shows an earlier install: a current or previous link (or any file or
-folder in their place), or a DeckTerm state file in the state folder the service
-would use (deckterm.db and its -wal, -shm and -journal files, bootstrap-token,
-state-owner.lock.sqlite, runtime.json, backups, tmux), or any entry in the schema-contracts
-folder. It is also refused when something already listens on the target port.
-On a host that already has DeckTerm, run the driver without the flag, or
-register the install with the installer's --adopt. When a first install fails
-or is interrupted, it removes only what it created (the current link, the
-release folder and the candidate's private state, and stops the service it
-started), never the state folder; run the same command again to retry with the
-same release id.
+database to back up and no earlier release to roll back to. DECKTERM_STATE_DIR
+must be set in the shared settings file itself, to an absolute path without a
+"$" reference; it is never guessed. The mode is refused when anything shows an
+earlier install: a current or previous link (or any file or folder in their
+place), a DeckTerm state file in that state folder (deckterm.db and its -wal,
+-shm and -journal files, bootstrap-token, state-owner.lock.sqlite, runtime.json,
+backups, tmux), or any entry in the schema-contracts folder. It is also refused
+when the state folder is the same as, inside or around the releases folder, the
+schema-contracts folder, the candidate area or the current or previous link
+path; when something already listens on the target port; and when the service
+unit is already active. On a host that already has DeckTerm, run the driver
+without the flag, or register the install with the installer's --adopt. The
+service is started with "start", never "restart". When a first install fails or
+is interrupted, it removes only what it created (the current link, the release
+folder and the candidate's private state, and stops the service this run
+started or tried to start), never the state folder; run the same command again to retry
+with the same release id.
 USAGE
   exit 1
 fi
@@ -206,6 +211,7 @@ remove_candidate_root() {
 # removes exactly that and nothing that was there before.
 first_install_linked=0
 first_install_started=0
+first_install_start_pending=0
 first_install_contract=""
 first_install_contract_created=0
 
@@ -219,25 +225,43 @@ first_install_refuse_found() {
   exit 1
 }
 
-# The state folder is learned exactly as the normal path's backup learns it:
-# the shared environment file read by Bun under an empty environment, then
-# DECKTERM_STATE_DIR, or HOME/.deckterm when that is unset or empty (the
-# server's own default). Anything else is "cannot tell", which refuses.
+# First install does not guess the state folder: the service may get another
+# HOME than this driver, so the default HOME/.deckterm could name the wrong
+# folder. DECKTERM_STATE_DIR must be set in the shared settings file itself,
+# without a "$" reference (Bun would expand it, an unknown name to nothing),
+# and Bun, reading only that file under an empty environment, must give an
+# absolute path. Nothing is inherited and nothing is defaulted; anything else
+# is "cannot tell", which refuses.
 first_install_state_dir() {
-  local value
+  local value state_line='^[[:space:]]*(export[[:space:]]+)?DECKTERM_STATE_DIR[[:space:]]*='
+  grep -Eq "$state_line" "$shared_env" || return 1
+  if grep -E "$state_line" "$shared_env" | grep -q '[$]'; then
+    return 1
+  fi
   value=$(
     cd "$script_dir/.." &&
-      env -i HOME="${HOME:?}" PATH="$PATH" \
+      env -i PATH="$PATH" \
         "$bun_bin" --env-file="$shared_env" --eval \
-        'const p = require("node:path"); const v = process.env.DECKTERM_STATE_DIR || (process.env.HOME ? p.join(process.env.HOME, ".deckterm") : ""); process.stdout.write(v + ".");'
+        'process.stdout.write((process.env.DECKTERM_STATE_DIR || "") + ".");'
   ) || return 1
   value=${value%.}
   [[ "$value" == /* && "$value" != *$'\n'* ]] || return 1
   printf '%s' "$value"
 }
 
+# Refuses a state folder that is the same as, inside or around a place this
+# mode creates or removes, so a cleanup can never take the new state with it.
+first_install_state_overlap() {
+  local state=$1 protected=$2 label=$3
+  if [[ "$state" == / || "$state" == "$protected" || \
+        "$state" == "$protected"/* || "$protected" == "$state"/* ]]; then
+    first_install_refuse "the state folder $state_dir (resolved: $state) is the same as, inside or around $label $protected, which a first install creates or removes; set DECKTERM_STATE_DIR to a folder outside them"
+  fi
+  return 0
+}
+
 first_install_checks() {
-  local deploy_root_real current_parent path state_dir name
+  local deploy_root_real current_parent path state_dir state_real name unit_state
   deploy_root_real=$(cd "$deploy_root" 2>/dev/null && pwd -P) || \
     first_install_refuse "the deploy root $deploy_root is not a folder"
   current_parent=$(cd "$(dirname "$current_link")" 2>/dev/null && pwd -P) || \
@@ -253,7 +277,20 @@ first_install_checks() {
     fi
   done
   state_dir=$(first_install_state_dir) || \
-    first_install_refuse "cannot tell which state folder the service would use (DECKTERM_STATE_DIR in $shared_env must be an absolute path, or unset for the default HOME/.deckterm)"
+    first_install_refuse "cannot tell which state folder the service would use: set DECKTERM_STATE_DIR in $shared_env to an absolute path, without a \$ reference"
+  # Canonical path, following links of the parts that exist (GNU realpath -m).
+  state_real=$(realpath -m -- "$state_dir") || \
+    first_install_refuse "cannot resolve the state folder $state_dir"
+  first_install_state_overlap "$state_real" "$releases_dir" "the releases folder"
+  first_install_state_overlap "$state_real" "$contracts_dir" "the schema-contracts folder"
+  first_install_state_overlap "$state_real" \
+    "$(realpath -m -- "$current_link")" "the current link path"
+  first_install_state_overlap "$state_real" \
+    "$(realpath -m -- "$previous_link")" "the previous link path"
+  if [[ "$state_real" == "$shared_dir"/.candidate-* || \
+        "$shared_dir" == "$state_real" || "$shared_dir" == "$state_real"/* ]]; then
+    first_install_refuse "the state folder $state_dir (resolved: $state_real) is the same as, inside or around the candidate area $shared_dir/.candidate-*, which a first install creates or removes; set DECKTERM_STATE_DIR to a folder outside them"
+  fi
   if [[ -L "$state_dir" && ! -e "$state_dir" ]] || \
      [[ -e "$state_dir" && ! -d "$state_dir" ]]; then
     first_install_refuse "the state folder path $state_dir exists but is not a folder"
@@ -281,6 +318,16 @@ first_install_checks() {
   if ss -ltnH "sport = :${target_port}" 2>/dev/null | grep -q .; then
     first_install_refuse "something already listens on the target port ${target_port}; stop it or choose another TARGET_PORT"
   fi
+  # A unit that already runs (an older hand install, another port) is not this
+  # run's to restart or stop. A failing or unknown answer counts as not active.
+  if [[ -n "$systemd_service" ]]; then
+    unit_state=$(XDG_RUNTIME_DIR="$xdg_runtime_dir" "$systemctl_bin" --user is-active "$systemd_service" 2>/dev/null 9>&- || true)
+    case "$unit_state" in
+      active|activating|reloading|refreshing|deactivating)
+        first_install_refuse "the unit $systemd_service is already $unit_state; stop it, or choose another SYSTEMD_SERVICE"
+        ;;
+    esac
+  fi
 }
 
 # Runs from cleanup after a failed or interrupted first install. It stops the
@@ -289,7 +336,14 @@ first_install_checks() {
 # the schema contract only if this run wrote it. It never touches the state
 # folder, the previous link or anything that existed before the run.
 first_install_cleanup() {
-  if (( first_install_started == 1 )) && [[ -n "$systemd_service" ]]; then
+  # "pending" covers a signal that arrives while the start command runs: bash
+  # runs the trap only after that command returned, before its result is
+  # recorded. The checks proved the unit inactive before this run, so what
+  # runs then was started by this run. A start that returned failure is
+  # stopped too: a unit with Restart=on-failure would otherwise keep trying to
+  # start from the release folder this cleanup removes.
+  if (( first_install_started == 1 || first_install_start_pending == 1 )) && \
+     [[ -n "$systemd_service" ]]; then
     XDG_RUNTIME_DIR="$xdg_runtime_dir" "$systemctl_bin" --user stop "$systemd_service" 9>&- || true
   fi
   if (( first_install_linked == 1 )) && [[ -L "$current_link" ]] && \
@@ -469,11 +523,15 @@ if (( first_install == 1 )); then
   promoted=1
 
   if [[ -n "$systemd_service" ]]; then
-    first_install_started=1
-    if ! XDG_RUNTIME_DIR="$xdg_runtime_dir" "$systemctl_bin" --user restart "$systemd_service" 9>&-; then
+    first_install_start_pending=1
+    if ! XDG_RUNTIME_DIR="$xdg_runtime_dir" "$systemctl_bin" --user start "$systemd_service" 9>&-; then
+      # "pending" stays set, so cleanup stops the unit: with Restart=on-failure
+      # it would otherwise keep trying to start from a folder cleanup removes.
       echo "First install: starting ${systemd_service} failed for release ${release_id}; removing what this run created." >&2
       exit 1
     fi
+    first_install_started=1
+    first_install_start_pending=0
   fi
 
   live_url="http://127.0.0.1:${target_port}${health_path}"
