@@ -491,7 +491,8 @@ test("Files, Git and Search: a folder the person was not given is one plain sent
     }
   }
   // Not about a folder: one plain sentence, without the grant's name, the
-  // session's id or the Setup wizard (access is given in Settings, Users).
+  // session's id or the Setup wizard. No screen hands a session to someone
+  // else, so the session's sentence sends nobody to an administrator.
   const terminal = describeAccessDenied({
     reason: "missing_capability",
     capability: "terminal.attach",
@@ -499,14 +500,14 @@ test("Files, Git and Search: a folder the person was not given is one plain sent
     resourceId: "term_1",
   });
   expect(terminal.text).toBe(
-    "You are not allowed to do this with this session. The DeckTerm owner or an administrator can check what you are allowed to use in Settings, Users.",
+    "This session was not started under your account, so you cannot use it. Open a new terminal instead.",
   );
   expect(terminal.text).not.toContain("terminal.attach");
   expect(terminal.text).not.toContain("term_1");
   expect(terminal.action).toBe(null);
   expect(terminal.showSetupCta).toBe(false);
   expect(describeAccessDenied({ reason: "missing_capability", capability: "settings.write" }).text).toBe(
-    "You are not allowed to do this. The DeckTerm owner or an administrator can check what you are allowed to use in Settings, Users.",
+    "You are not allowed to do this. The DeckTerm owner or an administrator can check your access in Settings, Users.",
   );
   // The allowed-roots refusal (a setting, not a grant) keeps its own detail.
   expect(

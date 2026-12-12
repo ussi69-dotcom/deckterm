@@ -95,12 +95,18 @@ function describeAccessDenied(payload, context = {}) {
         code: "bootstrap_required",
       };
     case "missing_capability": {
-      // Not about a folder (a session, a people or settings call): one plain
-      // sentence, without the grant's name or the session's id. Access is
-      // given in Settings, Users, so there is no Setup action.
-      const what = payload.resourceType === "terminal" ? " with this session" : "";
+      // Not about a folder: one plain sentence, without the grant's name or
+      // the session's id, and no Setup action (the wizard gives no access).
+      // A session reaches this refusal only when it is not the caller's own
+      // and belongs to no other person (the server's own check order), and
+      // no screen can hand such a session to someone, so that sentence names
+      // what the person can do instead of whom to ask.
+      const text =
+        payload.resourceType === "terminal"
+          ? "This session was not started under your account, so you cannot use it. Open a new terminal instead."
+          : "You are not allowed to do this. The DeckTerm owner or an administrator can check your access in Settings, Users.";
       return {
-        text: `You are not allowed to do this${what}. The DeckTerm owner or an administrator can check what you are allowed to use in Settings, Users.`,
+        text,
         showSetupCta: false,
         action: null,
         code: "missing_capability",
