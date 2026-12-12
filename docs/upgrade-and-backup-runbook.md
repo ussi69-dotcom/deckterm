@@ -233,8 +233,8 @@ Multiuser startup (`DECKTERM_OS_ISOLATION=1`) **refuses to start** when no user 
 sign-in) the owner's Entra account no longer signs in, because the person left or the account was
 removed or moved. No web page or API can make or change an owner, on purpose.
 
-The fix is `scripts/owner-transfer.ts`. Run it on the server, as the service account, in
-DeckTerm's folder, with the service's settings, while the service is stopped:
+The fix is `scripts/owner-transfer.ts`. Run it on the server, as the account that owns the state
+folder (the one DeckTerm runs under), in DeckTerm's folder, with the service's settings, while the service is stopped:
 
 ```bash
 systemctl --user stop deckterm.service
@@ -270,7 +270,13 @@ it, set `DECKTERM_STATE_DIR` yourself; the default is `~/.deckterm`).
   someone (it names the id to use with `--to`), sign-in settings that would not start DeckTerm, a
   database with more than one owner, or a change that would not leave exactly one enabled owner.
   When the person already is the enabled owner it says so and changes nothing (exit 0).
-- It prints ids, e-mail addresses, names and object IDs, never a session handle, a token or a key.
+- It prints ids, e-mail addresses, names and object IDs from the database, with control and
+  direction characters shown as `?` and long values cut, never a session handle, a token or a key.
+  It checks `--email` and `--name` and does not repeat them; `--list` shows what was stored.
+- When the object ID is also recorded under another issuer (for example a rehearsal issuer that was
+  replaced by the company's), `--to-object-id` still adds the person and says so; disable the old
+  record in Settings, Users once the new owner works. When company sign-in is on, the command warns
+  if the new owner has no identity under the current issuer, and so could not sign in.
 
 Afterwards: start the service, and the new owner signs in. If the previous owner has left, the new
 owner disables them in Settings, Users.

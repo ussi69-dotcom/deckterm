@@ -9,8 +9,8 @@
 //   bun scripts/owner-transfer.ts --to-object-id <object ID>
 //       [--email <address>] [--name <display name>] [--yes]
 //
-// Run it as the account DeckTerm runs under, in DeckTerm's folder, with the
-// service's settings: its DECKTERM_STATE_DIR (default ~/.deckterm) and, for
+// Run it as the account that owns the state folder (the one DeckTerm runs
+// under), in DeckTerm's folder, with the service's settings: its DECKTERM_STATE_DIR (default ~/.deckterm) and, for
 // --to-object-id, its company sign-in settings, for example
 //   bun --env-file=<settings file> scripts/owner-transfer.ts --list
 // It takes the state folder's lock, the one a running server holds, so it
@@ -35,8 +35,10 @@
 // actor (actor_user_id NULL) and data.source names this script, as the revoke
 // tool records itself.
 //
-// It prints ids, roles, e-mail addresses, names and object IDs; never a
-// session handle or its hash, a token or a key.
+// It prints ids, roles, e-mail addresses, names and object IDs from the
+// database, each made printable (control and direction characters become
+// "?", long values are cut); never a session handle or its hash, a token or a
+// key, and not the --email or --name values given on the command line.
 //
 // Exit codes: 0 done, dry run or list shown, or the person already is the
 // enabled owner (nothing to do, nothing changed); 1 a refusal (nothing
@@ -124,6 +126,25 @@ if (toUser === "") fail(`--to needs a user id (see --list). ${USAGE}`, 2);
 // nothing, as POST /api/users does.
 const email = options["--email"]?.trim() || null;
 const displayName = options["--name"]?.trim() || null;
+// Checked, and never repeated in what this command prints: a value pasted by
+// mistake (a token, say) stays only on the command line it was typed into.
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+if (
+  email !== null &&
+  (email.length > 254 ||
+    email.split("@").length !== 2 ||
+    /\s/.test(email) ||
+    CONTROL.test(email))
+) {
+  fail(
+    "the value given with --email is not an e-mail address DeckTerm stores: at most 254 characters, exactly one @, no spaces and no control characters.",
+  );
+}
+if (displayName !== null && (displayName.length > 200 || CONTROL.test(displayName))) {
+  fail(
+    "the value given with --name is not a name DeckTerm stores: at most 200 characters and no control characters.",
+  );
+}
 
 // The same rule as "Add a person": a GUID in any case, stored as
 // "oid:" + the lower-case GUID.
@@ -139,6 +160,18 @@ if (toObject !== null) {
 
 // ── company sign-in settings, read as the server reads them ────────────────
 let oidcIssuer = "";
+// For --to: the setting names that keep the sign-in check from running
+// (the role change itself does not depend on them).
+let signInCheckProblems: string[] = [];
+if (toUser !== null && oidcSignInRequested(process.env)) {
+  const checked = await validateOidcConfig(process.env);
+  const errors = checked.problems.filter((problem) => problem.level === "error");
+  if (checked.config && errors.length === 0) oidcIssuer = checked.config.issuer;
+  else {
+    signInCheckProblems = [...new Set(errors.map((problem) => problem.key))];
+    if (signInCheckProblems.length === 0) signInCheckProblems = ["DECKTERM_OIDC_REQUIRED"];
+  }
+}
 if (toObject !== null) {
   if (!oidcSignInRequested(process.env)) {
     fail(
@@ -181,7 +214,7 @@ const stateDir = resolve(process.env.DECKTERM_STATE_DIR || join(home, ".deckterm
 const folder = await lstat(stateDir).catch(() => null);
 if (!folder) {
   fail(
-    `there is no DeckTerm state folder at ${stateDir}. Set DECKTERM_STATE_DIR to the folder the server uses and run this as the account DeckTerm runs under.`,
+    `there is no DeckTerm state folder at ${printable(stateDir)}. Set DECKTERM_STATE_DIR to the folder the server uses and run this as the account that owns it (the one DeckTerm runs under).`,
   );
 }
 if (
@@ -190,13 +223,13 @@ if (
   (folder.mode & 0o077) !== 0
 ) {
   fail(
-    `${stateDir} must be a real folder (not a link) owned by this account with mode 0700.`,
+    `${printable(stateDir)} must be a real folder (not a link) owned by this account with mode 0700.`,
   );
 }
 const dbPath = join(stateDir, "deckterm.db");
 const dbFile = await lstat(dbPath).catch(() => null);
 if (!dbFile || !dbFile.isFile()) {
-  fail(`${stateDir} has no DeckTerm database. Check DECKTERM_STATE_DIR.`);
+  fail(`${printable(stateDir)} has no DeckTerm database. Check DECKTERM_STATE_DIR.`);
 }
 
 // A running server holds this lock for as long as it runs. The owner changes
@@ -224,6 +257,8 @@ type Outcome = {
   sessionsRevoked: number;
   loginTransactionsDeleted: number;
   noCompanySignIn: boolean;
+  /** Records of the same object ID under another issuer (--to-object-id). */
+  otherIssuerRecords: Array<{ user: FoundationUser | null; userId: string; issuer: string }>;
 };
 /** Thrown to roll a dry run back after every check and change was made. */
 class DryRun extends Error {
@@ -240,10 +275,22 @@ class AlreadyOwner extends Error {
   }
 }
 
+/** Every value from the database or the settings goes through this before it
+ * is printed: control characters (C0, DEL, C1), line and paragraph separators
+ * and direction marks become "?", so a stored name cannot forge lines or turn
+ * text around; a value longer than 200 characters is cut. */
+function printable(value: string): string {
+  const safe = value.replace(
+    /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
+    "?",
+  );
+  return safe.length > 200 ? `${safe.slice(0, 200)}…` : safe;
+}
+
 function who(user: FoundationUser | null): string {
   if (!user) return "nobody";
   const label = user.email || user.displayName;
-  return label ? `${user.id} (${label})` : user.id;
+  return label ? `${printable(user.id)} (${printable(label)})` : printable(user.id);
 }
 
 function signInText(identities: Array<{ provider: string; subject: string }>): string {
@@ -252,11 +299,11 @@ function signInText(identities: Array<{ provider: string; subject: string }>): s
     .map((identity) => {
       if (identity.provider === "oidc") {
         return identity.subject.startsWith("oid:")
-          ? `company sign-in, object ID ${identity.subject.slice(4)}`
+          ? `company sign-in, object ID ${printable(identity.subject.slice(4))}`
           : "company sign-in";
       }
       if (identity.provider === "cloudflare_access") return "Cloudflare Access";
-      return identity.provider;
+      return printable(identity.provider);
     })
     .join("; ");
 }
@@ -277,6 +324,7 @@ const tokenPath = join(stateDir, BOOTSTRAP_TOKEN_FILE);
 // exists it can never be used.
 const tokenFilePresent = Boolean(await lstat(tokenPath).catch(() => null));
 let tokenFileRemoved = false;
+let tokenRemoveError: string | null = null;
 try {
   const db = new Database(dbPath);
   try {
@@ -297,10 +345,10 @@ try {
 
     if (list) {
       const users = listFoundationUsers(db);
-      out.push(`${users.length} person(s) on this DeckTerm server (state folder ${stateDir}):`);
+      out.push(`${users.length} person(s) on this DeckTerm server (state folder ${printable(stateDir)}):`);
       for (const user of users) {
         out.push(
-          `  ${user.id}: ${user.role}, ${user.disabled ? "disabled" : "enabled"}, ${user.email || user.displayName || "no e-mail or name"}; signs in with ${signInText(user.identities)}`,
+          `  ${printable(user.id)}: ${printable(user.role)}, ${user.disabled ? "disabled" : "enabled"}, ${printable(user.email || user.displayName || "no e-mail or name")}; signs in with ${signInText(user.identities)}`,
         );
       }
       if (users.length === 0) {
@@ -319,7 +367,7 @@ try {
             .all() as Array<{ id: string }>;
           if (owners.length > 1) {
             throw new Refusal(
-              `this server has ${owners.length} owners (${owners.map((row) => row.id).join(", ")}); DeckTerm never makes two, and this command does not choose between them. Use ${MANUAL}.`,
+              `this server has ${owners.length} owners (${owners.map((row) => printable(row.id)).join(", ")}); DeckTerm never makes two, and this command does not choose between them. Use ${MANUAL}.`,
             );
           }
           const previousOwner = owners[0]
@@ -328,6 +376,7 @@ try {
 
           let targetBefore: FoundationUser | null = null;
           let targetId: string;
+          let otherIssuerRecords: Outcome["otherIssuerRecords"] = [];
           if (toUser !== null) {
             targetBefore = getFoundationUserById(db, toUser);
             if (!targetBefore) {
@@ -352,9 +401,25 @@ try {
                 throw new AlreadyOwner(person);
               }
               throw new Refusal(
-                `that object ID already belongs to ${who(person)}. Run this command with --to ${holder.user_id} instead.`,
+                `that object ID already belongs to ${who(person)}. Run this command with --to ${printable(holder.user_id)} instead.`,
               );
             }
+            // An identity is issuer + object ID, as in "Add a person". After
+            // a change of issuer the old record cannot sign in, and adding a
+            // new one is the recovery this command is for; it is said.
+            otherIssuerRecords = (
+              db
+                .query(
+                  `SELECT user_id, issuer FROM auth_identities
+                   WHERE provider = 'oidc' AND provider_subject = ? AND issuer != ?
+                   ORDER BY created_at, user_id`,
+                )
+                .all(oidcSubject, oidcIssuer) as Array<{ user_id: string; issuer: string }>
+            ).map((row) => ({
+              user: getFoundationUserById(db, row.user_id),
+              userId: row.user_id,
+              issuer: row.issuer,
+            }));
             try {
               targetId = createInvitedUser(
                 db,
@@ -419,14 +484,16 @@ try {
           }
 
           const ended = revokeAllSessions(db, { now, reason: "command_line" });
+          // Can the new owner sign in? Checked against the issuer of the
+          // validated settings this command was given.
           const noCompanySignIn =
-            oidcSignInRequested(process.env) &&
+            oidcIssuer !== "" &&
             !(
               db
                 .query(
-                  "SELECT 1 FROM auth_identities WHERE user_id = ? AND provider = 'oidc' LIMIT 1",
+                  "SELECT 1 FROM auth_identities WHERE user_id = ? AND provider = 'oidc' AND issuer = ? LIMIT 1",
                 )
-                .get(targetId)
+                .get(targetId, oidcIssuer)
             );
           writeAuditEvent(db, {
             actorUserId: null,
@@ -446,6 +513,13 @@ try {
                   ? { provider: "oidc", issuer: oidcIssuer, subject: oidcSubject }
                   : null,
               previousOwnerWildcardGrantsRemoved: wildcardGrantsRemoved,
+              ...(toObject !== null
+                ? {
+                    sameObjectIdUnderOtherIssuer: otherIssuerRecords.map(
+                      (record) => record.userId,
+                    ),
+                  }
+                : {}),
               ...ended,
             },
             now,
@@ -458,6 +532,7 @@ try {
             sessionsRevoked: ended.sessionsRevoked,
             loginTransactionsDeleted: ended.loginTransactionsDeleted,
             noCompanySignIn,
+            otherIssuerRecords,
           };
           if (!yes) throw new DryRun(outcome);
           return outcome;
@@ -467,8 +542,14 @@ try {
       // An owner exists now, so a setup token left in the state folder can
       // never be used: remove it (unlink never follows a link).
       if (tokenFilePresent) {
-        await unlink(tokenPath).catch(() => {});
-        tokenFileRemoved = true;
+        try {
+          await unlink(tokenPath);
+          tokenFileRemoved = true;
+        } catch (err) {
+          const code = (err as { code?: string }).code;
+          // Gone already: nothing to say.
+          if (code !== "ENOENT") tokenRemoveError = printable(code || "unknown error");
+        }
       }
       report(outcome, false);
     }
@@ -496,6 +577,9 @@ process.exit(exitCode);
 
 function report(outcome: Outcome, dryRun: boolean) {
   const { previousOwner, targetBefore, newOwner } = outcome;
+  // A person this command added is named by id only: their e-mail and name
+  // came from the command line and are not repeated.
+  const newOwnerName = targetBefore ? who(newOwner) : printable(newOwner.id);
   const sessions = `${outcome.sessionsRevoked} sign-in session(s)`;
   const inProgress = `${outcome.loginTransactionsDeleted} sign-in(s) in progress`;
   const previousLine = previousOwner && previousOwner.id !== newOwner.id
@@ -503,14 +587,22 @@ function report(outcome: Outcome, dryRun: boolean) {
     : null;
   let targetLine: string;
   if (!targetBefore) {
-    targetLine = `a new person with company sign-in, object ID ${(oidcSubject as string).slice(4)}${email ? `, e-mail ${email}` : ""}${displayName ? `, name ${displayName}` : ""}, ${dryRun ? "would be added (as Settings, Users adds a person) and become" : "was added (as Settings, Users adds a person) and is now"} the owner${dryRun ? "" : `: ${newOwner.id}`}.`;
+    const given =
+      email && displayName
+        ? ", with the e-mail and the name given on the command line"
+        : email
+          ? ", with the e-mail given on the command line"
+          : displayName
+            ? ", with the name given on the command line"
+            : "";
+    targetLine = `a new person with company sign-in, object ID ${printable((oidcSubject as string).slice(4))}${given}, ${dryRun ? "would be added (as Settings, Users adds a person) and become" : "was added (as Settings, Users adds a person) and is now"} the owner${dryRun ? "" : `: ${printable(newOwner.id)}`}.`;
   } else {
-    const from = `${targetBefore.role}${targetBefore.disabled ? ", disabled" : ""}`;
+    const from = `${printable(targetBefore.role)}${targetBefore.disabled ? ", disabled" : ""}`;
     targetLine = `${who(targetBefore)} ${dryRun ? "would become" : "is now"} the owner (was: ${from})${targetBefore.disabled ? (dryRun ? " and would be enabled" : " and is enabled") : ""}.`;
   }
   if (dryRun) {
     out.push("Dry run: nothing was changed. Run the same command with --yes to do it.");
-    out.push(`State folder: ${stateDir}`);
+    out.push(`State folder: ${printable(stateDir)}`);
     out.push(
       previousOwner
         ? `The owner now: ${who(previousOwner)}, ${previousOwner.disabled ? "disabled" : "enabled"}.`
@@ -523,17 +615,32 @@ function report(outcome: Outcome, dryRun: boolean) {
     if (tokenFilePresent) out.push("  - The setup token file is removed: with an owner it can never be used.");
     out.push("  - One audit row records it (users.owner_transfer).");
   } else {
-    out.push(`Done: ${who(newOwner)} is now the owner of this DeckTerm server.`);
+    out.push(`Done: ${newOwnerName} is now the owner of this DeckTerm server.`);
     if (!targetBefore) out.push(`  - ${targetLine}`);
     else if (targetBefore.disabled) out.push(`  - ${who(newOwner)} was disabled and is enabled again.`);
     if (previousLine) out.push(`  - ${previousLine}`);
     out.push(`  - Ended ${sessions} and removed ${inProgress}.`);
     if (tokenFileRemoved) out.push("  - Removed the setup token file: with an owner it can never be used.");
     out.push("  - One audit row written (users.owner_transfer).");
+    if (tokenRemoveError) {
+      out.push(
+        `The setup token file could not be removed (${tokenRemoveError}). Remove it by hand: with an owner it can never be used, but it should not stay.`,
+      );
+    }
+  }
+  for (const record of outcome.otherIssuerRecords) {
+    out.push(
+      `Note: this object ID is also recorded for ${record.user ? who(record.user) : printable(record.userId)} under another issuer (${printable(record.issuer)}). With the current sign-in settings that record cannot sign in, so a new person is added. Once the new owner works, disable the old record in Settings, Users.`,
+    );
   }
   if (outcome.noCompanySignIn) {
     out.push(
-      `Warning: company sign-in is on, but ${who(newOwner)} has no company sign-in identity, so they cannot sign in as the owner. Choose someone who signs in with Entra (see --list), or add them with --to-object-id.`,
+      `Warning: company sign-in is on, but ${newOwnerName} has no company sign-in identity for the issuer in the current settings (${printable(oidcIssuer)}), so they cannot sign in as the owner. Choose someone who signs in with Entra under that issuer (see --list), or add them with --to-object-id.`,
+    );
+  }
+  if (signInCheckProblems.length > 0) {
+    out.push(
+      `Could not check whether the new owner can sign in: the company sign-in settings this command was given are not valid (${signInCheckProblems.map(printable).join(", ")}).`,
     );
   }
   out.push(dryRun ? "After --yes:" : "What to do next:");

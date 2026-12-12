@@ -382,7 +382,7 @@ test("--to-object-id adds the Entra person as Add a person would and makes them 
   const dry = await runTool(stateDir, ["--to-object-id", OID_NEW.toUpperCase(), "--email", " new@example.test ", "--name", "New Owner"], env);
   expect(dry.exitCode).toBe(0);
   expect(dry.stdout).toContain(
-    `a new person with company sign-in, object ID ${OID_NEW}, e-mail new@example.test, name New Owner, would be added`,
+    `a new person with company sign-in, object ID ${OID_NEW}, with the e-mail and the name given on the command line, would be added`,
   );
   const before = readState(stateDir);
   expect(before.audits).toHaveLength(0);
@@ -493,4 +493,134 @@ test("with company sign-in on, a person without a company identity gets a warnin
   const run = await runTool(stateDir, ["--to", "user_cf"], await oidcEnv());
   expect(run.exitCode).toBe(0);
   expect(run.stdout).toContain("has no company sign-in identity");
+});
+
+// ── Round 2 (rulings on the independent review) ──────────────────────────────
+
+test("round 2: the same object ID under another issuer is added anyway, and said in the dry run, the real run and the audit row", async () => {
+  const { stateDir } = await seededStateDir();
+  const OLD_ISSUER = "https://login.microsoftonline.com/99999999-0000-4000-8000-000000000999/v2.0";
+  const db = new Database(join(stateDir, "deckterm.db"));
+  const iso = new Date().toISOString();
+  db.query("INSERT INTO users (id, email, display_name, role, disabled, created_at, updated_at) VALUES ('user_rehearsal', 'old@example.test', NULL, 'member', 0, ?, ?)").run(iso, iso);
+  db.query("INSERT INTO auth_identities (id, provider, issuer, provider_subject, user_id, email, created_at, updated_at) VALUES ('ident_rehearsal', 'oidc', ?, ?, 'user_rehearsal', NULL, ?, ?)").run(OLD_ISSUER, `oid:${OID_NEW}`, iso, iso);
+  db.close();
+  const env = await oidcEnv();
+  const note = `Note: this object ID is also recorded for user_rehearsal (old@example.test) under another issuer (${OLD_ISSUER}). With the current sign-in settings that record cannot sign in, so a new person is added. Once the new owner works, disable the old record in Settings, Users.`;
+  const dry = await runTool(stateDir, ["--to-object-id", OID_NEW], env);
+  expect(dry.exitCode).toBe(0);
+  expect(dry.stdout).toContain(note);
+  const run = await runTool(stateDir, ["--to-object-id", OID_NEW, "--yes"], env);
+  expect(run.exitCode).toBe(0);
+  expect(run.stdout).toContain(note);
+  const after = readState(stateDir);
+  expect(after.identities.filter((row) => row.provider_subject === `oid:${OID_NEW}`)).toHaveLength(2);
+  expect(JSON.parse(after.audits[0].data_json).sameObjectIdUnderOtherIssuer).toEqual(["user_rehearsal"]);
+});
+
+test("round 2: --email and --name are checked and never repeated, in the dry run or the real run", async () => {
+  const { stateDir } = await seededStateDir();
+  const env = await oidcEnv();
+  const before = readState(stateDir);
+  for (const [flag, value] of [
+    ["--email", "no-at-sign-secretvalue"],
+    ["--email", "two@at@example.test"],
+    ["--email", "with space@example.test"],
+    ["--email", `${"a".repeat(250)}@example.test`],
+    ["--email", "bell\u0007@example.test"],
+    ["--name", "secretvalue\u001b[2J"],
+    ["--name", "x".repeat(201)],
+  ]) {
+    const run = await runTool(stateDir, ["--to-object-id", OID_NEW, flag, value, "--yes"], env);
+    expect(run.exitCode).toBe(1);
+    expect(run.stderr).toContain(`the value given with ${flag} is not`);
+    expect(run.output.includes(value)).toBe(false);
+    expect(run.output).not.toContain("secretvalue");
+  }
+  expect(readState(stateDir)).toEqual(before);
+
+  const secretName = "Name-secretvalue-123";
+  const dry = await runTool(stateDir, ["--to-object-id", OID_NEW, "--name", secretName], env);
+  expect(dry.exitCode).toBe(0);
+  expect(dry.stdout).toContain("with the name given on the command line");
+  expect(dry.output).not.toContain(secretName);
+  const real = await runTool(stateDir, ["--to-object-id", OID_NEW, "--email", "only@example.test", "--name", secretName, "--yes"], env);
+  expect(real.exitCode).toBe(0);
+  expect(real.stdout).toContain("with the e-mail and the name given on the command line");
+  expect(real.output).not.toContain(secretName);
+  expect(real.output).not.toContain("only@example.test");
+  // --list afterwards shows what is stored.
+  const list = await runTool(stateDir, ["--list"]);
+  expect(list.stdout).toContain("only@example.test");
+});
+
+test("round 2: a setup token path that cannot be removed is reported, not claimed as removed", async () => {
+  const { stateDir } = await seededStateDir();
+  const { mkdir } = await import("node:fs/promises");
+  await rm(join(stateDir, "bootstrap-token"), { force: true });
+  await mkdir(join(stateDir, "bootstrap-token"));
+  const run = await runTool(stateDir, ["--to", "user_admin", "--yes"]);
+  expect(run.exitCode).toBe(0);
+  expect(run.stdout).not.toContain("Removed the setup token file");
+  expect(run.stdout).toContain(
+    "The setup token file could not be removed (EISDIR). Remove it by hand: with an owner it can never be used, but it should not stay.",
+  );
+  expect(readState(stateDir).users.filter((row) => row.role === "owner").map((row) => row.id)).toEqual(["user_admin"]);
+});
+
+test("round 2: the sign-in check uses the current issuer; with invalid settings --to still works and says it could not check", async () => {
+  const { stateDir } = await seededStateDir();
+  const OLD_ISSUER = "https://login.microsoftonline.com/99999999-0000-4000-8000-000000000999/v2.0";
+  const db = new Database(join(stateDir, "deckterm.db"));
+  db.query("UPDATE auth_identities SET issuer = ? WHERE user_id = 'user_admin'").run(OLD_ISSUER);
+  db.close();
+  const env = await oidcEnv();
+  const warned = await runTool(stateDir, ["--to", "user_admin"], env);
+  expect(warned.exitCode).toBe(0);
+  expect(warned.stdout).toContain(
+    `Warning: company sign-in is on, but user_admin (admin@example.test) has no company sign-in identity for the issuer in the current settings (${ISSUER}), so they cannot sign in as the owner.`,
+  );
+  // Someone with an identity under the current issuer gets no warning.
+  const fine = await runTool(stateDir, ["--to", "user_member"], env);
+  expect(fine.stdout).not.toContain("Warning:");
+
+  const broken = { ...env, DECKTERM_OIDC_ISSUER: "https://login.microsoftonline.com/common/v2.0" };
+  const sentence = "Could not check whether the new owner can sign in: the company sign-in settings this command was given are not valid (DECKTERM_OIDC_ISSUER).";
+  const dry = await runTool(stateDir, ["--to", "user_admin"], broken);
+  expect(dry.exitCode).toBe(0);
+  expect(dry.stdout).toContain(sentence);
+  expect(dry.output).not.toContain("/common/");
+  const real = await runTool(stateDir, ["--to", "user_admin", "--yes"], broken);
+  expect(real.exitCode).toBe(0);
+  expect(real.stdout).toContain(sentence);
+  expect(readState(stateDir).users.filter((row) => row.role === "owner").map((row) => row.id)).toEqual(["user_admin"]);
+});
+
+test("round 2: stored text is made printable: no forged lines, no direction marks, long values cut", async () => {
+  const { stateDir } = await seededStateDir();
+  const db = new Database(join(stateDir, "deckterm.db"));
+  const iso = new Date().toISOString();
+  db.query("INSERT INTO users (id, email, display_name, role, disabled, created_at, updated_at) VALUES ('user_evil', NULL, ?, 'member', 0, ?, ?)").run(
+    "Eve\n  user_fake: owner, enabled, fake@example.test\u2028x‮y\u0085z\u007f",
+    iso,
+    iso,
+  );
+  db.query("INSERT INTO users (id, email, display_name, role, disabled, created_at, updated_at) VALUES ('user_long', ?, NULL, 'member', 0, ?, ?)").run(
+    `${"l".repeat(300)}@example.test`,
+    iso,
+    iso,
+  );
+  db.close();
+  const run = await runTool(stateDir, ["--list"]);
+  expect(run.exitCode).toBe(0);
+  const lines = run.stdout.trimEnd().split("\n");
+  expect(lines).toHaveLength(1 + 5);
+  expect(lines.some((line) => line.startsWith("  user_fake"))).toBe(false);
+  expect(run.stdout).toContain("Eve?  user_fake: owner, enabled, fake@example.test?x?y?z?");
+  expect(/[\u2028‮\u0085\u007f]/.test(run.stdout)).toBe(false);
+  expect(run.stdout).toContain(`  user_long: member, enabled, ${"l".repeat(200)}…; signs in with`);
+
+  const dry = await runTool(stateDir, ["--to", "user_evil"]);
+  expect(dry.exitCode).toBe(0);
+  expect(dry.stdout.split("\n").some((line) => line.startsWith("  user_fake"))).toBe(false);
 });
