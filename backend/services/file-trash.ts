@@ -489,14 +489,26 @@ async function withItemLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
   }
 }
 
-const failedItems = new WeakMap<object, FileTrashItem>();
+// Per error object, the items failed calls left, by item id: two calls that
+// meet the same error object (a shared rejected promise of an executor, say)
+// each keep their own item.
+const failedItems = new WeakMap<object, Map<string, FileTrashItem>>();
 
 /** The item as a failed restore or purge left it, when that call changed the
  * item and it is still listed with a reason; otherwise null. The route
- * answers it, so the page shows the same sentence the row will show. */
-export function trashItemAfterFailure(err: unknown): FileTrashItem | null {
+ * answers it, so the page shows the same sentence the row will show. `id` is
+ * the item the caller's own call acted on: an item another call recorded on
+ * the same error object is never answered. Without `id`, the item recorded
+ * last on this error. */
+export function trashItemAfterFailure(
+  err: unknown,
+  id?: string,
+): FileTrashItem | null {
   if (typeof err !== "object" || err === null) return null;
-  return failedItems.get(err) ?? null;
+  const items = failedItems.get(err);
+  if (!items) return null;
+  if (id !== undefined) return items.get(id) ?? null;
+  return [...items.values()].pop() ?? null;
 }
 
 /** withItemLock for a restore or purge that remembers the failed item (see
@@ -523,7 +535,10 @@ function withItemLockNotingFailure<T>(
         (after.status === "ready" || after.status === "error") &&
         after.last_error
       ) {
-        failedItems.set(err, publicItem(after, now));
+        const items = failedItems.get(err) ?? new Map<string, FileTrashItem>();
+        items.delete(id);
+        items.set(id, publicItem(after, now));
+        failedItems.set(err, items);
       }
       throw err;
     }

@@ -926,3 +926,41 @@ describe("a failed restore or purge answers the item as it left it", () => {
     db.close();
   });
 });
+
+// Review of tree K, item 5: the item after a failure belongs to the operation
+// that failed, also when two operations meet the same error object.
+describe("the item after a failure belongs to its own operation", () => {
+  test("the same error object seen by two operations on different items never answers the other's item", async () => {
+    const { db, binding, root, executor } = setup();
+    writeFileSync(join(root, "a.txt"), "a");
+    writeFileSync(join(root, "b.txt"), "b");
+    const a = await trashPath(db, binding, "a.txt");
+    const b = await trashPath(db, binding, "b.txt");
+    const shared = new FsExecError("io_error", "the disk went away (test)");
+    const failing = Object.assign(Object.create(executor), {
+      atomicMove: async () => {
+        throw shared;
+      },
+    });
+    const errA = await restoreTrashItem(db, binding, a.id, {
+      executor: failing,
+    }).catch((e) => e);
+    const errB = await restoreTrashItem(db, binding, b.id, {
+      executor: failing,
+    }).catch((e) => e);
+    expect(errA).toBe(shared);
+    expect(errB).toBe(shared);
+    expect(trashItemAfterFailure(shared, a.id)).toMatchObject({
+      id: a.id,
+      status: "ready",
+      lastError: "restore_io_error",
+    });
+    expect(trashItemAfterFailure(shared, b.id)).toMatchObject({
+      id: b.id,
+      status: "ready",
+      lastError: "restore_io_error",
+    });
+    expect(trashItemAfterFailure(shared, "no-such-item")).toBeNull();
+    db.close();
+  });
+});

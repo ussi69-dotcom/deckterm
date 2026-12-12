@@ -346,6 +346,7 @@ import {
   ISOLATION_BACKSTOP_SURFACE,
   ISOLATION_PENDING,
   ISOLATION_UNSUPPORTED,
+  ISOLATION_UPLOAD_MAX_BYTES,
   isolationSurface,
   listUnavailableSurfaces,
   type IsolationSurfaceWith,
@@ -435,7 +436,10 @@ import {
 } from "./shell-integration";
 import {
   decideGitTop,
+  gitNoWorkTreeMessage,
   gitStatusRoot,
+  GIT_TOP_CHANGED_MESSAGE,
+  GIT_TOP_CHANGED_REASON,
   GIT_TOP_UNAVAILABLE_MESSAGE,
   GIT_TOP_UNAVAILABLE_REASON,
   GIT_TOP_UNKNOWN_MESSAGE,
@@ -4118,33 +4122,70 @@ export function grepRecordEnd(buffer: string): number {
   return buffer.indexOf("\n", nul + 1);
 }
 
-// grep's own reason for refusing a pattern, as one short line with no path
-// of the server in it, or null when its error output names no such reason.
-// Lines about a file or folder under the searched root (an unreadable file,
-// say) and warnings are not a refusal of the pattern.
-export function grepPatternError(
-  stderr: string,
-  root: string,
-  program: string = GREP_BINARY,
-): string | null {
-  for (const raw of stderr.split("\n")) {
-    let line = raw.trim();
+// The argv of the check of a search pattern alone: the same grep program and
+// the same pattern options as the search (-F or -E, then -e and the pattern),
+// and no file or folder argument (and no -r, which without one would search
+// the working folder). It reads empty input, so its error output can name no
+// file.
+export function grepPatternCheckArgv(query: string, regex: boolean): string[] {
+  return [GREP_BINARY, regex ? "-E" : "-F", "-e", query];
+}
+
+// grep's reason for refusing `query`, or null when grep accepts it. The
+// search asks this only when its own grep ended with exit code 2 and printed
+// nothing, without reading that grep's error output (it names files, which
+// can hold line breaks, and the searched folder). Exit code 2 from the check
+// is a refused pattern, and only the check's own error output gives the
+// reason: its first line without grep's name, cut to 160 characters. Any
+// other outcome (also a check that cannot start or is stopped at its time
+// limit) is a valid pattern, and the search answers what it found.
+export async function grepPatternRefusal(
+  query: string,
+  regex: boolean,
+): Promise<string | null> {
+  let proc: ReturnType<typeof Bun.spawn>;
+  try {
+    proc = Bun.spawn(grepPatternCheckArgv(query, regex), {
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "pipe",
+      env: {
+        ...sanitizeTerminalEnv(process.env),
+        PATH: SEARCH_SAFE_PATH,
+        LC_ALL: "C",
+      },
+    });
+  } catch {
+    return null;
+  }
+  const timer = setTimeout(() => {
+    try {
+      proc.kill();
+    } catch {
+      // best-effort
+    }
+  }, 5000);
+  try {
+    const stderr = await readBoundedStderr(proc);
+    await proc.exited.catch(() => undefined);
+    if (proc.signalCode !== null || proc.exitCode !== 2) return null;
+    let line =
+      stderr
+        .split("\n")
+        .map((l) => l.trim())
+        .find((l) => l !== "") ?? "";
     // grep names itself as it was started: the absolute program path here.
-    for (const prefix of [`${program}: `, "grep: "]) {
+    for (const prefix of [`${GREP_BINARY}: `, "grep: "]) {
       if (line.startsWith(prefix)) {
         line = line.slice(prefix.length).trim();
         break;
       }
     }
-    if (!line) continue;
-    if (line.startsWith(root)) continue;
-    if (line.startsWith("warning:")) continue;
-    let reason = line;
-    reason = reason.split(root).join(".").trim();
-    if (!reason) continue;
-    return reason.length > 160 ? `${reason.slice(0, 160)}…` : reason;
+    if (!line) return "grep gave no reason";
+    return line.length > 160 ? `${line.slice(0, 160)}…` : line;
+  } finally {
+    clearTimeout(timer);
   }
-  return null;
 }
 
 // The answer to a search or replace preview whose pattern grep refused.
@@ -4307,8 +4348,10 @@ async function runScopedSearch(opts: {
       LC_ALL: "C",
     },
   };
-  // The main pass's error output is read (bounded) to tell a refused pattern
-  // from an empty result; the count pass keeps ignoring its own.
+  // The main pass's error output is read to its end so grep never blocks on
+  // a full pipe, and is not parsed: it names files (also with line breaks)
+  // and the searched folder. A refused pattern is told by grepPatternRefusal()
+  // instead. The count pass keeps ignoring its own.
   const proc = Bun.spawn(args, { ...spawnOptions, stderr: "pipe" as const });
   const mainStderr = readBoundedStderr(proc);
   const procs: ReturnType<typeof Bun.spawn>[] = [proc];
@@ -4416,16 +4459,19 @@ async function runScopedSearch(opts: {
     // killed its greps), so what was read is only part of the answer.
     superseded = inFlightSearches.get(ownerId) !== procs;
 
+    await mainStderr;
     // A pattern grep refuses ends grep at once with exit code 2, before it
-    // reads any file, so nothing was printed; its reason names no file. Exit
-    // code 2 after matches (or with only file errors) is an unreadable file
-    // or folder: the matches found elsewhere stand.
+    // reads any file, so nothing was printed. Exit code 2 with nothing
+    // printed can also be a folder with only unreadable files, so the
+    // pattern is then checked alone (grepPatternRefusal); exit code 2 after
+    // matches is an unreadable file or folder: the matches found elsewhere
+    // stand.
     const invalidPattern =
       proc.signalCode === null &&
       proc.exitCode === 2 &&
       bytesRead === 0 &&
       !superseded
-        ? grepPatternError(await mainStderr, root)
+        ? await grepPatternRefusal(query, regex)
         : null;
 
     // ── Authoritative server-side post-filter (the SERVER is the authority on
@@ -5032,7 +5078,9 @@ export function parseGitStatusPorcelainZ(output: string): {
 
 export function classifyGitStatusFailure(exitCode: number, stderr: string) {
   const message = stderr.trim() || "git status failed";
-  if (/not a git repository/i.test(message)) {
+  // git's own message at the start of a line, not the words anywhere (a
+  // folder name inside another message could hold them).
+  if (gitNoWorkTreeMessage(stderr) === "not_a_repository") {
     return {
       status: 200 as const,
       body: {
@@ -13780,8 +13828,11 @@ export function createWebApp(
 
   // File content for the in-browser editor: GET returns text + mtime, PUT
   // saves atomically (tmp + rename) with an optimistic-concurrency check on
-  // expectedMtimeMs so two editors can't silently clobber each other.
-  const EDITOR_MAX_FILE_BYTES = 2 * 1024 * 1024;
+  // expectedMtimeMs so two editors can't silently clobber each other. One
+  // limit (2 MiB): the root helper's file protocol carries at most this much,
+  // so the editor, the brokered download and the upload under isolation all
+  // read it from services/isolation-surfaces.ts.
+  const EDITOR_MAX_FILE_BYTES = ISOLATION_UPLOAD_MAX_BYTES;
 
   app.get("/api/files/content", async (c) => {
     const requestedPath = c.req.query("path");
@@ -14264,7 +14315,7 @@ export function createWebApp(
     } catch (error) {
       // A failed restore or purge that left the item listed with a reason
       // answers that item, so the page shows the sentence its row will show.
-      const failedItem = trashItemAfterFailure(error);
+      const failedItem = trashItemAfterFailure(error, body.id);
       const withItem = failedItem ? { item: failedItem } : {};
       if (error instanceof FileTrashError)
         return c.json(
@@ -14433,14 +14484,29 @@ export function createWebApp(
   // it did before this change: under per-user isolation that is bounded by
   // the person's own account; without isolation it is not bounded at all,
   // the stated limit of running everyone as one account.
+  //
+  // seenTop: the top folder the page's status named (its `root`, as this
+  // server spelled it), sent with a path call. When it is given and the fresh
+  // decision names another one (what the status route would answer as
+  // `root` now), the repository under the folder changed since the person's
+  // list was made (somebody ran `git init` in the subfolder, say): the path
+  // they clicked was listed by the old one, so the call is refused
+  // (GIT_TOP_CHANGED_REASON). Without it the call behaves as before.
   type GitTopReason =
     | typeof GIT_TOP_UNAVAILABLE_REASON
-    | typeof GIT_TOP_UNKNOWN_REASON;
+    | typeof GIT_TOP_UNKNOWN_REASON
+    | typeof GIT_TOP_CHANGED_REASON;
   async function gitCwdAtTop(
     git: GitCwd,
+    seenTop?: string,
   ): Promise<{ at: GitCwd; reason: null } | { at: null; reason: GitTopReason }> {
-    const decision = await decideGitTop(git, (at, args) => runGit(at, args));
-    if (decision.start) return { at: decision.start, reason: null };
+    const decision = await decideGitTop(git, runGitTopProbe);
+    if (decision.start) {
+      if (seenTop !== undefined && gitStatusRoot(decision) !== seenTop) {
+        return { at: null, reason: GIT_TOP_CHANGED_REASON };
+      }
+      return { at: decision.start, reason: null };
+    }
     return {
       at: null,
       reason: decision.cannotTell
@@ -14449,16 +14515,44 @@ export function createWebApp(
     };
   }
 
+  // The decision's rev-parse calls. LC_ALL=C (GIT_PROBE_ENV) keeps git's
+  // "no work tree" message in English in direct mode, which decideGitTop()
+  // reads (gitNoWorkTreeMessage); under per-user isolation the root helper
+  // builds git's environment itself.
+  function runGitTopProbe(at: GitCwd, args: string[]) {
+    return runGit(at, args, undefined, GIT_PROBE_ENV);
+  }
+
+  // The optional top folder a path call names (`gitTop`, see gitCwdAtTop):
+  // absent or null is "not given"; any other value but a string is refused.
+  function readSeenGitTop(
+    value: unknown,
+  ): { ok: true; top: string | undefined } | { ok: false } {
+    if (value === undefined || value === null) return { ok: true, top: undefined };
+    if (typeof value === "string") return { ok: true, top: value };
+    return { ok: false };
+  }
+  function invalidSeenGitTop(c: any) {
+    return c.json({ error: "gitTop must be a string" }, 400);
+  }
+
   // The answer of a path call that gitCwdAtTop() refused: the route's own
   // error wording and one plain sentence for the page. A top folder that
-  // cannot be used is 409 (it stays so until the panel moves); "cannot tell"
-  // is 503, a temporary state of git or the root helper that a retry can
-  // clear.
+  // cannot be used is 409 (it stays so until the panel moves), and so is a
+  // top folder that changed since the page's status (a refresh clears it);
+  // "cannot tell" is 503, a temporary state of git or the root helper that a
+  // retry can clear.
   function gitTopRefusal(c: any, error: string, reason: GitTopReason) {
     if (reason === GIT_TOP_UNKNOWN_REASON) {
       return c.json(
         { error, reason, message: GIT_TOP_UNKNOWN_MESSAGE },
         503,
+      );
+    }
+    if (reason === GIT_TOP_CHANGED_REASON) {
+      return c.json(
+        { error, reason, message: GIT_TOP_CHANGED_MESSAGE },
+        409,
       );
     }
     return c.json(
@@ -14963,21 +15057,25 @@ export function createWebApp(
       // than this release, for the explorer colours and for the page, which
       // builds a status path's file place from it and lets the file routes
       // refuse a place outside the granted folder.
-      // rootUnknown (only when true): the decision could not tell where the
-      // path calls belong (a busy helper, a call killed at its time limit, git
-      // that could not start). root is then null and rootInGrant false, the
-      // page must not join status paths onto any folder, and its path calls
-      // are refused with git_top_unknown until a later status knows.
+      // rootUnknown (only when true): the decision gives neither a folder to
+      // start in nor a top folder: it could not tell where the path calls
+      // belong (a busy helper, a call killed at its time limit, git that
+      // could not start, another fatal error of git), or it refused on an
+      // answer it could not read (a top folder name with a line break, say).
+      // root is then null and rootInGrant false, the page must not join
+      // status paths onto any folder, and its path calls are refused until a
+      // later status knows. Not a repository (git starts in the asked folder)
+      // is not this case.
       let root: string | null = null;
       let rootInGrant = false;
       let rootUnknown = false;
       try {
-        const decision = await decideGitTop(g.git, (at, args) =>
-          runGit(at, args),
-        );
+        const decision = await decideGitTop(g.git, runGitTopProbe);
         root = gitStatusRoot(decision);
         rootInGrant = decision.fromTop;
-        rootUnknown = decision.cannotTell === true;
+        rootUnknown =
+          decision.cannotTell === true ||
+          (decision.start === null && decision.top === null);
       } catch {
         root = null;
         rootInGrant = false;
@@ -15006,6 +15104,7 @@ export function createWebApp(
     const path = c.req.query("path");
     const staged = c.req.query("staged");
     const commit = c.req.query("commit");
+    const gitTop = c.req.query("gitTop");
     const g = await resolveGitCwd(c, cwd);
     if (!g.ok) {
       return c.json(g.body, { status: g.status as any });
@@ -15038,7 +15137,7 @@ export function createWebApp(
 
     // Without a path the diff names every change from the top folder
     // wherever git starts, so only the diff of a path is refused.
-    const diffAt = await gitCwdAtTop(g.git);
+    const diffAt = await gitCwdAtTop(g.git, path ? gitTop : undefined);
     if (diffAt.at) g.git = diffAt.at;
     else if (path) return gitTopRefusal(c, "Git diff failed", diffAt.reason);
     try {
@@ -15155,12 +15254,13 @@ export function createWebApp(
   async function stagePathsInternal(
     git: GitCwd,
     paths: string[],
+    seenTop?: string,
   ): Promise<
     | { ok: true }
     | { ok: false; message: string }
     | { ok: false; refused: GitTopReason }
   > {
-    const top = await gitCwdAtTop(git);
+    const top = await gitCwdAtTop(git, seenTop);
     if (!top.at) return { ok: false, refused: top.reason };
     const result = await runGit(top.at, ["add", "--", ...paths]);
     if (!result.ok) {
@@ -15169,7 +15269,7 @@ export function createWebApp(
     return { ok: true };
   }
 
-  // POST /api/git/stage { cwd, paths: string[] }
+  // POST /api/git/stage { cwd, paths: string[], gitTop?: string }
   app.post("/api/git/stage", async (c) => {
     const body = await readJsonObjectBody(c.req);
     const { cwd, paths } = body;
@@ -15182,9 +15282,11 @@ export function createWebApp(
     if (!paths || !Array.isArray(paths) || paths.length === 0) {
       return c.json({ error: "Paths required" }, 400);
     }
+    const seen = readSeenGitTop(body.gitTop);
+    if (!seen.ok) return invalidSeenGitTop(c);
 
     try {
-      const result = await stagePathsInternal(g.git, paths);
+      const result = await stagePathsInternal(g.git, paths, seen.top);
       if (!result.ok) {
         if ("refused" in result) {
           return gitTopRefusal(c, "Git add failed", result.refused);
@@ -15200,7 +15302,7 @@ export function createWebApp(
     }
   });
 
-  // POST /api/git/resolve-stage { cwd, paths: string[], resolution: "ours"|"theirs"|"both" }
+  // POST /api/git/resolve-stage { cwd, paths: string[], resolution: "ours"|"theirs"|"both", gitTop?: string }
   //
   // Thin staging step for the merge-conflict resolve flow (Track D slice D3).
   // The file content transform itself already happened client-side
@@ -15247,9 +15349,21 @@ export function createWebApp(
         400,
       );
     }
+    const seen = readSeenGitTop(body.gitTop);
+    if (!seen.ok) {
+      writeAuditEvent(state.db, {
+        actorUserId: actorId,
+        action: "merge.resolve",
+        resourceType: "root",
+        decision: "deny",
+        reason: "invalid_request",
+        data: { pathCount, resolution },
+      });
+      return invalidSeenGitTop(c);
+    }
 
     try {
-      const result = await stagePathsInternal(g.git, paths);
+      const result = await stagePathsInternal(g.git, paths, seen.top);
       if (!result.ok) {
         const refused = "refused" in result ? result.refused : null;
         writeAuditEvent(state.db, {
@@ -15290,7 +15404,7 @@ export function createWebApp(
     }
   });
 
-  // POST /api/git/unstage { cwd, paths: string[] }
+  // POST /api/git/unstage { cwd, paths: string[], gitTop?: string }
   app.post("/api/git/unstage", async (c) => {
     const body = await readJsonObjectBody(c.req);
     const { cwd, paths } = body;
@@ -15303,9 +15417,11 @@ export function createWebApp(
     if (!paths || !Array.isArray(paths) || paths.length === 0) {
       return c.json({ error: "Paths required" }, 400);
     }
+    const seen = readSeenGitTop(body.gitTop);
+    if (!seen.ok) return invalidSeenGitTop(c);
 
     try {
-      const top = await gitCwdAtTop(g.git);
+      const top = await gitCwdAtTop(g.git, seen.top);
       if (!top.at) return gitTopRefusal(c, "Git restore failed", top.reason);
       const result = await runGit(top.at, [
         "restore",
@@ -15379,7 +15495,10 @@ export function createWebApp(
       );
       // A folder that is not a repository is an answer, not a failure: the
       // command palette keeps it for a short time, like a good answer.
-      if (!ok && /not a git repository/i.test(stderr)) {
+      // git's own message at the start of a line (gitNoWorkTreeMessage), not
+      // the words anywhere: a folder name inside another message could hold
+      // them.
+      if (!ok && gitNoWorkTreeMessage(stderr) === "not_a_repository") {
         return c.json({
           error: "Not a git repository",
           reason: "not_a_repository",
@@ -15411,6 +15530,7 @@ export function createWebApp(
       ? 50
       : Math.max(1, Math.min(parsedLimit, 200));
     const path = c.req.query("path");
+    const gitTop = c.req.query("gitTop");
 
     const g = await resolveGitCwd(c, cwd);
     if (!g.ok) {
@@ -15428,7 +15548,7 @@ export function createWebApp(
     // history of the whole repository is the same wherever git starts, so it
     // stays in the asked folder.
     if (path) {
-      const logAt = await gitCwdAtTop(g.git);
+      const logAt = await gitCwdAtTop(g.git, gitTop);
       if (!logAt.at) return gitTopRefusal(c, "Git log failed", logAt.reason);
       g.git = logAt.at;
     }
@@ -15679,7 +15799,9 @@ export function createWebApp(
         400,
       );
     }
-    const discardAt = await gitCwdAtTop(g.git);
+    const seen = readSeenGitTop(body.gitTop);
+    if (!seen.ok) return invalidSeenGitTop(c);
+    const discardAt = await gitCwdAtTop(g.git, seen.top);
     if (!discardAt.at) {
       return gitTopRefusal(c, "Git restore failed", discardAt.reason);
     }

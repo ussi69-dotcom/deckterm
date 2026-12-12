@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   decideGitTop,
+  gitNoWorkTreeMessage,
   gitStatusRoot,
   gitTopReldir,
   hardenGitInvocation,
@@ -420,7 +421,12 @@ describe("decideGitTop", () => {
     const calls: string[][] = [];
     const none = async (_at: unknown, args: string[]) => {
       calls.push(args);
-      return { ok: false, output: "", code: 128 };
+      return {
+        ok: false,
+        output: "",
+        code: 128,
+        stderr: "fatal: not a git repository (or any of the parent directories): .git\n",
+      };
     };
     const d = await decideGitTop(asked, none);
     expect(d).toEqual({ top: null, fromTop: false, start: asked });
@@ -521,7 +527,15 @@ describe("decideGitTop when git cannot tell", () => {
     };
     return { run, calls };
   }
-  const failed = (code: number) => ({ ok: false, output: "", code });
+  const failed = (code: number) => ({
+    ok: false,
+    output: "",
+    code,
+    // git's own words with its 128 (what a plain folder answers).
+    ...(code === 128
+      ? { stderr: "fatal: not a git repository (or any of the parent directories): .git\n" }
+      : {}),
+  });
 
   test("a root helper that is busy on both calls refuses", async () => {
     const { run, calls } = answers(failed(429), failed(429));
@@ -627,5 +641,147 @@ describe("decideGitTop when git cannot tell", () => {
       fromTop: false,
       start: null,
     });
+  });
+});
+
+// Review of tree K, item 1: git answers 128 for every fatal error, so "start
+// in the asked folder" needs git's own message that there is no work tree:
+// the first line of its error output that is not a warning or a hint, whole.
+describe("decideGitTop needs git's own words with its 128", () => {
+  const asked = { root: "/r", reldir: "repo/sub" };
+  const CANNOT_TELL = {
+    top: null,
+    fromTop: false,
+    start: null,
+    cannotTell: true as const,
+  };
+  // The four-line form and the one-flag form both answer with this failure.
+  const both = (stderr: string | undefined) => async () => ({
+    ok: false,
+    output: "",
+    code: 128,
+    ...(stderr === undefined ? {} : { stderr }),
+  });
+
+  test("128 with a configuration error cannot tell", async () => {
+    for (const stderr of [
+      "fatal: bad config line 6 in file .git/config\n",
+      "fatal: detected dubious ownership in repository at '/r/repo'\n",
+      "fatal: Unable to create '/r/repo/.git/index.lock': File exists.\n",
+      "",
+      undefined,
+    ]) {
+      expect(await decideGitTop(asked, both(stderr))).toEqual(CANNOT_TELL);
+    }
+  });
+
+  test("128 with git's own 'not a repository' or 'must be run in a work tree' starts in the asked folder", async () => {
+    for (const stderr of [
+      "fatal: not a git repository (or any of the parent directories): .git\n",
+      "fatal: this operation must be run in a work tree\n",
+      // another line before it: the message still starts its own line
+      "warning: something else first\nfatal: not a git repository (or any of the parent directories): .git\n",
+    ]) {
+      expect(await decideGitTop(asked, both(stderr))).toEqual({
+        top: null,
+        fromTop: false,
+        start: asked,
+      });
+    }
+  });
+
+  test("the words in the middle of a line or inside a path do not count", async () => {
+    for (const stderr of [
+      "error: fatal: not a git repository\n",
+      " fatal: not a git repository\n",
+      "fatal: detected dubious ownership in repository at '/srv/fatal: not a git repository'\n",
+      "fatal: bad config line 1 in file /r/fatal: this operation must be run in a work tree/config\n",
+      "fatal: Not a git repository\n",
+    ]) {
+      expect(await decideGitTop(asked, both(stderr))).toEqual(CANNOT_TELL);
+    }
+  });
+
+  test("gitNoWorkTreeMessage reads git's message only at the start of a line", () => {
+    expect(
+      gitNoWorkTreeMessage(
+        "fatal: not a git repository (or any of the parent directories): .git\n",
+      ),
+    ).toBe("not_a_repository");
+    expect(
+      gitNoWorkTreeMessage("fatal: this operation must be run in a work tree\n"),
+    ).toBe("no_work_tree");
+    expect(
+      gitNoWorkTreeMessage(
+        "fatal: detected dubious ownership in repository at '/x/not a git repository'\n",
+      ),
+    ).toBeNull();
+    expect(
+      gitNoWorkTreeMessage("fatal: unsafe 'fatal: not a git repository'\n"),
+    ).toBeNull();
+    expect(gitNoWorkTreeMessage("")).toBeNull();
+    expect(gitNoWorkTreeMessage(undefined)).toBeNull();
+    expect(gitNoWorkTreeMessage(128)).toBeNull();
+  });
+
+  // A folder name can hold a line break, and git prints such names inside
+  // other fatal messages, so git's words can start a line there too. Only the
+  // first line that is not a warning or a hint decides, as a whole line.
+  test("gitNoWorkTreeMessage: only the first line that is not a warning or a hint, letter for letter", () => {
+    const NOT_A_REPO =
+      "fatal: not a git repository (or any of the parent directories): .git";
+    // a crafted folder name inside the unsafe-repository message, which ends
+    // with the name
+    expect(
+      gitNoWorkTreeMessage(
+        "fatal: detected dubious ownership in repository at '/srv/x\n" +
+          NOT_A_REPO +
+          "'\nTo add an exception for this directory, call:\n\n" +
+          "\tgit config --global --add safe.directory /srv/x\n" +
+          NOT_A_REPO +
+          "\n",
+      ),
+    ).toBeNull();
+    // a crafted name inside a message that goes on after it
+    expect(
+      gitNoWorkTreeMessage(
+        "fatal: unable to access '/srv/x\nfatal: not a git repository/.git/config': Permission denied\n",
+      ),
+    ).toBeNull();
+    // the words only at the start of the first line are not the whole line
+    expect(
+      gitNoWorkTreeMessage("fatal: not a git repository: '/srv/x/.git'\n"),
+    ).toBeNull();
+    expect(
+      gitNoWorkTreeMessage("fatal: this operation must be run in a work tree, really\n"),
+    ).toBeNull();
+    // another line that is not a warning or a hint comes first
+    expect(gitNoWorkTreeMessage("error: something\n" + NOT_A_REPO + "\n")).toBeNull();
+    // warnings, hints and empty lines before it are passed over
+    expect(
+      gitNoWorkTreeMessage(
+        "warning: unable to access '/h/.config/git/config': Permission denied\n\nhint: a hint\n" +
+          NOT_A_REPO +
+          "\n",
+      ),
+    ).toBe("not_a_repository");
+    // git's other whole line for a plain folder (the search stopped at a mount point)
+    expect(
+      gitNoWorkTreeMessage(
+        "fatal: not a git repository (or any parent up to mount point /mnt)\n" +
+          "Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n",
+      ),
+    ).toBe("not_a_repository");
+    expect(gitNoWorkTreeMessage(NOT_A_REPO + "\r\n")).toBe("not_a_repository");
+  });
+
+  test("a crafted folder name in another fatal message cannot make the decision start in the asked folder", async () => {
+    const stderr =
+      "fatal: detected dubious ownership in repository at '/r/repo/x\n" +
+      "fatal: not a git repository (or any of the parent directories): .git'\n" +
+      "To add an exception for this directory, call:\n\n" +
+      "\tgit config --global --add safe.directory /r/repo/x\n" +
+      "fatal: not a git repository (or any of the parent directories): .git\n";
+    expect(await decideGitTop(asked, both(stderr))).toEqual(CANNOT_TELL);
   });
 });

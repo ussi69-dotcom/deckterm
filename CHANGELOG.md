@@ -39,10 +39,11 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 ### Fixed
 
 - In replace across files, one file with more matches than the preview can show no longer blocks the replace in every other file; that file is left out and says why and what to do.
-- A search with a regular expression that is not valid now says so, with the reason, instead of answering "No results".
+- A search with a regular expression that is not valid now says so, with grep's reason for the pattern, instead of answering "No results". A folder with a file that cannot be read no longer makes a valid search look like an invalid pattern.
 - A file whose name holds a line break is now found by search and replace under its own name.
 - Your own prompt tools (starship, for example) again see whether the last command failed; DeckTerm's prompt hook used to report every command as a success to them.
-- In the Git panel, staging, unstaging, discarding or showing the diff of a file while git is busy or does not answer in time is now refused with a reason and changes nothing, instead of guessing the folder and possibly acting on another file of the same name.
+- In the Git panel, staging, unstaging, discarding or showing the diff of a file while git is busy, does not answer in time or fails for another reason (a configuration file it cannot read, for example) is now refused with a reason and changes nothing, instead of guessing the folder and possibly acting on another file of the same name.
+- In the Git panel, staging, unstaging, discarding, the diff or the history of a file is refused with a reason when the repository under the panel's folder changed since the list was shown (a new repository made in a subfolder, for example), instead of acting on another file of the same name; the panel refreshes its list.
 - Screen output and a "command finished" or "agent done" signal are no longer lost when DeckTerm's shell signal arrives split across two reads.
 - One stopped operator session no longer makes the Agents panel's operator list hang for everyone.
 - A long task conversation keeps its newest messages once its message log passes 1 MiB; they used to disappear all at once, and a new message got an empty answer.

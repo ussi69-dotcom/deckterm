@@ -638,3 +638,55 @@ test("a file whose name holds a line break is found under its own name and count
   });
   expect(JSON.stringify(data)).not.toContain("Password");
 });
+
+// ── Review of tree K, item 4: a refused pattern is decided without reading
+// the traversal's error output (it names files, also with line breaks) ──────
+
+test("a valid pattern in a folder with an unreadable file whose name holds a line break answers No results and names nothing", async () => {
+  if (process.getuid?.() === 0) return; // root reads every file
+  const dir = await mkdtemp(join(allowedRoot, "unreadable-nl-"));
+  const locked = join(dir, "private\nsensitive-name.txt");
+  await writeFile(locked, "nothing to find here\n");
+  await chmod(locked, 0o000);
+  try {
+    const res = await search({ cwd: dir, query: "NEEDLE_K4_ABSENT" });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as any;
+    expect(body.matches).toEqual([]);
+    const text = JSON.stringify(body);
+    expect(text).not.toContain("sensitive-name");
+    expect(text).not.toContain("private");
+    expect(text).not.toContain("Permission denied");
+    expect(body.reason).toBeUndefined();
+  } finally {
+    await chmod(locked, 0o600);
+  }
+});
+
+test("a refused pattern is checked alone: the same grep and pattern options, empty input, no file argument", async () => {
+  const realSpawn = Bun.spawn;
+  const started: string[][] = [];
+  const spy = spyOn(Bun, "spawn").mockImplementation(((
+    args: any,
+    opts: any,
+  ) => {
+    if (Array.isArray(args)) started.push([...args]);
+    return realSpawn(args, opts);
+  }) as any);
+  try {
+    const res = await search({ cwd: allowedRoot, query: "NEEDLE_K4(", regex: true });
+    expect(res.status).toBe(400);
+    const data = (await res.json()) as any;
+    expect(data.reason).toBe("invalid_pattern");
+    expect(data.error).toContain("Unmatched");
+    expect(data.error).not.toContain(allowedRoot);
+  } finally {
+    spy.mockRestore();
+  }
+  const main = started.find((a) => a.includes("-rnIZ") && a.includes("NEEDLE_K4("));
+  expect(main).toBeDefined();
+  const checks = started.filter(
+    (a) => a.includes("NEEDLE_K4(") && !a.some((x) => x.startsWith("-r")),
+  );
+  expect(checks).toEqual([[main![0], "-E", "-e", "NEEDLE_K4("]]);
+});

@@ -623,3 +623,113 @@ test("the Git panel's file history says git is busy in place and asks nothing", 
     timeline.indexOf("fetch("),
   );
 });
+
+// ── Review of tree K, item 2: a path call names the top folder its status
+// showed (`gitTop`), and a refusal because it changed refreshes the status ──
+
+const { gitTopBody, withGitTopParam, isGitTopChanged } = require("./git-scm.js");
+
+test("gitTopBody sends the status's top folder as spelled, and nothing without one", () => {
+  expect(gitTopBody("/srv/repo")).toEqual({ gitTop: "/srv/repo" });
+  expect(gitTopBody("/")).toEqual({ gitTop: "/" });
+  expect(gitTopBody(null)).toEqual({});
+  expect(gitTopBody(undefined)).toEqual({});
+  expect(gitTopBody("")).toEqual({});
+  expect(gitTopBody("relative/repo")).toEqual({});
+  expect({ cwd: "/srv/repo/sub", paths: ["a.txt"], ...gitTopBody("/srv/repo") }).toEqual({
+    cwd: "/srv/repo/sub",
+    paths: ["a.txt"],
+    gitTop: "/srv/repo",
+  });
+});
+
+test("withGitTopParam sets gitTop on the query only with a known top folder", () => {
+  const params = new URLSearchParams({ cwd: "/srv/repo/sub", path: "a.txt" });
+  expect(withGitTopParam(params, "/srv/repo")).toBe(params);
+  expect(params.get("gitTop")).toBe("/srv/repo");
+  const none = withGitTopParam(new URLSearchParams({ cwd: "/x" }), null);
+  expect(none.has("gitTop")).toBe(false);
+});
+
+test("isGitTopChanged is true only for the server's git_top_changed refusal", () => {
+  expect(isGitTopChanged({ error: "Git add failed", reason: "git_top_changed" })).toBe(true);
+  expect(isGitTopChanged({ error: "Git add failed", reason: "git_top_unknown" })).toBe(false);
+  expect(isGitTopChanged({ error: "Git add failed" })).toBe(false);
+  expect(isGitTopChanged(null)).toBe(false);
+});
+
+test("the changed-repository refusal reads as one line through the git error formatter", () => {
+  const { formatGitError } = require("./git-error.js");
+  const message =
+    "The repository under this folder changed since this list was made. Nothing was changed. Refresh the Git panel and try again.";
+  expect(
+    formatGitError(
+      { error: "Git add failed", reason: "git_top_changed", message },
+      "Stage failed",
+    ),
+  ).toBe(`Git add failed: ${message}`);
+});
+
+// Every place in app.js that sends one of the path calls sends gitTop from
+// the status's top folder, shows the refusal through formatGitError and
+// refreshes the status after it.
+test("app.js: stage and unstage (stagePaths) send gitTop and refresh after the refusal", () => {
+  const m = appMethod("  async stagePaths(paths, unstage) {");
+  expect(m).toContain("body: JSON.stringify({ cwd, paths, ...gitTopBody(this.state.root) }),");
+  expect(m).toContain("formatGitError(data,");
+  expect(m).toContain("if (isGitTopChanged(data)) await this.refresh();");
+});
+
+test("app.js: stage and unstage of one file (toggleStage) send gitTop and refresh after the refusal", () => {
+  const m = appMethod("  async toggleStage(path, isCurrentlyStaged) {");
+  expect(m).toContain("...gitTopBody(this.state.root),");
+  expect(m).toContain("if (isGitTopChanged(data)) await this.refresh();");
+});
+
+test("app.js: discard sends gitTop and refreshes after the refusal", () => {
+  const m = appMethod("  async discardFile(file) {");
+  expect(m).toContain("...gitTopBody(this.state.root),");
+  expect(m).toContain('formatGitError(data, "Discard failed")');
+  expect(m).toContain("if (isGitTopChanged(data)) await this.refresh();");
+});
+
+test("app.js: the resolve's stage step sends gitTop and refreshes after the refusal", () => {
+  const m = appMethod("  async resolveConflict(path, mode) {");
+  expect(m).toContain('fetch("/api/git/resolve-stage"');
+  expect(m).toContain("...gitTopBody(this.state.root),");
+  expect(m).toContain("if (isGitTopChanged(stageData)) await this.refresh();");
+});
+
+test("app.js: the diff of a path sends gitTop and refreshes after the refusal", () => {
+  const m = appMethod("  async showPatchDiff(path) {");
+  expect(m).toContain('params.set("path", path);\n        withGitTopParam(params, this.state.root);');
+  expect(m).toContain("if (isGitTopChanged(data)) void this.refresh();");
+});
+
+test("app.js: the history of a path sends gitTop and refreshes after the refusal", () => {
+  const m = appMethod("  async showTimeline(path) {");
+  expect(m).toContain("withGitTopParam(params, this.state.root);");
+  expect(m).toContain("if (isGitTopChanged(data)) void this.refresh();");
+});
+
+test("app.js: no other place sends a path call without gitTop", () => {
+  const src = require("node:fs").readFileSync(
+    new URL("./app.js", import.meta.url),
+    "utf8",
+  );
+  for (const route of [
+    '"/api/git/stage"',
+    '"/api/git/unstage"',
+    '"/api/git/discard"',
+    '"/api/git/resolve-stage"',
+    "`/api/git/diff?",
+  ]) {
+    let at = src.indexOf(route);
+    expect(at).toBeGreaterThan(0);
+    while (at >= 0) {
+      const around = src.slice(at, at + 500);
+      expect(/gitTopBody\(|withGitTopParam\(|params\.toString\(\)/.test(around)).toBe(true);
+      at = src.indexOf(route, at + 1);
+    }
+  }
+});

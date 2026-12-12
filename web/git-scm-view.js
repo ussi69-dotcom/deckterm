@@ -779,6 +779,10 @@ class GitScmViewController {
         getTerminalManager: this.getTerminalManagerFn,
         getCwd: () => this.cwd(),
         path: desiredPath,
+        // The top folder the Git panel's status named (gitTop), and a status
+        // refresh after the server says the repository changed since.
+        getGitTop: () => this.gitManager?.state?.root ?? null,
+        onGitTopChanged: () => void this.refresh(),
       });
       this._historyCtl.mount(body);
     } else {
