@@ -26,6 +26,9 @@ import {
   restoreTrashItem,
   trashItemAfterFailure,
   trashPath,
+  keepCopyInTrash,
+  readTrashCopy,
+  FILE_TRASH_COPY_RETENTION_DAYS,
   type FileTrashBinding,
 } from "./file-trash";
 import { FsExecError, getFsExecutor } from "./fs-executor";
@@ -961,6 +964,84 @@ describe("the item after a failure belongs to its own operation", () => {
       lastError: "restore_io_error",
     });
     expect(trashItemAfterFailure(shared, "no-such-item")).toBeNull();
+    db.close();
+  });
+});
+
+
+// Audit item R6: before a replace across files changes a file, a copy of its
+// content is kept in the Trash so "Undo" can put it back.
+describe("copies kept before a replace", () => {
+  test("a kept copy is a private ready item for the file's path, listed for seven days, and the file stays", async () => {
+    const { db, binding, root } = setup();
+    writeFileSync(join(root, "doc.txt"), "after the replace");
+    const now = new Date("2026-12-01T00:00:00Z");
+    const item = await keepCopyInTrash(
+      db,
+      binding,
+      "doc.txt",
+      Buffer.from("before the replace"),
+      { now, itemId: "trash_copy_case_1" },
+    );
+    expect(FILE_TRASH_COPY_RETENTION_DAYS).toBe(7);
+    expect(item).toMatchObject({
+      id: "trash_copy_case_1",
+      originalRelPath: "doc.txt",
+      kind: "file",
+      status: "ready",
+    });
+    expect(Date.parse(item.expiresAt) - now.getTime()).toBe(7 * 86400000);
+    expect(readFileSync(join(root, "doc.txt"), "utf8")).toBe("after the replace");
+    const copy = join(root, FILE_TRASH_DIR, "trash_copy_case_1");
+    expect(readFileSync(copy, "utf8")).toBe("before the replace");
+    expect(statSync(copy).mode & 0o777).toBe(0o600);
+    const listed = await listTrashItems(db, binding, { now });
+    expect(listed.map((i) => i.id)).toEqual(["trash_copy_case_1"]);
+    expect(
+      (await readTrashCopy(db, binding, "trash_copy_case_1", 1024)).toString(),
+    ).toBe("before the replace");
+    db.close();
+  });
+
+  test("a copy that changed in the Trash, or one of another person, is not read back", async () => {
+    const { db, binding, root } = setup();
+    await keepCopyInTrash(db, binding, "x.txt", Buffer.from("v1"), {
+      itemId: "trash_copy_case_2",
+    });
+    await expect(
+      readTrashCopy(db, { ...binding, actorId: "user_mallory" }, "trash_copy_case_2", 1024),
+    ).rejects.toMatchObject({ code: "not_found" });
+    writeFileSync(join(root, FILE_TRASH_DIR, "trash_copy_case_2"), "tampered!");
+    await expect(
+      readTrashCopy(db, binding, "trash_copy_case_2", 1024),
+    ).rejects.toMatchObject({ code: "identity_changed" });
+    db.close();
+  });
+
+  test("an expired copy is cleaned up like any expired item", async () => {
+    const { db, binding, root } = setup();
+    const now = new Date("2026-12-01T00:00:00Z");
+    await keepCopyInTrash(db, binding, "y.txt", Buffer.from("old"), {
+      now,
+      itemId: "trash_copy_case_3",
+    });
+    const later = new Date(now.getTime() + 8 * 86400000);
+    expect(await purgeExpiredTrashItems(db, binding, { now: later })).toEqual({
+      purged: 1,
+      failed: 0,
+    });
+    expect(existsSync(join(root, FILE_TRASH_DIR, "trash_copy_case_3"))).toBe(false);
+    db.close();
+  });
+
+  test("no copy is kept when the Trash folder is not private", async () => {
+    const { db, binding, root } = setup();
+    mkdirSync(join(root, FILE_TRASH_DIR), { mode: 0o755 });
+    chmodSync(join(root, FILE_TRASH_DIR), 0o755);
+    await expect(
+      keepCopyInTrash(db, binding, "z.txt", Buffer.from("old")),
+    ).rejects.toMatchObject({ code: "binding_changed" });
+    expect(db.query("SELECT COUNT(*) AS n FROM file_trash_items").get()).toEqual({ n: 0 });
     db.close();
   });
 });

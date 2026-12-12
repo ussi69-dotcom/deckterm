@@ -9,6 +9,8 @@ import {
   purgeTrashItem,
   purgeExpiredTrashItems,
   FileTrashError,
+  keepCopyInTrash,
+  readTrashCopy,
   type FileTrashBinding,
 } from "./services/file-trash";
 import {
@@ -21,6 +23,22 @@ import {
   downloadHeaders,
 } from "./services/transfers";
 import { acquireStateOwnership } from "./services/state-ownership";
+import {
+  closeReplaceUndo,
+  getReplaceUndo,
+  initReplaceUndoSchema,
+  recordReplaceUndo,
+  replaceUndoRecordsToClose,
+  saveReplaceUndoEntries,
+  sha256Hex,
+  REPLACE_UNDO_KEEP_DAYS,
+  type ReplaceUndoEntry,
+} from "./services/replace-undo";
+import {
+  createNoReplace,
+  createUnderFreeName,
+  parseUploadChoice,
+} from "./services/upload-collisions";
 import {
   formatStartupWarnings,
   isLoopbackBindHost,
@@ -3137,6 +3155,7 @@ async function getFoundationState(): Promise<FoundationState> {
       env: process.env,
     }).then((state) => {
       initTrashSchema(state.db);
+      initReplaceUndoSchema(state.db);
       return state;
     });
   }
@@ -5427,6 +5446,10 @@ async function applyReplace(
   replacement: string,
   previewToken: unknown,
   requestedFiles: unknown,
+  // Where the content from before the replace is kept so "Undo" can put the
+  // files back (audit R6): the root's Trash, bound to the person, the root
+  // and the Unix mapping. null only for a caller that has no root id.
+  keep: FileTrashBinding | null = null,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   // Deny-side audit for a WRITE-capable endpoint (Codex D4 review, finding
   // 5): every rejected apply attempt after root/context resolution leaves a
@@ -5543,6 +5566,9 @@ async function applyReplace(
     path: string;
     state: ReplaceFileResultState;
     bytes?: number;
+    // "no_copy": its earlier content could not be kept in the Trash, so the
+    // file was not changed.
+    reason?: string;
   }> = [];
   const counts: Record<ReplaceFileResultState, number> = {
     replaced: 0,
@@ -5552,6 +5578,12 @@ async function applyReplace(
     error: 0,
   };
   let totalBytes = 0;
+  const undoEntries: ReplaceUndoEntry[] = [];
+  if (keep) {
+    // Bounded cleanup before new copies are kept: expired Trash items of
+    // this root (the copies of earlier replaces among them).
+    await purgeExpiredTrashItems(state.db, keep, { limit: 25 }).catch(() => {});
+  }
 
   for (const p of uniqueRequested) {
     const identity = tokenFilesByPath.get(p)!;
@@ -5635,7 +5667,32 @@ async function applyReplace(
         counts.skipped_conflict++;
         continue;
       }
-      await fx.write(root, relPath, newBuf, current.mode);
+      // Keep the content from before the replace in the Trash first, so
+      // "Undo" can put it back. No copy kept, no change made.
+      let kept: { id: string } | null = null;
+      if (keep) {
+        try {
+          kept = await keepCopyInTrash(state.db, keep, relPath, read.content);
+        } catch {
+          results.push({ path: p, state: "error", reason: "no_copy" });
+          counts.error++;
+          continue;
+        }
+      }
+      try {
+        await fx.write(root, relPath, newBuf, current.mode);
+      } catch (err) {
+        if (kept && keep)
+          await purgeTrashItem(state.db, keep, kept.id).catch(() => {});
+        throw err;
+      }
+      if (kept)
+        undoEntries.push({
+          relPath,
+          trashItemId: kept.id,
+          afterSha256: sha256Hex(newBuf),
+          state: "kept",
+        });
       results.push({ path: p, state: "replaced", bytes: newBuf.length });
       counts.replaced++;
       totalBytes += newBuf.length;
@@ -5683,7 +5740,157 @@ async function applyReplace(
     },
   });
 
-  return { status: 200, body: { ok: true, results, counts } };
+  let undo: Record<string, unknown> | null = null;
+  if (keep && undoEntries.length > 0) {
+    const record = recordReplaceUndo(state.db, {
+      actorId: keep.actorId,
+      rootId: keep.rootId,
+      rootPath: root,
+      execTag: replaceExecTag(ctx),
+      entries: undoEntries,
+    });
+    undo = {
+      id: record.id,
+      files: undoEntries.length,
+      keptDays: REPLACE_UNDO_KEEP_DAYS,
+      expiresAt: record.expiresAt,
+    };
+    await closeOldReplaceUndos(state.db, keep);
+  }
+
+  return {
+    status: 200,
+    body: { ok: true, results, counts, ...(undo ? { undo } : {}) },
+  };
+}
+
+// Close the undo records of this person and root that are expired or past
+// the newest REPLACE_UNDO_MAX_RECORDS, and remove their remaining copies
+// from the Trash, so kept copies cannot grow without bound.
+async function closeOldReplaceUndos(
+  db: import("bun:sqlite").Database,
+  keep: FileTrashBinding,
+): Promise<void> {
+  for (const record of replaceUndoRecordsToClose(db, keep.actorId, keep.root)) {
+    for (const entry of record.entries) {
+      if (entry.state !== "kept") continue;
+      await purgeTrashItem(db, keep, entry.trashItemId).catch(() => {});
+    }
+    closeReplaceUndo(db, record.id);
+  }
+}
+
+const replaceUndoLocks = new Map<string, Promise<unknown>>();
+
+// POST /api/files/replace/undo: put back every file one replace changed, from
+// the copies kept in the Trash. A file is put back only while it still holds
+// exactly what the replace wrote; otherwise it is refused with a plain reason
+// and keeps its newer content.
+type ReplaceUndoFileState =
+  | "restored"
+  | "already_restored"
+  | "changed_since"
+  | "missing"
+  | "copy_gone"
+  | "error";
+
+const REPLACE_UNDO_REASONS: Record<ReplaceUndoFileState, string> = {
+  restored: "Put back.",
+  already_restored: "Already put back.",
+  changed_since:
+    "It changed after the replace, so it was not put back and the newer content is kept. Its earlier version is in the Trash.",
+  missing:
+    "It is no longer there, so it was not put back. Its earlier version is in the Trash.",
+  copy_gone:
+    "Its earlier version is no longer in the Trash, so it cannot be put back.",
+  error: "It could not be put back. Its earlier version is in the Trash.",
+};
+
+async function undoReplace(
+  ctx: FsExecutorContext,
+  keep: FileTrashBinding,
+  root: string,
+  entries: ReplaceUndoEntry[],
+): Promise<
+  Array<{ path: string; state: ReplaceUndoFileState; reason: string }>
+> {
+  const fx = getFsExecutor(ctx);
+  const state = await getFoundationState();
+  const out: Array<{ path: string; state: ReplaceUndoFileState; reason: string }> =
+    [];
+  const push = (relPath: string, fileState: ReplaceUndoFileState) =>
+    out.push({
+      path: `${root}/${relPath}`,
+      state: fileState,
+      reason: REPLACE_UNDO_REASONS[fileState],
+    });
+  for (const entry of entries) {
+    if (entry.state === "restored") {
+      push(entry.relPath, "already_restored");
+      continue;
+    }
+    let current: { content: Buffer; size: number; mtimeMs: number; mode: number };
+    try {
+      current = await fx.read(root, entry.relPath, REPLACE_MAX_FILE_BYTES);
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === "not_found" || code === "ENOENT") push(entry.relPath, "missing");
+      else if (code === "too_large" || code === "not_regular")
+        push(entry.relPath, "changed_since");
+      else push(entry.relPath, "error");
+      continue;
+    }
+    if (sha256Hex(current.content) !== entry.afterSha256) {
+      push(entry.relPath, "changed_since");
+      continue;
+    }
+    let before: Buffer;
+    try {
+      before = await readTrashCopy(
+        state.db,
+        keep,
+        entry.trashItemId,
+        REPLACE_MAX_FILE_BYTES,
+      );
+    } catch {
+      push(entry.relPath, "copy_gone");
+      continue;
+    }
+    try {
+      // Last-instant check: nothing may have written since the read above.
+      const recheck = await fx.statPath(root, entry.relPath);
+      if (
+        recheck.kind !== "file" ||
+        recheck.size !== current.size ||
+        recheck.mtimeMs !== current.mtimeMs
+      ) {
+        push(entry.relPath, "changed_since");
+        continue;
+      }
+      await fx.write(root, entry.relPath, before, current.mode);
+    } catch {
+      push(entry.relPath, "error");
+      continue;
+    }
+    entry.state = "restored";
+    writeAuditEvent(state.db, {
+      actorUserId: keep.actorId,
+      action: "file.write",
+      resourceType: "root",
+      resourceId: keep.rootId || root,
+      decision: "allow",
+      reason: "replace_undo",
+      data: {
+        path: `${root}/${entry.relPath}`,
+        bytes: before.length,
+        brokered: fx.brokered,
+      },
+    });
+    // The file holds its earlier content again; its copy is not needed.
+    await purgeTrashItem(state.db, keep, entry.trashItemId).catch(() => {});
+    push(entry.relPath, "restored");
+  }
+  return out;
 }
 
 // ── Scoped file-tree walk (GET /api/files/tree) bounds + impl ────────────────
@@ -14221,6 +14428,110 @@ export function createWebApp(
       : scoped.root;
 
     try {
+      // "Keep mine" after a save conflict (audit R6): the version on disk
+      // that the person was shown (expectedMtimeMs is its time) goes to the
+      // Trash first, then the editor's text is created in its place. A disk
+      // that changed again is the usual conflict; a failed move saves
+      // nothing. Under per-user isolation both steps run as the person.
+      if (body.diskVersionToTrash === true) {
+        const expected = Number(body.expectedMtimeMs);
+        if (!Number.isFinite(expected) || body.createOnly === true)
+          return c.json(
+            {
+              error:
+                "diskVersionToTrash needs the expectedMtimeMs of the version on disk",
+              reason: "bad_request",
+            },
+            400,
+          );
+        let disk: { kind: string; mtimeMs: number; mode: number };
+        try {
+          disk = await fx.statPath(scoped.root, scoped.relPath);
+        } catch {
+          return c.json(
+            { error: "File no longer exists", reason: "mtime_conflict" },
+            409,
+          );
+        }
+        if (disk.kind !== "file")
+          return c.json({ error: "Not a file" }, 400);
+        if (disk.mtimeMs !== expected)
+          return c.json(
+            {
+              error: "File changed on disk since it was opened",
+              reason: "mtime_conflict",
+              mtimeMs: disk.mtimeMs,
+            },
+            409,
+          );
+        const state = await getFoundationState();
+        const binding: FileTrashBinding = {
+          actorId: resolveCanonicalOwnerId(state, getCurrentActor(c)).ownerId,
+          rootId: scoped.rootId,
+          root: scoped.root,
+          fsContext: execCtx.ctx,
+        };
+        let item: { id: string };
+        try {
+          await purgeExpiredTrashItems(state.db, binding, { limit: 10 });
+          item = await trashPath(state.db, binding, scoped.relPath);
+        } catch (err) {
+          return c.json(
+            {
+              error:
+                "The version on disk could not be moved to the Trash, so your version was not saved. Your text is still in the editor.",
+              reason: "save_trash_failed",
+              detail: err instanceof Error ? err.message : String(err),
+            },
+            409,
+          );
+        }
+        writeAuditEvent(state.db, {
+          actorUserId: binding.actorId,
+          action: "file.trash",
+          resourceType: "root",
+          resourceId: scoped.rootId,
+          decision: "allow",
+          reason: "editor_keep_mine",
+          data: { itemId: item.id },
+        });
+        try {
+          await createNoReplace(
+            fx,
+            scoped.root,
+            scoped.relPath,
+            Buffer.from(content, "utf8"),
+            disk.mode,
+          );
+        } catch (err) {
+          if (err instanceof FsExecError && err.code === "exists")
+            return c.json(
+              {
+                error:
+                  "Another version of the file appeared while saving. The version you were shown is in the Trash; your text is still in the editor.",
+                reason: "mtime_conflict",
+              },
+              409,
+            );
+          throw err;
+        }
+        const kept = await fx.statPath(scoped.root, scoped.relPath);
+        writeAuditEvent(state.db, {
+          actorUserId: getCurrentUser(c).ownerId,
+          action: "file.write",
+          resourceType: "root",
+          decision: "allow",
+          reason: "editor_save_keep_mine",
+          data: { path: displayPath, bytes: kept.size, brokered: fx.brokered },
+        });
+        return c.json({
+          ok: true,
+          path: displayPath,
+          mtimeMs: kept.mtimeMs,
+          trashItemId: item.id,
+        });
+      }
+
       const expectedMtimeMs = Number(body.expectedMtimeMs);
       if (Number.isFinite(expectedMtimeMs)) {
         try {
@@ -14374,6 +14685,7 @@ export function createWebApp(
       }
 
       if (body.preview === false) {
+        const state = await getFoundationState();
         const result = await applyReplace(
           execCtx.ctx,
           actor.id,
@@ -14382,6 +14694,12 @@ export function createWebApp(
           replacement,
           body.previewToken,
           body.files,
+          {
+            actorId: resolveCanonicalOwnerId(state, actor).ownerId,
+            rootId: scoped.rootId,
+            root: scoped.root,
+            fsContext: execCtx.ctx,
+          },
         );
         return c.json(result.body, { status: result.status as any });
       }
@@ -14395,12 +14713,119 @@ export function createWebApp(
     return c.json({ error: "preview must be true or false" }, 400);
   });
 
+  // POST /api/files/replace/undo { id } — put back the files one replace
+  // changed (audit R6). The id comes from the replace's answer (undo.id).
+  app.post("/api/files/replace/undo", async (c) => {
+    const body = await readJsonObjectBody(c.req);
+    const id = typeof body.id === "string" ? body.id : "";
+    if (!id)
+      return c.json({ error: "Undo id required", reason: "bad_request" }, 400);
+    const execCtx = await resolveExecFsContext(c, "files_replace");
+    if (!execCtx.ok)
+      return c.json(execCtx.body, { status: execCtx.status as any });
+    const state = await getFoundationState();
+    const actorId = resolveCanonicalOwnerId(state, getCurrentActor(c)).ownerId;
+    const record = getReplaceUndo(state.db, id);
+    if (!record || record.actorId !== actorId)
+      return c.json(
+        {
+          error: "There is nothing to undo for this replace.",
+          reason: "undo_not_found",
+        },
+        404,
+      );
+    if (record.execTag !== replaceExecTag(execCtx.ctx))
+      return c.json(
+        {
+          error:
+            "This replace was made under a different account setup, so it cannot be undone here.",
+          reason: "undo_binding_changed",
+        },
+        403,
+      );
+    const allRestored = record.entries.every((e) => e.state === "restored");
+    if (
+      !allRestored &&
+      (record.status === "closed" || record.expiresAt <= new Date().toISOString())
+    )
+      return c.json(
+        {
+          error: `Undo is no longer available for this replace: earlier versions are kept for ${REPLACE_UNDO_KEEP_DAYS} days, and only for the latest replaces.`,
+          reason: "undo_expired",
+        },
+        410,
+      );
+    const scoped = await resolveScopedFsPath(c, execCtx.ctx, record.rootPath);
+    if (!scoped.ok) return c.json(scoped.body, { status: scoped.status as any });
+    if (scoped.root !== record.rootPath || scoped.relPath !== "")
+      return c.json(
+        {
+          error:
+            "The folder this replace ran in is set up differently now, so it cannot be undone here.",
+          reason: "undo_binding_changed",
+        },
+        403,
+      );
+    const keep: FileTrashBinding = {
+      actorId,
+      rootId: scoped.rootId,
+      root: scoped.root,
+      fsContext: execCtx.ctx,
+    };
+    const previous = replaceUndoLocks.get(id) ?? Promise.resolve();
+    const run = previous
+      .catch(() => {})
+      .then(async () => {
+        const fresh = getReplaceUndo(state.db, id)!;
+        const results = await undoReplace(
+          execCtx.ctx,
+          keep,
+          scoped.root,
+          fresh.entries,
+        );
+        saveReplaceUndoEntries(state.db, id, fresh.entries);
+        return results;
+      });
+    replaceUndoLocks.set(id, run);
+    let results: Awaited<typeof run>;
+    try {
+      results = await run;
+    } catch (err) {
+      if (err instanceof FsExecError && err.code === "isolation_busy")
+        return c.json({ error: "Too many concurrent operations" }, 429);
+      throw err;
+    } finally {
+      if (replaceUndoLocks.get(id) === run) replaceUndoLocks.delete(id);
+    }
+    const counts: Record<string, number> = {};
+    for (const r of results) counts[r.state] = (counts[r.state] ?? 0) + 1;
+    writeAuditEvent(state.db, {
+      actorUserId: actorId,
+      action: "files.replace.undo",
+      resourceType: "root",
+      resourceId: scoped.rootId || scoped.root,
+      decision: "allow",
+      reason: "undo",
+      data: { brokered: execCtx.ctx.kind === "brokered", ...counts },
+    });
+    return c.json({ ok: true, results, counts });
+  });
+
   // File upload
   app.post("/api/files/upload", async (c) => {
     const requestedPath = c.req.query("path");
     if (!requestedPath) {
       return c.json({ error: "Path required" }, 400);
     }
+    const choice = parseUploadChoice(c.req.query("onExists"));
+    if (!choice)
+      return c.json(
+        {
+          error: 'onExists must be "keep_both" or "replace"',
+          reason: "bad_request",
+        },
+        400,
+      );
     const execCtx = await resolveExecFsContext(c, "files");
     if (!execCtx.ok) {
       return c.json(execCtx.body, { status: execCtx.status as any });
@@ -14452,17 +14877,137 @@ export function createWebApp(
         : fileName;
       if (isReservedTrashPath(destRel))
         return c.json({ error: "Trash path is reserved" }, 403);
-      const buffer = await file.arrayBuffer();
-      await fx.write(scoped.root, destRel, Buffer.from(buffer));
+      const content = Buffer.from(await file.arrayBuffer());
+
+      // A name that is already taken is never overwritten silently (audit
+      // R6): without a choice the answer is 409 "upload_exists" and nothing
+      // is written; "keep_both" picks a free numbered name; "replace" moves
+      // the old file to the Trash first and replaces nothing if that fails.
+      // See services/upload-collisions.ts.
+      const exists = async () => {
+        try {
+          return await fx.statPath(scoped.root, destRel);
+        } catch (err) {
+          if (
+            (err instanceof FsExecError && err.code === "not_found") ||
+            (err as { code?: string })?.code === "ENOENT"
+          )
+            return null;
+          throw err;
+        }
+      };
+      const existsAnswer = (kind: string) =>
+        c.json(
+          {
+            error:
+              kind === "dir"
+                ? `A folder named "${fileName}" is already in this folder. Choose "Keep both" to upload the file under a new name.`
+                : `A file named "${fileName}" is already in this folder. Choose "Keep both" or "Replace"; nothing was uploaded.`,
+            reason: "upload_exists",
+            name: fileName,
+            existingKind: kind === "dir" ? "dir" : "file",
+            choices: kind === "dir" ? ["keep_both"] : ["keep_both", "replace"],
+          },
+          409,
+        );
+      let savedName = fileName;
+      let replacedItem: { id: string } | null = null;
+      if (choice === "keep_both") {
+        try {
+          await createNoReplace(fx, scoped.root, destRel, content);
+        } catch (err) {
+          if (!(err instanceof FsExecError && err.code === "exists")) throw err;
+          savedName = await createUnderFreeName(
+            fx,
+            scoped.root,
+            scoped.relPath,
+            fileName,
+            content,
+          );
+        }
+      } else if (choice === "replace") {
+        const old = await exists();
+        if (old && old.kind !== "file") return existsAnswer(old.kind);
+        if (old) {
+          const state = await getFoundationState();
+          const binding: FileTrashBinding = {
+            actorId: resolveCanonicalOwnerId(state, getCurrentActor(c)).ownerId,
+            rootId: scoped.rootId,
+            root: scoped.root,
+            fsContext: execCtx.ctx,
+          };
+          try {
+            await purgeExpiredTrashItems(state.db, binding, { limit: 10 });
+            replacedItem = await trashPath(state.db, binding, destRel);
+          } catch (err) {
+            return c.json(
+              {
+                error: `The old "${fileName}" could not be moved to the Trash, so nothing was replaced and nothing was uploaded.`,
+                reason: "upload_replace_not_trashed",
+                detail: err instanceof Error ? err.message : String(err),
+                name: fileName,
+              },
+              409,
+            );
+          }
+          writeAuditEvent(state.db, {
+            actorUserId: binding.actorId,
+            action: "file.trash",
+            resourceType: "root",
+            resourceId: scoped.rootId,
+            decision: "allow",
+            reason: "upload_replace",
+            data: { itemId: replacedItem.id },
+          });
+        }
+        try {
+          await createNoReplace(fx, scoped.root, destRel, content, old?.mode);
+        } catch (err) {
+          if (err instanceof FsExecError && err.code === "exists")
+            return c.json(
+              {
+                error: replacedItem
+                  ? `Another "${fileName}" appeared while uploading, so your file was not saved. The old one is in the Trash.`
+                  : `"${fileName}" could not be replaced: something that is not a regular file has that name. Your file was not saved.`,
+                reason: "upload_exists",
+                name: fileName,
+                existingKind: "file",
+                choices: ["keep_both", "replace"],
+              },
+              409,
+            );
+          throw err;
+        }
+      } else {
+        try {
+          await createNoReplace(fx, scoped.root, destRel, content);
+        } catch (err) {
+          if (!(err instanceof FsExecError && err.code === "exists")) throw err;
+          return existsAnswer((await exists())?.kind ?? "file");
+        }
+      }
+      // Audit S5: one row for the upload, after the file was created. Fixed
+      // words and counts only (the choice is one of three known values).
       await auditPanelChange(c, "file.upload", scoped.rootId, {
-        bytes: buffer.byteLength,
+        bytes: content.length,
+        onExists: choice,
+        renamed: savedName !== fileName,
+        replaced: replacedItem !== null,
         brokered: fx.brokered,
       });
 
-      const destDisplay = `${scoped.root}/${destRel}`;
+      const savedRel = scoped.relPath
+        ? `${scoped.relPath}/${savedName}`
+        : savedName;
+      const destDisplay = `${scoped.root}/${savedRel}`;
       debug(`File uploaded: ${destDisplay}`);
 
-      return c.json({ ok: true, path: destDisplay });
+      return c.json({
+        ok: true,
+        path: destDisplay,
+        name: savedName,
+        ...(replacedItem ? { replaced: true, trashItemId: replacedItem.id } : {}),
+      });
     } catch (err) {
       debug(`Upload error:`, err);
       if (err instanceof FsExecError)

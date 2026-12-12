@@ -256,3 +256,100 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* Audit item R6: the in-app questions that keep a file's content from being
+   lost (web/file-choice-dialog.js): an upload onto a taken name, a save onto
+   a file that changed on disk. They wear the look of .file-name-dialog. */
+.file-choice-dialog-wide {
+  width: min(1100px, calc(100vw - 32px));
+}
+
+.file-name-dialog .file-choice-dialog-check {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.file-name-dialog .file-choice-dialog-check input {
+  width: auto;
+  min-height: 0;
+  margin: 0;
+}
+
+.file-choice-dialog .file-name-dialog-actions {
+  flex-wrap: wrap;
+}
+
+.save-conflict-compare {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.save-conflict-labels {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.save-conflict-inline .save-conflict-labels,
+.save-conflict-labels:has(> span:only-child) {
+  grid-template-columns: 1fr;
+}
+
+.save-conflict-view {
+  min-height: 96px;
+  max-height: min(50vh, 460px);
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-0);
+}
+
+.save-conflict-view .cm-editor,
+.save-conflict-view .cm-mergeView {
+  min-height: 100%;
+}
+
+.ide-replace-undo-note {
+  padding: 6px 8px;
+  font-size: 12px;
+  color: var(--secondary);
+}
+
+.ide-replace-undo-btn {
+  flex: 0 0 auto;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border-primary);
+  border-radius: 4px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ide-replace-undo-btn:not(:disabled):hover {
+  background: var(--surface-3);
+}
+
+.ide-replace-undo-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.ide-replace-file-result-undo-restored,
+.ide-replace-file-result-undo-already_restored {
+  color: var(--done);
+}
+
+.ide-replace-file-result-undo-changed_since,
+.ide-replace-file-result-undo-missing,
+.ide-replace-file-result-undo-copy_gone,
+.ide-replace-file-result-undo-error {
+  color: var(--secondary);
+}

@@ -60,6 +60,9 @@ The current product is shaped by four influences:
 - Rename files
 - Move files and directories to Trash, then use Undo or restore them from the Trash list after reloading the browser
 - Restore without overwriting a replacement file; conflicts keep both versions available
+- Upload onto a name that is taken: keep both (a free name such as "notes (1).txt") or replace with the old file moved to Trash; nothing is overwritten without asking
+- Save onto a file that changed on disk: compare both versions side by side, then keep yours (the disk version goes to Trash), use the disk version, or save yours as a new file
+- Undo a replace across files: earlier versions are kept in Trash for 7 days; a file changed again since is left alone with a reason
 - Trash belongs to the original user and granted root. Items become eligible for cleanup after 30 days; a later delete processes a bounded batch. Permanent deletion remains explicit in Trash
 - New File refuses to overwrite an existing filename
 - Navigate file rows, breadcrumbs, editor tabs and command results with the keyboard

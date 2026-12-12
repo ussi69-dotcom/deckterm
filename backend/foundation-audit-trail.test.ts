@@ -655,7 +655,32 @@ test("upload, new folder and rename each leave a row without the names", async (
     }),
   );
   expect(up.status).toBe(200);
-  expectChangeRow("file.upload", { bytes: 12, brokered: false });
+  expectChangeRow("file.upload", {
+    bytes: 12,
+    onExists: "ask",
+    renamed: false,
+    replaced: false,
+    brokered: false,
+  });
+
+  // The same name again with "keep both": the row says it was renamed, and
+  // still holds no name.
+  const again = new FormData();
+  again.append("file", new File(["hello upload"], "uploaded-name.txt"));
+  const up2 = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/files/upload?path=${encodeURIComponent(allowedRoot)}&onExists=keep_both`,
+      { method: "POST", body: again },
+    ),
+  );
+  expect(up2.status).toBe(200);
+  expectChangeRow("file.upload", {
+    bytes: 12,
+    onExists: "keep_both",
+    renamed: true,
+    replaced: false,
+    brokered: false,
+  });
 
   const dir = join(allowedRoot, "made-folder");
   const mk = await app.fetch(

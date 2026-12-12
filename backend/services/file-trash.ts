@@ -1177,3 +1177,135 @@ export async function purgeExpiredTrashItems(
   }
   return { purged, failed };
 }
+
+
+/** How long a copy kept before a replace across files (keepCopyInTrash)
+ * stays in the Trash: one of the two reviewed retention bands. */
+export const FILE_TRASH_COPY_RETENTION_DAYS = 7;
+
+/** Keep a copy of a file's content in the Trash before something changes the
+ * file in place (replace across files). The file itself stays where it is;
+ * the copy is a new private file (0600) in the root's Trash folder and gets an
+ * ordinary "ready" Trash row for the file's path, so it is listed in the
+ * Trash, can be read back by readTrashCopy, and is cleaned up after
+ * FILE_TRASH_COPY_RETENTION_DAYS like any other expired item. Works the same
+ * under per-user isolation: the copy is written by the person's own account
+ * through the file helper. */
+export async function keepCopyInTrash(
+  db: Database,
+  binding: FileTrashBinding,
+  relPath: string,
+  content: Buffer,
+  options: FileTrashOptions = {},
+): Promise<FileTrashItem> {
+  const current = snapshotBinding(binding);
+  const normalized = normalizeRelPath(relPath);
+  const executor = executorFor(binding, options);
+  const now = options.now ?? new Date();
+  const retentionDays =
+    options.retentionDays === 30 ? 30 : FILE_TRASH_COPY_RETENTION_DAYS;
+  const id = options.itemId ?? `trash_${crypto.randomUUID().replace(/-/g, "")}`;
+  if (!/^trash_[a-zA-Z0-9_-]{8,80}$/.test(id)) {
+    throw new FileTrashError("invalid_path", "invalid trash item id");
+  }
+  const trashRelPath = `${FILE_TRASH_DIR}/${id}`;
+  const purgeRelPath = `${FILE_TRASH_DIR}/.purge-${id}`;
+  return withItemLock(id, async () => {
+    await checkTrashDirectory(executor, current, true);
+    await executor.create(current.rootPath, trashRelPath, content, 0o600);
+    const identity = await executor.identity(current.rootPath, trashRelPath);
+    if (identity.kind !== "file") {
+      throw new FileTrashError(
+        "unsupported_entry",
+        "the kept copy is not a regular file",
+      );
+    }
+    const expiresAt = new Date(
+      now.getTime() + retentionDays * 24 * 60 * 60 * 1000,
+    ).toISOString();
+    try {
+      db.query(
+        `INSERT INTO file_trash_items (
+          id, actor_id, root_id, root_path, exec_kind, os_uid, os_gid,
+          os_username, original_rel_path, trash_rel_path, purge_rel_path,
+          file_kind, file_dev,
+          file_ino, file_uid, file_gid, file_size, file_mtime_ns, file_mode,
+          status, operation_version, deleted_at, expires_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                  'ready', 0, ?, ?, ?)`,
+      ).run(
+        id,
+        current.actorId,
+        current.rootId,
+        current.rootPath,
+        current.execKind,
+        current.osUid,
+        current.osGid,
+        current.osUsername,
+        normalized,
+        trashRelPath,
+        purgeRelPath,
+        identity.kind,
+        identity.dev,
+        identity.ino,
+        identity.uid,
+        identity.gid,
+        identity.size,
+        identity.mtimeNs,
+        identity.mode,
+        now.toISOString(),
+        expiresAt,
+        now.toISOString(),
+      );
+    } catch (err) {
+      // No row, so no copy: take the new file away again.
+      await executor
+        .removeExact(current.rootPath, trashRelPath, identity, false, purgeRelPath)
+        .catch(() => {});
+      if (
+        String((err as { code?: string })?.code ?? "").startsWith(
+          "SQLITE_CONSTRAINT",
+        )
+      ) {
+        throw new FileTrashError("collision", "trash item id already exists");
+      }
+      throw err;
+    }
+    return publicItem(findRow(db, id)!, now);
+  });
+}
+
+/** The content of a Trash item that is a file and still exactly what the
+ * Trash recorded (a copy kept by keepCopyInTrash, or a deleted file). Refuses
+ * an item of another person, root or Unix mapping, one that is not "ready",
+ * and one whose file changed in the Trash. */
+export async function readTrashCopy(
+  db: Database,
+  binding: FileTrashBinding,
+  id: string,
+  maxBytes: number,
+  options: FileTrashOptions = {},
+): Promise<Buffer> {
+  const current = snapshotBinding(binding);
+  const executor = executorFor(binding, options);
+  return withItemLock(id, async () => {
+    const row = findBoundRow(db, id, current);
+    if (row.status !== "ready" || row.file_kind !== "file") {
+      throw new FileTrashError("invalid_state", `trash item is ${row.status}`);
+    }
+    await checkTrashDirectory(executor, current, false);
+    const identity = await maybeIdentity(
+      executor,
+      row.root_path,
+      row.trash_rel_path,
+    );
+    if (!sameIdentity(identity, rowIdentity(row))) {
+      throw new FileTrashError(
+        "identity_changed",
+        "the copy in the Trash changed or is gone",
+      );
+    }
+    const read = await executor.read(row.root_path, row.trash_rel_path, maxBytes);
+    return read.content;
+  });
+}
