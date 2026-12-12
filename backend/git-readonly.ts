@@ -139,9 +139,14 @@ function readTopForm(
  * - start in the top folder (`start` is that folder, `fromTop` true): the
  *   prefix is empty (the asked folder is the top folder, one call), or the
  *   prefix is the end of `reldir` and the same four-line form started in the
- *   folder above it answers `true`, an empty prefix and the same git
- *   directory (a repository's own configuration can name a top folder that
- *   belongs to another repository);
+ *   folder above it answers `true`, an empty prefix, the same top folder line
+ *   and the same git directory as the first call (a repository's own
+ *   configuration can name a top folder that belongs to another repository,
+ *   and two work trees can share one git directory). The cut relies on
+ *   `reldir` never holding a symbolic link (direct mode derives it from the
+ *   real path of the asked folder; under per-user isolation the root helper
+ *   opens every segment with O_NOFOLLOW), so the asked folder really is the
+ *   top folder plus the prefix, and the folder above it is the top folder;
  * - refuse (`start` null): a top folder is known and the calls cannot be
  *   started there: the asked folder is not inside the work tree git names,
  *   the top folder lies above the granted root (also when the asked folder
@@ -214,7 +219,13 @@ export async function decideGitTop<T extends { root: string; reldir: string }>(
   try {
     const again = await run(atTop, [...GIT_TOP_FORM]);
     const there = again.ok ? readTopForm(again.output) : null;
-    if (!there || !there.inside || there.prefix !== "" || there.gitDir !== asked.gitDir) {
+    if (
+      !there ||
+      !there.inside ||
+      there.prefix !== "" ||
+      there.top !== asked.top ||
+      there.gitDir !== asked.gitDir
+    ) {
       return refuse(top);
     }
   } catch {

@@ -376,6 +376,20 @@ describe("decideGitTop", () => {
     expect(d.start).toBeNull();
   });
 
+  test("refuses when the confirming call names another top folder with the same git directory", async () => {
+    // Two work trees that share one git directory (a hand-made .git file in
+    // a second folder) would pass the same-git-directory check alone.
+    const { run } = runner({
+      [`b/sub|${FOUR}`]: four("true", "/g/b", "sub/", "/g/b/.git"),
+      [`b|${FOUR}`]: four("true", "/g/a", "", "/g/b/.git"),
+    });
+    expect(await decideGitTop({ root: "/g", reldir: "b/sub" }, run)).toEqual({
+      top: "/g/b",
+      fromTop: false,
+      start: null,
+    });
+  });
+
   test("a top folder above the granted root refuses, also with the panel at the granted root itself", async () => {
     const atRoot = { root: "/r/g", reldir: "" };
     const current = runner({
