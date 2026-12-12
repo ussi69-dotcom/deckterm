@@ -172,6 +172,8 @@ import {
   runOnboardingDoctor,
   type CompanySignInDoctorContext,
   brokerVersionDoctorCheck,
+  grantedRootsReachedThroughLink,
+  linkedRootDoctorCheck,
   noNewPrivilegesDoctorCheck,
   applyOnboardingRemediation,
   redactDoctorPaths,
@@ -11108,14 +11110,29 @@ export function createWebApp(
     // company sign-in check may read the key and certificate files again
     // (review of the integrated pass, F3).
     const visibility = await actorSetupPathVisibility(c);
+    const administrator = await callerIsAdministrator(c);
+    // A granted folder reached through a symbolic link with a root helper
+    // that is not this release's copy (isolation plan slice I14). It names
+    // granted folders, so only an administrator gets it.
+    const linkedRootLine =
+      administrator && isOsIsolationEnabled(process.env)
+        ? linkedRootDoctorCheck(
+            true,
+            brokerHandshakeAtStartup,
+            grantedRootsReachedThroughLink(
+              (await getFoundationState()).roots.map((root) => root.path),
+            ),
+          )
+        : null;
     const report = await runOnboardingDoctor({
       runtime: getBoundRuntime(),
       tmuxSocketPath: TMUX_BACKEND ? TMUX_SOCKET_PATH : undefined,
       extraChecks: [
-        ...((await callerIsAdministrator(c))
+        ...(administrator
           ? [adminPolicyDoctorCheck(await getFoundationState())]
           : []),
         ...(brokerLine ? [brokerLine] : []),
+        ...(linkedRootLine ? [linkedRootLine] : []),
         ...(noNewPrivilegesLine ? [noNewPrivilegesLine] : []),
       ],
       profile: c.req.query("profile"),
@@ -14634,7 +14651,7 @@ export function createWebApp(
   // The decision's rev-parse calls. LC_ALL=C (GIT_PROBE_ENV) keeps git's
   // "no work tree" message in English in direct mode, which decideGitTop()
   // reads (gitNoWorkTreeMessage); under per-user isolation the root helper
-  // builds git's environment itself.
+  // builds git's environment itself, with LC_ALL=C as well.
   function runGitTopProbe(at: GitCwd, args: string[]) {
     return runGit(at, args, undefined, GIT_PROBE_ENV);
   }

@@ -310,3 +310,55 @@ describe("LegacyFsExecutor never damages an existing file", () => {
     );
   });
 });
+
+// Isolation plan slice I14 (design 5.13): the broker resolves the folder it
+// gets as --cwd and the file helper uses that resolution only when the
+// request's "root" is exactly the same spelling. So every brokered request
+// must name the granted folder identically in both places, as it is kept
+// (a link on its own path included), with the path below it apart.
+describe("brokered executor: the granted folder travels as one spelling", () => {
+  test("every op sends the granted folder as --cwd and as the request's root, unchanged", async () => {
+    const linked = "/srv/linked-homes/alice/work";
+    const identity = {
+      kind: "file" as const,
+      dev: "1",
+      ino: "2",
+      uid: 1001,
+      gid: 1001,
+      size: "0",
+      mtimeNs: "0",
+      mode: 0o644,
+    };
+    const { fn, calls } = mockBroker(() => ({
+      code: 0,
+      stdout: JSON.stringify({ ok: true, entries: [], contentB64: "", ...identity }),
+      stderr: "",
+    }));
+    const ex = getFsExecutor(
+      { kind: "brokered", ...IDENT },
+      { brokerExecFn: fn, sessionFn: () => "fs0123456789" },
+    );
+    await ex.list(linked, "");
+    await ex.statPath(linked, "a");
+    await ex.read(linked, "a", 10);
+    await ex.write(linked, "a", Buffer.from("x"));
+    await ex.create(linked, "b", Buffer.from("x"));
+    await ex.identity(linked, "a");
+    await ex.mkdir(linked, "d");
+    await ex.remove(linked, "d", false);
+    await ex.removeExact(linked, "a", identity, false, ".trash/q");
+    await ex.rename(linked, "a", "c");
+    await ex.atomicMove(linked, "c", ".trash/c", identity);
+    expect(calls).toHaveLength(11);
+    for (const call of calls) {
+      const req = JSON.parse(call.stdin as string);
+      expect({ op: req.op, cwd: call.cwd, root: req.root }).toEqual({
+        op: req.op,
+        cwd: linked,
+        root: linked,
+      });
+      expect(typeof req.path).toBe("string");
+      expect(req.path.startsWith("/")).toBe(false);
+    }
+  });
+});

@@ -64,6 +64,7 @@ The current product is shaped by four influences:
 - New File refuses to overwrite an existing filename
 - Navigate file rows, breadcrumbs, editor tabs and command results with the keyboard
 - Download files as bounded streams; uploads are limited to 25 MiB (2 MiB in brokered mode)
+- With per-user isolation (brokered mode) every file operation runs as the person's own Unix account; a granted folder reached through a symbolic link (a folder in a home under a linked `/home`) works once the root helper of the running release is installed, and a link inside a granted folder is never followed
 
 ### 5. Clipboard workflow
 

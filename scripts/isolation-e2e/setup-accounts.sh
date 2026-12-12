@@ -49,4 +49,21 @@ for u in "${USERS[@]}"; do
   echo "account ready: $u (uid=$(id -u "$u"), home=$home)"
 done
 
+# A granted folder reached through a link made by root (isolation plan slice
+# I14), as on a server whose /home is a link to a data volume: the harness
+# lists /srv/deckterm-e2e-homes/dtalice/linked-work in ALLOWED_FILE_ROOTS
+# (LINKED_GRANTED_ROOT in harness.ts). Inside it, inner-link points back at
+# dtalice's own home: a link BELOW a granted folder must stay refused, even
+# though dtalice could read what it points at.
+alice_home="$(getent passwd dtalice | cut -d: -f6)"
+mkdir -p /srv
+ln -sfn "$(dirname "$alice_home")" /srv/deckterm-e2e-homes
+sudo -u dtalice bash -c "
+  set -e
+  umask 077
+  mkdir -p '$alice_home/linked-work'
+  ln -sfn '$alice_home' '$alice_home/linked-work/inner-link'
+"
+echo "linked granted folder ready: /srv/deckterm-e2e-homes/$(basename "$alice_home")/linked-work"
+
 echo "setup-accounts: done"

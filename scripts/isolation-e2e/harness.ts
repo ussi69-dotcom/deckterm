@@ -36,6 +36,16 @@ export const PERSONAS = {
 
 export type BootMode = "cf" | "tunnel";
 
+/**
+ * A granted folder whose own path goes through a link made by root, as on a
+ * server whose /home is a link to a data volume (isolation plan slice I14).
+ * setup-accounts.sh makes /srv/deckterm-e2e-homes a link to the folder that
+ * holds the accounts' homes, and the folder linked-work in dtalice's home.
+ * The service account cannot enter dtalice's home (0700), so the server keeps
+ * this spelling, link included, when it reads ALLOWED_FILE_ROOTS.
+ */
+export const LINKED_GRANTED_ROOT = "/srv/deckterm-e2e-homes/dtalice/linked-work";
+
 export async function findFreePort(): Promise<number> {
   return await new Promise((resolve, reject) => {
     const srv = Bun.listen({
@@ -145,13 +155,15 @@ export class Harness {
   }
 
   /**
-   * ALLOWED_FILE_ROOTS for every boot: one folder of the harness's own,
-   * comma-separated as the server splits it. The mapped homes are NOT listed,
-   * so a home root can only come from the mapping (live) or from the
-   * database (after a restart, isolation plan slice I3).
+   * ALLOWED_FILE_ROOTS for every boot: one folder of the harness's own and
+   * the linked granted folder (LINKED_GRANTED_ROOT, slice I14), comma-
+   * separated as the server splits it. The mapped homes are NOT listed, so a
+   * home root can only come from the mapping (live) or from the database
+   * (after a restart, isolation plan slice I3). Nobody holds root.use on the
+   * linked folder until the slice I14 case grants it to alice.
    */
   private get allowedFileRoots(): string {
-    return [join(this.tmpRoot, "projects")].join(",");
+    return [join(this.tmpRoot, "projects"), LINKED_GRANTED_ROOT].join(",");
   }
 
   /** One-time setup: temp dirs, cert, mock edge, offline owner seed. */

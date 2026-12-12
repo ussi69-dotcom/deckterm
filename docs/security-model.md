@@ -81,9 +81,12 @@ Out of scope (documented, not defended):
    **refused**, never silently run as the service account. What user A can touch is what A's
    Unix account can touch. Linking is strict (§9.2) and owner-only. **Containment scope:** the
    hard guarantee is between user ids. File operations are additionally confined to the
-   granted folder without following links (the file helper resolves with
-   `openat2(RESOLVE_NO_SYMLINKS)`); git and search start below the granted folder through a
-   walk that follows no link (§9.7). The **terminal start folder is bound only by Unix
+   granted folder without following any link below it (the file helper resolves with
+   `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)`); git and search start below the granted
+   folder through a walk that follows no link. A link on the granted folder's own path (a
+   home under a linked `/home`) is resolved once by the root helper, as root, before it
+   drops to the person's account, and the folder it leads to is then opened as the person by
+   a walk that follows no link (§9.7). The **terminal start folder is bound only by Unix
    permissions**: a link the person owns inside their folder is followed by the launcher's
    `chdir` after it has dropped to the person's account, so a person can start their own shell
    wherever their account may `cd`. Confinement within one user id (a mount namespace or
@@ -385,6 +388,10 @@ Also different under isolation, without a 403:
   the answer carries that count.
 - A search pattern that grep refuses reads as "No results"; with isolation off the answer says that
   the pattern is not valid.
+- A symbolic link inside a granted folder is never followed by file operations, git or search; with
+  isolation off, one that stays inside an allowed folder is. A link on the granted folder's own path
+  (a folder in a home under a linked `/home`) works, with the root helper of this release (§9.6,
+  §9.7).
 
 ### 9.6 The root helper: install, and install again after an upgrade
 
@@ -406,13 +413,25 @@ hashes of its installed files:
   logs a warning that begins "[broker] warning: the installed launch broker's files differ from
   this release's copy", writes an audit row, and the Setup panel's doctor shows it.
 
+A root helper installed before this release refuses every file operation in a granted folder whose
+own path goes through a symbolic link (§9.7), although its protocol fits. Installing the root
+helper of this release again fixes it; until then the Setup panel's doctor names such folders (the
+line "granted folder … is reached through a symbolic link") to an owner or admin, when the link is
+where the service account can see it, as a linked `/home` is.
+
 ### 9.7 Known limits
 
-- **Links on the way into a folder.** Under isolation the file helper opens the granted folder
-  itself from `/` one name at a time and follows no link, so a granted folder whose own path
-  contains a symbolic link is refused for file operations. Git and search resolve the granted
-  folder's own path first and then walk every folder below it without following a link, so a
-  folder reached through a link inside the granted folder is refused for git and search.
+- **Links on the way into a folder.** Under isolation a link on the granted folder's own path
+  (a folder in a home under a linked `/home`) is followed: the root helper resolves that path
+  once, as root, before it drops to the person's account, and the folder it leads to is opened
+  as the person by a walk from `/` that follows no link, for file operations, git and search
+  alike. A link put on that resolved path afterwards makes the request fail; whoever can change
+  the link on the granted folder's own path (root for a linked `/home`, the person for a link
+  in their own folder) decides where it leads, and the person still reaches only what their own
+  account may. Everything **below** the granted folder is opened without following any link, so
+  a folder or file reached through a link inside the granted folder is refused for file
+  operations, git and search. A root helper older than this release refuses file operations in
+  a granted folder whose own path holds a link (§9.6).
 - **Search** under isolation does not report how many files with secret-looking names it left
   out (§9.5).
 - **Stops that cannot be proven**: after a failed stop the person's tmux server may run on until

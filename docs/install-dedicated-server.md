@@ -507,6 +507,14 @@ warning to its log that begins "[broker] warning: the installed launch broker's
 files differ from this release's copy"; the doctor in the Setup panel reports the
 same.
 
+A granted folder whose own path goes through a symbolic link (a folder in a home
+when `/home` is a link to a data volume, for example) needs the root helper of
+this release for file operations: an older one refuses every file list, read,
+write and Trash move there, although git and search work. Until the root step has
+run again, the Setup panel's doctor names such folders. A link inside a
+granted folder is never followed under isolation (`docs/security-model.md`,
+section 9.7).
+
 ## 8. Company sign-in with Microsoft Entra ID
 
 ### In plain words

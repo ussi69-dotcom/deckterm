@@ -1,4 +1,4 @@
-import { constants, readFileSync } from "node:fs";
+import { constants, lstatSync, readFileSync } from "node:fs";
 import { access, readFile, stat } from "node:fs/promises";
 import { delimiter, join, resolve } from "node:path";
 import {
@@ -511,6 +511,87 @@ export function brokerVersionDoctorCheck(
   }
   return {
     id: "broker-version",
+    status,
+    message,
+    raw: `${status.toUpperCase()}: ${message}`,
+    source: "config",
+  };
+}
+
+/**
+ * The granted folders whose OWN path goes through a symbolic link, as far as
+ * the service account can see (isolation plan slice I14, design 5.13). Every
+ * name from "/" down is looked at with lstat, which does not follow a link;
+ * the first link found counts. A name that cannot be looked at (a folder the
+ * service account may not enter, a missing one) ends the look for that
+ * folder, so a link further down is not seen. Links inside a granted folder
+ * are not on its own path and never count.
+ */
+export function grantedRootsReachedThroughLink(
+  paths: string[],
+  lstat: (path: string) => { isSymbolicLink(): boolean } = lstatSync,
+): string[] {
+  const linked: string[] = [];
+  for (const path of paths) {
+    if (typeof path !== "string" || !path.startsWith("/")) continue;
+    let prefix = "";
+    for (const segment of path.split("/")) {
+      if (!segment) continue;
+      prefix += `/${segment}`;
+      let isLink: boolean;
+      try {
+        isLink = lstat(prefix).isSymbolicLink();
+      } catch {
+        break;
+      }
+      if (isLink) {
+        linked.push(path);
+        break;
+      }
+    }
+  }
+  return linked;
+}
+
+/** The installed files that file operations under isolation depend on: the
+ *  broker resolves a granted folder's own path and the file helper uses that
+ *  resolution. The capture helper plays no part. */
+const LINKED_ROOT_HELPER_FILES = ["deckterm-broker", "deckterm-fs-helper"];
+
+/**
+ * The doctor line for a granted folder reached through a symbolic link while
+ * the installed root helper is not this release's copy (isolation plan slice
+ * I14): a root helper older than this release refuses every file operation in
+ * such a folder. Reports what the start-up handshake found and never calls
+ * the broker itself. Null with isolation off, when start-up did not check the
+ * broker (the broker-version line says so), when no granted folder goes
+ * through a link, or when the broker and the file helper match this release.
+ */
+export function linkedRootDoctorCheck(
+  isolation: boolean,
+  handshake: BrokerHandshakeResult | null,
+  linkedRoots: string[],
+): DoctorCheck | null {
+  if (!isolation || !handshake || linkedRoots.length === 0) return null;
+  const { compatibility } = handshake;
+  const stale =
+    compatibility.decision === "start_warn"
+      ? compatibility.differing.filter((name) =>
+          LINKED_ROOT_HELPER_FILES.includes(name),
+        )
+      : [];
+  if (stale.length === 0) return null;
+  const shown = linkedRoots.slice(0, 3).join(", ");
+  const more =
+    linkedRoots.length > 3 ? ` and ${linkedRoots.length - 3} more` : "";
+  const status: DoctorCheckStatus = "warning";
+  const which =
+    linkedRoots.length === 1
+      ? `granted folder ${shown} is`
+      : `granted folders ${shown}${more} are`;
+  const message = `${which} reached through a symbolic link, and the installed root helper differs from this release's copy (${stale.join(", ")}); a root helper older than this release refuses every file operation in such a folder. As root, run scripts/broker/install-broker.sh from this release`;
+  return {
+    id: "linked-root-helper",
     status,
     message,
     raw: `${status.toUpperCase()}: ${message}`,

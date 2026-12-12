@@ -31,7 +31,12 @@ import {
   buildTmuxSessionName,
   resolveTmuxSessionNamespace,
 } from "../../backend/tmux-session-names.ts";
-import { Harness, PERSONAS, type BootMode } from "./harness.ts";
+import {
+  Harness,
+  LINKED_GRANTED_ROOT,
+  PERSONAS,
+  type BootMode,
+} from "./harness.ts";
 
 const ALICE_HOME = "/home/dtalice";
 const BOB_HOME = "/home/dtbob";
@@ -1903,4 +1908,176 @@ describe("clipboard image paste", () => {
 
     expect(listService()).toEqual(serviceBefore);
   }, 90000);
+});
+
+// ---------------------------------------------------------------------------
+// Isolation plan slice I14 — git in a folder that is not a repository, and a
+// granted folder reached through a link. State on entry (left by "clipboard
+// image paste"): the SUT runs in cf mode; alice and bob are mapped and
+// enabled. State on exit: the same, plus alice holds root.use on
+// LINKED_GRANTED_ROOT and has one more terminal.
+// ---------------------------------------------------------------------------
+describe("git in a folder that is not a repository", () => {
+  test("status and branches answer 'not a repository' as without isolation, and a path call there gets git's own error", async () => {
+    // Product rule: the status route answers 200 isRepository:false and the
+    // branches route 200 reason not_a_repository when git's own message says
+    // so (gitNoWorkTreeMessage, which the root helper keeps in English with
+    // LC_ALL=C); a path call starts in the asked folder when git names no top
+    // folder (decideGitTop in backend/git-readonly.ts), so git's own error
+    // comes back instead of a git_top_* refusal. Same answers as
+    // backend/git-actions.test.ts gets without isolation.
+    const id = String(Date.now());
+    const plain = `${ALICE_HOME}/e2e-plain-${id}`;
+    const at = await createTerminal(PERSONAS.alice, ALICE_HOME);
+    expect(at.status).toBe(200);
+    const term = (await at.json()).id as string;
+    const made = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        term,
+        `mkdir -p ${plain} && echo MADE-$((40+2))-${id}`,
+      ),
+    );
+    expect(made).toContain(`MADE-42-${id}`);
+
+    const status = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/git/status?cwd=${encodeURIComponent(plain)}`,
+    );
+    expect(status.status).toBe(200);
+    const statusBody = await status.json();
+    expect(statusBody).toMatchObject({
+      error: "Not a git repository",
+      isRepository: false,
+    });
+    expect("rootUnknown" in statusBody).toBe(false);
+
+    const branches = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/git/branches?cwd=${encodeURIComponent(plain)}`,
+    );
+    expect(branches.status).toBe(200);
+    expect(await branches.json()).toMatchObject({
+      reason: "not_a_repository",
+      isRepository: false,
+    });
+
+    const stage = await h.fetchAs(PERSONAS.alice, "/api/git/stage", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ cwd: plain, paths: ["a.txt"] }),
+    });
+    expect(stage.status).toBe(400);
+    const stageBody = await stage.json();
+    expect(stageBody.error).toBe("Git add failed");
+    expect(stageBody.message).toMatch(/not a git repository/i);
+    expect(stageBody.reason).toBeUndefined();
+  }, 60000);
+});
+
+describe("a granted folder reached through a link", () => {
+  test("alice reads, writes, lists and trashes a file there, and a link inside it is still refused", async () => {
+    // Product rule: the broker resolves the granted folder's own path before
+    // it drops to alice's account and the file helper opens that resolution
+    // by a walk that follows no link; everything below the granted folder is
+    // still opened without following a link (scripts/broker/deckterm-broker
+    // fs_root_env, scripts/broker/deckterm-fs-helper granted_root_to_open).
+    // The server keeps the folder as listed, link included, because the
+    // service account cannot enter alice's home.
+    const rows = h.readDb(
+      "SELECT id, path FROM project_roots WHERE path = ?",
+      LINKED_GRANTED_ROOT,
+    );
+    expect(rows).toHaveLength(1);
+    const rootId = rows[0]!.id as string;
+    const grant = await h.fetchAs(PERSONAS.owner, "/api/grants", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        userId: userIds.alice,
+        capability: "root.use",
+        resourceType: "root",
+        resourceId: rootId,
+      }),
+    });
+    expect(grant.status).toBe(200);
+
+    const id = String(Math.floor(Math.random() * 1e9));
+    const name = `e2e-linked-${id}.txt`;
+    const path = `${LINKED_GRANTED_ROOT}/${name}`;
+    const content = `linked-content-${id}`;
+    const put = await h.fetchAs(PERSONAS.alice, "/api/files/content", {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify({ path, content }),
+    });
+    expect(put.status).toBe(200);
+
+    const read = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files/content?path=${encodeURIComponent(path)}`,
+    );
+    expect(read.status).toBe(200);
+    expect(await read.text()).toContain(content);
+
+    const list = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/browse?path=${encodeURIComponent(LINKED_GRANTED_ROOT)}&files=true`,
+    );
+    expect(list.status).toBe(200);
+    const listed = await list.json();
+    expect(
+      (listed.files as Array<{ name: string }>).map((f) => f.name),
+    ).toContain(name);
+
+    // Written as dtalice, at the folder the link leads to.
+    const at = await createTerminal(PERSONAS.alice, ALICE_HOME);
+    expect(at.status).toBe(200);
+    const term = (await at.json()).id as string;
+    const owner = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        term,
+        `stat -c 'OWNER=%U' ${ALICE_HOME}/linked-work/${name}`,
+      ),
+    );
+    expect(owner).toContain("OWNER=dtalice");
+
+    const del = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files?path=${encodeURIComponent(path)}`,
+      { method: "DELETE" },
+    );
+    expect(del.status).toBe(200);
+    const deleted = await del.json();
+    expect(deleted.trash.originalRelPath).toBe(name);
+    expect(deleted.trash.status).toBe("ready");
+    const gone = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files/content?path=${encodeURIComponent(path)}`,
+    );
+    expect(gone.status).toBeGreaterThanOrEqual(400);
+    const trash = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files/trash?path=${encodeURIComponent(LINKED_GRANTED_ROOT)}`,
+    );
+    expect(trash.status).toBe(200);
+    expect(
+      (await trash.json()).items.map((item: { id: string }) => item.id),
+    ).toContain(deleted.trash.id);
+
+    // inner-link points at alice's own home: readable by dtalice, but a link
+    // below the granted folder is never followed.
+    const through = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files/content?path=${encodeURIComponent(`${LINKED_GRANTED_ROOT}/inner-link/secret.txt`)}`,
+    );
+    expect(through.status).toBeGreaterThanOrEqual(400);
+    expect(await through.text()).not.toContain("THE-SECRET-OF-dtalice");
+    const listThrough = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/browse?path=${encodeURIComponent(`${LINKED_GRANTED_ROOT}/inner-link`)}&files=true`,
+    );
+    expect(listThrough.status).toBeGreaterThanOrEqual(400);
+  }, 60000);
 });

@@ -438,6 +438,63 @@ cleared at boot (section 8), and the broker's registry also lives under `/run` (
 `deckterm-broker:316-317`). After a reboot every scope is inactive, so reconcile proves every brokered session
 missing and ends it with `isolation_reconcile_missing`; agents show the existing Resume button.
 
+### 5.13 A granted folder reached through a link (slice I14)
+
+**What was wrong.** The **file helper** (`scripts/broker/deckterm-fs-helper`, the program the broker runs as the
+person for every file list, read, write, rename and Trash move) opened the granted folder by walking from `/` one name
+at a time and refusing every symbolic link, the folder's own path included. The server keeps a granted folder as it is
+spelled when it cannot resolve the path itself: a folder inside a person's home (mode `0700`, so the service account
+cannot look inside) on a server where `/home` is a link to a data volume stays `/home/<name>/<folder>`. Every file
+operation there was refused with `escape_denied`, while git and search in the same folder worked: for them the broker
+resolves the granted folder's own path (`os.path.realpath`, as root, before it drops to the person's account) and
+then walks every folder below it without following a link (`_fchdir_beneath_root`).
+
+**The rule (the same split as git and search).**
+
+1. The server names the granted folder and the path below it as two values, as it already did: `--cwd <granted
+   folder>` to the broker and `{"root": <granted folder>, "path": <below it>}` to the file helper. Nothing changes on
+   the server's side and no request gains a field.
+2. The broker resolves the granted folder's own path once (`os.path.realpath`, as it does for every request) and
+   hands the file helper both spellings in two environment variables it builds itself: `DECKTERM_FS_ROOT_GIVEN` (the
+   folder as the server named it) and `DECKTERM_FS_ROOT_REAL` (the resolved folder). They travel in the root-only drop
+   record with the rest of the fixed environment; nothing in them comes from the person.
+3. The file helper uses the resolved folder only when the request's `root` is exactly the given spelling. It checks
+   the resolved folder against its own rules first (absolute, no NUL, not `/`) and then opens it by the same walk from
+   `/` that follows no link. In every other case it walks the request's `root` as before; run without the broker (the
+   legacy executor, a test) it never follows a link at all.
+4. Everything below the granted folder is opened exactly as before: `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`,
+   or a walk with `O_NOFOLLOW` on older kernels. A link inside the granted folder is still refused.
+
+**Why it is safe.** The final open is still a walk that follows no link, of a path that contains none, run as the
+person's own account after the privilege drop. That root resolved the path gives the person nothing: every name on it
+is then opened with the person's own permissions, so they reach only what their account reaches, as with git and
+search (security model §8.1). The boundary between people (Unix accounts) is unchanged.
+
+**Races considered.**
+
+- A link swapped into the resolved path after the broker resolved it: the walk refuses (`escape_denied`), nothing
+  runs.
+- The link on the granted folder's own path pointed elsewhere between the server's check and the broker's
+  resolution: the operation reaches the new place, as the asking person and only with their permissions. Only someone
+  who can write the folder that holds the link can do this: root for a linked `/home`; the person themselves for a
+  link in their own folder, which reaches nothing their terminal does not. Git and search have behaved the same since
+  they first ran under the person's account.
+- A link inside the granted folder swapped in during an operation: refused, as before.
+- A request whose `root` differs from the broker's `--cwd` (a server fault): the helper does not use a resolution
+  made for another folder and falls back to the old rule.
+- A link that resolves the granted folder to `/`: refused, as git and search refuse it.
+
+**Versions.** The requests the server sends do not change, so the broker protocol stays 3 and so does the protocol the
+server requires. With a broker and file helper installed before this slice, file operations in such a folder are
+refused as before; the start-up handshake already reports that the installed files differ from the release's copy,
+and a doctor line names the case: a granted folder reached through a link while the installed root helper is not
+this release's copy. The fix is the usual step after an upgrade: run the root step with `--isolation` again (security
+model §9.6).
+
+**Also in this slice.** The broker starts git with `LC_ALL=C`, so git's messages are English whatever language
+`broker.json` configures: the server reads two of them letter for letter (`gitNoWorkTreeMessage`) to tell "not a
+repository" from a failure. Search already ran with `LC_ALL=C`.
+
 ## 6. Security invariants and how each is tested
 
 | # | Invariant | Test (fails first in the slice named) |
@@ -455,6 +512,7 @@ missing and ends it with `isolation_reconcile_missing`; agents show the existing
 | V11 | Every adoption decision writes an audit row with a specific reason. | Unit and restart tests assert the rows (I7). |
 | V12 | Isolation off behaves as before: legacy reconcile, roots and broker check unchanged; only the three guarded routes change. | Existing suite green including `foundation-c1-multisession.test.ts` (reconcile test at line 175); legacy branch untouched in diff review. |
 | V13 | With isolation off and no trusted-team declaration, no second person can be added. | `team-guard.test.ts`, `foundation-team-guard.test.ts` (I1). |
+| V14 | Under isolation a symbolic link is followed only on the granted folder's own path, as the broker resolved it; never below it, and the final open follows no link. | `fs-helper-contract.test.ts` and `broker-child-env.test.ts` (I14); e2e "a granted folder reached through a link" (I14). |
 
 ## 7. Testing in CI where root exists
 

@@ -1261,6 +1261,10 @@ def build_git_env(cfg, pw, root_abs):
     # climb above it (Codex S2 #1). root_abs is already canonical (see do_spawn).
     parent = os.path.dirname(root_abs.rstrip("/")) or "/"
     env.update({
+        # git's messages in English whatever language broker.json sets: the
+        # server reads two of them letter for letter (gitNoWorkTreeMessage in
+        # backend/git-readonly.ts) to tell "not a repository" from a failure.
+        "LC_ALL": "C",
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_CONFIG_SYSTEM": "/dev/null",
         "GIT_TERMINAL_PROMPT": "0",
@@ -1271,6 +1275,22 @@ def build_git_env(cfg, pw, root_abs):
     env.pop("COLUMNS", None)
     env.pop("LINES", None)
     return env
+
+
+# The file helper (exec_stdin profile) gets the granted folder twice: as the
+# server named it (--cwd; the server sends the same value as the request's
+# "root") and as resolved here, as root, before the drop (isolation plan slice
+# I14, design 5.13). The helper uses the resolved folder only for that exact
+# root and still opens it by a walk that follows no link, so a granted folder
+# whose own path goes through a link (a folder in a home under a linked /home)
+# works as it does for git and search, and every folder BELOW it is still
+# opened without following a link. Names fixed here and in the helper.
+FS_ROOT_GIVEN_ENV = "DECKTERM_FS_ROOT_GIVEN"
+FS_ROOT_REAL_ENV = "DECKTERM_FS_ROOT_REAL"
+
+
+def fs_root_env(given, real):
+    return {FS_ROOT_GIVEN_ENV: given, FS_ROOT_REAL_ENV: real}
 
 
 def build_search_argv(grep_path, operands, cfg):
@@ -1477,7 +1497,8 @@ def do_spawn(cfg, args, is_exec):
         if args.profile_args and args.profile_args[0] == "new-session":
             provision_capture_dir(cfg, args.session, pw.pw_uid)
 
-    # cwd model. PTY/tmux/fs run in `cwd` (chdir post-drop). git/search instead
+    # cwd model. PTY/tmux/fs run in `cwd` (chdir post-drop; the fs helper also
+    # gets the given and the resolved spelling, fs_root_env). git/search instead
     # take a granted ROOT + a relative subdir and resolve it fd-safely BENEATH the
     # root as the dropped user (B4 §3/§4, D-B4-5) — a symlinked/swapped component
     # cannot redirect the tool outside the root. The server passes the granted root
@@ -1507,6 +1528,8 @@ def do_spawn(cfg, args, is_exec):
             child_env.pop("LINES", None)
     else:
         child_env = build_child_env(cfg, pw, args.cols, args.rows)
+        if kind == "exec_stdin":
+            child_env.update(fs_root_env(args.cwd, cwd))
 
     def prepare(unit, starts):
         argv = assemble_argv(

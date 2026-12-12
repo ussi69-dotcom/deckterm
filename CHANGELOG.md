@@ -38,6 +38,7 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 
 ### Fixed
 
+- With per-user isolation on, file operations (list, read, write, upload, Trash) now work in a granted folder whose own path goes through a symbolic link, such as a folder in a home under a linked `/home`; git and search already did. A link inside a granted folder is still never followed. Administrators: run the root step with `--isolation` again from this release (`scripts/broker/install-broker.sh`), as after every upgrade; until then such a folder stays refused and the Setup doctor names it. The root helper also starts git with English messages now, so a folder that is not a repository is recognised whatever language the helper's configuration sets.
 - In replace across files, one file with more matches than the preview can show no longer blocks the replace in every other file; that file is left out and says why and what to do.
 - A search with a regular expression that is not valid now says so, with grep's reason for the pattern, instead of answering "No results". A folder with a file that cannot be read no longer makes a valid search look like an invalid pattern.
 - A file whose name holds a line break is now found by search and replace under its own name.
