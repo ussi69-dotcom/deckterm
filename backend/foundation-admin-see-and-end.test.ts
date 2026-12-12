@@ -323,9 +323,13 @@ test("start-up: announceAdminPolicyAtBoot writes one policy.admin_see_and_end ro
   const row = rows[rows.length - 1];
   expect(row.decision).toBe("allow");
   expect(row.reason).toBe("counted");
-  expect(row.data).toEqual({ foreignSessions: 1, ignoredGrants: 1 });
+  expect(row.data).toEqual({
+    foreignSessions: 1,
+    perAdmin: { anonymous: 1 },
+    ignoredGrants: 1,
+  });
   expect(logged).toContain(
-    "[admin-policy] sessions of other people: 1; terminal grants on other people's terminals: 1",
+    "[admin-policy] sessions of other people, per administrator: anonymous=1; terminal grants on other people's terminals: 1",
   );
 });
 
@@ -611,4 +615,31 @@ test("GET /api/admin/sessions: admin sees another person's session with only all
   );
   expect(audited).toContain("allow:role_admin");
   expect(audited).toContain("deny:missing_role");
+});
+
+test("doctor: the admin-see-and-end check reaches an administrator, never a member", async () => {
+  const doctorCheckIds = async (): Promise<string[]> => {
+    const res = await app.fetch(
+      new Request("http://deckterm.test/api/onboarding/doctor"),
+    );
+    expect(res.status).toBe(200);
+    const body = await json(res);
+    expect(Array.isArray(body.checks)).toBe(true);
+    return body.checks.map((check: { id: string }) => check.id);
+  };
+
+  expect(await doctorCheckIds()).toContain("admin-see-and-end");
+  expect(await asRole("admin", doctorCheckIds)).toContain("admin-see-and-end");
+
+  const asMember = await asRole("member", async () => {
+    const res = await app.fetch(
+      new Request("http://deckterm.test/api/onboarding/doctor"),
+    );
+    return { status: res.status, body: await json(res) };
+  });
+  expect(asMember.status).toBe(200);
+  expect(asMember.body.checks.map((check: { id: string }) => check.id)).not.toContain(
+    "admin-see-and-end",
+  );
+  expect(JSON.stringify(asMember.body)).not.toContain("per administrator");
 });

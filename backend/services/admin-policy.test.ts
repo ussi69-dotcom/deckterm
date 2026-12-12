@@ -7,6 +7,8 @@ import {
   recordTerminalSession,
 } from "./foundation-state";
 import {
+  adminPolicyBootLine,
+  countAdminPolicy,
   countForeignPersonSessions,
   countIgnoredTerminalGrants,
   evaluateAdminPolicyCheck,
@@ -61,6 +63,14 @@ test("countForeignPersonSessions: 0 on a one-person state with legacy, test-acto
   ]);
   expect(result).toEqual({ total: 0, perAdmin: { owner_1: 0 } });
   expect(countIgnoredTerminalGrants(db)).toBe(0);
+  // The start-up line names the count per administrator (user ids only).
+  expect(
+    adminPolicyBootLine(
+      countAdminPolicy(db, [{ id: "t_own", ownerId: "owner_1" }]),
+    ),
+  ).toBe(
+    "[admin-policy] sessions of other people, per administrator: owner_1=0; terminal grants on other people's terminals: 0",
+  );
   db.close();
 });
 
@@ -96,6 +106,20 @@ test("countForeignPersonSessions: counts another person's live and active rows p
     total: 3,
     perAdmin: { owner_1: 2, admin_1: 2 },
   });
+  // The start-up line and the audit row carry the same per-administrator
+  // numbers, in user id order; the total stays in the audit row only.
+  const counts = countAdminPolicy(db, [
+    { id: "t_member_active", ownerId: "member_1" },
+    { id: "t_member_live", ownerId: "member_1" },
+  ]);
+  expect(counts).toEqual({
+    foreignSessions: 4,
+    perAdmin: { owner_1: 3, admin_1: 3 },
+    ignoredGrants: 0,
+  });
+  expect(adminPolicyBootLine(counts)).toBe(
+    "[admin-policy] sessions of other people, per administrator: admin_1=3, owner_1=3; terminal grants on other people's terminals: 0",
+  );
   db.close();
 });
 
@@ -139,36 +163,52 @@ test("countIgnoredTerminalGrants: counts attach, write and manage grants on anot
 test("evaluateAdminPolicyCheck: ok at zero, warning naming both counts otherwise", () => {
   const zero = evaluateAdminPolicyCheck({
     foreignSessions: 0,
+    perAdmin: { owner_1: 0 },
     ignoredGrants: 0,
     isolation: false,
     personCount: 1,
+    names: { owner_1: "Owner One" },
   });
   expect(zero.id).toBe("admin-see-and-end");
   expect(zero.status).toBe("ok");
 
+  // A leftover admin row beside the owner: the numbers per administrator
+  // show whose view the sessions are foreign to. The detail names each
+  // administrator by display name and user id, never by e-mail address.
   const counted = evaluateAdminPolicyCheck({
     foreignSessions: 2,
+    perAdmin: { owner_1: 0, admin_old: 2 },
     ignoredGrants: 5,
     isolation: false,
     personCount: 3,
+    names: { owner_1: "Owner One", admin_old: null },
   });
   expect(counted.id).toBe("admin-see-and-end");
   expect(counted.status).toBe("warning");
-  expect(counted.message).toContain("sessions of other people: 2");
+  expect(counted.message).toContain(
+    "sessions of other people, per administrator: admin_old=2, Owner One (owner_1)=0",
+  );
   expect(counted.message).toContain(
     "terminal grants on other people's terminals: 5",
+  );
+  expect(counted.raw).toBe(
+    "sessions of other people, per administrator: admin_old=2, owner_1=0; terminal grants on other people's terminals: 5",
   );
 
   // Design section 6: with per-user isolation on and more than one person,
   // the rule is the intended state, so the counts are reported as ok.
   const isolated = evaluateAdminPolicyCheck({
     foreignSessions: 2,
+    perAdmin: { owner_1: 0, admin_old: 2 },
     ignoredGrants: 5,
     isolation: true,
     personCount: 3,
+    names: { owner_1: "Owner One", admin_old: null },
   });
   expect(isolated.status).toBe("ok");
-  expect(isolated.message).toContain("sessions of other people: 2");
+  expect(isolated.message).toContain(
+    "sessions of other people, per administrator: admin_old=2, Owner One (owner_1)=0",
+  );
 });
 
 // ---------------------------------------------------------------------------

@@ -32,6 +32,11 @@ audit log. The admin who controls the DeckTerm server can, by construction, obse
 sessions. This is inherent to the product category (as with any web terminal/IDE gateway) and
 we choose to state it rather than imply otherwise.
 
+The DeckTerm roles `owner` and `admin` are not such an admin: in DeckTerm they see other
+people's sessions in a list and can end them, but cannot open, read or type into them, while a
+person with root or the DeckTerm service account on the host still can
+(`docs/plans/2026-12-12-admin-see-and-end-design.md`).
+
 ## 3. Threat model
 
 **Assets:** each user's files and credentials on the host; other users' terminal sessions;
@@ -117,6 +122,10 @@ allowed. An administrator who accepts that every person may act as the service a
 audit row and a log line. The guard does not apply under isolation (each person has their own
 Unix account) or under the development/CI legacy bypass (no authorization at all). Rule:
 `backend/services/team-guard.ts`; plan: `docs/plans/2026-12-12-isolation-survives-restart-design.md` §5.9.
+
+With isolation off, the rule that administrators see and end other people's sessions but never
+open them holds in DeckTerm's own screens and API only: every shell runs as the service
+account, so any shell can attach to the shared tmux server and read the pipe-log transcripts.
 
 ### 5.1 Current browser, WebSocket, and transfer boundary
 

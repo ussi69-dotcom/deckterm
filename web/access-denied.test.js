@@ -258,3 +258,36 @@ test("planRefusalNotice: no toast for bootstrap_required while the setup card sh
   expect(cap.body).toContain("10");
   expect(planRefusalNotice({ title: "t", status: 401, setupCardShowing: true }).action).toBe("reload");
 });
+
+// "An administrator sees and ends" (docs/plans/2026-12-12-admin-see-and-end.md,
+// slice 6): another person's terminal is refused with its own wording, and
+// no grant in Setup can lift it.
+
+test("describeAccessDenied explains foreign_person_terminal without a Setup action", () => {
+  const payload = {
+    error: "DeckTerm capability denied",
+    message: "The current user is missing the required DeckTerm capability grant.",
+    reason: "foreign_person_terminal",
+    capability: "terminal.manage",
+    resourceType: "terminal",
+    resourceId: "term_1",
+  };
+  const out = describeAccessDenied(payload, { status: 403 });
+  expect(out.text).toBe(
+    "This session belongs to another person. Administrators can see it in the session list and end it, but cannot open it or type into it.",
+  );
+  expect(out.showSetupCta).toBe(false);
+  expect(out.action).toBe(null);
+  expect(out.code).toBe("foreign_person_terminal");
+  expect(out.text).not.toContain("Setup");
+  expect(out.text).not.toContain("grant");
+
+  const notice = planRefusalNotice({
+    title: "Resize refused",
+    status: 403,
+    payload,
+  });
+  expect(notice.body).toBe(out.text);
+  expect(notice.action).toBe(null);
+  expect(notice.key).toBe("refusal:foreign_person_terminal");
+});
