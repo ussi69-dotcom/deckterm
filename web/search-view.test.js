@@ -9,6 +9,9 @@ import {
   buildReplaceApplyFileList,
   formatReplaceCounts,
   replaceResultBadge,
+  leftOutNotice,
+  replacePreviewBanner,
+  SearchViewController,
 } from "./search-view.js";
 
 test("groupSearchResults groups flat matches by file, preserving order", () => {
@@ -146,4 +149,135 @@ test("replaceResultBadge: maps every server result state to a label", () => {
   expect(replaceResultBadge("dropped_symlink")).toBe("Dropped — symlink");
   expect(replaceResultBadge("error")).toBe("Error");
   expect(replaceResultBadge("unknown-state")).toBe("");
+});
+
+// ── Everyday slice E5: files left out, and a preview a newer search stopped ──
+
+test("leftOutNotice: one plain line from the count, nothing without one", () => {
+  expect(leftOutNotice(undefined)).toBe("");
+  expect(leftOutNotice(null)).toBe("");
+  expect(leftOutNotice({ count: 0, reason: "secret_name" })).toBe("");
+  expect(leftOutNotice({ count: 1, reason: "secret_name" })).toBe(
+    "1 file was left out because its name looks like a secret",
+  );
+  expect(leftOutNotice({ count: 3, reason: "secret_name" })).toBe(
+    "3 files were left out because their names look like secrets",
+  );
+  // An unknown reason is not described as a secret name.
+  expect(leftOutNotice({ count: 3, reason: "other" })).toBe("");
+});
+
+test("replacePreviewBanner: a stopped preview says so before 'too many files'", () => {
+  expect(
+    replacePreviewBanner({ superseded: true, globallyTruncated: true }),
+  ).toBe(
+    "A newer search stopped this preview before it finished — press Replace again.",
+  );
+  expect(replacePreviewBanner({ globallyTruncated: true })).toBe(
+    "Too many matching files — narrow your query to replace.",
+  );
+  expect(replacePreviewBanner({})).toBe("");
+  expect(replacePreviewBanner(null)).toBe("");
+});
+
+function previewController(data) {
+  const ctrl = new SearchViewController({ document: null, fetchImpl: null });
+  ctrl._replaceMode = true;
+  ctrl._replacePhase = "preview";
+  ctrl._replaceData = data;
+  return ctrl;
+}
+
+test("a replace preview that a newer search stopped offers nothing to apply", () => {
+  const withFiles = previewController({
+    superseded: true,
+    globallyTruncated: true,
+    files: [{ path: "/w/a.txt", eligible: false, matchCount: 1, edits: [] }],
+  }).renderReplacePreviewHtml();
+  expect(withFiles).toContain("A newer search stopped this preview");
+  expect(withFiles).not.toContain("ide-replace-confirm-btn");
+  const empty = previewController({
+    superseded: true,
+    globallyTruncated: true,
+    files: [],
+  }).renderReplacePreviewHtml();
+  expect(empty).toContain("A newer search stopped this preview");
+  expect(empty).not.toContain("No matches to replace");
+});
+
+test("a replace preview shows how many files were left out", () => {
+  const withFiles = previewController({
+    superseded: false,
+    globallyTruncated: false,
+    files: [
+      {
+        path: "/w/a.txt",
+        eligible: true,
+        matchCount: 1,
+        edits: [{ line: 1, before: "a", after: "b" }],
+      },
+    ],
+    leftOut: { count: 1, reason: "secret_name" },
+  }).renderReplacePreviewHtml();
+  expect(withFiles).toContain(
+    "1 file was left out because its name looks like a secret",
+  );
+  const empty = previewController({
+    superseded: false,
+    globallyTruncated: false,
+    files: [],
+    leftOut: { count: 3, reason: "secret_name" },
+  }).renderReplacePreviewHtml();
+  expect(empty).toContain("No matches to replace.");
+  expect(empty).toContain(
+    "3 files were left out because their names look like secrets",
+  );
+});
+
+test("the search view shows how many files were left out, also with no results", async () => {
+  const host = { innerHTML: "" };
+  const status = { textContent: "" };
+  const ctrl = new SearchViewController({
+    document: null,
+    getTerminalManager: () => ({ currentCwd: "/w" }),
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => ({
+        matches: [],
+        truncated: false,
+        leftOut: { count: 2, reason: "secret_name" },
+        requestId: 1,
+      }),
+    }),
+  });
+  ctrl.root = {
+    querySelector: (sel) =>
+      sel === ".ide-search-results"
+        ? host
+        : sel === ".ide-search-status"
+          ? status
+          : null,
+  };
+  await ctrl.dispatchSearch("needle");
+  expect(status.textContent).toBe("No results");
+  expect(host.innerHTML).toContain(
+    "2 files were left out because their names look like secrets",
+  );
+});
+
+test("leftOutNotice: an incomplete count says 'at least'", () => {
+  expect(
+    leftOutNotice({ count: 3, reason: "secret_name", complete: false }),
+  ).toBe("At least 3 files were left out because their names look like secrets");
+  expect(
+    leftOutNotice({ count: 1, reason: "secret_name", complete: false }),
+  ).toBe("At least 1 file was left out because its name looks like a secret");
+  // Nothing counted and the count is cut short: the search already says it
+  // was cut short, so no line about hidden files.
+  expect(
+    leftOutNotice({ count: 0, reason: "secret_name", complete: false }),
+  ).toBe("");
+  expect(
+    leftOutNotice({ count: 2, reason: "secret_name", complete: true }),
+  ).toBe("2 files were left out because their names look like secrets");
 });

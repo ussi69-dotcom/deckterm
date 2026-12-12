@@ -3952,6 +3952,14 @@ const SEARCH_SECRET_EXCLUDES = [
   "*.kdbx",
 ];
 
+// The answer says how many matching files the secret-name policy left out (a
+// count only, never a name or path). The files the globs above hide are found
+// by a second, names-only grep (-l, --include=<the same globs>), so their
+// matching lines never leave grep; the variants the globs miss are counted
+// where the server-side check drops them from the main pass.
+const SECRET_NAME_LEFT_OUT_REASON = "secret_name";
+const SEARCH_COUNT_MAX_STDOUT_BYTES = 256 * 1024; // names-only pass output cap
+
 // Directories never recursed into (noise + perf).
 const SEARCH_EXCLUDE_DIRS = [
   ".deckterm-trash",
@@ -4051,10 +4059,11 @@ interface ScopedSearchMatch {
   text: string;
 }
 
-// Per-actor in-flight grep process. A new search for the same actor aborts the
+// Per-actor in-flight grep processes (the main pass and the names-only count
+// pass of one search). A new search for the same actor aborts both of the
 // prior one (server side of the client's request-id staleness model — keeps
-// per-actor grep concurrency at 1).
-const inFlightSearches = new Map<string, ReturnType<typeof Bun.spawn>>();
+// per-actor searches at 1).
+const inFlightSearches = new Map<string, ReturnType<typeof Bun.spawn>[]>();
 
 function parseGrepLine(line: string): ScopedSearchMatch | null {
   // With grep -Z/--null the filename is NUL-delimited: `path\0lineno:text`.
@@ -4089,9 +4098,12 @@ function parseGrepLine(line: string): ScopedSearchMatch | null {
 function createSearchAccumulator(maxResults: number) {
   const matches: ScopedSearchMatch[] = [];
   const perFile = new Map<string, number>();
+  // Distinct paths hidden by the secret-name policy (counted, never returned).
+  const secretPaths = new Set<string>();
   let truncated = false;
   return {
     matches,
+    secretPaths,
     get truncated() {
       return truncated;
     },
@@ -4109,8 +4121,12 @@ function createSearchAccumulator(maxResults: number) {
       const parsed = parseGrepLine(line);
       if (!parsed) return;
       // Authoritative secret policy (case-insensitive) — grep --exclude is
-      // only a perf first-pass; this drops case/name variants it misses.
-      if (isSecretSearchMatch(parsed.path)) return;
+      // only a perf first-pass; this drops (and counts) case/name variants it
+      // misses.
+      if (isSecretSearchMatch(parsed.path)) {
+        secretPaths.add(parsed.path);
+        return;
+      }
       const seen = perFile.get(parsed.path) || 0;
       if (seen >= SEARCH_MAX_PER_FILE) {
         truncated = true;
@@ -4128,24 +4144,36 @@ async function runScopedSearch(opts: {
   query: string;
   regex: boolean;
   maxResults: number;
-}): Promise<{ matches: ScopedSearchMatch[]; truncated: boolean }> {
+}): Promise<{
+  matches: ScopedSearchMatch[];
+  truncated: boolean;
+  // A newer search of the same person stopped this one (its answer is cut short).
+  superseded: boolean;
+  // How many matching files the secret-name policy left out, and whether
+  // that count is complete (false when either pass was stopped or cut short).
+  secretFilesLeftOut: number;
+  secretCountComplete: boolean;
+}> {
   const { ownerId, root, query, regex, maxResults } = opts;
 
-  // Abort any prior in-flight grep for this actor (per-actor concurrency = 1).
+  // Abort any prior in-flight search for this actor (per-actor concurrency = 1).
   const prior = inFlightSearches.get(ownerId);
   if (prior) {
-    try {
-      prior.kill();
-    } catch {
-      // best-effort
+    for (const p of prior) {
+      try {
+        p.kill();
+      } catch {
+        // best-effort
+      }
     }
   }
 
   const excludeArgs: string[] = [];
   for (const glob of SEARCH_SECRET_EXCLUDES)
     excludeArgs.push(`--exclude=${glob}`);
+  const excludeDirArgs: string[] = [];
   for (const dir of SEARCH_EXCLUDE_DIRS)
-    excludeArgs.push(`--exclude-dir=${dir}`);
+    excludeDirArgs.push(`--exclude-dir=${dir}`);
 
   // -r (lowercase) → recurse but do NOT follow symlinks found during recursion.
   // -I skip binary files, -n line numbers, -Z/--null NUL-delimit the filename
@@ -4157,15 +4185,31 @@ async function runScopedSearch(opts: {
     "-rnIZ",
     regex ? "-E" : "-F",
     ...excludeArgs,
+    ...excludeDirArgs,
+    "-e",
+    query,
+    root,
+  ];
+  // Names-only count pass: the same match-deciding options (recursion without
+  // following symlinks, binary skip, -F/-E, the excluded directories, the
+  // query), limited to the files the name globs hide from the main pass. -l
+  // prints only the names (NUL-separated by -Z) and stops reading a file at
+  // its first match, so no matching line of such a file leaves grep.
+  const countArgs = [
+    GREP_BINARY,
+    "-rlIZ",
+    regex ? "-E" : "-F",
+    ...SEARCH_SECRET_EXCLUDES.map((glob) => `--include=${glob}`),
+    ...excludeDirArgs,
     "-e",
     query,
     root,
   ];
 
-  const proc = Bun.spawn(args, {
+  const spawnOptions = {
     cwd: root,
-    stdout: "pipe",
-    stderr: "ignore",
+    stdout: "pipe" as const,
+    stderr: "ignore" as const,
     // Sanitized PATH (not the possibly-poisoned process.env.PATH); the binary
     // itself is absolute, this just hardens any grep-internal subprocess.
     env: {
@@ -4173,22 +4217,39 @@ async function runScopedSearch(opts: {
       PATH: SEARCH_SAFE_PATH,
       LC_ALL: "C",
     },
-  });
-  inFlightSearches.set(ownerId, proc);
+  };
+  const proc = Bun.spawn(args, spawnOptions);
+  const countProc = Bun.spawn(countArgs, spawnOptions);
+  const procs = [proc, countProc];
+  inFlightSearches.set(ownerId, procs);
 
   let truncated = false;
+  let mainDone = false;
+  let countTimedOut = false;
   const timeout = setTimeout(() => {
-    truncated = true;
-    try {
-      proc.kill();
-    } catch {
-      // best-effort
+    if (!mainDone) {
+      truncated = true;
+      try {
+        proc.kill();
+      } catch {
+        // best-effort
+      }
+    }
+    if (countProc.exitCode === null) {
+      countTimedOut = true;
+      try {
+        countProc.kill();
+      } catch {
+        // best-effort
+      }
     }
   }, SEARCH_TIMEOUT_MS);
+  const countPass = readSecretNameCountPass(countProc);
 
   const acc = createSearchAccumulator(maxResults);
   let buffer = "";
   let bytesRead = 0;
+  let superseded = false;
 
   try {
     const decoder = new TextDecoder();
@@ -4225,12 +4286,28 @@ async function runScopedSearch(opts: {
     if (buffer && !acc.atCap()) acc.consumeLine(buffer);
   } catch {
     // Stream torn down by kill() (timeout / abort / cap) — keep what we have.
-  } finally {
-    clearTimeout(timeout);
-    await proc.exited.catch(() => undefined);
-    if (inFlightSearches.get(ownerId) === proc) {
-      inFlightSearches.delete(ownerId);
+  }
+  mainDone = true;
+  // The main pass stopped before grep's end (time limit, result cap, output
+  // cap): the variants it would still have met are not counted, and the count
+  // pass is stopped at once so the answer does not wait for it to walk the
+  // whole folder; what it counted so far stays, marked not complete.
+  const mainStoppedEarly = truncated || acc.atCap();
+  if (mainStoppedEarly && countProc.exitCode === null) {
+    try {
+      countProc.kill();
+    } catch {
+      // best-effort
     }
+  }
+  const counted = await countPass;
+  clearTimeout(timeout);
+  await proc.exited.catch(() => undefined);
+  // A newer search of the same person replaced this one in the map (and
+  // killed its greps), so what was read is only part of the answer.
+  superseded = inFlightSearches.get(ownerId) !== procs;
+  if (!superseded) {
+    inFlightSearches.delete(ownerId);
   }
 
   // ── Authoritative server-side post-filter (the SERVER is the authority on
@@ -4243,7 +4320,10 @@ async function runScopedSearch(opts: {
   const realpathCache = new Map<string, string | null>();
   const filtered: ScopedSearchMatch[] = [];
   for (const m of acc.matches) {
-    if (isSecretSearchMatch(m.path)) continue;
+    if (isSecretSearchMatch(m.path)) {
+      acc.secretPaths.add(m.path);
+      continue;
+    }
     let canonical = realpathCache.get(m.path);
     if (canonical === undefined) {
       canonical = await resolveAllowedPath(m.path);
@@ -4252,11 +4332,76 @@ async function runScopedSearch(opts: {
     if (!canonical) continue; // outside allowed roots → dropped
     // Re-check the secret policy against the canonical path too (a symlinked
     // name could disguise a secret target).
-    if (isSecretSearchMatch(canonical)) continue;
+    if (isSecretSearchMatch(canonical)) {
+      acc.secretPaths.add(m.path);
+      continue;
+    }
     filtered.push(m);
   }
 
-  return { matches: filtered, truncated: truncated || acc.truncated };
+  // Files the count pass found, re-checked like every main result: the
+  // secret policy must hold and the file must resolve inside an allowed root;
+  // anything else is not counted. A file both passes report counts once.
+  for (const path of counted.paths) {
+    if (acc.secretPaths.has(path)) continue;
+    if (!isSecretSearchMatch(path)) continue;
+    let canonical = realpathCache.get(path);
+    if (canonical === undefined) {
+      canonical = await resolveAllowedPath(path);
+      realpathCache.set(path, canonical);
+    }
+    if (!canonical) continue;
+    acc.secretPaths.add(path);
+  }
+
+  return {
+    matches: filtered,
+    truncated: truncated || acc.truncated || superseded,
+    superseded,
+    secretFilesLeftOut: acc.secretPaths.size,
+    secretCountComplete:
+      !superseded && !mainStoppedEarly && !countTimedOut && counted.complete,
+  };
+}
+
+// Reads the names-only count pass: NUL-separated file names, bounded by
+// SEARCH_COUNT_MAX_STDOUT_BYTES. complete is false when the output passed that
+// cap or grep was killed (a newer search, the time limit); the caller then says
+// the count is not complete rather than give a too-small number.
+async function readSecretNameCountPass(
+  proc: ReturnType<typeof Bun.spawn>,
+): Promise<{ paths: Set<string>; complete: boolean }> {
+  const paths = new Set<string>();
+  let capped = false;
+  let buffer = "";
+  let bytesRead = 0;
+  try {
+    const decoder = new TextDecoder();
+    for await (const chunk of proc.stdout as ReadableStream<Uint8Array>) {
+      bytesRead += chunk.byteLength;
+      if (bytesRead > SEARCH_COUNT_MAX_STDOUT_BYTES) {
+        capped = true;
+        try {
+          proc.kill();
+        } catch {
+          // best-effort
+        }
+        break;
+      }
+      buffer += decoder.decode(chunk, { stream: true });
+      let nul: number;
+      while ((nul = buffer.indexOf("\0")) >= 0) {
+        const name = buffer.slice(0, nul);
+        buffer = buffer.slice(nul + 1);
+        if (name) paths.add(name);
+      }
+    }
+  } catch {
+    // torn down by kill() — what was read stays, the count is not complete.
+  }
+  await proc.exited.catch(() => undefined);
+  const complete = !capped && proc.signalCode === null && !buffer;
+  return { paths, complete };
 }
 
 // ── Brokered search (D4 — search v2) ─────────────────────────────────────────
@@ -4780,6 +4925,11 @@ async function buildReplacePreview(
 
   let candidateAbsPaths: string[];
   let searchTruncated = false;
+  let searchSuperseded = false;
+  // Matching files the secret-name policy left out. null when it cannot be
+  // counted: the isolation helper's grep skips most such files unseen.
+  let secretFilesLeftOut: number | null = 0;
+  let secretCountComplete = true;
 
   if (explicitPaths && explicitPaths.length > 0) {
     candidateAbsPaths = explicitPaths.map((p) =>
@@ -4794,6 +4944,9 @@ async function buildReplacePreview(
       maxResults: SEARCH_MAX_RESULTS,
     });
     searchTruncated = result.truncated;
+    searchSuperseded = result.superseded;
+    secretFilesLeftOut = result.secretFilesLeftOut;
+    secretCountComplete = result.secretCountComplete;
     candidateAbsPaths = [...new Set(result.matches.map((m) => m.path))];
   } else {
     const result = await runBrokeredScopedSearch({
@@ -4805,6 +4958,7 @@ async function buildReplacePreview(
       maxResults: SEARCH_MAX_RESULTS,
     });
     searchTruncated = result.truncated;
+    secretFilesLeftOut = null;
     candidateAbsPaths = [...new Set(result.matches.map((m) => m.path))];
   }
 
@@ -4840,7 +4994,11 @@ async function buildReplacePreview(
   const identities: ReplaceFileIdentity[] = [];
 
   for (const canon of canonicalSeen) {
-    if (isSecretSearchMatch(canon)) continue; // secret-shaped — never touched
+    if (isSecretSearchMatch(canon)) {
+      // secret-shaped — never touched, only counted
+      if (secretFilesLeftOut !== null) secretFilesLeftOut++;
+      continue;
+    }
     const relPath =
       canon === root ? "" : canon.slice(root.length).replace(/^\/+/, "");
     let statResult;
@@ -4920,6 +5078,20 @@ async function buildReplacePreview(
       previewToken,
       files,
       globallyTruncated,
+      // A newer search of the same person stopped this preview's file search.
+      superseded: searchSuperseded,
+      ...(secretFilesLeftOut !== null
+        ? {
+            // A count only; it gives no new access, since the secret-name
+            // rule binds only search and replace and the same grant can
+            // already open those files.
+            leftOut: {
+              count: secretFilesLeftOut,
+              reason: SECRET_NAME_LEFT_OUT_REASON,
+              complete: secretCountComplete,
+            },
+          }
+        : {}),
       expiresAt: exp,
       // Legacy applies as the single DeckTerm service account, so per-file
       // ownership is never individually preserved (there is only one owner to
@@ -13191,13 +13363,19 @@ export function createWebApp(
     }
 
     // ── Run the bounded grep (argv-style, no shell) ──────────────────────────
-    const { matches, truncated } = await runScopedSearch({
-      ownerId,
-      root: resolvedRoot,
-      query,
-      regex,
-      maxResults,
-    });
+    const {
+      matches,
+      truncated,
+      superseded,
+      secretFilesLeftOut,
+      secretCountComplete,
+    } = await runScopedSearch({
+        ownerId,
+        root: resolvedRoot,
+        query,
+        regex,
+        maxResults,
+      });
 
     const state = await getFoundationState();
     const rootId = resolveFoundationRootIdForPath(state, resolvedRoot);
@@ -13216,7 +13394,20 @@ export function createWebApp(
       },
     });
 
-    return c.json({ matches, truncated, requestId });
+    return c.json({
+      matches,
+      truncated,
+      superseded,
+      // A count and a reason only, never the names of the files left out.
+      // The count gives no new access: the secret-name rule binds only search
+      // and replace, so the same grant can already open those files.
+      leftOut: {
+        count: secretFilesLeftOut,
+        reason: SECRET_NAME_LEFT_OUT_REASON,
+        complete: secretCountComplete,
+      },
+      requestId,
+    });
   });
 
   // GET /api/files/tree — bounded recursive FILE enumeration scoped to an
