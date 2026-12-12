@@ -246,6 +246,10 @@ import {
   redactDoctorPaths,
 } from "./onboarding-doctor";
 import {
+  unixWallDoctorChecks,
+  unixWallPeople,
+} from "./services/unix-wall";
+import {
   personLimitsDoctorCheck,
   readPersonLimitFacts,
 } from "./services/person-limits";
@@ -12238,6 +12242,44 @@ export function createWebApp(
       administrator && isOsIsolationEnabled(process.env)
         ? personLimitsDoctorCheck(true, await readPersonLimitFacts())
         : null;
+    // Each linked person's Unix permissions against the folders given to
+    // them, and granted folders or homes open to every account (audit M11).
+    // Only stat and the system's account database, never anything run as the
+    // person; it names accounts and folders, so administrators only.
+    const unixWallLines =
+      administrator && isOsIsolationEnabled(process.env)
+        ? await (async () => {
+            try {
+              const wallState = await getFoundationState();
+              return unixWallDoctorChecks(
+                true,
+                unixWallPeople({
+                  users: listFoundationUsers(wallState.db),
+                  mappings: listOsMappings(wallState.db),
+                  grants: listScopedGrants(wallState.db),
+                  roots: wallState.roots,
+                  lookup: (username) => gatherOsAccountFacts(username, []),
+                }),
+              );
+            } catch (err) {
+              // The doctor's other lines must still come: this comparison is
+              // advice, and a failed read of an account or a folder is one
+              // warning, not a broken report.
+              logFailure("doctor", "the Unix-permission comparison failed", err);
+              const message =
+                "granted folders could not be compared with Unix permissions this time; the server's journal has the reason";
+              return [
+                {
+                  id: "unix-wall",
+                  status: "warning" as const,
+                  message,
+                  raw: `WARNING: ${message}`,
+                  source: "config" as const,
+                },
+              ];
+            }
+          })()
+        : [];
     const report = await runOnboardingDoctor({
       runtime: getBoundRuntime(),
       tmuxSocketPath: TMUX_BACKEND ? TMUX_SOCKET_PATH : undefined,
@@ -12254,6 +12296,7 @@ export function createWebApp(
         ...(linkedRootLine ? [linkedRootLine] : []),
         ...untrustedLinkLines,
         ...(personLimitsLine ? [personLimitsLine] : []),
+        ...unixWallLines,
         ...(noNewPrivilegesLine ? [noNewPrivilegesLine] : []),
       ],
       profile: c.req.query("profile"),

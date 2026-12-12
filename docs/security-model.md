@@ -450,7 +450,9 @@ the person's own programs; it does not limit what a person's own account can rea
 folders DeckTerm gave them (§8.1); and it does not survive a reboot of the machine (§9.4). How
 much memory, CPU time and processes one person may take is bounded per person (§9.8). The
 administrator keeps groups and shared folders in line with the grants: give shared project
-folders a group of their own, and never make a home writable by its group.
+folders a group of their own, and never make a home writable by its group. The checklist, and the
+Setup doctor lines that show where grants and permissions disagree, are in
+`docs/install-dedicated-server.md`, section 7, "Before the first colleague".
 
 ### 9.2 Account statuses
 
