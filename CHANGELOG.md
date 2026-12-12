@@ -56,6 +56,7 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 - Typing in the toolbar's folder field no longer saves each keystroke as the default folder; the folder is saved when you confirm it.
 - A program that reports its folder with a malformed escape no longer stops that terminal's output.
 - The git panel works when its folder is a subfolder of the repository: staging, unstaging, discarding, the diff, opening a file and resolving a merge conflict reach the file git listed.
+- The git panel works when its folder is a subfolder of the repository and the repository's top folder lies inside the folder you have access to: staging, unstaging, discarding, the diff, opening a file and resolving a merge conflict reach the file git listed. With per-user isolation on, this needs the root helper of this release (run `scripts/broker/install-broker.sh` again as root); with an older one the panel in a subfolder behaves as before.
 - One failed restore, move to Trash or permanent delete no longer leaves the item stuck and the whole Trash of that folder unreadable: the item stays listed with the reason it failed.
 
 ### Security

@@ -303,11 +303,13 @@ function gitStatusFilePath(panelCwd, statusPath, root) {
 }
 
 // The repository's top folder a status answer offers for gitStatusFilePath():
-// its `root`, unless the server says that folder is not inside the granted
-// root (`rootInGrant: false`); then the page keeps joining to its own folder.
+// its `root`, only when the server says that folder lies inside the granted
+// root (`rootInGrant: true`). An older server sends `root` without the flag
+// and does not run git from the top folder, so the page keeps joining to its
+// own folder then, and whenever the flag is not true.
 function gitStatusRoot(status) {
   if (!status || typeof status.root !== "string" || !status.root) return null;
-  if (status.rootInGrant === false) return null;
+  if (status.rootInGrant !== true) return null;
   return status.root;
 }
 

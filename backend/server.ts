@@ -424,7 +424,7 @@ import {
   bashIntegrationRcPath,
   buildBashIntegrationRcContents,
 } from "./shell-integration";
-import { gitTopReldir, hardenGitInvocation } from "./git-readonly";
+import { decideGitTop, hardenGitInvocation } from "./git-readonly";
 import {
   TMUX_REATTACH_BACKOFF_MS,
   planTmuxReattach,
@@ -14152,23 +14152,22 @@ export function createWebApp(
 
   // The Git panel lists paths as `git status` prints them: from the
   // repository's top folder, wherever git runs. Its stage, unstage, discard
-  // and diff calls send those paths back, so they run from that top folder
-  // too; from a subfolder git would read them as <subfolder>/<path>. The
-  // top folder is used only when gitTopReldir() finds it a clean folder
-  // inside the granted root (under isolation the root helper never looks
-  // above it); otherwise the call stays in the folder it was asked for.
+  // and diff calls send those paths back, so they are started in that top
+  // folder too; from a subfolder git would read them as <subfolder>/<path>.
+  // decideGitTop() (git-readonly.ts) makes the decision, the same one the
+  // status route reports as `rootInGrant`, so the page and the server cannot
+  // disagree. It decides only the folder git is STARTED in, which stays
+  // inside the granted root; otherwise, or when a call fails or an older root
+  // helper refuses it, the call starts in the folder it was asked for, as
+  // before. Git itself still follows the repository's own configuration (a
+  // .git file or core.worktree that points elsewhere), as it did before this
+  // change: under per-user isolation that is bounded by the person's own
+  // account; without isolation it is not bounded at all, the stated limit of
+  // running everyone as one account. From the granted root itself the folder
+  // cannot move inside the root, so no call is made.
   async function gitCwdAtTop(git: GitCwd): Promise<GitCwd> {
     if (!git.reldir) return git;
-    let top = "";
-    try {
-      const res = await runGit(git, ["rev-parse", "--show-toplevel"]);
-      if (!res.ok) return git;
-      top = res.output.replace(/\n$/, "");
-    } catch {
-      return git;
-    }
-    const reldir = gitTopReldir(git.root, top);
-    return reldir === null ? git : { ...git, reldir };
+    return (await decideGitTop(git, (at, args) => runGit(at, args))).start;
   }
 
   // Shared runner for git child processes. Legacy: direct spawn with
@@ -14654,17 +14653,28 @@ export function createWebApp(
       // Absolute repo toplevel — lets callers (e.g. the explorer decorations)
       // map porcelain paths (repo-relative) to absolute paths. Best-effort:
       // null if the lookup fails, never breaks the status response.
+      // rootInGrant: the panel's path calls really start in that top folder
+      // (decideGitTop, the decision gitCwdAtTop() uses), so the page joins
+      // status paths to `root` only then.
       let root: string | null = null;
+      let rootInGrant = false;
       try {
-        const rootRes = await runGit(g.git, ["rev-parse", "--show-toplevel"]);
-        if (rootRes.code === 0) root = rootRes.output.trim() || null;
+        const decision = await decideGitTop(g.git, (at, args) =>
+          runGit(at, args),
+        );
+        root = decision.top;
+        rootInGrant = decision.fromTop;
+        if (root === null) {
+          // A root helper older than this release refuses the two-line form:
+          // read the top folder alone, as before, for the explorer colours.
+          const rootRes = await runGit(g.git, ["rev-parse", "--show-toplevel"]);
+          if (rootRes.code === 0) root = rootRes.output.trim() || null;
+        }
       } catch {
         root = null;
+        rootInGrant = false;
       }
 
-      // rootInGrant: the page joins status paths to `root` only when it is
-      // a folder inside the granted root, the rule gitCwdAtTop() follows.
-      const rootInGrant = root !== null && gitTopReldir(g.git.root, root) !== null;
       return c.json({
         branch,
         upstream,

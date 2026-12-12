@@ -1236,3 +1236,111 @@ test("from a subfolder, the resolve flow reads, writes and stages the file statu
   );
   expect(await readFile(abs, "utf8")).toBe("resolved\n");
 });
+
+// A repository's own configuration can make git name a top folder that
+// belongs to another repository: here /outer is a repository, and inside it
+// /outer/p/.git has core.worktree=/outer. From /outer/p/sub git answers
+// /outer as the top folder, but git started in /outer finds /outer/.git.
+// The panel's calls must never act on that other repository.
+test("from a subfolder, a top folder that belongs to another repository is not used", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const outer = join(allowedRoot, "nested-outer");
+  await git(allowedRoot, "init", "-b", "main", "nested-outer");
+  await git(outer, "config", "user.email", "test@deckterm.local");
+  await git(outer, "config", "user.name", "DeckTerm Test");
+  await git(outer, "init", "-b", "main", "p");
+  await git(join(outer, "p"), "config", "core.worktree", outer);
+  await git(join(outer, "p"), "config", "user.email", "test@deckterm.local");
+  await git(join(outer, "p"), "config", "user.name", "DeckTerm Test");
+  const sub = join(outer, "p", "sub");
+  await mkdir(sub);
+  await writeFile(join(outer, "f.txt"), "base\n");
+  // Outer repository: committed, then a staged change.
+  await git(outer, "add", "f.txt");
+  await git(outer, "commit", "-m", "outer base");
+  // Inner repository (work tree /outer): the same file name, also committed.
+  await git(sub, "add", "--", join(outer, "f.txt"));
+  await git(sub, "commit", "-m", "inner base");
+  await writeFile(join(outer, "f.txt"), "staged\n");
+  await git(outer, "add", "f.txt");
+  await git(sub, "add", "--", join(outer, "f.txt"));
+  await writeFile(join(outer, "f.txt"), "working\n");
+
+  const outerState = async () => ({
+    status: await git(outer, "status", "--porcelain"),
+    staged: await git(outer, "diff", "--cached"),
+    content: await readFile(join(outer, "f.txt"), "utf8"),
+  });
+  const before = await outerState();
+  expect(before.status).toContain("MM f.txt");
+
+  await post("/api/git/stage", { cwd: sub, paths: ["f.txt"] });
+  expect(await outerState()).toEqual(before);
+  await post("/api/git/unstage", { cwd: sub, paths: ["f.txt"] });
+  expect(await outerState()).toEqual(before);
+  await post("/api/git/discard", { cwd: sub, paths: ["f.txt"], confirm: true });
+  expect(await outerState()).toEqual(before);
+});
+
+// Pins what git 2.43 does: when core.worktree names a symbolic link inside
+// the granted root that points outside it, `rev-parse --show-toplevel` prints
+// the real folder outside, which the server refuses as a top folder. Whatever
+// git answers, the panel's calls must change nothing outside the root.
+test("from a subfolder, a work tree linked outside the granted root is left alone", async () => {
+  const { mkdir, readdir, symlink } = await import("node:fs/promises");
+  const home = process.env.HOME || "/tmp";
+  const outside = await mkdtemp(join(home, ".deckterm-gitactions-outside-"));
+  try {
+    const repo = join(allowedRoot, "linked-worktree");
+    await git(allowedRoot, "init", "-b", "main", "linked-worktree");
+    await git(repo, "config", "user.email", "test@deckterm.local");
+    await git(repo, "config", "user.name", "DeckTerm Test");
+    const link = join(allowedRoot, "linked-worktree-link");
+    await symlink(outside, link);
+    await git(repo, "config", "core.worktree", link);
+    const sub = join(repo, "sub");
+    await mkdir(sub);
+    await writeFile(join(outside, "f.txt"), "base\n");
+    await git(outside, "--git-dir", join(repo, ".git"), "add", "f.txt");
+    await git(outside, "--git-dir", join(repo, ".git"), "commit", "-m", "base");
+    await writeFile(join(outside, "f.txt"), "changed\n");
+    await writeFile(join(outside, "new.txt"), "untracked\n");
+
+    const outsideState = async () => ({
+      listing: (await readdir(outside)).sort(),
+      f: await readFile(join(outside, "f.txt"), "utf8"),
+      fresh: await readFile(join(outside, "new.txt"), "utf8"),
+    });
+    const before = await outsideState();
+
+    await post("/api/git/stage", { cwd: sub, paths: ["f.txt", "new.txt"] });
+    expect(await outsideState()).toEqual(before);
+    await post("/api/git/discard", {
+      cwd: sub,
+      paths: ["f.txt", "new.txt"],
+      confirm: true,
+    });
+    expect(await outsideState()).toEqual(before);
+  } finally {
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test("status from a subfolder says the top folder is not used when it belongs to another repository", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const outer = join(allowedRoot, "nested-status-outer");
+  await git(allowedRoot, "init", "-b", "main", "nested-status-outer");
+  await git(outer, "init", "-b", "main", "p");
+  await git(join(outer, "p"), "config", "core.worktree", outer);
+  const sub = join(outer, "p", "sub");
+  await mkdir(sub);
+  const res = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/git/status?cwd=${encodeURIComponent(sub)}`,
+    ),
+  );
+  expect(res.status).toBe(200);
+  const data = (await res.json()) as any;
+  expect(data.root).toBe((await git(sub, "rev-parse", "--show-toplevel")).trim());
+  expect(data.rootInGrant).toBe(false);
+});

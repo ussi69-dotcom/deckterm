@@ -1103,8 +1103,15 @@ def build_git_argv(git_path, operands):
             die("git status requires --porcelain")
         return out(argv)
     if sub == "rev-parse":
-        if rest == ["--show-toplevel"]:
-            return out(["rev-parse", "--show-toplevel"])
+        # Three fixed forms, rebuilt from constants: the top folder alone, the
+        # top folder with the git directory (the panel's same-repository
+        # check), and the git directory alone. No operand, no other flag, no
+        # other order.
+        for form in (["--show-toplevel"],
+                     ["--show-toplevel", "--absolute-git-dir"],
+                     ["--absolute-git-dir"]):
+            if rest == form:
+                return out(["rev-parse"] + list(form))
         die("git rev-parse form not allowed: %r" % rest)
     if sub == "diff":
         # --no-ext-diff/--no-textconv kill repo-local external diff/textconv
