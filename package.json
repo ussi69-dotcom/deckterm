@@ -20,6 +20,7 @@
     "test:e2e": "cd tests && PW_BASE_URL=${PW_BASE_URL:-http://localhost:4174} npx playwright test --workers=1",
     "test:all": "bun run test:push && bun run test:unit && bun run test:e2e",
     "typecheck": "tsc --noEmit",
+    "typecheck:scripts": "tsc --noEmit -p tsconfig.scripts.json",
     "build": "bun build ./backend/index.ts --target=bun --outdir=/tmp/deckterm-build",
     "assets:build": "bun run scripts/build-assets.ts",
     "assets:check": "bun run scripts/build-assets.ts --check",
