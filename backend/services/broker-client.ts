@@ -186,6 +186,9 @@ export async function readLimited(
       const total = used + value.byteLength;
       if (total > maxBytes) {
         onOver();
+        // Stop this source here too: a caller whose `onOver` does not run
+        // the `cancels` must not leave it producing.
+        reader.cancel().catch(() => {});
         return null;
       }
       if (total > buffer.length) {
@@ -281,9 +284,14 @@ export async function brokerExec(
     markTooLarge();
   };
   try {
+    // With a limit on either stream, both are read through the loop that
+    // can be stopped: a stream without a limit of its own must still end
+    // when the other one goes over.
+    const bound = (limit: number | undefined) =>
+      limited ? (limit ?? Number.POSITIVE_INFINITY) : undefined;
     const read = Promise.all([
-      readLimited(proc.stdout, limits.maxStdoutBytes, stop, cancels),
-      readLimited(proc.stderr, limits.maxStderrBytes, stop, cancels),
+      readLimited(proc.stdout, bound(limits.maxStdoutBytes), stop, cancels),
+      readLimited(proc.stderr, bound(limits.maxStderrBytes), stop, cancels),
       proc.exited,
     ]);
     const done = await Promise.race([read, overLimit]);

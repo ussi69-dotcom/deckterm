@@ -60,9 +60,13 @@ beforeAll(() => {
 });
 
 afterAll(() => {
-  // A stand-in still running after a failed case is ended here.
+  // A stand-in still running after a failed case is ended here. Only a
+  // process that still runs the stand-in is touched: a recorded pid may have
+  // been given to an unrelated process since.
   for (const pid of existsSync(join(root, "pid")) ? standInPids() : []) {
     try {
+      const cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf8");
+      if (!cmdline.includes(brokerPath)) continue;
       process.kill(Number(pid), "SIGKILL");
     } catch {
       // already gone
@@ -208,6 +212,46 @@ describe("round 3", () => {
     });
     expect(await readLimited(split, Buffer.byteLength(accented), () => over++)).toBe(accented);
   });
+
+  test("a read that goes over stops its own source, whatever the caller's callback does", async () => {
+    let cancelled = false;
+    const endless = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(1024));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    expect(await readLimited(endless, 4096, () => {})).toBeNull();
+    await Bun.sleep(10);
+    expect(cancelled).toBe(true);
+  });
+
+  test("with a limit on one stream only, going over still ends the call and the broker; a read without a limit of its own ends when it is stopped", async () => {
+    // The stand-in ignores SIGTERM and prints to stdout forever; its stderr
+    // stays open and silent. Only stdout has a limit.
+    process.env.STANDIN_MODE = "stubborn-print";
+    try {
+      const started = Date.now();
+      const res = await brokerExec(request(0), env(), 20_000, {
+        maxStdoutBytes: 64 * 1024,
+      });
+      expect(res).toEqual({ code: BROKER_OUTPUT_TOO_LARGE, stdout: "", stderr: "" });
+      expect(Date.now() - started).toBeLessThan(1_000);
+      expect(await waitGone(3_500)).toBe(true);
+    } finally {
+      delete process.env.STANDIN_MODE;
+    }
+    // The unlimited read itself: it ends when the stop runs, not when the
+    // source does.
+    const cancels: Array<() => void> = [];
+    const silent = new ReadableStream<Uint8Array>({ start() {} });
+    const pending = readLimited(silent, Number.POSITIVE_INFINITY, () => {}, cancels);
+    expect(cancels.length).toBe(1);
+    cancels[0]!();
+    expect(await pending).toBe("");
+  }, 15_000);
 
   test("the brokered backend reads the history capture up to 16 MiB, the visible screen up to 1 MiB, everything else up to 256 KiB", async () => {
     expect(BROKERED_CAPTURE_MAX_BYTES).toBe(16 * 1024 * 1024);
