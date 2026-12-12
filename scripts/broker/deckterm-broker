@@ -679,15 +679,20 @@ def build_tmux_subcmd_argv(sub, operands, pw, cwd, cols, rows):
     if sub == "set-option":
         # Only the fixed presentation toggle DeckTerm needs — never a
         # command-bearing option (default-command, hooks, …).
-        f = _t_flags(operands, bool_flags=set(), value_flags={"-t": _t_name})
-        rest = [t for t in operands if t not in ("-t", f.get("-t"))]
-        if "-t" not in f or len(rest) != 2:
+        # Exactly `-t <name> status on|off`, in that order. (The flag parser
+        # used before refused the bare `status` operand, so even this toggle
+        # was never accepted.) The rebuilt argv is constants plus the
+        # validated name.
+        if len(operands) != 4 or operands[0] != "-t" or operands[2] != "status":
             die("set-option only supports: -t <name> status on|off")
-        option, value = rest[0], rest[1]
-        if option != "status" or value not in ("on", "off"):
-            die("set-option only supports: status on|off (got %r %r)"
-                % (option, value))
-        return ["set-option", "-t", f["-t"], "status", value]
+        name = _t_name(operands[1])
+        if operands[3] == "on":
+            value = "on"
+        elif operands[3] == "off":
+            value = "off"
+        else:
+            die("set-option only supports: status on|off (got %r)" % operands[3])
+        return ["set-option", "-t", name, "status", value]
     if sub == "display-message":
         # Protocol 3: exactly `-t <name> -p <format>`, and the format must be
         # one of DISPLAY_MESSAGE_FORMATS, compared as a whole string. Nothing

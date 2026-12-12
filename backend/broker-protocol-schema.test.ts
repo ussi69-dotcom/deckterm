@@ -702,3 +702,82 @@ describe("a tmux argument that ends in a semicolon is refused before anything st
     expect(SOURCE.match(/\brefuse_tmux_semicolon_values\(/g)).toHaveLength(2);
   });
 });
+
+describe("set-option: exactly the status toggle the backend sends", () => {
+  const SESSION = "deckterm_ptest_abc12345-0000-0000-0000-000000000000";
+  const tmuxCase = (operands: string[]) => ({ kind: "tmux", sub: "set-option", operands });
+
+  test("set-option -t <name> status on|off is accepted and rebuilt from constants", () => {
+    const [off, on] = runCases([
+      tmuxCase(["-t", SESSION, "status", "off"]),
+      tmuxCase(["-t", SESSION, "status", "on"]),
+    ]);
+    expect(off!.error).toBeNull();
+    expect(off!.code).toBeNull();
+    expect(off!.value).toEqual(["set-option", "-t", SESSION, "status", "off"]);
+    expect(on!.error).toBeNull();
+    expect(on!.code).toBeNull();
+    expect(on!.value).toEqual(["set-option", "-t", SESSION, "status", "on"]);
+  });
+
+  test("everything else about set-option stays refused, and a value ending in ';' is refused first", () => {
+    const shapes: string[][] = [
+      ["-t", SESSION, "history-limit", "50000"],
+      ["-t", SESSION, "default-command", "id"],
+      ["-t", SESSION, "status-right", "#(id)"],
+      ["-t", SESSION, "mouse", "off"],
+      ["-t", SESSION, "status", "2"],
+      ["-t", SESSION, "status", "OFF"],
+      ["-t", SESSION, "status", "off "],
+      ["-t", SESSION, "status", ""],
+      ["-g", "status", "off"],
+      ["-s", "status", "off"],
+      ["-g", "-t", SESSION, "status", "off"],
+      ["-t", SESSION, "-g", "status", "off"],
+      ["-s", "-t", SESSION, "status", "off"],
+      ["-t", SESSION, "status", "off", "extra"],
+      ["-t", SESSION, "status", "off", "-g"],
+      ["-t", SESSION, "status"],
+      ["-t", SESSION],
+      ["status", "off"],
+      ["status", "off", "-t", SESSION],
+      ["-t", SESSION, "-t", SESSION, "status", "off"],
+      ["-t", "alice", "status", "off"],
+      ["-t", SESSION + ":0", "status", "off"],
+      [],
+    ];
+    const results = runCases(shapes.map(tmuxCase));
+    for (const [i, r] of results.entries()) {
+      expect({ operands: shapes[i], code: r.code, error: r.error }).toEqual({
+        operands: shapes[i],
+        code: 71,
+        error: null,
+      });
+    }
+    // The semicolon rule runs before the request is even parsed.
+    const base = [
+      "exec", "--session", SESSION, "--username", "alice", "--uid", "1003",
+      "--gid", "1003", "--profile", "tmux",
+    ];
+    const [valueSemi, cwdSemi, good] = runCases([
+      { kind: "spawn", server_up: true, argv: [...base, "--cwd", "/tmp", "--", "set-option", "-t", SESSION, "status", "off;"] },
+      { kind: "spawn", server_up: true, argv: [...base, "--cwd", "/tmp/work;", "--", "set-option", "-t", SESSION, "status", "off"] },
+      { kind: "spawn", server_up: true, argv: [...base, "--cwd", "/tmp/a;b", "--", "set-option", "-t", SESSION, "status", "off"] },
+    ]);
+    for (const r of [valueSemi!, cwdSemi!]) {
+      expect(r.code).toBe(71);
+      expect(r.stderr).toContain("tmux_arg_semicolon");
+    }
+    expect(good!.error).toBeNull();
+    expect(good!.argv).toEqual([
+      "/usr/bin/tmux",
+      "-S",
+      "/home/alice/.deckterm/tmux/deckterm_deckterm-test.sock",
+      "set-option",
+      "-t",
+      SESSION,
+      "status",
+      "off",
+    ]);
+  });
+});
