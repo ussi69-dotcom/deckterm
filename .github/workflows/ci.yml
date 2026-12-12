@@ -35,7 +35,12 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install -y tmux
+        # One package source on the runner that fails to refresh must not fail
+        # the job; the install and the version line below still prove tmux.
+        run: |
+          sudo apt-get update || echo "::warning::apt-get update failed; installing from the package lists the runner already has"
+          sudo apt-get install -y tmux
+          tmux -V
 
       - name: Type check
         run: bun run typecheck
@@ -143,7 +148,12 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install -y tmux
+        # One package source on the runner that fails to refresh must not fail
+        # the job; the install and the version line below still prove tmux.
+        run: |
+          sudo apt-get update || echo "::warning::apt-get update failed; installing from the package lists the runner already has"
+          sudo apt-get install -y tmux
+          tmux -V
 
       - name: Run Alice/Bob adversarial isolation e2e
         run: ./scripts/isolation-e2e/run.sh
