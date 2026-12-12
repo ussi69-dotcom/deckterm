@@ -268,7 +268,12 @@ isolation (or deny). Specific 1.0 scoping:
   person's own word and decides only that person's own rows (a replaced server is never adopted, a
   renamed session is ended). The check is one moment: a person who renames their own sessions right
   after it can make their own row show another of their own sessions, exactly as they can on a
-  running server; it never reaches another person's row. A reboot ends every session (the scopes do not survive it); run only
+  running server; it never reaches another person's row. The same holds when the connection to a
+  terminal dies and DeckTerm asks whether the session still exists: a person who swaps their own
+  server in the moment between the root helper's proof and the session list can make their own
+  session look gone. Its row then ends while the shell keeps running in their own scope, which
+  gives them nothing they could not do by ending the session themselves; taking a person's access
+  away stops their whole scope whatever the rows say. A reboot ends every session (the scopes do not survive it); run only
   one isolation-mode DeckTerm per machine, because scope names are per account, not per instance.
 
 ### 8.2 Current reversible-file-delete boundary
