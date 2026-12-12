@@ -27,7 +27,12 @@ import {
   StartupConfigError,
   validateStartupConfig,
 } from "./startup-config";
-import { checkOidcAtStartup, oidcSignInRequested } from "./services/oidc-config";
+import {
+  checkOidcAtStartup,
+  oidcSignInRequested,
+  validateOidcConfig,
+  type OidcConfig,
+} from "./services/oidc-config";
 import {
   browserRequestAllowed,
   configuredBrowserBoundary,
@@ -238,6 +243,7 @@ import {
   grantScopedCapability,
   hasScopedGrant,
   IdentityConflictError,
+  InvalidIdentityError,
   initializeFoundationState,
   isBootstrapComplete,
   listFoundationUsers,
@@ -357,6 +363,7 @@ import {
   getE2ERunIdFromActorId,
   resolveActorFromAccessPayload,
   isEdgeProtectedTunnelMode,
+  oidcSubjectFromObjectId,
   type DeckTermActor,
 } from "./services/foundation-actors";
 import {
@@ -1906,6 +1913,30 @@ function teamGuardRefuses(
     action,
     targetIsOwner,
   }).allowed;
+}
+
+/**
+ * Company sign-in (slice O4): the validated OIDC configuration while this
+ * server is in OIDC mode (sign-in requested and its configuration valid,
+ * as slice O1 defines it), otherwise null. Start-up sets it from the start-up
+ * check; until slice O5 ships the sign-in routes that check refuses every
+ * OIDC start, so a running server keeps null and nothing here changes for it.
+ */
+let oidcSignInConfig: OidcConfig | null = null;
+
+/**
+ * Validates the company sign-in settings in `env` and holds the result as
+ * this server's OIDC mode (null when sign-in is not requested or a setting is
+ * wrong). Exported so the tests can enter OIDC mode without binding a port;
+ * start-up uses checkOidcAtStartup instead, which adds the readiness refusal.
+ */
+export async function loadOidcSignInConfig(
+  env: Record<string, string | undefined> = process.env,
+): Promise<OidcConfig | null> {
+  oidcSignInConfig = oidcSignInRequested(env)
+    ? (await validateOidcConfig(env)).config
+    : null;
+  return oidcSignInConfig;
 }
 
 /**
@@ -7341,7 +7372,10 @@ export function createWebApp() {
   });
 
   app.post("/api/bootstrap", async (c) => {
-    const { ownerId, ownerEmail, ownerSource } = getCurrentUser(c);
+    const actor = getCurrentActor(c);
+    const ownerId = actor.id;
+    const ownerEmail = actor.email;
+    const ownerSource = actor.source;
     const body = await readJsonObjectBody(c.req);
     const state = await getFoundationState();
     const result = await bootstrapFirstAdmin({
@@ -7353,6 +7387,20 @@ export function createWebApp() {
       authIdentity:
         ownerSource === "cloudflare_access"
           ? { provider: "cloudflare_access", providerSubject: ownerId }
+          : null,
+      // Company sign-in (slice O4): the triple and row id of the signed-in
+      // person's pre-bootstrap session, and the current configuration
+      // fingerprint. Only an "oidc" actor carries them, and only the
+      // server-side session makes such an actor (slice O5). An empty session
+      // id or fingerprint is refused by bootstrapFirstAdmin.
+      oidcIdentity:
+        ownerSource === "oidc" && actor.issuer && actor.subject
+          ? {
+              issuer: actor.issuer,
+              subject: actor.subject,
+              sessionId: actor.sessionId ?? "",
+              fingerprint: oidcSignInConfig?.fingerprint ?? "",
+            }
           : null,
       env: process.env,
     });
@@ -7464,6 +7512,19 @@ export function createWebApp() {
         ? body.displayName.trim()
         : null;
 
+    // Company sign-in (slice O4, design 6.3): in OIDC mode a person is added
+    // by their Entra object ID. The issuer is the configured one, never the
+    // request's; the object ID is stored as "oid:<lower-case GUID>"; the
+    // e-mail and display name are display only.
+    const oidcConfig = provider === "oidc" ? oidcSignInConfig : null;
+    const objectId =
+      oidcConfig && typeof body.objectId === "string"
+        ? body.objectId.trim()
+        : "";
+    const auditIdentity = oidcConfig
+      ? { provider, issuer: oidcConfig.issuer, objectId: objectId.slice(0, 64) }
+      : { provider, issuer, subject };
+
     const deny = (reason: string, status: 400 | 409 = 400) => {
       writeAuditEvent(state.db, {
         actorUserId: gate.ownerId,
@@ -7472,26 +7533,42 @@ export function createWebApp() {
         resourceId: null,
         decision: "deny",
         reason,
-        data: { provider, issuer, subject, role: body.role },
+        data: { ...auditIdentity, role: body.role },
       });
       return c.json({ error: reason, reason }, status);
     };
 
-    // Provider 'oidc' is rejected until C1 wires real OIDC identity
-    // resolution; any other non-cloudflare_access provider is rejected the
-    // same way (Codex #11).
-    if (provider !== "cloudflare_access") {
-      return deny("provider_not_supported");
-    }
-    if (!subject) {
-      return deny("subject_required");
-    }
-    const configuredIssuer = process.env.CF_ACCESS_TEAM_NAME?.trim() || "";
-    if (!configuredIssuer) {
-      return deny("issuer_not_configured");
-    }
-    if (!issuer || issuer !== configuredIssuer) {
-      return deny("issuer_mismatch");
+    let invite: { provider: string; issuer: string; subject: string };
+    if (oidcConfig) {
+      if (!objectId) {
+        return deny("object_id_required");
+      }
+      const oidcSubject = oidcSubjectFromObjectId(objectId);
+      if (!oidcSubject) {
+        return deny("object_id_invalid");
+      }
+      invite = {
+        provider: "oidc",
+        issuer: oidcConfig.issuer,
+        subject: oidcSubject,
+      };
+    } else {
+      // Outside OIDC mode provider 'oidc' is rejected as before; any other
+      // non-cloudflare_access provider is rejected the same way (Codex #11).
+      if (provider !== "cloudflare_access") {
+        return deny("provider_not_supported");
+      }
+      if (!subject) {
+        return deny("subject_required");
+      }
+      const configuredIssuer = process.env.CF_ACCESS_TEAM_NAME?.trim() || "";
+      if (!configuredIssuer) {
+        return deny("issuer_not_configured");
+      }
+      if (!issuer || issuer !== configuredIssuer) {
+        return deny("issuer_mismatch");
+      }
+      invite = { provider, issuer, subject };
     }
     if (!requestedRole) {
       return deny("invalid_role");
@@ -7503,9 +7580,7 @@ export function createWebApp() {
     try {
       const created = state.db.transaction(() => {
         const { user } = createInvitedUser(state.db, {
-          provider,
-          issuer,
-          subject,
+          ...invite,
           email,
           displayName,
           role: requestedRole,
@@ -7517,7 +7592,7 @@ export function createWebApp() {
           resourceId: user.id,
           decision: "allow",
           reason: "ok",
-          data: { provider, issuer, subject, role: requestedRole },
+          data: { ...invite, role: requestedRole },
         });
         return user;
       })();
@@ -7525,6 +7600,9 @@ export function createWebApp() {
     } catch (err) {
       if (err instanceof IdentityConflictError) {
         return deny("identity_exists", 409);
+      }
+      if (err instanceof InvalidIdentityError) {
+        return deny("identity_invalid");
       }
       throw err;
     }
@@ -13293,7 +13371,9 @@ async function startOwnedWebServer(
   // before the foundation state is opened. Until the sign-in routes exist
   // (OIDC_SIGN_IN_READY) even a correct OIDC configuration refuses here.
   if (oidcSignInRequested(startupEnv)) {
-    configProblems.push(...(await checkOidcAtStartup(startupEnv)).problems);
+    const oidcCheck = await checkOidcAtStartup(startupEnv);
+    configProblems.push(...oidcCheck.problems);
+    oidcSignInConfig = oidcCheck.config;
   }
   const configWarnings = configProblems.filter((p) => p.level === "warning");
   if (configWarnings.length > 0)

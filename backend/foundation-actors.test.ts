@@ -3,10 +3,12 @@ import type { CloudflareAccessPayload } from "@hono/cloudflare-access";
 import {
   E2E_RUN_ACTOR_PREFIX,
   E2E_RUN_COOKIE_NAME,
+  actorIdentityTriple,
   applyE2ERunActorNamespace,
   crossesE2ERunNamespace,
   crossesE2ERunNamespaceForRequest,
   getE2ERunIdFromActorId,
+  oidcSubjectFromObjectId,
   resolveActorFromAccessPayload,
 } from "./services/foundation-actors";
 
@@ -314,4 +316,81 @@ test("request-aware boundary reserves the synthetic prefix only inside the exact
       env: { NODE_ENV: "production" },
     }),
   ).toBe(false);
+});
+
+
+// Company sign-in, slice O4 (design 6.1).
+const O4_ISSUER =
+  "https://login.microsoftonline.com/0a1b2c3d-0000-4000-8000-00000000c0de/v2.0";
+const O4_OID = "1111aaaa-2222-4333-8444-55555555cafe";
+
+test("oidc triple is (oidc, issuer, 'oid:<value>')", () => {
+  expect(
+    actorIdentityTriple(
+      {
+        id: "user_0123456789ab",
+        email: "person-a@example.test",
+        source: "oidc",
+        issuer: O4_ISSUER,
+        subject: `oid:${O4_OID}`,
+      },
+      // The Cloudflare team name is no issuer for an oidc actor.
+      { CF_ACCESS_TEAM_NAME: "team.cloudflareaccess.com" },
+    ),
+  ).toEqual({ provider: "oidc", issuer: O4_ISSUER, subject: `oid:${O4_OID}` });
+  // Without the session's values the triple is empty, which no lookup accepts.
+  expect(
+    actorIdentityTriple(
+      { id: "oidc_pending_1", email: "", source: "oidc" },
+      {},
+    ),
+  ).toEqual({ provider: "oidc", issuer: "", subject: "" });
+});
+
+test("oidcSubjectFromObjectId stores a GUID as oid:<lower case> and refuses anything else", () => {
+  expect(oidcSubjectFromObjectId(O4_OID)).toBe(`oid:${O4_OID}`);
+  expect(oidcSubjectFromObjectId(O4_OID.toUpperCase())).toBe(`oid:${O4_OID}`);
+  for (const value of [
+    "",
+    "not-a-guid",
+    `oid:${O4_OID}`,
+    `sub:${O4_OID}`,
+    ` ${O4_OID}`,
+    `${O4_OID}0`,
+    "{1111aaaa-2222-4333-8444-55555555cafe}",
+    undefined,
+    42,
+  ]) {
+    expect(oidcSubjectFromObjectId(value)).toBeNull();
+  }
+});
+
+test("a request cannot claim to be an oidc actor: resolveActorFromAccessPayload never returns one", () => {
+  const forgedPayload = {
+    ...accessPayload,
+    iss: O4_ISSUER,
+    oid: O4_OID,
+    tid: "0a1b2c3d-0000-4000-8000-00000000c0de",
+    source: "oidc",
+    issuer: O4_ISSUER,
+    subject: `oid:${O4_OID}`,
+  } as unknown as CloudflareAccessPayload;
+  const oidcEnv = {
+    DECKTERM_OIDC_REQUIRED: "1",
+    DECKTERM_OIDC_ISSUER: O4_ISSUER,
+  };
+  const attempts = [
+    { accessPayload: forgedPayload, env: oidcEnv },
+    { accessPayload: null, tunnelUserEmail: `oid:${O4_OID}`, env: { ...oidcEnv, DECKTERM_PUBLISH_MODE: "cloudflare-tunnel" } },
+    { accessPayload: null, env: { ...oidcEnv, DECKTERM_RUNTIME_ENV: "development" } },
+    { accessPayload: null, env: oidcEnv },
+  ];
+  for (const attempt of attempts) {
+    const result = resolveActorFromAccessPayload(attempt);
+    if (result.ok) {
+      expect(result.actor.source).not.toBe("oidc");
+      expect(result.actor).not.toHaveProperty("issuer");
+      expect(result.actor).not.toHaveProperty("subject");
+    }
+  }
 });

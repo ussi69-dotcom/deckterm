@@ -14,6 +14,8 @@ import {
 import {
   authorizeTerminalSessionAccess,
   getRouteCapability,
+  isTrustedActorSourceForIsolation,
+  resolveExecutionContext,
   roleImpliesCapability,
 } from "./services/foundation-authorization";
 
@@ -730,4 +732,52 @@ test("initializeFoundationState no longer regrants: a pre-seeded admin user with
     }),
   ).toBe(false);
   state2.db.close();
+});
+
+// Company sign-in, slice O4 (design 6.4): an oidc actor is server-verified
+// (DeckTerm checked the signed ID token itself and holds the session on the
+// server), so isolation may map it to a Unix account, as for Cloudflare
+// Access. The unverified sources stay refused.
+test("isTrustedActorSourceForIsolation trusts oidc next to cloudflare_access, and no other source", () => {
+  expect(isTrustedActorSourceForIsolation("oidc")).toBe(true);
+  expect(isTrustedActorSourceForIsolation("cloudflare_access")).toBe(true);
+  expect(isTrustedActorSourceForIsolation("cloudflare_tunnel")).toBe(false);
+  expect(isTrustedActorSourceForIsolation("tunnel_default")).toBe(false);
+  expect(isTrustedActorSourceForIsolation("legacy_dev")).toBe(false);
+});
+
+test("with isolation on, an oidc actor reaches the identity check instead of the trust refusal", async () => {
+  const stateDir = await createTempDir(".deckterm-o4-isolation-");
+  const state = await initializeFoundationState({
+    stateDir,
+    allowedFileRoots: [],
+    env: {},
+    now: new Date("2026-12-12T09:00:00Z"),
+  });
+  const env = {
+    DECKTERM_OS_ISOLATION: "1",
+    DECKTERM_OIDC_REQUIRED: "1",
+    DECKTERM_OIDC_ISSUER:
+      "https://login.microsoftonline.com/0a1b2c3d-0000-4000-8000-00000000c0de/v2.0",
+  };
+  // An unknown oidc person: trusted source, but no user and no mapping.
+  expect(
+    resolveExecutionContext(state.db, {
+      actor: {
+        id: "oidc_pending_1",
+        email: "person-a@example.test",
+        source: "oidc",
+        issuer: env.DECKTERM_OIDC_ISSUER,
+        subject: "oid:11111111-2222-4333-8444-555555555555",
+      },
+      env,
+    }),
+  ).toEqual({ kind: "deny", reason: "os_mapping_required" });
+  expect(
+    resolveExecutionContext(state.db, {
+      actor: { id: "tunnel", email: "tunnel", source: "tunnel_default" },
+      env,
+    }),
+  ).toEqual({ kind: "deny", reason: "actor_source_untrusted" });
+  state.db.close();
 });

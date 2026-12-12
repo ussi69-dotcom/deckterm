@@ -4,8 +4,53 @@ export type DeckTermActor = {
   id: string;
   email: string;
   source:
-    "cloudflare_access" | "cloudflare_tunnel" | "tunnel_default" | "legacy_dev";
+    | "cloudflare_access"
+    | "cloudflare_tunnel"
+    | "tunnel_default"
+    | "legacy_dev"
+    | "oidc";
+  /**
+   * Company sign-in only (source "oidc", design 6.1): the configured issuer
+   * and the subject "oid:<object id>" of the person's identity triple. Both
+   * come from the server-side session row (slice O5 builds the actor in
+   * getCurrentActor, slice O6 in the WebSocket upgrade); nothing in a request
+   * header, cookie or query sets them, and resolveActorFromAccessPayload
+   * never returns an "oidc" actor. Unset for every other source.
+   */
+  issuer?: string;
+  subject?: string;
+  /**
+   * Company sign-in only: the row id of the server-side session this request
+   * came through (slice O5 sets it from lookupSession's session.id in
+   * getCurrentActor, slice O6 in the WebSocket upgrade). Bootstrap is tied to
+   * this one session. Unset for every other source.
+   */
+  sessionId?: string;
 };
+
+/** The claim kind in an OIDC subject (design 6.1): version 1 uses Entra's
+ * object ID, so every OIDC subject is "oid:" + a lower-case GUID. */
+export const OIDC_OBJECT_ID_SUBJECT_PREFIX = "oid:";
+const OIDC_OBJECT_ID_SUBJECT =
+  /^oid:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const ANY_CASE_GUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** True only for "oid:" followed by a lower-case GUID. */
+export function isOidcObjectIdSubject(value: unknown): value is string {
+  return typeof value === "string" && OIDC_OBJECT_ID_SUBJECT.test(value);
+}
+
+/**
+ * The stored subject for an Entra object ID typed by a person (adding a
+ * colleague, design 6.3): a GUID in any case becomes "oid:" + the lower-case
+ * GUID. Anything else, including a value that already carries a prefix, is
+ * null.
+ */
+export function oidcSubjectFromObjectId(value: unknown): string | null {
+  if (typeof value !== "string" || !ANY_CASE_GUID.test(value)) return null;
+  return OIDC_OBJECT_ID_SUBJECT_PREFIX + value.toLowerCase();
+}
 
 export type ActorResolutionResult =
   | { ok: true; actor: DeckTermActor }
@@ -183,6 +228,8 @@ export function hasExplicitLegacyDevActorMode(
   );
 }
 
+// Never returns an "oidc" actor: company sign-in reads its person from the
+// server-side session (slice O5), not from anything this function is given.
 export function resolveActorFromAccessPayload({
   accessPayload,
   tunnelUserEmail,
@@ -264,6 +311,16 @@ export function actorIdentityTriple(
       return { provider: "cloudflare_tunnel", issuer: "", subject: "tunnel" };
     case "legacy_dev":
       return { provider: "legacy", issuer: "", subject: "anonymous" };
+    case "oidc":
+      // Company sign-in (design 6.1): the actor carries its own issuer and
+      // "oid:<object id>" subject, read from the session row. Passed through
+      // unchanged; resolveUserForActor accepts the triple only when the
+      // issuer is the configured one and the subject has the oid: form.
+      return {
+        provider: "oidc",
+        issuer: actor.issuer ?? "",
+        subject: actor.subject ?? "",
+      };
     default: {
       // Exhaustiveness guard: DeckTermActor["source"] is a closed union — if
       // a new source is ever added without updating this map, fail loudly
