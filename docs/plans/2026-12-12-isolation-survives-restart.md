@@ -527,3 +527,21 @@ does not change, because it runs with isolation off.
   are removed only at the next paste; the folder's mode is not tightened when the person made the folder
   themselves; a disable that lands while a paste is in flight does not stop that paste; the 10 MiB limit stays
   under isolation, where a file upload is capped at 2 MiB.
+- **Slice I12, 12 December 2026.** Built as written, with these differences. The one list of what does not work under
+  isolation is `backend/services/isolation-surfaces.ts`: tasks, network git (push, pull, fetch), operator views,
+  quick-open's file list and uploads over the root helper's 2 MiB limit, each with the reason its refusal sends. Both
+  deny functions accept only a surface of that list with their own reason (a type check, so a new refusal cannot
+  miss the list), the network-git refusal, the operator attach and the upload limit read their entry, and
+  `GET /api/foundation/status` answers it as `runtime.unavailableSurfaces` for everyone (empty with isolation off;
+  under `runtime` because the status keeps its top-level keys for people who are not the owner). The operator attach
+  now refuses through the unsupported deny (reason `os_isolation_unsupported`, counted and audited, was
+  `os_isolation_operator`), and the brokered upload refusal (still 413) names its surface and limit. The files
+  refusal inside the file-access check stays a backstop that no route reaches under isolation and is not listed.
+  The page keeps the list from the status answers it already fetches (no new request) and `web/access-denied.js`
+  has one sentence per surface. Buttons: Pull, Push and Fetch are disabled with the sentence as their hint (like
+  Pull without an upstream) and auto-fetch stops; the Tasks panel shows the sentence in its status line and asks the
+  server nothing, and the task badge stops polling; operator rows stay hidden (the server lists none) and a refused
+  attach shows the sentence in its toast; quick-open shows one row that explains, through a toast, instead of files
+  (a new line in `web/feature-guide.js`); an upload over the limit is explained through the explorer's own failure
+  notice before anything is sent. With isolation off nothing changes. Known limit: the diff preview of an untracked
+  file under isolation is still empty, without a sentence.

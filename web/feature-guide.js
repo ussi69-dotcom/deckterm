@@ -105,6 +105,9 @@
     "open-task-board-tab":
       "See every task as a board, from queued to done, in its own tab",
     "sign-out": ACTION_DESCRIPTIONS["sign-out"],
+    // Per-user isolation (slice I12): the row quick-open shows instead of files.
+    "quick-open-unavailable":
+      "Files cannot be listed here in this mode; choose it to read why and what to use instead",
   });
 
   // Short lines under a panel header or inside a sheet.

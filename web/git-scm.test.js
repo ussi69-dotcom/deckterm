@@ -201,6 +201,26 @@ test("gitSyncActions without an upstream disables Pull and offers Publish", () =
   );
 });
 
+// Per-user isolation (plan slice I12): when the status lists network git,
+// Pull, Push and Fetch are disabled with the plain sentence as their hint,
+// like Pull without an upstream. Without the option nothing changes.
+test("gitSyncActions with network git unavailable disables pull, push and fetch with the sentence as hint", () => {
+  const sentence = "Push, pull and fetch are not available here.";
+  const actions = gitSyncActions(
+    { upstream: "origin/main" },
+    { networkUnavailable: sentence },
+  );
+  for (const op of ["pull", "push", "fetch"]) {
+    const action = actions.find((a) => a.op === op);
+    expect(action.disabled).toBe(true);
+    expect(action.title).toBe(sentence);
+  }
+  expect(actions.find((a) => a.op === "stash").disabled).toBe(false);
+  expect(gitSyncActions({ upstream: "origin/main" }, {})).toEqual(
+    gitSyncActions({ upstream: "origin/main" }),
+  );
+});
+
 test("buildFileTree nests files under folders", () => {
   const root = buildFileTree([
     { path: "a/b/one.txt" },

@@ -342,6 +342,14 @@ import {
   type ExecutionContext,
 } from "./services/foundation-authorization";
 import {
+  ISOLATION_BACKSTOP_SURFACE,
+  ISOLATION_PENDING,
+  ISOLATION_UNSUPPORTED,
+  isolationSurface,
+  listUnavailableSurfaces,
+  type IsolationSurfaceWith,
+} from "./services/isolation-surfaces";
+import {
   decideNewPersonAllowed,
   isTrustedTeamDeclared,
   type TeamGuardAction,
@@ -429,6 +437,8 @@ import {
   gitStatusRoot,
   GIT_TOP_UNAVAILABLE_MESSAGE,
   GIT_TOP_UNAVAILABLE_REASON,
+  GIT_TOP_UNKNOWN_MESSAGE,
+  GIT_TOP_UNKNOWN_REASON,
   hardenGitInvocation,
 } from "./git-readonly";
 import {
@@ -6559,6 +6569,12 @@ async function getFoundationStatus(
         const bound = getBoundRuntime();
         return bound ? String(bound.port) : process.env.PORT || "4174";
       })(),
+      // Slice I12: what does not work in this mode, for everyone (each
+      // person's buttons read it); empty with per-user isolation off. The
+      // deny functions read the same list (services/isolation-surfaces.ts).
+      unavailableSurfaces: listUnavailableSurfaces(
+        isOsIsolationEnabled(process.env),
+      ),
     },
     auth: {
       // Company sign-in (slice O5a): the session row id stays on the server.
@@ -8953,7 +8969,11 @@ async function createOwnedTerminal({
  */
 async function denyIfOsIsolationPending(
   c: Parameters<typeof getCurrentActor>[0],
-  surface: string,
+  // Slice I12: a surface of the one list (services/isolation-surfaces.ts)
+  // that is refused as pending, or the never-listed files backstop.
+  surface:
+    | IsolationSurfaceWith<typeof ISOLATION_PENDING>
+    | typeof ISOLATION_BACKSTOP_SURFACE,
   requestId?: string | null,
 ): Promise<{ ok: false; status: 403; body: Record<string, unknown> } | null> {
   // Flag check FIRST so legacy mode never even resolves the actor — keeps the
@@ -8965,7 +8985,7 @@ async function denyIfOsIsolationPending(
     actorUserId: actor.id,
     actorSource: actor.source,
     surface,
-    reason: "os_isolation_pending",
+    reason: ISOLATION_PENDING,
     requestId: requestId ?? null,
   });
   // First occurrence + every 100th thereafter get a full audit row.
@@ -8976,7 +8996,7 @@ async function denyIfOsIsolationPending(
       resourceType: "surface",
       resourceId: surface,
       decision: "deny",
-      reason: "os_isolation_pending",
+      reason: ISOLATION_PENDING,
       data: { surface, actorSource: actor.source, count },
     });
   }
@@ -8985,7 +9005,7 @@ async function denyIfOsIsolationPending(
     status: 403,
     body: {
       error: "OS isolation pending",
-      reason: "os_isolation_pending",
+      reason: ISOLATION_PENDING,
       surface,
     },
   };
@@ -9000,7 +9020,8 @@ async function denyIfOsIsolationPending(
  */
 async function denyIfOsIsolationUnsupported(
   c: Parameters<typeof getCurrentActor>[0],
-  surface: string,
+  // Slice I12: a surface of the one list refused as unsupported.
+  surface: IsolationSurfaceWith<typeof ISOLATION_UNSUPPORTED>,
   requestId?: string | null,
 ): Promise<{ ok: false; status: 403; body: Record<string, unknown> } | null> {
   if (!isOsIsolationEnabled(process.env)) return null;
@@ -9010,7 +9031,7 @@ async function denyIfOsIsolationUnsupported(
     actorUserId: actor.id,
     actorSource: actor.source,
     surface,
-    reason: "os_isolation_unsupported",
+    reason: ISOLATION_UNSUPPORTED,
     requestId: requestId ?? null,
   });
   if (count === 1 || count % 100 === 0) {
@@ -9020,7 +9041,7 @@ async function denyIfOsIsolationUnsupported(
       resourceType: "surface",
       resourceId: surface,
       decision: "deny",
-      reason: "os_isolation_unsupported",
+      reason: ISOLATION_UNSUPPORTED,
       data: { surface, actorSource: actor.source, count },
     });
   }
@@ -9029,7 +9050,7 @@ async function denyIfOsIsolationUnsupported(
     status: 403,
     body: {
       error: "Surface unavailable under OS isolation",
-      reason: "os_isolation_unsupported",
+      reason: ISOLATION_UNSUPPORTED,
       surface,
     },
   };
@@ -12821,8 +12842,11 @@ export function createWebApp(
     if (getE2ERunIdFromActorId(actor.id)) {
       return c.json({ error: "Operator not running", reason: "operator_not_running" }, 404);
     }
-    if (isOsIsolationEnabled(process.env)) {
-      return c.json({ error: "OS isolation denied", reason: "os_isolation_operator" }, 403);
+    // Slice I12: the listed "operators" surface, refused and counted like
+    // every other surface that is unavailable under isolation.
+    const operatorDeny = await denyIfOsIsolationUnsupported(c, "operators");
+    if (operatorDeny) {
+      return c.json(operatorDeny.body, { status: operatorDeny.status });
     }
     if (!operatorsAvailable() || !operatorConfig) {
       return c.json(
@@ -13922,13 +13946,26 @@ export function createWebApp(
 
       if (!(file instanceof File))
         return c.json({ error: "No file provided" }, 400);
-      const uploadCap =
-        execCtx.ctx.kind === "brokered"
-          ? EDITOR_MAX_FILE_BYTES
-          : UPLOAD_MAX_BYTES;
+      // Slice I12: under isolation the limit is the listed "upload"
+      // surface's (the root helper's file protocol), and the refusal names
+      // that surface so the page explains it.
+      const brokeredUpload =
+        execCtx.ctx.kind === "brokered" ? isolationSurface("upload") : null;
+      const uploadCap = brokeredUpload
+        ? brokeredUpload.limitBytes
+        : UPLOAD_MAX_BYTES;
       if (file.size > uploadCap)
         return c.json(
-          { error: `File too large (max ${uploadCap / 1024 / 1024}MB)` },
+          {
+            error: `File too large (max ${uploadCap / 1024 / 1024}MB)`,
+            ...(brokeredUpload
+              ? {
+                  reason: brokeredUpload.reason,
+                  surface: brokeredUpload.surface,
+                  limitBytes: brokeredUpload.limitBytes,
+                }
+              : {}),
+          },
           413,
         );
 
@@ -14248,21 +14285,49 @@ export function createWebApp(
   //   confirming call failed, or an older root helper named it only through
   //   the one-flag form). The caller answers gitTopRefusal() and starts no
   //   git;
-  // - the asked folder: git names no top folder at all (not a repository),
-  //   so git started there gives its own answer, as before.
+  // - the asked folder: git itself answered that there is no work tree to
+  //   name (its own failure exit, 128: not a repository, inside a .git
+  //   folder, a bare one), so git started there gives its own answer;
+  // - "cannot tell": the deciding call (the one-flag form, or the
+  //   confirming call at the top folder) failed in any other way (a busy
+  //   root helper, a kill at the time limit, a signal, a refusal by the
+  //   helper, a thrown error, git that could not start). Refused like the null outcome, with its own reason
+  //   (GIT_TOP_UNKNOWN_REASON) and a 503, because the same call can work a
+  //   moment later.
   // It decides only the folder git is STARTED in, which stays inside the
   // granted root. Git itself still follows the repository's own
   // configuration (a .git file or core.worktree that points elsewhere), as
   // it did before this change: under per-user isolation that is bounded by
   // the person's own account; without isolation it is not bounded at all,
   // the stated limit of running everyone as one account.
-  async function gitCwdAtTop(git: GitCwd): Promise<GitCwd | null> {
-    return (await decideGitTop(git, (at, args) => runGit(at, args))).start;
+  type GitTopReason =
+    | typeof GIT_TOP_UNAVAILABLE_REASON
+    | typeof GIT_TOP_UNKNOWN_REASON;
+  async function gitCwdAtTop(
+    git: GitCwd,
+  ): Promise<{ at: GitCwd; reason: null } | { at: null; reason: GitTopReason }> {
+    const decision = await decideGitTop(git, (at, args) => runGit(at, args));
+    if (decision.start) return { at: decision.start, reason: null };
+    return {
+      at: null,
+      reason: decision.cannotTell
+        ? GIT_TOP_UNKNOWN_REASON
+        : GIT_TOP_UNAVAILABLE_REASON,
+    };
   }
 
-  // The answer of a path call that gitCwdAtTop() refused: 409, the route's
-  // own error wording, and one plain sentence for the page.
-  function gitTopRefusal(c: any, error: string) {
+  // The answer of a path call that gitCwdAtTop() refused: the route's own
+  // error wording and one plain sentence for the page. A top folder that
+  // cannot be used is 409 (it stays so until the panel moves); "cannot tell"
+  // is 503, a temporary state of git or the root helper that a retry can
+  // clear.
+  function gitTopRefusal(c: any, error: string, reason: GitTopReason) {
+    if (reason === GIT_TOP_UNKNOWN_REASON) {
+      return c.json(
+        { error, reason, message: GIT_TOP_UNKNOWN_MESSAGE },
+        503,
+      );
+    }
     return c.json(
       {
         error,
@@ -14762,18 +14827,28 @@ export function createWebApp(
       // server spells it (gitStatusRoot), which the page compares with its
       // own folder, not git's real path. Otherwise it is git's top folder
       // line, also read through the one-flag form under a root helper older
-      // than this release, for the explorer colours.
+      // than this release, for the explorer colours. When the decision
+      // cannot tell (a busy helper, a call killed at its time limit, git
+      // that could not start) it is root null, rootInGrant false and
+      // rootUnknown true; the path calls then refuse with git_top_unknown.
+      // rootUnknown (only when true): the decision could not tell where the
+      // path calls belong (busy, killed, could not start), so the page must
+      // not join status paths onto any folder; its path calls are refused
+      // with git_top_unknown until a later status knows.
       let root: string | null = null;
       let rootInGrant = false;
+      let rootUnknown = false;
       try {
         const decision = await decideGitTop(g.git, (at, args) =>
           runGit(at, args),
         );
         root = gitStatusRoot(decision);
         rootInGrant = decision.fromTop;
+        rootUnknown = decision.cannotTell === true;
       } catch {
         root = null;
         rootInGrant = false;
+        rootUnknown = true;
       }
 
       return c.json({
@@ -14785,6 +14860,7 @@ export function createWebApp(
         cwd,
         root,
         rootInGrant,
+        ...(rootUnknown ? { rootUnknown: true } : {}),
       });
     } catch (err) {
       return c.json({ error: "Git status failed", message: String(err) }, 502);
@@ -14830,8 +14906,8 @@ export function createWebApp(
     // Without a path the diff names every change from the top folder
     // wherever git starts, so only the diff of a path is refused.
     const diffAt = await gitCwdAtTop(g.git);
-    if (diffAt) g.git = diffAt;
-    else if (path) return gitTopRefusal(c, "Git diff failed");
+    if (diffAt.at) g.git = diffAt.at;
+    else if (path) return gitTopRefusal(c, "Git diff failed", diffAt.reason);
     try {
       let args: string[];
       if (commit) {
@@ -14947,11 +15023,13 @@ export function createWebApp(
     git: GitCwd,
     paths: string[],
   ): Promise<
-    { ok: true } | { ok: false; message: string } | { ok: false; refused: true }
+    | { ok: true }
+    | { ok: false; message: string }
+    | { ok: false; refused: GitTopReason }
   > {
-    const at = await gitCwdAtTop(git);
-    if (!at) return { ok: false, refused: true };
-    const result = await runGit(at, ["add", "--", ...paths]);
+    const top = await gitCwdAtTop(git);
+    if (!top.at) return { ok: false, refused: top.reason };
+    const result = await runGit(top.at, ["add", "--", ...paths]);
     if (!result.ok) {
       return { ok: false, message: result.stderr.trim() };
     }
@@ -14975,7 +15053,9 @@ export function createWebApp(
     try {
       const result = await stagePathsInternal(g.git, paths);
       if (!result.ok) {
-        if ("refused" in result) return gitTopRefusal(c, "Git add failed");
+        if ("refused" in result) {
+          return gitTopRefusal(c, "Git add failed", result.refused);
+        }
         return c.json(
           { error: "Git add failed", message: result.message },
           400,
@@ -15038,16 +15118,18 @@ export function createWebApp(
     try {
       const result = await stagePathsInternal(g.git, paths);
       if (!result.ok) {
-        const refused = "refused" in result;
+        const refused = "refused" in result ? result.refused : null;
         writeAuditEvent(state.db, {
           actorUserId: actorId,
           action: "merge.resolve",
           resourceType: "root",
           decision: "deny",
-          reason: refused ? GIT_TOP_UNAVAILABLE_REASON : "stage_failed",
+          reason: refused ?? "stage_failed",
           data: { pathCount, resolution },
         });
-        if (refused) return gitTopRefusal(c, "Git add failed");
+        if ("refused" in result) {
+          return gitTopRefusal(c, "Git add failed", result.refused);
+        }
         return c.json(
           { error: "Git add failed", message: result.message },
           400,
@@ -15090,9 +15172,9 @@ export function createWebApp(
     }
 
     try {
-      const at = await gitCwdAtTop(g.git);
-      if (!at) return gitTopRefusal(c, "Git restore failed");
-      const result = await runGit(at, [
+      const top = await gitCwdAtTop(g.git);
+      if (!top.at) return gitTopRefusal(c, "Git restore failed", top.reason);
+      const result = await runGit(top.at, [
         "restore",
         "--staged",
         "--",
@@ -15432,8 +15514,10 @@ export function createWebApp(
       );
     }
     const discardAt = await gitCwdAtTop(g.git);
-    if (!discardAt) return gitTopRefusal(c, "Git restore failed");
-    g.git = discardAt;
+    if (!discardAt.at) {
+      return gitTopRefusal(c, "Git restore failed", discardAt.reason);
+    }
+    g.git = discardAt.at;
     // -z: names arrive raw; without it git C-quotes a name with a space or
     // a non-ASCII character and restore/clean would get the quoted text.
     const status = await runGit(g.git, [
@@ -15504,6 +15588,8 @@ export function createWebApp(
       // profile deliberately does not support (B4 D-B4-6); under isolation it is
       // permanently unsupported — conflict/remote work belongs in the terminal.
       if (g.git.ctx.kind === "brokered") {
+        // Slice I12: surface and reason from the one list the status reads.
+        const { surface, reason } = isolationSurface("git");
         const state = await getFoundationState();
         writeAuditEvent(state.db, {
           actorUserId: getCurrentActor(c).id,
@@ -15511,14 +15597,14 @@ export function createWebApp(
           resourceType: "surface",
           resourceId: `git.${op}`,
           decision: "deny",
-          reason: "os_isolation_unsupported",
-          data: { surface: "git", op, osIsolation: true },
+          reason,
+          data: { surface, op, osIsolation: true },
         });
         return c.json(
           {
             error: "Network git is not available under OS isolation",
-            reason: "os_isolation_unsupported",
-            surface: "git",
+            reason,
+            surface,
           },
           403,
         );

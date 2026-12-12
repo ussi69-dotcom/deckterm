@@ -118,17 +118,22 @@ function normalizeExplorerPath(value) {
 
 // Prefer the friendly access-denial explanation (web/access-denied.js) over
 // the raw backend error string; fall back to the payload error / caller text.
-function explainApiError(payload, fallback) {
-  let accessDenied = null;
+function getAccessDenied() {
   if (typeof window !== "undefined" && window.AccessDenied) {
-    accessDenied = window.AccessDenied;
-  } else if (typeof require !== "undefined") {
+    return window.AccessDenied;
+  }
+  if (typeof require !== "undefined") {
     try {
-      accessDenied = require("./access-denied");
+      return require("./access-denied");
     } catch {
-      accessDenied = null;
+      return null;
     }
   }
+  return null;
+}
+
+function explainApiError(payload, fallback) {
+  const accessDenied = getAccessDenied();
   const denial = accessDenied?.describeAccessDenied(payload);
   if (denial) return denial.text;
   return (payload && payload.error) || fallback;
@@ -2200,6 +2205,24 @@ class FileExplorerController {
       !normalizedWorkspaceId ||
       !files?.length
     ) {
+      return false;
+    }
+
+    // Per-user isolation (plan slice I12): a file over the upload limit the
+    // foundation status lists is explained at once, through the same notice
+    // as a refused upload, and nothing is sent. Nothing listed: no change.
+    const accessDenied = getAccessDenied();
+    const uploadLimit = Number(
+      accessDenied?.unavailableSurface?.("upload")?.limitBytes,
+    );
+    if (
+      uploadLimit > 0 &&
+      Array.from(files).some((file) => Number(file?.size) > uploadLimit)
+    ) {
+      this.alertImpl(
+        accessDenied.describeUnavailableSurface("upload")?.text ||
+          "Upload failed",
+      );
       return false;
     }
 

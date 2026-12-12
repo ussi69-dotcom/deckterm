@@ -34,10 +34,12 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 - A refused request shows a message with the reason and what fixes it, instead of a bare browser alert.
 - The systemd service file needs no editing; it is copied as it is. The example settings file now asks for Cloudflare Access sign-in by default.
 - The interface has a calmer look: neutral surfaces, one light primary button, and amber only where an agent needs you (agent badges, warnings and git "modified" are neutral now). The Accent setting no longer offers orange (a saved orange becomes blue), and a tab or tile-group colour that was amber or orange changed once.
+- With per-user isolation on, the features that do not work in that mode yet (Tasks, push, pull and fetch, operator sessions, the quick-open file list and uploads over 2 MB) say so in one plain sentence with what to use instead, rather than failing with an unexplained refusal.
 
 ### Fixed
 
 - Your own prompt tools (starship, for example) again see whether the last command failed; DeckTerm's prompt hook used to report every command as a success to them.
+- In the Git panel, staging, unstaging, discarding or showing the diff of a file while git is busy or does not answer in time is now refused with a reason and changes nothing, instead of guessing the folder and possibly acting on another file of the same name.
 - Screen output and a "command finished" or "agent done" signal are no longer lost when DeckTerm's shell signal arrives split across two reads.
 - One stopped operator session no longer makes the Agents panel's operator list hang for everyone.
 - A long task conversation keeps its newest messages once its message log passes 1 MiB; they used to disappear all at once, and a new message got an empty answer.

@@ -1717,3 +1717,35 @@ test("a Trash item in the error state shows its reason and offers only permanent
     expect(actions).toEqual(["purge"]);
   });
 });
+
+// Per-user isolation (plan slice I12): when GET /api/foundation/status lists
+// uploads with a size limit, a file over it is explained at once through the
+// explorer's own failure notice, and nothing is sent.
+test("an upload over the limit the status lists is explained and not sent", async () => {
+  const AccessDenied = require("./access-denied");
+  const calls = [];
+  const alerts = [];
+  const controller = new FileExplorerController({
+    fetchImpl: async (url) => {
+      calls.push(String(url));
+      return { ok: true, json: async () => ({ ok: true, path: "/r/a.txt", dirs: [] }) };
+    },
+    alertImpl: (message) => alerts.push(message),
+  });
+  const big = new File([new Uint8Array(3 * 1024 * 1024)], "big.bin");
+  AccessDenied.setUnavailableSurfaces([
+    { surface: "upload", reason: "os_isolation_pending", limitBytes: 2 * 1024 * 1024 },
+  ]);
+  try {
+    expect(await controller.uploadFiles([big], "/r", "w1")).toBe(false);
+    expect(calls).toEqual([]);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatch(/larger than 2 MB/);
+  } finally {
+    AccessDenied.setUnavailableSurfaces([]);
+  }
+  // Nothing listed (isolation off): the same file is sent as before.
+  await controller.uploadFiles([big], "/r", "w1");
+  expect(calls[0]).toStartWith("/api/files/upload?path=");
+  expect(alerts).toHaveLength(1);
+});
