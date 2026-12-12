@@ -4,6 +4,7 @@ import { join } from "node:path";
 import {
   classifyAgentOutputPhase,
   createGitProjectRootDetector,
+  createGitWorktreeDetector,
   getTerminalTelemetry,
   PROJECT_ROOT_CACHE_TTL_MS,
   inferRecoveredTmuxRuntimeState,
@@ -1334,4 +1335,69 @@ test("parseShellIntegrationChunk caps the carry at 8192 and lets the text throug
   const third = parseShellIntegrationChunk(`x${START}y`, second.state);
   expect(third.events).toEqual([{ type: "running-start" }]);
   expect(third.output).toBe("xy");
+});
+
+// --- isWorktree flag of a listed row (speed R3) ------------------------------
+// Every GET /api/terminals asks this for every listed row. The answer for a
+// folder only changes when that folder is added or removed as a git worktree,
+// so it is kept per folder for 60 s (the project-root lifetime), misses
+// included, and concurrent polls share one git run.
+
+function worktreeHarness(repo: string) {
+  const calls: Array<{ cwd: string; args: string[] }> = [];
+  let clock = 1_000;
+  const detect = createGitWorktreeDetector({
+    resolveAllowedPath: async (p) => (p.startsWith("/w/") ? p : null),
+    now: () => clock,
+    runGit: async (cwd, args) => {
+      calls.push({ cwd, args });
+      if (!cwd.startsWith(repo)) {
+        return { exitCode: 128, stdout: "", stderr: "not a git repository" };
+      }
+      if (args.includes("--git-common-dir")) {
+        return { exitCode: 0, stdout: repo + "/.git\n", stderr: "" };
+      }
+      return {
+        exitCode: 0,
+        stdout: "worktree " + repo + "\n\nworktree " + repo + "-wt\n",
+        stderr: "",
+      };
+    },
+  });
+  const revParses = () =>
+    calls.filter((c) => c.args.includes("--git-common-dir")).map((c) => c.cwd);
+  return { detect, calls, revParses, advance: (ms: number) => (clock += ms) };
+}
+
+test("isWorktree asks git once per folder for 60 s, misses included", async () => {
+  const h = worktreeHarness("/w/wt-cache");
+  const answers = await Promise.all([
+    h.detect("/w/wt-cache-wt"),
+    h.detect("/w/wt-cache-wt"),
+  ]);
+  expect(answers).toEqual([true, true]);
+  expect(await h.detect("/w/wt-cache-wt")).toBe(true);
+  expect(await h.detect("/w/elsewhere")).toBe(false);
+  expect(await h.detect("/w/elsewhere")).toBe(false);
+  expect(h.revParses()).toEqual(["/w/wt-cache-wt", "/w/elsewhere"]);
+  h.advance(59_000);
+  expect(await h.detect("/w/wt-cache-wt")).toBe(true);
+  expect(h.revParses()).toHaveLength(2);
+  h.advance(2_000);
+  expect(await h.detect("/w/wt-cache-wt")).toBe(true);
+  expect(h.revParses()).toEqual(["/w/wt-cache-wt", "/w/elsewhere", "/w/wt-cache-wt"]);
+});
+
+test("isWorktree: a row that moves to another folder gets that folder's own answer", async () => {
+  const h = worktreeHarness("/w/wt-move");
+  expect(await h.detect("/w/wt-move")).toBe(false);
+  expect(await h.detect("/w/wt-move-wt")).toBe(true);
+  expect(await h.detect("/w/wt-move")).toBe(false);
+  expect(h.revParses()).toEqual(["/w/wt-move", "/w/wt-move-wt"]);
+});
+
+test("isWorktree never runs git outside the allowed roots", async () => {
+  const h = worktreeHarness("/w/wt-roots");
+  expect(await h.detect("/etc")).toBe(false);
+  expect(h.calls).toHaveLength(0);
 });

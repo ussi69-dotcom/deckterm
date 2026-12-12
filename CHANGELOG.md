@@ -34,6 +34,7 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 
 ### Changed
 
+- An open page asks the server for the session list far less often, so the server does much less work per open tab: it refreshes when the server signals a change (an agent's status, a session opened or closed on another device, a "needs input" or "done" notification), at most every 5 s while a visible terminal prints, and otherwise every 15 s (30 s while the tab is hidden; 5 s while the page has no terminal open). A hidden tab no longer asks after terminal output. A session opened or closed on another device now shows up within about a second instead of up to 5 s. Sessions started outside DeckTerm in the Agents panel update every 15 s instead of every 5 s.
 - A second person can be invited only when per-user isolation is on or the server declares a trusted team (`DECKTERM_TRUSTED_TEAM=1`). Without it, everyone shares one account's power. People who already exist keep working.
 - A misspelled or unknown sign-in mode (`DECKTERM_PUBLISH_MODE`) now stops start-up with a plain message; it used to be ignored. Check yours before you upgrade.
 - With per-user isolation on, DeckTerm needs the root helper of this release. Install it again before you upgrade (`scripts/broker/install-broker.sh`); with an older one the server refuses to start and says so.

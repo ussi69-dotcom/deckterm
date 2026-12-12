@@ -114,6 +114,7 @@ import {
   parseProcessTable,
   type ProcessSnapshot,
 } from "./services/runtime-sync-cache";
+import { createOutputPipeReadScheduler } from "./services/output-pipe-read";
 import {
   newBrokeredSyncPace,
   shouldAskBrokeredPane,
@@ -1334,6 +1335,10 @@ function processTerminalNotifications(
       term.agentOscProgress = formatProgressPayload(event);
     }
   }
+  // New attention (needs input, done) is shown from the session list, which
+  // the page refreshes on this signal (speed R3). Progress alone is not
+  // signalled: a progress bar can update many times a second.
+  if (applied.accepted.length > 0) agentsChangedCoalescer.notify(term.ownerId);
   for (const attention of applied.accepted) {
     if (attention.kind === "needs-input") {
       // Once per blocked episode: the screen rule may already have pushed
@@ -7833,6 +7838,11 @@ function createTerminalHandle(id: string, cols: number, rows: number) {
       const terminalState = terminals.get(id);
       if (terminalState) {
         processShellIntegrationChunk(terminalState, strData);
+        // A tmux terminal's markers and notification escapes are in its
+        // pipe log: read it soon (services/output-pipe-read.ts).
+        if (TMUX_BACKEND && terminalState.tmuxPipePath) {
+          outputPipeReads.schedule(terminalState);
+        }
       }
     },
   });
@@ -7947,6 +7957,10 @@ function removeTerminalState(id: string) {
   }
   terminals.delete(id);
   terminalSockets.delete(id);
+  if (terminal) outputPipeReads.cancel(terminal);
+  // The person's other pages refresh their session list on this signal
+  // (speed R3): a session closed here disappears there without a poll.
+  if (terminal) agentsChangedCoalescer.notify(terminal.ownerId);
 }
 
 function hasOtherTerminalForSession(
@@ -9115,6 +9129,21 @@ async function readProcessSnapshot(): Promise<ProcessSnapshot> {
 const TMUX_PIPE_PUMP_INTERVAL_MS = 2_000;
 let tmuxPipePumpRunning = false;
 
+// Speed R3: the log of a tmux terminal that printed is read shortly after
+// the output, as the page's output-driven poll used to make the server do.
+// The single-reader rule of readTmuxPipeDelta applies, as for the pump.
+const outputPipeReads = createOutputPipeReadScheduler<Terminal>({
+  read: async (term) => {
+    if (shutdownInProgress || terminals.get(term.id) !== term) return;
+    const delta = await readTmuxPipeDelta(term);
+    if (!delta || terminals.get(term.id) !== term) return;
+    processShellIntegrationChunk(term, delta, {
+      emitOutput: false,
+      source: "pipe",
+    });
+  },
+});
+
 async function pumpTmuxPipeOutput(): Promise<void> {
   if (!TMUX_BACKEND || tmuxPipePumpRunning || shutdownInProgress) return;
   tmuxPipePumpRunning = true;
@@ -9752,6 +9781,9 @@ async function createManagedTerminal({
 
   terminals.set(id, managedTerminal);
   registered = true;
+  // The person's other pages refresh their session list on this signal
+  // (speed R3): a session opened here appears there without a poll.
+  agentsChangedCoalescer.notify(managedTerminal.ownerId);
   handleGeneration = ++terminalHandleGenerations;
   latestHandleGeneration.set(id, handleGeneration);
   // A row kept by a failed revocation stop and restored later: this handle's

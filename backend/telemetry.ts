@@ -8,6 +8,13 @@ const BUSY_BOOTSTRAP_WINDOW_MS = 10_000;
 const MAX_SCROLLBACK_CHUNKS = 200;
 const GIT_COMMAND_TIMEOUT_MS = 3_000;
 const WORKTREE_CACHE_TTL_MS = 5_000;
+// The isWorktree flag of one folder (speed R3). Every GET /api/terminals asks
+// it for every listed row, and every page polls that list. The answer for a
+// folder only changes when that folder is added or removed as a git
+// worktree, and a new worktree is a new folder (so a row that moves there is
+// asked afresh); only a worktree removed while a session sits in it keeps a
+// stale flag, for at most this long. Same lifetime as the project-root check.
+const WORKTREE_FLAG_CACHE_TTL_MS = 60_000;
 // projectRoot (the git top level of a session's cwd) changes rarely; every
 // /api/terminals poll reuses it for this long per cwd.
 export const PROJECT_ROOT_CACHE_TTL_MS = 60_000;
@@ -688,8 +695,24 @@ export function createGitWorktreeDetector(options: {
   const now = options.now ?? Date.now;
   const cacheTtlMs = options.cacheTtlMs ?? WORKTREE_CACHE_TTL_MS;
   const runGit = options.runGit ?? runGitCommand;
+  // One answer per folder for WORKTREE_FLAG_CACHE_TTL_MS, misses included;
+  // concurrent polls share one git run.
+  const flags = new Map<string, { expiresAt: number; value: Promise<boolean> }>();
 
-  return async (cwd: string) => {
+  return (cwd: string) => {
+    const key = String(cwd || "");
+    const at = now();
+    const cached = flags.get(key);
+    if (cached && cached.expiresAt > at) return cached.value;
+    for (const [entryKey, entry] of flags) {
+      if (entry.expiresAt <= at) flags.delete(entryKey);
+    }
+    const value = detect(key).catch(() => false);
+    flags.set(key, { expiresAt: at + WORKTREE_FLAG_CACHE_TTL_MS, value });
+    return value;
+  };
+
+  async function detect(cwd: string): Promise<boolean> {
     const resolvedCwd = await options.resolveAllowedPath(cwd);
     if (!resolvedCwd) return false;
 
@@ -718,7 +741,7 @@ export function createGitWorktreeDetector(options: {
     return linkedRoots.some(
       (root) => resolvedCwd === root || resolvedCwd.startsWith(`${root}/`),
     );
-  };
+  }
 }
 
 // The Agents panel groups sessions by project: the git top level of the
