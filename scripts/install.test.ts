@@ -19,6 +19,7 @@ import {
   type InstallPlan,
 } from "./install";
 import { SECRET_NAME_PATTERN } from "../backend/doctor-rules";
+import * as H1 from "./install";
 
 const repoRoot = resolve(import.meta.dir, "..");
 const HOME = "/srv/home/svc";
@@ -510,7 +511,7 @@ describe("the root step with per-user isolation", () => {
     const needed = planInstall(facts({ linger: false }), flags());
     if (needed.status !== "root-step-needed") throw new Error("expected the root step");
     expect(needed.rootStep).toEqual({"argv":["bash","/srv/src/deckterm/scripts/install-root.sh","--user","svc"],"display":"sudo bash /srv/src/deckterm/scripts/install-root.sh --user svc","does":["install the distribution packages tmux curl rsync","loginctl enable-linger svc","write /etc/needrestart/conf.d/deckterm.conf (its text is inside the script)"],"missing":["lingering is off for svc (the service would stop at logout and not start at boot)"],"personLines":["sudo install -o root -g root -m 0700 /srv/src/deckterm/scripts/install-root.sh /root/deckterm-install-root.sh","sudo bash /root/deckterm-install-root.sh --user svc"]});
-    expect(formatPlan(needed, facts({ linger: false })).join("\n")).toBe("DeckTerm installer: the machine is not ready yet, nothing was changed.\nThe root step has to run first, once, as root. It is needed because:\n  - lingering is off for svc (the service would stop at logout and not start at boot)\nIt does exactly this, and nothing else:\n  - install the distribution packages tmux curl rsync\n  - loginctl enable-linger svc\n  - write /etc/needrestart/conf.d/deckterm.conf (its text is inside the script)\nCopy that one script to a place only root can write, read the copy there, then run the copy:\n  sudo install -o root -g root -m 0700 /srv/src/deckterm/scripts/install-root.sh /root/deckterm-install-root.sh\n  sudo bash /root/deckterm-install-root.sh --user svc\n(To read the copy: sudo less /root/deckterm-install-root.sh. Without --isolation the script needs nothing else from the release.)\nOr, only where this account is already trusted with root, run this installer again with --sudo: it then runs sudo bash /srv/src/deckterm/scripts/install-root.sh --user svc straight from this tree, after showing it.");
+    expect(formatPlan(needed, facts({ linger: false })).join("\n")).toBe("DeckTerm installer: the machine is not ready yet, nothing was changed.\nThe root step has to run first, once, as root. It is needed because:\n  - lingering is off for svc (the service would stop at logout and not start at boot)\nIt does exactly this, and nothing else:\n  - install the distribution packages tmux curl rsync\n  - loginctl enable-linger svc\n  - write /etc/needrestart/conf.d/deckterm.conf (its text is inside the script)\nCopy that one script to a place only root can write, read the copy there, then run the copy:\n  sudo install -o root -g root -m 0700 /srv/src/deckterm/scripts/install-root.sh /root/deckterm-install-root.sh\n  sudo bash /root/deckterm-install-root.sh --user svc\n(To read the copy: sudo less /root/deckterm-install-root.sh. Without --isolation the script needs nothing else from the release.)\nOr, only where this account is already trusted with root, run this installer again with --sudo: it then runs these two lines itself, after showing them.");
     expect(planInstall(facts({ linger: false }), flags({ sudo: true })).status).toBe("root-step-needed");
     const plan = ready(planInstall(facts(), flags()));
     expect(formatPlan(plan, facts()).join("\n")).toBe("DeckTerm installer (install) for svc, in this order:\n  1. Create ~/apps/deckterm/shared (0700)\n  2. Create the state folder (0700)\n  3. Write the settings file ~/apps/deckterm/shared/.env (0600; port 4173, other values not shown) and check it with DeckTerm's start-up check\n  4. Create ~/.config/systemd/user\n  5. Copy the unit deckterm.service to ~/.config/systemd/user/deckterm.service (the template, unchanged)\n  6. Reload the user manager\n  7. Enable deckterm.service without starting it\n  8. Install release 1.0.0-abcdef123456 with the release driver (--first-install): trial on port 4273, then start deckterm.service on port 4173\n  9. Record the install in ~/apps/deckterm/shared/install.json (0600)");
@@ -730,5 +731,133 @@ describe("review C4 to C8: uninstall", () => {
     const plan = ready(planInstall(facts({ uninstalled: { valid: true } }, { uninstalledRecord: true }), flags()));
     const last = plan.steps.findIndex((s) => s.action.kind === "remove" && s.action.path === leftover);
     expect(last).toBeGreaterThan(plan.steps.findIndex((s) => s.action.kind === "record"));
+  });
+});
+
+// Hardening slice H1 (after the second review of installer slice 8). Each
+// test failed before the change. The namespace import keeps the earlier
+// named imports above as they were.
+describe("hardening slice H1", () => {
+  type Folder = InstallFacts["folders"][number];
+  const unitFolder = (path: string, over: Partial<Folder> = {}): Folder => ({
+    path,
+    role: "unitDir",
+    kind: "folder",
+    uid: 1001,
+    gid: 1001,
+    mode: 0o775,
+    readable: true,
+    ...over,
+  });
+
+  test("C3: groupIsPrivate reads the local group and account files", () => {
+    const passwd = "root:x:0:0:root:/root:/bin/bash\nsvc:x:1001:1001::/srv/home/svc:/bin/bash\n";
+    expect(H1.groupIsPrivate(1001, "svc", "svc:x:1001:\n", passwd)).toBe(true);
+    expect(H1.groupIsPrivate(1001, "svc", "svc:x:1001:svc\n", passwd)).toBe(true);
+    // Another member, in this line or in a second line with the same number.
+    expect(H1.groupIsPrivate(1001, "svc", "svc:x:1001:svc,bob\n", passwd)).toBe(false);
+    expect(H1.groupIsPrivate(1001, "svc", "svc:x:1001:\nstaff2:x:1001:bob\n", passwd)).toBe(false);
+    // Another account has it as its primary group.
+    expect(H1.groupIsPrivate(1001, "svc", "svc:x:1001:\n", passwd + "bob:x:1002:1001::/home/bob:/bin/sh\n")).toBe(false);
+    // Not listed locally (a directory service's group), or the account itself is not.
+    expect(H1.groupIsPrivate(1001, "svc", "users:x:100:\n", passwd)).toBe(false);
+    expect(H1.groupIsPrivate(1001, "svc", "svc:x:1001:\n", "root:x:0:0:root:/root:/bin/bash\n")).toBe(false);
+  });
+
+  test("C3: the unit folder and the folders above it may be group-writable only when the primary group is private", () => {
+    for (const path of [HOME + "/.config/systemd/user", HOME + "/.config", HOME + "/.config/systemd"]) {
+      const shared = refusals(planInstall(facts({ primaryGroupPrivate: false, folders: [unitFolder(path)] }), flags()));
+      const name = path.replace(HOME, "~");
+      expect(shared.some((r) => r.startsWith(name + " can be written by this account's primary group, but that group is not private") && r.includes("chmod g-w"))).toBe(true);
+      expect(planInstall(facts({ primaryGroupPrivate: true, folders: [unitFolder(path)] }), flags()).status).toBe("ready");
+    }
+  });
+
+  test("C4: a folder above what the installer writes that another account can change is refused, and the rule goes into the plan", () => {
+    const line = "the state folder lies under /srv/open, which can be written by other accounts: another account could swap a folder in that path";
+    const plan = planInstall(facts({ ancestorProblems: [line] }), flags());
+    expect(refusals(plan)).toContain(line);
+    const guard = { uid: 1001, privateGid: 1001, trusted: [] };
+    expect(ready(planInstall(facts({ ancestorProblems: [], ancestorGuard: guard }), flags())).guard).toEqual(guard);
+    const uninstall = flags({ mode: "uninstall", publicOrigin: undefined, cfTeam: undefined, cfAud: undefined });
+    const installed = facts({ ancestorProblems: [line] }, { installRecord: true, settingsFile: true, currentLink: true, unitFile: true });
+    expect(refusals(planInstall(installed, uninstall))).toContain(line);
+  });
+
+  describe("uninstall", () => {
+    const layout = layoutFor(HOME);
+    const file = (path: string) => ({ path, size: 10, sha256: "a".repeat(64) });
+    const installed = (over: Partial<InstallFacts> = {}, existing: Partial<InstallFacts["existing"]> = {}) =>
+      facts(
+        {
+          settings: { DECKTERM_STATE_DIR: "/srv/dk-state", PORT: "4173" },
+          state: { path: "/srv/dk-state", kind: "folder", deckTermFiles: ["deckterm.db"], entries: 3 },
+          realPaths: { state: "/srv/dk-state", releasesDir: layout.releasesDir, current: layout.releasesDir + "/r1", previous: null },
+          ...over,
+        },
+        { installRecord: true, settingsFile: true, currentLink: true, unitFile: true, ...existing },
+      );
+    const uninstall = flags({ mode: "uninstall", publicOrigin: undefined, cfTeam: undefined, cfAud: undefined });
+    const withBackup = { backupService: true, backupTimer: true, backupDropIn: true };
+
+    test("C5: install.json records the files the installer created; a record without that list is still read", () => {
+      const base = { version: "1.0.0", port: 4173, candidatePort: 4273, unit: UNIT_NAME, publishMode: "cloudflare-access", tmuxPath: "/usr/bin/tmux", installedAt: "2026-12-12T00:00:00.000Z", backupInstalled: true };
+      expect(INSTALL_RECORD_KEYS).toContain("createdFiles");
+      expect(H1.validInstallRecord({ ...base, createdFiles: [file(layout.backupTimer)] })).toBe(true);
+      expect(H1.validInstallRecord(base)).toBe(true);
+      expect(H1.validInstallRecord({ ...base, createdFiles: [{ path: "relative", size: 1, sha256: "a".repeat(64) }] })).toBe(false);
+      expect(H1.validInstallRecord({ ...base, createdFiles: [{ ...file(layout.backupTimer), extra: 1 }] })).toBe(false);
+      expect(H1.validInstallRecord({ ...base, createdFiles: "x" })).toBe(false);
+    });
+
+    test("C5: each backup file is removed only as the file install.json lists; with no list, none is", () => {
+      const listed = [file(layout.backupService), file(layout.backupTimer)];
+      const plan = ready(planInstall(installed({ record: { valid: true, backupInstalled: true, createdFiles: listed } }, withBackup), uninstall));
+      const removes = plan.steps.flatMap((s) => (s.action.kind === "remove" && s.action.path.includes("deckterm-backup") && s.action.what === "file" ? [s.action] : []));
+      expect(removes.map((a) => [a.path, a.created?.recorded ?? null])).toEqual([
+        [layout.backupService, listed[0]],
+        [layout.backupTimer, listed[1]],
+        [layout.backupDropIn, null],
+      ]);
+      const older = ready(planInstall(installed({ record: { valid: true, backupInstalled: true, createdFiles: null } }, withBackup), uninstall));
+      for (const step of older.steps) {
+        if (step.action.kind === "remove" && step.action.path.includes("deckterm-backup") && step.action.what === "file") {
+          expect(step.action.created).toEqual({ recorded: null });
+        }
+      }
+    });
+
+    test("C6: the database file or the settings file linked into the release folders, or a real path that cannot be read, is refused", () => {
+      const rp = (more: Partial<InstallFacts["realPaths"]>) => ({ state: "/srv/dk-state", releasesDir: layout.releasesDir, current: "/opt/rel/r1", previous: null, ...more });
+      const db = refusals(planInstall(installed({ realPaths: rp({ database: layout.releasesDir + "/r0/deckterm.db" }) }), uninstall));
+      expect(db.some((r) => r.startsWith("the database file (deckterm.db in the state folder) is a link to a file inside the release folders"))).toBe(true);
+      const settings = refusals(planInstall(installed({ realPaths: rp({ settings: "/opt/rel/r1/.env" }) }), uninstall));
+      expect(settings.some((r) => r.startsWith("the settings file ~/apps/deckterm/shared/.env is a link to a file inside the release folders"))).toBe(true);
+      const unresolved = refusals(planInstall(installed({ realPaths: rp({ unresolved: [{ what: "the state folder", code: "EACCES" }] }) }), uninstall));
+      expect(unresolved.some((r) => r.startsWith("the real path of the state folder cannot be read (EACCES)"))).toBe(true);
+      const adopt = flags({ mode: "adopt", publicOrigin: undefined, cfTeam: undefined, cfAud: undefined });
+      const adoptFacts = facts(
+        {
+          settings: { PORT: "4300", DECKTERM_PUBLISH_MODE: "cloudflare-access", DECKTERM_STATE_DIR: "/srv/ok-state" },
+          state: { path: "/srv/ok-state", kind: "folder", deckTermFiles: ["deckterm.db"], entries: 2 },
+          realPaths: rp({ state: "/srv/ok-state", database: "/opt/rel/r1/deckterm.db" }),
+        },
+        { settingsFile: true },
+      );
+      expect(refusals(planInstall(adoptFacts, adopt)).some((r) => r.startsWith("the database file"))).toBe(true);
+    });
+
+    test("C7: once the timer is stopped, a running backup is waited for (bounded) before the service is stopped or anything removed", () => {
+      const actions = ready(planInstall(installed({ record: { valid: true, backupInstalled: true } }, { backupTimer: true, backupService: true }), uninstall)).steps.map((s) => s.action);
+      const timer = actions.findIndex((a) => a.kind === "run" && a.argv.join(" ").endsWith("disable --now deckterm-backup.timer"));
+      const wait = actions.findIndex((a, i) => i > timer && a.kind === "run" && a.expectInactive === "deckterm-backup.service");
+      const stopService = actions.findIndex((a) => a.kind === "run" && a.argv.join(" ").endsWith("disable --now deckterm.service"));
+      const firstRemove = actions.findIndex((a) => a.kind === "remove");
+      expect(timer).toBeGreaterThan(-1);
+      expect(wait).toBeGreaterThan(timer);
+      expect((actions[wait] as { waitMs?: number }).waitMs).toBe(60_000);
+      expect(stopService).toBeGreaterThan(wait);
+      expect(firstRemove).toBeGreaterThan(wait);
+    });
   });
 });

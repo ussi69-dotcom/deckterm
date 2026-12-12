@@ -7,6 +7,8 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSy
 import { chmod, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
+import { chmodSync, realpathSync, renameSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { SECRET_NAME_PATTERN } from "../backend/doctor-rules";
 import { parseEnvFile } from "../backend/env-file";
 import {
@@ -31,6 +33,14 @@ const FAKE_TOKEN = "f00dfeedf00dfeedf00dfeedf00dfeedf00dfeedf00dfeedf00dfeedf00d
 // clean test environment does not set).
 const USER = Bun.spawnSync(["id", "-un"]).stdout.toString().trim();
 const boxes: string[] = [];
+// Test seam (hardening slice H1, review C4): the system temporary folder and
+// every folder above it are accepted as they are, so only the folders each
+// test makes below it are judged.
+const TMP_CHAIN: string[] = [];
+for (let d = realpathSync(tmpdir()); ; d = dirname(d)) {
+  TMP_CHAIN.push(d);
+  if (d === "/") break;
+}
 
 afterEach(async () => {
   await Promise.all(boxes.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
@@ -135,6 +145,7 @@ function deps(p: Box, lines: string[], over: Partial<MainDeps> = {}): MainDeps {
     needrestartFile: join(p.etc, "needrestart.conf"),
     brokerPath: join(p.etc, "no-broker"),
     systemDropInDirs: [],
+    trustedFolders: TMP_CHAIN,
     log: (line) => lines.push(...line.split("\n")),
     readLine: async () => null,
     run: async (argv, env) => {
@@ -363,20 +374,27 @@ describe("refusals change nothing", () => {
     const before = snapshot(p.home);
     const lines: string[] = [];
     expect(await runInstaller(ARGS, deps(p, lines))).toBe(1);
-    expect(lines.join("\n")).toContain("sudo bash " + join(p.src, "scripts", "install-root.sh") + " --user " + USER);
+    expect(lines).toContain("  sudo install -o root -g root -m 0700 " + join(p.src, "scripts", "install-root.sh") + " /root/deckterm-install-root.sh");
+    expect(lines).toContain("  sudo bash /root/deckterm-install-root.sh --user " + USER);
     expect(readLog(p, "sudo.log")).toBe("");
     expect(snapshot(p.home)).toEqual(before);
   });
 
-  test("with --sudo, exactly the printed root command runs once with sudo, then the install goes on", async () => {
+  test("with --sudo, exactly the two printed root-step lines run with sudo (copy to /root, then run the copy), then the install goes on", async () => {
     const p = await sandbox();
     await rm(join(p.root, "linger"));
     const lines: string[] = [];
     expect(await runInstaller([...ARGS, "--sudo"], deps(p, lines))).toBe(0);
-    const shown = lines.indexOf("Running the root step with sudo, exactly as shown above:");
-    const printedLine = lines[shown + 1]!.trim();
-    expect(printedLine).toBe("sudo bash " + join(p.src, "scripts", "install-root.sh") + " --user " + USER);
-    expect(readLog(p, "sudo.log")).toBe(printedLine.slice("sudo ".length) + "\n");
+    const shown = lines.indexOf("Running the root step with sudo, exactly the two lines shown above:");
+    expect(shown).toBeGreaterThan(-1);
+    const printedLines = [lines[shown + 1]!.trim(), lines[shown + 2]!.trim()];
+    expect(printedLines).toEqual([
+      "sudo install -o root -g root -m 0700 " + join(p.src, "scripts", "install-root.sh") + " /root/deckterm-install-root.sh",
+      "sudo bash /root/deckterm-install-root.sh --user " + USER,
+    ]);
+    // The same two lines as printed for a person, before the run.
+    expect(lines.indexOf("  " + printedLines[0])).toBeLessThan(shown);
+    expect(readLog(p, "sudo.log")).toBe(printedLines.map((l) => l.slice("sudo ".length)).join("\n") + "\n");
   });
 });
 
@@ -887,5 +905,287 @@ describe("review C3 to C9 in a temporary home", () => {
     expect(String(thrown)).toContain("ENOSPC");
     expect(order).toEqual(["created", "registered", "write failed"]);
     expect(existsSync(path)).toBe(false);
+  });
+});
+
+// Hardening slice H1 (after the second review of installer slice 8). Each
+// test failed before the change.
+describe("hardening slice H1 in a temporary home", () => {
+  const gid = process.getgid!();
+  async function groupFiles(p: Box, members: string) {
+    const group = join(p.etc, "group");
+    const passwd = join(p.etc, "passwd");
+    writeFileSync(group, "grp:x:" + gid + ":" + members + "\n");
+    writeFileSync(passwd, USER + ":x:" + process.getuid!() + ":" + gid + "::" + p.home + ":/bin/bash\n");
+    return { groupFile: group, passwdFile: passwd } as Partial<MainDeps>;
+  }
+
+  test("C3: a group-writable ~/.config is refused when the primary group has another member, and accepted when it is private", async () => {
+    const p = await sandbox();
+    mkdirSync(join(p.home, ".config"), { mode: 0o700 });
+    chmodSync(join(p.home, ".config"), 0o775);
+    const before = snapshot(p.home);
+    const lines: string[] = [];
+    expect(await runInstaller(ARGS, deps(p, lines, await groupFiles(p, "someone_else")))).toBe(1);
+    expect(lines.join("\n")).toContain("~/.config can be written by this account's primary group, but that group is not private to this account");
+    expect(lines.join("\n")).toContain("chmod g-w ~/.config");
+    expect(snapshot(p.home)).toEqual(before);
+    expect(await runInstaller(ARGS, deps(p, [], await groupFiles(p, "")))).toBe(0);
+  });
+
+  test("C4: a --state-dir below a folder others can write is refused by name and nothing is written; below a private folder it installs", async () => {
+    const p = await sandbox();
+    const open = join(p.root, "open");
+    mkdirSync(open);
+    chmodSync(open, 0o777);
+    const before = snapshot(p.root);
+    const lines: string[] = [];
+    expect(await runInstaller([...ARGS, "--state-dir", join(open, "state")], deps(p, lines))).toBe(1);
+    expect(lines.join("\n")).toContain("the state folder lies under " + open + ", which can be written by other accounts");
+    expect(snapshot(p.root).filter((l) => !l.startsWith("/log"))).toEqual(before.filter((l) => !l.startsWith("/log")));
+    chmodSync(open, 0o700);
+    expect(await runInstaller([...ARGS, "--state-dir", join(open, "state")], deps(p, []))).toBe(0);
+  });
+
+  test("C4: the command line itself checks the folders above: a home under the shared temporary folder is refused", async () => {
+    const p = await sandbox();
+    const proc = Bun.spawn([process.execPath, "--no-env-file", "--no-install", join(repoRoot, "scripts", "install.ts"), "--uninstall"], {
+      cwd: p.root,
+      env: { HOME: p.home, PATH: p.bin + ":/usr/bin:/bin", LANG: "C.UTF-8", XDG_RUNTIME_DIR: join(p.root, "run") },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    expect(code).toBe(1);
+    expect(out + err).toMatch(/lies under \/[^,]*, which can be written by other accounts/);
+  });
+
+  test("C4: when a folder above becomes writable by others during a run, the undo keeps what it would have removed", async () => {
+    const p = await sandbox();
+    const lines: string[] = [];
+    try {
+      const code = await runInstaller(ARGS, deps(p, lines, {
+        validate: () => {
+          chmodSync(p.home, 0o777);
+          return [{ level: "error", key: "TRUSTED_ORIGINS", problem: "made-up refusal.", fix: "none" }];
+        },
+      }));
+      expect(code).toBe(1);
+    } finally {
+      chmodSync(p.home, 0o700);
+    }
+    const layout = layoutFor(p.home);
+    expect(existsSync(layout.settingsFile)).toBe(true);
+    expect(lines.join("\n")).toContain("  - kept the settings file " + layout.settingsFile + " (" + p.home + " can be written by other accounts, so it was not removed)");
+    expect(lines.join("\n")).not.toContain("  - removed ");
+  });
+
+  test("C4: --purge stops when the state folder's real path cannot be read, instead of taking it as gone", async () => {
+    const p = await sandbox();
+    const outer = join(p.root, "outer");
+    mkdirSync(outer, { mode: 0o700 });
+    const state = join(outer, "state");
+    expect(await runInstaller([...ARGS, "--state-dir", state], deps(p, []))).toBe(0);
+    const flags = { ...parseArgs(["--uninstall", "--purge"]), typedPath: state };
+    const d = deps(p, []);
+    const plan = planInstall(await gatherFacts(flags, d), flags);
+    expect(plan.status).toBe("ready");
+    const lines: string[] = [];
+    chmodSync(outer, 0o000);
+    let code: number;
+    try {
+      code = await executePlan(plan as Extract<typeof plan, { status: "ready" }>, { log: (l) => lines.push(l), run: d.run, env: {} });
+    } finally {
+      chmodSync(outer, 0o700);
+    }
+    expect(code).toBe(1);
+    expect(lines.join("\n")).toContain("the state folder cannot be checked (EACCES)");
+    expect(existsSync(join(state, "deckterm.db"))).toBe(true);
+    expect(existsSync(layoutFor(p.home).currentLink)).toBe(true);
+    expect(existsSync(layoutFor(p.home).settingsFile)).toBe(true);
+  });
+
+  test("C4: createExclusive's undo leaves a file that was replaced after it was created", async () => {
+    const p = await sandbox();
+    const path = join(p.root, "made.json");
+    let undo: (() => Promise<void>) | null = null;
+    await createExclusive(path, "ours", 0o600, (u) => (undo = u));
+    const other = join(p.root, "other.json");
+    writeFileSync(other, "someone else's");
+    renameSync(other, path);
+    let thrown: unknown = null;
+    await undo!().catch((err: unknown) => (thrown = err));
+    expect(String(thrown)).toContain("no longer the file this run created");
+    expect(readFileSync(path, "utf8")).toBe("someone else's");
+    // Its own file it still removes.
+    const own = join(p.root, "own.json");
+    let undoOwn: (() => Promise<void>) | null = null;
+    await createExclusive(own, "ours", 0o600, (u) => (undoOwn = u));
+    await undoOwn!();
+    expect(existsSync(own)).toBe(false);
+  });
+
+  test("C5: install.json lists each file created, with size and SHA-256; a drop-in added later by someone else survives uninstall", async () => {
+    const p = await sandbox();
+    expect(await runInstaller([...ARGS, "--with-backup"], deps(p, []))).toBe(0);
+    const layout = layoutFor(p.home);
+    const record = JSON.parse(readFileSync(layout.installRecord, "utf8"));
+    expect(record.createdFiles.map((f: { path: string }) => f.path)).toEqual([layout.unitFile, layout.backupService, layout.backupTimer]);
+    for (const f of record.createdFiles) {
+      const data = readFileSync(f.path);
+      expect(f.size).toBe(data.length);
+      expect(f.sha256).toBe(createHash("sha256").update(data).digest("hex"));
+    }
+    // The review's case: no drop-in was installed; an administrator adds one.
+    mkdirSync(dirname(layout.backupDropIn), { recursive: true });
+    writeFileSync(layout.backupDropIn, "[Service]\nEnvironment=ADDED_BY_ADMIN=1\n");
+    const lines: string[] = [];
+    expect(await runInstaller(["--uninstall"], deps(p, lines))).toBe(0);
+    expect(readFileSync(layout.backupDropIn, "utf8")).toBe("[Service]\nEnvironment=ADDED_BY_ADMIN=1\n");
+    expect(existsSync(layout.backupService)).toBe(false);
+    expect(existsSync(layout.backupTimer)).toBe(false);
+    expect(lines.join("\n")).toContain("kept " + layout.backupDropIn + ": install.json does not list it as a file the installer created");
+  });
+
+  test("C5: a backup file changed after the install, and every backup file of an older install.json without the list, are kept", async () => {
+    const p = await sandbox();
+    const layout = layoutFor(p.home);
+    expect(await runInstaller([...ARGS, "--with-backup"], deps(p, []))).toBe(0);
+    writeFileSync(layout.backupTimer, readFileSync(layout.backupTimer, "utf8") + "# changed by the administrator\n");
+    const lines: string[] = [];
+    expect(await runInstaller(["--uninstall"], deps(p, lines))).toBe(0);
+    expect(existsSync(layout.backupTimer)).toBe(true);
+    expect(existsSync(layout.backupService)).toBe(false);
+    expect(lines.join("\n")).toContain("kept " + layout.backupTimer + ": it changed after the installer created it");
+
+    const q = await sandbox();
+    const ql = layoutFor(q.home);
+    expect(await runInstaller([...ARGS, "--with-backup"], deps(q, []))).toBe(0);
+    const old = JSON.parse(readFileSync(ql.installRecord, "utf8"));
+    delete old.createdFiles;
+    writeFileSync(ql.installRecord, JSON.stringify(old, null, 2) + "\n");
+    const qLines: string[] = [];
+    expect(await runInstaller(["--uninstall"], deps(q, qLines))).toBe(0);
+    expect(existsSync(ql.backupService)).toBe(true);
+    expect(existsSync(ql.backupTimer)).toBe(true);
+    expect(existsSync(ql.unitFile)).toBe(false);
+    expect(qLines.join("\n")).toContain("kept " + ql.backupService + ": install.json does not list it");
+  });
+
+  test("C6: --adopt refuses a database file that is a link into the release folders", async () => {
+    const p = await sandbox();
+    const layout = layoutFor(p.home);
+    const state = join(p.root, "old-state");
+    mkdirSync(state, { mode: 0o700 });
+    mkdirSync(join(layout.releasesDir, "r1"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(layout.releasesDir, "r1", "deckterm.db"), "db");
+    symlinkSync(join(layout.releasesDir, "r1", "deckterm.db"), join(state, "deckterm.db"));
+    mkdirSync(layout.sharedDir, { recursive: true, mode: 0o700 });
+    writeFileSync(layout.settingsFile, "PORT=4300\nDECKTERM_PUBLISH_MODE=cloudflare-access\nDECKTERM_STATE_DIR=" + state + "\n", { mode: 0o600 });
+    const lines: string[] = [];
+    expect(await runInstaller(["--adopt"], deps(p, lines))).toBe(1);
+    expect(existsSync(layout.installRecord)).toBe(false);
+    expect(lines.join("\n")).toContain("the database file (deckterm.db in the state folder) is a link to a file inside the release folders");
+  });
+
+  test("C6: --uninstall refuses a settings file that is a link into the current release, and removes nothing", async () => {
+    const p = await sandbox();
+    const layout = layoutFor(p.home);
+    expect(await runInstaller(ARGS, deps(p, []))).toBe(0);
+    const inRelease = join(realpathSync(layout.currentLink), ".env");
+    renameSync(layout.settingsFile, inRelease);
+    symlinkSync(inRelease, layout.settingsFile);
+    const lines: string[] = [];
+    expect(await runInstaller(["--uninstall"], deps(p, lines))).toBe(1);
+    expect(existsSync(inRelease)).toBe(true);
+    expect(existsSync(layout.unitFile)).toBe(true);
+    expect(lines.join("\n")).toContain("the settings file ~/apps/deckterm/shared/.env is a link to a file inside the release folders");
+  });
+
+  describe("C7: a backup that starts while the timer is being stopped", () => {
+    async function uninstallWith(answers: string[]) {
+      const p = await sandbox();
+      expect(await runInstaller([...ARGS, "--with-backup"], deps(p, []))).toBe(0);
+      const flags = parseArgs(["--uninstall"]);
+      const d = deps(p, []);
+      const plan = planInstall(await gatherFacts(flags, d), flags);
+      expect(plan.status).toBe("ready");
+      const events: string[] = [];
+      let sleeps = 0;
+      const lines: string[] = [];
+      const code = await executePlan(plan as Extract<typeof plan, { status: "ready" }>, {
+        log: (l) => lines.push(l),
+        env: {},
+        run: async (argv, env) => {
+          events.push(argv.slice(1).join(" "));
+          return d.run!(argv, env);
+        },
+        capture: async (argv) => {
+          const unit = argv.at(-1)!;
+          events.push("is-active " + unit);
+          const answer = unit === "deckterm-backup.service" ? (answers.shift() ?? "active") : "inactive";
+          return { code: answer === "active" ? 0 : 3, stdout: answer + "\n" };
+        },
+        sleep: async () => {
+          sleeps++;
+        },
+      });
+      return { p, code, events, sleeps, lines };
+    }
+
+    test("still running after the bounded wait: refused, the service not stopped, nothing removed", async () => {
+      const { p, code, events, sleeps, lines } = await uninstallWith(["inactive"]);
+      expect(code).toBe(1);
+      const timer = events.indexOf("--user disable --now deckterm-backup.timer");
+      expect(timer).toBeGreaterThan(events.indexOf("is-active deckterm-backup.service"));
+      expect(events.lastIndexOf("is-active deckterm-backup.service")).toBeGreaterThan(timer);
+      expect(events).not.toContain("--user disable --now deckterm.service");
+      expect(sleeps).toBe(60);
+      expect(existsSync(layoutFor(p.home).currentLink)).toBe(true);
+      expect(lines.join("\n")).toContain("a backup is still running (deckterm-backup.service is active) 60 s after its timer was stopped");
+    });
+
+    test("finishing within the wait: the uninstall goes on after it", async () => {
+      const { p, code, events, sleeps } = await uninstallWith(["inactive", "active", "active", "inactive"]);
+      expect(code).toBe(0);
+      expect(sleeps).toBe(2);
+      expect(events.indexOf("--user disable --now deckterm.service")).toBeGreaterThan(events.lastIndexOf("is-active deckterm-backup.service"));
+      expect(existsSync(layoutFor(p.home).currentLink)).toBe(false);
+    });
+  });
+});
+
+// Hardening slice H1, round 2: the folder check is on by default, and the undo
+// of a copied unit file checks it is still the copied file.
+describe("hardening slice H1, round 2", () => {
+  test("C4: without the test seam the folder check is on: a home below the shared temporary folder is refused and nothing is written", async () => {
+    const p = await sandbox();
+    const before = snapshot(p.root);
+    const lines: string[] = [];
+    expect(await runInstaller(ARGS, deps(p, lines, { trustedFolders: undefined }))).toBe(1);
+    expect(lines.join("\n")).toMatch(/lies under \/[^,]*, which can be written by other accounts/);
+    expect(snapshot(p.root).filter((l) => !l.startsWith("/log"))).toEqual(before.filter((l) => !l.startsWith("/log")));
+  });
+
+  test("the undo of a copied unit file leaves it when it was replaced after the copy", async () => {
+    const p = await sandbox();
+    const layout = layoutFor(p.home);
+    const lines: string[] = [];
+    const base = deps(p, lines);
+    const code = await runInstaller(ARGS, deps(p, lines, {
+      run: async (argv, env) => {
+        if (argv.some((a) => a.endsWith("deploy_release.sh"))) {
+          const other = join(p.root, "replacement.service");
+          writeFileSync(other, "# someone else's unit\n");
+          renameSync(other, layout.unitFile);
+          return 3;
+        }
+        return base.run!(argv, env);
+      },
+    }));
+    expect(code).toBe(1);
+    expect(readFileSync(layout.unitFile, "utf8")).toBe("# someone else's unit\n");
+    expect(lines).toContain("  - kept the file " + layout.unitFile + " (it is no longer the file this run created, so it was left in place)");
+    expect(existsSync(layout.settingsFile)).toBe(false);
   });
 });

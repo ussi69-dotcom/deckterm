@@ -85,11 +85,12 @@ The root step (`scripts/install-root.sh`) does exactly this, and nothing else:
    isolation.
 
 It is safe to run twice. After it, run `install.sh` again with the same options.
-Or add `--sudo`: the installer then shows the command and runs the script with
-one `sudo` straight from its own checkout, and runs nothing else as root. Use
-`--sudo` only where the service account is already trusted with root (it must
-be allowed to run `sudo` anyway): for such an account its own checkout is no new
-way to root; for any other account, copy the script as above.
+Or add `--sudo`: the installer then shows the two lines above and runs exactly
+them with `sudo` (it copies the script to `/root`, then runs that copy, so root
+never runs a file the service account can still change), and runs nothing else
+as root. Use `--sudo` only where the service account is already trusted with
+root (it must be allowed to run `sudo` anyway); for any other account, run the
+lines yourself as above, after reading the copy.
 
 With `--isolation` the root step installs programs that root will run, so it
 must run from a copy of the release that only root can write: the script, the
@@ -113,13 +114,16 @@ When the machine is ready, the installer prints its steps and carries them out:
    spare port, then the service;
 5. records what it installed in `~/apps/deckterm/shared/install.json` (mode 0600):
    the version, the port, the trial port, the unit name, the publish mode, the
-   tmux it found and the time. Nothing else, and no secret;
+   tmux it found, the time, and each file it created (its path, size and
+   SHA-256). Nothing else, and no secret;
 6. prints the address to open and the command that shows the one-time setup
    token. Open the address, paste the token into the setup card, and you are the
    server's owner. The token itself is never printed by the installer.
 
 If a step fails before the release is live, the installer removes what that run
-created (and only that) and says what it removed. Run it again after fixing the
+created (and only that) and says what it removed. It keeps, and names, a file
+that is no longer the one it created, and anything below a folder that another
+account can change by then. Run it again after fixing the
 problem. A run on a machine that is already installed says "Nothing to do" and
 changes nothing.
 
@@ -136,7 +140,7 @@ changes nothing.
 | `--owner-email <address>` | Cloudflare Access only: that account finishes setup with one click, no token. |
 | `--with-backup` | Installs the daily backup timer (`deploy/systemd/deckterm-backup.*`); with another state folder it adds a drop-in that names it. |
 | `--isolation` | Per-user isolation: adds the launch broker to the root step. Turn it on with `DECKTERM_OS_ISOLATION=1` after the first owner exists; DeckTerm refuses isolation while nobody owns the server. |
-| `--sudo` | Runs the printed root step with one `sudo`, after showing it. |
+| `--sudo` | Runs the two printed root-step lines with `sudo` (copy the root script to `/root`, then run the copy), after showing them. |
 
 The installer always binds DeckTerm to `127.0.0.1` and never changes a firewall.
 It refuses, among others: running as root; a placeholder value (such as
@@ -150,6 +154,22 @@ From then on `--uninstall` treats it as the installer's own: `--adopt` followed 
 `--uninstall` removes that install's unit, links and release folders (never its
 state folder, which must not lie inside them).
 
+It also refuses folders that another account on the server could change.
+`~/.config`, `~/.config/systemd` and `~/.config/systemd/user` may be writable by
+their group only when that group is the account's own private group: its primary
+group, with no other member in `/etc/group` and no other account in `/etc/passwd`
+that has it as its primary group. The installer reads those two local files, not
+a directory service such as LDAP, so a group it does not find there counts as
+not private. Otherwise it names the folder and refuses (the fix:
+`chmod g-w <folder>`). Every folder above the state folder,
+`~/apps/deckterm/releases` and `~/apps/deckterm/shared`, up to `/`, must be
+owned by root or the service account and not writable by group or others (the
+account's private group is fine); a shared temporary folder such as `/tmp` is
+not, so a state folder under it is refused. It checks these folders again right
+before `--uninstall` removes anything and before a failed run removes what it
+created. It does not read access control lists (ACLs), so a folder that an ACL
+opens to another account is not detected: keep ACLs off these folders.
+
 ### Remove it
 
 ```bash
@@ -159,11 +179,21 @@ bash scripts/install.sh --uninstall
 stops the service (and refuses when the account's systemd cannot be reached, when
 the service is still running afterwards, or while a backup runs), then removes the
 unit, the release folders and, when the installer installed them, the backup
-timer files. It keeps the state folder and the settings file, and records that in
+timer files. With the backup timer, it checks that no backup runs, stops the
+timer, then waits up to 60 seconds for a backup the timer started in between; if
+one still runs, it refuses, removes nothing and leaves the timer stopped. A backup
+file is removed only when `install.json` lists it as a file the installer created
+and it is unchanged; a backup file added or changed later is kept and named, and
+with an `install.json` from an older installer (without that list) no backup file
+is removed. It refuses when the state folder, its database file `deckterm.db` or
+the settings file lies inside the release folders it deletes (or is a link into
+them), or when the real path of one of the three cannot be read. It keeps the state folder and the settings file, and records that in
 `~/apps/deckterm/shared/uninstalled.json`. `--uninstall --purge` (right away, or
 later from that record) deletes those too, but only after you type the state
 folder's path back exactly, and only when that path has no link in it, is a
-folder this account owns and is still the one the settings file names. It removes
+folder this account owns and is still the one the settings file names; it stops,
+deleting nothing, when that folder cannot be checked (for example, when a folder
+above it cannot be read). It removes
 only an install the installer made or registered (`install.json`), and it refuses
 a record it does not understand.
 
