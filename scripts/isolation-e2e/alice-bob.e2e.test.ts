@@ -922,6 +922,259 @@ describe("restart", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 18b · Restart: verified sessions are adopted (isolation plan slice I7).
+// After a restart DeckTerm gives a session back only when the person, the
+// mapping, the account and the tmux session in the broker's own server all
+// still match what was recorded when it was created; every other session row
+// is ended with one audit reason. Changes "while DeckTerm was stopped" are
+// written straight into the database between the stop and the start, as the
+// harness seeds the owner offline. bob is mapped again here (his mapping was
+// deleted above); charlie, unmapped until here, is mapped to the third
+// throwaway account dtcarol for the uid-change case.
+// ---------------------------------------------------------------------------
+describe("restart: adoption", () => {
+  const sudo = (...args: string[]) =>
+    execFileSync("sudo", ["-n", ...args], { encoding: "utf8" });
+  const scopeActive = (uid: number) => {
+    try {
+      return sudo("systemctl", "is-active", `deckterm-tmuxsrv-${uid}.scope`).trim() === "active";
+    } catch {
+      return false;
+    }
+  };
+  const stopScope = (uid: number) => {
+    try {
+      sudo("systemctl", "stop", `deckterm-tmuxsrv-${uid}.scope`);
+    } catch {
+      // not running
+    }
+  };
+  const rowStatus = (id: string) =>
+    h.readDb("SELECT status FROM terminal_sessions WHERE id = ?", id)[0]?.status;
+  // Every audit row start-up adoption wrote about one session.
+  const adoptionRows = (id: string) =>
+    h
+      .readAudit("resource_id = ? AND reason LIKE 'isolation_reconcile_%'", id)
+      .map((row) => [row.action, row.reason]);
+  const newTerminal = async (persona: { sub: string; email: string }, cwd: string) => {
+    const res = await createTerminal(persona, cwd);
+    expect(res.status).toBe(200);
+    return (await res.json()).id as string;
+  };
+  let aliceKeep = "";
+
+  test("alice's shell survives a restart: same marker, same shell process, output still reaches the server", async () => {
+    aliceKeep = await newTerminal(PERSONAS.alice, ALICE_HOME);
+    const marker = `KEEP${Math.floor(Math.random() * 1e9)}`;
+    const before = stripAnsi(
+      await h.runInTerminal(PERSONAS.alice, aliceKeep, `export DKKEEP=${marker}; echo "PID=$$"`),
+    );
+    const pid = before.match(/PID=(\d+)/)?.[1];
+    expect(pid).toBeTruthy();
+
+    await h.restart();
+
+    expect(rowStatus(aliceKeep)).toBe("active");
+    expect(adoptionRows(aliceKeep)).toEqual([
+      ["session.reconcile_adopted", "isolation_reconcile_adopted"],
+    ]);
+    const after = stripAnsi(
+      await h.runInTerminal(PERSONAS.alice, aliceKeep, 'echo "KEPT=$DKKEEP PID=$$"'),
+    );
+    expect(after).toContain(`KEPT=${marker} PID=${pid}`);
+
+    // The capture pipe of the adopted session is still open.
+    const port = new URL(h.baseUrl).port;
+    const spool = `/var/lib/deckterm/capture/${buildTmuxSessionName({
+      namespace: resolveTmuxSessionNamespace({ port }),
+      terminalId: aliceKeep,
+    })}/pipe.log`;
+    const n = Math.floor(Math.random() * 1e9);
+    await h.runInTerminal(PERSONAS.alice, aliceKeep, `printf 'AFTER%sOK\\n' ${n}`);
+    const read = () => {
+      try {
+        return readFileSync(spool, "utf8");
+      } catch {
+        return "";
+      }
+    };
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline && !read().includes(`AFTER${n}OK`)) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    expect(read()).toContain(`AFTER${n}OK`);
+  }, 90000);
+
+  test("a server bob started himself on his own socket is not adopted: row ended, isolation_reconcile_foreign_server", async () => {
+    const bobRoot = await mapUser(userIds.bob, "dtbob");
+    await grantTerminalCreate(userIds.bob, bobRoot);
+    const bobUid = h.unixUid("dtbob");
+    const id = await newTerminal(PERSONAS.bob, BOB_HOME);
+    try {
+      const where = stripAnsi(
+        await h.runInTerminal(
+          PERSONAS.bob,
+          id,
+          "echo \"SOCK=${TMUX%%,*} NAME=$(tmux display-message -p '#S')\"",
+        ),
+      );
+      const found = where.match(/SOCK=(\/\S+) NAME=(\S+)/);
+      expect(found).not.toBeNull();
+      const [, sock, name] = found!;
+      // In a few seconds, from inside his own scope, bob replaces the server
+      // DeckTerm's broker started with one of his own, under the same session
+      // name. DeckTerm is stopped by then, so nothing sees the attach end.
+      await h.runInTerminal(
+        PERSONAS.bob,
+        id,
+        `setsid nohup sh -c 'sleep 10; tmux -S "$0" kill-server; tmux -S "$0" new-session -d -s "$1" sleep 3600' '${sock}' '${name}' >/dev/null 2>&1 </dev/null &`,
+      );
+      await h.restart(async () => {
+        // The broker's server ran bob's shell in that session; the server bob
+        // started himself runs `sleep` there.
+        const deadline = Date.now() + 30_000;
+        let replaced = false;
+        while (Date.now() < deadline && !replaced) {
+          await new Promise((r) => setTimeout(r, 500));
+          try {
+            replaced =
+              sudo(
+                "-u",
+                "dtbob",
+                "tmux",
+                "-S",
+                sock,
+                "display-message",
+                "-p",
+                "-t",
+                name,
+                "#{pane_current_command}",
+              ).trim() === "sleep";
+          } catch {
+            replaced = false;
+          }
+        }
+        expect(replaced).toBe(true);
+      });
+      expect(rowStatus(id)).toBe("ended");
+      expect(adoptionRows(id)).toEqual([
+        ["session.reconcile_denied", "isolation_reconcile_foreign_server"],
+      ]);
+      // The foreign server is left alone (only revocation stops a scope).
+      expect(scopeActive(bobUid)).toBe(true);
+    } finally {
+      stopScope(bobUid);
+    }
+  }, 120000);
+
+  test("bob disabled while DeckTerm was stopped: his rows are ended and his scope is gone", async () => {
+    const bobUid = h.unixUid("dtbob");
+    const id = await newTerminal(PERSONAS.bob, BOB_HOME);
+    expect(scopeActive(bobUid)).toBe(true);
+    try {
+      await h.restart(() => {
+        h.writeDb("UPDATE users SET disabled = 1 WHERE id = ?", userIds.bob);
+      });
+      expect(rowStatus(id)).toBe("ended");
+      expect(adoptionRows(id)).toEqual([
+        ["terminal.revoked", "isolation_reconcile_user_disabled"],
+      ]);
+      expect(scopeActive(bobUid)).toBe(false);
+    } finally {
+      await h.fetchAs(PERSONAS.owner, `/api/users/${userIds.bob}`, {
+        method: "PATCH",
+        headers: jsonHeaders,
+        body: JSON.stringify({ disabled: false }),
+      });
+    }
+  }, 90000);
+
+  test("a session row written before the upgrade (no binding) is ended once", async () => {
+    const id = await newTerminal(PERSONAS.alice, ALICE_HOME);
+    await h.restart(() => {
+      h.writeDb("DELETE FROM brokered_session_bindings WHERE terminal_id = ?", id);
+    });
+    expect(rowStatus(id)).toBe("ended");
+    expect(adoptionRows(id)).toEqual([
+      ["session.reconcile_denied", "isolation_reconcile_unbound"],
+    ]);
+    // A second restart does not judge it again; alice's kept shell is
+    // adopted again.
+    await h.restart();
+    expect(adoptionRows(id)).toHaveLength(1);
+    expect(rowStatus(aliceKeep)).toBe("active");
+  }, 90000);
+
+  test("alice re-mapped while DeckTerm was stopped: her session is not adopted", async () => {
+    await h.restart(() => {
+      h.writeDb(
+        "UPDATE user_os_mappings SET updated_at = ? WHERE user_id = ?",
+        new Date(Date.now() + 1000).toISOString(),
+        userIds.alice,
+      );
+    });
+    expect(rowStatus(aliceKeep)).toBe("ended");
+    expect(adoptionRows(aliceKeep).slice(0, 1)).toEqual([
+      ["session.reconcile_denied", "isolation_reconcile_mapping_changed"],
+    ]);
+    const att = await h.attachTerminal(PERSONAS.alice, aliceKeep);
+    expect(att.opened).toBe(false);
+    // The mapping itself is still active: alice can open a new terminal.
+    const res = await createTerminal(PERSONAS.alice, ALICE_HOME);
+    expect(res.status).toBe(200);
+  }, 90000);
+
+  test("a uid change of the account while DeckTerm was stopped suspends the mapping (drift) and adopts nothing", async () => {
+    const carolRoot = await mapUser(userIds.charlie, "dtcarol");
+    await grantTerminalCreate(userIds.charlie, carolRoot);
+    const oldUid = h.unixUid("dtcarol");
+    const id = await newTerminal(PERSONAS.charlie, "/home/dtcarol");
+    let newUid = oldUid + 10000;
+    const taken = (uid: number) => {
+      try {
+        execFileSync("getent", ["passwd", String(uid)]);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    while (taken(newUid)) newUid++;
+    try {
+      await h.restart(async () => {
+        // usermod refuses an account with running processes: stop its scope.
+        stopScope(oldUid);
+        for (let i = 0; i < 40; i++) {
+          try {
+            execFileSync("pgrep", ["-u", String(oldUid)]);
+            await new Promise((r) => setTimeout(r, 250));
+          } catch {
+            break;
+          }
+        }
+        sudo("usermod", "-u", String(newUid), "dtcarol");
+      });
+      const mapping = h.readDb(
+        "SELECT status, suspend_reason FROM user_os_mappings WHERE user_id = ?",
+        userIds.charlie,
+      )[0];
+      expect(mapping).toEqual({ status: "suspended", suspend_reason: "os_mapping_drift" });
+      expect(
+        adoptionRows(id).filter(([, reason]) => reason === "isolation_reconcile_adopted"),
+      ).toEqual([]);
+      const att = await h.attachTerminal(PERSONAS.charlie, id);
+      expect(att.opened).toBe(false);
+    } finally {
+      stopScope(newUid);
+      try {
+        sudo("usermod", "-u", String(oldUid), "dtcarol");
+      } catch {
+        // left for the next setup-accounts run
+      }
+    }
+  }, 120000);
+});
+
+// ---------------------------------------------------------------------------
 // 17 · Phase B — tunnel actors are untrusted in isolation mode
 // ---------------------------------------------------------------------------
 describe("phase B: tunnel actors denied", () => {

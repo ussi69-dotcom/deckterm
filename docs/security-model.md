@@ -248,6 +248,28 @@ isolation (or deny). Specific 1.0 scoping:
   service manager) or files the person left behind (shell start-up files, keys). So an account one
   person has used is never given to another person: make a new account for the new person, and
   lock or remove the old one with the system's own tools.
+- **What a restart of DeckTerm does under isolation.** Each person's tmux server runs in its own
+  systemd scope and outlives a DeckTerm restart. At start-up DeckTerm gives a recorded session
+  back ("adopts" it) only when all of these hold: it was started under isolation and has the
+  binding written when it was created; the person still exists and is not disabled; the person's
+  mapping is active and is exactly the mapping the binding recorded (any re-map, even of the same
+  account, breaks this); the Unix account still has the recorded uid and gid and still passes the
+  eligibility rules; the root helper proves the tmux server on that account's socket is the one it
+  started and recorded (protocol 3, `verify-server`); and that server lists the session under its
+  name with the creation time recorded in the binding. Every other session row is ended with one
+  audit reason (`isolation_reconcile_*`). A person's server scope is stopped at start-up only for a
+  revocation reason (a disabled person, a suspended mapping, an account that drifted, which also
+  suspends the mapping), through the same revocation path as on a running server. When the root
+  helper gives no usable answer (a timeout, an older helper, a host with only cgroup v1) the row is
+  left active and unattached, and judged again when it is next opened; it is never handed to
+  anyone. A legacy row is never brought back under isolation, and a brokered session is never
+  looked up on DeckTerm's own shared tmux server. Accepted limit: inside their own scope a person
+  can replace their own tmux server or rename their own sessions; what that server says is the
+  person's own word and decides only that person's own rows (a replaced server is never adopted, a
+  renamed session is ended). The check is one moment: a person who renames their own sessions right
+  after it can make their own row show another of their own sessions, exactly as they can on a
+  running server; it never reaches another person's row. A reboot ends every session (the scopes do not survive it); run only
+  one isolation-mode DeckTerm per machine, because scope names are per account, not per instance.
 
 ### 8.2 Current reversible-file-delete boundary
 

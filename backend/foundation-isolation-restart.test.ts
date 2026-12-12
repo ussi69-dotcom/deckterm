@@ -1,0 +1,725 @@
+import { ApiRequest as Request } from "./test-support/api-request";
+import { afterAll, beforeAll, describe, expect, mock, spyOn, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  bootstrapFirstAdmin,
+  createInvitedUser,
+  createOsMapping,
+  getOsMappingVersion,
+  initializeFoundationState,
+  recordBrokeredSessionBinding,
+  recordTerminalSession,
+  setUserDisabled,
+  suspendOsMapping,
+} from "./services/foundation-state";
+import { buildTmuxSessionName } from "./tmux-session-names";
+
+/**
+ * Isolation plan slice I7 (design 5.4 and 5.5): what start-up does under
+ * isolation with sessions recorded as active. A session whose binding still
+ * matches the person, the mapping, the account and the tmux session in the
+ * broker's own server is kept and attached through the person's own backend;
+ * every other row is ended with one audit reason, or left alone when the
+ * broker gives no answer. A scope is stopped only for a revocation reason
+ * (a disabled person, a suspended mapping, account drift). The shared tmux
+ * server is never asked about a brokered row.
+ *
+ * Foundation-bearing and loads the server, so this file runs as its own
+ * chained `bun test` call in test:unit. The broker client is mocked for the
+ * whole file (the mock is process-wide): no test reaches the real broker.
+ */
+
+// A short start-up deadline, read when the server loads, so the case of an
+// account that never answers (review P1-2) runs out quickly.
+const STARTUP_DEADLINE_MS = 1500;
+const previousDeadline = process.env.DECKTERM_STARTUP_TMUX_TIMEOUT_MS;
+process.env.DECKTERM_STARTUP_TMUX_TIMEOUT_MS = String(STARTUP_DEADLINE_MS);
+
+const realBrokerClient = await import("./services/broker-client");
+const SESSION_CREATED_FORMAT = "#{session_name}\t#{session_created}\t#{pid}";
+type ExecCall = { uid: number; session: string; profileArgs: string[] };
+const execCalls: ExecCall[] = [];
+const spawnCalls: Array<{ uid: number; profileArgs: string[] }> = [];
+const killCalls: unknown[] = [];
+// Per session id: what brokerKill answers for that unit (default 0, proven),
+// and the row's status at the moment its unit stop was asked.
+const unitKillAnswers = new Map<string, number | "hang" | "defer">();
+// "defer": the stop of this unit answers 0 only when the test says so.
+const deferredUnitKills = new Map<string, Array<(code: number) => void>>();
+const statusAtUnitKill = new Map<string, string | null>();
+let statusOf: (id: string) => string | null = () => null;
+const verifyCalls: number[] = [];
+// Per uid: the verify-server answer (null: no usable answer, as after a
+// timeout) and the list-sessions answer (null: refused).
+const verifyAnswers = new Map<number, unknown>();
+const listAnswers = new Map<number, string>();
+mock.module("./services/broker-client", () => ({
+  ...realBrokerClient,
+  // The handshake does not run in tests; the server is told the broker speaks
+  // protocol 3, as an installed broker of this release does.
+  brokerSpeaksServerProof: () => true,
+  brokerVerifyServer: async (uid: number) => {
+    verifyCalls.push(uid);
+    const answer = verifyAnswers.get(uid);
+    // "hang": the account never answers (review P1-2).
+    if (answer === "hang") return new Promise(() => {});
+    return answer ?? null;
+  },
+  brokerExec: async (opts: ExecCall) => {
+    execCalls.push({ uid: opts.uid, session: opts.session, profileArgs: [...opts.profileArgs] });
+    const [sub, flag, format] = opts.profileArgs;
+    if (sub === "list-sessions" && flag === "-F" && format === SESSION_CREATED_FORMAT) {
+      const answer = listAnswers.get(opts.uid);
+      return answer === undefined
+        ? { code: 1, stdout: "", stderr: "mocked refusal" }
+        : { code: 0, stdout: answer, stderr: "" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  },
+  brokerSpawn: (opts: { uid: number; profileArgs: string[] }) => {
+    spawnCalls.push({ uid: opts.uid, profileArgs: [...opts.profileArgs] });
+    return { pid: 4242, exited: new Promise(() => {}), kill() {} } as any;
+  },
+  brokerKill: async (target: { session?: string }) => {
+    killCalls.push(target);
+    if (target.session) {
+      statusAtUnitKill.set(target.session, statusOf(target.session));
+      const answer = unitKillAnswers.get(target.session) ?? 0;
+      // "hang": the stop of this unit never answers.
+      if (answer === "hang") return new Promise<number>(() => {});
+      if (answer === "defer") {
+        return new Promise<number>((resolve) => {
+          const waiting = deferredUnitKills.get(target.session!) ?? [];
+          waiting.push(resolve);
+          deferredUnitKills.set(target.session!, waiting);
+        });
+      }
+      return answer;
+    }
+    return 0;
+  },
+  brokerCheck: () => {
+    throw new Error("brokerCheck must not run in this test");
+  },
+  brokerCheckDetailed: () => {
+    throw new Error("brokerCheckDetailed must not run in this test");
+  },
+}));
+
+// Stand-in Unix accounts: names starting with "dk-rs-" resolve to an eligible
+// account from this table (a different uid there is drift).
+const realEligibility = await import("./services/os-mapping-eligibility");
+const realGatherFacts = realEligibility.gatherOsAccountFacts;
+const realResolvePolicy = realEligibility.resolveEligibilityPolicy;
+const standInAccounts = new Map<string, { uid: number; gid: number }>();
+mock.module("./services/os-mapping-eligibility", () => ({
+  ...realEligibility,
+  gatherOsAccountFacts: (username: string, protectedPaths: string[]) => {
+    const account = standInAccounts.get(username);
+    if (!account) return realGatherFacts(username, protectedPaths);
+    const policy = realResolvePolicy(process.env);
+    return {
+      exists: true,
+      username,
+      uid: account.uid,
+      gid: account.gid,
+      loginShell: "/bin/bash",
+      home: "/nonexistent-dk-rs-home",
+      groupGids: [account.gid, policy.requiredGroupGid],
+      canWriteProtectedPath: false,
+    };
+  },
+}));
+
+const TEAM = "test-team";
+const AUD = "our-app";
+const NAMESPACE = "dkrestart";
+const ENV_KEYS = [
+  "DECKTERM_STATE_DIR",
+  "ALLOWED_FILE_ROOTS",
+  "DECKTERM_RUNTIME_ENV",
+  "DECKTERM_PUBLISH_MODE",
+  "DECKTERM_LEGACY_NO_BOOTSTRAP",
+  "DECKTERM_OS_ISOLATION",
+  "CF_ACCESS_REQUIRED",
+  "CF_ACCESS_TEAM_NAME",
+  "CF_ACCESS_AUD",
+  "TMUX_BACKEND",
+  "TMUX_SESSION_NAMESPACE",
+] as const;
+const previousEnv: Record<string, string | undefined> = {};
+for (const key of ENV_KEYS) previousEnv[key] = process.env[key];
+const originalFetch = globalThis.fetch;
+const dirs: string[] = [];
+
+let app: { fetch: (req: Request) => Response | Promise<Response> };
+let db: import("bun:sqlite").Database;
+let signJwt: (sub: string) => Promise<string>;
+let reconcileSessionsOnStartup: (db: import("bun:sqlite").Database) => Promise<number>;
+let workDir = "";
+const sharedCalls: string[] = [];
+const ownerSub = "owner-sub";
+const NOW = Math.floor(Date.now() / 1000);
+
+const sessionName = (id: string) =>
+  buildTmuxSessionName({ namespace: NAMESPACE, terminalId: id });
+
+beforeAll(async () => {
+  const pair = await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"],
+  );
+  const jwk = {
+    ...(await crypto.subtle.exportKey("jwk", pair.publicKey)),
+    kid: "key-1",
+    use: "sig",
+  };
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) === `https://${TEAM}.cloudflareaccess.com/cdn-cgi/access/certs`) {
+      return Response.json({ keys: [jwk] });
+    }
+    return originalFetch(input as RequestInfo, init);
+  }) as typeof fetch;
+  const encode = (value: unknown) =>
+    Buffer.from(JSON.stringify(value)).toString("base64url");
+  signJwt = async (sub: string) => {
+    const now = Math.floor(Date.now() / 1000);
+    const content = `${encode({ alg: "RS256", kid: "key-1" })}.${encode({
+      sub,
+      email: `${sub}@example.test`,
+      iss: `https://${TEAM}.cloudflareaccess.com`,
+      aud: [AUD],
+      iat: now,
+      exp: now + 3600,
+    })}`;
+    const signature = await crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      pair.privateKey,
+      Buffer.from(content),
+    );
+    return `${content}.${Buffer.from(signature).toString("base64url")}`;
+  };
+
+  const parent = mkdtempSync(join(tmpdir(), "dk-restart-"));
+  dirs.push(parent);
+  const stateDir = join(parent, "s");
+  workDir = join(parent, "w");
+  mkdirSync(workDir);
+  process.env.DECKTERM_STATE_DIR = stateDir;
+  process.env.ALLOWED_FILE_ROOTS = workDir;
+  process.env.DECKTERM_RUNTIME_ENV = "development";
+  process.env.CF_ACCESS_REQUIRED = "1";
+  process.env.CF_ACCESS_TEAM_NAME = TEAM;
+  process.env.CF_ACCESS_AUD = AUD;
+  process.env.TMUX_BACKEND = "1";
+  process.env.TMUX_SESSION_NAMESPACE = NAMESPACE;
+  delete process.env.DECKTERM_PUBLISH_MODE;
+  delete process.env.DECKTERM_LEGACY_NO_BOOTSTRAP;
+  delete process.env.DECKTERM_OS_ISOLATION;
+
+  const seed = await initializeFoundationState({
+    stateDir,
+    allowedFileRoots: [workDir],
+    env: {},
+  });
+  const token = readFileSync(join(stateDir, "bootstrap-token"), "utf8").trim();
+  const bootstrapped = await bootstrapFirstAdmin({
+    state: seed,
+    stateDir,
+    actorUserId: ownerSub,
+    actorEmail: `${ownerSub}@example.test`,
+    token,
+    authIdentity: { provider: "cloudflare_access", providerSubject: ownerSub },
+    env: {},
+  });
+  if (!bootstrapped.ok) throw new Error(`bootstrap failed: ${bootstrapped.error}`);
+  seed.db.close();
+
+  const server = await import("./server");
+  reconcileSessionsOnStartup = server.reconcileSessionsOnStartup;
+  app = server.createWebApp();
+  const state = await initializeFoundationState({
+    stateDir,
+    allowedFileRoots: [workDir],
+    env: {},
+  });
+  db = state.db;
+  statusOf = (id) => status(id);
+
+  // Every question to the shared tmux server is recorded: none may be about
+  // a brokered row.
+  const { TmuxTerminalBackend } = await import("./services/tmux-terminal-backend");
+  for (const method of [
+    "sessionLiveness",
+    "getSessionInfo",
+    "capture",
+    "attach",
+    "listSessions",
+    "sessionExists",
+    "kill",
+  ] as const) {
+    spyOn(TmuxTerminalBackend.prototype, method).mockImplementation((async (
+      ...args: unknown[]
+    ) => {
+      sharedCalls.push(`${method}:${String(args[0])}`);
+      throw new Error(`the shared tmux backend was asked: ${method}`);
+    }) as never);
+  }
+});
+
+afterAll(() => {
+  if (previousDeadline === undefined) delete process.env.DECKTERM_STARTUP_TMUX_TIMEOUT_MS;
+  else process.env.DECKTERM_STARTUP_TMUX_TIMEOUT_MS = previousDeadline;
+  globalThis.fetch = originalFetch;
+  for (const key of ENV_KEYS) {
+    if (previousEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = previousEnv[key];
+  }
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function person(name: string, uid: number, opts: { map?: boolean } = {}): string {
+  const userId = createInvitedUser(db, {
+    provider: "cloudflare_access",
+    issuer: TEAM,
+    subject: `${name}-sub`,
+    role: "member",
+  }).user.id;
+  if (opts.map !== false) {
+    standInAccounts.set(`dk-rs-${name}`, { uid, gid: uid });
+    createOsMapping(db, {
+      userId,
+      osUsername: `dk-rs-${name}`,
+      osUid: uid,
+      osGid: uid,
+      createdBy: "test",
+    });
+  }
+  return userId;
+}
+
+/** An active brokered row (what a session looks like after a restart). */
+function row(id: string, userId: string, osUid: number, execKind: "brokered" | "legacy" = "brokered") {
+  recordTerminalSession(db, {
+    id,
+    actorUserId: userId,
+    cwd: workDir,
+    status: "active",
+    execKind,
+    osUid: execKind === "brokered" ? osUid : null,
+  });
+}
+
+/** A company sign-in session row of this person (seeded as the sign-in
+ *  route would leave it). */
+function signIn(id: string, userId: string) {
+  const now = Date.now();
+  db.query(
+    `INSERT INTO auth_sessions
+       (id, handle_hash, user_id, provider, issuer, subject, email, user_agent,
+        config_fingerprint, created_at, last_activity_at, idle_expires_at, expires_at)
+     VALUES (?, ?, ?, 'oidc', 'https://issuer.test', ?, NULL, 'test', 'fp', ?, ?, ?, ?)`,
+  ).run(id, `hash-${id}`, userId, `subject-${id}`, now, now, now + 3_600_000, now + 86_400_000);
+}
+
+function signInRevoked(id: string): string | null {
+  const found = db
+    .query("SELECT revoke_reason FROM auth_sessions WHERE id = ?")
+    .get(id) as { revoke_reason: string | null } | null;
+  return found?.revoke_reason ?? null;
+}
+
+function bind(id: string, userId: string, name: string, uid: number, created: number) {
+  const ok = recordBrokeredSessionBinding(db, {
+    terminalId: id,
+    userId,
+    osUsername: `dk-rs-${name}`,
+    osUid: uid,
+    osGid: uid,
+    mappingUpdatedAt: getOsMappingVersion(db, userId)!,
+    tmuxSessionName: sessionName(id),
+    tmuxSessionCreated: created,
+    brokerProtocol: 3,
+  });
+  if (!ok) throw new Error(`binding not written for ${id}`);
+}
+
+const proven = (uid: number, pid: number) => ({
+  scopeActive: true,
+  serverProven: true,
+  listenerPid: pid,
+  processUidMatches: true,
+  processInScope: true,
+  recordPresent: true,
+  recordBootMatches: true,
+  processIsRecorded: true,
+});
+
+function status(id: string): string | null {
+  const found = db
+    .query("SELECT status FROM terminal_sessions WHERE id = ?")
+    .get(id) as { status: string } | null;
+  return found?.status ?? null;
+}
+
+function auditRows(id: string): Array<[string, string, string]> {
+  return (
+    db
+      .query(
+        "SELECT action, decision, reason FROM audit_events WHERE resource_id = ? ORDER BY id",
+      )
+      .all(id) as Array<{ action: string; decision: string; reason: string }>
+  ).map((r) => [r.action, r.decision, r.reason]);
+}
+
+async function until(check: () => boolean, ms = 5000) {
+  const deadline = Date.now() + ms;
+  while (!check() && Date.now() < deadline) await Bun.sleep(20);
+  return check();
+}
+
+const attachSpawnsOf = (id: string) =>
+  spawnCalls.filter(
+    (call) =>
+      call.profileArgs[0] === "attach-session" &&
+      call.profileArgs.includes(sessionName(id)),
+  );
+
+const kills = (id: string, uid: number) =>
+  execCalls.filter(
+    (call) =>
+      call.uid === uid &&
+      call.profileArgs[0] === "kill-session" &&
+      call.profileArgs.includes(sessionName(id)),
+  );
+
+describe("start-up under isolation", () => {
+  let users: Record<string, string> = {};
+  let reconciled = 0;
+
+  beforeAll(async () => {
+    process.env.DECKTERM_OS_ISOLATION = "1";
+    users = {
+      alice: person("alice", 62001),
+      bob: person("bob", 62002),
+      carol: person("carol", 62003),
+      dave: person("dave", 62004),
+      erin: person("erin", 62005),
+      frank: person("frank", 62006),
+      gina: person("gina", 62007),
+      hank: person("hank", 62008),
+      ivy: person("ivy", 62009),
+      mia: person("mia", 62010, { map: false }),
+      nora: person("nora", 62011, { map: false }),
+    };
+    // alice: one session that passes every check, one replaced, one legacy row.
+    row("rs-alice-1", users.alice, 62001);
+    bind("rs-alice-1", users.alice, "alice", 62001, NOW - 100);
+    row("rs-alice-2", users.alice, 62001);
+    bind("rs-alice-2", users.alice, "alice", 62001, NOW - 90);
+    row("rs-alice-legacy", users.alice, 62001, "legacy");
+    verifyAnswers.set(62001, proven(62001, 5001));
+    listAnswers.set(
+      62001,
+      `${sessionName("rs-alice-1")}\t${NOW - 100}\t5001\n${sessionName("rs-alice-2")}\t${NOW - 10}\t5001\n`,
+    );
+    // bob: disabled while the server was stopped.
+    row("rs-bob-1", users.bob, 62002);
+    bind("rs-bob-1", users.bob, "bob", 62002, NOW - 100);
+    setUserDisabled(db, { userId: users.bob, disabled: true });
+    verifyAnswers.set(62002, proven(62002, 5002));
+    listAnswers.set(62002, `${sessionName("rs-bob-1")}\t${NOW - 100}\t5002\n`);
+    // carol: the broker gives no answer (a timeout reads as null).
+    row("rs-carol-1", users.carol, 62003);
+    bind("rs-carol-1", users.carol, "carol", 62003, NOW - 100);
+    // dave: re-mapped (same account) while stopped: the version changed.
+    row("rs-dave-1", users.dave, 62004);
+    bind("rs-dave-1", users.dave, "dave", 62004, NOW - 100);
+    db.query("UPDATE user_os_mappings SET updated_at = ? WHERE user_id = ?").run(
+      "2099-01-01T00:00:00.000Z",
+      users.dave,
+    );
+    verifyAnswers.set(62004, proven(62004, 5004));
+    listAnswers.set(62004, `${sessionName("rs-dave-1")}\t${NOW - 100}\t5004\n`);
+    // erin: the scope is gone (a reboot).
+    row("rs-erin-1", users.erin, 62005);
+    bind("rs-erin-1", users.erin, "erin", 62005, NOW - 100);
+    verifyAnswers.set(62005, { ...proven(62005, 5005), scopeActive: false, serverProven: null, listenerPid: null });
+    // frank: a server he started himself answers on his socket.
+    row("rs-frank-1", users.frank, 62006);
+    bind("rs-frank-1", users.frank, "frank", 62006, NOW - 100);
+    verifyAnswers.set(62006, { ...proven(62006, 5006), serverProven: false, processIsRecorded: false });
+    listAnswers.set(62006, `${sessionName("rs-frank-1")}\t${NOW - 100}\t5006\n`);
+    // gina: a row made before the upgrade (no binding).
+    row("rs-gina-1", users.gina, 62007);
+    verifyAnswers.set(62007, proven(62007, 5007));
+    listAnswers.set(62007, `${sessionName("rs-gina-1")}\t${NOW - 100}\t5007\n`);
+    // hank: mapping suspended while stopped.
+    row("rs-hank-1", users.hank, 62008);
+    bind("rs-hank-1", users.hank, "hank", 62008, NOW - 100);
+    suspendOsMapping(db, { userId: users.hank, reason: "test" });
+    // ivy: the account's uid changed (drift).
+    row("rs-ivy-1", users.ivy, 62009);
+    bind("rs-ivy-1", users.ivy, "ivy", 62009, NOW - 100);
+    standInAccounts.set("dk-rs-ivy", { uid: 62999, gid: 62009 });
+    // mia: no mapping at all; her row names a uid nobody maps.
+    row("rs-mia-1", users.mia, 62010);
+    // gina again: a second row without a binding whose own unit the broker
+    // cannot prove stopped (review P2-1).
+    row("rs-gina-2", users.gina, 62007);
+    unitKillAnswers.set("rs-gina-2", 71);
+    // nora: disabled while stopped, with no mapping. She and bob each hold a
+    // company sign-in session (review P2-2).
+    row("rs-nora-1", users.nora, 62011);
+    setUserDisabled(db, { userId: users.nora, disabled: true });
+    signIn("signin-bob", users.bob);
+    signIn("signin-nora", users.nora);
+    signIn("signin-alice", users.alice);
+
+    reconciled = await reconcileSessionsOnStartup(db);
+  });
+
+  test("a session that passes every check stays active and gets one isolation_reconcile_adopted row; the shared tmux backend is never asked about any row", () => {
+    expect(status("rs-alice-1")).toBe("active");
+    expect(auditRows("rs-alice-1")).toEqual([
+      ["session.reconcile_adopted", "allow", "isolation_reconcile_adopted"],
+    ]);
+    expect(sharedCalls).toEqual([]);
+  });
+
+  test("each other row is ended with exactly one reason", () => {
+    const expected: Record<string, [string, string, string]> = {
+      "rs-alice-2": ["session.reconcile_denied", "deny", "isolation_reconcile_session_replaced"],
+      "rs-alice-legacy": ["session.reconcile_denied", "deny", "isolation_reconcile_legacy_row"],
+      "rs-bob-1": ["terminal.revoked", "allow", "isolation_reconcile_user_disabled"],
+      "rs-dave-1": ["session.reconcile_denied", "deny", "isolation_reconcile_mapping_changed"],
+      "rs-erin-1": ["session.reconcile_denied", "deny", "isolation_reconcile_missing"],
+      "rs-frank-1": ["session.reconcile_denied", "deny", "isolation_reconcile_foreign_server"],
+      "rs-gina-1": ["session.reconcile_denied", "deny", "isolation_reconcile_unbound"],
+      "rs-hank-1": ["terminal.revoked", "allow", "isolation_reconcile_mapping_changed"],
+      "rs-ivy-1": ["terminal.revoked", "allow", "isolation_reconcile_drift"],
+      "rs-mia-1": ["session.reconcile_denied", "deny", "isolation_reconcile_mapping_changed"],
+      "rs-nora-1": ["session.reconcile_denied", "deny", "isolation_reconcile_user_disabled"],
+    };
+    for (const [id, audit] of Object.entries(expected)) {
+      expect({ id, status: status(id), audit: auditRows(id) }).toEqual({
+        id,
+        status: "ended",
+        audit: [audit],
+      });
+    }
+    expect(reconciled).toBe(Object.keys(expected).length);
+  });
+
+  test("a row without a binding has its own unit stopped before the row is ended, and no other row's unit is (review P2-1)", () => {
+    expect(statusAtUnitKill.get("rs-gina-1")).toBe("active");
+    expect(status("rs-gina-1")).toBe("ended");
+    expect(
+      killCalls
+        .filter((target) => "session" in (target as object))
+        .map((target) => (target as { session: string }).session)
+        .sort(),
+    ).toEqual(["rs-gina-1", "rs-gina-2"]);
+  });
+
+  test("a row whose own unit cannot be proven stopped stays active with no isolation_reconcile_unbound row", () => {
+    expect(statusAtUnitKill.get("rs-gina-2")).toBe("active");
+    expect(status("rs-gina-2")).toBe("active");
+    expect(auditRows("rs-gina-2")).toEqual([]);
+    // Its tmux session is not killed either: nothing was ended.
+    expect(kills("rs-gina-2", 62007)).toEqual([]);
+  });
+
+  test("a person disabled while the server was stopped loses their sign-in sessions, with or without a mapping (review P2-2)", () => {
+    expect(signInRevoked("signin-bob")).toBe("user_disabled");
+    expect(signInRevoked("signin-nora")).toBe("user_disabled");
+    expect(signInRevoked("signin-alice")).toBeNull();
+  });
+
+  test("a broker timeout leaves the row active with no audit row", () => {
+    expect(status("rs-carol-1")).toBe("active");
+    expect(auditRows("rs-carol-1")).toEqual([]);
+  });
+
+  test("scopes are stopped only for the revocation reasons, each under the mapping's own uid", () => {
+    expect(
+      killCalls
+        .filter((target) => "tmuxServerUid" in (target as object))
+        .map((target) => JSON.stringify(target))
+        .sort(),
+    ).toEqual(
+      [
+        { tmuxServerUid: 62002 },
+        { tmuxServerUid: 62008 },
+        { tmuxServerUid: 62009 },
+      ].map((target) => JSON.stringify(target)),
+    );
+  });
+
+  test("drift suspends the mapping with the resolver's reason", () => {
+    const mapping = db
+      .query("SELECT status, suspend_reason FROM user_os_mappings WHERE user_id = ?")
+      .get(users.ivy) as { status: string; suspend_reason: string };
+    expect(mapping).toEqual({ status: "suspended", suspend_reason: "os_mapping_drift" });
+  });
+
+  test("the broker is asked only about accounts whose rows passed every local check", () => {
+    // bob, dave, gina (no binding), hank, ivy and mia are decided without it.
+    expect([...new Set(verifyCalls)].sort()).toEqual([62001, 62003, 62005, 62006]);
+  });
+
+  test("a replaced session and a row made before the upgrade have their tmux session killed as their own account", async () => {
+    expect(await until(() => kills("rs-alice-2", 62001).length === 1)).toBe(true);
+    expect(await until(() => kills("rs-gina-1", 62007).length === 1)).toBe(true);
+    // Nothing else is killed: not the adopted session, not the foreign one.
+    expect(kills("rs-alice-1", 62001)).toEqual([]);
+    expect(kills("rs-frank-1", 62006)).toEqual([]);
+  });
+
+  test("the adopted session is attached in the background through the person's own backend, without a second audit row", async () => {
+    expect(await until(() => attachSpawnsOf("rs-alice-1").length === 1)).toBe(true);
+    expect(attachSpawnsOf("rs-alice-1")[0].uid).toBe(62001);
+    expect(auditRows("rs-alice-1")).toEqual([
+      ["session.reconcile_adopted", "allow", "isolation_reconcile_adopted"],
+    ]);
+    expect(sharedCalls).toEqual([]);
+  });
+
+  test("a GET /api/terminals for a row left unknown at start-up judges it again and attaches it through the per-user backend", async () => {
+    verifyAnswers.set(62003, proven(62003, 5003));
+    listAnswers.set(62003, `${sessionName("rs-carol-1")}\t${NOW - 100}\t5003\n`);
+    const res = await app.fetch(
+      new Request("http://deckterm.test/api/terminals", {
+        headers: { "cf-access-jwt-assertion": await signJwt("carol-sub") },
+      }),
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Array<{ id: string }> | { terminals?: Array<{ id: string }> };
+    const listed = Array.isArray(body) ? body : (body.terminals ?? []);
+    expect(listed.map((t) => t.id)).toContain("rs-carol-1");
+    expect(attachSpawnsOf("rs-carol-1").map((call) => call.uid)).toEqual([62003]);
+    expect(status("rs-carol-1")).toBe("active");
+    expect(auditRows("rs-carol-1")).toEqual([
+      ["session.reconcile_adopted", "allow", "isolation_reconcile_adopted"],
+    ]);
+    // Neither the judgement nor the attach went to the shared server. (The
+    // runtime sync that GET runs afterwards still asks it for pane info, for
+    // every brokered terminal: design 1.2 item 5, slice I10.)
+    expect(
+      sharedCalls.filter((call) => /^(sessionLiveness|attach|listSessions|sessionExists|kill):/.test(call)),
+    ).toEqual([]);
+  });
+});
+
+describe("one account that never answers does not hold back the others (review P1-2)", () => {
+  let users: Record<string, string> = {};
+  let startedAt = 0;
+  let tookMs = 0;
+
+  beforeAll(async () => {
+    process.env.DECKTERM_OS_ISOLATION = "1";
+    // Only this block's rows are judged by the next start-up.
+    db.query("UPDATE terminal_sessions SET status = 'ended' WHERE status = 'active'").run();
+    killCalls.length = 0;
+    users = {
+      dis: person("dis", 62101),
+      loc: person("loc", 62102),
+      fast: person("fast", 62103),
+      slow: person("slow", 62104),
+      stuck: person("stuck", 62105),
+    };
+    // stuck: a row without a binding whose own unit stop never answers. It is
+    // listed first: nothing after it may wait for it.
+    row("rs-stuck-1", users.stuck, 62105);
+    unitKillAnswers.set("rs-stuck-1", "hang");
+    // dis: disabled while stopped, mapping kept: revoked.
+    row("rs-dis-1", users.dis, 62101);
+    bind("rs-dis-1", users.dis, "dis", 62101, NOW - 100);
+    setUserDisabled(db, { userId: users.dis, disabled: true });
+    // loc: a local reason (the mapping was removed).
+    row("rs-loc-1", users.loc, 62102);
+    bind("rs-loc-1", users.loc, "loc", 62102, NOW - 100);
+    db.query("DELETE FROM user_os_mappings WHERE user_id = ?").run(users.loc);
+    // fast: answers at once and passes every check.
+    row("rs-fast-1", users.fast, 62103);
+    bind("rs-fast-1", users.fast, "fast", 62103, NOW - 100);
+    verifyAnswers.set(62103, proven(62103, 6103));
+    listAnswers.set(62103, `${sessionName("rs-fast-1")}\t${NOW - 100}\t6103\n`);
+    // slow: its verify-server never answers within the deadline.
+    row("rs-slow-1", users.slow, 62104);
+    bind("rs-slow-1", users.slow, "slow", 62104, NOW - 100);
+    verifyAnswers.set(62104, "hang");
+
+    startedAt = Date.now();
+    await reconcileSessionsOnStartup(db);
+    tookMs = Date.now() - startedAt;
+  });
+
+  test("a disabled person with a mapping is still revoked, with the audit row", () => {
+    // The start-up step did run into its deadline.
+    expect(tookMs).toBeGreaterThanOrEqual(STARTUP_DEADLINE_MS - 50);
+    expect(status("rs-dis-1")).toBe("ended");
+    expect(auditRows("rs-dis-1")).toEqual([
+      ["terminal.revoked", "allow", "isolation_reconcile_user_disabled"],
+    ]);
+    expect(killCalls).toContainEqual({ tmuxServerUid: 62101 });
+  });
+
+  test("a row ended for a local reason is still ended, once", () => {
+    expect(status("rs-loc-1")).toBe("ended");
+    expect(auditRows("rs-loc-1")).toEqual([
+      ["session.reconcile_denied", "deny", "isolation_reconcile_mapping_changed"],
+    ]);
+  });
+
+  test("another account whose facts arrived is still adopted; the slow account's row stays active with no audit row", () => {
+    expect(status("rs-fast-1")).toBe("active");
+    expect(auditRows("rs-fast-1")).toEqual([
+      ["session.reconcile_adopted", "allow", "isolation_reconcile_adopted"],
+    ]);
+    expect(status("rs-slow-1")).toBe("active");
+    expect(auditRows("rs-slow-1")).toEqual([]);
+  });
+
+  test("a unit stop that never answers holds back only its own row: the row stays active, the revocation above still ran", () => {
+    expect(statusAtUnitKill.get("rs-stuck-1")).toBe("active");
+    expect(status("rs-stuck-1")).toBe("active");
+    expect(auditRows("rs-stuck-1")).toEqual([]);
+    expect(status("rs-dis-1")).toBe("ended");
+  });
+});
+
+describe("two paths that prove the stop of the same row's unit end the row once (re-check of the review)", () => {
+  test("one isolation_reconcile_unbound row, not two", async () => {
+    process.env.DECKTERM_OS_ISOLATION = "1";
+    db.query("UPDATE terminal_sessions SET status = 'ended' WHERE status = 'active'").run();
+    const twice = person("twice", 62201);
+    row("rs-twice-1", twice, 62201);
+    unitKillAnswers.set("rs-twice-1", "defer");
+
+    // Start-up, and beside it a second judgement of the same still active
+    // row (as a restore does when the person opens it): both ask for the stop.
+    const first = reconcileSessionsOnStartup(db);
+    const second = reconcileSessionsOnStartup(db);
+    const asked = () => deferredUnitKills.get("rs-twice-1")?.length ?? 0;
+    const deadline = Date.now() + 1000;
+    while (asked() < 2 && Date.now() < deadline) await Bun.sleep(10);
+    expect(asked()).toBe(2);
+    expect(status("rs-twice-1")).toBe("active");
+    for (const answer of deferredUnitKills.get("rs-twice-1")!) answer(0);
+    await Promise.all([first, second]);
+
+    expect(status("rs-twice-1")).toBe("ended");
+    expect(auditRows("rs-twice-1")).toEqual([
+      ["session.reconcile_denied", "deny", "isolation_reconcile_unbound"],
+    ]);
+  });
+});

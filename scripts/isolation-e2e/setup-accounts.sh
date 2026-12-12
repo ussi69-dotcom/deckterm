@@ -8,7 +8,7 @@
 #   sudo scripts/isolation-e2e/setup-accounts.sh
 set -euo pipefail
 
-USERS=("dtalice" "dtbob")
+USERS=("dtalice" "dtbob" "dtcarol")
 GROUP="deckterm-users"
 
 if [[ "$(id -u)" != "0" ]]; then

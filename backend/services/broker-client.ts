@@ -245,9 +245,11 @@ export async function brokerCheck(
 // `ok`; it counts as protocol 1.
 // ---------------------------------------------------------------------------
 
-/** The broker protocol this server needs. Slice I4 raises the broker to 3;
- *  from slice I7 on the server requires 3. */
-export const REQUIRED_BROKER_PROTOCOL = 2;
+/** The broker protocol this server needs. Slice I4 raised the broker to 3;
+ *  from slice I7 on the server requires 3: start-up adoption asks
+ *  verify-server, and with an older broker every session that passed the
+ *  local checks would stay recorded as active and never be given back. */
+export const REQUIRED_BROKER_PROTOCOL = 3;
 
 /** The installed files the broker hashes (broker.json is rewritten by the
  *  installer and never compared). Same list as INSTALLED_FILES in the broker. */

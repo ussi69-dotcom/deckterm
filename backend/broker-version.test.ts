@@ -100,8 +100,8 @@ describe("decideBrokerCompatibility", () => {
     });
   });
 
-  test("the server in this slice requires protocol 2", () => {
-    expect(REQUIRED_BROKER_PROTOCOL).toBe(2);
+  test("from slice I7 on the server requires protocol 3", () => {
+    expect(REQUIRED_BROKER_PROTOCOL).toBe(3);
     expect([...BROKER_INSTALLED_FILES]).toEqual([
       "deckterm-broker",
       "deckterm-capture",
