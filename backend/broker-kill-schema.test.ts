@@ -537,7 +537,7 @@ describe("hardening H1-3: only a missing registry entry is 'nothing to kill'", (
 /** A stand-in /proc: one folder per pid. `status`: the file's text; null for
  *  a pid folder without a status file (the process vanished between the
  *  listing and the read); "dir" for a status that cannot be read. */
-function procTree(pids: Record<string, string | null>): string {
+function procTree(pids: Record<string, string | Buffer | null>): string {
   const root = mkdtempSync(join(tmpdir(), "dk-proc-"));
   dirs.push(root);
   const fs = require("node:fs");
@@ -614,6 +614,53 @@ describe("hardening H1 round 3: uid-idle answers 0 only when no process has the 
       expect(r.stdout).toBe("");
       expect(r.stderr).toContain("cannot tell");
     }
+  });
+
+  test("re-check K1: a process name cannot show a false Uid line; two Uid lines are 'cannot tell'", () => {
+    // The kernel escapes only "\n" and "\\" in Name:, so a name may hold "\r"
+    // or a form feed, which a text reader would take for a line end.
+    const forged = (sep: string) =>
+      `Name:\tx${sep}Uid:\t9\t9\t9\t9\nState:\tS (sleeping)\nUid:\t1003\t1003\t1003\t1003\nGid:\t1\t1\t1\t1\n`;
+    const results = runCases(
+      ["\r", "\f", "\v", "\u2028"].map((sep) => ({
+        systemctl: ctl().path,
+        argv: IDLE,
+        proc_root: procTree({ "1": uidLine(0, 0, 0, 0), "77": forged(sep) }),
+      })),
+    );
+    for (const [i, r] of results.entries()) {
+      expect({ i, error: r.error, code: r.code }).toEqual({ i, error: null, code: 71 });
+      expect(JSON.parse(r.stdout!)).toEqual({ uid: 1003, processes: 1 });
+    }
+    const [twice] = runCases([
+      {
+        systemctl: ctl().path,
+        argv: IDLE,
+        proc_root: procTree({ "77": "Name:\tx\nUid:\t9\t9\t9\t9\nUid:\t1003\t1003\t1003\t1003\n" }),
+      },
+    ]);
+    expect({ error: twice!.error, code: twice!.code, stdout: twice!.stdout }).toEqual({ error: null, code: 71, stdout: "" });
+    expect(twice!.stderr).toContain("cannot tell");
+  });
+
+  test("re-check K3: a process of another account whose name is not valid UTF-8 does not disturb the answer", () => {
+    const odd = Buffer.concat([
+      Buffer.from("Name:\t"),
+      Buffer.from([0xff, 0xfe, 0xc3]),
+      Buffer.from("\nState:\tS (sleeping)\nUid:\t1004\t1004\t1004\t1004\nGid:\t1\t1\t1\t1\n"),
+    ]);
+    const [quiet, busy] = runCases([
+      { systemctl: ctl().path, argv: IDLE, proc_root: procTree({ "1": uidLine(0, 0, 0, 0), "42": odd }) },
+      {
+        systemctl: ctl().path,
+        argv: IDLE,
+        proc_root: procTree({ "42": odd, "77": uidLine(1003, 1003, 1003, 1003) }),
+      },
+    ]);
+    expect({ error: quiet!.error, code: quiet!.code }).toEqual({ error: null, code: 0 });
+    expect(JSON.parse(quiet!.stdout!)).toEqual({ uid: 1003, processes: 0 });
+    expect({ error: busy!.error, code: busy!.code }).toEqual({ error: null, code: 71 });
+    expect(JSON.parse(busy!.stdout!)).toEqual({ uid: 1003, processes: 1 });
   });
 
   test("a bad --uid is refused as kill --tmux-server refuses it", () => {
