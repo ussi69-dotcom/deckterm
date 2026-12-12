@@ -17,7 +17,9 @@ across files, Undo) calls one helper, `swapThroughTrash` in `backend/services/fi
 1. Move whatever is at the path into the Trash (one rename). Whatever content was there at that
    instant is now safe, whoever wrote it.
 2. Check the thing that was moved, not the path: a regular file (upload), the time and size the
-   person was shown ("keep mine"), the SHA-256 the preview read (replace; it is in the signed
+   person was shown and, when the page sends `expectedSha256`, the SHA-256 of those exact bytes
+   ("keep mine"; the page takes the sum from the server's read answer, or computes it over the
+   UTF-8 bytes it was shown when that answer has none), the SHA-256 the preview read (replace; it is in the signed
    preview token), the SHA-256 the replace wrote (Undo).
 3. Check failed: put the moved entry back without replacing anything. If something new has the
    name by now, the moved entry stays in the Trash. The answer is the refusal it always was
@@ -26,8 +28,10 @@ across files, Undo) calls one helper, `swapThroughTrash` in `backend/services/fi
    executor), which never replaces an entry. A file that appeared meanwhile is kept; the answer
    says the earlier version is in the Trash and names the item.
 5. Any other create failure: try to put the moved entry back without replacing; the answer names
-   the Trash item and says whether the earlier version is back in place. A Trash item is purged
-   only when the path holds its content again or the person no longer needs it.
+   the Trash item and says whether the earlier version is back in place.
+
+A successful swap purges nothing (review round 2). What it moved stays in the Trash until its
+normal expiry: 7 days for items of a replace and its Undo, the Trash's own time for the others.
 
 The path is absent for an instant between the move and the create. That is the price of never
 overwriting.
@@ -37,7 +41,9 @@ overwriting.
 A replace no longer copies the file: the moved original is the kept version. The undo record keeps
 its Trash item id, its SHA-256 (`beforeSha256`) and the SHA-256 of what the replace wrote
 (`afterSha256`). Undo checks the earlier version's sum, then runs the same helper with the roles
-swapped; on success the replaced content and the earlier version's item are purged. A second Undo
+swapped; on success nothing is purged: the earlier version's item and the moved replaced content
+(`undoTrashItemId` in the record) stay in the Trash until they expire, the record is marked
+restored and a later Undo answers "already put back". A second Undo
 of the same replace while one runs is refused (409 `undo_in_progress`), never queued; the record,
 the person, the account setup, the root id and the root path are checked again inside the run.
 
@@ -45,9 +51,19 @@ the person, the account setup, the root id and the root path are checked again i
 
 Earlier versions expire after 7 days. Only the newest 20 open replaces per person and root keep
 theirs: at each replace the cleanup purges the items of older or expired records and deletes a
-record once all its items are gone (a failed purge is tried again next time), and deletes records
-closed because every file was put back. The bound is a count, not bytes; disk limits belong to the
+record once all its items are gone or it expired (a failed purge is tried again next time).
+Records closed because every file was put back purge nothing: they are kept while their items
+live, so a later Undo still answers "already put back", and deleted once their items are gone or
+they expired. Items of files put back are not counted in the 20; they live up to 7 days. The bound is a count, not bytes; disk limits belong to the
 limits slice (audit item S11).
+
+## What remains
+
+A program that keeps a file open across a replace writes into the moved file, which is in the
+Trash; nothing it writes is deleted before that item expires, but it is not at the path. When such
+a program overwrites the earlier version inside the Trash after a replace, Undo refuses that file
+(`copy_changed`) and both versions are in the Trash for the person to choose from. This is how
+every tool that replaces a file by renaming behaves; the Trash makes it recoverable.
 
 ## Without per-user isolation
 

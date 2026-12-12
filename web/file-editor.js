@@ -213,6 +213,33 @@ function saveConflictChoices(disk) {
   ];
 }
 
+// The SHA-256 (lower-case hex) of the exact bytes of the disk version the page
+// shows. The server's read answer carries it (computed over the bytes it
+// read); an older server does not, and then the page computes it over the
+// UTF-8 bytes of the text, which are exact because the server only serves
+// text that survives that round trip. null when neither is possible.
+async function diskVersionSha256(readAnswer) {
+  if (
+    readAnswer &&
+    typeof readAnswer.sha256 === "string" &&
+    /^[0-9a-f]{64}$/.test(readAnswer.sha256)
+  )
+    return readAnswer.sha256;
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle || typeof readAnswer?.content !== "string") return null;
+  try {
+    const digest = await subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(readAnswer.content),
+    );
+    return Array.from(new Uint8Array(digest), (b) =>
+      b.toString(16).padStart(2, "0"),
+    ).join("");
+  } catch {
+    return null;
+  }
+}
+
 // The PUT /api/files/content body for a choice, or null when nothing is sent.
 function saveConflictRequest(choice, { path, mine, disk, newPath } = {}) {
   if (choice === "keep_mine") {
@@ -224,6 +251,9 @@ function saveConflictRequest(choice, { path, mine, disk, newPath } = {}) {
         content: mine,
         expectedMtimeMs: disk.mtimeMs,
         ...(Number.isFinite(disk.size) ? { expectedSize: disk.size } : {}),
+        ...(typeof disk.sha256 === "string"
+          ? { expectedSha256: disk.sha256 }
+          : {}),
         diskVersionToTrash: true,
       };
     return { path, content: mine, createOnly: true };
@@ -720,13 +750,16 @@ class FileEditor {
         `/api/files/content?path=${encodeURIComponent(path)}`,
       );
       const body = await res.json().catch(() => ({}));
-      if (res.ok && typeof body.content === "string")
+      if (res.ok && typeof body.content === "string") {
+        const sha256 = await diskVersionSha256(body);
         return {
           exists: true,
           content: body.content,
           mtimeMs: body.mtimeMs,
           ...(Number.isFinite(body.size) ? { size: body.size } : {}),
+          ...(sha256 ? { sha256 } : {}),
         };
+      }
       if (res.status === 404 || body.reason === "no_matching_root")
         return { exists: false };
       return { error: body.error || "The version on disk could not be read." };
@@ -1020,6 +1053,7 @@ const FileEditorModule = {
   saveConflictChoices,
   saveConflictRequest,
   suggestedCopyName,
+  diskVersionSha256,
   FileEditor,
 };
 
@@ -1040,5 +1074,6 @@ if (typeof exports !== "undefined") {
   exports.saveConflictChoices = saveConflictChoices;
   exports.saveConflictRequest = saveConflictRequest;
   exports.suggestedCopyName = suggestedCopyName;
+  exports.diskVersionSha256 = diskVersionSha256;
   exports.FileEditor = FileEditor;
 }

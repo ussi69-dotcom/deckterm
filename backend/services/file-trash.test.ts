@@ -1130,4 +1130,18 @@ describe("move first, check what was moved, create without replacing", () => {
     expect(trashItemGone(db, "trash_no_such_item")).toBe(true);
     db.close();
   });
+
+  test("an earlier version whose file left the Trash is told apart from one that changed", async () => {
+    const { db, binding, root } = setup();
+    writeFileSync(join(root, "y.txt"), "v1");
+    await swapThroughTrash(db, binding, "y.txt", () => ({ write: Buffer.from("v2") }), {
+      itemId: "trash_swap_case_3",
+      readMaxBytes: 1024,
+    });
+    rmSync(join(root, FILE_TRASH_DIR, "trash_swap_case_3"));
+    await expect(readTrashCopy(db, binding, "trash_swap_case_3", 1024)).rejects.toMatchObject({
+      code: "not_found",
+    });
+    db.close();
+  });
 });

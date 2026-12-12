@@ -1348,10 +1348,13 @@ export async function readTrashCopy(
       row.root_path,
       row.trash_rel_path,
     );
+    if (identity === null) {
+      throw new FileTrashError("not_found", "the copy in the Trash is gone");
+    }
     if (!sameIdentity(identity, rowIdentity(row))) {
       throw new FileTrashError(
         "identity_changed",
-        "the copy in the Trash changed or is gone",
+        "the copy in the Trash changed",
       );
     }
     const read = await executor.read(row.root_path, row.trash_rel_path, maxBytes);

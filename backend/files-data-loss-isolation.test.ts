@@ -557,7 +557,8 @@ test("under isolation, Undo: a second Undo while one runs gets 409", async () =>
   release();
   expect((await first).body.counts).toEqual({ restored: 1 });
   expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("p OLD q\n");
-  expect(await trashOf(dir)).toEqual([]);
+  // Round 2: both versions stay in the Trash after a successful Undo.
+  expect(await trashOf(dir)).toEqual(["p NEW q\n", "p OLD q\n"]);
 });
 
 test("under isolation, keep mine: a disk change right before the move is refused and put back", async () => {
