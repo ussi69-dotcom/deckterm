@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test";
+import { readFileSync } from "node:fs";
 import { createSearchController } from "./search-overlay";
 
 function makeHarness() {
@@ -225,4 +226,20 @@ test("searchBarPlacement: a match left of the bar does not move it", () => {
       current: "bottom",
     }),
   ).toBe("top");
+});
+
+// In fullscreen, Escape on the page leaves fullscreen. Escape in the search
+// bar must only close the bar, so its handler keeps the key from reaching the
+// page's own listener.
+test("Escape in the scrollback search bar does not reach the page's fullscreen handler", () => {
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  const start = app.indexOf("  ensureSearchBar() {");
+  const end = app.indexOf("  syncSearchBarPlacement(", start);
+  expect(start).toBeGreaterThan(-1);
+  expect(end).toBeGreaterThan(start);
+  const bar = app.slice(start, end);
+  const escape = bar.slice(bar.indexOf('} else if (e.key === "Escape") {'));
+  expect(escape.slice(0, escape.indexOf("closeTerminalSearch"))).toContain(
+    "e.stopPropagation();",
+  );
 });

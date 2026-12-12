@@ -14,6 +14,7 @@
 // verify the cwd invariants without a browser DOM or a live server.
 
 import { expect, test, afterEach } from "bun:test";
+import { readFileSync } from "node:fs";
 
 // window.gitManager is read as a bare global in app.js (matching every other
 // GitManager call site there). Stub it per test and always restore, so a leak
@@ -344,4 +345,22 @@ test("a change event (committed value) navigates + refreshes, unlike the input d
   expect(fileExplorer.calls.loadDir).toHaveLength(1);
   expect(fileExplorer.calls.loadDir[0].path).toBe("/typed/path");
   expect(refreshCalls).toBe(1);
+});
+
+// Each keystroke in the folder field is a draft: it is shown but not saved
+// as the default folder. Only the committed value (change) is saved.
+test("folder field keystrokes are not saved as the default folder", () => {
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  for (const field of ["this.directoryInput", "this.toolsSheetDirectoryInput"]) {
+    const start = app.indexOf(`${field}?.addEventListener("input"`);
+    expect(start).toBeGreaterThan(-1);
+    const handler = app.slice(start, app.indexOf("});", start));
+    expect(handler).toContain("userDraft: true");
+    expect(handler).toContain("persist: false");
+    const change = app.indexOf(`${field}?.addEventListener("change"`);
+    expect(change).toBeGreaterThan(-1);
+    expect(app.slice(change, app.indexOf("});", change))).not.toContain(
+      "persist: false",
+    );
+  }
 });

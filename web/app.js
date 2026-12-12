@@ -1955,7 +1955,9 @@ class TileManager {
     newTile.updatePosition();
   }
 
-  // Handle tile resize with push neighbors
+  // Handle tile resize with push neighbors. Each neighbour is pushed by the
+  // side it touches, measured from the tile's bounds before this step
+  // (TerminalSizing.planTileResize).
   handleTileResize(tile, newBounds, edge) {
     const containerRect = this.container.getBoundingClientRect();
     const safeWidth = Math.max(containerRect.width, 1);
@@ -1964,162 +1966,28 @@ class TileManager {
     const minH = (TILE_CONFIG.MIN_HEIGHT / safeHeight) * 100;
     const normalizedNewBounds = this.normalizeBounds(newBounds);
 
-    // Find neighbors that would be affected
-    const neighbors = this.findNeighbors(tile, edge);
-
-    // Calculate how much we need to push
-    let canResize = true;
-
-    for (const neighbor of neighbors) {
-      const pushAmount = this.calculatePushAmount(
-        tile,
-        neighbor,
-        normalizedNewBounds,
-        edge,
-      );
-
-      if (pushAmount !== 0) {
-        const newNeighborBounds = this.applyPush(neighbor, pushAmount, edge);
-
-        // Check if neighbor can be pushed (min size constraint)
-        if (newNeighborBounds.width < minW || newNeighborBounds.height < minH) {
-          // Try to push neighbor's neighbors recursively
-          const canPushFurther = this.tryPushChain(
-            neighbor,
-            pushAmount,
-            edge,
-            minW,
-            minH,
-          );
-          if (!canPushFurther) {
-            canResize = false;
-            break;
-          }
-        }
-      }
-    }
-
-    if (canResize) {
-      // Apply the resize
-      tile.bounds = { ...normalizedNewBounds };
-
-      // Push all affected neighbors
-      for (const neighbor of neighbors) {
-        const pushAmount = this.calculatePushAmount(
-          tile,
-          neighbor,
-          normalizedNewBounds,
-          edge,
-        );
-        if (pushAmount !== 0) {
-          this.pushTile(neighbor, pushAmount, edge);
-        }
-      }
-
-      // Update all tile positions
-      this.normalizeWorkspaceTiles(tile.workspaceId);
-    }
-  }
-
-  findNeighbors(tile, edge) {
-    const neighbors = [];
-    const tolerance = 2; // percentage tolerance for adjacency
-
-    this.tiles.forEach((other) => {
-      if (other === tile) return;
-      if (other.workspaceId !== tile.workspaceId) return;
-
-      // Check adjacency based on edge being resized
-      if (
-        edge.includes("right") &&
-        Math.abs(other.bounds.x - (tile.bounds.x + tile.bounds.width)) <
-          tolerance
-      ) {
-        if (this.overlapsVertically(tile, other)) neighbors.push(other);
-      }
-      if (
-        edge.includes("left") &&
-        Math.abs(other.bounds.x + other.bounds.width - tile.bounds.x) <
-          tolerance
-      ) {
-        if (this.overlapsVertically(tile, other)) neighbors.push(other);
-      }
-      if (
-        edge.includes("bottom") &&
-        Math.abs(other.bounds.y - (tile.bounds.y + tile.bounds.height)) <
-          tolerance
-      ) {
-        if (this.overlapsHorizontally(tile, other)) neighbors.push(other);
-      }
-      if (
-        edge.includes("top") &&
-        Math.abs(other.bounds.y + other.bounds.height - tile.bounds.y) <
-          tolerance
-      ) {
-        if (this.overlapsHorizontally(tile, other)) neighbors.push(other);
-      }
+    const others = this.getWorkspaceTiles(tile.workspaceId).filter(
+      (other) => other !== tile,
+    );
+    const plan = window.TerminalSizing?.planTileResize?.({
+      bounds: tile.bounds,
+      newBounds: normalizedNewBounds,
+      edge,
+      others: others.map((other) => other.bounds),
+      minWidth: minW,
+      minHeight: minH,
     });
+    // null: a neighbour would get smaller than the minimum size.
+    if (!plan) return;
 
-    return neighbors;
-  }
-
-  overlapsVertically(a, b) {
-    return !(
-      a.bounds.y + a.bounds.height <= b.bounds.y ||
-      b.bounds.y + b.bounds.height <= a.bounds.y
-    );
-  }
-
-  overlapsHorizontally(a, b) {
-    return !(
-      a.bounds.x + a.bounds.width <= b.bounds.x ||
-      b.bounds.x + b.bounds.width <= a.bounds.x
-    );
-  }
-
-  calculatePushAmount(tile, neighbor, newBounds, edge) {
-    if (edge.includes("right")) {
-      return newBounds.x + newBounds.width - neighbor.bounds.x;
-    }
-    if (edge.includes("left")) {
-      return tile.bounds.x - newBounds.x;
-    }
-    if (edge.includes("bottom")) {
-      return newBounds.y + newBounds.height - neighbor.bounds.y;
-    }
-    if (edge.includes("top")) {
-      return tile.bounds.y - newBounds.y;
-    }
-    return 0;
-  }
-
-  applyPush(tile, amount, edge) {
-    const newBounds = { ...tile.bounds };
-
-    if (edge.includes("right")) {
-      newBounds.x += amount;
-      newBounds.width -= amount;
-    } else if (edge.includes("left")) {
-      newBounds.width -= amount;
-    } else if (edge.includes("bottom")) {
-      newBounds.y += amount;
-      newBounds.height -= amount;
-    } else if (edge.includes("top")) {
-      newBounds.height -= amount;
+    // Apply the resize and push the affected neighbors
+    tile.bounds = { ...normalizedNewBounds };
+    for (const { index, bounds } of plan.pushes) {
+      others[index].bounds = this.normalizeBounds(bounds);
     }
 
-    return newBounds;
-  }
-
-  pushTile(tile, amount, edge) {
-    const newBounds = this.applyPush(tile, amount, edge);
-    tile.bounds = this.normalizeBounds(newBounds);
-  }
-
-  tryPushChain(tile, amount, edge, minW, minH) {
-    // Simplified: just check if there's room
-    const newBounds = this.applyPush(tile, amount, edge);
-    return newBounds.width >= minW && newBounds.height >= minH;
+    // Update all tile positions
+    this.normalizeWorkspaceTiles(tile.workspaceId);
   }
 
   // Remove a tile
@@ -2998,6 +2866,8 @@ class ClipboardManager {
     this.pendingCopy = null;
     this.lastToastTime = 0;
     this.toastDebounceMs = 2000; // 2 seconds
+    // The notice on screen stays until closed or replaced ("Uploading image…").
+    this.stickyToastShown = false;
     // Seed with the schema default for terminal.autoCopy; the settings runtime
     // applies the canonical (and migrated) value once the store resolves. No
     // legacy localStorage read here — the migration owns that.
@@ -3185,8 +3055,17 @@ class ClipboardManager {
   showToast(message, type, data = null, { timeoutMs } = {}) {
     const now = Date.now();
 
-    // Debounce success toasts (2 second cooldown)
-    if (type === "success" && now - this.lastToastTime < this.toastDebounceMs) {
+    // Debounce success toasts (2 second cooldown), but never the one that
+    // replaces a notice that stays until closed.
+    if (
+      window.ToastService?.shouldDropRepeatedNotice?.({
+        type,
+        now,
+        lastShownAt: this.lastToastTime,
+        cooldownMs: this.toastDebounceMs,
+        replacesSticky: this.stickyToastShown,
+      })
+    ) {
       return; // Skip toast, too soon
     }
 
@@ -3222,6 +3101,7 @@ class ClipboardManager {
       }
     }
 
+    this.stickyToastShown = timeoutMs === null;
     window.ToastService?.show({
       key: "clipboard",
       className: "clipboard-toast",
@@ -3238,6 +3118,7 @@ class ClipboardManager {
   }
 
   hideToast() {
+    this.stickyToastShown = false;
     window.ToastService?.dismiss("clipboard");
   }
 
@@ -6280,10 +6161,13 @@ class TerminalManager {
       .getElementById("dir-select")
       ?.addEventListener("click", () => this.selectDir());
 
+    // A keystroke is a draft: shown, not saved as the default folder; the
+    // change handler saves the committed value.
     this.directoryInput?.addEventListener("input", (event) => {
       this.setDirectoryValue(event.target.value, {
         force: true,
         userDraft: true,
+        persist: false,
       });
     });
     this.directoryInput?.addEventListener("change", (event) => {
@@ -6299,6 +6183,7 @@ class TerminalManager {
       this.setDirectoryValue(event.target.value, {
         force: true,
         userDraft: true,
+        persist: false,
       });
     });
     this.toolsSheetDirectoryInput?.addEventListener("change", (event) => {
@@ -8475,16 +8360,25 @@ class TerminalManager {
         this.switchTo(sessionId);
         break;
       case "attach":
-        await this.cancelScheduledTerminalClose(sessionId);
-        await this.reconnectToTerminal(
-          sessionId,
-          session.cwd,
-          this.sessionRegistry.get(sessionId),
-          {
-            backendMode: session.backendMode || null,
-            supportsLinkedView: Boolean(session.supportsLinkedView),
-          },
-        );
+        // A double click must not mount the session twice (the Agents
+        // panel shares this guard).
+        this.sessionAttachesInFlight ||= new Set();
+        if (this.sessionAttachesInFlight.has(sessionId)) break;
+        this.sessionAttachesInFlight.add(sessionId);
+        try {
+          await this.cancelScheduledTerminalClose(sessionId);
+          await this.reconnectToTerminal(
+            sessionId,
+            session.cwd,
+            this.sessionRegistry.get(sessionId),
+            {
+              backendMode: session.backendMode || null,
+              supportsLinkedView: Boolean(session.supportsLinkedView),
+            },
+          );
+        } finally {
+          this.sessionAttachesInFlight.delete(sessionId);
+        }
         this.switchTo(sessionId);
         break;
       case "open-here":
@@ -13504,15 +13398,7 @@ class TerminalManager {
   }
 
   parseOsc7Cwd(data) {
-    if (!data) return null;
-    if (data.startsWith("file://")) {
-      const withoutScheme = data.slice("file://".length);
-      const slashIndex = withoutScheme.indexOf("/");
-      if (slashIndex === -1) return null;
-      return decodeURIComponent(withoutScheme.slice(slashIndex));
-    }
-    if (data.startsWith("/")) return decodeURIComponent(data);
-    return null;
+    return window.LiveCwd?.parseOsc7Cwd?.(data) ?? null;
   }
 
   attachOsc7Handler(id, terminal) {
@@ -14569,16 +14455,25 @@ class TerminalManager {
       isLocallyOpen: false,
     });
     if (action?.kind !== "attach") return false;
-    await this.cancelScheduledTerminalClose(sessionId);
-    await this.reconnectToTerminal(
-      sessionId,
-      session.cwd,
-      this.sessionRegistry.get(sessionId),
-      {
-        backendMode: session.backendMode || null,
-        supportsLinkedView: Boolean(session.supportsLinkedView),
-      },
-    );
+    // A double click must not mount the session twice (the Sessions sheet
+    // shares this guard).
+    this.sessionAttachesInFlight ||= new Set();
+    if (this.sessionAttachesInFlight.has(sessionId)) return false;
+    this.sessionAttachesInFlight.add(sessionId);
+    try {
+      await this.cancelScheduledTerminalClose(sessionId);
+      await this.reconnectToTerminal(
+        sessionId,
+        session.cwd,
+        this.sessionRegistry.get(sessionId),
+        {
+          backendMode: session.backendMode || null,
+          supportsLinkedView: Boolean(session.supportsLinkedView),
+        },
+      );
+    } finally {
+      this.sessionAttachesInFlight.delete(sessionId);
+    }
     this.switchTo(sessionId);
     this.updateSessionsAvailableBadge();
     this.queueTelemetryRefresh(0);
@@ -17485,6 +17380,9 @@ class TerminalManager {
         else this.searchController?.next();
       } else if (e.key === "Escape") {
         e.preventDefault();
+        // Only the bar closes: in fullscreen the page's own Escape handler
+        // would also leave fullscreen.
+        e.stopPropagation();
         this.closeTerminalSearch({ refocus: true });
       }
     });

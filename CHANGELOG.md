@@ -39,6 +39,12 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 - A request body that is valid JSON but not an object gets a clear answer instead of a server error.
 - A folder whose name contains `#` or `%` opens as named, and its terminal transcript is recorded.
 - Discarding changes in the git panel works for file names with spaces or other special characters, and the history keeps commit subjects that contain `|`.
+- Resizing a tile by a corner, or by its left or top edge, pushes the tiles beside it instead of being refused or covering them.
+- A double click on a session in the Agents panel or the Sessions list opens it once instead of twice.
+- A second image pasted soon after another clipboard message no longer leaves "Uploading image…" on screen until it is closed by hand.
+- In fullscreen, Escape in the scrollback search bar closes only the bar and no longer leaves fullscreen.
+- Typing in the toolbar's folder field no longer saves each keystroke as the default folder; the folder is saved when you confirm it.
+- A program that reports its folder with a malformed escape no longer stops that terminal's output.
 
 ### Security
 
