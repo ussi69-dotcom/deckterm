@@ -323,6 +323,7 @@ import {
 } from "./services/os-mapping-eligibility";
 import {
   brokerCheckDetailed,
+  BROKER_KILL_TIMED_OUT,
   brokerKill,
   brokerExec,
   buildBrokerArgv,
@@ -5839,12 +5840,134 @@ function closeAllSocketsFor(
  * catches anything that slipped through between the mutation commit and the
  * first sweep. Synchronous, in-process — well under the 5s target.
  */
-async function killUserSessions(userId: string, reason: string): Promise<void> {
+async function killUserSessions(
+  userId: string,
+  reason: string,
+  opts: { osUid?: number } = {},
+): Promise<void> {
   const state = await getFoundationState();
+  // Isolation plan I5: the uid whose tmux server scope is stopped is the
+  // mapping's recorded uid, read before anything changes here. A caller that
+  // changes or removes the mapping row passes the uid it read before that.
+  const isolation = isOsIsolationEnabled(process.env);
+  const scopeUid = isolation
+    ? (opts.osUid ?? getOsMapping(state.db, userId)?.osUid ?? null)
+    : null;
   await killOwnedTerminalsFor(state, userId, reason);
   closeAllSocketsFor(state, userId, reason);
   await killOwnedTerminalsFor(state, userId, reason);
   closeAllSocketsFor(state, userId, reason);
+  if (isolation) {
+    await endRecordedBrokeredSessionsFor(state, userId, reason, scopeUid);
+  }
+}
+
+/**
+ * Isolation plan I5 (design 5.7, invariant V9): under isolation, revocation
+ * also reaches sessions that are recorded active but have no terminal in
+ * memory (after a restart, or detached). Every such brokered row of the user
+ * is marked ended with a `terminal.revoked` audit row carrying the reason,
+ * then the user's whole tmux server scope is stopped through the broker,
+ * which ends every shell and agent in it. A failed stop is never silent: the
+ * rows are ended anyway (nobody can attach to them), an audit row says the
+ * stop failed and one log line names the user whose processes may still run.
+ */
+async function endRecordedBrokeredSessionsFor(
+  state: FoundationState,
+  userId: string,
+  reason: string,
+  scopeUid: number | null,
+): Promise<void> {
+  let rows: Array<{ id: string }> = [];
+  try {
+    rows = state.db
+      .query(
+        "SELECT id FROM terminal_sessions WHERE actor_user_id = ? AND status = 'active' AND exec_kind = 'brokered'",
+      )
+      .all(userId) as Array<{ id: string }>;
+  } catch (err) {
+    debug(`[revocation] recorded session lookup failed for ${userId}`, err);
+  }
+  for (const row of rows) {
+    try {
+      markTerminalSessionEnded(state.db, row.id);
+    } catch (err) {
+      debug(`[revocation] markTerminalSessionEnded failed for ${row.id}`, err);
+    }
+    try {
+      writeAuditEvent(state.db, {
+        actorUserId: userId,
+        action: "terminal.revoked",
+        resourceType: "terminal",
+        resourceId: row.id,
+        decision: "allow",
+        reason,
+        data: { attached: false },
+      });
+    } catch (err) {
+      debug(`[revocation] audit write failed for ${row.id}`, err);
+    }
+  }
+
+  // No mapping: no uid is known to belong to this user, so no scope is
+  // stopped (a uid on a row may since belong to someone else). That is only
+  // worth a record when brokered rows were still active.
+  if (scopeUid == null) {
+    if (rows.length > 0) {
+      reportScopeStopFailure(state, userId, reason, null, "no_mapping");
+    }
+    return;
+  }
+  let failure: string | null = null;
+  try {
+    const code = await brokerKill({ tmuxServerUid: scopeUid });
+    if (code === BROKER_KILL_TIMED_OUT) failure = "timeout";
+    else if (code !== 0) failure = `exit ${code}`;
+  } catch (err) {
+    failure = err instanceof Error ? err.message : String(err);
+  }
+  if (failure !== null) {
+    reportScopeStopFailure(state, userId, reason, scopeUid, failure);
+    return;
+  }
+  try {
+    writeAuditEvent(state.db, {
+      actorUserId: userId,
+      action: "tmux_server.stop",
+      resourceType: "user",
+      resourceId: userId,
+      decision: "allow",
+      reason,
+      data: { osUid: scopeUid, endedSessions: rows.length },
+    });
+  } catch (err) {
+    debug(`[revocation] audit write failed for ${userId}`, err);
+  }
+}
+
+function reportScopeStopFailure(
+  state: FoundationState,
+  userId: string,
+  reason: string,
+  osUid: number | null,
+  error: string,
+): void {
+  try {
+    writeAuditEvent(state.db, {
+      actorUserId: userId,
+      action: "tmux_server.stop",
+      resourceType: "user",
+      resourceId: userId,
+      decision: "deny",
+      reason: "scope_stop_failed",
+      data: { osUid, revocationReason: reason, error },
+    });
+  } catch (err) {
+    debug(`[revocation] audit write failed for ${userId}`, err);
+  }
+  console.error(
+    `[revocation] could not stop the tmux server scope of user ${userId} (uid ${osUid ?? "unknown"}): ${error}; that user's processes may still run`,
+  );
 }
 
 /**
@@ -8077,6 +8200,42 @@ export function createWebApp() {
     if (!getFoundationUserById(state.db, userId))
       return deny("unknown_user", 404);
 
+    // No re-map in place (isolation plan I5, operator decision): a person who
+    // already has a mapping to ANOTHER account (another name, or the same
+    // name now with another uid or gid) is refused; the mapping must be
+    // deleted first. The delete route is the one audited path that ends the
+    // sessions, stops the old account's tmux server and revokes the old home
+    // grant. Saving the same account again stays allowed. Same in both modes.
+    const existingMapping = getOsMapping(state.db, userId);
+    const refuseRemap = () => {
+      writeAuditEvent(state.db, {
+        actorUserId: gate.ownerId,
+        action: "os_mapping.create",
+        resourceType: "user",
+        resourceId: userId,
+        decision: "deny",
+        reason: "mapping_exists",
+        data: {
+          userId,
+          osUsername,
+          existingOsUsername: existingMapping?.osUsername,
+          existingOsUid: existingMapping?.osUid,
+        },
+      });
+      return c.json(
+        {
+          error: "mapping_exists",
+          reason: "mapping_exists",
+          message:
+            "This person is already mapped to another Unix account. Delete the existing mapping first; that ends their sessions under the old account.",
+        },
+        409,
+      );
+    };
+    if (existingMapping && existingMapping.osUsername !== osUsername) {
+      return refuseRemap();
+    }
+
     // Resolve uid/gid server-side + enforce the full eligibility policy (the
     // same one the broker independently re-checks). The client never supplies
     // numeric ids (invariant §7.2).
@@ -8087,6 +8246,12 @@ export function createWebApp() {
       resolveEligibilityPolicy(process.env),
     );
     if (!eligibility.ok) return deny(`ineligible:${eligibility.reason}`);
+    if (
+      existingMapping &&
+      (existingMapping.osUid !== facts.uid || existingMapping.osGid !== facts.gid)
+    ) {
+      return refuseRemap();
+    }
 
     try {
       const mapping = createOsMapping(state.db, {
@@ -8202,11 +8367,18 @@ export function createWebApp() {
     suspendOsMapping(state.db, { userId, reason });
     // Suspension synchronously tears down the user's live sessions AND the
     // per-uid tmux-server scope (Codex #6, inv 12) — no open shell survives.
-    await killUserSessions(userId, `os_mapping_suspended:${reason}`);
-    try {
-      await brokerKill({ tmuxServerUid: suspendMapping.osUid });
-    } catch (err) {
-      debug(`[os-mapping] brokerKill tmux-server failed for ${userId}`, err);
+    // Under isolation killUserSessions stops the scope of the uid read
+    // before the suspend (isolation plan I5); with isolation off the route
+    // keeps its own call, unchanged.
+    await killUserSessions(userId, `os_mapping_suspended:${reason}`, {
+      osUid: suspendMapping.osUid,
+    });
+    if (!isOsIsolationEnabled(process.env)) {
+      try {
+        await brokerKill({ tmuxServerUid: suspendMapping.osUid });
+      } catch (err) {
+        debug(`[os-mapping] brokerKill tmux-server failed for ${userId}`, err);
+      }
     }
     writeAuditEvent(state.db, {
       actorUserId: gate.ownerId,
@@ -8322,11 +8494,17 @@ export function createWebApp() {
     // integrated-review #2): killUserSessions + the per-uid tmux-server scope
     // need the uid, so brokerKill the server scope while we still hold it, then
     // delete the mapping.
-    await killUserSessions(userId, "os_mapping_deleted");
-    try {
-      await brokerKill({ tmuxServerUid: mapping.osUid });
-    } catch (err) {
-      debug(`[os-mapping] brokerKill tmux-server failed for ${userId}`, err);
+    // Under isolation killUserSessions stops the scope (isolation plan I5);
+    // with isolation off the route keeps its own call, unchanged.
+    await killUserSessions(userId, "os_mapping_deleted", {
+      osUid: mapping.osUid,
+    });
+    if (!isOsIsolationEnabled(process.env)) {
+      try {
+        await brokerKill({ tmuxServerUid: mapping.osUid });
+      } catch (err) {
+        debug(`[os-mapping] brokerKill tmux-server failed for ${userId}`, err);
+      }
     }
     // Revoke the auto-provisioned home-root grant (Codex integrated #1) so a later
     // remap to a DIFFERENT unix account cannot inherit root.use over this account's

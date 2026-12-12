@@ -186,13 +186,37 @@ export async function brokerExec(
   }
 }
 
+/** How long `brokerKill` waits for the broker (isolation plan I5 follow-up;
+ *  the same limit as the start-up broker calls). */
+export const BROKER_KILL_TIMEOUT_MS = 10_000;
+/** What `brokerKill` answers when the broker did not finish in time and was
+ *  killed (the exit code `timeout(1)` uses). The broker never exits 124. */
+export const BROKER_KILL_TIMED_OUT = 124;
+
 export async function brokerKill(
   target: { session: string } | { tmuxServerUid: number },
   env: Record<string, string | undefined> = process.env,
+  timeoutMs = BROKER_KILL_TIMEOUT_MS,
+  spawn: (argv: string[]) => { exited: Promise<number>; kill(signal?: number | string): void } =
+    (argv) => Bun.spawn(argv, { stdout: "ignore", stderr: "pipe" }),
 ): Promise<number> {
   const argv = buildKillArgv(resolveBrokerPath(env), target);
-  const proc = Bun.spawn(argv, { stdout: "ignore", stderr: "pipe" });
-  return proc.exited;
+  const proc = spawn(argv);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      // already gone
+    }
+  }, timeoutMs);
+  try {
+    const code = await proc.exited;
+    return timedOut ? BROKER_KILL_TIMED_OUT : code;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Health probe (design §4.4): the broker's `check` verb. */

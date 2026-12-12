@@ -1564,13 +1564,27 @@ def do_kill(cfg, args):
         die("refusing to stop non-deckterm unit: %r" % unit)
     _log(verb="kill", unit=unit, verdict="allow")
     systemctl = systemctl_path(cfg)
-    rc = os.spawnv(os.P_WAIT, systemctl, [systemctl, "stop", unit])
+    try:
+        os.spawnv(os.P_WAIT, systemctl, [systemctl, "stop", unit])
+    except OSError:
+        pass  # judged by the state check below, like any other failed stop
+    # The stop's own exit code is not the answer (isolation plan I5): stopping
+    # a unit that does not exist fails although nothing is left, and a scope
+    # that refused to stop is still running. Only systemd saying the unit is
+    # not active (stopped, failed or no such unit) proves the processes are
+    # gone; still active, or systemd could not tell, is a refusal, so the
+    # server records the failure instead of reporting success.
+    state = scope_state(cfg, unit)
+    if state is True:
+        die("scope still active after stop: %s" % unit)
+    if state is None:
+        die("systemd could not tell whether %s stopped" % unit)
     try:
         if not args.tmux_server:
             os.unlink(os.path.join(d, "unit-" + args.session + ".json"))
     except OSError:
         pass
-    return 0 if rc == 0 else 0  # stop of an already-gone unit is not an error
+    return 0
 
 
 # --------------------------------------------------------------------------
