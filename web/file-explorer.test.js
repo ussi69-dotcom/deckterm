@@ -4,6 +4,8 @@ import {
   breadcrumbSegments,
   compactBreadcrumbs,
   fileIconName,
+  describeTrashItem,
+  trashFailureText,
 } from "./file-explorer";
 import { FileTreeStore } from "./file-tree-store";
 import { isViewController } from "./view-host";
@@ -1716,4 +1718,336 @@ test("a Trash item in the error state shows its reason and offers only permanent
       .map((button) => button.dataset.trashAction);
     expect(actions).toEqual(["purge"]);
   });
+});
+
+test("a ready Trash row that carries the reason of a failed restore shows it in a plain sentence", () => {
+  const view = describeTrashItem({
+    ...trashFixtureItem,
+    status: "ready",
+    lastError: "restore_not_found",
+  });
+  expect(view.broken).toBe(false);
+  expect(view.reason).toContain("most often the folder it came from");
+  expect(view.code).toBe("restore_not_found");
+  expect(view.operations.map(([operation]) => operation)).toEqual([
+    "restore",
+    "purge",
+  ]);
+  // A row without a stored reason shows none.
+  expect(describeTrashItem(trashFixtureItem).reason).toBeNull();
+  expect(describeTrashItem(trashFixtureItem).code).toBeNull();
+});
+
+test("every reason code the Trash can show reads as a sentence, and the code stays beside it", () => {
+  const codes = {
+    ready: [
+      "restore_collision",
+      "restore_not_found",
+      "restore_permission",
+      "restore_io_error",
+      "restore_failed",
+      "purge_permission",
+      "purge_io_error",
+      "purge_not_found",
+      "purge_failed",
+      "purge_source_remained",
+      "something_new",
+    ],
+    error: [
+      "purge_permission",
+      "purge_io_error",
+      "purge_identity_changed",
+      "trash_identity_changed",
+      "trash_missing",
+      "restored_identity_changed",
+      "trash_collision",
+      "source_identity_changed",
+      "source_missing",
+      "move_permission",
+      "move_not_found",
+      "move_io_error",
+      "move_failed",
+      "something_new",
+    ],
+  };
+  for (const [status, list] of Object.entries(codes)) {
+    for (const lastError of list) {
+      const view = describeTrashItem({ ...trashFixtureItem, status, lastError });
+      expect(view.code).toBe(lastError);
+      expect(typeof view.reason).toBe("string");
+      expect(view.reason).toMatch(/^[A-Z][^_]*\.$/);
+    }
+  }
+  expect(
+    describeTrashItem({
+      ...trashFixtureItem,
+      status: "error",
+      lastError: "purge_permission",
+    }).reason,
+  ).toContain("read-only or belongs to another account");
+  expect(
+    describeTrashItem({ ...trashFixtureItem, status: "error", lastError: null })
+      .reason,
+  ).toBe("Cannot be restored. You can still delete it permanently.");
+});
+
+test("a Trash row whose file never moved says so and only closes its record", () => {
+  for (const lastError of [
+    "move_permission",
+    "source_identity_changed",
+    "source_missing",
+    "trash_collision",
+  ]) {
+    const view = describeTrashItem({
+      ...trashFixtureItem,
+      status: "error",
+      lastError,
+    });
+    expect(view.neverMoved).toBe(true);
+    expect(view.reason).toStartWith("Not moved to Trash");
+    expect(view.reason).not.toContain("restore");
+    expect(view.operations).toEqual([["purge", "Remove from list"]]);
+    expect(view.purgeConfirm).toContain("Nothing in your folders is touched.");
+    expect(view.purgeDone).toBe("Record removed.");
+  }
+  const moved = describeTrashItem({
+    ...trashFixtureItem,
+    status: "error",
+    lastError: "trash_identity_changed",
+  });
+  expect(moved.neverMoved).toBe(false);
+  expect(moved.operations).toEqual([["purge", "Delete permanently"]]);
+  expect(moved.purgeConfirm).toContain("This cannot be undone");
+});
+
+test("a failed restore reloads Trash so the row shows its stored reason, and the error stays", async () => {
+  let restored = false;
+  const controller = trashController(async (url) => {
+    if (url.startsWith("/api/files/trash?"))
+      return trashResponse({
+        root: "/allowed",
+        items: [
+          restored
+            ? { ...trashFixtureItem, lastError: "restore_not_found" }
+            : trashFixtureItem,
+        ],
+      });
+    if (url === "/api/files/trash/restore") {
+      restored = true;
+      return trashResponse(
+        { error: "Trash operation failed", reason: "not_found" },
+        404,
+      );
+    }
+    return trashResponse({ path: "/allowed/project", dirs: [], files: [] });
+  });
+  await controller.openTrash();
+  const state = controller.trashDialog;
+  expect(
+    await controller.mutateTrashItem("restore", state.items[0], state),
+  ).toBe(false);
+  expect(state.items).toHaveLength(1);
+  expect(state.items[0].lastError).toBe("restore_not_found");
+  expect(state.error).toBe("Trash operation failed");
+  expect(state.busy).toBe(false);
+  expect(state.loading).toBe(false);
+});
+
+test("the Trash dialog shows a ready row's stored reason with its code, and a never-moved row's own action", () => {
+  withFakeDocument(() => {
+    document.body = makeNodeStub("body");
+    const controller = trashController(async () => trashResponse({}));
+    const state = {
+      context: controller.fileContext(),
+      root: "/allowed",
+      items: [
+        { ...trashFixtureItem, id: "trash_ready_reason", lastError: "restore_not_found" },
+        {
+          ...trashFixtureItem,
+          id: "trash_not_moved",
+          status: "error",
+          lastError: "move_permission",
+        },
+      ],
+      dialog: makeNodeStub(),
+      location: makeNodeStub(),
+      statusEl: makeNodeStub(),
+      errorEl: makeNodeStub(),
+      listEl: makeNodeStub(),
+      closeButton: makeNodeStub("button"),
+      loading: false,
+      message: "",
+      error: "",
+      busy: false,
+    };
+    controller.trashDialog = state;
+    controller.renderTrashDialog(state);
+    const [ready, notMoved] = state.listEl.children;
+    const readyText = ready
+      .querySelectorAll(".file-trash-detail")
+      .map((entry) => entry.textContent);
+    expect(readyText[0]).toStartWith("Deleted ");
+    expect(readyText[1]).toContain("most often the folder it came from");
+    expect(readyText[1]).toContain("(restore_not_found)");
+    expect(
+      ready.querySelectorAll("button").map((button) => button.textContent),
+    ).toEqual(["Restore", "Delete permanently"]);
+    const notMovedText = notMoved
+      .querySelectorAll(".file-trash-detail")
+      .map((entry) => entry.textContent);
+    expect(notMovedText).toHaveLength(1);
+    expect(notMovedText[0]).toStartWith("Not moved to Trash");
+    expect(notMovedText[0]).toContain("(move_permission)");
+    expect(
+      notMoved.querySelectorAll("button").map((button) => [
+        button.dataset.trashAction,
+        button.textContent,
+      ]),
+    ).toEqual([["purge", "Remove from list"]]);
+  });
+});
+
+test("removing a never-moved Trash record asks in its own words and reports it", async () => {
+  const confirmations = [];
+  const notMoved = {
+    ...trashFixtureItem,
+    status: "error",
+    lastError: "source_identity_changed",
+  };
+  const controller = trashController(
+    async (url) => {
+      if (url.startsWith("/api/files/trash?"))
+        return trashResponse({ root: "/allowed", items: [notMoved] });
+      return trashResponse({ ok: true, item: { ...notMoved, status: "purged" } });
+    },
+    (message) => {
+      confirmations.push(message);
+      return true;
+    },
+  );
+  await controller.openTrash();
+  const state = controller.trashDialog;
+  expect(await controller.mutateTrashItem("purge", notMoved, state)).toBe(true);
+  expect(confirmations[0]).toContain("Nothing in your folders is touched.");
+  expect(confirmations[0]).not.toContain("This cannot be undone");
+  expect(state.message).toBe("Record removed.");
+  expect(state.items).toEqual([]);
+});
+
+test("a move_not_found row, whose file can still be in its folder, does not say it is gone", () => {
+  const view = describeTrashItem({
+    ...trashFixtureItem,
+    status: "error",
+    lastError: "move_not_found",
+  });
+  expect(view.reason).not.toContain("no longer in its folder");
+  expect(view.reason).toContain("Look for it in its folder");
+  expect(view.operations).toEqual([["purge", "Remove from list"]]);
+});
+
+test("reasons that need their own words get them instead of the generic sentence", () => {
+  const reasonOf = (status, lastError) =>
+    describeTrashItem({ ...trashFixtureItem, status, lastError }).reason;
+  expect(reasonOf("ready", "restore_identity_changed")).toContain(
+    "changed while it was being put back",
+  );
+  expect(reasonOf("ready", "purge_isolation_busy")).toContain(
+    "was busy, and nothing was deleted",
+  );
+  expect(reasonOf("ready", "purge_broker_unavailable")).toContain(
+    "could not be reached, and nothing was deleted",
+  );
+  expect(reasonOf("error", "trash_missing")).toContain(
+    "it may have been put back already",
+  );
+});
+
+test("Remove from list keeps the neutral button style; Delete permanently stays red", () => {
+  withFakeDocument(() => {
+    document.body = makeNodeStub("body");
+    const controller = trashController(async () => trashResponse({}));
+    const state = {
+      context: controller.fileContext(),
+      root: "/allowed",
+      items: [
+        {
+          ...trashFixtureItem,
+          id: "trash_never_moved",
+          status: "error",
+          lastError: "move_permission",
+        },
+        {
+          ...trashFixtureItem,
+          id: "trash_changed",
+          status: "error",
+          lastError: "trash_identity_changed",
+        },
+      ],
+      dialog: makeNodeStub(),
+      location: makeNodeStub(),
+      statusEl: makeNodeStub(),
+      errorEl: makeNodeStub(),
+      listEl: makeNodeStub(),
+      closeButton: makeNodeStub("button"),
+      loading: false,
+      message: "",
+      error: "",
+      busy: false,
+    };
+    controller.trashDialog = state;
+    controller.renderTrashDialog(state);
+    const [neverMoved, changed] = state.listEl.children.map(
+      (row) => row.querySelectorAll("button")[0],
+    );
+    expect(neverMoved.textContent).toBe("Remove from list");
+    expect(neverMoved.className).toBe("btn");
+    expect(changed.textContent).toBe("Delete permanently");
+    expect(changed.className).toBe("btn danger");
+  });
+});
+
+test("a failed restore shows its row's sentence above the list and in the Undo notice, or the generic line without one", async () => {
+  const failedItem = {
+    ...trashFixtureItem,
+    status: "ready",
+    lastError: "restore_not_found",
+  };
+  const sentence = describeTrashItem(failedItem).text;
+  let answerItem = true;
+  const controller = trashController(async (url, init) => {
+    if (init?.method === "DELETE")
+      return trashResponse({ root: "/allowed", trash: trashFixtureItem });
+    if (url === "/api/files/trash/restore")
+      return trashResponse(
+        {
+          error: "Trash operation failed",
+          reason: "not_found",
+          ...(answerItem ? { item: failedItem } : {}),
+        },
+        404,
+      );
+    if (url.startsWith("/api/files/trash?"))
+      return trashResponse({ root: "/allowed", items: [failedItem] });
+    return trashResponse({ path: "/allowed/project", dirs: [], files: [] });
+  });
+  await controller.deleteItem("/allowed/project/notes.txt");
+  expect(await controller.undoDelete()).toBe(false);
+  expect(controller.fileNotice.message).toBe(sentence);
+  expect(sentence).toContain("(restore_not_found)");
+
+  await controller.openTrash();
+  const state = controller.trashDialog;
+  expect(
+    await controller.mutateTrashItem("restore", state.items[0], state),
+  ).toBe(false);
+  expect(state.error).toBe(sentence);
+
+  answerItem = false;
+  expect(
+    await controller.mutateTrashItem("restore", state.items[0], state),
+  ).toBe(false);
+  expect(state.error).toBe("Trash operation failed");
+  expect(trashFailureText({}, "Could not restore the Trash item.")).toBe(
+    "Could not restore the Trash item.",
+  );
 });

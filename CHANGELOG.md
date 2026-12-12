@@ -58,6 +58,9 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 - A program that reports its folder with a malformed escape no longer stops that terminal's output.
 - The git panel works when its folder is a subfolder of the repository and the repository's top folder lies inside the folder you have access to: staging, unstaging, discarding, the diff, opening a file and resolving a merge conflict reach the file git listed. With per-user isolation on, this needs the root helper of this release (run `scripts/broker/install-broker.sh` again as root). Where the top folder cannot be used from there (it lies outside the folder you have access to, belongs to another repository, or the root helper is older), staging, unstaging, discarding and the diff of a file are refused with a reason instead of guessing which file was meant.
 - One failed restore, move to Trash or permanent delete no longer leaves the item stuck and the whole Trash of that folder unreadable: the item stays listed with the reason it failed.
+- A Trash item whose restore or permanent delete failed now says why on its own row and in the failure message (also the Undo notice's), in a plain sentence with the code an administrator can look up, until the next action on it succeeds; every reason the Trash shows reads as a sentence instead of a bare code.
+- A permanent delete that fails on a read-only part, or one that belongs to another account, is reported as a permission problem instead of an input/output error.
+- A file that changed or disappeared while it was being moved to Trash no longer leaves a Trash item that "cannot be restored": the delete says that nothing was moved and why, and the Trash stays clean. An older record of a file that never reached the Trash says so and offers "Remove from list", which leaves your folders untouched.
 
 ### Security
 

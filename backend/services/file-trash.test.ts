@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -23,6 +24,7 @@ import {
   purgeExpiredTrashItems,
   purgeTrashItem,
   restoreTrashItem,
+  trashItemAfterFailure,
   trashPath,
   type FileTrashBinding,
 } from "./file-trash";
@@ -633,4 +635,294 @@ test("error types stay distinguishable for route mapping", () => {
   expect(new FsExecError("identity_changed", "x").code).toBe(
     "identity_changed",
   );
+});
+
+describe("what a Trash row says after a failure", () => {
+  // An executor that runs every operation on the real files, with one
+  // operation replaced by the given function.
+  function withOverride(
+    op: "atomicMove" | "removeExact" | "identity",
+    replace: (real: ReturnType<typeof getFsExecutor>, args: any[]) => Promise<any>,
+  ) {
+    const real = getFsExecutor({ kind: "legacy" });
+    return new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop === op) return (...args: any[]) => replace(real, args);
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  }
+
+  function rowOf(db: Database, id: string) {
+    return db
+      .query(
+        "SELECT status, last_error, purged_at FROM file_trash_items WHERE id = ?",
+      )
+      .get(id) as {
+      status: string;
+      last_error: string | null;
+      purged_at: string | null;
+    };
+  }
+
+  test("a permission failure inside a permanent delete is stored as a permission failure", async () => {
+    const { db, binding, root } = setup();
+    mkdirSync(join(root, "gocache", "module"), { recursive: true });
+    writeFileSync(join(root, "gocache", "module", "go.mod"), "module x");
+    const item = await trashPath(db, binding, "gocache");
+    const trashed = join(root, FILE_TRASH_DIR, item.id);
+    chmodSync(join(trashed, "module"), 0o555);
+    try {
+      await expect(purgeTrashItem(db, binding, item.id)).rejects.toBeDefined();
+      const listed = await listTrashItems(db, binding);
+      expect(listed.map((entry) => [entry.status, entry.lastError])).toEqual([
+        ["error", "purge_permission"],
+      ]);
+    } finally {
+      for (const dir of [
+        join(trashed, "module"),
+        join(root, FILE_TRASH_DIR, `.purge-${item.id}`, "module"),
+      ]) {
+        if (existsSync(dir)) chmodSync(dir, 0o755);
+      }
+    }
+    db.close();
+  });
+
+  test("the helper's unmapped permission errors read as permission; other input/output errors do not", async () => {
+    const { db, binding, root } = setup();
+    writeFileSync(join(root, "eperm.txt"), "x");
+    writeFileSync(join(root, "eio.txt"), "y");
+    const eperm = withOverride("atomicMove", async () => {
+      throw new FsExecError(
+        "io_error",
+        "[Errno 1] Operation not permitted: 'eperm.txt'",
+      );
+    });
+    const eio = withOverride("atomicMove", async () => {
+      throw new FsExecError("io_error", "[Errno 5] Input/output error");
+    });
+    await expect(
+      trashPath(db, binding, "eperm.txt", {
+        executor: eperm,
+        itemId: "trash_eperm_move",
+      }),
+    ).rejects.toBeDefined();
+    await expect(
+      trashPath(db, binding, "eio.txt", {
+        executor: eio,
+        itemId: "trash_eio_move",
+      }),
+    ).rejects.toBeDefined();
+    expect(rowOf(db, "trash_eperm_move").last_error).toBe("move_permission");
+    expect(rowOf(db, "trash_eio_move").last_error).toBe("move_io_error");
+    db.close();
+  });
+
+  test("a file that changes before the move leaves no row and says nothing was moved", async () => {
+    const { db, binding, root } = setup();
+    writeFileSync(join(root, "log.txt"), "first");
+    let reads = 0;
+    const executor = withOverride("identity", async (real, args) => {
+      const identity = await real.identity(args[0], args[1]);
+      if (args[1] === "log.txt" && ++reads === 1)
+        writeFileSync(join(root, "log.txt"), "first and more");
+      return identity;
+    });
+
+    const failure = trashPath(db, binding, "log.txt", {
+      executor,
+      itemId: "trash_changed_before",
+    });
+    await expect(failure).rejects.toMatchObject({ code: "not_moved" });
+    await expect(failure).rejects.toThrow(/Nothing was moved to Trash/);
+    await expect(failure).rejects.toThrow(/still in its folder/);
+
+    expect(readFileSync(join(root, "log.txt"), "utf8")).toBe("first and more");
+    expect(await listTrashItems(db, binding)).toEqual([]);
+    // The record stays for the audit trail, closed, with why.
+    expect(rowOf(db, "trash_changed_before")).toEqual({
+      status: "purged",
+      last_error: "source_identity_changed",
+      purged_at: null,
+    });
+    db.close();
+  });
+
+  test("a file that changes during the move (the helper refuses it) leaves no row", async () => {
+    const { db, binding, root } = setup();
+    writeFileSync(join(root, "busy.log"), "first");
+    const executor = withOverride("atomicMove", async (real, args) => {
+      writeFileSync(join(root, "busy.log"), "first and more");
+      return real.atomicMove(args[0], args[1], args[2], args[3]);
+    });
+
+    await expect(
+      trashPath(db, binding, "busy.log", {
+        executor,
+        itemId: "trash_changed_during",
+      }),
+    ).rejects.toMatchObject({ code: "not_moved" });
+    expect(readFileSync(join(root, "busy.log"), "utf8")).toBe("first and more");
+    expect(existsSync(join(root, FILE_TRASH_DIR, "trash_changed_during"))).toBe(
+      false,
+    );
+    expect(await listTrashItems(db, binding)).toEqual([]);
+    expect(rowOf(db, "trash_changed_during").status).toBe("purged");
+    db.close();
+  });
+
+  test("a file that goes away before the move leaves no row and says so", async () => {
+    const { db, binding, root } = setup();
+    writeFileSync(join(root, "gone.tmp"), "x");
+    let reads = 0;
+    const executor = withOverride("identity", async (real, args) => {
+      const identity = await real.identity(args[0], args[1]);
+      if (args[1] === "gone.tmp" && ++reads === 1)
+        rmSync(join(root, "gone.tmp"));
+      return identity;
+    });
+
+    const failure = trashPath(db, binding, "gone.tmp", {
+      executor,
+      itemId: "trash_gone_before",
+    });
+    await expect(failure).rejects.toMatchObject({ code: "not_moved" });
+    await expect(failure).rejects.toThrow(/no longer in its folder/);
+    expect(await listTrashItems(db, binding)).toEqual([]);
+    expect(rowOf(db, "trash_gone_before")).toMatchObject({
+      status: "purged",
+      last_error: "source_missing",
+    });
+    db.close();
+  });
+
+  test("a move left pending (the helper busy) whose file then changed closes on the next list", async () => {
+    const { db, binding, root } = setup();
+    writeFileSync(join(root, "later.txt"), "first");
+    const busy = withOverride("atomicMove", async () => {
+      throw new FsExecError("isolation_busy", "busy");
+    });
+    await expect(
+      trashPath(db, binding, "later.txt", {
+        executor: busy,
+        itemId: "trash_pending_changed",
+      }),
+    ).rejects.toMatchObject({ code: "isolation_busy" });
+    writeFileSync(join(root, "later.txt"), "first and more");
+
+    expect(await listTrashItems(db, binding)).toEqual([]);
+    expect(rowOf(db, "trash_pending_changed")).toMatchObject({
+      status: "purged",
+      last_error: "source_identity_changed",
+    });
+    expect(readFileSync(join(root, "later.txt"), "utf8")).toBe("first and more");
+    db.close();
+  });
+
+  test("a changed file the helper could not move back stays listed as changed in Trash", async () => {
+    const { db, binding, root } = setup();
+    writeFileSync(join(root, "stuck.txt"), "first");
+    const executor = withOverride("atomicMove", async (_real, args) => {
+      const to = join(root, args[2]);
+      renameSync(join(root, args[1]), to);
+      writeFileSync(to, "changed in between");
+      throw new FsExecError("identity_changed", "moved entry identity changed");
+    });
+
+    await expect(
+      trashPath(db, binding, "stuck.txt", {
+        executor,
+        itemId: "trash_stuck_changed",
+      }),
+    ).rejects.toMatchObject({ code: "identity_changed" });
+    const listed = await listTrashItems(db, binding);
+    expect(listed.map((entry) => [entry.id, entry.status, entry.lastError])).toEqual([
+      ["trash_stuck_changed", "error", "trash_identity_changed"],
+    ]);
+    db.close();
+  });
+
+  test("the delete route answers 409, not 403, when nothing was moved", () => {
+    const source = readFileSync(join(import.meta.dir, "..", "server.ts"), "utf8");
+    const route = source.slice(
+      source.indexOf('app.delete("/api/files"'),
+      source.indexOf("const trashRequest"),
+    );
+    expect(route).toContain(
+      'err.code === "collision" || err.code === "not_moved" ? 409 : 403',
+    );
+  });
+});
+
+describe("a failed restore or purge answers the item as it left it", () => {
+  test("a failed restore remembers the ready item with its reason", async () => {
+    const { db, binding, root } = setup();
+    mkdirSync(join(root, "docs"));
+    writeFileSync(join(root, "docs", "a.txt"), "a");
+    const file = await trashPath(db, binding, "docs/a.txt");
+    await trashPath(db, binding, "docs");
+
+    const err = await restoreTrashItem(db, binding, file.id).catch((e) => e);
+    expect(err).toBeInstanceOf(FsExecError);
+    expect(trashItemAfterFailure(err)).toMatchObject({
+      id: file.id,
+      status: "ready",
+      lastError: "restore_not_found",
+    });
+    db.close();
+  });
+
+  test("a failed purge remembers the error item with its reason", async () => {
+    const { db, binding, root } = setup();
+    mkdirSync(join(root, "ro", "module"), { recursive: true });
+    writeFileSync(join(root, "ro", "module", "go.mod"), "module x");
+    const item = await trashPath(db, binding, "ro");
+    const trashed = join(root, FILE_TRASH_DIR, item.id);
+    chmodSync(join(trashed, "module"), 0o555);
+    try {
+      const err = await purgeTrashItem(db, binding, item.id).catch((e) => e);
+      expect(trashItemAfterFailure(err)).toMatchObject({
+        id: item.id,
+        status: "error",
+        lastError: "purge_permission",
+      });
+    } finally {
+      for (const dir of [
+        join(trashed, "module"),
+        join(root, FILE_TRASH_DIR, `.purge-${item.id}`, "module"),
+      ]) {
+        if (existsSync(dir)) chmodSync(dir, 0o755);
+      }
+    }
+    db.close();
+  });
+
+  test("a failure that changed nothing, or another person's call, remembers no item", async () => {
+    const { db, binding, root } = setup();
+    mkdirSync(join(root, "docs"));
+    writeFileSync(join(root, "docs", "a.txt"), "a");
+    const file = await trashPath(db, binding, "docs/a.txt");
+    await trashPath(db, binding, "docs");
+    await restoreTrashItem(db, binding, file.id).catch(() => {});
+
+    const foreign = await restoreTrashItem(
+      db,
+      { ...binding, actorId: "user_bob" },
+      file.id,
+    ).catch((e) => e);
+    expect(foreign).toMatchObject({ code: "not_found" });
+    expect(trashItemAfterFailure(foreign)).toBeNull();
+
+    // A restore of a restored item is refused before anything changes.
+    writeFileSync(join(root, "b.txt"), "b");
+    const done = await trashPath(db, binding, "b.txt");
+    await restoreTrashItem(db, binding, done.id);
+    const again = await restoreTrashItem(db, binding, done.id).catch((e) => e);
+    expect(again).toMatchObject({ code: "invalid_state" });
+    expect(trashItemAfterFailure(again)).toBeNull();
+    expect(trashItemAfterFailure(undefined)).toBeNull();
+    db.close();
+  });
 });
