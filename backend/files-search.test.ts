@@ -581,3 +581,60 @@ test("a search stopped by a newer one that then fails still answers as stopped",
     await rm(slowDir, { recursive: true, force: true });
   }
 }, 20000);
+
+
+// ── Everyday slice F1: a refused pattern, a line break in a file name ───────
+
+test("a regular expression grep refuses answers with grep's reason; an unreadable file does not", async () => {
+  const res = await search({ cwd: allowedRoot, query: "NEEDLE(", regex: true });
+  expect(res.status).toBe(400);
+  const data = (await res.json()) as any;
+  expect(data.reason).toBe("invalid_pattern");
+  expect(data.error).toContain("not valid");
+  expect(data.error).toContain("Unmatched");
+  expect(data.error).not.toContain("\n");
+  expect(data.error).not.toContain(allowedRoot);
+  expect(data.error).not.toContain("/");
+
+  // grep also ends with exit code 2 when it cannot read a file; with nothing
+  // found elsewhere that is still a plain empty answer, not a refused pattern.
+  const dir = await mkdtemp(join(allowedRoot, "unreadable-"));
+  const locked = join(dir, "locked.txt");
+  await writeFile(locked, "NEEDLE_F1_LOCKED\n");
+  await chmod(locked, 0o000);
+  try {
+    const plain = await search({ cwd: dir, query: "NEEDLE_F1_LOCKED" });
+    if (process.getuid?.() !== 0) {
+      expect(plain.status).toBe(200);
+      const body = (await plain.json()) as any;
+      expect(body.matches).toEqual([]);
+    }
+  } finally {
+    await chmod(locked, 0o600);
+  }
+});
+
+test("a file whose name holds a line break is found under its own name and counted when hidden", async () => {
+  const dir = await mkdtemp(join(allowedRoot, "nlname-"));
+  await writeFile(join(dir, "two\nlines.txt"), "x\ny NEEDLE_F1_NLSEARCH\n");
+  // A secret-like name the case-sensitive name globs miss: the main pass
+  // reads it and the server-side rule drops and counts it.
+  await writeFile(join(dir, "My\nPassword.TXT"), "NEEDLE_F1_NLSEARCH\n");
+  const res = await search({ cwd: dir, query: "NEEDLE_F1_NLSEARCH" });
+  expect(res.status).toBe(200);
+  const data = (await res.json()) as any;
+  expect(data.matches).toEqual([
+    {
+      path: join(dir, "two\nlines.txt"),
+      line: 2,
+      text: "y NEEDLE_F1_NLSEARCH",
+    },
+  ]);
+  expect(data.truncated).toBe(false);
+  expect(data.leftOut).toEqual({
+    count: 1,
+    reason: "secret_name",
+    complete: true,
+  });
+  expect(JSON.stringify(data)).not.toContain("Password");
+});

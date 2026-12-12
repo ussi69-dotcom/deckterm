@@ -38,6 +38,9 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 
 ### Fixed
 
+- In replace across files, one file with more matches than the preview can show no longer blocks the replace in every other file; that file is left out and says why and what to do.
+- A search with a regular expression that is not valid now says so, with the reason, instead of answering "No results".
+- A file whose name holds a line break is now found by search and replace under its own name.
 - Your own prompt tools (starship, for example) again see whether the last command failed; DeckTerm's prompt hook used to report every command as a success to them.
 - In the Git panel, staging, unstaging, discarding or showing the diff of a file while git is busy or does not answer in time is now refused with a reason and changes nothing, instead of guessing the folder and possibly acting on another file of the same name.
 - Screen output and a "command finished" or "agent done" signal are no longer lost when DeckTerm's shell signal arrives split across two reads.

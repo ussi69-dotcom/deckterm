@@ -95,6 +95,15 @@ function replaceFileEligibilityLabel(file, globallyTruncated) {
   return "";
 }
 
+// The sentence under a file that has more matches than a preview can show
+// (the server's per-file cap): it stays out of the replace, and the person
+// is told why and what to do. Empty when the whole preview was cut short
+// (its banner already says so) or the file is complete.
+function replaceFileLeftOutNote(file, globallyTruncated) {
+  if (globallyTruncated || !file || !file.previewIncomplete) return "";
+  return "This file has more matches than a preview can show, so it is left out. Replace in it from the editor, or narrow your search.";
+}
+
 // Default checked set for a freshly rendered preview: every ELIGIBLE file.
 // Ineligible files are never pre-checked (their checkbox is also disabled).
 function defaultReplaceCheckedPaths(files) {
@@ -394,6 +403,7 @@ class SearchViewController {
         file,
         data.globallyTruncated,
       );
+      const leftOutNote = replaceFileLeftOutNote(file, data.globallyTruncated);
       const checked = this._checkedPaths.has(file.path);
       const disabled = !file.eligible || applying || applied;
       const result = resultsByPath.get(file.path);
@@ -416,6 +426,7 @@ class SearchViewController {
             ${eligibilityLabel ? `<span class="ide-replace-file-badge">${this.esc(eligibilityLabel)}</span>` : ""}
             ${result ? `<span class="ide-replace-file-result ide-replace-file-result-${this.esc(result.state)}">${this.esc(resultBadge)}</span>` : ""}
           </div>
+          ${leftOutNote ? `<div class="ide-replace-file-note">${this.esc(leftOutNote)}</div>` : ""}
           <div class="ide-replace-file-edits">${edits}</div>
         </div>`;
     }
@@ -825,6 +836,7 @@ const SearchViewModule = {
   isStaleResponse,
   searchResultLineLabel,
   replaceFileEligibilityLabel,
+  replaceFileLeftOutNote,
   defaultReplaceCheckedPaths,
   buildReplaceApplyFileList,
   formatReplaceCounts,
@@ -848,6 +860,7 @@ if (typeof exports !== "undefined") {
   exports.isStaleResponse = isStaleResponse;
   exports.searchResultLineLabel = searchResultLineLabel;
   exports.replaceFileEligibilityLabel = replaceFileEligibilityLabel;
+  exports.replaceFileLeftOutNote = replaceFileLeftOutNote;
   exports.defaultReplaceCheckedPaths = defaultReplaceCheckedPaths;
   exports.buildReplaceApplyFileList = buildReplaceApplyFileList;
   exports.formatReplaceCounts = formatReplaceCounts;

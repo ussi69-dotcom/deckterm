@@ -4106,6 +4106,58 @@ function parseGrepLine(line: string): ScopedSearchMatch | null {
   return { path, line: lineNo, text };
 }
 
+// The end of the first complete grep -Z record in `buffer` (the index of the
+// line break after its text), or -1 when none is complete yet. A record is
+// `path\0lineno:text\n`: the file name is taken up to its NUL byte first, so
+// a line break inside a file name does not end the record (the text of a
+// matching line holds no line break, and with -I no NUL byte).
+export function grepRecordEnd(buffer: string): number {
+  const nul = buffer.indexOf("\0");
+  if (nul < 0) return -1;
+  return buffer.indexOf("\n", nul + 1);
+}
+
+// grep's own reason for refusing a pattern, as one short line with no path
+// of the server in it, or null when its error output names no such reason.
+// Lines about a file or folder under the searched root (an unreadable file,
+// say) and warnings are not a refusal of the pattern.
+export function grepPatternError(
+  stderr: string,
+  root: string,
+  program: string = GREP_BINARY,
+): string | null {
+  for (const raw of stderr.split("\n")) {
+    let line = raw.trim();
+    // grep names itself as it was started: the absolute program path here.
+    for (const prefix of [`${program}: `, "grep: "]) {
+      if (line.startsWith(prefix)) {
+        line = line.slice(prefix.length).trim();
+        break;
+      }
+    }
+    if (!line) continue;
+    if (line.startsWith(root)) continue;
+    if (line.startsWith("warning:")) continue;
+    let reason = line;
+    reason = reason.split(root).join(".").trim();
+    if (!reason) continue;
+    return reason.length > 160 ? `${reason.slice(0, 160)}…` : reason;
+  }
+  return null;
+}
+
+// The answer to a search or replace preview whose pattern grep refused.
+function invalidSearchPatternBody(reason: string, regex: boolean) {
+  return {
+    error: `The search pattern is not valid: ${reason}. ${
+      regex
+        ? "Fix the pattern, or turn off .* to search for the text as typed."
+        : "Change the search text and try again."
+    }`,
+    reason: "invalid_pattern",
+  };
+}
+
 // Shared per-line accumulation: NUL-line parse + secret pre-filter + per-file
 // cap + global maxResults cap. Factored out so the BROKERED search consumer
 // (D4 — search v2) runs through the exact same acceptance logic as the legacy
@@ -4117,15 +4169,24 @@ function createSearchAccumulator(maxResults: number) {
   const perFile = new Map<string, number>();
   // Distinct paths hidden by the secret-name policy (counted, never returned).
   const secretPaths = new Set<string>();
+  // truncated: some matching line is not in the answer (any cap, the per-file
+  // one included). cutShort: the search as a whole stopped early (the result
+  // cap or a caller's markTruncated); the per-file cap is a fact about that
+  // one file and does not set it.
   let truncated = false;
+  let cutShort = false;
   return {
     matches,
     secretPaths,
     get truncated() {
       return truncated;
     },
+    get cutShort() {
+      return cutShort;
+    },
     markTruncated() {
       truncated = true;
+      cutShort = true;
     },
     atCap(): boolean {
       return matches.length >= maxResults;
@@ -4133,6 +4194,7 @@ function createSearchAccumulator(maxResults: number) {
     consumeLine(line: string) {
       if (matches.length >= maxResults) {
         truncated = true;
+        cutShort = true;
         return;
       }
       const parsed = parseGrepLine(line);
@@ -4171,6 +4233,11 @@ async function runScopedSearch(opts: {
   // or did not end by itself with exit code 0 or 1).
   secretFilesLeftOut: number;
   secretCountComplete: boolean;
+  // The search as a whole stopped early (time limit, result cap, output cap,
+  // a newer search); unlike truncated, the per-file line cap does not set it.
+  cutShort: boolean;
+  // grep refused the pattern: its reason, one line, no path. null otherwise.
+  invalidPattern: string | null;
 }> {
   const { ownerId, root, query, regex, maxResults } = opts;
 
@@ -4239,7 +4306,10 @@ async function runScopedSearch(opts: {
       LC_ALL: "C",
     },
   };
-  const proc = Bun.spawn(args, spawnOptions);
+  // The main pass's error output is read (bounded) to tell a refused pattern
+  // from an empty result; the count pass keeps ignoring its own.
+  const proc = Bun.spawn(args, { ...spawnOptions, stderr: "pipe" as const });
+  const mainStderr = readBoundedStderr(proc);
   const procs: ReturnType<typeof Bun.spawn>[] = [proc];
   inFlightSearches.set(ownerId, procs);
 
@@ -4290,7 +4360,7 @@ async function runScopedSearch(opts: {
         bytesRead += chunk.byteLength;
         buffer += decoder.decode(chunk, { stream: true });
         let nl: number;
-        while ((nl = buffer.indexOf("\n")) >= 0) {
+        while ((nl = grepRecordEnd(buffer)) >= 0) {
           const line = buffer.slice(0, nl);
           buffer = buffer.slice(nl + 1);
           if (line) acc.consumeLine(line);
@@ -4345,6 +4415,18 @@ async function runScopedSearch(opts: {
     // killed its greps), so what was read is only part of the answer.
     superseded = inFlightSearches.get(ownerId) !== procs;
 
+    // A pattern grep refuses ends grep at once with exit code 2, before it
+    // reads any file, so nothing was printed; its reason names no file. Exit
+    // code 2 after matches (or with only file errors) is an unreadable file
+    // or folder: the matches found elsewhere stand.
+    const invalidPattern =
+      proc.signalCode === null &&
+      proc.exitCode === 2 &&
+      bytesRead === 0 &&
+      !superseded
+        ? grepPatternError(await mainStderr, root)
+        : null;
+
     // ── Authoritative server-side post-filter (the SERVER is the authority on
     // every returned match, not grep's flags) ─────────────────────────────────
     // For each match path: (1) realpath it and require the canonical result to be
@@ -4392,6 +4474,8 @@ async function runScopedSearch(opts: {
     return {
       matches: filtered,
       truncated: truncated || acc.truncated || superseded,
+      cutShort: truncated || acc.cutShort || superseded,
+      invalidPattern,
       superseded,
       secretFilesLeftOut: verified.count,
       secretCountComplete:
@@ -4444,6 +4528,23 @@ export async function countSecretNamedFiles(
     if (isSecretSearchMatch(path) || isSecretSearchMatch(canonical)) count++;
   }
   return { count, complete: true };
+}
+
+// Reads a grep's error output to its end (so grep never blocks on a full
+// pipe) and keeps the first 4 KB. Never rejects.
+async function readBoundedStderr(
+  proc: ReturnType<typeof Bun.spawn>,
+): Promise<string> {
+  let text = "";
+  try {
+    const decoder = new TextDecoder();
+    for await (const chunk of proc.stderr as ReadableStream<Uint8Array>) {
+      if (text.length < 4096) text += decoder.decode(chunk, { stream: true });
+    }
+  } catch {
+    // torn down by kill() — what was read stays.
+  }
+  return text.slice(0, 4096);
 }
 
 // Reads the names-only count pass: NUL-separated file names. The server keeps
@@ -4576,7 +4677,12 @@ async function runBrokeredScopedSearch(opts: {
   query: string;
   regex: boolean;
   maxResults: number;
-}): Promise<{ matches: ScopedSearchMatch[]; truncated: boolean }> {
+}): Promise<{
+  matches: ScopedSearchMatch[];
+  truncated: boolean;
+  // The search as a whole stopped early; the per-file line cap does not set it.
+  cutShort: boolean;
+}> {
   const { ctx, root, reldir, query, regex, maxResults } = opts;
 
   const argv = buildBrokerArgv(resolveBrokerPath(process.env), "exec", {
@@ -4626,7 +4732,7 @@ async function runBrokeredScopedSearch(opts: {
       bytesRead += chunk.byteLength;
       buffer += decoder.decode(chunk, { stream: true });
       let nl: number;
-      while ((nl = buffer.indexOf("\n")) >= 0) {
+      while ((nl = grepRecordEnd(buffer)) >= 0) {
         const rawLine = buffer.slice(0, nl);
         buffer = buffer.slice(nl + 1);
         if (rawLine)
@@ -4663,7 +4769,11 @@ async function runBrokeredScopedSearch(opts: {
   }
 
   const filtered = postFilterBrokeredMatches(acc.matches, root, reldir);
-  return { matches: filtered, truncated: timedOut || acc.truncated };
+  return {
+    matches: filtered,
+    truncated: timedOut || acc.truncated,
+    cutShort: timedOut || acc.cutShort,
+  };
 }
 
 // ── Replace-in-files (POST /api/files/replace) — D4 ─────────────────────────
@@ -5035,7 +5145,15 @@ async function buildReplacePreview(
       regex: false,
       maxResults: SEARCH_MAX_RESULTS,
     });
-    searchTruncated = result.truncated;
+    if (result.invalidPattern !== null) {
+      return {
+        status: 400,
+        body: invalidSearchPatternBody(result.invalidPattern, false),
+      };
+    }
+    // Only a search cut short as a whole makes every file ineligible; a file
+    // past the per-file line cap is held back by its own previewIncomplete.
+    searchTruncated = result.cutShort;
     searchSuperseded = result.superseded;
     secretFilesLeftOut = result.secretFilesLeftOut;
     secretCountComplete = result.secretCountComplete;
@@ -5049,7 +5167,7 @@ async function buildReplacePreview(
       regex: false,
       maxResults: SEARCH_MAX_RESULTS,
     });
-    searchTruncated = result.truncated;
+    searchTruncated = result.cutShort;
     secretFilesLeftOut = null;
     candidateAbsPaths = [...new Set(result.matches.map((m) => m.path))];
   }
@@ -13476,6 +13594,7 @@ export function createWebApp(
       superseded,
       secretFilesLeftOut,
       secretCountComplete,
+      invalidPattern,
     } = await runScopedSearch({
         ownerId,
         root: resolvedRoot,
@@ -13483,6 +13602,12 @@ export function createWebApp(
         regex,
         maxResults,
       });
+    if (invalidPattern !== null) {
+      return c.json(
+        { ...invalidSearchPatternBody(invalidPattern, regex), requestId },
+        400,
+      );
+    }
 
     const state = await getFoundationState();
     const rootId = resolveFoundationRootIdForPath(state, resolvedRoot);
