@@ -722,6 +722,15 @@ describe("audit", () => {
 // ---------------------------------------------------------------------------
 describe("restart", () => {
   test("after a restart alice browses her home and opens a terminal without re-mapping", async () => {
+    // How often alice was mapped before the restart (the suite above maps
+    // people more than once); the restart must not add to it.
+    const createsBefore = h.readAudit(
+      "action = ? AND decision = ? AND resource_id = ?",
+      "os_mapping.create",
+      "allow",
+      userIds.alice,
+    ).length;
+    expect(createsBefore).toBeGreaterThan(0);
     await h.restart();
 
     const browse = await h.fetchAs(
@@ -746,14 +755,14 @@ describe("restart", () => {
     );
     expect(cross.status).toBeGreaterThanOrEqual(400);
 
-    // Nobody saved the mapping again: still the one create from setup.
+    // Nobody saved the mapping again: no new create since before the restart.
     const creates = h.readAudit(
       "action = ? AND decision = ? AND resource_id = ?",
       "os_mapping.create",
       "allow",
       userIds.alice,
     );
-    expect(creates).toHaveLength(1);
+    expect(creates).toHaveLength(createsBefore);
   }, 60000);
 });
 
