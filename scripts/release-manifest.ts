@@ -11,16 +11,27 @@
 // empty name, no "." or "..", no backslash and no control character; they are
 // compared byte for byte (no Unicode normalisation).
 //
-// What a release tree may hold: regular files and folders. A link of any kind
+// What a release tree may hold: regular files and folders. A symbolic link
 // (even one that stays inside the tree), a socket, a pipe or a device, a name
 // that is not valid UTF-8 and an empty folder are refused. The builder emits
 // none of them, so the verifier is stricter than the installer's release-tree
-// walk, which accepts links that stay inside the release.
+// walk, which accepts symbolic links that stay inside the release. A hard link
+// is accepted: it is a regular file whose content is hashed like any other,
+// the builder's tar writes every file as an independent file
+// (--hard-dereference), and the driver's copy creates new files, so nothing in
+// the installed release shares an inode with the incoming folder.
 //
-//   bun --no-env-file scripts/release-manifest.ts verify <folder>
+// What the manifest guards against depends on where its own digest comes
+// from. Alone it catches an incomplete or damaged copy and a change of a file
+// without its manifest line. Someone who can write the folder can change a
+// file and its line together; only a SHA-256 of MANIFEST.sha256 held outside
+// the folder (--manifest-sha256, taken from the verified archive) stops that.
 //
-// prints nothing and exits 0 when the folder matches its MANIFEST.sha256;
-// otherwise it prints one line per problem (the first 20) and exits 1.
+//   bun --no-env-file scripts/release-manifest.ts verify <folder> [--manifest-sha256 <64 lowercase hex>]
+//
+// prints nothing and exits 0 when the folder matches its MANIFEST.sha256 (and
+// the manifest's own bytes hash to the given value); otherwise it prints one
+// line per problem (the first 20) and exits 1.
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -28,6 +39,7 @@ import { join } from "node:path";
 export const MANIFEST_NAME = "MANIFEST.sha256";
 
 const LINE_PATTERN = /^([0-9a-f]{64}) {2}(.+)$/;
+export const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
 
 /** Why a path cannot be held by a manifest, or null when it can. */
@@ -84,6 +96,8 @@ export function listTree(dir: string): { files: string[]; problems: string[] } {
         problems.push("has a name a manifest cannot hold (" + why + "): " + JSON.stringify(childRel));
         continue;
       }
+      // lstat: a symbolic link is seen as itself, never followed. A hard link
+      // is a regular file (see the top of this file).
       let info;
       try {
         info = lstatSync(join(dir, childRel));
@@ -141,8 +155,9 @@ export function parseManifest(text: string): { entries: Map<string, string>; pro
 }
 
 /** Every way dir differs from the MANIFEST.sha256 inside it; empty when it
- *  matches exactly. */
-export function verifyTree(dir: string): string[] {
+ *  matches exactly. With manifestSha256 the manifest's own bytes must hash to
+ *  it first (the same bytes are then parsed). */
+export function verifyTree(dir: string, options: { manifestSha256?: string } = {}): string[] {
   const manifestPath = join(dir, MANIFEST_NAME);
   let info;
   try {
@@ -153,6 +168,15 @@ export function verifyTree(dir: string): string[] {
   if (!info.isFile()) return [MANIFEST_NAME + " is not a regular file (a link or a folder)"];
   if (info.size > MAX_MANIFEST_BYTES) return [MANIFEST_NAME + " is larger than " + MAX_MANIFEST_BYTES + " bytes"];
   const raw = readFileSync(manifestPath);
+  if (options.manifestSha256 !== undefined) {
+    const actual = createHash("sha256").update(raw).digest("hex");
+    if (actual !== options.manifestSha256) {
+      return [
+        MANIFEST_NAME + " is not the manifest of the verified archive: its SHA-256 is " + actual + ", but " +
+          options.manifestSha256 + " was expected",
+      ];
+    }
+  }
   const text = raw.toString("utf8");
   if (!Buffer.from(text, "utf8").equals(raw)) return [MANIFEST_NAME + " is not valid UTF-8"];
   const parsed = parseManifest(text);
@@ -171,11 +195,12 @@ export function verifyTree(dir: string): string[] {
 
 if (import.meta.main) {
   const [command, dir, ...rest] = process.argv.slice(2);
-  if (command !== "verify" || !dir || rest.length > 0) {
-    console.error("Usage: bun --no-env-file scripts/release-manifest.ts verify <folder>");
+  const pinned = rest.length === 2 && rest[0] === "--manifest-sha256" ? rest[1]! : undefined;
+  if (command !== "verify" || !dir || (rest.length > 0 && pinned === undefined) || (pinned !== undefined && !SHA256_PATTERN.test(pinned))) {
+    console.error("Usage: bun --no-env-file scripts/release-manifest.ts verify <folder> [--manifest-sha256 <64 lowercase hex>]");
     process.exit(2);
   }
-  const problems = verifyTree(dir);
+  const problems = verifyTree(dir, pinned === undefined ? {} : { manifestSha256: pinned });
   const shown = 20;
   for (const problem of problems.slice(0, shown)) console.error("  " + problem);
   if (problems.length > shown) console.error("  ... and " + (problems.length - shown) + " more");

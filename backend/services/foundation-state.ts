@@ -3442,14 +3442,14 @@ function finishOidcBootstrap({
   clock: () => Date;
 }):
   | { ok: true; user: { id: string; email: string } }
-  | { ok: false; status: 403 | 409; error: string } {
+  | { ok: false; status: 403 | 409; error: string; reason?: "token_used_up" } {
   const db = state.db;
   const displayEmail = email || null;
   const rotated: AuthSessionRevokeReason = "rotated";
   const endedByBootstrap: AuthSessionRevokeReason = "bootstrap_complete";
   const run = db.transaction(():
     | { ok: true; user: { id: string; email: string } }
-    | { ok: false; status: 403 | 409; error: string } => {
+    | { ok: false; status: 403 | 409; error: string; reason?: "token_used_up" } => {
     // The time at this moment, inside the write lock, not at the request's
     // start: the session may have ended while the token was read.
     const now = clock();
@@ -3459,10 +3459,14 @@ function finishOidcBootstrap({
       return { ok: false, status: 409, error: "Bootstrap already complete" };
     }
     if (!isLiveBootstrapSession(db, identity, now)) {
+      // The token was checked and deleted before this transaction, so it is
+      // used up although no owner is made (slice O9): the reason lets the
+      // sign-in page say so instead of "the token is not right".
       return {
         ok: false,
         status: 403,
         error: "No sign-in in progress for this person",
+        reason: "token_used_up",
       };
     }
     const taken = db
@@ -3569,7 +3573,7 @@ export async function bootstrapFirstAdmin({
   clock?: () => Date;
 }): Promise<
   | { ok: true; user: { id: string; email: string } }
-  | { ok: false; status: 400 | 403 | 409 | 410; error: string }
+  | { ok: false; status: 400 | 403 | 409 | 410; error: string; reason?: "token_used_up" }
 > {
   const bootstrapMode = state.bootstrap.mode;
   // Company sign-in (design 5.3, 6.3; slice O4): when it is requested, the

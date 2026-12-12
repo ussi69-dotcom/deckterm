@@ -432,3 +432,36 @@ does not change, because it runs with isolation off.
   ends its row (slice I8); after a restore the runtime sync still asks the shared tmux server for pane details of a
   brokered terminal (slice I10); the session namespace must stay the same across a restart. For a server with
   isolation on: install the broker of this release before the server moves to it.
+- **Slice I8, 12 December 2026.** Under isolation the exit of a terminal's attach client (a kill, the memory killer, a
+  detach) no longer ends the session. `closeAndRemoveTerminal` asks the person's own tmux server through that
+  account's backend: only a session proven missing ends the row; alive, no answer, a timeout or a failed probe
+  detaches, and the server re-attaches through slice I7's adoption decision (after 1 s, 5 s and 30 s, then it waits
+  for a browser). During shutdown nothing is ended or re-attached; with isolation off nothing changed; the shared
+  tmux server is never asked. A second defect was found on the way and fixed here: a revocation removes a terminal
+  and keeps its row until the stop of the person's processes is proven, but the attach client it kills then exited
+  and that exit ended the row anyway. After a failed stop nothing retried, and the row could end before its
+  `terminal.revoked` audit row was written (the earlier hardening tests never fired that exit). The exit now leaves
+  such a row to the revocation. One independent review (Codex, text only) and one re-check. Fixed: a refused
+  re-attach no longer resets its retry count while the row stays active (it used to retry every second for as long as
+  the root helper failed); a handle replaced by a newer one can no longer act on an empty slot (every handle takes a
+  number when it registers); a revocation marks all of the person's brokered terminals before its first wait, and the
+  exit reads the mark at the exit and again at the database write (the second read came from the re-check and is a
+  second line with no test that fails without it: the write follows the exit at once); a re-attach in flight when
+  shutdown begins changes nothing; a restore repeats its local checks after the pane reads. Rejected: a person who swaps their own tmux
+  server between the root helper's proof and the session list can make their own session look gone (the re-check
+  disagreed; it decides only that person's own row, gives them nothing they could not do by ending the session, and a
+  revocation stops their scope whatever the rows say; written into `docs/security-model.md` beside the limit it
+  belongs to); and swapping one's own sessions after the adoption check, slice I7's stated limit (the re-check
+  agreed). Checks: `brokered-attach-exit` 15 cases (a new file, in which the mocked kill fires the exit),
+  `attach-exit-liveness` 14 unchanged, the restart file 17, hardening 10, revocation 20, and one new Alice-and-Bob
+  case in CI that kills a real attach client as root. Also in that suite: the case where a person replaces their own
+  server failed once in CI on a documentation-only commit, because `kill-server; new-session` back to back can
+  reach the dying server; the script now retries and logs, a failure prints that log, and a failed "while stopped"
+  step starts the server again so later cases are not taken down with it. Known limits: each server-side re-attach
+  writes one audit row; after the three retries a row kept by an unproven stop stays active and unattached until
+  someone opens or lists it, a later revocation or the next start; a handle whose attach was already being started
+  when shutdown begins or a revocation lands is not chased further; a brokered row without a binding goes the way of
+  the adoption decision when its attach dies (its unit stopped, the row ended); raw-mode brokered terminals and
+  linked views still end on exit; the runtime sync still asks the shared server for pane details (slice I10). For
+  slice I9: the new Alice-and-Bob case leaves one more active terminal of the first test person, and killing the
+  attach client as root is an easy way to make the detached session the disable case needs.

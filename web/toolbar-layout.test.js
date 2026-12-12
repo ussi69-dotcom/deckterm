@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import {
   TOOLBAR_DENSITY_TIERS,
   getDesktopTabReserveWidth,
   sumTierWidths,
+  shouldToolbarBrandGiveWay,
   getToolbarStatusIndicator,
   normalizeTabOrder,
   getTabInsertionIndex,
@@ -82,6 +84,62 @@ describe("sumTierWidths", () => {
       "tight",
       "icon-only",
     ]);
+  });
+});
+
+describe("shouldToolbarBrandGiveWay", () => {
+  // Measured at a 1400px window: the strip is 589px wide with the mark
+  // shown, the mark with its gap takes 30px.
+  test("the mark stays while the tab strip has its reserve", () => {
+    expect(
+      shouldToolbarBrandGiveWay({
+        tabsWidth: 589,
+        reserveWidth: getDesktopTabReserveWidth(4),
+        brandWidth: 22,
+      }),
+    ).toBe(false);
+  });
+
+  test("the mark gives way when the fifth tab would otherwise wrap", () => {
+    expect(
+      shouldToolbarBrandGiveWay({
+        tabsWidth: 589,
+        reserveWidth: getDesktopTabReserveWidth(5),
+        brandWidth: 22,
+      }),
+    ).toBe(true);
+  });
+
+  test("nothing gives way when no mark is shown or a width is unknown", () => {
+    expect(
+      shouldToolbarBrandGiveWay({
+        tabsWidth: 100,
+        reserveWidth: 606,
+        brandWidth: 0,
+      }),
+    ).toBe(false);
+    expect(
+      shouldToolbarBrandGiveWay({
+        tabsWidth: NaN,
+        reserveWidth: 606,
+        brandWidth: 22,
+      }),
+    ).toBe(false);
+    expect(shouldToolbarBrandGiveWay()).toBe(false);
+  });
+
+  // The decision only works with its two other halves: the toolbar code
+  // that sets the attribute and the style rule that hides the mark.
+  test("the toolbar applies the decision and the style rule hides the mark", () => {
+    const read = (name) =>
+      readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
+    const app = read("app.js");
+    expect(app).toContain("shouldToolbarBrandGiveWay?.({");
+    expect(app).toContain('toolbar.dataset.brand = "hidden"');
+    const css = read("styles.css").replace(/\s+/g, " ");
+    expect(css).toContain(
+      '.toolbar[data-brand="hidden"] .toolbar-brand { display: none; }',
+    );
   });
 });
 

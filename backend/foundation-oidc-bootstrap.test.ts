@@ -477,3 +477,38 @@ test("R2-B2: the clock passes the session's expiry between the first check and t
   await expect(stat(join(stateDir, "bootstrap-token"))).rejects.toThrow();
   state.db.close();
 });
+
+// Slice O9: the token matched and was used up, but the sign-in ended before
+// the owner was written. The answer carries reason "token_used_up", so the
+// sign-in page can say so; a refusal before the token is read carries none.
+test("O9: a session that ends after the token was used up answers with reason token_used_up; one that ended before does not", async () => {
+  const { state, stateDir } = await freshState();
+  const s1 = pendingSession(state.db, OID_A, "person-a@example.test");
+  const usedUp = await bootstrapAs(state, stateDir, OID_A, await readToken(stateDir), {
+    oidcIdentity: identityFor(OID_A, s1.session.id),
+    clock: () => {
+      state.db
+        .query("UPDATE auth_sessions SET revoked_at = ?, revoke_reason = 'signed_out' WHERE id = ?")
+        .run(Date.now(), s1.session.id);
+      return new Date();
+    },
+  });
+  expect(usedUp).toMatchObject({ ok: false, status: 403, reason: "token_used_up" });
+  expect(foundationHasOwner(state.db)).toBe(false);
+  await expect(stat(join(stateDir, "bootstrap-token"))).rejects.toThrow();
+  state.db.close();
+
+  const other = await freshState();
+  const s2 = pendingSession(other.state.db, OID_B, "person-b@example.test");
+  other.state.db
+    .query("UPDATE auth_sessions SET revoked_at = ?, revoke_reason = 'signed_out' WHERE id = ?")
+    .run(Date.now(), s2.session.id);
+  const token = await readToken(other.stateDir);
+  const before = await bootstrapAs(other.state, other.stateDir, OID_B, token, {
+    oidcIdentity: identityFor(OID_B, s2.session.id),
+  });
+  expect(before).toMatchObject({ ok: false, status: 403 });
+  expect("reason" in before).toBe(false);
+  expect(await readToken(other.stateDir)).toBe(token);
+  other.state.db.close();
+});

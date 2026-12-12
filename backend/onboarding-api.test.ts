@@ -981,3 +981,147 @@ test("a value that swallowed the next lines through an unclosed quote is shown n
     }),
   );
 });
+
+// Company sign-in, slice O8 (docs/plans/2026-12-12-company-sign-in-oidc.md,
+// 12.8): the "nginx + company sign-in" profile of the Setup doctor. Every
+// OIDC setting is written into the settings file (empty ones as empty), so a
+// value inherited from the test runner's environment cannot change the result.
+const OIDC_SETTING_NAMES = [
+  "DECKTERM_OIDC_TENANT_ID",
+  "DECKTERM_OIDC_CLIENT_ID",
+  "DECKTERM_OIDC_ISSUER",
+  "DECKTERM_OIDC_REDIRECT_URI",
+] as const;
+
+test("OIDC profile reports missing values by name and never echoes key material", async () => {
+  clearInheritedDoctorEnv();
+  const dir = await createTempDir(".deckterm-onboarding-oidc-");
+  const envFile = join(dir, ".env");
+  const doctorScript = join(dir, "doctor.sh");
+  const keyFile = join(dir, "oidc-key.pem");
+  const certFile = join(dir, "oidc-cert.pem");
+  // Made-up "key material": each marker must appear nowhere in the answer.
+  const keyMarker = "S0VZTUFURVJJQUxtYXJrZXI5OQ";
+  const certMarker = "Q0VSVE1BVEVSSUFMbWFya2VyNzc";
+  const secretMarker = "fake-client-secret-zz71";
+  // PEM lines built from parts, so this file holds no literal key header.
+  const pem = (edge: string, label: string) => "-".repeat(5) + edge + " " + label + "-".repeat(5);
+  await writeFile(
+    keyFile,
+    [pem("BEGIN", "PRIVATE KEY"), keyMarker + "==", pem("END", "PRIVATE KEY"), ""].join("\n"),
+  );
+  await chmod(keyFile, 0o600);
+  await writeFile(
+    certFile,
+    [pem("BEGIN", "CERTIFICATE"), certMarker + "=", pem("END", "CERTIFICATE"), ""].join("\n"),
+  );
+  await writeFile(
+    envFile,
+    [
+      "PORT=4174",
+      "HOST=127.0.0.1",
+      "DECKTERM_PUBLISH_MODE=nginx",
+      "CF_ACCESS_REQUIRED=0",
+      "TRUSTED_ORIGINS=https://deckterm.example.test",
+      `ALLOWED_FILE_ROOTS=${dir}`,
+      "DECKTERM_OIDC_REQUIRED=1",
+      ...OIDC_SETTING_NAMES.map((name) => `${name}=`),
+      `DECKTERM_OIDC_CLIENT_KEY_FILE=${keyFile}`,
+      `DECKTERM_OIDC_CLIENT_CERT_FILE=${certFile}`,
+      `DECKTERM_OIDC_CLIENT_SECRET=${secretMarker}`,
+      "DECKTERM_OS_ISOLATION=1",
+      "DECKTERM_TRUSTED_TEAM=",
+      "",
+    ].join("\n"),
+  );
+  await writeFile(
+    doctorScript,
+    ["#!/usr/bin/env bash", "echo 'DeckTerm doctor'", ""].join("\n"),
+  );
+  await chmod(doctorScript, 0o755);
+  process.env.DECKTERM_DOCTOR_SCRIPT = doctorScript;
+  process.env.DECKTERM_DOCTOR_ENV = envFile;
+
+  const { createWebApp } = await import("./server");
+  const res = await createWebApp().fetch(
+    new Request("http://deckterm.test/api/onboarding/doctor"),
+  );
+  expect(res.status).toBe(200);
+  const text = await res.text();
+  for (const marker of [keyMarker, certMarker, secretMarker, "KEYMATERIALmarker99"]) {
+    expect(text).not.toContain(marker);
+  }
+  const payload = JSON.parse(text);
+  expect(payload.status).toBe("failed");
+  // A server with company sign-in on is shown as the nginx + OIDC profile.
+  expect(payload.wizard.profile).toBe("nginx-oidc");
+  const failed = payload.checks
+    .filter((c: { status: string }) => c.status === "failed")
+    .map((c: { message: string }) => c.message);
+  for (const name of [
+    ...OIDC_SETTING_NAMES,
+    "DECKTERM_OIDC_CLIENT_SECRET",
+    "DECKTERM_OIDC_CLIENT_KEY_FILE",
+    "DECKTERM_OIDC_CLIENT_CERT_FILE",
+  ]) {
+    expect(failed.some((message: string) => message.startsWith(`${name}: `))).toBe(true);
+  }
+  // The wizard names what is still missing, and its nginx block keeps the
+  // callback's query string (the issuer's one-time code) out of the access log.
+  const signIn = payload.wizard.remediations.find(
+    (r: { id: string }) => r.id === "company-sign-in",
+  );
+  for (const name of OIDC_SETTING_NAMES) expect(signIn?.detail).toContain(name);
+  expect(payload.wizard.snippets.nginx).toContain("location = /auth/callback");
+  expect(payload.wizard.snippets.nginx).toContain("access_log off;");
+  expect(payload.wizard.snippets.env).toContain("DECKTERM_OIDC_REQUIRED=1");
+});
+
+test("trusted team in OIDC mode shows the exact warning sentence", async () => {
+  clearInheritedDoctorEnv();
+  const dir = await createTempDir(".deckterm-onboarding-oidc-team-");
+  const envFile = join(dir, ".env");
+  const doctorScript = join(dir, "doctor.sh");
+  const sentence =
+    "Trusted team declared: every member's shell runs as the service account, can read the sign-in credential and can rewrite the user database.";
+  const settings = (isolation: string) =>
+    [
+      "PORT=4174",
+      "HOST=127.0.0.1",
+      "DECKTERM_PUBLISH_MODE=nginx",
+      "CF_ACCESS_REQUIRED=0",
+      "TRUSTED_ORIGINS=https://deckterm.example.test",
+      "DECKTERM_OIDC_REQUIRED=1",
+      "DECKTERM_TRUSTED_TEAM=1",
+      `DECKTERM_OS_ISOLATION=${isolation}`,
+      "",
+    ].join("\n");
+  await writeFile(
+    doctorScript,
+    ["#!/usr/bin/env bash", "echo 'DeckTerm doctor'", ""].join("\n"),
+  );
+  await chmod(doctorScript, 0o755);
+  process.env.DECKTERM_DOCTOR_SCRIPT = doctorScript;
+  process.env.DECKTERM_DOCTOR_ENV = envFile;
+  const { createWebApp } = await import("./server");
+  const doctor = async () =>
+    (
+      await createWebApp().fetch(
+        new Request("http://deckterm.test/api/onboarding/doctor"),
+      )
+    ).json();
+
+  await writeFile(envFile, settings("0"));
+  const declared = await doctor();
+  expect(declared.checks).toContainEqual(
+    expect.objectContaining({ status: "warning", message: sentence }),
+  );
+
+  // With per-user isolation every shell runs as its own person's account, so
+  // the sentence would not be true and is not shown.
+  await writeFile(envFile, settings("1"));
+  const isolated = await doctor();
+  expect(
+    isolated.checks.some((c: { message: string }) => c.message === sentence),
+  ).toBe(false);
+});

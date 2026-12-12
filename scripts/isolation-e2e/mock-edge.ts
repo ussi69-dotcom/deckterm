@@ -56,7 +56,7 @@ export type MintOptions = {
 export class MockEdge {
   private server: ReturnType<typeof Bun.serve> | null = null;
   private privateKey!: CryptoKey;
-  private publicJwk!: JsonWebKey;
+  private publicJwk!: JsonWebKey & { kid?: string };
   /** A second, unrelated key used to forge bad-signature tokens. */
   private wrongPrivateKey!: CryptoKey;
   readonly port: number;

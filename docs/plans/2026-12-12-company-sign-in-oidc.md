@@ -535,3 +535,100 @@ sign-out control and its "sign in again" notice are slice O7. No server sets the
 - **For slice O7:** the browser must treat close code 4401 like a 401 (stop reconnecting, show "Sign in again"), ask
   `GET /api/auth/me` after a failed connect (a refused upgrade arrives as 1006 with no reason), and send the
   activity header only within a minute of real input.
+
+### Slice O7 with its review (12 December 2026)
+
+In company sign-in mode the app itself now handles the sign-in: a person can sign out from the app, is told once when
+their sign-in has ended and can sign in again, and an owner adds a colleague by their Entra object ID in Settings. With
+this the mode can be used for a whole working day on a private instance; the administrator's guide and the Setup
+doctor's profile are slice O8. No server sets these settings.
+
+- **What it does:** every same-origin `/api/` request carries `X-DeckTerm-Active: 1` only within 60 seconds of a
+  real key, pointer or touch event (`event.isTrusted`); the minute is measured on the wall clock and on the monotonic
+  clock, which must both say "within the minute" and agree with each other to within five seconds
+  (`web/api-client.js`). A 401 `signin_required` raises one window event. A socket closed with 4401 stops the
+  reconnect loop; a connect that never opened asks `GET /api/auth/me` once before deciding
+  (`web/reconnect-classify.js`, wired in `web/app.js`). The app shows one notice, "Your sign-in has ended", with
+  "Sign in again"; terminals keep running. "Sign out" is in the More sheet and the command palette, says who is signed
+  in and follows the address the sign-out answer names. Settings, Users has "Add a person" for company sign-in: object
+  ID (anything that is not a GUID is refused in the form), e-mail, name and role (`web/users-admin.js`).
+- **Review:** the two security-relevant files (the activity header and the socket-close decision) went with the
+  review of installer slice 12: one independent review, text only, and one re-check. One P1, fixed in two steps. The
+  minute was measured on the wall clock alone, so a clock set backwards made every poll count as the person's
+  activity; it is now measured on two clocks. The re-check then showed a sleep combined with a clock correction that
+  each clock alone accepted, so the two must also agree with each other. Two points were rejected and the re-check
+  agreed: the reviewer had not seen `web/app.js`, where the close decision is wired to the socket's close handler
+  and where a probe that got no answer passes status 0.
+- **Checks:** `api-client` 5 pass, `reconnect-classify` 14, `users-admin` 18, `access-denied` 25,
+  `feature-guide` 15; a real-browser walk-through against the development issuer on a private instance, 13 steps at
+  desktop and phone width (sign-out from the app; adding a colleague by object ID; a sign-in that ended elsewhere
+  gives one notice, and "Sign in again" brings the same terminal back with its earlier output), and one step that
+  watches the requests in a real browser: the one right after a key press carries the activity header, and after a
+  minute without input neither a new request nor the app's own polling does.
+- **Still owed:** the plan's fourth review also promises one independent look at the integrated result of all
+  sign-in slices and one end-to-end pass of design section 10. Neither is done; both are on the checklist before a
+  promotion to production.
+- **Known limits:** time that neither browser clock saw pass (a sleep and a clock correction that cancel out to
+  within five seconds) cannot be noticed by a browser; the activity header is sent in every access mode and the
+  server uses it only in company sign-in mode; a colleague who was just added can sign in but can open no terminal
+  until an owner grants a folder, and the notice names the missing permission with an internal id; in Settings, Users
+  the table is cut off on the right at the default window width.
+- **For slice O8:** describe the Sign out control, the notice and adding a person, and say truthfully what a newly
+  added member can do at once.
+
+### Slice O8 (12 December 2026)
+
+An administrator who has never seen DeckTerm can switch company sign-in on from one place, and the Setup doctor (the
+health check behind More, Setup) checks the sign-in settings by name. With this slice the sign-in plan's slices are all
+built; what is still owed before a promotion is listed at the end.
+
+- **What it does:** a new section 8 of `docs/install-dedicated-server.md`: the checklist to send to the company's
+  Entra administrator with the exact portal steps, the key and certificate command, every setting with what it is
+  for, the reverse proxy lines (no access log on the callback address, the headers that must pass), the first owner
+  and the setup token, adding a colleague and what they can do at once, sessions and signing out, offboarding
+  (disable in DeckTerm first), switching back, a rehearsal with the development issuer, and every reason code of the
+  sign-in page with what to do. The Setup doctor has the profile "nginx reverse proxy + company sign-in (Entra ID)":
+  it reports each missing or malformed setting by name with the start-up check's own words, never shows key,
+  certificate, secret or token material, shows the trusted-team sentence of design 6.3 word for word when a trusted
+  team is declared with isolation off, and warns when nobody but the owner can be added. The Setup wizard never
+  writes a sign-in setting. `docs/security-model.md` says the mode is implemented; `README.md` and
+  `.env.example` list the settings.
+- **Where the plan and the code differ (the code wins):** the guide lives in the install guide, not in the
+  operations guide (which is this project's own runbook); the trusted-team sentence is shown only with isolation off
+  (with it on, the sentence would be false); when a setup token is used up without making an owner, the
+  administrator restarts DeckTerm (`setup-token.ts` refuses while a server runs without a token file); switching
+  back to another sign-in method is meant for a server that used that method before, because an owner made under
+  company sign-in has only an Entra identity.
+- **Checks:** `onboarding-api` 18 pass (two new cases, both fail before the change); a walk-through by the guide on
+  a private instance with the development issuer, in a real browser: first owner, the "not invited" page, adding a
+  colleague, sign-out, the doctor's profile (the "settings are complete" line, the trusted-team sentence, the nginx
+  block, no key material) and the procedure of 8.10 (the revoke tool refuses while DeckTerm runs and ends every
+  sign-in once it is stopped). The Entra portal steps follow Microsoft's documentation and were not tried against a
+  real tenant: that is the rehearsal of 12.10 on the company's server.
+- **Known limits, each queued:** the one-command installer cannot set up company sign-in (the guide sends the
+  administrator to the hand install); the command-line doctor does not check the sign-in settings; with per-user
+  isolation no screen links a person to their Unix account; an owner whose own Entra account stops working has no
+  supported way to hand the owner role over (the runbook's manual database step is all there is); the sign-in page's
+  sentence for a used-up token points at a command that refuses in that case.
+- **Still owed before a promotion:** the independent look at the integrated result of all sign-in slices and one
+  end-to-end pass of design section 10 (plan 12.9, R4), which will also read this slice's doctor code.
+
+### Slice O9 with its review (12 December 2026)
+
+The owner role can now be handed to another person with one command on the server, and the sign-in page tells the truth about a setup token that was used up without making an owner. Three of the limits listed under slice O8 are closed: this one and the used-up token here, the screen for Unix accounts by users slice U1 (`docs/plans/2026-12-12-users-admin-company-server.md`).
+
+- **What it does:** `scripts/owner-transfer.ts`, run by the account that owns the state folder while DeckTerm is stopped (it takes the lock a running server holds). `--list` shows everyone; `--to <user id>` makes that person the owner; `--to-object-id <object ID>` adds a company sign-in person under the rules of "Add a person" and makes them the owner. Without `--yes` nothing changes. With it, one transaction leaves exactly one enabled owner, makes the previous owner a reviewed admin without wildcard grants, ends every sign-in session and every sign-in in progress, and writes one audit row `users.owner_transfer`. `POST /api/bootstrap` answers the reason `token_used_up` when the token matched and was deleted but the sign-in had ended; the page then says so and that a restart of DeckTerm makes a new token. The runbook's hand edit stays as the last resort.
+- **Decided:** `--to-object-id` is refused, like "Add a person", while per-user isolation is off and no trusted team is declared; `--to` with someone who already exists still works there.
+- **The one Codex review (three P1, three P2) and its one re-check:**
+
+| Finding | Ruling |
+| --- | --- |
+| The command does not verify the server or the service account | Rejected, and the re-check agrees: whoever can write the state folder as its owner can edit the database directly. The wording now says "the account that owns the state folder". |
+| The same object ID can get a second identity under another issuer | Not refused, and the re-check agrees: an identity is issuer plus object ID, and after a change of issuer this is the recovery the command is for. The command names each such record and its issuer, and the audit row lists them. After the re-check the note no longer advises disabling the record, which may hold another identity that still signs in. |
+| A value pasted into `--name` is printed | Fixed: `--email` and `--name` are shape-checked and never repeated. The re-check added that `--list` shows the stored name afterwards: that is what the list is for, so the dry run now says the values are stored as typed and shown to administrators. |
+| The setup token file is reported removed when the removal failed | Fixed. |
+| The new owner may be unable to sign in and nothing warns | Fixed: the warning checks the issuer of the current settings, also for `--to`. |
+| Control characters in stored names can forge lines of `--list` | Fixed: every stored value is made printable; the re-check added one direction mark (U+061C). |
+
+- **Checks:** `owner-transfer` 19 pass, `foundation-oidc-bootstrap` 9, `signin` 9, `auth-sessions-revoke` 6, `setup-token` 12; the type checks of `backend/` and `scripts/` pass. The command was run against seeded state folders by its tests, not against a server in use.
+- **Still owed before a promotion:** as under slice O8 (plan 12.9, R4); that look also reads this command.

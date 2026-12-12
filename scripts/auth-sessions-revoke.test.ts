@@ -130,7 +130,7 @@ async function holdStateOwnership(stateDir: string) {
       process.execPath,
       "--no-env-file",
       "-e",
-      `import {acquireStateOwnership} from ${JSON.stringify(STATE_OWNERSHIP)}; acquireStateOwnership(${JSON.stringify(stateDir)}); console.log('LOCKED'); setInterval(()=>{},1000);`,
+      `import {acquireStateOwnership} from ${JSON.stringify(STATE_OWNERSHIP)}; globalThis.lease = acquireStateOwnership(${JSON.stringify(stateDir)}); console.log('LOCKED'); setInterval(()=>{},1000);`,
     ],
     { cwd: resolve(stateDir, ".."), stdout: "pipe", stderr: "inherit" },
   );

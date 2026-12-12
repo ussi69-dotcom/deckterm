@@ -880,6 +880,49 @@ test("GET /api/foundation/status includes auth.user for the bootstrapped owner",
   });
 });
 
+// Settings, Users (slice U1): the page shows the Unix account links only
+// when per-user isolation is on; the status answer tells the owner (the one
+// person who manages links) and nobody else.
+test("GET /api/foundation/status tells only an enabled owner whether per-user isolation is on", async () => {
+  const read = async () =>
+    json(
+      await app.fetch(new Request("http://deckterm.test/api/foundation/status")),
+    );
+  const before = process.env.DECKTERM_OS_ISOLATION;
+  try {
+    delete process.env.DECKTERM_OS_ISOLATION;
+    expect((await read()).isolation).toEqual({ enabled: false });
+    process.env.DECKTERM_OS_ISOLATION = "1";
+    expect((await read()).isolation).toEqual({ enabled: true });
+
+    for (const role of ["admin", "member"] as const) {
+      setUserRole(openDb(), { userId: "anonymous", role });
+      try {
+        const body = await read();
+        expect(body.auth.user.role).toBe(role);
+        expect(Object.keys(body).sort()).toEqual([
+          "auth",
+          "bootstrap",
+          "roots",
+          "runtime",
+        ]);
+      } finally {
+        setUserRole(openDb(), { userId: "anonymous", role: "owner" });
+      }
+    }
+
+    setUserDisabled(openDb(), { userId: "anonymous", disabled: true });
+    try {
+      expect("isolation" in (await read())).toBe(false);
+    } finally {
+      setUserDisabled(openDb(), { userId: "anonymous", disabled: false });
+    }
+  } finally {
+    if (before === undefined) delete process.env.DECKTERM_OS_ISOLATION;
+    else process.env.DECKTERM_OS_ISOLATION = before;
+  }
+});
+
 // ---------------------------------------------------------------------
 // killUserSessions: with no live terminals it is a no-op beyond the
 // admin-API audit row; real live-terminal kill assertions belong to the

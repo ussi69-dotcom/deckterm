@@ -532,3 +532,40 @@ Slices 1-5 are independent of 6-14 except that 3 needs 2's `tokenExpiresAt`, 5 b
   today (the release folder name when a release has no `VERSION` file). For slice 12: a pushed tag must have its own
   heading, so the release workflow needs a strict mode, because "Unreleased only" passes this check. This slice also
   starts what the owner approved on 11 December (versions with a list of changes from the next promotion).
+- **Slice 12, 12 December 2026.** A version tag can now produce a release that a server installs without the package
+  registry. `scripts/build-release.ts` builds `deckterm-<version>.tar.gz` and `SHA256SUMS` from one named commit
+  (`git archive`, never the working tree), with the runtime packages installed without their own scripts, a
+  `VERSION` file and `MANIFEST.sha256` (every file with its SHA-256); `scripts/release-manifest.ts` is the
+  manifest's format and its checker; the release driver, when the incoming folder has a manifest, checks every file
+  before it creates anything and again on its copy, uses the bundled packages and does not run `bun install`;
+  `.github/workflows/release.yml` runs on `v*` tags only (a strict tag-and-changelog check, the unit gate, the
+  build, a provenance attestation, the GitHub release; no deploy step; pinned actions; only the publish job can
+  write). Without a manifest the driver works as before. Differences from the plan: four runtime packages, not three
+  (`oauth4webapi` came with sign-in; the set is read from `package.json`); the archive has one top folder and
+  also leaves out `.claude/`, the two privileged test harnesses and every test file; two new settings of the
+  driver, `REQUIRE_RELEASE_MANIFEST=1` (a folder without a manifest is refused) and `RELEASE_MANIFEST_SHA256`;
+  the workflow repeats the unit job's steps instead of calling `ci.yml`; the version stays `1.0.0`, because
+  cutting `1.0.0-rc.1` is the owner's release step. One independent review (Codex, text only) and one re-check.
+  Fixed: a manifest inside an unpacked folder cannot stop someone who can write that folder from changing a file and
+  its line together, so the driver takes `RELEASE_MANIFEST_SHA256` (the SHA-256 of the manifest as it is in the
+  verified archive; slice 13's upgrade command computes and passes it) and both checks then also require the manifest
+  itself to match; with a manifest both copies drop group and other write as they are made, so no installed file is
+  ever writable by another account; the builder refuses when the install step added, changed or removed anything
+  outside `node_modules` (content or executable bit), when `node_modules` is a link, when any `node_modules`
+  folder holds a hidden entry, when a runtime package is not at the top level or a dependency does not resolve, and
+  when the commit holds `RELEASE_ID`, `VERSION` or `MANIFEST.sha256`; the workflow builds outside the checkout
+  and attests one exact path. Rejected, and the re-check agreed: a changelog heading inside a fenced code block (the
+  changelog is written by the people who push the tag). Wording only: a hard link is a regular file, and the archive
+  and the copy both make independent files. The three action pins were checked against the actions' own tags.
+  Checks: `build-release` 17 cases, `release-manifest` 12, `deploy-release` 29, `check-release-metadata` 13,
+  `ci-config` 19; a real build of a commit is reproducible (two builds, one checksum, repeated after the review's
+  fixes). Before the review's fixes that archive was installed into a scratch deploy root with the registry
+  unreachable, and a changed copy was refused before anything was touched; the driver's later changes are covered by
+  its tests with fakes, not by a second real install. The tag run also type-checks `scripts/`. Known
+  limits: the manifest holds content, not modes; a driver older than this slice ignores the manifest and installs
+  from the registry, so archives become registry-free only once this slice is the running release; on a first
+  install the driver and its checker come from the archive itself, so the archive's checksum and attestation must be
+  checked before unpacking (slice 13); the workflow has never run, the first tag is its first run. For the owner
+  before the first tag: cut `1.0.0-rc.1` (changelog heading and version in one commit), promote, push the tag;
+  check once that the repository lets Actions create releases and attestations; decide whether a tag run should also
+  run the end-to-end jobs.

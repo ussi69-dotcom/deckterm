@@ -200,15 +200,15 @@ test("the release workflow checks the tag, then builds from the tagged commit, a
   const publish = release.slice(release.indexOf("\n  publish:\n"));
   const strict = 'bun run scripts/check-release-metadata.ts --tag "$TAG"';
   // The unit gate: the tag check, then the same steps as the CI unit job.
-  for (const step of [strict, "bun run typecheck", "bun run test:census", "bun run test:push", "bun run test:unit"]) {
+  for (const step of [strict, "bun run typecheck", "bun run typecheck:scripts", "bun run test:census", "bun run test:push", "bun run test:unit"]) {
     expect(unit).toContain(step);
   }
   const order = [
     strict,
-    'bun run scripts/build-release.ts --commit "$GITHUB_SHA" --expect-version "${TAG#v}" --out dist',
+    'bun run scripts/build-release.ts --commit "$GITHUB_SHA" --expect-version "${TAG#v}" --out "$out"',
     "uses: actions/attest-build-provenance@",
-    "subject-path: dist/deckterm-*.tar.gz",
-    'gh release create "$TAG"',
+    "subject-path: ${{ steps.build.outputs.archive }}",
+    'gh release create "$TAG" "$ARCHIVE" "$SUMS"',
     "--verify-tag",
   ].map((text) => publish.indexOf(text));
   for (const at of order) expect(at).toBeGreaterThan(0);
@@ -236,5 +236,41 @@ test("the release workflow pastes no input or event field into a shell command",
     }
     if (inRun && line.trim() !== "" && indent <= runIndent) inRun = false;
     if (inRun) expect(line).not.toContain("${{");
+  }
+});
+
+test("the release workflow attests and publishes one exact archive built outside the checkout", () => {
+  const release = readText("../.github/workflows/release.yml");
+  const publish = release.slice(release.indexOf("\n  publish:\n"));
+  // A new, empty folder outside the checkout; mkdir fails if it exists.
+  expect(publish).toContain('out="$RUNNER_TEMP/release"\n          mkdir "$out"\n');
+  expect(publish).toContain('echo "archive=$out/deckterm-${TAG#v}.tar.gz" >>"$GITHUB_OUTPUT"');
+  // The attestation names the archive by its exact path: no wildcard anywhere.
+  const subjects = release.split("\n").filter((line) => /^\s*subject-(path|digest|name):/.test(line));
+  expect(subjects.map((line) => line.trim())).toEqual(["subject-path: ${{ steps.build.outputs.archive }}"]);
+  for (const line of subjects) expect(line).not.toMatch(/[*?[]/);
+  // gh uploads exactly the built archive and its SHA256SUMS, handed over through env.
+  expect(publish).toContain("ARCHIVE: ${{ steps.build.outputs.archive }}");
+  expect(publish).toContain("SUMS: ${{ steps.build.outputs.sums }}");
+  const create = publish.slice(publish.indexOf("gh release create"));
+  expect(create.slice(0, create.indexOf("--verify-tag"))).not.toMatch(/[*?]/);
+  expect(release).not.toMatch(/\bdist\//);
+});
+
+// 12 December 2026: a job failed at "Install tmux" because one third-party
+// package source on the runner answered 403 to the refresh. The refresh may
+// fail; the install and the version line still have to pass.
+test("a failed package-list refresh does not fail a job that installs tmux", () => {
+  for (const name of ["ci.yml", "deploy-main.yml", "release.yml"]) {
+    const workflow = readText(`../.github/workflows/${name}`);
+    const steps = workflow.split("- name: Install tmux").slice(1);
+    expect({ name, steps: steps.length > 0 }).toEqual({ name, steps: true });
+    for (const step of steps) {
+      const body = step.slice(0, step.indexOf("\n\n"));
+      expect(body).not.toMatch(/apt-get update\s*&&/);
+      expect(body).toContain("sudo apt-get update ||");
+      expect(body).toContain("sudo apt-get install -y tmux");
+      expect(body).toContain("tmux -V");
+    }
   }
 });

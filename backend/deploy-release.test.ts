@@ -21,6 +21,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { MANIFEST_NAME, buildManifestText } from "../scripts/release-manifest";
+import { cpSync } from "node:fs";
 
 const repoRoot = resolve(import.meta.dir, "..");
 const roots: string[] = [];
@@ -1434,6 +1435,13 @@ if [[ -n "${"$"}{FAKE_BUN_AFTER_FIRST_VERIFY:-}" && "$*" == *release-manifest.ts
   printf 'changed after the check\n' >>"$FAKE_BUN_AFTER_FIRST_VERIFY"
   exit "$status"
 fi
+if [[ -n "${"$"}{FAKE_BUN_SWAP_FROM:-}" && "$*" == *release-manifest.ts\ verify* && ! -e "$FAKE_BUN_CALLS.swapped" ]]; then
+  : >"$FAKE_BUN_CALLS.swapped"
+  "$FAKE_REAL_BUN" "$@"
+  status=$?
+  cp -R "$FAKE_BUN_SWAP_FROM"/. "$FAKE_BUN_SWAP_TO"/
+  exit "$status"
+fi
 exec "$FAKE_REAL_BUN" "$@"
 `;
 
@@ -1643,3 +1651,224 @@ test("a commit archive without a manifest installs dependencies as before", asyn
   expect(readlinkSync(setup.currentLink)).toBe(releaseDir);
   await expectPortClosed(candidatePort);
 }, 30_000);
+
+// ── Round 2: a manifest digest held outside the folder, and private modes ────
+
+function manifestSha256(dir: string): string {
+  return createHash("sha256").update(readFileSync(join(dir, MANIFEST_NAME))).digest("hex");
+}
+
+// What someone who can write the incoming folder would do: change a file and
+// rewrite its manifest line to match. Returns a folder with just those two
+// files, ready to be copied over the incoming folder.
+function consistentRewrite(setup: DeployFixture): string {
+  const copy = join(setup.root, "rewrite-copy");
+  cpSync(setup.sourceDir, copy, { recursive: true });
+  writeFileSync(join(copy, "backend", "index.ts"), FAKE_BACKEND + "\n// rewritten with its manifest line\n");
+  writeFileSync(join(copy, MANIFEST_NAME), buildManifestText(copy));
+  const swap = join(setup.root, "rewrite-swap");
+  mkdirSync(join(swap, "backend"), { recursive: true });
+  copyFileSync(join(copy, "backend", "index.ts"), join(swap, "backend", "index.ts"));
+  copyFileSync(join(copy, MANIFEST_NAME), join(swap, MANIFEST_NAME));
+  return swap;
+}
+
+function expectNothingChanged(setup: DeployFixture, calls: string, label: string): void {
+  expect(readlinkSync(setup.currentLink), label).toBe(setup.oldRelease);
+  expect(pathExists(join(setup.deployRoot, "releases", "pinned-release")), label).toBe(false);
+  expect(pathExists(join(setup.deployRoot, "previous")), label).toBe(false);
+  expect(existsSync(join(setup.liveState, "backups")), label).toBe(false);
+  expect(existsSync(setup.servicePidFile), label).toBe(false);
+  expect(installCalls(calls), label).toEqual([]);
+  expect(
+    readdirSync(join(setup.deployRoot, "shared")).filter((name) => name.startsWith(".candidate-")),
+    label,
+  ).toEqual([]);
+}
+
+test("with RELEASE_MANIFEST_SHA256 a file rewritten together with its manifest line is refused", async () => {
+  const [targetPort, candidatePort] = await twoFreePorts();
+
+  // Rewritten before the driver runs: refused at the first check, nothing created.
+  const before = createDeployFixture(false);
+  const beforeEnv = deployEnv(before, targetPort, candidatePort);
+  const beforeCalls = useLoggingBun(before, beforeEnv, 97);
+  makeArchiveSource(before);
+  beforeEnv.RELEASE_MANIFEST_SHA256 = manifestSha256(before.sourceDir);
+  cpSync(consistentRewrite(before), before.sourceDir, { recursive: true });
+  let result = await runShell(driver, ["pinned-release"], beforeEnv);
+  expect(result.exitCode, result.stderr).toBe(1);
+  expect(result.stderr).toContain(MANIFEST_NAME + " is not the manifest of the verified archive");
+  expect(result.stderr).toContain(
+    "Release pinned-release refused: the incoming folder " + before.sourceDir + " does not match its MANIFEST.sha256.",
+  );
+  expectNothingChanged(before, beforeCalls, "rewritten before");
+
+  // Rewritten between the first check and the copy: refused at the check of the copy.
+  const between = createDeployFixture(false);
+  const betweenEnv = deployEnv(between, targetPort, candidatePort);
+  const betweenCalls = useLoggingBun(between, betweenEnv, 97);
+  makeArchiveSource(between);
+  betweenEnv.RELEASE_MANIFEST_SHA256 = manifestSha256(between.sourceDir);
+  betweenEnv.FAKE_BUN_SWAP_FROM = consistentRewrite(between);
+  betweenEnv.FAKE_BUN_SWAP_TO = between.sourceDir;
+  result = await runShell(driver, ["pinned-release"], betweenEnv);
+  expect(result.exitCode, result.stderr).toBe(1);
+  expect(result.stderr).toContain(MANIFEST_NAME + " is not the manifest of the verified archive");
+  expect(result.stderr).toContain(
+    "Release pinned-release refused: the copy in " +
+      join(between.deployRoot, "releases", "pinned-release") +
+      " does not match its MANIFEST.sha256.",
+  );
+  expectNothingChanged(between, betweenCalls, "rewritten between the checks");
+}, 60_000);
+
+test("RELEASE_MANIFEST_SHA256 must be 64 lowercase hex digits and needs a manifest", async () => {
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const good = "a".repeat(64);
+  const cases: Array<{ value: string; manifest: boolean; stderr: string }> = [
+    { value: "", manifest: true, stderr: "RELEASE_MANIFEST_SHA256 must be the SHA-256 of MANIFEST.sha256, 64 lowercase hex digits" },
+    { value: "abc", manifest: true, stderr: "64 lowercase hex digits" },
+    { value: good.toUpperCase(), manifest: true, stderr: "64 lowercase hex digits" },
+    { value: good + "a", manifest: true, stderr: "64 lowercase hex digits" },
+    { value: good + "\n", manifest: true, stderr: "64 lowercase hex digits" },
+    { value: good, manifest: false, stderr: "RELEASE_MANIFEST_SHA256 is set, but " },
+  ];
+  for (const refusal of cases) {
+    const setup = createDeployFixture(false);
+    const env = deployEnv(setup, targetPort, candidatePort);
+    const calls = useLoggingBun(setup, env, 97);
+    if (refusal.manifest) makeArchiveSource(setup);
+    env.RELEASE_MANIFEST_SHA256 = refusal.value;
+    const result = await runShell(driver, ["pinned-release"], env);
+    const label = JSON.stringify(refusal.value) + ": " + result.stderr;
+    expect(result.exitCode, label).toBe(1);
+    expect(result.stderr, label).toContain(refusal.stderr);
+    expect(result.stderr.trim(), label).toEndWith("Nothing was changed.");
+    expect(bunCalls(calls).some((line) => line.includes("release-manifest.ts")), label).toBe(false);
+    expectNothingChanged(setup, calls, label);
+  }
+}, 60_000);
+
+test("the right RELEASE_MANIFEST_SHA256 installs, and both checks are given it", async () => {
+  const setup = createDeployFixture(false);
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const env = deployEnv(setup, targetPort, candidatePort);
+  const calls = useLoggingBun(setup, env, 97);
+  makeArchiveSource(setup);
+  const pinned = manifestSha256(setup.sourceDir);
+  env.RELEASE_MANIFEST_SHA256 = pinned;
+  const deployed = await runShell(driver, ["pinned-release"], env);
+  expect(deployed.exitCode, deployed.stderr).toBe(0);
+  const releaseDir = join(setup.deployRoot, "releases", "pinned-release");
+  const tool = join(repoRoot, "scripts", "release-manifest.ts");
+  expect(bunCalls(calls).filter((line) => line.includes("release-manifest.ts verify"))).toEqual([
+    "--no-env-file " + tool + " verify " + setup.sourceDir + " --manifest-sha256 " + pinned,
+    "--no-env-file " + tool + " verify " + releaseDir + " --manifest-sha256 " + pinned,
+  ]);
+  expect(installCalls(calls)).toEqual([]);
+  expect(readlinkSync(setup.currentLink)).toBe(releaseDir);
+  await expectPortClosed(candidatePort);
+}, 30_000);
+
+test("an archive's release copy has no group or other write permission, whatever the incoming modes", async () => {
+  const setup = createDeployFixture(false);
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const env = deployEnv(setup, targetPort, candidatePort);
+  useLoggingBun(setup, env, 97);
+  makeArchiveSource(setup);
+  chmodSync(join(setup.sourceDir, "backend", "index.ts"), 0o666);
+  chmodSync(join(setup.sourceDir, "node_modules", "fake-runtime", "index.js"), 0o666);
+  chmodSync(join(setup.sourceDir, "node_modules", "fake-runtime"), 0o777);
+  chmodSync(join(setup.sourceDir, "backend"), 0o777);
+  chmodSync(setup.sourceDir, 0o777);
+  const deployed = await runShell(driver, ["moded-release"], env);
+  expect(deployed.exitCode, deployed.stderr).toBe(0);
+  const releaseDir = join(setup.deployRoot, "releases", "moded-release");
+  const writable: string[] = [];
+  const walk = (dir: string) => {
+    const info = lstatSync(dir);
+    if (info.isSymbolicLink()) return;
+    if ((info.mode & 0o022) !== 0) writable.push(dir + " " + (info.mode & 0o777).toString(8));
+    if (info.isDirectory()) for (const name of readdirSync(dir)) walk(join(dir, name));
+  };
+  walk(releaseDir);
+  expect(writable).toEqual([]);
+  // The checked files are all there.
+  expect(statSync(join(releaseDir, "node_modules", "fake-runtime", "index.js")).mode & 0o777).toBe(0o644);
+  await expectPortClosed(candidatePort);
+}, 30_000);
+
+// ── Round 3: an archive's copy is never writable by another account ──────────
+
+// An rsync stand-in next to the bun wrapper (the driver puts that folder first
+// on PATH): it logs each command line, runs the real rsync, and right after it
+// lists every entry of the destination that its group or others may write.
+function useWatchingRsync(setup: DeployFixture): string {
+  const log = join(setup.root, "rsync-calls.log");
+  const realRsync = Bun.which("rsync");
+  if (!realRsync) throw new Error("rsync is not installed");
+  writeExecutable(
+    join(setup.bunWrapper, "..", "rsync"),
+    [
+      "#!/usr/bin/env bash",
+      "printf 'rsync %s\\n' \"$*\" >>" + JSON.stringify(log),
+      JSON.stringify(realRsync) + ' "$@"',
+      "status=$?",
+      'dest="${@: -1}"',
+      "find \"$dest\" ! -type l -perm /022 -printf 'writable-after-rsync %p %m\\n' >>" + JSON.stringify(log) + " 2>/dev/null",
+      'exit "$status"',
+      "",
+    ].join("\n"),
+  );
+  return log;
+}
+
+function openModes(setup: DeployFixture): void {
+  chmodSync(join(setup.sourceDir, "backend", "index.ts"), 0o666);
+  chmodSync(join(setup.sourceDir, "backend"), 0o777);
+  chmodSync(setup.sourceDir, 0o777);
+  if (existsSync(join(setup.sourceDir, "node_modules", "fake-runtime"))) {
+    chmodSync(join(setup.sourceDir, "node_modules", "fake-runtime", "index.js"), 0o666);
+    chmodSync(join(setup.sourceDir, "node_modules", "fake-runtime"), 0o777);
+  }
+}
+
+test("an archive's copy is never writable by group or others; without a manifest rsync runs as before", async () => {
+  const [targetPort, candidatePort] = await twoFreePorts();
+
+  const setup = createDeployFixture(false);
+  const env = deployEnv(setup, targetPort, candidatePort);
+  useLoggingBun(setup, env, 97);
+  makeArchiveSource(setup);
+  openModes(setup);
+  const log = useWatchingRsync(setup);
+  const deployed = await runShell(driver, ["never-open-release"], env);
+  expect(deployed.exitCode, deployed.stderr).toBe(0);
+  const lines = readFileSync(log, "utf8").trim().split("\n");
+  const calls = lines.filter((line) => line.startsWith("rsync "));
+  expect(calls).toHaveLength(2);
+  for (const call of calls) expect(call).toStartWith("rsync -a ");
+  for (const call of calls) expect(call.split(" ")).toContain("--chmod=go-w");
+  // Right after each copy, nothing in the release could be written by another account.
+  expect(lines.filter((line) => line.startsWith("writable-after-rsync"))).toEqual([]);
+  const releaseDir = join(setup.deployRoot, "releases", "never-open-release");
+  expect(statSync(join(releaseDir, "backend", "index.ts")).mode & 0o777).toBe(0o644);
+  expect(statSync(join(releaseDir, "backend")).mode & 0o777).toBe(0o755);
+  expect(statSync(join(releaseDir, "node_modules", "fake-runtime")).mode & 0o777).toBe(0o755);
+  await expectPortClosed(candidatePort);
+
+  // A commit archive: the one rsync of before, without the option.
+  const [commitTarget, commitCandidate] = await twoFreePorts();
+  const plain = createDeployFixture(false);
+  const plainEnv = deployEnv(plain, commitTarget, commitCandidate);
+  useLoggingBun(plain, plainEnv, 0);
+  const plainLog = useWatchingRsync(plain);
+  const plainDeployed = await runShell(driver, ["plain-release"], plainEnv);
+  expect(plainDeployed.exitCode, plainDeployed.stderr).toBe(0);
+  const plainCalls = readFileSync(plainLog, "utf8").trim().split("\n").filter((line) => line.startsWith("rsync "));
+  expect(plainCalls).toHaveLength(1);
+  expect(plainCalls[0]).toStartWith("rsync -a --delete --exclude .git ");
+  expect(plainCalls[0]).not.toContain("--chmod");
+  await expectPortClosed(commitCandidate);
+}, 60_000);

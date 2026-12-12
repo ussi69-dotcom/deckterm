@@ -72,6 +72,8 @@
       "Leave the history and go back to the newest output; typing does the same",
     "finish-setup":
       "Make yourself the owner of this new server with its one-time token, so it can open terminals",
+    "sign-out":
+      "Sign out of DeckTerm on this browser; your terminals keep running until you sign in again",
   });
 
   // Keyed by the command-palette action ids registered in app.js. Rows that
@@ -102,6 +104,7 @@
     "toggle-extra-keys": ACTION_DESCRIPTIONS["toggle-extra-keys"],
     "open-task-board-tab":
       "See every task as a board, from queued to done, in its own tab",
+    "sign-out": ACTION_DESCRIPTIONS["sign-out"],
   });
 
   // Short lines under a panel header or inside a sheet.
@@ -110,6 +113,10 @@
       "Give an agent a job. It works in its own terminal (optionally its own git worktree), your checks run, and a second agent reviews the result.",
     compose:
       "Write a longer message here, then send it to the terminal in one piece. Handy for prompts on a phone.",
+    users:
+      "Add people and give each member a folder to work in: a member can open terminals only in the folders you give them.",
+    "users-isolation":
+      "Add people, give each member a folder to work in, and link each person to their Unix account: their shells run under that account.",
   });
 
   // Toolbar action id -> id of the row in keyboard-shortcuts.js that opens it.

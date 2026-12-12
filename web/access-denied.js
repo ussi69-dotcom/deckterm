@@ -5,14 +5,23 @@
 // an access denial so callers keep their own error formatting.
 //
 // `action` names what the person can do about it: "setup" (Open Setup),
-// "finish-setup" (become the first owner), "retry", "reload" (sign in again)
-// or null. `context.status` is the HTTP status: a 401 often arrives as a bare
+// "finish-setup" (become the first owner), "retry", "reload" (sign in again),
+// "signin" (company sign-in: the session ended, sign in again) or null. `context.status` is the HTTP status: a 401 often arrives as a bare
 // text body, and 429 bodies carry no reason field, only the server's words.
 function describeAccessDenied(payload, context = {}) {
   const status = Number(context?.status) || 0;
   if (status === 401) return describeSignInFailure(payload);
   if (!payload || typeof payload !== "object") return null;
   if (status === 429) return describeTooMany(payload);
+  // Opening a terminal (context.scope "terminal-create"): a member who was
+  // not given the folder reads where to get it, with no id and no grant name.
+  // Anywhere else (Files, Git, Search) the same refusal says the folder
+  // cannot be used yet, in the same plain words.
+  if (isMissingFolder(payload)) {
+    return context?.scope === "terminal-create" ? NO_FOLDER : NO_FOLDER_USE;
+  }
+  const account = describeAccountRefusal(payload.reason);
+  if (account) return account;
 
   switch (payload.reason) {
     case "no_matching_root":
@@ -53,6 +62,31 @@ function describeAccessDenied(payload, context = {}) {
         code: "no_matching_root",
       };
     }
+    // Company sign-in (docs/plans/2026-12-12-company-sign-in-oidc.md, slice
+    // O7): the reasons the sign-in routes and the users API answer with.
+    case "signin_required":
+      return SIGNIN_ENDED;
+    case "not_invited":
+      return {
+        text: "You signed in, but you do not have a DeckTerm account yet. Send your object ID to the DeckTerm owner; once they add you, sign in again.",
+        showSetupCta: false,
+        action: null,
+        code: "not_invited",
+      };
+    case "user_disabled":
+      return {
+        text: "Your DeckTerm account is turned off. Ask the DeckTerm owner to turn it on again, then sign in again.",
+        showSetupCta: false,
+        action: null,
+        code: "user_disabled",
+      };
+    case "team_requires_isolation":
+      return {
+        text: "This server keeps everyone under one Unix account, so it does not add more people. The administrator can switch on per-user isolation, or declare a trusted team (DECKTERM_TRUSTED_TEAM=1).",
+        showSetupCta: false,
+        action: null,
+        code: "team_requires_isolation",
+      };
     case "bootstrap_required":
       return {
         text: "This server is not set up yet: nobody has become its owner (bootstrap). Finish setup to become the owner, then try again.",
@@ -87,6 +121,136 @@ function describeAccessDenied(payload, context = {}) {
   }
 }
 
+// A member without the folder they tried to open a terminal in: the
+// capability refusal of terminal.create or root.use on a folder (root), or,
+// under per-user isolation, "outside the roots granted to you".
+const MISSING_FOLDER_CAPABILITIES = ["terminal.create", "root.use"];
+
+function isMissingFolder(payload) {
+  if (payload.reason === "missing_capability") {
+    return (
+      payload.resourceType === "root" &&
+      MISSING_FOLDER_CAPABILITIES.includes(payload.capability)
+    );
+  }
+  return payload.reason === "forbidden_root" && payload.setting === "root_grants";
+}
+
+const NO_FOLDER_USE = Object.freeze({
+  text: "You can't use this folder: you have not been given it yet. The DeckTerm owner or an administrator can give you a folder in Settings, Users.",
+  showSetupCta: false,
+  action: null,
+  code: "no_folder",
+});
+
+const NO_FOLDER = Object.freeze({
+  text: "You can't open a terminal here: you have not been given this folder yet. The DeckTerm owner or an administrator can give you a folder in Settings, Users.",
+  showSetupCta: false,
+  action: null,
+  code: "no_folder",
+});
+
+// Settings, Users (per-user isolation): the refusals of the Unix account
+// link routes (/api/os-mappings), of the grants and users routes, and the
+// ones a person meets when their own link is missing or suspended. Each is
+// one plain sentence; none offers an action (the person reading it either
+// acts in Settings, Users already or has to ask the owner).
+const ACCOUNT_REFUSALS = Object.freeze({
+  missing_fields: "Enter the name of the person's Unix account.",
+  account_missing:
+    "There is no Unix account with that name on this server. Create the account first (as root), then link it.",
+  mapping_exists:
+    "This person is already linked to another Unix account. Remove that link first; that ends their sessions under the old account.",
+  account_held:
+    "Another person's link still holds this Unix account, active or blocked. Remove that link first; that ends that person's sessions and stops their processes.",
+  uid_already_mapped:
+    "This Unix account is already linked to another person. Remove that link first.",
+  no_mapping:
+    "This person is not linked to a Unix account any more. Reload the list to see the current state.",
+  drift:
+    "The Unix account has changed on the server since it was linked (it was removed, or its user or group number changed), so the link cannot be reactivated. Remove the link, then link the account again.",
+  live_brokered_sessions:
+    "A session of this person is still running under that account, so the link was not removed. End it under Sessions, then press Remove link again.",
+  scope_stop_failed:
+    "The person's processes could not be stopped, so the link was not removed and stays blocked. Press Remove link again, or stop the processes on the server.",
+  session_record_failed:
+    "The person's sessions could not all be recorded as ended, so the link was not removed and stays blocked. Press Remove link again.",
+  account_has_processes:
+    "Something of this account still runs on the server outside DeckTerm (for example a job the person started), so the link was not removed and stays blocked. End it on the server as root (loginctl terminate-user with the account name), then press Remove link again.",
+  account_idle_unproven:
+    "DeckTerm could not prove that nothing of this account still runs (the root helper could not tell, or it is older than this release), so the link was not removed and stays blocked. Install the root helper from this release again, then press Remove link again.",
+  mapping_busy:
+    "Someone is changing this link right now. Wait a moment, then try again.",
+  delete_failed: "The link could not be removed. Try again.",
+  missing_role: "Your DeckTerm role does not allow this. Ask the DeckTerm owner.",
+  owner_required:
+    "Only the DeckTerm owner can change what an administrator may do.",
+  user_not_found:
+    "This person is no longer on the list. Reload the list, then try again.",
+  unknown_user:
+    "This person is no longer on the list. Reload the list, then try again.",
+  identity_exists: "This person is already on the list.",
+  grant_not_found: "That permission was already taken away.",
+  wildcard_forbidden:
+    "Fill in both the resource type and the resource id. DeckTerm never gives a permission for everything (*).",
+  invalid_capability: "That permission does not exist. Choose one from the list.",
+  os_mapping_required:
+    "Your DeckTerm account is not linked to a Unix account on this server yet, so DeckTerm cannot start your shell. The DeckTerm owner can link it in Settings, Users.",
+  os_mapping_suspended:
+    "Your link to a Unix account on this server is suspended. The DeckTerm owner can reactivate it in Settings, Users.",
+  os_mapping_drift:
+    "Your Unix account on this server has changed since it was linked, so DeckTerm suspended the link. The DeckTerm owner can check it in Settings, Users.",
+  os_mapping_ineligible:
+    "Your Unix account on this server no longer meets DeckTerm's rules, so DeckTerm suspended the link. The DeckTerm owner can check it in Settings, Users.",
+});
+
+// "ineligible:<rule>": the account fails one rule of the eligibility check
+// (backend/services/os-mapping-eligibility.ts).
+const INELIGIBLE_SENTENCES = Object.freeze({
+  uid_zero:
+    "That is the root account. DeckTerm never runs a person's shells as root.",
+  uid_below_min:
+    "That is a system account (its user number is below the one for people). Use the person's own account.",
+  gid_zero:
+    "That account's main group is root's group. Use an account with its own group.",
+  is_service_account:
+    "That is the account DeckTerm itself runs as. Use the person's own account.",
+  service_group_member:
+    "That account is in DeckTerm's own group, so it could reach DeckTerm's files. Use an account outside that group.",
+  nologin_shell:
+    "That account cannot log in (its shell is nologin or false). Give it a login shell first.",
+  missing_required_group:
+    "That account is not in the group this server allows for DeckTerm people (deckterm-users unless the administrator chose another). Add it to that group first (as root), then link it.",
+  privileged_group_member:
+    "That account is in a group with administrator rights (for example sudo). Use an account without them.",
+  protected_path_writable:
+    "That account can write to DeckTerm's own files or settings. Fix those permissions first.",
+});
+
+function describeAccountRefusal(reason) {
+  if (typeof reason !== "string" || !reason) return null;
+  let text = Object.hasOwn(ACCOUNT_REFUSALS, reason)
+    ? ACCOUNT_REFUSALS[reason]
+    : null;
+  if (!text && reason.startsWith("ineligible:")) {
+    const rule = reason.slice("ineligible:".length);
+    text = Object.hasOwn(INELIGIBLE_SENTENCES, rule)
+      ? INELIGIBLE_SENTENCES[rule]
+      : "That account cannot be used for DeckTerm: it does not meet the rules for a person's account.";
+  }
+  if (!text) return null;
+  return { text, showSetupCta: false, action: null, code: reason };
+}
+
+// Company sign-in: the sign-in session ended (signed out, idle, expired or
+// turned off). The terminals keep running; signing in again re-attaches them.
+const SIGNIN_ENDED = Object.freeze({
+  text: "Your sign-in has ended. Your terminals keep running on the server; sign in again to go on where you left off.",
+  showSetupCta: false,
+  action: "signin",
+  code: "signin_required",
+});
+
 // 401: the server found no identity on the request (no Cloudflare Access
 // token, an expired one, or a publish mode that cannot sign anyone in).
 // The reason code, when the body has one, is what an administrator searches
@@ -96,6 +260,7 @@ function describeSignInFailure(payload) {
     payload && typeof payload === "object" && typeof payload.reason === "string"
       ? payload.reason.trim()
       : "";
+  if (reason === "signin_required") return SIGNIN_ENDED;
   const code = reason ? ` (reason: ${reason})` : "";
   return {
     text:
@@ -163,11 +328,14 @@ function planRefusalNotice({
   const code = Number(status) || 0;
   const heading =
     typeof title === "string" && title.trim() ? title.trim() : "Request failed";
-  const denial = describeAccessDenied(payload, { status: code });
+  const denial = describeAccessDenied(payload, { status: code, scope });
   if (denial) {
     if (denial.action === "finish-setup" && setupCardShowing) return null;
     return {
-      kind: denial.action === "finish-setup" ? "warning" : "error",
+      kind:
+        denial.action === "finish-setup" || denial.action === "signin"
+          ? "warning"
+          : "error",
       title: heading,
       body: denial.text,
       action: denial.action || null,

@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -168,4 +169,35 @@ test("the command exits 0 on a match and 1 with one line per problem otherwise",
   expect(run.stderr.toString().split("\n").filter(Boolean)).toEqual(['  missing: "VERSION"', '  not in the manifest: "extra"']);
   run = Bun.spawnSync([process.execPath, "--no-env-file", script, "write", root]);
   expect(run.exitCode).toBe(2);
+});
+
+// ── Round 2: a manifest digest held outside the folder ──────────────────────
+
+test("with --manifest-sha256 a consistent rewrite of a file and its manifest line refuses", () => {
+  const root = withManifest(sample);
+  const pinned = createHash("sha256").update(readFileSync(join(root, MANIFEST_NAME))).digest("hex");
+  expect(verifyTree(root, { manifestSha256: pinned })).toEqual([]);
+  // The rewrite is consistent: without the digest it passes.
+  writeFileSync(join(root, "backend/index.ts"), "console.log('rewritten');\n");
+  writeFileSync(join(root, MANIFEST_NAME), buildManifestText(root));
+  expect(verifyTree(root)).toEqual([]);
+  const problems = verifyTree(root, { manifestSha256: pinned });
+  expect(problems).toHaveLength(1);
+  expect(problems[0]).toStartWith(MANIFEST_NAME + " is not the manifest of the verified archive: its SHA-256 is ");
+  expect(problems[0]).toEndWith(", but " + pinned + " was expected");
+});
+
+test("the command takes --manifest-sha256 and refuses a malformed value", () => {
+  const script = resolve(import.meta.dir, "release-manifest.ts");
+  const root = withManifest(sample);
+  const pinned = createHash("sha256").update(readFileSync(join(root, MANIFEST_NAME))).digest("hex");
+  const run = (...args: string[]) => Bun.spawnSync([process.execPath, "--no-env-file", script, "verify", root, ...args]);
+  expect(run("--manifest-sha256", pinned).exitCode).toBe(0);
+  const wrong = run("--manifest-sha256", "f".repeat(64));
+  expect(wrong.exitCode).toBe(1);
+  expect(wrong.stderr.toString()).toContain("is not the manifest of the verified archive");
+  for (const bad of [[], [pinned.toUpperCase()], [pinned.slice(1)], [""], ["--other", pinned]]) {
+    const args = bad.length === 2 ? bad : ["--manifest-sha256", ...bad];
+    expect(run(...args).exitCode).toBe(2);
+  }
 });

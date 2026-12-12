@@ -535,6 +535,16 @@ const ACTION_BUTTON_CONFIG = Object.freeze({
     desktopTone: "secondary",
     description: describeFeature("copy"),
   }),
+  // Company sign-in only (getToolsSheetActionIds adds it when the server
+  // reports it); never pinnable.
+  "sign-out": Object.freeze({
+    label: "Sign out",
+    icon: "log-out",
+    action: "sign-out",
+    toolsId: "tools-sheet-sign-out",
+    desktopTone: "secondary",
+    description: describeFeature("sign-out"),
+  }),
   more: Object.freeze({
     label: "More",
     icon: "ellipsis",
@@ -611,9 +621,13 @@ class ReconnectingWebSocket {
 
     const socket = new WebSocket(this.url);
     this.ws = socket;
+    // Company sign-in: a connect that never opened is told apart from a
+    // dropped connection when the socket closes (classifySocketClose).
+    let socketOpened = false;
 
     socket.onopen = () => {
       if (!this.isCurrentSocket(socket)) return;
+      socketOpened = true;
       this.startHeartbeat(socket);
       // A new transport may restart the server's scroll-position sequence.
       this.scrollState?.resetSequence();
@@ -722,17 +736,76 @@ class ReconnectingWebSocket {
       } catch {}
       this.callbacks.onMessage(e.data);
     };
-    socket.onclose = () => {
+    socket.onclose = (event) => {
       if (socket !== this.ws) return;
       this.awaitingReconnectReady = false;
       this.stopHeartbeat(socket);
-      if (!this.intentionallyClosed) this.scheduleReconnect(socket);
+      if (this.intentionallyClosed) return;
+      // Company sign-in (design 5.4): 4401 means the sign-in session ended;
+      // a failed connect (1006) asks /api/auth/me once before deciding.
+      const decision =
+        window.ReconnectClassify?.classifySocketClose?.({
+          code: event?.code,
+          opened: socketOpened,
+          companySignIn: Boolean(this.callbacks.isCompanySignIn?.()),
+        }) || "retry";
+      if (decision === "signin") {
+        this.stopForSignIn();
+        return;
+      }
+      if (decision === "probe") {
+        void this.probeSignIn(socket);
+        return;
+      }
+      this.scheduleReconnect(socket);
     };
     socket.onerror = () => {};
   }
 
   isCurrentSocket(socket) {
     return Boolean(socket && socket === this.ws && !this.intentionallyClosed);
+  }
+
+  // The sign-in session ended: no reconnect loop. The terminal keeps running
+  // on the server; signing in again re-attaches it.
+  stopForSignIn() {
+    this.intentionallyClosed = true;
+    this.awaitingReconnectReady = false;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    this.discardQueuedInput({ notify: true });
+    this.stopHeartbeat();
+    this.callbacks.onStatusChange("signin_required");
+  }
+
+  // One GET /api/auth/me after a failed connect in company sign-in mode: 401
+  // stops with "Sign in again", any other outcome is the normal reconnect.
+  async probeSignIn(socket) {
+    const generation = this.reconnectGeneration;
+    let authMeStatus = 0;
+    try {
+      const res = await fetch("/api/auth/me", { credentials: "same-origin" });
+      authMeStatus = res.status;
+    } catch {
+      authMeStatus = 0;
+    }
+    if (
+      !this.isCurrentSocket(socket) ||
+      generation !== this.reconnectGeneration
+    )
+      return;
+    const outcome =
+      window.ReconnectClassify?.classifySocketClose?.({
+        code: 1006,
+        opened: false,
+        companySignIn: true,
+        authMeStatus,
+      }) || "retry";
+    if (outcome === "signin") {
+      this.stopForSignIn();
+      return;
+    }
+    this.scheduleReconnect(socket);
   }
 
   scheduleReconnect(socket = this.ws) {
@@ -5601,6 +5674,9 @@ class SettingsManager {
     this.usersAdmin = window.UsersAdmin || null;
     this.usersAdminVisible = false;
     this.usersAdminCurrentUser = null;
+    // "oidc" when the server reports company sign-in: the Users screen then
+    // adds a person by object ID (web/users-admin.js).
+    this.usersAdminSignInMode = null;
     this.usersAdminController = null;
   }
 
@@ -5948,6 +6024,8 @@ class SettingsManager {
       if (!res || !res.ok) return;
       const status = await res.json();
       this.usersAdminCurrentUser = status?.auth?.user || null;
+      this.usersAdminSignInMode =
+        status?.auth?.actor?.source === "oidc" ? "oidc" : null;
       this.usersAdminVisible = Boolean(
         this.usersAdmin.shouldShowUsersCategory?.(status),
       );
@@ -5968,6 +6046,7 @@ class SettingsManager {
       this.usersAdminController = new this.usersAdmin.UsersAdminController({
         fetchImpl: this.fetchImpl,
         getCurrentUser: () => this.usersAdminCurrentUser,
+        getSignInMode: () => this.usersAdminSignInMode,
       });
     }
     this.usersAdminController.mount(host);
@@ -6048,6 +6127,16 @@ class TerminalManager {
     this.setupRefused = false;
     this.setupBootstrapError = null;
     this.setupJustFinished = false;
+    // Company sign-in (slice O7): learned from GET /api/foundation/status (the
+    // actor's source is "oidc"). signedInAs is the name or e-mail GET
+    // /api/auth/me answered, kept in memory only; nothing is stored.
+    this.companySignIn = false;
+    this.signedInAs = null;
+    this.signInEnded = false;
+    this.signingOut = false;
+    window.addEventListener("deckterm:signin-required", () =>
+      this.showSignInEnded(),
+    );
     this.telemetryRefreshTimer = null;
     this.telemetryRefreshPromise = null;
     this.telemetryRefreshInterval = null;
@@ -6675,6 +6764,7 @@ class TerminalManager {
         } else if (res.ok) {
           this.setupStatus = await res.json();
           this.setupStatusStale = false;
+          this.noteCompanySignIn(this.setupStatus);
         }
       } catch {
         // Unknown status: New terminal and its refusal toast still work.
@@ -6839,6 +6929,8 @@ class TerminalManager {
             body: message,
             action: retry ? "retry" : null,
           });
+    // Company sign-in: an ended session gets the one "Sign in again" notice.
+    if (plan?.action === "signin") return this.showSignInEnded();
     // A refusal that setup can lift also turns the launcher into the card.
     if (setupRefusal || Number(status) === 401) {
       if (setupRefusal) this.setupRefused = true;
@@ -6877,6 +6969,119 @@ class TerminalManager {
       body: plan.body,
       actions,
     });
+  }
+
+  // Company sign-in (design 5.3-5.5). The server reports it through the
+  // status answer: in that mode every actor's source is "oidc".
+  noteCompanySignIn(status) {
+    if (this.companySignIn || status?.auth?.actor?.source !== "oidc") return;
+    this.companySignIn = true;
+    void this.loadSignedInIdentity();
+    this.refreshToolsSheetIfOpen();
+  }
+
+  // Who is signed in, for the Sign out row: the display name and e-mail of
+  // GET /api/auth/me, in memory only.
+  async loadSignedInIdentity() {
+    try {
+      const res = await fetch("/api/auth/me", { credentials: "same-origin" });
+      if (!res.ok) return;
+      const me = await res.json();
+      const pick = (value) =>
+        typeof value === "string" && value.trim() ? value.trim() : "";
+      const name = pick(me?.displayName);
+      const email = pick(me?.email);
+      this.signedInAs =
+        name && email && name !== email ? `${name} (${email})` : name || email || null;
+    } catch {
+      return;
+    }
+    this.refreshToolsSheetIfOpen();
+  }
+
+  refreshToolsSheetIfOpen() {
+    if (this.toolsSheet && !this.toolsSheet.classList.contains("hidden")) {
+      this.renderToolsSheetGrid();
+    }
+  }
+
+  // The sign-in session ended (a terminal socket closed with 4401, a failed
+  // connect that /api/auth/me answered with 401, or an API call answered 401
+  // signin_required): one notice with one action, shown once per page. It
+  // stays until used, because nothing else works until the person signs in.
+  showSignInEnded() {
+    if (this.signInEnded || this.signingOut) return null;
+    this.signInEnded = true;
+    return this.notify({
+      key: "signin-ended",
+      kind: "warning",
+      title: "Your sign-in has ended",
+      body: "Your terminals keep running on the server. Sign in again to go on where you left off.",
+      timeoutMs: 0,
+      dismissible: false,
+      actions: [
+        {
+          label: "Sign in again",
+          primary: true,
+          run: () => this.signInAgain(),
+        },
+      ],
+    });
+  }
+
+  // The sign-in page, coming back to this address afterwards.
+  signInAgain() {
+    const back = `${window.location.pathname}${window.location.search}`;
+    window.location.assign(
+      back && back !== "/"
+        ? `/auth/login?return_to=${encodeURIComponent(back)}`
+        : "/auth/login",
+    );
+  }
+
+  // POST /api/auth/logout (web/api-client.js adds the request marker), then
+  // the address the answer names: the issuer's sign-out page, which brings the
+  // browser back to /auth/signed-out. Only an http(s) address is followed;
+  // without one the browser goes to /auth/signed-out itself. A 401 means the
+  // session had already ended, which is signed out too.
+  async signOut() {
+    if (this.signingOut) return;
+    this.signingOut = true;
+    let res = null;
+    try {
+      res = await fetch("/api/auth/logout", {
+        method: "POST",
+        credentials: "same-origin",
+      });
+    } catch {
+      res = null;
+    }
+    if (!res || (!res.ok && res.status !== 401)) {
+      this.signingOut = false;
+      this.notify({
+        key: "sign-out-failed",
+        kind: "error",
+        title: "Sign-out did not work",
+        body: "Check your connection, then try again.",
+      });
+      return;
+    }
+    const answer = res.ok ? await res.json().catch(() => null) : null;
+    window.location.assign(this.signOutDestination(answer?.redirect));
+  }
+
+  signOutDestination(redirect) {
+    if (typeof redirect === "string" && redirect) {
+      try {
+        const url = new URL(redirect, window.location.href);
+        if (url.protocol === "https:" || url.protocol === "http:") {
+          return url.href;
+        }
+      } catch {
+        // Not an address: fall back to the signed-out page.
+      }
+    }
+    return "/auth/signed-out";
   }
 
   setupViewportResizeHandling() {
@@ -7021,6 +7226,9 @@ class TerminalManager {
         actionIds.push(actionId);
       }
     });
+    if (this.companySignIn && !actionIds.includes("sign-out")) {
+      actionIds.push("sign-out");
+    }
 
     return actionIds.filter((actionId) => this.getActionButtonConfig(actionId));
   }
@@ -7065,7 +7273,11 @@ class TerminalManager {
     }
 
     const label = config.label;
-    const description = config.description || "";
+    // Sign out says who is signed in (text only, from /api/auth/me).
+    const description =
+      (actionId === "sign-out" && this.signedInAs
+        ? `Signed in as ${this.signedInAs}`
+        : config.description) || "";
     // Tooltip: "Label — what it does (Shortcut)". The name stays the label.
     button.title =
       window.FeatureGuide?.tooltipForAction?.(
@@ -7471,11 +7683,16 @@ class TerminalManager {
 
     if (this.getActiveChromeMode() !== "desktop") {
       delete toolbar.dataset.tabDensity;
+      delete toolbar.dataset.brand;
       this.lastDesktopDensityTier = null;
       this.syncDesktopTabLayout();
       this.syncToolbarOverlayOffset();
       return;
     }
+
+    // Every width below is measured with the brand mark shown, so the tier
+    // does not depend on whether the mark gave way last time.
+    if (toolbar.dataset.brand) delete toolbar.dataset.brand;
 
     // Budget: the elastic groups (actions, IDE toggle, server-load chips)
     // plus the tab strip share one width; the tabs keep their reserve and
@@ -7517,6 +7734,18 @@ class TerminalManager {
     if (nextDensity) this.lastDesktopDensityTier = nextDensity;
     actionBar.dataset.density = density;
     toolbar.dataset.tabDensity = density;
+
+    // The brand mark is decoration: it gives its room to the tab strip only
+    // when the strip is still short of its reserve at the chosen tier.
+    const brand = toolbar.querySelector(".toolbar-brand");
+    const brandGivesWay = window.ToolbarLayout?.shouldToolbarBrandGiveWay?.({
+      tabsWidth: Math.floor(this.tabs?.getBoundingClientRect().width || 0),
+      reserveWidth: this.getDesktopTabReserveWidth(tabCount),
+      brandWidth: brand
+        ? Math.ceil(brand.getBoundingClientRect().width || 0)
+        : 0,
+    });
+    if (brandGivesWay) toolbar.dataset.brand = "hidden";
 
     const tabLayoutChanged = this.syncDesktopTabLayout();
     const tabCopyFitChanged = this.syncDesktopTabCopyFits();
@@ -7560,7 +7789,7 @@ class TerminalManager {
       "dock-sessions",
       "fullscreen",
     ]);
-    const preferenceActions = new Set(["settings", "setup", "help"]);
+    const preferenceActions = new Set(["settings", "setup", "help", "sign-out"]);
     const groups = [
       {
         label: "Work",
@@ -7593,7 +7822,10 @@ class TerminalManager {
           actionId,
           "tools-sheet",
           "normal",
-          { showDescription: group.describe === true },
+          {
+            showDescription:
+              group.describe === true || actionId === "sign-out",
+          },
         );
         if (button) grid.appendChild(button);
       }
@@ -7844,6 +8076,7 @@ class TerminalManager {
     else if (action === "agents") this.toggleAgentsPanel();
     else if (action === "help") this.openHelp();
     else if (action === "palette") this.toggleCommandPalette();
+    else if (action === "sign-out") await this.signOut();
 
     if (
       button?.closest("#tools-sheet") &&
@@ -11542,6 +11775,23 @@ class TerminalManager {
       window.FeatureGuide?.withPaletteDescriptions?.(list) || list;
     describe(hintedActions).forEach((action) =>
       this.commandPaletteRegistry.register(action),
+    );
+
+    // Company sign-in only: Sign out, saying who is signed in.
+    this.commandPaletteRegistry.registerProvider(() =>
+      this.companySignIn
+        ? describe([
+            {
+              id: "sign-out",
+              title: "Sign Out",
+              group: "Actions",
+              icon: "log-out",
+              keywords: ["sign out", "log out", "logout", "account"],
+              meta: this.signedInAs ? [`Signed in as ${this.signedInAs}`] : null,
+              run: () => void this.signOut(),
+            },
+          ])
+        : [],
     );
 
     this.commandPaletteRegistry.registerProvider(() => {
@@ -16027,6 +16277,7 @@ class TerminalManager {
       onHaltTouchScroll: () => this.terminals.get(id)?.touchScroll?.halt(),
       onInputDropped: () => this.showInputDroppedNotice(id),
       getReconnectBehavior: () => this.reconnectBehavior,
+      isCompanySignIn: () => this.companySignIn,
     });
 
     const inputState = this.createInputState();
@@ -17446,6 +17697,12 @@ class TerminalManager {
         <button class="btn" data-overlay-action="close">Close</button>
       `,
       },
+      signin_required: {
+        icon: "🔒",
+        message:
+          "Your sign-in has ended. This terminal keeps running; sign in again to reconnect.",
+        actions: "",
+      },
       taken_over: {
         icon: "📱",
         message: "Session resumed on another device",
@@ -17533,6 +17790,7 @@ class TerminalManager {
     }
 
     this.updateOverlay(id, effectiveStatus, extra);
+    if (effectiveStatus === "signin_required") this.showSignInEnded();
     if (id === this.activeId) {
       this.updateConnectionStatus(
         t
@@ -18066,6 +18324,7 @@ class TerminalManager {
             this.terminals.get(id)?.touchScroll?.halt(),
           onInputDropped: () => this.showInputDroppedNotice(id),
           getReconnectBehavior: () => this.reconnectBehavior,
+          isCompanySignIn: () => this.companySignIn,
         },
       );
 

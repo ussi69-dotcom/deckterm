@@ -66,7 +66,12 @@ jobs:
         run: npx playwright install --with-deps chromium
 
       - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install -y tmux
+        # One package source on the runner that fails to refresh must not fail
+        # the job; the install and the version line below still prove tmux.
+        run: |
+          sudo apt-get update || echo "::warning::apt-get update failed; installing from the package lists the runner already has"
+          sudo apt-get install -y tmux
+          tmux -V
 
       - name: Run push notification tests
         run: bun run test:push

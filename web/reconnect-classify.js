@@ -45,7 +45,28 @@ function formatReconnectAttempt({ attempt, maxRetries, secondsLeft }) {
   return `${base})`;
 }
 
-const ReconnectClassify = { classifyReconnectFailure, formatReconnectAttempt };
+// Company sign-in (docs/plans/2026-12-12-company-sign-in-oidc-design.md,
+// section 5.4): what a closed terminal socket means for the sign-in.
+//   - 4401 is the server closing an established socket because its sign-in
+//     session ended: "signin" (stop, show "Sign in again"), in every mode.
+//   - A connect that never opened arrives as 1006 with no reason whether the
+//     server refused the upgrade or the network is down, so in company
+//     sign-in mode the caller asks GET /api/auth/me once ("probe") and passes
+//     its status back: 401 is "signin", anything else (200, an error, no
+//     answer) is "retry", the normal reconnect logic.
+//   - Everything else, and every close outside company sign-in, is "retry".
+function classifySocketClose({ code, opened, companySignIn, authMeStatus }) {
+  if (code === 4401) return "signin";
+  if (!companySignIn || opened || code !== 1006) return "retry";
+  if (authMeStatus === undefined) return "probe";
+  return authMeStatus === 401 ? "signin" : "retry";
+}
+
+const ReconnectClassify = {
+  classifyReconnectFailure,
+  classifySocketClose,
+  formatReconnectAttempt,
+};
 
 if (typeof window !== "undefined") {
   window.ReconnectClassify = ReconnectClassify;

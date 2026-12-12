@@ -13,9 +13,15 @@
 //   3. The runtime packages are installed there with
 //      "bun install --production --frozen-lockfile --ignore-scripts"
 //      (no package's own scripts run), then node_modules/.cache and
-//      node_modules/.bin (links) are removed. The installed packages must be
-//      exactly package.json's "dependencies" and what they depend on: a
-//      development package, or a missing runtime package, refuses the build.
+//      node_modules/.bin (links) are removed. node_modules must be a real
+//      folder; nothing outside it may have been added or changed (checked
+//      against the SHA-256 and the owner's executable bit of every file taken
+//      before the install); no entry
+//      directly inside any node_modules folder may start with "."; the
+//      installed packages must be exactly package.json's "dependencies" and
+//      what they depend on, each runtime package at node_modules/<name>, and
+//      every package's dependencies must resolve from its own folder the way
+//      the runtime looks them up. Anything else refuses the build.
 //   4. VERSION (the version on its first line, the commit on its second) and
 //      MANIFEST.sha256 (every file with its SHA-256, see release-manifest.ts)
 //      are written.
@@ -24,9 +30,11 @@
 //      and modes u+rwX,go+rX,go-w, and compressed without a name or time, so
 //      the same commit and packages give the same archive.
 //
-// The tree must hold only regular files and folders: a link in the commit,
-// a submodule or a link a package leaves behind refuses the build. The
-// commit must carry LICENSE, package.json and bun.lock.
+// The tree must hold only regular files and folders: a symbolic link in the
+// commit, a submodule or a symbolic link a package leaves behind refuses the
+// build. The commit must carry LICENSE, package.json and bun.lock, and must not
+// hold the names the builder or the driver write (VERSION, MANIFEST.sha256,
+// RELEASE_ID, node_modules).
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -41,8 +49,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { MANIFEST_NAME, buildManifestText, listTree, manifestPathProblem, verifyTree } from "./release-manifest";
+import { dirname, join, relative, resolve } from "node:path";
+import { MANIFEST_NAME, buildManifestText, listTree, manifestPathProblem, sha256Of, verifyTree } from "./release-manifest";
 
 // Semantic Versioning, as scripts/check-release-metadata.ts reads it.
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
@@ -210,8 +218,56 @@ function installedPackages(nodeModules: string, found = new Map<string, string[]
   return found;
 }
 
+function isPlainFile(path: string): boolean {
+  try {
+    return lstatSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** Entries whose name starts with "." directly inside any node_modules folder
+ *  (relative paths). Run after node_modules/.cache and .bin are removed: the
+ *  package inventory below skips such names, so none may remain. */
+export function hiddenModuleEntries(root: string): string[] {
+  const found: string[] = [];
+  const walk = (rel: string) => {
+    const inModules = rel.split("/").pop() === "node_modules";
+    for (const name of readdirSync(join(root, rel)).sort()) {
+      const childRel = rel + "/" + name;
+      if (inModules && name.startsWith(".")) {
+        found.push(childRel);
+        continue;
+      }
+      const info = lstatSync(join(root, childRel));
+      if (info.isDirectory() && !info.isSymbolicLink()) walk(childRel);
+    }
+  };
+  if (existsSync(join(root, "node_modules"))) walk("node_modules");
+  return found;
+}
+
+/** Whether name resolves from packageDir the way the runtime looks it up: in
+ *  packageDir/node_modules, then in the node_modules folder of each folder
+ *  above it (skipping folders named node_modules), up to the release root. */
+function resolvesFrom(root: string, packageDir: string, name: string): boolean {
+  let dir = packageDir;
+  for (;;) {
+    if (dir.split("/").pop() !== "node_modules" && isPlainFile(join(dir, "node_modules", name, "package.json"))) {
+      return true;
+    }
+    if (dir === root) return false;
+    const parent = dirname(dir);
+    if (parent === dir || (parent !== root && !parent.startsWith(root + "/"))) return false;
+    dir = parent;
+  }
+}
+
 /** Problems with the installed packages: each must be a runtime package or
- *  something one depends on, and every runtime package must be there. */
+ *  something one depends on; every runtime package must be installed at the
+ *  top level (node_modules/<name>); and every installed package's own
+ *  dependencies must resolve from its folder (optional and peer dependencies
+ *  may be absent). */
 export function runtimePackageProblems(root: string): string[] {
   const pkg = readJson(join(root, "package.json"));
   const runtime = depNames(pkg, ["dependencies"]);
@@ -231,6 +287,20 @@ export function runtimePackageProblems(root: string): string[] {
   }
   for (const name of runtime) {
     if (!installed.has(name)) problems.push("the runtime package " + name + " was not installed");
+    else if (!isPlainFile(join(root, "node_modules", name, "package.json"))) {
+      problems.push("the runtime package " + name + " is installed only inside another package, not at node_modules/" + name);
+    }
+  }
+  for (const manifests of installed.values()) {
+    for (const manifest of manifests) {
+      if (!isPlainFile(manifest)) continue;
+      const packageDir = dirname(manifest);
+      for (const dependency of depNames(readJson(manifest), ["dependencies"])) {
+        if (!resolvesFrom(root, packageDir, dependency)) {
+          problems.push(relative(root, packageDir) + " needs " + dependency + ", which does not resolve from its folder");
+        }
+      }
+    }
   }
   for (const name of installed.keys()) {
     if (!needed.has(name)) {
@@ -290,7 +360,12 @@ export async function buildRelease(options: BuildOptions): Promise<BuildResult> 
     if (entry.type !== "blob") refuse("the commit holds a submodule or another non-file entry: " + JSON.stringify(entry.path));
     const why = manifestPathProblem(entry.path);
     if (why) refuse("a path of the commit " + why + ": " + JSON.stringify(entry.path));
-    if (entry.path === MANIFEST_NAME || entry.path === "VERSION" || entry.path === "node_modules" || entry.path.startsWith("node_modules/")) {
+    // The names the builder or the driver write, as a file or as a folder.
+    if (
+      [MANIFEST_NAME, "VERSION", "RELEASE_ID", "node_modules"].some(
+        (reserved) => entry.path === reserved || entry.path.startsWith(reserved + "/"),
+      )
+    ) {
       refuse("the commit already holds " + JSON.stringify(entry.path) + ", which the builder writes");
     }
   }
@@ -331,13 +406,60 @@ export async function buildRelease(options: BuildOptions): Promise<BuildResult> 
       refuse("git archive did not give exactly the files of the commit");
     }
 
+    // Everything outside node_modules, with its SHA-256 and whether its owner
+    // may execute it, before the install: the install step may add packages
+    // and nothing else.
+    const outsideModules = () => {
+      const files = new Map<string, { sha256: string; executable: boolean }>();
+      for (const path of listTree(root).files) {
+        if (path.startsWith("node_modules/")) continue;
+        const executable = (lstatSync(join(root, path)).mode & 0o100) !== 0;
+        files.set(path, { sha256: sha256Of(join(root, path)), executable });
+      }
+      return files;
+    };
+    const beforeInstall = outsideModules();
+
     await install(root);
+    // node_modules must be a real folder before anything inside it is removed:
+    // through a link the removal below would reach outside the staging folder.
+    const modules = (() => {
+      try {
+        return lstatSync(join(root, "node_modules"));
+      } catch {
+        return null;
+      }
+    })();
+    if (!modules) refuse("the install step left no node_modules folder");
+    if (!modules.isDirectory() || modules.isSymbolicLink()) refuse("the install step left node_modules as a link or a file, not a folder");
     rmSync(join(root, "node_modules", ".cache"), { recursive: true, force: true });
     rmSync(join(root, "node_modules", ".bin"), { recursive: true, force: true });
-    if (!existsSync(join(root, "node_modules"))) refuse("the install step left no node_modules folder");
+    removeEmptyFolders(root);
+
+    const afterInstall = outsideModules();
+    const changed: string[] = [];
+    for (const path of new Set([...beforeInstall.keys(), ...afterInstall.keys()])) {
+      const before = beforeInstall.get(path);
+      const after = afterInstall.get(path);
+      if (!before || !after || before.sha256 !== after.sha256) changed.push(JSON.stringify(path));
+      else if (before.executable !== after.executable) changed.push(JSON.stringify(path) + " (its executable bit changed)");
+    }
+    changed.sort();
+    if (changed.length) {
+      refuse(
+        "the install step changed files outside node_modules: " +
+          changed.slice(0, 5).join(", ") +
+          (changed.length > 5 ? " and " + (changed.length - 5) + " more" : ""),
+      );
+    }
+    const linkProblems = listTree(root).problems;
+    if (linkProblems.length) refuse("the release tree holds something a release archive cannot carry:\n" + linkProblems.join("\n"));
+    const hidden = hiddenModuleEntries(root);
+    if (hidden.length) {
+      refuse("a node_modules folder holds an entry whose name starts with \".\": " + hidden.map((path) => JSON.stringify(path)).join(", "));
+    }
     const packageProblems = runtimePackageProblems(root);
     if (packageProblems.length) refuse("the installed packages are not the runtime packages:\n" + packageProblems.join("\n"));
-    removeEmptyFolders(root);
 
     const tree = listTree(root);
     if (tree.problems.length) refuse("the release tree holds something a release archive cannot carry:\n" + tree.problems.join("\n"));
