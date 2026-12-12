@@ -137,6 +137,7 @@ import {
   readSettingsRows,
   resolveSettingsOwner,
   SETTINGS_MAX_VALUE_BYTES,
+  settingsFromRows,
   settingsOwnerTag,
   settingsVersions,
   validatePersonListSetting,
@@ -16614,10 +16615,11 @@ export function createWebApp(
   // The answer of GET and PUT: the settings, the owner tag (the page keeps
   // it in memory and sends it with every PUT) and the versions of the two
   // lists (the page sends them back as `expect` with a list write).
+  // One read: the settings and the versions come from the same rows.
   const settingsAnswer = (c: any, db: FoundationState["db"], owner: SettingsOwner) => {
     const rows = readSettingsRows(db, owner);
     return c.json({
-      settings: readSettings(db, owner),
+      settings: settingsFromRows(rows),
       owner: settingsOwnerTag(owner),
       versions: settingsVersions(rows),
     });

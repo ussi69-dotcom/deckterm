@@ -9184,7 +9184,14 @@ class TerminalManager {
     if (!this.settingsStore.owner) return;
     const result = await lists.importBrowserListsOnce(storage, this.settingsStore);
     const left = Number(result?.notImported) || 0;
-    if (left > 0) {
+    if (left > 0 && result?.keptAside === false) {
+      this.notify({
+        key: "saved-commands-not-imported",
+        kind: "warning",
+        title: "Some saved commands were not moved to your account",
+        body: `${left} saved ${left === 1 ? "command was" : "commands were"} too long or over the limit and could not be set aside. ${left === 1 ? "It stays" : "They stay"} in this browser's old list; DeckTerm tries again the next time this page loads.`,
+      });
+    } else if (left > 0) {
       const limits = lists.PERSON_LIST_BOUNDS || {};
       this.notify({
         key: "saved-commands-not-imported",
@@ -12482,7 +12489,22 @@ class TerminalManager {
     active.terminal?.focus();
   }
 
+  // Saved commands can change only while this page knows whose settings it
+  // holds (web/person-lists.js listsWritable). Otherwise one plain notice.
+  savedCommandsWritable() {
+    const writable = window.PersonLists?.listsWritable;
+    if (typeof writable !== "function" || writable(this.settingsStore)) return true;
+    this.notify({
+      key: "saved-commands-unavailable",
+      kind: "info",
+      title: "Saved commands are not available yet",
+      body: "Saved commands are not available until this page has reached the server. Reload the page.",
+    });
+    return false;
+  }
+
   promptSaveCommand(prefillName = "") {
+    if (!this.savedCommandsWritable()) return;
     const name = window.prompt("Command name (palette: $name)", prefillName);
     if (!name?.trim()) return;
     const existing = this.savedCommandsStore
@@ -12507,6 +12529,7 @@ class TerminalManager {
   }
 
   promptRemoveCommand() {
+    if (!this.savedCommandsWritable()) return;
     const names = this.savedCommandsStore
       .list()
       .map((entry) => entry.name)

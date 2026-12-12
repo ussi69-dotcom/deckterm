@@ -40,6 +40,8 @@ const LEGACY_BROWSER_LIST_KEYS = Object.freeze({
 
 // Where the import keeps the saved commands it could not import.
 const NOT_IMPORTED_COMMANDS_KEY = "deckterm-saved-commands.not-imported.v1";
+// Whose import of this browser's old lists is under way (an owner tag).
+const IMPORT_OWNER_KEY = "deckterm-browser-lists.import-owner.v1";
 
 const PERSON_LIST_BOUNDS = Object.freeze({
   savedCommands: 100,
@@ -150,14 +152,26 @@ function listChange(settingsKey, before, after) {
   };
 }
 
+// Whether the store takes list changes now: it knows whose settings it holds
+// and has not stopped (web/settings-store.js keeps a list change only as
+// queued steps while its owner is known). A store from an older cached
+// script has no owner at all and takes them as before.
+function listsWritable(store) {
+  if (!store) return false;
+  if (!("owner" in store)) return true;
+  return Boolean(store.owner) && !store.ownerChanged;
+}
+
 // Writes one list through the store: only the change, when the store can
 // rebase (a store from an older cached script cannot: whole value then).
+// Nothing happens while the lists are not writable. True when taken.
 function writeList(store, settingsKey, value, rebase) {
+  if (!listsWritable(store)) return false;
   if (typeof store.setRebased === "function") {
-    store.setRebased(settingsKey, value, rebase);
-  } else {
-    store.set(settingsKey, value);
+    return store.setRebased(settingsKey, value, rebase) !== false;
   }
+  store.set(settingsKey, value);
+  return true;
 }
 
 // A storage object (getItem / setItem / removeItem) over the settings store
@@ -234,8 +248,10 @@ function legacyCommandEntries(parsed) {
   return out;
 }
 
+// Stores the commands the import could not take under
+// NOT_IMPORTED_COMMANDS_KEY. True when they are stored (or there were none).
 function keepAside(storage, entries) {
-  if (!entries.length) return;
+  if (!entries.length) return true;
   let previous = [];
   try {
     const parsed = JSON.parse(storage.getItem(NOT_IMPORTED_COMMANDS_KEY) || "[]");
@@ -247,24 +263,70 @@ function keepAside(storage, entries) {
   const kept = [...previous.filter((entry) => !names.has(entry?.name)), ...entries];
   try {
     storage.setItem(NOT_IMPORTED_COMMANDS_KEY, JSON.stringify(kept));
+    return storage.getItem(NOT_IMPORTED_COMMANDS_KEY) === JSON.stringify(kept);
   } catch {
-    // Quota: the count in the result still tells the person.
+    return false;
+  }
+}
+
+function readImportOwner(storage) {
+  try {
+    const value = storage.getItem(IMPORT_OWNER_KEY);
+    return typeof value === "string" && value ? value : null;
+  } catch {
+    return null;
   }
 }
 
 // One-time import of the browser's old lists into the signed-in person's
 // settings. Resolves to { imported: old key names imported and removed,
-// notImported: how many saved commands were kept aside, waiting: true when
-// the store does not know its owner yet }. A failed save removes nothing,
-// and the next page load tries again.
+// notImported: how many saved commands it could not take, keptAside: whether
+// those are stored under NOT_IMPORTED_COMMANDS_KEY, waiting: true when the
+// store does not take list changes yet, otherOwner: true when another
+// person's import of this browser's lists is under way }. A failed save
+// removes nothing, and the next page load tries again.
+//
+// Before its first write the import records, under IMPORT_OWNER_KEY, the
+// owner it works for: the settings store's owner tag, an opaque hash the
+// server derives from the person (no name or address). A page whose store
+// works for another owner leaves every old key alone. The record goes when
+// the import has removed the old keys.
 async function importBrowserListsOnce(storage, store) {
-  const result = { imported: [], notImported: 0, waiting: false };
+  const result = {
+    imported: [],
+    notImported: 0,
+    keptAside: true,
+    waiting: false,
+    otherOwner: false,
+  };
   if (!storage || !store) return result;
   // Only for a known person: after a failed load the store does not know
-  // whose settings it holds, and the import waits for the next page load.
-  if (!store.owner) {
+  // whose settings it holds, and the import waits.
+  if (!listsWritable(store) || !store.owner) {
     result.waiting = true;
     return result;
+  }
+  const present = Object.keys(LEGACY_BROWSER_LIST_KEYS).filter(
+    (name) => readLegacy(storage, name) !== null,
+  );
+  if (!present.length) return result;
+  const recorded = readImportOwner(storage);
+  if (recorded && recorded !== store.owner) {
+    result.otherOwner = true;
+    return result;
+  }
+  if (!recorded) {
+    try {
+      storage.setItem(IMPORT_OWNER_KEY, store.owner);
+    } catch {
+      // Cannot record whose import this is: do not import now.
+      result.waiting = true;
+      return result;
+    }
+    if (readImportOwner(storage) !== store.owner) {
+      result.otherOwner = true;
+      return result;
+    }
   }
   const found = [];
   let legacyCommands = [];
@@ -284,9 +346,13 @@ async function importBrowserListsOnce(storage, store) {
     if (JSON.stringify(merged) !== JSON.stringify(own ?? [])) {
       // Merged into the server's list as it is when the save happens (it
       // may hold entries this page never loaded), the person's entry winning.
-      writeList(store, settingsKey, merged, (server) =>
-        mergeLists(settingsKey, server, parsed),
-      );
+      if (
+        !writeList(store, settingsKey, merged, (server) =>
+          mergeLists(settingsKey, server, parsed),
+        )
+      ) {
+        return result;
+      }
     }
   }
   if (!found.length) return result;
@@ -295,29 +361,52 @@ async function importBrowserListsOnce(storage, store) {
   } catch {
     return result;
   }
-  // The flush resolved: everything pending was saved for this store's owner
-  // (an owner change rejects). What the saved list does not hold by name was
-  // refused by the bounds or cut by the count or size limit.
+  if (!listsWritable(store)) return result;
+  // The flush resolved: everything queued was saved for this store's owner
+  // (an owner change or a refusal rejects). A legacy command the bounds
+  // refuse on its own (name or command too long) is kept aside whatever its
+  // name; a valid one missing by name from the saved list was cut by the
+  // count or size limit and is kept aside too.
   const saved = new Set(
     normalizeSavedCommands(store.get("palette.savedCommands", [])).map((entry) => entry.name),
   );
-  const left = legacyCommands.filter((entry) => !saved.has(entry.name));
-  keepAside(storage, left);
+  const left = legacyCommands.filter(
+    (entry) =>
+      entry.name.length > PERSON_LIST_BOUNDS.commandNameLength ||
+      entry.command.length > PERSON_LIST_BOUNDS.commandLength ||
+      !saved.has(entry.name),
+  );
+  const keptAside = keepAside(storage, left);
+  const removed = [];
   for (const name of found) {
+    // Commands that could not be kept aside stay in the old key; the next
+    // load tries again.
+    if (name === "deckterm-saved-commands" && !keptAside) continue;
     try {
       storage.removeItem(name);
+      removed.push(name);
     } catch {
       // A key that cannot be removed is imported again (merged, no duplicates).
     }
   }
-  result.imported = found;
+  if (removed.length === found.length) {
+    try {
+      storage.removeItem(IMPORT_OWNER_KEY);
+    } catch {
+      // A record left behind only keeps another person from importing.
+    }
+  }
+  result.imported = removed;
   result.notImported = left.length;
+  result.keptAside = keptAside;
   return result;
 }
 
 const PersonLists = {
   LEGACY_BROWSER_LIST_KEYS,
   NOT_IMPORTED_COMMANDS_KEY,
+  IMPORT_OWNER_KEY,
+  listsWritable,
   PERSON_LIST_BOUNDS,
   normalizeSavedCommands,
   normalizeRecentFolders,

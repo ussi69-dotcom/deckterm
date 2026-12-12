@@ -90,3 +90,23 @@ After the outside review of round 1 (design 2.4, 2.5 and 2.6):
 Tests: HTTP (`backend/foundation-person-settings.test.ts` +1): another owner's tag is refused and writes nothing, a matching `expect` writes, a stale one (a version or null) writes none of the request's keys, a bad `expect` or `owner` is 400, answers carry `versions`. Database (`backend/services/person-settings.test.ts` +1): a stale expected version writes none of the keys, for a person and for a login. Store (`web/settings-store.test.js`, the two round-1 tag tests replaced by six): the copy never holds the lists; an old copy that holds them yields nothing, tags or not; every PUT carries the owner and a failed load learns it from the flush's read; a refused load drops queued list changes; the same function queued twice; a pending `set(key, null)` under a later change. Lists (`web/person-lists.test.js`): two round-0 offline tests replaced by one, tests 9 and 10 rewritten for the new behaviour, and new: 9b and 9c (owner change through a PUT refusal and through a later load), the two-tab race with held requests, three conflicts in a row, the import after a save that met another person, the import's kept-aside count.
 
 Two assumptions written down as limits (design 2.6): login keys come from the identity edge, never from a user; no tombstones for a key deleted before a second login is first used.
+
+## Fix round 3: one generation of list changes, the owner on every answer
+
+After the outside re-check of round 2 (design 2.4 to 2.6):
+
+| File | Change |
+|---|---|
+| `web/settings-store.js` | The invariant at the top: a list change exists only as queued steps, only while the owner is known, only inside one generation. Every successful answer (load, the flush's read, `refresh`, a PUT's answer) goes through the owner check; `refresh` on a stopped store asks nothing. A 401 or 403 on any request drops the list changes and raises the generation; a flush checks the generation after every wait and then sends, restores and caches no list. `pending` never holds a list; a plain `set()` of a list is one replacing step; `set`/`setRebased` return true when the change was taken and refuse a list change while the owner is unknown; on a stopped store they change only the cache. After a first load without a usable answer the store retries in the background (5, 15, 30, then 60 s, at most 10 tries) and takes only the two lists from a successful try; a refused try stops the retries. |
+| `web/person-lists.js` | `listsWritable(store)`; `setItem`/`removeItem` do nothing while it is false. The import records its owner under `deckterm-browser-lists.import-owner.v1` before its first write and leaves everything alone for another owner; `keepAside` reports whether it stored the commands, and when it did not the old saved-commands key stays; a command the bounds refuse is kept aside whatever its name. |
+| `web/app.js` | Saving or removing a saved command while the lists are not writable shows one notice instead of the prompt; the import notice says the commands stayed in the old list when they could not be kept aside. |
+| `backend/services/person-settings.ts`, `backend/server.ts` | `settingsFromRows`; the settings answer reads the rows once and derives the settings and the versions from them. |
+
+Tests (each replays one sequence of the re-check and failed first; the report lists them): in
+`web/person-lists.test.js` R1, R1b, R3, B (read, PUT, refresh; 401 and 403), three C tests (no
+list change without an owner, the retry schedule, a retry that succeeds or is refused), three D
+tests (the new P1 sequence, a PUT that succeeds after the owner changed, a write on a stopped
+store), three E tests (another owner's page during an import, a kept-aside write that fails, an
+over-long command whose name is saved); tests 4 and 6 rewritten (a list change is no longer taken
+before the page has reached the server). In `web/settings-store.test.js` two round-2 tests
+rewritten for the same reason.

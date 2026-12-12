@@ -193,20 +193,41 @@ a login that resolves to nobody are never copied anywhere.
   removed. So the browser's lists go to exactly one person: whoever opens DeckTerm first in that
   browser after the upgrade (today that person already sees them). The import runs only when the
   settings store knows whose settings it holds (a successful load); after a failed load it waits
-  for the next page load. A failed save, or a save that met another person, keeps the old keys and
-  the import runs again next time. Saved commands the bounds refuse (a name over 120 or a command
-  over 2000 characters, or cut by the count or size limit) are not dropped silently: they are kept
-  in one browser key, `deckterm-saved-commands.not-imported.v1`, that the page never reads again,
-  and the page says how many with the two limits.
+  for the next page load. Before its first write it records the owner it works for in one browser
+  key, `deckterm-browser-lists.import-owner.v1` (the store's owner tag, an opaque hash); a page whose
+  store works for another owner does not import and leaves every old key alone, and the record goes
+  when the import has removed the old keys. A failed save, or a save that met another person, keeps
+  the old keys and the import runs again next time. Saved commands it cannot take are not dropped
+  silently: a legacy command the bounds refuse on its own (a name over 120 or a command over 2000
+  characters) is always kept aside, whatever its name, and so is a valid one missing by name from
+  the saved list (cut by the count or size limit). They go into one browser key,
+  `deckterm-saved-commands.not-imported.v1`, that the page never reads again, and the page says how
+  many with the limits. When that key cannot be written, the old saved-commands key is not removed
+  (the next load tries again) and the notice says the commands stayed in the browser's old list.
 - The browser's offline copy of the settings (`deckterm.settings.cache.v1`) never holds the two
   lists: they are left out when the copy is written and when it is read (an older copy that still
   holds them yields nothing). Offline the lists are of no use anyway (a saved command needs a
-  terminal, a recent folder the server). After a failed load the lists are absent until a flush or
-  a reload brings them.
+  terminal, a recent folder the server).
 - The owner tag: the server sends an opaque `owner` tag (a hash of the settings key) with every
-  settings answer. The store keeps it in memory only: from its successful load, or after a failed
-  load from the first successful read a flush makes. Every PUT carries it, and the server refuses a
-  PUT whose tag is not the resolved owner's (409 `settings_owner_changed`, nothing written).
+  settings answer. The store keeps it in memory only. Every successful answer goes through one
+  owner check (the load, the flush's read, `refresh`, the answer of a PUT): the first that names an
+  owner sets it, a different one stops the store. Every PUT carries the tag once known, and the
+  server refuses a PUT whose tag is not the resolved owner's (409 `settings_owner_changed`, nothing
+  written).
+- The store's invariant (written at the top of `web/settings-store.js`): a change to one of the two
+  lists exists in the store only as queued steps, only while the store knows its owner, and only
+  inside one generation. A refusal (401 or 403 on any settings request: the load, the flush's
+  read, a PUT, `refresh`) or an owner change ends the generation: the list steps and cached lists
+  go, and nothing from the older generation is sent, put back after a failed request, or written
+  into the cache by a flush that was in flight. A list is never sent as a whole value; even a plain
+  `set()` of a list key is one queued step that replaces the value.
+- While the owner is unknown (the first load got no usable answer) a list change is not taken
+  (`set`/`setRebased` return false; `listsWritable()` in `web/person-lists.js` is false). The page
+  then says, when someone saves or removes a saved command, that saved commands are not available
+  until the page has reached the server; remembering a recent folder is skipped. The store tries
+  the load again in the background after 5 s, 15 s, 30 s and then every 60 s, at most 10 tries; a
+  try that succeeds checks the owner and takes the two lists (only them) into the cache, from then
+  on list changes are taken; a refused try stops the retries.
 
 ### 2.5 Several tabs and devices of one person
 
@@ -232,18 +253,22 @@ Every tab or device holds the lists it loaded, so a tab never writes its whole c
   queued change is its own entry, so the same change function queued twice counts twice, and a
   whole value `set()` still pending when a change is queued on top stays the first step (a delete
   followed by an add keeps the delete). A change made while a flush is in flight is applied on top
-  of what that flush saved and sent by the next one. A change made before the first load finished
-  is applied to the loaded list.
+  of what that flush saved and sent by the next one. A list change made before the first load has
+  answered is not taken (the owner is not known yet).
 - What wins: on a name or folder both tabs changed, the change saved last wins; every other entry
-  either tab added, changed or removed is kept. A plain `set()` of a list key is still a
-  whole-value overwrite and drops that key's queued changes (the page does not use it for lists).
+  either tab added, changed or removed is kept. A plain `set()` of a list key replaces the value,
+  as one queued step after the steps before it (the page does not use it for lists).
 - A stale tab after another person signed in on this browser: when the flush's read, a PUT answer
   (409 `settings_owner_changed`) or a later load names another owner than the store's, the store
   drops everything the tab has pending and queued (all keys), removes the two lists from its cache,
   and stops: that flush and every later one reject with the code `settings_owner_changed` without a
   request. The page shows one notice with a Reload action. Nothing of the old person reaches the
   new person's account, whatever the key.
-- A load the server refused (401 or 403) drops queued list changes: nobody is signed in.
+- A refusal (401 or 403) on any settings request drops the queued list changes: nobody is signed
+  in. A setting other than the two lists keeps its pending value and is sent again later.
+- Limit: after three version conflicts in a row a flush gives up; the change stays queued and goes
+  with the next write or flush (three other writers would have to land between three reads and
+  writes).
 - Limit: when a change applied to a server list that grew meanwhile passes the bounds (100 commands
   or 16 KB, 10 folders), the list is cut to the bounds: for saved commands the alphabetically last
   entries go, for recent folders the oldest.
@@ -258,6 +283,9 @@ Every tab or device holds the lists it loaded, so a tab never writes its whole c
 - No tombstones: a key a person deleted before they first use a second login comes back from that
   second login's old rows when it is carried over (the neighbouring case, "the login used first
   wins a key both had", is in 2.2).
+- An ordinary setting (not one of the two lists) written while the owner is still unknown is sent
+  without an owner tag; the answer of that PUT then sets the owner. That is the behaviour of every
+  setting before this slice; only the two lists are held back.
 
 ### 2.7 What a person or an administrator notices
 

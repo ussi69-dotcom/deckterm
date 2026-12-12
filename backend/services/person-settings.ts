@@ -164,7 +164,8 @@ export function readSettingsRows(
     .all(owner.personId) as Array<{ key: string; value_json: string }>;
 }
 
-function parseRows(rows: Array<{ key: string; value_json: string }>): Record<string, unknown> {
+/** The settings of rows read by readSettingsRows (unreadable rows skipped). */
+export function settingsFromRows(rows: Array<{ key: string; value_json: string }>): Record<string, unknown> {
   const settings: Record<string, unknown> = {};
   for (const row of rows) {
     try {
@@ -181,7 +182,7 @@ export function readSettings(
   db: Database,
   owner: SettingsOwner,
 ): Record<string, unknown> {
-  return parseRows(readSettingsRows(db, owner));
+  return settingsFromRows(readSettingsRows(db, owner));
 }
 
 /** A short fingerprint of a stored value's JSON text. */

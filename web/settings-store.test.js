@@ -388,7 +388,10 @@ test("an old copy that holds the lists never yields them, even with matching tag
   }
 });
 
-test("every PUT carries the owner the store read; a failed load learns it from the flush's read", async () => {
+// Rewritten in fix round 3: a list change is no longer taken while the
+// owner is unknown, so a failed load learns the owner from the first answer
+// that names it (here the answer of a PUT of an ordinary setting).
+test("every PUT carries the owner the store read; a failed load learns it from the next answer", async () => {
   const puts = [];
   let loadFails = false;
   const fetchImpl = async (url, options = {}) => {
@@ -411,25 +414,34 @@ test("every PUT carries the owner the store read; a failed load learns it from t
   await late.load();
   expect(late.owner).toBeNull();
   loadFails = false;
+  late.set("dock.height", 2);
+  await late.flush();
+  expect(puts.at(-1).owner).toBeUndefined();
+  expect(late.owner).toBe("tag-ann");
   late.setRebased(LIST, [{ name: "a", command: "x" }], (list) => [...(list || []), { name: "a", command: "x" }]);
   await late.flush();
-  expect(late.owner).toBe("tag-ann");
   expect(puts.at(-1).owner).toBe("tag-ann");
   expect(puts.at(-1).expect).toEqual({ [LIST]: null });
 });
 
+// Rewritten in fix round 3: the list change is taken (the owner is known
+// from a first load) and a later refused load drops it.
 test("a refused load (401 or 403) drops the queued list changes: nobody is signed in", async () => {
   for (const status of [401, 403]) {
     const requests = [];
+    let refuse = false;
     const store = createSettingsStore({
       fetchImpl: async (url, options = {}) => {
         requests.push(options.method || "GET");
-        return jsonResponse({}, status);
+        if (refuse) return jsonResponse({}, status);
+        return jsonResponse({ settings: {}, owner: "tag-ann", versions: {} });
       },
       storage: createFakeStorage(),
       scheduler: createFakeScheduler(),
     });
-    store.setRebased(LIST, [{ name: "a", command: "x" }], (list) => [...(list || []), { name: "a", command: "x" }]);
+    await store.load();
+    expect(store.setRebased(LIST, [{ name: "a", command: "x" }], (list) => [...(list || []), { name: "a", command: "x" }])).toBe(true);
+    refuse = true;
     await store.load();
     expect(store.get(LIST)).toBeUndefined();
     requests.length = 0;

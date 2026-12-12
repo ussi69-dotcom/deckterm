@@ -248,7 +248,39 @@ const {
   PERSON_LIST_LIMITS,
   SETTINGS_MAX_VALUE_BYTES,
 } = require("../backend/services/person-settings.ts");
-const { PERSON_LIST_BOUNDS } = require("./person-lists.js");
+const { PERSON_LIST_BOUNDS, listsWritable, IMPORT_OWNER_KEY } = require("./person-lists.js");
+
+// Runs the store's background retries one at a time (the debounce timer of
+// 250 ms is never run here; tests flush by hand).
+function createRecordingScheduler() {
+  const jobs = [];
+  return {
+    jobs,
+    schedule(fn, ms) {
+      jobs.push({ fn, ms, cancelled: false });
+      return jobs.length - 1;
+    },
+    cancel(id) {
+      if (jobs[id]) jobs[id].cancelled = true;
+    },
+    retryDelays() {
+      return jobs.filter((job) => job.ms >= 1000).map((job) => job.ms);
+    },
+    pendingRetry() {
+      return jobs.find((job) => job.ms >= 1000 && !job.cancelled && !job.ran) || null;
+    },
+    async runNextRetry() {
+      const job = this.pendingRetry();
+      if (!job) return false;
+      job.ran = true;
+      await job.fn();
+      // Let the retry's request settle.
+      for (let i = 0; i < 20; i += 1) await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      return true;
+    },
+  };
+}
 const { SAVED_COMMANDS_LIMITS } = require("./palette-providers.js");
 
 function deferred() {
@@ -267,6 +299,10 @@ function createSyncServer() {
   let heldGet = null;
   let heldPut = null;
   let conflictPuts = 0;
+  // One-shot answers: the next GET or PUT answers with this status instead.
+  let nextGetStatus = 0;
+  let nextPutStatus = 0;
+  let heldPutAnswer = null;
   const settingsOf = (who) => {
     if (!people.has(who)) people.set(who, {});
     return people.get(who);
@@ -304,6 +340,17 @@ function createSyncServer() {
       heldGet = deferred();
       return heldGet;
     },
+    refuseNextGet(status) {
+      nextGetStatus = status;
+    },
+    refuseNextPut(status) {
+      nextPutStatus = status;
+    },
+    // The next PUT is applied, then its answer waits for the gate.
+    holdNextPutAnswer() {
+      heldPutAnswer = { gate: deferred(), arrived: deferred() };
+      return heldPutAnswer;
+    },
     holdNextPut() {
       heldPut = { gate: deferred(), arrived: deferred() };
       return heldPut;
@@ -321,6 +368,11 @@ function createSyncServer() {
             heldPut = null;
             held.arrived.resolve();
             await held.gate.promise;
+          }
+          if (nextPutStatus) {
+            const status = nextPutStatus;
+            nextPutStatus = 0;
+            return new Response("{}", { status });
           }
           const body = JSON.parse(options.body);
           if (body.owner !== undefined && body.owner !== `tag-${who}`) {
@@ -340,12 +392,23 @@ function createSyncServer() {
             if (value === null) delete settings[key];
             else settings[key] = structuredClone(value);
           }
+          if (heldPutAnswer) {
+            const held = heldPutAnswer;
+            heldPutAnswer = null;
+            held.arrived.resolve();
+            await held.gate.promise;
+          }
           return answer(who);
         }
         if (heldGet) {
           const held = heldGet;
           heldGet = null;
           await held.promise;
+        }
+        if (nextGetStatus) {
+          const status = nextGetStatus;
+          nextGetStatus = 0;
+          return new Response("{}", { status });
         }
         if (failGets) return new Response("{}", { status: 503 });
         return answer(who);
@@ -354,12 +417,12 @@ function createSyncServer() {
   };
 }
 
-function syncTab(server, who, { browser = createFakeStorage(), tab = createFakeStorage(), whoFn = null } = {}) {
+function syncTab(server, who, { browser = createFakeStorage(), tab = createFakeStorage(), whoFn = null, scheduler = createFakeScheduler() } = {}) {
   const store = createSettingsStore({
     fetchImpl: server.fetchFor(whoFn || (() => who)),
     storage: browser,
     tabStorage: tab,
-    scheduler: createFakeScheduler(),
+    scheduler,
     onOwnerChanged: () => {
       ownerChanges.count += 1;
     },
@@ -432,14 +495,23 @@ test("3: both tabs change one name: the later write wins for it, nothing else mo
   ]);
 });
 
-test("4: after a failed first load, a saved command does not wipe the server's list", async () => {
+// Rewritten in fix round 3: a list change is not taken while the owner is
+// unknown; once the page has reached the server, a save keeps the server's list.
+test("4: after a failed first load a saved command is not taken; after the background retry it keeps the server's list", async () => {
   const server = createSyncServer();
   server.settingsOf("ann")["palette.savedCommands"] = [cmd("old1"), cmd("old2")];
-  const t = syncTab(server, "ann");
+  const scheduler = createRecordingScheduler();
+  const t = syncTab(server, "ann", { scheduler });
   server.down = true;
   await t.store.load();
   expect(t.commands.list()).toEqual([]);
+  expect(listsWritable(t.store)).toBe(false);
+  t.commands.save("lost", "run lost");
+  expect(t.commands.list()).toEqual([]);
   server.down = false;
+  await scheduler.runNextRetry();
+  expect(listsWritable(t.store)).toBe(true);
+  expect(names(t.commands.list())).toEqual(["old1", "old2"]);
   t.commands.save("new", "run new");
   await t.store.flush();
   expect(names(server.settingsOf("ann")["palette.savedCommands"])).toEqual(["new", "old1", "old2"]);
@@ -473,18 +545,21 @@ test("5: recent folders from two tabs at the cap keep both new folders; a folder
   expect(server.settingsOf("ann")["workspace.recentFolders"].map((e) => e.cwd)).toEqual(["/f0", "/c"]);
 });
 
-test("6: a write made before load() finishes is kept and wipes nothing", async () => {
+// Rewritten in fix round 3: before the load has answered, the owner is
+// unknown, so the write is not taken; after it, writes are.
+test("6: a list write made before load() answers is not taken and wipes nothing", async () => {
   const server = createSyncServer();
   server.settingsOf("ann")["palette.savedCommands"] = [cmd("old")];
   const t = syncTab(server, "ann");
   const held = server.holdNextGet();
   const loading = t.store.load();
-  expect(t.commands.save("early", "run early")).toBe(true);
+  t.commands.save("early", "run early");
   held.resolve();
   await loading;
-  expect(names(t.commands.list())).toEqual(["early", "old"]);
+  expect(names(t.commands.list())).toEqual(["old"]);
+  t.commands.save("later", "run later");
   await t.store.flush();
-  expect(names(server.settingsOf("ann")["palette.savedCommands"])).toEqual(["early", "old"]);
+  expect(names(server.settingsOf("ann")["palette.savedCommands"])).toEqual(["later", "old"]);
 });
 
 test("7: when the flush cannot read the server first, nothing is sent; the next flush sends the change on the fresh list", async () => {
@@ -711,4 +786,240 @@ test("the import keeps aside and counts the saved commands it could not import",
   const aside = JSON.parse(browser.getItem("deckterm-saved-commands.not-imported.v1"));
   expect(aside.map((entry) => entry.name).sort()).toEqual(["long", "n".repeat(121), "zz-cut"].sort());
   expect(browser.getItem("deckterm-saved-commands")).toBeNull();
+});
+
+// ── Fix round 3: one generation of list changes, the owner on every answer ──
+// Each test replays one sequence of the outside re-check of round 2.
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+test("R1: a refresh that answers for a person sets the owner; a later write after another sign-in stops the tab", async () => {
+  const server = createSyncServer();
+  let signedIn = "ann";
+  const t = syncTab(server, "ann", { whoFn: () => signedIn });
+  server.down = true;
+  await t.store.load();
+  server.down = false;
+  await t.store.refresh("attention.seen", (local, remote) => ({ ...(remote || {}), ...(local || {}) }));
+  expect(t.store.owner).toBe("tag-ann");
+  signedIn = "ben";
+  t.store.set("attention.seen", { a: 1 });
+  const error = await t.store.flush().then(() => null, (e) => e);
+  expect(error?.code).toBe("settings_owner_changed");
+  expect(server.settingsOf("ben")).toEqual({});
+});
+
+test("R1b: refresh on a stopped store returns the cached value and asks nothing", async () => {
+  const server = createSyncServer();
+  server.settingsOf("ann")["dock.height"] = 7;
+  let signedIn = "ann";
+  const t = syncTab(server, "ann", { whoFn: () => signedIn });
+  await t.store.load();
+  signedIn = "ben";
+  await t.store.load();
+  expect(t.store.ownerChanged).toBe(true);
+  server.requests.length = 0;
+  expect(await t.store.refresh("dock.height")).toBe(7);
+  expect(server.requests).toEqual([]);
+});
+
+test("R3: after a failed first load, a refused read and another sign-in, nothing of the first person reaches the second", async () => {
+  const server = createSyncServer();
+  let signedIn = "ann";
+  const t = syncTab(server, "ann", { whoFn: () => signedIn });
+  server.down = true;
+  await t.store.load();
+  server.down = false;
+  t.commands.save("ann-secret", "echo ann");
+  server.refuseNextGet(401);
+  await t.store.flush().catch(() => {});
+  signedIn = "ben";
+  await t.store.flush().catch(() => {});
+  expect(server.settingsOf("ben")["palette.savedCommands"]).toBeUndefined();
+});
+
+test("B: a 401 or 403 on the flush's read, on a PUT or on refresh drops the queued list change", async () => {
+  for (const where of ["read", "put", "refresh"]) {
+    for (const status of [401, 403]) {
+      const server = createSyncServer();
+      server.settingsOf("ann")["palette.savedCommands"] = [cmd("X")];
+      const t = syncTab(server, "ann");
+      await t.store.load();
+      t.commands.save("Y", "run Y");
+      if (where === "read") server.refuseNextGet(status);
+      if (where === "put") server.refuseNextPut(status);
+      if (where === "refresh") {
+        server.refuseNextGet(status);
+        await t.store.refresh("dock.height");
+      } else {
+        await expect(t.store.flush()).rejects.toThrow();
+      }
+      expect(names(t.commands.list())).toEqual([]);
+      await t.store.flush().catch(() => {});
+      expect(names(server.settingsOf("ann")["palette.savedCommands"])).toEqual(["X"]);
+    }
+  }
+});
+
+test("C: while the owner is unknown a list change is refused: nothing queued, nothing cached", async () => {
+  const server = createSyncServer();
+  const t = syncTab(server, "ann");
+  server.down = true;
+  await t.store.load();
+  server.down = false;
+  expect(t.store.owner).toBeNull();
+  expect(listsWritable(t.store)).toBe(false);
+  expect(t.store.setRebased("palette.savedCommands", [cmd("a")], (list) => list)).toBe(false);
+  expect(t.store.set("workspace.recentFolders", [folder("/a", 1)])).toBe(false);
+  expect(t.store.get("palette.savedCommands")).toBeUndefined();
+  expect(t.store.get("workspace.recentFolders")).toBeUndefined();
+  expect(t.store.set("dock.height", 3)).toBe(true);
+  server.requests.length = 0;
+  await t.store.flush();
+  expect(server.settingsOf("ann")).toEqual({ "dock.height": 3 });
+});
+
+test("C: after a first load without an answer the store retries at 5, 15, 30 then 60 seconds, ten times at most", async () => {
+  const server = createSyncServer();
+  const scheduler = createRecordingScheduler();
+  const t = syncTab(server, "ann", { scheduler });
+  server.down = true;
+  await t.store.load();
+  while (await scheduler.runNextRetry()) {}
+  expect(scheduler.retryDelays()).toEqual([5000, 15000, 30000, 60000, 60000, 60000, 60000, 60000, 60000, 60000]);
+  expect(t.store.owner).toBeNull();
+});
+
+test("C: a retry that succeeds takes only the two lists into the cache and checks the owner; a refused one stops the retries", async () => {
+  const server = createSyncServer();
+  server.settingsOf("ann")["palette.savedCommands"] = [cmd("old")];
+  server.settingsOf("ann")["dock.height"] = 1;
+  const scheduler = createRecordingScheduler();
+  const t = syncTab(server, "ann", { scheduler });
+  server.down = true;
+  await t.store.load();
+  t.store.set("dock.height", 5);
+  await scheduler.runNextRetry(); // still down
+  server.down = false;
+  await scheduler.runNextRetry();
+  expect(t.store.owner).toBe("tag-ann");
+  expect(names(t.commands.list())).toEqual(["old"]);
+  expect(t.store.get("dock.height")).toBe(5);
+  expect(scheduler.pendingRetry()).toBeNull();
+
+  const refusedScheduler = createRecordingScheduler();
+  const r = syncTab(server, "ann", { scheduler: refusedScheduler });
+  server.down = true;
+  await r.store.load();
+  server.down = false;
+  server.refuseNextGet(401);
+  await refusedScheduler.runNextRetry();
+  expect(refusedScheduler.pendingRetry()).toBeNull();
+  expect(r.store.owner).toBeNull();
+});
+
+test("D (new P1): a list change dropped by a refused load is never sent later as a whole list over another tab's change", async () => {
+  const server = createSyncServer();
+  server.settingsOf("ann")["palette.savedCommands"] = [cmd("X")];
+  const t = syncTab(server, "ann");
+  await t.store.load();
+  t.commands.save("Y", "run Y");
+  const held = server.holdNextPut();
+  const flushing = t.store.flush();
+  await held.arrived.promise; // the flush holds [X, Y] and its step
+  server.refuseNextGet(403);
+  await t.store.load(); // a concurrent load is refused: the list change is dropped
+  server.refuseNextPut(500);
+  held.gate.resolve(); // the held PUT fails
+  await flushing.catch(() => {});
+  server.settingsOf("ann")["palette.savedCommands"] = [cmd("X"), cmd("Z")]; // another tab saves
+  await t.store.flush().catch(() => {});
+  expect(names(server.settingsOf("ann")["palette.savedCommands"])).toEqual(["X", "Z"]);
+});
+
+test("D: a PUT that succeeds after the owner changed puts no list back into the cache", async () => {
+  const server = createSyncServer();
+  server.settingsOf("ann")["palette.savedCommands"] = [cmd("X")];
+  let signedIn = "ann";
+  const t = syncTab(server, "ann", { whoFn: () => signedIn });
+  await t.store.load();
+  t.commands.save("Y", "run Y");
+  const held = server.holdNextPutAnswer();
+  const flushing = t.store.flush();
+  await held.arrived.promise; // saved for ann, answer on its way
+  signedIn = "ben";
+  await t.store.load(); // answers for ben: the store stops
+  held.gate.resolve();
+  await flushing.catch(() => {});
+  await settle();
+  expect(t.store.get("palette.savedCommands")).toBeUndefined();
+});
+
+test("D: on a stopped store a list write changes only the cache and is never sent", async () => {
+  const server = createSyncServer();
+  let signedIn = "ann";
+  const t = syncTab(server, "ann", { whoFn: () => signedIn });
+  await t.store.load();
+  signedIn = "ben";
+  await t.store.load();
+  expect(t.store.setRebased("palette.savedCommands", [cmd("a")], (list) => list)).toBe(false);
+  expect(t.store.get("palette.savedCommands")).toEqual([cmd("a")]);
+  server.requests.length = 0;
+  await t.store.flush().catch(() => {});
+  expect(server.requests).toEqual([]);
+});
+
+test("E (point 5): while one person's import is being saved, a page of another person on the same browser imports nothing", async () => {
+  const server = createSyncServer();
+  const browser = createFakeStorage({
+    "deckterm-saved-commands": JSON.stringify([cmd("browser-cmd")]),
+  });
+  const ann = syncTab(server, "ann", { browser });
+  const ben = syncTab(server, "ben", { browser });
+  await ann.store.load();
+  await ben.store.load();
+  const held = server.holdNextPutAnswer();
+  const annImport = importBrowserListsOnce(browser, ann.store);
+  await held.arrived.promise; // saved for ann, the old key is not removed yet
+  const benResult = await importBrowserListsOnce(browser, ben.store);
+  expect(benResult.imported).toEqual([]);
+  expect(server.settingsOf("ben")["palette.savedCommands"]).toBeUndefined();
+  held.gate.resolve();
+  const annResult = await annImport;
+  expect(annResult.imported).toEqual(["deckterm-saved-commands"]);
+  expect(browser.getItem("deckterm-saved-commands")).toBeNull();
+  expect(browser.getItem(IMPORT_OWNER_KEY)).toBeNull();
+});
+
+test("E (point 6): when the kept-aside commands cannot be stored, the old key stays and nothing claims they were kept", async () => {
+  const server = createSyncServer();
+  const browser = createFakeStorage({
+    "deckterm-saved-commands": JSON.stringify([cmd("ok"), cmd("long", "x".repeat(2001))]),
+  });
+  const realSet = browser.setItem;
+  browser.setItem = (key, value) => {
+    if (key === "deckterm-saved-commands.not-imported.v1") throw new Error("quota");
+    return realSet(key, value);
+  };
+  const t = syncTab(server, "ann", { browser });
+  await t.store.load();
+  const result = await importBrowserListsOnce(browser, t.store);
+  expect(result.keptAside).toBe(false);
+  expect(browser.getItem("deckterm-saved-commands")).not.toBeNull();
+  expect(names(server.settingsOf("ann")["palette.savedCommands"])).toEqual(["ok"]);
+});
+
+test("E (point 6): a legacy command the bounds refuse is kept aside even when its name is already saved", async () => {
+  const server = createSyncServer();
+  server.settingsOf("ann")["palette.savedCommands"] = [cmd("deploy", "git push")];
+  const browser = createFakeStorage({
+    "deckterm-saved-commands": JSON.stringify([cmd("deploy", "y".repeat(2001))]),
+  });
+  const t = syncTab(server, "ann", { browser });
+  await t.store.load();
+  const result = await importBrowserListsOnce(browser, t.store);
+  expect(result.notImported).toBe(1);
+  expect(result.keptAside).toBe(true);
+  const aside = JSON.parse(browser.getItem("deckterm-saved-commands.not-imported.v1"));
+  expect(aside).toEqual([cmd("deploy", "y".repeat(2001))]);
 });
