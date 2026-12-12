@@ -1,14 +1,14 @@
 ---
 status: active
 updated: 2026-12-12
-next: (1) read the three agents' reports as they end (Running jobs), one Codex review for the two limits slices together; (2) look slices 7 and 8 after the owner's clicks; (3) takes lapse 01:03 UTC (13 Dec): re-take the three before 00:55; listener deadline 20:30 UTC: restart it then; (4) the queue.
+next: (1) brief and start the next slices (queue item 1), the isolated pipe-log trim first; (2) look slices 7 and 8 after the owner's clicks; (3) takes lapse 01:03 UTC (13 Dec): re-take the three before 00:55; (4) tell the owner at the next promotion talk: GitHub's two security switches, the default limits.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (12 Dec 2026, 19:00 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `4e1f96f` (production since 11:46 UTC). Phase 2: `dev` = `a81572e` (tree M landed 18:02 UTC, tree N with the page speed-up 18:26 and its fix 18:53 UTC; evidence in the log below the card).
+**Status (12 Dec 2026, 20:30 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `4e1f96f` (production since 11:46 UTC). Phase 2: `dev` = `9f9b51f` (tree O landed 20:19 UTC: S10, M7, S11, S12, M8 and the restore on a clean machine; before it trees M and N; evidence in the log below the card).
 
 ## Goal in the owner's words (each with its check)
 
@@ -18,12 +18,12 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 | --- | --- |
 | "audit a da navrhy na opravy, refaktory, zrychleni, optimalizace, zlepseni ux a nove funkce", "herdr ... nebo jeste T3 code" | Met by the report. |
 | "minimalne lepsi instalaci na novy server" | On `dev`: one command, also with company sign-in (CI's two clean-machine jobs). Open: a published release. |
-| "dotahnout tu multiuserovost" | M1 to M13 of part (c). Left: M6 to M9, M11. |
-| "zabezpecovaci vrstvu" | S1 to S12 of part (d), each with tests and one Codex review. Left: S10, S11, S12. |
-| "ve firme na novem AI serveru ... maturitni a hodny enterprisu" | The pilot bar of part (e). Left: limits per person, one restore on a clean machine. |
+| "dotahnout tu multiuserovost" | M1 to M13 of part (c). Left: M6, M11, and M8's follow-up (M8b). |
+| "zabezpecovaci vrstvu" | S1 to S12 of part (d) are on `dev`, each with tests and one Codex review. Left: the pipe-log bound under isolation (a helper command), clipboard writes from a terminal (S12b). |
+| "ve firme na novem AI serveru ... maturitni a hodny enterprisu" | The pilot bar of part (e): limits per person and one restore on a clean machine are on `dev` (CI proves both). Left: the pipe-log bound under isolation, which the company server runs with. |
 | "polish, vic moderni iface, lepsi ux, logo, nejaky motions prvky" | Logo and look slices 2 to 6 on `dev`. Each change goes to him as a picture and lands after his click. |
 | "longterm session co to vypiluje na neco, co byste chteli i vy na serveru" | This operator works the queue below. |
-| 12 Dec 00:06 UTC: "Myslim ze se interne domluvim na B (pokud to bude safe) Ale at jsem schopen rychle reagovat" (B = Microsoft Entra application proxy) | Plan on `dev` (`docs/plans/2026-12-12-company-server-exposure-design.md`). Open: the company's test; the client address behind the proxy. |
+| 12 Dec 00:06 UTC: "Myslim ze se interne domluvim na B (pokud to bude safe) Ale at jsem schopen rychle reagovat" (B = Microsoft Entra application proxy) | Plan on `dev` (`docs/plans/`, company-server-exposure). Open: the company's test; the client address behind the proxy. |
 
 ## Constraints in force (authority: launch prompt of 11 Dec 2026 unless named)
 
@@ -45,9 +45,9 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 Audit folder (briefs, reports, Codex outputs, pictures, rulings): `~/.local/state/deckterm-operator/2026-12-11-audit/`.
 
 - Listener: background task, deadline 20:30 UTC (re-take); restart after every event with `listener.cmd`; it ends at once while an approved proposal is not taken.
-- Three agents (Opus, high; trees from `dev` `a81572e` under `deckterm_wt/`; each ends with a report in the audit folder and commits nothing): `limits-s11` (`feature/limits-s11-runaway`, brief `_brief-limits-s11.md`: output files bounded, server-wide and per-person terminal caps, a tmux server that does not answer, a slow client; port 4291), `limits-m7` (`feature/limits-m7-per-person`, `_brief-limits-m7.md`: CPU, memory and process limits per person through the root helper's systemd scope; its new isolation cases are unproven until CI), `restore-r2` (`feature/restore-r2-clean-machine`, `_brief-restore-r2.md`: one restore on a clean machine proven by CI). When one ends: read report and diff, run its tests alone, commit, CI as a `chore/*-check` branch (the CI-only cases), one Codex review for the two limits slices together (security code; text only), then a landing tree by the recipe below the card.
+- Nothing builds right now. Tree O is on `dev` (log below the card; rulings and the Codex review with its re-check: `rulings-tree-o.md`, `codex-tree-o-*.txt` in the audit folder). Old trees under `deckterm_wt/` stay.
 - Look: slice 7 `c5d4a79` and slice 8 (`270ac5c` headings, `b9f45e6` states) on `feature/look-s08-states`; both wait for the owner.
-- Automatic relaunch (`operator-reload`, opted in): hold until 03:03 UTC (13 Dec) while agents run (`operator-reload hold --name deckterm-operator --hours <N> --why "<reason>"`); `release` when idle.
+- Automatic relaunch (`operator-reload`, opted in): hold until 03:03 UTC (13 Dec) while work runs (`operator-reload hold --name deckterm-operator --hours <N> --why "<reason>"`); `release` when idle.
 - Proposals taken by me (three): `own-look-direction`, `needs-you-card`, `agent-reports-own-status`.
 ## Open owner questions
 
@@ -57,13 +57,13 @@ Open: 4f99217f (look slice 8, 17:02 UTC, `pictures-look-s08.png`; go recommended
 
 ## Queue
 
-1. Pilot bar left: limits per person (S11, M7) and one restore on a clean machine (all three run); then M6, M8, M9, S10, S12.
+1. Next slices, each with a brief, tests and (security) one Codex review: (a) a helper command that trims a person's pipe log under isolation (pilot bar); (b) M6 (one identity key for per-user data); (c) M11 (a document for the server's admin); (d) M8b (Open Setup only for administrators, the socket overlay's reason); (e) S12b (clipboard writes from a terminal).
 2. Approved features: `agent-reports-own-status`, `needs-you-card` (picture first); look slice 9.
 3. Security leftovers and older lists: below the card ("Carried items").
 
 ## While waiting
 
-- Write the briefs for M6, M8, M9, S10 and S12 (small slices), and for `agent-reports-own-status`.
+- Write the briefs for M6 and for `agent-reports-own-status` (after `untrusted-s12`).
 
 ## Command recipes
 
@@ -94,6 +94,8 @@ Security leftovers (queue item 3): git read routes inside the granted folder; th
 
 **Owner-side steps.** He has `sudo ~/.local/bin/deckterm-remove-test-install` (12:09 UTC); once `id -u dtbroker1` no longer answers: unit gate, delete memory note `ovh-old-broker-fixture` and the script. Promotion: he runs `~/.local/bin/deckterm-deploy-keys copy` before, `finish` after; ask about requiring `isolation-e2e` on `main`. Tell him about `DECKTERM_TRUSTED_TEAM=1`; after a promotion paste one image live and confirm a WebSocket attach in the production journal; with isolation on the root helper must be installed again.
 
+
+- **12 Dec 2026, 20:30 UTC. Tree O on `dev` (`9f9b51f`): limits, untrusted output, plain refusals, restore on a clean machine, third-party inventory.** Six slices (S10 `b39116c`, M7 `e865cf0`, S11 `826119a` + `6055783`, S12 `be29fa1`, M8 `6b72e45`, restore R2 `153ddf7`) merged as `integration/2026-12-12-o`. The gate's first run found one stale pin (the failure-log list named a variable S11 renamed). ONE Codex review of the merged security code (text only, 114 KB): 7 points marked P1 and 8 P2; each checked in the code, nine led to a change, six were rejected with evidence; the one re-check closed four P1s, one more was fixed after it (the staged database's fingerprint), two stay open by ruling (no pipe-log trim under isolation yet: next slice and pilot bar; the restore moves the fresh folder before staging: backlog, nothing is lost). All of it: `rulings-tree-o.md`. Checks on the tip `9f9b51f`: gate 65 calls each "0 fail", 4,472 tests; CI run 49020064716 all six jobs green (unit 4,498 pass and 7 long-standing skips; two-accounts suite 85 of 85 with both per-person-limit cases by name; clean-machine install 21, with sign-in 21, restore 16 of 16 in 0.3 s; browser smoke 32); a headless browser on a private instance (`<scratch>/o-run.sh <tree>`: no page error, the refusal sentences, the third terminal over a cap of 2 refused in words, an unset server-wide cap reads 40, port badge 0.2 s, a 3 MB burst keeps the socket); the two API probes; trial start; settings check on dev's real values (6 of 38 set, 0 problems; dev sets the server-wide cap itself, so the new default changes nothing there). Fast-forward and restart at 20:19 UTC, journal clean, probes equal before and after, pushed. Then 132 browser cases on dev, all passed (29 spec files: terminals, reconnects, files, Trash, search, git, tasks, agents, settings, onboarding). Decided without the owner (tier 2, to report): server-wide terminal default 40 for new installs; M7's default percentages; M8's sentence for a refused session. Owner-side at the next promotion: switch on GitHub's private vulnerability reporting and Dependabot alerts.
 
 - **12 Dec 2026, 19:00 UTC. Tree N on `dev` (`a81572e`): the page asks the server far less often (speed R3, approved `speed-polling`).** `a46ac74` landed as `f927cd0` at 18:26 UTC (gate 64 calls, 4,322 tests; CI five jobs green). The e2e run on dev then failed one case, a real defect: the page spent its one output refresh per 5 s on typing echo, so the port badge of a just-started command came up to 5 s late. Fix `da696b5` (a submitted line opens a 3 s window in which its answer refreshes the list once quiet, plus one follow-up 2.5 s after the submit), failing tests first, proven in a headless browser on a private instance (`<scratch>/tab-run.sh <tree>`: port badge 1.5 s before, 0.3 s after), landed as `a81572e` at 18:53 UTC (gate 64 calls, 4,332 tests; CI five jobs green on the tip; 95 browser cases on dev, the failed one included). `upkeep done` + `announce`: `speed-polling`. Lesson: the smoke job in CI does not run `workspace-signals`; a change to when the page polls needs that spec before landing, and it can only run against 4174, so a headless probe on a private instance is the check before the gate. Left open by the agent's `escalate`: the 10,000-line capture per live terminal per poll (needs tests of the prefix comparison first). Checked after the advisor asked: under per-user isolation the early read after output is also a direct, bounded file read by the server (`readPipeDelta` in `backend/services/brokered-tmux-backend.ts`: O_NOFOLLOW, owner and link check), no helper call. The load numbers were measured before the fix; the fix adds at most two list requests per submitted line and none in the unattended scenes. The `limits-s11` agent got three corrections at 19:03 UTC (per-person cap default stays 10 and a per-person cap above the server-wide one is a warning, never a refused start; the isolated output file is read directly, not through the helper; the trim must be proven with a writer appending during it).
 
