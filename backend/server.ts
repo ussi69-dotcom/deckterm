@@ -6077,8 +6077,17 @@ const AUDIT_UNAVAILABLE_SENTENCE =
   "The change was not made because it could not be recorded. Try again.";
 
 type PanelChange =
-  | { ok: true; failed: () => void }
+  | { ok: true; failed: () => Promise<void> }
   | { ok: false; response: Response };
+
+// The `change_failed` row is tried this many times, this far apart (the first
+// try at once), before the failure is only logged. Tests shorten the wait.
+const CHANGE_FAILED_TRIES = 5;
+let changeFailedRetryMs = 200;
+/** For tests: the wait between two tries of a `change_failed` row. */
+export function setChangeFailedRetryMsForTests(ms: number): void {
+  changeFailedRetryMs = ms;
+}
 
 /**
  * Audit S5: the row for a change a person makes through the Files or Git
@@ -6088,9 +6097,10 @@ type PanelChange =
  * - The row cannot be written (a locked or broken database, or data outside
  *   the fixed vocabulary): the change is not made, and the caller answers the
  *   503 `audit_unavailable` this returns.
- * - The change then fails: the caller calls `failed()`, which writes a second
- *   row for the same action with the reason `change_failed`. If that write
- *   fails too it is logged, and the route answers the change's own error.
+ * - The change then fails: the caller awaits `failed()`, which writes a
+ *   second row for the same action with the reason `change_failed`, trying
+ *   up to five times 200 ms apart. If every try fails it is logged, and the
+ *   route answers the change's own error.
  *
  * So a `change` row with no `change_failed` row after it means the change
  * was made, or the server stopped in the middle of it.
@@ -6132,12 +6142,23 @@ async function beginPanelChange(
     writeAuditEvent(state.db, { ...row, reason: "change" });
     return {
       ok: true,
-      failed: () => {
-        try {
-          writeAuditEvent(state.db, { ...row, reason: "change_failed" });
-        } catch (err) {
-          console.error(`[audit] could not record that ${action} failed:`, err);
+      // Tried up to CHANGE_FAILED_TRIES times (a database locked for a
+      // moment), awaited by the route before it answers.
+      failed: async () => {
+        let lastError: unknown = null;
+        for (let attempt = 1; attempt <= CHANGE_FAILED_TRIES; attempt++) {
+          try {
+            writeAuditEvent(state.db, { ...row, reason: "change_failed" });
+            return;
+          } catch (err) {
+            lastError = err;
+            if (attempt < CHANGE_FAILED_TRIES) await sleep(changeFailedRetryMs);
+          }
         }
+        console.error(
+          `[audit] could not record that ${action} failed after ${CHANGE_FAILED_TRIES} tries:`,
+          lastError,
+        );
       },
     };
   } catch (err) {
@@ -14540,7 +14561,7 @@ export function createWebApp(
 
       return c.json({ ok: true, path: destDisplay });
     } catch (err) {
-      if (uploadChange?.ok) uploadChange.failed();
+      if (uploadChange?.ok) await uploadChange.failed();
       debug(`Upload error:`, err);
       if (err instanceof FsExecError)
         return fsErrorResponse(c, err, "Failed to upload file");
@@ -14576,7 +14597,7 @@ export function createWebApp(
       await fx.mkdir(scoped.root, scoped.relPath);
       return c.json({ ok: true, path: dirDisplay });
     } catch (err: unknown) {
-      mkdirChange.failed();
+      await mkdirChange.failed();
       const error = err as { code?: string };
       if (
         error.code === "EEXIST" ||
@@ -14812,7 +14833,7 @@ export function createWebApp(
       await fx.rename(scopedFrom.root, scopedFrom.relPath, scopedTo.relPath);
       return c.json({ ok: true });
     } catch (err) {
-      if (renameChange?.ok) renameChange.failed();
+      if (renameChange?.ok) await renameChange.failed();
       if (err instanceof FsExecError && err.code === "exists")
         return c.json({ error: RENAME_EXISTS_MESSAGE, reason: "exists" }, 409);
       if (err instanceof FsExecError)
@@ -15698,7 +15719,7 @@ export function createWebApp(
     try {
       const result = await stagePathsInternal(g.git, paths, seen.top);
       if (!result.ok) {
-        stageChange.failed();
+        await stageChange.failed();
         if ("refused" in result) {
           return gitTopRefusal(c, "Git add failed", result.refused);
         }
@@ -15709,7 +15730,7 @@ export function createWebApp(
       }
       return c.json({ ok: true });
     } catch (err) {
-      stageChange.failed();
+      await stageChange.failed();
       return c.json({ error: "Git add failed", message: String(err) }, 400);
     }
   });
@@ -15848,7 +15869,7 @@ export function createWebApp(
         ...paths,
       ]);
       if (!result.ok) {
-        unstageChange.failed();
+        await unstageChange.failed();
         return c.json(
           { error: "Git restore failed", message: result.stderr.trim() },
           400,
@@ -15856,7 +15877,7 @@ export function createWebApp(
       }
       return c.json({ ok: true });
     } catch (err) {
-      if (unstageChange?.ok) unstageChange.failed();
+      if (unstageChange?.ok) await unstageChange.failed();
       return c.json({ error: "Git restore failed", message: String(err) }, 400);
     }
   });
@@ -15887,7 +15908,7 @@ export function createWebApp(
       const result = await runGit(g.git, args);
 
       if (!result.ok) {
-        commitChange.failed();
+        await commitChange.failed();
         // git reports the common failure ("nothing to commit") on stdout, not
         // stderr — fall back to stdout so the panel shows a real reason instead
         // of an empty "Commit failed:" line.
@@ -15898,7 +15919,7 @@ export function createWebApp(
 
       return c.json({ ok: true, output: result.output });
     } catch (err) {
-      commitChange.failed();
+      await commitChange.failed();
       return c.json({ error: "Git commit failed", message: String(err) }, 400);
     }
   });
@@ -16109,13 +16130,13 @@ export function createWebApp(
       ]);
 
       if (exitCode !== 0) {
-        checkoutChange.failed();
+        await checkoutChange.failed();
         return c.json({ error: "Checkout failed", message: stderr }, 400);
       }
 
       return c.json({ success: true, branch });
     } catch (err) {
-      checkoutChange.failed();
+      await checkoutChange.failed();
       return c.json(
         { error: "Git checkout failed", message: String(err) },
         400,
@@ -16154,11 +16175,11 @@ export function createWebApp(
     try {
       result = await runGit(g.git, args);
     } catch (err) {
-      branchChange.failed();
+      await branchChange.failed();
       throw err;
     }
     if (!result.ok) {
-      branchChange.failed();
+      await branchChange.failed();
       const reason =
         result.stderr.trim() || result.output.trim() || "git branch failed";
       return c.json({ error: "Git branch failed", message: reason }, 400);
@@ -16228,11 +16249,11 @@ export function createWebApp(
     try {
       result = await runGit(g.git, args);
     } catch (err) {
-      stashChange.failed();
+      await stashChange.failed();
       throw err;
     }
     if (!result.ok) {
-      stashChange.failed();
+      await stashChange.failed();
       const reason =
         result.stderr.trim() || result.output.trim() || "git stash failed";
       return c.json({ error: "Git stash failed", message: reason }, 400);
@@ -16309,7 +16330,7 @@ export function createWebApp(
           ...tracked,
         ]);
         if (!res.ok) {
-          discardChange.failed();
+          await discardChange.failed();
           return c.json(
             { error: "Git restore failed", message: res.stderr.trim() },
             400,
@@ -16319,7 +16340,7 @@ export function createWebApp(
       if (untracked.length > 0) {
         const res = await runGit(g.git, ["clean", "-f", "--", ...untracked]);
         if (!res.ok) {
-          discardChange.failed();
+          await discardChange.failed();
           return c.json(
             { error: "Git clean failed", message: res.stderr.trim() },
             400,
@@ -16327,7 +16348,7 @@ export function createWebApp(
         }
       }
     } catch (err) {
-      discardChange.failed();
+      await discardChange.failed();
       throw err;
     }
     return c.json({ ok: true, discarded: { tracked, untracked } });
@@ -16400,11 +16421,11 @@ export function createWebApp(
       try {
         result = await runGit(g.git, args, 30000);
       } catch (err) {
-        networkChange.failed();
+        await networkChange.failed();
         throw err;
       }
       if (!result.ok) {
-        networkChange.failed();
+        await networkChange.failed();
         const reason =
           result.stderr.trim() || result.output.trim() || `git ${op} failed`;
         return c.json({ error: `Git ${op} failed`, message: reason }, 400);

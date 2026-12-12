@@ -924,3 +924,77 @@ test("the listing answers Cache-Control: no-store", async () => {
   expect(res.status).toBe(200);
   expect(res.headers.get("cache-control") || "").toContain("no-store");
 });
+
+// ---------------------------------------------------------------------------
+// Fix round 2: the change_failed row is tried five times
+// ---------------------------------------------------------------------------
+
+// Counts each try of a change_failed row and refuses the first `refusals`
+// of them. RAISE(FAIL) keeps the count the trigger wrote before it refused.
+function refuseChangeFailedRows(refusals: number) {
+  withDb((db) => {
+    db.run("CREATE TABLE IF NOT EXISTS audit_s5_tries (n INTEGER NOT NULL)");
+    db.run("DELETE FROM audit_s5_tries");
+    db.run("INSERT INTO audit_s5_tries (n) VALUES (0)");
+    db.run(`CREATE TRIGGER audit_s5_refuse_failed BEFORE INSERT ON audit_events
+             WHEN NEW.reason = 'change_failed'
+             BEGIN
+               UPDATE audit_s5_tries SET n = n + 1;
+               SELECT RAISE(FAIL, 'database is locked')
+                 WHERE (SELECT n FROM audit_s5_tries) <= ${refusals};
+             END`);
+  });
+}
+function allowChangeFailedRows(): number {
+  return withDb((db) => {
+    const tries = (db.query("SELECT n FROM audit_s5_tries").get() as { n: number }).n;
+    db.run("DROP TRIGGER IF EXISTS audit_s5_refuse_failed");
+    db.run("DROP TABLE IF EXISTS audit_s5_tries");
+    return tries;
+  });
+}
+
+test("a change_failed row refused twice is written on the third try, before the route answers", async () => {
+  (await import("./server")).setChangeFailedRetryMsForTests?.(5);
+  const before = auditRows("action = ?", "git.commit").length;
+  refuseChangeFailedRows(2);
+  let tries = 0;
+  try {
+    const res = await post("/api/git/commit", { cwd: repo, message: "nothing staged" });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as any).error).toBe("Commit failed");
+  } finally {
+    tries = allowChangeFailedRows();
+  }
+  expect(tries).toBe(3);
+  const rows = auditRows("action = ?", "git.commit");
+  expect(rows.length).toBe(before + 2);
+  expect(rows.slice(-2).map((r) => r.reason)).toEqual(["change", "change_failed"]);
+});
+
+test("a change_failed row refused every time: the route answers the change's own error, no failure row, and one log line after 5 tries", async () => {
+  (await import("./server")).setChangeFailedRetryMsForTests?.(5);
+  const before = auditRows("action = ?", "git.checkout").length;
+  const logged: string[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map(String).join(" "));
+  };
+  refuseChangeFailedRows(1000);
+  let tries = 0;
+  try {
+    const res = await post("/api/git/checkout", { cwd: repo, branch: "no-such-branch-2" });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as any).error).toBe("Checkout failed");
+  } finally {
+    tries = allowChangeFailedRows();
+    console.error = originalError;
+  }
+  expect(tries).toBe(5);
+  const rows = auditRows("action = ?", "git.checkout");
+  expect(rows.length).toBe(before + 1);
+  expect(rows.at(-1)!.reason).toBe("change");
+  const lines = logged.filter((line) => line.startsWith("[audit] could not record that"));
+  expect(lines.length).toBe(1);
+  expect(lines[0]).toStartWith("[audit] could not record that git.checkout failed after 5 tries:");
+});

@@ -109,8 +109,10 @@ and the git actions commit, checkout, stash and discard; the brief asked to chec
 the row cannot be written, the change is not made and the route answers `503`,
 `audit_unavailable`, "The change was not made because it could not be recorded. Try again."
 Its reason is `change` (the page shows "Change made"). If the change then fails, a second row
-for the same action and data follows with the reason `change_failed` ("Change failed"); if that
-row cannot be written, the server logs it and the route answers the change's own error. A
+for the same action and data follows with the reason `change_failed` ("Change failed"). The route
+awaits it, trying up to five times 200 ms apart (the first try at once); if every try fails, the
+server logs `[audit] could not record that <action> failed after 5 tries` and the route answers
+the change's own error (fix round 2). A
 `change` row with no `change_failed` row after it therefore means the change was made, or the
 server stopped in the middle of it, which the trail cannot tell apart. (The first version wrote
 one row after a success; when that write failed the change stayed and the trail had no row.)
@@ -137,6 +139,11 @@ is treated like a row that cannot be written (the change is not made).
 - Export cost: exports are limited to one per person and two at once, but each still reads the
   table on the request's own thread and sorts it without an index. No worker thread and no index
   in this slice; both are left for later (the index can only come with a new table, part 3).
+- A missing failure row: when the database cannot be written for about a second right after a
+  change failed, the `change_failed` row is missing and the lone `change` row over-states what
+  happened; the journal has `[audit] could not record that <action> failed after 5 tries`. The
+  trail errs on the side of showing a change that was not made, never on the side of hiding one
+  that was. A durable retry (a queue kept outside the database) was not built.
 - Rows deleted while an export streams (only the retention clean-up of part 2 would delete
   audit rows) would make the file shorter than its `X-DeckTerm-Audit-Rows` header says.
 - Cursor and stored times: every audit row is written by `writeAuditEvent`, the one

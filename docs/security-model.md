@@ -230,8 +230,9 @@ written; never a path, a file's content, a commit message, a branch or remote na
 database), the change is not made and the request is answered 503 `audit_unavailable`: "The
 change was not made because it could not be recorded. Try again." Its reason is `change`
 (shown as "Change made"). If the change then fails, a second row for the same action with the
-reason `change_failed` ("Change failed") follows it; if that second row cannot be written, the
-server logs it and answers the change's own error. So a `change` row without a
+reason `change_failed` ("Change failed") follows it, tried up to five times 200 ms apart; if
+every try fails, the server logs `[audit] could not record that <action> failed after 5 tries`
+and answers the change's own error. So a `change` row without a
 `change_failed` row after it means the change was made (see §7.3 for the one case it cannot
 tell).
 
@@ -271,6 +272,11 @@ in it.
   change. When the change fails, a `change_failed` row follows; when the server stops in the
   middle of a change (a crash, a kill), neither the outcome nor a `change_failed` row is
   recorded, so a lone `change` row means "made, or interrupted".
+- **A failure row can be missing.** When the database cannot be written for about a second right
+  after a change failed (five tries, 200 ms apart), the `change_failed` row is missing, the lone
+  `change` row over-states what happened, and the service's journal has the line
+  `[audit] could not record that <action> failed after 5 tries`. The trail errs on the side of
+  showing a change that was not made, never on the side of hiding one that was.
 
 ## 8. Residual risks and honest limitations
 
