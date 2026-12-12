@@ -223,7 +223,7 @@ export class Harness {
       DECKTERM_MIN_UID: "1000",
       DECKTERM_OS_USERS_GROUP: "deckterm-users",
     };
-    const modeEnv =
+    const modeEnv: Record<string, string> =
       mode === "cf"
         ? {
             CF_ACCESS_REQUIRED: "1",

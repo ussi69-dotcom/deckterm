@@ -32,6 +32,7 @@ cd tests && PW_BASE_URL=http://localhost:4174 npx playwright test some.spec.ts
 ```
 
 - `bun x tsc --noEmit` is **green and a hard CI gate** (since 2026-07-02, Track A6a) — keep it green; tests remain the primary correctness gate.
+- That check reads `backend/` only; `bun run typecheck:scripts` (`tsc --noEmit -p tsconfig.scripts.json`) type-checks `scripts/` with the same strictness and is a second CI gate.
 - Tests that start a tmux server need a socket path under 100 characters: run them with a short `TMPDIR` (e.g. `mktemp -d /tmp/dk.XXXX`) when the working folder is deep.
 - `test:unit` lists every unit-test file explicitly. New `*.test.ts`/`*.test.js` must be added to that script in `package.json` or CI skips it. Foundation-bearing API tests (`foundation-c2`, `foundation-bootstrap`, `foundation-tunnel`) run as **separate chained `bun test` invocations** in that script because of the foundation-state singleton — keep that structure when adding similar tests.
 
