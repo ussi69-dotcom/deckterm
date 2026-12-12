@@ -569,3 +569,38 @@ Slices 1-5 are independent of 6-14 except that 3 needs 2's `tokenExpiresAt`, 5 b
   before the first tag: cut `1.0.0-rc.1` (changelog heading and version in one commit), promote, push the tag;
   check once that the repository lets Actions create releases and attestations; decide whether a tag run should also
   run the end-to-end jobs.
+- **Slice 13, 12 December 2026.** `scripts/upgrade.sh` moves a server that the installer set up to a published
+  release, and `scripts/rollback.sh` takes it back to a release it still has. The upgrade gets the archive and
+  `SHA256SUMS` (downloaded from the release page, or copied in with `--archive` and `--sums` on a server without
+  internet access) into a private folder, checks the checksum, checks the provenance attestation when the GitHub
+  command-line tool is installed and signed in to github.com (`--require-attestation` makes that mandatory), reads
+  every name in the archive before unpacking (regular files and folders inside the one top folder only, no empty,
+  "." or ".." part, no duplicate, `MANIFEST.sha256` present), unpacks into `incoming/<version>`, and hands over
+  to the driver of the release that is running, from that release's folder and with a clean environment, with
+  `REQUIRE_RELEASE_MANIFEST=1` and the SHA-256 of the manifest as it is in the checked archive. It only moves
+  forward: an installed or older release is refused with a pointer to the rollback. Both commands read the port,
+  the trial port and the unit from `install.json` through `scripts/install-record.ts`, which accepts only the
+  installer's own record and rewrites its version after a verified switch. Differences from the plan: that third
+  file; the record's version is updated; an older version is refused; and, decided for the owner, a failed
+  attestation check refuses also without `--require-attestation` (only a missing or signed-out tool is "not
+  checked"). One independent review (Codex, text only, together with isolation slice I11) and one re-check. Fixed:
+  "signed in" is decided by a login for github.com, because the tool's overall status also fails for a stale second
+  account and the check was then skipped although it could run (a tool too old for that question is asked for its
+  status on github.com); a folder name with a second slash at its end is refused; the unpacked copy is made
+  writable before it is removed, so an archive with a locked folder cannot block the next attempt; and the link to
+  the running release is read again right before the hand-over. Rejected, and the re-check agreed: `install.json`
+  reached through a linked parent folder (those folders belong to the account that runs the command and only it can
+  write them; the record itself is refused when it is a link). Left as a stated limit although the re-check called
+  it not fixed: between that last read and the driver taking the deploy lock, another upgrade or rollback by the
+  same account could still switch the release, and the older driver would run (closing the moment needs the lock to
+  be taken by the command and handed to the driver, a driver change). Checks: `scripts/upgrade.test.ts` 20 cases
+  with stand-ins; an end-to-end walk in a scratch home on the merged tree, with the real drivers: install 1.0.0, a
+  refused upgrade, a driver call with a wrong manifest SHA-256 (refused before anything was switched), an upgrade
+  to 1.0.1, a rollback to 1.0.0, each step checked against the link, the live health answer and the record. Known
+  limits: `SHA256SUMS` comes from the same page as the archive, so it shows that the file is complete, not who
+  built it (the attestation does; a company server should always pass `--require-attestation`); a server that
+  cannot reach GitHub checks the attestation on another machine and copies the files in; only GNU tar is
+  supported and a name that needs an escape is refused; the attestation flags have never run against a real
+  release, because none is published yet; a server installed before this slice has no upgrade command in its
+  running release and moves to one the way it was installed. For slice 14: the install guide should point to
+  section 8 of the runbook, and the layout in `deploy/README.md` should name `incoming/`.

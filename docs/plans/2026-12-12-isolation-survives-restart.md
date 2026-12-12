@@ -465,3 +465,65 @@ does not change, because it runs with isolation off.
   linked views still end on exit; the runtime sync still asks the shared server for pane details (slice I10). For
   slice I9: the new Alice-and-Bob case leaves one more active terminal of the first test person, and killing the
   attach client as root is an easy way to make the detached session the disable case needs.
+- **Slice I9, 12 December 2026.** Five cases for the Alice-and-Bob suite (the CI job that runs DeckTerm with per-user
+  isolation, real Unix accounts and root) cover what it skipped: an upload over the 2 MiB limit of isolation is
+  refused and writes nothing, and a small one lands as the person's own file; a deleted file goes to the person's own
+  Trash as their account and comes back on restore; another person cannot list, restore, purge or read that Trash;
+  disabling a person ends their attached and their detached session, closes their socket and stops their tmux server
+  while the other person's terminal keeps running; the per-person and the server-wide terminal caps hold with two
+  people, and an ended terminal frees its place. The harness gained `bootEnv` (extra settings for one start), which
+  the caps case sets and resets. No product code changed. The cases run only in CI.
+- **Slice I10, 12 December 2026.** Under isolation the runtime state of a terminal (the folder its shell is in,
+  whether a command or an agent runs, the screen the agent badge reads) is asked of the person's own tmux server
+  through that account's backend. Before, the shared server was asked and knew nothing, so such a terminal showed no
+  agent state and a stale folder. Everything that server answers is the person's claim and is treated so: the claimed
+  folder is kept apart (`reportedCwd`), only shown, never used for an access check, and only after the same sync
+  also got a usable screen capture; a folder that is not absolute, is longer than 4096 characters or holds a control
+  character (C0, DEL, C1) is ignored; the service account runs no git command in a claimed folder (the git detectors
+  are skipped for these terminals and rows); an attached operator session is not looked for; the process list is
+  read only when `/proc/<pane pid>` belongs to the person, and anything else reads as "cannot tell". Every answer of
+  the root helper has a byte limit (16 MiB for the history capture, 1 MiB for the visible screen, 256 KiB
+  otherwise); past it both reads stop at once, the helper gets SIGTERM and, two seconds later, SIGKILL, and a
+  timeout escalates the same way. The pace: one sync, which is three runs of the root helper, at most every 10
+  seconds while the terminal prints and every 60 seconds otherwise. With isolation off nothing changed. One
+  independent review (Codex, text only) and one re-check. Fixed after the review: the shown folder is written only
+  after a usable capture; C1 characters are refused; the restore path reads a pane process that is not the person's
+  as "cannot tell", like the sync; going over a limit stops both reads and ends the helper for certain; the limited
+  read keeps one buffer that doubles up to the limit; the visible-screen capture has its own smaller limit. Fixed
+  after the re-check, in a small follow-up with its own review (it rode with slice I11's): with a limit on one
+  stream only, both reads can still be stopped; a limited read that goes over cancels its own source, also when the
+  caller's callback throws; the limit test's cleanup ends only a process that still runs its stand-in. Worded: the
+  pace counts syncs, not helper runs. Rejected: the owner check of the pane process and the process list are read
+  at different moments, so a reused process id could put another account's process into the list (the re-check
+  disagreed without naming a wrong fact; what the list can add to a person's own terminal is an agent name, an agent
+  state and an agent session id, never a command line; reading the owner from the same process list is queued).
+  Checks: `brokered-runtime-sync` 11 cases, `broker-exec-limit` 11, `brokered-sync-pace` 6,
+  `brokered-tmux-backend` 30, and one Alice-and-Bob case in CI (a known agent command in the first person's shell
+  sets the running state, and her live folder follows her shell). Known limits: SIGKILL reaches the `sudo` process
+  only, so a helper child that ignored SIGTERM would stay until it ended by itself (the helper is the project's own
+  program and does not ignore it); the screen capture the agent badge's screen rules take is not paced by this
+  slice; the answers of the file helper and of the git helper have no byte limit yet; three helper runs per sync
+  show in the sudo log.
+- **Slice I11, 12 December 2026.** Under isolation a pasted image lands where the person's shell, and the agent in
+  it, can read it: `<home>/.deckterm-clipboard/`, written by the file helper as that person (folder 0700 when
+  DeckTerm creates it, file 0600, never replacing anything); nothing goes into the service's folder. Before anything
+  is written the route applies the gates of a file upload (a known, enabled person with an active Unix account link;
+  every refusal audited), and the account's home must be a registered root the person may use. Before this slice the
+  route had no access check at all. After a paste, the person's own images there that were older than an hour when
+  the folder was listed are removed as that person, at most 20 per paste, only names the route gives. A second,
+  separate fix rode along: with isolation off the route also had no check, so an identity that passed the edge but
+  was never invited, or was disabled, could write up to 10 MiB into the service's folder; it now needs the legacy
+  bypass (CI, tests, development), the edge-protected tunnel mode (where a disabled known person is still refused)
+  or a known, enabled person, and each refusal is audited. One independent review (Codex, text only, together with
+  installer slice 13) and one re-check. Fixed: the cleanup's name check allows at most six characters after the
+  time, as the route writes them. Rejected, and the re-check agreed: a person who swaps a file in their own
+  clipboard folder between the listing and the removal can lose that file (the folder is theirs, the removal runs as
+  them, nobody else's file is reachable). Checks: `foundation-clipboard-isolation` 16 cases (path and modes, every
+  helper call as the person, a planted link refused, each refusal with its audit row, isolation off for an
+  uninvited, a disabled and a known person, the tunnel mode, the legacy bypass) and one Alice-and-Bob case in CI
+  (her shell reads the file, his gets "Permission denied", the service's folder gains nothing). Known limits: the
+  transfer middleware in front of every `/api` route has read the request body (at most 10 MiB, one transfer per
+  person at a time) before any route check runs, so a refused caller can hold that much memory briefly; old images
+  are removed only at the next paste; the folder's mode is not tightened when the person made the folder
+  themselves; a disable that lands while a paste is in flight does not stop that paste; the 10 MiB limit stays
+  under isolation, where a file upload is capped at 2 MiB.

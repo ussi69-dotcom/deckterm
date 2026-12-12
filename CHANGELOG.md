@@ -23,6 +23,8 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 - A version tag can publish a release archive (`deckterm-<version>.tar.gz` with its packages, a checksum file and a build attestation). A server installs it without the package registry, and every file is checked against the archive's own list first. No release has been published yet.
 - `scripts/owner-transfer.ts` gives the owner role to another person (with company sign-in also to an Entra account not added yet) from the server while DeckTerm is stopped, ends every sign-in and records one audit row; the sign-in page now says when a setup token was used up without making an owner and that a restart of DeckTerm makes a new one.
 - Per-user isolation (each person's shells run as their own Unix account) gained a version check with its root helper, home folders that come back after a restart, ending all of a person's sessions when their access is taken away, and sessions that keep running across a restart of DeckTerm (each is given back only after its owner, account and tmux session are verified). A terminal whose server-side connection dies is connected again instead of being ended. It stays off unless a server turns it on.
+- With per-user isolation on, a terminal shows its agent state and the folder its shell is in, and a pasted image lands in a private folder of the person's own home (`.deckterm-clipboard`), where their shell and agent can read it.
+- `scripts/upgrade.sh <version>` upgrades a server set up by the installer to a published release after checking its checksum, its build attestation and every name in the archive, and `scripts/rollback.sh` goes back to a release that is still installed. Both read the port and the service from the install record.
 
 ### Changed
 
@@ -44,3 +46,4 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 - The setup answers no longer show folder paths to people who do not need them.
 - Names and terminal text in the Sessions sheet and the folder picker are always shown as text, never as page markup.
 - The deploy pipeline pins every third-party step and trusts only the server's stored host key; only `main` can deploy.
+- Pasting an image needs a known, enabled account. The paste route had no access check: someone who passed the edge sign-in but was never invited, or was disabled, could write files into the server's folder.

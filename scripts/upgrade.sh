@@ -304,13 +304,18 @@ say "Checked: the SHA-256 of $archive_name matches SHA256SUMS ($actual_sha)."
 
 # ── 3. Attestation ────────────────────────────────────────────────────────
 say "Step 3 of 6: checking the provenance attestation (which workflow built the archive)."
-# "Signed in" means gh holds a login for github.com. (gh auth status is not
-# asked: it also fails when some other account or host it knows is stale,
-# and the check would then be skipped although it could run.) With a login
-# the check always runs, and a failed check refuses.
+# "Signed in" means gh holds a login for github.com: "gh auth token" for that
+# host succeeds. (The overall "gh auth status" also fails when some other
+# account or host gh knows is stale, and the check would then be skipped
+# although it could run.) A gh too old to know "auth token" is asked for its
+# status on github.com instead. With a login the check always runs, and a
+# failed check refuses.
 gh_bin=$(command -v gh || true)
 gh_usable=0
-if [[ -n "$gh_bin" ]] && GH_PROMPT_DISABLED=1 "$gh_bin" auth token --hostname github.com >/dev/null 2>&1; then
+if [[ -n "$gh_bin" ]] && {
+  GH_PROMPT_DISABLED=1 "$gh_bin" auth token --hostname github.com >/dev/null 2>&1 ||
+    GH_PROMPT_DISABLED=1 "$gh_bin" auth status --hostname github.com >/dev/null 2>&1
+}; then
   gh_usable=1
 fi
 if (( gh_usable == 1 )); then

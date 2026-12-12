@@ -150,6 +150,8 @@ function sandbox(opts: { gh?: boolean } = {}) {
         "printf '%s\\n' \"$*\" >>\"$box/log/gh.log\"",
         // "auth token": a login for github.com exists. "auth status" also
         // fails when some other account gh knows is stale (gh-status-broken).
+        // An old gh does not know "auth token" (gh-old).
+        "if [[ \"$1 $2\" == \"auth token\" && -e \"$box/gh-old\" ]]; then echo 'unknown command \"token\" for \"gh auth\"' >&2; exit 1; fi",
         "if [[ \"$1 $2\" == \"auth token\" ]]; then [[ \"$3 $4\" == \"--hostname github.com\" && -e \"$box/gh-signed-in\" ]] && { echo not-a-real-token; exit 0; }; exit 1; fi",
         "if [[ \"$1 $2\" == \"auth status\" ]]; then [[ -e \"$box/gh-signed-in\" && ! -e \"$box/gh-status-broken\" ]] && exit 0; exit 1; fi",
         // A rollback by someone else while this command works (gh-moves-current).
@@ -410,6 +412,21 @@ describe("upgrade.sh", () => {
     expect(r.err).toContain("gh could not verify that deckterm-2.0.0.tar.gz was built by the release workflow");
     expect(readLog(p, "gh.log")).toContain("attestation verify");
     expect(r.all).not.toContain("not-a-real-token");
+    expect(snapshot(p)).toEqual(before);
+    expect(readLog(p, "driver.log")).toBe("");
+  });
+
+  test("a gh too old to know 'auth token' but signed in to github.com still gets the attestation checked", () => {
+    const p = sandbox({ gh: true });
+    writeFileSync(join(p.root, "gh-signed-in"), "");
+    writeFileSync(join(p.root, "gh-old"), "");
+    const a = makeArchive(p, "2.0.0");
+    const before = snapshot(p);
+    const r = run(p, UPGRADE, copyIn(p, a));
+    expect(r.code).toBe(1);
+    expect(r.out).not.toContain("Not checked");
+    expect(readLog(p, "gh.log")).toContain("auth status --hostname github.com");
+    expect(readLog(p, "gh.log")).toContain("attestation verify");
     expect(snapshot(p)).toEqual(before);
     expect(readLog(p, "driver.log")).toBe("");
   });
