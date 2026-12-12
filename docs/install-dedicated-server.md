@@ -17,7 +17,12 @@ need root are one short script an administrator runs once, the **root step**.
 ### What you need first
 
 - A Linux server with systemd (Ubuntu 24.04 is what DeckTerm is tested on), the
-  service account, and someone who can run one command as root.
+  service account, and someone who can run one command as root. When the
+  service account does not exist yet, that person makes it:
+
+  ```bash
+  sudo useradd --create-home --shell /bin/bash deckterm
+  ```
 - Bun, at exactly the version in the file `.bun-version`, installed as the
   service account in its home folder (`~/.bun`), because the service unit starts
   `~/.bun/bin/bun`. The documented command, for the version in `.bun-version`
@@ -28,7 +33,8 @@ need root are one short script an administrator runs once, the **root step**.
   ```
 
   The installer checks the version and prints this command when Bun is missing;
-  it never downloads or runs anything itself.
+  it never downloads or runs anything itself. Bun's install script needs
+  `unzip`; a minimal server may lack it (`sudo apt-get install -y unzip`).
 - For Cloudflare Access (the default): the Zero Trust team name, and the Access
   application's audience tag (Zero Trust > Access controls > Applications > the
   application's "Application Audience (AUD) Tag"). The public address people
@@ -36,7 +42,13 @@ need root are one short script an administrator runs once, the **root step**.
 
 ### Run it
 
-As the service account, from a checkout (or an unpacked release):
+As the service account, from a checkout (or an unpacked release). Log in as
+that account itself, for example over SSH: the installer needs the account's
+own systemd (`systemctl --user`), which a login starts. `su` and `sudo -u`
+start none; there the account's systemd is reachable only once the root step
+has turned lingering on (it starts a few seconds later) and with
+`XDG_RUNTIME_DIR=/run/user/$(id -u)` set, which is how the CI test runs the
+installer.
 
 ```bash
 git clone https://github.com/ussi69-dotcom/deckterm.git
