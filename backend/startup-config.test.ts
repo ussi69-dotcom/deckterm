@@ -221,6 +221,23 @@ describe("validateStartupConfig", () => {
   });
 });
 
+describe("company sign-in (OIDC) in the sign-in source table", () => {
+  test("DECKTERM_OIDC_REQUIRED=1 is a sign-in source; its own refusals live in oidc-config", () => {
+    expect(SIGN_IN_SOURCES.map((s) => s.id)).toContain("oidc");
+    const env = {
+      DECKTERM_PUBLISH_MODE: "nginx",
+      TRUSTED_ORIGINS: "https://deckterm.example.test",
+    };
+    // Without it nginx has no sign-in source; with it the table finds one.
+    expect(errors(env).map((p) => p.problem.toLowerCase().includes("no sign-in source"))).toEqual([true]);
+    expect(errors({ ...env, DECKTERM_OIDC_REQUIRED: "1" })).toEqual([]);
+    // Only the value 1 switches it on, and the refusal names the OIDC settings.
+    const unclear = errors({ ...env, DECKTERM_OIDC_REQUIRED: "true" });
+    expect(unclear).toHaveLength(1);
+    expect(unclear[0].fix).toContain("DECKTERM_OIDC_REQUIRED=1");
+  });
+});
+
 describe("tables and output", () => {
   test("the sign-in source table names Cloudflare Access and the tunnel", () => {
     const ids = SIGN_IN_SOURCES.map((s) => s.id);

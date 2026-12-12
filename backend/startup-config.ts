@@ -81,10 +81,16 @@ export const SIGN_IN_SOURCES: ReadonlyArray<{
       "DECKTERM_RUNTIME_ENV=development (or CI/test); never on a real server",
     active: (env) => hasExplicitLegacyDevActorMode(env),
   },
-  // Company sign-in (OIDC), not built yet: the company sign-in plan
-  // (docs/plans/2026-12-12-company-sign-in-oidc-design.md, slice O1) adds its
-  // row here, { id: "oidc", settings: "DECKTERM_OIDC_REQUIRED=1 with the OIDC
-  // values", active: ... }, together with its own start-up refusals.
+  {
+    // Company sign-in (docs/plans/2026-12-12-company-sign-in-oidc-design.md).
+    // Its own refusals are in backend/services/oidc-config.ts, which
+    // startOwnedWebServer runs next to this check; until the sign-in routes
+    // exist (OIDC_SIGN_IN_READY there) an OIDC start is refused.
+    id: "oidc",
+    settings:
+      "DECKTERM_OIDC_REQUIRED=1 with the DECKTERM_OIDC_* values (Microsoft Entra ID), usually behind nginx",
+    active: (env) => env.DECKTERM_OIDC_REQUIRED === "1",
+  },
 ];
 
 /** Loopback bind targets: only local processes can reach them. server.ts uses

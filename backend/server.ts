@@ -27,6 +27,7 @@ import {
   StartupConfigError,
   validateStartupConfig,
 } from "./startup-config";
+import { checkOidcAtStartup, oidcSignInRequested } from "./services/oidc-config";
 import {
   browserRequestAllowed,
   configuredBrowserBoundary,
@@ -13278,16 +13279,22 @@ async function startOwnedWebServer(
   // unknown publish mode, no sign-in source outside development). The
   // Cloudflare and origin values are the ones this module captured at import,
   // which the request middleware uses.
-  const configProblems = validateStartupConfig(
-    {
-      ...process.env,
-      CF_ACCESS_REQUIRED: CF_ACCESS_REQUIRED ? "1" : "0",
-      CF_ACCESS_TEAM_NAME,
-      CF_ACCESS_AUD,
-      TRUSTED_ORIGINS: TRUSTED_ORIGINS.join(","),
-    },
-    { host, port },
-  );
+  const startupEnv = {
+    ...process.env,
+    CF_ACCESS_REQUIRED: CF_ACCESS_REQUIRED ? "1" : "0",
+    CF_ACCESS_TEAM_NAME,
+    CF_ACCESS_AUD,
+    TRUSTED_ORIGINS: TRUSTED_ORIGINS.join(","),
+  };
+  const configProblems = validateStartupConfig(startupEnv, { host, port });
+  // Company sign-in plan, slice O1: only when DECKTERM_OIDC_REQUIRED is set
+  // (unset: nothing runs and no file is read). Its problems join the list
+  // above, so every problem is reported at once, before the port opens and
+  // before the foundation state is opened. Until the sign-in routes exist
+  // (OIDC_SIGN_IN_READY) even a correct OIDC configuration refuses here.
+  if (oidcSignInRequested(startupEnv)) {
+    configProblems.push(...(await checkOidcAtStartup(startupEnv)).problems);
+  }
   const configWarnings = configProblems.filter((p) => p.level === "warning");
   if (configWarnings.length > 0)
     console.warn(formatStartupWarnings(configWarnings));
