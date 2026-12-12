@@ -329,6 +329,7 @@ import {
   brokerCheckDetailed,
   BROKER_KILL_TIMED_OUT,
   brokerKill,
+  brokerUidIdle,
   brokerExec,
   buildBrokerArgv,
   enforceBrokerHandshake,
@@ -8961,6 +8962,44 @@ export function createWebApp() {
           409,
         );
       }
+      // Hardening H1 round 3 (review G1): every DeckTerm unit is proven
+      // empty, but the person may have started something under the account
+      // through the system's own tools (their service manager, at, cron).
+      // The account is freed only when the broker finds no process of that
+      // uid anywhere on the machine. Disable and suspend do not ask: they do
+      // not free the account.
+      // "Something still runs" (a clear count from the broker) and "could
+      // not find out" (the broker could not tell, refused for another
+      // reason, or is older than this release) are told apart for the
+      // administrator. The audit row carries the reason and the refusal
+      // class only, never a command line.
+      const idle = await brokerUidIdle(mapping.osUid);
+      if (!idle.idle) {
+        const busy = idle.processes !== null && idle.processes > 0;
+        const failure = busy ? "account_has_processes" : "account_idle_unproven";
+        writeAuditEvent(state.db, {
+          actorUserId: gate.ownerId,
+          action: "os_mapping.delete",
+          resourceType: "user",
+          resourceId: userId,
+          decision: "deny",
+          reason: failure,
+          data: busy
+            ? { osUid: mapping.osUid, processes: idle.processes }
+            : { osUid: mapping.osUid, refusal: idle.refusal },
+        });
+        return c.json(
+          {
+            error: failure,
+            reason: failure,
+            ...(busy ? { processes: idle.processes } : {}),
+            message: busy
+              ? "Something of this account still runs on the server outside DeckTerm (for example a job the person started through the system's own tools), so the mapping was not deleted and stays blocked. End it on the server as root (loginctl terminate-user <account>), then delete again."
+              : "DeckTerm could not prove that nothing of this account still runs (the root helper could not tell, or it is older than this release: install it again from this release as root). The mapping was not deleted and stays blocked. Then delete again.",
+          },
+          409,
+        );
+      }
     }
     // Revoke the auto-provisioned home-root grant (Codex integrated #1) so a later
     // remap to a DIFFERENT unix account cannot inherit root.use over this account's
@@ -10375,8 +10414,13 @@ export function createWebApp() {
     if (!isFoundationLegacyBypassEnabled()) {
       const postRegistrationUser = getFoundationUserById(state.db, ownerId);
       if (postRegistrationUser?.disabled) {
+        // Hardening H1 round 3 (review G3): every brokered terminal keeps
+        // its row here. A raw one's row is ended by stopRefusedBrokeredUnit
+        // after its proven stop; a tmux one's by the revocation that refused
+        // this create (it waits for it) once the scope stop is proven, or by
+        // the next one.
         await killSingleTerminal(state, terminal, "user_disabled_postcheck", {
-          keepRow: isRawBrokered(terminal),
+          keepRow: Boolean(terminal.exec),
         });
         await stopRefusedBrokeredUnit(state, terminal, "user_disabled_postcheck");
         writeAuditEvent(state.db, {
@@ -10426,7 +10470,7 @@ export function createWebApp() {
         // residual #1). killSingleTerminal is idempotent, but skipping is cleaner.
         if (terminals.has(terminal.id)) {
           await killSingleTerminal(state, terminal, "os_mapping_postcheck", {
-            keepRow: isRawBrokered(terminal),
+            keepRow: Boolean(terminal.exec),
           });
         }
         await stopRefusedBrokeredUnit(state, terminal, "os_mapping_postcheck");

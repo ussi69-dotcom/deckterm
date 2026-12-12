@@ -63,6 +63,8 @@ mock.module("./services/broker-client", () => ({
   brokerCheck: refuse("brokerCheck"),
   brokerCheckDetailed: refuse("brokerCheckDetailed"),
   brokerVerifyServer: refuse("brokerVerifyServer"),
+  // Hardening H1 round 3: the account of a deleted mapping is idle here.
+  brokerUidIdle: async () => ({ idle: true, processes: 0, refusal: null }),
 }));
 
 // Stand-in accounts for the mapping route (slice I5 follow-up: no re-map in

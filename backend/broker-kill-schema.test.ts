@@ -50,7 +50,8 @@ def run_case(case):
     b.sanitize_process = lambda: None
     b._registry_ready = lambda c: work
     # Review fixes B1 and B3: per-case cgroup root and stop limit.
-    for key, attr in (("cgroup_root", "CGROUP_ROOT"), ("stop_timeout", "STOP_TIMEOUT_S")):
+    for key, attr in (("cgroup_root", "CGROUP_ROOT"), ("stop_timeout", "STOP_TIMEOUT_S"),
+                      ("proc_root", "PROC_ROOT")):
         if key in case:
             setattr(b, attr, case[key])
     record = None
@@ -79,6 +80,7 @@ def run_case(case):
     finally:
         sys.stdout, sys.stderr = old
     res["stderr"] = err.getvalue()
+    res["stdout"] = out.getvalue()
     res["record_kept"] = bool(record) and os.path.exists(record)
     res["seconds"] = time.time() - started
     return res
@@ -91,6 +93,7 @@ type Result = {
   code: number | null;
   error: string | null;
   stderr: string;
+  stdout?: string;
   record_kept: boolean;
   seconds: number;
 };
@@ -115,6 +118,8 @@ function standInSystemctl(
     stopHangs?: boolean;
     // Hardening H1-2: `show` answers without a ControlGroup line.
     omitControlGroup?: boolean;
+    // Round 3 (G2): `is-active` says active (0) until `stop` has run.
+    activeUntilStop?: boolean;
   } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "dk-systemctl-"));
@@ -132,8 +137,12 @@ function standInSystemctl(
       'case "$1" in',
       opts.stopHangs
         ? `  stop) echo $$ > '${pidFile}'; exec sleep 8 ;;`
-        : `  stop) exit ${stopCode} ;;`,
-      `  is-active) exit ${activeCode} ;;`,
+        : opts.activeUntilStop
+          ? `  stop) : > '${dir}/stopped'; exit ${stopCode} ;;`
+          : `  stop) exit ${stopCode} ;;`,
+      opts.activeUntilStop
+        ? `  is-active) [ -e '${dir}/stopped' ] && exit ${activeCode}; exit 0 ;;`
+        : `  is-active) exit ${activeCode} ;;`,
       opts.omitControlGroup
         ? `  show) printf 'ActiveState=%s\\n' '${activeState}'; exit ${opts.showCode ?? 0} ;;`
         : `  show) printf 'ActiveState=%s\\nControlGroup=%s\\n' '${activeState}' '${controlGroup}'; exit ${opts.showCode ?? 0} ;;`,
@@ -249,11 +258,17 @@ describe("kill --session has the same rule", () => {
     expect(res!.record_kept).toBe(true);
   });
 
-  test("no record is still an idempotent no-op (0, systemctl not called)", () => {
-    const ctl = standInSystemctl(1, 0);
+  test("no record and the derived unit proven stopped: still a no-op (0); systemd is asked, nothing is stopped", () => {
+    // Hardening H1 round 3 (G2): a missing registry entry is checked against
+    // the unit the broker gives a raw terminal, deckterm-<session>.scope.
+    const ctl = standInSystemctl(1, 3);
     const [res] = runCases([{ systemctl: ctl.path, argv }]);
     expect(res!.code).toBe(0);
-    expect(ctl.calls()).toEqual([]);
+    const unit = `deckterm-${record.session}.scope`;
+    expect(ctl.calls()).toEqual([
+      `is-active --quiet ${unit}`,
+      `show --property=ActiveState --property=ControlGroup ${unit}`,
+    ]);
   });
 });
 
@@ -515,4 +530,138 @@ describe("hardening H1-3: only a missing registry entry is 'nothing to kill'", (
     expect(ctl.calls()).toEqual([]);
   });
 
+});
+
+// --- Hardening H1 round 3 (review G1): uid-idle --------------------------------
+
+/** A stand-in /proc: one folder per pid. `status`: the file's text; null for
+ *  a pid folder without a status file (the process vanished between the
+ *  listing and the read); "dir" for a status that cannot be read. */
+function procTree(pids: Record<string, string | null>): string {
+  const root = mkdtempSync(join(tmpdir(), "dk-proc-"));
+  dirs.push(root);
+  const fs = require("node:fs");
+  // Not a process: ignored.
+  fs.mkdirSync(join(root, "self"));
+  writeFileSync(join(root, "uptime"), "1.0 1.0\n");
+  for (const [pid, status] of Object.entries(pids)) {
+    fs.mkdirSync(join(root, pid));
+    if (status === "dir") fs.mkdirSync(join(root, pid, "status"));
+    else if (status !== null) writeFileSync(join(root, pid, "status"), status);
+  }
+  return root;
+}
+
+const uidLine = (real: number, eff: number, saved: number, fs: number) =>
+  `Name:\tsleep\nState:\tS (sleeping)\nUid:\t${real}\t${eff}\t${saved}\t${fs}\nGid:\t1\t1\t1\t1\n`;
+
+describe("hardening H1 round 3: uid-idle answers 0 only when no process has the uid", () => {
+  const ctl = () => standInSystemctl(0, 3);
+  const IDLE = ["uid-idle", "--uid", "1003"];
+
+  test("no process of the uid: 0, with the count 0", () => {
+    const root = procTree({ "1": uidLine(0, 0, 0, 0), "42": uidLine(1004, 1004, 1004, 1004) });
+    const [res] = runCases([{ systemctl: ctl().path, argv: IDLE, proc_root: root }]);
+    expect(res!.error).toBeNull();
+    expect(res!.code).toBe(0);
+    expect(JSON.parse(res!.stdout!)).toEqual({ uid: 1003, processes: 0 });
+  });
+
+  test("a process with the uid as its real, effective, saved or filesystem uid: 71 with the count only", () => {
+    const shapes = [
+      uidLine(1003, 1004, 1004, 1004),
+      uidLine(1004, 1003, 1004, 1004),
+      uidLine(1004, 1004, 1003, 1004),
+      uidLine(1004, 1004, 1004, 1003),
+    ];
+    const results = runCases(
+      shapes.map((status) => ({
+        systemctl: ctl().path,
+        argv: IDLE,
+        proc_root: procTree({ "1": uidLine(0, 0, 0, 0), "77": status }),
+      })),
+    );
+    for (const [i, r] of results.entries()) {
+      expect({ i, error: r.error, code: r.code }).toEqual({ i, error: null, code: 71 });
+      expect(JSON.parse(r.stdout!)).toEqual({ uid: 1003, processes: 1 });
+      expect(r.stderr).toContain("1 process(es) of uid 1003");
+      // Never a command line or a process name.
+      expect(r.stderr).not.toContain("sleep");
+    }
+    const [two] = runCases([
+      {
+        systemctl: ctl().path,
+        argv: IDLE,
+        proc_root: procTree({ "77": uidLine(1003, 1003, 1003, 1003), "78": uidLine(1003, 1003, 1003, 1003) }),
+      },
+    ]);
+    expect(JSON.parse(two!.stdout!)).toEqual({ uid: 1003, processes: 2 });
+  });
+
+  test("a vanished pid is skipped; an unreadable or unparsable status, or no /proc, is a refusal (71)", () => {
+    const missing = join(tmpdir(), "dk-proc-missing-never-made");
+    const [vanished, unreadable, noUid, badUid, noProc] = runCases([
+      { systemctl: ctl().path, argv: IDLE, proc_root: procTree({ "5": null, "6": uidLine(1004, 1004, 1004, 1004) }) },
+      { systemctl: ctl().path, argv: IDLE, proc_root: procTree({ "5": "dir" }) },
+      { systemctl: ctl().path, argv: IDLE, proc_root: procTree({ "5": "Name:\tx\n" }) },
+      { systemctl: ctl().path, argv: IDLE, proc_root: procTree({ "5": "Uid:\t1003\t1003\n" }) },
+      { systemctl: ctl().path, argv: IDLE, proc_root: missing },
+    ]);
+    expect(vanished!.code).toBe(0);
+    for (const r of [unreadable!, noUid!, badUid!, noProc!]) {
+      expect(r.error).toBeNull();
+      expect(r.code).toBe(71);
+      expect(r.stdout).toBe("");
+      expect(r.stderr).toContain("cannot tell");
+    }
+  });
+
+  test("a bad --uid is refused as kill --tmux-server refuses it", () => {
+    const root = procTree({});
+    const results = runCases(
+      [["--uid", "0"], ["--uid", "-5"], ["--uid", "abc"], []].map((extra) => ({
+        systemctl: ctl().path,
+        argv: ["uid-idle", ...extra],
+        proc_root: root,
+      })),
+    );
+    expect(results[0]!.code).toBe(71);
+    expect(results[1]!.code).toBe(71);
+    // argparse refuses a non-number or a missing --uid (exit 2), as for kill.
+    expect(results[2]!.code).not.toBe(0);
+    expect(results[3]!.code).not.toBe(0);
+    for (const r of results) expect(r.stdout ?? "").toBe("");
+  });
+});
+
+describe("hardening H1 round 3 (G2): a missing registry entry is checked against the derived unit", () => {
+  const session = "term_kill_schema6";
+  const unit = `deckterm-${session}.scope`;
+  const argv = ["kill", "--session", session];
+
+  test("the derived unit still runs: it is stopped and proven (0)", () => {
+    const ctl = standInSystemctl(0, 3, { activeUntilStop: true });
+    const [res] = runCases([{ systemctl: ctl.path, argv }]);
+    expect(res!.error).toBeNull();
+    expect(res!.code).toBe(0);
+    expect(ctl.calls()).toEqual([
+      `is-active --quiet ${unit}`,
+      `stop ${unit}`,
+      `is-active --quiet ${unit}`,
+      `show --property=ActiveState --property=ControlGroup ${unit}`,
+    ]);
+  });
+
+  test("the derived unit still runs and the stop cannot be proven: a refusal (71)", () => {
+    const active = standInSystemctl(1, 0);
+    const unclear = standInSystemctl(0, 3, { activeState: "deactivating" });
+    const [a, b] = runCases([
+      { systemctl: active.path, argv },
+      { systemctl: unclear.path, argv },
+    ]);
+    expect(a!.code).toBe(71);
+    expect(a!.stderr).toContain(unit);
+    expect(active.calls()).toContain(`stop ${unit}`);
+    expect(b!.code).toBe(71);
+  });
 });
