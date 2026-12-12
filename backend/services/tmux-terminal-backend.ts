@@ -19,6 +19,7 @@ import {
   buildTmuxSessionName,
   getTmuxSessionPrefix,
 } from "../tmux-session-names";
+import { tmuxFormatLiteral, tmuxPipeCommandLiteral } from "../tmux-format";
 import {
   parseTmuxScrollState,
   TMUX_SCROLL_STATE_FORMAT,
@@ -267,7 +268,8 @@ export class TmuxTerminalBackend implements TerminalBackend {
         "-y",
         String(rows),
         "-c",
-        cwd,
+        // tmux expands -c as a format: a folder name must arrive literally.
+        tmuxFormatLiteral(cwd),
         ...shellCommand,
       ],
       {
@@ -1023,7 +1025,8 @@ export class TmuxTerminalBackend implements TerminalBackend {
           "-o",
           "-t",
           sessionName,
-          `umask 077; exec cat >> ${shellQuote(pipePath)}`,
+          // tmux expands the pipe command as a format and as a time format.
+          tmuxPipeCommandLiteral(`umask 077; exec cat >> ${shellQuote(pipePath)}`),
         ],
         { stdout: "pipe", stderr: "pipe" },
       );
