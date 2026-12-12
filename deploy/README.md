@@ -141,11 +141,30 @@ Daily local state-backup unit templates live under `ops/systemd/`. Production us
 
 ## GitHub configuration
 
-### Required repository secrets
+### Required secrets of the `production` environment
+
+The deploy job runs in the GitHub environment `production`, which accepts runs from the `main` branch only. Keep the
+deploy secrets in that environment, not at repository level: a workflow on any other branch then cannot read them.
 
 - `DEPLOY_HOST`
 - `DEPLOY_USER`
 - `DEPLOY_SSH_KEY`
+- `DEPLOY_KNOWN_HOSTS`: the server's public host keys under the alias `deckterm-prod`, one line per key type. The
+  job accepts only these keys and never asks the network who the server is. Produce the lines on the server itself,
+  from its own host-key files:
+
+  ```bash
+  for f in /etc/ssh/ssh_host_*_key.pub; do awk '{print "deckterm-prod", $1, $2}' "$f"; done
+  ```
+
+  When the server's host keys change, update this secret first, or the deploy refuses to connect.
+
+Moving secrets that still sit at repository level: store the copies in the environment first (an environment secret
+wins over a repository secret of the same name), deploy once from `main`, check production, and only then delete the
+repository-level copies. Until they are deleted, a workflow on any branch can still read them.
+
+Every action in the workflows is pinned to a commit, with its version in a comment. To update one, look up the commit
+of the new version tag and change both.
 
 ### Required repository variables
 
@@ -160,10 +179,11 @@ Daily local state-backup unit templates live under `ops/systemd/`. Production us
 
 - `dev`
   - PR required
-  - required checks: `unit`, `smoke-e2e`
+  - required checks: `unit`, `smoke-e2e`, `isolation-e2e`
 - `main`
   - PR required
-  - required checks: `unit`, `smoke-e2e`
+  - required checks: `unit`, `smoke-e2e`, `isolation-e2e` (the last one proves that one person cannot reach
+    another person's files and terminals)
   - at least one approval
 
 Helper:
