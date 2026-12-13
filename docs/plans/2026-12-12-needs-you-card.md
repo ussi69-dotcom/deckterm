@@ -40,6 +40,26 @@ not merged: it lands after the owner has seen a phone picture taken on a private
   card's place (an anchor of no height outside the extra-keys bar, so it cannot resize the terminal).
 - `backend/needs-you-answer.test.ts` also pins that a fresh capture's reading replaces the remembered card.
 
+## The outside review (13 December 2026)
+
+One review of the backend and page code, seven points:
+
+1. A refused answer returned the card now on screen to anyone who may type, without the attach check: **taken**
+   (`mayViewTerminalScreen`, shared with the terminal list).
+2. The fingerprint was taken over the card's cut text, so two questions that differ only beyond the cut had the
+   same one: **taken** (the fingerprint reads the uncut question to the dialog's edge and every choice's rows; four
+   tests that failed first).
+3. Only the last answered fingerprint is kept, so A, B, A within three seconds answers A twice: **rejected**. The
+   second A is a question that is on the screen again after B was answered; the settle time exists so that a
+   second tap does not land in what comes next, and it still does that.
+4. With a fresh screen that no rule reads as blocked, the rule of the older screen was used: **taken**
+   (`needsYouRule`: only the agent's own report stands in).
+5. A list of ten gave a card of its first nine: **taken** (a longer list gives no card).
+6. No bound on the capture before it is cleaned and split: **taken** (only the last 262,144 characters are read).
+7. A refused right to type writes no `terminal.answer` row, and a rate-limited or malformed request writes one
+   without a choice: **rejected**. The refusal has its own `terminal.write` deny row (section 5, step 2), and a
+   request that was never parsed has no choice to record.
+
 ## The phone trial (13 December 2026)
 
 On a private instance, a phone-sized page (430 by 740, touch) and a recorded Claude permission screen held open

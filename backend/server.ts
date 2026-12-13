@@ -238,6 +238,7 @@ import { evaluate as evaluateAgentScreen } from "./agent-screen-rules";
 import {
   extractNeedsYouCard,
   needsYouPayload,
+  needsYouRule,
   type NeedsYouCard,
 } from "./needs-you-card";
 import {
@@ -9489,8 +9490,8 @@ const agentScreenDeps: AgentScreenDeps<Terminal> = {
 /**
  * What the "needs you" card reader needs besides the screen: the agent, the
  * committed status, the rule that read this screen as blocked (or the
- * record's, when the status came from the agent's own report), the reported
- * kind and the pane width.
+ * record's, only when the status came from the agent's own report), the
+ * reported kind and the pane width.
  */
 function needsYouContext(
   term: Terminal,
@@ -9501,7 +9502,7 @@ function needsYouContext(
   return {
     agent: term.agentName,
     status: current ? record.status : null,
-    rule: result.state === "blocked" ? result.ruleId : record.rule,
+    rule: needsYouRule(result, record.rule),
     reportedKind: record.reportedKind,
     cols: term.cols,
   };
@@ -9521,18 +9522,31 @@ function terminalNeedsYou(
   const record = term.agentStatusRecord;
   if (!card || record.agentName !== term.agentName) return null;
   if (record.status !== "blocked") return null;
-  const mayViewScreen = isFoundationLegacyBypassEnabled()
+  return needsYouPayload({
+    card,
+    agentName: term.agentName,
+    status: record.status,
+    mayViewScreen: mayViewTerminalScreen(state, term, viewerId),
+  });
+}
+
+/**
+ * Whether this person may see the terminal's screen: the attach check,
+ * without an audit row. A card is screen text, so every place that hands one
+ * out asks this (the terminal list, and a refused answer's "the card now on
+ * screen"): the right to type alone does not show the screen.
+ */
+function mayViewTerminalScreen(
+  state: FoundationState,
+  term: Terminal,
+  viewerId: string,
+): boolean {
+  return isFoundationLegacyBypassEnabled()
     ? term.ownerId === viewerId
     : authorizeTerminalAttach(state.db, {
         actorUserId: viewerId,
         terminalId: term.id,
       }).allow;
-  return needsYouPayload({
-    card,
-    agentName: term.agentName,
-    status: record.status,
-    mayViewScreen,
-  });
 }
 
 /**
@@ -14978,7 +14992,7 @@ export function createWebApp(
           card: outcome.card,
           agentName: term.agentName,
           status: "blocked",
-          mayViewScreen: true,
+          mayViewScreen: mayViewTerminalScreen(state, term, access.ownerId),
         })
       : null;
     return c.json(

@@ -44,18 +44,27 @@ A card only when all of this holds:
 - the question is the text right above the list, up to the dialog's edge: a solid rule (`─`, `▔`), two empty
   lines in a row, a transcript line (`❯ • ● ⎿ ▸ ✻` and the like) or twelve lines. Claude's dashed frame (`╌`)
   around a command is skipped, and its question bar (`│`) is removed;
-- the form is in the table below, under one of its rules, with a reported kind that agrees.
+- a numbered line with two or more digits under the last choice (a list that goes past 9) gives no card of the
+  first nine;
+- the form is in the table below, under one of its rules, with a reported kind that agrees. The rule is the one
+  that reads this very screen as blocked; when no rule does, only the agent's own report (`osc7501`) may stand in.
+  A committed "blocked" that an older screen's rule gave says nothing about this screen: no card
+  (`needsYouRule`).
 
 Wrapped rows are joined: a row continues the one above when the first word of the row would not have fitted on the
 row above (with two columns of slack, because dialogs pad their text on the right; Codex wraps an approval's reason
 two columns early). Otherwise a row under a choice is that choice's detail (Claude's option description). A wrong
 guess only moves text between a label and its detail; it never changes which key a choice sends.
 
-Bounds: the bottom 200 lines of the capture, each line cut at 512 characters; question at most 6 lines, 200
+Bounds: of a very large capture only the last 262,144 characters, then the bottom 200 lines, each line cut at 512
+characters for reading and showing (not for the fingerprint); question at most 6 lines, 200
 characters a line, 600 in all; label 160; detail 240.
 
-The fingerprint is a SHA-256 (first 32 hex characters) over the agent, the form, the question and every choice
-(key, label, detail), each with its spaces collapsed. A spinner or a clock is outside the question, and the cursor
+The fingerprint is a SHA-256 (first 32 hex characters) over the agent, the form, the whole question up to the
+dialog's edge and every choice with all of its rows, each with its spaces collapsed. It is taken over the uncut
+text, not over what the card shows: the card cuts a long line and reads only a few rows, but an answer given to one
+question must never confirm another that differs only beyond what the card shows (a long command's tail, a row
+above the ones the card reads, the end of a long label). A spinner or a clock is outside the question, and the cursor
 mark is not part of a choice, so neither changes the fingerprint; any change to a label, a detail or the question
 does. The same prompt gives the same fingerprint at 120 and at 44 columns.
 
@@ -66,7 +75,7 @@ does. The same prompt gives the same fingerprint at 120 and at 44 columns.
 | Claude Code | permission ("Do you want to proceed?") | `bash_permission_prompt`, `generic_permission_prompt` | selects and confirms | `claude-2.1.346-blocked-bash-permission.txt`: the digit 4 alone answered No |
 | Claude Code | one-question form ("Ask · <label>") | `live_blocked_form`, `deckterm_blocked_form_wrapped`, `deckterm_blocked_form_narrow` | selects and confirms | `claude-2.1.346-blocked-question-form.txt`: the digit 2 alone answered and submitted |
 | Codex | command approval ("Would you like to run the following command?") | `osc_title_blocked`, `live_strong_blocker`, `osc7501` (kind none or permission) | selects and confirms | `codex-0.177.1-blocked-approval.txt`: the digit 3 alone answered No |
-| Codex | update question ("Update available ·") | `startup_update` | selects and confirms | `codex-0.177.1-blocked-update-question.txt`: the digit 2 alone skipped |
+| Codex | update question ("Update available ·") | `startup_update`, `osc7501` (kind none or question) | selects and confirms | `codex-0.177.1-blocked-update-question.txt`: the digit 2 alone skipped |
 
 Forms that stay on the chips (no card), because what a digit does there is not recorded or there are no digits:
 Claude's plan approval, Claude's trust dialog (no numbers), the older Claude question form (2.1.308 and 2.1.330:
@@ -95,7 +104,9 @@ Body: `{ "choice": "1".."9" | "cancel", "fingerprint": "<32 hex>" }`, nothing el
    question answered less than 3 seconds ago: 409 `question_answered` (a second tap or a second device must not
    send a digit into whatever comes next). A choice the card does not have: 400 `invalid_answer`. A failed
    capture: 503 `screen_unreadable`. Whatever this capture read (a card, or none) replaces the card the terminal
-   remembered from its last evaluation, so a question that is gone stops being sent with the terminal list.
+   remembered from its last evaluation, so a question that is gone stops being sent with the terminal list. The
+   card a refusal returns is screen text: it passes the same attach check as the list's card, so the right to type
+   alone never shows it.
 6. Otherwise the digit (or Esc for Cancel) is written through the same input path the terminal socket uses, and
    nothing else (no Enter).
 

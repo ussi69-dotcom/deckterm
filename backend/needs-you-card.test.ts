@@ -12,6 +12,7 @@ import {
   cleanScreenText,
   extractNeedsYouCard,
   needsYouPayload,
+  needsYouRule,
   type NeedsYouCard,
   type NeedsYouInput,
 } from "./needs-you-card";
@@ -543,5 +544,106 @@ describe("the payload", () => {
     })!;
     out.options[0].label = "changed";
     expect(card.options[0].label).toBe("Yes");
+  });
+});
+
+// The outside review of 13 December 2026.
+describe("the fingerprint covers what the card does not show", () => {
+  const f = fixture("claude-2.1.346-blocked-bash-permission.txt");
+  // The command inside the dialog (the line between the dashed rules).
+  const withCommand = (rows: string[]) => {
+    const lines = f.screen.split("\n");
+    const at = lines.lastIndexOf(" mkdir demo");
+    if (at < 0) throw new Error("the fixture's command line moved");
+    lines.splice(at, 1, ...rows.map((row) => " " + row));
+    return lines.join("\n");
+  };
+  const pair = (a: string[], b: string[], cols: number) => {
+    const first = cardOf(f, { screen: withCommand(a), cols });
+    const second = cardOf(f, { screen: withCommand(b), cols });
+    if (!first || !second) throw new Error("no card");
+    return { first, second };
+  };
+
+  test("a long command that differs beyond the part the card shows", () => {
+    const head = "mkdir " + "a".repeat(300);
+    const { first, second } = pair([head + "X"], [head + "Y"], 400);
+    expect(first.question).toBe(second.question);
+    expect(first.fingerprint).not.toBe(second.fingerprint);
+  });
+
+  test("a line that differs beyond the cut of a captured line", () => {
+    const head = "mkdir " + "a".repeat(NEEDS_YOU_LIMITS.lineChars + 40);
+    const { first, second } = pair([head + "X"], [head + "Y"], 1000);
+    expect(shape(first)).toEqual(shape(second));
+    expect(first.fingerprint).not.toBe(second.fingerprint);
+  });
+
+  test("a command of many rows that differs above the rows the card reads", () => {
+    const rows = Array.from({ length: 20 }, (_, i) => "echo row " + i + " \\");
+    const { first, second } = pair(["rm -rf one \\", ...rows], ["rm -rf two \\", ...rows], 120);
+    expect(first.question).toBe(second.question);
+    expect(first.fingerprint).not.toBe(second.fingerprint);
+  });
+
+  test("a choice that differs beyond the part of its label the card shows", () => {
+    const base = f.screen.split("\n");
+    const at = base.findIndex((line) => /^\s+4\. No$/.test(line));
+    if (at < 0) throw new Error("the fixture's last choice moved");
+    const withLast = (tail: string) => {
+      const lines = base.slice();
+      lines[at] = lines[at] + ", " + "b".repeat(300) + tail;
+      return lines.join("\n");
+    };
+    const first = cardOf(f, { screen: withLast("X"), cols: 600 });
+    const second = cardOf(f, { screen: withLast("Y"), cols: 600 });
+    if (!first || !second) throw new Error("no card");
+    expect(shape(first)).toEqual(shape(second));
+    expect(first.fingerprint).not.toBe(second.fingerprint);
+  });
+});
+
+describe("a list DeckTerm cannot count is no card", () => {
+  test("ten choices: no card of the first nine", () => {
+    const f = fixture("claude-2.1.346-blocked-bash-permission.txt");
+    const lines = f.screen.split("\n");
+    const at = lines.findIndex((line) => /^\s+4\. No$/.test(line));
+    if (at < 0) throw new Error("the fixture's last choice moved");
+    const indent = lines[at].length - lines[at].trimStart().length;
+    const more = [5, 6, 7, 8, 9].map((n) => " ".repeat(indent) + n + ". More " + n);
+    const nine = lines.slice();
+    nine.splice(at + 1, 0, ...more);
+    // Nine is still a list DeckTerm reads.
+    expect(cardOf(f, { screen: nine.join("\n") })?.options.length).toBe(9);
+    const ten = nine.slice();
+    ten.splice(at + 1 + more.length, 0, " ".repeat(indent - 1) + "10. Tenth");
+    expect(cardOf(f, { screen: ten.join("\n") })).toBeNull();
+  });
+});
+
+describe("the rule a card is read under", () => {
+  test("the rule that reads this screen as blocked", () => {
+    expect(
+      needsYouRule({ state: "blocked", ruleId: "bash_permission_prompt" }, "live_blocked_form"),
+    ).toBe("bash_permission_prompt");
+  });
+
+  test("a screen no rule reads as blocked: only the agent's own report stands in", () => {
+    expect(needsYouRule({ state: "working", ruleId: "spinner" }, "osc7501")).toBe("osc7501");
+    // The committed status may still be "blocked" from an older screen: the
+    // rule that read that older screen says nothing about this one.
+    expect(needsYouRule({ state: "unknown", ruleId: "" }, "bash_permission_prompt")).toBeNull();
+    expect(needsYouRule({ state: "idle", ruleId: "idle_prompt" }, null)).toBeNull();
+  });
+});
+
+describe("a very large capture", () => {
+  test("only its end is read at all", () => {
+    expect(NEEDS_YOU_LIMITS.screenChars).toBe(262_144);
+    const f = fixture("claude-2.1.346-blocked-bash-permission.txt");
+    const huge = "x".repeat(3_000_000) + "\n" + f.screen;
+    const started = performance.now();
+    expect(shape(cardOf(f, { screen: huge }))).toEqual(shape(cardOf(f)));
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 });

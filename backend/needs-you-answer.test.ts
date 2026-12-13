@@ -294,3 +294,16 @@ describe("what the fresh capture read is handed back", () => {
     expect(c.seen).toEqual([]);
   });
 });
+
+// The outside review of 13 December 2026: a refused answer returns the card
+// now on the screen. That is screen text, so it passes the same check as the
+// terminal list's card (may this person see the screen?), never "true".
+describe("the refusal's card", () => {
+  test("server.ts decides it with the attach check, as for the list", () => {
+    const source = readFileSync(join(import.meta.dir, "server.ts"), "utf8");
+    expect(source).not.toContain("mayViewScreen: true");
+    const uses = source.split("mayViewTerminalScreen(").length - 1;
+    // The definition, the terminal list and the answer route.
+    expect(uses).toBe(3);
+  });
+});

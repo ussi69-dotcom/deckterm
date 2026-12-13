@@ -63,6 +63,8 @@ export type NeedsYouInput = {
 };
 
 export const NEEDS_YOU_LIMITS = Object.freeze({
+  /** Only the end of a very large capture is read at all. */
+  screenChars: 262_144,
   /** Only the bottom of a very tall capture is read. */
   screenLines: 200,
   /** A longer captured line is cut. */
@@ -202,6 +204,9 @@ function collapse(text: string): string {
 // "  ❯ 1. Yes" / "  2. No": the prefix (indent, optional cursor mark), the
 // digit, the label. One digit only: "10." is not a choice.
 const CHOICE_LINE = /^( *(?:[❯›] *)?)([1-9])\. +(\S.*)$/;
+// A numbered line with two or more digits: the list goes past 9, and what a
+// digit does in such a list is not recorded.
+const LONG_NUMBER_LINE = /^ *(?:[❯›] *)?[0-9]{2,}\. +\S/;
 const CURSOR_MARK = { claude: "❯", codex: "›" } as const;
 
 function isBlank(line: string): boolean {
@@ -253,11 +258,17 @@ type ParsedChoice = {
   prefix: string;
   labelColumn: number;
   marked: boolean;
+  /** The row of the screen this choice starts on. */
+  row: number;
   line: string;
   continuation: string[];
 };
 
-function parseChoiceLine(line: string, mark: string): ParsedChoice | null {
+function parseChoiceLine(
+  line: string,
+  mark: string,
+  row: number,
+): ParsedChoice | null {
   const m = CHOICE_LINE.exec(line);
   if (!m) return null;
   const marked = m[1].includes("❯") || m[1].includes("›");
@@ -267,19 +278,35 @@ function parseChoiceLine(line: string, mark: string): ParsedChoice | null {
     prefix: m[1],
     labelColumn: m[0].length - m[3].length,
     marked,
+    row,
     line,
     continuation: [],
   };
 }
 
-function screenLines(screen: string): string[] {
-  let lines = cleanScreenText(screen).split("\n");
-  if (lines.length > NEEDS_YOU_LIMITS.screenLines) {
-    lines = lines.slice(-NEEDS_YOU_LIMITS.screenLines);
+/**
+ * The screen's rows twice, index for index: `lines` with a long row cut
+ * (what the card is read and shown from) and `full` uncut (what the
+ * fingerprint is taken over).
+ */
+type ScreenRows = { lines: string[]; full: string[] };
+
+function screenLines(screen: string): ScreenRows {
+  // The choices are at the bottom: of a very large capture only the end.
+  const tail =
+    screen.length > NEEDS_YOU_LIMITS.screenChars
+      ? screen.slice(-NEEDS_YOU_LIMITS.screenChars)
+      : screen;
+  let full = cleanScreenText(tail).split("\n");
+  if (full.length > NEEDS_YOU_LIMITS.screenLines) {
+    full = full.slice(-NEEDS_YOU_LIMITS.screenLines);
   }
-  lines = lines.map((line) => clip(line, NEEDS_YOU_LIMITS.lineChars).trimEnd());
-  while (lines.length > 0 && isBlank(lines[lines.length - 1])) lines.pop();
-  return lines;
+  full = full.map((line) => line.trimEnd());
+  while (full.length > 0 && isBlank(full[full.length - 1])) full.pop();
+  return {
+    full,
+    lines: full.map((line) => clip(line, NEEDS_YOU_LIMITS.lineChars)),
+  };
 }
 
 function screenWidth(lines: string[], cols: number | null | undefined): number {
@@ -305,7 +332,12 @@ function findBottomList(lines: string[], mark: string): ScreenList | null {
     }
   }
   if (last === -1) return null;
-  const bottom = parseChoiceLine(lines[last], mark);
+  // A list that goes on past 9 ("10. …" under the last one-digit choice) is
+  // not a list of 2 to 9: no card of its first nine.
+  if (lines.slice(last + 1).some((line) => LONG_NUMBER_LINE.test(line))) {
+    return null;
+  }
+  const bottom = parseChoiceLine(lines[last], mark, last);
   if (!bottom) return null;
   // The last choice's own continuation lines, then at most a short footer.
   let end = last + 1;
@@ -328,7 +360,7 @@ function findBottomList(lines: string[], mark: string): ScreenList | null {
   for (let i = last - 1; i >= 0 && choices[0].key !== "1"; i--) {
     const line = lines[i];
     if (isBlank(line)) return null;
-    const choice = parseChoiceLine(line, mark);
+    const choice = parseChoiceLine(line, mark, i);
     if (choice) {
       if (Number(choice.key) !== Number(choices[0].key) - 1) return null;
       choice.continuation = pending.reverse();
@@ -381,14 +413,22 @@ function choiceOption(choice: ParsedChoice, width: number): NeedsYouOption {
   };
 }
 
-/** The question: the text right above the list, up to the dialog's edge. */
-function questionLines(lines: string[], top: number, width: number): string[] {
+/**
+ * The question: the text right above the list, up to the dialog's edge or
+ * `scan` rows (the card reads a few; the fingerprint reads to the edge).
+ */
+function questionLines(
+  lines: string[],
+  top: number,
+  width: number,
+  scan: number = NEEDS_YOU_LIMITS.questionScanLines,
+): string[] {
   let i = top - 1;
   while (i >= 0 && isBlank(lines[i])) i--;
   // [shown text, the row as captured] (the row's length decides wrapping).
   const raw: [string, string][] = [];
   let blankRun = 0;
-  for (; i >= 0 && raw.length < NEEDS_YOU_LIMITS.questionScanLines; i--) {
+  for (; i >= 0 && raw.length < scan; i--) {
     const line = lines[i];
     if (isBlank(line)) {
       blankRun++;
@@ -433,7 +473,10 @@ function boundQuestion(lines: string[]): string {
   return text;
 }
 
-/** Hash over the agent, the form, the question and every choice. */
+/**
+ * Hash over the agent, the form, the question and every choice. The
+ * extractor passes the uncut text (fingerprintText), not the card's.
+ */
 export function needsYouFingerprint(card: {
   agent: string;
   form: string;
@@ -449,6 +492,24 @@ export function needsYouFingerprint(card: {
   return createHash("sha256").update(canonical).digest("hex").slice(0, 32);
 }
 
+/** The rule id of a status that came from the agent's own report. */
+const REPORT_RULE = "osc7501";
+
+/**
+ * The rule a screen's card is read under. A screen the rules read as
+ * blocked: that rule. Otherwise only the agent's own report may stand in
+ * (the status came from the report, and the rules may read nothing on that
+ * screen). A committed "blocked" that an older screen's rule gave says
+ * nothing about this screen: no rule, so no card.
+ */
+export function needsYouRule(
+  evaluated: { state: string; ruleId: string },
+  recordRule: string | null,
+): string | null {
+  if (evaluated.state === "blocked") return evaluated.ruleId;
+  return recordRule === REPORT_RULE ? recordRule : null;
+}
+
 function isAgent(name: unknown): name is NeedsYouAgent {
   return name === "claude" || name === "codex";
 }
@@ -461,7 +522,7 @@ export function extractNeedsYouCard(input: NeedsYouInput): NeedsYouCard | null {
   if (!input || typeof input.screen !== "string") return null;
   const agent = input.agent;
   if (!isAgent(agent) || input.status !== "blocked") return null;
-  const lines = screenLines(input.screen);
+  const { lines, full } = screenLines(input.screen);
   if (lines.length === 0) return null;
   const width = screenWidth(lines, input.cols);
   const list = findBottomList(lines, CURSOR_MARK[agent]);
@@ -480,13 +541,48 @@ export function extractNeedsYouCard(input: NeedsYouInput): NeedsYouCard | null {
   if (!spec) return null;
   const options = list.choices.map((choice) => choiceOption(choice, width));
   if (options.some((option) => !option.label)) return null;
-  const card = {
+  return {
     agent,
     form: spec.form,
     question: boundQuestion(question),
     options,
+    fingerprint: needsYouFingerprint({
+      agent,
+      form: spec.form,
+      ...fingerprintText(full, list, width),
+    }),
   };
-  return { ...card, fingerprint: needsYouFingerprint(card) };
+}
+
+/**
+ * What the fingerprint is taken over: the whole question up to the dialog's
+ * edge and every choice with all of its rows, uncut. The card shows less
+ * (its bounds), but an answer given to one question must never confirm
+ * another that differs only beyond what the card shows: a long command's
+ * tail, a row above the few the card reads, the end of a long label.
+ * A choice's rows are joined, so where the screen wrapped them does not
+ * matter.
+ */
+function fingerprintText(
+  full: string[],
+  list: ScreenList,
+  width: number,
+): { question: string; options: NeedsYouOption[] } {
+  const question = questionLines(
+    full,
+    list.top,
+    width,
+    NEEDS_YOU_LIMITS.screenLines,
+  ).join("\n");
+  const options = list.choices.map((choice) => ({
+    key: choice.key,
+    label: [
+      (full[choice.row] ?? "").slice(choice.labelColumn),
+      ...full.slice(choice.row + 1, choice.row + 1 + choice.continuation.length),
+    ].join(" "),
+    detail: null,
+  }));
+  return { question, options };
 }
 
 /**

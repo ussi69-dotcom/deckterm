@@ -2928,7 +2928,8 @@ class ExtraKeysManager {
       });
       if ("card" in result) active.needsYou = result.card;
     }
-    this.needsYouKey = "";
+    // Draw again from scratch (a hidden card keeps no question).
+    this.needsYouKey = null;
     this.syncQuickReplies();
   }
 
