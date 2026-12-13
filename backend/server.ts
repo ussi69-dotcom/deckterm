@@ -1048,9 +1048,13 @@ function notifyAgentDone(
 // verdict, and only it, clears the session's one-tap resume record.
 const agentDoneGate = createAgentDoneGate<Terminal>({
   readProcessTree: (term) => readTerminalProcessTree(term),
-  forward: (term, agentName) => {
+  forward: (term, agentName, startsSeenAtDone) => {
     notifyAgentDone(term.ownerId, term.id, agentName);
-    term.agentResumeRecorder?.agentEnded(agentName);
+    // The number the resume recorder gave this done marker came back with
+    // the verdict; an edge without one (not the primary handle) clears nothing.
+    if (startsSeenAtDone !== undefined) {
+      term.agentResumeRecorder?.agentEnded(agentName, startsSeenAtDone);
+    }
   },
 });
 const terminalSockets = new Map<string, Set<ServerWebSocket<WsData>>>();
@@ -1272,18 +1276,24 @@ function applyParsedShellIntegrationState(
   // Surface agent-done edges (agent finished, terminal still alive) to
   // subscribers — the task runner validates terminal id + provider + verdict
   // file before acting, so this stays a plain notification.
+  // The resume recorder reads the markers first: it numbers each done marker
+  // of this read (how many agent starts it had seen before it), and the gate
+  // carries that number to its verdict.
+  const startsSeenAtEachDone = recordAgentResumeEvents(term, parsed.events);
+  let doneIndex = 0;
   for (const event of parsed.events) {
     if (event.type === "agent-done") {
+      const startsSeenAtDone = startsSeenAtEachDone?.[doneIndex];
+      doneIndex += 1;
       // The gate checks the process list before anything acts on the edge:
       // the task runner's bridge, and (primary handle) the resume record.
       if (agentDoneBridge || isPrimaryHandle(term)) {
-        agentDoneGate.edge(term, event.agentName);
+        agentDoneGate.edge(term, event.agentName, startsSeenAtDone);
       }
     } else if (event.type === "tool-used") {
       recordToolEvent(term, event);
     }
   }
-  recordAgentResumeEvents(term, parsed.events);
 
   if (emitOutput && parsed.output) {
     // Live PTY output is a liveness signal for the reapers: an unattended
@@ -1309,9 +1319,9 @@ function applyParsedShellIntegrationState(
 function recordAgentResumeEvents(
   term: Terminal,
   events: ReturnType<typeof parseShellIntegrationChunk>["events"],
-) {
+): number[] | null {
   // The resume record belongs to the session, not to each view of it.
-  if (!isPrimaryHandle(term)) return;
+  if (!isPrimaryHandle(term)) return null;
   // S12: the last start or done of this read, one write at a time per
   // terminal (services/agent-resume-writes.ts).
   term.agentResumeWriter ??= createAgentResumeWriter((intent) => {
@@ -1333,7 +1343,7 @@ function recordAgentResumeEvents(
     return term.agentResumeWrite ?? Promise.resolve();
   });
   term.agentResumeRecorder ??= createAgentResumeRecorder(term.agentResumeWriter);
-  term.agentResumeRecorder.output(events);
+  return term.agentResumeRecorder.output(events);
 }
 
 function queueAgentResumeWrite(

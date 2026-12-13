@@ -85,45 +85,46 @@ export function queueAgentResumeEvents(
  *
  * - output(): the agent starts of a read go to the writer (the last one, as
  *   queueAgentResumeEvents takes it). A done in the output changes nothing
- *   here beyond a note: the caller hands it to the agent-done gate. The note
- *   (review point 3) is per agent: how many starts had been seen when that
- *   agent's done marker arrived. A done marker for agent B leaves agent A's
- *   note alone.
- * - agentEnded(): the gate's verdict that this agent's process has ended.
- *   It becomes an "ended" write only when no start came after this agent's
- *   last done marker (a newer start's record stays, also when the verdict
- *   about an earlier end arrives late) and the last start named this agent
- *   (a done marker for an agent that is not the recorded one clears nothing).
- *   The write itself clears only a record that names this agent
- *   (clearAgentSessionOf), which also covers a recorder that knows no start
- *   yet after a restart of the server.
+ *   here: the caller hands it to the agent-done gate. output() returns one
+ *   number for each done marker of the read, in order: how many agent starts
+ *   the recorder had seen before that marker. The caller gives the number to
+ *   the gate with the edge, and the gate hands it back with its verdict (the
+ *   review's point 3 and its re-check: the number travels with the check, so
+ *   no later marker, for this agent or another, can change what a verdict is
+ *   about).
+ * - agentEnded(): the gate's verdict that this agent's process has ended,
+ *   with the number of the done marker the check answered. It becomes an
+ *   "ended" write only when no start came after that marker (a newer start's
+ *   record stays, also when the verdict about an earlier end arrives late)
+ *   and the last start named this agent (a done marker for an agent that is
+ *   not the recorded one clears nothing). The write itself clears only a
+ *   record that names this agent (clearAgentSessionOf), which also covers a
+ *   recorder that knows no start yet after a restart of the server.
  */
 export function createAgentResumeRecorder(writer: AgentResumeWriter): {
-  output(events: ShellIntegrationEvent[]): void;
-  agentEnded(agentName: AgentName): void;
+  output(events: ShellIntegrationEvent[]): number[];
+  agentEnded(agentName: AgentName, startsSeenAtDone: number): void;
 } {
   let lastStartedAgent: AgentName | null = null;
   let startsSeen = 0;
-  const startsSeenAtDone = new Map<AgentName, number>();
   return {
     output(events) {
       const starts: ShellIntegrationEvent[] = [];
+      const startsSeenAtEachDone: number[] = [];
       for (const event of events) {
         if (event.type === "agent-start") {
           lastStartedAgent = event.agentName;
           startsSeen += 1;
           starts.push(event);
         } else if (event.type === "agent-done") {
-          startsSeenAtDone.set(event.agentName, startsSeen);
+          startsSeenAtEachDone.push(startsSeen);
         }
       }
       queueAgentResumeEvents(writer, starts);
+      return startsSeenAtEachDone;
     },
-    agentEnded(agentName) {
-      // No done marker of this agent seen (a recorder that knows nothing yet
-      // after a restart): it counts as one seen now.
-      const atDone = startsSeenAtDone.get(agentName) ?? startsSeen;
-      if (startsSeen !== atDone) return;
+    agentEnded(agentName, startsSeenAtDone) {
+      if (startsSeen !== startsSeenAtDone) return;
       if (lastStartedAgent !== null && lastStartedAgent !== agentName) return;
       writer.push({ type: "ended", agentName });
     },

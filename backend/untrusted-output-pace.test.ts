@@ -374,41 +374,59 @@ test("agent-done markers of several names printed in a loop still start at most 
 // same agent-done gate the task runner's edge goes through, and only the
 // gate's verdict (the agent's process has gone) clears the record, and only
 // the record of that agent.
-test("a forged agent-done marker keeps the resume record; the done marker after the agent ended clears it", async () => {
-  type Term = { id: string };
-  const term: Term = { id: "t7" };
+//
+// As server.ts wires it: the recorder reads the markers first and numbers each
+// done marker of the read (how many agent starts it had seen before it); the
+// gate carries that number to its verdict.
+type GateTerm = { id: string };
+
+function recorderBehindGate(readProcessTree: () => Promise<string[] | null>) {
+  const term: GateTerm = { id: "t7" };
   const runs: AgentResumeIntent[] = [];
   const writer = createAgentResumeWriter(async (intent) => {
     runs.push(intent);
   });
   const recorder = createAgentResumeRecorder(writer);
-  let tree: string[] = ["bash", "node /usr/local/bin/claude --resume"];
-  const gate = createAgentDoneGate<Term>({
-    readProcessTree: async () => tree,
-    forward: (_term, agentName) => recorder.agentEnded(agentName),
+  const gate = createAgentDoneGate<GateTerm>({
+    readProcessTree,
+    forward: (_term, agentName, startsSeenAtDone) => {
+      if (startsSeenAtDone !== undefined) {
+        recorder.agentEnded(agentName, startsSeenAtDone);
+      }
+    },
     spacingMs: 20,
   });
-  // As server.ts: the starts of a read to the recorder, every done to the gate.
-  const feed = (chunk: string, state?: ShellIntegrationParseState) => {
-    const parsed = parseShellIntegrationChunk(chunk, state);
-    recorder.output(parsed.events);
+  let state: ShellIntegrationParseState | undefined;
+  const print = (...payloads: string[]) => {
+    const parsed = parseShellIntegrationChunk(payloads.map(marker).join(""), state);
+    state = parsed.state;
+    const startsSeenAtEachDone = recorder.output(parsed.events);
+    let doneIndex = 0;
     for (const event of parsed.events) {
-      if (event.type === "agent-done") gate.edge(term, event.agentName);
+      if (event.type === "agent-done") {
+        gate.edge(term, event.agentName, startsSeenAtEachDone[doneIndex]);
+        doneIndex += 1;
+      }
     }
-    return parsed.state;
   };
+  return { runs, print };
+}
+
+test("a forged agent-done marker keeps the resume record; the done marker after the agent ended clears it", async () => {
+  let tree: string[] = ["bash", "node /usr/local/bin/claude --resume"];
+  const { runs, print } = recorderBehindGate(async () => tree);
   const sid = "0f0e0d0c-1111-2222-3333-444455556666";
-  let state = feed(marker("agent;claude;start;sid=" + sid));
+  print("agent;claude;start;sid=" + sid);
   await Bun.sleep(10);
   expect(runs).toEqual([{ type: "start", agentName: "claude", sessionId: sid }]);
   // Forged while claude runs: for claude itself, and for codex, which does
   // not run at all (the gate passes codex on, but the record is claude's).
-  state = feed(marker("agent;claude;done;0") + marker("agent;codex;done;0"), state);
+  print("agent;claude;done;0", "agent;codex;done;0");
   await Bun.sleep(120);
   expect(runs).toEqual([{ type: "start", agentName: "claude", sessionId: sid }]);
   // claude has ended; the wrapper prints its marker.
   tree = ["bash"];
-  feed(marker("agent;claude;done;0"), state);
+  print("agent;claude;done;0");
   await Bun.sleep(60);
   expect(runs).toEqual([
     { type: "start", agentName: "claude", sessionId: sid },
@@ -416,36 +434,8 @@ test("a forged agent-done marker keeps the resume record; the done marker after 
   ]);
 });
 
-test("a done edge whose agent was started again before the gate's verdict keeps the new record", async () => {
-  const runs: AgentResumeIntent[] = [];
-  const writer = createAgentResumeWriter(async (intent) => {
-    runs.push(intent);
-  });
-  const recorder = createAgentResumeRecorder(writer);
-  const first = parseShellIntegrationChunk(marker("agent;codex;start"));
-  recorder.output(first.events);
-  // The done and a new start in one read; the gate's verdict comes after.
-  const second = parseShellIntegrationChunk(
-    marker("agent;codex;done;0") + marker("agent;codex;start"),
-    first.state,
-  );
-  recorder.output(second.events);
-  recorder.agentEnded("codex");
-  await Bun.sleep(20);
-  expect(runs.every((intent) => intent.type === "start")).toBe(true);
-  // After a server restart the recorder knows no start: the verdict goes to
-  // the writer with the agent's name, and the database keeps a record of
-  // another agent (clearAgentSessionOf matches the name).
-  const fresh = createAgentResumeRecorder(writer);
-  fresh.agentEnded("claude");
-  await Bun.sleep(20);
-  expect(runs[runs.length - 1]).toEqual({ type: "ended", agentName: "claude" });
-});
-
-// Review point 3 (round 3): a done marker for one agent says nothing about
-// another. The recorder remembers, per agent, how many starts it had seen when
-// that agent's done marker arrived, and a verdict clears only when no start
-// came after that marker.
+// The recorder alone: print() returns the numbers of the read's done markers,
+// and the test plays the gate's verdict with the number it would carry.
 function recorderWithRuns() {
   const runs: AgentResumeIntent[] = [];
   const writer = createAgentResumeWriter(async (intent) => {
@@ -456,21 +446,55 @@ function recorderWithRuns() {
   const print = (...payloads: string[]) => {
     const parsed = parseShellIntegrationChunk(payloads.map(marker).join(""), state);
     state = parsed.state;
-    recorder.output(parsed.events);
+    return recorder.output(parsed.events);
   };
-  return { runs, recorder, print };
+  return { runs, recorder, writer, print };
 }
 
+test("a done edge whose agent was started again before the gate's verdict keeps the new record", async () => {
+  const { runs, recorder, writer, print } = recorderWithRuns();
+  print("agent;codex;start");
+  // The done and a new start in one read; the gate's verdict comes after.
+  const [firstEnd] = print("agent;codex;done;0", "agent;codex;start");
+  recorder.agentEnded("codex", firstEnd);
+  await Bun.sleep(20);
+  expect(runs.every((intent) => intent.type === "start")).toBe(true);
+  // After a server restart the recorder knows no start: the verdict goes to
+  // the writer with the agent's name, and the database keeps a record of
+  // another agent (clearAgentSessionOf matches the name).
+  const fresh = createAgentResumeRecorder(writer);
+  const [afterRestart] = fresh.output(
+    parseShellIntegrationChunk(marker("agent;claude;done;0")).events,
+  );
+  fresh.agentEnded("claude", afterRestart);
+  await Bun.sleep(20);
+  expect(runs[runs.length - 1]).toEqual({ type: "ended", agentName: "claude" });
+});
+
+test("a short run whose start and done arrive in one read is cleared by its verdict", async () => {
+  const { runs, recorder, print } = recorderWithRuns();
+  const [end] = print("agent;codex;start", "agent;codex;done;0");
+  recorder.agentEnded("codex", end);
+  await Bun.sleep(20);
+  expect(runs).toEqual([
+    { type: "start", agentName: "codex", sessionId: null },
+    { type: "ended", agentName: "codex" },
+  ]);
+});
+
+// Review point 3 (round 3): a done marker for one agent says nothing about
+// another, and a verdict clears only when no start came after the done marker
+// it answers.
 test("a late verdict about an earlier end of agent A does not clear the record of A started again, even after a done marker for agent B", async () => {
   const { runs, recorder, print } = recorderWithRuns();
   print("agent;claude;start;sid=0f0e0d0c-1111-2222-3333-444455556666");
   // A ends; its done marker goes to the gate, whose verdict takes a while.
-  print("agent;claude;done;0");
+  const [firstEnd] = print("agent;claude;done;0");
   // A is started again (a new record), then a done marker for B is printed.
   print("agent;claude;start;sid=7a7b7c7d-aaaa-4bbb-8ccc-ddddeeeeffff");
   print("agent;codex;done;0");
   // The gate's late verdict about the FIRST end of A.
-  recorder.agentEnded("claude");
+  recorder.agentEnded("claude", firstEnd);
   await Bun.sleep(20);
   expect(runs.some((intent) => intent.type === "ended")).toBe(false);
   expect(runs[runs.length - 1]).toEqual({
@@ -483,8 +507,8 @@ test("a late verdict about an earlier end of agent A does not clear the record o
 test("a plain end still clears", async () => {
   const { runs, recorder, print } = recorderWithRuns();
   print("agent;codex;start");
-  print("agent;codex;done;0");
-  recorder.agentEnded("codex");
+  const [end] = print("agent;codex;done;0");
+  recorder.agentEnded("codex", end);
   await Bun.sleep(20);
   expect(runs).toEqual([
     { type: "start", agentName: "codex", sessionId: null },
@@ -495,24 +519,89 @@ test("a plain end still clears", async () => {
 test("two ends of the same agent with a start between them: the first verdict clears nothing, the second clears", async () => {
   const { runs, recorder, print } = recorderWithRuns();
   print("agent;claude;start");
-  print("agent;claude;done;0");
+  const [firstEnd] = print("agent;claude;done;0");
   print("agent;claude;start");
   // The verdict about the first end arrives after the new start.
-  recorder.agentEnded("claude");
+  recorder.agentEnded("claude", firstEnd);
   await Bun.sleep(20);
   expect(runs.some((intent) => intent.type === "ended")).toBe(false);
   // The second session ends; its own verdict clears.
-  print("agent;claude;done;0");
-  recorder.agentEnded("claude");
+  const [secondEnd] = print("agent;claude;done;0");
+  recorder.agentEnded("claude", secondEnd);
   await Bun.sleep(20);
   expect(runs[runs.length - 1]).toEqual({ type: "ended", agentName: "claude" });
   // A done marker for B between the end of A and A's verdict changes nothing
   // about A.
   const second = recorderWithRuns();
   second.print("agent;claude;start");
-  second.print("agent;claude;done;0");
+  const [end] = second.print("agent;claude;done;0");
   second.print("agent;codex;done;0");
-  second.recorder.agentEnded("claude");
+  second.recorder.agentEnded("claude", end);
   await Bun.sleep(20);
   expect(second.runs[second.runs.length - 1]).toEqual({ type: "ended", agentName: "claude" });
+});
+
+// Re-check of review point 3: the number travels with the check. A done
+// marker printed while a check reads the process list (here a forged one for
+// the SAME agent, after the agent was started again) waits for the next round
+// with its own number; it cannot change what the running check's verdict is
+// about.
+test("a forged done marker of the same agent, printed while the first check still reads, does not let the late verdict clear the newer record", async () => {
+  // The first read of the process list answers late, with what it saw when
+  // it began: no claude. Every later read sees the new claude running.
+  let releaseFirst: (tree: string[]) => void = () => {};
+  let reads = 0;
+  const { runs, print } = recorderBehindGate(() => {
+    reads += 1;
+    if (reads === 1) {
+      return new Promise<string[]>((resolve) => {
+        releaseFirst = resolve;
+      });
+    }
+    return Promise.resolve(["bash", "node /usr/local/bin/claude"]);
+  });
+  const second = "7a7b7c7d-aaaa-4bbb-8ccc-ddddeeeeffff";
+  print("agent;claude;start;sid=0f0e0d0c-1111-2222-3333-444455556666");
+  print("agent;claude;done;0"); // the real end: the first check starts reading
+  print("agent;claude;start;sid=" + second); // started again
+  print("agent;claude;done;0"); // forged, while the first check still reads
+  releaseFirst(["bash"]);
+  await Bun.sleep(120); // the forged marker's own check and its later look
+  expect(runs.some((intent) => intent.type === "ended")).toBe(false);
+  expect(runs[runs.length - 1]).toEqual({
+    type: "start",
+    agentName: "claude",
+    sessionId: second,
+  });
+  expect(reads).toBe(3);
+});
+
+test("the gate hands each verdict the stamp of the newest edge that waited when its round began", async () => {
+  const forwarded: Array<[string, number | undefined]> = [];
+  let releaseFirst: (tree: string[]) => void = () => {};
+  let reads = 0;
+  const term: GateTerm = { id: "t8" };
+  const gate = createAgentDoneGate<GateTerm>({
+    readProcessTree: () => {
+      reads += 1;
+      if (reads === 1) {
+        return new Promise<string[]>((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+      return Promise.resolve(["bash"]);
+    },
+    forward: (_term, agentName, stamp) => void forwarded.push([agentName, stamp]),
+    spacingMs: 20,
+  });
+  gate.edge(term, "claude", 1); // the first round begins with this edge
+  gate.edge(term, "claude", 2); // arrives while that round reads: it waits
+  gate.edge(term, "claude", 3); // a newer one before the next round replaces it
+  releaseFirst(["bash"]);
+  await Bun.sleep(80);
+  expect(forwarded).toEqual([
+    ["claude", 1],
+    ["claude", 3],
+  ]);
+  expect(reads).toBe(2);
 });

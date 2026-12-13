@@ -98,6 +98,30 @@ none and returns `no_server`. Seen to fail with the call left out ("buffer" for 
   before decoding; the decoded bytes are still checked.
 - **Limit (point 4, rejected):** written in the design note (check 1) and `docs/security-model.md` 8.3.
 
+## After the re-check (branch `fix/s12b-recheck`)
+
+The one re-check of the P1 points called point 2 closed, found no new P1, and left two interleavings open. Both are
+closed here; point 4 stays rejected, with one more reason in the design note.
+
+- **A failed question is not "no server" (point 1).** `applyServerOptionsIfRunning` took every failed
+  `list-sessions` for "no server", so a question that failed for another reason while an old server ran ended the
+  retry before it began. Now "no server" needs proof: the socket file is missing, or tmux's own words about a stale
+  socket (`isTmuxNoServerError`). Anything else is "failed" and is tried again.
+- **The number travels with the check (point 3).** A second done marker of the SAME agent, printed while the first
+  check still read the process list, overwrote the recorder's per-agent note, and the late verdict then cleared the
+  record of the agent started again. The per-agent note is gone: `output()` returns a number for each done marker,
+  `edge()` of the agent-done gate takes it, a round answers the newest edge that waited when it began, and
+  `forward` hands the number back to `agentEnded`. `server.ts` lets the recorder read a read's markers before the
+  gate gets its done edges.
+
+Tests, each seen to fail first: the failed question with the socket there (expected "failed", got "no_server"); the
+same-agent sequence through the real gate, run against the old calls first (the record was cleared). Added as guards:
+"no server" with proof still says so; a short run whose start and done arrive in one read is still cleared; the gate
+hands each verdict the number of the newest edge that waited when its round began.
+
+This small change had its own review (one point, P2, taken): only "no such file" proves the socket missing; a socket
+path that cannot be read proves nothing and the question stays a failure. Its test (a link to itself) failed first.
+
 Tests, each seen to fail first: the order (export missing, then `FIXED` "toEqual" failed on the old order); the
 retry tests (no such method); the once-only error line (no line before); the replay numbers (no such export); the
 recorder sequence "A ends, A starts again, B done, late verdict about A" (the record was cleared before); size and

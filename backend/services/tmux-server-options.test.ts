@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -326,20 +326,29 @@ test("the clipboard commands are the first three of DeckTerm's server option seq
 // A stand-in tmux on a private PATH: list-sessions answers (a server runs);
 // the option sequence fails its first `fails` times, then succeeds. Every call
 // is logged.
-async function standInTmux(fails: number) {
+async function standInTmux(
+  fails: number,
+  // The question `list-sessions`: fails its first `fails` times with `said`
+  // on stderr, then answers.
+  list: { fails: number; said: string } = { fails: 0, said: "" },
+) {
   const root = await mkdtemp(join(tmpdir().length > 60 ? "/tmp" : tmpdir(), "dtso-"));
   roots.push(root);
   const bin = join(root, "bin");
   await mkdir(bin, { recursive: true });
   const log = join(root, "calls");
   const count = join(root, "count");
+  const listCount = join(root, "list-count");
   await Bun.write(
     join(bin, "tmux"),
     [
       "#!/bin/bash",
       `printf '%s\\n' "$*" >> '${log}'`,
       'case "$*" in',
-      "  *list-sessions*) exit 0 ;;",
+      "  *list-sessions*)",
+      `    l=$(cat '${listCount}' 2>/dev/null || echo 0); l=$((l + 1)); echo "$l" > '${listCount}'`,
+      `    if [ "$l" -le ${list.fails} ]; then echo '${list.said}' >&2; exit 1; fi`,
+      "    exit 0 ;;",
       "  *set-clipboard*)",
       `    n=$(cat '${count}' 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > '${count}'`,
       `    if [ "$n" -le ${fails} ]; then echo "stand-in refusal" >&2; exit 1; fi`,
@@ -351,9 +360,10 @@ async function standInTmux(fails: number) {
   );
   await chmod(join(bin, "tmux"), 0o755);
   const PATH = `${bin}:/usr/bin:/bin`;
+  const socket = join(root, "tmux", "t.sock");
   const backend = new TmuxTerminalBackend({
     namespace: "t",
-    socketPath: join(root, "tmux", "t.sock"),
+    socketPath: socket,
     pipeDir: join(root, "pipes"),
     shellCommandResolver: async () => ["/bin/sh"],
     env: { PATH, HOME: root },
@@ -362,7 +372,7 @@ async function standInTmux(fails: number) {
     existsSync(log)
       ? readFileSync(log, "utf8").split("\n").filter((line) => line.includes("set-clipboard")).length
       : 0;
-  return { backend, PATH, optionCalls };
+  return { backend, PATH, optionCalls, socket };
 }
 
 async function withPath<T>(PATH: string, fn: () => Promise<T>): Promise<T> {
@@ -447,4 +457,67 @@ test("ensureServerOptions reads the exit code: one error line until it next succ
   expect(errors[0]).toContain("exit 1");
   expect(errors[0]).toContain("still created");
   expect((backend as any).serverOptionsApplied).toBe(true);
+});
+
+// Re-check of review point 1. A question to tmux that fails means "no server"
+// only with proof that nobody listens: the socket file is missing, or tmux
+// says so in its own words (a stale socket). Any other failure (a lost
+// answer, a refused permission, a client that could not start) is a failure,
+// and the start-up application is tried again.
+async function leaveSocketFile(socket: string) {
+  await mkdir(dirname(socket), { recursive: true });
+  await Bun.write(socket, "");
+}
+
+test("a question to tmux that fails while its socket is there is not 'no server': it is tried again until the options are applied", async () => {
+  const { backend, PATH, optionCalls, socket } = await standInTmux(0, {
+    fails: 1,
+    said: "server exited unexpectedly",
+  });
+  await leaveSocketFile(socket);
+  const out = captureConsole();
+  try {
+    await withPath(PATH, async () => {
+      expect(await backend.applyServerOptionsIfRunning()).toBe("failed");
+      expect(await backend.retryServerOptions({ intervalMs: 10, attempts: 10 })).toBe("applied");
+    });
+  } finally {
+    out.restore();
+  }
+  expect(optionCalls()).toBe(1);
+  expect(out.lines.join("\n")).toContain("applied to the running tmux server on try 1");
+});
+
+test("'no server' is said only with proof: tmux's own words about a stale socket, or no socket file at all", async () => {
+  const stale = await standInTmux(0, {
+    fails: 1_000,
+    said: "no server running on /tmp/x.sock",
+  });
+  await leaveSocketFile(stale.socket);
+  await withPath(stale.PATH, async () => {
+    expect(await stale.backend.applyServerOptionsIfRunning()).toBe("no_server");
+  });
+  // No socket file: nobody can listen, whatever the failed question printed
+  // (the system's message for a missing file comes in the machine's language).
+  const absent = await standInTmux(0, { fails: 1_000, said: "chyba spojení" });
+  await withPath(absent.PATH, async () => {
+    expect(await absent.backend.applyServerOptionsIfRunning()).toBe("no_server");
+  });
+  expect(stale.optionCalls() + absent.optionCalls()).toBe(0);
+});
+
+// The slice's own review: only a socket file that is proved missing counts.
+// A socket path that cannot be read (here a link to itself; a refused
+// permission or a disk error read the same way) proves nothing, so the
+// failed question stays a failure and is tried again.
+test("a socket path that cannot be read is no proof that no server runs", async () => {
+  const { backend, PATH, socket } = await standInTmux(0, {
+    fails: 1_000,
+    said: "chyba spojení",
+  });
+  await mkdir(dirname(socket), { recursive: true });
+  await symlink(socket, socket);
+  await withPath(PATH, async () => {
+    expect(await backend.applyServerOptionsIfRunning()).toBe("failed");
+  });
 });
