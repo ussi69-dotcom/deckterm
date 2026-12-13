@@ -75,6 +75,11 @@ trial, no model call): 0.4 s after the server named the agent the payload read b
 attention; after the answer it read idle (for one sample by the screen rules, after the `clear`,
 then by the report) with the done attention.
 
+Seen on the development instance after the landing (same trial): once the screen rules had read
+the same prompt as blocked they took the source over and the kind was lost from the payload. Fixed
+in a follow-up commit, with a test that failed first: when the report says blocked too it stays
+the source and keeps its kind; the screen wins only over a report that says something else.
+
 ## Follow-ups
 
 - A real error status: the page has an Error row for an unseen error attention; a reported

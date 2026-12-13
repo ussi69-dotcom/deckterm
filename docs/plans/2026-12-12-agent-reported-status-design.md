@@ -134,7 +134,7 @@ The table (report in force × latest screen verdict):
 | none | any | the screen rules, as before | fallback |
 | working | working, idle, no match | working | the report decides between working and idle |
 | idle, done, error | working, idle, no match | idle | the same |
-| blocked | any | blocked | the agent says it waits for the person |
+| blocked | any | blocked, with the report as the source and its kind kept, also when a screen rule reads blocked too | the agent says it waits for the person |
 | working, idle, done, error | blocked | blocked (screen rule) | a report never hides a prompt on the screen |
 | any | skip or unknown | unchanged | as before: no verdict keeps the last one |
 

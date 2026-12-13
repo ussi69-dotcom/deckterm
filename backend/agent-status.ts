@@ -352,8 +352,9 @@ function reportedStatus(state: AgentReportedState): AgentStatus {
 }
 
 /**
- * The status while a report is in force: the screen's blocked wins (a report
- * never hides a prompt), else the newest report decides.
+ * The status while a report is in force: the screen's blocked wins over a
+ * reported working or idle (a report never hides a prompt), else the newest
+ * report decides.
  */
 function settleReportedStatus(
   next: AgentStatusRecord,
@@ -370,7 +371,9 @@ function settleReportedStatus(
 ): AgentStatusStep {
   const newest = next.reports[next.reports.length - 1];
   if (!newest) return { record: next, effects };
-  if (next.screenBlocked) {
+  // When the report says blocked too, it stays the source (its kind is kept);
+  // the screen wins only over a report that says something else.
+  if (next.screenBlocked && newest.state !== "blocked") {
     next.reportedState = null;
     next.reportedKind = null;
     commitStatus(next, previous, "blocked", {
