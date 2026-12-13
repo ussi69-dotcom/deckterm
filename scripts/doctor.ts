@@ -273,16 +273,28 @@ console.log(`port=${portValid ? portText : "(value not shown: it is not a port n
 console.log(`publish_mode=${shownMode(mode || "local")}`);
 
 // Credential-like settings: present, placeholder or missing, never the value.
+// The two Cloudflare Access values are used only with Cloudflare Access
+// (CF_ACCESS_REQUIRED=1, or publish mode cloudflare-access or the older
+// cloudflare). In any other way in (one person through a tunnel, company
+// sign-in, ...) a missing one is not mentioned, and a set one is marked as
+// not used, so nothing reads as missing that the server does not need.
+const CF_ACCESS_NAMES = ["CF_ACCESS_TEAM_NAME", "CF_ACCESS_AUD"];
+const cfAccessUsed = values.CF_ACCESS_REQUIRED === "1" || mode === "cloudflare-access" || mode === "cloudflare";
 const secretNames = [
   ...new Set([
-    "CF_ACCESS_TEAM_NAME",
-    "CF_ACCESS_AUD",
+    ...CF_ACCESS_NAMES,
     ...[...fileKeys, ...Object.keys(unitValues ?? {})].filter((key) => SECRET_NAME_PATTERN.test(key)),
   ]),
 ];
-console.log("settings (values not shown):");
+const settingLines: string[] = [];
 for (const name of secretNames) {
-  console.log(`  ${name}: ${settingPresence(values[name])}`);
+  const presence = settingPresence(values[name]);
+  if (cfAccessUsed || !CF_ACCESS_NAMES.includes(name)) settingLines.push(`  ${name}: ${presence}`);
+  else if (presence !== "missing") settingLines.push(`  ${name}: ${presence} (not used in this mode)`);
+}
+if (settingLines.length) {
+  console.log("settings (values not shown):");
+  for (const line of settingLines) console.log(line);
 }
 
 // --- The unit: names and verdicts only ------------------------------------
