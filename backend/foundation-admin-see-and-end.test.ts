@@ -643,3 +643,121 @@ test("doctor: the admin-see-and-end check reaches an administrator, never a memb
   );
   expect(JSON.stringify(asMember.body)).not.toContain("per administrator");
 });
+
+// ---------------------------------------------------------------------------
+// M8b: the page asks why its terminal socket was refused. A POST to the
+// socket's own URL runs the upgrade's checks and answers the reason as JSON
+// (the browser cannot read a refused upgrade); it never opens a socket and
+// never changes the session. The upgrade's own answers stay as they were.
+// ---------------------------------------------------------------------------
+
+async function checkSocket(id: string, headers: Record<string, string> = {}) {
+  const res = await fetch(new URL(`/ws/terminals/${id}?clientId=c1`, server!.url), {
+    method: "POST",
+    headers: { Origin: "http://localhost:4174", ...headers },
+    signal: AbortSignal.timeout(3000),
+  });
+  const text = await res.text();
+  let body: any = null;
+  try {
+    body = JSON.parse(text);
+  } catch {}
+  return { status: res.status, body, text };
+}
+
+test("M8b: the socket check on another person's terminal answers 403 foreign_person_terminal as JSON and audits it as a check", async () => {
+  const id = await sharedForeignTerminal();
+  const before = auditRows("action = ? AND resource_id = ?", "terminal.attach", id).length;
+  const answer = await asRole("admin", () => checkSocket(id));
+  expect(answer.status).toBe(403);
+  expect(answer.body).toMatchObject({
+    reason: "foreign_person_terminal",
+    capability: "terminal.attach",
+    resourceType: "terminal",
+  });
+  const rows = auditRows("action = ? AND resource_id = ?", "terminal.attach", id).slice(before);
+  expect(rows.map((row) => [row.decision, row.reason, row.data])).toEqual([
+    ["deny", "foreign_person_terminal", { check: true }],
+  ]);
+});
+
+test("M8b: the socket check on the caller's own terminal answers ok, writes no allow row and leaves a scheduled close alone", async () => {
+  const id = await createOwnTerminal();
+  const later = await app.fetch(
+    new Request(`http://deckterm.test/api/terminals/${id}/close-later`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    }),
+  );
+  expect(later.status).toBe(200);
+  const scheduledBefore = (() => {
+    const db = openDb();
+    try {
+      return (
+        db.query("SELECT termination_scheduled_at AS at FROM terminal_sessions WHERE id = ?").get(id) as {
+          at: string | null;
+        }
+      ).at;
+    } finally {
+      db.close();
+    }
+  })();
+  expect(scheduledBefore).not.toBe(null);
+  const before = auditRows("action = ? AND resource_id = ?", "terminal.attach", id).length;
+
+  const answer = await checkSocket(id);
+  expect(answer).toMatchObject({ status: 200, body: { ok: true } });
+  expect(auditRows("action = ? AND resource_id = ?", "terminal.attach", id).length).toBe(before);
+  const db = openDb();
+  try {
+    const row = db
+      .query("SELECT termination_scheduled_at AS at FROM terminal_sessions WHERE id = ?")
+      .get(id) as { at: string | null };
+    expect(row.at).toBe(scheduledBefore);
+  } finally {
+    db.close();
+  }
+  await deleteTerminal(id);
+});
+
+test("M8b: the socket check of a missing terminal answers 404 JSON; without a trusted Origin it is refused like an upgrade", async () => {
+  const missing = await checkSocket("term_m8b_missing");
+  expect(missing.status).toBe(404);
+  expect(missing.body).toEqual({ error: "Terminal not found" });
+
+  const id = await sharedForeignTerminal();
+  const untrusted = await checkSocket(id, { Origin: "https://evil.example" });
+  expect(untrusted).toMatchObject({ status: 403, text: "Untrusted WebSocket origin" });
+});
+
+test("M8b: the upgrade's own refusal keeps its plain answer", async () => {
+  const id = await sharedForeignTerminal();
+  const res = await asRole("admin", () =>
+    fetch(new URL(`/ws/terminals/${id}`, server!.url), {
+      headers: { Origin: "http://localhost:4174", connection: "Upgrade", upgrade: "websocket" },
+      signal: AbortSignal.timeout(3000),
+    }),
+  );
+  expect(res.status).toBe(403);
+  expect(await res.text()).toBe("Forbidden");
+});
+
+test("M8b: the status answer's auth.maySetup is the onboarding gate's decision (owner and admin yes, member no)", async () => {
+  const may = async () =>
+    (await json(await app.fetch(new Request("http://deckterm.test/api/foundation/status")))).auth.maySetup;
+  expect(await may()).toBe(true);
+  expect(await asRole("admin", may)).toBe(true);
+  expect(await asRole("member", may)).toBe(false);
+  const refused = await asRole("member", async () =>
+    app.fetch(
+      new Request("http://deckterm.test/api/onboarding/remediate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ remediationId: "m8b-not-a-real-fix" }),
+      }),
+    ),
+  );
+  expect(refused.status).toBe(403);
+  expect((await json(refused)).reason).toBe("missing_role");
+});

@@ -336,3 +336,164 @@ test("an output-overflow close (1013) is an ordinary reconnect", async () => {
   }
   expect(classify.isServerRestartClose(1013)).toBe(false);
 });
+
+// M8b: why a terminal's connection was refused. The browser gets no reason
+// for a refused WebSocket upgrade, so once per failed series the page asks
+// the server with a POST to the same URL (the upgrade's own checks, answered
+// as JSON, nothing opened) and shows the sentence from refusalText.
+import {
+  classifyRefusalCheck,
+  createRefusalCheckGate,
+  refusalCheckUrl,
+  refusedOverlayMessage,
+} from "./reconnect-classify";
+import { refusalText } from "./access-denied";
+
+test("M8b: the check goes to the socket's own path and query", () => {
+  expect(refusalCheckUrl("wss://deck.example/ws/terminals/t1?clientId=c&mode=write")).toBe(
+    "/ws/terminals/t1?clientId=c&mode=write",
+  );
+  expect(refusalCheckUrl("ws://h/ws/terminals/t1")).toBe("/ws/terminals/t1");
+  expect(refusalCheckUrl("not a url")).toBe(null);
+});
+
+test("M8b: what the check's answer means", () => {
+  const refused = (reason) => ({ status: 403, payload: { error: "DeckTerm capability denied", reason } });
+  // "This session is not yours", a turned-off account, an identity conflict:
+  // permanent, so reconnecting stops.
+  for (const reason of [
+    "foreign_person_terminal",
+    "missing_capability",
+    "legacy_owner_mismatch",
+    "user_disabled",
+    "identity_conflict",
+  ]) {
+    expect(classifyRefusalCheck({ ...refused(reason), companySignIn: false })).toBe("refused");
+  }
+  expect(classifyRefusalCheck({ ...refused("bootstrap_required") })).toBe("blocked");
+  // Sign in again: company sign-in has its own stop; otherwise the sentence.
+  expect(classifyRefusalCheck({ status: 401, payload: { reason: "signin_required" }, companySignIn: true })).toBe("signin");
+  expect(classifyRefusalCheck({ status: 401, payload: null, companySignIn: false })).toBe("refused");
+  expect(classifyRefusalCheck({ status: 404, payload: { error: "Terminal not found" } })).toBe("gone");
+  // No answer, the server would accept now, a server error, a 403 with no
+  // reason (an origin refusal): today's behaviour, keep reconnecting.
+  for (const status of [0, 200, 500, 503]) {
+    expect(classifyRefusalCheck({ status, payload: null })).toBe("retry");
+  }
+  expect(classifyRefusalCheck({ status: 403, payload: null })).toBe("retry");
+});
+
+test("M8b: the overlay sentence is refusalText's, never a code or an id", () => {
+  const foreign = refusedOverlayMessage(
+    { status: 403, payload: { reason: "foreign_person_terminal", resourceType: "terminal", resourceId: "term_9" } },
+    refusalText,
+  );
+  expect(foreign).toBe(refusalText({ reason: "foreign_person_terminal" }, { status: 403, scope: "terminal" }));
+  expect(foreign).toContain("belongs to another person");
+  const notYours = refusedOverlayMessage(
+    { status: 403, payload: { reason: "missing_capability", capability: "terminal.attach", resourceType: "terminal", resourceId: "term_9" } },
+    refusalText,
+  );
+  expect(notYours).toContain("not started under your account");
+  for (const text of [foreign, notYours]) {
+    expect(text).not.toContain("term_9");
+    expect(text).not.toContain("terminal.attach");
+  }
+  expect(refusedOverlayMessage({ status: 401, payload: null }, refusalText).toLowerCase()).toContain("sign");
+  // Without the explainer (an older page): one plain line.
+  expect(refusedOverlayMessage({ status: 403, payload: {} }, undefined)).toBe(
+    "The server refused this terminal's connection.",
+  );
+});
+
+test("M8b: at most one check per failed series; an open connection or a manual Retry starts a new series", () => {
+  const gate = createRefusalCheckGate();
+  expect(gate.take()).toBe(true);
+  expect(gate.take()).toBe(false);
+  expect(gate.take()).toBe(false);
+  gate.reset();
+  expect(gate.take()).toBe(true);
+  expect(gate.take()).toBe(false);
+});
+
+function failedSeries({ checkStatus, checkBody, companySignIn = false }) {
+  const asked = [];
+  const fetchStub = async (url, init = {}) => {
+    asked.push(`${init.method || "GET"} ${url}`);
+    if (String(url).startsWith("/ws/terminals/")) {
+      if (checkStatus === "offline") throw new TypeError("network down");
+      return new Response(JSON.stringify(checkBody ?? {}), { status: checkStatus });
+    }
+    if (String(url) === "/api/auth/me") return new Response("{}", { status: 200 });
+    if (String(url) === "/api/terminals") return new Response("{}", { status: 503 });
+    return new Response("{}", { status: 200 });
+  };
+  const { Rws, Socket } = loadReconnectingWebSocket(fetchStub);
+  const statuses = [];
+  const extras = [];
+  const rws = new Rws("ws://h/ws/terminals/t1?clientId=c", "t1", {
+    onMessage: () => {},
+    onStatusChange: (status, extra) => {
+      statuses.push(status);
+      extras.push(extra);
+    },
+    isCompanySignIn: () => companySignIn,
+  });
+  rws.startHeartbeat = () => {};
+  rws.baseDelay = 1;
+  rws.maxDelay = 2;
+  return { rws, Socket, statuses, extras, asked };
+}
+
+async function failConnects(Socket, count) {
+  for (let i = 0; i < count; i++) {
+    Socket.made.at(-1).closeWith(1006);
+    await Bun.sleep(15);
+  }
+}
+
+test("app.js: a refused upgrade (another person's session) stops reconnecting with the reason, after one check", async () => {
+  const run = failedSeries({
+    checkStatus: 403,
+    checkBody: { error: "DeckTerm capability denied", reason: "foreign_person_terminal", resourceType: "terminal" },
+  });
+  await failConnects(run.Socket, 3);
+  const checks = run.asked.filter((line) => line.startsWith("POST "));
+  expect(checks).toEqual(["POST /ws/terminals/t1?clientId=c"]);
+  expect(run.statuses.at(-1)).toBe("refused");
+  expect(run.extras.at(-1)).toEqual({
+    status: 403,
+    payload: { error: "DeckTerm capability denied", reason: "foreign_person_terminal", resourceType: "terminal" },
+  });
+  const sockets = run.Socket.made.length;
+  await Bun.sleep(30);
+  expect(run.Socket.made.length).toBe(sockets);
+  expect(run.rws.reconnectTimer).toBe(null);
+  run.rws.close();
+});
+
+test("app.js: a network failure keeps today's reconnecting and the check is not asked again in that series", async () => {
+  const run = failedSeries({ checkStatus: "offline" });
+  await failConnects(run.Socket, 6);
+  const checks = run.asked.filter((line) => line.startsWith("POST "));
+  expect(checks).toHaveLength(1);
+  expect(run.statuses).not.toContain("refused");
+  expect(run.statuses.at(-1)).toBe("reconnecting");
+  // A manual Retry starts a new series: one more check at most.
+  run.rws.retry();
+  await failConnects(run.Socket, 4);
+  expect(run.asked.filter((line) => line.startsWith("POST "))).toHaveLength(2);
+  run.rws.close();
+});
+
+test("app.js: sign-in ended (401) in company sign-in mode stops with Sign in again", async () => {
+  const run = failedSeries({
+    checkStatus: 401,
+    checkBody: { error: "signin_required", reason: "signin_required" },
+    companySignIn: true,
+  });
+  await failConnects(run.Socket, 3);
+  expect(run.statuses.at(-1)).toBe("signin_required");
+  expect(run.rws.reconnectTimer).toBe(null);
+  run.rws.close();
+});

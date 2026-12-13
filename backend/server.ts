@@ -83,6 +83,7 @@ import {
   validateOidcConfig,
   type OidcConfig,
 } from "./services/oidc-config";
+import { decideSetupAccess } from "./services/setup-access";
 import {
   browserRequestAllowed,
   configuredBrowserBoundary,
@@ -383,7 +384,6 @@ import {
   getFoundationUserById,
   getScopedGrantById,
   getTerminalSession,
-  getUserById,
   grantScopedCapability,
   hasScopedGrant,
   IdentityConflictError,
@@ -3691,83 +3691,21 @@ async function requireOnboardingAdmin(
     throw err;
   }
 
-  if (isFoundationLegacyBypassEnabled()) {
-    const state = await getFoundationState();
-    writeAuditEvent(state.db, {
-      actorUserId: ownerId,
-      action,
-      resourceType: "onboarding",
-      resourceId,
-      decision: "allow",
-      reason: "legacy_bypass",
-      data,
-    });
-    return { ok: true };
-  }
-
-  if (isEdgeProtectedTunnelMode(process.env)) {
-    const state = await getFoundationState();
-    writeAuditEvent(state.db, {
-      actorUserId: ownerId,
-      action,
-      resourceType: "onboarding",
-      resourceId,
-      decision: "allow",
-      reason: "edge_trusted_tunnel",
-      data,
-    });
-    return { ok: true };
-  }
-
+  // The decision itself is decideSetupAccess (services/setup-access.ts),
+  // the same one GET /api/foundation/status answers as auth.maySetup.
   const state = await getFoundationState();
-
-  if (!isBootstrapComplete(state)) {
+  const decision = decideSetupAccess(setupAccessFacts(state, ownerId));
+  if (decision.allow) {
     writeAuditEvent(state.db, {
       actorUserId: ownerId,
       action,
       resourceType: "onboarding",
       resourceId,
-      decision: "deny",
-      reason: "bootstrap_required",
-      data: {
-        ...data,
-        bootstrapMode: state.bootstrap.mode,
-        bootstrapTokenPath: state.bootstrap.tokenPath,
-      },
-    });
-    return {
-      ok: false,
-      status: 403,
-      body: foundationGateJson({
-        message: "DeckTerm bootstrap required",
-        reason: "bootstrap_required",
-        resourceType: "onboarding",
-        resourceId: resourceId || "*",
-      }),
-    };
-  }
-
-  const user = getUserById(state.db, ownerId);
-  if (!user || (user.role !== "owner" && user.role !== "admin")) {
-    writeAuditEvent(state.db, {
-      actorUserId: ownerId,
-      action,
-      resourceType: "onboarding",
-      resourceId,
-      decision: "deny",
-      reason: "missing_role",
+      decision: "allow",
+      reason: decision.reason,
       data,
     });
-    return {
-      ok: false,
-      status: 403,
-      body: foundationGateJson({
-        message: "DeckTerm admin role required",
-        reason: "missing_role",
-        resourceType: "onboarding",
-        resourceId: resourceId || "*",
-      }),
-    };
+    return { ok: true };
   }
 
   writeAuditEvent(state.db, {
@@ -3775,11 +3713,44 @@ async function requireOnboardingAdmin(
     action,
     resourceType: "onboarding",
     resourceId,
-    decision: "allow",
-    reason: "role_admin",
-    data,
+    decision: "deny",
+    reason: decision.reason,
+    data:
+      decision.reason === "bootstrap_required"
+        ? {
+            ...data,
+            bootstrapMode: state.bootstrap.mode,
+            bootstrapTokenPath: state.bootstrap.tokenPath,
+          }
+        : data,
   });
-  return { ok: true };
+  return {
+    ok: false,
+    status: 403,
+    body: foundationGateJson({
+      message:
+        decision.reason === "bootstrap_required"
+          ? "DeckTerm bootstrap required"
+          : decision.reason === "user_disabled"
+            ? "DeckTerm account disabled"
+            : "DeckTerm admin role required",
+      reason: decision.reason,
+      resourceType: "onboarding",
+      resourceId: resourceId || "*",
+    }),
+  };
+}
+
+// The facts decideSetupAccess needs, read the same way for the gate and for
+// the status answer: the person is looked up by the actor's own id.
+function setupAccessFacts(state: FoundationState, actorId: string) {
+  const user = getFoundationUserById(state.db, actorId);
+  return {
+    legacyBypass: isFoundationLegacyBypassEnabled(),
+    edgeTunnel: isEdgeProtectedTunnelMode(process.env),
+    bootstrapped: isBootstrapComplete(state),
+    user: user ? { role: user.role, disabled: user.disabled } : null,
+  };
 }
 
 // B3-S3 admin surfaces (/api/users*, /api/grants*): new privileged routes,
@@ -7489,6 +7460,11 @@ async function getFoundationStatus(
       // Company sign-in (slice O5a): the session row id stays on the server.
       actor: { ...actor, sessionId: undefined },
       user,
+      // Whether this caller may change things in Setup: the same decision
+      // as the onboarding gate (decideSetupAccess), so the page's "Open
+      // Setup" button follows the server, also under the legacy bypass or
+      // edge-tunnel mode where `user` can be null.
+      maySetup: decideSetupAccess(setupAccessFacts(state, actor.id)).allow,
       cloudflareAccessRequired: CF_ACCESS_REQUIRED,
       cloudflareAccessTeamConfigured: Boolean(CF_ACCESS_TEAM_NAME),
       cloudflareAccessAudienceConfigured: Boolean(CF_ACCESS_AUD),
@@ -18674,15 +18650,36 @@ async function startOwnedWebServer(
       }
 
       if (url.pathname.startsWith("/ws/terminals/")) {
+        // M8b: a POST to the same URL is the page asking why its upgrade was
+        // refused (a browser cannot read the answer to a refused upgrade).
+        // It runs the same checks in the same order and answers the reason
+        // as JSON with the same status. Like an upgrade attempt, it follows
+        // the path up to the attach decision, so it may bring a recorded
+        // session back into memory (restoreRecordedTmuxSessionSafely) and
+        // record a missing session row, and it writes deny rows (marked
+        // check). After the decision it stops: it never upgrades, writes no
+        // allow row and does not cancel a scheduled close. The trusted-origin
+        // rule above applies to it as to an upgrade (a page's POST carries an
+        // Origin). The upgrade's own answers stay plain text.
+        const checkOnly = req.method === "POST";
+        const refuse = (status: number, text: string, body: object) =>
+          checkOnly
+            ? Response.json(body, { status })
+            : new Response(text, { status });
+        const checkAudit = checkOnly ? { data: { check: true } } : {};
         const id = url.pathname.split("/").pop();
         if (!id) {
-          return new Response("Terminal ID required", { status: 400 });
+          return refuse(400, "Terminal ID required", {
+            error: "Terminal ID required",
+          });
         }
 
         const auth = await authenticateWebSocketRequest(req);
         if (!auth.ok) {
-          return new Response(auth.message || "Unauthorized", {
-            status: auth.status || 401,
+          const message = auth.message || "Unauthorized";
+          return refuse(auth.status || 401, message, {
+            error: message,
+            ...(message === "signin_required" ? { reason: message } : {}),
           });
         }
         // Company sign-in (review of the integrated pass, F2): in OIDC mode a
@@ -18694,9 +18691,15 @@ async function startOwnedWebServer(
           auth.actor,
         );
         if (!socketBinding.ok) {
-          return new Response("signin_required", { status: 401 });
+          return refuse(401, "signin_required", {
+            error: "signin_required",
+            reason: "signin_required",
+          });
         }
-        const routeCapability = getRouteCapability(req.method, url.pathname);
+        const routeCapability = getRouteCapability(
+          checkOnly ? "GET" : req.method,
+          url.pathname,
+        );
         if (!routeCapability) {
           return new Response("Missing route capability", { status: 500 });
         }
@@ -18726,8 +18729,12 @@ async function startOwnedWebServer(
               resourceId: id,
               decision: "deny",
               reason: "identity_conflict",
+              ...checkAudit,
             });
-            return new Response("Forbidden", { status: 403 });
+            return refuse(403, "Forbidden", {
+              error: "DeckTerm identity resolution conflict",
+              reason: "identity_conflict",
+            });
           }
           throw err;
         }
@@ -18740,8 +18747,18 @@ async function startOwnedWebServer(
             resourceId: id,
             decision: "deny",
             reason: "bootstrap_required",
+            ...checkAudit,
           });
-          return new Response("DeckTerm bootstrap required", { status: 403 });
+          return refuse(
+            403,
+            "DeckTerm bootstrap required",
+            foundationGateJson({
+              message: "DeckTerm bootstrap required",
+              reason: "bootstrap_required",
+              resourceType: "terminal",
+              resourceId: id,
+            }),
+          );
         }
 
         let term = terminals.get(id);
@@ -18755,7 +18772,9 @@ async function startOwnedWebServer(
             env: process.env,
           })
         ) {
-          return new Response("Terminal not found", { status: 404 });
+          return refuse(404, "Terminal not found", {
+            error: "Terminal not found",
+          });
         }
 
         if (!term) {
@@ -18769,14 +18788,18 @@ async function startOwnedWebServer(
                 restoreRecordedTmuxSessionSafely(state, recordedSession),
             });
             if (!restored.ok) {
-              return new Response("Terminal not found", { status: 404 });
+              return refuse(404, "Terminal not found", {
+                error: "Terminal not found",
+              });
             }
             term = restored.terminal ?? undefined;
           }
         }
 
         if (!term) {
-          return new Response("Terminal not found", { status: 404 });
+          return refuse(404, "Terminal not found", {
+            error: "Terminal not found",
+          });
         }
 
         if (!getTerminalSession(state.db, id)) {
@@ -18801,9 +18824,23 @@ async function startOwnedWebServer(
             resourceId: id,
             decision: "deny",
             reason: attachDecision.reason,
+            ...checkAudit,
           });
-          return new Response("Forbidden", { status: 403 });
+          return refuse(
+            403,
+            "Forbidden",
+            foundationGateJson({
+              message: "DeckTerm capability denied",
+              reason: attachDecision.reason,
+              capability: "terminal.attach",
+              resourceType: "terminal",
+              resourceId: id,
+            }),
+          );
         }
+        // The check stops here: this caller's upgrade would pass the attach
+        // decision (the disabled re-check below only closes a race window).
+        if (checkOnly) return Response.json({ ok: true });
         writeAuditEvent(state.db, {
           actorUserId: ownerId,
           action: routeCapability.capability,

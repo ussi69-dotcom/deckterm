@@ -96,12 +96,109 @@ function classifySocketClose({ code, opened, companySignIn, authMeStatus }) {
 // redraws the screen, and input typed meanwhile waits in the input queue.
 const OUTPUT_OVERFLOW_CLOSE_CODE = 1013;
 
+
+// M8b: why a terminal's connection was refused. A refused WebSocket upgrade
+// reaches the browser with no status and no reason (a 1006 close), so after
+// the third failed try of a series (where the page already starts asking the
+// server, see classifyReconnectFailure) it asks once: a POST to the socket's
+// own path and query, which the server answers with the upgrade's own checks
+// as JSON and never opens (backend/server.ts, the /ws/terminals/ branch).
+// Asked at most once per series: an open connection or a manual Retry starts
+// a new one. Never in a loop.
+
+/** The path and query of a terminal socket URL, for the POST that asks why
+ *  it was refused; null for a value that is not a URL. */
+function refusalCheckUrl(wsUrl) {
+  try {
+    const url = new URL(String(wsUrl));
+    return `${url.pathname}${url.search}`;
+  } catch {
+    return null;
+  }
+}
+
+/** One check per failed series: take() is true once, until reset(). */
+function createRefusalCheckGate() {
+  let asked = false;
+  return {
+    take() {
+      if (asked) return false;
+      asked = true;
+      return true;
+    },
+    reset() {
+      asked = false;
+    },
+  };
+}
+
+/** Ask the server why the socket at `wsUrl` was refused. Resolves
+ *  { status, payload }: status 0 and payload null when there was no answer. */
+async function askWhyRefused(fetchImpl, wsUrl) {
+  const target = refusalCheckUrl(wsUrl);
+  if (!target || typeof fetchImpl !== "function") return { status: 0, payload: null };
+  try {
+    const res = await fetchImpl(target, {
+      method: "POST",
+      credentials: "same-origin",
+    });
+    let payload = null;
+    try {
+      payload = await res.json();
+    } catch {
+      payload = null;
+    }
+    return { status: Number(res.status) || 0, payload };
+  } catch {
+    return { status: 0, payload: null };
+  }
+}
+
+// What the check's answer means for the reconnect loop:
+//   "signin"  - 401 in company sign-in mode: stop, show "Sign in again".
+//   "refused" - a 403 with a reason (another person's session, a session
+//               that is not yours, a turned-off account, an identity
+//               conflict), or a 401 outside company sign-in: permanent,
+//               stop and show the reason.
+//   "blocked" - bootstrap_required: no owner yet (the setup overlay).
+//   "gone"    - 404: the terminal is not there any more.
+//   "retry"   - no answer, 200 (the server would accept it now), a server
+//               error or a 403 without a reason: today's reconnecting.
+function classifyRefusalCheck({ status, payload, companySignIn }) {
+  const code = Number(status) || 0;
+  if (code === 401) return companySignIn ? "signin" : "refused";
+  if (code === 404) return "gone";
+  if (code === 403) {
+    const reason =
+      payload && typeof payload === "object" && typeof payload.reason === "string"
+        ? payload.reason
+        : "";
+    if (reason === "bootstrap_required") return "blocked";
+    return reason ? "refused" : "retry";
+  }
+  return "retry";
+}
+
+/** The overlay's sentence for a refused connection: refusalText's (web/
+ *  access-denied.js) with the terminal scope, or one plain line without it. */
+function refusedOverlayMessage({ status, payload }, refusalText) {
+  if (typeof refusalText === "function") {
+    return refusalText(payload, { status, scope: "terminal" });
+  }
+  return "The server refused this terminal's connection.";
+}
+
 const ReconnectClassify = {
   OUTPUT_OVERFLOW_CLOSE_CODE,
+  askWhyRefused,
+  classifyRefusalCheck,
   classifyReconnectFailure,
   classifySocketClose,
+  createRefusalCheckGate,
   formatReconnectAttempt,
   isServerRestartClose,
+  refusalCheckUrl,
+  refusedOverlayMessage,
   restartReconnectDelay,
   SERVER_RESTART_CLOSE_CODE,
 };
