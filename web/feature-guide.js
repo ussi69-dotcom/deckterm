@@ -67,7 +67,7 @@
     "quick-replies":
       "On a phone, answer an agent's prompt with one tap: 1, 2, 3, Enter, Esc, Shift+Tab, Ctrl+C",
     "needs-you-card":
-      "On a phone, an agent's question shows as a card with one button per answer; a tap sends that one key",
+      "On a phone, an agent's question shows as a card: a tap on an answer sends that one key, Hide folds the card",
     "attention-dot":
       "A dot on a tab means an agent there finished, hit an error or needs your input",
     "agent-resume":

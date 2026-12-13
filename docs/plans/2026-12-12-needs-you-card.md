@@ -14,9 +14,10 @@ not merged: it lands after the owner has seen a phone picture taken on a private
 - `backend/server.ts`: the card reader wired into the screen runner; `needsYou` on live rows of
   `GET /api/terminals` (attach check); `POST /api/terminals/:id/needs-you` (terminal.write, rate limit,
   `terminal.answer` audit row, the terminal's own capture and input path).
-- `web/needs-you-card.js` (new): the page's checks and the drawing (text only); `web/app.js` shows the card
-  above the chips, posts a tap and explains a refusal; `web/index.html` (the card's place and script);
-  `web/styles.css` (the card, tokens only, reduced motion respected).
+- `web/needs-you-card.js` (new): the page's checks and the drawing (text only, with the head that folds the
+  card); `web/app.js` shows the card above the chips, posts a tap, folds and unfolds, and explains a refusal;
+  `web/index.html` (the card's anchor above the extra-keys bar, and the script); `web/styles.css` (the card
+  floating over the terminal, tokens only, reduced motion respected).
 - `web/access-denied.js`: one sentence each for `question_changed`, `question_gone`, `question_answered`,
   `screen_unreadable`, `invalid_answer`. `web/feature-guide.js`: the card's line and a Help entry.
   `web/audit-trail.js`: "Answer an agent's question". `CHANGELOG.md`: one line under Unreleased.
@@ -35,7 +36,23 @@ not merged: it lands after the owner has seen a phone picture taken on a private
   list's `needsYou` field, the rate limit audited.
 - `backend/agent-screen-runner.test.ts`: the card comes from the evaluated capture and goes when the agent is idle.
 - `web/needs-you-card.test.js`: the page's re-check, when the card shows, the answer body (never Enter), the
-  refusal sentences, drawing with text only and no preselected choice.
+  refusal sentences, drawing with text only and no preselected choice, the head that folds the card, and the
+  card's place (an anchor of no height outside the extra-keys bar, so it cannot resize the terminal).
+- `backend/needs-you-answer.test.ts` also pins that a fresh capture's reading replaces the remembered card.
+
+## The phone trial (13 December 2026)
+
+On a private instance, a phone-sized page (430 by 740, touch) and a recorded Claude permission screen held open
+by a stand-in process: the card showed, and the tap was refused as `question_gone`. Cause: the card sat inside the
+extra-keys bar, so showing it shrank the terminal from 24 rows to 8 and the server's fresh capture no longer held
+the question. Fix: the card floats over the terminal (design, section 6), its head folds it, and an answer's fresh
+capture replaces the remembered card. After the fix the terminal keeps its size while the card shows, folds and
+unfolds, and the tap on "4" is written once. A live Codex update question on the same instance: stale fingerprint
+409, a choice the card does not have 400, "2" written, the same answer again 409.
+
+Headless Chromium draws xterm's WebGL canvas at the wrong scale under an emulated pixel ratio of 3 (the canvas
+buffer follows the CSS size); the pictures were taken with the default renderer. Nothing in the product changed
+for that.
 
 ## Open points
 

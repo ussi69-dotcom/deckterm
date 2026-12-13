@@ -246,3 +246,51 @@ describe("one answer per question", () => {
     expect(state.inFlight).toBe(false);
   });
 });
+
+// The terminal remembers the card of its last evaluated capture and sends it
+// with the terminal list. A capture taken for an answer is newer: what it
+// read replaces that, so a question that is gone stops being offered.
+describe("what the fresh capture read is handed back", () => {
+  const collect = () => {
+    const seen: Array<string | null> = [];
+    return { seen, dep: (card: { fingerprint: string } | null) => void seen.push(card?.fingerprint ?? null) };
+  };
+
+  test("no question on the screen: none is remembered", async () => {
+    const h = harness([IDLE]);
+    const c = collect();
+    const out = await answerNeedsYou(
+      { choice: "1", fingerprint: fingerprintOf(PERMISSION) },
+      { ...h.deps, seen: c.dep },
+      createNeedsYouAnswerState(),
+    );
+    expect(out.reason).toBe("question_gone");
+    expect(c.seen).toEqual([null]);
+    expect(h.written).toEqual([]);
+  });
+
+  test("another question: that one is remembered", async () => {
+    const h = harness([QUESTION]);
+    const c = collect();
+    const out = await answerNeedsYou(
+      { choice: "1", fingerprint: fingerprintOf(PERMISSION) },
+      { ...h.deps, seen: c.dep },
+      createNeedsYouAnswerState(),
+    );
+    expect(out.reason).toBe("question_changed");
+    expect(c.seen).toEqual([fingerprintOf(QUESTION)]);
+    expect(h.written).toEqual([]);
+  });
+
+  test("a capture that failed says nothing about the screen", async () => {
+    const h = harness([null]);
+    const c = collect();
+    const out = await answerNeedsYou(
+      { choice: "1", fingerprint: fingerprintOf(PERMISSION) },
+      { ...h.deps, seen: c.dep },
+      createNeedsYouAnswerState(),
+    );
+    expect(out.reason).toBe("screen_unreadable");
+    expect(c.seen).toEqual([]);
+  });
+});

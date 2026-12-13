@@ -63,6 +63,12 @@ export type NeedsYouAnswerDeps = {
   context(screen: string): Omit<NeedsYouInput, "screen">;
   /** Writes through the terminal's input path (the person's own account). */
   write(bytes: string): void;
+  /**
+   * What this fresh capture read (a card, or none), for the terminal to
+   * remember in place of what an older capture read. Not called when the
+   * capture failed.
+   */
+  seen?(card: NeedsYouCard | null): void;
 };
 
 export type NeedsYouAnswerReason =
@@ -114,6 +120,7 @@ export async function answerNeedsYou(
       return { status: 503, reason: "screen_unreadable", card: null };
     }
     const card = extractNeedsYouCard({ ...deps.context(screen), screen });
+    deps.seen?.(card);
     if (!card) return { status: 409, reason: "question_gone", card: null };
     if (card.fingerprint !== request.fingerprint) {
       return { status: 409, reason: "question_changed", card };

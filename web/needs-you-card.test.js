@@ -8,6 +8,7 @@ import {
   needsYouChoiceAriaLabel,
   needsYouChoiceText,
   needsYouTitle,
+  needsYouToggleText,
   normalizeNeedsYouCard,
   planNeedsYouAnswerResult,
   renderNeedsYouCard,
@@ -274,7 +275,9 @@ describe("drawing the card", () => {
     );
     renderNeedsYouCard(doc, root, hostile);
     const nodes = walk(root);
-    const buttons = nodes.filter((n) => n.tagName === "BUTTON");
+    const buttons = nodes.filter(
+      (n) => n.tagName === "BUTTON" && n.attributes["data-choice"] !== undefined,
+    );
     expect(buttons.map((b) => b.attributes["data-choice"])).toEqual(["1", "2", "cancel"]);
     expect(buttons.map((b) => b.textContent)).toEqual(["1<b>Yes</b><i>detail</i>", "2No", "Cancel"]);
     expect(buttons.every((b) => b.attributes.type === "button")).toBe(true);
@@ -292,10 +295,74 @@ describe("drawing the card", () => {
     expect(root.textContent).not.toContain("Enter");
   });
 
+  // The card covers the bottom rows of the terminal, so its head folds it
+  // to one line and back.
+  test("the head folds the card: Hide, then Show with nothing else in it", () => {
+    const doc = fakeDocument();
+    const root = doc.createElement("div");
+    const shown = normalizeNeedsYouCard(card());
+    renderNeedsYouCard(doc, root, shown);
+    let heads = walk(root).filter((n) => n.attributes["data-toggle"] === "collapse");
+    expect(heads.length).toBe(1);
+    expect(heads[0].tagName).toBe("BUTTON");
+    expect(heads[0].attributes.type).toBe("button");
+    expect(heads[0].attributes["aria-expanded"]).toBe("true");
+    expect(heads[0].textContent).toBe("Claude asks" + "Hide");
+    expect(heads[0].attributes["aria-label"]).toBe("Claude asks. Hide the question");
+    expect(root.attributes["data-collapsed"]).toBe("false");
+
+    renderNeedsYouCard(doc, root, shown, { collapsed: true });
+    const nodes = walk(root);
+    heads = nodes.filter((n) => n.attributes["data-toggle"] === "collapse");
+    expect(heads.length).toBe(1);
+    expect(heads[0].attributes["aria-expanded"]).toBe("false");
+    expect(heads[0].textContent).toBe("Claude asks" + "Show");
+    expect(heads[0].attributes["aria-label"]).toBe("Claude asks. Show the question");
+    expect(root.attributes["data-collapsed"]).toBe("true");
+    // Folded: no question and no choice is left to tap or to read out.
+    expect(nodes.filter((n) => n.attributes["data-choice"] !== undefined)).toEqual([]);
+    expect(root.textContent).toBe("Claude asks" + "Show");
+    expect(needsYouToggleText(false)).toBe("Hide");
+    expect(needsYouToggleText(true)).toBe("Show");
+  });
+
   test("the title names the agent", () => {
     expect(needsYouTitle({ agent: "claude" })).toBe("Claude asks");
     expect(needsYouTitle({ agent: "codex" })).toBe("Codex asks");
     expect(needsYouTitle({ agent: null })).toBe("The agent asks");
     expect(needsYouChoiceAriaLabel({ key: "2", label: "Skip" })).toBe("Answer 2: Skip");
+  });
+});
+
+// The server reads the question from the terminal's visible screen. A card
+// that took room from the terminal made the screen so short (8 rows on a
+// phone) that the question no longer fitted, and every answer was refused
+// as "gone". So the card floats over the bottom of the terminal instead.
+describe("the card floats over the terminal and never changes its size", () => {
+  const html = readFileSync(join(import.meta.dir, "index.html"), "utf8");
+  const css = readFileSync(join(import.meta.dir, "styles.css"), "utf8").replace(
+    /\/\*[\s\S]*?\*\//g,
+    "",
+  );
+  const rule = (selector) => {
+    const at = css.indexOf("\n" + selector + " {");
+    return at < 0 ? "" : css.slice(at, css.indexOf("}", at));
+  };
+
+  test("it sits in an anchor of no height above the keys bar, not inside it", () => {
+    const anchor = html.indexOf('class="needs-you-anchor"');
+    const cardAt = html.indexOf('id="needs-you-card"');
+    const keys = html.indexOf('id="extra-keys"');
+    expect(anchor).toBeGreaterThan(0);
+    expect(cardAt).toBeGreaterThan(anchor);
+    expect(keys).toBeGreaterThan(cardAt);
+    expect(rule(".needs-you-anchor")).toMatch(/position:\s*relative;/);
+    expect(rule(".needs-you-anchor")).toMatch(/height:\s*0;/);
+    expect(rule(".needs-you-card")).toMatch(/position:\s*absolute;/);
+    expect(rule(".needs-you-card")).toMatch(/bottom:/);
+  });
+
+  test("it goes away with the keys bar, where the chips are", () => {
+    expect(css).toContain(".needs-you-anchor:has(+ #extra-keys.hidden)");
   });
 });

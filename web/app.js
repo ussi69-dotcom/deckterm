@@ -2438,15 +2438,9 @@ class ExtraKeysManager {
     // the keyboard closed must not open it. Other layouts always refocus.
     let refocusOnTouchEnd = false;
 
-    // The "needs you" card (needs-you-card.js) sits in this bar but is made
-    // of real buttons with their own click handler: its touches are left to
-    // the browser (no key, no swipe, no preventDefault).
-    const inNeedsYouCard = (e) => Boolean(e.target?.closest?.(".needs-you-card"));
-
     extraKeys.addEventListener(
       "touchstart",
       (e) => {
-        if (inNeedsYouCard(e)) return;
         refocusOnTouchEnd =
           !this.tm?.isTouchLayout?.() ||
           Boolean(this.tm?.isTerminalInputFocused?.());
@@ -2478,7 +2472,6 @@ class ExtraKeysManager {
     extraKeys.addEventListener(
       "touchmove",
       (e) => {
-        if (inNeedsYouCard(e)) return;
         const touch = e.touches?.[0];
         if (!swipe || !touch) return;
         const dx = touch.clientX - swipe.startX;
@@ -2494,7 +2487,6 @@ class ExtraKeysManager {
     extraKeys.addEventListener(
       "touchend",
       (e) => {
-        if (inNeedsYouCard(e)) return;
         dbg("[ExtraKeys] touchend, touchedKey:", touchedKey);
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -2570,7 +2562,14 @@ class ExtraKeysManager {
     this.needsYouEl = document.getElementById("needs-you-card");
     this.needsYouKey = "";
     this.needsYouBusy = false;
+    // The question the person folded to its title (the card covers the
+    // bottom of the terminal); a new question shows unfolded again.
+    this.needsYouFolded = "";
     this.needsYouEl?.addEventListener("click", (e) => {
+      if (e.target?.closest?.("button[data-toggle]")) {
+        this.toggleNeedsYouFolded();
+        return;
+      }
       const button = e.target?.closest?.("button[data-choice]");
       if (button) void this.answerNeedsYou(button.getAttribute("data-choice"));
     });
@@ -2837,11 +2836,8 @@ class ExtraKeysManager {
     root.dataset.state = helpers.getQuickReplyState({
       agentState: active?.agentState ?? null,
     });
-    const cardChanged = this.syncNeedsYouCard(active, visible);
-    if (root.hidden === !visible) {
-      if (cardChanged && relayout) this.tm?.handleViewportResize?.();
-      return;
-    }
+    this.syncNeedsYouCard(active, visible);
+    if (root.hidden === !visible) return;
     root.hidden = !visible;
     this.updateRowOverflowFade(root);
     if (relayout) this.tm?.handleViewportResize?.();
@@ -2849,11 +2845,13 @@ class ExtraKeysManager {
 
   // The "needs you" card above the chips: the agent's question with one
   // button per choice, only where the chips show and only while the agent
-  // waits (needs-you-card.js decides). Returns whether it appeared or went.
+  // waits (needs-you-card.js decides). It floats over the terminal (see
+  // .needs-you-anchor in styles.css), so showing or hiding it needs no
+  // layout pass and never resizes the terminal.
   syncNeedsYouCard(active, chipsVisible) {
     const el = this.needsYouEl;
     const helpers = window.NeedsYouCard;
-    if (!el || !helpers) return false;
+    if (!el || !helpers) return;
     const card = helpers.normalizeNeedsYouCard(active?.needsYou ?? null);
     const show = helpers.shouldShowNeedsYouCard({
       chipsVisible,
@@ -2861,16 +2859,28 @@ class ExtraKeysManager {
       card,
       answeredFingerprint: active?.needsYouAnswered ?? null,
     });
-    const key = show ? `${this.tm?.activeId}:${card.fingerprint}` : "";
+    const question = show ? `${this.tm?.activeId}:${card.fingerprint}` : "";
+    const collapsed = show && this.needsYouFolded === question;
+    const key = question + (collapsed ? ":folded" : "");
     if (key !== this.needsYouKey) {
       this.needsYouKey = key;
       el.dataset.busy = "false";
-      if (show) helpers.renderNeedsYouCard(document, el, card);
+      if (show) helpers.renderNeedsYouCard(document, el, card, { collapsed });
       else el.replaceChildren();
     }
-    if (el.hidden === !show) return false;
     el.hidden = !show;
-    return true;
+  }
+
+  // The card's head: fold the question now shown to its title, or unfold it.
+  toggleNeedsYouFolded() {
+    const helpers = window.NeedsYouCard;
+    const id = this.tm?.activeId;
+    const active = this.tm?.terminals?.get(id);
+    const card = helpers?.normalizeNeedsYouCard(active?.needsYou ?? null);
+    if (!card) return;
+    const question = `${id}:${card.fingerprint}`;
+    this.needsYouFolded = this.needsYouFolded === question ? "" : question;
+    this.syncQuickReplies({ relayout: false });
   }
 
   // A tap on the card: the server re-reads the screen and types the choice

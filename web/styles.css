@@ -4142,15 +4142,41 @@ body.touch-input-mode .xterm .composition-view.active {
 /* The "needs you" card (web/needs-you-card.js): the agent's question and one
    button per choice, above the chips. Amber marks "needs you"; every choice
    looks the same, so none reads as the safe default. It scrolls on its own
-   when long (the bar around it takes no touch gestures). */
+   when long.
+
+   It floats over the bottom rows of the terminal from an anchor of no height
+   between the terminal and the keys bar, so showing it never changes the
+   terminal's size: the server reads the question from the terminal's visible
+   screen, and a card that took rows from it cut the question off (every
+   answer was then refused as "gone"). */
+.needs-you-anchor {
+  position: relative;
+  flex: 0 0 auto;
+  height: 0;
+  z-index: 20;
+}
+
+/* No keys bar, no chips: no card either. */
+.needs-you-anchor:has(+ #extra-keys.hidden) {
+  display: none;
+}
+
 .needs-you-card {
+  position: absolute;
+  left: var(--space-2);
+  right: var(--space-2);
+  bottom: var(--space-1);
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  max-height: 45vh;
+  /* At most 60 % of what is visible (the keyboard may be up); the head
+     folds it to one line. */
+  max-width: 560px;
+  max-height: calc(var(--app-vvh, 100vh) * 0.6);
+  box-shadow: 0 -6px 24px rgba(0, 0, 0, 0.45);
   overflow-y: auto;
   touch-action: pan-y;
-  padding: var(--space-2) var(--space-3);
+  padding: 0 var(--space-3) var(--space-2);
   border: 1px solid var(--needs);
   border-radius: var(--radius-md);
   background: var(--surface-2);
@@ -4161,11 +4187,43 @@ body.touch-input-mode .xterm .composition-view.active {
   display: none;
 }
 
+.needs-you-card[data-collapsed="true"] {
+  padding-bottom: 0;
+}
+
+/* The head: who asks, and the switch that folds the card to this line. */
+.needs-you-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-height: 44px;
+  /* The head's own height is the space above the question. */
+  margin: 0 0 calc(var(--space-2) * -1);
+  padding: 0;
+  border: 0;
+  background: var(--surface-2);
+  color: inherit;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
 .needs-you-title {
   margin: 0;
   color: var(--needs);
   font-size: var(--type-caption-size);
   font-weight: var(--weight-strong);
+}
+
+.needs-you-toggle {
+  color: var(--secondary);
+  font-size: var(--type-caption-size);
 }
 
 .needs-you-question {
@@ -4188,6 +4246,7 @@ body.touch-input-mode .xterm .composition-view.active {
   grid-template-columns: auto 1fr;
   column-gap: var(--space-2);
   align-items: baseline;
+  align-content: center;
   min-height: 44px;
   padding: var(--space-2) var(--space-3);
   border: 1px solid var(--border);
@@ -4222,6 +4281,7 @@ body.touch-input-mode .xterm .composition-view.active {
   overflow-wrap: anywhere;
 }
 
+.needs-you-head:focus-visible,
 .needs-you-choice:focus-visible,
 .needs-you-cancel:focus-visible {
   outline: 2px solid var(--focus);

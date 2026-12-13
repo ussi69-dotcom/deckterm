@@ -107,6 +107,15 @@
     return name + " asks";
   }
 
+  /**
+   * The head's switch. The card floats over the bottom rows of the terminal
+   * (it must not take rows from it: the server reads the question there), so
+   * the head folds it to one line when the person wants to see underneath.
+   */
+  function needsYouToggleText(collapsed) {
+    return collapsed ? "Show" : "Hide";
+  }
+
   /** "1 Yes": the digit the agent expects, then its label. */
   function needsYouChoiceText(option) {
     return option.key + " " + option.label;
@@ -148,14 +157,30 @@
    * textContent and attributes, so tests pass a small fake document). Every
    * piece of agent text is set with textContent.
    */
-  function renderNeedsYouCard(doc, root, card) {
+  function renderNeedsYouCard(doc, root, card, { collapsed = false } = {}) {
     const el = (tag, className, text) => {
       const node = doc.createElement(tag);
       if (className) node.className = className;
       if (text !== undefined) node.textContent = text;
       return node;
     };
-    const title = el("p", "needs-you-title", needsYouTitle(card));
+    const title = needsYouTitle(card);
+    const head = el("button", "needs-you-head");
+    head.setAttribute("type", "button");
+    head.setAttribute("data-toggle", "collapse");
+    head.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    head.setAttribute(
+      "aria-label",
+      title + ". " + needsYouToggleText(collapsed) + " the question",
+    );
+    head.appendChild(el("span", "needs-you-title", title));
+    head.appendChild(el("span", "needs-you-toggle", needsYouToggleText(collapsed)));
+    root.setAttribute("data-collapsed", collapsed ? "true" : "false");
+    if (collapsed) {
+      // Folded: nothing of the question is left to tap or to read out.
+      root.replaceChildren(head);
+      return;
+    }
     const question = el("p", "needs-you-question", card.question);
     const choices = el("div", "needs-you-choices");
     for (const option of card.options) {
@@ -175,7 +200,7 @@
     cancel.setAttribute("data-choice", "cancel");
     cancel.setAttribute("aria-label", "Cancel: send Esc");
     choices.appendChild(cancel);
-    root.replaceChildren(title, question, choices);
+    root.replaceChildren(head, question, choices);
   }
 
   const NeedsYouCard = {
@@ -184,6 +209,7 @@
     shouldShowNeedsYouCard,
     keepAnsweredFingerprint,
     needsYouTitle,
+    needsYouToggleText,
     needsYouChoiceText,
     needsYouChoiceAriaLabel,
     buildNeedsYouAnswerBody,

@@ -14955,6 +14955,11 @@ export function createWebApp(
           return needsYouContext(term, result);
         },
         write: (bytes) => deliverTerminalInput(term, bytes, true),
+        // This capture is newer than the one the last evaluation read: a
+        // question that is gone stops being sent with the terminal list.
+        seen: (card) => {
+          if (terminals.get(id) === term) term.needsYouCard = card;
+        },
       },
       term.needsYouAnswer,
     ).catch((err) => {

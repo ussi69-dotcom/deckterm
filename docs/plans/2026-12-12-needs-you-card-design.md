@@ -94,7 +94,8 @@ Body: `{ "choice": "1".."9" | "cancel", "fingerprint": "<32 hex>" }`, nothing el
 5. No card: 409 `question_gone`. Another fingerprint: 409 `question_changed` with the card now on screen. The same
    question answered less than 3 seconds ago: 409 `question_answered` (a second tap or a second device must not
    send a digit into whatever comes next). A choice the card does not have: 400 `invalid_answer`. A failed
-   capture: 503 `screen_unreadable`.
+   capture: 503 `screen_unreadable`. Whatever this capture read (a card, or none) replaces the card the terminal
+   remembered from its last evaluation, so a question that is gone stops being sent with the terminal list.
 6. Otherwise the digit (or Esc for Cancel) is written through the same input path the terminal socket uses, and
    nothing else (no Enter).
 
@@ -108,10 +109,16 @@ Every outcome after step 2 is recorded as `terminal.answer` with the choice and 
 - No choice is preselected or styled as the default, and Enter is never offered: Codex puts its cursor on
   "Update now", and a card must not make that look like the safe choice.
 - A refusal shows its one sentence as a toast and redraws with the card the server sent (or hides it).
-- The card sits in the extra-keys bar above the chips; the bar's touch handling leaves the card's touches alone,
-  so its buttons are ordinary buttons. It scrolls when long, uses the design tokens (amber `--needs` marks "needs
-  you"), and its entry animation runs only without reduced motion. It hides with the chips on a landscape phone
-  with the keyboard up.
+- The card floats over the bottom rows of the terminal, above the chips, from an anchor of no height between the
+  terminal and the extra-keys bar. It must never change the terminal's size: the server reads the question from the
+  terminal's visible screen. The first build put the card inside the bar; on a phone that took the terminal from 24
+  rows to 8, the question no longer fitted on the screen, and every answer was refused as `question_gone` (found in
+  the phone trial, 13 December 2026).
+- Because it covers part of the terminal, the card's head ("Claude asks") is a switch: Hide folds the card to that
+  one line, Show opens it again. A folded card holds no question and no choice. A new question shows unfolded.
+- It is at most 60 % of the visible height (the keyboard may be up) and scrolls when longer, uses the design tokens
+  (amber `--needs` marks "needs you"), and its entry animation runs only without reduced motion. It hides with the
+  chips: with the extra-keys bar, and on a landscape phone with the keyboard up.
 - `web/feature-guide.js` has its line; the audit trail names `terminal.answer` "Answer an agent's question".
 
 ## 7. What this does not do
@@ -121,3 +128,7 @@ Every outcome after step 2 is recorded as `terminal.answer` with the choice and 
 - No Enter, no typed text. "Type something else" (Claude) and "No, and tell Codex what to do differently" are
   offered like any other choice: their digit selects that row; typing the text is left to the keyboard.
 - Between the server's fresh capture and the write there is no lock on the agent; the gap is a few milliseconds.
+- A card needs the whole question on the visible screen. On a screen too short for it (a phone with the keyboard
+  up and a long question) there is no card and the chips stay.
+- A change of the terminal's size that makes the agent print nothing does not refresh the remembered card; the
+  next output does, and so does the fresh capture of an answer.

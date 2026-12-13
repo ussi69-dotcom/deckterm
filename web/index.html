@@ -701,11 +701,13 @@
         </div>
       </div>
 
-      <!-- Extra Keys Bar (Termux style) - using spans to prevent focus stealing -->
-      <div id="extra-keys" class="extra-keys">
-        <!-- The "needs you" card: the agent's question and its labelled
-             choices, filled + shown by ExtraKeysManager above the chips while
-             the agent waits for an answer (needs-you-card.js). -->
+      <!-- The "needs you" card: the agent's question and its labelled
+           choices, filled + shown by ExtraKeysManager while the agent waits
+           for an answer (needs-you-card.js). It floats over the bottom of the
+           terminal from an anchor of no height: the server reads the question
+           from the terminal's screen, so the card must never make that screen
+           smaller. -->
+      <div class="needs-you-anchor">
         <div
           id="needs-you-card"
           class="needs-you-card"
@@ -713,6 +715,10 @@
           aria-label="The agent needs your answer"
           hidden
         ></div>
+      </div>
+
+      <!-- Extra Keys Bar (Termux style) - using spans to prevent focus stealing -->
+      <div id="extra-keys" class="extra-keys">
         <!-- Agent quick replies: filled + shown by ExtraKeysManager while the
              active terminal runs a coding agent (touch layouts only). -->
         <div
