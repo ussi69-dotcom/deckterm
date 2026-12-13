@@ -7,6 +7,10 @@ release candidate.
 
 ## [Unreleased]
 
+### Changed
+
+- On a phone the tools, Sessions, compose and Settings sheets slide up from the bottom and back down. While one closes it takes no tap, so the next tap goes to the terminal. Toasts slide in and out, and the toasts around them glide into place instead of jumping. A session whose state really changes shows it with one short motion of its shape in the Agents panel and on its tab, and one that starts to need you rings once there too. The reconnecting chip names its attempt, and the launcher fades in when the last terminal closes. With reduced motion switched on in the system, none of this moves.
+
 ## [1.0.0-rc.1] - 2026-12-13
 
 ### Added
