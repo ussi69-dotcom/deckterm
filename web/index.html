@@ -703,6 +703,16 @@
 
       <!-- Extra Keys Bar (Termux style) - using spans to prevent focus stealing -->
       <div id="extra-keys" class="extra-keys">
+        <!-- The "needs you" card: the agent's question and its labelled
+             choices, filled + shown by ExtraKeysManager above the chips while
+             the agent waits for an answer (needs-you-card.js). -->
+        <div
+          id="needs-you-card"
+          class="needs-you-card"
+          role="group"
+          aria-label="The agent needs your answer"
+          hidden
+        ></div>
         <!-- Agent quick replies: filled + shown by ExtraKeysManager while the
              active terminal runs a coding agent (touch layouts only). -->
         <div
@@ -1004,6 +1014,7 @@
     <script src="/scroll-indicator.js?v=20261022a"></script>
     <script src="/mobile-layout.js?v=20261012a"></script>
     <script src="/quick-replies.js?v=20261012a"></script>
+    <script src="/needs-you-card.js?v=20261213a"></script>
     <script src="/compose-sheet.js?v=20261012a"></script>
     <script src="/terminal-selection.js?v=20260819b"></script>
     <script src="/assets/diff2html-3.4.56.min.js"></script>

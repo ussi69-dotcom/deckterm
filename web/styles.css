@@ -4139,6 +4139,117 @@ body.touch-input-mode .xterm .composition-view.active {
   color: #cae8ff;
 }
 
+/* The "needs you" card (web/needs-you-card.js): the agent's question and one
+   button per choice, above the chips. Amber marks "needs you"; every choice
+   looks the same, so none reads as the safe default. It scrolls on its own
+   when long (the bar around it takes no touch gestures). */
+.needs-you-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  max-height: 45vh;
+  overflow-y: auto;
+  touch-action: pan-y;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--needs);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.needs-you-card[hidden] {
+  display: none;
+}
+
+.needs-you-title {
+  margin: 0;
+  color: var(--needs);
+  font-size: var(--type-caption-size);
+  font-weight: var(--weight-strong);
+}
+
+.needs-you-question {
+  margin: 0;
+  font-size: var(--type-small-size);
+  line-height: 20px;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.needs-you-choices {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.needs-you-choice,
+.needs-you-cancel {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: var(--space-2);
+  align-items: baseline;
+  min-height: 44px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-3);
+  color: var(--text);
+  font-family: inherit;
+  font-size: var(--type-small-size);
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.needs-you-cancel {
+  grid-template-columns: 1fr;
+  background: transparent;
+  color: var(--secondary);
+}
+
+.needs-you-key {
+  font-weight: var(--weight-strong);
+}
+
+.needs-you-label {
+  overflow-wrap: anywhere;
+}
+
+.needs-you-detail {
+  grid-column: 2;
+  color: var(--muted);
+  font-size: var(--type-caption-size);
+  overflow-wrap: anywhere;
+}
+
+.needs-you-choice:focus-visible,
+.needs-you-cancel:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.needs-you-card[data-busy="true"] button {
+  opacity: 0.6;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .needs-you-card:not([hidden]) {
+    animation: needs-you-in var(--dur-step) var(--ease-out);
+  }
+}
+
+@keyframes needs-you-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 /* Hide extra keys on desktop by default (JS will show if saved state) */
 @media (pointer: fine), (hover: hover) {
   #extra-keys {
@@ -5141,7 +5252,8 @@ body.virtual-keyboard-open .extra-keys .ek-btn {
 }
 
 /* Landscape phone with the keyboard up has ~200px left: keys only. */
-body.phone-landscape.virtual-keyboard-open .quick-replies-row {
+body.phone-landscape.virtual-keyboard-open .quick-replies-row,
+body.phone-landscape.virtual-keyboard-open .needs-you-card {
   display: none !important;
 }
 

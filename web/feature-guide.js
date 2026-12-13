@@ -66,6 +66,8 @@
     search: "Find text in this terminal's scrollback; Enter jumps to the next match",
     "quick-replies":
       "On a phone, answer an agent's prompt with one tap: 1, 2, 3, Enter, Esc, Shift+Tab, Ctrl+C",
+    "needs-you-card":
+      "On a phone, an agent's question shows as a card with one button per answer; a tap sends that one key",
     "attention-dot":
       "A dot on a tab means an agent there finished, hit an error or needs your input",
     "agent-resume":
@@ -152,6 +154,7 @@
     { title: "Git", featureId: "git" },
     { title: "Search", featureId: "search" },
     { title: "Quick replies", featureId: "quick-replies" },
+    { title: "Needs-you card", featureId: "needs-you-card" },
     { title: "Attention dot", featureId: "attention-dot" },
     { title: "Resume", featureId: "agent-resume" },
     { title: "Copy from programs", featureId: "terminal-copy" },

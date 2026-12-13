@@ -29,6 +29,7 @@
     "terminal.create": "Open a terminal",
     "terminal.attach": "Connect to a terminal",
     "terminal.write": "Type into a terminal",
+    "terminal.answer": "Answer an agent's question",
     "terminal.manage": "Manage a terminal",
     "terminal.end": "End a terminal",
     "terminal.resume": "Resume an agent",

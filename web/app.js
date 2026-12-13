@@ -2438,9 +2438,15 @@ class ExtraKeysManager {
     // the keyboard closed must not open it. Other layouts always refocus.
     let refocusOnTouchEnd = false;
 
+    // The "needs you" card (needs-you-card.js) sits in this bar but is made
+    // of real buttons with their own click handler: its touches are left to
+    // the browser (no key, no swipe, no preventDefault).
+    const inNeedsYouCard = (e) => Boolean(e.target?.closest?.(".needs-you-card"));
+
     extraKeys.addEventListener(
       "touchstart",
       (e) => {
+        if (inNeedsYouCard(e)) return;
         refocusOnTouchEnd =
           !this.tm?.isTouchLayout?.() ||
           Boolean(this.tm?.isTerminalInputFocused?.());
@@ -2472,6 +2478,7 @@ class ExtraKeysManager {
     extraKeys.addEventListener(
       "touchmove",
       (e) => {
+        if (inNeedsYouCard(e)) return;
         const touch = e.touches?.[0];
         if (!swipe || !touch) return;
         const dx = touch.clientX - swipe.startX;
@@ -2487,6 +2494,7 @@ class ExtraKeysManager {
     extraKeys.addEventListener(
       "touchend",
       (e) => {
+        if (inNeedsYouCard(e)) return;
         dbg("[ExtraKeys] touchend, touchedKey:", touchedKey);
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -2559,6 +2567,13 @@ class ExtraKeysManager {
 
     this.quickRepliesEl = document.getElementById("quick-replies");
     this.renderQuickReplies();
+    this.needsYouEl = document.getElementById("needs-you-card");
+    this.needsYouKey = "";
+    this.needsYouBusy = false;
+    this.needsYouEl?.addEventListener("click", (e) => {
+      const button = e.target?.closest?.("button[data-choice]");
+      if (button) void this.answerNeedsYou(button.getAttribute("data-choice"));
+    });
     this.setupRowOverflowFade();
 
     // Setup toggle button handler
@@ -2822,10 +2837,89 @@ class ExtraKeysManager {
     root.dataset.state = helpers.getQuickReplyState({
       agentState: active?.agentState ?? null,
     });
-    if (root.hidden === !visible) return;
+    const cardChanged = this.syncNeedsYouCard(active, visible);
+    if (root.hidden === !visible) {
+      if (cardChanged && relayout) this.tm?.handleViewportResize?.();
+      return;
+    }
     root.hidden = !visible;
     this.updateRowOverflowFade(root);
     if (relayout) this.tm?.handleViewportResize?.();
+  }
+
+  // The "needs you" card above the chips: the agent's question with one
+  // button per choice, only where the chips show and only while the agent
+  // waits (needs-you-card.js decides). Returns whether it appeared or went.
+  syncNeedsYouCard(active, chipsVisible) {
+    const el = this.needsYouEl;
+    const helpers = window.NeedsYouCard;
+    if (!el || !helpers) return false;
+    const card = helpers.normalizeNeedsYouCard(active?.needsYou ?? null);
+    const show = helpers.shouldShowNeedsYouCard({
+      chipsVisible,
+      agentStatus: active?.agentStatus ?? null,
+      card,
+      answeredFingerprint: active?.needsYouAnswered ?? null,
+    });
+    const key = show ? `${this.tm?.activeId}:${card.fingerprint}` : "";
+    if (key !== this.needsYouKey) {
+      this.needsYouKey = key;
+      el.dataset.busy = "false";
+      if (show) helpers.renderNeedsYouCard(document, el, card);
+      else el.replaceChildren();
+    }
+    if (el.hidden === !show) return false;
+    el.hidden = !show;
+    return true;
+  }
+
+  // A tap on the card: the server re-reads the screen and types the choice
+  // only if the question is still the one drawn (409 otherwise, explained
+  // in one sentence by access-denied.js).
+  async answerNeedsYou(choice) {
+    const helpers = window.NeedsYouCard;
+    const id = this.tm?.activeId;
+    const active = this.tm?.terminals?.get(id);
+    if (!helpers || !active || this.needsYouBusy) return;
+    const card = helpers.normalizeNeedsYouCard(active.needsYou ?? null);
+    const body = helpers.buildNeedsYouAnswerBody(card, choice);
+    if (!body) return;
+    this.needsYouBusy = true;
+    if (this.needsYouEl) this.needsYouEl.dataset.busy = "true";
+    let result;
+    try {
+      const response = await fetch(
+        `/api/terminals/${encodeURIComponent(id)}/needs-you`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        },
+      );
+      const payload = await response.json().catch(() => null);
+      result = helpers.planNeedsYouAnswerResult({
+        status: response.status,
+        payload,
+        describe: (p, status) =>
+          window.AccessDenied?.refusalText?.(p, { status }) ?? "",
+      });
+    } catch {
+      result = helpers.planNeedsYouAnswerResult({ status: 0, payload: null });
+    } finally {
+      this.needsYouBusy = false;
+    }
+    if (result.kind === "sent") {
+      active.needsYouAnswered = card.fingerprint;
+    } else {
+      window.ToastService?.show?.({
+        key: "needs-you-answer",
+        kind: "warning",
+        title: result.message,
+      });
+      if ("card" in result) active.needsYou = result.card;
+    }
+    this.needsYouKey = "";
+    this.syncQuickReplies();
   }
 
   setupRowOverflowFade() {
@@ -13168,6 +13262,14 @@ class TerminalManager {
             // Before the runtime state, so the tab badge dot uses this poll's
             // screen status, not the previous one.
             terminal.agentStatus = next.agentStatus ?? null;
+            // The "needs you" card (needs-you-card.js) and the question this
+            // page already answered, kept only while the agent still waits.
+            terminal.needsYou = next.needsYou ?? null;
+            terminal.needsYouAnswered =
+              window.NeedsYouCard?.keepAnsweredFingerprint?.(
+                terminal.needsYouAnswered,
+                terminal.agentStatus,
+              ) ?? null;
             this.applyTerminalRuntimeState(
               id,
               {
