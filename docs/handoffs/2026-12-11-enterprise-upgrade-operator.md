@@ -1,14 +1,14 @@
 ---
 status: active
 updated: 2026-12-13
-next: (1) land tree R (look slices 7 and 8 as the owner chose, and the screen-rule fix), ack both questions, tell him; (2) M8b (`72faab5`) and S12b (agent still running) get ONE Codex review together, then tree S; (3) then `agent-reports-own-status` (brief ready) and `needs-you-card` (draft); (4) re-take the three proposals before 06:20 UTC (13 Dec), listener deadline 06:15; (5) at the next promotion talk: GitHub's two security switches, the default limits, the doctor on production's settings.
+next: (1) S12b fix round 1 runs (the clipboard read closed on every tmux and in the root helper); then ONE Codex review of M8b (`770df08`) and S12b together, tree S; (2) the owner's answer to 6ec15df3 (both / prod / wait); (3) then `agent-reports-own-status` (brief ready, start from S12b's tip) and `needs-you-card` (draft); (4) re-take the three proposals before 06:20 UTC (13 Dec), listener deadline 06:15; (5) at the next promotion talk: GitHub's two security switches, the default limits, the doctor on production's settings.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (13 Dec 2026, 00:35 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `4e1f96f` (production since 12 Dec 11:46 UTC). Phase 2: `dev` code tip `ed72a25` (trees M, N, O, P and Q landed on 12 Dec; evidence in the log below the card).
+**Status (13 Dec 2026, 00:58 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `4e1f96f` (production since 12 Dec 11:46 UTC). Phase 2: `dev` code tip `3abce6f` (trees M to Q on 12 Dec, tree R on 13 Dec 00:50 UTC; evidence in the log below the card).
 
 ## Goal in the owner's words (each with its check)
 
@@ -45,18 +45,18 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 Audit folder (briefs, reports, Codex outputs, pictures, rulings): `~/.local/state/deckterm-operator/2026-12-11-audit/`.
 
 - Listener: background task, deadline 06:15 UTC (13 Dec; re-take the three before 06:20); restart after every event with `listener.cmd`; it ends at once while an approved proposal is not taken.
-- Build agent `untrusted_s12b` runs since 22:51 UTC (tree `untrusted-s12b`; security code, one Codex review before it lands). `deny_m8b` is finished: `72faab5` on `feature/deny-m8b-followup` (fix round 1 done; review it with S12b). Briefs `_brief-<tree>.md`, reports `<tree>-report.md` in the audit folder.
-- Tree R (13 Dec): `feature/look-s08-states` (owner chose go11 and go, 00:31 UTC: also the third `GROUP_COLORS` slot `#39c5cf` and its test line) plus `fix/claude-2.1.346-screen-rules` `a40ba04` (a phone-width question form of Claude 2.1.346 read as idle).
+- Build agent `untrusted_s12b` runs fix round 1 since 00:51 UTC (`_brief-untrusted-s12b-fix1.md`; tree `untrusted-s12b`). `deny_m8b` is finished at `770df08` (two fix rounds). Both get ONE Codex review together. No tmux kill commands, by me or agents (memory note `no-tmux-kill-commands`).
+- Found by S12b, checked by me on a scratch tmux: a program in one terminal can read what another terminal copied through tmux (OSC 52 read). dev's tmux server has `get-clipboard off` set by hand since 00:52 UTC (lost if that tmux server restarts before tree S lands). Production and R9700: only after the owner's answer.
 - Automatic relaunch (`operator-reload`, opted in): hold until 03:03 UTC (13 Dec) while work runs (`operator-reload hold --name deckterm-operator --hours <N> --why "<reason>"`); `release` when idle.
 - Proposals taken by me (three): `own-look-direction`, `needs-you-card`, `agent-reports-own-status`.
 ## Open owner questions
 
 Owner-side steps that wait (removal of the old test install; the promotion's two key steps): below the card, "Owner-side steps".
-Decided, to ack after tree R lands: f6c17302 `go11`, 4f99217f `go`. His message "co na me ceka?" (00:31 UTC) is answered in its thread.
+Open: 6ec15df3 (00:53 UTC, the clipboard read: `both` recommended = close it now on production's tmux here and on R9700 / `prod` / `wait`). On `both` or `prod`: with the 3.8 binary, `set-option -s get-clipboard off` on production's tmux socket, then show the option and ack. R9700: read its tmux version first; if it has no such option, ask again and change nothing.
 
 ## Queue
 
-1. Tree R now. Then M8b and S12b (one Codex review for both) as tree S.
+1. M8b and S12b (one Codex review for both) as tree S.
 2. Approved features: `agent-reports-own-status`, `needs-you-card` (picture first); look slice 9.
 3. Security leftovers and older lists: below the card ("Carried items").
 
@@ -87,6 +87,16 @@ bun x tsc --noEmit
 Private instance: memory note `private-instance-recipe`.
 
 <!-- recovery-card-end -->
+
+### 13 Dec 2026, 00:58 UTC: tree R landed (look slices 7 and 8, the screen-rule fix)
+
+- `dev` 36d5fa4 to 3abce6f by fast-forward, restart 00:49:57 UTC: active, health ok, build `3a3dd5d18447`, 1 session recovered, journal clean, probes equal before and after. Pushed. The owner chose slice 7 as `go11` (smallest text 11 px, third group colour `#39c5cf`) and slice 8 as `go` at 00:31 UTC; both questions acked.
+- What merged: `feature/look-s08-states` (conflict in `web/interaction.css`: audit item R6's appended rules kept, their four raw sizes read the scale; the audit trail's two labels read the size alone, its three kinds of running text are named in `web/design-tokens.test.js`), and `fix/claude-2.1.346-screen-rules` `a40ba04`.
+- The screen-rule fix: at 44 columns Claude Code 2.1.346 drops the navigation hint from the question form's footer, both form rules missed it and the form read as idle (no waiting badge, the phone's answer chips hidden). New rule `deckterm_blocked_form_narrow`; thirteen fixtures of Claude Code 2.1.346 and Codex 0.177.1 recorded by me on a scratch tmux (`rec-screens-2026-12-12/` in the audit folder, with the key facts in its README). The fixture test failed first (37 pass, 1 fail), the rule's unit test fails without the rule.
+- Evidence: gate on 3abce6f 66 calls each "0 fail", 4,621 pass, exit 0; CI run 49046518708 all six jobs success; general browser probe and trial start as before; e2e on dev 90 passed (5.6 min); journal after e2e clean (165 lines); look pictures of the landed version in `<scratch>/look-r` (D7 shows the turquoise group, D2 the Error state, P1 the chip with three counts).
+- Recorded while preparing the next slices: a real Codex 0.177.1 prints OSC 7501 reports that reach the pipe-pane file under tmux 3.8 half a second after its start; a whole session's sequence, with the `clear` state, is in the recordings' README. Claude Code 2.1.346 only probes. On Claude's permission prompt and question form and on Codex's update question and approval, the digit alone selects and confirms.
+- The owner asked in the terminal (00:38 UTC) why he had to confirm `tmux kill-session` commands: one was mine, several the S12b agent's, each on a scratch socket; the guard asks for every one. One of mine waited 82 minutes. Rule since then: no tmux kill by me or by an agent, scratch sessions end with `exit`; my probe scripts no longer stop a tmux server by its process id either. The guard does not see a kill inside a script file: reported to `myclaude-operator` by operator mail.
+- An older defect M8b's second fix round removed: the Setup gate looked the person up by the login's id, so an administrator added in Settings, Users was refused in Setup; now it reads the resolved person, as the other gates do.
 
 ### 12 Dec 2026, 22:50 UTC: tree Q landed (M6: settings, saved commands and recent folders per person)
 
