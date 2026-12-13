@@ -10,6 +10,7 @@ import {
   needsYouTitle,
   needsYouToggleText,
   normalizeNeedsYouCard,
+  planNeedsYouFold,
   planNeedsYouAnswerResult,
   renderNeedsYouCard,
   shouldShowNeedsYouCard,
@@ -353,6 +354,121 @@ describe("drawing the card", () => {
     expect(needsYouToggleText(true)).toBe("Show");
   });
 
+  // With the on-screen keyboard up the card covered the whole terminal and
+  // its last answers were out of sight (phone walk, finding 6). So while the
+  // keyboard is open it shows folded to its head.
+  describe("folded or not", () => {
+    const Q = "t1:" + "a".repeat(32);
+    const NEW = "t1:" + "b".repeat(32);
+    // Steps through the page's calls; each returns whether the card is folded.
+    function run(steps) {
+      let state = null;
+      return steps.map((step) => {
+        const out = planNeedsYouFold(state, step);
+        state = out.state;
+        return out.collapsed;
+      });
+    }
+
+    test("keyboard closed: unfolded, and the person's tap folds and unfolds it", () => {
+      expect(
+        run([
+          { question: Q, keyboardOpen: false },
+          { question: Q, keyboardOpen: false, tap: true },
+          { question: Q, keyboardOpen: false },
+          { question: Q, keyboardOpen: false, tap: true },
+        ]),
+      ).toEqual([false, true, true, false]);
+    });
+
+    test("keyboard open: folded to the head", () => {
+      expect(
+        run([
+          { question: Q, keyboardOpen: false },
+          { question: Q, keyboardOpen: true },
+          { question: Q, keyboardOpen: true },
+        ]),
+      ).toEqual([false, true, true]);
+      expect(run([{ question: Q, keyboardOpen: true }])).toEqual([true]);
+    });
+
+    test("a tap while the keyboard is open unfolds it, and that holds while it stays open", () => {
+      expect(
+        run([
+          { question: Q, keyboardOpen: true },
+          { question: Q, keyboardOpen: true, tap: true },
+          { question: Q, keyboardOpen: true },
+          { question: Q, keyboardOpen: true },
+          { question: Q, keyboardOpen: true, tap: true },
+          { question: Q, keyboardOpen: true },
+        ]),
+      ).toEqual([true, false, false, false, true, true]);
+    });
+
+    test("the keyboard closing: the card is as the person left it before it opened", () => {
+      // Unfolded before: unfolded after, whatever was tapped meanwhile.
+      expect(
+        run([
+          { question: Q, keyboardOpen: false },
+          { question: Q, keyboardOpen: true },
+          { question: Q, keyboardOpen: false },
+        ]),
+      ).toEqual([false, true, false]);
+      expect(
+        run([
+          { question: Q, keyboardOpen: false },
+          { question: Q, keyboardOpen: true },
+          { question: Q, keyboardOpen: true, tap: true },
+          { question: Q, keyboardOpen: true, tap: true },
+          { question: Q, keyboardOpen: false },
+        ]),
+      ).toEqual([false, true, false, true, false]);
+      // Folded before: folded after, also when it was unfolded meanwhile.
+      expect(
+        run([
+          { question: Q, keyboardOpen: false, tap: true },
+          { question: Q, keyboardOpen: true },
+          { question: Q, keyboardOpen: true, tap: true },
+          { question: Q, keyboardOpen: false },
+        ]),
+      ).toEqual([true, true, false, true]);
+    });
+
+    test("the next keyboard starts folded again", () => {
+      expect(
+        run([
+          { question: Q, keyboardOpen: true },
+          { question: Q, keyboardOpen: true, tap: true },
+          { question: Q, keyboardOpen: false },
+          { question: Q, keyboardOpen: true },
+        ]),
+      ).toEqual([true, false, false, true]);
+    });
+
+    test("a new question while the keyboard is open shows folded, and unfolded once it closes", () => {
+      expect(
+        run([
+          { question: Q, keyboardOpen: false, tap: true },
+          { question: Q, keyboardOpen: true },
+          { question: Q, keyboardOpen: true, tap: true },
+          { question: NEW, keyboardOpen: true },
+          { question: NEW, keyboardOpen: false },
+        ]),
+      ).toEqual([true, true, false, true, false]);
+    });
+
+    test("no question: nothing to fold, and a tap changes nothing", () => {
+      expect(
+        run([
+          { question: "", keyboardOpen: false, tap: true },
+          { question: "", keyboardOpen: true, tap: true },
+          { question: Q, keyboardOpen: false },
+        ]),
+      ).toEqual([false, false, false]);
+      expect(planNeedsYouFold(undefined).collapsed).toBe(false);
+    });
+  });
+
   test("the title names the agent", () => {
     expect(needsYouTitle({ agent: "claude" })).toBe("Claude asks");
     expect(needsYouTitle({ agent: "codex" })).toBe("Codex asks");
@@ -391,5 +507,15 @@ describe("the card floats over the terminal and never changes its size", () => {
 
   test("it goes away with the keys bar, where the chips are", () => {
     expect(css).toContain(".needs-you-anchor:has(+ #extra-keys.hidden)");
+  });
+
+  // app.js applies the fold; a tap on the head keeps the terminal's focus,
+  // or the tap that unfolds the card would close the on-screen keyboard.
+  test("app.js folds it while the keyboard is open, and the head keeps the keyboard up", () => {
+    const app = readFileSync(join(import.meta.dir, "app.js"), "utf8");
+    expect(app.match(/helpers\.planNeedsYouFold\(/g)?.length).toBe(2);
+    expect(app).toMatch(
+      /addEventListener\("mousedown", \(e\) => \{\s*if \(e\.target\?\.closest\?\.\("button\[data-toggle\]"\)\) e\.preventDefault\(\);/,
+    );
   });
 });

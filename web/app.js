@@ -2562,9 +2562,16 @@ class ExtraKeysManager {
     this.needsYouEl = document.getElementById("needs-you-card");
     this.needsYouKey = "";
     this.needsYouBusy = false;
-    // The question the person folded to its title (the card covers the
-    // bottom of the terminal); a new question shows unfolded again.
-    this.needsYouFolded = "";
+    // Which question the person folded to its title (the card covers the
+    // bottom of the terminal), and the fold while the on-screen keyboard is
+    // open: needs-you-card.js planNeedsYouFold decides. A new question shows
+    // unfolded again.
+    this.needsYouFold = null;
+    // A tap on the head must not take focus from the terminal: on a phone
+    // that closes the on-screen keyboard the person is typing with.
+    this.needsYouEl?.addEventListener("mousedown", (e) => {
+      if (e.target?.closest?.("button[data-toggle]")) e.preventDefault();
+    });
     this.needsYouEl?.addEventListener("click", (e) => {
       if (e.target?.closest?.("button[data-toggle]")) {
         this.toggleNeedsYouFolded();
@@ -2860,7 +2867,13 @@ class ExtraKeysManager {
       answeredFingerprint: active?.needsYouAnswered ?? null,
     });
     const question = show ? `${this.tm?.activeId}:${card.fingerprint}` : "";
-    const collapsed = show && this.needsYouFolded === question;
+    // While the on-screen keyboard is open the card shows folded to its head.
+    const fold = helpers.planNeedsYouFold(this.needsYouFold, {
+      question,
+      keyboardOpen: document.body.classList.contains("virtual-keyboard-open"),
+    });
+    this.needsYouFold = fold.state;
+    const collapsed = show && fold.collapsed;
     const key = question + (collapsed ? ":folded" : "");
     if (key !== this.needsYouKey) {
       this.needsYouKey = key;
@@ -2879,7 +2892,11 @@ class ExtraKeysManager {
     const card = helpers?.normalizeNeedsYouCard(active?.needsYou ?? null);
     if (!card) return;
     const question = `${id}:${card.fingerprint}`;
-    this.needsYouFolded = this.needsYouFolded === question ? "" : question;
+    this.needsYouFold = helpers.planNeedsYouFold(this.needsYouFold, {
+      question,
+      keyboardOpen: document.body.classList.contains("virtual-keyboard-open"),
+      tap: true,
+    }).state;
     this.syncQuickReplies({ relayout: false });
   }
 

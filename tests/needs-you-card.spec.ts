@@ -161,4 +161,66 @@ test.describe("Needs-you card (phone)", () => {
       .toBe(1);
     expect(await sizes(page, id)).toEqual(shown);
   });
+
+  // With the on-screen keyboard up the card covered the whole terminal and
+  // its last answers were below its visible edge. While the keyboard is open
+  // it now shows folded to its head. The keyboard is emulated the way the
+  // page sees one: a shorter viewport while the terminal has focus.
+  test("folds while the keyboard is open; the head unfolds it and keeps the keyboard", async ({
+    page,
+  }) => {
+    const id = await activeId(page);
+    await sendToTerminal(page, id, `${SEED}\r`);
+
+    const card = page.locator("#needs-you-card");
+    await expect(card).toBeVisible({ timeout: 25_000 });
+    await expect(card).toHaveAttribute("data-collapsed", "false");
+    const terminalFocused = () =>
+      page.evaluate(
+        () =>
+          document.activeElement?.classList.contains("xterm-helper-textarea") ??
+          false,
+      );
+
+    // A tap on the terminal just above the card gives it focus.
+    const cardBox = await card.boundingBox();
+    const screenBox = await page.locator(".xterm-screen").first().boundingBox();
+    expect(cardBox && screenBox).toBeTruthy();
+    await page.touchscreen.tap(
+      screenBox!.x + screenBox!.width / 2,
+      cardBox!.y - 30,
+    );
+    await expect.poll(terminalFocused).toBe(true);
+
+    // The keyboard opens: the card folds to its head.
+    await page.setViewportSize({ width: 430, height: 500 });
+    await expect(page.locator("body")).toHaveClass(/virtual-keyboard-open/);
+    await expect(card).toHaveAttribute("data-collapsed", "true");
+    await expect(card.locator("button[data-choice]")).toHaveCount(0);
+
+    // A tap on the head unfolds it and leaves the focus (and so the
+    // keyboard) where it was.
+    await card.locator("button[data-toggle]").tap();
+    await expect(card).toHaveAttribute("data-collapsed", "false");
+    await expect(card.locator("button[data-choice]")).toHaveCount(5);
+    expect(await terminalFocused()).toBe(true);
+    await expect(page.locator("body")).toHaveClass(/virtual-keyboard-open/);
+
+    // Cancel, the last button, can be scrolled to inside the card.
+    const cancel = card.locator('button[data-choice="cancel"]');
+    await cancel.scrollIntoViewIfNeeded();
+    const inner = await card.boundingBox();
+    const last = await cancel.boundingBox();
+    expect(inner && last).toBeTruthy();
+    expect(last!.y).toBeGreaterThanOrEqual(inner!.y - 1);
+    expect(last!.y + last!.height).toBeLessThanOrEqual(
+      inner!.y + inner!.height + 1,
+    );
+
+    // The keyboard closes: the card is as it was before it opened.
+    await page.setViewportSize({ width: 430, height: 800 });
+    await expect(page.locator("body")).not.toHaveClass(/virtual-keyboard-open/);
+    await expect(card).toHaveAttribute("data-collapsed", "false");
+    await expect(card.locator("button[data-choice]")).toHaveCount(5);
+  });
 });

@@ -96,6 +96,19 @@ Headless Chromium draws xterm's WebGL canvas at the wrong scale under an emulate
 buffer follows the CSS size); the pictures were taken with the default renderer. Nothing in the product changed
 for that.
 
+## The keyboard fix (13 December 2026)
+
+A walk through the phone layout found that with the on-screen keyboard up (390 by 500, the keyboard emulated by a
+shorter viewport while the terminal has focus) the unfolded card spanned the terminal (card at y 98 to 398 over a
+terminal at 55 to 402) and "4 No" and Cancel lay below its visible edge. Now the card shows folded to its head while
+the keyboard is open; a tap on the head unfolds it for as long as that keyboard stays up and keeps the terminal's
+focus (before, the tap moved focus to the head, which closes a phone's keyboard); when the keyboard closes the card
+is as it was before. The decision is `planNeedsYouFold` in `web/needs-you-card.js`, unit-tested with its cases
+(keyboard closed and open, a tap while open, the keyboard closing, the next keyboard, a new question while open);
+`tests/needs-you-card.spec.ts` has a second case for it. Checked on a private instance at 390 by 500 and 360 by
+480: folded with the keyboard up, unfolded after a tap with the focus still in the terminal, "4 No" and Cancel
+inside the card after a touch swipe, and a tap on "4" reached the server.
+
 ## Open points
 
 - The owner's look at a phone picture (taken by the operator on a private instance).

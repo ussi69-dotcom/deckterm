@@ -102,6 +102,7 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 - A Trash item whose restore or permanent delete failed now says why on its own row and in the failure message (also the Undo notice's), in a plain sentence with the code an administrator can look up, until the next action on it succeeds; every reason the Trash shows reads as a sentence instead of a bare code.
 - A permanent delete that fails on a read-only part, or one that belongs to another account, is reported as a permission problem instead of an input/output error.
 - A file that changed or disappeared while it was being moved to Trash no longer leaves a Trash item that "cannot be restored": the delete says that nothing was moved and why, and the Trash stays clean. An older record of a file that never reached the Trash says so and offers "Remove from list", which leaves your folders untouched.
+- On a phone, the "needs you" card no longer covers the whole terminal while the on-screen keyboard is open: it shows folded to its title line, so you see what you type. A tap on Show opens it for as long as the keyboard stays up (without closing the keyboard), every answer can be scrolled to, and when the keyboard closes the card is as you left it before.
 
 ### Security
 
