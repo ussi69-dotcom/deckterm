@@ -1819,7 +1819,8 @@ class TileManager {
     tile.element.scrollIntoView({
       block: "nearest",
       inline: "nearest",
-      behavior: "smooth",
+      // A jump instead of a glide with reduced motion (look slice 16).
+      behavior: globalThis.ReducedMotion?.pageScrollBehavior?.() || "smooth",
     });
   }
 
@@ -4150,7 +4151,10 @@ class GitManager {
     if (selected) {
       this.state.selectedPath = selected.dataset.path;
       this.state.selectedIndex = selectedAt;
-      selected.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      selected.scrollIntoView({
+        block: "nearest",
+        behavior: globalThis.ReducedMotion?.pageScrollBehavior?.() || "smooth",
+      });
     }
   }
 
@@ -4834,7 +4838,10 @@ class GitManager {
     if (this.isSingleColumnLayout()) {
       this.panel
         .querySelector(".git-diff-header")
-        ?.scrollIntoView({ block: "start", behavior: "smooth" });
+        ?.scrollIntoView({
+          block: "start",
+          behavior: globalThis.ReducedMotion?.pageScrollBehavior?.() || "smooth",
+        });
     }
   }
 
@@ -6607,6 +6614,7 @@ class TerminalManager {
     this.initSettingsRuntime();
     this.initIdeShell();
     this.initAgentsOverview();
+    this.initCursorBlink();
 
     // Button handlers
     document
@@ -9782,6 +9790,63 @@ class TerminalManager {
     for (const [, entry] of this.terminals) {
       if (entry.terminal?.options) entry.terminal.options.scrollback = limit;
     }
+  }
+
+  // The terminal cursor (look slice 16, design open point 6). A program in the
+  // terminal decides whether its cursor blinks, as in any terminal (tmux, for
+  // one, asks for a steady cursor when it attaches); while the system asks for
+  // reduced motion the cursor never blinks, whatever the program asks, and
+  // when the setting goes off it does again what the program last asked for.
+  // web/reduced-motion.js keeps the root element's class "still" in step with
+  // the setting; every open terminal follows a change without a reload.
+  initCursorBlink() {
+    this.stopCursorBlinkWatch?.();
+    this.stopCursorBlinkWatch =
+      window.ReducedMotion?.onPageChange?.(() => this.applyCursorBlink()) ||
+      null;
+  }
+
+  cursorBlinkWanted(wish = true) {
+    const motion = window.ReducedMotion;
+    if (!motion?.cursorBlinkFor) return wish !== false;
+    return motion.cursorBlinkFor({ still: motion.pageIsStill(), wish });
+  }
+
+  applyCursorBlink() {
+    for (const [, entry] of this.terminals) {
+      const terminal = entry.terminal;
+      if (!terminal?.options) continue;
+      terminal.options.cursorBlink = this.cursorBlinkWanted(
+        terminal._cursorBlinkWish,
+      );
+    }
+  }
+
+  // Notes what the program asks for (DECSET/DECRST 12, DECSCUSR) and lets
+  // xterm.js apply it as usual; while still, takes the blink back right after
+  // (before the next frame is drawn).
+  watchCursorBlinkRequests(terminal) {
+    const motion = window.ReducedMotion;
+    const parser = terminal?.parser;
+    if (!motion?.blinkWishFromCsi || !parser?.registerCsiHandler) return;
+    terminal._cursorBlinkWish = true;
+    const note = (kind) => (params) => {
+      const wish = motion.blinkWishFromCsi(kind, params);
+      if (wish !== undefined) {
+        terminal._cursorBlinkWish = wish;
+        if (motion.pageIsStill()) {
+          queueMicrotask(() => {
+            terminal.options.cursorBlink = this.cursorBlinkWanted(
+              terminal._cursorBlinkWish,
+            );
+          });
+        }
+      }
+      return false;
+    };
+    parser.registerCsiHandler({ prefix: "?", final: "h" }, note("decset"));
+    parser.registerCsiHandler({ prefix: "?", final: "l" }, note("decrst"));
+    parser.registerCsiHandler({ intermediates: " ", final: "q" }, note("decscusr"));
   }
 
   applySnapBehavior(value) {
@@ -18182,11 +18247,14 @@ class TerminalManager {
       fontSize: this.fontSize,
       lineHeight: TERMINAL_LINE_HEIGHT,
       scrollback: this.scrollbackLimit || 10000,
-      cursorBlink: true,
+      // Blinks, except while the system asks for reduced motion (look slice 16).
+      cursorBlink: this.cursorBlinkWanted(true),
       allowProposedApi: true,
       scrollOnUserInput: true,
       smoothScrollDuration: 0,
     });
+
+    this.watchCursorBlinkRequests(terminal);
 
     const fitAddon = new FitAddon.FitAddon();
     const webLinksAddon = new WebLinksAddon.WebLinksAddon();

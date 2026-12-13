@@ -1351,8 +1351,11 @@ test("a state shape moves only when its row's state really changed", () => {
       "animation",
       "state-shape-change-a var(--dur-quick) var(--ease-out), state-row-ring var(--dur-glide) var(--ease-out) var(--dur-quick)",
     ],
-    // Under reduced motion none of it moves.
-    ['.agents-row[data-state-changed] .state-shape, .agents-row[data-state-changed] .state-shape.state-needs-you, .agents-row[data-state-changed] .agents-row-word, .tab-attention[data-state-change="a"], .tab-attention[data-state-change="b"]', "animation", "none"],
+    // Under reduced motion none of it moves: the one place at the end of
+    // styles.css (look slice 16) gives it no duration, for the class "still"
+    // and for the media query.
+    ["html.still .agents-row[data-state-changed] .state-shape, html.still .agents-row[data-state-changed] .state-shape.state-needs-you, html.still .agents-row[data-state-changed] .agents-row-word", "animation-duration", "0s"],
+    ["html .agents-row[data-state-changed] .state-shape, html .agents-row[data-state-changed] .state-shape.state-needs-you, html .agents-row[data-state-changed] .agents-row-word", "animation-duration", "0s"],
   ]);
 });
 
@@ -1414,14 +1417,15 @@ test("the tab's state shape moves only on a real change of state, and Needs you 
   const moving = shapeHost.filter((d) => /^(transition|animation)/.test(d.prop));
   expect(moving.map((d) => [d.selector, d.value])).toEqual([
     ['.tab[data-state="needs-you"] > .tab-attention', "tab-attention-ring var(--dur-glide) var(--ease-out)"],
-    // Under reduced motion it stops (animation and transition: none).
-    ['.tab[data-primary-signal="running"] .tab-signal-badge::before, .tab[data-state="needs-you"] > .tab-attention, .tab-progress::after', "none"],
-    ['.tab[data-primary-signal="running"] .tab-signal-badge::before, .tab[data-state="needs-you"] > .tab-attention, .tab-progress::after', "none"],
     // Look slice 15: each real change of the tab's state flips its mark
     // (web/app.js), which restarts the shape's scale-in once.
     ['.tab-attention[data-state-change="a"]', "state-shape-change-a var(--dur-quick) var(--ease-out)"],
     ['.tab-attention[data-state-change="b"]', "state-shape-change-b var(--dur-quick) var(--ease-out)"],
-    ['.agents-row[data-state-changed] .state-shape, .agents-row[data-state-changed] .state-shape.state-needs-you, .agents-row[data-state-changed] .agents-row-word, .tab-attention[data-state-change="a"], .tab-attention[data-state-change="b"]', "none"],
+    // Under reduced motion the ring and the scale-in stop: the one place at the
+    // end of styles.css (look slice 16) gives them no duration, for the class
+    // "still" and for the media query.
+    ['html.still .tab[data-state="needs-you"] > .tab-attention, html.still .tab-attention[data-state-change="a"], html.still .tab-attention[data-state-change="b"]', "0s"],
+    ['html .tab[data-state="needs-you"] > .tab-attention, html .tab-attention[data-state-change="a"], html .tab-attention[data-state-change="b"]', "0s"],
   ]);
   // No colour of its own: the state class gives it.
   expect(shapeHost.filter((d) => /^(background|color|box-shadow)$/.test(d.prop)).map((d) => d.selector)).toEqual([

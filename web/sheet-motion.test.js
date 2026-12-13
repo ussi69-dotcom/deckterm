@@ -202,3 +202,28 @@ describe("app.js wires the four phone sheets of design 5.2 \"Phone request\"", (
     }
   });
 });
+
+// Look slice 16: the page's root element carries the class "still" while the
+// system asks for reduced motion (web/reduced-motion.js); the sheet reads it.
+describe("with the class still on the root element", () => {
+  const pageSheet = (still) => {
+    const sheet = fakeSheet();
+    const classes = new Set(still ? ["still"] : []);
+    sheet.ownerDocument = { hidden: false, documentElement: { classList: { contains: (n) => classes.has(n) } } };
+    return sheet;
+  };
+
+  test("a closed sheet is hidden at once: never is-leaving, never inert", () => {
+    // The window itself says nothing about reduced motion: the class decides.
+    const sheet = pageSheet(true);
+    expect(sheetLeave(sheet, { win: fakeWindow({ reduce: false }) })).toBe("hide-now");
+    expect(sheet.classList.contains("is-leaving")).toBe(false);
+    expect(sheet.hasAttribute("inert")).toBe(false);
+  });
+
+  test("without the class it leaves as before, whatever the window says", () => {
+    const sheet = pageSheet(false);
+    expect(sheetLeave(sheet, { win: fakeWindow({ reduce: true }) })).toBe("leave");
+    clearTimeout(sheet._sheetLeaveTimer);
+  });
+});

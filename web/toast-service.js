@@ -317,6 +317,22 @@ function buildIcon(doc, kind) {
   return svg;
 }
 
+// The one source for reduced motion (web/reduced-motion.js): the page's
+// global in the browser, the module itself in a unit test.
+function resolveToastReducedMotion() {
+  if (typeof window !== "undefined" && window.ReducedMotion) {
+    return window.ReducedMotion;
+  }
+  if (typeof require !== "undefined") {
+    try {
+      return require("./reduced-motion.js");
+    } catch {
+      // fall through
+    }
+  }
+  return null;
+}
+
 class ToastService {
   constructor({
     document: doc,
@@ -505,10 +521,12 @@ class ToastService {
     el.removeAttribute("inert");
   }
 
+  // Reduced motion (look slice 16): the root element's class "still", which
+  // web/reduced-motion.js keeps in step with the system setting. A toast is
+  // then removed at once and its neighbours do not glide.
   reducedMotion() {
-    return Boolean(
-      this.win?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches,
-    );
+    const motion = resolveToastReducedMotion();
+    return Boolean(motion?.isStill({ doc: this.doc ?? null, view: this.win }));
   }
 
   // Top edge of every toast in the stack, by toast id.

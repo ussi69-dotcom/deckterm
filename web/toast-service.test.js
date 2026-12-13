@@ -348,3 +348,64 @@ test("a leaving toast is inert from the moment it starts to leave, so its action
   const render = src.slice(src.indexOf("  render(entry) {"), src.indexOf("  reducedMotion() {"));
   expect(render).toContain('el.removeAttribute("inert")');
 });
+
+// Look slice 16: with reduced motion the root element carries the class
+// "still" (web/reduced-motion.js), and the service reads that class.
+describe("with the class still on the root element", () => {
+  const { ToastService } = require("./toast-service.js");
+  // A toast element that is still on screen, and a page whose stylesheet
+  // gives a leaving toast a 100 ms transition.
+  const fakeToast = () => {
+    const classes = new Set(["toast"]);
+    const attrs = new Map();
+    return {
+      removed: false,
+      classList: { add: (n) => classes.add(n), remove: (n) => classes.delete(n), contains: (n) => classes.has(n) },
+      setAttribute: (n, v) => attrs.set(n, String(v)),
+      removeAttribute: (n) => attrs.delete(n),
+      hasAttribute: (n) => attrs.has(n),
+      remove() {
+        this.removed = true;
+      },
+    };
+  };
+  const page = (still) => {
+    const classes = new Set(still ? ["still"] : []);
+    return {
+      hidden: false,
+      documentElement: { classList: { contains: (n) => classes.has(n) } },
+      addEventListener: () => {},
+    };
+  };
+  const win = {
+    getComputedStyle: () => ({ transitionProperty: "opacity, transform", transitionDuration: "0.1s, 0.1s", transitionDelay: "0s" }),
+  };
+  const dismissed = (still) => {
+    const service = new ToastService({ document: page(still), window: win });
+    const el = fakeToast();
+    const entry = { id: 1, el, timer: null };
+    el._toastEntry = entry;
+    service.remove(entry, "dismiss");
+    return { service, el };
+  };
+
+  test("a dismissed toast is removed at once, and its neighbours do not glide", () => {
+    const { service, el } = dismissed(true);
+    expect(el.removed).toBe(true);
+    expect(el.hasAttribute("inert")).toBe(false);
+    // The neighbours: nothing is measured or moved.
+    let measured = false;
+    service.measureStack = () => {
+      measured = true;
+      return new Map([["2", 40]]);
+    };
+    service.moveNeighbours(new Map([["2", 0]]));
+    expect(measured).toBe(false);
+  });
+
+  test("without the class the same toast leaves for its transition's length", () => {
+    const { el } = dismissed(false);
+    expect(el.removed).toBe(false);
+    expect(el.hasAttribute("inert")).toBe(true);
+  });
+});

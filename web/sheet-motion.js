@@ -108,6 +108,22 @@
     return longest;
   }
 
+  // The one source for reduced motion (web/reduced-motion.js): the page's
+  // global in the browser, the module itself in a unit test.
+  function resolveReducedMotion() {
+    if (typeof window !== "undefined" && window.ReducedMotion) {
+      return window.ReducedMotion;
+    }
+    if (typeof require !== "undefined") {
+      try {
+        return require("./reduced-motion.js");
+      } catch {
+        // fall through
+      }
+    }
+    return null;
+  }
+
   // --- Browser part ---------------------------------------------------------
 
   function leaving(root) {
@@ -146,8 +162,10 @@
     if (!root?.classList) return "none";
     const view = win || (typeof window !== "undefined" ? window : null);
     const state = leaving(root) ? "leaving" : wasOpen ? "open" : "closed";
+    // Reduced motion (look slice 16): the root element's class "still"
+    // (web/reduced-motion.js). The sheet is then hidden at once.
     const reducedMotion = Boolean(
-      view?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches,
+      resolveReducedMotion()?.isStill({ doc: root.ownerDocument ?? null, view }),
     );
     const documentHidden = Boolean(root.ownerDocument?.hidden);
     let leaveMs = 0;

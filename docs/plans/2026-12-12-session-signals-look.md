@@ -846,6 +846,49 @@ The owner's four approved parts map onto this order: colours and type are slices
   Recordings (before on the left): P3, the tools sheet opening and closing on a phone, and D2's toast stack, each also
   at a quarter of the speed; and D2 while a session's state changes (before and after).
 
+- **Slice 16, 13 December 2026.** Reduced motion, decided in one place. With the system's "reduce motion"
+  setting on, every motion of the look jumps to its final state; with it off nothing a person sees or does
+  changes. **One source**: a new script, `web/reduced-motion.js`, loads in `<head>` before the stylesheets
+  (a file, because the content security policy allows only scripts from the site) and sets the class `still`
+  on the root element from `matchMedia("(prefers-reduced-motion: reduce)")` before the page is first drawn;
+  it keeps the class in step when the setting changes while the page is open. The toast service and the
+  sheet module read that class instead of asking `matchMedia` themselves (a toast is removed at once and its
+  neighbours do not glide; a phone sheet is hidden at once, never `is-leaving`, never `inert`). **The one
+  place**: a section at the end of `web/styles.css`, "REDUCED MOTION, IN ONE PLACE", names every animated or
+  transitioned component once and sets only its duration to 0 s (`animation-duration`,
+  `transition-duration`; the terminal area's smooth scroll becomes a jump). Nothing is switched off
+  wholesale, so every final state stays as it was: the connecting chip keeps its 0.4 s delay and its
+  `forwards` fill and appears at once after the delay; an entry whose keyframes have only a `from` ends on
+  its own look; the rings end invisible. The list is written twice with the same bodies, as
+  `html.still ...` and, for a page whose script did not run, `html ...` inside
+  `@media (prefers-reduced-motion: reduce)`; the `html` in front makes each entry weigh a little more than
+  the rule it stops, also for the name dialogs, whose rules are in `web/interaction.css`, which loads later.
+  The coordinator's preferred shape (the three duration tokens set to 0 ms under reduced motion) was not
+  built: it needs a second declaration of `--dur-quick`, `--dur-step` and `--dur-glide`, and
+  `web/design-tokens.test.js` requires every design token to be declared exactly once, in `:root`; changing
+  that assertion was not this slice's to decide. Instead a cascade case fails when an animation or a
+  transition is added to either sheet without an entry in the one place, so motion added later cannot miss
+  the setting by accident. The 30 transitions timed by a number (0.1 s to 0.3 s: hover and colour fades, the
+  tools-sheet buttons' 1 px lift, the app panel slide, the window snap preview, the dimension overlay and the
+  touch scroll handle) were not retimed to tokens, because a new duration would change what a person sees with motion on; they are stopped
+  by name. Not stopped, on purpose: the thin countdown bar of a toast that closes by itself, which tells how
+  long the toast stays. **Removed**: the nine reduced-motion blocks of `web/styles.css` and the one of
+  `web/interaction.css`, and the "no-preference" block that held the "needs you" card's entry (now a plain
+  rule, stopped in the one place); the reduced-motion rule for the indeterminate progress bar repeated the
+  bar's own look and went with its block. **The terminal cursor** (design open point 6): a program decides
+  whether its cursor blinks, as before (tmux asks for a steady cursor when it attaches, so a cursor in a tmux
+  session does not blink today either); while `still` is set no cursor blinks, whatever the program asks,
+  in every open terminal, and when the setting goes off each cursor does again what its program last asked
+  for. **Scroll into view**: the three smooth `scrollIntoView` calls of `web/app.js` (a tile on a desktop,
+  the git file list, the git diff header on a narrow panel) jump while `still` is set. With the operator's
+  approval the expected lists and cases in `web/design-tokens.test.js` and `web/styles-cascade.test.js` that
+  pinned the old blocks now assert the same behaviour in the new form (under reduced motion, through the class
+  and the media, each of those components has no duration). New unit cases: `web/reduced-motion.test.js`
+  (16, registered in `test:unit`), and new cases in `web/styles-cascade.test.js` (5),
+  `web/toast-service.test.js` (2) and `web/sheet-motion.test.js` (2). Recordings (motion on the left,
+  reduced motion on the right): P3, the tools sheet opening and closing on a phone; D2's toast stack; and D2
+  while a session starts to need you, zoomed to its tab and its row and slowed four times.
+
 ## What needs the owner
 
 | Decision | Recommendation in the design | Blocks |
