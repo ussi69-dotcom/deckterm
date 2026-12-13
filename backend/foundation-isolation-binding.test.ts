@@ -1,6 +1,6 @@
 import { ApiRequest as Request } from "./test-support/api-request";
 import { afterAll, beforeAll, expect, mock, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -35,8 +35,16 @@ import { runRetentionPrune } from "./services/retention";
  */
 
 const realBrokerClient = await import("./services/broker-client");
-type ExecCall = { username: string; uid: number; session: string; profileArgs: string[] };
+type ExecCall = {
+  username: string;
+  uid: number;
+  session: string;
+  profileArgs: string[];
+  cwd?: string;
+};
 const execCalls: ExecCall[] = [];
+// The --cwd of each broker exec, in the same order as execCalls.
+const lastExecCwds: string[] = [];
 const spawnCalls: unknown[] = [];
 const killCalls: unknown[] = [];
 const SESSION_CREATED_FORMAT = "#{session_name}\t#{session_created}\t#{pid}";
@@ -44,6 +52,8 @@ const SESSION_CREATED_FORMAT = "#{session_name}\t#{session_created}\t#{pid}";
 let listAnswer: (sessionName: string) => string | null = (name) =>
   `${name}\t${Math.floor(Date.now() / 1000) - 1}\t4242\n`;
 let onNewSession: () => void = () => {};
+// What new-session answers; null = success.
+let newSessionAnswer: { code: number; stdout: string; stderr: string } | null = null;
 mock.module("./services/broker-client", () => ({
   ...realBrokerClient,
   // The handshake does not run in tests; the brokered backend is told the
@@ -56,8 +66,12 @@ mock.module("./services/broker-client", () => ({
       session: opts.session,
       profileArgs: [...opts.profileArgs],
     });
+    lastExecCwds.push(opts.cwd ?? "");
     const sub = opts.profileArgs[0];
-    if (sub === "new-session") onNewSession();
+    if (sub === "new-session") {
+      onNewSession();
+      if (newSessionAnswer) return newSessionAnswer;
+    }
     if (sub === "list-sessions") {
       const answer = listAnswer(opts.session);
       return answer === null
@@ -374,6 +388,107 @@ test("a brokered create writes one binding with the mapping's version and tmux's
     .query("SELECT status, exec_kind, os_uid FROM terminal_sessions WHERE id = ?")
     .get(id);
   expect(session).toEqual({ status: "active", exec_kind: "brokered", os_uid: 63001 });
+});
+
+test("a brokered create in a folder below one the service account cannot enter sends that folder to the root helper, never the service account's home", async () => {
+  // A person's home is private (0700): the service account cannot look into
+  // it, so it must not judge a folder below it. The root helper enters the
+  // folder as the person and refuses one the person cannot enter. Before the
+  // fix the server's own stat failed and the terminal was started in the
+  // service account's HOME instead (a 500 when the person may not enter it).
+  if (process.getuid?.() === 0) return; // root looks into any folder
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  mapOwner("dk-bind-e", 63006);
+  const home = join(workDir, "private-home");
+  const project = join(home, "project");
+  mkdirSync(project, { recursive: true });
+  chmodSync(home, 0o000);
+  execCalls.length = 0;
+  lastExecCwds.length = 0;
+  try {
+    const res = await as(ownerSub, "/api/terminals", {
+      method: "POST",
+      body: JSON.stringify({ cwd: project, cols: 80, rows: 24 }),
+    });
+    expect([res.status, res.status === 200 ? "" : await res.text()]).toEqual([200, ""]);
+    const term = await res.json();
+    expect(term.cwd).toBe(project);
+    const made = execCalls.findIndex((call) => call.profileArgs[0] === "new-session");
+    expect(made).toBeGreaterThanOrEqual(0);
+    expect(lastExecCwds[made]).toBe(project);
+    expect(execCalls[made]!.profileArgs.slice(-2)).toEqual(["-c", project]);
+    expect(
+      (db.query("SELECT cwd FROM terminal_sessions WHERE id = ?").get(term.id) as { cwd: string })
+        .cwd,
+    ).toBe(project);
+  } finally {
+    chmodSync(home, 0o755);
+  }
+});
+
+test("a brokered create without a folder starts in the person's granted folder, never the service account's home", async () => {
+  // resolveBrokeredStartDir(c, null) gives brokeredDefaultRoot: the first
+  // granted root the person may use. Nothing empty reaches createOwnedTerminal.
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  mapOwner("dk-bind-e", 63006);
+  execCalls.length = 0;
+  lastExecCwds.length = 0;
+  for (const body of [{ cols: 80, rows: 24 }, { cwd: "", cols: 80, rows: 24 }]) {
+    const res = await as(ownerSub, "/api/terminals", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    expect([res.status, res.status === 200 ? "" : await res.text()]).toEqual([200, ""]);
+    const term = await res.json();
+    expect(term.cwd).toBe(workDir);
+  }
+  const made = execCalls
+    .map((call, i) => [call.profileArgs[0], lastExecCwds[i]])
+    .filter(([sub]) => sub === "new-session");
+  expect(made).toEqual([
+    ["new-session", workDir],
+    ["new-session", workDir],
+  ]);
+});
+
+test("a folder the root helper refuses (gone, or the person cannot enter it) answers 403 with one plain sentence, no path and no account", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  mapOwner("dk-bind-e", 63006);
+  const missing = join(workDir, "deleted-task-folder");
+  newSessionAnswer = {
+    code: 71,
+    stdout: "",
+    stderr: `deckterm-broker: chdir('${missing}') failed as user: [Errno 2] No such file or directory: '${missing}'\n`,
+  };
+  const before = (
+    db.query("SELECT COUNT(*) AS n FROM terminal_sessions").get() as { n: number }
+  ).n;
+  try {
+    const res = await as(ownerSub, "/api/terminals", {
+      method: "POST",
+      body: JSON.stringify({ cwd: missing, cols: 80, rows: 24 }),
+    });
+    const text = await res.text();
+    expect([res.status, text]).toEqual([403, expect.any(String)]);
+    expect(JSON.parse(text)).toEqual({
+      error: "Terminal folder unavailable",
+      reason: "terminal_folder_unavailable",
+      message:
+        "This folder no longer exists or your account cannot enter it. Choose another folder.",
+    });
+    // Nothing the person did not send, and no account name.
+    expect(text.includes("deleted-task-folder")).toBe(false);
+    expect(text.includes("dk-bind")).toBe(false);
+  } finally {
+    newSessionAnswer = null;
+  }
+  // No terminal was registered or recorded.
+  expect(
+    (db.query("SELECT COUNT(*) AS n FROM terminal_sessions").get() as { n: number }).n,
+  ).toBe(before);
+  const list = await as(ownerSub, "/api/terminals");
+  const listed = (await list.json()) as Array<{ cwd: string }>;
+  expect(listed.some((t) => t.cwd === missing)).toBe(false);
 });
 
 test("an unreadable, malformed, ambiguous or future creation time writes no binding; the terminal still works", async () => {

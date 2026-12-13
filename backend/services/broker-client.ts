@@ -394,6 +394,38 @@ export function brokerRefusedUntrustedLink(stderr: unknown): boolean {
   );
 }
 
+/** The broker's refusal of a terminal's folder: before tmux's new-session
+ *  runs, the root helper enters the folder as the person
+ *  (scripts/broker/deckterm-broker, do_drop), and when the folder no longer
+ *  exists or the person's account cannot enter it, it exits before anything
+ *  starts and writes `deckterm-broker: chdir('<folder>') failed as user: …`
+ *  (helpers before and after the start-folder fix write the same line). The
+ *  terminal create path answers it with this reason and sentence, which name
+ *  no folder and no account. A removed folder is ordinary (a task folder
+ *  deleted in the Files panel), so the words are calm. */
+export const BROKER_START_FOLDER_REASON = "terminal_folder_unavailable";
+export const BROKER_START_FOLDER_MESSAGE =
+  "This folder no longer exists or your account cannot enter it. Choose another folder.";
+
+/** True when a failed broker call's error output is that refusal: the
+ *  broker's own line, at the start of a line, about a folder other than "/"
+ *  (the helper's own change to "/" before the exec is not the person's
+ *  folder). */
+export function brokerRefusedStartFolder(stderr: unknown): boolean {
+  return (
+    typeof stderr === "string" &&
+    /^deckterm-broker: chdir\((?!'\/'\))[^\n]*\) failed as user:/m.test(stderr)
+  );
+}
+
+/** Thrown by the brokered tmux backend's createSession for that refusal. */
+export class BrokerStartFolderRefusedError extends Error {
+  constructor(stderr: string) {
+    super(`root helper refused the terminal's folder: ${stderr.trim().slice(0, 300)}`);
+    this.name = "BrokerStartFolderRefusedError";
+  }
+}
+
 /** The installed files the broker hashes (broker.json is rewritten by the
  *  installer and never compared). Same list as INSTALLED_FILES in the broker. */
 export const BROKER_INSTALLED_FILES = [

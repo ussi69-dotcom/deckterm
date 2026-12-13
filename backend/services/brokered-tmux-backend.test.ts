@@ -890,3 +890,41 @@ test("after a restart the pane's folder is not sent with the attach or its calls
   expect(tmuxCalls.length).toBeGreaterThan(3);
   expect(tmuxCalls.map((c) => c.opts.cwd).filter((cwd) => cwd !== "/")).toEqual([]);
 });
+
+// Round 4: the root helper refuses new-session when the person cannot enter
+// the folder or it does not exist ("chdir(...) failed as user", the same line
+// from a helper before or after the start-folder fix). createSession turns
+// exactly that refusal into BrokerStartFolderRefusedError, which the create
+// path answers with one plain sentence instead of a bare 500.
+test("a new-session refused for its folder throws the start-folder refusal; other failures stay plain", async () => {
+  const client = realBrokerClient as Record<string, any>;
+  const Refused = client.BrokerStartFolderRefusedError;
+  const refusedLine = client.brokerRefusedStartFolder;
+  expect(typeof Refused).toBe("function");
+  expect(typeof refusedLine).toBe("function");
+  const b = backend();
+  execResult = {
+    code: 71,
+    stdout: "",
+    stderr:
+      "deckterm-broker: chdir('/home/alice/gone') failed as user: [Errno 2] No such file or directory: '/home/alice/gone'\n",
+  };
+  const err = await b
+    .createSession("abc12345-0000-0000-0000-000000000000", "/home/alice/gone", 80, 24, "u", "e")
+    .catch((e: unknown) => e);
+  expect(err).toBeInstanceOf(Refused);
+
+  execResult = { code: 71, stdout: "", stderr: "deckterm-broker: server_state_unknown: x\n" };
+  const other = await b
+    .createSession("abc12345-0000-0000-0000-000000000001", "/home/alice", 80, 24, "u", "e")
+    .catch((e: unknown) => e);
+  expect(other instanceof Refused).toBe(false);
+  expect(String((other as Error).message)).toContain("new-session failed (71)");
+
+  // Only the helper's own line, at the start of a line, about a folder.
+  expect(refusedLine("deckterm-broker: chdir('/srv/p') failed as user: [Errno 13] Permission denied")).toBe(true);
+  expect(refusedLine("note\ndeckterm-broker: chdir('/srv/p') failed as user: x")).toBe(true);
+  expect(refusedLine("echo deckterm-broker: chdir('/srv/p') failed as user: x")).toBe(false);
+  expect(refusedLine("deckterm-broker: chdir('/') failed as user: x")).toBe(false);
+  expect(refusedLine(undefined)).toBe(false);
+});

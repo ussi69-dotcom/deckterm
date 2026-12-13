@@ -11,6 +11,8 @@ import { buildTmuxSessionName } from "../tmux-session-names";
 import {
   brokerExec,
   brokerKill,
+  brokerRefusedStartFolder,
+  BrokerStartFolderRefusedError,
   brokerSpawn,
   brokerSpeaksServerProof,
   brokerVerifyServer,
@@ -283,6 +285,11 @@ export class BrokeredTmuxBackend implements TerminalBackend {
       cwd,
     );
     if (created.code !== 0) {
+      // The root helper refused the folder (gone, or the person's account
+      // cannot enter it): the create path answers that in plain words.
+      if (brokerRefusedStartFolder(created.stderr)) {
+        throw new BrokerStartFolderRefusedError(created.stderr);
+      }
       throw new Error(
         `brokered tmux new-session failed (${created.code}): ${created.stderr}`,
       );

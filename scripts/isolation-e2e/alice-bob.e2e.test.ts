@@ -1268,13 +1268,28 @@ describe("start folder under isolation", () => {
     // Product rule: every tmux command the root helper runs starts from / and only new-session enters the folder first, as the person (scripts/broker/deckterm-broker, tmux_cwd_mode and do_drop).
     const sudo = (...args: string[]) =>
       execFileSync("sudo", ["-n", ...args], { encoding: "utf8" });
+    // A failure names the request, its status, the server's answer and the
+    // end of the server's output (a 500 answers only "Internal server error").
+    const expectOk = async (what: string, res: Response) => {
+      const failed = res.status !== 200;
+      const body = failed ? await res.text() : "";
+      const serverOutput = failed ? h.outputTail() : "";
+      expect({ what, status: res.status, body, serverOutput }).toEqual({
+        what,
+        status: 200,
+        body: "",
+        serverOutput: "",
+      });
+    };
     const folder = `${ALICE_HOME}/start-folder-gone`;
     const home = await createTerminal(PERSONAS.alice, ALICE_HOME);
-    expect(home.status).toBe(200);
+    await expectOk("create in her home", home);
     const homeId = (await home.json()).id as string;
     await h.runInTerminal(PERSONAS.alice, homeId, `mkdir -p ${folder}`);
+    // A folder below her private home, which the service account cannot
+    // enter: only the root helper, as alice, may judge it.
     const res = await createTerminal(PERSONAS.alice, folder);
-    expect(res.status).toBe(200);
+    await expectOk(`create in ${folder}`, res);
     const id = (await res.json()).id as string;
     try {
       // Leave the folder, remove it, and name the server and the session.
@@ -1302,7 +1317,7 @@ describe("start folder under isolation", () => {
       };
       expect(sessions()).toContain(name);
       const del = await h.fetchAs(PERSONAS.alice, `/api/terminals/${id}`, { method: "DELETE" });
-      expect(del.status).toBe(200);
+      await expectOk(`DELETE of the terminal started in ${folder}`, del);
       let left = sessions();
       const deadline = Date.now() + 10_000;
       while (Date.now() < deadline && left.includes(name)) {
@@ -1313,6 +1328,57 @@ describe("start folder under isolation", () => {
     } finally {
       await h.fetchAs(PERSONAS.alice, `/api/terminals/${homeId}`, { method: "DELETE" });
     }
+  }, 60000);
+});
+
+// ---------------------------------------------------------------------------
+// 18a4 · A folder the root helper cannot enter as the person (round 4 of the
+// start-folder fix). A create in a folder below alice's home that does not
+// exist reaches the root helper, which refuses it as alice; the create
+// answers 403 with one plain sentence that names no folder and no account,
+// never a bare 500. A create by alice in bob's home is refused before the
+// helper is asked (bob's folder is not hers), as case 1 expects.
+// ---------------------------------------------------------------------------
+describe("a terminal folder the root helper refuses", () => {
+  test("a folder that does not exist answers 403 and one sentence; bob's home is still refused before the helper", async () => {
+    // Product rule: the terminal create path answers the root helper's "chdir(...) failed as user" refusal with reason terminal_folder_unavailable (backend/services/broker-client.ts BROKER_START_FOLDER_*, spawnCountedTerminal in backend/server.ts).
+    const answer = async (res: Response) => {
+      const body = await res.text();
+      let json: Record<string, unknown> = {};
+      try {
+        json = JSON.parse(body);
+      } catch {
+        // not JSON: the comparison below shows the body
+      }
+      return { status: res.status, body, json };
+    };
+    const missing = `${ALICE_HOME}/no-such-folder-18a4`;
+    const gone = await answer(await createTerminal(PERSONAS.alice, missing));
+    const goneFailed = gone.status !== 403 || gone.json.reason !== "terminal_folder_unavailable";
+    expect({
+      status: gone.status,
+      reason: gone.json.reason,
+      message: gone.json.message,
+      body: goneFailed ? gone.body : "",
+      serverOutput: goneFailed ? h.outputTail() : "",
+    }).toEqual({
+      status: 403,
+      reason: "terminal_folder_unavailable",
+      message: "This folder no longer exists or your account cannot enter it. Choose another folder.",
+      body: "",
+      serverOutput: "",
+    });
+    // Nothing the person did not send, and no account name.
+    expect(gone.body.includes("no-such-folder-18a4")).toBe(false);
+    expect(gone.body.includes("dtalice")).toBe(false);
+
+    const cross = await answer(await createTerminal(PERSONAS.alice, BOB_HOME));
+    expect({ status: cross.status, ours: cross.json.reason === "terminal_folder_unavailable", body: cross.body }).toEqual({
+      status: 403,
+      ours: false,
+      body: cross.body,
+    });
+    expect(cross.body).not.toContain(BOB_SECRET_MARKER);
   }, 60000);
 });
 
