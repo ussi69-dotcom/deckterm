@@ -436,11 +436,60 @@ async function readEnvConfig({
   envFile: string;
   env: NodeJS.ProcessEnv;
 }): Promise<DoctorConfig> {
-  const { envFileExists, values: envValues } = await readSettingsValues({
-    envFile,
-    env,
-  });
+  const { envFileExists, values } = await readSettingsValues({ envFile, env });
+  return configFromSettings({ envFile, envFileExists, envValues: values });
+}
 
+/**
+ * The settings a write of the settings file starts from (round 5): the
+ * file's values over the process environment, as readSettingsValues reads
+ * them, except that only a file that does not exist counts as no file. Any
+ * other read or parse error refuses the write (settings_unreadable): a write
+ * built on a file read as empty would rank, check and rewrite settings that
+ * are not the server's. The doctor's reading for display stays forgiving.
+ */
+async function readSettingsForWrite({
+  envFile,
+  env,
+}: {
+  envFile: string;
+  env: NodeJS.ProcessEnv;
+}): Promise<{ envFileExists: boolean; values: Record<string, string | undefined> }> {
+  const values: Record<string, string | undefined> = Object.assign(
+    Object.create(null),
+    env,
+  );
+  let content: string;
+  try {
+    content = await readFile(envFile, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { envFileExists: false, values };
+    }
+    throw new OnboardingApplyRefusedError(
+      SETTINGS_UNREADABLE,
+      settingsUnreadableMessage(envFile, err),
+    );
+  }
+  try {
+    return { envFileExists: true, values: Object.assign(values, parseEnvFile(content).values) };
+  } catch (err) {
+    throw new OnboardingApplyRefusedError(
+      SETTINGS_UNREADABLE,
+      settingsUnreadableMessage(envFile, err),
+    );
+  }
+}
+
+function configFromSettings({
+  envFile,
+  envFileExists,
+  envValues,
+}: {
+  envFile: string;
+  envFileExists: boolean;
+  envValues: Record<string, string | undefined>;
+}): DoctorConfig {
   // A value that spans lines is never shown (it may hold what an unclosed
   // quote swallowed); settingsChecks reports the setting and its line.
   const value = (key: string, fallback = "") => {
@@ -1908,11 +1957,14 @@ export const SIGN_IN_CHECK_LOWERED = "sign_in_check_lowered";
 /** Ruling 6: the sign-in is still checked, but per-person rights would go. */
 export const RIGHTS_CHECK_LOWERED = "rights_check_lowered";
 export const STARTUP_CHECK_FAILED = "startup_check_failed";
+/** Round 5: the settings file exists but could not be read or parsed. */
+export const SETTINGS_UNREADABLE = "settings_unreadable";
 
 type SettingsWriteRefusalReason =
   | typeof SIGN_IN_CHECK_LOWERED
   | typeof RIGHTS_CHECK_LOWERED
-  | typeof STARTUP_CHECK_FAILED;
+  | typeof STARTUP_CHECK_FAILED
+  | typeof SETTINGS_UNREADABLE;
 
 /** Apply refused: nothing was written. */
 export class OnboardingApplyRefusedError extends Error {
@@ -1942,19 +1994,40 @@ function remediationSubject(title: string): SettingsWriteSubject {
   return { name: `the fix "${title}"`, effect: "would leave sign-ins checked" };
 }
 
+/**
+ * Which side the higher rank came from (round 5): the running process, or
+ * the settings file (what the next start will enforce). A tie names the
+ * running process.
+ */
+type SettingsWriteBaseline = "running" | "settings_file";
+
 export function signInCheckLoweredMessage(
   subject: SettingsWriteSubject,
-  runningProfile: DoctorProfile,
+  baselineProfile: DoctorProfile,
+  baseline: SettingsWriteBaseline = "running",
 ): string {
-  return `Not applied: you asked for ${subject.name}, which ${subject.effect} less strictly than this server does now (profile "${getProfileLabel(runningProfile)}"); DeckTerm does not lower its own sign-in check from the page, so if you want that, change the publish mode in the settings file on the server and restart DeckTerm.`;
+  const than =
+    baseline === "settings_file"
+      ? "than this server's settings file asks for"
+      : "than this server does now";
+  return `Not applied: you asked for ${subject.name}, which ${subject.effect} less strictly ${than} (profile "${getProfileLabel(baselineProfile)}"); DeckTerm does not lower its own sign-in check from the page, so if you want that, change the publish mode in the settings file on the server and restart DeckTerm.`;
 }
 
 /** Ruling 6: the write keeps DeckTerm's own sign-in check but drops per-person rights. */
 export function rightsCheckLoweredMessage(
   subject: SettingsWriteSubject,
-  runningProfile: DoctorProfile,
+  baselineProfile: DoctorProfile,
+  baseline: SettingsWriteBaseline = "running",
 ): string {
-  return `Not applied: you asked for ${subject.name}, which would give everyone who signs in the same rights, without per-person grants, unlike this server now (profile "${getProfileLabel(runningProfile)}"); DeckTerm does not lower its own checks from the page, so if you want that, change the publish mode in the settings file on the server and restart DeckTerm.`;
+  const unlike =
+    baseline === "settings_file" ? "unlike this server's settings file" : "unlike this server now";
+  return `Not applied: you asked for ${subject.name}, which would give everyone who signs in the same rights, without per-person grants, ${unlike} (profile "${getProfileLabel(baselineProfile)}"); DeckTerm does not lower its own checks from the page, so if you want that, change the publish mode in the settings file on the server and restart DeckTerm.`;
+}
+
+/** Round 5: the file exists but could not be read; nothing is written. */
+export function settingsUnreadableMessage(envFile: string, err: unknown): string {
+  const code = (err as NodeJS.ErrnoException)?.code;
+  return `Not applied: DeckTerm could not read its settings file ${envFile}${code ? ` (${code})` : ""}, so it wrote nothing; make the file readable for the user DeckTerm runs as, then try again.`;
 }
 
 export function startupCheckFailedMessage(
@@ -1991,20 +2064,22 @@ export function settingsWriteRefusal({
 }): OnboardingApplyRefusedError | null {
   const running = Object.assign(Object.create(null), env) as SettingsValues;
   const after = Object.assign(Object.create(null), settings, updates) as SettingsValues;
-  const baseline =
-    signInCheckRank(running) >= signInCheckRank(settings) ? running : settings;
+  const side: SettingsWriteBaseline =
+    signInCheckRank(running) >= signInCheckRank(settings) ? "running" : "settings_file";
+  const baseline = side === "running" ? running : settings;
   if (signInCheckRank(after) < signInCheckRank(baseline)) {
     // Sign-in still checked by DeckTerm after the write: what is lost is the
     // per-person rights (tunnel mode, ruling 6), and the sentence says so.
+    // The sentence names the side the higher rank came from (round 5).
     return deckTermChecksSignIn(after) &&
       after.DECKTERM_PUBLISH_MODE === "cloudflare-tunnel"
       ? new OnboardingApplyRefusedError(
           RIGHTS_CHECK_LOWERED,
-          rightsCheckLoweredMessage(subject, profileOfValues(baseline)),
+          rightsCheckLoweredMessage(subject, profileOfValues(baseline), side),
         )
       : new OnboardingApplyRefusedError(
           SIGN_IN_CHECK_LOWERED,
-          signInCheckLoweredMessage(subject, profileOfValues(baseline)),
+          signInCheckLoweredMessage(subject, profileOfValues(baseline), side),
         );
   }
   const port = Number.parseInt(after.PORT || "", 10);
@@ -2030,31 +2105,89 @@ async function writeSettingsChecked(
   await writeEnvFileUpdates(envFile, check.updates);
 }
 
-/** What Apply would write, and its refusal (null: it may write). */
+/**
+ * The final decision on one attempt to write the settings file, made inside
+ * the lock (round 5): allowed (written, or nothing to write), refused (the
+ * refusal's reason), or failed with an error (apply_failed). The routes write
+ * the attempt's one audit row from it.
+ */
+export type SettingsWriteOutcome =
+  | { allow: true }
+  | { allow: false; reason: SettingsWriteRefusalReason | typeof SETTINGS_WRITE_FAILED };
+
+/** The audit reason of an attempt that failed with an error (never sent to the page). */
+export const SETTINGS_WRITE_FAILED = "apply_failed";
+
+export type SettingsWriteControl = {
+  /** Called once, inside the lock, with the attempt's final decision. */
+  onDecision?: (outcome: SettingsWriteOutcome) => void;
+};
+
+/** For tests only: called inside the locked section right after the settings were read. */
+export const settingsWriteTestHooks: {
+  afterSettingsRead?: () => Promise<void> | void;
+} = {};
+
+// Round 5, findings 1 and 2: one lock (a promise chain: one server process
+// writes this file) around the whole of "read the settings, build the
+// changes, check, write" of Apply and of every Setup fix, so no write is
+// built on settings another write is changing.
+let settingsWriteQueue: Promise<unknown> = Promise.resolve();
+
+function underSettingsWriteLock<T>(work: () => Promise<T>): Promise<T> {
+  const run = settingsWriteQueue.then(work);
+  settingsWriteQueue = run.catch(() => undefined);
+  return run;
+}
+
+/**
+ * Reads, builds, checks and writes under the lock, and reports the final
+ * decision (control.onDecision) before the lock is let go. A plan with no
+ * check writes nothing and is allowed (an unknown Setup fix).
+ */
+function planCheckAndWrite<P extends { envFile: string; check: Parameters<typeof settingsWriteRefusal>[0] | null }>(
+  plan: () => Promise<P>,
+  control: SettingsWriteControl,
+): Promise<P> {
+  return underSettingsWriteLock(async () => {
+    let planned: P;
+    try {
+      planned = await plan();
+      if (planned.check) await writeSettingsChecked(planned.envFile, planned.check);
+    } catch (err) {
+      control.onDecision?.(
+        err instanceof OnboardingApplyRefusedError
+          ? { allow: false, reason: err.reason }
+          : { allow: false, reason: SETTINGS_WRITE_FAILED },
+      );
+      throw err;
+    }
+    control.onDecision?.({ allow: true });
+    return planned;
+  });
+}
+
+/** What Apply would write; reads the settings strictly (readSettingsForWrite). */
 async function planOnboardingApply(options: ApplyOnboardingOptions) {
   const context = await resolveDoctorContext(options);
   const { env, envFile } = context;
   const profile = normalizeProfile(options.profile);
-  const config = await readEnvConfig({ envFile, env });
-  const { values: settings } = await readSettingsValues({ envFile, env });
+  const { envFileExists, values: settings } = await readSettingsForWrite({ envFile, env });
+  await settingsWriteTestHooks.afterSettingsRead?.();
+  const config = configFromSettings({ envFile, envFileExists, envValues: settings });
   const updates = buildApplyEnvUpdates({ config, settings, profile, options });
   const check = { env, settings, updates, subject: profileSubject(profile) };
-  return { ...context, profile, updates, check, refusal: settingsWriteRefusal(check) };
-}
-
-/** The refusal Apply would give for these options, or null (nothing is written). */
-export async function findOnboardingApplyRefusal(
-  options: ApplyOnboardingOptions = {},
-): Promise<OnboardingApplyRefusedError | null> {
-  return (await planOnboardingApply(options)).refusal;
+  return { ...context, profile, updates, check };
 }
 
 export async function applyOnboardingProfile(
   options: ApplyOnboardingOptions = {},
+  control: SettingsWriteControl = {},
 ): Promise<OnboardingApplyResult> {
-  const { cwd, env, envFile, profile, updates, check } =
-    await planOnboardingApply(options);
-  await writeSettingsChecked(envFile, check);
+  const { cwd, env, envFile, profile, updates } = await planCheckAndWrite(
+    () => planOnboardingApply(options),
+    control,
+  );
 
   return {
     profile,
@@ -2071,20 +2204,22 @@ export async function applyOnboardingProfile(
   };
 }
 
-/** What a Setup fix would write, and its refusal (null: it may write). */
+/** What a Setup fix would write (check null: no such fix); reads the settings strictly. */
 async function planOnboardingRemediation(
   remediationId: string,
   options: ApplyOnboardingOptions,
 ) {
   const context = await resolveDoctorContext(options);
   const { env, envFile } = context;
-  const config = await readEnvConfig({ envFile, env });
+  const { envFileExists, values: settings } = await readSettingsForWrite({ envFile, env });
+  await settingsWriteTestHooks.afterSettingsRead?.();
+  const config = configFromSettings({ envFile, envFileExists, envValues: settings });
   const profile = options.profile
     ? normalizeProfile(options.profile)
     : detectedProfile(config);
   const remediations = buildWizardRemediations({ config, env, profile });
   const found = remediations.find((r) => r.id === remediationId);
-  if (!found) return { ...context, profile, check: null, refusal: null };
+  if (!found) return { ...context, profile, check: null };
 
   const updates: Record<string, string> = { ...found.env };
 
@@ -2100,36 +2235,26 @@ async function planOnboardingRemediation(
     updates.TRUSTED_ORIGINS = String(options.publicOrigin).trim();
   }
 
-  const { values: settings } = await readSettingsValues({ envFile, env });
   const check = { env, settings, updates, subject: remediationSubject(found.title) };
-  return { ...context, profile, check, refusal: settingsWriteRefusal(check) };
-}
-
-/** The refusal a Setup fix would get, or null (nothing is written). */
-export async function findOnboardingRemediationRefusal(
-  remediationId: string,
-  options: ApplyOnboardingOptions = {},
-): Promise<OnboardingApplyRefusedError | null> {
-  return (await planOnboardingRemediation(remediationId, options)).refusal;
+  return { ...context, profile, check };
 }
 
 export async function applyOnboardingRemediation(
   remediationId: string,
   options: ApplyOnboardingOptions = {},
+  control: SettingsWriteControl = {},
 ): Promise<{
   success: boolean;
   applied: string[];
   report?: OnboardingDoctorResult;
 }> {
-  const { cwd, env, envFile, profile, check } = await planOnboardingRemediation(
-    remediationId,
-    options,
+  const { cwd, env, envFile, profile, check } = await planCheckAndWrite(
+    () => planOnboardingRemediation(remediationId, options),
+    control,
   );
   if (!check) {
     return { success: false, applied: [] };
   }
-
-  await writeSettingsChecked(envFile, check);
 
   const report = await runOnboardingDoctor({
     ...options,

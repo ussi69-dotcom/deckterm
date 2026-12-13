@@ -21,6 +21,22 @@ export function tmuxFormatLiteral(value: string): string {
   return value.replaceAll("#", "##");
 }
 
+/**
+ * An argument given to the tmux command line (one argv entry), so that it
+ * arrives as it is. tmux splits the arguments it is given into commands at
+ * every argument that ends in ";" (cmd_parse_from_arguments in cmd-parse.y;
+ * the manual: "Individual semicolons or trailing semicolons that should be
+ * interpreted as arguments should be escaped twice", once for the shell and
+ * once for tmux): it drops that ";" and ends the command there, unless the character before it
+ * is a backslash, which it then replaces by the ";". So an argument that
+ * ends in ";" gets one backslash put before that last ";", whatever comes
+ * before it; tmux removes exactly that backslash. A ";" anywhere else in an
+ * argument means nothing to tmux.
+ */
+export function tmuxArgumentLiteral(value: string): string {
+  return value.endsWith(";") ? `${value.slice(0, -1)}\\;` : value;
+}
+
 /** The command of pipe-pane, which tmux expands as a format AND as a time
  *  format: every # and every % doubled. */
 export function tmuxPipeCommandLiteral(command: string): string {

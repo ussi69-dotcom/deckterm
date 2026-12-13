@@ -284,10 +284,9 @@ import {
   untrustedLinkRootDoctorChecks,
   noNewPrivilegesDoctorCheck,
   applyOnboardingRemediation,
-  findOnboardingApplyRefusal,
-  findOnboardingRemediationRefusal,
   OnboardingApplyRefusedError,
   redactDoctorPaths,
+  type SettingsWriteOutcome,
 } from "./onboarding-doctor";
 import {
   unixWallDoctorChecks,
@@ -3750,15 +3749,19 @@ function foundationGateJson(error: {
 // owner/admin actors and audit every attempt (allow and deny), mirroring
 // requireFoundationCapability's trust model (legacy bypass + edge-trusted
 // tunnel mode keep single-tenant installs working unchanged).
+//
+// A caller who may not use Setup gets its deny row here. A caller who may
+// gets `decided`: the attempt's one audit row is written from the final
+// decision made inside the settings-write lock (round 5): allow when it was
+// written, deny with the refusal's reason when it was refused.
 async function requireOnboardingAdmin(
   c: any,
   action: "onboarding.apply" | "onboarding.remediate",
   data: Record<string, unknown> = {},
-  // Asked once the caller may use Setup, before the allow row: a refusal it
-  // returns (Apply lowering who checks sign-ins) is written as this
-  // attempt's one deny row instead.
-  refuse?: () => Promise<{ reason: string; message: string; status: 409 } | null>,
-): Promise<{ ok: true } | { ok: false; status: 401 | 403 | 409; body: any }> {
+): Promise<
+  | { ok: true; decided: (outcome: SettingsWriteOutcome) => void }
+  | { ok: false; status: 401 | 403; body: any }
+> {
   const resourceId =
     (data.remediationId as string | undefined) ||
     (data.profile as string | undefined) ||
@@ -3808,33 +3811,36 @@ async function requireOnboardingAdmin(
       ? personId
       : actor.id;
   if (decision.allow) {
-    const refusal = refuse ? await refuse() : null;
-    if (refusal) {
-      writeAuditEvent(state.db, {
-        actorUserId: auditActorId,
-        action,
-        resourceType: "onboarding",
-        resourceId,
-        decision: "deny",
-        reason: refusal.reason,
-        data: { ...data, access: decision.reason },
-      });
-      return {
-        ok: false,
-        status: refusal.status,
-        body: { error: refusal.message, reason: refusal.reason },
-      };
-    }
-    writeAuditEvent(state.db, {
-      actorUserId: auditActorId,
-      action,
-      resourceType: "onboarding",
-      resourceId,
-      decision: "allow",
-      reason: decision.reason,
-      data,
-    });
-    return { ok: true };
+    let recorded = false;
+    return {
+      ok: true,
+      decided: (outcome) => {
+        if (recorded) return;
+        recorded = true;
+        writeAuditEvent(
+          state.db,
+          outcome.allow
+            ? {
+                actorUserId: auditActorId,
+                action,
+                resourceType: "onboarding",
+                resourceId,
+                decision: "allow",
+                reason: decision.reason,
+                data,
+              }
+            : {
+                actorUserId: auditActorId,
+                action,
+                resourceType: "onboarding",
+                resourceId,
+                decision: "deny",
+                reason: outcome.reason,
+                data: { ...data, access: decision.reason },
+              },
+        );
+      },
+    };
   }
 
   writeAuditEvent(state.db, {
@@ -12613,30 +12619,22 @@ export function createWebApp(
       cfAccessAud: body.cfAccessAud,
     };
     // Apply never lowers who checks a person's sign-in: such a request is
-    // refused (409, one sentence, a deny audit row) before anything is
-    // written. See signInCheckRank in onboarding-doctor.ts.
-    const asRefusal = (err: OnboardingApplyRefusedError) => ({
-      reason: err.reason,
-      message: err.message,
-      status: 409 as const,
+    // refused (409, one sentence, a deny audit row) and nothing is written.
+    // See signInCheckRank in onboarding-doctor.ts. Reading, checking and
+    // writing happen under one lock, and the one audit row is written from
+    // the decision made there (gate.decided).
+    const gate = await requireOnboardingAdmin(c, "onboarding.apply", {
+      profile: body.profile,
+      publicOrigin: body.publicOrigin,
     });
-    const gate = await requireOnboardingAdmin(
-      c,
-      "onboarding.apply",
-      { profile: body.profile, publicOrigin: body.publicOrigin },
-      async () => {
-        const refusal = await findOnboardingApplyRefusal(applyOptions);
-        return refusal ? asRefusal(refusal) : null;
-      },
-    );
     if (!gate.ok) {
       return c.json(gate.body, gate.status as never);
     }
     try {
-      return c.json(await applyOnboardingProfile(applyOptions));
+      return c.json(
+        await applyOnboardingProfile(applyOptions, { onDecision: gate.decided }),
+      );
     } catch (err) {
-      // The settings changed between the check above and the write: still
-      // refused, and nothing was written.
       if (err instanceof OnboardingApplyRefusedError) {
         return c.json({ error: err.message, reason: err.reason }, err.status);
       }
@@ -12658,31 +12656,23 @@ export function createWebApp(
     };
     // Ruling 5: a fix obeys the same two checks as Apply (never lower who
     // checks sign-ins, never write settings start-up would refuse), through
-    // the same function (settingsWriteRefusal in onboarding-doctor.ts).
-    const gate = await requireOnboardingAdmin(
-      c,
-      "onboarding.remediate",
-      { remediationId, profile: body.profile, publicOrigin: body.publicOrigin },
-      async () => {
-        const refusal = await findOnboardingRemediationRefusal(
-          remediationId,
-          remediateOptions,
-        );
-        return refusal
-          ? { reason: refusal.reason, message: refusal.message, status: 409 as const }
-          : null;
-      },
-    );
+    // the same function (settingsWriteRefusal in onboarding-doctor.ts), under
+    // the same lock, with its one audit row written from the decision.
+    const gate = await requireOnboardingAdmin(c, "onboarding.remediate", {
+      remediationId,
+      profile: body.profile,
+      publicOrigin: body.publicOrigin,
+    });
     if (!gate.ok) {
       return c.json(gate.body, gate.status as never);
     }
     try {
       return c.json(
-        await applyOnboardingRemediation(remediationId, remediateOptions),
+        await applyOnboardingRemediation(remediationId, remediateOptions, {
+          onDecision: gate.decided,
+        }),
       );
     } catch (err) {
-      // The settings changed between the check above and the write: still
-      // refused, and nothing was written.
       if (err instanceof OnboardingApplyRefusedError) {
         return c.json({ error: err.message, reason: err.reason }, err.status);
       }
