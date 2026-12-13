@@ -218,6 +218,75 @@ function createToastTimer({
   };
 }
 
+// --- Motion (look slice 15) ---------------------------------------------------
+//
+// A toast enters across 10 px and leaves the same way (the stylesheet's
+// toast-in animation and .is-leaving transition, design 5.2 "Toast stack");
+// when one arrives or goes, the toasts around it move to their new places
+// (.is-moving, --ease-move) instead of jumping. The script never waits for an
+// animation or transition event: a leaving toast is removed by a timer, as
+// long as the stylesheet's leave lasts, so it always goes.
+
+// "0.1s" or "100ms" to milliseconds; anything else is 0.
+function motionTimeMs(value) {
+  const match = /^\s*(-?\d*\.?\d+)(ms|s)\s*$/.exec(String(value ?? ""));
+  if (!match) return 0;
+  const n = Number(match[1]) * (match[2] === "s" ? 1000 : 1);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+// The longest transition (duration plus delay) of a computed style, in ms.
+function longestTransitionMs(style) {
+  if (!style) return 0;
+  const durations = String(style.transitionDuration ?? "0s").split(",");
+  const delays = String(style.transitionDelay ?? "0s").split(",");
+  let longest = 0;
+  durations.forEach((duration, i) => {
+    const delay = Math.max(0, motionTimeMs(delays[i % delays.length]));
+    longest = Math.max(longest, motionTimeMs(duration) + delay);
+  });
+  return longest;
+}
+
+// A leave never holds a toast longer than this; the timer fires one frame
+// after the leave's end so its last frame is drawn.
+const TOAST_LEAVE_MAX_MS = 1000;
+const TOAST_LEAVE_END_MARGIN_MS = 16;
+
+/**
+ * How long a toast that is going stays in the stack, in ms (0: removed at
+ * once). An evicted toast (a fourth one pushed it out), reduced motion and a
+ * hidden page remove it at once; otherwise it stays for its leave.
+ */
+function planToastLeave({
+  reason = "dismiss",
+  reducedMotion = false,
+  documentHidden = false,
+  leaveMs = 0,
+} = {}) {
+  if (reason === "evicted" || reducedMotion || documentHidden) return 0;
+  const ms = Number(leaveMs);
+  if (!Number.isFinite(ms) || ms <= 0) return 0;
+  return Math.min(ms, TOAST_LEAVE_MAX_MS) + TOAST_LEAVE_END_MARGIN_MS;
+}
+
+/**
+ * Which toasts move, and from how far, after the stack changed. `before` and
+ * `after` map a toast id to its top edge in px. A toast in both that moved
+ * by a pixel or more starts `dy` px from its new place and glides there; a
+ * new toast enters by its own animation and a gone one moves nowhere.
+ */
+function planToastMoves(before, after) {
+  const moves = [];
+  if (!(before instanceof Map) || !(after instanceof Map)) return moves;
+  for (const [id, top] of after) {
+    if (!before.has(id)) continue;
+    const dy = before.get(id) - top;
+    if (Number.isFinite(dy) && Math.abs(dy) >= 1) moves.push({ id, dy });
+  }
+  return moves;
+}
+
 // --- DOM controller (browser only) -------------------------------------------
 
 // Static, trusted markup (lucide-style 24x24 strokes); never user data.
@@ -246,6 +315,22 @@ function buildIcon(doc, kind) {
   svg.setAttribute("aria-hidden", "true");
   svg.innerHTML = TOAST_ICON_PATHS[kind] || TOAST_ICON_PATHS.info;
   return svg;
+}
+
+// The one source for reduced motion (web/reduced-motion.js): the page's
+// global in the browser, the module itself in a unit test.
+function resolveToastReducedMotion() {
+  if (typeof window !== "undefined" && window.ReducedMotion) {
+    return window.ReducedMotion;
+  }
+  if (typeof require !== "undefined") {
+    try {
+      return require("./reduced-motion.js");
+    } catch {
+      // fall through
+    }
+  }
+  return null;
 }
 
 class ToastService {
@@ -293,6 +378,7 @@ class ToastService {
       maxVisible: this.maxVisible,
     });
     const region = this.ensureRegion();
+    const before = this.measureStack();
     if (plan.replaced) {
       // Keep the DOM node so the stack does not jump; refresh its content.
       entry.el = plan.replaced.el;
@@ -306,6 +392,7 @@ class ToastService {
     }
     this.entries = plan.entries;
     for (const evicted of plan.evicted) this.remove(evicted, "evicted");
+    this.moveNeighbours(before);
     this.startTimer(entry);
     return {
       id: entry.id,
@@ -431,6 +518,57 @@ class ToastService {
       });
     }
     el.classList.remove("is-paused", "is-leaving");
+    el.removeAttribute("inert");
+  }
+
+  // Reduced motion (look slice 16): the root element's class "still", which
+  // web/reduced-motion.js keeps in step with the system setting. A toast is
+  // then removed at once and its neighbours do not glide.
+  reducedMotion() {
+    const motion = resolveToastReducedMotion();
+    return Boolean(motion?.isStill({ doc: this.doc ?? null, view: this.win }));
+  }
+
+  // Top edge of every toast in the stack, by toast id.
+  measureStack() {
+    const tops = new Map();
+    if (!this.region?.isConnected) return tops;
+    for (const el of this.region.children) {
+      const id = el.dataset?.toastId;
+      if (id) tops.set(id, el.getBoundingClientRect().top);
+    }
+    return tops;
+  }
+
+  // Move the toasts that shifted since `before` from their old place to the
+  // new one (.is-moving: transform with --dur-step and --ease-move). Not with
+  // reduced motion or on a hidden page.
+  moveNeighbours(before) {
+    if (!before?.size || this.reducedMotion() || this.doc.hidden) return;
+    const moves = planToastMoves(before, this.measureStack());
+    if (!moves.length) return;
+    const byId = new Map(
+      [...this.region.children].map((el) => [el.dataset?.toastId, el]),
+    );
+    const moving = [];
+    for (const { id, dy } of moves) {
+      const el = byId.get(id);
+      if (!el || el.classList.contains("is-leaving")) continue;
+      el.classList.remove("is-moving");
+      el.style.transform = `translateY(${dy}px)`;
+      moving.push(el);
+    }
+    if (!moving.length) return;
+    // Draw the old place first, then let the transition take it home.
+    void this.region.offsetHeight;
+    for (const el of moving) {
+      el.classList.add("is-moving");
+      el.style.transform = "";
+      clearTimeout(el._toastMoveTimer);
+      el._toastMoveTimer = setTimeout(() => {
+        el.classList.remove("is-moving");
+      }, TOAST_LEAVE_MAX_MS);
+    }
   }
 
   startTimer(entry) {
@@ -466,11 +604,31 @@ class ToastService {
     if (el && el._toastEntry === entry) {
       el._toastEntry = null;
       el.classList.add("is-leaving");
-      const reduceMotion = this.win?.matchMedia?.(
-        "(prefers-reduced-motion: reduce)",
-      )?.matches;
-      if (reduceMotion || reason === "evicted") el.remove();
-      else setTimeout(() => el.remove(), 160);
+      const reducedMotion = this.reducedMotion();
+      const documentHidden = Boolean(this.doc.hidden);
+      const leaveMs =
+        reason === "evicted" || reducedMotion || documentHidden
+          ? 0
+          : longestTransitionMs(this.win?.getComputedStyle?.(el));
+      const wait = planToastLeave({
+        reason,
+        reducedMotion,
+        documentHidden,
+        leaveMs,
+      });
+      if (wait === 0) el.remove();
+      else {
+        // While it leaves it takes no tap, key or focus (look slice 15):
+        // a second tap on its action cannot run the action again.
+        el.setAttribute("inert", "");
+        setTimeout(() => {
+          // A same-key replace may have taken the node back meanwhile.
+          if (el._toastEntry) return;
+          const before = this.measureStack();
+          el.remove();
+          this.moveNeighbours(before);
+        }, wait);
+      }
     }
     this.notifyClose(entry, reason);
   }
@@ -521,6 +679,9 @@ const ToastServiceApi = {
   planToastStack,
   createToastTimer,
   shouldDropRepeatedNotice,
+  planToastLeave,
+  planToastMoves,
+  longestTransitionMs,
   ToastService,
   show: (options) => getDefaultToastService()?.show(options) ?? null,
   dismiss: (keyOrHandle) => getDefaultToastService()?.dismiss(keyOrHandle),

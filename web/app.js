@@ -370,12 +370,15 @@ const normalizeWorkspacePorts = (ports) => {
   ].sort((left, right) => left - right);
 };
 
-// Agent attention (OSC notifications): tab-dot labels and the window inside
-// which an agent's own "done" notification is folded into DeckTerm's
-// completion alert for the same moment.
+// Agent attention (OSC notifications): the words of the attention pill on a
+// Sessions row and of the attention line in a tab's tooltip, and the window
+// inside which an agent's own "done" notification is folded into DeckTerm's
+// completion alert for the same moment. The three kinds that are session
+// states use the state's one word (design section 3.1, the same as the
+// Agents panel; look polish A); "info" is not a state.
 const ATTENTION_KIND_LABELS = Object.freeze({
-  "needs-input": "Needs your input",
-  done: "Finished",
+  "needs-input": "Needs you",
+  done: "Done",
   error: "Error",
   info: "Notification",
 });
@@ -1819,7 +1822,8 @@ class TileManager {
     tile.element.scrollIntoView({
       block: "nearest",
       inline: "nearest",
-      behavior: "smooth",
+      // A jump instead of a glide with reduced motion (look slice 16).
+      behavior: globalThis.ReducedMotion?.pageScrollBehavior?.() || "smooth",
     });
   }
 
@@ -4150,7 +4154,10 @@ class GitManager {
     if (selected) {
       this.state.selectedPath = selected.dataset.path;
       this.state.selectedIndex = selectedAt;
-      selected.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      selected.scrollIntoView({
+        block: "nearest",
+        behavior: globalThis.ReducedMotion?.pageScrollBehavior?.() || "smooth",
+      });
     }
   }
 
@@ -4834,7 +4841,10 @@ class GitManager {
     if (this.isSingleColumnLayout()) {
       this.panel
         .querySelector(".git-diff-header")
-        ?.scrollIntoView({ block: "start", behavior: "smooth" });
+        ?.scrollIntoView({
+          block: "start",
+          behavior: globalThis.ReducedMotion?.pageScrollBehavior?.() || "smooth",
+        });
     }
   }
 
@@ -6607,6 +6617,7 @@ class TerminalManager {
     this.initSettingsRuntime();
     this.initIdeShell();
     this.initAgentsOverview();
+    this.initCursorBlink();
 
     // Button handlers
     document
@@ -6987,7 +6998,10 @@ class TerminalManager {
     let root = document.getElementById("workspace-launcher");
     if (!show) {
       // Step 2 of the setup card is done once any terminal is open.
-      if (this.terminals.size > 0) this.setupJustFinished = false;
+      if (this.terminals.size > 0) {
+        this.setupJustFinished = false;
+        this.workspaceLauncherAfterTerminals = true;
+      }
       if (root) root.hidden = true;
       this.workspaceLauncherVisible = false;
       return;
@@ -6999,6 +7013,14 @@ class TerminalManager {
       this.container.appendChild(root);
     }
     const wasVisible = Boolean(this.workspaceLauncherVisible);
+    // Look slice 15: the launcher fades up when the last terminal closed,
+    // not when the page opens with none (design 5.2 "Empty workspace").
+    if (!wasVisible) {
+      root.toggleAttribute(
+        "data-entering",
+        Boolean(this.workspaceLauncherAfterTerminals),
+      );
+    }
     root.hidden = false;
     this.workspaceLauncherVisible = true;
     if (!wasVisible || refresh) {
@@ -7949,6 +7971,10 @@ class TerminalManager {
   syncDesktopTabCopyFit(tab) {
     if (!tab) return false;
 
+    // The stages are measured with the badge's full word, as before look
+    // polish A; whether the badge shows only its dot is decided after them
+    // (syncDesktopTabBadgeFits), so it never changes a stage.
+    if (tab.dataset.badgeFit) delete tab.dataset.badgeFit;
     const previous = tab.dataset.copyFit || "";
     const copy = tab.querySelector(".tab-copy");
     const label = tab.querySelector(".tab-label");
@@ -8002,6 +8028,7 @@ class TerminalManager {
     if (this.getActiveChromeMode() !== "desktop") {
       let cleared = false;
       tabs.querySelectorAll(".tab").forEach((tab) => {
+        if (tab.dataset.badgeFit) delete tab.dataset.badgeFit;
         if (tab.dataset.copyFit) {
           delete tab.dataset.copyFit;
           cleared = true;
@@ -8021,7 +8048,43 @@ class TerminalManager {
     });
 
     const afterHeight = Math.ceil(toolbar?.getBoundingClientRect().height || 0);
+    this.syncDesktopTabBadgeFits(tabs);
     return changed || beforeHeight !== afterHeight;
+  }
+
+  // Badges that carry a leading dot (an agent's name, "Running"). Ports and
+  // worktree badges have no dot to fall back to and stay as they were.
+  static TAB_BADGE_DOT_SIGNALS = ["agent", "agent-responding", "running"];
+
+  // Look polish A: a tab never shows a cut word in its badge. When the
+  // badge's word does not fit the room the tab's copy-fit stage gives it,
+  // the badge shows its dot only, as a whole small pill (data-badge-fit=
+  // "dot" on the tab; web/styles.css keeps the badge's slot, so the label
+  // keeps every pixel). The full word stays in the badge's text, so the
+  // tab's tooltip and accessible name still carry it. Run right after the
+  // stage pass, whose last measurement left the layout up to date: every
+  // tab is read first and written after, so this adds no layout pass, only
+  // two width reads per tab with a visible badge.
+  syncDesktopTabBadgeFits(tabs) {
+    if (!tabs) return;
+    const decisions = Array.from(tabs.querySelectorAll(".tab")).map(
+      (tab) => [tab, this.tabBadgeNeedsDot(tab)],
+    );
+    for (const [tab, dot] of decisions) {
+      if (dot) tab.dataset.badgeFit = "dot";
+      else if (tab.dataset.badgeFit) delete tab.dataset.badgeFit;
+    }
+  }
+
+  tabBadgeNeedsDot(tab) {
+    const badge = tab?.querySelector(".tab-signal-badge");
+    if (!badge || badge.hidden) return false;
+    if (
+      !TerminalManager.TAB_BADGE_DOT_SIGNALS.includes(tab.dataset.primarySignal)
+    ) {
+      return false;
+    }
+    return badge.scrollWidth > badge.clientWidth + 1;
   }
 
   syncToolbarOverlayOffset() {
@@ -9013,6 +9076,7 @@ class TerminalManager {
       ?.setAttribute("aria-modal", inWindow ? "false" : "true");
     panel.classList.remove("hidden");
     panel.setAttribute("aria-hidden", "false");
+    window.SheetMotion?.sheetEnter(panel, { wasHidden });
     document
       .getElementById("sessions-btn")
       ?.setAttribute("aria-expanded", "true");
@@ -9085,8 +9149,15 @@ class TerminalManager {
     const panel = this.getSessionsPanel();
     if (!panel) return;
     const inWindow = this.isPanelInSurfaceWindow(panel);
+    const wasOpen = !panel.classList.contains("hidden");
     panel.classList.add("hidden");
     panel.setAttribute("aria-hidden", "true");
+    // The phone sheet slides away, inert from now on (look slice 15); a
+    // window closes at once (the stylesheet gives it no leave).
+    window.SheetMotion?.sheetLeave(panel, {
+      panel: panel.querySelector(".task-panel-shell"),
+      wasOpen,
+    });
     if (inWindow) this.surfaceWindowManager?.close("sessions");
     clearInterval(this.sessionsCountdownTimer);
     this.sessionsCountdownTimer = null;
@@ -9217,19 +9288,16 @@ class TerminalManager {
             String(s.agentState || "").toLowerCase() !== "responding" &&
             (Number(s.lastActivityAt) || 0) <= attentionAt + 15_000;
           // The screen-rule status, when the server has one, wins over
-          // agentState (which only says whether output is flowing).
-          const statusWord = TerminalColors.agentActivityWord?.({
+          // agentState (which only says whether output is flowing). The
+          // word is the state's word, as in the Agents panel
+          // (web/agent-overview.js agentChipState); "" when the attention
+          // pill already says "Needs you".
+          const agentState = overview.agentChipState({
             agentStatus: s.agentStatus,
+            agentState: s.agentState,
+            attentionKind,
+            freshNeedsInput,
           });
-          const agentState = statusWord
-            ? attentionKind === "needs-input" && s.agentStatus === "blocked"
-              ? ""
-              : statusWord
-            : !freshNeedsInput
-              ? String(s.agentState || "").toLowerCase()
-              : attentionKind === "needs-input"
-                ? "" // the attention chip already says "Needs your input"
-                : "needs input";
           const agentChip = s.agentName
             ? { kind: "agent", name: s.agentName, state: agentState }
             : action.kind === "resume"
@@ -9765,6 +9833,63 @@ class TerminalManager {
     }
   }
 
+  // The terminal cursor (look slice 16, design open point 6). A program in the
+  // terminal decides whether its cursor blinks, as in any terminal (tmux, for
+  // one, asks for a steady cursor when it attaches); while the system asks for
+  // reduced motion the cursor never blinks, whatever the program asks, and
+  // when the setting goes off it does again what the program last asked for.
+  // web/reduced-motion.js keeps the root element's class "still" in step with
+  // the setting; every open terminal follows a change without a reload.
+  initCursorBlink() {
+    this.stopCursorBlinkWatch?.();
+    this.stopCursorBlinkWatch =
+      window.ReducedMotion?.onPageChange?.(() => this.applyCursorBlink()) ||
+      null;
+  }
+
+  cursorBlinkWanted(wish = true) {
+    const motion = window.ReducedMotion;
+    if (!motion?.cursorBlinkFor) return wish !== false;
+    return motion.cursorBlinkFor({ still: motion.pageIsStill(), wish });
+  }
+
+  applyCursorBlink() {
+    for (const [, entry] of this.terminals) {
+      const terminal = entry.terminal;
+      if (!terminal?.options) continue;
+      terminal.options.cursorBlink = this.cursorBlinkWanted(
+        terminal._cursorBlinkWish,
+      );
+    }
+  }
+
+  // Notes what the program asks for (DECSET/DECRST 12, DECSCUSR) and lets
+  // xterm.js apply it as usual; while still, takes the blink back right after
+  // (before the next frame is drawn).
+  watchCursorBlinkRequests(terminal) {
+    const motion = window.ReducedMotion;
+    const parser = terminal?.parser;
+    if (!motion?.blinkWishFromCsi || !parser?.registerCsiHandler) return;
+    terminal._cursorBlinkWish = true;
+    const note = (kind) => (params) => {
+      const wish = motion.blinkWishFromCsi(kind, params);
+      if (wish !== undefined) {
+        terminal._cursorBlinkWish = wish;
+        if (motion.pageIsStill()) {
+          queueMicrotask(() => {
+            terminal.options.cursorBlink = this.cursorBlinkWanted(
+              terminal._cursorBlinkWish,
+            );
+          });
+        }
+      }
+      return false;
+    };
+    parser.registerCsiHandler({ prefix: "?", final: "h" }, note("decset"));
+    parser.registerCsiHandler({ prefix: "?", final: "l" }, note("decrst"));
+    parser.registerCsiHandler({ intermediates: " ", final: "q" }, note("decscusr"));
+  }
+
   applySnapBehavior(value) {
     this.snapBehavior =
       window.SettingsBehavior?.normalizeSnapBehavior?.(value) || "grid";
@@ -9904,7 +10029,13 @@ class TerminalManager {
     this.syncSurfaceButtonState();
     const returnFocus = this.settingsReturnFocus;
     this.settingsReturnFocus = null;
-    if (returnFocus?.isConnected && returnFocus.getClientRects().length) {
+    // A control inside a sheet that is still sliding away (inert, look
+    // slice 15) cannot take focus: use the fallback, as when it is hidden.
+    if (
+      returnFocus?.isConnected &&
+      returnFocus.getClientRects().length &&
+      !returnFocus.closest("[inert]")
+    ) {
       returnFocus.focus({ preventScroll: true });
     } else {
       this.focusSettingsReturnTarget();
@@ -9978,8 +10109,10 @@ class TerminalManager {
   openSettingsSheet() {
     const sheet = document.getElementById("settings-sheet");
     if (!sheet) return;
+    const wasHidden = sheet.classList.contains("hidden");
     sheet.classList.remove("hidden");
     sheet.setAttribute("aria-hidden", "false");
+    window.SheetMotion?.sheetEnter(sheet, { wasHidden });
     // The sheet shell, not its backdrop wrapper, is the one modal dialog.
     // This avoids nested dialog semantics when the content is reparented.
     const shell = sheet.querySelector(".settings-sheet-shell");
@@ -10022,8 +10155,14 @@ class TerminalManager {
   closeSettingsSheet() {
     const sheet = document.getElementById("settings-sheet");
     if (!sheet) return;
+    const wasOpen = !sheet.classList.contains("hidden");
     sheet.classList.add("hidden");
     sheet.setAttribute("aria-hidden", "true");
+    // On a phone the sheet slides away, inert from now on (look slice 15).
+    window.SheetMotion?.sheetLeave(sheet, {
+      panel: sheet.querySelector(".settings-sheet-shell"),
+      wasOpen,
+    });
   }
 
   setSetupStatus(message) {
@@ -11391,6 +11530,8 @@ class TerminalManager {
     }
     this.toolsSheet.classList.remove("hidden");
     this.toolsSheet.setAttribute("aria-hidden", "false");
+    // A sheet opened again while it slides away stays open (look slice 15).
+    window.SheetMotion?.sheetEnter(this.toolsSheet, { wasHidden });
     this.setOverflowToggleState(true);
     this.renderToolsSheetView();
     this.syncSurfaceButtonState();
@@ -11408,6 +11549,11 @@ class TerminalManager {
     this.layoutEditorOpen = false;
     this.toolsSheet.classList.add("hidden");
     this.toolsSheet.setAttribute("aria-hidden", "true");
+    // On a phone the sheet slides away, inert from now on (look slice 15).
+    window.SheetMotion?.sheetLeave(this.toolsSheet, {
+      panel: this.toolsSheet.querySelector(".tools-sheet-panel"),
+      wasOpen,
+    });
     this.setOverflowToggleState(false);
     this.renderToolsSheetView();
     this.syncSurfaceButtonState();
@@ -13427,6 +13573,9 @@ class TerminalManager {
             // Before the runtime state, so the tab badge dot uses this poll's
             // screen status, not the previous one.
             terminal.agentStatus = next.agentStatus ?? null;
+            // The server's state of this terminal has arrived (look slice
+            // 15: until then its tab's state is being learnt, not changing).
+            terminal.telemetrySeen = true;
             // The "needs you" card (needs-you-card.js) and the question this
             // page already answered, kept only while the agent still waits.
             terminal.needsYou = next.needsYou ?? null;
@@ -14148,6 +14297,13 @@ class TerminalManager {
     const label = state
       ? window.AgentOverview?.STATE_LABELS?.[state] || state
       : "";
+    // A tab's state is known once the server's state of every pane in it
+    // has arrived and it is connected; until then (a page that just loaded,
+    // a new tab) its state is being learnt, not changing, so nothing is
+    // marked, and the first known state is not a change either.
+    if (!this.workspaceTabStateKnown) this.workspaceTabStateKnown = new WeakMap();
+    const wasKnown = this.workspaceTabStateKnown.get(tab) === true;
+    const previousState = wasKnown ? tab.dataset.state : undefined;
     tab.dataset.state = state || "";
     if (tooltip) tab.title = label ? `${tooltip}\nState: ${label}` : tooltip;
     const shape = tab.querySelector(".tab-attention");
@@ -14160,6 +14316,36 @@ class TerminalManager {
     }
     if (state) shape.classList.add(`state-${state}`);
     shape.setAttribute("aria-label", label);
+    // Look slice 15: the shape's data-state-change flips ("a", "b") once per
+    // real change of the tab's state, never when the same state is set again.
+    const mark = window.AgentOverview?.nextStateChangeMark?.(
+      previousState,
+      state || "",
+      shape.dataset.stateChange || "",
+    );
+    if (mark && mark !== shape.dataset.stateChange) {
+      shape.dataset.stateChange = mark;
+      // Taken away once the motion is over, so a tab bar shown again does
+      // not play an old change again.
+      clearTimeout(shape.stateChangeTimer);
+      shape.stateChangeTimer = setTimeout(() => {
+        delete shape.dataset.stateChange;
+      }, window.AgentOverview?.STATE_MARK_HOLD_MS ?? 1000);
+    }
+    if (!wasKnown && state !== "offline") {
+      const panes = this.getWorkspaceTerminals(tab.dataset.workspaceId);
+      if (
+        panes.length &&
+        panes.every(
+          (terminal) =>
+            terminal.telemetrySeen &&
+            terminal.hasConnected &&
+            this.getTerminalConnectionStatus(terminal) === "connected",
+        )
+      ) {
+        this.workspaceTabStateKnown.set(tab, true);
+      }
+    }
   }
 
   getWorkspaceAttention(terminals = []) {
@@ -15252,10 +15438,20 @@ class TerminalManager {
       },
     };
     const targets = [];
+    // A list that was not drawn in the previous render (the panel was hidden,
+    // the IDE view just mounted) paints fresh: nothing in it is marked.
+    const drawnLastTime = this.agentsLastTargets || new Set();
     if (this.agentsPanelShown && this.agentsPanelBody) {
       targets.push(this.agentsPanelBody);
     }
     if (this.agentsIdeContainer?.isConnected) targets.push(this.agentsIdeContainer);
+    // Look slice 15: the rows whose session's state really changed since the
+    // last render (keyed by session id; none on a first render, a reorder or
+    // the same states again) carry data-state-changed once.
+    const rowStates = overview.rowStates?.(sessions, seen, opts) || null;
+    const changedIds =
+      overview.changedRowIds?.(this.agentsRowStates || null, rowStates) || [];
+    this.agentsRowStates = rowStates;
     if (targets.length) {
       const html = overview.renderAgentListHtml(sessions, seen, listOptions);
       for (const el of targets) {
@@ -15263,10 +15459,14 @@ class TerminalManager {
         // ("just now", "3 min ago"), so it changes the HTML at most once a
         // minute per row.
         if (this.agentsRenderedHtml.get(el) === html) continue;
+        const firstPaint =
+          !this.agentsRenderedHtml.has(el) || !drawnLastTime.has(el);
         this.agentsRenderedHtml.set(el, html);
         this.replaceAgentsListHtml(el, html);
+        if (!firstPaint) overview.markChangedRows?.(el, changedIds);
       }
     }
+    this.agentsLastTargets = new Set(targets);
 
     const counts = overview.summaryCounts(sessions, seen, opts);
     const chip = this.agentsSummaryChip;
@@ -15295,7 +15495,8 @@ class TerminalManager {
     const bar = document.getElementById("sessions-agents-bar");
     if (bar) {
       const summary = document.getElementById("sessions-agents-summary");
-      if (summary) summary.textContent = overview.summaryText(counts).text;
+      // A count and its word stay on one line (look polish A).
+      if (summary) overview.fillSummary(summary, overview.summaryText(counts).text);
       const nextBtn = document.getElementById("sessions-next-agent");
       if (nextBtn) {
         // The same words as the Agents panel's Next (look slice 11): "Next
@@ -15336,6 +15537,11 @@ class TerminalManager {
       : null;
     const previousKey = hadFocus ? overview.focusKeyOf(focused.dataset) : null;
     el.innerHTML = html;
+    // A count and its word stay on one line (look polish A).
+    overview?.fillSummary?.(
+      el.querySelector(".agents-summary"),
+      el.querySelector(".agents-summary")?.textContent,
+    );
     if (!hadFocus) return;
     const items = this.agentsListFocusables(el);
     const index = overview.pickFocusIndex(
@@ -18088,11 +18294,14 @@ class TerminalManager {
       fontSize: this.fontSize,
       lineHeight: TERMINAL_LINE_HEIGHT,
       scrollback: this.scrollbackLimit || 10000,
-      cursorBlink: true,
+      // Blinks, except while the system asks for reduced motion (look slice 16).
+      cursorBlink: this.cursorBlinkWanted(true),
       allowProposedApi: true,
       scrollOnUserInput: true,
       smoothScrollDuration: 0,
     });
+
+    this.watchCursorBlinkRequests(terminal);
 
     const fitAddon = new FitAddon.FitAddon();
     const webLinksAddon = new WebLinksAddon.WebLinksAddon();
@@ -18659,6 +18868,15 @@ class TerminalManager {
       ) {
         t.awaitingReconnectReady = false;
       }
+      // Look slice 15: the tile's reconnecting chip names the attempt
+      // (written to the tile in updatePaneControls). Only shown, never used
+      // to decide when or how often to reconnect.
+      t.reconnectChip =
+        window.ReconnectClassify?.nextReconnectChip?.(t.reconnectChip || null, {
+          status: effectiveStatus,
+          attempt: extra?.attempt,
+          maxRetries: extra?.maxRetries,
+        }) ?? null;
     }
 
     this.updateOverlay(id, effectiveStatus, extra);
@@ -19660,6 +19878,12 @@ class TerminalManager {
 
       tile.element.classList.toggle("workspace-multi-pane", canDetach);
       tile.element.dataset.connectionStatus = connectionStatus;
+      const chip =
+        connectionStatus === "reconnecting" ? terminal?.reconnectChip : null;
+      if (chip?.label) tile.element.dataset.reconnectLabel = chip.label;
+      else delete tile.element.dataset.reconnectLabel;
+      if (chip?.fade) tile.element.dataset.reconnectFade = chip.fade;
+      else delete tile.element.dataset.reconnectFade;
       tile.element.dataset.activity = activity.key;
       tile.element.title = `${cwd}\n${connectionLabel} • ${activity.accessibleLabel}`;
       tile.element.setAttribute(
@@ -20448,6 +20672,13 @@ class TerminalManager {
         intro: window.FeatureGuide?.PANEL_INTROS?.compose || "",
         onSend: (plan) => this.sendComposedText(this.composeTargetId, plan),
         onClose: ({ restoreFocus }) => {
+          // On a phone the sheet slides away, inert from now on (look
+          // slice 15). Focus already left it (ComposeSheet.close blurs).
+          const root = this.composeSheet?.root;
+          window.SheetMotion?.sheetLeave(root, {
+            panel: root?.querySelector(".compose-sheet-panel"),
+            wasOpen: true,
+          });
           // On touch, refocusing xterm would pop the keyboard back up.
           if (restoreFocus && !this.isTouchLayout() && this.activeId) {
             this.focusTerminal(this.activeId);
@@ -20456,8 +20687,12 @@ class TerminalManager {
       });
     }
     this.composeTargetId = targetId;
+    const composeWasHidden = !this.composeSheet.isOpen;
     this.composeSheet.open({
       targetLabel: this.formatCwdLabel(target.cwd || "") || "terminal",
+    });
+    window.SheetMotion?.sheetEnter(this.composeSheet.root, {
+      wasHidden: composeWasHidden,
     });
   }
 

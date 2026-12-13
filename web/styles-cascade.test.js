@@ -230,6 +230,19 @@ const ruleIndex = (selector, mediaMatches = () => false) =>
 
 const NEEDS_YOU_RING = '.tab[data-state="needs-you"] > .tab-attention';
 
+// Look slice 16: reduced motion is handled in one place at the end of
+// styles.css, written twice with the same bodies: "html.still <selector>" (the
+// class web/reduced-motion.js sets on the root element) and, for a page whose
+// script did not run, "html <selector>" inside
+// @media (prefers-reduced-motion: reduce). underStill() resolves a property
+// of a selector both ways; when the two disagree it returns both.
+const REDUCED = (media) => media.includes("prefers-reduced-motion: reduce");
+function underStill(selector, prop) {
+  const byClass = resolve(`html.still ${selector}`, prop);
+  const byMedia = resolve(`html ${selector}`, prop, REDUCED);
+  return byClass === byMedia ? byClass : { byClass, byMedia };
+}
+
 test("no animation in our stylesheets loops for ever", () => {
   const loops = [];
   for (const [sheet, text] of Object.entries(SHEETS)) {
@@ -272,19 +285,19 @@ test("the indeterminate progress line is a still faint bar", () => {
 
 test("Needs you rings once, with the glide duration and the out curve", () => {
   expect(resolve(NEEDS_YOU_RING, "animation")).toBe("tab-attention-ring var(--dur-glide) var(--ease-out)");
-  // One rule plays it; the existing reduced-motion block (animation: none for
-  // the same selector) comes after it and still stops it.
-  const reduce = (media) => media.includes("prefers-reduced-motion: reduce");
+  // One rule plays it; under reduced motion (the class and the media) the one
+  // place at the end of the sheet gives it no duration, so it does not play.
   const once = ruleIndex(NEEDS_YOU_RING);
-  const still = ruleIndex(NEEDS_YOU_RING, reduce);
   expect(once).toBeGreaterThanOrEqual(0);
-  expect(still).toBeGreaterThan(once);
-  expect(rules[still].decls.animation).toBe("none");
-  expect(resolve(NEEDS_YOU_RING, "animation", reduce)).toBe("none");
-  // No second selector plays the ring (nothing side-steps the token tests'
-  // filters on .tab-attention).
+  expect(underStill(NEEDS_YOU_RING, "animation-duration")).toBe("0s");
+  // No second selector plays the tab's ring, first or later in its list
+  // (nothing side-steps the token tests' filters on .tab-attention). An
+  // Agents row that turned Needs you plays a ring of its own, state-row-ring
+  // (look slice 15).
   const ringRules = Object.values(SHEETS).flatMap((text) =>
-    declarationsOf(text, "animation").filter(({ value }) => value.startsWith("tab-attention-ring")),
+    declarationsOf(text, "animation")
+      .filter(({ value }) => value.includes("tab-attention-ring"))
+      .map(({ selector, value }) => ({ selector, value: value.replace(/\s+/g, " ") })),
   );
   expect(ringRules).toEqual([{ selector: NEEDS_YOU_RING, value: "tab-attention-ring var(--dur-glide) var(--ease-out)" }]);
 });
@@ -392,8 +405,6 @@ test("motion reads only the duration and curve tokens", () => {
   expect(declarationsOf(interactionCss, "animation")).toEqual([
     { selector: ".file-name-dialog", value: "overlay-in var(--dur-step) var(--ease-out)" },
     { selector: ".file-name-dialog::backdrop", value: "scrim-in var(--dur-step) var(--ease-out)" },
-    // The reduced-motion rule for both (see the reduced-motion case below).
-    { selector: ".file-name-dialog, .file-name-dialog::backdrop", value: "none" },
   ]);
   // Inside a desktop window the Setup and task panels do not enter again:
   // the window does.
@@ -401,11 +412,10 @@ test("motion reads only the duration and curve tokens", () => {
   expect(resolve(".surface-window-body > .task-panel .task-panel-shell", "animation")).toBe("none");
 });
 
-// Until slice 16 replaces it, one reduced-motion block per sheet stops what
-// slice 14 added: the entries of the overlays, the palette, the windows and
-// the name dialogs, and the press of the two button classes.
+// Since slice 16 the one place at the end of styles.css stops what slice 14
+// added: the entries of the overlays, the palette, the windows and the name
+// dialogs, and the press of the two button classes.
 test("reduced motion stops the entries and the press slice 14 added", () => {
-  const reduce = (media) => media.includes("prefers-reduced-motion: reduce");
   for (const selector of [
     ".modal",
     ".modal-content",
@@ -417,24 +427,497 @@ test("reduced motion stops the entries and the press slice 14 added", () => {
     ":where(#task-panel) .task-panel-shell",
     ".surface-window",
   ]) {
-    expect({ selector, animation: resolve(selector, "animation", reduce) }).toEqual({ selector, animation: "none" });
+    expect({ selector, duration: underStill(selector, "animation-duration") }).toEqual({ selector, duration: "0s" });
   }
   for (const selector of [".btn", ".btn-icon"]) {
-    expect({ selector, transition: resolve(selector, "transition", reduce) }).toEqual({ selector, transition: "none" });
+    expect({ selector, duration: underStill(selector, "transition-duration") }).toEqual({ selector, duration: "0s" });
   }
-  // The name dialogs live in interaction.css: its own block, after the rules.
-  const interactionRules = parseRules(interactionCss);
-  const inInteraction = (selector, prop) => {
-    let value;
-    for (const rule of interactionRules) {
-      if (rule.media !== null && !reduce(rule.media)) continue;
-      if (rule.selectors.includes(selector) && prop in rule.decls) value = rule.decls[prop];
-    }
-    return value;
-  };
+  // The name dialogs' rules live in interaction.css, which loads after
+  // styles.css; their entries in the one place weigh more ("html" in front),
+  // and interaction.css keeps no reduced-motion block of its own.
   for (const selector of [".file-name-dialog", ".file-name-dialog::backdrop"]) {
-    expect({ selector, animation: inInteraction(selector, "animation") }).toEqual({ selector, animation: "none" });
+    expect({ selector, duration: underStill(selector, "animation-duration") }).toEqual({ selector, duration: "0s" });
   }
-  // Without the media they still enter (the block only applies under it).
+  expect(interactionCss.includes("prefers-reduced-motion")).toBe(false);
+  // Without the media and the class they still enter.
   expect(resolve(".modal-content", "animation")).toBe("overlay-in var(--dur-step) var(--ease-out)");
+});
+
+// Look slice 15: motion that needs script. The phone sheets (tools,
+// Sessions, compose, Settings) slide up with their scrim and slide back down
+// while web/sheet-motion.js keeps them drawn (is-leaving); toasts enter and
+// leave across 10 px and their neighbours glide; the reconnecting chip names
+// the attempt; the launcher fades up when the last terminal closes.
+const PHONE_SHEETS = [
+  // [media the sheet is a phone sheet in (null: none needed), root, box, scrim]
+  ["(max-width: 768px)", ".tools-sheet", ".tools-sheet-panel", ".tools-sheet-backdrop"],
+  ["(max-width: 768px)", ":where(#sessions-panel)", ":where(#sessions-panel) .task-panel-shell", ":where(#sessions-panel) .task-panel-backdrop"],
+  ["(max-width: 767px)", ".settings-sheet", ".settings-sheet-shell", ".settings-sheet-backdrop"],
+  [null, "body.chrome-mobile .compose-sheet", "body.chrome-mobile .compose-sheet-panel", "body.chrome-mobile .compose-sheet-backdrop"],
+];
+const leavingOf = (root, part) => {
+  const tail = part.split(" ").at(-1);
+  return `${root}.is-leaving ${tail}`;
+};
+
+test("a phone sheet slides up with its scrim and back down, timed by the tokens", () => {
+  for (const [media, root, box, scrim] of PHONE_SHEETS) {
+    const phone = (m) => m === media;
+    expect({ box, enter: resolve(box, "animation", phone), leave: resolve(leavingOf(root, box), "animation", phone) }).toEqual({
+      box,
+      enter: "sheet-in var(--dur-glide) var(--ease-out)",
+      leave: "sheet-out var(--dur-step) var(--ease-in) forwards",
+    });
+    expect({ scrim, enter: resolve(scrim, "animation", phone), leave: resolve(leavingOf(root, scrim), "animation", phone) }).toEqual({
+      scrim,
+      enter: "scrim-in var(--dur-glide) var(--ease-out)",
+      leave: "scrim-out var(--dur-step) var(--ease-in) forwards",
+    });
+  }
+  expect(/@keyframes sheet-in\s*{\s*from\s*{\s*transform:\s*translateY\(100%\);?\s*}\s*}/.test(css)).toBe(true);
+  expect(/@keyframes sheet-out\s*{\s*to\s*{\s*transform:\s*translateY\(100%\);?\s*}\s*}/.test(css)).toBe(true);
+  expect(/@keyframes scrim-out\s*{\s*to\s*{\s*opacity:\s*0;?\s*}\s*}/.test(css)).toBe(true);
+});
+
+test("on a desktop, and inside a window, a sheet has no motion and still closes at once", () => {
+  // No animation outside the phone media (web/sheet-motion.js then finds no
+  // leave and hides the sheet at once).
+  for (const selector of [".tools-sheet-panel", ".tools-sheet-backdrop", ".settings-sheet-shell", ".compose-sheet-panel", ".task-panel-shell"]) {
+    expect({ selector, animation: resolve(selector, "animation", (m) => m === "(min-width: 768px)") }).toEqual({
+      selector,
+      animation: undefined,
+    });
+  }
+  // The Sessions rules weigh one class (:where), so the window rule, which
+  // weighs three, stops the Sessions panel inside a window.
+  expect(resolve(".surface-window-body > .task-panel .task-panel-shell", "animation")).toBe("none");
+  expect(css.includes("#sessions-panel .task-panel-shell")).toBe(false);
+});
+
+test("a leaving sheet keeps its open layout and takes no tap", () => {
+  expect(resolve(".tools-sheet.hidden.is-leaving", "display")).toBe("block");
+  expect(resolve(":where(#sessions-panel).task-panel.hidden.is-leaving", "display")).toBe("block");
+  expect(resolve(".compose-sheet.hidden.is-leaving", "display")).toBe("flex");
+  expect(resolve(".settings-sheet.hidden.is-leaving", "display")).toBe("flex");
+  // Its open look: the same display the open sheet has.
+  expect(resolve(".compose-sheet", "display")).toBe("flex");
+  expect(resolve(".settings-sheet", "display")).toBe("flex");
+  for (const root of [".tools-sheet", ":where(#sessions-panel)", ".compose-sheet", ".settings-sheet"]) {
+    for (const selector of [`${root}.is-leaving`, `${root}.is-leaving *`]) {
+      expect({ selector, pointer: resolve(selector, "pointer-events") }).toEqual({ selector, pointer: "none" });
+    }
+  }
+});
+
+test("a sheet opened again during its leave does not enter a second time", () => {
+  for (const selector of [
+    ".tools-sheet[data-sheet-resumed] .tools-sheet-panel",
+    ".tools-sheet[data-sheet-resumed] .tools-sheet-backdrop",
+    ":where(#sessions-panel)[data-sheet-resumed] .task-panel-shell",
+    ":where(#sessions-panel)[data-sheet-resumed] .task-panel-backdrop",
+    ".settings-sheet[data-sheet-resumed] .settings-sheet-shell",
+    ".settings-sheet[data-sheet-resumed] .settings-sheet-backdrop",
+    "body.chrome-mobile .compose-sheet[data-sheet-resumed] .compose-sheet-panel",
+    "body.chrome-mobile .compose-sheet[data-sheet-resumed] .compose-sheet-backdrop",
+  ]) {
+    expect({ selector, animation: resolve(selector, "animation") }).toEqual({ selector, animation: "none" });
+  }
+});
+
+test("toasts enter and leave across 10 px, and their neighbours glide with the move curve", () => {
+  expect(resolve(".toast", "animation")).toBe("toast-in var(--dur-step) var(--ease-out)");
+  expect(/@keyframes toast-in\s*{\s*from\s*{\s*opacity:\s*0;\s*transform:\s*translateX\(10px\);/.test(css)).toBe(true);
+  expect(resolve(".toast.is-leaving", "transform")).toBe("translateX(10px)");
+  expect(resolve(".toast.is-leaving", "opacity")).toBe("0");
+  expect(resolve(".toast.is-leaving", "transition").replace(/\s+/g, " ")).toBe(
+    "opacity var(--dur-quick) var(--ease-in), transform var(--dur-quick) var(--ease-in)",
+  );
+  expect(resolve(".toast.is-moving", "transition")).toBe("transform var(--dur-step) var(--ease-move)");
+  // The leave comes after the move, so a moving toast that starts to leave
+  // takes the leave's transition.
+  const at = (selector, prop) => rules.findLastIndex((r) => r.media === null && r.selectors.includes(selector) && prop in r.decls);
+  expect(at(".toast.is-leaving", "transition")).toBeGreaterThan(at(".toast.is-moving", "transition"));
+});
+
+test("the reconnecting chip names the attempt and fades once per try while its entry keeps running", () => {
+  const base = '.tile[data-connection-status="reconnecting"]';
+  expect(resolve(`${base}[data-reconnect-label]::after`, "content")).toBe("attr(data-reconnect-label)");
+  // Without a label it keeps its word.
+  expect(resolve(`${base}::after`, "content")).toBe('"Reconnecting…"');
+  for (const fade of ["a", "b"]) {
+    const value = resolve(`${base}[data-reconnect-fade="${fade}"]::after`, "animation").replace(/\s+/g, " ");
+    expect(value).toBe(
+      `tile-connecting-chip-in var(--dur-quick) var(--ease-out) 0.4s forwards, tile-chip-attempt-${fade} var(--dur-quick) var(--ease-out)`,
+    );
+    expect(new RegExp(`@keyframes tile-chip-attempt-${fade}\\s*{\\s*from\\s*{\\s*opacity:\\s*0\\.5;?\\s*}\\s*to\\s*{\\s*opacity:\\s*1;?\\s*}\\s*}`).test(css)).toBe(true);
+  }
+});
+
+test("the launcher fades up 4 px only when the last terminal closed", () => {
+  expect(resolve(".workspace-launcher", "animation")).toBe(undefined);
+  expect(resolve(".workspace-launcher[data-entering]:not([hidden])", "animation")).toBe("launcher-in var(--dur-step) var(--ease-out)");
+  expect(/@keyframes launcher-in\s*{\s*from\s*{\s*opacity:\s*0;\s*transform:\s*translateY\(4px\);?\s*}\s*}/.test(css)).toBe(true);
+});
+
+test("reduced motion stops everything slice 15 added", () => {
+  const still = [".workspace-launcher[data-entering]:not([hidden])", ".toast"];
+  for (const [, root, box, scrim] of PHONE_SHEETS) {
+    still.push(box, scrim, leavingOf(root, box), leavingOf(root, scrim));
+  }
+  for (const selector of still) {
+    expect({ selector, duration: underStill(selector, "animation-duration") }).toEqual({ selector, duration: "0s" });
+  }
+  // A toast arrives with an animation and leaves and glides with transitions.
+  expect(resolve(".toast", "transition")).toBeUndefined();
+  for (const selector of [".toast.is-moving", ".toast.is-leaving"]) {
+    expect({ selector, duration: underStill(selector, "transition-duration") }).toEqual({ selector, duration: "0s" });
+  }
+  for (const fade of ["a", "b"]) {
+    const chip = `.tile[data-connection-status="reconnecting"][data-reconnect-fade="${fade}"]::after`;
+    expect({ chip, duration: underStill(chip, "animation-duration") }).toEqual({ chip, duration: "0s" });
+  }
+  // Without the media and the class they still move.
+  expect(resolve(".tools-sheet-panel", "animation", (m) => m === "(max-width: 768px)")).toBe("sheet-in var(--dur-glide) var(--ease-out)");
+});
+
+// Look slice 15, round 2 (the operator approved the state-change motion):
+// a state that really changed moves once, on its Agents row and on its tab.
+const norm = (value) => String(value ?? "").replace(/\s+/g, " ");
+test("a changed row's shape scales in once and its label fades in, timed by the tokens", () => {
+  expect(norm(resolve(".agents-row[data-state-changed] .state-shape", "animation"))).toBe(
+    "state-shape-change-a var(--dur-quick) var(--ease-out)",
+  );
+  // Needs you also rings once on the row, after the scale-in (the ring would
+  // fade in with the shape and not be seen). The ring is the row's own: round
+  // (the shape's box is square, and a box-shadow follows the box), and without
+  // the tab ring's 2 px gap in the tab's background colour.
+  const needsYouRow = ".agents-row[data-state-changed] .state-shape.state-needs-you";
+  expect(norm(resolve(needsYouRow, "animation"))).toBe(
+    "state-shape-change-a var(--dur-quick) var(--ease-out), state-row-ring var(--dur-glide) var(--ease-out) var(--dur-quick)",
+  );
+  expect(resolve(needsYouRow, "border-radius")).toBe("50%");
+  const rowRing = (/@keyframes state-row-ring\s*{([\s\S]*?})\s*}/.exec(css) || [])[1] || "";
+  expect(norm(rowRing).trim()).toBe(
+    "0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--needs) 55%, transparent); } 100% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--needs) 0%, transparent); }",
+  );
+  expect(rowRing).not.toContain("--bg-");
+  expect(norm(resolve(".agents-row[data-state-changed] .agents-row-word", "animation"))).toBe(
+    "state-label-change var(--dur-quick) var(--ease-out)",
+  );
+  // Without the mark nothing moves (a rebuild with the same state).
+  for (const selector of [".state-shape", ".agents-row .state-shape", ".agents-row-word"]) {
+    expect({ selector, animation: resolve(selector, "animation") }).toEqual({ selector, animation: undefined });
+  }
+  expect(/@keyframes state-shape-change-a\s*{\s*from\s*{\s*opacity:\s*0;\s*transform:\s*scale\(0\.75\);?\s*}\s*}/.test(css)).toBe(true);
+  expect(/@keyframes state-label-change\s*{\s*from\s*{\s*opacity:\s*0\.35;?\s*}\s*}/.test(css)).toBe(true);
+});
+
+test("a tab's shape moves on each real change; a tab that turns Needs you rings instead", () => {
+  for (const mark of ["a", "b"]) {
+    expect(resolve(`.tab-attention[data-state-change="${mark}"]`, "animation")).toBe(
+      `state-shape-change-${mark} var(--dur-quick) var(--ease-out)`,
+    );
+  }
+  // Two names with the same frames, so a flip restarts the motion.
+  const frames = (name) => (new RegExp(`@keyframes ${name}\\s*{([^}]*})\\s*}`).exec(css) || [])[1];
+  expect(frames("state-shape-change-a")).toBeTruthy();
+  expect(frames("state-shape-change-b")).toBe(frames("state-shape-change-a"));
+  // The Needs you tab keeps its one ring rule, which weighs more than the mark.
+  expect(resolve('.tab[data-state="needs-you"] > .tab-attention', "animation")).toBe(
+    "tab-attention-ring var(--dur-glide) var(--ease-out)",
+  );
+});
+
+test("reduced motion stops the state-change motion", () => {
+  for (const selector of [
+    ".agents-row[data-state-changed] .state-shape",
+    ".agents-row[data-state-changed] .state-shape.state-needs-you",
+    ".agents-row[data-state-changed] .agents-row-word",
+    '.tab-attention[data-state-change="a"]',
+    '.tab-attention[data-state-change="b"]',
+  ]) {
+    expect({ selector, duration: underStill(selector, "animation-duration") }).toEqual({ selector, duration: "0s" });
+  }
+});
+
+test("a leaving toast takes no tap", () => {
+  expect(resolve(".toast.is-leaving", "pointer-events")).toBe("none");
+});
+
+// Look slice 16: reduced motion in one place. With the system's "reduce
+// motion" setting on, every motion jumps to its final state, decided by one
+// section at the end of styles.css (see underStill above).
+const interactionRules = parseRules(interactionCss);
+// Both sheets in load order (styles.css, then interaction.css).
+function resolveBoth(selector, prop, mediaMatches = () => false) {
+  let value;
+  for (const rule of [...rules, ...interactionRules]) {
+    if (rule.media !== null && !mediaMatches(rule.media)) continue;
+    if (!rule.selectors.includes(selector)) continue;
+    if (prop in rule.decls) value = rule.decls[prop];
+  }
+  return value;
+}
+const STILL_DECLS = ["animation-duration: 0s", "transition-duration: 0s", "scroll-behavior: auto"];
+
+test("reduced motion is decided in one place, the same for the class and for the media", () => {
+  // One media block in styles.css, none in interaction.css, and no
+  // "no-preference" block that would let motion through elsewhere.
+  expect(css.match(/@media[^{]*prefers-reduced-motion[^{]*{/g)).toEqual(["@media (prefers-reduced-motion: reduce) {"]);
+  expect(interactionCss.includes("prefers-reduced-motion")).toBe(false);
+  const byMedia = rules.filter((rule) => rule.media !== null && REDUCED(rule.media));
+  const byClass = rules.filter((rule) => rule.media === null && rule.selectors.some((s) => s.startsWith("html.still ")));
+  expect(byMedia.length).toBeGreaterThan(8);
+  const shape = (list, prefix) =>
+    list.map((rule) => ({
+      selectors: rule.selectors.map((s) => {
+        expect({ s, prefixed: s.startsWith(prefix) }).toEqual({ s, prefixed: true });
+        return s.slice(prefix.length);
+      }),
+      decls: rule.decls,
+    }));
+  // The same selectors with the same bodies, in the same order.
+  expect(shape(byClass, "html.still ")).toEqual(shape(byMedia, "html "));
+  // Each body only shortens a duration (or makes a scroll jump): nothing is
+  // switched off wholesale, so every final state stays as it is.
+  for (const rule of byMedia) {
+    const decls = Object.entries(rule.decls).map(([prop, value]) => `${prop}: ${value}`);
+    expect({ selectors: rule.selectors, decls: decls.filter((d) => !STILL_DECLS.includes(d)) }).toEqual({ selectors: rule.selectors, decls: [] });
+  }
+  // The class appears nowhere else in the sheets.
+  const elsewhere = rules.filter((rule) => !byClass.includes(rule) && rule.selectors.some((s) => /\.still\b/.test(s)));
+  expect(elsewhere).toEqual([]);
+  expect(/\.still\b/.test(interactionCss)).toBe(false);
+});
+
+test("every animation and transition in our sheets jumps under reduced motion", () => {
+  // A motion added later without an entry in the one place fails here.
+  // Not stopped, on purpose: a toast's countdown bar, which shows how long
+  // the toast stays (it shrinks once, linearly, over the toast's time).
+  const ON_PURPOSE = new Set([".toast-progress-bar"]);
+  const missing = [];
+  for (const [sheet, list] of [["styles.css", rules], ["interaction.css", interactionRules]]) {
+    for (const rule of list) {
+      if (rule.media !== null && REDUCED(rule.media)) continue;
+      for (const [prop, longhand, still] of [
+        ["animation", "animation-duration", "0s"],
+        ["animation-name", "animation-duration", "0s"],
+        ["transition", "transition-duration", "0s"],
+        ["scroll-behavior", "scroll-behavior", "auto"],
+      ]) {
+        const value = rule.decls[prop];
+        if (value === undefined || /^(none|auto)$/.test(value)) continue;
+        for (const selector of rule.selectors) {
+          if (ON_PURPOSE.has(selector) || selector.startsWith("html")) continue;
+          if (underStill(selector, longhand) !== still) missing.push({ sheet, selector, prop, value });
+        }
+      }
+    }
+  }
+  expect(missing).toEqual([]);
+  expect(resolve(".toast-progress-bar", "animation-name")).toBe("toast-progress");
+  // No blanket "animation: none" or "transition: none" over unrelated
+  // components: what is left is set on one component each.
+  for (const prop of ["animation", "transition"]) {
+    for (const { selector } of declarationsOf(css, prop).filter(({ value }) => value === "none")) {
+      expect({ selector, blanket: /^(\*|html|body|:root)\b|,\s*\*/.test(selector) }).toEqual({ selector, blanket: false });
+    }
+  }
+});
+
+test("under reduced motion the connecting chip still ends visible", () => {
+  // It starts invisible; its animation keeps its 0.4 s delay (a number, not a
+  // token) and its forwards fill, and only its duration becomes 0 s: after
+  // the delay it jumps to the last frame, opacity 1, and stays there.
+  for (const chip of [
+    '.tile[data-connection-status="connecting"]::after',
+    '.tile[data-connection-status="reconnecting"]::after',
+    '.tile[data-connection-status="reconnecting"][data-reconnect-fade="a"]::after',
+    '.tile[data-connection-status="reconnecting"][data-reconnect-fade="b"]::after',
+  ]) {
+    const animation = norm(resolve(chip, "animation"));
+    expect({ chip, entry: animation.split(",")[0].trim() }).toEqual({
+      chip,
+      entry: "tile-connecting-chip-in var(--dur-quick) var(--ease-out) 0.4s forwards",
+    });
+    expect({ chip, duration: underStill(chip, "animation-duration"), delay: underStill(chip, "animation-delay"), fill: underStill(chip, "animation-fill-mode"), name: underStill(chip, "animation-name"), animation: underStill(chip, "animation") }).toEqual({
+      chip,
+      duration: "0s",
+      delay: undefined,
+      fill: undefined,
+      name: undefined,
+      animation: undefined,
+    });
+  }
+  const lastFrame = (/@keyframes tile-connecting-chip-in\s*{\s*to\s*{\s*opacity:\s*([\d.]+);?\s*}\s*}/.exec(css) || [])[1];
+  expect(lastFrame).toBe("1");
+  expect(resolve('.tile[data-connection-status="connecting"]::after', "opacity")).toBe("0");
+});
+
+test("under reduced motion the overlays and the sheets do not move", () => {
+  const phone = (m) => m === "(max-width: 768px)" || m === "(max-width: 767px)";
+  const parts = [
+    ".modal",
+    ".modal-content",
+    ".command-palette",
+    ".command-palette-panel",
+    ".setup-panel-backdrop",
+    ".setup-panel-shell",
+    ":where(#task-panel) .task-panel-backdrop",
+    ":where(#task-panel) .task-panel-shell",
+    ".surface-window",
+    ".file-name-dialog",
+    ".file-name-dialog::backdrop",
+    ".needs-you-card:not([hidden])",
+  ];
+  for (const [, root, box, scrim] of PHONE_SHEETS) parts.push(box, scrim, leavingOf(root, box), leavingOf(root, scrim));
+  for (const selector of parts) {
+    // No transition at all, with or without motion; and no animation length
+    // under reduced motion (the class and the media).
+    expect({ selector, transition: resolveBoth(selector, "transition", phone), duration: underStill(selector, "animation-duration") }).toEqual({
+      selector,
+      transition: undefined,
+      duration: "0s",
+    });
+  }
+});
+
+// What every touched or listed motion resolves to with motion on (no reduce
+// media, no class), read from the stylesheets before slice 16. The phone
+// sheets are read in the phone width their rules need. The "needs you" card's
+// entry used to sit in a (prefers-reduced-motion: no-preference) block, which
+// matches whenever motion is on; it is now a plain rule with the same value.
+const MOTION_ON_BEFORE_SLICE_16 = [
+  ['.tab[data-state="needs-you"] > .tab-attention', "animation", null, "tab-attention-ring var(--dur-glide) var(--ease-out)"],
+  ['.tab-attention[data-state-change="a"]', "animation", null, "state-shape-change-a var(--dur-quick) var(--ease-out)"],
+  ['.tab-attention[data-state-change="b"]', "animation", null, "state-shape-change-b var(--dur-quick) var(--ease-out)"],
+  [".agents-row[data-state-changed] .state-shape", "animation", null, "state-shape-change-a var(--dur-quick) var(--ease-out)"],
+  [".agents-row[data-state-changed] .state-shape.state-needs-you", "animation", null, "state-shape-change-a var(--dur-quick) var(--ease-out), state-row-ring var(--dur-glide) var(--ease-out) var(--dur-quick)"],
+  [".agents-row[data-state-changed] .agents-row-word", "animation", null, "state-label-change var(--dur-quick) var(--ease-out)"],
+  [".modal", "animation", null, "scrim-in var(--dur-step) var(--ease-out)"],
+  [".modal-content", "animation", null, "overlay-in var(--dur-step) var(--ease-out)"],
+  [".command-palette", "animation", null, "scrim-in var(--dur-step) var(--ease-out)"],
+  [".command-palette-panel", "animation", null, "palette-in var(--dur-step) var(--ease-out)"],
+  [".setup-panel-backdrop", "animation", null, "scrim-in var(--dur-step) var(--ease-out)"],
+  [".setup-panel-shell", "animation", null, "overlay-in var(--dur-step) var(--ease-out)"],
+  [":where(#task-panel) .task-panel-backdrop", "animation", null, "scrim-in var(--dur-step) var(--ease-out)"],
+  [":where(#task-panel) .task-panel-shell", "animation", null, "overlay-in var(--dur-step) var(--ease-out)"],
+  [".surface-window", "animation", null, "overlay-in var(--dur-step) var(--ease-out)"],
+  [".file-name-dialog", "animation", null, "overlay-in var(--dur-step) var(--ease-out)"],
+  [".file-name-dialog::backdrop", "animation", null, "scrim-in var(--dur-step) var(--ease-out)"],
+  [".needs-you-card:not([hidden])", "animation", null, "needs-you-in var(--dur-step) var(--ease-out)"],
+  [".tile", "animation", null, "tile-enter var(--dur-step) var(--ease-out)"],
+  [".toast", "animation", null, "toast-in var(--dur-step) var(--ease-out)"],
+  ['.tile[data-connection-status="connecting"]::after', "animation", null, "tile-connecting-chip-in var(--dur-quick) var(--ease-out) 0.4s forwards"],
+  ['.tile[data-connection-status="reconnecting"]::after', "animation", null, "tile-connecting-chip-in var(--dur-quick) var(--ease-out) 0.4s forwards"],
+  ['.tile[data-connection-status="reconnecting"][data-reconnect-fade="a"]::after', "animation", null, "tile-connecting-chip-in var(--dur-quick) var(--ease-out) 0.4s forwards, tile-chip-attempt-a var(--dur-quick) var(--ease-out)"],
+  ['.tile[data-connection-status="reconnecting"][data-reconnect-fade="b"]::after', "animation", null, "tile-connecting-chip-in var(--dur-quick) var(--ease-out) 0.4s forwards, tile-chip-attempt-b var(--dur-quick) var(--ease-out)"],
+  [".tools-sheet-panel", "animation", "(max-width: 768px)", "sheet-in var(--dur-glide) var(--ease-out)"],
+  [".tools-sheet-backdrop", "animation", "(max-width: 768px)", "scrim-in var(--dur-glide) var(--ease-out)"],
+  [".tools-sheet.is-leaving .tools-sheet-panel", "animation", "(max-width: 768px)", "sheet-out var(--dur-step) var(--ease-in) forwards"],
+  [".tools-sheet.is-leaving .tools-sheet-backdrop", "animation", "(max-width: 768px)", "scrim-out var(--dur-step) var(--ease-in) forwards"],
+  [":where(#sessions-panel) .task-panel-shell", "animation", "(max-width: 768px)", "sheet-in var(--dur-glide) var(--ease-out)"],
+  [":where(#sessions-panel) .task-panel-backdrop", "animation", "(max-width: 768px)", "scrim-in var(--dur-glide) var(--ease-out)"],
+  [":where(#sessions-panel).is-leaving .task-panel-shell", "animation", "(max-width: 768px)", "sheet-out var(--dur-step) var(--ease-in) forwards"],
+  [":where(#sessions-panel).is-leaving .task-panel-backdrop", "animation", "(max-width: 768px)", "scrim-out var(--dur-step) var(--ease-in) forwards"],
+  [".settings-sheet-shell", "animation", "(max-width: 767px)", "sheet-in var(--dur-glide) var(--ease-out)"],
+  [".settings-sheet-backdrop", "animation", "(max-width: 767px)", "scrim-in var(--dur-glide) var(--ease-out)"],
+  [".settings-sheet.is-leaving .settings-sheet-shell", "animation", "(max-width: 767px)", "sheet-out var(--dur-step) var(--ease-in) forwards"],
+  [".settings-sheet.is-leaving .settings-sheet-backdrop", "animation", "(max-width: 767px)", "scrim-out var(--dur-step) var(--ease-in) forwards"],
+  ["body.chrome-mobile .compose-sheet-panel", "animation", null, "sheet-in var(--dur-glide) var(--ease-out)"],
+  ["body.chrome-mobile .compose-sheet-backdrop", "animation", null, "scrim-in var(--dur-glide) var(--ease-out)"],
+  ["body.chrome-mobile .compose-sheet.is-leaving .compose-sheet-panel", "animation", null, "sheet-out var(--dur-step) var(--ease-in) forwards"],
+  ["body.chrome-mobile .compose-sheet.is-leaving .compose-sheet-backdrop", "animation", null, "scrim-out var(--dur-step) var(--ease-in) forwards"],
+  [".workspace-launcher[data-entering]:not([hidden])", "animation", null, "launcher-in var(--dur-step) var(--ease-out)"],
+  [".btn", "transition", null, "scale var(--dur-quick) var(--ease-move)"],
+  [".btn-icon", "transition", null, "scale var(--dur-quick) var(--ease-move)"],
+  [".tab-progress::after", "transition", null, "width var(--dur-step) var(--ease-move)"],
+  [".toast.is-moving", "transition", null, "transform var(--dur-step) var(--ease-move)"],
+  [".toast.is-leaving", "transition", null, "opacity var(--dur-quick) var(--ease-in), transform var(--dur-quick) var(--ease-in)"],
+  [".tab", "transition", null, "background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease, transform 0.15s ease"],
+  [".tile", "transition", null, "box-shadow 0.2s, border-color 0.2s"],
+  [".tile-close-container", "transition", null, "opacity 0.15s"],
+  [".toolbar-action-btn", "transition", null, "border-color 0.15s ease, background 0.15s ease, color 0.15s ease"],
+  [".tools-sheet-edit-layout", "transition", "(max-width: 768px)", "border-color 0.2s ease, background 0.2s ease, transform 0.2s ease"],
+  [".tools-sheet-layout-toggle-btn", "transition", "(max-width: 768px)", "border-color 0.2s ease, background 0.2s ease, transform 0.2s ease"],
+  [".tools-sheet-layout-action-btn", "transition", "(max-width: 768px)", "border-color 0.2s ease, background 0.2s ease, transform 0.2s ease"],
+  [".tools-sheet-layout-chips", "transition", "(max-width: 768px)", "border-color 0.2s ease, background 0.2s ease, box-shadow 0.2s ease"],
+  [".tools-sheet-layout-chip", "transition", "(max-width: 768px)", "opacity 0.18s ease, border-color 0.18s ease, background 0.18s ease, transform 0.18s ease"],
+  [".tools-sheet-btn", "transition", "(max-width: 768px)", "border-color 0.2s ease, background 0.2s ease, transform 0.2s ease"],
+  [".mobile-action-btn", "transition", null, "border-color 0.2s ease, background 0.2s ease, transform 0.2s ease, color 0.2s ease"],
+  [".ek-btn", "transition", null, "background 0.15s, border-color 0.15s, color 0.15s, transform 0.15s"],
+  [".fullscreen-exit", "transition", null, "opacity 0.2s"],
+  [".clipboard-item", "transition", null, "background 0.2s"],
+  [".item-copy", "transition", null, "background 0.2s"],
+  [".git-file", "transition", null, "background 0.15s"],
+  [".git-commit .btn-primary", "transition", null, "background 0.2s"],
+  [".app-panel", "transition", null, "transform 0.3s ease"],
+  [".dimension-overlay", "transition", null, "opacity 0.15s ease-out"],
+  [".git-file-actions", "transition", null, "opacity 0.15s"],
+  [".git-commit-item", "transition", null, "background 0.15s"],
+  [".git-branch-item", "transition", null, "background 0.15s"],
+  [".git-stash-item", "transition", null, "background 0.15s"],
+  [".git-stash-action", "transition", null, "opacity 0.15s"],
+  [".surface-window-snap-preview", "transition", null, "left 120ms ease, top 120ms ease, width 120ms ease, height 120ms ease"],
+  ["body.ide-mode .ide-activity-item", "transition", null, "color 0.12s, background 0.12s"],
+  ["body.ide-mode .ide-sidebar-action", "transition", null, "color 0.1s, background 0.1s"],
+  [".settings-toggle", "transition", null, "background 0.15s ease, border-color 0.15s ease"],
+  [".settings-toggle::before", "transition", null, "transform 0.15s ease, background 0.15s ease"],
+  [".touch-scroll-thumb", "transition", null, "width 0.12s ease, right 0.12s ease, opacity 0.12s ease"],
+];
+
+test("with motion on, every listed motion resolves to what it was before slice 16", () => {
+  for (const [selector, prop, media, value] of MOTION_ON_BEFORE_SLICE_16) {
+    const motionOn = (m) => m === media || m.includes("prefers-reduced-motion: no-preference");
+    expect({ selector, prop, value: norm(resolveBoth(selector, prop, motionOn)) }).toEqual({ selector, prop, value });
+  }
+  expect(resolve("#terminal-container", "scroll-behavior")).toBe("smooth");
+  // The list covers every entry of the one place.
+  const listed = new Set(MOTION_ON_BEFORE_SLICE_16.map(([selector]) => selector));
+  const inOnePlace = rules
+    .filter((rule) => rule.media === null && rule.selectors.some((s) => s.startsWith("html.still ")))
+    .flatMap((rule) => rule.selectors.map((s) => s.slice("html.still ".length)))
+    .filter((s) => s !== "#terminal-container");
+  expect(inOnePlace.filter((s) => !listed.has(s))).toEqual([]);
+});
+
+
+// Look polish A: a tab badge whose word does not fit shows its dot only, as
+// a whole small pill that keeps the badge's 64 px slot in the one-row
+// stages; and a summary count stays on one line with its word.
+test("a badge that shows only its dot is an 18 px pill, and keeps the badge's slot in the one-row stages", () => {
+  const slot = px(resolve(".tabs[data-layout] .tab-signal-badge", "width"));
+  expect(slot).toBe(64);
+  for (const signal of ["agent", "agent-responding", "running"]) {
+    const dot = `.tabs[data-layout] .tab[data-badge-fit="dot"][data-primary-signal="${signal}"] .tab-signal-badge`;
+    expect({
+      signal,
+      width: resolve(dot, "width"),
+      minWidth: resolve(dot, "min-width"),
+      flex: resolve(dot, "flex"),
+      padding: resolve(dot, "padding"),
+      gap: resolve(dot, "gap"),
+      fontSize: resolve(dot, "font-size"),
+    }).toEqual({ signal, width: "18px", minWidth: "18px", flex: "0 0 18px", padding: "0", gap: "0", fontSize: "0" });
+    // The dot alone, at the left under the label, with no edge and no fill:
+    // a dot inside a ring would read as a second state shape (Needs you).
+    expect({
+      signal,
+      justify: resolve(dot, "justify-content"),
+      border: resolve(dot, "border-color"),
+      background: resolve(dot, "background"),
+    }).toEqual({ signal, justify: "flex-start", border: "transparent", background: "none" });
+    for (const stage of ["roomy", "compact"]) {
+      const inline = `.tabs[data-layout] .tab[data-badge-fit="dot"][data-copy-fit="${stage}"][data-primary-signal="${signal}"] .tab-signal-badge`;
+      expect(px(resolve(dot, "width")) + px(resolve(inline, "margin-inline-end"))).toBe(slot);
+    }
+  }
+  // Ports and worktree badges have no dot to show: no rule shrinks them.
+  for (const signal of ["ports", "worktree"]) {
+    expect(resolve(`.tabs[data-layout] .tab[data-badge-fit="dot"][data-primary-signal="${signal}"] .tab-signal-badge`, "width")).toBeUndefined();
+  }
+});
+
+test("a summary count stays on one line with its word", () => {
+  expect(resolve(".agents-summary-part", "white-space")).toBe("nowrap");
 });

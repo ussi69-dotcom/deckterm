@@ -757,3 +757,41 @@ test("app.js: one Retry reconnects the terminal in view and every other terminal
   page.manager.retryConnection("a");
   expect(page.calls).toEqual(["retry:a", "retry:b"]);
 });
+
+// --- Look slice 15: the reconnecting chip names the attempt ----------------
+import { nextReconnectChip } from "./reconnect-classify";
+
+test("the reconnecting chip names the attempt and fades once per later try", () => {
+  const first = nextReconnectChip(null, { status: "reconnecting", attempt: 1, maxRetries: 10 });
+  expect(first).toEqual({ attempt: 1, maxRetries: 10, label: "Reconnecting · attempt 1 of 10", fade: "" });
+  const second = nextReconnectChip(first, { status: "reconnecting", attempt: 2, maxRetries: 10 });
+  expect(second).toEqual({ attempt: 2, maxRetries: 10, label: "Reconnecting · attempt 2 of 10", fade: "a" });
+  const third = nextReconnectChip(second, { status: "reconnecting", attempt: 3, maxRetries: 10 });
+  expect(third.fade).toBe("b");
+  expect(nextReconnectChip(third, { status: "reconnecting", attempt: 4, maxRetries: 10 }).fade).toBe("a");
+  // Without the most tries known, the label still names the attempt.
+  expect(nextReconnectChip(null, { status: "reconnecting", attempt: 2 }).label).toBe("Reconnecting · attempt 2");
+});
+
+test("the chip keeps its words while a new socket replays, and clears when the socket is back or gave up", () => {
+  const shown = nextReconnectChip(null, { status: "reconnecting", attempt: 3, maxRetries: 10 });
+  // A reconnecting status without a number (the replay after the socket
+  // opened) keeps what the chip shows.
+  expect(nextReconnectChip(shown, { status: "reconnecting" })).toBe(shown);
+  expect(nextReconnectChip(null, { status: "reconnecting" })).toBe(null);
+  for (const status of ["connected", "connecting", "failed", "dead", "reconnect_prompt", "exited"]) {
+    expect({ status, chip: nextReconnectChip(shown, { status }) }).toEqual({ status, chip: null });
+  }
+});
+
+test("app.js shows the chip's words on the tile and leaves the reconnect logic alone", () => {
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  const status = app.slice(app.indexOf("  handleStatusChange(id, status, extra) {"), app.indexOf("    this.updateOverlay(id, effectiveStatus, extra);"));
+  expect(status).toContain("nextReconnectChip?.(t.reconnectChip || null, {");
+  const pane = app.slice(app.indexOf("  updatePaneControls() {"), app.indexOf("  groupWithPrevious() {"));
+  expect(pane).toContain("tile.element.dataset.reconnectLabel = chip.label;");
+  expect(pane).toContain("tile.element.dataset.reconnectFade = chip.fade;");
+  // The socket class never reads it.
+  const socket = app.slice(app.indexOf("class ReconnectingWebSocket {"), app.indexOf("  async classifyReconnect() {"));
+  expect(socket).not.toContain("reconnectChip");
+});

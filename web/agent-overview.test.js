@@ -1286,3 +1286,289 @@ describe("nextButton (look slice 11)", () => {
     expect(block).toContain('nextBtn.setAttribute("aria-label", model.ariaLabel)');
   });
 });
+
+// --- Look slice 15: a row is marked once per real change of its state -------
+import {
+  rowStates,
+  changedRowIds,
+  nextStateChangeMark,
+  markChangedRows,
+  STATE_MARK_HOLD_MS,
+} from "./agent-overview";
+
+describe("state changes since the last render (look slice 15)", () => {
+  const sessions = () => [
+    agent("a", { agentStatus: "working" }),
+    agent("b", { agentStatus: "idle" }),
+    agent("c", { agentStatus: "blocked" }),
+  ];
+
+  test("each session's state by id; a plain shell has none", () => {
+    const states = rowStates([...sessions(), live({ id: "s", agentName: null, cwd: "/w/app" })], {});
+    expect([...states]).toEqual([
+      ["a", "working"],
+      ["b", "idle"],
+      ["c", "needs-you"],
+      ["s", ""],
+    ]);
+  });
+
+  test("the same sessions twice mark nothing", () => {
+    expect(changedRowIds(rowStates(sessions(), {}), rowStates(sessions(), {}))).toEqual([]);
+  });
+
+  test("the first render marks nothing", () => {
+    expect(changedRowIds(null, rowStates(sessions(), {}))).toEqual([]);
+  });
+
+  test("one changed state marks one row", () => {
+    const before = rowStates(sessions(), {});
+    const next = sessions();
+    next[0] = agent("a", { agentStatus: "blocked" });
+    expect(changedRowIds(before, rowStates(next, {}))).toEqual(["a"]);
+  });
+
+  test("a new session, a removed session and a reordered list mark nothing", () => {
+    const before = rowStates(sessions(), {});
+    const added = [...sessions(), agent("d", { agentStatus: "working" })];
+    expect(changedRowIds(before, rowStates(added, {}))).toEqual([]);
+    expect(changedRowIds(before, rowStates(sessions().slice(1), {}))).toEqual([]);
+    expect(changedRowIds(before, rowStates(sessions().reverse(), {}))).toEqual([]);
+  });
+
+  test("seeing a done session is a change; a row that loses its shape is not marked", () => {
+    const done = [agent("a", { agentStatus: "idle", attention: att("done", 5) })];
+    // Seen (seq 5): Done becomes Idle.
+    expect(changedRowIds(rowStates(done, {}), rowStates(done, { a: 5 }))).toEqual(["a"]);
+    // A plain shell that starts an agent gains a shape: marked.
+    const shell = [live({ id: "a", agentName: null, cwd: "/w/app" })];
+    const started = [agent("a", { agentStatus: "working" })];
+    expect(changedRowIds(rowStates(shell, {}), rowStates(started, {}))).toEqual(["a"]);
+    // The agent ends and the shell has no state again: nothing to move.
+    expect(changedRowIds(rowStates(started, {}), rowStates(shell, {}))).toEqual([]);
+  });
+
+  test("a tab's mark flips once per real change and stays otherwise", () => {
+    // First paint: no previous state.
+    expect(nextStateChangeMark(undefined, "working", "")).toBe("");
+    // The same state set again (every refresh): unchanged.
+    expect(nextStateChangeMark("working", "working", "")).toBe("");
+    expect(nextStateChangeMark("working", "working", "a")).toBe("a");
+    // A real change flips it.
+    expect(nextStateChangeMark("working", "needs-you", "")).toBe("a");
+    expect(nextStateChangeMark("needs-you", "idle", "a")).toBe("b");
+    expect(nextStateChangeMark("idle", "done", "b")).toBe("a");
+    // Offline is the connection (a replay after each attach blips through
+    // it): into or out of it is not marked.
+    expect(nextStateChangeMark("working", "offline", "a")).toBe("a");
+    expect(nextStateChangeMark("offline", "working", "a")).toBe("a");
+    // Losing the shape (a plain shell again) keeps the mark.
+    expect(nextStateChangeMark("idle", "", "a")).toBe("a");
+    // A shell that gains a shape is a change.
+    expect(nextStateChangeMark("", "working", "a")).toBe("b");
+  });
+
+  test("app.js marks rows only when an Agents list is rebuilt, never on its first paint, and tabs from the previous state", () => {
+    const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+    const render = app.slice(app.indexOf("  renderAgentsOverview() {"), app.indexOf("const counts = overview.summaryCounts("));
+    expect(render).toContain("overview.changedRowIds?.(this.agentsRowStates || null, rowStates)");
+    // A list not drawn in the previous render (hidden panel, new IDE view) paints fresh.
+    expect(render).toContain("!this.agentsRenderedHtml.has(el) || !drawnLastTime.has(el);");
+    expect(render).toContain("this.agentsLastTargets = new Set(targets);");
+    expect(render).toContain("if (!firstPaint) overview.markChangedRows?.(el, changedIds);");
+    // An unchanged list is still not touched.
+    expect(render.indexOf("=== html) continue;")).toBeLessThan(render.indexOf("markChangedRows"));
+    const tab = app.slice(app.indexOf("  applyWorkspaceTabState(tab) {"), app.indexOf("  getWorkspaceAttention("));
+    // Until the server's state of every pane has arrived and the tab is
+    // connected, the tab's state is being learnt: no previous state, no mark.
+    const prev = tab.indexOf("const previousState = wasKnown ? tab.dataset.state : undefined;");
+    expect(prev).toBeGreaterThan(-1);
+    expect(prev).toBeLessThan(tab.indexOf('tab.dataset.state = state || "";'));
+    expect(tab).toContain("terminal.telemetrySeen &&");
+    expect(tab).toContain("terminal.hasConnected &&");
+    expect(app).toContain("terminal.telemetrySeen = true;");
+    expect(tab).toContain("nextStateChangeMark?.(");
+  });
+});
+
+describe("a state mark lasts only as long as its motion (look slice 15)", () => {
+  test("a row's mark is taken away once its motion is over, so a list or tab shown again does not play it again", () => {
+    const timers = [];
+    const win = { setTimeout: (fn, ms) => timers.push({ fn, ms }) };
+    const row = (id) => {
+      const attrs = new Map([["data-agent-session-id", id]]);
+      return {
+        getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        removeAttribute: (k) => attrs.delete(k),
+        hasAttribute: (k) => attrs.has(k),
+      };
+    };
+    const rows = [row("a"), row("b")];
+    const container = { querySelectorAll: () => rows };
+    expect(markChangedRows(container, ["a"], { win })).toBe(1);
+    expect(rows[0].hasAttribute("data-state-changed")).toBe(true);
+    expect(rows[1].hasAttribute("data-state-changed")).toBe(false);
+    // One timer, longer than the longest state motion (--dur-glide, 240 ms).
+    expect(timers.length).toBe(1);
+    expect(timers[0].ms).toBe(STATE_MARK_HOLD_MS);
+    expect(STATE_MARK_HOLD_MS).toBeGreaterThan(240);
+    expect(STATE_MARK_HOLD_MS).toBeLessThanOrEqual(1000);
+    timers[0].fn();
+    expect(rows[0].hasAttribute("data-state-changed")).toBe(false);
+    // The tab's mark goes the same way after the same time.
+    const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+    const tab = app.slice(app.indexOf("  applyWorkspaceTabState(tab) {"), app.indexOf("  getWorkspaceAttention("));
+    expect(tab).toContain("STATE_MARK_HOLD_MS");
+    expect(tab).toContain("delete shape.dataset.stateChange;");
+  });
+});
+
+
+// --- Look polish A ----------------------------------------------------------
+// docs/plans/2026-12-12-session-signals-look.md, Delivery record "Polish A".
+import {
+  summaryParts,
+  fillSummary,
+  agentChipState,
+  STATE_LABELS,
+} from "./agent-overview";
+
+// A stand-in element: children are spans or text nodes, textContent is
+// theirs joined, as in the page.
+function fakeElement(doc, tag) {
+  const el = {
+    tagName: tag,
+    ownerDocument: doc,
+    className: "",
+    childNodes: [],
+    get children() {
+      return el.childNodes.filter((node) => node.tagName);
+    },
+    get textContent() {
+      return el.childNodes.map((node) => node.textContent).join("");
+    },
+    set textContent(value) {
+      el.childNodes = value === "" ? [] : [doc.createTextNode(String(value))];
+    },
+    replaceChildren(...nodes) {
+      el.childNodes = nodes;
+    },
+  };
+  return el;
+}
+
+function fakeDocument() {
+  const doc = {
+    createElement: (tag) => fakeElement(doc, tag),
+    createTextNode: (text) => ({ textContent: String(text) }),
+  };
+  return doc;
+}
+
+describe("the summary keeps a count with its word (look polish A)", () => {
+  const four = "1 needs you · 1 error · 1 done · 1 working";
+
+  test("summaryParts cuts after each ·, and the parts joined by spaces are the text", () => {
+    expect(summaryParts(four)).toEqual(["1 needs you ·", "1 error ·", "1 done ·", "1 working"]);
+    expect(summaryParts(four).join(" ")).toBe(four);
+    expect(summaryParts("All agents idle")).toEqual(["All agents idle"]);
+    expect(summaryParts(summaryText(summaryCounts([])).text)).toEqual(["No agents running"]);
+  });
+
+  test("fillSummary puts each part in a span of its own and leaves the text as it was", () => {
+    const doc = fakeDocument();
+    const el = fakeElement(doc, "div");
+    expect(fillSummary(el, four)).toBe(true);
+    expect(el.textContent).toBe(four);
+    expect(el.children.map((span) => [span.tagName, span.className, span.textContent])).toEqual([
+      ["span", "agents-summary-part", "1 needs you ·"],
+      ["span", "agents-summary-part", "1 error ·"],
+      ["span", "agents-summary-part", "1 done ·"],
+      ["span", "agents-summary-part", "1 working"],
+    ]);
+    // Between two parts only a plain space, where the line may break.
+    expect(el.childNodes.filter((node) => !node.tagName).map((node) => node.textContent)).toEqual([" ", " ", " "]);
+    // The same text again changes nothing.
+    expect(fillSummary(el, four)).toBe(false);
+  });
+
+  test("a summary of one part stays plain text, and a missing element is no error", () => {
+    const doc = fakeDocument();
+    const el = fakeElement(doc, "div");
+    fillSummary(el, four);
+    expect(fillSummary(el, "All agents idle")).toBe(true);
+    expect(el.textContent).toBe("All agents idle");
+    expect(el.children).toEqual([]);
+    expect(fillSummary(el, "All agents idle")).toBe(false);
+    expect(fillSummary(null, four)).toBe(false);
+  });
+
+  test("app.js fills the Agents lists' summary and the Sessions bar's summary in parts", () => {
+    const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+    const replace = app.slice(app.indexOf("  replaceAgentsListHtml(el, html) {"), app.indexOf("  async activateAgentSession("));
+    expect(replace).toContain("el.innerHTML = html;");
+    expect(replace).toContain('overview?.fillSummary?.(\n      el.querySelector(".agents-summary"),');
+    const render = app.slice(app.indexOf("  renderAgentsOverview() {"), app.indexOf("  agentsListFocusables(el) {"));
+    expect(render).toContain("overview.fillSummary(summary, overview.summaryText(counts).text)");
+    expect(render).not.toContain("summary.textContent =");
+  });
+});
+
+describe("the Sessions sheet names a state with the Agents panel's word (look polish A)", () => {
+  const words = Object.values(STATE_LABELS).map((word) => word.toLowerCase());
+
+  test("the agent pill says the screen status in the states' words", () => {
+    expect(agentChipState({ agentStatus: "blocked" })).toBe("needs you");
+    expect(agentChipState({ agentStatus: "working" })).toBe("working");
+    expect(agentChipState({ agentStatus: "idle" })).toBe("idle");
+    expect(agentChipState({ agentStatus: " Idle " })).toBe("idle");
+    // The status wins over the output state, as before.
+    expect(agentChipState({ agentStatus: "idle", agentState: "thinking" })).toBe("idle");
+  });
+
+  test("thinking and responding are both Working, and a fresh needs-input is Needs you", () => {
+    expect(agentChipState({ agentState: "thinking" })).toBe("working");
+    expect(agentChipState({ agentState: "responding" })).toBe("working");
+    expect(agentChipState({ freshNeedsInput: true })).toBe("needs you");
+    expect(agentChipState({ freshNeedsInput: true, agentState: "thinking" })).toBe("needs you");
+  });
+
+  test("no word where the attention pill already says Needs you, or nothing is known", () => {
+    expect(agentChipState({ agentStatus: "blocked", attentionKind: "needs-input" })).toBe("");
+    expect(agentChipState({ freshNeedsInput: true, attentionKind: "needs-input" })).toBe("");
+    expect(agentChipState({})).toBe("");
+    expect(agentChipState()).toBe("");
+  });
+
+  test("every word the agent pill can say is one of the states' words", () => {
+    const said = new Set();
+    for (const agentStatus of [null, "blocked", "working", "idle"]) {
+      for (const agentState of [null, "thinking", "responding"]) {
+        for (const attentionKind of ["", "needs-input", "done", "error", "info"]) {
+          for (const freshNeedsInput of [false, true]) {
+            said.add(agentChipState({ agentStatus, agentState, attentionKind, freshNeedsInput }));
+          }
+        }
+      }
+    }
+    said.delete("");
+    expect([...said].filter((word) => !words.includes(word))).toEqual([]);
+    expect([...said].sort()).toEqual(["idle", "needs you", "working"]);
+  });
+
+  test("the attention pill and the tab tooltip use the states' words, and app.js asks agentChipState", () => {
+    const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+    const block = app.slice(app.indexOf("const ATTENTION_KIND_LABELS = Object.freeze({"));
+    const labels = new Function(`return ${block.slice(block.indexOf("Object.freeze("), block.indexOf("});") + 2)}`)();
+    expect(labels["needs-input"]).toBe(STATE_LABELS["needs-you"]);
+    expect(labels.done).toBe(STATE_LABELS.done);
+    expect(labels.error).toBe(STATE_LABELS.error);
+    // "info" is not a state (design 3.3): its word stays.
+    expect(labels.info).toBe("Notification");
+    const sessions = app.slice(app.indexOf("  async refreshSessionsPanel() {"), app.indexOf("  updateSessionTerminationCountdowns() {"));
+    expect(sessions).toContain("overview.agentChipState({");
+    expect(sessions).not.toContain('"needs input"');
+    expect(sessions).toContain("ATTENTION_KIND_LABELS[attentionKind]");
+  });
+});

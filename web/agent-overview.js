@@ -445,6 +445,90 @@
     return { text, label: parts.length ? `Agents: ${label}` : empty };
   }
 
+  // Look polish A: a count and its word stay on one line, and the summary
+  // breaks only after a "·". summaryParts cuts the desktop text into its
+  // groups, each keeping the " ·" that follows it ("1 needs you ·", "1 error
+  // ·", ..., "1 working"); joined with single spaces they are the text again.
+  // A text without a "·" ("All agents idle") is one group.
+  function summaryParts(text) {
+    const groups = String(text ?? "").split(" · ");
+    return groups.map((group, index) =>
+      index < groups.length - 1 ? `${group} ·` : group,
+    );
+  }
+
+  // Puts the summary text into `el` (the Agents panel's and IDE view's
+  // .agents-summary, the Sessions sheet's agents bar) as one
+  // .agents-summary-part per group, which the stylesheet keeps on one line,
+  // with a plain space between the groups, where the line may break. Its
+  // textContent, and so what a screen reader reads, is the text unchanged.
+  // An element that already shows the text as parts is left alone.
+  function fillSummary(el, text) {
+    if (!el) return false;
+    const value = String(text ?? "");
+    const parts = summaryParts(value);
+    const already =
+      el.textContent === value &&
+      el.children.length === (parts.length > 1 ? parts.length : 0);
+    if (already) return false;
+    if (parts.length < 2) {
+      el.textContent = value;
+      return true;
+    }
+    const doc = el.ownerDocument;
+    const nodes = [];
+    parts.forEach((part, index) => {
+      if (index > 0) nodes.push(doc.createTextNode(" "));
+      const span = doc.createElement("span");
+      span.className = "agents-summary-part";
+      span.textContent = part;
+      nodes.push(span);
+    });
+    el.replaceChildren(...nodes);
+    return true;
+  }
+
+  // The state word on a Sessions row's agent pill ("claude · idle"), in the
+  // words of the six states (design section 3.1, in lower case), so the
+  // Sessions sheet names a state as the Agents panel does (look polish A):
+  // the server's screen status when it has one ("needs you", "working",
+  // "idle"); else what the agent's output says, where "thinking" and
+  // "responding" are both Working; else "needs you" while a needs-input
+  // notification is still fresh. "" where the attention pill already says
+  // Needs you, or when nothing is known.
+  //   agentStatus, agentState  as the session catalog has them
+  //   attentionKind            the kind of the row's unseen attention, or ""
+  //   freshNeedsInput          a needs-input notification the agent is
+  //                            still waiting on (decided in web/app.js)
+  function agentChipState({
+    agentStatus = null,
+    agentState = null,
+    attentionKind = "",
+    freshNeedsInput = false,
+  } = {}) {
+    const status = String(agentStatus || "").trim().toLowerCase();
+    const statusState =
+      status === "blocked"
+        ? "needs-you"
+        : status === "working" || status === "idle"
+          ? status
+          : null;
+    if (statusState) {
+      return attentionKind === "needs-input" && status === "blocked"
+        ? ""
+        : STATE_LABELS[statusState].toLowerCase();
+    }
+    if (!freshNeedsInput) {
+      const state = String(agentState || "").toLowerCase();
+      return state === "thinking" || state === "responding"
+        ? STATE_LABELS.working.toLowerCase()
+        : state;
+    }
+    return attentionKind === "needs-input"
+      ? ""
+      : STATE_LABELS["needs-you"].toLowerCase();
+  }
+
   // "Next": the first session in sort order that needs you, reported an
   // error or is done, unseen, skipping the active, visible one. Sort order
   // visits them in that order. null = nothing to visit.
@@ -773,6 +857,83 @@
     return `${head}<div class="agents-groups">${body}</div>`;
   }
 
+  // --- State changes (look slice 15) -----------------------------------------
+  //
+  // The lists are rebuilt from HTML on every refresh, so a motion tied to a
+  // row's creation would replay each time. Instead the page keeps each
+  // session's state from the last render (rowStates, keyed by session id) and
+  // marks only the rows whose state really changed since then
+  // (changedRowIds). Design 5.2 ("Session change": once per real change) and
+  // 5.3 (a reorder never moves) decide what counts:
+  //   - the same states again, a reordered list, a filter or sort change:
+  //     nothing (a row is found by its session id, not its place);
+  //   - the first render (no previous states): nothing;
+  //   - a new session or a removed one: nothing (the design names only a
+  //     change of a session's state);
+  //   - a session whose state changed: its row, if it now has a state shape
+  //     (a row losing its shape, an ended session, has nothing to show).
+  // Tabs keep their element, so a tab carries its mark itself
+  // (nextStateChangeMark).
+
+  // Map of session id to its state name (TIER_STATES) or "" without one.
+  function rowStates(sessions, seenMap = {}, options = {}) {
+    const states = new Map();
+    for (const session of Array.isArray(sessions) ? sessions : []) {
+      if (!session?.id) continue;
+      states.set(String(session.id), TIER_STATES[statusTier(session, seenMap, options)] || "");
+    }
+    return states;
+  }
+
+  // Session ids whose state changed between two rowStates maps.
+  function changedRowIds(previous, next) {
+    if (!(previous instanceof Map) || !(next instanceof Map)) return [];
+    const changed = [];
+    for (const [id, state] of next) {
+      if (!previous.has(id)) continue;
+      if (state && previous.get(id) !== state) changed.push(id);
+    }
+    return changed;
+  }
+
+  // A tab's mark flips between "a" and "b" on each real change of its state
+  // (the stylesheet can restart a motion only when a value changes); it stays
+  // as it was on the first paint (no previous state), on the same state
+  // again, when the tab loses its state shape, and into or out of Offline.
+  function nextStateChangeMark(previousState, nextState, previousMark = "") {
+    const before = typeof previousState === "string" ? previousState : null;
+    const after = typeof nextState === "string" ? nextState : "";
+    if (before === null || !after || before === after) return previousMark || "";
+    // Offline is the connection, not the session: it shows at once, and a
+    // replay after every attach or reconnect blips through it, so a change
+    // into or out of Offline is never marked.
+    if (before === "offline" || after === "offline") return previousMark || "";
+    return previousMark === "a" ? "b" : "a";
+  }
+
+  // How long a state mark stays on: longer than the longest state motion
+  // (--dur-glide, 240 ms). Taken away after it, so a list or tab bar that is
+  // hidden and shown again (display: none restarts a CSS animation) does not
+  // play an old change again.
+  const STATE_MARK_HOLD_MS = 1000;
+
+  // Browser only: mark the rendered rows of `ids` (data-state-changed).
+  function markChangedRows(container, ids, { win = globalThis } = {}) {
+    if (!container?.querySelectorAll || !ids?.length) return 0;
+    const wanted = new Set(ids.map(String));
+    let marked = 0;
+    for (const row of container.querySelectorAll("[data-agent-session-id]")) {
+      if (!wanted.has(row.getAttribute("data-agent-session-id"))) continue;
+      row.setAttribute("data-state-changed", "");
+      win.setTimeout(
+        () => row.removeAttribute("data-state-changed"),
+        STATE_MARK_HOLD_MS,
+      );
+      marked += 1;
+    }
+    return marked;
+  }
+
   const AgentOverview = {
     TIER_NEEDS_YOU,
     TIER_DONE,
@@ -799,6 +960,9 @@
     groupSessions,
     summaryCounts,
     summaryText,
+    summaryParts,
+    fillSummary,
+    agentChipState,
     nextTarget,
     nextButton,
     showSummaryChip,
@@ -814,6 +978,11 @@
     mergeSeenMaps,
     sessionIdFromDeepLink,
     renderAgentListHtml,
+    rowStates,
+    changedRowIds,
+    nextStateChangeMark,
+    markChangedRows,
+    STATE_MARK_HOLD_MS,
     OPERATOR_TOOLTIP,
     isOperatorRow,
     operatorRowId,
