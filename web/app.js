@@ -3981,11 +3981,8 @@ class GitManager {
     let selectedAt = rows.findIndex(
       (el) => el.dataset.path === this.state.selectedPath,
     );
-    if (selectedAt === -1 && rows.length > 0) {
-      selectedAt = Math.min(
-        Math.max(0, this.state.selectedIndex),
-        rows.length - 1,
-      );
+    if (selectedAt === -1 && rows.length > 0 && this.state.selectedIndex >= 0) {
+      selectedAt = Math.min(this.state.selectedIndex, rows.length - 1);
     }
     rows.forEach((el, i) => el.classList.toggle("selected", i === selectedAt));
 
@@ -4009,6 +4006,25 @@ class GitManager {
     if (path && this.fileRows().some((el) => el.dataset.path === path)) {
       this.showDiff(path);
     }
+  }
+
+  // After the file list is drawn anew (Git opened, a stage or an unstage),
+  // the row shown as selected gets its diff, on the side that has its
+  // changes (diffModeForSelection). Without this the panel showed a selected
+  // row with no diff, or the diff from before the stage.
+  showListedSelectionDiff() {
+    if (this.panel.classList.contains("hidden")) return;
+    if (this.state.rightView === "timeline" || !this.state.selectedPath) return;
+    const mode = diffModeForSelection(
+      this.state.diffMode || "working",
+      this.state.files,
+      this.state.selectedPath,
+    );
+    if (mode !== this.state.diffMode) {
+      this.state.diffMode = mode;
+      this.updateDiffModeUI();
+    }
+    this.showSelectedDiff();
   }
 
   switchPanel() {
@@ -4161,8 +4177,12 @@ class GitManager {
       "~";
     this.currentCwd = this.state.cwd; // Keep backward compatibility
     this.panel.classList.remove("hidden");
-    this.state.selectedIndex = 0;
+    // Git opens with no row marked as selected (index -1) until the person
+    // picks one, as the diff area then reads "Diff" with nothing in it. A row
+    // still selected from before keeps its mark and gets its diff.
+    this.state.selectedIndex = -1;
     await this.refresh();
+    this.showListedSelectionDiff();
   }
 
   hide() {
@@ -4547,10 +4567,11 @@ class GitManager {
     }
 
     // Keep the selection when its file is still listed; otherwise fall back
-    // to the first rendered row (highlightSelectedFile picks it by index).
+    // to the first rendered row (highlightSelectedFile picks it by index),
+    // unless no row was selected since Git opened (index -1).
     if (!this.findFile(this.state.selectedPath)) {
       this.state.selectedPath = null;
-      this.state.selectedIndex = 0;
+      this.state.selectedIndex = Math.min(this.state.selectedIndex, 0);
     }
     this.highlightSelectedFile();
 
@@ -4841,6 +4862,7 @@ class GitManager {
         return;
       }
       await this.refresh();
+      this.showListedSelectionDiff();
     } catch (err) {
       console.error("Stage paths error:", err);
     }
@@ -5452,6 +5474,7 @@ class GitManager {
 
       // Refresh file list
       await this.refresh();
+      this.showListedSelectionDiff();
     } catch (err) {
       console.error("Toggle stage error:", err);
     }

@@ -60,6 +60,7 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 
 ### Fixed
 
+- The Git panel opened with a file marked as selected but no diff, and after staging or unstaging a file its old diff stayed. Git now opens with no file marked (tap one to see its diff), and a file you picked shows its diff again after a stage or unstage, on the side that has its changes (Staged after staging it, Working Tree after unstaging it).
 - The phone tools sheet no longer offers "Dock", which did nothing on a phone (the sessions dock is a desktop surface), and "Edit layout" now opens on the tab of the device in use, so on a phone you edit the phone's action bar first.
 - The Files breadcrumb went blank as soon as you left the folder Files first opened in (for example after tapping ".."). It now starts at the allowed folder that holds the folder you are in, so every folder Files shows has its crumbs.
 - On a phone, a file tapped in the Files sheet opened behind the sheet, so nothing seemed to happen. The Files sheet now closes and the editor is in view; on a desktop the Files window stays open beside the editor.

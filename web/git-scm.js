@@ -126,6 +126,22 @@ function diffSources(mode, file, commit) {
   };
 }
 
+// The diff side to show for the selected file once the file list is drawn
+// anew (Git opened, a stage or an unstage). The working-tree diff of a file
+// whose changes are all staged is empty, and so is the staged diff of a file
+// with nothing staged: then the side that has the changes is shown. A file
+// with changes on both sides, and the commit and conflict views, keep the mode.
+function diffModeForSelection(mode, groups, path) {
+  const listed = (key) =>
+    (Array.isArray(groups?.[key]) ? groups[key] : []).some(
+      (file) => file && file.path === path,
+    );
+  const unstaged = listed("changes") || listed("untracked");
+  if (mode === "working" && listed("staged") && !unstaged) return "staged";
+  if (mode === "staged" && !listed("staged") && unstaged) return "working";
+  return mode;
+}
+
 // Splits a repo-relative path into the file name and its directory, for rows
 // that show "name  dim/dir". An untracked directory entry ("docs/drafts/")
 // keeps its trailing slash on the name so it still reads as a folder.
@@ -446,6 +462,7 @@ if (typeof module !== "undefined" && module.exports) {
     groupStatusFiles,
     syncLabel,
     diffSources,
+    diffModeForSelection,
     splitRepoPath,
     orderFileSections,
     isNotRepositoryStatus,
