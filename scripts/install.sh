@@ -5,6 +5,7 @@
 # the same arguments. The installer prints the one root step it needs and
 # runs it only with --sudo, after showing it.
 #
+#   bash scripts/install.sh --guide        (asks the questions, prints the command)
 #   bash scripts/install.sh --public-origin https://deckterm.example.test \
 #     --cf-team <team name> --cf-aud <AUD tag>
 #   bash scripts/install.sh --public-origin https://deckterm.example.test \
