@@ -119,3 +119,449 @@ test("terminal listed in the catalog but ended is gone, not blocked", () => {
     }),
   ).toBe("gone");
 });
+
+// Company sign-in, slice O7: a socket closed because the sign-in ended stops
+// reconnecting; a failed connect asks /api/auth/me once before deciding.
+import { classifySocketClose } from "./reconnect-classify";
+
+test("close code 4401 is blocked: sign in again, no reconnect", () => {
+  for (const opened of [true, false]) {
+    for (const companySignIn of [true, false]) {
+      expect(classifySocketClose({ code: 4401, opened, companySignIn })).toBe(
+        "signin",
+      );
+    }
+  }
+});
+
+test("1006 then /api/auth/me 401 is blocked, 1006 then 200 reconnects", () => {
+  const failedConnect = { code: 1006, opened: false, companySignIn: true };
+  // First the one question to the server, then its answer decides.
+  expect(classifySocketClose(failedConnect)).toBe("probe");
+  expect(classifySocketClose({ ...failedConnect, authMeStatus: 401 })).toBe(
+    "signin",
+  );
+  expect(classifySocketClose({ ...failedConnect, authMeStatus: 200 })).toBe(
+    "retry",
+  );
+  // No answer or a server error is not proof of an ended sign-in.
+  for (const authMeStatus of [0, 403, 500, 502]) {
+    expect(classifySocketClose({ ...failedConnect, authMeStatus })).toBe(
+      "retry",
+    );
+  }
+});
+
+test("without company sign-in, or for a socket that had opened, a close reconnects as before", () => {
+  expect(
+    classifySocketClose({ code: 1006, opened: false, companySignIn: false }),
+  ).toBe("retry");
+  expect(
+    classifySocketClose({ code: 1006, opened: true, companySignIn: true }),
+  ).toBe("retry");
+  for (const code of [1000, 1001, 1011, 1012, undefined]) {
+    expect(
+      classifySocketClose({ code, opened: false, companySignIn: true }),
+    ).toBe("retry");
+  }
+});
+
+// The real ReconnectingWebSocket from app.js (evaluated with stubs, the way
+// web/scroll-indicator.test.js does): what it does with these decisions.
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import * as ReconnectClassifyModule from "./reconnect-classify";
+
+function loadReconnectingWebSocket(fetchStub) {
+  const source = readFileSync(join(import.meta.dir, "app.js"), "utf8");
+  const start = source.indexOf("class ReconnectingWebSocket {");
+  const end = source.indexOf("\nclass ", start + 1);
+  class Socket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    static made = [];
+    constructor(url) {
+      this.url = url;
+      this.readyState = Socket.CONNECTING;
+      Socket.made.push(this);
+    }
+    send() {}
+    close() {
+      this.readyState = Socket.CLOSED;
+    }
+    open() {
+      this.readyState = Socket.OPEN;
+      this.onopen?.();
+    }
+    closeWith(code) {
+      this.readyState = Socket.CLOSED;
+      this.onclose?.({ code, reason: "" });
+    }
+  }
+  const Rws = new Function(
+    "window",
+    "WebSocket",
+    "fetch",
+    `${source.slice(start, end)}\nreturn ReconnectingWebSocket;`,
+  )({ ReconnectClassify: ReconnectClassifyModule }, Socket, fetchStub);
+  return { Rws, Socket };
+}
+
+function openTerminalSocket({ companySignIn, authMeStatus }) {
+  const asked = [];
+  const fetchStub = async (url) => {
+    asked.push(String(url));
+    if (authMeStatus === "offline") throw new TypeError("network down");
+    return new Response("{}", { status: authMeStatus });
+  };
+  const { Rws, Socket } = loadReconnectingWebSocket(fetchStub);
+  const statuses = [];
+  const rws = new Rws("ws://h/ws/terminals/t1?clientId=c", "t1", {
+    onMessage: () => {},
+    onStatusChange: (status) => statuses.push(status),
+    isCompanySignIn: () => companySignIn,
+  });
+  rws.startHeartbeat = () => {};
+  return { rws, Socket, statuses, asked };
+}
+
+test("app.js: a socket closed with 4401 stops reconnecting and asks nothing", async () => {
+  const { rws, Socket, statuses, asked } = openTerminalSocket({
+    companySignIn: true,
+    authMeStatus: 200,
+  });
+  Socket.made[0].open();
+  Socket.made[0].closeWith(4401);
+  await Bun.sleep(5);
+  expect(statuses.at(-1)).toBe("signin_required");
+  expect(statuses).not.toContain("reconnecting");
+  expect(asked).toEqual([]);
+  expect(Socket.made).toHaveLength(1);
+  expect(rws.reconnectTimer).toBe(null);
+  rws.close();
+});
+
+test("app.js: a failed connect asks /api/auth/me once; 401 stops, 200 reconnects", async () => {
+  const ended = openTerminalSocket({ companySignIn: true, authMeStatus: 401 });
+  ended.Socket.made[0].closeWith(1006);
+  await Bun.sleep(5);
+  expect(ended.asked).toEqual(["/api/auth/me"]);
+  expect(ended.statuses).toEqual(["signin_required"]);
+  expect(ended.rws.reconnectTimer).toBe(null);
+  ended.rws.close();
+
+  for (const authMeStatus of [200, 500, "offline"]) {
+    const live = openTerminalSocket({ companySignIn: true, authMeStatus });
+    live.Socket.made[0].closeWith(1006);
+    await Bun.sleep(5);
+    expect(live.asked).toEqual(["/api/auth/me"]);
+    expect(live.statuses).toEqual(["reconnecting"]);
+    expect(live.rws.reconnectTimer).not.toBe(null);
+    live.rws.close();
+  }
+});
+
+test("app.js: without company sign-in, or after a dropped open socket, nothing is asked", async () => {
+  const plain = openTerminalSocket({ companySignIn: false, authMeStatus: 401 });
+  plain.Socket.made[0].closeWith(1006);
+  await Bun.sleep(5);
+  expect(plain.asked).toEqual([]);
+  expect(plain.statuses).toEqual(["reconnecting"]);
+  plain.rws.close();
+
+  const dropped = openTerminalSocket({ companySignIn: true, authMeStatus: 401 });
+  dropped.Socket.made[0].open();
+  dropped.Socket.made[0].closeWith(1006);
+  await Bun.sleep(5);
+  expect(dropped.asked).toEqual([]);
+  expect(dropped.statuses.at(-1)).toBe("reconnecting");
+  dropped.rws.close();
+});
+
+// Graceful stop (audit item R2): the server closes terminal sockets with 1012
+// ("server restarting"). The page reconnects at once and then quickly, and
+// keeps its normal retry budget for real outages.
+import { isServerRestartClose, restartReconnectDelay } from "./reconnect-classify";
+
+test("1012 is the server restarting; every other code is not", () => {
+  expect(isServerRestartClose(1012)).toBe(true);
+  for (const code of [1000, 1001, 1006, 1011, 4401, undefined]) {
+    expect(isServerRestartClose(code)).toBe(false);
+  }
+});
+
+test("after a restart close: the first try at once, then every 500 ms for a minute, then the normal backoff", () => {
+  expect(restartReconnectDelay({ tries: 0, sinceMs: 0 })).toBe(0);
+  expect(restartReconnectDelay({ tries: 1, sinceMs: 400 })).toBe(500);
+  expect(restartReconnectDelay({ tries: 40, sinceMs: 59_000 })).toBe(500);
+  expect(restartReconnectDelay({ tries: 41, sinceMs: 60_001 })).toBe(null);
+});
+
+test("app.js: a socket closed with 1012 reconnects at once and a failed try during the restart keeps the retry budget", async () => {
+  const { rws, Socket, statuses } = openTerminalSocket({
+    companySignIn: false,
+    authMeStatus: 200,
+  });
+  Socket.made[0].open();
+  Socket.made[0].closeWith(1012);
+  await Bun.sleep(20);
+  // A new socket already, not after the 1 s first backoff step.
+  expect(Socket.made).toHaveLength(2);
+  expect(statuses).toContain("reconnecting");
+  // The new server is not up yet: the connect fails.
+  for (let i = 0; i < 12; i++) {
+    Socket.made.at(-1).closeWith(1006);
+  }
+  expect(rws.retryCount).toBe(0);
+  expect(statuses).not.toContain("failed");
+  expect(rws.reconnectTimer).not.toBe(null);
+  rws.close();
+});
+
+// Limits S11: a socket closed for falling behind on output (1013) reconnects
+// like any dropped connection, also in company sign-in mode; it is not a
+// server restart and not a sign-in end. The server's code matches the page's.
+test("an output-overflow close (1013) is an ordinary reconnect", async () => {
+  const classify = await import("./reconnect-classify");
+  const { OUTPUT_OVERFLOW_CLOSE_CODE: serverCode } = await import(
+    "../backend/services/socket-output-flow"
+  );
+  expect(classify.OUTPUT_OVERFLOW_CLOSE_CODE).toBe(serverCode);
+  for (const companySignIn of [false, true]) {
+    expect(
+      classify.classifySocketClose({ code: 1013, opened: true, companySignIn }),
+    ).toBe("retry");
+  }
+  expect(classify.isServerRestartClose(1013)).toBe(false);
+});
+
+// M8b: why a terminal's connection was refused. The browser gets no reason
+// for a refused WebSocket upgrade, so once per failed series the page asks
+// the server with a POST to the same URL (the upgrade's own checks, answered
+// as JSON, nothing opened) and shows the sentence from refusalText.
+import {
+  classifyRefusalCheck,
+  createRefusalCheckGate,
+  refusalCheckUrl,
+  refusedOverlayMessage,
+} from "./reconnect-classify";
+import { refusalText } from "./access-denied";
+
+test("M8b: the check goes to the socket's own path and query", () => {
+  expect(refusalCheckUrl("wss://deck.example/ws/terminals/t1?clientId=c&mode=write")).toBe(
+    "/ws/terminals/t1?clientId=c&mode=write",
+  );
+  expect(refusalCheckUrl("ws://h/ws/terminals/t1")).toBe("/ws/terminals/t1");
+  expect(refusalCheckUrl("not a url")).toBe(null);
+});
+
+test("M8b: what the check's answer means", () => {
+  const refused = (reason) => ({ status: 403, payload: { error: "DeckTerm capability denied", reason } });
+  // "This session is not yours", a turned-off account, an identity conflict:
+  // permanent, so reconnecting stops.
+  for (const reason of [
+    "foreign_person_terminal",
+    "missing_capability",
+    "legacy_owner_mismatch",
+    "user_disabled",
+    "identity_conflict",
+  ]) {
+    expect(classifyRefusalCheck({ ...refused(reason), companySignIn: false })).toBe("refused");
+  }
+  expect(classifyRefusalCheck({ ...refused("bootstrap_required") })).toBe("blocked");
+  // Sign in again: company sign-in has its own stop; otherwise the sentence.
+  expect(classifyRefusalCheck({ status: 401, payload: { reason: "signin_required" }, companySignIn: true })).toBe("signin");
+  expect(classifyRefusalCheck({ status: 401, payload: null, companySignIn: false })).toBe("refused");
+  expect(classifyRefusalCheck({ status: 404, payload: { error: "Terminal not found" } })).toBe("gone");
+  // No answer, the server would accept now, a server error, a 403 with no
+  // reason (an origin refusal): today's behaviour, keep reconnecting.
+  for (const status of [0, 200, 500, 503]) {
+    expect(classifyRefusalCheck({ status, payload: null })).toBe("retry");
+  }
+  expect(classifyRefusalCheck({ status: 403, payload: null })).toBe("retry");
+});
+
+test("M8b: the overlay sentence is refusalText's, never a code or an id", () => {
+  const foreign = refusedOverlayMessage(
+    { status: 403, payload: { reason: "foreign_person_terminal", resourceType: "terminal", resourceId: "term_9" } },
+    refusalText,
+  );
+  expect(foreign).toBe(refusalText({ reason: "foreign_person_terminal" }, { status: 403, scope: "terminal" }));
+  expect(foreign).toContain("belongs to another person");
+  const notYours = refusedOverlayMessage(
+    { status: 403, payload: { reason: "missing_capability", capability: "terminal.attach", resourceType: "terminal", resourceId: "term_9" } },
+    refusalText,
+  );
+  expect(notYours).toContain("not started under your account");
+  for (const text of [foreign, notYours]) {
+    expect(text).not.toContain("term_9");
+    expect(text).not.toContain("terminal.attach");
+  }
+  expect(refusedOverlayMessage({ status: 401, payload: null }, refusalText).toLowerCase()).toContain("sign");
+  // Without the explainer (an older page): one plain line.
+  expect(refusedOverlayMessage({ status: 403, payload: {} }, undefined)).toBe(
+    "The server refused this terminal's connection.",
+  );
+});
+
+test("M8b: at most one check per failed series; an open connection or a manual Retry starts a new series", () => {
+  const gate = createRefusalCheckGate();
+  expect(gate.take()).toBe(true);
+  expect(gate.take()).toBe(false);
+  expect(gate.take()).toBe(false);
+  gate.reset();
+  expect(gate.take()).toBe(true);
+  expect(gate.take()).toBe(false);
+});
+
+function failedSeries({ checkStatus, checkBody, companySignIn = false }) {
+  const asked = [];
+  const fetchStub = async (url, init = {}) => {
+    asked.push(`${init.method || "GET"} ${url}`);
+    if (String(url).startsWith("/ws/terminals/")) {
+      if (checkStatus === "offline") throw new TypeError("network down");
+      return new Response(JSON.stringify(checkBody ?? {}), { status: checkStatus });
+    }
+    if (String(url) === "/api/auth/me") return new Response("{}", { status: 200 });
+    if (String(url) === "/api/terminals") return new Response("{}", { status: 503 });
+    return new Response("{}", { status: 200 });
+  };
+  const { Rws, Socket } = loadReconnectingWebSocket(fetchStub);
+  const statuses = [];
+  const extras = [];
+  const rws = new Rws("ws://h/ws/terminals/t1?clientId=c", "t1", {
+    onMessage: () => {},
+    onStatusChange: (status, extra) => {
+      statuses.push(status);
+      extras.push(extra);
+    },
+    isCompanySignIn: () => companySignIn,
+  });
+  rws.startHeartbeat = () => {};
+  rws.baseDelay = 1;
+  rws.maxDelay = 2;
+  return { rws, Socket, statuses, extras, asked };
+}
+
+async function failConnects(Socket, count) {
+  for (let i = 0; i < count; i++) {
+    Socket.made.at(-1).closeWith(1006);
+    await Bun.sleep(15);
+  }
+}
+
+test("app.js: a refused upgrade (another person's session) stops reconnecting with the reason, after one check", async () => {
+  const run = failedSeries({
+    checkStatus: 403,
+    checkBody: { error: "DeckTerm capability denied", reason: "foreign_person_terminal", resourceType: "terminal" },
+  });
+  await failConnects(run.Socket, 3);
+  const checks = run.asked.filter((line) => line.startsWith("POST "));
+  expect(checks).toEqual(["POST /ws/terminals/t1?clientId=c"]);
+  expect(run.statuses.at(-1)).toBe("refused");
+  expect(run.extras.at(-1)).toEqual({
+    status: 403,
+    payload: { error: "DeckTerm capability denied", reason: "foreign_person_terminal", resourceType: "terminal" },
+  });
+  const sockets = run.Socket.made.length;
+  await Bun.sleep(30);
+  expect(run.Socket.made.length).toBe(sockets);
+  expect(run.rws.reconnectTimer).toBe(null);
+  run.rws.close();
+});
+
+test("app.js: a network failure keeps today's reconnecting and the check is not asked again in that series", async () => {
+  const run = failedSeries({ checkStatus: "offline" });
+  await failConnects(run.Socket, 6);
+  const checks = run.asked.filter((line) => line.startsWith("POST "));
+  expect(checks).toHaveLength(1);
+  expect(run.statuses).not.toContain("refused");
+  expect(run.statuses.at(-1)).toBe("reconnecting");
+  // A manual Retry starts a new series: one more check at most.
+  run.rws.retry();
+  await failConnects(run.Socket, 4);
+  expect(run.asked.filter((line) => line.startsWith("POST "))).toHaveLength(2);
+  run.rws.close();
+});
+
+test("app.js: sign-in ended (401) in company sign-in mode stops with Sign in again", async () => {
+  const run = failedSeries({
+    checkStatus: 401,
+    checkBody: { error: "signin_required", reason: "signin_required" },
+    companySignIn: true,
+  });
+  await failConnects(run.Socket, 3);
+  expect(run.statuses.at(-1)).toBe("signin_required");
+  expect(run.rws.reconnectTimer).toBe(null);
+  run.rws.close();
+});
+
+// M8b fix round 3: the check has a time limit (5 s) that also covers reading
+// the body, so a check that never answers cannot hold up the older probes.
+// The timer is injected: nothing here waits five seconds.
+import { askWhyRefused, REFUSAL_CHECK_TIMEOUT_MS } from "./reconnect-classify";
+
+function manualTimer() {
+  const timers = [];
+  return {
+    timers,
+    setTimer: (fn, ms) => {
+      timers.push({ fn, ms, cleared: false });
+      return timers.length - 1;
+    },
+    clearTimer: (id) => {
+      if (timers[id]) timers[id].cleared = true;
+    },
+    fire() {
+      for (const timer of timers) if (!timer.cleared) timer.fn();
+    },
+  };
+}
+
+test("M8b: the check's limit is 5 seconds", () => {
+  expect(REFUSAL_CHECK_TIMEOUT_MS).toBe(5000);
+});
+
+test("M8b: a check that never answers ends as no answer (status 0) at the limit, and its request is aborted", async () => {
+  const clock = manualTimer();
+  let signal = null;
+  const pending = askWhyRefused(
+    (_url, init) => {
+      signal = init?.signal ?? null;
+      return new Promise(() => {});
+    },
+    "ws://h/ws/terminals/t1",
+    { setTimer: clock.setTimer, clearTimer: clock.clearTimer },
+  );
+  await Bun.sleep(1);
+  expect(clock.timers.map((timer) => timer.ms)).toEqual([5000]);
+  clock.fire();
+  expect(await pending).toEqual({ status: 0, payload: null });
+  expect(signal?.aborted).toBe(true);
+});
+
+test("M8b: a check whose body never ends also ends as status 0 at the limit", async () => {
+  const clock = manualTimer();
+  const pending = askWhyRefused(
+    async () => ({ status: 403, json: () => new Promise(() => {}) }),
+    "ws://h/ws/terminals/t1",
+    { setTimer: clock.setTimer, clearTimer: clock.clearTimer },
+  );
+  await Bun.sleep(1);
+  clock.fire();
+  expect(await pending).toEqual({ status: 0, payload: null });
+});
+
+test("M8b: a normal answer is unchanged and clears its timer", async () => {
+  const clock = manualTimer();
+  const answer = await askWhyRefused(
+    async () => new Response(JSON.stringify({ reason: "foreign_person_terminal" }), { status: 403 }),
+    "ws://h/ws/terminals/t1",
+    { setTimer: clock.setTimer, clearTimer: clock.clearTimer },
+  );
+  expect(answer).toEqual({ status: 403, payload: { reason: "foreign_person_terminal" } });
+  expect(clock.timers).toHaveLength(1);
+  expect(clock.timers[0].cleared).toBe(true);
+});

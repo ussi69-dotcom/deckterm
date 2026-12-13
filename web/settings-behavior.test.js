@@ -71,3 +71,68 @@ test("auto-fetch cancellation prevents a queued timer from making a request", as
   await scheduled[0]();
   expect(calls).toBe(0);
 });
+
+// ── Background git fetch: a refusal stops one folder, not all ──────────────
+//
+// web/app.js used one flag for the whole tab: one refusal (401, 403 or 423)
+// for one folder stopped the fetch for every folder until the setting was
+// changed or the page reloaded. The test runs the methods' own text.
+
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
+
+function appMethod(name, params, { isAsync = false, globals = {} } = {}) {
+  const src = readFileSync(join(__dirname, "app.js"), "utf8");
+  const head = `\n  ${isAsync ? "async " : ""}${name}(${params}) {\n`;
+  const start = src.indexOf(head);
+  if (start < 0) throw new Error(`app.js has no method ${name}`);
+  const bodyStart = start + head.length;
+  const body = src.slice(bodyStart, src.indexOf("\n  }\n", bodyStart));
+  const names = Object.keys(globals);
+  return new Function(
+    ...names,
+    `return ${isAsync ? "async " : ""}function (${params}) {\n${body}\n};`,
+  )(...names.map((key) => globals[key]));
+}
+
+test("a refused background git fetch stops that folder only", async () => {
+  let cwd = "/work/locked";
+  const calls = [];
+  const fetchStub = async (url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push(body.cwd);
+    return new Response("{}", { status: body.cwd === "/work/locked" ? 403 : 200 });
+  };
+  const globals = {
+    document: { visibilityState: "visible" },
+    navigator: { onLine: true },
+    window: {},
+    fetch: fetchStub,
+  };
+  const owner = {
+    autoFetchBlockedCwds: new Set(),
+    getCurrentDirectoryValue: () => cwd,
+  };
+  owner.isAutoFetchEligible = appMethod("isAutoFetchEligible", "", { globals });
+  owner.runAutoFetch = appMethod("runAutoFetch", "", { isAsync: true, globals });
+  owner.applyAutoFetchInterval = appMethod("applyAutoFetchInterval", "value", { globals });
+
+  expect(owner.isAutoFetchEligible()).toBe(true);
+  await expect(owner.runAutoFetch()).rejects.toThrow("403");
+  expect(owner.isAutoFetchEligible()).toBe(false);
+
+  // Another folder keeps fetching.
+  cwd = "/work/open";
+  expect(owner.isAutoFetchEligible()).toBe(true);
+  await owner.runAutoFetch();
+  expect(calls).toEqual(["/work/locked", "/work/open"]);
+
+  // The refused folder stays stopped: no request.
+  cwd = "/work/locked";
+  await owner.runAutoFetch();
+  expect(calls).toEqual(["/work/locked", "/work/open"]);
+
+  // Changing the fetch-interval setting tries it again.
+  owner.applyAutoFetchInterval(60);
+  expect(owner.isAutoFetchEligible()).toBe(true);
+});

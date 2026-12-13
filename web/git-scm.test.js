@@ -12,6 +12,8 @@ import {
   buildFileTree,
   notRepositoryStateHtml,
   statusWord,
+  gitStatusFilePath,
+  gitStatusRoot,
 } from "./git-scm.js";
 
 test("statusLetter follows VS Code letters", () => {
@@ -199,6 +201,26 @@ test("gitSyncActions without an upstream disables Pull and offers Publish", () =
   );
 });
 
+// Per-user isolation (plan slice I12): when the status lists network git,
+// Pull, Push and Fetch are disabled with the plain sentence as their hint,
+// like Pull without an upstream. Without the option nothing changes.
+test("gitSyncActions with network git unavailable disables pull, push and fetch with the sentence as hint", () => {
+  const sentence = "Push, pull and fetch are not available here.";
+  const actions = gitSyncActions(
+    { upstream: "origin/main" },
+    { networkUnavailable: sentence },
+  );
+  for (const op of ["pull", "push", "fetch"]) {
+    const action = actions.find((a) => a.op === op);
+    expect(action.disabled).toBe(true);
+    expect(action.title).toBe(sentence);
+  }
+  expect(actions.find((a) => a.op === "stash").disabled).toBe(false);
+  expect(gitSyncActions({ upstream: "origin/main" }, {})).toEqual(
+    gitSyncActions({ upstream: "origin/main" }),
+  );
+});
+
 test("buildFileTree nests files under folders", () => {
   const root = buildFileTree([
     { path: "a/b/one.txt" },
@@ -271,4 +293,537 @@ test("statusWord spells out a status letter for screen readers", () => {
   expect(statusWord("R")).toBe("renamed");
   expect(statusWord("C")).toBe("conflict");
   expect(statusWord("?")).toBe("changed");
+});
+
+// git status lists paths from the repository's top folder (the answer's
+// `root`), wherever the panel's folder is; a file path is joined to that top.
+test("gitStatusFilePath joins a status path to the repository's top folder", () => {
+  expect(gitStatusFilePath("/srv/repo/sub", "sub/a.txt", "/srv/repo")).toBe(
+    "/srv/repo/sub/a.txt",
+  );
+  expect(gitStatusFilePath("/srv/repo/sub", "other/b.txt", "/srv/repo")).toBe(
+    "/srv/repo/other/b.txt",
+  );
+  expect(gitStatusFilePath("/srv/repo/sub/", "sub/a.txt", "/srv/repo/")).toBe(
+    "/srv/repo/sub/a.txt",
+  );
+});
+
+test("gitStatusFilePath leaves a panel at the top folder as it was", () => {
+  expect(gitStatusFilePath("/srv/repo", "a.txt", "/srv/repo")).toBe(
+    "/srv/repo/a.txt",
+  );
+  expect(gitStatusFilePath("/srv/repo/", "sub/a.txt", "/srv/repo")).toBe(
+    "/srv/repo/sub/a.txt",
+  );
+});
+
+test("gitStatusFilePath without a root joins to the panel's folder as before", () => {
+  expect(gitStatusFilePath("/srv/repo/sub", "sub/a.txt", null)).toBe(
+    "/srv/repo/sub/sub/a.txt",
+  );
+  expect(gitStatusFilePath("/srv/repo/sub", "sub/a.txt", undefined)).toBe(
+    "/srv/repo/sub/sub/a.txt",
+  );
+  expect(gitStatusFilePath("/srv/repo/sub/", "a.txt", "")).toBe(
+    "/srv/repo/sub/a.txt",
+  );
+});
+
+test("gitStatusFilePath ignores a root the panel's folder does not lie inside", () => {
+  // Another spelling of the folder (a link in the path) or another repository:
+  // keep today's join rather than guess.
+  expect(gitStatusFilePath("/link/sub", "sub/a.txt", "/srv/repo")).toBe(
+    "/link/sub/sub/a.txt",
+  );
+  expect(gitStatusFilePath("/srv/repository/sub", "a.txt", "/srv/repo")).toBe(
+    "/srv/repository/sub/a.txt",
+  );
+});
+
+test("gitStatusRoot takes the answer's root only when the server says it lies inside the granted root", () => {
+  expect(gitStatusRoot({ root: "/srv/repo", rootInGrant: true })).toBe(
+    "/srv/repo",
+  );
+  // An older server sends root without the flag and does not run git from
+  // the top folder, so the page keeps joining to its own folder.
+  expect(gitStatusRoot({ root: "/srv/repo" })).toBe(null);
+  expect(gitStatusRoot({ root: "/srv", rootInGrant: false })).toBe(null);
+  expect(gitStatusRoot({ root: null })).toBe(null);
+  expect(gitStatusRoot({ error: "Not a git repository" })).toBe(null);
+  expect(gitStatusRoot(null)).toBe(null);
+});
+
+// ── Status paths and file history name the file from the top folder git named ──
+// git prints status paths from the repository's top folder. The page builds a
+// file's place from that folder also when the panel's path calls may not
+// start there (the top folder lies above the granted folder, or belongs to
+// another repository), and lets the file routes decide.
+
+const {
+  gitStatusTop,
+  gitTopFilePath,
+  gitTopRelPath,
+} = require("./git-scm.js");
+
+test("gitStatusTop gives the top folder git named, also when the path calls cannot start there", () => {
+  expect(gitStatusTop({ root: "/srv/repo", rootInGrant: true })).toBe(
+    "/srv/repo",
+  );
+  // The top folder lies above the granted folder: the file routes decide.
+  expect(gitStatusTop({ root: "/srv", rootInGrant: false })).toBe("/srv");
+  // An older answer without the flag, no root, a relative root, an error.
+  expect(gitStatusTop({ root: "/srv/repo" })).toBe(null);
+  expect(gitStatusTop({ root: null, rootInGrant: false })).toBe(null);
+  expect(gitStatusTop({ root: "srv", rootInGrant: false })).toBe(null);
+  expect(gitStatusTop({ error: "Not a git repository" })).toBe(null);
+  expect(gitStatusTop(null)).toBe(null);
+});
+
+test("gitTopFilePath joins a status path to a top folder above the granted folder, not to the subfolder's same-named file", () => {
+  // Panel in /srv/grant/sub; git's top folder /srv lies above /srv/grant.
+  expect(gitTopFilePath("/srv/grant/sub", "a.txt", "/srv")).toBe("/srv/a.txt");
+  expect(gitTopFilePath("/srv/grant/sub", "grant/sub/a.txt", "/srv")).toBe(
+    "/srv/grant/sub/a.txt",
+  );
+  expect(gitTopFilePath("/srv/grant/sub/", "other/b.txt", "/srv/")).toBe(
+    "/srv/other/b.txt",
+  );
+});
+
+test("gitTopFilePath uses the top folder also when the panel's folder is spelled another way", () => {
+  expect(gitTopFilePath("/link/sub", "sub/a.txt", "/srv/repo")).toBe(
+    "/srv/repo/sub/a.txt",
+  );
+  expect(gitTopFilePath("/x", "a.txt", "/")).toBe("/a.txt");
+});
+
+test("gitTopFilePath joins to the panel's folder only when no top folder is known", () => {
+  expect(gitTopFilePath("/srv/repo/sub", "a.txt", null)).toBe(
+    "/srv/repo/sub/a.txt",
+  );
+  expect(gitTopFilePath("/srv/repo/sub/", "a.txt", "")).toBe(
+    "/srv/repo/sub/a.txt",
+  );
+  expect(gitTopFilePath("/srv/repo/sub", "a.txt", "relative")).toBe(
+    "/srv/repo/sub/a.txt",
+  );
+});
+
+test("gitTopRelPath names an editor file from the top folder git named", () => {
+  expect(
+    gitTopRelPath("/srv/repo/sub/a.txt", "/srv/repo/sub", "/srv/repo"),
+  ).toBe("sub/a.txt");
+  expect(
+    gitTopRelPath("/srv/repo/other/b.txt", "/srv/repo/sub", "/srv/repo"),
+  ).toBe("other/b.txt");
+  expect(gitTopRelPath("/srv/repo/a.txt", "/srv/repo/sub", "/srv/repo/")).toBe(
+    "a.txt",
+  );
+  expect(gitTopRelPath("/a.txt", "/sub", "/")).toBe("a.txt");
+  // Not inside the top folder (also a sibling that only shares the start).
+  expect(gitTopRelPath("/srv/repository/a.txt", "/srv/repo", "/srv/repo")).toBe(
+    null,
+  );
+  expect(gitTopRelPath("/srv/repo", "/srv/repo", "/srv/repo")).toBe(null);
+  expect(gitTopRelPath(null, "/srv/repo", "/srv/repo")).toBe(null);
+});
+
+test("gitTopRelPath without a known top folder names the file from the panel's folder as before", () => {
+  expect(gitTopRelPath("/repo/src/app.js", "/repo", null)).toBe("src/app.js");
+  expect(gitTopRelPath("/elsewhere/x.js", "/repo", null)).toBe(null);
+});
+
+// app.js is one classic script a test cannot load: these read its text for the
+// wiring of each Git panel action that turns a status path into a file place.
+function appMethod(signature) {
+  const src = require("node:fs").readFileSync(
+    new URL("./app.js", import.meta.url),
+    "utf8",
+  );
+  const start = src.indexOf(signature);
+  if (start < 0) return "";
+  return src.slice(start, src.indexOf("\n  }\n", start));
+}
+
+function expectPanelJoinsToGitTop() {
+  expect(appMethod("    try {\n      // Fetch status through the shared")).toContain(
+    "this.state.root = gitStatusTop(statusData);",
+  );
+  expect(appMethod("  statusAbsPath(relPath) {")).toContain("gitTopFilePath(");
+}
+
+test("Open in the Git panel opens the file at the top folder git named", () => {
+  expectPanelJoinsToGitTop();
+  const src = require("node:fs").readFileSync(
+    new URL("./app.js", import.meta.url),
+    "utf8",
+  );
+  const open = src.indexOf('action?.classList.contains("git-file-open")');
+  expect(open).toBeGreaterThan(0);
+  expect(src.slice(open, open + 200)).toContain(
+    "this.statusAbsPath(el.dataset.path)",
+  );
+});
+
+test("the diff's working-tree read takes the file at the top folder git named", () => {
+  expectPanelJoinsToGitTop();
+  expect(appMethod("  async fetchDiffSource(source, relPath) {")).toContain(
+    "this.statusAbsPath(relPath)",
+  );
+  expect(appMethod("  async gitRepoRoot(cwd) {")).toContain("gitStatusTop(");
+  expect(appMethod("  async fetchDiffTabSources(ref) {")).toContain(
+    "gitTopFilePath(cwd, relPath",
+  );
+  expect(appMethod("  async canReopenDiffTab(tab) {")).toContain(
+    "gitTopFilePath(cwd, r.relPath",
+  );
+});
+
+test("the merge-conflict resolve reads and writes the file at the top folder git named", () => {
+  expectPanelJoinsToGitTop();
+  expect(appMethod("  async resolveConflict(path, mode) {")).toContain(
+    "const abs = this.statusAbsPath(path);",
+  );
+});
+
+test("the Git panel's file history shows why the server refused it", () => {
+  expect(appMethod("  async showTimeline(path) {")).toContain(
+    'formatGitError(data, "Git log failed")',
+  );
+});
+
+// ── Round 2: the top folder is not known yet, or the server could not tell ──
+// Until the status for the panel's folder is known the file history sends
+// nothing; when the status says `rootUnknown` (git busy, timed out or not
+// started) no file place is built from a guessed folder and the person reads
+// one sentence instead.
+
+const {
+  GIT_TOP_UNKNOWN_NOTICE,
+  gitStatusRootUnknown,
+  gitHistoryTarget,
+} = require("./git-scm.js");
+
+test("gitStatusRootUnknown is true only for a status that says rootUnknown: true", () => {
+  expect(gitStatusRootUnknown({ root: null, rootUnknown: true })).toBe(true);
+  expect(gitStatusRootUnknown({ root: "/srv/repo", rootInGrant: true })).toBe(
+    false,
+  );
+  expect(gitStatusRootUnknown({ rootUnknown: "true" })).toBe(false);
+  expect(gitStatusRootUnknown({ error: "Git status failed" })).toBe(false);
+  expect(gitStatusRootUnknown(null)).toBe(false);
+});
+
+test("the busy notice is one plain sentence that says git is busy and to try again", () => {
+  expect(GIT_TOP_UNKNOWN_NOTICE).toMatch(/^Git is busy/);
+  expect(GIT_TOP_UNKNOWN_NOTICE).toMatch(/try again in a moment\.$/);
+  expect(GIT_TOP_UNKNOWN_NOTICE.split(". ").length).toBe(1);
+});
+
+test("gitHistoryTarget waits while the status of the panel's folder is not known", () => {
+  expect(gitHistoryTarget("/repo/sub/a.txt", "/repo/sub", { known: false })).toEqual(
+    { state: "loading" },
+  );
+  expect(gitHistoryTarget("/repo/sub/a.txt", "/repo/sub", null)).toEqual({
+    state: "loading",
+  });
+});
+
+test("gitHistoryTarget says git is busy when the status could not tell the top folder", () => {
+  expect(
+    gitHistoryTarget("/repo/sub/a.txt", "/repo/sub", {
+      known: true,
+      rootUnknown: true,
+      top: null,
+    }),
+  ).toEqual({ state: "busy" });
+});
+
+test("gitHistoryTarget names the file from the top folder once the status is known", () => {
+  const known = { known: true, rootUnknown: false, top: "/repo" };
+  expect(gitHistoryTarget("/repo/sub/a.txt", "/repo/sub", known)).toEqual({
+    state: "path",
+    path: "sub/a.txt",
+  });
+  expect(gitHistoryTarget("/repo/other/b.txt", "/repo/sub", known)).toEqual({
+    state: "path",
+    path: "other/b.txt",
+  });
+  expect(gitHistoryTarget("/elsewhere/x.js", "/repo/sub", known)).toEqual({
+    state: "path",
+    path: null,
+  });
+  // No file open: the hint, whatever the status.
+  expect(gitHistoryTarget(null, "/repo/sub", { known: false })).toEqual({
+    state: "path",
+    path: null,
+  });
+});
+
+test("gitHistoryTarget keeps today's path where the status names no top folder (not a repository)", () => {
+  expect(
+    gitHistoryTarget("/plain/a.txt", "/plain", {
+      known: true,
+      rootUnknown: false,
+      top: null,
+    }),
+  ).toEqual({ state: "path", path: "a.txt" });
+});
+
+function expectPanelRefusesAGuessedPlace() {
+  expect(appMethod("    try {\n      // Fetch status through the shared")).toContain(
+    "this.state.rootUnknown = gitStatusRootUnknown(statusData);",
+  );
+  expect(appMethod("  statusAbsPath(relPath) {")).toContain(
+    "if (this.state.rootUnknown) return null;",
+  );
+}
+
+test("Open in the Git panel says git is busy instead of opening a guessed file", () => {
+  expectPanelRefusesAGuessedPlace();
+  const src = require("node:fs").readFileSync(
+    new URL("./app.js", import.meta.url),
+    "utf8",
+  );
+  const open = src.indexOf('action?.classList.contains("git-file-open")');
+  const handler = src.slice(open, open + 400);
+  expect(handler).toContain("const abs = this.statusAbsPath(el.dataset.path);");
+  expect(handler).toContain("if (!abs) notifyGitTopUnknown();");
+});
+
+test("the diff's working-tree read says git is busy instead of reading a guessed file", () => {
+  expectPanelRefusesAGuessedPlace();
+  const source = appMethod("  async fetchDiffSource(source, relPath) {");
+  expect(source).toContain("if (!abs) {\n        notifyGitTopUnknown();");
+  const tab = appMethod("  async fetchDiffTabSources(ref) {");
+  expect(tab).toContain("if (await this.gitRepoRootUnknown(cwd)) {");
+  expect(tab).toContain("notifyGitTopUnknown();");
+  expect(appMethod("  async canReopenDiffTab(tab) {")).toContain(
+    "if (await this.gitRepoRootUnknown(cwd)) return true;",
+  );
+  expect(appMethod("  async gitRepoRootUnknown(cwd) {")).toContain(
+    "gitStatusRootUnknown(",
+  );
+});
+
+test("the merge-conflict resolve says git is busy instead of reading or writing a guessed file", () => {
+  expectPanelRefusesAGuessedPlace();
+  const resolve = appMethod("  async resolveConflict(path, mode) {");
+  expect(resolve).toContain("if (!abs) {\n      notifyGitTopUnknown();");
+  // Nothing is fetched before that check.
+  expect(resolve.indexOf("if (!abs)")).toBeLessThan(resolve.indexOf("fetch("));
+});
+
+test("the Git panel's file history says git is busy in place and asks nothing", () => {
+  const timeline = appMethod("  async showTimeline(path) {");
+  expect(timeline).toContain("if (this.state.rootUnknown) {");
+  expect(timeline).toContain("GIT_TOP_UNKNOWN_NOTICE");
+  expect(timeline.indexOf("this.state.rootUnknown")).toBeLessThan(
+    timeline.indexOf("fetch("),
+  );
+});
+
+// ── Review of tree K, item 2: a path call names the top folder its status
+// showed (`gitTop`), and a refusal because it changed refreshes the status ──
+
+const { gitTopBody, withGitTopParam, isGitTopChanged } = require("./git-scm.js");
+
+test("gitTopBody sends the status's top folder as spelled, and nothing without one", () => {
+  expect(gitTopBody("/srv/repo")).toEqual({ gitTop: "/srv/repo" });
+  expect(gitTopBody("/")).toEqual({ gitTop: "/" });
+  expect(gitTopBody(null)).toEqual({});
+  expect(gitTopBody(undefined)).toEqual({});
+  expect(gitTopBody("")).toEqual({});
+  expect(gitTopBody("relative/repo")).toEqual({});
+  expect({ cwd: "/srv/repo/sub", paths: ["a.txt"], ...gitTopBody("/srv/repo") }).toEqual({
+    cwd: "/srv/repo/sub",
+    paths: ["a.txt"],
+    gitTop: "/srv/repo",
+  });
+});
+
+test("withGitTopParam sets gitTop on the query only with a known top folder", () => {
+  const params = new URLSearchParams({ cwd: "/srv/repo/sub", path: "a.txt" });
+  expect(withGitTopParam(params, "/srv/repo")).toBe(params);
+  expect(params.get("gitTop")).toBe("/srv/repo");
+  const none = withGitTopParam(new URLSearchParams({ cwd: "/x" }), null);
+  expect(none.has("gitTop")).toBe(false);
+});
+
+test("isGitTopChanged is true only for the server's git_top_changed refusal", () => {
+  expect(isGitTopChanged({ error: "Git add failed", reason: "git_top_changed" })).toBe(true);
+  expect(isGitTopChanged({ error: "Git add failed", reason: "git_top_unknown" })).toBe(false);
+  expect(isGitTopChanged({ error: "Git add failed" })).toBe(false);
+  expect(isGitTopChanged(null)).toBe(false);
+});
+
+test("the changed-repository refusal reads as one line through the git error formatter", () => {
+  const { formatGitError } = require("./git-error.js");
+  const message =
+    "The repository under this folder changed since this list was made. Nothing was changed. Refresh the Git panel and try again.";
+  expect(
+    formatGitError(
+      { error: "Git add failed", reason: "git_top_changed", message },
+      "Stage failed",
+    ),
+  ).toBe(`Git add failed: ${message}`);
+});
+
+// Every place in app.js that sends one of the path calls sends gitTop from
+// the status's top folder, shows the refusal through formatGitError and
+// refreshes the status after it.
+// Each sender reads the status's top folder once, as its first statement,
+// before any wait: a status that arrives during the action must not pair the
+// old path with a new top folder (the re-check of the review of tree K).
+function expectTopReadFirst(method) {
+  const read = method.indexOf("const seenTop = this.state.root;");
+  expect(read).toBeGreaterThan(0);
+  const firstWait = method.indexOf("await ");
+  expect(firstWait).toBeGreaterThan(read);
+  // nothing but the signature and comment lines comes before it
+  const before = method.slice(method.indexOf("{\n") + 2, read);
+  expect(before.split("\n").every((line) => line.trim() === "" || line.trim().startsWith("//"))).toBe(true);
+  // and the live value is not read again for the request
+  expect(method).not.toContain("gitTopBody(this.state.root)");
+  expect(method).not.toContain("withGitTopParam(params, this.state.root)");
+}
+
+test("app.js: no sender reads the top folder at the moment of the request", () => {
+  const src = require("node:fs").readFileSync(
+    new URL("./app.js", import.meta.url),
+    "utf8",
+  );
+  expect(src).not.toContain("gitTopBody(this.state.root)");
+  expect(src).not.toContain("withGitTopParam(params, this.state.root)");
+  expect(src.split("gitTopBody(seenTop)").length - 1).toBe(4);
+  expect(src.split("withGitTopParam(params, seenTop)").length - 1).toBe(2);
+});
+
+// The resolve flow reads and saves the file before it stages: a status that
+// arrives in between (a repository made in the subfolder, say) changes the
+// panel's top folder, and the stage step must still name the one the path
+// was listed by, so the server refuses it. The method's own text runs here
+// with a stand-in for the panel.
+test("app.js: the resolve's stage step names the top folder the path was listed by, also when a status arrives while the file is saved", async () => {
+  const text = appMethod("  async resolveConflict(path, mode) {") + "\n  }";
+  const requests = [];
+  const panel = {
+    state: { cwd: "/repo/sub", root: "/repo", selectedPath: null, rootUnknown: false },
+    currentCwd: "/repo/sub",
+    statusAbsPath(rel) {
+      return `${this.state.root}/${rel}`;
+    },
+    showCommitStatus() {},
+    async refresh() {},
+  };
+  const fetchStub = async (url, init = {}) => {
+    requests.push({ url: String(url), init });
+    if (String(url).startsWith("/api/files/content?")) {
+      return { ok: true, json: async () => ({ content: "x", mtimeMs: 1 }) };
+    }
+    if (url === "/api/files/content") {
+      // The status refresh lands while the save is on its way.
+      panel.state.root = "/repo/sub";
+      return { ok: true, json: async () => ({}) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  const make = new Function(
+    "fetch",
+    "window",
+    "formatGitError",
+    "gitTopBody",
+    "isGitTopChanged",
+    "notifyGitTopUnknown",
+    "GIT_TOP_UNKNOWN_NOTICE",
+    `return ({ ${text} }).resolveConflict;`,
+  );
+  const resolveConflict = make(
+    fetchStub,
+    { MergeConflicts: { resolveConflicts: () => ({ ok: true, content: "y" }) } },
+    (data, fallback) => fallback,
+    gitTopBody,
+    isGitTopChanged,
+    () => {},
+    "busy",
+  );
+  const result = await resolveConflict.call(panel, "a.txt", "ours");
+  expect(result).toEqual({ ok: true });
+  const read = requests[0];
+  expect(read.url).toBe("/api/files/content?path=%2Frepo%2Fa.txt");
+  const stage = requests.find((r) => r.url === "/api/git/resolve-stage");
+  expect(JSON.parse(stage.init.body)).toEqual({
+    cwd: "/repo/sub",
+    paths: ["a.txt"],
+    resolution: "ours",
+    gitTop: "/repo",
+  });
+});
+
+test("app.js: stage and unstage (stagePaths) send gitTop and refresh after the refusal", () => {
+  const m = appMethod("  async stagePaths(paths, unstage) {");
+  expect(m).toContain("body: JSON.stringify({ cwd, paths, ...gitTopBody(seenTop) }),");
+  expectTopReadFirst(m);
+  expect(m).toContain("formatGitError(data,");
+  expect(m).toContain("if (isGitTopChanged(data)) await this.refresh();");
+});
+
+test("app.js: stage and unstage of one file (toggleStage) send gitTop and refresh after the refusal", () => {
+  const m = appMethod("  async toggleStage(path, isCurrentlyStaged) {");
+  expect(m).toContain("...gitTopBody(seenTop),");
+  expectTopReadFirst(m);
+  expect(m).toContain("if (isGitTopChanged(data)) await this.refresh();");
+});
+
+test("app.js: discard sends gitTop and refreshes after the refusal", () => {
+  const m = appMethod("  async discardFile(file) {");
+  expect(m).toContain("...gitTopBody(seenTop),");
+  expectTopReadFirst(m);
+  expect(m).toContain('formatGitError(data, "Discard failed")');
+  expect(m).toContain("if (isGitTopChanged(data)) await this.refresh();");
+});
+
+test("app.js: the resolve's stage step sends gitTop and refreshes after the refusal", () => {
+  const m = appMethod("  async resolveConflict(path, mode) {");
+  expect(m).toContain('fetch("/api/git/resolve-stage"');
+  expect(m).toContain("...gitTopBody(seenTop),");
+  expectTopReadFirst(m);
+  expect(m).toContain("if (isGitTopChanged(stageData)) await this.refresh();");
+});
+
+test("app.js: the diff of a path sends gitTop and refreshes after the refusal", () => {
+  const m = appMethod("  async showPatchDiff(path) {");
+  expect(m).toContain('params.set("path", path);\n        withGitTopParam(params, seenTop);');
+  expectTopReadFirst(m);
+  expect(m).toContain("if (isGitTopChanged(data)) void this.refresh();");
+});
+
+test("app.js: the history of a path sends gitTop and refreshes after the refusal", () => {
+  const m = appMethod("  async showTimeline(path) {");
+  expect(m).toContain("withGitTopParam(params, seenTop);");
+  expect(m).toContain("if (isGitTopChanged(data)) void this.refresh();");
+  expectTopReadFirst(m);
+});
+
+test("app.js: no other place sends a path call without gitTop", () => {
+  const src = require("node:fs").readFileSync(
+    new URL("./app.js", import.meta.url),
+    "utf8",
+  );
+  for (const route of [
+    '"/api/git/stage"',
+    '"/api/git/unstage"',
+    '"/api/git/discard"',
+    '"/api/git/resolve-stage"',
+    "`/api/git/diff?",
+  ]) {
+    let at = src.indexOf(route);
+    expect(at).toBeGreaterThan(0);
+    while (at >= 0) {
+      const around = src.slice(at, at + 500);
+      expect(/gitTopBody\(|withGitTopParam\(|params\.toString\(\)/.test(around)).toBe(true);
+      at = src.indexOf(route, at + 1);
+    }
+  }
 });

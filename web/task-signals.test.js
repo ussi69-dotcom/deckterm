@@ -1,5 +1,7 @@
 import { test, expect } from "bun:test";
 import {
+  shouldFetchTasks,
+  followTaskChecks,
   computeTaskSignals,
   diffTaskTransitions,
   attentionSeq,
@@ -285,4 +287,79 @@ test("describeAttentionToast names the session and keeps the agent text as the b
   expect(
     describeAttentionToast({ kind: "info", title: "", body: "hi" }, {}),
   ).toEqual({ key: "attention:", kind: "info", title: "Notification", body: "hi" });
+});
+
+// -- Tasks freeze (audit 2026-12-11, R13): Tasks asks the server only while open
+
+test("shouldFetchTasks: the 15 s timer asks only while a Tasks surface is open on a visible page", () => {
+  const tick = { trigger: "tick", visible: true, unavailable: false };
+  expect(shouldFetchTasks({ ...tick, surfaceOpen: true })).toBe(true);
+  expect(shouldFetchTasks({ ...tick, surfaceOpen: false })).toBe(false);
+  expect(shouldFetchTasks({ ...tick, surfaceOpen: true, visible: false })).toBe(false);
+  expect(shouldFetchTasks({ ...tick, surfaceOpen: true, unavailable: true })).toBe(false);
+});
+
+test("shouldFetchTasks: loading or showing the page asks once with the panel closed, at most every 15 s", () => {
+  const shown = { trigger: "shown", visible: true, surfaceOpen: false, unavailable: false };
+  expect(shouldFetchTasks({ ...shown, now: 1000, lastFetchAt: null })).toBe(true);
+  expect(shouldFetchTasks({ ...shown, now: 10_000, lastFetchAt: 1000 })).toBe(false);
+  expect(shouldFetchTasks({ ...shown, now: 16_000, lastFetchAt: 1000 })).toBe(true);
+  expect(shouldFetchTasks({ ...shown, visible: false, now: 99_000, lastFetchAt: 1000 })).toBe(false);
+  expect(shouldFetchTasks({ ...shown, unavailable: true, now: 99_000, lastFetchAt: null })).toBe(false);
+  expect(shouldFetchTasks({ visible: true, surfaceOpen: true })).toBe(false);
+  expect(shouldFetchTasks()).toBe(false);
+});
+
+test("followTaskChecks follows one accepted check run until the task leaves checks-running", async () => {
+  const answers = [
+    [{ id: "t1", status: "checks-running" }],
+    [{ id: "t1", status: "checks-running" }],
+    [{ id: "t1", status: "needs-judge" }],
+  ];
+  let fetched = 0;
+  const waits = [];
+  const outcome = await followTaskChecks("t1", {
+    refresh: async () => answers[fetched++],
+    isWatching: () => true,
+    sleep: async (ms) => {
+      waits.push(ms);
+    },
+    intervalMs: 2000,
+  });
+  expect(outcome).toBe("settled");
+  expect(fetched).toBe(3);
+  expect(waits).toEqual([2000, 2000, 2000]);
+});
+
+test("followTaskChecks stops when the panel closes or the page is hidden, and gives up after maxMs", async () => {
+  let fetched = 0;
+  const running = async () => {
+    fetched += 1;
+    return [{ id: "t1", status: "checks-running" }];
+  };
+  const sleep = async () => {};
+  let watching = true;
+  const stopped = await followTaskChecks("t1", {
+    refresh: async () => {
+      watching = false;
+      return running();
+    },
+    isWatching: () => watching,
+    sleep,
+  });
+  expect(stopped).toBe("stopped");
+  expect(fetched).toBe(1);
+
+  fetched = 0;
+  expect(
+    await followTaskChecks("t1", { refresh: running, isWatching: () => true, sleep, intervalMs: 1000, maxMs: 3000 }),
+  ).toBe("timeout");
+  expect(fetched).toBe(3);
+
+  expect(
+    await followTaskChecks("gone", { refresh: running, isWatching: () => true, sleep }),
+  ).toBe("gone");
+  expect(
+    await followTaskChecks("t1", { refresh: async () => { throw new Error("offline"); }, isWatching: () => true, sleep }),
+  ).toBe("failed");
 });

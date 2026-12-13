@@ -1,6 +1,9 @@
 [Unit]
-# Holds the tmux server that owns every terminal session, in its own control
-# group.
+# Optional. Holds the tmux server that owns every terminal session, in its own
+# control group, as a user service. Not installed by default: copy it unchanged
+# to ~/.config/systemd/user/deckterm-tmux.service and follow "The tmux server
+# can run in its own unit" in deploy/README.md. %h is systemd's placeholder for
+# the home folder of the account that runs DeckTerm.
 #
 # Without this unit, tmux is started implicitly by the backend the first time a
 # terminal is created, which makes the server a child of deckterm.service. The
@@ -13,21 +16,20 @@
 # With the server in this unit, restarting deckterm.service leaves sessions
 # untouched. Stopping *this* unit is what ends them, which is the intent.
 Description=DeckTerm tmux server (terminal sessions)
-Documentation=file:///home/deploy/apps/deckterm/prod/current/deploy/README.md
-After=network.target
 
 [Service]
 # tmux daemonises itself, so the started client exits and systemd adopts the
 # surviving server as the main process.
 Type=forking
-User=deploy
-Group=deploy
-WorkingDirectory=/home/deploy/apps/deckterm/prod/current
+WorkingDirectory=%h/apps/deckterm/current
 
 # The same environment file the backend uses. The socket path is derived from
 # DECKTERM_STATE_DIR / HOME and TMUX_SESSION_NAMESPACE, so both sides must read
 # the same values or they end up on different sockets — see below.
-EnvironmentFile=/home/deploy/apps/deckterm/shared/prod.env
+EnvironmentFile=%h/apps/deckterm/shared/.env
+# The same PATH as deckterm.service, so both find the same tmux binary: a tmux
+# client cannot talk to a server of another version.
+Environment=PATH=%h/.local/bin:%h/.bun/bin:/usr/local/bin:/usr/bin:/bin
 
 # Do NOT replace this with a literal `tmux -S /path/... start-server`.
 #
@@ -42,8 +44,8 @@ EnvironmentFile=/home/deploy/apps/deckterm/shared/prod.env
 # `exit-empty off` in a single tmux invocation. That flag is load-bearing: tmux
 # defaults exit-empty to on, so a server started before any session exists would
 # otherwise exit immediately.
-ExecStart=/home/deploy/.bun/bin/bun run backend/tmux-server-launch.ts
-ExecStop=/home/deploy/.bun/bin/bun run backend/tmux-server-launch.ts --kill
+ExecStart=%h/.bun/bin/bun run backend/tmux-server-launch.ts
+ExecStop=%h/.bun/bin/bun run backend/tmux-server-launch.ts --kill
 
 Restart=on-failure
 RestartSec=3
@@ -53,4 +55,4 @@ TimeoutStopSec=30
 # operator saying "end the sessions", and the shells must go with it.
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

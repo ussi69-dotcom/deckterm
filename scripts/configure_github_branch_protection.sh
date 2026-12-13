@@ -19,7 +19,7 @@ apply_protection() {
 {
   "required_status_checks": {
     "strict": true,
-    "contexts": ["unit", "smoke-e2e"]
+    "contexts": ["unit", "smoke-e2e", "isolation-e2e"]
   },
   "enforce_admins": false,
   "required_pull_request_reviews": {

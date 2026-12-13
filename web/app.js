@@ -119,9 +119,6 @@ const FONT_METRIC_WAIT_MS = 350;
 const DESKTOP_MAX_TERMINAL_COLS = 240;
 const DESKTOP_MAX_TERMINAL_ROWS = 60;
 const DIRECTORY_DRAFT_LOCK_MS = 800;
-// /api/terminals telemetry poll cadence (see startTelemetryRefreshLoop).
-const TELEMETRY_VISIBLE_POLL_MS = 5000;
-const TELEMETRY_HIDDEN_POLL_MS = 30000;
 // Quick-open (Ctrl+P) file-tree cache TTL — the git branch cache never
 // expires (branch switches invalidate it explicitly), but the tree fetch
 // walks the live filesystem, so it is re-fetched after this window.
@@ -143,10 +140,13 @@ const TILE_CONFIG = {
   ANIMATION_MS: 200,
 };
 
+// Picked by a running group index, so the list keeps its seven slots and
+// every group keeps its colour; the third slot held amber (amber means only
+// "needs you") and now holds violet, a colour no other group slot uses.
 const GROUP_COLORS = [
   "#58a6ff",
   "#3fb950",
-  "#d29922",
+  "#39c5cf",
   "#bc8cff",
   "#f778ba",
   "#79c0ff",
@@ -181,15 +181,18 @@ const TerminalColors =
       ports: 3,
       worktree: 4,
     };
+    // The same ten slots as web/terminal-colors.js: the slots that held
+    // amber and orange hold violet and light blue, so other folders keep
+    // their colour.
     const palette = [
       "#58a6ff",
       "#3fb950",
-      "#d29922",
+      "#a371f7",
       "#bc8cff",
       "#f778ba",
       "#79c0ff",
       "#7ee787",
-      "#ffa657",
+      "#79c0ff",
       "#ff7b72",
       "#a371f7",
     ];
@@ -535,6 +538,16 @@ const ACTION_BUTTON_CONFIG = Object.freeze({
     desktopTone: "secondary",
     description: describeFeature("copy"),
   }),
+  // Company sign-in only (getToolsSheetActionIds adds it when the server
+  // reports it); never pinnable.
+  "sign-out": Object.freeze({
+    label: "Sign out",
+    icon: "log-out",
+    action: "sign-out",
+    toolsId: "tools-sheet-sign-out",
+    desktopTone: "secondary",
+    description: describeFeature("sign-out"),
+  }),
   more: Object.freeze({
     label: "More",
     icon: "ellipsis",
@@ -570,6 +583,10 @@ class ReconnectingWebSocket {
     this.reconnectGeneration = 0;
     this.openedOnce = false;
     this.awaitingReconnectReady = false;
+    // Set when the server closed the socket with 1012 ("server restarting",
+    // its graceful stop): when that happened and how many quick tries since.
+    this.restartSince = null;
+    this.restartTries = 0;
     // Input typed while the transport is connecting/reconnecting is held here
     // (bounded: 8 KB / 15 s) and flushed in order once the connection is
     // ready, instead of being silently dropped. Never replayed after an
@@ -583,6 +600,11 @@ class ReconnectingWebSocket {
       ReconnectingWebSocket.wantsScrollPosition(url) && window.ScrollIndicator
         ? window.ScrollIndicator.createScrollPositionState()
         : null;
+    // M8b: at most one "why was it refused?" question per failed series
+    // (reconnect-classify.js); an open connection or Retry starts a new one.
+    this.refusalCheck =
+      window.ReconnectClassify?.createRefusalCheckGate?.() || null;
+    this.refusal = null;
     this.connect();
   }
 
@@ -611,9 +633,16 @@ class ReconnectingWebSocket {
 
     const socket = new WebSocket(this.url);
     this.ws = socket;
+    // Company sign-in: a connect that never opened is told apart from a
+    // dropped connection when the socket closes (classifySocketClose).
+    let socketOpened = false;
 
     socket.onopen = () => {
       if (!this.isCurrentSocket(socket)) return;
+      socketOpened = true;
+      this.refusalCheck?.reset();
+      this.restartSince = null;
+      this.restartTries = 0;
       this.startHeartbeat(socket);
       // A new transport may restart the server's scroll-position sequence.
       this.scrollState?.resetSequence();
@@ -692,6 +721,24 @@ class ReconnectingWebSocket {
           this.callbacks.onStatusChange("dead");
           return;
         }
+        if (data.type === "terminal_ended") {
+          // Someone else ended this session (`by`: an administrator or
+          // another person); the server closes the socket right after this.
+          window.ToastService?.show?.({
+            key: "terminal-ended-by-someone-else",
+            kind: "warning",
+            title:
+              data.by === "administrator"
+                ? "An administrator ended this session."
+                : "Another person ended this session.",
+          });
+          this.intentionallyClosed = true;
+          this.awaitingReconnectReady = false;
+          this.discardQueuedInput({ notify: true });
+          this.stopHeartbeat(socket);
+          this.callbacks.onStatusChange("dead");
+          return;
+        }
         if (data.type === "session_handoff") {
           this.intentionallyClosed = true;
           this.awaitingReconnectReady = false;
@@ -704,17 +751,86 @@ class ReconnectingWebSocket {
       } catch {}
       this.callbacks.onMessage(e.data);
     };
-    socket.onclose = () => {
+    socket.onclose = (event) => {
       if (socket !== this.ws) return;
       this.awaitingReconnectReady = false;
       this.stopHeartbeat(socket);
-      if (!this.intentionallyClosed) this.scheduleReconnect(socket);
+      if (this.intentionallyClosed) return;
+      // Graceful stop: the server is restarting. Reconnect at once, then
+      // quickly while the new server starts (scheduleReconnect), without
+      // using up the retry budget meant for real outages.
+      if (window.ReconnectClassify?.isServerRestartClose?.(event?.code)) {
+        this.restartSince = Date.now();
+        this.restartTries = 0;
+        this.retryCount = 0;
+        this.scheduleReconnect(socket);
+        return;
+      }
+      // Company sign-in (design 5.4): 4401 means the sign-in session ended;
+      // a failed connect (1006) asks /api/auth/me once before deciding.
+      const decision =
+        window.ReconnectClassify?.classifySocketClose?.({
+          code: event?.code,
+          opened: socketOpened,
+          companySignIn: Boolean(this.callbacks.isCompanySignIn?.()),
+        }) || "retry";
+      if (decision === "signin") {
+        this.stopForSignIn();
+        return;
+      }
+      if (decision === "probe") {
+        void this.probeSignIn(socket);
+        return;
+      }
+      this.scheduleReconnect(socket);
     };
     socket.onerror = () => {};
   }
 
   isCurrentSocket(socket) {
     return Boolean(socket && socket === this.ws && !this.intentionallyClosed);
+  }
+
+  // The sign-in session ended: no reconnect loop. The terminal keeps running
+  // on the server; signing in again re-attaches it.
+  stopForSignIn() {
+    this.intentionallyClosed = true;
+    this.awaitingReconnectReady = false;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    this.discardQueuedInput({ notify: true });
+    this.stopHeartbeat();
+    this.callbacks.onStatusChange("signin_required");
+  }
+
+  // One GET /api/auth/me after a failed connect in company sign-in mode: 401
+  // stops with "Sign in again", any other outcome is the normal reconnect.
+  async probeSignIn(socket) {
+    const generation = this.reconnectGeneration;
+    let authMeStatus = 0;
+    try {
+      const res = await fetch("/api/auth/me", { credentials: "same-origin" });
+      authMeStatus = res.status;
+    } catch {
+      authMeStatus = 0;
+    }
+    if (
+      !this.isCurrentSocket(socket) ||
+      generation !== this.reconnectGeneration
+    )
+      return;
+    const outcome =
+      window.ReconnectClassify?.classifySocketClose?.({
+        code: 1006,
+        opened: false,
+        companySignIn: true,
+        authMeStatus,
+      }) || "retry";
+    if (outcome === "signin") {
+      this.stopForSignIn();
+      return;
+    }
+    this.scheduleReconnect(socket);
   }
 
   scheduleReconnect(socket = this.ws) {
@@ -732,6 +848,34 @@ class ReconnectingWebSocket {
       );
       return;
     }
+    // After a "server restarting" close: quick, steady tries for a while,
+    // outside the normal backoff and retry budget (reconnect-classify.js).
+    const restartDelay =
+      this.restartSince === null
+        ? null
+        : (window.ReconnectClassify?.restartReconnectDelay?.({
+            tries: this.restartTries,
+            sinceMs: Date.now() - this.restartSince,
+          }) ?? null);
+    if (restartDelay !== null) {
+      this.restartTries++;
+      this.callbacks.onStatusChange("reconnecting", {
+        attempt: 1,
+        maxRetries: this.maxRetries,
+        delay: restartDelay,
+        restarting: true,
+      });
+      this.reconnectTimer = setTimeout(() => {
+        if (
+          this.isCurrentSocket(socket) &&
+          generation === this.reconnectGeneration &&
+          (this.callbacks.getReconnectBehavior?.() || "auto") === "auto"
+        )
+          this.connect();
+      }, restartDelay);
+      return;
+    }
+    this.restartSince = null;
     if (this.retryCount >= this.maxRetries) {
       this.awaitingReconnectReady = false;
       this.discardQueuedInput({ notify: true });
@@ -784,6 +928,20 @@ class ReconnectingWebSocket {
           this.callbacks.onStatusChange("setup_required");
           return;
         }
+        // M8b: the server said why it refuses the upgrade. Sign-in ended
+        // (company sign-in) stops with "Sign in again"; any other refusal
+        // stops with its sentence instead of trying again.
+        if (outcome === "signin") {
+          this.stopForSignIn();
+          return;
+        }
+        if (outcome === "refused") {
+          this.intentionallyClosed = true;
+          this.awaitingReconnectReady = false;
+          this.discardQueuedInput({ notify: true });
+          this.callbacks.onStatusChange("refused", this.refusal);
+          return;
+        }
         // Genuinely transient — continue reconnecting.
         this.callbacks.onStatusChange("reconnecting", {
           attempt: this.retryCount,
@@ -820,6 +978,22 @@ class ReconnectingWebSocket {
   }
 
   async classifyReconnect() {
+    // M8b: once per failed series, ask the server why first (the upgrade's
+    // own checks, answered as JSON). A clear answer decides; no answer or
+    // "it would be accepted now" falls through to the probes below.
+    this.refusal = null;
+    const classify = window.ReconnectClassify;
+    if (classify?.askWhyRefused && this.refusalCheck?.take()) {
+      const answer = await classify.askWhyRefused(fetch, this.url);
+      const outcome = classify.classifyRefusalCheck({
+        ...answer,
+        companySignIn: Boolean(this.callbacks.isCompanySignIn?.()),
+      });
+      if (outcome !== "retry") {
+        if (outcome === "refused") this.refusal = answer;
+        return outcome;
+      }
+    }
     let catalogOk = false;
     let catalogStatus = 0;
     let terminalInCatalog = false;
@@ -885,6 +1059,9 @@ class ReconnectingWebSocket {
   // queued, false when it was refused (closed or ended terminal).
   sendInput(data) {
     if (typeof data !== "string" || !data) return false;
+    // Sent or queued: the page's session-list refresh follows a submitted
+    // line more closely than plain output (web/telemetry-refresh.js).
+    this.callbacks.onInput?.(data);
     const queue = this.inputQueue;
     const canSendNow =
       this.ws?.readyState === WebSocket.OPEN &&
@@ -1005,6 +1182,7 @@ class ReconnectingWebSocket {
 
   retry() {
     this.retryCount = 0;
+    this.refusalCheck?.reset();
     this.intentionallyClosed = false;
     this.awaitingReconnectReady = false;
     this.connect();
@@ -1864,7 +2042,9 @@ class TileManager {
     newTile.updatePosition();
   }
 
-  // Handle tile resize with push neighbors
+  // Handle tile resize with push neighbors. Each neighbour is pushed by the
+  // side it touches, measured from the tile's bounds before this step
+  // (TerminalSizing.planTileResize).
   handleTileResize(tile, newBounds, edge) {
     const containerRect = this.container.getBoundingClientRect();
     const safeWidth = Math.max(containerRect.width, 1);
@@ -1873,162 +2053,28 @@ class TileManager {
     const minH = (TILE_CONFIG.MIN_HEIGHT / safeHeight) * 100;
     const normalizedNewBounds = this.normalizeBounds(newBounds);
 
-    // Find neighbors that would be affected
-    const neighbors = this.findNeighbors(tile, edge);
-
-    // Calculate how much we need to push
-    let canResize = true;
-
-    for (const neighbor of neighbors) {
-      const pushAmount = this.calculatePushAmount(
-        tile,
-        neighbor,
-        normalizedNewBounds,
-        edge,
-      );
-
-      if (pushAmount !== 0) {
-        const newNeighborBounds = this.applyPush(neighbor, pushAmount, edge);
-
-        // Check if neighbor can be pushed (min size constraint)
-        if (newNeighborBounds.width < minW || newNeighborBounds.height < minH) {
-          // Try to push neighbor's neighbors recursively
-          const canPushFurther = this.tryPushChain(
-            neighbor,
-            pushAmount,
-            edge,
-            minW,
-            minH,
-          );
-          if (!canPushFurther) {
-            canResize = false;
-            break;
-          }
-        }
-      }
-    }
-
-    if (canResize) {
-      // Apply the resize
-      tile.bounds = { ...normalizedNewBounds };
-
-      // Push all affected neighbors
-      for (const neighbor of neighbors) {
-        const pushAmount = this.calculatePushAmount(
-          tile,
-          neighbor,
-          normalizedNewBounds,
-          edge,
-        );
-        if (pushAmount !== 0) {
-          this.pushTile(neighbor, pushAmount, edge);
-        }
-      }
-
-      // Update all tile positions
-      this.normalizeWorkspaceTiles(tile.workspaceId);
-    }
-  }
-
-  findNeighbors(tile, edge) {
-    const neighbors = [];
-    const tolerance = 2; // percentage tolerance for adjacency
-
-    this.tiles.forEach((other) => {
-      if (other === tile) return;
-      if (other.workspaceId !== tile.workspaceId) return;
-
-      // Check adjacency based on edge being resized
-      if (
-        edge.includes("right") &&
-        Math.abs(other.bounds.x - (tile.bounds.x + tile.bounds.width)) <
-          tolerance
-      ) {
-        if (this.overlapsVertically(tile, other)) neighbors.push(other);
-      }
-      if (
-        edge.includes("left") &&
-        Math.abs(other.bounds.x + other.bounds.width - tile.bounds.x) <
-          tolerance
-      ) {
-        if (this.overlapsVertically(tile, other)) neighbors.push(other);
-      }
-      if (
-        edge.includes("bottom") &&
-        Math.abs(other.bounds.y - (tile.bounds.y + tile.bounds.height)) <
-          tolerance
-      ) {
-        if (this.overlapsHorizontally(tile, other)) neighbors.push(other);
-      }
-      if (
-        edge.includes("top") &&
-        Math.abs(other.bounds.y + other.bounds.height - tile.bounds.y) <
-          tolerance
-      ) {
-        if (this.overlapsHorizontally(tile, other)) neighbors.push(other);
-      }
+    const others = this.getWorkspaceTiles(tile.workspaceId).filter(
+      (other) => other !== tile,
+    );
+    const plan = window.TerminalSizing?.planTileResize?.({
+      bounds: tile.bounds,
+      newBounds: normalizedNewBounds,
+      edge,
+      others: others.map((other) => other.bounds),
+      minWidth: minW,
+      minHeight: minH,
     });
+    // null: a neighbour would get smaller than the minimum size.
+    if (!plan) return;
 
-    return neighbors;
-  }
-
-  overlapsVertically(a, b) {
-    return !(
-      a.bounds.y + a.bounds.height <= b.bounds.y ||
-      b.bounds.y + b.bounds.height <= a.bounds.y
-    );
-  }
-
-  overlapsHorizontally(a, b) {
-    return !(
-      a.bounds.x + a.bounds.width <= b.bounds.x ||
-      b.bounds.x + b.bounds.width <= a.bounds.x
-    );
-  }
-
-  calculatePushAmount(tile, neighbor, newBounds, edge) {
-    if (edge.includes("right")) {
-      return newBounds.x + newBounds.width - neighbor.bounds.x;
-    }
-    if (edge.includes("left")) {
-      return tile.bounds.x - newBounds.x;
-    }
-    if (edge.includes("bottom")) {
-      return newBounds.y + newBounds.height - neighbor.bounds.y;
-    }
-    if (edge.includes("top")) {
-      return tile.bounds.y - newBounds.y;
-    }
-    return 0;
-  }
-
-  applyPush(tile, amount, edge) {
-    const newBounds = { ...tile.bounds };
-
-    if (edge.includes("right")) {
-      newBounds.x += amount;
-      newBounds.width -= amount;
-    } else if (edge.includes("left")) {
-      newBounds.width -= amount;
-    } else if (edge.includes("bottom")) {
-      newBounds.y += amount;
-      newBounds.height -= amount;
-    } else if (edge.includes("top")) {
-      newBounds.height -= amount;
+    // Apply the resize and push the affected neighbors
+    tile.bounds = { ...normalizedNewBounds };
+    for (const { index, bounds } of plan.pushes) {
+      others[index].bounds = this.normalizeBounds(bounds);
     }
 
-    return newBounds;
-  }
-
-  pushTile(tile, amount, edge) {
-    const newBounds = this.applyPush(tile, amount, edge);
-    tile.bounds = this.normalizeBounds(newBounds);
-  }
-
-  tryPushChain(tile, amount, edge, minW, minH) {
-    // Simplified: just check if there's room
-    const newBounds = this.applyPush(tile, amount, edge);
-    return newBounds.width >= minW && newBounds.height >= minH;
+    // Update all tile positions
+    this.normalizeWorkspaceTiles(tile.workspaceId);
   }
 
   // Remove a tile
@@ -2907,6 +2953,8 @@ class ClipboardManager {
     this.pendingCopy = null;
     this.lastToastTime = 0;
     this.toastDebounceMs = 2000; // 2 seconds
+    // The notice on screen stays until closed or replaced ("Uploading image…").
+    this.stickyToastShown = false;
     // Seed with the schema default for terminal.autoCopy; the settings runtime
     // applies the canonical (and migrated) value once the store resolves. No
     // legacy localStorage read here — the migration owns that.
@@ -2915,6 +2963,12 @@ class ClipboardManager {
         window.SettingsSchema.SETTINGS_SCHEMA,
       ) || {};
     this.autoCopyEnabled = Boolean(defaults["terminal.autoCopy"]);
+    // terminal.programCopy: may a program's OSC 52 copy reach the clipboard
+    // (web/terminal-clipboard.js has the rules). Seeded from the schema
+    // default; without the schema it stays off.
+    this.programCopyEnabled = Boolean(defaults["terminal.programCopy"]);
+    this.terminalCopyGate =
+      window.TerminalClipboard?.createTerminalCopyGate?.() || null;
     this.selectionDebounceTimer = null;
     this.init();
   }
@@ -2973,46 +3027,55 @@ class ClipboardManager {
     document.getElementById("app").appendChild(this.panel);
   }
 
-  // Handle OSC52 from terminal
-  handleOsc52(data) {
-    // Parse: c;<base64>
-    const parts = data.split(";");
-    if (parts.length < 2) return;
+  // OSC 52 from a terminal: a program asks to put text on the clipboard
+  // (registered per terminal in createXtermInstance). What a program prints
+  // is untrusted, so web/terminal-clipboard.js decides: only the terminal the
+  // person is looking at, not a reconnect replay, at most one copy a second
+  // and 200 KB, never a read request, and only while terminal.programCopy is
+  // on. Nothing here ever writes back to the terminal. Without the rules
+  // module nothing is copied.
+  handleTerminalCopy(terminalId, data) {
+    const gate = this.terminalCopyGate;
+    if (!gate) return;
+    const manager = this.manager;
+    const term = manager?.terminals?.get?.(terminalId) || null;
+    const decision = gate.decide({
+      terminalId,
+      data,
+      label: term ? manager.formatCwdLabel(term.cwd || "") : "",
+      enabled: this.programCopyEnabled,
+      focusedTerminalId: manager?.getActiveVisibleTerminalId?.() ?? null,
+      replaying: Boolean(term?.clipboardReplaying),
+    });
+    if (decision.action !== "write") {
+      if (decision.notice) window.ToastService?.show(decision.notice);
+      return;
+    }
+    void this.copyTerminalText(decision);
+  }
 
-    const base64Data = parts.slice(1).join(";");
-
+  // A copy the rules took: history, clipboard, and one notice that names the
+  // terminal and the count (always shown, not debounced: copies are already
+  // at most one a second).
+  async copyTerminalText({ text, chars, label, notice }) {
+    this.addToHistory(text);
     try {
-      // UTF-8 safe base64 decode - CRITICAL: Don't use atob() directly!
-      const bytes = Uint8Array.from(atob(base64Data), (c) => c.charCodeAt(0));
-      const text = new TextDecoder("utf-8").decode(bytes);
-
-      // Size limit check
-      if (text.length > this.maxItemSize) {
-        this.showToast("Too large for the clipboard", "download", text);
-        return;
-      }
-
-      // Try clipboard API
-      this.copyToClipboardOsc52(text);
-    } catch (e) {
-      console.error("OSC52 decode error:", e);
+      await navigator.clipboard.writeText(text);
+      this.stickyToastShown = false;
+      window.ToastService?.show({ ...notice, className: "clipboard-toast" });
+    } catch (err) {
+      // The browser refuses a write without the page's focus: one click on
+      // the notice's Copy takes it.
+      console.warn("Clipboard API failed, showing fallback:", err);
+      this.pendingCopy = text;
+      const pending = window.TerminalClipboard.pendingNotice(label, chars);
+      this.showToast(pending.title, "pending", text);
     }
   }
 
-  // Separate method for OSC52 to show different message
-  async copyToClipboardOsc52(text) {
-    // Add to history first
-    this.addToHistory(text);
-
-    try {
-      await navigator.clipboard.writeText(text);
-      // Non-blocking notification for OSC52
-      this.showToast("Clipboard updated by terminal", "success");
-    } catch (err) {
-      console.warn("Clipboard API failed, showing fallback:", err);
-      this.pendingCopy = text;
-      this.showToast("Click to copy", "pending", text);
-    }
+  // Side effect for terminal.programCopy. `enabled` is already a bool.
+  applyProgramCopy(enabled) {
+    this.programCopyEnabled = Boolean(enabled);
   }
 
   async copyToClipboard(text) {
@@ -3094,8 +3157,17 @@ class ClipboardManager {
   showToast(message, type, data = null, { timeoutMs } = {}) {
     const now = Date.now();
 
-    // Debounce success toasts (2 second cooldown)
-    if (type === "success" && now - this.lastToastTime < this.toastDebounceMs) {
+    // Debounce success toasts (2 second cooldown), but never the one that
+    // replaces a notice that stays until closed.
+    if (
+      window.ToastService?.shouldDropRepeatedNotice?.({
+        type,
+        now,
+        lastShownAt: this.lastToastTime,
+        cooldownMs: this.toastDebounceMs,
+        replacesSticky: this.stickyToastShown,
+      })
+    ) {
       return; // Skip toast, too soon
     }
 
@@ -3131,6 +3203,7 @@ class ClipboardManager {
       }
     }
 
+    this.stickyToastShown = timeoutMs === null;
     window.ToastService?.show({
       key: "clipboard",
       className: "clipboard-toast",
@@ -3147,6 +3220,7 @@ class ClipboardManager {
   }
 
   hideToast() {
+    this.stickyToastShown = false;
     window.ToastService?.dismiss("clipboard");
   }
 
@@ -3380,8 +3454,17 @@ class ClipboardManager {
       });
 
       if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.error || "Upload failed");
+        // A refusal in plain words (web/access-denied.js); a 401 may come
+        // as plain text, so the body is read leniently.
+        const body = await response.json().catch(() => null);
+        throw new Error(
+          window.AccessDenied?.refusalText?.(body, {
+            status: response.status,
+            fallback: "Upload failed",
+          }) ||
+            body?.error ||
+            "Upload failed",
+        );
       }
 
       const result = await response.json();
@@ -4029,6 +4112,7 @@ class GitManager {
   async switchBranch(branch) {
     if (branch === this.state.branches.current) return;
 
+    let status = 0;
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const res = await fetch("/api/git/checkout", {
@@ -4036,11 +4120,18 @@ class GitManager {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ cwd, branch }),
       });
+      status = res.status;
 
       const data = await res.json();
 
       if (data.error) {
-        alert(formatGitCheckoutError(data));
+        window.terminalManager?.showRefusalNotice?.({
+          key: "git-checkout",
+          title: "Couldn't switch branch",
+          status,
+          payload: data,
+          message: formatGitCheckoutError(data),
+        });
         return;
       }
 
@@ -4049,7 +4140,13 @@ class GitManager {
       this.toggleBranches(); // Hide branch list
     } catch (err) {
       console.error("Switch branch error:", err);
-      alert("Failed to switch branch");
+      window.terminalManager?.showRefusalNotice?.({
+        key: "git-checkout",
+        title: "Couldn't switch branch",
+        status,
+        message: "The server's answer could not be read.",
+        retry: () => this.switchBranch(branch),
+      });
     }
   }
 
@@ -4159,6 +4256,14 @@ class GitManager {
             (r) => r.json(),
           );
       if (stale()) return;
+      // Status paths are relative to the repository's top folder git named,
+      // also when the path calls cannot start there; see statusAbsPath().
+      this.state.root = gitStatusTop(statusData);
+      // The server could not tell where the path calls belong: no file place
+      // is built from a guessed folder until a status without the flag.
+      this.state.rootUnknown = gitStatusRootUnknown(statusData);
+      // The file history asks only once the status of this folder is known.
+      this.state.statusCwd = cwd;
 
       if (statusData.error) {
         this.renderStatusFailure(statusData, cwd);
@@ -4246,7 +4351,11 @@ class GitManager {
   // must not linger, and the branch slot stays empty instead of "not …".
   renderStatusFailure(statusData, cwd) {
     const notRepository = isNotRepositoryStatus(statusData);
-    this.state.error = statusData.error;
+    // The IDE source-control view shows this line as it is, so it is the
+    // same plain sentence the classic panel shows, never a raw code.
+    this.state.error = notRepository
+      ? statusData.error
+      : formatGitError(statusData, statusData.error || "Git status failed");
     this.state.notRepository = notRepository;
     this.state.files = { merge: [], staged: [], changes: [], untracked: [] };
     this.state.commits = [];
@@ -4270,7 +4379,7 @@ class GitManager {
     this._mergeView = null;
     this.panel.querySelector("#git-files").innerHTML = notRepository
       ? notRepositoryStateHtml(cwd, (t) => this.escapeHtml(t))
-      : `<p class="error">${this.escapeHtml(formatGitError(statusData, statusData.error))}</p>`;
+      : `<p class="error">${this.escapeHtml(this.state.error)}</p>`;
     window.lucide?.createIcons?.();
     window.terminalManager?.scmView?.render?.();
   }
@@ -4485,13 +4594,9 @@ class GitManager {
         }
 
         if (action?.classList.contains("git-file-open")) {
-          const cwd = (this.state.cwd || this.currentCwd || "").replace(
-            /\/$/,
-            "",
-          );
-          window.terminalManager?.openFileInEditor?.(
-            `${cwd}/${el.dataset.path}`,
-          );
+          const abs = this.statusAbsPath(el.dataset.path);
+          if (!abs) notifyGitTopUnknown();
+          else window.terminalManager?.openFileInEditor?.(abs);
           return;
         }
 
@@ -4560,7 +4665,11 @@ class GitManager {
     // Pull only makes sense with an upstream; Push without one publishes the
     // branch (-u origin <branch>), VS Code-style. The inline buttons and the
     // overflow menu items carry the same data-git-op.
-    for (const action of gitSyncActions(sync)) {
+    // Per-user isolation (slice I12): Pull, Push and Fetch disabled with the
+    // plain sentence as their hint when the status lists network git.
+    const networkUnavailable =
+      window.AccessDenied?.describeUnavailableSurface?.("git")?.text || "";
+    for (const action of gitSyncActions(sync, { networkUnavailable })) {
       this.panel
         .querySelectorAll(`[data-git-op="${action.op}"]`)
         .forEach((btn) => {
@@ -4579,6 +4688,14 @@ class GitManager {
   async syncAction(op) {
     const btn = this.panel.querySelector(`#git-${op}-btn`);
     if (btn?.disabled) return;
+    if (op !== "stash") {
+      const unavailable =
+        window.AccessDenied?.describeUnavailableSurface?.("git")?.text;
+      if (unavailable) {
+        this.showCommitStatus(unavailable, "error");
+        return;
+      }
+    }
     const menuItem = this.panel.querySelector(
       `.git-overflow-item[data-git-op="${op}"]`,
     );
@@ -4704,12 +4821,15 @@ class GitManager {
   }
 
   async stagePaths(paths, unstage) {
+    // The top folder of the status this path was listed by, read here before
+    // any wait: a status that arrives meanwhile must not change it (gitTopBody).
+    const seenTop = this.state.root;
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const res = await fetch(unstage ? "/api/git/unstage" : "/api/git/stage", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cwd, paths }),
+        body: JSON.stringify({ cwd, paths, ...gitTopBody(seenTop) }),
       });
       const data = await res.json();
       if (data.error) {
@@ -4717,6 +4837,7 @@ class GitManager {
           formatGitError(data, unstage ? "Unstage failed" : "Stage failed"),
           "error",
         );
+        if (isGitTopChanged(data)) await this.refresh();
         return;
       }
       await this.refresh();
@@ -4726,6 +4847,9 @@ class GitManager {
   }
 
   async discardFile(file) {
+    // The top folder of the status this path was listed by, read here before
+    // any wait: a status that arrives meanwhile must not change it (gitTopBody).
+    const seenTop = this.state.root;
     const untracked = statusLetter(file) === "U";
     const question = untracked
       ? `Delete untracked file ${file.path}?`
@@ -4741,11 +4865,17 @@ class GitManager {
       const res = await fetch("/api/git/discard", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cwd, paths: [file.path], confirm: true }),
+        body: JSON.stringify({
+          cwd,
+          paths: [file.path],
+          confirm: true,
+          ...gitTopBody(seenTop),
+        }),
       });
       const data = await res.json();
       if (data.error) {
         this.showCommitStatus(formatGitError(data, "Discard failed"), "error");
+        if (isGitTopChanged(data)) await this.refresh();
         return;
       }
       if (this.state.selectedPath === file.path) {
@@ -4766,9 +4896,15 @@ class GitManager {
   // POST /api/git/resolve-stage (writes the explicit merge.resolve audit row).
   // mode: "ours" | "theirs" | "both". Returns { ok, error? }; never throws.
   async resolveConflict(path, mode) {
+    // The top folder of the status this path was listed by, read here before
+    // any wait: a status that arrives meanwhile must not change it (gitTopBody).
+    const seenTop = this.state.root;
     const cwd = this.state.cwd || this.currentCwd;
-    const absCwd = (cwd || "").replace(/\/$/, "");
-    const abs = `${absCwd}/${path}`;
+    const abs = this.statusAbsPath(path);
+    if (!abs) {
+      notifyGitTopUnknown();
+      return { ok: false, error: GIT_TOP_UNKNOWN_NOTICE };
+    }
     try {
       const getRes = await fetch(
         `/api/files/content?path=${encodeURIComponent(abs)}`,
@@ -4814,7 +4950,12 @@ class GitManager {
       const stageRes = await fetch("/api/git/resolve-stage", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cwd, paths: [path], resolution: mode }),
+        body: JSON.stringify({
+          cwd,
+          paths: [path],
+          resolution: mode,
+          ...gitTopBody(seenTop),
+        }),
       });
       const stageData = await stageRes.json().catch(() => ({}));
       if (!stageRes.ok) {
@@ -4822,6 +4963,7 @@ class GitManager {
           formatGitError(stageData, "Resolved file saved, but staging failed"),
           "error",
         );
+        if (isGitTopChanged(stageData)) await this.refresh();
         return { ok: false, error: stageData?.error };
       }
 
@@ -4975,12 +5117,16 @@ class GitManager {
 
   // Legacy unified-patch rendering (diff2html / plain text) — fallback path.
   async showPatchDiff(path) {
+    // The top folder of the status this path was listed by, read here before
+    // any wait: a status that arrives meanwhile must not change it (gitTopBody).
+    const seenTop = this.state.root;
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const mode = this.state.diffMode || "working";
       const params = new URLSearchParams({ cwd });
       if (path) {
         params.set("path", path);
+        withGitTopParam(params, seenTop);
       }
       if (mode === "staged") {
         params.set("staged", "1");
@@ -4992,8 +5138,11 @@ class GitManager {
       const data = await res.json();
 
       if (data.error) {
+        // formatGitError adds the server's reason (a refused path call says
+        // why in `message`), which the bare `error` would leave out.
         this.panel.querySelector("#git-diff").innerHTML =
-          `<p class="error">${this.escapeHtml(data.error)}</p>`;
+          `<p class="error">${this.escapeHtml(formatGitError(data, "Git diff failed"))}</p>`;
+        if (isGitTopChanged(data)) void this.refresh();
         return;
       }
 
@@ -5005,6 +5154,20 @@ class GitManager {
     }
   }
 
+  // The file path of a path the status listed: joined to the repository's
+  // top folder git named, which git status paths are relative to
+  // (gitTopFilePath in git-scm.js), or to the panel's folder when that top is
+  // not known. The file routes decide whether the person may open it. null
+  // when the status could not tell the top folder (rootUnknown): no guess.
+  statusAbsPath(relPath) {
+    if (this.state.rootUnknown) return null;
+    return gitTopFilePath(
+      this.state.cwd || this.currentCwd || "",
+      relPath,
+      this.state.root,
+    );
+  }
+
   // Resolves a diffSources() descriptor to document text. null = unreadable
   // (binary, too large) → caller falls back to the patch view. A git-show 404
   // means "file absent at that ref" (new file) and maps to "".
@@ -5012,7 +5175,11 @@ class GitManager {
     const cwd = this.state.cwd || this.currentCwd;
     if (source.kind === "empty") return "";
     if (source.kind === "worktree") {
-      const abs = `${cwd.replace(/\/$/, "")}/${relPath}`;
+      const abs = this.statusAbsPath(relPath);
+      if (!abs) {
+        notifyGitTopUnknown();
+        return null;
+      }
       const res = await fetch(
         `/api/files/content?path=${encodeURIComponent(abs)}`,
       );
@@ -5107,6 +5274,9 @@ class GitManager {
   // the user diff any revision against its previous revision (root commit ->
   // empty tree). Reuses renderMergeDiff for the diff itself.
   async showTimeline(path) {
+    // The top folder of the status this path was listed by, read here before
+    // any wait: a status that arrives meanwhile must not change it (gitTopBody).
+    const seenTop = this.state.root;
     const container = this.panel.querySelector("#git-timeline");
     if (!container) return;
     const resolvedPath = path || this.state.selectedPath;
@@ -5119,14 +5289,24 @@ class GitManager {
       return;
     }
 
+    // The status could not tell the top folder: say so in place, ask nothing.
+    if (this.state.rootUnknown) {
+      this.state.timelineEntries = [];
+      this.state.timelinePath = null;
+      container.innerHTML = `<p class="muted centered">${this.escapeHtml(GIT_TOP_UNKNOWN_NOTICE)}</p>`;
+      return;
+    }
+
     container.innerHTML = '<p class="muted centered">Loading history…</p>';
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const params = new URLSearchParams({ cwd, path: resolvedPath });
+      withGitTopParam(params, seenTop);
       const res = await fetch(`/api/git/log?${params.toString()}`);
       const data = await res.json();
       if (data.error) {
-        container.innerHTML = `<p class="error">${this.escapeHtml(data.error)}</p>`;
+        container.innerHTML = `<p class="error">${this.escapeHtml(formatGitError(data, "Git log failed"))}</p>`;
+        if (isGitTopChanged(data)) void this.refresh();
         return;
       }
       const entries = window.GitTimeline.buildTimelineEntries(data.commits);
@@ -5236,6 +5416,9 @@ class GitManager {
   }
 
   async toggleStage(path, isCurrentlyStaged) {
+    // The top folder of the status this path was listed by, read here before
+    // any wait: a status that arrives meanwhile must not change it (gitTopBody).
+    const seenTop = this.state.root;
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const endpoint = isCurrentlyStaged
@@ -5244,13 +5427,26 @@ class GitManager {
       const res = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cwd, paths: [path] }),
+        body: JSON.stringify({
+          cwd,
+          paths: [path],
+          ...gitTopBody(seenTop),
+        }),
       });
 
       const data = await res.json();
 
       if (data.error) {
         console.error("Stage/unstage error:", data.error);
+        // The same line stagePaths() shows, so a refused call says why.
+        this.showCommitStatus(
+          formatGitError(
+            data,
+            isCurrentlyStaged ? "Unstage failed" : "Stage failed",
+          ),
+          "error",
+        );
+        if (isGitTopChanged(data)) await this.refresh();
         return;
       }
 
@@ -5569,7 +5765,15 @@ class SettingsManager {
     this.usersAdmin = window.UsersAdmin || null;
     this.usersAdminVisible = false;
     this.usersAdminCurrentUser = null;
+    // "oidc" when the server reports company sign-in: the Users screen then
+    // adds a person by object ID (web/users-admin.js).
+    this.usersAdminSignInMode = null;
     this.usersAdminController = null;
+    // Audit S5: the "Audit trail" category, after "Users", for the same
+    // people (web/audit-trail.js; the server gates every request).
+    this.auditTrail = window.AuditTrail || null;
+    this.auditTrailVisible = false;
+    this.auditTrailController = null;
   }
 
   // The schema as this device sees it: per-device settings (the extra-keys
@@ -5603,7 +5807,21 @@ class SettingsManager {
     this.listEl = root.querySelector(".settings-list");
 
     this.searchInputEl.addEventListener("input", () => {
+      // The audit trail has its own filters; the search box is hidden there.
+      if (this.activeCategory === "Audit trail" && this.auditTrailVisible) {
+        return;
+      }
       this.query = this.searchInputEl.value || "";
+      // The Users tab filters its own rows. Rendering the list again would
+      // load every user and their grants again on each keystroke.
+      if (
+        this.activeCategory === "Users" &&
+        this.usersAdminVisible &&
+        this.usersAdminController
+      ) {
+        this.usersAdminController.setFilter(this.query);
+        return;
+      }
       this.renderList();
       this.loadServerConfigForCurrentView();
     });
@@ -5637,6 +5855,7 @@ class SettingsManager {
     // Appended AFTER the schema-derived categories so their order/tests are
     // undisturbed; absent entirely for members/disabled/logged-out actors.
     if (this.usersAdminVisible) categories.push("Users");
+    if (this.auditTrailVisible) categories.push("Audit trail");
     if (!this.activeCategory && categories.length) {
       this.activeCategory = categories[0];
     }
@@ -5660,6 +5879,27 @@ class SettingsManager {
   renderList() {
     if (!this.listEl || !this.ui) return;
     this.listEl.replaceChildren();
+
+    // The search box says what it searches: people and sessions on the
+    // Users tab, the settings on every other tab.
+    const onUsersTab =
+      this.activeCategory === "Users" && this.usersAdminVisible;
+    const searchLabel =
+      this.usersAdmin?.settingsSearchLabel?.(onUsersTab) || "Search settings";
+    this.searchInputEl?.setAttribute("placeholder", searchLabel);
+    this.searchInputEl?.setAttribute("aria-label", searchLabel);
+
+    // The audit trail (S5) is its own panel with its own filters, so the
+    // settings search box is hidden while it shows.
+    const onAuditTab =
+      this.activeCategory === "Audit trail" && this.auditTrailVisible;
+    const searchBox = this.searchInputEl?.closest?.(".settings-search");
+    if (searchBox) searchBox.hidden = onAuditTab;
+    if (onAuditTab) {
+      this.renderSidebar();
+      this.renderAuditPanel();
+      return;
+    }
 
     // "Users" is a custom, non-schema category (B3-S5) — its panel is owned
     // by the users-admin module, not the settings-schema group/search view.
@@ -5910,14 +6150,20 @@ class SettingsManager {
   async loadUsersAdminStatus() {
     this.usersAdminVisible = false;
     this.usersAdminCurrentUser = null;
+    this.auditTrailVisible = false;
     if (!this.fetchImpl || !this.usersAdmin) return;
     try {
       const res = await this.fetchImpl("/api/foundation/status");
       if (!res || !res.ok) return;
       const status = await res.json();
       this.usersAdminCurrentUser = status?.auth?.user || null;
+      this.usersAdminSignInMode =
+        status?.auth?.actor?.source === "oidc" ? "oidc" : null;
       this.usersAdminVisible = Boolean(
         this.usersAdmin.shouldShowUsersCategory?.(status),
+      );
+      this.auditTrailVisible = Boolean(
+        this.auditTrail?.shouldShowAuditCategory?.(status),
       );
     } catch {
       // Non-fatal — the category is simply absent.
@@ -5936,9 +6182,26 @@ class SettingsManager {
       this.usersAdminController = new this.usersAdmin.UsersAdminController({
         fetchImpl: this.fetchImpl,
         getCurrentUser: () => this.usersAdminCurrentUser,
+        getSignInMode: () => this.usersAdminSignInMode,
       });
     }
+    this.usersAdminController.setFilter(this.query);
     this.usersAdminController.mount(host);
+  }
+
+  // Mounts the audit-trail controller (web/audit-trail.js), like the Users
+  // panel above. The controller keeps its filters and rows between visits.
+  renderAuditPanel() {
+    if (!this.auditTrail) return;
+    const host = document.createElement("div");
+    host.className = "audit-trail-host";
+    this.listEl.appendChild(host);
+    if (!this.auditTrailController) {
+      this.auditTrailController = new this.auditTrail.AuditTrailController({
+        fetchImpl: this.fetchImpl,
+      });
+    }
+    this.auditTrailController.mount(host);
   }
 
   async loadServerConfig() {
@@ -5998,7 +6261,8 @@ class TerminalManager {
       ) || 10000;
     this.reconnectBehavior = "auto";
     this.confirmDestructive = true;
-    this.autoFetchBlocked = false;
+    // Folders whose background git fetch the server refused (401, 403, 423).
+    this.autoFetchBlockedCwds = new Set();
     this.autoFetchController = null;
     this.draggingTabId = null;
     this.draggingWorkspaceId = null;
@@ -6007,6 +6271,25 @@ class TerminalManager {
     this.debugMode = false;
     this.bootstrapPromise = null;
     this.bootstrapPending = false;
+    // First run: the GET /api/foundation/status the launcher's setup card is
+    // planned from, and what this page has learned since (a bootstrap_required
+    // refusal, the last POST /api/bootstrap error, a finished setup).
+    this.setupStatus = null;
+    this.setupStatusStale = false;
+    this.setupStatusPromise = null;
+    this.setupRefused = false;
+    this.setupBootstrapError = null;
+    this.setupJustFinished = false;
+    // Company sign-in (slice O7): learned from GET /api/foundation/status (the
+    // actor's source is "oidc"). signedInAs is the name or e-mail GET
+    // /api/auth/me answered, kept in memory only; nothing is stored.
+    this.companySignIn = false;
+    this.signedInAs = null;
+    this.signInEnded = false;
+    this.signingOut = false;
+    window.addEventListener("deckterm:signin-required", () =>
+      this.showSignInEnded(),
+    );
     this.telemetryRefreshTimer = null;
     this.telemetryRefreshPromise = null;
     this.telemetryRefreshInterval = null;
@@ -6085,16 +6368,25 @@ class TerminalManager {
     this.tileManager = new TileManager(this.container);
     // Server-side actor-scoped settings (window layout, dock, prefs). The
     // load races nothing: window/dock consumers await settingsReady first.
-    this.settingsStore = window.SettingsStore?.createSettingsStore?.() || null;
+    this.settingsStore =
+      window.SettingsStore?.createSettingsStore?.({
+        onOwnerChanged: () => this.showSettingsOwnerChanged(),
+      }) || null;
     // Load server-side settings, then run the one-time legacy-localStorage
     // migration BEFORE any consumer reads, so canonical keys are populated and
     // consumers never need a legacy fallback. The migrated flag is only set
     // after the flush resolves (so the debounced PUT can't be lost).
+    // Saved commands and recent folders belong to the signed-in person: they
+    // are kept in the person's settings (web/person-lists.js), never in this
+    // browser's local storage, where the next person on the browser would
+    // see them.
+    this.personListStorage = this.createPersonListStorage();
     this.settingsReady = this.settingsStore
       ? this.settingsStore
           .load()
           .catch(() => ({}))
           .then(() => this.runSettingsMigration())
+          .then(() => this.importBrowserLists())
           .catch(() => {})
       : Promise.resolve({});
     this.surfaceWindowManager = null;
@@ -6150,10 +6442,13 @@ class TerminalManager {
       .getElementById("dir-select")
       ?.addEventListener("click", () => this.selectDir());
 
+    // A keystroke is a draft: shown, not saved as the default folder; the
+    // change handler saves the committed value.
     this.directoryInput?.addEventListener("input", (event) => {
       this.setDirectoryValue(event.target.value, {
         force: true,
         userDraft: true,
+        persist: false,
       });
     });
     this.directoryInput?.addEventListener("change", (event) => {
@@ -6169,6 +6464,7 @@ class TerminalManager {
       this.setDirectoryValue(event.target.value, {
         force: true,
         userDraft: true,
+        persist: false,
       });
     });
     this.toolsSheetDirectoryInput?.addEventListener("change", (event) => {
@@ -6503,6 +6799,8 @@ class TerminalManager {
     const show = !this.bootstrapPending && this.terminals.size === 0;
     let root = document.getElementById("workspace-launcher");
     if (!show) {
+      // Step 2 of the setup card is done once any terminal is open.
+      if (this.terminals.size > 0) this.setupJustFinished = false;
       if (root) root.hidden = true;
       this.workspaceLauncherVisible = false;
       return;
@@ -6530,12 +6828,22 @@ class TerminalManager {
     // it can come back (otherwise a refresh drops focus to <body>).
     const focusNewButton = () =>
       root
-        .querySelector("#launcher-new-terminal")
+        .querySelector(
+          "#launcher-new-terminal, #launcher-setup-token, #launcher-finish-setup, #launcher-open-first-terminal:not(:disabled), #launcher-reload",
+        )
         ?.focus({ preventScroll: true });
     let keepFocus = focus || root.contains(document.activeElement);
     // Paint at once from the cached catalog, then again with fresh data.
     this.renderWorkspaceLauncher(root, { loading: !this._sessionCatalog });
     if (keepFocus) focusNewButton();
+    // Re-read the foundation status only while it can still change the card.
+    const setupStatusReady =
+      !this.setupStatus ||
+      this.setupStatusStale ||
+      this.setupStatus.httpStatus ||
+      this.setupStatus.bootstrap?.bootstrapped === false
+        ? this.loadSetupStatus()
+        : null;
     try {
       const res = await fetch("/api/terminals", {
         headers: { "x-deckterm-client-id": this.clientInstanceId },
@@ -6547,6 +6855,7 @@ class TerminalManager {
     } catch {
       // Keep the cached catalog; the launcher still offers New terminal.
     }
+    if (setupStatusReady) await setupStatusReady;
     if (token !== this.workspaceLauncherToken || root.hidden) return;
     keepFocus = keepFocus || root.contains(document.activeElement);
     this.renderWorkspaceLauncher(root, { loading: false });
@@ -6556,6 +6865,8 @@ class TerminalManager {
   renderWorkspaceLauncher(root, { loading = false } = {}) {
     const api = window.WorkspaceLauncher;
     if (!api || !root) return;
+    // A repaint must not drop a token the person is typing.
+    const typedToken = root.querySelector("#launcher-setup-token")?.value || "";
     const catalog = Array.isArray(this._sessionCatalog)
       ? this._sessionCatalog
       : [];
@@ -6584,14 +6895,366 @@ class TerminalManager {
           window.FeatureGuide.LAUNCHER_TIPS,
           window.KeyboardShortcuts?.KEYBOARD_SHORTCUTS,
         ),
+        setup: this.planLauncherSetup(),
       },
       {
         onNewTerminal: () => void this.createTerminal(),
         onSession: (id) => void this.handleSessionRowActivate(id),
         onDirectory: (cwd) => void this.createTerminal(false, { cwd }),
+        onFinishSetup: (token) => void this.finishSetupFromLauncher(token),
+        onOpenFirstTerminal: () => void this.openFirstTerminalAfterSetup(),
+        onReload: () => window.location.reload(),
+        onCopyCommand: (text) => void this.clipboardManager?.copyToClipboard(text),
       },
     );
+    const tokenInput = root.querySelector("#launcher-setup-token");
+    if (tokenInput && typedToken) tokenInput.value = typedToken;
+    const finishButton = root.querySelector("#launcher-finish-setup");
+    const finishHint = window.FeatureGuide?.describeAction?.("finish-setup");
+    if (finishButton && finishHint) finishButton.title = finishHint;
     initLucideIcons();
+  }
+
+  // GET /api/foundation/status for the launcher's setup card. A 401 is kept
+  // as { httpStatus, reason } (its body is usually plain text); any other
+  // failure leaves the status unknown, which keeps the normal launcher.
+  loadSetupStatus() {
+    if (this.setupStatusPromise) return this.setupStatusPromise;
+    this.setupStatusPromise = (async () => {
+      try {
+        const res = await fetch("/api/foundation/status");
+        if (res.status === 401) {
+          const body = await res.json().catch(() => null);
+          this.setupStatus = { httpStatus: 401, reason: body?.reason || null };
+          this.setupStatusStale = false;
+          this.noteSetupAccess(this.setupStatus);
+        } else if (res.ok) {
+          this.setupStatus = await res.json();
+          this.setupStatusStale = false;
+          this.noteCompanySignIn(this.setupStatus);
+          this.noteUnavailableSurfaces(this.setupStatus);
+          this.noteSetupAccess(this.setupStatus);
+        }
+      } catch {
+        // Unknown status: New terminal and its refusal toast still work.
+      } finally {
+        this.setupStatusPromise = null;
+      }
+      return this.setupStatus;
+    })();
+    return this.setupStatusPromise;
+  }
+
+  planLauncherSetup() {
+    return (
+      window.WorkspaceLauncher?.planLauncherSetup?.(this.setupStatus, {
+        refused: this.setupRefused,
+        bootstrapError: this.setupBootstrapError,
+        justFinished: this.setupJustFinished,
+      }) || null
+    );
+  }
+
+  // POST /api/bootstrap, shared by the Setup panel and the launcher's setup
+  // card. Resolves { ok, payload, error } and never throws.
+  async postBootstrap(token) {
+    try {
+      const body = window.SetupBootstrap?.buildBootstrapRequest
+        ? window.SetupBootstrap.buildBootstrapRequest(token)
+        : {};
+      const res = await fetch("/api/bootstrap", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (res.ok) return { ok: true, payload, error: null };
+      // The server's reason IS the diagnosis ("Bootstrap token expired",
+      // "Bootstrap token not found", "identity mismatch") — keep it verbatim.
+      const error =
+        payload.error ||
+        payload.message ||
+        window.AccessDenied?.describeAccessDenied?.(payload, {
+          status: res.status,
+        })?.text ||
+        `Setup failed (HTTP ${res.status}).`;
+      return { ok: false, payload, error };
+    } catch {
+      return {
+        ok: false,
+        payload: null,
+        error: "Could not reach the server. Check your connection, then try again.",
+      };
+    }
+  }
+
+  // Either surface finished setup: the launcher card moves to step 2.
+  onBootstrapFinished(payload) {
+    // The same login now resolves to a person, so the server names a new
+    // settings owner. Tell the settings store, or its next write would be
+    // refused as another person's and this page would stop saving.
+    void this.settingsStore?.reidentify?.();
+    this.setupJustFinished = true;
+    this.setupRefused = false;
+    this.setupBootstrapError = null;
+    this.setupStatusStale = true;
+    const email = payload?.user?.email;
+    // The launcher card itself says setup is finished; on a phone a toast
+    // would cover its heading.
+    if (!this.workspaceLauncherVisible) {
+      this.notify({
+        key: "setup-finished",
+        kind: "success",
+        title: "Setup finished",
+        body: email
+          ? `${email} is now the owner of this server.`
+          : "You are now the owner of this server.",
+      });
+    }
+    this.syncWorkspaceLauncher({ refresh: true });
+  }
+
+  async finishSetupFromLauncher(token) {
+    if (this.launcherSetupBusy) return;
+    this.launcherSetupBusy = true;
+    const button = document.getElementById("launcher-finish-setup");
+    if (button) button.disabled = true;
+    try {
+      const result = await this.postBootstrap(token);
+      if (result.ok) {
+        this.onBootstrapFinished(result.payload);
+        return;
+      }
+      this.setupBootstrapError = result.error;
+      this.syncWorkspaceLauncher({ refresh: true });
+    } finally {
+      this.launcherSetupBusy = false;
+      if (button?.isConnected) button.disabled = false;
+    }
+  }
+
+  async openFirstTerminalAfterSetup() {
+    await this.createTerminal();
+  }
+
+  // "Finish setup" on a refusal: the launcher's setup card when no terminal
+  // is open, otherwise the Setup panel with its doctor run, because the
+  // panel's own Finish setup button appears only in the doctor's report.
+  async openFinishSetup() {
+    this.setupRefused = true;
+    if (this.terminals.size === 0 && !this.bootstrapPending) {
+      this.setupStatusStale = true;
+      this.syncWorkspaceLauncher();
+      await this.refreshWorkspaceLauncher({ focus: true });
+      return;
+    }
+    await this.openSetupPanel();
+    if (!this.setupState.report) await this.runSetupDoctor();
+  }
+
+  // The locked-terminal overlay's Open Setup: lead to Finish setup while no
+  // owner exists, to the plain Setup panel otherwise (a missing grant).
+  async openSetupForRefusal() {
+    await this.loadSetupStatus();
+    if (this.setupStatus?.bootstrap?.bootstrapped === false) {
+      await this.openFinishSetup();
+      return;
+    }
+    await this.openSetupPanel();
+  }
+
+  // One toast for a refused or failed request: the reason in plain words
+  // (AccessDenied.planRefusalNotice) and the action that can fix it.
+  showRefusalNotice({
+    key,
+    title,
+    status,
+    payload = null,
+    message = "",
+    retry = null,
+    notice = null,
+  } = {}) {
+    const setupRefusal = payload?.reason === "bootstrap_required";
+    // The setup card is (or, once page load settles, will be) on screen:
+    // no terminal is open and the status plans a card for this refusal.
+    const setupCardShowing =
+      setupRefusal &&
+      this.terminals.size === 0 &&
+      window.WorkspaceLauncher?.planLauncherSetup?.(this.setupStatus, {
+        refused: true,
+        bootstrapError: this.setupBootstrapError,
+      })?.kind === "setup";
+    const planner = window.AccessDenied?.planRefusalNotice;
+    const plan =
+      notice ||
+      (planner
+        ? planner({
+            title,
+            status,
+            payload,
+            message,
+            scope: key,
+            setupCardShowing,
+          })
+        : {
+            kind: "error",
+            title,
+            body: message,
+            action: retry ? "retry" : null,
+          });
+    // Company sign-in: an ended session gets the one "Sign in again" notice.
+    if (plan?.action === "signin") return this.showSignInEnded();
+    // A refusal that setup can lift also turns the launcher into the card.
+    if (setupRefusal || Number(status) === 401) {
+      if (setupRefusal) this.setupRefused = true;
+      this.setupStatusStale = true;
+      this.syncWorkspaceLauncher({ refresh: true });
+    }
+    if (!plan) return null;
+    const actions = [];
+    if (plan.action === "finish-setup") {
+      actions.push({
+        label: "Finish setup",
+        primary: true,
+        run: () => void this.openFinishSetup(),
+      });
+    } else if (plan.action === "setup") {
+      actions.push({
+        label: "Open Setup",
+        primary: true,
+        run: () => void this.openSetupPanel(),
+      });
+    } else if (plan.action === "reload") {
+      actions.push({
+        label: "Reload page",
+        primary: true,
+        run: () => window.location.reload(),
+      });
+    } else if (plan.action === "retry" && typeof retry === "function") {
+      actions.push({ label: "Retry", primary: true, run: () => void retry() });
+    }
+    // One toast per kind of refusal: the same refusal replaces its earlier
+    // toast (toast-service dedupes by key) instead of stacking copies.
+    return this.notify({
+      key: plan.key || key,
+      kind: plan.kind || "error",
+      title: plan.title || title,
+      body: plan.body,
+      actions,
+    });
+  }
+
+  // Company sign-in (design 5.3-5.5). The server reports it through the
+  // status answer: in that mode every actor's source is "oidc".
+  noteCompanySignIn(status) {
+    if (this.companySignIn || status?.auth?.actor?.source !== "oidc") return;
+    this.companySignIn = true;
+    void this.loadSignedInIdentity();
+    this.refreshToolsSheetIfOpen();
+  }
+
+  // Who is signed in, for the Sign out row: the display name and e-mail of
+  // GET /api/auth/me, in memory only.
+  async loadSignedInIdentity() {
+    try {
+      const res = await fetch("/api/auth/me", { credentials: "same-origin" });
+      if (!res.ok) return;
+      const me = await res.json();
+      const pick = (value) =>
+        typeof value === "string" && value.trim() ? value.trim() : "";
+      const name = pick(me?.displayName);
+      const email = pick(me?.email);
+      this.signedInAs =
+        name && email && name !== email ? `${name} (${email})` : name || email || null;
+    } catch {
+      return;
+    }
+    this.refreshToolsSheetIfOpen();
+  }
+
+  refreshToolsSheetIfOpen() {
+    if (this.toolsSheet && !this.toolsSheet.classList.contains("hidden")) {
+      this.renderToolsSheetGrid();
+    }
+  }
+
+  // The sign-in session ended (a terminal socket closed with 4401, a failed
+  // connect that /api/auth/me answered with 401, or an API call answered 401
+  // signin_required): one notice with one action, shown once per page. It
+  // stays until used, because nothing else works until the person signs in.
+  showSignInEnded() {
+    if (this.signInEnded || this.signingOut) return null;
+    this.signInEnded = true;
+    return this.notify({
+      key: "signin-ended",
+      kind: "warning",
+      title: "Your sign-in has ended",
+      body: "Your terminals keep running on the server. Sign in again to go on where you left off.",
+      timeoutMs: 0,
+      dismissible: false,
+      actions: [
+        {
+          label: "Sign in again",
+          primary: true,
+          run: () => this.signInAgain(),
+        },
+      ],
+    });
+  }
+
+  // The sign-in page, coming back to this address afterwards.
+  signInAgain() {
+    const back = `${window.location.pathname}${window.location.search}`;
+    window.location.assign(
+      back && back !== "/"
+        ? `/auth/login?return_to=${encodeURIComponent(back)}`
+        : "/auth/login",
+    );
+  }
+
+  // POST /api/auth/logout (web/api-client.js adds the request marker), then
+  // the address the answer names: the issuer's sign-out page, which brings the
+  // browser back to /auth/signed-out. Only an http(s) address is followed;
+  // without one the browser goes to /auth/signed-out itself. A 401 means the
+  // session had already ended, which is signed out too.
+  async signOut() {
+    if (this.signingOut) return;
+    this.signingOut = true;
+    let res = null;
+    try {
+      res = await fetch("/api/auth/logout", {
+        method: "POST",
+        credentials: "same-origin",
+      });
+    } catch {
+      res = null;
+    }
+    if (!res || (!res.ok && res.status !== 401)) {
+      this.signingOut = false;
+      this.notify({
+        key: "sign-out-failed",
+        kind: "error",
+        title: "Sign-out did not work",
+        body: "Check your connection, then try again.",
+      });
+      return;
+    }
+    const answer = res.ok ? await res.json().catch(() => null) : null;
+    window.location.assign(this.signOutDestination(answer?.redirect));
+  }
+
+  signOutDestination(redirect) {
+    if (typeof redirect === "string" && redirect) {
+      try {
+        const url = new URL(redirect, window.location.href);
+        if (url.protocol === "https:" || url.protocol === "http:") {
+          return url.href;
+        }
+      } catch {
+        // Not an address: fall back to the signed-out page.
+      }
+    }
+    return "/auth/signed-out";
   }
 
   setupViewportResizeHandling() {
@@ -6736,6 +7399,9 @@ class TerminalManager {
         actionIds.push(actionId);
       }
     });
+    if (this.companySignIn && !actionIds.includes("sign-out")) {
+      actionIds.push("sign-out");
+    }
 
     return actionIds.filter((actionId) => this.getActionButtonConfig(actionId));
   }
@@ -6780,7 +7446,11 @@ class TerminalManager {
     }
 
     const label = config.label;
-    const description = config.description || "";
+    // Sign out says who is signed in (text only, from /api/auth/me).
+    const description =
+      (actionId === "sign-out" && this.signedInAs
+        ? `Signed in as ${this.signedInAs}`
+        : config.description) || "";
     // Tooltip: "Label — what it does (Shortcut)". The name stays the label.
     button.title =
       window.FeatureGuide?.tooltipForAction?.(
@@ -7186,11 +7856,16 @@ class TerminalManager {
 
     if (this.getActiveChromeMode() !== "desktop") {
       delete toolbar.dataset.tabDensity;
+      delete toolbar.dataset.brand;
       this.lastDesktopDensityTier = null;
       this.syncDesktopTabLayout();
       this.syncToolbarOverlayOffset();
       return;
     }
+
+    // Every width below is measured with the brand mark shown, so the tier
+    // does not depend on whether the mark gave way last time.
+    if (toolbar.dataset.brand) delete toolbar.dataset.brand;
 
     // Budget: the elastic groups (actions, IDE toggle, server-load chips)
     // plus the tab strip share one width; the tabs keep their reserve and
@@ -7232,6 +7907,18 @@ class TerminalManager {
     if (nextDensity) this.lastDesktopDensityTier = nextDensity;
     actionBar.dataset.density = density;
     toolbar.dataset.tabDensity = density;
+
+    // The brand mark is decoration: it gives its room to the tab strip only
+    // when the strip is still short of its reserve at the chosen tier.
+    const brand = toolbar.querySelector(".toolbar-brand");
+    const brandGivesWay = window.ToolbarLayout?.shouldToolbarBrandGiveWay?.({
+      tabsWidth: Math.floor(this.tabs?.getBoundingClientRect().width || 0),
+      reserveWidth: this.getDesktopTabReserveWidth(tabCount),
+      brandWidth: brand
+        ? Math.ceil(brand.getBoundingClientRect().width || 0)
+        : 0,
+    });
+    if (brandGivesWay) toolbar.dataset.brand = "hidden";
 
     const tabLayoutChanged = this.syncDesktopTabLayout();
     const tabCopyFitChanged = this.syncDesktopTabCopyFits();
@@ -7275,7 +7962,7 @@ class TerminalManager {
       "dock-sessions",
       "fullscreen",
     ]);
-    const preferenceActions = new Set(["settings", "setup", "help"]);
+    const preferenceActions = new Set(["settings", "setup", "help", "sign-out"]);
     const groups = [
       {
         label: "Work",
@@ -7308,7 +7995,10 @@ class TerminalManager {
           actionId,
           "tools-sheet",
           "normal",
-          { showDescription: group.describe === true },
+          {
+            showDescription:
+              group.describe === true || actionId === "sign-out",
+          },
         );
         if (button) grid.appendChild(button);
       }
@@ -7559,6 +8249,7 @@ class TerminalManager {
     else if (action === "agents") this.toggleAgentsPanel();
     else if (action === "help") this.openHelp();
     else if (action === "palette") this.toggleCommandPalette();
+    else if (action === "sign-out") await this.signOut();
 
     if (
       button?.closest("#tools-sheet") &&
@@ -7892,29 +8583,45 @@ class TerminalManager {
     ).filter((element) => !element.hidden && element.offsetParent !== null);
   }
 
+  // Shared escaper with a local copy when it is missing: never returns the
+  // input unchanged.
+  escapeHtml(text) {
+    if (typeof window !== "undefined" && window.HtmlEscape?.escapeHtml) {
+      return window.HtmlEscape.escapeHtml(text);
+    }
+    return String(text == null ? "" : text)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
   // A Sessions-sheet row for an operator (design 2026-11-14): name, folder,
   // status, the "operator" chip, and "Open" (an attached view).
   renderOperatorSessionRow(s, tierOptions, now) {
-    const esc = (v) => (this.escapeHtml ? this.escapeHtml(v) : v);
     const overview = window.AgentOverview;
     const signals = window.TaskSignals;
     const tier = overview.statusTier(s, {}, tierOptions);
-    const word = overview.TIER_LABELS[tier] || "";
     const activityAt = signals?.sessionActivityAt?.(s) || 0;
     const activity =
       activityAt && signals?.formatActivityAge
         ? signals.formatActivityAge(now - activityAt)
         : "";
-    const agent = s.operatorAgent ? `${esc(s.operatorAgent)} · ` : "";
-    return `<div class="session-row session-row-operator" role="button" tabindex="0" data-session-id="${esc(s.id)}" data-row-action="operator" data-tier="${tier}" title="${esc(overview.tooltipFor(s, tier))}">
-          <div class="session-row-main">
-            <strong class="session-row-title"><span class="session-badge active">●</span> <span class="agent-tier-icon" data-tier="${tier}" role="img" aria-label="${esc(word)}">${overview.TIER_ICONS[tier]}</span><span class="session-row-name">${esc(s.operatorName)}</span><span class="session-chip session-chip-operator">operator</span><span class="session-chip session-chip-agent">${agent}${esc(word.toLowerCase())}</span></strong>
-            <div class="session-row-cwd">${esc(s.cwd || "")}</div>
-            <small>runs outside DeckTerm${activity ? ` · last activity ${esc(activity)}` : ""}</small>
-          </div>
-          <span class="session-row-action" aria-hidden="true">Open</span>
-        </div>`;
+    // Escaping happens inside the shared row builder (session-actions.js).
+    return window.SessionActions.renderOperatorSessionRowHtml({
+      id: s.id,
+      tier,
+      tooltip: overview.tooltipFor(s, tier),
+      icon: overview.TIER_ICONS[tier],
+      word: overview.TIER_LABELS[tier] || "",
+      name: s.operatorName,
+      agent: s.operatorAgent || "",
+      cwd: s.cwd || "",
+      activity,
+    });
   }
+
 
   async handleSessionRowActivate(sessionId) {
     if (!sessionId) return;
@@ -7941,16 +8648,25 @@ class TerminalManager {
         this.switchTo(sessionId);
         break;
       case "attach":
-        await this.cancelScheduledTerminalClose(sessionId);
-        await this.reconnectToTerminal(
-          sessionId,
-          session.cwd,
-          this.sessionRegistry.get(sessionId),
-          {
-            backendMode: session.backendMode || null,
-            supportsLinkedView: Boolean(session.supportsLinkedView),
-          },
-        );
+        // A double click must not mount the session twice (the Agents
+        // panel shares this guard).
+        this.sessionAttachesInFlight ||= new Set();
+        if (this.sessionAttachesInFlight.has(sessionId)) break;
+        this.sessionAttachesInFlight.add(sessionId);
+        try {
+          await this.cancelScheduledTerminalClose(sessionId);
+          await this.reconnectToTerminal(
+            sessionId,
+            session.cwd,
+            this.sessionRegistry.get(sessionId),
+            {
+              backendMode: session.backendMode || null,
+              supportsLinkedView: Boolean(session.supportsLinkedView),
+            },
+          );
+        } finally {
+          this.sessionAttachesInFlight.delete(sessionId);
+        }
         this.switchTo(sessionId);
         break;
       case "open-here":
@@ -8169,7 +8885,14 @@ class TerminalManager {
       const res = await fetch("/api/terminals", {
         headers: { "x-deckterm-client-id": this.clientInstanceId },
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        // The refusal in plain words (web/access-denied.js), not "HTTP 403".
+        const body = await res.json().catch(() => null);
+        throw new Error(
+          window.AccessDenied?.refusalText?.(body, { status: res.status }) ||
+            `HTTP ${res.status}`,
+        );
+      }
       const terminalRows = await res.json();
       // Keep the catalog so the click handler can resolve cwd/flags per row.
       this._sessionCatalog = terminalRows;
@@ -8182,7 +8905,6 @@ class TerminalManager {
         list.innerHTML = "<div class='task-item'>No sessions yet.</div>";
         return "empty";
       }
-      const esc = (v) => (this.escapeHtml ? this.escapeHtml(v) : v);
       const signals = window.TaskSignals;
       const seen = this.getAttentionSeenMap();
       const now = Date.now();
@@ -8203,20 +8925,24 @@ class TerminalManager {
           });
           const status = s.sessionStatus || s.status || "unknown";
           const mode = s.mode || "write";
-          const cwd = esc(s.cwd || "");
-          const dot = action.statusClass === "active" ? "●" : "○";
-          const terminationScheduledAt = Number(s.terminationScheduledAt) || 0;
-          const terminationLine = terminationScheduledAt
-            ? `<small class="session-termination-countdown" data-termination-at="${terminationScheduledAt}"></small>`
-            : "";
           const title =
             signals?.sessionDisplayTitle?.(s) || s.cwd || "Terminal";
           const tier = overview?.statusTier?.(s, seen, tierOptions) ?? null;
+          // Tier numbers are not in sort order (Error is 7), so the tiers
+          // with an icon are named one by one.
           const tierIcon =
             tier !== null &&
-            (tier <= overview.TIER_IDLE || tier === overview.TIER_RESUMABLE)
-              ? `<span class="agent-tier-icon" data-tier="${tier}" role="img" aria-label="${esc(overview.TIER_LABELS[tier])}" title="${esc(overview.tooltipFor(s, tier))}">${overview.TIER_ICONS[tier]}</span>`
-              : "";
+            (tier <= overview.TIER_IDLE ||
+              tier === overview.TIER_RESUMABLE ||
+              tier === overview.TIER_ERROR)
+              ? {
+                  tier,
+                  icon: overview.TIER_ICONS[tier],
+                  label: overview.TIER_LABELS[tier],
+                  tooltip: overview.tooltipFor(s, tier),
+                  kind: tier === overview.TIER_ERROR ? "error" : "",
+                }
+              : null;
           const unseen = signals?.hasUnseenAttention?.(s, seen[s.id], {
             isActiveVisible: s.id === this.getActiveVisibleTerminalId(),
           });
@@ -8249,48 +8975,53 @@ class TerminalManager {
                 ? "" // the attention chip already says "Needs your input"
                 : "needs input";
           const agentChip = s.agentName
-            ? `<span class="session-chip session-chip-agent">${esc(s.agentName)}${agentState ? ` · ${esc(agentState)}` : ""}</span>`
+            ? { kind: "agent", name: s.agentName, state: agentState }
             : action.kind === "resume"
-              ? `<span class="session-chip session-chip-agent session-chip-resume">${esc(action.agent)} · was running</span>`
+              ? { kind: "resume", agent: action.agent }
               : s.running
-                ? `<span class="session-chip session-chip-running">Running</span>`
-                : "";
-          const attentionChip = attentionKind
-            ? `<span class="session-chip session-chip-attention" data-kind="${esc(attentionKind)}">${esc(ATTENTION_KIND_LABELS[attentionKind] || "Attention")}</span>`
-            : "";
+                ? { kind: "running" }
+                : null;
           const activityAt = signals?.sessionActivityAt?.(s) || 0;
           const activity =
             activityAt && signals?.formatActivityAge
               ? signals.formatActivityAge(now - activityAt)
               : "";
           const meta = [
-            esc(status),
-            esc(mode),
+            status,
+            mode,
             s.sessionName ? "tmux" : "",
-            activity ? `last activity ${esc(activity)}` : "",
-          ]
-            .filter(Boolean)
-            .join(" · ");
+            activity ? `last activity ${activity}` : "",
+          ];
           const rowTitle =
             action.kind === "resume"
               ? overview?.resumeTooltip?.(s) || action.label
               : `Session ${s.id}`;
-          return `<div class="session-row" role="button" tabindex="0" data-session-id="${esc(s.id)}" data-row-action="${esc(action.kind)}" data-attention="${esc(attentionKind)}" data-tier="${tier ?? ""}" title="${esc(rowTitle)}">
-          <div class="session-row-main">
-            <strong class="session-row-title"><span class="session-badge ${action.statusClass}">${dot}</span> ${tierIcon}<span class="session-row-name">${esc(title)}</span>${attentionChip}${agentChip}</strong>
-            <div class="session-row-cwd">${cwd}</div>
-            ${attentionText ? `<div class="session-row-attention">${esc(attentionText)}</div>` : ""}
-            <small>${meta}</small>
-            ${terminationLine}
-          </div>
-          <span class="session-row-action" aria-hidden="true">${action.label}</span>
-        </div>`;
+          // Escaping happens inside the shared row builder (session-actions.js).
+          return window.SessionActions.renderSessionRowHtml({
+            id: s.id,
+            actionKind: action.kind,
+            actionLabel: action.label,
+            statusClass: action.statusClass,
+            attentionKind,
+            attentionLabel: attentionKind
+              ? ATTENTION_KIND_LABELS[attentionKind] || "Attention"
+              : "",
+            attentionText,
+            tier,
+            tierIcon,
+            rowTitle,
+            title,
+            cwd: s.cwd || "",
+            agentChip,
+            meta,
+            terminationAt: Number(s.terminationScheduledAt) || 0,
+          });
         })
         .join("");
       this.updateSessionTerminationCountdowns();
       return "rows";
     } catch (err) {
-      list.innerHTML = `<div class='task-item'>Failed to load sessions: ${err.message}</div>`;
+      list.innerHTML = `<div class='task-item'>Failed to load sessions: ${this.escapeHtml(err?.message)}</div>`;
       return "error";
     }
   }
@@ -8486,6 +9217,66 @@ class TerminalManager {
     }
   }
 
+  // The storage object the saved-commands and recent-folder modules write
+  // through: the person's settings. Without the settings store or the module
+  // (a stale cached script) the lists live in this tab's memory only, never
+  // in the browser's shared local storage.
+  createPersonListStorage() {
+    const lists = window.PersonLists;
+    if (lists?.createSettingsListStorage && this.settingsStore) {
+      return lists.createSettingsListStorage(this.settingsStore);
+    }
+    const memory = new Map();
+    return {
+      getItem: (key) => (memory.has(key) ? memory.get(key) : null),
+      setItem: (key, value) => memory.set(key, String(value)),
+      removeItem: (key) => memory.delete(key),
+    };
+  }
+
+  // One-time move of the lists this browser held before they belonged to the
+  // person (old local storage keys) into the signed-in person's settings. The
+  // old keys are removed only after the save succeeded, so they go to one
+  // person only; a failed save leaves them for the next page load.
+  // It runs only when the settings store knows whose settings it holds (a
+  // successful load); otherwise it waits for the next page load.
+  async importBrowserLists() {
+    const lists = window.PersonLists;
+    const storage = typeof localStorage !== "undefined" ? localStorage : null;
+    if (!lists?.importBrowserListsOnce || !this.settingsStore || !storage) return;
+    if (!this.settingsStore.owner) return;
+    const result = await lists.importBrowserListsOnce(storage, this.settingsStore);
+    const left = Number(result?.notImported) || 0;
+    if (left > 0 && result?.keptAside === false) {
+      this.notify({
+        key: "saved-commands-not-imported",
+        kind: "warning",
+        title: "Some saved commands were not moved to your account",
+        body: `${left} saved ${left === 1 ? "command was" : "commands were"} too long or over the limit and could not be set aside. ${left === 1 ? "It stays" : "They stay"} in this browser's old list; DeckTerm tries again the next time this page loads.`,
+      });
+    } else if (left > 0) {
+      const limits = lists.PERSON_LIST_BOUNDS || {};
+      this.notify({
+        key: "saved-commands-not-imported",
+        kind: "warning",
+        title: "Some saved commands were not moved to your account",
+        body: `${left} saved ${left === 1 ? "command was" : "commands were"} too long or over the limit (a name up to ${limits.commandNameLength} characters, a command up to ${limits.commandLength}, at most ${limits.savedCommands} commands). ${left === 1 ? "It is" : "They are"} still in this browser but no longer shown.`,
+      });
+    }
+  }
+
+  // The settings store found that this browser is now signed in as someone
+  // else: this page saves nothing more. One notice with a Reload action.
+  showSettingsOwnerChanged() {
+    this.notify({
+      key: "settings-owner-changed",
+      kind: "warning",
+      title: "This page needs a reload",
+      body: "This browser is now signed in as another person, or your account was changed since this page opened, so this page no longer saves your changes. Reload the page to go on.",
+      actions: [{ label: "Reload", run: () => window.location.reload() }],
+    });
+  }
+
   initSettingsRuntime() {
     if (!window.SettingsRuntime?.createSettingsRuntime || !this.settingsStore) {
       return;
@@ -8502,6 +9293,8 @@ class TerminalManager {
         "terminal.wrapLines": (value) => this.applyWrapLines(value),
         "terminal.autoCopy": (value) =>
           this.clipboardManager?.applyAutoCopy(value),
+        "terminal.programCopy": (value) =>
+          this.clipboardManager?.applyProgramCopy(value),
         // terminal.extraKeysVisible (desktop) and
         // terminal.extraKeysVisibleTouch (phones/tablets): each only acts on
         // its own device class, so applyAll() never hides a phone's bar via
@@ -8639,7 +9432,6 @@ class TerminalManager {
       blue: "var(--accent-blue)",
       green: "var(--accent-green)",
       purple: "#a371f7",
-      orange: "var(--accent-orange)",
       pink: "#f778ba",
     };
     const color = map[name] || map.blue;
@@ -8730,11 +9522,15 @@ class TerminalManager {
   }
 
   isAutoFetchEligible() {
+    const cwd = this.getCurrentDirectoryValue?.();
     return Boolean(
-      !this.autoFetchBlocked &&
+      cwd &&
+      !this.autoFetchBlockedCwds.has(cwd) &&
+      // Per-user isolation (slice I12): never fetch when the status lists
+      // network git as unavailable.
+      !window.AccessDenied?.unavailableSurface?.("git") &&
       document.visibilityState === "visible" &&
-      navigator.onLine !== false &&
-      this.getCurrentDirectoryValue?.(),
+      navigator.onLine !== false,
     );
   }
 
@@ -8746,8 +9542,11 @@ class TerminalManager {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ cwd }),
     });
-    // Access/isolation blocks must not create a periodic error loop.
-    if ([401, 403, 423].includes(response.status)) this.autoFetchBlocked = true;
+    // Access/isolation blocks must not create a periodic error loop. A
+    // refusal stops the fetch for this folder only; others keep fetching.
+    if ([401, 403, 423].includes(response.status)) {
+      this.autoFetchBlockedCwds.add(cwd);
+    }
     if (!response.ok) throw new Error(`Git fetch failed: ${response.status}`);
     if (
       window.gitManager &&
@@ -8759,7 +9558,7 @@ class TerminalManager {
   }
 
   applyAutoFetchInterval(value) {
-    this.autoFetchBlocked = false; // changing the control explicitly re-enables
+    this.autoFetchBlockedCwds.clear(); // changing the control explicitly re-enables
     this.autoFetchController ||=
       window.SettingsBehavior?.createAutoFetchController?.({
         fetchNow: () => this.runAutoFetch(),
@@ -9109,7 +9908,10 @@ class TerminalManager {
     summary.replaceChildren();
     wizard.replaceChildren();
     remediations.replaceChildren();
-    snippets.replaceChildren();
+    // A good report moves the checks and recommendations into the details
+    // section; keep them there when emptying it, or a failed check after a
+    // good one would drop them from the page until a reload.
+    snippets.replaceChildren(checks, recommendations);
     snippets.setAttribute("hidden", "");
     checks.replaceChildren();
     recommendations.replaceChildren();
@@ -9221,6 +10023,7 @@ class TerminalManager {
       : "Unknown";
     const warningLabels = {
       broad_home_root: "home root grant",
+      link_untrusted: "refused: a link another account could change",
     };
     const roots = Array.isArray(foundation.roots) ? foundation.roots : [];
     const rootSummary = roots.length
@@ -9237,7 +10040,12 @@ class TerminalManager {
       ["Publishing mode", report.config?.publishMode || "local"],
       [
         "Network bind",
-        `${bindLabel} (${report.config?.host || "?"}:${report.config?.port || "?"})`,
+        // Both ports when the settings file names another port than the one
+        // the server is bound to (the next restart moves it).
+        report.runtime?.port &&
+        String(report.runtime.port) !== String(report.config?.port)
+          ? `${bindLabel} (${report.config?.host || "?"}:${report.config?.port || "?"} configured, running on port ${report.runtime.port} until the next restart)`
+          : `${bindLabel} (${report.config?.host || "?"}:${report.config?.port || "?"})`,
       ],
       ["Access path", accessPath],
       ["CF Access validation", accessValidation],
@@ -9324,24 +10132,14 @@ class TerminalManager {
     this.setSetupStatus("Finishing setup...");
     try {
       const token = document.getElementById("setup-bootstrap-token")?.value;
-      const body = window.SetupBootstrap?.buildBootstrapRequest
-        ? window.SetupBootstrap.buildBootstrapRequest(token)
-        : {};
-      const res = await fetch("/api/bootstrap", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      const payload = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        // The server's reason IS the diagnosis ("Bootstrap token expired",
-        // "Bootstrap token not found", "identity mismatch") — show it verbatim.
-        throw new Error(payload.error || payload.message || "Bootstrap failed");
-      }
+      const result = await this.postBootstrap(token);
+      if (!result.ok) throw new Error(result.error || "Bootstrap failed");
+      const payload = result.payload;
       this.setupState.loading = false;
       this.setSetupStatus(
         `Setup finished — ${payload.user?.email || "you"} is now the owner.`,
       );
+      this.onBootstrapFinished(payload);
       await this.runSetupDoctor();
       return;
     } catch (err) {
@@ -9528,8 +10326,16 @@ class TerminalManager {
     const res = await fetch(url, options);
     const payload = await res.json().catch(() => ({}));
     if (!res.ok) {
+      // The refusal in plain words (web/access-denied.js); the task status
+      // line shows this text as it is.
       throw new Error(
-        payload.error || payload.message || "Task request failed",
+        window.AccessDenied?.refusalText?.(payload, {
+          status: res.status,
+          fallback: "Task request failed",
+        }) ||
+          payload.error ||
+          payload.message ||
+          "Task request failed",
       );
     }
     return payload;
@@ -9545,6 +10351,16 @@ class TerminalManager {
     const ideTasksMounted = Boolean(document.querySelector(".ide-tasks-view"));
     const panelVisible = Boolean(panel && !panel.classList.contains("hidden"));
     if (!panelVisible && !ideTasksMounted) return;
+    // Per-user isolation (slice I12): the panel says Tasks do not work in
+    // this mode, in its own status line, and asks the server nothing.
+    const tasksUnavailable = this.unavailableSentence("tasks");
+    if (tasksUnavailable) {
+      this.taskState.items = [];
+      this.taskState.selectedId = null;
+      this.renderTasks();
+      this.setTaskStatus(tasksUnavailable);
+      return;
+    }
     this.taskState.loading = true;
     this.setTaskStatus("Loading tasks...");
     try {
@@ -9595,9 +10411,23 @@ class TerminalManager {
   }
 
   // --- Global task-status badge + transition toasts -------------------------
-  // The task panel stays poll-on-open; this badge polls cheaply in the
-  // background so running/needs-user tasks are visible (and notable
-  // transitions toast) while the panel is closed. Logic: web/task-signals.js.
+  // Tasks asks the server only while a Tasks surface is open (the Tasks
+  // freeze, audit 2026-12-11, R13): every 15 s while the panel, the IDE Tasks
+  // view or the Task Board tab is open on a visible page. With all of them
+  // closed the page asks once when it is loaded and once each time it is shown
+  // again, so a task that started waiting on you while you were away still
+  // reaches the badge and a toast. Logic: web/task-signals.js.
+
+  // Is a Tasks surface open and on screen: the floating panel, or an IDE Tasks
+  // view (sidebar or Task Board tab) that is rendered? A view left mounted
+  // behind IDE mode or another editor tab has no layout boxes.
+  isTaskSurfaceOpen() {
+    const panel = this.getTaskPanel();
+    if (panel && !panel.classList.contains("hidden")) return true;
+    return Array.from(document.querySelectorAll(".ide-tasks-view")).some(
+      (view) => view.getClientRects().length > 0,
+    );
+  }
 
   initTaskSignalBadge() {
     const status = this.connectionStatus;
@@ -9611,8 +10441,20 @@ class TerminalManager {
     this.taskSignalBadge = badge;
     this.taskSignalLast = null;
 
-    const poll = async () => {
-      if (document.visibilityState !== "visible") return;
+    const poll = async (trigger) => {
+      const ask = window.TaskSignals.shouldFetchTasks({
+        trigger,
+        visible: document.visibilityState === "visible",
+        surfaceOpen: this.isTaskSurfaceOpen(),
+        // Per-user isolation (slice I12): no Tasks, so nothing to poll.
+        unavailable: Boolean(
+          window.AccessDenied?.unavailableSurface?.("tasks"),
+        ),
+        now: Date.now(),
+        lastFetchAt: this.taskSignalFetchedAt ?? null,
+      });
+      if (!ask) return;
+      this.taskSignalFetchedAt = Date.now();
       try {
         const res = await fetch("/api/tasks");
         if (!res.ok) return;
@@ -9621,11 +10463,15 @@ class TerminalManager {
         // Offline/transient — the reconnect overlay owns that messaging.
       }
     };
-    this.taskSignalTimer = setInterval(() => void poll(), 15000);
-    void poll();
+    this.taskSignalTimer = setInterval(() => void poll("tick"), 15000);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") void poll("shown");
+    });
+    void poll("shown");
   }
 
   updateTaskSignals(tasks) {
+    this.taskSignalFetchedAt = Date.now();
     if (!this.taskSignalBadge || !window.TaskSignals) return;
     const signals = window.TaskSignals.computeTaskSignals(tasks);
     this.taskSignalBadge.classList.toggle("hidden", !signals.badgeText);
@@ -10125,6 +10971,11 @@ class TerminalManager {
   async createTaskFromForm() {
     const panel = this.getTaskPanel();
     if (!panel) return;
+    const tasksUnavailable = this.unavailableSentence("tasks");
+    if (tasksUnavailable) {
+      this.setTaskStatus(tasksUnavailable);
+      return;
+    }
     const body = {
       projectRoot: panel.querySelector("#task-project-root")?.value || "",
       title: panel.querySelector("#task-title")?.value || "",
@@ -10156,6 +11007,11 @@ class TerminalManager {
   }
 
   async handleTaskAction(action) {
+    const tasksUnavailable = this.unavailableSentence("tasks");
+    if (tasksUnavailable) {
+      this.setTaskStatus(tasksUnavailable);
+      return;
+    }
     const task = this.getSelectedTask();
     if (!task) return;
     const endpoint =
@@ -10172,9 +11028,14 @@ class TerminalManager {
       `${action === "checks" ? "Running checks" : "Starting"}...`,
     );
     try {
+      // Checks can run for minutes: ask the server to answer as soon as the
+      // run is claimed (202, status "checks-running") and follow the task
+      // below while the panel stays open.
       const payload = await this.fetchTaskJson(
         `/api/tasks/${encodeURIComponent(task.id)}/${endpoint}`,
-        { method: "POST" },
+        endpoint === "run-checks"
+          ? { method: "POST", headers: { Prefer: "respond-async" } }
+          : { method: "POST" },
       );
       if (payload.terminal) {
         await this.reconnectToTerminal(
@@ -10190,6 +11051,21 @@ class TerminalManager {
         );
       }
       await this.refreshTasks({ selectedId: task.id });
+      if (
+        endpoint === "run-checks" &&
+        payload?.status === "checks-running" &&
+        window.TaskSignals?.followTaskChecks
+      ) {
+        this.setTaskStatus("Running checks...");
+        const outcome = await window.TaskSignals.followTaskChecks(task.id, {
+          refresh: () => this.fetchTaskJson("/api/tasks"),
+          isWatching: () =>
+            document.visibilityState === "visible" && this.isTaskSurfaceOpen(),
+          sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+        });
+        if (outcome === "settled") await this.refreshTasks();
+        else this.setTaskStatus("");
+      }
     } catch (err) {
       this.setTaskStatus(
         err instanceof Error ? err.message : "Task action failed",
@@ -10793,7 +11669,7 @@ class TerminalManager {
       return [];
     }
 
-    return loadRecentWorkspaceEntries(window.localStorage);
+    return loadRecentWorkspaceEntries(this.personListStorage);
   }
 
   saveRecentWorkspaceEntries(entries) {
@@ -10803,7 +11679,7 @@ class TerminalManager {
       return Array.isArray(entries) ? [...entries] : [];
     }
 
-    return saveRecentWorkspaceEntries(window.localStorage, entries);
+    return saveRecentWorkspaceEntries(this.personListStorage, entries);
   }
 
   rememberRecentWorkspace({ cwd, label } = {}) {
@@ -10958,11 +11834,14 @@ class TerminalManager {
     const targetPath = String(path || "").trim();
     if (!targetPath) return null;
 
+    let status = 0;
+    let payload = null;
     try {
       const res = await fetch(
         `/api/browse?path=${encodeURIComponent(targetPath)}&files=true`,
       );
-      const payload = await res.json().catch(() => ({}));
+      status = res.status;
+      payload = await res.json().catch(() => ({}));
       if (!res.ok || payload.error) {
         throw new Error(payload.error || "Cannot open directory");
       }
@@ -10971,7 +11850,13 @@ class TerminalManager {
     } catch (err) {
       const message =
         err instanceof Error ? err.message : "Cannot open directory";
-      alert(message);
+      this.showRefusalNotice({
+        key: "palette-directory",
+        title: "Couldn't open that folder",
+        status,
+        payload,
+        message,
+      });
       return null;
     }
   }
@@ -11236,6 +12121,23 @@ class TerminalManager {
       this.commandPaletteRegistry.register(action),
     );
 
+    // Company sign-in only: Sign out, saying who is signed in.
+    this.commandPaletteRegistry.registerProvider(() =>
+      this.companySignIn
+        ? describe([
+            {
+              id: "sign-out",
+              title: "Sign Out",
+              group: "Actions",
+              icon: "log-out",
+              keywords: ["sign out", "log out", "logout", "account"],
+              meta: this.signedInAs ? [`Signed in as ${this.signedInAs}`] : null,
+              run: () => void this.signOut(),
+            },
+          ])
+        : [],
+    );
+
     this.commandPaletteRegistry.registerProvider(() => {
       const query = this.getCommandPaletteQuery();
       if (!this.isPaletteDirectoryQuery(query)) {
@@ -11285,6 +12187,33 @@ class TerminalManager {
           );
       }
       if (!this.isPaletteBareQuery(query)) return [];
+
+      // Per-user isolation (slice I12): no file list in this mode. One row
+      // says so; choosing it shows the reason and what to use instead.
+      if (context.quickOpenUnavailable) {
+        const sentence = context.quickOpenUnavailable;
+        return [
+          {
+            id: "quick-open-unavailable",
+            title: "Quick open is not available here",
+            group: "Files",
+            icon: "info",
+            keywords: [query],
+            description:
+              window.FeatureGuide?.describePaletteAction?.(
+                "quick-open-unavailable",
+              ) || "",
+            priority: 50,
+            run: () =>
+              this.notify({
+                key: "quick-open-unavailable",
+                kind: "info",
+                title: "Quick open is not available here",
+                body: sentence,
+              }),
+          },
+        ];
+      }
 
       // One MRU snapshot per query: rankOf per candidate re-read and
       // re-parsed localStorage for every one of up to 5000 files.
@@ -11564,9 +12493,10 @@ class TerminalManager {
       });
     });
 
-    // "$" mode — saved commands (localStorage), run in the active terminal.
+    // "$" mode — the person's saved commands (kept in their settings on the
+    // server), typed into the active terminal only when they pick one here.
     this.savedCommandsStore = window.PaletteProviders.createSavedCommandsStore(
-      window.localStorage,
+      this.personListStorage,
     );
     this.commandPaletteRegistry.registerProvider(() => {
       const query = this.getCommandPaletteQuery();
@@ -11624,7 +12554,22 @@ class TerminalManager {
     active.terminal?.focus();
   }
 
+  // Saved commands can change only while this page knows whose settings it
+  // holds (web/person-lists.js listsWritable). Otherwise one plain notice.
+  savedCommandsWritable() {
+    const writable = window.PersonLists?.listsWritable;
+    if (typeof writable !== "function" || writable(this.settingsStore)) return true;
+    this.notify({
+      key: "saved-commands-unavailable",
+      kind: "info",
+      title: "Saved commands are not available yet",
+      body: "Saved commands are not available until this page has reached the server. Reload the page.",
+    });
+    return false;
+  }
+
   promptSaveCommand(prefillName = "") {
+    if (!this.savedCommandsWritable()) return;
     const name = window.prompt("Command name (palette: $name)", prefillName);
     if (!name?.trim()) return;
     const existing = this.savedCommandsStore
@@ -11635,10 +12580,21 @@ class TerminalManager {
       existing?.command || "",
     );
     if (!command?.trim()) return;
-    this.savedCommandsStore.save(name, command);
+    if (!this.savedCommandsStore.save(name, command)) {
+      const limits = window.PaletteProviders.SAVED_COMMANDS_LIMITS;
+      this.notify({
+        key: "saved-command-refused",
+        kind: "error",
+        title: "Command not saved",
+        body: limits
+          ? `A name can be up to ${limits.nameLength} characters, a command up to ${limits.commandLength}, and you can keep up to ${limits.count} commands.`
+          : "The name, the command or the list is too long.",
+      });
+    }
   }
 
   promptRemoveCommand() {
+    if (!this.savedCommandsWritable()) return;
     const names = this.savedCommandsStore
       .list()
       .map((entry) => entry.name)
@@ -11674,6 +12630,7 @@ class TerminalManager {
       wrapLines: this.wrapLines,
       quickOpenFiles: treeContext.files || [],
       quickOpenTruncated: Boolean(treeContext.truncated),
+      quickOpenUnavailable: this.unavailableSentence("files_tree"),
       isIdeMode,
       hasEditorTabs: Boolean(isIdeMode && this.editorTabs?.model?.hasTabs()),
       paneCount: this.getActiveWorkspacePaneIds().length,
@@ -11695,7 +12652,16 @@ class TerminalManager {
 
   async ensureCommandPaletteGitContext(cwd) {
     const nextCwd = String(cwd || "").trim();
-    if (!nextCwd || this.commandPaletteGitCache.has(nextCwd)) {
+    // A good answer, or "not a repository", is kept for a short time only,
+    // so new branches appear; a failed one is never kept, so the next open
+    // asks again.
+    if (
+      !nextCwd ||
+      window.CommandPaletteController?.isGitContextFresh?.(
+        this.commandPaletteGitCache.get(nextCwd),
+        Date.now(),
+      )
+    ) {
       return (
         this.commandPaletteGitCache.get(nextCwd) || {
           isGitRepo: false,
@@ -11710,20 +12676,25 @@ class TerminalManager {
         `/api/git/branches?cwd=${encodeURIComponent(nextCwd)}`,
       );
       const data = await res.json().catch(() => ({}));
+      const notGitRepo = res.ok && data?.reason === "not_a_repository";
       const payload =
         res.ok && !data.error
           ? {
               isGitRepo: true,
               gitBranches: Array.isArray(data.branches) ? data.branches : [],
               currentGitBranch: String(data.current || ""),
+              fetchedAt: Date.now(),
             }
           : {
               isGitRepo: false,
               gitBranches: [],
               currentGitBranch: "",
+              ...(notGitRepo ? { notGitRepo: true, fetchedAt: Date.now() } : {}),
             };
 
-      this.commandPaletteGitCache.set(nextCwd, payload);
+      if (payload.isGitRepo || payload.notGitRepo) {
+        this.commandPaletteGitCache.set(nextCwd, payload);
+      } else this.commandPaletteGitCache.delete(nextCwd);
       return payload;
     } catch {
       const payload = {
@@ -11731,7 +12702,7 @@ class TerminalManager {
         gitBranches: [],
         currentGitBranch: "",
       };
-      this.commandPaletteGitCache.set(nextCwd, payload);
+      this.commandPaletteGitCache.delete(nextCwd);
       return payload;
     }
   }
@@ -11749,6 +12720,13 @@ class TerminalManager {
     const cached = this.commandPaletteTreeCache.get(nextCwd);
     if (cached && Date.now() - cached.fetchedAt < COMMAND_PALETTE_TREE_TTL_MS) {
       return cached;
+    }
+    // Per-user isolation (slice I12): the file list is not available in
+    // this mode; the palette shows one row that explains, and nothing is
+    // asked of the server.
+    const treeUnavailable = this.unavailableSentence("files_tree");
+    if (treeUnavailable) {
+      return { ...empty, unavailable: treeUnavailable };
     }
 
     try {
@@ -11839,7 +12817,13 @@ class TerminalManager {
       });
       const payload = await res.json().catch(() => ({}));
       if (!res.ok || payload.error) {
-        alert(formatGitCheckoutError(payload));
+        this.showRefusalNotice({
+          key: "git-checkout",
+          title: "Couldn't switch branch",
+          status: res.status,
+          payload,
+          message: formatGitCheckoutError(payload),
+        });
         return;
       }
 
@@ -11859,7 +12843,12 @@ class TerminalManager {
         await window.gitManager.refresh();
       }
     } catch (err) {
-      alert("Failed to switch branch");
+      this.showRefusalNotice({
+        key: "git-checkout",
+        title: "Couldn't switch branch",
+        status: 0,
+        retry: () => this.switchGitBranchFromPalette(cwd, branch),
+      });
       console.error("Switch branch error:", err);
     }
   }
@@ -11984,6 +12973,7 @@ class TerminalManager {
         "exited",
         "taken_over",
         "setup_required",
+        "refused",
       ].includes(normalized)
     ) {
       return "disconnected";
@@ -12086,29 +13076,54 @@ class TerminalManager {
 
   startTelemetryRefreshLoop() {
     this.queueTelemetryRefresh(0);
-    if (this.telemetryRefreshInterval) {
-      clearInterval(this.telemetryRefreshInterval);
-    }
-    // Visible tabs poll every 5 s. Hidden tabs slow down to every 30 s (each
-    // poll costs tmux queries on the server) but never stop: agent attention
-    // (needs-input / done) only arrives through this poll, and the local
-    // notification fallback for users without web push depends on it. A tab
-    // catches up immediately when it becomes visible again.
-    this.telemetryRefreshInterval = setInterval(() => {
-      if (document.hidden) {
-        const sinceLast = Date.now() - (this.telemetryLastStartedAt || 0);
-        if (sinceLast < TELEMETRY_HIDDEN_POLL_MS) return;
-      }
-      this.queueTelemetryRefresh(0);
-    }, TELEMETRY_VISIBLE_POLL_MS);
+    // The session list refreshes on the server's change signal, after output
+    // on a visible page (at most once per 5 s) and on a slow fallback poll
+    // (15 s visible, 30 s hidden). Each poll costs tmux and git work on the
+    // server for every live session. web/telemetry-refresh.js explains the
+    // timing. Hidden tabs never stop: the signal still refreshes them, so
+    // agent attention reaches the local notification fallback.
+    this.telemetryScheduler.start();
     if (!this.telemetryVisibilityHandler) {
-      this.telemetryVisibilityHandler = () => {
-        if (!document.hidden) this.queueTelemetryRefresh(0);
-      };
+      this.telemetryVisibilityHandler = () =>
+        this.telemetryScheduler.onVisibilityChange();
       document.addEventListener(
         "visibilitychange",
         this.telemetryVisibilityHandler,
       );
+    }
+  }
+
+  // Created on first use: output can arrive before the refresh loop starts.
+  get telemetryScheduler() {
+    if (!this._telemetryScheduler) {
+      this._telemetryScheduler =
+        window.TelemetryRefresh.createTelemetryRefreshScheduler({
+          refresh: () => this.queueTelemetryRefresh(0),
+          isRefreshing: () => Boolean(this.telemetryRefreshPromise),
+          lastRefreshAt: () => this.telemetryLastStartedAt || 0,
+          isHidden: () => document.hidden,
+          // Every terminal socket opts in to the change signal (agents=1).
+          hasSignalChannel: () =>
+            [...this.terminals.values()].some(
+              (terminal) => terminal.ws?.ws?.readyState === WebSocket.OPEN,
+            ),
+        });
+    }
+    return this._telemetryScheduler;
+  }
+
+  // Terminal output: a visible page refreshes the session list soon (the
+  // live folder after "cd"), at most once per 5 s; a hidden page never does.
+  noteTerminalOutput() {
+    this.telemetryScheduler.onOutput();
+  }
+
+  // Terminal input: a submitted line or an interrupt (Enter, Ctrl-C) is what
+  // changes the session list (folder, running command, ports), so the output
+  // that answers it refreshes the list as soon as it goes quiet.
+  noteTerminalInput(data) {
+    if (window.TelemetryRefresh.isSubmittingInput(data)) {
+      this.telemetryScheduler.onSubmit();
     }
   }
 
@@ -12140,55 +13155,61 @@ class TerminalManager {
           : [];
         this._operatorCatalog = await operatorsPromise;
         this.updateSessionsAvailableBadge(this._sessionCatalog);
-        const telemetryById = new Map(
-          serverTerminals
-            .filter((terminal) => terminal?.id)
-            .map((terminal) => [terminal.id, terminal]),
-        );
-
-        this.terminals.forEach((terminal, id) => {
-          const next = telemetryById.get(id);
-          if (!next) return;
-          // Before the runtime-state render, so the tab badge dot uses this
-          // poll's screen status, not the previous one.
-          terminal.agentStatus = next.agentStatus ?? null;
-          this.applyTerminalRuntimeState(id, {
-            running: Boolean(next.running ?? next.busy),
-            lastExitCode:
-              typeof next.lastExitCode === "number" ? next.lastExitCode : null,
-            agentName: next.agentName || null,
-            agentState: next.agentState || null,
-            agentTurnCompletedAt: next.agentTurnCompletedAt || null,
-          });
-          terminal.ports = normalizeWorkspacePorts(next.ports);
-          terminal.isWorktree = Boolean(next.isWorktree);
-          terminal.backendMode = next.backendMode || null;
-          terminal.supportsLinkedView = Boolean(next.supportsLinkedView);
-          terminal.recentTools = Array.isArray(next.recentTools)
-            ? next.recentTools
-            : [];
-          this.applyTerminalAttention(terminal, next, id);
-          // Under tmux the server reads the pane's live cwd on every poll, so
-          // it is authoritative (bash emits no OSC 7 and tmux would not
-          // forward it). The raw backend only knows the spawn cwd, so there
-          // it just fills a missing client cwd.
-          const liveCwd = window.LiveCwd?.resolveServerLiveCwd?.({
-            clientCwd: terminal.cwd,
-            serverCwd: next.cwd,
-            backendMode: next.backendMode || terminal.backendMode,
-            clientCwdUpdatedAt: terminal.cwdUpdatedAt || 0,
-            requestStartedAt,
-          });
-          if (liveCwd) this.applyLiveCwd(id, liveCwd);
+        // Every row first, then one redraw of the tabs (not one per
+        // terminal).
+        window.TelemetryRefresh.applyTelemetryRows({
+          terminals: this.terminals,
+          rows: this._sessionCatalog,
+          render: () => {
+            this.pruneAttentionSeen(this._sessionCatalog);
+            this.updateTabGroups();
+          },
+          applyRow: (terminal, id, next) => {
+            // Before the runtime state, so the tab badge dot uses this poll's
+            // screen status, not the previous one.
+            terminal.agentStatus = next.agentStatus ?? null;
+            this.applyTerminalRuntimeState(
+              id,
+              {
+                running: Boolean(next.running ?? next.busy),
+                lastExitCode:
+                  typeof next.lastExitCode === "number"
+                    ? next.lastExitCode
+                    : null,
+                agentName: next.agentName || null,
+                agentState: next.agentState || null,
+                agentTurnCompletedAt: next.agentTurnCompletedAt || null,
+              },
+              { render: false },
+            );
+            terminal.ports = normalizeWorkspacePorts(next.ports);
+            terminal.isWorktree = Boolean(next.isWorktree);
+            terminal.backendMode = next.backendMode || null;
+            terminal.supportsLinkedView = Boolean(next.supportsLinkedView);
+            terminal.recentTools = Array.isArray(next.recentTools)
+              ? next.recentTools
+              : [];
+            this.applyTerminalAttention(terminal, next, id);
+            // Under tmux the server reads the pane's live cwd on every poll, so
+            // it is authoritative (bash emits no OSC 7 and tmux would not
+            // forward it). The raw backend only knows the spawn cwd, so there
+            // it just fills a missing client cwd.
+            const liveCwd = window.LiveCwd?.resolveServerLiveCwd?.({
+              clientCwd: terminal.cwd,
+              serverCwd: next.cwd,
+              backendMode: next.backendMode || terminal.backendMode,
+              clientCwdUpdatedAt: terminal.cwdUpdatedAt || 0,
+              requestStartedAt,
+            });
+            if (liveCwd) this.applyLiveCwd(id, liveCwd);
+          },
         });
-
-        this.pruneAttentionSeen(this._sessionCatalog);
-        this.updateTabGroups();
         this.updateLinkedViewButton();
       } catch (err) {
         dbg("telemetry refresh failed", err);
       } finally {
         this.telemetryRefreshPromise = null;
+        this.telemetryScheduler.refreshDone();
       }
     })();
     return this.telemetryRefreshPromise;
@@ -12476,7 +13497,9 @@ class TerminalManager {
     }
   }
 
-  applyTerminalRuntimeState(id, nextState = {}) {
+  // render: false lets the session-list poll apply every row first and
+  // redraw the tabs once at the end.
+  applyTerminalRuntimeState(id, nextState = {}, { render = true } = {}) {
     const terminal = this.terminals.get(id);
     if (!terminal) return;
 
@@ -12540,7 +13563,7 @@ class TerminalManager {
       this.maybeNotifyCommandFinished(terminal);
     }
 
-    this.updateTabGroups();
+    if (render) this.updateTabGroups();
   }
 
   maybeNotifyCommandFinished(terminal) {
@@ -12935,15 +13958,7 @@ class TerminalManager {
   }
 
   parseOsc7Cwd(data) {
-    if (!data) return null;
-    if (data.startsWith("file://")) {
-      const withoutScheme = data.slice("file://".length);
-      const slashIndex = withoutScheme.indexOf("/");
-      if (slashIndex === -1) return null;
-      return decodeURIComponent(withoutScheme.slice(slashIndex));
-    }
-    if (data.startsWith("/")) return decodeURIComponent(data);
-    return null;
+    return window.LiveCwd?.parseOsc7Cwd?.(data) ?? null;
   }
 
   attachOsc7Handler(id, terminal) {
@@ -12994,6 +14009,28 @@ class TerminalManager {
     return true;
   }
 
+  // M8b: whether a folder refusal offers Open Setup follows the server's
+  // own onboarding decision, answered as auth.maySetup (web/access-denied.js).
+  noteSetupAccess(status) {
+    const mayOf = window.AccessDenied?.maySetupFromStatus;
+    window.AccessDenied?.setCallerMaySetup?.(mayOf ? mayOf(status) : false);
+  }
+
+  // Per-user isolation (plan slice I12): the features the server lists as
+  // unavailable in this mode (runtime.unavailableSurfaces, empty with
+  // isolation off), read from status answers this page already fetches, so
+  // the buttons explain instead of sending a request that is refused.
+  noteUnavailableSurfaces(status) {
+    const list = status?.runtime?.unavailableSurfaces;
+    window.AccessDenied?.setUnavailableSurfaces?.(list);
+    if (Array.isArray(list) && list.length) window.gitManager?.renderSyncState?.();
+  }
+
+  // The plain sentence for a listed surface, or "" when it is not listed.
+  unavailableSentence(surface) {
+    return window.AccessDenied?.describeUnavailableSurface?.(surface)?.text || "";
+  }
+
   // Allowed roots (realpaths) from /api/foundation/status, cached so a live
   // cwd outside them never lands in the working-directory field. null until
   // known; a failed fetch is retried after a minute, a good list is
@@ -13011,6 +14048,8 @@ class TerminalManager {
         const res = await fetch("/api/foundation/status");
         if (!res.ok) return this.allowedRoots;
         const status = await res.json();
+        this.noteUnavailableSurfaces(status);
+        this.noteSetupAccess(status);
         const roots = (Array.isArray(status?.roots) ? status.roots : [])
           .filter((root) => root && root.status !== "missing")
           .map((root) => root.path)
@@ -13610,8 +14649,9 @@ class TerminalManager {
       void this.openSessionsPanel();
     });
 
+    // The server's change signal (agents_changed frame): refresh now.
     window.addEventListener("deckterm:agents-changed", () =>
-      this.queueTelemetryRefresh(0),
+      this.telemetryScheduler.onSignal(),
     );
     window.addEventListener("resize", () => {
       // Re-clamp (not saved) so the panel never exceeds half of a shrunken
@@ -13862,7 +14902,12 @@ class TerminalManager {
           body:
             res?.status === 404
               ? "The operator ended or is not available to you."
-              : body?.error || "Try again in a moment.",
+              : window.AccessDenied?.refusalText?.(body, {
+                  status: res?.status,
+                  fallback: "Try again in a moment.",
+                }) ||
+                body?.error ||
+                "Try again in a moment.",
         });
       }
     } finally {
@@ -13924,7 +14969,13 @@ class TerminalManager {
         chip.setAttribute("aria-label", `${phone.label}. Open Sessions`);
         chip.title = phone.label;
         chip.dataset.attention =
-          counts.needsYou > 0 ? "needs-you" : counts.done > 0 ? "done" : "";
+          counts.needsYou > 0
+            ? "needs-you"
+            : counts.error > 0
+              ? "error"
+              : counts.done > 0
+                ? "done"
+                : "";
       }
     }
 
@@ -14000,24 +15051,33 @@ class TerminalManager {
       isLocallyOpen: false,
     });
     if (action?.kind !== "attach") return false;
-    await this.cancelScheduledTerminalClose(sessionId);
-    await this.reconnectToTerminal(
-      sessionId,
-      session.cwd,
-      this.sessionRegistry.get(sessionId),
-      {
-        backendMode: session.backendMode || null,
-        supportsLinkedView: Boolean(session.supportsLinkedView),
-      },
-    );
+    // A double click must not mount the session twice (the Sessions sheet
+    // shares this guard).
+    this.sessionAttachesInFlight ||= new Set();
+    if (this.sessionAttachesInFlight.has(sessionId)) return false;
+    this.sessionAttachesInFlight.add(sessionId);
+    try {
+      await this.cancelScheduledTerminalClose(sessionId);
+      await this.reconnectToTerminal(
+        sessionId,
+        session.cwd,
+        this.sessionRegistry.get(sessionId),
+        {
+          backendMode: session.backendMode || null,
+          supportsLinkedView: Boolean(session.supportsLinkedView),
+        },
+      );
+    } finally {
+      this.sessionAttachesInFlight.delete(sessionId);
+    }
     this.switchTo(sessionId);
     this.updateSessionsAvailableBadge();
     this.queueTelemetryRefresh(0);
     return true;
   }
 
-  // "Next": needs you first, then done-unseen, skipping the active, visible
-  // session. Visiting a done session marks it seen, so the next press moves
+  // "Next": needs you first, then an unseen error, then done-unseen, skipping
+  // the active, visible session. Visiting a done session marks it seen, so the next press moves
   // on. Returns whether it went somewhere.
   async goToNextAgent() {
     const overview = window.AgentOverview;
@@ -14699,6 +15759,27 @@ class TerminalManager {
     }
   }
 
+  // The repository's top folder git named for a git panel folder, from the
+  // shared status cache (fetched once when absent); null when unknown. A diff
+  // tab's relPath is a status path, relative to that top folder.
+  async gitRepoRoot(cwd) {
+    try {
+      return gitStatusTop(await this.gitStatusStore?.getStatus?.(cwd));
+    } catch {
+      return null;
+    }
+  }
+
+  // True when the cached status of a git panel folder says the server could
+  // not tell where its paths belong (rootUnknown): no file place is built.
+  async gitRepoRootUnknown(cwd) {
+    try {
+      return gitStatusRootUnknown(await this.gitStatusStore?.getStatus?.(cwd));
+    } catch {
+      return false;
+    }
+  }
+
   // Resolve a diff tab's two document sides through the gated git/file endpoints.
   async fetchDiffTabSources(ref) {
     const cwd = ref.cwd || this.currentCwd || "";
@@ -14713,7 +15794,11 @@ class TerminalManager {
       return typeof data.content === "string" ? data.content : "";
     };
     const worktree = async () => {
-      const abs = `${cwd.replace(/\/$/, "")}/${relPath}`;
+      if (await this.gitRepoRootUnknown(cwd)) {
+        notifyGitTopUnknown();
+        return "";
+      }
+      const abs = gitTopFilePath(cwd, relPath, await this.gitRepoRoot(cwd));
       const res = await fetch(
         `/api/files/content?path=${encodeURIComponent(abs)}`,
       );
@@ -14843,10 +15928,13 @@ class TerminalManager {
       probe(
         `/api/git/show?${new URLSearchParams({ cwd, commit, path: r.relPath }).toString()}`,
       );
-    const fileProbe = () =>
-      probe(
-        `/api/files/content?path=${encodeURIComponent(`${cwd}/${r.relPath}`)}`,
-      );
+    const fileProbe = async () => {
+      // No guessed place: keep the tab; opening it says git is busy.
+      if (await this.gitRepoRootUnknown(cwd)) return true;
+      const root = await this.gitRepoRoot(cwd);
+      const abs = gitTopFilePath(cwd, r.relPath, root);
+      return probe(`/api/files/content?path=${encodeURIComponent(abs)}`);
+    };
 
     // Map mode → the exact (endpoint, ref) probes the diff actually renders.
     let probes;
@@ -15514,6 +16602,7 @@ class TerminalManager {
   }
 
   async checkExistingTerminals() {
+    const setupStatusReady = this.loadSetupStatus();
     try {
       const res = await fetch("/api/terminals", {
         headers: { "X-DeckTerm-Client-Id": this.clientInstanceId },
@@ -15578,6 +16667,10 @@ class TerminalManager {
     } catch (err) {
       console.error("Failed to check existing terminals:", err);
     }
+    // While setup is pending, or nobody could be signed in, a terminal cannot
+    // open: leave the launcher's card on screen instead of trying anyway.
+    await setupStatusReady;
+    if (this.planLauncherSetup()) return;
     await this.createTerminal(false, { skipBootstrapWait: true });
   }
 
@@ -15679,13 +16772,14 @@ class TerminalManager {
     dbg(`[reconnect] WebSocket URL: ${wsUrl}`);
 
     const ws = new ReconnectingWebSocket(wsUrl, id, {
+      onInput: (data) => this.noteTerminalInput(data),
       onMessage: (data) => {
         // Log first 100 chars of received data for debugging
         if (data.length > 0 && data.length < 200) {
           dbg(`[reconnect] Received data for ${id}: ${data.length} bytes`);
         }
         terminal.write(data);
-        this.queueTelemetryRefresh();
+        this.noteTerminalOutput();
       },
       onStatusChange: (status, extra) => {
         dbg(`[reconnect] Status change for ${id}: ${status}`, extra);
@@ -15703,6 +16797,7 @@ class TerminalManager {
       onHaltTouchScroll: () => this.terminals.get(id)?.touchScroll?.halt(),
       onInputDropped: () => this.showInputDroppedNotice(id),
       getReconnectBehavior: () => this.reconnectBehavior,
+      isCompanySignIn: () => this.companySignIn,
     });
 
     const inputState = this.createInputState();
@@ -16701,10 +17796,12 @@ class TerminalManager {
       );
     }
 
-    // OSC52 clipboard support (xterm.js 6.0+)
+    // OSC 52 (a program's copy): handled here and nowhere else. The rules in
+    // web/terminal-clipboard.js decide by the terminal it came from; true
+    // tells xterm.js the sequence is handled, and nothing answers it.
     if (terminal.parser?.registerOscHandler) {
       terminal.parser.registerOscHandler(52, (data) => {
-        this.clipboardManager.handleOsc52(data);
+        this.clipboardManager.handleTerminalCopy(id, data);
         return true;
       });
     }
@@ -16910,6 +18007,9 @@ class TerminalManager {
         else this.searchController?.next();
       } else if (e.key === "Escape") {
         e.preventDefault();
+        // Only the bar closes: in fullscreen the page's own Escape handler
+        // would also leave fullscreen.
+        e.stopPropagation();
         this.closeTerminalSearch({ refocus: true });
       }
     });
@@ -17073,6 +18173,13 @@ class TerminalManager {
     t.reconnectCountdownTimer = null;
 
     const formatAttempt = window.ReconnectClassify.formatReconnectAttempt;
+    // M8b: Open Setup only where it can help (before the first owner exists,
+    // or for a caller the server lets into Setup, auth.maySetup); the server
+    // enforces the same (decideSetupAccess).
+    const offersSetup =
+      window.AccessDenied?.setupOverlayOffersSetup?.({
+        bootstrapped: this.setupStatus?.bootstrap?.bootstrapped,
+      }) ?? true;
     const overlayConfigs = {
       connected: { hidden: true },
       reconnecting: {
@@ -17117,10 +18224,33 @@ class TerminalManager {
         message:
           "Terminal access is locked — server setup (bootstrap) or permission is required.",
         actions: `
-        <button class="btn btn-primary" data-overlay-action="setup">Open Setup</button>
+        ${offersSetup ? '<button class="btn btn-primary" data-overlay-action="setup">Open Setup</button>' : ""}
         <button class="btn" data-overlay-action="retry">Retry</button>
         <button class="btn" data-overlay-action="close">Close</button>
       `,
+      },
+      // M8b: the server refused this terminal's connection and said why
+      // (ReconnectingWebSocket asked once); reconnecting has stopped.
+      refused: {
+        icon: "🔒",
+        message:
+          status === "refused"
+            ? window.ReconnectClassify.refusedOverlayMessage?.(
+                extra || {},
+                window.AccessDenied?.refusalText,
+              )
+            : "",
+        actions: `
+        <button class="btn btn-primary" data-overlay-action="new-terminal">New Terminal</button>
+        <button class="btn" data-overlay-action="retry">Retry</button>
+        <button class="btn" data-overlay-action="close">Close</button>
+      `,
+      },
+      signin_required: {
+        icon: "🔒",
+        message:
+          "Your sign-in has ended. This terminal keeps running; sign in again to reconnect.",
+        actions: "",
       },
       taken_over: {
         icon: "📱",
@@ -17163,7 +18293,7 @@ class TerminalManager {
           return;
         }
         if (action === "setup") {
-          this.openSetupPanel?.();
+          void this.openSetupForRefusal();
           return;
         }
         if (action === "close") {
@@ -17209,6 +18339,7 @@ class TerminalManager {
     }
 
     this.updateOverlay(id, effectiveStatus, extra);
+    if (effectiveStatus === "signin_required") this.showSignInEnded();
     if (id === this.activeId) {
       this.updateConnectionStatus(
         t
@@ -17321,6 +18452,10 @@ class TerminalManager {
     if (!t) return;
 
     if (message.phase === "replay-start") {
+      // Output replayed after a reconnect is old output: an OSC 52 copy in it
+      // is dropped (web/terminal-clipboard.js) until "ready" below. Each
+      // replay is numbered, so an older replay's end cannot clear this one.
+      window.TerminalClipboard?.beginReplay(t);
       t.awaitingReconnectReady = true;
       t.connectionStatus = "reconnecting";
       if (id === this.activeId) {
@@ -17343,6 +18478,20 @@ class TerminalManager {
 
     if (message.phase === "ready") {
       t.awaitingReconnectReady = false;
+      if (t.clipboardReplaying) {
+        // xterm.js parses written output later; the callback of an empty
+        // write runs once everything written before it (the replay) is
+        // parsed, so the flag stays up for all of the replay. It clears only
+        // this replay's mark: a newer replay that started meanwhile stays
+        // marked until its own "ready".
+        const replay = t.clipboardReplaySeq;
+        const end = () => window.TerminalClipboard?.endReplay(t, replay);
+        if (typeof t.terminal?.write === "function") {
+          t.terminal.write("", end);
+        } else {
+          end();
+        }
+      }
       if (id === this.activeId) {
         if (this.isTouchLayout()) {
           // On touch, focus means the keyboard: a reconnect never opens it.
@@ -17574,15 +18723,22 @@ class TerminalManager {
       cwd: cwdOverride,
       createRequest = null,
     } = options;
-    if (!skipBootstrapWait) {
-      await this.waitForBootstrap();
-    }
-    await this.waitForFontMetrics();
-
-    let cwd = cwdOverride || this.getCurrentDirectoryValue() || undefined;
-    const { cols, rows } = this.estimateInitialTerminalSize(split);
+    // What the server answered, for the refusal toast: { status, payload }.
+    // `answered` tells "no answer at all" apart from a failure in this page.
+    let refusal = null;
+    let answered = false;
 
     try {
+      // Inside the try: a failure here used to be an unhandled rejection
+      // that only the console showed.
+      if (!skipBootstrapWait) {
+        await this.waitForBootstrap();
+      }
+      await this.waitForFontMetrics();
+
+      let cwd = cwdOverride || this.getCurrentDirectoryValue() || undefined;
+      const { cols, rows } = this.estimateInitialTerminalSize(split);
+
       const postTerminal = (requestCwd) =>
         createRequest
           ? createRequest({ cols, rows })
@@ -17592,14 +18748,17 @@ class TerminalManager {
               body: JSON.stringify({ cwd: requestCwd, cols, rows }),
             });
       let res = await postTerminal(cwd);
+      answered = true;
 
       if (!res.ok) {
         // Surface the backend's real reason (e.g. SQLITE_BUSY-driven 500,
         // max-terminals limit, bad cwd) instead of a generic, doubled message.
         let reason = `HTTP ${res.status}`;
         let denialReason = null;
+        let denialPayload = null;
         try {
           const body = await res.json();
+          denialPayload = body;
           reason = body.message || body.error || reason;
           denialReason = body.reason || null;
         } catch (_) {
@@ -17628,15 +18787,20 @@ class TerminalManager {
             });
           } else {
             reason = `HTTP ${res.status}`;
+            denialPayload = null;
             try {
               const body = await res.json();
+              denialPayload = body;
               reason = body.message || body.error || reason;
             } catch (_) {
               /* non-JSON body — keep the status code */
             }
           }
         }
-        if (!res.ok) throw new Error(reason);
+        if (!res.ok) {
+          refusal = { status: res.status, payload: denialPayload };
+          throw new Error(reason);
+        }
       }
 
       const terminalInfo = await res.json();
@@ -17712,9 +18876,10 @@ class TerminalManager {
         this.terminalSocketUrl(id),
         id,
         {
+          onInput: (data) => this.noteTerminalInput(data),
           onMessage: (data) => {
             terminal.write(data);
-            this.queueTelemetryRefresh();
+            this.noteTerminalOutput();
           },
           onStatusChange: (status, extra) =>
             this.handleStatusChange(id, status, extra),
@@ -17727,6 +18892,7 @@ class TerminalManager {
             this.terminals.get(id)?.touchScroll?.halt(),
           onInputDropped: () => this.showInputDroppedNotice(id),
           getReconnectBehavior: () => this.reconnectBehavior,
+          isCompanySignIn: () => this.companySignIn,
         },
       );
 
@@ -17857,7 +19023,26 @@ class TerminalManager {
       return terminalInfo;
     } catch (err) {
       console.error("Failed to create terminal:", err);
-      alert("Failed to create terminal: " + err.message);
+      const message = err instanceof Error ? err.message : String(err || "");
+      const title = "Couldn't open a terminal";
+      this.showRefusalNotice({
+        key: "terminal-create",
+        title,
+        status: refusal ? refusal.status : 0,
+        payload: refusal?.payload || null,
+        message,
+        retry: () => this.createTerminal(split, options),
+        // The server did answer and accept: the failure is in this page.
+        notice:
+          answered && !refusal
+            ? {
+                kind: "error",
+                title,
+                body: `${message || "Something went wrong in this page"}. Reload the page, then try again.`,
+                action: "reload",
+              }
+            : null,
+      });
       return null;
     }
   }
@@ -17867,12 +19052,15 @@ class TerminalManager {
     const active = this.getActiveTerminal();
     if (!this.canCreateLinkedView(active)) return;
 
+    let status = 0;
+    let payload = null;
     try {
       const res = await fetch(
         `/api/terminals/${encodeURIComponent(this.activeId)}/linked-view`,
         { method: "POST" },
       );
-      const payload = await res.json().catch(() => ({}));
+      status = res.status;
+      payload = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(payload.error || "Failed to create linked view");
       }
@@ -17885,7 +19073,14 @@ class TerminalManager {
       });
     } catch (err) {
       console.error("Failed to create linked view:", err);
-      alert(`Failed to create linked view: ${err.message}`);
+      this.showRefusalNotice({
+        key: "linked-view",
+        title: "Couldn't open a linked view",
+        status,
+        payload: status && status >= 400 ? payload : null,
+        message: err instanceof Error ? err.message : "",
+        retry: () => this.createLinkedView(),
+      });
     }
   }
 
@@ -19021,10 +20216,20 @@ class TerminalManager {
   }
 
   async loadDir(path) {
+    let status = 0;
     try {
       const res = await fetch(`/api/browse?path=${encodeURIComponent(path)}`);
+      status = res.status;
       const data = await res.json();
-      if (data.error) return alert(data.error);
+      if (data.error) {
+        this.showRefusalNotice({
+          key: "dir-picker",
+          title: "Couldn't open that folder",
+          status,
+          payload: data,
+        });
+        return;
+      }
 
       this.currentDirPath = data.path;
       this.selectedDir = data.path;
@@ -19032,21 +20237,22 @@ class TerminalManager {
       this.renderDirList(data);
     } catch (err) {
       console.error("Failed to load directory:", err);
+      this.showRefusalNotice({
+        key: "dir-picker",
+        title: "Couldn't open that folder",
+        status,
+        message: "The server's answer could not be read.",
+      });
     }
   }
 
   renderDirBreadcrumb(path) {
-    const parts = path.split("/").filter(Boolean);
-    let html = '<a data-path="/">/</a>';
-    let currentPath = "";
-    for (const part of parts) {
-      currentPath += "/" + part;
-      html += ` / <a data-path="${currentPath}">${part}</a>`;
-    }
-
     const breadcrumb = document.getElementById("dir-breadcrumb");
     if (breadcrumb) {
-      breadcrumb.innerHTML = html;
+      // DOM nodes, not markup: a folder name is file-system data.
+      breadcrumb.replaceChildren(
+        ...window.DirPicker.buildDirBreadcrumbNodes(document, path),
+      );
       breadcrumb
         .querySelectorAll("a")
         .forEach((a) =>
@@ -19062,18 +20268,14 @@ class TerminalManager {
 
     if (data.path !== "/") {
       const parent = data.path.split("/").slice(0, -1).join("/") || "/";
-      const parentEl = document.createElement("div");
-      parentEl.className = "dir-item";
-      parentEl.innerHTML = "📁 ..";
+      const parentEl = window.DirPicker.createDirItem(document, "..");
       parentEl.addEventListener("click", () => this.loadDir(parent));
       parentEl.addEventListener("dblclick", () => this.loadDir(parent));
       list.appendChild(parentEl);
     }
 
     for (const dir of data.dirs) {
-      const el = document.createElement("div");
-      el.className = "dir-item";
-      el.innerHTML = `📁 ${dir}`;
+      const el = window.DirPicker.createDirItem(document, dir);
       el.addEventListener("click", () => {
         list
           .querySelectorAll(".dir-item")

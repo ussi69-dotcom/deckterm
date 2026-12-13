@@ -1,3 +1,5 @@
+import { runBoundedCommand } from "./services/bounded-command";
+
 export type TmuxSessionClient = {
   tty: string;
   pid: number;
@@ -8,7 +10,14 @@ type SyncTmuxSessionClientsOptions = {
   maxAttempts?: number;
   delayMs?: number;
   socketPath?: string;
+  /** Limit of each list-clients call (limits S11): a tmux server that does
+   *  not answer makes this give up instead of hanging. Default 5000 ms. */
+  timeoutMs?: number;
+  /** Environment of the list-clients call; the service's own by default. */
+  env?: Record<string, string | undefined>;
 };
+
+const LIST_CLIENTS_TIMEOUT_MS = 5_000;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -68,10 +77,13 @@ export function buildTmuxClientResizeCommands(
   return commands;
 }
 
+/** The session's clients; null when tmux did not answer in time. */
 async function listTmuxSessionClients(
   sessionName: string,
-  socketPath?: string,
-): Promise<TmuxSessionClient[]> {
+  socketPath: string | undefined,
+  timeoutMs: number,
+  env: Record<string, string | undefined> | undefined,
+): Promise<TmuxSessionClient[] | null> {
   const command = [
     "tmux",
     ...(socketPath ? ["-S", socketPath] : []),
@@ -79,10 +91,9 @@ async function listTmuxSessionClients(
     "-F",
     "#{client_tty}\t#{client_pid}\t#{session_name}",
   ];
-  const clientProc = Bun.spawn(command, { stdout: "pipe", stderr: "pipe" });
-  const output = await new Response(clientProc.stdout).text();
-  await clientProc.exited;
-  return parseTmuxSessionClients(output, sessionName);
+  const res = await runBoundedCommand(command, { env, timeoutMs });
+  if (res.timedOut) return null;
+  return parseTmuxSessionClients(res.stdout, sessionName);
 }
 
 export async function syncTmuxSessionClients(
@@ -96,13 +107,18 @@ export async function syncTmuxSessionClients(
     maxAttempts = 6,
     delayMs = 25,
     socketPath,
+    timeoutMs = LIST_CLIENTS_TIMEOUT_MS,
+    env,
   } = options;
 
   let clients: TmuxSessionClient[] = [];
   const attempts = waitForClient ? Math.max(1, maxAttempts) : 1;
 
   for (let attempt = 0; attempt < attempts; attempt++) {
-    clients = await listTmuxSessionClients(sessionName, socketPath);
+    const listed = await listTmuxSessionClients(sessionName, socketPath, timeoutMs, env);
+    // No answer: waiting for a client the server cannot report is pointless.
+    if (listed === null) break;
+    clients = listed;
     if (clients.length > 0) break;
     if (attempt + 1 < attempts) {
       await sleep(delayMs);

@@ -63,6 +63,16 @@ function getScm() {
       groupStatusFiles,
       ...(typeof splitRepoPath === "function" ? { splitRepoPath } : {}),
       ...(typeof statusWord === "function" ? { statusWord } : {}),
+      ...(typeof gitStatusFilePath === "function" ? { gitStatusFilePath } : {}),
+      ...(typeof gitTopFilePath === "function" ? { gitTopFilePath } : {}),
+      ...(typeof gitTopRelPath === "function" ? { gitTopRelPath } : {}),
+      ...(typeof gitHistoryTarget === "function" ? { gitHistoryTarget } : {}),
+      ...(typeof notifyGitTopUnknown === "function"
+        ? { notifyGitTopUnknown }
+        : {}),
+      ...(typeof GIT_TOP_UNKNOWN_NOTICE === "string"
+        ? { GIT_TOP_UNKNOWN_NOTICE }
+        : {}),
       ...(typeof isNotRepositoryStatus === "function"
         ? { isNotRepositoryStatus }
         : {}),
@@ -486,6 +496,9 @@ class GitScmViewController {
         collStashes: !!this.collapsed.stashes,
         collHistory: !!this.collapsed.history,
         histScope: this.historyScope,
+        // The file history waits for the status of the panel's folder.
+        histTarget:
+          this.historyScope === "file" ? this.activeFileHistoryTarget() : null,
       });
     } catch {
       return null;
@@ -671,9 +684,10 @@ class GitScmViewController {
   async fetchConflictEligibility(file, generation) {
     let eligible = false;
     try {
-      const cwd = (this.cwd() || "").replace(/\/$/, "");
+      const abs = this.statusFilePath(file.path);
+      if (!abs) return;
       const res = await fetch(
-        `/api/files/content?path=${encodeURIComponent(`${cwd}/${file.path}`)}`,
+        `/api/files/content?path=${encodeURIComponent(abs)}`,
       );
       if (res.ok) {
         const data = await res.json().catch(() => ({}));
@@ -728,21 +742,39 @@ class GitScmViewController {
     // Resolve the scope path: file-scope (6b) needs an active editor file, else
     // null (repo-wide, 6a). When file-scope is selected but no file is active,
     // show a hint instead of mounting an empty repo log.
-    const desiredPath =
-      this.historyScope === "file" ? this.activeFileRelPath() : null;
+    // It waits (no request) until the status of the panel's folder is known,
+    // and says git is busy when that status could not tell the top folder.
+    const target =
+      this.historyScope === "file" ? this.activeFileHistoryTarget() : null;
+    const desiredPath = target?.state === "path" ? target.path : null;
+    // The top folder that path was named from, read in the same step as the
+    // path (activeFileHistoryTarget reads the same status): the controller
+    // keeps the pair, so a status that arrives later cannot change one of them.
+    const desiredTop = desiredPath
+      ? (this.gitManager?.state?.root ?? null)
+      : null;
     if (this.historyScope === "file" && !desiredPath) {
       if (this._historyCtl) {
         this._historyCtl.unmount();
         this._historyCtl = null;
       }
       this._historyPath = null;
+      const notice = getScm()?.GIT_TOP_UNKNOWN_NOTICE || "Git is busy; try again in a moment.";
       body.innerHTML =
-        '<p class="ide-scm-empty">Open a file to see its history</p>';
+        target?.state === "loading"
+          ? '<p class="ide-scm-empty">Loading history…</p>'
+          : target?.state === "busy"
+            ? `<p class="ide-scm-empty">${this.esc(notice)}</p>`
+            : '<p class="ide-scm-empty">Open a file to see its history</p>';
       return;
     }
 
-    // Recreate the controller when the scope path changes (repo↔file, file→file).
-    if (this._historyCtl && this._historyPath !== desiredPath) {
+    // Recreate the controller when the scope path changes (repo↔file, file→file)
+    // or the top folder the path is named from.
+    if (
+      this._historyCtl &&
+      (this._historyPath !== desiredPath || this._historyTop !== desiredTop)
+    ) {
       this._historyCtl.unmount();
       this._historyCtl = null;
     }
@@ -752,11 +784,16 @@ class GitScmViewController {
       // own the whole body).
       body.innerHTML = "";
       this._historyPath = desiredPath;
+      this._historyTop = desiredTop;
       this._historyCtl = new ghv.GitHistoryViewController({
         document: this.doc,
         getTerminalManager: this.getTerminalManagerFn,
         getCwd: () => this.cwd(),
         path: desiredPath,
+        // The top folder the path was named from (gitTop), and a status
+        // refresh after the server says the repository changed since.
+        gitTop: desiredTop,
+        onGitTopChanged: () => void this.refresh(),
       });
       this._historyCtl.mount(body);
     } else {
@@ -765,16 +802,33 @@ class GitScmViewController {
     }
   }
 
-  // The active editor file's path relative to the repo cwd, or null. Powers
-  // file-scoped (6b) history: the TerminalManager exposes the active file tab's
-  // ABSOLUTE path; we strip the cwd prefix so /api/git/log?path= is repo-relative.
+  // The active editor file's path relative to the repository's top folder git
+  // named (the Git panel's status), or null. Powers file-scoped (6b) history:
+  // the TerminalManager exposes the active file tab's ABSOLUTE path. The
+  // server starts /api/git/log?path= and reads /api/git/show in that top
+  // folder, so the path is named from there, as status paths are
+  // (gitTopRelPath in git-scm.js); without a known top, from the panel's folder.
+  // null also while the status of the panel's folder is not known yet, or
+  // could not tell the top folder (activeFileHistoryTarget).
   activeFileRelPath() {
-    const tm = this.terminalManager;
-    const abs = tm?.getActiveEditorFilePath?.();
-    if (!abs) return null;
-    const cwd = (this.cwd() || "").replace(/\/$/, "");
-    if (cwd && abs.startsWith(`${cwd}/`)) return abs.slice(cwd.length + 1);
-    return null;
+    const target = this.activeFileHistoryTarget();
+    return target.state === "path" ? target.path : null;
+  }
+
+  // What the file history may ask for (gitHistoryTarget in git-scm.js): wait
+  // while the Git panel has no status for its current folder, say git is
+  // busy on `rootUnknown`, else the active file named from the top folder.
+  activeFileHistoryTarget() {
+    const abs = this.terminalManager?.getActiveEditorFilePath?.() || null;
+    const decide = getScm()?.gitHistoryTarget;
+    const state = this.gitManager?.state || {};
+    const cwd = this.cwd() || "";
+    if (typeof decide !== "function") return { state: "loading" };
+    return decide(abs, cwd, {
+      known: !!cwd && state.statusCwd === cwd,
+      rootUnknown: state.rootUnknown === true,
+      top: state.root,
+    });
   }
 
   // Reflect the active history scope on the Repo/File toggle buttons.
@@ -1073,6 +1127,19 @@ class GitScmViewController {
     return gm?.state?.cwd || gm?.currentCwd || "";
   }
 
+  // The file path of a path the status listed: joined to the repository's
+  // top folder git named, as the Git panel learned it from the status
+  // (gitTopFilePath in git-scm.js), or to the panel's folder when that top is
+  // not known. The file routes decide whether the person may open it.
+  statusFilePath(relPath) {
+    // The status could not tell the top folder: no place from a guess.
+    if (this.gitManager?.state?.rootUnknown) return null;
+    const join = getScm()?.gitTopFilePath;
+    const cwd = (this.cwd() || "").replace(/\/$/, "");
+    if (typeof join !== "function") return `${cwd}/${relPath}`;
+    return join(this.cwd(), relPath, this.gitManager?.state?.root);
+  }
+
   // Open a file's diff as an editor tab (Slice-4 API). Staged files → mode
   // "staged" (diffs the INDEX side); everything else → "working".
   openDiff(relPath, mode) {
@@ -1085,8 +1152,11 @@ class GitScmViewController {
   openFile(relPath) {
     const tm = this.terminalManager;
     if (!tm || !relPath) return;
-    const cwd = (this.cwd() || "").replace(/\/$/, "");
-    const abs = `${cwd}/${relPath}`;
+    const abs = this.statusFilePath(relPath);
+    if (!abs) {
+      getScm()?.notifyGitTopUnknown?.();
+      return;
+    }
     if (tm.handleExplorerOpenFile)
       tm.handleExplorerOpenFile(abs, { pinned: false });
     else tm.openFileInEditor?.(abs);

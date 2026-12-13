@@ -5,12 +5,14 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   readlinkSync,
   rmSync,
+  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -18,6 +20,8 @@ import {
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { MANIFEST_NAME, buildManifestText } from "../scripts/release-manifest";
+import { cpSync } from "node:fs";
 
 const repoRoot = resolve(import.meta.dir, "..");
 const roots: string[] = [];
@@ -680,3 +684,1191 @@ test("rollback refuses a target that is already the running release", async () =
     expect(existsSync(setup.servicePidFile)).toBe(false);
   }
 }, 30_000);
+
+
+// ── First-install mode (installer plan, slice 7) ───────────────────────────
+
+// Runs before the fake backend: it records what each process saw at start and,
+// like a real first start without an owner, writes a bootstrap token into its
+// own state folder. The spy file lets the tests check where every token went.
+const FIRST_INSTALL_PROBE = String.raw`
+import * as probeFs from "node:fs";
+import * as probePath from "node:path";
+{
+  const probeState = process.env.DECKTERM_STATE_DIR;
+  const spy = process.env.FAKE_FIRST_INSTALL_SPY;
+  if (probeState && spy) {
+    const existed = probeFs.existsSync(probeState);
+    const hadDb = probeFs.existsSync(probePath.join(probeState, "deckterm.db"));
+    const umask = process.umask();
+    probeFs.mkdirSync(probeState, { recursive: true, mode: 0o700 });
+    const tokenPath = probePath.join(probeState, "bootstrap-token");
+    const token = "tok" + crypto.randomUUID().replace(/-/g, "");
+    if (!probeFs.existsSync(tokenPath)) {
+      probeFs.writeFileSync(tokenPath, token + "\n", { mode: 0o600 });
+    }
+    probeFs.appendFileSync(spy, JSON.stringify({
+      preflight: process.env.DECKTERM_PREFLIGHT === "1",
+      stateDir: probeState,
+      existed,
+      hadDb,
+      umask,
+      mode: probeFs.statSync(probeState).mode & 0o777,
+      token: probeFs.readFileSync(tokenPath, "utf8").trim(),
+    }) + "\n");
+  }
+}
+`;
+
+// A fake systemctl that knows its verbs: "stop" stops the fake service, every
+// other verb (re)starts it. It logs each call, can fail once, and can pause
+// after a ready marker so a test can interrupt the driver mid-start.
+const FAKE_SYSTEMCTL_VERBS = String.raw`#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >>"$FAKE_SYSTEMCTL_CALLS"
+if [[ "${"$"}{2:-}" == is-active ]]; then
+  active_state=${"$"}{FAKE_SYSTEMCTL_ACTIVE:-inactive}
+  printf '%s\n' "$active_state"
+  [[ "$active_state" == active ]] && exit 0
+  exit 3
+fi
+stop_service() {
+  if [[ -f "$FAKE_SERVICE_PID_FILE" ]]; then
+    old_pid=$(<"$FAKE_SERVICE_PID_FILE")
+    kill -TERM "$old_pid" 2>/dev/null || true
+    for _attempt in $(seq 1 50); do
+      kill -0 "$old_pid" 2>/dev/null || break
+      sleep 0.05
+    done
+    kill -KILL "$old_pid" 2>/dev/null || true
+    rm -f "$FAKE_SERVICE_PID_FILE"
+  fi
+}
+if [[ "${"$"}{2:-}" == stop ]]; then
+  stop_service
+  exit 0
+fi
+if [[ -n "${"$"}{FAKE_SYSTEMCTL_RELINK:-}" && "${"$"}{2:-}" == start ]]; then
+  # Simulates the state path changing after the driver's last check: the
+  # link is pointed into the release folder, state is written, start fails.
+  ln -sfn "$FAKE_SYSTEMCTL_RELINK_TO" "$FAKE_SYSTEMCTL_RELINK"
+  mkdir -p "$FAKE_SYSTEMCTL_RELINK/state"
+  : >"$FAKE_SYSTEMCTL_RELINK/state/deckterm.db"
+  exit 5
+fi
+if [[ "$FAKE_SYSTEMCTL_FAIL_ONCE" == "1" && ! -e "$FAKE_SYSTEMCTL_FAIL_MARKER" ]]; then
+  : >"$FAKE_SYSTEMCTL_FAIL_MARKER"
+  exit 5
+fi
+if [[ -n "${"$"}{FAKE_SYSTEMCTL_PAUSE_MARKER:-}" ]]; then
+  : >"$FAKE_SYSTEMCTL_PAUSE_MARKER"
+  sleep 2
+fi
+stop_service
+release_dir=$(readlink -f "$FAKE_CURRENT_LINK")
+(
+  cd "$release_dir"
+  exec env -i \
+    HOME="$FAKE_HOME" \
+    PATH="$FAKE_PATH" \
+    PORT="$FAKE_TARGET_PORT" \
+    HOST=127.0.0.1 \
+    DECKTERM_STATE_DIR="$FAKE_LIVE_STATE" \
+    DECKTERM_CAPTURE_ROOT="$FAKE_LIVE_CAPTURE" \
+    TMUX_BACKEND=1 \
+    TMUX_SESSION_NAMESPACE=live \
+    FAKE_FIRST_INSTALL_SPY="$FAKE_FIRST_INSTALL_SPY" \
+    "$FAKE_REAL_BUN" --env-file="$FAKE_SHARED_ENV" backend/index.ts
+) >>"$FAKE_SERVICE_LOG" 2>&1 &
+service_pid=$!
+printf '%s\n' "$service_pid" >"$FAKE_SERVICE_PID_FILE"
+`;
+
+interface FirstInstallFixture extends DeployFixture {
+  spy: string;
+  calls: string;
+  releasesDir: string;
+  contractsDir: string;
+}
+
+// An empty host: no current link, no release, no state folder. The shared
+// settings file and the trusted tools exist, as the installer leaves them.
+function createFirstInstallFixture(): FirstInstallFixture {
+  const setup = createDeployFixture(false);
+  rmSync(setup.currentLink);
+  rmSync(setup.oldRelease, { recursive: true, force: true });
+  rmSync(setup.liveState, { recursive: true, force: true });
+  const spy = join(setup.root, "first-install-spy.log");
+  const calls = join(setup.root, "systemctl-calls.log");
+  writeFileSync(
+    join(setup.sourceDir, "backend", "index.ts"),
+    FIRST_INSTALL_PROBE + FAKE_BACKEND,
+  );
+  writeFileSync(
+    setup.sharedEnv,
+    readFileSync(setup.sharedEnv, "utf8") + `FAKE_FIRST_INSTALL_SPY=${spy}\n`,
+    { mode: 0o600 },
+  );
+  writeExecutable(setup.systemctl, FAKE_SYSTEMCTL_VERBS);
+  return {
+    ...setup,
+    spy,
+    calls,
+    releasesDir: join(setup.deployRoot, "releases"),
+    contractsDir: join(setup.deployRoot, "shared", "schema-contracts"),
+  };
+}
+
+function firstInstallEnv(
+  setup: FirstInstallFixture,
+  targetPort: number,
+  candidatePort: number,
+): Record<string, string> {
+  return {
+    ...deployEnv(setup, targetPort, candidatePort),
+    FAKE_SYSTEMCTL_CALLS: setup.calls,
+    FAKE_FIRST_INSTALL_SPY: setup.spy,
+  };
+}
+
+function readSpy(setup: FirstInstallFixture): Array<Record<string, unknown>> {
+  if (!existsSync(setup.spy)) return [];
+  return readFileSync(setup.spy, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+function readCalls(setup: FirstInstallFixture): string[] {
+  if (!existsSync(setup.calls)) return [];
+  return readFileSync(setup.calls, "utf8").trim().split("\n").filter(Boolean);
+}
+
+function candidateDirs(setup: FirstInstallFixture): string[] {
+  return readdirSync(join(setup.deployRoot, "shared")).filter((name) =>
+    name.startsWith(".candidate-"),
+  );
+}
+
+function pathExists(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const driver = join(repoRoot, "scripts", "deploy_release.sh");
+
+test("first install on an empty host promotes, records a schema contract and starts the service", async () => {
+  const setup = createFirstInstallFixture();
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const env = firstInstallEnv(setup, targetPort, candidatePort);
+
+  const installed = await runShell(driver, ["--first-install", "first-release"], env);
+  expect(installed.exitCode).toBe(0);
+  expect(installed.stdout).toContain("production is serving release first-release");
+  expect(readlinkSync(setup.currentLink)).toBe(join(setup.releasesDir, "first-release"));
+  expect(pathExists(join(setup.deployRoot, "previous"))).toBe(false);
+  expect(readCalls(setup)).toEqual([
+    "--user is-active fake-deckterm.service",
+    "--user start fake-deckterm.service",
+  ]);
+
+  // The new release's schema contract is the baseline of the next upgrade.
+  const contractPath = join(setup.contractsDir, "first-release.json");
+  const contract = JSON.parse(readFileSync(contractPath, "utf8"));
+  expect(contract.release).toBe("first-release");
+  expect(JSON.stringify(contract.tables)).toContain("process_events");
+
+  // No backup was attempted, and the candidate never touched live state.
+  expect(existsSync(join(setup.liveState, "backups"))).toBe(false);
+  const spy = readSpy(setup);
+  const preflight = spy.filter((entry) => entry.preflight === true);
+  const live = spy.filter((entry) => entry.preflight === false);
+  expect(preflight).toHaveLength(1);
+  expect(live).toHaveLength(1);
+  // The candidate started on an empty private folder under the private umask,
+  // and its token went away with that folder.
+  expect(preflight[0]).toMatchObject({ existed: true, hadDb: false, umask: 0o077, mode: 0o700 });
+  expect(String(preflight[0].stateDir).startsWith(
+    join(setup.deployRoot, "shared", ".candidate-first-release."),
+  )).toBe(true);
+  expect(pathExists(String(preflight[0].stateDir))).toBe(false);
+  expect(live[0]).toMatchObject({ stateDir: setup.liveState, hadDb: false });
+  expect(candidateDirs(setup)).toEqual([]);
+  await expectPortClosed(candidatePort);
+  // Neither token is printed.
+  for (const entry of spy) {
+    expect(String(entry.token).length).toBeGreaterThan(10);
+    expect(installed.stdout + installed.stderr).not.toContain(String(entry.token));
+  }
+
+  // A normal upgrade now has a state database and a baseline contract.
+  const upgraded = await runShell(driver, ["second-release"], env);
+  expect(upgraded.exitCode).toBe(0);
+  expect(readlinkSync(setup.currentLink)).toBe(join(setup.releasesDir, "second-release"));
+  expect(readlinkSync(join(setup.deployRoot, "previous"))).toBe(
+    join(setup.releasesDir, "first-release"),
+  );
+  expect(
+    readdirSync(join(setup.liveState, "backups")).filter((name) => name.endsWith(".manifest.json")),
+  ).toHaveLength(1);
+  expect(existsSync(join(setup.contractsDir, "second-release.json"))).toBe(true);
+  await expectPortClosed(candidatePort);
+}, 60_000);
+
+test("first install refuses when a state database exists", async () => {
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const refusals: Array<{ prepare: (setup: FirstInstallFixture) => void; expectText: (setup: FirstInstallFixture) => string; home?: boolean }> = [
+    {
+      prepare: (setup) => {
+        mkdirSync(setup.liveState, { mode: 0o700 });
+        const db = new Database(join(setup.liveState, "deckterm.db"));
+        db.exec("CREATE TABLE sentinel (value TEXT NOT NULL)");
+        db.close();
+      },
+      expectText: (setup) => join(setup.liveState, "deckterm.db"),
+    },
+    {
+      prepare: (setup) => {
+        mkdirSync(setup.liveState, { mode: 0o700 });
+        writeFileSync(join(setup.liveState, "bootstrap-token"), "x\n", { mode: 0o600 });
+      },
+      expectText: (setup) => join(setup.liveState, "bootstrap-token"),
+    },
+    {
+      // What a server that was killed leaves behind: the record of what it
+      // was bound to (a clean stop removes it).
+      prepare: (setup) => {
+        mkdirSync(setup.liveState, { mode: 0o700 });
+        writeFileSync(join(setup.liveState, "runtime.json"), "{}\n", { mode: 0o600 });
+      },
+      expectText: (setup) => join(setup.liveState, "runtime.json"),
+    },
+  ];
+  for (const refusal of refusals) {
+    const setup = createFirstInstallFixture();
+    refusal.prepare(setup);
+    const env = firstInstallEnv(setup, targetPort, candidatePort);
+    if (refusal.home) env.HOME = setup.root;
+    const result = await runShell(driver, ["--first-install", "first-release"], env);
+    expect(result.exitCode).toBe(1);
+    const lines = result.stderr.trim().split("\n");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toStartWith("First install refused: found ");
+    expect(lines[0]).toContain(refusal.expectText(setup));
+    expect(lines[0]).toContain("without --first-install");
+    expect(lines[0]).toContain("--adopt");
+    expect(pathExists(refusal.expectText(setup))).toBe(true);
+    expect(pathExists(setup.currentLink)).toBe(false);
+    expect(pathExists(join(setup.releasesDir, "first-release"))).toBe(false);
+    expect(readCalls(setup)).toEqual([]);
+    expect(readSpy(setup)).toEqual([]);
+  }
+
+  // A state folder the driver cannot read from the settings file itself
+  // refuses: a relative path, a "$" reference, a missing line (even with an
+  // existing database under the default home folder, and even when the
+  // driver's own environment sets the variable).
+  const unknownCases: Array<{ line: string | null; prepare?: (setup: FirstInstallFixture) => void; env?: (setup: FirstInstallFixture, env: Record<string, string>) => void; keep?: (setup: FirstInstallFixture) => string }> = [
+    { line: "DECKTERM_STATE_DIR=relative/state" },
+    { line: "DECKTERM_STATE_DIR=$HOME/state" },
+    {
+      line: null,
+      prepare: (setup) => {
+        mkdirSync(join(setup.root, ".deckterm"), { mode: 0o700 });
+        writeFileSync(join(setup.root, ".deckterm", "deckterm.db"), "", { mode: 0o600 });
+      },
+      env: (setup, env) => {
+        env.HOME = setup.root;
+      },
+      keep: (setup) => join(setup.root, ".deckterm", "deckterm.db"),
+    },
+    {
+      line: null,
+      env: (setup, env) => {
+        env.DECKTERM_STATE_DIR = setup.liveState;
+      },
+    },
+  ];
+  for (const unknownCase of unknownCases) {
+    const setup = createFirstInstallFixture();
+    const original = readFileSync(setup.sharedEnv, "utf8");
+    writeFileSync(
+      setup.sharedEnv,
+      unknownCase.line === null
+        ? original.replace(/^DECKTERM_STATE_DIR=.*\n/m, "")
+        : original.replace(/^DECKTERM_STATE_DIR=.*$/m, unknownCase.line),
+      { mode: 0o600 },
+    );
+    unknownCase.prepare?.(setup);
+    const env = firstInstallEnv(setup, targetPort, candidatePort);
+    unknownCase.env?.(setup, env);
+    const unknown = await runShell(driver, ["--first-install", "first-release"], env);
+    expect(unknown.exitCode).toBe(1);
+    const lines = unknown.stderr.trim().split("\n");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toStartWith("First install refused: cannot tell which state folder");
+    expect(lines[0]).toContain(`set DECKTERM_STATE_DIR in ${setup.sharedEnv}`);
+    expect(lines[0]).toContain("Nothing was deleted.");
+    if (unknownCase.keep) expect(pathExists(unknownCase.keep(setup))).toBe(true);
+    expect(pathExists(setup.currentLink)).toBe(false);
+    expect(pathExists(join(setup.releasesDir, "first-release"))).toBe(false);
+    expect(readCalls(setup)).toEqual([]);
+    expect(readSpy(setup)).toEqual([]);
+  }
+}, 60_000);
+
+test("first install refuses when a current link exists", async () => {
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const kinds: Array<[string, (setup: FirstInstallFixture) => void, (path: string) => boolean]> = [
+    [
+      "link",
+      (setup) => {
+        mkdirSync(join(setup.releasesDir, "earlier"), { mode: 0o700 });
+        symlinkSync(join(setup.releasesDir, "earlier"), setup.currentLink);
+      },
+      (path) => lstatSync(path).isSymbolicLink(),
+    ],
+    [
+      "dangling link",
+      (setup) => symlinkSync(join(setup.root, "nowhere"), setup.currentLink),
+      (path) => lstatSync(path).isSymbolicLink(),
+    ],
+    [
+      "file",
+      (setup) => writeFileSync(setup.currentLink, "keep\n"),
+      (path) => lstatSync(path).isFile(),
+    ],
+    [
+      "folder",
+      (setup) => mkdirSync(setup.currentLink, { mode: 0o700 }),
+      (path) => lstatSync(path).isDirectory(),
+    ],
+  ];
+  for (const [, prepare, stillThere] of kinds) {
+    const setup = createFirstInstallFixture();
+    prepare(setup);
+    const result = await runShell(
+      driver,
+      ["--first-install", "first-release"],
+      firstInstallEnv(setup, targetPort, candidatePort),
+    );
+    expect(result.exitCode).toBe(1);
+    const lines = result.stderr.trim().split("\n");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toStartWith(`First install refused: ${setup.currentLink} already exists`);
+    expect(lines[0]).toContain("--adopt");
+    expect(stillThere(setup.currentLink)).toBe(true);
+    expect(pathExists(join(setup.releasesDir, "first-release"))).toBe(false);
+    expect(readCalls(setup)).toEqual([]);
+  }
+
+  // A previous link shows an earlier install as well.
+  const withPrevious = createFirstInstallFixture();
+  symlinkSync(join(withPrevious.root, "nowhere"), join(withPrevious.deployRoot, "previous"));
+  const previous = await runShell(
+    driver,
+    ["--first-install", "first-release"],
+    firstInstallEnv(withPrevious, targetPort, candidatePort),
+  );
+  expect(previous.exitCode).toBe(1);
+  expect(previous.stderr).toContain("previous already exists");
+  expect(lstatSync(join(withPrevious.deployRoot, "previous")).isSymbolicLink()).toBe(true);
+
+  // The release id is checked the same way as without the flag.
+  const badId = await runShell(
+    driver,
+    ["--first-install", "../escape"],
+    firstInstallEnv(withPrevious, targetPort, candidatePort),
+  );
+  expect(badId.exitCode).toBe(1);
+  expect(badId.stderr).toContain("Invalid release ID");
+}, 60_000);
+
+test("a failed first install removes current and the release folder, and the same id deploys on retry", async () => {
+  const setup = createFirstInstallFixture();
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const env = firstInstallEnv(setup, targetPort, candidatePort);
+  env.FAKE_SYSTEMCTL_FAIL_ONCE = "1";
+
+  const failed = await runShell(driver, ["--first-install", "retry-first"], env);
+  expect(failed.exitCode).not.toBe(0);
+  expect(failed.stderr).toContain("First install: starting fake-deckterm.service failed");
+  expect(pathExists(setup.currentLink)).toBe(false);
+  expect(pathExists(join(setup.releasesDir, "retry-first"))).toBe(false);
+  expect(pathExists(join(setup.contractsDir, "retry-first.json"))).toBe(false);
+  expect(candidateDirs(setup)).toEqual([]);
+  // The shared settings file and the releases folder are left in place.
+  expect(existsSync(setup.sharedEnv)).toBe(true);
+  expect(existsSync(setup.releasesDir)).toBe(true);
+  // The failed start is followed by a stop: a unit that restarts itself on
+  // failure must not keep trying from the release folder cleanup removed.
+  expect(readCalls(setup)).toEqual([
+    "--user is-active fake-deckterm.service",
+    "--user start fake-deckterm.service",
+    "--user stop fake-deckterm.service",
+  ]);
+  await expectPortClosed(candidatePort);
+
+  const retried = await runShell(driver, ["--first-install", "retry-first"], env);
+  expect(retried.exitCode).toBe(0);
+  expect(retried.stdout).toContain("production is serving release retry-first");
+  expect(readlinkSync(setup.currentLink)).toBe(join(setup.releasesDir, "retry-first"));
+  expect(existsSync(join(setup.contractsDir, "retry-first.json"))).toBe(true);
+}, 60_000);
+
+test("an interrupted first install stops its service and removes only what it created", async () => {
+  const setup = createFirstInstallFixture();
+  const [targetPort, candidatePort] = await twoFreePorts();
+  // The installer may create the empty state folder first; it must survive.
+  mkdirSync(setup.liveState, { mode: 0o700 });
+  const keep = join(setup.releasesDir, "keep-me");
+  mkdirSync(keep, { mode: 0o700 });
+  const env = firstInstallEnv(setup, targetPort, candidatePort);
+  const pauseMarker = join(setup.root, "systemctl-paused");
+  env.FAKE_SYSTEMCTL_PAUSE_MARKER = pauseMarker;
+
+  const child = Bun.spawn(["bash", driver, "--first-install", "interrupted"], {
+    cwd: repoRoot,
+    env: { ...process.env, ...env },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  for (let attempt = 0; attempt < 400 && !existsSync(pauseMarker); attempt++) {
+    await Bun.sleep(50);
+  }
+  expect(existsSync(pauseMarker)).toBe(true);
+  child.kill("SIGTERM");
+  const [exitCode, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  expect(exitCode).toBe(143);
+  expect(stdout).not.toContain("production is serving");
+  expect(pathExists(setup.currentLink)).toBe(false);
+  expect(pathExists(join(setup.releasesDir, "interrupted"))).toBe(false);
+  expect(pathExists(join(setup.contractsDir, "interrupted.json"))).toBe(false);
+  expect(candidateDirs(setup)).toEqual([]);
+  expect(existsSync(keep)).toBe(true);
+  expect(statSync(setup.liveState).isDirectory()).toBe(true);
+  expect(readCalls(setup).at(-1)).toBe("--user stop fake-deckterm.service");
+  expect(existsSync(setup.servicePidFile)).toBe(false);
+  await expectPortClosed(targetPort);
+  for (const entry of readSpy(setup)) {
+    expect(stdout + stderr).not.toContain(String(entry.token));
+  }
+}, 60_000);
+
+test("first install takes the release lock before any check", async () => {
+  const setup = createFirstInstallFixture();
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const lockPath = join(setup.deployRoot, "shared", ".release-operation.lock");
+  const readyPath = join(setup.root, "lock-ready");
+  const locker = Bun.spawn(
+    ["bash", "-c", 'exec 9>>"$1"; flock -x 9; : >"$2"; exec sleep 30', "lock-holder", lockPath, readyPath],
+    { stdout: "ignore", stderr: "pipe" },
+  );
+  try {
+    for (let attempt = 0; attempt < 100 && !existsSync(readyPath); attempt++) {
+      await Bun.sleep(10);
+    }
+    expect(existsSync(readyPath)).toBe(true);
+    const result = await runShell(
+      driver,
+      ["--first-install", "locked-first"],
+      firstInstallEnv(setup, targetPort, candidatePort),
+    );
+    expect(result.exitCode).toBe(75);
+    expect(pathExists(setup.currentLink)).toBe(false);
+    expect(pathExists(join(setup.releasesDir, "locked-first"))).toBe(false);
+  } finally {
+    locker.kill("SIGTERM");
+    await locker.exited;
+  }
+}, 30_000);
+
+test("without the flag an empty host still fails at the backup as today", async () => {
+  const setup = createFirstInstallFixture();
+  const [targetPort, candidatePort] = await twoFreePorts();
+  mkdirSync(setup.liveState, { mode: 0o700 });
+
+  const result = await runShell(
+    driver,
+    ["plain-release"],
+    firstInstallEnv(setup, targetPort, candidatePort),
+  );
+  expect(result.exitCode).not.toBe(0);
+  expect(result.stderr).toContain("backup failed: DeckTerm state DB not found");
+  expect(pathExists(setup.currentLink)).toBe(false);
+  expect(pathExists(join(setup.releasesDir, "plain-release"))).toBe(false);
+  expect(pathExists(join(setup.contractsDir, "plain-release.json"))).toBe(false);
+  expect(readCalls(setup)).toEqual([]);
+  expect(readSpy(setup)).toEqual([]);
+}, 30_000);
+
+test("first install refuses when the schema-contracts folder holds any entry, and a cleaned-up failure still retries", async () => {
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const entries: Array<[string, (dir: string, setup: FirstInstallFixture) => void]> = [
+    ["older-release.json", (dir) => writeFileSync(join(dir, "older-release.json"), "{}\n", { mode: 0o600 })],
+    ["linked.json", (dir, setup) => symlinkSync(join(setup.root, "nowhere"), join(dir, "linked.json"))],
+    ["leftover", (dir) => mkdirSync(join(dir, "leftover"), { mode: 0o700 })],
+  ];
+  for (const [name, prepare] of entries) {
+    const setup = createFirstInstallFixture();
+    mkdirSync(setup.contractsDir, { recursive: true, mode: 0o700 });
+    prepare(setup.contractsDir, setup);
+    const result = await runShell(
+      driver,
+      ["--first-install", "first-release"],
+      firstInstallEnv(setup, targetPort, candidatePort),
+    );
+    expect(result.exitCode).toBe(1);
+    const lines = result.stderr.trim().split("\n");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toStartWith(`First install refused: found ${join(setup.contractsDir, name)}`);
+    expect(lines[0]).toContain("--adopt");
+    expect(lines[0]).toContain("Nothing was deleted.");
+    expect(pathExists(join(setup.contractsDir, name))).toBe(true);
+    expect(pathExists(setup.currentLink)).toBe(false);
+    expect(pathExists(join(setup.releasesDir, "first-release"))).toBe(false);
+    expect(readCalls(setup)).toEqual([]);
+    expect(readSpy(setup)).toEqual([]);
+  }
+
+  // A failure after the contract was written leaves the folder empty again,
+  // so the same id is accepted on the retry.
+  const setup = createFirstInstallFixture();
+  const env = firstInstallEnv(setup, targetPort, candidatePort);
+  env.FAKE_SYSTEMCTL_FAIL_ONCE = "1";
+  const failed = await runShell(driver, ["--first-install", "contract-retry"], env);
+  expect(failed.exitCode).not.toBe(0);
+  expect(failed.stderr).toContain("First install: starting fake-deckterm.service failed");
+  expect(readdirSync(setup.contractsDir)).toEqual([]);
+  const retried = await runShell(driver, ["--first-install", "contract-retry"], env);
+  expect(retried.exitCode).toBe(0);
+  expect(readdirSync(setup.contractsDir)).toEqual(["contract-retry.json"]);
+}, 60_000);
+
+test("first install refuses before creating anything when the target port is in use", async () => {
+  const setup = createFirstInstallFixture();
+  const [, candidatePort] = await twoFreePorts();
+  const holder = createServer();
+  await new Promise<void>((resolveListen) => holder.listen(0, "127.0.0.1", resolveListen));
+  const targetPort = (holder.address() as { port: number }).port;
+  try {
+    expect([4173, 4174, 4273]).not.toContain(targetPort);
+    const result = await runShell(
+      driver,
+      ["--first-install", "port-busy"],
+      firstInstallEnv(setup, targetPort, candidatePort),
+    );
+    expect(result.exitCode).toBe(1);
+    const lines = result.stderr.trim().split("\n");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toStartWith("First install refused:");
+    expect(lines[0]).toContain(`port ${targetPort}`);
+    expect(lines[0]).toContain("Nothing was deleted.");
+    expect(pathExists(setup.currentLink)).toBe(false);
+    expect(pathExists(join(setup.releasesDir, "port-busy"))).toBe(false);
+    expect(readdirSync(setup.contractsDir)).toEqual([]);
+    expect(candidateDirs(setup)).toEqual([]);
+    expect(readCalls(setup)).toEqual([]);
+    expect(readSpy(setup)).toEqual([]);
+  } finally {
+    await new Promise<void>((resolveClose) => holder.close(() => resolveClose()));
+  }
+}, 30_000);
+
+test("first install refuses a state folder inside, equal to or around what it creates or removes", async () => {
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const placements: Array<[string, (setup: FirstInstallFixture) => string]> = [
+    ["inside the release folder", (setup) => join(setup.releasesDir, "first-release", "state")],
+    ["equal to the releases folder", (setup) => setup.releasesDir],
+    [
+      "through a link into the releases folder",
+      (setup) => {
+        symlinkSync(setup.releasesDir, join(setup.root, "state-link"));
+        return join(setup.root, "state-link", "state");
+      },
+    ],
+    ["around the deploy layout", (setup) => setup.deployRoot],
+    ["inside the candidate area", (setup) => join(setup.deployRoot, "shared", ".candidate-first-release.x", "state")],
+    ["inside the schema-contracts folder", (setup) => join(setup.contractsDir, "state")],
+    ["at the current link path", (setup) => setup.currentLink],
+  ];
+  for (const [, place] of placements) {
+    const setup = createFirstInstallFixture();
+    const stateDir = place(setup);
+    writeFileSync(
+      setup.sharedEnv,
+      readFileSync(setup.sharedEnv, "utf8").replace(
+        /^DECKTERM_STATE_DIR=.*$/m,
+        `DECKTERM_STATE_DIR=${stateDir}`,
+      ),
+      { mode: 0o600 },
+    );
+    const env = firstInstallEnv(setup, targetPort, candidatePort);
+    env.FAKE_LIVE_STATE = stateDir;
+    const result = await runShell(driver, ["--first-install", "first-release"], env);
+    expect(result.exitCode).toBe(1);
+    const lines = result.stderr.trim().split("\n");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toStartWith(`First install refused: the state folder ${stateDir}`);
+    expect(lines[0]).toContain("Nothing was deleted.");
+    expect(pathExists(setup.currentLink)).toBe(false);
+    expect(pathExists(join(setup.releasesDir, "first-release"))).toBe(false);
+    expect(readCalls(setup)).toEqual([]);
+    expect(readSpy(setup)).toEqual([]);
+  }
+}, 60_000);
+
+test("first install refuses a unit that is already active and neither restarts nor stops it", async () => {
+  const [targetPort, candidatePort] = await twoFreePorts();
+  for (const activeState of ["active", "activating"]) {
+    const setup = createFirstInstallFixture();
+    const env = firstInstallEnv(setup, targetPort, candidatePort);
+    env.FAKE_SYSTEMCTL_ACTIVE = activeState;
+    const result = await runShell(driver, ["--first-install", "first-release"], env);
+    expect(result.exitCode).toBe(1);
+    const lines = result.stderr.trim().split("\n");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toStartWith("First install refused: the unit fake-deckterm.service is already");
+    expect(lines[0]).toContain(activeState);
+    expect(lines[0]).toContain("Nothing was deleted.");
+    expect(readCalls(setup)).toEqual(["--user is-active fake-deckterm.service"]);
+    expect(existsSync(setup.servicePidFile)).toBe(false);
+    expect(pathExists(setup.currentLink)).toBe(false);
+    expect(pathExists(join(setup.releasesDir, "first-release"))).toBe(false);
+    expect(readSpy(setup)).toEqual([]);
+  }
+}, 30_000);
+
+test("first install stops before the start when the state path changes once the current link exists", async () => {
+  const setup = createFirstInstallFixture();
+  const [targetPort, candidatePort] = await twoFreePorts();
+  // A link through the future current link: before the run it resolves to
+  // <deploy root>/alias-release/state, afterwards into the release folder.
+  const alias = join(setup.root, "alias");
+  symlinkSync(setup.deployRoot + "/current/../alias-release", alias);
+  const stateDir = join(alias, "state");
+  writeFileSync(
+    setup.sharedEnv,
+    readFileSync(setup.sharedEnv, "utf8").replace(/^DECKTERM_STATE_DIR=.*$/m, "DECKTERM_STATE_DIR=" + stateDir),
+    { mode: 0o600 },
+  );
+  const env = firstInstallEnv(setup, targetPort, candidatePort);
+  env.FAKE_LIVE_STATE = stateDir;
+  const result = await runShell(driver, ["--first-install", "alias-release"], env);
+  expect(result.exitCode).not.toBe(0);
+  // The health waiter may print connection attempts; the driver's own lines
+  // all start with "First install".
+  const lines = result.stderr.trim().split("\n").filter((line) => line.startsWith("First install"));
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toContain("changes once the current link exists");
+  expect(lines[0]).toContain("must not pass through the deploy root");
+  expect(readCalls(setup)).toEqual(["--user is-active fake-deckterm.service"]);
+  expect(pathExists(join(setup.releasesDir, "alias-release", "state"))).toBe(false);
+  expect(pathExists(join(setup.deployRoot, "alias-release"))).toBe(false);
+  expect(pathExists(setup.currentLink)).toBe(false);
+  expect(pathExists(join(setup.releasesDir, "alias-release"))).toBe(false);
+  expect(pathExists(join(setup.contractsDir, "alias-release.json"))).toBe(false);
+  expect(existsSync(setup.servicePidFile)).toBe(false);
+}, 60_000);
+
+test("first install cleanup keeps a release folder that holds the state folder", async () => {
+  const setup = createFirstInstallFixture();
+  const [targetPort, candidatePort] = await twoFreePorts();
+  // The state path passes every check; then, during the start, something
+  // points it into the release folder and state is written there.
+  const elsewhere = join(setup.root, "elsewhere");
+  mkdirSync(elsewhere, { mode: 0o700 });
+  const alias = join(setup.root, "alias");
+  symlinkSync(elsewhere, alias);
+  const stateDir = join(alias, "state");
+  writeFileSync(
+    setup.sharedEnv,
+    readFileSync(setup.sharedEnv, "utf8").replace(/^DECKTERM_STATE_DIR=.*$/m, "DECKTERM_STATE_DIR=" + stateDir),
+    { mode: 0o600 },
+  );
+  const env = firstInstallEnv(setup, targetPort, candidatePort);
+  const releaseDir = join(setup.releasesDir, "kept-release");
+  env.FAKE_SYSTEMCTL_RELINK = alias;
+  env.FAKE_SYSTEMCTL_RELINK_TO = releaseDir;
+  const result = await runShell(driver, ["--first-install", "kept-release"], env);
+  expect(result.exitCode).not.toBe(0);
+  expect(result.stderr).toContain(
+    "First install cleanup: the state folder " + stateDir + " resolves to " + join(releaseDir, "state"),
+  );
+  expect(result.stderr).toContain("move the state out by hand");
+  expect(existsSync(join(releaseDir, "state", "deckterm.db"))).toBe(true);
+  expect(pathExists(setup.currentLink)).toBe(false);
+  expect(pathExists(join(setup.contractsDir, "kept-release.json"))).toBe(false);
+  expect(readCalls(setup)).toEqual([
+    "--user is-active fake-deckterm.service",
+    "--user start fake-deckterm.service",
+    "--user stop fake-deckterm.service",
+  ]);
+}, 60_000);
+
+// ── Release archives with a manifest (installer plan, slice 12) ─────────────
+
+// A bun wrapper that logs every call (one line of arguments, then the folder
+// for an install). An install exits with FAKE_BUN_INSTALL_EXIT, so a test that
+// must not install sets it to fail. When FAKE_BUN_AFTER_FIRST_VERIFY names a
+// file, the first manifest check runs as usual and then that file is changed:
+// a change between the check of the incoming folder and its copy.
+const LOGGING_BUN = String.raw`#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FAKE_BUN_CALLS"
+if [[ "${"$"}{1:-}" == install ]] || [[ "${"$"}{1:-}" == --no-env-file && "${"$"}{2:-}" == install ]]; then
+  printf 'install-cwd %s\n' "$PWD" >>"$FAKE_BUN_CALLS"
+  exit "${"$"}{FAKE_BUN_INSTALL_EXIT:-0}"
+fi
+if [[ -n "${"$"}{FAKE_BUN_AFTER_FIRST_VERIFY:-}" && "$*" == *release-manifest.ts\ verify* && ! -e "$FAKE_BUN_CALLS.verified" ]]; then
+  : >"$FAKE_BUN_CALLS.verified"
+  "$FAKE_REAL_BUN" "$@"
+  status=$?
+  printf 'changed after the check\n' >>"$FAKE_BUN_AFTER_FIRST_VERIFY"
+  exit "$status"
+fi
+if [[ -n "${"$"}{FAKE_BUN_SWAP_FROM:-}" && "$*" == *release-manifest.ts\ verify* && ! -e "$FAKE_BUN_CALLS.swapped" ]]; then
+  : >"$FAKE_BUN_CALLS.swapped"
+  "$FAKE_REAL_BUN" "$@"
+  status=$?
+  cp -R "$FAKE_BUN_SWAP_FROM"/. "$FAKE_BUN_SWAP_TO"/
+  exit "$status"
+fi
+exec "$FAKE_REAL_BUN" "$@"
+`;
+
+// The driver clears the environment for some bun calls, so the log, the real
+// bun and the install answer are written into the wrapper itself.
+function useLoggingBun(setup: DeployFixture, env: Record<string, string>, installExit: number): string {
+  const calls = join(setup.root, "bun-calls.log");
+  const [shebang, ...body] = LOGGING_BUN.split("\n");
+  writeExecutable(
+    setup.bunWrapper,
+    [
+      shebang,
+      "FAKE_BUN_CALLS=" + JSON.stringify(calls),
+      "FAKE_REAL_BUN=" + JSON.stringify(process.execPath),
+      "FAKE_BUN_INSTALL_EXIT=" + installExit,
+      ...body,
+    ].join("\n"),
+  );
+  env.FAKE_BUN_CALLS = calls;
+  return calls;
+}
+
+function bunCalls(calls: string): string[] {
+  return existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").filter(Boolean) : [];
+}
+
+function installCalls(calls: string): string[] {
+  return bunCalls(calls).filter((line) => /^(--no-env-file )?install( |$)/.test(line));
+}
+
+// Turns the fixture's incoming folder into what scripts/build-release.ts
+// makes: bundled runtime packages, VERSION and the manifest.
+function makeArchiveSource(setup: DeployFixture): void {
+  mkdirSync(join(setup.sourceDir, "node_modules", "fake-runtime"), { recursive: true });
+  writeFileSync(join(setup.sourceDir, "node_modules", "fake-runtime", "package.json"), '{"name":"fake-runtime"}\n');
+  writeFileSync(join(setup.sourceDir, "node_modules", "fake-runtime", "index.js"), "export const bundled = true;\n");
+  writeFileSync(join(setup.sourceDir, "VERSION"), "9.9.9\n0123456789abcdef0123456789abcdef01234567\n");
+  writeFileSync(join(setup.sourceDir, MANIFEST_NAME), buildManifestText(setup.sourceDir));
+}
+
+test("an archive with a manifest deploys without running bun install", async () => {
+  const [targetPort, candidatePort] = await twoFreePorts();
+
+  // An upgrade of a running server.
+  const setup = createDeployFixture(false);
+  const env = deployEnv(setup, targetPort, candidatePort);
+  const calls = useLoggingBun(setup, env, 97);
+  makeArchiveSource(setup);
+  const deployed = await runShell(driver, ["archive-release"], env);
+  expect(deployed.exitCode, deployed.stderr).toBe(0);
+  expect(deployed.stdout.trim().split("\n")).toEqual([
+    "Release archive-release: every file matches its manifest; using its bundled packages, not the package registry.",
+    "Verified: production is serving release archive-release.",
+  ]);
+  expect(installCalls(calls)).toEqual([]);
+  // Checked twice: the incoming folder, then the copy.
+  const releaseDir = join(setup.deployRoot, "releases", "archive-release");
+  expect(bunCalls(calls).filter((line) => line.includes("release-manifest.ts verify"))).toEqual([
+    "--no-env-file " + join(repoRoot, "scripts", "release-manifest.ts") + " verify " + setup.sourceDir,
+    "--no-env-file " + join(repoRoot, "scripts", "release-manifest.ts") + " verify " + releaseDir,
+  ]);
+  expect(readlinkSync(setup.currentLink)).toBe(releaseDir);
+  expect(readFileSync(join(releaseDir, "node_modules", "fake-runtime", "index.js"), "utf8")).toBe(
+    "export const bundled = true;\n",
+  );
+  await expectPortClosed(candidatePort);
+
+  // The first install on an empty host takes the same path (on other ports:
+  // the upgraded service above still runs until the test ends).
+  const [firstTarget, firstCandidate] = await twoFreePorts();
+  const first = createFirstInstallFixture();
+  const firstEnv = firstInstallEnv(first, firstTarget, firstCandidate);
+  const firstCalls = useLoggingBun(first, firstEnv, 97);
+  makeArchiveSource(first);
+  const installed = await runShell(driver, ["--first-install", "archive-release"], firstEnv);
+  expect(installed.exitCode, installed.stderr).toBe(0);
+  expect(installed.stdout).toContain("using its bundled packages, not the package registry");
+  expect(installed.stdout).toContain("production is serving release archive-release");
+  expect(installCalls(firstCalls)).toEqual([]);
+  expect(
+    existsSync(join(first.releasesDir, "archive-release", "node_modules", "fake-runtime", "index.js")),
+  ).toBe(true);
+  await expectPortClosed(firstCandidate);
+}, 60_000);
+
+test("an archive whose manifest does not match its files is refused before promotion", async () => {
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const cases: Array<{
+    name: string;
+    change: (setup: DeployFixture, env: Record<string, string>) => void;
+    stderr: (setup: DeployFixture) => string[];
+  }> = [
+    {
+      name: "a changed file",
+      change: (setup) => writeFileSync(join(setup.sourceDir, "backend", "index.ts"), FAKE_BACKEND + "\n// changed\n"),
+      stderr: () => ['different from the manifest: "backend/index.ts"'],
+    },
+    {
+      name: "an extra file",
+      change: (setup) => writeFileSync(join(setup.sourceDir, "node_modules", "fake-runtime", "extra.js"), "x\n"),
+      stderr: () => ['not in the manifest: "node_modules/fake-runtime/extra.js"'],
+    },
+    {
+      name: "an extra file the copy would leave out",
+      change: (setup) => writeFileSync(join(setup.sourceDir, ".env.local"), "X=1\n"),
+      stderr: () => ['not in the manifest: ".env.local"'],
+    },
+    {
+      name: "a missing file",
+      change: (setup) => rmSync(join(setup.sourceDir, "node_modules", "fake-runtime", "index.js")),
+      stderr: () => ['missing: "node_modules/fake-runtime/index.js"'],
+    },
+    {
+      name: "a link that stays inside the release",
+      change: (setup) =>
+        symlinkSync("index.js", join(setup.sourceDir, "node_modules", "fake-runtime", "alias.js")),
+      stderr: () => ['is a link (a release archive holds none): "node_modules/fake-runtime/alias.js"'],
+    },
+    {
+      name: "a manifest path that leaves the release",
+      change: (setup) => {
+        const path = join(setup.sourceDir, MANIFEST_NAME);
+        writeFileSync(path, "0".repeat(64) + "  ../outside\n" + readFileSync(path, "utf8"));
+      },
+      stderr: () => ['names a path that has a "." or ".." name: "../outside"'],
+    },
+    {
+      name: "a manifest that is a link",
+      change: (setup) => {
+        const path = join(setup.sourceDir, MANIFEST_NAME);
+        const elsewhere = join(setup.root, "manifest-elsewhere");
+        writeFileSync(elsewhere, readFileSync(path));
+        rmSync(path);
+        symlinkSync(elsewhere, path);
+      },
+      stderr: () => [MANIFEST_NAME + " is not a regular file (a link or a folder)"],
+    },
+    {
+      name: "a change after the incoming folder was checked",
+      change: (setup, env) => {
+        env.FAKE_BUN_AFTER_FIRST_VERIFY = join(setup.sourceDir, "backend", "index.ts");
+      },
+      stderr: (setup) => [
+        'different from the manifest: "backend/index.ts"',
+        "Release refused-release refused: the copy in " +
+          join(setup.deployRoot, "releases", "refused-release") +
+          " does not match its MANIFEST.sha256.",
+      ],
+    },
+    {
+      name: "a removed manifest when the caller requires one",
+      change: (setup, env) => {
+        rmSync(join(setup.sourceDir, MANIFEST_NAME));
+        env.REQUIRE_RELEASE_MANIFEST = "1";
+      },
+      stderr: (setup) => [
+        "Release refused-release refused: REQUIRE_RELEASE_MANIFEST=1, but " +
+          setup.sourceDir +
+          " has no MANIFEST.sha256. Nothing was changed.",
+      ],
+    },
+  ];
+  for (const refusal of cases) {
+    const setup = createDeployFixture(false);
+    const env = deployEnv(setup, targetPort, candidatePort);
+    const calls = useLoggingBun(setup, env, 97);
+    makeArchiveSource(setup);
+    refusal.change(setup, env);
+    const result = await runShell(driver, ["refused-release"], env);
+    const label = refusal.name + ": " + result.stderr;
+    expect(result.exitCode, label).toBe(1);
+    for (const text of refusal.stderr(setup)) expect(result.stderr, label).toContain(text);
+    if (!refusal.name.includes("requires one")) {
+      expect(result.stderr, label).toContain("does not match its MANIFEST.sha256. Nothing was promoted or started.");
+    }
+    // Nothing promoted, started, backed up or installed; no leftovers.
+    expect(readlinkSync(setup.currentLink), label).toBe(setup.oldRelease);
+    expect(pathExists(join(setup.deployRoot, "releases", "refused-release")), label).toBe(false);
+    expect(pathExists(join(setup.deployRoot, "previous")), label).toBe(false);
+    expect(existsSync(join(setup.liveState, "backups")), label).toBe(false);
+    expect(existsSync(setup.servicePidFile), label).toBe(false);
+    expect(installCalls(calls), label).toEqual([]);
+    expect(
+      readdirSync(join(setup.deployRoot, "shared")).filter((name) => name.startsWith(".candidate-")),
+      label,
+    ).toEqual([]);
+  }
+}, 90_000);
+
+test("a commit archive without a manifest installs dependencies as before", async () => {
+  const setup = createDeployFixture(false);
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const env = deployEnv(setup, targetPort, candidatePort);
+  const calls = useLoggingBun(setup, env, 0);
+  // A node_modules folder in the incoming folder is still left out without a manifest.
+  mkdirSync(join(setup.sourceDir, "node_modules", "stray"), { recursive: true });
+  writeFileSync(join(setup.sourceDir, "node_modules", "stray", "index.js"), "stray\n");
+
+  const deployed = await runShell(driver, ["commit-release"], env);
+  expect(deployed.exitCode).toBe(0);
+  expect(deployed.stdout.trim().split("\n")).toEqual(["Verified: production is serving release commit-release."]);
+  const releaseDir = join(setup.deployRoot, "releases", "commit-release");
+  expect(installCalls(calls)).toEqual(["--no-env-file install --frozen-lockfile --ignore-scripts"]);
+  expect(bunCalls(calls)).toContain("install-cwd " + releaseDir);
+  expect(bunCalls(calls).some((line) => line.includes("release-manifest.ts"))).toBe(false);
+  expect(existsSync(join(releaseDir, "node_modules"))).toBe(false);
+  expect(readlinkSync(setup.currentLink)).toBe(releaseDir);
+  await expectPortClosed(candidatePort);
+}, 30_000);
+
+// ── Round 2: a manifest digest held outside the folder, and private modes ────
+
+function manifestSha256(dir: string): string {
+  return createHash("sha256").update(readFileSync(join(dir, MANIFEST_NAME))).digest("hex");
+}
+
+// What someone who can write the incoming folder would do: change a file and
+// rewrite its manifest line to match. Returns a folder with just those two
+// files, ready to be copied over the incoming folder.
+function consistentRewrite(setup: DeployFixture): string {
+  const copy = join(setup.root, "rewrite-copy");
+  cpSync(setup.sourceDir, copy, { recursive: true });
+  writeFileSync(join(copy, "backend", "index.ts"), FAKE_BACKEND + "\n// rewritten with its manifest line\n");
+  writeFileSync(join(copy, MANIFEST_NAME), buildManifestText(copy));
+  const swap = join(setup.root, "rewrite-swap");
+  mkdirSync(join(swap, "backend"), { recursive: true });
+  copyFileSync(join(copy, "backend", "index.ts"), join(swap, "backend", "index.ts"));
+  copyFileSync(join(copy, MANIFEST_NAME), join(swap, MANIFEST_NAME));
+  return swap;
+}
+
+function expectNothingChanged(setup: DeployFixture, calls: string, label: string): void {
+  expect(readlinkSync(setup.currentLink), label).toBe(setup.oldRelease);
+  expect(pathExists(join(setup.deployRoot, "releases", "pinned-release")), label).toBe(false);
+  expect(pathExists(join(setup.deployRoot, "previous")), label).toBe(false);
+  expect(existsSync(join(setup.liveState, "backups")), label).toBe(false);
+  expect(existsSync(setup.servicePidFile), label).toBe(false);
+  expect(installCalls(calls), label).toEqual([]);
+  expect(
+    readdirSync(join(setup.deployRoot, "shared")).filter((name) => name.startsWith(".candidate-")),
+    label,
+  ).toEqual([]);
+}
+
+test("with RELEASE_MANIFEST_SHA256 a file rewritten together with its manifest line is refused", async () => {
+  const [targetPort, candidatePort] = await twoFreePorts();
+
+  // Rewritten before the driver runs: refused at the first check, nothing created.
+  const before = createDeployFixture(false);
+  const beforeEnv = deployEnv(before, targetPort, candidatePort);
+  const beforeCalls = useLoggingBun(before, beforeEnv, 97);
+  makeArchiveSource(before);
+  beforeEnv.RELEASE_MANIFEST_SHA256 = manifestSha256(before.sourceDir);
+  cpSync(consistentRewrite(before), before.sourceDir, { recursive: true });
+  let result = await runShell(driver, ["pinned-release"], beforeEnv);
+  expect(result.exitCode, result.stderr).toBe(1);
+  expect(result.stderr).toContain(MANIFEST_NAME + " is not the manifest of the verified archive");
+  expect(result.stderr).toContain(
+    "Release pinned-release refused: the incoming folder " + before.sourceDir + " does not match its MANIFEST.sha256.",
+  );
+  expectNothingChanged(before, beforeCalls, "rewritten before");
+
+  // Rewritten between the first check and the copy: refused at the check of the copy.
+  const between = createDeployFixture(false);
+  const betweenEnv = deployEnv(between, targetPort, candidatePort);
+  const betweenCalls = useLoggingBun(between, betweenEnv, 97);
+  makeArchiveSource(between);
+  betweenEnv.RELEASE_MANIFEST_SHA256 = manifestSha256(between.sourceDir);
+  betweenEnv.FAKE_BUN_SWAP_FROM = consistentRewrite(between);
+  betweenEnv.FAKE_BUN_SWAP_TO = between.sourceDir;
+  result = await runShell(driver, ["pinned-release"], betweenEnv);
+  expect(result.exitCode, result.stderr).toBe(1);
+  expect(result.stderr).toContain(MANIFEST_NAME + " is not the manifest of the verified archive");
+  expect(result.stderr).toContain(
+    "Release pinned-release refused: the copy in " +
+      join(between.deployRoot, "releases", "pinned-release") +
+      " does not match its MANIFEST.sha256.",
+  );
+  expectNothingChanged(between, betweenCalls, "rewritten between the checks");
+}, 60_000);
+
+test("RELEASE_MANIFEST_SHA256 must be 64 lowercase hex digits and needs a manifest", async () => {
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const good = "a".repeat(64);
+  const cases: Array<{ value: string; manifest: boolean; stderr: string }> = [
+    { value: "", manifest: true, stderr: "RELEASE_MANIFEST_SHA256 must be the SHA-256 of MANIFEST.sha256, 64 lowercase hex digits" },
+    { value: "abc", manifest: true, stderr: "64 lowercase hex digits" },
+    { value: good.toUpperCase(), manifest: true, stderr: "64 lowercase hex digits" },
+    { value: good + "a", manifest: true, stderr: "64 lowercase hex digits" },
+    { value: good + "\n", manifest: true, stderr: "64 lowercase hex digits" },
+    { value: good, manifest: false, stderr: "RELEASE_MANIFEST_SHA256 is set, but " },
+  ];
+  for (const refusal of cases) {
+    const setup = createDeployFixture(false);
+    const env = deployEnv(setup, targetPort, candidatePort);
+    const calls = useLoggingBun(setup, env, 97);
+    if (refusal.manifest) makeArchiveSource(setup);
+    env.RELEASE_MANIFEST_SHA256 = refusal.value;
+    const result = await runShell(driver, ["pinned-release"], env);
+    const label = JSON.stringify(refusal.value) + ": " + result.stderr;
+    expect(result.exitCode, label).toBe(1);
+    expect(result.stderr, label).toContain(refusal.stderr);
+    expect(result.stderr.trim(), label).toEndWith("Nothing was changed.");
+    expect(bunCalls(calls).some((line) => line.includes("release-manifest.ts")), label).toBe(false);
+    expectNothingChanged(setup, calls, label);
+  }
+}, 60_000);
+
+test("the right RELEASE_MANIFEST_SHA256 installs, and both checks are given it", async () => {
+  const setup = createDeployFixture(false);
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const env = deployEnv(setup, targetPort, candidatePort);
+  const calls = useLoggingBun(setup, env, 97);
+  makeArchiveSource(setup);
+  const pinned = manifestSha256(setup.sourceDir);
+  env.RELEASE_MANIFEST_SHA256 = pinned;
+  const deployed = await runShell(driver, ["pinned-release"], env);
+  expect(deployed.exitCode, deployed.stderr).toBe(0);
+  const releaseDir = join(setup.deployRoot, "releases", "pinned-release");
+  const tool = join(repoRoot, "scripts", "release-manifest.ts");
+  expect(bunCalls(calls).filter((line) => line.includes("release-manifest.ts verify"))).toEqual([
+    "--no-env-file " + tool + " verify " + setup.sourceDir + " --manifest-sha256 " + pinned,
+    "--no-env-file " + tool + " verify " + releaseDir + " --manifest-sha256 " + pinned,
+  ]);
+  expect(installCalls(calls)).toEqual([]);
+  expect(readlinkSync(setup.currentLink)).toBe(releaseDir);
+  await expectPortClosed(candidatePort);
+}, 30_000);
+
+test("an archive's release copy has no group or other write permission, whatever the incoming modes", async () => {
+  const setup = createDeployFixture(false);
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const env = deployEnv(setup, targetPort, candidatePort);
+  useLoggingBun(setup, env, 97);
+  makeArchiveSource(setup);
+  chmodSync(join(setup.sourceDir, "backend", "index.ts"), 0o666);
+  chmodSync(join(setup.sourceDir, "node_modules", "fake-runtime", "index.js"), 0o666);
+  chmodSync(join(setup.sourceDir, "node_modules", "fake-runtime"), 0o777);
+  chmodSync(join(setup.sourceDir, "backend"), 0o777);
+  chmodSync(setup.sourceDir, 0o777);
+  const deployed = await runShell(driver, ["moded-release"], env);
+  expect(deployed.exitCode, deployed.stderr).toBe(0);
+  const releaseDir = join(setup.deployRoot, "releases", "moded-release");
+  const writable: string[] = [];
+  const walk = (dir: string) => {
+    const info = lstatSync(dir);
+    if (info.isSymbolicLink()) return;
+    if ((info.mode & 0o022) !== 0) writable.push(dir + " " + (info.mode & 0o777).toString(8));
+    if (info.isDirectory()) for (const name of readdirSync(dir)) walk(join(dir, name));
+  };
+  walk(releaseDir);
+  expect(writable).toEqual([]);
+  // The checked files are all there.
+  expect(statSync(join(releaseDir, "node_modules", "fake-runtime", "index.js")).mode & 0o777).toBe(0o644);
+  await expectPortClosed(candidatePort);
+}, 30_000);
+
+// ── Round 3: an archive's copy is never writable by another account ──────────
+
+// An rsync stand-in next to the bun wrapper (the driver puts that folder first
+// on PATH): it logs each command line, runs the real rsync, and right after it
+// lists every entry of the destination that its group or others may write.
+function useWatchingRsync(setup: DeployFixture): string {
+  const log = join(setup.root, "rsync-calls.log");
+  const realRsync = Bun.which("rsync");
+  if (!realRsync) throw new Error("rsync is not installed");
+  writeExecutable(
+    join(setup.bunWrapper, "..", "rsync"),
+    [
+      "#!/usr/bin/env bash",
+      "printf 'rsync %s\\n' \"$*\" >>" + JSON.stringify(log),
+      JSON.stringify(realRsync) + ' "$@"',
+      "status=$?",
+      'dest="${@: -1}"',
+      "find \"$dest\" ! -type l -perm /022 -printf 'writable-after-rsync %p %m\\n' >>" + JSON.stringify(log) + " 2>/dev/null",
+      'exit "$status"',
+      "",
+    ].join("\n"),
+  );
+  return log;
+}
+
+function openModes(setup: DeployFixture): void {
+  chmodSync(join(setup.sourceDir, "backend", "index.ts"), 0o666);
+  chmodSync(join(setup.sourceDir, "backend"), 0o777);
+  chmodSync(setup.sourceDir, 0o777);
+  if (existsSync(join(setup.sourceDir, "node_modules", "fake-runtime"))) {
+    chmodSync(join(setup.sourceDir, "node_modules", "fake-runtime", "index.js"), 0o666);
+    chmodSync(join(setup.sourceDir, "node_modules", "fake-runtime"), 0o777);
+  }
+}
+
+test("an archive's copy is never writable by group or others; without a manifest rsync runs as before", async () => {
+  const [targetPort, candidatePort] = await twoFreePorts();
+
+  const setup = createDeployFixture(false);
+  const env = deployEnv(setup, targetPort, candidatePort);
+  useLoggingBun(setup, env, 97);
+  makeArchiveSource(setup);
+  openModes(setup);
+  const log = useWatchingRsync(setup);
+  const deployed = await runShell(driver, ["never-open-release"], env);
+  expect(deployed.exitCode, deployed.stderr).toBe(0);
+  const lines = readFileSync(log, "utf8").trim().split("\n");
+  const calls = lines.filter((line) => line.startsWith("rsync "));
+  expect(calls).toHaveLength(2);
+  for (const call of calls) expect(call).toStartWith("rsync -a ");
+  for (const call of calls) expect(call.split(" ")).toContain("--chmod=go-w");
+  // Right after each copy, nothing in the release could be written by another account.
+  expect(lines.filter((line) => line.startsWith("writable-after-rsync"))).toEqual([]);
+  const releaseDir = join(setup.deployRoot, "releases", "never-open-release");
+  expect(statSync(join(releaseDir, "backend", "index.ts")).mode & 0o777).toBe(0o644);
+  expect(statSync(join(releaseDir, "backend")).mode & 0o777).toBe(0o755);
+  expect(statSync(join(releaseDir, "node_modules", "fake-runtime")).mode & 0o777).toBe(0o755);
+  await expectPortClosed(candidatePort);
+
+  // A commit archive: the one rsync of before, without the option.
+  const [commitTarget, commitCandidate] = await twoFreePorts();
+  const plain = createDeployFixture(false);
+  const plainEnv = deployEnv(plain, commitTarget, commitCandidate);
+  useLoggingBun(plain, plainEnv, 0);
+  const plainLog = useWatchingRsync(plain);
+  const plainDeployed = await runShell(driver, ["plain-release"], plainEnv);
+  expect(plainDeployed.exitCode, plainDeployed.stderr).toBe(0);
+  const plainCalls = readFileSync(plainLog, "utf8").trim().split("\n").filter((line) => line.startsWith("rsync "));
+  expect(plainCalls).toHaveLength(1);
+  expect(plainCalls[0]).toStartWith("rsync -a --delete --exclude .git ");
+  expect(plainCalls[0]).not.toContain("--chmod");
+  await expectPortClosed(commitCandidate);
+}, 60_000);

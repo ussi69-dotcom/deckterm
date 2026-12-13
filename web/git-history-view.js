@@ -67,6 +67,20 @@ function historyRows(commits) {
     });
 }
 
+// The shared formatter of a failed /api/git/* answer (git-error.js: browser
+// global OR CommonJS under bun), or null when it is not loaded.
+function resolveFormatGitError() {
+  if (typeof formatGitError === "function") return formatGitError;
+  if (typeof require !== "undefined") {
+    try {
+      return require("./git-error").formatGitError;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 // ── DOM controller ────────────────────────────────────────────────────────────
 
 // Options:
@@ -75,6 +89,12 @@ function historyRows(commits) {
 //   getTerminalManager () => TerminalManager (for openDiffTab on row click)
 //   getCwd             () => string — the current git repo cwd for /api/git/log
 //   path               optional repo-relative path to scope to a single file (6b)
+//   gitTop             string|null — the top folder of the status `path` was named
+//                      from, taken together with the path (a value, never read
+//                      again later); a file history sends it as `gitTop`, so the
+//                      server refuses (git_top_changed) when the repository
+//                      changed
+//   onGitTopChanged    () => void — called after that refusal (refresh the status)
 class GitHistoryViewController {
   constructor(options = {}) {
     this.doc =
@@ -92,6 +112,11 @@ class GitHistoryViewController {
         : () => options.cwd || "";
     // Optional: when set, history is scoped to this file's commits (6b)
     this.path = options.path || null;
+    this.gitTop = typeof options.gitTop === "string" ? options.gitTop : null;
+    this.onGitTopChanged =
+      typeof options.onGitTopChanged === "function"
+        ? options.onGitTopChanged
+        : () => {};
 
     this.root = null; // the mounted container element
     this._loaded = false; // true after first successful fetch
@@ -162,11 +187,27 @@ class GitHistoryViewController {
       const fetchFn = this._fetchImpl;
       if (!fetchFn) throw new Error("No fetch available");
       let url = `/api/git/log?cwd=${encodeURIComponent(cwd)}&limit=50`;
-      if (this.path) url += `&path=${encodeURIComponent(this.path)}`;
+      if (this.path) {
+        url += `&path=${encodeURIComponent(this.path)}`;
+        // The top folder the path was named from, so the server refuses the
+        // history of a path listed by a repository that has changed since.
+        const top = this.gitTop;
+        if (typeof top === "string" && top.startsWith("/")) {
+          url += `&gitTop=${encodeURIComponent(top)}`;
+        }
+      }
       const res = await fetchFn(url);
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        throw new Error(body.error || `HTTP ${res.status}`);
+        if (body && body.reason === "git_top_changed") this.onGitTopChanged();
+        // The server's reason, too (a file history refused from a folder
+        // whose top folder cannot be used says what to do instead).
+        const format = resolveFormatGitError();
+        throw new Error(
+          format
+            ? format(body, `HTTP ${res.status}`)
+            : body.error || `HTTP ${res.status}`,
+        );
       }
       const data = await res.json();
       this._rows = historyRows(data.commits || []);

@@ -8,12 +8,34 @@ const BUSY_BOOTSTRAP_WINDOW_MS = 10_000;
 const MAX_SCROLLBACK_CHUNKS = 200;
 const GIT_COMMAND_TIMEOUT_MS = 3_000;
 const WORKTREE_CACHE_TTL_MS = 5_000;
+// The isWorktree flag of one folder (speed R3). Every GET /api/terminals asks
+// it for every listed row, and every page polls that list. The answer for a
+// folder only changes when that folder is added or removed as a git
+// worktree, and a new worktree is a new folder (so a row that moves there is
+// asked afresh); only a worktree removed while a session sits in it keeps a
+// stale flag, for at most this long. Same lifetime as the project-root check.
+const WORKTREE_FLAG_CACHE_TTL_MS = 60_000;
 // projectRoot (the git top level of a session's cwd) changes rarely; every
 // /api/terminals poll reuses it for this long per cwd.
 export const PROJECT_ROOT_CACHE_TTL_MS = 60_000;
 const SHELL_MARKER_PREFIX = "\x1b]9;9;deckterm;";
 const SHELL_MARKER_SUFFIX = "\x07";
 const TOOL_MARKER_MAX_PAYLOAD_LENGTH = 2048;
+// An unterminated marker is held for the next read at most this long, as the
+// notification parser does; past it the held text is screen output.
+const SHELL_MARKER_MAX_CARRY = 8192;
+
+// The length of the longest end of `input` that is the start of the marker
+// prefix (a read that ends inside the prefix), else 0.
+function partialShellMarkerPrefixLength(input: string, from: number): number {
+  const longest = Math.min(SHELL_MARKER_PREFIX.length - 1, input.length - from);
+  for (let length = longest; length > 0; length--) {
+    if (SHELL_MARKER_PREFIX.startsWith(input.slice(input.length - length))) {
+      return length;
+    }
+  }
+  return 0;
+}
 const TOOL_MARKER_NAME_RE = /^[A-Za-z][\w.-]{0,63}$/;
 // Strict grouped base64 (length multiple of 4, valid padding):
 // Buffer.from(..., "base64") is forgiving, and a lax check would swallow
@@ -518,11 +540,22 @@ export function parseShellIntegrationChunk(
     agentName: null,
     agentState: null,
   },
+  // `markers: false`: this source is not the one that reads the markers (the
+  // live stream of a terminal whose markers come from its tmux pipe log). Its
+  // chunk is screen output as it is, and the carry stays for the other source.
+  { markers = true }: { markers?: boolean } = {},
 ): {
   output: string;
   events: ShellIntegrationEvent[];
   state: ShellIntegrationParseState;
 } {
+  if (!markers) {
+    const passEvents: ShellIntegrationEvent[] = [];
+    if (state.agentName === "codex" && hasCodexTurnCompleteTitle(chunk || "")) {
+      passEvents.push({ type: "agent-turn-complete", agentName: "codex" });
+    }
+    return { output: chunk || "", events: passEvents, state: { ...state } };
+  }
   const input = `${state.carry || ""}${chunk || ""}`;
   const events: ShellIntegrationEvent[] = [];
   const codexWasActive = state.agentName === "codex";
@@ -537,7 +570,10 @@ export function parseShellIntegrationChunk(
   while (cursor < input.length) {
     const prefixIndex = input.indexOf(SHELL_MARKER_PREFIX, cursor);
     if (prefixIndex === -1) {
-      output += input.slice(cursor);
+      // A read that ends inside the prefix is held for the next read.
+      const partial = partialShellMarkerPrefixLength(input, cursor);
+      output += input.slice(cursor, input.length - partial);
+      carry = input.slice(input.length - partial);
       cursor = input.length;
       break;
     }
@@ -546,6 +582,12 @@ export function parseShellIntegrationChunk(
     const payloadStart = prefixIndex + SHELL_MARKER_PREFIX.length;
     const suffixIndex = input.indexOf(SHELL_MARKER_SUFFIX, payloadStart);
     if (suffixIndex === -1) {
+      if (input.length - prefixIndex > SHELL_MARKER_MAX_CARRY) {
+        // Too long to be a marker: let it through and read on after it.
+        output += SHELL_MARKER_PREFIX;
+        cursor = payloadStart;
+        continue;
+      }
       carry = input.slice(prefixIndex);
       cursor = input.length;
       break;
@@ -653,8 +695,24 @@ export function createGitWorktreeDetector(options: {
   const now = options.now ?? Date.now;
   const cacheTtlMs = options.cacheTtlMs ?? WORKTREE_CACHE_TTL_MS;
   const runGit = options.runGit ?? runGitCommand;
+  // One answer per folder for WORKTREE_FLAG_CACHE_TTL_MS, misses included;
+  // concurrent polls share one git run.
+  const flags = new Map<string, { expiresAt: number; value: Promise<boolean> }>();
 
-  return async (cwd: string) => {
+  return (cwd: string) => {
+    const key = String(cwd || "");
+    const at = now();
+    const cached = flags.get(key);
+    if (cached && cached.expiresAt > at) return cached.value;
+    for (const [entryKey, entry] of flags) {
+      if (entry.expiresAt <= at) flags.delete(entryKey);
+    }
+    const value = detect(key).catch(() => false);
+    flags.set(key, { expiresAt: at + WORKTREE_FLAG_CACHE_TTL_MS, value });
+    return value;
+  };
+
+  async function detect(cwd: string): Promise<boolean> {
     const resolvedCwd = await options.resolveAllowedPath(cwd);
     if (!resolvedCwd) return false;
 
@@ -683,7 +741,7 @@ export function createGitWorktreeDetector(options: {
     return linkedRoots.some(
       (root) => resolvedCwd === root || resolvedCwd.startsWith(`${root}/`),
     );
-  };
+  }
 }
 
 // The Agents panel groups sessions by project: the git top level of the
@@ -786,6 +844,20 @@ async function getLinkedWorktreeRoots(
   });
 
   return linkedRoots;
+}
+
+/**
+ * Whether a process of `agentName` runs in this process tree (the argument
+ * lines of a terminal's processes, as getProcessTreeArgs reads them). Same
+ * name rule as the agent badge's process detection.
+ */
+export function processTreeRunsAgent(
+  processTree: string[],
+  agentName: AgentName,
+): boolean {
+  const entry = RECOVERED_AGENT_CMD_PATTERNS.find(([name]) => name === agentName);
+  if (!entry) return false;
+  return processTree.some((args) => Boolean(args) && entry[1].test(args));
 }
 
 function detectRecoveredAgentName(values: string[]): AgentName | null {

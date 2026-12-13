@@ -27,12 +27,26 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
+      # The input reaches the shell only through the environment, never as
+      # text pasted into the command line. A value that is empty or starts
+      # with a dash is refused here, before any later step uses it, so neither
+      # git nor gh can read it as one of their own options.
       - name: Ensure source ref exists
-        run: git fetch origin "${{ inputs.source_ref }}"
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          set -euo pipefail
+          case "$SOURCE_REF" in
+            "" | -*)
+              echo "The source ref must be a branch or ref name." >&2
+              exit 1
+              ;;
+          esac
+          git fetch -- origin "$SOURCE_REF"
 
       - name: Create or update promotion PR
         env:

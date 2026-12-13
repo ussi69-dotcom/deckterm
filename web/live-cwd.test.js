@@ -5,6 +5,7 @@ import {
   shouldRetryCreateWithoutCwd,
   planLiveCwdAdoption,
   normalizeLiveCwd,
+  parseOsc7Cwd,
   resolveServerLiveCwd,
   shouldSurfaceFollowCwd,
 } from "./live-cwd.js";
@@ -248,4 +249,18 @@ test("createTerminal retries without a cwd only for an implicit forbidden root",
     shouldRetryCreateWithoutCwd({ ...base, reason: "missing_capability" }),
   ).toBe(false);
   expect(shouldRetryCreateWithoutCwd({ ...base, status: 500 })).toBe(false);
+});
+
+test("parseOsc7Cwd reads a file URL or a bare path and decodes it", () => {
+  expect(parseOsc7Cwd("file://host/home/u/my%20dir")).toBe("/home/u/my dir");
+  expect(parseOsc7Cwd("/srv/app")).toBe("/srv/app");
+  expect(parseOsc7Cwd("file://host")).toBeNull();
+  expect(parseOsc7Cwd("relative/path")).toBeNull();
+  expect(parseOsc7Cwd("")).toBeNull();
+});
+
+test("parseOsc7Cwd answers null for a malformed % escape instead of throwing", () => {
+  expect(() => parseOsc7Cwd("file://host/tmp/%E0%A4%A")).not.toThrow();
+  expect(parseOsc7Cwd("file://host/tmp/%E0%A4%A")).toBeNull();
+  expect(parseOsc7Cwd("/tmp/100%")).toBeNull();
 });

@@ -6,8 +6,10 @@
 // The browser's button rules live in web/task-signals.js (no build step, so it
 // cannot import this file); backend/task-status.test.ts keeps the two in step.
 
+// A new task starts as "ready". "draft" was listed here until December 2026,
+// but nothing ever set it (audit 2026-12-11, R13), so it is gone; a stored
+// record that still says "draft" reads as "needs-user", like any unknown value.
 export const TASK_STATUSES = [
-  "draft",
   "ready",
   "worker-running",
   "checks-running",

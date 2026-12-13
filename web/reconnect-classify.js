@@ -37,6 +37,31 @@ function classifyReconnectFailure({
 // Overlay copy for the reconnecting state. Backoff is exponential (1s→30s
 // cap), so without the countdown a user can stare at "attempt 6/10" for half
 // a minute with no sign anything is happening.
+// Graceful stop (backend/server.ts): the server closes every terminal socket
+// with 1012 ("Service Restart") when it stops for a restart or a deploy. The
+// page then reconnects at once and keeps trying quickly while the new server
+// starts, without using up the normal retry budget. Older servers never send
+// it; older pages treat it as any other close.
+const SERVER_RESTART_CLOSE_CODE = 1012;
+
+function isServerRestartClose(code) {
+  return code === SERVER_RESTART_CLOSE_CODE;
+}
+
+// While the server restarts (close code 1012): quick, steady tries for up to
+// a minute. Each try that fails while the new server is not up yet waits
+// this long; the first one goes at once.
+const RESTART_RECONNECT_DELAY_MS = 500;
+const RESTART_RECONNECT_WINDOW_MS = 60_000;
+
+/** The wait before the next try after a "restart" close: 0 for the first,
+ *  then RESTART_RECONNECT_DELAY_MS until the window ends; null afterwards
+ *  (back to the normal backoff). */
+function restartReconnectDelay({ tries, sinceMs }) {
+  if (sinceMs > RESTART_RECONNECT_WINDOW_MS) return null;
+  return tries === 0 ? 0 : RESTART_RECONNECT_DELAY_MS;
+}
+
 function formatReconnectAttempt({ attempt, maxRetries, secondsLeft }) {
   const base = `Reconnecting... (attempt ${attempt}/${maxRetries}`;
   if (Number.isFinite(secondsLeft) && secondsLeft > 0) {
@@ -45,7 +70,174 @@ function formatReconnectAttempt({ attempt, maxRetries, secondsLeft }) {
   return `${base})`;
 }
 
-const ReconnectClassify = { classifyReconnectFailure, formatReconnectAttempt };
+// Company sign-in (docs/plans/2026-12-12-company-sign-in-oidc-design.md,
+// section 5.4): what a closed terminal socket means for the sign-in.
+//   - 4401 is the server closing an established socket because its sign-in
+//     session ended: "signin" (stop, show "Sign in again"), in every mode.
+//   - A connect that never opened arrives as 1006 with no reason whether the
+//     server refused the upgrade or the network is down, so in company
+//     sign-in mode the caller asks GET /api/auth/me once ("probe") and passes
+//     its status back: 401 is "signin", anything else (200, an error, no
+//     answer) is "retry", the normal reconnect logic.
+//   - Everything else, and every close outside company sign-in, is "retry".
+//     (A 1012 close is "retry" here too; the socket asks
+//     isServerRestartClose first, see below.)
+function classifySocketClose({ code, opened, companySignIn, authMeStatus }) {
+  if (code === 4401) return "signin";
+  if (!companySignIn || opened || code !== 1006) return "retry";
+  if (authMeStatus === undefined) return "probe";
+  return authMeStatus === 401 ? "signin" : "retry";
+}
+
+// Limits S11: the server closes a terminal socket that fell too far behind on
+// output with 1013 ("Try Again Later", reason "output-overflow"), instead of
+// queueing without bound or dropping output silently. For the page it is an
+// ordinary dropped connection ("retry" above): it reconnects, the reconnect
+// redraws the screen, and input typed meanwhile waits in the input queue.
+const OUTPUT_OVERFLOW_CLOSE_CODE = 1013;
+
+
+// M8b: why a terminal's connection was refused. A refused WebSocket upgrade
+// reaches the browser with no status and no reason (a 1006 close), so after
+// the third failed try of a series (where the page already starts asking the
+// server, see classifyReconnectFailure) it asks once: a POST to the socket's
+// own path and query, which the server answers with the upgrade's own checks
+// as JSON and never opens (backend/server.ts, the /ws/terminals/ branch).
+// Asked at most once per series: an open connection or a manual Retry starts
+// a new one. Never in a loop.
+
+/** The path and query of a terminal socket URL, for the POST that asks why
+ *  it was refused; null for a value that is not a URL. */
+function refusalCheckUrl(wsUrl) {
+  try {
+    const url = new URL(String(wsUrl));
+    return `${url.pathname}${url.search}`;
+  } catch {
+    return null;
+  }
+}
+
+/** One check per failed series: take() is true once, until reset(). */
+function createRefusalCheckGate() {
+  let asked = false;
+  return {
+    take() {
+      if (asked) return false;
+      asked = true;
+      return true;
+    },
+    reset() {
+      asked = false;
+    },
+  };
+}
+
+// The check's time limit. It covers the request and reading its body, so a
+// connection that stays open without an answer cannot hold up the older
+// probes: at the limit the check counts as no answer (status 0, "retry").
+const REFUSAL_CHECK_TIMEOUT_MS = 5000;
+
+/** Ask the server why the socket at `wsUrl` was refused. Resolves
+ *  { status, payload }: status 0 and payload null when there was no answer,
+ *  also when none came within REFUSAL_CHECK_TIMEOUT_MS (the request is then
+ *  aborted). `setTimer` / `clearTimer` are for tests. */
+async function askWhyRefused(
+  fetchImpl,
+  wsUrl,
+  {
+    timeoutMs = REFUSAL_CHECK_TIMEOUT_MS,
+    setTimer = setTimeout,
+    clearTimer = clearTimeout,
+  } = {},
+) {
+  const noAnswer = { status: 0, payload: null };
+  const target = refusalCheckUrl(wsUrl);
+  if (!target || typeof fetchImpl !== "function") return noAnswer;
+  const controller =
+    typeof AbortController === "function" ? new AbortController() : null;
+  let timer = null;
+  const limit = new Promise((resolve) => {
+    timer = setTimer(() => {
+      try {
+        controller?.abort();
+      } catch {}
+      resolve(noAnswer);
+    }, timeoutMs);
+  });
+  const ask = (async () => {
+    try {
+      const res = await fetchImpl(target, {
+        method: "POST",
+        credentials: "same-origin",
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      let payload = null;
+      try {
+        payload = await res.json();
+      } catch {
+        payload = null;
+      }
+      return { status: Number(res.status) || 0, payload };
+    } catch {
+      return noAnswer;
+    }
+  })();
+  try {
+    return await Promise.race([ask, limit]);
+  } finally {
+    clearTimer(timer);
+  }
+}
+
+// What the check's answer means for the reconnect loop:
+//   "signin"  - 401 in company sign-in mode: stop, show "Sign in again".
+//   "refused" - a 403 with a reason (another person's session, a session
+//               that is not yours, a turned-off account, an identity
+//               conflict), or a 401 outside company sign-in: permanent,
+//               stop and show the reason.
+//   "blocked" - bootstrap_required: no owner yet (the setup overlay).
+//   "gone"    - 404: the terminal is not there any more.
+//   "retry"   - no answer, 200 (the server would accept it now), a server
+//               error or a 403 without a reason: today's reconnecting.
+function classifyRefusalCheck({ status, payload, companySignIn }) {
+  const code = Number(status) || 0;
+  if (code === 401) return companySignIn ? "signin" : "refused";
+  if (code === 404) return "gone";
+  if (code === 403) {
+    const reason =
+      payload && typeof payload === "object" && typeof payload.reason === "string"
+        ? payload.reason
+        : "";
+    if (reason === "bootstrap_required") return "blocked";
+    return reason ? "refused" : "retry";
+  }
+  return "retry";
+}
+
+/** The overlay's sentence for a refused connection: refusalText's (web/
+ *  access-denied.js) with the terminal scope, or one plain line without it. */
+function refusedOverlayMessage({ status, payload }, refusalText) {
+  if (typeof refusalText === "function") {
+    return refusalText(payload, { status, scope: "terminal" });
+  }
+  return "The server refused this terminal's connection.";
+}
+
+const ReconnectClassify = {
+  OUTPUT_OVERFLOW_CLOSE_CODE,
+  REFUSAL_CHECK_TIMEOUT_MS,
+  askWhyRefused,
+  classifyRefusalCheck,
+  classifyReconnectFailure,
+  classifySocketClose,
+  createRefusalCheckGate,
+  formatReconnectAttempt,
+  isServerRestartClose,
+  refusalCheckUrl,
+  refusedOverlayMessage,
+  restartReconnectDelay,
+  SERVER_RESTART_CLOSE_CODE,
+};
 
 if (typeof window !== "undefined") {
   window.ReconnectClassify = ReconnectClassify;

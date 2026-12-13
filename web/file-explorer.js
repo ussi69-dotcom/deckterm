@@ -118,20 +118,131 @@ function normalizeExplorerPath(value) {
 
 // Prefer the friendly access-denial explanation (web/access-denied.js) over
 // the raw backend error string; fall back to the payload error / caller text.
-function explainApiError(payload, fallback) {
-  let accessDenied = null;
+function getAccessDenied() {
   if (typeof window !== "undefined" && window.AccessDenied) {
-    accessDenied = window.AccessDenied;
-  } else if (typeof require !== "undefined") {
+    return window.AccessDenied;
+  }
+  if (typeof require !== "undefined") {
     try {
-      accessDenied = require("./access-denied");
+      return require("./access-denied");
     } catch {
-      accessDenied = null;
+      return null;
     }
+  }
+  return null;
+}
+
+// `status` is the answer's HTTP status: with it a sign-in that ended (401) or
+// a busy server (429) is explained too, and an answer without words gets one
+// plain sentence instead of a code.
+function explainApiError(payload, fallback, status) {
+  const accessDenied = getAccessDenied();
+  if (typeof accessDenied?.refusalText === "function") {
+    return accessDenied.refusalText(payload, { status, fallback });
   }
   const denial = accessDenied?.describeAccessDenied(payload);
   if (denial) return denial.text;
   return (payload && payload.error) || fallback;
+}
+
+// One plain sentence for the reason the server stored on a Trash item
+// (lastError: "<operation>_<code>" or a fixed name), what the person can do,
+// and the actions the row offers. The page shows the code in brackets after
+// the sentence: it is what an administrator searches for.
+const TRASH_REASON_SENTENCES = {
+  restore_collision:
+    "Restore failed: something with this name is in the original place now. Rename or move it, then restore again.",
+  restore_not_found:
+    "Restore failed: something it needs was missing, most often the folder it came from. Restore or recreate that folder, then restore again.",
+  restore_permission:
+    "Restore failed: you are not allowed to put it back (the folder it came from, or the item itself, is read-only or belongs to another account). Fix the permissions, then restore again.",
+  restore_identity_changed:
+    "Restore failed: it changed while it was being put back. Try again; if it changed in Trash, it can no longer be restored.",
+  purge_isolation_busy:
+    "Permanent delete failed: the server's file helper was busy, and nothing was deleted. Try again in a moment.",
+  purge_broker_unavailable:
+    "Permanent delete failed: the server's file helper could not be reached, and nothing was deleted. Try again later, or ask an administrator.",
+  purge_permission:
+    "Permanent delete failed: part of it is read-only or belongs to another account. Make it writable (or ask an administrator), then try again.",
+  purge_source_remained:
+    "Permanent delete did not finish, and the item is still in Trash. Try again.",
+  purge_identity_changed:
+    "Cannot be restored: it changed while it was being deleted. You can still delete it permanently.",
+  trash_identity_changed:
+    "Cannot be restored: it changed while it was in Trash. You can still delete it permanently.",
+  trash_missing:
+    "Cannot be restored: it is no longer in Trash (it may have been put back already, or removed outside DeckTerm). Delete permanently removes only this record.",
+  restored_identity_changed:
+    "It was put back but changed at once, so the restore could not be confirmed. Check the folder it came from; Delete permanently removes only this record.",
+  trash_collision:
+    "Not moved to Trash: its place in Trash was taken. It is still in its folder.",
+  source_identity_changed:
+    "Not moved to Trash: it changed while it was being moved, so it was left in its folder.",
+  source_missing: "Not moved to Trash: it was no longer in its folder.",
+  move_permission:
+    "Not moved to Trash: you are not allowed to move it (its folder may be read-only, or it may belong to another account). It is still in its folder.",
+  move_not_found:
+    "Not moved to Trash: a folder the move needed was missing. Look for it in its folder.",
+};
+
+function describeTrashItem(item) {
+  const code =
+    typeof item?.lastError === "string" && item.lastError
+      ? item.lastError
+      : null;
+  const broken = item?.status === "error";
+  // An error row whose file never reached the Trash: the only action closes
+  // the record, and nothing in the person's folders is touched.
+  const neverMoved =
+    broken &&
+    code !== null &&
+    (code.startsWith("move_") ||
+      code.startsWith("source_") ||
+      code === "trash_collision");
+  let reason = code ? TRASH_REASON_SENTENCES[code] || null : null;
+  if (!reason && code?.startsWith("restore_"))
+    reason =
+      "Restore failed with an error the server reported. Try again; if it fails again, give an administrator the code shown here.";
+  else if (!reason && code?.startsWith("purge_"))
+    reason =
+      "Permanent delete failed with an error the server reported. Try again; if it fails again, give an administrator the code shown here.";
+  else if (!reason && neverMoved)
+    reason =
+      "Not moved to Trash: the server reported an error, and it is still in its folder. If it keeps failing, give an administrator the code shown here.";
+  else if (!reason && broken)
+    reason = "Cannot be restored. You can still delete it permanently.";
+  else if (!reason && code)
+    reason =
+      "The last action on it failed. Try again; if it fails again, give an administrator the code shown here.";
+  const name = item?.originalRelPath || "this item";
+  return {
+    broken,
+    neverMoved,
+    code,
+    reason,
+    // The sentence with the code in brackets: what the page shows.
+    text: reason && code ? `${reason} (${code})` : reason || "",
+    operations: neverMoved
+      ? [["purge", "Remove from list"]]
+      : broken
+        ? [["purge", "Delete permanently"]]
+        : [
+            ["restore", "Restore"],
+            ["purge", "Delete permanently"],
+          ],
+    purgeConfirm: neverMoved
+      ? `Remove the record of ${name} from Trash?\nNothing in your folders is touched.`
+      : `Permanently delete ${name}?\nThis cannot be undone.`,
+    purgeDone: neverMoved ? "Record removed." : "Item permanently deleted.",
+  };
+}
+
+// The message for a failed restore or purge: the sentence the item's row
+// will show, when the server answers the item as the failure left it;
+// otherwise the server's own message or the fallback.
+function trashFailureText(payload, fallback, status) {
+  const text = payload?.item ? describeTrashItem(payload.item).text : "";
+  return text || explainApiError(payload, fallback, status);
 }
 
 // Resolve the FileTreeStore constructor across browser (<script>) and bun:test
@@ -302,6 +413,90 @@ function formatFileSize(bytes) {
 // Keep the root crumb and the deepest `maxVisible - 2` crumbs; everything in
 // between collapses into one non-interactive ellipsis entry whose `path` is
 // the deepest hidden folder (shown as its tooltip).
+// ── Upload onto a name that is taken (audit item R6) ─────────────────────────
+// The server refuses an upload whose name is taken (409, reason
+// "upload_exists") unless the request carries a choice: "keep_both" (saved
+// under a free name such as "notes (1).txt") or "replace" (the old file goes
+// to the Trash first). The page asks the person, once per file or once for
+// every taken name in this upload.
+
+// What to do with one upload answer. `remembered` is the choice the person
+// made for "every taken name in this upload" ("keep_both", "replace", "skip"
+// or null); `sentChoice` the choice this request already carried.
+// Returns { action: "done" | "ask" | "retry" | "skip" | "fail", choice? }.
+function uploadConflictStep(status, payload, remembered = null, sentChoice = null) {
+  if (status >= 200 && status < 300) return { action: "done" };
+  if (status !== 409 || !payload || payload.reason !== "upload_exists")
+    return { action: "fail" };
+  const offered = Array.isArray(payload.choices)
+    ? payload.choices.filter((c) => c === "keep_both" || c === "replace")
+    : [];
+  // The choice that was sent does not fit (a folder holds the name): ask.
+  // A choice that fits but met a taken name again (a race): stop and say so.
+  if (sentChoice) return offered.includes(sentChoice) ? { action: "fail" } : { action: "ask" };
+  if (remembered === "skip") return { action: "skip" };
+  if (remembered && offered.includes(remembered))
+    return { action: "retry", choice: remembered };
+  return { action: "ask" };
+}
+
+// The question for one taken name, as askChoice options (file-choice-dialog.js).
+function uploadConflictQuestion(payload, remaining = 0) {
+  const name = String(payload?.name || "this file");
+  const folder = payload?.existingKind === "dir";
+  const offered = Array.isArray(payload?.choices) ? payload.choices : ["keep_both"];
+  const choices = [];
+  if (offered.includes("replace"))
+    choices.push({ id: "replace", label: "Replace, old one to Trash" });
+  choices.push({ id: "keep_both", label: "Keep both", primary: true });
+  const details = [
+    `Keep both: your file is saved under a new name, such as "${uploadNumberedName(name)}".`,
+  ];
+  if (offered.includes("replace"))
+    details.push(
+      "Replace: the file that is there now goes to the Trash, where you can restore it, and yours takes its place.",
+    );
+  details.push("Cancel: this file is not uploaded.");
+  return {
+    title: folder ? "A folder has this name" : "This file already exists",
+    message: folder
+      ? `A folder named "${name}" is already in this folder.`
+      : `"${name}" is already in this folder.`,
+    details,
+    choices,
+    checkbox:
+      remaining > 0
+        ? { label: "Do the same for the other files in this upload whose names are taken" }
+        : null,
+    testId: "upload-conflict-dialog",
+  };
+}
+
+// "notes.txt" -> "notes (1).txt": only the example in the question; the
+// server picks the real free name.
+function uploadNumberedName(name) {
+  const dot = name.lastIndexOf(".");
+  return dot <= 0 ? `${name} (1)` : `${name.slice(0, dot)} (1)${name.slice(dot)}`;
+}
+
+// One plain line about what an upload did beyond plain new files, or "".
+function uploadOutcomeMessage(outcomes) {
+  const list = Array.isArray(outcomes) ? outcomes : [];
+  const parts = [];
+  for (const o of list) {
+    if (o.state === "kept_both")
+      parts.push(`"${o.name}" was saved as "${o.savedAs}".`);
+    else if (o.state === "replaced")
+      parts.push(`"${o.name}" was replaced; the old one is in the Trash.`);
+  }
+  const skipped = list.filter((o) => o.state === "skipped").map((o) => `"${o.name}"`);
+  if (skipped.length)
+    parts.push(
+      `Not uploaded, because the name is taken: ${skipped.join(", ")}.`,
+    );
+  return parts.join(" ");
+}
+
 function compactBreadcrumbs(crumbs, maxVisible = 4) {
   const list = Array.isArray(crumbs) ? crumbs : [];
   if (list.length <= maxVisible) return list;
@@ -324,6 +519,7 @@ class FileExplorerController {
     alertImpl = null,
     confirmImpl = null,
     promptImpl = null,
+    choiceImpl = null,
     openWindowImpl = null,
     store = null,
   } = {}) {
@@ -339,6 +535,13 @@ class FileExplorerController {
     // Explicit adapters remain available for callers/tests; the browser uses a
     // labelled modal form rather than a native prompt with no validation.
     this.promptImpl = promptImpl;
+    // The in-app question with choices (file-choice-dialog.js); tests inject one.
+    this.choiceImpl =
+      choiceImpl ||
+      ((options) =>
+        typeof window !== "undefined" && window.FileChoiceDialog
+          ? window.FileChoiceDialog.askChoice(options)
+          : Promise.resolve({ choice: null, checked: false, value: "" }));
     this.cancelNameDialog = null;
     this.focusPathByWorkspace = new Map();
     this.pendingListFocus = null;
@@ -1510,7 +1713,7 @@ class FileExplorerController {
       }
 
       if (!res.ok || data.error) {
-        throw new Error(explainApiError(data, "Cannot read directory"));
+        throw new Error(explainApiError(data, "Cannot read directory", res.status));
       }
 
       const resolvedPath = normalizeExplorerPath(data.path) || nextPath;
@@ -1650,7 +1853,7 @@ class FileExplorerController {
       if (!this.isFileLocationCurrent(context)) return false;
       if (!res.ok || payload.error)
         throw new Error(
-          explainApiError(payload, "Could not move item to Trash"),
+          explainApiError(payload, "Could not move item to Trash", res.status),
         );
       if (!payload.trash?.id || !payload.root)
         throw new Error(
@@ -1705,7 +1908,7 @@ class FileExplorerController {
           operation === "restore" && res.status === 409
             ? "A file already exists at the original path. Rename or move that file, then try restoring again."
             : `Could not ${operation === "restore" ? "restore" : "permanently delete"} the Trash item.`;
-        throw new Error(explainApiError(payload, fallback));
+        throw new Error(trashFailureText(payload, fallback, res.status));
       }
       // A dialog reopened while the mutation ran may have loaded its old
       // contents. Refresh that view before releasing the per-item guard.
@@ -1790,12 +1993,12 @@ class FileExplorerController {
     return this.loadTrashDialog(state);
   }
 
-  async loadTrashDialog(state) {
+  async loadTrashDialog(state, { keepError = false } = {}) {
     if (!this.isTrashDialogCurrent(state)) return false;
     const requestId = (state.loadGeneration || 0) + 1;
     state.loadGeneration = requestId;
     state.loading = true;
-    state.error = "";
+    if (!keepError) state.error = "";
     if (!state.busy) state.message = "Loading Trash…";
     this.renderTrashDialog(state);
     try {
@@ -1809,7 +2012,7 @@ class FileExplorerController {
       )
         return false;
       if (!res.ok || payload.error)
-        throw new Error(explainApiError(payload, "Could not load Trash"));
+        throw new Error(explainApiError(payload, "Could not load Trash", res.status));
       if (!payload.root || !Array.isArray(payload.items))
         throw new Error("Invalid Trash response. Refresh and try again.");
       state.root = payload.root;
@@ -1933,24 +2136,27 @@ class FileExplorerController {
       const cleanupDate = Number.isNaN(expiresAt.getTime())
         ? "Cleanup date unavailable"
         : `Eligible for cleanup from ${expiresAt.toLocaleString()}`;
-      const broken = item.status === "error";
-      detail.textContent = broken
-        ? `Cannot be restored (${item.lastError || "unknown reason"}). You can still delete it permanently.`
+      const view = describeTrashItem(item);
+      detail.textContent = view.broken
+        ? view.text
         : `Deleted ${Number.isNaN(deletedAt.getTime()) ? "recently" : deletedAt.toLocaleString()} · ${cleanupDate}`;
+      // A "ready" row keeps the reason of its last failed action until the
+      // next action on it succeeds.
+      const reason = document.createElement("span");
+      reason.className = "file-trash-detail";
+      if (!view.broken) reason.textContent = view.text;
       const actions = document.createElement("div");
       actions.className = "file-trash-actions";
       // An item in the error state can no longer be restored; deleting it for
-      // good is its only way out of the Trash.
-      const operations = broken
-        ? [["purge", "Delete permanently"]]
-        : [
-            ["restore", "Restore"],
-            ["purge", "Delete permanently"],
-          ];
-      for (const [operation, label] of operations) {
+      // good (or, if it never reached the Trash, removing its record) is its
+      // only way out of the Trash.
+      for (const [operation, label] of view.operations) {
         const button = document.createElement("button");
         button.type = "button";
-        button.className = operation === "purge" ? "btn danger" : "btn";
+        // "Remove from list" touches nothing in the person's folders, so it
+        // keeps the neutral style of Restore.
+        button.className =
+          operation === "purge" && !view.neverMoved ? "btn danger" : "btn";
         button.textContent = label;
         button.setAttribute("aria-label", `${label} ${item.originalRelPath}`);
         button.dataset.trashId = item.id;
@@ -1973,7 +2179,10 @@ class FileExplorerController {
         );
         actions.appendChild(button);
       }
-      for (const child of [name, detail, actions]) row.appendChild(child);
+      const children = [name, detail];
+      if (reason.textContent) children.push(reason);
+      children.push(actions);
+      for (const child of children) row.appendChild(child);
       state.listEl.appendChild(row);
     }
     if (focus) {
@@ -1998,12 +2207,8 @@ class FileExplorerController {
       !["restore", "purge"].includes(operation)
     )
       return false;
-    if (
-      operation === "purge" &&
-      !this.confirmImpl(
-        `Permanently delete ${item.originalRelPath}?\nThis cannot be undone.`,
-      )
-    )
+    const view = describeTrashItem(item);
+    if (operation === "purge" && !this.confirmImpl(view.purgeConfirm))
       return false;
     state.busy = true;
     state.error = "";
@@ -2020,9 +2225,7 @@ class FileExplorerController {
       state.items = state.items.filter((entry) => entry.id !== item.id);
       state.busy = false;
       state.message =
-        operation === "restore"
-          ? "Item restored."
-          : "Item permanently deleted.";
+        operation === "restore" ? "Item restored." : view.purgeDone;
       this.renderTrashDialog(state);
       return true;
     } catch (err) {
@@ -2032,6 +2235,8 @@ class FileExplorerController {
         state.error =
           err instanceof Error ? err.message : "The operation failed.";
         this.renderTrashDialog(state);
+        // The server stored why on the row: reload so the row shows it.
+        await this.loadTrashDialog(state, { keepError: true });
       }
       return false;
     }
@@ -2165,7 +2370,7 @@ class FileExplorerController {
       // Disposed mid-mkdir: skip the follow-up reload of the now-null store.
       if (this.disposed) return false;
       if (!res.ok) {
-        this.alertImpl(explainApiError(payload, "Failed"));
+        this.alertImpl(explainApiError(payload, "Failed", res.status));
         return false;
       }
 
@@ -2203,32 +2408,108 @@ class FileExplorerController {
       return false;
     }
 
-    for (const file of Array.from(files)) {
-      const formData = new FormData();
-      formData.append("file", file);
+    // Per-user isolation (plan slice I12): a file over the upload limit the
+    // foundation status lists is explained at once, through the same notice
+    // as a refused upload, and nothing is sent. Nothing listed: no change.
+    const accessDenied = getAccessDenied();
+    const uploadLimit = Number(
+      accessDenied?.unavailableSurface?.("upload")?.limitBytes,
+    );
+    if (
+      uploadLimit > 0 &&
+      Array.from(files).some((file) => Number(file?.size) > uploadLimit)
+    ) {
+      this.alertImpl(
+        accessDenied.describeUnavailableSurface("upload")?.text ||
+          "Upload failed",
+      );
+      return false;
+    }
 
-      try {
-        const res = await this.fetchImpl(
-          `/api/files/upload?path=${encodeURIComponent(basePath)}`,
-          { method: "POST", body: formData },
-        );
-        const payload = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          this.alertImpl(explainApiError(payload, "Upload failed"));
-          return false;
+    // A taken name is never overwritten without asking (audit item R6): the
+    // server refuses it, the person picks "Keep both", "Replace, old one to
+    // Trash" or Cancel, once per file or once for the rest of this upload.
+    const list = Array.from(files);
+    const outcomes = [];
+    let remembered = null;
+    let failed = false;
+    for (let index = 0; index < list.length && !failed; index++) {
+      const file = list[index];
+      let choice = null;
+      for (;;) {
+        const formData = new FormData();
+        formData.append("file", file);
+        let res;
+        let payload;
+        try {
+          res = await this.fetchImpl(
+            `/api/files/upload?path=${encodeURIComponent(basePath)}${choice ? `&onExists=${choice}` : ""}`,
+            { method: "POST", body: formData },
+          );
+          payload = await res.json().catch(() => ({}));
+        } catch (err) {
+          this.alertImpl(
+            `Upload failed: ${err instanceof Error ? err.message : err}`,
+          );
+          failed = true;
+          break;
         }
-      } catch (err) {
-        this.alertImpl(
-          `Upload failed: ${err instanceof Error ? err.message : err}`,
+        const step = uploadConflictStep(
+          res.ok ? 200 : res.status,
+          payload,
+          remembered,
+          choice,
         );
-        return false;
+        if (step.action === "done") {
+          const savedAs = payload?.name || file.name;
+          outcomes.push({
+            name: file.name,
+            savedAs,
+            state: payload?.replaced
+              ? "replaced"
+              : savedAs !== file.name
+                ? "kept_both"
+                : "new",
+          });
+          break;
+        }
+        if (step.action === "retry") {
+          choice = step.choice;
+          continue;
+        }
+        if (step.action === "skip") {
+          outcomes.push({ name: file.name, state: "skipped" });
+          break;
+        }
+        if (step.action === "fail") {
+          this.alertImpl(explainApiError(payload, "Upload failed", res.status));
+          failed = true;
+          break;
+        }
+        if (this.disposed) return false;
+        const answer = await this.choiceImpl(
+          uploadConflictQuestion(payload, list.length - index - 1),
+        );
+        if (!answer || !answer.choice) {
+          if (answer?.checked) remembered = "skip";
+          outcomes.push({ name: file.name, state: "skipped" });
+          break;
+        }
+        if (answer.checked) remembered = answer.choice;
+        choice = answer.choice;
       }
     }
 
     // Disposed mid-upload: loadDir() itself guards, but skip kicking it off.
     if (this.disposed) return false;
     await this.loadDir(basePath, normalizedWorkspaceId);
-    return true;
+    const message = uploadOutcomeMessage(outcomes);
+    if (message && this.isFileContextCurrent?.(this.fileContext?.())) {
+      this.fileNotice = { message };
+      this.renderFileNotice?.();
+    }
+    this.lastUploadOutcomes = outcomes;
+    return !failed;
   }
 
   // Create a new empty file in the current directory. Mirrors createFolder().
@@ -2269,7 +2550,7 @@ class FileExplorerController {
       // Disposed mid-create: skip the follow-up reload of the now-null store.
       if (this.disposed) return false;
       if (!res.ok) {
-        this.alertImpl(explainApiError(payload, "Failed to create file"));
+        this.alertImpl(explainApiError(payload, "Failed to create file", res.status));
         return false;
       }
 
@@ -2311,7 +2592,7 @@ class FileExplorerController {
       const payload = await res.json().catch(() => ({}));
       if (this.disposed) return false;
       if (!res.ok) {
-        this.alertImpl(explainApiError(payload, "Failed to rename"));
+        this.alertImpl(explainApiError(payload, "Failed to rename", res.status));
         return false;
       }
 
@@ -2334,6 +2615,11 @@ const FileExplorerModule = {
   breadcrumbSegments,
   compactBreadcrumbs,
   fileIconName,
+  describeTrashItem,
+  trashFailureText,
+  uploadConflictStep,
+  uploadConflictQuestion,
+  uploadOutcomeMessage,
 };
 
 if (typeof window !== "undefined") {
@@ -2351,4 +2637,9 @@ if (typeof exports !== "undefined") {
   exports.breadcrumbSegments = breadcrumbSegments;
   exports.compactBreadcrumbs = compactBreadcrumbs;
   exports.fileIconName = fileIconName;
+  exports.describeTrashItem = describeTrashItem;
+  exports.trashFailureText = trashFailureText;
+  exports.uploadConflictStep = uploadConflictStep;
+  exports.uploadConflictQuestion = uploadConflictQuestion;
+  exports.uploadOutcomeMessage = uploadOutcomeMessage;
 }

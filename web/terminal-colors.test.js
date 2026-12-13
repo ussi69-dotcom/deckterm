@@ -213,3 +213,107 @@ test("every working signal maps to the same highlight as isAgentWorking for scre
     );
   }
 });
+
+// Slice 6 took amber and orange out of the palette, but a folder keeps the
+// colour it always had: the hash still picks one of ten slots, and only the
+// two slots that held amber and orange point at a fixed substitute.
+const OLD_TEN_COLOUR_PALETTE = [
+  "#58a6ff",
+  "#3fb950",
+  "#d29922",
+  "#bc8cff",
+  "#f778ba",
+  "#79c0ff",
+  "#7ee787",
+  "#ffa657",
+  "#ff7b72",
+  "#a371f7",
+];
+const OLD_AMBER_SUBSTITUTES = { "#d29922": "#a371f7", "#ffa657": "#79c0ff" };
+
+test("the copies in web/app.js hold the same slots, and no list holds amber", () => {
+  const { readFileSync } = require("node:fs");
+  const { fileURLToPath } = require("node:url");
+  const app = readFileSync(fileURLToPath(new URL("./app.js", import.meta.url)), "utf8");
+  const list = (marker) => {
+    const at = app.indexOf(marker);
+    const body = app.slice(app.indexOf("[", at) + 1, app.indexOf("];", at));
+    return [...body.matchAll(/"(#[0-9a-f]{6})"/g)].map((m) => m[1]);
+  };
+  const tabSlots = OLD_TEN_COLOUR_PALETTE.map((c) => OLD_AMBER_SUBSTITUTES[c] || c);
+  expect(list("const palette = [")).toEqual(tabSlots);
+  // Group colours are picked by a running index: seven slots. The third was
+  // amber before slice 6 and violet after it, right beside the lilac of the
+  // fourth; since slice 7 it is turquoise (the owner's choice, 13 Dec 2026).
+  expect(list("const GROUP_COLORS = [")).toEqual([
+    "#58a6ff", "#3fb950", "#39c5cf", "#bc8cff", "#f778ba", "#79c0ff", "#7ee787",
+  ]);
+  for (const colour of [...tabSlots, ...list("const GROUP_COLORS = [")]) {
+    expect(["#d29922", "#ffa657"].includes(colour)).toBe(false);
+  }
+});
+
+test("a folder keeps its old tab colour unless it was amber or orange", () => {
+  const oldColour = (cwd) => {
+    const input = cwd || "terminal";
+    let hash = 2166136261;
+    for (let i = 0; i < input.length; i++) {
+      hash ^= input.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return OLD_TEN_COLOUR_PALETTE[(hash >>> 0) % OLD_TEN_COLOUR_PALETTE.length];
+  };
+  const samples = [""];
+  for (let i = 0; i < 400; i++) {
+    samples.push(`/home/user/project-${i}`, `/srv/app${i}/src`, `repo${i * 7}`);
+  }
+  let substituted = 0;
+  for (const cwd of samples) {
+    const before = oldColour(cwd);
+    const expected = OLD_AMBER_SUBSTITUTES[before] || before;
+    if (expected !== before) substituted += 1;
+    expect({ cwd, colour: hashCwdToColor(cwd) }).toEqual({ cwd, colour: expected });
+  }
+  // Both removed slots were hit, so both substitutes were checked.
+  expect(substituted).toBeGreaterThan(0);
+  const seen = new Set(samples.map(hashCwdToColor));
+  expect(seen.has("#d29922") || seen.has("#ffa657")).toBe(false);
+  expect(seen.size).toBe(8);
+});
+
+// Slice 8 of the session-signals look: one state per session for every
+// surface (design section 3.1).
+test("sessionState gives Offline while the connection is not connected, whatever the agent says", () => {
+  const { sessionState } = require("./terminal-colors");
+  for (const connection of ["connecting", "reconnecting", "disconnected"]) {
+    for (const agentStatus of ["blocked", "working", "idle", null]) {
+      expect(
+        sessionState({ connection, agentName: "claude", agentStatus, attention: "error" }),
+      ).toBe("offline");
+    }
+    expect(sessionState({ connection })).toBe("offline");
+  }
+  expect(sessionState({ connection: "connected", agentName: "claude", agentStatus: "blocked" })).toBe("needs-you");
+});
+
+test("sessionState follows the order Offline, Needs you, Error, Done, Working, Idle", () => {
+  const { sessionState } = require("./terminal-colors");
+  const claude = { connection: "connected", agentName: "claude" };
+  expect(sessionState({ ...claude, agentStatus: "blocked", attention: "error" })).toBe("needs-you");
+  expect(sessionState({ ...claude, attention: "needs-input" })).toBe("needs-you");
+  expect(sessionState({ ...claude, agentStatus: "idle", attention: "error" })).toBe("error");
+  expect(sessionState({ ...claude, attention: "error", running: true })).toBe("error");
+  expect(sessionState({ ...claude, agentStatus: "idle", attention: "done" })).toBe("done");
+  expect(sessionState({ ...claude, attention: "done", agentState: "thinking" })).toBe("done");
+  expect(sessionState({ ...claude, agentStatus: "working", attention: "done" })).toBe("working");
+  expect(sessionState({ ...claude, agentState: "responding" })).toBe("working");
+  expect(sessionState({ ...claude, agentStatus: "idle" })).toBe("idle");
+  expect(sessionState({ ...claude })).toBe("idle");
+  // A plain shell has no state, also while it runs, unless it reports.
+  expect(sessionState({ connection: "connected", running: true })).toBeNull();
+  expect(sessionState({ connection: "connected", attention: "info" })).toBeNull();
+  expect(sessionState({ connection: "connected", attention: "error" })).toBe("error");
+  // No connection known yet: not Offline.
+  expect(sessionState({ agentName: "codex", agentStatus: "working" })).toBe("working");
+  expect(sessionState()).toBeNull();
+});

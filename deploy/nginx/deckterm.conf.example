@@ -1,7 +1,8 @@
 # Example nginx reverse proxy for DeckTerm.
 #
 # Recommended network shape:
-# - DeckTerm listens on 127.0.0.1:4174
+# - DeckTerm listens on 127.0.0.1:4173 (use its own port: PORT in the settings
+#   file)
 # - nginx terminates TLS and proxies HTTP/WebSocket traffic
 # - Cloudflare Access or another identity layer protects the hostname
 
@@ -20,7 +21,7 @@ server {
     client_max_body_size 64m;
 
     location / {
-        proxy_pass http://127.0.0.1:4174;
+        proxy_pass http://127.0.0.1:4173;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-Host $host;

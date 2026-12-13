@@ -336,7 +336,7 @@ class TasksViewController {
     // render() dedupes by a content signature, so an unchanged poll is a no-op
     // rebuild while a genuine transition rebuilds us. Torn down in unmount().
     if (typeof setInterval === "function") {
-      const timer = setInterval(() => void this.refresh(), this.pollIntervalMs);
+      const timer = setInterval(() => void this.pollTick(), this.pollIntervalMs);
       this._unsubscribe = () => {
         if (typeof clearInterval === "function") clearInterval(timer);
       };
@@ -388,6 +388,23 @@ class TasksViewController {
       // refresh failures are surfaced via the manager's status; never throw.
     }
     this.render();
+  }
+
+  // One tick of the live-update poll. Asks the server nothing while the page
+  // is hidden or this view is not on screen (unmounted, IDE mode left, or the
+  // Task Board tab behind another editor tab): Tasks polls only while it is
+  // open (Tasks freeze, audit 2026-12-11, R13).
+  async pollTick() {
+    if (this.doc?.visibilityState === "hidden") return;
+    const root = this.root;
+    if (!root) return;
+    if (
+      typeof root.getClientRects === "function" &&
+      root.getClientRects().length === 0
+    ) {
+      return;
+    }
+    await this.refresh();
   }
 
   // ── Render ───────────────────────────────────────────────────────────────────

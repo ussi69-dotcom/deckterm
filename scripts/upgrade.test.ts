@@ -1,0 +1,695 @@
+// Installer plan, slice 13: scripts/upgrade.sh and scripts/rollback.sh, run
+// in a temporary home folder. The running release's driver and rollback
+// script, systemctl, flock, curl and gh are stand-ins that only write to a log
+// in that folder: no test calls GitHub, binds a port, starts a service or
+// runs a real release driver.
+import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { isOlderVersion } from "./install-record";
+
+const repoRoot = resolve(import.meta.dir, "..");
+const UPGRADE = join(repoRoot, "scripts", "upgrade.sh");
+const ROLLBACK = join(repoRoot, "scripts", "rollback.sh");
+const boxes: string[] = [];
+
+afterEach(() => {
+  for (const dir of boxes.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+const sha256 = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
+
+function tool(path: string, body: string) {
+  writeFileSync(path, "#!/usr/bin/env bash\n" + body + "\n");
+  chmodSync(path, 0o755);
+}
+
+// The real commands the scripts use, and nothing else from the system: the
+// host's own gh must not be found.
+const SYSTEM_TOOLS = [
+  "bash", "tar", "gzip", "sha256sum", "mktemp", "chmod", "cp", "stat", "rm", "rmdir", "mkdir",
+  "readlink", "dirname", "basename", "grep", "sed", "id", "env", "cat", "ln", "ls", "sort", "printf",
+  "head", "touch", "mv",
+];
+
+const BOX = 'box=$(cd "$HOME/.." && pwd)';
+
+// The running release's driver: logs its arguments, folder and environment,
+// then does what a successful driver does to the links.
+const FAKE_DRIVER = [
+  "# Understands REQUIRE_RELEASE_MANIFEST (a release-archive driver).",
+  "set -euo pipefail",
+  BOX,
+  "{ printf 'ARGS %s\\n' \"$*\"; printf 'PWD %s\\n' \"$(pwd -P)\"; env | sort; } >\"$box/log/driver.log\"",
+  "ls -A \"$SOURCE_DIR\" >\"$box/log/driver-source.txt\"",
+  "code=$(cat \"$box/driver-exit\" 2>/dev/null || echo 0)",
+  "if [[ \"$code\" != 0 ]]; then echo \"driver: failing on purpose\" >&2; exit \"$code\"; fi",
+  "id=$1",
+  "mkdir \"$RELEASES_DIR/$id\"",
+  "cp -a \"$SOURCE_DIR\"/. \"$RELEASES_DIR/$id\"/",
+  "printf '%s\\n' \"$id\" >\"$RELEASES_DIR/$id/RELEASE_ID\"",
+  "ln -sfnT \"$(readlink -f \"$CURRENT_LINK\")\" \"$PREVIOUS_LINK\"",
+  "ln -sfnT \"$RELEASES_DIR/$id\" \"$CURRENT_LINK\"",
+  "echo \"Verified: production is serving release $id.\"",
+].join("\n");
+
+const FAKE_ROLLBACK = [
+  "set -euo pipefail",
+  BOX,
+  "{ printf 'ARGS %s\\n' \"$*\"; printf 'PWD %s\\n' \"$(pwd -P)\"; env | sort; } >\"$box/log/rollback.log\"",
+  "code=$(cat \"$box/rollback-exit\" 2>/dev/null || echo 0)",
+  "if [[ \"$code\" != 0 ]]; then echo \"rollback: failing on purpose\" >&2; exit \"$code\"; fi",
+  "old=$(readlink -f \"$CURRENT_LINK\")",
+  "if [[ $# -eq 1 ]]; then target=\"$RELEASES_DIR/$1\"; else target=$(readlink -f \"$PREVIOUS_LINK\"); fi",
+  "ln -sfnT \"$target\" \"$CURRENT_LINK\"",
+  "ln -sfnT \"$old\" \"$PREVIOUS_LINK\"",
+  "echo \"Verified: production rolled back to release $(basename \"$target\").\"",
+].join("\n");
+
+// What the incoming release's own scripts would do if anything ran them.
+const INCOMING_DRIVER = BOX + "\ntouch \"$box/INCOMING-CODE-RAN\"; exit 0";
+
+const PORT = 4391;
+const CANDIDATE = 4392;
+const RECORD = {
+  version: "1.0.0",
+  port: PORT,
+  candidatePort: CANDIDATE,
+  unit: "deckterm.service",
+  publishMode: "cloudflare-access",
+  tmuxPath: "/usr/bin/tmux",
+  installedAt: "2026-12-12T10:00:00.000Z",
+  backupInstalled: false,
+  createdFiles: [],
+};
+
+function installRelease(releases: string, id: string) {
+  const dir = join(releases, id);
+  mkdirSync(join(dir, "scripts"), { recursive: true });
+  writeFileSync(join(dir, "RELEASE_ID"), id + "\n");
+  tool(join(dir, "scripts", "deploy_release.sh"), FAKE_DRIVER);
+  tool(join(dir, "scripts", "rollback_release.sh"), FAKE_ROLLBACK);
+  return dir;
+}
+
+function sandbox(opts: { gh?: boolean } = {}) {
+  const root = mkdtempSync(join(tmpdir(), "upg-"));
+  chmodSync(root, 0o700);
+  boxes.push(root);
+  const p = {
+    root,
+    home: join(root, "home"),
+    bin: join(root, "bin"),
+    log: join(root, "log"),
+    server: join(root, "server"),
+    copied: join(root, "copied"),
+    build: join(root, "build"),
+    tmp: join(root, "tmp"),
+    deploy: join(root, "home", "apps", "deckterm"),
+  };
+  for (const dir of [p.home, p.bin, p.log, p.server, p.copied, p.build, p.tmp]) mkdirSync(dir, { recursive: true });
+  for (const name of SYSTEM_TOOLS) {
+    const real = ["/usr/bin/" + name, "/bin/" + name].find((path) => existsSync(path));
+    if (!real) throw new Error("test needs " + name);
+    symlinkSync(real, join(p.bin, name));
+  }
+  tool(join(p.bin, "systemctl"), BOX + "\nprintf '%s\\n' \"$*\" >>\"$box/log/systemctl.log\"");
+  tool(join(p.bin, "flock"), "exit 0");
+  // curl: serves files from server/ by the URL's last part, logs the URL.
+  tool(
+    join(p.bin, "curl"),
+    [
+      BOX,
+      "out=''; url=''",
+      "while (( $# > 0 )); do case \"$1\" in --output) out=$2; shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac; done",
+      "printf '%s\\n' \"$url\" >>\"$box/log/curl.log\"",
+      "src=\"$box/server/$(basename \"$url\")\"",
+      "[[ -f \"$src\" ]] || { echo 'curl: (22) 404' >&2; exit 22; }",
+      "cp \"$src\" \"$out\"",
+    ].join("\n"),
+  );
+  if (opts.gh) {
+    tool(
+      join(p.bin, "gh"),
+      [
+        BOX,
+        "printf '%s\\n' \"$*\" >>\"$box/log/gh.log\"",
+        // "auth token": a login for github.com exists. "auth status" also
+        // fails when some other account gh knows is stale (gh-status-broken).
+        // An old gh does not know "auth token" (gh-old).
+        "if [[ \"$1 $2\" == \"auth token\" && -e \"$box/gh-old\" ]]; then echo 'unknown command \"token\" for \"gh auth\"' >&2; exit 1; fi",
+        "if [[ \"$1 $2\" == \"auth token\" ]]; then [[ \"$3 $4\" == \"--hostname github.com\" && -e \"$box/gh-signed-in\" ]] && { echo not-a-real-token; exit 0; }; exit 1; fi",
+        "if [[ \"$1 $2\" == \"auth status\" ]]; then [[ -e \"$box/gh-signed-in\" && ! -e \"$box/gh-status-broken\" ]] && exit 0; exit 1; fi",
+        // A rollback by someone else while this command works (gh-moves-current).
+        "if [[ \"$1 $2\" == \"attestation verify\" && -e \"$box/gh-moves-current\" ]]; then ln -sfnT \"$HOME/apps/deckterm/releases/0.9.0\" \"$HOME/apps/deckterm/current\"; fi",
+        "if [[ \"$1 $2\" == \"attestation verify\" ]]; then [[ -e \"$box/gh-verifies\" ]] && { echo 'Verification succeeded!'; exit 0; }; echo 'no matching attestation' >&2; exit 1; fi",
+        "exit 2",
+      ].join("\n"),
+    );
+  }
+  mkdirSync(join(p.home, ".bun", "bin"), { recursive: true });
+  symlinkSync(process.execPath, join(p.home, ".bun", "bin", "bun"));
+  // An installed host: release 1.0.0 is running.
+  const releases = join(p.deploy, "releases");
+  mkdirSync(join(p.deploy, "shared", "schema-contracts"), { recursive: true });
+  installRelease(releases, "1.0.0");
+  symlinkSync(join(releases, "1.0.0"), join(p.deploy, "current"));
+  writeFileSync(join(p.deploy, "shared", "install.json"), JSON.stringify(RECORD, null, 2) + "\n", { mode: 0o600 });
+  return p;
+}
+type Box = ReturnType<typeof sandbox>;
+
+const MANIFEST_TEXT = (v: string) => "0".repeat(64) + "  VERSION\n" + "1".repeat(64) + "  backend/index.ts\n# " + v + "\n";
+
+/** A release archive like scripts/build-release.ts makes, in server/ with SHA256SUMS. */
+function makeArchive(
+  p: Box,
+  version: string,
+  opts: { manifest?: boolean; extra?: (top: string) => void; tarArgs?: string[]; versionLine?: string } = {},
+) {
+  const top = "deckterm-" + version;
+  const dir = join(p.build, version);
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(join(dir, top, "scripts"), { recursive: true });
+  mkdirSync(join(dir, top, "backend"), { recursive: true });
+  writeFileSync(join(dir, top, "VERSION"), (opts.versionLine ?? version) + "\n" + "a".repeat(40) + "\n");
+  writeFileSync(join(dir, top, "backend", "index.ts"), "console.log('release " + version + "');\n");
+  tool(join(dir, top, "scripts", "deploy_release.sh"), INCOMING_DRIVER);
+  tool(join(dir, top, "scripts", "rollback_release.sh"), INCOMING_DRIVER);
+  if (opts.manifest !== false) writeFileSync(join(dir, top, "MANIFEST.sha256"), MANIFEST_TEXT(version));
+  opts.extra?.(join(dir, top));
+  const archive = join(p.server, top + ".tar.gz");
+  rmSync(archive, { force: true });
+  const made = Bun.spawnSync(["tar", "--create", "--gzip", "--format=pax", "--file=" + archive, "--directory=" + dir, ...(opts.tarArgs ?? []), top]);
+  if (made.exitCode !== 0) throw new Error(made.stderr.toString());
+  const sum = sha256(readFileSync(archive));
+  writeFileSync(join(p.server, "SHA256SUMS"), sum + "  " + top + ".tar.gz\n");
+  return { archive, sums: join(p.server, "SHA256SUMS"), sum, manifestSha: sha256(MANIFEST_TEXT(version)) };
+}
+
+function run(p: Box, script: string, args: string[]) {
+  const proc = Bun.spawnSync(["/bin/bash", script, ...args], {
+    env: { HOME: p.home, PATH: p.bin, LANG: "C.UTF-8", TMPDIR: p.tmp, XDG_RUNTIME_DIR: join(p.root, "run") },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  return { code: proc.exitCode, out: proc.stdout.toString(), err: proc.stderr.toString(), all: proc.stdout.toString() + proc.stderr.toString() };
+}
+
+const readLog = (p: Box, name: string) => (existsSync(join(p.log, name)) ? readFileSync(join(p.log, name), "utf8") : "");
+const envOf = (log: string) =>
+  Object.fromEntries(log.split("\n").filter((l) => /^[A-Z0-9_]+=/.test(l)).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+
+/** incoming, releases and the links, with link targets, sizes and contents' hashes. */
+function snapshot(p: Box): string[] {
+  const out: string[] = [];
+  const walk = (d: string) => {
+    for (const name of readdirSync(d).sort()) {
+      const full = join(d, name);
+      const info = lstatSync(full);
+      if (info.isSymbolicLink()) out.push(full + " -> " + readlinkSync(full));
+      else if (info.isDirectory()) {
+        out.push(full + "/");
+        walk(full);
+      } else out.push(full + " " + sha256(readFileSync(full)) + " " + (info.mode & 0o777).toString(8));
+    }
+  };
+  walk(p.deploy);
+  return out;
+}
+
+function copyIn(p: Box, a: { archive: string; sums: string }) {
+  const archive = join(p.copied, a.archive.split("/").pop()!);
+  const sums = join(p.copied, "SHA256SUMS");
+  writeFileSync(archive, readFileSync(a.archive));
+  writeFileSync(sums, readFileSync(a.sums));
+  return ["--archive", archive, "--sums", sums];
+}
+
+describe("upgrade.sh", () => {
+  test("a good copied-in archive is checked, unpacked and handed to the RUNNING release's driver with install.json's values", () => {
+    const p = sandbox();
+    const a = makeArchive(p, "2.0.0");
+    const r = run(p, UPGRADE, copyIn(p, a));
+    expect(r.code).toBe(0);
+    const driver = readLog(p, "driver.log");
+    expect(driver).toContain("ARGS 2.0.0\n");
+    // The running release's own driver ran, from its own folder; nothing of the incoming release ran.
+    expect(driver).toContain("PWD " + join(p.deploy, "releases", "1.0.0") + "\n");
+    expect(existsSync(join(p.root, "INCOMING-CODE-RAN"))).toBe(false);
+    const env = envOf(driver);
+    expect(env).toMatchObject({
+      TARGET_PORT: String(PORT),
+      CANDIDATE_PORT: String(CANDIDATE),
+      SYSTEMD_SERVICE: "deckterm.service",
+      REQUIRE_RELEASE_MANIFEST: "1",
+      RELEASE_MANIFEST_SHA256: a.manifestSha,
+      SOURCE_DIR: join(p.deploy, "incoming", "2.0.0"),
+      DEPLOY_ROOT: p.deploy,
+      RELEASES_DIR: join(p.deploy, "releases"),
+      CURRENT_LINK: join(p.deploy, "current"),
+      PREVIOUS_LINK: join(p.deploy, "previous"),
+      SHARED_DIR: join(p.deploy, "shared"),
+      SHARED_ENV: join(p.deploy, "shared", ".env"),
+      SCHEMA_CONTRACTS_DIR: join(p.deploy, "shared", "schema-contracts"),
+      SYSTEMCTL_BIN: join(p.bin, "systemctl"),
+      FLOCK_BIN: join(p.bin, "flock"),
+      BUN_BIN: join(p.home, ".bun", "bin", "bun"),
+      HOME: p.home,
+    });
+    // A clean environment: nothing else reaches the driver (PWD, SHLVL and _ are bash's own).
+    expect(Object.keys(env).sort()).toEqual(
+      ["BUN_BIN", "CANDIDATE_PORT", "CURRENT_LINK", "DEPLOY_ROOT", "FLOCK_BIN", "HEALTH_PATH", "HOME", "KEEP_RELEASES", "LANG", "PATH", "PREVIOUS_LINK",
+        "PWD", "RELEASES_DIR", "RELEASE_MANIFEST_SHA256", "REQUIRE_RELEASE_MANIFEST", "SCHEMA_CONTRACTS_DIR", "SHARED_DIR", "SHARED_ENV", "SHLVL",
+        "SOURCE_DIR", "SYSTEMCTL_BIN", "SYSTEMD_SERVICE", "TARGET_PORT", "XDG_RUNTIME_DIR", "_"].sort(),
+    );
+    // The driver saw the unpacked tree (top folder stripped).
+    expect(readLog(p, "driver-source.txt").split("\n").filter(Boolean).sort()).toEqual(["MANIFEST.sha256", "VERSION", "backend", "scripts"]);
+    // Afterwards: current names the new release, install.json its version, the unpacked copy is gone.
+    expect(readlinkSync(join(p.deploy, "current"))).toBe(join(p.deploy, "releases", "2.0.0"));
+    const record = JSON.parse(readFileSync(join(p.deploy, "shared", "install.json"), "utf8"));
+    expect(record).toEqual({ ...RECORD, version: "2.0.0" });
+    expect(lstatSync(join(p.deploy, "shared", "install.json")).mode & 0o777).toBe(0o600);
+    expect(existsSync(join(p.deploy, "incoming"))).toBe(false);
+    expect(readdirSync(p.tmp)).toEqual([]);
+    expect(r.out).toContain("Checked: the SHA-256 of deckterm-2.0.0.tar.gz matches SHA256SUMS (" + a.sum + ").");
+    expect(r.out).toContain("Not checked: the GitHub CLI (gh) is not installed.");
+    expect(r.out).toContain("Done: DeckTerm 2.0.0 is running (current -> releases/2.0.0). Release 1.0.0 stays installed (previous -> releases/1.0.0).");
+  });
+
+  test("a wrong checksum refuses and leaves incoming, releases and current untouched", () => {
+    const p = sandbox();
+    const a = makeArchive(p, "2.0.0");
+    writeFileSync(a.sums, "f".repeat(64) + "  deckterm-2.0.0.tar.gz\n");
+    // An earlier, unrelated incoming folder must survive too.
+    mkdirSync(join(p.deploy, "incoming", "keep"), { recursive: true });
+    const before = snapshot(p);
+    const r = run(p, UPGRADE, copyIn(p, a));
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("upgrade: refused: the SHA-256 of deckterm-2.0.0.tar.gz is " + a.sum + ", but SHA256SUMS lists " + "f".repeat(64));
+    expect(r.err).toContain("Nothing was installed: the incoming and releases folders and the current link are as they were.");
+    expect(snapshot(p)).toEqual(before);
+    expect(readLog(p, "driver.log")).toBe("");
+    expect(readdirSync(p.tmp)).toEqual([]);
+  });
+
+  test("SHA256SUMS that does not name the archive, or names it twice, refuses", () => {
+    const p = sandbox();
+    const a = makeArchive(p, "2.0.0");
+    const before = snapshot(p);
+    for (const text of ["", a.sum + "  deckterm-2.0.1.tar.gz\n", a.sum + "  deckterm-2.0.0.tar.gz\n" + a.sum + " *deckterm-2.0.0.tar.gz\n"]) {
+      writeFileSync(a.sums, text);
+      const r = run(p, UPGRADE, copyIn(p, a));
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("SHA256SUMS does not list deckterm-2.0.0.tar.gz exactly once");
+    }
+    expect(snapshot(p)).toEqual(before);
+    expect(readLog(p, "driver.log")).toBe("");
+  });
+
+  test("--require-attestation without gh, or with gh not signed in, refuses before unpacking", () => {
+    for (const gh of [false, true]) {
+      const p = sandbox({ gh });
+      const a = makeArchive(p, "2.0.0");
+      const before = snapshot(p);
+      const r = run(p, UPGRADE, [...copyIn(p, a), "--require-attestation"]);
+      expect(r.code).toBe(1);
+      expect(r.err).toContain(gh ? "--require-attestation was given, but gh is not signed in" : "--require-attestation was given, but the GitHub CLI (gh) is not installed");
+      expect(snapshot(p)).toEqual(before);
+      expect(readLog(p, "driver.log")).toBe("");
+      expect(readLog(p, "gh.log")).not.toContain("attestation verify");
+    }
+  });
+
+  test("with gh signed in, a failed attestation refuses even without --require-attestation, and a good one names repository, workflow and tag", () => {
+    const p = sandbox({ gh: true });
+    writeFileSync(join(p.root, "gh-signed-in"), "");
+    const a = makeArchive(p, "2.0.0");
+    const before = snapshot(p);
+    const refused = run(p, UPGRADE, copyIn(p, a));
+    expect(refused.code).toBe(1);
+    expect(refused.err).toContain("gh could not verify that deckterm-2.0.0.tar.gz was built by the release workflow of ussi69-dotcom/deckterm from the tag v2.0.0");
+    expect(snapshot(p)).toEqual(before);
+    expect(readLog(p, "driver.log")).toBe("");
+
+    writeFileSync(join(p.root, "gh-verifies"), "");
+    const ok = run(p, UPGRADE, [...copyIn(p, a), "--require-attestation"]);
+    expect(ok.code).toBe(0);
+    const verify = readLog(p, "gh.log").split("\n").filter((l) => l.startsWith("attestation verify")).at(-1)!;
+    expect(verify).toMatch(/^attestation verify \S+\/deckterm-2\.0\.0\.tar\.gz --repo ussi69-dotcom\/deckterm --signer-workflow ussi69-dotcom\/deckterm\/\.github\/workflows\/release\.yml --source-ref refs\/tags\/v2\.0\.0 --deny-self-hosted-runners$/);
+    expect(ok.out).toContain("Checked: the attestation shows deckterm-2.0.0.tar.gz was built by ussi69-dotcom/deckterm/.github/workflows/release.yml from the tag v2.0.0.");
+  });
+
+  test("a download fetches the archive and SHA256SUMS from the GitHub release of that version", () => {
+    const p = sandbox();
+    makeArchive(p, "2.0.0");
+    const r = run(p, UPGRADE, ["v2.0.0"]);
+    expect(r.code).toBe(0);
+    expect(readLog(p, "curl.log")).toBe(
+      "https://github.com/ussi69-dotcom/deckterm/releases/download/v2.0.0/deckterm-2.0.0.tar.gz\n" +
+        "https://github.com/ussi69-dotcom/deckterm/releases/download/v2.0.0/SHA256SUMS\n",
+    );
+    expect(readlinkSync(join(p.deploy, "current"))).toBe(join(p.deploy, "releases", "2.0.0"));
+
+    const q = sandbox();
+    const before = snapshot(q);
+    const missing = run(q, UPGRADE, ["2.0.0"]);
+    expect(missing.code).toBe(1);
+    expect(missing.err).toContain("the download of deckterm-2.0.0.tar.gz for release v2.0.0 failed");
+    expect(snapshot(q)).toEqual(before);
+  });
+
+  test("an archive member that is a link or special file, absolute, has '..', lies outside the top folder, or no manifest is refused before unpacking", () => {
+    const cases: Array<[string, Parameters<typeof makeArchive>[2], string]> = [
+      ["symbolic link", { extra: (top) => symlinkSync("VERSION", join(top, "link")) }, "not a regular file or folder"],
+      ["link leaving the tree", { extra: (top) => symlinkSync("/etc/passwd", join(top, "backend", "passwd")) }, "not a regular file or folder"],
+      ["hard link", { extra: (top) => Bun.spawnSync(["ln", join(top, "VERSION"), join(top, "hard")]) }, "not a regular file or folder"],
+      ["named pipe", { extra: (top) => Bun.spawnSync(["mkfifo", join(top, "pipe")]) }, "not a regular file or folder"],
+      ["'..' path", { extra: (top) => writeFileSync(join(top, "evil"), "x"), tarArgs: ["--transform=s,^deckterm-2.0.0/evil$,deckterm-2.0.0/../evil,"] }, "empty, \".\" or \"..\" part"],
+      ["absolute path", { extra: (top) => writeFileSync(join(top, "evil"), "x"), tarArgs: ["--transform=s,^deckterm-2.0.0/evil$,/tmp/evil,"] }, "absolute path"],
+      ["outside the top folder", { extra: (top) => writeFileSync(join(top, "evil"), "x"), tarArgs: ["--transform=s,^deckterm-2.0.0/evil$,other/evil,"] }, "outside its one top folder deckterm-2.0.0/"],
+      ["name with a line break", { extra: (top) => writeFileSync(join(top, "a\nb"), "x") }, "a name this check does not accept"],
+      ["no manifest", { manifest: false }, "the archive has no deckterm-2.0.0/MANIFEST.sha256"],
+      ["manifest that is a folder", { manifest: false, extra: (top) => mkdirSync(join(top, "MANIFEST.sha256")) }, "MANIFEST.sha256 is not a regular file"],
+    ];
+    for (const [what, opts, message] of cases) {
+      const p = sandbox();
+      const a = makeArchive(p, "2.0.0", opts);
+      const before = snapshot(p);
+      const r = run(p, UPGRADE, copyIn(p, a));
+      expect({ what, code: r.code }).toEqual({ what, code: 1 });
+      expect({ what, err: r.err.includes(message) }).toEqual({ what, err: true });
+      expect({ what, same: snapshot(p) }).toEqual({ what, same: before });
+      expect(existsSync(join(p.deploy, "incoming"))).toBe(false);
+      expect(existsSync("/tmp/evil")).toBe(false);
+      expect(readLog(p, "driver.log")).toBe("");
+    }
+  });
+
+  test("a login for github.com is enough for the attestation check: it runs, and refuses, even when gh's overall status fails for another account", () => {
+    const p = sandbox({ gh: true });
+    writeFileSync(join(p.root, "gh-signed-in"), "");
+    writeFileSync(join(p.root, "gh-status-broken"), "");
+    const a = makeArchive(p, "2.0.0");
+    const before = snapshot(p);
+    const r = run(p, UPGRADE, copyIn(p, a));
+    expect(r.code).toBe(1);
+    expect(r.out).not.toContain("Not checked");
+    expect(r.err).toContain("gh could not verify that deckterm-2.0.0.tar.gz was built by the release workflow");
+    expect(readLog(p, "gh.log")).toContain("attestation verify");
+    expect(r.all).not.toContain("not-a-real-token");
+    expect(snapshot(p)).toEqual(before);
+    expect(readLog(p, "driver.log")).toBe("");
+  });
+
+  test("a gh too old to know 'auth token' but signed in to github.com still gets the attestation checked", () => {
+    const p = sandbox({ gh: true });
+    writeFileSync(join(p.root, "gh-signed-in"), "");
+    writeFileSync(join(p.root, "gh-old"), "");
+    const a = makeArchive(p, "2.0.0");
+    const before = snapshot(p);
+    const r = run(p, UPGRADE, copyIn(p, a));
+    expect(r.code).toBe(1);
+    expect(r.out).not.toContain("Not checked");
+    expect(readLog(p, "gh.log")).toContain("auth status --hostname github.com");
+    expect(readLog(p, "gh.log")).toContain("attestation verify");
+    expect(snapshot(p)).toEqual(before);
+    expect(readLog(p, "driver.log")).toBe("");
+  });
+
+  test("a folder name with a second slash at its end is an empty part and is refused before unpacking", () => {
+    const p = sandbox();
+    const a = makeArchive(p, "2.0.0");
+    // GNU tar never writes such a name itself, so the member is added by hand:
+    // one ustar header for the folder "deckterm-2.0.0/docs//".
+    const tarBytes = Bun.gunzipSync(readFileSync(a.archive));
+    let end = tarBytes.length;
+    while (end >= 512 && tarBytes.subarray(end - 512, end).every((b) => b === 0)) end -= 512;
+    const header = Buffer.alloc(512);
+    const put = (text: string, at: number) => header.write(text, at, "latin1");
+    put("deckterm-2.0.0/docs//", 0);
+    put("0000755\0", 100);
+    put("0000000\0", 108);
+    put("0000000\0", 116);
+    put("00000000000\0", 124);
+    put("00000000000\0", 136);
+    put("        ", 148);
+    put("5", 156);
+    put("ustar\0" + "00", 257);
+    const sum = header.reduce((total, byte) => total + byte, 0);
+    put(sum.toString(8).padStart(6, "0") + "\0 ", 148);
+    const crafted = Bun.gzipSync(Buffer.concat([tarBytes.subarray(0, end), header, Buffer.alloc(1024)]));
+    writeFileSync(a.archive, crafted);
+    writeFileSync(a.sums, sha256(Buffer.from(crafted)) + "  deckterm-2.0.0.tar.gz\n");
+    const listing = Bun.spawnSync(["tar", "--list", "--gzip", "--file=" + a.archive]).stdout.toString();
+    expect(listing).toContain("deckterm-2.0.0/docs//");
+    const before = snapshot(p);
+    const r = run(p, UPGRADE, copyIn(p, a));
+    expect(r.code).toBe(1);
+    expect(r.err).toContain('empty, "." or ".." part');
+    expect(snapshot(p)).toEqual(before);
+    expect(existsSync(join(p.deploy, "incoming"))).toBe(false);
+    expect(readLog(p, "driver.log")).toBe("");
+  });
+
+  test("when the running release changes while the command works, nothing is handed to the old driver", () => {
+    const p = sandbox({ gh: true });
+    installRelease(join(p.deploy, "releases"), "0.9.0");
+    writeFileSync(join(p.root, "gh-signed-in"), "");
+    writeFileSync(join(p.root, "gh-verifies"), "");
+    writeFileSync(join(p.root, "gh-moves-current"), "");
+    const a = makeArchive(p, "2.0.0");
+    const r = run(p, UPGRADE, copyIn(p, a));
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("the running release changed while this command was working (it was 1.0.0 at the start)");
+    expect(readLog(p, "driver.log")).toBe("");
+    expect(readlinkSync(join(p.deploy, "current"))).toBe(join(p.deploy, "releases", "0.9.0"));
+    expect(existsSync(join(p.deploy, "incoming"))).toBe(false);
+    expect(existsSync(join(p.deploy, "releases", "2.0.0"))).toBe(false);
+    expect(JSON.parse(readFileSync(join(p.deploy, "shared", "install.json"), "utf8")).version).toBe("1.0.0");
+  });
+
+  test("a refused archive with a folder nobody may write into is still removed, so the next attempt is not blocked", () => {
+    const p = sandbox();
+    const locked = join(p.build, "2.0.0", "deckterm-2.0.0", "locked");
+    const a = makeArchive(p, "2.0.0", {
+      versionLine: "2.0.1",
+      extra: (top) => {
+        mkdirSync(join(top, "locked"));
+        writeFileSync(join(top, "locked", "file"), "x");
+        chmodSync(join(top, "locked"), 0o555);
+      },
+    });
+    chmodSync(locked, 0o755);
+    const before = snapshot(p);
+    const r = run(p, UPGRADE, copyIn(p, a));
+    // Whatever the outcome, leave the box removable for afterEach.
+    Bun.spawnSync(["chmod", "-R", "u+rwX", p.deploy]);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("the archive's VERSION file does not name release 2.0.0");
+    expect(existsSync(join(p.deploy, "incoming"))).toBe(false);
+    expect(snapshot(p)).toEqual(before);
+  });
+
+  test("an archive whose VERSION names another release is removed again and refused", () => {
+    const p = sandbox();
+    const a = makeArchive(p, "2.0.0", { versionLine: "2.0.1" });
+    const before = snapshot(p);
+    const r = run(p, UPGRADE, copyIn(p, a));
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("the archive's VERSION file does not name release 2.0.0");
+    expect(snapshot(p)).toEqual(before);
+    expect(readLog(p, "driver.log")).toBe("");
+  });
+
+  test("an already installed version is refused with a clear message that points to rollback.sh, and so is an older one", () => {
+    const p = sandbox();
+    installRelease(join(p.deploy, "releases"), "2.0.0");
+    makeArchive(p, "2.0.0");
+    const before = snapshot(p);
+    const installed = run(p, UPGRADE, ["2.0.0"]);
+    expect(installed.code).toBe(1);
+    expect(installed.err).toContain("upgrade: refused: release 2.0.0 is already installed on this server");
+    expect(installed.err).toContain("downgrades go through rollback.sh");
+    expect(installed.err).toContain("Next: to switch back to it, run: bash " + join(p.deploy, "current") + "/scripts/rollback.sh 2.0.0");
+
+    makeArchive(p, "1.0.0");
+    const running = run(p, UPGRADE, ["1.0.0"]);
+    expect(running.code).toBe(1);
+    expect(running.err).toContain("release 1.0.0 is already the running release, so there is nothing to upgrade");
+
+    makeArchive(p, "0.9.0");
+    const older = run(p, UPGRADE, ["0.9.0"]);
+    expect(older.code).toBe(1);
+    expect(older.err).toContain("release 0.9.0 is older than the running release 1.0.0; upgrade.sh only moves forward, downgrades go through rollback.sh");
+    expect(snapshot(p)).toEqual(before);
+    expect(readLog(p, "curl.log")).toBe("");
+    expect(readLog(p, "driver.log")).toBe("");
+  });
+
+  test("when the driver refuses, the unpacked copy is removed, install.json and current stay, and the exit is the driver's", () => {
+    const p = sandbox();
+    writeFileSync(join(p.root, "driver-exit"), "3");
+    const a = makeArchive(p, "2.0.0");
+    const before = snapshot(p);
+    const r = run(p, UPGRADE, copyIn(p, a));
+    expect(r.code).toBe(3);
+    expect(r.err).toContain("upgrade: the release driver stopped (exit 3); release 2.0.0 is not running.");
+    expect(r.err).toContain("current -> releases/1.0.0.");
+    expect(snapshot(p)).toEqual(before);
+  });
+
+  test("a running release whose driver predates release archives, or no install.json, is refused", () => {
+    const p = sandbox();
+    makeArchive(p, "2.0.0");
+    tool(join(p.deploy, "releases", "1.0.0", "scripts", "deploy_release.sh"), "exit 0");
+    const old = run(p, UPGRADE, ["2.0.0"]);
+    expect(old.code).toBe(1);
+    expect(old.err).toContain("has a release driver from before release archives");
+
+    const q = sandbox();
+    makeArchive(q, "2.0.0");
+    rmSync(join(q.deploy, "shared", "install.json"));
+    const none = run(q, UPGRADE, ["2.0.0"]);
+    expect(none.code).toBe(1);
+    expect(none.err).toContain("this server has no install record DeckTerm's installer wrote");
+    writeFileSync(join(q.deploy, "shared", "install.json"), JSON.stringify({ ...RECORD, port: "4391; rm -rf /" }));
+    const bad = run(q, UPGRADE, ["2.0.0"]);
+    expect(bad.code).toBe(1);
+    expect(bad.err).toContain("is not a record this installer writes");
+    expect(readLog(q, "curl.log")).toBe("");
+  });
+
+  test("bad arguments: --archive without --sums, a renamed archive, a version with a slash", () => {
+    const p = sandbox();
+    expect(run(p, UPGRADE, ["--archive", "x.tar.gz"]).code).toBe(2);
+    expect(run(p, UPGRADE, ["--archive", "release.tar.gz", "--sums", "SHA256SUMS"]).err).toContain("must keep its published name");
+    expect(run(p, UPGRADE, ["../2.0.0"]).code).toBe(2);
+    expect(run(p, UPGRADE, []).code).toBe(2);
+  });
+});
+
+describe("rollback.sh", () => {
+  test("passes install.json's port and unit and this installation's folders to the running release's rollback_release.sh", () => {
+    const p = sandbox();
+    const releases = join(p.deploy, "releases");
+    installRelease(releases, "0.9.0");
+    symlinkSync(join(releases, "0.9.0"), join(p.deploy, "previous"));
+    const r = run(p, ROLLBACK, []);
+    expect(r.code).toBe(0);
+    const log = readLog(p, "rollback.log");
+    expect(log).toContain("ARGS \n");
+    expect(log).toContain("PWD " + join(releases, "1.0.0") + "\n");
+    const env = envOf(log);
+    expect(env).toMatchObject({
+      TARGET_PORT: String(PORT),
+      SYSTEMD_SERVICE: "deckterm.service",
+      DEPLOY_ROOT: p.deploy,
+      RELEASES_DIR: releases,
+      CURRENT_LINK: join(p.deploy, "current"),
+      PREVIOUS_LINK: join(p.deploy, "previous"),
+      SHARED_DIR: join(p.deploy, "shared"),
+      SCHEMA_CONTRACTS_DIR: join(p.deploy, "shared", "schema-contracts"),
+      HEALTH_PATH: "/api/health",
+      SYSTEMCTL_BIN: join(p.bin, "systemctl"),
+      FLOCK_BIN: join(p.bin, "flock"),
+      BUN_BIN: join(p.home, ".bun", "bin", "bun"),
+      HOME: p.home,
+    });
+    expect(Object.keys(env).sort()).toEqual(
+      ["BUN_BIN", "CURRENT_LINK", "DEPLOY_ROOT", "FLOCK_BIN", "HEALTH_PATH", "HOME", "LANG", "PATH", "PREVIOUS_LINK", "PWD", "RELEASES_DIR",
+        "SCHEMA_CONTRACTS_DIR", "SHARED_DIR", "SHLVL", "SYSTEMCTL_BIN", "SYSTEMD_SERVICE", "TARGET_PORT", "XDG_RUNTIME_DIR", "_"].sort(),
+    );
+    expect(readlinkSync(join(p.deploy, "current"))).toBe(join(releases, "0.9.0"));
+    expect(JSON.parse(readFileSync(join(p.deploy, "shared", "install.json"), "utf8"))).toEqual({ ...RECORD, version: "0.9.0" });
+    expect(r.out).toContain("Running now: release 1.0.0 (current -> releases/1.0.0). Going back to: release 0.9.0.");
+    expect(r.out).toContain("Done: DeckTerm 0.9.0 is running (current -> releases/0.9.0). Release 1.0.0 stays installed (previous -> releases/1.0.0).");
+
+    // A named release is passed on as the one argument.
+    const named = run(p, ROLLBACK, ["1.0.0"]);
+    expect(named.code).toBe(0);
+    expect(readLog(p, "rollback.log")).toContain("ARGS 1.0.0\n");
+    expect(readlinkSync(join(p.deploy, "current"))).toBe(join(releases, "1.0.0"));
+  });
+
+  test("a failed rollback leaves install.json, refuses without a record or a previous release, and checks its argument", () => {
+    const p = sandbox();
+    const releases = join(p.deploy, "releases");
+    const noPrevious = run(p, ROLLBACK, []);
+    expect(noPrevious.code).toBe(1);
+    expect(noPrevious.err).toContain("there is no previous release to go back to");
+
+    installRelease(releases, "0.9.0");
+    symlinkSync(join(releases, "0.9.0"), join(p.deploy, "previous"));
+    writeFileSync(join(p.root, "rollback-exit"), "1");
+    const failed = run(p, ROLLBACK, []);
+    expect(failed.code).toBe(1);
+    expect(failed.err).toContain("rollback: the rollback did not finish (exit 1); current -> releases/1.0.0. install.json is unchanged.");
+    expect(JSON.parse(readFileSync(join(p.deploy, "shared", "install.json"), "utf8"))).toEqual(RECORD);
+
+    expect(run(p, ROLLBACK, ["../x"]).code).toBe(2);
+    rmSync(join(p.deploy, "shared", "install.json"));
+    rmSync(join(p.log, "rollback.log"));
+    const none = run(p, ROLLBACK, ["0.9.0"]);
+    expect(none.code).toBe(1);
+    expect(none.err).toContain("this server has no install record DeckTerm's installer wrote");
+    expect(readLog(p, "rollback.log")).toBe("");
+  });
+});
+
+describe("install-record.ts", () => {
+  test("only an older Semantic Version counts as older", () => {
+    expect(isOlderVersion("0.9.0", "1.0.0")).toBe(true);
+    expect(isOlderVersion("1.0.0-rc.1", "1.0.0")).toBe(true);
+    expect(isOlderVersion("1.0.1", "1.0.0")).toBe(false);
+    expect(isOlderVersion("1.0.0", "1.0.0-0123456789ab")).toBe(false);
+    expect(isOlderVersion("abc", "1.0.0")).toBe(false);
+  });
+});
+
+// Installer slice 15: a server installed with the company sign-in profile has
+// publish mode nginx in install.json; upgrade and rollback read only the
+// port, the trial port and the unit from it, and keep the rest as it is.
+describe("a server installed with company sign-in (installer slice 15)", () => {
+  const nginxRecord = (p: Box) => {
+    const record = { ...RECORD, publishMode: "nginx" };
+    writeFileSync(join(p.deploy, "shared", "install.json"), JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
+    return record;
+  };
+
+  test("upgrades the same way, and install.json keeps publish mode nginx", () => {
+    const p = sandbox();
+    const record = nginxRecord(p);
+    const up = run(p, UPGRADE, copyIn(p, makeArchive(p, "2.0.0")));
+    expect(up.code).toBe(0);
+    expect(envOf(readLog(p, "driver.log"))).toMatchObject({ TARGET_PORT: String(PORT), CANDIDATE_PORT: String(CANDIDATE), SYSTEMD_SERVICE: "deckterm.service" });
+    expect(JSON.parse(readFileSync(join(p.deploy, "shared", "install.json"), "utf8"))).toEqual({ ...record, version: "2.0.0" });
+  });
+
+  test("rolls back the same way, and install.json keeps publish mode nginx", () => {
+    const p = sandbox();
+    const record = nginxRecord(p);
+    const releases = join(p.deploy, "releases");
+    installRelease(releases, "0.9.0");
+    symlinkSync(join(releases, "0.9.0"), join(p.deploy, "previous"));
+    const back = run(p, ROLLBACK, []);
+    expect(back.code).toBe(0);
+    expect(envOf(readLog(p, "rollback.log"))).toMatchObject({ TARGET_PORT: String(PORT), SYSTEMD_SERVICE: "deckterm.service" });
+    expect(readlinkSync(join(p.deploy, "current"))).toBe(join(releases, "0.9.0"));
+    expect(JSON.parse(readFileSync(join(p.deploy, "shared", "install.json"), "utf8"))).toEqual({ ...record, version: "0.9.0" });
+  });
+});

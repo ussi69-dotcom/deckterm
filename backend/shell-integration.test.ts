@@ -360,3 +360,41 @@ describe("agent wrapper argument table", () => {
     ]);
   });
 });
+
+// Audit R4: DeckTerm's prompt hook runs first in PROMPT_COMMAND, so a hook
+// after it (a prompt tool such as starship) must still see the status of the
+// person's last command, not the status of DeckTerm's own hook.
+test("a prompt hook after DeckTerm's sees the last command's exit status", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deckterm-prompt-status-"));
+  try {
+    const rc = buildBashIntegrationRcContents();
+    // Only DeckTerm's own part: the start-up files above it belong to the host.
+    const own = rc.slice(rc.indexOf("__deckterm_running_start() {"));
+    const rcFile = join(dir, "integration.rc");
+    writeFileSync(rcFile, own);
+    const script = [
+      `PROMPT_COMMAND='echo "after:$?"'`,
+      'source "$1"',
+      "false",
+      'eval "$PROMPT_COMMAND"',
+      "(exit 3)",
+      'eval "$PROMPT_COMMAND"',
+      "true",
+      'eval "$PROMPT_COMMAND"',
+    ].join("\n");
+    const proc = Bun.spawnSync(
+      ["bash", "--norc", "--noprofile", "-c", script, "deckterm-test", rcFile],
+      { env: { PATH: "/usr/bin:/bin", HOME: dir, LANG: "C.UTF-8" } },
+    );
+    const out = proc.stdout.toString();
+    const seen = [...out.matchAll(/after:(\d+)/g)].map((m) => m[1]);
+    // The first prompt (no command yet) prints no marker but keeps the status.
+    expect(seen).toEqual(["1", "3", "0"]);
+    expect(parseShellIntegrationChunk(out).events).toEqual([
+      { type: "running-done", exitCode: 3 },
+      { type: "running-done", exitCode: 0 },
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

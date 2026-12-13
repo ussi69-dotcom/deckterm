@@ -6,7 +6,11 @@
  * through the fd-safe primitives in `task-file-io.ts`.
  */
 import { join } from "node:path";
-import { appendTaskFileSafe, readTaskFileSafe } from "./task-file-io";
+import {
+  appendTaskFileSafe,
+  readTaskFileSafe,
+  readTaskFileTailSafe,
+} from "./task-file-io";
 
 export type TaskMessageFrom = "user" | "judge" | "system";
 
@@ -150,13 +154,15 @@ function parseEventLine(line: string): TaskMessageEvent | null {
  * messages. Malformed lines and events referencing unknown ids are skipped
  * silently. File order is preserved; a `message-created` event for an id
  * that previously failed resets it to pending (last created event wins).
+ * The file is append-only, so past `maxBytes` only its newest whole lines are
+ * folded; older messages drop out instead of all of them.
  */
 export function readTaskMessages(
   messagesFile: string,
   opts?: { maxBytes?: number },
 ): TaskMessage[] {
   const maxBytes = opts?.maxBytes ?? DEFAULT_MESSAGES_MAX_BYTES;
-  const raw = readTaskFileSafe(messagesFile, { maxBytes });
+  const raw = readTaskFileTailSafe(messagesFile, { maxBytes });
   if (raw === null) return [];
 
   const order: string[] = [];

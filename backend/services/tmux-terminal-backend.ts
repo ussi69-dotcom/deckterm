@@ -2,6 +2,7 @@ import type { Subprocess } from "bun";
 import { chmod, mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
+  isTmuxNoServerError,
   sanitizeTerminalEnv,
   readTmuxServerIdentity,
   scrubTmuxEnvironment,
@@ -20,6 +21,7 @@ import {
   getTmuxSessionPrefix,
 } from "../tmux-session-names";
 import { tmuxFormatLiteral, tmuxPipeCommandLiteral } from "../tmux-format";
+import { runBoundedCommand, type BoundedCommandResult } from "./bounded-command";
 import {
   parseTmuxScrollState,
   TMUX_SCROLL_STATE_FORMAT,
@@ -46,6 +48,10 @@ export type TmuxSessionInfo = {
 export type TmuxPipeDelta = {
   chunk: string;
   offset: number;
+  /** True when the reader jumped over output it did not read (limits S11b:
+   *  a brokered log's freed part), so the chunk does not continue the
+   *  previous one: a caller drops any partial escape it carried. */
+  skipped?: boolean;
 };
 
 export type TmuxSessionLiveness = "alive" | "missing" | "unknown";
@@ -53,6 +59,26 @@ export type TmuxSessionLiveness = "alive" | "missing" | "unknown";
 // A healthy server answers has-session in milliseconds; a wedged one (e.g.
 // SIGSTOPped) would otherwise block the caller forever.
 export const TMUX_LIVENESS_TIMEOUT_MS = 5_000;
+
+// Limits S11, part 3: every tmux call on the session list, start-up and
+// attach paths is bounded. A healthy server answers in milliseconds; past this
+// the tmux client (never the server) is killed and the call reports no answer.
+export const TMUX_QUERY_TIMEOUT_MS = 5_000;
+
+/** The tmux server did not answer within the time limit. "Cannot tell" is
+ *  never "missing": a caller must not end a session because of this. */
+export class TmuxNoAnswerError extends Error {
+  constructor(what: string, timeoutMs: number) {
+    super(`tmux did not answer ${what} within ${timeoutMs} ms (stopped or wedged server?)`);
+    this.name = "TmuxNoAnswerError";
+  }
+}
+
+/** What one list-sessions call says about every session at once. */
+export type TmuxSessionListing =
+  | { kind: "listed"; names: Set<string> }
+  | { kind: "no_server" }
+  | { kind: "unknown" };
 
 /**
  * Classifies one `tmux has-session` run. tmux exits 1 both when the session
@@ -125,6 +151,9 @@ export type TmuxTerminalBackendOptions = {
   // Hard deadline for each tmux call the scroll controller makes; past it the
   // tmux client is killed (SIGKILL). Default SCROLL_TMUX_TIMEOUT_MS.
   scrollCommandTimeoutMs?: number;
+  // Hard deadline for each other bounded tmux call (session info, capture,
+  // listing, attach preparation). Default TMUX_QUERY_TIMEOUT_MS.
+  queryTimeoutMs?: number;
 };
 
 // A tmux scroll call (display-message, copy-mode, send -X) answers in
@@ -149,6 +178,48 @@ export class TmuxServerUnavailableError extends Error {
   }
 }
 
+// The server-wide options DeckTerm sets on its own tmux servers, as one tmux
+// command sequence (ensureServerOptions, applyServerOptionsIfRunning; the
+// reasons are on ensureServerOptions below). tmux ends a sequence at the
+// first command that fails, so the three clipboard commands come first:
+// nothing before them can keep them from running (S12b review point 1).
+export const TMUX_SERVER_OPTION_COMMANDS: readonly string[] = Object.freeze([
+  "set-option",
+  "-sq",
+  "get-clipboard",
+  "off",
+  ";",
+  "set-option",
+  "-s",
+  "set-clipboard",
+  "external",
+  ";",
+  "if-shell",
+  "-F",
+  "#{==:#{get-clipboard},off}",
+  "set-option -s set-clipboard on",
+  ";",
+  "set-option",
+  "-g",
+  "history-limit",
+  "10000",
+  ";",
+  "set-option",
+  "-g",
+  "mouse",
+  "off",
+  ";",
+  "set-option",
+  "-gq",
+  "copy-mode-line-numbers",
+  "off",
+  ";",
+  "set-option",
+  "-gq",
+  "theme",
+  "terminal",
+]);
+
 export class TmuxTerminalBackend implements TerminalBackend {
   readonly mode = "tmux" as const;
   readonly supportsScrollControl = true;
@@ -160,6 +231,7 @@ export class TmuxTerminalBackend implements TerminalBackend {
   private readonly requireExternalServer: boolean;
   private readonly configFile: string | undefined;
   private readonly scrollCommandTimeoutMs: number;
+  private readonly queryTimeoutMs: number;
   private socketDirectoryReady: Promise<void> | null = null;
   // Gate in front of new-session: refuses to create a shell while the
   // server's environment has not been verified free of service secrets.
@@ -190,6 +262,7 @@ export class TmuxTerminalBackend implements TerminalBackend {
     this.configFile = options.configFile;
     this.scrollCommandTimeoutMs =
       options.scrollCommandTimeoutMs ?? SCROLL_TMUX_TIMEOUT_MS;
+    this.queryTimeoutMs = options.queryTimeoutMs ?? TMUX_QUERY_TIMEOUT_MS;
   }
 
   /**
@@ -282,7 +355,7 @@ export class TmuxTerminalBackend implements TerminalBackend {
         },
       },
     );
-    await createProc.exited;
+    const createCode = await createProc.exited;
 
     if (options.noPipe) {
       // Before the pipe is armed below: ensurePipeCapture reads this and
@@ -312,10 +385,25 @@ export class TmuxTerminalBackend implements TerminalBackend {
       }
     }
 
-    await this.hideStatusBar(sessionName);
-    await this.ensureServerOptions();
-    await this.resize(sessionName, cols, rows);
-    const { pipePath, pipeOffset } = await this.ensurePipeCapture(sessionName);
+    let pipe: { pipePath: string | null; pipeOffset: number };
+    try {
+      await this.hideStatusBar(sessionName);
+      await this.ensureServerOptions();
+      await this.resize(sessionName, cols, rows);
+      pipe = await this.ensurePipeCapture(sessionName);
+    } catch (err) {
+      // The caller records nothing for a create that failed, so a session
+      // this call has just made would run on with no row and no view of it.
+      // End it (bounded, best effort; only when new-session itself
+      // succeeded, so a session that was there before is never touched).
+      if (createCode === 0) {
+        await this.runBoundedTmux(["kill-session", "-t", sessionName], {
+          timeoutMs: this.queryTimeoutMs,
+        }).catch(() => undefined);
+      }
+      throw err;
+    }
+    const { pipePath, pipeOffset } = pipe;
 
     return {
       id,
@@ -365,14 +453,13 @@ export class TmuxTerminalBackend implements TerminalBackend {
     return { proc, pipePath, pipeOffset };
   }
 
+  /** Throws TmuxNoAnswerError when the server does not answer in time. */
   async capture(sessionName: string): Promise<string> {
-    const captureProc = await this.spawnTmux(
+    const res = await this.queryTmux(
       ["capture-pane", "-ep", "-S", "-10000", "-t", sessionName],
-      { stdout: "pipe", stderr: "pipe" },
+      "capture-pane",
     );
-    const output = await new Response((captureProc as any).stdout).text();
-    await captureProc.exited;
-    return output;
+    return res.stdout;
   }
 
   // Bounded like the scroll commands: a wedged tmux server must not stall the
@@ -398,6 +485,8 @@ export class TmuxTerminalBackend implements TerminalBackend {
     await syncTmuxSessionClients(sessionName, cols, rows, {
       waitForClient: options.waitForClient,
       socketPath: this.socketPath,
+      timeoutMs: this.queryTimeoutMs,
+      env: this.shellEnv,
     });
   }
 
@@ -482,27 +571,14 @@ export class TmuxTerminalBackend implements TerminalBackend {
     cols: number,
     rows: number,
   ): Promise<void> {
-    const resizeWindowProc = await this.spawnTmux([
+    await this.queryTmux(
+      ["resize-window", "-t", sessionName, "-x", String(cols), "-y", String(rows)],
       "resize-window",
-      "-t",
-      sessionName,
-      "-x",
-      String(cols),
-      "-y",
-      String(rows),
-    ]);
-    await resizeWindowProc.exited;
-
-    const resizePaneProc = await this.spawnTmux([
+    );
+    await this.queryTmux(
+      ["resize-pane", "-t", sessionName, "-x", String(cols), "-y", String(rows)],
       "resize-pane",
-      "-t",
-      sessionName,
-      "-x",
-      String(cols),
-      "-y",
-      String(rows),
-    ]);
-    await resizePaneProc.exited;
+    );
   }
 
   /**
@@ -515,54 +591,50 @@ export class TmuxTerminalBackend implements TerminalBackend {
     args: string[],
     options: TerminalScrollCallOptions = {},
   ): Promise<ScrollTmuxResult> {
-    const { signal } = options;
-    if (signal?.aborted) return { code: null, stdout: "" };
-    let proc: Subprocess;
-    try {
-      proc = await this.spawnTmux(args, {
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "ignore",
-        timeout: this.scrollCommandTimeoutMs,
-        killSignal: "SIGKILL",
-        ...(signal ? { signal } : {}),
-      });
-    } catch {
-      return { code: null, stdout: "" };
-    }
-    // The tmux client hands its stdout to the server, so a client killed
-    // while the server is wedged leaves the pipe open: never wait for EOF on
-    // a killed client, and bound the wait after a normal exit too.
-    const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
-    const chunks: Uint8Array[] = [];
-    const reading = (async () => {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) return true;
-        if (value) chunks.push(value);
-      }
-    })().catch(() => false);
-    const exitCode = await proc.exited;
-    if (proc.signalCode != null || signal?.aborted === true) {
-      void reader.cancel().catch(() => {});
-      return { code: null, stdout: "" };
-    }
-    let graceTimer: ReturnType<typeof setTimeout> | null = null;
-    const finished = await Promise.race([
-      reading,
-      new Promise<false>((resolve) => {
-        graceTimer = setTimeout(
-          () => resolve(false),
-          this.scrollCommandTimeoutMs,
-        );
-      }),
-    ]);
-    if (graceTimer) clearTimeout(graceTimer);
-    if (!finished) {
-      void reader.cancel().catch(() => {});
-      return { code: null, stdout: "" };
-    }
-    return { code: exitCode, stdout: Buffer.concat(chunks).toString("utf8") };
+    const res = await this.runBoundedTmux(args, {
+      timeoutMs: this.scrollCommandTimeoutMs,
+      signal: options.signal,
+    });
+    return { code: res.code, stdout: res.stdout };
+  }
+
+  /**
+   * One tmux call with a hard timeout (and the caller's abort signal): either
+   * kills the tmux client (SIGKILL), never the server, and the result only
+   * arrives once the client is gone. The client hands its stdout to the
+   * server, so a client killed while the server is wedged leaves the pipe
+   * open: the read after exit is bounded too (services/bounded-command.ts).
+   */
+  private async runBoundedTmux(
+    args: string[],
+    {
+      timeoutMs,
+      signal,
+      stderr = false,
+    }: { timeoutMs: number; signal?: AbortSignal; stderr?: boolean },
+  ): Promise<BoundedCommandResult> {
+    await this.ensureSocketDirectory();
+    const config = this.configFile ? ["-f", this.configFile] : [];
+    return runBoundedCommand(["tmux", ...config, "-S", this.socketPath, ...args], {
+      env: this.shellEnv,
+      timeoutMs,
+      signal,
+      stderr,
+    });
+  }
+
+  /** A bounded tmux call that throws TmuxNoAnswerError on no answer. */
+  private async queryTmux(
+    args: string[],
+    what: string,
+    { stderr = false }: { stderr?: boolean } = {},
+  ): Promise<BoundedCommandResult> {
+    const res = await this.runBoundedTmux(args, {
+      timeoutMs: this.queryTimeoutMs,
+      stderr,
+    });
+    if (res.timedOut) throw new TmuxNoAnswerError(what, this.queryTimeoutMs);
+    return res;
   }
 
   async scrollHistory(
@@ -694,12 +766,12 @@ export class TmuxTerminalBackend implements TerminalBackend {
    * which must not be read as "every log is an orphan". Returns the count.
    */
   async pruneOrphanPipeLogs(): Promise<number> {
-    const listProc = await this.spawnTmux(
+    const listing = await this.runBoundedTmux(
       ["list-sessions", "-F", "#{session_name}"],
-      { stdout: "pipe", stderr: "pipe" },
+      { timeoutMs: this.queryTimeoutMs },
     );
-    const output = await new Response((listProc as any).stdout).text();
-    if ((await listProc.exited) !== 0) return 0;
+    if (listing.code !== 0) return 0;
+    const output = listing.stdout;
     const live = new Set(
       output
         .trim()
@@ -726,19 +798,60 @@ export class TmuxTerminalBackend implements TerminalBackend {
     return removed;
   }
 
+  /** Throws TmuxNoAnswerError when the server does not answer in time. */
   async listSessions(prefix?: string): Promise<string[]> {
-    const result = await this.spawnTmux([
+    const result = await this.queryTmux(
+      ["list-sessions", "-F", "#{session_name}"],
       "list-sessions",
-      "-F",
-      "#{session_name}",
-    ]);
-    const output = await new Response((result as any).stdout).text();
-    await result.exited;
+    );
+    const output = result.stdout;
     return output
       .trim()
       .split("\n")
       .filter(Boolean)
       .filter((sessionName) => !prefix || sessionName.startsWith(`${prefix}_`));
+  }
+
+  /**
+   * Every session at once, from one bounded list-sessions call (start-up
+   * reconciliation: one call for all rows instead of one has-session per
+   * row). The same proof rule as sessionLiveness: only an answering server
+   * without the name, or no server at all, proves a session missing; a server
+   * that does not answer, or any other failure, is "unknown". Never starts a
+   * server.
+   */
+  async listSessionLiveness(
+    timeoutMs = TMUX_LIVENESS_TIMEOUT_MS,
+  ): Promise<TmuxSessionListing> {
+    const res = await this.runBoundedTmux(
+      ["list-sessions", "-F", "#{session_name}"],
+      { timeoutMs, stderr: true },
+    );
+    if (res.timedOut || res.code === null) return { kind: "unknown" };
+    if (res.code === 0) {
+      return {
+        kind: "listed",
+        names: new Set(res.stdout.split("\n").map((line) => line.trim()).filter(Boolean)),
+      };
+    }
+    return classifyTmuxHasSession({ exitCode: res.code, stderr: res.stderr }) ===
+      "missing"
+      ? { kind: "no_server" }
+      : { kind: "unknown" };
+  }
+
+  /** Paths of this namespace's pipe logs in the pipe folder (none: []). */
+  async listPipeLogs(): Promise<string[]> {
+    let entries: string[];
+    try {
+      entries = await readdir(this.pipeDir);
+    } catch {
+      return [];
+    }
+    const prefix = `${getTmuxSessionPrefix(this.namespace)}_`;
+    return entries
+      .filter((entry) => entry.startsWith(prefix) && entry.endsWith(".log"))
+      .map((entry) => join(this.pipeDir, entry));
   }
 
   async sessionExists(sessionName: string): Promise<boolean> {
@@ -783,16 +896,20 @@ export class TmuxTerminalBackend implements TerminalBackend {
     }
   }
 
+  /** Throws TmuxNoAnswerError when the server does not answer in time, so a
+   *  caller never takes the fallback values below for the pane's own. */
   async getSessionInfo(sessionName: string): Promise<TmuxSessionInfo> {
-    const infoResult = await this.spawnTmux([
+    const infoResult = await this.queryTmux(
+      [
+        "display-message",
+        "-t",
+        sessionName,
+        "-p",
+        "#{pane_current_path}\t#{window_width}\t#{window_height}\t#{pane_pid}\t#{pane_current_command}",
+      ],
       "display-message",
-      "-t",
-      sessionName,
-      "-p",
-      "#{pane_current_path}\t#{window_width}\t#{window_height}\t#{pane_pid}\t#{pane_current_command}",
-    ]);
-    const infoOutput = await new Response((infoResult as any).stdout).text();
-    await infoResult.exited;
+    );
+    const infoOutput = infoResult.stdout;
     const [
       cwd = "/home/deploy",
       colsStr = "120",
@@ -877,14 +994,10 @@ export class TmuxTerminalBackend implements TerminalBackend {
   }
 
   private async hideStatusBar(sessionName: string): Promise<void> {
-    const hideStatusProc = await this.spawnTmux([
-      "set-option",
-      "-t",
-      sessionName,
-      "status",
-      "off",
-    ]);
-    await hideStatusProc.exited;
+    await this.queryTmux(
+      ["set-option", "-t", sessionName, "status", "off"],
+      "set-option status",
+    );
   }
 
   // Server-wide options DeckTerm depends on. -g applies server-wide, so this
@@ -901,38 +1014,157 @@ export class TmuxTerminalBackend implements TerminalBackend {
   // - set-clipboard on: tmux's default (external) drops OSC 52 written by
   //   programs in a pane, and a tmux attached inside a DeckTerm terminal is
   //   such a program, so its copies never reached the browser. With "on",
-  //   program output can write the browser clipboard, as it already can on
-  //   the raw backend. Reading it stays impossible (handleOsc52 only writes).
+  //   program output can ask to write the browser clipboard, as it can on
+  //   the raw backend; the page takes a copy only from the terminal the
+  //   person is looking at (web/terminal-clipboard.js).
+  // - get-clipboard off: with set-clipboard on, a program can also ASK for
+  //   the clipboard (OSC 52 with "?") and tmux would answer with its newest
+  //   paste buffer, which holds what any pane of this tmux server copied.
+  //   Off: tmux ignores the request (the page never answers one either).
+  //   A tmux without the option cannot refuse the read, so set-clipboard
+  //   is first set to external (tmux then neither answers a read nor takes a
+  //   program's copy) and goes on only when this tmux reports get-clipboard
+  //   off: the if-shell -F below asks tmux itself (a format, no shell), so
+  //   the decision follows what the running tmux can do, not its version
+  //   number. Start-up and the doctors say what is lost on such a tmux
+  //   (tmuxClipboardFinding in backend/tmux-version.ts). Measured in
+  //   docs/plans/2026-12-12-terminal-clipboard-design.md.
   // - theme terminal: tmux 3.8 re-colours its own UI by default; -q keeps
   //   tmux < 3.8 (no such option) quiet. Last in the chain on purpose.
   private async ensureServerOptions(): Promise<void> {
-    const proc = await this.spawnTmux([
-      "set-option",
-      "-g",
-      "history-limit",
-      "10000",
-      ";",
-      "set-option",
-      "-g",
-      "mouse",
-      "off",
-      ";",
-      "set-option",
-      "-gq",
-      "copy-mode-line-numbers",
-      "off",
-      ";",
-      "set-option",
-      "-s",
-      "set-clipboard",
-      "on",
-      ";",
-      "set-option",
-      "-gq",
-      "theme",
-      "terminal",
-    ]);
-    await proc.exited;
+    // Review point 1: the exit code is read. A failure costs one error line
+    // (until the options are next applied), never the terminal: a server
+    // DeckTerm started itself keeps tmux's own default, set-clipboard
+    // external, under which tmux answers no clipboard read.
+    try {
+      const proc = await this.spawnTmux([...TMUX_SERVER_OPTION_COMMANDS], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [, stderr, code] = await Promise.all([
+        new Response((proc as any).stdout).text(),
+        new Response((proc as any).stderr).text(),
+        proc.exited,
+      ]);
+      this.noteServerOptions(code === 0, `exit ${code}`, stderr);
+    } catch (err) {
+      this.noteServerOptions(false, "tmux could not be run", String(err));
+    }
+  }
+
+  /** True once the option sequence was applied to the running server. */
+  private serverOptionsApplied = false;
+  private serverOptionsFailureLogged = false;
+
+  private noteServerOptions(ok: boolean, what: string, said: string): void {
+    if (ok) {
+      this.serverOptionsApplied = true;
+      this.serverOptionsFailureLogged = false;
+      return;
+    }
+    if (this.serverOptionsFailureLogged) return;
+    this.serverOptionsFailureLogged = true;
+    const firstLine = said.trim().split("\n")[0]?.slice(0, 200) ?? "";
+    console.error(
+      `[tmux] server options: tmux refused them (${what}${firstLine ? `: ${firstLine}` : ""}). New terminals are still created; logged once until the options are applied again.`,
+    );
+  }
+
+  /**
+   * S12b: the same option sequence, applied at start-up to this instance's
+   * tmux server only when it is already running. The server outlives a
+   * restart of the service (KillMode=process), and ensureServerOptions runs
+   * only when a terminal is created, so after an upgrade an old server would
+   * keep answering a program's clipboard read until the next new terminal.
+   * Never starts a server (`list-sessions` and `set-option` do not), ends no
+   * session, and never throws: every call is bounded like the other start-up
+   * tmux calls, and the caller logs the outcome.
+   */
+  async applyServerOptionsIfRunning(): Promise<
+    "applied" | "no_server" | "no_answer" | "failed"
+  > {
+    try {
+      const running = await this.runBoundedTmux(["list-sessions"], {
+        timeoutMs: this.queryTimeoutMs,
+        stderr: true,
+      });
+      if (running.timedOut) return "no_answer";
+      if (running.code !== 0) {
+        // Re-check of review point 1: a failed question is "no server" only
+        // with proof that nobody listens: the socket file is missing, or
+        // tmux says so in its own words (a stale socket). Any other failure
+        // (a lost answer, a refused permission, a client that could not
+        // start) is "failed", so the caller tries again; an old server that
+        // runs must not be taken for none.
+        // Only "no such file" proves the socket missing; a path that cannot
+        // be read (a refused permission, a disk error) proves nothing.
+        const socketMissing = await stat(this.socketPath).then(
+          () => false,
+          (err: unknown) => (err as { code?: string } | null)?.code === "ENOENT",
+        );
+        return socketMissing || isTmuxNoServerError(running.stderr)
+          ? "no_server"
+          : "failed";
+      }
+      const applied = await this.runBoundedTmux([...TMUX_SERVER_OPTION_COMMANDS], {
+        timeoutMs: this.queryTimeoutMs,
+      });
+      if (applied.timedOut) return "no_answer";
+      if (applied.code !== 0) return "failed";
+      this.serverOptionsApplied = true;
+      this.serverOptionsFailureLogged = false;
+      return "applied";
+    } catch {
+      return "failed";
+    }
+  }
+
+  /**
+   * Review point 1: when the start-up application did not succeed (no answer,
+   * tmux refused, or the question whether a server runs failed without proof
+   * that none does), it is tried again in the background until it has
+   * succeeded once: every `intervalMs`, at most `attempts` times. It stops
+   * early when a terminal's creation applied the options meanwhile, or when
+   * no tmux server runs any more (a new one gets the options when a terminal
+   * starts it). One log line when it ends. Never throws.
+   */
+  async retryServerOptions({
+    intervalMs = 30_000,
+    attempts = 10,
+  }: { intervalMs?: number; attempts?: number } = {}): Promise<
+    "applied" | "applied_elsewhere" | "no_server" | "gave_up"
+  > {
+    const wait = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, ms);
+        (timer as { unref?: () => void }).unref?.();
+      });
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      await wait(intervalMs);
+      if (this.serverOptionsApplied) {
+        console.log(
+          "[tmux] server options: applied when a terminal was created; the start-up retry stops.",
+        );
+        return "applied_elsewhere";
+      }
+      const outcome = await this.applyServerOptionsIfRunning();
+      if (outcome === "applied") {
+        console.log(
+          `[tmux] server options: applied to the running tmux server on try ${attempt} after start-up (a program's clipboard read is never answered).`,
+        );
+        return "applied";
+      }
+      if (outcome === "no_server") {
+        console.log(
+          "[tmux] server options: no tmux server runs any more; the next one gets them when a terminal starts it.",
+        );
+        return "no_server";
+      }
+    }
+    console.error(
+      `[tmux] server options: gave up after ${attempts} tries since start-up; they are set again when the next terminal is created.`,
+    );
+    return "gave_up";
   }
 
   private getPipePath(sessionName: string): string {
@@ -978,31 +1210,28 @@ export class TmuxTerminalBackend implements TerminalBackend {
     // CLOSED after any create→attach sequence, silently dropping every
     // shell-integration marker in tmux mode (S9 spike finding). Only arm the
     // pipe when the pane reports none is open.
-    const checkProc = await this.spawnTmux(
-      [
-        "display-message",
-        "-p",
-        "-t",
-        sessionName,
-        `#{pane_pipe} #{${NO_PIPE_OPTION}}`,
-      ],
-      { stdout: "pipe", stderr: "pipe" },
+    // Bounded: no answer throws (the attach fails and is retried later)
+    // instead of reading "no pipe" and toggling an open one shut.
+    const check = await this.queryTmux(
+      ["display-message", "-p", "-t", sessionName, `#{pane_pipe} #{${NO_PIPE_OPTION}}`],
+      "display-message pane_pipe",
     );
-    const [pipeState = "", noPipe = ""] = (
-      await new Response((checkProc as any).stdout).text()
-    )
-      .trim()
-      .split(" ");
-    await checkProc.exited;
+    const [pipeState = "", noPipe = ""] = check.stdout.trim().split(" ");
+    // A failed question (an exit code other than 0, or a program that could
+    // not be started and so said nothing) is not "no pipe": reading it so
+    // would start a transcript on an operator's view, or toggle an open pipe
+    // shut. Fail before any file or pipe-pane call; the attach or create is
+    // tried again later, as after no answer.
+    if (check.code !== 0 || (pipeState !== "0" && pipeState !== "1")) {
+      throw new Error(
+        `tmux did not report the pipe state of session ${sessionName} (exit code ${check.code})`,
+      );
+    }
     // An operator's attached view: no transcript, ever. Close a pipe that is
     // open anyway (an older release armed it) and report none.
     if (noPipe === "1") {
       if (pipeState === "1") {
-        const closeProc = await this.spawnTmux(["pipe-pane", "-t", sessionName], {
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        await closeProc.exited;
+        await this.queryTmux(["pipe-pane", "-t", sessionName], "pipe-pane close");
       }
       return { pipePath: null, pipeOffset: 0 };
     }
@@ -1011,26 +1240,23 @@ export class TmuxTerminalBackend implements TerminalBackend {
     // release's /tmp location. Close that pipe and re-arm it here.
     const pipeOpenHere = pipeState === "1" && (await fileExists(pipePath));
     if (pipeState === "1" && !pipeOpenHere) {
-      const closeProc = await this.spawnTmux(["pipe-pane", "-t", sessionName], {
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      await closeProc.exited;
+      await this.queryTmux(["pipe-pane", "-t", sessionName], "pipe-pane close");
     }
     if (!pipeOpenHere) {
       await writeFile(pipePath, "", { flag: "a", mode: 0o600 });
-      const pipeProc = await this.spawnTmux(
+      await this.queryTmux(
         [
           "pipe-pane",
           "-o",
           "-t",
           sessionName,
           // tmux expands the pipe command as a format and as a time format.
+          // The writer opens the log with O_APPEND (`>>`): the pipe-log trim
+          // (services/pipe-log-trim.ts) relies on that.
           tmuxPipeCommandLiteral(`umask 077; exec cat >> ${shellQuote(pipePath)}`),
         ],
-        { stdout: "pipe", stderr: "pipe" },
+        "pipe-pane",
       );
-      await pipeProc.exited;
     }
 
     try {

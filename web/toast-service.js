@@ -496,6 +496,21 @@ function getDefaultToastService() {
   return defaultToastService;
 }
 
+// The clipboard notices drop a success notice that follows another one within
+// `cooldownMs` (copy on select would flash one per selection). A notice that
+// replaces one that stays until closed ("Uploading image…") is never dropped:
+// the one that stays would then stay on screen for good.
+function shouldDropRepeatedNotice({
+  type,
+  now = 0,
+  lastShownAt = 0,
+  cooldownMs = 0,
+  replacesSticky = false,
+} = {}) {
+  if (type !== "success" || replacesSticky) return false;
+  return now - lastShownAt < cooldownMs;
+}
+
 const ToastServiceApi = {
   TOAST_KINDS,
   TOAST_MAX_VISIBLE,
@@ -505,6 +520,7 @@ const ToastServiceApi = {
   normalizeToast,
   planToastStack,
   createToastTimer,
+  shouldDropRepeatedNotice,
   ToastService,
   show: (options) => getDefaultToastService()?.show(options) ?? null,
   dismiss: (keyOrHandle) => getDefaultToastService()?.dismiss(keyOrHandle),

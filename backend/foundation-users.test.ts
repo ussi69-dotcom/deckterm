@@ -65,6 +65,7 @@ beforeAll(async () => {
   process.env.DECKTERM_STATE_DIR = stateDir;
   process.env.ALLOWED_FILE_ROOTS = allowedRoot;
   process.env.CF_ACCESS_TEAM_NAME = TEST_ISSUER;
+  process.env.DECKTERM_TRUSTED_TEAM = "1";
   resetToggleEnv();
 
   const serverModule = await import("./server");
@@ -91,6 +92,7 @@ function fakeWsData(overrides: Partial<WsData>): WsData {
 }
 
 afterAll(async () => {
+  delete process.env.DECKTERM_TRUSTED_TEAM;
   await Promise.all(
     [stateDir, allowedRoot].map((dir) =>
       rm(dir, { recursive: true, force: true }),
@@ -279,6 +281,27 @@ test("POST /api/users rejects provider 'oidc'", async () => {
   });
   expect(res.status).toBe(400);
   expect(body.reason).toBe("provider_not_supported");
+});
+
+test("POST /api/users with provider oidc outside OIDC mode is still provider_not_supported", async () => {
+  // Company sign-in slice O4: only a validated OIDC configuration (OIDC
+  // mode) opens adding by object ID. Requested in the environment but never
+  // validated by this server, the route answers exactly as before.
+  process.env.DECKTERM_OIDC_REQUIRED = "1";
+  process.env.DECKTERM_OIDC_ISSUER =
+    "https://login.microsoftonline.com/0a1b2c3d-0000-4000-8000-00000000c0de/v2.0";
+  try {
+    const { res, body } = await invite("member", "", {
+      provider: "oidc",
+      issuer: process.env.DECKTERM_OIDC_ISSUER,
+      objectId: "11111111-2222-4333-8444-555555555555",
+    });
+    expect(res.status).toBe(400);
+    expect(body.reason).toBe("provider_not_supported");
+  } finally {
+    delete process.env.DECKTERM_OIDC_REQUIRED;
+    delete process.env.DECKTERM_OIDC_ISSUER;
+  }
 });
 
 test("POST /api/users rejects an empty subject", async () => {
@@ -752,6 +775,14 @@ test("POST /api/grants rejects a wildcard resourceType or resourceId", async () 
 test("POST /api/grants grants a scoped capability to a member, then DELETE revokes it", async () => {
   const { body: invited } = await invite("member", "grant-scoped-subject-1");
   const targetId = invited.user.id;
+  // A terminal grant needs a recorded session (admin see-and-end, slice 3):
+  // record the id as a session of no person, where sharing still works.
+  recordTerminalSession(openDb(), {
+    id: "term-abc123",
+    actorUserId: "legacy-actor-without-user-row",
+    cwd: allowedRoot,
+    status: "active",
+  });
 
   const createRes = await app.fetch(
     new Request("http://deckterm.test/api/grants", {
@@ -847,6 +878,111 @@ test("GET /api/foundation/status includes auth.user for the bootstrapped owner",
     role: "owner",
     disabled: false,
   });
+});
+
+// Settings, Users (slice U1): the page shows the Unix account links only
+// when per-user isolation is on; the status answer tells the owner (the one
+// person who manages links) and nobody else.
+test("GET /api/foundation/status tells only an enabled owner whether per-user isolation is on", async () => {
+  const read = async () =>
+    json(
+      await app.fetch(new Request("http://deckterm.test/api/foundation/status")),
+    );
+  const before = process.env.DECKTERM_OS_ISOLATION;
+  try {
+    delete process.env.DECKTERM_OS_ISOLATION;
+    expect((await read()).isolation).toEqual({ enabled: false });
+    process.env.DECKTERM_OS_ISOLATION = "1";
+    expect((await read()).isolation).toEqual({ enabled: true });
+
+    for (const role of ["admin", "member"] as const) {
+      setUserRole(openDb(), { userId: "anonymous", role });
+      try {
+        const body = await read();
+        expect(body.auth.user.role).toBe(role);
+        expect(Object.keys(body).sort()).toEqual([
+          "auth",
+          "bootstrap",
+          "roots",
+          "runtime",
+        ]);
+      } finally {
+        setUserRole(openDb(), { userId: "anonymous", role: "owner" });
+      }
+    }
+
+    setUserDisabled(openDb(), { userId: "anonymous", disabled: true });
+    try {
+      expect("isolation" in (await read())).toBe(false);
+    } finally {
+      setUserDisabled(openDb(), { userId: "anonymous", disabled: false });
+    }
+  } finally {
+    if (before === undefined) delete process.env.DECKTERM_OS_ISOLATION;
+    else process.env.DECKTERM_OS_ISOLATION = before;
+  }
+});
+
+// Per-user isolation (plan slice I12): GET /api/foundation/status lists the
+// surfaces that are unavailable in this mode, for everyone (the buttons of
+// every person read it), under runtime: empty with isolation off, one entry
+// per refused surface with the surface name and reason the deny body uses.
+// Review of tree K, item 7: one upload limit. The upload limit listed under
+// isolation (services/isolation-surfaces.ts) is the limit the editor routes
+// answer, so the two cannot drift apart.
+test("the upload limit under per-user isolation is the editor's file limit", async () => {
+  const { writeFile: write } = await import("node:fs/promises");
+  const { ISOLATION_UPLOAD_MAX_BYTES } = await import(
+    "./services/isolation-surfaces"
+  );
+  const big = join(allowedRoot, "one-byte-over-the-limit.txt");
+  await write(big, Buffer.alloc(ISOLATION_UPLOAD_MAX_BYTES + 1, 0x61));
+  try {
+    const res = await app.fetch(
+      new Request(
+        "http://deckterm.test/api/files/content?" +
+          new URLSearchParams({ path: big }),
+      ),
+    );
+    expect(res.status).toBe(413);
+    expect(((await res.json()) as any).maxBytes).toBe(ISOLATION_UPLOAD_MAX_BYTES);
+  } finally {
+    await rm(big, { force: true });
+  }
+  const source = await readFile(new URL("./server.ts", import.meta.url), "utf8");
+  expect(source).toContain(
+    "const EDITOR_MAX_FILE_BYTES = ISOLATION_UPLOAD_MAX_BYTES;",
+  );
+});
+
+test("GET /api/foundation/status lists the surfaces unavailable under per-user isolation", async () => {
+  const read = async () =>
+    json(
+      await app.fetch(new Request("http://deckterm.test/api/foundation/status")),
+    );
+  const before = process.env.DECKTERM_OS_ISOLATION;
+  try {
+    delete process.env.DECKTERM_OS_ISOLATION;
+    expect((await read()).runtime.unavailableSurfaces).toEqual([]);
+    process.env.DECKTERM_OS_ISOLATION = "1";
+    const expected = [
+      { surface: "tasks", reason: "os_isolation_unsupported" },
+      { surface: "git", reason: "os_isolation_unsupported" },
+      { surface: "operators", reason: "os_isolation_unsupported" },
+      { surface: "files_tree", reason: "os_isolation_pending" },
+      { surface: "upload", reason: "os_isolation_pending", limitBytes: 2 * 1024 * 1024 },
+    ];
+    expect((await read()).runtime.unavailableSurfaces).toEqual(expected);
+    setUserRole(openDb(), { userId: "anonymous", role: "member" });
+    try {
+      expect((await read()).runtime.unavailableSurfaces).toEqual(expected);
+    } finally {
+      setUserRole(openDb(), { userId: "anonymous", role: "owner" });
+    }
+  } finally {
+    if (before === undefined) delete process.env.DECKTERM_OS_ISOLATION;
+    else process.env.DECKTERM_OS_ISOLATION = before;
+  }
 });
 
 // ---------------------------------------------------------------------

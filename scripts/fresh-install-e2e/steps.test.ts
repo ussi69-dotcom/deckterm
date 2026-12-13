@@ -1,0 +1,599 @@
+// Installer plan, slice 10 (docs/plans/2026-12-12-first-run-and-installer.md):
+// the pure helpers of the fresh-install CI test. The privileged test itself
+// (fresh-install.e2e.test.ts) runs only in CI through run.sh; these checks
+// run anywhere: no account, no root, no network.
+import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { isPlaceholderValue } from "../../backend/doctor-rules";
+import { MockEdge } from "../isolation-e2e/mock-edge";
+import { createTestClientCredential } from "../../backend/oidc-test-issuer";
+import * as S from "./steps";
+import { redirectedEntraUrl } from "./entra-redirect-preload";
+import { uncoveredTests } from "../check-test-census";
+import {
+  formatPlan,
+  forbiddenCharacter,
+  layoutFor,
+  parseArgs,
+  planInstall,
+  tokenCommand,
+  type InstallFacts,
+  type InstallPlan,
+} from "../install";
+import {
+  JOB_LIMIT_SECONDS,
+  JOB_OVERHEAD_SECONDS,
+  NO_USER_MANAGER_YET,
+  PHASES,
+  PREFLIGHT,
+  PUBLIC_ORIGIN,
+  SERVICE_ACCOUNT,
+  accountArgv,
+  documentedBunCommand,
+  echoProbe,
+  frameText,
+  installerArgs,
+  journalMessages,
+  listSteps,
+  printedRootStep,
+  printedTokenCommand,
+  redact,
+  refusalLines,
+  secretTraces,
+  shownToken,
+  testAudience,
+  testOnlyDropIn,
+} from "./steps";
+
+const repoRoot = resolve(import.meta.dir, "..", "..");
+const HOME = "/home/" + SERVICE_ACCOUNT;
+const SOURCE = HOME + "/deckterm";
+const ACCOUNT = { name: SERVICE_ACCOUNT, uid: 1001, home: HOME };
+const TEAM = (MockEdge.prototype as MockEdge).teamName;
+const AUD = testAudience(new Uint8Array(16).fill(171));
+const TOKEN = "0123456789abcdeffedcba9876543210";
+
+/** The CI machine as the installer sees it through sudo -u: a fresh account,
+ *  before the root step (no lingering, so no user manager yet). */
+function freshFacts(over: Partial<InstallFacts> = {}, existing: Partial<InstallFacts["existing"]> = {}): InstallFacts {
+  const base: InstallFacts = {
+    euid: 1001,
+    uid: 1001,
+    gid: 1001,
+    user: SERVICE_ACCOUNT,
+    home: HOME,
+    platform: "linux",
+    systemd: true,
+    userManager: false,
+    bun: { path: HOME + "/.bun/bin/bun", version: "1.3.5" },
+    pinnedBunVersion: "1.3.5",
+    tmux: { path: null, versionOutput: null },
+    tools: {
+      systemctl: "/usr/bin/systemctl",
+      loginctl: "/usr/bin/loginctl",
+      flock: "/usr/bin/flock",
+      rsync: "/usr/bin/rsync",
+      ss: "/usr/bin/ss",
+      curl: "/usr/bin/curl",
+      sudo: "/usr/bin/sudo",
+    },
+    linger: false,
+    needrestartInstalled: false,
+    brokerInstalled: false,
+    listeningPorts: [22, 53],
+    xdgRuntimeDir: "/run/user/1001",
+    sourceDir: SOURCE,
+    releaseId: "1.0.0",
+    settings: null,
+    existing: {
+      settingsFile: false,
+      installRecord: false,
+      currentLink: false,
+      previousLink: false,
+      releases: 0,
+      contracts: 0,
+      unitFile: false,
+      unitKnown: false,
+      backupService: false,
+      backupTimer: false,
+      backupDropIn: false,
+      uninstalledRecord: false,
+    },
+    state: { path: HOME + "/.deckterm", kind: "missing", deckTermFiles: [], entries: 0 },
+    existingRoots: [HOME],
+    noNewPrivilegesDropIns: [],
+    folders: [],
+    realPaths: { state: null, releasesDir: null, current: null, previous: null },
+    record: null,
+    uninstalled: null,
+  };
+  return { ...base, ...over, existing: { ...base.existing, ...existing } };
+}
+
+/** After the root step: lingering on, the user manager reachable, tmux there. */
+const afterRootStep: Partial<InstallFacts> = {
+  userManager: true,
+  linger: true,
+  needrestartInstalled: true,
+  tmux: { path: "/usr/bin/tmux", versionOutput: "tmux 3.4" },
+};
+
+function printed(plan: InstallPlan, facts: InstallFacts): string {
+  return [...formatPlan(plan, facts), ...(plan.status === "ready" ? plan.finalLines : [])].join("\n");
+}
+
+function planFor(facts: InstallFacts): InstallPlan {
+  return planInstall(facts, parseArgs(installerArgs({ origin: PUBLIC_ORIGIN, team: TEAM, aud: AUD })));
+}
+
+describe("running commands as the new account", () => {
+  test("sudo -n -u <account>, a clean environment and the runtime folder of the account's own systemd", () => {
+    const argv = accountArgv(ACCOUNT, ["systemctl", "--user", "show-environment"], { cwd: SOURCE });
+    expect(argv.slice(0, 9)).toEqual(["sudo", "-n", "-u", SERVICE_ACCOUNT, "--", "env", "-i", "-C", SOURCE]);
+    expect(argv).toContain("HOME=" + HOME);
+    expect(argv).toContain("XDG_RUNTIME_DIR=/run/user/1001");
+    expect(argv.slice(-3)).toEqual(["systemctl", "--user", "show-environment"]);
+    expect(argv.some((a) => a.startsWith("DBUS_") || a.startsWith("BUN_"))).toBe(false);
+  });
+
+  test("extra variables are added; root, a bad uid, a relative home and a line break are refused", () => {
+    expect(accountArgv(ACCOUNT, ["true"], { env: { PORT: "4300" } })).toContain("PORT=4300");
+    expect(() => accountArgv({ ...ACCOUNT, name: "root" }, ["true"])).toThrow();
+    expect(() => accountArgv({ ...ACCOUNT, uid: 0 }, ["true"])).toThrow();
+    expect(() => accountArgv({ ...ACCOUNT, home: "home/x" }, ["true"])).toThrow();
+    expect(() => accountArgv(ACCOUNT, ["true"], { env: { X: "a\nb" } })).toThrow();
+    expect(() => accountArgv(ACCOUNT, [])).toThrow();
+  });
+});
+
+describe("the job follows the guide", () => {
+  const guide = readFileSync(join(repoRoot, "docs", "install-dedicated-server.md"), "utf8");
+
+  test("the Bun command is the guide's, for the version in .bun-version", () => {
+    const command = documentedBunCommand(readFileSync(join(repoRoot, ".bun-version"), "utf8"));
+    expect(command).toBe('curl -fsSL https://bun.com/install | bash -s "bun-v1.3.5"');
+    expect(guide.includes(command)).toBe(true);
+    expect(() => documentedBunCommand("latest")).toThrow();
+  });
+
+  test("the guide names what the job had to do on its own (account, unzip, reaching the account's systemd)", () => {
+    for (const line of ["sudo useradd --create-home --shell /bin/bash deckterm", "unzip", "XDG_RUNTIME_DIR=/run/user/"]) {
+      expect([line, guide.includes(line)]).toEqual([line, true]);
+    }
+  });
+
+  test("the test's values pass the installer's refusals honestly", () => {
+    for (const value of [PUBLIC_ORIGIN, TEAM, AUD]) {
+      expect(isPlaceholderValue(value)).toBe(false);
+      expect(forbiddenCharacter(value)).toBeNull();
+    }
+    expect(PUBLIC_ORIGIN.endsWith(".test")).toBe(true);
+    expect(AUD).toMatch(/^[A-Za-z0-9]{16,256}$/);
+    expect(() => testAudience(new Uint8Array(4))).toThrow();
+    const flags = parseArgs(installerArgs({ origin: PUBLIC_ORIGIN, team: TEAM, aud: AUD }));
+    expect(flags).toMatchObject({ mode: "install", publicOrigin: PUBLIC_ORIGIN, cfTeam: TEAM, cfAud: AUD });
+    expect(flags.publishMode).toBeUndefined(); // the default, cloudflare-access
+    expect(planFor(freshFacts(afterRootStep)).status).toBe("ready");
+  });
+});
+
+describe("reading what the installer prints", () => {
+  test("before the root step: only the missing user manager is refused, and the person's two lines are read back", () => {
+    const facts = freshFacts();
+    const plan = planFor(facts);
+    const output = printed(plan, facts);
+    expect(refusalLines(output).length).toBeGreaterThan(0);
+    expect(refusalLines(output).every((line) => NO_USER_MANAGER_YET.test(line))).toBe(true);
+    const root = printedRootStep(output);
+    expect(plan.status === "refused" && plan.rootStep?.personLines).toEqual(root.lines);
+    expect(root.lines).toEqual([
+      "sudo install -o root -g root -m 0700 " + SOURCE + "/scripts/install-root.sh /root/deckterm-install-root.sh",
+      "sudo bash /root/deckterm-install-root.sh --user " + SERVICE_ACCOUNT,
+    ]);
+    expect(root).toMatchObject({ script: SOURCE + "/scripts/install-root.sh", user: SERVICE_ACCOUNT });
+  });
+
+  test("a logged-in person's run (user manager there) prints the same two lines with no refusal", () => {
+    const facts = freshFacts({ userManager: true });
+    const plan = planFor(facts);
+    expect(plan.status).toBe("root-step-needed");
+    expect(refusalLines(printed(plan, facts))).toEqual([]);
+    expect(printedRootStep(printed(plan, facts)).user).toBe(SERVICE_ACCOUNT);
+  });
+
+  test("a root-step line of any other shape is never accepted", () => {
+    const output = printed(planFor(freshFacts()), freshFacts());
+    const tampered = [
+      output.replace("--user " + SERVICE_ACCOUNT, "--user " + SERVICE_ACCOUNT + "; id"),
+      output.replace("/root/deckterm-install-root.sh\n", "/tmp/x.sh\n"),
+      output.replace("-m 0700", "-m 0777"),
+      output.replace("then run the copy:", "then run it:"),
+    ];
+    for (const text of tampered) expect(() => printedRootStep(text)).toThrow();
+  });
+
+  test("the printed token command is the installer's own, and nothing else is accepted", () => {
+    const facts = freshFacts(afterRootStep);
+    const plan = planFor(facts);
+    expect(plan.status).toBe("ready");
+    const command = printedTokenCommand(printed(plan, facts));
+    expect(command).toBe(tokenCommand(layoutFor(HOME), HOME));
+    expect(() => printedTokenCommand(printed(plan, facts).replace("--show", "--show; id"))).toThrow();
+    expect(() => printedTokenCommand("DeckTerm is installed")).toThrow();
+  });
+
+  test("a second run on the installed host and a run on a host with unrecorded state print what steps 17 and 18 expect", () => {
+    const installed = freshFacts(afterRootStep, { installRecord: true, settingsFile: true, currentLink: true, unitFile: true });
+    expect(printed(planFor(installed), installed).startsWith("Nothing to do")).toBe(true);
+    const unrecorded = freshFacts(
+      { ...afterRootStep, state: { path: HOME + "/.deckterm", kind: "folder", deckTermFiles: ["deckterm.db"], entries: 3 } },
+      { settingsFile: true, currentLink: true, unitFile: true, releases: 1, contracts: 1 },
+    );
+    const output = printed(planFor(unrecorded), unrecorded);
+    expect(output).toContain("refused, nothing was changed");
+    expect(refusalLines(output).some((line) => line.includes("already holds DeckTerm state"))).toBe(true);
+  });
+
+  test("the token is read from setup-token.ts --show output on a terminal (carriage returns, colours)", () => {
+    const output =
+      "New one-time setup token written. The previous token no longer works.\r\n" +
+      "  File:        " + HOME + "/.deckterm/bootstrap-token\r\n" +
+      "  Valid until: 2026-12-12T05:00:00.000Z\r\n" +
+      "  Token:       \x1b[1m" + TOKEN + "\x1b[0m\r\n" +
+      "Paste it into DeckTerm's setup card to become the server's first owner.\r\n";
+    expect(shownToken(output)).toBe(TOKEN);
+    expect(shownToken(output.replace(/ {2}Token:[^\n]*\n/, ""))).toBeNull();
+    expect(shownToken("  Token:       short\n")).toBeNull();
+  });
+});
+
+describe("looking for the token where it must not be", () => {
+  test("the whole token and either half are found; the result names traces, never the value", () => {
+    expect(secretTraces("all clear", TOKEN)).toEqual([]);
+    expect(secretTraces("x " + TOKEN + " y", TOKEN)).toEqual([
+      "the whole token",
+      "the first half of the token",
+      "the second half of the token",
+    ]);
+    expect(secretTraces("cut at the edge: " + TOKEN.slice(0, 16) + "\n", TOKEN)).toEqual(["the first half of the token"]);
+    expect(secretTraces(TOKEN.slice(16), TOKEN)).toEqual(["the second half of the token"]);
+    expect(secretTraces("x " + TOKEN, TOKEN).join(" ")).not.toContain(TOKEN.slice(0, 8));
+    expect(() => secretTraces("x", "short")).toThrow();
+  });
+
+  test("redaction removes every trace, and is a no-op before a token exists", () => {
+    const text = "a " + TOKEN + " b " + TOKEN.slice(16) + " c";
+    expect(secretTraces(redact(text, TOKEN), TOKEN)).toEqual([]);
+    expect(redact(text, null)).toBe(text);
+  });
+
+  test("journal entries are read whether journald stored the message as text or as bytes", () => {
+    const bytes = Array.from(new TextEncoder().encode("\x1b[32mtoken " + TOKEN + "\x1b[0m"));
+    const lines = [
+      JSON.stringify({ MESSAGE: "plain line", _UID: "1001" }),
+      JSON.stringify({ MESSAGE: bytes, _SYSTEMD_USER_UNIT: "deckterm.service" }),
+      "",
+      "not json " + TOKEN.slice(0, 16),
+    ].join("\n");
+    const messages = journalMessages(lines);
+    expect(messages).toContain("plain line");
+    expect(messages.some((m) => m.includes(TOKEN))).toBe(true);
+    expect(messages).toContain("not json " + TOKEN.slice(0, 16));
+    // The raw JSON alone would miss the byte-array message.
+    expect(lines.includes(TOKEN)).toBe(false);
+    expect(secretTraces(messages.join("\n"), TOKEN)).toContain("the whole token");
+  });
+});
+
+describe("the test-only drop-in", () => {
+  const values = {
+    preloadPath: HOME + "/.deckterm-e2e-test-only/jwks-redirect-preload.ts",
+    caCertPath: HOME + "/.deckterm-e2e-test-only/mock-edge-ca.pem",
+    jwksFrom: "https://deckterm-e2e.cloudflareaccess.com/cdn-cgi/access/certs",
+    jwksTo: "https://127.0.0.1:40123/cdn-cgi/access/certs",
+  };
+
+  test("says it is test scaffolding and passes the preload as one word", () => {
+    const text = testOnlyDropIn(values);
+    expect(text.startsWith("# TEST SCAFFOLDING")).toBe(true);
+    expect(text).toContain("[Service]\n");
+    expect(text).toContain("Environment=BUN_OPTIONS=--preload=" + values.preloadPath + "\n");
+    expect(text).toContain("Environment=NODE_EXTRA_CA_CERTS=" + values.caCertPath + "\n");
+    expect(text).toContain("Environment=DECKTERM_E2E_JWKS_FROM=" + values.jwksFrom + "\n");
+    expect(text).toContain("Environment=DECKTERM_E2E_JWKS_TO=" + values.jwksTo + "\n");
+    expect(text).not.toContain("NODE_TLS_REJECT_UNAUTHORIZED");
+  });
+
+  test("refuses a space, a systemd specifier or a relative path", () => {
+    expect(() => testOnlyDropIn({ ...values, preloadPath: "/a b/p.ts" })).toThrow();
+    expect(() => testOnlyDropIn({ ...values, caCertPath: "/%h/ca.pem" })).toThrow();
+    expect(() => testOnlyDropIn({ ...values, preloadPath: "p.ts" })).toThrow();
+  });
+});
+
+describe("talking to a terminal", () => {
+  test("the echo probe's answer differs from its typed line", () => {
+    const probe = echoProbe("first");
+    expect(probe.command.includes(probe.expected)).toBe(false);
+    expect(probe.expected).toBe("fresh-install-first-42");
+    expect(() => echoProbe("a b")).toThrow();
+  });
+
+  test("frames: raw output is kept, control frames are dropped, output events are unwrapped", () => {
+    expect(frameText("hello")).toBe("hello");
+    expect(frameText(new TextEncoder().encode("bytes").buffer)).toBe("bytes");
+    expect(frameText(JSON.stringify({ type: "pong" }))).toBe("");
+    expect(frameText(JSON.stringify({ type: "terminal_event", kind: "output", data: "out" }))).toBe("out");
+    expect(frameText("{not json")).toBe("{not json");
+    expect(frameText(42)).toBe("");
+  });
+});
+
+describe("the steps", () => {
+  test("01 to 21 in order, each named once, inside the job's 20 minutes", () => {
+    expect(PHASES.map((p) => p.id)).toEqual(Array.from({ length: 21 }, (_, i) => String(i + 1).padStart(2, "0")));
+    expect(new Set(PHASES.map((p) => p.title)).size).toBe(PHASES.length);
+    for (const p of [PREFLIGHT, ...PHASES]) expect(p.expectedSeconds).toBeLessThanOrEqual(p.limitSeconds);
+    const limits = [PREFLIGHT, ...PHASES].reduce((sum, p) => sum + p.limitSeconds, 0);
+    expect(limits + JOB_OVERHEAD_SECONDS).toBeLessThanOrEqual(JOB_LIMIT_SECONDS);
+    expect(listSteps().at(-1)).toContain("inside the job's 20 min");
+  });
+
+  test("the privileged test defines every step once, in the plan's order", () => {
+    const source = readFileSync(join(import.meta.dir, "fresh-install.e2e.test.ts"), "utf8");
+    const order = [...source.matchAll(/^step\("(\d{2})"/gm)].map((m) => m[1]);
+    expect(order).toEqual(PHASES.map((p) => p.id));
+  });
+
+  test("the CI job runs run.sh with the plan's runner, dependency and time limit", () => {
+    const ci = readFileSync(join(repoRoot, ".github", "workflows", "ci.yml"), "utf8");
+    const start = ci.indexOf("\n  fresh-install:\n");
+    expect(start).toBeGreaterThan(0);
+    const rest = ci.slice(start + 1);
+    const next = rest.slice(1).search(/\n {2}[a-z][\w-]*:\n/);
+    const job = next < 0 ? rest : rest.slice(0, next + 1);
+    expect(job).toContain("needs: unit");
+    expect(job).toContain("runs-on: ubuntu-24.04");
+    expect(job).toContain("timeout-minutes: " + JOB_LIMIT_SECONDS / 60);
+    expect(job).toContain("run: bash scripts/fresh-install-e2e/run.sh");
+    // The root step installs tmux; the job must not do it for the installer.
+    expect(job).not.toContain("apt-get");
+  });
+});
+
+describe("the test census", () => {
+  test("skips the privileged fresh-install test but still counts its helper test", async () => {
+    const root = mkdtempSync(join(tmpdir(), "fresh-census-"));
+    try {
+      const files = [
+        "scripts/fresh-install-e2e/fresh-install.e2e.test.ts",
+        "scripts/fresh-install-e2e/steps.test.ts",
+        "scripts/isolation-e2e/alice-bob.e2e.test.ts",
+        "backend/a.test.ts",
+      ];
+      for (const file of files) {
+        mkdirSync(dirname(join(root, file)), { recursive: true });
+        writeFileSync(join(root, file), "");
+      }
+      mkdirSync(join(root, "web"));
+      writeFileSync(join(root, "package.json"), JSON.stringify({ scripts: { "test:unit": "bun test ./backend/a.test.ts", "test:push": "" } }));
+      expect(await uncoveredTests(root)).toEqual(["scripts/fresh-install-e2e/steps.test.ts"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+// Installer slice 15: the company sign-in pass (job fresh-install-signin).
+describe("the company sign-in pass (installer slice 15)", () => {
+  const tenant = "5d0c9e3a-7b21-4f6e-9a8d-2c4b6e8f0a13";
+  const client = "b7e1a2c3-4d5f-4061-8a7b-9c0d1e2f3a4b";
+  const keyFile = HOME + "/" + S.SIGN_IN_FILES_FOLDER + "/" + S.SIGN_IN_KEY_FILE;
+  const certFile = HOME + "/" + S.SIGN_IN_FILES_FOLDER + "/" + S.SIGN_IN_CERT_FILE;
+  const signinArgs = () => S.signinInstallerArgs({ origin: PUBLIC_ORIGIN, tenant, client, keyFile, certFile });
+  const checked = { companySignIn: { problems: [] } } as Partial<InstallFacts>;
+
+  test("its steps S01 to S21, each named once, inside its own job's 20 minutes", () => {
+    expect(S.SIGNIN_PHASES.map((p) => p.id)).toEqual(Array.from({ length: 21 }, (_, i) => "S" + String(i + 1).padStart(2, "0")));
+    expect(new Set(S.SIGNIN_PHASES.map((p) => p.title)).size).toBe(S.SIGNIN_PHASES.length);
+    for (const p of S.SIGNIN_PHASES) expect(p.expectedSeconds).toBeLessThanOrEqual(p.limitSeconds);
+    const limits = [PREFLIGHT, ...S.SIGNIN_PHASES].reduce((sum, p) => sum + p.limitSeconds, 0);
+    expect(limits + JOB_OVERHEAD_SECONDS).toBeLessThanOrEqual(JOB_LIMIT_SECONDS);
+    expect(S.listSigninSteps().at(-1)).toContain("fresh-install-signin");
+    expect(S.listSigninSteps().at(-1)).toContain("inside the job's 20 min");
+    expect(() => S.signinPhase("S99")).toThrow();
+  });
+
+  test("the privileged sign-in test defines every step once, in order", () => {
+    const source = readFileSync(join(import.meta.dir, "signin.e2e.test.ts"), "utf8");
+    expect([...source.matchAll(/^step\("(S\d{2})"/gm)].map((m) => m[1])).toEqual(S.SIGNIN_PHASES.map((p) => p.id));
+    // Armed by its own mark, so run.sh without --signin never starts it.
+    expect(source).toContain('process.env.FRESH_INSTALL_E2E === "signin"');
+  });
+
+  test("a second CI job runs run.sh --signin on its own machine, with the first job's runner, dependency and time limit", () => {
+    const ci = readFileSync(join(repoRoot, ".github", "workflows", "ci.yml"), "utf8");
+    const start = ci.indexOf("\n  fresh-install-signin:\n");
+    expect(start).toBeGreaterThan(0);
+    const rest = ci.slice(start + 1);
+    const next = rest.slice(1).search(/\n {2}[a-z][\w-]*:\n/);
+    const job = next < 0 ? rest : rest.slice(0, next + 1);
+    expect(job).toContain("needs: unit");
+    expect(job).toContain("runs-on: ubuntu-24.04");
+    expect(job).toContain("timeout-minutes: " + JOB_LIMIT_SECONDS / 60);
+    expect(job).toContain("run: bash scripts/fresh-install-e2e/run.sh --signin");
+    expect(job).not.toContain("apt-get");
+  });
+
+  test("run.sh --signin outside CI refuses as the first pass does; an unknown argument gets the usage line", () => {
+    // A clean environment: never GITHUB_ACTIONS, so nothing privileged can start.
+    const env = { PATH: "/usr/bin:/bin", HOME: "/nonexistent", LANG: "C.UTF-8" };
+    const signin = Bun.spawnSync(["bash", join(import.meta.dir, "run.sh"), "--signin"], { env });
+    expect(signin.exitCode).toBe(1);
+    expect(signin.stderr.toString()).toContain("throwaway GitHub-hosted machine");
+    const bogus = Bun.spawnSync(["bash", join(import.meta.dir, "run.sh"), "--signin", "--extra"], { env });
+    expect(bogus.exitCode).toBe(2);
+    expect(bogus.stderr.toString()).toContain("--signin");
+  });
+
+  test("the installer's company sign-in output is what the test reads: the root step before it, the token command after", () => {
+    const before = freshFacts(checked);
+    const refused = planInstall(before, parseArgs(signinArgs()));
+    const out = printed(refused, before);
+    expect(refusalLines(out).every((line) => NO_USER_MANAGER_YET.test(line))).toBe(true);
+    expect(printedRootStep(out).user).toBe(SERVICE_ACCOUNT);
+    const after = freshFacts({ ...afterRootStep, ...checked });
+    const plan = planInstall(after, parseArgs(signinArgs()));
+    expect(plan.status).toBe("ready");
+    expect(printedTokenCommand(printed(plan, after))).toBe(tokenCommand(layoutFor(HOME), HOME));
+    expect(printed(plan, after)).toContain("installed and running with company sign-in");
+  });
+
+  test("the test's values pass the installer's refusals honestly, and the key lies where the guide puts it", () => {
+    for (const value of [tenant, client, keyFile, certFile]) {
+      expect(isPlaceholderValue(value)).toBe(false);
+      expect(forbiddenCharacter(value)).toBeNull();
+    }
+    expect(parseArgs(signinArgs())).toMatchObject({ entraTenant: tenant, entraClientId: client, entraKeyFile: keyFile, entraCertFile: certFile });
+    expect(keyFile.startsWith(HOME + "/.config/deckterm/")).toBe(true);
+  });
+
+  test("the key commands are the install guide's own", () => {
+    const guide = readFileSync(join(repoRoot, "docs", "install-dedicated-server.md"), "utf8");
+    const commands = S.signInKeyCommands();
+    for (const part of [
+      "install -d -m 0700 ~/.config/deckterm",
+      'openssl req -x509 -newkey rsa:3072 -noenc -days 365 -subj "/CN=DeckTerm sign-in"',
+      "-keyout deckterm-oidc-key.pem -out deckterm-oidc-cert.pem",
+      "chmod 600 deckterm-oidc-key.pem",
+    ]) {
+      expect([part, commands.includes(part), guide.includes(part)]).toEqual([part, true, true]);
+    }
+  });
+
+  test("the test-only drop-in says it is scaffolding and takes only a loopback stand-in and an absolute preload", () => {
+    const text = S.signinTestOnlyDropIn({ preloadPath: HOME + "/.deckterm-e2e-test-only/entra-redirect-preload.ts", standIn: "http://127.0.0.1:41234" });
+    expect(text.startsWith("# TEST SCAFFOLDING")).toBe(true);
+    expect(text).toContain("Environment=BUN_OPTIONS=--preload=" + HOME + "/.deckterm-e2e-test-only/entra-redirect-preload.ts\n");
+    expect(text).toContain("Environment=DECKTERM_E2E_ENTRA_TO=http://127.0.0.1:41234\n");
+    expect(() => S.signinTestOnlyDropIn({ preloadPath: "p.ts", standIn: "http://127.0.0.1:1" })).toThrow();
+    expect(() => S.signinTestOnlyDropIn({ preloadPath: "/a/p.ts", standIn: "https://login.example.test" })).toThrow();
+    expect(() => S.signinTestOnlyDropIn({ preloadPath: "/a/p.ts", standIn: "http://10.0.0.1:80" })).toThrow();
+  });
+
+  test("addresses: Entra's go to the stand-in, the public origin's to the service; anything else is refused", () => {
+    expect(S.viaStandIn("https://login.microsoftonline.com/t/oauth2/v2.0/authorize?a=1", "http://127.0.0.1:4000")).toBe("http://127.0.0.1:4000/t/oauth2/v2.0/authorize?a=1");
+    expect(() => S.viaStandIn("https://login.microsoftonline.com.evil.test/x", "http://127.0.0.1:4000")).toThrow();
+    expect(S.viaService(PUBLIC_ORIGIN + "/auth/callback?code=c&state=s", PUBLIC_ORIGIN, "http://127.0.0.1:4173")).toBe("http://127.0.0.1:4173/auth/callback?code=c&state=s");
+    expect(() => S.viaService("https://other.test/auth/callback", PUBLIC_ORIGIN, "http://127.0.0.1:4173")).toThrow();
+    expect(() => S.viaService(PUBLIC_ORIGIN + ".evil.test/x", PUBLIC_ORIGIN, "http://127.0.0.1:4173")).toThrow();
+  });
+
+  test("cookies are kept as a browser keeps them: set, replaced, removed by an empty value or Max-Age=0", () => {
+    const jar = new Map<string, string>();
+    S.applySetCookies(jar, ["__Host-deckterm_login=abc; Max-Age=600; Path=/; HttpOnly; Secure; SameSite=Lax"]);
+    S.applySetCookies(jar, ["__Host-deckterm_session=s1; Max-Age=43200; Path=/", "__Host-deckterm_login=; Max-Age=0; Path=/"]);
+    expect([...jar]).toEqual([["__Host-deckterm_session", "s1"]]);
+    S.applySetCookies(jar, ["__Host-deckterm_session=s2; Path=/", "bad-header-without-value"]);
+    expect(S.cookieHeader(jar)).toBe("__Host-deckterm_session=s2");
+    S.applySetCookies(jar, ["__Host-deckterm_session=gone; max-age=0"]);
+    expect(jar.size).toBe(0);
+  });
+
+  test("the key's body lines are found for the leak check; its header and footer are not among them", async () => {
+    const credential = await createTestClientCredential();
+    const lines = S.keyBodyLines(credential.privateKeyPem);
+    expect(lines.length).toBeGreaterThan(10);
+    expect(lines.every((line) => credential.privateKeyPem.includes(line) && !line.includes("BEGIN") && !line.includes("END"))).toBe(true);
+    expect(S.keyBodyLines(credential.certificatePem).some((line) => lines.includes(line))).toBe(false);
+  });
+
+  test("the preload sends exactly Entra's address to a loopback stand-in, and nothing else anywhere", () => {
+    const to = "http://127.0.0.1:41234";
+    expect(redirectedEntraUrl("https://login.microsoftonline.com/t/v2.0/.well-known/openid-configuration", to)).toBe(to + "/t/v2.0/.well-known/openid-configuration");
+    expect(redirectedEntraUrl("https://login.microsoftonline.com.evil.test/t", to)).toBeNull();
+    expect(redirectedEntraUrl("https://graph.microsoft.com/v1.0/me", to)).toBeNull();
+    expect(redirectedEntraUrl("http://login.microsoftonline.com/t", to)).toBeNull();
+    for (const bad of [undefined, "", "https://127.0.0.1:1", "http://10.0.0.1:80", "http://127.0.0.1:1/x"]) {
+      expect(redirectedEntraUrl("https://login.microsoftonline.com/t", bad)).toBeNull();
+    }
+  });
+});
+
+describe("the restore pass (restore R2)", () => {
+  test("its steps R01 to R16, each named once, inside its own job's 25 minutes", () => {
+    expect(S.RESTORE_PHASES.map((p) => p.id)).toEqual(Array.from({ length: 16 }, (_, i) => "R" + String(i + 1).padStart(2, "0")));
+    expect(new Set(S.RESTORE_PHASES.map((p) => p.title)).size).toBe(S.RESTORE_PHASES.length);
+    for (const p of S.RESTORE_PHASES) expect(p.expectedSeconds).toBeLessThanOrEqual(p.limitSeconds);
+    const limits = [PREFLIGHT, ...S.RESTORE_PHASES].reduce((sum, p) => sum + p.limitSeconds, 0);
+    expect(limits + JOB_OVERHEAD_SECONDS).toBeLessThanOrEqual(S.RESTORE_JOB_LIMIT_SECONDS);
+    expect(S.listRestoreSteps().at(-1)).toContain("fresh-install-restore");
+    expect(S.listRestoreSteps().at(-1)).toContain("inside the job's 25 min");
+    expect(() => S.restorePhase("R99")).toThrow();
+  });
+
+  test("the privileged restore test defines every step once, in order, and is armed only by its own mark", () => {
+    const source = readFileSync(join(import.meta.dir, "restore.e2e.test.ts"), "utf8");
+    expect([...source.matchAll(/^step\("(R\d{2})"/gm)].map((m) => m[1])).toEqual(S.RESTORE_PHASES.map((p) => p.id));
+    expect(source).toContain('process.env.FRESH_INSTALL_E2E === "restore"');
+  });
+
+  test("a third CI job runs run.sh --restore on its own machine, with its own 25-minute limit", () => {
+    const ci = readFileSync(join(repoRoot, ".github", "workflows", "ci.yml"), "utf8");
+    const start = ci.indexOf("\n  fresh-install-restore:\n");
+    expect(start).toBeGreaterThan(0);
+    const rest = ci.slice(start + 1);
+    const next = rest.slice(1).search(/\n {2}[a-z][\w-]*:\n/);
+    const job = next < 0 ? rest : rest.slice(0, next + 1);
+    expect(job).toContain("needs: unit");
+    expect(job).toContain("runs-on: ubuntu-24.04");
+    expect(job).toContain("timeout-minutes: " + S.RESTORE_JOB_LIMIT_SECONDS / 60);
+    expect(job).toContain("run: bash scripts/fresh-install-e2e/run.sh --restore");
+    expect(job).not.toContain("apt-get");
+  });
+
+  test("run.sh --restore outside CI refuses as the other passes do; an extra argument gets the usage line", () => {
+    const env = { PATH: "/usr/bin:/bin", HOME: "/nonexistent", LANG: "C.UTF-8" };
+    const restore = Bun.spawnSync(["bash", join(import.meta.dir, "run.sh"), "--restore"], { env });
+    expect(restore.exitCode).toBe(1);
+    expect(restore.stderr.toString()).toContain("throwaway GitHub-hosted machine");
+    const bogus = Bun.spawnSync(["bash", join(import.meta.dir, "run.sh"), "--restore", "--extra"], { env });
+    expect(bogus.exitCode).toBe(2);
+    expect(bogus.stderr.toString()).toContain("--restore");
+  });
+
+  test("the job runs the guide's restore command, from a set in ~/deckterm-restore/backups/ only", () => {
+    const guide = readFileSync(join(repoRoot, "docs", "install-dedicated-server.md"), "utf8");
+    for (const line of ["## 3. Backups and restore", "### Restore on a new machine", S.GUIDE_RESTORE_LINE, "systemctl --user stop deckterm.service"]) {
+      expect([line, guide.includes(line)]).toEqual([line, true]);
+    }
+    const manifest = HOME + "/" + S.RESTORE_FOLDER + "/backups/deckterm-20261212T100000Z.manifest.json";
+    expect(S.restoreCommand(HOME, manifest)).toEqual([
+      HOME + "/.bun/bin/bun",
+      "--env-file=" + HOME + "/apps/deckterm/shared/.env",
+      "scripts/restore-state.ts",
+      "new-machine",
+      manifest,
+    ]);
+    expect(() => S.restoreCommand(HOME, HOME + "/.deckterm/backups/deckterm-20261212T100000Z.manifest.json")).toThrow();
+    expect(() => S.restoreCommand(HOME, HOME + "/" + S.RESTORE_FOLDER + "/backups/deckterm-20261212T100000Z.db")).toThrow();
+  });
+
+  test("what a restore prints is read back: the backup, the sign-ins it ended and the kept fresh folder", () => {
+    // The lines of scripts/restore-state.ts new-machine (backend/restore-state.test.ts checks them there).
+    const out = [
+      "Restored backup 20261212T100000Z into " + HOME + "/.deckterm.",
+      "Ended 1 company sign-in session(s) and removed 0 sign-in(s) in progress: everyone signs in again.",
+      "The fresh install's state folder was kept as " + HOME + "/.deckterm.before-restore-20261212T101500Z; delete it once DeckTerm runs with the restored state.",
+      "Next: systemctl --user start deckterm.service",
+    ].join("\n");
+    expect(S.restoredLines(out)).toEqual({
+      backupId: "20261212T100000Z",
+      sessionsEnded: 1,
+      kept: HOME + "/.deckterm.before-restore-20261212T101500Z",
+    });
+    expect(S.restoredLines("restore-state refused: DeckTerm is running on this state folder; nothing was changed")).toBeNull();
+  });
+});

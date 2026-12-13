@@ -1,4 +1,6 @@
 import {
+  open,
+  link,
   readFile,
   writeFile,
   readdir,
@@ -9,8 +11,13 @@ import {
   rename as fsRename,
   chmod,
 } from "node:fs/promises";
+import { numberSettingOrDefault } from "../settings-check";
 import { join, dirname } from "node:path";
-import { brokerExec } from "./broker-client";
+import {
+  BROKER_LINK_UNTRUSTED_MESSAGE,
+  brokerExec,
+  brokerRefusedUntrustedLink,
+} from "./broker-client";
 
 /**
  * B4-S3 filesystem execution seam. Every fs surface (files/browse/editor/upload)
@@ -36,7 +43,8 @@ export type FsErrorCode =
   | "identity_changed"
   | "unsupported"
   | "isolation_busy"
-  | "broker_unavailable";
+  | "broker_unavailable"
+  | "cwd_link_untrusted";
 
 export class FsExecError extends Error {
   code: FsErrorCode;
@@ -94,8 +102,28 @@ export interface FsExecutor {
     content: Buffer,
     expectedMode?: number,
   ): Promise<void>;
-  /** Create a complete regular file without ever replacing an existing entry. */
-  create(root: string, relPath: string, content: Buffer): Promise<void>;
+  /** Create a complete regular file without ever replacing an existing entry.
+   *  `mode` (the helper's own `create` field) sets the new file's permission
+   *  bits; without it the helper's default applies. */
+  create(
+    root: string,
+    relPath: string,
+    content: Buffer,
+    mode?: number,
+  ): Promise<void>;
+  /** Create a regular file under a name that must not exist yet, with no
+   *  size limit of the helper's request envelope: FsExecError "exists" when
+   *  the name is taken (also by something that appears meanwhile); an
+   *  existing entry is never replaced. Every writer that puts new content
+   *  where a file was (audit item R6) uses this after moving the old file to
+   *  the Trash. Brokered: the helper's exclusive `create`, as the person.
+   *  Legacy: see LegacyFsExecutor.createExclusive. */
+  createExclusive(
+    root: string,
+    relPath: string,
+    content: Buffer,
+    mode?: number,
+  ): Promise<void>;
   /** Inspect one entry without following a final symlink. */
   identity(root: string, relPath: string): Promise<FsIdentity>;
   mkdir(root: string, relPath: string, mode?: number): Promise<void>;
@@ -178,6 +206,25 @@ const LOCAL_FS_HELPER = join(
   "deckterm-fs-helper",
 );
 
+/** The environment of the file helper run WITHOUT the broker: the service's
+ *  own, minus the two variables by which only the broker hands the helper its
+ *  resolution of a granted folder (DECKTERM_FS_ROOT_GIVEN and
+ *  DECKTERM_FS_ROOT_REAL, slice I14). Run this way the helper never follows a
+ *  link on a root's path, whatever the service's environment holds. */
+export function localHelperEnv(
+  env: Record<string, string | undefined>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (value === undefined) continue;
+    if (name === "DECKTERM_FS_ROOT_GIVEN" || name === "DECKTERM_FS_ROOT_REAL") {
+      continue;
+    }
+    out[name] = value;
+  }
+  return out;
+}
+
 /** Run the fd-contained helper directly as the service uid. This is used only
  * for operations whose legacy node:fs equivalent cannot provide an atomic
  * no-replace/CAS contract. It does not cross an OS privilege boundary. */
@@ -190,6 +237,7 @@ async function callLocalHelper(
       stdin: Buffer.from(JSON.stringify(req), "utf8"),
       stdout: "pipe",
       stderr: "pipe",
+      env: localHelperEnv(process.env),
     });
   } catch (err) {
     throw new FsExecError("io_error", `cannot start fs helper: ${String(err)}`);
@@ -287,8 +335,11 @@ export function matchGrantedRootCandidates(
 // cap ⇒ FsExecError("isolation_busy") → 429 at the route. Legacy has no cap.
 // ---------------------------------------------------------------------------
 
-const PER_UID_CAP = Number(process.env.DECKTERM_ISOLATION_PER_UID_CAP || "8");
-const GLOBAL_CAP = Number(process.env.DECKTERM_ISOLATION_GLOBAL_CAP || "64");
+// Checked settings (backend/settings-check.ts): a value that is not a number
+// refuses the start, and the reader never returns NaN, which would have made
+// `inflight >= cap` false and removed the cap.
+const PER_UID_CAP = numberSettingOrDefault(process.env, "DECKTERM_ISOLATION_PER_UID_CAP");
+const GLOBAL_CAP = numberSettingOrDefault(process.env, "DECKTERM_ISOLATION_GLOBAL_CAP");
 const perUidInflight = new Map<number, number>();
 let globalInflight = 0;
 
@@ -427,13 +478,59 @@ class LegacyFsExecutor implements FsExecutor {
       throw err;
     }
   }
-  async create(root: string, relPath: string, content: Buffer): Promise<void> {
+  async create(
+    root: string,
+    relPath: string,
+    content: Buffer,
+    mode?: number,
+  ): Promise<void> {
     await callLocalHelper({
       op: "create",
       root,
       path: relPath,
       contentB64: content.toString("base64"),
+      ...(mode === undefined ? {} : { mode }),
     });
+  }
+  /** Legacy (one service account): the same confinement as `write` above,
+   *  that is the path the route resolved inside a granted root (realpath of
+   *  the root and of the target's folder), then plain path operations; no
+   *  descriptor walk (security model §8.2). The content goes to a private
+   *  temporary file opened exclusively beside the target; its mode is set
+   *  through the open descriptor; link() publishes it under the name, which
+   *  never replaces anything; the temporary name is removed on every path,
+   *  and only when this call created it. */
+  async createExclusive(
+    root: string,
+    relPath: string,
+    content: Buffer,
+    mode?: number,
+  ): Promise<void> {
+    const target = this.abs(root, relPath);
+    const tmp = join(
+      dirname(target),
+      `.deckterm-create-${process.pid}-${Math.random().toString(36).slice(2)}`,
+    );
+    let created = false;
+    try {
+      const handle = await open(tmp, "wx", 0o600);
+      created = true;
+      try {
+        await handle.writeFile(content);
+        await handle.chmod(mode ?? 0o666 & ~process.umask());
+      } finally {
+        await handle.close();
+      }
+      try {
+        await link(tmp, target);
+      } catch (err) {
+        if ((err as { code?: string })?.code === "EEXIST")
+          throw new FsExecError("exists", "a file with that name already exists");
+        throw err;
+      }
+    } finally {
+      if (created) await rm(tmp, { force: true }).catch(() => {});
+    }
   }
   async identity(root: string, relPath: string): Promise<FsIdentity> {
     return identityFromResponse(
@@ -537,6 +634,14 @@ class BrokeredFsExecutor implements FsExecutor {
         },
         this.env,
       );
+      if (res.code !== 0 && brokerRefusedUntrustedLink(res.stderr)) {
+        // The broker refused the granted folder: a link on its path that
+        // another account could change (slice I14, fix round 1). Nothing ran.
+        throw new FsExecError(
+          "cwd_link_untrusted",
+          BROKER_LINK_UNTRUSTED_MESSAGE,
+        );
+      }
       if (res.code !== 0) {
         // Non-zero broker exit = a broker/validation refusal or transient failure,
         // never a helper response. Surface as broker_unavailable (→ 503 at route).
@@ -596,13 +701,27 @@ class BrokeredFsExecutor implements FsExecutor {
       expectedMode: expectedMode ?? null,
     });
   }
-  async create(root: string, relPath: string, content: Buffer): Promise<void> {
+  async create(
+    root: string,
+    relPath: string,
+    content: Buffer,
+    mode?: number,
+  ): Promise<void> {
     await this.call(root, {
       op: "create",
       root,
       path: relPath,
       contentB64: content.toString("base64"),
+      ...(mode === undefined ? {} : { mode }),
     });
+  }
+  async createExclusive(
+    root: string,
+    relPath: string,
+    content: Buffer,
+    mode?: number,
+  ): Promise<void> {
+    await this.create(root, relPath, content, mode);
   }
   async identity(root: string, relPath: string): Promise<FsIdentity> {
     return identityFromResponse(

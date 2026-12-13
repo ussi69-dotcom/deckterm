@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -18,6 +18,7 @@ import {
   statOperatorEntry,
   type OperatorConfig,
   type OperatorDiscoveryDeps,
+  type OperatorInfo,
 } from "./services/operator-sessions";
 import { parseProcessTable } from "./services/runtime-sync-cache";
 
@@ -296,6 +297,47 @@ describe("discovery", () => {
     ]);
   });
 
+  test("a pane list or process table that gives no answer is unreadable, not gone", async () => {
+    const deps = fakeDeps({
+      entries: {
+        "op-a": { isSocket: true, uid: 7 },
+        "op-mute": { isSocket: true, uid: 7 },
+        "op-stale": { isSocket: true, uid: 7 },
+      },
+      panes: { a: "1\t100\t1794692428\t/home/u/proj\ta" },
+      screens: { a: "… WORK …" },
+    });
+    const run = deps.run;
+    deps.run = async (argv) =>
+      argv.includes("=mute:") ? { ok: false, stdout: "", unanswered: true } : run(argv);
+    deps.processSnapshot = async () => {
+      throw new Error("ps could not run");
+    };
+    const list = await discoverOperators(deps);
+    // A non-zero exit (op-stale) is tmux's answer: dropped, as before.
+    expect(list.map((o) => o.name)).toEqual(["a", "mute"]);
+    expect(list[0]).toMatchObject({ name: "a", cwd: "/home/u/proj", agentName: null, unreadable: true });
+    expect(list[1]).toEqual({
+      name: "mute",
+      cwd: "",
+      agentName: null,
+      agentStatus: null,
+      agentStatusRule: null,
+      agentRulesVersion: null,
+      lastActivityAt: 0,
+      unreadable: true,
+    });
+  });
+
+  test("a command killed at its time limit or unable to start gives no answer", async () => {
+    const slow = await runOperatorArgv(["/bin/sleep", "5"], { timeoutMs: 50 });
+    expect(slow).toEqual({ ok: false, stdout: "", unanswered: true });
+    const missing = await runOperatorArgv(["/nonexistent/deckterm-no-such-binary"]);
+    expect(missing).toEqual({ ok: false, stdout: "", unanswered: true });
+    // A command that exits non-zero on its own did answer.
+    expect(await runOperatorArgv(["/bin/false"])).toEqual({ ok: false, stdout: "" });
+  });
+
   test("the cache shares one discovery and expires", async () => {
     let runs = 0;
     let clock = 0;
@@ -424,4 +466,105 @@ describeTmux("real tmux: list, attach by argv, close = detach", () => {
     await tmux(opSock, "kill-server");
     expect(await discoverOperators(deps)).toEqual([]);
   }, 20_000);
+});
+
+// Audit R8: a tmux client hands its output to its server, so while that
+// server is stopped the output never closes, even after the client is killed.
+// The stand-ins below leave a child holding the output open the same way.
+describe("an operator server that never closes the output", () => {
+  let dir = "";
+  const stuckKilled = () => join(dir, "stuck-killed");
+  const stuckExited = () => join(dir, "stuck-exited");
+
+  beforeAll(async () => {
+    dir = await mkdtemp("/tmp/dt-op-stuck-");
+    const keepOpen = 'sleep 10 &\necho $! >> "$(dirname "$0")/children"\n';
+    await writeFile(stuckKilled(), `#!/bin/sh\n${keepOpen}exec sleep 10\n`, { mode: 0o755 });
+    await writeFile(stuckExited(), `#!/bin/sh\n${keepOpen}echo partial\nexit 0\n`, { mode: 0o755 });
+  });
+
+  afterAll(async () => {
+    if (!dir) return;
+    const pids = existsSync(join(dir, "children"))
+      ? (await Bun.file(join(dir, "children")).text()).split("\n")
+      : [];
+    for (const pid of pids) {
+      const n = Number.parseInt(pid, 10);
+      if (n > 0) {
+        try {
+          process.kill(n, "SIGKILL");
+        } catch {
+          // already gone
+        }
+      }
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  test("the probe answers within its limit, killed or exited", async () => {
+    let started = Date.now();
+    expect(await runOperatorArgv([stuckKilled()], { timeoutMs: 200 })).toEqual({
+      ok: false,
+      stdout: "",
+      unanswered: true,
+    });
+    expect(Date.now() - started).toBeLessThan(1500);
+
+    // Exits on its own, but its output never ends: no answer either.
+    started = Date.now();
+    expect(await runOperatorArgv([stuckExited()], { timeoutMs: 200 })).toEqual({
+      ok: false,
+      stdout: "",
+      unanswered: true,
+    });
+    expect(Date.now() - started).toBeLessThan(1500);
+  });
+
+  test("the operator list answers within the probe's limit", async () => {
+    const deps = fakeDeps({
+      config: { dir: "/s", tmuxBin: stuckKilled(), uid: 7 },
+      entries: { "op-stuck": { isSocket: true, uid: 7 } },
+    });
+    deps.run = (argv) => runOperatorArgv(argv, { timeoutMs: 200 });
+    const cache = createOperatorDiscoveryCache(() => discoverOperators(deps));
+    const started = Date.now();
+    const list = await cache.get();
+    expect(Date.now() - started).toBeLessThan(1500);
+    expect(list).toEqual([
+      {
+        name: "stuck",
+        cwd: "",
+        agentName: null,
+        agentStatus: null,
+        agentStatusRule: null,
+        agentRulesVersion: null,
+        lastActivityAt: 0,
+        unreadable: true,
+      },
+    ]);
+  });
+
+  test("a later call is not handed a request older than the age limit", async () => {
+    let clock = 0;
+    let runs = 0;
+    const cache = createOperatorDiscoveryCache(
+      () => {
+        runs += 1;
+        // The first discovery never settles; the second answers.
+        return runs === 1 ? new Promise<OperatorInfo[]>(() => {}) : Promise.resolve([]);
+      },
+      { ttlMs: 3000, maxInFlightMs: 10_000, now: () => clock },
+    );
+    void cache.get();
+    clock = 5_000;
+    void cache.get();
+    expect(runs).toBe(1);
+    clock = 10_000;
+    expect(await cache.get()).toEqual([]);
+    expect(runs).toBe(2);
+    // The answer is shared as usual.
+    clock = 11_000;
+    await cache.get();
+    expect(runs).toBe(2);
+  });
 });

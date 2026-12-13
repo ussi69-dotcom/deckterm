@@ -174,9 +174,12 @@ function isNotRepositoryStatus(data) {
 // The remote/stash actions shown in the Git panel header (inline when there
 // is room, otherwise in the overflow menu). `icon` is a lucide name; `glyph`
 // is the text fallback rendered inside the <i> until lucide replaces it.
-function gitSyncActions(sync) {
+// `networkUnavailable`: the plain sentence when network git (pull, push,
+// fetch) does not work in this mode (per-user isolation, plan slice I12);
+// those three are then disabled with the sentence as their hint.
+function gitSyncActions(sync, { networkUnavailable = "" } = {}) {
   const upstream = sync?.upstream || null;
-  return [
+  const actions = [
     {
       op: "pull",
       label: "Pull",
@@ -210,6 +213,12 @@ function gitSyncActions(sync) {
       disabled: false,
     },
   ];
+  if (!networkUnavailable) return actions;
+  return actions.map((action) =>
+    action.op === "stash"
+      ? action
+      : { ...action, disabled: true, title: networkUnavailable },
+  );
 }
 
 // Markup for the "current folder is not a git repository" state shared by the
@@ -285,6 +294,151 @@ function compactFolders(node) {
   node.folders = next;
 }
 
+// The file path of an entry that /api/git/status listed. git prints status
+// paths from the repository's top folder (the answer's `root`), wherever the
+// panel's folder is, so the path is joined to that top folder. Without a
+// root (an older answer, or one gitStatusRoot() refused), or when the panel's
+// folder does not lie inside the root as spelled (a link in the path), the
+// path is joined to the panel's folder as before.
+function gitStatusFilePath(panelCwd, statusPath, root) {
+  const strip = (p) => (p.length > 1 && p.endsWith("/") ? p.slice(0, -1) : p);
+  const cwd = strip(typeof panelCwd === "string" ? panelCwd : "");
+  const top = typeof root === "string" && root.startsWith("/") ? strip(root) : "";
+  const base =
+    top && (cwd === top || cwd.startsWith(top === "/" ? "/" : `${top}/`))
+      ? top
+      : cwd;
+  return `${base === "/" ? "" : base}/${statusPath}`;
+}
+
+// The repository's top folder a status answer offers for gitStatusFilePath():
+// its `root`, only when the server says that folder lies inside the granted
+// root (`rootInGrant: true`). An older server sends `root` without the flag
+// and does not run git from the top folder, so the page keeps joining to its
+// own folder then, and whenever the flag is not true.
+function gitStatusRoot(status) {
+  if (!status || typeof status.root !== "string" || !status.root) return null;
+  if (status.rootInGrant !== true) return null;
+  return status.root;
+}
+
+// The top folder git named in a status answer, the folder its status paths
+// are relative to: the answer's `root` whether or not the panel's path calls
+// may start there (`rootInGrant` true or false). A file's place is built from
+// it and the file routes decide: a file inside the granted folder opens, one
+// outside gets their explained refusal. An older answer without the flag
+// gives null, so the page keeps its old join there.
+function gitStatusTop(status) {
+  if (!status || typeof status.root !== "string") return null;
+  if (!status.root.startsWith("/")) return null;
+  if (typeof status.rootInGrant !== "boolean") return null;
+  return status.root;
+}
+
+// The file path of a status path: always joined to the top folder git named
+// (gitStatusTop), never to the panel's folder when the two differ. Only when
+// no top folder is known is the path joined to the panel's folder as before.
+function gitTopFilePath(panelCwd, statusPath, top) {
+  if (typeof top !== "string" || !top.startsWith("/")) {
+    return gitStatusFilePath(panelCwd, statusPath, null);
+  }
+  const base = top.length > 1 && top.endsWith("/") ? top.slice(0, -1) : top;
+  return `${base === "/" ? "" : base}/${statusPath}`;
+}
+
+// A file's path as the file history asks for it: relative to the top folder
+// git named, as status paths are, because the server starts the history call
+// in that folder (the same decision as the panel's path calls). null when the
+// file is not inside that folder. Without a known top folder the path is
+// relative to the panel's folder as before.
+function gitTopRelPath(absPath, panelCwd, top) {
+  if (typeof absPath !== "string" || !absPath) return null;
+  const from =
+    typeof top === "string" && top.startsWith("/")
+      ? top
+      : typeof panelCwd === "string"
+        ? panelCwd
+        : "";
+  const base = from.length > 1 && from.endsWith("/") ? from.slice(0, -1) : from;
+  if (!base) return null;
+  const prefix = base === "/" ? "/" : `${base}/`;
+  if (!absPath.startsWith(prefix) || absPath.length === prefix.length) {
+    return null;
+  }
+  return absPath.slice(prefix.length);
+}
+
+// What the page says when the status answer could not tell where git's paths
+// belong (`rootUnknown`): one sentence, for a toast after an action and in
+// place for the file history.
+const GIT_TOP_UNKNOWN_NOTICE =
+  "Git is busy or did not answer in time, so DeckTerm cannot tell where this file is; try again in a moment.";
+
+// True when a status answer says the server could not tell where the panel's
+// path calls belong (git or the root helper busy, a call killed at its time
+// limit, git not started). Then `root` is null, and the page must not build
+// a file's place from the panel's folder either.
+function gitStatusRootUnknown(status) {
+  return !!status && status.rootUnknown === true;
+}
+
+// What the file history of the editor file `absPath` may ask for, given what
+// the Git panel knows about the status of its folder `panelCwd`
+// (`info`: { known, rootUnknown, top }):
+// - { state: "loading" }: no status for this folder yet, so no request (a
+//   path named from the panel's folder would be read from the top folder);
+// - { state: "busy" }: the status could not tell the top folder;
+// - { state: "path", path }: the file named from the top folder git named
+//   (gitTopRelPath), or from the panel's folder where the status names no top
+//   folder (not a repository, as before); path null when no file is open or
+//   it lies outside that folder.
+function gitHistoryTarget(absPath, panelCwd, info) {
+  if (typeof absPath !== "string" || !absPath) {
+    return { state: "path", path: null };
+  }
+  if (!info || info.known !== true) return { state: "loading" };
+  if (info.rootUnknown === true) return { state: "busy" };
+  return { state: "path", path: gitTopRelPath(absPath, panelCwd, info.top) };
+}
+
+// The top folder the page's status named (the status answer's `root`, as the
+// server spelled it: GitManager's state.root, read through gitStatusTop()).
+// Each action reads it once when it starts, in the same step as it takes the
+// path, and never again after a wait (a status that arrives meanwhile would
+// pair an old path with a new top folder). It is sent back with every Git panel path call (stage, unstage, discard, the
+// diff and the history of a path, the resolve's stage step) as `gitTop`. The
+// server refuses the call (`git_top_changed`) when the repository under the
+// folder changed since that status, so a path listed by the old one never
+// reaches another file. No top folder known: nothing is sent, and the server
+// behaves as before.
+function gitTopBody(top) {
+  return typeof top === "string" && top.startsWith("/") ? { gitTop: top } : {};
+}
+
+// The same for a path call sent as a query (the diff and the history of a
+// path): sets `gitTop` on the URLSearchParams when a top folder is known.
+function withGitTopParam(params, top) {
+  if (typeof top === "string" && top.startsWith("/")) params.set("gitTop", top);
+  return params;
+}
+
+// True when the server refused a path call because the repository under the
+// folder changed since the list was made: the page shows the server's
+// message (formatGitError) and refreshes its status.
+function isGitTopChanged(data) {
+  return !!data && typeof data === "object" && data.reason === "git_top_changed";
+}
+
+// Shows GIT_TOP_UNKNOWN_NOTICE through the shared toast service.
+function notifyGitTopUnknown() {
+  if (typeof window === "undefined") return;
+  window.ToastService?.show?.({
+    key: "git-top-unknown",
+    kind: "warning",
+    title: GIT_TOP_UNKNOWN_NOTICE,
+  });
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     statusLetter,
@@ -299,6 +453,18 @@ if (typeof module !== "undefined" && module.exports) {
     buildFileTree,
     notRepositoryStateHtml,
     statusWord,
+    gitStatusFilePath,
+    gitStatusRoot,
+    gitStatusTop,
+    gitTopFilePath,
+    gitTopRelPath,
+    GIT_TOP_UNKNOWN_NOTICE,
+    gitStatusRootUnknown,
+    gitHistoryTarget,
+    notifyGitTopUnknown,
+    gitTopBody,
+    withGitTopParam,
+    isGitTopChanged,
   };
 }
 
@@ -315,4 +481,16 @@ if (typeof exports !== "undefined") {
   exports.buildFileTree = buildFileTree;
   exports.notRepositoryStateHtml = notRepositoryStateHtml;
   exports.statusWord = statusWord;
+  exports.gitStatusFilePath = gitStatusFilePath;
+  exports.gitStatusRoot = gitStatusRoot;
+  exports.gitStatusTop = gitStatusTop;
+  exports.gitTopFilePath = gitTopFilePath;
+  exports.gitTopRelPath = gitTopRelPath;
+  exports.GIT_TOP_UNKNOWN_NOTICE = GIT_TOP_UNKNOWN_NOTICE;
+  exports.gitStatusRootUnknown = gitStatusRootUnknown;
+  exports.gitHistoryTarget = gitHistoryTarget;
+  exports.notifyGitTopUnknown = notifyGitTopUnknown;
+  exports.gitTopBody = gitTopBody;
+  exports.withGitTopParam = withGitTopParam;
+  exports.isGitTopChanged = isGitTopChanged;
 }

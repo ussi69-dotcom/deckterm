@@ -26,8 +26,14 @@ export const OPERATOR_NAME_RE = /^[a-z0-9][a-z0-9-]{0,40}$/;
 export const OPERATOR_SOCKET_PREFIX = "op-";
 /** One discovery is shared by every poll of every actor for this long. */
 export const OPERATOR_DISCOVERY_TTL_MS = 3_000;
-/** Per tmux call; a wedged operator server must not stall a poll. */
+/**
+ * Per tmux call, and again for its output after it exits; a wedged operator
+ * server must not stall a poll (runOperatorArgv never waits for the output
+ * of a killed client to close).
+ */
 export const OPERATOR_TMUX_TIMEOUT_MS = 2_000;
+/** A discovery still running after this long is not handed to a later poll. */
+export const OPERATOR_DISCOVERY_MAX_IN_FLIGHT_MS = 10_000;
 /** At most this many sockets are probed per discovery. */
 export const OPERATOR_MAX_CANDIDATES = 64;
 
@@ -211,9 +217,26 @@ export type OperatorInfo = {
   agentStatusRule: string | null;
   agentRulesVersion: string | null;
   lastActivityAt: number;
+  /**
+   * Set when this look could not read the operator: its pane list or the
+   * process table gave no answer (could not start, timed out). The other
+   * fields are then not a fresh observation, and a row without a pane has
+   * an empty `cwd` and is not listed. Absent on a normal read.
+   */
+  unreadable?: true;
 };
 
-export type OperatorRunResult = { ok: boolean; stdout: string };
+export type OperatorRunResult = {
+  ok: boolean;
+  stdout: string;
+  /**
+   * The command never ran to an exit of its own (could not start, was killed
+   * at the time limit, its output could not be read): no answer either way,
+   * unlike a non-zero exit, where tmux itself answered (no server, no such
+   * session).
+   */
+  unanswered?: true;
+};
 export type OperatorEntryStat = { isSocket: boolean; uid: number; mode?: number };
 
 /**
@@ -285,7 +308,15 @@ export async function probeOperator(
   deps: Pick<OperatorDiscoveryDeps, "config" | "run">,
   name: string,
 ): Promise<OperatorPane | null> {
-  if (!isValidOperatorName(name)) return null;
+  return (await probeOperatorPane(deps, name)).pane;
+}
+
+/** probeOperator, telling "tmux gave no answer" (`unanswered`) from "not running". */
+async function probeOperatorPane(
+  deps: Pick<OperatorDiscoveryDeps, "config" | "run">,
+  name: string,
+): Promise<{ pane: OperatorPane | null; unanswered: boolean }> {
+  if (!isValidOperatorName(name)) return { pane: null, unanswered: false };
   const result = await deps.run([
     deps.config.tmuxBin,
     "-S",
@@ -296,8 +327,8 @@ export async function probeOperator(
     "-F",
     OPERATOR_PANE_FORMAT,
   ]);
-  if (!result.ok) return null;
-  return parseOperatorPanes(result.stdout);
+  if (!result.ok) return { pane: null, unanswered: Boolean(result.unanswered) };
+  return { pane: parseOperatorPanes(result.stdout), unanswered: false };
 }
 
 /**
@@ -311,14 +342,29 @@ export async function discoverOperators(
   const names = await listOperatorCandidates(deps);
   if (!names.length) return [];
   const panes = await Promise.all(
-    names.map(async (name) => ({ name, pane: await probeOperator(deps, name) })),
+    names.map(async (name) => ({ name, ...(await probeOperatorPane(deps, name)) })),
   );
+  // A socket whose server gave no answer this time: not listed, but kept as
+  // an unreadable row so a watcher does not take it for a stopped operator.
+  const unanswered: OperatorInfo[] = panes
+    .filter((entry) => entry.pane === null && entry.unanswered)
+    .map(({ name }) => ({
+      name,
+      cwd: "",
+      agentName: null,
+      agentStatus: null,
+      agentStatusRule: null,
+      agentRulesVersion: null,
+      lastActivityAt: 0,
+      unreadable: true,
+    }));
   const live = panes.filter(
-    (entry): entry is { name: string; pane: OperatorPane } => entry.pane !== null,
+    (entry): entry is { name: string; pane: OperatorPane; unanswered: boolean } =>
+      entry.pane !== null,
   );
-  if (!live.length) return [];
+  if (!live.length) return unanswered;
   const snapshot = await deps.processSnapshot().catch(() => null);
-  return Promise.all(
+  const read = await Promise.all(
     live.map(async ({ name, pane }) => {
       const tree =
         snapshot && pane.pid > 0 ? collectProcessTreeArgs(snapshot, pane.pid) : [];
@@ -332,6 +378,11 @@ export async function discoverOperators(
         agentRulesVersion: null,
         lastActivityAt: pane.activityAt,
       };
+      // No process table, or one without the pane's own process (ps failed
+      // or printed nothing): whether an agent runs is unknown, not "none".
+      if (!snapshot || (pane.pid > 0 && !snapshot.argsByPid.has(pane.pid))) {
+        info.unreadable = true;
+      }
       if (!agent) return info;
       const capture = await deps.run([
         deps.config.tmuxBin,
@@ -359,28 +410,41 @@ export async function discoverOperators(
       return info;
     }),
   );
+  return [...read, ...unanswered];
 }
 
-/** One discovery at a time, its result shared for `ttlMs`. Failures are not cached. */
+/**
+ * One discovery at a time, its result shared for `ttlMs`. Failures are not
+ * cached. A discovery older than `maxInFlightMs` is left to finish on its own
+ * and a later call starts a new one, so one stuck discovery cannot hang every
+ * later poll.
+ */
 export function createOperatorDiscoveryCache(
   discover: () => Promise<OperatorInfo[]>,
-  { ttlMs = OPERATOR_DISCOVERY_TTL_MS, now = Date.now } = {},
+  {
+    ttlMs = OPERATOR_DISCOVERY_TTL_MS,
+    maxInFlightMs = OPERATOR_DISCOVERY_MAX_IN_FLIGHT_MS,
+    now = Date.now,
+  } = {},
 ) {
-  let inFlight: Promise<OperatorInfo[]> | null = null;
+  let inFlight: { at: number; promise: Promise<OperatorInfo[]> } | null = null;
   let last: { at: number; value: OperatorInfo[] } | null = null;
   return {
     get(): Promise<OperatorInfo[]> {
       if (last && now() - last.at < ttlMs) return Promise.resolve(last.value);
-      if (inFlight) return inFlight;
-      inFlight = discover()
+      if (inFlight && now() - inFlight.at < maxInFlightMs) return inFlight.promise;
+      const at = now();
+      const promise: Promise<OperatorInfo[]> = discover()
         .then((value) => {
-          last = { at: now(), value };
+          // A discovery that was given up on does not overwrite a newer one.
+          if (inFlight?.promise === promise) last = { at: now(), value };
           return value;
         })
         .finally(() => {
-          inFlight = null;
+          if (inFlight?.promise === promise) inFlight = null;
         });
-      return inFlight;
+      inFlight = { at, promise };
+      return promise;
     },
     invalidate() {
       last = null;
@@ -409,25 +473,57 @@ export async function runOperatorArgv(
       env,
     });
   } catch {
-    return { ok: false, stdout: "" };
+    return { ok: false, stdout: "", unanswered: true };
   }
+  let timedOut = false;
   const timer = setTimeout(() => {
+    timedOut = true;
     try {
       proc.kill("SIGKILL");
     } catch {
       // already gone
     }
   }, timeoutMs);
+  // A tmux client hands its output to its server, so a client killed while
+  // that server is stopped leaves the output open: read it beside the exit
+  // (as runScrollTmux does), never wait for it to close after a kill, and
+  // bound the wait after a normal exit too.
+  const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+  const chunks: Uint8Array[] = [];
+  const reading = (async () => {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return true;
+      if (value) chunks.push(value);
+    }
+  })().catch(() => false);
+  let graceTimer: ReturnType<typeof setTimeout> | null = null;
   try {
-    const [stdout, code] = await Promise.all([
-      new Response(proc.stdout as ReadableStream).text(),
-      proc.exited,
+    const code = await proc.exited;
+    clearTimeout(timer);
+    if (timedOut || code !== 0) {
+      // A non-zero exit is tmux's own answer; its output is not needed.
+      void reader.cancel().catch(() => {});
+      return timedOut
+        ? { ok: false, stdout: "", unanswered: true }
+        : { ok: false, stdout: "" };
+    }
+    const finished = await Promise.race([
+      reading,
+      new Promise<false>((resolve) => {
+        graceTimer = setTimeout(() => resolve(false), timeoutMs);
+      }),
     ]);
-    return code === 0 ? { ok: true, stdout } : { ok: false, stdout: "" };
+    if (!finished) {
+      void reader.cancel().catch(() => {});
+      return { ok: false, stdout: "", unanswered: true };
+    }
+    return { ok: true, stdout: Buffer.concat(chunks).toString("utf8") };
   } catch {
-    return { ok: false, stdout: "" };
+    return { ok: false, stdout: "", unanswered: true };
   } finally {
     clearTimeout(timer);
+    if (graceTimer) clearTimeout(graceTimer);
   }
 }
 

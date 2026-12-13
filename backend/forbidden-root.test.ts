@@ -56,7 +56,8 @@ describe("forbiddenRootDetail", () => {
     expect(out.message).toContain('"/home/bob"');
     expect(out.message).not.toContain("ALLOWED_FILE_ROOTS");
     expect(out.hint.toLowerCase()).toContain("admin");
-    expect(out.hint).toContain("Setup");
+    expect(out.hint).toContain("Settings, Users");
+    expect(out.hint).not.toMatch(/\bSetup\b/);
   });
 
   test("a missing or non-string path still explains without naming a value", () => {

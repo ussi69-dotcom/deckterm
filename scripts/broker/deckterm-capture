@@ -4,14 +4,26 @@
 # shell string so no caller-controlled string or shell metacharacter can enter.
 # The only argument is a regex-validated session id; the spool path is fixed and
 # derived here. Root-owned but runs unprivileged (the user's tmux runs it); it
-# just copies stdin to the session's append-only pipe.log.
+# copies stdin to the session's append-only (O_APPEND) pipe.log and keeps that
+# file bounded on disk (below).
 #
 # fd-safety (Codex #7): the session dir is owned by this (mapped) user and was
 # root-created by the broker; we open it with O_NOFOLLOW and openat() pipe.log
 # relative to that dir fd — never resolving the whole path component-by-
 # component through directories the user might race — and fstat both to reject
 # symlinks / non-regular / foreign-owned surprises before writing a byte.
+#
+# Bound (limits S11b, docs/plans/2026-12-12-isolated-pipe-log-bound-design.md):
+# this program is the only writer of pipe.log and the service account may only
+# read it, so it keeps the file small on disk itself. Once more than
+# TRIM_ABOVE_BYTES are allocated, everything but the newest KEEP_BYTES is freed
+# with a punched hole (fallocate PUNCH_HOLE|KEEP_SIZE) on the same descriptor
+# it checked above; nothing is opened by path again. A hole keeps the file's
+# size and every offset, and reads as zeros. The numbers are constants of this
+# root-owned file, so the person cannot change them, and the server's setting
+# DECKTERM_PIPE_LOG_MAX_MB does not apply here.
 
+import errno
 import os
 import re
 import stat
@@ -19,6 +31,95 @@ import sys
 
 CAPTURE_ROOT = "/var/lib/deckterm/capture"
 SESSION_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{7,63}$")
+
+# Free the old part once more than this is allocated on disk...
+TRIM_ABOVE_BYTES = 16 * 1024 * 1024
+# ...keeping the newest this many bytes (the server's reader skips a reader
+# further behind than this: BROKERED_PIPE_KEEP_BYTES must be equal).
+KEEP_BYTES = 8 * 1024 * 1024
+# Look at the allocation after each this many bytes copied: one fstat per MiB.
+CHECK_EVERY_BYTES = 1024 * 1024
+# Freed ranges start and end on a whole block.
+BLOCK_BYTES = 4096
+
+FALLOC_FL_KEEP_SIZE = 0x01
+FALLOC_FL_PUNCH_HOLE = 0x02
+# The file system cannot punch holes at all: stop trying.
+_UNSUPPORTED = (errno.EOPNOTSUPP, errno.ENOSYS)
+
+_libc_fallocate = None
+
+
+def _fallocate(fd, flags, offset, length):
+    """fallocate(2) on an open descriptor; Python's os module has no wrapper
+    that takes these flags. Raises OSError with the call's errno."""
+    global _libc_fallocate
+    # Loaded on first use only: a Python without ctypes or a C library
+    # without fallocate is a machine that cannot punch, never a failed copy.
+    try:
+        import ctypes
+        if _libc_fallocate is None:
+            libc = ctypes.CDLL(None, use_errno=True)
+            fn = getattr(libc, "fallocate64", None) or libc.fallocate
+            fn.argtypes = [ctypes.c_int, ctypes.c_int,
+                           ctypes.c_longlong, ctypes.c_longlong]
+            fn.restype = ctypes.c_int
+            _libc_fallocate = fn
+    except (ImportError, OSError, AttributeError) as exc:
+        raise OSError(errno.ENOSYS, "fallocate is not available: %s" % exc)
+    if _libc_fallocate(fd, flags, offset, length) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+class _Bound(object):
+    """Keeps one open pipe.log at most about TRIM_ABOVE_BYTES on disk."""
+
+    def __init__(self, fd):
+        self.fd = fd
+        self.freed_to = 0
+        self.since_check = 0
+        self.enabled = True
+        self.said = False
+
+    def _say(self, msg):
+        # Once per process: tmux normally discards this, a test reads it.
+        if not self.said:
+            self.said = True
+            sys.stderr.write("deckterm-capture: %s\n" % msg)
+
+    def copied(self, n):
+        self.since_check += n
+        if not self.enabled or self.since_check < CHECK_EVERY_BYTES:
+            return
+        self.since_check = 0
+        try:
+            self._check()
+        except Exception as exc:  # the bound must never stop the copy
+            self.enabled = False
+            self._say("the log is not bounded (%s)" % exc)
+
+    def _check(self):
+        st = os.fstat(self.fd)
+        if st.st_blocks * 512 <= TRIM_ABOVE_BYTES:
+            return
+        end = (st.st_size - KEEP_BYTES) // BLOCK_BYTES * BLOCK_BYTES
+        if end <= self.freed_to:
+            return
+        try:
+            _fallocate(self.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                       self.freed_to, end - self.freed_to)
+        except OSError as exc:
+            if exc.errno in _UNSUPPORTED:
+                self.enabled = False
+                self._say("this file system cannot free part of a file (%s); "
+                          "the log is not bounded" % exc)
+            else:
+                # Refused (an append-only file, say) or failed: keep copying,
+                # try again at the next check.
+                self._say("freeing the old part of the log failed (%s)" % exc)
+            return
+        self.freed_to = end
 
 
 def _fail(msg, code=1):
@@ -65,11 +166,13 @@ def main(argv):
                 return _fail("pipe.log not a regular file")
             if fst.st_uid != me:
                 return _fail("pipe.log not owned by caller")
+            bound = _Bound(fd)
             while True:
                 chunk = os.read(0, 65536)
                 if not chunk:
                     break
                 os.write(fd, chunk)
+                bound.copied(len(chunk))
         finally:
             os.close(fd)
     finally:

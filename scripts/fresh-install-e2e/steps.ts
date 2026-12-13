@@ -1,0 +1,596 @@
+/**
+ * Pure helpers and the step list of the fresh-install CI test (installer plan,
+ * slice 10: docs/plans/2026-12-12-first-run-and-installer.md). The privileged
+ * test itself is fresh-install.e2e.test.ts, started by run.sh on a throwaway
+ * GitHub-hosted Ubuntu 24.04 machine only. Everything here is pure (no disk,
+ * no network, no root), so steps.test.ts runs it in the ordinary unit run.
+ *
+ *   bun scripts/fresh-install-e2e/steps.ts --list   prints the steps and their time budgets
+ */
+
+/** The account the test creates: the guide's own example name. */
+export const SERVICE_ACCOUNT = "deckterm";
+/** The address people would open. Under .test, a name that can never resolve;
+ *  it passes the installer's refusal of example values honestly. */
+export const PUBLIC_ORIGIN = "https://deckterm.fresh-install.test";
+/** A plain PATH, as a login shell of a new Ubuntu account has it. */
+export const ACCOUNT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/** Where the test keeps its own scaffolding in the account's home (the mock
+ *  edge's certificate and the preload). The installer never writes here. */
+export const TEST_ONLY_FOLDER = ".deckterm-e2e-test-only";
+/** The drop-in that carries the test-only preload. */
+export const TEST_ONLY_DROP_IN = "deckterm.service.d/90-e2e-test-only.conf";
+
+// ── The steps, in the plan's order, with their time budgets ─────────────
+
+export type Phase = {
+  id: string;
+  /** The promise the step checks; the test is named after it. */
+  title: string;
+  /** How long it should take on a hosted runner. */
+  expectedSeconds: number;
+  /** The step's own timeout: past it the step fails with its name. */
+  limitSeconds: number;
+};
+
+/** run.sh's own preflight and the probe of a fresh account's systemd. */
+export const PREFLIGHT: Phase = {
+  id: "00",
+  title: "preflight: a fresh account's own systemd is reachable after loginctl enable-linger",
+  expectedSeconds: 10,
+  limitSeconds: 45,
+};
+
+export const PHASES: Phase[] = [
+  { id: "01", title: "the service account is created", expectedSeconds: 2, limitSeconds: 20 },
+  { id: "02", title: "Bun is installed with the documented command and the version of .bun-version", expectedSeconds: 10, limitSeconds: 60 },
+  { id: "03", title: "the commit is unpacked from git archive into the account's home", expectedSeconds: 3, limitSeconds: 20 },
+  { id: "04", title: "install.sh stops before changing anything and prints the root step", expectedSeconds: 5, limitSeconds: 45 },
+  { id: "05", title: "the printed root step runs as root, from a root-only copy", expectedSeconds: 40, limitSeconds: 150 },
+  { id: "06", title: "the account's own systemd is reachable after the root step", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "07", title: "install.sh installs and starts DeckTerm in cloudflare-access mode, and its daily backup timer runs a backup that leaves a checked archive", expectedSeconds: 85, limitSeconds: 210 },
+  { id: "08", title: "the test-only preload is added through a drop-in and the service restarts with it", expectedSeconds: 10, limitSeconds: 45 },
+  { id: "09", title: "systemd-analyze verify --user passes on the installed unit", expectedSeconds: 2, limitSeconds: 20 },
+  { id: "10", title: "KillMode of the installed unit is process", expectedSeconds: 1, limitSeconds: 10 },
+  { id: "11", title: "an unauthenticated request is refused with 401", expectedSeconds: 1, limitSeconds: 15 },
+  { id: "12", title: "an authenticated terminal request before setup is refused with 403 bootstrap_required", expectedSeconds: 1, limitSeconds: 15 },
+  { id: "13", title: "setup-token.ts --show, through a pseudo-terminal, gives a token that makes the signed-in person the owner", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "14", title: "a terminal opens and echoes over its WebSocket", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "15", title: "systemctl --user restart deckterm.service brings the service back", expectedSeconds: 8, limitSeconds: 45 },
+  { id: "16", title: "after the restart the same terminal is listed and echoes again", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "17", title: "a second install.sh reports nothing to do", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "18", title: "install.sh on a host with state it did not record refuses and changes nothing", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "19", title: "an nginx configuration without a sign-in source refuses to start with the start-up check's message", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "20", title: "the job log, the installer's output and the journal do not contain the setup token", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "21", title: "install.sh --uninstall removes the service and leaves the state folder", expectedSeconds: 5, limitSeconds: 45 },
+];
+
+/** The job's own timeout (ci.yml, plan: 20 minutes). */
+export const JOB_LIMIT_SECONDS = 20 * 60;
+/** Check-out, Bun for the test runner and its packages, the upload on failure. */
+export const JOB_OVERHEAD_SECONDS = 120;
+
+export function phase(id: string): Phase {
+  const found = PHASES.find((p) => p.id === id);
+  if (!found) throw new Error("unknown step " + id);
+  return found;
+}
+
+export function stepName(p: Phase): string {
+  return p.id + " " + p.title;
+}
+
+export function listSteps(): string[] {
+  const all = [PREFLIGHT, ...PHASES];
+  const lines = all.map(
+    (p) => p.id + "  " + String(p.expectedSeconds).padStart(3) + " s (limit " + String(p.limitSeconds).padStart(3) + " s)  " + p.title,
+  );
+  const expected = all.reduce((sum, p) => sum + p.expectedSeconds, 0);
+  const limit = all.reduce((sum, p) => sum + p.limitSeconds, 0);
+  lines.push(
+    "total: about " + Math.ceil(expected / 60) + " min expected; at most " + Math.ceil(limit / 60) +
+      " min of step limits, plus about " + JOB_OVERHEAD_SECONDS / 60 + " min of job set-up, inside the job's " + JOB_LIMIT_SECONDS / 60 + " min",
+  );
+  return lines;
+}
+
+// ── Running commands as the new account ──────────────────────────────────
+
+export type Account = { name: string; uid: number; home: string };
+
+const ACCOUNT_NAME = /^[a-z_][a-z0-9_-]{0,31}$/;
+const SAFE_ENV_VALUE = /^[^\0\n\r]*$/;
+
+/**
+ * The argument list that runs `argv` as the account, through sudo, with a
+ * clean environment. A brand-new account has no login session, so its own
+ * systemd (systemctl --user, journalctl --user) is reached through the
+ * runtime folder that lingering creates: XDG_RUNTIME_DIR=/run/user/<uid>,
+ * where systemctl finds the bus. That variable is what a login over SSH would
+ * set; nothing else is added.
+ */
+export function accountArgv(
+  account: Account,
+  argv: string[],
+  opts: { cwd?: string; env?: Record<string, string> } = {},
+): string[] {
+  if (!ACCOUNT_NAME.test(account.name) || account.name === "root") throw new Error("not a service account name");
+  if (!Number.isInteger(account.uid) || account.uid <= 0) throw new Error("the account's uid must be a positive integer");
+  if (!account.home.startsWith("/")) throw new Error("the account's home must be an absolute path");
+  if (argv.length === 0) throw new Error("no command");
+  const env: Record<string, string> = {
+    HOME: account.home,
+    USER: account.name,
+    LOGNAME: account.name,
+    SHELL: "/bin/bash",
+    LANG: "C.UTF-8",
+    PATH: ACCOUNT_PATH,
+    XDG_RUNTIME_DIR: "/run/user/" + account.uid,
+    ...opts.env,
+  };
+  const pairs = Object.entries(env).map(([key, value]) => {
+    if (!/^[A-Z_][A-Z0-9_]*$/.test(key) || !SAFE_ENV_VALUE.test(value)) throw new Error("unsafe environment entry " + key);
+    return key + "=" + value;
+  });
+  const chdir = opts.cwd ? ["-C", opts.cwd] : [];
+  return ["sudo", "-n", "-u", account.name, "--", "env", "-i", ...chdir, ...pairs, ...argv];
+}
+
+/** The guide's Bun command, for the version in .bun-version. */
+export function documentedBunCommand(bunVersionFile: string): string {
+  const version = bunVersionFile.trim();
+  if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version)) throw new Error(".bun-version does not hold one version number");
+  return 'curl -fsSL https://bun.com/install | bash -s "bun-v' + version + '"';
+}
+
+/** The installer's options for this test: the guide's command in
+ *  cloudflare-access mode, with values made for the test. */
+export function installerArgs(values: { origin: string; team: string; aud: string }): string[] {
+  // --with-backup: step 07 also proves the daily backup timer and one backup run.
+  return ["--public-origin", values.origin, "--cf-team", values.team, "--cf-aud", values.aud, "--with-backup"];
+}
+
+/** An audience tag made for one run: letters and digits, as Access prints it. */
+export function testAudience(random: Uint8Array): string {
+  if (random.length < 12) throw new Error("need at least 12 random bytes");
+  return "freshinstall" + Array.from(random, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// ── Reading what the installer prints ─────────────────────────────────────
+
+/** The refusal lines of an installer run ("  - ..." under its refused line). */
+export function refusalLines(output: string): string[] {
+  const lines = output.split("\n").map((line) => line.replace(/\r$/, ""));
+  const at = lines.findIndex((line) => line.startsWith("DeckTerm installer: refused"));
+  if (at < 0) return [];
+  const out: string[] = [];
+  for (const line of lines.slice(at + 1)) {
+    if (!line.startsWith("  - ")) break;
+    out.push(line.slice(4));
+  }
+  return out;
+}
+
+/** The one refusal a brand-new account reached without a login session gets
+ *  before the root step: its own systemd is not running yet (lingering, which
+ *  the root step turns on, starts it). Any other refusal fails the test. */
+export const NO_USER_MANAGER_YET = /^the account's own systemd \(systemctl --user\) cannot be reached/;
+
+const ROOT_STEP_LEAD = "Copy that one script to a place only root can write, read the copy there, then run the copy:";
+const ROOT_COPY_LINE = /^sudo install -o root -g root -m 0700 (\/[A-Za-z0-9._\/-]+\/scripts\/install-root\.sh) \/root\/deckterm-install-root\.sh$/;
+const ROOT_RUN_LINE = /^sudo bash \/root\/deckterm-install-root\.sh --user ([a-z_][a-z0-9_-]{0,31})$/;
+
+/**
+ * The two command lines the installer prints for a person (without
+ * --isolation): copy the one root script to a place only root can write, then
+ * run that copy. Each line must have exactly the expected shape, so the job
+ * never runs anything else as root.
+ */
+export function printedRootStep(output: string): { lines: [string, string]; script: string; user: string } {
+  const lines = output.split("\n").map((line) => line.replace(/\r$/, ""));
+  const at = lines.findIndex((line) => line.trim() === ROOT_STEP_LEAD);
+  if (at < 0) throw new Error("the installer printed no root step for a person (the line \"" + ROOT_STEP_LEAD + "\" is missing)");
+  const copy = (lines[at + 1] ?? "").trim();
+  const run = (lines[at + 2] ?? "").trim();
+  const copyMatch = ROOT_COPY_LINE.exec(copy);
+  const runMatch = ROOT_RUN_LINE.exec(run);
+  if (!copyMatch) throw new Error("the first printed root-step line is not the expected copy into /root: " + JSON.stringify(copy));
+  if (!runMatch) throw new Error("the second printed root-step line is not the expected run of the copy: " + JSON.stringify(run));
+  return { lines: [copy, run], script: copyMatch[1]!, user: runMatch[1]! };
+}
+
+const TOKEN_LEAD = /in a terminal on this server:$/;
+const TOKEN_COMMAND = /^cd ~\/apps\/deckterm\/current && env -i HOME="\$HOME" PATH="\$PATH" ~\/\.bun\/bin\/bun --env-file="\$HOME\/apps\/deckterm\/shared\/\.env" scripts\/setup-token\.ts --show$/;
+
+/** The command the installer prints to show the setup token. */
+export function printedTokenCommand(output: string): string {
+  const lines = output.split("\n").map((line) => line.replace(/\r$/, ""));
+  const at = lines.findIndex((line) => TOKEN_LEAD.test(line.trimEnd()));
+  if (at < 0) throw new Error("the installer printed no command that shows the setup token");
+  const command = (lines[at + 1] ?? "").trim();
+  if (!TOKEN_COMMAND.test(command)) throw new Error("the printed token command has an unexpected shape: " + JSON.stringify(command));
+  return command;
+}
+
+const ANSI = /\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][A-Z0-9]/g;
+
+export function stripAnsi(text: string): string {
+  return text.replace(ANSI, "");
+}
+
+/**
+ * The token from setup-token.ts --show output, or null. The caller never
+ * prints the output: it holds the token.
+ */
+export function shownToken(output: string): string | null {
+  const match = /^[ \t]*Token:[ \t]+([A-Za-z0-9_-]{16,})[ \t]*$/m.exec(stripAnsi(output).replace(/\r/g, ""));
+  return match ? match[1]! : null;
+}
+
+// ── Looking for the token where it must not be ───────────────────────────
+
+/**
+ * Which traces of the secret a text holds: the whole value, or either half
+ * (a value cut at a line end or a column still counts). Returns names, never
+ * the value, so a failure message cannot print it.
+ */
+export function secretTraces(text: string, secret: string): string[] {
+  if (secret.length < 16) throw new Error("the secret is too short to look for");
+  const found: string[] = [];
+  if (text.includes(secret)) found.push("the whole token");
+  if (secret.length >= 32) {
+    const half = Math.floor(secret.length / 2);
+    if (text.includes(secret.slice(0, half))) found.push("the first half of the token");
+    if (text.includes(secret.slice(half))) found.push("the second half of the token");
+  }
+  return found;
+}
+
+/** The text with every trace of the secret replaced, for diagnostics. */
+export function redact(text: string, secret: string | null): string {
+  if (!secret || secret.length < 16) return text;
+  const half = Math.floor(secret.length / 2);
+  let out = text.split(secret).join("[setup token]");
+  if (secret.length >= 32) {
+    out = out.split(secret.slice(0, half)).join("[setup token]").split(secret.slice(half)).join("[setup token]");
+  }
+  return out;
+}
+
+/**
+ * The text of every entry of `journalctl -o json`. journald stores a message
+ * with control characters (a terminal's colours, for example) as an array of
+ * bytes instead of a string, so a scan of the raw JSON alone would miss
+ * text inside such a message. A line that is not JSON is kept as it is: the
+ * scan never drops anything.
+ */
+export function journalMessages(jsonLines: string): string[] {
+  const out: string[] = [];
+  for (const line of jsonLines.split("\n")) {
+    if (!line.trim()) continue;
+    let entry: unknown;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      out.push(line);
+      continue;
+    }
+    if (!entry || typeof entry !== "object") {
+      out.push(line);
+      continue;
+    }
+    for (const value of Object.values(entry as Record<string, unknown>)) {
+      if (typeof value === "string") out.push(value);
+      else if (Array.isArray(value) && value.every((b) => Number.isInteger(b) && b >= 0 && b <= 255)) {
+        out.push(new TextDecoder().decode(new Uint8Array(value as number[])));
+      }
+    }
+  }
+  return out;
+}
+
+// ── The test-only drop-in ─────────────────────────────────────────────────
+
+const DROP_IN_VALUE = /^[A-Za-z0-9._:\/=-]+$/;
+
+/**
+ * TEST SCAFFOLDING: the drop-in the job writes after the install so the
+ * service sends its one Cloudflare key fetch to the job's mock edge. It is
+ * never part of the installer or a release. BUN_OPTIONS reaches the Bun that
+ * "bun run start" starts, and --preload= must be one word: Bun 1.3.5 ignores
+ * the start command when the path follows after a space.
+ */
+export function testOnlyDropIn(values: { preloadPath: string; caCertPath: string; jwksFrom: string; jwksTo: string }): string {
+  for (const [name, value] of Object.entries(values)) {
+    if (!DROP_IN_VALUE.test(value)) throw new Error(name + " has a character a drop-in would read differently");
+  }
+  if (!values.preloadPath.startsWith("/") || !values.caCertPath.startsWith("/")) throw new Error("drop-in paths must be absolute");
+  return [
+    "# TEST SCAFFOLDING, written by the fresh-install CI job (scripts/fresh-install-e2e),",
+    "# never by the installer or a release. It sends the Cloudflare Access key fetch",
+    "# to the job's local mock edge and trusts that edge's one-run certificate.",
+    "[Service]",
+    "Environment=BUN_OPTIONS=--preload=" + values.preloadPath,
+    "Environment=NODE_EXTRA_CA_CERTS=" + values.caCertPath,
+    "Environment=DECKTERM_E2E_JWKS_FROM=" + values.jwksFrom,
+    "Environment=DECKTERM_E2E_JWKS_TO=" + values.jwksTo,
+    "",
+  ].join("\n");
+}
+
+// ── Talking to a terminal ─────────────────────────────────────────────────
+
+/** A command whose output differs from its typed text, so the echo of the
+ *  typed line never counts as the answer. */
+export function echoProbe(tag: string): { command: string; expected: string } {
+  if (!/^[a-z0-9]{1,20}$/.test(tag)) throw new Error("tag must be lower-case letters and digits");
+  return { command: "echo fresh-install-" + tag + "-$((6*7))", expected: "fresh-install-" + tag + "-42" };
+}
+
+/** The terminal text in one WebSocket frame: raw output is kept, JSON control
+ *  frames (pong, exit, state) are dropped, output events are unwrapped. */
+export function frameText(data: unknown): string {
+  let text: string;
+  if (typeof data === "string") text = data;
+  else if (data instanceof ArrayBuffer) text = new TextDecoder().decode(data);
+  else if (ArrayBuffer.isView(data)) text = new TextDecoder().decode(data as ArrayBufferView);
+  else return "";
+  if (text.trimStart().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed.type === "string") {
+        return parsed.type === "terminal_event" && parsed.kind === "output" ? String(parsed.data ?? "") : "";
+      }
+    } catch {
+      // not JSON: raw output
+    }
+  }
+  return text;
+}
+
+// ── The company sign-in pass (installer slice 15) ─────────────────────────
+//
+// A second CI job (fresh-install-signin) installs on its own clean machine
+// with the installer's company sign-in profile (--entra-*), against a
+// stand-in for Microsoft Entra ID that runs inside the test process: the
+// in-process test issuer of backend/oidc-test-issuer.ts, the same one
+// scripts/oidc-dev-issuer.ts puts behind a port, here pretending to live at
+// https://login.microsoftonline.com. The service reaches it through a
+// test-only preload (entra-redirect-preload.ts) that sends exactly that
+// address to 127.0.0.1; the test itself plays the browser.
+
+/** Where Entra lives; the stand-in pretends to be it. */
+export const ENTRA_ORIGIN = "https://login.microsoftonline.com";
+/** The key and certificate folder of the install guide (8.3). */
+export const SIGN_IN_FILES_FOLDER = ".config/deckterm";
+export const SIGN_IN_KEY_FILE = "deckterm-oidc-key.pem";
+export const SIGN_IN_CERT_FILE = "deckterm-oidc-cert.pem";
+/** The drop-in that carries the sign-in pass's test-only preload. */
+export const SIGNIN_TEST_ONLY_DROP_IN = "deckterm.service.d/90-e2e-signin-test-only.conf";
+
+/** The sign-in pass's own steps (its job runs PREFLIGHT first, from run.sh). */
+export const SIGNIN_PHASES: Phase[] = [
+  { id: "S01", title: "the service account is created", expectedSeconds: 2, limitSeconds: 20 },
+  { id: "S02", title: "Bun is installed with the documented command and the version of .bun-version", expectedSeconds: 10, limitSeconds: 60 },
+  { id: "S03", title: "the commit is unpacked from git archive into the account's home", expectedSeconds: 3, limitSeconds: 20 },
+  { id: "S04", title: "the sign-in key and certificate are made as the account with the guide's openssl command", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "S05", title: "install.sh with company sign-in stops before changing anything and prints the root step", expectedSeconds: 5, limitSeconds: 45 },
+  { id: "S06", title: "the printed root step runs as root, from a root-only copy", expectedSeconds: 40, limitSeconds: 150 },
+  { id: "S07", title: "the account's own systemd is reachable after the root step", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "S08", title: "an install with a missing key file refuses with the installer's message and changes nothing", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "S09", title: "an install with a key file of another owner, or readable by its group, refuses and changes nothing", expectedSeconds: 6, limitSeconds: 45 },
+  { id: "S10", title: "install.sh installs and starts DeckTerm with company sign-in on", expectedSeconds: 70, limitSeconds: 180 },
+  { id: "S11", title: "the settings file switches company sign-in on, and no key material is in it, in install.json or in the installer's output", expectedSeconds: 2, limitSeconds: 15 },
+  { id: "S12", title: "/api/health gives a caller without a session only the short answer", expectedSeconds: 1, limitSeconds: 15 },
+  { id: "S13", title: "without a session an API request is 401 and a page is sent to /auth/login", expectedSeconds: 1, limitSeconds: 15 },
+  { id: "S14", title: "the test-only preload that sends Entra's address to the stand-in is added through a drop-in and the service restarts with it", expectedSeconds: 10, limitSeconds: 45 },
+  { id: "S15", title: "/auth/login sends the browser to the configured issuer", expectedSeconds: 2, limitSeconds: 20 },
+  { id: "S16", title: "the first person signs in at the stand-in issuer and comes back with a session that waits for setup", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "S17", title: "the setup token from setup-token.ts --show makes the signed-in person the owner", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "S18", title: "a terminal opens and echoes over its WebSocket with the owner's session", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "S19", title: "a second install.sh with the same options reports nothing to do", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "S20", title: "the job log, the installer's output and the journal hold neither the setup token nor the private key", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "S21", title: "install.sh --uninstall removes the service and keeps the state folder, the settings file and the key files", expectedSeconds: 5, limitSeconds: 45 },
+];
+
+export function signinPhase(id: string): Phase {
+  const found = SIGNIN_PHASES.find((p) => p.id === id);
+  if (!found) throw new Error("unknown sign-in step " + id);
+  return found;
+}
+
+export function listSigninSteps(): string[] {
+  const all = [PREFLIGHT, ...SIGNIN_PHASES];
+  const lines = all.map(
+    (p) => p.id.padEnd(3) + " " + String(p.expectedSeconds).padStart(3) + " s (limit " + String(p.limitSeconds).padStart(3) + " s)  " + p.title,
+  );
+  const expected = all.reduce((sum, p) => sum + p.expectedSeconds, 0);
+  const limit = all.reduce((sum, p) => sum + p.limitSeconds, 0);
+  lines.push(
+    "company sign-in pass (job fresh-install-signin): about " + Math.ceil(expected / 60) + " min expected; at most " + Math.ceil(limit / 60) +
+      " min of step limits, plus about " + JOB_OVERHEAD_SECONDS / 60 + " min of job set-up, inside the job's " + JOB_LIMIT_SECONDS / 60 + " min",
+  );
+  return lines;
+}
+
+/** The guide's commands (install guide 8.3) that make the key and the
+ *  certificate, run as the service account in its home folder. */
+export function signInKeyCommands(): string {
+  return [
+    "install -d -m 0700 ~/" + SIGN_IN_FILES_FOLDER,
+    "cd ~/" + SIGN_IN_FILES_FOLDER,
+    'openssl req -x509 -newkey rsa:3072 -noenc -days 365 -subj "/CN=DeckTerm sign-in" -keyout ' + SIGN_IN_KEY_FILE + " -out " + SIGN_IN_CERT_FILE,
+    "chmod 600 " + SIGN_IN_KEY_FILE,
+    "chmod 644 " + SIGN_IN_CERT_FILE,
+  ].join(" && ");
+}
+
+/** The installer's options for the sign-in pass: the guide's company sign-in
+ *  command (install guide 8.0), with values made for the test. */
+export function signinInstallerArgs(values: { origin: string; tenant: string; client: string; keyFile: string; certFile: string }): string[] {
+  return [
+    "--public-origin", values.origin,
+    "--entra-tenant", values.tenant,
+    "--entra-client-id", values.client,
+    "--entra-key-file", values.keyFile,
+    "--entra-cert-file", values.certFile,
+  ];
+}
+
+/**
+ * TEST SCAFFOLDING: the drop-in the sign-in job writes after the install, so
+ * the service's requests to Entra's address reach the stand-in on 127.0.0.1.
+ * Never part of the installer or a release.
+ */
+export function signinTestOnlyDropIn(values: { preloadPath: string; standIn: string }): string {
+  if (!DROP_IN_VALUE.test(values.preloadPath) || !values.preloadPath.startsWith("/")) throw new Error("preloadPath must be an absolute path a drop-in reads as it is");
+  if (!/^http:\/\/127\.0\.0\.1:[0-9]{1,5}$/.test(values.standIn)) throw new Error("the stand-in must be http://127.0.0.1:<port>");
+  return [
+    "# TEST SCAFFOLDING, written by the fresh-install-signin CI job (scripts/fresh-install-e2e),",
+    "# never by the installer or a release. It sends DeckTerm's requests to Microsoft",
+    "# Entra ID's address to the job's local stand-in issuer.",
+    "[Service]",
+    "Environment=BUN_OPTIONS=--preload=" + values.preloadPath,
+    "Environment=DECKTERM_E2E_ENTRA_TO=" + values.standIn,
+    "",
+  ].join("\n");
+}
+
+/** Where a browser goes for an address on Entra: the stand-in's own port. */
+export function viaStandIn(url: string, standIn: string): string {
+  if (!url.startsWith(ENTRA_ORIGIN + "/")) throw new Error("not an address on " + ENTRA_ORIGIN);
+  return standIn + url.slice(ENTRA_ORIGIN.length);
+}
+
+/** An address on the public origin, sent to the service's own port instead
+ *  (the test has no reverse proxy). */
+export function viaService(url: string, publicOrigin: string, base: string): string {
+  if (url !== publicOrigin && !url.startsWith(publicOrigin + "/")) throw new Error("not an address on " + publicOrigin);
+  return base + url.slice(publicOrigin.length);
+}
+
+/** Applies Set-Cookie headers to a cookie jar as a browser would: a value
+ *  sets the cookie, an empty value or Max-Age=0 removes it. Attributes are
+ *  not kept: the test sends every cookie to the one service. */
+export function applySetCookies(jar: Map<string, string>, setCookies: string[]): void {
+  for (const header of setCookies) {
+    const [pair = "", ...attributes] = header.split(";");
+    const eq = pair.indexOf("=");
+    if (eq <= 0) continue;
+    const name = pair.slice(0, eq).trim();
+    const value = pair.slice(eq + 1).trim();
+    const expired = attributes.some((a) => /^\s*max-age\s*=\s*0\s*$/i.test(a));
+    if (!value || expired) jar.delete(name);
+    else jar.set(name, value);
+  }
+}
+
+export function cookieHeader(jar: Map<string, string>): string {
+  return [...jar].map(([name, value]) => name + "=" + value).join("; ");
+}
+
+/** The private key's body lines (between its header and footer), to look
+ *  for where the key must not be. Returns lines, never prints them. */
+export function keyBodyLines(pem: string): string[] {
+  return pem
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => /^[A-Za-z0-9+/=]{40,}$/.test(line));
+}
+
+// ── The restore pass (restore R2) ──────────────────────────────────────────
+//
+// A third CI job (fresh-install-restore) proves that a backup restores on a
+// clean machine (docs/install-dedicated-server.md, "Restore on a new
+// machine"). It installs with the company sign-in profile and the daily
+// backup, makes state worth restoring, takes a backup, loses the machine
+// (uninstall, then the deploy folder, the state folder and the key folder
+// moved out of the account's reach), installs the same release again as on a
+// new machine and restores with the guide's commands. It runs on its own
+// machine because two installs do not fit the 20 minutes of the first two
+// jobs' budget; it reuses their stand-in issuer and their helpers.
+
+/** The restore job's own timeout (ci.yml): two installs and a restore. */
+export const RESTORE_JOB_LIMIT_SECONDS = 25 * 60;
+/** Where the guide puts a backup set brought to the new machine:
+ *  ~/deckterm-restore/backups/. A folder of its own, outside the state folder. */
+export const RESTORE_FOLDER = "deckterm-restore";
+
+export const RESTORE_PHASES: Phase[] = [
+  { id: "R01", title: "the service account is created", expectedSeconds: 2, limitSeconds: 20 },
+  { id: "R02", title: "Bun is installed with the documented command and the version of .bun-version", expectedSeconds: 10, limitSeconds: 60 },
+  { id: "R03", title: "the commit is unpacked from git archive into the account's home", expectedSeconds: 3, limitSeconds: 20 },
+  { id: "R04", title: "the sign-in key and certificate are made with the guide's openssl command, and the stand-in issuer starts", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "R05", title: "install.sh prints the root step, the root step runs as root, and the account's own systemd answers", expectedSeconds: 50, limitSeconds: 180 },
+  { id: "R06", title: "install.sh with company sign-in and the daily backup installs and starts DeckTerm, with the test-only preload", expectedSeconds: 80, limitSeconds: 200 },
+  { id: "R07", title: "the first person signs in, becomes the owner with the setup token and types in a terminal", expectedSeconds: 8, limitSeconds: 45 },
+  { id: "R08", title: "state worth restoring: a trusted team declared, a second person, a folder grant, one setting and their audit rows", expectedSeconds: 12, limitSeconds: 60 },
+  { id: "R09", title: "the daily backup's service makes a backup that the restore tool verifies, and the set is copied off the machine", expectedSeconds: 10, limitSeconds: 60 },
+  { id: "R10", title: "the machine is lost: install.sh --uninstall, then the deploy folder, the state folder and the key folder are moved out of reach", expectedSeconds: 8, limitSeconds: 45 },
+  { id: "R11", title: "as on a new machine: the key brought back, install.sh with the same options runs a fresh DeckTerm that nobody owns yet", expectedSeconds: 80, limitSeconds: 200 },
+  { id: "R12", title: "the restore command refuses a damaged set and a running DeckTerm, and changes nothing", expectedSeconds: 6, limitSeconds: 45 },
+  { id: "R13", title: "the guide's restore: stop DeckTerm, restore-state.ts new-machine, start; the state folder keeps its mode and owner", expectedSeconds: 12, limitSeconds: 60 },
+  { id: "R14", title: "the old browser session is refused; the owner signs in again and finds both people, their roles, the grant, the setting and the audit rows", expectedSeconds: 6, limitSeconds: 45 },
+  { id: "R15", title: "the owner opens a terminal on the restored server and it echoes", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "R16", title: "the job log, the kept outputs and the journal hold neither setup token nor the private key", expectedSeconds: 3, limitSeconds: 30 },
+];
+
+export function restorePhase(id: string): Phase {
+  const found = RESTORE_PHASES.find((p) => p.id === id);
+  if (!found) throw new Error("unknown restore step " + id);
+  return found;
+}
+
+export function listRestoreSteps(): string[] {
+  const all = [PREFLIGHT, ...RESTORE_PHASES];
+  const lines = all.map(
+    (p) => p.id.padEnd(3) + " " + String(p.expectedSeconds).padStart(3) + " s (limit " + String(p.limitSeconds).padStart(3) + " s)  " + p.title,
+  );
+  const expected = all.reduce((sum, p) => sum + p.expectedSeconds, 0);
+  const limit = all.reduce((sum, p) => sum + p.limitSeconds, 0);
+  lines.push(
+    "restore pass (job fresh-install-restore): about " + Math.ceil(expected / 60) + " min expected; at most " + Math.ceil(limit / 60) +
+      " min of step limits, plus about " + JOB_OVERHEAD_SECONDS / 60 + " min of job set-up, inside the job's " + RESTORE_JOB_LIMIT_SECONDS / 60 + " min",
+  );
+  return lines;
+}
+
+/**
+ * The guide's restore command (install guide, "Restore on a new machine"),
+ * as the account runs it from ~/apps/deckterm/current. The settings file
+ * gives it the state folder; the job's own runner already starts every
+ * command with a clean environment (env -i), as the guide's line does.
+ */
+export function restoreCommand(home: string, manifest: string): string[] {
+  if (!home.startsWith("/") || !manifest.startsWith(home + "/" + RESTORE_FOLDER + "/backups/") || !manifest.endsWith(".manifest.json")) {
+    throw new Error("the manifest must lie in ~/" + RESTORE_FOLDER + "/backups/, as the guide says");
+  }
+  return [home + "/.bun/bin/bun", "--env-file=" + home + "/apps/deckterm/shared/.env", "scripts/restore-state.ts", "new-machine", manifest];
+}
+
+/** The line of the guide that restore-state.ts new-machine is run with. */
+export const GUIDE_RESTORE_LINE =
+  'env -i HOME="$HOME" PATH="$PATH" ~/.bun/bin/bun --env-file="$HOME/apps/deckterm/shared/.env" scripts/restore-state.ts new-machine ~/' +
+  RESTORE_FOLDER + "/backups/deckterm-<time>.manifest.json";
+
+/** What a successful restore prints first, and the number of sign-ins it ended. */
+export function restoredLines(output: string): { backupId: string; sessionsEnded: number; kept: string } | null {
+  const text = stripAnsi(output).replace(/\r/g, "");
+  const restored = /^Restored backup (\d{8}T\d{6}Z) into \/\S+\.$/m.exec(text);
+  const ended = /^Ended (\d+) company sign-in session\(s\)/m.exec(text);
+  const kept = /^The fresh install's state folder was kept as (\/\S+);/m.exec(text);
+  if (!restored || !ended || !kept) return null;
+  return { backupId: restored[1]!, sessionsEnded: Number(ended[1]), kept: kept[1]! };
+}
+
+if (import.meta.main) {
+  if (process.argv.slice(2).join(" ") !== "--list") {
+    console.error("usage: bun scripts/fresh-install-e2e/steps.ts --list");
+    process.exit(2);
+  }
+  console.log(listSteps().join("\n"));
+  console.log("");
+  console.log(listSigninSteps().join("\n"));
+  console.log("");
+  console.log(listRestoreSteps().join("\n"));
+}

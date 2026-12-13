@@ -11,6 +11,13 @@ import {
 export const FILE_TRASH_DIR = ".deckterm-trash";
 export const FILE_TRASH_RETENTION_DAYS = 30;
 
+// A "pending_" state stays only while its operation can still finish: after
+// a crash, or when the root helper is busy or away (canPass below), and the
+// next list or action resumes it. Any other failure gives the item a final
+// state: a failed restore goes back to "ready" with its reason, a failed move
+// or purge goes to "error", where "Delete permanently" is the way out.
+// A move that never happened (the file changed or went away first) closes its
+// record at once as "purged" with purged_at empty and the reason in last_error.
 type TrashStatus =
   | "pending_move"
   | "ready"
@@ -27,7 +34,8 @@ export type FileTrashErrorCode =
   | "unsupported_entry"
   | "collision"
   | "identity_changed"
-  | "invalid_state";
+  | "invalid_state"
+  | "not_moved";
 
 export class FileTrashError extends Error {
   constructor(
@@ -481,6 +489,81 @@ async function withItemLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
   }
 }
 
+// Per error object, the items failed calls left, by item id: two calls that
+// meet the same error object (a shared rejected promise of an executor, say)
+// each keep their own item.
+const failedItems = new WeakMap<object, Map<string, FileTrashItem>>();
+
+/** The item as a failed restore or purge left it, when that call changed the
+ * item and it is still listed with a reason; otherwise null. The route
+ * answers it, so the page shows the same sentence the row will show. `id` is
+ * the item the caller's own call acted on: an item another call recorded on
+ * the same error object is never answered. Without `id`, the item recorded
+ * last on this error. */
+export function trashItemAfterFailure(
+  err: unknown,
+  id?: string,
+): FileTrashItem | null {
+  if (typeof err !== "object" || err === null) return null;
+  const items = failedItems.get(err);
+  if (!items) return null;
+  if (id !== undefined) return items.get(id) ?? null;
+  return [...items.values()].pop() ?? null;
+}
+
+/** withItemLock for a restore or purge that remembers the failed item (see
+ * trashItemAfterFailure). A call that changed nothing, such as one refused
+ * for another actor or binding, remembers nothing. */
+function withItemLockNotingFailure<T>(
+  db: Database,
+  id: string,
+  now: Date,
+  fn: () => Promise<T>,
+): Promise<T> {
+  return withItemLock(id, async () => {
+    const before = findRow(db, id)?.operation_version;
+    try {
+      return await fn();
+    } catch (err) {
+      const after = findRow(db, id);
+      if (
+        typeof err === "object" &&
+        err !== null &&
+        before !== undefined &&
+        after &&
+        after.operation_version !== before &&
+        (after.status === "ready" || after.status === "error") &&
+        after.last_error
+      ) {
+        const items = failedItems.get(err) ?? new Map<string, FileTrashItem>();
+        items.delete(id);
+        items.set(id, publicItem(after, now));
+        failedItems.set(err, items);
+      }
+      throw err;
+    }
+  });
+}
+
+/** An error that can pass: the root helper is busy or cannot be reached. */
+function canPass(err: unknown): boolean {
+  return (
+    err instanceof FsExecError &&
+    (err.code === "isolation_busy" || err.code === "broker_unavailable")
+  );
+}
+
+function failureReason(operation: string, err: unknown): string {
+  if (!(err instanceof FsExecError)) return `${operation}_failed`;
+  // The file helper reports an operating system error it did not map itself
+  // (one inside a recursive delete, say) as io_error with Python's
+  // "[Errno N] ..." text. EPERM (1) and EACCES (13) are permission failures.
+  if (err.code === "io_error" && /^\[Errno (1|13)\]/.test(err.message)) {
+    return `${operation}_permission`;
+  }
+  return `${operation}_${err.code}`;
+}
+
 function markError(
   db: Database,
   row: TrashRow,
@@ -488,6 +571,19 @@ function markError(
   now: Date,
 ): TrashRow {
   return casStatus(db, row, "error", now, { lastError: code });
+}
+
+/** Nothing was moved: the file changed or went away before the move could
+ * take it. The record never held a file, so it closes at once instead of
+ * becoming an "error" row that speaks of restoring. It is stored as "purged"
+ * with no purged_at, and last_error keeps why; no row is ever deleted. */
+function closeNotMoved(
+  db: Database,
+  row: TrashRow,
+  reason: "source_missing" | "source_identity_changed",
+  now: Date,
+): TrashRow {
+  return casStatus(db, row, "purged", now, { lastError: reason });
 }
 
 async function reconcilePendingMove(
@@ -514,7 +610,7 @@ async function reconcilePendingMove(
     row.original_rel_path,
   );
   if (!sameIdentity(originalIdentity, expected)) {
-    return markError(
+    return closeNotMoved(
       db,
       row,
       originalIdentity === null ? "source_missing" : "source_identity_changed",
@@ -539,8 +635,38 @@ async function reconcilePendingMove(
       markError(db, row, "trash_collision", now);
       throw new FileTrashError("collision", "trash destination already exists");
     }
+    if (
+      after === null &&
+      err instanceof FsExecError &&
+      (err.code === "identity_changed" || err.code === "not_found")
+    ) {
+      // The file changed or went away during the move, and nothing reached
+      // the Trash: close the record (the helper moves a changed file back).
+      const source = await maybeIdentity(
+        executor,
+        row.root_path,
+        row.original_rel_path,
+      );
+      if (!sameIdentity(source, expected)) {
+        return closeNotMoved(
+          db,
+          row,
+          source === null ? "source_missing" : "source_identity_changed",
+          now,
+        );
+      }
+    }
     if (err instanceof FsExecError && err.code === "identity_changed") {
-      markError(db, row, "source_identity_changed", now);
+      // Something is at the Trash path only when the helper could not move
+      // a changed file back: that item is in the Trash, changed.
+      markError(
+        db,
+        row,
+        after === null ? "source_identity_changed" : "trash_identity_changed",
+        now,
+      );
+    } else if (!canPass(err)) {
+      markError(db, row, failureReason("move", err), now);
     }
     throw err;
   }
@@ -609,6 +735,11 @@ async function reconcilePendingRestore(
         "restore destination already exists",
       );
     }
+    if (!canPass(err)) {
+      casStatus(db, row, "ready", now, {
+        lastError: failureReason("restore", err),
+      });
+    }
     throw err;
   }
   const restored = await maybeIdentity(
@@ -669,12 +800,16 @@ async function reconcilePendingPurge(
     }
     if (trashAfter !== null && purgeAfter === null) {
       casStatus(db, row, "ready", now, {
-        lastError:
-          err instanceof FsExecError ? `purge_${err.code}` : "purge_failed",
+        lastError: failureReason("purge", err),
       });
+    } else if (!canPass(err)) {
+      // The quarantine exists and could not be emptied for a reason that will
+      // not pass by itself (a read-only subfolder, say). "Delete permanently"
+      // on the error row resumes from the quarantine.
+      markError(db, row, failureReason("purge", err), now);
     }
-    // If quarantine exists, leave pending_purge intact. A later reconciliation
-    // resumes deletion from its persisted path, including a partially emptied dir.
+    // Otherwise leave pending_purge intact: a later reconciliation resumes
+    // deletion from its persisted path, including a partially emptied dir.
     throw err;
   }
   const [trashAfter, purgeAfter] = await Promise.all([
@@ -797,6 +932,15 @@ export async function trashPath(
       throw err;
     }
     const reconciled = await reconcileRow(db, findRow(db, id)!, executor, now);
+    if (reconciled.status === "purged") {
+      // closeNotMoved: tell the person once, here, and leave no Trash row.
+      throw new FileTrashError(
+        "not_moved",
+        reconciled.last_error === "source_missing"
+          ? "Nothing was moved to Trash: it was no longer in its folder."
+          : "Nothing was moved to Trash: it changed while it was being moved, and it is still in its folder. Try again when nothing is writing to it.",
+      );
+    }
     if (reconciled.status !== "ready") {
       throw new FileTrashError(
         reconciled.last_error?.includes("identity")
@@ -838,10 +982,16 @@ export async function reconcileTrashItems(
     await checkTrashDirectory(executor, current, false);
   }
   for (const row of rows) {
-    await withItemLock(row.id, async () => {
-      const latest = findBoundRow(db, row.id, current);
-      await reconcileRow(db, latest, executor, now);
-    });
+    // One item that cannot be finished must not break the whole list: its
+    // failure is already on its row, or it stays pending for the next try.
+    try {
+      await withItemLock(row.id, async () => {
+        const latest = findBoundRow(db, row.id, current);
+        await reconcileRow(db, latest, executor, now);
+      });
+    } catch {
+      continue;
+    }
   }
 }
 
@@ -885,7 +1035,7 @@ export async function restoreTrashItem(
   const current = snapshotBinding(binding);
   const executor = executorFor(binding, options);
   const now = options.now ?? new Date();
-  return withItemLock(id, async () => {
+  return withItemLockNotingFailure(db, id, now, async () => {
     let row = findBoundRow(db, id, current);
     await checkTrashDirectory(executor, current, false);
     row = await reconcileRow(db, row, executor, now);
@@ -921,7 +1071,7 @@ export async function purgeTrashItem(
   const current = snapshotBinding(binding);
   const executor = executorFor(binding, options);
   const now = options.now ?? new Date();
-  return withItemLock(id, async () => {
+  return withItemLockNotingFailure(db, id, now, async () => {
     let row = findBoundRow(db, id, current);
     await checkTrashDirectory(executor, current, false);
     row = await reconcileRow(db, row, executor, now);
@@ -1026,4 +1176,188 @@ export async function purgeExpiredTrashItems(
     }
   }
   return { purged, failed };
+}
+
+
+/** How long the earlier version of a file changed by a replace across files
+ * stays in the Trash (one of the two reviewed retention bands). */
+export const FILE_TRASH_REPLACE_RETENTION_DAYS = 7;
+
+/** What was at the path when swapThroughTrash moved it: read from the Trash,
+ * so it is what was really moved, whoever wrote it last. `content` is null
+ * for anything that is not a regular file within the read limit. */
+export type MovedEntry = {
+  kind: string;
+  size: number;
+  mtimeMs: number;
+  mode: number;
+  content: Buffer | null;
+};
+
+/** The caller's verdict on the moved entry: the new content to create, or a
+ * reason to refuse (the moved entry is then put back). */
+export type SwapDecision = { write: Buffer; mode?: number } | { refuse: string };
+
+export type SwapOutcome =
+  /** Nothing was at the path; nothing was moved or written. */
+  | { kind: "missing" }
+  /** The earlier entry is the Trash item; the new content is at the path. */
+  | { kind: "done"; item: FileTrashItem; moved: MovedEntry }
+  /** The caller refused what was moved. `restored`: it is back at its path;
+   *  otherwise something new has the name and it stays the Trash item. */
+  | { kind: "refused"; reason: string; restored: boolean; item: FileTrashItem }
+  /** A new entry appeared under the name between the move and the create:
+   *  it is kept, the new content was not written, the earlier entry is the
+   *  Trash item. */
+  | { kind: "appeared"; item: FileTrashItem }
+  /** The create failed for another reason (disk full, a refusal, a lost
+   *  answer). `restored` says whether the earlier entry is back at its path;
+   *  otherwise it is the Trash item. */
+  | { kind: "create_failed"; item: FileTrashItem; restored: boolean };
+
+/** Put new content where a file is, without a moment in which content can be
+ * lost (audit item R6, review round 1). Used by every writer that replaces a
+ * file: replace across files, its Undo, "keep mine" in the editor and an
+ * upload with "replace".
+ *
+ *   1. Move whatever is at the path into the Trash (one rename: whatever was
+ *      there at that instant is now safe, whoever wrote it).
+ *   2. Read what was moved, from the Trash, and let the caller decide on it
+ *      (its SHA-256, its time and size, or that it is a regular file).
+ *   3. Refused: put it back without replacing anything (if something new has
+ *      the name by now, it stays in the Trash).
+ *   4. Accepted: create the new content exclusively, never replacing; a file
+ *      that appeared meanwhile is kept and nothing is written.
+ *   5. A create that fails otherwise: try to put the moved entry back without
+ *      replacing; the answer names the Trash item either way.
+ *
+ * The path is absent for an instant between the move and the create. That is
+ * the price of never overwriting. Nothing here purges an item: the caller
+ * does that only when the path is known to hold the item's content again or
+ * the person no longer needs it. */
+export async function swapThroughTrash(
+  db: Database,
+  binding: FileTrashBinding,
+  relPath: string,
+  decide: (moved: MovedEntry) => SwapDecision | Promise<SwapDecision>,
+  options: FileTrashOptions & { readMaxBytes?: number } = {},
+): Promise<SwapOutcome> {
+  const current = snapshotBinding(binding);
+  const executor = executorFor(binding, options);
+  const normalized = normalizeRelPath(relPath);
+  let item: FileTrashItem;
+  try {
+    item = await trashPath(db, binding, normalized, options);
+  } catch (err) {
+    if (
+      (err instanceof FsExecError && err.code === "not_found") ||
+      (err as { code?: string })?.code === "ENOENT" ||
+      (err instanceof FileTrashError &&
+        err.code === "not_moved" &&
+        err.message.includes("no longer in its folder"))
+    )
+      return { kind: "missing" };
+    throw err;
+  }
+  const putBack = async (): Promise<boolean> => {
+    try {
+      await restoreTrashItem(db, binding, item.id, options);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  let decision: SwapDecision;
+  let moved: MovedEntry;
+  try {
+    const st = await executor.statPath(
+      current.rootPath,
+      `${FILE_TRASH_DIR}/${item.id}`,
+    );
+    let content: Buffer | null = null;
+    const max = options.readMaxBytes ?? 0;
+    if (st.kind === "file" && st.size <= max) {
+      content = await readTrashCopy(db, binding, item.id, max, options).catch(
+        () => null,
+      );
+    }
+    moved = {
+      kind: st.kind,
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      mode: st.mode,
+      content,
+    };
+    decision = await decide(moved);
+  } catch (err) {
+    await putBack();
+    throw err;
+  }
+  if ("refuse" in decision) {
+    return {
+      kind: "refused",
+      reason: decision.refuse,
+      restored: await putBack(),
+      item,
+    };
+  }
+  try {
+    await executor.createExclusive(
+      current.rootPath,
+      normalized,
+      decision.write,
+      decision.mode ?? moved.mode,
+    );
+  } catch (err) {
+    if (err instanceof FsExecError && err.code === "exists")
+      return { kind: "appeared", item };
+    return { kind: "create_failed", item, restored: await putBack() };
+  }
+  return { kind: "done", item, moved };
+}
+
+/** True when the item no longer holds anything in the Trash (purged, put
+ * back, or never recorded). */
+export function trashItemGone(db: Database, id: string): boolean {
+  const row = findRow(db, id);
+  return !row || row.status === "purged" || row.status === "restored";
+}
+
+/** The content of a Trash item that is a file and still exactly what the
+ * Trash recorded (the earlier version of a file moved by swapThroughTrash, or
+ * a deleted file). Refuses
+ * an item of another person, root or Unix mapping, one that is not "ready",
+ * and one whose file changed in the Trash. */
+export async function readTrashCopy(
+  db: Database,
+  binding: FileTrashBinding,
+  id: string,
+  maxBytes: number,
+  options: FileTrashOptions = {},
+): Promise<Buffer> {
+  const current = snapshotBinding(binding);
+  const executor = executorFor(binding, options);
+  return withItemLock(id, async () => {
+    const row = findBoundRow(db, id, current);
+    if (row.status !== "ready" || row.file_kind !== "file") {
+      throw new FileTrashError("invalid_state", `trash item is ${row.status}`);
+    }
+    await checkTrashDirectory(executor, current, false);
+    const identity = await maybeIdentity(
+      executor,
+      row.root_path,
+      row.trash_rel_path,
+    );
+    if (identity === null) {
+      throw new FileTrashError("not_found", "the copy in the Trash is gone");
+    }
+    if (!sameIdentity(identity, rowIdentity(row))) {
+      throw new FileTrashError(
+        "identity_changed",
+        "the copy in the Trash changed",
+      );
+    }
+    const read = await executor.read(row.root_path, row.trash_rel_path, maxBytes);
+    return read.content;
+  });
 }

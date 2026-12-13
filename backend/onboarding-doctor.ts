@@ -1,5 +1,5 @@
-import { constants } from "node:fs";
-import { access, readFile, writeFile, stat, chmod } from "node:fs/promises";
+import { constants, lstatSync, readFileSync } from "node:fs";
+import { access, readFile, stat } from "node:fs/promises";
 import { delimiter, join, resolve } from "node:path";
 import {
   evaluateHomeRootCoverage,
@@ -10,6 +10,46 @@ import {
   resolveDoctorEnvFile,
   type ServiceLifecycle,
 } from "./service-lifecycle";
+import { buildPathRedactor } from "./services/path-visibility";
+import type { BrokerHandshakeResult } from "./services/broker-client";
+import { resolveTrustedPath } from "./services/trusted-path";
+import { parseEnvFile, writeEnvFileUpdates } from "./env-file";
+import {
+  PUBLISH_MODES,
+  validateStartupConfig,
+  type StartupProblem,
+} from "./startup-config";
+import {
+  TMUX_BACKEND_OFF_MESSAGE,
+  TMUX_MISSING_MESSAGE,
+  multiLineValueMessage,
+  portDiffersMessage,
+  problemMessage,
+} from "./doctor-rules";
+import {
+  askTmuxClipboardRefusal,
+  askTmuxServerVersion,
+  parseTmuxVersion,
+  tmuxClipboardMessage,
+  tmuxSplitMessage,
+  tmuxVersionVerdict,
+} from "./tmux-version";
+import {
+  NO_NEW_PRIVILEGES_ISOLATION,
+  NO_NEW_PRIVILEGES_NOTE,
+  type NoNewPrivsFact,
+} from "./no-new-privileges";
+import { isOsIsolationEnabled } from "./services/foundation-authorization";
+import {
+  OIDC_CALLBACK_PATH,
+  oidcSignInRequested,
+  validateOidcConfig,
+} from "./services/oidc-config";
+import { isTrustedTeamDeclared } from "./services/team-guard";
+
+// The settings file is read and written only through backend/env-file.ts
+// (systemd's rules, as data). Kept as an export for existing importers.
+export { parseEnvContent } from "./env-file";
 
 export type DoctorCheckStatus = "ok" | "warning" | "failed";
 export type DoctorPublishMode =
@@ -19,6 +59,34 @@ export type DoctorPublishMode =
   | "cloudflare-access"
   | "nginx"
   | "direct";
+
+/**
+ * What the Setup wizard can aim at: the publish modes, plus company sign-in
+ * behind nginx (docs/plans/2026-12-12-company-sign-in-oidc.md, slice O8),
+ * which is publish mode nginx with DECKTERM_OIDC_REQUIRED=1 and the
+ * DECKTERM_OIDC_* settings.
+ */
+export type DoctorProfile = DoctorPublishMode | "nginx-oidc";
+
+/** The settings company sign-in cannot start without (besides
+ *  DECKTERM_OIDC_REQUIRED and TRUSTED_ORIGINS), checked by name only. */
+const OIDC_REQUIRED_SETTINGS = [
+  "DECKTERM_OIDC_TENANT_ID",
+  "DECKTERM_OIDC_CLIENT_ID",
+  "DECKTERM_OIDC_ISSUER",
+  "DECKTERM_OIDC_REDIRECT_URI",
+  "DECKTERM_OIDC_CLIENT_KEY_FILE",
+  "DECKTERM_OIDC_CLIENT_CERT_FILE",
+] as const;
+
+/** The doctor's line for DECKTERM_TRUSTED_TEAM=1 with company sign-in and
+ *  per-user isolation off: the sentence of the sign-in design (section 6.3),
+ *  word for word. */
+export const OIDC_TRUSTED_TEAM_SENTENCE =
+  "Trusted team declared: every member's shell runs as the service account, can read the sign-in credential and can rewrite the user database.";
+
+/** Where an administrator reads how to switch company sign-in on. */
+const OIDC_GUIDE = "docs/install-dedicated-server.md, section 8";
 
 function isCloudflareMode(mode: DoctorPublishMode): boolean {
   return (
@@ -55,6 +123,10 @@ export type DoctorConfig = {
   trustedOriginsConfigured: boolean;
   allowedFileRoots: string[];
   publishMode: DoctorPublishMode;
+  /** DECKTERM_OIDC_REQUIRED is set (company sign-in is switched on). */
+  oidcRequired: boolean;
+  /** Names of the company sign-in settings that are empty; never a value. */
+  oidcSettingsMissing: string[];
 };
 
 export type DoctorRequestContext = {
@@ -80,9 +152,9 @@ export type SetupWizardSnippet = {
 };
 
 export type SetupWizardPlan = {
-  profile: DoctorPublishMode;
+  profile: DoctorProfile;
   profileLabel: string;
-  profileOptions: Array<{ value: DoctorPublishMode; label: string }>;
+  profileOptions: Array<{ value: DoctorProfile; label: string }>;
   remediations: SetupWizardRemediation[];
   snippets: {
     env: string;
@@ -106,12 +178,16 @@ export type OnboardingDoctorResult = {
   checks: DoctorCheck[];
   config: DoctorConfig;
   requestContext: DoctorRequestContext;
+  /** What this server is really bound to (null before binding, for example
+   *  in tests that only build the app). `config.port` is what the settings
+   *  file says; the two differ until the next restart. */
+  runtime: { host: string | null; port: string | null };
   recommendations: string[];
   wizard: SetupWizardPlan;
 };
 
 export type OnboardingApplyResult = {
-  profile: DoctorPublishMode;
+  profile: DoctorProfile;
   envFile: string;
   applied: string[];
   manualSteps: string[];
@@ -136,7 +212,26 @@ type RunDoctorOptions = {
   lifecycle?: ServiceLifecycle | null;
   /** needrestart config directory (default /etc/needrestart). */
   needrestartConfigDir?: string;
+  /** Checks computed by the server from its own state (for example
+   *  `admin-see-and-end`), appended to the report as they are. */
+  extraChecks?: DoctorCheck[];
+  /** The address the running server is bound to (backend/services/runtime-file.ts). */
+  runtime?: { host: string; port: number } | null;
+  /** This server's own tmux socket (TMUX_BACKEND=1 only): the running tmux
+   *  server there is asked for its version to warn about a version split. */
+  tmuxSocketPath?: string;
+  /** Inside the service (review of the integrated sign-in pass, F3): what
+   *  start-up established about company sign-in (its problems, no key
+   *  material; null when the service started without it), and whether this
+   *  caller may have the settings file's sign-in settings checked afresh,
+   *  which opens the key and certificate files. Omitted: checked afresh. */
+  companySignIn?: CompanySignInDoctorContext;
 };
+
+export type CompanySignInDoctorContext = Readonly<{
+  startup: Readonly<{ problems: readonly StartupProblem[] }> | null;
+  freshRead: boolean;
+}>;
 
 type ApplyOnboardingOptions = RunDoctorOptions & {
   allowedFileRoots?: string;
@@ -153,74 +248,6 @@ function slugifyCheckId(value: string) {
       .replace(/^-+|-+$/g, "")
       .slice(0, 64) || "check"
   );
-}
-
-function stripEnvValueQuotes(value: string) {
-  const trimmed = value.trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    return trimmed.slice(1, -1);
-  }
-  return trimmed;
-}
-
-function serializeEnvValue(value: string) {
-  if (/^[A-Za-z0-9_./:,@+=-]*$/.test(value)) {
-    return value;
-  }
-  return JSON.stringify(value);
-}
-
-export function parseEnvContent(content: string): Record<string, string> {
-  const values: Record<string, string> = {};
-  for (const rawLine of content.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
-
-    const withoutExport = line.startsWith("export ")
-      ? line.slice(7).trim()
-      : line;
-    const separatorIndex = withoutExport.indexOf("=");
-    if (separatorIndex <= 0) continue;
-
-    const key = withoutExport.slice(0, separatorIndex).trim();
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
-
-    values[key] = stripEnvValueQuotes(withoutExport.slice(separatorIndex + 1));
-  }
-  return values;
-}
-
-function upsertEnvContent(content: string, updates: Record<string, string>) {
-  const pending = new Map(Object.entries(updates));
-  const lines = content.split(/\r?\n/);
-  const nextLines = lines.map((rawLine) => {
-    const line = rawLine.trim();
-    const withoutExport = line.startsWith("export ")
-      ? line.slice(7).trim()
-      : line;
-    const separatorIndex = withoutExport.indexOf("=");
-    if (separatorIndex <= 0) return rawLine;
-
-    const key = withoutExport.slice(0, separatorIndex).trim();
-    if (!pending.has(key)) return rawLine;
-
-    const value = pending.get(key) || "";
-    pending.delete(key);
-    return `${key}=${serializeEnvValue(value)}`;
-  });
-
-  while (nextLines.length && nextLines[nextLines.length - 1] === "") {
-    nextLines.pop();
-  }
-
-  for (const [key, value] of pending) {
-    nextLines.push(`${key}=${serializeEnvValue(value)}`);
-  }
-
-  return `${nextLines.join("\n")}\n`;
 }
 
 export function parseDoctorChecks(output: string): DoctorCheck[] {
@@ -275,6 +302,24 @@ function normalizePublishMode(value: string | undefined): DoctorPublishMode {
   return "local";
 }
 
+function normalizeProfile(value: string | undefined): DoctorProfile {
+  return String(value || "").trim().toLowerCase() === "nginx-oidc"
+    ? "nginx-oidc"
+    : normalizePublishMode(value);
+}
+
+/** The publish mode a profile writes and checks. */
+function profilePublishMode(profile: DoctorProfile): DoctorPublishMode {
+  return profile === "nginx-oidc" ? "nginx" : profile;
+}
+
+/** The profile a settings file describes when none is asked for. */
+function detectedProfile(config: DoctorConfig): DoctorProfile {
+  return config.oidcRequired && config.publishMode === "nginx"
+    ? "nginx-oidc"
+    : config.publishMode;
+}
+
 function isLocalhostBind(host: string) {
   return host === "127.0.0.1" || host === "::1" || host === "localhost";
 }
@@ -286,14 +331,54 @@ const PROFILE_OPTIONS: SetupWizardPlan["profileOptions"] = [
     label: "Cloudflare Tunnel + Access JWT (strict)",
   },
   { value: "nginx", label: "nginx reverse proxy" },
+  {
+    value: "nginx-oidc",
+    label: "nginx reverse proxy + company sign-in (Entra ID)",
+  },
   { value: "local", label: "Local only" },
   { value: "direct", label: "Direct LAN" },
 ];
 
-function getProfileLabel(profile: DoctorPublishMode) {
+function getProfileLabel(profile: DoctorProfile) {
   return (
     PROFILE_OPTIONS.find((option) => option.value === profile)?.label || profile
   );
+}
+
+async function commandPath(command: string, env: NodeJS.ProcessEnv) {
+  for (const dir of String(env.PATH || "").split(delimiter)) {
+    if (!dir) continue;
+    try {
+      await access(join(dir, command), constants.X_OK);
+      return join(dir, command);
+    } catch {
+      // Try the next PATH entry.
+    }
+  }
+  return null;
+}
+
+async function commandOutput(
+  binary: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+): Promise<string> {
+  try {
+    const proc = Bun.spawn([binary, ...args], {
+      stdout: "pipe",
+      stderr: "ignore",
+      env: { PATH: env.PATH || "" },
+    });
+    const timer = setTimeout(() => proc.kill(), 3_000);
+    const [out] = await Promise.all([
+      new Response(proc.stdout).text(),
+      proc.exited,
+    ]);
+    clearTimeout(timer);
+    return out;
+  } catch {
+    return "";
+  }
 }
 
 async function commandExists(command: string, env: NodeJS.ProcessEnv) {
@@ -309,6 +394,39 @@ async function commandExists(command: string, env: NodeJS.ProcessEnv) {
   return false;
 }
 
+// The settings file's values (read as data, systemd's rules) over the
+// process environment: the same merge the command-line doctor uses.
+async function readSettingsValues({
+  envFile,
+  env,
+}: {
+  envFile: string;
+  env: NodeJS.ProcessEnv;
+}): Promise<{
+  envFileExists: boolean;
+  values: Record<string, string | undefined>;
+  /** Settings in the file whose value spans lines (an unclosed quote). */
+  multiLine: Array<{ key: string; line: number }>;
+}> {
+  // No prototype: a setting named __proto__ or toString is an ordinary name.
+  const values: Record<string, string | undefined> = Object.assign(
+    Object.create(null),
+    env,
+  );
+  try {
+    const parsed = parseEnvFile(await readFile(envFile, "utf8"));
+    return {
+      envFileExists: true,
+      values: Object.assign(values, parsed.values),
+      multiLine: parsed.entries
+        .filter((entry) => /[\r\n]/.test(entry.value))
+        .map(({ key, line }) => ({ key, line })),
+    };
+  } catch {
+    return { envFileExists: false, values, multiLine: [] };
+  }
+}
+
 async function readEnvConfig({
   envFile,
   env,
@@ -316,17 +434,17 @@ async function readEnvConfig({
   envFile: string;
   env: NodeJS.ProcessEnv;
 }): Promise<DoctorConfig> {
-  let envFileExists = false;
-  let envValues: Record<string, string> = {};
-  try {
-    envValues = parseEnvContent(await readFile(envFile, "utf8"));
-    envFileExists = true;
-  } catch {
-    envValues = {};
-  }
+  const { envFileExists, values: envValues } = await readSettingsValues({
+    envFile,
+    env,
+  });
 
-  const value = (key: string, fallback = "") =>
-    envValues[key] ?? env[key] ?? fallback;
+  // A value that spans lines is never shown (it may hold what an unclosed
+  // quote swallowed); settingsChecks reports the setting and its line.
+  const value = (key: string, fallback = "") => {
+    const found = envValues[key] ?? fallback;
+    return /[\r\n]/.test(found) ? "" : found;
+  };
 
   const trustedOrigins = splitCsv(value("TRUSTED_ORIGINS"));
 
@@ -343,6 +461,12 @@ async function readEnvConfig({
     trustedOriginsConfigured: trustedOrigins.length > 0,
     allowedFileRoots: splitCsv(value("ALLOWED_FILE_ROOTS")),
     publishMode: normalizePublishMode(value("DECKTERM_PUBLISH_MODE", "")),
+    oidcRequired: oidcSignInRequested({
+      DECKTERM_OIDC_REQUIRED: value("DECKTERM_OIDC_REQUIRED"),
+    }),
+    oidcSettingsMissing: OIDC_REQUIRED_SETTINGS.filter(
+      (key) => !value(key).trim(),
+    ),
   };
 }
 
@@ -359,16 +483,193 @@ function createConfigCheck(
   };
 }
 
+/**
+ * The doctor line for the launch broker's version (isolation plan slice I2).
+ * Reports what the start-up handshake found; it never calls the broker
+ * itself. Null with isolation off: no broker is used, so no line.
+ */
+export function brokerVersionDoctorCheck(
+  isolation: boolean,
+  handshake: BrokerHandshakeResult | null,
+): DoctorCheck | null {
+  if (!isolation) return null;
+  let status: DoctorCheckStatus;
+  let message: string;
+  if (!handshake) {
+    status = "warning";
+    message =
+      "launch broker version was not checked at start-up (CI, test and preflight runs skip the check)";
+  } else {
+    const { report, required, compatibility } = handshake;
+    if (compatibility.decision === "start") {
+      status = "ok";
+      message = `launch broker speaks protocol ${report.protocol} (this release needs ${required}) and its installed files match this release`;
+    } else if (compatibility.decision === "start_warn") {
+      status = "warning";
+      message = `launch broker protocol ${report.protocol} fits this release (needs ${required}), but its installed files differ from this release's copy: ${compatibility.differing.join(", ")}. As root, run scripts/broker/install-broker.sh from this release`;
+    } else {
+      status = "failed";
+      message = `launch broker protocol ${report.protocol} does not fit this release (needs ${required}): ${compatibility.reason}. As root, run scripts/broker/install-broker.sh from this release`;
+    }
+  }
+  return {
+    id: "broker-version",
+    status,
+    message,
+    raw: `${status.toUpperCase()}: ${message}`,
+    source: "config",
+  };
+}
+
+/**
+ * The granted folders whose OWN path goes through a symbolic link, as far as
+ * the service account can see (isolation plan slice I14, design 5.13). Every
+ * name from "/" down is looked at with lstat, which does not follow a link;
+ * the first link found counts. A name that cannot be looked at (a folder the
+ * service account may not enter, a missing one) ends the look for that
+ * folder, so a link further down is not seen. Links inside a granted folder
+ * are not on its own path and never count.
+ */
+export function grantedRootsReachedThroughLink(
+  paths: string[],
+  lstat: (path: string) => { isSymbolicLink(): boolean } = lstatSync,
+): string[] {
+  const linked: string[] = [];
+  for (const path of paths) {
+    if (typeof path !== "string" || !path.startsWith("/")) continue;
+    let prefix = "";
+    for (const segment of path.split("/")) {
+      if (!segment) continue;
+      prefix += `/${segment}`;
+      let isLink: boolean;
+      try {
+        isLink = lstat(prefix).isSymbolicLink();
+      } catch {
+        break;
+      }
+      if (isLink) {
+        linked.push(path);
+        break;
+      }
+    }
+  }
+  return linked;
+}
+
+/**
+ * The doctor lines for granted folders the server kept as they are spelled
+ * because a symbolic link on their way could be changed by another account
+ * (isolation plan slice I14, fix round 2; the root's warning
+ * "link_untrusted", set when the folder was stored). The root helper refuses
+ * every file, git and search call there (cwd_link_untrusted). One line per
+ * folder, naming the folder that holds the link when the server's own walk
+ * still finds it. None with isolation off.
+ */
+export function untrustedLinkRootDoctorChecks(
+  isolation: boolean,
+  roots: Array<{ path: string; warning: string | null }>,
+  trustedUids: number[] = [0, process.getuid?.() ?? 0],
+): DoctorCheck[] {
+  if (!isolation) return [];
+  const lines: DoctorCheck[] = [];
+  for (const root of roots) {
+    if (root.warning !== "link_untrusted") continue;
+    const walk = resolveTrustedPath(root.path, { trustedUids });
+    const where =
+      walk.kind === "untrusted_link" ? ` (the link is in ${walk.holder})` : "";
+    const status: DoctorCheckStatus = "warning";
+    const message = `granted folder ${root.path} is kept as it is spelled because a symbolic link on its way could be changed by another account${where}: file, git and search calls there are refused (cwd_link_untrusted). Grant the folder by its real path, or make the folder that holds the link writable only by its owner`;
+    lines.push({
+      id: `untrusted-link-root-${lines.length + 1}`,
+      status,
+      message,
+      raw: `${status.toUpperCase()}: ${message}`,
+      source: "config",
+    });
+  }
+  return lines;
+}
+
+/** The installed files that file operations under isolation depend on: the
+ *  broker resolves a granted folder's own path and the file helper uses that
+ *  resolution. The capture helper plays no part. */
+const LINKED_ROOT_HELPER_FILES = ["deckterm-broker", "deckterm-fs-helper"];
+
+/**
+ * The doctor line for a granted folder reached through a symbolic link while
+ * the installed root helper files differ from this release's copy (isolation
+ * plan slice I14): only this release's copy opens such a folder for file
+ * operations, and only when the link could not have been placed by another
+ * account (fix round 1). The service account often cannot see inside a home
+ * folder, so the line gives that advice without testing it ahead. Reports what the start-up handshake found and never calls
+ * the broker itself. Null with isolation off, when start-up did not check the
+ * broker (the broker-version line says so), when no granted folder goes
+ * through a link, or when the broker and the file helper match this release.
+ */
+export function linkedRootDoctorCheck(
+  isolation: boolean,
+  handshake: BrokerHandshakeResult | null,
+  linkedRoots: string[],
+): DoctorCheck | null {
+  if (!isolation || !handshake || linkedRoots.length === 0) return null;
+  const { compatibility } = handshake;
+  const stale =
+    compatibility.decision === "start_warn"
+      ? compatibility.differing.filter((name) =>
+          LINKED_ROOT_HELPER_FILES.includes(name),
+        )
+      : [];
+  if (stale.length === 0) return null;
+  const shown = linkedRoots.slice(0, 3).join(", ");
+  const more =
+    linkedRoots.length > 3 ? ` and ${linkedRoots.length - 3} more` : "";
+  const status: DoctorCheckStatus = "warning";
+  const which =
+    linkedRoots.length === 1
+      ? `granted folder ${shown} is`
+      : `granted folders ${shown}${more} are`;
+  const message = `${which} reached through a symbolic link, and the installed root helper files differ from this release's copy (${stale.join(", ")}); only this release's copy opens such a folder for file operations. As root, run scripts/broker/install-broker.sh from this release. The link is followed only when every folder on its way and the link itself belong to root or the person and no one else may write them; otherwise the folder is refused (cwd_link_untrusted), so grant the folder by its real path or make the folder that holds the link writable only by its owner`;
+  return {
+    id: "linked-root-helper",
+    status,
+    message,
+    raw: `${status.toUpperCase()}: ${message}`,
+    source: "config",
+  };
+}
+
+/**
+ * The doctor line for no-new-privileges (backend/no-new-privileges.ts), from
+ * the service's own flag: with isolation on, a failed check with the start-up
+ * refusal's sentence (the command-line doctor with --unit prints the same
+ * text); with isolation off, a note that terminals cannot use sudo. Null when
+ * the flag is not set or not known.
+ */
+export function noNewPrivilegesDoctorCheck(
+  isolation: boolean,
+  fact: NoNewPrivsFact,
+): DoctorCheck | null {
+  if (fact !== "set") return null;
+  return isolation
+    ? createConfigCheck(
+        "failed",
+        problemMessage({ level: "error", key: "DECKTERM_OS_ISOLATION", ...NO_NEW_PRIVILEGES_ISOLATION }),
+      )
+    : createConfigCheck("ok", NO_NEW_PRIVILEGES_NOTE);
+}
+
 async function buildDeploymentChecks({
   config,
   env,
   lifecycle,
   needrestartConfigDir,
+  tmuxSocketPath,
 }: {
   config: DoctorConfig;
   env: NodeJS.ProcessEnv;
   lifecycle: ServiceLifecycle | null;
   needrestartConfigDir?: string;
+  tmuxSocketPath?: string;
 }): Promise<DoctorCheck[]> {
   const checks: DoctorCheck[] = [];
   const proxyMode =
@@ -411,18 +712,48 @@ async function buildDeploymentChecks({
     checks.push(
       createConfigCheck(
         tmuxAvailable ? "ok" : "failed",
-        tmuxAvailable
-          ? "tmux is installed"
-          : "TMUX_BACKEND=1 but tmux is not installed",
+        tmuxAvailable ? "tmux is installed" : TMUX_MISSING_MESSAGE,
       ),
     );
+    // The version the service would start (same rule as the command-line
+    // doctor). An unreadable version adds no line here.
+    const tmuxPath = tmuxAvailable ? await commandPath("tmux", env) : null;
+    const versionOutput = tmuxPath
+      ? await commandOutput(tmuxPath, ["-V"], env)
+      : "";
+    const verdict = tmuxPath ? tmuxVersionVerdict(versionOutput) : null;
+    if (verdict) {
+      checks.push(createConfigCheck(verdict.status, verdict.message));
+    }
+    // A tmux server already running on this server's socket with another
+    // version (installer plan slice 9): one warning line, the same text the
+    // command-line doctor prints. It only asks; it never touches the server.
+    const clientVersion = parseTmuxVersion(versionOutput);
+    if (tmuxPath && clientVersion && tmuxSocketPath) {
+      const split = tmuxSplitMessage(
+        clientVersion,
+        await askTmuxServerVersion({
+          binary: tmuxPath,
+          socketPath: tmuxSocketPath,
+          env: { PATH: env.PATH || "" },
+        }),
+      );
+      if (split) checks.push(createConfigCheck("warning", split));
+    }
+    // S12b: a tmux that cannot refuse a program's clipboard read runs with
+    // set-clipboard external; the same line start-up logs. Asked of the
+    // program through a throwaway server, never this server's own.
+    if (tmuxPath && clientVersion) {
+      const clipboard = tmuxClipboardMessage(
+        await askTmuxClipboardRefusal({
+          binary: tmuxPath,
+          env: { PATH: env.PATH || "" },
+        }),
+      );
+      if (clipboard) checks.push(createConfigCheck("warning", clipboard));
+    }
   } else {
-    checks.push(
-      createConfigCheck(
-        "warning",
-        "TMUX_BACKEND is disabled; terminal sessions will not survive server restarts",
-      ),
-    );
+    checks.push(createConfigCheck("warning", TMUX_BACKEND_OFF_MESSAGE));
   }
 
   if (isCloudflareMode(config.publishMode)) {
@@ -581,6 +912,12 @@ const LIVE_JWT_DOWNGRADE_IDS = new Set([
   "cf-access-required-1-but-cf-access-aud-is-empty",
   "cloudflare-access-credentials-are-incomplete",
 ]);
+// The same two findings as the command-line doctor prints them since slice 5
+// (the start-up check's problem, prefixed with the setting's name).
+const LIVE_JWT_DOWNGRADE_PREFIXES = [
+  "CF_ACCESS_TEAM_NAME: CF_ACCESS_REQUIRED=1 but CF_ACCESS_TEAM_NAME is empty",
+  "CF_ACCESS_AUD: CF_ACCESS_REQUIRED=1 but CF_ACCESS_AUD is empty",
+];
 
 function applyLiveCloudflareEvidence(
   checks: DoctorCheck[],
@@ -590,7 +927,13 @@ function applyLiveCloudflareEvidence(
     return;
   }
   for (const check of checks) {
-    if (check.status === "failed" && LIVE_JWT_DOWNGRADE_IDS.has(check.id)) {
+    if (
+      check.status === "failed" &&
+      (LIVE_JWT_DOWNGRADE_IDS.has(check.id) ||
+        LIVE_JWT_DOWNGRADE_PREFIXES.some((prefix) =>
+          check.message.startsWith(prefix),
+        ))
+    ) {
       check.status = "warning";
       check.raw = check.raw.replace(/^FAIL(ED)?:/i, "WARN:");
     }
@@ -719,31 +1062,35 @@ function buildApplyEnvUpdates({
 }: {
   config: DoctorConfig;
   env: NodeJS.ProcessEnv;
-  profile: DoctorPublishMode;
+  profile: DoctorProfile;
   options: ApplyOnboardingOptions;
 }) {
   const publicOrigin = normalizePublicOrigin(options.publicOrigin);
   const allowedFileRoots = String(options.allowedFileRoots || "").trim();
-  const proxyMode = isCloudflareMode(profile) || profile === "nginx";
+  // The nginx + company sign-in profile writes what the nginx profile writes.
+  // It never writes a DECKTERM_OIDC_* setting: those come from the company's
+  // administrator and are set by hand (buildManualSteps says so).
+  const mode = profilePublishMode(profile);
+  const proxyMode = isCloudflareMode(mode) || mode === "nginx";
   const updates: Record<string, string> = {
     PORT: config.port || "4174",
     HOST:
-      profile === "direct"
+      mode === "direct"
         ? config.host || "0.0.0.0"
-        : proxyMode || profile === "local"
+        : proxyMode || mode === "local"
           ? "127.0.0.1"
           : config.host || "127.0.0.1",
-    DECKTERM_PUBLISH_MODE: profile,
+    DECKTERM_PUBLISH_MODE: mode,
     TMUX_BACKEND: "1",
     TMUX_SESSION_NAMESPACE: "deckterm",
     ALLOWED_FILE_ROOTS: allowedFileRoots || getAllowedRoots(config, env),
   };
 
-  if (profile !== "local" && publicOrigin) {
+  if (mode !== "local" && publicOrigin) {
     updates.TRUSTED_ORIGINS = publicOrigin;
   }
 
-  if (isStrictAccessMode(profile)) {
+  if (isStrictAccessMode(mode)) {
     updates.CF_ACCESS_REQUIRED = "1";
     if (options.cfAccessTeamName) {
       updates.CF_ACCESS_TEAM_NAME = String(options.cfAccessTeamName).trim();
@@ -762,30 +1109,36 @@ function buildManualSteps({
   profile,
   options,
 }: {
-  profile: DoctorPublishMode;
+  profile: DoctorProfile;
   options: ApplyOnboardingOptions;
 }) {
+  const mode = profilePublishMode(profile);
   const steps = [
     "Restart the DeckTerm service so the new .env values are used.",
   ];
-  if (profile !== "local" && !normalizePublicOrigin(options.publicOrigin)) {
+  if (profile === "nginx-oidc") {
+    steps.push(
+      `Before that restart, set the company sign-in settings (DECKTERM_OIDC_REQUIRED=1 and the DECKTERM_OIDC_* values) by hand, as ${OIDC_GUIDE} describes; the Setup wizard never writes them.`,
+    );
+  }
+  if (mode !== "local" && !normalizePublicOrigin(options.publicOrigin)) {
     steps.push("Set the public hostname before exposing the install.");
   }
-  if (isCloudflareMode(profile)) {
+  if (isCloudflareMode(mode)) {
     if (
-      isStrictAccessMode(profile) &&
+      isStrictAccessMode(mode) &&
       (!options.cfAccessTeamName || !options.cfAccessAud)
     ) {
       steps.push("Fill Cloudflare Access team name and application AUD.");
     }
     steps.push("Create the Cloudflare Tunnel and route DNS to this server.");
   }
-  if (profile === "nginx") {
+  if (mode === "nginx") {
     steps.push(
       "Install nginx, configure TLS, and proxy HTTPS to the local DeckTerm port.",
     );
   }
-  if (profile === "direct") {
+  if (mode === "direct") {
     steps.push(
       "Open only the DeckTerm port you intentionally want available on the LAN.",
     );
@@ -801,22 +1154,23 @@ function buildWizardEnv({
 }: {
   config: DoctorConfig;
   env: NodeJS.ProcessEnv;
-  profile: DoctorPublishMode;
+  profile: DoctorProfile;
   publicOrigin?: string;
 }) {
-  const proxyMode = isCloudflareMode(profile) || profile === "nginx";
+  const mode = profilePublishMode(profile);
+  const proxyMode = isCloudflareMode(mode) || mode === "nginx";
   const origin = getPrimaryOrigin(config, publicOrigin);
   const lines = [
     `PORT=${config.port || "4174"}`,
     `HOST=${proxyMode ? "127.0.0.1" : config.host === "0.0.0.0" ? "127.0.0.1" : config.host || "127.0.0.1"}`,
-    `DECKTERM_PUBLISH_MODE=${profile}`,
+    `DECKTERM_PUBLISH_MODE=${mode}`,
     "TMUX_BACKEND=1",
     "TMUX_SESSION_NAMESPACE=deckterm",
     `ALLOWED_FILE_ROOTS=${getAllowedRoots(config, env)}`,
     `TRUSTED_ORIGINS=${origin}`,
   ];
 
-  if (isStrictAccessMode(profile)) {
+  if (isStrictAccessMode(mode)) {
     lines.push(
       "CF_ACCESS_REQUIRED=1",
       "CF_ACCESS_TEAM_NAME=your-team-name",
@@ -826,31 +1180,50 @@ function buildWizardEnv({
     lines.push("CF_ACCESS_REQUIRED=0");
   }
 
+  if (profile === "nginx-oidc") {
+    // Placeholders and paths only: the IDs come from the company's
+    // administrator, and the key stays in its file (see OIDC_GUIDE).
+    const keyFolder = `${env.HOME || "<home>"}/.config/deckterm`;
+    lines.push(
+      "DECKTERM_OIDC_REQUIRED=1",
+      "DECKTERM_OIDC_TENANT_ID=your-directory-tenant-id",
+      "DECKTERM_OIDC_CLIENT_ID=your-application-client-id",
+      "DECKTERM_OIDC_ISSUER=https://login.microsoftonline.com/your-directory-tenant-id/v2.0",
+      `DECKTERM_OIDC_REDIRECT_URI=${origin}${OIDC_CALLBACK_PATH}`,
+      `DECKTERM_OIDC_CLIENT_KEY_FILE=${keyFolder}/deckterm-oidc-key.pem`,
+      `DECKTERM_OIDC_CLIENT_CERT_FILE=${keyFolder}/deckterm-oidc-cert.pem`,
+    );
+  }
+
   return `${lines.join("\n")}\n`;
 }
 
-function buildSystemdSnippet({
-  cwd,
-  envFile,
-}: {
-  cwd: string;
-  envFile: string;
-}) {
-  return `[Unit]
-Description=DeckTerm
-After=network-online.target
+// The wizard shows the shipped unit template as it is (installer plan,
+// slice 6), read from this release's own tree, never from the working folder.
+const SYSTEMD_UNIT_TEMPLATE = "deploy/systemd/deckterm.service";
+const SYSTEMD_UNIT_TEMPLATE_PATH = resolve(
+  import.meta.dir,
+  "..",
+  SYSTEMD_UNIT_TEMPLATE,
+);
 
-[Service]
-Type=simple
-WorkingDirectory=${cwd}
-EnvironmentFile=${envFile}
-ExecStart=${process.env.HOME || "/home/deploy"}/.bun/bin/bun run start
-Restart=on-failure
-RestartSec=3
+/** The unit template's text, or, when it cannot be read, one comment line
+ *  that names the file (no host path), so the wizard still says where it is. */
+export function readSystemdUnitTemplate(
+  path: string = SYSTEMD_UNIT_TEMPLATE_PATH,
+): string {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return `# The unit template ${SYSTEMD_UNIT_TEMPLATE} could not be read from this release; copy that file from the release folder to ~/.config/systemd/user/deckterm.service.\n`;
+  }
+}
 
-[Install]
-WantedBy=default.target
-`;
+let systemdUnitSnippet: string | undefined;
+
+function buildSystemdSnippet() {
+  systemdUnitSnippet ??= readSystemdUnitTemplate();
+  return systemdUnitSnippet;
 }
 
 function buildCloudflaredSnippet(config: DoctorConfig, publicOrigin?: string) {
@@ -866,19 +1239,43 @@ ingress:
 `;
 }
 
-function buildNginxSnippet(config: DoctorConfig, publicOrigin?: string) {
+function buildNginxSnippet(
+  config: DoctorConfig,
+  publicOrigin?: string,
+  companySignIn = false,
+) {
   const origin = getPrimaryOrigin(config, publicOrigin);
   const hostname = origin.replace(/^https?:\/\//, "");
+  const upstream = `http://127.0.0.1:${config.port || "4174"}`;
+  // Company sign-in: the issuer's one-time code and state arrive in the query
+  // string of the callback, so that one address is not written to the access
+  // log; X-Forwarded-For lets DeckTerm count sign-in attempts per person
+  // rather than for everyone at once (signin-limits.ts).
+  const signInBlock = companySignIn
+    ? `
+    location = ${OIDC_CALLBACK_PATH} {
+        access_log off;
+        proxy_pass ${upstream};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+`
+    : "";
+  const forwardedFor = companySignIn
+    ? "\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;"
+    : "";
   return `server {
     listen 443 ssl http2;
     server_name ${hostname};
-
+${signInBlock}
     location / {
         proxy_pass http://127.0.0.1:${config.port || "4174"};
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
-        proxy_set_header Host $host;
+        proxy_set_header Host $host;${forwardedFor}
         proxy_buffering off;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
@@ -902,18 +1299,19 @@ function buildWizardRemediations({
 }: {
   config: DoctorConfig;
   env: NodeJS.ProcessEnv;
-  profile: DoctorPublishMode;
+  profile: DoctorProfile;
 }) {
   const remediations: SetupWizardRemediation[] = [];
-  const proxyMode = isCloudflareMode(profile) || profile === "nginx";
+  const mode = profilePublishMode(profile);
+  const proxyMode = isCloudflareMode(mode) || mode === "nginx";
 
-  if (config.publishMode !== profile) {
+  if (config.publishMode !== mode) {
     remediations.push({
       id: "publish-mode",
       title: `Use ${getProfileLabel(profile)} profile`,
       detail:
         "Set the publish profile so doctor checks match the intended exposure path.",
-      env: { DECKTERM_PUBLISH_MODE: profile },
+      env: { DECKTERM_PUBLISH_MODE: mode },
     });
   }
 
@@ -958,7 +1356,7 @@ function buildWizardRemediations({
   }
 
   if (
-    isStrictAccessMode(profile) &&
+    isStrictAccessMode(mode) &&
     (!config.cfAccessRequired ||
       !config.cfAccessTeamConfigured ||
       !config.cfAccessAudienceConfigured)
@@ -976,7 +1374,7 @@ function buildWizardRemediations({
     });
   }
 
-  if (isCloudflareMode(profile)) {
+  if (isCloudflareMode(mode)) {
     remediations.push({
       id: "cloudflared-service",
       title: "Install and route cloudflared",
@@ -990,7 +1388,7 @@ function buildWizardRemediations({
     });
   }
 
-  if (profile === "nginx") {
+  if (mode === "nginx") {
     remediations.push({
       id: "nginx-proxy",
       title: "Install nginx reverse proxy",
@@ -1002,38 +1400,56 @@ function buildWizardRemediations({
     });
   }
 
+  // Company sign-in: by name only, and never written by the wizard (the
+  // values come from the company's administrator; the key stays in a file).
+  if (
+    profile === "nginx-oidc" &&
+    (!config.oidcRequired || config.oidcSettingsMissing.length > 0)
+  ) {
+    const missing = [
+      ...config.oidcSettingsMissing,
+      ...(config.oidcRequired ? [] : ["DECKTERM_OIDC_REQUIRED=1 (last)"]),
+    ];
+    remediations.push({
+      id: "company-sign-in",
+      title: "Configure company sign-in (Microsoft Entra ID)",
+      detail: `Set these by hand, as ${OIDC_GUIDE} describes: ${missing.join(", ")}.`,
+    });
+  }
+
   return remediations;
 }
 
 function buildSetupWizard({
   config,
   env,
-  cwd,
-  envFile,
   requestedProfile,
   publicOrigin,
 }: {
   config: DoctorConfig;
   env: NodeJS.ProcessEnv;
-  cwd: string;
-  envFile: string;
   requestedProfile?: string;
   publicOrigin?: string;
 }): SetupWizardPlan {
   const profile = requestedProfile
-    ? normalizePublishMode(requestedProfile)
-    : config.publishMode;
+    ? normalizeProfile(requestedProfile)
+    : detectedProfile(config);
+  const mode = profilePublishMode(profile);
   const snippets: SetupWizardPlan["snippets"] = {
     env: buildWizardEnv({ config, env, profile, publicOrigin }),
-    systemd: buildSystemdSnippet({ cwd, envFile }),
+    systemd: buildSystemdSnippet(),
     firewall: buildFirewallSnippet(),
   };
 
-  if (isCloudflareMode(profile)) {
+  if (isCloudflareMode(mode)) {
     snippets.cloudflared = buildCloudflaredSnippet(config, publicOrigin);
   }
-  if (profile === "nginx") {
-    snippets.nginx = buildNginxSnippet(config, publicOrigin);
+  if (mode === "nginx") {
+    snippets.nginx = buildNginxSnippet(
+      config,
+      publicOrigin,
+      profile === "nginx-oidc",
+    );
   }
 
   const snippetList: SetupWizardSnippet[] = [
@@ -1135,6 +1551,138 @@ async function resolveDoctorContext(options: RunDoctorOptions) {
   return { cwd, env, lifecycle, envFile };
 }
 
+/**
+ * Checks on the settings file that the generic config above cannot show:
+ * an unknown publish mode is an error (the slice 1 start-up check's own
+ * problem, so the server, this report and the command-line doctor say the
+ * same; DoctorConfig.publishMode falls back to "local" for display), and the
+ * port the file names against the port this server is bound to.
+ */
+async function settingsChecks({
+  envFile,
+  env,
+  config,
+  runtime,
+}: {
+  envFile: string;
+  env: NodeJS.ProcessEnv;
+  config: DoctorConfig;
+  runtime?: { host: string; port: number } | null;
+}): Promise<DoctorCheck[]> {
+  const checks: DoctorCheck[] = [];
+  const { values, multiLine } = await readSettingsValues({ envFile, env });
+  for (const { key, line } of multiLine) {
+    checks.push(createConfigCheck("failed", multiLineValueMessage(key, line)));
+  }
+  const mode = values.DECKTERM_PUBLISH_MODE || "";
+  if (!Object.hasOwn(PUBLISH_MODES, mode)) {
+    const port = Number.parseInt(config.port, 10);
+    for (const problem of validateStartupConfig(values, {
+      host: config.host,
+      port: Number.isFinite(port) ? port : 0,
+    })) {
+      if (
+        problem.key === "DECKTERM_PUBLISH_MODE" &&
+        problem.problem.startsWith("Unknown publish mode")
+      ) {
+        checks.push(createConfigCheck("failed", problemMessage(problem)));
+      }
+    }
+  }
+  if (runtime && String(runtime.port) !== String(config.port)) {
+    checks.push(
+      createConfigCheck(
+        "warning",
+        portDiffersMessage(String(config.port), String(runtime.port)),
+      ),
+    );
+  }
+  return checks;
+}
+
+/**
+ * Company sign-in checks (slice O8), when DECKTERM_OIDC_REQUIRED is set or the
+ * nginx + company sign-in profile is asked for. Every finding is the start-up
+ * check's own (backend/services/oidc-config.ts), so a missing or malformed
+ * setting is named and never shown: no key, certificate, secret or token,
+ * not even its length. A server that has company sign-in on fails on an
+ * error (it would not start); a profile only asked for warns.
+ */
+async function companySignInChecks({
+  envFile,
+  env,
+  profile,
+  companySignIn,
+}: {
+  envFile: string;
+  env: NodeJS.ProcessEnv;
+  profile?: string;
+  companySignIn?: CompanySignInDoctorContext;
+}): Promise<DoctorCheck[]> {
+  const { values } = await readSettingsValues({ envFile, env });
+  const switchedOn = oidcSignInRequested(values);
+  const asked = Boolean(profile) && normalizeProfile(profile) === "nginx-oidc";
+  if (!switchedOn && !asked) return [];
+  const checks: DoctorCheck[] = [];
+  if (!switchedOn) {
+    checks.push(
+      createConfigCheck(
+        "warning",
+        `DECKTERM_OIDC_REQUIRED: company sign-in is not switched on. Fix: set the DECKTERM_OIDC_* settings, then DECKTERM_OIDC_REQUIRED=1, and restart DeckTerm (${OIDC_GUIDE})`,
+      ),
+    );
+  }
+  // The running service read the key at start-up only (design 8). A fresh
+  // check of the settings file opens the key and certificate files, so only
+  // a caller who may see everything in Setup gets it: the next start reads
+  // these settings, which can differ from the ones this start read (a new
+  // certificate, an edited setting, the profile asked before switching on).
+  // Everyone else gets what start-up established, which names no file.
+  let problems: readonly StartupProblem[] | null = null;
+  if (!companySignIn || companySignIn.freshRead) {
+    ({ problems } = await validateOidcConfig(
+      switchedOn ? values : { ...values, DECKTERM_OIDC_REQUIRED: "1" },
+    ));
+  } else if (companySignIn.startup) {
+    problems = companySignIn.startup.problems;
+  } else {
+    checks.push(
+      createConfigCheck(
+        "warning",
+        "company sign-in: this server did not start with it, so its settings are checked when DeckTerm starts; an administrator who may see everything in Setup sees each setting here",
+      ),
+    );
+  }
+  for (const problem of problems ?? []) {
+    checks.push(
+      createConfigCheck(
+        problem.level === "error" && switchedOn ? "failed" : "warning",
+        problemMessage(problem),
+      ),
+    );
+  }
+  if (problems && !problems.some((problem) => problem.level === "error")) {
+    checks.push(
+      createConfigCheck(
+        "ok",
+        "company sign-in settings are complete, and the certificate belongs to the private key",
+      ),
+    );
+  }
+  // Who may be added (isolation plan slice I1, sign-in design 6.3).
+  if (!isOsIsolationEnabled(values)) {
+    checks.push(
+      isTrustedTeamDeclared(values)
+        ? createConfigCheck("warning", OIDC_TRUSTED_TEAM_SENTENCE)
+        : createConfigCheck(
+            "warning",
+            "per-user isolation is off and no trusted team is declared, so DeckTerm adds nobody but the owner (team_requires_isolation); set DECKTERM_OS_ISOLATION=1 (recommended) or DECKTERM_TRUSTED_TEAM=1",
+          ),
+    );
+  }
+  return checks;
+}
+
 export async function runOnboardingDoctor(
   options: RunDoctorOptions = {},
 ): Promise<OnboardingDoctorResult> {
@@ -1188,15 +1736,31 @@ export async function runOnboardingDoctor(
     ];
   }
 
-  checks = [
-    ...checks,
+  // The server's own checks. A line the command-line doctor already printed
+  // (the same message, so the same id) is not repeated.
+  const scriptIds = new Set(checks.map((check) => check.id));
+  const ownChecks = [
+    ...(await settingsChecks({
+      envFile,
+      env,
+      config,
+      runtime: options.runtime,
+    })),
     ...(await buildDeploymentChecks({
       config,
       env,
       lifecycle,
       needrestartConfigDir: options.needrestartConfigDir,
+      tmuxSocketPath: options.tmuxSocketPath,
     })),
-  ];
+    ...(await companySignInChecks({
+      envFile,
+      env,
+      profile: options.profile,
+      companySignIn: options.companySignIn,
+    })),
+  ].filter((check) => !scriptIds.has(check.id));
+  checks = [...checks, ...ownChecks, ...(options.extraChecks ?? [])];
   applyLiveCloudflareEvidence(checks, requestContext);
   const liveJwtRescue =
     requestContext.viaCloudflare &&
@@ -1220,34 +1784,61 @@ export async function runOnboardingDoctor(
     checks,
     config,
     requestContext,
+    runtime: {
+      host: options.runtime?.host ?? null,
+      port: options.runtime ? String(options.runtime.port) : null,
+    },
     recommendations: buildRecommendations(config, checks, requestContext),
     wizard: buildSetupWizard({
       config,
       env,
-      cwd,
-      envFile,
       requestedProfile: options.profile,
       publicOrigin: requestContext.publicOrigin,
     }),
   };
 }
 
+/**
+ * Replaces every occurrence of the given host paths in a doctor report's
+ * strings with a label, keeping the report's shape so the Setup page still renders.
+ * Used for an actor who may not see every path (path-visibility.ts): a path
+ * whose label is itself stays. Matching and boundaries: buildPathRedactor.
+ */
+export function redactDoctorPaths(
+  report: OnboardingDoctorResult,
+  paths: Array<{ path: string; label: string }>,
+): OnboardingDoctorResult {
+  const redact = buildPathRedactor(paths);
+  const walk = (node: unknown): unknown => {
+    if (typeof node === "string") return redact(node);
+    if (Array.isArray(node)) return node.map(walk);
+    if (node && typeof node === "object") {
+      return Object.fromEntries(
+        Object.entries(node).map(([key, entry]) => [key, walk(entry)]),
+      );
+    }
+    return node;
+  };
+  const redacted = walk(report) as OnboardingDoctorResult;
+  // Most check ids are a slug of the message, so they carry the path too.
+  redacted.checks = redacted.checks.map((check, index) => {
+    const original = report.checks[index];
+    return original && original.id === slugifyCheckId(original.message)
+      ? { ...check, id: slugifyCheckId(check.message) }
+      : check;
+  });
+  return redacted;
+}
+
 export async function applyOnboardingProfile(
   options: ApplyOnboardingOptions = {},
 ): Promise<OnboardingApplyResult> {
   const { cwd, env, envFile } = await resolveDoctorContext(options);
-  const profile = normalizePublishMode(options.profile);
+  const profile = normalizeProfile(options.profile);
   const config = await readEnvConfig({ envFile, env });
   const updates = buildApplyEnvUpdates({ config, env, profile, options });
 
-  let currentContent = "";
-  try {
-    currentContent = await readFile(envFile, "utf8");
-  } catch {
-    currentContent = "";
-  }
-
-  await writeFile(envFile, upsertEnvContent(currentContent, updates));
+  await writeEnvFileUpdates(envFile, updates);
 
   return {
     profile,
@@ -1275,7 +1866,9 @@ export async function applyOnboardingRemediation(
   const { cwd, env, envFile } = await resolveDoctorContext(options);
 
   const config = await readEnvConfig({ envFile, env });
-  const profile = normalizePublishMode(options.profile || config.publishMode);
+  const profile = options.profile
+    ? normalizeProfile(options.profile)
+    : detectedProfile(config);
   const remediations = buildWizardRemediations({ config, env, profile });
   const found = remediations.find((r) => r.id === remediationId);
 
@@ -1297,14 +1890,7 @@ export async function applyOnboardingRemediation(
     updates.TRUSTED_ORIGINS = String(options.publicOrigin).trim();
   }
 
-  let currentContent = "";
-  try {
-    currentContent = await readFile(envFile, "utf8");
-  } catch {
-    currentContent = "";
-  }
-
-  await writeFile(envFile, upsertEnvContent(currentContent, updates));
+  await writeEnvFileUpdates(envFile, updates);
 
   const report = await runOnboardingDoctor({
     ...options,

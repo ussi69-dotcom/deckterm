@@ -40,7 +40,7 @@ sudo -n bash "$REPO_ROOT/scripts/broker/install-broker.sh" \
   --namespace "${DECKTERM_E2E_BROKER_NS:-deckterm-dev}" >/dev/null
 sudo -n "$BROKER" check >/dev/null || die "broker self-check failed after install"
 
-say "create throwaway accounts (dtalice/dtbob)"
+say "create throwaway accounts (dtalice/dtbob/dtcarol)"
 sudo -n bash "$REPO_ROOT/scripts/isolation-e2e/setup-accounts.sh" >/dev/null
 
 # ── Run the spec ───────────────────────────────────────────────────────────

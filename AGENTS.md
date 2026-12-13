@@ -19,13 +19,14 @@ deckterm/
 │   ├── assets/                  # Generated, self-hosted browser dependencies
 │   └── vendor/                  # xterm.js libraries; do not edit
 ├── scripts/                     # Assets, backup/restore, release and broker tools
-├── ops/systemd/                 # Optional backup service/timer templates
+├── deploy/                      # Units, needrestart exemption, tunnel and nginx examples
+├── ops/systemd/                 # This project's own backup units
 └── package.json                 # Runtime, checks and test commands
 ```
 
 ## Stack
 
-- **Runtime:** Bun 1.3.5+; `Bun.Terminal` is the PTY API.
+- **Runtime:** Bun, exactly the version in `.bun-version` for an install; `Bun.Terminal` is the PTY API.
 - **Backend:** Hono, native Bun WebSocket, SQLite state, optional Cloudflare
   Access, and a guarded filesystem executor.
 - **Frontend:** Vanilla JS, xterm.js, and locally served pinned assets.
@@ -48,13 +49,23 @@ does not itself authorize or perform a production deployment.
 
 ## Environments
 
-| Port | Purpose     | Source                                    | Systemd service        |
-| ---- | ----------- | ----------------------------------------- | ---------------------- |
-| 4173 | Production  | `/home/deploy/apps/deckterm/prod/current` | `deckterm.service`     |
-| 4174 | Development | `/home/deploy/deckterm_dev`               | `deckterm-dev.service` |
+| Port | Purpose     | Source                                            | Systemd user unit      |
+| ---- | ----------- | ------------------------------------------------- | ---------------------- |
+| 4173 | Production  | release link `<DEPLOY_ROOT>/prod/current`         | `deckterm.service`     |
+| 4174 | Development | a checkout on branch `dev`                        | `deckterm-dev.service` |
 
 Development and production must use separate `DECKTERM_STATE_DIR` values and
 tmux sockets.
+
+This project's two servers run a private tmux 3.8 build from `~/opt/tmux-3.8/bin`
+of the service account (`scripts/build-tmux.sh`; a systemd drop-in puts it first
+on `PATH`); the system `/usr/bin/tmux` there is 3.4 and cannot talk to their
+servers. Inspect a DeckTerm socket only with the 3.8 binary, and never
+remove the drop-in without stopping that instance's tmux server.
+
+A tmux attach client that exits is a detach: the catalog row ends only when
+`sessionLiveness()` proves the tmux session `missing`; otherwise the server
+re-attaches (test: `backend/attach-exit-liveness.test.ts`).
 
 ## Code map
 
@@ -82,7 +93,7 @@ tmux sockets.
 | `/ws/terminals/:id`         | WS        | Terminal I/O stream                      |
 | `/api/browse?path=`         | GET       | List an authorized directory             |
 | `/api/files/download?path=` | GET       | Download an authorized regular file      |
-| `/api/files/upload?path=`   | POST      | Upload into an authorized directory      |
+| `/api/files/upload?path=`   | POST      | Upload into an authorized directory; a taken name is refused (409) unless `onExists=keep_both` or `onExists=replace` (old file to Trash first) |
 | `/api/files/mkdir?path=`    | POST      | Create a directory                       |
 | `/api/files`                | DELETE    | Move an item to same-root Trash          |
 | `/api/files/rename`         | POST      | Rename an item                           |
@@ -97,22 +108,33 @@ adds it through `web/api-client.js`; keep new client mutations on that path.
 
 ## Runtime configuration
 
-| Variable                                | Default              | Meaning                                                         |
-| --------------------------------------- | -------------------- | --------------------------------------------------------------- |
-| `PORT`                                  | `4174`               | HTTP port                                                       |
-| `HOST`                                  | `127.0.0.1`          | Bind address; safe local default                                |
-| `OPENCODE_WEB_DEBUG`                    | `0`                  | DeckTerm debug logging compatibility name                       |
-| `OPENCODE_WEB_MAX_TERMINALS`            | `10`                 | Global PTY cap                                                  |
-| `MAX_TERMINALS_PER_USER`                | `10`                 | Per-actor PTY cap                                               |
-| `ALLOWED_FILE_ROOTS`                    | service home         | Authorized legacy file roots                                    |
-| `DECKTERM_STATE_DIR`                    | `~/.deckterm`        | Private database, tmux and task state                           |
-| `TRUSTED_ORIGINS`                       | empty for local mode | Exact comma-separated HTTP(S) browser origins                   |
-| `CF_ACCESS_REQUIRED`                    | `0`                  | Require Cloudflare Access JWT validation                        |
-| `CF_ACCESS_TEAM_NAME` / `CF_ACCESS_AUD` | empty                | Required issuer team and audience when CF Access is required    |
-| `DECKTERM_OS_ISOLATION`                 | `0`                  | Enable mapped-user brokered operations; unmapped work is denied |
-| `DECKTERM_RELEASE`                      | inferred             | Release identity returned by health                             |
-| `DECKTERM_OPERATOR_TMUX_DIR`            | `/tmp/tmux-<uid>`    | Operator tmux socket folder (owned by the service user, 0700)   |
-| `DECKTERM_OPERATOR_TMUX_BIN`            | `/usr/bin/tmux`      | tmux binary the operator servers run                            |
+| Variable | Default | Meaning |
+|---|---|---|
+| `PORT` | `4174` | HTTP port (the installer picks the first free one from 4173) |
+| `HOST` | `127.0.0.1` | Bind address; safe local default |
+| `OPENCODE_WEB_DEBUG` | unset | `1` turns debug logging on (compatibility name) |
+| `OPENCODE_WEB_MAX_TERMINALS` | `40` | Server-wide terminal cap (per person: `MAX_TERMINALS_PER_USER`, 10) |
+| `MAX_TERMINALS_PER_USER` | `10` | Per-actor PTY cap |
+| `ALLOWED_FILE_ROOTS` | service home | Authorized legacy file roots, comma-separated |
+| `DECKTERM_STATE_DIR` | `~/.deckterm` | Private database, tmux and task state |
+| `TMUX_BACKEND` | unset (off) | `1` keeps terminals in tmux; the installer sets it |
+| `DECKTERM_PUBLISH_MODE` | empty (= `local`) | `local`, `cloudflare-access` (`cloudflare`), `cloudflare-tunnel`, `nginx`, `direct`; anything else refuses to start |
+| `TRUSTED_ORIGINS` | empty | Exact comma-separated HTTP(S) browser origins |
+| `CF_ACCESS_REQUIRED` | unset (off) | `1` requires Cloudflare Access JWT validation |
+| `CF_ACCESS_TEAM_NAME` / `CF_ACCESS_AUD` | empty | Required issuer team and audience when CF Access is required |
+| `DECKTERM_OIDC_REQUIRED` | unset | `1` switches on company sign-in (Entra ID); `DECKTERM_OIDC_*` hold its values |
+| `DECKTERM_OS_ISOLATION` | unset (off) | `1`: terminals, files, git and search run as each person's mapped Unix account through the root helper, or are denied |
+| `DECKTERM_TRUSTED_TEAM` | unset | Trusted-team declaration: `1` allows a second person while isolation is off (all act as the service account); audited at every start |
+| `DECKTERM_MIN_UID` | `1000` | Lowest mappable Unix user id |
+| `DECKTERM_OS_USERS_GROUP` | `deckterm-users` | Group a mappable account must be in |
+| `DECKTERM_PRIVILEGED_GIDS` | empty | Extra group ids that make an account unmappable |
+| `DECKTERM_ISOLATION_PER_UID_CAP` | `8` | Concurrent brokered file/git/search operations per uid (`429` above) |
+| `DECKTERM_ISOLATION_GLOBAL_CAP` | `64` | The same across all users |
+| `DECKTERM_RELEASE` | `RELEASE_ID` file, else `dev` | Release identity returned by health |
+| `DECKTERM_OPERATOR_TMUX_DIR` | `/tmp/tmux-<uid>` | Operator tmux socket folder (owned by the service user, 0700) |
+| `DECKTERM_OPERATOR_TMUX_BIN` | `/usr/bin/tmux` | tmux binary the operator servers run |
+
+The full table, checked against the code, is in `README.md` ("Configuration").
 
 Public or proxy publishing, and Cloudflare Access, require explicit
 `TRUSTED_ORIGINS`; the server refuses to start without them. Values must be
@@ -135,25 +157,29 @@ performs bounded expiry cleanup during a later explicit delete.
   overwrites an existing destination. The Trash is private (`0700`), so a
   second mapped Unix user sharing one writable root is refused rather than
   silently deleting permanently.
-- The installed root-owned filesystem helper is a separate host prerequisite
-  for `DECKTERM_OS_ISOLATION=1`. Do not replace it as part of an ordinary
-  application release, and do not claim brokered Trash support until its
-  reviewed helper version is installed.
+- The root helper (launch broker and filesystem helper) is installed by root,
+  outside the release, and is a prerequisite for `DECKTERM_OS_ISOLATION=1`. A
+  release does not install it: the administrator runs the root step with
+  `--isolation` again for each new release (`docs/install-dedicated-server.md`,
+  section 7). Do not claim brokered features until the matching helper is
+  installed.
 
 ## Deployment and operations
 
 - A push to `main` is expected to use `.github/workflows/deploy-main.yml`.
   Verify the `Deploy Main` conclusion before saying production changed.
 - Do not manually deploy production unless explicitly requested. A requested
-  manual deploy must use `DEPLOY_ROOT=/home/deploy/apps/deckterm/prod`.
+  manual deploy must use `DEPLOY_ROOT=<DEPLOY_ROOT>/prod`, where `<DEPLOY_ROOT>`
+  is the deploy job's repository variable (`deploy/README.md`).
 - A deployment using this release driver takes its production backup, restore,
   preflight and schema checks from the active reviewed release; the incoming
   tree is only `SOURCE_DIR`. The first rollout of this driver trust boundary
   needs the separate reviewed bootstrap described in
   [docs/upgrade-and-backup-runbook.md](docs/upgrade-and-backup-runbook.md).
-- Backup timer templates are provided but are not installed by deployment.
-  Enable or change production timers, off-host copies, or host privileges only
-  under their own authorized operation.
+- Backup timer templates are provided but are not installed by deployment
+  (the installer installs `deploy/systemd/deckterm-backup.*` with
+  `--with-backup`). Enable or change production timers, off-host copies, or
+  host privileges only under their own authorized operation.
 
 ## Anti-patterns
 

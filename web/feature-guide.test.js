@@ -234,3 +234,21 @@ test("the Agents overview has its lines, shortcuts and Help entries", () => {
   expect(titles).toContain("Agents panel");
   expect(titles).toContain("Next agent");
 });
+
+// Company sign-in, slice O7: Sign out has one line, shared by the tools sheet
+// row and the palette row.
+test("the sign-out action has one plain line, the same in the tools sheet and the palette", () => {
+  const text = describeAction("sign-out");
+  expect(text.length).toBeGreaterThan(0);
+  expect(text.length).toBeLessThanOrEqual(MAX_DESCRIPTION_LENGTH);
+  expect(text).toContain("terminals keep running");
+  expect(describePaletteAction("sign-out")).toBe(text);
+  expect(toolbarActionIds()).toContain("sign-out");
+});
+
+// Look slice 8: the phone summary chip counts errors too, and its line says so.
+test("the agents-chip line names the error count", () => {
+  const text = describeAction("agents-chip");
+  expect(text).toContain("error (×)");
+  expect(text.length).toBeLessThanOrEqual(MAX_DESCRIPTION_LENGTH);
+});

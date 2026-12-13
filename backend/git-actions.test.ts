@@ -1,6 +1,10 @@
 import { ApiRequest as Request } from "./test-support/api-request";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import {
+  GIT_TOP_CHANGED_MESSAGE,
+  GIT_TOP_UNKNOWN_MESSAGE,
+} from "./git-readonly";
 import { mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -1040,4 +1044,1069 @@ test("status leaves out a name that is not valid UTF-8 instead of a lossy path",
     rmSync(bad, { force: true });
     await rm(join(repo, "plain-next.txt"), { force: true });
   }
+});
+
+test("discard handles names git would quote (space, non-ASCII) for untracked and tracked files", async () => {
+  await writeFile(join(repo, "tracked space.txt"), "committed\n");
+  await git(repo, "add", "tracked space.txt");
+  await git(repo, "commit", "-m", "add tracked space");
+  await writeFile(join(repo, "tracked space.txt"), "dirty\n");
+  await writeFile(join(repo, "with space.txt"), "tmp\n");
+  await writeFile(join(repo, "příloha.txt"), "tmp\n");
+  const res = await post("/api/git/discard", {
+    cwd: repo,
+    paths: ["tracked space.txt", "with space.txt", "příloha.txt"],
+    confirm: true,
+  });
+  expect(res.status).toBe(200);
+  const data = (await res.json()) as any;
+  expect(data.ok).toBe(true);
+  expect(data.discarded.tracked).toEqual(["tracked space.txt"]);
+  expect([...data.discarded.untracked].sort()).toEqual(
+    ["příloha.txt", "with space.txt"].sort(),
+  );
+  expect(await Bun.file(join(repo, "with space.txt")).exists()).toBe(false);
+  expect(await Bun.file(join(repo, "příloha.txt")).exists()).toBe(false);
+  expect(await readFile(join(repo, "tracked space.txt"), "utf8")).toBe(
+    "committed\n",
+  );
+});
+
+test("log keeps a subject that contains | intact, with the right author and date", async () => {
+  await git(repo, "commit", "--allow-empty", "-m", "init|pipe | more");
+  const res = await getJson(
+    `/api/git/log?cwd=${encodeURIComponent(repo)}&limit=1`,
+  );
+  expect(res.status).toBe(200);
+  const data = (await res.json()) as any;
+  expect(data.commits.length).toBe(1);
+  const [commit] = data.commits;
+  expect(commit.message).toBe("init|pipe | more");
+  expect(commit.author).toBe("DeckTerm Test");
+  expect(commit.date).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+  expect(commit.fullHash).toBe((await git(repo, "rev-parse", "HEAD")).trim());
+  expect(commit.fullHash.startsWith(commit.hash)).toBe(true);
+});
+
+test("log with a negative limit does not return more than the default 50 commits", async () => {
+  const total = Number((await git(repo, "rev-list", "--count", "HEAD")).trim());
+  for (let i = total; i <= 55; i++) {
+    await git(repo, "commit", "--allow-empty", "-q", "-m", `filler ${i}`);
+  }
+  expect(
+    Number((await git(repo, "rev-list", "--count", "HEAD")).trim()),
+  ).toBeGreaterThan(50);
+  const res = await getJson(
+    `/api/git/log?cwd=${encodeURIComponent(repo)}&limit=-5`,
+  );
+  expect(res.status).toBe(200);
+  const data = (await res.json()) as any;
+  expect(data.commits.length).toBeGreaterThan(0);
+  expect(data.commits.length).toBeLessThanOrEqual(50);
+});
+
+// ── The Git panel in a subfolder of the repository ──
+// The panel's folder follows the terminal or the Files window, so it can be a
+// subfolder of the repository. `git status` prints every path from the
+// repository's top folder wherever it runs, and the panel sends those same
+// paths back to stage, unstage, discard and diff.
+
+async function subfolderRepo(name: string): Promise<{ top: string; sub: string }> {
+  const { mkdir } = await import("node:fs/promises");
+  const top = join(allowedRoot, name);
+  await git(allowedRoot, "init", "-b", "main", name);
+  await git(top, "config", "user.email", "test@deckterm.local");
+  await git(top, "config", "user.name", "DeckTerm Test");
+  const sub = join(top, "sub");
+  await mkdir(sub);
+  await writeFile(join(sub, "a.txt"), "one\n");
+  await writeFile(join(sub, "b.txt"), "keep\n");
+  await git(top, "add", ".");
+  await git(top, "commit", "-m", "initial");
+  await writeFile(join(sub, "a.txt"), "two\n");
+  await writeFile(join(sub, "b.txt"), "changed\n");
+  await writeFile(join(sub, "new.txt"), "fresh\n");
+  return { top, sub };
+}
+
+async function subfolderDiff(sub: string, path: string, staged = false) {
+  const params = new URLSearchParams({ cwd: sub, path });
+  if (staged) params.set("staged", "1");
+  const res = await app.fetch(
+    new Request(`http://deckterm.test/api/git/diff?${params.toString()}`),
+  );
+  expect(res.status).toBe(200);
+  return ((await res.json()) as any).diff as string;
+}
+
+test("from a subfolder, stage and unstage take the paths status listed", async () => {
+  const { top, sub } = await subfolderRepo("subfolder-stage");
+  const status = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/git/status?cwd=${encodeURIComponent(sub)}`,
+    ),
+  );
+  expect(status.status).toBe(200);
+  const statusData = (await status.json()) as any;
+  const listed = statusData.files.map((f: any) => f.path);
+  expect(listed.sort()).toEqual(["sub/a.txt", "sub/b.txt", "sub/new.txt"]);
+  const staged = await post("/api/git/stage", {
+    cwd: sub,
+    paths: ["sub/a.txt"],
+  });
+  expect(staged.status).toBe(200);
+  expect((await git(top, "diff", "--cached", "--name-only")).trim()).toBe(
+    "sub/a.txt",
+  );
+
+  const unstaged = await post("/api/git/unstage", {
+    cwd: sub,
+    paths: ["sub/a.txt"],
+  });
+  expect(unstaged.status).toBe(200);
+  expect((await git(top, "diff", "--cached", "--name-only")).trim()).toBe("");
+});
+
+test("from a subfolder, the diff shows the change of a path status listed", async () => {
+  const { top, sub } = await subfolderRepo("subfolder-diff");
+  expect(await subfolderDiff(sub, "sub/a.txt")).toContain("+two");
+  // A new file that git does not track yet shows as a whole addition.
+  expect(await subfolderDiff(sub, "sub/new.txt")).toContain("+fresh");
+  await git(top, "add", "--", "sub/a.txt");
+  expect(await subfolderDiff(sub, "sub/a.txt", true)).toContain("+two");
+});
+
+test("from a subfolder, discard restores and removes the paths status listed", async () => {
+  const { sub } = await subfolderRepo("subfolder-discard");
+  const res = await post("/api/git/discard", {
+    cwd: sub,
+    paths: ["sub/b.txt", "sub/new.txt"],
+    confirm: true,
+  });
+  expect(res.status).toBe(200);
+  expect(await readFile(join(sub, "b.txt"), "utf8")).toBe("keep\n");
+  expect(await Bun.file(join(sub, "new.txt")).exists()).toBe(false);
+  // The other change in the folder is left alone.
+  expect(await readFile(join(sub, "a.txt"), "utf8")).toBe("two\n");
+});
+
+test("from a subfolder, status gives the top folder and says it lies inside the granted root", async () => {
+  // The page joins status paths to `root` only when `rootInGrant` is not
+  // false; the server's git calls use the same rule.
+  const { top, sub } = await subfolderRepo("subfolder-root");
+  const res = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/git/status?cwd=${encodeURIComponent(sub)}`,
+    ),
+  );
+  expect(res.status).toBe(200);
+  const data = (await res.json()) as any;
+  expect(data.root).toBe((await git(top, "rev-parse", "--show-toplevel")).trim());
+  expect(data.rootInGrant).toBe(true);
+});
+
+test("from a subfolder, the resolve flow reads, writes and stages the file status listed", async () => {
+  // The page's merge-conflict resolve joins the status path to the top folder,
+  // writes the file through the file route (the same granted root as the
+  // panel's subfolder) and stages it with the panel's own folder as cwd.
+  const { mkdir } = await import("node:fs/promises");
+  const { top, sub } = await subfolderRepo("subfolder-resolve");
+  await mkdir(join(top, "other"));
+  await writeFile(join(top, "other", "b.txt"), "conflicted\n");
+  const abs = join(top, "other", "b.txt");
+  const read = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/files/content?path=${encodeURIComponent(abs)}`,
+    ),
+  );
+  expect(read.status).toBe(200);
+  const { mtimeMs } = (await read.json()) as any;
+  const written = await app.fetch(
+    new Request("http://deckterm.test/api/files/content", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: abs, content: "resolved\n", expectedMtimeMs: mtimeMs }),
+    }),
+  );
+  expect(written.status).toBe(200);
+  const staged = await post("/api/git/resolve-stage", {
+    cwd: sub,
+    paths: ["other/b.txt"],
+    resolution: "ours",
+  });
+  expect(staged.status).toBe(200);
+  expect((await git(top, "diff", "--cached", "--name-only")).trim()).toBe(
+    "other/b.txt",
+  );
+  expect(await readFile(abs, "utf8")).toBe("resolved\n");
+});
+
+// When the top folder is known but cannot be used from here, every path call
+// answers this refusal and starts no git.
+const GIT_TOP_REFUSAL_MESSAGE =
+  "This folder is inside a repository whose top folder cannot be used from here (it lies outside the folder you have access to, belongs to another repository, or the server's root helper is older than this release). Open the Git panel in the repository's top folder.";
+
+async function expectTopRefusal(res: Response, error: string) {
+  expect(res.status).toBe(409);
+  expect(await res.json()).toEqual({
+    error,
+    reason: "git_top_unavailable",
+    message: GIT_TOP_REFUSAL_MESSAGE,
+  });
+}
+
+// A repository's own configuration can make git name a top folder that
+// belongs to another repository: here /outer is a repository, and inside it
+// /outer/p/.git has core.worktree=/outer. From /outer/p/sub git answers
+// /outer as the top folder, but git started in /outer finds /outer/.git.
+// The panel's calls must never act on that other repository.
+test("from a subfolder, a top folder that belongs to another repository is refused and the outer repository is untouched", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const outer = join(allowedRoot, "nested-outer");
+  await git(allowedRoot, "init", "-b", "main", "nested-outer");
+  await git(outer, "config", "user.email", "test@deckterm.local");
+  await git(outer, "config", "user.name", "DeckTerm Test");
+  await git(outer, "init", "-b", "main", "p");
+  await git(join(outer, "p"), "config", "core.worktree", outer);
+  await git(join(outer, "p"), "config", "user.email", "test@deckterm.local");
+  await git(join(outer, "p"), "config", "user.name", "DeckTerm Test");
+  const sub = join(outer, "p", "sub");
+  await mkdir(sub);
+  await writeFile(join(outer, "f.txt"), "base\n");
+  // Outer repository: committed, then a staged change.
+  await git(outer, "add", "f.txt");
+  await git(outer, "commit", "-m", "outer base");
+  // Inner repository (work tree /outer): the same file name, also committed.
+  await git(sub, "add", "--", join(outer, "f.txt"));
+  await git(sub, "commit", "-m", "inner base");
+  await writeFile(join(outer, "f.txt"), "staged\n");
+  await git(outer, "add", "f.txt");
+  await git(sub, "add", "--", join(outer, "f.txt"));
+  await writeFile(join(outer, "f.txt"), "working\n");
+
+  const outerState = async () => ({
+    status: await git(outer, "status", "--porcelain"),
+    staged: await git(outer, "diff", "--cached"),
+    content: await readFile(join(outer, "f.txt"), "utf8"),
+  });
+  const before = await outerState();
+  expect(before.status).toContain("MM f.txt");
+
+  await expectTopRefusal(
+    await post("/api/git/stage", { cwd: sub, paths: ["f.txt"] }),
+    "Git add failed",
+  );
+  expect(await outerState()).toEqual(before);
+  await expectTopRefusal(
+    await post("/api/git/unstage", { cwd: sub, paths: ["f.txt"] }),
+    "Git restore failed",
+  );
+  expect(await outerState()).toEqual(before);
+  await expectTopRefusal(
+    await post("/api/git/discard", { cwd: sub, paths: ["f.txt"], confirm: true }),
+    "Git restore failed",
+  );
+  expect(await outerState()).toEqual(before);
+});
+
+// Pins what git 2.43 does: when core.worktree names a symbolic link inside
+// the granted root that points outside it, `rev-parse --show-toplevel` prints
+// the real folder outside, which the server refuses as a top folder. Whatever
+// git answers, the panel's calls must change nothing outside the root.
+test("from a subfolder, a work tree linked outside the granted root is refused and left alone", async () => {
+  const { mkdir, readdir, symlink } = await import("node:fs/promises");
+  const home = process.env.HOME || "/tmp";
+  const outside = await mkdtemp(join(home, ".deckterm-gitactions-outside-"));
+  try {
+    const repo = join(allowedRoot, "linked-worktree");
+    await git(allowedRoot, "init", "-b", "main", "linked-worktree");
+    await git(repo, "config", "user.email", "test@deckterm.local");
+    await git(repo, "config", "user.name", "DeckTerm Test");
+    const link = join(allowedRoot, "linked-worktree-link");
+    await symlink(outside, link);
+    await git(repo, "config", "core.worktree", link);
+    const sub = join(repo, "sub");
+    await mkdir(sub);
+    await writeFile(join(outside, "f.txt"), "base\n");
+    await git(outside, "--git-dir", join(repo, ".git"), "add", "f.txt");
+    await git(outside, "--git-dir", join(repo, ".git"), "commit", "-m", "base");
+    await writeFile(join(outside, "f.txt"), "changed\n");
+    await writeFile(join(outside, "new.txt"), "untracked\n");
+
+    const outsideState = async () => ({
+      listing: (await readdir(outside)).sort(),
+      f: await readFile(join(outside, "f.txt"), "utf8"),
+      fresh: await readFile(join(outside, "new.txt"), "utf8"),
+    });
+    const before = await outsideState();
+
+    await expectTopRefusal(
+      await post("/api/git/stage", { cwd: sub, paths: ["f.txt", "new.txt"] }),
+      "Git add failed",
+    );
+    expect(await outsideState()).toEqual(before);
+    await expectTopRefusal(
+      await post("/api/git/discard", {
+        cwd: sub,
+        paths: ["f.txt", "new.txt"],
+        confirm: true,
+      }),
+      "Git restore failed",
+    );
+    expect(await outsideState()).toEqual(before);
+  } finally {
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test("status from a subfolder says the top folder is not used when it belongs to another repository", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const outer = join(allowedRoot, "nested-status-outer");
+  await git(allowedRoot, "init", "-b", "main", "nested-status-outer");
+  await git(outer, "init", "-b", "main", "p");
+  await git(join(outer, "p"), "config", "core.worktree", outer);
+  const sub = join(outer, "p", "sub");
+  await mkdir(sub);
+  const res = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/git/status?cwd=${encodeURIComponent(sub)}`,
+    ),
+  );
+  expect(res.status).toBe(200);
+  const data = (await res.json()) as any;
+  expect(data.root).toBe((await git(sub, "rev-parse", "--show-toplevel")).trim());
+  expect(data.rootInGrant).toBe(false);
+});
+
+// The review's layout where the move to the top folder cannot be confirmed:
+// /outer is a repository; /outer/p/.git has core.worktree=/outer and tracks
+// both /outer/a.txt (status path a.txt) and /outer/p/sub/a.txt, both changed.
+// Started in the panel's folder /outer/p/sub, git would read a.txt as
+// p/sub/a.txt, the other file of the same name.
+async function unusableTopRepo(name: string) {
+  const { mkdir } = await import("node:fs/promises");
+  const outer = join(allowedRoot, name);
+  await git(allowedRoot, "init", "-b", "main", name);
+  await git(outer, "init", "-b", "main", "p");
+  const inner = join(outer, "p");
+  await git(inner, "config", "core.worktree", outer);
+  await git(inner, "config", "user.email", "test@deckterm.local");
+  await git(inner, "config", "user.name", "DeckTerm Test");
+  const sub = join(inner, "sub");
+  await mkdir(sub);
+  await writeFile(join(outer, "a.txt"), "top one\n");
+  await writeFile(join(sub, "a.txt"), "sub one\n");
+  await git(sub, "add", "--", join(outer, "a.txt"), join(sub, "a.txt"));
+  await git(sub, "commit", "-m", "base");
+  await writeFile(join(outer, "a.txt"), "top changed\n");
+  await writeFile(join(sub, "a.txt"), "sub changed\n");
+  const contents = async () => ({
+    top: await readFile(join(outer, "a.txt"), "utf8"),
+    sub: await readFile(join(sub, "a.txt"), "utf8"),
+    index: await git(sub, "diff", "--cached", "--name-only"),
+  });
+  return { outer, sub, contents };
+}
+
+test("from a subfolder whose top folder cannot be used, discard of a.txt is refused and both files keep their changes", async () => {
+  const { sub, contents } = await unusableTopRepo("unusable-top-discard");
+  const before = await contents();
+  expect(before).toEqual({ top: "top changed\n", sub: "sub changed\n", index: "" });
+  await expectTopRefusal(
+    await post("/api/git/discard", { cwd: sub, paths: ["a.txt"], confirm: true }),
+    "Git restore failed",
+  );
+  expect(await contents()).toEqual(before);
+});
+
+test("from a subfolder whose top folder cannot be used, stage, unstage, the diff and the resolve's stage step are refused", async () => {
+  const { sub, contents } = await unusableTopRepo("unusable-top-paths");
+  const before = await contents();
+  await expectTopRefusal(
+    await post("/api/git/stage", { cwd: sub, paths: ["a.txt"] }),
+    "Git add failed",
+  );
+  await expectTopRefusal(
+    await post("/api/git/unstage", { cwd: sub, paths: ["a.txt"] }),
+    "Git restore failed",
+  );
+  const diff = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/git/diff?${new URLSearchParams({ cwd: sub, path: "a.txt" })}`,
+    ),
+  );
+  await expectTopRefusal(diff, "Git diff failed");
+  const auditBefore = queryAudit("action = 'merge.resolve'").length;
+  await expectTopRefusal(
+    await post("/api/git/resolve-stage", {
+      cwd: sub,
+      paths: ["a.txt"],
+      resolution: "ours",
+    }),
+    "Git add failed",
+  );
+  const rows = queryAudit("action = 'merge.resolve'");
+  expect(rows.length).toBe(auditBefore + 1);
+  expect(rows[rows.length - 1]).toMatchObject({
+    decision: "deny",
+    reason: "git_top_unavailable",
+  });
+  expect(await contents()).toEqual(before);
+  // Without a path the diff names every change from the top folder wherever
+  // git starts, so it still answers.
+  const whole = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/git/diff?${new URLSearchParams({ cwd: sub })}`,
+    ),
+  );
+  expect(whole.status).toBe(200);
+  expect(((await whole.json()) as any).diff).toContain("+top changed");
+});
+
+test("from a folder that is not a repository, a path call still gets git's own error", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const plain = join(allowedRoot, "plain-folder-path-call");
+  await mkdir(plain);
+  const res = await post("/api/git/stage", { cwd: plain, paths: ["a.txt"] });
+  expect(res.status).toBe(400);
+  const data = (await res.json()) as any;
+  expect(data.error).toBe("Git add failed");
+  expect(data.message).toMatch(/not a git repository/i);
+});
+
+// A path call under a top-folder decision that cannot tell (here git is
+// killed by a signal on every rev-parse, as runGit's time limit does) is
+// refused with its own reason and runs no git write.
+test("from a subfolder, a path call whose top-folder decision cannot tell is refused and runs no git write", async () => {
+  const { chmod } = await import("node:fs/promises");
+  const realGit = Bun.which("git");
+  if (!realGit) throw new Error("git not found on PATH");
+  const { top, sub } = await subfolderRepo("cannot-tell-top");
+  const shimDir = await mkdtemp(join(allowedRoot, "killed-git-"));
+  const log = join(shimDir, "calls.log");
+  await writeFile(
+    join(shimDir, "git"),
+    [
+      "#!/bin/sh",
+      'for a in "$@"; do',
+      '  if [ "$a" = "rev-parse" ]; then kill -TERM $$; fi',
+      "done",
+      `echo "$*" >> "${log}"`,
+      `exec "${realGit}" "$@"`,
+      "",
+    ].join("\n"),
+  );
+  await chmod(join(shimDir, "git"), 0o755);
+  // Before the shim: a status whose decision is known has no rootUnknown.
+  const known = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/git/status?cwd=${encodeURIComponent(sub)}`,
+    ),
+  );
+  expect(known.status).toBe(200);
+  const knownData = (await known.json()) as any;
+  expect(knownData.rootInGrant).toBe(true);
+  expect("rootUnknown" in knownData).toBe(false);
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${shimDir}:${savedPath}`;
+  try {
+    const expectUnknown = async (res: Response, error: string) => {
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({
+        error,
+        reason: "git_top_unknown",
+        message: GIT_TOP_UNKNOWN_MESSAGE,
+      });
+    };
+    await expectUnknown(
+      await post("/api/git/stage", { cwd: sub, paths: ["sub/a.txt"] }),
+      "Git add failed",
+    );
+    await expectUnknown(
+      await post("/api/git/unstage", { cwd: sub, paths: ["sub/a.txt"] }),
+      "Git restore failed",
+    );
+    await expectUnknown(
+      await post("/api/git/discard", {
+        cwd: sub,
+        paths: ["sub/a.txt"],
+        confirm: true,
+      }),
+      "Git restore failed",
+    );
+    await expectUnknown(
+      await app.fetch(
+        new Request(
+          `http://deckterm.test/api/git/diff?${new URLSearchParams({ cwd: sub, path: "sub/a.txt" })}`,
+        ),
+      ),
+      "Git diff failed",
+    );
+    const auditBefore = queryAudit("action = 'merge.resolve'").length;
+    await expectUnknown(
+      await post("/api/git/resolve-stage", {
+        cwd: sub,
+        paths: ["sub/a.txt"],
+        resolution: "ours",
+      }),
+      "Git add failed",
+    );
+    const rows = queryAudit("action = 'merge.resolve'");
+    expect(rows.length).toBe(auditBefore + 1);
+    expect(rows[rows.length - 1]).toMatchObject({
+      decision: "deny",
+      reason: "git_top_unknown",
+    });
+    // The read-only status still answers, with no top folder to join to.
+    const status = await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/status?cwd=${encodeURIComponent(sub)}`,
+      ),
+    );
+    expect(status.status).toBe(200);
+    expect(await status.json()).toMatchObject({
+      root: null,
+      rootInGrant: false,
+      rootUnknown: true,
+    });
+  } finally {
+    process.env.PATH = savedPath;
+  }
+  // No git write ran: the shim saw no add, restore or clean, and the files
+  // and the index are as subfolderRepo() left them.
+  const calls = await readFile(log, "utf8").catch(() => "");
+  expect(calls).not.toMatch(/(^|\s)(add|restore|clean)(\s|$)/m);
+  expect((await git(top, "diff", "--cached", "--name-only")).trim()).toBe("");
+  expect(await readFile(join(sub, "a.txt"), "utf8")).toBe("two\n");
+  expect(await readFile(join(sub, "new.txt"), "utf8")).toBe("fresh\n");
+  await rm(shimDir, { recursive: true, force: true });
+});
+
+// The confirming call at the top folder decides the move too: killed there
+// (git answered the first call in the subfolder), the path call cannot tell
+// and is refused the same way.
+test("from a subfolder, a confirming call killed at the top folder is refused as cannot tell and runs no git write", async () => {
+  const { chmod, realpath } = await import("node:fs/promises");
+  const realGit = Bun.which("git");
+  if (!realGit) throw new Error("git not found on PATH");
+  const { top, sub } = await subfolderRepo("cannot-tell-confirm");
+  const realTop = await realpath(top);
+  const shimDir = await mkdtemp(join(allowedRoot, "killed-confirm-git-"));
+  const log = join(shimDir, "calls.log");
+  await writeFile(
+    join(shimDir, "git"),
+    [
+      "#!/bin/sh",
+      'for a in "$@"; do',
+      `  if [ "$a" = "rev-parse" ] && [ "$(pwd -P)" = "${realTop}" ]; then kill -TERM $$; fi`,
+      "done",
+      `echo "$*" >> "${log}"`,
+      `exec "${realGit}" "$@"`,
+      "",
+    ].join("\n"),
+  );
+  await chmod(join(shimDir, "git"), 0o755);
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${shimDir}:${savedPath}`;
+  try {
+    const res = await post("/api/git/stage", { cwd: sub, paths: ["sub/a.txt"] });
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({
+      error: "Git add failed",
+      reason: "git_top_unknown",
+      message: GIT_TOP_UNKNOWN_MESSAGE,
+    });
+    const status = await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/status?cwd=${encodeURIComponent(sub)}`,
+      ),
+    );
+    expect(status.status).toBe(200);
+    expect(await status.json()).toMatchObject({
+      root: null,
+      rootInGrant: false,
+      rootUnknown: true,
+    });
+  } finally {
+    process.env.PATH = savedPath;
+  }
+  const calls = await readFile(log, "utf8").catch(() => "");
+  // The first rev-parse ran in the subfolder and reached git; no write did.
+  expect(calls).toMatch(/rev-parse/);
+  expect(calls).not.toMatch(/(^|\s)(add|restore|clean)(\s|$)/m);
+  expect((await git(top, "diff", "--cached", "--name-only")).trim()).toBe("");
+  await rm(shimDir, { recursive: true, force: true });
+});
+
+// ── Branches: "not a repository" is an answer of its own ──────────────────
+//
+// The command palette keeps a "not a repository" answer for a short time,
+// like a good one, and asks again after a failure, so the branches route
+// must tell the three apart without changing what a repository gets.
+
+test("branches answers a folder that is not a repository with its own reason, and a repository as before", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const nonRepo = join(allowedRoot, "not-a-repository-branches");
+  await mkdir(nonRepo, { recursive: true });
+  const res = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/git/branches?cwd=${encodeURIComponent(nonRepo)}`,
+    ),
+  );
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({
+    reason: "not_a_repository",
+    isRepository: false,
+  });
+
+  const ok = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/git/branches?cwd=${encodeURIComponent(repo)}`,
+    ),
+  );
+  expect(ok.status).toBe(200);
+  const body = (await ok.json()) as Record<string, unknown>;
+  expect(Object.keys(body).sort()).toEqual(["branches", "cwd"]);
+  expect(body.branches).toContain("main");
+  expect(body.cwd).toBe(repo);
+
+  // A folder outside every allowed root stays a failure, without that reason.
+  const denied = await app.fetch(
+    new Request(`http://deckterm.test/api/git/branches?cwd=${encodeURIComponent("/")}`),
+  );
+  expect(denied.ok).toBe(false);
+  expect(((await denied.json()) as any).reason).not.toBe("not_a_repository");
+});
+
+test("branches answers any other git failure as a failure, not as an empty repository", async () => {
+  // A `git` shim earlier on PATH fails `git branch` the way a refused
+  // repository does; every other git call goes to the real git.
+  const { chmod } = await import("node:fs/promises");
+  const realGit = Bun.which("git");
+  if (!realGit) throw new Error("git not found on PATH");
+  const shimDir = await mkdtemp(join(allowedRoot, "failing-git-"));
+  await writeFile(
+    join(shimDir, "git"),
+    [
+      "#!/bin/sh",
+      'for arg in "$@"; do',
+      '  if [ "$arg" = "branch" ]; then',
+      "    echo \"fatal: detected dubious ownership in repository\" >&2",
+      "    exit 128",
+      "  fi",
+      "done",
+      `exec "${realGit}" "$@"`,
+      "",
+    ].join("\n"),
+  );
+  await chmod(join(shimDir, "git"), 0o755);
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${shimDir}:${savedPath}`;
+  try {
+    const res = await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/branches?cwd=${encodeURIComponent(repo)}`,
+      ),
+    );
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.error).toBe("Git branch failed");
+    expect(String(body.message)).toContain("dubious ownership");
+    expect(body.reason).not.toBe("not_a_repository");
+    expect(body.branches).toBeUndefined();
+  } finally {
+    process.env.PATH = savedPath;
+    await rm(shimDir, { recursive: true, force: true });
+  }
+});
+
+// ── The file history from a subfolder ──
+// The page names a file for its history as git status does: from the
+// repository's top folder. The history therefore starts where the panel's
+// path calls start (the same decision), and a revision is read from the top
+// folder by git itself (`<commit>:<path>`).
+
+async function historyRepo(name: string) {
+  const { mkdir } = await import("node:fs/promises");
+  const top = join(allowedRoot, name);
+  await git(allowedRoot, "init", "-b", "main", name);
+  await git(top, "config", "user.email", "test@deckterm.local");
+  await git(top, "config", "user.name", "DeckTerm Test");
+  const sub = join(top, "sub");
+  await mkdir(sub);
+  await mkdir(join(top, "other"));
+  // a.txt at the top folder and a file of the same name in the subfolder.
+  await writeFile(join(top, "a.txt"), "top one\n");
+  await writeFile(join(sub, "a.txt"), "sub one\n");
+  await writeFile(join(top, "other", "b.txt"), "other one\n");
+  await git(top, "add", ".");
+  await git(top, "commit", "-m", "add files");
+  const commitOf = async (path: string, text: string, message: string) => {
+    await writeFile(join(top, path), text);
+    await git(top, "add", "--", path);
+    await git(top, "commit", "-m", message);
+    return (await git(top, "rev-parse", "HEAD")).trim();
+  };
+  const topA = await commitOf("a.txt", "top two\n", "top a only");
+  const subA = await commitOf("sub/a.txt", "sub two\n", "sub a only");
+  const otherB = await commitOf("other/b.txt", "other two\n", "other b only");
+  return { top, sub, topA, subA, otherB };
+}
+
+async function historyOf(cwd: string, path: string) {
+  const res = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/git/log?${new URLSearchParams({ cwd, path })}`,
+    ),
+  );
+  expect(res.status).toBe(200);
+  return ((await res.json()) as any).commits.map((c: any) => c.message);
+}
+
+async function revisionOf(cwd: string, commit: string, path: string) {
+  const res = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/git/show?${new URLSearchParams({ cwd, commit, path })}`,
+    ),
+  );
+  expect(res.status).toBe(200);
+  return ((await res.json()) as any).content;
+}
+
+test("from a subfolder, the file history lists the commits of the file git means", async () => {
+  const { sub } = await historyRepo("subfolder-history");
+  // The subfolder's own file, named from the top folder.
+  expect(await historyOf(sub, "sub/a.txt")).toEqual(["sub a only", "add files"]);
+  // The top folder's file of the same name, not the subfolder's.
+  expect(await historyOf(sub, "a.txt")).toEqual(["top a only", "add files"]);
+  // A file in another folder.
+  expect(await historyOf(sub, "other/b.txt")).toEqual(["other b only", "add files"]);
+});
+
+test("from a subfolder, a revision of the file history reads the file git means", async () => {
+  const { sub, topA, subA, otherB } = await historyRepo("subfolder-revision");
+  expect(await revisionOf(sub, subA, "sub/a.txt")).toBe("sub two\n");
+  expect(await revisionOf(sub, topA, "a.txt")).toBe("top two\n");
+  expect(await revisionOf(sub, otherB, "other/b.txt")).toBe("other two\n");
+});
+
+test("from a subfolder whose top folder cannot be used, the file history is refused with the reason", async () => {
+  const { sub } = await unusableTopRepo("unusable-top-history");
+  await expectTopRefusal(
+    await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/log?${new URLSearchParams({ cwd: sub, path: "a.txt" })}`,
+      ),
+    ),
+    "Git log failed",
+  );
+  // The history of the whole repository is the same wherever git starts.
+  const whole = await app.fetch(
+    new Request(
+      `http://deckterm.test/api/git/log?${new URLSearchParams({ cwd: sub })}`,
+    ),
+  );
+  expect(whole.status).toBe(200);
+  expect(((await whole.json()) as any).commits.length).toBeGreaterThan(0);
+});
+
+// ── Review of tree K ─────────────────────────────────────────────────────────
+
+// A `git` shim earlier on PATH that records every call and passes it to the
+// real git, or answers some calls itself (`intercept`: lines of shell).
+async function gitShim(name: string, intercept: string[] = []) {
+  const { chmod } = await import("node:fs/promises");
+  const realGit = Bun.which("git");
+  if (!realGit) throw new Error("git not found on PATH");
+  const dir = await mkdtemp(join(allowedRoot, name));
+  const log = join(dir, "calls.log");
+  await writeFile(
+    join(dir, "git"),
+    [
+      "#!/bin/sh",
+      'echo "$*" >> "' + log + '"',
+      ...intercept,
+      'exec "' + realGit + '" "$@"',
+      "",
+    ].join("\n"),
+  );
+  await chmod(join(dir, "git"), 0o755);
+  const withShim = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const savedPath = process.env.PATH;
+    process.env.PATH = dir + ":" + savedPath;
+    try {
+      return await fn();
+    } finally {
+      process.env.PATH = savedPath;
+    }
+  };
+  const calls = async () => await readFile(log, "utf8").catch(() => "");
+  return { dir, withShim, calls };
+}
+
+function getGit(path: string, params: Record<string, string>) {
+  return app.fetch(
+    new Request("http://deckterm.test" + path + "?" + new URLSearchParams(params)),
+  );
+}
+
+// Item 1: git answers 128 for every fatal error. A configuration file it
+// cannot read is such an error, not "there is no repository": the path calls
+// are refused as "cannot tell" and git is never started in the subfolder.
+test("from a subfolder of a repository whose configuration git cannot read, a path call is refused and runs no git write", async () => {
+  const { top, sub } = await subfolderRepo("broken-config-top");
+  const configPath = join(top, ".git", "config");
+  const config = await readFile(configPath, "utf8");
+  const shim = await gitShim("broken-config-git-");
+  await writeFile(configPath, config + "[core\n");
+  try {
+    const expectUnknown = async (res: Response, error: string) => {
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({
+        error,
+        reason: "git_top_unknown",
+        message: GIT_TOP_UNKNOWN_MESSAGE,
+      });
+    };
+    await shim.withShim(async () => {
+      await expectUnknown(
+        await post("/api/git/stage", { cwd: sub, paths: ["sub/a.txt"] }),
+        "Git add failed",
+      );
+      await expectUnknown(
+        await post("/api/git/unstage", { cwd: sub, paths: ["sub/a.txt"] }),
+        "Git restore failed",
+      );
+      await expectUnknown(
+        await post("/api/git/discard", {
+          cwd: sub,
+          paths: ["sub/a.txt"],
+          confirm: true,
+        }),
+        "Git restore failed",
+      );
+      await expectUnknown(
+        await post("/api/git/resolve-stage", {
+          cwd: sub,
+          paths: ["sub/a.txt"],
+          resolution: "ours",
+        }),
+        "Git add failed",
+      );
+      await expectUnknown(
+        await getGit("/api/git/diff", { cwd: sub, path: "sub/a.txt" }),
+        "Git diff failed",
+      );
+      await expectUnknown(
+        await getGit("/api/git/log", { cwd: sub, path: "sub/a.txt" }),
+        "Git log failed",
+      );
+    });
+  } finally {
+    await writeFile(configPath, config);
+  }
+  const calls = await shim.calls();
+  // git was asked where the top folder is, and nothing else ran.
+  expect(calls).toMatch(/rev-parse/);
+  expect(calls).not.toMatch(/(^|\s)(add|restore|clean|status|diff|log)(\s|$)/m);
+  expect((await git(top, "diff", "--cached", "--name-only")).trim()).toBe("");
+  expect(await readFile(join(sub, "a.txt"), "utf8")).toBe("two\n");
+  expect(await readFile(join(sub, "new.txt"), "utf8")).toBe("fresh\n");
+  await rm(shim.dir, { recursive: true, force: true });
+});
+
+// Item 2: a path call carries the top folder the page's status named
+// (gitTop). A repository made in the subfolder between the status and the
+// click makes the fresh decision name another top folder: refused, nothing
+// written. Without the field the call behaves as before.
+test("a path call names the top folder its status showed; a repository made in the subfolder since is refused and nothing is written", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const top = join(allowedRoot, "top-changed");
+  await git(allowedRoot, "init", "-b", "main", "top-changed");
+  await git(top, "config", "user.email", "test@deckterm.local");
+  await git(top, "config", "user.name", "DeckTerm Test");
+  const sub = join(top, "sub");
+  await mkdir(sub);
+  await writeFile(join(top, "a.txt"), "top one\n");
+  await writeFile(join(sub, "a.txt"), "sub one\n");
+  await git(top, "add", ".");
+  await git(top, "commit", "-m", "base");
+  await writeFile(join(top, "a.txt"), "top changed\n");
+  await writeFile(join(sub, "a.txt"), "sub changed\n");
+
+  const status = (await (
+    await getGit("/api/git/status", { cwd: sub })
+  ).json()) as any;
+  expect(status.rootInGrant).toBe(true);
+  expect(status.files.map((f: any) => f.path).sort()).toEqual([
+    "a.txt",
+    "sub/a.txt",
+  ]);
+  const seen = status.root as string;
+
+  // Somebody makes a repository in the subfolder.
+  await git(sub, "init", "-b", "main");
+  const state = async () => ({
+    subIndex: (await git(sub, "ls-files", "--stage")).trim(),
+    topIndex: (await git(top, "diff", "--cached", "--name-only")).trim(),
+    top: await readFile(join(top, "a.txt"), "utf8"),
+    sub: await readFile(join(sub, "a.txt"), "utf8"),
+  });
+  const before = await state();
+  expect(before).toEqual({
+    subIndex: "",
+    topIndex: "",
+    top: "top changed\n",
+    sub: "sub changed\n",
+  });
+  const expectChanged = async (res: Response, error: string) => {
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({
+      error,
+      reason: "git_top_changed",
+      message: GIT_TOP_CHANGED_MESSAGE,
+    });
+  };
+  await expectChanged(
+    await post("/api/git/stage", { cwd: sub, paths: ["a.txt"], gitTop: seen }),
+    "Git add failed",
+  );
+  await expectChanged(
+    await post("/api/git/unstage", { cwd: sub, paths: ["a.txt"], gitTop: seen }),
+    "Git restore failed",
+  );
+  await expectChanged(
+    await post("/api/git/discard", {
+      cwd: sub,
+      paths: ["a.txt"],
+      confirm: true,
+      gitTop: seen,
+    }),
+    "Git restore failed",
+  );
+  const auditBefore = queryAudit("action = 'merge.resolve'").length;
+  await expectChanged(
+    await post("/api/git/resolve-stage", {
+      cwd: sub,
+      paths: ["a.txt"],
+      resolution: "ours",
+      gitTop: seen,
+    }),
+    "Git add failed",
+  );
+  const rows = queryAudit("action = 'merge.resolve'");
+  expect(rows.length).toBe(auditBefore + 1);
+  expect(rows[rows.length - 1]).toMatchObject({
+    decision: "deny",
+    reason: "git_top_changed",
+  });
+  await expectChanged(
+    await getGit("/api/git/diff", { cwd: sub, path: "a.txt", gitTop: seen }),
+    "Git diff failed",
+  );
+  await expectChanged(
+    await getGit("/api/git/log", { cwd: sub, path: "a.txt", gitTop: seen }),
+    "Git log failed",
+  );
+  expect(await state()).toEqual(before);
+
+  // A field that is not a string is refused before git starts.
+  const bad = await post("/api/git/stage", { cwd: sub, paths: ["a.txt"], gitTop: 42 });
+  expect(bad.status).toBe(400);
+  expect(await state()).toEqual(before);
+
+  // The field equal to the top folder a fresh status names: allowed.
+  const fresh = (await (
+    await getGit("/api/git/status", { cwd: sub })
+  ).json()) as any;
+  expect(fresh.root).not.toBe(seen);
+  const allowed = await post("/api/git/stage", {
+    cwd: sub,
+    paths: ["a.txt"],
+    gitTop: fresh.root,
+  });
+  expect(allowed.status).toBe(200);
+  expect((await state()).subIndex).toMatch(/\ta\.txt$/);
+
+  // Without the field the call behaves as before (the fresh decision).
+  await writeFile(join(sub, "b.txt"), "bee\n");
+  const absent = await post("/api/git/stage", { cwd: sub, paths: ["b.txt"] });
+  expect(absent.status).toBe(200);
+  expect((await state()).subIndex).toMatch(/\tb\.txt$/m);
+  expect((await state()).topIndex).toBe("");
+});
+
+// Item 3: a top folder answer that cannot be read (a name with a line break)
+// gives neither a start folder nor a top folder: the status says rootUnknown,
+// so the page does not join status paths onto the panel's folder.
+test("a status whose top folder answer cannot be read says rootUnknown", async () => {
+  const { sub } = await subfolderRepo("unreadable-top-answer");
+  const shim = await gitShim("unreadable-top-git-", [
+    'for a in "$@"; do',
+    '  if [ "$a" = "rev-parse" ]; then',
+    "    printf 'true\\n/top\\nwith a break\\nsub/\\n/top/.git\\n'",
+    "    exit 0",
+    "  fi",
+    "done",
+  ]);
+  try {
+    const res = await shim.withShim(async () =>
+      await getGit("/api/git/status", { cwd: sub }),
+    );
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as any;
+    expect(data.files.length).toBeGreaterThan(0);
+    expect(data).toMatchObject({
+      root: null,
+      rootInGrant: false,
+      rootUnknown: true,
+    });
+  } finally {
+    await rm(shim.dir, { recursive: true, force: true });
+  }
+  // A folder that is not a repository keeps its own answer (no rootUnknown).
+  const { mkdir } = await import("node:fs/promises");
+  const plain = join(allowedRoot, "plain-folder-root-unknown");
+  await mkdir(plain);
+  const plainRes = await getGit("/api/git/status", { cwd: plain });
+  const plainData = (await plainRes.json()) as any;
+  expect(plainData.isRepository).toBe(false);
+  expect("rootUnknown" in plainData).toBe(false);
+});
+
+// Item 6: "not a repository" is read at its place in git's message, not as
+// words anywhere: a folder whose name holds them, inside another message,
+// is that other failure.
+test("'not a git repository' inside a path of another git message is not taken for a folder that is not a repository", async () => {
+  const dubious =
+    "fatal: detected dubious ownership in repository at '/srv/not a git repository'";
+  const shim = await gitShim("words-in-path-git-", [
+    'for a in "$@"; do',
+    '  if [ "$a" = "branch" ] || [ "$a" = "status" ]; then',
+    '    echo "' + dubious + '" >&2',
+    "    exit 128",
+    "  fi",
+    "done",
+  ]);
+  try {
+    await shim.withShim(async () => {
+      const branches = await getGit("/api/git/branches", { cwd: repo });
+      expect(branches.status).toBe(400);
+      const b = (await branches.json()) as any;
+      expect(b.error).toBe("Git branch failed");
+      expect(b.reason).not.toBe("not_a_repository");
+      const status = await getGit("/api/git/status", { cwd: repo });
+      expect(status.status).toBe(502);
+      expect(((await status.json()) as any).isRepository).toBeUndefined();
+    });
+  } finally {
+    await rm(shim.dir, { recursive: true, force: true });
+  }
+  expect(classifyGitStatusFailure(128, dubious + "\n").status).toBe(502);
+  expect(
+    classifyGitStatusFailure(
+      128,
+      "fatal: not a git repository (or any of the parent directories): .git\n",
+    ).status,
+  ).toBe(200);
 });

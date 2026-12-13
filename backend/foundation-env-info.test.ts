@@ -1,6 +1,6 @@
 import { ApiRequest as Request } from "./test-support/api-request";
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   bootstrapFirstAdmin,
@@ -141,5 +141,44 @@ test("GET /api/settings/env-info: allowlist only, no secrets, paths coarsened fo
   if (stateDirRow) {
     expect(stateDirRow.value).not.toContain(stateDir);
     expect(stateDirRow.value).not.toContain("/");
+  }
+});
+
+// Review of the integrated sign-in pass (F6, invariant I11): with company
+// sign-in's key and certificate files configured, the answer names neither
+// file and holds nothing of their content. The route is a fixed allowlist;
+// this pins it. Runs after the test above and reuses its server module and
+// foundation state (the singleton), as the same anonymous actor.
+test("GET /api/settings/env-info: no OIDC key path or value", async () => {
+  const dir = await mkdtemp(join(process.env.HOME || "/tmp", ".deckterm-env-info-oidc-"));
+  tempDirs.push(dir);
+  process.env.DECKTERM_STATE_DIR = join(dir, "state");
+  process.env.ALLOWED_FILE_ROOTS = dir;
+  process.env.DECKTERM_RUNTIME_ENV = "development";
+  delete process.env.DECKTERM_LEGACY_NO_BOOTSTRAP;
+  delete process.env.DECKTERM_PUBLISH_MODE;
+  process.env.CF_ACCESS_REQUIRED = "0";
+  const keyFile = join(dir, "sign-in-key.pem");
+  const certFile = join(dir, "sign-in-cert.pem");
+  // Made-up file content: the marker must appear nowhere in the answer.
+  const marker = "S0VZTUFURVJJQUxlbnZpbmZvNDI";
+  await writeFile(keyFile, `${marker}\n`, { mode: 0o600 });
+  await writeFile(certFile, `${marker}\n`, { mode: 0o644 });
+  process.env.DECKTERM_OIDC_CLIENT_KEY_FILE = keyFile;
+  process.env.DECKTERM_OIDC_CLIENT_CERT_FILE = certFile;
+  try {
+    const { createWebApp } = await import("./server");
+    const res = await createWebApp().fetch(
+      new Request("http://localhost/api/settings/env-info"),
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { env: Array<{ key: string; value: string }> };
+    const serialized = JSON.stringify(body);
+    for (const text of [keyFile, certFile, dir, marker, "DECKTERM_OIDC_"]) {
+      expect(serialized).not.toContain(text);
+    }
+  } finally {
+    delete process.env.DECKTERM_OIDC_CLIENT_KEY_FILE;
+    delete process.env.DECKTERM_OIDC_CLIENT_CERT_FILE;
   }
 });

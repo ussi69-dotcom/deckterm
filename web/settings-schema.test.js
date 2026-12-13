@@ -435,3 +435,28 @@ describe("completion sound policy", () => {
     );
   });
 });
+
+describe("Accent setting", () => {
+  test("orange migrates to blue: no orange option, and a stored orange reads blue", () => {
+    const accent = byKey("appearance.accent");
+    const values = accent.options.map((o) => (typeof o === "object" ? o.value : o));
+    // Amber means only "needs you", so the Accent setting offers no orange.
+    expect(values).toEqual(["blue", "green", "purple", "pink"]);
+    expect(accent.default).toBe("blue");
+    // A stored "orange" is no longer a valid value and reads as blue.
+    expect(coerceValue(accent, "orange")).toBe("blue");
+    // The migration step moves the stored value itself, with the real schema.
+    const { migrateDeprecatedStoreSettings } = require("./settings-migration.js");
+    const cache = { "appearance.accent": "orange" };
+    const store = {
+      has: (key) => Object.prototype.hasOwnProperty.call(cache, key),
+      get: (key, fallback) =>
+        Object.prototype.hasOwnProperty.call(cache, key) ? cache[key] : fallback,
+      set: (key, value) => {
+        cache[key] = value;
+      },
+    };
+    migrateDeprecatedStoreSettings(store, SETTINGS_SCHEMA);
+    expect(cache["appearance.accent"]).toBe("blue");
+  });
+});

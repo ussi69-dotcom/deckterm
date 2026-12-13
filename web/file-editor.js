@@ -188,11 +188,141 @@ function createAutosaveController({
   };
 }
 
+// ── Save onto a file that changed on disk (audit item R6) ────────────────────
+// A save carries the time of the version the editor opened (expectedMtimeMs);
+// the server refuses it (409) when the file changed since. The editor then
+// shows both versions side by side (the Git panel's merge view) and offers:
+//   keep_mine  the disk version goes to the Trash first, then mine is saved
+//              (PUT with diskVersionToTrash and the disk version's time);
+//   take_disk  the editor takes the disk version; mine is discarded only
+//              after this explicit click;
+//   save_as    mine is saved as a new file beside it (never overwriting).
+// Cancel leaves everything as it is: mine stays in the editor, unsaved.
+
+// The choices for a conflict. `disk` is { exists, content, mtimeMs }.
+function saveConflictChoices(disk) {
+  if (disk && disk.exists)
+    return [
+      { id: "save_as", label: "Save mine as a new file" },
+      { id: "take_disk", label: "Use the disk version" },
+      { id: "keep_mine", label: "Keep mine, disk version to Trash", primary: true },
+    ];
+  return [
+    { id: "save_as", label: "Save mine as a new file" },
+    { id: "keep_mine", label: "Save mine again here", primary: true },
+  ];
+}
+
+// The SHA-256 (lower-case hex) of the exact bytes of the disk version the page
+// shows. The server's read answer carries it (computed over the bytes it
+// read); an older server does not, and then the page computes it over the
+// UTF-8 bytes of the text, which are exact because the server only serves
+// text that survives that round trip. null when neither is possible.
+async function diskVersionSha256(readAnswer) {
+  if (
+    readAnswer &&
+    typeof readAnswer.sha256 === "string" &&
+    /^[0-9a-f]{64}$/.test(readAnswer.sha256)
+  )
+    return readAnswer.sha256;
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle || typeof readAnswer?.content !== "string") return null;
+  try {
+    const digest = await subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(readAnswer.content),
+    );
+    return Array.from(new Uint8Array(digest), (b) =>
+      b.toString(16).padStart(2, "0"),
+    ).join("");
+  } catch {
+    return null;
+  }
+}
+
+// The PUT /api/files/content body for a choice, or null when nothing is sent.
+function saveConflictRequest(choice, { path, mine, disk, newPath } = {}) {
+  if (choice === "keep_mine") {
+    // The server moves the disk version into the Trash and saves only if
+    // what it moved has this time (and size, when known).
+    if (disk && disk.exists)
+      return {
+        path,
+        content: mine,
+        expectedMtimeMs: disk.mtimeMs,
+        ...(Number.isFinite(disk.size) ? { expectedSize: disk.size } : {}),
+        ...(typeof disk.sha256 === "string"
+          ? { expectedSha256: disk.sha256 }
+          : {}),
+        diskVersionToTrash: true,
+      };
+    return { path, content: mine, createOnly: true };
+  }
+  if (choice === "save_as" && newPath)
+    return { path: newPath, content: mine, createOnly: true };
+  return null;
+}
+
+// "/w/story.md" -> "story (mine).md": the name offered for "Save mine as a
+// new file".
+function suggestedCopyName(path) {
+  const name = String(path || "").split("/").pop() || "file";
+  const dot = name.lastIndexOf(".");
+  return dot <= 0
+    ? `${name} (mine)`
+    : `${name.slice(0, dot)} (mine)${name.slice(dot)}`;
+}
+
+// The path of `name` in the folder of `path`.
+function siblingPath(path, name) {
+  const slash = String(path || "").lastIndexOf("/");
+  return `${slash > 0 ? path.slice(0, slash) : ""}/${name}`;
+}
+
+// The refusals in plain words (web/access-denied.js): a browser global, or
+// CommonJS under bun so the editor stays testable on its own.
+function editorAccessDenied() {
+  if (typeof window !== "undefined" && window.AccessDenied) {
+    return window.AccessDenied;
+  }
+  if (typeof require !== "undefined") {
+    try {
+      return require("./access-denied");
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+// What the editor says when the server refuses to open or save a file: the
+// refusal in plain words, otherwise the server's words, otherwise `fallback`.
+function editorFailureText(payload, status, fallback) {
+  const accessDenied = editorAccessDenied();
+  if (typeof accessDenied?.refusalText === "function") {
+    return accessDenied.refusalText(payload, { status, fallback });
+  }
+  return accessDenied?.describeAccessDenied?.(payload)?.text || payload?.error || fallback;
+}
+
 class FileEditor {
-  constructor({ fetchImpl, alertImpl, confirmImpl } = {}) {
+  constructor({ fetchImpl, alertImpl, confirmImpl, choiceImpl, notifyImpl } = {}) {
     this.fetchImpl = fetchImpl || ((...args) => fetch(...args));
     this.alertImpl = alertImpl || ((msg) => window.alert(msg));
     this.confirmImpl = confirmImpl || ((msg) => window.confirm(msg));
+    // The in-app question with choices (file-choice-dialog.js) and a short
+    // notice (the toast service); tests inject both.
+    this.choiceImpl =
+      choiceImpl ||
+      ((options) =>
+        typeof window !== "undefined" && window.FileChoiceDialog
+          ? window.FileChoiceDialog.askChoice(options)
+          : Promise.resolve({ choice: null, checked: false, value: "" }));
+    this.notifyImpl =
+      notifyImpl ||
+      ((message, kind = "success") =>
+        typeof window !== "undefined" &&
+        window.ToastService?.show?.({ title: message, kind }));
     this.modal = null;
     this.view = null;
     this.cm = null; // lazy-loaded vendored module
@@ -311,9 +441,8 @@ class FileEditor {
       payload = await res.json().catch(() => ({}));
       if (!res.ok) {
         if (!silent) {
-          const denial = window.AccessDenied?.describeAccessDenied(payload);
           this.alertImpl(
-            denial?.text || payload.error || "Cannot open file for editing",
+            editorFailureText(payload, res.status, "Cannot open file for editing"),
           );
         }
         return null;
@@ -533,15 +662,23 @@ class FileEditor {
           });
           const body = await res.json().catch(() => ({}));
           if (res.status === 409) {
-            this.alertImpl(
-              "The file changed on disk since you opened it. Close the tab and reopen to pick up the new content (your version stays in this tab until then).",
+            const result = await this.resolveSaveConflict(
+              current.path,
+              view.state.doc.toString(),
             );
-            autosave.notifySaved(false);
-            return false;
+            const ok = this.applyConflictResult(result, {
+              view,
+              current,
+              setDirty: (dirty) => {
+                edited = dirty;
+              },
+              setStatus: (text, kind) => text && this.notifyImpl(text, kind),
+            });
+            autosave.notifySaved(ok);
+            return ok;
           }
           if (!res.ok) {
-            const denial = window.AccessDenied?.describeAccessDenied(body);
-            this.alertImpl(denial?.text || body.error || "Save failed");
+            this.alertImpl(editorFailureText(body, res.status, "Save failed"));
             autosave.notifySaved(false);
             return false;
           }
@@ -599,15 +736,22 @@ class FileEditor {
       const payload = await res.json().catch(() => ({}));
       if (res.status === 409) {
         this.setStatus("");
-        this.alertImpl(
-          "The file changed on disk since you opened it. Close the editor and reopen to pick up the new content (your version stays in this window until then).",
+        const result = await this.resolveSaveConflict(
+          this.current.path,
+          this.view.state.doc.toString(),
         );
+        if (!this.view || !this.current) return;
+        this.applyConflictResult(result, {
+          view: this.view,
+          current: this.current,
+          setDirty: (dirty) => this.setDirty(dirty),
+          setStatus: (text) => this.setStatus(text),
+        });
         return;
       }
       if (!res.ok) {
         this.setStatus("");
-        const denial = window.AccessDenied?.describeAccessDenied(payload);
-        this.alertImpl(denial?.text || payload.error || "Save failed");
+        this.alertImpl(editorFailureText(payload, res.status, "Save failed"));
         return;
       }
       this.current.mtimeMs = payload.mtimeMs;
@@ -617,6 +761,292 @@ class FileEditor {
     } catch {
       this.setStatus("");
       this.alertImpl("Save failed");
+    }
+  }
+
+  // The version on disk now: { exists: true, content, mtimeMs }, or
+  // { exists: false } when the file is gone, or { error } when it cannot be
+  // read.
+  async readDiskVersion(path) {
+    try {
+      const res = await this.fetchImpl(
+        `/api/files/content?path=${encodeURIComponent(path)}`,
+      );
+      const body = await res.json().catch(() => ({}));
+      if (res.ok && typeof body.content === "string") {
+        const sha256 = await diskVersionSha256(body);
+        return {
+          exists: true,
+          content: body.content,
+          mtimeMs: body.mtimeMs,
+          ...(Number.isFinite(body.size) ? { size: body.size } : {}),
+          ...(sha256 ? { sha256 } : {}),
+        };
+      }
+      if (res.status === 404 || body.reason === "no_matching_root")
+        return { exists: false };
+      return { error: body.error || "The version on disk could not be read." };
+    } catch {
+      return { error: "The version on disk could not be read." };
+    }
+  }
+
+  // The side-by-side comparison for the conflict question: the disk version
+  // on the left, mine on the right, read-only (the same CodeMirror merge view
+  // the Git panel uses for diffs; one column under 768 pixels).
+  buildConflictCompare(cm, disk, mine, path) {
+    const doc = typeof document !== "undefined" ? document : null;
+    if (!doc || !cm) return { element: null, refresh() {}, destroy() {} };
+    const element = doc.createElement("div");
+    element.className = "save-conflict-compare";
+    const labels = doc.createElement("div");
+    labels.className = "save-conflict-labels";
+    for (const text of disk.exists
+      ? ["On disk now", "Your version"]
+      : ["Your version (the file is no longer on disk)"]) {
+      const span = doc.createElement("span");
+      span.textContent = text;
+      labels.appendChild(span);
+    }
+    const mount = doc.createElement("div");
+    mount.className = "save-conflict-view";
+    element.appendChild(labels);
+    element.appendChild(mount);
+    const language = detectEditorLanguage(path);
+    const shared = [
+      cm.EditorView.editable.of(false),
+      cm.EditorState.readOnly.of(true),
+      cm.oneDark,
+      ...(language && typeof cm[language] === "function" ? [cm[language]()] : []),
+    ];
+    const narrow = typeof window !== "undefined" && window.innerWidth < 768;
+    let view;
+    if (!disk.exists) {
+      view = new cm.EditorView({ doc: mine, extensions: shared, parent: mount });
+    } else if (narrow) {
+      element.classList.add("save-conflict-inline");
+      view = new cm.EditorView({
+        doc: mine,
+        extensions: [
+          ...shared,
+          cm.unifiedMergeView({ original: disk.content, mergeControls: false }),
+        ],
+        parent: mount,
+      });
+    } else {
+      view = new cm.MergeView({
+        a: { doc: disk.content, extensions: shared },
+        b: { doc: mine, extensions: shared },
+        parent: mount,
+      });
+    }
+    const each = (fn) => {
+      for (const v of [view, view?.a, view?.b]) {
+        if (v && typeof v.requestMeasure === "function") {
+          try {
+            fn(v);
+          } catch {
+            // best-effort
+          }
+        }
+      }
+    };
+    return {
+      element,
+      refresh: () => each((v) => v.requestMeasure()),
+      destroy: () => {
+        try {
+          view?.destroy?.();
+        } catch {
+          // best-effort
+        }
+      },
+    };
+  }
+
+  // Ask what to do after a save was refused because the file changed on
+  // disk. Resolves { outcome: "saved" | "took_disk" | "saved_as" |
+  // "cancelled", ... }. Nothing is lost on any path the person did not pick.
+  async resolveSaveConflict(path, mine) {
+    let again = false;
+    for (let round = 0; round < 10; round++) {
+      const disk = await this.readDiskVersion(path);
+      if (disk.error) {
+        this.alertImpl(
+          `${disk.error} Your version stays in the editor, unsaved.`,
+        );
+        return { outcome: "cancelled" };
+      }
+      let cm = null;
+      try {
+        cm = await this.ensureModule();
+      } catch {
+        cm = null;
+      }
+      const compare = this.buildConflictCompare(cm, disk, mine, path);
+      const name = String(path).split("/").pop();
+      const answer = await this.choiceImpl({
+        title: again
+          ? "The file changed on disk again"
+          : "The file changed on disk",
+        message: disk.exists
+          ? `"${name}" was changed by something else after you opened it. Nothing is lost yet: choose which version to keep.`
+          : `"${name}" was removed from disk after you opened it. Your version is still here.`,
+        details: disk.exists
+          ? [
+              "Keep mine: the version on disk goes to the Trash, where you can restore it, and yours is saved.",
+              "Use the disk version: the editor shows the disk version and your changes are discarded.",
+              "Save mine as a new file: yours is saved beside it under a new name; the disk version stays.",
+              "Cancel: nothing changes; your version stays in the editor, unsaved.",
+            ]
+          : [
+              "Save mine again here: your version is saved under the same name.",
+              "Save mine as a new file: yours is saved under a new name.",
+              "Cancel: nothing changes; your version stays in the editor, unsaved.",
+            ],
+        choices: saveConflictChoices(disk),
+        content: compare.element,
+        wide: true,
+        testId: "save-conflict-dialog",
+        onShown: () => {
+          compare.refresh();
+          if (typeof requestAnimationFrame === "function")
+            requestAnimationFrame(() => compare.refresh());
+        },
+      });
+      compare.destroy();
+      const choice = answer?.choice || null;
+      if (!choice) return { outcome: "cancelled" };
+      if (choice === "take_disk")
+        return {
+          outcome: "took_disk",
+          content: disk.content,
+          mtimeMs: disk.mtimeMs,
+        };
+      if (choice === "keep_mine") {
+        const result = await this.sendConflictSave(
+          saveConflictRequest("keep_mine", { path, mine, disk }),
+        );
+        if (result.ok)
+          return {
+            outcome: "saved",
+            mtimeMs: result.body.mtimeMs,
+            trashed: Boolean(result.body.trashItemId),
+          };
+        if (result.status === 409 && result.body.reason === "mtime_conflict") {
+          again = true;
+          continue;
+        }
+        const said = result.body.error || "Save failed.";
+        this.alertImpl(
+          said.includes("still in the editor")
+            ? said
+            : `${said} Your version stays in the editor, unsaved.`,
+        );
+        return { outcome: "cancelled" };
+      }
+      if (choice === "save_as") {
+        const saved = await this.saveConflictAsNewFile(path, mine);
+        if (!saved) continue; // back to the question
+        return {
+          outcome: "saved_as",
+          newPath: saved.path,
+          content: disk.exists ? disk.content : null,
+          mtimeMs: disk.exists ? disk.mtimeMs : null,
+        };
+      }
+      return { outcome: "cancelled" };
+    }
+    return { outcome: "cancelled" };
+  }
+
+  async sendConflictSave(body) {
+    try {
+      const res = await this.fetchImpl("/api/files/content", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const payload = await res.json().catch(() => ({}));
+      return { ok: res.ok, status: res.status, body: payload };
+    } catch {
+      return { ok: false, status: 0, body: { error: "Save failed." } };
+    }
+  }
+
+  // Ask for a new name in the same folder and create the file there; never
+  // overwrites. Returns { path } or null when the person went back.
+  async saveConflictAsNewFile(path, mine) {
+    let value = suggestedCopyName(path);
+    let problem = "";
+    for (let tries = 0; tries < 10; tries++) {
+      const answer = await this.choiceImpl({
+        title: "Save your version as a new file",
+        message: problem || "It is saved in the same folder; the file on disk is not touched.",
+        input: { label: "File name", value },
+        choices: [{ id: "save", label: "Save", primary: true, needsValue: true }],
+        cancelLabel: "Back",
+        testId: "save-conflict-name-dialog",
+      });
+      if (!answer || answer.choice !== "save") return null;
+      value = answer.value || value;
+      const newPath = siblingPath(path, value);
+      const result = await this.sendConflictSave(
+        saveConflictRequest("save_as", { path, mine, newPath }),
+      );
+      if (result.ok) return { path: result.body.path || newPath };
+      problem =
+        result.status === 409
+          ? `"${value}" already exists in this folder. Choose another name.`
+          : `${result.body.error || "Save failed."} Choose another name or go back.`;
+    }
+    return null;
+  }
+
+  // Apply a conflict outcome to an open editor. Returns true when the editor
+  // and the disk agree again (nothing unsaved), false when mine is still
+  // unsaved (Cancel).
+  applyConflictResult(result, { view, current, setDirty, setStatus }) {
+    const replaceDoc = (content) => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: content },
+      });
+    };
+    switch (result?.outcome) {
+      case "saved":
+        current.mtimeMs = result.mtimeMs;
+        setDirty(false);
+        setStatus(
+          result.trashed
+            ? "Saved. The version from disk is in the Trash."
+            : "Saved.",
+        );
+        return true;
+      case "took_disk":
+        replaceDoc(result.content);
+        current.mtimeMs = result.mtimeMs;
+        setDirty(false);
+        setStatus("The editor now shows the version from disk.");
+        return true;
+      case "saved_as": {
+        const newName = String(result.newPath || "").split("/").pop();
+        if (typeof result.content === "string") {
+          replaceDoc(result.content);
+          current.mtimeMs = result.mtimeMs;
+          setDirty(false);
+          setStatus(
+            `Your version was saved as "${newName}". This editor now shows the file from disk.`,
+          );
+          return true;
+        }
+        setDirty(false);
+        setStatus(`Your version was saved as "${newName}".`);
+        return true;
+      }
+      default:
+        setDirty(true);
+        setStatus("Not saved: your version is still here.", "info");
+        return false;
     }
   }
 
@@ -643,6 +1073,11 @@ const FileEditorModule = {
   headOriginalFor,
   parseAutosaveMs,
   createAutosaveController,
+  saveConflictChoices,
+  saveConflictRequest,
+  suggestedCopyName,
+  diskVersionSha256,
+  editorFailureText,
   FileEditor,
 };
 
@@ -660,5 +1095,10 @@ if (typeof exports !== "undefined") {
   exports.headOriginalFor = headOriginalFor;
   exports.parseAutosaveMs = parseAutosaveMs;
   exports.createAutosaveController = createAutosaveController;
+  exports.saveConflictChoices = saveConflictChoices;
+  exports.saveConflictRequest = saveConflictRequest;
+  exports.suggestedCopyName = suggestedCopyName;
+  exports.diskVersionSha256 = diskVersionSha256;
+  exports.editorFailureText = editorFailureText;
   exports.FileEditor = FileEditor;
 }

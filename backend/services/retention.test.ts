@@ -322,3 +322,63 @@ test("wal checkpoint job records a completed run", async () => {
 
   db.close();
 });
+
+test("retention prune: removes sign-in sessions 30 days after they ended and expired sign-ins in progress", async () => {
+  const { state } = await setupState();
+  const db = state.db;
+  const { createLoginTransaction, createSession } = await import("./auth-sessions");
+  const now = new Date("2026-08-10T00:00:00Z");
+  const day = 24 * 60 * 60 * 1000;
+  const fingerprint = "d".repeat(64);
+  const identity = {
+    provider: "oidc",
+    issuer: "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0",
+    subject: "oid:aaaaaaaa-0000-0000-0000-000000000001",
+  };
+  // Sessions without a person (before the first owner) keep the setup small.
+  const make = (createdAt: Date) => {
+    const made = createSession(db, { userId: null, identity, fingerprint, now: createdAt });
+    if (!made.ok) throw new Error(made.reason);
+    return made.session.id;
+  };
+  const endedLongAgo = make(new Date(now.getTime() - 40 * day));
+  const endedRecently = make(new Date(now.getTime() - 20 * day));
+  const live = make(new Date(now.getTime() - 60 * 60 * 1000));
+  const values = () => ({
+    state: "s".repeat(43),
+    nonce: "n".repeat(43),
+    codeVerifier: Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url"),
+  });
+  const expiredTx = createLoginTransaction(db, {
+    transaction: values(),
+    fingerprint,
+    now: new Date(now.getTime() - 9.9 * 60 * 1000 - 60 * 1000),
+  });
+  const liveTx = createLoginTransaction(db, {
+    transaction: values(),
+    fingerprint,
+    now: new Date(now.getTime() - 9.9 * 60 * 1000),
+  });
+  expect(expiredTx.ok && liveTx.ok).toBe(true);
+
+  const result = await runRetentionPrune(db, { now });
+  expect(result.authSessionsPruned).toBe(1);
+  expect(result.loginTransactionsPruned).toBe(1);
+  const left = (
+    db.query("SELECT id FROM auth_sessions").all() as Array<{ id: string }>
+  ).map((row) => row.id);
+  expect(left.sort()).toEqual([endedRecently, live].sort());
+  expect(left.includes(endedLongAgo)).toBe(false);
+  expect(
+    (db.query("SELECT COUNT(*) AS n FROM oidc_login_transactions").get() as { n: number }).n,
+  ).toBe(1);
+  // The prune's own audit row carries the counts; no audit row is deleted.
+  const audit = db
+    .query("SELECT data_json FROM audit_events WHERE action = 'retention.prune'")
+    .get() as { data_json: string };
+  expect(JSON.parse(audit.data_json)).toMatchObject({
+    authSessionsPruned: 1,
+    loginTransactionsPruned: 1,
+  });
+  db.close();
+});

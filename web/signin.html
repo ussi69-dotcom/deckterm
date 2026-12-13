@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Sign in - DeckTerm</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <!-- Company sign-in (slice O5b): every refusal of /auth/callback ends here
+         with ?reason=<code>; web/signin.js turns the code into a sentence and,
+         before DeckTerm has an owner, shows the setup token form to a
+         signed-in person. No inline script or style (the CSP forbids it). -->
+    <script src="/signin.js" defer></script>
+  </head>
+  <body class="signin-body">
+    <main class="signin-page">
+      <section class="signin-card" aria-labelledby="signin-title">
+        <h1 id="signin-title">Sign in to DeckTerm</h1>
+        <p id="signin-message">Sign in with your company account to use DeckTerm.</p>
+        <p class="signin-actions" id="signin-action-row">
+          <a class="btn btn-primary" id="signin-action" href="/auth/login">Sign in</a>
+        </p>
+        <!-- No method or action: only web/signin.js sends the token, with the
+             request marker; the form is shown only by that script. -->
+        <form id="signin-bootstrap" class="signin-bootstrap" hidden>
+          <p>
+            This DeckTerm has no owner yet. The person who installed it has a one-time
+            setup token on the server. Paste it here to become the owner.
+          </p>
+          <label for="signin-token">Setup token</label>
+          <input
+            id="signin-token"
+            name="token"
+            type="password"
+            autocomplete="off"
+            spellcheck="false"
+            required
+          />
+          <p class="signin-actions">
+            <button type="submit" class="btn btn-primary" id="signin-bootstrap-submit">
+              Become the owner
+            </button>
+          </p>
+          <p id="signin-bootstrap-status" role="status"></p>
+        </form>
+      </section>
+    </main>
+  </body>
+</html>

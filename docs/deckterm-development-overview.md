@@ -2,6 +2,39 @@
 
 > **Datum:** 2026-05-29 · **Delta 2026-10-22 viz sekce 0x** (mezitím: QoL 2026-10-12 a tmux 3.8 2026-10-13 jsou v `docs/handoffs/` a v OpenKnowledge)
 
+## 0v. Delta 2026-12-12 — příprava na firemní server (na `dev`, ne v produkci)
+
+Od 11. prosince 2026 se DeckTerm chystá na sdílený firemní server: víc lidí, každý pod svým účtem, přihlášení firemním účtem. Vše níže je na větvi `dev`; v produkci je z toho jen oprava složek se znakem `#` nebo `%`.
+
+- **Instalace jedním příkazem.** `scripts/install.sh` nainstaluje DeckTerm na čistý stroj, umí povýšení a návrat verze a denní zálohu; úloha `fresh-install` v CI to dokazuje na čistém stroji. Návod: `docs/install-dedicated-server.md`.
+- **Oddělení uživatelů (per-user isolation).** Terminály, soubory, git i hledání každého člověka běží pod jeho vlastním unixovým účtem přes malého pomocníka s právy roota (`scripts/broker/`). Sezení přežijí restart služby; co v tomto režimu zatím nejde, to řekne jednou větou. Úloha `isolation-e2e` v CI to zkouší na dvou skutečných účtech. Zatím vypnuto na všech serverech.
+- **Přihlášení firemním účtem Microsoft (Entra ID).** Vlastní přihlášení DeckTermu přes OpenID Connect, správa lidí v Nastavení, předání role vlastníka z příkazové řádky. Zapíná se nastavením; bez něj se nic nemění.
+- **Pravidlo pro správce.** Správce cizí sezení vidí a může je ukončit, ale neotevře je.
+- **Nový vzhled „Session signals“.** Neutrální barvy, jantarová jen tam, kde agent čeká na člověka; logo. Přichází po částech, každou vlastník nejdřív vidí na obrázku.
+- **Chyby z běžného používání.** Git panel z podsložky repozitáře, koš, hledání a nahrazování, dlaždice, paleta příkazů.
+- **Instalace i s firemním přihlášením.** Jeden příkaz nastaví i přihlášení firemním účtem (klíč a certifikát ze souborů); úloha `fresh-install-signin` v CI to zkouší na čistém stroji proti zástupnému přihlašovacímu serveru.
+- **Auditní záznamy.** Vlastník a správci je čtou v Nastavení a stáhnou jako CSV nebo JSONL; změna přes panely Soubory a Git se zapíše dřív, než se provede.
+- **Soubory bez tiché ztráty.** Nahrání přes existující jméno se zeptá (ponechat oba, nebo starý do koše), uložení přes soubor změněný na disku ukáže obě verze, hromadné nahrazení má Zpět.
+- **Provoz.** `/api/health` hlásí poruchu jen tehdy, když nejde zapisovat do databáze nebo stavové složky nebo chybí pomocník; zastavení služby nechá doběhnout rozdělané požadavky a otevřené stránky se hned připojí znovu; nastavení se kontroluje při startu a špatná hodnota start odmítne jednou větou.
+- **Udělená složka přes odkaz.** Při oddělení uživatelů funguje složka dosažená přes symbolický odkaz jen tehdy, když ten odkaz nemohl podstrčit jiný účet.
+- **Tasks zmrazené.** Dvě opravené chyby; stránka se na úkoly ptá jen při otevřeném panelu.
+- **Méně dotazů na server.** Stránka obnovuje seznam sezení na signál serveru, hned po odpovědi na odeslaný řádek, jinak nejvýš jednou za 5 s při výstupu a jednou za 15 s; při osmi terminálech spouští server pětinu až čtyřiadvacetinu procesů co dřív (`web/telemetry-refresh.js`, měření `tests/measure-polling.ts`).
+- **Limity na osobu.** Při oddělení uživatelů běží sezení každého člověka ve vlastní systémové skupině (slice) s limitem paměti, počtu procesů a podílu procesoru; výchozí hodnoty zapíše instalační krok s právy roota a správce je může změnit (`docs/install-dedicated-server.md`). Úloha `isolation-e2e` v CI čte platné limity přímo z jádra.
+- **Pojistky proti zahlcení.** Záznam výstupu terminálu drží na disku nejvýš asi 16 MiB, i při oddělení uživatelů (tam ho ořezává přímo program, který ho pod účtem člověka zapisuje; úloha `isolation-e2e` v CI to zkouší zahlcením 48 MiB se dvěma skutečnými účty), tmux, který neodpovídá, už nezasekne seznam sezení ani start, a prohlížeč, který nestíhá výstup, je odpojen a připojí se znovu. Limit terminálů na osobu nikdy nepřekročí limit celého serveru; nová instalace má 40 na server a 10 na osobu.
+- **Výstup terminálu je nedůvěryhodný vstup.** Značku „agent skončil“ server pustí dál až po ověření, že proces agenta opravdu skončil; oznámení „čeká na vstup“ chodí nejvýš jednou za 10 s na terminál (`docs/security-model.md`, část 8.3).
+- **Srozumitelná odmítnutí.** Každé odmítnutí, které člověk může potkat, je jedna věta: co se stalo, co může udělat a kdo to umí napravit; žádné kódy ani „HTTP 403“ (`web/access-denied.js`).
+- **Obnova na čistém stroji.** `scripts/restore-state.ts new-machine` vrátí zálohu na novou instalaci stejné verze, původní prázdný stav nechá vedle a všechny odhlásí; úloha `fresh-install-restore` v CI projde instalaci, zálohu, ztrátu stroje a obnovu.
+- **Unixová práva pod kontrolou správce.** Při oddělení uživatelů rozhodují o tom, kam se člověk dostane, práva jeho unixového účtu. Setup správci ukáže, kde se liší od toho, co DeckTerm udělil: udělená složka, do které účet nesmí, složka nebo domov otevřený všem účtům, složka čitelná účtem člověka, který ji nedostal (`backend/services/unix-wall.ts`, `docs/install-dedicated-server.md`, část 7).
+- **Nastavení patří člověku.** Nastavení, uložené příkazy (seznam `$` v paletě) a naposledy otevřené složky jsou uložené na serveru u člověka, ne u přihlášení ani v prohlížeči: jeden člověk má jednu sadu z každého zařízení a dva lidé v jednom prohlížeči si je nevidí. Změna seznamu se posílá jako změna, takže si dvě záložky nic nepřepíšou; zápis stránky otevřené pro někoho jiného server odmítne a stránka vyzve k obnovení (`backend/services/person-settings.ts`, `web/settings-store.js`, `web/person-lists.js`, návrh `docs/plans/2026-12-12-one-identity-key-design.md`).
+- **Jedno písmo, jedna stupnice a chyba agenta jako vlastní stav.** Texty rozhraní čtou velikost z jedné stupnice sedmi velikostí (nic menšího než 11 px), ve dvou rodinách písma a třech tloušťkách; třetí barva skupin dlaždic je tyrkysová. Session, jejíž agent ohlásil chybu, je v panelu Agents, v IDE a v seznamu Sessions vlastní stav „Error“ mezi „Needs you“ a „Done“ (`docs/plans/2026-12-12-session-signals-look.md`, části 7 a 8; vlastník je vybral 13. 12.).
+- **Pravidla obrazovky čtou Claude Code 2.1.346.** Na šířce telefonu vypustil Claude z patičky formuláře s otázkou nápovědu k šipkám, pravidla ho četla jako „idle“ a telefon schoval tlačítka odpovědí. Nové pravidlo `deckterm_blocked_form_narrow` ve `backend/agent-rules/claude.toml` a třináct nahraných obrazovek Claude Code 2.1.346 a Codexu 0.177.1 v `backend/fixtures/agent-screens/`.
+- **Kopie do schránky jen z terminálu, na který se díváš.** Program v terminálu může požádat o kopii do schránky (řídicí kód OSC 52; používá ho i tmux spuštěný uvnitř terminálu). DeckTerm ji vezme jen z terminálu v popředí, nejvýš jednou za sekundu a do 200 kB, a ukáže oznámení se jménem terminálu a počtem znaků; pokus z jiného terminálu zahodí s tichým oznámením. Přečíst si schránku program nemůže: žádný tmux, který DeckTerm spouští, na takový dotaz neodpoví, a tmux běžící z dřívějška dostane stejné nastavení při startu serveru. Vypíná se v Nastavení, Terminal („Let programs copy to the clipboard“; `web/terminal-clipboard.js`, návrh `docs/plans/2026-12-12-terminal-clipboard-design.md`). Na tmuxu bez volby `get-clipboard` (3.4) se kopie z tmuxu vnořeného v terminálu do prohlížeče nedostane.
+- **Odmítnutí říká proč, a Setup nabízí jen tomu, kdo ho smí měnit.** Když server odmítne připojení k terminálu, stránka se jednou zeptá proč a místo opakovaného připojování ukáže větu s důvodem. Tlačítko „Open Setup“ u odmítnuté složky vidí jen ten, komu server Setup dovolí (vlastník a správci; na vývojové instalaci a v tunelu pro jednoho člověka každý), ostatní čtou, kdo jim složku může přidat. O přístupu do Setupu rozhoduje jedna funkce (`backend/services/setup-access.ts`) a čte rozpoznaného člověka, takže později přidaný správce už není odmítnut.
+- **Nabídka „Resume“ mizí až po skutečném konci agenta.** Značku „agent skončil“ umí do terminálu vytisknout každý program; nabídku pokračování už nesmaže ona, ale až ověření, že proces agenta opravdu skončil (`backend/services/agent-done-gate.ts`, `agent-resume-writes.ts`).
+- **Stav agenta z jeho vlastního hlášení.** Agent umí sám ohlásit, jestli pracuje, čeká na odpověď, nebo skončil (řídicí kód OSC 7501; dnes ho posílá Codex 0.177.1, Claude Code se zatím jen ptá, jestli mu terminál rozumí). DeckTerm to hlášení bere jako hlavní zdroj stavu a čtení obrazovky nechává jako zálohu; když obrazovka říká „čeká na tebe“, vyhrává ona. Hlášení je jen informace pro odznaky: nikdy na něj neodpovídá a neukončuje jím krok úlohy (`backend/program-status.ts`, `backend/agent-status.ts`, návrh `docs/plans/2026-12-12-agent-reported-status-design.md`).
+- **Soupis cizího kódu.** `third-party-inventory.json` s kontrolou (`bun run vendor:check`), `SECURITY.md` a model hrozeb (`docs/threat-model.md`).
+- **Kde číst dál:** audit `docs/audits/2026-12-11-project-upgrade.md`, plány `docs/plans/2026-12-12-*.md`, `docs/security-model.md`, `CHANGELOG.md`.
+
 ## 0w. Delta 2026-11-14 — operátorské session v panelu Agents (na `dev`, ne v produkci)
 
 Na přání vlastníka (14. 11. 2026) panel Agents, pohled Agents v IDE, štítek na telefonu a Sessions sheet ukazují i běžící **operátory**: dlouhé session Claude Code spuštěné přes `operator-tmux` mimo DeckTerm (vlastní unit, vlastní tmux server se systémovým tmux 3.4). Řádek má jméno, složku, stav (čeká na tebe / pracuje / nečinný z pravidel obrazovky) a štítek „operator“. Klik otevře terminál, který je k operátorovi jen připojený (klient systémového tmux spuštěný jako argv, bez přepisu do pipe logu); zavření ho jen odpojí. DeckTerm operátory nikdy nespouští, nezastavuje ani do nich nepíše. Návrh a plán: `docs/plans/2026-11-14-operator-sessions-panel{-design,}.md`.
@@ -158,7 +191,7 @@ max. pro task runs, až po UX. Plán noci: `docs/plans/2026-06-10-overnight-qol-
   `docs/plans/2026-08-26-fresh-install-parity.md`):** tyhle opravy žily jen v konfiguraci
   OVH boxu (ručně editované unity, drop-iny) — první čistá instalace (dedikace) je
   všechny znovu objevila. Teď jsou v produktu: shipnutá
-  unita `deploy/systemd/deckterm-prod.service.example` má `KillMode=process` + PATH,
+  unita (dnes `deploy/systemd/deckterm.service`, user unit s `%h`) má `KillMode=process` + PATH,
   `deploy/needrestart/deckterm.conf`, `backend/service-lifecycle.ts` (startup `[lifecycle]`
   warning + Setup Doctor checky KillMode/needrestart/home root), terminál bez cwd startuje
   v prvním povoleném rootu, tlačítko „Finish setup" volá `POST /api/bootstrap`, doctor čte
@@ -518,5 +551,3 @@ Nejbližší logické pokračování po C2: dotáhnout multisession backlog (sek
 - `docs/operations-guide.md` — prostředí, CI/CD, deploy/rollback, security model.
 - `docs/product-guide.md` — produktový pohled.
 - `docs/plans/2026-05-12-comparable-projects-research.md` — srovnání s konkurencí.
-  </content>
-  </invoke>

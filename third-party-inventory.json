@@ -1,0 +1,245 @@
+{
+  "schemaVersion": 1,
+  "about": "Third-party code that DeckTerm ships or fetches without the package manager installing it, with version, source, licence, how its integrity is known and how to update it. scripts/check-vendor-inventory.ts checks this file in the unit tests: every file under web/vendor/ must be listed with its byte count and SHA-256, and each pin must still appear in its file. Packages installed by Bun are recorded in bun.lock, not here.",
+  "pageLoadsFromOtherOrigins": "None. The page loads scripts, styles, fonts and icons from DeckTerm's own address only, and the server's Content-Security-Policy (backend/services/browser-boundary.ts) allows only 'self' for scripts, styles, fonts, images, connections and workers (plus data: and blob: where noted there).",
+  "webVendor": {
+    "folder": "web/vendor",
+    "note": "Files committed as they were downloaded or built. Never edit one by hand; a change of one must update its entry here in the same commit.",
+    "files": [
+      {
+        "path": "web/vendor/codemirror.js",
+        "name": "CodeMirror 6 editor bundle",
+        "version": "codemirror 6.0.2 with @codemirror/view 6.43.1, @codemirror/state 6.6.0, @codemirror/language 6.12.3, @codemirror/merge 6.12.2, @codemirror/search 6.7.1 and the language packages listed in bun.lock",
+        "versionEvidence": "Established, not as found: on 2026-12-12 scripts/build-codemirror-vendor.js was rebuilt with Bun 1.3.5 from the packages bun.lock records, with the command in that script's header, and the output was byte-identical to this file.",
+        "source": "Built by this repository from the @codemirror/*, @lezer/* and codemirror npm packages (devDependencies in package.json, exact versions in bun.lock) with scripts/build-codemirror-vendor.js.",
+        "license": "MIT (CodeMirror, Lezer, crelt, style-mod, w3c-keyname, @marijn/find-cluster-break; copyright their authors)",
+        "update": "Bump the @codemirror/* or codemirror devDependencies, run the bun build command in the header of scripts/build-codemirror-vendor.js, then record the new byte count and SHA-256 here.",
+        "bytes": 977755,
+        "sha256": "59f5809cae5dc716b98ad9a19a1e2d49b72ceb5d0f76b9ad456d2d344eac649f"
+      },
+      {
+        "path": "web/vendor/xterm-addon-fit.min.js",
+        "name": "xterm-addon-fit",
+        "version": "0.8.0",
+        "versionEvidence": "As found: the jsDelivr banner at the top names /npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js. Checked on 2026-12-12: the code equals lib/xterm-addon-fit.js of the npm package xterm-addon-fit@0.8.0; only the layout differs (it was reformatted), and Bun's whitespace minifier gives identical output for both.",
+        "source": "npm package xterm-addon-fit@0.8.0, downloaded through the jsDelivr CDN (file lib/xterm-addon-fit.js)",
+        "license": "MIT (copyright the xterm.js authors)",
+        "update": "The npm package is deprecated; its maintained successor is @xterm/addon-fit. To update, add the successor as an exact devDependency, copy it with scripts/build-assets.ts into a versioned name under web/assets/, point web/index.html there, and remove this file and its inventory entry. Never edit this file in place.",
+        "bytes": 2871,
+        "sha256": "05e488825fbe0d9b0df9910a3c45c3c813e6a7eca27e79b2167fc827ad455b6b"
+      },
+      {
+        "path": "web/vendor/xterm-addon-search.min.js",
+        "name": "xterm-addon-search",
+        "version": "0.13.0",
+        "versionEvidence": "As found: the jsDelivr banner at the top names /npm/xterm-addon-search@0.13.0/lib/xterm-addon-search.js. Checked on 2026-12-12: the code equals lib/xterm-addon-search.js of the npm package xterm-addon-search@0.13.0; only the layout differs (it was reformatted), and Bun's whitespace minifier gives identical output for both.",
+        "source": "npm package xterm-addon-search@0.13.0, downloaded through the jsDelivr CDN (file lib/xterm-addon-search.js)",
+        "license": "MIT (copyright the xterm.js authors)",
+        "update": "The npm package is deprecated; its maintained successor is @xterm/addon-search. To update, add the successor as an exact devDependency, copy it with scripts/build-assets.ts into a versioned name under web/assets/, point web/index.html there, and remove this file and its inventory entry. Never edit this file in place.",
+        "bytes": 23840,
+        "sha256": "5d92ab46a68b07ffb730f50ece0228ef65d1c840f24f07b12b35186797bda6b1"
+      },
+      {
+        "path": "web/vendor/xterm-addon-unicode11.min.js",
+        "name": "xterm-addon-unicode11",
+        "version": "0.6.0",
+        "versionEvidence": "As found: the jsDelivr banner at the top names /npm/xterm-addon-unicode11@0.6.0/lib/xterm-addon-unicode11.js. Checked on 2026-12-12: after that banner the bytes equal lib/xterm-addon-unicode11.js of the npm package xterm-addon-unicode11@0.6.0.",
+        "source": "npm package xterm-addon-unicode11@0.6.0, downloaded through the jsDelivr CDN (file lib/xterm-addon-unicode11.js)",
+        "license": "MIT (copyright the xterm.js authors)",
+        "update": "The npm package is deprecated; its maintained successor is @xterm/addon-unicode11. To update, add the successor as an exact devDependency, copy it with scripts/build-assets.ts into a versioned name under web/assets/, point web/index.html there, and remove this file and its inventory entry. Never edit this file in place.",
+        "bytes": 7500,
+        "sha256": "fec4fb09b31292c05f50f98a6588f6f480e3abb2cc8e2c1c885b348863689813"
+      },
+      {
+        "path": "web/vendor/xterm-addon-web-links.min.js",
+        "name": "xterm-addon-web-links",
+        "version": "0.9.0",
+        "versionEvidence": "As found: the jsDelivr banner at the top names /npm/xterm-addon-web-links@0.9.0/lib/xterm-addon-web-links.js. Checked on 2026-12-12: the code equals lib/xterm-addon-web-links.js of the npm package xterm-addon-web-links@0.9.0; only the layout differs (it was reformatted), and Bun's whitespace minifier gives identical output for both.",
+        "source": "npm package xterm-addon-web-links@0.9.0, downloaded through the jsDelivr CDN (file lib/xterm-addon-web-links.js)",
+        "license": "MIT (copyright the xterm.js authors)",
+        "update": "The npm package is deprecated; its maintained successor is @xterm/addon-web-links. To update, add the successor as an exact devDependency, copy it with scripts/build-assets.ts into a versioned name under web/assets/, point web/index.html there, and remove this file and its inventory entry. Never edit this file in place.",
+        "bytes": 6401,
+        "sha256": "2086b9b60341f2ab260f1156b1b11fed8556111bb0955d16e4cc3cec1e203aab"
+      },
+      {
+        "path": "web/vendor/xterm-addon-webgl.min.js",
+        "name": "xterm-addon-webgl",
+        "version": "0.16.0",
+        "versionEvidence": "As found: the jsDelivr banner at the top names /npm/xterm-addon-webgl@0.16.0/lib/xterm-addon-webgl.js. Checked on 2026-12-12: after that banner the bytes equal lib/xterm-addon-webgl.js of the npm package xterm-addon-webgl@0.16.0.",
+        "source": "npm package xterm-addon-webgl@0.16.0, downloaded through the jsDelivr CDN (file lib/xterm-addon-webgl.js)",
+        "license": "MIT (copyright the xterm.js authors)",
+        "update": "The npm package is deprecated; its maintained successor is @xterm/addon-webgl. To update, add the successor as an exact devDependency, copy it with scripts/build-assets.ts into a versioned name under web/assets/, point web/index.html there, and remove this file and its inventory entry. Never edit this file in place.",
+        "bytes": 99403,
+        "sha256": "fb2986f29494205c2ec9f284f3f3110de3ec0295b15c1234824a60365d7c9bf3"
+      },
+      {
+        "path": "web/vendor/xterm.css",
+        "name": "xterm",
+        "version": "5.3.0",
+        "versionEvidence": "As found: the file has no version banner. Checked on 2026-12-12: it holds the same rules as css/xterm.css of the npm package xterm@5.3.0; only the layout differs (it was reformatted) and one colour is written #fff instead of #FFF.",
+        "source": "npm package xterm@5.3.0 (file css/xterm.css), reformatted",
+        "license": "MIT (copyright the xterm.js authors; the licence text is in the file's header)",
+        "update": "The npm package is deprecated; its maintained successor is @xterm/xterm. To update, add the successor as an exact devDependency, copy it with scripts/build-assets.ts into a versioned name under web/assets/, point web/index.html there, and remove this file and its inventory entry. Never edit this file in place.",
+        "bytes": 5246,
+        "sha256": "e43afb8a81d4801add6cd1ae5be50aef922d172b03d2d14e6bf4a580a9d3c570"
+      },
+      {
+        "path": "web/vendor/xterm.min.js",
+        "name": "xterm",
+        "version": "5.3.0",
+        "versionEvidence": "As found: the jsDelivr banner at the top names /npm/xterm@5.3.0/lib/xterm.js. Checked on 2026-12-12: the code equals lib/xterm.js of the npm package xterm@5.3.0; only the layout differs (it was reformatted), and Bun's whitespace minifier gives identical output for both.",
+        "source": "npm package xterm@5.3.0, downloaded through the jsDelivr CDN (file lib/xterm.js)",
+        "license": "MIT (copyright the xterm.js authors)",
+        "update": "The npm package is deprecated; its maintained successor is @xterm/xterm. To update, add the successor as an exact devDependency, copy it with scripts/build-assets.ts into a versioned name under web/assets/, point web/index.html there, and remove this file and its inventory entry. Never edit this file in place.",
+        "bytes": 578114,
+        "sha256": "0e4c21cf3d2815b1bfc6ebace8aec9519feb543fd0a8885ca4a79462a0c4f22a"
+      }
+    ]
+  },
+  "otherPieces": [
+    {
+      "name": "Lucide icons",
+      "version": "1.41.0",
+      "where": "web/assets/lucide-1.41.0.min.js",
+      "source": "npm package lucide@1.41.0 (devDependency), copied by scripts/build-assets.ts",
+      "license": "ISC, plus MIT for the Feather-derived icons it lists (web/assets/licenses/lucide-ISC.txt)",
+      "integrity": "web/assets/manifest.json records the SHA-256 of the copy and of its source; bun run assets:check (in CI) compares them byte for byte; bun.lock records the package's SHA-512.",
+      "update": "Change the exact version in package.json and scripts/build-assets.ts, run bun install and bun run assets:build (a new versioned file name), then update this entry.",
+      "pins": [
+        {
+          "file": "package.json",
+          "text": "\"lucide\": \"1.41.0\""
+        }
+      ]
+    },
+    {
+      "name": "diff2html",
+      "version": "3.4.56",
+      "where": "web/assets/diff2html-3.4.56.min.js and .min.css",
+      "source": "npm package diff2html@3.4.56 (devDependency), copied by scripts/build-assets.ts",
+      "license": "MIT (web/assets/licenses/diff2html-MIT.txt)",
+      "integrity": "web/assets/manifest.json and bun run assets:check, as for Lucide; bun.lock records the package's SHA-512.",
+      "update": "As for Lucide.",
+      "pins": [
+        {
+          "file": "package.json",
+          "text": "\"diff2html\": \"3.4.56\""
+        }
+      ]
+    },
+    {
+      "name": "JetBrains Mono font (400)",
+      "version": "5.0.0",
+      "where": "web/assets/jetbrains-mono-5.0.0-400.css and web/assets/jetbrains-mono-5.0.0-files/",
+      "source": "npm package @fontsource/jetbrains-mono@5.0.0 (devDependency), copied by scripts/build-assets.ts",
+      "license": "SIL Open Font License 1.1 (web/assets/licenses/jetbrains-mono-OFL-1.1.txt)",
+      "integrity": "web/assets/manifest.json and bun run assets:check, as for Lucide; bun.lock records the package's SHA-512.",
+      "update": "As for Lucide.",
+      "pins": [
+        {
+          "file": "package.json",
+          "text": "\"@fontsource/jetbrains-mono\": \"5.0.0\""
+        }
+      ]
+    },
+    {
+      "name": "Symbols Nerd Font Mono",
+      "version": "v3.4.0 (commit fa7b859994228a9c8759f99c55a8d31ee92a1b5e)",
+      "where": "web/assets/SymbolsNerdFontMono-Regular-v3.4.0.ttf",
+      "source": "https://github.com/ryanoasis/nerd-fonts, tag v3.4.0, committed into this repository",
+      "license": "MIT (web/assets/licenses/nerd-fonts-v3.4.0-LICENSE)",
+      "integrity": "scripts/build-assets.ts refuses the font and its licence unless their SHA-256 equals the pinned value; bun run assets:check runs it in CI.",
+      "update": "Download the new tag's file, change the tag, commit and checksums in scripts/build-assets.ts, run bun run assets:build, then update this entry.",
+      "pins": [
+        {
+          "file": "scripts/build-assets.ts",
+          "text": "const NERD_FONTS_TAG = \"v3.4.0\";"
+        },
+        {
+          "file": "scripts/build-assets.ts",
+          "text": "f0f624d9b474bea1662cf7e862d44aebe1ae1f6c7f9cb7a0ca5d0e5ac9561c60"
+        }
+      ]
+    },
+    {
+      "name": "Agent screen rules from herdr",
+      "version": "herdr v0.9.5 (commit 2ecf19a92fc3a7fff75b6ce3655ef04f4625ec01), modified by DeckTerm",
+      "where": "backend/agent-rules/claude.toml and backend/agent-rules/codex.toml (the rules that tell from a terminal's screen whether an agent is working or waiting)",
+      "source": "https://github.com/herdrdev/herdr, src/detect/manifests/; each file's header lists DeckTerm's edits",
+      "license": "Apache-2.0 (THIRD_PARTY_NOTICES.md)",
+      "integrity": "None beyond git: the files are edited on purpose at each re-sync, so no checksum is pinned. backend/agent-screen-rules.test.ts and backend/agent-screen-fixtures.test.ts check their behaviour.",
+      "update": "Re-sync by hand as docs/plans/2026-10-22-agent-attention-design.md section 8 says, re-apply the edits listed in each header, change the commit there, then update this entry.",
+      "pins": [
+        {
+          "file": "backend/agent-rules/claude.toml",
+          "text": "commit:      2ecf19a92fc3a7fff75b6ce3655ef04f4625ec01"
+        },
+        {
+          "file": "backend/agent-rules/codex.toml",
+          "text": "commit:      2ecf19a92fc3a7fff75b6ce3655ef04f4625ec01"
+        }
+      ]
+    },
+    {
+      "name": "tmux (optional private build)",
+      "version": "3.8",
+      "where": "scripts/build-tmux.sh downloads and builds it when an administrator runs that script",
+      "source": "https://github.com/tmux/tmux/releases/download/3.8/tmux-3.8.tar.gz; libevent, ncurses and byacc from the distribution's packages (apt-get download)",
+      "license": "ISC (tmux); the distribution packages carry their own licences",
+      "integrity": "The script checks the archive's SHA-256 against the pinned value before it unpacks anything; the distribution packages are checked by apt's signatures.",
+      "update": "Change TMUX_VERSION and TMUX_SHA256 in scripts/build-tmux.sh (take the digest from the release page and verify it), then update this entry.",
+      "pins": [
+        {
+          "file": "scripts/build-tmux.sh",
+          "text": "TMUX_VERSION=\"3.8\""
+        },
+        {
+          "file": "scripts/build-tmux.sh",
+          "text": "TMUX_SHA256=\"e79c699c7e949dccd0a4a125e17b8d1261e311b16979dbc8eb34542f3966d82e\""
+        }
+      ]
+    },
+    {
+      "name": "Bun runtime",
+      "version": "1.3.5",
+      "where": ".bun-version; the service runs ~/.bun/bin/bun of the service account",
+      "source": "https://bun.com (the installer prints the documented install command with this exact version; it never downloads Bun itself)",
+      "license": "MIT (Bun; it includes JavaScriptCore under LGPL-2)",
+      "integrity": "Version only: scripts/install.sh refuses any other installed version. The download made by Bun's own install script is checked by that script, not by DeckTerm. CI installs the same version with oven-sh/setup-bun.",
+      "update": "Change .bun-version (and test the change), then update this entry.",
+      "pins": [
+        {
+          "file": ".bun-version",
+          "text": "1.3.5"
+        }
+      ]
+    },
+    {
+      "name": "Distribution packages for the root step",
+      "version": "whatever the server's Debian or Ubuntu release provides",
+      "where": "scripts/install-root.sh installs tmux, curl and rsync with apt-get",
+      "source": "The server's own package archive",
+      "license": "Their own licences",
+      "integrity": "apt's signatures; kept current by the server's normal updates.",
+      "update": "The company's operating-system updates."
+    },
+    {
+      "name": "GitHub Actions used by the workflows",
+      "version": "pinned by full commit SHA in each file under .github/workflows/; on 2026-12-12: actions/checkout v4.4.0, oven-sh/setup-bun v2.2.0, actions/setup-node v4.4.0, actions/upload-artifact v4.6.2, actions/download-artifact v4.3.0, actions/attest-build-provenance v2.2.3",
+      "where": ".github/workflows/ (they build, test and package DeckTerm; none of their code is in a release)",
+      "source": "github.com/<owner>/<action> at the pinned commit",
+      "license": "MIT (each action's own repository)",
+      "integrity": "A full commit SHA cannot be moved by the action's owner; the version in the comment beside it is for people. The workflow files, not this entry, are authoritative.",
+      "update": "Dependabot (.github/dependabot.yml) opens one weekly pull request against dev that moves the SHAs and comments."
+    },
+    {
+      "name": "Packages installed by Bun",
+      "version": "bun.lock",
+      "where": "package.json and bun.lock; a release archive includes the runtime packages (hono, @hono/cloudflare-access, oauth4webapi, web-push and theirs)",
+      "source": "The npm registry",
+      "license": "Each package's own (all four runtime packages are MIT)",
+      "integrity": "bun.lock records a SHA-512 for each package; CI installs with --frozen-lockfile; a release archive lists every file with its SHA-256 (MANIFEST.sha256) and carries a build attestation.",
+      "update": "Dependabot opens weekly grouped pull requests against dev; see .github/dependabot.yml."
+    }
+  ]
+}

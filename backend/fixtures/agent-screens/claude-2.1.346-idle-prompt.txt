@@ -1,0 +1,48 @@
+---
+agent: claude
+version: 2.1.346
+state: idle
+rule: live_prompt_box
+title: ✳ Claude Code
+size: 120×36
+capture: /home/user/opt/tmux-3.8/bin/tmux -S <scratch-socket> capture-pane -p -t <session>
+date: 2026-12-12
+synthetic: no
+redactions: host name -> host; home directory path -> /home/user; scratch folder path -> /tmp/scratch (also its short forms in status lines and titles); user name -> user; the output style tag at the end of Claude's status line removed
+notes: Empty prompt right after the trust dialog.
+---
+ ▐▛███▛█   Claude Code v2.1.346
+▝▜██████▀  Haiku 5.5 · Claude Enterprise
+ ▝▝   ▝▝   /tmp/scratch
+
+⚠ Code Mode (experimental) is on
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  No Chrome or computer use: exit and run CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=0 claude --resume · the session then lea…
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Try "refactor <filepath>"
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    scratch  ✻ Haiku 5.5 ·medium  ········ 0%  $0.00  user@host
+  ⏸ manual mode on · ← 7 agents

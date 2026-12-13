@@ -4,6 +4,7 @@ import { join } from "node:path";
 import {
   classifyAgentOutputPhase,
   createGitProjectRootDetector,
+  createGitWorktreeDetector,
   getTerminalTelemetry,
   PROJECT_ROOT_CACHE_TTL_MS,
   inferRecoveredTmuxRuntimeState,
@@ -1277,4 +1278,126 @@ test("getTerminalTelemetry reports projectRoot (null without a detector)", async
       })
     ).projectRoot,
   ).toBe(null);
+});
+
+// Audit R5: a shell marker split across two reads.
+test("parseShellIntegrationChunk: a live chunk of a tmux terminal leaves the pipe's carry alone", () => {
+  // The pipe log read ends inside a marker.
+  const pipe1 = parseShellIntegrationChunk("out\x1b]9;9;deckterm;running;do");
+  expect(pipe1.output).toBe("out");
+  expect(pipe1.state.carry).toBe("\x1b]9;9;deckterm;running;do");
+  // The live stream of a tmux terminal arrives meanwhile: it is screen output
+  // and is passed on whole, and the pipe's carry is kept for the pipe.
+  const live = parseShellIntegrationChunk("hello world", pipe1.state, {
+    markers: false,
+  });
+  expect(live.output).toBe("hello world");
+  expect(live.events).toEqual([]);
+  expect(live.state.carry).toBe("\x1b]9;9;deckterm;running;do");
+  // The next pipe read completes the marker: its event is not lost.
+  const pipe2 = parseShellIntegrationChunk("ne;0\x07more", live.state);
+  expect(pipe2.events).toEqual([{ type: "running-done", exitCode: 0 }]);
+  expect(pipe2.output).toBe("more");
+  expect(pipe2.state.carry).toBe("");
+});
+
+test("parseShellIntegrationChunk carries a read that ends inside the marker's prefix", () => {
+  const first = parseShellIntegrationChunk("abc\x1b]9;9;de");
+  expect(first.output).toBe("abc");
+  expect(first.state.carry).toBe("\x1b]9;9;de");
+  const second = parseShellIntegrationChunk(
+    "ckterm;running;start\x07prompt",
+    first.state,
+  );
+  expect(second.events).toEqual([{ type: "running-start" }]);
+  expect(second.output).toBe("prompt");
+  expect(second.state.carry).toBe("");
+  // A tail that only looks like the start of a prefix is released once the
+  // next chunk shows it is not one.
+  const third = parseShellIntegrationChunk("x\x1b", second.state);
+  expect(third.output).toBe("x");
+  const fourth = parseShellIntegrationChunk("[0mdone", third.state);
+  expect(fourth.output).toBe("\x1b[0mdone");
+  expect(fourth.state.carry).toBe("");
+});
+
+test("parseShellIntegrationChunk caps the carry at 8192 and lets the text through", () => {
+  const prefix = "\x1b]9;9;deckterm;";
+  const first = parseShellIntegrationChunk(`${prefix}${"a".repeat(8000)}`);
+  expect(first.output).toBe("");
+  expect(first.state.carry.length).toBe(prefix.length + 8000);
+  // The unterminated "marker" outgrows the cap: it is not a marker, and the
+  // held text leaves as screen output instead of being held without limit.
+  const second = parseShellIntegrationChunk("b".repeat(500), first.state);
+  expect(second.output).toBe(`${prefix}${"a".repeat(8000)}${"b".repeat(500)}`);
+  expect(second.state.carry).toBe("");
+  // A real marker after it is still read.
+  const third = parseShellIntegrationChunk(`x${START}y`, second.state);
+  expect(third.events).toEqual([{ type: "running-start" }]);
+  expect(third.output).toBe("xy");
+});
+
+// --- isWorktree flag of a listed row (speed R3) ------------------------------
+// Every GET /api/terminals asks this for every listed row. The answer for a
+// folder only changes when that folder is added or removed as a git worktree,
+// so it is kept per folder for 60 s (the project-root lifetime), misses
+// included, and concurrent polls share one git run.
+
+function worktreeHarness(repo: string) {
+  const calls: Array<{ cwd: string; args: string[] }> = [];
+  let clock = 1_000;
+  const detect = createGitWorktreeDetector({
+    resolveAllowedPath: async (p) => (p.startsWith("/w/") ? p : null),
+    now: () => clock,
+    runGit: async (cwd, args) => {
+      calls.push({ cwd, args });
+      if (!cwd.startsWith(repo)) {
+        return { exitCode: 128, stdout: "", stderr: "not a git repository" };
+      }
+      if (args.includes("--git-common-dir")) {
+        return { exitCode: 0, stdout: repo + "/.git\n", stderr: "" };
+      }
+      return {
+        exitCode: 0,
+        stdout: "worktree " + repo + "\n\nworktree " + repo + "-wt\n",
+        stderr: "",
+      };
+    },
+  });
+  const revParses = () =>
+    calls.filter((c) => c.args.includes("--git-common-dir")).map((c) => c.cwd);
+  return { detect, calls, revParses, advance: (ms: number) => (clock += ms) };
+}
+
+test("isWorktree asks git once per folder for 60 s, misses included", async () => {
+  const h = worktreeHarness("/w/wt-cache");
+  const answers = await Promise.all([
+    h.detect("/w/wt-cache-wt"),
+    h.detect("/w/wt-cache-wt"),
+  ]);
+  expect(answers).toEqual([true, true]);
+  expect(await h.detect("/w/wt-cache-wt")).toBe(true);
+  expect(await h.detect("/w/elsewhere")).toBe(false);
+  expect(await h.detect("/w/elsewhere")).toBe(false);
+  expect(h.revParses()).toEqual(["/w/wt-cache-wt", "/w/elsewhere"]);
+  h.advance(59_000);
+  expect(await h.detect("/w/wt-cache-wt")).toBe(true);
+  expect(h.revParses()).toHaveLength(2);
+  h.advance(2_000);
+  expect(await h.detect("/w/wt-cache-wt")).toBe(true);
+  expect(h.revParses()).toEqual(["/w/wt-cache-wt", "/w/elsewhere", "/w/wt-cache-wt"]);
+});
+
+test("isWorktree: a row that moves to another folder gets that folder's own answer", async () => {
+  const h = worktreeHarness("/w/wt-move");
+  expect(await h.detect("/w/wt-move")).toBe(false);
+  expect(await h.detect("/w/wt-move-wt")).toBe(true);
+  expect(await h.detect("/w/wt-move")).toBe(false);
+  expect(h.revParses()).toEqual(["/w/wt-move", "/w/wt-move-wt"]);
+});
+
+test("isWorktree never runs git outside the allowed roots", async () => {
+  const h = worktreeHarness("/w/wt-roots");
+  expect(await h.detect("/etc")).toBe(false);
+  expect(h.calls).toHaveLength(0);
 });

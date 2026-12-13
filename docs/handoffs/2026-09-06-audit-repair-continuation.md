@@ -1,6 +1,10 @@
 # Audit repair continuation
 
-Status: local repair and one-time production bootstrap complete; targeted production follow-up open. Updated 2026-09-06 UTC.
+Status: consumed 2026-11-29. Item 2's local part is done: the daily production backup timer
+(`deckterm-backup.timer`) was installed from `ops/systemd/` on 2026-11-29, its first run verified and an isolated
+restore of it passed (integrity `ok`). The off-host copy and failure alerts remain open as a separate owner decision.
+Item 1 is superseded (production has had several promotions since and is used daily); items 4 and 5 are done; item 3
+applies only if OS isolation is enabled. The text below is the 2026-09-06 record.
 
 The owner authorized the full audit repair with “OK pust se do komplet opravy”, then separately authorized production deployment. Work began in `/home/deploy/deckterm_dev`, branch `dev`, at `f88524470d54b795de1413bd150e05d22284f14a`. Preserve the pre-existing `.omo/` directory. The deployed repair source is `4eb15831027eb9d683e5d4fa97b75be62ef26035` from local branch `fix/audit-repairs-20260906`; it remains unpushed. Speak Czech; shared artifacts are English. Browser test suites target dev 4174 only; do not run a full test suite against production 4173.
 

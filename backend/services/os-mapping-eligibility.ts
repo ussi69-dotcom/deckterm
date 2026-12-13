@@ -1,5 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { statSync } from "node:fs";
+import { numberSettingOrDefault } from "../settings-check";
+import { lstatSync, realpathSync, statSync } from "node:fs";
+import { resolveTrustedPath } from "./trusted-path";
 
 /**
  * B2 OS-isolation account eligibility (design: docs/plans/2026-07-03-b2-run-as-user-broker.md
@@ -237,7 +239,7 @@ export function resolveEligibilityPolicy(
   getuid: () => number = () => process.getuid?.() ?? -1,
   getgid: () => number = () => process.getgid?.() ?? -1,
 ): EligibilityPolicy {
-  const minUid = Number(env.DECKTERM_MIN_UID || "1000");
+  const minUid = numberSettingOrDefault(env, "DECKTERM_MIN_UID");
   const requiredGroupName = env.DECKTERM_OS_USERS_GROUP || "deckterm-users";
   const requiredGroupGid = resolveGroupGid(requiredGroupName) ?? -1;
 
@@ -259,4 +261,141 @@ export function resolveEligibilityPolicy(
     privilegedGids: [...privilegedGids],
     nologinShells: ["/nologin", "nologin", "/false", "false"],
   };
+}
+
+// ---------------------------------------------------------------------------
+// Mapped home folder (isolation plan slice I3). When a mapping is created the
+// account's home becomes a root of that user, but only if the folder passes
+// this check; at start-up a recorded home is loaded back only if it still
+// passes. One check for both places, so a home is never treated more loosely
+// after a restart than when it was mapped.
+// ---------------------------------------------------------------------------
+
+/** DeckTerm-protected locations besides the state folder (same list the
+ *  mapping routes pass to `gatherOsAccountFacts`). */
+const OS_MAPPING_FIXED_PROTECTED_PATHS = [
+  "/usr/local/lib/deckterm/deckterm-broker",
+  "/etc/deckterm",
+  "/etc/deckterm/broker.json",
+  "/etc/sudoers.d/deckterm-broker",
+];
+
+export function osMappingProtectedPathsFor(stateDir: string): string[] {
+  return [stateDir, ...OS_MAPPING_FIXED_PROTECTED_PATHS];
+}
+
+export type MappedHomeReason =
+  | "not_absolute"
+  | "protected_path"
+  | "temporary_folder"
+  | "folder_missing"
+  | "not_directory"
+  | "wrong_owner"
+  | "group_or_world_writable";
+
+/** What `lstat` says about the folder itself (null: it could not be read). */
+export type MappedHomeEntry = {
+  isDirectory: boolean;
+  isSymbolicLink: boolean;
+  uid: number;
+  mode: number;
+};
+
+/**
+ * Pure home-folder check: absolute and not `/`, not inside or around a
+ * protected path, not under /tmp, a real directory (not a symbolic link)
+ * owned by the account's uid, and not group- or world-writable.
+ */
+export function evaluateMappedHome(
+  home: string,
+  ownerUid: number,
+  protectedPaths: string[],
+  entry: MappedHomeEntry | null,
+): { ok: true } | { ok: false; reason: MappedHomeReason } {
+  if (!home || !home.startsWith("/") || home === "/") {
+    return { ok: false, reason: "not_absolute" };
+  }
+  if (
+    protectedPaths.some(
+      (p) => home === p || home.startsWith(p + "/") || p.startsWith(home + "/"),
+    )
+  ) {
+    return { ok: false, reason: "protected_path" };
+  }
+  if (home === "/tmp" || home.startsWith("/tmp/")) {
+    return { ok: false, reason: "temporary_folder" };
+  }
+  if (!entry) return { ok: false, reason: "folder_missing" };
+  if (!entry.isDirectory || entry.isSymbolicLink) {
+    return { ok: false, reason: "not_directory" };
+  }
+  if (entry.uid !== ownerUid) return { ok: false, reason: "wrong_owner" };
+  if (entry.mode & 0o0022) {
+    return { ok: false, reason: "group_or_world_writable" };
+  }
+  return { ok: true };
+}
+
+/** `evaluateMappedHome` over the real folder (lstat: a link is not followed). */
+export function inspectMappedHome(
+  home: string,
+  ownerUid: number,
+  protectedPaths: string[],
+): { ok: true } | { ok: false; reason: MappedHomeReason } {
+  let entry: MappedHomeEntry | null = null;
+  if (home && home.startsWith("/")) {
+    try {
+      const st = lstatSync(home);
+      entry = {
+        isDirectory: st.isDirectory(),
+        isSymbolicLink: st.isSymbolicLink(),
+        uid: st.uid,
+        mode: st.mode,
+      };
+    } catch {
+      entry = null;
+    }
+  }
+  return evaluateMappedHome(home, ownerUid, protectedPaths, entry);
+}
+
+/**
+ * The mapping route's home check on the REAL path: the account database's
+ * home is resolved first (a failure means not eligible), then checked, and
+ * the resolved path is the one to provision. A home whose real path lies
+ * under /tmp or a protected path is refused even when the given path is
+ * not; a home reached through a linked parent (say a linked /home) whose
+ * real path passes is accepted under its real path, which is what start-up
+ * checks again.
+ */
+export function resolveMappedHome(
+  home: string,
+  ownerUid: number,
+  protectedPaths: string[],
+  /** isolation: under per-user isolation (slice I14, fix round 2) the path
+   *  provisioned is resolved only through links the root helper would follow
+   *  (root and the person are the trusted owners); a home behind another
+   *  link keeps its spelling, so the root helper refuses it on every
+   *  request. Its real folder is checked either way. */
+  opts: { isolation?: boolean } = {},
+):
+  | { ok: true; path: string }
+  | { ok: false; reason: MappedHomeReason } {
+  if (!home || !home.startsWith("/") || home === "/") {
+    return { ok: false, reason: "not_absolute" };
+  }
+  let real: string;
+  try {
+    real = realpathSync(home);
+  } catch {
+    return { ok: false, reason: "folder_missing" };
+  }
+  const checked = inspectMappedHome(real, ownerUid, protectedPaths);
+  if (!checked.ok) return checked;
+  if (!opts.isolation) return { ok: true, path: real };
+  const walk = resolveTrustedPath(home, { trustedUids: [0, ownerUid] });
+  if (walk.kind === "unsafe") return { ok: false, reason: "folder_missing" };
+  if (walk.kind === "resolved") return { ok: true, path: walk.path };
+  const spelled = inspectMappedHome(home, ownerUid, protectedPaths);
+  return spelled.ok ? { ok: true, path: home } : spelled;
 }

@@ -3,6 +3,7 @@ Description=Create and verify a DeckTerm production state backup
 Documentation=file:///home/deploy/apps/deckterm/prod/current/docs/upgrade-and-backup-runbook.md
 ConditionPathIsDirectory=/home/deploy/.deckterm
 ConditionPathExists=/home/deploy/.deckterm/deckterm.db
+OnSuccess=deckterm-backup-offhost.service
 
 [Service]
 Type=oneshot

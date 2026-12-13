@@ -1,0 +1,41 @@
+---
+agent: claude
+version: 2.1.346
+state: blocked
+rule: deckterm_blocked_form_narrow
+title: ✳ Mkdir demo shell command
+size: 44×30
+capture: /home/user/opt/tmux-3.8/bin/tmux -S <scratch-socket> capture-pane -p -t <session>
+date: 2026-12-12
+synthetic: no
+redactions: host name -> host; home directory path -> /home/user; scratch folder path -> /tmp/scratch (also its short forms in status lines and titles); user name -> user; the output style tag at the end of Claude's status line removed
+notes: The same form after resize-window -x 44 -y 30. At this width the footer drops the navigation hint: "enter to select · esc to cancel".
+---
+⚠ Code Mode (experimental) is on
+
+❯ Run the shell command mkdir demo through
+  your REPL shell. Say nothing else.
+
+  Did not run 1 call
+  ⎿  $ mkdir demo
+  ⎿  Interrupted · What should Claude do in…
+
+❯ Ask me one multiple-choice question with
+  your AskUserQuestion tool: which fruit do
+  I like, apple or pear?
+
+  Ask the user the apple or pear
+  multiple-choice question
+
+────────────────────────────────────────────
+  Ask · Ovoce
+
+  │ Které ovoce mám rád: jablko, nebo
+  │ hrušku?
+  ❯ 1. Jablko
+       Jablko
+    2. Hruška
+       Hrušku
+    3. Type something else
+
+  enter to select · esc to cancel

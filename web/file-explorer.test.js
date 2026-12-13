@@ -4,6 +4,11 @@ import {
   breadcrumbSegments,
   compactBreadcrumbs,
   fileIconName,
+  describeTrashItem,
+  trashFailureText,
+  uploadConflictStep,
+  uploadConflictQuestion,
+  uploadOutcomeMessage,
 } from "./file-explorer";
 import { FileTreeStore } from "./file-tree-store";
 import { isViewController } from "./view-host";
@@ -1716,4 +1721,551 @@ test("a Trash item in the error state shows its reason and offers only permanent
       .map((button) => button.dataset.trashAction);
     expect(actions).toEqual(["purge"]);
   });
+});
+
+// Per-user isolation (plan slice I12): when GET /api/foundation/status lists
+// uploads with a size limit, a file over it is explained at once through the
+// explorer's own failure notice, and nothing is sent.
+test("an upload over the limit the status lists is explained and not sent", async () => {
+  const AccessDenied = require("./access-denied");
+  const calls = [];
+  const alerts = [];
+  const controller = new FileExplorerController({
+    fetchImpl: async (url) => {
+      calls.push(String(url));
+      return { ok: true, json: async () => ({ ok: true, path: "/r/a.txt", dirs: [] }) };
+    },
+    alertImpl: (message) => alerts.push(message),
+  });
+  const big = new File([new Uint8Array(3 * 1024 * 1024)], "big.bin");
+  AccessDenied.setUnavailableSurfaces([
+    { surface: "upload", reason: "os_isolation_pending", limitBytes: 2 * 1024 * 1024 },
+  ]);
+  try {
+    expect(await controller.uploadFiles([big], "/r", "w1")).toBe(false);
+    expect(calls).toEqual([]);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatch(/larger than 2 MB/);
+  } finally {
+    AccessDenied.setUnavailableSurfaces([]);
+  }
+  // Nothing listed (isolation off): the same file is sent as before.
+  await controller.uploadFiles([big], "/r", "w1");
+  expect(calls[0]).toStartWith("/api/files/upload?path=");
+  expect(alerts).toHaveLength(1);
+});
+
+test("a ready Trash row that carries the reason of a failed restore shows it in a plain sentence", () => {
+  const view = describeTrashItem({
+    ...trashFixtureItem,
+    status: "ready",
+    lastError: "restore_not_found",
+  });
+  expect(view.broken).toBe(false);
+  expect(view.reason).toContain("most often the folder it came from");
+  expect(view.code).toBe("restore_not_found");
+  expect(view.operations.map(([operation]) => operation)).toEqual([
+    "restore",
+    "purge",
+  ]);
+  // A row without a stored reason shows none.
+  expect(describeTrashItem(trashFixtureItem).reason).toBeNull();
+  expect(describeTrashItem(trashFixtureItem).code).toBeNull();
+});
+
+test("every reason code the Trash can show reads as a sentence, and the code stays beside it", () => {
+  const codes = {
+    ready: [
+      "restore_collision",
+      "restore_not_found",
+      "restore_permission",
+      "restore_io_error",
+      "restore_failed",
+      "purge_permission",
+      "purge_io_error",
+      "purge_not_found",
+      "purge_failed",
+      "purge_source_remained",
+      "something_new",
+    ],
+    error: [
+      "purge_permission",
+      "purge_io_error",
+      "purge_identity_changed",
+      "trash_identity_changed",
+      "trash_missing",
+      "restored_identity_changed",
+      "trash_collision",
+      "source_identity_changed",
+      "source_missing",
+      "move_permission",
+      "move_not_found",
+      "move_io_error",
+      "move_failed",
+      "something_new",
+    ],
+  };
+  for (const [status, list] of Object.entries(codes)) {
+    for (const lastError of list) {
+      const view = describeTrashItem({ ...trashFixtureItem, status, lastError });
+      expect(view.code).toBe(lastError);
+      expect(typeof view.reason).toBe("string");
+      expect(view.reason).toMatch(/^[A-Z][^_]*\.$/);
+    }
+  }
+  expect(
+    describeTrashItem({
+      ...trashFixtureItem,
+      status: "error",
+      lastError: "purge_permission",
+    }).reason,
+  ).toContain("read-only or belongs to another account");
+  expect(
+    describeTrashItem({ ...trashFixtureItem, status: "error", lastError: null })
+      .reason,
+  ).toBe("Cannot be restored. You can still delete it permanently.");
+});
+
+test("a Trash row whose file never moved says so and only closes its record", () => {
+  for (const lastError of [
+    "move_permission",
+    "source_identity_changed",
+    "source_missing",
+    "trash_collision",
+  ]) {
+    const view = describeTrashItem({
+      ...trashFixtureItem,
+      status: "error",
+      lastError,
+    });
+    expect(view.neverMoved).toBe(true);
+    expect(view.reason).toStartWith("Not moved to Trash");
+    expect(view.reason).not.toContain("restore");
+    expect(view.operations).toEqual([["purge", "Remove from list"]]);
+    expect(view.purgeConfirm).toContain("Nothing in your folders is touched.");
+    expect(view.purgeDone).toBe("Record removed.");
+  }
+  const moved = describeTrashItem({
+    ...trashFixtureItem,
+    status: "error",
+    lastError: "trash_identity_changed",
+  });
+  expect(moved.neverMoved).toBe(false);
+  expect(moved.operations).toEqual([["purge", "Delete permanently"]]);
+  expect(moved.purgeConfirm).toContain("This cannot be undone");
+});
+
+test("a failed restore reloads Trash so the row shows its stored reason, and the error stays", async () => {
+  let restored = false;
+  const controller = trashController(async (url) => {
+    if (url.startsWith("/api/files/trash?"))
+      return trashResponse({
+        root: "/allowed",
+        items: [
+          restored
+            ? { ...trashFixtureItem, lastError: "restore_not_found" }
+            : trashFixtureItem,
+        ],
+      });
+    if (url === "/api/files/trash/restore") {
+      restored = true;
+      return trashResponse(
+        { error: "Trash operation failed", reason: "not_found" },
+        404,
+      );
+    }
+    return trashResponse({ path: "/allowed/project", dirs: [], files: [] });
+  });
+  await controller.openTrash();
+  const state = controller.trashDialog;
+  expect(
+    await controller.mutateTrashItem("restore", state.items[0], state),
+  ).toBe(false);
+  expect(state.items).toHaveLength(1);
+  expect(state.items[0].lastError).toBe("restore_not_found");
+  expect(state.error).toBe("Trash operation failed");
+  expect(state.busy).toBe(false);
+  expect(state.loading).toBe(false);
+});
+
+test("the Trash dialog shows a ready row's stored reason with its code, and a never-moved row's own action", () => {
+  withFakeDocument(() => {
+    document.body = makeNodeStub("body");
+    const controller = trashController(async () => trashResponse({}));
+    const state = {
+      context: controller.fileContext(),
+      root: "/allowed",
+      items: [
+        { ...trashFixtureItem, id: "trash_ready_reason", lastError: "restore_not_found" },
+        {
+          ...trashFixtureItem,
+          id: "trash_not_moved",
+          status: "error",
+          lastError: "move_permission",
+        },
+      ],
+      dialog: makeNodeStub(),
+      location: makeNodeStub(),
+      statusEl: makeNodeStub(),
+      errorEl: makeNodeStub(),
+      listEl: makeNodeStub(),
+      closeButton: makeNodeStub("button"),
+      loading: false,
+      message: "",
+      error: "",
+      busy: false,
+    };
+    controller.trashDialog = state;
+    controller.renderTrashDialog(state);
+    const [ready, notMoved] = state.listEl.children;
+    const readyText = ready
+      .querySelectorAll(".file-trash-detail")
+      .map((entry) => entry.textContent);
+    expect(readyText[0]).toStartWith("Deleted ");
+    expect(readyText[1]).toContain("most often the folder it came from");
+    expect(readyText[1]).toContain("(restore_not_found)");
+    expect(
+      ready.querySelectorAll("button").map((button) => button.textContent),
+    ).toEqual(["Restore", "Delete permanently"]);
+    const notMovedText = notMoved
+      .querySelectorAll(".file-trash-detail")
+      .map((entry) => entry.textContent);
+    expect(notMovedText).toHaveLength(1);
+    expect(notMovedText[0]).toStartWith("Not moved to Trash");
+    expect(notMovedText[0]).toContain("(move_permission)");
+    expect(
+      notMoved.querySelectorAll("button").map((button) => [
+        button.dataset.trashAction,
+        button.textContent,
+      ]),
+    ).toEqual([["purge", "Remove from list"]]);
+  });
+});
+
+test("removing a never-moved Trash record asks in its own words and reports it", async () => {
+  const confirmations = [];
+  const notMoved = {
+    ...trashFixtureItem,
+    status: "error",
+    lastError: "source_identity_changed",
+  };
+  const controller = trashController(
+    async (url) => {
+      if (url.startsWith("/api/files/trash?"))
+        return trashResponse({ root: "/allowed", items: [notMoved] });
+      return trashResponse({ ok: true, item: { ...notMoved, status: "purged" } });
+    },
+    (message) => {
+      confirmations.push(message);
+      return true;
+    },
+  );
+  await controller.openTrash();
+  const state = controller.trashDialog;
+  expect(await controller.mutateTrashItem("purge", notMoved, state)).toBe(true);
+  expect(confirmations[0]).toContain("Nothing in your folders is touched.");
+  expect(confirmations[0]).not.toContain("This cannot be undone");
+  expect(state.message).toBe("Record removed.");
+  expect(state.items).toEqual([]);
+});
+
+test("a move_not_found row, whose file can still be in its folder, does not say it is gone", () => {
+  const view = describeTrashItem({
+    ...trashFixtureItem,
+    status: "error",
+    lastError: "move_not_found",
+  });
+  expect(view.reason).not.toContain("no longer in its folder");
+  expect(view.reason).toContain("Look for it in its folder");
+  expect(view.operations).toEqual([["purge", "Remove from list"]]);
+});
+
+test("reasons that need their own words get them instead of the generic sentence", () => {
+  const reasonOf = (status, lastError) =>
+    describeTrashItem({ ...trashFixtureItem, status, lastError }).reason;
+  expect(reasonOf("ready", "restore_identity_changed")).toContain(
+    "changed while it was being put back",
+  );
+  expect(reasonOf("ready", "purge_isolation_busy")).toContain(
+    "was busy, and nothing was deleted",
+  );
+  expect(reasonOf("ready", "purge_broker_unavailable")).toContain(
+    "could not be reached, and nothing was deleted",
+  );
+  expect(reasonOf("error", "trash_missing")).toContain(
+    "it may have been put back already",
+  );
+});
+
+test("Remove from list keeps the neutral button style; Delete permanently stays red", () => {
+  withFakeDocument(() => {
+    document.body = makeNodeStub("body");
+    const controller = trashController(async () => trashResponse({}));
+    const state = {
+      context: controller.fileContext(),
+      root: "/allowed",
+      items: [
+        {
+          ...trashFixtureItem,
+          id: "trash_never_moved",
+          status: "error",
+          lastError: "move_permission",
+        },
+        {
+          ...trashFixtureItem,
+          id: "trash_changed",
+          status: "error",
+          lastError: "trash_identity_changed",
+        },
+      ],
+      dialog: makeNodeStub(),
+      location: makeNodeStub(),
+      statusEl: makeNodeStub(),
+      errorEl: makeNodeStub(),
+      listEl: makeNodeStub(),
+      closeButton: makeNodeStub("button"),
+      loading: false,
+      message: "",
+      error: "",
+      busy: false,
+    };
+    controller.trashDialog = state;
+    controller.renderTrashDialog(state);
+    const [neverMoved, changed] = state.listEl.children.map(
+      (row) => row.querySelectorAll("button")[0],
+    );
+    expect(neverMoved.textContent).toBe("Remove from list");
+    expect(neverMoved.className).toBe("btn");
+    expect(changed.textContent).toBe("Delete permanently");
+    expect(changed.className).toBe("btn danger");
+  });
+});
+
+test("a failed restore shows its row's sentence above the list and in the Undo notice, or the generic line without one", async () => {
+  const failedItem = {
+    ...trashFixtureItem,
+    status: "ready",
+    lastError: "restore_not_found",
+  };
+  const sentence = describeTrashItem(failedItem).text;
+  let answerItem = true;
+  const controller = trashController(async (url, init) => {
+    if (init?.method === "DELETE")
+      return trashResponse({ root: "/allowed", trash: trashFixtureItem });
+    if (url === "/api/files/trash/restore")
+      return trashResponse(
+        {
+          error: "Trash operation failed",
+          reason: "not_found",
+          ...(answerItem ? { item: failedItem } : {}),
+        },
+        404,
+      );
+    if (url.startsWith("/api/files/trash?"))
+      return trashResponse({ root: "/allowed", items: [failedItem] });
+    return trashResponse({ path: "/allowed/project", dirs: [], files: [] });
+  });
+  await controller.deleteItem("/allowed/project/notes.txt");
+  expect(await controller.undoDelete()).toBe(false);
+  expect(controller.fileNotice.message).toBe(sentence);
+  expect(sentence).toContain("(restore_not_found)");
+
+  await controller.openTrash();
+  const state = controller.trashDialog;
+  expect(
+    await controller.mutateTrashItem("restore", state.items[0], state),
+  ).toBe(false);
+  expect(state.error).toBe(sentence);
+
+  answerItem = false;
+  expect(
+    await controller.mutateTrashItem("restore", state.items[0], state),
+  ).toBe(false);
+  expect(state.error).toBe("Trash operation failed");
+  expect(trashFailureText({}, "Could not restore the Trash item.")).toBe(
+    "Could not restore the Trash item.",
+  );
+});
+
+
+// ── Audit item R6: an upload onto a taken name asks, never overwrites ───────
+
+test("an upload answer decides: done, ask, retry with the remembered choice, skip, or fail", () => {
+  const taken = { reason: "upload_exists", choices: ["keep_both", "replace"] };
+  const folder = { reason: "upload_exists", existingKind: "dir", choices: ["keep_both"] };
+  expect(uploadConflictStep(200, { ok: true })).toEqual({ action: "done" });
+  expect(uploadConflictStep(409, taken)).toEqual({ action: "ask" });
+  expect(uploadConflictStep(409, taken, "replace")).toEqual({ action: "retry", choice: "replace" });
+  expect(uploadConflictStep(409, taken, "skip")).toEqual({ action: "skip" });
+  // A remembered "replace" does not fit a folder: ask instead.
+  expect(uploadConflictStep(409, folder, "replace")).toEqual({ action: "ask" });
+  // A choice that was sent and met a taken name again: stop and say so.
+  expect(uploadConflictStep(409, taken, null, "keep_both")).toEqual({ action: "fail" });
+  expect(uploadConflictStep(409, folder, null, "replace")).toEqual({ action: "ask" });
+  expect(uploadConflictStep(413, { error: "too large" })).toEqual({ action: "fail" });
+});
+
+test("the upload question names the file, offers the two choices and Cancel, and the checkbox only when more files follow", () => {
+  const q = uploadConflictQuestion(
+    { name: "notes.txt", choices: ["keep_both", "replace"] },
+    2,
+  );
+  expect(q.title).toBe("This file already exists");
+  expect(q.message).toBe('"notes.txt" is already in this folder.');
+  expect(q.choices.map((c) => c.id)).toEqual(["replace", "keep_both"]);
+  expect(q.choices.map((c) => c.label)).toEqual(["Replace, old one to Trash", "Keep both"]);
+  expect(q.details.join(" ")).toContain('"notes (1).txt"');
+  expect(q.details.join(" ")).toContain("goes to the Trash");
+  expect(q.checkbox.label).toContain("other files in this upload");
+  expect(uploadConflictQuestion({ name: "a.txt", choices: ["keep_both", "replace"] }, 0).checkbox).toBeNull();
+  const folder = uploadConflictQuestion({ name: "build", existingKind: "dir", choices: ["keep_both"] });
+  expect(folder.choices.map((c) => c.id)).toEqual(["keep_both"]);
+});
+
+test("the notice after an upload says what was renamed, replaced or left out", () => {
+  expect(
+    uploadOutcomeMessage([
+      { name: "a.txt", savedAs: "a.txt", state: "new" },
+      { name: "b.txt", savedAs: "b (1).txt", state: "kept_both" },
+      { name: "c.txt", savedAs: "c.txt", state: "replaced" },
+      { name: "d.txt", state: "skipped" },
+    ]),
+  ).toBe(
+    '"b.txt" was saved as "b (1).txt". "c.txt" was replaced; the old one is in the Trash. Not uploaded, because the name is taken: "d.txt".',
+  );
+  expect(uploadOutcomeMessage([{ name: "a.txt", savedAs: "a.txt", state: "new" }])).toBe("");
+});
+
+function uploadServer(taken) {
+  const calls = [];
+  const fetchImpl = async (url, opts) => {
+    calls.push(String(url));
+    if (String(url).startsWith("/api/files/upload")) {
+      const params = new URL(String(url), "http://x").searchParams;
+      const name = opts.body.get("file").name;
+      const choice = params.get("onExists");
+      if (taken.has(name) && !choice)
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({ reason: "upload_exists", name, choices: ["keep_both", "replace"], error: "taken" }),
+        };
+      const savedAs = choice === "keep_both" ? name.replace(".", " (1).") : name;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, name: savedAs, ...(choice === "replace" ? { replaced: true } : {}) }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ dirs: [], files: [] }) };
+  };
+  return { calls, fetchImpl };
+}
+
+test("an upload asks once with 'the same for the rest' and sends that choice for every taken name", async () => {
+  const { calls, fetchImpl } = uploadServer(new Set(["a.txt", "c.txt"]));
+  const questions = [];
+  const controller = new FileExplorerController({
+    fetchImpl,
+    alertImpl: (m) => {
+      throw new Error(`unexpected alert: ${m}`);
+    },
+    choiceImpl: async (q) => {
+      questions.push(q);
+      return { choice: "keep_both", checked: true, value: "" };
+    },
+  });
+  const files = [new File(["1"], "a.txt"), new File(["2"], "b.txt"), new File(["3"], "c.txt")];
+  expect(await controller.uploadFiles(files, "/r", "w1")).toBe(true);
+  expect(questions).toHaveLength(1);
+  const uploads = calls.filter((u) => u.startsWith("/api/files/upload"));
+  expect(uploads.map((u) => new URL(u, "http://x").searchParams.get("onExists"))).toEqual([
+    null,
+    "keep_both",
+    null,
+    null,
+    "keep_both",
+  ]);
+  expect(controller.lastUploadOutcomes.map((o) => o.state)).toEqual(["kept_both", "new", "kept_both"]);
+});
+
+test("Cancel uploads nothing for that file and never sends a choice", async () => {
+  const { calls, fetchImpl } = uploadServer(new Set(["a.txt"]));
+  const controller = new FileExplorerController({
+    fetchImpl,
+    alertImpl: () => {},
+    choiceImpl: async () => ({ choice: null, checked: false, value: "" }),
+  });
+  expect(await controller.uploadFiles([new File(["1"], "a.txt")], "/r", "w1")).toBe(true);
+  const uploads = calls.filter((u) => u.startsWith("/api/files/upload"));
+  expect(uploads).toHaveLength(1);
+  expect(uploads[0]).not.toContain("onExists");
+  expect(controller.lastUploadOutcomes).toEqual([{ name: "a.txt", state: "skipped" }]);
+});
+
+test("Replace is sent only after the person picked it", async () => {
+  const { calls, fetchImpl } = uploadServer(new Set(["a.txt"]));
+  const controller = new FileExplorerController({
+    fetchImpl,
+    alertImpl: () => {},
+    choiceImpl: async () => ({ choice: "replace", checked: false, value: "" }),
+  });
+  await controller.uploadFiles([new File(["1"], "a.txt")], "/r", "w1");
+  const uploads = calls.filter((u) => u.startsWith("/api/files/upload"));
+  expect(uploads.map((u) => new URL(u, "http://x").searchParams.get("onExists"))).toEqual([null, "replace"]);
+  expect(controller.lastUploadOutcomes[0].state).toBe("replaced");
+});
+
+
+// M8: a refusal in the Files panel is one plain sentence, with the answer's
+// status, never the route's bare words or a code.
+test("a refused rename says why in plain words, not the route's bare words", async () => {
+  const alerts = [];
+  const fetchImpl = async (url) => {
+    if (url.includes("/api/browse")) {
+      return { ok: true, json: async () => ({ path: "/srv/project", dirs: [], files: [] }) };
+    }
+    return {
+      ok: false,
+      status: 409,
+      json: async () => ({ error: "Failed to rename", reason: "exists" }),
+    };
+  };
+  const controller = new FileExplorerController({
+    viewport: { innerWidth: 1280 },
+    fetchImpl,
+    promptImpl: () => "taken.txt",
+    alertImpl: (text) => alerts.push(text),
+  });
+  controller.openForWorkspace("ws-a", "/srv/project");
+  controller.store.setWorkspacePath("ws-a", "/srv/project");
+  const item = { path: "/srv/project/old.txt", name: "old.txt", isDir: false };
+  expect(await controller.renameItem(item, "ws-a")).toBe(false);
+  expect(alerts).toEqual(["A file or folder with that name already exists. Choose another name."]);
+});
+
+test("a busy server (429) on a new folder is explained by its status", async () => {
+  const alerts = [];
+  const fetchImpl = async (url) => {
+    if (url.includes("/api/browse")) {
+      return { ok: true, json: async () => ({ path: "/srv/project", dirs: [], files: [] }) };
+    }
+    return {
+      ok: false,
+      status: 429,
+      json: async () => ({ error: "Failed to create directory", reason: "isolation_busy" }),
+    };
+  };
+  const controller = new FileExplorerController({
+    viewport: { innerWidth: 1280 },
+    fetchImpl,
+    promptImpl: () => "new-folder",
+    alertImpl: (text) => alerts.push(text),
+  });
+  controller.openForWorkspace("ws-a", "/srv/project");
+  controller.store.setWorkspacePath("ws-a", "/srv/project");
+  expect(await controller.createFolder("/srv/project", "new-folder", "ws-a")).toBe(false);
+  expect(alerts).toEqual([
+    "The server is busy with too many requests right now. Wait a moment, then try again.",
+  ]);
 });

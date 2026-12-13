@@ -1,10 +1,20 @@
-# DeckTerm Security Model (E1)
+# DeckTerm security model
 
-> Companion to `docs/plans/2026-07-02-b1-identity-isolation-storage-design.md` (B1). This
-> document states what DeckTerm's security architecture does and — just as important — what it
-> does **not** do. It remains the design reference for run-as-user work (B2/B4). Sections
-> explicitly marked **(planned)** are not implemented; §5.1 and §8.2 record current repository
-> behavior without certifying any production host.
+## In plain words
+
+DeckTerm runs shells, reads and writes files and runs git on the machine it is
+installed on, so its security is about who can run what, as which Unix account.
+This document says what DeckTerm defends against and, as plainly, what it does
+not. The most important limit: the DeckTerm server process can see and type
+into every terminal it hosts, so whoever controls that process or its Unix
+account controls every live session. Per-user isolation (section 9) separates
+the people who use DeckTerm from each other; it does not protect them from the
+server itself. Items marked **(planned)** are not built yet.
+
+For a shared company server, `docs/threat-model.md` is the one-page version for
+administrators: who the attackers are, what DeckTerm does about each (with links
+to the sections below) and what is left to the company. To report a
+vulnerability, see `SECURITY.md`.
 
 ## 1. What DeckTerm is, security-wise
 
@@ -18,95 +28,149 @@ never "can the app be styled safely" but "who can execute what, as whom, on this
 **The DeckTerm web server process is part of the trusted computing base.**
 
 - It owns the PTY master side of every terminal it spawns. It **can read and inject keystrokes
-  and output on every user's terminal session**, regardless of unix-account isolation.
-- It holds the foundation database (users, grants, audit) and the capture spool, and it
-  mediates every byte between browsers and shells.
+  and output on every user's terminal session**, regardless of Unix-account isolation.
+- It holds the foundation database (users, grants, audit) and mediates every byte between
+  browsers and shells.
 - Therefore: **a compromise of the DeckTerm server process compromises the confidentiality and
-  integrity of all live sessions it hosts.** OS isolation (below) limits what the _server
+  integrity of all live sessions it hosts.** Per-user isolation (below) limits what the _server
   executes on users' behalf_ and contains _user-vs-user_ attacks; it does not protect users
   from the server itself.
 
 Anyone deploying DeckTerm for multiple users must treat the service host and the service
-account as sensitive infrastructure: patch it, restrict shell access to it, and monitor the
-audit log. The admin who controls the DeckTerm server can, by construction, observe user
-sessions. This is inherent to the product category (as with any web terminal/IDE gateway) and
-we choose to state it rather than imply otherwise.
+account (the Unix account DeckTerm runs under) as sensitive infrastructure: patch it, restrict
+shell access to it, and monitor the audit log. The admin who controls the DeckTerm server can,
+by construction, observe user sessions. This is inherent to the product category (as with any
+web terminal or IDE gateway) and we choose to state it rather than imply otherwise.
+
+The DeckTerm roles `owner` and `admin` are not such an admin: in DeckTerm they see other
+people's sessions in a list and can end them, but cannot open, read or type into them, while a
+person with root or the DeckTerm service account on the host still can.
 
 ## 3. Threat model
 
 **Assets:** each user's files and credentials on the host; other users' terminal sessions;
 the audit trail's integrity; the host itself.
 
-In scope (1.0 defends against):
+In scope (defended):
 
-| Threat                                                                                                                        | Defense                                                                                                                                                                                                                                                                                                                                                                    |
-| ----------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Authenticated user A reading/modifying user B's files via terminal, explorer, editor, git, search, upload, or the task runner | OS isolation: every such operation executes as A's mapped unix account (or is denied). Unix DAC is the boundary (B2/B4, planned).                                                                                                                                                                                                                                          |
-| A member escalating via admin surfaces (onboarding rewrite of `.env`, user management, grants)                                | Role-gated routes (`owner`/`admin`), deny-by-default capability checks, audited (B5 live; B3 planned).                                                                                                                                                                                                                                                                     |
-| Unauthenticated access in production modes                                                                                    | Actor resolution fails closed → 401; bootstrap gate before any capability exists.                                                                                                                                                                                                                                                                                          |
-| Disabled/revoked user continuing to act                                                                                       | Disable-wins-over-grants precedence; revocation kills live PTYs and WebSockets (< 5 s target, B3 planned).                                                                                                                                                                                                                                                                 |
-| Forged identity headers                                                                                                       | `cloudflare-access` mode verifies the JWT server-side (issuer/audience/signature); OIDC (C1) uses auth-code + PKCE + nonce with server-side sessions. Header-trusting `cloudflare-tunnel` mode is confined to trusted-proxy single-tenant deployments and **refuses to start on non-loopback binds** outside dev without an explicit dangerous override (§5; B2, planned). |
-| A user tampering with their own session recording                                                                             | Recordings are captured server-side from the PTY master into a service-owned store the recorded user cannot write to; the user-writable reconnect spool is never treated as evidence (C4, planned).                                                                                                                                                                        |
-| Tampering with the audit trail via DB write access                                                                            | Hash-chained audit rows anchored **outside** the database (B6/C2, planned).                                                                                                                                                                                                                                                                                                |
-| One user exhausting shared file-transfer resources                                                                            | Terminal caps and rates apply separately. Uploads and downloads share a bounded two-per-actor, eight-global transfer budget; oversized or slow uploads are rejected before multipart parsing (§5.1).                                                                                                                                                                       |
-| CSRF / cross-origin WS hijack                                                                                                 | Mutating `/api/` requests require `X-DeckTerm-Request: 1` and the configured browser-origin boundary; WebSocket upgrades validate the same origin policy before authentication (§5.1).                                                                                                                                                                                     |
+| Threat | Defense |
+| --- | --- |
+| Authenticated user A reading or modifying user B's files through the terminal, explorer, editor, git, search, upload or replace | Per-user isolation: every such operation runs as A's own Unix account through the root helper, or is refused (§9). Unix file permissions are the boundary. Without isolation there is no such boundary, which is why a second person needs isolation or a declared trusted team (§5). |
+| A member escalating through admin surfaces (rewriting the settings file in Setup, user management, grants) | Role-gated routes (`owner` / `admin`), deny-by-default capability checks, audited. Setup's changes (`POST /api/onboarding/apply` and `/remediate`) pass only `requireOnboardingAdmin` in `backend/server.ts`, whose decision is `decideSetupAccess` (`backend/services/setup-access.ts`: anyone under the legacy bypass or in edge-tunnel mode, otherwise an enabled owner or administrator after bootstrap). The gate finds the caller's person the way every other gate does (the resolved person, `resolveCanonicalOwnerId`, so a person added after the first owner counts with their own role), and an identity conflict is refused. `GET /api/foundation/status` answers the same decision as `auth.maySetup`; the page's "Open Setup" button follows it as a courtesy, not as this protection. |
+| Unauthenticated access | Actor resolution fails closed with 401; the bootstrap gate (no owner yet) refuses every capability until the owner is made with the setup token. |
+| A disabled or revoked user continuing to act | Disabled wins over grants; disabling a person ends their sign-ins, terminals and connections, and under isolation stops their tmux server (§9.3). |
+| Forged identity headers | `cloudflare-access` mode verifies the Access token server-side (issuer, audience, signature); company sign-in uses the authorization code flow with PKCE and a nonce and keeps sessions server-side. Header-trusting `cloudflare-tunnel` mode is for one person behind the tunnel only and **refuses to start on an address that is not loopback** outside development unless `DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS=1` is set. |
+| A user tampering with their own session recording | Recordings captured server-side into a store the recorded user cannot write (planned). |
+| Tampering with the audit trail through database write access | Hash-chained audit rows anchored outside the database (planned). |
+| One user exhausting shared file-transfer resources | Terminal caps and rates apply separately. Uploads and downloads share a bounded two-per-actor, eight-global transfer budget; oversized or slow uploads are rejected before multipart parsing (§5.1). |
+| CSRF and cross-origin WebSocket hijack | Mutating `/api/` requests require `X-DeckTerm-Request: 1` and the configured browser-origin boundary; WebSocket upgrades validate the same origin policy before authentication (§5.1). |
 
-Out of scope in 1.0 (documented, not defended):
+Out of scope (documented, not defended):
 
-- **A malicious or compromised DeckTerm server** (see §2 — it is the TCB).
-- **Kernel-level or container escape** between users: isolation is unix accounts +
-  systemd transient units, not containers/VMs (containers are a 1.1 item).
+- **A malicious or compromised DeckTerm server** (see §2; it is the trusted computing base).
+- **Kernel-level or container escape** between users: isolation is Unix accounts plus systemd
+  units, not containers or virtual machines.
 - Side channels between processes of different users on the same host (`/proc` visibility,
   shared `/tmp` conventions beyond what the OS enforces, timing).
 - Protecting a user from processes they themselves choose to run.
-- Secrets accidentally displayed in terminals appearing in scrollback/recordings — recording
-  redaction (C4) is **best-effort, never a guarantee**.
+- Secrets displayed in terminals appearing in scrollback or transcripts. Redacting recordings
+  is planned and would be **best-effort, never a guarantee**.
 
 ## 4. The three boundaries (do not conflate them)
 
-1. **OS isolation (unix accounts) — the real inter-user boundary.** With
-   `DECKTERM_OS_ISOLATION=1`, every backend surface that reads/writes the filesystem or
-   executes commands for a user (PTY, files, editor save, upload/download, git, search,
-   replace, task runner) runs as that user's owner-mapped unix account via a root-owned
-   fixed-argv launch broker (`systemd-run` transient units). Unmapped users are **denied** —
-   never silently run as the service account. What user A can touch is what A's unix account
-   can touch. Mapping eligibility is strict: unique uid per user, membership in an explicit
-   allowed group, use-time revalidation against uid reuse/drift, and **never the DeckTerm
-   service account or any account that can reach DeckTerm state, config, or the broker** —
-   mapping management is owner-only in 1.0. **Containment scope:** the hard guarantee is
-   **cross-uid** isolation. File/git/search operations are additionally symlink-confined to the
-   granted root (the fs-helper resolves with `openat2(RESOLVE_NO_SYMLINKS)`); the **PTY start
-   directory is DAC-bound only** — a symlink the mapped user owns inside their root is followed
-   by the broker's post-drop `chdir`, so a user can start their own shell wherever their unix
-   account may `cd`. Intra-uid root confinement (mount-namespace/chroot) is deferred to the 1.1
-   container work.
-2. **App-level grants (foundation layer) — authorization and audit, inside the TCB.** Roles
-   (`owner`/`admin`/`member`), scoped capabilities (`terminal.*`, `root.use`), per-user
-   allowed roots, deny-by-default route gates, audit rows on allow and deny. This layer
-   decides _what the server agrees to do_; it is not, by itself, an isolation boundary —
-   which is exactly why 1.0 adds boundary #1. **Consequence for scoped terminal grants:** a
-   member holding scoped `terminal.create` + `root.use` grants on a root can open a shell in
-   that root. Under OS isolation that shell is the mapped unix account (a real boundary);
-   **outside** OS isolation there is no broker, so it runs as the DeckTerm **service account** —
-   grant scoped terminal access only to users you would trust with the service account, or
-   enable `DECKTERM_OS_ISOLATION=1`.
-3. **Root grants (the broker) — the privilege pinch point.** The only privileged component is
-   the fixed-argv broker: root-owned, invoked via a sudoers entry pinned to its absolute
-   path, accepting only server-generated session ids, numeric uid/gid above a floor,
-   canonicalized cwds, profile-selected fixed executables/env/cgroup properties. No shell
-   interpolation, no user-controlled unit names, no arbitrary argv. App code never runs as
-   root and holds no setuid logic.
+1. **Per-user isolation (Unix accounts): the real boundary between people.** With
+   `DECKTERM_OS_ISOLATION=1`, every surface that reads or writes the filesystem or runs commands
+   for a person (terminals, files, editor save, upload and download, git, search, replace)
+   runs as that person's own Unix account through a root-owned launcher with fixed argument
+   lists (systemd units started with `systemd-run`). A person without a linked account is
+   **refused**, never silently run as the service account. What user A can touch is what A's
+   Unix account can touch. Linking is strict (§9.2) and owner-only. **Containment scope:** the
+   hard guarantee is between user ids. File operations are additionally confined to the
+   granted folder without following any link below it (the file helper resolves with
+   `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)`); git and search start below the granted
+   folder through a walk that follows no link. A link on the granted folder's own path (a
+   home under a linked `/home`) is followed by the root helper, as root, before it drops to
+   the person's account, only when nobody but root or the person could have put it there or
+   replace it; the folder it leads to is then opened as the person by a walk that follows no
+   link (§9.7). The **terminal start folder is bound only by Unix
+   permissions**: a link the person owns inside their folder is followed by the launcher's
+   `chdir` after it has dropped to the person's account, so a person can start their own shell
+   wherever their account may `cd`. Confinement within one user id (a mount namespace or
+   chroot) would need containers.
+2. **App-level grants (the foundation layer): authorization and audit, inside the trusted
+   computing base.** Roles (`owner` / `admin` / `member`), scoped capabilities (`terminal.*`,
+   `root.use`), per-user allowed folders, deny-by-default route gates, audit rows on allow and
+   deny. This layer decides _what the server agrees to do_; it is not, by itself, an isolation
+   boundary. **Consequence for scoped terminal grants:** a member holding scoped
+   `terminal.create` and `root.use` grants on a folder can open a shell in it. Under isolation
+   that shell is their own Unix account (a real boundary); **without** isolation it runs as the
+   DeckTerm **service account**, so grant terminal access only to people you would trust with
+   the service account, or switch isolation on.
+3. **Root (the root helper): the privilege pinch point.** The only privileged component is the
+   root helper: root-owned, reached through one `sudo` rule pinned to its absolute path for the
+   service account only, accepting only server-generated session ids, numeric uid and gid above
+   a floor, canonical folders, and fixed programs, environments and unit properties per
+   request kind. No shell interpolation, no user-chosen unit names, no arbitrary arguments. App
+   code never runs as root and holds no setuid logic.
+
+### 4.1 What is kept per person
+
+A *person* is a row in the `users` table; a *login* is how a request arrives (a Cloudflare Access
+token, the tunnel's e-mail header, a company sign-in session, or the legacy development mode).
+One person can have several logins. Everything below is keyed by the person the login resolves
+to (`resolveUserForActor`), and by the login only where no person resolves:
+
+- terminals, capability grants, push devices, the link to a Unix account, sign-in sessions;
+- settings (`GET/PUT /api/settings`), including the **saved commands** and **recent folders** of
+  the command palette. Since 12 December 2026 these are stored with the person, not in the
+  browser, so two people who share a browser profile do not see each other's lists. The server
+  stores them as data only and bounds their count, size and shape; it never runs a saved
+  command or opens a recent folder. Only a request that resolves to the same person receives
+  them, and the page types a saved command only when its person picks it in the palette. A
+  recent folder is a suggestion: opening it goes through the usual folder and grant checks.
+  Rows a login stored before that date are copied to its person once, and only when the login
+  is the person's own id or the row was written after the login was linked to the person
+  (design: `docs/plans/2026-12-12-one-identity-key-design.md`).
+
+Still kept per browser, so shared by everyone who uses one browser profile: the palette's
+recently used entries, the phone compose history, the tab order and the toolbar layout. The
+settings page keeps an offline copy of the settings in the browser; it never holds the saved
+commands or recent folders. A page left open by one person after another person signed in on the
+same browser saves nothing more: every answer of the settings route names its owner, a page that
+sees another owner stops, the server refuses its writes (409 `settings_owner_changed`) and the
+page asks for a reload. A page changes the two lists only while it knows whose settings it holds,
+and a refused request (401, 403) drops its unsent list changes. The one-time import of a browser's
+old lists records whose import is under way, so a page of another person on the same browser
+never takes them. Two tabs or devices of one person send only their own changes to a
+list, and the server refuses a list write made on a list that changed since it was read (409
+`settings_changed`), so the page re-reads and applies its change again.
 
 ## 5. Deployment modes and their trust assumptions
 
 | Mode                                                     | Identity trust                                    | Multiuser?                                | Notes                                                                                                                                    |
 | -------------------------------------------------------- | ------------------------------------------------- | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `cloudflare-access`                                      | CF Access JWT verified by the app                 | **Yes**                                   | Required (or OIDC) for isolation mode.                                                                                                   |
-| `oidc` (C1, planned)                                     | OIDC provider, verified by the app                | **Yes**                                   | Entra ID is the reference IdP.                                                                                                           |
+| `cloudflare-access`                                      | CF Access JWT verified by the app                 | **Yes**, with isolation or a declared trusted team | Required (or company sign-in) for isolation mode.                                                                                                   |
+| `oidc` (company sign-in, `DECKTERM_OIDC_REQUIRED=1`)     | Entra ID token verified by the app; server-side session | **Yes**, with isolation or a declared trusted team | Implemented. Microsoft Entra ID is the only provider in version 1. Honest limit: with isolation off every shell runs as the service account, so it can read the sign-in key file and rewrite the user database (session handles are stored hashed and cannot be replayed); only per-user isolation protects them. Setup: `docs/install-dedicated-server.md` section 8. |
 | `cloudflare-tunnel`                                      | Forwarded email header, **unverified by the app** | **No — trusted-proxy single-tenant only** | Safe only when the app binds loopback and is reachable solely through the tunnel. Isolation mode treats these actors as unmapped (deny). |
-| legacy dev (`DECKTERM_RUNTIME_ENV=development`, CI/test) | None (`anonymous`)                                | No                                        | Dev/CI convenience; `DECKTERM_LEGACY_NO_BOOTSTRAP=1` bypass works only in these envs.                                                    |
+| development (`DECKTERM_RUNTIME_ENV=development`, CI, tests) | None (`anonymous`)                         | No                                        | Development and CI only; the `DECKTERM_LEGACY_NO_BOOTSTRAP=1` bypass works only there.                                                   |
 
-### 5.1 Current browser, WebSocket, and transfer boundary
+**A second person needs isolation or a declared trusted team.** With `DECKTERM_OS_ISOLATION`
+off, everyone DeckTerm serves runs as the one service account (§4), so the server refuses
+anything that adds a person: inviting a user (`POST /api/users`), a grant to anyone but the
+owner (`POST /api/grants`), and re-enabling a disabled user (`PATCH /api/users/:id`). Each
+refusal is HTTP 409 with reason `team_requires_isolation` and an audit deny row, written
+before any change. People who already exist keep working; disabling and revoking stay
+allowed. An administrator who accepts that every person may act as the service account sets
+`DECKTERM_TRUSTED_TEAM=1`; each boot with that setting writes one `team.trusted_declared`
+audit row and a log line. The guard does not apply under isolation (each person has their own
+Unix account) or under the development/CI legacy bypass (no authorization at all). Rule:
+`backend/services/team-guard.ts`.
+
+With isolation off, the rule that administrators see and end other people's sessions but never
+open them holds in DeckTerm's own screens and API only: every shell runs as the service
+account, so any shell can attach to the shared tmux server and read the pipe-log transcripts.
+
+### 5.1 Browser, WebSocket and transfer boundary
 
 This section describes current repository behavior. It is not a certification of an
 installed production service or of its reverse proxy configuration.
@@ -128,6 +192,14 @@ installed production service or of its reverse proxy configuration.
   credential. A Bearer credential is not trusted by syntax alone: when supplied, it is
   verified as a Cloudflare Access JWT using the configured team and audience; required
   Access mode rejects a missing or invalid token.
+- A browser cannot read why an upgrade was refused, so the page may send one `POST` to the
+  terminal socket's own URL after repeated failed connects. It passes the same origin rule and
+  the same checks as the upgrade and answers the refusal's status and reason as JSON (`{ ok:
+  true }` when the upgrade would pass). Up to the attach decision it does what an upgrade
+  attempt does: it may bring a recorded session back into memory and record a missing session
+  row. After the decision it stops: it never opens a socket, writes no allow row and does not
+  cancel a scheduled close. Its deny rows carry `{ "check": true }`. It tells the caller
+  nothing the upgrade's own status did not.
 - File uploads are limited to 25 MiB plus 64 KiB multipart overhead; clipboard images to
   10 MiB plus that overhead. The server counts actual request bytes before parsing a form,
   including chunked requests, and cancels an upload after 30 seconds or client abort. The
@@ -139,84 +211,163 @@ installed production service or of its reverse proxy configuration.
 
 Security-relevant configuration fails **closed**:
 
-- Isolation mode + no mapping (or a trusted-proxy actor source) ⇒ deny fs/exec, never
-  fall back to the service account.
-- Non-legacy modes without a verifiable identity ⇒ 401 before any route logic.
-- Bootstrap incomplete ⇒ capability checks deny with `bootstrap_required`.
-- Broker validation failure (uid floor, cwd canonicalization, profile lookup, session-id
-  shape) ⇒ refuse to spawn; the error is audited, the operation is not retried as anyone
-  else.
-- Mapping eligibility violated at use time (uid reuse, account renamed/deleted, group
-  change) ⇒ mapping suspended + deny + audit.
-- `cloudflare-tunnel` mode outside dev on a non-loopback bind without
-  `DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS=1` ⇒ refuse to start (B2).
-- Multiuser flag enabled while legacy wildcard grants are unreviewed ⇒ refuse to start; a
-  one-time audited review step (confirm/downgrade/disable each pre-existing user) gates
-  enablement (B3).
-- Multiuser flag enabled with no external audit-anchor sink configured and no explicit
-  `DECKTERM_AUDIT_ANCHOR_LOCAL_ONLY=1` acknowledgment ⇒ refuse to start (B6/C2).
-- Public/proxy or Cloudflare Access mode with no explicit `TRUSTED_ORIGINS` ⇒ refuse to start.
-  Local loopback mode derives only loopback browser origins; it is not a public CORS default.
-- Audit prune without a completed export of the pruned range ⇒ refuse (C2).
+- Isolation on and no active link to a Unix account (or an identity that is not verified by
+  DeckTerm, such as the tunnel's header) ⇒ terminals and file, git and search operations are
+  refused; never a fall-back to the service account.
+- No verifiable identity outside development ⇒ 401 before any route logic. A configuration
+  with no sign-in source at all refuses to start.
+- No owner yet ⇒ capability checks deny with `bootstrap_required`.
+- The root helper's validation fails (uid floor, folder, request kind, session id shape) ⇒
+  nothing is started; the error is audited and the operation is not retried as anyone else.
+- A linked account that changed or stopped meeting the rules at use time (uid reused, account
+  renamed or removed, group change) ⇒ the link is suspended, the request refused and audited.
+- `cloudflare-tunnel` mode outside development on an address that is not loopback without
+  `DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS=1` ⇒ refuses to start.
+- Isolation on with no owner, unreviewed admins, unreviewed wildcard grants, the legacy bypass,
+  no-new-privileges, a missing root helper or one whose protocol does not fit ⇒ refuses to start.
+- Public, proxy or Cloudflare Access mode with no explicit `TRUSTED_ORIGINS` ⇒ refuses to
+  start. Local loopback mode derives only loopback browser origins; it is not a public CORS
+  default.
+- Not built, only designed (`docs/plans/2026-12-12-audit-trail-design.md`): a start-up refusal
+  when isolation is on and no copy of the audit trail's hash chain is kept outside the database,
+  and a refusal to prune audit rows that were not exported first. No code checks for an audit
+  anchor at start-up today, and retention never deletes audit rows (§7.3).
 
 ## 7. Auditability
 
-Every host-access decision (terminal create/attach/write/manage, root use, file access, git,
-tasks, onboarding apply/remediate, user admin) writes an audit row — allow **and** deny — with
-actor, action, resource, decision, reason. Planned hardening (B6/C2): monotonic sequence +
-hash chain anchored to an append-only file outside the DB, transactional writes carrying
-source/session/os-uid/request-id, NDJSON export for SIEM ingestion, retention with
-export-before-prune.
+DeckTerm writes one **audit row** into its database (the `audit_events` table) for each
+security-relevant decision and for each change a person makes to files, git or sessions through
+DeckTerm. A row holds: when (`created_at`, UTC), who (`actor_user_id`, the person's id; empty
+when nobody was signed in), what (`action`), on what (`resource_type` and `resource_id`),
+allowed or refused (`decision`), why (`reason`, a fixed code), and a small JSON object of
+details (`data_json`). Reading a file, a git status or a folder listing writes no row of its
+own; the gate rows below record that the person was allowed into the folder.
 
-## 8. Residual risks & honest limitations
+### 7.1 Who reads and exports it
 
-- The server can read/inject any PTY (TCB, §2). Mitigation is operational: harden the host,
-  restrict admin access, review audit logs.
-- sqlite is the trust store; an attacker with service-account file access can alter grants
-  (detection — not prevention — comes from the externally anchored audit chain).
-- `cloudflare-tunnel` mode's header trust is a documented single-tenant convenience; the
-  doctor warns when its loopback precondition is violated.
-- Recording redaction is pattern-based best-effort (C4); recordings must be treated as
-  sensitive artifacts with their own retention policy.
-- Availability under multi-user sqlite write load is bounded by B6's hot-path fix; Postgres
-  is the 1.1 escape hatch if soak tests still show contention.
+The owner and administrators, in Settings, **Audit trail**, or through the API (both use the
+same gate as the people routes, `requireRole` in `backend/server.ts`; a member gets the same
+refusal, `missing_role`, and the refusal is itself audited as `audit.read` or `audit.export`):
 
-### 8.1 B4 fs/git/exec surface boundaries (1.0)
+- `GET /api/audit`: the rows newest first, 50 per page by default and at most 200, with a cursor
+  for the next page and filters for a time range (`from` inclusive, `to` exclusive), person,
+  action (an action ending in `.`, such as `git.`, matches every action that starts with
+  it), decision and resource. Each row comes with the person's display name beside the id.
+  Reading writes no row, so paging through the trail does not grow it.
+- `GET /api/audit/export?format=csv` or `format=jsonl`: the same filter as a download, CSV
+  for a spreadsheet (a value that starts with `=`, `+`, `-` or `@`, also after leading white
+  space or control characters, or that starts with a tab, carriage return or line feed, gets a
+  leading apostrophe, so a spreadsheet shows it as text and never runs it) or JSON Lines for
+  tools (one row per line). One export at a time per person and two for the whole server; a
+  further request gets 429 `export_busy` and writes no row. At most 50,000 rows per export; the answer's headers say
+  how many rows it holds (`X-DeckTerm-Audit-Rows`), the limit (`X-DeckTerm-Audit-Limit`) and
+  whether the limit left older rows out (`X-DeckTerm-Audit-Limit-Reached: 1`). Each export
+  writes one `audit.export` row: who, the range and filter, the format and how many rows. The
+  export covers the rows that existed when it started, so its own row is not in it.
 
-Filesystem, editor, upload/download, browse, and **local** git all run as the mapped user under
-isolation (or deny). Specific 1.0 scoping:
+Code: `backend/services/audit-trail.ts` (reader), `web/audit-trail.js` (screen). Design and the
+next steps (how long rows are kept, tamper evidence): `docs/plans/2026-12-12-audit-trail-design.md`.
 
-- **Filesystem containment is fd-based** in a root-installed helper: every op resolves beneath
-  the granted root with `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS)` (or
-  an `O_NOFOLLOW` component-walk fallback), writes are atomic and owner/nlink/mode-checked. The
-  app-side path check is lexical policy only, never the boundary.
-- **Git is a hardened, config-neutralized execution surface, and its guarantee is CROSS-UID
-  isolation, not intra-uid root containment.** The broker runs git with global/system config,
-  pager, fsmonitor, hooks, external-diff and textconv execution disabled and repo discovery
-  capped to the granted root's parent (`GIT_CEILING_DIRECTORIES`), and rebuilds every argv from a
-  fixed schema (no `-c`/`--exec`/`--no-index`/pathspec-magic). But `fchdir` is not a chroot: a
-  determined repo-local config could still reach paths the _mapped uid_ can read outside the
-  granted root. The hard boundary is that Alice's uid cannot reach Bob's files; a
-  mount-namespace/chroot boundary for intra-uid root scoping is 1.1 container work.
-- **Denied (not brokered) under isolation in 1.0**, returning `os_isolation_unsupported`:
-  the **task runner** (workspaces/worktrees live under the service-owned state dir) and
-  **network git** (`push`/`pull`/`fetch` — credential-helper + network execution the broker git
-  profile intentionally omits; remote/conflict work belongs in the terminal). Workspace search is
-  likewise not yet brokered (denies under isolation) pending a fast-follow.
-- **Untracked-file inline diff preview** uses `git diff --no-index` (an absolute-path escape the
-  broker schema refuses) and is therefore **legacy-only**; under isolation an untracked file
-  still shows in the tree, without an inline content preview.
-- **Brokered fs/git/search are concurrency-capped** per-uid and globally (→ `429`) so they cannot
-  fork-storm `sudo`/`systemd-run`.
-- A newly mapped user is auto-granted a default root over their **own home** (eligibility-checked:
-  a non-symlink directory they own, not a shared/system path). The auto-grant is **revoked when
-  the mapping is deleted**, so a later remap to a different unix account cannot inherit `root.use`
-  over the old home. Residual edge: if an operator deletes the unix account (leaving its home
-  world-readable) _before_ deleting the DeckTerm mapping, the home lookup fails and the grant may
-  linger — mitigated by the resolver denying the now-unmapped/drifted actor. Suspension needs no
-  revoke: the resolver denies a suspended mapping before any grant is consulted.
+### 7.2 What the trail records
 
-### 8.2 Current reversible-file-delete boundary
+The action names in use, grouped. "Change rows" (marked \*) were added by the audit slice of
+12 December 2026. Their details are fixed words, counts and ids of registered folders only
+(the destination folder of a move between folders, say), checked at run time before the row is
+written; never a path, a file's content, a commit message, a branch or remote name.
+
+**A change row is written before the change.** If it cannot be written (a locked or broken
+database), the change is not made and the request is answered 503 `audit_unavailable`: "The
+change was not made because it could not be recorded. Try again." Its reason is `change`
+(shown as "Change made"). If the change then fails, a second row for the same action with the
+reason `change_failed` ("Change failed") follows it, tried up to five times 200 ms apart; if
+every try fails, the server logs `[audit] could not record that <action> failed after 5 tries`
+and answers the change's own error. So a `change` row without a
+`change_failed` row after it means the change was made (see §7.3 for the one case it cannot
+tell).
+
+| Area | Actions | Allow and deny? |
+| --- | --- | --- |
+| Folder and terminal gates | `root.use`, `terminal.create`, `terminal.attach`, `terminal.write`, `terminal.manage`, `terminal.end`, `file.access`, `surface.access` | Both. An allow names why: `role_bundle` (owner or administrator), `scoped_grant` (a grant to this person on this folder; added 12 December 2026), `owner` (their own terminal), `granted`, `role_end`, `edge_trusted_tunnel`. |
+| Terminals | `terminal.resume`, `terminal.revoked`, `terminal.operator_attach`, `tmux_server.stop`, `session.reconcile_adopted`, `session.reconcile_denied` | As each happens. |
+| Files | `file.write` (editor save), `file.trash`, `file.trash.restore`, `file.trash.purge`, `files.replace`, `files.search`, `files.tree`, `clipboard.write`, `file.upload`\*, `file.mkdir`\*, `file.rename`\* | A change row (\*) is written before the change (`change`), with a `change_failed` row when it then fails; the older rows are written after the change. `files.replace`, `files.search` and `files.tree` also record their own refusals, `clipboard.write` records refusals only; the folder gate records the rest. |
+| Git | `merge.resolve`, `git.stage`\*, `git.unstage`\*, `git.commit`\*, `git.checkout`\*, `git.branch`\*, `git.stash`\*, `git.discard`\*, `git.push`\*, `git.pull`\*, `git.fetch`\* | A change row before the change (`change`), a `change_failed` row when it then fails; the folder gate records refusals. |
+| People and access | `users.list`, `users.create`, `users.update`, `users.review`, `grants.list`, `grants.create`, `grants.revoke`, `grants.review`, `sessions.list`, `os_mapping.list`, `os_mapping.create`, `os_mapping.suspend`, `os_mapping.reactivate`, `os_mapping.delete`, `root.provision`, `root.provision_skipped`, `root.revoke` | Both. |
+| Sign-in and the owner | `auth.signin`, `auth.signin.suppressed`, `auth.signout`, `auth.sessions.revoke`, `bootstrap.admin.create`, `bootstrap.admin.create.suppressed` | Both. Refusals held back in a burst are counted in one `.suppressed` row. |
+| Setup and the server | `onboarding.apply`, `onboarding.remediate`, `team.trusted_declared`, `policy.admin_see_and_end`, `multiuser.gate`, `broker.version`, `retention.prune` | As each happens. |
+| Tasks and push | `task.create`, `task.start`, `task.judge`, `task.run-checks`, `task.message`, `task.delete`, `push.subscribe`, `push.unsubscribe` | A task's refusals; a task that starts an agent records its terminal as `terminal.create`. `task.run-checks`, `task.message` and `push.subscribe` both; `push.unsubscribe` allow. |
+| The trail itself | `audit.read` (refusals only), `audit.export` | Refusals, and one allow row per export. |
+
+Not recorded: a person's own display settings (`PUT /api/settings`), a task's status change
+(edit, pause, reset), a terminal resize beyond its `terminal.write` gate row, a download (its
+folder gate row only), and anything a person does inside a shell. A shell is a program the person
+runs; DeckTerm records that the terminal was opened, attached and ended, not the commands typed
+in it.
+
+### 7.3 What the trail does not prove
+
+- **It is not tamper-evident yet.** The rows live in the same SQLite file as everything else, so
+  anyone who can write that file (root, the service account, and without per-user isolation any
+  shell DeckTerm starts) can change or delete rows and nothing would show it. A hash chain with
+  a copy outside the database is designed, not built (design note above).
+- **It is kept for ever.** Nothing deletes audit rows today; how long to keep them, and recording
+  a prune in the trail itself, is designed, not built.
+- **It records DeckTerm's decisions, not what a shell did.** Commands typed in a terminal, and
+  files a shell changes, are not in it.
+- **Ids, not proofs of identity.** `actor_user_id` is the id DeckTerm resolved for the request.
+  It is as strong as the sign-in mode (§5): in `cloudflare-tunnel` mode it is a header nobody
+  verified.
+- **No request metadata.** A row has no client address, browser or request id.
+- **A change row says the change was started, not that it finished.** It is written before the
+  change. When the change fails, a `change_failed` row follows; when the server stops in the
+  middle of a change (a crash, a kill), neither the outcome nor a `change_failed` row is
+  recorded, so a lone `change` row means "made, or interrupted".
+- **A failure row can be missing.** When the database cannot be written for about a second right
+  after a change failed (five tries, 200 ms apart), the `change_failed` row is missing, the lone
+  `change` row over-states what happened, and the service's journal has the line
+  `[audit] could not record that <action> failed after 5 tries`. The trail errs on the side of
+  showing a change that was not made, never on the side of hiding one that was.
+
+## 8. Residual risks and honest limitations
+
+- The server can read and inject into any terminal (§2). Mitigation is operational: harden the
+  host, restrict admin access, review the audit trail (Settings, Audit trail, or its export, §7.1).
+- SQLite is the trust store; an attacker with the service account's file access can alter
+  grants and audit rows. Detection through a hash chain kept outside the database is designed
+  (§7.3), not built; until then nothing detects it.
+- `cloudflare-tunnel` mode's header trust is a documented single-person convenience; the doctor
+  warns when its loopback precondition is violated.
+- Recordings and transcripts must be treated as sensitive, with their own retention.
+
+### 8.1 Files, git and execution under isolation
+
+Filesystem, editor, upload and download, browse, search, replace and **local** git all run as
+the person's own account under isolation, or are refused:
+
+- **Filesystem containment is fd-based** in a root-installed file helper: every operation
+  resolves beneath the granted folder with
+  `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS)` (or an `O_NOFOLLOW` walk
+  one name at a time), and writes are atomic and checked for owner, link count and mode. The
+  server's own path check is policy only, never the boundary.
+- **Git is a hardened execution surface, and its guarantee is isolation between user ids, not
+  confinement inside the granted folder.** The root helper runs git with global and system
+  configuration, pager, fsmonitor, hooks, external diff and textconv switched off and the
+  repository search capped at the granted folder's parent (`GIT_CEILING_DIRECTORIES`), and
+  rebuilds every argument list from a fixed schema (no `-c`, `--exec`, `--no-index` or pathspec
+  magic). But changing into a folder is not a chroot: a determined repository configuration
+  could still reach paths the _person's own account_ can read outside the granted folder. The
+  hard boundary is that Alice's account cannot reach Bob's files.
+- **Concurrency is capped** per person and for the whole server (`DECKTERM_ISOLATION_PER_UID_CAP`,
+  `DECKTERM_ISOLATION_GLOBAL_CAP`; more answer `429`), so file, git and search requests cannot
+  flood `sudo` and `systemd-run`.
+- A newly linked person is given their **own home folder** as a folder they may use, when it
+  passes the checks (a real folder, not a link, owned by them, not writable by group or others,
+  not a shared or system path). That grant is **revoked when the link is removed**, so a later
+  link to a different account cannot inherit the old home. If an administrator deletes the Unix
+  account before removing the DeckTerm link, the grant may linger; the resolver still refuses the
+  person, because the link no longer matches the account.
+- What is unavailable under isolation is listed in §9.5.
+
+### 8.2 Reversible file delete
 
 The current source implements a same-root Trash for `DELETE /api/files`; it does not turn
 filesystem deletion into a general recovery service.
@@ -229,10 +380,406 @@ filesystem deletion into a general recovery service.
   deliberate: if two mapped Unix users share one writable root, the first owner's private Trash
   cannot be used by the second uid. The second operation fails closed with its source unchanged;
   there is no permanent-delete fallback and no cross-user Trash visibility.
-- Expired items are purged only in a bounded batch following a later authenticated delete.
+- Expired items are purged only in a bounded batch following a later authenticated delete, upload
+  with "replace", "keep mine" save or replace across files.
   Explicit restore and purge actions retain the actor/root/mapping binding and audit the item id,
   not a filesystem path.
-- Brokered Trash relies on newer contained-helper operations for identity, exact move, and exact
-  delete. Installing that helper is a separate privileged host operation required only for
-  brokered (`DECKTERM_OS_ISOLATION=1`) use; a normal application release does not install or
-  upgrade it. Do not infer brokered Trash availability from legacy-mode behavior.
+- Four other writers use the same Trash so that no content is lost without the person choosing
+  it (audit item R6): an upload with `onExists=replace`, an editor save with
+  `diskVersionToTrash` ("keep mine"), replace across files, and its Undo
+  (`POST /api/files/replace/undo`). An upload onto a taken name without a choice is refused;
+  `onExists=keep_both` creates a free numbered name without replacing anything. All four put new
+  content where a file is in one way (`swapThroughTrash`, `backend/services/file-trash.ts`):
+  move whatever is at the path into the Trash (one rename), check the thing that was moved (a
+  regular file for the upload; the time, size and (when the page sends `expectedSha256`) the
+  SHA-256 of the exact bytes the person was shown for "keep mine"; the SHA-256 the preview read for replace; the SHA-256 the replace wrote for Undo), put it back
+  without replacing anything when the check fails (it stays in the Trash if something new has the
+  name), and otherwise create the new content with an exclusive create that never replaces an
+  entry. A file written by somebody else at any moment is therefore either refused and kept, or
+  kept with the earlier version in the Trash; nothing is overwritten. **The path is absent for an
+  instant between the move and the create**: that is the price of never overwriting. Undo also
+  checks the earlier version's SHA-256 before it is put back. Every answer after a move names the
+  Trash item (`trashItemId`); answers carry fixed reasons and sentences, never an internal error
+  text. A successful swap or Undo purges nothing: what it moved stays in the Trash until its
+  normal expiry (7 days for items of a replace and its Undo, the Trash's own time for the
+  others). Earlier versions kept by a replace expire after 7 days, and only the latest 20 open
+  replaces per person and root keep theirs (items of files already put back are not counted and
+  live until their expiry); the bound is a count, not bytes (disk limits belong
+  to audit item S11). Without per-user isolation the exclusive create (`createExclusive` in the
+  file executor) works on the path the route resolved inside the granted root, like every other
+  legacy file write: a folder above it swapped for a link by a concurrent writer is not a
+  boundary in that mode, because every person's terminal already runs as the service account
+  there. Under per-user isolation all of this runs as the person through the root helper, as the
+  Trash does.
+- What remains: a program that keeps a file open across a replace writes into the moved file,
+  which is in the Trash; nothing it writes is deleted before that item expires, but it is not at
+  the path. When such a program overwrites the earlier version inside the Trash after a replace,
+  Undo refuses that file (`copy_changed`) and both versions are in the Trash for the person to
+  choose from. This is how every tool that replaces a file by renaming behaves; the Trash makes it
+  recoverable.
+- Trash under per-user isolation relies on operations of the root helper's file part (identity,
+  exact move, exact delete). The root helper is installed by root outside the release (§9.6); a
+  release does not install or upgrade it. Do not infer Trash under isolation from behaviour with
+  isolation off.
+
+### 8.3 Terminal output is untrusted
+
+What a program prints reaches DeckTerm as bytes, and anyone can put bytes there: a colleague's
+file shown with `cat`, a tool printing what a web page said, an agent quoting untrusted text.
+So DeckTerm treats everything in terminal output (its own shell markers `ESC ] 9 ; 9 ; deckterm
+; …`, the notification escapes OSC 9, 777 and 99, progress OSC 9;4, the window title OSC 0/2,
+the agent's own status report OSC 7501, links, OSC 7 and OSC 52, and the screen text the agent
+status rules read) as the program's
+claim. A status is the program's claim: the page may show it, never act on it.
+
+Output may change only what is shown, as text, within a cap:
+
+- the command and agent badges of its own terminal (running, exit code, agent name, thinking or
+  responding, the status working, blocked or idle) and the one-tap Resume offer of its own
+  session row, which acts only when the person taps it and is checked again by the server;
+- the attention mark, toast and browser notification of its own session: the program's text is
+  shown as text under the session's name and DeckTerm's own wording, with control and
+  direction characters removed and at most 200 characters; one new mark per 2 s per terminal
+  unless it ranks higher;
+- a push to the person's phone, whose text is always DeckTerm's fixed wording, never the
+  output: at most one "needs your input" per 10 s and one "finished" per 5 s per terminal;
+- the progress bar (a known state, 0 to 100 %), the tool list (at most 20 a second, the last 50
+  kept), the port badge (numbers from 1 to 65535, shown as text, never a link), and the signal
+  that makes open pages refresh the session list (at most one per 500 ms per person);
+- in the raw backend only (not the tmux one that servers run), the folder label of its own
+  terminal and the page's list of recent folders through OSC 7; opening one of those is a
+  click, checked by the server. Files and Git follow only the folder the server reads from
+  tmux, and only inside the allowed roots.
+
+A printed fake OSC 7501 status report (`cat` of a file that holds one is enough, while Codex runs
+in that terminal) can flip the agent's badge and cause a "needs your input" or "finished"
+notification, as printed screen text already can; it cannot hide a prompt the screen rules see, and
+it never reaches the agent-done check, the Resume record or the terminal's input. DeckTerm never
+answers the report's probe, so printed text cannot make it type a reply
+(`docs/plans/2026-12-12-agent-reported-status-design.md`).
+
+Output may never, by itself: type into any terminal, start, stop or end a session, start,
+advance or end a task step, change a file, a grant or a setting, or raise anything for another person: session lists,
+toasts and pushes follow only the person's own sessions.
+The reply chips are DeckTerm's fixed list and send only on a tap. One edge used to act: the
+agent-done marker ended a supervised task's judge step. The server now passes it on only after
+it has checked that no process of that agent still runs in the terminal; a forged marker
+printed while the agent runs is dropped (`backend/services/agent-done-gate.ts`). The same check,
+and only it, removes the session's one-tap Resume record: a done marker printed while the agent
+runs, or a done marker for another agent, leaves the record in place (the start marker still
+records, as before). When the check drops a real end (a helper process of the agent outlives
+both looks, or the process list cannot be read), the record stays, so after a later crash the
+page can offer to resume an agent that had finished: the safe direction, an offer the person can
+ignore. Database writes caused by markers are bounded too: at most one stored state
+row per second per terminal, and one agent-row write at a time per terminal, for the newest
+marker only.
+
+Two effects act on a person's click, or without one, by design:
+
+- A plain `https://` address in the output opens in a new tab on a click, without a question;
+  an OSC 8 link first shows its real address in a confirmation.
+- OSC 52 (a program's copy, also from a tmux inside a DeckTerm terminal, because DeckTerm runs
+  tmux with `set-clipboard on`) writes the browser clipboard without a click, within these rules
+  (`web/terminal-clipboard.js`, design `docs/plans/2026-12-12-terminal-clipboard-design.md`):
+  only from the terminal the person is looking at (the active terminal of a visible page), never
+  from output replayed after a reconnect, at most one copy a second per terminal, at most 200 KB,
+  never an empty copy, and only while the setting "Let programs copy to the clipboard" is on (the
+  default). Each copy shows a notice naming the terminal and the number of characters; a copy
+  refused from another terminal shows at most one quiet notice per terminal per minute, and every
+  refusal is counted. A program in the terminal in view can still replace the clipboard: copying
+  from a nested tmux or a remote shell depends on it, and the setting turns it off. A replay that ends inside an
+  OSC 52 sequence can be completed by live output after the replay: that is a copy by the
+  program the person is looking at, under every rule above.
+- A program can never read the clipboard: the page answers no OSC 52 read request, and no tmux
+  DeckTerm starts answers one with its paste buffer (DeckTerm's own and, under per-user
+  isolation, the root helper's): a tmux that has the `get-clipboard` option runs with it off; a
+  tmux without it cannot refuse a read, so it runs with `set-clipboard external` (then tmux
+  takes no program's copy either, and a copy made in a tmux inside a terminal no longer reaches
+  the browser; start-up and the doctors say so and name `scripts/build-tmux.sh`). The choice
+  follows what the running tmux reports, not its version. Under isolation it needs the root
+  helper of this release.
+
+The terminal area itself is the program's: it can draw anything there, including text that
+looks like DeckTerm. Tests with crafted output: `backend/untrusted-output.test.ts` (a real
+terminal of a real server), `backend/untrusted-output-pace.test.ts` (pushes, database writes,
+the agent-done check), `web/untrusted-output.test.js` (the page shows it as text), `web/terminal-clipboard.test.js` (the clipboard rules), and the
+parser tests in `backend/telemetry.test.ts` and `web/live-cwd.test.js`.
+
+## 9. Per-user isolation
+
+### 9.1 What it does and does not do
+
+With `DECKTERM_OS_ISOLATION=1` every person's terminals, file operations, git and search run
+as that person's own Unix account, started by the root helper inside systemd units that belong
+to that account. A person can reach only what their own account can reach, so the Unix
+permissions of each home and shared folder are the wall between people. It does **not**
+protect anyone from the DeckTerm server process (§2), from root or the service account, or from
+the person's own programs; it does not limit what a person's own account can read outside the
+folders DeckTerm gave them (§8.1); and it does not survive a reboot of the machine (§9.4). How
+much memory, CPU time and processes one person may take is bounded per person (§9.8). The
+administrator keeps groups and shared folders in line with the grants: give shared project
+folders a group of their own, and never make a home writable by its group. The checklist, and the
+Setup doctor lines that show where grants and permissions disagree, are in
+`docs/install-dedicated-server.md`, section 7, "Before the first colleague".
+
+### 9.2 Account statuses
+
+- **A person in DeckTerm** is `active` or `disabled`, with the role `owner`, `admin` or
+  `member`. Disabling a person ends their sign-ins, terminals and connections; under isolation
+  it also stops their tmux server. Turning a person on again counts as adding a person (§5).
+- **The link to a Unix account** (shown in Settings → Users as "Unix account") is one of:
+  - **none**: under isolation the person can sign in, but every terminal and file request is
+    refused until the owner links an account;
+  - **active**: requests run as that account;
+  - **suspended**: requests are refused until the owner presses Reactivate. A link is suspended
+    by the owner (Suspend), when the account changed on the server since it was linked (removed,
+    or its user or group number changed), when the account no longer meets the rules (the
+    refusal names the rule), or while a removal could not finish (Remove link again retries).
+- **The rules an account must meet to be linked**: user id at least `DECKTERM_MIN_UID` (default
+  1000) and not 0; primary group not 0; not the service account and not a member of its primary
+  group; a member of `DECKTERM_OS_USERS_GROUP` (default `deckterm-users`); not a member of root's
+  group, `sudo`, `wheel`, `admin` or a group in `DECKTERM_PRIVILEGED_GIDS`; a login shell; and
+  unable to write DeckTerm's state folder, the root helper or its configuration. The same rules
+  are checked when the link is made, at use, and by the root helper itself. One account belongs
+  to one person: linking a person who already has another account answers `mapping_exists`, and
+  an account held by someone else `account_held`.
+- **Removing a link** is allowed only when that person's DeckTerm sessions are proven stopped and
+  the root helper finds no process on the machine running as that account at that moment,
+  including one the person started outside DeckTerm with the system's own tools. Otherwise the
+  removal answers `account_has_processes` (or `account_idle_unproven` when the root helper could
+  not tell, for example because it is older than this release), and the link stays blocked until
+  an administrator ends those processes (for example `loginctl terminate-user <account>` as root).
+  This is one look at one moment, not a proof: a chain of short-lived processes can slip past it,
+  and it cannot see jobs scheduled for later (cron, at, timers of the person's own service
+  manager) or files the person left behind (shell start-up files, keys). So an account one person
+  has used is never given to another person: make a new account for the new person, and lock or
+  remove the old one with the system's own tools.
+
+### 9.3 Taking access away
+
+Disabling a person, suspending or removing their link, and an account found changed all end
+every active session of that person, also those nobody has open, and ask the root helper to stop
+that person's tmux server unit. A session row ends only after the stop is proven; when a stop
+cannot be proven, the row stays active, the person stays blocked, and an audit row and a log line
+say so (disable and suspend still answer 200). Removing a link waits for the stop and keeps the
+link suspended until it is proven.
+
+### 9.4 What survives a restart of DeckTerm, and what does not
+
+Each person's tmux server runs in its own systemd unit and outlives a restart of the DeckTerm
+service. At start-up DeckTerm gives a recorded session back ("adopts" it) only when all of these
+hold: it was started under isolation and has the record written when it was created; the person
+still exists and is not disabled; the person's link is active and is exactly the link that record
+names (any re-link, even of the same account, breaks this); the Unix account still has the
+recorded uid and gid and still meets the rules; the root helper proves that the tmux server on
+that account's socket is the one it started and recorded; and that server lists the session under
+its name with the recorded creation time. Every other session row is ended with one audit reason
+(`isolation_reconcile_*`). A person's tmux server is stopped at start-up only for a revocation
+reason (a disabled person, a suspended link, a changed account, which also suspends the link),
+through the same path as on a running server. When the root helper gives no usable answer (a
+timeout, a host with only cgroup v1) the row is left active and unattached and judged again when
+it is next opened; it is never handed to anyone. A session started with isolation off is never
+brought back under isolation, and a session started under isolation is never looked up on
+DeckTerm's own shared tmux server. Folders given as a person's home are loaded again from the
+database at start-up, only when they still pass the home checks.
+
+When the connection to a terminal dies (its attach process is killed or exits), the session is
+not ended: DeckTerm asks the person's own tmux server, ends the row only when the session is
+proven gone, and otherwise attaches again (after 1, 5 and 30 seconds, then when a browser opens
+it).
+
+What does not survive:
+
+- **A reboot of the machine** ends every session: the systemd units and the root helper's
+  records live in memory-backed `/run`. Agents can be resumed from the session list.
+- Sessions that fail any of the checks above.
+- A session ended as "mapping changed" keeps running, unreachable, in the person's own tmux
+  server until their next revocation or a reboot.
+
+Accepted limits: inside their own unit a person can replace their own tmux server or rename their
+own sessions. What that server says is the person's own word and decides only that person's own
+rows (a replaced server is never adopted, a renamed session is ended). The check is one moment: a
+person who renames their own sessions right after it can make their own row show another of their
+own sessions, as they can on a running server; it never reaches another person's row. The same
+holds when DeckTerm asks whether a session still exists after its connection died: a person who
+swaps their own server between the root helper's proof and the session list can make their own
+session look gone. Its row then ends while the shell keeps running in their own unit, which gives
+them nothing they could not do by ending the session themselves; taking a person's access away
+stops their whole unit whatever the rows say.
+
+**One isolation instance per machine.** Run only one DeckTerm with isolation on per machine: the
+root helper names each person's tmux server unit by their user id
+(`deckterm-tmuxsrv-<uid>.scope`), not by DeckTerm instance.
+
+### 9.5 What is unavailable under isolation
+
+These are refused with HTTP 403 today, and each refusal is counted and audited (the first and
+every hundredth with a full audit row):
+
+| Surface | Answer | Why |
+| --- | --- | --- |
+| Tasks (every `/api/tasks` route) | `os_isolation_unsupported` | Task workspaces live in the service account's state folder, which a person's account cannot write. |
+| Git push, pull and fetch | `os_isolation_unsupported` | They need credential helpers and network access that the root helper's git does not offer; use them in the terminal, with your own credentials. |
+| Attaching to an operator session (`POST /api/operators/:name/attach`) | `os_isolation_unsupported` | Operator sessions belong to the service account. |
+| The quick-open file list (`GET /api/files/tree`) | `os_isolation_pending` | Not yet run through the root helper. |
+| Any other file route without a form that runs through the root helper | `os_isolation_pending` | Refused rather than run as the service account. |
+
+`GET /api/foundation/status` lists these surfaces for everyone (`runtime.unavailableSurfaces`, empty with
+isolation off), so the page explains each one in a plain sentence, with what to use instead, before it
+sends a request that would be refused.
+
+Also different under isolation, without a 403:
+
+- An untracked file shows in the git panel without an inline preview (the preview needs
+  `git diff --no-index`, which the root helper's git refuses).
+- An upload is limited to 2 MiB (the editor's file limit) instead of 25 MiB; a larger one answers 413
+  with the reason `os_isolation_pending`, and the page says so before it sends anything.
+- The Agents panel lists no operator sessions: they run as the service account.
+- A pasted image goes into `.deckterm-clipboard/` in the person's own home, written as that
+  person, instead of the service's folder.
+- Search does not say how many files with secret-looking names it left out; with isolation off
+  the answer carries that count.
+- A search pattern that grep refuses reads as "No results"; with isolation off the answer says that
+  the pattern is not valid.
+- A symbolic link inside a granted folder is never followed by file operations, git or search; with
+  isolation off, one that stays inside an allowed folder is. A link on the granted folder's own path
+  (a folder in a home under a linked `/home`) works with the root helper of this release when only
+  root or the person could have put it there; otherwise the request answers 403
+  `cwd_link_untrusted` (§9.6, §9.7).
+
+### 9.6 The root helper: install, and install again after an upgrade
+
+The root helper is installed by root, outside any release: the installer's root step with
+`--isolation` runs `scripts/broker/install-broker.sh`, which puts the programs into
+`/usr/local/lib/deckterm/`, the configuration into `/etc/deckterm/broker.json`, a `sudo` rule
+for the service account only into `/etc/sudoers.d/`, and creates the group `deckterm-users`.
+Because root runs these programs, the root step refuses unless it runs from a copy of the
+release that only root can write (`docs/install-dedicated-server.md`, section 7).
+
+An upgrade of DeckTerm does not change the root helper. After every upgrade (or, safer, right
+before it) run the root step with `--isolation` again from a root-owned copy of the new release.
+At every start with isolation on DeckTerm asks the root helper for its protocol version and the
+hashes of its installed files:
+
+- a protocol older than this release needs refuses the start (`broker_too_old`), naming the
+  command that fixes it; a newer root helper still serves older releases;
+- when the protocol fits but the installed files differ from the release's copy, DeckTerm starts,
+  logs a warning that begins "[broker] warning: the installed launch broker's files differ from
+  this release's copy", writes an audit row, and the Setup panel's doctor shows it.
+
+A root helper whose installed files differ from this release's copy may refuse every file
+operation in a granted folder whose own path goes through a symbolic link (§9.7), although its
+protocol fits: only this release's copy opens such a folder. Installing the root helper of this
+release again fixes it; until then the Setup panel's doctor names such folders (the line "granted
+folder … is reached through a symbolic link") to an owner or admin, when the link is where the
+service account can see it, as a linked `/home` is. The line also gives the advice for a link
+another account could change (below).
+
+### 9.7 Known limits
+
+- **Links on the way into a folder.** Under isolation the root helper resolves a granted
+  folder's own path for file operations, git and search itself, as root, before it drops to the
+  person's account, one name at a time, and follows a link only when nobody but root or the
+  person could have put it there or replace it: every folder from `/` down to the folder that
+  holds the link belongs to root or the person and is not writable by its group or by others
+  (no exception for the sticky bit or a private group), and the link itself belongs to root or
+  the person. A linked `/home` made by root qualifies. A link in a shared or group-writable
+  folder, or below one, or a link another account owns, is refused with 403
+  `cwd_link_untrusted` and the sentence "This folder is reached through a link that another
+  account could change. Ask an administrator to grant the folder by its real path." Nothing
+  runs. The fix for an administrator: grant the folder by its real path, or make the folder that
+  holds the link (and every folder above it) writable only by its owner. A path without a link
+  is never refused by this rule, shared folders included. The folder the walk reaches is opened
+  as the person by a walk from `/` that follows no link, so a link put there afterwards makes
+  the request fail. Everything **below** the granted folder is opened without following any
+  link, so a folder or file reached through a link inside the granted folder is refused for file
+  operations, git and search. A terminal's start folder is not affected (it is resolved as before
+  and bound by Unix permissions, §4). A root helper whose files differ from this release's copy
+  may refuse file operations in a granted folder whose own path holds a link (§9.6).
+- **Where DeckTerm resolves a link itself.** Under isolation DeckTerm resolves a link on a granted
+  folder's path, when it stores the folder (the `ALLOWED_FILE_ROOTS` folders at every start, a
+  person's home when their account is linked or loaded back), only if the root helper's rule
+  would follow it; otherwise it keeps the folder as spelled, so the root helper refuses every
+  request there (also an owner's or an administrator's) and the Setup doctor names the folder.
+  Per request DeckTerm sends the stored spelling, so a link swapped in before or after a start is
+  judged by the same rule.
+- **A granted folder inside a folder that other accounts can rearrange.** A grant names a
+  path, not one particular folder. In a parent folder that another account may write and that has
+  no sticky bit, that account can rename the entries, yours included: it can put another folder
+  where the granted one was, and your next save, git call or search runs in the folder that now
+  has the name. This is what the parent's Unix permissions allow, and a shell in that folder
+  meets the same; no link is involved, so the rule above does not refuse it. What reaches the
+  other folder is still only what your own account may write. For an administrator: let only
+  root write the folder that holds granted folders, or give it the sticky bit (as `/tmp` has), so
+  that only an entry's owner can rename it. The review of slice I14 named this case; a Setup
+  doctor line for it is planned and not built.
+- **Search** under isolation does not report how many files with secret-looking names it left
+  out (§9.5).
+- **Stops that cannot be proven**: after a failed stop the person's tmux server may run on until
+  the next revocation or a reboot; on a host with only cgroup v1 the root helper cannot prove that
+  a tmux server is the one it started, so no session is given back after a restart there.
+- **Groups of a running session**: a session keeps the groups it started with; removing a person
+  from a group takes effect for new sessions only.
+- **Pasted images**: old images are removed only at the next paste, and a disable that lands
+  while a paste is in flight does not stop that paste.
+- **Answer limits**: the answers of the file helper and of the git helper have no byte limit yet.
+
+### 9.8 Per-person limits
+
+So that one person cannot take the machine's memory, its process table or most of its CPU time from the
+others, the root helper starts every scope of a person (their tmux server, every tmux client, a raw terminal,
+each file operation, git command and search) inside that person's own systemd slice, `deckterm-u<uid>.slice`
+(all of them inside `deckterm.slice`), and before each start sets that slice's limits with
+`systemctl set-property --runtime`. The limits therefore bound the person as a whole, however many sessions
+they open. The values come only from the `person_limits` block of the root-owned `/etc/deckterm/broker.json`
+(defaults: `CPUWeight=100`, `MemoryHigh=40%`, `MemoryMax=50%`, `TasksMax=10%`, and `OOMPolicy=continue` on
+each scope); the server sends no limit and no slice name, and the root helper takes neither from its command
+line. The root helper checks every value itself against a fixed list of property names and forms and sends only
+its own spelling of it; a refused value stops its `check` and every request with one sentence, so a typo
+never silently removes a limit. When the limits cannot be set, the request is refused and nothing starts. The
+existing per-profile scope limits stay as a ceiling for each unit inside the person's ceiling.
+
+What a person sees at a limit: under CPU contention their programs get an equal share, no less; above
+`MemoryHigh` their programs slow down; at `MemoryMax` the kernel ends one of their programs (normally the
+biggest; the shell prints `Killed`) and, with `OOMPolicy=continue`, the rest of their sessions keep running;
+at `TasksMax` starting another process fails with "Resource temporarily unavailable". Other people see none of
+it.
+
+Limits of the limits:
+
+- They cover only what DeckTerm starts. A person's SSH login, cron jobs or `systemd-run --user` units run in
+  their own `user-<uid>.slice` outside these limits.
+- A tmux server started by an older root helper (or with no `person_limits` block) runs outside the person's
+  slice until it next starts; the Setup doctor names how many.
+- Disk space, disk speed and network use are not limited, and a GPU cannot be limited this way. The one exception
+  is the copy of a terminal's output DeckTerm keeps (§9.9).
+- The settings live in `/run`, like the sessions: a reboot clears both, and the next start sets them again.
+
+### 9.9 The capture spool (a terminal's output copy)
+
+The server learns a terminal's markers and notifications (a command started or ended, "needs input") from a copy of
+everything the terminal prints, its pipe log. Under isolation that copy is the capture spool:
+`/var/lib/deckterm/capture/<session>/pipe.log`. The root helper creates the session folder (`2750 <person>:<service
+group>`) and the file (`0640`, same owner and group) as root before the person's tmux starts, so the person cannot
+plant either; it sets no file attribute. The person's own tmux runs the root-owned `deckterm-capture` as the person;
+it opens the folder without following a link, opens `pipe.log` relative to it, checks with `fstat` that both are the
+person's and the file is a regular file, and then only appends. The server reads the file through its group: it
+opens it without following a link, without blocking, and reads only when `fstat` shows a regular file of the
+person's with one link, at most 1 MiB per read. Pipe output is used for markers and notifications only and never
+sent to a browser.
+
+**Bounded by its writer.** The service account cannot write the file, so `deckterm-capture` keeps it bounded itself:
+past 16 MiB on disk it frees all but the newest 8 MiB with a punched hole (the file keeps its size and every
+offset; the freed part reads as zeros), through the same descriptor it checked. The numbers are constants of the
+root-owned program, so the person cannot change them, and the server setting `DECKTERM_PIPE_LOG_MAX_MB` does not
+apply. The server moves a reader that is more than 8 MiB behind to the newest MiB, checks again after each read that
+what it read cannot have been freed meanwhile (else it moves again), and drops any partial escape it carried from
+before such a skip; zeros would be plain text to every reader of a pipe chunk anyway. A terminal opened before the root
+helper of this release was installed keeps the old program, and so an unbounded log, until it is closed. Design:
+`docs/plans/2026-12-12-isolated-pipe-log-bound-design.md`.
+
+**What the bound does not cover.** The person owns the folder, the file and their tmux server, so they can write to
+the file themselves or arm another pipe, as they can write anywhere their account may: the bound stops runaway
+output (`yes`, a log loop), not a person who means to fill a disk. For that, put the capture folder on a file system
+with per-person quotas or apart from the disk that holds DeckTerm's database. On a file system without hole punching
+(rare on Linux: ext4, xfs, btrfs and tmpfs have it) the log is not bounded and nothing reports it.

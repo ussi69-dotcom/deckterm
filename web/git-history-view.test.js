@@ -520,3 +520,98 @@ test("row click does nothing when terminalManager has no openDiffTab", async () 
   }).not.toThrow();
   ctl.unmount();
 });
+
+// ── A refused file history says why ──
+
+test("a file history the server refuses shows its reason instead of an empty list", async () => {
+  const message =
+    "This folder is inside a repository whose top folder cannot be used from here (it lies outside the folder you have access to, belongs to another repository, or the server's root helper is older than this release). Open the Git panel in the repository's top folder.";
+  const fetchStub = async () => ({
+    ok: false,
+    status: 409,
+    json: async () => ({
+      error: "Git log failed",
+      reason: "git_top_unavailable",
+      message,
+    }),
+  });
+  const { ctl, container } = makeController({
+    fetchImpl: fetchStub,
+    path: "a.txt",
+  });
+  ctl.mount(container);
+  await new Promise((r) => setTimeout(r, 20));
+  const root = container._children[0];
+  expect(root.innerHTML).toContain("Git log failed");
+  expect(root.innerHTML).toContain(
+    "Open the Git panel in the repository&#39;s top folder.",
+  );
+  expect(root.innerHTML).not.toContain("No history");
+  ctl.unmount();
+});
+
+// ── Review of tree K, item 2: the file history names the top folder its
+// status showed, and a refusal because it changed asks for a fresh status ──
+
+test("a file history sends the gitTop it was made with, on every load; the repository history does not", async () => {
+  const urls = [];
+  const fetchStub = async (url) => {
+    urls.push(String(url));
+    return { ok: true, json: async () => ({ commits: [] }) };
+  };
+  const make = (path) =>
+    new GitHistoryViewController({
+      document: makeFakeDoc(),
+      fetchImpl: fetchStub,
+      getTerminalManager: () => null,
+      getCwd: () => "/repo/sub",
+      gitTop: "/repo",
+      path,
+    });
+  const file = make("sub/a.txt");
+  file.mount(makeFakeEl());
+  await new Promise((r) => setTimeout(r, 20));
+  expect(urls[0]).toContain("path=sub%2Fa.txt");
+  expect(urls[0]).toContain("gitTop=%2Frepo");
+  // A later load asks with the same pair: the top folder is a value kept
+  // with the path, not read again from the panel.
+  await file.refresh();
+  expect(urls[1]).toContain("path=sub%2Fa.txt");
+  expect(urls[1]).toContain("gitTop=%2Frepo");
+  file.unmount();
+  const repoWide = make(null);
+  repoWide.mount(makeFakeEl());
+  await new Promise((r) => setTimeout(r, 20));
+  expect(urls[2]).not.toContain("gitTop=");
+  repoWide.unmount();
+});
+
+test("a file history refused because the repository changed shows the message and calls onGitTopChanged", async () => {
+  let changed = 0;
+  const message =
+    "The repository under this folder changed since this list was made. Nothing was changed. Refresh the Git panel and try again.";
+  const ctl = new GitHistoryViewController({
+    document: makeFakeDoc(),
+    fetchImpl: async () => ({
+      ok: false,
+      status: 409,
+      json: async () => ({
+        error: "Git log failed",
+        reason: "git_top_changed",
+        message,
+      }),
+    }),
+    getTerminalManager: () => null,
+    getCwd: () => "/repo/sub",
+    gitTop: "/repo",
+    onGitTopChanged: () => {
+      changed += 1;
+    },
+    path: "sub/a.txt",
+  });
+  ctl.mount(makeFakeEl());
+  await new Promise((r) => setTimeout(r, 20));
+  expect(changed).toBe(1);
+  expect(ctl._error).toBe(`Git log failed: ${message}`);
+  ctl.unmount();
+});

@@ -1,8 +1,6 @@
 # Handoff: operator sessions in the Agents panel (2026-11-14)
 
-**Status:** done on `dev` (merged fast-forward from `feature/operator-sessions-panel`), validated on the dev instance
-(4174). Not in production: promotion `dev` → `main` is the owner's step. PR 50 (`promote/hono-security`) was left
-untouched.
+**Status:** consumed. Done on `dev`, validated on 4174, in production since release `77b72d9` (PR #51, 20 Nov 2026).
 
 ## What it is
 

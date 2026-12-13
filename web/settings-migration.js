@@ -100,6 +100,13 @@ function migrateDeprecatedStoreSettings(store, schema) {
     store.set(oldKey, null);
     result.migrated.push(newKey);
   }
+  // The Accent setting lost "orange" (amber means only "needs you"): a stored
+  // "orange" becomes the default blue. Runs on every load, and does nothing
+  // once the value has moved.
+  if (store.get("appearance.accent", undefined) === "orange") {
+    store.set("appearance.accent", "blue");
+    result.migrated.push("appearance.accent");
+  }
   // These controls were formerly stored but inert. Their first effective
   // activation must preserve the historic safe behavior; later explicit user
   // choices survive because this marker is never revisited.

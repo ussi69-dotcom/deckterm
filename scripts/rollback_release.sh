@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 
-deploy_root=${DEPLOY_ROOT:-/home/deploy/apps/deckterm}
+deploy_root=${DEPLOY_ROOT:-$HOME/apps/deckterm}
 releases_dir=${RELEASES_DIR:-"${deploy_root}/releases"}
 current_link=${CURRENT_LINK:-"${deploy_root}/current"}
 previous_link=${PREVIOUS_LINK:-"${deploy_root}/previous"}
@@ -21,8 +21,8 @@ if [[ $# -gt 1 ]]; then
   echo "Usage: $0 [release-id]" >&2
   exit 1
 fi
-if [[ -z "$bun_bin" ]] && [[ -x /home/deploy/.bun/bin/bun ]]; then
-  bun_bin=/home/deploy/.bun/bin/bun
+if [[ -z "$bun_bin" ]] && [[ -n "${HOME:-}" ]] && [[ -x "$HOME/.bun/bin/bun" ]]; then
+  bun_bin="$HOME/.bun/bin/bun"
 fi
 if [[ -z "$bun_bin" || ! -x "$bun_bin" ]]; then
   echo "bun binary not found" >&2

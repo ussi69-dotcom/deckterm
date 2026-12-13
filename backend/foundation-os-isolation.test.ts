@@ -9,6 +9,10 @@ import {
   recordIsolationDeny,
   recordTerminalSession,
 } from "./services/foundation-state";
+import {
+  BROKER_PROTOCOL_SERVER_PROOF,
+  brokerCheckDetailed,
+} from "./services/broker-client";
 
 /**
  * B2-S4 OS-isolation server wiring. This file is its own chained `test:unit`
@@ -269,6 +273,18 @@ test("isolation mode: surface denials + owner-gated /api/os-mappings", async () 
   expect(
     list.mappings.find((m: any) => m.osUsername === "dtbroker1").probe.exists,
   ).toBe(true);
+
+  // Hardening H1 round 3: the suspend and the delete below reach the broker
+  // INSTALLED on this machine (through sudo). They are valid only when it
+  // speaks the protocol this server is written for, so ask it first, the way
+  // the start-up handshake does (check --json, else plain check).
+  const installed = await brokerCheckDetailed();
+  if (!installed || installed.protocol < BROKER_PROTOCOL_SERVER_PROOF) {
+    console.log(
+      "the broker installed on this machine is older than protocol 3: this part needs a reinstall as root and is skipped",
+    );
+    return;
+  }
 
   const suspendRes = await app.fetch(
     new Request(`http://deckterm.test/api/os-mappings/${ownerId}/suspend`, {

@@ -36,7 +36,37 @@ export const PERSONAS = {
 
 export type BootMode = "cf" | "tunnel";
 
-async function findFreePort(): Promise<number> {
+/**
+ * A granted folder whose own path goes through a link (isolation plan slice
+ * I14): setup-accounts.sh makes linked-link in dtalice's home, a link of hers
+ * to her folder linked-work. The service account cannot enter her home
+ * (0700), so the server keeps this spelling, link included, and the broker
+ * follows the link (every folder on the way and the link belong to root or
+ * dtalice; fix rounds 1 and 2).
+ */
+export const LINKED_GRANTED_ROOT = join(homeOfAccount("dtalice"), "linked-link");
+
+/** An account's home as the account database gives it (setup-accounts.sh
+ *  reads it the same way), so no home path is written into this file. A
+ *  machine without the account (one that only type-checks the suite) gets a
+ *  folder that does not exist. */
+function homeOfAccount(name: string): string {
+  try {
+    const entry = execFileSync("getent", ["passwd", name], { encoding: "utf8" });
+    return entry.trim().split(":")[5] || "/nonexistent-" + name;
+  } catch {
+    return "/nonexistent-" + name;
+  }
+}
+
+/**
+ * A granted folder of dtbob's inside a folder every account may write
+ * (setup-accounts.sh, slice I14 fix round 1). The suite lets dtalice replace
+ * it with a link; the broker must then refuse dtbob's requests there.
+ */
+export const SHARED_GRANTED_ROOT = "/srv/deckterm-e2e-shared/bobwork";
+
+export async function findFreePort(): Promise<number> {
   return await new Promise((resolve, reject) => {
     const srv = Bun.listen({
       hostname: "127.0.0.1",
@@ -50,7 +80,7 @@ async function findFreePort(): Promise<number> {
   });
 }
 
-function genCert(dir: string): { certPath: string; keyPath: string } {
+export function genCert(dir: string): { certPath: string; keyPath: string } {
   const certPath = join(dir, "mock-cert.pem");
   const keyPath = join(dir, "mock-key.pem");
   // SAN=IP:127.0.0.1 is mandatory (Codex #3) — Bun's TLS SAN check rejects the
@@ -75,13 +105,20 @@ function genCert(dir: string): { certPath: string; keyPath: string } {
   return { certPath, keyPath };
 }
 
+/** The runner's own home folder; never a guessed account path. */
+function requireHome(): string {
+  const home = process.env.HOME;
+  if (!home || !home.startsWith("/")) throw new Error("HOME must be set to an absolute folder");
+  return home;
+}
+
 /** Base env every SUT boot gets — nothing inherited from the parent. */
 function baseEnv(overrides: Record<string, string>): Record<string, string> {
   return {
     PATH:
       process.env.PATH ??
       "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-    HOME: process.env.HOME ?? "/home/deploy",
+    HOME: requireHome(),
     LANG: "C.UTF-8",
     ...overrides,
   };
@@ -94,7 +131,7 @@ export type SutHandle = {
   logPath: string;
 };
 
-async function waitForHealth(
+export async function waitForHealth(
   baseUrl: string,
   timeoutMs = 20000,
 ): Promise<void> {
@@ -121,7 +158,12 @@ export class Harness {
   private certPath!: string;
   private keyPath!: string;
   private sut: SutHandle | null = null;
+  private lastMode: BootMode | null = null;
   readonly aud = AUD;
+  /** Extra environment for every boot from now on, applied over the rest.
+   *  Isolation plan slice I9: small terminal caps for one case, which sets
+   *  it, restarts, and sets it back to {} before restarting again. */
+  bootEnv: Record<string, string> = {};
 
   get baseUrl(): string {
     if (!this.sut) throw new Error("SUT not booted");
@@ -132,11 +174,30 @@ export class Harness {
     return this.edge.teamName;
   }
 
+  /**
+   * ALLOWED_FILE_ROOTS for every boot: one folder of the harness's own and
+   * the linked granted folder (LINKED_GRANTED_ROOT, slice I14), comma-
+   * separated as the server splits it. The mapped homes are NOT listed, so a
+   * home root can only come from the mapping (live) or from the database
+   * (after a restart, isolation plan slice I3). Nobody holds root.use on the
+   * linked folder until the slice I14 case grants it to alice, nor on the
+   * shared folder (SHARED_GRANTED_ROOT) until fix round 1's case grants it to
+   * bob.
+   */
+  private get allowedFileRoots(): string {
+    return [
+      join(this.tmpRoot, "projects"),
+      LINKED_GRANTED_ROOT,
+      SHARED_GRANTED_ROOT,
+    ].join(",");
+  }
+
   /** One-time setup: temp dirs, cert, mock edge, offline owner seed. */
   async setup(): Promise<void> {
     this.tmpRoot = mkdtempSync(join(tmpdir(), "deckterm-iso-e2e-"));
     this.stateDir = join(this.tmpRoot, "state");
     mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
+    mkdirSync(join(this.tmpRoot, "projects"), { recursive: true, mode: 0o700 });
 
     const cert = genCert(this.tmpRoot);
     this.certPath = cert.certPath;
@@ -186,10 +247,12 @@ export class Harness {
     state.db.close();
   }
 
-  /** Spawn the SUT in the given mode; resolves once healthy. */
-  async boot(mode: BootMode): Promise<SutHandle> {
+  /** Spawn the SUT in the given mode; resolves once healthy. `port` is
+   *  given only by restart(), which keeps the port (and so the tmux session
+   *  namespace, which follows the port) the way a service restart does. */
+  async boot(mode: BootMode, port?: number): Promise<SutHandle> {
     if (this.sut) await this.stop();
-    const port = await findFreePort();
+    port ??= await findFreePort();
     const logPath = join(this.tmpRoot, `sut-${mode}-${port}.log`);
 
     const common: Record<string, string> = {
@@ -200,7 +263,7 @@ export class Harness {
       // Public and proxy modes refuse to start without explicit origins.
       TRUSTED_ORIGINS: `http://127.0.0.1:${port}`,
       DECKTERM_STATE_DIR: this.stateDir,
-      ALLOWED_FILE_ROOTS: "/home/dtalice:/home/dtbob",
+      ALLOWED_FILE_ROOTS: this.allowedFileRoots,
       DECKTERM_OS_ISOLATION: "1",
       TMUX_BACKEND: "1",
       NODE_EXTRA_CA_CERTS: this.certPath,
@@ -209,7 +272,7 @@ export class Harness {
       DECKTERM_MIN_UID: "1000",
       DECKTERM_OS_USERS_GROUP: "deckterm-users",
     };
-    const modeEnv =
+    const modeEnv: Record<string, string> =
       mode === "cf"
         ? {
             CF_ACCESS_REQUIRED: "1",
@@ -221,7 +284,7 @@ export class Harness {
             DECKTERM_PUBLISH_MODE: "cloudflare-tunnel",
           };
 
-    const env = baseEnv({ ...common, ...modeEnv });
+    const env = baseEnv({ ...common, ...modeEnv, ...this.bootEnv });
     const child = spawn(
       "bun",
       ["run", "--preload", JWKS_REDIRECT_PRELOAD, join(REPO_ROOT, "backend", "index.ts")],
@@ -271,7 +334,34 @@ export class Harness {
     }
 
     this.sut = { baseUrl, port, stop, logPath };
+    this.lastMode = mode;
     return this.sut;
+  }
+
+  /**
+   * Stop the SUT with SIGTERM and start it again in the same mode on the same
+   * state folder and the same port, as a service restart does. The per-user
+   * tmux servers live in their own systemd scopes, outside this child process.
+   * `whileStopped` runs between the stop and the start (isolation plan slice
+   * I7: changes "while DeckTerm was stopped" are written then, with writeDb).
+   */
+  async restart(
+    whileStopped?: () => void | Promise<void>,
+  ): Promise<SutHandle> {
+    if (!this.lastMode) throw new Error("SUT was never booted");
+    const mode = this.lastMode;
+    const port = this.sut?.port;
+    await this.stop();
+    try {
+      if (whileStopped) await whileStopped();
+    } catch (err) {
+      // Boot again before reporting the callback's error, so one failed case
+      // does not leave the SUT stopped and fail every later case as a
+      // cascade ("SUT not booted").
+      await this.boot(mode, port).catch(() => {});
+      throw err;
+    }
+    return this.boot(mode, port);
   }
 
   /**
@@ -290,7 +380,7 @@ export class Harness {
       TRUSTED_ORIGINS: `http://127.0.0.1:${port}`,
       DECKTERM_STATE_DIR:
         stateDir ?? mkdtempSync(join(this.tmpRoot, "negstate-")),
-      ALLOWED_FILE_ROOTS: "/home/dtalice:/home/dtbob",
+      ALLOWED_FILE_ROOTS: this.allowedFileRoots,
       DECKTERM_OS_ISOLATION: "1",
       CF_ACCESS_REQUIRED: "1",
       CF_ACCESS_TEAM_NAME: this.edge.teamName,
@@ -502,6 +592,34 @@ export class Harness {
           `SELECT * FROM audit_events WHERE ${where} ORDER BY created_at DESC`,
         )
         .all(...(params as never[])) as Array<Record<string, unknown>>;
+    } finally {
+      db.close();
+    }
+  }
+
+  /** Read rows from the SUT's sqlite DB (read-only). */
+  readDb(sql: string, ...params: unknown[]): Array<Record<string, unknown>> {
+    const { Database } = require("bun:sqlite") as typeof import("bun:sqlite");
+    const db = new Database(join(this.stateDir, "deckterm.db"), {
+      readonly: true,
+    });
+    try {
+      return db.query(sql).all(...(params as never[])) as Array<
+        Record<string, unknown>
+      >;
+    } finally {
+      db.close();
+    }
+  }
+
+  /** Write to the SUT's sqlite DB. Only while the SUT is stopped (inside a
+   *  restart's whileStopped), as an administrator would edit it offline. */
+  writeDb(sql: string, ...params: unknown[]): void {
+    if (this.sut) throw new Error("writeDb: stop the SUT first");
+    const { Database } = require("bun:sqlite") as typeof import("bun:sqlite");
+    const db = new Database(join(this.stateDir, "deckterm.db"));
+    try {
+      db.query(sql).run(...(params as never[]));
     } finally {
       db.close();
     }

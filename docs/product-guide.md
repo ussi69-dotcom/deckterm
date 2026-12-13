@@ -60,10 +60,14 @@ The current product is shaped by four influences:
 - Rename files
 - Move files and directories to Trash, then use Undo or restore them from the Trash list after reloading the browser
 - Restore without overwriting a replacement file; conflicts keep both versions available
+- Upload onto a name that is taken: keep both (a free name such as "notes (1).txt") or replace with the old file moved to Trash; nothing is overwritten without asking
+- Save onto a file that changed on disk: compare both versions side by side, then keep yours (the disk version goes to Trash), use the disk version, or save yours as a new file
+- Undo a replace across files: earlier versions are kept in Trash for 7 days; a file changed again since is left alone with a reason
 - Trash belongs to the original user and granted root. Items become eligible for cleanup after 30 days; a later delete processes a bounded batch. Permanent deletion remains explicit in Trash
 - New File refuses to overwrite an existing filename
 - Navigate file rows, breadcrumbs, editor tabs and command results with the keyboard
 - Download files as bounded streams; uploads are limited to 25 MiB (2 MiB in brokered mode)
+- With per-user isolation (brokered mode) every file operation runs as the person's own Unix account; a granted folder reached through a symbolic link (a folder in a home under a linked `/home`) works once the root helper of the running release is installed and only root or the person could have placed the link (otherwise the request is refused with a sentence that says to grant the folder by its real path), and a link inside a granted folder is never followed
 
 ### 5. Clipboard workflow
 
@@ -232,6 +236,7 @@ Important controls:
 - `TRUSTED_ORIGINS`
 - `ALLOWED_FILE_ROOTS`
 - per-user terminal ownership limits
+- administrators (roles `owner` and `admin`) see everyone's sessions in the Users screen and can end one, but cannot open another person's terminal or type into it
 - rate limiting on terminal creation
 
 ## What Is No Longer Part of the Product Story

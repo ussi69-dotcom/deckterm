@@ -1,15 +1,31 @@
 import { Database } from "bun:sqlite";
+import { numberSettingOrDefault } from "../settings-check";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import {
   chmod,
+  lstat,
   mkdir,
-  readFile,
+  open,
   realpath,
+  rename,
   stat,
   unlink,
   writeFile,
 } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
-import { actorIdentityTriple, type DeckTermActor } from "./foundation-actors";
+import {
+  actorIdentityTriple,
+  isOidcObjectIdSubject,
+  type DeckTermActor,
+} from "./foundation-actors";
+import type { AuthSessionRevokeReason } from "./auth-sessions";
+import { oidcSignInRequested } from "./oidc-config";
+import {
+  inspectMappedHome,
+  osMappingProtectedPathsFor,
+} from "./os-mapping-eligibility";
+import { resolveTrustedPath } from "./trusted-path";
 
 export type FoundationEnv = Record<string, string | undefined>;
 
@@ -18,7 +34,11 @@ export type FoundationRoot = {
   name: string;
   path: string;
   status: "active" | "missing";
-  warning: "broad_home_root" | null;
+  /** broad_home_root: the folder is the service's own home. link_untrusted
+   *  (isolation only, slice I14): kept as spelled because a symbolic link on
+   *  its way could be changed by another account; the root helper refuses
+   *  every request there and the Setup doctor names it. */
+  warning: "broad_home_root" | "link_untrusted" | null;
 };
 
 export type FoundationBootstrapStatus = {
@@ -72,6 +92,28 @@ const PUSH_SUBSCRIPTIONS_MIGRATION = 10;
 const AGENT_RESUME_MIGRATION = 11;
 // A reservation left behind by a process that died frees itself after this.
 export const AGENT_RESUME_RESERVATION_TTL_MS = 60_000;
+// Isolation plan slice I3: which project root was provisioned as a mapped
+// user's home, so start-up can load it back and the mapping delete route can
+// revoke it after a restart. A new table, not columns (release driver rule).
+const OS_MAPPING_ROOTS_MIGRATION = 12;
+// Isolation plan slice I6: the binding written when a brokered terminal is
+// created (who, which account, which mapping version, which tmux session),
+// which start-up adoption (slice I7) compares against. A new table, not
+// columns (release driver rule).
+const BROKERED_SESSION_BINDINGS_MIGRATION = 13;
+// Company sign-in slice O3: the server-side sign-in sessions and the sign-ins
+// in progress (backend/services/auth-sessions.ts). Two new tables, nothing
+// added to an existing one (release driver rule). Number 13 belongs to the
+// isolation plan's slice I6; every migration records its own row in
+// schema_migrations, so the two land in either order.
+const AUTH_SESSIONS_MIGRATION = 14;
+// Audit row M6 (docs/plans/2026-12-12-one-identity-key-design.md): settings
+// kept per person (users.id) instead of per login, and a record of which
+// login's old user_settings rows were already carried over to which person.
+// Two new tables, nothing changed in an existing one, no foreign keys into
+// old tables (release driver rule); rows of a person who no longer exists
+// are removed at every start.
+const PERSON_SETTINGS_MIGRATION = 15;
 
 export type ScopedGrantCapability =
   | "terminal.create"
@@ -491,6 +533,140 @@ export function migrateFoundationDb(db: Database): void {
       "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
     ).run(AGENT_RESUME_MIGRATION, new Date().toISOString());
   }
+
+  // Migration 12 (isolation plan I3): a record that a root was provisioned
+  // as a mapped user's home. A record of what was allowed, never the
+  // permission: start-up re-checks the mapping, the grant and the real
+  // folder before loading it. No foreign keys (release driver rule, as
+  // migration 11); rows of a user without a mapping are removed at start-up.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS os_mapping_roots (
+      user_id TEXT NOT NULL,
+      root_id TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, root_id)
+    );
+  `);
+  const osMappingRootsExisting = db
+    .query("SELECT version FROM schema_migrations WHERE version = ?")
+    .get(OS_MAPPING_ROOTS_MIGRATION);
+  if (!osMappingRootsExisting) {
+    db.query(
+      "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+    ).run(OS_MAPPING_ROOTS_MIGRATION, new Date().toISOString());
+  }
+
+  // Migration 13 (isolation plan I6): one binding per brokered terminal,
+  // written once after the post-registration re-check of the mapping. No
+  // foreign keys (release driver rule, as migrations 11 and 12); the
+  // retention sweep deletes a binding with its ended row, and a binding
+  // whose row is gone anyway is deleted here at start.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS brokered_session_bindings (
+      terminal_id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      os_username TEXT NOT NULL,
+      os_uid INTEGER NOT NULL,
+      os_gid INTEGER NOT NULL,
+      mapping_updated_at TEXT NOT NULL,
+      tmux_session_name TEXT NOT NULL,
+      tmux_session_created INTEGER NOT NULL,
+      broker_protocol INTEGER,
+      created_at TEXT NOT NULL
+    );
+
+    DELETE FROM brokered_session_bindings
+    WHERE terminal_id NOT IN (SELECT id FROM terminal_sessions);
+  `);
+  const bindingsExisting = db
+    .query("SELECT version FROM schema_migrations WHERE version = ?")
+    .get(BROKERED_SESSION_BINDINGS_MIGRATION);
+  if (!bindingsExisting) {
+    db.query(
+      "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+    ).run(BROKERED_SESSION_BINDINGS_MIGRATION, new Date().toISOString());
+  }
+
+  // Migration 14 (sign-in slice O3, design 5.1-5.3 and 5.6). Times are
+  // milliseconds since 1970 (INTEGER), so the one statement that decides
+  // whether a session is still good compares numbers. Handles are stored
+  // only as their SHA-256 (hex). No foreign keys (release driver rule, as
+  // migrations 11 and 12): a session's person is re-checked at every use.
+  // Both tables stay empty unless company sign-in is configured.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS auth_sessions (
+      id TEXT PRIMARY KEY,
+      handle_hash TEXT NOT NULL UNIQUE,
+      user_id TEXT,
+      provider TEXT NOT NULL,
+      issuer TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      email TEXT,
+      user_agent TEXT,
+      config_fingerprint TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      last_activity_at INTEGER NOT NULL,
+      idle_expires_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      revoked_at INTEGER,
+      revoke_reason TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_auth_sessions_user_id
+      ON auth_sessions(user_id);
+
+    CREATE TABLE IF NOT EXISTS oidc_login_transactions (
+      handle_hash TEXT PRIMARY KEY,
+      state TEXT NOT NULL,
+      nonce TEXT NOT NULL,
+      code_verifier TEXT NOT NULL,
+      return_to TEXT,
+      config_fingerprint TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL
+    );
+  `);
+  const authSessionsExisting = db
+    .query("SELECT version FROM schema_migrations WHERE version = ?")
+    .get(AUTH_SESSIONS_MIGRATION);
+  if (!authSessionsExisting) {
+    db.query(
+      "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+    ).run(AUTH_SESSIONS_MIGRATION, new Date().toISOString());
+  }
+
+  // Migration 15 (audit row M6): see PERSON_SETTINGS_MIGRATION.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS person_settings (
+      person_id TEXT NOT NULL,
+      key TEXT NOT NULL,
+      value_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (person_id, key)
+    );
+
+    CREATE TABLE IF NOT EXISTS person_settings_carryover (
+      person_id TEXT NOT NULL,
+      login_key TEXT NOT NULL,
+      carried_at TEXT NOT NULL,
+      rows_carried INTEGER NOT NULL,
+      PRIMARY KEY (person_id, login_key)
+    );
+
+    -- A person id that is ever used again must start with no settings.
+    DELETE FROM person_settings
+    WHERE person_id NOT IN (SELECT id FROM users);
+    DELETE FROM person_settings_carryover
+    WHERE person_id NOT IN (SELECT id FROM users);
+  `);
+  const personSettingsExisting = db
+    .query("SELECT version FROM schema_migrations WHERE version = ?")
+    .get(PERSON_SETTINGS_MIGRATION);
+  if (!personSettingsExisting) {
+    db.query(
+      "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+    ).run(PERSON_SETTINGS_MIGRATION, new Date().toISOString());
+  }
 }
 
 // Migration 5 (B3 S1): canonical (provider, issuer, subject) identity rows
@@ -657,9 +833,17 @@ function isHomeRoot(pathValue: string, env: FoundationEnv): boolean {
   return Boolean(home) && resolve(pathValue) === resolve(home as string);
 }
 
+/** The accounts whose links on an allowed folder's path the server follows
+ *  under isolation: root and the service account itself (it already controls
+ *  the allowed-folder list). */
+function serviceTrustedUids(): number[] {
+  return [0, process.getuid?.() ?? 0];
+}
+
 async function normalizeAllowedRoot(
   inputPath: string,
   env: FoundationEnv,
+  trustedUids: number[] = serviceTrustedUids(),
 ): Promise<Omit<FoundationRoot, "id">> {
   const absolute = resolve(inputPath);
   if (
@@ -669,6 +853,34 @@ async function normalizeAllowedRoot(
     throw new Error(
       "Refusing to import / as an allowed project root without DECKTERM_ALLOW_ROOT_FILESYSTEM=1",
     );
+  }
+
+  // Under per-user isolation (slice I14, fix round 2) a link on the folder's
+  // path is resolved here only when the root helper would follow it (the
+  // trusted walk, backend/services/trusted-path.ts); otherwise the folder is
+  // stored as spelled and marked, so the root helper meets the link on every
+  // request and refuses it (cwd_link_untrusted). Legacy mode keeps realpath:
+  // there is no wall between people there.
+  if (env.DECKTERM_OS_ISOLATION === "1") {
+    const walk = resolveTrustedPath(absolute, { trustedUids });
+    const path = walk.kind === "resolved" ? walk.path : absolute;
+    let exists = true;
+    try {
+      await realpath(path);
+    } catch {
+      exists = false;
+    }
+    return {
+      name: basename(path) || path,
+      path,
+      status: exists ? "active" : "missing",
+      warning:
+        walk.kind === "untrusted_link"
+          ? "link_untrusted"
+          : isHomeRoot(path, env)
+            ? "broad_home_root"
+            : null,
+    };
   }
 
   try {
@@ -746,8 +958,12 @@ export async function provisionProjectRoot(
   inputPath: string,
   env: FoundationEnv = process.env,
   now: Date = new Date(),
+  /** Under isolation, whose links on the path are followed: a person's home
+   *  passes root and that person (slice I14, fix round 2); the default is
+   *  root and the service account. */
+  opts: { trustedUids?: number[] } = {},
 ): Promise<{ rootId: string; created: boolean }> {
-  const normalized = await normalizeAllowedRoot(inputPath, env);
+  const normalized = await normalizeAllowedRoot(inputPath, env, opts.trustedUids);
   const existing = state.db
     .query("SELECT id FROM project_roots WHERE path = ?")
     .get(normalized.path) as { id: string } | null;
@@ -777,15 +993,305 @@ export async function provisionProjectRoot(
   return { rootId: id, created: true };
 }
 
-async function ensureBootstrapToken({
+// ── Mapped home roots (isolation plan slice I3) ───────────────────────────
+
+/** Record that `rootId` was provisioned as `userId`'s mapped home. */
+export function recordOsMappingRoot(
+  db: Database,
+  opts: { userId: string; rootId: string; now?: Date },
+): void {
+  db.query(
+    `INSERT OR IGNORE INTO os_mapping_roots (user_id, root_id, created_at)
+     VALUES (?, ?, ?)`,
+  ).run(opts.userId, opts.rootId, isoDate(opts.now || new Date()));
+}
+
+/** The roots recorded as `userId`'s mapped home (any mapping status). */
+export function listOsMappingRootIds(db: Database, userId: string): string[] {
+  return (
+    db
+      .query(
+        "SELECT root_id FROM os_mapping_roots WHERE user_id = ? ORDER BY created_at",
+      )
+      .all(userId) as Array<{ root_id: string }>
+  ).map((row) => row.root_id);
+}
+
+export function deleteOsMappingRoots(db: Database, userId: string): void {
+  db.query("DELETE FROM os_mapping_roots WHERE user_id = ?").run(userId);
+}
+
+function hasExactRootUseGrant(
+  db: Database,
+  userId: string,
+  rootId: string,
+): boolean {
+  return Boolean(
+    db
+      .query(
+        `SELECT 1 FROM scoped_grants
+         WHERE user_id = ? AND capability = 'root.use'
+           AND resource_type = 'root' AND resource_id = ?`,
+      )
+      .get(userId, rootId),
+  );
+}
+
+/**
+ * Databases from before migration 12 have mapped homes without a record. The
+ * mapping route wrote a `root.provision` audit row for each (audit rows are
+ * never pruned), so a home is recorded when that row names this user and
+ * this mapping's account, was written at or after this mapping row was
+ * created (`user_os_mappings.created_at`, so a row from an earlier mapping
+ * of the same person never counts), the root still exists and the user still
+ * holds root.use on it. Every mapping is backfilled whatever its status, so a
+ * later delete finds the home; only loading requires an active mapping.
+ * Nothing else qualifies: a root that came only from ALLOWED_FILE_ROOTS
+ * never has such a row.
+ */
+function backfillOsMappingRoots(db: Database, now: Date): void {
+  const mappings = db
+    .query("SELECT user_id, os_username, created_at FROM user_os_mappings")
+    .all() as Array<{
+    user_id: string;
+    os_username: string;
+    created_at: string;
+  }>;
+  if (mappings.length === 0) return;
+  const provisions = db
+    .query(
+      `SELECT resource_id, data_json, created_at FROM audit_events
+       WHERE action = 'root.provision' AND decision = 'allow'
+         AND resource_type = 'root' AND resource_id IS NOT NULL
+       ORDER BY created_at`,
+    )
+    .all() as Array<{
+    resource_id: string;
+    data_json: string;
+    created_at: string;
+  }>;
+  for (const provision of provisions) {
+    let data: { userId?: unknown; osUsername?: unknown };
+    try {
+      data = JSON.parse(provision.data_json);
+    } catch {
+      continue;
+    }
+    // Both times are ISO-8601 UTC strings from isoDate, so they compare as text.
+    const mapping = mappings.find(
+      (m) =>
+        m.user_id === data.userId &&
+        m.os_username === data.osUsername &&
+        provision.created_at >= m.created_at,
+    );
+    if (!mapping) continue;
+    const rootExists = db
+      .query("SELECT 1 FROM project_roots WHERE id = ?")
+      .get(provision.resource_id);
+    if (!rootExists) continue;
+    if (!hasExactRootUseGrant(db, mapping.user_id, provision.resource_id)) {
+      continue;
+    }
+    recordOsMappingRoot(db, {
+      userId: mapping.user_id,
+      rootId: provision.resource_id,
+      now,
+    });
+  }
+}
+
+/**
+ * A record whose user has no mapping any more is what a mapping delete that
+ * stopped half-way leaves behind (or a user removed with the mapping). Its
+ * exact root.use grant is revoked, with the same root.revoke audit row the
+ * delete route writes (reason: found at start-up), and the record removed,
+ * all in one transaction.
+ */
+function revokeOrphanOsMappingRoots(db: Database, now: Date): void {
+  const orphans = db
+    .query(
+      `SELECT user_id, root_id FROM os_mapping_roots
+       WHERE user_id NOT IN (SELECT user_id FROM user_os_mappings)
+       ORDER BY created_at, root_id`,
+    )
+    .all() as Array<{ user_id: string; root_id: string }>;
+  if (orphans.length === 0) return;
+  db.transaction(() => {
+    for (const orphan of orphans) {
+      const revoked = db
+        .query(
+          `DELETE FROM scoped_grants
+           WHERE user_id = ? AND capability = 'root.use'
+             AND resource_type = 'root' AND resource_id = ?`,
+        )
+        .run(orphan.user_id, orphan.root_id);
+      if (revoked.changes > 0) {
+        writeAuditEvent(db, {
+          actorUserId: null,
+          action: "root.revoke",
+          resourceType: "root",
+          resourceId: orphan.root_id,
+          decision: "allow",
+          reason: "os_mapping_missing_at_startup",
+          data: { userId: orphan.user_id },
+          now,
+        });
+      }
+      db.query(
+        "DELETE FROM os_mapping_roots WHERE user_id = ? AND root_id = ?",
+      ).run(orphan.user_id, orphan.root_id);
+    }
+  })();
+}
+
+/**
+ * Start-up under isolation only: load each recorded mapped home whose
+ * mapping is active, whose root.use grant still exists, and whose real
+ * folder still passes the home check a new mapping must pass, reached with
+ * no symbolic link on the way. A record that fails is not loaded and gets
+ * one log line naming the root and user ids and the reason, never the path.
+ */
+async function loadMappedHomeRoots({
   db,
   stateDir,
   env,
+  now,
+  loadedIds,
 }: {
   db: Database;
   stateDir: string;
   env: FoundationEnv;
-}): Promise<FoundationBootstrapStatus> {
+  now: Date;
+  loadedIds: Set<string>;
+}): Promise<FoundationRoot[]> {
+  revokeOrphanOsMappingRoots(db, now);
+  backfillOsMappingRoots(db, now);
+
+  const records = db
+    .query(
+      `SELECT r.user_id, r.root_id, m.status, m.os_uid, p.path
+       FROM os_mapping_roots r
+       JOIN user_os_mappings m ON m.user_id = r.user_id
+       LEFT JOIN project_roots p ON p.id = r.root_id
+       ORDER BY r.created_at, r.root_id`,
+    )
+    .all() as Array<{
+    user_id: string;
+    root_id: string;
+    status: string;
+    os_uid: number;
+    path: string | null;
+  }>;
+  const protectedPaths = osMappingProtectedPathsFor(stateDir);
+  const loaded: FoundationRoot[] = [];
+  for (const record of records) {
+    // Already loaded from ALLOWED_FILE_ROOTS (the administrator listed it).
+    if (loadedIds.has(record.root_id)) continue;
+    const checked = await mappedHomeRefusal(db, record, protectedPaths);
+    if ("refusal" in checked) {
+      console.warn(
+        `[foundation] mapped home root ${record.root_id} of user ${record.user_id} not loaded at start-up: ${checked.refusal}`,
+      );
+      continue;
+    }
+    const path = record.path as string;
+    loadedIds.add(record.root_id);
+    loaded.push({
+      id: record.root_id,
+      name: basename(path) || path,
+      path,
+      status: "active",
+      warning:
+        checked.warning ?? (isHomeRoot(path, env) ? "broad_home_root" : null),
+    });
+  }
+  return loaded;
+}
+
+async function mappedHomeRefusal(
+  db: Database,
+  record: { user_id: string; root_id: string; status: string; os_uid: number; path: string | null },
+  protectedPaths: string[],
+): Promise<{ refusal: string } | { warning: "link_untrusted" | null }> {
+  if (record.status !== "active") return { refusal: "mapping_not_active" };
+  if (!record.path) return { refusal: "root_missing" };
+  if (!hasExactRootUseGrant(db, record.user_id, record.root_id)) {
+    return { refusal: "no_root_use_grant" };
+  }
+  let real: string;
+  try {
+    real = await realpath(record.path);
+  } catch {
+    return { refusal: "folder_missing" };
+  }
+  // A link on the way that the root helper would not follow (root and the
+  // person are the trusted owners; slice I14, fix round 2): the home stays as
+  // stored, marked, and every request there is refused by the root helper.
+  // Its real folder must still pass the home checks (not under /tmp, not a
+  // protected path).
+  const walk = resolveTrustedPath(record.path, { trustedUids: [0, record.os_uid] });
+  if (walk.kind === "untrusted_link") {
+    const target = inspectMappedHome(real, record.os_uid, protectedPaths);
+    if (!target.ok) return { refusal: target.reason };
+    const home = inspectMappedHome(record.path, record.os_uid, protectedPaths);
+    return home.ok ? { warning: "link_untrusted" } : { refusal: home.reason };
+  }
+  // The stored path was canonical when it was provisioned; if resolving it
+  // now gives another path, a symbolic link was put somewhere on the way.
+  if (real !== record.path) return { refusal: "symbolic_link_on_path" };
+  const home = inspectMappedHome(record.path, record.os_uid, protectedPaths);
+  return home.ok ? { warning: null } : { refusal: home.reason };
+}
+
+// ── The first-owner (bootstrap) token ─────────────────────────────────────
+// Installer plan slice 2. The token is a secret that makes its holder the
+// owner of the server: it lives only in `<state dir>/bootstrap-token` (0600
+// in the 0700 state folder) and in the memory of the one request that checks
+// it. Nothing here logs it, returns it in an error, or writes it anywhere else.
+
+export const BOOTSTRAP_TOKEN_FILE = "bootstrap-token";
+const DEFAULT_BOOTSTRAP_TOKEN_TTL_MS = 60 * 60 * 1000;
+
+/** The token's lifetime; 0 means "never expires" (as before). A value that
+ * is not a whole number from 0 to 30 days refuses the start
+ * (backend/settings-check.ts) and reads as the one-hour default here, never as
+ * "never expires". */
+export function bootstrapTokenTtlMs(env: FoundationEnv): number {
+  return numberSettingOrDefault(env, "DECKTERM_BOOTSTRAP_TOKEN_TTL_MS");
+}
+
+function bootstrapTokenExpiryMs(mtimeMs: number, env: FoundationEnv): number | null {
+  const ttlMs = bootstrapTokenTtlMs(env);
+  return ttlMs > 0 ? mtimeMs + ttlMs : null;
+}
+
+/** When the token file at `tokenPath` stops working, as an ISO time; null
+ * when there is no regular file there or the lifetime is unlimited. Reads the
+ * file's metadata only, never its content. */
+export async function bootstrapTokenExpiresAt(
+  tokenPath: string,
+  env: FoundationEnv,
+): Promise<string | null> {
+  const info = await lstat(tokenPath).catch(() => null);
+  if (!info || !info.isFile()) return null;
+  const expiresMs = bootstrapTokenExpiryMs(info.mtimeMs, env);
+  return expiresMs === null ? null : new Date(expiresMs).toISOString();
+}
+
+/** Constant-time comparison: both sides are hashed to 32 bytes first, so
+ * neither the time taken nor an early return reveals the expected length. */
+export function bootstrapTokenMatches(given: unknown, expected: string): boolean {
+  const givenText = typeof given === "string" ? given : "";
+  const same = timingSafeEqual(
+    createHash("sha256").update(givenText, "utf8").digest(),
+    createHash("sha256").update(expected, "utf8").digest(),
+  );
+  return same && givenText.length > 0 && expected.length > 0;
+}
+
+/** True once a real first owner exists (the rule the server uses to decide
+ * whether setup is finished). */
+export function foundationHasOwner(db: Database): boolean {
   // The legacy/tunnel era created an implicit `anonymous` admin row without a
   // real bootstrap; it must not make a fresh access-mode deployment look
   // bootstrapped, or no real identity ever receives grants. An `anonymous`
@@ -807,9 +1313,79 @@ async function ensureBootstrapToken({
     )
     .get();
   const adminCount = realUserCount + (anonymousBootstrapMarker ? 1 : 0);
-  const tokenPath = join(stateDir, "bootstrap-token");
+  return adminCount > 0;
+}
 
-  if (adminCount > 0) {
+/** Checks the entry at the token path without following a link. Throws when
+ * it is not a regular file or other accounts can read it; returns null when
+ * there is none. */
+export async function inspectBootstrapTokenFile(tokenPath: string) {
+  const info = await lstat(tokenPath).catch((err: unknown) => {
+    if ((err as { code?: string }).code === "ENOENT") return null;
+    throw err;
+  });
+  if (!info) return null;
+  if (!info.isFile()) {
+    throw new Error(
+      "bootstrap token path is not a regular file (a link or folder is never followed); delete it to regenerate",
+    );
+  }
+  if ((info.mode & 0o077) !== 0) {
+    throw new Error(
+      "bootstrap token file is readable by group or others; fix permissions to 0600 or delete it to regenerate",
+    );
+  }
+  return info;
+}
+
+/** Writes a new token: a new 0600 file in the state folder, renamed over the
+ * token path, so a reader sees the old file or the new one, never half of
+ * one, and a link at the path is replaced, not followed. Refuses a state
+ * folder that other accounts can enter. Returns the token for the one caller
+ * that may show it (scripts/setup-token.ts with --show on a terminal). */
+export async function writeBootstrapTokenFile(stateDir: string): Promise<{
+  tokenPath: string;
+  token: string;
+  writtenAtMs: number;
+}> {
+  const folder = await stat(stateDir);
+  if (!folder.isDirectory() || (folder.mode & 0o077) !== 0) {
+    throw new Error(
+      "DeckTerm state folder must be a real folder with mode 0700 before a bootstrap token is written",
+    );
+  }
+  const tokenPath = join(stateDir, BOOTSTRAP_TOKEN_FILE);
+  const token = crypto.randomUUID().replace(/-/g, "");
+  const tempPath = join(
+    stateDir,
+    `.${BOOTSTRAP_TOKEN_FILE}.${crypto.randomUUID()}.tmp`,
+  );
+  try {
+    await writeFile(tempPath, `${token}\n`, { mode: 0o600, flag: "wx" });
+    await chmod(tempPath, 0o600);
+    await rename(tempPath, tokenPath);
+  } catch (err) {
+    await unlink(tempPath).catch(() => {});
+    throw err;
+  }
+  const written = await lstat(tokenPath);
+  return { tokenPath, token, writtenAtMs: written.mtimeMs };
+}
+
+async function ensureBootstrapToken({
+  db,
+  stateDir,
+  env,
+  now,
+}: {
+  db: Database;
+  stateDir: string;
+  env: FoundationEnv;
+  now: Date;
+}): Promise<FoundationBootstrapStatus> {
+  const tokenPath = join(stateDir, BOOTSTRAP_TOKEN_FILE);
+
+  if (foundationHasOwner(db)) {
     return {
       bootstrapped: true,
       mode: "complete",
@@ -820,6 +1396,10 @@ async function ensureBootstrapToken({
 
   const expectedEmail = env.DECKTERM_BOOTSTRAP_ADMIN_EMAIL || null;
   if (expectedEmail) {
+    // This server takes no token: remove one left over from token mode, so an
+    // unused secret does not stay on disk and scripts/setup-token.ts can tell
+    // that a running server is not in token mode (unlink never follows a link).
+    await unlink(tokenPath).catch(() => {});
     return {
       bootstrapped: false,
       mode: "env_admin",
@@ -828,22 +1408,15 @@ async function ensureBootstrapToken({
     };
   }
 
-  try {
-    const tokenStat = await stat(tokenPath);
-    if ((tokenStat.mode & 0o077) !== 0) {
-      throw new Error(
-        "bootstrap token file is readable by group or others; fix permissions to 0600 or delete it to regenerate",
-      );
-    }
-  } catch (err: unknown) {
-    const code = (err as { code?: string }).code;
-    if (code === "ENOENT") {
-      const token = crypto.randomUUID().replace(/-/g, "");
-      await writeFile(tokenPath, `${token}\n`, { mode: 0o600, flag: "wx" });
-      await chmod(tokenPath, 0o600);
-    } else {
-      throw err;
-    }
+  // No owner yet: a missing or expired token is replaced (the old value stops
+  // working because the file is replaced); a link, a folder or a file other
+  // accounts can read is refused as before, never repaired silently.
+  const tokenStat = await inspectBootstrapTokenFile(tokenPath);
+  const expiresMs = tokenStat
+    ? bootstrapTokenExpiryMs(tokenStat.mtimeMs, env)
+    : null;
+  if (!tokenStat || (expiresMs !== null && now.getTime() > expiresMs)) {
+    await writeBootstrapTokenFile(stateDir);
   }
 
   return {
@@ -866,7 +1439,18 @@ export async function initializeFoundationState({
   migrateFoundationDb(db);
 
   const roots = await importProjectRoots({ db, allowedFileRoots, env, now });
-  const bootstrap = await ensureBootstrapToken({ db, stateDir, env });
+  if (env.DECKTERM_OS_ISOLATION === "1") {
+    roots.push(
+      ...(await loadMappedHomeRoots({
+        db,
+        stateDir,
+        env,
+        now,
+        loadedIds: new Set(roots.map((root) => root.id)),
+      })),
+    );
+  }
+  const bootstrap = await ensureBootstrapToken({ db, stateDir, env, now });
 
   return { db, bootstrap, roots };
 }
@@ -1005,6 +1589,14 @@ export function upsertPushSubscription(
   return { ok: true, id };
 }
 
+/** Every user that has at least one push subscription (any device). */
+export function listPushSubscriptionUserIds(db: Database): string[] {
+  const rows = db
+    .query("SELECT DISTINCT user_id FROM push_subscriptions ORDER BY user_id")
+    .all() as Array<{ user_id: string }>;
+  return rows.map((row) => row.user_id);
+}
+
 export function listPushSubscriptionsForUser(
   db: Database,
   userId: string,
@@ -1132,6 +1724,22 @@ export function clearAgentSession(db: Database, terminalId: string): boolean {
   const result = db
     .query("DELETE FROM terminal_agent_sessions WHERE terminal_id = ?")
     .run(terminalId);
+  return result.changes > 0;
+}
+
+// S12b: the agent-done gate saw `agentName`'s process end in this terminal.
+// Clears the record only when it names that agent: a verdict about one agent
+// never removes another agent's record.
+export function clearAgentSessionOf(
+  db: Database,
+  terminalId: string,
+  agentName: string,
+): boolean {
+  const result = db
+    .query(
+      "DELETE FROM terminal_agent_sessions WHERE terminal_id = ? AND agent_name = ?",
+    )
+    .run(terminalId, agentName);
   return result.changes > 0;
 }
 
@@ -1813,12 +2421,50 @@ export class IdentityConflictError extends Error {
   }
 }
 
+/** An identity DeckTerm refuses to store (company sign-in, design 6.1): an
+ * "oidc" identity whose issuer is not the configured one or whose subject is
+ * not "oid:" + a lower-case GUID. */
+export class InvalidIdentityError extends Error {
+  constructor(message = "invalid identity") {
+    super(message);
+    this.name = "InvalidIdentityError";
+  }
+}
+
+/**
+ * The company sign-in issuer this server is configured with (design 6.2), or
+ * "" when company sign-in is not requested. The start-up check refuses any
+ * DECKTERM_OIDC_ISSUER that is not exactly the single-tenant issuer, so a
+ * running server compares against the validated value.
+ */
+function configuredOidcIssuer(env: FoundationEnv): string {
+  return oidcSignInRequested(env) ? (env.DECKTERM_OIDC_ISSUER ?? "") : "";
+}
+
+/** True when the triple is an "oidc" identity this server may store or look
+ * up: the configured issuer character for character, and an oid: subject. */
+function isAcceptedOidcTriple(
+  triple: { issuer: string; subject: string },
+  env: FoundationEnv,
+): boolean {
+  const issuer = configuredOidcIssuer(env);
+  return (
+    issuer !== "" &&
+    triple.issuer === issuer &&
+    isOidcObjectIdSubject(triple.subject)
+  );
+}
+
 /**
  * Invite a new user by canonical identity in one transaction. Throws
  * IdentityConflictError (leaving no orphan user row) if the (provider,
  * issuer, subject) triple already exists — collisions never merge rows.
  * Inviting as 'admin' sets multiuser_reviewed_at at creation time: the owner
  * explicitly chose the role, so it does not need a later §1.6 review.
+ * Provider 'oidc' (company sign-in, design 6.3) is accepted only with the
+ * configured issuer and an "oid:<lower-case GUID>" subject; anything else
+ * throws InvalidIdentityError before any row is written. The e-mail is
+ * display only.
  */
 export function createInvitedUser(
   db: Database,
@@ -1831,9 +2477,16 @@ export function createInvitedUser(
     role: "admin" | "member";
     now?: Date;
   },
+  env: FoundationEnv = process.env,
 ): { user: FoundationUser; identityId: string } {
   const now = opts.now || new Date();
   const timestamp = isoDate(now);
+
+  if (opts.provider === "oidc" && !isAcceptedOidcTriple(opts, env)) {
+    throw new InvalidIdentityError(
+      "an oidc identity needs the configured issuer and an oid:<object id> subject",
+    );
+  }
 
   const existing = db
     .query(
@@ -2162,6 +2815,161 @@ export function deleteOsMapping(db: Database, userId: string): void {
 }
 
 /**
+ * The mapping's version: its `updated_at` exactly as stored. Every create,
+ * suspend and reactivate changes it, so a binding that recorded it shows
+ * whether the mapping is still the one a terminal was started under.
+ */
+export function getOsMappingVersion(
+  db: Database,
+  userId: string,
+): string | null {
+  const row = db
+    .query("SELECT updated_at FROM user_os_mappings WHERE user_id = ?")
+    .get(userId) as { updated_at: string } | null;
+  return row?.updated_at ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// Brokered session bindings (isolation plan slice I6, design 5.1). Written
+// once when a brokered terminal is created; read by start-up adoption
+// (slice I7), which adopts a session only when the person, the mapping (with
+// its version), the account and the exact tmux session (name and tmux's own
+// creation time) still match.
+// ---------------------------------------------------------------------------
+
+export type BrokeredSessionBinding = {
+  terminalId: string;
+  userId: string;
+  osUsername: string;
+  osUid: number;
+  osGid: number;
+  /** `user_os_mappings.updated_at` when the terminal was made, as stored. */
+  mappingUpdatedAt: string;
+  tmuxSessionName: string;
+  /** tmux `#{session_created}` (seconds since 1970) of that session. */
+  tmuxSessionCreated: number;
+  /** The protocol the start-up handshake read; null when it did not run. */
+  brokerProtocol: number | null;
+  createdAt: string;
+};
+
+/**
+ * Write the binding of a brokered terminal. One statement, so every guard is
+ * checked at the moment of writing: the session row is active, brokered,
+ * belongs to `userId` and runs under `osUid`; the person is not disabled;
+ * the mapping is active, names the same account, uid and gid, and still has
+ * the version `mappingUpdatedAt` the caller read before the spawn. Returns
+ * false (nothing written) when a guard fails or the creation time is not a
+ * positive whole number of seconds that is not in the future. A second write
+ * for the same terminal replaces nothing: the primary key makes it throw.
+ */
+export function recordBrokeredSessionBinding(
+  db: Database,
+  input: {
+    terminalId: string;
+    userId: string;
+    osUsername: string;
+    osUid: number;
+    osGid: number;
+    mappingUpdatedAt: string;
+    tmuxSessionName: string;
+    tmuxSessionCreated: number;
+    brokerProtocol: number | null;
+    now?: Date;
+  },
+): boolean {
+  const now = input.now || new Date();
+  const created = input.tmuxSessionCreated;
+  if (
+    !Number.isSafeInteger(created) ||
+    created < 1 ||
+    created > Math.floor(now.getTime() / 1000)
+  ) {
+    return false;
+  }
+  const result = db
+    .query(
+      `INSERT INTO brokered_session_bindings
+         (terminal_id, user_id, os_username, os_uid, os_gid, mapping_updated_at,
+          tmux_session_name, tmux_session_created, broker_protocol, created_at)
+       SELECT s.id, m.user_id, m.os_username, m.os_uid, m.os_gid, m.updated_at,
+              ?, ?, ?, ?
+         FROM terminal_sessions s
+         JOIN user_os_mappings m ON m.user_id = s.actor_user_id
+         JOIN users u ON u.id = m.user_id
+        WHERE s.id = ?
+          AND s.status = 'active'
+          AND s.exec_kind = 'brokered'
+          AND s.os_uid = m.os_uid
+          AND u.disabled = 0
+          AND m.user_id = ?
+          AND m.status = 'active'
+          AND m.os_username = ?
+          AND m.os_uid = ?
+          AND m.os_gid = ?
+          AND m.updated_at = ?`,
+    )
+    .run(
+      input.tmuxSessionName,
+      created,
+      input.brokerProtocol,
+      isoDate(now),
+      input.terminalId,
+      input.userId,
+      input.osUsername,
+      input.osUid,
+      input.osGid,
+      input.mappingUpdatedAt,
+    );
+  return result.changes === 1;
+}
+
+/**
+ * The binding of an ACTIVE session row, or null. The binding of an ended row
+ * stays in the table until the retention sweep deletes it with the row, but
+ * it is never returned here, so nothing reads it as a live session.
+ */
+export function getBrokeredSessionBinding(
+  db: Database,
+  terminalId: string,
+): BrokeredSessionBinding | null {
+  const row = db
+    .query(
+      `SELECT b.terminal_id, b.user_id, b.os_username, b.os_uid, b.os_gid,
+              b.mapping_updated_at, b.tmux_session_name, b.tmux_session_created,
+              b.broker_protocol, b.created_at
+         FROM brokered_session_bindings b
+         JOIN terminal_sessions s ON s.id = b.terminal_id
+        WHERE b.terminal_id = ? AND s.status = 'active'`,
+    )
+    .get(terminalId) as {
+    terminal_id: string;
+    user_id: string;
+    os_username: string;
+    os_uid: number;
+    os_gid: number;
+    mapping_updated_at: string;
+    tmux_session_name: string;
+    tmux_session_created: number;
+    broker_protocol: number | null;
+    created_at: string;
+  } | null;
+  if (!row) return null;
+  return {
+    terminalId: row.terminal_id,
+    userId: row.user_id,
+    osUsername: row.os_username,
+    osUid: row.os_uid,
+    osGid: row.os_gid,
+    mappingUpdatedAt: row.mapping_updated_at,
+    tmuxSessionName: row.tmux_session_name,
+    tmuxSessionCreated: row.tmux_session_created,
+    brokerProtocol: row.broker_protocol,
+    createdAt: row.created_at,
+  };
+}
+
+/**
  * Record an isolation-mode denial in the persisted aggregation counter (§4.3,
  * Codex #11 / inv 14) and return the new cumulative count. Callers use the
  * count to decide whether to ALSO write a full audit row (e.g. first hit + every
@@ -2391,8 +3199,14 @@ export function listWildcardGrantPrincipals(db: Database): Array<{
  *    than ever merging two identity rows.
  * 3. If no identity row exists at all, fall back to a grandfathered
  *    `users.id === actor.id` row (pre-B3 single-tenant installs) and lazily
- *    synthesize the identity row for it.
+ *    synthesize the identity row for it. A user row that holds an 'oidc'
+ *    identity is never reached this way (company sign-in, design 6.1).
  * 4. Otherwise the actor is unknown: returns null.
+ *
+ * An 'oidc' actor (company sign-in, design 6.1) uses step 1 only, and only
+ * when its issuer is the configured issuer character for character and its
+ * subject is "oid:<lower-case GUID>": no issuer-less row, no users.id
+ * fallback, no e-mail, and nothing is written.
  */
 export function resolveUserForActor(
   db: Database,
@@ -2403,6 +3217,21 @@ export function resolveUserForActor(
   identity: Omit<FoundationIdentity, "email"> & { email?: string | null };
 } | null {
   const triple = actorIdentityTriple(actor, env);
+
+  if (actor.source === "oidc") {
+    if (!isAcceptedOidcTriple(triple, env)) return null;
+    const row = db
+      .query(
+        `SELECT id, provider, issuer, provider_subject, user_id, email
+         FROM auth_identities
+         WHERE provider = 'oidc' AND issuer = ? AND provider_subject = ?`,
+      )
+      .get(triple.issuer, triple.subject) as IdentityRowRaw | null;
+    if (!row) return null;
+    const user = getFoundationUserById(db, row.user_id);
+    if (!user) return null;
+    return { user, identity: mapIdentityRow(row) };
+  }
 
   const exact = db
     .query(
@@ -2518,7 +3347,11 @@ export function resolveUserForActor(
   // check is needed here — the exact-triple lookup above already established
   // no row holds this triple.
   const userRow = db
-    .query("SELECT id FROM users WHERE id = ?")
+    .query(
+      `SELECT id FROM users WHERE id = ?
+         AND NOT EXISTS (SELECT 1 FROM auth_identities
+           WHERE user_id = users.id AND provider = 'oidc')`,
+    )
     .get(actor.id) as { id: string } | null;
   if (userRow) {
     const identityId = createId("ident");
@@ -2554,6 +3387,274 @@ export function resolveUserForActor(
   return null;
 }
 
+/**
+ * Whether the identities recorded for this user id resolve to exactly this
+ * user, read from the database alone, for a decision made without a request
+ * (an operator alert). False, failing closed, when:
+ * - there is no such user row;
+ * - one of its sign-in keys (provider, subject), under any issuer, is also
+ *   held by another user: resolveUserForActor refuses the exact-triple /
+ *   grandfathered pair with IdentityConflictError, and any other sharing is
+ *   at best ambiguous;
+ * - another user's identity has this user's id as its subject: a sign-in
+ *   whose actor id is this user id resolves to that other user, never here
+ *   (the users.id fallback applies only when no identity row exists);
+ * - the database cannot be read.
+ * The remaining IdentityConflictError cases are races between two writers,
+ * not a stored state.
+ */
+export function userIdentitiesResolveToUser(
+  db: Database,
+  userId: string,
+): boolean {
+  try {
+    if (!db.query("SELECT 1 FROM users WHERE id = ?").get(userId)) return false;
+    const shared = db
+      .query(
+        `SELECT 1 FROM auth_identities mine
+         JOIN auth_identities other
+           ON other.provider = mine.provider
+          AND other.provider_subject = mine.provider_subject
+          AND other.user_id != mine.user_id
+         WHERE mine.user_id = ?
+         LIMIT 1`,
+      )
+      .get(userId);
+    if (shared) return false;
+    const shadowed = db
+      .query(
+        `SELECT 1 FROM auth_identities
+         WHERE provider_subject = ? AND user_id != ?
+         LIMIT 1`,
+      )
+      .get(userId, userId);
+    return !shadowed;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Company sign-in bootstrap input (design 5.3, 6.3): the person's issuer and
+ * "oid:<object id>" subject, the row id of the one server-verified
+ * pre-bootstrap session the request came through, and the current
+ * configuration fingerprint. Slice O5 takes the first three from the session
+ * its getCurrentActor looked up (actor.issuer, actor.subject,
+ * actor.sessionId) and the fingerprint from the server's validated OIDC
+ * configuration (oidcSignInConfig.fingerprint).
+ */
+export type OidcBootstrapIdentity = {
+  issuer: string;
+  subject: string;
+  sessionId: string;
+  fingerprint: string;
+};
+
+const CONFIG_FINGERPRINT = /^[0-9a-f]{64}$/;
+
+/** That one session row is still a live pre-bootstrap session of this
+ * person at `now` (slice O3: same id, no user yet, not revoked, the same
+ * identity, the current configuration fingerprint, before its absolute and
+ * idle expiry). Another live session of the same person does not count. */
+function isLiveBootstrapSession(
+  db: Database,
+  identity: OidcBootstrapIdentity,
+  now: Date,
+): boolean {
+  if (
+    typeof identity.sessionId !== "string" ||
+    identity.sessionId === "" ||
+    typeof identity.fingerprint !== "string" ||
+    !CONFIG_FINGERPRINT.test(identity.fingerprint)
+  ) {
+    return false;
+  }
+  const nowMs = now.getTime();
+  return Boolean(
+    db
+      .query(
+        `SELECT 1 FROM auth_sessions
+         WHERE id = ? AND user_id IS NULL AND revoked_at IS NULL
+           AND provider = 'oidc' AND issuer = ? AND subject = ?
+           AND config_fingerprint = ?
+           AND expires_at > ? AND idle_expires_at > ?`,
+      )
+      .get(
+        identity.sessionId,
+        identity.issuer,
+        identity.subject,
+        identity.fingerprint,
+        nowMs,
+        nowMs,
+      ),
+  );
+}
+
+/** Company sign-in bootstrap refusals checked before the token is read
+ * (design 6.3): never by e-mail, only a signed-in person with the configured
+ * issuer and an oid: subject, coming through one live pre-bootstrap session
+ * of the current configuration (a missing session id or fingerprint is a
+ * refusal). */
+function refuseOidcBootstrap(
+  state: FoundationState,
+  identity: OidcBootstrapIdentity | null | undefined,
+  env: FoundationEnv,
+  now: Date,
+): { ok: false; status: 400 | 403; error: string } | null {
+  if (
+    state.bootstrap.mode === "env_admin" ||
+    (env.DECKTERM_BOOTSTRAP_ADMIN_EMAIL ?? "").trim() !== ""
+  ) {
+    return {
+      ok: false,
+      status: 403,
+      error: "Bootstrap by e-mail address is refused with company sign-in",
+    };
+  }
+  if (!identity) {
+    return {
+      ok: false,
+      status: 403,
+      error: "Sign in with the company account before bootstrapping",
+    };
+  }
+  if (!isAcceptedOidcTriple(identity, env)) {
+    return { ok: false, status: 400, error: "Invalid company sign-in identity" };
+  }
+  if (!isLiveBootstrapSession(state.db, identity, now)) {
+    return {
+      ok: false,
+      status: 403,
+      error: "No sign-in in progress for this person",
+    };
+  }
+  return null;
+}
+
+/**
+ * The company sign-in owner (design 5.3, 6.3), after the token was checked
+ * and used up. One immediate transaction reads the clock again (the token
+ * work took time), re-checks that there is still no owner and that the very
+ * session the request came through is still a live pre-bootstrap session of
+ * the current configuration at that moment, writes the
+ * owner with a new opaque user_<hex> id and the full ('oidc', issuer,
+ * 'oid:<object id>') identity, and revokes every pre-bootstrap session: the
+ * person's own with reason "rotated" (slice O5 gives them a fresh session as
+ * the owner) and everybody else's with reason "bootstrap_complete", so nobody
+ * who was signing in at that moment stays half-signed-in.
+ */
+function finishOidcBootstrap({
+  state,
+  identity,
+  email,
+  bootstrapMode,
+  clock,
+}: {
+  state: FoundationState;
+  identity: OidcBootstrapIdentity;
+  email: string;
+  bootstrapMode: FoundationBootstrapStatus["mode"];
+  clock: () => Date;
+}):
+  | { ok: true; user: { id: string; email: string } }
+  | { ok: false; status: 403 | 409; error: string; reason?: "token_used_up" } {
+  const db = state.db;
+  const displayEmail = email || null;
+  const rotated: AuthSessionRevokeReason = "rotated";
+  const endedByBootstrap: AuthSessionRevokeReason = "bootstrap_complete";
+  const run = db.transaction(():
+    | { ok: true; user: { id: string; email: string } }
+    | { ok: false; status: 403 | 409; error: string; reason?: "token_used_up" } => {
+    // The time at this moment, inside the write lock, not at the request's
+    // start: the session may have ended while the token was read.
+    const now = clock();
+    const timestamp = isoDate(now);
+    const nowMs = now.getTime();
+    if (foundationHasOwner(db)) {
+      return { ok: false, status: 409, error: "Bootstrap already complete" };
+    }
+    if (!isLiveBootstrapSession(db, identity, now)) {
+      // The token was checked and deleted before this transaction, so it is
+      // used up although no owner is made (slice O9): the reason lets the
+      // sign-in page say so instead of "the token is not right".
+      return {
+        ok: false,
+        status: 403,
+        error: "No sign-in in progress for this person",
+        reason: "token_used_up",
+      };
+    }
+    const taken = db
+      .query(
+        `SELECT 1 FROM auth_identities
+         WHERE provider = 'oidc' AND issuer = ? AND provider_subject = ?`,
+      )
+      .get(identity.issuer, identity.subject);
+    if (taken) {
+      return { ok: false, status: 409, error: "Identity already exists" };
+    }
+    const userId = generateUserId();
+    db.query(
+      `INSERT INTO users (id, email, display_name, role, created_at, updated_at)
+       VALUES (?, ?, ?, 'owner', ?, ?)`,
+    ).run(userId, displayEmail, displayEmail, timestamp, timestamp);
+    db.query(
+      `INSERT INTO auth_identities
+        (id, provider, issuer, provider_subject, user_id, email, created_at, updated_at)
+       VALUES (?, 'oidc', ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      createId("ident"),
+      identity.issuer,
+      identity.subject,
+      userId,
+      displayEmail,
+      timestamp,
+      timestamp,
+    );
+    const ownSessions = db
+      .query(
+        `UPDATE auth_sessions SET revoked_at = ?, revoke_reason = ?
+         WHERE user_id IS NULL AND revoked_at IS NULL
+           AND provider = 'oidc' AND issuer = ? AND subject = ?`,
+      )
+      .run(nowMs, rotated, identity.issuer, identity.subject).changes;
+    const otherSessions = db
+      .query(
+        `UPDATE auth_sessions SET revoked_at = ?, revoke_reason = ?
+         WHERE user_id IS NULL AND revoked_at IS NULL`,
+      )
+      .run(nowMs, endedByBootstrap).changes;
+    writeAuditEvent(db, {
+      actorUserId: userId,
+      action: "bootstrap.admin.create",
+      resourceType: "server",
+      resourceId: "*",
+      decision: "allow",
+      reason: bootstrapMode,
+      data: {
+        email: displayEmail,
+        provider: "oidc",
+        issuer: identity.issuer,
+        subject: identity.subject,
+        ownSessionsRotated: ownSessions,
+        otherSessionsRevoked: otherSessions,
+      },
+      now,
+    });
+    return { ok: true, user: { id: userId, email } };
+  });
+  const result = run.immediate();
+  if (result.ok) {
+    state.bootstrap = {
+      bootstrapped: true,
+      mode: "complete",
+      tokenPath: null,
+      expectedEmail: null,
+    };
+  }
+  return result;
+}
+
 export async function bootstrapFirstAdmin({
   state,
   stateDir,
@@ -2561,8 +3662,10 @@ export async function bootstrapFirstAdmin({
   actorEmail,
   token,
   authIdentity,
+  oidcIdentity,
   env = process.env,
   now = new Date(),
+  clock = () => new Date(),
 }: {
   state: FoundationState;
   stateDir: string;
@@ -2573,15 +3676,35 @@ export async function bootstrapFirstAdmin({
     provider: string;
     providerSubject: string;
   } | null;
+  /** Company sign-in (design 6.3): the signed-in person's identity, the
+   * row id of their pre-bootstrap session and the current configuration
+   * fingerprint (see OidcBootstrapIdentity). */
+  oidcIdentity?: OidcBootstrapIdentity | null;
   env?: FoundationEnv;
+  /** The time at entry: the first checks and the token expiry use it. */
   now?: Date;
+  /** Read again inside the company sign-in write transaction (tests pass a
+   * clock that moves). */
+  clock?: () => Date;
 }): Promise<
   | { ok: true; user: { id: string; email: string } }
-  | { ok: false; status: 400 | 403 | 410; error: string }
+  | { ok: false; status: 400 | 403 | 409 | 410; error: string; reason?: "token_used_up" }
 > {
   const bootstrapMode = state.bootstrap.mode;
+  // Company sign-in (design 5.3, 6.3; slice O4): when it is requested, the
+  // only way to the owner role is the setup token plus a signed-in person
+  // who has a pre-bootstrap session. Checked before the token is read, so a
+  // refused attempt never uses the token up.
+  const oidcPath = Boolean(oidcIdentity) || oidcSignInRequested(env);
   if (state.bootstrap.bootstrapped) {
+    if (oidcPath) {
+      return { ok: false, status: 409, error: "Bootstrap already complete" };
+    }
     return { ok: true, user: { id: actorUserId, email: actorEmail } };
+  }
+  if (oidcPath) {
+    const refusal = refuseOidcBootstrap(state, oidcIdentity, env, now);
+    if (refusal) return refusal;
   }
 
   if (state.bootstrap.mode === "env_admin") {
@@ -2595,30 +3718,77 @@ export async function bootstrapFirstAdmin({
     }
   } else {
     const tokenPath =
-      state.bootstrap.tokenPath || join(stateDir, "bootstrap-token");
-    const tokenStat = await stat(tokenPath).catch(() => null);
-    if (!tokenStat) {
+      state.bootstrap.tokenPath || join(stateDir, BOOTSTRAP_TOKEN_FILE);
+    // Read the file the server or scripts/setup-token.ts wrote last (it may
+    // have been replaced since start-up), never through a link: lstat first
+    // (so a FIFO or folder is not opened), then O_NOFOLLOW and the checks on
+    // the opened file itself.
+    const entry = await lstat(tokenPath).catch(() => null);
+    if (!entry) {
       return { ok: false, status: 410, error: "Bootstrap token not found" };
     }
-    if ((tokenStat.mode & 0o077) !== 0) {
+    if (!entry.isFile()) {
       return {
         ok: false,
         status: 403,
-        error: "Bootstrap token file is readable by group or others",
+        error: "Bootstrap token path is not a regular file",
       };
     }
-    const ttlMs = Number.parseInt(
-      env.DECKTERM_BOOTSTRAP_TOKEN_TTL_MS || String(60 * 60 * 1000),
-      10,
-    );
-    if (ttlMs > 0 && now.getTime() - tokenStat.mtimeMs > ttlMs) {
-      return { ok: false, status: 410, error: "Bootstrap token expired" };
+    const handle = await open(
+      tokenPath,
+      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+    ).catch(() => null);
+    if (!handle) {
+      return { ok: false, status: 410, error: "Bootstrap token not found" };
     }
-    const expectedToken = (await readFile(tokenPath, "utf8")).trim();
-    if (!token || token !== expectedToken) {
+    let expectedToken: string;
+    let readFile: { dev: number; ino: number };
+    try {
+      const tokenStat = await handle.stat();
+      readFile = { dev: tokenStat.dev, ino: tokenStat.ino };
+      if (!tokenStat.isFile()) {
+        return {
+          ok: false,
+          status: 403,
+          error: "Bootstrap token path is not a regular file",
+        };
+      }
+      if ((tokenStat.mode & 0o077) !== 0) {
+        return {
+          ok: false,
+          status: 403,
+          error: "Bootstrap token file is readable by group or others",
+        };
+      }
+      const expiresMs = bootstrapTokenExpiryMs(tokenStat.mtimeMs, env);
+      if (expiresMs !== null && now.getTime() > expiresMs) {
+        return { ok: false, status: 410, error: "Bootstrap token expired" };
+      }
+      expectedToken = (await handle.readFile("utf8")).trim();
+    } finally {
+      await handle.close();
+    }
+    if (!bootstrapTokenMatches(token, expectedToken)) {
       return { ok: false, status: 403, error: "Invalid bootstrap token" };
     }
+    // The file may have been replaced while this request read it (a renewal
+    // by scripts/setup-token.ts). The value just checked is then the previous
+    // token, which no longer works, and the new file must not be used up.
+    const current = await lstat(tokenPath).catch(() => null);
+    if (!current || current.dev !== readFile.dev || current.ino !== readFile.ino) {
+      return { ok: false, status: 410, error: "Bootstrap token expired" };
+    }
     await unlink(tokenPath).catch(() => {});
+  }
+
+  if (oidcPath && oidcIdentity) {
+    return finishOidcBootstrap({
+      state,
+      identity: oidcIdentity,
+      email: actorEmail,
+      bootstrapMode,
+      clock,
+    });
   }
 
   const timestamp = isoDate(now);

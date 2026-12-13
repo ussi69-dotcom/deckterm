@@ -1,8 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -179,5 +181,50 @@ test.skipIf(!TMUX_AVAILABLE)(
     const expected = join(pipeDir, `${sessionName}.log`);
     expect(attached.pipePath).toBe(expected);
     expect(await waitFor(() => existsSync(expected))).toBe(true);
+  },
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a create whose pipe question fails ends the session it has just made",
+  async () => {
+    // The real tmux behind a wrapper that fails only the pipe question
+    // (display-message ... #{pane_pipe} ...) and writes every call down.
+    const { socketPath, pipeDir } = freshDirs();
+    const dir = join(socketPath, "..");
+    const bin = join(dir, "bin");
+    const calls = join(dir, "calls");
+    mkdirSync(bin);
+    writeFileSync(calls, "");
+    writeFileSync(
+      join(bin, "tmux"),
+      `#!/bin/sh\necho "$*" >> '${calls}'\ncase "$*" in\n  *pane_pipe*) exit 1 ;;\nesac\nexec '${Bun.which("tmux")}' "$@"\n`,
+    );
+    chmodSync(join(bin, "tmux"), 0o755);
+    const backend = new TmuxTerminalBackend({
+      namespace: "hyg",
+      socketPath,
+      pipeDir,
+      shellCommandResolver: async () => ["/bin/sh", "-c", "sleep 30"],
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` },
+    });
+    // A second session keeps the server alive, so "no such session" below is
+    // about this session and not about a server that went away.
+    tmux(socketPath, ["new-session", "-d", "-s", "keeper", "sleep 30"]);
+
+    await expect(
+      backend.createSession("c1", tmpdir(), 80, 24, "owner", "owner@example.test"),
+    ).rejects.toThrow("tmux did not report the pipe state");
+
+    const said = readFileSync(calls, "utf8").split("\n");
+    const made = said.findIndex((line) => line.includes("new-session"));
+    const asked = said.findIndex((line) => line.includes("pane_pipe"));
+    const ended = said.findIndex((line) => line.includes("kill-session"));
+    expect(made).toBeGreaterThanOrEqual(0);
+    expect(asked).toBeGreaterThan(made);
+    expect(ended).toBeGreaterThan(asked);
+    expect(said.some((line) => line.includes("pipe-pane"))).toBe(false);
+    // Nothing is left running without a row.
+    const left = new TextDecoder().decode(tmux(socketPath, ["list-sessions", "-F", "#{session_name}"]).stdout);
+    expect(left.split("\n").filter(Boolean)).toEqual(["keeper"]);
   },
 );

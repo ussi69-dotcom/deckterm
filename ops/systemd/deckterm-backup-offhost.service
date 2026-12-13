@@ -1,0 +1,20 @@
+[Unit]
+Description=Copy the newest DeckTerm production backup to another host and verify it there
+Documentation=file:///home/deploy/apps/deckterm/prod/current/docs/upgrade-and-backup-runbook.md
+Wants=network-online.target
+After=network-online.target
+# Started by deckterm-backup.service (OnSuccess=) after each verified local backup.
+# The destination is host-specific and never in the repository: set
+# DECKTERM_OFFHOST_TARGET=host:folder in deckterm-backup-offhost.service.d/target.conf.
+
+[Service]
+Type=oneshot
+UMask=0077
+Environment=DECKTERM_STATE_DIR=/home/deploy/.deckterm
+Environment=DECKTERM_OFFHOST_KEEP=7
+Environment=DECKTERM_RESTORE_TOOL=/home/deploy/apps/deckterm/prod/current/scripts/restore-state.ts
+# Installed copy of scripts/backup-offhost.sh (outside the release, so it does not
+# depend on a promotion): install -m 700 scripts/backup-offhost.sh ~/.local/bin/deckterm-backup-offhost
+ExecStart=/home/deploy/.local/bin/deckterm-backup-offhost
+TimeoutStartSec=15min
+NoNewPrivileges=true

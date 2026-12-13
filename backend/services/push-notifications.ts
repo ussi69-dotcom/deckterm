@@ -130,6 +130,14 @@ function compactHash(value: string): string {
   return createHash("sha256").update(value).digest("base64url").slice(0, 24);
 }
 
+type PushDispatchResult = {
+  configured: boolean;
+  attempted: number;
+  delivered: number;
+  staleRemoved: number;
+  failed: number;
+};
+
 export async function dispatchCompletionPush({
   db,
   config,
@@ -146,13 +154,99 @@ export async function dispatchCompletionPush({
   kind: "agent" | "command" | "input";
   now?: number;
   send?: PushSender;
-}): Promise<{
-  configured: boolean;
-  attempted: number;
-  delivered: number;
-  staleRemoved: number;
-  failed: number;
-}> {
+}): Promise<PushDispatchResult> {
+  const payload = JSON.stringify({
+    title: "DeckTerm",
+    // Generic text only: terminal/agent output never leaves the host in a
+    // push payload.
+    body:
+      kind === "input"
+        ? "Agent needs your input"
+        : kind === "agent"
+          ? "Agent turn finished"
+          : "Command finished",
+    tag: `deckterm-${compactHash(terminalId)}`,
+    // Deep link to the session. The payload is encrypted end to end; the
+    // topic header the push service can read stays a hash.
+    data: { url: `/?session=${encodeURIComponent(terminalId)}` },
+    silent: false,
+  });
+
+  return sendPushToUser({
+    db,
+    config,
+    userId,
+    payload,
+    topic: compactHash(terminalId),
+    now,
+    send,
+  });
+}
+
+/**
+ * An operator session (outside DeckTerm) is waiting for an answer. Its name
+ * is the owner's own label, not screen output, so it may be named here; the
+ * tag and the topic header the push service can read stay hashes.
+ */
+export function buildOperatorBlockedPushPayload(
+  operatorName: string,
+  url: string,
+): string {
+  return JSON.stringify({
+    title: "DeckTerm",
+    body: `Operator ${operatorName} needs your input`,
+    tag: `deckterm-operator-${compactHash(operatorName)}`,
+    data: { url },
+    silent: false,
+  });
+}
+
+export async function dispatchOperatorBlockedPush({
+  db,
+  config,
+  userId,
+  operatorName,
+  url,
+  now = Date.now(),
+  send = webPush.sendNotification,
+}: {
+  db: Database;
+  config: WebPushConfig | null;
+  userId: string;
+  operatorName: string;
+  /** Same-origin deep link: the user's attached view, else the app. */
+  url: string;
+  now?: number;
+  send?: PushSender;
+}): Promise<PushDispatchResult> {
+  return sendPushToUser({
+    db,
+    config,
+    userId,
+    payload: buildOperatorBlockedPushPayload(operatorName, url),
+    topic: compactHash(`operator:${operatorName}`),
+    now,
+    send,
+  });
+}
+
+async function sendPushToUser({
+  db,
+  config,
+  userId,
+  payload,
+  topic,
+  now,
+  send,
+}: {
+  db: Database;
+  config: WebPushConfig | null;
+  userId: string;
+  payload: string;
+  topic: string;
+  now: number;
+  send: PushSender;
+}): Promise<PushDispatchResult> {
   if (!config) {
     return {
       configured: false,
@@ -171,22 +265,6 @@ export async function dispatchCompletionPush({
     staleRemoved: 0,
     failed: 0,
   };
-  const payload = JSON.stringify({
-    title: "DeckTerm",
-    // Generic text only: terminal/agent output never leaves the host in a
-    // push payload.
-    body:
-      kind === "input"
-        ? "Agent needs your input"
-        : kind === "agent"
-          ? "Agent turn finished"
-          : "Command finished",
-    tag: `deckterm-${compactHash(terminalId)}`,
-    // Deep link to the session. The payload is encrypted end to end; the
-    // topic header the push service can read stays a hash.
-    data: { url: `/?session=${encodeURIComponent(terminalId)}` },
-    silent: false,
-  });
 
   await Promise.all(
     subscriptions.map(async (subscription) => {
@@ -213,7 +291,7 @@ export async function dispatchCompletionPush({
           {
             TTL: 300,
             urgency: "high",
-            topic: compactHash(terminalId),
+            topic,
             timeout: 10_000,
             vapidDetails: config,
           },

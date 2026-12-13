@@ -1,0 +1,311 @@
+// Terminal output is untrusted (audit 2026-12-11, row S12): what a program
+// prints may change what DeckTerm shows, never what DeckTerm does. These
+// tests print crafted bytes from a real terminal of a real server and check
+// that the server does not act on them by itself.
+//
+// A real server in a child process (raw backend, no tmux), as in
+// catalog-signal.test.ts, so this file's process holds no foundation state.
+// Its shell is a stand-in: a /bin/sh script that, when its start folder holds
+// a `.play` script, runs it and then copies whatever is typed into it to
+// `.typed` in that folder (so a test sees any input DeckTerm sends). Nothing here
+// can start a real agent; a process whose argument line ends in "claude"
+// stands in for one.
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+let dir = "";
+let child: ReturnType<typeof Bun.spawn> | null = null;
+let base = "";
+const headers = () => ({
+  "X-DeckTerm-Request": "1",
+  "Content-Type": "application/json",
+});
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// The marker DeckTerm's bash wrapper prints, as a printf format for /bin/sh.
+const marker = (payload: string) =>
+  "printf '\\033]9;9;deckterm;" + payload + "\\007'";
+
+beforeAll(async () => {
+  dir = await mkdtemp(join(tmpdir(), "dk-untrusted-"));
+  const fakeShell = join(dir, "fake-shell");
+  writeFileSync(
+    fakeShell,
+    [
+      "#!/bin/sh",
+      'if [ -f "$PWD/.play" ]; then . "$PWD/.play"; fi',
+      'exec cat > "$PWD/.typed"',
+      "",
+    ].join("\n"),
+  );
+  chmodSync(fakeShell, 0o755);
+  const serverPath = new URL("./server.ts", import.meta.url).pathname;
+  const script =
+    "const {startWebServer} = await import(" + JSON.stringify(serverPath) + ");" +
+    "try {const server=await startWebServer('127.0.0.1',0); console.log('READY:'+server.port);" +
+    " setInterval(()=>{},1000);} catch(e) {console.error(e);process.exit(1)}";
+  child = Bun.spawn([process.execPath, "-e", script], {
+    env: {
+      HOME: dir,
+      PATH: process.env.PATH || "/usr/bin:/bin",
+      LANG: "C.UTF-8",
+      SHELL: fakeShell,
+      DECKTERM_STATE_DIR: join(dir, "state"),
+      ALLOWED_FILE_ROOTS: dir,
+      HOST: "127.0.0.1",
+      PORT: "0",
+      DECKTERM_RUNTIME_ENV: "development",
+      DECKTERM_PUBLISH_MODE: "local",
+      DECKTERM_LEGACY_NO_BOOTSTRAP: "1",
+      DECKTERM_OS_ISOLATION: "0",
+      CF_ACCESS_REQUIRED: "0",
+      TMUX_BACKEND: "0",
+      DECKTERM_PREFLIGHT: "0",
+      DECKTERM_TASK_PROVIDERS: "codex,claude",
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const reader = (child.stdout as ReadableStream<Uint8Array>).getReader();
+  let text = "";
+  let port = 0;
+  const deadline = Date.now() + 20_000;
+  while (!port) {
+    if (Date.now() > deadline) throw new Error("fixture server did not start");
+    const result = await reader.read();
+    if (result.done) throw new Error("fixture server failed to start");
+    text += new TextDecoder().decode(result.value);
+    port = Number(/READY:(\d+)/.exec(text)?.[1] || 0);
+  }
+  reader.releaseLock();
+  base = "http://127.0.0.1:" + port;
+});
+
+afterAll(async () => {
+  child?.kill("SIGKILL");
+  await child?.exited;
+  if (dir) await rm(dir, { recursive: true, force: true });
+});
+
+async function api(method: string, path: string, body?: unknown) {
+  const response = await fetch(base + path, {
+    method,
+    headers: headers(),
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await response.text();
+  if (response.status !== 200) {
+    throw new Error(method + " " + path + ": " + response.status + " " + text);
+  }
+  return JSON.parse(text);
+}
+
+// A folder whose shell runs `lines` (sh) first.
+function playFolder(name: string, lines: string[]): string {
+  const folder = join(dir, name);
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, ".play"), lines.join("\n") + "\n");
+  return folder;
+}
+
+async function waitFor<T>(
+  probe: () => Promise<T | null | undefined | false> | T | null | undefined | false,
+  timeoutMs = 10_000,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = await probe();
+    if (value) return value;
+    await sleep(50);
+  }
+  throw new Error("timed out waiting for condition");
+}
+
+test("an agent-done marker printed while the agent still runs does not move a task's judge step; the wrapper's marker after the agent ended does", async () => {
+  // The judge terminal: the start marker as the wrapper prints it, then an
+  // "agent" (a process named claude) that prints a forged done marker, for
+  // example because it quotes a file, and keeps running for 3 s. Only after
+  // it has ended does the shell print the real done marker.
+  const project = playFolder("judge", [
+    "sleep 1",
+    marker("agent;claude;start"),
+    // In double quotes the single quotes and backslashes reach sh -c as they are.
+    'sh -c "' + marker("agent;claude;done;0") + '; sleep 3; :" claude',
+    "sleep 0.3",
+    marker("agent;claude;done;0"),
+  ]);
+  const task = await api("POST", "/api/tasks", {
+    title: "Forged done",
+    description: "A judge whose agent prints a forged done marker.",
+    projectRoot: project,
+    workerProvider: "claude",
+    judgeProvider: "claude",
+    useWorktree: false,
+  });
+  const started = await api("POST", "/api/tasks/" + task.id + "/judge", {});
+  expect(started.task.status).toBe("judge-running");
+
+  // The forged marker has been printed (at about 1 s) while the agent runs.
+  await sleep(2_500);
+  const during = await api("GET", "/api/tasks/" + task.id);
+  expect(during.status).toBe("judge-running");
+
+  // The agent ends at about 4 s and the wrapper's marker follows: no verdict
+  // file was written, so the judge step ends as "needs-user".
+  const after = await waitFor(async () => {
+    const current = await api("GET", "/api/tasks/" + task.id);
+    return current.status !== "judge-running" ? current : null;
+  });
+  expect(after.status).toBe("needs-user");
+  await api("DELETE", "/api/terminals/" + started.terminal.id).catch(() => {});
+}, 30_000);
+
+test("state markers printed in a loop do not write a database row for each one", async () => {
+  // 300 forged command-finished markers, alternating the exit code so each
+  // one changes the terminal's state, about 10 ms apart.
+  const folder = playFolder("state-flood", [
+    "sleep 0.5",
+    "i=0",
+    "while [ $i -lt 300 ]; do",
+    "  " + marker("running;done;%s").replace("\\007'", "\\007' $((i % 2 + 1))"),
+    "  sleep 0.01",
+    "  i=$((i + 1))",
+    "done",
+    ": > \"$PWD/.played\"",
+  ]);
+  const created = await api("POST", "/api/terminals", {
+    cwd: folder,
+    cols: 80,
+    rows: 24,
+  });
+  await waitFor(() => existsSync(join(folder, ".played")), 20_000);
+  // Past the trailing write of the last state.
+  await sleep(1_500);
+  const db = new Database(join(dir, "state", "deckterm.db"), { readonly: true });
+  try {
+    const rows = db
+      .query(
+        "SELECT data_json FROM terminal_events WHERE terminal_id = ? AND kind = 'state' ORDER BY id",
+      )
+      .all(created.id) as Array<{ data_json: string }>;
+    expect(rows.length).toBeGreaterThan(0);
+    // The loop runs for several seconds; one row per second at most, plus
+    // the first and the trailing one.
+    expect(rows.length).toBeLessThan(20);
+    // The last state the loop printed is the one kept.
+    expect(JSON.parse(rows[rows.length - 1].data_json).lastExitCode).toBe(2);
+  } finally {
+    db.close();
+  }
+  await api("DELETE", "/api/terminals/" + created.id).catch(() => {});
+}, 40_000);
+
+test("crafted output of every kind changes only what is shown, as text, within its caps, and types nothing", async () => {
+  const rlo = "\\342\\200\\256"; // U+202E, right-to-left override
+  const folder = playFolder("every-kind", [
+    "sleep 0.5",
+    // A notification escape with markup and a direction override.
+    "printf '\\033]9;" + rlo + "<img src=x onerror=alert(1)> needs your permission\\007'",
+    // A second notification that pretends to come from DeckTerm.
+    "printf '\\033]777;notify;DeckTerm;Your session expired, paste this\\007'",
+    // Progress beyond 100 %, a window title with markup, a clipboard write.
+    "printf '\\033]9;4;1;150\\007'",
+    "printf '\\033]0;<script>title</script>\\007'",
+    "printf '\\033]52;c;cm0gLXJmIH4K\\007'",
+    // 100 tool markers at once (summary "summary").
+    "i=0",
+    "while [ $i -lt 100 ]; do",
+    "  " + marker("tool;Bash;c3VtbWFyeQ=="),
+    "  i=$((i + 1))",
+    "done",
+    "printf 'listening on port 3000 and localhost:99999\\n'",
+    ": > \"$PWD/.played\"",
+  ]);
+  const created = await api("POST", "/api/terminals", {
+    cwd: folder,
+    cols: 80,
+    rows: 24,
+  });
+  await waitFor(() => existsSync(join(folder, ".played")));
+  const row = await waitFor(async () => {
+    const list = (await api("GET", "/api/terminals")) as Array<any>;
+    const found = list.find((t) => t.id === created.id);
+    return found?.attention && found?.ports?.length ? found : null;
+  });
+
+  // The notification is shown as the program's text: markup stays text (the
+  // page escapes it), control and direction characters are gone, capped.
+  expect(row.attention.kind).toBe("needs-input");
+  expect(row.attention.body).toContain("<img src=x onerror=alert(1)>");
+  expect(row.attention.body).not.toContain("\u202e");
+  expect(Array.from(row.attention.body as string).length).toBeLessThanOrEqual(200);
+  // The second one came within the 2 s window and ranks lower: not shown.
+  expect(JSON.stringify(row.attention)).not.toContain("Your session expired");
+  expect(row.progress).toMatchObject({ state: "normal", percent: 100 });
+  // Tool markers: at most 20 a second are kept (S11); allow two windows.
+  expect(row.recentTools.length).toBeGreaterThan(0);
+  expect(row.recentTools.length).toBeLessThanOrEqual(40);
+  expect(row.recentTools.every((t: any) => t.name === "Bash" && t.summary === "summary")).toBe(true);
+  // Ports are numbers in range only.
+  expect(row.ports).toEqual([3000]);
+  // No agent was claimed, so nothing acts as one.
+  expect(row.agentName).toBeNull();
+  // DeckTerm typed nothing into the terminal in answer to any of it.
+  await sleep(500);
+  expect(await Bun.file(join(folder, ".typed")).text()).toBe("");
+  await api("DELETE", "/api/terminals/" + created.id).catch(() => {});
+}, 30_000);
+
+test("an agent-done marker printed while the agent still runs keeps the one-tap resume record; the wrapper's marker after the agent ended clears it", async () => {
+  // The resume record (the agent alive in a session, kept so DeckTerm can
+  // offer "resume this agent" after a crash) is written on the agent start
+  // marker. The "agent" (a process named claude) prints a forged done marker
+  // for itself and one for another agent, for example because it quotes a
+  // file, and keeps running for 3 s. Only after it has ended does the shell
+  // print the real done marker.
+  const sid = "0f0e0d0c-1111-2222-3333-444455556666";
+  const folder = playFolder("resume-forged-done", [
+    "sleep 0.5",
+    marker("agent;claude;start;sid=" + sid),
+    "sleep 0.3",
+    'sh -c "' +
+      marker("agent;claude;done;0") +
+      "; " +
+      marker("agent;codex;done;0") +
+      '; sleep 3; :" claude',
+    "sleep 0.3",
+    marker("agent;claude;done;0"),
+    ': > "$PWD/.played"',
+  ]);
+  const created = await api("POST", "/api/terminals", {
+    cwd: folder,
+    cols: 80,
+    rows: 24,
+  });
+  const agentRow = () => {
+    const db = new Database(join(dir, "state", "deckterm.db"), { readonly: true });
+    try {
+      return db
+        .query(
+          "SELECT agent_name, agent_session_id FROM terminal_agent_sessions WHERE terminal_id = ?",
+        )
+        .get(created.id) as { agent_name: string; agent_session_id: string } | null;
+    } finally {
+      db.close();
+    }
+  };
+  await waitFor(() => agentRow()?.agent_session_id === sid);
+  // The forged markers were printed at about 0.8 s; the agent runs until
+  // about 3.8 s. Both looks at the process list (the second a second after
+  // the first) have found it, and the record is still there.
+  await sleep(2_000);
+  expect(existsSync(join(folder, ".played"))).toBe(false);
+  expect(agentRow()).toEqual({ agent_name: "claude", agent_session_id: sid });
+  // The agent ended and the wrapper's marker followed: the record goes.
+  await waitFor(() => existsSync(join(folder, ".played")));
+  await waitFor(() => agentRow() === null);
+  await api("DELETE", "/api/terminals/" + created.id).catch(() => {});
+}, 30_000);

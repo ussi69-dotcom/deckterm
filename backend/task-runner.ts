@@ -3,11 +3,13 @@ import {
   mkdir,
   readFile,
   readdir,
+  realpath,
   rename,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { getAgentHarness } from "./services/agent-harnesses";
 import { sanitizeTerminalEnv } from "./services/terminal-env";
 import { writeTaskFileAtomic } from "./task-file-io";
@@ -589,6 +591,37 @@ export function createTaskRunner(options: TaskRunnerOptions) {
     }
   }
 
+  async function requireVerifiedFolder(
+    task: TaskRecord,
+    verifiedFolder: string | undefined,
+  ): Promise<void> {
+    if (verifiedFolder === undefined) return;
+    const current = await realpath(task.workingDirectory).catch(() => null);
+    if (current !== verifiedFolder) {
+      throw new TaskRunnerError(
+        "The task's folder changed after it was authorized",
+        409,
+      );
+    }
+  }
+
+  // The rule of requireVerifiedFolder, asked again while the checks run: the
+  // record's working directory still resolves to the verified folder, and
+  // that folder is a directory.
+  async function folderStillVerified(
+    id: string,
+    ownerId: string,
+    verifiedFolder: string,
+  ): Promise<boolean> {
+    try {
+      const task = await loadTask(id, ownerId);
+      const current = await realpath(task.workingDirectory);
+      return current === verifiedFolder && (await stat(current)).isDirectory();
+    } catch {
+      return false;
+    }
+  }
+
   // Claims a phase, launches it and records the result under one lock, so two
   // concurrent starts cannot both launch. `launch` runs only when the table
   // allows the start.
@@ -658,6 +691,13 @@ export function createTaskRunner(options: TaskRunnerOptions) {
     await writeFile(task.controlFiles.roundsFile, "", { flag: "a" });
   }
 
+  // The one computation of the worktree folder this server assigns to a
+  // task: createWorktree creates it, and the routes accept nothing else as a
+  // worktree task's working directory (assignedWorktreeDir).
+  function worktreeDirFor(ownerId: string, slug: string): string {
+    return join(worktreesDir, sanitizePathSegment(ownerId), slug);
+  }
+
   async function createWorktree({
     projectRoot,
     ownerId,
@@ -679,7 +719,7 @@ export function createTaskRunner(options: TaskRunnerOptions) {
     }
 
     const repoRoot = repoResult.stdout.trim() || projectRoot;
-    const worktreeDir = join(worktreesDir, sanitizePathSegment(ownerId), slug);
+    const worktreeDir = worktreeDirFor(ownerId, slug);
     await mkdir(join(worktreesDir, sanitizePathSegment(ownerId)), {
       recursive: true,
     });
@@ -1036,16 +1076,25 @@ export function createTaskRunner(options: TaskRunnerOptions) {
     async deleteTask(id: string, actor: ActorContext): Promise<{ ok: true }> {
       const task = await loadTask(id, actor.ownerId);
       if (task.useWorktree && task.workingDirectory !== task.projectRoot) {
-        const removeResult = await runCommand({
-          cwd: task.projectRoot,
-          args: ["git", "worktree", "remove", "--force", task.workingDirectory],
-          timeoutMs: 60_000,
-        });
-        if (removeResult.exitCode !== 0) {
-          throw new TaskRunnerError(
-            removeResult.stderr.trim() || "Failed to remove task worktree",
-            400,
+        // Only the task's own verified worktree is removed. A record naming
+        // any other folder still loses the record, but no folder is touched.
+        const worktree = await this.verifiedWorktreeDir(task, actor.ownerId);
+        if (!worktree) {
+          console.warn(
+            `Task ${task.id}: its working directory is not its own worktree, so the task is deleted and no folder is removed`,
           );
+        } else {
+          const removeResult = await runCommand({
+            cwd: task.projectRoot,
+            args: ["git", "worktree", "remove", "--force", worktree],
+            timeoutMs: 60_000,
+          });
+          if (removeResult.exitCode !== 0) {
+            throw new TaskRunnerError(
+              removeResult.stderr.trim() || "Failed to remove task worktree",
+              400,
+            );
+          }
         }
       }
       await rm(task.taskDir, { recursive: true, force: true });
@@ -1068,6 +1117,54 @@ export function createTaskRunner(options: TaskRunnerOptions) {
       launch: (task: TaskRecord) => Promise<T>,
     ) {
       return launchPhase(id, actor, "start-judge", launch, recordJudgeStarted);
+    },
+
+    // The worktree folder this server assigned to the task, for the owner
+    // the routes key on. null when the record's slug cannot be this task's
+    // (every slug ends with the first 8 characters of the task id, and holds
+    // no path separator), so a record edited to name another task's or
+    // another owner's worktree never matches.
+    assignedWorktreeDir(
+      task: { id: string; slug: string },
+      ownerId: string,
+    ): string | null {
+      const slug = String(task.slug || "");
+      if (
+        !slug.endsWith(`-${task.id.slice(0, 8)}`) ||
+        slug.includes("/") ||
+        slug.includes("\\") ||
+        slug.startsWith(".")
+      ) {
+        return null;
+      }
+      return worktreeDirFor(ownerId, slug);
+    },
+
+    // The real path of the task's own worktree, or null. Accepted only when
+    // the assigned folder resolves to itself below the real worktrees folder
+    // (neither the owner nor the task segment is a link, nothing leads out
+    // of the worktrees folder), is a directory, and the record's working
+    // directory resolves to it.
+    async verifiedWorktreeDir(
+      task: { id: string; slug: string; workingDirectory: string },
+      ownerId: string,
+    ): Promise<string | null> {
+      const assigned = this.assignedWorktreeDir(task, ownerId);
+      if (!assigned) return null;
+      try {
+        const [realBase, realAssigned, realWorking] = await Promise.all([
+          realpath(worktreesDir),
+          realpath(assigned),
+          realpath(task.workingDirectory),
+        ]);
+        if (realAssigned !== join(realBase, relative(worktreesDir, assigned))) {
+          return null;
+        }
+        if (!(await stat(realAssigned)).isDirectory()) return null;
+        return realWorking === realAssigned ? realAssigned : null;
+      } catch {
+        return null;
+      }
     },
 
     // Record a start that already happened, without asking the table. Only
@@ -1095,23 +1192,64 @@ export function createTaskRunner(options: TaskRunnerOptions) {
     // The lock is held to claim the phase and to finish it, never while the
     // commands run: they can take minutes, and pause, reset and messages must
     // still get through.
-    async runChecks(id: string, actor: ActorContext): Promise<TaskRecord> {
+    //
+    // verifiedFolder: the real path the route authorized. A record whose
+    // working directory no longer resolves to it (changed in between) is
+    // refused before the phase is claimed, and the checks run in that folder.
+    // Before each command the folder is verified again, and stillAllowed (the
+    // route's authorization, repeated quietly) is asked; once either says no,
+    // that command and every later one is recorded as not run.
+    //
+    // onClaimed: called once with the task as soon as the run is claimed
+    // (status "checks-running"), before the first check runs, so the route can
+    // answer at once instead of holding the request for the whole run. A run
+    // refused before the claim never calls it.
+    async runChecks(
+      id: string,
+      actor: ActorContext,
+      verifiedFolder?: string,
+      stillAllowed?: () => Promise<boolean>,
+      onClaimed?: (claimed: TaskRecord) => void,
+    ): Promise<TaskRecord> {
       const runId = crypto.randomUUID();
       const startedAt = new Date().toISOString();
       const claimed = await runExclusive(id, async () => {
         const task = await loadTask(id, actor.ownerId);
+        await requireVerifiedFolder(task, verifiedFolder);
         if (hasOrphanedChecks(task)) await settleOrphanedChecks(task);
         applyTaskEvent(task, "start-checks");
         task.activeCheckRunId = runId;
         liveCheckRuns.add(runId);
         return saveTask(task);
       });
+      onClaimed?.(claimed);
 
       try {
         const results: NonNullable<TaskRecord["lastCheckRun"]>["results"] = [];
+        let notRun: string | null = null;
         for (const check of claimed.checks) {
+          if (
+            !notRun &&
+            verifiedFolder !== undefined &&
+            !(await folderStillVerified(id, actor.ownerId, verifiedFolder))
+          ) {
+            notRun =
+              "Not run: the task's folder changed while the checks were running";
+          }
+          if (
+            !notRun &&
+            stillAllowed &&
+            !(await stillAllowed().catch(() => false))
+          ) {
+            notRun =
+              "Not run: access to this folder was withdrawn while the checks were running";
+          }
+          if (notRun) {
+            results.push({ ...check, exitCode: 126, stdout: "", stderr: notRun });
+            continue;
+          }
           const result = await runCommand({
-            cwd: claimed.workingDirectory,
+            cwd: verifiedFolder ?? claimed.workingDirectory,
             args: ["bash", "-lc", check.command],
             timeoutMs: 120_000,
           }).catch(
@@ -1151,15 +1289,21 @@ export function createTaskRunner(options: TaskRunnerOptions) {
       }
     },
 
-    async buildJudgePrompt(id: string, actor: ActorContext): Promise<string> {
+    // verifiedFolder: as for runChecks; git runs only in the authorized folder.
+    async buildJudgePrompt(
+      id: string,
+      actor: ActorContext,
+      verifiedFolder?: string,
+    ): Promise<string> {
       const task = await loadTask(id, actor.ownerId);
+      await requireVerifiedFolder(task, verifiedFolder);
       const status = await runCommand({
-        cwd: task.workingDirectory,
+        cwd: verifiedFolder ?? task.workingDirectory,
         args: ["git", "status", "--porcelain", "-b"],
         timeoutMs: 10_000,
       }).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
       const diffStat = await runCommand({
-        cwd: task.workingDirectory,
+        cwd: verifiedFolder ?? task.workingDirectory,
         args: ["git", "diff", "--stat"],
         timeoutMs: 10_000,
       }).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));

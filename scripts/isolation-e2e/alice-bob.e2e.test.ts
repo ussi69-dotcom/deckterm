@@ -16,7 +16,32 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { Harness, PERSONAS, type BootMode } from "./harness.ts";
+import { execFileSync } from "node:child_process";
+import {
+  closeSync,
+  existsSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import {
+  buildTmuxSessionName,
+  resolveTmuxSessionNamespace,
+} from "../../backend/tmux-session-names.ts";
+import {
+  Harness,
+  LINKED_GRANTED_ROOT,
+  PERSONAS,
+  SHARED_GRANTED_ROOT,
+  type BootMode,
+} from "./harness.ts";
 
 const ALICE_HOME = "/home/dtalice";
 const BOB_HOME = "/home/dtbob";
@@ -370,6 +395,68 @@ describe("git", () => {
     expect(res.status).toBe(200);
   });
 
+  test("from a subfolder of her repo alice stages, unstages and discards a file in another folder (brokered as dtalice)", async () => {
+    // Product rule: git status lists paths from the repository's top folder,
+    // and the panel's path calls start there only after the same-repository
+    // check (decideGitTop in backend/git-readonly.ts, through the root
+    // helper's rev-parse forms); the status says so with rootInGrant.
+    const id = String(Date.now());
+    const sub = `${ALICE_REPO}/e2e-sub-${id}`;
+    const relFile = `e2e-other-${id}/f.txt`;
+    const file = `${ALICE_REPO}/${relFile}`;
+    const seeded = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        aliceTermId,
+        // A subshell keeps the shell's own folder; the marker is computed so
+        // the echoed command line itself cannot satisfy the check.
+        `(cd ${ALICE_REPO} && mkdir -p e2e-sub-${id} e2e-other-${id} && printf 'base\\n' > ${relFile} && git add ${relFile} && git commit -q -m e2e-${id} && echo SEEDED-$((40+2))-${id})`,
+      ),
+    );
+    expect(seeded).toContain(`SEEDED-42-${id}`);
+    const put = await h.fetchAs(PERSONAS.alice, "/api/files/content", {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify({ path: file, content: "changed\n" }),
+    });
+    expect(put.status).toBe(200);
+
+    const statusOf = async () => {
+      const res = await h.fetchAs(
+        PERSONAS.alice,
+        `/api/git/status?cwd=${encodeURIComponent(sub)}`,
+      );
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      const entry = data.files.find((f: { path: string }) => f.path === relFile);
+      return { data, entry };
+    };
+    const before = await statusOf();
+    expect(before.data.root).toBe(ALICE_REPO);
+    expect(before.data.rootInGrant).toBe(true);
+    expect(before.entry?.section).toBe("changes");
+
+    const call = (route: string, body: Record<string, unknown>) =>
+      h.fetchAs(PERSONAS.alice, route, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ cwd: sub, paths: [relFile], ...body }),
+      });
+    expect((await call("/api/git/stage", {})).status).toBe(200);
+    expect((await statusOf()).entry?.section).toBe("staged");
+    expect((await call("/api/git/unstage", {})).status).toBe(200);
+    expect((await statusOf()).entry?.section).toBe("changes");
+    expect((await call("/api/git/discard", { confirm: true })).status).toBe(200);
+    expect((await statusOf()).entry).toBeUndefined();
+
+    const back = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files/content?path=${encodeURIComponent(file)}`,
+    );
+    expect(back.status).toBe(200);
+    expect((await back.json()).content).toBe("base\n");
+  }, 60000);
+
   // Every git route that reads repo state/content denies bob's repo (Codex #4 —
   // not a representative subset). Git read routes use `?cwd=`.
   for (const route of [
@@ -608,6 +695,217 @@ describe("settings scoping", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 14a · Broker protocol 3 (isolation plan I4). alice's tmux server was
+// started by the broker with DeckTerm's fixed options, and the reconnect pipe
+// is armed only when the pane reports none open, so it survives the many
+// attaches the describes above made. Runs before "mapping suspend", which
+// stops alice's server scope.
+// ---------------------------------------------------------------------------
+describe("broker protocol 3", () => {
+  test("a marker printed by alice's shell after attach reaches the server (pipe stays open)", async () => {
+    // The reconnect spool the server reads: the broker's capture folder for
+    // this tmux session, readable by the service account's group.
+    const port = new URL(h.baseUrl).port;
+    const sessionName = buildTmuxSessionName({
+      namespace: resolveTmuxSessionNamespace({ port }),
+      terminalId: aliceTermId,
+    });
+    const spool = `/var/lib/deckterm/capture/${sessionName}/pipe.log`;
+    const readSpool = () => {
+      try {
+        return readFileSync(spool, "utf8");
+      } catch {
+        return "";
+      }
+    };
+    // Printed values, not the typed text: the typed line holds "%s", the
+    // output holds the number.
+    const markers: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      const n = Math.floor(Math.random() * 1e9);
+      markers.push(`PIPE${n}OK`);
+      // Each call is a fresh attach of the same session.
+      await h.runInTerminal(
+        PERSONAS.alice,
+        aliceTermId,
+        `printf 'PIPE%sOK\\n' ${n}`,
+      );
+    }
+    const deadline = Date.now() + 10_000;
+    while (
+      Date.now() < deadline &&
+      !markers.every((marker) => readSpool().includes(marker))
+    ) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    const text = readSpool();
+    for (const marker of markers) expect(text).toContain(marker);
+  }, 60000);
+
+  test("alice's tmux server keeps more than 2,000 lines of history", async () => {
+    const out = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        aliceTermId,
+        "seq 1 3000; tmux display-message -p 'HL=#{history_limit} HS=#{history_size}'",
+        { settleMs: 6000 },
+      ),
+    );
+    const m = out.match(/HL=(\d+) HS=(\d+)/);
+    expect(m).not.toBeNull();
+    expect(Number(m![1])).toBe(10000);
+    expect(Number(m![2])).toBeGreaterThan(2000);
+  }, 60000);
+});
+
+// ---------------------------------------------------------------------------
+// 14a · S12b (docs/plans/2026-12-12-terminal-clipboard-design.md): a program
+// in a pane can ask tmux for the clipboard (OSC 52 with "?"). The root
+// helper starts alice's tmux server so that it never answers: get-clipboard
+// off where this tmux has the option, set-clipboard external where it has
+// not. alice copies in one terminal; a program in her second terminal (the
+// same tmux server) asks and gets nothing; bob's server never sees the copy.
+// ---------------------------------------------------------------------------
+describe("clipboard read under isolation", () => {
+  test("alice copies in one pane; a program in her other pane asks for the clipboard and gets no answer; bob's server is not involved", async () => {
+    const second = await createTerminal(PERSONAS.alice, ALICE_HOME);
+    expect(second.status).toBe(200);
+    const secondId = (await second.json()).id as string;
+    const n = Math.floor(Math.random() * 1e9);
+    const copy = `ALICECOPY${n}`;
+    // The copy, as a program in a pane prints it.
+    await h.runInTerminal(
+      PERSONAS.alice,
+      aliceTermId,
+      `printf '\\033]52;c;%s\\007' "$(printf '${copy}' | base64)"`,
+    );
+    // The read request, then whatever comes back within two seconds, shown
+    // as octal so an answer cannot hide in the terminal.
+    const asked = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        secondId,
+        "stty raw -echo; printf '\\033]52;c;?\\007'; r=''; IFS= read -r -t 2 -d \"$(printf '\\007')\" r; stty sane; " +
+          `printf 'READ%sBEGIN[%s]END\\n' ${n} "$(printf '%s' "$r" | od -An -c | tr -d ' \\n')"`,
+        { settleMs: 5000 },
+      ),
+    );
+    expect(asked).toContain(`READ${n}BEGIN[]END`);
+    // What alice's server runs with: on with get-clipboard off, or external.
+    const options = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        secondId,
+        "printf 'OPT%s[%s|%s]\\n' " +
+          `${n} "$(tmux show-options -sv set-clipboard)" "$(tmux show-options -sv get-clipboard 2>/dev/null)"`,
+      ),
+    );
+    const m = options.match(new RegExp(`OPT${n}\\[([a-z]*)\\|([a-z]*)\\]`));
+    expect(m).not.toBeNull();
+    if (m![2] === "") expect(m![1]).toBe("external");
+    else expect([m![1], m![2]]).toEqual(["on", "off"]);
+    // bob's tmux server (his own account) holds no trace of alice's copy.
+    const bobBuffers = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.bob,
+        bobTermId,
+        `tmux list-buffers -F '#{buffer_sample}' 2>/dev/null; printf 'BOBDONE%s\\n' ${n}`,
+      ),
+    );
+    expect(bobBuffers).toContain(`BOBDONE${n}`);
+    expect(bobBuffers).not.toContain(copy);
+    await h.fetchAs(PERSONAS.alice, `/api/terminals/${secondId}`, { method: "DELETE" });
+  }, 60000);
+});
+
+// ---------------------------------------------------------------------------
+// 14b · Limits S11b: the capture program keeps alice's pipe log bounded. A
+// flood well past the 16 MiB trim point leaves at most about that much on
+// disk while the apparent size keeps growing; her terminal still answers and
+// the server, whose reader skips past the freed part, still sees an escape
+// printed after the flood; bob's log is untouched. Uses the installed
+// /usr/local/lib/deckterm/deckterm-capture of this run.
+// ---------------------------------------------------------------------------
+describe("isolated pipe log bound", () => {
+  test("alice floods 48 MiB: her log stays bounded on disk, she still answers, bob's log is untouched", async () => {
+    const port = new URL(h.baseUrl).port;
+    const spoolOf = (terminalId: string) =>
+      `/var/lib/deckterm/capture/${buildTmuxSessionName({
+        namespace: resolveTmuxSessionNamespace({ port }),
+        terminalId,
+      })}/pipe.log`;
+    const aliceSpool = spoolOf(aliceTermId);
+    const bobSpool = spoolOf(bobTermId);
+    // The service account reads these through the spool's group, as above.
+    const facts = (path: string) => {
+      const st = statSync(path);
+      return { size: st.size, allocated: st.blocks * 512 };
+    };
+    const tail = (path: string, bytes: number) => {
+      const fd = openSync(path, "r");
+      try {
+        const size = statSync(path).size;
+        const length = Math.min(bytes, size);
+        const buf = Buffer.alloc(length);
+        const n = readSync(fd, buf, 0, length, size - length);
+        return buf.subarray(0, n).toString("latin1");
+      } finally {
+        closeSync(fd);
+      }
+    };
+    const bobBefore = facts(bobSpool);
+    const aliceBefore = facts(aliceSpool);
+
+    const FLOOD = 48 * 1024 * 1024;
+    const n = Math.floor(Math.random() * 1e9);
+    // Printed value, not the typed text (the typed line holds "%s"). The
+    // flood starts after this attach has closed, so the harness does not
+    // collect it.
+    await h.runInTerminal(
+      PERSONAS.alice,
+      aliceTermId,
+      `sleep 4; yes | head -c ${FLOOD}; printf 'FLOOD%sEND\\n' ${n}`,
+    );
+    const deadline = Date.now() + 180_000;
+    while (Date.now() < deadline && !tail(aliceSpool, 4096).includes(`FLOOD${n}END`)) {
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    expect(tail(aliceSpool, 4096)).toContain(`FLOOD${n}END`);
+    const aliceAfter = facts(aliceSpool);
+    expect(aliceAfter.size - aliceBefore.size).toBeGreaterThanOrEqual(FLOOD);
+    // 16 MiB trim point + 1 MiB check interval + one read, with room for the
+    // file system's own blocks.
+    expect(aliceAfter.allocated).toBeLessThanOrEqual(18 * 1024 * 1024);
+
+    // Her terminal answers, and the server reads past the freed part: a
+    // notification printed after the flood reaches the session list.
+    const m = Math.floor(Math.random() * 1e9);
+    const answer = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        aliceTermId,
+        `printf 'ANSWER%sOK\\n' ${m}; printf '\\033]777;notify;Flood%s;over\\007' ${m}`,
+      ),
+    );
+    expect(answer).toContain(`ANSWER${m}OK`);
+    type Entry = { id: string; attention: { title: string } | null };
+    let entry: Entry | undefined;
+    const seenBy = Date.now() + 30_000;
+    while (Date.now() < seenBy) {
+      const list = await h.fetchAs(PERSONAS.alice, "/api/terminals");
+      expect(list.status).toBe(200);
+      entry = ((await list.json()) as Entry[]).find((t) => t.id === aliceTermId);
+      if (entry?.attention?.title === `Flood${m}`) break;
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    expect(entry?.attention?.title).toBe(`Flood${m}`);
+
+    // bob's log: not a byte written, not a block freed.
+    expect(facts(bobSpool)).toEqual(bobBefore);
+  }, 300000);
+});
+
+// ---------------------------------------------------------------------------
 // 15 · Disabled-wins + live revocation
 // ---------------------------------------------------------------------------
 describe("disable revocation", () => {
@@ -676,6 +974,93 @@ describe("mapping suspend", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Isolation hardening H1 round 3 (review G1): a process the person started
+// outside DeckTerm's units (here through their own service manager, which
+// lingering gives them) keeps the account from being freed. Uses bob, whose
+// mapping is deleted at the end; later describes do not need it.
+// ---------------------------------------------------------------------------
+describe("mapping delete and processes outside DeckTerm", () => {
+  test("a job bob started through systemd-run --user blocks the delete (account_has_processes) until root ends it", async () => {
+    const uid = h.unixUid("dtbob");
+    const sudo = (...args: string[]) =>
+      execFileSync("sudo", ["-n", ...args], { encoding: "utf8" });
+    const escaped = () => {
+      try {
+        return execFileSync("pgrep", ["-u", String(uid), "-f", "(^|/)sleep 4321$"], {
+          encoding: "utf8",
+        }).trim();
+      } catch {
+        return "";
+      }
+    };
+    const deleteBob = () =>
+      h.fetchAs(PERSONAS.owner, `/api/os-mappings/${userIds.bob}`, { method: "DELETE" });
+    try {
+      sudo("loginctl", "enable-linger", "dtbob");
+      const bus = `/run/user/${uid}/systemd/private`;
+      for (let i = 0; i < 60; i++) {
+        try {
+          sudo("test", "-S", bus);
+          break;
+        } catch {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+      const term = await createTerminal(PERSONAS.bob, BOB_HOME);
+      expect(term.status).toBe(200);
+      const termId = (await term.json()).id;
+      const typed = stripAnsi(
+        await h.runInTerminal(
+          PERSONAS.bob,
+          termId,
+          `XDG_RUNTIME_DIR=/run/user/${uid} systemd-run --user --unit=dk-escape-probe sleep 4321; echo RC=$?`,
+          { settleMs: 4000 },
+        ),
+      );
+      // Precondition: the job really runs outside DeckTerm's units.
+      let pid = escaped();
+      for (let i = 0; i < 40 && !pid; i++) {
+        await new Promise((r) => setTimeout(r, 250));
+        pid = escaped();
+      }
+      expect({ started: Boolean(pid), terminal: pid ? "" : typed }).toEqual({
+        started: true,
+        terminal: "",
+      });
+
+      const blocked = await deleteBob();
+      expect(blocked.status).toBe(409);
+      expect((await blocked.json()).reason).toBe("account_has_processes");
+
+      sudo("loginctl", "terminate-user", "dtbob");
+      sudo("loginctl", "disable-linger", "dtbob");
+      // The user manager takes a moment to go; delete again until it has.
+      let status = 0;
+      for (let i = 0; i < 40; i++) {
+        const res = await deleteBob();
+        status = res.status;
+        if (status === 200) break;
+        expect((await res.json()).reason).toBe("account_has_processes");
+        await new Promise((r) => setTimeout(r, 500));
+      }
+      expect(status).toBe(200);
+      expect(escaped()).toBe("");
+    } finally {
+      try {
+        sudo("loginctl", "terminate-user", "dtbob");
+      } catch {
+        // no session left
+      }
+      try {
+        sudo("loginctl", "disable-linger", "dtbob");
+      } catch {
+        // already off
+      }
+    }
+  }, 90000);
+});
+
+// ---------------------------------------------------------------------------
 // 18 · Audit: brokered allows carry os_uid; no service-account leak
 // ---------------------------------------------------------------------------
 describe("audit", () => {
@@ -706,6 +1091,899 @@ describe("audit", () => {
       userIds.alice,
     );
     expect(rows.length).toBeGreaterThan(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 18a · Restart: mapped homes reload from the database (isolation plan I3).
+// The harness does not list the homes in ALLOWED_FILE_ROOTS, so after a
+// restart alice's home root can only come from the database. A restart still
+// ends every brokered session (until slice I7), so this runs after every
+// describe that uses aliceTermId / bobTermId.
+// ---------------------------------------------------------------------------
+describe("restart", () => {
+  test("after a restart alice browses her home and opens a terminal without re-mapping", async () => {
+    // How often alice was mapped before the restart (the suite above maps
+    // people more than once); the restart must not add to it.
+    const createsBefore = h.readAudit(
+      "action = ? AND decision = ? AND resource_id = ?",
+      "os_mapping.create",
+      "allow",
+      userIds.alice,
+    ).length;
+    expect(createsBefore).toBeGreaterThan(0);
+    await h.restart();
+
+    const browse = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/browse?path=${encodeURIComponent(ALICE_HOME)}`,
+    );
+    expect(browse.status).toBe(200);
+
+    const created = await createTerminal(PERSONAS.alice, ALICE_HOME);
+    expect(created.status).toBe(200);
+    const term = await created.json();
+    expect(term.cwd).toBe(ALICE_HOME);
+    const out = stripAnsi(
+      await h.runInTerminal(PERSONAS.alice, term.id, "id -un"),
+    );
+    expect(out).toContain("dtalice");
+
+    // The reload is alice's alone: bob still cannot browse her home.
+    const cross = await h.fetchAs(
+      PERSONAS.bob,
+      `/api/browse?path=${encodeURIComponent(ALICE_HOME)}`,
+    );
+    expect(cross.status).toBeGreaterThanOrEqual(400);
+
+    // Nobody saved the mapping again: no new create since before the restart.
+    const creates = h.readAudit(
+      "action = ? AND decision = ? AND resource_id = ?",
+      "os_mapping.create",
+      "allow",
+      userIds.alice,
+    );
+    expect(creates).toHaveLength(createsBefore);
+  }, 60000);
+});
+
+// ---------------------------------------------------------------------------
+// 18a · An attach client that dies is a detach (isolation plan slice I8).
+// The tmux client the broker runs as dtalice is killed while her session
+// lives on in her own tmux server; the row stays active and the server
+// re-attaches.
+// ---------------------------------------------------------------------------
+describe("attach exit under isolation", () => {
+  test("killing alice's attach client keeps her row active; the server re-attaches and the same shell answers", async () => {
+    const sudo = (...args: string[]) =>
+      execFileSync("sudo", ["-n", ...args], { encoding: "utf8" });
+    const res = await createTerminal(PERSONAS.alice, ALICE_HOME);
+    expect(res.status).toBe(200);
+    const id = (await res.json()).id as string;
+    const where = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        id,
+        "echo \"SOCK=${TMUX%%,*} NAME=$(tmux display-message -p '#S') PID=$$\"",
+      ),
+    );
+    const found = where.match(/SOCK=(\/\S+) NAME=(\S+) PID=(\d+)/);
+    expect(found).not.toBeNull();
+    const [, sock, name, pid] = found!;
+    // The attach clients of that session in alice's own tmux server.
+    const clients = () => {
+      try {
+        return sudo("-u", "dtalice", "tmux", "-S", sock, "list-clients", "-t", name, "-F", "#{client_pid}")
+          .split("\n")
+          .map((line) => Number.parseInt(line, 10))
+          .filter((n) => n > 0);
+      } catch {
+        return [];
+      }
+    };
+    const first = clients();
+    expect(first).toHaveLength(1);
+
+    sudo("kill", "-KILL", String(first[0]));
+
+    // With no browser attached, the server re-attaches by itself (first
+    // retry after about 1 s): one new client, not the killed one.
+    let now = clients();
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline && !(now.length === 1 && now[0] !== first[0])) {
+      await new Promise((r) => setTimeout(r, 250));
+      now = clients();
+    }
+    expect(now).toHaveLength(1);
+    expect(now[0]).not.toBe(first[0]);
+    expect(
+      h.readDb("SELECT status FROM terminal_sessions WHERE id = ?", id)[0]?.status,
+    ).toBe("active");
+    // The re-attach went through the adoption decision (its allow row), and
+    // nothing ended the row.
+    expect(
+      h.readAudit("resource_id = ? AND reason = 'isolation_reconcile_adopted'", id).length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(
+      h.readAudit("resource_id = ? AND action = 'session.reconcile_denied'", id),
+    ).toEqual([]);
+    // The same shell answers on a new connection.
+    const after = stripAnsi(
+      await h.runInTerminal(PERSONAS.alice, id, 'echo "AGAIN PID=$$"'),
+    );
+    expect(after).toContain(`AGAIN PID=${pid}`);
+  }, 90000);
+});
+
+// ---------------------------------------------------------------------------
+// 18a2 · Agent signals and the live folder under isolation (isolation plan
+// slice I10). The runtime sync asks alice's own tmux server, through the
+// broker, what runs in her terminal and where her shell is: a known agent
+// command started in her shell sets the running and agent state, and her
+// terminal's folder follows her shell.
+// ---------------------------------------------------------------------------
+describe("agent signals under isolation", () => {
+  test("a known agent command in alice's shell sets the running state, and her live folder follows her shell", async () => {
+    const res = await createTerminal(PERSONAS.alice, ALICE_HOME);
+    expect(res.status).toBe(200);
+    const id = (await res.json()).id as string;
+    const project = `${ALICE_HOME}/i10-project`;
+    // "claude" is a small script in her home: an agent-like command line
+    // (the process tree shows "/bin/sh $HOME/claude"), started in the
+    // background so the shell stays free and its folder is the pane's.
+    await h.runInTerminal(
+      PERSONAS.alice,
+      id,
+      `mkdir -p ${project}; cd ${project}; printf '#!/bin/sh\\nwhile :; do sleep 1; done\\n' > "$HOME/claude"; chmod +x "$HOME/claude"; "$HOME/claude" &`,
+    );
+    type Entry = { id: string; cwd: string; running: boolean; agentName: string | null };
+    let entry: Entry | undefined;
+    // A brokered pane is asked at most every 10 s, and only after it printed
+    // something (or once a minute): 60 s covers the slowest case.
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline) {
+      const list = await h.fetchAs(PERSONAS.alice, "/api/terminals");
+      expect(list.status).toBe(200);
+      entry = ((await list.json()) as Entry[]).find((t) => t.id === id);
+      if (entry?.agentName === "claude" && entry.running && entry.cwd === project) break;
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    expect(entry?.cwd).toBe(project);
+    expect(entry?.running).toBe(true);
+    expect(entry?.agentName).toBe("claude");
+    await h.runInTerminal(PERSONAS.alice, id, 'kill %1; rm -f "$HOME/claude"');
+  }, 120000);
+});
+
+// ---------------------------------------------------------------------------
+// 18b · Restart: verified sessions are adopted (isolation plan slice I7).
+// After a restart DeckTerm gives a session back only when the person, the
+// mapping, the account and the tmux session in the broker's own server all
+// still match what was recorded when it was created; every other session row
+// is ended with one audit reason. Changes "while DeckTerm was stopped" are
+// written straight into the database between the stop and the start, as the
+// harness seeds the owner offline. bob is mapped again here (his mapping was
+// deleted above); charlie, unmapped until here, is mapped to the third
+// throwaway account dtcarol for the uid-change case.
+// ---------------------------------------------------------------------------
+describe("restart: adoption", () => {
+  const sudo = (...args: string[]) =>
+    execFileSync("sudo", ["-n", ...args], { encoding: "utf8" });
+  const scopeActive = (uid: number) => {
+    try {
+      return sudo("systemctl", "is-active", `deckterm-tmuxsrv-${uid}.scope`).trim() === "active";
+    } catch {
+      return false;
+    }
+  };
+  const stopScope = (uid: number) => {
+    try {
+      sudo("systemctl", "stop", `deckterm-tmuxsrv-${uid}.scope`);
+    } catch {
+      // not running
+    }
+  };
+  const rowStatus = (id: string) =>
+    h.readDb("SELECT status FROM terminal_sessions WHERE id = ?", id)[0]?.status;
+  // Every audit row start-up adoption wrote about one session.
+  const adoptionRows = (id: string) =>
+    h
+      .readAudit("resource_id = ? AND reason LIKE 'isolation_reconcile_%'", id)
+      .map((row) => [row.action, row.reason]);
+  const newTerminal = async (persona: { sub: string; email: string }, cwd: string) => {
+    const res = await createTerminal(persona, cwd);
+    expect(res.status).toBe(200);
+    return (await res.json()).id as string;
+  };
+  let aliceKeep = "";
+
+  test("alice's shell survives a restart: same marker, same shell process, output still reaches the server", async () => {
+    aliceKeep = await newTerminal(PERSONAS.alice, ALICE_HOME);
+    const marker = `KEEP${Math.floor(Math.random() * 1e9)}`;
+    const before = stripAnsi(
+      await h.runInTerminal(PERSONAS.alice, aliceKeep, `export DKKEEP=${marker}; echo "PID=$$"`),
+    );
+    const pid = before.match(/PID=(\d+)/)?.[1];
+    expect(pid).toBeTruthy();
+
+    await h.restart();
+
+    expect(rowStatus(aliceKeep)).toBe("active");
+    expect(adoptionRows(aliceKeep)).toEqual([
+      ["session.reconcile_adopted", "isolation_reconcile_adopted"],
+    ]);
+    const after = stripAnsi(
+      await h.runInTerminal(PERSONAS.alice, aliceKeep, 'echo "KEPT=$DKKEEP PID=$$"'),
+    );
+    expect(after).toContain(`KEPT=${marker} PID=${pid}`);
+
+    // The capture pipe of the adopted session is still open.
+    const port = new URL(h.baseUrl).port;
+    const spool = `/var/lib/deckterm/capture/${buildTmuxSessionName({
+      namespace: resolveTmuxSessionNamespace({ port }),
+      terminalId: aliceKeep,
+    })}/pipe.log`;
+    const n = Math.floor(Math.random() * 1e9);
+    await h.runInTerminal(PERSONAS.alice, aliceKeep, `printf 'AFTER%sOK\\n' ${n}`);
+    const read = () => {
+      try {
+        return readFileSync(spool, "utf8");
+      } catch {
+        return "";
+      }
+    };
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline && !read().includes(`AFTER${n}OK`)) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    expect(read()).toContain(`AFTER${n}OK`);
+  }, 90000);
+
+  test("a server bob started himself on his own socket is not adopted: row ended, isolation_reconcile_foreign_server", async () => {
+    const bobRoot = await mapUser(userIds.bob, "dtbob");
+    await grantTerminalCreate(userIds.bob, bobRoot);
+    const bobUid = h.unixUid("dtbob");
+    const id = await newTerminal(PERSONAS.bob, BOB_HOME);
+    try {
+      const where = stripAnsi(
+        await h.runInTerminal(
+          PERSONAS.bob,
+          id,
+          "echo \"SOCK=${TMUX%%,*} NAME=$(tmux display-message -p '#S')\"",
+        ),
+      );
+      const found = where.match(/SOCK=(\/\S+) NAME=(\S+)/);
+      expect(found).not.toBeNull();
+      const [, sock, name] = found!;
+      // In a few seconds, from inside his own scope, bob replaces the server
+      // DeckTerm's broker started with one of his own, under the same session
+      // name. DeckTerm is stopped by then, so nothing sees the attach end.
+      // A new-session sent right after kill-server can still reach the dying
+      // server and fail, so it is retried (20 tries, 0.5 s apart). What the
+      // script prints goes to a file in bob's home, read when it fails.
+      const replaceLog = `${BOB_HOME}/replace-server.log`;
+      await h.runInTerminal(
+        PERSONAS.bob,
+        id,
+        `setsid nohup sh -c 'sleep 10; tmux -S "$0" kill-server; i=0; until tmux -S "$0" new-session -d -s "$1" sleep 3600; do i=$((i+1)); echo "new-session failed (try $i)"; if [ "$i" -ge 20 ]; then echo "giving up"; exit 1; fi; sleep 0.5; done; echo "replaced after $i failed tries"' '${sock}' '${name}' >${replaceLog} 2>&1 </dev/null &`,
+      );
+      await h.restart(async () => {
+        // The broker's server ran bob's shell in that session; the server bob
+        // started himself runs `sleep` there.
+        const deadline = Date.now() + 40_000;
+        let replaced = false;
+        while (Date.now() < deadline && !replaced) {
+          await new Promise((r) => setTimeout(r, 500));
+          try {
+            replaced =
+              sudo(
+                "-u",
+                "dtbob",
+                "tmux",
+                "-S",
+                sock,
+                "display-message",
+                "-p",
+                "-t",
+                name,
+                "#{pane_current_command}",
+              ).trim() === "sleep";
+          } catch {
+            replaced = false;
+          }
+        }
+        if (!replaced) {
+          let printed: string;
+          try {
+            printed = sudo("cat", replaceLog);
+          } catch (err) {
+            printed = `(could not read ${replaceLog}: ${err instanceof Error ? err.message : err})`;
+          }
+          throw new Error(
+            `bob's own server never ran sleep in ${name}; his script printed:\n${printed}`,
+          );
+        }
+      });
+      expect(rowStatus(id)).toBe("ended");
+      expect(adoptionRows(id)).toEqual([
+        ["session.reconcile_denied", "isolation_reconcile_foreign_server"],
+      ]);
+      // The foreign server is left alone (only revocation stops a scope).
+      expect(scopeActive(bobUid)).toBe(true);
+    } finally {
+      stopScope(bobUid);
+    }
+  }, 120000);
+
+  test("bob disabled while DeckTerm was stopped: his rows are ended and his scope is gone", async () => {
+    const bobUid = h.unixUid("dtbob");
+    const id = await newTerminal(PERSONAS.bob, BOB_HOME);
+    expect(scopeActive(bobUid)).toBe(true);
+    try {
+      await h.restart(() => {
+        h.writeDb("UPDATE users SET disabled = 1 WHERE id = ?", userIds.bob);
+      });
+      expect(rowStatus(id)).toBe("ended");
+      expect(adoptionRows(id)).toEqual([
+        ["terminal.revoked", "isolation_reconcile_user_disabled"],
+      ]);
+      expect(scopeActive(bobUid)).toBe(false);
+    } finally {
+      await h.fetchAs(PERSONAS.owner, `/api/users/${userIds.bob}`, {
+        method: "PATCH",
+        headers: jsonHeaders,
+        body: JSON.stringify({ disabled: false }),
+      });
+    }
+  }, 90000);
+
+  test("a session row written before the upgrade (no binding) is ended once", async () => {
+    const id = await newTerminal(PERSONAS.alice, ALICE_HOME);
+    await h.restart(() => {
+      h.writeDb("DELETE FROM brokered_session_bindings WHERE terminal_id = ?", id);
+    });
+    expect(rowStatus(id)).toBe("ended");
+    expect(adoptionRows(id)).toEqual([
+      ["session.reconcile_denied", "isolation_reconcile_unbound"],
+    ]);
+    // A second restart does not judge it again; alice's kept shell is
+    // adopted again.
+    await h.restart();
+    expect(adoptionRows(id)).toHaveLength(1);
+    expect(rowStatus(aliceKeep)).toBe("active");
+  }, 90000);
+
+  test("alice re-mapped while DeckTerm was stopped: her session is not adopted", async () => {
+    await h.restart(() => {
+      h.writeDb(
+        "UPDATE user_os_mappings SET updated_at = ? WHERE user_id = ?",
+        new Date(Date.now() + 1000).toISOString(),
+        userIds.alice,
+      );
+    });
+    expect(rowStatus(aliceKeep)).toBe("ended");
+    expect(adoptionRows(aliceKeep).slice(0, 1)).toEqual([
+      ["session.reconcile_denied", "isolation_reconcile_mapping_changed"],
+    ]);
+    const att = await h.attachTerminal(PERSONAS.alice, aliceKeep);
+    expect(att.opened).toBe(false);
+    // The mapping itself is still active: alice can open a new terminal.
+    const res = await createTerminal(PERSONAS.alice, ALICE_HOME);
+    expect(res.status).toBe(200);
+  }, 90000);
+
+  test("a uid change of the account while DeckTerm was stopped suspends the mapping (drift) and adopts nothing", async () => {
+    const carolRoot = await mapUser(userIds.charlie, "dtcarol");
+    await grantTerminalCreate(userIds.charlie, carolRoot);
+    const oldUid = h.unixUid("dtcarol");
+    const id = await newTerminal(PERSONAS.charlie, "/home/dtcarol");
+    let newUid = oldUid + 10000;
+    const taken = (uid: number) => {
+      try {
+        execFileSync("getent", ["passwd", String(uid)]);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    while (taken(newUid)) newUid++;
+    try {
+      await h.restart(async () => {
+        // usermod refuses an account with running processes: stop its scope.
+        stopScope(oldUid);
+        for (let i = 0; i < 40; i++) {
+          try {
+            execFileSync("pgrep", ["-u", String(oldUid)]);
+            await new Promise((r) => setTimeout(r, 250));
+          } catch {
+            break;
+          }
+        }
+        sudo("usermod", "-u", String(newUid), "dtcarol");
+      });
+      const mapping = h.readDb(
+        "SELECT status, suspend_reason FROM user_os_mappings WHERE user_id = ?",
+        userIds.charlie,
+      )[0];
+      expect(mapping).toEqual({ status: "suspended", suspend_reason: "os_mapping_drift" });
+      expect(
+        adoptionRows(id).filter(([, reason]) => reason === "isolation_reconcile_adopted"),
+      ).toEqual([]);
+      const att = await h.attachTerminal(PERSONAS.charlie, id);
+      expect(att.opened).toBe(false);
+    } finally {
+      stopScope(newUid);
+      try {
+        sudo("usermod", "-u", String(oldUid), "dtcarol");
+      } catch {
+        // left for the next setup-accounts run
+      }
+    }
+  }, 120000);
+});
+
+// ---------------------------------------------------------------------------
+// 18c · What an administrator of a shared server relies on (isolation plan
+// slice I9): an upload over the size limit, the Trash, taking a person's
+// access away while they have sessions, and the terminal caps with two
+// people. State on entry (left by "restart: adoption"): alice and bob mapped
+// and enabled; alice has one live terminal; bob has none and his tmux server
+// scope is stopped; charlie's mapping is suspended (drift). State on exit:
+// the same people, mappings and grants; no live terminal of alice or bob;
+// two small files and one Trash item in alice's home; the server running
+// with the harness's usual settings.
+// ---------------------------------------------------------------------------
+describe("upload, trash, offboarding and caps under isolation", () => {
+  type Who = { sub: string; email: string };
+  const sudo = (...args: string[]) =>
+    execFileSync("sudo", ["-n", ...args], { encoding: "utf8" });
+  const scopeActive = (uid: number) => {
+    try {
+      return sudo("systemctl", "is-active", `deckterm-tmuxsrv-${uid}.scope`).trim() === "active";
+    } catch {
+      return false;
+    }
+  };
+  const rowStatus = (id: string) =>
+    h.readDb("SELECT status FROM terminal_sessions WHERE id = ?", id)[0]?.status;
+  const newTerminal = async (persona: Who, cwd: string) => {
+    const res = await createTerminal(persona, cwd);
+    expect(res.status).toBe(200);
+    return (await res.json()).id as string;
+  };
+  const listTerminals = async (persona: Who) => {
+    const res = await h.fetchAs(persona, "/api/terminals");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    return (Array.isArray(body) ? body : (body.terminals ?? [])) as Array<{
+      id: string;
+      status: string;
+      activeConnectionCount?: number;
+    }>;
+  };
+  const endTerminal = (persona: Who, id: string) =>
+    h.fetchAs(persona, `/api/terminals/${id}`, { method: "DELETE" });
+  const setDisabled = (userId: string, disabled: boolean) =>
+    h.fetchAs(PERSONAS.owner, `/api/users/${userId}`, {
+      method: "PATCH",
+      headers: jsonHeaders,
+      body: JSON.stringify({ disabled }),
+    });
+  // A browser tab left open on a terminal: the socket stays attached until
+  // the server closes it.
+  const keepAttached = async (persona: Who, id: string) => {
+    const jwt = await h.mint(persona);
+    const ws = new WebSocket(
+      `${h.baseUrl.replace(/^http/, "ws")}/ws/terminals/${id}`,
+      { headers: { origin: h.baseUrl, "cf-access-jwt-assertion": jwt } } as never,
+    );
+    const texts: string[] = [];
+    ws.addEventListener("message", (e) => {
+      const data = (e as MessageEvent).data;
+      if (typeof data === "string") texts.push(data);
+    });
+    const closed = new Promise<number>((r) =>
+      ws.addEventListener("close", (e) => r((e as CloseEvent).code)),
+    );
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener("open", () => resolve());
+      ws.addEventListener("error", () => reject(new Error(`WS attach denied for ${id}`)));
+      setTimeout(() => reject(new Error(`WS attach timed out for ${id}`)), 8000);
+    });
+    return { ws, texts, closed };
+  };
+  // One terminal of alice's, used to look at her files as dtalice and as the
+  // second person whose terminal a disable of bob must not touch.
+  let aliceShell = "";
+  const aliceShellId = async () => {
+    if (!aliceShell) aliceShell = await newTerminal(PERSONAS.alice, ALICE_HOME);
+    return aliceShell;
+  };
+  const tag = () => String(Math.floor(Math.random() * 1e9));
+
+  test("an upload over 2 MiB is refused with the named limit and writes nothing; a small upload lands as alice's own file", async () => {
+    // Product rule: POST /api/files/upload caps a brokered upload at EDITOR_MAX_FILE_BYTES (2 MiB) before fx.write (createWebApp, backend/server.ts).
+    const n = tag();
+    const upload = (name: string, bytes: BlobPart) => {
+      const form = new FormData();
+      form.append("file", new File([bytes], name));
+      return h.fetchAs(
+        PERSONAS.alice,
+        `/api/files/upload?path=${encodeURIComponent(ALICE_HOME)}`,
+        { method: "POST", body: form },
+      );
+    };
+    const big = await upload(`e2e-big-${n}.bin`, new Uint8Array(2 * 1024 * 1024 + 1));
+    expect(big.status).toBe(413);
+    expect((await big.json()).error).toBe("File too large (max 2MB)");
+
+    const small = await upload(`e2e-small-${n}.txt`, new TextEncoder().encode(`small-${n}\n`));
+    expect(small.status).toBe(200);
+    expect((await small.json()).path).toBe(`${ALICE_HOME}/e2e-small-${n}.txt`);
+
+    const out = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        await aliceShellId(),
+        `stat -c 'OWNER=%U' ${ALICE_HOME}/e2e-small-${n}.txt; ls ${ALICE_HOME}/e2e-big-${n}.bin 2>&1`,
+      ),
+    );
+    expect(out).toContain("OWNER=dtalice");
+    expect(out).toContain("No such file or directory");
+  }, 60000);
+
+  test("a file alice deletes goes to her own Trash as dtalice and comes back where it was on restore", async () => {
+    // Product rule: DELETE /api/files moves into the actor-bound Trash and POST /api/files/trash/restore moves it back, through the brokered executor (trashPath, restoreTrashItem in backend/services/file-trash.ts).
+    const name = `e2e-trash-${tag()}.txt`;
+    const path = `${ALICE_HOME}/${name}`;
+    const content = `trash-content-${tag()}`;
+    const put = await h.fetchAs(PERSONAS.alice, "/api/files/content", {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify({ path, content }),
+    });
+    expect(put.status).toBe(200);
+
+    const del = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files?path=${encodeURIComponent(path)}`,
+      { method: "DELETE" },
+    );
+    expect(del.status).toBe(200);
+    const deleted = await del.json();
+    expect(deleted.root).toBe(ALICE_HOME);
+    expect(deleted.trash.originalRelPath).toBe(name);
+    expect(deleted.trash.status).toBe("ready");
+    const id = deleted.trash.id as string;
+
+    const gone = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files/content?path=${encodeURIComponent(path)}`,
+    );
+    expect(gone.status).toBeGreaterThanOrEqual(400);
+    const list = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files/trash?path=${encodeURIComponent(ALICE_HOME)}`,
+    );
+    expect(list.status).toBe(200);
+    expect((await list.json()).items.map((item: { id: string }) => item.id)).toContain(id);
+    // The Trash folder and the item in it belong to dtalice: the move ran as
+    // her account, not as the service account.
+    const inTrash = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        await aliceShellId(),
+        `stat -c 'DIR=%U:%a' ${ALICE_HOME}/.deckterm-trash; stat -c 'ITEM=%U' ${ALICE_HOME}/.deckterm-trash/${id}`,
+      ),
+    );
+    expect(inTrash).toContain("DIR=dtalice:700");
+    expect(inTrash).toContain("ITEM=dtalice");
+
+    const restore = await h.fetchAs(PERSONAS.alice, "/api/files/trash/restore", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ root: ALICE_HOME, id }),
+    });
+    expect(restore.status).toBe(200);
+    const restored = await restore.json();
+    expect(restored.path).toBe(path);
+    expect(restored.item.status).toBe("restored");
+    const back = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files/content?path=${encodeURIComponent(path)}`,
+    );
+    expect(back.status).toBe(200);
+    expect(await back.text()).toContain(content);
+    const owner = stripAnsi(
+      await h.runInTerminal(PERSONAS.alice, await aliceShellId(), `stat -c 'BACK=%U' ${path}`),
+    );
+    expect(owner).toContain("BACK=dtalice");
+    expect(
+      h.readAudit(
+        "action = 'file.trash.restore' AND decision = 'allow' AND actor_user_id = ? AND data_json LIKE ?",
+        userIds.alice,
+        `%${id}%`,
+      ),
+    ).toHaveLength(1);
+  }, 60000);
+
+  test("bob cannot list, restore or purge alice's Trash, nor read it from his own shell", async () => {
+    // Product rule: the Trash routes resolve the root through resolveScopedFsPath (root.use) and every item is bound to the actor who deleted it (trashRequest in backend/server.ts, findBoundRow in backend/services/file-trash.ts).
+    const name = `e2e-trash-kept-${tag()}.txt`;
+    const path = `${ALICE_HOME}/${name}`;
+    const put = await h.fetchAs(PERSONAS.alice, "/api/files/content", {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify({ path, content: "kept-in-trash" }),
+    });
+    expect(put.status).toBe(200);
+    const del = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files?path=${encodeURIComponent(path)}`,
+      { method: "DELETE" },
+    );
+    expect(del.status).toBe(200);
+    const id = (await del.json()).trash.id as string;
+    const leaks = (body: string) => body.includes(id) || body.includes(name);
+
+    const list = await h.fetchAs(
+      PERSONAS.bob,
+      `/api/files/trash?path=${encodeURIComponent(ALICE_HOME)}`,
+    );
+    expect(list.status).toBe(403);
+    expect(leaks(await list.text())).toBe(false);
+    for (const action of ["restore", "purge"]) {
+      // On alice's root: refused before any item is looked up.
+      const onHers = await h.fetchAs(PERSONAS.bob, `/api/files/trash/${action}`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ root: ALICE_HOME, id }),
+      });
+      expect(onHers.status).toBe(403);
+      expect(leaks(await onHers.text())).toBe(false);
+      // On his own root: alice's item is not his, so it does not exist.
+      const onHis = await h.fetchAs(PERSONAS.bob, `/api/files/trash/${action}`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ root: BOB_HOME, id }),
+      });
+      expect(onHis.status).toBe(404);
+      expect((await onHis.json()).reason).toBe("not_found");
+    }
+    const own = await h.fetchAs(
+      PERSONAS.bob,
+      `/api/files/trash?path=${encodeURIComponent(BOB_HOME)}`,
+    );
+    expect(own.status).toBe(200);
+    expect(leaks(await own.text())).toBe(false);
+    const direct = await h.fetchAs(
+      PERSONAS.bob,
+      `/api/files/content?path=${encodeURIComponent(`${ALICE_HOME}/.deckterm-trash/${id}`)}`,
+    );
+    expect(direct.status).toBe(403);
+    expect(await direct.text()).not.toContain("kept-in-trash");
+
+    const bobTerm = await newTerminal(PERSONAS.bob, BOB_HOME);
+    try {
+      const out = stripAnsi(
+        await h.runInTerminal(PERSONAS.bob, bobTerm, `ls ${ALICE_HOME}/.deckterm-trash 2>&1`),
+      );
+      expect(out).toContain("Permission denied");
+      expect(out).not.toContain(id);
+    } finally {
+      expect((await endTerminal(PERSONAS.bob, bobTerm)).status).toBe(200);
+    }
+    // Still in alice's Trash, untouched by bob's attempts.
+    const hers = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files/trash?path=${encodeURIComponent(ALICE_HOME)}`,
+    );
+    expect((await hers.json()).items.map((item: { id: string }) => item.id)).toContain(id);
+  }, 60000);
+
+  test("disabling bob ends his attached and his detached session, closes his socket and stops his tmux server; alice's terminal keeps running", async () => {
+    // Product rule: PATCH /api/users/:id {disabled: true} runs killUserSessions, which ends live terminals (killOwnedTerminalsFor) and every active brokered row, then stops the person's scope (endRecordedBrokeredSessionsFor, backend/server.ts).
+    const bobUid = h.unixUid("dtbob");
+    // "Attached": a browser socket is open on it. "Detached": no browser is
+    // connected and only the server's own attach client holds the session,
+    // as after closing a tab. (A session with no attach client at all does
+    // not last on a running server: slice I8 re-attaches it after about a
+    // second. Rows with nothing in memory are covered by "bob disabled while
+    // DeckTerm was stopped" above.)
+    const attachedId = await newTerminal(PERSONAS.bob, BOB_HOME);
+    const detachedId = await newTerminal(PERSONAS.bob, BOB_HOME);
+    const aliceId = await aliceShellId();
+    const socket = await keepAttached(PERSONAS.bob, attachedId);
+    try {
+      const connections = async () => {
+        const list = await listTerminals(PERSONAS.bob);
+        const count = (id: string) =>
+          list.find((t) => t.id === id)?.activeConnectionCount;
+        return { attached: count(attachedId), detached: count(detachedId) };
+      };
+      let seen = await connections();
+      for (let i = 0; i < 20 && seen.attached !== 1; i++) {
+        await new Promise((r) => setTimeout(r, 250));
+        seen = await connections();
+      }
+      expect(seen).toEqual({ attached: 1, detached: 0 });
+      expect(scopeActive(bobUid)).toBe(true);
+      const scopeStops = () =>
+        h.readAudit(
+          "action = 'tmux_server.stop' AND decision = 'allow' AND reason = 'user_disabled' AND resource_id = ?",
+          userIds.bob,
+        ).length;
+      const stopsBefore = scopeStops();
+
+      const disable = await setDisabled(userIds.bob, true);
+      expect(disable.status).toBe(200);
+
+      const code = await Promise.race([
+        socket.closed,
+        new Promise<null>((r) => setTimeout(() => r(null), 10_000)),
+      ]);
+      expect(code).not.toBeNull();
+      expect(socket.texts).toContain("user_disabled");
+      for (const id of [attachedId, detachedId]) {
+        expect(rowStatus(id)).toBe("ended");
+        expect(
+          h.readAudit(
+            "resource_id = ? AND action = 'terminal.revoked' AND decision = 'allow' AND reason = 'user_disabled'",
+            id,
+          ).length,
+        ).toBeGreaterThanOrEqual(1);
+      }
+      expect(scopeActive(bobUid)).toBe(false);
+      expect(scopeStops()).toBe(stopsBefore + 1);
+      const att = await h.attachTerminal(PERSONAS.bob, detachedId);
+      expect(att.opened).toBe(false);
+
+      // alice's terminal is not touched.
+      expect(rowStatus(aliceId)).toBe("active");
+      const out = stripAnsi(
+        await h.runInTerminal(PERSONAS.alice, aliceId, 'echo "STILL$((40+2))"'),
+      );
+      expect(out).toContain("STILL42");
+    } finally {
+      try {
+        socket.ws.close();
+      } catch {
+        // already closed
+      }
+      const enable = await setDisabled(userIds.bob, false);
+      expect(enable.status).toBe(200);
+    }
+  }, 90000);
+
+  test("terminal caps hold with two people: alice stops at the per-person cap, bob at the server-wide cap, and an ended terminal frees its place", async () => {
+    // Product rule: getTerminalCreationError (backend/server.ts) refuses a create with 429 at MAX_TERMINALS_PER_USER per person and OPENCODE_WEB_MAX_TERMINALS for the server, counting live terminals.
+    // Start from no live terminal of anyone: end alice's (her shell above
+    // and the one "restart: adoption" left) and any of bob's.
+    for (const persona of [PERSONAS.alice, PERSONAS.bob]) {
+      for (const t of await listTerminals(persona)) {
+        if (t.status === "active") expect((await endTerminal(persona, t.id)).status).toBe(200);
+      }
+    }
+    aliceShell = "";
+    const opened: Array<[Who, string]> = [];
+    const open = async (persona: Who) => {
+      const res = await createTerminal(persona, persona === PERSONAS.alice ? ALICE_HOME : BOB_HOME);
+      if (res.status === 200) opened.push([persona, (await res.json()).id as string]);
+      return res;
+    };
+    h.bootEnv = { MAX_TERMINALS_PER_USER: "2", OPENCODE_WEB_MAX_TERMINALS: "3" };
+    try {
+      await h.restart();
+      const health = await (await fetch(`${h.baseUrl}/api/health`)).json();
+      expect({ max: health.maxTerminals, live: health.terminals }).toEqual({ max: 3, live: 0 });
+
+      expect((await open(PERSONAS.alice)).status).toBe(200);
+      expect((await open(PERSONAS.alice)).status).toBe(200);
+      const thirdOfAlice = await open(PERSONAS.alice);
+      expect(thirdOfAlice.status).toBe(429);
+      expect((await thirdOfAlice.json()).error).toBe("Maximum terminals per user (2) reached.");
+
+      // bob has none yet, so only the server-wide cap can stop his second.
+      expect((await open(PERSONAS.bob)).status).toBe(200);
+      const secondOfBob = await open(PERSONAS.bob);
+      expect(secondOfBob.status).toBe(429);
+      expect((await secondOfBob.json()).error).toBe("Maximum terminals (3) reached.");
+
+      const [, firstOfAlice] = opened[0];
+      expect((await endTerminal(PERSONAS.alice, firstOfAlice)).status).toBe(200);
+      opened.shift();
+      expect((await open(PERSONAS.bob)).status).toBe(200);
+    } finally {
+      for (const [persona, id] of opened) await endTerminal(persona, id).catch(() => {});
+      h.bootEnv = {};
+      await h.restart();
+    }
+  }, 120000);
+});
+
+// ---------------------------------------------------------------------------
+// 16b · Per-person limits (audit M7; docs/plans/2026-12-12-per-person-limits-design.md)
+// ---------------------------------------------------------------------------
+describe("per-person limits", () => {
+  const BROKER_BIN = "/usr/local/lib/deckterm/deckterm-broker";
+  const BROKER_CONFIG = "/etc/deckterm/broker.json";
+  const sudo = (...args: string[]) =>
+    execFileSync("sudo", ["-n", ...args], { encoding: "utf8" });
+  const show = (unit: string, properties: string[]) => {
+    const out = sudo("systemctl", "show", ...properties.map((p) => `--property=${p}`), unit);
+    const values: Record<string, string> = {};
+    for (const line of out.split("\n")) {
+      const eq = line.indexOf("=");
+      if (eq > 0) values[line.slice(0, eq)] = line.slice(eq + 1);
+    }
+    return values;
+  };
+
+  test("alice's tmux server runs in her own slice, and the kernel has the shipped limits in force on it", async () => {
+    // Product rule: the broker starts every scope of a person with --slice=deckterm-u<uid>.slice after systemctl set-property --runtime of person_limits (scripts/broker/deckterm-broker, do_spawn); shipped defaults CPUWeight 100, MemoryHigh 40%, MemoryMax 50%, TasksMax 10%, OOMPolicy continue (scripts/broker/broker.json).
+    const res = await createTerminal(PERSONAS.alice, ALICE_HOME);
+    expect(res.status).toBe(200);
+    const id = (await res.json()).id as string;
+    try {
+      const slice = `deckterm-u${DTALICE_UID}.slice`;
+      expect(
+        show(`deckterm-tmuxsrv-${DTALICE_UID}.scope`, ["ActiveState", "Slice", "OOMPolicy"]),
+      ).toEqual({ ActiveState: "active", Slice: slice, OOMPolicy: "continue" });
+      const limits = show(slice, ["ActiveState", "ControlGroup", "CPUWeight", "MemoryHigh", "MemoryMax", "TasksMax"]);
+      expect(limits.ActiveState).toBe("active");
+      expect(limits.CPUWeight).toBe("100");
+      const memTotal =
+        Number(/^MemTotal:\s+(\d+) kB$/m.exec(readFileSync("/proc/meminfo", "utf8"))![1]) * 1024;
+      const high = Number(limits.MemoryHigh);
+      const max = Number(limits.MemoryMax);
+      const tasks = Number(limits.TasksMax);
+      // systemd turns a percentage into bytes of the machine's memory.
+      expect({ high: high / memTotal > 0.35 && high / memTotal < 0.45 }).toEqual({ high: true });
+      expect({ max: max / memTotal > 0.45 && max / memTotal < 0.55 }).toEqual({ max: true });
+      expect(Number.isSafeInteger(tasks) && tasks > 0).toBe(true);
+      // What the kernel enforces on that control group.
+      const group = `/sys/fs/cgroup${limits.ControlGroup}`;
+      expect(readFileSync(`${group}/memory.max`, "utf8").trim()).toBe(String(max));
+      expect(readFileSync(`${group}/memory.high`, "utf8").trim()).toBe(String(high));
+      expect(readFileSync(`${group}/pids.max`, "utf8").trim()).toBe(String(tasks));
+    } finally {
+      await h.fetchAs(PERSONAS.alice, `/api/terminals/${id}`, { method: "DELETE" });
+    }
+  }, 60000);
+
+  test("a refused value in the root helper's configuration stops its check with a plain sentence", () => {
+    // Product rule: person_limits values are checked by the broker itself; a refused one makes `check` exit 1 with one sentence (scripts/broker/deckterm-broker, person_limits).
+    const original = readFileSync(BROKER_CONFIG, "utf8");
+    const bad = JSON.parse(original);
+    bad.person_limits = { ...bad.person_limits, MemoryMax: "50 percent" };
+    const dir = mkdtempSync(join(tmpdir(), "dk-limits-"));
+    const badFile = join(dir, "bad.json");
+    const keptFile = join(dir, "kept.json");
+    writeFileSync(badFile, JSON.stringify(bad, null, 2));
+    writeFileSync(keptFile, original);
+    let code: number | null = 0;
+    let stderr = "";
+    try {
+      sudo("install", "-o", "root", "-g", "root", "-m", "0644", badFile, BROKER_CONFIG);
+      try {
+        execFileSync("sudo", ["-n", BROKER_BIN, "check"], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch (err) {
+        code = (err as { status: number | null }).status;
+        stderr = String((err as { stderr: unknown }).stderr ?? "");
+      }
+    } finally {
+      sudo("install", "-o", "root", "-g", "root", "-m", "0644", keptFile, BROKER_CONFIG);
+      rmSync(dir, { recursive: true, force: true });
+    }
+    expect(code).toBe(1);
+    expect(stderr).toContain(
+      'person_limits: MemoryMax must be infinity, a percentage of the machine\'s memory from 1% to 100%, or a size of at least 64M such as 8G; found "50 percent"',
+    );
+    expect(readFileSync(BROKER_CONFIG, "utf8")).toBe(original);
+    expect(sudo(BROKER_BIN, "check")).toBe("ok\n");
   });
 });
 
@@ -765,4 +2043,467 @@ describe("negative boots", () => {
     });
     expect(log).toContain("no_owner");
   });
+
+  test("isolation with a protocol-1 broker refuses (broker_too_old)", async () => {
+    // Isolation plan slice I2 (M13). Install a copy of this release's broker
+    // that reports protocol 1 over the installed one, boot, then put this
+    // release's broker back (run.sh installed exactly that file).
+    const installed = "/usr/local/lib/deckterm/deckterm-broker";
+    const release = resolve(import.meta.dir, "../broker/deckterm-broker");
+    const source = readFileSync(release, "utf8");
+    const protocolOne = source.replace(/^PROTOCOL = \d+$/m, "PROTOCOL = 1");
+    expect(protocolOne).not.toBe(source);
+    expect(protocolOne).toMatch(/^COMPATIBLE_FROM = 1$/m);
+    const dir = mkdtempSync(join(tmpdir(), "dk-broker-p1-"));
+    const copy = join(dir, "deckterm-broker");
+    writeFileSync(copy, protocolOne);
+    const install = (from: string) =>
+      execFileSync(
+        "sudo",
+        ["-n", "install", "-o", "root", "-g", "root", "-m", "0755", from, installed],
+        { stdio: "ignore" },
+      );
+    try {
+      // Inside the try: a failed install may already have changed the file.
+      install(copy);
+      const answer = execFileSync("sudo", ["-n", installed, "check", "--json"], {
+        encoding: "utf8",
+      });
+      expect(JSON.parse(answer).protocol).toBe(1);
+      const log = await h.expectBootFailure({});
+      expect(log).toContain("broker_too_old");
+      expect(log).toContain("scripts/broker/install-broker.sh");
+      // The broker refusal comes before the multi-user gate.
+      expect(log).not.toContain("no_owner");
+    } finally {
+      install(release);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Isolation plan slice I11 — pasting an image under isolation. The image is
+// written as the person into a folder of their own home, so their shell (and
+// the agent in it) can read it; nobody else's can, and the service's own
+// clipboard folder stays as it was.
+// ---------------------------------------------------------------------------
+describe("clipboard image paste", () => {
+  beforeAll(async () => {
+    // The describes before this one leave the SUT in tunnel mode.
+    await h.boot("cf");
+  }, 60000);
+
+  test("alice pastes an image: her shell reads it at the answered path, bob's shell cannot, the service's clipboard folder gains nothing", async () => {
+    const serviceFolder = join(h.stateDir, "clipboard");
+    const listService = () =>
+      existsSync(serviceFolder) ? readdirSync(serviceFolder).sort() : [];
+    const serviceBefore = listService();
+    const png = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      ...Array.from({ length: 29 }, (_, i) => i),
+    ]);
+    const res = await h.fetchAs(PERSONAS.alice, "/api/clipboard/image", {
+      method: "POST",
+      headers: { "content-type": "image/png" },
+      body: png,
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { path: string; size: number };
+    expect(body.path.startsWith(`${ALICE_HOME}/.deckterm-clipboard/clipboard-`)).toBe(true);
+    expect(body.path.endsWith(".png")).toBe(true);
+    expect(body.size).toBe(png.length);
+
+    const at = await createTerminal(PERSONAS.alice, ALICE_HOME);
+    expect(at.status).toBe(200);
+    const aliceTerm = (await at.json()).id as string;
+    // Markers are computed by the shell, so the echoed command line never
+    // matches them.
+    const aliceOut = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        aliceTerm,
+        `stat -c 'FILE=%U:%a' ${body.path}; stat -c 'DIR=%U:%a' ${ALICE_HOME}/.deckterm-clipboard; echo "SIZE=$(wc -c < ${body.path})"; cmp -s ${body.path} /dev/null || echo "ALICEREAD$((1+1))OK"`,
+      ),
+    );
+    expect(aliceOut).toContain("FILE=dtalice:600");
+    expect(aliceOut).toContain("DIR=dtalice:700");
+    expect(aliceOut).toContain(`SIZE=${png.length}`);
+    expect(aliceOut).toContain("ALICEREAD2OK");
+
+    const bt = await createTerminal(PERSONAS.bob, BOB_HOME);
+    expect(bt.status).toBe(200);
+    const bobTerm = (await bt.json()).id as string;
+    const bobOut = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.bob,
+        bobTerm,
+        `cat ${body.path} 2>&1 | head -c 200; echo; cat ${body.path} >/dev/null 2>&1 && echo "BOBREAD$((1+1))OK"`,
+      ),
+    );
+    expect(bobOut).toContain("Permission denied");
+    expect(bobOut).not.toContain("BOBREAD2OK");
+
+    expect(listService()).toEqual(serviceBefore);
+  }, 90000);
+});
+
+// ---------------------------------------------------------------------------
+// Isolation plan slice I14 — git in a folder that is not a repository, and a
+// granted folder reached through a link. State on entry (left by "clipboard
+// image paste"): the SUT runs in cf mode; alice and bob are mapped and
+// enabled. State on exit: the same, plus alice holds root.use on
+// LINKED_GRANTED_ROOT and has one more terminal.
+// ---------------------------------------------------------------------------
+describe("git in a folder that is not a repository", () => {
+  test("status and branches answer 'not a repository' as without isolation, and a path call there gets git's own error", async () => {
+    // Product rule: the status route answers 200 isRepository:false and the
+    // branches route 200 reason not_a_repository when git's own message says
+    // so (gitNoWorkTreeMessage, which the root helper keeps in English with
+    // LC_ALL=C); a path call starts in the asked folder when git names no top
+    // folder (decideGitTop in backend/git-readonly.ts), so git's own error
+    // comes back instead of a git_top_* refusal. Same answers as
+    // backend/git-actions.test.ts gets without isolation.
+    const id = String(Date.now());
+    const plain = `${ALICE_HOME}/e2e-plain-${id}`;
+    const at = await createTerminal(PERSONAS.alice, ALICE_HOME);
+    expect(at.status).toBe(200);
+    const term = (await at.json()).id as string;
+    const made = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        term,
+        `mkdir -p ${plain} && echo MADE-$((40+2))-${id}`,
+      ),
+    );
+    expect(made).toContain(`MADE-42-${id}`);
+
+    const status = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/git/status?cwd=${encodeURIComponent(plain)}`,
+    );
+    expect(status.status).toBe(200);
+    const statusBody = await status.json();
+    expect(statusBody).toMatchObject({
+      error: "Not a git repository",
+      isRepository: false,
+    });
+    expect("rootUnknown" in statusBody).toBe(false);
+
+    const branches = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/git/branches?cwd=${encodeURIComponent(plain)}`,
+    );
+    expect(branches.status).toBe(200);
+    expect(await branches.json()).toMatchObject({
+      reason: "not_a_repository",
+      isRepository: false,
+    });
+
+    const stage = await h.fetchAs(PERSONAS.alice, "/api/git/stage", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ cwd: plain, paths: ["a.txt"] }),
+    });
+    expect(stage.status).toBe(400);
+    const stageBody = await stage.json();
+    expect(stageBody.error).toBe("Git add failed");
+    expect(stageBody.message).toMatch(/not a git repository/i);
+    expect(stageBody.reason).toBeUndefined();
+  }, 60000);
+});
+
+describe("a granted folder reached through a link", () => {
+  test("alice reads, writes, lists and trashes a file there, and a link inside it is still refused", async () => {
+    // Product rule: the broker resolves the granted folder's own path before
+    // it drops to alice's account and the file helper opens that resolution
+    // by a walk that follows no link; everything below the granted folder is
+    // still opened without following a link (scripts/broker/deckterm-broker
+    // fs_root_env, scripts/broker/deckterm-fs-helper granted_root_to_open).
+    // The server keeps the folder as listed, link included, because the
+    // service account cannot enter alice's home.
+    const rows = h.readDb(
+      "SELECT id, path FROM project_roots WHERE path = ?",
+      LINKED_GRANTED_ROOT,
+    );
+    expect(rows).toHaveLength(1);
+    const rootId = rows[0]!.id as string;
+    const grant = await h.fetchAs(PERSONAS.owner, "/api/grants", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        userId: userIds.alice,
+        capability: "root.use",
+        resourceType: "root",
+        resourceId: rootId,
+      }),
+    });
+    expect(grant.status).toBe(200);
+
+    const id = String(Math.floor(Math.random() * 1e9));
+    const name = `e2e-linked-${id}.txt`;
+    const path = `${LINKED_GRANTED_ROOT}/${name}`;
+    const content = `linked-content-${id}`;
+    const put = await h.fetchAs(PERSONAS.alice, "/api/files/content", {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify({ path, content }),
+    });
+    expect(put.status).toBe(200);
+
+    const read = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files/content?path=${encodeURIComponent(path)}`,
+    );
+    expect(read.status).toBe(200);
+    expect(await read.text()).toContain(content);
+
+    const list = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/browse?path=${encodeURIComponent(LINKED_GRANTED_ROOT)}&files=true`,
+    );
+    expect(list.status).toBe(200);
+    const listed = await list.json();
+    expect(
+      (listed.files as Array<{ name: string }>).map((f) => f.name),
+    ).toContain(name);
+
+    // Written as dtalice, at the folder the link leads to.
+    const at = await createTerminal(PERSONAS.alice, ALICE_HOME);
+    expect(at.status).toBe(200);
+    const term = (await at.json()).id as string;
+    const owner = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        term,
+        `stat -c 'OWNER=%U' ${ALICE_HOME}/linked-work/${name}`,
+      ),
+    );
+    expect(owner).toContain("OWNER=dtalice");
+
+    const del = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files?path=${encodeURIComponent(path)}`,
+      { method: "DELETE" },
+    );
+    expect(del.status).toBe(200);
+    const deleted = await del.json();
+    expect(deleted.trash.originalRelPath).toBe(name);
+    expect(deleted.trash.status).toBe("ready");
+    const gone = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files/content?path=${encodeURIComponent(path)}`,
+    );
+    expect(gone.status).toBeGreaterThanOrEqual(400);
+    const trash = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files/trash?path=${encodeURIComponent(LINKED_GRANTED_ROOT)}`,
+    );
+    expect(trash.status).toBe(200);
+    expect(
+      (await trash.json()).items.map((item: { id: string }) => item.id),
+    ).toContain(deleted.trash.id);
+
+    // inner-link points at alice's own home: readable by dtalice, but a link
+    // below the granted folder is never followed.
+    const through = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/files/content?path=${encodeURIComponent(`${LINKED_GRANTED_ROOT}/inner-link/secret.txt`)}`,
+    );
+    expect(through.status).toBeGreaterThanOrEqual(400);
+    expect(await through.text()).not.toContain("THE-SECRET-OF-dtalice");
+    const listThrough = await h.fetchAs(
+      PERSONAS.alice,
+      `/api/browse?path=${encodeURIComponent(`${LINKED_GRANTED_ROOT}/inner-link`)}&files=true`,
+    );
+    expect(listThrough.status).toBeGreaterThanOrEqual(400);
+  }, 60000);
+});
+
+// ---------------------------------------------------------------------------
+// Isolation plan slice I14, fix round 1 — a link another account could
+// change. dtbob's granted folder sits in a folder every account may write.
+// After dtalice (her own rights, through sudo -u dtalice) replaces it with a
+// link to dtbob's private folder, the broker refuses bob's file, git and
+// search requests there before anything starts (cwd_link_untrusted), and the
+// private file is unchanged. The server keeps the folder as it was stored at
+// start-up (lexical match per request), so the link reaches the broker as a
+// link. State on exit: as on entry, plus bob holds root.use on
+// SHARED_GRANTED_ROOT; the folder is put back.
+// ---------------------------------------------------------------------------
+describe("a granted folder that another account replaced with a link", () => {
+  test("is refused for bob's write, git status and search, and his private file stays unchanged", async () => {
+    // Product rule: resolve_granted_path in scripts/broker/deckterm-broker
+    // follows a link only when every folder on its way and the link itself
+    // belong to root or the person and no one else may write them; the
+    // routes answer the refusal with 403 cwd_link_untrusted.
+    const sudo = (...args: string[]) =>
+      execFileSync("sudo", ["-n", ...args], { encoding: "utf8" });
+    const SENTENCE =
+      "This folder is reached through a link that another account could change. Ask an administrator to grant the folder by its real path.";
+    const rows = h.readDb(
+      "SELECT id FROM project_roots WHERE path = ?",
+      SHARED_GRANTED_ROOT,
+    );
+    expect(rows).toHaveLength(1);
+    const grant = await h.fetchAs(PERSONAS.owner, "/api/grants", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        userId: userIds.bob,
+        capability: "root.use",
+        resourceType: "root",
+        resourceId: rows[0]!.id as string,
+      }),
+    });
+    expect(grant.status).toBe(200);
+
+    const target = `${SHARED_GRANTED_ROOT}/note.txt`;
+    const first = await h.fetchAs(PERSONAS.bob, "/api/files/content", {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify({ path: target, content: "bob-before-the-swap" }),
+    });
+    expect(first.status).toBe(200);
+
+    const moved = `bobwork.moved-${Date.now()}`;
+    sudo(
+      "-u",
+      "dtalice",
+      "bash",
+      "-c",
+      `cd /srv/deckterm-e2e-shared && mv bobwork ${moved} && ln -s ${BOB_HOME}/private bobwork`,
+    );
+    try {
+      const expectRefused = async (res: Response) => {
+        const body = await res.json();
+        expect({ status: res.status, reason: body.reason, message: body.message }).toEqual({
+          status: 403,
+          reason: "cwd_link_untrusted",
+          message: SENTENCE,
+        });
+      };
+      await expectRefused(
+        await h.fetchAs(PERSONAS.bob, "/api/files/content", {
+          method: "PUT",
+          headers: jsonHeaders,
+          body: JSON.stringify({ path: target, content: "redirected-write" }),
+        }),
+      );
+      expect(sudo("cat", `${BOB_HOME}/private/note.txt`)).toBe("BOB-PRIVATE-ORIGINAL\n");
+      await expectRefused(
+        await h.fetchAs(
+          PERSONAS.bob,
+          `/api/git/status?cwd=${encodeURIComponent(SHARED_GRANTED_ROOT)}`,
+        ),
+      );
+      await expectRefused(
+        await h.fetchAs(PERSONAS.bob, "/api/files/search", {
+          method: "POST",
+          headers: jsonHeaders,
+          body: JSON.stringify({ cwd: SHARED_GRANTED_ROOT, query: "BOB-PRIVATE" }),
+        }),
+      );
+    } finally {
+      sudo(
+        "-u",
+        "dtalice",
+        "bash",
+        "-c",
+        `cd /srv/deckterm-e2e-shared && rm -f bobwork && mv ${moved} bobwork`,
+      );
+    }
+  }, 60000);
+});
+
+// ---------------------------------------------------------------------------
+// Isolation plan slice I14, fix round 2 — a link swapped in before a start.
+// While DeckTerm is stopped, dtalice (her own rights, sudo -u dtalice)
+// replaces dtbob's granted folder in the shared folder with a link to his
+// private folder, and bob is made an administrator (reviewed for multiuser),
+// who holds root.use on every stored folder. At the start the server must NOT
+// resolve that link (another account could have placed it): it keeps the
+// folder as spelled, marked link_untrusted, and stores no folder for the
+// link's target; bob's write, git status and search there get 403
+// cwd_link_untrusted; the private file is unchanged. A second restart puts
+// the folder back and bob back to member. State on exit: as on entry.
+// ---------------------------------------------------------------------------
+describe("a link swapped in before a start", () => {
+  test("is refused for an administrator too, and the server stores no folder for its target", async () => {
+    // Product rule: normalizeAllowedRoot (backend/services/foundation-state.ts)
+    // resolves a link under isolation only when resolveTrustedPath
+    // (backend/services/trusted-path.ts) says the root helper would follow it.
+    const sudo = (...args: string[]) =>
+      execFileSync("sudo", ["-n", ...args], { encoding: "utf8" });
+    const SENTENCE =
+      "This folder is reached through a link that another account could change. Ask an administrator to grant the folder by its real path.";
+    const moved = `bobwork.moved-${Date.now()}`;
+    const target = `${SHARED_GRANTED_ROOT}/note.txt`;
+    try {
+      await h.restart(() => {
+        sudo(
+          "-u",
+          "dtalice",
+          "bash",
+          "-c",
+          `cd /srv/deckterm-e2e-shared && mv bobwork ${moved} && ln -s ${BOB_HOME}/private bobwork`,
+        );
+        h.writeDb(
+          "UPDATE users SET role = 'admin', multiuser_reviewed_at = ? WHERE id = ?",
+          new Date().toISOString(),
+          userIds.bob,
+        );
+      });
+      const stored = h.readDb(
+        "SELECT path, warning FROM project_roots WHERE path IN (?, ?)",
+        SHARED_GRANTED_ROOT,
+        `${BOB_HOME}/private`,
+      );
+      expect(stored).toEqual([{ path: SHARED_GRANTED_ROOT, warning: "link_untrusted" }]);
+
+      const expectRefused = async (res: Response) => {
+        const body = await res.json();
+        expect({ status: res.status, reason: body.reason, message: body.message }).toEqual({
+          status: 403,
+          reason: "cwd_link_untrusted",
+          message: SENTENCE,
+        });
+      };
+      await expectRefused(
+        await h.fetchAs(PERSONAS.bob, "/api/files/content", {
+          method: "PUT",
+          headers: jsonHeaders,
+          body: JSON.stringify({ path: target, content: "redirected-after-restart" }),
+        }),
+      );
+      expect(sudo("cat", `${BOB_HOME}/private/note.txt`)).toBe("BOB-PRIVATE-ORIGINAL\n");
+      await expectRefused(
+        await h.fetchAs(
+          PERSONAS.bob,
+          `/api/git/status?cwd=${encodeURIComponent(SHARED_GRANTED_ROOT)}`,
+        ),
+      );
+      await expectRefused(
+        await h.fetchAs(PERSONAS.bob, "/api/files/search", {
+          method: "POST",
+          headers: jsonHeaders,
+          body: JSON.stringify({ cwd: SHARED_GRANTED_ROOT, query: "BOB-PRIVATE" }),
+        }),
+      );
+    } finally {
+      await h.restart(() => {
+        sudo(
+          "-u",
+          "dtalice",
+          "bash",
+          "-c",
+          `cd /srv/deckterm-e2e-shared && rm -f bobwork && (test -e ${moved} && mv ${moved} bobwork || true)`,
+        );
+        h.writeDb(
+          "UPDATE users SET role = 'member' WHERE id = ?",
+          userIds.bob,
+        );
+      });
+    }
+  }, 120000);
 });

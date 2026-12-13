@@ -1,5 +1,5 @@
 import { ApiRequest as Request } from "./test-support/api-request";
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import {
   mkdtemp,
   rm,
@@ -7,6 +7,7 @@ import {
   mkdir,
   symlink,
   readFile,
+  chmod,
 } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -257,4 +258,435 @@ test("echoes the requestId back for client-side staleness matching", async () =>
   expect(res.status).toBe(200);
   const data = (await res.json()) as any;
   expect(data.requestId).toBe(42);
+});
+
+// ── Everyday slice E5: a cut-short search says so; hidden files are counted ──
+
+test("a search that a newer search of the same person stops answers as cut short", async () => {
+  // GNU grep takes many seconds for a back-referencing pattern on a long line,
+  // so the first search is still running when the second one arrives.
+  const slowDir = join(allowedRoot, "slow-grep");
+  await mkdir(slowDir, { recursive: true });
+  await writeFile(join(slowDir, "long.txt"), "abcdefghij".repeat(300) + "\n");
+  try {
+    const started = Date.now();
+    const first = search({
+      cwd: slowDir,
+      query: "^(.*)(.*)\\2\\1\\1$",
+      regex: true,
+    });
+    await new Promise((r) => setTimeout(r, 400));
+    const second = await search({
+      cwd: join(allowedRoot, "sub"),
+      query: "NEEDLE_MARKER",
+    });
+    expect(second.status).toBe(200);
+    const res = await first;
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as any;
+    // Stopped by the newer search, not by the 5-second limit.
+    expect(Date.now() - started).toBeLessThan(4000);
+    expect(data.truncated).toBe(true);
+    expect(data.superseded).toBe(true);
+    // The count of hidden files of a stopped search is not complete either.
+    expect(data.leftOut.complete).toBe(false);
+  } finally {
+    await rm(slowDir, { recursive: true, force: true });
+  }
+}, 20000);
+
+test("files left out because their names look like secrets are counted, never named", async () => {
+  const res = await search({ cwd: allowedRoot, query: "NEEDLE_MARKER" });
+  expect(res.status).toBe(200);
+  const data = (await res.json()) as any;
+  // .env, .ENV, app_token.txt, id_rsa, ID_RSA, github-token.txt, token.json,
+  // secrets/notes.txt, vault.gpg, pub.asc and .kube/config all hold the marker.
+  expect(data.leftOut).toEqual({
+    count: 11,
+    reason: "secret_name",
+    complete: true,
+  });
+  const text = JSON.stringify(data);
+  for (const name of [
+    ".env",
+    ".ENV",
+    "app_token",
+    "id_rsa",
+    "ID_RSA",
+    "github-token",
+    "token.json",
+    "/secrets/",
+    "vault.gpg",
+    "pub.asc",
+    ".kube",
+  ]) {
+    expect(text).not.toContain(name);
+  }
+});
+
+test("a big secret-named file with one long matching line neither cuts the search short nor leaks", async () => {
+  // A tokenizer.json with one very long line is common on a machine-learning
+  // server; its matching line is over the 2 MB output budget.
+  const dir = join(allowedRoot, "big-secret-name");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "tokenizer.json"), "x".repeat(2 * 1024 * 1024 + 100) + " MARK_E5_BIG " + "y".repeat(1000) + "\n");
+  await writeFile(join(dir, "plain.txt"), "an ordinary MARK_E5_BIG line\n");
+  try {
+    const res = await search({ cwd: dir, query: "MARK_E5_BIG" });
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as any;
+    expect(data.truncated).toBe(false);
+    expect(data.matches.map((m: any) => m.path.split("/").pop())).toEqual([
+      "plain.txt",
+    ]);
+    expect(data.leftOut).toEqual({
+      count: 1,
+      reason: "secret_name",
+      complete: true,
+    });
+    expect(JSON.stringify(data)).not.toContain("tokenizer");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("each hidden file is counted once, whichever pass found it", async () => {
+  // Token.JS and .ENV slip past the case-sensitive name globs and are dropped
+  // by the server-side check; app_token.txt is hidden by the globs and found
+  // by the names-only pass.
+  const dir = join(allowedRoot, "mixed-case-names");
+  await mkdir(dir, { recursive: true });
+  for (const name of ["Token.JS", ".ENV", "app_token.txt", "plain.txt"]) {
+    await writeFile(join(dir, name), "x MARK_E5_CASE\n");
+  }
+  try {
+    const res = await search({ cwd: dir, query: "MARK_E5_CASE" });
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as any;
+    expect(data.matches).toHaveLength(1);
+    expect(data.leftOut).toEqual({
+      count: 3,
+      reason: "secret_name",
+      complete: true,
+    });
+    const text = JSON.stringify(data);
+    for (const name of ["Token.JS", ".ENV", "app_token"]) {
+      expect(text).not.toContain(name);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a search that reaches its result cap answers without waiting for the count pass", async () => {
+  // The names-only count pass is made slow (a back-referencing pattern on a
+  // long line of a secret-named file runs far longer than the 5-second search
+  // limit), while the main pass is fast and reaches maxResults at once.
+  const dir = join(allowedRoot, "cap-vs-count");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "one.txt"), "MARK_E5_CAP one\n");
+  await writeFile(join(dir, "two.txt"), "MARK_E5_CAP two\n");
+  await writeFile(join(dir, "slow_token.txt"), "abcdefghij".repeat(300) + "\n");
+  const realSpawn = Bun.spawn;
+  const countProcs: any[] = [];
+  const spy = spyOn(Bun, "spawn").mockImplementation(((
+    args: any,
+    opts: any,
+  ) => {
+    if (
+      Array.isArray(args) &&
+      args.includes("MARK_E5_CAP") &&
+      args.includes("-rlIZ")
+    ) {
+      const slowed = args.map((a: string) =>
+        a === "-F" ? "-E" : a === "MARK_E5_CAP" ? "^(.*)(.*)\\2\\1\\1$" : a,
+      );
+      const p = realSpawn(slowed, opts);
+      countProcs.push(p);
+      return p;
+    }
+    return realSpawn(args, opts);
+  }) as any);
+  try {
+    const started = Date.now();
+    const res = await search({ cwd: dir, query: "MARK_E5_CAP", maxResults: 1 });
+    const elapsed = Date.now() - started;
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as any;
+    expect(data.truncated).toBe(true);
+    expect(data.leftOut.complete).toBe(false);
+    expect(countProcs).toHaveLength(1);
+    // The count pass was stopped (killed), not left to end by itself.
+    expect(countProcs[0].signalCode).not.toBeNull();
+    // Without the early stop the answer waits for the 5-second limit.
+    expect(elapsed).toBeLessThan(2500);
+  } finally {
+    spy.mockRestore();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 20000);
+
+// ── Slice E5 review fixes ───────────────────────────────────────────────────
+
+test("the hidden-file count verifies every candidate of both sources once", async () => {
+  const { countSecretNamedFiles } = await import("./server");
+  const resolver = async (p: string) => (p.includes("/outside/") ? null : p);
+  const result = await countSecretNamedFiles(
+    // from the main pass: a variant, and one the resolver refuses
+    ["/r/Token.JS", "/r/outside/.env", "/r/both_token.txt"],
+    // from the names-only pass: one also reported by the main pass
+    ["/r/both_token.txt", "/r/app_secret.txt", "/r/plain.txt"],
+    resolver,
+  );
+  // Token.JS, both_token.txt (once), app_secret.txt; the refused one and the
+  // file whose name does not look like a secret are not counted.
+  expect(result).toEqual({ count: 3, complete: true });
+});
+
+test("the hidden-file count verifies at most a fixed number of candidates", async () => {
+  const { countSecretNamedFiles } = await import("./server");
+  const many = Array.from({ length: 2001 }, (_, i) => `/r/f${i}_token.txt`);
+  let calls = 0;
+  const result = await countSecretNamedFiles(many, [], async (p: string) => {
+    calls++;
+    return p;
+  });
+  expect(result).toEqual({ count: 2000, complete: false });
+  expect(calls).toBe(2000);
+});
+
+test("a secret-named file the count pass cannot read makes the count not complete", async () => {
+  if (typeof process.getuid === "function" && process.getuid() === 0) return; // root reads everything
+  const dir = join(allowedRoot, "unreadable-name");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "one.txt"), "MARK_E5_UNREAD one\n");
+  await writeFile(join(dir, "two.txt"), "MARK_E5_UNREAD two\n");
+  const locked = join(dir, "locked_token.txt");
+  await writeFile(locked, "MARK_E5_UNREAD hidden\n");
+  await chmod(locked, 0o000);
+  try {
+    const res = await search({ cwd: dir, query: "MARK_E5_UNREAD" });
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as any;
+    expect(data.truncated).toBe(false);
+    expect(
+      data.matches.map((m: any) => m.path.split("/").pop()).sort(),
+    ).toEqual(["one.txt", "two.txt"]);
+    expect(data.leftOut.complete).toBe(false);
+  } finally {
+    await chmod(locked, 0o600);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a file the main pass cannot read, with a name only the server-side rule catches, makes the count not complete", async () => {
+  if (typeof process.getuid === "function" && process.getuid() === 0) return; // root reads everything
+  // The case-sensitive name globs miss LOCKED_TOKEN.TXT, so the names-only
+  // pass never opens it and ends cleanly; the main pass cannot read it
+  // (grep exit code 2), so a variant it would have counted may be missing.
+  const dir = join(allowedRoot, "unreadable-variant");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "one.txt"), "MARK_J2_UNREAD one\n");
+  await writeFile(join(dir, "two.txt"), "MARK_J2_UNREAD two\n");
+  const locked = join(dir, "LOCKED_TOKEN.TXT");
+  await writeFile(locked, "MARK_J2_UNREAD hidden\n");
+  await chmod(locked, 0o000);
+  try {
+    const res = await search({ cwd: dir, query: "MARK_J2_UNREAD" });
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as any;
+    expect(data.truncated).toBe(false);
+    expect(
+      data.matches.map((m: any) => m.path.split("/").pop()).sort(),
+    ).toEqual(["one.txt", "two.txt"]);
+    expect(data.leftOut.complete).toBe(false);
+  } finally {
+    await chmod(locked, 0o600);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a count pass that cannot start leaves a working search and nothing running", async () => {
+  const dir = join(allowedRoot, "count-spawn-fails");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "one.txt"), "MARK_E5_NOSPAWN one\n");
+  const realSpawn = Bun.spawn;
+  const started: any[] = [];
+  const spy = spyOn(Bun, "spawn").mockImplementation(((
+    args: any,
+    opts: any,
+  ) => {
+    if (
+      Array.isArray(args) &&
+      args.includes("MARK_E5_NOSPAWN") &&
+      args.includes("-rlIZ")
+    ) {
+      throw new Error("EMFILE: too many open files (test)");
+    }
+    const p = realSpawn(args, opts);
+    started.push(p);
+    return p;
+  }) as any);
+  try {
+    const res = await search({ cwd: dir, query: "MARK_E5_NOSPAWN" });
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as any;
+    expect(data.matches.map((m: any) => m.path.split("/").pop())).toEqual([
+      "one.txt",
+    ]);
+    expect(data.leftOut.complete).toBe(false);
+    expect(started.length).toBeGreaterThan(0);
+    expect(started.every((p) => p.exitCode !== null || p.signalCode !== null)).toBe(true);
+  } finally {
+    spy.mockRestore();
+  }
+  try {
+    const next = await search({ cwd: dir, query: "MARK_E5_NOSPAWN" });
+    expect(next.status).toBe(200);
+    const data = (await next.json()) as any;
+    expect(data.matches).toHaveLength(1);
+    expect(data.leftOut.complete).toBe(true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a search stopped by a newer one that then fails still answers as stopped", async () => {
+  const slowDir = join(allowedRoot, "slow-then-fail");
+  await mkdir(slowDir, { recursive: true });
+  await writeFile(join(slowDir, "long.txt"), "abcdefghij".repeat(300) + "\n");
+  const realSpawn = Bun.spawn;
+  const spy = spyOn(Bun, "spawn").mockImplementation(((
+    args: any,
+    opts: any,
+  ) => {
+    if (Array.isArray(args) && args.includes("MARK_E5_FAILNEXT")) {
+      throw new Error("EMFILE: too many open files (test)");
+    }
+    return realSpawn(args, opts);
+  }) as any);
+  try {
+    const first = search({ cwd: slowDir, query: "^(.*)(.*)\\2\\1\\1$", regex: true });
+    await new Promise((r) => setTimeout(r, 400));
+    // The newer search stops the first one, then fails to start its own grep.
+    const second = await search({ cwd: slowDir, query: "MARK_E5_FAILNEXT" });
+    expect(second.status).toBe(500);
+    const res = await first;
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as any;
+    expect(data.superseded).toBe(true);
+    expect(data.truncated).toBe(true);
+  } finally {
+    spy.mockRestore();
+    await rm(slowDir, { recursive: true, force: true });
+  }
+}, 20000);
+
+
+// ── Everyday slice F1: a refused pattern, a line break in a file name ───────
+
+test("a regular expression grep refuses answers with grep's reason; an unreadable file does not", async () => {
+  const res = await search({ cwd: allowedRoot, query: "NEEDLE(", regex: true });
+  expect(res.status).toBe(400);
+  const data = (await res.json()) as any;
+  expect(data.reason).toBe("invalid_pattern");
+  expect(data.error).toContain("not valid");
+  expect(data.error).toContain("Unmatched");
+  expect(data.error).not.toContain("\n");
+  expect(data.error).not.toContain(allowedRoot);
+  expect(data.error).not.toContain("/");
+
+  // grep also ends with exit code 2 when it cannot read a file; with nothing
+  // found elsewhere that is still a plain empty answer, not a refused pattern.
+  const dir = await mkdtemp(join(allowedRoot, "unreadable-"));
+  const locked = join(dir, "locked.txt");
+  await writeFile(locked, "NEEDLE_F1_LOCKED\n");
+  await chmod(locked, 0o000);
+  try {
+    const plain = await search({ cwd: dir, query: "NEEDLE_F1_LOCKED" });
+    if (process.getuid?.() !== 0) {
+      expect(plain.status).toBe(200);
+      const body = (await plain.json()) as any;
+      expect(body.matches).toEqual([]);
+    }
+  } finally {
+    await chmod(locked, 0o600);
+  }
+});
+
+test("a file whose name holds a line break is found under its own name and counted when hidden", async () => {
+  const dir = await mkdtemp(join(allowedRoot, "nlname-"));
+  await writeFile(join(dir, "two\nlines.txt"), "x\ny NEEDLE_F1_NLSEARCH\n");
+  // A secret-like name the case-sensitive name globs miss: the main pass
+  // reads it and the server-side rule drops and counts it.
+  await writeFile(join(dir, "My\nPassword.TXT"), "NEEDLE_F1_NLSEARCH\n");
+  const res = await search({ cwd: dir, query: "NEEDLE_F1_NLSEARCH" });
+  expect(res.status).toBe(200);
+  const data = (await res.json()) as any;
+  expect(data.matches).toEqual([
+    {
+      path: join(dir, "two\nlines.txt"),
+      line: 2,
+      text: "y NEEDLE_F1_NLSEARCH",
+    },
+  ]);
+  expect(data.truncated).toBe(false);
+  expect(data.leftOut).toEqual({
+    count: 1,
+    reason: "secret_name",
+    complete: true,
+  });
+  expect(JSON.stringify(data)).not.toContain("Password");
+});
+
+// ── Review of tree K, item 4: a refused pattern is decided without reading
+// the traversal's error output (it names files, also with line breaks) ──────
+
+test("a valid pattern in a folder with an unreadable file whose name holds a line break answers No results and names nothing", async () => {
+  if (process.getuid?.() === 0) return; // root reads every file
+  const dir = await mkdtemp(join(allowedRoot, "unreadable-nl-"));
+  const locked = join(dir, "private\nsensitive-name.txt");
+  await writeFile(locked, "nothing to find here\n");
+  await chmod(locked, 0o000);
+  try {
+    const res = await search({ cwd: dir, query: "NEEDLE_K4_ABSENT" });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as any;
+    expect(body.matches).toEqual([]);
+    const text = JSON.stringify(body);
+    expect(text).not.toContain("sensitive-name");
+    expect(text).not.toContain("private");
+    expect(text).not.toContain("Permission denied");
+    expect(body.reason).toBeUndefined();
+  } finally {
+    await chmod(locked, 0o600);
+  }
+});
+
+test("a refused pattern is checked alone: the same grep and pattern options, empty input, no file argument", async () => {
+  const realSpawn = Bun.spawn;
+  const started: string[][] = [];
+  const spy = spyOn(Bun, "spawn").mockImplementation(((
+    args: any,
+    opts: any,
+  ) => {
+    if (Array.isArray(args)) started.push([...args]);
+    return realSpawn(args, opts);
+  }) as any);
+  try {
+    const res = await search({ cwd: allowedRoot, query: "NEEDLE_K4(", regex: true });
+    expect(res.status).toBe(400);
+    const data = (await res.json()) as any;
+    expect(data.reason).toBe("invalid_pattern");
+    expect(data.error).toContain("Unmatched");
+    expect(data.error).not.toContain(allowedRoot);
+  } finally {
+    spy.mockRestore();
+  }
+  const main = started.find((a) => a.includes("-rnIZ") && a.includes("NEEDLE_K4("));
+  expect(main).toBeDefined();
+  const checks = started.filter(
+    (a) => a.includes("NEEDLE_K4(") && !a.some((x) => x.startsWith("-r")),
+  );
+  expect(checks).toEqual([[main![0], "-E", "-e", "NEEDLE_K4("]]);
 });

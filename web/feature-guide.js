@@ -26,7 +26,7 @@
     "next-agent":
       "Jump to the next session that needs your answer or finished while you were away",
     "agents-chip":
-      "Counts the sessions that need you (●), are done (✓) or are working (◐); tap for the list",
+      "Counts the sessions that need you (●), have an error (×), are done (✓) or are working (◐); tap for the list",
     files:
       "Browse and edit files on the server; the list follows the terminal's current folder",
     git: "Review changes, stage and commit, switch branches and browse history of the current repo",
@@ -39,6 +39,10 @@
     settings:
       "Appearance, terminal and notification options, saved on the server for your account",
     clipboard: "Everything you copied in DeckTerm; click an entry to paste it again",
+    // A program's copy (OSC 52, web/terminal-clipboard.js); the switch is the
+    // setting "Let programs copy to the clipboard".
+    "terminal-copy":
+      "A program in the terminal you are looking at may copy text to your clipboard; each copy shows a notice",
     "toggle-extra-keys":
       "Show a row of keys a phone keyboard lacks: Esc, Tab, Ctrl and the arrows",
     "wrap-lines":
@@ -70,6 +74,10 @@
       "On a touch screen, drag this handle to move through the session's history",
     "jump-to-latest":
       "Leave the history and go back to the newest output; typing does the same",
+    "finish-setup":
+      "Make yourself the owner of this new server with its one-time token, so it can open terminals",
+    "sign-out":
+      "Sign out of DeckTerm on this browser; your terminals keep running until you sign in again",
   });
 
   // Keyed by the command-palette action ids registered in app.js. Rows that
@@ -100,6 +108,10 @@
     "toggle-extra-keys": ACTION_DESCRIPTIONS["toggle-extra-keys"],
     "open-task-board-tab":
       "See every task as a board, from queued to done, in its own tab",
+    "sign-out": ACTION_DESCRIPTIONS["sign-out"],
+    // Per-user isolation (slice I12): the row quick-open shows instead of files.
+    "quick-open-unavailable":
+      "Files cannot be listed here in this mode; choose it to read why and what to use instead",
   });
 
   // Short lines under a panel header or inside a sheet.
@@ -108,6 +120,12 @@
       "Give an agent a job. It works in its own terminal (optionally its own git worktree), your checks run, and a second agent reviews the result.",
     compose:
       "Write a longer message here, then send it to the terminal in one piece. Handy for prompts on a phone.",
+    users:
+      "Add people and give each member a folder to work in: a member can open terminals only in the folders you give them.",
+    "users-isolation":
+      "Add people, give each member a folder to work in, and link each person to their Unix account: their shells run under that account.",
+    "audit-trail":
+      "Who was allowed or refused what, newest first. Filter the rows, then export them as CSV for a spreadsheet or JSON Lines for tools.",
   });
 
   // Toolbar action id -> id of the row in keyboard-shortcuts.js that opens it.
@@ -136,6 +154,7 @@
     { title: "Quick replies", featureId: "quick-replies" },
     { title: "Attention dot", featureId: "attention-dot" },
     { title: "Resume", featureId: "agent-resume" },
+    { title: "Copy from programs", featureId: "terminal-copy" },
   ]);
 
   // Zero-terminal launcher: three quiet tips. `text` is deliberately shorter

@@ -154,6 +154,51 @@ describe("deny-list", () => {
     expect(names).toEqual(Object.keys(DENIED_SAMPLE).sort());
     expect(names.join(" ")).not.toContain("s0-fake-private-key");
   });
+
+  test("DECKTERM_OIDC_* are stripped from a shell", async () => {
+    // Company sign-in settings (fake values) and its session lengths.
+    const oidcEnv: Record<string, string> = {
+      DECKTERM_OIDC_REQUIRED: "1",
+      DECKTERM_OIDC_PROFILE: "entra",
+      DECKTERM_OIDC_ISSUER:
+        "https://login.microsoftonline.com/00000000-0000-4000-8000-000000000001/v2.0",
+      DECKTERM_OIDC_TENANT_ID: "00000000-0000-4000-8000-000000000001",
+      DECKTERM_OIDC_CLIENT_ID: "00000000-0000-4000-8000-000000000002",
+      DECKTERM_OIDC_CLIENT_KEY_FILE: "/example/oidc-client-key.pem",
+      DECKTERM_OIDC_CLIENT_CERT_FILE: "/example/oidc-client-cert.pem",
+      DECKTERM_OIDC_REDIRECT_URI: "https://deckterm.example.invalid/auth/callback",
+      DECKTERM_OIDC_DEV_ALLOW_HTTP: "1",
+      DECKTERM_SESSION_MAX_HOURS: "12",
+      DECKTERM_SESSION_IDLE_MINUTES: "120",
+    };
+    const clean = sanitizeTerminalEnv({ ...KEPT_SAMPLE, ...oidcEnv });
+    for (const name of Object.keys(oidcEnv)) expect(clean[name]).toBeUndefined();
+    expect(JSON.stringify(clean)).not.toContain("oidc-client-key.pem");
+    for (const [name, value] of Object.entries(KEPT_SAMPLE)) {
+      expect(clean[name]).toBe(value);
+    }
+
+    // An explicit entry among the secrets, so the rule does not hang on the
+    // general DECKTERM_ entry alone.
+    const oidcEntry = TERMINAL_ENV_DENY_LIST.findIndex(
+      (entry) => entry.match === "DECKTERM_OIDC_" && entry.kind === "prefix",
+    );
+    expect(oidcEntry).toBeGreaterThanOrEqual(0);
+    expect(oidcEntry).toBeLessThan(
+      TERMINAL_ENV_DENY_LIST.findIndex((entry) => entry.match === "DECKTERM_"),
+    );
+
+    // A tmux server that was started with them loses them before its next pane.
+    const tmux = fakeTmux({
+      global:
+        Object.entries(oidcEnv)
+          .map(([name, value]) => `${name}=${value}\n`)
+          .join("") + "PATH=/usr/bin:/bin\n",
+    });
+    const result = await scrubTmuxEnvironment(tmux.run);
+    expect(result.ok).toBe(true);
+    expect([...result.removed].sort()).toEqual(Object.keys(oidcEnv).sort());
+  });
 });
 
 // Fake tmux: a server identity, a global env, sessions (id → name + env),

@@ -1,5 +1,5 @@
 import { ApiRequest as Request } from "./test-support/api-request";
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import {
   mkdtemp,
   mkdir,
@@ -675,4 +675,248 @@ test("replace refuses explicit Trash paths and leaves their contents intact", as
   expect(aliasResult.res.status).toBe(200);
   expect(aliasResult.data.files).toHaveLength(0);
   expect(await readFile(path, "utf8")).toBe("reserved sentinel\n");
+});
+
+// ── Everyday slice E5: a cut-short preview offers nothing to apply; hidden
+// files are counted ─────────────────────────────────────────────────────────
+
+test("preview: a preview whose file search a newer search stopped offers nothing to apply", async () => {
+  const dir = await mkdtemp(join(allowedRoot, "superseded-"));
+  await writeFile(join(dir, "a.txt"), "hello NEEDLE_SLOWPREVIEW world\n");
+  await writeFile(join(dir, "long.txt"), "abcdefghij".repeat(300) + "\n");
+  const other = await mkdtemp(join(allowedRoot, "other-"));
+  await writeFile(join(other, "b.txt"), "quick\n");
+  // A grep slower than the user's next keystroke: the preview's own grep runs
+  // over the same folder with a back-referencing pattern that takes seconds.
+  const realSpawn = Bun.spawn;
+  const spy = spyOn(Bun, "spawn").mockImplementation(((
+    args: any,
+    opts: any,
+  ) => {
+    if (Array.isArray(args) && args.includes("NEEDLE_SLOWPREVIEW")) {
+      const slowed = args.map((a: string) =>
+        a === "-F" ? "-E" : a === "NEEDLE_SLOWPREVIEW" ? "^(.*)(.*)\\2\\1\\1$" : a,
+      );
+      return realSpawn(slowed, opts);
+    }
+    return realSpawn(args, opts);
+  }) as any);
+  try {
+    const pending = preview({
+      cwd: dir,
+      query: "NEEDLE_SLOWPREVIEW",
+      replacement: "X",
+    });
+    await new Promise((r) => setTimeout(r, 400));
+    const newer = await app.fetch(
+      new Request("http://deckterm.test/api/files/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cwd: other, query: "quick" }),
+      }),
+    );
+    expect(newer.status).toBe(200);
+    const { res, data } = await pending;
+    expect(res.status).toBe(200);
+    expect(data.globallyTruncated).toBe(true);
+    expect(data.files.every((f: any) => f.eligible === false)).toBe(true);
+    expect(decodeTokenPayload(data.previewToken).files).toEqual([]);
+    expect(data.superseded).toBe(true);
+  } finally {
+    spy.mockRestore();
+  }
+}, 20000);
+
+test("preview: files left out because their names look like secrets are counted, never named", async () => {
+  const dir = await mkdtemp(join(allowedRoot, "leftout-"));
+  await writeFile(join(dir, "a.txt"), "x NEEDLE_LEFTOUT\n");
+  await writeFile(join(dir, ".env"), "x NEEDLE_LEFTOUT\n");
+  await writeFile(join(dir, "deploy_token.txt"), "x NEEDLE_LEFTOUT\n");
+  // A case variant the old case-sensitive name globs let through to grep.
+  await writeFile(join(dir, "Password-reset.tsx"), "x NEEDLE_LEFTOUT\n");
+  await writeFile(join(dir, "unrelated.env.txt"), "no marker here\n");
+
+  const { res, data } = await preview({
+    cwd: dir,
+    query: "NEEDLE_LEFTOUT",
+    replacement: "Y",
+  });
+  expect(res.status).toBe(200);
+  expect(data.files.map((f: any) => f.relPath.split("/").pop())).toEqual([
+    "a.txt",
+  ]);
+  expect(data.leftOut).toEqual({
+    count: 3,
+    reason: "secret_name",
+    complete: true,
+  });
+  const text = JSON.stringify(data);
+  for (const name of [".env", "deploy_token", "Password-reset"]) {
+    expect(text).not.toContain(name);
+  }
+  expect(await readFile(join(dir, ".env"), "utf8")).toBe("x NEEDLE_LEFTOUT\n");
+});
+
+test("preview: a big secret-named file with one long matching line does not make the preview incomplete", async () => {
+  const dir = await mkdtemp(join(allowedRoot, "bigname-"));
+  await writeFile(join(dir, "tokenizer.json"), "x".repeat(2 * 1024 * 1024 + 100) + " MARK_E5_BIG " + "y".repeat(1000) + "\n");
+  await writeFile(join(dir, "plain.txt"), "an ordinary MARK_E5_BIG line\n");
+  const { res, data } = await preview({
+    cwd: dir,
+    query: "MARK_E5_BIG",
+    replacement: "Z",
+  });
+  expect(res.status).toBe(200);
+  expect(data.globallyTruncated).toBe(false);
+  expect(data.files.map((f: any) => [f.relPath.split("/").pop(), f.eligible])).toEqual([
+    ["plain.txt", true],
+  ]);
+  expect(data.leftOut).toEqual({
+    count: 1,
+    reason: "secret_name",
+    complete: true,
+  });
+  expect(JSON.stringify(data)).not.toContain("tokenizer");
+});
+
+
+// ── Everyday slice F1: one long file, a refused pattern, a line break in a
+// file name ──────────────────────────────────────────────────────────────────
+
+test("preview: one file past the per-file line limit leaves the other files replaceable", async () => {
+  const dir = await mkdtemp(join(allowedRoot, "longfile-"));
+  const longPath = join(dir, "long.txt");
+  const longContent = "x NEEDLE_F1_LONG\n".repeat(60);
+  await writeFile(longPath, longContent);
+  const shortPath = join(dir, "short.txt");
+  await writeFile(shortPath, "y NEEDLE_F1_LONG\n");
+
+  const { res, data } = await preview({
+    cwd: dir,
+    query: "NEEDLE_F1_LONG",
+    replacement: "DONE",
+  });
+  expect(res.status).toBe(200);
+  expect(data.globallyTruncated).toBe(false);
+  const byName = Object.fromEntries(
+    data.files.map((f: any) => [f.relPath.split("/").pop(), f]),
+  );
+  expect(byName["short.txt"].eligible).toBe(true);
+  // The long file stays out, and says why: more matches than a preview shows.
+  expect(byName["long.txt"].eligible).toBe(false);
+  expect(byName["long.txt"].previewIncomplete).toBe(true);
+  expect(
+    decodeTokenPayload(data.previewToken).files.map((f: any) => f.path),
+  ).toEqual([byName["short.txt"].path]);
+
+  const applyRes = await replaceReq({
+    cwd: dir,
+    query: "NEEDLE_F1_LONG",
+    replacement: "DONE",
+    preview: false,
+    previewToken: data.previewToken,
+    files: [byName["short.txt"].path],
+  });
+  expect(applyRes.status).toBe(200);
+  expect(await readFile(shortPath, "utf8")).toBe("y DONE\n");
+  expect(await readFile(longPath, "utf8")).toBe(longContent);
+});
+
+test("preview: a pattern grep refuses is refused with grep's reason, not 'no matches'", async () => {
+  const dir = await mkdtemp(join(allowedRoot, "badpattern-"));
+  await writeFile(join(dir, "a.txt"), "x NEEDLE_F1_BAD\n");
+  // A literal search cannot be refused by grep, so the test turns the main
+  // pass's literal into a regular expression grep rejects.
+  const realSpawn = Bun.spawn;
+  const spy = spyOn(Bun, "spawn").mockImplementation(((
+    args: any,
+    opts: any,
+  ) => {
+    if (Array.isArray(args) && args.includes("NEEDLE_F1_BAD")) {
+      const broken = args.map((a: string) =>
+        a === "-F" ? "-E" : a === "NEEDLE_F1_BAD" ? "NEEDLE_F1_BAD(" : a,
+      );
+      return realSpawn(broken, opts);
+    }
+    return realSpawn(args, opts);
+  }) as any);
+  try {
+    const { res, data } = await preview({
+      cwd: dir,
+      query: "NEEDLE_F1_BAD",
+      replacement: "Z",
+    });
+    expect(res.status).toBe(400);
+    expect(data.reason).toBe("invalid_pattern");
+    expect(data.error).toContain("not valid");
+    expect(data.error).toContain("Unmatched");
+    expect(data.error).not.toContain("\n");
+    expect(data.error).not.toContain(allowedRoot);
+  expect(data.error).not.toContain("/");
+    expect(data.previewToken).toBeUndefined();
+  } finally {
+    spy.mockRestore();
+  }
+  expect(await readFile(join(dir, "a.txt"), "utf8")).toBe("x NEEDLE_F1_BAD\n");
+});
+
+test("preview: a file whose name holds a line break is previewed and replaced under its own name", async () => {
+  const dir = await mkdtemp(join(allowedRoot, "nlname-"));
+  const odd = join(dir, "two\nlines.txt");
+  await writeFile(odd, "a NEEDLE_F1_NL b\n");
+  // A secret-like name the case-sensitive name globs miss, so the main pass
+  // reads it and the server-side rule must drop and count it by its full name.
+  await writeFile(join(dir, "My\nPassword.TXT"), "c NEEDLE_F1_NL d\n");
+
+  const { res, data } = await preview({
+    cwd: dir,
+    query: "NEEDLE_F1_NL",
+    replacement: "E",
+  });
+  expect(res.status).toBe(200);
+  expect(data.files.map((f: any) => [f.path, f.eligible])).toEqual([
+    [odd, true],
+  ]);
+  expect(data.leftOut).toEqual({
+    count: 1,
+    reason: "secret_name",
+    complete: true,
+  });
+  expect(JSON.stringify(data)).not.toContain("Password");
+
+  const applyRes = await replaceReq({
+    cwd: dir,
+    query: "NEEDLE_F1_NL",
+    replacement: "E",
+    preview: false,
+    previewToken: data.previewToken,
+    files: [odd],
+  });
+  expect(applyRes.status).toBe(200);
+  expect(await readFile(odd, "utf8")).toBe("a E b\n");
+});
+
+// Review of tree K, item 4: the replace preview decides a refused pattern the
+// same way: a folder with an unreadable file whose name holds a line break
+// is not a refused pattern.
+test("preview: a valid query beside an unreadable file whose name holds a line break is not refused", async () => {
+  if (process.getuid?.() === 0) return; // root reads every file
+  const { chmod } = await import("node:fs/promises");
+  const dir = await mkdtemp(join(allowedRoot, "unreadable-nl-"));
+  await writeFile(join(dir, "a.txt"), "nothing to replace here\n");
+  const locked = join(dir, "private\nsensitive-name.txt");
+  await writeFile(locked, "nothing\n");
+  await chmod(locked, 0o000);
+  try {
+    const { res, data } = await preview({
+      cwd: dir,
+      query: "NEEDLE_K4_PREVIEW",
+      replacement: "Z",
+    });
+    expect(res.status).toBe(200);
+    expect(data.reason).toBeUndefined();
+    expect(JSON.stringify(data)).not.toContain("sensitive-name");
+  } finally {
+    await chmod(locked, 0o600);
+  }
 });

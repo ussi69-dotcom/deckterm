@@ -2,24 +2,117 @@
 /* Version 2.0 - Complete CSS rewrite for smart tiling */
 
 :root {
-  --bg-primary: #0d1117;
-  --bg-secondary: #161b22;
-  --bg-tertiary: #21262d;
-  --bg-hover: #30363d;
-  --border-primary: #30363d;
-  --border-hover: #484f58;
-  --text-primary: #c9d1d9;
-  --text-secondary: #8b949e;
-  --text-muted: #6e7681;
-  --accent-blue: #58a6ff;
-  --accent-green: #3fb950;
-  --accent-red: #f85149;
-  --accent-orange: #d29922;
-  --btn-green: #238636;
-  --btn-green-hover: #2ea043;
-  /* Consistent keyboard-focus ring token (reuses --accent-blue) — see
-     :focus-visible rules across palette/SCM/tasks/settings, Track D6. */
-  --focus-ring: var(--accent-blue);
+  /* Design tokens of the session-signals look
+     (docs/plans/2026-12-12-session-signals-look-design.md, section 2.1).
+     Surfaces, borders, text, scrim and the primary button hold their final
+     values (slice 2); the state colours and the font still hold today's
+     values until their slices. web/design-tokens.test.js keeps the table. */
+
+  /* Surfaces, borders and text */
+  --surface-0: #0e1016;
+  --surface-1: #12141b;
+  --surface-2: #1a1d27;
+  --surface-3: #232735;
+  --border-subtle: #1f2330;
+  --border: #343a4d;
+  --border-strong: #484f58;
+  --text: #e4e7ef;
+  --secondary: #9aa1b2;
+  --muted: #8992a7;
+
+  /* States, focus, scrim and the primary button */
+  --needs: #f5a524;
+  --working: #58a6ff;
+  --done: #3fb950;
+  --error: #f85149;
+  --offline: #a4a8ba;
+  --focus: #58a6ff;
+  --scrim: rgb(3 5 10 / 0.64);
+  /* The light primary button: text-coloured fill, dark ink. */
+  --primary-fill: var(--text);
+  --primary-fill-hover: var(--secondary);
+  --primary-ink: var(--surface-0);
+
+  /* Type (design section 4): two families, one scale, three weights. Each
+     step has a size token and a size/line-height pair that reads it, so
+     every size is written once. Chrome reads the size token
+     (font-size: var(--type-caption-size)) and keeps its own family, weight
+     and line height; running text reads the pair through the font
+     shorthand and takes its line height. */
+  --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas,
+    monospace;
+  --type-micro-size: 11px;
+  --type-caption-size: 12px;
+  --type-small-size: 13px;
+  --type-body-size: 14px;
+  --type-lead-size: 16px;
+  --type-heading-size: 19px;
+  --type-display-size: 23px;
+  --type-micro: var(--type-micro-size)/14px;
+  --type-caption: var(--type-caption-size)/16px;
+  --type-small: var(--type-small-size)/20px;
+  --type-body: var(--type-body-size)/22px;
+  --type-lead: var(--type-lead-size)/24px;
+  --type-heading: var(--type-heading-size)/26px;
+  --type-display: var(--type-display-size)/30px;
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-strong: 600;
+
+  /* Space (--space-N is N x 4px), radius and shadow */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --radius-sm: 5px;
+  --radius-md: 9px;
+  --radius-lg: 16px;
+  --radius-pill: 999px;
+  --shadow-float: 0 6px 20px rgb(0 0 0 / 0.26);
+  --shadow-modal: 0 24px 64px rgb(0 0 0 / 0.46);
+
+  /* Layers: today's numbers (design, open point 4). The toolbar sets no
+     z-index today, so --z-bar is auto. */
+  --z-bar: auto;
+  --z-dialog: 1000;
+  --z-overlay: 1200;
+  --z-toast: 1300;
+
+  /* Motion */
+  --dur-quick: 100ms;
+  --dur-step: 160ms;
+  --dur-glide: 240ms;
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --ease-move: cubic-bezier(0.4, 0, 0.2, 1);
+
+  /* Older names, now aliases of the tokens above. --accent-orange had no
+     token and is gone since slice 6: amber means only "needs you" (--needs). */
+  --bg-primary: var(--surface-0);
+  --bg-secondary: var(--surface-1);
+  --bg-tertiary: var(--surface-2);
+  --bg-hover: var(--surface-3);
+  --border-primary: var(--border);
+  --border-hover: var(--border-strong);
+  --text-primary: var(--text);
+  --text-secondary: var(--secondary);
+  --text-muted: var(--muted);
+  --accent-blue: var(--working);
+  --accent-green: var(--done);
+  --accent-red: var(--error);
+  --btn-green: var(--primary-fill);
+  --btn-green-hover: var(--primary-fill-hover);
+  /* Consistent keyboard-focus ring — see :focus-visible rules across
+     palette/SCM/tasks/settings, Track D6. */
+  --focus-ring: var(--focus);
+
+  /* Layout sizes */
   --toolbar-height: 48px;
   --toolbar-overlay-offset: 48px;
   --mobile-action-bar-height: 76px;
@@ -34,8 +127,8 @@
 
 body {
   margin: 0;
-  font-family:
-    -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-family: var(--font-ui);
+  font-size: var(--type-body-size);
   background: var(--bg-primary);
   color: var(--text-primary);
   height: 100vh;
@@ -76,15 +169,11 @@ body {
   justify-content: center;
   gap: 6px;
   padding: 8px 16px;
-  background: linear-gradient(
-    135deg,
-    var(--btn-green) 0%,
-    var(--btn-green-hover) 100%
-  );
-  color: #fff;
+  background: var(--primary-fill);
+  color: var(--primary-ink);
   border: none;
   border-radius: 8px;
-  font-size: 13px;
+  font-size: var(--type-small-size);
   font-weight: 500;
   cursor: pointer;
   transition: all 0.2s ease;
@@ -92,11 +181,7 @@ body {
 }
 
 .btn:hover {
-  background: linear-gradient(
-    135deg,
-    var(--btn-green-hover) 0%,
-    var(--accent-green) 100%
-  );
+  background: var(--primary-fill-hover);
   box-shadow: 0 4px 8px rgba(0, 0, 0, 0.3);
   transform: translateY(-1px);
 }
@@ -107,7 +192,7 @@ body {
 }
 
 .btn-primary {
-  background: var(--btn-green);
+  background: var(--primary-fill);
 }
 
 .btn-new {
@@ -142,8 +227,8 @@ body {
 }
 
 .sessions-trigger[aria-expanded="true"] {
-  border-color: rgba(88, 166, 255, 0.58);
-  background: rgba(88, 166, 255, 0.16);
+  border-color: var(--text);
+  background: var(--surface-3);
   color: var(--text-primary);
 }
 
@@ -157,9 +242,9 @@ body {
 /* The default mode ("unfocused") looks like any other icon button; only the
    non-default "always" mode is tinted, and "off" is struck through below. */
 .notification-sound-toggle[data-mode="always"] {
-  border-color: rgba(88, 166, 255, 0.34);
-  background: rgba(88, 166, 255, 0.08);
-  color: var(--accent-blue);
+  border-color: var(--text);
+  background: var(--surface-3);
+  color: var(--text);
 }
 
 .notification-sound-toggle[data-mode="off"] {
@@ -189,10 +274,12 @@ body {
   justify-content: center;
   border: 2px solid var(--bg-secondary);
   border-radius: 999px;
-  background: var(--accent-blue);
-  color: #fff;
-  font-size: 9px;
-  font-weight: 800;
+  background: var(--text);
+  color: var(--surface-0);
+  font-size: var(--type-micro-size);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
   line-height: 1;
   box-sizing: border-box;
 }
@@ -208,7 +295,7 @@ body {
   width: 36px;
   height: 36px;
   padding: 0;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
   border: 1px solid var(--border-primary);
   border-radius: 8px;
   color: var(--text-secondary);
@@ -218,16 +305,16 @@ body {
 }
 
 .btn-icon:hover {
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--surface-3);
   border-color: var(--border-hover);
   color: var(--text-primary);
   transform: translateY(-1px);
 }
 
 .btn-icon.active {
-  border-color: var(--accent-blue);
+  border-color: var(--text);
   color: var(--text-primary);
-  box-shadow: 0 0 6px rgba(88, 166, 255, 0.25);
+  background: var(--surface-3);
 }
 
 .btn-icon svg {
@@ -237,12 +324,12 @@ body {
 }
 
 .btn-icon-tmux:not([hidden]) {
-  border-color: rgba(88, 166, 255, 0.3);
-  color: var(--accent-blue);
+  border-color: var(--border-strong);
+  color: var(--text);
 }
 
 .btn-icon-tmux:not([hidden]):hover {
-  border-color: rgba(88, 166, 255, 0.5);
+  border-color: var(--text);
 }
 
 /* =============================================================================
@@ -272,7 +359,7 @@ body {
 
 .tabs[data-layout="scroll"] {
   scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+  scrollbar-color: var(--border) transparent;
 }
 
 .tabs[data-layout="wrapped"] .tab {
@@ -312,12 +399,12 @@ body {
 }
 
 .tabs[data-layout="scroll"]::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.16);
+  background: var(--border);
   border-radius: 999px;
 }
 
 .tabs[data-layout="scroll"]::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.24);
+  background: var(--border-strong);
 }
 
 .tab {
@@ -330,7 +417,7 @@ body {
   padding: 6px 12px;
   background: var(--bg-tertiary);
   border-radius: 6px;
-  font-size: 13px;
+  font-size: var(--type-small-size);
   cursor: grab;
   user-select: none;
   /* Visual properties only: animating layout (column-gap, padding) made the
@@ -383,14 +470,14 @@ body {
 }
 
 .tab:focus-visible {
-  outline: 2px solid rgba(88, 166, 255, 0.9);
+  outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
 
 .tab.active {
   background: var(--bg-primary);
   border-color: var(--border-primary);
-  box-shadow: 0 0 8px rgba(88, 166, 255, 0.2);
+  box-shadow: inset 0 2px 0 var(--text);
 }
 
 .tab.dragging {
@@ -400,8 +487,8 @@ body {
 }
 
 .tab.drop-target {
-  border-color: var(--accent-blue);
-  background: rgba(88, 166, 255, 0.1);
+  border-color: var(--text);
+  background: var(--surface-3);
 }
 
 /* Tab dot - singlecolor (1 terminal) */
@@ -425,7 +512,7 @@ body {
       135deg,
       var(--color-1, rgba(88, 166, 255, 0.15)) 0%,
       var(--color-2, rgba(63, 185, 80, 0.15)) 50%,
-      var(--color-3, rgba(210, 153, 34, 0.15)) 100%
+      var(--color-3, rgba(163, 113, 247, 0.15)) 100%
     ),
     var(--bg-tertiary);
   border-color: var(--tab-border, rgba(88, 166, 255, 0.3));
@@ -437,7 +524,7 @@ body {
       135deg,
       var(--color-1, rgba(88, 166, 255, 0.2)) 0%,
       var(--color-2, rgba(63, 185, 80, 0.2)) 50%,
-      var(--color-3, rgba(210, 153, 34, 0.2)) 100%
+      var(--color-3, rgba(163, 113, 247, 0.2)) 100%
     ),
     var(--bg-hover);
 }
@@ -448,7 +535,7 @@ body {
       135deg,
       var(--color-1, rgba(88, 166, 255, 0.25)) 0%,
       var(--color-2, rgba(63, 185, 80, 0.25)) 50%,
-      var(--color-3, rgba(210, 153, 34, 0.25)) 100%
+      var(--color-3, rgba(163, 113, 247, 0.25)) 100%
     ),
     var(--bg-primary);
   box-shadow: 0 0 12px var(--tab-border, rgba(88, 166, 255, 0.3));
@@ -460,7 +547,7 @@ body {
     135deg,
     var(--color-1-solid, #58a6ff),
     var(--color-2-solid, #3fb950),
-    var(--color-3-solid, #d29922)
+    var(--color-3-solid, #a371f7)
   );
 }
 
@@ -472,11 +559,14 @@ body {
   min-width: 18px;
   height: 18px;
   padding: 0 4px;
-  background: rgba(0, 0, 0, 0.5);
+  background: var(--surface-0);
   border-radius: 9px;
-  font-size: 10px;
+  font-size: var(--type-micro-size);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
   font-weight: 600;
-  color: #fff;
+  color: var(--text);
 }
 
 .tab.multicolor .tab-count {
@@ -508,9 +598,9 @@ body {
   padding: 0 6px;
   border-radius: 999px;
   border: 1px solid transparent;
-  background: rgba(110, 118, 129, 0.14);
+  background: var(--surface-3);
   color: var(--text-secondary);
-  font-size: 10px;
+  font-size: var(--type-micro-size);
   font-weight: 600;
   letter-spacing: 0.02em;
   white-space: nowrap;
@@ -549,14 +639,14 @@ body {
 }
 
 .tab[data-mode="read"] {
-  border-color: #f59e0b !important;
+  border-color: var(--border-strong) !important;
 }
 
 .tab[data-mode="read"] .tab-label::after {
   content: " (Monitor)";
-  color: #f59e0b;
-  font-weight: bold;
-  font-size: 10px;
+  color: var(--secondary);
+  font-weight: 600;
+  font-size: var(--type-micro-size);
   margin-left: 4px;
 }
 
@@ -605,7 +695,7 @@ body {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #8b949e;
+  background: var(--secondary);
   box-shadow: 0 0 0 2px var(--bg-tertiary);
   pointer-events: none;
 }
@@ -615,7 +705,7 @@ body {
 }
 
 .tab-attention[data-kind="needs-input"] {
-  background: #f0b429;
+  background: var(--needs);
   animation: tab-attention-ring 2s ease-out infinite;
 }
 
@@ -635,12 +725,12 @@ body {
   0% {
     box-shadow:
       0 0 0 2px var(--bg-tertiary),
-      0 0 0 2px rgba(240, 180, 41, 0.55);
+      0 0 0 2px color-mix(in srgb, var(--needs) 55%, transparent);
   }
   100% {
     box-shadow:
       0 0 0 2px var(--bg-tertiary),
-      0 0 0 7px rgba(240, 180, 41, 0);
+      0 0 0 7px color-mix(in srgb, var(--needs) 0%, transparent);
   }
 }
 
@@ -675,7 +765,7 @@ body {
 }
 
 .tab-progress[data-state="paused"]::after {
-  background: #d29922;
+  background: var(--secondary);
 }
 
 .tab-progress[data-state="indeterminate"]::after {
@@ -707,14 +797,16 @@ body {
   }
 }
 
+/* An agent is present: a neutral badge with the agent's name (amber means
+   only "needs you", design 3.4 item 4). */
 .tab[data-primary-signal="agent"] {
-  border-color: rgba(210, 153, 34, 0.4);
+  border-color: var(--border);
 }
 
 .tab[data-primary-signal="agent"] .tab-signal-badge {
-  background: rgba(210, 153, 34, 0.14);
-  border-color: rgba(210, 153, 34, 0.38);
-  color: #f2cf7f;
+  background: var(--surface-3);
+  border-color: var(--border-strong);
+  color: var(--text);
 }
 
 /* Agent badges carry the same leading dot as Running: it pulses only while
@@ -772,7 +864,7 @@ body {
 }
 
 .tab-index {
-  font-size: 10px;
+  font-size: var(--type-micro-size);
   color: var(--text-muted);
   min-width: 12px;
 }
@@ -789,7 +881,7 @@ body {
   min-width: 0;
   overflow: hidden;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   text-overflow: clip;
   white-space: nowrap;
 }
@@ -807,14 +899,14 @@ body {
 }
 
 .tab[data-copy-fit="compact"] .tab-label {
-  font-size: 12px;
+  font-size: var(--type-caption-size);
 }
 
 .tab[data-copy-fit="compact"] .tab-signal-badge {
   min-width: 16px;
   height: 16px;
   padding: 0 5px;
-  font-size: 9px;
+  font-size: var(--type-micro-size);
 }
 
 .tab[data-copy-fit="wrapped"] .tab-copy,
@@ -857,7 +949,7 @@ body {
   background: transparent;
   border: none;
   color: var(--text-muted);
-  font-size: 16px;
+  font-size: var(--type-lead-size);
   cursor: pointer;
   line-height: 1;
   opacity: 0.6;
@@ -921,9 +1013,35 @@ body {
   margin: auto;
 }
 
+/* Brand lockup: the one-colour mark (web/brand-mark.js) and the word,
+   muted. Amber stays reserved for "an agent needs you". */
+.launcher-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-secondary);
+}
+
+.launcher-brand-mark {
+  display: inline-flex;
+  flex: none;
+}
+
+.launcher-brand-mark svg {
+  display: block;
+  width: 28px;
+  height: 28px;
+}
+
+.launcher-brand-word {
+  font-family: var(--font-mono);
+  font-size: var(--type-lead-size);
+  letter-spacing: 0.02em;
+}
+
 .launcher-title {
   margin: 0;
-  font-size: 20px;
+  font-size: var(--type-heading-size);
   font-weight: 600;
   color: var(--text-primary);
 }
@@ -931,7 +1049,7 @@ body {
 .launcher-subtitle {
   margin: 6px 0 0;
   color: var(--text-secondary);
-  font-size: 13px;
+  font-size: var(--type-small-size);
 }
 
 .launcher-new {
@@ -940,7 +1058,7 @@ body {
   padding: 0 14px 0 12px;
   gap: 8px;
   border-radius: 8px;
-  font-size: 14px;
+  font-size: var(--type-body-size);
   font-weight: 600;
 }
 
@@ -954,9 +1072,9 @@ body {
 }
 
 .launcher-new kbd {
-  background: rgba(0, 0, 0, 0.18);
-  border-color: rgba(255, 255, 255, 0.25);
-  color: #fff;
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--text);
 }
 
 .launcher-columns {
@@ -970,8 +1088,8 @@ body {
   padding-bottom: 6px;
   border-bottom: 1px solid var(--border-primary);
   color: var(--text-secondary);
-  font-size: 11px;
-  font-weight: 700;
+  font-size: var(--type-micro-size);
+  font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
 }
@@ -998,9 +1116,15 @@ body {
 
 .launcher-row:hover,
 .launcher-row:focus-visible {
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--surface-3);
   border-color: var(--border-primary);
   outline: none;
+}
+
+/* Hover stays neutral; keyboard focus keeps its ring (as .agents-row). */
+.launcher-row:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
 }
 
 .launcher-row > svg {
@@ -1024,31 +1148,31 @@ body {
 }
 
 .launcher-row-title {
-  font-size: 13px;
+  font-size: var(--type-small-size);
   font-weight: 600;
 }
 
 .launcher-row-meta {
   color: var(--text-muted);
-  font-size: 11.5px;
+  font-size: var(--type-micro-size);
 }
 
 .launcher-row-action {
   flex: 0 0 auto;
-  color: var(--accent-blue);
-  font-size: 12px;
+  color: var(--focus);
+  font-size: var(--type-caption-size);
   font-weight: 600;
   opacity: 0.85;
 }
 
 .launcher-row-action.restorable {
-  color: var(--accent-orange);
+  color: var(--text);
 }
 
 .launcher-empty {
   margin: 4px 8px;
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
 }
 
 .launcher-shortcuts {
@@ -1058,7 +1182,7 @@ body {
   padding-top: 14px;
   border-top: 1px solid var(--border-primary);
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
 }
 
 .launcher-shortcut {
@@ -1078,14 +1202,14 @@ body {
   display: grid;
   gap: 8px;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
 }
 
 .launcher-tips-title {
   margin: 0;
   color: var(--text-muted);
-  font-size: 11px;
-  font-weight: 700;
+  font-size: var(--type-micro-size);
+  font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
 }
@@ -1122,8 +1246,166 @@ body {
   color: var(--text-muted);
 }
 
+/* First-run setup card: two numbered steps in the launcher's own layout. */
+.launcher-setup {
+  width: min(560px, 100%);
+}
+
+.launcher-setup-steps {
+  display: grid;
+  gap: 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.launcher-setup-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--border-primary);
+  border-radius: 8px;
+  background: var(--bg-secondary);
+}
+
+.launcher-setup-step.disabled {
+  opacity: 0.6;
+}
+
+.launcher-setup-number {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--border-primary);
+  border-radius: 50%;
+  color: var(--text-secondary);
+  font-size: var(--type-caption-size);
+  font-weight: 600;
+}
+
+.launcher-setup-step.done .launcher-setup-number {
+  border-color: var(--accent-green);
+  color: var(--accent-green);
+}
+
+.launcher-setup-body {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.launcher-setup-step-title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--type-body-size);
+  font-weight: 600;
+}
+
+.launcher-setup-text,
+.launcher-setup-error {
+  margin: 0;
+  font: var(--type-small) var(--font-ui);
+  font-weight: inherit;
+  overflow-wrap: anywhere;
+}
+
+.launcher-setup-text {
+  color: var(--text-secondary);
+}
+
+/* The command to read the token: the Setup panel's code style (shared rule
+   above), selectable, wrapping anywhere so a long path stays in the card. */
+.launcher-setup-command-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.launcher-setup-command {
+  display: block;
+  flex: 1 1 12rem;
+  min-width: 0;
+  user-select: all;
+  word-break: break-all;
+}
+
+.launcher-setup-command-row .btn {
+  flex: 0 0 auto;
+  height: 32px;
+}
+
+.launcher-setup-note {
+  margin: 0;
+  color: var(--text-muted);
+  font: var(--type-caption) var(--font-ui);
+  font-weight: inherit;
+}
+
+.launcher-setup-error {
+  color: var(--accent-red);
+}
+
+.launcher-setup-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.launcher-setup-token {
+  flex: 1 1 14rem;
+  min-width: 0;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--border-primary);
+  border-radius: 6px;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-size: var(--type-body-size);
+}
+
+.launcher-setup-token:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.launcher-setup-controls .btn {
+  height: 36px;
+}
+
+/* A step that waits: the neutral look of .btn-secondary, kept on hover
+   (.btn:hover would paint it green) and muted, so it reads as unavailable. */
+.launcher-setup-controls .btn:disabled,
+.launcher-setup-controls .btn:disabled:hover {
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-primary);
+  color: var(--text-muted);
+  box-shadow: none;
+  transform: none;
+  cursor: not-allowed;
+}
+
+/* Phones: the setup card starts right under the toolbar instead of floating
+   in the middle, so its heading is the first thing a person sees. */
+@media (max-width: 600px) {
+  .launcher-setup {
+    margin-top: 0;
+  }
+}
+
 /* Touch layouts have no keyboard to speak of: drop the key hints there. */
 @media (hover: none) and (pointer: coarse) {
+  /* 16px keeps phone browsers from zooming into the token field. */
+  .launcher-setup-token {
+    font-size: var(--type-lead-size);
+  }
+
   .launcher-shortcuts,
   .launcher-new .launcher-keys,
   .launcher-tips .launcher-keys {
@@ -1140,8 +1422,9 @@ body {
   border-radius: 4px;
   background: var(--bg-tertiary);
   color: var(--text-primary);
-  font-family: "JetBrains Mono", monospace;
-  font-size: 10.5px;
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+  font-variant-numeric: tabular-nums;
   line-height: 17px;
   text-align: center;
 }
@@ -1168,10 +1451,8 @@ body {
 }
 
 .tile.active {
-  border-color: var(--accent-blue);
-  box-shadow:
-    0 0 0 1px var(--accent-blue),
-    0 4px 12px rgba(88, 166, 255, 0.15);
+  border-color: var(--secondary);
+  box-shadow: 0 0 0 1px var(--secondary);
   z-index: 10;
 }
 
@@ -1228,11 +1509,11 @@ body {
 .tile-detach-btn {
   width: 24px;
   height: 24px;
-  background: rgba(22, 27, 34, 0.9);
+  background: var(--surface-1);
   border: 1px solid var(--border-primary);
   border-radius: 4px;
   color: var(--text-muted);
-  font-size: 16px;
+  font-size: var(--type-lead-size);
   cursor: pointer;
   display: flex;
   align-items: center;
@@ -1242,7 +1523,7 @@ body {
 
 .tile-detach-btn {
   display: none;
-  font-size: 14px;
+  font-size: var(--type-body-size);
 }
 
 .tile.workspace-multi-pane .tile-detach-btn {
@@ -1251,9 +1532,9 @@ body {
 
 .tile-detach-btn:hover,
 .tile-detach-btn:focus-visible {
-  background: var(--accent-blue);
-  border-color: var(--accent-blue);
-  color: #fff;
+  background: var(--surface-3);
+  border-color: var(--text);
+  color: var(--text);
 }
 
 .tile-close-btn:hover,
@@ -1292,7 +1573,7 @@ body {
   padding: 4px 10px;
   border: none;
   border-radius: 4px;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   cursor: pointer;
   white-space: nowrap;
 }
@@ -1330,12 +1611,12 @@ body {
   .tile-detach-btn {
     width: 20px;
     height: 20px;
-    font-size: 14px;
+    font-size: var(--type-body-size);
     line-height: 1;
   }
 
   .tile-detach-btn {
-    font-size: 12px;
+    font-size: var(--type-caption-size);
   }
 
   .tile.workspace-multi-pane:not(.active):not(:hover)
@@ -1375,7 +1656,7 @@ body {
 }
 
 .tile-resize-handle:hover {
-  background: rgba(88, 166, 255, 0.2);
+  background: var(--border-strong);
 }
 
 .tile-resize-top {
@@ -1469,8 +1750,8 @@ body {
     left: 0;
     background: linear-gradient(
       90deg,
-      rgba(13, 17, 23, 0.9),
-      rgba(13, 17, 23, 0)
+      color-mix(in srgb, var(--surface-0) 90%, transparent),
+      transparent
     );
   }
 
@@ -1478,8 +1759,8 @@ body {
     right: 0;
     background: linear-gradient(
       270deg,
-      rgba(13, 17, 23, 0.9),
-      rgba(13, 17, 23, 0)
+      color-mix(in srgb, var(--surface-0) 90%, transparent),
+      transparent
     );
   }
 }
@@ -1502,7 +1783,7 @@ body {
 .terminal-wrapper .xterm .xterm-viewport,
 .xterm .xterm-viewport {
   scrollbar-width: auto !important;
-  scrollbar-color: #6e7681 #161b22 !important;
+  scrollbar-color: var(--muted) var(--surface-1) !important;
 }
 
 .terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar,
@@ -1513,26 +1794,26 @@ body {
 
 .terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-track,
 .xterm .xterm-viewport::-webkit-scrollbar-track {
-  background: #161b22 !important;
-  border-left: 1px solid #30363d !important;
+  background: var(--surface-1) !important;
+  border-left: 1px solid var(--border) !important;
 }
 
 .terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-thumb,
 .xterm .xterm-viewport::-webkit-scrollbar-thumb {
-  background: #6e7681 !important;
+  background: var(--muted) !important;
   border-radius: 7px !important;
-  border: 3px solid #161b22 !important;
+  border: 3px solid var(--surface-1) !important;
   min-height: 40px !important;
 }
 
 .terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-thumb:hover,
 .xterm .xterm-viewport::-webkit-scrollbar-thumb:hover {
-  background: #8b949e !important;
+  background: var(--secondary) !important;
 }
 
 .terminal-wrapper .xterm .xterm-viewport::-webkit-scrollbar-thumb:active,
 .xterm .xterm-viewport::-webkit-scrollbar-thumb:active {
-  background: #58a6ff !important;
+  background: var(--text) !important;
 }
 
 body.touch-input-mode .xterm .xterm-helper-textarea {
@@ -1558,7 +1839,7 @@ body.touch-input-mode .xterm .composition-view.active {
   background: var(--bg-tertiary) !important;
   opacity: 1 !important;
   text-decoration: underline;
-  text-decoration-color: var(--accent-blue);
+  text-decoration-color: var(--focus);
   text-underline-offset: 2px;
   z-index: 5;
 }
@@ -1596,7 +1877,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .overlay-message {
-  font-size: 16px;
+  font: var(--type-lead) var(--font-ui);
+  font-weight: inherit;
   color: var(--text-primary);
   margin-bottom: 20px;
 }
@@ -1673,8 +1955,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .toolbar-action-btn:hover {
-  border-color: rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.06);
+  border-color: var(--border-subtle);
+  background: var(--surface-3);
   color: var(--text-primary);
 }
 
@@ -1691,7 +1973,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .toolbar-action-btn span {
-  font-size: 13px;
+  font-size: var(--type-small-size);
   font-weight: 600;
   letter-spacing: 0.01em;
 }
@@ -1716,7 +1998,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .desktop-primary-actions[data-density="tight"] .toolbar-action-btn span {
-  font-size: 12px;
+  font-size: var(--type-caption-size);
 }
 
 .desktop-primary-actions[data-density="icon-only"] {
@@ -1739,13 +2021,13 @@ body.touch-input-mode .xterm .composition-view.active {
    the single ghost style above for every action. */
 .toolbar-action-btn.active,
 .toolbar-action-btn.active:hover {
-  border-color: rgba(88, 166, 255, 0.45);
-  background: rgba(88, 166, 255, 0.14);
+  border-color: var(--text);
+  background: var(--surface-3);
   color: var(--text-primary);
 }
 
 .toolbar-action-btn.active svg {
-  color: var(--accent-blue);
+  color: var(--text);
 }
 
 #ide-toggle-btn[hidden] {
@@ -1770,7 +2052,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .toolbar-ide-btn .btn-label {
-  font-size: 13px;
+  font-size: var(--type-small-size);
   font-weight: 600;
   letter-spacing: 0.01em;
 }
@@ -1790,7 +2072,7 @@ body.touch-input-mode .xterm .composition-view.active {
   border: 1px solid var(--border-primary);
   border-radius: 8px;
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   text-overflow: ellipsis;
   overflow: hidden;
   white-space: nowrap;
@@ -1798,7 +2080,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .dir-input input:focus {
   outline: none;
-  border-color: var(--accent-blue);
+  border-color: var(--focus);
 }
 
 /* Explicitly opened sheets (More, Tasks/Sessions, Setup) stack ABOVE the
@@ -1822,7 +2104,7 @@ body.touch-input-mode .xterm .composition-view.active {
   right: 0;
   bottom: 0;
   top: var(--toolbar-overlay-offset);
-  background: rgba(3, 7, 12, 0.58);
+  background: var(--scrim);
   pointer-events: auto;
 }
 
@@ -1835,13 +2117,9 @@ body.touch-input-mode .xterm .composition-view.active {
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 18px;
-  border: 1px solid rgba(48, 54, 61, 0.92);
+  border: 1px solid var(--border);
   border-radius: 22px;
-  background: linear-gradient(
-    180deg,
-    rgba(22, 27, 34, 0.98),
-    rgba(13, 17, 23, 0.98)
-  );
+  background: var(--surface-1);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
   pointer-events: auto;
 }
@@ -1865,9 +2143,9 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .tools-sheet-kicker {
-  color: var(--accent-blue);
-  font-size: 11px;
-  font-weight: 700;
+  color: var(--secondary);
+  font-size: var(--type-caption-size);
+  font-weight: 600;
   letter-spacing: 0.12em;
   text-transform: uppercase;
   margin-bottom: 6px;
@@ -1875,7 +2153,8 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .tools-sheet-header h2 {
   margin: 0;
-  font-size: 22px;
+  font-size: var(--type-display-size);
+  font-weight: var(--weight-strong);
   line-height: 1.1;
 }
 
@@ -1893,9 +2172,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 12px;
   min-height: 52px;
   padding: 8px 10px 8px 14px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 14px;
-  background: rgba(255, 255, 255, 0.035);
+  background: var(--surface-2);
 }
 
 .toolbar-font-stepper {
@@ -1912,9 +2191,9 @@ body.touch-input-mode .xterm .composition-view.active {
 .toolbar-font-stepper .tools-sheet-font-controls {
   grid-template-columns: 30px 36px 30px;
   height: 36px;
-  border-color: rgba(255, 255, 255, 0.1);
+  border-color: var(--border-subtle);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--surface-2);
 }
 
 .toolbar-font-stepper .tools-sheet-font-button {
@@ -1924,18 +2203,18 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .toolbar-font-stepper .tools-sheet-font-value {
   min-width: 36px;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
 }
 
 .toolbar-font-stepper:hover .tools-sheet-font-controls {
-  border-color: rgba(88, 166, 255, 0.35);
-  background: rgba(88, 166, 255, 0.08);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
 }
 
 .tools-sheet-font-label {
   color: var(--text-primary);
-  font-size: 13px;
-  font-weight: 700;
+  font-size: var(--type-small-size);
+  font-weight: 600;
 }
 
 .tools-sheet-font-controls {
@@ -1943,9 +2222,9 @@ body.touch-input-mode .xterm .composition-view.active {
   grid-template-columns: 36px minmax(52px, auto) 36px;
   align-items: center;
   overflow: hidden;
-  border: 1px solid rgba(88, 166, 255, 0.24);
+  border: 1px solid var(--border);
   border-radius: 10px;
-  background: rgba(13, 17, 23, 0.72);
+  background: var(--surface-0);
 }
 
 .tools-sheet-font-button {
@@ -1963,7 +2242,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .tools-sheet-font-button:hover:not(:disabled),
 .tools-sheet-font-button:focus-visible {
-  background: rgba(88, 166, 255, 0.14);
+  background: var(--surface-3);
   color: var(--text-primary);
   outline: none;
 }
@@ -1986,9 +2265,9 @@ body.touch-input-mode .xterm .composition-view.active {
 .tools-sheet-font-value {
   min-width: 52px;
   color: var(--text-primary);
-  font-family: "JetBrains Mono", monospace;
-  font-size: 12px;
-  font-weight: 700;
+  font-family: var(--font-mono);
+  font-size: var(--type-caption-size);
+  font-weight: 600;
   text-align: center;
   font-variant-numeric: tabular-nums;
 }
@@ -2005,11 +2284,11 @@ body.touch-input-mode .xterm .composition-view.active {
   min-width: 0;
   height: 40px;
   padding: 0 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border);
   border-radius: 12px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: var(--type-small-size);
   text-overflow: ellipsis;
   overflow: hidden;
   white-space: nowrap;
@@ -2017,7 +2296,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .tools-sheet-directory:focus {
   outline: none;
-  border-color: rgba(88, 166, 255, 0.5);
+  border-color: var(--focus);
 }
 
 .tools-sheet-browse {
@@ -2032,9 +2311,9 @@ body.touch-input-mode .xterm .composition-view.active {
   min-height: 44px;
   margin-bottom: 12px;
   padding: 10px 12px;
-  border: 1px solid rgba(88, 166, 255, 0.22);
+  border: 1px solid var(--border-subtle);
   border-radius: 14px;
-  background: rgba(88, 166, 255, 0.08);
+  background: var(--surface-2);
   color: var(--text-primary);
   cursor: pointer;
   transition:
@@ -2044,8 +2323,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .tools-sheet-edit-layout:hover {
-  border-color: rgba(88, 166, 255, 0.42);
-  background: rgba(88, 166, 255, 0.14);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
   transform: translateY(-1px);
 }
 
@@ -2056,7 +2335,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .tools-sheet-edit-layout span {
-  font-size: 13px;
+  font-size: var(--type-small-size);
   font-weight: 600;
 }
 
@@ -2091,9 +2370,9 @@ body.touch-input-mode .xterm .composition-view.active {
   display: inline-flex;
   gap: 6px;
   padding: 4px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
 }
 
 .tools-sheet-layout-toggle-btn,
@@ -2112,8 +2391,8 @@ body.touch-input-mode .xterm .composition-view.active {
 .tools-sheet-layout-toggle-btn {
   min-height: 34px;
   padding: 0 12px;
-  font-size: 13px;
-  font-weight: 700;
+  font-size: var(--type-small-size);
+  font-weight: 600;
 }
 
 .tools-sheet-layout-toggle-btn:hover,
@@ -2123,8 +2402,8 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .tools-sheet-layout-toggle-btn.active,
 .tools-sheet-layout-toggle-btn[aria-pressed="true"] {
-  border-color: rgba(88, 166, 255, 0.36);
-  background: rgba(88, 166, 255, 0.12);
+  border-color: var(--text);
+  background: var(--surface-3);
 }
 
 .tools-sheet-layout-actions {
@@ -2137,15 +2416,15 @@ body.touch-input-mode .xterm .composition-view.active {
 .tools-sheet-layout-action-btn {
   min-height: 34px;
   padding: 0 12px;
-  border-color: rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.03);
-  font-size: 13px;
-  font-weight: 700;
+  border-color: var(--border-subtle);
+  background: var(--surface-2);
+  font-size: var(--type-small-size);
+  font-weight: 600;
 }
 
 .tools-sheet-layout-action-btn:hover {
-  border-color: rgba(88, 166, 255, 0.32);
-  background: rgba(88, 166, 255, 0.08);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
 }
 
 .tools-sheet-layout-section {
@@ -2156,7 +2435,8 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .tools-sheet-layout-section-header h3 {
   margin: 0;
-  font-size: 14px;
+  font-size: var(--type-body-size);
+  font-weight: var(--weight-strong);
   line-height: 1.2;
   color: var(--text-primary);
 }
@@ -2167,9 +2447,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 8px;
   min-height: 52px;
   padding: 10px;
-  border: 1px dashed rgba(255, 255, 255, 0.12);
+  border: 1px dashed var(--border-subtle);
   border-radius: 16px;
-  background: rgba(255, 255, 255, 0.02);
+  background: var(--surface-2);
   transition:
     border-color 0.2s ease,
     background 0.2s ease,
@@ -2177,13 +2457,13 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .tools-sheet-layout-chips.is-drop-target {
-  border-color: rgba(88, 166, 255, 0.28);
+  border-color: var(--border-strong);
 }
 
 .tools-sheet-layout-chips.is-drop-active {
-  border-color: rgba(88, 166, 255, 0.48);
-  background: rgba(88, 166, 255, 0.08);
-  box-shadow: 0 0 0 1px rgba(88, 166, 255, 0.14) inset;
+  border-color: var(--text);
+  background: var(--surface-3);
+  box-shadow: none;
 }
 
 .tools-sheet-layout-chip {
@@ -2192,12 +2472,12 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 8px;
   min-height: 34px;
   padding: 8px 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--surface-2);
   color: var(--text-primary);
   cursor: grab;
-  font-size: 13px;
+  font-size: var(--type-small-size);
   font-weight: 600;
   user-select: none;
   touch-action: none;
@@ -2209,8 +2489,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .tools-sheet-layout-chip:hover {
-  border-color: rgba(88, 166, 255, 0.32);
-  background: rgba(88, 166, 255, 0.08);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
 }
 
 .tools-sheet-layout-chip.is-dragging {
@@ -2232,9 +2512,9 @@ body.touch-input-mode .xterm .composition-view.active {
 .tools-sheet-layout-placeholder {
   min-width: 78px;
   min-height: 34px;
-  border: 1px dashed rgba(88, 166, 255, 0.45);
+  border: 1px dashed var(--border-strong);
   border-radius: 999px;
-  background: rgba(88, 166, 255, 0.08);
+  background: var(--surface-3);
 }
 
 .tools-sheet-layout-ghost {
@@ -2247,12 +2527,12 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 8px;
   min-height: 34px;
   padding: 8px 12px;
-  border: 1px solid rgba(88, 166, 255, 0.45);
+  border: 1px solid var(--text);
   border-radius: 999px;
-  background: rgba(22, 27, 34, 0.96);
+  background: var(--surface-1);
   box-shadow: 0 14px 30px rgba(0, 0, 0, 0.28);
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: var(--type-small-size);
   font-weight: 600;
   pointer-events: none;
   transform: translate(-50%, -50%);
@@ -2264,9 +2544,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 10px;
   min-height: 48px;
   padding: 12px 14px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 14px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
   color: var(--text-primary);
   cursor: pointer;
   transition:
@@ -2276,8 +2556,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .tools-sheet-btn:hover {
-  border-color: rgba(88, 166, 255, 0.35);
-  background: rgba(88, 166, 255, 0.1);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
   transform: translateY(-1px);
 }
 
@@ -2288,7 +2568,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .tools-sheet-btn span {
-  font-size: 13px;
+  font-size: var(--type-small-size);
   font-weight: 600;
 }
 
@@ -2309,7 +2589,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .tools-sheet-btn .tools-sheet-btn-description {
   color: var(--text-muted);
-  font-size: 11.5px;
+  font-size: var(--type-caption-size);
   font-weight: 400;
   line-height: 1.35;
 }
@@ -2328,7 +2608,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .task-panel-backdrop {
   position: absolute;
   inset: var(--toolbar-overlay-offset) 0 0 0;
-  background: rgba(3, 7, 12, 0.54);
+  background: var(--scrim);
   pointer-events: auto;
 }
 
@@ -2345,7 +2625,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .sessions-panel-header h3 {
   margin: 0 0 0 4px;
-  font-size: 15px;
+  font-size: var(--type-lead-size);
   font-weight: 600;
 }
 
@@ -2357,7 +2637,7 @@ body.touch-input-mode .xterm .composition-view.active {
   height: 32px;
   padding: 0 12px;
   gap: 6px;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   font-weight: 600;
 }
 
@@ -2381,7 +2661,7 @@ body.touch-input-mode .xterm .composition-view.active {
   .sessions-new-btn {
     height: 44px;
     padding: 0 14px;
-    font-size: 14px;
+    font-size: var(--type-body-size);
   }
 
   .sessions-panel-header .btn-icon {
@@ -2406,9 +2686,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 14px;
   overflow: auto;
   padding: 18px;
-  border: 1px solid rgba(48, 54, 61, 0.92);
+  border: 1px solid var(--border);
   border-radius: 18px;
-  background: rgba(13, 17, 23, 0.98);
+  background: var(--surface-1);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
   pointer-events: auto;
 }
@@ -2429,9 +2709,9 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .task-panel-kicker {
-  color: var(--accent-blue);
-  font-size: 11px;
-  font-weight: 700;
+  color: var(--secondary);
+  font-size: var(--type-micro-size);
+  font-weight: 600;
   letter-spacing: 0.12em;
   text-transform: uppercase;
   margin-bottom: 6px;
@@ -2439,7 +2719,8 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .task-panel-header h3 {
   margin: 0;
-  font-size: 22px;
+  font-size: var(--type-display-size);
+  font-weight: var(--weight-strong);
   line-height: 1.1;
 }
 
@@ -2447,8 +2728,8 @@ body.touch-input-mode .xterm .composition-view.active {
   max-width: 62ch;
   margin: 6px 0 0;
   color: var(--text-muted);
-  font-size: 12.5px;
-  line-height: 1.45;
+  font: var(--type-caption) var(--font-ui);
+  font-weight: inherit;
 }
 
 .task-panel-intro:empty {
@@ -2465,8 +2746,8 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 6px;
   min-width: 0;
   color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 700;
+  font-size: var(--type-caption-size);
+  font-weight: 600;
 }
 
 .task-form input,
@@ -2474,9 +2755,9 @@ body.touch-input-mode .xterm .composition-view.active {
 .task-form select {
   width: 100%;
   min-width: 0;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
   color: var(--text-primary);
   font: inherit;
 }
@@ -2497,7 +2778,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .task-form textarea:focus,
 .task-form select:focus {
   outline: none;
-  border-color: rgba(88, 166, 255, 0.5);
+  border-color: var(--focus);
 }
 
 .task-form input:focus-visible,
@@ -2524,7 +2805,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .task-checkbox input {
   width: auto;
   height: auto;
-  accent-color: var(--accent-blue);
+  accent-color: var(--text);
 }
 
 .task-checkbox input:focus-visible {
@@ -2535,7 +2816,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .task-status {
   min-height: 18px;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
 }
 
 .task-list {
@@ -2545,9 +2826,9 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .task-item,
 .task-detail {
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
 }
 
 .task-item {
@@ -2561,8 +2842,8 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .task-item:hover,
 .task-item.active {
-  border-color: rgba(88, 166, 255, 0.38);
-  background: rgba(88, 166, 255, 0.08);
+  border-color: var(--text);
+  background: var(--surface-3);
 }
 
 .task-item:focus-visible {
@@ -2576,18 +2857,23 @@ body.touch-input-mode .xterm .composition-view.active {
   align-items: center;
   gap: 10px;
   padding: 10px 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
   color: var(--text-primary);
   cursor: pointer;
 }
 
 .session-row:hover,
 .session-row:focus-visible {
-  border-color: rgba(88, 166, 255, 0.38);
-  background: rgba(88, 166, 255, 0.08);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
   outline: none;
+}
+
+/* Hover stays neutral; keyboard focus keeps its ring (as .task-item). */
+.session-row:focus-visible {
+  box-shadow: 0 0 0 2px var(--focus);
 }
 
 .session-row-main {
@@ -2598,28 +2884,28 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .session-row-cwd {
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   color: var(--text-secondary);
   overflow-wrap: anywhere;
 }
 
 .session-row small {
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
 }
 
 .session-row small.session-termination-countdown {
-  color: var(--accent-orange, #d29922);
-  font-weight: 700;
+  color: var(--text);
+  font-weight: 600;
 }
 
 .session-badge {
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   line-height: 1;
 }
 
 .session-badge.active {
-  color: var(--accent-green, #3fb950);
+  color: var(--done);
 }
 
 .session-badge.ended {
@@ -2632,9 +2918,12 @@ body.touch-input-mode .xterm .composition-view.active {
   flex-wrap: wrap;
   gap: 6px;
   min-width: 0;
+  font-weight: var(--weight-strong);
 }
 
 .session-row-name {
+  /* Stays 16px as before body read --type-body. */
+  font-size: var(--type-lead-size);
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2647,17 +2936,17 @@ body.touch-input-mode .xterm .composition-view.active {
   height: 18px;
   padding: 0 7px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(110, 118, 129, 0.14);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-3);
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: var(--type-caption-size);
   font-weight: 600;
 }
 
 .session-chip-agent {
-  border-color: rgba(210, 153, 34, 0.38);
-  background: rgba(210, 153, 34, 0.12);
-  color: #f2cf7f;
+  border-color: var(--border-strong);
+  background: var(--surface-3);
+  color: var(--text);
 }
 
 .session-chip-running {
@@ -2667,9 +2956,9 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .session-chip-attention[data-kind="needs-input"] {
-  border-color: rgba(240, 180, 41, 0.5);
-  background: rgba(240, 180, 41, 0.14);
-  color: #f7d27a;
+  border-color: color-mix(in srgb, var(--needs) 50%, transparent);
+  background: color-mix(in srgb, var(--needs) 14%, transparent);
+  color: var(--needs);
 }
 
 .session-chip-attention[data-kind="done"] {
@@ -2685,7 +2974,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .session-row-attention {
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2693,36 +2982,36 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .session-row[data-attention="needs-input"] {
-  border-color: rgba(240, 180, 41, 0.4);
+  border-color: color-mix(in srgb, var(--needs) 40%, transparent);
 }
 
 .session-row-action {
   flex: 0 0 auto;
   padding: 6px 12px;
-  border: 1px solid rgba(88, 166, 255, 0.38);
+  border: 1px solid var(--border);
   border-radius: 8px;
-  background: rgba(88, 166, 255, 0.12);
-  color: var(--accent-blue);
-  font-size: 12px;
-  font-weight: 700;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: var(--type-caption-size);
+  font-weight: 600;
 }
 
 .task-item-title,
 .task-detail-title {
   min-width: 0;
   overflow-wrap: anywhere;
-  font-size: 14px;
-  font-weight: 700;
+  font-size: var(--type-body-size);
+  font-weight: 600;
 }
 
 .task-badge {
   flex: 0 0 auto;
   padding: 3px 7px;
   border-radius: 999px;
-  background: rgba(88, 166, 255, 0.12);
-  color: var(--accent-blue);
-  font-size: 11px;
-  font-weight: 800;
+  background: var(--surface-3);
+  color: var(--text);
+  font-size: var(--type-micro-size);
+  font-weight: 600;
 }
 
 .task-item-meta,
@@ -2731,7 +3020,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .task-check-output,
 .task-rounds {
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
 }
 
 .task-detail {
@@ -2753,7 +3042,7 @@ body.touch-input-mode .xterm .composition-view.active {
 #task-view-toggle {
   gap: 6px;
   padding: 6px 10px;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
 }
 
 #task-view-toggle svg {
@@ -2766,7 +3055,7 @@ body.touch-input-mode .xterm .composition-view.active {
   justify-items: center;
   gap: 6px;
   padding: 22px 16px;
-  border: 1px dashed rgba(255, 255, 255, 0.08);
+  border: 1px dashed var(--border-subtle);
   border-radius: 10px;
   text-align: center;
   color: var(--text-secondary);
@@ -2782,15 +3071,15 @@ body.touch-input-mode .xterm .composition-view.active {
 .task-empty-title {
   margin: 0;
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: var(--type-small-size);
   font-weight: 600;
 }
 
 .task-empty-hint {
   margin: 0;
   max-width: 340px;
-  font-size: 12px;
-  line-height: 1.45;
+  font: var(--type-caption) var(--font-ui);
+  font-weight: inherit;
 }
 
 .task-actions {
@@ -2800,7 +3089,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .task-actions .btn {
   min-height: 34px;
   padding: 7px 10px;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
 }
 
 .task-checks {
@@ -2821,7 +3110,8 @@ body.touch-input-mode .xterm .composition-view.active {
 .task-rounds h4 {
   margin: 0;
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
 }
 
 .task-check-result {
@@ -2831,7 +3121,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .task-check-label {
   color: var(--text-primary);
-  font-weight: 700;
+  font-weight: 600;
 }
 
 .task-check-output pre {
@@ -2839,12 +3129,12 @@ body.touch-input-mode .xterm .composition-view.active {
   margin: 0;
   overflow: auto;
   padding: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  background: rgba(0, 0, 0, 0.22);
+  background: var(--surface-0);
   color: var(--text-primary);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12px;
+  font-family: var(--font-mono);
+  font-size: var(--type-caption-size);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -2874,7 +3164,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-panel-backdrop {
   position: absolute;
   inset: var(--toolbar-overlay-offset) 0 0 0;
-  background: rgba(3, 7, 12, 0.54);
+  background: var(--scrim);
   pointer-events: auto;
 }
 
@@ -2889,9 +3179,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 14px;
   overflow: auto;
   padding: 18px;
-  border: 1px solid rgba(48, 54, 61, 0.92);
+  border: 1px solid var(--border);
   border-radius: 18px;
-  background: rgba(13, 17, 23, 0.98);
+  background: var(--surface-1);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
   pointer-events: auto;
 }
@@ -2911,9 +3201,9 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .setup-panel-kicker {
-  color: var(--accent-blue);
-  font-size: 11px;
-  font-weight: 700;
+  color: var(--secondary);
+  font-size: var(--type-micro-size);
+  font-weight: 600;
   letter-spacing: 0.12em;
   text-transform: uppercase;
   margin-bottom: 6px;
@@ -2921,7 +3211,8 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .setup-panel-header h3 {
   margin: 0;
-  font-size: 22px;
+  font-size: var(--type-display-size);
+  font-weight: var(--weight-strong);
   line-height: 1.1;
 }
 
@@ -2934,7 +3225,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-remediations,
 .setup-snippets {
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
 }
 
 .setup-actions {
@@ -2948,8 +3239,8 @@ body.touch-input-mode .xterm .composition-view.active {
   min-width: min(220px, 100%);
   flex: 1 1 220px;
   color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 700;
+  font-size: var(--type-caption-size);
+  font-weight: 600;
 }
 
 .setup-profile-field input,
@@ -2957,9 +3248,9 @@ body.touch-input-mode .xterm .composition-view.active {
   height: 38px;
   min-width: 0;
   padding: 0 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
   color: var(--text-primary);
   font: inherit;
 }
@@ -2971,9 +3262,9 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-summary {
   display: block;
   padding: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
 }
 
 .setup-current,
@@ -2994,14 +3285,15 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-section-header h4 {
   margin: 0;
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
 }
 
 .setup-status-badge {
   padding: 4px 8px;
   border-radius: 999px;
-  font-size: 11px;
-  font-weight: 800;
+  font-size: var(--type-micro-size);
+  font-weight: 600;
   text-transform: uppercase;
 }
 
@@ -3011,8 +3303,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .setup-status-badge.warning {
-  background: rgba(187, 128, 9, 0.18);
-  color: #d29922;
+  background: var(--surface-3);
+  color: var(--text);
 }
 
 .setup-status-badge.failed {
@@ -3027,9 +3319,9 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .setup-config span {
   padding: 4px 7px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
   color: var(--text-secondary);
 }
 
@@ -3045,9 +3337,9 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-check {
   align-items: flex-start;
   padding: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
 }
 
 .setup-check span {
@@ -3055,8 +3347,8 @@ body.touch-input-mode .xterm .composition-view.active {
   min-width: 58px;
   padding: 3px 6px;
   border-radius: 999px;
-  font-size: 10px;
-  font-weight: 800;
+  font-size: var(--type-micro-size);
+  font-weight: 600;
   text-align: center;
   text-transform: uppercase;
 }
@@ -3067,8 +3359,22 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .setup-check.warning span {
-  background: rgba(187, 128, 9, 0.18);
-  color: #d29922;
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+/* A warning is neutral text with a warning sign (design, open point 3):
+   amber means only "needs you". The text presentation selector keeps the
+   triangle a glyph in the text colour, never a coloured emoji. */
+.setup-status-badge.warning::before,
+.setup-check.warning span::before,
+.server-stats .stat.warning::before,
+.size-warning::before,
+.session-row small.session-termination-countdown::before,
+.users-admin-badge.warn::before,
+.users-admin-detail-warn::before {
+  content: "\26A0\FE0E";
+  margin-right: 0.25em;
 }
 
 .setup-check.failed span {
@@ -3084,7 +3390,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-recommendations li::before {
   position: absolute;
   left: 0;
-  color: var(--accent-blue);
+  color: var(--secondary);
   content: ">";
 }
 
@@ -3101,9 +3407,9 @@ body.touch-input-mode .xterm .composition-view.active {
   display: grid;
   gap: 7px;
   padding: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--surface-2);
 }
 
 .setup-remediation-list {
@@ -3117,16 +3423,16 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-remediation-title,
 .setup-snippet-label {
   color: var(--text-primary);
-  font-weight: 700;
+  font-weight: 600;
 }
 
 .setup-target-badge {
   padding: 4px 8px;
   border-radius: 999px;
-  background: rgba(88, 166, 255, 0.12);
-  color: var(--accent-blue);
-  font-size: 11px;
-  font-weight: 800;
+  background: var(--surface-3);
+  color: var(--text);
+  font-size: var(--type-micro-size);
+  font-weight: 600;
 }
 
 .setup-target-copy {
@@ -3144,9 +3450,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 6px;
   min-width: 0;
   padding: 10px 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  background: rgba(0, 0, 0, 0.14);
+  background: var(--surface-0);
   align-content: start;
 }
 
@@ -3156,13 +3462,14 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .setup-state-row span {
   color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 700;
+  font-size: var(--type-caption-size);
+  font-weight: 600;
 }
 
 .setup-state-row strong {
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
   line-height: 1.35;
   overflow-wrap: break-word;
 }
@@ -3174,15 +3481,15 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-bootstrap-action {
   margin-top: 0.85rem;
   padding: 0.75rem;
-  border: 1px solid var(--border-color, #30363d);
+  border: 1px solid var(--border);
   border-radius: 8px;
 }
 
 .setup-bootstrap-hint {
   margin: 0 0 0.6rem;
-  font-size: 0.85rem;
+  font: var(--type-small) var(--font-ui);
+  font-weight: inherit;
   opacity: 0.85;
-  line-height: 1.35;
 }
 
 .setup-bootstrap-controls {
@@ -3199,17 +3506,18 @@ body.touch-input-mode .xterm .composition-view.active {
 
 
 .setup-remediation pre,
-.setup-snippet pre {
+.setup-snippet pre,
+.launcher-setup-command {
   max-height: 220px;
   margin: 0;
   overflow: auto;
   padding: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  background: rgba(0, 0, 0, 0.22);
+  background: var(--surface-0);
   color: var(--text-primary);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12px;
+  font-family: var(--font-mono);
+  font-size: var(--type-caption-size);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -3222,7 +3530,8 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-output h4 {
   margin: 0;
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
 }
 
 .setup-output pre {
@@ -3230,12 +3539,12 @@ body.touch-input-mode .xterm .composition-view.active {
   margin: 0;
   overflow: auto;
   padding: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  background: rgba(0, 0, 0, 0.22);
+  background: var(--surface-0);
   color: var(--text-primary);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12px;
+  font-family: var(--font-mono);
+  font-size: var(--type-caption-size);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -3252,9 +3561,9 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 6px;
   min-height: 60px;
   padding: 8px 6px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-subtle);
   border-radius: 16px;
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--surface-2);
   color: var(--text-primary);
   cursor: pointer;
   transition:
@@ -3267,8 +3576,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .mobile-action-btn:hover {
-  border-color: rgba(88, 166, 255, 0.35);
-  background: rgba(88, 166, 255, 0.12);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
   transform: translateY(-1px);
 }
 
@@ -3278,14 +3587,14 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .mobile-action-btn span {
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   font-weight: 600;
   white-space: nowrap;
 }
 
 .mobile-action-btn.active {
-  border-color: rgba(88, 166, 255, 0.55);
-  background: rgba(88, 166, 255, 0.15);
+  border-color: var(--text);
+  background: var(--surface-3);
 }
 
 .mobile-action-bar[data-density="compact"] {
@@ -3308,7 +3617,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .mobile-action-bar[data-density="tight"] .mobile-action-btn span {
-  font-size: 11px;
+  font-size: var(--type-caption-size);
 }
 
 .mobile-action-bar[data-density="icon-only"] {
@@ -3361,7 +3670,7 @@ body.touch-input-mode .xterm .composition-view.active {
   background: var(--bg-secondary);
   box-shadow:
     0 24px 60px rgba(0, 0, 0, 0.45),
-    0 0 0 1px rgba(255, 255, 255, 0.03) inset;
+    0 0 0 1px var(--surface-2) inset;
   overflow: hidden;
 }
 
@@ -3376,7 +3685,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .file-explorer-header h3 {
   margin: 0;
-  font-size: 14px;
+  font-size: var(--type-body-size);
   font-weight: 600;
   line-height: 1.2;
 }
@@ -3400,7 +3709,7 @@ body.touch-input-mode .xterm .composition-view.active {
   overflow: hidden;
   background: none;
   border-bottom: none;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   white-space: nowrap;
 }
 
@@ -3481,7 +3790,7 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 6px;
   margin: 8px 6px;
   padding: 12px;
-  border: 1px dashed rgba(139, 148, 158, 0.28);
+  border: 1px dashed var(--border);
   border-radius: 8px;
   color: var(--text-secondary);
   line-height: 1.5;
@@ -3489,11 +3798,12 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .file-explorer-empty strong {
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
 }
 
 .file-explorer-empty span {
-  font-size: 12px;
+  font-size: var(--type-caption-size);
 }
 
 .file-explorer-drop-zone {
@@ -3508,7 +3818,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .server-stats {
   display: flex;
   gap: 6px;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   color: var(--text-secondary);
   margin-right: 4px;
   flex-shrink: 0;
@@ -3527,15 +3837,15 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .server-stats .stat-label {
   color: var(--text-muted);
-  font-size: 9.5px;
-  font-weight: 700;
+  font-size: var(--type-micro-size);
+  font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
 
 .server-stats .stat-value {
   min-width: 3ch;
-  font-family: "JetBrains Mono", monospace;
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
@@ -3567,7 +3877,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .server-stats .stat.warning {
-  color: var(--accent-orange);
+  color: var(--text);
 }
 
 .server-stats .stat.danger {
@@ -3575,7 +3885,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .status-dot {
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   margin-left: 8px;
   flex-shrink: 0;
 }
@@ -3596,7 +3906,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .status-dot.connecting,
 .status-dot.reconnecting {
-  color: var(--accent-orange);
+  color: var(--offline);
   animation: pulse 1s infinite;
 }
 
@@ -3726,7 +4036,7 @@ body.touch-input-mode .xterm .composition-view.active {
   border: 1px solid var(--border-primary);
   border-radius: 6px;
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   font-weight: 500;
   cursor: pointer;
   /* Never animate size: the layout pass measures the bar right after the
@@ -3755,13 +4065,13 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 /* Modifiers look like any other key at rest; latched (applies to the next
-   key) is an unmistakable solid accent with an inner ring. */
+   key) is unmistakable: the selected fill with a doubled text-coloured edge. */
 .ek-btn.ek-modifier.active {
-  background: #1f6feb;
-  color: #fff;
-  border-color: #58a6ff;
-  box-shadow: inset 0 0 0 1px #58a6ff;
-  font-weight: 700;
+  background: var(--surface-3);
+  color: var(--text);
+  border-color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--text);
+  font-weight: 600;
 }
 
 .ek-btn.ek-icon {
@@ -3789,8 +4099,8 @@ body.touch-input-mode .xterm .composition-view.active {
   border: 1px solid var(--border-hover);
   border-radius: 8px;
   color: var(--text-primary);
-  font-size: 20px;
-  font-weight: 700;
+  font-size: var(--type-heading-size);
+  font-weight: 600;
   line-height: 1;
   cursor: pointer;
   touch-action: none;
@@ -3804,8 +4114,9 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .ek-toggle[aria-expanded="true"] {
-  border-color: var(--accent-blue);
-  color: var(--accent-blue);
+  background: var(--surface-3);
+  border-color: var(--text);
+  color: var(--text);
 }
 
 /* Agent quick replies: compact pill chips in the first extra-keys row,
@@ -3851,12 +4162,12 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .btn-icon-action-palette {
-  border-color: rgba(88, 166, 255, 0.24);
-  color: var(--accent-blue);
+  border-color: var(--border);
+  color: var(--text);
 }
 
 .btn-icon-action-palette:hover {
-  border-color: rgba(88, 166, 255, 0.45);
+  border-color: var(--border-strong);
 }
 
 /* =============================================================================
@@ -3871,7 +4182,7 @@ body.touch-input-mode .xterm .composition-view.active {
   align-items: flex-start;
   justify-content: center;
   padding: clamp(24px, 8vh, 80px) 16px 24px;
-  background: rgba(3, 7, 12, 0.5);
+  background: var(--scrim);
   backdrop-filter: blur(6px);
 }
 
@@ -3891,7 +4202,7 @@ body.touch-input-mode .xterm .composition-view.active {
   background: var(--bg-secondary);
   box-shadow:
     0 18px 48px rgba(0, 0, 0, 0.5),
-    0 0 0 1px rgba(255, 255, 255, 0.03) inset;
+    0 0 0 1px var(--surface-2) inset;
 }
 
 .command-palette-header {
@@ -3901,6 +4212,8 @@ body.touch-input-mode .xterm .composition-view.active {
 
 /* Names the dialog for assistive tech; the input carries its own label. */
 .command-palette-title {
+  /* Stays 16px as before body read --type-body. */
+  font-size: var(--type-lead-size);
   position: absolute;
   width: 1px;
   height: 1px;
@@ -3930,12 +4243,12 @@ body.touch-input-mode .xterm .composition-view.active {
   width: 100%;
   height: 34px;
   padding: 0 10px 0 34px;
-  border: 1px solid rgba(88, 166, 255, 0.35);
+  border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--bg-primary);
   color: var(--text-primary);
   font: inherit;
-  font-size: 14px;
+  font-size: var(--type-body-size);
 }
 
 #command-palette-input::placeholder {
@@ -3944,13 +4257,13 @@ body.touch-input-mode .xterm .composition-view.active {
 
 #command-palette-input:focus {
   outline: none;
-  border-color: var(--accent-blue);
-  box-shadow: 0 0 0 2px rgba(88, 166, 255, 0.18);
+  border-color: var(--focus);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus) 18%, transparent);
 }
 
 #command-palette-input:focus-visible {
   box-shadow:
-    0 0 0 2px rgba(88, 166, 255, 0.18),
+    0 0 0 2px color-mix(in srgb, var(--focus) 18%, transparent),
     0 0 0 1px var(--focus-ring);
 }
 
@@ -3977,12 +4290,12 @@ body.touch-input-mode .xterm .composition-view.active {
 .command-palette-section + .command-palette-section {
   margin-top: 4px;
   padding-top: 4px;
-  border-top: 1px solid rgba(255, 255, 255, 0.05);
+  border-top: 1px solid var(--border-subtle);
 }
 
 .command-palette-section-label {
   padding: 4px 8px 2px;
-  font-size: 10.5px;
+  font-size: var(--type-micro-size);
   font-weight: 600;
   letter-spacing: 0.06em;
   line-height: 16px;
@@ -3993,7 +4306,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .command-palette-empty {
   padding: 14px 10px;
   color: var(--text-secondary);
-  font-size: 13px;
+  font-size: var(--type-small-size);
   text-align: center;
 }
 
@@ -4005,20 +4318,20 @@ body.touch-input-mode .xterm .composition-view.active {
   padding: 0 8px;
   border-radius: 5px;
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: var(--type-small-size);
 }
 
 /* Hover only where a real pointer hovers: a tap would otherwise leave a
    second highlighted row next to the selected one. */
 @media (hover: hover) {
   .command-palette-item:hover {
-    background: rgba(255, 255, 255, 0.04);
+    background: var(--surface-3);
   }
 }
 
 .command-palette-item.selected {
-  background: rgba(56, 139, 253, 0.2);
-  box-shadow: inset 2px 0 0 var(--accent-blue);
+  background: var(--surface-3);
+  box-shadow: inset 2px 0 0 var(--text);
 }
 
 .command-palette-item:focus-visible {
@@ -4071,12 +4384,12 @@ body.touch-input-mode .xterm .composition-view.active {
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
 }
 
 .command-palette-match {
   background: none;
-  color: var(--accent-blue);
+  color: var(--text);
   font-weight: 600;
 }
 
@@ -4089,8 +4402,9 @@ body.touch-input-mode .xterm .composition-view.active {
   border-radius: 4px;
   background: var(--bg-primary);
   color: var(--text-secondary);
-  font-family: inherit;
-  font-size: 11px;
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+  font-variant-numeric: tabular-nums;
   line-height: 16px;
   white-space: nowrap;
 }
@@ -4102,7 +4416,7 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 4px 14px;
   padding: 6px 12px;
   border-top: 1px solid var(--border-primary);
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   color: var(--text-muted);
 }
 
@@ -4113,8 +4427,9 @@ body.touch-input-mode .xterm .composition-view.active {
   padding: 0 4px;
   border: 1px solid var(--border-primary);
   border-radius: 3px;
-  font-family: inherit;
-  font-size: 10.5px;
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+  font-variant-numeric: tabular-nums;
   line-height: 15px;
   text-align: center;
 }
@@ -4128,11 +4443,11 @@ body.touch-input-mode .xterm .composition-view.active {
 @media (pointer: coarse) {
   .command-palette-item {
     min-height: 44px;
-    font-size: 15px;
+    font-size: var(--type-lead-size);
   }
 
   .command-palette-item-detail {
-    font-size: 13px;
+    font-size: var(--type-small-size);
   }
 
   /* A described row stacks the line under the title and may wrap to two lines
@@ -4157,7 +4472,7 @@ body.touch-input-mode .xterm .composition-view.active {
     display: -webkit-box;
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
-    font-size: 12px;
+    font-size: var(--type-caption-size);
     line-height: 1.3;
   }
 
@@ -4181,9 +4496,9 @@ body.touch-input-mode .xterm .composition-view.active {
     border: none;
     border-radius: 6px;
     background: transparent;
-    color: var(--accent-blue);
+    color: var(--focus);
     font: inherit;
-    font-size: 15px;
+    font-size: var(--type-lead-size);
     cursor: pointer;
   }
 
@@ -4203,7 +4518,7 @@ body.touch-input-mode .xterm .composition-view.active {
   left: 0;
   right: 0;
   bottom: 0;
-  background: rgba(0, 0, 0, 0.7);
+  background: var(--scrim);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -4242,7 +4557,8 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .modal-header h3 {
   margin: 0;
-  font-size: 16px;
+  font-size: var(--type-lead-size);
+  font-weight: var(--weight-strong);
 }
 
 .modal-close {
@@ -4250,7 +4566,7 @@ body.touch-input-mode .xterm .composition-view.active {
   background: transparent;
   border: none;
   color: var(--text-muted);
-  font-size: 20px;
+  font-size: var(--type-heading-size);
   cursor: pointer;
 }
 
@@ -4301,27 +4617,27 @@ body.touch-input-mode .xterm .composition-view.active {
   border: 1px solid var(--border-primary);
   border-radius: 4px;
   padding: 12px;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 12px;
+  font-family: var(--font-mono);
+  font-size: var(--type-caption-size);
   white-space: pre-wrap;
   word-break: break-all;
   margin-top: 12px;
 }
 
 #paste-size {
-  color: var(--accent-orange);
+  color: var(--text);
 }
 
 /* Directory picker */
 .breadcrumb {
   padding: 12px 16px;
   background: var(--bg-primary);
-  font-size: 13px;
+  font-size: var(--type-small-size);
   border-bottom: 1px solid var(--border-primary);
 }
 
 .breadcrumb a {
-  color: var(--accent-blue);
+  color: var(--focus);
   text-decoration: none;
   cursor: pointer;
 }
@@ -4341,7 +4657,7 @@ body.touch-input-mode .xterm .composition-view.active {
   padding: 10px 12px;
   border-radius: 6px;
   cursor: pointer;
-  font-size: 14px;
+  font-size: var(--type-body-size);
 }
 
 .dir-item:hover {
@@ -4349,8 +4665,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .dir-item.selected {
-  background: rgba(31, 111, 235, 0.2);
-  border: 1px solid rgba(31, 111, 235, 0.5);
+  background: var(--surface-3);
+  border: 1px solid var(--text);
 }
 
 /* File Manager */
@@ -4379,7 +4695,7 @@ body.touch-input-mode .xterm .composition-view.active {
   border: 1px solid transparent;
   border-radius: 4px;
   cursor: pointer;
-  font-size: 13px;
+  font-size: var(--type-small-size);
 }
 
 .file-item:hover {
@@ -4387,8 +4703,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .file-item.selected {
-  background: rgba(88, 166, 255, 0.14);
-  border-color: rgba(88, 166, 255, 0.35);
+  background: var(--surface-3);
+  border-color: var(--text);
 }
 
 .file-item .file-icon {
@@ -4408,7 +4724,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .file-item.is-dir .file-icon {
-  color: #d9a441;
+  color: var(--secondary);
 }
 
 .file-item .file-name {
@@ -4425,7 +4741,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .file-item .file-size {
   flex: 0 0 auto;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   color: var(--text-muted);
 }
 
@@ -4481,7 +4797,7 @@ body.touch-input-mode .xterm .composition-view.active {
 @media (pointer: coarse) {
   .file-item {
     min-height: 44px;
-    font-size: 15px;
+    font-size: var(--type-lead-size);
   }
 
   .file-item .file-actions button,
@@ -4504,13 +4820,13 @@ body.touch-input-mode .xterm .composition-view.active {
   left: 0;
   right: 0;
   bottom: 0;
-  background: rgba(31, 111, 235, 0.15);
-  border: 3px dashed #1f6feb;
+  background: var(--surface-3);
+  border: 3px dashed var(--text);
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 18px;
-  color: var(--accent-blue);
+  font-size: var(--type-heading-size);
+  color: var(--text);
   z-index: 10;
 }
 
@@ -4546,8 +4862,8 @@ body.touch-input-mode .xterm .composition-view.active {
   margin: 0 0 8px;
   padding-bottom: 6px;
   border-bottom: 1px solid var(--border-primary);
-  font-size: 11px;
-  font-weight: 700;
+  font-size: var(--type-micro-size);
+  font-weight: 600;
   color: var(--text-secondary);
   text-transform: uppercase;
   letter-spacing: 0.08em;
@@ -4561,7 +4877,7 @@ body.touch-input-mode .xterm .composition-view.active {
   column-gap: 16px;
   row-gap: 2px;
   margin: 0;
-  font-size: 13px;
+  font-size: var(--type-small-size);
 }
 
 .help-keys,
@@ -4604,11 +4920,11 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .help-key-or {
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: var(--type-micro-size);
 }
 
 .help-gesture {
-  font-size: 12px;
+  font-size: var(--type-caption-size);
 }
 
 .help-content kbd {
@@ -4620,10 +4936,11 @@ body.touch-input-mode .xterm .composition-view.active {
   border-bottom-width: 2px;
   border-radius: 4px;
   color: var(--text-primary);
-  font-size: 11px;
+  font-size: var(--type-micro-size);
+  font-variant-numeric: tabular-nums;
   line-height: 18px;
   text-align: center;
-  font-family: "JetBrains Mono", monospace;
+  font-family: var(--font-mono);
   white-space: nowrap;
 }
 
@@ -4641,7 +4958,7 @@ body.touch-input-mode .xterm .composition-view.active {
   border: 1px solid var(--border-primary);
   border-radius: 999px;
   color: var(--text-secondary);
-  font-size: 10.5px;
+  font-size: var(--type-micro-size);
   line-height: 16px;
   white-space: nowrap;
 }
@@ -4653,14 +4970,15 @@ body.touch-input-mode .xterm .composition-view.active {
 .help-note {
   flex-basis: 100%;
   color: var(--text-muted);
-  font-size: 11.5px;
+  font: var(--type-micro) var(--font-ui);
+  font-weight: inherit;
 }
 
 .help-footnote {
   margin: 8px 0 16px;
   color: var(--text-muted);
-  font-size: 11.5px;
-  line-height: 1.5;
+  font: var(--type-micro) var(--font-ui);
+  font-weight: inherit;
 }
 
 .help-legend {
@@ -4670,8 +4988,8 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .help-legend h4 {
   margin: 0 0 8px 0;
-  font-size: 11px;
-  font-weight: 700;
+  font-size: var(--type-micro-size);
+  font-weight: 600;
   color: var(--text-secondary);
   text-transform: uppercase;
   letter-spacing: 0.08em;
@@ -4682,7 +5000,7 @@ body.touch-input-mode .xterm .composition-view.active {
   align-items: center;
   gap: 10px;
   margin: 8px 0;
-  font-size: 13px;
+  font-size: var(--type-small-size);
 }
 
 .legend-dot {
@@ -4696,7 +5014,7 @@ body.touch-input-mode .xterm .composition-view.active {
   width: 40px;
   height: 10px;
   border-radius: 5px;
-  background: linear-gradient(90deg, #58a6ff, #3fb950, #d29922);
+  background: linear-gradient(90deg, #58a6ff, #3fb950, #a371f7);
   display: inline-block;
 }
 
@@ -5070,7 +5388,7 @@ body.chrome-mobile .tab-close {
   height: 44px;
   margin-left: -6px;
   padding: 0;
-  font-size: 20px;
+  font-size: var(--type-heading-size);
 }
 
 @container deckterm-tabs (max-width: 259px) {
@@ -5241,7 +5559,7 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
     display: block;
     position: absolute;
     inset: 0;
-    background: rgba(3, 7, 12, 0.7);
+    background: var(--scrim);
   }
 
   .file-explorer-shell {
@@ -5257,7 +5575,7 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
   }
 
   .file-explorer-header h3 {
-    font-size: 17px;
+    font-size: var(--type-lead-size);
   }
 
   .file-explorer-bar {
@@ -5355,7 +5673,7 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
 
   .btn {
     padding: 10px 14px;
-    font-size: 14px;
+    font-size: var(--type-body-size);
   }
 
   .command-palette {
@@ -5364,7 +5682,7 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
     height: var(--app-vvh, 100dvh);
     align-items: flex-start;
     padding: 0;
-    background: rgba(3, 7, 12, 0.7);
+    background: var(--scrim);
   }
 
   .command-palette-panel {
@@ -5384,7 +5702,7 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
   #command-palette-input {
     height: 44px;
     /* 16px keeps iOS from zooming the page on focus. */
-    font-size: 16px;
+    font-size: var(--type-lead-size);
   }
 
   .command-palette-results {
@@ -5405,7 +5723,7 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
   .ek-btn {
     min-width: 44px;
     height: 44px;
-    font-size: 12px;
+    font-size: var(--type-caption-size);
     padding: 8px;
   }
 
@@ -5467,7 +5785,7 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
   .ek-btn {
     min-width: 44px;
     height: 44px;
-    font-size: 11px;
+    font-size: var(--type-caption-size);
   }
 
   .extra-keys-row {
@@ -5551,7 +5869,7 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
 
 .clipboard-header h3 {
   margin: 0;
-  font-size: 14px;
+  font-size: var(--type-body-size);
   font-weight: 600;
   color: var(--text-primary);
 }
@@ -5560,7 +5878,7 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
   background: none;
   border: none;
   color: var(--text-secondary);
-  font-size: 24px;
+  font-size: var(--type-display-size);
   line-height: 1;
   cursor: pointer;
   padding: 0;
@@ -5599,8 +5917,8 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
 
 .item-preview {
   display: block;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 12px;
+  font-family: var(--font-mono);
+  font-size: var(--type-caption-size);
   white-space: pre-wrap;
   word-break: break-all;
   max-height: 60px;
@@ -5611,7 +5929,10 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
 
 .item-time {
   display: block;
-  font-size: 10px;
+  font-size: var(--type-micro-size);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
   color: var(--text-muted);
   margin-bottom: 6px;
 }
@@ -5621,8 +5942,8 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
   background: var(--btn-green);
   border: none;
   border-radius: 4px;
-  color: white;
-  font-size: 11px;
+  color: var(--primary-ink);
+  font-size: var(--type-micro-size);
   font-weight: 500;
   cursor: pointer;
   transition: background 0.2s;
@@ -5643,7 +5964,7 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
   align-items: center;
   gap: 8px;
   cursor: pointer;
-  font-size: 13px;
+  font-size: var(--type-small-size);
 }
 
 .setting-row input[type="checkbox"] {
@@ -5697,7 +6018,7 @@ body.chrome-mobile .toast-region {
 }
 
 .toast {
-  --toast-accent: var(--accent-blue);
+  --toast-accent: var(--secondary);
   position: relative;
   display: flex;
   align-items: flex-start;
@@ -5714,7 +6035,7 @@ body.chrome-mobile .toast-region {
     0 10px 28px rgba(0, 0, 0, 0.45),
     0 2px 6px rgba(0, 0, 0, 0.3);
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: var(--type-small-size);
   line-height: 1.4;
   pointer-events: auto;
   animation: toast-in 0.18s ease-out;
@@ -5725,7 +6046,7 @@ body.chrome-mobile .toast-region {
 }
 
 .toast[data-kind="warning"] {
-  --toast-accent: var(--accent-orange);
+  --toast-accent: var(--secondary);
 }
 
 .toast[data-kind="error"] {
@@ -5802,7 +6123,7 @@ body.chrome-mobile .toast-region {
   border-radius: 6px;
   background: none;
   color: var(--text-secondary);
-  font-size: 18px;
+  font-size: var(--type-heading-size);
   line-height: 1;
   cursor: pointer;
 }
@@ -5825,7 +6146,7 @@ body.chrome-mobile .toast-region {
   right: 0;
   bottom: 0;
   height: 2px;
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--surface-3);
 }
 
 .toast-progress-bar {
@@ -5911,7 +6232,7 @@ body.chrome-mobile .toast-dismiss {
 .compose-sheet-backdrop {
   position: absolute;
   inset: 0;
-  background: rgba(3, 7, 12, 0.6);
+  background: var(--scrim);
 }
 
 .compose-sheet-panel {
@@ -5949,14 +6270,14 @@ body.chrome-mobile .toast-dismiss {
 
 .compose-sheet-heading h2 {
   margin: 0;
-  font-size: 15px;
+  font-size: var(--type-lead-size);
   font-weight: 600;
 }
 
 .compose-sheet-target {
   overflow: hidden;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -5964,8 +6285,8 @@ body.chrome-mobile .toast-dismiss {
 .compose-sheet-intro {
   margin: -2px 0 0;
   color: var(--text-muted);
-  font-size: 12px;
-  line-height: 1.4;
+  font: var(--type-caption) var(--font-ui);
+  font-weight: inherit;
 }
 
 .compose-sheet-close {
@@ -5978,7 +6299,7 @@ body.chrome-mobile .toast-dismiss {
   border-radius: 8px;
   background: none;
   color: var(--text-secondary);
-  font-size: 22px;
+  font-size: var(--type-display-size);
   line-height: 1;
   cursor: pointer;
 }
@@ -6010,14 +6331,14 @@ body.chrome-mobile .toast-dismiss {
   color: var(--text-primary);
   font-family: inherit;
   /* 16px keeps iOS Safari from zooming the page on focus. */
-  font-size: 16px;
+  font-size: var(--type-lead-size);
   line-height: 1.45;
 }
 
 .compose-sheet-input:focus {
   outline: none;
   border-color: var(--focus-ring);
-  box-shadow: 0 0 0 2px rgba(88, 166, 255, 0.25);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus) 25%, transparent);
 }
 
 .compose-sheet-actions {
@@ -6030,7 +6351,7 @@ body.chrome-mobile .toast-dismiss {
 .compose-sheet-hint {
   margin-right: auto;
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
 }
 
 .compose-sheet-btn {
@@ -6041,7 +6362,7 @@ body.chrome-mobile .toast-dismiss {
   background: var(--bg-tertiary);
   color: var(--text-primary);
   font: inherit;
-  font-size: 13px;
+  font-size: var(--type-small-size);
   font-weight: 600;
   cursor: pointer;
 }
@@ -6054,7 +6375,7 @@ body.chrome-mobile .toast-dismiss {
 .compose-sheet-btn-primary {
   border-color: var(--btn-green);
   background: var(--btn-green);
-  color: #fff;
+  color: var(--primary-ink);
 }
 
 .compose-sheet-btn-primary:hover:not(:disabled),
@@ -6092,7 +6413,7 @@ body.chrome-mobile .toast-dismiss {
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   cursor: pointer;
 }
 
@@ -6114,7 +6435,7 @@ body.chrome-mobile .compose-sheet-history-clear {
 .compose-sheet-history h3 {
   margin: 0;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: var(--type-caption-size);
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -6140,7 +6461,7 @@ body.chrome-mobile .compose-sheet-history-clear {
   background: var(--bg-primary);
   color: var(--text-primary);
   font: inherit;
-  font-size: 13px;
+  font-size: var(--type-small-size);
   text-align: left;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -6214,7 +6535,7 @@ body.chrome-mobile .compose-sheet-history-item {
 
 .panel-header h3 {
   margin: 0;
-  font-size: 14px;
+  font-size: var(--type-body-size);
   font-weight: 600;
   color: var(--text-primary);
   /* .panel-header is only used by the Git panel, whose header also has a
@@ -6225,9 +6546,9 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-branch {
-  font-size: 12px;
-  color: var(--accent-blue);
-  font-family: "JetBrains Mono", monospace;
+  font-size: var(--type-caption-size);
+  color: var(--text);
+  font-family: var(--font-mono);
   flex: 1 1 auto;
   min-width: 40px;
   white-space: nowrap;
@@ -6240,7 +6561,7 @@ body.chrome-mobile .compose-sheet-history-item {
   background: none;
   border: none;
   color: var(--text-secondary);
-  font-size: 18px;
+  font-size: var(--type-heading-size);
   line-height: 1;
   cursor: pointer;
   padding: 4px 8px;
@@ -6278,8 +6599,8 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-file-status {
-  font-family: "JetBrains Mono", monospace;
-  font-size: 11px;
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
   font-weight: 600;
   padding: 2px 6px;
   border-radius: 4px;
@@ -6288,8 +6609,8 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-file-status.modified {
-  background: rgba(88, 166, 255, 0.2);
-  color: var(--accent-blue);
+  background: color-mix(in srgb, var(--secondary) 20%, transparent);
+  color: var(--secondary);
 }
 
 .git-file-status.added {
@@ -6303,14 +6624,14 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-file-status.untracked {
-  background: rgba(139, 148, 158, 0.2);
+  background: var(--surface-3);
   color: var(--text-secondary);
 }
 
 .git-file-path {
   flex: 1;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 12px;
+  font-family: var(--font-mono);
+  font-size: var(--type-caption-size);
   color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -6324,7 +6645,7 @@ body.chrome-mobile .compose-sheet-history-item {
   border: 1px solid var(--border-primary);
   border-radius: 4px;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   cursor: pointer;
   transition: all 0.2s;
 }
@@ -6351,8 +6672,8 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .diff-content {
-  font-family: "JetBrains Mono", monospace;
-  font-size: 11px;
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
   color: var(--text-primary);
   margin: 0;
   white-space: pre-wrap;
@@ -6373,15 +6694,15 @@ body.chrome-mobile .compose-sheet-history-item {
   border: 1px solid var(--border-primary);
   border-radius: 6px;
   color: var(--text-primary);
-  font-family: "JetBrains Mono", monospace;
-  font-size: 12px;
+  font-family: var(--font-mono);
+  font-size: var(--type-caption-size);
   resize: vertical;
   margin-bottom: 8px;
 }
 
 .git-commit textarea:focus {
   outline: none;
-  border-color: var(--accent-blue);
+  border-color: var(--focus);
 }
 
 .git-commit textarea:focus-visible {
@@ -6394,8 +6715,8 @@ body.chrome-mobile .compose-sheet-history-item {
   background: var(--btn-green);
   border: none;
   border-radius: 6px;
-  color: white;
-  font-size: 13px;
+  color: var(--primary-ink);
+  font-size: var(--type-small-size);
   font-weight: 600;
   cursor: pointer;
   transition: background 0.2s;
@@ -6416,14 +6737,14 @@ body.chrome-mobile .compose-sheet-history-item {
      readable — text-muted falls short of 4.5:1 on these panel backgrounds
      (Track D6 contrast pass). */
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   text-align: center;
   padding: 20px;
 }
 
 .error {
   color: var(--accent-red);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   padding: 12px;
   background: rgba(248, 81, 73, 0.1);
   border-radius: 6px;
@@ -6473,14 +6794,14 @@ body.chrome-mobile .compose-sheet-history-item {
 
 .app-panel-header span:first-child {
   font-weight: 600;
-  font-size: 14px;
+  font-size: var(--type-body-size);
   color: var(--text-primary);
 }
 
 .app-status {
   padding: 4px 8px;
   border-radius: 4px;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   font-weight: 500;
   text-transform: uppercase;
   letter-spacing: 0.5px;
@@ -6500,7 +6821,7 @@ body.chrome-mobile .compose-sheet-history-item {
   background: none;
   border: none;
   color: var(--text-secondary);
-  font-size: 24px;
+  font-size: var(--type-display-size);
   line-height: 1;
   cursor: pointer;
   padding: 0;
@@ -6555,8 +6876,8 @@ body.chrome-mobile .compose-sheet-history-item {
   background: rgba(22, 27, 34, 0.9);
   border: 1px solid var(--border-primary);
   border-radius: 8px;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 18px;
+  font-family: var(--font-mono);
+  font-size: var(--type-heading-size);
   font-weight: 600;
   color: var(--accent-blue);
   z-index: 100;
@@ -6583,11 +6904,11 @@ body.chrome-mobile .compose-sheet-history-item {
   /* Solid (not translucent) so it never reads as garbled/overlapping text
      when it sits on top of live terminal rows — a near-opaque background
      used to let scrollback bleed through underneath it. */
-  background: #2b0f0e;
-  border: 1px solid var(--accent-red);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
-  font-size: 12px;
-  color: var(--accent-red);
+  font-size: var(--type-caption-size);
+  color: var(--text);
   z-index: 50;
   display: none;
   pointer-events: none;
@@ -6605,11 +6926,11 @@ body.chrome-mobile .compose-sheet-history-item {
   left: 8px;
   padding: 6px 10px;
   background: rgba(0, 0, 0, 0.8);
-  border: 1px solid var(--accent-orange);
+  border: 1px solid var(--border-strong);
   border-radius: 4px;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 10px;
-  color: var(--accent-orange);
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+  color: var(--secondary);
   z-index: 100;
   pointer-events: none;
   display: none;
@@ -6647,8 +6968,8 @@ body.chrome-mobile .compose-sheet-history-item {
   overflow-y: auto;
   background: rgba(0, 0, 0, 0.9);
   color: #0f0;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 11px;
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
   padding: 5px;
   z-index: 9999;
   display: none;
@@ -6675,15 +6996,6 @@ body.chrome-mobile .compose-sheet-history-item {
 /* =============================================================================
    EXTRA KEYS TOGGLE BUTTON
    ============================================================================= */
-
-#extra-keys-toggle-btn.active {
-  background: var(--accent-color);
-  color: var(--bg-color);
-}
-
-#extra-keys-toggle-btn.active:hover {
-  background: var(--accent-hover);
-}
 
 /* Hide toggle button on mobile (extra keys managed by keyboard) */
 @media (pointer: coarse) and (hover: none) {
@@ -6806,6 +7118,7 @@ body.chrome-mobile .compose-sheet-history-item {
 
 .git-panel-header h3 {
   margin-right: 4px;
+  font-weight: var(--weight-strong);
 }
 
 .git-panel-header .git-branch {
@@ -6838,7 +7151,7 @@ body.chrome-mobile .compose-sheet-history-item {
   border: none;
   border-radius: 6px;
   color: var(--text-secondary);
-  font-size: 16px;
+  font-size: var(--type-lead-size);
   line-height: 1;
   cursor: pointer;
 }
@@ -6916,7 +7229,7 @@ body.chrome-mobile .compose-sheet-history-item {
   border: none;
   border-radius: 6px;
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: var(--type-small-size);
   text-align: left;
   cursor: pointer;
 }
@@ -6969,23 +7282,23 @@ body.chrome-mobile .compose-sheet-history-item {
 
 .git-empty-title {
   margin: 0;
-  font-size: 15px;
+  font-size: var(--type-lead-size);
   font-weight: 600;
   color: var(--text-primary);
 }
 
 .git-empty-text {
   margin: 0;
-  font-size: 12px;
-  line-height: 1.5;
+  font: var(--type-caption) var(--font-ui);
+  font-weight: inherit;
 }
 
 .git-empty-path {
   max-width: 100%;
   padding: 2px 6px;
   overflow: hidden;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 11px;
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
   color: var(--text-primary);
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -6998,7 +7311,7 @@ body.chrome-mobile .compose-sheet-history-item {
   margin-top: 8px;
   min-height: 36px;
   padding: 6px 14px;
-  font-size: 13px;
+  font-size: var(--type-small-size);
 }
 
 .git-empty-action svg {
@@ -7020,7 +7333,7 @@ body.chrome-mobile .compose-sheet-history-item {
   align-items: center;
   gap: 8px;
   padding: 6px 8px;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   font-weight: 600;
   color: var(--text-secondary);
   text-transform: uppercase;
@@ -7031,8 +7344,10 @@ body.chrome-mobile .compose-sheet-history-item {
 .git-file-group-count {
   padding: 0 6px;
   border-radius: 10px;
-  background: var(--bg-hover, rgba(255, 255, 255, 0.1));
-  font-size: 10px;
+  background: var(--surface-3);
+  font-size: var(--type-micro-size);
+  font-family: var(--font-mono);
+  line-height: 1;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0;
 }
@@ -7051,8 +7366,8 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-file-group-icon {
-  font-family: "JetBrains Mono", monospace;
-  font-size: 10px;
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
   padding: 2px 4px;
   border-radius: 3px;
 }
@@ -7062,15 +7377,15 @@ body.chrome-mobile .compose-sheet-history-item {
   color: var(--accent-green);
 }
 .git-file-group-icon.modified {
-  background: rgba(227, 179, 65, 0.2);
-  color: #e3b341;
+  background: color-mix(in srgb, var(--secondary) 20%, transparent);
+  color: var(--secondary);
 }
 .git-file-group-icon.deleted {
   background: rgba(248, 81, 73, 0.2);
-  color: #f85149;
+  color: var(--error);
 }
 .git-file-group-icon.untracked {
-  background: rgba(139, 148, 158, 0.2);
+  background: var(--surface-3);
   color: var(--text-secondary);
 }
 
@@ -7087,7 +7402,7 @@ body.chrome-mobile .compose-sheet-history-item {
   padding-left: calc(8px + (var(--tree-depth, 0) * 14px));
   border-radius: 4px;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   cursor: pointer;
 }
 
@@ -7130,14 +7445,14 @@ body.chrome-mobile .compose-sheet-history-item {
   flex: 0 1 auto;
   min-width: 3em;
   font-family: inherit;
-  font-size: 13px;
+  font-size: var(--type-small-size);
 }
 
 .git-file-dir {
   flex: 1 1 0;
   min-width: 0;
   overflow: hidden;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   color: var(--text-secondary);
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -7145,8 +7460,8 @@ body.chrome-mobile .compose-sheet-history-item {
 
 /* File items - lazygit style */
 .git-file.selected {
-  background: rgba(88, 166, 255, 0.15);
-  outline: 1px solid var(--accent-blue);
+  background: var(--surface-3);
+  outline: 1px solid var(--text);
 }
 
 .git-file {
@@ -7157,10 +7472,10 @@ body.chrome-mobile .compose-sheet-history-item {
   color: var(--accent-green);
 }
 .git-file-status.modified {
-  color: #e3b341;
+  color: var(--secondary);
 }
 .git-file-status.deleted {
-  color: #f85149;
+  color: var(--error);
 }
 .git-file-status.untracked {
   color: var(--text-secondary);
@@ -7182,7 +7497,7 @@ body.chrome-mobile .compose-sheet-history-item {
 .git-diff-header,
 .git-history-header {
   padding: 8px 12px;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   font-weight: 600;
   color: var(--text-secondary);
   background: var(--bg-tertiary);
@@ -7242,7 +7557,7 @@ body.chrome-mobile .compose-sheet-history-item {
   border-radius: 0;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   white-space: nowrap;
   cursor: pointer;
 }
@@ -7257,8 +7572,8 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-segmented > button.active {
-  background: rgba(88, 166, 255, 0.16);
-  color: var(--accent-blue);
+  background: var(--surface-3);
+  color: var(--text);
 }
 
 .git-segmented > button:focus-visible {
@@ -7281,9 +7596,9 @@ body.chrome-mobile .compose-sheet-history-item {
 
 .git-timeline-path {
   padding: 4px 10px 6px;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   color: var(--text-secondary);
-  font-family: var(--font-mono, monospace);
+  font-family: var(--font-mono);
   border-bottom: 1px solid var(--border-primary);
   white-space: nowrap;
   overflow: hidden;
@@ -7296,22 +7611,22 @@ body.chrome-mobile .compose-sheet-history-item {
   gap: 8px;
   padding: 4px 10px;
   cursor: pointer;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   border-left: 2px solid transparent;
 }
 
 .git-timeline-row:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.05));
+  background: var(--surface-3);
 }
 
 .git-timeline-row.selected {
-  background: rgba(88, 166, 255, 0.12);
-  border-left-color: var(--accent-blue);
+  background: var(--surface-3);
+  border-left-color: var(--text);
 }
 
 .git-timeline-hash {
-  font-family: var(--font-mono, monospace);
-  color: var(--accent-blue);
+  font-family: var(--font-mono);
+  color: var(--secondary);
   flex: 0 0 auto;
 }
 
@@ -7326,7 +7641,7 @@ body.chrome-mobile .compose-sheet-history-item {
 .git-timeline-meta {
   flex: 0 0 auto;
   color: var(--text-secondary);
-  font-size: 10px;
+  font-size: var(--type-micro-size);
 }
 
 /* diff2html overrides for dark theme */
@@ -7358,8 +7673,8 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .d2h-info {
-  background: rgba(88, 166, 255, 0.1) !important;
-  color: var(--accent-blue) !important;
+  background: var(--surface-2) !important;
+  color: var(--secondary) !important;
 }
 
 /* Plain diff fallback */
@@ -7380,7 +7695,7 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .diff-line.diff-hunk {
-  color: var(--accent-blue);
+  color: var(--secondary);
   font-weight: 600;
 }
 
@@ -7389,8 +7704,8 @@ body.chrome-mobile .compose-sheet-history-item {
   flex: 1;
   overflow-y: auto;
   padding: 4px 8px;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 11px;
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
 }
 
 .git-commit-item {
@@ -7414,7 +7729,7 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-commit-hash {
-  color: var(--accent-orange);
+  color: var(--secondary);
   min-width: 60px;
 }
 
@@ -7428,7 +7743,10 @@ body.chrome-mobile .compose-sheet-history-item {
 
 .git-commit-date {
   color: var(--text-secondary);
-  font-size: 10px;
+  font-size: var(--type-micro-size);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
   min-width: 50px;
   text-align: right;
 }
@@ -7449,17 +7767,18 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-branch-item.current {
-  background: rgba(88, 166, 255, 0.1);
+  background: var(--surface-3);
+  box-shadow: inset 2px 0 0 var(--text);
   cursor: default;
 }
 
 .git-branch-icon {
-  color: var(--accent-blue);
+  color: var(--secondary);
 }
 
 .git-branch-name {
-  font-size: 12px;
-  font-family: "JetBrains Mono", monospace;
+  font-size: var(--type-caption-size);
+  font-family: var(--font-mono);
 }
 
 .git-branch.clickable {
@@ -7468,7 +7787,7 @@ body.chrome-mobile .compose-sheet-history-item {
 
 /* Sync actions (pull/push/fetch/stash) in the git panel header */
 .git-sync-btn {
-  font-size: 13px;
+  font-size: var(--type-small-size);
   line-height: 1;
 }
 
@@ -7487,7 +7806,7 @@ body.chrome-mobile .compose-sheet-history-item {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   color: var(--text-secondary);
   cursor: pointer;
   user-select: none;
@@ -7495,7 +7814,7 @@ body.chrome-mobile .compose-sheet-history-item {
 
 .git-amend input {
   margin: 0;
-  accent-color: var(--accent-blue);
+  accent-color: var(--text);
 }
 
 .git-amend input:focus-visible {
@@ -7509,7 +7828,7 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-stash-header {
-  font-size: 10px;
+  font-size: var(--type-micro-size);
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--text-secondary);
@@ -7530,22 +7849,22 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-stash-icon {
-  color: var(--accent-blue);
+  color: var(--secondary);
 }
 
 .git-stash-msg {
   flex: 1;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .git-stash-action {
-  font-size: 10px;
+  font-size: var(--type-micro-size);
   padding: 1px 6px;
   background: transparent;
-  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.15));
+  border: 1px solid var(--border);
   border-radius: 3px;
   color: var(--text-secondary);
   cursor: pointer;
@@ -7563,7 +7882,7 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .git-stash-drop:hover {
-  color: var(--accent-red, #f85149);
+  color: var(--error);
 }
 
 .git-branch.clickable:hover {
@@ -7592,17 +7911,17 @@ body.chrome-mobile .compose-sheet-history-item {
 
 .git-commit-status {
   grid-column: 1 / -1;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   min-height: 14px;
   color: var(--text-secondary);
 }
 
 .git-commit-status.error {
-  color: var(--accent-red, #e06c75);
+  color: var(--error);
 }
 
 .git-commit-status.success {
-  color: var(--accent-green, #98c379);
+  color: var(--done);
 }
 
 .git-commit-area textarea {
@@ -7614,13 +7933,13 @@ body.chrome-mobile .compose-sheet-history-item {
   border-radius: 4px;
   background: var(--bg-primary);
   color: var(--text-primary);
-  font-family: "JetBrains Mono", monospace;
-  font-size: 12px;
+  font-family: var(--font-mono);
+  font-size: var(--type-caption-size);
 }
 
 .git-commit-area textarea:focus {
   outline: none;
-  border-color: var(--accent-blue);
+  border-color: var(--focus);
 }
 
 .git-commit-area textarea:focus-visible {
@@ -7630,7 +7949,7 @@ body.chrome-mobile .compose-sheet-history-item {
 .git-shortcuts {
   display: flex;
   gap: 16px;
-  font-size: 10px;
+  font-size: var(--type-micro-size);
   color: var(--text-secondary);
 }
 
@@ -7639,8 +7958,9 @@ body.chrome-mobile .compose-sheet-history-item {
   background: var(--bg-primary);
   border: 1px solid var(--border-primary);
   border-radius: 3px;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 9px;
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+  font-variant-numeric: tabular-nums;
 }
 
 /* Touch devices: bump the git panel's header sync icons and Diff/Timeline/
@@ -7681,7 +8001,7 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .panel-active {
-  box-shadow: inset 0 0 0 1px var(--accent-blue);
+  box-shadow: inset 0 0 0 1px var(--secondary);
 }
 
 /* =============================================================================
@@ -7729,7 +8049,7 @@ body.chrome-mobile .compose-sheet-history-item {
   border: 1px solid var(--border-primary);
   border-radius: 5px;
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: var(--type-small-size);
   outline: none;
 }
 
@@ -7742,17 +8062,19 @@ body.chrome-mobile .compose-sheet-history-item {
   padding: 0 4px;
   text-align: center;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
+  font-family: var(--font-mono);
+  line-height: 1.15;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
 .terminal-search-bar.no-results .search-count {
-  color: var(--accent-orange, #d29922);
+  color: var(--text);
 }
 
 .terminal-search-bar.no-results .search-input {
-  border-color: rgba(210, 153, 34, 0.7);
+  border-color: var(--border-strong);
 }
 
 .terminal-search-bar .search-btn {
@@ -7804,7 +8126,7 @@ body.chrome-mobile .compose-sheet-history-item {
   border: 1px solid var(--border-primary);
   border-radius: 10px;
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   cursor: pointer;
   white-space: nowrap;
 }
@@ -7850,7 +8172,7 @@ body.chrome-mobile .compose-sheet-history-item {
 
 .task-board-column-label {
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
@@ -7903,8 +8225,8 @@ body.chrome-mobile .compose-sheet-history-item {
 .file-editor-title {
   flex: 1;
   color: var(--text-primary);
-  font-size: 13px;
-  font-family: "JetBrains Mono", monospace;
+  font-size: var(--type-small-size);
+  font-family: var(--font-mono);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -7923,7 +8245,7 @@ body.chrome-mobile .compose-sheet-history-item {
 
 .file-editor-status {
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
 }
 
 .file-editor-mount {
@@ -8023,7 +8345,7 @@ body.fullscreen .agents-panel-sash {
 
 .agents-panel-title {
   margin: 0;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.08em;
@@ -8042,8 +8364,9 @@ body.fullscreen .agents-panel-sash {
 }
 
 .agents-panel-toggle[aria-pressed="true"] {
-  border-color: var(--accent-blue);
+  border-color: var(--text);
   color: var(--text-primary);
+  background: var(--surface-3);
 }
 
 body.chrome-mobile .agents-panel-toggle {
@@ -8056,13 +8379,46 @@ body.chrome-mobile .agents-panel-toggle {
   }
 }
 
+/* The brand mark right after that toggle: one colour via currentColor,
+   decorative, desktop only (the phone toolbar has no room). */
+.toolbar-brand {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  color: #e8eaf0;
+  pointer-events: none;
+}
+
+.toolbar-brand svg {
+  display: block;
+  width: 22px;
+  height: 22px;
+}
+
+/* Decoration gives way to work: when the tab strip is short of its reserve
+   even at the tightest toolbar tier, syncDesktopToolbarDensity() sets this
+   attribute and the mark hands its room to the tabs. */
+.toolbar[data-brand="hidden"] .toolbar-brand {
+  display: none;
+}
+
+body.chrome-mobile .toolbar-brand {
+  display: none;
+}
+
+@media (max-width: 767px) {
+  .toolbar-brand {
+    display: none;
+  }
+}
+
 .agents-panel-body,
 .agents-ide-view {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  font-size: 13px;
+  font-size: var(--type-small-size);
 }
 
 .agents-ide-view {
@@ -8090,17 +8446,17 @@ body.chrome-mobile .agents-panel-toggle {
   min-width: 56px;
   height: 28px;
   padding: 0 12px;
-  border: 1px solid rgba(240, 180, 41, 0.55);
+  border: 1px solid color-mix(in srgb, var(--needs) 55%, transparent);
   border-radius: 6px;
-  background: rgba(240, 180, 41, 0.16);
-  color: #f7d27a;
-  font-size: 12px;
+  background: color-mix(in srgb, var(--needs) 16%, transparent);
+  color: var(--needs);
+  font-size: var(--type-caption-size);
   font-weight: 600;
   cursor: pointer;
 }
 
 .agents-next-btn:hover:not(:disabled) {
-  background: rgba(240, 180, 41, 0.26);
+  background: color-mix(in srgb, var(--needs) 26%, transparent);
 }
 
 .agents-next-btn:disabled {
@@ -8130,7 +8486,7 @@ body.chrome-mobile .agents-panel-toggle {
   gap: 8px;
   margin: 0;
   padding: 4px 12px;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.06em;
@@ -8144,10 +8500,17 @@ body.chrome-mobile .agents-panel-toggle {
   white-space: nowrap;
 }
 
+/* Counts and timestamps read the mono family with tabular figures.
+   JetBrains Mono's normal line height is taller than the interface font's:
+   count pills in a header take line-height 1, so the header keeps its
+   height; other counts and timestamps take 1.15, the interface font's. */
 .agents-group-count {
   flex: 0 0 auto;
   color: var(--text-muted);
   font-weight: 500;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
 }
 
 .agents-row {
@@ -8174,7 +8537,7 @@ body.chrome-mobile .agents-panel-toggle {
   padding: 0 5px;
   border: 1px dashed var(--accent-blue);
   border-radius: 4px;
-  font-size: 10px;
+  font-size: var(--type-micro-size);
   line-height: 14px;
   color: var(--accent-blue);
   text-transform: uppercase;
@@ -8187,8 +8550,8 @@ body.chrome-mobile .agents-panel-toggle {
 }
 
 .agents-row.active {
-  border-left-color: var(--accent-blue);
-  background: rgba(88, 166, 255, 0.08);
+  border-left-color: var(--text);
+  background: var(--surface-3);
 }
 
 .agents-row:focus-visible {
@@ -8207,7 +8570,7 @@ body.chrome-mobile .agents-panel-toggle {
   padding: 1px 6px;
   border: 1px solid var(--border-primary);
   border-radius: 999px;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   line-height: 16px;
   color: var(--text-secondary);
   white-space: nowrap;
@@ -8232,14 +8595,14 @@ body.chrome-mobile .agents-panel-toggle {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: var(--type-micro-size);
 }
 
 [data-tier="0"].agents-row-status,
 .agent-tier-icon[data-tier="0"] {
-  border-color: rgba(240, 180, 41, 0.55);
-  background: rgba(240, 180, 41, 0.14);
-  color: #f7d27a;
+  border-color: color-mix(in srgb, var(--needs) 55%, transparent);
+  background: color-mix(in srgb, var(--needs) 14%, transparent);
+  color: var(--needs);
 }
 
 [data-tier="1"].agents-row-status,
@@ -8276,7 +8639,7 @@ body.chrome-mobile .agents-panel-toggle {
   border-radius: 999px;
   background: var(--bg-tertiary);
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
@@ -8289,9 +8652,9 @@ body.chrome-mobile .agents-panel-toggle {
 }
 
 .agents-summary-chip[data-attention="needs-you"] {
-  border-color: rgba(240, 180, 41, 0.6);
-  background: rgba(240, 180, 41, 0.16);
-  color: #f7d27a;
+  border-color: color-mix(in srgb, var(--needs) 60%, transparent);
+  background: color-mix(in srgb, var(--needs) 16%, transparent);
+  color: var(--needs);
 }
 
 .agents-summary-chip[data-attention="done"] {
@@ -8316,7 +8679,7 @@ body.chrome-mobile .agents-panel-toggle {
 .sessions-agents-summary {
   flex: 1;
   min-width: 0;
-  font-size: 13px;
+  font-size: var(--type-small-size);
   font-weight: 600;
   color: var(--text-primary);
 }
@@ -8331,7 +8694,7 @@ body.chrome-mobile .agents-panel-toggle {
   padding: 0 4px;
   border: 1px solid var(--border-primary);
   border-radius: 999px;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   font-weight: 600;
   vertical-align: middle;
 }
@@ -8396,13 +8759,13 @@ body.chrome-mobile .agents-panel-toggle {
 }
 
 .surface-window-icon {
-  font-size: 13px;
+  font-size: var(--type-small-size);
   color: var(--text-secondary);
 }
 
 .surface-window-title {
   flex: 1;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   font-weight: 600;
   color: var(--text-primary);
   white-space: nowrap;
@@ -8423,7 +8786,7 @@ body.chrome-mobile .agents-panel-toggle {
   cursor: pointer;
   padding: 2px 7px;
   border-radius: 4px;
-  font-size: 14px;
+  font-size: var(--type-body-size);
   line-height: 1.4;
 }
 
@@ -8449,7 +8812,7 @@ body.chrome-mobile .agents-panel-toggle {
 }
 
 .surface-window-resize:hover {
-  background: rgba(88, 166, 255, 0.2);
+  background: var(--border-strong);
 }
 
 .surface-window-resize-top {
@@ -8520,8 +8883,8 @@ body.chrome-mobile .agents-panel-toggle {
 
 .surface-window-snap-preview {
   position: absolute;
-  background: rgba(88, 166, 255, 0.15);
-  border: 1px solid var(--accent-blue);
+  background: var(--surface-3);
+  border: 1px solid var(--text);
   border-radius: 8px;
   pointer-events: none;
   transition:
@@ -8759,13 +9122,14 @@ body.sessions-docked:not(.ide-mode) .dock-placeholder:not([hidden]) {
 .dock-placeholder-title {
   margin: 0;
   color: var(--text-primary);
-  font-size: 15px;
+  font-size: var(--type-lead-size);
   font-weight: 600;
 }
 
 .dock-placeholder-hint {
   margin: 0 0 10px;
-  font-size: 13px;
+  font: var(--type-small) var(--font-ui);
+  font-weight: inherit;
 }
 
 .dock-placeholder-actions {
@@ -8787,7 +9151,7 @@ body.sessions-docked:not(.ide-mode) .dock-placeholder:not([hidden]) {
   background: var(--bg-secondary);
   color: var(--text-primary);
   font: inherit;
-  font-size: 13px;
+  font-size: var(--type-small-size);
   cursor: pointer;
 }
 
@@ -8812,8 +9176,9 @@ body.sessions-docked:not(.ide-mode) .dock-placeholder:not([hidden]) {
   border: 1px solid var(--border-primary);
   border-radius: 4px;
   color: var(--text-muted);
-  font-family: inherit;
-  font-size: 11px;
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+  font-variant-numeric: tabular-nums;
   line-height: 16px;
 }
 
@@ -8851,7 +9216,7 @@ body.ide-mode #workspace-area {
   align-items: center;
   padding: 8px 0;
   gap: 4px;
-  background: var(--bg-tertiary, #1e1e1e);
+  background: var(--surface-2);
   border-right: 1px solid var(--border-primary);
 }
 
@@ -8863,7 +9228,7 @@ body.ide-mode #workspace-area {
   justify-content: center;
   border: none;
   background: transparent;
-  color: var(--text-secondary, #858585);
+  color: var(--secondary);
   cursor: pointer;
   border-left: 2px solid transparent;
   border-radius: 0;
@@ -8874,8 +9239,8 @@ body.ide-mode #workspace-area {
 }
 
 .ide-activity-item:hover {
-  color: var(--text-primary, #fff);
-  background: rgba(255, 255, 255, 0.07);
+  color: var(--text);
+  background: var(--surface-3);
 }
 
 .ide-activity-item:hover svg {
@@ -8892,12 +9257,12 @@ body.ide-mode #workspace-area {
   transform: translateY(-50%);
   z-index: 20;
   padding: 5px 9px;
-  border: 1px solid var(--border-hover, #484f58);
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
-  background: var(--bg-secondary, #161b22);
-  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45);
-  color: var(--text-primary, #e6edf3);
-  font-size: 12px;
+  background: var(--surface-1);
+  box-shadow: var(--shadow-float);
+  color: var(--text);
+  font-size: var(--type-caption-size);
   font-weight: 500;
   line-height: 1.4;
   white-space: pre;
@@ -8911,8 +9276,8 @@ body.ide-mode #workspace-area {
 }
 
 .ide-activity-item.active {
-  color: var(--text-primary, #fff);
-  border-left-color: var(--accent-blue);
+  color: var(--text);
+  border-left-color: var(--text);
 }
 
 .ide-activity-item i {
@@ -8927,7 +9292,7 @@ body.ide-mode #workspace-area {
   flex-direction: column;
   min-height: 0;
   position: relative;
-  background: var(--bg-secondary, #252526);
+  background: var(--surface-1);
   border-right: 1px solid var(--border-primary);
 }
 
@@ -8947,7 +9312,7 @@ body.ide-mode #workspace-area {
 
 .ide-sidebar-sash:hover,
 .ide-sidebar-sash.dragging {
-  background: rgba(88, 166, 255, 0.35);
+  background: var(--border-strong);
 }
 
 .ide-sidebar-header {
@@ -8956,10 +9321,10 @@ body.ide-mode #workspace-area {
   justify-content: space-between;
   gap: 8px;
   padding: 8px 12px;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   text-transform: uppercase;
   letter-spacing: 0.08em;
-  color: var(--text-secondary, #858585);
+  color: var(--secondary);
   flex: 0 0 auto;
 }
 
@@ -8974,21 +9339,21 @@ body.ide-mode #workspace-area {
   flex: 0 0 auto;
   border: none;
   background: transparent;
-  color: var(--text-secondary, #858585);
+  color: var(--secondary);
   cursor: pointer;
-  font-size: 14px;
+  font-size: var(--type-body-size);
   line-height: 1;
   padding: 2px 6px;
   border-radius: 4px;
 }
 
 .ide-sidebar-action:hover {
-  color: var(--text-primary, #fff);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  color: var(--text);
+  background: var(--surface-3);
 }
 
 .ide-sidebar-action.active {
-  color: var(--accent-blue);
+  color: var(--text);
 }
 
 .ide-sidebar-body {
@@ -9003,8 +9368,9 @@ body.ide-mode #workspace-area {
 .ide-sidebar-detached-hint {
   display: none;
   padding: 16px 12px;
-  font-size: 12px;
-  color: var(--text-secondary, #858585);
+  font: var(--type-caption) var(--font-ui);
+  font-weight: inherit;
+  color: var(--secondary);
 }
 
 .ide-sidebar.explorer-detached .ide-sidebar-body {
@@ -9041,8 +9407,8 @@ body.ide-mode #workspace-area {
   flex-direction: column;
   min-height: 0;
   height: 100%;
-  font-size: 13px;
-  color: var(--text-primary, #ddd);
+  font-size: var(--type-small-size);
+  color: var(--text);
 }
 
 .ide-scm-commit {
@@ -9055,13 +9421,13 @@ body.ide-mode #workspace-area {
   width: 100%;
   box-sizing: border-box;
   resize: vertical;
-  background: var(--bg-input, #1e1e1e);
-  color: var(--text-primary, #ddd);
+  background: var(--surface-2);
+  color: var(--text);
   border: 1px solid var(--border-primary);
   border-radius: 4px;
   padding: 6px 8px;
   font-family: inherit;
-  font-size: 13px;
+  font-size: var(--type-small-size);
 }
 
 .ide-scm-commit-row {
@@ -9076,8 +9442,8 @@ body.ide-mode #workspace-area {
   display: flex;
   align-items: center;
   gap: 4px;
-  font-size: 12px;
-  color: var(--text-secondary, #999);
+  font-size: var(--type-caption-size);
+  color: var(--secondary);
 }
 
 /* Primary action: the app's primary green, like every other primary button. */
@@ -9086,10 +9452,10 @@ body.ide-mode #workspace-area {
   border: none;
   border-radius: 4px;
   background: var(--btn-green);
-  color: #fff;
+  color: var(--primary-ink);
   cursor: pointer;
   padding: 5px 10px;
-  font-size: 13px;
+  font-size: var(--type-small-size);
   font-weight: 600;
 }
 
@@ -9111,8 +9477,8 @@ body.ide-mode #workspace-area {
 
 .ide-scm-commit-status {
   margin-top: 4px;
-  font-size: 11px;
-  color: var(--text-secondary, #999);
+  font-size: var(--type-micro-size);
+  color: var(--secondary);
   min-height: 14px;
 }
 
@@ -9126,8 +9492,8 @@ body.ide-mode #workspace-area {
 }
 
 .ide-scm-branch {
-  font-size: 12px;
-  color: var(--text-secondary, #999);
+  font-size: var(--type-caption-size);
+  color: var(--secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -9135,8 +9501,8 @@ body.ide-mode #workspace-area {
 }
 
 .ide-scm-sync {
-  font-size: 11px;
-  color: var(--text-secondary, #999);
+  font-size: var(--type-micro-size);
+  color: var(--secondary);
 }
 
 .ide-scm-actions-spacer {
@@ -9149,9 +9515,9 @@ body.ide-mode #workspace-area {
   justify-content: center;
   border: none;
   background: transparent;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
-  font-size: 14px;
+  font-size: var(--type-body-size);
   line-height: 1;
   padding: 3px;
   border-radius: 4px;
@@ -9168,8 +9534,8 @@ body.ide-mode #workspace-area {
 }
 
 .ide-scm-action:hover {
-  color: var(--text-primary, #fff);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  color: var(--text);
+  background: var(--surface-3);
 }
 
 .ide-scm-tree {
@@ -9181,8 +9547,8 @@ body.ide-mode #workspace-area {
 
 .ide-scm-empty {
   padding: 12px;
-  color: var(--text-secondary, #999);
-  font-size: 12px;
+  color: var(--secondary);
+  font-size: var(--type-caption-size);
   text-align: center;
 }
 
@@ -9191,26 +9557,29 @@ body.ide-mode #workspace-area {
   align-items: center;
   gap: 6px;
   padding: 4px 10px;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   text-transform: uppercase;
   letter-spacing: 0.06em;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
 }
 
 .ide-scm-group-count {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.1));
+  background: var(--surface-3);
   border-radius: 10px;
   padding: 0 6px;
-  font-size: 10px;
+  font-size: var(--type-micro-size);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
 }
 
 .ide-scm-group-action {
   margin-left: auto;
   border: none;
   background: transparent;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
-  font-size: 14px;
+  font-size: var(--type-body-size);
   line-height: 1;
   padding: 0 4px;
   opacity: 0;
@@ -9229,7 +9598,7 @@ body.ide-mode #workspace-area {
 }
 
 .ide-scm-file:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.06));
+  background: var(--surface-3);
 }
 
 .ide-scm-file:focus-visible {
@@ -9260,8 +9629,8 @@ body.ide-mode #workspace-area {
   flex: 1 1 0;
   min-width: 0;
   overflow: hidden;
-  font-size: 11px;
-  color: var(--text-secondary, #999);
+  font-size: var(--type-micro-size);
+  color: var(--secondary);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -9280,24 +9649,24 @@ body.ide-mode #workspace-area {
 .ide-scm-file-action {
   border: none;
   background: transparent;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
-  font-size: 13px;
+  font-size: var(--type-small-size);
   line-height: 1;
   padding: 0 3px;
   border-radius: 3px;
 }
 
 .ide-scm-file-action:hover {
-  color: var(--text-primary, #fff);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.12));
+  color: var(--text);
+  background: var(--surface-3);
 }
 
 .ide-scm-file-status {
   flex: 0 0 auto;
   width: 14px;
   text-align: center;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   font-weight: 600;
 }
 
@@ -9309,8 +9678,8 @@ body.ide-mode #workspace-area {
 }
 
 .ide-scm-merge-hint {
-  font-size: 11px;
-  color: var(--text-secondary, #999);
+  font-size: var(--type-micro-size);
+  color: var(--secondary);
   font-style: italic;
   white-space: nowrap;
   opacity: 0;
@@ -9332,15 +9701,15 @@ body.ide-mode #workspace-area {
   align-items: center;
   gap: 6px;
   padding: 4px 10px;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   text-transform: uppercase;
   letter-spacing: 0.06em;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
 }
 
 .ide-scm-section-header:hover {
-  color: var(--text-primary, #fff);
+  color: var(--text);
 }
 
 .ide-scm-branch-item,
@@ -9349,7 +9718,7 @@ body.ide-mode #workspace-area {
   align-items: center;
   gap: 6px;
   padding: 3px 10px 3px 18px;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
 }
 
 .ide-scm-branch-item:not(.current) {
@@ -9372,9 +9741,9 @@ body.ide-mode #workspace-area {
 .ide-scm-history-scope-btn {
   border: none;
   background: transparent;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
-  font-size: 10px;
+  font-size: var(--type-micro-size);
   text-transform: uppercase;
   letter-spacing: 0.04em;
   padding: 1px 5px;
@@ -9382,13 +9751,13 @@ body.ide-mode #workspace-area {
 }
 
 .ide-scm-history-scope-btn:hover {
-  color: var(--text-primary, #fff);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.12));
+  color: var(--text);
+  background: var(--surface-3);
 }
 
 .ide-scm-history-scope-btn.active {
-  color: var(--text-primary, #fff);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.16));
+  color: var(--text);
+  background: var(--surface-3);
 }
 
 .ide-history-row {
@@ -9397,27 +9766,27 @@ body.ide-mode #workspace-area {
   gap: 6px;
   padding: 2px 10px 2px 18px;
   cursor: pointer;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   white-space: nowrap;
   overflow: hidden;
 }
 
 .ide-history-row:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.06));
+  background: var(--surface-3);
 }
 
 .ide-history-graph {
-  font-family: "JetBrains Mono", monospace;
-  color: var(--text-secondary, #999);
+  font-family: var(--font-mono);
+  color: var(--secondary);
   white-space: pre;
   flex: 0 0 auto;
 }
 
 .ide-history-hash {
-  font-family: "JetBrains Mono", monospace;
-  color: var(--accent-primary, #569cd6);
+  font-family: var(--font-mono);
+  color: var(--secondary);
   flex: 0 0 auto;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
 }
 
 .ide-history-subject {
@@ -9428,16 +9797,16 @@ body.ide-mode #workspace-area {
 }
 
 .ide-history-meta {
-  color: var(--text-secondary, #999);
-  font-size: 11px;
+  color: var(--secondary);
+  font-size: var(--type-micro-size);
   flex: 0 0 auto;
 }
 
 .ide-history-caret {
   flex: 0 0 auto;
   width: 10px;
-  color: var(--text-secondary, #999);
-  font-size: 9px;
+  color: var(--secondary);
+  font-size: var(--type-micro-size);
 }
 
 /* Files changed in an expanded commit (History repo scope) */
@@ -9452,23 +9821,23 @@ body.ide-mode #workspace-area {
   gap: 6px;
   padding: 2px 10px 2px 34px;
   cursor: pointer;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   white-space: nowrap;
   overflow: hidden;
 }
 
 .ide-history-file:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.06));
+  background: var(--surface-3);
 }
 
 .ide-history-file-status {
   flex: 0 0 auto;
   width: 12px;
   text-align: center;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 10px;
-  font-weight: 700;
-  color: var(--text-secondary, #999);
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+  font-weight: 600;
+  color: var(--secondary);
 }
 
 .ide-history-file-name {
@@ -9477,11 +9846,11 @@ body.ide-mode #workspace-area {
 }
 
 .ide-scm-branch-item:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.06));
+  background: var(--surface-3);
 }
 
 .ide-scm-branch-item.current {
-  color: var(--accent-blue, #4ea1d3);
+  color: var(--text);
 }
 
 .ide-scm-branch-name,
@@ -9495,14 +9864,14 @@ body.ide-mode #workspace-area {
 .ide-scm-stash-action {
   border: none;
   background: transparent;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   padding: 0 3px;
 }
 
 .ide-scm-stash-action:hover {
-  color: var(--text-primary, #fff);
+  color: var(--text);
 }
 
 /* ── Tasks sidebar view (slice 6) ────────────────────────────────────────── */
@@ -9511,8 +9880,8 @@ body.ide-mode #workspace-area {
   flex-direction: column;
   min-height: 0;
   height: 100%;
-  font-size: 13px;
-  color: var(--text-primary, #ddd);
+  font-size: var(--type-small-size);
+  color: var(--text);
 }
 
 .ide-tasks-actions {
@@ -9531,23 +9900,23 @@ body.ide-mode #workspace-area {
 .ide-tasks-action {
   border: none;
   background: transparent;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   line-height: 1;
   padding: 3px 6px;
   border-radius: 4px;
 }
 
 .ide-tasks-action:hover {
-  color: var(--text-primary, #fff);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  color: var(--text);
+  background: var(--surface-3);
 }
 
 .ide-tasks-status {
   flex: 0 0 auto;
-  font-size: 11px;
-  color: var(--text-secondary, #999);
+  font-size: var(--type-micro-size);
+  color: var(--secondary);
   padding: 0 8px;
   min-height: 0;
 }
@@ -9576,8 +9945,8 @@ body.ide-mode #workspace-area {
   gap: 6px;
   padding: 28px 16px;
   text-align: center;
-  font-size: 12px;
-  color: var(--text-secondary, #999);
+  font-size: var(--type-caption-size);
+  color: var(--secondary);
 }
 
 .ide-tasks-empty-icon,
@@ -9585,13 +9954,13 @@ body.ide-mode #workspace-area {
   width: 22px;
   height: 22px;
   stroke-width: 1.6;
-  color: var(--text-muted, #6e7681);
+  color: var(--muted);
 }
 
 .ide-tasks-empty-title {
   margin: 0;
-  color: var(--text-primary, #ddd);
-  font-size: 13px;
+  color: var(--text);
+  font-size: var(--type-small-size);
   font-weight: 600;
 }
 
@@ -9607,11 +9976,11 @@ body.ide-mode #workspace-area {
   gap: 6px;
   margin-top: 6px;
   padding: 6px 12px;
-  border: 1px solid rgba(63, 185, 80, 0.4);
+  border: 1px solid var(--primary-fill);
   border-radius: 6px;
-  background: var(--btn-green, #238636);
-  color: #fff;
-  font-size: 12px;
+  background: var(--primary-fill);
+  color: var(--primary-ink);
+  font-size: var(--type-caption-size);
   font-weight: 600;
   cursor: pointer;
 }
@@ -9641,18 +10010,19 @@ body.ide-mode #workspace-area {
   text-align: left;
   border: none;
   background: transparent;
-  color: var(--text-primary, #ddd);
+  color: var(--text);
   cursor: pointer;
   padding: 5px 12px;
-  font-size: 13px;
+  font-size: var(--type-small-size);
 }
 
 .ide-tasks-item:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  background: var(--surface-3);
 }
 
 .ide-tasks-item.active {
-  background: var(--bg-selected, rgba(14, 99, 156, 0.35));
+  background: var(--surface-3);
+  box-shadow: inset 2px 0 0 var(--text);
 }
 
 .ide-tasks-item-header {
@@ -9669,8 +10039,8 @@ body.ide-mode #workspace-area {
 }
 
 .ide-tasks-item-meta {
-  font-size: 11px;
-  color: var(--text-secondary, #999);
+  font-size: var(--type-micro-size);
+  color: var(--secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -9678,11 +10048,11 @@ body.ide-mode #workspace-area {
 
 .ide-tasks-badge {
   flex: 0 0 auto;
-  font-size: 10px;
+  font-size: var(--type-micro-size);
   padding: 1px 5px;
   border-radius: 8px;
-  background: var(--bg-input, #1e1e1e);
-  color: var(--text-secondary, #999);
+  background: var(--surface-2);
+  color: var(--secondary);
 }
 
 .ide-tasks-column {
@@ -9692,10 +10062,10 @@ body.ide-mode #workspace-area {
 }
 
 .ide-tasks-column-label {
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   padding: 2px 4px;
 }
 
@@ -9732,8 +10102,8 @@ body.ide-mode #workspace-area {
 }
 
 .ide-tasks-detail-meta {
-  font-size: 11px;
-  color: var(--text-secondary, #999);
+  font-size: var(--type-micro-size);
+  color: var(--secondary);
   margin-top: 2px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -9744,8 +10114,8 @@ body.ide-mode #workspace-area {
   list-style: none;
   margin: 6px 0;
   padding: 0;
-  font-size: 11px;
-  color: var(--text-secondary, #999);
+  font-size: var(--type-micro-size);
+  color: var(--secondary);
 }
 
 .ide-tasks-checks li {
@@ -9762,24 +10132,24 @@ body.ide-mode #workspace-area {
   border: 1px solid var(--border-primary);
   border-radius: 4px;
   background: transparent;
-  color: var(--text-primary, #ddd);
+  color: var(--text);
   cursor: pointer;
   padding: 4px 8px;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
 }
 
 .ide-tasks-detail-action.primary {
-  background: var(--accent-blue, #0e639c);
-  border-color: var(--accent-blue, #0e639c);
-  color: #fff;
+  background: var(--primary-fill);
+  border-color: var(--primary-fill);
+  color: var(--primary-ink);
 }
 
 .ide-tasks-detail-action:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  background: var(--surface-3);
 }
 
 .ide-tasks-detail-action.primary:hover {
-  background: var(--accent-blue-hover, #1177bb);
+  background: var(--primary-fill-hover);
 }
 
 /* --- Task Board editor tab (full-width board variant of the Tasks view) ---
@@ -9808,11 +10178,11 @@ body.ide-mode #workspace-area {
   padding: 6px;
   border: 1px solid var(--border-primary);
   border-radius: 6px;
-  background: var(--bg-secondary, rgba(255, 255, 255, 0.03));
+  background: var(--surface-1);
 }
 
 .ide-tasks-board-view .ide-tasks-column-label {
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   padding: 2px 4px 6px;
 }
 
@@ -9826,8 +10196,8 @@ body.ide-mode #workspace-area {
   flex-direction: column;
   min-height: 0;
   height: 100%;
-  font-size: 13px;
-  color: var(--text-primary, #ddd);
+  font-size: var(--type-small-size);
+  color: var(--text);
 }
 
 .ide-search-header {
@@ -9843,13 +10213,13 @@ body.ide-mode #workspace-area {
   flex: 1 1 auto;
   min-width: 0;
   box-sizing: border-box;
-  background: var(--bg-input, #1e1e1e);
-  color: var(--text-primary, #ddd);
+  background: var(--surface-2);
+  color: var(--text);
   border: 1px solid var(--border-primary);
   border-radius: 4px;
   padding: 5px 8px;
   font-family: inherit;
-  font-size: 13px;
+  font-size: var(--type-small-size);
 }
 
 .ide-search-regex {
@@ -9857,16 +10227,16 @@ body.ide-mode #workspace-area {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  font-size: 11px;
-  color: var(--text-secondary, #999);
+  font-size: var(--type-micro-size);
+  color: var(--secondary);
   cursor: pointer;
   user-select: none;
 }
 
 .ide-search-status {
   flex: 0 0 auto;
-  font-size: 11px;
-  color: var(--text-secondary, #999);
+  font-size: var(--type-micro-size);
+  color: var(--secondary);
   padding: 4px 8px;
 }
 
@@ -9891,10 +10261,10 @@ body.ide-mode #workspace-area {
   gap: 6px;
   padding: 3px 8px;
   font-weight: 600;
-  color: var(--text-primary, #ddd);
+  color: var(--text);
   position: sticky;
   top: 0;
-  background: var(--bg-sidebar, #181818);
+  background: var(--surface-1);
 }
 
 .ide-search-group-name {
@@ -9905,9 +10275,12 @@ body.ide-mode #workspace-area {
 
 .ide-search-group-count {
   flex: 0 0 auto;
-  font-size: 11px;
-  color: var(--text-secondary, #999);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  font-size: var(--type-micro-size);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  color: var(--secondary);
+  background: var(--surface-3);
   border-radius: 8px;
   padding: 0 6px;
   min-width: 16px;
@@ -9925,22 +10298,22 @@ body.ide-mode #workspace-area {
 }
 
 .ide-search-match:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  background: var(--surface-3);
 }
 
 .ide-search-match-loc {
   flex: 0 0 auto;
   font-variant-numeric: tabular-nums;
-  font-size: 11px;
-  color: var(--text-secondary, #888);
+  font-size: var(--type-micro-size);
+  color: var(--secondary);
 }
 
 .ide-search-match-text {
   flex: 1 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-family: var(--font-mono, monospace);
-  color: var(--text-secondary, #bbb);
+  font-family: var(--font-mono);
+  color: var(--secondary);
 }
 
 /* ── Replace-in-files (D4) ────────────────────────────────────────────────── */
@@ -9950,21 +10323,21 @@ body.ide-mode #workspace-area {
   background: transparent;
   border: 1px solid transparent;
   border-radius: 4px;
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   cursor: pointer;
-  font-size: 13px;
+  font-size: var(--type-small-size);
   line-height: 1;
   padding: 4px 6px;
 }
 
 .ide-search-replace-toggle:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
-  color: var(--text-primary, #ddd);
+  background: var(--surface-3);
+  color: var(--text);
 }
 
 .ide-search-replace-toggle.active {
-  color: var(--accent-primary, #4a9eff);
-  border-color: var(--accent-primary, #4a9eff);
+  color: var(--text);
+  border-color: var(--text);
 }
 
 .ide-search-replace-row {
@@ -9979,40 +10352,44 @@ body.ide-mode #workspace-area {
   flex: 1 1 auto;
   min-width: 0;
   box-sizing: border-box;
-  background: var(--bg-input, #1e1e1e);
-  color: var(--text-primary, #ddd);
+  background: var(--surface-2);
+  color: var(--text);
   border: 1px solid var(--border-primary);
   border-radius: 4px;
   padding: 5px 8px;
   font-family: inherit;
-  font-size: 13px;
+  font-size: var(--type-small-size);
 }
 
 .ide-search-replace-btn,
 .ide-replace-confirm-btn,
 .ide-replace-cancel-btn {
   flex: 0 0 auto;
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
-  color: var(--text-primary, #ddd);
+  background: var(--surface-2);
+  color: var(--text);
   border: 1px solid var(--border-primary);
   border-radius: 4px;
   padding: 5px 10px;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   cursor: pointer;
   white-space: nowrap;
 }
 
 .ide-search-replace-btn:hover,
-.ide-replace-confirm-btn:not(:disabled):hover,
 .ide-replace-cancel-btn:not(:disabled):hover {
-  background: var(--bg-hover-strong, rgba(255, 255, 255, 0.14));
+  background: var(--surface-3);
 }
 
 .ide-replace-confirm-btn {
-  background: var(--accent-primary, #4a9eff);
-  color: var(--bg-primary, #1e1e1e);
-  border-color: var(--accent-primary, #4a9eff);
+  background: var(--primary-fill);
+  color: var(--primary-ink);
+  border-color: var(--primary-fill);
   font-weight: 600;
+}
+
+.ide-replace-confirm-btn:not(:disabled):hover {
+  background: var(--primary-fill-hover);
+  border-color: var(--primary-fill-hover);
 }
 
 .ide-replace-confirm-btn:disabled,
@@ -10022,14 +10399,15 @@ body.ide-mode #workspace-area {
 }
 
 .ide-replace-empty,
-.ide-replace-banner {
+.ide-replace-banner,
+.ide-search-leftout {
   padding: 8px;
-  font-size: 12px;
-  color: var(--text-secondary, #999);
+  font-size: var(--type-caption-size);
+  color: var(--secondary);
 }
 
 .ide-replace-banner {
-  color: var(--warning, #e0a030);
+  color: var(--text);
   font-weight: 600;
 }
 
@@ -10059,9 +10437,12 @@ body.ide-mode #workspace-area {
 
 .ide-replace-file-count {
   flex: 0 0 auto;
-  font-size: 11px;
-  color: var(--text-secondary, #999);
-  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  font-size: var(--type-micro-size);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  color: var(--secondary);
+  background: var(--surface-3);
   border-radius: 8px;
   padding: 0 6px;
   min-width: 16px;
@@ -10070,31 +10451,40 @@ body.ide-mode #workspace-area {
 
 .ide-replace-file-badge {
   flex: 0 0 auto;
-  font-size: 11px;
-  color: var(--warning, #e0a030);
+  font-size: var(--type-micro-size);
+  color: var(--secondary);
+}
+
+.ide-replace-file-note {
+  padding: 0 8px 4px;
+  font-size: var(--type-caption-size);
+  color: var(--secondary);
 }
 
 .ide-replace-file-result {
   flex: 0 0 auto;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   font-weight: 600;
 }
 
 .ide-replace-file-result-replaced {
-  color: var(--success, #4caf50);
+  color: var(--done);
 }
 
 .ide-replace-file-result-skipped_conflict,
 .ide-replace-file-result-skipped_truncated,
-.ide-replace-file-result-dropped_symlink,
+.ide-replace-file-result-dropped_symlink {
+  color: var(--secondary);
+}
+
 .ide-replace-file-result-error {
-  color: var(--warning, #e0a030);
+  color: var(--error);
 }
 
 .ide-replace-file-edits {
   padding: 0 8px 0 32px;
-  font-family: var(--font-mono, monospace);
-  font-size: 11px;
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
 }
 
 .ide-replace-edit {
@@ -10112,12 +10502,12 @@ body.ide-mode #workspace-area {
 }
 
 .ide-replace-edit-before {
-  color: var(--text-secondary, #999);
+  color: var(--secondary);
   text-decoration: line-through;
 }
 
 .ide-replace-edit-after {
-  color: var(--success, #4caf50);
+  color: var(--done);
 }
 
 .ide-replace-actions {
@@ -10127,14 +10517,14 @@ body.ide-mode #workspace-area {
   padding: 8px;
   position: sticky;
   bottom: 0;
-  background: var(--bg-sidebar, #181818);
+  background: var(--surface-1);
   border-top: 1px solid var(--border-primary);
 }
 
 .ide-replace-summary {
   flex: 1 1 auto;
-  font-size: 12px;
-  color: var(--text-secondary, #999);
+  font-size: var(--type-caption-size);
+  color: var(--secondary);
 }
 
 /* The IDE main column (grid-column 3): a vertical flex stack of the editor area,
@@ -10180,8 +10570,8 @@ body.ide-mode .ide-editor-area:not(.has-tabs) {
 }
 
 .ide-editor-placeholder {
-  color: var(--text-secondary, #858585);
-  font-size: 13px;
+  color: var(--secondary);
+  font-size: var(--type-small-size);
   padding: 24px;
   text-align: center;
 }
@@ -10196,7 +10586,7 @@ body.ide-mode .ide-editor-area:not(.has-tabs) {
   flex-wrap: nowrap;
   overflow-x: auto;
   flex: 0 0 auto;
-  background: var(--bg-tertiary, #1e1e1e);
+  background: var(--surface-2);
   border-bottom: 1px solid var(--border-primary);
   scrollbar-width: thin;
 }
@@ -10207,8 +10597,8 @@ body.ide-mode .ide-editor-area:not(.has-tabs) {
   gap: 6px;
   max-width: 220px;
   padding: 6px 8px 6px 12px;
-  font-size: 12px;
-  color: var(--text-secondary, #858585);
+  font-size: var(--type-caption-size);
+  color: var(--secondary);
   background: transparent;
   border-right: 1px solid var(--border-primary);
   border-top: 1px solid transparent;
@@ -10218,14 +10608,14 @@ body.ide-mode .ide-editor-area:not(.has-tabs) {
 }
 
 .ide-editor-tab:hover {
-  background: var(--bg-hover, rgba(255, 255, 255, 0.05));
-  color: var(--text-primary, #fff);
+  background: var(--surface-3);
+  color: var(--text);
 }
 
 .ide-editor-tab.active {
-  color: var(--text-primary, #fff);
+  color: var(--text);
   background: var(--bg-primary);
-  border-top-color: var(--accent-blue);
+  border-top-color: var(--text);
 }
 
 /* Preview tabs render italic (VS Code single-click preview semantics). */
@@ -10239,7 +10629,7 @@ body.ide-mode .ide-editor-area:not(.has-tabs) {
 }
 
 .ide-editor-tab-diff-indicator {
-  color: var(--accent-blue);
+  color: var(--secondary);
   font-weight: 600;
 }
 
@@ -10248,7 +10638,7 @@ body.ide-mode .ide-editor-area:not(.has-tabs) {
   background: transparent;
   color: inherit;
   cursor: pointer;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   line-height: 1;
   padding: 2px 4px;
   border-radius: 3px;
@@ -10257,7 +10647,7 @@ body.ide-mode .ide-editor-area:not(.has-tabs) {
 
 .ide-editor-tab-close:hover {
   opacity: 1;
-  background: var(--bg-hover, rgba(255, 255, 255, 0.12));
+  background: var(--surface-3);
 }
 
 /* Body host — fills the remaining editor-area height; one body visible. */
@@ -10294,7 +10684,7 @@ body.ide-mode .ide-activity-item {
 }
 
 body.ide-mode .ide-activity-item:focus-visible {
-  outline: 2px solid var(--accent-blue);
+  outline: 2px solid var(--focus);
   outline-offset: -2px;
   border-radius: 4px;
 }
@@ -10308,8 +10698,8 @@ body.ide-mode .ide-sidebar-action {
 
 /* Settings tab: gear indicator matching the diff indicator style */
 .ide-editor-tab.is-settings .ide-editor-tab-settings-indicator {
-  color: var(--text-secondary, #858585);
-  font-size: 12px;
+  color: var(--secondary);
+  font-size: var(--type-caption-size);
 }
 
 /* Settings tab body: fill and scroll like a regular tab body */
@@ -10322,7 +10712,7 @@ body.ide-mode .ide-sidebar-action {
 
 /* Consistent focus ring on tab close buttons */
 body.ide-mode .ide-editor-tab-close:focus-visible {
-  outline: 2px solid var(--accent-blue);
+  outline: 2px solid var(--focus);
   outline-offset: 1px;
   opacity: 1;
 }
@@ -10371,7 +10761,7 @@ body.ide-mode .ide-terminal-sash {
 
 body.ide-mode .ide-terminal-sash:hover,
 body.ide-mode .ide-terminal-sash.dragging {
-  background: var(--accent-blue);
+  background: var(--border-strong);
 }
 
 /* In IDE mode the old full-width sessions-dock sash is hidden (the in-column
@@ -10440,23 +10830,23 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 
 /* VS Code status letter colors (dark theme palette) */
 .git-status-modified {
-  color: #e2c08d;
+  color: var(--secondary);
 }
 .git-status-added,
 .git-status-untracked {
-  color: #73c991;
+  color: var(--done);
 }
 .git-status-deleted {
-  color: #f48771;
+  color: var(--error);
 }
 .git-file-path.git-status-deleted {
   text-decoration: line-through;
 }
 .git-status-renamed {
-  color: #73c991;
+  color: var(--done);
 }
 .git-status-conflict {
-  color: #e4676b;
+  color: var(--error);
 }
 
 /* File explorer git decorations (Phase 3): VS Code-style status letter badge
@@ -10467,9 +10857,9 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 }
 .file-item .file-git-status {
   margin-left: 6px;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 11px;
-  font-weight: 700;
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+  font-weight: 600;
   line-height: 1;
   flex: 0 0 auto;
   min-width: 12px;
@@ -10480,16 +10870,17 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
    (Phase 4). Reuses the .git-status-* color classes for the count tint. */
 .file-item .file-git-folder-count {
   margin-left: 6px;
-  font-family: "JetBrains Mono", monospace;
-  font-size: 10px;
-  font-weight: 700;
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
   line-height: 1.4;
   flex: 0 0 auto;
   min-width: 14px;
   text-align: center;
   padding: 0 4px;
   border-radius: 8px;
-  background: var(--bg-hover, rgba(255, 255, 255, 0.1));
+  background: var(--surface-3);
 }
 
 /* Row hover actions (VS Code style: hidden until hover/selected). Hidden
@@ -10552,7 +10943,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   border: none;
   border-radius: 4px;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   font-weight: 500;
   letter-spacing: 0;
   text-transform: none;
@@ -10604,7 +10995,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
     visibility: visible;
     min-height: 44px;
     padding: 0 12px;
-    font-size: 13px;
+    font-size: var(--type-small-size);
   }
 
   .git-group-action-label {
@@ -10612,14 +11003,14 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   }
 
   .git-file-label .git-file-path {
-    font-size: 14px;
+    font-size: var(--type-body-size);
   }
 }
 
 /* Sync (ahead/behind) label in the panel header */
 .git-sync-label {
-  font-family: "JetBrains Mono", monospace;
-  font-size: 11px;
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
   color: var(--text-secondary);
   white-space: nowrap;
 }
@@ -10628,12 +11019,12 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 .git-diff .cm-mergeView {
   height: 100%;
   min-height: 200px;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
 }
 .git-diff .cm-editor {
   min-height: 200px;
   max-height: 100%;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
 }
 
 /* ── Settings window (VS Code two-pane) ──────────────────────────────────── */
@@ -10665,7 +11056,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   color: var(--text-secondary);
   text-align: left;
   padding: 8px 16px;
-  font-size: 13px;
+  font-size: var(--type-small-size);
   cursor: pointer;
   border-left: 2px solid transparent;
 }
@@ -10689,7 +11080,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 @media (pointer: coarse) {
   .settings-category-btn {
     min-height: 44px;
-    font-size: 14px;
+    font-size: var(--type-body-size);
   }
 }
 
@@ -10710,7 +11101,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   width: 100%;
   box-sizing: border-box;
   padding: 7px 10px;
-  font-size: 13px;
+  font-size: var(--type-small-size);
   color: var(--text-primary);
   background: var(--bg-primary);
   border: 1px solid var(--border-primary);
@@ -10736,7 +11127,8 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 
 .settings-group-heading {
   margin: 16px 0 8px;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
+  font-weight: var(--weight-strong);
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--text-muted);
@@ -10762,16 +11154,16 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 
 .settings-row-title {
   display: block;
-  font-size: 13px;
+  font-size: var(--type-small-size);
   font-weight: 600;
   color: var(--text-primary);
 }
 
 .settings-row-desc {
   margin: 4px 0 0;
-  font-size: 12px;
+  font: var(--type-caption) var(--font-ui);
+  font-weight: inherit;
   color: var(--text-secondary);
-  line-height: 1.4;
 }
 
 .settings-row-control {
@@ -10782,7 +11174,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 }
 
 .settings-control {
-  font-size: 13px;
+  font-size: var(--type-small-size);
   color: var(--text-primary);
   background: var(--bg-primary);
   border: 1px solid var(--border-primary);
@@ -10880,7 +11272,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   /* text-secondary, not text-muted — same contrast rationale as .muted
      above (Track D6). */
   color: var(--text-secondary);
-  font-size: 13px;
+  font-size: var(--type-small-size);
   padding: 12px 0;
 }
 
@@ -10892,7 +11284,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 
 .settings-server-note {
   margin: 0 0 12px;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   color: var(--text-muted);
 }
 
@@ -10916,14 +11308,14 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 .settings-env-key {
   grid-column: 1;
   grid-row: 1;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   color: var(--text-primary);
 }
 
 .settings-env-value {
   grid-column: 2;
   grid-row: 1;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   color: var(--text-secondary);
   word-break: break-word;
 }
@@ -10932,7 +11324,8 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   grid-column: 1 / -1;
   grid-row: 2;
   margin: 2px 0 0;
-  font-size: 11px;
+  font: var(--type-micro) var(--font-ui);
+  font-weight: inherit;
   color: var(--text-muted);
 }
 
@@ -10987,12 +11380,15 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 
 .users-admin-host {
   width: 100%;
+  /* The Users table stacks by the width it gets (the Settings window or the
+     phone sheet), not by the screen's. */
+  container: users-admin / inline-size;
 }
 
 .users-admin-error {
   margin: 0 0 12px;
   padding: 8px 10px;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   color: var(--accent-red);
   background: color-mix(in srgb, var(--accent-red) 12%, transparent);
   border: 1px solid var(--accent-red);
@@ -11001,13 +11397,13 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 
 .users-admin-loading {
   margin: 0 0 12px;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   color: var(--text-muted);
 }
 
 .users-admin-section-title {
   margin: 0 0 10px;
-  font-size: 13px;
+  font-size: var(--type-small-size);
   font-weight: 600;
   color: var(--text-primary);
 }
@@ -11030,12 +11426,17 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   color: var(--text-secondary);
 }
 
+/* A field whose value is long (an object ID is 36 characters): the whole row. */
+.users-admin-field-wide {
+  grid-column: 1 / -1;
+}
+
 .users-admin-input {
-  font-size: 13px;
+  font-size: var(--type-small-size);
   color: var(--text-primary);
   background: var(--bg-primary);
   border: 1px solid var(--border-primary);
@@ -11044,12 +11445,12 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 }
 
 .users-admin-input.small {
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   padding: 4px 6px;
 }
 
 .users-admin-btn {
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   color: var(--text-primary);
   background: var(--bg-tertiary);
   border: 1px solid var(--border-primary);
@@ -11064,9 +11465,14 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 
 .users-admin-btn.primary {
   margin-top: 10px;
-  color: #fff;
-  background: var(--color-accent, var(--accent-blue));
-  border-color: var(--color-accent, var(--accent-blue));
+  color: var(--primary-ink);
+  background: var(--primary-fill);
+  border-color: var(--primary-fill);
+}
+
+.users-admin-btn.primary:hover {
+  background: var(--primary-fill-hover);
+  border-color: var(--primary-fill-hover);
 }
 
 .users-admin-btn.danger {
@@ -11075,19 +11481,20 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 }
 
 .users-admin-btn.small {
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   padding: 4px 8px;
 }
 
 .users-admin-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 13px;
+  font-size: var(--type-small-size);
 }
 
 .users-admin-table th {
   text-align: left;
-  font-size: 11px;
+  font-size: var(--type-micro-size);
+  font-weight: var(--weight-strong);
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--text-muted);
@@ -11109,21 +11516,32 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 
 .users-admin-user-email {
   color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 
 .users-admin-user-name {
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   color: var(--text-muted);
 }
 
-.users-admin-role-cell {
+/* Role and Actions stay table cells (a flex cell is not one: its bottom edge
+   then sits at another height than its neighbours'); their content wraps
+   in an inner flex row. */
+.users-admin-cell-inline {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
 
+/* A person's main row and the section under it read as one block: no line
+   between them; the section's bottom line is the one line between people. */
+.users-admin-users .users-admin-row td {
+  border-bottom: none;
+}
+
 .users-admin-role-badge {
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   padding: 2px 8px;
   border-radius: 999px;
   background: var(--bg-tertiary);
@@ -11132,8 +11550,8 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 }
 
 .users-admin-role-owner {
-  color: var(--accent-orange);
-  border: 1px solid var(--accent-orange);
+  color: var(--text);
+  border: 1px solid var(--text);
 }
 
 .users-admin-role-admin {
@@ -11142,9 +11560,10 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 }
 
 .users-admin-badge {
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   padding: 2px 8px;
   border-radius: 999px;
+  white-space: nowrap;
 }
 
 .users-admin-badge.ok {
@@ -11158,20 +11577,14 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 }
 
 .users-admin-badge.warn {
-  color: var(--accent-orange);
-  border: 1px solid var(--accent-orange);
+  color: var(--text);
+  border: 1px solid var(--secondary);
 }
 
 .users-admin-count-cell {
   text-align: center;
 }
 
-.users-admin-actions-cell {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  align-items: center;
-}
 
 .users-admin-review-actions {
   display: flex;
@@ -11202,7 +11615,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   color: var(--text-secondary);
   padding: 4px 8px;
   background: var(--bg-secondary);
@@ -11214,6 +11627,314 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   flex-wrap: wrap;
   gap: 6px;
   align-items: center;
+}
+
+/* ── Users admin: a person's folders and Unix account (slice U1). The row
+   below each person says in words what they can do; same tokens as above. */
+
+.users-admin-detail {
+  margin: 0 0 var(--space-3);
+}
+
+.users-admin-detail-title {
+  margin: 0 0 var(--space-1);
+  font-size: var(--type-micro-size);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.users-admin-detail-text {
+  margin: 0 0 var(--space-2);
+  font: var(--type-caption) var(--font-ui);
+  font-weight: inherit;
+  color: var(--secondary);
+}
+
+.users-admin-detail-text strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.users-admin-detail-warn {
+  color: var(--text);
+}
+
+.users-admin-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.users-admin-invite-hint {
+  margin: var(--space-2) 0 0;
+}
+
+/* A refused action pressed in a person's row, right below its buttons. */
+.users-admin-row-error {
+  margin: var(--space-2) 0;
+}
+
+.users-admin-advanced > summary {
+  cursor: pointer;
+  font-size: var(--type-caption-size);
+  color: var(--secondary);
+}
+
+.users-admin-advanced[open] > summary {
+  margin-bottom: var(--space-1);
+}
+
+.users-admin-grant-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Narrow (the Settings window at its default width, or a phone): each person
+   becomes a card, label on the left, value on the right; nothing is cut off. */
+@container users-admin (max-width: 719px) {
+  .users-admin-users .users-admin-table thead {
+    display: none;
+  }
+
+  .users-admin-users .users-admin-table,
+  .users-admin-users .users-admin-table tbody,
+  .users-admin-users .users-admin-table tr,
+  .users-admin-users .users-admin-table td {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  .users-admin-users .users-admin-row {
+    margin-top: var(--space-3);
+    padding: var(--space-2) var(--space-3);
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-bottom: none;
+    border-radius: 6px 6px 0 0;
+  }
+
+  .users-admin-users .users-admin-row td {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    padding: 6px 0;
+    border-bottom: none;
+    text-align: right;
+  }
+
+  .users-admin-users .users-admin-row td[data-label]::before {
+    content: attr(data-label);
+    font-size: var(--type-micro-size);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    text-align: left;
+  }
+
+  .users-admin-users .users-admin-row td.users-admin-actions-cell {
+    justify-content: flex-end;
+  }
+
+  .users-admin-users .users-admin-row td.users-admin-actions-cell::before {
+    content: none;
+  }
+
+  .users-admin-users .users-admin-user-cell {
+    min-width: 0;
+    align-items: flex-end;
+  }
+
+  .users-admin-users .users-admin-grants-row td {
+    padding: var(--space-2) var(--space-3) var(--space-3);
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-top: none;
+    border-radius: 0 0 6px 6px;
+  }
+
+  .users-admin-users .users-admin-grant-item {
+    flex-wrap: wrap;
+  }
+}
+
+/* ── Users admin: Sessions list (admin see-and-end, slice 6). An administrator
+   sees everyone's sessions and can end one; there is no Open. Design tokens
+   only. Phones (the Settings sheet) show each session as a card. */
+
+.users-admin-sessions {
+  margin-top: var(--space-6);
+}
+
+.users-admin-sessions-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-2);
+}
+
+.users-admin-sessions-header .users-admin-section-title {
+  margin: 0;
+}
+
+.users-admin-sessions-intro {
+  margin: 0 0 var(--space-3);
+  font: var(--type-caption) var(--font-ui);
+  font-weight: inherit;
+  color: var(--secondary);
+}
+
+.users-admin-sessions-empty {
+  margin: 0;
+  padding: var(--space-3);
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.users-admin-session-row td {
+  color: var(--text);
+}
+
+.users-admin-session-status.working {
+  color: var(--working);
+  border: 1px solid var(--working);
+}
+
+.users-admin-session-status.needs-you {
+  color: var(--needs);
+  border: 1px solid var(--needs);
+}
+
+.users-admin-session-status.idle {
+  color: var(--secondary);
+  border: 1px solid var(--border);
+}
+
+.users-admin-session-actions {
+  text-align: right;
+}
+
+.users-admin-session-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.users-admin-session-btn:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.users-admin-session-confirm-row td {
+  padding: 0 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.users-admin-session-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  background: var(--surface-1);
+  border: 1px solid var(--error);
+  border-radius: 6px;
+}
+
+.users-admin-session-confirm-text {
+  flex: 1 1 260px;
+  margin: 0;
+  font: var(--type-small) var(--font-ui);
+  font-weight: inherit;
+  color: var(--text);
+}
+
+.users-admin-session-confirm-actions {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.users-admin-session-confirm .users-admin-btn.danger {
+  background: color-mix(in srgb, var(--error) 14%, transparent);
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .users-admin-session-btn {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 10px 14px;
+    font-size: var(--type-small-size);
+  }
+}
+
+@media (max-width: 767px) {
+  .users-admin-sessions-table thead {
+    display: none;
+  }
+
+  .users-admin-sessions-table,
+  .users-admin-sessions-table tbody,
+  .users-admin-sessions-table tr,
+  .users-admin-sessions-table td {
+    display: block;
+    width: 100%;
+  }
+
+  .users-admin-session-row {
+    margin-bottom: var(--space-2);
+    padding: var(--space-2) var(--space-3);
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+
+  .users-admin-session-row td {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    padding: 6px 0;
+    border-bottom: none;
+    text-align: right;
+  }
+
+  .users-admin-session-row td::before {
+    content: attr(data-label);
+    font-size: var(--type-caption-size);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    text-align: left;
+  }
+
+  .users-admin-session-row td.users-admin-session-actions {
+    justify-content: flex-end;
+    padding-top: var(--space-2);
+  }
+
+  .users-admin-session-row td.users-admin-session-actions::before {
+    content: none;
+  }
+
+  .users-admin-session-confirm-row td {
+    padding: 0 0 var(--space-3);
+    border-bottom: none;
+  }
+
+  .users-admin-session-confirm-actions {
+    width: 100%;
+  }
+
+  .users-admin-session-confirm-actions .users-admin-btn {
+    flex: 1 1 0;
+  }
 }
 
 /* =============================================================================
@@ -11240,7 +11961,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
 .settings-sheet-backdrop {
   position: absolute;
   inset: 0;
-  background: rgba(3, 7, 12, 0.7);
+  background: var(--scrim);
 }
 
 .settings-sheet-shell {
@@ -11261,13 +11982,14 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   justify-content: space-between;
   gap: 12px;
   padding: 18px 16px 14px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  border-bottom: 1px solid var(--border-subtle);
   flex: 0 0 auto;
 }
 
 .settings-sheet-header h3 {
   margin: 0;
-  font-size: 20px;
+  font-size: var(--type-heading-size);
+  font-weight: var(--weight-strong);
   line-height: 1.1;
   color: var(--text-primary);
 }
@@ -11284,11 +12006,11 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
     width: min(720px, calc(100vw - 32px));
     height: calc(100vh - var(--toolbar-height) - 28px);
     margin: calc(var(--toolbar-height) + 12px) 16px 16px auto;
-    border: 1px solid rgba(48, 54, 61, 0.92);
+    border: 1px solid var(--border);
     border-radius: 24px;
     box-shadow:
       0 24px 60px rgba(0, 0, 0, 0.45),
-      0 0 0 1px rgba(255, 255, 255, 0.03) inset;
+      0 0 0 1px var(--surface-2) inset;
   }
 }
 
@@ -11313,7 +12035,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   border-radius: 999px;
   background: rgba(22, 27, 34, 0.92);
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: var(--type-micro-size);
   line-height: 16px;
   pointer-events: none;
   opacity: 0;
@@ -11469,7 +12191,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   border-radius: 22px;
   background: rgba(22, 27, 34, 0.94);
   color: var(--text-primary);
-  font-size: 14px;
+  font-size: var(--type-body-size);
   font-weight: 600;
   line-height: 1;
   pointer-events: auto;
@@ -11503,3 +12225,281 @@ body.touch-input-mode.chrome-mobile .xterm .xterm-helper-textarea {
   }
 }
 /* ===== end M0 TOUCH FOCUS ===== */
+
+/* =============================================================================
+   SIGN-IN PAGES (company sign-in, slice O5b): web/signin.html and the pages
+   the server renders for /auth/* (backend/services/oidc-routes.ts). Plain and
+   calm: the app's tokens and its .btn, no new colours, no animation.
+   ============================================================================= */
+
+.signin-body {
+  height: auto;
+  min-height: 100vh;
+  overflow: auto;
+}
+
+.signin-page {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  padding: var(--space-6);
+}
+
+.signin-card {
+  width: 100%;
+  max-width: 460px;
+  padding: var(--space-8);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.signin-card [hidden] {
+  display: none;
+}
+
+.signin-card h1 {
+  margin: 0 0 var(--space-4);
+  font: var(--type-heading) var(--font-ui);
+  font-weight: var(--weight-strong);
+  color: var(--text);
+}
+
+.signin-card p {
+  margin: 0 0 var(--space-4);
+  font: var(--type-body) var(--font-ui);
+  color: var(--text);
+}
+
+.signin-card code {
+  font-family: var(--font-mono);
+  word-break: break-all;
+}
+
+/* The object ID a person sends to the owner: one line of its own, never cut
+   in the middle on a desktop, and one click selects all of it. */
+.signin-card #signin-object-id {
+  display: block;
+  margin: var(--space-2) 0;
+  font: var(--type-small) var(--font-mono);
+  word-break: normal;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.signin-card .signin-note {
+  margin-left: var(--space-2);
+  font: var(--type-small) var(--font-ui);
+  color: var(--secondary);
+}
+
+.signin-card .signin-note:empty {
+  display: none;
+}
+
+.signin-card .signin-actions {
+  margin: var(--space-6) 0 0;
+}
+
+@media (max-width: 480px) {
+  .signin-page {
+    padding: var(--space-3);
+  }
+
+  .signin-card {
+    padding: var(--space-6);
+  }
+}
+
+.signin-card a.btn {
+  text-decoration: none;
+}
+
+.signin-bootstrap label {
+  display: block;
+  margin-bottom: var(--space-2);
+  font: var(--type-small) var(--font-ui);
+  color: var(--secondary);
+}
+
+.signin-bootstrap input {
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-0);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font: var(--type-body) var(--font-mono);
+}
+
+.signin-bootstrap input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+#signin-bootstrap-status:empty {
+  display: none;
+}
+
+/* ── Audit trail category (audit S5, web/audit-trail.js). Reuses the Users
+   panel's buttons, fields and table; design tokens only. Narrow widths (the
+   phone sheet) show each row as a card. */
+
+.audit-trail-host {
+  width: 100%;
+  container: audit-trail / inline-size;
+}
+
+.audit-trail-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.audit-trail-intro {
+  margin: 0 0 var(--space-3);
+  font: var(--type-caption) var(--font-ui);
+  color: var(--secondary);
+}
+
+.audit-trail-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: var(--space-2) var(--space-3);
+  margin-bottom: var(--space-3);
+  padding: var(--space-3);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.audit-trail-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-2);
+}
+
+.audit-trail-form-actions .users-admin-btn.primary {
+  margin-top: 0;
+}
+
+.audit-trail-export {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+
+.audit-trail-export-label {
+  font-size: var(--type-caption-size);
+  color: var(--secondary);
+}
+
+.audit-trail-notice {
+  margin: 0 0 var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  font: var(--type-caption) var(--font-ui);
+  color: var(--text);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.audit-trail-empty,
+.audit-trail-end {
+  margin: 0;
+  padding: var(--space-3);
+  font: var(--type-caption) var(--font-ui);
+  color: var(--muted);
+}
+
+.audit-trail-empty {
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.audit-trail-row td {
+  color: var(--text);
+  vertical-align: top;
+}
+
+/* Ids are long and have no spaces; let them wrap inside their cell. */
+.audit-trail-row td[data-label="On what"] {
+  overflow-wrap: anywhere;
+}
+
+.audit-trail-when {
+  white-space: nowrap;
+  color: var(--secondary);
+}
+
+.audit-trail-result.allow {
+  color: var(--done);
+  border: 1px solid var(--done);
+}
+
+.audit-trail-result.deny {
+  color: var(--error);
+  border: 1px solid var(--error);
+}
+
+.audit-trail-more {
+  display: flex;
+  justify-content: center;
+  padding: var(--space-3) 0;
+}
+
+.audit-trail-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.audit-trail-btn:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+/* The Settings window on a desktop is about 600px wide and keeps the table;
+   the phone sheet is narrower and shows cards. */
+@container audit-trail (max-width: 539px) {
+  .audit-trail-table thead {
+    display: none;
+  }
+
+  .audit-trail-table,
+  .audit-trail-table tbody,
+  .audit-trail-table tr,
+  .audit-trail-table td {
+    display: block;
+    width: 100%;
+  }
+
+  .audit-trail-row {
+    padding: var(--space-2) 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .audit-trail-row td {
+    padding: var(--space-1) var(--space-2);
+    border-bottom: 0;
+  }
+
+  .audit-trail-row td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    font-size: var(--type-micro-size);
+    color: var(--muted);
+  }
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .audit-trail-btn {
+    min-height: 44px;
+    padding: var(--space-2) var(--space-4);
+  }
+}

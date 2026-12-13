@@ -426,3 +426,19 @@ test("describePaletteSession shows the screen status over output flow", () => {
   );
   expect(detailOf({ agentState: null, agentStatus: null })).toBe("claude");
 });
+
+// Audit row M6: the server refuses saved-command lists beyond its bounds, so
+// the store refuses a save that would cross them instead of sending it.
+test("save refuses a name, a command or a list beyond the bounds the server keeps", () => {
+  const store = createSavedCommandsStore(makeStorage());
+  expect(store.save("n".repeat(121), "x")).toBe(false);
+  expect(store.save("long", "x".repeat(2001))).toBe(false);
+  expect(store.list()).toEqual([]);
+  for (let i = 0; i < 100; i += 1) {
+    expect(store.save(`c${String(i).padStart(3, "0")}`, "ls")).toBe(true);
+  }
+  expect(store.save("one-more", "ls")).toBe(false);
+  // Replacing an existing name is still allowed at the limit.
+  expect(store.save("c000", "pwd")).toBe(true);
+  expect(store.list()).toHaveLength(100);
+});

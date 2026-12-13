@@ -45,12 +45,40 @@ install -o root -g root -m 0755 "$SRC_DIR/deckterm-capture" "$LIB_DIR/deckterm-c
 install -o root -g root -m 0755 "$SRC_DIR/deckterm-fs-helper" "$LIB_DIR/deckterm-fs-helper"
 
 # 3. Config → root:root 0644, with service_uid pinned to the real account.
+# Everything comes from this release's copy, except the per-person limits
+# ("person_limits", docs/install-dedicated-server.md): an installed block is
+# the administrator's choice and is kept as it is; a first install gets the
+# release's defaults. The broker's check below refuses a bad block.
+# The defaults' OOMPolicy needs systemd 253 or newer: on an older systemd the
+# defaults are written without it (and the step says so), so that the check
+# does not refuse a value the administrator never chose. The version is the
+# number on the first line of `systemctl --version` ("systemd 255 (...)"),
+# or empty when it cannot be read; then nothing is left out and the check
+# says what is wrong.
+SYSTEMD_VERSION="$(systemctl --version 2>/dev/null | sed -n '1s/^systemd \([0-9][0-9]*\)\b.*/\1/p' || true)"
 install -d -o root -g root -m 0755 "$ETC_DIR"
-python3 - "$SRC_DIR/broker.json" "$ETC_DIR/broker.json" "$SERVICE_UID" "$NAMESPACE" <<'PY'
-import json, sys
+python3 - "$SRC_DIR/broker.json" "$ETC_DIR/broker.json" "$SERVICE_UID" "$NAMESPACE" "$SYSTEMD_VERSION" <<'PY'
+import json, os, re, sys
 src, dst, service_uid, namespace = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+systemd_version = sys.argv[5] if len(sys.argv) > 5 else ""
+OOM_POLICY_SINCE = 253
 with open(src) as fh:
     cfg = json.load(fh)
+installed = None
+if os.path.isfile(dst):
+    with open(dst) as fh:
+        installed = json.load(fh)
+if isinstance(installed, dict) and "person_limits" in installed:
+    cfg["person_limits"] = installed["person_limits"]
+else:
+    limits = cfg.get("person_limits")
+    if (isinstance(limits, dict) and "OOMPolicy" in limits
+            and re.fullmatch(r"[0-9]{1,6}", systemd_version)
+            and int(systemd_version) < OOM_POLICY_SINCE):
+        del limits["OOMPolicy"]
+        print("OOMPolicy was left out of person_limits in %s because this host's "
+              "systemd (%s) is older than %d, which it needs."
+              % (dst, systemd_version, OOM_POLICY_SINCE))
 cfg["service_uid"] = service_uid
 cfg["namespace"] = namespace
 with open(dst, "w") as fh:

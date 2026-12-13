@@ -4,12 +4,17 @@
 //
 // Every session gets a status tier (2.4):
 //   0 needs you   agentStatus "blocked"      | fallback: unseen needs-input
-//   1 done        "idle" + unseen attention  | fallback: unseen done / error
+//   7 error       "idle" + unseen error      | fallback: unseen error
+//   1 done        "idle" + unseen done or needs-input | fallback: unseen done
 //   2 working     "working"                  | fallback: running or agentState
 //   3 idle        "idle", nothing unseen     | fallback: agent present
 //   4 no agent    agentName is null
 //   5 resumable   ended row with resume data (slice S3)
 //   6 ended       ended row without resume data (Sessions sheet only)
+// The error tier came last (look slice 8, docs/plans/2026-12-12-session-signals-look.md),
+// so it took the next free number and 0 to 6 keep their meaning (they are
+// written into data-tier, which the stylesheet and app.js read). Lists sort by
+// TIER_RANK, the order above, not by the number.
 // agentStatus wins when it is not null, so an unseen needs-input whose agent
 // has moved on (answered on another device) ranks by its status instead.
 // "Unseen" means attention.seq above the seen map's value for that session,
@@ -28,8 +33,27 @@
   const TIER_NO_AGENT = 4;
   const TIER_RESUMABLE = 5;
   const TIER_ENDED = 6;
+  const TIER_ERROR = 7;
 
-  // Word label and status icon per tier (rows, chip, Sessions sheet).
+  // Sort position per tier: Needs you, Error, Done, Working, Idle, then the
+  // rows without a state.
+  const TIER_RANK = Object.freeze({
+    [TIER_NEEDS_YOU]: 0,
+    [TIER_ERROR]: 1,
+    [TIER_DONE]: 2,
+    [TIER_WORKING]: 3,
+    [TIER_IDLE]: 4,
+    [TIER_NO_AGENT]: 5,
+    [TIER_RESUMABLE]: 6,
+    [TIER_ENDED]: 7,
+  });
+
+  function tierRank(tier) {
+    return TIER_RANK[tier] ?? TIER_RANK[TIER_ENDED];
+  }
+
+  // Word label and status icon per tier (rows, chip, Sessions sheet), indexed
+  // by the tier number.
   const TIER_LABELS = Object.freeze([
     "Needs you",
     "Done",
@@ -38,8 +62,28 @@
     "Shell",
     "Resume",
     "Ended",
+    "Error",
   ]);
-  const TIER_ICONS = Object.freeze(["●", "✓", "◐", "○", "·", "↺", "·"]);
+  const TIER_ICONS = Object.freeze(["●", "✓", "◐", "○", "·", "↺", "·", "×"]);
+
+  // The six session states of the look (design section 3.1) and their labels.
+  // sessionState() in web/terminal-colors.js returns these keys; Offline is
+  // about the terminal's connection, so no Agents tier maps to it.
+  const STATE_LABELS = Object.freeze({
+    offline: "Offline",
+    "needs-you": "Needs you",
+    error: "Error",
+    done: "Done",
+    working: "Working",
+    idle: "Idle",
+  });
+  const TIER_STATES = Object.freeze({
+    [TIER_NEEDS_YOU]: "needs-you",
+    [TIER_ERROR]: "error",
+    [TIER_DONE]: "done",
+    [TIER_WORKING]: "working",
+    [TIER_IDLE]: "idle",
+  });
 
   // Tooltip words for the committed screen-rule status (design 1.9).
   const STATUS_WORDS = Object.freeze({
@@ -48,12 +92,22 @@
     idle: "Idle",
   });
   const AGENT_STATUSES = new Set(["working", "blocked", "idle"]);
+  // A status the agent reported itself (OSC 7501, agentStatusRule "osc7501",
+  // docs/plans/2026-12-12-agent-reported-status-design.md): plain words, never
+  // the agent's own text. Closed sets: anything else is not shown.
+  const REPORT_RULE = "osc7501";
+  const REPORTED_KIND_WORDS = Object.freeze({
+    permission: "asks for permission",
+    question: "asks a question",
+    auth: "asks you to sign in",
+  });
   const ATTENTION_KINDS = new Set(["needs-input", "done", "error", "info"]);
 
   const PANEL_MIN_WIDTH = 180;
   const PANEL_MAX_WIDTH = 640;
   const PANEL_DEFAULT_WIDTH = 240;
   const SEEN_MAX_ENTRIES = 200;
+  const PHONE_SUMMARY_MAX_GROUPS = 3;
   const UUID_RE =
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -210,12 +264,14 @@
     if (hasAgent(session) && AGENT_STATUSES.has(status)) {
       if (status === "blocked") return TIER_NEEDS_YOU;
       if (status === "working") return TIER_WORKING;
-      return unseen === "done" || unseen === "error" || unseen === "needs-input"
+      if (unseen === "error") return TIER_ERROR;
+      return unseen === "done" || unseen === "needs-input"
         ? TIER_DONE
         : TIER_IDLE;
     }
     if (unseen === "needs-input") return TIER_NEEDS_YOU;
-    if (unseen === "done" || unseen === "error") return TIER_DONE;
+    if (unseen === "error") return TIER_ERROR;
+    if (unseen === "done") return TIER_DONE;
     // "Working" is about agents: a shell running a dev server or a build
     // without an agent stays a plain shell row and is not counted.
     if (!hasAgent(session)) return TIER_NO_AGENT;
@@ -250,12 +306,12 @@
     return 0;
   }
 
-  // Comparator over sessions (tier, then recency). Stable when used through
-  // orderSessions, which falls back to the original index.
+  // Comparator over sessions (tier rank, then recency). Stable when used
+  // through orderSessions, which falls back to the original index.
   function compareSessions(a, b, seenMap = {}, options = {}) {
     return (
-      statusTier(a, seenMap, options) - statusTier(b, seenMap, options) ||
-      compareRecency(a, b)
+      tierRank(statusTier(a, seenMap, options)) -
+        tierRank(statusTier(b, seenMap, options)) || compareRecency(a, b)
     );
   }
 
@@ -269,7 +325,7 @@
       }))
       .sort(
         (a, b) =>
-          a.tier - b.tier ||
+          tierRank(a.tier) - tierRank(b.tier) ||
           compareRecency(a.session, b.session) ||
           a.index - b.index,
       )
@@ -340,6 +396,9 @@
     return groups;
   }
 
+  // Counts per tier of the live sessions. `error` is there only when a
+  // session is in error, so the counts of a workspace without errors keep the
+  // shape they had before the error tier.
   function summaryCounts(sessions, seenMap = {}, options = {}) {
     const counts = { needsYou: 0, done: 0, working: 0, idle: 0, agents: 0 };
     for (const session of Array.isArray(sessions) ? sessions : []) {
@@ -347,6 +406,7 @@
       if (hasAgent(session)) counts.agents += 1;
       const tier = statusTier(session, seenMap, options);
       if (tier === TIER_NEEDS_YOU) counts.needsYou += 1;
+      else if (tier === TIER_ERROR) counts.error = (counts.error || 0) + 1;
       else if (tier === TIER_DONE) counts.done += 1;
       else if (tier === TIER_WORKING) counts.working += 1;
       else if (tier === TIER_IDLE) counts.idle += 1;
@@ -354,13 +414,16 @@
     return counts;
   }
 
-  // Desktop: "1 needs you · 2 done · 1 working" (zero counts left out),
-  // "All agents idle" or "No agents running". Phone: symbols and counts
-  // ("● 1 · ✓ 2 · ◐ 1") with the words in `label` (aria-label and title).
+  // Desktop: "1 needs you · 1 error · 2 done · 1 working" (zero counts left
+  // out), "All agents idle" or "No agents running". Phone: symbols and counts
+  // ("● 1 · × 1 · ✓ 2", at most three groups) with every count in words in
+  // `label` (aria-label and title).
   function summaryText(counts, variant = "desktop") {
     const c = counts || {};
+    const errors = Number(c.error) || 0;
     const parts = [
       [c.needsYou, "needs you", TIER_ICONS[TIER_NEEDS_YOU]],
+      [errors, errors === 1 ? "error" : "errors", TIER_ICONS[TIER_ERROR]],
       [c.done, "done", TIER_ICONS[TIER_DONE]],
       [c.working, "working", TIER_ICONS[TIER_WORKING]],
     ].filter(([count]) => Number(count) > 0);
@@ -369,31 +432,42 @@
       ? parts.map(([count, word]) => `${count} ${word}`).join(" · ")
       : empty;
     if (variant !== "phone") return { text: label, label };
+    // The phone chip sits in the top bar beside the tabs: it shows at most
+    // PHONE_SUMMARY_MAX_GROUPS groups, the most urgent ones (the parts are in
+    // that order), so it is never wider than before the error tier. The
+    // label keeps every count.
     const text = parts.length
-      ? parts.map(([count, , icon]) => `${icon} ${count}`).join(" · ")
+      ? parts
+          .slice(0, PHONE_SUMMARY_MAX_GROUPS)
+          .map(([count, , icon]) => `${icon} ${count}`)
+          .join(" · ")
       : "All idle";
     return { text, label: parts.length ? `Agents: ${label}` : empty };
   }
 
-  // "Next": the first session in sort order that needs you or is done and
-  // unseen, skipping the active, visible one. null = nothing to visit.
+  // "Next": the first session in sort order that needs you, reported an
+  // error or is done, unseen, skipping the active, visible one. Sort order
+  // visits them in that order. null = nothing to visit.
   function nextTarget(sessions, seenMap = {}, options = {}) {
     const activeVisibleId = options.activeVisibleId || null;
     for (const session of orderSessions(sessions, seenMap, options)) {
       const tier = statusTier(session, seenMap, options);
-      if (tier > TIER_DONE) return null;
+      if (tierRank(tier) > tierRank(TIER_DONE)) return null;
       if (session.id && session.id !== activeVisibleId) return session;
     }
     return null;
   }
 
   // The phone chip shows while an agent runs, and also while any session
-  // (agent or not, e.g. "command finished") has an unseen needs-you or done
-  // that the Sessions sheet lists.
+  // (agent or not, e.g. "command finished") has an unseen needs-you, error or
+  // done that the Sessions sheet lists.
   function showSummaryChip(counts) {
     const c = counts || {};
     return (
-      Number(c.agents) > 0 || Number(c.needsYou) > 0 || Number(c.done) > 0
+      Number(c.agents) > 0 ||
+      Number(c.needsYou) > 0 ||
+      Number(c.error) > 0 ||
+      Number(c.done) > 0
     );
   }
 
@@ -477,6 +551,18 @@
     return `Resume ${resume.agent}${where}${joiner}${what}`;
   }
 
+  function reportedWords(session) {
+    const reported = session.agentStatusReported;
+    if (reported === "error") return "the agent reported an error";
+    if (reported === "done") return "reported by the agent (finished)";
+    const kind =
+      reported === "blocked" &&
+      Object.hasOwn(REPORTED_KIND_WORDS, session.agentStatusKind)
+        ? REPORTED_KIND_WORDS[session.agentStatusKind]
+        : null;
+    return kind ? `reported by the agent (${kind})` : "reported by the agent";
+  }
+
   // Row tooltip: "Needs your answer · rule live_blocked_form
   // (claude@2026.10.11.1)". Without a screen-rule status it names the tier and
   // where it came from. Never screen text.
@@ -494,6 +580,15 @@
     const status = session?.agentStatus;
     if (hasAgent(session) && AGENT_STATUSES.has(status)) {
       const word = STATUS_WORDS[status];
+      const done =
+        status === "idle" && tier === TIER_DONE
+          ? "Done, not seen yet · "
+          : status === "idle" && tier === TIER_ERROR
+            ? "Reported an error, not seen yet · "
+            : "";
+      if (session.agentStatusRule === REPORT_RULE) {
+        return `${done}${word} · ${reportedWords(session)}`;
+      }
       const rule =
         typeof session.agentStatusRule === "string" && session.agentStatusRule
           ? ` · rule ${session.agentStatusRule}`
@@ -504,21 +599,21 @@
         session.agentRulesVersion
           ? ` (${session.agentRulesVersion})`
           : "";
-      const done =
-        status === "idle" && tier === TIER_DONE ? "Done, not seen yet · " : "";
       return `${done}${word}${rule}${version}`;
     }
     const resolvedTier = Number.isInteger(tier) ? tier : statusTier(session);
     const word =
       resolvedTier === TIER_NEEDS_YOU
         ? "Needs your answer"
-        : resolvedTier === TIER_DONE
-          ? session?.attention?.kind === "error"
-            ? "Reported an error"
-            : "Finished"
-          : TIER_LABELS[resolvedTier] || "";
+        : resolvedTier === TIER_ERROR
+          ? "Reported an error"
+          : resolvedTier === TIER_DONE
+            ? "Finished"
+            : TIER_LABELS[resolvedTier] || "";
     const fromNotification =
-      (resolvedTier === TIER_NEEDS_YOU || resolvedTier === TIER_DONE) &&
+      (resolvedTier === TIER_NEEDS_YOU ||
+        resolvedTier === TIER_ERROR ||
+        resolvedTier === TIER_DONE) &&
       session?.attention?.kind
         ? " · from the agent's notification"
         : "";
@@ -591,7 +686,7 @@
       ? `Go to ${getTitle(next)} (${TIER_LABELS[statusTier(next, seenMap, opts)].toLowerCase()})`
       : "Nothing needs you";
     const head = `<div class="agents-panel-head">
-  <div class="agents-summary" data-needs-you="${counts.needsYou}" data-done="${counts.done}" data-working="${counts.working}">${escapeHtml(summary.text)}</div>
+  <div class="agents-summary" data-needs-you="${counts.needsYou}" data-error="${counts.error || 0}" data-done="${counts.done}" data-working="${counts.working}">${escapeHtml(summary.text)}</div>
   <button type="button" class="agents-next-btn" data-agents-next ${next ? "" : "disabled"} title="${escapeHtml(nextTitle)}" aria-label="${escapeHtml(next ? `Next: ${nextTitle}` : `Next agent: ${nextTitle}`)}">Next</button>
 </div>`;
     if (!groups.length) {
@@ -615,6 +710,13 @@
             const meta = [agentWord, age].filter(Boolean).join(" · ");
             const active = session.id === activeVisibleId;
             const word = resumable ? resumeLabel(session) : TIER_LABELS[tier];
+            // The error tier has no pill colours of its own yet (slice 9
+            // draws the state shapes): it wears those of the red "Error"
+            // attention chip in the Sessions sheet. Other rows are unchanged.
+            const statusAttrs =
+              tier === TIER_ERROR
+                ? ` class="agents-row-status session-chip-attention" data-tier="${tier}" data-kind="error"`
+                : ` class="agents-row-status" data-tier="${tier}"`;
             const operatorAttrs = operator
               ? ` data-operator-name="${escapeHtml(session.operatorName)}"`
               : "";
@@ -622,7 +724,7 @@
               ? '<span class="agents-row-badge" aria-label="Operator, runs outside DeckTerm">operator</span>'
               : "";
             return `<button type="button" class="agents-row${operator ? " agents-row-operator" : ""}${active ? " active" : ""}" data-agent-session-id="${escapeHtml(session.id)}" data-tier="${tier}"${resumable ? ' data-agent-resume="1"' : ""}${operatorAttrs} title="${escapeHtml(tooltipFor(session, tier))}">
-  <span class="agents-row-status" data-tier="${tier}"><span class="agents-row-icon" aria-hidden="true">${TIER_ICONS[tier]}</span><span class="agents-row-word">${escapeHtml(word)}</span></span>
+  <span${statusAttrs}><span class="agents-row-icon" aria-hidden="true">${TIER_ICONS[tier]}</span><span class="agents-row-word">${escapeHtml(word)}</span></span>
   <span class="agents-row-title">${escapeHtml(title)}</span>
   ${meta || badge ? `<span class="agents-row-meta">${badge}${badge && meta ? " " : ""}${escapeHtml(meta)}</span>` : ""}
 </button>`;
@@ -645,8 +747,13 @@
     TIER_NO_AGENT,
     TIER_RESUMABLE,
     TIER_ENDED,
+    TIER_ERROR,
+    TIER_RANK,
     TIER_LABELS,
     TIER_ICONS,
+    STATE_LABELS,
+    TIER_STATES,
+    tierRank,
     PANEL_MIN_WIDTH,
     PANEL_MAX_WIDTH,
     PANEL_DEFAULT_WIDTH,
