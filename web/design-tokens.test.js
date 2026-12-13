@@ -1333,13 +1333,27 @@ test("Resume and a running shell are neutral, the phone chip takes the state col
   expect(resolve('.session-chip-attention[data-kind="error"]', "color")).toBe("var(--error)");
 });
 
-test("the state shapes add no motion", () => {
+// Since look slice 15 a shape moves once when its row's state really
+// changed (data-state-changed); these are the only motion rules a state shape
+// has, and any other one fails here.
+test("a state shape moves only when its row's state really changed", () => {
   const rules = [
     ...shapeRules(),
     ...everyDeclaration(SHEETS["styles.css"]).filter((d) => /agents-row-(state|status|icon)/.test(d.selector)),
   ];
   expect(rules.length).toBeGreaterThan(20);
-  expect(rules.filter((d) => /^(transition|animation)/.test(d.prop))).toEqual([]);
+  expect(
+    rules.filter((d) => /^(transition|animation)/.test(d.prop)).map((d) => [d.selector, d.prop, d.value.replace(/\s+/g, " ")]),
+  ).toEqual([
+    [".agents-row[data-state-changed] .state-shape", "animation", "state-shape-change-a var(--dur-quick) var(--ease-out)"],
+    [
+      ".agents-row[data-state-changed] .state-shape.state-needs-you",
+      "animation",
+      "state-shape-change-a var(--dur-quick) var(--ease-out), tab-attention-ring var(--dur-glide) var(--ease-out)",
+    ],
+    // Under reduced motion none of it moves.
+    ['.agents-row[data-state-changed] .state-shape, .agents-row[data-state-changed] .state-shape.state-needs-you, .agents-row[data-state-changed] .agents-row-word, .tab-attention[data-state-change="a"], .tab-attention[data-state-change="b"]', "animation", "none"],
+  ]);
 });
 
 test("no kept entry names slice 9 as its owner any more", () => {
@@ -1395,7 +1409,7 @@ test("a non-zero exit and the progress line read the state tokens", () => {
   expect(resolve('.tab-progress[data-state="error"]::after', "background")).toBe("var(--error)");
 });
 
-test("the tab's state shape adds no motion except the Needs you ring, which plays once", () => {
+test("the tab's state shape moves only on a real change of state, and Needs you rings once", () => {
   const shapeHost = everyDeclaration(SHEETS["styles.css"]).filter((d) => /\.tab-attention/.test(d.selector));
   const moving = shapeHost.filter((d) => /^(transition|animation)/.test(d.prop));
   expect(moving.map((d) => [d.selector, d.value])).toEqual([
@@ -1403,6 +1417,11 @@ test("the tab's state shape adds no motion except the Needs you ring, which play
     // Under reduced motion it stops (animation and transition: none).
     ['.tab[data-primary-signal="running"] .tab-signal-badge::before, .tab[data-state="needs-you"] > .tab-attention, .tab-progress::after', "none"],
     ['.tab[data-primary-signal="running"] .tab-signal-badge::before, .tab[data-state="needs-you"] > .tab-attention, .tab-progress::after', "none"],
+    // Look slice 15: each real change of the tab's state flips its mark
+    // (web/app.js), which restarts the shape's scale-in once.
+    ['.tab-attention[data-state-change="a"]', "state-shape-change-a var(--dur-quick) var(--ease-out)"],
+    ['.tab-attention[data-state-change="b"]', "state-shape-change-b var(--dur-quick) var(--ease-out)"],
+    ['.agents-row[data-state-changed] .state-shape, .agents-row[data-state-changed] .state-shape.state-needs-you, .agents-row[data-state-changed] .agents-row-word, .tab-attention[data-state-change="a"], .tab-attention[data-state-change="b"]', "none"],
   ]);
   // No colour of its own: the state class gives it.
   expect(shapeHost.filter((d) => /^(background|color|box-shadow)$/.test(d.prop)).map((d) => d.selector)).toEqual([

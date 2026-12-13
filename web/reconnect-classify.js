@@ -252,6 +252,27 @@ function reconnectNowDecision({
   return "none";
 }
 
+// The reconnecting chip on a terminal's tile (look slice 15, design 5.2 row
+// "Reconnecting"): while the socket reconnects the chip names the attempt
+// ("Reconnecting · attempt 3 of 10"), and `fade` flips between "a" and "b"
+// on every later try, so the stylesheet fades the words in once per try (the
+// first try has no fade: the chip itself appears then). `previous` is what
+// the chip showed before this status change, or null. Only for showing: it
+// never decides when or how often the socket reconnects.
+//   - not reconnecting (connected, failed, closed...): no chip state;
+//   - reconnecting without an attempt number (the replay after a new socket
+//     opened): the chip keeps what it showed.
+function nextReconnectChip(previous, { status, attempt, maxRetries } = {}) {
+  if (status !== "reconnecting") return null;
+  if (!Number.isInteger(attempt) || attempt < 1) return previous || null;
+  const label =
+    Number.isInteger(maxRetries) && maxRetries > 0
+      ? `Reconnecting · attempt ${attempt} of ${maxRetries}`
+      : `Reconnecting · attempt ${attempt}`;
+  const fade = previous ? (previous.fade === "a" ? "b" : "a") : "";
+  return { attempt, maxRetries: maxRetries ?? null, label, fade };
+}
+
 const ReconnectClassify = {
   OUTPUT_OVERFLOW_CLOSE_CODE,
   REFUSAL_CHECK_TIMEOUT_MS,
@@ -262,6 +283,7 @@ const ReconnectClassify = {
   createRefusalCheckGate,
   formatReconnectAttempt,
   isServerRestartClose,
+  nextReconnectChip,
   reconnectNowDecision,
   refusalCheckUrl,
   refusedOverlayMessage,

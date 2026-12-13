@@ -795,6 +795,56 @@ The owner's four approved parts map onto this order: colours and type are slices
   `.mobile-action-btn`. A later change drops the four lifts' transitions and either drops the colour fades or
   times them with `--dur-quick`.
 
+- **Slice 15, 13 December 2026.** Motion that needs script. **Phone sheets** (design 5.2 "Phone request"): the
+  tools sheet, the Sessions sheet, the compose sheet and the Settings sheet slide up from the bottom of a phone while
+  their scrim fades in (`--dur-glide`, `--ease-out`) and slide back down while it fades out (`--dur-step`,
+  `--ease-in`); no drag. A sheet is still closed by its `hidden` class at once, so every "is it open?" check in the
+  page and in the tests sees it closed straight away; a new module, `web/sheet-motion.js`, keeps it drawn with
+  `is-leaving` until its leave animation has played. The leaving sheet gets `inert` in the same task and
+  `pointer-events: none`, so the terminal under it takes the next tap and keystroke; the leave ends on a timer as long
+  as the stylesheet's leave animation (never on `animationend`); opening the same sheet during its leave shows it in
+  its open place at once (`data-sheet-resumed`, no second entry); with reduced motion, in a hidden tab, on a desktop
+  and for the Sessions panel inside a window the stylesheet gives no leave and the sheet goes at once, as before. Focus
+  moves where and when it did (each close function and its focus moves are unchanged), and `closeSettings` no longer
+  hands focus to a control inside a sheet that is still leaving (it takes its fallback, as for a hidden one). Files, Git, Setup, Tasks, the file editor,
+  the "needs you" card, the palette and the dialogs are not phone sheets of that row and are unchanged; no `z-index`
+  moved. **Toasts** (row "Toast stack"): a toast enters across 10 px (`toast-in`, `--dur-step`, `--ease-out`) and
+  leaves the same way (`--dur-quick`, `--ease-in`); `web/toast-service.js` removes it on a timer as long as that
+  transition (it was a fixed 160 ms), and the toasts around one that arrives or goes glide to their new places
+  (`.is-moving`, `--dur-step`, `--ease-move`) instead of jumping; an evicted toast, reduced motion and a hidden tab
+  still remove it at once. A leaving toast is inert and takes no tap (the operator's decision), so a second tap cannot run its action
+  twice. **Reconnecting** (row "Reconnecting"): the tile's chip
+  names the attempt ("Reconnecting · attempt 3 of 10", from `nextReconnectChip` in `web/reconnect-classify.js`)
+  and its words fade in once per later try; the chip's own delayed entry keeps running. When and how often a terminal
+  reconnects is unchanged. While a dropped socket waits for its next try the reconnect overlay (z-index 50, which
+  already shows the attempt and a countdown) covers the chip (z-index 25), so the number is seen on the chip only
+  where the overlay is not shown; the operator accepted that as it is (the overlay shows the attempt and the countdown
+  while a socket waits). **Empty workspace**: the launcher fades up
+  4 px when the last terminal closes (`data-entering`), not when a page opens with none. **Session change** (rows
+  "Session change" and "Needs you"): `renderAgentsOverview` keeps each session's state from the last render
+  (`rowStates`, keyed by session id) and marks the rebuilt rows whose state really changed (`changedRowIds`,
+  `data-state-changed`): nothing on the first render, the same states again, a reorder, a new or a removed session,
+  or a row that loses its shape; a tab's shape flips `data-state-change` between "a" and "b" once per real change of
+  its state (`nextStateChangeMark`). A list that was not drawn in the previous render (the Agents panel shown
+  again, an IDE view just mounted) paints fresh and marks nothing. A tab's state counts as known only once the
+  server's state of every pane in it has arrived and it is connected, so a page that just loaded marks no tab; a change
+  into or out of Offline (the connection, which a replay after every attach blips through) is never marked. A mark is
+  taken away after 1 second (`STATE_MARK_HOLD_MS`, longer than the longest of these motions), so a list or tab bar
+  hidden and shown again does not play an old change again. A marked row's shape scales in from 75 percent and its label fades in
+  (`--dur-quick`, `--ease-out`); a row that turned Needs you also rings once (`tab-attention-ring`); a tab's shape
+  scales in on each flip (two keyframe names, `state-shape-change-a` and `-b`, so each flip restarts it), and a tab
+  that turns Needs you plays its one ring rule instead, which weighs more. With the operator's approval the two
+  expected lists in `web/design-tokens.test.js` that pinned "no motion" now name these rules exactly (any other
+  motion on a state shape still fails), and the tests are named "a state shape moves only when its row's state really
+  changed" and "the tab's state shape moves only on a real change of state, and Needs you rings once". **Reduced motion**:
+  one `@media (prefers-reduced-motion: reduce)` block after the new sheet and launcher rules, one after the
+  state-change rules, the toast block gained
+  `.toast.is-moving`, and the chip's block its two fade rules; slice 16 replaces them. New unit cases:
+  `web/sheet-motion.test.js` (16, registered in `test:unit`), and new cases in `web/agent-overview.test.js` (9),
+  `web/toast-service.test.js` (8), `web/reconnect-classify.test.js` (3) and `web/styles-cascade.test.js` (12).
+  Recordings (before on the left): P3, the tools sheet opening and closing on a phone, and D2's toast stack, each also
+  at a quarter of the speed; and D2 while a session's state changes (before and after).
+
 ## What needs the owner
 
 | Decision | Recommendation in the design | Blocks |

@@ -264,3 +264,87 @@ describe("shouldDropRepeatedNotice", () => {
     expect(app).toContain("this.stickyToastShown = timeoutMs === null;");
   });
 });
+
+// --- Look slice 15: a toast leaves across 10 px and its neighbours move -----
+import { planToastLeave, planToastMoves, longestTransitionMs } from "./toast-service.js";
+
+describe("the leave sequence (look slice 15)", () => {
+  test("a dismissed or timed-out toast stays for its leave, then goes", () => {
+    // The stylesheet's leave is 100 ms (--dur-quick); one frame is added.
+    for (const reason of ["dismiss", "timeout", "action", "programmatic"]) {
+      expect({ reason, wait: planToastLeave({ reason, leaveMs: 100 }) }).toEqual({ reason, wait: 116 });
+    }
+  });
+
+  test("an evicted toast, reduced motion, a hidden page or no leave: gone at once", () => {
+    expect(planToastLeave({ reason: "evicted", leaveMs: 100 })).toBe(0);
+    expect(planToastLeave({ reason: "dismiss", leaveMs: 100, reducedMotion: true })).toBe(0);
+    expect(planToastLeave({ reason: "timeout", leaveMs: 100, documentHidden: true })).toBe(0);
+    expect(planToastLeave({ reason: "dismiss", leaveMs: 0 })).toBe(0);
+    expect(planToastLeave({ reason: "dismiss", leaveMs: Number.NaN })).toBe(0);
+  });
+
+  test("a leave never holds a toast longer than a second", () => {
+    expect(planToastLeave({ reason: "dismiss", leaveMs: 60_000 })).toBe(1016);
+  });
+
+  test("the leave's length is read from the toast's transition", () => {
+    expect(longestTransitionMs({ transitionDuration: "0.1s, 0.1s", transitionDelay: "0s, 0s" })).toBe(100);
+    expect(longestTransitionMs({ transitionDuration: "160ms", transitionDelay: "20ms" })).toBe(180);
+    expect(longestTransitionMs({ transitionDuration: "0s", transitionDelay: "0s" })).toBe(0);
+    expect(longestTransitionMs(null)).toBe(0);
+  });
+});
+
+describe("neighbours move to their new places (look slice 15)", () => {
+  test("the toasts that shifted start from their old place; new and gone ones do not move", () => {
+    const before = new Map([
+      ["1", 700],
+      ["2", 772],
+      ["3", 844],
+    ]);
+    // Toast 2 left: 3 moved up by 72 px; 1 stayed.
+    const after = new Map([
+      ["1", 700],
+      ["3", 772],
+    ]);
+    expect(planToastMoves(before, after)).toEqual([{ id: "3", dy: 72 }]);
+    // A new toast 4 at the bottom pushed 1 and 3 up by 80 px; 4 enters by itself.
+    const added = new Map([
+      ["1", 620],
+      ["3", 692],
+      ["4", 772],
+    ]);
+    expect(planToastMoves(after, added)).toEqual([
+      { id: "1", dy: 80 },
+      { id: "3", dy: 80 },
+    ]);
+  });
+
+  test("no change, or less than a pixel, moves nothing", () => {
+    const same = new Map([["1", 700]]);
+    expect(planToastMoves(same, new Map([["1", 700.4]]))).toEqual([]);
+    expect(planToastMoves(null, same)).toEqual([]);
+  });
+
+  test("the service measures, edits and then moves; it removes a leaving toast only on its timer", () => {
+    const src = readFileSync(new URL("./toast-service.js", import.meta.url), "utf8");
+    expect(src).not.toMatch(/transitionend|animationend|getAnimations/);
+    const show = src.slice(src.indexOf("  show(options) {"), src.indexOf("  /** Dismiss by key"));
+    expect(show.indexOf("const before = this.measureStack();")).toBeLessThan(show.indexOf("region.appendChild(entry.el);"));
+    expect(show.indexOf("this.moveNeighbours(before);")).toBeGreaterThan(show.indexOf('this.remove(evicted, "evicted")'));
+    const remove = src.slice(src.indexOf("  remove(entry, reason) {"), src.indexOf("  notifyClose(entry, reason) {"));
+    expect(remove).toContain("planToastLeave({");
+    expect(remove).toContain("setTimeout(");
+  });
+});
+
+test("a leaving toast is inert from the moment it starts to leave, so its action cannot run twice", () => {
+  const src = readFileSync(new URL("./toast-service.js", import.meta.url), "utf8");
+  const remove = src.slice(src.indexOf("  remove(entry, reason) {"), src.indexOf("  notifyClose(entry, reason) {"));
+  expect(remove.indexOf('el.setAttribute("inert", "")')).toBeGreaterThan(-1);
+  expect(remove.indexOf('el.setAttribute("inert", "")')).toBeLessThan(remove.indexOf("setTimeout("));
+  // A node a same-key replace reuses is never inert.
+  const render = src.slice(src.indexOf("  render(entry) {"), src.indexOf("  reducedMotion() {"));
+  expect(render).toContain('el.removeAttribute("inert")');
+});
