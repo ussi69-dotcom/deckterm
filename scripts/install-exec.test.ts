@@ -1821,3 +1821,118 @@ describe("installer slice 15, fix round 1", () => {
     expect(ruleBreaks(lines.join("\n"), p, [f.key, f.cert], f.keyLines)).toEqual([]);
   });
 });
+
+// A trial install of the published release on 13 December 2026, unpacked below
+// /tmp, was told "Fix: chmod o-w /tmp", which would break the machine's shared
+// temporary folder. What is refused, and when, stays exactly as it was; only
+// the advice for a folder that is not this account's changed: chmod is
+// suggested only for a folder of this account.
+describe("trial of 13 December 2026: the advice for a folder that is not this account's", () => {
+  // A refusal without its advice: everything before " Fix: " or " Use a place ".
+  const head = (line: string) => line.replace(/^  - /, "").replace(/ (Fix: |Use a place ).*$/, "");
+  const refusalLines = (lines: string[]) => lines.filter((line) => line.startsWith("  - "));
+
+  test("a home and a release below /tmp: the same three refusals as before, and none tells anyone to change /tmp", async () => {
+    const p = await sandbox();
+    await rm(join(p.root, "linger")); // the root step is needed, so the root script is checked too
+    const before = snapshot(p.root);
+    const lines: string[] = [];
+    // trustedFolders: [] is what the command line uses (it trusts no folder).
+    expect(await runInstaller(ARGS, deps(p, lines, { trustedFolders: [] }))).toBe(1);
+    expect(lines).toContain("DeckTerm installer: refused, nothing was changed (3 problems):");
+    const refusals = refusalLines(lines);
+    // These heads are what 1.0.0-rc.2 printed for the same inputs (the advice cut off).
+    expect(refusals.map(head)).toEqual([
+      "the state folder lies under /tmp, which can be written by other accounts: another account could swap a folder in that path before the installer writes or deletes there.",
+      "the release you install from is not safe: /tmp can be written by other accounts, and scripts/install-root.sh is in it (the root step copies it and runs it as root), so another account could change it.",
+      "the release you install from is not safe: /tmp can be written by other accounts, and deploy/systemd/deckterm.service is in it (the installer installs it as a systemd unit of the service), so another account could change it.",
+    ]);
+    for (const line of refusals) {
+      expect(line).not.toContain("chmod o-w /tmp");
+      expect(line).not.toMatch(/chmod [^;]*\/tmp(;|$| )/);
+      expect(line).toContain("leave /tmp as it is (it is not this account's folder); nothing was changed");
+      // Here the home folder is below /tmp as well, so the advice is another account's home folder.
+      expect(line).toContain("this account's home folder lies under /tmp too");
+    }
+    expect(refusals[1]).toContain("and unpack the release in that home folder");
+    expect(lines.join("\n")).not.toContain("sudo bash /root/deckterm-install-root.sh");
+    expect(snapshot(p.root).filter((l) => !l.startsWith("/log"))).toEqual(before.filter((l) => !l.startsWith("/log")));
+  });
+
+  test("a folder of this account that others can write: still refused, and the advice is chmod on that folder", async () => {
+    const p = await sandbox();
+    await rm(join(p.root, "linger"));
+    chmodSync(p.root, 0o777);
+    const lines: string[] = [];
+    try {
+      expect(await runInstaller(ARGS, deps(p, lines))).toBe(1);
+    } finally {
+      chmodSync(p.root, 0o700);
+    }
+    const refusals = refusalLines(lines);
+    expect(refusals.map(head)).toEqual([
+      "the state folder lies under " + p.root + ", which can be written by other accounts: another account could swap a folder in that path before the installer writes or deletes there.",
+      "the release you install from is not safe: " + p.root + " can be written by other accounts, and scripts/install-root.sh is in it (the root step copies it and runs it as root), so another account could change it.",
+      "the release you install from is not safe: " + p.root + " can be written by other accounts, and deploy/systemd/deckterm.service is in it (the installer installs it as a systemd unit of the service), so another account could change it.",
+    ]);
+    for (const line of refusals) expect(line.endsWith("Fix: chmod o-w " + p.root + "; nothing was changed")).toBe(true);
+    // Once it is private again, nothing is refused: only the root step is left.
+    const again: string[] = [];
+    expect(await runInstaller(ARGS, deps(p, again))).toBe(1);
+    expect(again).toContain("DeckTerm installer: the machine is not ready yet, nothing was changed.");
+    expect(refusalLines(again).filter((line) => line.includes(" Fix: ") || line.includes("lies under"))).toEqual([]);
+  });
+
+  test("the check's own answer is unchanged: unsafeFolderAbove still names /tmp and why, nothing more", async () => {
+    const p = await sandbox();
+    const guard = { uid: process.getuid!(), privateGid: null, trusted: [] as string[], home: p.home };
+    expect(await Inst.unsafeFolderAbove(join(p.src, "scripts"), guard)).toEqual({ dir: "/tmp", why: "can be written by other accounts" });
+    // The release check names the same folder, now with advice that leaves /tmp alone.
+    expect(await Inst.unsafeReleaseTree(p.src, guard, "svc")).toEqual({
+      count: 1,
+      problems: [{ path: "/tmp", why: "can be written by other accounts", fix: Inst.aboveFolderFix({ dir: "/tmp", why: "can be written by other accounts", mine: false }, "release", p.home)! }],
+      fixAll: null,
+    });
+    const script = await Inst.unsafeSourceFile(join(p.src, "scripts", "install-root.sh"), guard);
+    expect(script?.path).toBe("/tmp");
+    expect(script?.why).toBe("can be written by other accounts");
+    expect(Inst.sourceRefusal("scripts/install-root.sh", script!, "svc")).not.toContain("chmod");
+  });
+
+  test("a folder of another account on the way: still refused, and no chown of that folder is suggested", async () => {
+    const p = await sandbox();
+    // The account id of the check is the seam: every folder below the
+    // temporary folder then belongs to "another account".
+    const other = { uid: process.getuid!() + 4242, privateGid: null, trusted: TMP_CHAIN, home: "/home/svc" };
+    const found = await Inst.unsafeReleaseTree(p.src, other, "svc");
+    expect(found.count).toBe(1);
+    expect(found.problems[0]!.path).toBe(p.root);
+    expect(found.problems[0]!.why).toBe("belongs to another account");
+    expect(found.problems[0]!.fix).not.toContain("chown");
+    expect(found.problems[0]!.fix).toBe(
+      "unpack the release in a folder that only this account can write, for example in its home folder, and run its installer from there; leave " + p.root + " as it is (it is not this account's folder)",
+    );
+  });
+
+  test("the advice itself: chmod only for this account's folder; otherwise move what lies below it", () => {
+    const tmp = { dir: "/tmp", why: "can be written by other accounts", mine: false };
+    expect(Inst.aboveFolderFix(tmp, "release", "/home/svc")).toBe(
+      "unpack the release in a folder that only this account can write, for example in its home folder, and run its installer from there; leave /tmp as it is (it is not this account's folder)",
+    );
+    expect(Inst.aboveFolderFix(tmp, "state", "/home/svc")).toBe(
+      "put the state folder (--state-dir) in a folder that only this account can write, for example in its home folder; leave /tmp as it is (it is not this account's folder)",
+    );
+    expect(Inst.aboveFolderFix(tmp, "state", "/tmp/svc")).toBe(
+      "this account's home folder lies under /tmp too, and DeckTerm keeps its releases and settings there, so install as an account whose home folder does not; leave /tmp as it is (it is not this account's folder)",
+    );
+    expect(Inst.aboveFolderFix({ dir: "/home/svc/apps", why: "can be written by other accounts", mine: false }, "home", "/home/svc")).toBe(
+      "DeckTerm keeps these folders in ~/apps/deckterm, so install as an account whose home folder holds only folders of its own on the way there; leave /home/svc/apps as it is (it is not this account's folder)",
+    );
+    expect(Inst.aboveFolderFix({ dir: "/srv/mine", why: "can be written by other accounts", mine: true }, "release")).toBe("chmod o-w /srv/mine");
+    expect(Inst.aboveFolderFix({ dir: "/srv/mine", why: "can be written by its group, which is not this account's private group", mine: true }, "state")).toBe("chmod g-w /srv/mine");
+    expect(Inst.aboveFolderFix({ dir: "/srv/mine", why: "is not a folder", mine: true }, "state")).toBeNull();
+    for (const subject of ["release", "state", "home"] as const) {
+      expect(Inst.aboveFolderFix(tmp, subject, "/home/svc")).not.toContain("chmod");
+    }
+  });
+});

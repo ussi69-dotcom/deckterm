@@ -386,8 +386,10 @@ export type CreatedFile = { path: string; size: number; sha256: string };
  *  writable by others, and writable by its group only when that group is
  *  privateGid (the account's private primary group, or null). trusted is a
  *  test seam: folders accepted as they are (the temporary folder a test runs
- *  in); the command line passes none. */
-export type AncestorGuard = { uid: number; privateGid: number | null; trusted: string[] };
+ *  in); the command line passes none. home: the account's home folder, used
+ *  only to word the advice for a folder that is not this account's
+ *  (aboveFolderFix); the check ignores it. */
+export type AncestorGuard = { uid: number; privateGid: number | null; trusted: string[]; home?: string };
 
 export type Action =
   | { kind: "mkdir"; path: string; mode: number }
@@ -649,13 +651,25 @@ export function groupIsPrivate(gid: number, user: string, groupText: string, pas
  *  More than MAX_LINKS links is a refusal (a loop). Only "does not exist" ends
  *  the walk quietly (the rest will be created); any other error is a refusal. */
 export async function unsafeFolderAbove(dir: string, guard: AncestorGuard): Promise<{ dir: string; why: string } | null> {
-  const rule = (d: string, info: Stats): { dir: string; why: string } | null => {
+  const found = await findUnsafeFolderAbove(dir, guard);
+  return found ? { dir: found.dir, why: found.why } : null;
+}
+
+/** A folder found by the walk below: mine says whether it belongs to this
+ *  account, which only the advice reads (aboveFolderFix). */
+export type UnsafeFolder = { dir: string; why: string; mine: boolean };
+
+/** The walk of unsafeFolderAbove, which also says whose the folder it found
+ *  is. What it refuses, and when, is unsafeFolderAbove's. */
+async function findUnsafeFolderAbove(dir: string, guard: AncestorGuard): Promise<UnsafeFolder | null> {
+  const rule = (d: string, info: Stats): UnsafeFolder | null => {
     if (guard.trusted.includes(d)) return null;
-    if (!info.isDirectory()) return { dir: d, why: "is not a folder" };
-    if (info.uid !== 0 && info.uid !== guard.uid) return { dir: d, why: "belongs to another account" };
-    if ((info.mode & 0o002) !== 0) return { dir: d, why: "can be written by other accounts" };
+    const mine = info.uid === guard.uid;
+    if (!info.isDirectory()) return { dir: d, why: "is not a folder", mine };
+    if (info.uid !== 0 && info.uid !== guard.uid) return { dir: d, why: "belongs to another account", mine };
+    if ((info.mode & 0o002) !== 0) return { dir: d, why: "can be written by other accounts", mine };
     if ((info.mode & 0o020) !== 0 && info.gid !== guard.privateGid) {
-      return { dir: d, why: "can be written by its group, which is not this account's private group" };
+      return { dir: d, why: "can be written by its group, which is not this account's private group", mine };
     }
     return null;
   };
@@ -667,7 +681,7 @@ export async function unsafeFolderAbove(dir: string, guard: AncestorGuard): Prom
     }
   };
   const root = await look("/");
-  if (!root.info) return { dir: "/", why: "cannot be checked (" + root.code + ")" };
+  if (!root.info) return { dir: "/", why: "cannot be checked (" + root.code + ")", mine: false };
   const atRoot = rule("/", root.info);
   if (atRoot) return atRoot;
   let current = "/";
@@ -684,13 +698,13 @@ export async function unsafeFolderAbove(dir: string, guard: AncestorGuard): Prom
     const seen = await look(next);
     if (!seen.info) {
       if (seen.code === "ENOENT") return null; // not there yet: nothing below it to swap
-      return { dir: next, why: "cannot be checked (" + seen.code + ")" };
+      return { dir: next, why: "cannot be checked (" + seen.code + ")", mine: false };
     }
     const info = seen.info;
     if (info.isSymbolicLink()) {
-      if (++links > MAX_LINKS) return { dir: next, why: "leads through more than " + MAX_LINKS + " links (a loop of links)" };
+      if (++links > MAX_LINKS) return { dir: next, why: "leads through more than " + MAX_LINKS + " links (a loop of links)", mine: info.uid === guard.uid };
       const read = await readLinkTarget(next);
-      if (read.target === null) return { dir: next, why: read.why };
+      if (read.target === null) return { dir: next, why: read.why, mine: info.uid === guard.uid };
       const target = read.target;
       if (target.startsWith("/")) current = "/";
       pending.unshift(...target.split("/").filter(Boolean));
@@ -701,6 +715,40 @@ export async function unsafeFolderAbove(dir: string, guard: AncestorGuard): Prom
     current = next;
   }
   return null;
+}
+
+/** What lies below a folder another account could change, for the advice:
+ *  the release being installed, the state folder, or the folders DeckTerm
+ *  keeps in the home folder (~/apps/deckterm). */
+export type AboveSubject = "release" | "state" | "home";
+
+/** The advice for a folder on the way that another account could change
+ *  (a trial install on 13 December 2026 was told "chmod o-w /tmp", which
+ *  would break the machine's shared temporary folder). chmod is suggested
+ *  only for a folder that belongs to this account. Any other folder is never
+ *  to be changed: the advice is to put what lies below it somewhere only this
+ *  account can write. null: a folder of this account with another problem,
+ *  for which the caller's own advice stands. The check itself is not here. */
+export function aboveFolderFix(found: UnsafeFolder, subject: AboveSubject, home?: string): string | null {
+  if (found.mine) {
+    if (found.why === "can be written by other accounts") return "chmod o-w " + found.dir;
+    if (found.why.startsWith("can be written by its group")) return "chmod g-w " + found.dir;
+    return null;
+  }
+  const leave = "; leave " + found.dir + " as it is (it is not this account's folder)";
+  if (home !== undefined && inside(home, found.dir)) {
+    return (
+      "this account's home folder lies under " + found.dir + " too, and DeckTerm keeps its releases and settings there, " +
+      "so install as an account whose home folder does not" + (subject === "release" ? ", and unpack the release in that home folder" : "") + leave
+    );
+  }
+  if (subject === "release") {
+    return "unpack the release in a folder that only this account can write, for example in its home folder, and run its installer from there" + leave;
+  }
+  if (subject === "state") {
+    return "put the state folder (--state-dir) in a folder that only this account can write, for example in its home folder" + leave;
+  }
+  return "DeckTerm keeps these folders in ~/apps/deckterm, so install as an account whose home folder holds only folders of its own on the way there" + leave;
 }
 
 /** The kernel's own limit on links followed in one path. */
@@ -767,14 +815,14 @@ export type ReleaseTreeProblems = {
 export async function unsafeReleaseTree(sourceDir: string, guard: AncestorGuard, user: string, keep = 5): Promise<ReleaseTreeProblems> {
   const out: ReleaseTreeProblems = { count: 0, problems: [], fixAll: null };
   const whys = new Set<string>();
-  const add = (path: string, why: string) => {
+  const add = (path: string, why: string, fix?: string) => {
     out.count++;
     whys.add(why);
-    if (out.problems.length < keep) out.problems.push({ path, why, fix: releaseFix(path, why, user) });
+    if (out.problems.length < keep) out.problems.push({ path, why, fix: fix ?? releaseFix(path, why, user) });
   };
-  const above = await unsafeFolderAbove(sourceDir, guard);
+  const above = await findUnsafeFolderAbove(sourceDir, guard);
   if (above) {
-    add(above.dir, above.why);
+    add(above.dir, above.why, aboveFolderFix(above, "release", guard.home) ?? undefined);
     return out;
   }
   const ownerMode = (info: Stats): string | null => {
@@ -883,9 +931,14 @@ function releaseTreeRefusals(facts: InstallFacts, refusals: string[]): void {
  *  (not a link) owned by root or this account, not writable by others, and
  *  writable by its group only when that group is the account's private one;
  *  and no other account may change a folder on the way to it. */
-export async function unsafeSourceFile(path: string, guard: AncestorGuard): Promise<{ path: string; why: string } | null> {
-  const above = await unsafeFolderAbove(dirname(path), guard);
-  if (above) return { path: above.dir, why: above.why };
+export async function unsafeSourceFile(path: string, guard: AncestorGuard): Promise<{ path: string; why: string; fix?: string } | null> {
+  const above = await findUnsafeFolderAbove(dirname(path), guard);
+  if (above) {
+    // A folder that is not this account's gets its own advice (aboveFolderFix);
+    // for a folder of this account sourceRefusal's advice stands.
+    const fix = above.mine ? null : aboveFolderFix(above, "release", guard.home);
+    return fix ? { path: above.dir, why: above.why, fix } : { path: above.dir, why: above.why };
+  }
   let info: Stats;
   try {
     info = await lstat(path);
@@ -908,17 +961,18 @@ export const ROOT_SCRIPT_SOURCE = "scripts/install-root.sh";
 export const UNIT_SOURCES = [UNIT_NAME, BACKUP_SERVICE, BACKUP_TIMER].map((name) => "deploy/systemd/" + name);
 
 /** The refusal for an unsafe release file (review F2): which file or
- *  folder, who can write it, and the command that fixes it. */
-export function sourceRefusal(rel: string, problem: { path: string; why: string }, user: string): string {
+ *  folder, who can write it, and the command that fixes it (problem.fix, when
+ *  unsafeSourceFile gives one, for a folder that is not this account's). */
+export function sourceRefusal(rel: string, problem: { path: string; why: string; fix?: string }, user: string): string {
   const role = rel === ROOT_SCRIPT_SOURCE ? "the root step copies it and runs it as root" : "the installer installs it as a systemd unit of the service";
   const fix =
-    problem.why === "belongs to another account"
+    problem.fix ?? (problem.why === "belongs to another account"
       ? "use a release this account owns, or have root run: chown " + user + " " + problem.path
       : problem.why === "can be written by other accounts"
         ? "chmod o-w " + problem.path
         : problem.why.startsWith("can be written by its group")
           ? "chmod g-w " + problem.path
-          : "use a release in folders only root and this account can write, with plain files";
+          : "use a release in folders only root and this account can write, with plain files");
   return (
     "the release you install from is not safe: " + problem.path + " " + problem.why + ", and " + rel + " is in it (" + role +
     "), so another account could change it. Fix: " + fix + "; nothing was changed"
@@ -2111,7 +2165,7 @@ export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promis
 
   // Review C4: no other account may change a folder above what it writes or removes.
   // Always checked; deps.trustedFolders is only the tests' seam.
-  const ancestorGuard: AncestorGuard = { uid: deps.uid, privateGid: primaryGroupPrivate ? gid : null, trusted: [...(deps.trustedFolders ?? [])] };
+  const ancestorGuard: AncestorGuard = { uid: deps.uid, privateGid: primaryGroupPrivate ? gid : null, trusted: [...(deps.trustedFolders ?? [])], home: deps.home };
   const ancestorProblems: string[] = [];
   const named = new Set<string>();
   for (const [path, what] of [
@@ -2120,13 +2174,19 @@ export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promis
     [layout.sharedDir, "the shared folder " + tilde(layout.sharedDir, deps.home)],
   ] as const) {
     if (!isAbsolute(path)) continue; // a relative --state-dir is refused on its own
-    const unsafe = await unsafeFolderAbove(dirname(path), ancestorGuard);
+    const unsafe = await findUnsafeFolderAbove(dirname(path), ancestorGuard);
     if (!unsafe || named.has(unsafe.dir)) continue;
     named.add(unsafe.dir);
+    // The refusal is the same as before the trial of 13 December 2026; only
+    // the advice depends on whose the folder is (aboveFolderFix).
+    const fix = aboveFolderFix(unsafe, path === statePath ? "state" : "home", deps.home);
     ancestorProblems.push(
       what + " lies under " + unsafe.dir + ", which " + unsafe.why +
         ": another account could swap a folder in that path before the installer writes or deletes there. " +
-        "Use a place where every folder above is owned by root or this account and not writable by group or others (for a folder of this account: chmod go-w); nothing was changed",
+        (fix
+          ? "Fix: " + fix
+          : "Use a place where every folder above is owned by root or this account and not writable by group or others (for a folder of this account: chmod go-w)") +
+        "; nothing was changed",
     );
   }
 

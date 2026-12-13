@@ -1586,8 +1586,9 @@ server on its own.
 
 ## 10. What the installer refuses, in detail
 
-It refuses, all listed at once and before anything is written: running as root;
-a placeholder value (such as `your-team-name` or an `example.com` address); an
+It lists every refusal it finds in one run, before anything is written:
+running as root; a placeholder value
+(such as `your-team-name` or an `example.com` address); an
 unknown publish mode, and the modes `nginx` (except with company sign-in, 8.0),
 `local` and `direct`, which sign nobody in on their own; with company sign-in,
 everything 8.0 lists; a value with `$`, a backtick, a quote, a backslash, a line
@@ -1595,7 +1596,11 @@ break or " #" (systemd and Bun read such values differently, and no setting need
 them); a port in use; a state folder that is not new or empty, or that lies
 inside or around `~/apps/deckterm`; and anything left from an earlier install (a
 settings file, a `current` or `previous` link, release folders, schema contracts
-or a unit), with the advice to use `--adopt` or `--uninstall`.
+or a unit), with the advice to use `--adopt` or `--uninstall`. One thing waits
+its turn: while the release you install from is not safe (see below), it does
+not print the root step (1.3), because that step copies a script out of the
+release and runs it as root. Fix the release first; the next run prints the root
+step if the machine still needs it.
 
 It also refuses folders that another account on the server could change.
 `~/.config`, `~/.config/systemd` and `~/.config/systemd/user` may be writable by
@@ -1608,7 +1613,13 @@ private. Otherwise it names the folder and refuses (the fix:
 `~/apps/deckterm/releases` and `~/apps/deckterm/shared`, up to `/`, must be owned
 by root or the service account and not writable by group or others (the
 account's private group is fine); a shared temporary folder such as `/tmp` is
-not, so a state folder under it is refused. It checks these folders again right
+not, so a state folder under it is refused, and so is a release unpacked under
+it. Unpack the release, and keep the state folder, in a folder that only the
+service account can write, such as its home folder. Never change the permissions
+of `/tmp` itself: every account on the machine needs to write there. The
+installer suggests `chmod` only for a folder that belongs to the service
+account; for any other folder it says what to move instead. It checks these
+folders again right
 before `--uninstall` removes anything and before a failed run removes what it
 created. A link on the way is followed one step at a time, and every folder it
 passes through is checked too; more than 40 links in a row are refused. It does
