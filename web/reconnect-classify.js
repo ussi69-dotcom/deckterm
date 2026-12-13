@@ -223,6 +223,35 @@ function refusedOverlayMessage({ status, payload }, refusalText) {
   return "The server refused this terminal's connection.";
 }
 
+// Coming back after a network drop (phone walk 2026-12-11, finding 5): when
+// the browser reports it is online again, or the page becomes visible again,
+// what one terminal's socket does:
+//   "now"   - it waits for its next try: it tries now. The retry counter
+//             goes on counting this series, so the backoff and the limit of
+//             tries stay as they are.
+//   "again" - it has given up (every try of the series failed): it starts a
+//             new series, as the overlay's Retry does.
+//   "none"  - anything else: a try is under way or it is connected; it was
+//             closed on purpose (the person closed it, the session ended,
+//             the sign-in ended, the server refused it or another device
+//             took it over), and those never reconnect by themselves; or
+//             the person turned automatic reconnect off.
+function reconnectNowDecision({
+  closedOnPurpose,
+  behavior,
+  socketClosed,
+  waitingForTry,
+  retryCount,
+  maxRetries,
+}) {
+  if (closedOnPurpose) return "none";
+  if ((behavior || "auto") !== "auto") return "none";
+  if (!socketClosed) return "none";
+  if (waitingForTry) return "now";
+  if (retryCount >= maxRetries) return "again";
+  return "none";
+}
+
 const ReconnectClassify = {
   OUTPUT_OVERFLOW_CLOSE_CODE,
   REFUSAL_CHECK_TIMEOUT_MS,
@@ -233,6 +262,7 @@ const ReconnectClassify = {
   createRefusalCheckGate,
   formatReconnectAttempt,
   isServerRestartClose,
+  reconnectNowDecision,
   refusalCheckUrl,
   refusedOverlayMessage,
   restartReconnectDelay,

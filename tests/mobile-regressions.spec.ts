@@ -538,4 +538,41 @@ test.describe("Mobile regressions", () => {
       expect(size.height).toBeGreaterThanOrEqual(44);
     }
   });
+
+  test("fullscreen fits the terminal in view to the bigger screen, and back on exit", async ({
+    page,
+  }) => {
+    // A phone's tile is sized in pixels from the container: before the fix
+    // the terminal kept its rows in fullscreen (empty space below it) and,
+    // after leaving, its prompt line sat behind the extra keys.
+    const measure = () =>
+      page.evaluate(() => {
+        const tm = window.terminalManager;
+        const t = tm.terminals.get(tm.activeId);
+        const container = document
+          .getElementById("terminal-container")
+          .getBoundingClientRect();
+        const tile = t.element.getBoundingClientRect();
+        return {
+          rows: t.terminal.rows,
+          tileBottom: Math.round(tile.bottom),
+          containerBottom: Math.round(container.bottom),
+        };
+      });
+    const before = await measure();
+    expect(before.tileBottom).toBe(before.containerBottom);
+
+    await openToolsSheet(page);
+    await page.locator("#tools-sheet-fullscreen").click();
+    await expect
+      .poll(async () => (await measure()).rows)
+      .toBeGreaterThan(before.rows);
+    const inFullscreen = await measure();
+    expect(inFullscreen.tileBottom).toBe(inFullscreen.containerBottom);
+
+    await page.locator("#fullscreen-exit").click();
+    await expect.poll(async () => (await measure()).rows).toBe(before.rows);
+    const after = await measure();
+    expect(after.tileBottom).toBe(after.containerBottom);
+  });
 });
