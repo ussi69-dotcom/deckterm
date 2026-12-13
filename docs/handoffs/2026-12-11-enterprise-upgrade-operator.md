@@ -46,13 +46,13 @@ Audit folder (briefs, reports, Codex outputs, pictures, rulings): `~/.local/stat
 
 - Listener: background task, deadline 06:15 UTC (13 Dec; re-take the three before 06:20); restart after every event with `listener.cmd`; it ends at once while an approved proposal is not taken.
 - Build agent `untrusted_s12b` runs fix round 1 since 00:51 UTC (`_brief-untrusted-s12b-fix1.md`; tree `untrusted-s12b`). `deny_m8b` is finished at `770df08` (two fix rounds). Both get ONE Codex review together. No tmux kill commands, by me or agents (memory note `no-tmux-kill-commands`).
-- Found by S12b, checked by me on a scratch tmux: a program in one terminal can read what another terminal copied through tmux (OSC 52 read). dev's tmux server has `get-clipboard off` set by hand since 00:52 UTC (lost if that tmux server restarts before tree S lands). Production and R9700: only after the owner's answer.
+- S12b's finding (a program's clipboard read is answered by tmux; details in its report): dev's tmux server has `get-clipboard off` set by hand since 00:52 UTC, lost if that tmux server restarts before tree S lands.
 - Automatic relaunch (`operator-reload`, opted in): hold until 03:03 UTC (13 Dec) while work runs (`operator-reload hold --name deckterm-operator --hours <N> --why "<reason>"`); `release` when idle.
 - Proposals taken by me (three): `own-look-direction`, `needs-you-card`, `agent-reports-own-status`.
 ## Open owner questions
 
 Owner-side steps that wait (removal of the old test install; the promotion's two key steps): below the card, "Owner-side steps".
-Open: 6ec15df3 (00:53 UTC, the clipboard read: `both` recommended = close it now on production's tmux here and on R9700 / `prod` / `wait`). On `both` or `prod`: with the 3.8 binary, `set-option -s get-clipboard off` on production's tmux socket, then show the option and ack. R9700: read its tmux version first; if it has no such option, ask again and change nothing.
+Open: 6ec15df3 (00:53 UTC: `both` recommended / `prod` / `wait`). On `both` or `prod`: the same one option on production's tmux socket with the 3.8 binary, show it, ack. The other server: read its tmux version first; without the option there, ask again and change nothing.
 
 ## Queue
 
