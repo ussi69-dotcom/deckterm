@@ -1,7 +1,7 @@
 ---
 status: active
 updated: 2026-12-13
-next: (1) the owner's answers: 6ec15df3, and the promotion question once asked; (2) `agent-reports-own-status` (brief ready, tree from `dev`), then `needs-you-card` (draft), look slice 9; (3) re-take the three proposals before 06:20 UTC, listener deadline 06:15; (4) before a promotion: the checklist below the card.
+next: (1) the owner's answers: 6ec15df3 and the promotion question f6c6699d (on `go`: the steps under "Open owner questions"); (2) `agent-reports-own-status` (brief ready, tree from `dev`), then `needs-you-card` (draft), look slice 9; (3) re-take the three proposals before 06:20 UTC, listener deadline 06:15; (4) before a promotion: the checklist below the card.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
@@ -45,19 +45,20 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 Audit folder (briefs, reports, Codex outputs, pictures, rulings): `~/.local/state/deckterm-operator/2026-12-11-audit/`.
 
 - Listener: background task, deadline 06:15 UTC (13 Dec; re-take the three before 06:20); restart after every event with `listener.cmd`; it ends at once while an approved proposal is not taken.
-- No build agent runs. No tmux kill commands, by me or agents (memory note `no-tmux-kill-commands`).
+- Build agent `a1fdd3bff04eb9686` (Opus, high) since 02:20 UTC: `agent-reports-own-status`, tree `agent-status-7501`, branch `feature/agent-status-osc7501` from `dev` `b498e52`, brief `_brief-agent-status-7501.md`; it leaves its changes for me to read and commit. No tmux kill commands, by me or agents (memory note `no-tmux-kill-commands`).
 - S12b's finding (tmux answered a program's clipboard read): closed on `dev` by the service itself since 02:13 UTC (journal line, `get-clipboard off`). Production's tmux still answers until a promotion or the owner's answer to 6ec15df3.
 - Automatic relaunch (`operator-reload`, opted in): hold until 07:15 UTC (13 Dec) while work runs (`operator-reload hold --name deckterm-operator --hours <N> --why "<reason>"`); `release` when idle.
 - Proposals taken by me (three): `own-look-direction`, `needs-you-card`, `agent-reports-own-status`.
 ## Open owner questions
 
 Owner-side steps that wait (removal of the old test install; the promotion's two key steps): below the card, "Owner-side steps".
+Open: f6c6699d (02:35 UTC, promotion: `go` recommended / `later` / `no`; facts in `promotion-readiness-2026-12-13.md` in the audit folder). On `go`: PR `dev` to `main`, checks green, merge, watch `Deploy Main`, then that file's checks after the deploy, and ask him to paste one image, open Setup and open a terminal.
 Open: 6ec15df3 (00:53 UTC: `both` recommended / `prod` / `wait`). On `both` or `prod`: the same one option on production's tmux socket with the 3.8 binary, show it, ack. The other server: read its tmux version first; without the option there, ask again and change nothing.
 
 ## Queue
 
 1. Approved features: `agent-reports-own-status`, `needs-you-card` (picture first); look slice 9.
-2. The promotion question (button), with the checklist below the card.
+2. The promotion (question f6c6699d is with him), with the checklist below the card.
 3. Leftovers and older lists: below the card (the log's "limits" lines, "Queue in full").
 
 ## While waiting
