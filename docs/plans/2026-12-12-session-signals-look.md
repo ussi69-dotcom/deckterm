@@ -679,6 +679,56 @@ The owner's four approved parts map onto this order: colours and type are slices
   action bar, at 200 percent, each with a `.toolbar.json` of the boxes and colours) and the box files at the sizes
   above. No motion was added; the hover lift and the connecting pulse stay.
 
+- **Slice 13, 13 December 2026.** Modals, the tools sheet, the task and Setup panels, the compose sheet, the Settings
+  sheet, the command palette, toasts and the surface windows share one construction. **Scrim.** Every backdrop already
+  read `--scrim` since slice 2; the file editor's backdrop (`.file-editor-modal`, a pre-slice-2 grey) reads it now
+  too (inside a desktop window the editor still has none). **Radius.** Dialogs and panels read `--radius-md` (9 px):
+  the modals (12 px), the tools sheet on a desktop (22), the task and Setup panels (18), the compose sheet (14), the
+  Settings sheet on a desktop (24), the command palette (10), toasts and surface windows and the window snap preview (8),
+  and the file-name dialog in `web/interaction.css` (12). A phone sheet's free corners read `--radius-lg` (16 px): the
+  tools sheet's and the compose sheet's top corners (24 and 16) and the bottom corners of the command palette, which
+  hangs from the top of a phone (14). The compose sheet floats on a desktop, so it takes `--radius-md` there. The task
+  and Setup panels fill a phone below the toolbar and stay square. **Shadows.** Dialogs and panels read
+  `--shadow-modal` (the modals, the tools sheet, the task and Setup panels, the compose sheet, the Settings sheet on a
+  desktop, the command palette, the file-name dialog, and of the Files sheet and the file editor only their shadow:
+  other branches change their order, so nothing else of theirs moved); the inset 1 px ring the palette, the Settings
+  sheet and the Files sheet had stays after the shared shadow. Toasts, windows and the small floating things read
+  `--shadow-float`: the tile close confirmation, the git overflow menu, the "Terminal too small" banner, the size badge,
+  the scrollback search bar, the touch scrolling thumb (with its thin dark ring) and its jump button, the layout editor's
+  drag ghost and the app panel; the window in front (`.surface-window.active`) lifts to `--shadow-modal`, as it had a
+  heavier shadow before. **Headers.** The titles of the tools sheet, the task panel (and the Sessions sheet, which shares
+  its rule), the Setup panel, the modals and the compose sheet read `--type-heading-size` (19 px, from 23 and 16 px; the
+  Settings sheet's already did) with `--weight-strong`; each rule keeps its line height. The task and Setup headers put
+  the close button (with the Board button beside it) in the top corner, as the tools sheet already did; the one-line
+  Sessions, Settings and modal headers keep it centred. The surface window's title bar keeps its 12 px title: it is the
+  window's 34 px drag bar, and a 19 px title would crowd it (a question for the operator). **Paddings.** Container
+  paddings on the 4 px scale read `--space-*` (the modals' header, body and actions 16 px, the palette's host, header
+  and results, the phone tools sheet, the file-name dialog 24 px, the 16 and 8 px parts of the compose sheet, the
+  Settings header and the toast); the values off the scale stay (18 px in the tools sheet, task and Setup panels, 14
+  and 10 px parts, the window title bar), so nothing inside an overlay changes size. **Measured in the page** (CSS
+  pixels, `tests/look-screens.spec.ts` "overlays" scenes, before and after, at 1440x900 and 390x844): every overlay's
+  box, every close button's box and every content area's size are unchanged; the tools sheet's header is 4.5 px lower
+  (45.5 to 41 px, the title's line 25.5 to 21 px) on both sizes, and so are the task panel's and the Setup panel's on a
+  phone (3.5 to 4.5 px), so their content starts that much higher and a little more of it fits; the modal and compose
+  titles grow (18 to 22 px line) inside headers whose height the close button sets, so those headers keep their height;
+  the task panel's close button moves up 36.5 px on a phone, into the header's top corner (the Setup panel's 1.5 px).
+  Close buttons keep their sizes (36, 40 and 44 px icon buttons, the compose sheet's 32 or 44 px, the toast's 28 or 36
+  px, the modals' text button). **No z-index moved** (design open point 4; `web/design-tokens.test.js` pins the overlays
+  this slice touches, the file editor and the Files sheet left out on purpose). **Colours.** The kept entries owned by
+  slice 13 are gone with their literals: the floating bars and the file editor's backdrop (7: the fullscreen exit button
+  and the size badge read a 90 % `color-mix()` of `--surface-1`, the search bar's edges `--border-strong`, its buttons
+  `--surface-2` and focus `--focus`), touch scrolling (3) and the developer debug overlay and panel (5: a `color-mix()`
+  of `--surface-0`, its text `--done`, its close button `--error` with `--surface-0` ink). A shadow made only of black is
+  no longer recognised by shape: every one left is listed, and seven are, under a new owner "open": the buttons' lift
+  (`.btn`, its hover and press), the tile groups and the bars docked to an edge (the extra keys over the phone keyboard
+  and the phone's bottom action bar, whose upward shadow `--shadow-float` cannot draw). They are not overlays, so the
+  plan's pair does not name them; that question went back to the operator. `#000` in a mask image stays (it is opacity,
+  never painted). No motion was added; the toast's entry, the window snap preview's and every other transition stay.
+  `tests/look-screens.spec.ts` gained the "overlays" scenes (the overlays picture with a toast, the palette and the
+  Settings window, the Help dialog D8, the phone Setup panel P5 and Settings sheet P6, a toast, the Settings window and
+  the Help dialog at 200 percent, and the box files), and every picture hides the detail of a palette row that names a
+  place (a session's folder, a file's folder).
+
 ## What needs the owner
 
 | Decision | Recommendation in the design | Blocks |

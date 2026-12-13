@@ -65,12 +65,12 @@
   width: min(440px, calc(100vw - 32px));
   max-height: calc(100dvh - 32px);
   overflow: auto;
-  padding: 24px;
+  padding: var(--space-6);
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: var(--radius-md);
   background: var(--surface-1);
   color: var(--text);
-  box-shadow: 0 20px 70px #0008;
+  box-shadow: var(--shadow-modal);
 }
 
 .file-name-dialog::backdrop {
