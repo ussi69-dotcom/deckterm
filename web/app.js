@@ -6993,7 +6993,71 @@ class TerminalManager {
     // disposed xterm throws inside its render service.
     if (terminalState.disposed) return null;
     terminalState.fitAddon.fit();
-    return this.normalizeTerminalGeometry(terminalState);
+    const geometry = this.normalizeTerminalGeometry(terminalState);
+    this.keepViewFollowing(terminalState);
+    return geometry;
+  }
+
+  // Remembers whether the terminal's view follows its output (the rule and
+  // why it is needed: web/view-follow.js). The listener is added after
+  // terminal.open(), so it runs after xterm.js's own scroll handler has
+  // moved the view. Returns the record kept on the terminal as viewFollow.
+  trackViewFollowing(terminal, element) {
+    const helpers = window.ViewFollow;
+    const follow = {
+      following: true,
+      fittedSize: null,
+      settling: false,
+      settleFrame: 0,
+      cleanup: null,
+    };
+    const box = element?.querySelector?.(".xterm-viewport");
+    if (!helpers || !box) return follow;
+    const onScroll = () => {
+      follow.following = helpers.followingAfterMove({
+        following: follow.following,
+        atBottom: helpers.isViewAtBottom(terminal.buffer?.active),
+        size: helpers.readBoxSize(box),
+        fittedSize: follow.fittedSize,
+        settling: follow.settling,
+      });
+    };
+    box.addEventListener("scroll", onScroll, { passive: true });
+    follow.cleanup = () => {
+      box.removeEventListener("scroll", onScroll);
+      if (follow.settleFrame) cancelAnimationFrame(follow.settleFrame);
+      follow.settleFrame = 0;
+    };
+    return follow;
+  }
+
+  // After every fit: a view that followed the output before the size change
+  // goes back to the bottom, now and once more in the next frame (the
+  // browser can still move the scroll position for the new size until
+  // then). A view the person scrolled up stays where it is.
+  keepViewFollowing(terminalState) {
+    const helpers = window.ViewFollow;
+    const follow = terminalState?.viewFollow;
+    const terminal = terminalState?.terminal;
+    if (!helpers || !follow || !terminal) return;
+    const returnIfFollowing = () => {
+      const atBottom = helpers.isViewAtBottom(terminal.buffer?.active);
+      if (helpers.shouldReturnToBottom({ following: follow.following, atBottom })) {
+        terminal.scrollToBottom();
+      }
+    };
+    follow.fittedSize = helpers.readBoxSize(
+      this.getTerminalViewport(terminalState),
+    );
+    follow.settling = true;
+    returnIfFollowing();
+    if (follow.settleFrame) cancelAnimationFrame(follow.settleFrame);
+    follow.settleFrame = requestAnimationFrame(() => {
+      follow.settleFrame = 0;
+      follow.settling = false;
+      if (terminalState.disposed) return;
+      returnIfFollowing();
+    });
   }
 
   fitTerminal(id) {
@@ -17359,6 +17423,7 @@ class TerminalManager {
 
     const terminal = this.createXtermInstance(id);
     terminal.open(element);
+    const viewFollow = this.trackViewFollowing(terminal, element);
     const activationCleanup = this.bindTerminalActivation(id, element);
     const selectionEdgeCleanup =
       window.TerminalSelection?.attachSelectionEdgeAutoScroll?.(
@@ -17500,6 +17565,7 @@ class TerminalManager {
       touchScroll,
       activationCleanup,
       selectionEdgeCleanup,
+      viewFollow,
       inputState,
       hasConnected: false, // Track if WebSocket has ever successfully connected
       isReconnection,
@@ -19522,6 +19588,7 @@ class TerminalManager {
 
       const terminal = this.createXtermInstance(id);
       terminal.open(element);
+      const viewFollow = this.trackViewFollowing(terminal, element);
       const activationCleanup = this.bindTerminalActivation(id, element);
       const selectionEdgeCleanup =
         window.TerminalSelection?.attachSelectionEdgeAutoScroll?.(
@@ -19655,6 +19722,7 @@ class TerminalManager {
         touchScroll,
         activationCleanup,
         selectionEdgeCleanup,
+        viewFollow,
         inputState,
         awaitingReconnectReady: false,
         connectionStatus: "connecting",
@@ -20289,6 +20357,7 @@ class TerminalManager {
     t.touchScroll?.cleanup();
     t.activationCleanup?.();
     t.selectionEdgeCleanup?.();
+    t.viewFollow?.cleanup?.();
     if (t.resizeObserver) t.resizeObserver.disconnect();
     if (t.resizeTimer) clearTimeout(t.resizeTimer);
     if (t.dimensionTimer) clearTimeout(t.dimensionTimer);
