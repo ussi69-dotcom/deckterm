@@ -20201,6 +20201,13 @@ class TerminalManager {
     const active = this.terminals.get(this.activeId);
     if (active)
       setTimeout(() => {
+        // On a phone a tile's size is set in pixels from the container, so
+        // it keeps its old size when fullscreen grows or shrinks the
+        // container. Size the tiles again first, as a terminal switch does;
+        // the fit below then measures the new size and tells the server.
+        this.tileManager?.normalizeWorkspaceTiles(
+          this.tileManager.activeWorkspaceId,
+        );
         this.fitTerminalState(active);
         this.syncTerminalSize(this.activeId);
       }, 100);
