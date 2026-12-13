@@ -70,7 +70,14 @@ The checks, in this order (the first that fails decides):
 
 1. **Replay.** Output replayed after a reconnect is old output: dropped, silently. The page marks a terminal at the
    server's `replay-start` and clears the mark at `ready` through the callback of an empty `terminal.write`, which
-   xterm.js runs only after everything written before it (the replay) has been parsed.
+   xterm.js runs only after everything written before it (the replay) has been parsed. Each replay gets a number on
+   the terminal's record (`beginReplay` / `endReplay`, round 3): a callback clears the mark only when no newer
+   replay started meanwhile.
+   *Limit (review point 4, accepted as it is):* a replay that ends inside an OSC 52 sequence can be completed by live
+   output after the mark is down. The end of that sequence is then printed now by the program the person is looking
+   at, so it is a copy by that program under every other rule here (the terminal in view, the size, one a second,
+   the notice); that program could print the whole sequence now anyway, and xterm.js has no public call to cancel a
+   sequence in flight.
 2. **Read request.** Any `?` in the text part (base64 never has one) makes it a read request. It is never answered,
    whatever the setting: the module returns no text for it, and app.js has no code that answers. tmux is told not to
    answer either, by what the running tmux can do (section 6): `get-clipboard off` with `set-clipboard on` where
@@ -87,12 +94,16 @@ The checks, in this order (the first that fails decides):
    dropped, silently. Every selection name goes to the one clipboard the page has.
 6. **Size.** At most **200 KB (204,800 bytes) of decoded text**: the cap DeckTerm's clipboard history already keeps
    per entry. It holds thousands of lines (a copy from a tmux inside a terminal is far smaller), and it stops a
-   program from pushing megabytes into the clipboard or making the page decode them: a text longer than the base64 of
-   200 KB is refused by its length, before anything is decoded. (tmux itself forwards at most its `input-buffer-size`,
+   program from pushing megabytes into the clipboard or making the page decode them: the decoded size is computed
+   from the base64 length and its padding, and a copy over the bound is refused before anything is decoded (round 3:
+   273,068 characters without padding are 204,801 bytes and are refused undecoded); the decoded bytes are checked
+   again after decoding. (tmux itself forwards at most its `input-buffer-size`,
    1 MiB by default.) The old offer to download an oversized copy as a file is gone: it handed the program's text to
    the person as a file.
 7. **Empty.** An empty text is dropped: a program cannot clear the clipboard.
-8. **Rate.** At most one taken copy a second per terminal; a dropped copy does not move the second on.
+8. **Rate.** At most one taken copy a second per terminal; a dropped copy does not move the second on. Checked right
+   after the size, before decoding (round 3), so a flood of large copies inside the closed second costs no decoding;
+   the empty and the malformed checks (5 and 7) therefore come after it in the code.
 
 ### Notices (through the toast service)
 
@@ -141,7 +152,10 @@ from the same verdict exactly as before).
 - `createAgentResumeRecorder(writer)` (`backend/services/agent-resume-writes.ts`): `output(events)` hands the agent
   starts of a read to the existing writer (one write at a time, the newest only) and only notes a done marker;
   `agentEnded(name)` is the gate's verdict and becomes an `ended` write, unless an agent start came after the last
-  done marker (that newer agent's record stays) or the recorded agent has another name.
+  done marker of that agent (that newer agent's record stays) or the recorded agent has another name. The recorder
+  remembers, per agent, how many starts it had seen when that agent's done marker arrived (round 3): a done marker for
+  agent B changes nothing about agent A, so a late verdict about an earlier end of A cannot clear the record of A
+  started again.
 - In `server.ts` every agent-done marker of a session's primary terminal goes to the gate (before, only while a task
   runner bridge was set; it always is in a running server), and the gate's `forward` calls the bridge as before and
   then `term.agentResumeRecorder.agentEnded(name)`.
@@ -222,7 +236,12 @@ if-shell -F '#{==:#{get-clipboard},off}' 'set-option -s set-clipboard on'
 
 `if-shell -F` reads a tmux format and runs no shell; on a tmux without the option `#{get-clipboard}` is empty, so
 `set-clipboard` stays `external`. Safe by default: `on` only when this tmux reports `get-clipboard off`. No version
-number is parsed anywhere.
+number is parsed anywhere. These three come first in the sequence (round 3): tmux ends a sequence at the first command
+that fails, so none of the other options can keep them from running. Both paths read the exit code:
+`ensureServerOptions` logs one error line until the options are next applied and still creates the terminal (a server
+DeckTerm started itself has tmux's own `set-clipboard external`); a start-up application that got no answer or a
+refusal is tried again in the background every 30 s, at most 10 times, and stops once it, or a terminal's creation,
+applied the options (`retryServerOptions`), with one log line at the end.
 
 **Saying what is lost.** `askTmuxClipboardRefusal` (`backend/tmux-version.ts`) asks the tmux program, never
 DeckTerm's own server: a throwaway server on a private socket in a new temporary folder runs `start-server ;

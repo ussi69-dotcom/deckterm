@@ -85,37 +85,45 @@ export function queueAgentResumeEvents(
  *
  * - output(): the agent starts of a read go to the writer (the last one, as
  *   queueAgentResumeEvents takes it). A done in the output changes nothing
- *   here: the caller hands it to the agent-done gate.
+ *   here beyond a note: the caller hands it to the agent-done gate. The note
+ *   (review point 3) is per agent: how many starts had been seen when that
+ *   agent's done marker arrived. A done marker for agent B leaves agent A's
+ *   note alone.
  * - agentEnded(): the gate's verdict that this agent's process has ended.
- *   It becomes an "ended" write, unless an agent start came after the last
- *   done marker (that newer start's record stays) or the last start named
- *   another agent (a done marker for an agent that is not the recorded one
- *   clears nothing). The write itself clears only a record that names this
- *   agent (clearAgentSessionOf), which also covers a recorder that knows no
- *   start yet after a restart of the server.
+ *   It becomes an "ended" write only when no start came after this agent's
+ *   last done marker (a newer start's record stays, also when the verdict
+ *   about an earlier end arrives late) and the last start named this agent
+ *   (a done marker for an agent that is not the recorded one clears nothing).
+ *   The write itself clears only a record that names this agent
+ *   (clearAgentSessionOf), which also covers a recorder that knows no start
+ *   yet after a restart of the server.
  */
 export function createAgentResumeRecorder(writer: AgentResumeWriter): {
   output(events: ShellIntegrationEvent[]): void;
   agentEnded(agentName: AgentName): void;
 } {
   let lastStartedAgent: AgentName | null = null;
-  let startSinceDone = false;
+  let startsSeen = 0;
+  const startsSeenAtDone = new Map<AgentName, number>();
   return {
     output(events) {
       const starts: ShellIntegrationEvent[] = [];
       for (const event of events) {
         if (event.type === "agent-start") {
           lastStartedAgent = event.agentName;
-          startSinceDone = true;
+          startsSeen += 1;
           starts.push(event);
         } else if (event.type === "agent-done") {
-          startSinceDone = false;
+          startsSeenAtDone.set(event.agentName, startsSeen);
         }
       }
       queueAgentResumeEvents(writer, starts);
     },
     agentEnded(agentName) {
-      if (startSinceDone) return;
+      // No done marker of this agent seen (a recorder that knows nothing yet
+      // after a restart): it counts as one seen now.
+      const atDone = startsSeenAtDone.get(agentName) ?? startsSeen;
+      if (startsSeen !== atDone) return;
       if (lastStartedAgent !== null && lastStartedAgent !== agentName) return;
       writer.push({ type: "ended", agentName });
     },

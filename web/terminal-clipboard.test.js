@@ -16,6 +16,8 @@ import {
   cleanTerminalLabel,
   createTerminalCopyGate,
   pendingNotice,
+  beginReplay,
+  endReplay,
 } from "./terminal-clipboard";
 import { SETTINGS_SCHEMA, defaultsOf } from "./settings-schema";
 import FeatureGuide from "./feature-guide";
@@ -296,6 +298,79 @@ test("Help's What's what has one plain line for copies from programs", () => {
   );
 });
 
+// Review point 7 (round 3): nothing is decoded before the size rule and the
+// one-a-second rule have spoken. The decoder is counted through atob, which
+// the module's base64 decoding goes through.
+function countAtob(fn) {
+  const real = globalThis.atob;
+  let calls = 0;
+  globalThis.atob = (value) => {
+    calls += 1;
+    return real(value);
+  };
+  try {
+    fn();
+  } finally {
+    globalThis.atob = real;
+  }
+  return calls;
+}
+
+test("the decoded size comes from the length and the padding: 273,068 characters without padding (204,801 bytes) are refused undecoded", () => {
+  const { gate, copy } = gateAt();
+  const exact = "QUFB".repeat(68_267); // 273,068 characters, decodes to 204,801 bytes
+  expect(exact.length).toBe(273_068);
+  let decision;
+  const calls = countAtob(() => {
+    decision = copy("c;" + exact);
+  });
+  expect(decision.reason).toBe("too_large");
+  expect(calls).toBe(0);
+  // Padding counts: 204,800 bytes are 273,068 characters ending in one "=",
+  // and are taken.
+  const atBound = Buffer.alloc(TERMINAL_COPY_MAX_BYTES, 0x61).toString("base64");
+  expect(atBound.length).toBe(273_068);
+  expect(atBound.endsWith("=")).toBe(true);
+  expect(gateAt().copy("c;" + atBound).action).toBe("write");
+  const oneByteOver = Buffer.alloc(TERMINAL_COPY_MAX_BYTES + 1, 0x61).toString("base64");
+  expect(countAtob(() => expect(gateAt().copy("c;" + oneByteOver).reason).toBe("too_large"))).toBe(0);
+  expect(gate.counts().too_large).toBe(1);
+});
+
+test("inside the closed second, copies are refused before anything is decoded", () => {
+  const { gate, copy, advance } = gateAt();
+  expect(copy(osc52("first")).action).toBe("write");
+  const large = "c;" + Buffer.alloc(150_000, 0x62).toString("base64");
+  const calls = countAtob(() => {
+    for (let i = 0; i < 5; i++) {
+      advance(100);
+      expect(copy(large).reason).toBe("rate");
+    }
+  });
+  expect(calls).toBe(0);
+  expect(gate.counts()).toMatchObject({ taken: 1, rate: 5 });
+  advance(1_000);
+  expect(copy(large).action).toBe("write");
+});
+
+test("a replay's end clears only its own mark: a second replay that started meanwhile stays marked", () => {
+  const record = {};
+  const first = beginReplay(record);
+  expect(record.clipboardReplaying).toBe(true);
+  // "ready" of replay 1 queued its callback; replay 2 starts before it runs.
+  const second = beginReplay(record);
+  expect(second).not.toBe(first);
+  endReplay(record, first);
+  expect(record.clipboardReplaying).toBe(true);
+  // While the mark is up, a copy in the output is dropped as replay.
+  expect(gateAt().copy(osc52("old"), { replaying: record.clipboardReplaying }).reason).toBe("replay");
+  endReplay(record, second);
+  expect(record.clipboardReplaying).toBe(false);
+  // A late callback of an old replay never raises or lowers anything again.
+  endReplay(record, first);
+  expect(record.clipboardReplaying).toBe(false);
+});
+
 test("app.js hands every OSC 52 sequence, with the terminal it came from, to the copy rules and answers nothing", () => {
   // The handler registered on each terminal: it passes the terminal id and
   // reports the sequence handled, so xterm.js does nothing else with it.
@@ -307,10 +382,13 @@ test("app.js hands every OSC 52 sequence, with the terminal it came from, to the
   expect(appSource.match(/registerOscHandler\(52/g)?.length).toBe(1);
   // The old unguarded path is gone.
   expect(appSource.includes("handleOsc52(")).toBe(false);
-  // A reconnect replay is marked until xterm.js has parsed it.
-  expect(appSource.includes("t.clipboardReplaying = true;")).toBe(true);
+  // A reconnect replay is marked until xterm.js has parsed it, by number
+  // (review point 2): the end of a replay clears only its own mark.
+  expect(appSource.includes("window.TerminalClipboard?.beginReplay(t);")).toBe(true);
   expect(
-    /write\("", \(\) => \{\s*t\.clipboardReplaying = false;/.test(appSource),
+    /const replay = t\.clipboardReplaySeq;[\s\S]{0,200}window\.TerminalClipboard\?\.endReplay\(t, replay\)[\s\S]{0,200}t\.terminal\.write\("", end\)/.test(
+      appSource,
+    ),
   ).toBe(true);
   // The setting reaches the clipboard manager.
   expect(

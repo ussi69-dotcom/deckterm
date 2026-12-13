@@ -18370,8 +18370,9 @@ class TerminalManager {
 
     if (message.phase === "replay-start") {
       // Output replayed after a reconnect is old output: an OSC 52 copy in it
-      // is dropped (web/terminal-clipboard.js) until "ready" below.
-      t.clipboardReplaying = true;
+      // is dropped (web/terminal-clipboard.js) until "ready" below. Each
+      // replay is numbered, so an older replay's end cannot clear this one.
+      window.TerminalClipboard?.beginReplay(t);
       t.awaitingReconnectReady = true;
       t.connectionStatus = "reconnecting";
       if (id === this.activeId) {
@@ -18397,13 +18398,15 @@ class TerminalManager {
       if (t.clipboardReplaying) {
         // xterm.js parses written output later; the callback of an empty
         // write runs once everything written before it (the replay) is
-        // parsed, so the flag stays up for all of the replay.
+        // parsed, so the flag stays up for all of the replay. It clears only
+        // this replay's mark: a newer replay that started meanwhile stays
+        // marked until its own "ready".
+        const replay = t.clipboardReplaySeq;
+        const end = () => window.TerminalClipboard?.endReplay(t, replay);
         if (typeof t.terminal?.write === "function") {
-          t.terminal.write("", () => {
-            t.clipboardReplaying = false;
-          });
+          t.terminal.write("", end);
         } else {
-          t.clipboardReplaying = false;
+          end();
         }
       }
       if (id === this.activeId) {

@@ -1,9 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { TmuxTerminalBackend } from "./tmux-terminal-backend";
+import {
+  TMUX_SERVER_OPTION_COMMANDS,
+  TmuxTerminalBackend,
+} from "./tmux-terminal-backend";
 import { askTmuxClipboardRefusal } from "../tmux-version";
 import {
   PROBE_SECRET,
@@ -303,3 +306,145 @@ test.skipIf(!TMUX_AVAILABLE)(
     expect(existsSync(socket)).toBe(false);
   },
 );
+
+// Review point 1 (round 3). tmux stops a command sequence at the first
+// command that fails, so the three clipboard commands come first: nothing
+// before them can keep them from running.
+test("the clipboard commands are the first three of DeckTerm's server option sequence", () => {
+  const commands: string[][] = [[]];
+  for (const arg of TMUX_SERVER_OPTION_COMMANDS) {
+    if (arg === ";") commands.push([]);
+    else commands[commands.length - 1].push(arg);
+  }
+  expect(commands.slice(0, 3)).toEqual([
+    ["set-option", "-sq", "get-clipboard", "off"],
+    ["set-option", "-s", "set-clipboard", "external"],
+    ["if-shell", "-F", "#{==:#{get-clipboard},off}", "set-option -s set-clipboard on"],
+  ]);
+});
+
+// A stand-in tmux on a private PATH: list-sessions answers (a server runs);
+// the option sequence fails its first `fails` times, then succeeds. Every call
+// is logged.
+async function standInTmux(fails: number) {
+  const root = await mkdtemp(join(tmpdir().length > 60 ? "/tmp" : tmpdir(), "dtso-"));
+  roots.push(root);
+  const bin = join(root, "bin");
+  await mkdir(bin, { recursive: true });
+  const log = join(root, "calls");
+  const count = join(root, "count");
+  await Bun.write(
+    join(bin, "tmux"),
+    [
+      "#!/bin/bash",
+      `printf '%s\\n' "$*" >> '${log}'`,
+      'case "$*" in',
+      "  *list-sessions*) exit 0 ;;",
+      "  *set-clipboard*)",
+      `    n=$(cat '${count}' 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > '${count}'`,
+      `    if [ "$n" -le ${fails} ]; then echo "stand-in refusal" >&2; exit 1; fi`,
+      "    exit 0 ;;",
+      "esac",
+      "exit 0",
+      "",
+    ].join("\n"),
+  );
+  await chmod(join(bin, "tmux"), 0o755);
+  const PATH = `${bin}:/usr/bin:/bin`;
+  const backend = new TmuxTerminalBackend({
+    namespace: "t",
+    socketPath: join(root, "tmux", "t.sock"),
+    pipeDir: join(root, "pipes"),
+    shellCommandResolver: async () => ["/bin/sh"],
+    env: { PATH, HOME: root },
+  });
+  const optionCalls = () =>
+    existsSync(log)
+      ? readFileSync(log, "utf8").split("\n").filter((line) => line.includes("set-clipboard")).length
+      : 0;
+  return { backend, PATH, optionCalls };
+}
+
+async function withPath<T>(PATH: string, fn: () => Promise<T>): Promise<T> {
+  const previous = process.env.PATH;
+  process.env.PATH = PATH;
+  try {
+    return await fn();
+  } finally {
+    process.env.PATH = previous;
+  }
+}
+
+function captureConsole() {
+  const lines: string[] = [];
+  const real = { log: console.log, error: console.error };
+  console.log = (...args: unknown[]) => void lines.push(args.join(" "));
+  console.error = (...args: unknown[]) => void lines.push(args.join(" "));
+  return { lines, restore: () => Object.assign(console, real) };
+}
+
+test("a start-up application that failed is tried again in the background and applies the options on the next try, with one line", async () => {
+  const { backend, PATH, optionCalls } = await standInTmux(1);
+  const out = captureConsole();
+  try {
+    await withPath(PATH, async () => {
+      expect(await backend.applyServerOptionsIfRunning()).toBe("failed");
+      expect(await backend.retryServerOptions({ intervalMs: 10, attempts: 10 })).toBe("applied");
+    });
+  } finally {
+    out.restore();
+  }
+  expect(optionCalls()).toBe(2);
+  expect(out.lines.filter((l) => l.includes("server options"))).toHaveLength(1);
+  expect(out.lines.join("\n")).toContain("applied to the running tmux server on try 1");
+});
+
+test("the retry stops after its bound with one line, and stops early once a terminal's creation applied the options", async () => {
+  const stubborn = await standInTmux(1_000);
+  const out = captureConsole();
+  try {
+    await withPath(stubborn.PATH, async () => {
+      expect(await stubborn.backend.retryServerOptions({ intervalMs: 5, attempts: 3 })).toBe("gave_up");
+    });
+  } finally {
+    out.restore();
+  }
+  expect(stubborn.optionCalls()).toBe(3);
+  expect(out.lines.filter((l) => l.includes("server options"))).toHaveLength(1);
+  expect(out.lines.join("\n")).toContain("gave up after 3 tries");
+
+  // A terminal created meanwhile set the options: the retry stops without
+  // asking tmux again.
+  const later = await standInTmux(1);
+  await withPath(later.PATH, async () => {
+    expect(await later.backend.applyServerOptionsIfRunning()).toBe("failed");
+    await (later.backend as any).ensureServerOptions();
+    expect(later.optionCalls()).toBe(2);
+    const quiet = captureConsole();
+    try {
+      expect(await later.backend.retryServerOptions({ intervalMs: 5, attempts: 10 })).toBe("applied_elsewhere");
+    } finally {
+      quiet.restore();
+    }
+  });
+  expect(later.optionCalls()).toBe(2);
+});
+
+test("ensureServerOptions reads the exit code: one error line until it next succeeds, and the terminal is still created", async () => {
+  const { backend, PATH } = await standInTmux(2);
+  const out = captureConsole();
+  try {
+    await withPath(PATH, async () => {
+      await (backend as any).ensureServerOptions();
+      await (backend as any).ensureServerOptions();
+      await (backend as any).ensureServerOptions();
+    });
+  } finally {
+    out.restore();
+  }
+  const errors = out.lines.filter((l) => l.includes("server options"));
+  expect(errors).toHaveLength(1);
+  expect(errors[0]).toContain("exit 1");
+  expect(errors[0]).toContain("still created");
+  expect((backend as any).serverOptionsApplied).toBe(true);
+});

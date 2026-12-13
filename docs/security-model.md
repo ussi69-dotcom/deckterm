@@ -471,7 +471,9 @@ Two effects act on a person's click, or without one, by design:
   default). Each copy shows a notice naming the terminal and the number of characters; a copy
   refused from another terminal shows at most one quiet notice per terminal per minute, and every
   refusal is counted. A program in the terminal in view can still replace the clipboard: copying
-  from a nested tmux or a remote shell depends on it, and the setting turns it off.
+  from a nested tmux or a remote shell depends on it, and the setting turns it off. A replay that ends inside an
+  OSC 52 sequence can be completed by live output after the replay: that is a copy by the
+  program the person is looking at, under every rule above.
 - A program can never read the clipboard: the page answers no OSC 52 read request, and no tmux
   DeckTerm starts answers one with its paste buffer (DeckTerm's own and, under per-user
   isolation, the root helper's): a tmux that has the `get-clipboard` option runs with it off; a
