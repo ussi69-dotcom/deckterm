@@ -102,8 +102,8 @@ its home folder:
 
 ```bash
 cd ~
-curl -fsSLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.2/deckterm-1.0.0-rc.2.tar.gz
-curl -fsSLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.2/SHA256SUMS
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.2/deckterm-1.0.0-rc.2.tar.gz
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.2/SHA256SUMS
 sha256sum -c SHA256SUMS
 tar -xzf deckterm-1.0.0-rc.2.tar.gz
 cd deckterm-1.0.0-rc.2
