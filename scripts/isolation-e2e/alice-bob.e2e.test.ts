@@ -786,7 +786,7 @@ describe("clipboard read under isolation", () => {
         PERSONAS.alice,
         secondId,
         "stty raw -echo; printf '\\033]52;c;?\\007'; r=''; IFS= read -r -t 2 -d \"$(printf '\\007')\" r; stty sane; " +
-          "printf 'READ%sBEGIN[%s]END\\n' ${n} \"$(printf '%s' \"$r\" | od -An -c | tr -d ' \\n')\"",
+          `printf 'READ%sBEGIN[%s]END\\n' ${n} "$(printf '%s' "$r" | od -An -c | tr -d ' \\n')"`,
         { settleMs: 5000 },
       ),
     );
