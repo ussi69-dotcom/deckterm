@@ -16,6 +16,7 @@ release candidate.
 - The installer no longer advises `chmod` on a folder that is not the installing account's (such as `chmod o-w /tmp`); it says to unpack the release, or put the state folder, in a folder only that account can write.
 - The doctor no longer lists the Cloudflare Access values as missing on a server reached through a tunnel or company sign-in.
 - A rollback now ends with "Verified: DeckTerm is back on release ...", on every server.
+- A command the installer suggests (`chmod`, `chown`, `rm`) now quotes a path that holds a space or shell characters, so it can be copied as it is.
 
 ## [1.0.0-rc.2] - 2026-12-13
 

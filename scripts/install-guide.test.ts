@@ -570,3 +570,63 @@ describe("guided mode: the command line around it", () => {
     expect(await empty("x")).toBe(null);
   });
 });
+
+
+describe("guided mode, round 2 of the review", () => {
+  test("the opening lines say that the answers are shown again as one command and that none of them is a secret", async () => {
+    const p = await sandbox();
+    const run = await guide(p, [...WAYS.tunnel.answers, ""]);
+    expect(run.code).toBe(0);
+    expect(run.shown.slice(0, 3)).toEqual([
+      "DeckTerm guided install: a few questions, then the same install as one command and the installer's plan.",
+      "Nothing on this machine changes until you answer yes at the end. Press Enter to take the value in [brackets].",
+      "Your answers are shown again at the end as one command. None of them is a secret, so never paste a password, token or key.",
+    ]);
+  }, SLOW);
+
+  test("a key whose first line alone was typed or pasted: one line says the guide reads on and that Ctrl-D ends it, before it reads on", async () => {
+    const p = await sandbox();
+    const before = snapshot(p);
+    const dashes = "-".repeat(5);
+    const run = await guide(p, ["3", ORIGIN, TENANT, CLIENT, dashes + "BEGIN PRIVATE " + "KEY" + dashes]);
+    expect(run.code).toBe(1);
+    const at = run.shown.indexOf(Inst.GUIDE_PEM_READING);
+    expect(at).toBeGreaterThan(-1);
+    expect(Inst.GUIDE_PEM_READING).toContain("Ctrl-D");
+    // The line comes first; then the guide reads on (a read with no prompt), then it stops.
+    expect(run.shown[at + 1]).toBe("");
+    expect(run.shown.at(-1)).toBe(Inst.GUIDE_KEY_PASTED);
+    expect(snapshot(p)).toEqual(before);
+    nothingRun(p);
+  }, SLOW);
+
+  test("a key pasted at the final question is read to its end the same way, nothing is installed, and what follows it stays unread", async () => {
+    const p = await sandbox();
+    const before = snapshot(p);
+    const dashes = "-".repeat(5);
+    const body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7roundtwo";
+    const run = await guide(p, [...WAYS.tunnel.answers, dashes + "BEGIN PRIVATE " + "KEY" + dashes, body, dashes + "END PRIVATE " + "KEY" + dashes, "y"]);
+    expect(run.code).toBe(1);
+    expect(run.shown).toContain(Inst.GUIDE_PEM_READING);
+    expect(run.shown.at(-1)).toBe(Inst.GUIDE_KEY_PASTED);
+    expect(run.shown.join("\n")).not.toContain(body);
+    expect(run.left).toEqual(["y"]);
+    expect(run.runCalls).toEqual([]);
+    expect(snapshot(p)).toEqual(before);
+    nothingRun(p);
+  }, SLOW);
+
+  test("the line reader keeps a byte-order mark and does not turn bytes that are not UTF-8 into a clean line", async () => {
+    const path = "/home/svc/.deckterm";
+    const stream = (bytes: Uint8Array) => () => new ReadableStream<Uint8Array>({ start(c) { c.enqueue(bytes); c.close(); } });
+    const withMark = new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode(path + "\n")]);
+    const line = await Inst.lineReader(stream(withMark), () => {})("");
+    expect(line).not.toBe(path);
+    expect(line).toBe("﻿" + path);
+    const broken = new Uint8Array([...new TextEncoder().encode("/home/svc/.deck"), 0xff, 0xfe, ...new TextEncoder().encode("term\n")]);
+    const read = await Inst.lineReader(stream(broken), () => {})("");
+    expect(read).not.toBe(path);
+    expect(read).not.toBe("/home/svc/.deckterm");
+    expect(read).toContain("�");
+  });
+});

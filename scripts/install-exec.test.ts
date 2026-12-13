@@ -1936,3 +1936,53 @@ describe("trial of 13 December 2026: the advice for a folder that is not this ac
     }
   });
 });
+
+
+// Round 2 of the review of the guided installer: a path or an account name in
+// a command the advice suggests is one shell word, so a folder named with a
+// space or with $(...) cannot make the copied command do something else. An
+// ordinary path prints exactly as before.
+describe("suggested commands quote a path as one shell word", () => {
+  const odd = ["/home/svc/drop zone", "/home/svc/drop$(id)"];
+  const quoted = (path: string) => "'" + path + "'";
+
+  test("aboveFolderFix: chmod for a folder of this account", () => {
+    for (const dir of odd) {
+      expect(Inst.aboveFolderFix({ dir, why: "can be written by other accounts", mine: true }, "release")).toBe("chmod o-w " + quoted(dir));
+      expect(Inst.aboveFolderFix({ dir, why: "can be written by its group, which is not this account's private group", mine: true }, "state")).toBe("chmod g-w " + quoted(dir));
+    }
+    expect(Inst.aboveFolderFix({ dir: "/home/svc/drop", why: "can be written by other accounts", mine: true }, "release")).toBe("chmod o-w /home/svc/drop");
+  });
+
+  test("sourceRefusal: chmod and chown of an unsafe release file", () => {
+    for (const dir of odd) {
+      const path = dir + "/scripts/install-root.sh";
+      expect(Inst.sourceRefusal("scripts/install-root.sh", { path, why: "can be written by other accounts" }, "svc")).toContain("Fix: chmod o-w " + quoted(path) + ";");
+      expect(Inst.sourceRefusal("scripts/install-root.sh", { path, why: "can be written by its group, which is not this account's private group" }, "svc")).toContain("Fix: chmod g-w " + quoted(path) + ";");
+      expect(Inst.sourceRefusal("scripts/install-root.sh", { path, why: "belongs to another account" }, "svc")).toContain("have root run: chown svc " + quoted(path) + ";");
+    }
+    expect(Inst.sourceRefusal("scripts/install-root.sh", { path: "/srv/rel/scripts/install-root.sh", why: "can be written by other accounts" }, "svc")).toContain(
+      "Fix: chmod o-w /srv/rel/scripts/install-root.sh;",
+    );
+  });
+
+  test("unsafeReleaseTree: the advice for one entry and for the whole release", async () => {
+    const root = await mkdtemp(join(tmpdir(), "quote-"));
+    boxes.push(root);
+    const guard = { uid: process.getuid!(), privateGid: null, trusted: TMP_CHAIN };
+    for (const name of ["rel dir", "rel$(id)x", "plainrel"]) {
+      const top = join(root, name);
+      mkdirSync(join(top, "scripts"), { recursive: true, mode: 0o700 });
+      const loose = join(top, "scripts", "loose file.txt");
+      writeFileSync(loose, "x");
+      chmodSync(loose, 0o666);
+      symlinkSync("/etc/hostname", join(top, "out link"));
+      const found = await Inst.unsafeReleaseTree(top, guard, "svc");
+      const fixes = Object.fromEntries(found.problems.map((p) => [p.path, p.fix]));
+      const word = (path: string) => (/^[A-Za-z0-9_./:=@%+,-]+$/.test(path) ? path : quoted(path));
+      expect([name, fixes[loose]]).toEqual([name, "chmod o-w " + quoted(loose)]);
+      expect([name, fixes[join(top, "out link")]]).toEqual([name, "remove the link: rm " + quoted(join(top, "out link"))]);
+      expect([name, found.fixAll]).toEqual([name, "chmod -R o-w " + word(top)]);
+    }
+  });
+});

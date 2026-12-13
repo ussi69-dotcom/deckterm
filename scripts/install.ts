@@ -734,8 +734,9 @@ export type AboveSubject = "release" | "state" | "home";
  *  for which the caller's own advice stands. The check itself is not here. */
 export function aboveFolderFix(found: UnsafeFolder, subject: AboveSubject, home?: string): string | null {
   if (found.mine) {
-    if (found.why === "can be written by other accounts") return "chmod o-w " + found.dir;
-    if (found.why.startsWith("can be written by its group")) return "chmod g-w " + found.dir;
+    // A path in a command for a person to copy is one shell word (review round 2).
+    if (found.why === "can be written by other accounts") return "chmod o-w " + shellWord(found.dir);
+    if (found.why.startsWith("can be written by its group")) return "chmod g-w " + shellWord(found.dir);
     return null;
   }
   const leave = "; leave " + found.dir + " as it is (it is not this account's folder)";
@@ -888,19 +889,20 @@ export async function unsafeReleaseTree(sourceDir: string, guard: AncestorGuard,
     }
   }
   const all: string[] = [];
-  if (whys.has("belongs to another account")) all.push("sudo chown -R " + user + " " + top);
-  if (whys.has("can be written by other accounts")) all.push("chmod -R o-w " + top);
-  if ([...whys].some((w) => w.startsWith("can be written by its group"))) all.push("chmod -R g-w " + top);
+  if (whys.has("belongs to another account")) all.push("sudo chown -R " + shellWord(user) + " " + shellWord(top));
+  if (whys.has("can be written by other accounts")) all.push("chmod -R o-w " + shellWord(top));
+  if ([...whys].some((w) => w.startsWith("can be written by its group"))) all.push("chmod -R g-w " + shellWord(top));
   out.fixAll = all.length ? all.join(" && ") : null;
   return out;
 }
 
 function releaseFix(path: string, why: string, user: string): string {
-  if (why === "can be written by other accounts") return "chmod o-w " + path;
-  if (why.startsWith("can be written by its group")) return "chmod g-w " + path;
-  if (why === "belongs to another account") return "have root run: chown " + user + " " + path;
-  if (why.startsWith("is a link")) return "remove the link: rm " + path;
-  if (why.startsWith("is not a file")) return "remove it: rm " + path;
+  const word = shellWord(path);
+  if (why === "can be written by other accounts") return "chmod o-w " + word;
+  if (why.startsWith("can be written by its group")) return "chmod g-w " + word;
+  if (why === "belongs to another account") return "have root run: chown " + shellWord(user) + " " + word;
+  if (why.startsWith("is a link")) return "remove the link: rm " + word;
+  if (why.startsWith("is not a file")) return "remove it: rm " + word;
   return "make it readable by this account, or remove it";
 }
 
@@ -970,11 +972,11 @@ export function sourceRefusal(rel: string, problem: { path: string; why: string;
   const role = rel === ROOT_SCRIPT_SOURCE ? "the root step copies it and runs it as root" : "the installer installs it as a systemd unit of the service";
   const fix =
     problem.fix ?? (problem.why === "belongs to another account"
-      ? "use a release this account owns, or have root run: chown " + user + " " + problem.path
+      ? "use a release this account owns, or have root run: chown " + shellWord(user) + " " + shellWord(problem.path)
       : problem.why === "can be written by other accounts"
-        ? "chmod o-w " + problem.path
+        ? "chmod o-w " + shellWord(problem.path)
         : problem.why.startsWith("can be written by its group")
-          ? "chmod g-w " + problem.path
+          ? "chmod g-w " + shellWord(problem.path)
           : "use a release in folders only root and this account can write, with plain files");
   return (
     "the release you install from is not safe: " + problem.path + " " + problem.why + ", and " + rel + " is in it (" + role +
@@ -2925,6 +2927,10 @@ export const GUIDE_THREE_TIMES =
 export const GUIDE_KEY_PASTED =
   "The guide stops: that looks like a key or certificate. The guide takes only the path of a file, never its contents, so it read the rest of the pasted block without keeping it. Nothing was changed. Section 8.3 of docs/install-dedicated-server.md makes the key file; give its path.";
 export const GUIDE_ROOT_STEP_AGAIN = "After the root step, run this again:";
+/** Before the guide reads on after the first line of a pasted key, so that a
+ *  person who typed or pasted only that line does not wait on silence. */
+export const GUIDE_PEM_READING =
+  "That looks like the start of a key or certificate. The guide now reads the rest of what was pasted, without keeping it; if nothing follows, press Ctrl-D to end.";
 
 type GuideWay = "access" | "tunnel" | "entra";
 type GuideValueKey =
@@ -3256,6 +3262,7 @@ export async function runGuide(deps: MainDeps): Promise<number> {
   }
   deps.log("DeckTerm guided install: a few questions, then the same install as one command and the installer's plan.");
   deps.log("Nothing on this machine changes until you answer yes at the end. Press Enter to take the value in [brackets].");
+  deps.log("Your answers are shown again at the end as one command. None of them is a secret, so never paste a password, token or key.");
 
   const s: GuideState = { answers: { way: null, values: {}, isolation: false, withBackup: false }, keepDefaults: true, askAlso: new Set() };
   const answered = new Set<string>();
@@ -3272,6 +3279,22 @@ export async function runGuide(deps: MainDeps): Promise<number> {
     deps.log(GUIDE_THREE_TIMES);
     return 1;
   };
+  // A pasted key or certificate, at any question: read it to its end, so that
+  // no line of it reaches the shell after the guide stops, and keep none of it.
+  // One line first, so that a person who typed or pasted only the first line
+  // knows why nothing happens and how to end it.
+  const pastedKey = async (answer: string): Promise<boolean> => {
+    if (!PEM_BEGIN.test(answer)) return false;
+    if (!PEM_END.test(answer)) {
+      deps.log(GUIDE_PEM_READING);
+      for (let n = 0; n < 500; n++) {
+        const line = await deps.readLine("");
+        if (line === null || PEM_END.test(line)) break;
+      }
+    }
+    deps.log(GUIDE_KEY_PASTED);
+    return true;
+  };
 
   for (;;) {
     const id = guideQuestionIds(s).find((q) => !answered.has(q));
@@ -3284,18 +3307,7 @@ export async function runGuide(deps: MainDeps): Promise<number> {
       return 1;
     }
     const answer = raw.trim();
-    if (PEM_BEGIN.test(answer)) {
-      // A pasted key or certificate: read it to its end, so that no line of it
-      // reaches the shell after the guide stops, and keep none of it.
-      if (!PEM_END.test(answer)) {
-        for (let n = 0; n < 500; n++) {
-          const line = await deps.readLine("");
-          if (line === null || PEM_END.test(line)) break;
-        }
-      }
-      deps.log(GUIDE_KEY_PASTED);
-      return 1;
-    }
+    if (await pastedKey(answer)) return 1;
     const formProblem = /[\x00-\x1f\x7f]/.test(answer) ? GUIDE_CONTROL_CHARACTER : question.take(answer, s, deps.home);
     if (formProblem !== null) {
       if (notAccepted(id, [formProblem])) return stop();
@@ -3388,6 +3400,7 @@ export async function runGuide(deps: MainDeps): Promise<number> {
       deps.log(GUIDE_INPUT_ENDED);
       return 1;
     }
+    if (await pastedKey(raw.trim())) return 1;
     const yes = guideYesNo(raw.trim(), false);
     if (yes === null) {
       if (++tries >= 3) return stop();
@@ -3409,13 +3422,16 @@ export async function runGuide(deps: MainDeps): Promise<number> {
  * confirmation and the guide. It opens the stream only when first asked,
  * keeps what arrived after a line for the next question, gives a last line
  * without a newline once and then null (the end of input). A line comes back
- * as typed, a carriage return before the newline included. Bun's own
+ * as typed, a carriage return before the newline included, and so does a
+ * byte-order mark at the start (a default TextDecoder drops it, and the
+ * --purge confirmation must compare what was sent, review round 2); bytes
+ * that are not UTF-8 become U+FFFD, never a clean line. Bun's own
  * line-by-line reading of stdin gave a last line without a newline again on
  * every later call, so a guide fed by a pipe would never see the end.
  */
 export function lineReader(open: () => ReadableStream<Uint8Array>, write: (text: string) => void): (prompt: string) => Promise<string | null> {
   let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   let buffered = "";
   let ended = false;
   return async (prompt) => {

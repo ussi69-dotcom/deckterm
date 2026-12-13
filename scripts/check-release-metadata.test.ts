@@ -244,3 +244,30 @@ test("download lines: the command reads the install guide and README.md of the f
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+// Round 2 of the review: a continued line is read as the shell reads it (the
+// backslash and the line break go, nothing takes their place), and the archive
+// name counts only as a name of its own, not inside another one.
+
+test("download lines: a version split across a backslash break is seen, and the next line's own spaces stay", () => {
+  const split = "curl -fLO https://github.com/example/deckterm/releases/download/v1.2.3/deckterm-1.2.\\\n4.tar.gz\n";
+  expect(checkReleaseMetadata(pkg("1.2.3"), changelog("## [1.2.3]"), { documents: { README: split } })).toEqual([
+    "README, line 1: a release download line names version 1.2.4, but package.json says 1.2.3; update the line",
+  ]);
+  const indented = "gh attestation verify deckterm-1.2.3.tar.gz \\\n  --source-ref refs/tags/v1.2.4\n";
+  expect(checkReleaseMetadata(pkg("1.2.3"), changelog("## [1.2.3]"), { documents: { README: indented } })).toHaveLength(1);
+  // Two backslashes are one escaped backslash: the line ends there.
+  const escaped = "curl -fLO https://github.com/example/deckterm/releases/download/v1.2.3/deckterm-1.2.3.tar.gz \\\\\n--source-ref refs/tags/v1.2.4\n";
+  expect(checkReleaseMetadata(pkg("1.2.3"), changelog("## [1.2.3]"), { documents: { README: escaped } })).toEqual([]);
+});
+
+test("download lines: the archive name counts only on its own, not inside another name", () => {
+  const check = (line: string) => checkReleaseMetadata(pkg("1.2.3"), changelog("## [1.2.3]"), { documents: { README: line + "\n" } });
+  expect(check("curl -O https://example.org/mydeckterm-9.0.0.tar.gz")).toEqual([]);
+  expect(check("curl -O https://example.org/my_deckterm-9.0.0.tar.gz")).toEqual([]);
+  expect(check("curl -O https://example.org/x-deckterm-9.0.0.tar.gz")).toEqual([]);
+  expect(check("curl -O https://example.org/deckterm-9.0.0.tar.gz")).toHaveLength(1);
+  expect(check("tar -xzf  deckterm-9.0.0.tar.gz")).toHaveLength(1);
+  expect(check("deckterm-9.0.0.tar.gz is the archive")).toHaveLength(1);
+});
