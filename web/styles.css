@@ -791,21 +791,6 @@ body {
   opacity: 0.6;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .tab[data-primary-signal="running"] .tab-signal-badge::before,
-  .tab[data-state="needs-you"] > .tab-attention,
-  .tab-progress::after {
-    animation: none;
-    transition: none;
-  }
-
-  .tab-progress[data-state="indeterminate"]::after {
-    left: 0;
-    width: 100%;
-    opacity: 0.6;
-  }
-}
-
 /* A state that really changed moves once (look slice 15, design 5.2 "Session
    change"): the state shape scales in from 75 percent and its label fades in
    (--dur-quick, --ease-out), and a row that turned Needs you rings once, with
@@ -871,17 +856,6 @@ body {
 
 .tab-attention[data-state-change="b"] {
   animation: state-shape-change-b var(--dur-quick) var(--ease-out);
-}
-
-/* Reduced motion: none of it moves (slice 16 replaces this block). */
-@media (prefers-reduced-motion: reduce) {
-  .agents-row[data-state-changed] .state-shape,
-  .agents-row[data-state-changed] .state-shape.state-needs-you,
-  .agents-row[data-state-changed] .agents-row-word,
-  .tab-attention[data-state-change="a"],
-  .tab-attention[data-state-change="b"] {
-    animation: none;
-  }
 }
 
 /* An agent is present: a neutral badge with the agent's name (amber means
@@ -4442,10 +4416,10 @@ body.fullscreen .needs-you-anchor {
   pointer-events: none;
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  .needs-you-card:not([hidden]) {
-    animation: needs-you-in var(--dur-step) var(--ease-out);
-  }
+/* The card rises 4 px into place when it appears (with reduced motion it
+   appears at once: see REDUCED MOTION, IN ONE PLACE at the end of this sheet). */
+.needs-you-card:not([hidden]) {
+  animation: needs-you-in var(--dur-step) var(--ease-out);
 }
 
 @keyframes needs-you-in {
@@ -6178,12 +6152,6 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .tile {
-    animation: none;
-  }
-}
-
 /* =============================================================================
    CLIPBOARD PANEL
    ============================================================================= */
@@ -6554,14 +6522,6 @@ body.chrome-mobile .toast-dismiss {
   height: 36px;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .toast,
-  .toast.is-moving,
-  .toast.is-leaving {
-    animation: none;
-    transition: none;
-  }
-}
 /* ===== end TOASTS ===== */
 
 /* =============================================================================
@@ -9314,30 +9274,6 @@ body.chrome-mobile .toolbar-brand {
 .surface-window.active {
   border-color: var(--border-hover);
   box-shadow: var(--shadow-modal);
-}
-
-/* Reduced motion for what look slice 14 added: the entries of the dialogs,
-   the command palette, the Setup and Tasks panels and the windows, and the
-   press of the buttons (the name dialogs have their own rule in
-   web/interaction.css). It comes after the rules it stops. Slice 16 replaces
-   it with the one place that handles reduced motion for every component. */
-@media (prefers-reduced-motion: reduce) {
-  .modal,
-  .modal-content,
-  .command-palette,
-  .command-palette-panel,
-  .setup-panel-backdrop,
-  .setup-panel-shell,
-  :where(#task-panel) .task-panel-backdrop,
-  :where(#task-panel) .task-panel-shell,
-  .surface-window {
-    animation: none;
-  }
-
-  .btn,
-  .btn-icon {
-    transition: none;
-  }
 }
 
 .surface-window-titlebar {
@@ -12703,15 +12639,6 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .tile[data-connection-status="connecting"]::after,
-  .tile[data-connection-status="reconnecting"]::after,
-  .tile[data-connection-status="reconnecting"][data-reconnect-fade="a"]::after,
-  .tile[data-connection-status="reconnecting"][data-reconnect-fade="b"]::after {
-    animation-duration: 0s;
-  }
-}
-
 /* ===== end TERMINAL RELIABILITY ===== */
 
 /* =============================================================================
@@ -12816,12 +12743,6 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   right: 5px;
   width: 10px;
   opacity: 1;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .touch-scroll-thumb {
-    transition: none;
-  }
 }
 
 .touch-scroll-latest {
@@ -13287,29 +13208,280 @@ body.chrome-mobile .compose-sheet[data-sheet-resumed] .compose-sheet-backdrop {
   animation: launcher-in var(--dur-step) var(--ease-out);
 }
 
-/* Reduced motion for what look slice 15 added here: nothing slides or fades,
-   and web/sheet-motion.js then finds no leave and hides a sheet at once. It
-   comes after the rules it stops; slice 16 replaces it with the one place
-   that handles reduced motion for every component. */
+/* ===== end PHONE SHEETS AND THE EMPTY WORKSPACE MOVE ===== */
+
+/* =============================================================================
+   REDUCED MOTION, IN ONE PLACE (look slice 16, design 5.4)
+   When the system's "reduce motion" setting is on, every motion in DeckTerm
+   jumps to its final state: the rules below set its duration to 0 s. Nothing
+   is switched off wholesale (no blanket "animation: none"): the connecting
+   chip, for one, starts invisible and only its animation shows it.
+   The list is written twice with the same bodies:
+   - "html.still ...": web/reduced-motion.js sets the class "still" on the
+     root element while the system asks for reduced motion and keeps it in
+     step when the setting changes; the scripts (toasts, phone sheets, the
+     terminal cursor) read the same class;
+   - "@media (prefers-reduced-motion: reduce)" with "html ...": the same list
+     for a page whose script did not run.
+   The "html" in front makes each entry weigh a little more than the rule it
+   stops, wherever that rule is (web/interaction.css loads after this sheet).
+   web/styles-cascade.test.js proves that the two lists are the same, and it
+   fails when an animation or a transition is added anywhere without an entry
+   here. Not stopped, on purpose: the thin countdown bar of a toast that
+   closes by itself (.toast-progress-bar), which shows how long it stays.
+   ============================================================================= */
+
+/* The tab's state shape: the Needs you ring and the scale-in of a real change. */
+html.still .tab[data-state="needs-you"] > .tab-attention,
+html.still .tab-attention[data-state-change="a"],
+html.still .tab-attention[data-state-change="b"] {
+  animation-duration: 0s;
+}
+
+/* An Agents row whose state really changed: its shape, its ring, its label. */
+html.still .agents-row[data-state-changed] .state-shape,
+html.still .agents-row[data-state-changed] .state-shape.state-needs-you,
+html.still .agents-row[data-state-changed] .agents-row-word {
+  animation-duration: 0s;
+}
+
+/* Entering things: dialogs and their backdrop, the command palette, the Setup
+   and Tasks panels, every window, the name dialogs and the "needs you" card. */
+html.still .modal,
+html.still .modal-content,
+html.still .command-palette,
+html.still .command-palette-panel,
+html.still .setup-panel-backdrop,
+html.still .setup-panel-shell,
+html.still :where(#task-panel) .task-panel-backdrop,
+html.still :where(#task-panel) .task-panel-shell,
+html.still .surface-window,
+html.still .file-name-dialog,
+html.still .needs-you-card:not([hidden]) {
+  animation-duration: 0s;
+}
+
+/* The name dialog's backdrop (a rule of its own: a browser that does not
+   know ::backdrop drops only this rule). */
+html.still .file-name-dialog::backdrop {
+  animation-duration: 0s;
+}
+
+/* A new tile. */
+html.still .tile {
+  animation-duration: 0s;
+}
+
+/* A toast that arrives. */
+html.still .toast {
+  animation-duration: 0s;
+}
+
+/* The connecting chip starts invisible and only its animation shows it: it
+   keeps its 0.4 s delay and its forwards fill, then appears at once. */
+html.still .tile[data-connection-status="connecting"]::after,
+html.still .tile[data-connection-status="reconnecting"]::after,
+html.still .tile[data-connection-status="reconnecting"][data-reconnect-fade="a"]::after,
+html.still .tile[data-connection-status="reconnecting"][data-reconnect-fade="b"]::after {
+  animation-duration: 0s;
+}
+
+/* The phone sheets and their scrims, entering and leaving. */
+html.still .tools-sheet-panel,
+html.still .tools-sheet-backdrop,
+html.still .tools-sheet.is-leaving .tools-sheet-panel,
+html.still .tools-sheet.is-leaving .tools-sheet-backdrop,
+html.still :where(#sessions-panel) .task-panel-shell,
+html.still :where(#sessions-panel) .task-panel-backdrop,
+html.still :where(#sessions-panel).is-leaving .task-panel-shell,
+html.still :where(#sessions-panel).is-leaving .task-panel-backdrop,
+html.still .settings-sheet-shell,
+html.still .settings-sheet-backdrop,
+html.still .settings-sheet.is-leaving .settings-sheet-shell,
+html.still .settings-sheet.is-leaving .settings-sheet-backdrop,
+html.still body.chrome-mobile .compose-sheet-panel,
+html.still body.chrome-mobile .compose-sheet-backdrop,
+html.still body.chrome-mobile .compose-sheet.is-leaving .compose-sheet-panel,
+html.still body.chrome-mobile .compose-sheet.is-leaving .compose-sheet-backdrop {
+  animation-duration: 0s;
+}
+
+/* The launcher after the last terminal closed. */
+html.still .workspace-launcher[data-entering]:not([hidden]) {
+  animation-duration: 0s;
+}
+
+/* A press, and the progress line on a tab. */
+html.still .btn,
+html.still .btn-icon,
+html.still .tab-progress::after {
+  transition-duration: 0s;
+}
+
+/* A toast that leaves, and the toasts that glide to a new place. */
+html.still .toast.is-moving,
+html.still .toast.is-leaving {
+  transition-duration: 0s;
+}
+
+/* Motion timed by a number instead of a token: hover colour fades, the four
+   tools-sheet buttons that lift 1 px, the app panel slide, the window snap
+   preview, the dimension overlay fade and the touch scroll handle. */
+html.still .tab,
+html.still .tile,
+html.still .tile-close-container,
+html.still .toolbar-action-btn,
+html.still .tools-sheet-edit-layout,
+html.still .tools-sheet-layout-toggle-btn,
+html.still .tools-sheet-layout-action-btn,
+html.still .tools-sheet-layout-chips,
+html.still .tools-sheet-layout-chip,
+html.still .tools-sheet-btn,
+html.still .mobile-action-btn,
+html.still .ek-btn,
+html.still .fullscreen-exit,
+html.still .clipboard-item,
+html.still .item-copy,
+html.still .git-file,
+html.still .git-commit .btn-primary,
+html.still .app-panel,
+html.still .dimension-overlay,
+html.still .git-file-actions,
+html.still .git-commit-item,
+html.still .git-branch-item,
+html.still .git-stash-item,
+html.still .git-stash-action,
+html.still .surface-window-snap-preview,
+html.still body.ide-mode .ide-activity-item,
+html.still body.ide-mode .ide-sidebar-action,
+html.still .settings-toggle,
+html.still .settings-toggle::before,
+html.still .touch-scroll-thumb {
+  transition-duration: 0s;
+}
+
+/* The terminal area scrolls a tile into view at once. */
+html.still #terminal-container {
+  scroll-behavior: auto;
+}
+
+/* The same list for a page whose script did not run (keep the two lists the
+   same; a test compares them). */
 @media (prefers-reduced-motion: reduce) {
-  .tools-sheet-panel,
-  .tools-sheet-backdrop,
-  .tools-sheet.is-leaving .tools-sheet-panel,
-  .tools-sheet.is-leaving .tools-sheet-backdrop,
-  :where(#sessions-panel) .task-panel-shell,
-  :where(#sessions-panel) .task-panel-backdrop,
-  :where(#sessions-panel).is-leaving .task-panel-shell,
-  :where(#sessions-panel).is-leaving .task-panel-backdrop,
-  .settings-sheet-shell,
-  .settings-sheet-backdrop,
-  .settings-sheet.is-leaving .settings-sheet-shell,
-  .settings-sheet.is-leaving .settings-sheet-backdrop,
-  body.chrome-mobile .compose-sheet-panel,
-  body.chrome-mobile .compose-sheet-backdrop,
-  body.chrome-mobile .compose-sheet.is-leaving .compose-sheet-panel,
-  body.chrome-mobile .compose-sheet.is-leaving .compose-sheet-backdrop,
-  .workspace-launcher[data-entering]:not([hidden]) {
-    animation: none;
+  html .tab[data-state="needs-you"] > .tab-attention,
+  html .tab-attention[data-state-change="a"],
+  html .tab-attention[data-state-change="b"] {
+    animation-duration: 0s;
+  }
+
+  html .agents-row[data-state-changed] .state-shape,
+  html .agents-row[data-state-changed] .state-shape.state-needs-you,
+  html .agents-row[data-state-changed] .agents-row-word {
+    animation-duration: 0s;
+  }
+
+  html .modal,
+  html .modal-content,
+  html .command-palette,
+  html .command-palette-panel,
+  html .setup-panel-backdrop,
+  html .setup-panel-shell,
+  html :where(#task-panel) .task-panel-backdrop,
+  html :where(#task-panel) .task-panel-shell,
+  html .surface-window,
+  html .file-name-dialog,
+  html .needs-you-card:not([hidden]) {
+    animation-duration: 0s;
+  }
+
+  html .file-name-dialog::backdrop {
+    animation-duration: 0s;
+  }
+
+  html .tile {
+    animation-duration: 0s;
+  }
+
+  html .toast {
+    animation-duration: 0s;
+  }
+
+  html .tile[data-connection-status="connecting"]::after,
+  html .tile[data-connection-status="reconnecting"]::after,
+  html .tile[data-connection-status="reconnecting"][data-reconnect-fade="a"]::after,
+  html .tile[data-connection-status="reconnecting"][data-reconnect-fade="b"]::after {
+    animation-duration: 0s;
+  }
+
+  html .tools-sheet-panel,
+  html .tools-sheet-backdrop,
+  html .tools-sheet.is-leaving .tools-sheet-panel,
+  html .tools-sheet.is-leaving .tools-sheet-backdrop,
+  html :where(#sessions-panel) .task-panel-shell,
+  html :where(#sessions-panel) .task-panel-backdrop,
+  html :where(#sessions-panel).is-leaving .task-panel-shell,
+  html :where(#sessions-panel).is-leaving .task-panel-backdrop,
+  html .settings-sheet-shell,
+  html .settings-sheet-backdrop,
+  html .settings-sheet.is-leaving .settings-sheet-shell,
+  html .settings-sheet.is-leaving .settings-sheet-backdrop,
+  html body.chrome-mobile .compose-sheet-panel,
+  html body.chrome-mobile .compose-sheet-backdrop,
+  html body.chrome-mobile .compose-sheet.is-leaving .compose-sheet-panel,
+  html body.chrome-mobile .compose-sheet.is-leaving .compose-sheet-backdrop {
+    animation-duration: 0s;
+  }
+
+  html .workspace-launcher[data-entering]:not([hidden]) {
+    animation-duration: 0s;
+  }
+
+  html .btn,
+  html .btn-icon,
+  html .tab-progress::after {
+    transition-duration: 0s;
+  }
+
+  html .toast.is-moving,
+  html .toast.is-leaving {
+    transition-duration: 0s;
+  }
+
+  html .tab,
+  html .tile,
+  html .tile-close-container,
+  html .toolbar-action-btn,
+  html .tools-sheet-edit-layout,
+  html .tools-sheet-layout-toggle-btn,
+  html .tools-sheet-layout-action-btn,
+  html .tools-sheet-layout-chips,
+  html .tools-sheet-layout-chip,
+  html .tools-sheet-btn,
+  html .mobile-action-btn,
+  html .ek-btn,
+  html .fullscreen-exit,
+  html .clipboard-item,
+  html .item-copy,
+  html .git-file,
+  html .git-commit .btn-primary,
+  html .app-panel,
+  html .dimension-overlay,
+  html .git-file-actions,
+  html .git-commit-item,
+  html .git-branch-item,
+  html .git-stash-item,
+  html .git-stash-action,
+  html .surface-window-snap-preview,
+  html body.ide-mode .ide-activity-item,
+  html body.ide-mode .ide-sidebar-action,
+  html .settings-toggle,
+  html .settings-toggle::before,
+  html .touch-scroll-thumb {
+    transition-duration: 0s;
+  }
+
+  html #terminal-container {
+    scroll-behavior: auto;
   }
 }
-/* ===== end PHONE SHEETS AND THE EMPTY WORKSPACE MOVE ===== */
+/* ===== end REDUCED MOTION, IN ONE PLACE ===== */
