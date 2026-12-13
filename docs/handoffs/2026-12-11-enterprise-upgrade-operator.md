@@ -1,14 +1,14 @@
 ---
 status: active
 updated: 2026-12-13
-next: (1) S12b fix round 1 runs (the clipboard read closed on every tmux and in the root helper); then ONE Codex review of M8b (`770df08`) and S12b together, tree S; (2) the owner's answer to 6ec15df3 (both / prod / wait); (3) then `agent-reports-own-status` (brief ready, start from S12b's tip) and `needs-you-card` (draft); (4) re-take the three proposals before 06:20 UTC (13 Dec), listener deadline 06:15; (5) at the next promotion talk: GitHub's two security switches, the default limits, the doctor on production's settings.
+next: (1) the owner's answers: 6ec15df3, and the promotion question once asked; (2) `agent-reports-own-status` (brief ready, tree from `dev`), then `needs-you-card` (draft), look slice 9; (3) re-take the three proposals before 06:20 UTC, listener deadline 06:15; (4) before a promotion: the checklist below the card.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (13 Dec 2026, 00:58 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `4e1f96f` (production since 12 Dec 11:46 UTC). Phase 2: `dev` code tip `3abce6f` (trees M to Q on 12 Dec, tree R on 13 Dec 00:50 UTC; evidence in the log below the card).
+**Status (13 Dec 2026, 02:20 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `4e1f96f` (production since 12 Dec 11:46 UTC). Phase 2: `dev` code tip `4e4816b` (trees M to Q on 12 Dec, R and S on 13 Dec, S at 02:13 UTC; evidence in the log below the card).
 
 ## Goal in the owner's words (each with its check)
 
@@ -18,8 +18,8 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 | --- | --- |
 | "audit a da navrhy na opravy, refaktory, zrychleni, optimalizace, zlepseni ux a nove funkce", "herdr ... nebo jeste T3 code" | Met by the report. |
 | "minimalne lepsi instalaci na novy server" | On `dev`: one command, also with company sign-in (CI's two clean-machine jobs). Open: a published release. |
-| "dotahnout tu multiuserovost" | M1 to M13 of part (c) are on `dev` (M6 and M11 since 12 Dec night). Left: M8's follow-up (M8b). |
-| "zabezpecovaci vrstvu" | S1 to S12 of part (d) and S11b are on `dev`, each with tests and one Codex review. Left: S12b. |
+| "dotahnout tu multiuserovost" | M1 to M13 of part (c) and M8's follow-up (M8b) are on `dev`. Nothing left of the list. |
+| "zabezpecovaci vrstvu" | S1 to S12 of part (d), S11b and S12b are on `dev`, each with tests and one Codex review. Nothing left of the list. |
 | "ve firme na novem AI serveru ... maturitni a hodny enterprisu" | The pilot bar of part (e) is met on `dev`: limits per person, bounds against runaway output (also under isolation, proven by CI with two real accounts), one restore on a clean machine. |
 | "polish, vic moderni iface, lepsi ux, logo, nejaky motions prvky" | Logo and look slices 2 to 6 on `dev`. Each change goes to him as a picture and lands after his click. |
 | "longterm session co to vypiluje na neco, co byste chteli i vy na serveru" | This operator works the queue below. |
@@ -30,7 +30,7 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 - `main` is production: no push or merge to `main` without his word for that one promotion. Never restart `deckterm.service`. Nothing on R9700 or the company server.
 - No Workflow tool. Agent subagents only, `model` ('opus' or 'haiku'; 'sonnet' is blocked until 14 Jan 2027) and `effort` on every call, each prompt ending "Do not call the advisor tool."
 - Phase 2 without asking: installation, multi-user, security. Branch flow `feature/*` to `dev`, validated on 4174, plan document and tests per larger slice. All else waits for his click.
-- Security code: one Codex review and one re-check per change; `codex-budget status` first (22:02 UTC: 31 % of the week). Codex gets the text only: "do not read the repository".
+- Security code: one Codex review and one re-check per change; `codex-budget status` first (02:15 UTC: 37 % of the week). Codex gets the text only: "do not read the repository".
 - Interface, logo, motion: pictures first; Codex named for design proposals; no paid image generation.
 - The Slack question about the push key is October bookkeeping.
 - While a weekly sweep unit (`systemctl list-units 'op-upkeep-upgrade-deckterm*'`, no `--user`) runs: no e2e suite, no restart of `deckterm-dev.service`. Do not repeat its items.
@@ -45,9 +45,9 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 Audit folder (briefs, reports, Codex outputs, pictures, rulings): `~/.local/state/deckterm-operator/2026-12-11-audit/`.
 
 - Listener: background task, deadline 06:15 UTC (13 Dec; re-take the three before 06:20); restart after every event with `listener.cmd`; it ends at once while an approved proposal is not taken.
-- Build agent `untrusted_s12b` runs fix round 1 since 00:51 UTC (`_brief-untrusted-s12b-fix1.md`; tree `untrusted-s12b`). `deny_m8b` is finished at `770df08` (two fix rounds). Both get ONE Codex review together. No tmux kill commands, by me or agents (memory note `no-tmux-kill-commands`).
-- S12b's finding (a program's clipboard read is answered by tmux; details in its report): dev's tmux server has `get-clipboard off` set by hand since 00:52 UTC, lost if that tmux server restarts before tree S lands.
-- Automatic relaunch (`operator-reload`, opted in): hold until 03:03 UTC (13 Dec) while work runs (`operator-reload hold --name deckterm-operator --hours <N> --why "<reason>"`); `release` when idle.
+- No build agent runs. No tmux kill commands, by me or agents (memory note `no-tmux-kill-commands`).
+- S12b's finding (tmux answered a program's clipboard read): closed on `dev` by the service itself since 02:13 UTC (journal line, `get-clipboard off`). Production's tmux still answers until a promotion or the owner's answer to 6ec15df3.
+- Automatic relaunch (`operator-reload`, opted in): hold until 07:15 UTC (13 Dec) while work runs (`operator-reload hold --name deckterm-operator --hours <N> --why "<reason>"`); `release` when idle.
 - Proposals taken by me (three): `own-look-direction`, `needs-you-card`, `agent-reports-own-status`.
 ## Open owner questions
 
@@ -56,13 +56,13 @@ Open: 6ec15df3 (00:53 UTC: `both` recommended / `prod` / `wait`). On `both` or `
 
 ## Queue
 
-1. M8b and S12b (one Codex review for both) as tree S.
-2. Approved features: `agent-reports-own-status`, `needs-you-card` (picture first); look slice 9.
-3. Security leftovers and older lists: below the card ("Carried items").
+1. Approved features: `agent-reports-own-status`, `needs-you-card` (picture first); look slice 9.
+2. The promotion question (button), with the checklist below the card.
+3. Leftovers and older lists: below the card (the log's "limits" lines, "Queue in full").
 
 ## While waiting
 
-- Ready, not started: `_brief-agent-status-7501.md` (start from S12b's finished branch tip; Codex's real reports: `codex-0.177.1-*osc7501*`). Draft `_brief-needs-you-card.draft.md`: record fresh screens first.
+- Ready, not started: `_brief-agent-status-7501.md` (tree from `dev`; Codex's real reports: `codex-0.177.1-*osc7501*`). Draft `_brief-needs-you-card.draft.md`: record fresh screens first.
 
 ## Command recipes
 
@@ -87,6 +87,16 @@ bun x tsc --noEmit
 Private instance: memory note `private-instance-recipe`.
 
 <!-- recovery-card-end -->
+
+### 13 Dec 2026, 02:20 UTC: tree S landed (M8b: who may use Setup, why a terminal was refused; S12b: a program's clipboard copy and read)
+
+- `dev` ade9489 to 4e4816b by fast-forward, restart 02:12:52 UTC: active, health ok, build `2d2daeafdf03`, 1 session recovered, probes equal before and after. The journal says "applied DeckTerm's server options to the running tmux server", and dev's tmux server shows `get-clipboard off`, `set-clipboard on`. Pushed; `chore/tree-s-check` deleted.
+- What merged: `feature/deny-m8b-followup` (`72faab5`, `770df08`, `ec8948e`, `b5487c3`), `feature/untrusted-s12b-clipboard` (`337b943`, `b1a99e4`), `fix/s12b-recheck` (`0237c78`, `72bc1e3`, `bc8dfd3`).
+- Reviews (all in `rulings-tree-s.md`): the ONE Codex review, eight points: 1, 2, 3, 6, 7 taken, 4 and 8 rejected, 5 to the backlog. Its ONE re-check: 2 closed, no new P1, 1 and 3 still open in a narrower form. S12b had used its three fix rounds, so those two went into a fresh small slice written by me (`fix/s12b-recheck`), each with a test seen to fail first, and that slice's own ONE review found one P2, taken. The advisor read the whole before the landing: nothing blocking in the code.
+- Two things the first full runs found, both test-only: the gate's first run failed on a stale source pin of the sign-in refusal (`oidc-socket-sessions.test.ts` looked for the old literal Response; M8b answers through one helper), and CI's isolation job failed on its new clipboard case because the case never put its number into the printed line (the read had got no answer: the brackets were empty). Both fixed, both runs repeated.
+- Evidence: gate on 4e4816b 67 calls each "0 fail", 4,699 pass, exit 0 (also on 8d425a7); CI run 49053832804 all six jobs success (run 49052018369 failed on the stale pin, 49052419654 on the clipboard case's own defect); with tmux 3.4 first on PATH the touched files pass with their skips; browser probe `s-run.sh` all as designed; general probe and trial start as before; a real-path trial of the resume record on a private instance (`resume-run.sh`): the record stays while the agent runs, survives a forged done marker, goes after the real end, a short run in one write is cleared, and the done of one run with the start of the next in one write keeps the new record.
+- Limits written down, not fixed: (a) review point 4, objected to twice by the reviewer: on the raw backend a replay that ends inside a copy sequence can be completed by live output; the same happens in a page that never lost its connection, and the tmux backend replays a screen capture (design note of the clipboard slice, check 1); (b) a refusal for an untrusted Origin has no machine-readable reason, so the page keeps retrying as before M8b; (c) a refused 401 outside company sign-in keeps "New Terminal" as the main button; (d) when the agent-done gate drops a real end, a stale resume offer can remain; (e) per-user tmux servers under isolation keep their old options until they stop: re-run the root step on a server installed earlier; (f) on a tmux without `get-clipboard` (3.4) a copy made in a tmux nested inside a terminal no longer reaches the browser (start-up warning and a doctor line point to `scripts/build-tmux.sh`): say so before a deploy to such a host.
+- The 00:57 UTC note promised the next message by 03:00 UTC after these two follow-ups: sent at this landing.
 
 ### 13 Dec 2026, 00:58 UTC: tree R landed (look slices 7 and 8, the screen-rule fix)
 
@@ -235,6 +245,8 @@ Trees are under `/home/deploy/deckterm_wt/`. Briefs and reports are in the audit
 - Sign-in (plan 12.9, review R4): one independent look at the integrated result of all sign-in slices on `dev`, and one end-to-end pass of design section 10. Not done yet (noted in the O7 delivery record).
 - After any promotion that carries the paste gate (tree I): paste one image in the live app; the gate changes servers without isolation (production, R9700), where a paste now needs a known, enabled account.
 - Before the first release tag: the attestation flags of `scripts/upgrade.sh` have never run against a real release; try one upgrade with `--require-attestation` on a scratch install right after the first tag.
+- Clipboard (tree S, 13 Dec 2026): after the promotion's restart the journal must say "applied DeckTerm's server options to the running tmux server", and production's tmux (3.8, read with the 3.8 binary on its socket) must show `get-clipboard off` with `set-clipboard on`. That closes question 6ec15df3 for production if he has not answered it. On a host whose tmux has no `get-clipboard` (3.4) a copy made in a tmux nested inside a terminal stops reaching the browser: read the other server's tmux version and tell him before its update.
+- Setup access (tree S): who may change things in Setup now follows the resolved person; an administrator added in Settings, Users gets in, a turned-off owner or administrator does not. Check after the promotion that his own account still opens Setup.
 
 ## The weekly sweep's list O (for me, no click needed)
 
