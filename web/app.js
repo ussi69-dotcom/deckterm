@@ -6616,6 +6616,7 @@ class TerminalManager {
     }
     this.setupLayoutEditor();
     this.setupDesktopTabOverflowScroll();
+    this.setupActiveTabReveal();
     this.syncToolbarOverlayOffset();
 
     // Help modal
@@ -8188,6 +8189,75 @@ class TerminalManager {
       if (decrease) decrease.disabled = this.fontSize <= 8;
       if (increase) increase.disabled = this.fontSize >= 32;
     });
+  }
+
+  // The tab strip follows the active tab. Where the strip scrolls sideways (a
+  // phone shows about one tab; a narrow desktop strip scrolls once two rows
+  // are full) a switch, a new terminal or a closed one could leave the active
+  // tab out of view, and so could the strip getting narrower (on a phone the
+  // agents chip takes room from it the moment an agent needs you). The strip
+  // moves only as far as needed, and only then: a person who scrolled the
+  // strip to look at other tabs is left alone until the next switch or until
+  // a tab is added or removed.
+  //
+  // Where the strip should be scrolled to for the active tab to be in view,
+  // or null when it is in view (or nothing scrolls).
+  activeTabScrollTarget() {
+    const tabs = this.tabs;
+    const tab = tabs?.querySelector(".tab.active");
+    if (!tabs || !tab) return null;
+    if (tabs.scrollWidth <= tabs.clientWidth + 1) return null;
+    const stripBox = tabs.getBoundingClientRect();
+    const tabBox = tab.getBoundingClientRect();
+    const next = this.navigationSurface.getTabStripScrollLeft?.({
+      scrollLeft: tabs.scrollLeft,
+      viewWidth: tabs.clientWidth,
+      contentWidth: tabs.scrollWidth,
+      tabStart:
+        tabBox.left - stripBox.left - tabs.clientLeft + tabs.scrollLeft,
+      tabWidth: tabBox.width,
+    });
+    return Number.isFinite(next) && Math.abs(next - tabs.scrollLeft) >= 1
+      ? next
+      : null;
+  }
+
+  revealActiveTab() {
+    const next = this.activeTabScrollTarget();
+    if (next !== null) this.tabs.scrollLeft = next;
+    this.activeTabInView = true;
+  }
+
+  // Once per frame, after the layout of a new or removed tab has settled.
+  scheduleRevealActiveTab() {
+    if (this.revealActiveTabFrame) return;
+    this.revealActiveTabFrame = requestAnimationFrame(() => {
+      this.revealActiveTabFrame = 0;
+      this.revealActiveTab();
+    });
+  }
+
+  setupActiveTabReveal() {
+    if (!this.tabs || typeof MutationObserver === "undefined") return;
+    new MutationObserver(() => this.scheduleRevealActiveTab()).observe(
+      this.tabs,
+      { childList: true },
+    );
+    // Every move of the strip (the person's, or the reveal's own) notes
+    // whether the active tab is still in view.
+    this.tabs.addEventListener(
+      "scroll",
+      () => {
+        this.activeTabInView = this.activeTabScrollTarget() === null;
+      },
+      { passive: true },
+    );
+    // A strip that changes its width keeps the active tab in view, unless
+    // the person had scrolled it away.
+    if (typeof ResizeObserver === "undefined") return;
+    new ResizeObserver(() => {
+      if (this.activeTabInView !== false) this.scheduleRevealActiveTab();
+    }).observe(this.tabs);
   }
 
   setupDesktopTabOverflowScroll() {
@@ -19716,6 +19786,7 @@ class TerminalManager {
       tab.classList.toggle("active", isActive);
       tab.setAttribute("aria-selected", isActive ? "true" : "false");
     });
+    this.scheduleRevealActiveTab();
     if (this.markAttentionSeen(id)) this.updateTabGroups();
 
     this.updateConnectionStatus(this.getTerminalConnectionStatus(t));

@@ -642,4 +642,105 @@ test.describe("Shell action hierarchy on mobile", () => {
     await expect(page.getByRole("button", { name: "Paste" })).toBeVisible();
     await expect(page.getByRole("button", { name: "More" })).toBeVisible();
   });
+
+  test("keeps the active tab in view in the tab strip", async ({ page }) => {
+    // A phone's tab strip shows about one tab. The active tab must be the one
+    // in view after a new terminal and after a switch.
+    const activeTabInView = () =>
+      page.evaluate(() => {
+        const strip = document.getElementById("terminals-tabs");
+        const tab = strip?.querySelector(".tab.active");
+        if (!strip || !tab) return null;
+        const stripBox = strip.getBoundingClientRect();
+        const tabBox = tab.getBoundingClientRect();
+        const shown =
+          Math.min(tabBox.right, stripBox.right) -
+          Math.max(tabBox.left, stripBox.left);
+        return {
+          scrolls: strip.scrollWidth > strip.clientWidth + 1,
+          // The whole tab, or as much of it as the strip is wide.
+          inView: shown >= Math.min(tabBox.width, stripBox.width) - 1,
+        };
+      });
+
+    const firstId = await page.evaluate(
+      () => (window as any).terminalManager.activeId,
+    );
+    await createTerminal(page);
+    await createTerminal(page);
+    await createTerminal(page);
+    await expect(page.locator("#terminals-tabs .tab")).toHaveCount(4);
+    await expect
+      .poll(activeTabInView, { timeout: 5000 })
+      .toEqual({ scrolls: true, inView: true });
+
+    await page.evaluate(
+      (id) => (window as any).terminalManager.switchTo(id),
+      firstId,
+    );
+    await expect(page.locator("#terminals-tabs .tab").first()).toHaveClass(
+      /active/,
+    );
+    await expect
+      .poll(activeTabInView, { timeout: 5000 })
+      .toEqual({ scrolls: true, inView: true });
+  });
+
+  test("keeps the active tab in view when the strip gets narrower, unless it was scrolled away", async ({
+    page,
+  }) => {
+    // On a phone the agents chip takes room from the tab strip the moment an
+    // agent needs you. Here the strip is made narrower by hand.
+    const stripState = () =>
+      page.evaluate(() => {
+        const strip = document.getElementById("terminals-tabs");
+        const tab = strip?.querySelector(".tab.active");
+        if (!strip || !tab) return null;
+        const stripBox = strip.getBoundingClientRect();
+        const tabBox = tab.getBoundingClientRect();
+        const shown =
+          Math.min(tabBox.right, stripBox.right) -
+          Math.max(tabBox.left, stripBox.left);
+        return {
+          scrolls: strip.scrollWidth > strip.clientWidth + 1,
+          inView: shown >= Math.min(tabBox.width, stripBox.width) - 1,
+          atStart: strip.scrollLeft < 1,
+        };
+      });
+    const narrowStrip = (by: number) =>
+      page.evaluate((by) => {
+        const strip = document.getElementById("terminals-tabs");
+        if (strip) strip.style.maxWidth = `${strip.clientWidth - by}px`;
+      }, by);
+
+    await createTerminal(page);
+    await createTerminal(page);
+    await createTerminal(page);
+    await expect(page.locator("#terminals-tabs .tab")).toHaveCount(4);
+    await expect
+      .poll(stripState, { timeout: 5000 })
+      .toEqual({ scrolls: true, inView: true, atStart: false });
+
+    await narrowStrip(30);
+    await expect
+      .poll(stripState, { timeout: 5000 })
+      .toEqual({ scrolls: true, inView: true, atStart: false });
+
+    // The person scrolls the strip to its start to look at other tabs: a
+    // narrower strip leaves it there.
+    await page.evaluate(() => {
+      const strip = document.getElementById("terminals-tabs");
+      if (strip) strip.scrollLeft = 0;
+    });
+    await expect
+      .poll(stripState, { timeout: 5000 })
+      .toEqual({ scrolls: true, inView: false, atStart: true });
+    await narrowStrip(20);
+    await page.waitForTimeout(400);
+    expect(await stripState()).toEqual({
+      scrolls: true,
+      inView: false,
+      atStart: true,
+    });
+  });
 });

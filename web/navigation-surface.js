@@ -511,6 +511,40 @@ function getDesktopActionDensityTierByWidth(footprintWidths = {}) {
   return order[previousIndex];
 }
 
+// Where a tab strip that scrolls sideways should be scrolled to so that one
+// tab (the active one) is in view. A tab that is wholly in view leaves the
+// strip where it is; otherwise the strip moves the shortest way that shows the
+// whole tab with a small margin, and a tab wider than the strip shows its
+// start. All values are CSS pixels; tabStart is the tab's left edge counted
+// from the start of the strip's content, contentWidth the strip's scrollWidth
+// and viewWidth its clientWidth.
+function getTabStripScrollLeft(options = {}) {
+  const settings = options && typeof options === "object" ? options : {};
+  const number = (value, fallback = 0) => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  };
+  const viewWidth = Math.max(0, number(settings.viewWidth));
+  const contentWidth = Math.max(0, number(settings.contentWidth));
+  const maxScroll = Math.max(0, contentWidth - viewWidth);
+  const clamp = (value) => Math.round(Math.min(maxScroll, Math.max(0, value)));
+  const current = clamp(number(settings.scrollLeft));
+  const tabWidth = Math.max(0, number(settings.tabWidth));
+  if (maxScroll === 0 || tabWidth === 0) return current;
+
+  const tabStart = number(settings.tabStart);
+  const tabEnd = tabStart + tabWidth;
+  if (tabWidth >= viewWidth) return clamp(tabStart);
+  if (tabStart >= current && tabEnd <= current + viewWidth) return current;
+  const margin = Math.min(
+    Math.max(0, number(settings.margin, 8)),
+    (viewWidth - tabWidth) / 2,
+  );
+  return tabStart < current
+    ? clamp(tabStart - margin)
+    : clamp(tabEnd - viewWidth + margin);
+}
+
 function getDesktopTabLayoutByWidth(options = {}) {
   const settings = options && typeof options === "object" ? options : {};
   const availableWidth = Number(settings.availableWidth);
@@ -693,6 +727,7 @@ const NavigationSurfaceModule = {
   getDesktopActionDensityTier,
   getDesktopActionDensityTierByWidth,
   getDesktopTabLayoutByWidth,
+  getTabStripScrollLeft,
   getDesktopCustomizableActionIds,
   getDesktopPrimaryActionIds,
   getDefaultActionLayoutState,
@@ -743,6 +778,7 @@ if (typeof exports !== "undefined") {
   exports.getDesktopActionDensityTierByWidth =
     getDesktopActionDensityTierByWidth;
   exports.getDesktopTabLayoutByWidth = getDesktopTabLayoutByWidth;
+  exports.getTabStripScrollLeft = getTabStripScrollLeft;
   exports.getDesktopCustomizableActionIds = getDesktopCustomizableActionIds;
   exports.getDesktopPrimaryActionIds = getDesktopPrimaryActionIds;
   exports.getDefaultActionLayoutState = getDefaultActionLayoutState;
