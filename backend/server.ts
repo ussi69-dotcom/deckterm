@@ -83,7 +83,10 @@ import {
   validateOidcConfig,
   type OidcConfig,
 } from "./services/oidc-config";
-import { decideSetupAccess } from "./services/setup-access";
+import {
+  decideSetupAccess,
+  type SetupAccessFacts,
+} from "./services/setup-access";
 import {
   browserRequestAllowed,
   configuredBrowserBoundary,
@@ -3664,9 +3667,9 @@ async function requireOnboardingAdmin(
     (data.profile as string | undefined) ||
     null;
 
-  let ownerId: string;
+  let actor: DeckTermActor;
   try {
-    ({ ownerId } = getCurrentUser(c));
+    actor = getCurrentActor(c);
   } catch (err) {
     if (err instanceof UnauthorizedRequestError) {
       const state = await getFoundationState();
@@ -3694,10 +3697,22 @@ async function requireOnboardingAdmin(
   // The decision itself is decideSetupAccess (services/setup-access.ts),
   // the same one GET /api/foundation/status answers as auth.maySetup.
   const state = await getFoundationState();
-  const decision = decideSetupAccess(setupAccessFacts(state, ownerId));
+  const { facts, personId } = setupAccessFacts(state, actor);
+  const decision = decideSetupAccess(facts);
+  // Audit rows name whom the decision was about, as requireRole does: the
+  // resolved person for a decision made on the person (role_admin,
+  // missing_role, user_disabled), the login's own id for one made before
+  // any person was found (the two open modes, bootstrap, an identity
+  // conflict).
+  const auditActorId =
+    decision.reason === "role_admin" ||
+    decision.reason === "missing_role" ||
+    decision.reason === "user_disabled"
+      ? personId
+      : actor.id;
   if (decision.allow) {
     writeAuditEvent(state.db, {
-      actorUserId: ownerId,
+      actorUserId: auditActorId,
       action,
       resourceType: "onboarding",
       resourceId,
@@ -3709,7 +3724,7 @@ async function requireOnboardingAdmin(
   }
 
   writeAuditEvent(state.db, {
-    actorUserId: ownerId,
+    actorUserId: auditActorId,
     action,
     resourceType: "onboarding",
     resourceId,
@@ -3733,7 +3748,9 @@ async function requireOnboardingAdmin(
           ? "DeckTerm bootstrap required"
           : decision.reason === "user_disabled"
             ? "DeckTerm account disabled"
-            : "DeckTerm admin role required",
+            : decision.reason === "identity_conflict"
+              ? "DeckTerm identity resolution conflict"
+              : "DeckTerm admin role required",
       reason: decision.reason,
       resourceType: "onboarding",
       resourceId: resourceId || "*",
@@ -3742,14 +3759,34 @@ async function requireOnboardingAdmin(
 }
 
 // The facts decideSetupAccess needs, read the same way for the gate and for
-// the status answer: the person is looked up by the actor's own id.
-function setupAccessFacts(state: FoundationState, actorId: string) {
-  const user = getFoundationUserById(state.db, actorId);
+// the status answer. The person is the resolved one (resolveCanonicalOwnerId,
+// as every other gate and the status answer's auth.user find it): a person
+// added after the first owner has a person id that is not their login's id.
+// A self-heal collision is a fact of its own, refused (fail closed).
+function setupAccessFacts(
+  state: FoundationState,
+  actor: DeckTermActor,
+): { facts: SetupAccessFacts; personId: string } {
+  let personId = actor.id;
+  let user: FoundationUser | null = null;
+  let identityConflict = false;
+  try {
+    const canonical = resolveCanonicalOwnerId(state, actor);
+    personId = canonical.ownerId;
+    user = canonical.user;
+  } catch (err) {
+    if (!(err instanceof IdentityConflictError)) throw err;
+    identityConflict = true;
+  }
   return {
-    legacyBypass: isFoundationLegacyBypassEnabled(),
-    edgeTunnel: isEdgeProtectedTunnelMode(process.env),
-    bootstrapped: isBootstrapComplete(state),
-    user: user ? { role: user.role, disabled: user.disabled } : null,
+    personId,
+    facts: {
+      legacyBypass: isFoundationLegacyBypassEnabled(),
+      edgeTunnel: isEdgeProtectedTunnelMode(process.env),
+      bootstrapped: isBootstrapComplete(state),
+      identityConflict,
+      user: user ? { role: user.role, disabled: user.disabled } : null,
+    },
   };
 }
 
@@ -7464,7 +7501,7 @@ async function getFoundationStatus(
       // as the onboarding gate (decideSetupAccess), so the page's "Open
       // Setup" button follows the server, also under the legacy bypass or
       // edge-tunnel mode where `user` can be null.
-      maySetup: decideSetupAccess(setupAccessFacts(state, actor.id)).allow,
+      maySetup: decideSetupAccess(setupAccessFacts(state, actor).facts).allow,
       cloudflareAccessRequired: CF_ACCESS_REQUIRED,
       cloudflareAccessTeamConfigured: Boolean(CF_ACCESS_TEAM_NAME),
       cloudflareAccessAudienceConfigured: Boolean(CF_ACCESS_AUD),

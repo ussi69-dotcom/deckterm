@@ -55,6 +55,24 @@ describe("decideSetupAccess", () => {
     }
   });
 
+  test("an identity conflict is refused after bootstrap, whatever the person row says", () => {
+    for (const user of [null, owner, admin]) {
+      expect(
+        decideSetupAccess({
+          legacyBypass: false,
+          edgeTunnel: false,
+          bootstrapped: true,
+          identityConflict: true,
+          user,
+        }),
+      ).toEqual({ allow: false, reason: "identity_conflict" });
+    }
+    // The two open modes let anyone in before any person is looked at.
+    expect(
+      decideSetupAccess({ legacyBypass: true, edgeTunnel: false, bootstrapped: true, identityConflict: true, user: null }),
+    ).toEqual({ allow: true, reason: "legacy_bypass" });
+  });
+
   test("before the first owner exists, nobody may (as the gate answered before)", () => {
     for (const user of [null, owner, member]) {
       expect(

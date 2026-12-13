@@ -13,19 +13,27 @@ export type SetupAccessFacts = {
   edgeTunnel: boolean;
   /** An owner exists. */
   bootstrapped: boolean;
-  /** The caller's DeckTerm person, or null when the login has none. */
+  /** Finding the caller's person hit a self-heal collision
+   *  (IdentityConflictError): refused, as every other gate does. */
+  identityConflict?: boolean;
+  /** The caller's DeckTerm person (the resolved one, see setupAccessFacts in
+   *  server.ts), or null when the login has none. */
   user: { role: string; disabled?: boolean } | null;
 };
 
 export type SetupAccessDecision =
   | { allow: true; reason: "legacy_bypass" | "edge_trusted_tunnel" | "role_admin" }
-  | { allow: false; reason: "bootstrap_required" | "missing_role" | "user_disabled" };
+  | {
+      allow: false;
+      reason: "bootstrap_required" | "identity_conflict" | "missing_role" | "user_disabled";
+    };
 
 export function decideSetupAccess(facts: SetupAccessFacts): SetupAccessDecision {
   // These two modes let anyone in, before any role is looked at.
   if (facts.legacyBypass) return { allow: true, reason: "legacy_bypass" };
   if (facts.edgeTunnel) return { allow: true, reason: "edge_trusted_tunnel" };
   if (!facts.bootstrapped) return { allow: false, reason: "bootstrap_required" };
+  if (facts.identityConflict) return { allow: false, reason: "identity_conflict" };
   const user = facts.user;
   if (!user) return { allow: false, reason: "missing_role" };
   if (user.disabled) return { allow: false, reason: "user_disabled" };
