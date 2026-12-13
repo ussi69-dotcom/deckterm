@@ -565,3 +565,195 @@ test("M8b: a normal answer is unchanged and clears its timer", async () => {
   expect(clock.timers).toHaveLength(1);
   expect(clock.timers[0].cleared).toBe(true);
 });
+
+// Phone walk 2026-12-11, finding 5: after a network drop a terminal that
+// waits for its next try, or has given up, tries again at once when the
+// browser is online again or the page is visible again, and one Retry
+// starts every terminal that has given up. Closes that must never reconnect
+// stay closed.
+import { reconnectNowDecision } from "./reconnect-classify";
+
+test("coming back: a waiting socket tries now, one that gave up starts again, everything else waits", () => {
+  const base = {
+    closedOnPurpose: false,
+    behavior: "auto",
+    socketClosed: true,
+    waitingForTry: false,
+    retryCount: 10,
+    maxRetries: 10,
+  };
+  expect(reconnectNowDecision(base)).toBe("again");
+  expect(reconnectNowDecision({ ...base, waitingForTry: true, retryCount: 5 })).toBe("now");
+  // A try under way, or connected.
+  expect(reconnectNowDecision({ ...base, socketClosed: false })).toBe("none");
+  // Closed on purpose: ended, signed out, refused, taken over.
+  expect(reconnectNowDecision({ ...base, closedOnPurpose: true })).toBe("none");
+  expect(reconnectNowDecision({ ...base, closedOnPurpose: true, waitingForTry: true })).toBe("none");
+  // The person turned automatic reconnect off.
+  expect(reconnectNowDecision({ ...base, behavior: "manual" })).toBe("none");
+  expect(reconnectNowDecision({ ...base, behavior: "prompt", waitingForTry: true })).toBe("none");
+  // Between tries with no timer (the server is being asked why): not ours.
+  expect(reconnectNowDecision({ ...base, retryCount: 4 })).toBe("none");
+});
+
+test("app.js: a socket that gave up starts a new series on reconnectNow", () => {
+  const { rws, Socket, statuses } = openTerminalSocket({ companySignIn: false, authMeStatus: 200 });
+  Socket.made[0].open();
+  rws.retryCount = rws.maxRetries;
+  Socket.made[0].closeWith(1006);
+  expect(statuses.at(-1)).toBe("failed");
+  expect(rws.hasGivenUp()).toBe(true);
+  expect(rws.reconnectNow()).toBe("again");
+  expect(Socket.made).toHaveLength(2);
+  expect(rws.retryCount).toBe(0);
+  expect(rws.hasGivenUp()).toBe(false);
+  rws.close();
+});
+
+test("app.js: a socket waiting for its next try connects now and keeps counting its series", () => {
+  const { rws, Socket } = openTerminalSocket({ companySignIn: false, authMeStatus: 200 });
+  Socket.made[0].open();
+  Socket.made[0].closeWith(1006);
+  expect(rws.reconnectTimer).not.toBe(null);
+  expect(rws.retryCount).toBe(1);
+  expect(rws.reconnectNow()).toBe("now");
+  expect(Socket.made).toHaveLength(2);
+  expect(rws.reconnectTimer).toBe(null);
+  expect(rws.retryCount).toBe(1);
+  // A try is under way now: nothing more to do.
+  expect(rws.reconnectNow()).toBe("none");
+  expect(Socket.made).toHaveLength(2);
+  rws.close();
+});
+
+test("app.js: an ended session, an ended sign-in and a closed terminal never reconnect on reconnectNow", () => {
+  const exited = openTerminalSocket({ companySignIn: false, authMeStatus: 200 });
+  exited.Socket.made[0].open();
+  exited.Socket.made[0].onmessage({ data: JSON.stringify({ type: "exit", code: 0 }) });
+  exited.Socket.made[0].closeWith(1000);
+  expect(exited.rws.reconnectNow()).toBe("none");
+  expect(exited.Socket.made).toHaveLength(1);
+
+  const signedOut = openTerminalSocket({ companySignIn: true, authMeStatus: 401 });
+  signedOut.Socket.made[0].open();
+  signedOut.Socket.made[0].closeWith(4401);
+  expect(signedOut.statuses.at(-1)).toBe("signin_required");
+  expect(signedOut.rws.reconnectNow()).toBe("none");
+  expect(signedOut.Socket.made).toHaveLength(1);
+
+  const closed = openTerminalSocket({ companySignIn: false, authMeStatus: 200 });
+  closed.Socket.made[0].open();
+  closed.rws.close();
+  expect(closed.rws.reconnectNow()).toBe("none");
+  expect(closed.Socket.made).toHaveLength(1);
+});
+
+test("app.js: with automatic reconnect off, reconnectNow leaves the paused socket alone", () => {
+  const { Rws, Socket } = loadReconnectingWebSocket(async () => new Response("{}"));
+  const statuses = [];
+  const rws = new Rws("ws://h/ws/terminals/t1?clientId=c", "t1", {
+    onMessage: () => {},
+    onStatusChange: (status) => statuses.push(status),
+    getReconnectBehavior: () => "manual",
+  });
+  rws.startHeartbeat = () => {};
+  Socket.made[0].open();
+  Socket.made[0].closeWith(1006);
+  expect(statuses.at(-1)).toBe("reconnect_manual");
+  expect(rws.reconnectNow()).toBe("none");
+  expect(Socket.made).toHaveLength(1);
+  rws.close();
+});
+
+test("app.js: a refused socket stays refused on reconnectNow", async () => {
+  const run = failedSeries({
+    checkStatus: 403,
+    checkBody: { error: "DeckTerm capability denied", reason: "foreign_person_terminal", resourceType: "terminal" },
+  });
+  await failConnects(run.Socket, 3);
+  expect(run.statuses.at(-1)).toBe("refused");
+  const sockets = run.Socket.made.length;
+  expect(run.rws.hasGivenUp()).toBe(false);
+  expect(run.rws.reconnectNow()).toBe("none");
+  expect(run.Socket.made.length).toBe(sockets);
+  run.rws.close();
+});
+
+// The page side (TerminalManager in app.js): the "online" event, the page
+// coming back into view and the overlay's Retry.
+const APP_SOURCE = readFileSync(join(import.meta.dir, "app.js"), "utf8");
+
+function appMethodSource(name) {
+  const start = APP_SOURCE.search(new RegExp("\\n  (async )?" + name + "\\("));
+  if (start < 0) throw new Error("no method " + name);
+  const open = APP_SOURCE.indexOf(") {\n", start) + 2;
+  let depth = 0;
+  for (let i = open; i < APP_SOURCE.length; i++) {
+    if (APP_SOURCE[i] === "{") depth++;
+    else if (APP_SOURCE[i] === "}") {
+      depth--;
+      if (depth === 0) return APP_SOURCE.slice(start + 1, i + 1);
+    }
+  }
+  throw new Error("unbalanced " + name);
+}
+
+function loadTerminalManagerReconnect({ online = true } = {}) {
+  const listeners = { window: {}, document: {} };
+  const fakeWindow = {
+    addEventListener: (type, fn) => (listeners.window[type] ||= []).push(fn),
+  };
+  const fakeDocument = {
+    visibilityState: "visible",
+    addEventListener: (type, fn) => (listeners.document[type] ||= []).push(fn),
+  };
+  const fakeNavigator = { onLine: online };
+  const names = ["retryConnection", "setupReconnectOnReturn", "reconnectWaitingTerminals"];
+  const body = "return ({\n" + names.map(appMethodSource).join(",\n") + "\n});";
+  const manager = new Function("window", "document", "navigator", body)(
+    fakeWindow,
+    fakeDocument,
+    fakeNavigator,
+  );
+  const calls = [];
+  const socket = (id, { gaveUp = false } = {}) => ({
+    hasGivenUp: () => gaveUp,
+    retry: () => calls.push(`retry:${id}`),
+    reconnectNow: () => calls.push(`now:${id}`),
+  });
+  manager.terminals = new Map([
+    ["a", { ws: socket("a", { gaveUp: true }) }],
+    ["b", { ws: socket("b", { gaveUp: true }) }],
+    ["c", { ws: socket("c") }],
+    ["d", { ws: socket("d", { gaveUp: true }), disposed: true }],
+  ]);
+  const fire = (target, type) => (listeners[target][type] || []).forEach((fn) => fn());
+  return { manager, calls, fire, fakeDocument, fakeNavigator };
+}
+
+test("app.js: the browser online again, or the page visible again, asks every terminal to try now", () => {
+  const page = loadTerminalManagerReconnect();
+  page.manager.setupReconnectOnReturn();
+  page.fire("window", "online");
+  expect(page.calls).toEqual(["now:a", "now:b", "now:c"]);
+
+  page.calls.length = 0;
+  page.fakeDocument.visibilityState = "hidden";
+  page.fire("document", "visibilitychange");
+  expect(page.calls).toEqual([]);
+  page.fakeDocument.visibilityState = "visible";
+  page.fire("document", "visibilitychange");
+  expect(page.calls).toEqual(["now:a", "now:b", "now:c"]);
+
+  // Still offline: the page waits for the "online" event.
+  page.calls.length = 0;
+  page.fakeNavigator.onLine = false;
+  page.fire("document", "visibilitychange");
+  expect(page.calls).toEqual([]);
+});
+
+test("app.js: one Retry reconnects the terminal in view and every other terminal that gave up", () => {
+  const page = loadTerminalManagerReconnect();
+  page.manager.retryConnection("a");
+  expect(page.calls).toEqual(["retry:a", "retry:b"]);
+});

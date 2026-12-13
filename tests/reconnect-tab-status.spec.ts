@@ -633,4 +633,52 @@ test.describe("Terminal Tab Status on Reconnection", () => {
     expect(result.secondReadyState).toBe(1);
     expect(result.secondCloseCount).toBe(0);
   });
+
+  test("after a network drop every terminal that gave up reconnects when the browser is online again, and one Retry reconnects them all", async ({
+    page,
+    context,
+  }) => {
+    test.setTimeout(60000);
+    await resetAppState(page, APP_URL);
+    await waitForTerminal(page);
+    await page.evaluate(() => {
+      // @ts-ignore
+      return window.terminalManager.createTerminal();
+    });
+    const sockets = () =>
+      page.evaluate(() =>
+        // @ts-ignore
+        [...window.terminalManager.terminals.values()].map(
+          (t: any) => t.ws?.ws?.readyState ?? null,
+        ),
+      );
+    await expect.poll(sockets).toEqual([1, 1]);
+    // Every try used up (a real drop gets there after about 3 minutes).
+    const giveUpAll = () =>
+      page.evaluate(() => {
+        // @ts-ignore
+        for (const t of window.terminalManager.terminals.values()) {
+          t.ws.retryCount = t.ws.maxRetries;
+          t.ws.ws?.close();
+        }
+      });
+
+    await context.setOffline(true);
+    await giveUpAll();
+    await expect(
+      page.locator(".tile.active .overlay-message", {
+        hasText: "Connection lost",
+      }),
+    ).toBeVisible();
+    await context.setOffline(false);
+    await expect.poll(sockets, { timeout: 10000 }).toEqual([1, 1]);
+
+    await giveUpAll();
+    const retry = page.locator(
+      '.tile.active .overlay-actions [data-overlay-action="retry"]',
+    );
+    await expect(retry).toBeVisible();
+    await retry.click();
+    await expect.poll(sockets, { timeout: 10000 }).toEqual([1, 1]);
+  });
 });

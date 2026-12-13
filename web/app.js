@@ -1188,6 +1188,36 @@ class ReconnectingWebSocket {
     this.connect();
   }
 
+  // "now", "again" or "none": what reconnectNow() does for this socket
+  // (reconnect-classify.js, reconnectNowDecision).
+  reconnectNowDecision() {
+    return (
+      window.ReconnectClassify?.reconnectNowDecision?.({
+        closedOnPurpose: this.intentionallyClosed,
+        behavior: this.callbacks.getReconnectBehavior?.() || "auto",
+        socketClosed: !this.ws || this.ws.readyState === WebSocket.CLOSED,
+        waitingForTry: this.reconnectTimer !== null,
+        retryCount: this.retryCount,
+        maxRetries: this.maxRetries,
+      }) || "none"
+    );
+  }
+
+  // Every try of the last series failed ("Connection lost").
+  hasGivenUp() {
+    return this.reconnectNowDecision() === "again";
+  }
+
+  // The browser is online again, or the page is visible again: a socket
+  // that waits for its next try tries now, one that has given up starts a
+  // new series. A socket closed on purpose stays closed.
+  reconnectNow() {
+    const decision = this.reconnectNowDecision();
+    if (decision === "now") this.connect();
+    else if (decision === "again") this.retry();
+    return decision;
+  }
+
   applyReconnectBehavior(behavior) {
     this.reconnectGeneration += 1;
     clearTimeout(this.reconnectTimer);
@@ -6606,6 +6636,7 @@ class TerminalManager {
     // Mobile swipe support
     this.setupMobileSwipe();
     this.setupTerminalRenderRecovery();
+    this.setupReconnectOnReturn();
     this.startTelemetryRefreshLoop();
     document.addEventListener("visibilitychange", () => {
       // Coming back to the page clears the active session's attention.
@@ -18382,6 +18413,34 @@ class TerminalManager {
 
   retryConnection(id) {
     this.terminals.get(id)?.ws?.retry();
+    // One Retry for all: every other terminal that has given up tries again
+    // too, so a phone back from a network drop needs one tap, not one per
+    // terminal.
+    for (const [otherId, t] of this.terminals) {
+      if (otherId === id || t.disposed) continue;
+      if (t.ws?.hasGivenUp?.()) t.ws.retry();
+    }
+  }
+
+  // When the browser reports it is online again, or the page becomes
+  // visible again, every terminal that waits for its next try, or has given
+  // up, tries again at once instead of waiting out its backoff or showing
+  // "Connection lost" for good.
+  setupReconnectOnReturn() {
+    window.addEventListener("online", () => this.reconnectWaitingTerminals());
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        this.reconnectWaitingTerminals();
+      }
+    });
+  }
+
+  reconnectWaitingTerminals() {
+    // Still offline: the "online" event comes later and tries then.
+    if (navigator.onLine === false) return;
+    for (const t of this.terminals.values()) {
+      if (!t.disposed) t.ws?.reconnectNow?.();
+    }
   }
 
   // Notice when input typed during a connect/reconnect could not be delivered

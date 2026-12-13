@@ -102,6 +102,7 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 - A permanent delete that fails on a read-only part, or one that belongs to another account, is reported as a permission problem instead of an input/output error.
 - A file that changed or disappeared while it was being moved to Trash no longer leaves a Trash item that "cannot be restored": the delete says that nothing was moved and why, and the Trash stays clean. An older record of a file that never reached the Trash says so and offers "Remove from list", which leaves your folders untouched.
 - On a phone, Fullscreen now fits the terminal to the whole screen at once, and leaving it fits the terminal back, so the prompt line is no longer hidden behind the extra keys until you switch terminals.
+- After a network drop, terminals reconnect on their own as soon as the browser is online again or the page is back in view, also after "Connection lost" (every try used up); before, they stayed lost for good. One tap on Retry now reconnects every terminal that gave up, not only the one in view.
 
 ### Security
 
