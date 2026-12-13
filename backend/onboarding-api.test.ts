@@ -477,7 +477,9 @@ test("onboarding apply API for cloudflare-tunnel profile leaves CF_ACCESS_REQUIR
 
   await writeFile(
     envFile,
-    ["PORT=4174", "HOST=0.0.0.0", "CF_ACCESS_REQUIRED=0", ""].join("\n"),
+    // Round 2, ruling 4: Apply refuses settings start-up would refuse, and
+    // every proxy mode needs TRUSTED_ORIGINS; the file has it already.
+    ["PORT=4174", "HOST=0.0.0.0", "CF_ACCESS_REQUIRED=0", "TRUSTED_ORIGINS=https://deckterm.example.com", ""].join("\n"),
   );
   await writeFile(
     doctorScript,
@@ -682,6 +684,12 @@ test("onboarding apply API writes safe Cloudflare settings without placeholders"
       "HOST=0.0.0.0",
       "TMUX_BACKEND=0",
       "CF_ACCESS_REQUIRED=0",
+      // Round 2, ruling 4: Apply refuses settings start-up would refuse, so
+      // the Access team, audience and origin the strict profile needs are
+      // in the file already (none of them is a placeholder the test forbids).
+      "CF_ACCESS_TEAM_NAME=example-team",
+      "CF_ACCESS_AUD=example-audience",
+      "TRUSTED_ORIGINS=https://dt.example.test",
       "",
     ].join("\n"),
   );
@@ -724,7 +732,8 @@ test("onboarding apply API writes safe Cloudflare settings without placeholders"
   expect(content).toContain("DECKTERM_PUBLISH_MODE=cloudflare");
   expect(content).toContain("HOST=127.0.0.1");
   expect(content).toContain("TMUX_BACKEND=1");
-  expect(content).toContain(`ALLOWED_FILE_ROOTS=${dir}`);
+  // Round 2: Apply never takes ALLOWED_FILE_ROOTS from the request.
+  expect(content).not.toContain("ALLOWED_FILE_ROOTS");
   expect(content).toContain("CF_ACCESS_REQUIRED=1");
   expect(content).not.toContain("deckterm.example.com");
   expect(content).not.toContain("your-team-name");
@@ -916,6 +925,8 @@ test("the Setup wizard writes the settings file in systemd's quoting, and a valu
       "PORT=4174",
       "HOST=0.0.0.0",
       `OTHER='$(touch ${marker}) \`touch ${marker}\`'`,
+      // Round 2, ruling 4: nginx needs TRUSTED_ORIGINS to start.
+      "TRUSTED_ORIGINS=https://deckterm.example.test",
       "",
     ].join("\n"),
   );
@@ -939,9 +950,11 @@ test("the Setup wizard writes the settings file in systemd's quoting, and a valu
   expect(res.status).toBe(200);
   const payload = await res.json();
   const content = await readFile(envFile, "utf8");
-  expect(content).toContain(`ALLOWED_FILE_ROOTS='${roots}'`);
+  // Round 2: Apply never takes ALLOWED_FILE_ROOTS from the request, so the
+  // folder name with spaces is not written at all.
+  expect(content).not.toContain("ALLOWED_FILE_ROOTS");
   expect(content).toContain(`OTHER='$(touch ${marker}) \`touch ${marker}\`'`);
-  expect(payload.report.config.allowedFileRoots).toEqual([roots]);
+  expect(payload.report.config.allowedFileRoots).toEqual([]);
   expect(await Bun.file(marker).exists()).toBe(false);
 });
 
@@ -1124,4 +1137,394 @@ test("trusted team in OIDC mode shows the exact warning sentence", async () => {
   expect(
     isolated.checks.some((c: { message: string }) => c.message === sentence),
   ).toBe(false);
+});
+
+// ── Round 2 of the production findings (13 December 2026) ──────────────────
+//
+// "Apply safe settings" never lowers who checks a person's sign-in, never
+// rewrites the tmux namespace, and never takes ALLOWED_FILE_ROOTS from the
+// page. These call applyOnboardingProfile with an environment of their own,
+// so nothing the test runner inherits can change the result.
+
+const STRICT_ACCESS_FILE = [
+  "PORT=4174",
+  "HOST=127.0.0.1",
+  "TMUX_BACKEND=1",
+  "DECKTERM_PUBLISH_MODE=cloudflare-access",
+  "CF_ACCESS_REQUIRED=1",
+  "CF_ACCESS_TEAM_NAME=example-team",
+  "CF_ACCESS_AUD=example-audience",
+  "TRUSTED_ORIGINS=https://deckterm.example.com",
+  "",
+].join("\n");
+
+async function applyFixture(prefix: string, content: string) {
+  const dir = await createTempDir(prefix);
+  const envFile = join(dir, ".env");
+  const doctorScript = join(dir, "doctor.sh");
+  await writeFile(envFile, content);
+  await writeFile(doctorScript, ["#!/usr/bin/env bash", "echo 'DeckTerm doctor'", ""].join("\n"));
+  await chmod(doctorScript, 0o755);
+  const { applyOnboardingProfile } = await import("./onboarding-doctor");
+  const apply = (profile: string, extra: Record<string, unknown> = {}, env: Record<string, string> = {}) =>
+    applyOnboardingProfile({
+      cwd: dir,
+      envFile,
+      scriptPath: doctorScript,
+      lifecycle: null,
+      // The development stand-in person is the sign-in source here, so the
+      // start-up check (ruling 4) accepts a local install.
+      env: { PATH: "/usr/bin:/bin", DECKTERM_DOCTOR_LIFECYCLE: "0", DECKTERM_RUNTIME_ENV: "development", ...env },
+      profile,
+      ...extra,
+    } as any);
+  return { dir, envFile, apply };
+}
+
+test("applyOnboardingProfile refuses every profile that lowers who checks sign-ins, and writes nothing", async () => {
+  clearInheritedDoctorEnv();
+  const { envFile, apply } = await applyFixture(".deckterm-apply-lower-", STRICT_ACCESS_FILE);
+  for (const profile of ["cloudflare-tunnel", "nginx", "local", "direct", "nginx-oidc", ""]) {
+    await expect(apply(profile)).rejects.toThrow("DeckTerm does not lower its own sign-in check from the page");
+    expect(await readFile(envFile, "utf8")).toBe(STRICT_ACCESS_FILE);
+  }
+});
+
+test("applyOnboardingProfile applies a profile of the same or a higher rank as before", async () => {
+  clearInheritedDoctorEnv();
+  const same = await applyFixture(".deckterm-apply-same-", STRICT_ACCESS_FILE);
+  const kept = await same.apply("cloudflare-access");
+  expect(kept.profile).toBe("cloudflare-access");
+  expect(await readFile(same.envFile, "utf8")).toContain("CF_ACCESS_REQUIRED=1");
+  // Edge-only (rank 1) to DeckTerm's own check (rank 2) is a raise.
+  const tunnel = await applyFixture(
+    ".deckterm-apply-raise-",
+    [
+      "PORT=4174",
+      "HOST=127.0.0.1",
+      "DECKTERM_PUBLISH_MODE=cloudflare-tunnel",
+      "CF_ACCESS_REQUIRED=0",
+      "CF_ACCESS_TEAM_NAME=example-team",
+      "CF_ACCESS_AUD=example-audience",
+      "TRUSTED_ORIGINS=https://deckterm.example.com",
+      "",
+    ].join("\n"),
+  );
+  await tunnel.apply("cloudflare-access");
+  const raised = await readFile(tunnel.envFile, "utf8");
+  expect(raised).toContain("DECKTERM_PUBLISH_MODE=cloudflare-access");
+  expect(raised).toContain("CF_ACCESS_REQUIRED=1");
+});
+
+test("POST /api/onboarding/apply answers a lowering profile with 409 and one plain sentence, before anything is written", async () => {
+  clearInheritedDoctorEnv();
+  const { dir, envFile } = await applyFixture(".deckterm-apply-route-lower-", STRICT_ACCESS_FILE);
+  process.env.DECKTERM_DOCTOR_SCRIPT = join(dir, "doctor.sh");
+  process.env.DECKTERM_DOCTOR_ENV = envFile;
+  const { createWebApp } = await import("./server");
+  const res = await createWebApp().fetch(
+    new Request("http://deckterm.test/api/onboarding/apply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ profile: "cloudflare-tunnel" }),
+    }),
+  );
+  expect(res.status).toBe(409);
+  const body = await res.json();
+  expect(body.reason).toBe("sign_in_check_lowered");
+  expect(body.error).toBe(
+    'Not applied: you asked for the profile "Cloudflare Tunnel (edge access only)", which checks sign-ins less strictly than this server does now (profile "Cloudflare Tunnel + Access JWT (strict)"); DeckTerm does not lower its own sign-in check from the page, so if you want that, change the publish mode in the settings file on the server and restart DeckTerm.',
+  );
+  expect(await readFile(envFile, "utf8")).toBe(STRICT_ACCESS_FILE);
+});
+
+test("applyOnboardingProfile keeps a tmux namespace the settings file or the running environment has, and with none writes the one in use now", async () => {
+  clearInheritedDoctorEnv();
+  const inFile = await applyFixture(".deckterm-apply-ns-file-", "PORT=4173\nTMUX_SESSION_NAMESPACE=live\n");
+  const fromFile = await inFile.apply("local");
+  expect(await readFile(inFile.envFile, "utf8")).toContain("TMUX_SESSION_NAMESPACE=live");
+  expect(fromFile.applied).not.toContain("TMUX_SESSION_NAMESPACE");
+
+  const inEnv = await applyFixture(".deckterm-apply-ns-env-", "PORT=4173\n");
+  const fromEnv = await inEnv.apply("local", {}, { TMUX_SESSION_NAMESPACE: "live" });
+  expect(await readFile(inEnv.envFile, "utf8")).not.toContain("TMUX_SESSION_NAMESPACE");
+  expect(fromEnv.applied).not.toContain("TMUX_SESSION_NAMESPACE");
+
+  // Neither: the namespace the server derives today (p<PORT>), so the socket
+  // and the running sessions stay where they are after the restart.
+  const none = await applyFixture(".deckterm-apply-ns-none-", "PORT=4173\n");
+  await none.apply("local");
+  const written = await readFile(none.envFile, "utf8");
+  expect(written).toContain("TMUX_SESSION_NAMESPACE=p4173");
+  expect(written).not.toContain("TMUX_SESSION_NAMESPACE=deckterm");
+});
+
+test("applyOnboardingProfile never writes ALLOWED_FILE_ROOTS: a value from the request is ignored, an existing value stays, and with none the file gets none", async () => {
+  clearInheritedDoctorEnv();
+  const none = await applyFixture(".deckterm-apply-roots-none-", "PORT=4174\n");
+  const result = await none.apply("local", { allowedFileRoots: "/srv/elsewhere" });
+  expect(result.applied).not.toContain("ALLOWED_FILE_ROOTS");
+  expect(await readFile(none.envFile, "utf8")).not.toContain("ALLOWED_FILE_ROOTS");
+
+  const existing = await applyFixture(".deckterm-apply-roots-kept-", "PORT=4174\nALLOWED_FILE_ROOTS=/srv/acme\n");
+  await existing.apply("local", { allowedFileRoots: "/srv/elsewhere" });
+  const content = await readFile(existing.envFile, "utf8");
+  expect(content).toContain("ALLOWED_FILE_ROOTS=/srv/acme");
+  expect(content).not.toContain("/srv/elsewhere");
+});
+
+// Round 2 amendment, ruling 1 sharpened: ranked by what is ENFORCED; the
+// baseline is the higher of the running process and the settings file; the
+// asked side is ranked by the file after the write. Ruling 4: Apply refuses
+// settings DeckTerm's own start-up check would refuse.
+
+const ORIGIN = "TRUSTED_ORIGINS=https://deckterm.example.com";
+const ACCESS_KEYS = ["CF_ACCESS_TEAM_NAME=example-team", "CF_ACCESS_AUD=example-audience"];
+const fileOf = (...lines: string[]) => [...lines, ""].join("\n");
+
+test("rank by what is enforced: nginx with Access switched on counts as DeckTerm's own check, and cloudflare-access with it switched off does not", async () => {
+  clearInheritedDoctorEnv();
+  const nginxWithAccess = fileOf("PORT=4174", "HOST=127.0.0.1", "DECKTERM_PUBLISH_MODE=nginx", "CF_ACCESS_REQUIRED=1", ...ACCESS_KEYS, ORIGIN);
+  const enforced = await applyFixture(".deckterm-apply-enforced-", nginxWithAccess);
+  // Same profile name, but the write would switch Access off: refused.
+  await expect(enforced.apply("nginx")).rejects.toThrow("does not lower its own sign-in check");
+  expect(await readFile(enforced.envFile, "utf8")).toBe(nginxWithAccess);
+
+  const accessOff = fileOf("PORT=4174", "HOST=127.0.0.1", "DECKTERM_PUBLISH_MODE=cloudflare-access", "CF_ACCESS_REQUIRED=0", ORIGIN);
+  const named = await applyFixture(".deckterm-apply-named-", accessOff);
+  // The name says strict, but nothing is checked: the edge-only profile is a raise.
+  await named.apply("cloudflare-tunnel");
+  expect(await readFile(named.envFile, "utf8")).toContain("DECKTERM_PUBLISH_MODE=cloudflare-tunnel");
+});
+
+test("the baseline is the higher of the running process and the settings file", async () => {
+  clearInheritedDoctorEnv();
+  const strictEnv = {
+    DECKTERM_PUBLISH_MODE: "cloudflare-access",
+    CF_ACCESS_REQUIRED: "1",
+    CF_ACCESS_TEAM_NAME: "example-team",
+    CF_ACCESS_AUD: "example-audience",
+    TRUSTED_ORIGINS: "https://deckterm.example.com",
+  };
+  // The process runs strict; someone already lowered the file by hand.
+  const lowered = fileOf("PORT=4174", "HOST=127.0.0.1", "DECKTERM_PUBLISH_MODE=cloudflare-tunnel", "CF_ACCESS_REQUIRED=0", ORIGIN);
+  const processStricter = await applyFixture(".deckterm-apply-proc-", lowered);
+  await expect(processStricter.apply("cloudflare-tunnel", {}, strictEnv)).rejects.toThrow(
+    "does not lower its own sign-in check",
+  );
+  expect(await readFile(processStricter.envFile, "utf8")).toBe(lowered);
+
+  // The file was raised by hand and not restarted yet; the process runs edge-only.
+  const raised = fileOf("PORT=4174", "HOST=127.0.0.1", "DECKTERM_PUBLISH_MODE=cloudflare-access", "CF_ACCESS_REQUIRED=1", ...ACCESS_KEYS, ORIGIN);
+  const fileStricter = await applyFixture(".deckterm-apply-file-", raised);
+  await expect(
+    fileStricter.apply("cloudflare-tunnel", {}, { DECKTERM_PUBLISH_MODE: "cloudflare-tunnel", CF_ACCESS_REQUIRED: "0" }),
+  ).rejects.toThrow("does not lower its own sign-in check");
+  expect(await readFile(fileStricter.envFile, "utf8")).toBe(raised);
+});
+
+test("the asked side is ranked by what the file would enforce after the write: nginx-oidc counts as DeckTerm's own check only when company sign-in is required", async () => {
+  clearInheritedDoctorEnv();
+  const strict = fileOf("PORT=4174", "HOST=127.0.0.1", "DECKTERM_PUBLISH_MODE=cloudflare-access", "CF_ACCESS_REQUIRED=1", ...ACCESS_KEYS, ORIGIN);
+  const noSignIn = await applyFixture(".deckterm-apply-oidc-off-", strict);
+  await expect(noSignIn.apply("nginx-oidc")).rejects.toThrow("does not lower its own sign-in check");
+  expect(await readFile(noSignIn.envFile, "utf8")).toBe(strict);
+
+  const withSignIn = await applyFixture(".deckterm-apply-oidc-on-", strict + "DECKTERM_OIDC_REQUIRED=1\n");
+  await withSignIn.apply("nginx-oidc");
+  const after = await readFile(withSignIn.envFile, "utf8");
+  expect(after).toContain("DECKTERM_PUBLISH_MODE=nginx");
+  expect(after).toContain("DECKTERM_OIDC_REQUIRED=1");
+});
+
+test("ruling 4: Apply refuses, writing nothing, settings DeckTerm would not start with, and names what is missing", async () => {
+  clearInheritedDoctorEnv();
+  const plain = fileOf("PORT=4174", "HOST=127.0.0.1", ORIGIN);
+  const { envFile, apply } = await applyFixture(".deckterm-apply-startup-", plain);
+  let message = "";
+  await apply("cloudflare-access").catch((err: Error) => (message = err.message));
+  expect(message).toContain("DeckTerm would refuse to start, so nothing was written");
+  expect(message).toContain("CF_ACCESS_TEAM_NAME");
+  expect(message).toContain("CF_ACCESS_AUD");
+  expect(await readFile(envFile, "utf8")).toBe(plain);
+  // With the team and the audience given, the same Apply goes through.
+  await apply("cloudflare-access", { cfAccessTeamName: "example-team", cfAccessAud: "example-audience" });
+  expect(await readFile(envFile, "utf8")).toContain("CF_ACCESS_REQUIRED=1");
+});
+
+test("ruling 4 at the route: 409 with reason startup_check_failed", async () => {
+  clearInheritedDoctorEnv();
+  const plain = fileOf("PORT=4174", "HOST=127.0.0.1", ORIGIN);
+  const { dir, envFile } = await applyFixture(".deckterm-apply-startup-route-", plain);
+  process.env.DECKTERM_DOCTOR_SCRIPT = join(dir, "doctor.sh");
+  process.env.DECKTERM_DOCTOR_ENV = envFile;
+  const { createWebApp } = await import("./server");
+  const res = await createWebApp().fetch(
+    new Request("http://deckterm.test/api/onboarding/apply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ profile: "cloudflare-access" }),
+    }),
+  );
+  expect(res.status).toBe(409);
+  const body = await res.json();
+  expect(body.reason).toBe("startup_check_failed");
+  expect(body.error).toContain("CF_ACCESS_TEAM_NAME");
+  expect(await readFile(envFile, "utf8")).toBe(plain);
+});
+
+// Round 3, ruling 5: every Setup fix (POST /api/onboarding/remediate) obeys
+// rulings 1 and 4 through the same check as Apply (settingsWriteRefusal).
+
+async function remediateFixture(prefix: string, content: string) {
+  const fixture = await applyFixture(prefix, content);
+  const { applyOnboardingRemediation } = await import("./onboarding-doctor");
+  const remediate = (id: string, extra: Record<string, unknown> = {}, env: Record<string, string> = {}) =>
+    applyOnboardingRemediation(id, {
+      cwd: fixture.dir,
+      envFile: fixture.envFile,
+      scriptPath: join(fixture.dir, "doctor.sh"),
+      lifecycle: null,
+      env: { PATH: "/usr/bin:/bin", DECKTERM_DOCTOR_LIFECYCLE: "0", DECKTERM_RUNTIME_ENV: "development", ...env },
+      ...extra,
+    } as any);
+  return { ...fixture, remediate };
+}
+
+const TUNNEL_FILE = fileOf(
+  "PORT=4174",
+  "HOST=127.0.0.1",
+  "DECKTERM_PUBLISH_MODE=cloudflare-tunnel",
+  "CF_ACCESS_REQUIRED=0",
+  ...ACCESS_KEYS,
+  ORIGIN,
+);
+
+test("a Setup fix that would lower who checks sign-ins is refused with a plain sentence and writes nothing", async () => {
+  clearInheritedDoctorEnv();
+  const { envFile, remediate } = await remediateFixture(".deckterm-fix-lower-", TUNNEL_FILE);
+  let message = "";
+  await remediate("publish-mode", { profile: "nginx" }).catch((err: Error) => (message = err.message));
+  expect(message).toBe(
+    'Not applied: you asked for the fix "Use nginx reverse proxy profile", which would leave sign-ins checked less strictly than this server does now (profile "Cloudflare Tunnel (edge access only)"); DeckTerm does not lower its own sign-in check from the page, so if you want that, change the publish mode in the settings file on the server and restart DeckTerm.',
+  );
+  expect(await readFile(envFile, "utf8")).toBe(TUNNEL_FILE);
+});
+
+test("a Setup fix that keeps or raises who checks sign-ins still works", async () => {
+  clearInheritedDoctorEnv();
+  const raise = await remediateFixture(".deckterm-fix-raise-", TUNNEL_FILE);
+  const raised = await raise.remediate("cloudflare-access", {
+    profile: "cloudflare-access",
+    cfAccessTeamName: "example-team",
+    cfAccessAud: "example-audience",
+  });
+  expect(raised.success).toBe(true);
+  expect(await readFile(raise.envFile, "utf8")).toContain("CF_ACCESS_REQUIRED=1");
+
+  const keep = await remediateFixture(
+    ".deckterm-fix-keep-",
+    TUNNEL_FILE.replace("HOST=127.0.0.1", "HOST=0.0.0.0"),
+  );
+  const kept = await keep.remediate("bind-localhost", { profile: "cloudflare-tunnel" });
+  expect(kept.success).toBe(true);
+  expect(await readFile(keep.envFile, "utf8")).toContain("HOST=127.0.0.1");
+});
+
+test("a Setup fix whose result DeckTerm would refuse to start with is refused and writes nothing", async () => {
+  clearInheritedDoctorEnv();
+  const local = fileOf("PORT=4174", "HOST=127.0.0.1", "DECKTERM_PUBLISH_MODE=local", "CF_ACCESS_REQUIRED=0");
+  const { envFile, remediate } = await remediateFixture(".deckterm-fix-startup-", local);
+  let message = "";
+  await remediate("publish-mode", { profile: "direct" }).catch((err: Error) => (message = err.message));
+  expect(message).toContain('Not applied: with the fix "Use Direct LAN profile" DeckTerm would refuse to start, so nothing was written.');
+  expect(message).toContain("TRUSTED_ORIGINS");
+  expect(await readFile(envFile, "utf8")).toBe(local);
+});
+
+test("POST /api/onboarding/remediate answers a lowering fix with 409, its reason and the sentence, before anything is written", async () => {
+  clearInheritedDoctorEnv();
+  const { dir, envFile } = await applyFixture(".deckterm-fix-route-", TUNNEL_FILE);
+  process.env.DECKTERM_DOCTOR_SCRIPT = join(dir, "doctor.sh");
+  process.env.DECKTERM_DOCTOR_ENV = envFile;
+  const { createWebApp } = await import("./server");
+  const res = await createWebApp().fetch(
+    new Request("http://deckterm.test/api/onboarding/remediate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ remediationId: "publish-mode", profile: "nginx" }),
+    }),
+  );
+  expect(res.status).toBe(409);
+  const body = await res.json();
+  expect(body.reason).toBe("sign_in_check_lowered");
+  expect(body.error).toContain('you asked for the fix "Use nginx reverse proxy profile"');
+  expect(await readFile(envFile, "utf8")).toBe(TUNNEL_FILE);
+});
+
+// Round 4, ruling 6: tunnel mode treats everyone who gets in alike (no
+// per-person grants, Setup open to every signed-in person), also with Access
+// required, so it ranks at most 1. A switch from the strict mode to tunnel
+// mode is refused through the same check; a tunnel server today still works
+// and can be raised.
+
+const STRICT_FILE = fileOf(
+  "PORT=4174",
+  "HOST=127.0.0.1",
+  "DECKTERM_PUBLISH_MODE=cloudflare-access",
+  "CF_ACCESS_REQUIRED=1",
+  ...ACCESS_KEYS,
+  ORIGIN,
+);
+const TUNNEL_WITH_ACCESS_FILE = STRICT_FILE.replace(
+  "DECKTERM_PUBLISH_MODE=cloudflare-access",
+  "DECKTERM_PUBLISH_MODE=cloudflare-tunnel",
+);
+const RIGHTS_SENTENCE =
+  'Not applied: you asked for the fix "Use Cloudflare Tunnel (edge access only) profile", which would give everyone who signs in the same rights, without per-person grants, unlike this server now (profile "Cloudflare Tunnel + Access JWT (strict)"); DeckTerm does not lower its own checks from the page, so if you want that, change the publish mode in the settings file on the server and restart DeckTerm.';
+
+test("the fix that switches a cloudflare-access server to cloudflare-tunnel, Access still required, is refused and writes nothing", async () => {
+  clearInheritedDoctorEnv();
+  const { envFile, remediate } = await remediateFixture(".deckterm-fix-tunnel-", STRICT_FILE);
+  let message = "";
+  await remediate("publish-mode", { profile: "cloudflare-tunnel" }).catch((err: Error) => (message = err.message));
+  expect(message).toBe(RIGHTS_SENTENCE);
+  expect(await readFile(envFile, "utf8")).toBe(STRICT_FILE);
+});
+
+test("POST /api/onboarding/remediate refuses the switch to tunnel mode with 409 and rights_check_lowered, before anything is written", async () => {
+  clearInheritedDoctorEnv();
+  const { dir, envFile } = await applyFixture(".deckterm-fix-tunnel-route-", STRICT_FILE);
+  process.env.DECKTERM_DOCTOR_SCRIPT = join(dir, "doctor.sh");
+  process.env.DECKTERM_DOCTOR_ENV = envFile;
+  const { createWebApp } = await import("./server");
+  const res = await createWebApp().fetch(
+    new Request("http://deckterm.test/api/onboarding/remediate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ remediationId: "publish-mode", profile: "cloudflare-tunnel" }),
+    }),
+  );
+  expect(res.status).toBe(409);
+  const body = await res.json();
+  expect(body.reason).toBe("rights_check_lowered");
+  expect(body.error).toBe(RIGHTS_SENTENCE);
+  expect(await readFile(envFile, "utf8")).toBe(STRICT_FILE);
+});
+
+test("a server in tunnel mode with Access required keeps working (an equal-rank fix) and can still be raised to the strict mode", async () => {
+  clearInheritedDoctorEnv();
+  const equal = await remediateFixture(
+    ".deckterm-fix-tunnel-equal-",
+    TUNNEL_WITH_ACCESS_FILE.replace("HOST=127.0.0.1", "HOST=0.0.0.0"),
+  );
+  const kept = await equal.remediate("bind-localhost", { profile: "cloudflare-tunnel" });
+  expect(kept.success).toBe(true);
+  expect(await readFile(equal.envFile, "utf8")).toContain("HOST=127.0.0.1");
+
+  const raise = await applyFixture(".deckterm-apply-tunnel-raise-", TUNNEL_WITH_ACCESS_FILE);
+  await raise.apply("cloudflare-access");
+  const raised = await readFile(raise.envFile, "utf8");
+  expect(raised).toContain("DECKTERM_PUBLISH_MODE=cloudflare-access");
+  expect(raised).toContain("CF_ACCESS_REQUIRED=1");
 });

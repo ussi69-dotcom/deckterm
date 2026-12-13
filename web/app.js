@@ -6528,11 +6528,18 @@ class TerminalManager {
       messages: [],
       messagesTaskId: null,
     };
+    // pickedProfile: the publishing profile the person chose in Setup's list
+    // since the panel opened (null: none, so checks use the profile the
+    // server runs). runningProfile: that running profile, as the last check
+    // made without a pick reported it. reportPicked: the shown report was
+    // made for a picked profile. Decisions: web/setup-bootstrap.js.
     this.setupState = {
       report: null,
       applyResult: null,
       loading: false,
-      profile: "cloudflare",
+      pickedProfile: null,
+      runningProfile: null,
+      reportPicked: false,
     };
 
     // Session registry for reconnection persistence
@@ -8799,10 +8806,9 @@ class TerminalManager {
       ?.addEventListener("click", () => this.applySetupProfile());
     panel
       .querySelector("#setup-profile")
-      ?.addEventListener("change", (event) => {
-        this.setupState.profile = event.target.value || "cloudflare";
-        this.renderSetupReport(this.setupState.report);
-      });
+      ?.addEventListener("change", (event) =>
+        this.pickSetupProfile(event.target.value),
+      );
     panel.addEventListener("click", (event) => {
       const toggle = event.target.closest("[data-setup-details-toggle]");
       if (!toggle) return;
@@ -10188,11 +10194,34 @@ class TerminalManager {
     const inWindow = await this.mountOverlayPanel("setup", panel, () =>
       this.closeSetupPanel(),
     );
+    // A fresh opening starts from the profile the server runs again.
+    if (wasHidden) this.resetSetupProfileForOpen();
     panel.classList.remove("hidden");
     panel.setAttribute("aria-hidden", "false");
     this.renderSetupReport(this.setupState.report);
     this.syncSurfaceButtonState();
     if (inWindow) this.focusFirstPanelControl(panel);
+  }
+
+  // The person chose an entry in Setup's "Publishing profile" list. Its
+  // first entry (value "") means "the profile this server runs".
+  pickSetupProfile(value) {
+    this.setupState.pickedProfile =
+      typeof value === "string" && value ? value : null;
+    this.renderSetupReport(this.setupState.report);
+  }
+
+  // Forget the pick of an earlier opening (and a report made for it), so a
+  // reopened Setup checks the profile the server runs.
+  resetSetupProfileForOpen() {
+    const next = window.SetupBootstrap?.setupProfileStateOnOpen?.(
+      this.setupState,
+    );
+    if (!next) return;
+    const { listValue, ...state } = next;
+    Object.assign(this.setupState, state);
+    const list = document.getElementById("setup-profile");
+    if (list) list.value = listValue;
   }
 
   closeSetupPanel({ restoreFocus = true } = {}) {
@@ -10559,10 +10588,12 @@ class TerminalManager {
 
   renderSetupWizard(plan, targets) {
     if (!plan || !targets) return;
+    // The list shows the person's pick, else the profile this report was
+    // made for (with no pick: the profile the server runs).
     const profileSelect = document.getElementById("setup-profile");
-    if (profileSelect && plan.profile) {
-      profileSelect.value = plan.profile;
-      this.setupState.profile = plan.profile;
+    const shownProfile = this.setupState.pickedProfile || plan.profile;
+    if (profileSelect && shownProfile) {
+      profileSelect.value = shownProfile;
     }
 
     const header = document.createElement("section");
@@ -10649,15 +10680,20 @@ class TerminalManager {
     this.setupState.loading = true;
     this.setSetupStatus("Running doctor...");
     try {
-      const profile =
-        document.getElementById("setup-profile")?.value ||
-        this.setupState.profile ||
-        "cloudflare";
+      // Only a profile the person picked is named; with none the server
+      // checks against the profile it runs (never the list's first entry).
+      const pickedProfile =
+        window.SetupBootstrap?.planSetupProfileRequest?.(this.setupState)
+          ?.doctor || null;
       const publicOrigin =
         document.getElementById("setup-public-origin")?.value?.trim() || "";
-      const params = new URLSearchParams({ profile });
+      const params = new URLSearchParams();
+      if (pickedProfile) params.set("profile", pickedProfile);
       if (publicOrigin) params.set("publicOrigin", publicOrigin);
-      const res = await fetch(`/api/onboarding/doctor?${params.toString()}`);
+      const query = params.toString();
+      const res = await fetch(
+        query ? `/api/onboarding/doctor?${query}` : "/api/onboarding/doctor",
+      );
       const report = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(
@@ -10665,10 +10701,19 @@ class TerminalManager {
         );
       }
       this.setupState.report = report;
+      Object.assign(
+        this.setupState,
+        window.SetupBootstrap?.setupProfileStateAfterReport?.({
+          report,
+          pickedProfile,
+          runningProfile: this.setupState.runningProfile,
+        }) || {},
+      );
       this.renderSetupReport(report);
       this.setSetupStatus(`Doctor finished: ${report.status || "failed"}`);
     } catch (err) {
       this.setupState.report = null;
+      this.setupState.reportPicked = false;
       this.renderSetupReport(null);
       this.setSetupStatus(err instanceof Error ? err.message : "Doctor failed");
     } finally {
@@ -10681,20 +10726,26 @@ class TerminalManager {
     this.setupState.loading = true;
     this.setSetupStatus("Applying safe settings...");
     try {
+      // The person's pick, else the profile the server runs as the last
+      // check reported it. Never the list's first entry, and never no
+      // profile at all (the server would read that as "local").
       const profile =
-        document.getElementById("setup-profile")?.value ||
-        this.setupState.profile ||
-        "cloudflare";
+        window.SetupBootstrap?.planSetupProfileRequest?.(this.setupState)
+          ?.apply || null;
+      if (!profile) {
+        this.setSetupStatus(
+          "Press Check first, so Setup knows which profile this server runs, or pick a profile in the list.",
+        );
+        return;
+      }
       const publicOrigin =
         document.getElementById("setup-public-origin")?.value?.trim() || "";
       const res = await fetch("/api/onboarding/apply", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          profile,
-          publicOrigin,
-          allowedFileRoots: this.getCurrentDirectoryValue() || "",
-        }),
+        // No folder from the New-terminal field: the server never takes
+        // ALLOWED_FILE_ROOTS from the page.
+        body: JSON.stringify({ profile, publicOrigin }),
       });
       const payload = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -10704,6 +10755,14 @@ class TerminalManager {
       }
       this.setupState.applyResult = payload;
       this.setupState.report = payload.report || null;
+      Object.assign(
+        this.setupState,
+        window.SetupBootstrap?.setupProfileStateAfterReport?.({
+          report: this.setupState.report,
+          pickedProfile: this.setupState.pickedProfile,
+          runningProfile: this.setupState.runningProfile,
+        }) || {},
+      );
       this.renderSetupReport(this.setupState.report);
       this.setSetupStatus(
         "Safe settings written. Restart DeckTerm before opening it publicly.",

@@ -35,6 +35,11 @@ export type TmuxServerLaunchPlan = {
   socketPath: string;
   socketDir: string;
   argv: string[];
+  /** The folder the tmux client starts in. The server keeps it as its own
+   *  working folder for as long as it runs, so it must be one that is never
+   *  removed: the unit's WorkingDirectory is a release folder, which a later
+   *  deploy removes (tmux 3.8 then starts new panes in the removed folder). */
+  cwd: string;
 };
 
 /**
@@ -83,6 +88,7 @@ export function buildTmuxServerLaunchPlan(
   return {
     socketPath,
     socketDir: dirname(socketPath),
+    cwd: "/",
     argv: [
       "tmux",
       "-S",
@@ -146,15 +152,16 @@ export async function launchTmuxServer(
   spawn: (
     argv: string[],
     spawnEnv: Record<string, string | undefined>,
-  ) => { exited: Promise<number> } = (argv, spawnEnv) =>
-    Bun.spawn(argv, { stdout: "inherit", stderr: "inherit", env: spawnEnv }),
+    cwd: string,
+  ) => { exited: Promise<number> } = (argv, spawnEnv, cwd) =>
+    Bun.spawn(argv, { stdout: "inherit", stderr: "inherit", env: spawnEnv, cwd }),
 ): Promise<number> {
   const plan = buildTmuxServerLaunchPlan(env);
   await ensureSocketDirectory(plan.socketDir);
   console.log(
     `${TMUX_SERVER_LAUNCH_LOG_PREFIX} starting on ${plan.socketPath} (exit-empty off)`,
   );
-  const proc = spawn(plan.argv, sanitizeTerminalEnv(env));
+  const proc = spawn(plan.argv, sanitizeTerminalEnv(env), plan.cwd);
   return await proc.exited;
 }
 

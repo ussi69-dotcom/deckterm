@@ -3,6 +3,9 @@ import {
   buildBootstrapRequest,
   formatTokenExpiry,
   planBootstrapAction,
+  planSetupProfileRequest,
+  setupProfileStateAfterReport,
+  setupProfileStateOnOpen,
 } from "./setup-bootstrap";
 
 test("no action once bootstrapped, or when status is unknown", () => {
@@ -233,4 +236,199 @@ test("the Setup panel renders a good check after a failed check that followed a 
   expect(document.getElementById("setup-summary").textContent).toBe("Status ready");
   expect(document.getElementById("setup-checks").textContent).toContain("Port answers");
   expect(document.getElementById("setup-recommendations").textContent).toContain("Keep the unit");
+});
+
+// ── Setup panel: which publishing profile a check asks about ──────────────
+//
+// Production finding (13 December 2026): on a server running in the
+// cloudflare-access mode, a freshly opened Setup said "needs changes" and
+// proposed switching to Cloudflare Tunnel (edge access only). The panel read
+// the list "Publishing profile", which always holds one of its options, and
+// so asked the server about the list's first profile. Only a profile the
+// person picked may be named; otherwise the server checks against the
+// profile it runs.
+
+test("planSetupProfileRequest: a check names only the person's pick; apply writes the pick, else the running profile, else nothing", () => {
+  expect(planSetupProfileRequest({})).toEqual({ doctor: null, apply: null });
+  expect(planSetupProfileRequest({ pickedProfile: null, runningProfile: "cloudflare-access" })).toEqual({
+    doctor: null,
+    apply: "cloudflare-access",
+  });
+  expect(planSetupProfileRequest({ pickedProfile: "nginx", runningProfile: "cloudflare-access" })).toEqual({
+    doctor: "nginx",
+    apply: "nginx",
+  });
+  // The list's first entry ("the profile this server runs") is no pick.
+  expect(planSetupProfileRequest({ pickedProfile: "", runningProfile: "local" })).toEqual({ doctor: null, apply: "local" });
+  expect(planSetupProfileRequest({ pickedProfile: "  ", runningProfile: null })).toEqual({ doctor: null, apply: null });
+});
+
+test("setupProfileStateAfterReport: a report made without a pick names the running profile; one made for a pick does not", () => {
+  const running = { status: "ready", wizard: { profile: "cloudflare-access" } };
+  expect(setupProfileStateAfterReport({ report: running, pickedProfile: null, runningProfile: null })).toEqual({
+    report: running,
+    reportPicked: false,
+    runningProfile: "cloudflare-access",
+  });
+  const picked = { status: "warning", wizard: { profile: "cloudflare-tunnel" } };
+  expect(
+    setupProfileStateAfterReport({ report: picked, pickedProfile: "cloudflare-tunnel", runningProfile: "cloudflare-access" }),
+  ).toEqual({ report: picked, reportPicked: true, runningProfile: "cloudflare-access" });
+  // A report without a profile keeps what was known.
+  expect(setupProfileStateAfterReport({ report: { status: "failed" }, pickedProfile: null, runningProfile: "nginx" })).toEqual({
+    report: { status: "failed" },
+    reportPicked: false,
+    runningProfile: "nginx",
+  });
+});
+
+test("setupProfileStateOnOpen: reopening forgets the pick and drops a report made for it, and keeps a report of the running profile", () => {
+  const picked = { status: "warning", wizard: { profile: "cloudflare-tunnel" } };
+  expect(setupProfileStateOnOpen({ report: picked, reportPicked: true, pickedProfile: "cloudflare-tunnel", runningProfile: "cloudflare-access" })).toEqual({
+    pickedProfile: null,
+    report: null,
+    reportPicked: false,
+    runningProfile: null,
+    listValue: "",
+  });
+  const running = { status: "ready", wizard: { profile: "cloudflare-access" } };
+  expect(setupProfileStateOnOpen({ report: running, reportPicked: false, pickedProfile: null })).toEqual({
+    pickedProfile: null,
+    report: running,
+    reportPicked: false,
+    runningProfile: "cloudflare-access",
+    listValue: "cloudflare-access",
+  });
+  expect(setupProfileStateOnOpen({})).toEqual({
+    pickedProfile: null,
+    report: null,
+    reportPicked: false,
+    runningProfile: null,
+    listValue: "",
+  });
+});
+
+// The Setup panel's own methods from app.js against a stand-in page whose
+// list shows its first profile, as a browser shows an untouched list.
+async function setupProfilePanel() {
+  const SetupBootstrap = await import("./setup-bootstrap");
+  const list = { value: "cloudflare-tunnel" };
+  const origin = { value: "" };
+  const document = {
+    getElementById: (id) => (id === "setup-profile" ? list : id === "setup-public-origin" ? origin : null),
+  };
+  const requests = [];
+  let answer = { status: "ready", wizard: { profile: "cloudflare-access" } };
+  let refusal = null;
+  const fetch = async (url, init = {}) => {
+    requests.push({ url, body: init.body ? JSON.parse(init.body) : null });
+    if (refusal && url.startsWith("/api/onboarding/apply")) {
+      return { ok: false, status: 409, json: async () => refusal };
+    }
+    const report = url.startsWith("/api/onboarding/apply") ? { report: answer } : answer;
+    return { ok: true, json: async () => report };
+  };
+  const window = { SetupBootstrap };
+  const globals = { document, fetch, window };
+  const owner = {
+    setupState: { report: null, applyResult: null, loading: false, pickedProfile: null, runningProfile: null, reportPicked: false },
+    statuses: [],
+    setSetupStatus(text) {
+      this.statuses.push(text);
+    },
+    renderSetupReport() {},
+    // The New-terminal folder field holds a folder; Apply must not send it.
+    getCurrentDirectoryValue: () => "/srv/acme",
+  };
+  owner.runSetupDoctor = appMethod("runSetupDoctor", "", { isAsync: true, globals });
+  owner.applySetupProfile = appMethod("applySetupProfile", "", { isAsync: true, globals });
+  // A method app.js lacks fails the test that calls it, not every test.
+  const method = (name, params) => {
+    try {
+      return appMethod(name, params, { globals });
+    } catch (err) {
+      return () => {
+        throw err;
+      };
+    }
+  };
+  owner.pickSetupProfile = method("pickSetupProfile", "value");
+  owner.resetSetupProfileForOpen = method("resetSetupProfileForOpen", "");
+  return { owner, list, requests, setAnswer: (next) => (answer = next), setRefusal: (next) => (refusal = next) };
+}
+
+const profileOf = (url) => new URL(url, "http://x").searchParams.get("profile");
+
+test("a freshly opened Setup checks the server against the profile it runs, not the list's first profile", async () => {
+  const { owner, requests } = await setupProfilePanel();
+  await owner.runSetupDoctor();
+  expect(requests).toHaveLength(1);
+  expect(requests[0].url.startsWith("/api/onboarding/doctor")).toBe(true);
+  expect(profileOf(requests[0].url)).toBeNull();
+  expect(owner.setupState.runningProfile).toBe("cloudflare-access");
+  expect(owner.statuses.at(-1)).toBe("Doctor finished: ready");
+});
+
+test("only a profile the person picked is named in a check, and choosing the first entry again goes back to the running profile", async () => {
+  const { owner, requests, setAnswer } = await setupProfilePanel();
+  owner.pickSetupProfile("nginx");
+  setAnswer({ status: "warning", wizard: { profile: "nginx" } });
+  await owner.runSetupDoctor();
+  expect(profileOf(requests[0].url)).toBe("nginx");
+  owner.pickSetupProfile("");
+  await owner.runSetupDoctor();
+  expect(profileOf(requests[1].url)).toBeNull();
+});
+
+test("Apply safe settings writes the running profile when nothing was picked, and nothing before the first check", async () => {
+  const { owner, requests } = await setupProfilePanel();
+  await owner.applySetupProfile();
+  expect(requests).toHaveLength(0);
+  expect(owner.statuses.at(-1)).toContain("Press Check first");
+  await owner.runSetupDoctor();
+  await owner.applySetupProfile();
+  expect(requests[1].url).toBe("/api/onboarding/apply");
+  // The list still shows its first profile; that is not what gets written.
+  expect(requests[1].body.profile).toBe("cloudflare-access");
+  owner.pickSetupProfile("nginx");
+  await owner.applySetupProfile();
+  expect(requests[2].body.profile).toBe("nginx");
+});
+
+test("reopening Setup forgets the earlier pick and its report, and the next check uses the running profile again", async () => {
+  const { owner, list, requests, setAnswer } = await setupProfilePanel();
+  owner.pickSetupProfile("cloudflare-tunnel");
+  setAnswer({ status: "warning", wizard: { profile: "cloudflare-tunnel" } });
+  await owner.runSetupDoctor();
+  expect(owner.setupState.reportPicked).toBe(true);
+  owner.resetSetupProfileForOpen();
+  expect(owner.setupState.pickedProfile).toBeNull();
+  expect(owner.setupState.report).toBeNull();
+  expect(list.value).toBe("");
+  setAnswer({ status: "ready", wizard: { profile: "cloudflare-access" } });
+  await owner.runSetupDoctor();
+  expect(profileOf(requests[1].url)).toBeNull();
+});
+
+// Round 2: Apply never sends the New-terminal folder field (the server no
+// longer takes ALLOWED_FILE_ROOTS from the page), and a refusal from the
+// server reads as its own sentence in the Setup status line.
+test("Apply safe settings sends no folder from the New-terminal field", async () => {
+  const { owner, requests } = await setupProfilePanel();
+  await owner.runSetupDoctor();
+  await owner.applySetupProfile();
+  expect(requests[1].url).toBe("/api/onboarding/apply");
+  expect(Object.keys(requests[1].body).sort()).toEqual(["profile", "publicOrigin"]);
+  expect(JSON.stringify(requests[1].body)).not.toContain("/srv/acme");
+});
+
+test("a refused Apply shows the server's sentence in the Setup status line, as it is", async () => {
+  const { owner, setRefusal } = await setupProfilePanel();
+  await owner.runSetupDoctor();
+  const sentence =
+    'Not applied: you asked for the profile "Cloudflare Tunnel (edge access only)", which checks sign-ins less strictly than this server does now (profile "Cloudflare Tunnel + Access JWT (strict)"); DeckTerm does not lower its own sign-in check from the page, so if you want that, change the publish mode in the settings file on the server and restart DeckTerm.';
+  setRefusal({ error: sentence, reason: "sign_in_check_lowered" });
+  owner.pickSetupProfile("cloudflare-tunnel");
+  await owner.applySetupProfile();
+  expect(owner.statuses.at(-1)).toBe(sentence);
 });

@@ -44,8 +44,11 @@ export async function runBoundedCommand(
     timeoutMs,
     signal,
     stderr = false,
+    cwd,
   }: {
     env?: Record<string, string | undefined>;
+    /** The folder the command starts in (default: this process's own). */
+    cwd?: string;
     timeoutMs: number;
     signal?: AbortSignal;
     /** Also collect stderr (otherwise it is ignored). */
@@ -57,6 +60,7 @@ export async function runBoundedCommand(
   try {
     proc = Bun.spawn(argv, {
       env,
+      ...(cwd ? { cwd } : {}),
       stdin: "ignore",
       stdout: "pipe",
       stderr: stderr ? "pipe" : "ignore",
