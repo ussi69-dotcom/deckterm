@@ -56,7 +56,7 @@ In scope (defended):
 | Threat | Defense |
 | --- | --- |
 | Authenticated user A reading or modifying user B's files through the terminal, explorer, editor, git, search, upload or replace | Per-user isolation: every such operation runs as A's own Unix account through the root helper, or is refused (§9). Unix file permissions are the boundary. Without isolation there is no such boundary, which is why a second person needs isolation or a declared trusted team (§5). |
-| A member escalating through admin surfaces (rewriting the settings file in Setup, user management, grants) | Role-gated routes (`owner` / `admin`), deny-by-default capability checks, audited. |
+| A member escalating through admin surfaces (rewriting the settings file in Setup, user management, grants) | Role-gated routes (`owner` / `admin`), deny-by-default capability checks, audited. Setup's changes (`POST /api/onboarding/apply` and `/remediate`) pass only `requireOnboardingAdmin` in `backend/server.ts`, whose decision is `decideSetupAccess` (`backend/services/setup-access.ts`: anyone under the legacy bypass or in edge-tunnel mode, otherwise an enabled owner or administrator after bootstrap). The gate finds the caller's person the way every other gate does (the resolved person, `resolveCanonicalOwnerId`, so a person added after the first owner counts with their own role), and an identity conflict is refused. `GET /api/foundation/status` answers the same decision as `auth.maySetup`; the page's "Open Setup" button follows it as a courtesy, not as this protection. |
 | Unauthenticated access | Actor resolution fails closed with 401; the bootstrap gate (no owner yet) refuses every capability until the owner is made with the setup token. |
 | A disabled or revoked user continuing to act | Disabled wins over grants; disabling a person ends their sign-ins, terminals and connections, and under isolation stops their tmux server (§9.3). |
 | Forged identity headers | `cloudflare-access` mode verifies the Access token server-side (issuer, audience, signature); company sign-in uses the authorization code flow with PKCE and a nonce and keeps sessions server-side. Header-trusting `cloudflare-tunnel` mode is for one person behind the tunnel only and **refuses to start on an address that is not loopback** outside development unless `DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS=1` is set. |
@@ -192,6 +192,14 @@ installed production service or of its reverse proxy configuration.
   credential. A Bearer credential is not trusted by syntax alone: when supplied, it is
   verified as a Cloudflare Access JWT using the configured team and audience; required
   Access mode rejects a missing or invalid token.
+- A browser cannot read why an upgrade was refused, so the page may send one `POST` to the
+  terminal socket's own URL after repeated failed connects. It passes the same origin rule and
+  the same checks as the upgrade and answers the refusal's status and reason as JSON (`{ ok:
+  true }` when the upgrade would pass). Up to the attach decision it does what an upgrade
+  attempt does: it may bring a recorded session back into memory and record a missing session
+  row. After the decision it stops: it never opens a socket, writes no allow row and does not
+  cancel a scheduled close. Its deny rows carry `{ "check": true }`. It tells the caller
+  nothing the upgrade's own status did not.
 - File uploads are limited to 25 MiB plus 64 KiB multipart overhead; clipboard images to
   10 MiB plus that overhead. The server counts actual request bytes before parsing a form,
   including chunked requests, and cancels an upload after 30 seconds or client abort. The

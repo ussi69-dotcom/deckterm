@@ -608,3 +608,75 @@ test("a sign-out whose audit row cannot be written answers 500, leaves the sessi
   // Nothing changed for the session: it is still good.
   expect((await api("/api/auth/me", session.handle)).res.status).toBe(200);
 });
+
+
+// M8b fix round 2: the Setup gate (requireOnboardingAdmin) finds the person
+// the way every other gate does, through the resolved person
+// (resolveCanonicalOwnerId), so a person added in Settings, Users, whose
+// person id is not their login's id, is judged by their own role. The
+// status answer's auth.maySetup is the same decision. The remediation id is
+// not a real fix, so a call that passes the gate changes nothing; the doctor
+// reads an empty settings file made here.
+const OID_SETUP_ADMIN = "5e7a0000-0000-4000-8000-00000000ad01";
+const OID_SETUP_MEMBER = "5e7a0000-0000-4000-8000-00000000be02";
+
+async function addOidcPerson(handle: string, role: "admin" | "member", objectId: string) {
+  process.env.DECKTERM_TRUSTED_TEAM = "1";
+  try {
+    const added = await api("/api/users", handle, {
+      method: "POST",
+      body: { provider: "oidc", role, objectId },
+    });
+    expect({ status: added.res.status, body: added.json }).toMatchObject({ status: 200 });
+    return added.json.user.id as string;
+  } finally {
+    delete process.env.DECKTERM_TRUSTED_TEAM;
+  }
+}
+
+async function setupProbe(handle: string) {
+  const status = await api("/api/foundation/status", handle);
+  const remediate = await api("/api/onboarding/remediate", handle, {
+    method: "POST",
+    body: { remediationId: "m8b-not-a-real-fix" },
+  });
+  return {
+    role: status.json?.auth?.user?.role ?? null,
+    maySetup: status.json?.auth?.maySetup ?? null,
+    gate: remediate.res.status,
+    reason: remediate.json?.reason ?? null,
+  };
+}
+
+async function withEmptyDoctorSettings<T>(run: () => Promise<T>): Promise<T> {
+  const saved = {
+    env: process.env.DECKTERM_DOCTOR_ENV,
+    lifecycle: process.env.DECKTERM_DOCTOR_LIFECYCLE,
+  };
+  const envFile = join(stateDir, "m8b-doctor-empty.env");
+  await writeFile(envFile, "", { mode: 0o600 });
+  process.env.DECKTERM_DOCTOR_ENV = envFile;
+  process.env.DECKTERM_DOCTOR_LIFECYCLE = "0";
+  try {
+    return await run();
+  } finally {
+    if (saved.env === undefined) delete process.env.DECKTERM_DOCTOR_ENV;
+    else process.env.DECKTERM_DOCTOR_ENV = saved.env;
+    if (saved.lifecycle === undefined) delete process.env.DECKTERM_DOCTOR_LIFECYCLE;
+    else process.env.DECKTERM_DOCTOR_LIFECYCLE = saved.lifecycle;
+  }
+}
+
+test("M8b: an added administrator may use Setup and the status says so; an added member may not", async () => {
+  await withEmptyDoctorSettings(async () => {
+    const owner = signIn(ownerId, OID_OWNER);
+    const adminId = await addOidcPerson(owner.handle, "admin", OID_SETUP_ADMIN);
+    const memberId = await addOidcPerson(owner.handle, "member", OID_SETUP_MEMBER);
+
+    expect(await setupProbe(owner.handle)).toEqual({ role: "owner", maySetup: true, gate: 200, reason: null });
+    const admin = signIn(adminId, OID_SETUP_ADMIN);
+    expect(await setupProbe(admin.handle)).toEqual({ role: "admin", maySetup: true, gate: 200, reason: null });
+    const member = signIn(memberId, OID_SETUP_MEMBER);
+    expect(await setupProbe(member.handle)).toEqual({ role: "member", maySetup: false, gate: 403, reason: "missing_role" });
+  });
+});

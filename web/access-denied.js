@@ -26,6 +26,11 @@ function describeAccessDenied(payload, context = {}) {
   switch (payload.reason) {
     case "no_matching_root":
     case "forbidden_root": {
+      // A caller the server does not let into Setup (and one whose status
+      // answer has not arrived yet) finds nothing to change there: the
+      // sentence without the action, naming who can fix it (see
+      // setCallerMaySetup).
+      if (!callerMayOpenSetup()) return describeRootRefusalForMember(payload);
       // Root denials carry a server-written detail (backend/forbidden-root.ts)
       // that names the rejected path, the governing setting and the fix. Only
       // trust `message` when `setting` marks it as that detail.
@@ -128,6 +133,84 @@ function describeAccessDenied(payload, context = {}) {
     default:
       return describeOtherRefusal(payload);
   }
+}
+
+// Who may use Setup (M8b). Setup changes nothing for a caller the server
+// does not let in there: POST /api/onboarding/apply and /remediate pass only
+// requireOnboardingAdmin in backend/server.ts, whose decision is
+// decideSetupAccess (backend/services/setup-access.ts: anyone under the
+// legacy bypass or in edge-tunnel mode, otherwise an enabled owner or
+// administrator after the first owner exists). GET /api/foundation/status
+// answers that same decision as `auth.maySetup`, and the page offers "Open
+// Setup" only when it is true. Hiding the button is a courtesy, not the
+// protection: the server refuses whatever the page shows.
+//
+// In a page the value starts as false, "not known yet", until the status
+// answer arrives (see maySetupFromStatus). Where no page said anything (unit
+// tests, tools) it is undefined and the refusal is described for itself,
+// with the action a caller who may use Setup gets.
+let callerMaySetup = typeof window !== "undefined" ? false : undefined;
+
+function setCallerMaySetup(value) {
+  callerMaySetup = value === true;
+}
+
+// Back to "no page said anything" (for tests).
+function clearCallerMaySetup() {
+  callerMaySetup = undefined;
+}
+
+// auth.maySetup from a GET /api/foundation/status answer; anything else (an
+// older server without the field, a 401 answer, a failed read) is false.
+function maySetupFromStatus(status) {
+  const auth = status && typeof status === "object" ? status.auth : null;
+  return Boolean(auth && typeof auth === "object" && auth.maySetup === true);
+}
+
+function callerMayOpenSetup() {
+  return callerMaySetup === undefined || callerMaySetup === true;
+}
+
+// The locked-terminal overlay: Open Setup before the first owner exists
+// (it leads to Finish setup, which anyone may do then), otherwise only for a
+// caller who may use Setup.
+function setupOverlayOffersSetup({ bootstrapped } = {}) {
+  return bootstrapped === false || callerMayOpenSetup();
+}
+
+// A folder outside the allowed roots, told to someone who cannot add it:
+// what happened (the server's detail without its fix for the operator, which
+// is its `hint`), then who can fix it.
+const ASK_FOR_FOLDER = "Ask the DeckTerm owner or an administrator";
+
+function describeRootRefusalForMember(payload) {
+  const message = typeof payload.message === "string" ? payload.message.trim() : "";
+  const hint = typeof payload.hint === "string" ? payload.hint.trim() : "";
+  let text = "";
+  if (payload.setting && message && hint && message.endsWith(hint)) {
+    const what = message.slice(0, message.length - hint.length).trim();
+    if (what) {
+      text = `${what} ${ASK_FOR_FOLDER} to add this folder, or use one inside the allowed roots.`;
+    }
+  }
+  if (!text && payload.reason === "forbidden_root") {
+    const where = payload.path ? ` (${payload.path})` : "";
+    text =
+      `That folder${where} is outside the folders this server lets DeckTerm use (its allowed roots). ` +
+      `${ASK_FOR_FOLDER} to add it, or use a folder inside an allowed root.`;
+  }
+  if (!text) {
+    const where = payload.path ? `: ${payload.path}` : "";
+    text =
+      `This path is not inside any folder registered with DeckTerm${where}. ` +
+      `${ASK_FOR_FOLDER} to add the folder, or use a path inside an allowed root.`;
+  }
+  return {
+    text,
+    showSetupCta: false,
+    action: null,
+    code: payload.reason,
+  };
 }
 
 // Every other refusal a person can meet (the reasons below come from
@@ -742,10 +825,14 @@ function refusalText(payload, { status, scope = "", fallback = "" } = {}) {
 }
 
 const AccessDenied = {
+  clearCallerMaySetup,
   describeAccessDenied,
   planRefusalNotice,
   refusalText,
   knownRefusalReasons,
+  maySetupFromStatus,
+  setCallerMaySetup,
+  setupOverlayOffersSetup,
   setUnavailableSurfaces,
   unavailableSurface,
   describeUnavailableSurface,
@@ -760,6 +847,10 @@ if (typeof module !== "undefined" && module.exports) {
 }
 
 if (typeof exports !== "undefined") {
+  exports.clearCallerMaySetup = clearCallerMaySetup;
+  exports.maySetupFromStatus = maySetupFromStatus;
+  exports.setCallerMaySetup = setCallerMaySetup;
+  exports.setupOverlayOffersSetup = setupOverlayOffersSetup;
   exports.describeAccessDenied = describeAccessDenied;
   exports.planRefusalNotice = planRefusalNotice;
   exports.refusalText = refusalText;

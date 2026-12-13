@@ -383,7 +383,7 @@ test("opening a terminal without the folder: a plain sentence that names Setting
       path: null,
       setting: "root_grants",
       message:
-        "Cannot start a terminal there: the directory is outside the roots granted to you. Use a path inside one of your roots, or ask an admin to grant this root in Setup.",
+        "Cannot start a terminal there: the directory is outside the roots granted to you. Use a path inside one of your folders, or ask the DeckTerm owner or an administrator to give you this folder in Settings, Users.",
     },
   ];
   for (const payload of payloads) {
@@ -477,7 +477,7 @@ test("Files, Git and Search: a folder the person was not given is one plain sent
       reason: "forbidden_root",
       path: "/srv/other",
       setting: "root_grants",
-      message: '"/srv/other" is outside the roots granted to you. Use a path inside one of your roots, or ask an admin to grant this root in Setup.',
+      message: '"/srv/other" is outside the roots granted to you. Use a path inside one of your folders, or ask the DeckTerm owner or an administrator to give you this folder in Settings, Users.',
     },
   ]) {
     const out = describeAccessDenied(payload);
@@ -935,7 +935,7 @@ test("a folder the person was not given, answered as no matching root under isol
     reason: "no_matching_root",
     path: "/srv/team",
     setting: "root_grants",
-    message: '"/srv/team" is outside the roots granted to you. Use a path inside one of your roots, or ask an admin to grant this root in Setup.',
+    message: '"/srv/team" is outside the roots granted to you. Use a path inside one of your folders, or ask the DeckTerm owner or an administrator to give you this folder in Settings, Users.',
   });
   expect(out.text).toBe(
     "You can't use this folder: you have not been given it yet. The DeckTerm owner or an administrator can give you a folder in Settings, Users.",
@@ -986,4 +986,126 @@ test("planRefusalNotice: a bare code from the server never becomes the toast's t
   );
   const forbidden = planRefusalNotice({ title: "t", status: 403, payload: {} });
   expect(forbidden.body).toContain("Settings, Users");
+});
+
+// M8b: "Open Setup" only for people who can do something there. The page
+// tells the module whether the caller may use Setup (GET
+// /api/foundation/status auth.maySetup, the server's own onboarding
+// decision); a caller who may keeps the action, one who may not, or whose
+// answer has not arrived yet, gets the sentence without it, naming who can
+// fix it. Without any word from a page (these tests above, tools) the module
+// describes the refusal itself.
+import {
+  clearCallerMaySetup,
+  maySetupFromStatus,
+  setCallerMaySetup,
+  setupOverlayOffersSetup,
+} from "./access-denied";
+
+const FOLDER_REFUSALS = [
+  {
+    error: "Forbidden terminal root",
+    reason: "forbidden_root",
+    path: "/opt/x",
+    setting: "ALLOWED_FILE_ROOTS",
+    hint: "Choose a directory inside an allowed root, or add the directory to ALLOWED_FILE_ROOTS in the DeckTerm service environment and restart DeckTerm.",
+    message:
+      'Cannot start a terminal in "/opt/x": it is outside the allowed roots (ALLOWED_FILE_ROOTS). Choose a directory inside an allowed root, or add the directory to ALLOWED_FILE_ROOTS in the DeckTerm service environment and restart DeckTerm.',
+  },
+  { error: "Forbidden search root", reason: "forbidden_root", path: "/srv/x" },
+  { error: "Forbidden path", reason: "no_matching_root", path: "/srv/elsewhere" },
+];
+
+function withSetup(maySetup, run) {
+  setCallerMaySetup(maySetup);
+  try {
+    return run();
+  } finally {
+    clearCallerMaySetup();
+  }
+}
+
+test("M8b: a caller who may not use Setup reads who can fix the folder and gets no Open Setup", () => {
+  for (const role of [false, null, undefined, "yes"]) {
+    withSetup(role, () => {
+      for (const payload of FOLDER_REFUSALS) {
+        const out = describeAccessDenied(payload);
+        expect({ role, reason: payload.reason, action: out.action, cta: out.showSetupCta }).toEqual({
+          role,
+          reason: payload.reason,
+          action: null,
+          cta: false,
+        });
+        expect(out.text).toContain("Ask the DeckTerm owner or an administrator");
+        expect(out.text).not.toMatch(/\bSetup\b/);
+        // The service environment is not something a member can change.
+        expect(out.text).not.toContain("restart DeckTerm");
+        if (payload.path) expect(out.text).toContain(payload.path);
+        const notice = planRefusalNotice({ title: "Couldn't open a terminal", status: 403, payload });
+        expect(notice.action).toBe(null);
+        expect(notice.body).toBe(out.text);
+        expect(refusalText(payload, { status: 403 })).toBe(out.text);
+      }
+    });
+  }
+});
+
+test("M8b: a caller who may use Setup keeps Open Setup and the server's own detail", () => {
+  for (const role of [true]) {
+    withSetup(role, () => {
+      for (const payload of FOLDER_REFUSALS) {
+        const out = describeAccessDenied(payload);
+        expect(out.action).toBe("setup");
+        expect(out.showSetupCta).toBe(true);
+        expect(planRefusalNotice({ title: "t", status: 403, payload }).action).toBe("setup");
+      }
+      expect(describeAccessDenied(FOLDER_REFUSALS[0]).text).toBe(FOLDER_REFUSALS[0].message);
+    });
+  }
+});
+
+test("M8b: may-setup comes only from the status answer's auth.maySetup, not from a role", () => {
+  expect(maySetupFromStatus({ auth: { user: null, maySetup: true } })).toBe(true);
+  expect(maySetupFromStatus({ auth: { user: { id: "u", role: "owner", disabled: false }, maySetup: false } })).toBe(false);
+  // An older server without the field, a 401 answer, no answer: not known, so no.
+  expect(maySetupFromStatus({ auth: { user: { id: "u", role: "owner", disabled: false } } })).toBe(false);
+  expect(maySetupFromStatus({ httpStatus: 401, reason: null })).toBe(false);
+  expect(maySetupFromStatus(null)).toBe(false);
+  expect(maySetupFromStatus({ auth: { maySetup: "true" } })).toBe(false);
+});
+
+test("M8b: a status answer with maySetup and no person (legacy bypass, edge tunnel) keeps Open Setup", () => {
+  withSetup(maySetupFromStatus({ auth: { user: null, maySetup: true } }), () => {
+    for (const payload of FOLDER_REFUSALS) {
+      expect(describeAccessDenied(payload).action).toBe("setup");
+    }
+  });
+});
+
+test("M8b: in a page may-setup is 'not known yet' (no) until the status answer arrives", () => {
+  const source = readFileSync(join(import.meta.dir, "access-denied.js"), "utf8");
+  const pageModule = new Function("window", "module", "exports", `${source}\nreturn AccessDenied;`)(
+    {},
+    undefined,
+    undefined,
+  );
+  const before = pageModule.describeAccessDenied(FOLDER_REFUSALS[2]);
+  expect(before.action).toBe(null);
+  expect(before.text).toContain("Ask the DeckTerm owner or an administrator");
+  pageModule.setCallerMaySetup(true);
+  expect(pageModule.describeAccessDenied(FOLDER_REFUSALS[2]).action).toBe("setup");
+});
+
+test("M8b: the locked-terminal overlay offers Setup before the first owner exists, or to a caller who may use Setup", () => {
+  withSetup(false, () => {
+    expect(setupOverlayOffersSetup({ bootstrapped: false })).toBe(true);
+    expect(setupOverlayOffersSetup({ bootstrapped: true })).toBe(false);
+    expect(setupOverlayOffersSetup({})).toBe(false);
+  });
+  withSetup(null, () => {
+    expect(setupOverlayOffersSetup({ bootstrapped: true })).toBe(false);
+  });
+  withSetup(true, () => {
+    expect(setupOverlayOffersSetup({ bootstrapped: true })).toBe(true);
+  });
 });

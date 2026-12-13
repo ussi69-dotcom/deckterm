@@ -600,6 +600,11 @@ class ReconnectingWebSocket {
       ReconnectingWebSocket.wantsScrollPosition(url) && window.ScrollIndicator
         ? window.ScrollIndicator.createScrollPositionState()
         : null;
+    // M8b: at most one "why was it refused?" question per failed series
+    // (reconnect-classify.js); an open connection or Retry starts a new one.
+    this.refusalCheck =
+      window.ReconnectClassify?.createRefusalCheckGate?.() || null;
+    this.refusal = null;
     this.connect();
   }
 
@@ -635,6 +640,7 @@ class ReconnectingWebSocket {
     socket.onopen = () => {
       if (!this.isCurrentSocket(socket)) return;
       socketOpened = true;
+      this.refusalCheck?.reset();
       this.restartSince = null;
       this.restartTries = 0;
       this.startHeartbeat(socket);
@@ -922,6 +928,20 @@ class ReconnectingWebSocket {
           this.callbacks.onStatusChange("setup_required");
           return;
         }
+        // M8b: the server said why it refuses the upgrade. Sign-in ended
+        // (company sign-in) stops with "Sign in again"; any other refusal
+        // stops with its sentence instead of trying again.
+        if (outcome === "signin") {
+          this.stopForSignIn();
+          return;
+        }
+        if (outcome === "refused") {
+          this.intentionallyClosed = true;
+          this.awaitingReconnectReady = false;
+          this.discardQueuedInput({ notify: true });
+          this.callbacks.onStatusChange("refused", this.refusal);
+          return;
+        }
         // Genuinely transient — continue reconnecting.
         this.callbacks.onStatusChange("reconnecting", {
           attempt: this.retryCount,
@@ -958,6 +978,22 @@ class ReconnectingWebSocket {
   }
 
   async classifyReconnect() {
+    // M8b: once per failed series, ask the server why first (the upgrade's
+    // own checks, answered as JSON). A clear answer decides; no answer or
+    // "it would be accepted now" falls through to the probes below.
+    this.refusal = null;
+    const classify = window.ReconnectClassify;
+    if (classify?.askWhyRefused && this.refusalCheck?.take()) {
+      const answer = await classify.askWhyRefused(fetch, this.url);
+      const outcome = classify.classifyRefusalCheck({
+        ...answer,
+        companySignIn: Boolean(this.callbacks.isCompanySignIn?.()),
+      });
+      if (outcome !== "retry") {
+        if (outcome === "refused") this.refusal = answer;
+        return outcome;
+      }
+    }
     let catalogOk = false;
     let catalogStatus = 0;
     let terminalInCatalog = false;
@@ -1146,6 +1182,7 @@ class ReconnectingWebSocket {
 
   retry() {
     this.retryCount = 0;
+    this.refusalCheck?.reset();
     this.intentionallyClosed = false;
     this.awaitingReconnectReady = false;
     this.connect();
@@ -6875,11 +6912,13 @@ class TerminalManager {
           const body = await res.json().catch(() => null);
           this.setupStatus = { httpStatus: 401, reason: body?.reason || null };
           this.setupStatusStale = false;
+          this.noteSetupAccess(this.setupStatus);
         } else if (res.ok) {
           this.setupStatus = await res.json();
           this.setupStatusStale = false;
           this.noteCompanySignIn(this.setupStatus);
           this.noteUnavailableSurfaces(this.setupStatus);
+          this.noteSetupAccess(this.setupStatus);
         }
       } catch {
         // Unknown status: New terminal and its refusal toast still work.
@@ -12917,6 +12956,7 @@ class TerminalManager {
         "exited",
         "taken_over",
         "setup_required",
+        "refused",
       ].includes(normalized)
     ) {
       return "disconnected";
@@ -13952,6 +13992,13 @@ class TerminalManager {
     return true;
   }
 
+  // M8b: whether a folder refusal offers Open Setup follows the server's
+  // own onboarding decision, answered as auth.maySetup (web/access-denied.js).
+  noteSetupAccess(status) {
+    const mayOf = window.AccessDenied?.maySetupFromStatus;
+    window.AccessDenied?.setCallerMaySetup?.(mayOf ? mayOf(status) : false);
+  }
+
   // Per-user isolation (plan slice I12): the features the server lists as
   // unavailable in this mode (runtime.unavailableSurfaces, empty with
   // isolation off), read from status answers this page already fetches, so
@@ -13985,6 +14032,7 @@ class TerminalManager {
         if (!res.ok) return this.allowedRoots;
         const status = await res.json();
         this.noteUnavailableSurfaces(status);
+        this.noteSetupAccess(status);
         const roots = (Array.isArray(status?.roots) ? status.roots : [])
           .filter((root) => root && root.status !== "missing")
           .map((root) => root.path)
@@ -18106,6 +18154,13 @@ class TerminalManager {
     t.reconnectCountdownTimer = null;
 
     const formatAttempt = window.ReconnectClassify.formatReconnectAttempt;
+    // M8b: Open Setup only where it can help (before the first owner exists,
+    // or for a caller the server lets into Setup, auth.maySetup); the server
+    // enforces the same (decideSetupAccess).
+    const offersSetup =
+      window.AccessDenied?.setupOverlayOffersSetup?.({
+        bootstrapped: this.setupStatus?.bootstrap?.bootstrapped,
+      }) ?? true;
     const overlayConfigs = {
       connected: { hidden: true },
       reconnecting: {
@@ -18150,7 +18205,24 @@ class TerminalManager {
         message:
           "Terminal access is locked — server setup (bootstrap) or permission is required.",
         actions: `
-        <button class="btn btn-primary" data-overlay-action="setup">Open Setup</button>
+        ${offersSetup ? '<button class="btn btn-primary" data-overlay-action="setup">Open Setup</button>' : ""}
+        <button class="btn" data-overlay-action="retry">Retry</button>
+        <button class="btn" data-overlay-action="close">Close</button>
+      `,
+      },
+      // M8b: the server refused this terminal's connection and said why
+      // (ReconnectingWebSocket asked once); reconnecting has stopped.
+      refused: {
+        icon: "🔒",
+        message:
+          status === "refused"
+            ? window.ReconnectClassify.refusedOverlayMessage?.(
+                extra || {},
+                window.AccessDenied?.refusalText,
+              )
+            : "",
+        actions: `
+        <button class="btn btn-primary" data-overlay-action="new-terminal">New Terminal</button>
         <button class="btn" data-overlay-action="retry">Retry</button>
         <button class="btn" data-overlay-action="close">Close</button>
       `,

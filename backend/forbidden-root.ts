@@ -68,7 +68,7 @@ export function forbiddenRootDetail({
 
   if (scope === "granted") {
     const hint =
-      "Use a path inside one of your roots, or ask an admin to grant this root in Setup.";
+      "Use a path inside one of your folders, or ask the DeckTerm owner or an administrator to give you this folder in Settings, Users.";
     return {
       path: echoed,
       setting: GRANTED_ROOTS_SETTING,
