@@ -889,6 +889,39 @@ The owner's four approved parts map onto this order: colours and type are slices
   reduced motion on the right): P3, the tools sheet opening and closing on a phone; D2's toast stack; and D2
   while a session starts to need you, zoomed to its tab and its row and slowed four times.
 
+- **Polish A, 13 December 2026.** Three places of the finished look that read as unfinished. **A cut word in a
+  tab's badge.** With five or ten tabs on a 1440 px window every tab is in the `cramped` copy-fit stage and gives
+  its badge 31 to 36 px, so "Claude" read "Claud" (`.tabs[data-layout] .tab-signal-badge` is a 64 px slot, never
+  wider than the tab's copy, and the inline-flex badge clips its word without an ellipsis). Now a badge whose word
+  does not fit shows its dot alone in the badge's 18 px row, without the pill's edge and fill (a dot inside a ring
+  would read as a second state shape; the operator's change to the first build): `syncDesktopTabCopyFits` in `web/app.js` decides the
+  stages exactly as before, with the full word, and then `syncDesktopTabBadgeFits` reads each tab's badge (its
+  scroll and client width, from the layout the stage pass has just measured) and marks the tab
+  `data-badge-fit="dot"`; it reads every tab before it writes, so it adds no layout pass. The stylesheet shows
+  the dot only (font size 0 keeps the word in the badge's text, so the tooltip and the tab's accessible name still
+  carry it) and keeps the badge's 64 px slot in the one-row stages by a margin, so no label loses a pixel. It
+  applies to the badges with a dot: an agent's name and "Running". Ports and worktree badges have no dot and stay as
+  they were (their word is cut in the middle, "rts 41"; a question for the owner). The tab boxes, the stages and
+  the label widths written with `DECKTERM_QA_LOOK_TABS=1` are byte for byte the same before and after, in every
+  scene. **A count broken from its word.** The Agents summary broke "1 / error" and "1 / working" at 240 px. Now
+  `fillSummary` in `web/agent-overview.js` puts each group ("1 needs you ·", "1 error ·", ..., "1 working") in a
+  `.agents-summary-part` that does not wrap, with a plain space between the groups, so a line breaks only after a
+  "·". The text, `textContent` and what a screen reader reads are unchanged. `renderAgentListHtml` still returns
+  the plain text (a unit test pins the substring "1 needs you · 1 working" in its HTML); `web/app.js` fills the
+  parts right after it sets the list's HTML (Agents panel and IDE view) and in the Sessions sheet's agents bar.
+  The panel's head and the agents bar keep their heights (the boxes of slice 11's scenes are the same). **Another
+  word for a state.** A Sessions row's attention pill said "Finished" and "Needs your input" where the Agents panel
+  says "Done" and "Needs you". `ATTENTION_KIND_LABELS` in `web/app.js` (the pill and the attention line of a
+  tab's tooltip) now uses the state's word for the three kinds that are states (Needs you, Done, Error);
+  "Notification" (`info`, not a state) stays. The agent pill ("claude · idle") takes its word from
+  `agentChipState` in `web/agent-overview.js`: the screen status as before ("needs you", "working", "idle"),
+  "working" for an output state of "thinking" or "responding" (both Working, design 3.3), and "needs you" instead
+  of "needs input" for a fresh notification. No pill was added or removed. Not changed: the tier icon's tooltip
+  ("Finished", "Needs your answer", shared with the Agents rows and pinned in `web/agent-overview.test.js`), the
+  notification toasts' "Needs your input" (`web/task-signals.js`) and the palette's "thinking" and "responding"
+  (`agentActivityWord`, pinned in `web/terminal-colors.test.js`). New unit cases: `web/tab-badge-fit.test.js` (8,
+  registered in `test:unit`), `web/agent-overview.test.js` (9) and `web/styles-cascade.test.js` (2).
+
 ## What needs the owner
 
 | Decision | Recommendation in the design | Blocks |
