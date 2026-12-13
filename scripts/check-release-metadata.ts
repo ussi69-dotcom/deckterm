@@ -7,8 +7,15 @@
 // --tag <tag> the tag must be "v" followed by package.json's version, and that
 // version must have its own heading; "Unreleased" alone does not pass.
 //
-// Reads only package.json and CHANGELOG.md, uses no network, prints one plain
-// line per problem and exits 1 when there is any.
+// Release download lines (guided install), in both modes: the install guide
+// (docs/install-dedicated-server.md) and README.md show how to download one
+// named release. In a line that names deckterm-<version>.tar.gz or
+// /releases/download/v<version>/ (a command continued with a backslash counts
+// as one line), every version named must be package.json's version. A file
+// without such a line, or no file at all, passes.
+//
+// Reads only package.json, CHANGELOG.md and those two documents, uses no
+// network, prints one plain line per problem and exits 1 when there is any.
 //
 //   bun run scripts/check-release-metadata.ts [<folder>] [--tag <tag>]   (default: this repository)
 import { readFileSync } from "node:fs";
@@ -17,11 +24,39 @@ import { join, resolve } from "node:path";
 // Semantic Versioning: 1.2.3, optionally with a pre-release such as -rc.1.
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const HEADING_PATTERN = /^## \[([^\]]+)\]/gm;
+/** A release download line: it names the archive or a download address. */
+const DOWNLOAD_LINE_PATTERN =
+  /deckterm-\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+?)?\.tar\.gz|\/releases\/download\/v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\//;
+/** Every version a line names (after ".tar.gz" is taken out), with or without "v". */
+const VERSION_IN_LINE_PATTERN = /(?<![0-9A-Za-z.])v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]*[0-9A-Za-z])?)(?![0-9A-Za-z]|\.[0-9])/g;
+/** The documents the command checks, relative to the repository folder. */
+export const DOWNLOAD_DOCUMENTS = ["docs/install-dedicated-server.md", "README.md"] as const;
+
+/** The release download lines of one document that name another version than
+ *  package.json's, one problem per line and version. */
+export function checkDownloadLines(version: string, name: string, text: string): string[] {
+  const problems: string[] = [];
+  const physical = text.split("\n");
+  for (let i = 0; i < physical.length; i++) {
+    const first = i + 1;
+    let line = physical[i]!;
+    // A command continued with a backslash is one line.
+    while (/\\\s*$/.test(line) && i + 1 < physical.length) line = line.replace(/\\\s*$/, " ") + physical[++i];
+    if (!DOWNLOAD_LINE_PATTERN.test(line)) continue;
+    const named = new Set([...line.replace(/\.tar\.gz/g, " ").matchAll(VERSION_IN_LINE_PATTERN)].map((m) => m[1]!));
+    for (const other of named) {
+      if (other !== version) {
+        problems.push(`${name}, line ${first}: a release download line names version ${other}, but package.json says ${version}; update the line`);
+      }
+    }
+  }
+  return problems;
+}
 
 export function checkReleaseMetadata(
   packageJsonText: string,
   changelogText: string,
-  options: { tag?: string } = {},
+  options: { tag?: string; documents?: Record<string, string | null> } = {},
 ): string[] {
   let pkg: unknown;
   try {
@@ -35,6 +70,9 @@ export function checkReleaseMetadata(
     return [`package.json version "${version}" is not a version number like 1.2.3 or 1.0.0-rc.1`];
   }
   const headings = [...changelogText.matchAll(HEADING_PATTERN)].map((m) => m[1]!.trim());
+  const documents = Object.entries(options.documents ?? {}).flatMap(([name, text]) =>
+    text === null ? [] : checkDownloadLines(version, name, text),
+  );
   if (options.tag !== undefined) {
     const problems: string[] = [];
     if (options.tag !== "v" + version) {
@@ -43,12 +81,12 @@ export function checkReleaseMetadata(
     if (!headings.includes(version)) {
       problems.push(`a release needs its own heading: CHANGELOG.md has no heading "## [${version}]"`);
     }
-    return problems;
+    return [...problems, ...documents];
   }
-  if (headings.includes(version)) return [];
+  if (headings.includes(version)) return documents;
   // Nothing released yet: only the Unreleased section exists.
-  if (headings.length > 0 && headings.every((h) => h === "Unreleased")) return [];
-  return [`package.json says version ${version}, but CHANGELOG.md has no heading "## [${version}]"`];
+  if (headings.length > 0 && headings.every((h) => h === "Unreleased")) return documents;
+  return [`package.json says version ${version}, but CHANGELOG.md has no heading "## [${version}]"`, ...documents];
 }
 
 if (import.meta.main) {
@@ -81,7 +119,8 @@ if (import.meta.main) {
   if (packageJsonText === null) problems.push("package.json is missing or cannot be read");
   if (changelogText === null) problems.push("CHANGELOG.md is missing or cannot be read");
   if (packageJsonText !== null && changelogText !== null) {
-    problems.push(...checkReleaseMetadata(packageJsonText, changelogText, tag === undefined ? {} : { tag }));
+    const documents = Object.fromEntries(DOWNLOAD_DOCUMENTS.map((name) => [name, read(name)]));
+    problems.push(...checkReleaseMetadata(packageJsonText, changelogText, tag === undefined ? { documents } : { tag, documents }));
   }
   for (const problem of problems) console.error(problem);
   process.exit(problems.length ? 1 : 0);

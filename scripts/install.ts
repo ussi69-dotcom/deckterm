@@ -3,6 +3,7 @@
 // docs/plans/2026-12-12-first-run-and-installer.md and the design's section 3.2).
 // Run it through the wrapper, as the account DeckTerm will run under:
 //
+//   bash scripts/install.sh --guide
 //   bash scripts/install.sh --public-origin https://deckterm.example.test \
 //     --cf-team <team> --cf-aud <aud tag>
 //   bash scripts/install.sh --public-origin https://deckterm.example.test \
@@ -11,7 +12,9 @@
 //   bash scripts/install.sh --uninstall [--purge]
 //   bash scripts/install.sh --adopt
 //
-// The second form is company sign-in with Microsoft Entra ID (installer slice
+// The first form asks a few questions and builds the argument list of a new
+// install for the person (guided mode, near the end of this file).
+// The third form is company sign-in with Microsoft Entra ID (installer slice
 // 15): DeckTerm's own company sign-in check (backend/services/oidc-config.ts,
 // the one the server runs at start-up) reads the key and certificate before
 // anything changes, and again on the written settings file.
@@ -2658,9 +2661,12 @@ async function removePath(path: string, what: "file" | "link" | "tree" | "empty-
 // ── Command line ─────────────────────────────────────────────────────────
 
 export const USAGE = [
-  "usage: bash scripts/install.sh --public-origin <https://host> [options]",
+  "usage: bash scripts/install.sh --guide                      (start here: asks a few questions, then shows the command and the plan)",
+  "       bash scripts/install.sh --public-origin <https://host> [options]",
   "       bash scripts/install.sh --adopt",
   "       bash scripts/install.sh --uninstall [--purge]",
+  "",
+  "--guide takes no other option: at the end it prints the whole command, to keep, review or run again (add --sudo there if you want it).",
   "",
   "options for a new install:",
   "  --publish-mode cloudflare-access|cloudflare-tunnel   (default cloudflare-access)",
@@ -2684,6 +2690,23 @@ export const USAGE = [
 
 export class UsageError extends Error {}
 
+/** The options that take a value, and the flag each one sets (parseArgs, and
+ *  the guide, which names an option only through this table). */
+export const VALUE_FLAGS: Readonly<Record<string, keyof InstallFlags>> = {
+  "--public-origin": "publicOrigin",
+  "--publish-mode": "publishMode",
+  "--cf-team": "cfTeam",
+  "--cf-aud": "cfAud",
+  "--port": "port",
+  "--allowed-roots": "allowedRoots",
+  "--owner-email": "ownerEmail",
+  "--state-dir": "stateDir",
+  "--entra-tenant": "entraTenant",
+  "--entra-client-id": "entraClientId",
+  "--entra-key-file": "entraKeyFile",
+  "--entra-cert-file": "entraCertFile",
+};
+
 export function parseArgs(argv: string[]): InstallFlags {
   const flags: InstallFlags = {
     mode: "install",
@@ -2693,20 +2716,7 @@ export function parseArgs(argv: string[]): InstallFlags {
     sudo: false,
     purge: false,
   };
-  const valueFlags: Record<string, keyof InstallFlags> = {
-    "--public-origin": "publicOrigin",
-    "--publish-mode": "publishMode",
-    "--cf-team": "cfTeam",
-    "--cf-aud": "cfAud",
-    "--port": "port",
-    "--allowed-roots": "allowedRoots",
-    "--owner-email": "ownerEmail",
-    "--state-dir": "stateDir",
-    "--entra-tenant": "entraTenant",
-    "--entra-client-id": "entraClientId",
-    "--entra-key-file": "entraKeyFile",
-    "--entra-cert-file": "entraCertFile",
-  };
+  const valueFlags = VALUE_FLAGS;
   let uninstall = false;
   let adopt = false;
   for (let i = 0; i < argv.length; i++) {
@@ -2749,7 +2759,21 @@ export type MainDeps = GatherDeps & {
   now?: () => Date;
 };
 
+const ROOT_REFUSAL =
+  "install: refused: this installer never runs as root. Run it as the account DeckTerm will run under; the root step is a separate command it prints.";
+
 export async function runInstaller(argv: string[], deps: MainDeps): Promise<number> {
+  // Guided mode stands alone: the dialogue is never the way to a root command
+  // (--sudo), and no other option is mixed into its answers.
+  if (argv.includes("--guide")) {
+    if (argv.length !== 1) {
+      deps.log(GUIDE_STANDS_ALONE);
+      return 2;
+    }
+    return runGuide(deps);
+  }
+  // Only a run with no arguments at all gets this line; then the same output as before.
+  if (argv.length === 0) deps.log(GUIDE_POINTER);
   if (argv.includes("--help") || argv.includes("-h")) {
     deps.log(USAGE);
     return 0;
@@ -2763,7 +2787,7 @@ export async function runInstaller(argv: string[], deps: MainDeps): Promise<numb
     return 2;
   }
   if (deps.euid === 0) {
-    deps.log("install: refused: this installer never runs as root. Run it as the account DeckTerm will run under; the root step is a separate command it prints.");
+    deps.log(ROOT_REFUSAL);
     return 1;
   }
   if (flags.mode === "uninstall" && flags.purge) {
@@ -2812,10 +2836,553 @@ export async function runInstaller(argv: string[], deps: MainDeps): Promise<numb
   return executePlan(plan, { log: deps.log, run: deps.run, validate: deps.validate, validateCompanySignIn: deps.validateCompanySignIn, readSettings: deps.readSettings, env });
 }
 
-async function readLineFromStdin(prompt: string): Promise<string | null> {
-  process.stderr.write(prompt);
-  for await (const line of console) return line;
+// ── Guided mode ──────────────────────────────────────────────────────────
+//
+// bash scripts/install.sh --guide asks a few questions in plain words and
+// turns the answers into the argument list a person would otherwise type. It
+// holds no rule of its own about which values or combinations are valid:
+// after each answer the argument list so far goes through parseArgs,
+// gatherFacts and planInstall, exactly as in a flag-driven run, and a refusal
+// that names the question's option, or that this answer alone brought in, is
+// shown and the question asked again. Then it prints the same install as one
+// command and the installer's plan, and only after a final yes does it call
+// runInstaller with that argument list: the same code path as the command,
+// never with --sudo. Nothing is written, created or started before that yes
+// (gatherFacts only reads the machine). The guide prints back only values it
+// asked for by name and the installer accepted (in that command); an answer it
+// does not take is never repeated, and the installer's refusals repeat none.
+
+/** The extra first line of a run with no arguments at all. */
+export const GUIDE_POINTER =
+  "New here? bash scripts/install.sh --guide asks a few questions, then shows the command and the plan before anything changes.";
+/** --guide with anything else, --sudo included: one line, nothing asked. */
+export const GUIDE_STANDS_ALONE =
+  "install: --guide stands alone: run bash scripts/install.sh --guide with nothing after it. It prints the whole command at the end; add an option such as --sudo to that command instead.";
+export const GUIDE_INPUT_ENDED =
+  "The guide stops: the input ended (no terminal, or a closed pipe) before every question was answered. Nothing was changed.";
+export const GUIDE_THREE_TIMES =
+  "The guide stops: three answers to the same question were not accepted. Nothing was changed. docs/install-dedicated-server.md explains each value.";
+export const GUIDE_KEY_PASTED =
+  "The guide stops: that looks like a key or certificate. The guide takes only the path of a file, never its contents, so it read the rest of the pasted block without keeping it. Nothing was changed. Section 8.3 of docs/install-dedicated-server.md makes the key file; give its path.";
+export const GUIDE_ROOT_STEP_AGAIN = "After the root step, run this again:";
+
+type GuideWay = "access" | "tunnel" | "entra";
+type GuideValueKey =
+  | "publicOrigin"
+  | "cfTeam"
+  | "cfAud"
+  | "ownerEmail"
+  | "entraTenant"
+  | "entraClientId"
+  | "entraKeyFile"
+  | "entraCertFile"
+  | "port"
+  | "stateDir"
+  | "allowedRoots";
+
+/** The answers so far; only guideArgs turns them into options. */
+export type GuideAnswers = {
+  way: GuideWay | null;
+  values: Partial<Record<GuideValueKey, string>>;
+  isolation: boolean;
+  withBackup: boolean;
+};
+
+type GuideState = {
+  answers: GuideAnswers;
+  /** "Keep these?" for the port, the state folder and the allowed folders. */
+  keepDefaults: boolean;
+  /** Questions of those three asked anyway, because the installer refused their default. */
+  askAlso: Set<string>;
+};
+
+/** The options a Cloudflare Tunnel for one person becomes (install guide 1.5). */
+const GUIDE_TUNNEL_OPTIONS = ["--publish-mode", "cloudflare-tunnel", "--single-tenant"];
+const GUIDE_VALUE_ORDER: GuideValueKey[] = [
+  "cfTeam",
+  "cfAud",
+  "ownerEmail",
+  "entraTenant",
+  "entraClientId",
+  "entraKeyFile",
+  "entraCertFile",
+  "port",
+  "stateDir",
+  "allowedRoots",
+];
+const GUIDE_DEFAULTED = ["port", "stateDir", "allowedRoots"];
+
+function guideOption(key: keyof InstallFlags): string {
+  const found = Object.entries(VALUE_FLAGS).find(([, flag]) => flag === key);
+  if (!found) throw new Error("no installer option sets " + key);
+  return found[0];
+}
+
+/** The argument list the answers make, in a fixed order. Never --sudo. */
+export function guideArgs(a: GuideAnswers): string[] {
+  const argv: string[] = [];
+  const add = (key: GuideValueKey) => {
+    const value = a.values[key];
+    if (value !== undefined) argv.push(guideOption(key), value);
+  };
+  add("publicOrigin");
+  if (a.way === "tunnel") argv.push(...GUIDE_TUNNEL_OPTIONS);
+  for (const key of GUIDE_VALUE_ORDER) add(key);
+  if (a.isolation) argv.push("--isolation");
+  if (a.withBackup) argv.push("--with-backup");
+  return argv;
+}
+
+/** The questions for the answers so far, in order; all: with the three
+ *  defaulted ones even when they are kept. */
+function guideQuestionIds(s: GuideState, all = false): string[] {
+  const way = s.answers.way;
+  const ids = ["way", "publicOrigin"];
+  if (way === "access") ids.push("cfTeam", "cfAud", "ownerEmail");
+  if (way === "entra") ids.push("entraTenant", "entraClientId", "entraKeyFile", "entraCertFile");
+  if (way !== "tunnel") ids.push("isolation");
+  ids.push("withBackup", "defaults");
+  for (const id of GUIDE_DEFAULTED) if (all || !s.keepDefaults || s.askAlso.has(id)) ids.push(id);
+  return ids;
+}
+
+type GuideQuestion = {
+  /** The options whose refusals belong to this question. */
+  options: string[];
+  /** The question with its one-line explanation; the last line is the prompt. */
+  text: string[];
+  /** Takes the trimmed answer. Returns why it was not taken (only the guide's
+   *  own questions of form: 1, 2 or 3; y or n; an empty answer with no
+   *  default), or null. */
+  take: (answer: string, s: GuideState, home: string) => string | null;
+  /** Removes this question's part of the answers. */
+  clear: (s: GuideState) => void;
+};
+
+const GUIDE_ANSWER_NEEDED = "this question needs an answer; it has no default.";
+/** Arrow keys and pasted binary arrive as control characters. They never reach
+ *  the checks: a command line cannot carry a NUL byte at all, and the installer
+ *  refuses the others in a value anyway. */
+const GUIDE_CONTROL_CHARACTER = "the answer holds a control character (an arrow key, or something pasted); type it again.";
+const GUIDE_Y_OR_N = "answer y or n, or press Enter for the value in brackets.";
+
+function guideYesNo(answer: string, fallback: boolean): boolean | null {
+  const a = answer.toLowerCase();
+  if (a === "") return fallback;
+  if (a === "y" || a === "yes") return true;
+  if (a === "n" || a === "no") return false;
   return null;
+}
+
+/** ~ and ~/... as the shell turns them into the home folder at the start of a word. */
+function guideHomePath(value: string, home: string): string {
+  if (value === "~") return home;
+  return value.startsWith("~/") ? home + value.slice(1) : value;
+}
+
+function guideValue(
+  key: GuideValueKey,
+  q: { text: string[]; required?: boolean; fallback?: string; path?: boolean; normalize?: (value: string, home: string) => string },
+): GuideQuestion {
+  return {
+    options: [guideOption(key)],
+    text: q.text,
+    take: (answer, s, home) => {
+      let value = answer === "" ? q.fallback : answer;
+      if (value === undefined) {
+        if (q.required) return GUIDE_ANSWER_NEEDED;
+        delete s.answers.values[key];
+        return null;
+      }
+      if (q.path) value = guideHomePath(value, home);
+      if (q.normalize) value = q.normalize(value, home);
+      s.answers.values[key] = value;
+      return null;
+    },
+    clear: (s) => {
+      delete s.answers.values[key];
+    },
+  };
+}
+
+function guideYesNoQuestion(text: string[], fallback: boolean, set: (s: GuideState, value: boolean) => void, options: string[]): GuideQuestion {
+  return {
+    options,
+    text,
+    take: (answer, s) => {
+      const value = guideYesNo(answer, fallback);
+      if (value === null) return GUIDE_Y_OR_N;
+      set(s, value);
+      return null;
+    },
+    clear: (s) => set(s, false),
+  };
+}
+
+const GUIDE_QUESTIONS: Record<string, GuideQuestion> = {
+  way: {
+    options: ["--publish-mode", "--single-tenant"],
+    text: [
+      "How will people reach DeckTerm?",
+      "  1. A team, through Cloudflare Access: Cloudflare asks each person to sign in, and DeckTerm checks Cloudflare's signed token.",
+      "  2. Only you, through a Cloudflare Tunnel: DeckTerm trusts what the tunnel tells it, so this is for one person.",
+      "  3. A company, with Microsoft Entra ID (people's work accounts), behind the company's own reverse proxy (nginx or another) on this server.",
+      "Answer [1]: ",
+    ],
+    take: (answer, s) => {
+      let way: GuideWay;
+      if (answer === "" || answer === "1") way = "access";
+      else if (answer === "2") way = "tunnel";
+      else if (answer === "3") way = "entra";
+      else return "answer 1, 2 or 3, or press Enter for 1.";
+      s.answers.way = way;
+      // An answer that belongs only to another way does not travel along.
+      const kept = guideQuestionIds(s, true);
+      for (const key of Object.keys(s.answers.values) as GuideValueKey[]) if (!kept.includes(key)) delete s.answers.values[key];
+      if (way === "tunnel") s.answers.isolation = false;
+      return null;
+    },
+    clear: (s) => {
+      s.answers.way = null;
+    },
+  },
+  publicOrigin: guideValue("publicOrigin", {
+    text: [
+      "The public address people will open in a browser, such as https://deckterm.example.test (https:// is added when you leave it out).",
+      "Address: ",
+    ],
+    required: true,
+    normalize: (value) => (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(value) ? value : "https://" + value).replace(/\/+$/, ""),
+  }),
+  cfTeam: guideValue("cfTeam", {
+    text: ["Your Cloudflare Zero Trust team name: the part before .cloudflareaccess.com.", "Team name: "],
+    required: true,
+  }),
+  cfAud: guideValue("cfAud", {
+    text: [
+      "The audience (AUD) tag of the Access application for this address: Zero Trust > Access > Applications > the application's \"Application Audience (AUD) Tag\".",
+      "AUD tag: ",
+    ],
+    required: true,
+  }),
+  ownerEmail: guideValue("ownerEmail", {
+    text: [
+      "Optional: the e-mail address of the first owner, who then finishes setup with one click instead of a one-time setup token. Press Enter to use the token.",
+      "Owner e-mail [none]: ",
+    ],
+  }),
+  entraTenant: guideValue("entraTenant", {
+    text: [
+      "The Directory (tenant) ID from the Overview page of DeckTerm's app registration; the company's Entra administrator sends it (install guide 8.2).",
+      "Tenant ID: ",
+    ],
+    required: true,
+  }),
+  entraClientId: guideValue("entraClientId", {
+    text: ["The Application (client) ID from the same Overview page.", "Client ID: "],
+    required: true,
+  }),
+  entraKeyFile: guideValue("entraKeyFile", {
+    text: [
+      "The full path of the private key file. You make it on this server with the openssl command in section 8.3 of docs/install-dedicated-server.md. Give the path, never the key itself.",
+      "Key file [~/.config/deckterm/deckterm-oidc-key.pem]: ",
+    ],
+    fallback: "~/.config/deckterm/deckterm-oidc-key.pem",
+    path: true,
+  }),
+  entraCertFile: guideValue("entraCertFile", {
+    text: [
+      "The full path of the certificate file the same command made; the Entra administrator uploads this file.",
+      "Certificate file [~/.config/deckterm/deckterm-oidc-cert.pem]: ",
+    ],
+    fallback: "~/.config/deckterm/deckterm-oidc-cert.pem",
+    path: true,
+  }),
+  isolation: guideYesNoQuestion(
+    [
+      "Should every person get their own Unix account (per-user isolation)? Then nobody can reach another person's files. It adds the root helper to the root step, which an administrator runs from a root-owned copy of the release (install guide, section 7).",
+      "Per-user isolation? [y/N]: ",
+    ],
+    false,
+    (s, value) => {
+      s.answers.isolation = value;
+    },
+    ["--isolation"],
+  ),
+  withBackup: guideYesNoQuestion(
+    ["A daily backup of DeckTerm's database, kept in the state folder (the newest 7)?", "Daily backup? [Y/n]: "],
+    true,
+    (s, value) => {
+      s.answers.withBackup = value;
+    },
+    ["--with-backup"],
+  ),
+  defaults: {
+    options: [],
+    text: [
+      "Port: the first free one from 4173 (DeckTerm listens on 127.0.0.1 only). State folder: ~/.deckterm. Allowed folders (what the Files and Git panels may open): your home folder.",
+      "Keep these? [Y/n]: ",
+    ],
+    take: (answer, s) => {
+      const keep = guideYesNo(answer, true);
+      if (keep === null) return GUIDE_Y_OR_N;
+      s.keepDefaults = keep;
+      return null;
+    },
+    clear: () => {},
+  },
+  port: guideValue("port", { text: ["The local port.", "Port [first free from 4173]: "] }),
+  stateDir: guideValue("stateDir", {
+    text: ["The state folder, where DeckTerm keeps its database: a new or empty folder.", "State folder [~/.deckterm]: "],
+    path: true,
+  }),
+  allowedRoots: guideValue("allowedRoots", {
+    text: ["The folders the Files and Git panels may open, separated by commas.", "Allowed folders [your home folder]: "],
+    normalize: (value, home) =>
+      value
+        .split(",")
+        .map((root) => guideHomePath(root.trim(), home))
+        .filter(Boolean)
+        .join(","),
+  }),
+};
+
+function guidePrompt(question: GuideQuestion, reasons: string[]): string {
+  const lines = [""];
+  if (reasons.length === 1) lines.push("Not accepted: " + reasons[0]);
+  else if (reasons.length > 1) lines.push("Not accepted:", ...reasons.map((reason) => "  - " + reason));
+  lines.push(...question.text);
+  return lines.join("\n");
+}
+
+/** Whether a refusal names this option (as a word, not inside a longer one). */
+function namesOption(refusal: string, option: string): boolean {
+  for (let at = refusal.indexOf(option); at !== -1; at = refusal.indexOf(option, at + 1)) {
+    const before = at === 0 ? "" : refusal[at - 1]!;
+    const after = refusal[at + option.length] ?? "";
+    if (!/[A-Za-z0-9-]/.test(before) && !/[A-Za-z0-9-]/.test(after)) return true;
+  }
+  return false;
+}
+
+function guideCopy(s: GuideState): GuideState {
+  return { answers: { ...s.answers, values: { ...s.answers.values } }, keepDefaults: s.keepDefaults, askAlso: new Set(s.askAlso) };
+}
+
+const PEM_BEGIN = /-----BEGIN [A-Z0-9 ]*-----/;
+const PEM_END = /-----END [A-Z0-9 ]*-----/;
+
+export async function runGuide(deps: MainDeps): Promise<number> {
+  if (deps.euid === 0) {
+    deps.log(ROOT_REFUSAL);
+    return 1;
+  }
+  const now = deps.now ?? (() => new Date());
+  const planned = async (argv: string[]) => {
+    const flags = parseArgs(argv);
+    const facts = await gatherFacts(flags, deps);
+    return { facts, plan: planInstall(facts, flags, now()) };
+  };
+  const refusalsFor = async (argv: string[]) => {
+    const { plan } = await planned(argv);
+    return plan.status === "refused" ? plan.refusals : [];
+  };
+
+  // A host that is already installed: the plan says so before it looks at any option.
+  const start = await planned([]);
+  if (start.plan.status === "nothing-to-do") {
+    for (const line of formatPlan(start.plan, start.facts)) deps.log(line);
+    return 0;
+  }
+  deps.log("DeckTerm guided install: a few questions, then the same install as one command and the installer's plan.");
+  deps.log("Nothing on this machine changes until you answer yes at the end. Press Enter to take the value in [brackets].");
+
+  const s: GuideState = { answers: { way: null, values: {}, isolation: false, withBackup: false }, keepDefaults: true, askAlso: new Set() };
+  const answered = new Set<string>();
+  const strikes = new Map<string, number>();
+  const reasonsFor = new Map<string, string[]>();
+  // Counts a refused answer; true when it was the third for that question.
+  const notAccepted = (id: string, reasons: string[]): boolean => {
+    const count = (strikes.get(id) ?? 0) + 1;
+    strikes.set(id, count);
+    reasonsFor.set(id, reasons);
+    return count >= 3;
+  };
+  const stop = () => {
+    deps.log(GUIDE_THREE_TIMES);
+    return 1;
+  };
+
+  for (;;) {
+    const id = guideQuestionIds(s).find((q) => !answered.has(q));
+    if (id === undefined) break;
+    const question = GUIDE_QUESTIONS[id]!;
+    const raw = await deps.readLine(guidePrompt(question, reasonsFor.get(id) ?? []));
+    reasonsFor.delete(id);
+    if (raw === null) {
+      deps.log(GUIDE_INPUT_ENDED);
+      return 1;
+    }
+    const answer = raw.trim();
+    if (PEM_BEGIN.test(answer)) {
+      // A pasted key or certificate: read it to its end, so that no line of it
+      // reaches the shell after the guide stops, and keep none of it.
+      if (!PEM_END.test(answer)) {
+        for (let n = 0; n < 500; n++) {
+          const line = await deps.readLine("");
+          if (line === null || PEM_END.test(line)) break;
+        }
+      }
+      deps.log(GUIDE_KEY_PASTED);
+      return 1;
+    }
+    const formProblem = /[\x00-\x1f\x7f]/.test(answer) ? GUIDE_CONTROL_CHARACTER : question.take(answer, s, deps.home);
+    if (formProblem !== null) {
+      if (notAccepted(id, [formProblem])) return stop();
+      continue;
+    }
+
+    // The installer's own checks, on everything answered so far.
+    const after = await refusalsFor(guideArgs(s.answers));
+    const order = guideQuestionIds(s);
+    const every = guideQuestionIds(s, true);
+    const own: string[] = [];
+    const back = new Map<string, string[]>();
+    const unskip = new Map<string, string[]>();
+    let before: string[] | null = null;
+    for (const refusal of after) {
+      const named = every.filter((q) => GUIDE_QUESTIONS[q]!.options.some((option) => namesOption(refusal, option)));
+      if (named.includes(id)) {
+        own.push(refusal);
+        continue;
+      }
+      const earlier = order.filter((q) => named.includes(q) && answered.has(q));
+      if (earlier.length > 0) {
+        back.set(earlier[0]!, [...(back.get(earlier[0]!) ?? []), refusal]);
+        continue;
+      }
+      const kept = named.filter((q) => !order.includes(q));
+      if (kept.length > 0 && (id === "defaults" || answered.has("defaults"))) {
+        unskip.set(kept[0]!, [...(unskip.get(kept[0]!) ?? []), refusal]);
+        continue;
+      }
+      if (named.length === 0) {
+        // A refusal that names no option belongs to this answer when the
+        // argument list without it does not bring it (a state folder under a
+        // shared folder, a drop-in that rules out isolation).
+        if (before === null) {
+          const without = guideCopy(s);
+          question.clear(without);
+          before = await refusalsFor(guideArgs(without.answers));
+        }
+        if (!before.includes(refusal)) own.push(refusal);
+      }
+      // Anything else names a question still to come, or the machine: the plan shows it.
+    }
+    if (own.length > 0) {
+      question.clear(s);
+      if (notAccepted(id, own)) return stop();
+      continue;
+    }
+    answered.add(id);
+    if (back.size > 0) {
+      for (const [q, reasons] of back) {
+        answered.delete(q);
+        if (notAccepted(q, reasons)) return stop();
+      }
+      continue;
+    }
+    for (const [q, reasons] of unskip) {
+      s.askAlso.add(q);
+      reasonsFor.set(q, reasons);
+    }
+  }
+
+  const argv = guideArgs(s.answers);
+  const final = await planned(argv);
+  const planLines = formatPlan(final.plan, final.facts);
+  if (final.plan.status === "nothing-to-do") {
+    for (const line of planLines) deps.log(line);
+    return 0;
+  }
+  const command = ["bash", "scripts/install.sh", ...argv].map(shellWord).join(" ");
+  deps.log("");
+  deps.log("The same install as one command, to keep, review or run again without the questions:");
+  deps.log("  " + command);
+  deps.log("");
+  for (const line of planLines) deps.log(line);
+  if (final.plan.status === "root-step-needed") {
+    deps.log(GUIDE_ROOT_STEP_AGAIN);
+    deps.log("  " + command);
+    return 1;
+  }
+  if (final.plan.status === "refused") {
+    deps.log("Fix what the list names, then run this again:");
+    deps.log("  " + command);
+    return 1;
+  }
+  let reason = "";
+  for (let tries = 0; ; ) {
+    const raw = await deps.readLine("\n" + (reason ? "Not accepted: " + reason + "\n" : "") + "Install now? [y/N]: ");
+    if (raw === null) {
+      deps.log(GUIDE_INPUT_ENDED);
+      return 1;
+    }
+    const yes = guideYesNo(raw.trim(), false);
+    if (yes === null) {
+      if (++tries >= 3) return stop();
+      reason = GUIDE_Y_OR_N;
+      continue;
+    }
+    if (!yes) {
+      deps.log("Nothing was installed. To install later, run the command above.");
+      return 0;
+    }
+    break;
+  }
+  deps.log("Installing: the installer looks at the machine again and carries out its plan, exactly as the command above does.");
+  return runInstaller(argv, deps);
+}
+
+/**
+ * Reads one line at a time from a stream (stdin), for the --purge
+ * confirmation and the guide. It opens the stream only when first asked,
+ * keeps what arrived after a line for the next question, gives a last line
+ * without a newline once and then null (the end of input). A line comes back
+ * as typed, a carriage return before the newline included. Bun's own
+ * line-by-line reading of stdin gave a last line without a newline again on
+ * every later call, so a guide fed by a pipe would never see the end.
+ */
+export function lineReader(open: () => ReadableStream<Uint8Array>, write: (text: string) => void): (prompt: string) => Promise<string | null> {
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  const decoder = new TextDecoder();
+  let buffered = "";
+  let ended = false;
+  return async (prompt) => {
+    if (prompt) write(prompt);
+    for (;;) {
+      const newline = buffered.indexOf("\n");
+      if (newline !== -1) {
+        const line = buffered.slice(0, newline);
+        buffered = buffered.slice(newline + 1);
+        return line;
+      }
+      if (ended) {
+        if (buffered === "") return null;
+        const line = buffered;
+        buffered = "";
+        return line;
+      }
+      reader ??= open().getReader();
+      const chunk = await reader.read();
+      if (chunk.done) {
+        ended = true;
+        buffered += decoder.decode();
+      } else {
+        buffered += decoder.decode(chunk.value, { stream: true });
+      }
+    }
+  };
 }
 
 if (import.meta.main) {
@@ -2831,7 +3398,7 @@ if (import.meta.main) {
     sourceDir: resolve(import.meta.dir, ".."),
     xdgRuntimeDir: process.env.XDG_RUNTIME_DIR,
     log: (line) => console.log(line),
-    readLine: readLineFromStdin,
+    readLine: lineReader(() => Bun.stdin.stream(), (text) => process.stderr.write(text)),
   });
   process.exit(code);
 }
