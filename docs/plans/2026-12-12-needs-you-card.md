@@ -109,7 +109,17 @@ is as it was before. The decision is `planNeedsYouFold` in `web/needs-you-card.j
 480: folded with the keyboard up, unfolded after a tap with the focus still in the terminal, "4 No" and Cancel
 inside the card after a touch swipe, and a tap on "4" reached the server.
 
+## Landed, and the limits that stay (13 December 2026)
+
+The owner looked at the phone pictures and chose to land the card. It is on the development version since
+13 December 2026; its end-to-end spec and the browser suite passed there. Limits that stay:
+
+- A question in the session in view shows three ways at once: the toast, the card and the quick-reply chips.
+- The card shows the whole question or there is no card. With the on-screen keyboard open a phone's terminal keeps
+  about 15 rows; a question that no longer fits on the agent's redrawn screen has no card until the keyboard closes.
+- With the keyboard open the card shows folded to its head (the keyboard fix above); the answers are one tap on the
+  head away.
+
 ## Open points
 
-- The owner's look at a phone picture (taken by the operator on a private instance).
 - Claude's plan approval and Codex's edit approval stay on the chips until a digit press is recorded on each.
