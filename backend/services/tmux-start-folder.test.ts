@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, rmdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, rmdirSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -9,6 +9,7 @@ import {
   PANE_START_SCRIPT,
   TmuxTerminalBackend,
 } from "./tmux-terminal-backend";
+import { tmuxArgumentLiteral } from "../tmux-format";
 
 // Production finding of 13 December 2026: a new terminal began with
 // "getcwd() failed" and showed the folder of an older DeckTerm release.
@@ -204,7 +205,7 @@ test("a socket, pipe folder or config file given as a relative path is made abso
 
 // An older server started from a folder that is then removed; its panes'
 // home folder is `home`.
-function olderServerInRemovedFolder(root: string) {
+function olderServerInRemovedFolder(root: string, paneEnv: Record<string, string> = {}) {
   const socket = join(root, "t.sock");
   const gone = join(root, "old-release");
   const home = join(root, "home");
@@ -212,7 +213,12 @@ function olderServerInRemovedFolder(root: string) {
   mkdirSync(home);
   const started = Bun.spawnSync(
     ["tmux", "-f", "/dev/null", "-S", socket, "new-session", "-d", "-s", "older", "/bin/sh"],
-    { cwd: gone, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home }, stdout: "pipe", stderr: "pipe" },
+    {
+      cwd: gone,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, ...paneEnv },
+      stdout: "pipe",
+      stderr: "pipe",
+    },
   );
   expect(started.exitCode).toBe(0);
   sockets.push(socket);
@@ -355,3 +361,149 @@ test("the pane command: one start wrapper in every case, started from / through 
   ).toEqual(shell);
   expect(buildPaneStartCommand({ cwd: "/srv/acme", command: [], defaultShell: "/bin/sh", envCanChangeFolder: true, shAvailable: true })).toEqual([]);
 });
+
+// Round 5 (the independent review, findings 8, 10, 11, 12).
+
+test("an argument for the tmux command line that ends in ; gets one backslash before that last ;, and nothing else changes", () => {
+  expect(tmuxArgumentLiteral("/srv/x;")).toBe("/srv/x\\;");
+  expect(tmuxArgumentLiteral(";")).toBe("\\;");
+  // A backslash already before the ; stays, and the added one comes after it.
+  expect(tmuxArgumentLiteral("a\\;")).toBe("a\\\\;");
+  expect(tmuxArgumentLiteral("a;b")).toBe("a;b");
+  expect(tmuxArgumentLiteral("plain")).toBe("plain");
+  expect(tmuxArgumentLiteral("")).toBe("");
+});
+
+async function startsInOnNewServer(folder: string, expected = folder) {
+  const root = freshRoot();
+  const socket = join(root, "t.sock");
+  const session = await backendFor(root, socket).createSession("sfs", folder, 80, 24, "owner", "o@example");
+  sockets.push(socket);
+  const pane = paneOf(socket, session.sessionName);
+  expect(await settledFolderOf(pane.pid, expected)).toBe(expected);
+  expect(pane.environ()).toContain(`PWD=${expected}`);
+}
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a folder whose name ends in ; reaches tmux as it is: the session starts there",
+  async () => {
+    const holder = freshRoot();
+    const folder = join(holder, "ends;");
+    mkdirSync(folder);
+    await startsInOnNewServer(folder);
+  },
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a folder named a;b reaches tmux as it is: the session starts there",
+  async () => {
+    const holder = freshRoot();
+    const folder = join(holder, "a;b");
+    mkdirSync(folder);
+    await startsInOnNewServer(folder);
+  },
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a command word that is exactly ; reaches the program as it is",
+  async () => {
+    const root = freshRoot();
+    const socket = join(root, "t.sock");
+    const want = join(root, "work");
+    mkdirSync(want);
+    const out = join(root, "said.txt");
+    const backend = new TmuxTerminalBackend({
+      namespace: "sf",
+      socketPath: socket,
+      pipeDir: join(root, "pipes"),
+      shellCommandResolver: async () => [
+        "/bin/sh",
+        "-c",
+        'printf "<%s>" "$1" > "$0"; exec /bin/sh',
+        out,
+        ";",
+      ],
+      env: { PATH: process.env.PATH, HOME: root },
+      configFile: "/dev/null",
+    });
+    await backend.createSession("sfw", want, 80, 24, "owner", "o@example");
+    sockets.push(socket);
+    let said = "";
+    for (let i = 0; i < 50 && !said; i++) {
+      try {
+        said = readFileSync(out, "utf8");
+      } catch {
+        await Bun.sleep(20);
+      }
+    }
+    expect(said).toBe("<;>");
+  },
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "removed-folder server: a home folder that is not absolute is never used, even when CDPATH would find it; the pane keeps its CDPATH",
+  async () => {
+    const root = freshRoot();
+    // HOME=work, and CDPATH would turn "cd work" into root/work.
+    mkdirSync(join(root, "work"));
+    const { socket } = olderServerInRemovedFolder(root, { HOME: "work", CDPATH: root });
+    const session = await backendFor(root, socket).createSession("sfr", join(root, "not-there"), 80, 24, "owner", "o@example");
+    const pane = paneOf(socket, session.sessionName);
+    expect(await settledFolderOf(pane.pid, "/")).toBe("/");
+    expect(pane.environ()).toContain("PWD=/");
+    expect(pane.environ()).toContain(`CDPATH=${root}`);
+  },
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "removed-folder server: a folder reached through a link starts in the real folder, with PWD the path asked for, as tmux does",
+  async () => {
+    const root = freshRoot();
+    const real = join(root, "a", "real");
+    mkdirSync(real, { recursive: true });
+    mkdirSync(join(root, "a", "sib"));
+    // A folder with the same name next to the link: a cd that reads the
+    // path as text (cd -L) would go there instead of where chdir goes.
+    mkdirSync(join(root, "sib"));
+    symlinkSync(real, join(root, "link"));
+    const { socket } = olderServerInRemovedFolder(root);
+    const backend = backendFor(root, socket);
+
+    const through = join(root, "link");
+    const first = await backend.createSession("sfk", through, 80, 24, "owner", "o@example");
+    const pane = paneOf(socket, first.sessionName);
+    expect(await settledFolderOf(pane.pid, real)).toBe(real);
+    expect(pane.environ()).toContain(`PWD=${through}`);
+
+    const up = `${root}/link/../sib`;
+    const second = await backend.createSession("sfu", up, 80, 24, "owner", "o@example");
+    const upPane = paneOf(socket, second.sessionName);
+    expect(await settledFolderOf(upPane.pid, join(root, "a", "sib"))).toBe(join(root, "a", "sib"));
+    expect(upPane.environ()).toContain(`PWD=${up}`);
+  },
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a pane command whose first word starts with a dash is refused with a plain error, and no session is made",
+  async () => {
+    const root = freshRoot();
+    const socket = join(root, "t.sock");
+    const backend = backendFor(root, socket);
+    sockets.push(socket);
+    await expect(
+      backend.createSession("sfd", root, 80, 24, "owner", "o@example", { command: ["-x", "/bin/sh"] }),
+    ).rejects.toThrow("A pane command cannot start with a dash");
+    const fromResolver = new TmuxTerminalBackend({
+      namespace: "sf",
+      socketPath: socket,
+      pipeDir: join(root, "pipes"),
+      shellCommandResolver: async () => ["-sh"],
+      env: { PATH: process.env.PATH, HOME: root },
+      configFile: "/dev/null",
+    });
+    await expect(fromResolver.createSession("sfe", root, 80, 24, "owner", "o@example")).rejects.toThrow(
+      "A pane command cannot start with a dash",
+    );
+    expect(tmux(socket, ["list-sessions"]).exitCode).not.toBe(0);
+  },
+);

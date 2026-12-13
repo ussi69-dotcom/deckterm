@@ -21,7 +21,11 @@ import {
   buildTmuxSessionName,
   getTmuxSessionPrefix,
 } from "../tmux-session-names";
-import { tmuxFormatLiteral, tmuxPipeCommandLiteral } from "../tmux-format";
+import {
+  tmuxArgumentLiteral,
+  tmuxFormatLiteral,
+  tmuxPipeCommandLiteral,
+} from "../tmux-format";
 import { runBoundedCommand, type BoundedCommandResult } from "./bounded-command";
 import {
   parseTmuxScrollState,
@@ -154,18 +158,23 @@ export const PANE_SH_PROGRAM = "/bin/sh";
 
 /**
  * The script of the start wrapper (`sh -c <script> deckterm-start <folder>
- * <command...>`). It changes into the folder asked for; when that is not an
- * absolute path or cannot be entered, into the home folder, then into "/"
- * (tmux's own order of fallbacks). It exports PWD as the folder it really
- * is in, forgets OLDPWD, and replaces itself with the command, so the
- * command is still the pane's own process. Every argument arrives as its own
- * argv entry: no folder name or command is ever parsed by this shell.
+ * <command...>`). It does what tmux itself does when it can (spawn.c):
+ * it changes into the folder asked for; when that is not an absolute path or
+ * cannot be entered, into the home folder (only when that is an absolute
+ * path), then into "/". Each change is `cd -P` (the real folder, as
+ * chdir() does) with CDPATH empty for that one cd, so a CDPATH of the
+ * pane's environment never picks another folder; the command still gets the
+ * CDPATH it had. PWD is then the path that was asked for when that change
+ * worked (as tmux sets it), else the home folder or "/". OLDPWD is
+ * forgotten, and the shell replaces itself with the command, so the command
+ * is still the pane's own process. Every argument arrives as its own argv
+ * entry: no folder name or command is ever parsed by this shell.
  */
 export const PANE_START_SCRIPT = [
-  'case "$1" in',
-  '  /*) cd -- "$1" 2>/dev/null || { [ -n "$HOME" ] && cd -- "$HOME" 2>/dev/null; } || cd /;;',
-  '  *) { [ -n "$HOME" ] && cd -- "$HOME" 2>/dev/null; } || cd /;;',
-  "esac",
+  'if case "$1" in /*) CDPATH= cd -P -- "$1" 2>/dev/null;; *) false;; esac; then PWD=$1',
+  'elif case "$HOME" in /*) CDPATH= cd -P -- "$HOME" 2>/dev/null;; *) false;; esac; then PWD=$HOME',
+  "else cd /; PWD=/",
+  "fi",
   'export PWD; unset OLDPWD; shift; exec "$@"',
 ].join("\n");
 
@@ -451,6 +460,11 @@ export class TmuxTerminalBackend implements TerminalBackend {
       throw new Error("A pane command must be an argv of two or more strings");
     }
     const shellCommand = command ?? (await this.shellCommandResolver());
+    // A first word that starts with a dash would be read as an option (by
+    // tmux when the command is passed as it is, by the wrapper's exec).
+    if (typeof shellCommand[0] === "string" && shellCommand[0].startsWith("-")) {
+      throw new Error("A pane command cannot start with a dash: its first word must be the program to run");
+    }
     await this.assertExternalServerRunning();
     // Throws TmuxEnvironmentUnverifiedError (HTTP 503) when the server may
     // still hold service secrets; the next create tries again. Re-scrubs
@@ -484,8 +498,10 @@ export class TmuxTerminalBackend implements TerminalBackend {
         String(rows),
         "-c",
         // tmux expands -c as a format: a folder name must arrive literally.
-        tmuxFormatLiteral(cwd),
-        ...paneCommand,
+        // Every argument from here on is data, and tmux reads one that ends
+        // in ";" as the end of its command: tmuxArgumentLiteral escapes it.
+        tmuxArgumentLiteral(tmuxFormatLiteral(cwd)),
+        ...paneCommand.map(tmuxArgumentLiteral),
       ],
       {
         // new-session is the call that may start the tmux server, and the

@@ -1232,8 +1232,11 @@ test("POST /api/onboarding/apply answers a lowering profile with 409 and one pla
   expect(res.status).toBe(409);
   const body = await res.json();
   expect(body.reason).toBe("sign_in_check_lowered");
+  // Round 5 (finding 7): this test's server process runs without a sign-in
+  // check of its own; the higher rank is the settings file's, and the
+  // sentence says so.
   expect(body.error).toBe(
-    'Not applied: you asked for the profile "Cloudflare Tunnel (edge access only)", which checks sign-ins less strictly than this server does now (profile "Cloudflare Tunnel + Access JWT (strict)"); DeckTerm does not lower its own sign-in check from the page, so if you want that, change the publish mode in the settings file on the server and restart DeckTerm.',
+    'Not applied: you asked for the profile "Cloudflare Tunnel (edge access only)", which checks sign-ins less strictly than this server\'s settings file asks for (profile "Cloudflare Tunnel + Access JWT (strict)"); DeckTerm does not lower its own sign-in check from the page, so if you want that, change the publish mode in the settings file on the server and restart DeckTerm.',
   );
   expect(await readFile(envFile, "utf8")).toBe(STRICT_ACCESS_FILE);
 });
@@ -1404,7 +1407,11 @@ test("a Setup fix that would lower who checks sign-ins is refused with a plain s
   clearInheritedDoctorEnv();
   const { envFile, remediate } = await remediateFixture(".deckterm-fix-lower-", TUNNEL_FILE);
   let message = "";
-  await remediate("publish-mode", { profile: "nginx" }).catch((err: Error) => (message = err.message));
+  // The running server is in tunnel mode too (round 5: the sentence names
+  // the running server when it ranks as high as the file).
+  await remediate("publish-mode", { profile: "nginx" }, { DECKTERM_PUBLISH_MODE: "cloudflare-tunnel" }).catch(
+    (err: Error) => (message = err.message),
+  );
   expect(message).toBe(
     'Not applied: you asked for the fix "Use nginx reverse proxy profile", which would leave sign-ins checked less strictly than this server does now (profile "Cloudflare Tunnel (edge access only)"); DeckTerm does not lower its own sign-in check from the page, so if you want that, change the publish mode in the settings file on the server and restart DeckTerm.',
   );
@@ -1483,11 +1490,21 @@ const TUNNEL_WITH_ACCESS_FILE = STRICT_FILE.replace(
 const RIGHTS_SENTENCE =
   'Not applied: you asked for the fix "Use Cloudflare Tunnel (edge access only) profile", which would give everyone who signs in the same rights, without per-person grants, unlike this server now (profile "Cloudflare Tunnel + Access JWT (strict)"); DeckTerm does not lower its own checks from the page, so if you want that, change the publish mode in the settings file on the server and restart DeckTerm.';
 
+const RIGHTS_SENTENCE_FROM_FILE = RIGHTS_SENTENCE.replace(
+  "unlike this server now",
+  "unlike this server's settings file",
+);
+
 test("the fix that switches a cloudflare-access server to cloudflare-tunnel, Access still required, is refused and writes nothing", async () => {
   clearInheritedDoctorEnv();
   const { envFile, remediate } = await remediateFixture(".deckterm-fix-tunnel-", STRICT_FILE);
   let message = "";
-  await remediate("publish-mode", { profile: "cloudflare-tunnel" }).catch((err: Error) => (message = err.message));
+  // The running server is in the strict mode too (round 5, as above).
+  await remediate(
+    "publish-mode",
+    { profile: "cloudflare-tunnel" },
+    { DECKTERM_PUBLISH_MODE: "cloudflare-access", CF_ACCESS_REQUIRED: "1" },
+  ).catch((err: Error) => (message = err.message));
   expect(message).toBe(RIGHTS_SENTENCE);
   expect(await readFile(envFile, "utf8")).toBe(STRICT_FILE);
 });
@@ -1508,7 +1525,8 @@ test("POST /api/onboarding/remediate refuses the switch to tunnel mode with 409 
   expect(res.status).toBe(409);
   const body = await res.json();
   expect(body.reason).toBe("rights_check_lowered");
-  expect(body.error).toBe(RIGHTS_SENTENCE);
+  // Round 5 (finding 7): the higher rank is the settings file's here.
+  expect(body.error).toBe(RIGHTS_SENTENCE_FROM_FILE);
   expect(await readFile(envFile, "utf8")).toBe(STRICT_FILE);
 });
 
@@ -1527,4 +1545,147 @@ test("a server in tunnel mode with Access required keeps working (an equal-rank 
   const raised = await readFile(raise.envFile, "utf8");
   expect(raised).toContain("DECKTERM_PUBLISH_MODE=cloudflare-access");
   expect(raised).toContain("CF_ACCESS_REQUIRED=1");
+});
+
+
+// ── Round 5: the one independent review ─────────────────────────────────────
+
+async function writeAttempts(prefix: string, content: string) {
+  const fixture = await applyFixture(prefix, content);
+  const doctor = await import("./onboarding-doctor");
+  const base = {
+    cwd: fixture.dir,
+    envFile: fixture.envFile,
+    scriptPath: join(fixture.dir, "doctor.sh"),
+    lifecycle: null,
+  };
+  const env = (extra: Record<string, string> = {}) => ({
+    PATH: "/usr/bin:/bin",
+    DECKTERM_DOCTOR_LIFECYCLE: "0",
+    DECKTERM_RUNTIME_ENV: "development",
+    ...extra,
+  });
+  return { ...fixture, doctor, base, env };
+}
+
+// A server whose settings file names the strict mode with Access switched
+// off (rank 0): a Setup fix switches Access on (rank 2) and writes only the
+// Access settings; an Apply of tunnel mode (rank 1) is fine before the fix
+// and a lowering after it.
+const ACCESS_OFF_FILE = fileOf(
+  "PORT=4174",
+  "HOST=127.0.0.1",
+  "DECKTERM_PUBLISH_MODE=cloudflare-access",
+  "CF_ACCESS_REQUIRED=0",
+  ...ACCESS_KEYS,
+  ORIGIN,
+);
+
+test("one lock (findings 1, 2): an Apply that would lower started while a raising Setup fix is between reading and writing waits for it, is refused, and the higher rank stays; each attempt reports one decision", async () => {
+  clearInheritedDoctorEnv();
+  const { envFile, doctor, base, env } = await writeAttempts(".deckterm-race-", ACCESS_OFF_FILE);
+  const decisions: Array<[string, unknown]> = [];
+  let applyRun = null as Promise<unknown> | null;
+  // Fires once, inside the fix's locked section, right after it read the
+  // settings: the Apply starts there and gets as long as it needs (it would
+  // finish at once without the lock).
+  doctor.settingsWriteTestHooks.afterSettingsRead = async () => {
+    doctor.settingsWriteTestHooks.afterSettingsRead = undefined;
+    applyRun = doctor
+      .applyOnboardingProfile(
+        { ...base, env: env(), profile: "cloudflare-tunnel" } as any,
+        { onDecision: (outcome) => decisions.push(["apply", outcome]) },
+      )
+      .catch((err: unknown) => err);
+    await Promise.race([applyRun, Bun.sleep(300)]);
+  };
+  try {
+    const fixed = await doctor.applyOnboardingRemediation(
+      "cloudflare-access",
+      { ...base, env: env(), profile: "cloudflare-access" } as any,
+      { onDecision: (outcome) => decisions.push(["fix", outcome]) },
+    );
+    expect(fixed.success).toBe(true);
+    const applied = (await applyRun) as { reason?: string };
+    expect(applied).toBeInstanceOf(doctor.OnboardingApplyRefusedError);
+    expect(applied.reason).toBe("sign_in_check_lowered");
+  } finally {
+    doctor.settingsWriteTestHooks.afterSettingsRead = undefined;
+  }
+  const after = await readFile(envFile, "utf8");
+  expect(after).toContain("DECKTERM_PUBLISH_MODE=cloudflare-access");
+  expect(after).toContain("CF_ACCESS_REQUIRED=1");
+  expect(decisions).toEqual([
+    ["fix", { allow: true }],
+    ["apply", { allow: false, reason: "sign_in_check_lowered" }],
+  ]);
+});
+
+test.skipIf(process.getuid?.() === 0)(
+  "a settings file that exists but cannot be read refuses Apply and every Setup fix with settings_unreadable, in one sentence, and writes nothing (finding 3)",
+  async () => {
+    clearInheritedDoctorEnv();
+    const { envFile, doctor, base, env } = await writeAttempts(".deckterm-unreadable-", STRICT_FILE);
+    const decisions: unknown[] = [];
+    await chmod(envFile, 0o000);
+    let applied: any;
+    let fixed: any;
+    try {
+      applied = await doctor
+        .applyOnboardingProfile({ ...base, env: env(), profile: "cloudflare-access" } as any, {
+          onDecision: (outcome) => decisions.push(outcome),
+        })
+        .catch((err: unknown) => err);
+      fixed = await doctor
+        .applyOnboardingRemediation("trusted-origins", { ...base, env: env() } as any)
+        .catch((err: unknown) => err);
+    } finally {
+      await chmod(envFile, 0o600);
+    }
+    for (const refused of [applied, fixed]) {
+      expect(refused).toBeInstanceOf(doctor.OnboardingApplyRefusedError);
+      expect(refused.reason).toBe("settings_unreadable");
+      expect(refused.message).toBe(
+        `Not applied: DeckTerm could not read its settings file ${envFile} (EACCES), so it wrote nothing; make the file readable for the user DeckTerm runs as, then try again.`,
+      );
+    }
+    expect(decisions).toEqual([{ allow: false, reason: "settings_unreadable" }]);
+    expect(await readFile(envFile, "utf8")).toBe(STRICT_FILE);
+
+    // A file that does not exist is still no file: Apply writes a new one.
+    const missing = join(base.cwd, "new.env");
+    await doctor.applyOnboardingProfile({ ...base, envFile: missing, env: env(), profile: "local" } as any);
+    expect(await readFile(missing, "utf8")).toContain("DECKTERM_PUBLISH_MODE=local");
+  },
+);
+
+test("a refusal names the side the higher rank came from: the settings file when it asks for more than the running server, the running server otherwise (finding 7)", async () => {
+  clearInheritedDoctorEnv();
+  const nginxWithAccess = fileOf(
+    "PORT=4174",
+    "HOST=127.0.0.1",
+    "DECKTERM_PUBLISH_MODE=nginx",
+    "CF_ACCESS_REQUIRED=1",
+    ...ACCESS_KEYS,
+    ORIGIN,
+  );
+  const fromFile = await applyFixture(".deckterm-side-file-", nginxWithAccess);
+  let message = "";
+  await fromFile
+    .apply("cloudflare-tunnel", {}, { DECKTERM_PUBLISH_MODE: "cloudflare-tunnel", CF_ACCESS_REQUIRED: "0" })
+    .catch((err: Error) => (message = err.message));
+  expect(message).toContain(
+    'checks sign-ins less strictly than this server\'s settings file asks for (profile "nginx reverse proxy")',
+  );
+  expect(message).not.toContain("this server does now");
+  expect(await readFile(fromFile.envFile, "utf8")).toBe(nginxWithAccess);
+
+  const fromProcess = await applyFixture(".deckterm-side-run-", TUNNEL_FILE);
+  message = "";
+  await fromProcess
+    .apply("local", {}, { DECKTERM_PUBLISH_MODE: "cloudflare-access", CF_ACCESS_REQUIRED: "1" })
+    .catch((err: Error) => (message = err.message));
+  expect(message).toContain(
+    'checks sign-ins less strictly than this server does now (profile "Cloudflare Tunnel + Access JWT (strict)")',
+  );
 });
