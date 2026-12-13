@@ -287,7 +287,7 @@ function parseChoiceLine(
 /**
  * The screen's rows twice, index for index: `lines` with a long row cut
  * (what the card is read and shown from) and `full` uncut (what the
- * fingerprint is taken over).
+ * fingerprint is taken over, fingerprintRows).
  */
 type ScreenRows = { lines: string[]; full: string[] };
 
@@ -413,22 +413,14 @@ function choiceOption(choice: ParsedChoice, width: number): NeedsYouOption {
   };
 }
 
-/**
- * The question: the text right above the list, up to the dialog's edge or
- * `scan` rows (the card reads a few; the fingerprint reads to the edge).
- */
-function questionLines(
-  lines: string[],
-  top: number,
-  width: number,
-  scan: number = NEEDS_YOU_LIMITS.questionScanLines,
-): string[] {
+/** The question: the text right above the list, up to the dialog's edge. */
+function questionLines(lines: string[], top: number, width: number): string[] {
   let i = top - 1;
   while (i >= 0 && isBlank(lines[i])) i--;
   // [shown text, the row as captured] (the row's length decides wrapping).
   const raw: [string, string][] = [];
   let blankRun = 0;
-  for (; i >= 0 && raw.length < scan; i--) {
+  for (; i >= 0 && raw.length < NEEDS_YOU_LIMITS.questionScanLines; i--) {
     const line = lines[i];
     if (isBlank(line)) {
       blankRun++;
@@ -474,21 +466,17 @@ function boundQuestion(lines: string[]): string {
 }
 
 /**
- * Hash over the agent, the form, the question and every choice. The
- * extractor passes the uncut text (fingerprintText), not the card's.
+ * Hash over the agent, the form and the rows of the question and of every
+ * choice exactly as the screen draws them (fingerprintRows): no cutting and
+ * no folding of spaces, because `mkdir "my  folder"` and `mkdir "my folder"`
+ * are different commands.
  */
-export function needsYouFingerprint(card: {
-  agent: string;
-  form: string;
-  question: string;
-  options: readonly NeedsYouOption[];
-}): string {
-  const canonical = JSON.stringify([
-    card.agent,
-    card.form,
-    collapse(card.question),
-    card.options.map((o) => [o.key, collapse(o.label), collapse(o.detail ?? "")]),
-  ]);
+function fingerprintOf(
+  agent: string,
+  form: string,
+  rows: { question: string[]; choices: [string, string[]][] },
+): string {
+  const canonical = JSON.stringify([agent, form, rows.question, rows.choices]);
   return createHash("sha256").update(canonical).digest("hex").slice(0, 32);
 }
 
@@ -546,43 +534,57 @@ export function extractNeedsYouCard(input: NeedsYouInput): NeedsYouCard | null {
     form: spec.form,
     question: boundQuestion(question),
     options,
-    fingerprint: needsYouFingerprint({
-      agent,
-      form: spec.form,
-      ...fingerprintText(full, list, width),
-    }),
+    fingerprint: fingerprintOf(agent, spec.form, fingerprintRows(full, list)),
   };
 }
 
 /**
- * What the fingerprint is taken over: the whole question up to the dialog's
- * edge and every choice with all of its rows, uncut. The card shows less
- * (its bounds), but an answer given to one question must never confirm
- * another that differs only beyond what the card shows: a long command's
- * tail, a row above the few the card reads, the end of a long label.
- * A choice's rows are joined, so where the screen wrapped them does not
- * matter.
+ * What the fingerprint is taken over: every row of the dialog above the
+ * list, from its edge down, and every row of every choice, as drawn (only
+ * the padding at a row's end is gone, and the cursor mark is not part of a
+ * choice). The card shows less and tidier text (its bounds, runs of spaces
+ * as one), but an answer given to one question must never confirm another:
+ * not one that differs beyond what the card shows (a long command's tail, a
+ * row above the few the card reads, the end of a long label), and not one
+ * that differs only in its spacing.
+ *
+ * The same prompt drawn at another width has other rows and so another
+ * fingerprint. After a resize the agent redraws and the card is read again;
+ * an answer that still carries the old fingerprint is refused with the new
+ * card.
  */
-function fingerprintText(
+function fingerprintRows(
   full: string[],
   list: ScreenList,
-  width: number,
-): { question: string; options: NeedsYouOption[] } {
-  const question = questionLines(
-    full,
-    list.top,
-    width,
-    NEEDS_YOU_LIMITS.screenLines,
-  ).join("\n");
-  const options = list.choices.map((choice) => ({
-    key: choice.key,
-    label: [
+): { question: string[]; choices: [string, string[]][] } {
+  let i = list.top - 1;
+  while (i >= 0 && isBlank(full[i])) i--;
+  const question: string[] = [];
+  let blankRun = 0;
+  for (; i >= 0; i--) {
+    const row = full[i];
+    if (isBlank(row)) {
+      blankRun++;
+      if (blankRun >= 2) break;
+      question.push("");
+      continue;
+    }
+    blankRun = 0;
+    if (isSolidRule(row) || TRANSCRIPT_MARK.test(row)) break;
+    question.push(row);
+  }
+  while (question.length > 0 && question[question.length - 1] === "") {
+    question.pop();
+  }
+  question.reverse();
+  const choices = list.choices.map((choice): [string, string[]] => [
+    choice.key,
+    [
       (full[choice.row] ?? "").slice(choice.labelColumn),
       ...full.slice(choice.row + 1, choice.row + 1 + choice.continuation.length),
-    ].join(" "),
-    detail: null,
-  }));
-  return { question, options };
+    ],
+  ]);
+  return { question, choices };
 }
 
 /**

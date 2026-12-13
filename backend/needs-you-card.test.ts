@@ -238,7 +238,7 @@ describe("every recorded screen", () => {
     });
   }
 
-  test("the same question gives the same fingerprint at 120 and at 44 columns", () => {
+  test("the fingerprint is of the screen as drawn: steady for one screen, a card at both widths", () => {
     for (const [wide, narrow] of [
       ["claude-2.1.346-blocked-bash-permission.txt", "claude-2.1.346-blocked-bash-permission-phone.txt"],
       ["claude-2.1.346-blocked-question-form.txt", "claude-2.1.346-blocked-question-form-phone.txt"],
@@ -246,11 +246,14 @@ describe("every recorded screen", () => {
     ]) {
       const a = cardOf(fixture(wide));
       const b = cardOf(fixture(narrow));
-      expect(a).not.toBeNull();
-      expect({ wide, fingerprint: a?.fingerprint }).toEqual({
-        wide,
-        fingerprint: b?.fingerprint,
-      });
+      expect({ wide, card: a !== null }).toEqual({ wide, card: true });
+      expect({ narrow, card: b !== null }).toEqual({ narrow, card: true });
+      expect(cardOf(fixture(wide))?.fingerprint).toBe(a?.fingerprint);
+      expect(cardOf(fixture(narrow))?.fingerprint).toBe(b?.fingerprint);
+      // The same prompt drawn at another width is another screen (other
+      // rows): after a resize the card is read again, and an answer that
+      // still carries the old fingerprint is refused with the new card.
+      expect(a?.fingerprint).not.toBe(b?.fingerprint);
     }
   });
 
@@ -583,6 +586,34 @@ describe("the fingerprint covers what the card does not show", () => {
     const rows = Array.from({ length: 20 }, (_, i) => "echo row " + i + " \\");
     const { first, second } = pair(["rm -rf one \\", ...rows], ["rm -rf two \\", ...rows], 120);
     expect(first.question).toBe(second.question);
+    expect(first.fingerprint).not.toBe(second.fingerprint);
+  });
+
+  // The re-check of the outside review: the card shows runs of spaces as one,
+  // but `mkdir "my  folder"` and `mkdir "my folder"` are different commands.
+  test("one space or two inside a quoted name", () => {
+    const { first, second } = pair(['mkdir "my  folder"'], ['mkdir "my folder"'], 120);
+    expect(first.question).toBe(second.question);
+    expect(first.fingerprint).not.toBe(second.fingerprint);
+  });
+
+  test("a row's indentation", () => {
+    const { first, second } = pair(["  --force"], ["--force"], 120);
+    expect(first.fingerprint).not.toBe(second.fingerprint);
+  });
+
+  test("one space or two inside a choice's label", () => {
+    const base = f.screen.split("\n");
+    const at = base.findIndex((line) => /^\s+4\. No$/.test(line));
+    const withLast = (tail: string) => {
+      const lines = base.slice();
+      lines[at] = lines[at] + tail;
+      return lines.join("\n");
+    };
+    const first = cardOf(f, { screen: withLast(", keep  it") });
+    const second = cardOf(f, { screen: withLast(", keep it") });
+    if (!first || !second) throw new Error("no card");
+    expect(shape(first)).toEqual(shape(second));
     expect(first.fingerprint).not.toBe(second.fingerprint);
   });
 

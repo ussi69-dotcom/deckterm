@@ -60,13 +60,17 @@ Bounds: of a very large capture only the last 262,144 characters, then the botto
 characters for reading and showing (not for the fingerprint); question at most 6 lines, 200
 characters a line, 600 in all; label 160; detail 240.
 
-The fingerprint is a SHA-256 (first 32 hex characters) over the agent, the form, the whole question up to the
-dialog's edge and every choice with all of its rows, each with its spaces collapsed. It is taken over the uncut
-text, not over what the card shows: the card cuts a long line and reads only a few rows, but an answer given to one
-question must never confirm another that differs only beyond what the card shows (a long command's tail, a row
-above the ones the card reads, the end of a long label). A spinner or a clock is outside the question, and the cursor
-mark is not part of a choice, so neither changes the fingerprint; any change to a label, a detail or the question
-does. The same prompt gives the same fingerprint at 120 and at 44 columns.
+The fingerprint is a SHA-256 (first 32 hex characters) over the agent, the form, every row of the dialog above the
+list (from its edge down) and every row of every choice, exactly as the screen draws them: nothing is cut and runs
+of spaces are not folded. Only the padding at a row's end is gone, and the cursor mark is not part of a choice. The
+card shows less and tidier text, but an answer given to one question must never confirm another: not one that
+differs beyond what the card shows (a long command's tail, a row above the ones the card reads, the end of a long
+label), and not one that differs only in its spacing (`mkdir "my  folder"` and `mkdir "my folder"`).
+
+A spinner or a clock is outside the dialog, so neither changes the fingerprint; moving the cursor does not either;
+any change to the question or to a choice does. The same prompt drawn at another width has other rows and so
+another fingerprint: after a resize the agent redraws, the card is read again, and an answer that still carries
+the old fingerprint is refused with the new card.
 
 ### What a digit does (the table, `NEEDS_YOU_FORMS`)
 

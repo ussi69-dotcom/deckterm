@@ -48,7 +48,10 @@ One review of the backend and page code, seven points:
    (`mayViewTerminalScreen`, shared with the terminal list).
 2. The fingerprint was taken over the card's cut text, so two questions that differ only beyond the cut had the
    same one: **taken** (the fingerprint reads the uncut question to the dialog's edge and every choice's rows; four
-   tests that failed first).
+   tests that failed first). The one re-check found the point still open in a narrower form: runs of spaces were
+   folded, so `mkdir "my  folder"` and `mkdir "my folder"` shared a fingerprint. **Taken** as well: the
+   fingerprint is now over the rows exactly as drawn (three more tests that failed first). The price: the same
+   prompt at another width has another fingerprint, which a resize settles by itself (design, section 3).
 3. Only the last answered fingerprint is kept, so A, B, A within three seconds answers A twice: **rejected**. The
    second A is a question that is on the screen again after B was answered; the settle time exists so that a
    second tap does not land in what comes next, and it still does that.
@@ -56,6 +59,7 @@ One review of the backend and page code, seven points:
    (`needsYouRule`: only the agent's own report stands in).
 5. A list of ten gave a card of its first nine: **taken** (a longer list gives no card).
 6. No bound on the capture before it is cleaned and split: **taken** (only the last 262,144 characters are read).
+   The re-check confirmed point 1 closed and found no new serious point.
 7. A refused right to type writes no `terminal.answer` row, and a rate-limited or malformed request writes one
    without a choice: **rejected**. The refusal has its own `terminal.write` deny row (section 5, step 2), and a
    request that was never parsed has no choice to record.
