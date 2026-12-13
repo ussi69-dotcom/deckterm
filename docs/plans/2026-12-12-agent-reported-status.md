@@ -61,6 +61,20 @@ prompt shows, so it is left as it is.
 The whole path through tmux and a browser (a Codex run on a private instance and on the
 development instance): the operator runs that trial. Codex and Claude were not started.
 
+## The outside review and the live trial (13 December 2026)
+
+One review of the code (text only): four points, all P2. Taken, each with a test that failed
+first: a `clear` that names another program removes nothing; an `id` outside the value character
+set drops the report instead of becoming the root record. Written down as limits in the design
+note: only the latest report is kept before the agent is named; another program's records are not
+remembered, so a child of one can count as the agent's.
+
+Live, on a private instance of this tree with Codex 0.177.1 under tmux 3.8 (the operator's
+trial, no model call): 0.4 s after the server named the agent the payload read blocked, rule
+`osc7501`, reported `blocked`, kind `question` (Codex's update question), with the needs-input
+attention; after the answer it read idle (for one sample by the screen rules, after the `clear`,
+then by the report) with the done attention.
+
 ## Follow-ups
 
 - A real error status: the page has an Error row for an unseen error attention; a reported

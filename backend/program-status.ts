@@ -105,14 +105,25 @@ function validText(value: string, limits: { encoded: number; decoded: number }):
 export function parseProgramStatusBody(body: string): ProgramStatusReport | null {
   if (body.trimStart().startsWith("?")) return null;
   const fields = new Map<string, string>();
+  // An id whose value is outside the character set is a malformed pair. Only
+  // skipping it would turn the report into one about the root record (a
+  // clear into "remove everything"), so it drops the report, as a bad id
+  // does. The last id of a report counts.
+  let malformedId = false;
   for (const pair of body.split(":")) {
     const eq = pair.indexOf("=");
     if (eq < 0) continue;
     const key = pair.slice(0, eq).trim();
     const value = pair.slice(eq + 1).trim();
-    if (!KEY_RE.test(key) || !VALUE_RE.test(value)) continue;
+    if (!KEY_RE.test(key)) continue;
+    if (!VALUE_RE.test(value)) {
+      if (key === "id") malformedId = true;
+      continue;
+    }
+    if (key === "id") malformedId = false;
     fields.set(key, value);
   }
+  if (malformedId) return null;
   const state = fields.get("state");
   if (!state || !STATES.has(state)) return null;
   const id = fields.get("id") ?? "";

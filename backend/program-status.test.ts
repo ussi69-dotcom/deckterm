@@ -196,6 +196,18 @@ describe("the body", () => {
     expect(parseProgramStatusBody("state=clear:id=")?.id).toBe("");
   });
 
+  // The slice's review: an id outside the value character set is a malformed
+  // pair, and skipping only that pair would turn the report into one about
+  // the root record (a clear into "remove everything").
+  test("an id outside the character set drops the report; it never becomes the root", () => {
+    expect(parseProgramStatusBody("state=clear:app=codex:id=x!")).toBe(null);
+    expect(parseProgramStatusBody("state=blocked:app=codex:id=a b")).toBe(null);
+    // The last id of a report counts: a good one after a bad one is read,
+    // a bad one after a good one drops the report.
+    expect(parseProgramStatusBody("state=idle:id=x!:id=ok")?.id).toBe("ok");
+    expect(parseProgramStatusBody("state=idle:id=ok:id=x!")).toBe(null);
+  });
+
   test("msg and title are checked, then dropped: never part of the report", () => {
     const ok = btoa("Allow the command?");
     expect(parseProgramStatusBody("state=blocked:app=codex:msg=" + ok)).toEqual({

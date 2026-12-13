@@ -86,9 +86,12 @@ The list and the mapping of names (`AGENT_REPORT_APPS` in `backend/agent-status.
 | `codex` | `codex` | yes (Codex 0.163.0 and later) |
 | `claude` | none | no: Claude Code reports only after the probe, which tmux 3.8 does not answer, so a report saying `app=claude` is not from Claude and is dropped |
 
-A `clear` carries no `app` (a bare one never does). It is accepted from any program in a terminal
-where rule 1 and 2 hold, because it can only take reports away, and that hands the terminal back
-to the screen rules.
+A `clear` carries no `app` (a bare one never does). One without an `app`, or with the agent's own
+name, is accepted in a terminal where rule 1 and 2 hold, because it can only take reports away,
+and that hands the terminal back to the screen rules. A `clear` that names another program is that
+program's: its reports are not read, so its `clear` removes nothing (the slice's review). An `id`
+outside the value character set drops the report whole; skipping only that pair would turn a
+`clear` for one record into "remove everything".
 
 ## The state machine
 
@@ -202,6 +205,14 @@ The Agents panel's tooltip says "reported by the agent" instead of naming a rule
 - **Records survive only the agent run.** The specification keeps `done` and `error` records
   after the process exits; DeckTerm resets them with the agent (the "command finished" path and
   the attention mark already show the end).
+- **Only the latest report is kept before the agent is named.** When two arrive in those 5 s and
+  the second has no `app` of its own (a child record that takes it from its parent), the second
+  is dropped once the agent is named; the next report, or the screen rules, set the status. A
+  real Codex puts its `app` on every report that is not a `clear`.
+- **Another program's records are not remembered.** A report with a foreign `app` is dropped, so a
+  later child of it that carries no `app` takes the agent's name from a higher record and counts
+  as the agent's. No program gains anything by this that it could not do by naming the agent
+  itself, which any program can.
 - The screen capture keeps running for a reporting agent (the priority rule needs it). The
   delivery record says what one evaluation costs, so a later slice can decide whether to slow it
   down.

@@ -715,14 +715,22 @@ describe("OSC 7501 report: records and clear", () => {
     expect(screen.record.reportedState).toBe(null);
   });
 
-  test("a clear can only take reports away: from any app, never a status of its own", () => {
+  test("a clear can only take reports away, never a status of its own; one that names another program takes nothing", () => {
     const none = codex();
     expect(reportAt(none, report("clear"), 500).record).toBe(none);
     const working = reportAt(codex(), report("working"), 500).record;
-    const bare = reportAt(working, report("clear", { app: "other" }), 600);
-    expect(bare.record.reports).toEqual([]);
-    expect(bare.record.status).toBe("working");
-    expect(bare.effects).toEqual([]);
+    // Another program's clear (the slice's review): as its reports are not
+    // read, its clear removes nothing of Codex's.
+    const foreign = reportAt(working, report("clear", { app: "other" }), 600);
+    expect(foreign.record).toBe(working);
+    expect(foreign.effects).toEqual([]);
+    // Codex's own clear carries no app, or its own name.
+    for (const own of [report("clear"), report("clear", { app: "codex" })]) {
+      const bare = reportAt(working, own, 600);
+      expect(bare.record.reports).toEqual([]);
+      expect(bare.record.status).toBe("working");
+      expect(bare.effects).toEqual([]);
+    }
   });
 
   test("at most 64 records are kept, the oldest goes first", () => {

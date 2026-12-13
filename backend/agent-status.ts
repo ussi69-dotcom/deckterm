@@ -413,7 +413,8 @@ function inheritedApp(reports: AgentReportRecord[], id: string): string | null {
  * running (record.agentName), on the closed list AGENT_REPORT_APPS, and only
  * when its app (or its nearest ancestor's) names that agent. With no agent
  * named it is kept as the early report (syncAgentStatusAgent). A clear only
- * removes records; when none is left the status stays and the screen rules
+ * removes records (one that names another program removes nothing); when
+ * none is left the status stays and the screen rules
  * decide from their next evaluation. Commits at once: no grace, no hold.
  */
 export function applyAgentStatusReport(
@@ -432,6 +433,9 @@ export function applyAgentStatusReport(
   }
   const app = AGENT_REPORT_APPS[record.agentName];
   if (report.state === "clear") {
+    // A clear that names another program is that program's: its reports are
+    // not read, so its clear removes nothing. Codex's own carries no app.
+    if (report.app !== null && report.app !== app) return { record, effects: [] };
     const reports =
       report.id === ""
         ? []
