@@ -2,7 +2,7 @@
 // docs/plans/2026-12-12-session-signals-look.md, "The pictures").
 //
 // Opt-in: every test is skipped unless DECKTERM_QA_SCREENSHOTS names a folder.
-// It then saves ten scenes there as
+// It then saves eleven scenes there (D7, the tile groups, since slice 7) as
 // look-<slice>-<scene>-<viewport>-<phase>.png, with the slice and phase taken
 // from DECKTERM_QA_LOOK_SLICE (for example "s01") and DECKTERM_QA_LOOK_PHASE
 // ("before" or "after"); either may be left out. DECKTERM_QA_LOOK_REPO may
@@ -15,6 +15,17 @@
 // boxes are whole terminals: where a window or sheet is drawn over a
 // terminal, that part of it lies inside a box too.
 //
+// With DECKTERM_QA_LOOK_TYPEDUMP=1 a .type.json file is written next to each
+// picture as well: one row per visible element that has a text node of its
+// own or is a control (button, input, select, textarea, [role=tab], kbd),
+// with a stable path, the first 30 characters of its text, the first family
+// of its computed font-family, its font size, weight, line height and
+// font-variant-numeric, its box rounded to 0.5 px, whether its text is cut
+// (scrollWidth > clientWidth), and where its font size comes from ("own": a
+// rule or inline style sets it on the element, "inherited": from an
+// ancestor's, "default": no author rule on the way up). Elements inside the
+// terminals (.xterm) are left out. Without the variable nothing changes.
+//
 // Run it only against a private instance (spare port, its own short state
 // folder, clean environment) through PW_BASE_URL: it refuses the shared
 // development (4174) and production (4173) ports. It does not use the shared
@@ -24,7 +35,9 @@
 // Agent states are seeded the way tests/agents-panel.spec.ts seeds them: the
 // shell-integration start marker, captured Claude screens from
 // backend/fixtures/agent-screens/ and OSC 9 notifications, each held open with
-// `sleep 300`. No real agent runs.
+// `sleep 300`. No real agent runs. From slice 8 on a fifth session reports an
+// error: its notification says "Build failed", which the server classifies as
+// an error. Before slice 8 that session is counted and shown as done.
 import { test, expect, type Page, type BrowserContext } from "@playwright/test";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -34,6 +47,7 @@ const BASE_URL = process.env.PW_BASE_URL || "http://localhost:4174";
 const SLICE = process.env.DECKTERM_QA_LOOK_SLICE || "";
 const PHASE = process.env.DECKTERM_QA_LOOK_PHASE || "";
 const REPO = process.env.DECKTERM_QA_LOOK_REPO || "";
+const TYPE_DUMP = process.env.DECKTERM_QA_LOOK_TYPEDUMP === "1";
 
 test.skip(!OUTPUT, "set DECKTERM_QA_SCREENSHOTS to a folder to take the look pictures");
 
@@ -107,6 +121,17 @@ const SEEDS = {
     "clear",
     printFixture(IDLE_PROMPT),
     "printf '\\033]9;Task completed\\a'",
+    "sleep 300",
+  ].join("; "),
+  // Error: like done, but the notification reports a failure.
+  error: [
+    "clear",
+    AGENT_START,
+    printFixture(WORKING_SPINNER),
+    "sleep 6",
+    "clear",
+    printFixture(IDLE_PROMPT),
+    "printf '\\033]9;Build failed\\a'",
     "sleep 300",
   ].join("; "),
   // Idle: an agent at its prompt with nothing to report.
@@ -242,12 +267,13 @@ async function switchTo(page: Page, id: string) {
     .toBe(id);
 }
 
-// Four sessions: needs you, working, done and idle. The idle one is created
-// first and ends up active, so the others are never the visible session while
-// their state arrives (looking at a done session marks it seen).
-async function seedFourSessions(page: Page, { phone = false } = {}) {
-  while ((await terminalIds(page)).length < 4) await newTerminal(page);
-  const [idleId, needsYouId, workingId, doneId] = await terminalIds(page);
+// Five sessions: needs you, working, done, error and idle. The idle one is
+// created first and ends up active, so the others are never the visible
+// session while their state arrives (looking at a done session marks it seen).
+async function seedSessions(page: Page, { phone = false } = {}) {
+  while ((await terminalIds(page)).length < 5) await newTerminal(page);
+  const [idleId, needsYouId, workingId, doneId, errorId] =
+    await terminalIds(page);
   await switchTo(page, idleId);
   await sendToTerminal(
     page,
@@ -256,21 +282,26 @@ async function seedFourSessions(page: Page, { phone = false } = {}) {
   );
   await sendToTerminal(page, workingId, `${SEEDS.working}\r`);
   await sendToTerminal(page, doneId, `${SEEDS.done}\r`);
+  await sendToTerminal(page, errorId, `${SEEDS.error}\r`);
   await sendToTerminal(page, idleId, `${SEEDS.idle}\r`);
-  return { idleId, needsYouId, workingId, doneId };
+  return { idleId, needsYouId, workingId, doneId, errorId };
 }
 
+// One needs you, and the done and the error session counted: as two done
+// before slice 8, as one done and one error (data-error) from slice 8 on.
 async function waitForSummary(page: Page, selector: string) {
   const summary = page.locator(selector);
   await expect
     .poll(
       async () => ({
         needsYou: await summary.getAttribute("data-needs-you"),
-        done: await summary.getAttribute("data-done"),
+        doneOrError:
+          Number(await summary.getAttribute("data-done")) +
+          Number((await summary.getAttribute("data-error")) || 0),
       }),
       { timeout: 40_000, intervals: [500] },
     )
-    .toEqual({ needsYou: "1", done: "1" });
+    .toEqual({ needsYou: "1", doneOrError: 2 });
 }
 
 // Waits until the page is still: fonts loaded, no pending frame, and a short
@@ -295,6 +326,151 @@ async function settle(page: Page) {
     undefined,
     { timeout: 10_000 },
   );
+}
+
+// The type rows of the page (see the header). It only reads the page.
+async function typeRows(page: Page) {
+  return page.evaluate(() => {
+    const CONTROL = "button, input, select, textarea, [role=tab], kbd";
+    // Selectors of the rules that set a font size (font-size or the font
+    // shorthand), in media queries that match now.
+    const sizeSelectors: string[] = [];
+    const walk = (rules: CSSRuleList) => {
+      for (const rule of Array.from(rules)) {
+        if (rule instanceof CSSMediaRule) {
+          if (window.matchMedia(rule.conditionText).matches)
+            walk(rule.cssRules);
+        } else if (rule instanceof CSSStyleRule) {
+          const style = rule.style;
+          if (
+            style.getPropertyValue("font-size") ||
+            style.getPropertyValue("font")
+          )
+            sizeSelectors.push(rule.selectorText);
+        } else if ("cssRules" in rule) {
+          walk((rule as CSSGroupingRule).cssRules);
+        }
+      }
+    };
+    for (const sheet of Array.from(document.styleSheets)) {
+      try {
+        walk(sheet.cssRules);
+      } catch {
+        // A sheet from another origin cannot be read.
+      }
+    }
+    const ownSize = new Map<Element, boolean>();
+    const setsSize = (element: Element) => {
+      if (!ownSize.has(element)) {
+        const inline = (element as HTMLElement).style;
+        ownSize.set(
+          element,
+          Boolean(inline?.fontSize || inline?.font) ||
+            sizeSelectors.some((selector) => {
+              try {
+                return element.matches(selector);
+              } catch {
+                return false;
+              }
+            }),
+        );
+      }
+      return ownSize.get(element);
+    };
+    const sizeFrom = (element: Element) => {
+      if (setsSize(element)) return "own";
+      for (let up = element.parentElement; up; up = up.parentElement)
+        if (setsSize(up)) return "inherited";
+      return "default";
+    };
+    // Ids and classes with a generated part (terminal ids, counters) would
+    // differ from run to run; that part is replaced by "*".
+    const stable = (name: string) =>
+      name.replace(/[0-9a-f]{8,}(-[0-9a-f]{4,})*|\d{3,}/gi, "*");
+    const step = (element: Element) => {
+      let part = element.tagName.toLowerCase();
+      if (element.id) part += `#${stable(element.id)}`;
+      for (const name of Array.from(element.classList))
+        part += `.${stable(name)}`;
+      const parent = element.parentElement;
+      if (parent)
+        part += `:${Array.from(parent.children).indexOf(element) + 1}`;
+      return part;
+    };
+    const pathOf = (element: Element) => {
+      const parts = [step(element)];
+      let up = element.parentElement;
+      for (let n = 0; n < 4 && up && up !== document.body; n += 1) {
+        parts.unshift(step(up));
+        up = up.parentElement;
+      }
+      return parts.join(" > ");
+    };
+    const half = (value: number) => Math.round(value * 2) / 2;
+    const seen = new Map<string, number>();
+    const rows: Array<Record<string, unknown>> = [];
+    for (const element of Array.from(document.body.querySelectorAll("*"))) {
+      if (element.closest(".xterm")) continue;
+      const control = element.matches(CONTROL);
+      const own = Array.from(element.childNodes)
+        .filter((node) => node.nodeType === Node.TEXT_NODE)
+        .map((node) => node.textContent || "")
+        .join("")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!control && !own) continue;
+      const box = element.getBoundingClientRect();
+      if (box.width <= 0 || box.height <= 0) continue;
+      if (
+        box.right <= 0 ||
+        box.bottom <= 0 ||
+        box.left >= window.innerWidth ||
+        box.top >= window.innerHeight
+      )
+        continue;
+      if (
+        !element.checkVisibility({
+          checkOpacity: true,
+          checkVisibilityCSS: true,
+          opacityProperty: true,
+          visibilityProperty: true,
+        } as CheckVisibilityOptions)
+      )
+        continue;
+      const style = getComputedStyle(element);
+      const field = element as HTMLInputElement;
+      const text = (
+        own ||
+        element.textContent ||
+        field.value ||
+        field.placeholder ||
+        element.getAttribute("aria-label") ||
+        ""
+      )
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 30);
+      let path = pathOf(element);
+      const count = (seen.get(path) || 0) + 1;
+      seen.set(path, count);
+      if (count > 1) path += ` #${count}`;
+      rows.push({
+        path,
+        text,
+        control,
+        family: style.fontFamily.split(",")[0].trim().replace(/^["']|["']$/g, ""),
+        size: style.fontSize,
+        weight: style.fontWeight,
+        lineHeight: style.lineHeight,
+        numeric: style.fontVariantNumeric,
+        width: half(box.width),
+        height: half(box.height),
+        truncated: element.scrollWidth > element.clientWidth,
+        sizeFrom: sizeFrom(element),
+      });
+    }
+    return rows;
+  });
 }
 
 async function shoot(page: Page, scene: string) {
@@ -333,6 +509,11 @@ async function shoot(page: Page, scene: string) {
   }
   if (!stable) console.warn(`look picture ${name} did not settle`);
   await writeFile(path.join(OUTPUT, `${name}.png`), previous);
+  if (TYPE_DUMP)
+    await writeFile(
+      path.join(OUTPUT, `${name}.type.json`),
+      JSON.stringify(await typeRows(page), null, 1) + "\n",
+    );
 }
 
 test.describe("look pictures", () => {
@@ -377,8 +558,8 @@ test.describe("look pictures", () => {
       await page.mouse.move(0, 899);
       await shoot(page, "D1-launcher");
 
-      // D2: four seeded sessions, the Agents panel and one toast.
-      await seedFourSessions(page);
+      // D2: five seeded sessions, the Agents panel and one toast.
+      await seedSessions(page);
       await waitForSummary(page, "#agents-panel .agents-summary");
       // The seeded notifications raise their own timed toasts; one fixed
       // toast that stays until dismissed replaces them.
@@ -460,6 +641,62 @@ test.describe("look pictures", () => {
         () => !document.body.classList.contains("ide-mode"),
       );
     });
+
+    // D7: five tile groups side by side in one tab. Tile groups take the
+    // colours of GROUP_COLORS (web/app.js) in turn; the groups are made
+    // through the page's own TileManager.createGroup, one pane each, in an
+    // order that puts the third and fourth colour on two neighbouring panes.
+    test("D7 tile groups", async ({ page }) => {
+      // The page opens one terminal on load; four splits join its tab.
+      if ((await terminalIds(page)).length === 0) await newTerminal(page);
+      const panesInTab = () =>
+        page.evaluate(() => {
+          // @ts-ignore
+          const tm = window.terminalManager;
+          const workspaceId = tm.terminals.get(tm.activeId)?.workspaceId;
+          return tm.getWorkspaceTerminals(workspaceId).length;
+        });
+      while ((await panesInTab()) < 5) {
+        const before = await panesInTab();
+        await page.evaluate(
+          (cwd) =>
+            // @ts-ignore
+            window.terminalManager.createTerminal(true, cwd ? { cwd } : {}),
+          REPO,
+        );
+        await expect.poll(panesInTab, { timeout: 15_000 }).toBe(before + 1);
+      }
+      await page.evaluate(() => {
+        // @ts-ignore
+        const tm = window.terminalManager;
+        const panes = Array.from(tm.tileManager.tiles.entries())
+          .map(([id, tile]: [string, any]) => ({
+            id,
+            box: tile.element.getBoundingClientRect(),
+          }))
+          .filter((pane) => pane.box.width > 0 && pane.box.height > 0);
+        // Reading order, then the first two panes of one row (sharing an
+        // edge) take the third and fourth slot.
+        panes.sort((a, b) => a.box.top - b.box.top || a.box.left - b.box.left);
+        const pairAt = panes.findIndex(
+          (pane, index) =>
+            index + 1 < panes.length &&
+            Math.abs(panes[index + 1].box.top - pane.box.top) < 2 &&
+            Math.abs(panes[index + 1].box.left - pane.box.right) < 12,
+        );
+        const pair = pairAt < 0 ? [] : panes.splice(pairAt, 2);
+        panes.splice(2, 0, ...pair);
+        for (const pane of panes) tm.tileManager.createGroup([pane.id]);
+        tm.updateTabGroups();
+      });
+      await expect(page.locator(".tile.grouped")).toHaveCount(5);
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.ToastService.clear(),
+      );
+      await page.mouse.move(0, 899);
+      await shoot(page, "D7-groups");
+    });
   });
 
   test.describe("phone", () => {
@@ -471,11 +708,12 @@ test.describe("look pictures", () => {
     });
 
     test("P1 to P4", async ({ page }) => {
-      const { needsYouId } = await seedFourSessions(page, { phone: true });
+      const { needsYouId } = await seedSessions(page, { phone: true });
       const chip = page.locator("#agents-summary-chip");
+      // Before slice 8 the error session counts as done.
       await expect
         .poll(() => chip.getAttribute("aria-label"), { timeout: 40_000 })
-        .toMatch(/1 needs you.*1 done|1 done.*1 needs you/);
+        .toMatch(/1 needs you · (2 done|1 error · 1 done)/);
       // The seeded notifications raise timed toasts over the sheets.
       await page.evaluate(() =>
         // @ts-ignore

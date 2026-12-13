@@ -86,12 +86,14 @@
 
 .file-name-dialog h2 {
   margin: 0;
-  font-size: 18px;
+  font-size: var(--type-heading-size);
+  font-weight: var(--weight-strong);
 }
 
 .file-name-dialog p {
   margin: 0;
-  font-size: 13px;
+  font: var(--type-small) var(--font-ui);
+  font-weight: inherit;
   overflow-wrap: anywhere;
 }
 
@@ -149,7 +151,7 @@
   padding: 10px 14px;
   border-bottom: 1px solid var(--border);
   background: var(--surface-1);
-  font-size: 13px;
+  font-size: var(--type-small-size);
   overflow-wrap: anywhere;
 }
 
@@ -193,7 +195,7 @@
 }
 
 .file-trash-detail {
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   color: var(--muted);
 }
 
@@ -241,7 +243,7 @@
   grid-column: 1 / -1;
   margin: 12px 0 0;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   font-weight: 600;
 }
 .tools-sheet-group-title:first-child {
@@ -268,7 +270,7 @@
   flex-direction: row;
   align-items: center;
   gap: 8px;
-  font-size: 13px;
+  font-size: var(--type-small-size);
 }
 
 .file-name-dialog .file-choice-dialog-check input {
@@ -291,7 +293,7 @@
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 8px;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   color: var(--muted);
 }
 
@@ -316,7 +318,7 @@
 
 .ide-replace-undo-note {
   padding: 6px 8px;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   color: var(--secondary);
 }
 
@@ -327,7 +329,7 @@
   border: 1px solid var(--border-primary);
   border-radius: 4px;
   padding: 5px 10px;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 // The token layer of the session-signals look (plan:
@@ -73,14 +73,17 @@ const root = styles.find(
 const rootValue = (name) =>
   root.decls.filter(([key]) => key === name).map(([, value]) => value).at(-1);
 
-// Follows var(--x) chains inside :root to a literal.
+// Follows var(--x) chains inside :root to a literal. A var() inside a longer
+// value is replaced too: since slice 7 a pair token reads its size token
+// (--type-micro: var(--type-micro-size)/14px resolves to 11px/14px).
 function resolveRoot(name, seen = new Set()) {
   if (seen.has(name)) throw new Error(`var() cycle at ${name}`);
   seen.add(name);
   const value = rootValue(name);
   if (value === undefined) return undefined;
   const alias = /^var\((--[\w-]+)\)$/.exec(value);
-  return alias ? resolveRoot(alias[1], seen) : value;
+  if (alias) return resolveRoot(alias[1], seen);
+  return value.replace(/var\((--[\w-]+)\)/g, (_, inner) => resolveRoot(inner, new Set(seen)));
 }
 
 // Last value of `prop` for an exact selector at the top level.
@@ -205,10 +208,9 @@ const ALIASES = {
 };
 
 // Design 2.2: rules read these with a fallback that is on screen today, so
-// defining one would change the look (--font-mono is defined in slice 7).
+// defining one would change the look (--font-mono, defined in slice 7, left the list then).
 // --color-accent is set by script from the Accent setting, never in a sheet.
 const FORBIDDEN = [
-  "--font-mono",
   "--bg-input",
   "--accent-primary",
   "--bg-selected",
@@ -268,8 +270,8 @@ test("the older custom properties are aliases and resolve to the expected colour
   }
 });
 
-test("none of the fourteen names the design forbids is defined", () => {
-  expect(FORBIDDEN.length).toBe(14);
+test("none of the thirteen names the design forbids is defined", () => {
+  expect(FORBIDDEN.length).toBe(13);
   const defined = customDeclarations
     .map((d) => d.name)
     .filter((name) => FORBIDDEN.includes(name));
@@ -1045,5 +1047,278 @@ test("warnings are neutral with a warning sign", () => {
   const sign = all.filter((d) => d.prop === "content" && d.value === '"\\26A0\\FE0E"').map((d) => d.selector);
   for (const selector of WARNING_SIGNS) {
     expect({ selector, sign: sign.some((s) => s.split(", ").includes(selector)) }).toEqual({ selector, sign: true });
+  }
+});
+
+// Slice 7: type. Two families, one scale, three weights (design section 4).
+// Each step of the scale has a size token (--type-micro-size: 11px) and a
+// size/line-height pair that reads it (--type-micro: var(--type-micro-size)/14px).
+// Chrome reads the size token, font-size: var(--type-<step>-size), and keeps
+// its own family, weight and line height; running text reads the pair through
+// the font shorthand and takes its line height. The only other sizes allowed
+// are 0 and the 48px reconnect overlay icon. Both sheets, every block (top
+// level, @media, @container, @keyframes), outside :root.
+const STEPS = ["micro", "caption", "small", "body", "lead", "heading", "display"];
+const SIZE_TOKENS = STEPS.map((step) => "--type-" + step + "-size");
+const PAIR_TOKENS = STEPS.map((step) => "--type-" + step);
+const ownDeclarations = () =>
+  Object.keys(SHEETS).flatMap((sheet) =>
+    everyDeclaration(SHEETS[sheet])
+      .filter((d) => d.selector !== ":root")
+      .map((d) => ({ sheet, ...d })),
+  );
+const SIZE_READ = new RegExp("^var\\((" + SIZE_TOKENS.join("|") + ")\\)$");
+const TOKEN_FONT = new RegExp(
+  "^var\\((" + PAIR_TOKENS.join("|") + ")\\) var\\(--font-(ui|mono)\\)$",
+);
+
+test("the scale has seven size tokens, and each pair token reads its size token", () => {
+  expect(SIZE_TOKENS.map((name) => rootValue(name))).toEqual([
+    "11px",
+    "12px",
+    "13px",
+    "14px",
+    "16px",
+    "19px",
+    "23px",
+  ]);
+  for (const name of SIZE_TOKENS) {
+    expect({ name, count: customDeclarations.filter((d) => d.name === name).length }).toEqual({
+      name,
+      count: 1,
+    });
+  }
+  for (const step of STEPS) {
+    const pair = rootValue("--type-" + step);
+    expect({ step, pair: /^var\(--type-[\w-]+-size\)\/\d+px$/.test(pair) && pair.startsWith("var(--type-" + step + "-size)/") }).toEqual({ step, pair: true });
+  }
+});
+
+test("every font size in our stylesheets reads a size token of the scale", () => {
+  const off = ownDeclarations()
+    .filter((d) => d.prop === "font-size")
+    .filter(
+      (d) =>
+        !SIZE_READ.test(d.value) &&
+        d.value !== "0" &&
+        !(d.value === "48px" && d.selector === ".overlay-icon"),
+    )
+    .map(({ sheet, selector, value }) => ({ sheet, selector, value }));
+  expect(off).toEqual([]);
+  const shorthands = ownDeclarations()
+    .filter((d) => d.prop === "font")
+    .filter((d) => d.value !== "inherit" && !TOKEN_FONT.test(d.value))
+    .map(({ sheet, selector, value }) => ({ sheet, selector, value }));
+  expect(shorthands).toEqual([]);
+});
+
+// Only running text reads a pair through the font shorthand: the eighteen
+// rules of slice 7 and the sign-in page, which read pairs before it. Chrome
+// gives nothing back after a shorthand, so no rule reverts a font property.
+const RUNNING_TEXT = [
+  ".launcher-setup-text, .launcher-setup-error",
+  ".launcher-setup-note",
+  ".task-panel-intro",
+  ".task-empty-hint",
+  ".setup-bootstrap-hint",
+  ".help-note",
+  ".help-footnote",
+  ".compose-sheet-intro",
+  ".git-empty-text",
+  ".dock-placeholder-hint",
+  ".ide-sidebar-detached-hint",
+  ".settings-row-desc",
+  ".settings-env-desc",
+  ".users-admin-sessions-intro",
+  ".users-admin-detail-text",
+  ".users-admin-session-confirm-text",
+  ".overlay-message",
+  ".file-name-dialog p",
+];
+// The audit trail landed on dev beside slice 7. Its three kinds of running
+// text keep their pairs; its two labels read the size alone, like every
+// other label.
+const AUDIT_TRAIL_TEXT = [
+  ".audit-trail-intro",
+  ".audit-trail-notice",
+  ".audit-trail-empty, .audit-trail-end",
+];
+const SIGN_IN_PAIRS = [
+  ".signin-card h1",
+  ".signin-card p",
+  ".signin-card #signin-object-id",
+  ".signin-card .signin-note",
+  ".signin-bootstrap label",
+  ".signin-bootstrap input",
+];
+test("only running text reads a pair through the font shorthand", () => {
+  const readers = ownDeclarations()
+    .filter((d) => d.prop === "font" && d.value !== "inherit")
+    .map((d) => d.selector);
+  expect([...readers].sort()).toEqual(
+    [...RUNNING_TEXT, ...AUDIT_TRAIL_TEXT, ...SIGN_IN_PAIRS].sort(),
+  );
+  const reverted = ownDeclarations()
+    .filter((d) => /^(font|line-height)/.test(d.prop) && /\brevert\b/.test(d.value))
+    .map(({ sheet, selector, prop }) => ({ sheet, selector, prop }));
+  expect(reverted).toEqual([]);
+});
+
+test("no font weight above 600 and no bold", () => {
+  const heavy = ownDeclarations()
+    .filter((d) => d.prop === "font-weight")
+    .filter((d) => !/^var\(--weight-(regular|medium|strong)\)$/.test(d.value))
+    // Running text gives back the weight it inherits after the shorthand.
+    .filter((d) => d.value !== "inherit")
+    .filter((d) => !/^\d+$/.test(d.value) || Number(d.value) > 600)
+    .map(({ sheet, selector, value }) => ({ sheet, selector, value }));
+  expect(heavy).toEqual([]);
+});
+
+// A heading, strong, b or th whose rules set no weight keeps the browser's
+// bold, 700, which is not one of the three weights (slice 7 left fourteen such
+// rules, and the Sessions row title and the git panel title had no rule with a
+// size at all). A rule is a heading rule when the last part of its selector
+// (what it styles) names one of those elements: by its tag (".modal-header h3",
+// ".users-admin-table th") or by a class that the markup puts on such an
+// element (an h3 with class "settings-group-heading" made in web/app.js, a
+// strong with class "session-row-title" in web/session-actions.js). The class
+// list is read from web/index.html and the scripts of web/, in three forms:
+// a tag written with class="...", el("h3", "class", ...) and
+// createElement("h3") followed by className = "...". Rules for one element
+// are grouped by that class, or by the tag and the last class or id before it
+// (".surface-window-body > .task-panel .task-panel-header h3" belongs with
+// ".task-panel-header h3"); one rule of the group setting a weight, or the
+// font shorthand, is enough.
+const BOLD_BY_DEFAULT = "(h[1-6]|strong|b|th)";
+function boldClassesInMarkup() {
+  const dir = fileURLToPath(new URL("./", import.meta.url));
+  const names = readdirSync(dir).filter(
+    (name) => name === "index.html" || (name.endsWith(".js") && !name.endsWith(".test.js")),
+  );
+  const classes = new Set();
+  const add = (list) => {
+    for (const name of list.split(/\s+/)) if (name && !/[${}]/.test(name)) classes.add(name);
+  };
+  for (const name of names) {
+    const source = readFileSync(dir + name, "utf8");
+    for (const m of source.matchAll(new RegExp("<" + BOLD_BY_DEFAULT + "\\b[^>]*?\\bclass=\"([^\"]*)\"", "g"))) add(m[2]);
+    for (const m of source.matchAll(new RegExp("\\bel\\(\\s*\"" + BOLD_BY_DEFAULT + "\"\\s*,\\s*\"([^\"]*)\"", "g"))) add(m[2]);
+    for (const m of source.matchAll(
+      new RegExp("(?:const|let) (\\w+) = (?:doc|document)\\.createElement\\(\"" + BOLD_BY_DEFAULT + "\"\\);([\\s\\S]{0,400})", "g"),
+    )) {
+      const set = new RegExp("\\b" + m[1] + "\\.className = \"([^\"]+)\"").exec(m[3]);
+      if (set) add(set[1]);
+    }
+  }
+  return classes;
+}
+const BOLD_CLASSES = boldClassesInMarkup();
+function headingKey(selector) {
+  const parts = selector.split(/\s*[>+~]\s*|\s+/).filter(Boolean);
+  const subject = parts[parts.length - 1].replace(/::?[\w-]+(\([^)]*\))?/g, "");
+  const named = [...subject.matchAll(/\.([\w-]+)/g)].map((m) => m[1]).find((name) => BOLD_CLASSES.has(name));
+  if (named) return "." + named;
+  const tag = new RegExp("^" + BOLD_BY_DEFAULT + "(?![\\w-])").exec(subject);
+  if (!tag) return null;
+  const before = parts.length > 1 ? (parts[parts.length - 2].match(/[.#][\w-]+/g) || []).at(-1) : "";
+  return (before ? before + " " : "") + tag[1];
+}
+
+test("the markup scan finds the classes put on headings, strong and th", () => {
+  for (const name of ["settings-group-heading", "session-row-title", "users-admin-section-title", "launcher-tips-title"]) {
+    expect({ name, found: BOLD_CLASSES.has(name) }).toEqual({ name, found: true });
+  }
+});
+
+test("every heading, strong and th rule sets a weight of the three", () => {
+  const groups = new Map();
+  for (const d of ownDeclarations()) {
+    for (const selector of d.selector.replace(/^@keyframes \S+ /, "").split(",")) {
+      const key = headingKey(selector.trim());
+      if (!key) continue;
+      const group = groups.get(key) || { sheet: d.sheet, selector: selector.trim(), weight: false };
+      if (d.prop === "font-weight" || d.prop === "font") group.weight = true;
+      groups.set(key, group);
+    }
+  }
+  expect(groups.size).toBeGreaterThan(20);
+  const unweighted = [...groups.entries()]
+    .filter(([, group]) => !group.weight)
+    .map(([key, group]) => ({ sheet: group.sheet, key }));
+  expect(unweighted).toEqual([]);
+});
+
+test("--font-mono is defined once, in :root, with JetBrains Mono first", () => {
+  const defined = customDeclarations.filter((d) => d.name === "--font-mono");
+  expect(defined.length).toBe(1);
+  expect(defined[0].rule).toBe(root);
+  expect(defined[0].value.startsWith('"JetBrains Mono",')).toBe(true);
+  expect(defined[0].value.endsWith("monospace")).toBe(true);
+});
+
+// The terminal's own stack (it also names the Nerd Font symbols) belongs to
+// the terminal and stays a literal; nothing else names a monospace family or
+// reads --font-mono with a fallback.
+const TERMINAL_FONT_RULE = ".terminal-wrapper .xterm";
+test("no literal monospace stack outside :root and the terminal's own rule", () => {
+  const literal = ownDeclarations()
+    .filter((d) => d.prop === "font-family" || d.prop === "font")
+    .filter((d) => /monospace|JetBrains|SFMono|Menlo|Consolas|var\(--font-mono,/.test(d.value))
+    .filter((d) => d.selector !== TERMINAL_FONT_RULE)
+    .map(({ sheet, selector, value }) => ({ sheet, selector, value }));
+  expect(literal).toEqual([]);
+  const terminal = ownDeclarations().filter(
+    (d) => d.selector === TERMINAL_FONT_RULE && d.prop === "font-family",
+  );
+  expect(terminal.map((d) => d.value)).toEqual([
+    '"JetBrains Mono", "Symbols Nerd Font", "Cascadia Code", "Fira Code", monospace',
+  ]);
+});
+
+// body reads the body size; it sets no shorthand and no line height, because
+// the pair's 22px line height would change every box that sizes itself from
+// the inherited line height.
+test("body reads --type-body-size and --font-ui, with no shorthand", () => {
+  expect(resolve("body", "font-size")).toBe("var(--type-body-size)");
+  expect(resolve("body", "font-family")).toBe("var(--font-ui)");
+  expect(resolve("body", "font")).toBeUndefined();
+  expect(resolve("body", "line-height")).toBeUndefined();
+});
+
+// The two places that were 16px only because body set no size keep it.
+test("the command palette title and the Sessions row names stay 16px", () => {
+  expect(resolve(".command-palette-title", "font-size")).toBe("var(--type-lead-size)");
+  expect(resolve(".session-row-name", "font-size")).toBe("var(--type-lead-size)");
+});
+
+// Timestamps, counts and keyboard keys read the mono family with tabular
+// figures, so a number column does not jitter.
+const TABULAR = [
+  ".launcher-keys kbd",
+  ".command-palette-footer kbd",
+  ".command-palette-item-key",
+  ".help-content kbd",
+  ".git-shortcuts kbd",
+  ".dock-placeholder-action kbd",
+  ".tab-count",
+  ".sessions-available-badge",
+  ".agents-group-count",
+  ".git-file-group-count",
+  ".ide-scm-group-count",
+  ".ide-search-group-count",
+  ".ide-replace-file-count",
+  ".file-item .file-git-folder-count",
+  ".terminal-search-bar .search-count",
+  ".item-time",
+  ".git-commit-date",
+];
+test("timestamps, counts and kbd read the mono family with tabular figures", () => {
+  for (const selector of TABULAR) {
+    expect({
+      selector,
+      family: resolve(selector, "font-family"),
+      numeric: resolve(selector, "font-variant-numeric"),
+    }).toEqual({ selector, family: "var(--font-mono)", numeric: "tabular-nums" });
   }
 });

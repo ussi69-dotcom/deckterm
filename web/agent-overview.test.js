@@ -44,8 +44,8 @@ describe("statusTier with agentStatus (screen rules)", () => {
     expect(statusTier(agent("a", { agentStatus: "idle" }))).toBe(TIER_IDLE);
   });
 
-  test("idle with an unseen done, error or needs-input is done", () => {
-    for (const kind of ["done", "error", "needs-input"]) {
+  test("idle with an unseen done or needs-input is done", () => {
+    for (const kind of ["done", "needs-input"]) {
       expect(
         statusTier(agent("a", { agentStatus: "idle", attention: att(kind, 5) })),
       ).toBe(TIER_DONE);
@@ -85,14 +85,11 @@ describe("statusTier with agentStatus (screen rules)", () => {
 });
 
 describe("statusTier fallback (agentStatus null)", () => {
-  test("unseen needs-input needs you, unseen done or error is done", () => {
+  test("unseen needs-input needs you, unseen done is done", () => {
     expect(statusTier(agent("a", { attention: att("needs-input", 2) }))).toBe(
       TIER_NEEDS_YOU,
     );
     expect(statusTier(agent("a", { attention: att("done", 2) }))).toBe(
-      TIER_DONE,
-    );
-    expect(statusTier(agent("a", { attention: att("error", 2) }))).toBe(
       TIER_DONE,
     );
   });
@@ -805,3 +802,265 @@ for (const hostile of HOSTILE) {
     expect(groups.map((g) => g.path)).toEqual([`/srv/${hostile}`, `/srv/op/${hostile}`]);
   });
 }
+
+// Slice 8 of the session-signals look (docs/plans/2026-12-12-session-signals-look.md):
+// an agent's unseen error is its own tier, "Error", between Needs you and
+// Done. The tier takes the next free number (7), so the numbers 0 to 6 keep
+// their meaning, and sorting reads an explicit rank table.
+describe("the Error tier (look slice 8)", () => {
+  const AO = require("./agent-overview");
+  const { sessionState } = require("./terminal-colors");
+
+  test("an unseen error is Error, with and without agentStatus", () => {
+    expect(AO.TIER_ERROR).toBe(7);
+    expect(
+      statusTier(agent("a", { agentStatus: "idle", attention: att("error", 5) })),
+    ).toBe(AO.TIER_ERROR);
+    expect(statusTier(agent("a", { attention: att("error", 5) }))).toBe(
+      AO.TIER_ERROR,
+    );
+    // A shell without an agent that reports an error.
+    expect(statusTier(live({ id: "s", attention: att("error", 5) }))).toBe(
+      AO.TIER_ERROR,
+    );
+    // Seen: idle again.
+    expect(
+      statusTier(
+        agent("a", { agentStatus: "idle", attention: att("error", 5) }),
+        { a: 5 },
+      ),
+    ).toBe(TIER_IDLE);
+  });
+
+  test("an unseen done is still Done", () => {
+    expect(
+      statusTier(agent("a", { agentStatus: "idle", attention: att("done", 5) })),
+    ).toBe(TIER_DONE);
+    expect(statusTier(agent("a", { attention: att("done", 5) }))).toBe(
+      TIER_DONE,
+    );
+  });
+
+  test("the tier numbers 0 to 6 keep their meaning", () => {
+    expect([
+      TIER_NEEDS_YOU,
+      TIER_DONE,
+      TIER_WORKING,
+      TIER_IDLE,
+      TIER_NO_AGENT,
+      TIER_RESUMABLE,
+      TIER_ENDED,
+      AO.TIER_ERROR,
+    ]).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+    expect(AO.TIER_LABELS[AO.TIER_ERROR]).toBe("Error");
+    expect(AO.TIER_ICONS[AO.TIER_ERROR]).toBe("×");
+  });
+
+  test("the six state labels, with Error and Offline", () => {
+    expect(AO.STATE_LABELS).toEqual({
+      offline: "Offline",
+      "needs-you": "Needs you",
+      error: "Error",
+      done: "Done",
+      working: "Working",
+      idle: "Idle",
+    });
+  });
+
+  test("sort order: Needs you, Error, Done, Working, Idle", () => {
+    // The most recent change first within a tier would put them the other
+    // way round; the rank decides first.
+    const sessions = [
+      agent("idle", { agentStatus: "idle", agentStatusChangedAt: 50 }),
+      agent("work", { agentStatus: "working", agentStatusChangedAt: 40 }),
+      agent("done", { agentStatus: "idle", attention: att("done", 2), agentStatusChangedAt: 30 }),
+      agent("err", { agentStatus: "idle", attention: att("error", 3), agentStatusChangedAt: 20 }),
+      agent("ask", { agentStatus: "blocked", agentStatusChangedAt: 10 }),
+    ];
+    expect(orderSessions(sessions).map((s) => s.id)).toEqual([
+      "ask",
+      "err",
+      "done",
+      "work",
+      "idle",
+    ]);
+    expect(compareSessions(sessions[3], sessions[2])).toBeLessThan(0);
+    expect(compareSessions(sessions[3], sessions[4])).toBeGreaterThan(0);
+    const groups = groupSessions(sessions);
+    expect(groups[0].rows.map((row) => row.tier)).toEqual([0, 7, 1, 2, 3]);
+  });
+
+  test("Next visits Needs you, then Error, then Done", () => {
+    const ask = agent("ask", { agentStatus: "blocked" });
+    const err = agent("err", { agentStatus: "idle", attention: att("error", 3) });
+    const done = agent("done", { agentStatus: "idle", attention: att("done", 4) });
+    const work = agent("work", { agentStatus: "working" });
+    expect(nextTarget([work, done, err, ask])?.id).toBe("ask");
+    expect(nextTarget([work, done, err])?.id).toBe("err");
+    expect(nextTarget([work, done, err], { err: 3 })?.id).toBe("done");
+    expect(nextTarget([work, err], {}, { activeVisibleId: "err" })).toBeNull();
+  });
+
+  test("the counts and both summaries name the errors", () => {
+    const sessions = [
+      agent("a", { agentStatus: "blocked" }),
+      agent("b", { agentStatus: "idle", attention: att("error", 2) }),
+      agent("c", { agentStatus: "idle", attention: att("done", 3) }),
+      agent("d", { agentStatus: "working" }),
+    ];
+    const counts = summaryCounts(sessions);
+    expect(counts).toEqual({
+      needsYou: 1,
+      error: 1,
+      done: 1,
+      working: 1,
+      idle: 0,
+      agents: 4,
+    });
+    expect(summaryText(counts).text).toBe(
+      "1 needs you · 1 error · 1 done · 1 working",
+    );
+    // The phone chip shows at most three groups (see the next describe).
+    expect(summaryText(counts, "phone").text).toBe("● 1 · × 1 · ✓ 1");
+    expect(
+      summaryText(summaryCounts([agent("a"), agent("b", { agentStatus: "idle", attention: att("error", 2) }), agent("c", { attention: att("error", 4) })])).text,
+    ).toBe("2 errors");
+  });
+
+  test("the phone summary for one error", () => {
+    const counts = summaryCounts([
+      agent("b", { agentStatus: "idle", attention: att("error", 2) }),
+    ]);
+    const phone = summaryText(counts, "phone");
+    expect(phone.text).toBe("× 1");
+    expect(phone.label).toBe("Agents: 1 error");
+    expect(showSummaryChip({ agents: 0, error: 1 })).toBe(true);
+  });
+
+  test("the panel draws an error row with the red chip colours, and every other row as before", () => {
+    const err = agent("err", { agentStatus: "idle", attention: att("error", 3) });
+    const done = agent("done", { agentStatus: "idle", attention: att("done", 4) });
+    const html = renderAgentListHtml([err, done], {}, {});
+    expect(html).toContain('data-error="1"');
+    expect(html).toContain(
+      '<span class="agents-row-status session-chip-attention" data-tier="7" data-kind="error"><span class="agents-row-icon" aria-hidden="true">×</span><span class="agents-row-word">Error</span></span>',
+    );
+    expect(html).toContain(
+      '<span class="agents-row-status" data-tier="1"><span class="agents-row-icon" aria-hidden="true">✓</span><span class="agents-row-word">Done</span></span>',
+    );
+    // Without an error the rows read exactly what they read before.
+    const plain = renderAgentListHtml([done], {}, {});
+    expect(plain).not.toContain("session-chip-attention");
+    expect(plain).toContain('data-error="0"');
+  });
+
+  test("the tooltip of an error says so", () => {
+    expect(tooltipFor(agent("a", { attention: att("error", 2) }), AO.TIER_ERROR)).toBe(
+      "Reported an error · from the agent's notification",
+    );
+    expect(
+      tooltipFor(
+        agent("a", { agentStatus: "idle", attention: att("error", 2) }),
+        AO.TIER_ERROR,
+      ),
+    ).toBe("Reported an error, not seen yet · Idle");
+  });
+
+  // Every surface computes the same six states: the Agents tiers and
+  // sessionState (web/terminal-colors.js) agree on every combination.
+  test("statusTier and sessionState give the same state", () => {
+    const tierState = AO.TIER_STATES;
+    const statuses = [null, "blocked", "working", "idle"];
+    const kinds = [null, "needs-input", "done", "error", "info"];
+    const agents = [null, "claude"];
+    const states = [null, "thinking", "responding"];
+    let checked = 0;
+    for (const agentStatus of statuses)
+      for (const kind of kinds)
+        for (const agentName of agents)
+          for (const agentState of states)
+            for (const running of [false, true]) {
+              const session = live({
+                id: "x",
+                agentName,
+                agentStatus,
+                agentState,
+                running,
+                attention: kind ? att(kind, 5) : undefined,
+              });
+              const tier = statusTier(session);
+              const state = sessionState({
+                connection: "connected",
+                agentName,
+                agentStatus,
+                agentState,
+                running,
+                attention: kind,
+              });
+              expect({ agentStatus, kind, agentName, agentState, running, state: tierState[tier] ?? null }).toEqual({
+                agentStatus,
+                kind,
+                agentName,
+                agentState,
+                running,
+                state,
+              });
+              checked += 1;
+            }
+    expect(checked).toBe(240);
+  });
+});
+
+// Ruling of 12 December on slice 8: the phone's top-bar chip shows at most
+// three groups, in the order of urgency (needs you, error, done, working), so
+// it is never wider than it was before the error tier. The spoken label and
+// the tooltip keep every count; the desktop summary is unchanged.
+describe("the phone summary chip shows at most three groups", () => {
+  const four = { needsYou: 1, error: 1, done: 1, working: 1, idle: 0, agents: 4 };
+
+  test("with all four kinds it leaves out working, the least urgent", () => {
+    const phone = summaryText(four, "phone");
+    expect(phone.text).toBe("● 1 · × 1 · ✓ 1");
+    expect(phone.label).toBe(
+      "Agents: 1 needs you · 1 error · 1 done · 1 working",
+    );
+    expect(summaryText(four).text).toBe(
+      "1 needs you · 1 error · 1 done · 1 working",
+    );
+  });
+
+  test("three kinds or fewer show in full, whichever they are", () => {
+    expect(
+      summaryText({ error: 2, done: 1, working: 3, agents: 6 }, "phone").text,
+    ).toBe("× 2 · ✓ 1 · ◐ 3");
+    expect(
+      summaryText({ needsYou: 1, error: 1, working: 1, agents: 3 }, "phone")
+        .text,
+    ).toBe("● 1 · × 1 · ◐ 1");
+    expect(summaryText({ error: 1, agents: 1 }, "phone").text).toBe("× 1");
+  });
+
+  test("no combination of counts gives more than three groups", () => {
+    for (let mask = 1; mask < 16; mask += 1) {
+      const counts = {
+        needsYou: mask & 1 ? 1 : 0,
+        error: mask & 2 ? 1 : 0,
+        done: mask & 4 ? 1 : 0,
+        working: mask & 8 ? 1 : 0,
+        agents: 4,
+      };
+      const groups = summaryText(counts, "phone").text.split(" · ").length;
+      const present = [1, 2, 4, 8].filter((bit) => mask & bit).length;
+      expect({ mask, groups }).toEqual({ mask, groups: Math.min(present, 3) });
+    }
+  });
+});
+
+// The error icon is the multiplication sign U+00D7, not U+2715: in the phone
+// chip's font U+2715 draws 10 px wide and U+00D7 7 px, as narrow as the ◐ and
+// ● it can push out of the chip, so three groups are never wider than the
+// widest chip before the error tier (● ✓ ◐).
+test("the error icon is the narrow multiplication sign", () => {
+  const AO = require("./agent-overview");
+  expect(AO.TIER_ICONS[AO.TIER_ERROR]).toBe("\u00d7");
+});
