@@ -6503,6 +6503,7 @@ class TerminalManager {
     }
     this.setupLayoutEditor();
     this.setupDesktopTabOverflowScroll();
+    this.setupActiveTabReveal();
     this.syncToolbarOverlayOffset();
 
     // Help modal
@@ -8075,6 +8076,49 @@ class TerminalManager {
       if (decrease) decrease.disabled = this.fontSize <= 8;
       if (increase) increase.disabled = this.fontSize >= 32;
     });
+  }
+
+  // The tab strip follows the active tab. Where the strip scrolls sideways (a
+  // phone shows about one tab; a narrow desktop strip scrolls once two rows
+  // are full) a switch, a new terminal or a closed one could leave the active
+  // tab out of view. The strip moves only as far as needed, and only then:
+  // a person who scrolled the strip to look at other tabs is left alone
+  // until the next switch or until a tab is added or removed.
+  revealActiveTab() {
+    const tabs = this.tabs;
+    const tab = tabs?.querySelector(".tab.active");
+    if (!tabs || !tab) return;
+    if (tabs.scrollWidth <= tabs.clientWidth + 1) return;
+    const stripBox = tabs.getBoundingClientRect();
+    const tabBox = tab.getBoundingClientRect();
+    const next = this.navigationSurface.getTabStripScrollLeft?.({
+      scrollLeft: tabs.scrollLeft,
+      viewWidth: tabs.clientWidth,
+      contentWidth: tabs.scrollWidth,
+      tabStart:
+        tabBox.left - stripBox.left - tabs.clientLeft + tabs.scrollLeft,
+      tabWidth: tabBox.width,
+    });
+    if (Number.isFinite(next) && Math.abs(next - tabs.scrollLeft) >= 1) {
+      tabs.scrollLeft = next;
+    }
+  }
+
+  // Once per frame, after the layout of a new or removed tab has settled.
+  scheduleRevealActiveTab() {
+    if (this.revealActiveTabFrame) return;
+    this.revealActiveTabFrame = requestAnimationFrame(() => {
+      this.revealActiveTabFrame = 0;
+      this.revealActiveTab();
+    });
+  }
+
+  setupActiveTabReveal() {
+    if (!this.tabs || typeof MutationObserver === "undefined") return;
+    new MutationObserver(() => this.scheduleRevealActiveTab()).observe(
+      this.tabs,
+      { childList: true },
+    );
   }
 
   setupDesktopTabOverflowScroll() {
@@ -19545,6 +19589,7 @@ class TerminalManager {
       tab.classList.toggle("active", isActive);
       tab.setAttribute("aria-selected", isActive ? "true" : "false");
     });
+    this.scheduleRevealActiveTab();
     if (this.markAttentionSeen(id)) this.updateTabGroups();
 
     this.updateConnectionStatus(this.getTerminalConnectionStatus(t));

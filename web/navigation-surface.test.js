@@ -8,6 +8,7 @@ import {
   getDesktopActionDensityTier,
   getDesktopActionDensityTierByWidth,
   getDesktopTabLayoutByWidth,
+  getTabStripScrollLeft,
   getDesktopPrimaryActionIds,
   getDesktopCustomizableActionIds,
   getDefaultActionLayoutState,
@@ -679,4 +680,57 @@ test("phones get Compose in the default action bar", () => {
     "more",
   ]);
   expect(getDesktopPrimaryActionIds()).not.toContain("compose");
+});
+
+// The tab strip follows the active tab: a phone shows about one tab, and a
+// desktop strip scrolls sideways once two rows are full.
+test("getTabStripScrollLeft leaves the strip alone when the tab is wholly in view", () => {
+  const strip = { viewWidth: 180, contentWidth: 700 };
+  expect(getTabStripScrollLeft({ ...strip, scrollLeft: 0, tabStart: 0, tabWidth: 136 })).toBe(0);
+  expect(getTabStripScrollLeft({ ...strip, scrollLeft: 130, tabStart: 140, tabWidth: 136 })).toBe(130);
+  // Nothing to scroll: every tab fits.
+  expect(getTabStripScrollLeft({ viewWidth: 700, contentWidth: 700, scrollLeft: 0, tabStart: 420, tabWidth: 136 })).toBe(0);
+});
+
+test("getTabStripScrollLeft brings a tab right of the view to its right edge, with a margin", () => {
+  const strip = { viewWidth: 180, contentWidth: 700, scrollLeft: 0 };
+  // Tab 3 of five: 280..416; its end plus 8 px sits at the view's end.
+  expect(getTabStripScrollLeft({ ...strip, tabStart: 280, tabWidth: 136 })).toBe(244);
+  // The last tab: never past the end of the strip.
+  expect(getTabStripScrollLeft({ ...strip, tabStart: 564, tabWidth: 136 })).toBe(520);
+  // A tab only partly in view counts as out of view.
+  expect(getTabStripScrollLeft({ ...strip, tabStart: 140, tabWidth: 136 })).toBe(104);
+});
+
+test("getTabStripScrollLeft brings a tab left of the view to its left edge, with a margin", () => {
+  const strip = { viewWidth: 180, contentWidth: 700, scrollLeft: 520 };
+  expect(getTabStripScrollLeft({ ...strip, tabStart: 140, tabWidth: 136 })).toBe(132);
+  // The first tab: never before the start of the strip.
+  expect(getTabStripScrollLeft({ ...strip, tabStart: 0, tabWidth: 136 })).toBe(0);
+});
+
+test("getTabStripScrollLeft shows the start of a tab wider than the strip", () => {
+  // A phone strip of 74 px beside the agents chip, tabs of 136 px.
+  const strip = { viewWidth: 74, contentWidth: 700, scrollLeft: 0 };
+  expect(getTabStripScrollLeft({ ...strip, tabStart: 280, tabWidth: 136 })).toBe(280);
+  expect(getTabStripScrollLeft({ ...strip, scrollLeft: 280, tabStart: 280, tabWidth: 136 })).toBe(280);
+  expect(getTabStripScrollLeft({ ...strip, scrollLeft: 400, tabStart: 0, tabWidth: 136 })).toBe(0);
+});
+
+test("getTabStripScrollLeft answers a usable number for missing or broken input", () => {
+  expect(getTabStripScrollLeft()).toBe(0);
+  expect(getTabStripScrollLeft({ viewWidth: 180, contentWidth: 700, scrollLeft: 9999, tabStart: Number.NaN, tabWidth: 0 })).toBe(520);
+  expect(getTabStripScrollLeft({ viewWidth: 180, contentWidth: 700, scrollLeft: -40, tabStart: 0, tabWidth: 0 })).toBe(0);
+});
+
+test("web/app.js reveals the active tab after a switch and after tabs are added or removed", () => {
+  const { readFileSync } = require("node:fs");
+  const { fileURLToPath } = require("node:url");
+  const appJs = readFileSync(fileURLToPath(new URL("./app.js", import.meta.url)), "utf8");
+  expect(appJs).toContain("this.navigationSurface.getTabStripScrollLeft?.({");
+  // activateTerminal asks for it once the active class is set.
+  const activate = appJs.slice(appJs.indexOf("  activateTerminal(id) {"), appJs.indexOf("  switchTo(id) {"));
+  expect(activate).toContain('tab.classList.toggle("active", isActive);');
+  expect(activate).toContain("this.scheduleRevealActiveTab();");
+  expect(appJs).toContain("this.setupActiveTabReveal();");
 });

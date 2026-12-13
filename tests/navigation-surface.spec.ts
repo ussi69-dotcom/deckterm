@@ -642,4 +642,47 @@ test.describe("Shell action hierarchy on mobile", () => {
     await expect(page.getByRole("button", { name: "Paste" })).toBeVisible();
     await expect(page.getByRole("button", { name: "More" })).toBeVisible();
   });
+
+  test("keeps the active tab in view in the tab strip", async ({ page }) => {
+    // A phone's tab strip shows about one tab. The active tab must be the one
+    // in view after a new terminal and after a switch.
+    const activeTabInView = () =>
+      page.evaluate(() => {
+        const strip = document.getElementById("terminals-tabs");
+        const tab = strip?.querySelector(".tab.active");
+        if (!strip || !tab) return null;
+        const stripBox = strip.getBoundingClientRect();
+        const tabBox = tab.getBoundingClientRect();
+        const shown =
+          Math.min(tabBox.right, stripBox.right) -
+          Math.max(tabBox.left, stripBox.left);
+        return {
+          scrolls: strip.scrollWidth > strip.clientWidth + 1,
+          // The whole tab, or as much of it as the strip is wide.
+          inView: shown >= Math.min(tabBox.width, stripBox.width) - 1,
+        };
+      });
+
+    const firstId = await page.evaluate(
+      () => (window as any).terminalManager.activeId,
+    );
+    await createTerminal(page);
+    await createTerminal(page);
+    await createTerminal(page);
+    await expect(page.locator("#terminals-tabs .tab")).toHaveCount(4);
+    await expect
+      .poll(activeTabInView, { timeout: 5000 })
+      .toEqual({ scrolls: true, inView: true });
+
+    await page.evaluate(
+      (id) => (window as any).terminalManager.switchTo(id),
+      firstId,
+    );
+    await expect(page.locator("#terminals-tabs .tab").first()).toHaveClass(
+      /active/,
+    );
+    await expect
+      .poll(activeTabInView, { timeout: 5000 })
+      .toEqual({ scrolls: true, inView: true });
+  });
 });
