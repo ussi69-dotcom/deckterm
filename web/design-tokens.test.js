@@ -452,7 +452,8 @@ test("the IDE sections read --accent-blue nowhere", () => {
 // --accent-blue (the working colour's old name) or the undefined
 // --border-color, except the declarations listed in SLICE_4_KEPT. Other hues
 // (green, red, amber, purple) are state colours that later slices own, and a
-// shadow made only of black is left for slice 13 (one shadow pair).
+// shadow made only of black is left to the whole-sheet check further down
+// (since slice 13 every one of them is listed there).
 // Each part is found by its banner comment; the surface windows have two
 // parts because the Agents panel section sits between their banner and
 // their rules.
@@ -643,9 +644,10 @@ test("the active pane reads a --secondary ring", () => {
 // (the terminal's scrollbar, the phone edge fades, the input-method
 // underline). From here on no colour literal is left in either sheet outside
 // :root, except the declarations below. Every entry names its owner: a later
-// slice, or "kept" for the exceptions the plan keeps for good. Two kinds are
-// recognised by shape instead of listed: a shadow made only of black (slice
-// 13, one shadow pair) and #000 inside a mask image (opacity, never painted).
+// slice, or "kept" for the exceptions the plan keeps for good. One kind is
+// recognised by shape instead of listed: #000 inside a mask image (opacity,
+// never painted). Until slice 13 a shadow made only of black was recognised by
+// shape as well; since then each one left is listed.
 // Every block counts: top level, @media, @container and @keyframes frames.
 function everyDeclaration(text, at = "", out = []) {
   let i = 0;
@@ -695,7 +697,6 @@ const sheetLiterals = (sheet) =>
 const isBlack = (literal) =>
   /^rgba\(0, 0, 0,/.test(literal) || /^#000[0-9a-f]?$/i.test(literal) || /^#000000([0-9a-f]{2})?$/i.test(literal);
 const shapeOwner = (d) => {
-  if (/shadow$/.test(d.prop) && d.literals.every(isBlack)) return "blackShadow";
   if (/mask-image$/.test(d.prop) && d.literals.every((l) => /^#000$/i.test(l))) return "maskAlpha";
   return null;
 };
@@ -703,10 +704,9 @@ const shapeOwner = (d) => {
 // Who owns each kept literal. "kept": stays for good (plan, slice 5: search
 // highlights, diff lines, git added and deleted, the reconnect overlay; the
 // search highlights live in web/search-overlay.js, not in a sheet). "open": no
-// slice names it yet. None is open now: the operator gave touch scrolling and
-// the debug overlay to slice 13 and the app panel's pills to slice 8.
+// slice names it yet: since slice 13 that is the black shadows of the
+// buttons, the tile groups and the bars docked to an edge (edgeShadow).
 const OWNERS = {
-  blackShadow: [13, "a shadow made only of black: one shadow pair"],
   maskAlpha: ["kept", "#000 in a mask image is opacity, never painted"],
   diff: ["kept", "diff lines keep their green and red"],
   gitAddDel: ["kept", "git added and deleted keep their green and red tints"],
@@ -717,17 +717,20 @@ const OWNERS = {
   // the Sessions list, the Agents tier pills and the phone summary chip),
   // and slice 10 "tabs" (the tab signals, the attention dot, the progress
   // line and the connecting chip). Slice 11 emptied "quickReplies" (the
-  // blue tint of the quick-reply chips while the agent waits).
+  // blue tint of the quick-reply chips while the agent waits), and slice 12
+  // "brand" and "topBar" (the brand mark, the Sessions button, the server
+  // load chips and the phone action bars).
   palette: ["kept", "the workspace palette's first three colours (no amber since slice 6) and its legend"],
   errorInk: [8, "white ink and hover fill of the red confirm buttons, decided with the error colour"],
   setupState: [8, "done and error colours of the Setup checks, decided with the state colours"],
   stateTint: [8, "error tints of the error box and the delete hover, decided with the error colour"],
-  brand: [12, "the brand mark: one colour"],
-  topBar: [12, "the Sessions button, server load chips and the phone action bars (top bar look)"],
-  overlays: [13, "floating bars over the terminal area and the file editor's backdrop"],
-  touchScroll: [13, "touch scrolling thumb and jump button, drawn inside the terminal box"],
-  debug: [13, "the developer debug overlay and panel"],
   appStatus: [8, "the app panel's online and offline pills, decided with the state colours"],
+  // Slice 13 gave every overlay the shared shadow pair and emptied its owners
+  // (the floating bars and the file editor's backdrop, touch scrolling, the
+  // debug overlay, and the black shadows of the overlays). These shadows sit
+  // on a button or on a bar docked to an edge, which the plan's overlay pair
+  // does not name; the operator decides them.
+  edgeShadow: ["open", "black shadows of the buttons, the tile groups and the bars docked to an edge (not overlays)"],
 };
 
 const SLICE_5_ALLOWED = [
@@ -762,31 +765,15 @@ const SLICE_5_ALLOWED = [
   ["styles.css", ".setup-check.failed span", "color", "setupState"],
   ["styles.css", ".file-item .file-actions button.danger:hover", "background", "stateTint"],
   ["styles.css", ".error", "background", "stateTint"],
-  ["styles.css", ".toolbar-brand", "color", "brand"],
-  ["styles.css", ".sessions-trigger", "border-color", "topBar"],
-  ["styles.css", ".sessions-trigger", "background", "topBar"],
-  ["styles.css", ".server-stats .stat", "background", "topBar"],
-  ["styles.css", ".server-stats .stat", "border", "topBar"],
-  ["styles.css", ".toolbar-toggle:hover", "background", "topBar"],
-  ["styles.css", "body.chrome-mobile .mobile-action-bar", "background", "topBar"],
-  ["styles.css", ".landscape-action-btn.active", "border-color", "topBar"],
-  ["styles.css", ".landscape-action-btn.active", "background", "topBar"],
-  ["styles.css", ".mobile-action-bar", "background", "topBar"],
-  ["styles.css", ".fullscreen-exit", "background", "overlays"],
-  ["styles.css", ".dimension-overlay", "background", "overlays"],
-  ["styles.css", ".terminal-search-bar", "border", "overlays"],
-  ["styles.css", ".terminal-search-bar .search-btn", "background", "overlays"],
-  ["styles.css", ".terminal-search-bar .search-btn:hover", "border-color", "overlays"],
-  ["styles.css", ".terminal-search-bar .search-btn:focus-visible", "outline", "overlays"],
-  ["styles.css", ".file-editor-modal", "background", "overlays"],
-  ["styles.css", ".touch-scroll-thumb", "box-shadow", "touchScroll"],
-  ["styles.css", ".touch-scroll-thumb::after", "background", "touchScroll"],
-  ["styles.css", ".touch-scroll-latest", "background", "touchScroll"],
-  ["styles.css", ".debug-overlay", "background", "debug"],
-  ["styles.css", ".debug-panel", "background", "debug"],
-  ["styles.css", ".debug-panel", "color", "debug"],
-  ["styles.css", ".debug-panel-close", "background", "debug"],
-  ["styles.css", ".debug-panel-close", "color", "debug"],
+  // Black shadows of a button and of bars docked to an edge: not overlays,
+  // so slice 13 left them out of the overlay pair (see OWNERS).
+  ["styles.css", ".btn", "box-shadow", "edgeShadow"],
+  ["styles.css", ".btn:hover", "box-shadow", "edgeShadow"],
+  ["styles.css", ".btn:active", "box-shadow", "edgeShadow"],
+  ["styles.css", ".tile.grouped", "box-shadow", "edgeShadow"],
+  ["styles.css", "body.virtual-keyboard-open .extra-keys", "box-shadow", "edgeShadow"],
+  ["styles.css", "body.chrome-mobile .mobile-action-bar", "box-shadow", "edgeShadow"],
+  ["styles.css", ".mobile-action-bar", "box-shadow", "edgeShadow"],
   ["styles.css", ".app-status.online", "background", "appStatus"],
   ["styles.css", ".app-status.offline", "background", "appStatus"],
 ];
@@ -1524,4 +1511,413 @@ test("app.js draws a menu number of the quick replies as a key", () => {
 
 test("no kept entry names slice 11 as its owner any more", () => {
   expect(Object.entries(OWNERS).filter(([, [slice]]) => slice === 11)).toEqual([]);
+});
+
+// Slice 12: the top bar takes the approved look's buttons (design open points
+// 8 and 9: the toolbar stays 48 px, the Agents panel toggle stays first with
+// the brand mark after it). The toolbar's icon buttons are quiet tool buttons:
+// no fill and no visible edge at rest (the 1 px edge stays, transparent, so no
+// box moves), secondary ink and the small radius; a pressed or open button
+// keeps the selected look. The brand mark is one colour, the text colour,
+// never amber. Sizes and spacing stay as they were (they decide the tab
+// strip's room); spacing that sits on the 4 px scale reads the space tokens.
+// The brand mark, the Sessions button, the server load chips and the phone
+// action bars read tokens, so slice 12's kept entries left the list with
+// their literals.
+test("the brand mark is one colour, the text colour, never amber", () => {
+  expect(resolve(".toolbar-brand", "color")).toBe("var(--text)");
+  const brandRules = everyDeclaration(SHEETS["styles.css"]).filter((d) => /toolbar-brand|launcher-brand/.test(d.selector));
+  expect(brandRules.filter((d) => /--needs|--accent-orange/.test(d.value))).toEqual([]);
+});
+
+test("the toolbar's icon buttons are quiet tool buttons, and pressed ones keep the selected look", () => {
+  // :where() keeps the rule as weak as .btn-icon, so the hover, pressed and
+  // open rules still win.
+  const tool = ".toolbar :where(.btn-icon)";
+  expect({
+    background: resolve(tool, "background"),
+    edge: resolve(tool, "border-color"),
+    radius: resolve(tool, "border-radius"),
+    ink: resolve(tool, "color"),
+  }).toEqual({
+    background: "transparent",
+    edge: "transparent",
+    radius: "var(--radius-sm)",
+    ink: "var(--secondary)",
+  });
+  expect(SHEETS["styles.css"].includes(".toolbar .btn-icon {")).toBe(false);
+  // The phone's menu button takes the same look.
+  expect({
+    border: resolve(".toolbar-toggle", "border"),
+    radius: resolve(".toolbar-toggle", "border-radius"),
+    ink: resolve(".toolbar-toggle", "color"),
+    hover: resolve(".toolbar-toggle:hover", "background"),
+  }).toEqual({
+    border: "1px solid transparent",
+    radius: "var(--radius-sm)",
+    ink: "var(--text-secondary)",
+    hover: "var(--surface-3)",
+  });
+  // The other toolbar buttons and the working-folder field share the radius.
+  for (const selector of [
+    ".session-actions .btn-new",
+    ".toolbar-action-btn",
+    ".landscape-action-btn",
+    ".dir-input input",
+    ".mobile-action-btn",
+    ".server-stats .stat",
+  ]) {
+    expect({ selector, radius: resolve(selector, "border-radius") }).toEqual({ selector, radius: "var(--radius-sm)" });
+  }
+  // A pressed phone-landscape action reads the selected look, like the
+  // desktop and phone action buttons (slice 4).
+  expect({
+    background: resolve(".landscape-action-btn.active", "background"),
+    edge: resolve(".landscape-action-btn.active", "border-color"),
+    ink: resolve(".landscape-action-btn.active", "color"),
+  }).toEqual({ background: "var(--surface-3)", edge: "var(--text)", ink: "var(--text-primary)" });
+  // The pressed and open toolbar buttons keep --surface-3 with a --text edge.
+  for (const selector of [
+    ".btn-icon.active",
+    '.agents-panel-toggle[aria-pressed="true"]',
+    '.sessions-trigger[aria-expanded="true"]',
+    '.notification-sound-toggle[data-mode="always"]',
+  ]) {
+    expect({ selector, background: resolve(selector, "background"), edge: resolve(selector, "border-color") }).toEqual({
+      selector,
+      background: "var(--surface-3)",
+      edge: "var(--text)",
+    });
+  }
+});
+
+test("the Sessions button, the server load chips and the phone action bars read tokens", () => {
+  // The Sessions button has no colour of its own: its green tint was hidden
+  // by the later .btn-icon rule and is gone.
+  const sessions = everyDeclaration(SHEETS["styles.css"]).filter((d) => d.selector === ".sessions-trigger");
+  expect(sessions.filter((d) => /^(background|border-color|border-radius)$/.test(d.prop))).toEqual([]);
+  expect({
+    background: resolve(".server-stats .stat", "background"),
+    border: resolve(".server-stats .stat", "border"),
+  }).toEqual({ background: "var(--surface-2)", border: "1px solid var(--border-subtle)" });
+  // The phone action bar is one surface, like the toolbar (both the touch
+  // chrome rule and the narrow-window rule).
+  const bars = everyDeclaration(SHEETS["styles.css"]).filter(
+    (d) => /^(body\.chrome-mobile )?\.mobile-action-bar$/.test(d.selector) && d.prop === "background",
+  );
+  expect(bars.map((d) => [d.selector, d.value])).toEqual([
+    ["body.chrome-mobile .mobile-action-bar", "var(--surface-1)"],
+    [".mobile-action-bar", "var(--surface-1)"],
+  ]);
+});
+
+test("the top bar keeps its sizes, and its spacing reads the space tokens", () => {
+  expect(rootValue("--toolbar-height")).toBe("48px");
+  expect({ gap: resolve(".toolbar", "gap"), padding: resolve(".toolbar", "padding") }).toEqual({
+    gap: "var(--space-2)",
+    padding: "6px var(--space-3)",
+  });
+  // Icon buttons: 36 px on a desktop; New and Sessions 44 px in the touch
+  // chrome (the tab strip's room decides the rest on a phone).
+  for (const selector of [".btn-icon", ".notification-sound-toggle", ".sessions-trigger", ".toolbar-toggle"]) {
+    expect({ selector, width: resolve(selector, "width"), height: resolve(selector, "height") }).toEqual({
+      selector,
+      width: "36px",
+      height: "36px",
+    });
+  }
+  expect(resolve(".session-actions .btn-new", "height")).toBe("36px");
+  expect(resolve(".session-actions", "gap")).toBe("1px");
+  const touch = "body.chrome-mobile .session-actions .btn-new";
+  expect({ width: resolve(touch, "width"), height: resolve(touch, "height") }).toEqual({ width: "44px", height: "44px" });
+});
+
+test("no kept entry names slice 12 as its owner any more", () => {
+  expect(Object.entries(OWNERS).filter(([, [slice]]) => slice === 12)).toEqual([]);
+});
+
+// Slice 13: overlays and sheets share one construction (plan, slice 13;
+// design 2.1 and open point 4). Dialogs and panels (the modals, the tools
+// sheet, the task and Setup panels, the compose sheet, the Settings sheet on a
+// desktop, the command palette and the file-name dialog) read the dialog
+// radius and the modal shadow; a phone sheet's free corners read the large
+// radius; toasts, windows and the small floating things over the terminal
+// area read the float shadow (the window in front, the modal one). A title
+// reads the heading size, and the close button sits in the header's top
+// corner. Paddings that sit on the 4 px scale read the space tokens; the rest
+// keep their values, so what is inside each overlay keeps its size. No z-index
+// moves.
+const resolveIn = (media, selector, prop) => {
+  let value;
+  for (const rule of styles) {
+    if (rule.media !== media || !rule.selectors.includes(selector)) continue;
+    for (const [key, v] of rule.decls) if (key === prop) value = v;
+  }
+  return value;
+};
+// A shadow may keep an inset ring after the shared shadow.
+const ownShadow = (value) => String(value).split(", 0 0 0 1px")[0];
+
+const DIALOG_BOXES = [
+  ".modal-content",
+  ".tools-sheet-panel",
+  ".task-panel-shell",
+  ".setup-panel-shell",
+  ".compose-sheet-panel",
+  ".command-palette-panel",
+];
+
+test("dialogs and panels read the dialog radius and the modal shadow", () => {
+  for (const selector of DIALOG_BOXES) {
+    expect({
+      selector,
+      radius: resolve(selector, "border-radius"),
+      shadow: ownShadow(resolve(selector, "box-shadow")),
+    }).toEqual({ selector, radius: "var(--radius-md)", shadow: "var(--shadow-modal)" });
+  }
+  // The Settings sheet is a panel on a desktop and fills a phone.
+  expect({
+    radius: resolveIn("(min-width: 768px)", ".settings-sheet-shell", "border-radius"),
+    shadow: ownShadow(resolveIn("(min-width: 768px)", ".settings-sheet-shell", "box-shadow")),
+  }).toEqual({ radius: "var(--radius-md)", shadow: "var(--shadow-modal)" });
+  // The Files sheet and the file editor take the shared shadow and nothing
+  // else of the construction (other work owns their layout and order).
+  for (const selector of [".file-explorer-shell", ".file-editor-shell"]) {
+    expect({ selector, shadow: ownShadow(resolve(selector, "box-shadow")) }).toEqual({
+      selector,
+      shadow: "var(--shadow-modal)",
+    });
+  }
+  // The file-name dialog (New file, Rename, Trash) lives in interaction.css.
+  const nameDialog = Object.fromEntries(
+    everyDeclaration(SHEETS["interaction.css"])
+      .filter((d) => d.selector === ".file-name-dialog")
+      .map((d) => [d.prop, d.value]),
+  );
+  expect({
+    radius: nameDialog["border-radius"],
+    shadow: nameDialog["box-shadow"],
+    padding: nameDialog.padding,
+  }).toEqual({ radius: "var(--radius-md)", shadow: "var(--shadow-modal)", padding: "var(--space-6)" });
+});
+
+test("a phone sheet's free corners read the large radius", () => {
+  expect(resolveIn("(max-width: 768px)", ".tools-sheet-panel", "border-radius")).toBe(
+    "var(--radius-lg) var(--radius-lg) 0 0",
+  );
+  // The compose sheet is docked to the bottom of a phone.
+  expect(resolve("body.chrome-mobile .compose-sheet-panel", "border-radius")).toBe(
+    "var(--radius-lg) var(--radius-lg) 0 0",
+  );
+  // The command palette hangs from the top of a phone.
+  expect(resolveIn("(max-width: 768px)", ".command-palette-panel", "border-radius")).toBe(
+    "0 0 var(--radius-lg) var(--radius-lg)",
+  );
+  // The task and Setup panels fill the phone below the toolbar, square.
+  expect(resolveIn("(max-width: 768px)", ".task-panel-shell", "border-radius")).toBe("0");
+});
+
+const FLOATS = [
+  ".toast",
+  ".surface-window",
+  ".tile-close-confirm",
+  ".git-overflow-menu",
+  ".size-warning",
+  ".dimension-overlay",
+  ".terminal-search-bar",
+  ".touch-scroll-latest",
+  ".tools-sheet-layout-ghost",
+  ".app-panel",
+];
+
+test("toasts, windows and floating things read the float shadow", () => {
+  for (const selector of FLOATS) {
+    expect({ selector, shadow: resolve(selector, "box-shadow") }).toEqual({
+      selector,
+      shadow: "var(--shadow-float)",
+    });
+  }
+  // The window in front lifts to the modal shadow.
+  expect(resolve(".surface-window.active", "box-shadow")).toBe("var(--shadow-modal)");
+  // The touch scrolling thumb keeps its thin dark ring.
+  expect(resolve(".touch-scroll-thumb", "box-shadow")).toBe(
+    "0 0 0 1px color-mix(in srgb, var(--surface-0) 70%, transparent), var(--shadow-float)",
+  );
+  for (const selector of [".toast", ".surface-window", ".surface-window-snap-preview"]) {
+    expect({ selector, radius: resolve(selector, "border-radius") }).toEqual({
+      selector,
+      radius: "var(--radius-md)",
+    });
+  }
+  // No overlay keeps a black shadow of its own.
+  const overlayRules = everyDeclaration(SHEETS["styles.css"]).filter((d) =>
+    [...DIALOG_BOXES, ...FLOATS, ".settings-sheet-shell", ".file-explorer-shell", ".file-editor-shell", ".surface-window.active", ".touch-scroll-thumb"].includes(d.selector),
+  );
+  expect(
+    overlayRules
+      .filter((d) => /shadow$/.test(d.prop) && (d.value.match(ANY_LITERAL) ?? []).some(isBlack))
+      .map((d) => [d.selector, d.value]),
+  ).toEqual([]);
+});
+
+test("the file editor's backdrop is the scrim, and the floating bars read tokens", () => {
+  expect(resolve(".file-editor-modal", "background")).toBe("var(--scrim)");
+  // Inside a desktop window the editor has no backdrop, as before.
+  expect(resolve(".surface-window-body > .file-editor-modal", "background")).toBe("none");
+  expect({
+    fullscreenExit: resolve(".fullscreen-exit", "background"),
+    dimension: resolve(".dimension-overlay", "background"),
+    searchBar: resolve(".terminal-search-bar", "border"),
+    searchButton: resolve(".terminal-search-bar .search-btn", "background"),
+    searchHover: resolve(".terminal-search-bar .search-btn:hover", "border-color"),
+    searchFocus: resolve(".terminal-search-bar .search-btn:focus-visible", "outline"),
+    latest: resolve(".touch-scroll-latest", "background"),
+    grip: resolve(".touch-scroll-thumb::after", "background"),
+  }).toEqual({
+    fullscreenExit: "color-mix(in srgb, var(--surface-1) 90%, transparent)",
+    dimension: "color-mix(in srgb, var(--surface-1) 90%, transparent)",
+    searchBar: "1px solid var(--border-strong)",
+    searchButton: "var(--surface-2)",
+    searchHover: "var(--border-strong)",
+    searchFocus: "2px solid var(--focus)",
+    latest: "color-mix(in srgb, var(--surface-1) 94%, transparent)",
+    grip: "repeating-linear-gradient( to bottom, color-mix(in srgb, var(--text) 85%, transparent) 0 1px, transparent 1px 4px )",
+  });
+  // The developer debug overlay and panel.
+  expect({
+    overlay: resolve(".debug-overlay", "background"),
+    panel: resolve(".debug-panel", "background"),
+    panelInk: resolve(".debug-panel", "color"),
+    close: resolve(".debug-panel-close", "background"),
+    closeInk: resolve(".debug-panel-close", "color"),
+  }).toEqual({
+    overlay: "color-mix(in srgb, var(--surface-0) 80%, transparent)",
+    panel: "color-mix(in srgb, var(--surface-0) 90%, transparent)",
+    panelInk: "var(--done)",
+    close: "var(--error)",
+    closeInk: "var(--surface-0)",
+  });
+});
+
+const OVERLAY_TITLES = [
+  ".tools-sheet-header h2",
+  ".task-panel-header h3",
+  ".setup-panel-header h3",
+  ".modal-header h3",
+  ".compose-sheet-heading h2",
+  ".settings-sheet-header h3",
+];
+
+test("overlay titles read the heading size, with the close button in the top corner", () => {
+  for (const selector of OVERLAY_TITLES) {
+    expect({
+      selector,
+      size: resolve(selector, "font-size"),
+      weight: resolve(selector, "font-weight"),
+    }).toEqual({ selector, size: "var(--type-heading-size)", weight: "var(--weight-strong)" });
+  }
+  // The close button (or the header's actions with it) sits at the top of
+  // a header whose title has a kicker or an intro above or below it; the
+  // one-line headers (Sessions, Settings, the modals) keep it centred.
+  for (const selector of [
+    ".tools-sheet-header",
+    ".compose-sheet-header",
+    ".task-panel-header:not(.sessions-panel-header)",
+    ".setup-panel-header",
+  ]) {
+    expect({ selector, align: resolve(selector, "align-items") }).toEqual({ selector, align: "flex-start" });
+  }
+  // Close buttons keep their sizes: 36 px icon buttons (pinned with the top
+  // bar), the compose sheet's 32 px (44 px on touch), the toast's 28 px, the
+  // modals' text button.
+  expect({
+    compose: [resolve(".compose-sheet-close", "width"), resolve(".compose-sheet-close", "height")],
+    composeTouch: [
+      resolveIn("(pointer: coarse)", ".compose-sheet-close", "width"),
+      resolveIn("(pointer: coarse)", ".compose-sheet-close", "height"),
+    ],
+    toast: [resolve(".toast-dismiss", "width"), resolve(".toast-dismiss", "height")],
+    modal: [resolve(".modal-close", "padding"), resolve(".modal-close", "font-size")],
+  }).toEqual({
+    compose: ["32px", "32px"],
+    composeTouch: ["44px", "44px"],
+    toast: ["28px", "28px"],
+    modal: ["4px 8px", "var(--type-heading-size)"],
+  });
+});
+
+test("overlay paddings on the 4 px scale read the space tokens; the others keep their values", () => {
+  expect({
+    modalHeader: resolve(".modal-header", "padding"),
+    modalBody: resolve(".modal-body", "padding"),
+    modalActions: resolve(".modal-actions", "padding"),
+    modalFooter: resolve(".modal-footer", "padding"),
+    paletteHost: resolve(".command-palette", "padding"),
+    paletteHeader: resolve(".command-palette-header", "padding"),
+    paletteResults: resolve(".command-palette-results", "padding"),
+    compose: resolve(".compose-sheet-panel", "padding"),
+    settingsHeader: resolve(".settings-sheet-header", "padding"),
+    toast: resolve(".toast", "padding"),
+    toolsDesktop: resolve(".tools-sheet-panel", "padding"),
+    taskPanel: resolve(".task-panel-shell", "padding"),
+    setupPanel: resolve(".setup-panel-shell", "padding"),
+    windowTitlebar: resolve(".surface-window-titlebar", "padding"),
+    toolsPhone: resolveIn("(max-width: 768px)", ".tools-sheet-panel", "padding"),
+    palettePhoneHeader: resolveIn("(max-width: 768px)", ".command-palette-header", "padding"),
+    palettePhoneResults: resolveIn("(max-width: 768px)", ".command-palette-results", "padding"),
+  }).toEqual({
+    modalHeader: "var(--space-4)",
+    modalBody: "var(--space-4)",
+    modalActions: "var(--space-4)",
+    modalFooter: "var(--space-4)",
+    paletteHost: "clamp(var(--space-6), 8vh, 80px) var(--space-4) var(--space-6)",
+    paletteHeader: "var(--space-2)",
+    paletteResults: "var(--space-1)",
+    compose: "14px var(--space-4) var(--space-4)",
+    settingsHeader: "18px var(--space-4) 14px",
+    toast: "10px var(--space-2) var(--space-3) var(--space-3)",
+    toolsDesktop: "18px",
+    taskPanel: "18px",
+    setupPanel: "18px",
+    windowTitlebar: "0 6px 0 10px",
+    toolsPhone: "var(--space-5) var(--space-4) calc(var(--space-6) + env(safe-area-inset-bottom, 0px))",
+    palettePhoneHeader: "calc(var(--space-2) + env(safe-area-inset-top, 0px)) 10px var(--space-2)",
+    palettePhoneResults: "var(--space-1) 6px var(--space-2)",
+  });
+});
+
+// Which element sits on top of which stays as it is (design open point 4):
+// the overlays this slice touches keep their numbers. The file editor and the
+// Files sheet are left out on purpose: other work changes their order.
+const OVERLAY_LAYERS = [
+  [".settings-sheet", "580"],
+  [".task-panel", "680"],
+  [".setup-panel", "682"],
+  [".tools-sheet", "684"],
+  [".tools-sheet-layout-ghost", "720"],
+  [".modal", "1000"],
+  [".fullscreen-exit", "1000"],
+  [".compose-sheet", "1100"],
+  [".command-palette", "1200"],
+  [".toast-region", "1300"],
+  [".app-panel", "500"],
+  [".surface-window-resize", "20"],
+  [".git-overflow-menu", "20"],
+  [".touch-scroll-indicator", "28"],
+  [".size-warning", "50"],
+  [".terminal-search-bar", "60"],
+  [".dimension-overlay", "100"],
+  [".debug-overlay", "100"],
+  [".debug-panel", "9999"],
+];
+
+test("the overlays keep their z-index numbers", () => {
+  for (const [selector, z] of OVERLAY_LAYERS) {
+    expect({ selector, z: resolve(selector, "z-index") }).toEqual({ selector, z });
+  }
+  expect(resolveIn("(max-width: 768px)", ".app-panel", "z-index")).toBe("1000");
+});
+
+test("no kept entry names slice 13 as its owner any more", () => {
+  expect(Object.entries(OWNERS).filter(([, [slice]]) => slice === 13)).toEqual([]);
 });
