@@ -1,7 +1,7 @@
 ---
 status: active
 updated: 2026-12-13
-next: (1) From 06:00 UTC on 14 Dec: send the preview note and ONE question. Texts, dry-run, in the audit folder: `promo/preview-note-cs.txt`, `promo/preview-question-cs.txt`; title, link, pictures and options in `promo/preview-outline-2026-12-14.md` (`go` = everything to production as 1.0.0-rc.3: polish B `120785d` and the phone view fix `458e195` onto `dev` first; `fixes` = promote `dev` as it is with the README, the look changes onto `dev` afterwards; `wait`). After his word: the promotion recipe of 13 Dec (log), release commit last, the README's install lines run against the dry-run archive, advisor before the merge, the settings file's change time still 23 Oct 2026. (2) The listener ends 06:00 UTC, the reload hold 08:00 UTC.
+next: (1) From 06:00 UTC on 14 Dec: send the preview note and ONE question. Texts, dry-run, in the audit folder: `promo/preview-note-cs.txt`, `promo/preview-question-cs.txt`; title, link, pictures and options in `promo/preview-outline-2026-12-14.md` (`go` = everything to production as 1.0.0-rc.3: polish B `120785d` and the phone view fix `458e195` onto `dev` first; `fixes` = promote `dev` as it is with the README, the look changes onto `dev` afterwards; `wait`). After his word: the promotion recipe of 13 Dec (log), release commit last, the README's install lines run against the dry-run archive, advisor before the merge, the settings file's change time still 23 Oct 2026. (2) The listener ends 06:00 UTC, the reload hold 08:21 UTC.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
@@ -44,10 +44,10 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 
 Audit folder (briefs, reports, Codex outputs, pictures): `~/.local/state/deckterm-operator/2026-12-11-audit/`; the promo is in its `promo/`.
 
-- Listener: background task `bk5oin211` (deadline in `next:`); restart after every event with `listener.cmd`.
+- Listener: background task `bs4gi60ub` (deadline in `next:`); restart after every event with `listener.cmd`.
 - Agents: none running. Not landed: polish B `120785d` and the phone view fix `458e195` (his click), the README (`feature/readme-promo` `9222a12`; clips on branch `media`, `v1/` final).
 - Four promotions of 13 Dec verified (log 17:24). A manual rollback needs his word (`q-rollback.txt`).
-- `operator-reload`: held until 23:10 UTC (`operator-reload hold --name deckterm-operator --hours <N> --why "<reason>"`; `release` when idle).
+- `operator-reload`: held until 08:21 UTC on 14 Dec (`operator-reload hold --name deckterm-operator --hours <N> --why "<reason>"`; `release` when idle).
 
 ## Open owner questions
 
