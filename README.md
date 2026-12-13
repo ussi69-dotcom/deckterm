@@ -97,9 +97,11 @@ None of these tools was installed for this table. Corrections are welcome.
 
 DeckTerm installs on a Debian or Ubuntu server with systemd, under an ordinary
 account. The installer asks how people will get in, shows its plan, and changes
-nothing before you say yes.
+nothing before you say yes. Run these as the account DeckTerm will run under, in
+its home folder:
 
 ```bash
+cd ~
 curl -fsSLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.2/deckterm-1.0.0-rc.2.tar.gz
 curl -fsSLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.2/SHA256SUMS
 sha256sum -c SHA256SUMS
