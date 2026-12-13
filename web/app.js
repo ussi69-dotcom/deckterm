@@ -11080,7 +11080,10 @@ class TerminalManager {
 
     this.toolsSheet
       .querySelector("#tools-sheet-edit-layout")
-      ?.addEventListener("click", () => this.openLayoutEditor());
+      ?.addEventListener("click", () =>
+        // Opens on the tab of the device in use (Mobile on a phone).
+        this.openLayoutEditor(this.getActiveChromeMode()),
+      );
 
     this.toolsSheet
       .querySelector("#layout-editor-mode-desktop")

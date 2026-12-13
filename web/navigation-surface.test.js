@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   ACTION_LAYOUT_STORAGE_KEY,
   ACTION_RECENT_WORKSPACES_STORAGE_KEY,
@@ -11,6 +13,7 @@ import {
   getDesktopPrimaryActionIds,
   getDesktopCustomizableActionIds,
   getDefaultActionLayoutState,
+  getAvailableActionIds,
   getMobileActionDensityTier,
   getMobilePrimaryActionIds,
   getMobileCustomizableActionIds,
@@ -679,4 +682,65 @@ test("phones get Compose in the default action bar", () => {
     "more",
   ]);
   expect(getDesktopPrimaryActionIds()).not.toContain("compose");
+});
+
+
+// --- Item: the phone tools sheet offers only what a phone shows (phone walk 9, 10) ---
+test("the phone layout neither lists nor pins the desktop sessions dock", () => {
+  expect(getMobileCustomizableActionIds()).not.toContain("dock-sessions");
+  expect(getDesktopCustomizableActionIds()).toContain("dock-sessions");
+  const state = getDefaultActionLayoutState();
+  expect(getAvailableActionIds("mobile", state.mobilePinned)).not.toContain(
+    "dock-sessions",
+  );
+  expect(getAvailableActionIds("desktop", state.desktopPinned)).toContain(
+    "dock-sessions",
+  );
+  expect(
+    validateActionLayoutState({
+      desktopPinned: state.desktopPinned,
+      mobilePinned: [...state.mobilePinned, "dock-sessions"],
+    }).mobilePinned,
+  ).not.toContain("dock-sessions");
+});
+
+// setupLayoutEditor() is read out of app.js and run against a stand-in tools
+// sheet, like the other app.js tests (see refusal-surfaces.test.js).
+function layoutEditorSetup() {
+  const app = readFileSync(join(import.meta.dir, "app.js"), "utf8");
+  const start = app.search(/\n  setupLayoutEditor\(/);
+  const open = app.indexOf(") {\n", start) + 2;
+  let depth = 0;
+  for (let i = open; i < app.length; i++) {
+    if (app[i] === "{") depth++;
+    else if (app[i] === "}" && --depth === 0) {
+      return new Function("return ({" + app.slice(start + 1, i + 1) + "});")();
+    }
+  }
+  throw new Error("setupLayoutEditor not found");
+}
+
+test("Edit layout opens on the tab of the device in use", () => {
+  for (const chrome of ["mobile", "desktop"]) {
+    const listeners = {};
+    const host = Object.assign(layoutEditorSetup(), {
+      layoutEditorMode: "desktop",
+      opened: [],
+      toolsSheet: {
+        querySelector: (selector) => ({
+          addEventListener: (type, fn) => {
+            listeners[selector] = fn;
+          },
+        }),
+      },
+      getActiveChromeMode: () => chrome,
+      openLayoutEditor(mode) {
+        this.opened.push(mode);
+      },
+      renderToolsSheetView() {},
+    });
+    host.setupLayoutEditor();
+    listeners["#tools-sheet-edit-layout"]();
+    expect(host.opened).toEqual([chrome]);
+  }
 });
