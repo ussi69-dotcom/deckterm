@@ -143,6 +143,12 @@ Every outcome after step 2 is recorded as `terminal.answer` with the choice and 
   the phone trial, 13 December 2026).
 - Because it covers part of the terminal, the card's head ("Claude asks") is a switch: Hide folds the card to that
   one line, Show opens it again. A folded card holds no question and no choice. A new question shows unfolded.
+- While the on-screen keyboard is open (the page's existing keyboard check in `web/mobile-layout.js`), the card
+  shows folded to its head, so the terminal the person types into stays in view: unfolded under a keyboard it
+  covered the whole terminal and hid its last answers (phone walk, 13 December 2026). A tap on the head unfolds it
+  until that keyboard closes, and the tap does not take focus from the terminal, so the keyboard stays up; an
+  unfolded card scrolls to every answer. When the keyboard closes the card is as the person left it before it
+  opened. The rule is `planNeedsYouFold` in `web/needs-you-card.js`.
 - It is at most 60 % of the visible height (the keyboard may be up) and scrolls when longer, uses the design tokens
   (amber `--needs` marks "needs you"), and its entry animation runs only without reduced motion. It hides with the
   chips: with the extra-keys bar, and on a landscape phone with the keyboard up.

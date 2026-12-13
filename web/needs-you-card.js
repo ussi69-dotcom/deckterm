@@ -126,6 +126,36 @@
     return collapsed ? "Show" : "Hide";
   }
 
+  /**
+   * Whether the card shows folded to its head, and what the page keeps for the
+   * next call. `question` names the question on show ("" for none),
+   * `keyboardOpen` is the on-screen keyboard (mobile-layout.js decides), and
+   * `tap` is a tap on the head.
+   *
+   * With the keyboard closed the card is as the person left it: unfolded,
+   * unless they folded this question. While the keyboard is open the card
+   * shows folded, so the terminal they type into stays in view; a tap on the
+   * head unfolds it for as long as this keyboard stays open. A tap made while
+   * the keyboard is open never changes how the card is once it closes.
+   */
+  function planNeedsYouFold(state, { question = "", keyboardOpen = false, tap = false } = {}) {
+    const open = Boolean(keyboardOpen);
+    // The question the person folded while the keyboard was closed.
+    let folded = typeof state?.folded === "string" ? state.folded : "";
+    // The question the person unfolded while this keyboard is open; it ends
+    // when the keyboard closes (or a new one opens).
+    let keyboardUnfolded =
+      open && state?.keyboardOpen === true && typeof state.keyboardUnfolded === "string"
+        ? state.keyboardUnfolded
+        : "";
+    if (tap && question) {
+      if (open) keyboardUnfolded = keyboardUnfolded === question ? "" : question;
+      else folded = folded === question ? "" : question;
+    }
+    const collapsed = Boolean(question) && (open ? keyboardUnfolded !== question : folded === question);
+    return { collapsed, state: { folded, keyboardUnfolded, keyboardOpen: open } };
+  }
+
   /** "1 Yes": the digit the agent expects, then its label. */
   function needsYouChoiceText(option) {
     return option.key + " " + option.label;
@@ -220,6 +250,7 @@
     keepAnsweredFingerprint,
     needsYouTitle,
     needsYouToggleText,
+    planNeedsYouFold,
     needsYouChoiceText,
     needsYouChoiceAriaLabel,
     buildNeedsYouAnswerBody,

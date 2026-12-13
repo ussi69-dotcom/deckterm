@@ -114,6 +114,7 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 - A pasted text of several lines arrives as one paste again. Since the tmux-backed terminals, the page never learned that bracketed paste was on, so it sent a paste as typed keys: a shell ran every pasted line but the last at once, and an agent could read each line break as Enter. That held for Paste, for the compose sheet's "Insert without Enter" and "Send", and for the keyboard's paste. Now a shell shows the pasted lines and waits for Enter, and a program that asked for bracketed paste gets the whole text as one paste.
 - On a phone, Fullscreen now fits the terminal to the whole screen at once, and leaving it fits the terminal back, so the prompt line is no longer hidden behind the extra keys until you switch terminals.
 - After a network drop, terminals reconnect on their own as soon as the browser is online again or the page is back in view, also after "Connection lost" (every try used up); before, they stayed lost for good. One tap on Retry now reconnects every terminal that gave up, not only the one in view.
+- On a phone, the "needs you" card no longer covers the whole terminal while the on-screen keyboard is open: it shows folded to its title line, so you see what you type. A tap on Show opens it for as long as the keyboard stays up (without closing the keyboard), every answer can be scrolled to, and when the keyboard closes the card is as you left it before.
 
 ### Security
 
