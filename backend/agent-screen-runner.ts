@@ -126,6 +126,7 @@ export async function runAgentScreenEvaluation<T extends AgentScreenTerm>(
       lastInputPushAt: term.lastInputPushAt ?? null,
     });
     term.agentStatusRecord = step.record;
+    const cardBefore = term.needsYouCard?.fingerprint ?? null;
     if (deps.readCard) {
       try {
         term.needsYouCard = deps.readCard(term, screen, result);
@@ -135,7 +136,17 @@ export async function runAgentScreenEvaluation<T extends AgentScreenTerm>(
       }
     }
     outcome = "evaluated";
-    deps.applyEffects(term, step.effects);
+    // Another card under an unchanged status (the agent redrew its question
+    // after a resize, or asked the next one) is a change the pages must
+    // fetch: an answer with the old card's fingerprint would be refused.
+    const cardChanged =
+      (term.needsYouCard?.fingerprint ?? null) !== cardBefore;
+    deps.applyEffects(
+      term,
+      cardChanged && !step.effects.some((effect) => effect.type === "nudge")
+        ? [...step.effects, { type: "nudge" }]
+        : step.effects,
+    );
     return outcome;
   } finally {
     term.agentStatusBusy = false;

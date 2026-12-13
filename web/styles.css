@@ -4161,6 +4161,16 @@ body.touch-input-mode .xterm .composition-view.active {
   display: none;
 }
 
+/* Fullscreen fixes the keys bar to the bottom of the screen (above
+   everything): the card follows it. */
+body.fullscreen .needs-you-anchor {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: max(50px, var(--bottom-chrome-inset, 0px));
+  z-index: 101;
+}
+
 .needs-you-card {
   position: absolute;
   left: var(--space-2);

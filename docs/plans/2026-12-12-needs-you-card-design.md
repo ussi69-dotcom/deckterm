@@ -42,8 +42,16 @@ A card only when all of this holds:
   lines between choices, has 2 to 9 entries, keeps one column for digits and labels, and has exactly one cursor
   mark (`❯` for Claude, `›` for Codex). A numbered list higher up (Claude's plan steps) is never the choices;
 - the question is the text right above the list, up to the dialog's edge: a solid rule (`─`, `▔`), two empty
-  lines in a row, a transcript line (`❯ • ● ⎿ ▸ ✻` and the like) or twelve lines. Claude's dashed frame (`╌`)
-  around a command is skipped, and its question bar (`│`) is removed;
+  lines in a row, a transcript line (`❯ • ● ⎿ ▸ ✻` and the like) or 24 rows. Claude's dashed frame (`╌`, from
+  the first column) around a command is skipped and its question bar (`│`) is removed; between the frame's two
+  rules every row is the command itself, so an empty row, a bullet or a rule there never ends the question;
+- the top of the dialog is known, so nothing of the question can be above what the card shows. Claude's forms
+  must end at the dialog's own top rule (a row that is nothing but a solid rule and starts in the first column;
+  what the dialog holds is drawn indented). Codex's forms start with their header in the dialog's text column
+  (a command's own rows are drawn further in), with the top of the screen or a transcript line above. A dialog
+  whose top is off the screen, or a command longer than the rows read, gives no card;
+- the card holds the whole question and every choice whole. Text over a bound (below) gives no card: a person
+  answers what the card shows, so the card is never a cut version of what the agent asks;
 - a numbered line with two or more digits under the last choice (a list that goes past 9) gives no card of the
   first nine;
 - the form is in the table below, under one of its rules, with a reported kind that agrees. The rule is the one
@@ -56,16 +64,16 @@ row above (with two columns of slack, because dialogs pad their text on the righ
 two columns early). Otherwise a row under a choice is that choice's detail (Claude's option description). A wrong
 guess only moves text between a label and its detail; it never changes which key a choice sends.
 
-Bounds: of a very large capture only the last 262,144 characters, then the bottom 200 lines, each line cut at 512
-characters for reading and showing (not for the fingerprint); question at most 6 lines, 200
-characters a line, 600 in all; label 160; detail 240.
+Bounds: of a very large capture only the last 262,144 characters, then the bottom 200 lines. A card holds a
+question of at most 12 lines, 300 characters a line and 1,200 in all, labels of at most 200 characters and details
+of at most 300, read from rows of at most 512 characters. Over any of these there is no card; nothing is cut. The
+page checks the same bounds again.
 
-The fingerprint is a SHA-256 (first 32 hex characters) over the agent, the form, every row of the dialog above the
-list (from its edge down) and every row of every choice, exactly as the screen draws them: nothing is cut and runs
-of spaces are not folded. Only the padding at a row's end is gone, and the cursor mark is not part of a choice. The
-card shows less and tidier text, but an answer given to one question must never confirm another: not one that
-differs beyond what the card shows (a long command's tail, a row above the ones the card reads, the end of a long
-label), and not one that differs only in its spacing (`mkdir "my  folder"` and `mkdir "my folder"`).
+The fingerprint is a SHA-256 (first 32 hex characters) over the agent, the form, every row of the question (from
+the row it starts on down to the list) and every row of every choice, exactly as the screen draws them: runs of
+spaces are not folded. Only the padding at a row's end is gone, and the cursor mark is not part of a choice. The
+card shows tidier text (wrapped rows joined, runs of spaces as one), but an answer given to one question must
+never confirm another that differs only in its spacing (`mkdir "my  folder"` and `mkdir "my folder"`).
 
 A spinner or a clock is outside the dialog, so neither changes the fingerprint; moving the cursor does not either;
 any change to the question or to a choice does. The same prompt drawn at another width has other rows and so
@@ -93,6 +101,10 @@ The screen runner reads the card from the capture it has just evaluated, after t
 live terminal's row only while the committed status is blocked for the agent the card was read for, and only for a
 caller who passes the attach check on that terminal (the same check as seeing its screen; asked without an audit
 row because the list is polled). Ended sessions and other people's terminals carry nothing.
+
+A card that changes while the status stays blocked (the agent redrew its question after a resize, or asked the
+next one) sends the pages the same "agents changed" signal as a status change, so they fetch the new card at once;
+an answer with the old card's fingerprint would be refused.
 
 ## 5. The answer (`POST /api/terminals/:id/needs-you`, `backend/needs-you-answer.ts`)
 
@@ -147,3 +159,11 @@ Every outcome after step 2 is recorded as `terminal.answer` with the choice and 
   up and a long question) there is no card and the chips stay.
 - A change of the terminal's size that makes the agent print nothing does not refresh the remembered card; the
   next output does, and so does the fresh capture of an answer.
+- A long command, a long choice or a dialog taller than the screen gives no card; the chips stay and the terminal
+  shows the whole prompt.
+- A word the screen broke across two rows (a long address) shows with a space at the break.
+- The fingerprint is taken after escape codes, control characters and invisible marks are removed, as is the
+  card's text.
+- A program that prints a look-alike of an agent's dialog while that agent waits can get a card drawn for its
+  text. A tap still only sends one digit to that same terminal, which the person could type anyway.
+- In fullscreen the card floats a little above the keys bar.

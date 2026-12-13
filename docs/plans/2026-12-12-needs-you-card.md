@@ -64,6 +64,24 @@ One review of the backend and page code, seven points:
    without a choice: **rejected**. The refusal has its own `terminal.write` deny row (section 5, step 2), and a
    request that was never parsed has no choice to record.
 
+## The advisor's read before landing (13 December 2026)
+
+- **Taken, the one that mattered:** the card showed the last six lines of a question and dropped the rest without
+  a mark, so a long command's head could be hidden from the person who taps "Yes". Now the card holds the whole
+  question or there is no card (design, section 3): the top of the dialog must be known, nothing is cut, and rows
+  inside Claude's command frame are the command. Seven tests failed first, among them a 31-row command, a script
+  with empty rows, a bullet and a rule inside the frame, a dialog whose top rule is off the screen, and a second
+  header inside a Codex command.
+- **Checked, the resize path:** a live Codex asked its question at 120 columns, then the terminal was resized to
+  49 by 22 (a phone attaching). The list's card changed by itself after 1.8 s, the old fingerprint was refused with
+  the new card, the new one was written. A changed card now also sends the "agents changed" signal (test failed
+  first), so a page does not wait for its next poll.
+- **Checked, the card's new place:** nothing but the `hidden` class hides the keys bar; fullscreen fixes the bar
+  to the bottom, and the card now follows it. Pictures at 430 by 740 (also fullscreen) and 1024 by 768 (touch):
+  the card sits above the keys, a tap lands on it.
+- **Checked:** Codex's recorded session reports `kind=permission` for a command approval, which the table holds.
+- This was the slice's third and last fix round. No further Codex call: the round only removes cards.
+
 ## The phone trial (13 December 2026)
 
 On a private instance, a phone-sized page (430 by 740, touch) and a recorded Claude permission screen held open

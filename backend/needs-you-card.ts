@@ -69,13 +69,15 @@ export const NEEDS_YOU_LIMITS = Object.freeze({
   screenLines: 200,
   /** A longer captured line is cut. */
   lineChars: 512,
-  /** Lines read upwards from the choices for the question. */
-  questionScanLines: 12,
-  questionLines: 6,
-  questionLineChars: 200,
-  questionChars: 600,
-  labelChars: 160,
-  detailChars: 240,
+  /** Rows read upwards from the choices for the question. */
+  questionScanLines: 24,
+  // What a card holds. A question, a label or a detail over its bound gives
+  // no card: the card is never a cut version of what the agent asks.
+  questionLines: 12,
+  questionLineChars: 300,
+  questionChars: 1200,
+  labelChars: 200,
+  detailChars: 300,
   minOptions: 2,
   maxOptions: 9,
   /** Non-empty lines allowed between the last choice and the screen bottom. */
@@ -96,6 +98,14 @@ export type NeedsYouFormSpec = {
   kinds: readonly (string | null)[];
   digit: "selects-and-confirms";
   evidence: string;
+  /**
+   * How the top of the dialog is known, so that the card holds the whole
+   * question. "rule": the read upwards must end at the dialog's own solid
+   * rule (Claude draws one across the pane). "header": the first line must
+   * be the form's header (matches checks it), drawn in the dialog's text
+   * column, with nothing of the dialog above it.
+   */
+  top: "rule" | "header";
   matches(question: readonly string[], footer: string): boolean;
 };
 
@@ -108,6 +118,7 @@ export const NEEDS_YOU_FORMS: readonly NeedsYouFormSpec[] = Object.freeze([
     agent: "claude",
     rules: ["bash_permission_prompt", "generic_permission_prompt"],
     kinds: [null],
+    top: "rule",
     digit: "selects-and-confirms",
     evidence:
       "claude-2.1.346-blocked-bash-permission.txt (the digit 4 alone answered No)",
@@ -125,6 +136,7 @@ export const NEEDS_YOU_FORMS: readonly NeedsYouFormSpec[] = Object.freeze([
       "deckterm_blocked_form_narrow",
     ],
     kinds: [null],
+    top: "rule",
     digit: "selects-and-confirms",
     evidence:
       "claude-2.1.346-blocked-question-form.txt (the digit 2 alone answered and submitted)",
@@ -140,6 +152,7 @@ export const NEEDS_YOU_FORMS: readonly NeedsYouFormSpec[] = Object.freeze([
     agent: "codex",
     rules: ["osc_title_blocked", "live_strong_blocker", "osc7501"],
     kinds: [null, "permission"],
+    top: "header",
     digit: "selects-and-confirms",
     evidence:
       "codex-0.177.1-blocked-approval.txt (the digit 3 alone answered No)",
@@ -155,6 +168,7 @@ export const NEEDS_YOU_FORMS: readonly NeedsYouFormSpec[] = Object.freeze([
     // screen can arrive under the screen rule or under the report.
     rules: ["startup_update", "osc7501"],
     kinds: [null, "question"],
+    top: "header",
     digit: "selects-and-confirms",
     evidence:
       "codex-0.177.1-blocked-update-question.txt (the digit 2 alone skipped)",
@@ -222,9 +236,21 @@ function isSolidRule(line: string): boolean {
   return /^\s*[─▔]{3,}/.test(line);
 }
 
-/** A dashed rule (╌): Claude's frame around a command inside the dialog. */
+/**
+ * The top edge of Claude's dialog: a row that is nothing but a solid rule
+ * and starts in the first column. What the dialog holds is drawn indented,
+ * so a rule inside a command is not this.
+ */
+function isDialogTopRule(line: string): boolean {
+  return /^[─▔]{20,}$/.test(line);
+}
+
+/**
+ * A dashed rule (╌) from the first column: Claude's frame around a command
+ * inside the dialog. Between the two the rows are the command itself.
+ */
 function isDashedRule(line: string): boolean {
-  return /^\s*╌{3,}\s*$/.test(line);
+  return /^╌{3,}$/.test(line);
 }
 
 // A transcript line above the dialog: a prompt, a reply, a tool line, a
@@ -319,6 +345,10 @@ function screenWidth(lines: string[], cols: number | null | undefined): number {
 type ScreenList = {
   choices: ParsedChoice[];
   top: number;
+  /** The first row under the last choice and its own rows. */
+  end: number;
+  /** The column every choice's digit is in. */
+  digitColumn: number;
   footer: string;
 };
 
@@ -387,11 +417,21 @@ function findBottomList(lines: string[], mark: string): ScreenList | null {
   return {
     choices,
     top,
+    end,
+    digitColumn: digitColumn(bottom),
     footer: collapse(footerLines.join(" ")),
   };
 }
 
-function choiceOption(choice: ParsedChoice, width: number): NeedsYouOption {
+function fits(text: string, max: number): boolean {
+  return Array.from(text).length <= max;
+}
+
+/** The choice as the card shows it, or null when it does not fit whole. */
+function choiceOption(
+  choice: ParsedChoice,
+  width: number,
+): NeedsYouOption | null {
   let label = choice.line.slice(choice.labelColumn).trim();
   const details: string[] = [];
   let previous = choice.line;
@@ -406,34 +446,85 @@ function choiceOption(choice: ParsedChoice, width: number): NeedsYouOption {
     previous = line;
   }
   const detail = collapse(details.join(" "));
-  return {
-    key: choice.key,
-    label: clip(collapse(label), NEEDS_YOU_LIMITS.labelChars),
-    detail: detail ? clip(detail, NEEDS_YOU_LIMITS.detailChars) : null,
-  };
+  const text = collapse(label);
+  if (
+    !fits(text, NEEDS_YOU_LIMITS.labelChars) ||
+    !fits(detail, NEEDS_YOU_LIMITS.detailChars)
+  ) {
+    return null;
+  }
+  return { key: choice.key, label: text, detail: detail || null };
 }
 
-/** The question: the text right above the list, up to the dialog's edge. */
-function questionLines(lines: string[], top: number, width: number): string[] {
+type QuestionRead = {
+  /** The question's lines, wrapped rows joined. */
+  lines: string[];
+  /** The screen row the question starts on. */
+  topRow: number;
+  /**
+   * What ended the read upwards: the dialog's own top rule, a transcript
+   * line (or a rule that is not the dialog's), two empty rows, the top of
+   * the screen, or the limit of rows read.
+   */
+  edge: "rule" | "mark" | "blank" | "top" | "cap";
+};
+
+/**
+ * The question: the text right above the list, up to the dialog's edge.
+ * Between Claude's two dashed rules the rows are the command itself: an
+ * empty row, a bullet or a rule there is part of the command, never an edge.
+ */
+function readQuestion(lines: string[], top: number, width: number): QuestionRead {
   let i = top - 1;
   while (i >= 0 && isBlank(lines[i])) i--;
   // [shown text, the row as captured] (the row's length decides wrapping).
   const raw: [string, string][] = [];
+  let topRow = i + 1;
+  let edge: QuestionRead["edge"] = "top";
   let blankRun = 0;
-  for (; i >= 0 && raw.length < NEEDS_YOU_LIMITS.questionScanLines; i--) {
+  let inFrame = false;
+  let rows = 0;
+  for (; i >= 0; i--) {
+    if (rows >= NEEDS_YOU_LIMITS.questionScanLines) {
+      edge = "cap";
+      break;
+    }
     const line = lines[i];
+    rows++;
+    if (isDashedRule(line)) {
+      inFrame = !inFrame;
+      blankRun = 0;
+      topRow = i;
+      continue;
+    }
     if (isBlank(line)) {
-      blankRun++;
-      if (blankRun >= 2) break;
+      if (!inFrame) {
+        blankRun++;
+        if (blankRun >= 2) {
+          edge = "blank";
+          break;
+        }
+      }
       raw.push(["", ""]);
       continue;
     }
     blankRun = 0;
-    if (isSolidRule(line) || TRANSCRIPT_MARK.test(line)) break;
-    if (isDashedRule(line)) continue;
+    if (!inFrame) {
+      if (isDialogTopRule(line)) {
+        edge = "rule";
+        break;
+      }
+      if (isSolidRule(line) || TRANSCRIPT_MARK.test(line)) {
+        edge = "mark";
+        break;
+      }
+    }
     // Claude marks the question with a bar ("│ Které ovoce …").
     raw.push([line.replace(/^(\s*)│ ?/, "$1"), line]);
+    topRow = i;
   }
+  // A frame that never closed: its other rule is above what was read.
+  if (inFrame && edge !== "cap") edge = "cap";
   raw.reverse();
   // Join the rows the screen wrapped; an empty row ends a paragraph.
   const joined: string[] = [];
@@ -450,19 +541,40 @@ function questionLines(lines: string[], top: number, width: number): string[] {
     }
     previous = row;
   }
-  return joined.map(collapse).filter(Boolean);
+  return { lines: joined.map(collapse).filter(Boolean), topRow, edge };
 }
 
-function boundQuestion(lines: string[]): string {
-  const kept = lines
-    .slice(-NEEDS_YOU_LIMITS.questionLines)
-    .map((line) => clip(line, NEEDS_YOU_LIMITS.questionLineChars));
-  let text = kept.join("\n");
-  const chars = Array.from(text);
-  if (chars.length > NEEDS_YOU_LIMITS.questionChars) {
-    text = "…" + chars.slice(-(NEEDS_YOU_LIMITS.questionChars - 1)).join("");
+/** The question as the card shows it, or null when it does not fit whole. */
+function wholeQuestion(lines: string[]): string | null {
+  if (lines.length > NEEDS_YOU_LIMITS.questionLines) return null;
+  if (lines.some((line) => !fits(line, NEEDS_YOU_LIMITS.questionLineChars))) {
+    return null;
   }
-  return text;
+  const text = lines.join("\n");
+  return fits(text, NEEDS_YOU_LIMITS.questionChars) ? text : null;
+}
+
+/**
+ * Whether the top of the dialog is known for this form (NeedsYouFormSpec.top),
+ * so that nothing of the question can be above what the card shows.
+ */
+function topIsKnown(
+  spec: NeedsYouFormSpec,
+  read: QuestionRead,
+  lines: string[],
+  list: ScreenList,
+): boolean {
+  if (spec.top === "rule") return read.edge === "rule";
+  // "header": the header row sits in the dialog's text column (a command's
+  // own rows are drawn further in) ...
+  if (indentOf(lines[read.topRow] ?? "") !== list.digitColumn) return false;
+  // ... and nothing of the dialog is above it: the top of the screen, or a
+  // transcript line (after empty rows).
+  if (read.edge === "top" || read.edge === "mark") return true;
+  if (read.edge !== "blank") return false;
+  let i = read.topRow - 1;
+  while (i >= 0 && isBlank(lines[i])) i--;
+  return i < 0 || TRANSCRIPT_MARK.test(lines[i]);
 }
 
 /**
@@ -515,8 +627,8 @@ export function extractNeedsYouCard(input: NeedsYouInput): NeedsYouCard | null {
   const width = screenWidth(lines, input.cols);
   const list = findBottomList(lines, CURSOR_MARK[agent]);
   if (!list) return null;
-  const question = questionLines(lines, list.top, width);
-  if (question.length === 0) return null;
+  const read = readQuestion(lines, list.top, width);
+  if (read.lines.length === 0) return null;
   const reported = input.reportedKind ?? null;
   const spec = NEEDS_YOU_FORMS.find(
     (candidate) =>
@@ -524,29 +636,42 @@ export function extractNeedsYouCard(input: NeedsYouInput): NeedsYouCard | null {
       input.rule !== null &&
       candidate.rules.includes(input.rule) &&
       candidate.kinds.includes(reported) &&
-      candidate.matches(question, list.footer),
+      candidate.matches(read.lines, list.footer),
   );
-  if (!spec) return null;
-  const options = list.choices.map((choice) => choiceOption(choice, width));
-  if (options.some((option) => !option.label)) return null;
+  if (!spec || !topIsKnown(spec, read, lines, list)) return null;
+  // The card holds the whole question and every choice whole, or there is
+  // no card: a person answers what the card shows.
+  for (let row = read.topRow; row < list.end; row++) {
+    if (lines[row] !== full[row]) return null; // a captured row was cut
+  }
+  const question = wholeQuestion(read.lines);
+  if (question === null) return null;
+  const options: NeedsYouOption[] = [];
+  for (const choice of list.choices) {
+    const option = choiceOption(choice, width);
+    if (!option || !option.label) return null;
+    options.push(option);
+  }
   return {
     agent,
     form: spec.form,
-    question: boundQuestion(question),
+    question,
     options,
-    fingerprint: fingerprintOf(agent, spec.form, fingerprintRows(full, list)),
+    fingerprint: fingerprintOf(
+      agent,
+      spec.form,
+      fingerprintRows(full, list, read.topRow),
+    ),
   };
 }
 
 /**
- * What the fingerprint is taken over: every row of the dialog above the
- * list, from its edge down, and every row of every choice, as drawn (only
- * the padding at a row's end is gone, and the cursor mark is not part of a
- * choice). The card shows less and tidier text (its bounds, runs of spaces
- * as one), but an answer given to one question must never confirm another:
- * not one that differs beyond what the card shows (a long command's tail, a
- * row above the few the card reads, the end of a long label), and not one
- * that differs only in its spacing.
+ * What the fingerprint is taken over: every row of the question, from the
+ * row it starts on down to the list, and every row of every choice, as
+ * drawn (only the padding at a row's end is gone, and the cursor mark is not
+ * part of a choice). The card shows tidier text (wrapped rows joined, runs
+ * of spaces as one), but an answer given to one question must never confirm
+ * another that differs only in its spacing.
  *
  * The same prompt drawn at another width has other rows and so another
  * fingerprint. After a resize the agent redraws and the card is read again;
@@ -556,27 +681,9 @@ export function extractNeedsYouCard(input: NeedsYouInput): NeedsYouCard | null {
 function fingerprintRows(
   full: string[],
   list: ScreenList,
+  topRow: number,
 ): { question: string[]; choices: [string, string[]][] } {
-  let i = list.top - 1;
-  while (i >= 0 && isBlank(full[i])) i--;
-  const question: string[] = [];
-  let blankRun = 0;
-  for (; i >= 0; i--) {
-    const row = full[i];
-    if (isBlank(row)) {
-      blankRun++;
-      if (blankRun >= 2) break;
-      question.push("");
-      continue;
-    }
-    blankRun = 0;
-    if (isSolidRule(row) || TRANSCRIPT_MARK.test(row)) break;
-    question.push(row);
-  }
-  while (question.length > 0 && question[question.length - 1] === "") {
-    question.pop();
-  }
-  question.reverse();
+  const question = full.slice(topRow, list.top);
   const choices = list.choices.map((choice): [string, string[]] => [
     choice.key,
     [
