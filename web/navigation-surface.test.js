@@ -734,3 +734,19 @@ test("web/app.js reveals the active tab after a switch and after tabs are added 
   expect(activate).toContain("this.scheduleRevealActiveTab();");
   expect(appJs).toContain("this.setupActiveTabReveal();");
 });
+
+test("web/app.js keeps the active tab in view when the strip changes its width, unless the person scrolled it away", () => {
+  const { readFileSync } = require("node:fs");
+  const { fileURLToPath } = require("node:url");
+  const appJs = readFileSync(fileURLToPath(new URL("./app.js", import.meta.url)), "utf8");
+  const setup = appJs.slice(appJs.indexOf("  setupActiveTabReveal() {"), appJs.indexOf("  setupDesktopTabOverflowScroll() {"));
+  // The strip's own width is watched (on a phone the agents chip takes room from it).
+  expect(setup.includes("new ResizeObserver(() => {")).toBe(true);
+  expect(setup.includes("}).observe(this.tabs);")).toBe(true);
+  // It follows only while the active tab was in view; every scroll of the strip notes that.
+  expect(setup.includes("if (this.activeTabInView !== false) this.scheduleRevealActiveTab();")).toBe(true);
+  expect(setup.includes("this.activeTabInView = this.activeTabScrollTarget() === null;")).toBe(true);
+  // A switch, a new tab or a closed one always reveals, and counts as in view again.
+  const reveal = appJs.slice(appJs.indexOf("  revealActiveTab() {"), appJs.indexOf("  scheduleRevealActiveTab() {"));
+  expect(reveal.includes("this.activeTabInView = true;")).toBe(true);
+});
