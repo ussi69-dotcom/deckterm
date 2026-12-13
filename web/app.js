@@ -16268,6 +16268,10 @@ class TerminalManager {
       win?.setTitle(path);
     } else {
       this.releaseSurfaceWindowContent("editor", modal);
+      // As sheets (phones), the Files sheet sits above the editor, so a file
+      // opened from it would open out of sight: close Files, the editor is
+      // then in view.
+      if (this.getRightSurface() === "files") this.closeFileExplorer();
     }
   }
 

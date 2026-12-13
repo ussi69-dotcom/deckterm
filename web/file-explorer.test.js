@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   FileExplorerController,
   breadcrumbSegments,
@@ -2268,4 +2270,82 @@ test("a busy server (429) on a new folder is explained by its status", async () 
   expect(alerts).toEqual([
     "The server is busy with too many requests right now. Wait a moment, then try again.",
   ]);
+});
+
+
+// --- Item: a file opened from the Files sheet opens in view (phone walk 2) ---
+// app.js methods read out of the file and run against stand-ins, like the
+// other app.js tests (see refusal-surfaces.test.js).
+const APP_SOURCE = readFileSync(join(import.meta.dir, "app.js"), "utf8");
+
+function appMethodSource(name) {
+  const start = APP_SOURCE.search(new RegExp("\\n  (async )?" + name + "\\("));
+  if (start < 0) throw new Error("no method " + name);
+  const open = APP_SOURCE.indexOf(") {\n", start) + 2;
+  let depth = 0;
+  for (let i = open; i < APP_SOURCE.length; i++) {
+    if (APP_SOURCE[i] === "{") depth++;
+    else if (APP_SOURCE[i] === "}") {
+      depth--;
+      if (depth === 0) return APP_SOURCE.slice(start + 1, i + 1);
+    }
+  }
+  throw new Error("unbalanced " + name);
+}
+
+function editorHost({ windowed }) {
+  const modal = {
+    classList: { contains: () => false },
+    parentElement: { classList: { contains: () => false } },
+  };
+  const globals = {
+    document: { getElementById: (id) => (id === "file-editor-modal" ? modal : null) },
+    window: {},
+  };
+  const names = [
+    "openFileInEditor",
+    "releaseSurfaceWindowContent",
+    "closeFileExplorer",
+    "getRightSurface",
+  ];
+  const body = "return ({\n" + names.map(appMethodSource).join(",\n") + "\n});";
+  const methods = new Function(...Object.keys(globals), body)(
+    ...Object.values(globals),
+  );
+  const host = Object.assign(methods, {
+    opened: [],
+    windows: [],
+    fileExplorer: {
+      isOpen: true,
+      close() {
+        this.isOpen = false;
+      },
+    },
+    fileEditor: {
+      open: async (path) => host.opened.push(path),
+      close() {},
+    },
+    surfaceWindowManager: { close() {} },
+    isWindowedSurfaces: () => windowed,
+    openSurfaceWindow: async (id) => {
+      host.windows.push(id);
+      return { setTitle() {} };
+    },
+    syncSurfaceButtonState() {},
+  });
+  return host;
+}
+
+test("as sheets (phones), opening a file from Files closes the Files sheet so the editor is in view", async () => {
+  const host = editorHost({ windowed: false });
+  await host.openFileInEditor("/r/demo/README.md");
+  expect(host.opened).toEqual(["/r/demo/README.md"]);
+  expect(host.fileExplorer.isOpen).toBe(false);
+});
+
+test("as desktop windows, opening a file leaves the Files window open", async () => {
+  const host = editorHost({ windowed: true });
+  await host.openFileInEditor("/r/demo/README.md");
+  expect(host.windows).toEqual(["editor"]);
+  expect(host.fileExplorer.isOpen).toBe(true);
 });
