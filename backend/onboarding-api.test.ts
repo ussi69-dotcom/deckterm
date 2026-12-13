@@ -1689,3 +1689,132 @@ test("a refusal names the side the higher rank came from: the settings file when
     'checks sign-ins less strictly than this server does now (profile "Cloudflare Tunnel + Access JWT (strict)")',
   );
 });
+
+
+// ── Round 6: the last fixes, from the one re-check ──────────────────────────
+
+test("no settings write without its audit row: an audit writer that throws leaves the settings file byte for byte unchanged, for Apply and for a fix (round 6)", async () => {
+  clearInheritedDoctorEnv();
+  const local = fileOf("PORT=4174", "HOST=127.0.0.1", "DECKTERM_PUBLISH_MODE=local", "CF_ACCESS_REQUIRED=0");
+  const { envFile, doctor, base, env } = await writeAttempts(".deckterm-audit-down-", local);
+  const auditDown = {
+    onDecision: (outcome: { allow: boolean }) => {
+      if (outcome.allow) throw new Error("the audit row could not be written");
+    },
+  };
+  await expect(
+    doctor.applyOnboardingProfile({ ...base, env: env(), profile: "local" } as any, auditDown),
+  ).rejects.toThrow("the audit row could not be written");
+  expect(await readFile(envFile, "utf8")).toBe(local);
+  await expect(
+    doctor.applyOnboardingRemediation("enable-tmux", { ...base, env: env(), profile: "local" } as any, auditDown),
+  ).rejects.toThrow("the audit row could not be written");
+  expect(await readFile(envFile, "utf8")).toBe(local);
+  // Both are allowed writes: with a working audit they are written.
+  await doctor.applyOnboardingRemediation("enable-tmux", { ...base, env: env(), profile: "local" } as any);
+  expect(await readFile(envFile, "utf8")).toContain("TMUX_BACKEND=1");
+});
+
+test(
+  "a named pipe at the settings path refuses at once with settings_unreadable, and the next attempt on a regular file is not held up (round 6)",
+  async () => {
+    clearInheritedDoctorEnv();
+    const { envFile, doctor, base, env } = await writeAttempts(".deckterm-fifo-", STRICT_FILE);
+    const fifo = join(base.cwd, "pipe.env");
+    expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+    let waited = false;
+    const late = (ms: number) => Bun.sleep(ms).then(() => ((waited = true), "still waiting"));
+    try {
+      const refused: any = await Promise.race([
+        doctor
+          .applyOnboardingProfile({ ...base, envFile: fifo, env: env(), profile: "local" } as any)
+          .catch((err: unknown) => err),
+        late(2000),
+      ]);
+      expect(refused).toBeInstanceOf(doctor.OnboardingApplyRefusedError);
+      expect(refused.reason).toBe("settings_unreadable");
+      expect(refused.message).toBe(
+        `Not applied: DeckTerm could not read its settings file ${fifo} (not a regular file), so it wrote nothing; make the file readable for the user DeckTerm runs as, then try again.`,
+      );
+      const next = await Promise.race([
+        doctor.applyOnboardingProfile({ ...base, env: env(), profile: "cloudflare-access" } as any),
+        late(2000),
+      ]);
+      expect(next).not.toBe("still waiting");
+      expect(await readFile(envFile, "utf8")).toContain("DECKTERM_PUBLISH_MODE=cloudflare-access");
+    } finally {
+      // A read that waits on the pipe (the code before this fix) is let go by
+      // opening the pipe for writing, so the test run can end.
+      if (waited) Bun.spawnSync(["timeout", "3", "sh", "-c", 'while :; do : > "$1"; done', "sh", fifo]);
+    }
+  },
+  15_000,
+);
+
+test("an existing tmux namespace key is never rewritten, also when it is blank: Apply and the tmux fix keep it, and with no key the fix writes the derived one (round 6)", async () => {
+  clearInheritedDoctorEnv();
+  const blank = await applyFixture(".deckterm-ns-blank-", "PORT=4173\nTMUX_SESSION_NAMESPACE=\n");
+  const applied = await blank.apply("local");
+  const text = await readFile(blank.envFile, "utf8");
+  expect(text.split("\n")).toContain("TMUX_SESSION_NAMESPACE=");
+  expect(text).not.toContain("TMUX_SESSION_NAMESPACE=p4173");
+  expect(applied.applied).not.toContain("TMUX_SESSION_NAMESPACE");
+
+  const tmuxOff = "PORT=4173\nHOST=127.0.0.1\nDECKTERM_PUBLISH_MODE=local\nCF_ACCESS_REQUIRED=0\nTMUX_BACKEND=0\n";
+  const keep = await remediateFixture(".deckterm-ns-fix-", tmuxOff + "TMUX_SESSION_NAMESPACE=live\n");
+  const kept = await keep.remediate("enable-tmux", { profile: "local" });
+  expect(kept.applied).toEqual(["TMUX_BACKEND"]);
+  expect(await readFile(keep.envFile, "utf8")).toContain("TMUX_SESSION_NAMESPACE=live");
+
+  const none = await remediateFixture(".deckterm-ns-fix-none-", tmuxOff);
+  await none.remediate("enable-tmux", { profile: "local" });
+  expect(await readFile(none.envFile, "utf8")).toContain("TMUX_SESSION_NAMESPACE=p4173");
+});
+
+test("a write that turns the tmux backend on while the running server has it off asks tmux first: too old refuses and writes nothing, supported writes, and nothing is asked otherwise (round 6)", async () => {
+  clearInheritedDoctorEnv();
+  const tmuxOff = fileOf("PORT=4174", "HOST=127.0.0.1", "DECKTERM_PUBLISH_MODE=local", "CF_ACCESS_REQUIRED=0", "TMUX_BACKEND=0");
+  let asked = 0;
+  const tmuxSays = (output: string) => ({
+    gatherTmuxFacts: async () => {
+      asked++;
+      return { client: { status: "answered" as const, output }, server: null };
+    },
+  });
+
+  const old = await writeAttempts(".deckterm-tmux-old-", tmuxOff);
+  const refused: any = await old.doctor
+    .applyOnboardingProfile({ ...old.base, env: old.env(), profile: "local" } as any, tmuxSays("tmux 2.9"))
+    .catch((err: unknown) => err);
+  expect(refused.reason).toBe("startup_check_failed");
+  expect(refused.message).toStartWith('Not applied: with the profile "');
+  expect(refused.message).toContain("DeckTerm would refuse to start, so nothing was written. PATH: ");
+  const refusedFix: any = await old.doctor
+    .applyOnboardingRemediation("enable-tmux", { ...old.base, env: old.env(), profile: "local" } as any, tmuxSays("tmux 2.9"))
+    .catch((err: unknown) => err);
+  expect(refusedFix.reason).toBe("startup_check_failed");
+  expect(await readFile(old.envFile, "utf8")).toBe(tmuxOff);
+  expect(asked).toBe(2);
+
+  const good = await writeAttempts(".deckterm-tmux-good-", tmuxOff);
+  await good.doctor.applyOnboardingProfile({ ...good.base, env: good.env(), profile: "local" } as any, tmuxSays("tmux 3.8"));
+  expect(await readFile(good.envFile, "utf8")).toContain("TMUX_BACKEND=1");
+  expect(asked).toBe(3);
+
+  // The running server already has the backend on: nothing is asked.
+  const on = await writeAttempts(".deckterm-tmux-on-", tmuxOff);
+  await on.doctor.applyOnboardingProfile(
+    { ...on.base, env: on.env({ TMUX_BACKEND: "1" }), profile: "local" } as any,
+    tmuxSays("tmux 2.9"),
+  );
+  expect(await readFile(on.envFile, "utf8")).toContain("TMUX_BACKEND=1");
+  // The backend stays off after the write: nothing is asked.
+  const off = await writeAttempts(".deckterm-tmux-off-", tmuxOff);
+  await off.doctor.applyOnboardingRemediation(
+    "allowed-file-roots",
+    { ...off.base, env: off.env(), profile: "local" } as any,
+    tmuxSays("tmux 2.9"),
+  );
+  expect(await readFile(off.envFile, "utf8")).toContain("TMUX_BACKEND=0");
+  expect(asked).toBe(3);
+});

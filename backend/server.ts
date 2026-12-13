@@ -12608,6 +12608,18 @@ export function createWebApp(
     });
   });
 
+  // What a settings write from Setup gets besides its audit row (round 6):
+  // the tmux fact, asked as start-up asks it, used only by a write that
+  // turns the tmux backend on while this server has it off.
+  const settingsWriteControl = (decided: (outcome: SettingsWriteOutcome) => void) => ({
+    onDecision: decided,
+    gatherTmuxFacts: () =>
+      gatherTmuxFacts({
+        env: sanitizeTerminalEnv(process.env),
+        socketPath: TMUX_SOCKET_PATH,
+      }),
+  });
+
   app.post("/api/onboarding/apply", async (c) => {
     const body = await readJsonObjectBody(c.req);
     // ALLOWED_FILE_ROOTS is never taken from the request (production
@@ -12632,7 +12644,7 @@ export function createWebApp(
     }
     try {
       return c.json(
-        await applyOnboardingProfile(applyOptions, { onDecision: gate.decided }),
+        await applyOnboardingProfile(applyOptions, settingsWriteControl(gate.decided)),
       );
     } catch (err) {
       if (err instanceof OnboardingApplyRefusedError) {
@@ -12668,9 +12680,11 @@ export function createWebApp(
     }
     try {
       return c.json(
-        await applyOnboardingRemediation(remediationId, remediateOptions, {
-          onDecision: gate.decided,
-        }),
+        await applyOnboardingRemediation(
+          remediationId,
+          remediateOptions,
+          settingsWriteControl(gate.decided),
+        ),
       );
     } catch (err) {
       if (err instanceof OnboardingApplyRefusedError) {
