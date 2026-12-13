@@ -2,6 +2,7 @@ import type { Subprocess } from "bun";
 import { chmod, mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
+  isTmuxNoServerError,
   sanitizeTerminalEnv,
   readTmuxServerIdentity,
   scrubTmuxEnvironment,
@@ -1085,9 +1086,24 @@ export class TmuxTerminalBackend implements TerminalBackend {
     try {
       const running = await this.runBoundedTmux(["list-sessions"], {
         timeoutMs: this.queryTimeoutMs,
+        stderr: true,
       });
       if (running.timedOut) return "no_answer";
-      if (running.code !== 0) return "no_server";
+      if (running.code !== 0) {
+        // Re-check of review point 1: a failed question is "no server" only
+        // with proof that nobody listens: the socket file is missing, or
+        // tmux says so in its own words (a stale socket). Any other failure
+        // (a lost answer, a refused permission, a client that could not
+        // start) is "failed", so the caller tries again; an old server that
+        // runs must not be taken for none.
+        const socketThere = await stat(this.socketPath).then(
+          () => true,
+          () => false,
+        );
+        return !socketThere || isTmuxNoServerError(running.stderr)
+          ? "no_server"
+          : "failed";
+      }
       const applied = await this.runBoundedTmux([...TMUX_SERVER_OPTION_COMMANDS], {
         timeoutMs: this.queryTimeoutMs,
       });
@@ -1103,7 +1119,8 @@ export class TmuxTerminalBackend implements TerminalBackend {
 
   /**
    * Review point 1: when the start-up application did not succeed (no answer,
-   * or tmux refused), it is tried again in the background until it has
+   * tmux refused, or the question whether a server runs failed without proof
+   * that none does), it is tried again in the background until it has
    * succeeded once: every `intervalMs`, at most `attempts` times. It stops
    * early when a terminal's creation applied the options meanwhile, or when
    * no tmux server runs any more (a new one gets the options when a terminal

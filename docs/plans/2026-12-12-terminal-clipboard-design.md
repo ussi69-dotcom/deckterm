@@ -77,7 +77,12 @@ The checks, in this order (the first that fails decides):
    output after the mark is down. The end of that sequence is then printed now by the program the person is looking
    at, so it is a copy by that program under every other rule here (the terminal in view, the size, one a second,
    the notice); that program could print the whole sequence now anyway, and xterm.js has no public call to cancel a
-   sequence in flight.
+   sequence in flight. The re-check added that the program which wrote the unfinished sequence may have ended, and a
+   later byte of another program (the shell's prompt) then ends it. That is equally so in a page that never lost its
+   connection: the copy is made for the first time when the sequence ends, by output that arrives now, in the
+   terminal in view, under the size, the rate and the notice. A replay adds nothing to it: had the sequence ended
+   before, its end would be inside the replay and the mark would drop it. And only the raw backend replays bytes at
+   all; the tmux backend replays a screen capture.
 2. **Read request.** Any `?` in the text part (base64 never has one) makes it a read request. It is never answered,
    whatever the setting: the module returns no text for it, and app.js has no code that answers. tmux is told not to
    answer either, by what the running tmux can do (section 6): `get-clipboard off` with `set-clipboard on` where
@@ -153,9 +158,11 @@ from the same verdict exactly as before).
   starts of a read to the existing writer (one write at a time, the newest only) and only notes a done marker;
   `agentEnded(name)` is the gate's verdict and becomes an `ended` write, unless an agent start came after the last
   done marker of that agent (that newer agent's record stays) or the recorded agent has another name. The recorder
-  remembers, per agent, how many starts it had seen when that agent's done marker arrived (round 3): a done marker for
-  agent B changes nothing about agent A, so a late verdict about an earlier end of A cannot clear the record of A
-  started again.
+  numbers each done marker (how many agent starts it had seen before it), the gate carries that number with the check
+  and hands it back with its verdict, and the verdict clears only when no start came after the marker it answers
+  (round 3 and its re-check). So neither a done marker for agent B nor a later done marker for A itself, forged and
+  printed while the first check still reads the process list, can make a late verdict about an earlier end of A clear
+  the record of A started again: a marker that arrives during a check waits for the next check with its own number.
 - In `server.ts` every agent-done marker of a session's primary terminal goes to the gate (before, only while a task
   runner bridge was set; it always is in a running server), and the gate's `forward` calls the bridge as before and
   then `term.agentResumeRecorder.agentEnded(name)`.
@@ -241,7 +248,10 @@ that fails, so none of the other options can keep them from running. Both paths 
 `ensureServerOptions` logs one error line until the options are next applied and still creates the terminal (a server
 DeckTerm started itself has tmux's own `set-clipboard external`); a start-up application that got no answer or a
 refusal is tried again in the background every 30 s, at most 10 times, and stops once it, or a terminal's creation,
-applied the options (`retryServerOptions`), with one log line at the end.
+applied the options (`retryServerOptions`), with one log line at the end. The question whether a server runs
+(`list-sessions`) counts as "no server" only with proof that nobody listens: the socket file is missing, or tmux says
+so in its own words about a stale socket. Any other failed answer is a failure and is tried again in the same way
+(the re-check), so a server that runs is never taken for none.
 
 **Saying what is lost.** `askTmuxClipboardRefusal` (`backend/tmux-version.ts`) asks the tmux program, never
 DeckTerm's own server: a throwaway server on a private socket in a new temporary folder runs `start-server ;
