@@ -11,6 +11,7 @@ release candidate.
 
 - On a phone the tools, Sessions, compose and Settings sheets slide up from the bottom and back down. While one closes it takes no tap, so the next tap goes to the terminal. Toasts slide in and out, and the toasts around them glide into place instead of jumping. A session whose state really changes shows it with one short motion of its shape in the Agents panel and on its tab, and one that starts to need you rings once there too. The reconnecting chip names its attempt, and the launcher fades in when the last terminal closes. With reduced motion switched on in the system, none of this moves.
 - Installing, upgrading and rolling back no longer print a "could not connect" line for every try while they wait for the server to start; if the wait runs out, the last error is shown once. The release driver's closing line now reads "DeckTerm is serving release ..." on every server, and a failed restart names the service.
+- Reduced motion now covers the whole page from one place: with the system's "reduce motion" setting on, every animation and transition jumps to its end, toasts and phone sheets go at once, and terminal cursors stop blinking. Switching the setting takes effect without a reload, and with the setting off nothing changes.
 
 ## [1.0.0-rc.1] - 2026-12-13
 
