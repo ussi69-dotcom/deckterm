@@ -806,6 +806,84 @@ body {
   }
 }
 
+/* A state that really changed moves once (look slice 15, design 5.2 "Session
+   change"): the state shape scales in from 75 percent and its label fades in
+   (--dur-quick, --ease-out), and a row that turned Needs you rings once, with
+   a round ring of its own. web/app.js marks only what changed since the last render: an
+   Agents row carries data-state-changed after a rebuild (never on a first
+   paint, a reorder or the same state again), and a tab's shape flips
+   data-state-change between "a" and "b" (two names with the same frames, so
+   each real change restarts the motion). A tab that turns Needs you plays its
+   ring instead (that rule weighs more). */
+@keyframes state-shape-change-a {
+  from {
+    opacity: 0;
+    transform: scale(0.75);
+  }
+}
+
+@keyframes state-shape-change-b {
+  from {
+    opacity: 0;
+    transform: scale(0.75);
+  }
+}
+
+@keyframes state-label-change {
+  from {
+    opacity: 0.35;
+  }
+}
+
+.agents-row[data-state-changed] .state-shape {
+  animation: state-shape-change-a var(--dur-quick) var(--ease-out);
+}
+
+/* The row's ring has its own frames: the tab's ring starts behind a 2 px
+   gap in the tab's background colour, which a row does not have. The round
+   corner is for the ring only (the shape is drawn by its pseudo-elements);
+   without it the ring would be a square. */
+@keyframes state-row-ring {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--needs) 55%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--needs) 0%, transparent);
+  }
+}
+
+.agents-row[data-state-changed] .state-shape.state-needs-you {
+  border-radius: 50%;
+  /* The ring starts when the scale-in has ended: during it the shape is
+     still fading in, and the ring would fade with it and not be seen. */
+  animation:
+    state-shape-change-a var(--dur-quick) var(--ease-out),
+    state-row-ring var(--dur-glide) var(--ease-out) var(--dur-quick);
+}
+
+.agents-row[data-state-changed] .agents-row-word {
+  animation: state-label-change var(--dur-quick) var(--ease-out);
+}
+
+.tab-attention[data-state-change="a"] {
+  animation: state-shape-change-a var(--dur-quick) var(--ease-out);
+}
+
+.tab-attention[data-state-change="b"] {
+  animation: state-shape-change-b var(--dur-quick) var(--ease-out);
+}
+
+/* Reduced motion: none of it moves (slice 16 replaces this block). */
+@media (prefers-reduced-motion: reduce) {
+  .agents-row[data-state-changed] .state-shape,
+  .agents-row[data-state-changed] .state-shape.state-needs-you,
+  .agents-row[data-state-changed] .agents-row-word,
+  .tab-attention[data-state-change="a"],
+  .tab-attention[data-state-change="b"] {
+    animation: none;
+  }
+}
+
 /* An agent is present: a neutral badge with the agent's name (amber means
    only "needs you", design 3.4 item 4), the same while it responds (green
    means only "done", design 3.4 item 3): what the agent is doing is the
@@ -6303,7 +6381,8 @@ body.chrome-mobile .toast-region {
   font-size: var(--type-small-size);
   line-height: 1.4;
   pointer-events: auto;
-  animation: toast-in 0.18s ease-out;
+  /* Enters across 10 px (look slice 15, design 5.2 "Toast stack"). */
+  animation: toast-in var(--dur-step) var(--ease-out);
 }
 
 .toast[data-kind="success"] {
@@ -6318,12 +6397,23 @@ body.chrome-mobile .toast-region {
   --toast-accent: var(--accent-red);
 }
 
+/* A toast whose neighbour arrived or went glides to its new place
+   (web/toast-service.js sets where it starts). */
+.toast.is-moving {
+  transition: transform var(--dur-step) var(--ease-move);
+}
+
+/* Leaves the way it came; web/toast-service.js removes it on a timer as long
+   as this transition lasts. */
 .toast.is-leaving {
   opacity: 0;
-  transform: translateY(4px);
+  transform: translateX(10px);
+  /* It takes no tap while it leaves (web/toast-service.js also makes it
+     inert), so a second tap cannot run its action twice. */
+  pointer-events: none;
   transition:
-    opacity 0.15s ease-in,
-    transform 0.15s ease-in;
+    opacity var(--dur-quick) var(--ease-in),
+    transform var(--dur-quick) var(--ease-in);
 }
 
 .toast-icon {
@@ -6432,7 +6522,7 @@ body.chrome-mobile .toast-region {
 @keyframes toast-in {
   from {
     opacity: 0;
-    transform: translateY(6px);
+    transform: translateX(10px);
   }
   to {
     opacity: 1;
@@ -6466,6 +6556,7 @@ body.chrome-mobile .toast-dismiss {
 
 @media (prefers-reduced-motion: reduce) {
   .toast,
+  .toast.is-moving,
   .toast.is-leaving {
     animation: none;
     transition: none;
@@ -12557,6 +12648,27 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   content: "Reconnecting…";
 }
 
+/* The chip names the attempt while the socket reconnects, and its words
+   fade in once per later try (look slice 15, design 5.2 "Reconnecting";
+   web/app.js writes data-reconnect-label and flips data-reconnect-fade
+   between "a" and "b" from reconnect-classify.js nextReconnectChip). The
+   chip's own entry keeps running: only the second animation changes. */
+.tile[data-connection-status="reconnecting"][data-reconnect-label]::after {
+  content: attr(data-reconnect-label);
+}
+
+.tile[data-connection-status="reconnecting"][data-reconnect-fade="a"]::after {
+  animation:
+    tile-connecting-chip-in var(--dur-quick) var(--ease-out) 0.4s forwards,
+    tile-chip-attempt-a var(--dur-quick) var(--ease-out);
+}
+
+.tile[data-connection-status="reconnecting"][data-reconnect-fade="b"]::after {
+  animation:
+    tile-connecting-chip-in var(--dur-quick) var(--ease-out) 0.4s forwards,
+    tile-chip-attempt-b var(--dur-quick) var(--ease-out);
+}
+
 /* Touch layouts size the pane controls to 44px, so detach + close reach
    8 + 44 + 4 + 44 = 100px from the edge; keep the chip clear of them. */
 @media (pointer: coarse) {
@@ -12572,9 +12684,30 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   }
 }
 
+/* Two names with the same frames: changing the name restarts the fade. */
+@keyframes tile-chip-attempt-a {
+  from {
+    opacity: 0.5;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes tile-chip-attempt-b {
+  from {
+    opacity: 0.5;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .tile[data-connection-status="connecting"]::after,
-  .tile[data-connection-status="reconnecting"]::after {
+  .tile[data-connection-status="reconnecting"]::after,
+  .tile[data-connection-status="reconnecting"][data-reconnect-fade="a"]::after,
+  .tile[data-connection-status="reconnecting"][data-reconnect-fade="b"]::after {
     animation-duration: 0s;
   }
 }
@@ -13014,3 +13147,169 @@ body.touch-input-mode.chrome-mobile .xterm .xterm-helper-textarea {
     padding: var(--space-2) var(--space-4);
   }
 }
+
+/* =============================================================================
+   PHONE SHEETS AND THE EMPTY WORKSPACE MOVE (look slice 15, design 5.2 rows
+   "Phone request" and "Empty workspace")
+   - On a phone the tools sheet, the Sessions sheet, the compose sheet and the
+     Settings sheet slide up from the bottom while their scrim fades in
+     (--dur-glide, --ease-out), and slide back down while it fades out
+     (--dur-step, --ease-in). No drag. On a desktop, and for a sheet inside a
+     window, nothing here applies and a sheet still closes at once.
+   - A sheet is closed by its `hidden` class at once; web/sheet-motion.js keeps
+     it drawn with `is-leaving` (and `inert`) until its leave animation ends,
+     on a timer. While it leaves nothing in it takes a tap.
+   - A sheet opened again during its leave carries data-sheet-resumed: it is
+     shown in its open place at once instead of entering a second time.
+   - The workspace launcher fades up 4 px when the last terminal closes
+     (data-entering, set by web/app.js); not when the page loads with none.
+   ============================================================================= */
+
+@keyframes sheet-in {
+  from {
+    transform: translateY(100%);
+  }
+}
+
+@keyframes sheet-out {
+  to {
+    transform: translateY(100%);
+  }
+}
+
+@keyframes scrim-out {
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes launcher-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+/* A leaving sheet keeps the layout it had while open. */
+.tools-sheet.hidden.is-leaving,
+:where(#sessions-panel).task-panel.hidden.is-leaving {
+  display: block;
+}
+
+.compose-sheet.hidden.is-leaving,
+.settings-sheet.hidden.is-leaving {
+  display: flex;
+}
+
+.tools-sheet.is-leaving,
+.tools-sheet.is-leaving *,
+:where(#sessions-panel).is-leaving,
+:where(#sessions-panel).is-leaving *,
+.compose-sheet.is-leaving,
+.compose-sheet.is-leaving *,
+.settings-sheet.is-leaving,
+.settings-sheet.is-leaving * {
+  pointer-events: none;
+}
+
+/* :where() keeps the Sessions rules at the weight of one class, so the
+   window rules (.surface-window-body > .task-panel ...) still win there. */
+@media (max-width: 768px) {
+  .tools-sheet-panel,
+  :where(#sessions-panel) .task-panel-shell {
+    animation: sheet-in var(--dur-glide) var(--ease-out);
+  }
+
+  .tools-sheet-backdrop,
+  :where(#sessions-panel) .task-panel-backdrop {
+    animation: scrim-in var(--dur-glide) var(--ease-out);
+  }
+
+  .tools-sheet.is-leaving .tools-sheet-panel,
+  :where(#sessions-panel).is-leaving .task-panel-shell {
+    animation: sheet-out var(--dur-step) var(--ease-in) forwards;
+  }
+
+  .tools-sheet.is-leaving .tools-sheet-backdrop,
+  :where(#sessions-panel).is-leaving .task-panel-backdrop {
+    animation: scrim-out var(--dur-step) var(--ease-in) forwards;
+  }
+}
+
+/* The Settings sheet fills a phone; from 768 px it is a floating panel. */
+@media (max-width: 767px) {
+  .settings-sheet-shell {
+    animation: sheet-in var(--dur-glide) var(--ease-out);
+  }
+
+  .settings-sheet-backdrop {
+    animation: scrim-in var(--dur-glide) var(--ease-out);
+  }
+
+  .settings-sheet.is-leaving .settings-sheet-shell {
+    animation: sheet-out var(--dur-step) var(--ease-in) forwards;
+  }
+
+  .settings-sheet.is-leaving .settings-sheet-backdrop {
+    animation: scrim-out var(--dur-step) var(--ease-in) forwards;
+  }
+}
+
+/* The compose sheet is docked to the bottom of touch layouts. */
+body.chrome-mobile .compose-sheet-panel {
+  animation: sheet-in var(--dur-glide) var(--ease-out);
+}
+
+body.chrome-mobile .compose-sheet-backdrop {
+  animation: scrim-in var(--dur-glide) var(--ease-out);
+}
+
+body.chrome-mobile .compose-sheet.is-leaving .compose-sheet-panel {
+  animation: sheet-out var(--dur-step) var(--ease-in) forwards;
+}
+
+body.chrome-mobile .compose-sheet.is-leaving .compose-sheet-backdrop {
+  animation: scrim-out var(--dur-step) var(--ease-in) forwards;
+}
+
+.tools-sheet[data-sheet-resumed] .tools-sheet-panel,
+.tools-sheet[data-sheet-resumed] .tools-sheet-backdrop,
+:where(#sessions-panel)[data-sheet-resumed] .task-panel-shell,
+:where(#sessions-panel)[data-sheet-resumed] .task-panel-backdrop,
+.settings-sheet[data-sheet-resumed] .settings-sheet-shell,
+.settings-sheet[data-sheet-resumed] .settings-sheet-backdrop,
+body.chrome-mobile .compose-sheet[data-sheet-resumed] .compose-sheet-panel,
+body.chrome-mobile .compose-sheet[data-sheet-resumed] .compose-sheet-backdrop {
+  animation: none;
+}
+
+.workspace-launcher[data-entering]:not([hidden]) {
+  animation: launcher-in var(--dur-step) var(--ease-out);
+}
+
+/* Reduced motion for what look slice 15 added here: nothing slides or fades,
+   and web/sheet-motion.js then finds no leave and hides a sheet at once. It
+   comes after the rules it stops; slice 16 replaces it with the one place
+   that handles reduced motion for every component. */
+@media (prefers-reduced-motion: reduce) {
+  .tools-sheet-panel,
+  .tools-sheet-backdrop,
+  .tools-sheet.is-leaving .tools-sheet-panel,
+  .tools-sheet.is-leaving .tools-sheet-backdrop,
+  :where(#sessions-panel) .task-panel-shell,
+  :where(#sessions-panel) .task-panel-backdrop,
+  :where(#sessions-panel).is-leaving .task-panel-shell,
+  :where(#sessions-panel).is-leaving .task-panel-backdrop,
+  .settings-sheet-shell,
+  .settings-sheet-backdrop,
+  .settings-sheet.is-leaving .settings-sheet-shell,
+  .settings-sheet.is-leaving .settings-sheet-backdrop,
+  body.chrome-mobile .compose-sheet-panel,
+  body.chrome-mobile .compose-sheet-backdrop,
+  body.chrome-mobile .compose-sheet.is-leaving .compose-sheet-panel,
+  body.chrome-mobile .compose-sheet.is-leaving .compose-sheet-backdrop,
+  .workspace-launcher[data-entering]:not([hidden]) {
+    animation: none;
+  }
+}
+/* ===== end PHONE SHEETS AND THE EMPTY WORKSPACE MOVE ===== */

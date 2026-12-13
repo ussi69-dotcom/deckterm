@@ -1286,3 +1286,140 @@ describe("nextButton (look slice 11)", () => {
     expect(block).toContain('nextBtn.setAttribute("aria-label", model.ariaLabel)');
   });
 });
+
+// --- Look slice 15: a row is marked once per real change of its state -------
+import {
+  rowStates,
+  changedRowIds,
+  nextStateChangeMark,
+  markChangedRows,
+  STATE_MARK_HOLD_MS,
+} from "./agent-overview";
+
+describe("state changes since the last render (look slice 15)", () => {
+  const sessions = () => [
+    agent("a", { agentStatus: "working" }),
+    agent("b", { agentStatus: "idle" }),
+    agent("c", { agentStatus: "blocked" }),
+  ];
+
+  test("each session's state by id; a plain shell has none", () => {
+    const states = rowStates([...sessions(), live({ id: "s", agentName: null, cwd: "/w/app" })], {});
+    expect([...states]).toEqual([
+      ["a", "working"],
+      ["b", "idle"],
+      ["c", "needs-you"],
+      ["s", ""],
+    ]);
+  });
+
+  test("the same sessions twice mark nothing", () => {
+    expect(changedRowIds(rowStates(sessions(), {}), rowStates(sessions(), {}))).toEqual([]);
+  });
+
+  test("the first render marks nothing", () => {
+    expect(changedRowIds(null, rowStates(sessions(), {}))).toEqual([]);
+  });
+
+  test("one changed state marks one row", () => {
+    const before = rowStates(sessions(), {});
+    const next = sessions();
+    next[0] = agent("a", { agentStatus: "blocked" });
+    expect(changedRowIds(before, rowStates(next, {}))).toEqual(["a"]);
+  });
+
+  test("a new session, a removed session and a reordered list mark nothing", () => {
+    const before = rowStates(sessions(), {});
+    const added = [...sessions(), agent("d", { agentStatus: "working" })];
+    expect(changedRowIds(before, rowStates(added, {}))).toEqual([]);
+    expect(changedRowIds(before, rowStates(sessions().slice(1), {}))).toEqual([]);
+    expect(changedRowIds(before, rowStates(sessions().reverse(), {}))).toEqual([]);
+  });
+
+  test("seeing a done session is a change; a row that loses its shape is not marked", () => {
+    const done = [agent("a", { agentStatus: "idle", attention: att("done", 5) })];
+    // Seen (seq 5): Done becomes Idle.
+    expect(changedRowIds(rowStates(done, {}), rowStates(done, { a: 5 }))).toEqual(["a"]);
+    // A plain shell that starts an agent gains a shape: marked.
+    const shell = [live({ id: "a", agentName: null, cwd: "/w/app" })];
+    const started = [agent("a", { agentStatus: "working" })];
+    expect(changedRowIds(rowStates(shell, {}), rowStates(started, {}))).toEqual(["a"]);
+    // The agent ends and the shell has no state again: nothing to move.
+    expect(changedRowIds(rowStates(started, {}), rowStates(shell, {}))).toEqual([]);
+  });
+
+  test("a tab's mark flips once per real change and stays otherwise", () => {
+    // First paint: no previous state.
+    expect(nextStateChangeMark(undefined, "working", "")).toBe("");
+    // The same state set again (every refresh): unchanged.
+    expect(nextStateChangeMark("working", "working", "")).toBe("");
+    expect(nextStateChangeMark("working", "working", "a")).toBe("a");
+    // A real change flips it.
+    expect(nextStateChangeMark("working", "needs-you", "")).toBe("a");
+    expect(nextStateChangeMark("needs-you", "idle", "a")).toBe("b");
+    expect(nextStateChangeMark("idle", "done", "b")).toBe("a");
+    // Offline is the connection (a replay after each attach blips through
+    // it): into or out of it is not marked.
+    expect(nextStateChangeMark("working", "offline", "a")).toBe("a");
+    expect(nextStateChangeMark("offline", "working", "a")).toBe("a");
+    // Losing the shape (a plain shell again) keeps the mark.
+    expect(nextStateChangeMark("idle", "", "a")).toBe("a");
+    // A shell that gains a shape is a change.
+    expect(nextStateChangeMark("", "working", "a")).toBe("b");
+  });
+
+  test("app.js marks rows only when an Agents list is rebuilt, never on its first paint, and tabs from the previous state", () => {
+    const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+    const render = app.slice(app.indexOf("  renderAgentsOverview() {"), app.indexOf("const counts = overview.summaryCounts("));
+    expect(render).toContain("overview.changedRowIds?.(this.agentsRowStates || null, rowStates)");
+    // A list not drawn in the previous render (hidden panel, new IDE view) paints fresh.
+    expect(render).toContain("!this.agentsRenderedHtml.has(el) || !drawnLastTime.has(el);");
+    expect(render).toContain("this.agentsLastTargets = new Set(targets);");
+    expect(render).toContain("if (!firstPaint) overview.markChangedRows?.(el, changedIds);");
+    // An unchanged list is still not touched.
+    expect(render.indexOf("=== html) continue;")).toBeLessThan(render.indexOf("markChangedRows"));
+    const tab = app.slice(app.indexOf("  applyWorkspaceTabState(tab) {"), app.indexOf("  getWorkspaceAttention("));
+    // Until the server's state of every pane has arrived and the tab is
+    // connected, the tab's state is being learnt: no previous state, no mark.
+    const prev = tab.indexOf("const previousState = wasKnown ? tab.dataset.state : undefined;");
+    expect(prev).toBeGreaterThan(-1);
+    expect(prev).toBeLessThan(tab.indexOf('tab.dataset.state = state || "";'));
+    expect(tab).toContain("terminal.telemetrySeen &&");
+    expect(tab).toContain("terminal.hasConnected &&");
+    expect(app).toContain("terminal.telemetrySeen = true;");
+    expect(tab).toContain("nextStateChangeMark?.(");
+  });
+});
+
+describe("a state mark lasts only as long as its motion (look slice 15)", () => {
+  test("a row's mark is taken away once its motion is over, so a list or tab shown again does not play it again", () => {
+    const timers = [];
+    const win = { setTimeout: (fn, ms) => timers.push({ fn, ms }) };
+    const row = (id) => {
+      const attrs = new Map([["data-agent-session-id", id]]);
+      return {
+        getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        removeAttribute: (k) => attrs.delete(k),
+        hasAttribute: (k) => attrs.has(k),
+      };
+    };
+    const rows = [row("a"), row("b")];
+    const container = { querySelectorAll: () => rows };
+    expect(markChangedRows(container, ["a"], { win })).toBe(1);
+    expect(rows[0].hasAttribute("data-state-changed")).toBe(true);
+    expect(rows[1].hasAttribute("data-state-changed")).toBe(false);
+    // One timer, longer than the longest state motion (--dur-glide, 240 ms).
+    expect(timers.length).toBe(1);
+    expect(timers[0].ms).toBe(STATE_MARK_HOLD_MS);
+    expect(STATE_MARK_HOLD_MS).toBeGreaterThan(240);
+    expect(STATE_MARK_HOLD_MS).toBeLessThanOrEqual(1000);
+    timers[0].fn();
+    expect(rows[0].hasAttribute("data-state-changed")).toBe(false);
+    // The tab's mark goes the same way after the same time.
+    const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+    const tab = app.slice(app.indexOf("  applyWorkspaceTabState(tab) {"), app.indexOf("  getWorkspaceAttention("));
+    expect(tab).toContain("STATE_MARK_HOLD_MS");
+    expect(tab).toContain("delete shape.dataset.stateChange;");
+  });
+});
