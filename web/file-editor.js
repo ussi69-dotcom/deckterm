@@ -95,6 +95,14 @@ function headOriginalFor(showResponse, isTracked) {
   return showResponse.content;
 }
 
+// The editor title is cut on the left (CSS direction: rtl, so the file name
+// stays in view). In right-to-left text a path's leading "/" would move to
+// the end ("dir/README.md/"), so the path goes in as one left-to-right
+// isolate (U+2066 ... U+2069): it reads as it is and is still cut on the left.
+function editorTitleText(path) {
+  return `\u2066${String(path || "")}\u2069`;
+}
+
 // Autosave setting values are the raw settings-schema strings ("off", "1000",
 // "5000") — this is the one place that turns that into a debounce interval.
 // Any other value (missing, unrecognized, non-numeric) is treated as "off" so
@@ -568,7 +576,9 @@ class FileEditor {
     this.current = { path: payload.path, mtimeMs: payload.mtimeMs };
     this.setDirty(false);
     this.setStatus("");
-    modal.querySelector(".file-editor-title").textContent = payload.path;
+    modal.querySelector(".file-editor-title").textContent = editorTitleText(
+      payload.path,
+    );
     modal.classList.remove("hidden");
     this.view.focus();
   }
@@ -1072,6 +1082,7 @@ const FileEditorModule = {
   isProbablyEditable,
   headOriginalFor,
   parseAutosaveMs,
+  editorTitleText,
   createAutosaveController,
   saveConflictChoices,
   saveConflictRequest,
@@ -1094,6 +1105,7 @@ if (typeof exports !== "undefined") {
   exports.isProbablyEditable = isProbablyEditable;
   exports.headOriginalFor = headOriginalFor;
   exports.parseAutosaveMs = parseAutosaveMs;
+  exports.editorTitleText = editorTitleText;
   exports.createAutosaveController = createAutosaveController;
   exports.saveConflictChoices = saveConflictChoices;
   exports.saveConflictRequest = saveConflictRequest;

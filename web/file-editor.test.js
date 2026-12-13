@@ -1,9 +1,11 @@
 import { test, expect } from "bun:test";
+import { readFileSync } from "node:fs";
 import {
   detectEditorLanguage,
   isProbablyEditable,
   parseAutosaveMs,
   createAutosaveController,
+  editorTitleText,
 } from "./file-editor";
 
 test("detectEditorLanguage maps common extensions", () => {
@@ -470,4 +472,22 @@ test("editorFailureText: the refusal, then the server's words, then the fallback
   expect(editorFailureText({ error: "Too many concurrent file transfers" }, 429, "Save failed")).toContain(
     "Wait a moment",
   );
+});
+
+// Phone walk finding 17: the title is cut on the left with direction: rtl,
+// which moved the path's leading "/" to the end. The path goes in as one
+// left-to-right isolate, so it reads as it is.
+test("editorTitleText keeps the path left-to-right inside the right-to-left title", () => {
+  expect(editorTitleText("/r/demo/README.md")).toBe("\u2066/r/demo/README.md\u2069");
+  expect(editorTitleText("")).toBe("\u2066\u2069");
+  expect(editorTitleText(null)).toBe("\u2066\u2069");
+});
+
+test("the editor modal sets its title through editorTitleText", () => {
+  const src = readFileSync(new URL("./file-editor.js", import.meta.url), "utf8");
+  expect(
+    src.includes(
+      'modal.querySelector(".file-editor-title").textContent = editorTitleText(',
+    ),
+  ).toBe(true);
 });
