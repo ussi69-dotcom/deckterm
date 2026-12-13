@@ -1395,11 +1395,11 @@ test("a non-zero exit and the progress line read the state tokens", () => {
   expect(resolve('.tab-progress[data-state="error"]::after', "background")).toBe("var(--error)");
 });
 
-test("the tab's state shape adds no motion; only Needs you keeps its ring until slice 14", () => {
+test("the tab's state shape adds no motion except the Needs you ring, which plays once", () => {
   const shapeHost = everyDeclaration(SHEETS["styles.css"]).filter((d) => /\.tab-attention/.test(d.selector));
   const moving = shapeHost.filter((d) => /^(transition|animation)/.test(d.prop));
   expect(moving.map((d) => [d.selector, d.value])).toEqual([
-    ['.tab[data-state="needs-you"] > .tab-attention', "tab-attention-ring 2s ease-out infinite"],
+    ['.tab[data-state="needs-you"] > .tab-attention', "tab-attention-ring var(--dur-glide) var(--ease-out)"],
     // Under reduced motion it stops (animation and transition: none).
     ['.tab[data-primary-signal="running"] .tab-signal-badge::before, .tab[data-state="needs-you"] > .tab-attention, .tab-progress::after', "none"],
     ['.tab[data-primary-signal="running"] .tab-signal-badge::before, .tab[data-state="needs-you"] > .tab-attention, .tab-progress::after', "none"],

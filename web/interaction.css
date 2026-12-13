@@ -71,10 +71,23 @@
   background: var(--surface-1);
   color: var(--text);
   box-shadow: var(--shadow-modal);
+  /* Enters like the other dialogs (look slice 14; the keyframes are in
+     styles.css). */
+  animation: overlay-in var(--dur-step) var(--ease-out);
 }
 
 .file-name-dialog::backdrop {
   background: var(--scrim);
+  animation: scrim-in var(--dur-step) var(--ease-out);
+}
+
+/* Reduced motion: the name dialog appears at once (look slice 14; slice 16
+   replaces this with the one place that handles reduced motion). */
+@media (prefers-reduced-motion: reduce) {
+  .file-name-dialog,
+  .file-name-dialog::backdrop {
+    animation: none;
+  }
 }
 
 .file-name-dialog form,

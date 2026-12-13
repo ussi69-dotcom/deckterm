@@ -729,6 +729,72 @@ The owner's four approved parts map onto this order: colours and type are slices
   the Help dialog at 200 percent, and the box files), and every picture hides the detail of a palette row that names a
   place (a session's folder, a file's folder).
 
+- **Slice 14, 13 December 2026.** Motion in CSS: nothing loops for ever, ordinary hover does not move, and what
+  moves reads the three duration tokens (`--dur-quick` 100 ms, `--dur-step` 160 ms, `--dur-glide` 240 ms) and
+  the curve tokens. Only `web/styles.css` and, for the name dialogs, `web/interaction.css` changed; no script.
+  **The four loops.** The working pulse is gone from the Running badge's dot and from the agent badge's dot (its
+  `prefers-reduced-motion: no-preference` block held only that pulse and went with it); the connecting and
+  reconnecting toolbar dot keeps the still Offline shape; progress with no percentage is a still faint bar across
+  the tab (`width: 100%`, `opacity: 0.6`, the old reduced-motion look); their keyframes (`tab-running-pulse`,
+  `tab-progress-indeterminate`, `pulse`) are deleted. A working session is still told apart from an idle one by
+  its shape (the half-filled ring against the empty ring, slice 10), as the recordings show. **Needs you rings
+  once**: `.tab[data-state="needs-you"] > .tab-attention` plays `tab-attention-ring` one time with
+  `--dur-glide` and `--ease-out` when the tab's state becomes Needs you; the endless declaration is gone. With the
+  operator's approval the one expected value in `web/design-tokens.test.js` that pinned the endless ring now pins
+  the once form, and that test is named "the tab's state shape adds no motion except the Needs you ring, which
+  plays once". Measured in the page (a probe listening for `animationstart`, not product code): over 10.5 s after
+  a session turned to Needs you, while a shell printed five lines a second, the ring started once; in that time the
+  page set that tab's state 8 times (48 times across the six tabs). It does not replay because
+  `applyWorkspaceTabState` keeps the tab element and sets the same class again within one task. **Hover.** All
+  nine `transition: all` rules lost their transition (`.btn`, `.btn-icon`, `.tab-close`, the pane close and
+  detach buttons, `.clipboard-close`, `.panel-refresh` and `.panel-close`, `.git-file-diff` and
+  `.git-file-stage`, `.app-panel-close`, and `.tab-dot`, which is not a hover rule but faded the group colour:
+  a state shows at once, on the operator's decision); the hover looks, including the 1 px lift of `.btn` and
+  `.btn-icon`, now change at once. **Press**: `.btn` and `.btn-icon` scale to 97 percent while pressed, with
+  the individual `scale` property and `transition: scale var(--dur-quick) var(--ease-move)`, so the hover lift (a
+  `transform`) never animates. **Focus**: every focus ring was already a 2 px `--focus` outline or ring, and no
+  transition reaches one any more (the pane buttons and the git file buttons transitioned theirs through `all`).
+  The seven focus rings drawn as a box shadow stay as they are and are not merged into one outline rule (the
+  operator's decision: that would change their look, not their motion). **Entering things** (`--dur-step`,
+  `--ease-out`; the backdrop fades in with `scrim-in`, the box fades in from 6 px below with `overlay-in`, the
+  palette drops in from 6 px above with `palette-in`; only the first frame is written, so each ends on its own
+  look): the modals and their backdrop (`.modal`, `.modal-content`), the command palette and its backdrop, the
+  Setup panel and the Tasks panel with their backdrops where they are overlays (a phone), the file-name dialogs and
+  their backdrop, and every movable window (`.surface-window`): the Setup panel, Tasks and Settings, which open as
+  windows on a desktop, and also Files, Git and the editor, a window restored when the page loads and a window shown
+  again after IDE mode; the operator chose all windows, because every window shares one construction. Inside a
+  window the Setup and Tasks panels do not enter again, and the Sessions sheet, which shares the task panel's
+  classes, is left to slice 15's sheet motion. An overlay still closes at once (leaving needs script, slice 15).
+  **Reduced motion.** One new `@media (prefers-reduced-motion: reduce)` block in `web/styles.css`, after the
+  rules it stops, names each of those entering selectors (`animation: none`) and the two button classes
+  (`transition: none`), and `web/interaction.css` has one for the name dialog and its backdrop; slice 16 replaces
+  both. The five reduced-motion blocks that were there before are unchanged; one of them still stops the ring.
+  **Retimed**: tile entry `--dur-step` `--ease-out` (was 0.2 s ease-out), the progress width `--dur-step`
+  `--ease-move` (was 0.3 s ease), the connecting chip `--dur-quick` `--ease-out`, still delayed 0.4 s with
+  `forwards`, so it still appears after 0.4 s. **Done here from the entries above that said "stays until slice
+  14"**: slice 10's ring, Running pulse and connecting pulse; slice 12's hover lift stays, now as a jump; slice 13's
+  toast entry, the window snap preview, the settings toggle and the app panel's slide stay for later slices. No
+  script waits for an animation or a transition: `web/*.js` has no `animationend`, `transitionend` or
+  `getAnimations`; the toasts remove themselves on a 160 ms timer after their own unchanged leave transition, and
+  `TILE_CONFIG.ANIMATION_MS` is never read. `web/styles-cascade.test.js` gained eleven cases: no `animation` in
+  either sheet loops, the three pulses and the indeterminate slide are gone, the ring plays once from one rule that
+  the reduced-motion block still stops, the connecting chip keeps its delayed `forwards` animation, no
+  `transition: all` is left and the eight hover rules have no transition, the tab dot has none, the press scale,
+  no transition on a focus ring, every retimed or new motion reads only the tokens, and under reduced motion every
+  new entry has no animation and the two buttons no transition. Recordings (the owner sees GIFs, before on the
+  left): D2 while a session changes to Needs you (also at a quarter of the speed), D6 (the Setup window) opening
+  and closing, D5 (the command palette) opening; they were made before the operator's decisions, which change
+  nothing they show.
+
+  **Follow-up, not in this slice.** 21 rules still fade a hover colour with durations written as numbers (0.1 to
+  0.2 s): `.tab`, `.tile`, `.toolbar-action-btn`, `.ek-btn`, `.clipboard-item`, `.item-copy`, the git
+  list items (`.git-file`, `.git-commit-item`, `.git-branch-item`, `.git-stash-item`, `.git-stash-action`),
+  `.git-commit .btn-primary`, `.fullscreen-exit`, the IDE activity and sidebar actions, `.settings-toggle`,
+  `.tools-sheet-layout-chip`, and four buttons that also lift 1 px over 0.2 s on hover: `.tools-sheet-edit-layout`,
+  `.tools-sheet-layout-toggle-btn` with `.tools-sheet-layout-action-btn`, `.tools-sheet-btn` and
+  `.mobile-action-btn`. A later change drops the four lifts' transitions and either drops the colour fades or
+  times them with `--dur-quick`.
+
 ## What needs the owner
 
 | Decision | Recommendation in the design | Blocks |

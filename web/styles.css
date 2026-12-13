@@ -178,7 +178,10 @@ body {
   font-size: var(--type-small-size);
   font-weight: 500;
   cursor: pointer;
-  transition: all 0.2s ease;
+  /* Look slice 14: hover changes at once (no hover motion); only a press
+     moves, by the scale property, so the hover lift's transform stays
+     instant. */
+  transition: scale var(--dur-quick) var(--ease-move);
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
 }
 
@@ -190,6 +193,7 @@ body {
 
 .btn:active {
   transform: translateY(0);
+  scale: 0.97;
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
 }
 
@@ -301,7 +305,8 @@ body {
   border-radius: 8px;
   color: var(--text-secondary);
   cursor: pointer;
-  transition: all 0.2s ease;
+  /* Like .btn: hover is instant, a press scales (look slice 14). */
+  transition: scale var(--dur-quick) var(--ease-move);
   flex-shrink: 0;
 }
 
@@ -310,6 +315,10 @@ body {
   border-color: var(--border-hover);
   color: var(--text-primary);
   transform: translateY(-1px);
+}
+
+.btn-icon:active {
+  scale: 0.97;
 }
 
 .btn-icon.active {
@@ -511,7 +520,6 @@ body {
   height: 8px;
   border-radius: 50%;
   flex-shrink: 0;
-  transition: all 0.2s;
   background: var(--accent-blue);
 }
 
@@ -686,17 +694,6 @@ body {
   height: 6px;
   border-radius: 50%;
   background: currentColor;
-  animation: tab-running-pulse 1.6s ease-in-out infinite;
-}
-
-@keyframes tab-running-pulse {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.3;
-  }
 }
 
 /* A command in the tab exited with a non-zero code: the tab's Error state
@@ -731,9 +728,12 @@ body {
   background: var(--needs);
 }
 
-/* Needs you keeps its endless ring until slice 14 makes it play once. */
+/* Needs you rings once (look slice 14, design 5.2) when the tab's state
+   becomes Needs you. It does not replay on the frequent re-renders: the tab
+   element is kept and applyWorkspaceTabState in web/app.js sets the same
+   state again within one task, so the animation never restarts. */
 .tab[data-state="needs-you"] > .tab-attention {
-  animation: tab-attention-ring 2s ease-out infinite;
+  animation: tab-attention-ring var(--dur-glide) var(--ease-out);
 }
 
 @keyframes tab-attention-ring {
@@ -773,7 +773,7 @@ body {
   inset: 0 auto 0 0;
   width: var(--tab-progress, 0%);
   background: var(--working);
-  transition: width 0.3s ease;
+  transition: width var(--dur-step) var(--ease-move);
 }
 
 .tab-progress[data-state="error"]::after {
@@ -784,18 +784,11 @@ body {
   background: var(--secondary);
 }
 
+/* Progress with no percentage: a still faint bar across the tab (look slice
+   14; it used to slide for ever). */
 .tab-progress[data-state="indeterminate"]::after {
-  width: 35%;
-  animation: tab-progress-indeterminate 1.4s ease-in-out infinite;
-}
-
-@keyframes tab-progress-indeterminate {
-  0% {
-    left: -35%;
-  }
-  100% {
-    left: 100%;
-  }
+  width: 100%;
+  opacity: 0.6;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -829,9 +822,9 @@ body {
   color: var(--text);
 }
 
-/* Agent badges carry the same leading dot as Running: it pulses only while
-   the agent works (screen status "working"; output flow when the server has
-   no screen status yet) and stays still while it waits or needs you. */
+/* Agent badges carry the same leading dot as Running. It stays still: what
+   the agent is doing is the tab's state shape (look slice 14 removed the
+   pulse it had while the agent worked). */
 .tab[data-primary-signal^="agent"] .tab-signal-badge {
   gap: 5px;
 }
@@ -844,13 +837,6 @@ body {
   border-radius: 50%;
   background: currentColor;
   opacity: 0.85;
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .tab[data-primary-signal^="agent"][data-agent-working="true"]
-    .tab-signal-badge::before {
-    animation: tab-running-pulse 1.6s ease-in-out infinite;
-  }
 }
 
 /* Open ports and a worktree are facts about the folder, not states: the
@@ -957,7 +943,6 @@ body {
   cursor: pointer;
   line-height: 1;
   opacity: 0.6;
-  transition: all 0.15s;
 }
 
 .tab-close:hover {
@@ -1522,7 +1507,6 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: all 0.15s;
 }
 
 .tile-detach-btn {
@@ -2616,6 +2600,18 @@ body.touch-input-mode .xterm .composition-view.active {
   pointer-events: auto;
 }
 
+/* The Tasks panel enters like the other overlays (look slice 14): its
+   backdrop fades in, the panel fades in from 6 px below. Not the Sessions
+   sheet, which shares these classes (a phone sheet's slide is slice 15).
+   :where() keeps the weight of one class, so the window rules below win. */
+:where(#task-panel) .task-panel-backdrop {
+  animation: scrim-in var(--dur-step) var(--ease-out);
+}
+
+:where(#task-panel) .task-panel-shell {
+  animation: overlay-in var(--dur-step) var(--ease-out);
+}
+
 #sessions-panel .task-panel-backdrop {
   inset: 0;
 }
@@ -3175,6 +3171,7 @@ body.touch-input-mode .xterm .composition-view.active {
   inset: var(--toolbar-overlay-offset) 0 0 0;
   background: var(--scrim);
   pointer-events: auto;
+  animation: scrim-in var(--dur-step) var(--ease-out);
 }
 
 .setup-panel-shell {
@@ -3193,6 +3190,7 @@ body.touch-input-mode .xterm .composition-view.active {
   background: var(--surface-1);
   box-shadow: var(--shadow-modal);
   pointer-events: auto;
+  animation: overlay-in var(--dur-step) var(--ease-out);
 }
 
 .setup-panel-header,
@@ -3925,21 +3923,11 @@ body.touch-input-mode .xterm .composition-view.active {
   opacity: 0.6;
 }
 
-/* The pulse is one of the loops slice 14 removes. */
+/* Connecting and reconnecting: the Offline shape, still (look slice 14
+   removed the pulse). */
 .status-dot.connecting,
 .status-dot.reconnecting {
   color: var(--offline);
-  animation: pulse 1s infinite;
-}
-
-@keyframes pulse {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.4;
-  }
 }
 
 /* A tab whose terminal is reconnecting or disconnected (the .reconnecting
@@ -4438,6 +4426,7 @@ body.fullscreen .needs-you-anchor {
   padding: clamp(var(--space-6), 8vh, 80px) var(--space-4) var(--space-6);
   background: var(--scrim);
   backdrop-filter: blur(6px);
+  animation: scrim-in var(--dur-step) var(--ease-out);
 }
 
 .command-palette.hidden {
@@ -4457,6 +4446,8 @@ body.fullscreen .needs-you-anchor {
   box-shadow:
     var(--shadow-modal),
     0 0 0 1px var(--surface-2) inset;
+  /* The palette drops in from 6 px above (look slice 14, design 5.2). */
+  animation: palette-in var(--dur-step) var(--ease-out);
 }
 
 .command-palette-header {
@@ -4778,6 +4769,7 @@ body.fullscreen .needs-you-anchor {
   justify-content: center;
   z-index: 1000;
   backdrop-filter: blur(4px);
+  animation: scrim-in var(--dur-step) var(--ease-out);
 }
 
 .modal.hidden {
@@ -4794,6 +4786,7 @@ body.fullscreen .needs-you-anchor {
   display: flex;
   flex-direction: column;
   box-shadow: var(--shadow-modal);
+  animation: overlay-in var(--dur-step) var(--ease-out);
 }
 
 .modal-large {
@@ -6073,7 +6066,32 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
 }
 
 .tile {
-  animation: tile-enter 0.2s ease-out;
+  animation: tile-enter var(--dur-step) var(--ease-out);
+}
+
+/* Overlays enter once, when they are shown (look slice 14, design 5.2): the
+   backdrop fades in (scrim-in) and the dialog, panel or window fades in from
+   6 px below (overlay-in); the command palette drops in from 6 px above
+   (palette-in). Only the start is written, so each ends on its own look. An
+   overlay still closes at once: a leaving motion needs script (slice 15). */
+@keyframes scrim-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes overlay-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+@keyframes palette-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
 }
 
 @media (pointer: coarse) {
@@ -6138,7 +6156,6 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
   align-items: center;
   justify-content: center;
   border-radius: 4px;
-  transition: all 0.2s;
 }
 
 .clipboard-close:hover {
@@ -6814,7 +6831,6 @@ body.chrome-mobile .compose-sheet-history-item {
   cursor: pointer;
   padding: 4px 8px;
   border-radius: 4px;
-  transition: all 0.2s;
 }
 
 .panel-refresh:hover,
@@ -6895,7 +6911,6 @@ body.chrome-mobile .compose-sheet-history-item {
   color: var(--text-secondary);
   font-size: var(--type-micro-size);
   cursor: pointer;
-  transition: all 0.2s;
 }
 
 .git-file-diff:hover,
@@ -7079,7 +7094,6 @@ body.chrome-mobile .compose-sheet-history-item {
   align-items: center;
   justify-content: center;
   border-radius: 4px;
-  transition: all 0.2s;
 }
 
 .app-panel-close:hover {
@@ -9197,6 +9211,9 @@ body.chrome-mobile .toolbar-brand {
   overflow: hidden;
   min-width: 280px;
   min-height: 200px;
+  /* A window enters like a dialog: on a desktop the Setup panel, Tasks and
+     Settings open as windows (look slice 14). */
+  animation: overlay-in var(--dur-step) var(--ease-out);
 }
 
 .surface-window.hidden {
@@ -9206,6 +9223,30 @@ body.chrome-mobile .toolbar-brand {
 .surface-window.active {
   border-color: var(--border-hover);
   box-shadow: var(--shadow-modal);
+}
+
+/* Reduced motion for what look slice 14 added: the entries of the dialogs,
+   the command palette, the Setup and Tasks panels and the windows, and the
+   press of the buttons (the name dialogs have their own rule in
+   web/interaction.css). It comes after the rules it stops. Slice 16 replaces
+   it with the one place that handles reduced motion for every component. */
+@media (prefers-reduced-motion: reduce) {
+  .modal,
+  .modal-content,
+  .command-palette,
+  .command-palette-panel,
+  .setup-panel-backdrop,
+  .setup-panel-shell,
+  :where(#task-panel) .task-panel-backdrop,
+  :where(#task-panel) .task-panel-shell,
+  .surface-window {
+    animation: none;
+  }
+
+  .btn,
+  .btn-icon {
+    transition: none;
+  }
 }
 
 .surface-window-titlebar {
@@ -9444,6 +9485,7 @@ body.chrome-mobile .toolbar-brand {
   border: none;
   border-radius: 0;
   box-shadow: none;
+  animation: none;
 }
 
 /* Inside a window the titlebar already says "Tasks" and carries the close
@@ -9497,6 +9539,7 @@ body.chrome-mobile .toolbar-brand {
   border: none;
   border-radius: 0;
   box-shadow: none;
+  animation: none;
 }
 
 .surface-window-body > .setup-panel .setup-panel-header {
@@ -12507,7 +12550,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   line-height: 16px;
   pointer-events: none;
   opacity: 0;
-  animation: tile-connecting-chip-in 0.15s ease-out 0.4s forwards;
+  animation: tile-connecting-chip-in var(--dur-quick) var(--ease-out) 0.4s forwards;
 }
 
 .tile[data-connection-status="reconnecting"]::after {
