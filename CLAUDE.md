@@ -44,6 +44,7 @@ cd tests && PW_BASE_URL=http://localhost:4174 npx playwright test some.spec.ts
 - `server.ts` — **~13k lines, the entire HTTP/WS surface.** Seams: `createWebApp()` (Hono routes), `startWebServer()` (`Bun.serve` + WS handlers), `reconcileSessionsOnStartup()`. All terminal/file/git/task/onboarding routes live here.
 - `task-runner.ts` — supervised Codex/Claude task workspaces (worker/judge terminals, checks, optional git worktrees). Every status change goes through the table in `task-status.ts`.
 - `telemetry.ts` — agent output-phase classification, tmux state, shell-integration parsing, worktree detection (powers agent badges).
+- `agent-status.ts` + `program-status.ts` — the agent status (working / blocked / idle): the agent's own OSC 7501 report is the main source (Codex only, from the pipe log; never answer the probe, never feed the agent-done gate), the screen rules (`agent-screen-rules.ts`) the fallback, and a screen-rule "blocked" always wins (design `docs/plans/2026-12-12-agent-reported-status-design.md`).
 - `onboarding-doctor.ts` — Setup wizard: profiles, health checks, `applyOnboardingRemediation()`.
 - Helpers with co-located `*.test.ts`: `cloudflare-access-guards.ts`, `terminal-capabilities.ts`, `tmux-*.ts`.
 

@@ -92,6 +92,15 @@
     idle: "Idle",
   });
   const AGENT_STATUSES = new Set(["working", "blocked", "idle"]);
+  // A status the agent reported itself (OSC 7501, agentStatusRule "osc7501",
+  // docs/plans/2026-12-12-agent-reported-status-design.md): plain words, never
+  // the agent's own text. Closed sets: anything else is not shown.
+  const REPORT_RULE = "osc7501";
+  const REPORTED_KIND_WORDS = Object.freeze({
+    permission: "asks for permission",
+    question: "asks a question",
+    auth: "asks you to sign in",
+  });
   const ATTENTION_KINDS = new Set(["needs-input", "done", "error", "info"]);
 
   const PANEL_MIN_WIDTH = 180;
@@ -542,6 +551,18 @@
     return `Resume ${resume.agent}${where}${joiner}${what}`;
   }
 
+  function reportedWords(session) {
+    const reported = session.agentStatusReported;
+    if (reported === "error") return "the agent reported an error";
+    if (reported === "done") return "reported by the agent (finished)";
+    const kind =
+      reported === "blocked" &&
+      Object.hasOwn(REPORTED_KIND_WORDS, session.agentStatusKind)
+        ? REPORTED_KIND_WORDS[session.agentStatusKind]
+        : null;
+    return kind ? `reported by the agent (${kind})` : "reported by the agent";
+  }
+
   // Row tooltip: "Needs your answer · rule live_blocked_form
   // (claude@2026.10.11.1)". Without a screen-rule status it names the tier and
   // where it came from. Never screen text.
@@ -559,6 +580,15 @@
     const status = session?.agentStatus;
     if (hasAgent(session) && AGENT_STATUSES.has(status)) {
       const word = STATUS_WORDS[status];
+      const done =
+        status === "idle" && tier === TIER_DONE
+          ? "Done, not seen yet · "
+          : status === "idle" && tier === TIER_ERROR
+            ? "Reported an error, not seen yet · "
+            : "";
+      if (session.agentStatusRule === REPORT_RULE) {
+        return `${done}${word} · ${reportedWords(session)}`;
+      }
       const rule =
         typeof session.agentStatusRule === "string" && session.agentStatusRule
           ? ` · rule ${session.agentStatusRule}`
@@ -569,12 +599,6 @@
         session.agentRulesVersion
           ? ` (${session.agentRulesVersion})`
           : "";
-      const done =
-        status === "idle" && tier === TIER_DONE
-          ? "Done, not seen yet · "
-          : status === "idle" && tier === TIER_ERROR
-            ? "Reported an error, not seen yet · "
-            : "";
       return `${done}${word}${rule}${version}`;
     }
     const resolvedTier = Number.isInteger(tier) ? tier : statusTier(session);

@@ -245,15 +245,22 @@ import {
   type AgentScreenDeps,
 } from "./agent-screen-runner";
 import {
+  applyAgentStatusReport,
   createAgentsChangedCoalescer,
   markBlockedEpisodePushed,
   selectAgentsChangedSockets,
+  serializeAgentStatusRecord,
   shouldSendNotificationInputPush,
   socketWantsAgentsFrames,
   syncAgentStatusAgent,
   type AgentStatusEffect,
   type AgentStatusRecord,
 } from "./agent-status";
+import {
+  createProgramStatusParseState,
+  parseProgramStatusReports,
+  type ProgramStatusParseState,
+} from "./program-status";
 import { isCloudflareAudienceAllowed } from "./cloudflare-access-guards";
 import {
   applyOnboardingProfile,
@@ -679,6 +686,9 @@ type Terminal = {
   // sanitized, capped at 256 characters, cleared when the agent changes.
   agentOscTitle: string;
   oscTitleParse: OscTitleParseState;
+  // Carry of the OSC 7501 parser (the agent's own status report, same raw
+  // source as the title): untrusted, it only feeds agentStatusRecord.
+  programStatusParse: ProgramStatusParseState;
   // Latest OSC 9;4 payload rebuilt as `4;<state>[;<percent>]` for the
   // osc_progress screen-rule region; cleared when the agent changes.
   agentOscProgress: string;
@@ -1443,6 +1453,7 @@ function processTerminalNotifications(
   const expectedSource = term.tmuxPipePath ? "pipe" : "live";
   if (source !== expectedSource) return;
   processTerminalTitle(term, chunk);
+  processTerminalStatusReports(term, chunk);
   const parsed = parseTerminalNotifications(chunk, term.notificationParse);
   term.notificationParse = parsed.state;
   if (parsed.events.length === 0) return;
@@ -1486,11 +1497,13 @@ function onTerminalAgentChanged(term: Terminal) {
 }
 
 // New agent: reset and start the 3 s grace. No agent: clear, raise nothing.
+// An OSC 7501 report read just before the agent was named applies now.
 function syncAgentStatusRecord(term: Terminal) {
   const step = syncAgentStatusAgent(
     term.agentStatusRecord,
     term.agentName,
     Date.now(),
+    { lastInputPushAt: term.lastInputPushAt ?? null },
   );
   term.agentStatusRecord = step.record;
   if (term.agentStatusRecheckTimer) {
@@ -1498,6 +1511,29 @@ function syncAgentStatusRecord(term: Terminal) {
     term.agentStatusRecheckTimer = null;
   }
   runAgentStatusEffects(term, step.effects);
+}
+
+// OSC 7501, the agent's own status report (program-status.ts, design
+// docs/plans/2026-12-12-agent-reported-status-design.md). Untrusted output:
+// it changes the status badge and may raise the attention and the push a
+// screen rule could raise (runAgentStatusEffects), nothing else. It never
+// types, resumes or ends anything, and never reaches the agent-done gate. The
+// probe "ESC ] 7501 ; ?" is never answered.
+function processTerminalStatusReports(term: Terminal, chunk: string) {
+  const parsed = parseProgramStatusReports(chunk, term.programStatusParse);
+  term.programStatusParse = parsed.state;
+  if (parsed.reports.length === 0) return;
+  if (term.agentStatusRecord.agentName !== term.agentName) {
+    syncAgentStatusRecord(term);
+  }
+  for (const report of parsed.reports) {
+    const step = applyAgentStatusReport(term.agentStatusRecord, report, {
+      now: Date.now(),
+      lastInputPushAt: term.lastInputPushAt ?? null,
+    });
+    term.agentStatusRecord = step.record;
+    runAgentStatusEffects(term, step.effects);
+  }
 }
 
 // The latest OSC 0/2 title, input of the osc_title screen-rule region. (S1a
@@ -3005,6 +3041,7 @@ type TmuxPipeResume = {
   shellIntegrationCarry: string;
   notificationParse: TerminalNotificationParseState;
   oscTitleParse: OscTitleParseState;
+  programStatusParse: ProgramStatusParseState;
   agentOscTitle: string;
   // S1: the screen-rule record (blocked episode, whether it pushed), the
   // attention it raised and the last pushes survive a re-attach of the same
@@ -3025,6 +3062,7 @@ function rememberTmuxPipeResume(term: Terminal) {
     shellIntegrationCarry: term.shellIntegrationCarry,
     notificationParse: term.notificationParse,
     oscTitleParse: term.oscTitleParse,
+    programStatusParse: term.programStatusParse,
     agentOscTitle: term.agentOscTitle,
     agentStatusRecord: term.agentStatusRecord,
     attention: term.attention,
@@ -7625,16 +7663,6 @@ function supportsLinkedView(term: Terminal): boolean {
   });
 }
 
-function serializeAgentStatus(record: AgentStatusRecord) {
-  const committed = record.agentName !== null && record.status !== null;
-  return {
-    agentStatus: committed ? record.status : null,
-    agentStatusRule: committed ? record.rule : null,
-    agentStatusChangedAt: committed ? record.changedAt : null,
-    agentRulesVersion: committed ? record.rulesVersion : null,
-  };
-}
-
 function serializeTerminal(term: Terminal, requestingClientId?: string | null) {
   const socketStats = getTerminalSocketStats(term, requestingClientId);
   return {
@@ -7648,7 +7676,7 @@ function serializeTerminal(term: Terminal, requestingClientId?: string | null) {
     agentName: term.agentName,
     agentState: term.agentState,
     agentTurnCompletedAt: term.agentTurnCompletedAt,
-    ...serializeAgentStatus(term.agentStatusRecord),
+    ...serializeAgentStatusRecord(term.agentStatusRecord),
     attachedOperator: term.attachedOperator ?? null,
     recentTools: term.recentTools,
     attention: term.attention.attention,
@@ -7820,6 +7848,8 @@ function serializeRecordedTerminalSession(
     agentStatusRule: null,
     agentStatusChangedAt: null,
     agentRulesVersion: null,
+    agentStatusReported: null,
+    agentStatusKind: null,
     backendMode: getBackendMode(),
     supportsLinkedView: Boolean(TMUX_BACKEND && sharedSessionKey),
     sharedSessionKey,
@@ -8932,12 +8962,14 @@ async function readTmuxPipeDeltaOnce(term: Terminal): Promise<string> {
   // log's freed part), so this chunk does not continue the last one. Every
   // partial escape carried from the pipe is dropped, so none is completed by
   // unrelated bytes: the shell-marker carry, the notification parser's carry
-  // and pending kitty notification, and the window-title carry. Parsed state
-  // (running, agent) is not a carry and stays as it was.
+  // and pending kitty notification, the window-title carry and the OSC 7501
+  // carry. Parsed state (running, agent, the reports in force) is not a carry
+  // and stays as it was.
   if (delta.skipped) {
     term.shellIntegrationCarry = "";
     term.notificationParse = createTerminalNotificationParseState();
     term.oscTitleParse = createOscTitleParseState();
+    term.programStatusParse = createProgramStatusParseState();
   }
   return delta.chunk;
 }
@@ -10058,6 +10090,8 @@ async function createManagedTerminal({
     lastCompletionPushAt: agentResume.lastCompletionPushAt,
     agentOscTitle: resumePipe?.agentOscTitle ?? "",
     oscTitleParse: resumePipe?.oscTitleParse ?? createOscTitleParseState(),
+    programStatusParse:
+      resumePipe?.programStatusParse ?? createProgramStatusParseState(),
     agentOscProgress:
       agentResume.sameAgent && resumePipe ? resumePipe.agentOscProgress : "",
     agentStatusRecord: agentResume.agentStatusRecord,

@@ -16,7 +16,14 @@ import {
   syncAgentStatusAgent,
   type AgentStatusEffect,
   type AgentStatusRecord,
+  AGENT_EARLY_REPORT_MS,
+  AGENT_REPORT_APPS,
+  AGENT_REPORT_RECORDS_MAX,
+  AGENT_REPORT_RULE,
+  applyAgentStatusReport,
+  serializeAgentStatusRecord,
 } from "./agent-status";
+import type { ProgramStatusReport } from "./program-status";
 
 function result(
   state: ScreenRuleResult["state"],
@@ -429,5 +436,431 @@ describe("agents_changed frames", () => {
     clock = 1_200;
     coalescer.notify("a");
     expect(sent.at(-1)).toEqual(["a", 1_200]);
+  });
+});
+
+
+// ---------------------------------------------------------------------------
+// OSC 7501: the agent's own report (design
+// docs/plans/2026-12-12-agent-reported-status-design.md).
+// ---------------------------------------------------------------------------
+
+function report(
+  state: ProgramStatusReport["state"],
+  extra: Partial<ProgramStatusReport> = {},
+): ProgramStatusReport {
+  return {
+    state,
+    id: "",
+    app: state === "clear" ? null : "codex",
+    kind: null,
+    ...extra,
+  };
+}
+
+/** A Codex record started at t=0 (the screen grace runs until 3 s). */
+function codex(): AgentStatusRecord {
+  return syncAgentStatusAgent(createAgentStatusRecord(), "codex", 0).record;
+}
+
+function reportAt(
+  record: AgentStatusRecord,
+  value: ProgramStatusReport,
+  now: number,
+  lastInputPushAt: number | null = null,
+) {
+  return applyAgentStatusReport(record, value, { now, lastInputPushAt });
+}
+
+describe("OSC 7501 report", () => {
+  test("the closed list of reporting agents and their app names", () => {
+    expect(AGENT_REPORT_APPS).toEqual({ codex: "codex" });
+    expect(AGENT_REPORT_RULE).toBe("osc7501");
+  });
+
+  test("a report wins over the screen rule and commits at once", () => {
+    const working = apply(codex(), WORKING, 3_000).record;
+    expect(working.rule).toBe("live_turn_working");
+    const step = reportAt(working, report("idle"), 4_000);
+    expect(step.record.status).toBe("idle");
+    expect(step.record.rule).toBe("osc7501");
+    expect(types(step.effects)).toEqual(["nudge", "raise:done"]);
+    expect(step.effects).toContainEqual({
+      type: "raise",
+      kind: "done",
+      source: "screen",
+      rule: "osc7501",
+    });
+  });
+
+  test("after a report the screen's working and idle are ignored", () => {
+    let record = reportAt(codex(), report("working"), 500).record;
+    for (const [evaluation, at] of [
+      [VISIBLE_IDLE, 3_000],
+      [NO_MATCH, 4_000],
+      [NO_MATCH, 5_000],
+    ] as const) {
+      const step = apply(record, evaluation, at);
+      expect(step.effects).toEqual([]);
+      record = step.record;
+      expect(record.status).toBe("working");
+      expect(record.rule).toBe("osc7501");
+      expect(record.hold).toBe(null);
+    }
+    const idle = reportAt(codex(), report("idle"), 500).record;
+    const stillIdle = apply(idle, WORKING, 3_000);
+    expect(stillIdle.record.status).toBe("idle");
+    expect(stillIdle.effects).toEqual([]);
+  });
+
+  test("before any report everything is as before", () => {
+    const record = apply(codex(), WORKING, 3_000).record;
+    const held = apply(record, NO_MATCH, 5_000);
+    expect(types(held.effects)).toEqual(["recheck"]);
+    expect(held.record.status).toBe("working");
+  });
+
+  test("a new agent, or none, resets the reports and the screen rules decide again", () => {
+    const reported = reportAt(codex(), report("working"), 500).record;
+    const gone = syncAgentStatusAgent(reported, null, 1_000).record;
+    expect(gone).toEqual(createAgentStatusRecord());
+    const again = syncAgentStatusAgent(gone, "codex", 2_000).record;
+    expect(again.reports).toEqual([]);
+    const step = apply(again, VISIBLE_IDLE, 5_000);
+    expect(step.record.status).toBe("idle");
+    expect(step.record.rule).toBe("live_prompt_box");
+    const other = syncAgentStatusAgent(reported, "claude", 1_000).record;
+    expect(other.reports).toEqual([]);
+    expect(other.status).toBe(null);
+  });
+
+  test("a report whose app is not the running agent's is dropped", () => {
+    const record = codex();
+    for (const app of ["other", "Codex", null]) {
+      const step = reportAt(record, report("blocked", { app }), 500);
+      expect(step.record).toBe(record);
+      expect(step.effects).toEqual([]);
+    }
+  });
+
+  test("app=claude is dropped even while Claude runs", () => {
+    const record = started();
+    const step = reportAt(record, report("blocked", { app: "claude" }), 4_000);
+    expect(step.record).toBe(record);
+    expect(step.effects).toEqual([]);
+  });
+
+  test("a record without app takes the app of its nearest ancestor", () => {
+    let record = reportAt(codex(), report("working"), 500).record;
+    const child = reportAt(record, report("blocked", { id: "tool/run", app: null }), 600);
+    expect(child.record.status).toBe("blocked");
+    record = codex();
+    const orphan = reportAt(record, report("blocked", { id: "tool/run", app: null }), 600);
+    expect(orphan.record).toBe(record);
+  });
+
+  test("hold and grace do not delay a report", () => {
+    // Inside the 3 s start grace.
+    const blocked = reportAt(codex(), report("blocked"), 200);
+    expect(blocked.record.status).toBe("blocked");
+    expect(types(blocked.effects)).toEqual(["nudge", "raise:needs-input", "push:input"]);
+    // working -> idle without the 700 ms re-check.
+    const working = reportAt(codex(), report("working"), 300).record;
+    const idle = reportAt(working, report("idle"), 400);
+    expect(idle.record.status).toBe("idle");
+    expect(types(idle.effects)).not.toContain("recheck");
+    // A pending screen hold is dropped by a report.
+    const screenWorking = apply(codex(), WORKING, 3_000).record;
+    const held = apply(screenWorking, NO_MATCH, 5_000).record;
+    expect(held.hold).not.toBe(null);
+    expect(reportAt(held, report("working"), 5_100).record.hold).toBe(null);
+  });
+
+  test("done after 20 s of work pushes once; after 5 s it raises done without a push", () => {
+    const long = reportAt(codex(), report("working"), 1_000).record;
+    const done = reportAt(long, report("done"), 21_000);
+    expect(types(done.effects)).toEqual(["nudge", "raise:done", "push:agent"]);
+    expect(done.record.status).toBe("idle");
+    expect(done.record.reportedState).toBe("done");
+    const short = reportAt(codex(), report("working"), 1_000).record;
+    expect(types(reportAt(short, report("done"), 6_000).effects)).toEqual([
+      "nudge",
+      "raise:done",
+    ]);
+    expect(AGENT_DONE_PUSH_MIN_WORK_MS).toBe(15_000);
+  });
+
+  test("error shows as idle and keeps the reported state", () => {
+    const working = reportAt(codex(), report("working"), 1_000).record;
+    const step = reportAt(working, report("error"), 2_000);
+    expect(step.record.status).toBe("idle");
+    expect(step.record.reportedState).toBe("error");
+    expect(types(step.effects)).toEqual(["nudge", "raise:done"]);
+  });
+
+  test("the blocked kind is kept", () => {
+    const step = reportAt(codex(), report("blocked", { kind: "permission" }), 500);
+    expect(step.record.reportedKind).toBe("permission");
+    const working = reportAt(step.record, report("working"), 600);
+    expect(working.record.reportedKind).toBe(null);
+  });
+});
+
+describe("OSC 7501 report: needs you is never silenced", () => {
+  test("a working report, then a screen that matches a blocked rule: blocked, effects once", () => {
+    const working = reportAt(codex(), report("working"), 500).record;
+    const blocked = apply(working, BLOCKED, 3_000);
+    expect(blocked.record.status).toBe("blocked");
+    expect(blocked.record.rule).toBe("live_blocked_form");
+    expect(types(blocked.effects)).toEqual(["nudge", "raise:needs-input", "push:input"]);
+    // The screen still shows it: nothing more.
+    const again = apply(blocked.record, BLOCKED, 5_000);
+    expect(again.effects).toEqual([]);
+    // A later report saying working does not hide the prompt.
+    const forged = reportAt(again.record, report("working"), 6_000);
+    expect(forged.record.status).toBe("blocked");
+    expect(forged.effects).toEqual([]);
+    expect(shouldSendNotificationInputPush(forged.record)).toBe(false);
+    // The screen's next verdict that is not blocked ends it.
+    const answered = apply(forged.record, WORKING, 7_000);
+    expect(answered.record.status).toBe("working");
+    expect(answered.record.rule).toBe("osc7501");
+    expect(types(answered.effects)).toEqual(["nudge"]);
+  });
+
+  test("a screen blocked under a reported idle ends as the usual blocked -> idle", () => {
+    const idle = reportAt(codex(), report("idle"), 500).record;
+    const blocked = apply(idle, BLOCKED, 3_000).record;
+    expect(blocked.status).toBe("blocked");
+    const over = apply(blocked, NO_MATCH, 4_000);
+    expect(over.record.status).toBe("idle");
+    expect(over.effects).toContainEqual({
+      type: "raise",
+      kind: "done",
+      source: "screen",
+      rule: "osc7501",
+      resolvesBlocked: true,
+    });
+  });
+
+  test("a skip or unknown screen keeps a screen blocked", () => {
+    const working = reportAt(codex(), report("working"), 500).record;
+    const blocked = apply(working, BLOCKED, 3_000).record;
+    const skipped = apply(blocked, SKIP, 4_000);
+    expect(skipped.record.status).toBe("blocked");
+    expect(skipped.effects).toEqual([]);
+  });
+
+  test("a screen blocked from before the first report stays blocked", () => {
+    const blocked = apply(codex(), BLOCKED, 3_000).record;
+    const step = reportAt(blocked, report("working"), 4_000);
+    expect(step.record.status).toBe("blocked");
+    expect(step.effects).toEqual([]);
+  });
+
+  test("blocked report, then the agent's own notification: one push", () => {
+    const working = reportAt(codex(), report("working"), 500).record;
+    const blocked = reportAt(working, report("blocked", { kind: "permission" }), 5_000);
+    expect(types(blocked.effects)).toEqual(["nudge", "raise:needs-input", "push:input"]);
+    expect(shouldSendNotificationInputPush(blocked.record)).toBe(false);
+  });
+
+  test("the agent's own notification, then a blocked report: one push", () => {
+    const working = reportAt(codex(), report("working"), 500).record;
+    // The notification pushed at 5 000 (server: lastInputPushAt).
+    const blocked = reportAt(working, report("blocked"), 5_200, 5_000);
+    expect(types(blocked.effects)).toEqual(["nudge", "raise:needs-input"]);
+    expect(blocked.record.blockedEpisode?.pushed).toBe(true);
+  });
+});
+
+describe("OSC 7501 report: records and clear", () => {
+  test("the newest record in force decides", () => {
+    let record = reportAt(codex(), report("blocked", { id: "x" }), 500).record;
+    expect(record.status).toBe("blocked");
+    record = reportAt(record, report("working"), 600).record;
+    expect(record.status).toBe("working");
+    record = reportAt(record, report("idle"), 700).record;
+    expect(record.status).toBe("idle");
+    // Removing the newest hands back to the next newest.
+    record = reportAt(record, report("clear", { id: "" }), 800).record;
+    expect(record.reports).toEqual([]);
+  });
+
+  test("clear with an id removes that record and the ones below it", () => {
+    let record = reportAt(codex(), report("working"), 500).record;
+    record = reportAt(record, report("blocked", { id: "a" }), 600).record;
+    record = reportAt(record, report("blocked", { id: "a/b" }), 700).record;
+    record = reportAt(record, report("blocked", { id: "ab" }), 800).record;
+    const step = reportAt(record, report("clear", { id: "a" }), 900);
+    expect(step.record.reports.map((r) => r.id)).toEqual(["", "ab"]);
+    expect(step.record.status).toBe("blocked");
+    const rest = reportAt(step.record, report("clear", { id: "ab" }), 1_000);
+    expect(rest.record.status).toBe("working");
+  });
+
+  test("a clear that leaves nothing changes no status; the screen rules decide next", () => {
+    const blocked = reportAt(
+      codex(),
+      report("blocked", { id: "startup/update", kind: "question" }),
+      500,
+    ).record;
+    const cleared = reportAt(blocked, report("clear", { id: "startup/update" }), 1_000);
+    expect(cleared.record.reports).toEqual([]);
+    expect(cleared.record.status).toBe("blocked");
+    expect(cleared.effects).toEqual([]);
+    const screen = apply(cleared.record, VISIBLE_IDLE, 3_000);
+    expect(screen.record.status).toBe("idle");
+    expect(screen.record.rule).toBe("live_prompt_box");
+    expect(screen.record.reportedState).toBe(null);
+  });
+
+  test("a clear can only take reports away: from any app, never a status of its own", () => {
+    const none = codex();
+    expect(reportAt(none, report("clear"), 500).record).toBe(none);
+    const working = reportAt(codex(), report("working"), 500).record;
+    const bare = reportAt(working, report("clear", { app: "other" }), 600);
+    expect(bare.record.reports).toEqual([]);
+    expect(bare.record.status).toBe("working");
+    expect(bare.effects).toEqual([]);
+  });
+
+  test("at most 64 records are kept, the oldest goes first", () => {
+    let record = codex();
+    for (let i = 0; i < 70; i++) {
+      record = reportAt(record, report("working", { id: "r" + i }), 500 + i).record;
+    }
+    expect(record.reports.length).toBe(AGENT_REPORT_RECORDS_MAX);
+    expect(record.reports[0]?.id).toBe("r6");
+  });
+
+  test("the real Codex run, report by report", () => {
+    let record = codex();
+    const shown: Array<string | null> = [];
+    const pushes: string[] = [];
+    const run: ProgramStatusReport[] = [
+      report("blocked", { id: "startup/update", kind: "question" }),
+      report("clear", { id: "startup/update" }),
+      report("idle"),
+      report("working"),
+      report("blocked", { kind: "permission" }),
+      report("working"),
+      report("idle"),
+      report("clear"),
+    ];
+    let now = 100;
+    for (const value of run) {
+      const step = reportAt(record, value, now);
+      record = step.record;
+      shown.push(record.status);
+      pushes.push(...types(step.effects).filter((t) => t.startsWith("push")));
+      now += 20_000;
+    }
+    expect(shown).toEqual([
+      "blocked",
+      "blocked",
+      "idle",
+      "working",
+      "blocked",
+      "working",
+      "idle",
+      "idle",
+    ]);
+    expect(pushes).toEqual(["push:input", "push:input", "push:agent"]);
+  });
+});
+
+describe("OSC 7501 report before the agent is named", () => {
+  test("a report 1 s before the agent is named is applied", () => {
+    const early = reportAt(createAgentStatusRecord(), report("blocked", { kind: "question" }), 10_000);
+    expect(early.effects).toEqual([]);
+    expect(early.record.status).toBe(null);
+    const named = syncAgentStatusAgent(early.record, "codex", 11_000);
+    expect(named.record.agentName).toBe("codex");
+    expect(named.record.status).toBe("blocked");
+    expect(named.record.rule).toBe("osc7501");
+    expect(named.record.earlyReport).toBe(null);
+    expect(types(named.effects)).toEqual(["nudge", "raise:needs-input", "push:input"]);
+  });
+
+  test("the other order: the agent is named first, the report applies directly", () => {
+    const named = syncAgentStatusAgent(createAgentStatusRecord(), "codex", 10_000).record;
+    expect(reportAt(named, report("blocked"), 10_100).record.status).toBe("blocked");
+  });
+
+  test("an agent not named within the bound drops it", () => {
+    const early = reportAt(createAgentStatusRecord(), report("blocked"), 10_000).record;
+    const late = syncAgentStatusAgent(early, "codex", 10_000 + AGENT_EARLY_REPORT_MS + 1);
+    expect(late.record.status).toBe(null);
+    expect(late.record.reports).toEqual([]);
+    expect(late.effects).toEqual([]);
+    expect(AGENT_EARLY_REPORT_MS).toBe(5_000);
+  });
+
+  test("a different agent drops it", () => {
+    const early = reportAt(createAgentStatusRecord(), report("blocked"), 10_000).record;
+    const claude = syncAgentStatusAgent(early, "claude", 10_500);
+    expect(claude.record.status).toBe(null);
+    expect(claude.record.reports).toEqual([]);
+    expect(claude.record.earlyReport).toBe(null);
+  });
+
+  test("only the latest early report is kept, and the 10 s input guard applies", () => {
+    let record = reportAt(createAgentStatusRecord(), report("blocked"), 10_000).record;
+    record = reportAt(record, report("working"), 10_200).record;
+    const named = syncAgentStatusAgent(record, "codex", 11_000);
+    expect(named.record.status).toBe("working");
+    const early = reportAt(createAgentStatusRecord(), report("blocked"), 20_000).record;
+    const guarded = syncAgentStatusAgent(early, "codex", 21_000, { lastInputPushAt: 19_000 });
+    expect(types(guarded.effects)).toEqual(["nudge", "raise:needs-input"]);
+  });
+
+  test("a report kept under no agent never moves from one agent to another", () => {
+    const codexRun = syncAgentStatusAgent(createAgentStatusRecord(), "codex", 0).record;
+    const report1 = reportAt(codexRun, report("blocked"), 100).record;
+    // Codex ends and another Codex is named right away: no early report.
+    const ended = syncAgentStatusAgent(report1, null, 200).record;
+    expect(ended.earlyReport).toBe(null);
+  });
+});
+
+describe("the payload", () => {
+  test("a reported status names osc7501, the reported state and the blocked kind", () => {
+    const blocked = reportAt(codex(), report("blocked", { kind: "auth" }), 500).record;
+    expect(serializeAgentStatusRecord(blocked)).toEqual({
+      agentStatus: "blocked",
+      agentStatusRule: "osc7501",
+      agentStatusChangedAt: 500,
+      agentRulesVersion: null,
+      agentStatusReported: "blocked",
+      agentStatusKind: "auth",
+    });
+    const error = reportAt(blocked, report("error"), 600).record;
+    expect(serializeAgentStatusRecord(error)).toMatchObject({
+      agentStatus: "idle",
+      agentStatusRule: "osc7501",
+      agentStatusReported: "error",
+      agentStatusKind: null,
+    });
+  });
+
+  test("a screen-rule status has no reported state or kind", () => {
+    const screen = apply(started(), BLOCKED, 3_000).record;
+    expect(serializeAgentStatusRecord(screen)).toEqual({
+      agentStatus: "blocked",
+      agentStatusRule: "live_blocked_form",
+      agentStatusChangedAt: 3_000,
+      agentRulesVersion: "claude@2026.10.11.1",
+      agentStatusReported: null,
+      agentStatusKind: null,
+    });
+    expect(serializeAgentStatusRecord(createAgentStatusRecord())).toEqual({
+      agentStatus: null,
+      agentStatusRule: null,
+      agentStatusChangedAt: null,
+      agentRulesVersion: null,
+      agentStatusReported: null,
+      agentStatusKind: null,
+    });
   });
 });

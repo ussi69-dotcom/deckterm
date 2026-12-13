@@ -13,6 +13,11 @@
 // owns the I/O: captures, pushes, attention and the agents_changed frame.
 
 import type { ScreenRuleResult } from "./agent-screen-rules";
+import type {
+  ProgramStatusKind,
+  ProgramStatusReport,
+  ProgramStatusState,
+} from "./program-status";
 
 export const AGENT_START_GRACE_MS = 3_000;
 export const AGENT_IDLE_HOLD_MS = 700;
@@ -25,6 +30,45 @@ export const AGENTS_CHANGED_COALESCE_MS = 500;
 
 export type AgentStatus = "working" | "blocked" | "idle";
 export type AgentStatusAttentionSource = "screen" | "title";
+
+// ---------------------------------------------------------------------------
+// OSC 7501: the agent's own report of its status (parser:
+// program-status.ts; design docs/plans/2026-12-12-agent-reported-status-design.md).
+// Untrusted output like the screen: it may set the badge and raise what a
+// screen rule could raise, nothing else.
+// ---------------------------------------------------------------------------
+
+/** agentStatusRule of a status that came from the agent's report. */
+export const AGENT_REPORT_RULE = "osc7501";
+/**
+ * A report read while no agent is named waits this long for one. The pipe
+ * pump and the process poll each run every 2 s, so a starting agent's first
+ * report and the poll that names it are at most two ticks (plus one ps run)
+ * apart.
+ */
+export const AGENT_EARLY_REPORT_MS = 5_000;
+/** Reports in force per terminal (the specification's minimum). */
+export const AGENT_REPORT_RECORDS_MAX = 64;
+/**
+ * The closed list of agents that report without being asked, by DeckTerm
+ * agent name, with the OSC 7501 app name each reports under. Claude Code
+ * reports only after the terminal answers its probe, which tmux 3.8 does not
+ * (and DeckTerm never does in its place), so it is not here: a report saying
+ * app=claude is not from Claude.
+ */
+export const AGENT_REPORT_APPS: Readonly<Record<string, string>> = Object.freeze({
+  codex: "codex",
+});
+
+export type AgentReportedState = Exclude<ProgramStatusState, "clear">;
+
+export type AgentReportRecord = {
+  /** "" is the root record. */
+  id: string;
+  app: string | null;
+  state: AgentReportedState;
+  kind: ProgramStatusKind | null;
+};
 
 export type AgentStatusRecord = {
   agentName: string | null;
@@ -43,6 +87,17 @@ export type AgentStatusRecord = {
   turnWorkMs: number;
   /** From the commit of blocked to the commit of any other status. */
   blockedEpisode: { startedAt: number; pushed: boolean } | null;
+  /** OSC 7501 records in force for this agent run, newest last. Empty: the
+   *  screen rules decide, as before reports existed. */
+  reports: AgentReportRecord[];
+  /** The latest screen-rule verdict was blocked (kept through skip and
+   *  unknown): it wins over a reported working or idle. */
+  screenBlocked: { rule: string; source: AgentStatusAttentionSource } | null;
+  /** The latest report read while no agent was named, with its time. */
+  earlyReport: { report: ProgramStatusReport; at: number } | null;
+  /** What the report said when the committed status came from it. */
+  reportedState: AgentReportedState | null;
+  reportedKind: ProgramStatusKind | null;
 };
 
 export type AgentStatusEffect =
@@ -80,6 +135,11 @@ export function createAgentStatusRecord(): AgentStatusRecord {
     workingSince: null,
     turnWorkMs: 0,
     blockedEpisode: null,
+    reports: [],
+    screenBlocked: null,
+    earlyReport: null,
+    reportedState: null,
+    reportedKind: null,
   };
 }
 
@@ -92,6 +152,7 @@ export function syncAgentStatusAgent(
   record: AgentStatusRecord,
   agentName: string | null,
   now: number,
+  { lastInputPushAt = null }: { lastInputPushAt?: number | null } = {},
 ): AgentStatusStep {
   if (record.agentName === agentName) return { record, effects: [] };
   const next = createAgentStatusRecord();
@@ -101,6 +162,22 @@ export function syncAgentStatusAgent(
   // A changed rule alone is not: the next poll carries it.
   const effects: AgentStatusEffect[] =
     record.status !== null ? [{ type: "nudge" }] : [];
+  // OSC 7501: a report read while no agent was named belongs to the agent
+  // named now if it comes within AGENT_EARLY_REPORT_MS and names that agent
+  // (applyAgentStatusReport checks the name). Never across two agents.
+  const early = record.agentName === null ? record.earlyReport : null;
+  if (
+    agentName &&
+    early &&
+    now - early.at >= 0 &&
+    now - early.at <= AGENT_EARLY_REPORT_MS
+  ) {
+    const step = applyAgentStatusReport(next, early.report, {
+      now,
+      lastInputPushAt,
+    });
+    return { record: step.record, effects: [...effects, ...step.effects] };
+  }
   return { record: next, effects };
 }
 
@@ -150,6 +227,21 @@ export function applyAgentStatusEvaluation(
     return { record: next, effects };
   }
 
+  next.screenBlocked =
+    result.state === "blocked"
+      ? { rule: result.ruleId, source: attentionSource(result) }
+      : null;
+  // OSC 7501: while a report is in force it decides between working and
+  // idle; only the screen's blocked still counts (settleReportedStatus).
+  if (next.reports.length > 0) {
+    next.hold = null;
+    return settleReportedStatus(next, record.status, {
+      now,
+      lastInputPushAt,
+      effects,
+    });
+  }
+
   const previous = record.status;
   const target = result.state;
 
@@ -164,10 +256,45 @@ export function applyAgentStatusEvaluation(
     // The re-check is still idle: commit below.
   }
   next.hold = null;
+  next.reportedState = null;
+  next.reportedKind = null;
+  commitStatus(next, previous, target, {
+    rule: result.ruleId,
+    source: attentionSource(result),
+    now,
+    lastInputPushAt,
+    effects,
+  });
+  return { record: next, effects };
+}
 
+/**
+ * Moves `next` from `previous` to `target` with the effects of that edge
+ * (shared by the screen rules and the reports): same status only updates the
+ * rule; a commit nudges, raises needs-input (one push per blocked episode,
+ * none within the input-push guard) or done (the push after 15 s of work).
+ */
+function commitStatus(
+  next: AgentStatusRecord,
+  previous: AgentStatus | null,
+  target: AgentStatus,
+  {
+    rule,
+    source,
+    now,
+    lastInputPushAt,
+    effects,
+  }: {
+    rule: string;
+    source: AgentStatusAttentionSource;
+    now: number;
+    lastInputPushAt: number | null;
+    effects: AgentStatusEffect[];
+  },
+): void {
   if (previous === target) {
-    next.rule = result.ruleId;
-    return { record: next, effects };
+    next.rule = rule;
+    return;
   }
 
   // Commit.
@@ -177,19 +304,18 @@ export function applyAgentStatusEvaluation(
   }
   if (target === "working") next.workingSince = now;
   next.status = target;
-  next.rule = result.ruleId;
+  next.rule = rule;
   next.changedAt = now;
   effects.push({ type: "nudge" });
 
   if (previous === "blocked") next.blockedEpisode = null;
 
-  const source = attentionSource(result);
   if (target === "blocked") {
     effects.push({
       type: "raise",
       kind: "needs-input",
       source,
-      rule: result.ruleId,
+      rule,
     });
     const recentInputPush =
       lastInputPushAt !== null &&
@@ -207,7 +333,7 @@ export function applyAgentStatusEvaluation(
         type: "raise",
         kind: "done",
         source: "screen",
-        rule: result.ruleId,
+        rule,
         ...(previous === "blocked" ? { resolvesBlocked: true } : {}),
       });
       if (next.turnWorkMs >= AGENT_DONE_PUSH_MIN_WORK_MS) {
@@ -216,7 +342,137 @@ export function applyAgentStatusEvaluation(
     }
     next.turnWorkMs = 0;
   }
+}
+
+/** The shown status of a reported state: done and error show as idle. */
+function reportedStatus(state: AgentReportedState): AgentStatus {
+  if (state === "working") return "working";
+  if (state === "blocked") return "blocked";
+  return "idle";
+}
+
+/**
+ * The status while a report is in force: the screen's blocked wins (a report
+ * never hides a prompt), else the newest report decides.
+ */
+function settleReportedStatus(
+  next: AgentStatusRecord,
+  previous: AgentStatus | null,
+  {
+    now,
+    lastInputPushAt,
+    effects = [],
+  }: {
+    now: number;
+    lastInputPushAt: number | null;
+    effects?: AgentStatusEffect[];
+  },
+): AgentStatusStep {
+  const newest = next.reports[next.reports.length - 1];
+  if (!newest) return { record: next, effects };
+  if (next.screenBlocked) {
+    next.reportedState = null;
+    next.reportedKind = null;
+    commitStatus(next, previous, "blocked", {
+      rule: next.screenBlocked.rule,
+      source: next.screenBlocked.source,
+      now,
+      lastInputPushAt,
+      effects,
+    });
+    return { record: next, effects };
+  }
+  next.reportedState = newest.state;
+  next.reportedKind = newest.state === "blocked" ? newest.kind : null;
+  commitStatus(next, previous, reportedStatus(newest.state), {
+    rule: AGENT_REPORT_RULE,
+    // Attention marks keep their known sources; rule "osc7501" says where
+    // this one came from.
+    source: "screen",
+    now,
+    lastInputPushAt,
+    effects,
+  });
   return { record: next, effects };
+}
+
+/** The app of the nearest ancestor record (root included) that has one. */
+function inheritedApp(reports: AgentReportRecord[], id: string): string | null {
+  if (id === "") return null;
+  const segments = id.split("/");
+  for (let depth = segments.length - 1; depth >= 0; depth--) {
+    const ancestor = segments.slice(0, depth).join("/");
+    const found = reports.find((r) => r.id === ancestor && r.app !== null);
+    if (found) return found.app;
+  }
+  return null;
+}
+
+/**
+ * Applies one OSC 7501 report. It counts only for an agent DeckTerm sees
+ * running (record.agentName), on the closed list AGENT_REPORT_APPS, and only
+ * when its app (or its nearest ancestor's) names that agent. With no agent
+ * named it is kept as the early report (syncAgentStatusAgent). A clear only
+ * removes records; when none is left the status stays and the screen rules
+ * decide from their next evaluation. Commits at once: no grace, no hold.
+ */
+export function applyAgentStatusReport(
+  record: AgentStatusRecord,
+  report: ProgramStatusReport,
+  {
+    now,
+    lastInputPushAt = null,
+  }: { now: number; lastInputPushAt?: number | null },
+): AgentStatusStep {
+  if (!record.agentName) {
+    return { record: { ...record, earlyReport: { report, at: now } }, effects: [] };
+  }
+  if (!Object.hasOwn(AGENT_REPORT_APPS, record.agentName)) {
+    return { record, effects: [] };
+  }
+  const app = AGENT_REPORT_APPS[record.agentName];
+  if (report.state === "clear") {
+    const reports =
+      report.id === ""
+        ? []
+        : record.reports.filter(
+            (r) => r.id !== report.id && !r.id.startsWith(`${report.id}/`),
+          );
+    if (reports.length === record.reports.length) return { record, effects: [] };
+    const next: AgentStatusRecord = { ...record, reports };
+    if (reports.length === 0) return { record: next, effects: [] };
+    return settleReportedStatus(next, record.status, { now, lastInputPushAt });
+  }
+  const reportApp = report.app ?? inheritedApp(record.reports, report.id);
+  if (reportApp !== app) return { record, effects: [] };
+  const reports = record.reports.filter((r) => r.id !== report.id);
+  reports.push({
+    id: report.id,
+    app: report.app,
+    state: report.state,
+    kind: report.kind,
+  });
+  const next: AgentStatusRecord = {
+    ...record,
+    reports: reports.slice(-AGENT_REPORT_RECORDS_MAX),
+    hold: null,
+  };
+  return settleReportedStatus(next, record.status, { now, lastInputPushAt });
+}
+
+/** The status fields of the terminal payload (GET /api/terminals). */
+export function serializeAgentStatusRecord(record: AgentStatusRecord) {
+  const committed = record.agentName !== null && record.status !== null;
+  const reported = committed && record.rule === AGENT_REPORT_RULE;
+  return {
+    agentStatus: committed ? record.status : null,
+    agentStatusRule: committed ? record.rule : null,
+    agentStatusChangedAt: committed ? record.changedAt : null,
+    agentRulesVersion: committed ? record.rulesVersion : null,
+    agentStatusReported: reported ? record.reportedState : null,
+    agentStatusKind:
+      reported && record.status === "blocked" ? record.reportedKind : null,
+  };
 }
 
 /**

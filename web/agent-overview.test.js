@@ -1064,3 +1064,65 @@ test("the error icon is the narrow multiplication sign", () => {
   const AO = require("./agent-overview");
   expect(AO.TIER_ICONS[AO.TIER_ERROR]).toBe("\u00d7");
 });
+
+describe("tooltipFor a status the agent reported (OSC 7501)", () => {
+  const reported = (extra) =>
+    agent("a", { agentName: "codex", agentStatusRule: "osc7501", ...extra });
+
+  test("says in plain words that the agent reported it, with no rule", () => {
+    expect(
+      tooltipFor(reported({ agentStatus: "working", agentStatusReported: "working" })),
+    ).toBe("Working · reported by the agent");
+    expect(
+      tooltipFor(reported({ agentStatus: "idle", agentStatusReported: "idle" })),
+    ).toBe("Idle · reported by the agent");
+    expect(
+      tooltipFor(reported({ agentStatus: "idle", agentStatusReported: "done" })),
+    ).toBe("Idle · reported by the agent (finished)");
+  });
+
+  test("names the kind of a reported blocked", () => {
+    const words = {
+      permission: "asks for permission",
+      question: "asks a question",
+      auth: "asks you to sign in",
+    };
+    for (const [kind, text] of Object.entries(words)) {
+      expect(
+        tooltipFor(
+          reported({
+            agentStatus: "blocked",
+            agentStatusReported: "blocked",
+            agentStatusKind: kind,
+          }),
+        ),
+      ).toBe(`Needs your answer · reported by the agent (${text})`);
+    }
+    // Anything else is not shown.
+    expect(
+      tooltipFor(
+        reported({
+          agentStatus: "blocked",
+          agentStatusReported: "blocked",
+          agentStatusKind: "<b>x</b>",
+        }),
+      ),
+    ).toBe("Needs your answer · reported by the agent");
+  });
+
+  test("a reported error shows as idle and says so", () => {
+    expect(
+      tooltipFor(reported({ agentStatus: "idle", agentStatusReported: "error" })),
+    ).toBe("Idle · the agent reported an error");
+    expect(
+      tooltipFor(
+        reported({
+          agentStatus: "idle",
+          agentStatusReported: "done",
+          attention: att("done", 5),
+        }),
+        TIER_DONE,
+      ),
+    ).toBe("Done, not seen yet · Idle · reported by the agent (finished)");
+  });
+});
