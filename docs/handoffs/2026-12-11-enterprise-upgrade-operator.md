@@ -1,14 +1,14 @@
 ---
 status: active
 updated: 2026-12-13
-next: (1) the owner's answers: 6ec15df3 and the promotion question f6c6699d (on `go`: the steps under "Open owner questions"); (2) `agent-reports-own-status` (brief ready, tree from `dev`), then `needs-you-card` (draft), look slice 9; (3) re-take the three proposals before 06:20 UTC, listener deadline 06:15; (4) before a promotion: the checklist below the card.
+next: (1) the owner's answers: 03dcb5dd (card), f6c6699d (promotion), 6ec15df3 (steps under "Open owner questions"); (2) the card's Codex review and e2e spec; look slice 9; (3) re-take the two proposals before 06:20 UTC, listener deadline 06:15; (4) before a promotion: the checklist below the card.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (13 Dec 2026, 02:20 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `4e1f96f` (production since 12 Dec 11:46 UTC). Phase 2: `dev` code tip `4e4816b` (trees M to Q on 12 Dec, R and S on 13 Dec, S at 02:13 UTC; evidence in the log below the card).
+**Status (13 Dec 2026, 03:45 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `4e1f96f` (production since 12 Dec 11:46 UTC). Phase 2: `dev` code tip `dd091c9` (trees M to Q on 12 Dec, R, S and T on 13 Dec, T at 03:16 UTC; evidence in the log below the card).
 
 ## Goal in the owner's words (each with its check)
 
@@ -30,13 +30,13 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 - `main` is production: no push or merge to `main` without his word for that one promotion. Never restart `deckterm.service`. Nothing on R9700 or the company server.
 - No Workflow tool. Agent subagents only, `model` ('opus' or 'haiku'; 'sonnet' is blocked until 14 Jan 2027) and `effort` on every call, each prompt ending "Do not call the advisor tool."
 - Phase 2 without asking: installation, multi-user, security. Branch flow `feature/*` to `dev`, validated on 4174, plan document and tests per larger slice. All else waits for his click.
-- Security code: one Codex review and one re-check per change; `codex-budget status` first (02:15 UTC: 37 % of the week). Codex gets the text only: "do not read the repository".
+- Security code: one Codex review and one re-check per change; `codex-budget status` first (02:42 UTC: 39 % of the week). Codex gets the text only: "do not read the repository".
 - Interface, logo, motion: pictures first; Codex named for design proposals; no paid image generation.
 - The Slack question about the push key is October bookkeeping.
 - While a weekly sweep unit (`systemctl list-units 'op-upkeep-upgrade-deckterm*'`, no `--user`) runs: no e2e suite, no restart of `deckterm-dev.service`. Do not repeat its items.
-- An approved proposal: do exactly what `upkeep take` printed, then `done --say`, `announce`. A take lapses after 6 h: re-taken 19:03 UTC, again before 00:55 UTC.
+- An approved proposal: do exactly what `upkeep take` printed, then `done --say`, `announce`. A take lapses after 6 h (re-taken 00:27 UTC).
 - Shared host: nothing heavy beside my gate; tests against 4174 only. Secrets never in a prompt, log or diff.
-- `.omo/` is not mine. The guard refuses `git checkout -- <file>` and `rm -rf`: write files back; leave old worktrees.
+- `.omo/` is not mine. The guard refuses `git checkout -- <file>` and `rm -rf`: write files back; leave old worktrees. No tmux kill commands, by me or agents.
 
 **Host slots:** unit gate (10 min); a private instance on 4291-4299 when needed.
 
@@ -45,25 +45,26 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 Audit folder (briefs, reports, Codex outputs, pictures, rulings): `~/.local/state/deckterm-operator/2026-12-11-audit/`.
 
 - Listener: background task, deadline 06:15 UTC (13 Dec; re-take the three before 06:20); restart after every event with `listener.cmd`; it ends at once while an approved proposal is not taken.
-- Build agent `a1fdd3bff04eb9686` (Opus, high) since 02:20 UTC: `agent-reports-own-status`, tree `agent-status-7501`, branch `feature/agent-status-osc7501` from `dev` `b498e52`, brief `_brief-agent-status-7501.md`; it leaves its changes for me to read and commit. No tmux kill commands, by me or agents (memory note `no-tmux-kill-commands`).
-- S12b's finding (tmux answered a program's clipboard read): closed on `dev` by the service itself since 02:13 UTC (journal line, `get-clipboard off`). Production's tmux still answers until a promotion or the owner's answer to 6ec15df3.
+- Card slice: tree `needs-you-card`, branch `feature/needs-you-card`, tip `39436be`, not landed (question 03dcb5dd). Phone trial recipe and pictures: `card-trial/` in the audit folder.
+- Production's tmux still answers a program's clipboard read until a promotion or his answer to 6ec15df3 (closed on `dev` since 02:13 UTC).
 - Automatic relaunch (`operator-reload`, opted in): hold until 07:15 UTC (13 Dec) while work runs (`operator-reload hold --name deckterm-operator --hours <N> --why "<reason>"`); `release` when idle.
-- Proposals taken by me (three): `own-look-direction`, `needs-you-card`, `agent-reports-own-status`.
+- Proposals taken by me (two): `own-look-direction`, `needs-you-card`.
 ## Open owner questions
 
 Owner-side steps that wait (removal of the old test install; the promotion's two key steps): below the card, "Owner-side steps".
 Open: f6c6699d (02:35 UTC, promotion: `go` recommended / `later` / `no`; facts in `promotion-readiness-2026-12-13.md` in the audit folder). On `go`: PR `dev` to `main`, checks green, merge, watch `Deploy Main`, then that file's checks after the deploy, and ask him to paste one image, open Setup and open a terminal.
 Open: 6ec15df3 (00:53 UTC: `both` recommended / `prod` / `wait`). On `both` or `prod`: the same one option on production's tmux socket with the 3.8 binary, show it, ack. The other server: read its tmux version first; without the option there, ask again and change nothing.
+Open: 03dcb5dd (03:41 UTC, the card's look, two phone pictures sent: `go` recommended / `changes` / `no`). On `go`: ONE Codex review of its backend diff, gate, CI, tree U from `dev`, land, e2e, then `upkeep done` and `announce`.
 
 ## Queue
 
-1. Approved features: `agent-reports-own-status`, `needs-you-card` (picture first); look slice 9.
+1. Approved features: `needs-you-card` (pictures with him); look slice 9.
 2. The promotion (question f6c6699d is with him), with the checklist below the card.
 3. Leftovers and older lists: below the card (the log's "limits" lines, "Queue in full").
 
 ## While waiting
 
-- Ready, not started: `_brief-agent-status-7501.md` (tree from `dev`; Codex's real reports: `codex-0.177.1-*osc7501*`). Draft `_brief-needs-you-card.draft.md`: record fresh screens first.
+- The card's Codex review (budget first) and an e2e spec (phone viewport, a recorded screen held by a stand-in process). Follow-up of tree T: a reported `error` should raise the Error state.
 
 ## Command recipes
 
@@ -88,6 +89,19 @@ bun x tsc --noEmit
 Private instance: memory note `private-instance-recipe`.
 
 <!-- recovery-card-end -->
+
+## 13 Dec 2026, 03:45 UTC: tree T landed (the agent's own status report); the card is built, its phone trial found and fixed a defect, pictures are with the owner
+
+- Tree T: `dev` `b498e52` to `386c38e` by fast-forward (restart 02:58:54 UTC), its follow-up to `dd091c9` (restart 03:15:50 UTC). After each: active, health ok, 1 session recovered, the journal line about the tmux server options, probes equal before and after. Pushed; `chore/tree-t-check` deleted.
+- What merged: `feature/agent-status-osc7501`: `8c52c32` (the build agent's slice: the parser `backend/program-status.ts`, the report as the main source in `backend/agent-status.ts`, the screen rules as the fallback), `ed6d152` (the review's two fixes), `e3e1a82` (a reported "blocked" keeps its kind when the screen reads blocked too; found by the live trial on dev after the first landing, test seen to fail first).
+- Review (`rulings-tree-t.md`): the ONE Codex review, four P2. A clear that names another program removed records: taken. A malformed id became the root record: taken. Only the latest early report is kept: a written limit. Foreign records are not remembered: rejected as a defect, a written limit.
+- Evidence: gate on `386c38e` 67 calls, 4,765 pass, exit 0; on `dd091c9` 4,766 pass, exit 0; CI runs 49057867309 and 49059303582, all six jobs success; private-instance probes as designed (general, resume record, trial start, and a live Codex: blocked from its own report 0.4 s after the question, idle after the answer); live trial on dev after `dd091c9`: the reported kind stays until the key, then idle; e2e on dev 90 passed (5.6 min); journal clean (191 lines).
+- Limits written down: only Codex reports today (Claude Code only probes); only the latest early report is kept; foreign records are not remembered; a reported `error` shows as idle (follow-up: raise the Error state); after a clear with no record left the status waits for the next screen evaluation.
+- Records: `upkeep done` and `announce` for `agent-reports-own-status` at 03:40 UTC.
+- The card (`needs-you-card`, NOT landed): the build agent's slice with my fix that Codex's update question accepts the reported kind `question` (`258f18b`), merged with `dev` (`aa4e495`), then `39436be`. The phone trial (430 by 740, touch, a recorded Claude permission screen held open by a stand-in process) drew the card, but the tap was refused as `question_gone`. Cause: the card sat inside the extra-keys bar, so showing it shrank the terminal from 24 rows to 8 and the server's fresh capture no longer held the question. Fix, tests first: the card floats over the terminal from an anchor of no height, its head folds it to one line, and an answer's fresh capture replaces the remembered card. After it the terminal keeps its size while the card shows, folds and unfolds, the tap on "4" is written once, no console errors. A live Codex update question on the same instance: stale fingerprint 409, a choice it does not have 400, "2" written, the same again 409.
+- A trial artefact, not a product defect: headless Chromium draws xterm's WebGL canvas at the wrong scale under an emulated pixel ratio of 3 (the canvas buffer follows the CSS size while the link layer follows the ratio). The pictures were taken with the default renderer.
+- With the owner since 03:41 UTC: two phone pictures (card open, card folded) and question 03dcb5dd. Owed before the card lands: ONE Codex review of its backend diff, an e2e spec, gate, CI.
+- Codex budget: 39 % of the week at 02:42 UTC.
 
 ### 13 Dec 2026, 02:20 UTC: tree S landed (M8b: who may use Setup, why a terminal was refused; S12b: a program's clipboard copy and read)
 
