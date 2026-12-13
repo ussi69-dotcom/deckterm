@@ -370,12 +370,15 @@ const normalizeWorkspacePorts = (ports) => {
   ].sort((left, right) => left - right);
 };
 
-// Agent attention (OSC notifications): tab-dot labels and the window inside
-// which an agent's own "done" notification is folded into DeckTerm's
-// completion alert for the same moment.
+// Agent attention (OSC notifications): the words of the attention pill on a
+// Sessions row and of the attention line in a tab's tooltip, and the window
+// inside which an agent's own "done" notification is folded into DeckTerm's
+// completion alert for the same moment. The three kinds that are session
+// states use the state's one word (design section 3.1, the same as the
+// Agents panel; look polish A); "info" is not a state.
 const ATTENTION_KIND_LABELS = Object.freeze({
-  "needs-input": "Needs your input",
-  done: "Finished",
+  "needs-input": "Needs you",
+  done: "Done",
   error: "Error",
   info: "Notification",
 });
@@ -7968,6 +7971,10 @@ class TerminalManager {
   syncDesktopTabCopyFit(tab) {
     if (!tab) return false;
 
+    // The stages are measured with the badge's full word, as before look
+    // polish A; whether the badge shows only its dot is decided after them
+    // (syncDesktopTabBadgeFits), so it never changes a stage.
+    if (tab.dataset.badgeFit) delete tab.dataset.badgeFit;
     const previous = tab.dataset.copyFit || "";
     const copy = tab.querySelector(".tab-copy");
     const label = tab.querySelector(".tab-label");
@@ -8021,6 +8028,7 @@ class TerminalManager {
     if (this.getActiveChromeMode() !== "desktop") {
       let cleared = false;
       tabs.querySelectorAll(".tab").forEach((tab) => {
+        if (tab.dataset.badgeFit) delete tab.dataset.badgeFit;
         if (tab.dataset.copyFit) {
           delete tab.dataset.copyFit;
           cleared = true;
@@ -8040,7 +8048,43 @@ class TerminalManager {
     });
 
     const afterHeight = Math.ceil(toolbar?.getBoundingClientRect().height || 0);
+    this.syncDesktopTabBadgeFits(tabs);
     return changed || beforeHeight !== afterHeight;
+  }
+
+  // Badges that carry a leading dot (an agent's name, "Running"). Ports and
+  // worktree badges have no dot to fall back to and stay as they were.
+  static TAB_BADGE_DOT_SIGNALS = ["agent", "agent-responding", "running"];
+
+  // Look polish A: a tab never shows a cut word in its badge. When the
+  // badge's word does not fit the room the tab's copy-fit stage gives it,
+  // the badge shows its dot only, as a whole small pill (data-badge-fit=
+  // "dot" on the tab; web/styles.css keeps the badge's slot, so the label
+  // keeps every pixel). The full word stays in the badge's text, so the
+  // tab's tooltip and accessible name still carry it. Run right after the
+  // stage pass, whose last measurement left the layout up to date: every
+  // tab is read first and written after, so this adds no layout pass, only
+  // two width reads per tab with a visible badge.
+  syncDesktopTabBadgeFits(tabs) {
+    if (!tabs) return;
+    const decisions = Array.from(tabs.querySelectorAll(".tab")).map(
+      (tab) => [tab, this.tabBadgeNeedsDot(tab)],
+    );
+    for (const [tab, dot] of decisions) {
+      if (dot) tab.dataset.badgeFit = "dot";
+      else if (tab.dataset.badgeFit) delete tab.dataset.badgeFit;
+    }
+  }
+
+  tabBadgeNeedsDot(tab) {
+    const badge = tab?.querySelector(".tab-signal-badge");
+    if (!badge || badge.hidden) return false;
+    if (
+      !TerminalManager.TAB_BADGE_DOT_SIGNALS.includes(tab.dataset.primarySignal)
+    ) {
+      return false;
+    }
+    return badge.scrollWidth > badge.clientWidth + 1;
   }
 
   syncToolbarOverlayOffset() {
@@ -9244,19 +9288,16 @@ class TerminalManager {
             String(s.agentState || "").toLowerCase() !== "responding" &&
             (Number(s.lastActivityAt) || 0) <= attentionAt + 15_000;
           // The screen-rule status, when the server has one, wins over
-          // agentState (which only says whether output is flowing).
-          const statusWord = TerminalColors.agentActivityWord?.({
+          // agentState (which only says whether output is flowing). The
+          // word is the state's word, as in the Agents panel
+          // (web/agent-overview.js agentChipState); "" when the attention
+          // pill already says "Needs you".
+          const agentState = overview.agentChipState({
             agentStatus: s.agentStatus,
+            agentState: s.agentState,
+            attentionKind,
+            freshNeedsInput,
           });
-          const agentState = statusWord
-            ? attentionKind === "needs-input" && s.agentStatus === "blocked"
-              ? ""
-              : statusWord
-            : !freshNeedsInput
-              ? String(s.agentState || "").toLowerCase()
-              : attentionKind === "needs-input"
-                ? "" // the attention chip already says "Needs your input"
-                : "needs input";
           const agentChip = s.agentName
             ? { kind: "agent", name: s.agentName, state: agentState }
             : action.kind === "resume"
@@ -15454,7 +15495,8 @@ class TerminalManager {
     const bar = document.getElementById("sessions-agents-bar");
     if (bar) {
       const summary = document.getElementById("sessions-agents-summary");
-      if (summary) summary.textContent = overview.summaryText(counts).text;
+      // A count and its word stay on one line (look polish A).
+      if (summary) overview.fillSummary(summary, overview.summaryText(counts).text);
       const nextBtn = document.getElementById("sessions-next-agent");
       if (nextBtn) {
         // The same words as the Agents panel's Next (look slice 11): "Next
@@ -15495,6 +15537,11 @@ class TerminalManager {
       : null;
     const previousKey = hadFocus ? overview.focusKeyOf(focused.dataset) : null;
     el.innerHTML = html;
+    // A count and its word stay on one line (look polish A).
+    overview?.fillSummary?.(
+      el.querySelector(".agents-summary"),
+      el.querySelector(".agents-summary")?.textContent,
+    );
     if (!hadFocus) return;
     const items = this.agentsListFocusables(el);
     const index = overview.pickFocusIndex(

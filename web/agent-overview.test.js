@@ -1423,3 +1423,152 @@ describe("a state mark lasts only as long as its motion (look slice 15)", () => 
     expect(tab).toContain("delete shape.dataset.stateChange;");
   });
 });
+
+
+// --- Look polish A ----------------------------------------------------------
+// docs/plans/2026-12-12-session-signals-look.md, Delivery record "Polish A".
+import {
+  summaryParts,
+  fillSummary,
+  agentChipState,
+  STATE_LABELS,
+} from "./agent-overview";
+
+// A stand-in element: children are spans or text nodes, textContent is
+// theirs joined, as in the page.
+function fakeElement(doc, tag) {
+  const el = {
+    tagName: tag,
+    ownerDocument: doc,
+    className: "",
+    childNodes: [],
+    get children() {
+      return el.childNodes.filter((node) => node.tagName);
+    },
+    get textContent() {
+      return el.childNodes.map((node) => node.textContent).join("");
+    },
+    set textContent(value) {
+      el.childNodes = value === "" ? [] : [doc.createTextNode(String(value))];
+    },
+    replaceChildren(...nodes) {
+      el.childNodes = nodes;
+    },
+  };
+  return el;
+}
+
+function fakeDocument() {
+  const doc = {
+    createElement: (tag) => fakeElement(doc, tag),
+    createTextNode: (text) => ({ textContent: String(text) }),
+  };
+  return doc;
+}
+
+describe("the summary keeps a count with its word (look polish A)", () => {
+  const four = "1 needs you · 1 error · 1 done · 1 working";
+
+  test("summaryParts cuts after each ·, and the parts joined by spaces are the text", () => {
+    expect(summaryParts(four)).toEqual(["1 needs you ·", "1 error ·", "1 done ·", "1 working"]);
+    expect(summaryParts(four).join(" ")).toBe(four);
+    expect(summaryParts("All agents idle")).toEqual(["All agents idle"]);
+    expect(summaryParts(summaryText(summaryCounts([])).text)).toEqual(["No agents running"]);
+  });
+
+  test("fillSummary puts each part in a span of its own and leaves the text as it was", () => {
+    const doc = fakeDocument();
+    const el = fakeElement(doc, "div");
+    expect(fillSummary(el, four)).toBe(true);
+    expect(el.textContent).toBe(four);
+    expect(el.children.map((span) => [span.tagName, span.className, span.textContent])).toEqual([
+      ["span", "agents-summary-part", "1 needs you ·"],
+      ["span", "agents-summary-part", "1 error ·"],
+      ["span", "agents-summary-part", "1 done ·"],
+      ["span", "agents-summary-part", "1 working"],
+    ]);
+    // Between two parts only a plain space, where the line may break.
+    expect(el.childNodes.filter((node) => !node.tagName).map((node) => node.textContent)).toEqual([" ", " ", " "]);
+    // The same text again changes nothing.
+    expect(fillSummary(el, four)).toBe(false);
+  });
+
+  test("a summary of one part stays plain text, and a missing element is no error", () => {
+    const doc = fakeDocument();
+    const el = fakeElement(doc, "div");
+    fillSummary(el, four);
+    expect(fillSummary(el, "All agents idle")).toBe(true);
+    expect(el.textContent).toBe("All agents idle");
+    expect(el.children).toEqual([]);
+    expect(fillSummary(el, "All agents idle")).toBe(false);
+    expect(fillSummary(null, four)).toBe(false);
+  });
+
+  test("app.js fills the Agents lists' summary and the Sessions bar's summary in parts", () => {
+    const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+    const replace = app.slice(app.indexOf("  replaceAgentsListHtml(el, html) {"), app.indexOf("  async activateAgentSession("));
+    expect(replace).toContain("el.innerHTML = html;");
+    expect(replace).toContain('overview?.fillSummary?.(\n      el.querySelector(".agents-summary"),');
+    const render = app.slice(app.indexOf("  renderAgentsOverview() {"), app.indexOf("  agentsListFocusables(el) {"));
+    expect(render).toContain("overview.fillSummary(summary, overview.summaryText(counts).text)");
+    expect(render).not.toContain("summary.textContent =");
+  });
+});
+
+describe("the Sessions sheet names a state with the Agents panel's word (look polish A)", () => {
+  const words = Object.values(STATE_LABELS).map((word) => word.toLowerCase());
+
+  test("the agent pill says the screen status in the states' words", () => {
+    expect(agentChipState({ agentStatus: "blocked" })).toBe("needs you");
+    expect(agentChipState({ agentStatus: "working" })).toBe("working");
+    expect(agentChipState({ agentStatus: "idle" })).toBe("idle");
+    expect(agentChipState({ agentStatus: " Idle " })).toBe("idle");
+    // The status wins over the output state, as before.
+    expect(agentChipState({ agentStatus: "idle", agentState: "thinking" })).toBe("idle");
+  });
+
+  test("thinking and responding are both Working, and a fresh needs-input is Needs you", () => {
+    expect(agentChipState({ agentState: "thinking" })).toBe("working");
+    expect(agentChipState({ agentState: "responding" })).toBe("working");
+    expect(agentChipState({ freshNeedsInput: true })).toBe("needs you");
+    expect(agentChipState({ freshNeedsInput: true, agentState: "thinking" })).toBe("needs you");
+  });
+
+  test("no word where the attention pill already says Needs you, or nothing is known", () => {
+    expect(agentChipState({ agentStatus: "blocked", attentionKind: "needs-input" })).toBe("");
+    expect(agentChipState({ freshNeedsInput: true, attentionKind: "needs-input" })).toBe("");
+    expect(agentChipState({})).toBe("");
+    expect(agentChipState()).toBe("");
+  });
+
+  test("every word the agent pill can say is one of the states' words", () => {
+    const said = new Set();
+    for (const agentStatus of [null, "blocked", "working", "idle"]) {
+      for (const agentState of [null, "thinking", "responding"]) {
+        for (const attentionKind of ["", "needs-input", "done", "error", "info"]) {
+          for (const freshNeedsInput of [false, true]) {
+            said.add(agentChipState({ agentStatus, agentState, attentionKind, freshNeedsInput }));
+          }
+        }
+      }
+    }
+    said.delete("");
+    expect([...said].filter((word) => !words.includes(word))).toEqual([]);
+    expect([...said].sort()).toEqual(["idle", "needs you", "working"]);
+  });
+
+  test("the attention pill and the tab tooltip use the states' words, and app.js asks agentChipState", () => {
+    const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+    const block = app.slice(app.indexOf("const ATTENTION_KIND_LABELS = Object.freeze({"));
+    const labels = new Function(`return ${block.slice(block.indexOf("Object.freeze("), block.indexOf("});") + 2)}`)();
+    expect(labels["needs-input"]).toBe(STATE_LABELS["needs-you"]);
+    expect(labels.done).toBe(STATE_LABELS.done);
+    expect(labels.error).toBe(STATE_LABELS.error);
+    // "info" is not a state (design 3.3): its word stays.
+    expect(labels.info).toBe("Notification");
+    const sessions = app.slice(app.indexOf("  async refreshSessionsPanel() {"), app.indexOf("  updateSessionTerminationCountdowns() {"));
+    expect(sessions).toContain("overview.agentChipState({");
+    expect(sessions).not.toContain('"needs input"');
+    expect(sessions).toContain("ATTENTION_KIND_LABELS[attentionKind]");
+  });
+});

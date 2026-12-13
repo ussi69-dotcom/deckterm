@@ -660,6 +660,43 @@ body {
   display: none;
 }
 
+/* Look polish A: a tab never shows a cut word in its badge. When an agent's
+   name or "Running" does not fit the room the tab's copy-fit stage gives
+   the badge, web/app.js marks the tab data-badge-fit="dot" and the badge
+   shows its leading dot only, in the same 18 px row; the word stays in the
+   badge's text (font size 0), so the tab's tooltip and accessible name keep
+   it. Only the badge shrinks: in the stacked stages it has a row of its own,
+   and in the one-row stages its 64 px slot is kept by a margin, so the
+   label keeps every pixel it had. */
+.tabs[data-layout] .tab[data-badge-fit="dot"][data-primary-signal="agent"] .tab-signal-badge,
+.tabs[data-layout] .tab[data-badge-fit="dot"][data-primary-signal="agent-responding"] .tab-signal-badge,
+.tabs[data-layout] .tab[data-badge-fit="dot"][data-primary-signal="running"] .tab-signal-badge {
+  width: 18px;
+  min-width: 18px;
+  flex: 0 0 18px;
+  padding: 0;
+  gap: 0;
+  font-size: 0;
+  letter-spacing: 0;
+  /* The dot alone, under the label's first letter, without the pill's edge
+     and fill: a dot inside a ring is the Needs you shape, and a tab must
+     not seem to carry a second state mark. */
+  justify-content: flex-start;
+  border-color: transparent;
+  background: none;
+}
+
+/* One-row stages: the pill is 18 px and the 46 px margin keeps the 64 px
+   slot of .tabs[data-layout] .tab-signal-badge. */
+.tabs[data-layout] .tab[data-badge-fit="dot"][data-copy-fit="roomy"][data-primary-signal="agent"] .tab-signal-badge,
+.tabs[data-layout] .tab[data-badge-fit="dot"][data-copy-fit="roomy"][data-primary-signal="agent-responding"] .tab-signal-badge,
+.tabs[data-layout] .tab[data-badge-fit="dot"][data-copy-fit="roomy"][data-primary-signal="running"] .tab-signal-badge,
+.tabs[data-layout] .tab[data-badge-fit="dot"][data-copy-fit="compact"][data-primary-signal="agent"] .tab-signal-badge,
+.tabs[data-layout] .tab[data-badge-fit="dot"][data-copy-fit="compact"][data-primary-signal="agent-responding"] .tab-signal-badge,
+.tabs[data-layout] .tab[data-badge-fit="dot"][data-copy-fit="compact"][data-primary-signal="running"] .tab-signal-badge {
+  margin-inline-end: 46px;
+}
+
 .tab[data-mode="read"] {
   border-color: var(--border-strong) !important;
 }
@@ -8752,6 +8789,14 @@ body.chrome-mobile .toolbar-brand {
   color: var(--text-primary);
   font-weight: 600;
   line-height: 1.35;
+}
+
+/* Look polish A: a count and its word stay on one line ("1 needs you ·");
+   the summary breaks only at the space after a "·", between two parts
+   (web/agent-overview.js fillSummary). The same in the Sessions sheet's
+   agents bar. */
+.agents-summary-part {
+  white-space: nowrap;
 }
 
 .agents-next-btn {

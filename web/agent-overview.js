@@ -445,6 +445,90 @@
     return { text, label: parts.length ? `Agents: ${label}` : empty };
   }
 
+  // Look polish A: a count and its word stay on one line, and the summary
+  // breaks only after a "·". summaryParts cuts the desktop text into its
+  // groups, each keeping the " ·" that follows it ("1 needs you ·", "1 error
+  // ·", ..., "1 working"); joined with single spaces they are the text again.
+  // A text without a "·" ("All agents idle") is one group.
+  function summaryParts(text) {
+    const groups = String(text ?? "").split(" · ");
+    return groups.map((group, index) =>
+      index < groups.length - 1 ? `${group} ·` : group,
+    );
+  }
+
+  // Puts the summary text into `el` (the Agents panel's and IDE view's
+  // .agents-summary, the Sessions sheet's agents bar) as one
+  // .agents-summary-part per group, which the stylesheet keeps on one line,
+  // with a plain space between the groups, where the line may break. Its
+  // textContent, and so what a screen reader reads, is the text unchanged.
+  // An element that already shows the text as parts is left alone.
+  function fillSummary(el, text) {
+    if (!el) return false;
+    const value = String(text ?? "");
+    const parts = summaryParts(value);
+    const already =
+      el.textContent === value &&
+      el.children.length === (parts.length > 1 ? parts.length : 0);
+    if (already) return false;
+    if (parts.length < 2) {
+      el.textContent = value;
+      return true;
+    }
+    const doc = el.ownerDocument;
+    const nodes = [];
+    parts.forEach((part, index) => {
+      if (index > 0) nodes.push(doc.createTextNode(" "));
+      const span = doc.createElement("span");
+      span.className = "agents-summary-part";
+      span.textContent = part;
+      nodes.push(span);
+    });
+    el.replaceChildren(...nodes);
+    return true;
+  }
+
+  // The state word on a Sessions row's agent pill ("claude · idle"), in the
+  // words of the six states (design section 3.1, in lower case), so the
+  // Sessions sheet names a state as the Agents panel does (look polish A):
+  // the server's screen status when it has one ("needs you", "working",
+  // "idle"); else what the agent's output says, where "thinking" and
+  // "responding" are both Working; else "needs you" while a needs-input
+  // notification is still fresh. "" where the attention pill already says
+  // Needs you, or when nothing is known.
+  //   agentStatus, agentState  as the session catalog has them
+  //   attentionKind            the kind of the row's unseen attention, or ""
+  //   freshNeedsInput          a needs-input notification the agent is
+  //                            still waiting on (decided in web/app.js)
+  function agentChipState({
+    agentStatus = null,
+    agentState = null,
+    attentionKind = "",
+    freshNeedsInput = false,
+  } = {}) {
+    const status = String(agentStatus || "").trim().toLowerCase();
+    const statusState =
+      status === "blocked"
+        ? "needs-you"
+        : status === "working" || status === "idle"
+          ? status
+          : null;
+    if (statusState) {
+      return attentionKind === "needs-input" && status === "blocked"
+        ? ""
+        : STATE_LABELS[statusState].toLowerCase();
+    }
+    if (!freshNeedsInput) {
+      const state = String(agentState || "").toLowerCase();
+      return state === "thinking" || state === "responding"
+        ? STATE_LABELS.working.toLowerCase()
+        : state;
+    }
+    return attentionKind === "needs-input"
+      ? ""
+      : STATE_LABELS["needs-you"].toLowerCase();
+  }
+
   // "Next": the first session in sort order that needs you, reported an
   // error or is done, unseen, skipping the active, visible one. Sort order
   // visits them in that order. null = nothing to visit.
@@ -876,6 +960,9 @@
     groupSessions,
     summaryCounts,
     summaryText,
+    summaryParts,
+    fillSummary,
+    agentChipState,
     nextTarget,
     nextButton,
     showSummaryChip,

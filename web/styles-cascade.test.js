@@ -880,3 +880,44 @@ test("with motion on, every listed motion resolves to what it was before slice 1
     .filter((s) => s !== "#terminal-container");
   expect(inOnePlace.filter((s) => !listed.has(s))).toEqual([]);
 });
+
+
+// Look polish A: a tab badge whose word does not fit shows its dot only, as
+// a whole small pill that keeps the badge's 64 px slot in the one-row
+// stages; and a summary count stays on one line with its word.
+test("a badge that shows only its dot is an 18 px pill, and keeps the badge's slot in the one-row stages", () => {
+  const slot = px(resolve(".tabs[data-layout] .tab-signal-badge", "width"));
+  expect(slot).toBe(64);
+  for (const signal of ["agent", "agent-responding", "running"]) {
+    const dot = `.tabs[data-layout] .tab[data-badge-fit="dot"][data-primary-signal="${signal}"] .tab-signal-badge`;
+    expect({
+      signal,
+      width: resolve(dot, "width"),
+      minWidth: resolve(dot, "min-width"),
+      flex: resolve(dot, "flex"),
+      padding: resolve(dot, "padding"),
+      gap: resolve(dot, "gap"),
+      fontSize: resolve(dot, "font-size"),
+    }).toEqual({ signal, width: "18px", minWidth: "18px", flex: "0 0 18px", padding: "0", gap: "0", fontSize: "0" });
+    // The dot alone, at the left under the label, with no edge and no fill:
+    // a dot inside a ring would read as a second state shape (Needs you).
+    expect({
+      signal,
+      justify: resolve(dot, "justify-content"),
+      border: resolve(dot, "border-color"),
+      background: resolve(dot, "background"),
+    }).toEqual({ signal, justify: "flex-start", border: "transparent", background: "none" });
+    for (const stage of ["roomy", "compact"]) {
+      const inline = `.tabs[data-layout] .tab[data-badge-fit="dot"][data-copy-fit="${stage}"][data-primary-signal="${signal}"] .tab-signal-badge`;
+      expect(px(resolve(dot, "width")) + px(resolve(inline, "margin-inline-end"))).toBe(slot);
+    }
+  }
+  // Ports and worktree badges have no dot to show: no rule shrinks them.
+  for (const signal of ["ports", "worktree"]) {
+    expect(resolve(`.tabs[data-layout] .tab[data-badge-fit="dot"][data-primary-signal="${signal}"] .tab-signal-badge`, "width")).toBeUndefined();
+  }
+});
+
+test("a summary count stays on one line with its word", () => {
+  expect(resolve(".agents-summary-part", "white-space")).toBe("nowrap");
+});
