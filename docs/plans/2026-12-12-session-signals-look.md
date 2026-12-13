@@ -553,6 +553,13 @@ The owner's four approved parts map onto this order: colours and type are slices
   turned mono (the palette's shortcut keys are up to 26 px wider, which cuts one more palette description at 1440px:
   "Show or hide the Agents panel").
 
+- **Landing of slices 7 and 8, 13 December 2026.** The owner chose slice 7 with the smallest text at 11 px and the third
+  group colour turquoise (`#39c5cf` in `GROUP_COLORS`, pinned in `web/terminal-colors.test.js`), and slice 8 with both
+  parts (the lighter headings and the error state). They merged onto a `dev` that had moved: the rules that audit item
+  R6 appended to `web/interaction.css` now read the scale, and of the audit trail's five rules that read a pair through
+  the `font` shorthand, the three kinds of running text keep it (named in `web/design-tokens.test.js`) and the two
+  labels read the size alone.
+
 ## What needs the owner
 
 | Decision | Recommendation in the design | Blocks |
