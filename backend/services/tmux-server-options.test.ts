@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -504,4 +504,20 @@ test("'no server' is said only with proof: tmux's own words about a stale socket
     expect(await absent.backend.applyServerOptionsIfRunning()).toBe("no_server");
   });
   expect(stale.optionCalls() + absent.optionCalls()).toBe(0);
+});
+
+// The slice's own review: only a socket file that is proved missing counts.
+// A socket path that cannot be read (here a link to itself; a refused
+// permission or a disk error read the same way) proves nothing, so the
+// failed question stays a failure and is tried again.
+test("a socket path that cannot be read is no proof that no server runs", async () => {
+  const { backend, PATH, socket } = await standInTmux(0, {
+    fails: 1_000,
+    said: "chyba spojení",
+  });
+  await mkdir(dirname(socket), { recursive: true });
+  await symlink(socket, socket);
+  await withPath(PATH, async () => {
+    expect(await backend.applyServerOptionsIfRunning()).toBe("failed");
+  });
 });

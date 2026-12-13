@@ -1096,11 +1096,13 @@ export class TmuxTerminalBackend implements TerminalBackend {
         // (a lost answer, a refused permission, a client that could not
         // start) is "failed", so the caller tries again; an old server that
         // runs must not be taken for none.
-        const socketThere = await stat(this.socketPath).then(
-          () => true,
+        // Only "no such file" proves the socket missing; a path that cannot
+        // be read (a refused permission, a disk error) proves nothing.
+        const socketMissing = await stat(this.socketPath).then(
           () => false,
+          (err: unknown) => (err as { code?: string } | null)?.code === "ENOENT",
         );
-        return !socketThere || isTmuxNoServerError(running.stderr)
+        return socketMissing || isTmuxNoServerError(running.stderr)
           ? "no_server"
           : "failed";
       }

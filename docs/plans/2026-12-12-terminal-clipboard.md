@@ -119,6 +119,9 @@ same-agent sequence through the real gate, run against the old calls first (the 
 "no server" with proof still says so; a short run whose start and done arrive in one read is still cleared; the gate
 hands each verdict the number of the newest edge that waited when its round began.
 
+This small change had its own review (one point, P2, taken): only "no such file" proves the socket missing; a socket
+path that cannot be read proves nothing and the question stays a failure. Its test (a link to itself) failed first.
+
 Tests, each seen to fail first: the order (export missing, then `FIXED` "toEqual" failed on the old order); the
 retry tests (no such method); the once-only error line (no line before); the replay numbers (no such export); the
 recorder sequence "A ends, A starts again, B done, late verdict about A" (the record was cleared before); size and
