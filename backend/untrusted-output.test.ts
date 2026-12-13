@@ -258,3 +258,54 @@ test("crafted output of every kind changes only what is shown, as text, within i
   expect(await Bun.file(join(folder, ".typed")).text()).toBe("");
   await api("DELETE", "/api/terminals/" + created.id).catch(() => {});
 }, 30_000);
+
+test("an agent-done marker printed while the agent still runs keeps the one-tap resume record; the wrapper's marker after the agent ended clears it", async () => {
+  // The resume record (the agent alive in a session, kept so DeckTerm can
+  // offer "resume this agent" after a crash) is written on the agent start
+  // marker. The "agent" (a process named claude) prints a forged done marker
+  // for itself and one for another agent, for example because it quotes a
+  // file, and keeps running for 3 s. Only after it has ended does the shell
+  // print the real done marker.
+  const sid = "0f0e0d0c-1111-2222-3333-444455556666";
+  const folder = playFolder("resume-forged-done", [
+    "sleep 0.5",
+    marker("agent;claude;start;sid=" + sid),
+    "sleep 0.3",
+    'sh -c "' +
+      marker("agent;claude;done;0") +
+      "; " +
+      marker("agent;codex;done;0") +
+      '; sleep 3; :" claude',
+    "sleep 0.3",
+    marker("agent;claude;done;0"),
+    ': > "$PWD/.played"',
+  ]);
+  const created = await api("POST", "/api/terminals", {
+    cwd: folder,
+    cols: 80,
+    rows: 24,
+  });
+  const agentRow = () => {
+    const db = new Database(join(dir, "state", "deckterm.db"), { readonly: true });
+    try {
+      return db
+        .query(
+          "SELECT agent_name, agent_session_id FROM terminal_agent_sessions WHERE terminal_id = ?",
+        )
+        .get(created.id) as { agent_name: string; agent_session_id: string } | null;
+    } finally {
+      db.close();
+    }
+  };
+  await waitFor(() => agentRow()?.agent_session_id === sid);
+  // The forged markers were printed at about 0.8 s; the agent runs until
+  // about 3.8 s. Both looks at the process list (the second a second after
+  // the first) have found it, and the record is still there.
+  await sleep(2_000);
+  expect(existsSync(join(folder, ".played"))).toBe(false);
+  expect(agentRow()).toEqual({ agent_name: "claude", agent_session_id: sid });
+  // The agent ended and the wrapper's marker followed: the record goes.
+  await waitFor(() => existsSync(join(folder, ".played")));
+  await waitFor(() => agentRow() === null);
+  await api("DELETE", "/api/terminals/" + created.id).catch(() => {});
+}, 30_000);

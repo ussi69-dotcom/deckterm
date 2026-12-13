@@ -27,8 +27,10 @@ import {
   problemMessage,
 } from "./doctor-rules";
 import {
+  askTmuxClipboardRefusal,
   askTmuxServerVersion,
   parseTmuxVersion,
+  tmuxClipboardMessage,
   tmuxSplitMessage,
   tmuxVersionVerdict,
 } from "./tmux-version";
@@ -737,6 +739,18 @@ async function buildDeploymentChecks({
         }),
       );
       if (split) checks.push(createConfigCheck("warning", split));
+    }
+    // S12b: a tmux that cannot refuse a program's clipboard read runs with
+    // set-clipboard external; the same line start-up logs. Asked of the
+    // program through a throwaway server, never this server's own.
+    if (tmuxPath && clientVersion) {
+      const clipboard = tmuxClipboardMessage(
+        await askTmuxClipboardRefusal({
+          binary: tmuxPath,
+          env: { PATH: env.PATH || "" },
+        }),
+      );
+      if (clipboard) checks.push(createConfigCheck("warning", clipboard));
     }
   } else {
     checks.push(createConfigCheck("warning", TMUX_BACKEND_OFF_MESSAGE));

@@ -1727,6 +1727,22 @@ export function clearAgentSession(db: Database, terminalId: string): boolean {
   return result.changes > 0;
 }
 
+// S12b: the agent-done gate saw `agentName`'s process end in this terminal.
+// Clears the record only when it names that agent: a verdict about one agent
+// never removes another agent's record.
+export function clearAgentSessionOf(
+  db: Database,
+  terminalId: string,
+  agentName: string,
+): boolean {
+  const result = db
+    .query(
+      "DELETE FROM terminal_agent_sessions WHERE terminal_id = ? AND agent_name = ?",
+    )
+    .run(terminalId, agentName);
+  return result.changes > 0;
+}
+
 // S3: one resume request takes the ENDED row for the hand-over. The UPDATE
 // matches the exact values the request validated and no live reservation,
 // so of two concurrent requests (even in two processes) only one wins. A

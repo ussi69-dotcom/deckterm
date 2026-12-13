@@ -690,6 +690,14 @@ You do these with the system's own tools. DeckTerm checks only what an item says
 11. **Logins without DeckTerm.** A linked account must have a login shell (a link rule), so if SSH accepts it, the
     person can also log in directly, where DeckTerm's grants do not exist at all. Decide that with your SSH
     settings (for example `AllowGroups`).
+12. **A server installed before the clipboard change: run the root step again.** A person's tmux server could
+    answer a program's request to read the clipboard with what another of that person's terminals had copied
+    (`docs/plans/2026-12-12-terminal-clipboard-design.md`). The root helper of this release starts each person's
+    tmux server so that it never answers such a request; on a tmux without the `get-clipboard` option (the
+    system tmux of Ubuntu 24.04) that also means a copy made in a tmux inside a terminal no longer reaches the
+    browser, and the Setup doctor says so. Run the root step of section 7 ("Install it", step 2) again with this
+    release. A person's tmux server that is already running keeps its old settings until it stops: suspend and
+    reactivate the person's link in Settings → Users, or restart the machine.
 
 #### What DeckTerm does not do
 

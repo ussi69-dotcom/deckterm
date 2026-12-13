@@ -177,6 +177,46 @@ export class TmuxServerUnavailableError extends Error {
   }
 }
 
+// The server-wide options DeckTerm sets on its own tmux servers, as one tmux
+// command sequence (ensureServerOptions, applyServerOptionsIfRunning; the
+// reasons are on ensureServerOptions below).
+const TMUX_SERVER_OPTION_COMMANDS: string[] = [
+  "set-option",
+  "-g",
+  "history-limit",
+  "10000",
+  ";",
+  "set-option",
+  "-g",
+  "mouse",
+  "off",
+  ";",
+  "set-option",
+  "-gq",
+  "copy-mode-line-numbers",
+  "off",
+  ";",
+  "set-option",
+  "-sq",
+  "get-clipboard",
+  "off",
+  ";",
+  "set-option",
+  "-s",
+  "set-clipboard",
+  "external",
+  ";",
+  "if-shell",
+  "-F",
+  "#{==:#{get-clipboard},off}",
+  "set-option -s set-clipboard on",
+  ";",
+  "set-option",
+  "-gq",
+  "theme",
+  "terminal",
+];
+
 export class TmuxTerminalBackend implements TerminalBackend {
   readonly mode = "tmux" as const;
   readonly supportsScrollControl = true;
@@ -971,38 +1011,55 @@ export class TmuxTerminalBackend implements TerminalBackend {
   // - set-clipboard on: tmux's default (external) drops OSC 52 written by
   //   programs in a pane, and a tmux attached inside a DeckTerm terminal is
   //   such a program, so its copies never reached the browser. With "on",
-  //   program output can write the browser clipboard, as it already can on
-  //   the raw backend. Reading it stays impossible (handleOsc52 only writes).
+  //   program output can ask to write the browser clipboard, as it can on
+  //   the raw backend; the page takes a copy only from the terminal the
+  //   person is looking at (web/terminal-clipboard.js).
+  // - get-clipboard off: with set-clipboard on, a program can also ASK for
+  //   the clipboard (OSC 52 with "?") and tmux would answer with its newest
+  //   paste buffer, which holds what any pane of this tmux server copied.
+  //   Off: tmux ignores the request (the page never answers one either).
+  //   A tmux without the option cannot refuse the read, so set-clipboard
+  //   is first set to external (tmux then neither answers a read nor takes a
+  //   program's copy) and goes on only when this tmux reports get-clipboard
+  //   off: the if-shell -F below asks tmux itself (a format, no shell), so
+  //   the decision follows what the running tmux can do, not its version
+  //   number. Start-up and the doctors say what is lost on such a tmux
+  //   (tmuxClipboardFinding in backend/tmux-version.ts). Measured in
+  //   docs/plans/2026-12-12-terminal-clipboard-design.md.
   // - theme terminal: tmux 3.8 re-colours its own UI by default; -q keeps
   //   tmux < 3.8 (no such option) quiet. Last in the chain on purpose.
   private async ensureServerOptions(): Promise<void> {
-    const proc = await this.spawnTmux([
-      "set-option",
-      "-g",
-      "history-limit",
-      "10000",
-      ";",
-      "set-option",
-      "-g",
-      "mouse",
-      "off",
-      ";",
-      "set-option",
-      "-gq",
-      "copy-mode-line-numbers",
-      "off",
-      ";",
-      "set-option",
-      "-s",
-      "set-clipboard",
-      "on",
-      ";",
-      "set-option",
-      "-gq",
-      "theme",
-      "terminal",
-    ]);
+    const proc = await this.spawnTmux(TMUX_SERVER_OPTION_COMMANDS);
     await proc.exited;
+  }
+
+  /**
+   * S12b: the same option sequence, applied at start-up to this instance's
+   * tmux server only when it is already running. The server outlives a
+   * restart of the service (KillMode=process), and ensureServerOptions runs
+   * only when a terminal is created, so after an upgrade an old server would
+   * keep answering a program's clipboard read until the next new terminal.
+   * Never starts a server (`list-sessions` and `set-option` do not), ends no
+   * session, and never throws: every call is bounded like the other start-up
+   * tmux calls, and the caller logs the outcome.
+   */
+  async applyServerOptionsIfRunning(): Promise<
+    "applied" | "no_server" | "no_answer" | "failed"
+  > {
+    try {
+      const running = await this.runBoundedTmux(["list-sessions"], {
+        timeoutMs: this.queryTimeoutMs,
+      });
+      if (running.timedOut) return "no_answer";
+      if (running.code !== 0) return "no_server";
+      const applied = await this.runBoundedTmux(TMUX_SERVER_OPTION_COMMANDS, {
+        timeoutMs: this.queryTimeoutMs,
+      });
+      if (applied.timedOut) return "no_answer";
+      return applied.code === 0 ? "applied" : "failed";
+    } catch {
+      return "failed";
+    }
   }
 
   private getPipePath(sessionName: string): string {

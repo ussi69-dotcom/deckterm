@@ -5,13 +5,22 @@
 // done of a read counts, and at most one write waits behind the running one,
 // always for the newest marker, so a marker printed in a loop cannot queue a
 // write (and, under tmux, a tmux question for the folder) per marker.
+//
+// S12b: the agent-done marker no longer clears the record by itself. A done
+// marker is a claim; it goes to the agent-done gate (agent-done-gate.ts, the
+// same check the task runner's edge goes through), and only the gate's
+// verdict that the agent's process has really ended clears the record
+// (createAgentResumeRecorder below, wired in server.ts).
 
 import { isAgentSessionId } from "../agent-resume";
 import type { AgentName, ShellIntegrationEvent } from "../telemetry";
 
 export type AgentResumeIntent =
   | { type: "start"; agentName: AgentName; sessionId: string | null }
-  | { type: "done" };
+  | { type: "done" }
+  // S12b: the agent-done gate saw this agent's process gone; clears the
+  // record only when it names this agent.
+  | { type: "ended"; agentName: AgentName };
 
 export type AgentResumeWriter = {
   push(intent: AgentResumeIntent): void;
@@ -69,4 +78,46 @@ export function queueAgentResumeEvents(
     }
   }
   if (last) writer.push(last);
+}
+
+/**
+ * S12b: what one terminal's agent markers may do to its resume record.
+ *
+ * - output(): the agent starts of a read go to the writer (the last one, as
+ *   queueAgentResumeEvents takes it). A done in the output changes nothing
+ *   here: the caller hands it to the agent-done gate.
+ * - agentEnded(): the gate's verdict that this agent's process has ended.
+ *   It becomes an "ended" write, unless an agent start came after the last
+ *   done marker (that newer start's record stays) or the last start named
+ *   another agent (a done marker for an agent that is not the recorded one
+ *   clears nothing). The write itself clears only a record that names this
+ *   agent (clearAgentSessionOf), which also covers a recorder that knows no
+ *   start yet after a restart of the server.
+ */
+export function createAgentResumeRecorder(writer: AgentResumeWriter): {
+  output(events: ShellIntegrationEvent[]): void;
+  agentEnded(agentName: AgentName): void;
+} {
+  let lastStartedAgent: AgentName | null = null;
+  let startSinceDone = false;
+  return {
+    output(events) {
+      const starts: ShellIntegrationEvent[] = [];
+      for (const event of events) {
+        if (event.type === "agent-start") {
+          lastStartedAgent = event.agentName;
+          startSinceDone = true;
+          starts.push(event);
+        } else if (event.type === "agent-done") {
+          startSinceDone = false;
+        }
+      }
+      queueAgentResumeEvents(writer, starts);
+    },
+    agentEnded(agentName) {
+      if (startSinceDone) return;
+      if (lastStartedAgent !== null && lastStartedAgent !== agentName) return;
+      writer.push({ type: "ended", agentName });
+    },
+  };
 }

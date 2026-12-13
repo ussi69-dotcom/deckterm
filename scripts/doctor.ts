@@ -53,8 +53,10 @@ import {
   settingPresence,
 } from "../backend/doctor-rules";
 import {
+  askTmuxClipboardRefusal,
   askTmuxServerVersion,
   parseTmuxVersion,
+  tmuxClipboardMessage,
   tmuxSplitMessage,
   tmuxVersionVerdict,
 } from "../backend/tmux-version";
@@ -409,6 +411,13 @@ if (values.TMUX_BACKEND === "1") {
         }),
       );
       if (split) warn(split);
+      // S12b: a tmux that cannot refuse a program's clipboard read runs with
+      // set-clipboard external (the same line start-up logs). Asked of the
+      // program through a throwaway server, never DeckTerm's own.
+      const clipboard = tmuxClipboardMessage(
+        await askTmuxClipboardRefusal({ binary: tmux, env: { PATH: ownPath } }),
+      );
+      if (clipboard) warn(clipboard);
     }
   }
 } else {

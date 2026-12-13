@@ -759,6 +759,66 @@ describe("broker protocol 3", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 14a · S12b (docs/plans/2026-12-12-terminal-clipboard-design.md): a program
+// in a pane can ask tmux for the clipboard (OSC 52 with "?"). The root
+// helper starts alice's tmux server so that it never answers: get-clipboard
+// off where this tmux has the option, set-clipboard external where it has
+// not. alice copies in one terminal; a program in her second terminal (the
+// same tmux server) asks and gets nothing; bob's server never sees the copy.
+// ---------------------------------------------------------------------------
+describe("clipboard read under isolation", () => {
+  test("alice copies in one pane; a program in her other pane asks for the clipboard and gets no answer; bob's server is not involved", async () => {
+    const second = await createTerminal(PERSONAS.alice, ALICE_HOME);
+    expect(second.status).toBe(200);
+    const secondId = (await second.json()).id as string;
+    const n = Math.floor(Math.random() * 1e9);
+    const copy = `ALICECOPY${n}`;
+    // The copy, as a program in a pane prints it.
+    await h.runInTerminal(
+      PERSONAS.alice,
+      aliceTermId,
+      `printf '\\033]52;c;%s\\007' "$(printf '${copy}' | base64)"`,
+    );
+    // The read request, then whatever comes back within two seconds, shown
+    // as octal so an answer cannot hide in the terminal.
+    const asked = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        secondId,
+        "stty raw -echo; printf '\\033]52;c;?\\007'; r=''; IFS= read -r -t 2 -d \"$(printf '\\007')\" r; stty sane; " +
+          "printf 'READ%sBEGIN[%s]END\\n' ${n} \"$(printf '%s' \"$r\" | od -An -c | tr -d ' \\n')\"",
+        { settleMs: 5000 },
+      ),
+    );
+    expect(asked).toContain(`READ${n}BEGIN[]END`);
+    // What alice's server runs with: on with get-clipboard off, or external.
+    const options = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        secondId,
+        "printf 'OPT%s[%s|%s]\\n' " +
+          `${n} "$(tmux show-options -sv set-clipboard)" "$(tmux show-options -sv get-clipboard 2>/dev/null)"`,
+      ),
+    );
+    const m = options.match(new RegExp(`OPT${n}\\[([a-z]*)\\|([a-z]*)\\]`));
+    expect(m).not.toBeNull();
+    if (m![2] === "") expect(m![1]).toBe("external");
+    else expect([m![1], m![2]]).toEqual(["on", "off"]);
+    // bob's tmux server (his own account) holds no trace of alice's copy.
+    const bobBuffers = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.bob,
+        bobTermId,
+        `tmux list-buffers -F '#{buffer_sample}' 2>/dev/null; printf 'BOBDONE%s\\n' ${n}`,
+      ),
+    );
+    expect(bobBuffers).toContain(`BOBDONE${n}`);
+    expect(bobBuffers).not.toContain(copy);
+    await h.fetchAs(PERSONAS.alice, `/api/terminals/${secondId}`, { method: "DELETE" });
+  }, 60000);
+});
+
+// ---------------------------------------------------------------------------
 // 14b · Limits S11b: the capture program keeps alice's pipe log bounded. A
 // flood well past the 16 MiB trim point leaves at most about that much on
 // disk while the apparent size keeps growing; her terminal still answers and

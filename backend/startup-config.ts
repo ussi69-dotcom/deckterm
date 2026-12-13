@@ -25,7 +25,9 @@ import { checkSettings, settingRelationWarnings } from "./settings-check";
 import {
   checkTmuxClient,
   tmuxClientFinding,
+  tmuxClipboardFinding,
   tmuxSplitFinding,
+  type TmuxClipboardFact,
   type TmuxFacts,
 } from "./tmux-version";
 
@@ -147,10 +149,14 @@ export function validateStartupConfig(
     host,
     port,
     tmux,
+    tmuxClipboard,
     noNewPrivileges,
   }: {
     host: string;
     port: number;
+    /** Whether the tmux program can refuse a program's clipboard read
+     *  (askTmuxClipboardRefusal, S12b). Start-up gathers it beside `tmux`. */
+    tmuxClipboard?: TmuxClipboardFact | null;
     /** What asking tmux found (installer plan slice 9). Start-up gathers it
      *  in backend/server.ts (gatherTmuxFacts) and passes it in, so this check
      *  stays pure; the doctors pass none and print their own tmux lines. */
@@ -293,6 +299,10 @@ export function validateStartupConfig(
       const split = tmux.server ? tmuxSplitFinding(client.version, tmux.server) : null;
       if (split) problems.push({ ...split, key: "PATH" });
     }
+    // S12b: a tmux without get-clipboard runs with set-clipboard external;
+    // one warning says what that costs and how to get it back.
+    const clipboard = tmuxClipboardFinding(tmuxClipboard);
+    if (clipboard) problems.push({ ...clipboard, key: "PATH" });
   }
 
   return problems;

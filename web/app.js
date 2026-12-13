@@ -2963,6 +2963,12 @@ class ClipboardManager {
         window.SettingsSchema.SETTINGS_SCHEMA,
       ) || {};
     this.autoCopyEnabled = Boolean(defaults["terminal.autoCopy"]);
+    // terminal.programCopy: may a program's OSC 52 copy reach the clipboard
+    // (web/terminal-clipboard.js has the rules). Seeded from the schema
+    // default; without the schema it stays off.
+    this.programCopyEnabled = Boolean(defaults["terminal.programCopy"]);
+    this.terminalCopyGate =
+      window.TerminalClipboard?.createTerminalCopyGate?.() || null;
     this.selectionDebounceTimer = null;
     this.init();
   }
@@ -3021,46 +3027,55 @@ class ClipboardManager {
     document.getElementById("app").appendChild(this.panel);
   }
 
-  // Handle OSC52 from terminal
-  handleOsc52(data) {
-    // Parse: c;<base64>
-    const parts = data.split(";");
-    if (parts.length < 2) return;
+  // OSC 52 from a terminal: a program asks to put text on the clipboard
+  // (registered per terminal in createXtermInstance). What a program prints
+  // is untrusted, so web/terminal-clipboard.js decides: only the terminal the
+  // person is looking at, not a reconnect replay, at most one copy a second
+  // and 200 KB, never a read request, and only while terminal.programCopy is
+  // on. Nothing here ever writes back to the terminal. Without the rules
+  // module nothing is copied.
+  handleTerminalCopy(terminalId, data) {
+    const gate = this.terminalCopyGate;
+    if (!gate) return;
+    const manager = this.manager;
+    const term = manager?.terminals?.get?.(terminalId) || null;
+    const decision = gate.decide({
+      terminalId,
+      data,
+      label: term ? manager.formatCwdLabel(term.cwd || "") : "",
+      enabled: this.programCopyEnabled,
+      focusedTerminalId: manager?.getActiveVisibleTerminalId?.() ?? null,
+      replaying: Boolean(term?.clipboardReplaying),
+    });
+    if (decision.action !== "write") {
+      if (decision.notice) window.ToastService?.show(decision.notice);
+      return;
+    }
+    void this.copyTerminalText(decision);
+  }
 
-    const base64Data = parts.slice(1).join(";");
-
+  // A copy the rules took: history, clipboard, and one notice that names the
+  // terminal and the count (always shown, not debounced: copies are already
+  // at most one a second).
+  async copyTerminalText({ text, chars, label, notice }) {
+    this.addToHistory(text);
     try {
-      // UTF-8 safe base64 decode - CRITICAL: Don't use atob() directly!
-      const bytes = Uint8Array.from(atob(base64Data), (c) => c.charCodeAt(0));
-      const text = new TextDecoder("utf-8").decode(bytes);
-
-      // Size limit check
-      if (text.length > this.maxItemSize) {
-        this.showToast("Too large for the clipboard", "download", text);
-        return;
-      }
-
-      // Try clipboard API
-      this.copyToClipboardOsc52(text);
-    } catch (e) {
-      console.error("OSC52 decode error:", e);
+      await navigator.clipboard.writeText(text);
+      this.stickyToastShown = false;
+      window.ToastService?.show({ ...notice, className: "clipboard-toast" });
+    } catch (err) {
+      // The browser refuses a write without the page's focus: one click on
+      // the notice's Copy takes it.
+      console.warn("Clipboard API failed, showing fallback:", err);
+      this.pendingCopy = text;
+      const pending = window.TerminalClipboard.pendingNotice(label, chars);
+      this.showToast(pending.title, "pending", text);
     }
   }
 
-  // Separate method for OSC52 to show different message
-  async copyToClipboardOsc52(text) {
-    // Add to history first
-    this.addToHistory(text);
-
-    try {
-      await navigator.clipboard.writeText(text);
-      // Non-blocking notification for OSC52
-      this.showToast("Clipboard updated by terminal", "success");
-    } catch (err) {
-      console.warn("Clipboard API failed, showing fallback:", err);
-      this.pendingCopy = text;
-      this.showToast("Click to copy", "pending", text);
-    }
+  // Side effect for terminal.programCopy. `enabled` is already a bool.
+  applyProgramCopy(enabled) {
+    this.programCopyEnabled = Boolean(enabled);
   }
 
   async copyToClipboard(text) {
@@ -9278,6 +9293,8 @@ class TerminalManager {
         "terminal.wrapLines": (value) => this.applyWrapLines(value),
         "terminal.autoCopy": (value) =>
           this.clipboardManager?.applyAutoCopy(value),
+        "terminal.programCopy": (value) =>
+          this.clipboardManager?.applyProgramCopy(value),
         // terminal.extraKeysVisible (desktop) and
         // terminal.extraKeysVisibleTouch (phones/tablets): each only acts on
         // its own device class, so applyAll() never hides a phone's bar via
@@ -17779,10 +17796,12 @@ class TerminalManager {
       );
     }
 
-    // OSC52 clipboard support (xterm.js 6.0+)
+    // OSC 52 (a program's copy): handled here and nowhere else. The rules in
+    // web/terminal-clipboard.js decide by the terminal it came from; true
+    // tells xterm.js the sequence is handled, and nothing answers it.
     if (terminal.parser?.registerOscHandler) {
       terminal.parser.registerOscHandler(52, (data) => {
-        this.clipboardManager.handleOsc52(data);
+        this.clipboardManager.handleTerminalCopy(id, data);
         return true;
       });
     }
@@ -18433,6 +18452,9 @@ class TerminalManager {
     if (!t) return;
 
     if (message.phase === "replay-start") {
+      // Output replayed after a reconnect is old output: an OSC 52 copy in it
+      // is dropped (web/terminal-clipboard.js) until "ready" below.
+      t.clipboardReplaying = true;
       t.awaitingReconnectReady = true;
       t.connectionStatus = "reconnecting";
       if (id === this.activeId) {
@@ -18455,6 +18477,18 @@ class TerminalManager {
 
     if (message.phase === "ready") {
       t.awaitingReconnectReady = false;
+      if (t.clipboardReplaying) {
+        // xterm.js parses written output later; the callback of an empty
+        // write runs once everything written before it (the replay) is
+        // parsed, so the flag stays up for all of the replay.
+        if (typeof t.terminal?.write === "function") {
+          t.terminal.write("", () => {
+            t.clipboardReplaying = false;
+          });
+        } else {
+          t.clipboardReplaying = false;
+        }
+      }
       if (id === this.activeId) {
         if (this.isTouchLayout()) {
           // On touch, focus means the keyboard: a reconnect never opens it.

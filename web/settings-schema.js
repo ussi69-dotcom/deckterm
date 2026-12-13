@@ -61,6 +61,20 @@ const SETTINGS_SCHEMA = [
     default: false,
     searchText: "auto copy clipboard select selection paste",
   },
+  // A program's copy (OSC 52), the rules in web/terminal-clipboard.js. On by
+  // default, as before those rules: a copy made in tmux inside a terminal
+  // reaches the browser only through it.
+  {
+    key: "terminal.programCopy",
+    category: "Terminal",
+    label: "Let programs copy to the clipboard",
+    description:
+      "A program in the terminal you are looking at may put text on your clipboard, at most once a second, with a notice each time; it can never read it. Off: nothing a program prints reaches the clipboard, so a copy made in tmux inside a terminal stays in tmux.",
+    type: "toggle",
+    default: true,
+    searchText:
+      "clipboard copy program osc 52 osc52 tmux nested remote ssh vim paste",
+  },
   // The extra-keys bar is remembered per device class: a phone wants it, a
   // desktop usually does not, and one shared value made a phone choice show
   // the bar on desktop too. Exactly one of these two entries is shown in the

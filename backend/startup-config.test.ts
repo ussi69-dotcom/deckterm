@@ -345,6 +345,36 @@ describe("validateStartupConfig: the tmux version (TMUX_BACKEND=1)", () => {
   });
 });
 
+// S12b: a tmux without get-clipboard cannot refuse a program's clipboard
+// read and runs with set-clipboard external; start-up says what that costs.
+describe("validateStartupConfig: a tmux that cannot refuse a clipboard read", () => {
+  const DEV = { DECKTERM_RUNTIME_ENV: "development", TMUX_BACKEND: "1" };
+  const tmux = { client: { status: "answered" as const, output: "tmux 3.4" }, server: null };
+  test("one warning (PATH) that names what is lost and the build script; nothing otherwise", () => {
+    const found = validateStartupConfig(DEV, {
+      ...LOOPBACK,
+      tmux,
+      tmuxClipboard: { status: "cannot_refuse_reads" },
+    });
+    expect(found).toHaveLength(1);
+    expect(found[0].level).toBe("warning");
+    expect(found[0].key).toBe("PATH");
+    expect(found[0].problem).toContain("set-clipboard external");
+    expect(found[0].problem).toContain("no longer reaches your browser");
+    expect(found[0].fix).toContain("scripts/build-tmux.sh");
+    for (const status of ["can_refuse_reads", "unknown"] as const) {
+      expect(validateStartupConfig(DEV, { ...LOOPBACK, tmux, tmuxClipboard: { status } })).toEqual([]);
+    }
+    // With TMUX_BACKEND off the tmux does not matter.
+    expect(
+      validateStartupConfig(
+        { DECKTERM_RUNTIME_ENV: "development" },
+        { ...LOOPBACK, tmux, tmuxClipboard: { status: "cannot_refuse_reads" } },
+      ),
+    ).toEqual([]);
+  });
+});
+
 describe("no-new-privileges with isolation (doctor follow-up to installer slice 9)", () => {
   const DEV_ENV = { DECKTERM_RUNTIME_ENV: "development" };
   const ISOLATED = { ...DEV_ENV, DECKTERM_OS_ISOLATION: "1" };
