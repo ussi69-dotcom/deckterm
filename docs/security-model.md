@@ -448,25 +448,43 @@ toasts and pushes follow only the person's own sessions.
 The reply chips are DeckTerm's fixed list and send only on a tap. One edge used to act: the
 agent-done marker ended a supervised task's judge step. The server now passes it on only after
 it has checked that no process of that agent still runs in the terminal; a forged marker
-printed while the agent runs is dropped (`backend/services/agent-done-gate.ts`). Database
-writes caused by markers are bounded too: at most one stored state row per second per terminal,
-and one agent-row write at a time per terminal, for the newest marker only.
+printed while the agent runs is dropped (`backend/services/agent-done-gate.ts`). The same check,
+and only it, removes the session's one-tap Resume record: a done marker printed while the agent
+runs, or a done marker for another agent, leaves the record in place (the start marker still
+records, as before). When the check drops a real end (a helper process of the agent outlives
+both looks, or the process list cannot be read), the record stays, so after a later crash the
+page can offer to resume an agent that had finished: the safe direction, an offer the person can
+ignore. Database writes caused by markers are bounded too: at most one stored state
+row per second per terminal, and one agent-row write at a time per terminal, for the newest
+marker only.
 
 Two effects act on a person's click, or without one, by design:
 
 - A plain `https://` address in the output opens in a new tab on a click, without a question;
   an OSC 8 link first shows its real address in a confirmation.
 - OSC 52 (a program's copy, also from a tmux inside a DeckTerm terminal, because DeckTerm runs
-  tmux with `set-clipboard on`) writes the browser clipboard without a click. The bounds: at
-  most 200 KB, a "Clipboard updated by terminal" notice, and the browser's own rules for
-  clipboard access. There is no rate limit, and any terminal open in the page can do it, so a
-  printed sequence can replace what the person pastes next. It is kept because copying from a
-  nested tmux or a remote shell depends on it.
+  tmux with `set-clipboard on`) writes the browser clipboard without a click, within these rules
+  (`web/terminal-clipboard.js`, design `docs/plans/2026-12-12-terminal-clipboard-design.md`):
+  only from the terminal the person is looking at (the active terminal of a visible page), never
+  from output replayed after a reconnect, at most one copy a second per terminal, at most 200 KB,
+  never an empty copy, and only while the setting "Let programs copy to the clipboard" is on (the
+  default). Each copy shows a notice naming the terminal and the number of characters; a copy
+  refused from another terminal shows at most one quiet notice per terminal per minute, and every
+  refusal is counted. A program in the terminal in view can still replace the clipboard: copying
+  from a nested tmux or a remote shell depends on it, and the setting turns it off.
+- A program can never read the clipboard: the page answers no OSC 52 read request, and no tmux
+  DeckTerm starts answers one with its paste buffer (DeckTerm's own and, under per-user
+  isolation, the root helper's): a tmux that has the `get-clipboard` option runs with it off; a
+  tmux without it cannot refuse a read, so it runs with `set-clipboard external` (then tmux
+  takes no program's copy either, and a copy made in a tmux inside a terminal no longer reaches
+  the browser; start-up and the doctors say so and name `scripts/build-tmux.sh`). The choice
+  follows what the running tmux reports, not its version. Under isolation it needs the root
+  helper of this release.
 
 The terminal area itself is the program's: it can draw anything there, including text that
 looks like DeckTerm. Tests with crafted output: `backend/untrusted-output.test.ts` (a real
 terminal of a real server), `backend/untrusted-output-pace.test.ts` (pushes, database writes,
-the agent-done check), `web/untrusted-output.test.js` (the page shows it as text), and the
+the agent-done check), `web/untrusted-output.test.js` (the page shows it as text), `web/terminal-clipboard.test.js` (the clipboard rules), and the
 parser tests in `backend/telemetry.test.ts` and `web/live-cwd.test.js`.
 
 ## 9. Per-user isolation

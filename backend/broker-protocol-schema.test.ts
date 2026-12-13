@@ -1,7 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import {
+  PROBE_SECRET,
+  probeClipboardRead,
+  tmuxHasGetClipboard,
+  tmuxProgramsOnThisMachine,
+} from "./test-support/osc52-probe";
 import {
   BROKER_PROTOCOL_SERVER_PROOF,
   brokerSpeaksServerProof,
@@ -836,7 +842,9 @@ describe("fixed options when the broker starts a person's tmux server", () => {
     ";", "set-option", "-g", "history-limit", "10000",
     ";", "set-option", "-g", "mouse", "off",
     ";", "set-option", "-gq", "copy-mode-line-numbers", "off",
-    ";", "set-option", "-s", "set-clipboard", "on",
+    ";", "set-option", "-sq", "get-clipboard", "off",
+    ";", "set-option", "-s", "set-clipboard", "external",
+    ";", "if-shell", "-F", "#{==:#{get-clipboard},off}", "set-option -s set-clipboard on",
     ";", "set-option", "-gq", "theme", "terminal",
   ];
   const SOCKET = "/home/alice/.deckterm/tmux/deckterm_deckterm-test.sock";
@@ -891,7 +899,10 @@ describe("fixed options when the broker starts a person's tmux server", () => {
         const shown = tmux(["display-message", "-p", "-t", SESSION, "#{history_limit}"]);
         expect(new TextDecoder().decode(shown.stdout).trim()).toBe("10000");
         const clip = tmux(["show-options", "-s", "set-clipboard"]);
-        expect(new TextDecoder().decode(clip.stdout).trim()).toBe("set-clipboard on");
+        // S12b: external on a tmux without get-clipboard (it cannot refuse a read).
+        expect(new TextDecoder().decode(clip.stdout).trim()).toBe(
+          tmuxHasGetClipboard(TMUX!) === false ? "set-clipboard external" : "set-clipboard on",
+        );
         const mouse = tmux(["show-options", "-g", "mouse"]);
         expect(new TextDecoder().decode(mouse.stdout).trim()).toBe("mouse off");
       } finally {
@@ -900,6 +911,49 @@ describe("fixed options when the broker starts a person's tmux server", () => {
       }
     },
   );
+
+  // S12b: the root helper's own command sequence on the real tmux programs of
+  // this machine, sorted by whether they have get-clipboard (see
+  // backend/test-support/osc52-probe.ts). A program asks for the clipboard
+  // after a copy: never an answer; the copy is kept only where tmux can refuse
+  // the read.
+  const PROGRAMS = tmuxProgramsOnThisMachine();
+  for (const [kind, binary] of [
+    ["with", PROGRAMS.withGetClipboard],
+    ["without", PROGRAMS.withoutGetClipboard],
+  ] as const) {
+    test.skipIf(!binary)(
+      `a tmux ${kind} get-clipboard (${binary ?? "SKIPPED: none on this machine; set DECKTERM_TEST_TMUX"}) started with the helper's sequence answers no clipboard read`,
+      async () => {
+        const [starting] = runCases([
+          { kind: "spawn", argv: [...SPAWN, ...NEW_SESSION], server_up: false },
+        ]);
+        const dir = mkdtempSync(join(tmpdir().length > 60 ? "/tmp" : tmpdir(), "dkp3c-"));
+        const sock = join(dir, "s.sock");
+        const env = { HOME: dir, PATH: `${dirname(binary!)}:/usr/bin:/bin`, LANG: "C.UTF-8" };
+        const tmux = (args: string[]) =>
+          Bun.spawnSync([binary!, "-S", sock, ...args], { env, stdout: "pipe", stderr: "pipe" });
+        try {
+          const args = starting!.argv!.slice(3).map((a) => (a === "/tmp" ? dir : a));
+          const started = tmux(args);
+          expect(new TextDecoder().decode(started.stderr)).toBe("");
+          expect(started.exitCode).toBe(0);
+          const clip = tmux(["show-options", "-sv", "set-clipboard"]).stdout.toString().trim();
+          expect(clip).toBe(kind === "with" ? "on" : "external");
+          const { reply, buffer } = await probeClipboardRead({ binary: binary!, socket: sock, dir, env });
+          expect(reply).toBe("");
+          expect(buffer).toBe(kind === "with" ? PROBE_SECRET : "");
+        } finally {
+          // Every shell gets `exit`; a server with no session ends by itself.
+          const panes = tmux(["list-panes", "-a", "-F", "#{pane_id}"]).stdout.toString().split("\n");
+          for (const pane of panes) if (pane) tmux(["send-keys", "-t", pane, "exit", "Enter"]);
+          const deadline = Date.now() + 5_000;
+          while (Date.now() < deadline && tmux(["list-sessions"]).exitCode === 0) await Bun.sleep(100);
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
+    );
+  }
 });
 
 describe("client side of protocol 3", () => {

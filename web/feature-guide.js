@@ -39,6 +39,10 @@
     settings:
       "Appearance, terminal and notification options, saved on the server for your account",
     clipboard: "Everything you copied in DeckTerm; click an entry to paste it again",
+    // A program's copy (OSC 52, web/terminal-clipboard.js); the switch is the
+    // setting "Let programs copy to the clipboard".
+    "terminal-copy":
+      "A program in the terminal you are looking at may copy text to your clipboard; each copy shows a notice",
     "toggle-extra-keys":
       "Show a row of keys a phone keyboard lacks: Esc, Tab, Ctrl and the arrows",
     "wrap-lines":
@@ -150,6 +154,7 @@
     { title: "Quick replies", featureId: "quick-replies" },
     { title: "Attention dot", featureId: "attention-dot" },
     { title: "Resume", featureId: "agent-resume" },
+    { title: "Copy from programs", featureId: "terminal-copy" },
   ]);
 
   // Zero-terminal launcher: three quiet tips. `text` is deliberately shorter

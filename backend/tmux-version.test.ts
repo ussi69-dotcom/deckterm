@@ -15,6 +15,9 @@ import {
   gatherTmuxFacts,
   isBelowTmuxMinimum,
   parseTmuxVersion,
+  askTmuxClipboardRefusal,
+  tmuxClipboardFinding,
+  tmuxClipboardMessage,
   tmuxSplitFinding,
   tmuxSplitMessage,
   tmuxVersionVerdict,
@@ -267,5 +270,69 @@ describe("the Setup panel's doctor", () => {
     expect(same.checks.some((c) => c.message.includes("already running on DeckTerm's socket"))).toBe(false);
     const old = await panel('echo "tmux 3.2"', 'echo "3.2"');
     expect(old.checks).toContainEqual(expect.objectContaining({ status: "failed", message: expect.stringMatching(/^tmux 3\.2 is older than 3\.4/) }));
+  });
+});
+
+// S12b: whether the tmux program can refuse a program's clipboard read, asked
+// of stand-ins here (the real programs: backend/services/tmux-server-options.test.ts).
+describe("the clipboard read", () => {
+  async function clipboardFake(dir: string, body: string): Promise<string> {
+    const bin = join(dir, "bin");
+    await mkdir(bin, { recursive: true });
+    await writeFile(
+      join(bin, "tmux"),
+      ["#!/bin/bash", 'if [ "$1" = "-V" ]; then echo "tmux 3.4"; exit 0; fi', 'if [[ "$*" == *get-clipboard* ]]; then', `  ${body}`, "fi", 'if [[ "$*" == *display-message* ]]; then echo "3.4"; exit 0; fi', "exit 3", ""].join("\n"),
+    );
+    await chmod(join(bin, "tmux"), 0o755);
+    return join(bin, "tmux");
+  }
+
+  test("the answer decides: the option's value, a refusal of the option, or anything else", async () => {
+    const dir = box();
+    const can = await clipboardFake(join(dir, "a"), 'echo "get-clipboard buffer"; exit 0');
+    const cannot = await clipboardFake(join(dir, "b"), 'echo "invalid option: get-clipboard" >&2; exit 1');
+    const odd = await clipboardFake(join(dir, "c"), 'echo "something else"; exit 0');
+    const hung = await clipboardFake(join(dir, "d"), "exec /bin/sleep 20");
+    const env = { PATH: "/usr/bin:/bin" };
+    expect(await askTmuxClipboardRefusal({ binary: can, env })).toEqual({ status: "can_refuse_reads" });
+    expect(await askTmuxClipboardRefusal({ binary: cannot, env })).toEqual({ status: "cannot_refuse_reads" });
+    expect(await askTmuxClipboardRefusal({ binary: odd, env })).toEqual({ status: "unknown" });
+    expect(await askTmuxClipboardRefusal({ binary: hung, env, timeoutMs: 300 })).toEqual({ status: "unknown" });
+  });
+
+  test("only a tmux that cannot refuse gets a line: what is lost and how to get it back", () => {
+    expect(tmuxClipboardFinding({ status: "can_refuse_reads" })).toBeNull();
+    expect(tmuxClipboardFinding({ status: "unknown" })).toBeNull();
+    expect(tmuxClipboardFinding(null)).toBeNull();
+    const message = tmuxClipboardMessage({ status: "cannot_refuse_reads" })!;
+    expect(message).toContain("cannot refuse a program's request to read the clipboard");
+    expect(message).toContain("set-clipboard external");
+    expect(message).toContain("a copy made in a tmux (or vim, or over ssh) inside a DeckTerm terminal no longer reaches your browser");
+    expect(message).toContain("scripts/build-tmux.sh");
+  });
+
+  test("the Setup panel's doctor carries the line for such a tmux", async () => {
+    const dir = box();
+    const socket = join(dir, "s.sock");
+    await socketAt(socket);
+    const binary = await clipboardFake(dir, 'echo "invalid option: get-clipboard" >&2; exit 1');
+    const envFile = join(dir, ".env");
+    writeFileSync(envFile, ["PORT=4291", "HOST=127.0.0.1", "TMUX_BACKEND=1", `ALLOWED_FILE_ROOTS=${dir}`, ""].join("\n"));
+    const script = join(dir, "doctor.sh");
+    writeFileSync(script, "#!/bin/bash\necho 'OK: doctor checks completed'\n");
+    await chmod(script, 0o755);
+    const report = await runOnboardingDoctor({
+      cwd: dir,
+      scriptPath: script,
+      envFile,
+      env: { PATH: `${join(binary, "..")}:/usr/bin:/bin`, HOME: dir, DECKTERM_STATE_DIR: join(dir, "state"), DECKTERM_DOCTOR_LIFECYCLE: "0" },
+      lifecycle: null,
+      needrestartConfigDir: join(dir, "needrestart"),
+      tmuxSocketPath: socket,
+    });
+    const lines = report.checks.filter((c) => c.message.includes("cannot refuse a program's request to read the clipboard"));
+    expect(lines).toHaveLength(1);
+    expect(lines[0].status).toBe("warning");
+    expect(lines[0].message).toContain("scripts/build-tmux.sh");
   });
 });

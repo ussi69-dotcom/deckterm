@@ -25,6 +25,7 @@ import {
 } from "./services/completion-push-pace";
 import { createAgentDoneGate } from "./services/agent-done-gate";
 import {
+  createAgentResumeRecorder,
   createAgentResumeWriter,
   queueAgentResumeEvents,
   type AgentResumeIntent,
@@ -366,4 +367,77 @@ test("agent-done markers of several names printed in a loop still start at most 
       spacingMs - 2,
     );
   }
+});
+
+// S12b: the agent-done marker no longer clears the one-tap resume record by
+// itself. The record's writer gets the starts of a read; a done goes to the
+// same agent-done gate the task runner's edge goes through, and only the
+// gate's verdict (the agent's process has gone) clears the record, and only
+// the record of that agent.
+test("a forged agent-done marker keeps the resume record; the done marker after the agent ended clears it", async () => {
+  type Term = { id: string };
+  const term: Term = { id: "t7" };
+  const runs: AgentResumeIntent[] = [];
+  const writer = createAgentResumeWriter(async (intent) => {
+    runs.push(intent);
+  });
+  const recorder = createAgentResumeRecorder(writer);
+  let tree: string[] = ["bash", "node /usr/local/bin/claude --resume"];
+  const gate = createAgentDoneGate<Term>({
+    readProcessTree: async () => tree,
+    forward: (_term, agentName) => recorder.agentEnded(agentName),
+    spacingMs: 20,
+  });
+  // As server.ts: the starts of a read to the recorder, every done to the gate.
+  const feed = (chunk: string, state?: ShellIntegrationParseState) => {
+    const parsed = parseShellIntegrationChunk(chunk, state);
+    recorder.output(parsed.events);
+    for (const event of parsed.events) {
+      if (event.type === "agent-done") gate.edge(term, event.agentName);
+    }
+    return parsed.state;
+  };
+  const sid = "0f0e0d0c-1111-2222-3333-444455556666";
+  let state = feed(marker("agent;claude;start;sid=" + sid));
+  await Bun.sleep(10);
+  expect(runs).toEqual([{ type: "start", agentName: "claude", sessionId: sid }]);
+  // Forged while claude runs: for claude itself, and for codex, which does
+  // not run at all (the gate passes codex on, but the record is claude's).
+  state = feed(marker("agent;claude;done;0") + marker("agent;codex;done;0"), state);
+  await Bun.sleep(120);
+  expect(runs).toEqual([{ type: "start", agentName: "claude", sessionId: sid }]);
+  // claude has ended; the wrapper prints its marker.
+  tree = ["bash"];
+  feed(marker("agent;claude;done;0"), state);
+  await Bun.sleep(60);
+  expect(runs).toEqual([
+    { type: "start", agentName: "claude", sessionId: sid },
+    { type: "ended", agentName: "claude" },
+  ]);
+});
+
+test("a done edge whose agent was started again before the gate's verdict keeps the new record", async () => {
+  const runs: AgentResumeIntent[] = [];
+  const writer = createAgentResumeWriter(async (intent) => {
+    runs.push(intent);
+  });
+  const recorder = createAgentResumeRecorder(writer);
+  const first = parseShellIntegrationChunk(marker("agent;codex;start"));
+  recorder.output(first.events);
+  // The done and a new start in one read; the gate's verdict comes after.
+  const second = parseShellIntegrationChunk(
+    marker("agent;codex;done;0") + marker("agent;codex;start"),
+    first.state,
+  );
+  recorder.output(second.events);
+  recorder.agentEnded("codex");
+  await Bun.sleep(20);
+  expect(runs.every((intent) => intent.type === "start")).toBe(true);
+  // After a server restart the recorder knows no start: the verdict goes to
+  // the writer with the agent's name, and the database keeps a record of
+  // another agent (clearAgentSessionOf matches the name).
+  const fresh = createAgentResumeRecorder(writer);
+  fresh.agentEnded("claude");
+  await Bun.sleep(20);
+  expect(runs[runs.length - 1]).toEqual({ type: "ended", agentName: "claude" });
 });

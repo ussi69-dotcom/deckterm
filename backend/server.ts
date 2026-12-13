@@ -62,7 +62,12 @@ import {
   sendTerminalOutput,
 } from "./services/socket-output-flow";
 import { terminalCapRefusal } from "./services/terminal-caps";
-import { askTmuxServerVersion, gatherTmuxFacts } from "./tmux-version";
+import {
+  askTmuxClipboardRefusal,
+  askTmuxServerVersion,
+  checkTmuxClient,
+  gatherTmuxFacts,
+} from "./tmux-version";
 import {
   HEALTH_CACHE_MS,
   checkDatabase,
@@ -147,8 +152,8 @@ import {
 } from "./services/person-settings";
 import { createAgentDoneGate } from "./services/agent-done-gate";
 import {
+  createAgentResumeRecorder,
   createAgentResumeWriter,
-  queueAgentResumeEvents,
   type AgentResumeWriter,
 } from "./services/agent-resume-writes";
 import { takeCompletionPush } from "./services/completion-push-pace";
@@ -397,6 +402,7 @@ import {
   listTerminalSessionsForActor,
   listWildcardGrantPrincipals,
   clearAgentSession,
+  clearAgentSessionOf,
   listCodexAgentRowsInFolder,
   markTerminalSessionEnded,
   markUserReviewed,
@@ -709,6 +715,9 @@ type Terminal = {
   // S12: hands the agent-row writes to agentResumeWrite one at a time, the
   // newest marker only (services/agent-resume-writes.ts).
   agentResumeWriter?: AgentResumeWriter;
+  // S12b: the starts go to the writer; a done clears the record only after
+  // the agent-done gate saw the agent's process gone.
+  agentResumeRecorder?: ReturnType<typeof createAgentResumeRecorder>;
   // S3: the user closed this terminal (DELETE, or the close-later window
   // expired): a late agent start must not record resume data again.
   agentResumeClosedByUser?: boolean;
@@ -1032,11 +1041,14 @@ function notifyAgentDone(
 }
 // S12: the agent-done marker is terminal output, so anything printed can
 // forge it. An edge reaches the bridge only once no process of that agent
-// runs in the terminal any more (services/agent-done-gate.ts).
+// runs in the terminal any more (services/agent-done-gate.ts). S12b: the same
+// verdict, and only it, clears the session's one-tap resume record.
 const agentDoneGate = createAgentDoneGate<Terminal>({
   readProcessTree: (term) => readTerminalProcessTree(term),
-  forward: (term, agentName) =>
-    notifyAgentDone(term.ownerId, term.id, agentName),
+  forward: (term, agentName) => {
+    notifyAgentDone(term.ownerId, term.id, agentName);
+    term.agentResumeRecorder?.agentEnded(agentName);
+  },
 });
 const terminalSockets = new Map<string, Set<ServerWebSocket<WsData>>>();
 type TerminalReconnectState = {
@@ -1259,7 +1271,11 @@ function applyParsedShellIntegrationState(
   // file before acting, so this stays a plain notification.
   for (const event of parsed.events) {
     if (event.type === "agent-done") {
-      if (agentDoneBridge) agentDoneGate.edge(term, event.agentName);
+      // The gate checks the process list before anything acts on the edge:
+      // the task runner's bridge, and (primary handle) the resume record.
+      if (agentDoneBridge || isPrimaryHandle(term)) {
+        agentDoneGate.edge(term, event.agentName);
+      }
     } else if (event.type === "tool-used") {
       recordToolEvent(term, event);
     }
@@ -1281,10 +1297,12 @@ function applyParsedShellIntegrationState(
 
 // S3 one-tap resume (design 6). The session row remembers the agent that is
 // alive in it: recorded on the shell marker's agent start (name, validated
-// id, folder), cleared on agent done. An ENDED row that still names an agent
-// therefore had its agent alive when the session died (tmux crash, reboot).
-// The marker is forgeable pane output: the parser keeps only a UUID id, and
-// the resume route validates every stored value again.
+// id, folder), cleared when that agent has ended. An ENDED row that still
+// names an agent therefore had its agent alive when the session died (tmux
+// crash, reboot). The marker is forgeable pane output: the parser keeps only
+// a UUID id, and the resume route validates every stored value again. S12b:
+// the done marker clears nothing by itself; the agent-done gate's verdict
+// (the agent's process is gone) does, through agentResumeRecorder.
 function recordAgentResumeEvents(
   term: Terminal,
   events: ReturnType<typeof parseShellIntegrationChunk>["events"],
@@ -1301,14 +1319,18 @@ function recordAgentResumeEvents(
         if (term.agentResumeClosedByUser) return;
         recordAgentSession(db, term.id, { agentName, sessionId, cwd });
       });
-    } else {
+    } else if (intent.type === "ended") {
+      const { agentName } = intent;
       queueAgentResumeWrite(term, (db) => {
-        clearAgentSession(db, term.id);
+        clearAgentSessionOf(db, term.id, agentName);
       });
     }
+    // A plain "done" intent (a done marker not yet checked) is never handed
+    // to this writer: the recorder passes on starts only.
     return term.agentResumeWrite ?? Promise.resolve();
   });
-  queueAgentResumeEvents(term.agentResumeWriter, events);
+  term.agentResumeRecorder ??= createAgentResumeRecorder(term.agentResumeWriter);
+  term.agentResumeRecorder.output(events);
 }
 
 function queueAgentResumeWrite(
@@ -18300,11 +18322,25 @@ async function startOwnedWebServer(
   // check itself stays pure. It asks the tmux this server will run (the first
   // tmux on PATH, with the environment the backend gives tmux) and, when one
   // is running, the tmux server on this instance's own socket; both with a
-  // short timeout, and neither starts a server.
+  // short timeout, and neither starts this instance's server.
   const tmuxFacts = TMUX_BACKEND
     ? await gatherTmuxFacts({
         env: sanitizeTerminalEnv(process.env),
         socketPath: TMUX_SOCKET_PATH,
+      })
+    : null;
+  // S12b: whether that tmux can refuse a program's clipboard read (a
+  // throwaway server on a private socket, never this instance's server).
+  // Asked only of a supported tmux: one that start-up refuses is asked
+  // nothing more than its version.
+  const tmuxProgram =
+    tmuxFacts && checkTmuxClient(tmuxFacts.client).kind === "supported"
+      ? Bun.which("tmux", { PATH: sanitizeTerminalEnv(process.env).PATH ?? "" })
+      : null;
+  const tmuxClipboard = tmuxProgram
+    ? await askTmuxClipboardRefusal({
+        binary: tmuxProgram,
+        env: sanitizeTerminalEnv(process.env),
       })
     : null;
   // The broker check below runs only with isolation on, outside CI and test,
@@ -18338,6 +18374,7 @@ async function startOwnedWebServer(
     host,
     port,
     tmux: tmuxFacts,
+    tmuxClipboard,
     noNewPrivileges: brokerCheckRuns ? readNoNewPrivs() : null,
   });
   // Company sign-in plan, slice O1: only when DECKTERM_OIDC_REQUIRED is set
@@ -18647,6 +18684,34 @@ async function startOwnedWebServer(
       );
     } else if (recovery.ok && recovery.value > 0) {
       console.log(`[tmux] Recovered ${recovery.value} session(s)`);
+    }
+    // S12b: the tmux server outlives a restart of the service, and its
+    // options were set only when a terminal was created, so a server an
+    // older release started may still answer a program's clipboard read.
+    // Apply today's options to it now, also with no recovered session; a
+    // server that is not running is left alone (none is started). Bounded;
+    // no answer costs one log line, never the start.
+    if (tmuxTerminalBackend) {
+      const backend = tmuxTerminalBackend;
+      const options = await runWithDeadline(
+        () => backend.applyServerOptionsIfRunning(),
+        STARTUP_TMUX_TIMEOUT_MS,
+      );
+      const outcome = options.ok ? options.value : "no_answer";
+      if (outcome === "applied") {
+        console.log(
+          "[tmux] applied DeckTerm's server options to the running tmux server (a program's clipboard read is never answered)",
+        );
+      } else if (outcome === "no_answer") {
+        startupTmuxNoAnswer.add("the server options");
+        console.error(
+          `[tmux] server options: no answer from tmux within ${STARTUP_TMUX_TIMEOUT_MS} ms; starting without them. They are set again when the next terminal is created.`,
+        );
+      } else if (outcome === "failed") {
+        console.error(
+          "[tmux] server options: tmux refused them at start-up; starting without them. They are set again when the next terminal is created.",
+        );
+      }
     }
     // Not awaited: the port must not wait for one more question to tmux.
     void reportStartupTmuxFault();

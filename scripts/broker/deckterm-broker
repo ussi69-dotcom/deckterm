@@ -649,29 +649,38 @@ def tmux_command_literal(value):
     keeps tmux_format_literal alone."""
     return tmux_format_literal(value).replace("%", "%%")
 
-# The options a per-user tmux server gets when the broker starts it (protocol
-# 3): the same values DeckTerm pins on its own tmux servers
+# The commands a per-user tmux server gets when the broker starts it
+# (protocol 3): the same as DeckTerm runs on its own tmux servers
 # (TmuxTerminalBackend.ensureServerOptions). Constants only; no caller input.
-# -q keeps a tmux without the option (theme and copy-mode-line-numbers are
-# newer than tmux 3.4) from failing the command sequence.
-TMUX_SERVER_OPTIONS = (
-    ("-g", "history-limit", "10000"),
-    ("-g", "mouse", "off"),
-    ("-gq", "copy-mode-line-numbers", "off"),
-    ("-s", "set-clipboard", "on"),
-    ("-gq", "theme", "terminal"),
+# -q keeps a tmux without the option (theme, copy-mode-line-numbers and
+# get-clipboard are not in every tmux) from failing the command sequence.
+# Clipboard (S12b): with set-clipboard on, tmux also answers a program's
+# request to READ the clipboard with its newest paste buffer, unless
+# get-clipboard is off, and a tmux without that option cannot turn it off.
+# So set-clipboard starts as external (tmux then neither answers a read nor
+# takes a program's copy) and goes on only when this tmux reports
+# get-clipboard off. if-shell -F reads a tmux format; it runs no shell.
+TMUX_SERVER_COMMANDS = (
+    ("set-option", "-g", "history-limit", "10000"),
+    ("set-option", "-g", "mouse", "off"),
+    ("set-option", "-gq", "copy-mode-line-numbers", "off"),
+    ("set-option", "-sq", "get-clipboard", "off"),
+    ("set-option", "-s", "set-clipboard", "external"),
+    ("if-shell", "-F", "#{==:#{get-clipboard},off}",
+     "set-option -s set-clipboard on"),
+    ("set-option", "-gq", "theme", "terminal"),
 )
 
 
 def tmux_server_start_argv(first):
     """The tmux command sequence for the request that starts a per-user
-    server: start-server, then the fixed options, then the request itself
+    server: start-server, then the fixed commands, then the request itself
     (`first`, already rebuilt by build_tmux_subcmd_argv). The options are set
     before the first session exists, so its first pane already gets the
     history limit. A lone ";" argument separates tmux commands."""
     out = ["start-server"]
-    for flag, name, value in TMUX_SERVER_OPTIONS:
-        out += [";", "set-option", flag, name, value]
+    for command in TMUX_SERVER_COMMANDS:
+        out += [";"] + list(command)
     if first != ["start-server"]:
         out += [";"] + list(first)
     return out

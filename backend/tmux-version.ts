@@ -11,10 +11,16 @@
 // server, and a 3.8 client cannot attach to a 3.4 server). DeckTerm attaches
 // on every terminal open, so client and server must be the same version.
 //
-// This module only asks: it never starts, stops or reconfigures a tmux
-// server. It imports no package (the installer runs without node_modules).
+// This module only asks: it never starts, stops or reconfigures DeckTerm's
+// tmux server. One question (askTmuxClipboardRefusal) is put to the tmux
+// program itself, through a throwaway server on a private socket in a new
+// temporary folder: that server has no session, so it exits by itself at
+// once, and the folder is removed. It imports no package (the installer runs
+// without node_modules).
 
-import { lstatSync } from "node:fs";
+import { lstatSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 /** The oldest tmux DeckTerm supports (Ubuntu 24.04's version). */
 export const TMUX_MINIMUM = { major: 3, minor: 4 } as const;
@@ -289,5 +295,84 @@ export function tmuxSplitFinding(client: TmuxVersion, server: TmuxServerFact): T
  *  panel print the same text, so the panel shows it once). */
 export function tmuxSplitMessage(client: TmuxVersion, server: TmuxServerFact): string | null {
   const finding = tmuxSplitFinding(client, server);
+  return finding ? `${finding.problem} ${finding.fix}` : null;
+}
+
+// --- The clipboard read (S12b) ---------------------------------------------
+//
+// With set-clipboard on, tmux answers a program's request to READ the
+// clipboard (OSC 52 with "?") with its newest paste buffer, unless the server
+// option get-clipboard is off. A tmux without that option cannot refuse the
+// read, so DeckTerm runs it with set-clipboard external
+// (TmuxTerminalBackend.ensureServerOptions and the root helper): then tmux
+// neither answers a read nor takes a program's copy, and a copy made in a
+// tmux inside a terminal no longer reaches the browser. Design:
+// docs/plans/2026-12-12-terminal-clipboard-design.md.
+
+/** Whether this tmux program has the get-clipboard option. */
+export type TmuxClipboardFact =
+  | { status: "can_refuse_reads" }
+  | { status: "cannot_refuse_reads" }
+  /** It did not answer in time, or answered something else. */
+  | { status: "unknown" };
+
+/**
+ * Asks the tmux program `binary` whether it knows the get-clipboard option.
+ * It never touches DeckTerm's own server: a throwaway server on a private
+ * socket in a new temporary folder runs `start-server ; show-options -s
+ * get-clipboard` and, having no session, exits by itself; the folder is
+ * removed afterwards. Decided by what tmux answers, not by its version.
+ */
+export async function askTmuxClipboardRefusal({
+  binary,
+  env,
+  timeoutMs = TMUX_VERSION_TIMEOUT_MS,
+}: {
+  binary: string;
+  env: Record<string, string | undefined>;
+  timeoutMs?: number;
+}): Promise<TmuxClipboardFact> {
+  // A socket path must stay short (tmux refuses one of about 100 characters).
+  const base = join(tmpdir(), "dkclip-XXXXXX").length > 80 ? "/tmp" : tmpdir();
+  let dir: string;
+  try {
+    dir = mkdtempSync(join(base, "dkclip-"));
+  } catch {
+    return { status: "unknown" };
+  }
+  try {
+    const run = await runBounded(
+      [binary, "-f", "/dev/null", "-S", join(dir, "probe"), "start-server", ";", "show-options", "-s", "get-clipboard"],
+      env,
+      timeoutMs,
+    );
+    if (run.timedOut || run.exitCode === null) return { status: "unknown" };
+    if (run.exitCode === 0 && /^get-clipboard\s/.test(run.stdout)) {
+      return { status: "can_refuse_reads" };
+    }
+    if (/(invalid|unknown) option: get-clipboard/.test(run.stderr + run.stdout)) {
+      return { status: "cannot_refuse_reads" };
+    }
+    return { status: "unknown" };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** The warning for a tmux that cannot refuse a clipboard read; null otherwise
+ *  (an unknown answer adds no line). Start-up and both doctors use it. */
+export function tmuxClipboardFinding(fact: TmuxClipboardFact | null | undefined): TmuxFinding | null {
+  if (fact?.status !== "cannot_refuse_reads") return null;
+  return {
+    level: "warning",
+    problem:
+      "This tmux has no get-clipboard option, so it cannot refuse a program's request to read the clipboard; DeckTerm therefore runs it with set-clipboard external, and a copy made in a tmux (or vim, or over ssh) inside a DeckTerm terminal no longer reaches your browser.",
+    fix: "To get those copies back, build a newer tmux in the service account's home without root with scripts/build-tmux.sh and put it first on the service's PATH (stop the running tmux server before switching versions; its sessions end).",
+  };
+}
+
+/** The same as one doctor line. */
+export function tmuxClipboardMessage(fact: TmuxClipboardFact | null | undefined): string | null {
+  const finding = tmuxClipboardFinding(fact);
   return finding ? `${finding.problem} ${finding.fix}` : null;
 }

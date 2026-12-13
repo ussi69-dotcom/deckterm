@@ -99,6 +99,8 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 
 ### Security
 
+- A program's copy to the clipboard (the OSC 52 escape, also used by tmux inside a terminal) is taken only from the terminal you are looking at, at most once a second and 200 KB, with a notice that names the terminal and the number of characters; a copy tried from another terminal is dropped, with at most one quiet notice per terminal per minute. A program can no longer read anything back: no tmux DeckTerm starts answers a clipboard read with its paste buffer. On a tmux without the `get-clipboard` option (the system tmux of Ubuntu 24.04) that also means a copy made in a tmux inside a terminal no longer reaches the browser; start-up and the doctors say so, and `scripts/build-tmux.sh` builds a tmux that keeps it. With per-user isolation, run the root step again to install the root helper of this release. A new setting, "Let programs copy to the clipboard" (Settings, Terminal, on by default), turns copies from programs off.
+- An "agent is done" marker printed while the agent still runs no longer removes the session's one-tap Resume offer: it goes only after DeckTerm has seen the agent's process end.
 - Tasks need the same permission as opening a terminal, and their folder checks hold against links, a folder that disappears and access withdrawn while they run.
 - The setup answers no longer show folder paths to people who do not need them.
 - Names and terminal text in the Sessions sheet and the folder picker are always shown as text, never as page markup.

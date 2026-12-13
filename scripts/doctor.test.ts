@@ -153,6 +153,26 @@ test("a tmux below 3.4 on PATH is a FAIL; 3.8 is fine", async () => {
   expect(current.exitCode).toBe(0);
 });
 
+// S12b: a tmux that has no get-clipboard option cannot refuse a program's
+// clipboard read; DeckTerm runs it with set-clipboard external and the doctor
+// says what that costs. A stand-in tmux answers as tmux 3.4 does.
+test("a tmux without get-clipboard gets one WARN line naming what is lost and scripts/build-tmux.sh", async () => {
+  const box = await sandbox();
+  const envFile = join(box.root, "settings.env");
+  await writeFile(envFile, settings(box, ["DECKTERM_RUNTIME_ENV=development", "TMUX_BACKEND=1", `ALLOWED_FILE_ROOTS=${box.home}`]));
+  await fakeTool(
+    box.bin,
+    "tmux",
+    'if [ "$1" = "-V" ]; then echo "tmux 3.4"; exit 0; fi; case "$*" in *get-clipboard*) echo "invalid option: get-clipboard" >&2; exit 1;; esac; exit 3',
+  );
+  const run = await runDoctor(box, [envFile]);
+  const lines = run.stdout.split("\n").filter((line) => line.includes("cannot refuse a program's request to read the clipboard"));
+  expect(lines).toHaveLength(1);
+  expect(lines[0].startsWith("WARN: ")).toBe(true);
+  expect(lines[0]).toContain("scripts/build-tmux.sh");
+  expect(failLines(run.stdout)).toEqual([]);
+});
+
 test("the settings file is data: command substitution, backticks, quotes and newlines in values run nothing", async () => {
   const box = await sandbox();
   const marker = join(box.root, "pwned");
