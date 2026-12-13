@@ -2559,6 +2559,20 @@ class ExtraKeysManager {
 
     this.quickRepliesEl = document.getElementById("quick-replies");
     this.renderQuickReplies();
+    this.needsYouEl = document.getElementById("needs-you-card");
+    this.needsYouKey = "";
+    this.needsYouBusy = false;
+    // The question the person folded to its title (the card covers the
+    // bottom of the terminal); a new question shows unfolded again.
+    this.needsYouFolded = "";
+    this.needsYouEl?.addEventListener("click", (e) => {
+      if (e.target?.closest?.("button[data-toggle]")) {
+        this.toggleNeedsYouFolded();
+        return;
+      }
+      const button = e.target?.closest?.("button[data-choice]");
+      if (button) void this.answerNeedsYou(button.getAttribute("data-choice"));
+    });
     this.setupRowOverflowFade();
 
     // Setup toggle button handler
@@ -2822,10 +2836,101 @@ class ExtraKeysManager {
     root.dataset.state = helpers.getQuickReplyState({
       agentState: active?.agentState ?? null,
     });
+    this.syncNeedsYouCard(active, visible);
     if (root.hidden === !visible) return;
     root.hidden = !visible;
     this.updateRowOverflowFade(root);
     if (relayout) this.tm?.handleViewportResize?.();
+  }
+
+  // The "needs you" card above the chips: the agent's question with one
+  // button per choice, only where the chips show and only while the agent
+  // waits (needs-you-card.js decides). It floats over the terminal (see
+  // .needs-you-anchor in styles.css), so showing or hiding it needs no
+  // layout pass and never resizes the terminal.
+  syncNeedsYouCard(active, chipsVisible) {
+    const el = this.needsYouEl;
+    const helpers = window.NeedsYouCard;
+    if (!el || !helpers) return;
+    const card = helpers.normalizeNeedsYouCard(active?.needsYou ?? null);
+    const show = helpers.shouldShowNeedsYouCard({
+      chipsVisible,
+      agentStatus: active?.agentStatus ?? null,
+      card,
+      answeredFingerprint: active?.needsYouAnswered ?? null,
+    });
+    const question = show ? `${this.tm?.activeId}:${card.fingerprint}` : "";
+    const collapsed = show && this.needsYouFolded === question;
+    const key = question + (collapsed ? ":folded" : "");
+    if (key !== this.needsYouKey) {
+      this.needsYouKey = key;
+      el.dataset.busy = "false";
+      if (show) helpers.renderNeedsYouCard(document, el, card, { collapsed });
+      else el.replaceChildren();
+    }
+    el.hidden = !show;
+  }
+
+  // The card's head: fold the question now shown to its title, or unfold it.
+  toggleNeedsYouFolded() {
+    const helpers = window.NeedsYouCard;
+    const id = this.tm?.activeId;
+    const active = this.tm?.terminals?.get(id);
+    const card = helpers?.normalizeNeedsYouCard(active?.needsYou ?? null);
+    if (!card) return;
+    const question = `${id}:${card.fingerprint}`;
+    this.needsYouFolded = this.needsYouFolded === question ? "" : question;
+    this.syncQuickReplies({ relayout: false });
+  }
+
+  // A tap on the card: the server re-reads the screen and types the choice
+  // only if the question is still the one drawn (409 otherwise, explained
+  // in one sentence by access-denied.js).
+  async answerNeedsYou(choice) {
+    const helpers = window.NeedsYouCard;
+    const id = this.tm?.activeId;
+    const active = this.tm?.terminals?.get(id);
+    if (!helpers || !active || this.needsYouBusy) return;
+    const card = helpers.normalizeNeedsYouCard(active.needsYou ?? null);
+    const body = helpers.buildNeedsYouAnswerBody(card, choice);
+    if (!body) return;
+    this.needsYouBusy = true;
+    if (this.needsYouEl) this.needsYouEl.dataset.busy = "true";
+    let result;
+    try {
+      const response = await fetch(
+        `/api/terminals/${encodeURIComponent(id)}/needs-you`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        },
+      );
+      const payload = await response.json().catch(() => null);
+      result = helpers.planNeedsYouAnswerResult({
+        status: response.status,
+        payload,
+        describe: (p, status) =>
+          window.AccessDenied?.refusalText?.(p, { status }) ?? "",
+      });
+    } catch {
+      result = helpers.planNeedsYouAnswerResult({ status: 0, payload: null });
+    } finally {
+      this.needsYouBusy = false;
+    }
+    if (result.kind === "sent") {
+      active.needsYouAnswered = card.fingerprint;
+    } else {
+      window.ToastService?.show?.({
+        key: "needs-you-answer",
+        kind: "warning",
+        title: result.message,
+      });
+      if ("card" in result) active.needsYou = result.card;
+    }
+    // Draw again from scratch (a hidden card keeps no question).
+    this.needsYouKey = null;
+    this.syncQuickReplies();
   }
 
   setupRowOverflowFade() {
@@ -13168,6 +13273,14 @@ class TerminalManager {
             // Before the runtime state, so the tab badge dot uses this poll's
             // screen status, not the previous one.
             terminal.agentStatus = next.agentStatus ?? null;
+            // The "needs you" card (needs-you-card.js) and the question this
+            // page already answered, kept only while the agent still waits.
+            terminal.needsYou = next.needsYou ?? null;
+            terminal.needsYouAnswered =
+              window.NeedsYouCard?.keepAnsweredFingerprint?.(
+                terminal.needsYouAnswered,
+                terminal.agentStatus,
+              ) ?? null;
             this.applyTerminalRuntimeState(
               id,
               {

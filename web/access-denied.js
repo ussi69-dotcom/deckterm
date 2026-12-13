@@ -263,6 +263,25 @@ const OTHER_REFUSALS = Object.freeze({
   operators_unavailable: {
     text: "Operator sessions cannot be opened on this server, because it does not keep its terminals in tmux.",
   },
+  // The "needs you" card's answer (web/needs-you-card.js): the server read
+  // the agent's screen again before typing the choice.
+  question_changed: {
+    text: "The agent's question changed before your answer arrived, so nothing was sent. Read the new question, then choose again.",
+  },
+  question_gone: {
+    text: "The agent is no longer waiting for this answer, so nothing was sent.",
+  },
+  question_answered: {
+    text: "This question was just answered, so your tap was not sent a second time.",
+  },
+  screen_unreadable: {
+    text: "DeckTerm could not read the agent's screen just now, so nothing was sent. Try again in a moment.",
+    action: "retry",
+  },
+  invalid_answer: {
+    text: "That answer is not one of the agent's choices, so nothing was sent. Reload the page, then try again.",
+    action: "reload",
+  },
   // Pasting an image.
   known_user_required: {
     text: "Pasting an image needs a DeckTerm account, and DeckTerm has none for you. The DeckTerm owner or an administrator can add you in Settings, Users.",

@@ -4139,6 +4139,177 @@ body.touch-input-mode .xterm .composition-view.active {
   color: #cae8ff;
 }
 
+/* The "needs you" card (web/needs-you-card.js): the agent's question and one
+   button per choice, above the chips. Amber marks "needs you"; every choice
+   looks the same, so none reads as the safe default. It scrolls on its own
+   when long.
+
+   It floats over the bottom rows of the terminal from an anchor of no height
+   between the terminal and the keys bar, so showing it never changes the
+   terminal's size: the server reads the question from the terminal's visible
+   screen, and a card that took rows from it cut the question off (every
+   answer was then refused as "gone"). */
+.needs-you-anchor {
+  position: relative;
+  flex: 0 0 auto;
+  height: 0;
+  z-index: 20;
+}
+
+/* No keys bar, no chips: no card either. */
+.needs-you-anchor:has(+ #extra-keys.hidden) {
+  display: none;
+}
+
+.needs-you-card {
+  position: absolute;
+  left: var(--space-2);
+  right: var(--space-2);
+  bottom: var(--space-1);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  /* At most 60 % of what is visible (the keyboard may be up); the head
+     folds it to one line. */
+  max-width: 560px;
+  max-height: calc(var(--app-vvh, 100vh) * 0.6);
+  box-shadow: 0 -6px 24px rgba(0, 0, 0, 0.45);
+  overflow-y: auto;
+  touch-action: pan-y;
+  padding: 0 var(--space-3) var(--space-2);
+  border: 1px solid var(--needs);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.needs-you-card[hidden] {
+  display: none;
+}
+
+.needs-you-card[data-collapsed="true"] {
+  padding-bottom: 0;
+}
+
+/* The head: who asks, and the switch that folds the card to this line. */
+.needs-you-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-height: 44px;
+  /* The head's own height is the space above the question. */
+  margin: 0 0 calc(var(--space-2) * -1);
+  padding: 0;
+  border: 0;
+  background: var(--surface-2);
+  color: inherit;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.needs-you-title {
+  margin: 0;
+  color: var(--needs);
+  font-size: var(--type-caption-size);
+  font-weight: var(--weight-strong);
+}
+
+.needs-you-toggle {
+  color: var(--secondary);
+  font-size: var(--type-caption-size);
+}
+
+.needs-you-question {
+  margin: 0;
+  font-size: var(--type-small-size);
+  line-height: 20px;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.needs-you-choices {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.needs-you-choice,
+.needs-you-cancel {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: var(--space-2);
+  align-items: baseline;
+  align-content: center;
+  min-height: 44px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-3);
+  color: var(--text);
+  font-family: inherit;
+  font-size: var(--type-small-size);
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.needs-you-cancel {
+  grid-template-columns: 1fr;
+  background: transparent;
+  color: var(--secondary);
+}
+
+.needs-you-key {
+  font-weight: var(--weight-strong);
+}
+
+.needs-you-label {
+  overflow-wrap: anywhere;
+}
+
+.needs-you-detail {
+  grid-column: 2;
+  color: var(--muted);
+  font-size: var(--type-caption-size);
+  overflow-wrap: anywhere;
+}
+
+.needs-you-head:focus-visible,
+.needs-you-choice:focus-visible,
+.needs-you-cancel:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.needs-you-card[data-busy="true"] button {
+  opacity: 0.6;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .needs-you-card:not([hidden]) {
+    animation: needs-you-in var(--dur-step) var(--ease-out);
+  }
+}
+
+@keyframes needs-you-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 /* Hide extra keys on desktop by default (JS will show if saved state) */
 @media (pointer: fine), (hover: hover) {
   #extra-keys {
@@ -5141,7 +5312,8 @@ body.virtual-keyboard-open .extra-keys .ek-btn {
 }
 
 /* Landscape phone with the keyboard up has ~200px left: keys only. */
-body.phone-landscape.virtual-keyboard-open .quick-replies-row {
+body.phone-landscape.virtual-keyboard-open .quick-replies-row,
+body.phone-landscape.virtual-keyboard-open .needs-you-card {
   display: none !important;
 }
 
