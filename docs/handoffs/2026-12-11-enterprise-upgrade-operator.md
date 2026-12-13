@@ -1,14 +1,14 @@
 ---
 status: active
-updated: 2026-12-12
-next: (1) brief M8b and S12b, then `agent-reports-own-status` and `needs-you-card` (picture first); (2) look slices 7 and 8 after the owner's clicks; (3) listener deadline 00:50 UTC (13 Dec): then re-take the three proposals (they lapse 01:03) and restart the listener; (4) at the next promotion talk: GitHub's two security switches, the default limits, the doctor on production's settings.
+updated: 2026-12-13
+next: (1) land tree R (look slices 7 and 8 as the owner chose, and the screen-rule fix), ack both questions, tell him; (2) M8b (`72faab5`) and S12b (agent still running) get ONE Codex review together, then tree S; (3) then `agent-reports-own-status` (brief ready) and `needs-you-card` (draft); (4) re-take the three proposals before 06:20 UTC (13 Dec), listener deadline 06:15; (5) at the next promotion talk: GitHub's two security switches, the default limits, the doctor on production's settings.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (12 Dec 2026, 22:50 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `4e1f96f` (production since 11:46 UTC). Phase 2: `dev` code tip `ed72a25` (trees M, N, O, P and Q landed on 12 Dec; evidence in the log below the card).
+**Status (13 Dec 2026, 00:35 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `4e1f96f` (production since 12 Dec 11:46 UTC). Phase 2: `dev` code tip `ed72a25` (trees M, N, O, P and Q landed on 12 Dec; evidence in the log below the card).
 
 ## Goal in the owner's words (each with its check)
 
@@ -30,7 +30,7 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 - `main` is production: no push or merge to `main` without his word for that one promotion. Never restart `deckterm.service`. Nothing on R9700 or the company server.
 - No Workflow tool. Agent subagents only, `model` ('opus' or 'haiku'; 'sonnet' is blocked until 14 Jan 2027) and `effort` on every call, each prompt ending "Do not call the advisor tool."
 - Phase 2 without asking: installation, multi-user, security. Branch flow `feature/*` to `dev`, validated on 4174, plan document and tests per larger slice. All else waits for his click.
-- Security code: one Codex review and one re-check per change; `codex-budget status` first (21:40 UTC: 30 % of the week). Codex gets the text only: "do not read the repository".
+- Security code: one Codex review and one re-check per change; `codex-budget status` first (22:02 UTC: 31 % of the week). Codex gets the text only: "do not read the repository".
 - Interface, logo, motion: pictures first; Codex named for design proposals; no paid image generation.
 - The Slack question about the push key is October bookkeeping.
 - While a weekly sweep unit (`systemctl list-units 'op-upkeep-upgrade-deckterm*'`, no `--user`) runs: no e2e suite, no restart of `deckterm-dev.service`. Do not repeat its items.
@@ -44,26 +44,25 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 
 Audit folder (briefs, reports, Codex outputs, pictures, rulings): `~/.local/state/deckterm-operator/2026-12-11-audit/`.
 
-- Listener: background task, deadline 00:50 UTC (13 Dec; re-take the three then); restart after every event with `listener.cmd`; it ends at once while an approved proposal is not taken.
-- No build agent runs. Trees P (S11b, M11; 22:14 UTC) and Q (M6; 22:43 UTC) are on `dev`; evidence, the Codex review with its rulings and the advisor's finding in `rulings-tree-p.md`. No Codex call is left for either.
-- Look: slice 7 `c5d4a79` and slice 8 (`270ac5c` headings, `b9f45e6` states) on `feature/look-s08-states`; both wait for the owner.
+- Listener: background task, deadline 06:15 UTC (13 Dec; re-take the three before 06:20); restart after every event with `listener.cmd`; it ends at once while an approved proposal is not taken.
+- Build agent `untrusted_s12b` runs since 22:51 UTC (tree `untrusted-s12b`; security code, one Codex review before it lands). `deny_m8b` is finished: `72faab5` on `feature/deny-m8b-followup` (fix round 1 done; review it with S12b). Briefs `_brief-<tree>.md`, reports `<tree>-report.md` in the audit folder.
+- Tree R (13 Dec): `feature/look-s08-states` (owner chose go11 and go, 00:31 UTC: also the third `GROUP_COLORS` slot `#39c5cf` and its test line) plus `fix/claude-2.1.346-screen-rules` `a40ba04` (a phone-width question form of Claude 2.1.346 read as idle).
 - Automatic relaunch (`operator-reload`, opted in): hold until 03:03 UTC (13 Dec) while work runs (`operator-reload hold --name deckterm-operator --hours <N> --why "<reason>"`); `release` when idle.
 - Proposals taken by me (three): `own-look-direction`, `needs-you-card`, `agent-reports-own-status`.
 ## Open owner questions
 
 Owner-side steps that wait (removal of the old test install; the promotion's two key steps): below the card, "Owner-side steps".
-Open: f6c17302 (look slice 7, 16:10 UTC, `pictures-look-s07.png`; go11 recommended / go12 / violet / no). On a yes: for go11 also the third `GROUP_COLORS` slot `#39c5cf`; gate, land, `tests/navigation-surface.spec.ts`, `ack`.
-Open: 4f99217f (look slice 8, 17:02 UTC, `pictures-look-s08.png`; go recommended / go-bold = without `270ac5c` / no). Slice 8 lands only with slice 7.
+Decided, to ack after tree R lands: f6c17302 `go11`, 4f99217f `go`. His message "co na me ceka?" (00:31 UTC) is answered in its thread.
 
 ## Queue
 
-1. Next: M8b (Open Setup only for administrators, the socket overlay's reason) and S12b (clipboard writes from a terminal).
+1. Tree R now. Then M8b and S12b (one Codex review for both) as tree S.
 2. Approved features: `agent-reports-own-status`, `needs-you-card` (picture first); look slice 9.
 3. Security leftovers and older lists: below the card ("Carried items").
 
 ## While waiting
 
-- Brief `agent-reports-own-status` and `needs-you-card` (picture first).
+- Ready, not started: `_brief-agent-status-7501.md` (start from S12b's finished branch tip; Codex's real reports: `codex-0.177.1-*osc7501*`). Draft `_brief-needs-you-card.draft.md`: record fresh screens first.
 
 ## Command recipes
 
