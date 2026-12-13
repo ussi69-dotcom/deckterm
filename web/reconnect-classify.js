@@ -132,25 +132,60 @@ function createRefusalCheckGate() {
   };
 }
 
+// The check's time limit. It covers the request and reading its body, so a
+// connection that stays open without an answer cannot hold up the older
+// probes: at the limit the check counts as no answer (status 0, "retry").
+const REFUSAL_CHECK_TIMEOUT_MS = 5000;
+
 /** Ask the server why the socket at `wsUrl` was refused. Resolves
- *  { status, payload }: status 0 and payload null when there was no answer. */
-async function askWhyRefused(fetchImpl, wsUrl) {
+ *  { status, payload }: status 0 and payload null when there was no answer,
+ *  also when none came within REFUSAL_CHECK_TIMEOUT_MS (the request is then
+ *  aborted). `setTimer` / `clearTimer` are for tests. */
+async function askWhyRefused(
+  fetchImpl,
+  wsUrl,
+  {
+    timeoutMs = REFUSAL_CHECK_TIMEOUT_MS,
+    setTimer = setTimeout,
+    clearTimer = clearTimeout,
+  } = {},
+) {
+  const noAnswer = { status: 0, payload: null };
   const target = refusalCheckUrl(wsUrl);
-  if (!target || typeof fetchImpl !== "function") return { status: 0, payload: null };
-  try {
-    const res = await fetchImpl(target, {
-      method: "POST",
-      credentials: "same-origin",
-    });
-    let payload = null;
+  if (!target || typeof fetchImpl !== "function") return noAnswer;
+  const controller =
+    typeof AbortController === "function" ? new AbortController() : null;
+  let timer = null;
+  const limit = new Promise((resolve) => {
+    timer = setTimer(() => {
+      try {
+        controller?.abort();
+      } catch {}
+      resolve(noAnswer);
+    }, timeoutMs);
+  });
+  const ask = (async () => {
     try {
-      payload = await res.json();
+      const res = await fetchImpl(target, {
+        method: "POST",
+        credentials: "same-origin",
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      let payload = null;
+      try {
+        payload = await res.json();
+      } catch {
+        payload = null;
+      }
+      return { status: Number(res.status) || 0, payload };
     } catch {
-      payload = null;
+      return noAnswer;
     }
-    return { status: Number(res.status) || 0, payload };
-  } catch {
-    return { status: 0, payload: null };
+  })();
+  try {
+    return await Promise.race([ask, limit]);
+  } finally {
+    clearTimer(timer);
   }
 }
 
@@ -190,6 +225,7 @@ function refusedOverlayMessage({ status, payload }, refusalText) {
 
 const ReconnectClassify = {
   OUTPUT_OVERFLOW_CLOSE_CODE,
+  REFUSAL_CHECK_TIMEOUT_MS,
   askWhyRefused,
   classifyRefusalCheck,
   classifyReconnectFailure,
