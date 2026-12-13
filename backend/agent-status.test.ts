@@ -628,6 +628,28 @@ describe("OSC 7501 report: needs you is never silenced", () => {
     expect(types(answered.effects)).toEqual(["nudge"]);
   });
 
+  // Seen live on the development instance: the report said blocked with its
+  // kind, then the screen rules read the same prompt as blocked and took the
+  // source over, so the kind was lost. When both say blocked the report stays
+  // the source; the screen wins only over a report that says something else.
+  test("a reported blocked stays the source when the screen reads blocked too: rule and kind are kept, nothing is raised twice", () => {
+    const reported = reportAt(codex(), report("blocked", { kind: "question" }), 500);
+    expect(types(reported.effects)).toEqual(["nudge", "raise:needs-input", "push:input"]);
+    const both = apply(reported.record, BLOCKED, 3_000);
+    expect(both.record.status).toBe("blocked");
+    expect(both.record.rule).toBe("osc7501");
+    expect(both.record.reportedState).toBe("blocked");
+    expect(both.record.reportedKind).toBe("question");
+    expect(both.effects).toEqual([]);
+    // The agent reports working while the screen still shows the prompt: the
+    // screen wins, under its own rule.
+    const hidden = reportAt(both.record, report("working"), 4_000);
+    expect(hidden.record.status).toBe("blocked");
+    expect(hidden.record.rule).toBe("live_blocked_form");
+    expect(hidden.record.reportedKind).toBe(null);
+    expect(hidden.effects).toEqual([]);
+  });
+
   test("a screen blocked under a reported idle ends as the usual blocked -> idle", () => {
     const idle = reportAt(codex(), report("idle"), 500).record;
     const blocked = apply(idle, BLOCKED, 3_000).record;
