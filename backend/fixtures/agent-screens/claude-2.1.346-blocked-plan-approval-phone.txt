@@ -1,0 +1,42 @@
+---
+agent: claude
+version: 2.1.346
+state: blocked
+rule: legacy_no_prompt_blocker
+title: ✳ Mkdir demo shell command
+size: 44×30
+capture: /home/user/opt/tmux-3.8/bin/tmux -S <scratch-socket> capture-pane -p -t <session>
+date: 2026-12-12
+synthetic: no
+redactions: host name -> host; home directory path -> /home/user; scratch folder path -> /tmp/scratch (also its short forms in status lines and titles); user name -> user; the output style tag at the end of Claude's status line removed
+notes: The same approval after resize-window -x 44 -y 30.
+---
+● Working · 2s…
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+   Ready to code?
+   Here is Claude's plan:
+
+  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+   1. Create hello.txt in the working
+      directory with the Write tool,
+      containing exactly hi.
+   2. Verify by reading hello.txt back
+      and confirming it contains only hi.
+  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+
+
+
+
+
+  ────────────────────────────────────────
+   Would you like to proceed?
+
+   ❯ 1. Yes, and use auto mode
+     2. Yes, manually approve edits
+     3. Tell Claude what to change
+        shift+tab to approve with this
+        feedback
+
+   ctrl+g to edit in VS Code ·
+   …-sifakis.md · esc to cancel

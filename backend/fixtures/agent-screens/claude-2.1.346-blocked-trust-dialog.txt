@@ -1,0 +1,32 @@
+---
+agent: claude
+version: 2.1.346
+state: blocked
+rule: live_blocked_form
+title: host
+size: 120×36
+capture: /home/user/opt/tmux-3.8/bin/tmux -S <scratch-socket> capture-pane -p -t <session>
+date: 2026-12-12
+synthetic: no
+redactions: host name -> host; home directory path -> /home/user; scratch folder path -> /tmp/scratch (also its short forms in status lines and titles); user name -> user; the output style tag at the end of Claude's status line removed
+notes: First start in a new folder. The two choices are no longer numbered and the cursor starts on "No, exit".
+---
+user@host:/tmp/scratch$ claude --model claude-haiku-5-5 --permissio
+n-mode default
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /tmp/scratch
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ enter to confirm · esc to cancel
