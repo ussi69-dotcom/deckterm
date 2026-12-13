@@ -465,9 +465,13 @@ test("in company sign-in mode an upgrade whose actor has no session id is refuse
   const route = source.slice(fetchStart, upgradeAt);
   const binding = route.indexOf("terminalSocketSessionBinding(");
   expect(binding).toBeGreaterThan(route.indexOf("authenticateWebSocketRequest(req)"));
+  // The route answers through refuse(): an upgrade gets the plain text with
+  // the status, and a check request (M8b) the same status as JSON with the
+  // reason.
   expect(route.slice(binding, binding + 400)).toContain(
-    'new Response("signin_required", { status: 401 })',
+    'return refuse(401, "signin_required", {',
   );
+  expect(route).toContain(": new Response(text, { status });");
   const data = source.slice(upgradeAt, source.indexOf("if (success) return undefined;", upgradeAt));
   expect(data).toContain("authSessionId: socketBinding.authSessionId");
   expect(data).not.toContain("auth.actor.sessionId");
