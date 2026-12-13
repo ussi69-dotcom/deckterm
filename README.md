@@ -96,9 +96,10 @@ None of these tools was installed for this table. Corrections are welcome.
 ## Install
 
 DeckTerm installs on a Debian or Ubuntu server with systemd, under an ordinary
-account. The installer asks how people will get in, shows its plan, and changes
-nothing before you say yes. Run these as the account DeckTerm will run under, in
-its home folder:
+account. The installer asks how people will get in and whether each person gets
+a Unix account of their own, shows its plan, and changes nothing before you say
+yes. Log in as the account DeckTerm will run under (over SSH or at the console,
+not with `su` or `sudo -u`) and run these in its home folder:
 
 ```bash
 cd ~
@@ -110,17 +111,20 @@ cd deckterm-1.0.0-rc.2
 bash scripts/install.sh --guide
 ```
 
-| You are | People get in through | Have ready |
+| The installer's choice | People get in through | Have ready |
 | --- | --- | --- |
-| one person | a Cloudflare Tunnel whose sign-in DeckTerm trusts | a tunnel with a sign-in policy for your account, as the only way to the server |
-| a team | Cloudflare Access, checked again by DeckTerm | a tunnel, an Access application, your team name and its audience tag |
-| a company | Microsoft Entra ID sign-in, behind your own reverse proxy | an app registration in Entra, and nginx or another TLS proxy |
+| 1. a team | Cloudflare Access, checked again by DeckTerm | a tunnel, an Access application, your team name and its audience tag |
+| 2. only you | a Cloudflare Tunnel whose sign-in DeckTerm trusts | a tunnel with a sign-in policy for your account, as the only way to the server |
+| 3. a company | Microsoft Entra ID sign-in, behind your own reverse proxy | an app registration in Entra, a key and certificate made on this server (install guide, section 8.3), and nginx or another TLS proxy |
 
 This is a release candidate. The installer never runs as root and never downloads
 anything: it needs Bun 1.3.5 in the account's home, and it prints the one short
-root step for an administrator to run. The
-[install guide](docs/install-dedicated-server.md) walks through it;
-[upgrade, rollback, backup and restore](docs/upgrade-and-backup-runbook.md) have
+root step for an administrator to run. With a Unix account per person, the
+administrator first puts a root-owned copy of the release in place; the
+installer prints those commands too. `sha256sum` shows that the download is
+whole; the [install guide](docs/install-dedicated-server.md) also shows how to
+check who built it, and walks through every step.
+[Upgrade, rollback, backup and restore](docs/upgrade-and-backup-runbook.md) have
 their own page.
 
 ## Running it for a team
