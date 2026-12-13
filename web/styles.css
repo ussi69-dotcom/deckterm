@@ -153,8 +153,10 @@ body {
   --tab-label-max-width: 120px;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
+  /* Spacing stays as it was (it decides the tab strip's room); the parts on
+     the 4 px scale read the space tokens (look slice 12). */
+  gap: var(--space-2);
+  padding: 6px var(--space-3);
   background: var(--bg-secondary);
   border-bottom: 1px solid var(--border-primary);
   flex-shrink: 0;
@@ -176,7 +178,10 @@ body {
   font-size: var(--type-small-size);
   font-weight: 500;
   cursor: pointer;
-  transition: all 0.2s ease;
+  /* Look slice 14: hover changes at once (no hover motion); only a press
+     moves, by the scale property, so the hover lift's transform stays
+     instant. */
+  transition: scale var(--dur-quick) var(--ease-move);
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
 }
 
@@ -188,6 +193,7 @@ body {
 
 .btn:active {
   transform: translateY(0);
+  scale: 0.97;
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
 }
 
@@ -214,16 +220,15 @@ body {
 
 .session-actions .btn-new {
   height: 36px;
-  border-radius: 8px 3px 3px 8px;
+  border-radius: var(--radius-sm);
 }
 
+/* The Sessions button looks like the toolbar's other icon buttons (the quiet
+   tool button below). Its old green tint was already hidden by .btn-icon. */
 .sessions-trigger {
   position: relative;
   width: 36px;
   height: 36px;
-  border-radius: 3px 8px 8px 3px;
-  border-color: rgba(63, 185, 80, 0.28);
-  background: rgba(63, 185, 80, 0.08);
 }
 
 .sessions-trigger[aria-expanded="true"] {
@@ -300,7 +305,8 @@ body {
   border-radius: 8px;
   color: var(--text-secondary);
   cursor: pointer;
-  transition: all 0.2s ease;
+  /* Like .btn: hover is instant, a press scales (look slice 14). */
+  transition: scale var(--dur-quick) var(--ease-move);
   flex-shrink: 0;
 }
 
@@ -311,10 +317,27 @@ body {
   transform: translateY(-1px);
 }
 
+.btn-icon:active {
+  scale: 0.97;
+}
+
 .btn-icon.active {
   border-color: var(--text);
   color: var(--text-primary);
   background: var(--surface-3);
+}
+
+/* The toolbar's icon buttons are the approved look's quiet tool buttons (look
+   slice 12): no fill and no visible edge at rest (the 1 px edge stays,
+   transparent, so no box moves), secondary ink and the small radius. Hover
+   keeps the .btn-icon hover above. :where() keeps this rule as weak as
+   .btn-icon, so every hover, pressed and open rule still wins and a pressed
+   button keeps the selected look (--surface-3 with a --text edge). */
+.toolbar :where(.btn-icon) {
+  background: transparent;
+  border-color: transparent;
+  border-radius: var(--radius-sm);
+  color: var(--secondary);
 }
 
 .btn-icon svg {
@@ -497,7 +520,6 @@ body {
   height: 8px;
   border-radius: 50%;
   flex-shrink: 0;
-  transition: all 0.2s;
   background: var(--accent-blue);
 }
 
@@ -672,17 +694,6 @@ body {
   height: 6px;
   border-radius: 50%;
   background: currentColor;
-  animation: tab-running-pulse 1.6s ease-in-out infinite;
-}
-
-@keyframes tab-running-pulse {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.3;
-  }
 }
 
 /* A command in the tab exited with a non-zero code: the tab's Error state
@@ -717,9 +728,12 @@ body {
   background: var(--needs);
 }
 
-/* Needs you keeps its endless ring until slice 14 makes it play once. */
+/* Needs you rings once (look slice 14, design 5.2) when the tab's state
+   becomes Needs you. It does not replay on the frequent re-renders: the tab
+   element is kept and applyWorkspaceTabState in web/app.js sets the same
+   state again within one task, so the animation never restarts. */
 .tab[data-state="needs-you"] > .tab-attention {
-  animation: tab-attention-ring 2s ease-out infinite;
+  animation: tab-attention-ring var(--dur-glide) var(--ease-out);
 }
 
 @keyframes tab-attention-ring {
@@ -759,7 +773,7 @@ body {
   inset: 0 auto 0 0;
   width: var(--tab-progress, 0%);
   background: var(--working);
-  transition: width 0.3s ease;
+  transition: width var(--dur-step) var(--ease-move);
 }
 
 .tab-progress[data-state="error"]::after {
@@ -770,18 +784,11 @@ body {
   background: var(--secondary);
 }
 
+/* Progress with no percentage: a still faint bar across the tab (look slice
+   14; it used to slide for ever). */
 .tab-progress[data-state="indeterminate"]::after {
-  width: 35%;
-  animation: tab-progress-indeterminate 1.4s ease-in-out infinite;
-}
-
-@keyframes tab-progress-indeterminate {
-  0% {
-    left: -35%;
-  }
-  100% {
-    left: 100%;
-  }
+  width: 100%;
+  opacity: 0.6;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -815,9 +822,9 @@ body {
   color: var(--text);
 }
 
-/* Agent badges carry the same leading dot as Running: it pulses only while
-   the agent works (screen status "working"; output flow when the server has
-   no screen status yet) and stays still while it waits or needs you. */
+/* Agent badges carry the same leading dot as Running. It stays still: what
+   the agent is doing is the tab's state shape (look slice 14 removed the
+   pulse it had while the agent worked). */
 .tab[data-primary-signal^="agent"] .tab-signal-badge {
   gap: 5px;
 }
@@ -830,13 +837,6 @@ body {
   border-radius: 50%;
   background: currentColor;
   opacity: 0.85;
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .tab[data-primary-signal^="agent"][data-agent-working="true"]
-    .tab-signal-badge::before {
-    animation: tab-running-pulse 1.6s ease-in-out infinite;
-  }
 }
 
 /* Open ports and a worktree are facts about the folder, not states: the
@@ -943,7 +943,6 @@ body {
   cursor: pointer;
   line-height: 1;
   opacity: 0.6;
-  transition: all 0.15s;
 }
 
 .tab-close:hover {
@@ -1508,7 +1507,6 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: all 0.15s;
 }
 
 .tile-detach-btn {
@@ -1552,7 +1550,7 @@ body {
   border: 1px solid var(--border-primary);
   border-radius: 6px;
   padding: 6px;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+  box-shadow: var(--shadow-float);
 }
 
 .tile-close-confirm.visible {
@@ -1932,7 +1930,7 @@ body.touch-input-mode .xterm .composition-view.active {
   height: 36px;
   padding: 0 12px;
   border: 1px solid transparent;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
@@ -2060,7 +2058,7 @@ body.touch-input-mode .xterm .composition-view.active {
   padding: 6px 10px;
   background: var(--bg-primary);
   border: 1px solid var(--border-primary);
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   color: var(--text-primary);
   font-size: var(--type-caption-size);
   text-overflow: ellipsis;
@@ -2108,9 +2106,9 @@ body.touch-input-mode .xterm .composition-view.active {
   overscroll-behavior: contain;
   padding: 18px;
   border: 1px solid var(--border);
-  border-radius: 22px;
+  border-radius: var(--radius-md);
   background: var(--surface-1);
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--shadow-modal);
   pointer-events: auto;
 }
 
@@ -2143,7 +2141,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .tools-sheet-header h2 {
   margin: 0;
-  font-size: var(--type-display-size);
+  font-size: var(--type-heading-size);
   font-weight: var(--weight-strong);
   line-height: 1.1;
 }
@@ -2520,7 +2518,7 @@ body.touch-input-mode .xterm .composition-view.active {
   border: 1px solid var(--text);
   border-radius: 999px;
   background: var(--surface-1);
-  box-shadow: 0 14px 30px rgba(0, 0, 0, 0.28);
+  box-shadow: var(--shadow-float);
   color: var(--text-primary);
   font-size: var(--type-small-size);
   font-weight: 600;
@@ -2602,6 +2600,18 @@ body.touch-input-mode .xterm .composition-view.active {
   pointer-events: auto;
 }
 
+/* The Tasks panel enters like the other overlays (look slice 14): its
+   backdrop fades in, the panel fades in from 6 px below. Not the Sessions
+   sheet, which shares these classes (a phone sheet's slide is slice 15).
+   :where() keeps the weight of one class, so the window rules below win. */
+:where(#task-panel) .task-panel-backdrop {
+  animation: scrim-in var(--dur-step) var(--ease-out);
+}
+
+:where(#task-panel) .task-panel-shell {
+  animation: overlay-in var(--dur-step) var(--ease-out);
+}
+
 #sessions-panel .task-panel-backdrop {
   inset: 0;
 }
@@ -2677,9 +2687,9 @@ body.touch-input-mode .xterm .composition-view.active {
   overflow: auto;
   padding: 18px;
   border: 1px solid var(--border);
-  border-radius: 18px;
+  border-radius: var(--radius-md);
   background: var(--surface-1);
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--shadow-modal);
   pointer-events: auto;
 }
 
@@ -2709,7 +2719,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .task-panel-header h3 {
   margin: 0;
-  font-size: var(--type-display-size);
+  font-size: var(--type-heading-size);
   font-weight: var(--weight-strong);
   line-height: 1.1;
 }
@@ -3161,6 +3171,7 @@ body.touch-input-mode .xterm .composition-view.active {
   inset: var(--toolbar-overlay-offset) 0 0 0;
   background: var(--scrim);
   pointer-events: auto;
+  animation: scrim-in var(--dur-step) var(--ease-out);
 }
 
 .setup-panel-shell {
@@ -3175,10 +3186,11 @@ body.touch-input-mode .xterm .composition-view.active {
   overflow: auto;
   padding: 18px;
   border: 1px solid var(--border);
-  border-radius: 18px;
+  border-radius: var(--radius-md);
   background: var(--surface-1);
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--shadow-modal);
   pointer-events: auto;
+  animation: overlay-in var(--dur-step) var(--ease-out);
 }
 
 .setup-panel-header,
@@ -3206,9 +3218,17 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .setup-panel-header h3 {
   margin: 0;
-  font-size: var(--type-display-size);
+  font-size: var(--type-heading-size);
   font-weight: var(--weight-strong);
   line-height: 1.1;
+}
+
+/* A header whose title has a kicker or an intro keeps its close button (with
+   the header's actions) in the top corner, as the tools sheet does; the
+   one-line Sessions header keeps it centred. */
+.task-panel-header:not(.sessions-panel-header),
+.setup-panel-header {
+  align-items: flex-start;
 }
 
 .setup-status,
@@ -3557,7 +3577,7 @@ body.touch-input-mode .xterm .composition-view.active {
   min-height: 60px;
   padding: 8px 6px;
   border: 1px solid var(--border-subtle);
-  border-radius: 16px;
+  border-radius: var(--radius-sm);
   background: var(--surface-2);
   color: var(--text-primary);
   cursor: pointer;
@@ -3664,7 +3684,7 @@ body.touch-input-mode .xterm .composition-view.active {
   border-radius: 10px;
   background: var(--bg-secondary);
   box-shadow:
-    0 24px 60px rgba(0, 0, 0, 0.45),
+    var(--shadow-modal),
     0 0 0 1px var(--surface-2) inset;
   overflow: hidden;
 }
@@ -3824,9 +3844,9 @@ body.touch-input-mode .xterm .composition-view.active {
   align-items: baseline;
   gap: 4px;
   padding: 3px 7px;
-  background: rgba(255, 255, 255, 0.03);
-  border: 1px solid rgba(255, 255, 255, 0.05);
-  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
   cursor: default;
 }
 
@@ -3903,21 +3923,11 @@ body.touch-input-mode .xterm .composition-view.active {
   opacity: 0.6;
 }
 
-/* The pulse is one of the loops slice 14 removes. */
+/* Connecting and reconnecting: the Offline shape, still (look slice 14
+   removed the pulse). */
 .status-dot.connecting,
 .status-dot.reconnecting {
   color: var(--offline);
-  animation: pulse 1s infinite;
-}
-
-@keyframes pulse {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.4;
-  }
 }
 
 /* A tab whose terminal is reconnecting or disconnected (the .reconnecting
@@ -4413,9 +4423,10 @@ body.fullscreen .needs-you-anchor {
   display: flex;
   align-items: flex-start;
   justify-content: center;
-  padding: clamp(24px, 8vh, 80px) 16px 24px;
+  padding: clamp(var(--space-6), 8vh, 80px) var(--space-4) var(--space-6);
   background: var(--scrim);
   backdrop-filter: blur(6px);
+  animation: scrim-in var(--dur-step) var(--ease-out);
 }
 
 .command-palette.hidden {
@@ -4430,15 +4441,17 @@ body.fullscreen .needs-you-anchor {
   max-height: 100%;
   overflow: hidden;
   border: 1px solid var(--border-primary);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   background: var(--bg-secondary);
   box-shadow:
-    0 18px 48px rgba(0, 0, 0, 0.5),
+    var(--shadow-modal),
     0 0 0 1px var(--surface-2) inset;
+  /* The palette drops in from 6 px above (look slice 14, design 5.2). */
+  animation: palette-in var(--dur-step) var(--ease-out);
 }
 
 .command-palette-header {
-  padding: 8px;
+  padding: var(--space-2);
   border-bottom: 1px solid var(--border-primary);
 }
 
@@ -4509,7 +4522,7 @@ body.fullscreen .needs-you-anchor {
   flex-direction: column;
   min-height: 0;
   max-height: min(62vh, 520px);
-  padding: 4px;
+  padding: var(--space-1);
   overflow-y: auto;
   overscroll-behavior: contain;
 }
@@ -4756,6 +4769,7 @@ body.fullscreen .needs-you-anchor {
   justify-content: center;
   z-index: 1000;
   backdrop-filter: blur(4px);
+  animation: scrim-in var(--dur-step) var(--ease-out);
 }
 
 .modal.hidden {
@@ -4765,13 +4779,14 @@ body.fullscreen .needs-you-anchor {
 .modal-content {
   background: var(--bg-secondary);
   border: 1px solid var(--border-primary);
-  border-radius: 12px;
+  border-radius: var(--radius-md);
   width: 500px;
   max-height: 80vh;
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+  box-shadow: var(--shadow-modal);
+  animation: overlay-in var(--dur-step) var(--ease-out);
 }
 
 .modal-large {
@@ -4783,13 +4798,13 @@ body.fullscreen .needs-you-anchor {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 16px;
+  padding: var(--space-4);
   border-bottom: 1px solid var(--border-primary);
 }
 
 .modal-header h3 {
   margin: 0;
-  font-size: var(--type-lead-size);
+  font-size: var(--type-heading-size);
   font-weight: var(--weight-strong);
 }
 
@@ -4809,19 +4824,19 @@ body.fullscreen .needs-you-anchor {
 .modal-actions {
   display: flex;
   gap: 8px;
-  padding: 16px;
+  padding: var(--space-4);
   border-top: 1px solid var(--border-primary);
   justify-content: flex-end;
 }
 
 .modal-body {
-  padding: 16px;
+  padding: var(--space-4);
 }
 
 .modal-footer {
   display: flex;
   gap: 8px;
-  padding: 16px;
+  padding: var(--space-4);
   border-top: 1px solid var(--border-primary);
   justify-content: flex-end;
 }
@@ -5281,7 +5296,7 @@ body.fullscreen #terminal-container {
   z-index: 1000;
   width: 40px;
   height: 40px;
-  background: rgba(22, 27, 34, 0.9);
+  background: color-mix(in srgb, var(--surface-1) 90%, transparent);
   border: 1px solid var(--border-primary);
   border-radius: 8px;
   color: var(--text-secondary);
@@ -5424,13 +5439,15 @@ body.chrome-mobile .file-explorer-shell {
    MOBILE TOOLBAR TOGGLE
    ============================================================================= */
 
+/* The phone's menu button is a quiet tool button like the toolbar's icon
+   buttons (look slice 12). */
 .toolbar-toggle {
   display: none;
   width: 36px;
   height: 36px;
   background: transparent;
-  border: 1px solid var(--border-primary);
-  border-radius: 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
   color: var(--text-secondary);
   cursor: pointer;
   align-items: center;
@@ -5438,7 +5455,7 @@ body.chrome-mobile .file-explorer-shell {
 }
 
 .toolbar-toggle:hover {
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--surface-3);
   color: var(--text-primary);
 }
 
@@ -5558,11 +5575,8 @@ body.chrome-mobile .mobile-action-bar {
   gap: 8px;
   flex-shrink: 0;
   padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px));
-  background: linear-gradient(
-    180deg,
-    rgba(22, 27, 34, 0.98),
-    rgba(13, 17, 23, 0.98)
-  );
+  /* One surface, like the toolbar (look slice 12). */
+  background: var(--surface-1);
   border-top: 1px solid var(--border-primary);
   box-shadow: 0 -14px 32px rgba(0, 0, 0, 0.28);
 }
@@ -5666,7 +5680,7 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
   height: 44px;
   padding: 0;
   border: 1px solid transparent;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
@@ -5688,8 +5702,8 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
 }
 
 .landscape-action-btn.active {
-  border-color: rgba(88, 166, 255, 0.45);
-  background: rgba(88, 166, 255, 0.14);
+  border-color: var(--text);
+  background: var(--surface-3);
   color: var(--text-primary);
 }
 
@@ -5828,8 +5842,8 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
     border-right: none;
     border-bottom: none;
     border-left: none;
-    border-radius: 24px 24px 0 0;
-    padding: 20px 16px calc(24px + env(safe-area-inset-bottom, 0px));
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+    padding: var(--space-5) var(--space-4) calc(var(--space-6) + env(safe-area-inset-bottom, 0px));
   }
 
   .tools-sheet-grid {
@@ -5886,11 +5900,7 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
     gap: 8px;
     flex-shrink: 0;
     padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px));
-    background: linear-gradient(
-      180deg,
-      rgba(22, 27, 34, 0.98),
-      rgba(13, 17, 23, 0.98)
-    );
+    background: var(--surface-1);
     border-top: 1px solid var(--border-primary);
     box-shadow: 0 -14px 32px rgba(0, 0, 0, 0.28);
   }
@@ -5925,11 +5935,11 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
     border-top: none;
     border-right: none;
     border-left: none;
-    border-radius: 0 0 14px 14px;
+    border-radius: 0 0 var(--radius-lg) var(--radius-lg);
   }
 
   .command-palette-header {
-    padding: calc(8px + env(safe-area-inset-top, 0px)) 10px 8px;
+    padding: calc(var(--space-2) + env(safe-area-inset-top, 0px)) 10px var(--space-2);
   }
 
   #command-palette-input {
@@ -5941,7 +5951,7 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
   .command-palette-results {
     flex: 1 1 auto;
     max-height: none;
-    padding: 4px 6px 8px;
+    padding: var(--space-1) 6px var(--space-2);
   }
 
   .command-palette-footer {
@@ -6056,7 +6066,32 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
 }
 
 .tile {
-  animation: tile-enter 0.2s ease-out;
+  animation: tile-enter var(--dur-step) var(--ease-out);
+}
+
+/* Overlays enter once, when they are shown (look slice 14, design 5.2): the
+   backdrop fades in (scrim-in) and the dialog, panel or window fades in from
+   6 px below (overlay-in); the command palette drops in from 6 px above
+   (palette-in). Only the start is written, so each ends on its own look. An
+   overlay still closes at once: a leaving motion needs script (slice 15). */
+@keyframes scrim-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes overlay-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+@keyframes palette-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
 }
 
 @media (pointer: coarse) {
@@ -6121,7 +6156,6 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
   align-items: center;
   justify-content: center;
   border-radius: 4px;
-  transition: all 0.2s;
 }
 
 .clipboard-close:hover {
@@ -6258,15 +6292,13 @@ body.chrome-mobile .toast-region {
   gap: 10px;
   width: 100%;
   box-sizing: border-box;
-  padding: 10px 8px 12px 12px;
+  padding: 10px var(--space-2) var(--space-3) var(--space-3);
   overflow: hidden;
   background: var(--bg-tertiary);
   border: 1px solid var(--border-hover);
   border-left: 3px solid var(--toast-accent);
-  border-radius: 8px;
-  box-shadow:
-    0 10px 28px rgba(0, 0, 0, 0.45),
-    0 2px 6px rgba(0, 0, 0, 0.3);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-float);
   color: var(--text-primary);
   font-size: var(--type-small-size);
   line-height: 1.4;
@@ -6476,14 +6508,14 @@ body.chrome-mobile .toast-dismiss {
   width: min(640px, calc(100% - 32px));
   max-height: calc(100% - 24px);
   margin-bottom: 24px;
-  padding: 14px 16px 16px;
+  padding: 14px var(--space-4) var(--space-4);
   box-sizing: border-box;
   overflow-y: auto;
   overscroll-behavior: contain;
   background: var(--bg-secondary);
   border: 1px solid var(--border-hover);
-  border-radius: 14px;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-modal);
   color: var(--text-primary);
 }
 
@@ -6503,8 +6535,8 @@ body.chrome-mobile .toast-dismiss {
 
 .compose-sheet-heading h2 {
   margin: 0;
-  font-size: var(--type-lead-size);
-  font-weight: 600;
+  font-size: var(--type-heading-size);
+  font-weight: var(--weight-strong);
 }
 
 .compose-sheet-target {
@@ -6712,7 +6744,7 @@ body.chrome-mobile .compose-sheet-panel {
   margin-bottom: 0;
   padding-bottom: calc(14px + env(safe-area-inset-bottom, 0px));
   border-width: 1px 0 0;
-  border-radius: 16px 16px 0 0;
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
 }
 
 body.chrome-mobile .compose-sheet-hint {
@@ -6799,7 +6831,6 @@ body.chrome-mobile .compose-sheet-history-item {
   cursor: pointer;
   padding: 4px 8px;
   border-radius: 4px;
-  transition: all 0.2s;
 }
 
 .panel-refresh:hover,
@@ -6880,7 +6911,6 @@ body.chrome-mobile .compose-sheet-history-item {
   color: var(--text-secondary);
   font-size: var(--type-micro-size);
   cursor: pointer;
-  transition: all 0.2s;
 }
 
 .git-file-diff:hover,
@@ -7007,7 +7037,7 @@ body.chrome-mobile .compose-sheet-history-item {
   z-index: 500;
   display: flex;
   flex-direction: column;
-  box-shadow: -4px 0 12px rgba(0, 0, 0, 0.3);
+  box-shadow: var(--shadow-float);
   transition: transform 0.3s ease;
 }
 
@@ -7064,7 +7094,6 @@ body.chrome-mobile .compose-sheet-history-item {
   align-items: center;
   justify-content: center;
   border-radius: 4px;
-  transition: all 0.2s;
 }
 
 .app-panel-close:hover {
@@ -7106,7 +7135,7 @@ body.chrome-mobile .compose-sheet-history-item {
   left: 50%;
   transform: translate(-50%, -50%);
   padding: 12px 24px;
-  background: rgba(22, 27, 34, 0.9);
+  background: color-mix(in srgb, var(--surface-1) 90%, transparent);
   border: 1px solid var(--border-primary);
   border-radius: 8px;
   font-family: var(--font-mono);
@@ -7117,7 +7146,7 @@ body.chrome-mobile .compose-sheet-history-item {
   pointer-events: none;
   opacity: 0;
   transition: opacity 0.15s ease-out;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+  box-shadow: var(--shadow-float);
 }
 
 .dimension-overlay.visible {
@@ -7145,7 +7174,7 @@ body.chrome-mobile .compose-sheet-history-item {
   z-index: 50;
   display: none;
   pointer-events: none;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+  box-shadow: var(--shadow-float);
 }
 
 .size-warning.visible {
@@ -7158,7 +7187,7 @@ body.chrome-mobile .compose-sheet-history-item {
   top: 8px;
   left: 8px;
   padding: 6px 10px;
-  background: rgba(0, 0, 0, 0.8);
+  background: color-mix(in srgb, var(--surface-0) 80%, transparent);
   border: 1px solid var(--border-strong);
   border-radius: 4px;
   font-family: var(--font-mono);
@@ -7199,8 +7228,8 @@ body.chrome-mobile .compose-sheet-history-item {
   right: 0;
   max-height: 150px;
   overflow-y: auto;
-  background: rgba(0, 0, 0, 0.9);
-  color: #0f0;
+  background: color-mix(in srgb, var(--surface-0) 90%, transparent);
+  color: var(--done);
   font-family: var(--font-mono);
   font-size: var(--type-micro-size);
   padding: 5px;
@@ -7219,8 +7248,8 @@ body.chrome-mobile .compose-sheet-history-item {
 }
 
 .debug-panel-close {
-  background: #f85149;
-  color: #fff;
+  background: var(--error);
+  color: var(--surface-0);
   border: none;
   padding: 2px 8px;
   cursor: pointer;
@@ -7444,7 +7473,7 @@ body.chrome-mobile .compose-sheet-history-item {
   background: var(--bg-secondary);
   border: 1px solid var(--border-primary);
   border-radius: 8px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--shadow-float);
 }
 
 .git-overflow-menu.hidden {
@@ -8250,9 +8279,9 @@ body.chrome-mobile .compose-sheet-history-item {
   gap: 4px;
   padding: 4px 4px 4px 10px;
   background: var(--bg-secondary);
-  border: 1px solid var(--border-hover, #484f58);
+  border: 1px solid var(--border-strong);
   border-radius: 8px;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5);
+  box-shadow: var(--shadow-float);
   z-index: 60;
 }
 
@@ -8317,7 +8346,7 @@ body.chrome-mobile .compose-sheet-history-item {
   width: 28px;
   height: 28px;
   padding: 0;
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--surface-2);
   border: 1px solid var(--border-primary);
   border-radius: 5px;
   color: var(--text-primary);
@@ -8332,11 +8361,11 @@ body.chrome-mobile .compose-sheet-history-item {
 
 .terminal-search-bar .search-btn:hover {
   background: var(--bg-hover);
-  border-color: var(--border-hover, #484f58);
+  border-color: var(--border-strong);
 }
 
 .terminal-search-bar .search-btn:focus-visible {
-  outline: 2px solid var(--focus-ring, #58a6ff);
+  outline: 2px solid var(--focus);
   outline-offset: 1px;
 }
 
@@ -8424,7 +8453,7 @@ body.chrome-mobile .compose-sheet-history-item {
 .file-editor-modal {
   position: fixed;
   inset: 0;
-  background: rgba(13, 17, 23, 0.7);
+  background: var(--scrim);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -8443,7 +8472,7 @@ body.chrome-mobile .compose-sheet-history-item {
   background: var(--bg-secondary);
   border: 1px solid var(--border-primary);
   border-radius: 10px;
-  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.6);
+  box-shadow: var(--shadow-modal);
   overflow: hidden;
 }
 
@@ -8618,7 +8647,7 @@ body.chrome-mobile .agents-panel-toggle {
   display: inline-flex;
   align-items: center;
   flex: none;
-  color: #e8eaf0;
+  color: var(--text);
   pointer-events: none;
 }
 
@@ -9177,11 +9206,14 @@ body.chrome-mobile .toolbar-brand {
   flex-direction: column;
   background: var(--bg-secondary);
   border: 1px solid var(--border-primary);
-  border-radius: 8px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-float);
   overflow: hidden;
   min-width: 280px;
   min-height: 200px;
+  /* A window enters like a dialog: on a desktop the Setup panel, Tasks and
+     Settings open as windows (look slice 14). */
+  animation: overlay-in var(--dur-step) var(--ease-out);
 }
 
 .surface-window.hidden {
@@ -9190,7 +9222,31 @@ body.chrome-mobile .toolbar-brand {
 
 .surface-window.active {
   border-color: var(--border-hover);
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+  box-shadow: var(--shadow-modal);
+}
+
+/* Reduced motion for what look slice 14 added: the entries of the dialogs,
+   the command palette, the Setup and Tasks panels and the windows, and the
+   press of the buttons (the name dialogs have their own rule in
+   web/interaction.css). It comes after the rules it stops. Slice 16 replaces
+   it with the one place that handles reduced motion for every component. */
+@media (prefers-reduced-motion: reduce) {
+  .modal,
+  .modal-content,
+  .command-palette,
+  .command-palette-panel,
+  .setup-panel-backdrop,
+  .setup-panel-shell,
+  :where(#task-panel) .task-panel-backdrop,
+  :where(#task-panel) .task-panel-shell,
+  .surface-window {
+    animation: none;
+  }
+
+  .btn,
+  .btn-icon {
+    transition: none;
+  }
 }
 
 .surface-window-titlebar {
@@ -9338,7 +9394,7 @@ body.chrome-mobile .toolbar-brand {
   position: absolute;
   background: var(--surface-3);
   border: 1px solid var(--text);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   pointer-events: none;
   transition:
     left 120ms ease,
@@ -9429,6 +9485,7 @@ body.chrome-mobile .toolbar-brand {
   border: none;
   border-radius: 0;
   box-shadow: none;
+  animation: none;
 }
 
 /* Inside a window the titlebar already says "Tasks" and carries the close
@@ -9482,6 +9539,7 @@ body.chrome-mobile .toolbar-brand {
   border: none;
   border-radius: 0;
   box-shadow: none;
+  animation: none;
 }
 
 .surface-window-body > .setup-panel .setup-panel-header {
@@ -12434,7 +12492,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 18px 16px 14px;
+  padding: 18px var(--space-4) 14px;
   border-bottom: 1px solid var(--border-subtle);
   flex: 0 0 auto;
 }
@@ -12460,9 +12518,9 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
     height: calc(100vh - var(--toolbar-height) - 28px);
     margin: calc(var(--toolbar-height) + 12px) 16px 16px auto;
     border: 1px solid var(--border);
-    border-radius: 24px;
+    border-radius: var(--radius-md);
     box-shadow:
-      0 24px 60px rgba(0, 0, 0, 0.45),
+      var(--shadow-modal),
       0 0 0 1px var(--surface-2) inset;
   }
 }
@@ -12492,7 +12550,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   line-height: 16px;
   pointer-events: none;
   opacity: 0;
-  animation: tile-connecting-chip-in 0.15s ease-out 0.4s forwards;
+  animation: tile-connecting-chip-in var(--dur-quick) var(--ease-out) 0.4s forwards;
 }
 
 .tile[data-connection-status="reconnecting"]::after {
@@ -12598,8 +12656,8 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   background: var(--accent-blue);
   opacity: 0.9;
   box-shadow:
-    0 0 0 1px rgba(13, 17, 23, 0.7),
-    0 2px 6px rgba(0, 0, 0, 0.45);
+    0 0 0 1px color-mix(in srgb, var(--surface-0) 70%, transparent),
+    var(--shadow-float);
   transition:
     width 0.12s ease,
     right 0.12s ease,
@@ -12616,7 +12674,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   transform: translate(-50%, -50%);
   background: repeating-linear-gradient(
     to bottom,
-    rgba(255, 255, 255, 0.85) 0 1px,
+    color-mix(in srgb, var(--text) 85%, transparent) 0 1px,
     transparent 1px 4px
   );
 }
@@ -12642,14 +12700,14 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   padding: 0 14px;
   border: 1px solid var(--accent-blue);
   border-radius: 22px;
-  background: rgba(22, 27, 34, 0.94);
+  background: color-mix(in srgb, var(--surface-1) 94%, transparent);
   color: var(--text-primary);
   font-size: var(--type-body-size);
   font-weight: 600;
   line-height: 1;
   pointer-events: auto;
   touch-action: manipulation;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+  box-shadow: var(--shadow-float);
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
 }

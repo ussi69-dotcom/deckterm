@@ -648,6 +648,153 @@ The owner's four approved parts map onto this order: colours and type are slices
   agent waits (before, P1 caught the row while the agent's screen was being redrawn, which counts as "busy"), and the
   Sessions rows' folder line is hidden in every picture like the working-folder fields. No motion.
 
+- **Slice 12, 13 December 2026.** The top bar takes the approved look's buttons, and nothing in it moves. **Icon
+  buttons.** In the toolbar the icon buttons (the Agents panel toggle, Sessions, the completion-sound bell, Browse) and
+  the phone's menu button are the demo's quiet tool button: no fill and no visible edge at rest (the 1 px edge stays,
+  transparent, so no box changes), `--secondary` ink and `--radius-sm`. One rule, `.toolbar :where(.btn-icon)`,
+  does it; `:where()` keeps it as weak as `.btn-icon`, so the hover rule (`--surface-3`, a `--border-strong` edge, `--text`) and every pressed
+  or open rule still win: the shown Agents panel toggle, open Sessions and the bell's "always" mode keep `--surface-3`
+  with a `--text` edge. The menu button's own rule took the same look (its hover reads `--surface-3`). The other
+  toolbar buttons (New, the desktop actions with the IDE button, the phone-landscape actions), the working-folder field,
+  the server load chips and the phone's bottom action buttons took `--radius-sm` (they had 8, 6 and 16 px); a pressed
+  phone-landscape action reads the selected look instead of a blue tint. **The brand mark** reads `--text` (it had
+  #e8eaf0); the launcher's lockup keeps `--secondary`, as logo B placed it. **Colours.** The Sessions button's green
+  tint and its asymmetric corners were dead (the later `.btn-icon` rule hid them) and are removed; the server load
+  chips read `--surface-2` with a `--border-subtle` edge (they were 3 and 5 percent white over the toolbar, within a
+  few levels of those tokens); the phone's bottom action bar is one `--surface-1` surface like the toolbar (both its
+  rules, the touch chrome and the narrow window; it was a gradient of the pre-slice-2 greys). Its black shadow waits for
+  slice 13. **Sizes and spacing stay.** `--toolbar-height` stays 48 px (the measured toolbar is 65 px on a desktop and
+  63 px on a phone, before and after: the tab strip reserves 52 px), the toggle stays first with the mark after it, icon
+  buttons stay 36 px on a desktop, the toolbar's gap and side padding read `--space-2` and `--space-3` (the same 8 and
+  12 px), and the session group keeps its 1 px gap. On a phone New and Sessions stay 44 px, but the menu button stays
+  36 px and the bell 40 px: at 390 px with the agents chip the tab strip is 74 px wide, and 44 px for both would take
+  12 px more from it (to 62 px); the question went back to the operator. **Measured in the page** (CSS pixels, before
+  and after, `tests/look-screens.spec.ts` "toolbar boxes" and "top bar" scenes): every toolbar control's box, the
+  toolbar's box and the tab strip's box are identical at 1440x900, 1024x768 and 390x844 (with and without the agents
+  chip), on the launcher and with five tabs; five tabs at 1440 px are one row of 122 px tabs with the mark shown, at
+  1400 px one row of 120 px tabs with the mark given way, as before. The kept entries owned by slice 12 are gone with
+  their literals: the brand mark (owner "brand") and the nine of owner "topBar" (Sessions button 2, server load chips 2,
+  the menu button's hover 1, the phone action bars 2, the phone-landscape pressed action 2). `tests/look-screens.spec.ts`
+  gained the "top bar" scenes (the desktop toolbar on the launcher and with five sessions, the phone's top bar and bottom
+  action bar, at 200 percent, each with a `.toolbar.json` of the boxes and colours) and the box files at the sizes
+  above. No motion was added; the hover lift and the connecting pulse stay.
+
+- **Slice 13, 13 December 2026.** Modals, the tools sheet, the task and Setup panels, the compose sheet, the Settings
+  sheet, the command palette, toasts and the surface windows share one construction. **Scrim.** Every backdrop already
+  read `--scrim` since slice 2; the file editor's backdrop (`.file-editor-modal`, a pre-slice-2 grey) reads it now
+  too (inside a desktop window the editor still has none). **Radius.** Dialogs and panels read `--radius-md` (9 px):
+  the modals (12 px), the tools sheet on a desktop (22), the task and Setup panels (18), the compose sheet (14), the
+  Settings sheet on a desktop (24), the command palette (10), toasts and surface windows and the window snap preview (8),
+  and the file-name dialog in `web/interaction.css` (12). A phone sheet's free corners read `--radius-lg` (16 px): the
+  tools sheet's and the compose sheet's top corners (24 and 16) and the bottom corners of the command palette, which
+  hangs from the top of a phone (14). The compose sheet floats on a desktop, so it takes `--radius-md` there. The task
+  and Setup panels fill a phone below the toolbar and stay square. **Shadows.** Dialogs and panels read
+  `--shadow-modal` (the modals, the tools sheet, the task and Setup panels, the compose sheet, the Settings sheet on a
+  desktop, the command palette, the file-name dialog, and of the Files sheet and the file editor only their shadow:
+  other branches change their order, so nothing else of theirs moved); the inset 1 px ring the palette, the Settings
+  sheet and the Files sheet had stays after the shared shadow. Toasts, windows and the small floating things read
+  `--shadow-float`: the tile close confirmation, the git overflow menu, the "Terminal too small" banner, the size badge,
+  the scrollback search bar, the touch scrolling thumb (with its thin dark ring) and its jump button, the layout editor's
+  drag ghost and the app panel; the window in front (`.surface-window.active`) lifts to `--shadow-modal`, as it had a
+  heavier shadow before. **Headers.** The titles of the tools sheet, the task panel (and the Sessions sheet, which shares
+  its rule), the Setup panel, the modals and the compose sheet read `--type-heading-size` (19 px, from 23 and 16 px; the
+  Settings sheet's already did) with `--weight-strong`; each rule keeps its line height. The task and Setup headers put
+  the close button (with the Board button beside it) in the top corner, as the tools sheet already did; the one-line
+  Sessions, Settings and modal headers keep it centred. The surface window's title bar keeps its 12 px title: it is the
+  window's 34 px drag bar, and a 19 px title would crowd it (a question for the operator). **Paddings.** Container
+  paddings on the 4 px scale read `--space-*` (the modals' header, body and actions 16 px, the palette's host, header
+  and results, the phone tools sheet, the file-name dialog 24 px, the 16 and 8 px parts of the compose sheet, the
+  Settings header and the toast); the values off the scale stay (18 px in the tools sheet, task and Setup panels, 14
+  and 10 px parts, the window title bar), so nothing inside an overlay changes size. **Measured in the page** (CSS
+  pixels, `tests/look-screens.spec.ts` "overlays" scenes, before and after, at 1440x900 and 390x844): every overlay's
+  box, every close button's box and every content area's size are unchanged; the tools sheet's header is 4.5 px lower
+  (45.5 to 41 px, the title's line 25.5 to 21 px) on both sizes, and so are the task panel's and the Setup panel's on a
+  phone (3.5 to 4.5 px), so their content starts that much higher and a little more of it fits; the modal and compose
+  titles grow (18 to 22 px line) inside headers whose height the close button sets, so those headers keep their height;
+  the task panel's close button moves up 36.5 px on a phone, into the header's top corner (the Setup panel's 1.5 px).
+  Close buttons keep their sizes (36, 40 and 44 px icon buttons, the compose sheet's 32 or 44 px, the toast's 28 or 36
+  px, the modals' text button). **No z-index moved** (design open point 4; `web/design-tokens.test.js` pins the overlays
+  this slice touches, the file editor and the Files sheet left out on purpose). **Colours.** The kept entries owned by
+  slice 13 are gone with their literals: the floating bars and the file editor's backdrop (7: the fullscreen exit button
+  and the size badge read a 90 % `color-mix()` of `--surface-1`, the search bar's edges `--border-strong`, its buttons
+  `--surface-2` and focus `--focus`), touch scrolling (3) and the developer debug overlay and panel (5: a `color-mix()`
+  of `--surface-0`, its text `--done`, its close button `--error` with `--surface-0` ink). A shadow made only of black is
+  no longer recognised by shape: every one left is listed, and seven are, under a new owner "open": the buttons' lift
+  (`.btn`, its hover and press), the tile groups and the bars docked to an edge (the extra keys over the phone keyboard
+  and the phone's bottom action bar, whose upward shadow `--shadow-float` cannot draw). They are not overlays, so the
+  plan's pair does not name them; that question went back to the operator. `#000` in a mask image stays (it is opacity,
+  never painted). No motion was added; the toast's entry, the window snap preview's and every other transition stay.
+  `tests/look-screens.spec.ts` gained the "overlays" scenes (the overlays picture with a toast, the palette and the
+  Settings window, the Help dialog D8, the phone Setup panel P5 and Settings sheet P6, a toast, the Settings window and
+  the Help dialog at 200 percent, and the box files), and every picture hides the detail of a palette row that names a
+  place (a session's folder, a file's folder).
+
+- **Slice 14, 13 December 2026.** Motion in CSS: nothing loops for ever, ordinary hover does not move, and what
+  moves reads the three duration tokens (`--dur-quick` 100 ms, `--dur-step` 160 ms, `--dur-glide` 240 ms) and
+  the curve tokens. Only `web/styles.css` and, for the name dialogs, `web/interaction.css` changed; no script.
+  **The four loops.** The working pulse is gone from the Running badge's dot and from the agent badge's dot (its
+  `prefers-reduced-motion: no-preference` block held only that pulse and went with it); the connecting and
+  reconnecting toolbar dot keeps the still Offline shape; progress with no percentage is a still faint bar across
+  the tab (`width: 100%`, `opacity: 0.6`, the old reduced-motion look); their keyframes (`tab-running-pulse`,
+  `tab-progress-indeterminate`, `pulse`) are deleted. A working session is still told apart from an idle one by
+  its shape (the half-filled ring against the empty ring, slice 10), as the recordings show. **Needs you rings
+  once**: `.tab[data-state="needs-you"] > .tab-attention` plays `tab-attention-ring` one time with
+  `--dur-glide` and `--ease-out` when the tab's state becomes Needs you; the endless declaration is gone. With the
+  operator's approval the one expected value in `web/design-tokens.test.js` that pinned the endless ring now pins
+  the once form, and that test is named "the tab's state shape adds no motion except the Needs you ring, which
+  plays once". Measured in the page (a probe listening for `animationstart`, not product code): over 10.5 s after
+  a session turned to Needs you, while a shell printed five lines a second, the ring started once; in that time the
+  page set that tab's state 8 times (48 times across the six tabs). It does not replay because
+  `applyWorkspaceTabState` keeps the tab element and sets the same class again within one task. **Hover.** All
+  nine `transition: all` rules lost their transition (`.btn`, `.btn-icon`, `.tab-close`, the pane close and
+  detach buttons, `.clipboard-close`, `.panel-refresh` and `.panel-close`, `.git-file-diff` and
+  `.git-file-stage`, `.app-panel-close`, and `.tab-dot`, which is not a hover rule but faded the group colour:
+  a state shows at once, on the operator's decision); the hover looks, including the 1 px lift of `.btn` and
+  `.btn-icon`, now change at once. **Press**: `.btn` and `.btn-icon` scale to 97 percent while pressed, with
+  the individual `scale` property and `transition: scale var(--dur-quick) var(--ease-move)`, so the hover lift (a
+  `transform`) never animates. **Focus**: every focus ring was already a 2 px `--focus` outline or ring, and no
+  transition reaches one any more (the pane buttons and the git file buttons transitioned theirs through `all`).
+  The seven focus rings drawn as a box shadow stay as they are and are not merged into one outline rule (the
+  operator's decision: that would change their look, not their motion). **Entering things** (`--dur-step`,
+  `--ease-out`; the backdrop fades in with `scrim-in`, the box fades in from 6 px below with `overlay-in`, the
+  palette drops in from 6 px above with `palette-in`; only the first frame is written, so each ends on its own
+  look): the modals and their backdrop (`.modal`, `.modal-content`), the command palette and its backdrop, the
+  Setup panel and the Tasks panel with their backdrops where they are overlays (a phone), the file-name dialogs and
+  their backdrop, and every movable window (`.surface-window`): the Setup panel, Tasks and Settings, which open as
+  windows on a desktop, and also Files, Git and the editor, a window restored when the page loads and a window shown
+  again after IDE mode; the operator chose all windows, because every window shares one construction. Inside a
+  window the Setup and Tasks panels do not enter again, and the Sessions sheet, which shares the task panel's
+  classes, is left to slice 15's sheet motion. An overlay still closes at once (leaving needs script, slice 15).
+  **Reduced motion.** One new `@media (prefers-reduced-motion: reduce)` block in `web/styles.css`, after the
+  rules it stops, names each of those entering selectors (`animation: none`) and the two button classes
+  (`transition: none`), and `web/interaction.css` has one for the name dialog and its backdrop; slice 16 replaces
+  both. The five reduced-motion blocks that were there before are unchanged; one of them still stops the ring.
+  **Retimed**: tile entry `--dur-step` `--ease-out` (was 0.2 s ease-out), the progress width `--dur-step`
+  `--ease-move` (was 0.3 s ease), the connecting chip `--dur-quick` `--ease-out`, still delayed 0.4 s with
+  `forwards`, so it still appears after 0.4 s. **Done here from the entries above that said "stays until slice
+  14"**: slice 10's ring, Running pulse and connecting pulse; slice 12's hover lift stays, now as a jump; slice 13's
+  toast entry, the window snap preview, the settings toggle and the app panel's slide stay for later slices. No
+  script waits for an animation or a transition: `web/*.js` has no `animationend`, `transitionend` or
+  `getAnimations`; the toasts remove themselves on a 160 ms timer after their own unchanged leave transition, and
+  `TILE_CONFIG.ANIMATION_MS` is never read. `web/styles-cascade.test.js` gained eleven cases: no `animation` in
+  either sheet loops, the three pulses and the indeterminate slide are gone, the ring plays once from one rule that
+  the reduced-motion block still stops, the connecting chip keeps its delayed `forwards` animation, no
+  `transition: all` is left and the eight hover rules have no transition, the tab dot has none, the press scale,
+  no transition on a focus ring, every retimed or new motion reads only the tokens, and under reduced motion every
+  new entry has no animation and the two buttons no transition. Recordings (the owner sees GIFs, before on the
+  left): D2 while a session changes to Needs you (also at a quarter of the speed), D6 (the Setup window) opening
+  and closing, D5 (the command palette) opening; they were made before the operator's decisions, which change
+  nothing they show.
+
+  **Follow-up, not in this slice.** 21 rules still fade a hover colour with durations written as numbers (0.1 to
+  0.2 s): `.tab`, `.tile`, `.toolbar-action-btn`, `.ek-btn`, `.clipboard-item`, `.item-copy`, the git
+  list items (`.git-file`, `.git-commit-item`, `.git-branch-item`, `.git-stash-item`, `.git-stash-action`),
+  `.git-commit .btn-primary`, `.fullscreen-exit`, the IDE activity and sidebar actions, `.settings-toggle`,
+  `.tools-sheet-layout-chip`, and four buttons that also lift 1 px over 0.2 s on hover: `.tools-sheet-edit-layout`,
+  `.tools-sheet-layout-toggle-btn` with `.tools-sheet-layout-action-btn`, `.tools-sheet-btn` and
+  `.mobile-action-btn`. A later change drops the four lifts' transitions and either drops the colour fades or
+  times them with `--dur-quick`.
+
 ## What needs the owner
 
 | Decision | Recommendation in the design | Blocks |

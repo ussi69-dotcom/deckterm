@@ -61,6 +61,32 @@
 // P1 and the quick-reply crop wait until the row shows that the agent waits
 // (its data-state "waiting").
 //
+// The "top bar" scenes (look slice 12) take, at twice the size, the desktop
+// toolbar on the launcher (look-<slice>-toolbar-launcher-<phase>.png) and with
+// five sessions (look-<slice>-toolbar-<phase>.png), and on a phone the top bar
+// (look-<slice>-phone-top-<phase>.png) and the bottom action bar
+// (look-<slice>-phone-actions-<phase>.png) while the needs-you session waits.
+// Next to each one a .toolbar.json file holds the box and colours of every
+// toolbar control and the boxes of the tab strip and its tabs. Two files hold
+// the same boxes at several sizes: look-<slice>-toolbar-boxes-<phase>.json
+// (1440, 1400 and 1024 px wide, on the launcher and with five tabs) and
+// look-<slice>-phone-boxes-<phase>.json (390 px, before and after the agents
+// chip appears).
+//
+// The "overlays" scenes (look slice 13) open every overlay in turn: on a
+// desktop the tools sheet, the Help dialog, the compose sheet, the Setup and
+// Settings windows and the command palette over the Settings window with one
+// toast (look-<slice>-overlays-1440x900-<phase>.png: a toast, the palette and
+// a surface window in one picture), and on a phone the tools sheet, the
+// Sessions sheet, the compose sheet, the Settings sheet, the Setup and task
+// panels, the Help dialog, the command palette and a toast (the Setup panel
+// and the Settings sheet as P5-setup and P6-settings). For each one the box of
+// the overlay, its header, its title, its close button and its content area
+// go into look-<slice>-overlay-boxes-<viewport>-<phase>.json. At twice the
+// size it takes a toast (look-<slice>-toast-200-<phase>.png), the Settings
+// window (look-<slice>-window-200-...) and the Help dialog
+// (look-<slice>-dialog-200-...), each with room around it for its shadow.
+//
 // One more scene, "shapes-200", draws the six session-state shapes of the
 // design (section 3.1) with their labels at twice the size (device scale
 // factor 2), from the page's own stylesheet classes (.state-shape). Before
@@ -91,10 +117,12 @@ const TYPE_DUMP = process.env.DECKTERM_QA_LOOK_TYPEDUMP === "1";
 const ROW_DUMP = process.env.DECKTERM_QA_LOOK_ROWS === "1";
 const TAB_DUMP = process.env.DECKTERM_QA_LOOK_TABS === "1";
 // The working-folder fields show the instance's own folder path, and so does
-// the folder line of every Sessions row; a picture shows them empty (each keeps
-// its box).
+// the folder line of every Sessions row and the detail of a command palette
+// row that names a place (a session's folder, a file's folder, a branch; an
+// action's description stays); a picture shows them empty (each keeps its
+// box).
 const HIDE_PATHS =
-  "#directory, #tools-sheet-directory, .session-row-cwd { color: transparent !important; caret-color: transparent !important; }";
+  "#directory, #tools-sheet-directory, .session-row-cwd, .command-palette-item-detail:not(.command-palette-item-description) { color: transparent !important; caret-color: transparent !important; }";
 // Plain-word folders for the tab scenes (see the header), made next to
 // DECKTERM_QA_LOOK_REPO by the seeded shells themselves.
 const TAB_FOLDERS = ["notes", "api", "web", "docs", "tests", "app", "cli", "data", "site", "tools"];
@@ -818,6 +846,271 @@ async function listRows(page: Page) {
   });
 }
 
+// The toolbar, each of its controls and the tab strip (look slice 12), so a
+// slice can say whether a control or the tab strip moved. It only reads the
+// page.
+async function toolbarBoxes(page: Page, label: string) {
+  return page.evaluate((label) => {
+    const half = (value: number) => Math.round(value * 2) / 2;
+    const boxOf = (element: Element | null) => {
+      if (!element) return null;
+      const box = element.getBoundingClientRect();
+      if (box.width === 0 || box.height === 0) return null;
+      return {
+        left: half(box.left),
+        top: half(box.top),
+        width: half(box.width),
+        height: half(box.height),
+      };
+    };
+    const toolbar = document.querySelector(".toolbar") as HTMLElement | null;
+    const strip = document.querySelector("#terminals-tabs") as HTMLElement | null;
+    const actions = document.querySelector("#desktop-primary-actions") as HTMLElement | null;
+    const controls = Array.from(
+      document.querySelectorAll(
+        ".toolbar-row-1 > *, .toolbar-row-2 > *, .session-actions > *, .desktop-primary-actions > *, .landscape-primary-actions > *, .dir-input > *",
+      ),
+    )
+      .filter((element) => !element.matches(".session-actions, .desktop-primary-actions, .landscape-primary-actions, .dir-input, #terminals-tabs"))
+      .map((element) => {
+        const style = getComputedStyle(element);
+        return {
+          name:
+            element.id ||
+            (element as HTMLElement).dataset.actionId ||
+            element.classList[0] ||
+            element.tagName.toLowerCase(),
+          box: boxOf(element),
+          background: style.backgroundColor,
+          edge: style.borderTopColor,
+          ink: style.color,
+          radius: style.borderTopLeftRadius,
+        };
+      })
+      .filter((control) => control.box);
+    const tabs = Array.from(document.querySelectorAll("#terminals-tabs .tab")) as HTMLElement[];
+    return {
+      label,
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      toolbar: boxOf(toolbar),
+      density: toolbar?.dataset.tabDensity || "",
+      brand: toolbar?.dataset.brand || "",
+      actionsDensity: actions?.dataset.density || "",
+      controls,
+      strip: boxOf(strip),
+      layout: strip?.dataset.layout || "",
+      rows: new Set(tabs.map((tab) => Math.round(tab.offsetTop))).size,
+      tabs: tabs.map((tab) => {
+        const box = tab.getBoundingClientRect();
+        return { left: half(box.left), width: half(box.width), height: half(box.height), copyFit: tab.dataset.copyFit || "" };
+      }),
+    };
+  }, label);
+}
+
+async function writeToolbarBoxes(rows: unknown[], scene: string) {
+  if (!OUTPUT) return;
+  const name = ["look", SLICE, scene, PHASE].filter(Boolean).join("-");
+  await mkdir(OUTPUT, { recursive: true });
+  await writeFile(path.join(OUTPUT, `${name}.json`), JSON.stringify(rows, null, 1) + "\n");
+}
+
+// A picture of one element's box exactly, at the context's scale, named like
+// the scenes, plus a .toolbar.json file of the toolbar's boxes.
+async function shootTop(page: Page, selector: string, scene: string) {
+  if (!OUTPUT) return;
+  const name = ["look", SLICE, scene, PHASE].filter(Boolean).join("-");
+  await mkdir(OUTPUT, { recursive: true });
+  await settle(page);
+  await page.locator(selector).first().screenshot({
+    path: path.join(OUTPUT, `${name}.png`),
+    animations: "disabled",
+    style: HIDE_PATHS,
+  });
+  await writeFile(
+    path.join(OUTPUT, `${name}.toolbar.json`),
+    JSON.stringify(await toolbarBoxes(page, scene), null, 1) + "\n",
+  );
+}
+
+
+// The parts of each overlay that look slice 13 measures (see the header).
+const OVERLAY_PARTS: Record<string, Record<string, string>> = {
+  tools: {
+    box: ".tools-sheet-panel",
+    header: ".tools-sheet-header",
+    title: "#tools-sheet-title",
+    close: "#tools-sheet-close",
+    content: ".tools-sheet-grid",
+  },
+  palette: {
+    box: ".command-palette-panel",
+    header: ".command-palette-header",
+    close: ".command-palette-cancel",
+    content: "#command-palette-results",
+  },
+  help: {
+    box: "#help-modal .modal-content",
+    header: "#help-modal .modal-header",
+    title: "#help-modal-title",
+    close: "#help-close",
+    content: "#help-modal .help-content",
+  },
+  compose: {
+    box: ".compose-sheet-panel",
+    header: ".compose-sheet-header",
+    title: ".compose-sheet-heading h2",
+    close: ".compose-sheet-close",
+    content: ".compose-sheet-input",
+  },
+  toast: {
+    box: ".toast-region .toast",
+    header: ".toast-region .toast .toast-title",
+    close: ".toast-region .toast .toast-dismiss",
+    content: ".toast-region .toast .toast-content",
+  },
+  setup: {
+    box: "#setup-panel .setup-panel-shell",
+    header: "#setup-panel .setup-panel-header",
+    title: "#setup-panel-title",
+    close: "#setup-panel-close",
+    content: "#setup-panel .setup-actions",
+  },
+  tasks: {
+    box: "#task-panel .task-panel-shell",
+    header: "#task-panel .task-panel-header",
+    title: "#task-panel-title",
+    close: "#task-panel-close",
+    content: "#task-form",
+  },
+  sessions: {
+    box: "#sessions-panel .task-panel-shell",
+    header: "#sessions-panel .sessions-panel-header",
+    title: "#sessions-panel-title",
+    close: "#sessions-panel-close",
+    content: "#sessions-list",
+  },
+  settings: {
+    box: ".settings-sheet-shell",
+    header: ".settings-sheet-header",
+    title: "#settings-sheet-title",
+    close: "#settings-sheet-close",
+    content: "#settings-sheet-body",
+  },
+  window: {
+    box: ".surface-window",
+    header: ".surface-window-titlebar",
+    title: ".surface-window-title",
+    close: ".surface-window-close",
+    content: ".surface-window-body",
+  },
+};
+
+// The boxes of one overlay's parts, rounded to 0.5 px (null when a part is
+// not shown). A window's parts are read inside the window that is shown and
+// on top. It only reads the page.
+async function overlayBoxes(page: Page, overlay: string) {
+  return page.evaluate(
+    ({ overlay, parts }) => {
+      const half = (value: number) => Math.round(value * 2) / 2;
+      const shown = (element: Element) => {
+        const box = element.getBoundingClientRect();
+        return box.width > 0 && box.height > 0;
+      };
+      let scope: ParentNode = document;
+      if (overlay === "window") {
+        const windows = Array.from(document.querySelectorAll(".surface-window")).filter(shown);
+        windows.sort(
+          (a, b) =>
+            (Number(getComputedStyle(b).zIndex) || 0) - (Number(getComputedStyle(a).zIndex) || 0),
+        );
+        if (!windows[0]) return null;
+        scope = windows[0];
+      }
+      const out: Record<string, unknown> = {};
+      for (const [part, selector] of Object.entries(parts)) {
+        const element =
+          overlay === "window" && part === "box"
+            ? (scope as Element)
+            : Array.from(scope.querySelectorAll(selector)).find(shown);
+        if (!element) {
+          out[part] = null;
+          continue;
+        }
+        const box = element.getBoundingClientRect();
+        out[part] = {
+          x: half(box.left),
+          y: half(box.top),
+          width: half(box.width),
+          height: half(box.height),
+        };
+      }
+      return out;
+    },
+    { overlay, parts: OVERLAY_PARTS[overlay] },
+  );
+}
+
+async function writeOverlayBoxes(page: Page, boxes: Record<string, unknown>) {
+  if (!OUTPUT) return;
+  const size = page.viewportSize();
+  const name = ["look", SLICE, "overlay-boxes", `${size?.width}x${size?.height}`, PHASE]
+    .filter(Boolean)
+    .join("-");
+  await mkdir(OUTPUT, { recursive: true });
+  await writeFile(path.join(OUTPUT, `${name}.json`), JSON.stringify(boxes, null, 1) + "\n");
+}
+
+// A picture of one overlay with room around it for its shadow.
+async function shootOverlay(page: Page, selector: string, scene: string, pad = 32) {
+  if (!OUTPUT) return;
+  const name = ["look", SLICE, scene, PHASE].filter(Boolean).join("-");
+  await mkdir(OUTPUT, { recursive: true });
+  await settle(page);
+  const box = await page.locator(selector).first().boundingBox();
+  const size = page.viewportSize();
+  if (!box || !size) throw new Error(`nothing to take at ${selector}`);
+  const x = Math.max(0, Math.floor(box.x - pad));
+  const y = Math.max(0, Math.floor(box.y - pad));
+  await page.screenshot({
+    path: path.join(OUTPUT, `${name}.png`),
+    animations: "disabled",
+    style: HIDE_PATHS,
+    clip: {
+      x,
+      y,
+      width: Math.min(size.width, Math.ceil(box.x + box.width + pad)) - x,
+      height: Math.min(size.height, Math.ceil(box.y + box.height + pad)) - y,
+    },
+  });
+}
+
+// One toast that stays until it is dismissed, as in D2.
+async function showLookToast(page: Page) {
+  await page.evaluate(() => {
+    // @ts-ignore
+    window.ToastService.clear();
+    // @ts-ignore
+    window.ToastService.show({
+      key: "look-toast",
+      title: "Session closed",
+      body: "It can be restored for the next hour.",
+      actions: [{ label: "Undo", run: () => {} }],
+      timeoutMs: 0,
+    });
+  });
+  await expect(page.locator(".toast-region .toast")).toHaveCount(1);
+}
+
+async function callManager(page: Page, method: string) {
+  await page.evaluate(
+    (method) =>
+      // @ts-ignore
+      window.terminalManager[method](),
+    method,
+  );
+}
+
 test.describe("look pictures", () => {
   test.describe.configure({ mode: "serial" });
   test.setTimeout(180_000);
@@ -934,7 +1227,10 @@ test.describe("look pictures", () => {
       await shoot(page, "D3-ide-agents");
       await showView("scm");
       await expect(
-        page.locator("#ide-shell").getByText("app.js", { exact: true }),
+        page
+          .locator("#ide-shell .ide-scm-file-name")
+          .filter({ hasText: /^app\.js$/ })
+          .first(),
       ).toBeVisible({ timeout: 15_000 });
       await page.mouse.move(0, 899);
       await shoot(page, "D3-ide-scm");
@@ -1198,6 +1494,320 @@ test.describe("look pictures", () => {
       await page
         .locator("#look-shapes-strip")
         .screenshot({ path: path.join(OUTPUT, `${name}.png`), animations: "disabled" });
+    });
+  });
+
+  // Look slice 12: the desktop toolbar at 200 percent, on the launcher (no
+  // terminal, as D1) and with the five seeded sessions in plain-word folders
+  // (as D2), each with a .toolbar.json file of the boxes.
+  test.describe("top bar at 200 percent on a desktop", () => {
+    test.use({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+
+    test("toolbar on the launcher and with five sessions", async ({ page }) => {
+      if (!OUTPUT) return;
+      for (const id of await terminalIds(page)) {
+        await page.evaluate(
+          (id) =>
+            // @ts-ignore
+            window.terminalManager.closeTerminal(id),
+          id,
+        );
+      }
+      await expect(page.locator("#workspace-launcher")).toBeVisible({ timeout: 15_000 });
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.ToastService.clear(),
+      );
+      await page.mouse.move(700, 899);
+      await shootTop(page, ".toolbar", "toolbar-launcher");
+
+      await seedSessions(page, { folders: true });
+      await waitForSummary(page, "#agents-panel .agents-summary");
+      await waitForFolderLabels(page, 5);
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.ToastService.clear(),
+      );
+      await page.mouse.move(700, 899);
+      await shootTop(page, ".toolbar", "toolbar");
+    });
+  });
+
+  // Look slice 12: the toolbar's boxes at 1440, 1400 and 1024 px, on the
+  // launcher and with five tabs (look-<slice>-toolbar-boxes-<phase>.json).
+  test.describe("toolbar boxes on a desktop", () => {
+    test.use({ viewport: { width: 1440, height: 900 } });
+
+    test("toolbar boxes at 1440, 1400 and 1024 px", async ({ page }) => {
+      if (!OUTPUT) return;
+      const rows: unknown[] = [];
+      const measure = async (width: number, height: number, label: string) => {
+        await page.setViewportSize({ width, height });
+        await page.mouse.move(Math.round(width / 2), height - 1);
+        await settle(page);
+        rows.push(await toolbarBoxes(page, `${label} ${width}x${height}`));
+      };
+      for (const id of await terminalIds(page)) {
+        await page.evaluate(
+          (id) =>
+            // @ts-ignore
+            window.terminalManager.closeTerminal(id),
+          id,
+        );
+      }
+      await expect(page.locator("#workspace-launcher")).toBeVisible({ timeout: 15_000 });
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.ToastService.clear(),
+      );
+      await measure(1440, 900, "launcher");
+      await measure(1024, 768, "launcher");
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await seedSessions(page, { folders: true });
+      await waitForSummary(page, "#agents-panel .agents-summary");
+      await waitForFolderLabels(page, 5);
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.ToastService.clear(),
+      );
+      await measure(1440, 900, "five tabs");
+      await measure(1400, 900, "five tabs");
+      await measure(1024, 768, "five tabs");
+      await writeToolbarBoxes(rows, "toolbar-boxes");
+    });
+  });
+
+  // Look slice 12 on a phone at 200 percent: the top bar and the bottom
+  // action bar while the needs-you session waits (as P1, with the agents
+  // chip), with the boxes before the agents chip appears as well
+  // (look-<slice>-phone-boxes-<phase>.json). The page draws with the default
+  // renderer (see "answer places at 200 percent on a phone").
+  test.describe("top bar at 200 percent on a phone", () => {
+    test.use({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+      deviceScaleFactor: 2,
+    });
+
+    test("phone top bar and bottom action bar", async ({ page }) => {
+      if (!OUTPUT) return;
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.terminalManager.settingsStore.set("terminal.renderer", "default"),
+      );
+      if ((await terminalIds(page)).length === 0) await newTerminal(page);
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.ToastService.clear(),
+      );
+      await settle(page);
+      const rows: unknown[] = [await toolbarBoxes(page, "one terminal, no chip 390x844")];
+      const { needsYouId } = await seedSessions(page, { phone: true, folders: true });
+      await expect
+        .poll(() => page.locator("#agents-summary-chip").getAttribute("aria-label"), {
+          timeout: 40_000,
+        })
+        .toMatch(/1 needs you · (2 done|1 error · 1 done)/);
+      await waitForFolderLabels(page, 5);
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.ToastService.clear(),
+      );
+      await switchTo(page, needsYouId);
+      await expect(page.locator("#quick-replies")).toBeVisible({ timeout: 15_000 });
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.ToastService.clear(),
+      );
+      await waitForWaitingReplies(page);
+      await settle(page);
+      rows.push(await toolbarBoxes(page, "five sessions, with the chip 390x844"));
+      await writeToolbarBoxes(rows, "phone-boxes");
+      await shootTop(page, ".toolbar", "phone-top");
+      await shootTop(page, "#mobile-action-bar", "phone-actions");
+    });
+  });
+
+  test.describe("overlays on a desktop", () => {
+    test.use({ viewport: { width: 1440, height: 900 } });
+
+    test("overlay boxes and the overlays picture", async ({ page }) => {
+      await seedSessions(page);
+      await waitForSummary(page, "#agents-panel .agents-summary");
+      const boxes: Record<string, unknown> = {};
+      await showLookToast(page);
+      await page.mouse.move(0, 899);
+      boxes.toast = await overlayBoxes(page, "toast");
+
+      await callManager(page, "openToolsSheet");
+      await expect(page.locator("#tools-sheet")).toBeVisible();
+      await settle(page);
+      boxes.tools = await overlayBoxes(page, "tools");
+      await page.keyboard.press("Escape");
+      await expect(page.locator("#tools-sheet")).toBeHidden();
+
+      await callManager(page, "openHelp");
+      await expect(page.locator("#help-modal")).toBeVisible();
+      await settle(page);
+      boxes.help = await overlayBoxes(page, "help");
+      await shoot(page, "D8-help");
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.terminalManager.closeHelp(),
+      );
+      await expect(page.locator("#help-modal")).toBeHidden();
+
+      await callManager(page, "openComposeSheet");
+      await expect(page.locator(".compose-sheet-input")).toBeVisible();
+      await settle(page);
+      boxes.compose = await overlayBoxes(page, "compose");
+      await page.locator(".compose-sheet-close").click();
+      await expect(page.locator(".compose-sheet-input")).toBeHidden();
+
+      // On a desktop Setup and Settings open in movable windows.
+      await callManager(page, "openSetupPanel");
+      await expect(page.locator("#setup-panel")).toBeVisible();
+      await settle(page);
+      boxes.setupWindow = await overlayBoxes(page, "window");
+      await page
+        .locator(".surface-window", { has: page.locator("#setup-panel") })
+        .locator(".surface-window-close")
+        .click();
+      await expect(page.locator("#setup-panel")).toBeHidden();
+
+      await callManager(page, "openSettings");
+      const settings = page.locator('[data-window-id="settings"]');
+      await expect(settings).toBeVisible();
+      await settle(page);
+      boxes.settingsWindow = await overlayBoxes(page, "window");
+
+      // The command palette over the Settings window, with the toast.
+      await callManager(page, "openCommandPalette");
+      await expect(page.locator("#command-palette-input")).toBeVisible();
+      await page.mouse.move(0, 899);
+      await shoot(page, "overlays");
+      boxes.palette = await overlayBoxes(page, "palette");
+      await page.keyboard.press("Escape");
+      await expect(page.locator("#command-palette-input")).toBeHidden();
+      await settings.locator(".surface-window-close").click();
+      await expect(settings).toBeHidden();
+      await writeOverlayBoxes(page, boxes);
+    });
+  });
+
+  test.describe("overlays at 200 percent on a desktop", () => {
+    test.use({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+
+    test("a toast, a window and a dialog", async ({ page }) => {
+      await newTerminal(page);
+      await showLookToast(page);
+      await page.mouse.move(0, 0);
+      await shootOverlay(page, ".toast-region .toast", "toast-200");
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.ToastService.clear(),
+      );
+      await expect(page.locator(".toast-region .toast")).toHaveCount(0);
+
+      await callManager(page, "openSettings");
+      const settings = page.locator('[data-window-id="settings"]');
+      await expect(settings).toBeVisible();
+      await page.mouse.move(0, 0);
+      await shootOverlay(page, '[data-window-id="settings"]', "window-200");
+      await settings.locator(".surface-window-close").click();
+      await expect(settings).toBeHidden();
+
+      await callManager(page, "openHelp");
+      await expect(page.locator("#help-modal")).toBeVisible();
+      await shootOverlay(page, "#help-modal .modal-content", "dialog-200");
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.terminalManager.closeHelp(),
+      );
+    });
+  });
+
+  test.describe("overlays on a phone", () => {
+    test.use({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+      deviceScaleFactor: 1,
+    });
+
+    test("overlay boxes on a phone", async ({ page }) => {
+      await newTerminal(page);
+      const boxes: Record<string, unknown> = {};
+      await showLookToast(page);
+      boxes.toast = await overlayBoxes(page, "toast");
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.ToastService.clear(),
+      );
+
+      await page
+        .locator("#mobile-action-bar")
+        .getByRole("button", { name: "More" })
+        .tap();
+      await expect(page.locator("#tools-sheet")).toBeVisible();
+      await settle(page);
+      boxes.tools = await overlayBoxes(page, "tools");
+      await page.keyboard.press("Escape");
+      await expect(page.locator("#tools-sheet")).toBeHidden();
+
+      await callManager(page, "openSessionsPanel");
+      await expect(page.locator("#sessions-panel")).toBeVisible();
+      await settle(page);
+      boxes.sessions = await overlayBoxes(page, "sessions");
+      await page.locator("#sessions-panel-close").tap();
+      await expect(page.locator("#sessions-panel")).toBeHidden();
+
+      await callManager(page, "openComposeSheet");
+      await expect(page.locator(".compose-sheet-input")).toBeVisible();
+      await settle(page);
+      boxes.compose = await overlayBoxes(page, "compose");
+      await page.locator(".compose-sheet-close").tap();
+      await expect(page.locator(".compose-sheet-input")).toBeHidden();
+
+      await callManager(page, "openSettings");
+      await expect(page.locator("#settings-sheet")).toBeVisible();
+      await shoot(page, "P6-settings");
+      boxes.settings = await overlayBoxes(page, "settings");
+      await page.locator("#settings-sheet-close").tap();
+      await expect(page.locator("#settings-sheet")).toBeHidden();
+
+      await callManager(page, "openSetupPanel");
+      await expect(page.locator("#setup-panel")).toBeVisible();
+      await shoot(page, "P5-setup");
+      boxes.setup = await overlayBoxes(page, "setup");
+      await page.locator("#setup-panel-close").tap();
+      await expect(page.locator("#setup-panel")).toBeHidden();
+
+      await callManager(page, "openTaskPanel");
+      await expect(page.locator("#task-panel")).toBeVisible();
+      await settle(page);
+      boxes.tasks = await overlayBoxes(page, "tasks");
+      await page.locator("#task-panel-close").tap();
+      await expect(page.locator("#task-panel")).toBeHidden();
+
+      await callManager(page, "openHelp");
+      await expect(page.locator("#help-modal")).toBeVisible();
+      await settle(page);
+      boxes.help = await overlayBoxes(page, "help");
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.terminalManager.closeHelp(),
+      );
+      await expect(page.locator("#help-modal")).toBeHidden();
+
+      await callManager(page, "openCommandPalette");
+      await expect(page.locator("#command-palette-input")).toBeVisible();
+      await settle(page);
+      boxes.palette = await overlayBoxes(page, "palette");
+      await page.keyboard.press("Escape");
+      await expect(page.locator("#command-palette-input")).toBeHidden();
+      await writeOverlayBoxes(page, boxes);
     });
   });
 
