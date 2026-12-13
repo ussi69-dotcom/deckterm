@@ -338,7 +338,10 @@ import type {
   TerminalBackend,
   TerminalBackendAttachResult,
 } from "./services/terminal-backend";
-import { formatTmuxCaptureForTerminal } from "./services/terminal-replay";
+import {
+  clientModeRestoreFor,
+  formatTmuxCaptureForTerminal,
+} from "./services/terminal-replay";
 import {
   isReadOnlyAllowedMessageType,
   isScrollControlMessageType,
@@ -9153,6 +9156,23 @@ async function sendTmuxPaneCapture(
   return true;
 }
 
+// Tells a page's terminal which modes are on (services/terminal-replay.ts
+// has the why): for a tmux-backed terminal bracketed paste, which tmux turned
+// on for its own client before this page existed. Sent when a page first
+// connects and after every replay, so a pasted text arrives between the paste
+// markers instead of as typed keys.
+function sendClientModeRestore(ws: ServerWebSocket<WsData>, term: Terminal) {
+  const restore = clientModeRestoreFor({
+    tmuxBacked: Boolean(TMUX_BACKEND && term.sessionName),
+  });
+  if (!restore || ws.readyState !== 1) return;
+  try {
+    ws.send(restore);
+  } catch {
+    // The socket closed meanwhile; its reconnect sends it again.
+  }
+}
+
 function replayScrollbackFallback(
   ws: ServerWebSocket<WsData>,
   term: Terminal,
@@ -9226,6 +9246,7 @@ async function completeTmuxReconnectReplay(
     } else {
       replayScrollbackFallback(ws, term, terminalId);
     }
+    sendClientModeRestore(ws, term);
 
     sendReconnectLifecycle(ws, "replay-complete", {
       requiresRedraw: false,
@@ -9233,6 +9254,7 @@ async function completeTmuxReconnectReplay(
   } catch (err) {
     logFailure("reconnect", `tmux replay failed for ${terminalId}, falling back to in-memory buffer`, err);
     replayScrollbackFallback(ws, term, terminalId);
+    sendClientModeRestore(ws, term);
     sendReconnectLifecycle(ws, "replay-complete", {
       requiresRedraw: false,
     });
@@ -19385,6 +19407,9 @@ async function startOwnedWebServer(
               void completeTmuxReconnectReplay(ws, terminalId, term, "timeout");
             }
           }, 750);
+        } else {
+          // A first page starts with every terminal mode off.
+          sendClientModeRestore(ws, term);
         }
 
         // Post-registration recheck (Fix 2+3(b)): fire-and-forget so open()
