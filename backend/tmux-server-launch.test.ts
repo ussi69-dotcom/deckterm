@@ -152,4 +152,17 @@ describe("launch invocation", () => {
     }));
     expect(code).toBe(0);
   });
+
+  test("the server starts from /, never from the folder the unit runs in (a release folder a later deploy removes)", async () => {
+    const home = await mkdtemp(join(tmpdir(), "dt-launch-"));
+    const folders: string[] = [];
+    const code = await launchTmuxServer({ ...env, HOME: home }, (_argv, _env, cwd) => {
+      folders.push(cwd);
+      return { exited: Promise.resolve(0) };
+    });
+    expect(code).toBe(0);
+    expect(buildTmuxServerLaunchPlan(env).cwd).toBe("/");
+    expect(folders).toEqual(["/"]);
+    await rm(home, { recursive: true, force: true });
+  });
 });

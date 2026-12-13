@@ -46,6 +46,7 @@ import {
   validateOidcConfig,
 } from "./services/oidc-config";
 import { isTrustedTeamDeclared } from "./services/team-guard";
+import { resolveTmuxSessionNamespace } from "./tmux-session-names";
 
 // The settings file is read and written only through backend/env-file.ts
 // (systemd's rules, as data). Kept as an export for existing importers.
@@ -233,8 +234,9 @@ export type CompanySignInDoctorContext = Readonly<{
   freshRead: boolean;
 }>;
 
+// No allowedFileRoots: Apply never writes ALLOWED_FILE_ROOTS (production
+// findings, round 2); the folders DeckTerm may use are set on the server.
 type ApplyOnboardingOptions = RunDoctorOptions & {
-  allowedFileRoots?: string;
   publicOrigin?: string;
   cfAccessTeamName?: string;
   cfAccessAud?: string;
@@ -1056,17 +1058,17 @@ function getAllowedRoots(config: DoctorConfig, env: NodeJS.ProcessEnv) {
 
 function buildApplyEnvUpdates({
   config,
-  env,
+  settings,
   profile,
   options,
 }: {
   config: DoctorConfig;
-  env: NodeJS.ProcessEnv;
+  /** The settings file's values over the running environment. */
+  settings: Record<string, string | undefined>;
   profile: DoctorProfile;
   options: ApplyOnboardingOptions;
 }) {
   const publicOrigin = normalizePublicOrigin(options.publicOrigin);
-  const allowedFileRoots = String(options.allowedFileRoots || "").trim();
   // The nginx + company sign-in profile writes what the nginx profile writes.
   // It never writes a DECKTERM_OIDC_* setting: those come from the company's
   // administrator and are set by hand (buildManualSteps says so).
@@ -1082,9 +1084,19 @@ function buildApplyEnvUpdates({
           : config.host || "127.0.0.1",
     DECKTERM_PUBLISH_MODE: mode,
     TMUX_BACKEND: "1",
-    TMUX_SESSION_NAMESPACE: "deckterm",
-    ALLOWED_FILE_ROOTS: allowedFileRoots || getAllowedRoots(config, env),
   };
+
+  // The tmux namespace names the socket of the running sessions: a new one
+  // would hide them after the restart. An existing value (in the settings
+  // file or the running environment) is never rewritten; with none, the
+  // namespace the server derives today (p<PORT>) is written, so nothing moves.
+  if (!String(settings.TMUX_SESSION_NAMESPACE ?? "").trim()) {
+    updates.TMUX_SESSION_NAMESPACE = resolveTmuxSessionNamespace({
+      port: config.port,
+    });
+  }
+  // ALLOWED_FILE_ROOTS is never written here: an existing value stays, and
+  // with none the server's own default applies.
 
   if (mode !== "local" && publicOrigin) {
     updates.TRUSTED_ORIGINS = publicOrigin;
@@ -1830,15 +1842,219 @@ export function redactDoctorPaths(
   return redacted;
 }
 
+// ── Apply never lowers who checks a person's sign-in ──────────────────────
+//
+// Production findings, round 2 (owner's ruling, 13 December 2026, with its
+// amendment). A rank for who checks a person's sign-in, by what a set of
+// settings ENFORCES (not by the profile's name):
+//   2  DeckTerm checks it itself: Cloudflare Access's signed token
+//      (CF_ACCESS_REQUIRED=1, in any publish mode: the Access middleware is
+//      installed whenever it is on) or company sign-in when it is required
+//      (DECKTERM_OIDC_REQUIRED set and not "0");
+//   1  DeckTerm trusts what the Cloudflare edge in front of it says
+//      (DECKTERM_PUBLISH_MODE=cloudflare-tunnel: the e-mail header, else one
+//      default person; foundation-actors.ts isEdgeProtectedTunnelMode). Round
+//      4 (ruling 6): tunnel mode ranks 1 even with CF_ACCESS_REQUIRED=1,
+//      because it skips per-person grants and opens Setup to everyone who is
+//      signed in (signInCheckRank below);
+//   0  nobody: any other mode with neither check on (local, direct, nginx,
+//      or cloudflare-access with CF_ACCESS_REQUIRED=0). DeckTerm then trusts
+//      no header at all; only the development stand-in person exists, and
+//      outside development start-up refuses such settings.
+// The baseline is the HIGHER of what the running process enforces now (its
+// own environment) and what the settings file would enforce at the next
+// start (the file over that environment, as the doctor reads it). The asked
+// side is ranked by what the file would enforce AFTER the write. A lower
+// asked rank is refused before anything is written. There is no
+// confirmation: a mistaken or hijacked click must not switch the check off
+// at the next deploy, and a person who really wants that has a shell on the
+// server.
+//
+// Ruling 4 (amendment): Apply also refuses settings that DeckTerm's own
+// start-up check (validateStartupConfig) would refuse, naming what is
+// missing, so a click can never leave a server that does not start.
+
+export type SignInCheckRank = 0 | 1 | 2;
+
+type SettingsValues = Record<string, string | undefined>;
+
+/** True when DeckTerm checks the sign-in itself (Access token or company sign-in). */
+function deckTermChecksSignIn(values: SettingsValues): boolean {
+  return values.CF_ACCESS_REQUIRED === "1" || oidcSignInRequested(values);
+}
+
+/**
+ * The rank of what a set of settings enforces for sign-in AND for
+ * per-person rights (see above). Ruling 6 (round 4): in the
+ * cloudflare-tunnel publish mode everyone who gets in is treated alike,
+ * whatever CF_ACCESS_REQUIRED says: no per-person grant is asked for
+ * (requireFoundationCapability in server.ts), Setup is open to every
+ * signed-in person (setup-access.ts), and every path is shown to them. So
+ * tunnel mode ranks at most 1.
+ */
+export function signInCheckRank(values: SettingsValues): SignInCheckRank {
+  if (values.DECKTERM_PUBLISH_MODE === "cloudflare-tunnel") return 1;
+  if (deckTermChecksSignIn(values)) return 2;
+  return 0;
+}
+
+/** The profile a set of settings names, as the doctor shows it. */
+function profileOfValues(values: SettingsValues): DoctorProfile {
+  const mode = normalizePublishMode(values.DECKTERM_PUBLISH_MODE);
+  return oidcSignInRequested(values) && mode === "nginx" ? "nginx-oidc" : mode;
+}
+
+export const SIGN_IN_CHECK_LOWERED = "sign_in_check_lowered";
+/** Ruling 6: the sign-in is still checked, but per-person rights would go. */
+export const RIGHTS_CHECK_LOWERED = "rights_check_lowered";
+export const STARTUP_CHECK_FAILED = "startup_check_failed";
+
+type SettingsWriteRefusalReason =
+  | typeof SIGN_IN_CHECK_LOWERED
+  | typeof RIGHTS_CHECK_LOWERED
+  | typeof STARTUP_CHECK_FAILED;
+
+/** Apply refused: nothing was written. */
+export class OnboardingApplyRefusedError extends Error {
+  readonly reason: SettingsWriteRefusalReason;
+  readonly status = 409;
+
+  constructor(reason: SettingsWriteRefusalReason, message: string) {
+    super(message);
+    this.name = "OnboardingApplyRefusedError";
+    this.reason = reason;
+  }
+}
+
+/** What a refused write was asked for, in the words of its sentence. */
+type SettingsWriteSubject = {
+  /** "the profile \"…\"" or "the fix \"…\"". */
+  name: string;
+  /** What it would do to sign-ins, completing "which … less strictly". */
+  effect: string;
+};
+
+function profileSubject(profile: DoctorProfile): SettingsWriteSubject {
+  return { name: `the profile "${getProfileLabel(profile)}"`, effect: "checks sign-ins" };
+}
+
+function remediationSubject(title: string): SettingsWriteSubject {
+  return { name: `the fix "${title}"`, effect: "would leave sign-ins checked" };
+}
+
+export function signInCheckLoweredMessage(
+  subject: SettingsWriteSubject,
+  runningProfile: DoctorProfile,
+): string {
+  return `Not applied: you asked for ${subject.name}, which ${subject.effect} less strictly than this server does now (profile "${getProfileLabel(runningProfile)}"); DeckTerm does not lower its own sign-in check from the page, so if you want that, change the publish mode in the settings file on the server and restart DeckTerm.`;
+}
+
+/** Ruling 6: the write keeps DeckTerm's own sign-in check but drops per-person rights. */
+export function rightsCheckLoweredMessage(
+  subject: SettingsWriteSubject,
+  runningProfile: DoctorProfile,
+): string {
+  return `Not applied: you asked for ${subject.name}, which would give everyone who signs in the same rights, without per-person grants, unlike this server now (profile "${getProfileLabel(runningProfile)}"); DeckTerm does not lower its own checks from the page, so if you want that, change the publish mode in the settings file on the server and restart DeckTerm.`;
+}
+
+export function startupCheckFailedMessage(
+  subject: SettingsWriteSubject,
+  problems: readonly StartupProblem[],
+): string {
+  const what = problems.map((p) => `${p.key}: ${p.problem}`).join(" ");
+  return `Not applied: with ${subject.name} DeckTerm would refuse to start, so nothing was written. ${what}`;
+}
+
+/**
+ * Ruling 5: the ONE check in front of every write of the settings file that
+ * a request from the page can cause (Apply and every Setup fix). It returns
+ * the refusal (nothing may be written) or null:
+ * - ruling 1: the rank of what the file would enforce after the write must
+ *   not be lower than the higher of what the running process enforces (its
+ *   own environment) and what the file enforces now (the file over that
+ *   environment, the next start);
+ * - ruling 4: DeckTerm's own start-up check must accept the settings after
+ *   the write.
+ * writeSettingsChecked runs it and writes; nothing else in this file writes
+ * the settings file.
+ */
+export function settingsWriteRefusal({
+  env,
+  settings,
+  updates,
+  subject,
+}: {
+  env: NodeJS.ProcessEnv;
+  settings: SettingsValues;
+  updates: Record<string, string>;
+  subject: SettingsWriteSubject;
+}): OnboardingApplyRefusedError | null {
+  const running = Object.assign(Object.create(null), env) as SettingsValues;
+  const after = Object.assign(Object.create(null), settings, updates) as SettingsValues;
+  const baseline =
+    signInCheckRank(running) >= signInCheckRank(settings) ? running : settings;
+  if (signInCheckRank(after) < signInCheckRank(baseline)) {
+    // Sign-in still checked by DeckTerm after the write: what is lost is the
+    // per-person rights (tunnel mode, ruling 6), and the sentence says so.
+    return deckTermChecksSignIn(after) &&
+      after.DECKTERM_PUBLISH_MODE === "cloudflare-tunnel"
+      ? new OnboardingApplyRefusedError(
+          RIGHTS_CHECK_LOWERED,
+          rightsCheckLoweredMessage(subject, profileOfValues(baseline)),
+        )
+      : new OnboardingApplyRefusedError(
+          SIGN_IN_CHECK_LOWERED,
+          signInCheckLoweredMessage(subject, profileOfValues(baseline)),
+        );
+  }
+  const port = Number.parseInt(after.PORT || "", 10);
+  const errors = validateStartupConfig(after, {
+    host: after.HOST || "127.0.0.1",
+    port: Number.isFinite(port) ? port : 0,
+  }).filter((problem) => problem.level === "error");
+  return errors.length
+    ? new OnboardingApplyRefusedError(
+        STARTUP_CHECK_FAILED,
+        startupCheckFailedMessage(subject, errors),
+      )
+    : null;
+}
+
+/** Checks (settingsWriteRefusal) and writes; throws the refusal, writing nothing. */
+async function writeSettingsChecked(
+  envFile: string,
+  check: Parameters<typeof settingsWriteRefusal>[0],
+): Promise<void> {
+  const refusal = settingsWriteRefusal(check);
+  if (refusal) throw refusal;
+  await writeEnvFileUpdates(envFile, check.updates);
+}
+
+/** What Apply would write, and its refusal (null: it may write). */
+async function planOnboardingApply(options: ApplyOnboardingOptions) {
+  const context = await resolveDoctorContext(options);
+  const { env, envFile } = context;
+  const profile = normalizeProfile(options.profile);
+  const config = await readEnvConfig({ envFile, env });
+  const { values: settings } = await readSettingsValues({ envFile, env });
+  const updates = buildApplyEnvUpdates({ config, settings, profile, options });
+  const check = { env, settings, updates, subject: profileSubject(profile) };
+  return { ...context, profile, updates, check, refusal: settingsWriteRefusal(check) };
+}
+
+/** The refusal Apply would give for these options, or null (nothing is written). */
+export async function findOnboardingApplyRefusal(
+  options: ApplyOnboardingOptions = {},
+): Promise<OnboardingApplyRefusedError | null> {
+  return (await planOnboardingApply(options)).refusal;
+}
+
 export async function applyOnboardingProfile(
   options: ApplyOnboardingOptions = {},
 ): Promise<OnboardingApplyResult> {
-  const { cwd, env, envFile } = await resolveDoctorContext(options);
-  const profile = normalizeProfile(options.profile);
-  const config = await readEnvConfig({ envFile, env });
-  const updates = buildApplyEnvUpdates({ config, env, profile, options });
-
-  await writeEnvFileUpdates(envFile, updates);
+  const { cwd, env, envFile, profile, updates, check } =
+    await planOnboardingApply(options);
+  await writeSettingsChecked(envFile, check);
 
   return {
     profile,
@@ -1855,26 +2071,20 @@ export async function applyOnboardingProfile(
   };
 }
 
-export async function applyOnboardingRemediation(
+/** What a Setup fix would write, and its refusal (null: it may write). */
+async function planOnboardingRemediation(
   remediationId: string,
-  options: ApplyOnboardingOptions = {},
-): Promise<{
-  success: boolean;
-  applied: string[];
-  report?: OnboardingDoctorResult;
-}> {
-  const { cwd, env, envFile } = await resolveDoctorContext(options);
-
+  options: ApplyOnboardingOptions,
+) {
+  const context = await resolveDoctorContext(options);
+  const { env, envFile } = context;
   const config = await readEnvConfig({ envFile, env });
   const profile = options.profile
     ? normalizeProfile(options.profile)
     : detectedProfile(config);
   const remediations = buildWizardRemediations({ config, env, profile });
   const found = remediations.find((r) => r.id === remediationId);
-
-  if (!found) {
-    return { success: false, applied: [] };
-  }
+  if (!found) return { ...context, profile, check: null, refusal: null };
 
   const updates: Record<string, string> = { ...found.env };
 
@@ -1890,7 +2100,36 @@ export async function applyOnboardingRemediation(
     updates.TRUSTED_ORIGINS = String(options.publicOrigin).trim();
   }
 
-  await writeEnvFileUpdates(envFile, updates);
+  const { values: settings } = await readSettingsValues({ envFile, env });
+  const check = { env, settings, updates, subject: remediationSubject(found.title) };
+  return { ...context, profile, check, refusal: settingsWriteRefusal(check) };
+}
+
+/** The refusal a Setup fix would get, or null (nothing is written). */
+export async function findOnboardingRemediationRefusal(
+  remediationId: string,
+  options: ApplyOnboardingOptions = {},
+): Promise<OnboardingApplyRefusedError | null> {
+  return (await planOnboardingRemediation(remediationId, options)).refusal;
+}
+
+export async function applyOnboardingRemediation(
+  remediationId: string,
+  options: ApplyOnboardingOptions = {},
+): Promise<{
+  success: boolean;
+  applied: string[];
+  report?: OnboardingDoctorResult;
+}> {
+  const { cwd, env, envFile, profile, check } = await planOnboardingRemediation(
+    remediationId,
+    options,
+  );
+  if (!check) {
+    return { success: false, applied: [] };
+  }
+
+  await writeSettingsChecked(envFile, check);
 
   const report = await runOnboardingDoctor({
     ...options,
@@ -1902,7 +2141,7 @@ export async function applyOnboardingRemediation(
 
   return {
     success: true,
-    applied: Object.keys(updates),
+    applied: Object.keys(check.updates),
     report,
   };
 }

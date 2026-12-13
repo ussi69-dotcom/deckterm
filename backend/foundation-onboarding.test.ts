@@ -252,3 +252,90 @@ test("non-admin actor is denied with 403 and a missing_role deny audit row", asy
     setUserRole("anonymous", "admin");
   }
 });
+
+// Round 2 of the production findings: "Apply safe settings" never lowers who
+// checks a person's sign-in. The refusal comes after the admin gate and
+// before anything is written, and it is audited like every refused attempt.
+test("an admin's apply that would lower who checks sign-ins is refused with 409 and a sign_in_check_lowered deny audit row, and writes nothing", async () => {
+  const previous = await readFile(doctorEnvFile, "utf8");
+  const strict = [
+    "PORT=4174",
+    "HOST=127.0.0.1",
+    "DECKTERM_PUBLISH_MODE=cloudflare-access",
+    "CF_ACCESS_REQUIRED=1",
+    "CF_ACCESS_TEAM_NAME=example-team",
+    "CF_ACCESS_AUD=example-audience",
+    "TRUSTED_ORIGINS=https://deckterm.example.com",
+    "",
+  ].join("\n");
+  await writeFile(doctorEnvFile, strict);
+  try {
+    const res = await app.fetch(
+      new Request("http://deckterm.test/api/onboarding/apply", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ profile: "cloudflare-tunnel" }),
+      }),
+    );
+    expect(res.status).toBe(409);
+    const body = await res.json();
+    expect(body.reason).toBe("sign_in_check_lowered");
+    expect(body.error).toContain("DeckTerm does not lower its own sign-in check from the page");
+    expect(await readFile(doctorEnvFile, "utf8")).toBe(strict);
+
+    const rows = queryAudit("action = ? and reason = ?", "onboarding.apply", "sign_in_check_lowered");
+    expect(rows.length).toBe(1);
+    expect(rows[0].decision).toBe("deny");
+    expect(rows[0].actor_user_id).toBe("anonymous");
+    // One row for the attempt: no allow row was written before the refusal.
+    const allowed = queryAudit(
+      "action = ? and resource_id = ? and decision = ?",
+      "onboarding.apply",
+      "cloudflare-tunnel",
+      "allow",
+    );
+    expect(allowed.length).toBe(0);
+  } finally {
+    await writeFile(doctorEnvFile, previous);
+  }
+});
+
+// Round 3, ruling 5: a Setup fix obeys the same check. A refused fix writes
+// nothing and leaves one deny row.
+test("an admin's Setup fix that would lower who checks sign-ins is refused with 409 and one sign_in_check_lowered deny row, and writes nothing", async () => {
+  const previous = await readFile(doctorEnvFile, "utf8");
+  const tunnel = [
+    "PORT=4174",
+    "HOST=127.0.0.1",
+    "DECKTERM_PUBLISH_MODE=cloudflare-tunnel",
+    "CF_ACCESS_REQUIRED=0",
+    "TRUSTED_ORIGINS=https://deckterm.example.com",
+    "",
+  ].join("\n");
+  await writeFile(doctorEnvFile, tunnel);
+  try {
+    const res = await app.fetch(
+      new Request("http://deckterm.test/api/onboarding/remediate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ remediationId: "publish-mode", profile: "nginx" }),
+      }),
+    );
+    expect(res.status).toBe(409);
+    const body = await res.json();
+    expect(body.reason).toBe("sign_in_check_lowered");
+    expect(body.error).toContain("DeckTerm does not lower its own sign-in check from the page");
+    expect(await readFile(doctorEnvFile, "utf8")).toBe(tunnel);
+
+    const rows = queryAudit(
+      "action = ? and resource_id = ?",
+      "onboarding.remediate",
+      "publish-mode",
+    );
+    expect(rows.length).toBe(1);
+    expect(rows[0].decision).toBe("deny");
+    expect(rows[0].reason).toBe("sign_in_check_lowered");
+  } finally {
+    await writeFile(doctorEnvFile, previous);
+  }
+});

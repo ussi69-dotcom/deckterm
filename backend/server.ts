@@ -284,6 +284,9 @@ import {
   untrustedLinkRootDoctorChecks,
   noNewPrivilegesDoctorCheck,
   applyOnboardingRemediation,
+  findOnboardingApplyRefusal,
+  findOnboardingRemediationRefusal,
+  OnboardingApplyRefusedError,
   redactDoctorPaths,
 } from "./onboarding-doctor";
 import {
@@ -3751,7 +3754,11 @@ async function requireOnboardingAdmin(
   c: any,
   action: "onboarding.apply" | "onboarding.remediate",
   data: Record<string, unknown> = {},
-): Promise<{ ok: true } | { ok: false; status: 401 | 403; body: any }> {
+  // Asked once the caller may use Setup, before the allow row: a refusal it
+  // returns (Apply lowering who checks sign-ins) is written as this
+  // attempt's one deny row instead.
+  refuse?: () => Promise<{ reason: string; message: string; status: 409 } | null>,
+): Promise<{ ok: true } | { ok: false; status: 401 | 403 | 409; body: any }> {
   const resourceId =
     (data.remediationId as string | undefined) ||
     (data.profile as string | undefined) ||
@@ -3801,6 +3808,23 @@ async function requireOnboardingAdmin(
       ? personId
       : actor.id;
   if (decision.allow) {
+    const refusal = refuse ? await refuse() : null;
+    if (refusal) {
+      writeAuditEvent(state.db, {
+        actorUserId: auditActorId,
+        action,
+        resourceType: "onboarding",
+        resourceId,
+        decision: "deny",
+        reason: refusal.reason,
+        data: { ...data, access: decision.reason },
+      });
+      return {
+        ok: false,
+        status: refusal.status,
+        body: { error: refusal.message, reason: refusal.reason },
+      };
+    }
     writeAuditEvent(state.db, {
       actorUserId: auditActorId,
       action,
@@ -12580,22 +12604,44 @@ export function createWebApp(
 
   app.post("/api/onboarding/apply", async (c) => {
     const body = await readJsonObjectBody(c.req);
-    const gate = await requireOnboardingAdmin(c, "onboarding.apply", {
+    // ALLOWED_FILE_ROOTS is never taken from the request (production
+    // findings, round 2): the folders DeckTerm may use are set on the server.
+    const applyOptions = {
       profile: body.profile,
       publicOrigin: body.publicOrigin,
+      cfAccessTeamName: body.cfAccessTeamName,
+      cfAccessAud: body.cfAccessAud,
+    };
+    // Apply never lowers who checks a person's sign-in: such a request is
+    // refused (409, one sentence, a deny audit row) before anything is
+    // written. See signInCheckRank in onboarding-doctor.ts.
+    const asRefusal = (err: OnboardingApplyRefusedError) => ({
+      reason: err.reason,
+      message: err.message,
+      status: 409 as const,
     });
+    const gate = await requireOnboardingAdmin(
+      c,
+      "onboarding.apply",
+      { profile: body.profile, publicOrigin: body.publicOrigin },
+      async () => {
+        const refusal = await findOnboardingApplyRefusal(applyOptions);
+        return refusal ? asRefusal(refusal) : null;
+      },
+    );
     if (!gate.ok) {
       return c.json(gate.body, gate.status as never);
     }
-    return c.json(
-      await applyOnboardingProfile({
-        profile: body.profile,
-        publicOrigin: body.publicOrigin,
-        allowedFileRoots: body.allowedFileRoots,
-        cfAccessTeamName: body.cfAccessTeamName,
-        cfAccessAud: body.cfAccessAud,
-      }),
-    );
+    try {
+      return c.json(await applyOnboardingProfile(applyOptions));
+    } catch (err) {
+      // The settings changed between the check above and the write: still
+      // refused, and nothing was written.
+      if (err instanceof OnboardingApplyRefusedError) {
+        return c.json({ error: err.message, reason: err.reason }, err.status);
+      }
+      throw err;
+    }
   });
 
   app.post("/api/onboarding/remediate", async (c) => {
@@ -12604,21 +12650,44 @@ export function createWebApp(
     if (!remediationId) {
       return c.json({ error: "remediationId is required" }, 400);
     }
-    const gate = await requireOnboardingAdmin(c, "onboarding.remediate", {
-      remediationId,
-      profile: body.profile,
-      publicOrigin: body.publicOrigin,
-    });
-    if (!gate.ok) {
-      return c.json(gate.body, gate.status as never);
-    }
-    const result = await applyOnboardingRemediation(remediationId, {
+    const remediateOptions = {
       profile: body.profile,
       publicOrigin: body.publicOrigin,
       cfAccessTeamName: body.cfAccessTeamName,
       cfAccessAud: body.cfAccessAud,
-    });
-    return c.json(result);
+    };
+    // Ruling 5: a fix obeys the same two checks as Apply (never lower who
+    // checks sign-ins, never write settings start-up would refuse), through
+    // the same function (settingsWriteRefusal in onboarding-doctor.ts).
+    const gate = await requireOnboardingAdmin(
+      c,
+      "onboarding.remediate",
+      { remediationId, profile: body.profile, publicOrigin: body.publicOrigin },
+      async () => {
+        const refusal = await findOnboardingRemediationRefusal(
+          remediationId,
+          remediateOptions,
+        );
+        return refusal
+          ? { reason: refusal.reason, message: refusal.message, status: 409 as const }
+          : null;
+      },
+    );
+    if (!gate.ok) {
+      return c.json(gate.body, gate.status as never);
+    }
+    try {
+      return c.json(
+        await applyOnboardingRemediation(remediationId, remediateOptions),
+      );
+    } catch (err) {
+      // The settings changed between the check above and the write: still
+      // refused, and nothing was written.
+      if (err instanceof OnboardingApplyRefusedError) {
+        return c.json({ error: err.message, reason: err.reason }, err.status);
+      }
+      throw err;
+    }
   });
 
   function taskErrorResponse(c: any, err: unknown) {
