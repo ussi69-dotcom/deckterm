@@ -921,3 +921,100 @@ test("a badge that shows only its dot is an 18 px pill, and keeps the badge's sl
 test("a summary count stays on one line with its word", () => {
   expect(resolve(".agents-summary-part", "white-space")).toBe("nowrap");
 });
+
+
+// Look polish B: changed text in a CodeMirror diff (inline and side by side)
+// is a tint from the state tokens, like every other diff on the page, not
+// the editor library's 2 px underline, which read like a link.
+test("changed text in a diff is a token tint that outweighs the editor library's underline", () => {
+  const added = ".cm-editor.cm-merge-b .cm-line .cm-changedText";
+  const removed = [".cm-editor.cm-merge-a .cm-line .cm-changedText", ".cm-editor.cm-merge-b .cm-deletedChunk .cm-deletedText"];
+  expect(resolve(added, "background")).toBe("color-mix(in srgb, var(--done) 20%, transparent)");
+  for (const selector of removed) {
+    expect({ selector, background: resolve(selector, "background") }).toEqual({
+      selector,
+      background: "color-mix(in srgb, var(--error) 20%, transparent)",
+    });
+  }
+  // The library's rules (web/vendor/codemirror.js, never edited) come after
+  // this sheet, so ours must weigh more: count the classes, where "&",
+  // "&light" and "&dark" each stand for one class of the editor's theme.
+  const vendor = readFileSync(fileURLToPath(new URL("./vendor/codemirror.js", import.meta.url)), "utf8");
+  const theirs = [...vendor.matchAll(/"([^"]*\.cm-(?:changedText|deletedText)[^"]*)":\{background:"([^"]*)"/g)]
+    .flatMap((match) => match[1].split(","))
+    .map((selector) => selector.trim())
+    .filter((selector) => /cm-(changedText|deletedText)$/.test(selector));
+  expect(theirs.length).toBeGreaterThan(0);
+  const classes = (selector) => (selector.match(/\./g) || []).length + (selector.match(/&/g) || []).length;
+  const heaviest = Math.max(...theirs.map(classes));
+  for (const selector of [added, ...removed]) {
+    expect({ selector, outweighs: classes(selector) > heaviest }).toEqual({ selector, outweighs: true });
+  }
+});
+
+
+// Look polish B: the reconnect overlay draws the look's Offline shape (a
+// dashed ring in --offline), not an emoji, and it does not move.
+test("the reconnect overlay's mark is the Offline shape, still", () => {
+  const mark = '.overlay-icon[data-mark="offline"]';
+  expect({
+    border: resolve(mark, "border"),
+    radius: resolve(mark, "border-radius"),
+    fontSize: resolve(mark, "font-size"),
+    animation: resolve(mark, "animation"),
+  }).toEqual({
+    border: "2px dashed var(--offline)",
+    radius: "50%",
+    fontSize: "0",
+    animation: undefined,
+  });
+  // The tab's Offline shape is the same dashed ring in the same colour.
+  expect(resolve(".state-shape.state-offline", "color")).toBe("var(--offline)");
+  expect(resolve(".state-shape.state-offline::before", "border")).toBe("1.5px dashed currentColor");
+});
+
+// Look polish B: on a narrow phone tab strip the active tab's name shows in
+// full; the colour dot and the agent badge's dot give way first, then the
+// number. @container blocks are read here (parseRules skips them).
+function containerRules(name) {
+  const out = [];
+  const re = new RegExp("@container " + name + " \\(max-width: (\\d+)px\\)\\s*\\{", "g");
+  let match;
+  while ((match = re.exec(css))) {
+    let depth = 1;
+    let j = re.lastIndex;
+    while (j < css.length && depth > 0) {
+      if (css[j] === "{") depth += 1;
+      else if (css[j] === "}") depth -= 1;
+      j += 1;
+    }
+    for (const rule of parseRules(css.slice(re.lastIndex, j - 1))) out.push({ maxWidth: Number(match[1]), ...rule });
+  }
+  return out;
+}
+
+test("a narrow phone tab strip drops the tab's decoration, then its number, never its name or close", () => {
+  const rules = containerRules("deckterm-tabs");
+  const hiddenAt = (selector) =>
+    rules.filter((rule) => rule.selectors.includes(selector) && rule.decls.display === "none").map((rule) => rule.maxWidth);
+  expect(hiddenAt("body.chrome-mobile .tab > .tab-dot")).toEqual([129]);
+  expect(hiddenAt("body.chrome-mobile .tab .tab-signal-badge:not([hidden])")).toEqual([129]);
+  expect(hiddenAt("body.chrome-mobile .tab > .tab-index")).toEqual([109]);
+  for (const rule of rules) {
+    for (const selector of rule.selectors) {
+      expect({ selector, hidesName: /tab-label|tab-copy|tab-close|tab-attention/.test(selector) && rule.decls.display === "none" }).toEqual({
+        selector,
+        hidesName: false,
+      });
+    }
+  }
+  // A phone in portrait gives the strip 20 px more: 4 px sides and gaps.
+  const portrait = (media) => media.includes("max-width: 480px");
+  expect({
+    left: resolve("body.chrome-mobile .toolbar", "padding-left", portrait),
+    right: resolve("body.chrome-mobile .toolbar", "padding-right", portrait),
+    gap: resolve("body.chrome-mobile .toolbar-row-1", "gap", portrait),
+  }).toEqual({ left: "var(--space-1)", right: "var(--space-1)", gap: "var(--space-1)" });
+  // Wider screens keep 8 px.
+  expect(resolve("body.chrome-mobile .toolbar-row-1", "gap")).toBe("8px");
+});

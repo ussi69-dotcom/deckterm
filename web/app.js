@@ -2874,14 +2874,7 @@ class ExtraKeysManager {
     const helpers = window.QuickReplies;
     if (!root || !helpers) return;
     const active = this.tm?.terminals?.get(this.tm.activeId);
-    const visible = helpers.shouldShowQuickReplies({
-      touchLayout: Boolean(this.tm?.isTouchLayout?.()),
-      agentName: active?.agentName ?? null,
-      agentState: active?.agentState ?? null,
-      agentStatus: active?.agentStatus ?? null,
-      attention: active?.attention ?? null,
-      attentionBaselineSeq: active?.quickReplyAttentionBaseline ?? null,
-    });
+    const visible = this.quickRepliesVisibleFor(active);
     root.dataset.state = helpers.getQuickReplyState({
       agentState: active?.agentState ?? null,
     });
@@ -2890,6 +2883,35 @@ class ExtraKeysManager {
     root.hidden = !visible;
     this.updateRowOverflowFade(root);
     if (relayout) this.tm?.handleViewportResize?.();
+  }
+
+  // Whether the chips show for this terminal when it is the active one
+  // (quick-replies.js decides: touch layouts, an agent running).
+  quickRepliesVisibleFor(terminal) {
+    const helpers = window.QuickReplies;
+    if (!helpers) return false;
+    return helpers.shouldShowQuickReplies({
+      touchLayout: Boolean(this.tm?.isTouchLayout?.()),
+      agentName: terminal?.agentName ?? null,
+      agentState: terminal?.agentState ?? null,
+      agentStatus: terminal?.agentStatus ?? null,
+      attention: terminal?.attention ?? null,
+      attentionBaselineSeq: terminal?.quickReplyAttentionBaseline ?? null,
+    });
+  }
+
+  // Whether the "needs you" card shows for this terminal when it is the
+  // active one, from the terminal's latest data (the page asks this before
+  // the card is drawn again, look polish B).
+  needsYouCardShownFor(terminal) {
+    const helpers = window.NeedsYouCard;
+    if (!this.needsYouEl || !helpers || !terminal) return false;
+    return helpers.shouldShowNeedsYouCard({
+      chipsVisible: this.quickRepliesVisibleFor(terminal),
+      agentStatus: terminal.agentStatus ?? null,
+      card: helpers.normalizeNeedsYouCard(terminal.needsYou ?? null),
+      answeredFingerprint: terminal.needsYouAnswered ?? null,
+    });
   }
 
   // The "needs you" card above the chips: the agent's question with one
@@ -2924,6 +2946,9 @@ class ExtraKeysManager {
       else el.replaceChildren();
     }
     el.hidden = !show;
+    // The card is the signal now: a "Needs your input" toast about this
+    // session goes (look polish B).
+    if (show) this.tm?.syncNeedsInputToasts?.();
   }
 
   // The card's head: fold the question now shown to its title, or unfold it.
@@ -13568,6 +13593,9 @@ class TerminalManager {
           render: () => {
             this.pruneAttentionSeen(this._sessionCatalog);
             this.updateTabGroups();
+            // A "Needs your input" toast goes once its session stops
+            // waiting, whoever answered (look polish B).
+            this.syncNeedsInputToasts();
           },
           applyRow: (terminal, id, next) => {
             // Before the runtime state, so the tab badge dot uses this poll's
@@ -14052,9 +14080,13 @@ class TerminalManager {
     ) {
       return;
     }
+    const needsInput = attention?.kind === "needs-input";
     const show = signals.shouldToastAttention(attention, {
       pageVisible: document.visibilityState === "visible",
       isActiveVisible: id === this.getActiveVisibleTerminalId(),
+      // The session in view whose "needs you" card shows gets no toast: the
+      // card is the signal there (look polish B).
+      cardShown: needsInput && this.isNeedsYouCardShownFor(id),
     });
     if (!show) return;
     const actions =
@@ -14069,13 +14101,63 @@ class TerminalManager {
               },
             },
           ];
-    this.notify({
-      ...signals.describeAttentionToast(attention, {
-        sessionId: id,
-        label: this.formatCwdLabel(terminal.cwd || "") || "Terminal",
-      }),
-      actions,
+    const toast = signals.describeAttentionToast(attention, {
+      sessionId: id,
+      label: this.formatCwdLabel(terminal.cwd || "") || "Terminal",
     });
+    this.notify({ ...toast, actions });
+    // Remember a "Needs your input" toast, so it goes as soon as its session
+    // stops waiting (syncNeedsInputToasts). Any other notice of the session
+    // has just replaced it under the same key.
+    this._needsInputToasts ||= new Map();
+    if (needsInput) {
+      this._needsInputToasts.set(id, {
+        key: toast.key,
+        waited: terminal?.agentStatus === "blocked",
+      });
+    } else {
+      this._needsInputToasts.delete(id);
+    }
+  }
+
+  // The session in view whose "needs you" card shows (on a phone or tablet,
+  // where the card is drawn): the card is the signal there.
+  isNeedsYouCardShownFor(id) {
+    if (!id || id !== this.getActiveVisibleTerminalId()) return false;
+    return Boolean(
+      this.extraKeys?.needsYouCardShownFor?.(this.terminals.get(id)),
+    );
+  }
+
+  // Look polish B: dismiss each "Needs your input" toast whose session no
+  // longer waits for an answer (someone answered, on this device or
+  // another), or whose session is in view with its card showing.
+  // task-signals.js planNeedsInputToast decides; a toast that ran its time
+  // or was closed by hand is forgotten.
+  syncNeedsInputToasts() {
+    const signals = window.TaskSignals;
+    const shown = this._needsInputToasts;
+    if (!shown?.size || typeof signals?.planNeedsInputToast !== "function") {
+      return;
+    }
+    for (const [id, entry] of [...shown]) {
+      if (!window.ToastService?.has?.(entry.key)) {
+        shown.delete(id);
+        continue;
+      }
+      const terminal = this.terminals.get(id);
+      const plan = signals.planNeedsInputToast(entry, {
+        agentStatus: terminal?.agentStatus ?? null,
+        cardShown: this.isNeedsYouCardShownFor(id),
+        present: Boolean(terminal),
+      });
+      if (plan.keep) {
+        shown.set(id, plan.entry);
+        continue;
+      }
+      shown.delete(id);
+      window.ToastService?.dismiss?.(entry.key);
+    }
   }
 
   maybeNotifyAttention(terminal, attention) {
@@ -18712,19 +18794,26 @@ class TerminalManager {
       window.AccessDenied?.setupOverlayOffersSetup?.({
         bootstrapped: this.setupStatus?.bootstrap?.bootstrapped,
       }) ?? true;
+    // Look polish B: the seconds named are true when shown (counted down
+    // below; none for a wait of a second or less, reconnect-classify.js).
+    const secondsLeft =
+      window.ReconnectClassify.reconnectSecondsLeft ?? (() => 0);
     const overlayConfigs = {
       connected: { hidden: true },
+      // While the connection is down the overlay shows the look's Offline
+      // shape, drawn by the stylesheet (.overlay-icon[data-mark="offline"]),
+      // not an emoji.
       reconnecting: {
-        icon: "🔄",
+        mark: "offline",
         message: formatAttempt({
           attempt: extra.attempt,
           maxRetries: extra.maxRetries,
-          secondsLeft: Math.round((extra.delay || 0) / 1000),
+          secondsLeft: secondsLeft({ delayMs: extra.delay }),
         }),
         actions: "",
       },
       reconnect_prompt: {
-        icon: "🔄",
+        mark: "offline",
         message: "Connection lost. Reconnect when you are ready.",
         actions:
           '<button class="btn btn-primary" data-overlay-action="retry">Reconnect</button>',
@@ -18807,7 +18896,9 @@ class TerminalManager {
       overlay.classList.add("hidden");
     } else if (config) {
       overlay.classList.remove("hidden");
-      icon.textContent = config.icon;
+      icon.textContent = config.icon || "";
+      if (config.mark) icon.dataset.mark = config.mark;
+      else delete icon.dataset.mark;
       message.textContent = config.message;
       actions.innerHTML = config.actions;
       actions.onclick = (event) => {
@@ -18834,15 +18925,18 @@ class TerminalManager {
       };
 
       if (status === "reconnecting" && extra.delay > 1000) {
-        const deadline = Date.now() + extra.delay;
+        const startedAt = Date.now();
         t.reconnectCountdownTimer = setInterval(() => {
-          const secondsLeft = Math.round((deadline - Date.now()) / 1000);
+          const left = secondsLeft({
+            delayMs: extra.delay,
+            elapsedMs: Date.now() - startedAt,
+          });
           message.textContent = formatAttempt({
             attempt: extra.attempt,
             maxRetries: extra.maxRetries,
-            secondsLeft,
+            secondsLeft: left,
           });
-          if (secondsLeft <= 0) {
+          if (left <= 0) {
             clearInterval(t.reconnectCountdownTimer);
             t.reconnectCountdownTimer = null;
           }
