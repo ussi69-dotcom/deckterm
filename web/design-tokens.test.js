@@ -774,6 +774,7 @@ const SLICE_5_ALLOWED = [
   ["styles.css", "body.virtual-keyboard-open .extra-keys", "box-shadow", "edgeShadow"],
   ["styles.css", "body.chrome-mobile .mobile-action-bar", "box-shadow", "edgeShadow"],
   ["styles.css", ".mobile-action-bar", "box-shadow", "edgeShadow"],
+  ["styles.css", ".needs-you-card", "box-shadow", "edgeShadow"],
   ["styles.css", ".app-status.online", "background", "appStatus"],
   ["styles.css", ".app-status.offline", "background", "appStatus"],
 ];
