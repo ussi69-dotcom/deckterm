@@ -1,3 +1,5 @@
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
 import {
   cleanupTempDir,
   createExplorerFixtureDir,
@@ -32,6 +34,29 @@ test.describe("File explorer surface on mobile", () => {
       "overlay",
     );
     await expect(page.locator("#file-modal")).toHaveCount(0);
+  });
+
+  // Phone walk finding 2: the Files sheet sat above the editor, so a tapped
+  // file opened out of sight.
+  test("a file tapped in the Files sheet opens the editor in view and closes Files", async ({
+    page,
+  }) => {
+    const fixture = await createExplorerFixtureDir(["docs"]);
+    try {
+      await writeFile(path.join(fixture.root, "notes.txt"), "hello\n");
+      await createWorkspaceInDir(page, fixture.root);
+      await page.click("#mobile-files-btn");
+      await expect(page.locator("#file-explorer")).toBeVisible();
+      await page
+        .locator("#file-explorer .file-item")
+        .filter({ hasText: "notes.txt" })
+        .first()
+        .click();
+      await expect(page.locator("#file-editor-modal")).toBeVisible();
+      await expect(page.locator("#file-explorer")).toBeHidden();
+    } finally {
+      await cleanupTempDir(fixture.root);
+    }
   });
 });
 

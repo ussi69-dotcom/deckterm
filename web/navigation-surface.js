@@ -92,7 +92,11 @@ const ACTION_LAYOUT_CUSTOMIZABLE_ACTION_IDS = Object.freeze({
   mobile: Object.freeze(
     uniqueActionIds([
       ...getMobilePrimaryActionIds().filter((actionId) => actionId !== "more"),
-      ...getOverflowActionIds(),
+      // The sessions dock is a desktop surface (phones keep sheets), so the
+      // phone layout neither lists nor pins it.
+      ...getOverflowActionIds().filter(
+        (actionId) => actionId !== "dock-sessions",
+      ),
     ]),
   ),
 });

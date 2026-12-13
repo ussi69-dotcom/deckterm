@@ -114,6 +114,29 @@ test.describe("Git Panel - Lazygit-inspired", () => {
     await expect(page.locator("#git-diff-title")).toHaveText("Diff");
   });
 
+  // Phone walk finding 12: a row was marked as selected with no diff, and
+  // after a stage the diff from before stayed.
+  test("marks no row when it opens, and a picked row keeps its diff after a stage", async ({
+    page,
+  }) => {
+    await openGitPanel(page);
+    await page.waitForSelector("#git-panel:not(.hidden)");
+    const files = page.locator("#git-files");
+    await expect(files).toContainText("changed.txt");
+    await expect(files.locator(".git-file.selected")).toHaveCount(0);
+
+    const changed = files.locator(".git-file", { hasText: "changed.txt" }).first();
+    await changed.click();
+    await expect(page.locator("#git-diff-title")).toContainText(
+      "changed.txt (Working Tree)",
+    );
+    await changed.locator('button[title="Stage"]').click();
+    await expect(page.locator("#git-diff-title")).toContainText(
+      "changed.txt (Staged)",
+    );
+    await expect(files.locator(".git-file.selected")).toContainText("changed.txt");
+  });
+
   test("should toggle branch list when clicking branch", async ({ page }) => {
     await openGitPanel(page);
     await page.waitForSelector("#git-panel:not(.hidden)");

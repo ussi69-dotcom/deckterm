@@ -5,6 +5,7 @@ import {
   groupStatusFiles,
   syncLabel,
   diffSources,
+  diffModeForSelection,
   splitRepoPath,
   orderFileSections,
   isNotRepositoryStatus,
@@ -826,4 +827,158 @@ test("app.js: no other place sends a path call without gitTop", () => {
       at = src.indexOf(route, at + 1);
     }
   }
+});
+
+
+// --- Item: the selected Git file has its diff shown (phone walk 12) ---
+test("diffModeForSelection shows the side that has the selected file's changes", () => {
+  const onlyStaged = { staged: [{ path: "a.md" }], changes: [], untracked: [] };
+  const onlyChanged = { staged: [], changes: [{ path: "a.md" }], untracked: [] };
+  const both = { staged: [{ path: "a.md" }], changes: [{ path: "a.md" }] };
+  const untracked = { staged: [], changes: [], untracked: [{ path: "a.md" }] };
+  expect(diffModeForSelection("working", onlyStaged, "a.md")).toBe("staged");
+  expect(diffModeForSelection("staged", onlyChanged, "a.md")).toBe("working");
+  expect(diffModeForSelection("staged", untracked, "a.md")).toBe("working");
+  expect(diffModeForSelection("working", onlyChanged, "a.md")).toBe("working");
+  expect(diffModeForSelection("staged", onlyStaged, "a.md")).toBe("staged");
+  expect(diffModeForSelection("working", both, "a.md")).toBe("working");
+  expect(diffModeForSelection("staged", both, "a.md")).toBe("staged");
+  expect(diffModeForSelection("commit", onlyStaged, "a.md")).toBe("commit");
+  expect(diffModeForSelection("conflict", onlyChanged, "a.md")).toBe("conflict");
+  expect(diffModeForSelection("working", null, "a.md")).toBe("working");
+});
+
+// GitManager methods read out of app.js and run against a stand-in panel. The
+// stand-in refresh() draws the rows and runs renderFiles()'s own selection
+// step, read out of app.js too.
+function renderFilesSelectionStep() {
+  const src = require("node:fs").readFileSync(
+    new URL("./app.js", import.meta.url),
+    "utf8",
+  );
+  const start = src.indexOf("    // Keep the selection when its file is still listed");
+  const endMark = "    this.highlightSelectedFile();\n";
+  const end = src.indexOf(endMark, start);
+  if (start < 0 || end < 0) throw new Error("renderFiles selection step not found");
+  return new Function(src.slice(start, end + endMark.length));
+}
+
+function gitPanelHost(files) {
+  const names = [
+    "  async show(cwd) {",
+    "  findFile(path) {",
+    "  navigateFiles(delta) {",
+    "  highlightSelectedFile() {",
+    "  showSelectedDiff() {",
+    "  showListedSelectionDiff() {",
+    "  activateFileRow(el) {",
+    "  async toggleStage(path, isCurrentlyStaged) {",
+  ];
+  const body = names
+    .map((signature) => appMethod(signature))
+    .filter(Boolean)
+    .map((text) => text + "\n  }");
+  const make = new Function(
+    "window",
+    "document",
+    "fetch",
+    "diffModeForSelection",
+    "gitTopBody",
+    "formatGitError",
+    "isGitTopChanged",
+    "return ({\n" + body.join(",\n") + "\n});",
+  );
+  const methods = make(
+    {},
+    { getElementById: () => null, activeElement: null },
+    async () => ({ json: async () => ({ ok: true }) }),
+    diffModeForSelection,
+    () => ({}),
+    (data, fallback) => fallback,
+    () => false,
+  );
+  const selectionStep = renderFilesSelectionStep();
+  const host = Object.assign(methods, {
+    shown: [],
+    rows: [],
+    filesAfterRefresh: files,
+    state: {
+      selectedPath: null,
+      selectedIndex: 0,
+      diffMode: "working",
+      rightView: "diff",
+      files: { staged: [], changes: [], untracked: [] },
+      root: "/repo",
+    },
+    panel: { classList: { remove() {}, contains: () => false } },
+    async refresh() {
+      this.state.files = this.filesAfterRefresh;
+      this.rows = this.getAllFiles().map((file, index) => ({
+        dataset: { path: file.path, index: String(index) },
+        marked: false,
+        classList: {
+          toggle: (name, on) => {
+            if (name === "selected") host.rows[index].marked = on;
+          },
+        },
+        scrollIntoView() {},
+      }));
+      selectionStep.call(this);
+    },
+    getAllFiles() {
+      const f = this.state.files;
+      return [...f.staged, ...f.changes, ...f.untracked];
+    },
+    fileRows() {
+      return this.rows;
+    },
+    markedPaths() {
+      return this.rows.filter((row) => row.marked).map((row) => row.dataset.path);
+    },
+    showDiff(path) {
+      this.shown.push(`${path} (${this.state.diffMode})`);
+    },
+    isSingleColumnLayout: () => false,
+    updateDiffModeUI() {},
+    showCommitStatus() {},
+  });
+  return host;
+}
+
+const changedReadme = {
+  staged: [],
+  changes: [{ path: "README.md" }],
+  untracked: [{ path: "notes.txt" }],
+};
+
+test("app.js: Git opens with no row marked as selected, so none is marked without its diff", async () => {
+  const host = gitPanelHost(changedReadme);
+  await host.show("/repo");
+  expect(host.markedPaths()).toEqual([]);
+  expect(host.shown).toEqual([]);
+  // The first j then marks the first row.
+  host.navigateFiles(1);
+  expect(host.markedPaths()).toEqual(["README.md"]);
+});
+
+test("app.js: a row the person picked keeps its diff after a stage and an unstage, on the side with its changes", async () => {
+  const host = gitPanelHost(changedReadme);
+  await host.show("/repo");
+  host.activateFileRow(host.rows[0]);
+  expect(host.shown).toEqual(["README.md (working)"]);
+  host.filesAfterRefresh = {
+    staged: [{ path: "README.md" }],
+    changes: [],
+    untracked: [{ path: "notes.txt" }],
+  };
+  await host.toggleStage("README.md", false);
+  expect(host.markedPaths()).toEqual(["README.md"]);
+  expect(host.shown.at(-1)).toBe("README.md (staged)");
+  host.filesAfterRefresh = changedReadme;
+  await host.toggleStage("README.md", true);
+  expect(host.shown.at(-1)).toBe("README.md (working)");
+  // Opening Git again keeps the picked row and shows its diff.
+  await host.show("/repo");
+  expect(host.markedPaths()).toEqual(["README.md"]);
+  expect(host.shown.at(-1)).toBe("README.md (working)");
 });
