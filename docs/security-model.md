@@ -428,7 +428,8 @@ What a program prints reaches DeckTerm as bytes, and anyone can put bytes there:
 file shown with `cat`, a tool printing what a web page said, an agent quoting untrusted text.
 So DeckTerm treats everything in terminal output (its own shell markers `ESC ] 9 ; 9 ; deckterm
 ; …`, the notification escapes OSC 9, 777 and 99, progress OSC 9;4, the window title OSC 0/2,
-links, OSC 7 and OSC 52, and the screen text the agent status rules read) as the program's
+the agent's own status report OSC 7501, links, OSC 7 and OSC 52, and the screen text the agent
+status rules read) as the program's
 claim. A status is the program's claim: the page may show it, never act on it.
 
 Output may change only what is shown, as text, within a cap:
@@ -449,6 +450,13 @@ Output may change only what is shown, as text, within a cap:
   terminal and the page's list of recent folders through OSC 7; opening one of those is a
   click, checked by the server. Files and Git follow only the folder the server reads from
   tmux, and only inside the allowed roots.
+
+A printed fake OSC 7501 status report (`cat` of a file that holds one is enough, while Codex runs
+in that terminal) can flip the agent's badge and cause a "needs your input" or "finished"
+notification, as printed screen text already can; it cannot hide a prompt the screen rules see, and
+it never reaches the agent-done check, the Resume record or the terminal's input. DeckTerm never
+answers the report's probe, so printed text cannot make it type a reply
+(`docs/plans/2026-12-12-agent-reported-status-design.md`).
 
 Output may never, by itself: type into any terminal, start, stop or end a session, start,
 advance or end a task step, change a file, a grant or a setting, or raise anything for another person: session lists,
