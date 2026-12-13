@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   ACTION_LAYOUT_STORAGE_KEY,
   ACTION_RECENT_WORKSPACES_STORAGE_KEY,
@@ -8,9 +10,11 @@ import {
   getDesktopActionDensityTier,
   getDesktopActionDensityTierByWidth,
   getDesktopTabLayoutByWidth,
+  getTabStripScrollLeft,
   getDesktopPrimaryActionIds,
   getDesktopCustomizableActionIds,
   getDefaultActionLayoutState,
+  getAvailableActionIds,
   getMobileActionDensityTier,
   getMobilePrimaryActionIds,
   getMobileCustomizableActionIds,
@@ -679,4 +683,134 @@ test("phones get Compose in the default action bar", () => {
     "more",
   ]);
   expect(getDesktopPrimaryActionIds()).not.toContain("compose");
+});
+
+
+// --- Item: the phone tools sheet offers only what a phone shows (phone walk 9, 10) ---
+test("the phone layout neither lists nor pins the desktop sessions dock", () => {
+  expect(getMobileCustomizableActionIds()).not.toContain("dock-sessions");
+  expect(getDesktopCustomizableActionIds()).toContain("dock-sessions");
+  const state = getDefaultActionLayoutState();
+  expect(getAvailableActionIds("mobile", state.mobilePinned)).not.toContain(
+    "dock-sessions",
+  );
+  expect(getAvailableActionIds("desktop", state.desktopPinned)).toContain(
+    "dock-sessions",
+  );
+  expect(
+    validateActionLayoutState({
+      desktopPinned: state.desktopPinned,
+      mobilePinned: [...state.mobilePinned, "dock-sessions"],
+    }).mobilePinned,
+  ).not.toContain("dock-sessions");
+});
+
+// setupLayoutEditor() is read out of app.js and run against a stand-in tools
+// sheet, like the other app.js tests (see refusal-surfaces.test.js).
+function layoutEditorSetup() {
+  const app = readFileSync(join(import.meta.dir, "app.js"), "utf8");
+  const start = app.search(/\n  setupLayoutEditor\(/);
+  const open = app.indexOf(") {\n", start) + 2;
+  let depth = 0;
+  for (let i = open; i < app.length; i++) {
+    if (app[i] === "{") depth++;
+    else if (app[i] === "}" && --depth === 0) {
+      return new Function("return ({" + app.slice(start + 1, i + 1) + "});")();
+    }
+  }
+  throw new Error("setupLayoutEditor not found");
+}
+
+test("Edit layout opens on the tab of the device in use", () => {
+  for (const chrome of ["mobile", "desktop"]) {
+    const listeners = {};
+    const host = Object.assign(layoutEditorSetup(), {
+      layoutEditorMode: "desktop",
+      opened: [],
+      toolsSheet: {
+        querySelector: (selector) => ({
+          addEventListener: (type, fn) => {
+            listeners[selector] = fn;
+          },
+        }),
+      },
+      getActiveChromeMode: () => chrome,
+      openLayoutEditor(mode) {
+        this.opened.push(mode);
+      },
+      renderToolsSheetView() {},
+    });
+    host.setupLayoutEditor();
+    listeners["#tools-sheet-edit-layout"]();
+    expect(host.opened).toEqual([chrome]);
+  }
+});
+
+// The tab strip follows the active tab: a phone shows about one tab, and a
+// desktop strip scrolls sideways once two rows are full.
+test("getTabStripScrollLeft leaves the strip alone when the tab is wholly in view", () => {
+  const strip = { viewWidth: 180, contentWidth: 700 };
+  expect(getTabStripScrollLeft({ ...strip, scrollLeft: 0, tabStart: 0, tabWidth: 136 })).toBe(0);
+  expect(getTabStripScrollLeft({ ...strip, scrollLeft: 130, tabStart: 140, tabWidth: 136 })).toBe(130);
+  // Nothing to scroll: every tab fits.
+  expect(getTabStripScrollLeft({ viewWidth: 700, contentWidth: 700, scrollLeft: 0, tabStart: 420, tabWidth: 136 })).toBe(0);
+});
+
+test("getTabStripScrollLeft brings a tab right of the view to its right edge, with a margin", () => {
+  const strip = { viewWidth: 180, contentWidth: 700, scrollLeft: 0 };
+  // Tab 3 of five: 280..416; its end plus 8 px sits at the view's end.
+  expect(getTabStripScrollLeft({ ...strip, tabStart: 280, tabWidth: 136 })).toBe(244);
+  // The last tab: never past the end of the strip.
+  expect(getTabStripScrollLeft({ ...strip, tabStart: 564, tabWidth: 136 })).toBe(520);
+  // A tab only partly in view counts as out of view.
+  expect(getTabStripScrollLeft({ ...strip, tabStart: 140, tabWidth: 136 })).toBe(104);
+});
+
+test("getTabStripScrollLeft brings a tab left of the view to its left edge, with a margin", () => {
+  const strip = { viewWidth: 180, contentWidth: 700, scrollLeft: 520 };
+  expect(getTabStripScrollLeft({ ...strip, tabStart: 140, tabWidth: 136 })).toBe(132);
+  // The first tab: never before the start of the strip.
+  expect(getTabStripScrollLeft({ ...strip, tabStart: 0, tabWidth: 136 })).toBe(0);
+});
+
+test("getTabStripScrollLeft shows the start of a tab wider than the strip", () => {
+  // A phone strip of 74 px beside the agents chip, tabs of 136 px.
+  const strip = { viewWidth: 74, contentWidth: 700, scrollLeft: 0 };
+  expect(getTabStripScrollLeft({ ...strip, tabStart: 280, tabWidth: 136 })).toBe(280);
+  expect(getTabStripScrollLeft({ ...strip, scrollLeft: 280, tabStart: 280, tabWidth: 136 })).toBe(280);
+  expect(getTabStripScrollLeft({ ...strip, scrollLeft: 400, tabStart: 0, tabWidth: 136 })).toBe(0);
+});
+
+test("getTabStripScrollLeft answers a usable number for missing or broken input", () => {
+  expect(getTabStripScrollLeft()).toBe(0);
+  expect(getTabStripScrollLeft({ viewWidth: 180, contentWidth: 700, scrollLeft: 9999, tabStart: Number.NaN, tabWidth: 0 })).toBe(520);
+  expect(getTabStripScrollLeft({ viewWidth: 180, contentWidth: 700, scrollLeft: -40, tabStart: 0, tabWidth: 0 })).toBe(0);
+});
+
+test("web/app.js reveals the active tab after a switch and after tabs are added or removed", () => {
+  const { readFileSync } = require("node:fs");
+  const { fileURLToPath } = require("node:url");
+  const appJs = readFileSync(fileURLToPath(new URL("./app.js", import.meta.url)), "utf8");
+  expect(appJs).toContain("this.navigationSurface.getTabStripScrollLeft?.({");
+  // activateTerminal asks for it once the active class is set.
+  const activate = appJs.slice(appJs.indexOf("  activateTerminal(id) {"), appJs.indexOf("  switchTo(id) {"));
+  expect(activate).toContain('tab.classList.toggle("active", isActive);');
+  expect(activate).toContain("this.scheduleRevealActiveTab();");
+  expect(appJs).toContain("this.setupActiveTabReveal();");
+});
+
+test("web/app.js keeps the active tab in view when the strip changes its width, unless the person scrolled it away", () => {
+  const { readFileSync } = require("node:fs");
+  const { fileURLToPath } = require("node:url");
+  const appJs = readFileSync(fileURLToPath(new URL("./app.js", import.meta.url)), "utf8");
+  const setup = appJs.slice(appJs.indexOf("  setupActiveTabReveal() {"), appJs.indexOf("  setupDesktopTabOverflowScroll() {"));
+  // The strip's own width is watched (on a phone the agents chip takes room from it).
+  expect(setup.includes("new ResizeObserver(() => {")).toBe(true);
+  expect(setup.includes("}).observe(this.tabs);")).toBe(true);
+  // It follows only while the active tab was in view; every scroll of the strip notes that.
+  expect(setup.includes("if (this.activeTabInView !== false) this.scheduleRevealActiveTab();")).toBe(true);
+  expect(setup.includes("this.activeTabInView = this.activeTabScrollTarget() === null;")).toBe(true);
+  // A switch, a new tab or a closed one always reveals, and counts as in view again.
+  const reveal = appJs.slice(appJs.indexOf("  revealActiveTab() {"), appJs.indexOf("  scheduleRevealActiveTab() {"));
+  expect(reveal.includes("this.activeTabInView = true;")).toBe(true);
 });

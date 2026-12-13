@@ -560,6 +560,94 @@ The owner's four approved parts map onto this order: colours and type are slices
   the `font` shorthand, the three kinds of running text keep it (named in `web/design-tokens.test.js`) and the two
   labels read the size alone.
 
+- **Slice 9, 13 December 2026.** The Agents panel and the IDE Agents view (one renderer, `renderAgentListHtml`), the
+  Sessions sheet and dock, and the phone summary chip show the state shapes of design 3.1. **How a shape is drawn.**
+  Only CSS, from the state tokens: a 12 px box whose `::before` and `::after` draw the dot, ring, half-filled ring,
+  disc and the dark (`--surface-0`) check and cross, the geometry of the approved demo; the cross is two 1.5 px
+  diagonal gradients of a 5 px square, because the demo's third element (an `<i>`) does not exist in our markup. An
+  Agents row puts a `.state-shape state-<state>` element in front of its status, inside a new `.agents-row-state`
+  wrapper, for the five states a row can have (Offline has no list row; its shape is defined for slice 10's tabs).
+  A Sessions row draws the shape on its existing tier icon (`.agent-tier-icon[data-tier]`), whose glyph stays as text
+  at font size 0 with its `aria-label`: the shared row builder (`web/session-actions.js`) is pinned byte for byte
+  by a golden test, so this side is CSS only. In the Agents rows the glyph stays in the status as text and is clipped
+  next to a shape (never `display: none`); a row without a state (↺ Resume, · Shell) shows its glyph, neutral, in the
+  shape's place. **No pill.** The status lost its tint, border and fixed 88 px width; it keeps the pill's 20 px height
+  and its column is at least as wide as "Needs you" (`calc(18px + 5em)` at 11 px), so the titles line up and get
+  15 px more room (Agents panel 119 to 134 px, IDE view 159 to 174 px); every row height and the order of the rows are
+  unchanged (measured in the page, D2, D3-ide-agents and P2). Labels read their state token (Idle `--muted`,
+  Resume `--secondary`); the Sessions attention chips for done and error and the phone chip for done read
+  `color-mix()` tints of `--done` and `--error` with the alphas they had, the phone chip gained an error colour,
+  and the "running" chip of a plain shell is neutral (design 3.4 item 5). The Next button is unchanged. Two things in
+  the stylesheet stay only because existing assertions pin them: the Needs you pill's tint and border
+  (`[data-tier="0"].agents-row-status, .agent-tier-icon[data-tier="0"]`, pinned in `web/design-tokens.test.js`) are
+  overridden by a later rule, not removed, and the Error status keeps the classes of the red Sessions chip (pinned in
+  `web/agent-overview.test.js`), whose pill the same rule clears. The kept entries owned by slice 9 are gone with their
+  literals: the 21 of owner "lists" and the three "running" entries of slice 4's list. `tests/look-screens.spec.ts` gained a
+  row-box dump (`DECKTERM_QA_LOOK_ROWS=1`) and a "shapes-200" scene (the six shapes at twice the size). No motion.
+
+- **Slice 10, 13 December 2026.** A terminal tab shows one state. `applyWorkspaceSignals` in `web/app.js` keeps the
+  tab's signals (agent, screen status, unseen attention, whether the agent runs, a non-zero exit) and
+  `applyWorkspaceConnectionState` its connection, and both call `applyWorkspaceTabState`, which sets one `data-state`
+  on the tab from `tabState` in `web/terminal-colors.js`: slice 8's `sessionState` with a lost connection as Offline
+  (`workspaceConnection` reads the panes as the tab's `.reconnecting` and `.disconnected` classes do) and a non-zero
+  exit as Error, ranked below Offline and Needs you. A plain shell, also one that runs a build, has no state, and an
+  `info` notification puts nothing on the tab (design 3.3). **The shape.** The 8 px attention dot became the 12 px
+  state shape: the same element (`.tab-attention`) now also carries `state-shape state-<state>`, so slice 9's rules
+  draw it; it keeps the corner it had (4 px from the top and the right) and stays outside the tab's grid, so the tab
+  widths, the tab row height and the copy-fit stages are unchanged (measured in the page at 1440 px with five and ten
+  tabs and at 390 px). Its accessible name is the state's word, and the tab's tooltip ends with "State: <word>". Needs
+  you keeps its endless ring until slice 14, now tied to the state (`.tab[data-state="needs-you"]`); nothing else on a
+  tab moves that did not move before. **Neutral badges.** The agent's name stays `--text` on `--surface-3` also while
+  it responds (the green "responding" badge is gone); "Running", ports and worktree read `--secondary` on `--surface-3`
+  with a `--border-strong` edge and the tab edge `--border` (they were blue and green). The Running dot is neutral and
+  keeps its pulse until slice 14. A non-zero exit keeps its red tab edge, as a `color-mix()` of `--error`; the progress
+  line reads `--working` and `--error`. **The connection.** A reconnecting or disconnected tab shows the Offline shape
+  and no longer pulses, dims or turns its dot red. The toolbar's connection dot is `--muted` when connected (design 3.4
+  item 8); while connecting, reconnecting or disconnected `web/app.js` gives it `state-shape state-offline`, so it is the
+  dashed ring (its connecting pulse stays until slice 14); its glyph stays as text and it has `role="img"` with the
+  status as its name. The connecting chip over a terminal reads `color-mix()` of `--surface-1`. **The live dot in
+  the lists.** Slice 9 found the green "●" in front of every Sessions row (`.session-badge.active`) read like a second
+  state next to the shapes; it reads `--muted` now, like the connected dot. The pinned `.tab-attention[data-kind=
+  "needs-input"]` background stays in the sheet for the token test, but no element carries `data-kind` any more. The
+  kept entries owned by slice 10 are gone with their literals: the 25 of owner "tabs" and the 12 tab entries of slice
+  4's list. `tests/look-screens.spec.ts` gained a tab-box dump (`DECKTERM_QA_LOOK_TABS=1`), the "tabs" scenes (the tab
+  row at 200 percent, the same page after its active terminal lost its connection, ten tabs) and empty working-folder
+  fields in every picture.
+
+- **Slice 11, 13 December 2026.** The places where DeckTerm already asks for an answer take the "needs you" look.
+  **Next.** One pure function, `nextButton` in `web/agent-overview.js`, gives both Next buttons (the Agents panel and
+  IDE view, and the Sessions sheet through `web/app.js`) their words: "Next request" when the session Next goes to
+  needs you, "Next done" when only done or error sessions are left to visit, and the disabled "Next" with "Nothing needs
+  you" as before; the title names the session and its state ("Go to api (needs you)"), and the accessible name starts
+  with the visible label. The button carries `data-next-kind` ("request" or "done"). Amber follows the session Next
+  goes to, not any session: when the one that needs you is the session in view, Next skips it (as before) and says
+  "Next done" in neutral, so an amber button always leads to a request. The amber rule of `.agents-next-btn` is
+  unchanged (pinned in `web/design-tokens.test.js`); a later rule makes `[data-next-kind="done"]` a neutral button
+  (`--surface-2`, `--border-strong` edge, `--text`). The label does not wrap (`white-space: nowrap`). No Needs you
+  shape was added inside the button: the slice's list of changes names only the amber, and the wider label already
+  costs the summary room (see below). **Quick replies.** While the agent waits (the row's `data-state="waiting"`,
+  decided by `web/quick-replies.js` as before, untouched) the row shows the prompt bracket of the approved look: an
+  amber 2 px edge with an 8 px tick at its top and bottom, drawn as backgrounds in an 8 px transparent left border of
+  the row. A negative margin moves that border into the extra keys' padding, so the chips keep their place, and a
+  scrolling row never paints a chip over its own border; the edge fade of a row scrolled sideways keeps the first 8 px
+  whole. The chips take the demo's answer-button look: `--surface-2` with a `--border` edge, `--text`, the small
+  radius and medium weight, `--surface-3` when pressed; the menu numbers 1 to 3 are a `<kbd>` (made by
+  `renderQuickReplies` in `web/app.js`; the chip's text, name and the key it sends are unchanged) drawn as a 22 px key
+  in mono with `--secondary` ink, and a number chip keeps its 44 px width. While the agent is busy the chips keep
+  their pill look and the number reads as plain text. The chips stay 44 px tall (design section 6 names 52 px on a
+  phone; that question went back to the operator). Ctrl+Shift+X is unchanged. **Measured in the page** (CSS pixels,
+  before and after): the Agents panel's Next 56 × 28 to 98.5 × 28 ("Next request") or 84 × 28 ("Next done"); with one
+  of each state the summary next to it wraps onto three lines instead of two, so the panel's head grows from 56 to
+  73.5 px and the rows below move down by 17.5 px (with "Next done" the head stays 56 px); the Sessions sheet's Next
+  56 × 28 to 98.5 × 28, its agents bar 45 to 47 px (the summary wraps onto two lines); the quick-reply row 48 px tall
+  before and after, chips 1 to 3 44 × 44 before and after, Enter, Esc, Shift+Tab and Ctrl+C 1 to 2 px narrower (the
+  medium weight). The kept entries owned by slice 11 are gone with their literals: the three quick-reply entries and
+  their owner "quickReplies". `tests/look-screens.spec.ts` gained the "answer places" scenes (the Agents panel's head
+  with Next, the same when nothing needs you, the Sessions sheet's agents bar and the quick-reply row, at 200 percent,
+  each with a `.boxes.json` of the measured boxes); P1 and the quick-reply scene now wait until the row shows that the
+  agent waits (before, P1 caught the row while the agent's screen was being redrawn, which counts as "busy"), and the
+  Sessions rows' folder line is hidden in every picture like the working-folder fields. No motion.
+
 ## What needs the owner
 
 | Decision | Recommendation in the design | Blocks |

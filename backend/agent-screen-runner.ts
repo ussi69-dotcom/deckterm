@@ -15,6 +15,7 @@ import type {
   ScreenRuleInput,
   ScreenRuleResult,
 } from "./agent-screen-rules";
+import type { NeedsYouCard } from "./needs-you-card";
 import {
   agentStatusNeedsEvaluation,
   applyAgentStatusEvaluation,
@@ -36,6 +37,8 @@ export type AgentScreenTerm = {
   agentOscTitle: string;
   agentOscProgress: string;
   lastInputPushAt?: number;
+  /** The "needs you" card read from the latest evaluated capture. */
+  needsYouCard?: NeedsYouCard | null;
 };
 
 export type AgentScreenDeps<T extends AgentScreenTerm> = {
@@ -51,6 +54,12 @@ export type AgentScreenDeps<T extends AgentScreenTerm> = {
   applyEffects(term: T, effects: AgentStatusEffect[]): void;
   rulesBroken(): boolean;
   onRulesBroken(err: unknown): void;
+  /**
+   * The "needs you" card of this capture (needs-you-card.ts), read after the
+   * status is committed, from the same screen. Optional: without it the
+   * terminal's card is left alone.
+   */
+  readCard?(term: T, screen: string, result: ScreenRuleResult): NeedsYouCard | null;
 };
 
 export type AgentScreenOutcome =
@@ -117,8 +126,27 @@ export async function runAgentScreenEvaluation<T extends AgentScreenTerm>(
       lastInputPushAt: term.lastInputPushAt ?? null,
     });
     term.agentStatusRecord = step.record;
+    const cardBefore = term.needsYouCard?.fingerprint ?? null;
+    if (deps.readCard) {
+      try {
+        term.needsYouCard = deps.readCard(term, screen, result);
+      } catch {
+        // A card is an extra: a failure to read one leaves the chips.
+        term.needsYouCard = null;
+      }
+    }
     outcome = "evaluated";
-    deps.applyEffects(term, step.effects);
+    // Another card under an unchanged status (the agent redrew its question
+    // after a resize, or asked the next one) is a change the pages must
+    // fetch: an answer with the old card's fingerprint would be refused.
+    const cardChanged =
+      (term.needsYouCard?.fingerprint ?? null) !== cardBefore;
+    deps.applyEffects(
+      term,
+      cardChanged && !step.effects.some((effect) => effect.type === "nudge")
+        ? [...step.effects, { type: "nudge" }]
+        : step.effects,
+    );
     return outcome;
   } finally {
     term.agentStatusBusy = false;

@@ -26,7 +26,9 @@ import {
   showSummaryChip,
   focusKeyOf,
   pickFocusIndex,
+  nextButton,
 } from "./agent-overview";
+import { readFileSync } from "node:fs";
 
 const att = (kind, seq) => ({ kind, seq, at: seq, title: "", body: "" });
 const live = (extra) => ({ status: "active", sessionStatus: "active", ...extra });
@@ -1124,5 +1126,163 @@ describe("tooltipFor a status the agent reported (OSC 7501)", () => {
         TIER_DONE,
       ),
     ).toBe("Done, not seen yet · Idle · reported by the agent (finished)");
+  });
+});
+
+// Look slice 9: the lists draw the design's state shapes (design 3.1). A row
+// with a state gets a .state-shape element with that state's class right in
+// front of its status; the glyph stays in the status as text.
+describe("state shapes in the Agents rows (look slice 9)", () => {
+  const AO9 = require("./agent-overview");
+  const rowOf = (html, id) => {
+    const start = html.indexOf(`data-agent-session-id="${id}"`);
+    expect(start).toBeGreaterThan(-1);
+    return html.slice(start, html.indexOf("</button>", start));
+  };
+  const shapeAndStatus = (state) =>
+    `<span class="agents-row-state"><span class="state-shape state-${state}" aria-hidden="true"></span><span class="agents-row-status`;
+  const ended = (id, resume) => ({
+    id,
+    status: "inactive",
+    sessionStatus: "ended",
+    cwd: "/w/app",
+    resume,
+  });
+
+  test("each state's row has the shape of its state in front of its status", () => {
+    const sessions = [
+      agent("needs", { agentStatus: "blocked" }),
+      agent("err", { agentStatus: "idle", attention: att("error", 3) }),
+      agent("done", { agentStatus: "idle", attention: att("done", 4) }),
+      agent("work", { agentStatus: "working" }),
+      agent("idle", { agentStatus: "idle" }),
+    ];
+    const html = renderAgentListHtml(sessions, {}, {});
+    for (const [id, state, tier] of [
+      ["needs", "needs-you", 0],
+      ["err", "error", 7],
+      ["done", "done", 1],
+      ["work", "working", 2],
+      ["idle", "idle", 3],
+    ]) {
+      const row = rowOf(html, id);
+      expect({ id, row: row.includes(shapeAndStatus(state)) }).toEqual({ id, row: true });
+      // One shape per row, and only the class of its own state.
+      expect({ id, shapes: row.split('class="state-shape').length - 1 }).toEqual({ id, shapes: 1 });
+      expect(row).toContain(`data-tier="${tier}"`);
+    }
+  });
+
+  test("the shape's class always comes from the state of the row's tier", () => {
+    for (const [tier, state] of Object.entries(AO9.TIER_STATES)) {
+      expect(["needs-you", "error", "done", "working", "idle"]).toContain(state);
+      expect(AO9.TIER_LABELS[Number(tier)]).toBe(AO9.STATE_LABELS[state]);
+    }
+  });
+
+  test("the glyph stays in the status as text, next to the shape", () => {
+    const html = renderAgentListHtml([agent("needs", { agentStatus: "blocked" })], {}, {});
+    expect(rowOf(html, "needs")).toContain(
+      '<span class="state-shape state-needs-you" aria-hidden="true"></span><span class="agents-row-status" data-tier="0"><span class="agents-row-icon" aria-hidden="true">●</span><span class="agents-row-word">Needs you</span></span>',
+    );
+  });
+
+  test("rows without a state (Resume, Shell) draw no shape and keep their glyph", () => {
+    const html = renderAgentListHtml(
+      [live({ id: "sh", cwd: "/w/app" }), ended("r-1", { agent: "codex", mode: "last", cwd: "/w/app" })],
+      {},
+      {},
+    );
+    const shell = rowOf(html, "sh");
+    expect(shell).toContain('data-tier="4"');
+    expect(shell).not.toContain("state-shape");
+    expect(shell).toContain('<span class="agents-row-icon" aria-hidden="true">·</span><span class="agents-row-word">Shell</span>');
+    const resume = rowOf(html, "r-1");
+    expect(resume).toContain('data-tier="5"');
+    expect(resume).not.toContain("state-shape");
+    expect(resume).toContain('<span class="agents-row-icon" aria-hidden="true">↺</span><span class="agents-row-word">Resume</span>');
+  });
+});
+
+// Look slice 11 (docs/plans/2026-12-12-session-signals-look.md): the Next
+// button says where it goes. "Next request" (amber) when the session it goes
+// to needs you, "Next done" (neutral) when only done or error sessions are
+// left to visit, and the disabled "Next" with "Nothing needs you" as before.
+describe("nextButton (look slice 11)", () => {
+  const ask = agent("ask", { agentStatus: "blocked", name: "api" });
+  const err = agent("err", { agentStatus: "idle", attention: att("error", 3), name: "web" });
+  const done = agent("done", { agentStatus: "idle", attention: att("done", 4), name: "docs" });
+  const work = agent("work", { agentStatus: "working" });
+  const getTitle = (s) => s.name || s.id;
+
+  test('"Next request" when the session it goes to needs you', () => {
+    const model = nextButton([work, done, err, ask], {}, { getTitle });
+    expect(model.target?.id).toBe("ask");
+    expect(model.kind).toBe("request");
+    expect(model.label).toBe("Next request");
+    expect(model.title).toBe("Go to api (needs you)");
+    expect(model.ariaLabel).toBe("Next request: Go to api (needs you)");
+  });
+
+  test('"Next done" when only an error or a done session is left', () => {
+    const toError = nextButton([work, done, err], {}, { getTitle });
+    expect(toError.target?.id).toBe("err");
+    expect(toError.kind).toBe("done");
+    expect(toError.label).toBe("Next done");
+    expect(toError.title).toBe("Go to web (error)");
+    expect(toError.ariaLabel).toBe("Next done: Go to web (error)");
+    const toDone = nextButton([work, done, err], { err: 3 }, { getTitle });
+    expect(toDone.target?.id).toBe("done");
+    expect(toDone.kind).toBe("done");
+    expect(toDone.label).toBe("Next done");
+    expect(toDone.title).toBe("Go to docs (done)");
+  });
+
+  test('the session in view that needs you is skipped, so Next says "Next done"', () => {
+    const model = nextButton([ask, done], {}, { getTitle, activeVisibleId: "ask" });
+    expect(model.target?.id).toBe("done");
+    expect(model.kind).toBe("done");
+    expect(model.label).toBe("Next done");
+  });
+
+  test('disabled "Next" with "Nothing needs you" when nothing is left, as before', () => {
+    for (const sessions of [[work], [], [ask]]) {
+      const model = nextButton(sessions, {}, { getTitle, activeVisibleId: "ask" });
+      expect(model).toEqual({
+        target: null,
+        kind: "",
+        label: "Next",
+        title: "Nothing needs you",
+        ariaLabel: "Next agent: Nothing needs you",
+      });
+    }
+  });
+
+  test("renderAgentListHtml writes the label and its kind on the button", () => {
+    const button = (html) => /<button[^>]*data-agents-next[^>]*>[^<]*<\/button>/.exec(html)?.[0] || "";
+    const request = button(renderAgentListHtml([work, done, ask], {}, { getTitle }));
+    expect(request).toContain('data-next-kind="request"');
+    expect(request).toContain(">Next request</button>");
+    expect(request).toContain('aria-label="Next request: Go to api (needs you)"');
+    expect(request).toContain('title="Go to api (needs you)"');
+    const toDone = button(renderAgentListHtml([work, done], {}, { getTitle }));
+    expect(toDone).toContain('data-next-kind="done"');
+    expect(toDone).toContain(">Next done</button>");
+    const none = button(renderAgentListHtml([work], {}, { getTitle }));
+    expect(none).toContain("data-agents-next disabled");
+    expect(none).not.toContain("data-next-kind");
+    expect(none).toContain(">Next</button>");
+    expect(none).toContain('aria-label="Next agent: Nothing needs you"');
+  });
+
+  test("the Sessions sheet's Next takes the same label, kind and names from nextButton", () => {
+    const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+    const start = app.indexOf('const bar = document.getElementById("sessions-agents-bar");');
+    expect(start).toBeGreaterThan(-1);
+    const block = app.slice(start, app.indexOf("\n  }\n", start));
+    expect(block).toContain("overview.nextButton(");
+    expect(block).toContain("nextBtn.dataset.nextKind = model.kind");
+    expect(block).toContain("nextBtn.textContent = model.label");
+    expect(block).toContain('nextBtn.setAttribute("aria-label", model.ariaLabel)');
   });
 });

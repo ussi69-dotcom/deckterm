@@ -43,8 +43,20 @@ test.describe("Keyboard access to files, editors, and commands", () => {
     await folder.focus();
     await page.keyboard.press("Enter");
     await expect(explorer.locator(".breadcrumb")).toContainText("child");
-    const rootCrumb = explorer.locator(".file-breadcrumb-button").first();
-    await rootCrumb.focus();
+    // The crumbs start at the allowed root that holds the folder, so the first
+    // crumb is no longer this workspace's folder: name the folder itself.
+    const crumbs = explorer.getByRole("navigation", {
+      name: "Current folder",
+      exact: true,
+    });
+    await expect(
+      crumbs.locator(".file-breadcrumb-button").first(),
+    ).not.toHaveText(path.basename(directory));
+    const workspaceCrumb = crumbs.getByRole("button", {
+      name: `Open folder ${path.basename(directory)}`,
+      exact: true,
+    });
+    await workspaceCrumb.focus();
     await page.keyboard.press("Enter");
     const alpha = explorer.getByRole("button", {
       name: "Open file alpha.txt",

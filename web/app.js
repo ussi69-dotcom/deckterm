@@ -1188,6 +1188,36 @@ class ReconnectingWebSocket {
     this.connect();
   }
 
+  // "now", "again" or "none": what reconnectNow() does for this socket
+  // (reconnect-classify.js, reconnectNowDecision).
+  reconnectNowDecision() {
+    return (
+      window.ReconnectClassify?.reconnectNowDecision?.({
+        closedOnPurpose: this.intentionallyClosed,
+        behavior: this.callbacks.getReconnectBehavior?.() || "auto",
+        socketClosed: !this.ws || this.ws.readyState === WebSocket.CLOSED,
+        waitingForTry: this.reconnectTimer !== null,
+        retryCount: this.retryCount,
+        maxRetries: this.maxRetries,
+      }) || "none"
+    );
+  }
+
+  // Every try of the last series failed ("Connection lost").
+  hasGivenUp() {
+    return this.reconnectNowDecision() === "again";
+  }
+
+  // The browser is online again, or the page is visible again: a socket
+  // that waits for its next try tries now, one that has given up starts a
+  // new series. A socket closed on purpose stays closed.
+  reconnectNow() {
+    const decision = this.reconnectNowDecision();
+    if (decision === "now") this.connect();
+    else if (decision === "again") this.retry();
+    return decision;
+  }
+
   applyReconnectBehavior(behavior) {
     this.reconnectGeneration += 1;
     clearTimeout(this.reconnectTimer);
@@ -2559,6 +2589,27 @@ class ExtraKeysManager {
 
     this.quickRepliesEl = document.getElementById("quick-replies");
     this.renderQuickReplies();
+    this.needsYouEl = document.getElementById("needs-you-card");
+    this.needsYouKey = "";
+    this.needsYouBusy = false;
+    // Which question the person folded to its title (the card covers the
+    // bottom of the terminal), and the fold while the on-screen keyboard is
+    // open: needs-you-card.js planNeedsYouFold decides. A new question shows
+    // unfolded again.
+    this.needsYouFold = null;
+    // A tap on the head must not take focus from the terminal: on a phone
+    // that closes the on-screen keyboard the person is typing with.
+    this.needsYouEl?.addEventListener("mousedown", (e) => {
+      if (e.target?.closest?.("button[data-toggle]")) e.preventDefault();
+    });
+    this.needsYouEl?.addEventListener("click", (e) => {
+      if (e.target?.closest?.("button[data-toggle]")) {
+        this.toggleNeedsYouFolded();
+        return;
+      }
+      const button = e.target?.closest?.("button[data-choice]");
+      if (button) void this.answerNeedsYou(button.getAttribute("data-choice"));
+    });
     this.setupRowOverflowFade();
 
     // Setup toggle button handler
@@ -2797,7 +2848,15 @@ class ExtraKeysManager {
         chip.dataset.replyId = reply.id;
         chip.setAttribute("role", "button");
         chip.setAttribute("aria-label", reply.ariaLabel);
-        chip.textContent = reply.label;
+        // A menu number is drawn as a key (look slice 11); the chip's text
+        // and name stay the same.
+        if (/^[0-9]$/.test(reply.label)) {
+          const key = document.createElement("kbd");
+          key.textContent = reply.label;
+          chip.append(key);
+        } else {
+          chip.textContent = reply.label;
+        }
         return chip;
       }),
     );
@@ -2822,10 +2881,111 @@ class ExtraKeysManager {
     root.dataset.state = helpers.getQuickReplyState({
       agentState: active?.agentState ?? null,
     });
+    this.syncNeedsYouCard(active, visible);
     if (root.hidden === !visible) return;
     root.hidden = !visible;
     this.updateRowOverflowFade(root);
     if (relayout) this.tm?.handleViewportResize?.();
+  }
+
+  // The "needs you" card above the chips: the agent's question with one
+  // button per choice, only where the chips show and only while the agent
+  // waits (needs-you-card.js decides). It floats over the terminal (see
+  // .needs-you-anchor in styles.css), so showing or hiding it needs no
+  // layout pass and never resizes the terminal.
+  syncNeedsYouCard(active, chipsVisible) {
+    const el = this.needsYouEl;
+    const helpers = window.NeedsYouCard;
+    if (!el || !helpers) return;
+    const card = helpers.normalizeNeedsYouCard(active?.needsYou ?? null);
+    const show = helpers.shouldShowNeedsYouCard({
+      chipsVisible,
+      agentStatus: active?.agentStatus ?? null,
+      card,
+      answeredFingerprint: active?.needsYouAnswered ?? null,
+    });
+    const question = show ? `${this.tm?.activeId}:${card.fingerprint}` : "";
+    // While the on-screen keyboard is open the card shows folded to its head.
+    const fold = helpers.planNeedsYouFold(this.needsYouFold, {
+      question,
+      keyboardOpen: document.body.classList.contains("virtual-keyboard-open"),
+    });
+    this.needsYouFold = fold.state;
+    const collapsed = show && fold.collapsed;
+    const key = question + (collapsed ? ":folded" : "");
+    if (key !== this.needsYouKey) {
+      this.needsYouKey = key;
+      el.dataset.busy = "false";
+      if (show) helpers.renderNeedsYouCard(document, el, card, { collapsed });
+      else el.replaceChildren();
+    }
+    el.hidden = !show;
+  }
+
+  // The card's head: fold the question now shown to its title, or unfold it.
+  toggleNeedsYouFolded() {
+    const helpers = window.NeedsYouCard;
+    const id = this.tm?.activeId;
+    const active = this.tm?.terminals?.get(id);
+    const card = helpers?.normalizeNeedsYouCard(active?.needsYou ?? null);
+    if (!card) return;
+    const question = `${id}:${card.fingerprint}`;
+    this.needsYouFold = helpers.planNeedsYouFold(this.needsYouFold, {
+      question,
+      keyboardOpen: document.body.classList.contains("virtual-keyboard-open"),
+      tap: true,
+    }).state;
+    this.syncQuickReplies({ relayout: false });
+  }
+
+  // A tap on the card: the server re-reads the screen and types the choice
+  // only if the question is still the one drawn (409 otherwise, explained
+  // in one sentence by access-denied.js).
+  async answerNeedsYou(choice) {
+    const helpers = window.NeedsYouCard;
+    const id = this.tm?.activeId;
+    const active = this.tm?.terminals?.get(id);
+    if (!helpers || !active || this.needsYouBusy) return;
+    const card = helpers.normalizeNeedsYouCard(active.needsYou ?? null);
+    const body = helpers.buildNeedsYouAnswerBody(card, choice);
+    if (!body) return;
+    this.needsYouBusy = true;
+    if (this.needsYouEl) this.needsYouEl.dataset.busy = "true";
+    let result;
+    try {
+      const response = await fetch(
+        `/api/terminals/${encodeURIComponent(id)}/needs-you`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        },
+      );
+      const payload = await response.json().catch(() => null);
+      result = helpers.planNeedsYouAnswerResult({
+        status: response.status,
+        payload,
+        describe: (p, status) =>
+          window.AccessDenied?.refusalText?.(p, { status }) ?? "",
+      });
+    } catch {
+      result = helpers.planNeedsYouAnswerResult({ status: 0, payload: null });
+    } finally {
+      this.needsYouBusy = false;
+    }
+    if (result.kind === "sent") {
+      active.needsYouAnswered = card.fingerprint;
+    } else {
+      window.ToastService?.show?.({
+        key: "needs-you-answer",
+        kind: "warning",
+        title: result.message,
+      });
+      if ("card" in result) active.needsYou = result.card;
+    }
+    // Draw again from scratch (a hidden card keeps no question).
+    this.needsYouKey = null;
+    this.syncQuickReplies();
   }
 
   setupRowOverflowFade() {
@@ -3981,11 +4141,8 @@ class GitManager {
     let selectedAt = rows.findIndex(
       (el) => el.dataset.path === this.state.selectedPath,
     );
-    if (selectedAt === -1 && rows.length > 0) {
-      selectedAt = Math.min(
-        Math.max(0, this.state.selectedIndex),
-        rows.length - 1,
-      );
+    if (selectedAt === -1 && rows.length > 0 && this.state.selectedIndex >= 0) {
+      selectedAt = Math.min(this.state.selectedIndex, rows.length - 1);
     }
     rows.forEach((el, i) => el.classList.toggle("selected", i === selectedAt));
 
@@ -4009,6 +4166,25 @@ class GitManager {
     if (path && this.fileRows().some((el) => el.dataset.path === path)) {
       this.showDiff(path);
     }
+  }
+
+  // After the file list is drawn anew (Git opened, a stage or an unstage),
+  // the row shown as selected gets its diff, on the side that has its
+  // changes (diffModeForSelection). Without this the panel showed a selected
+  // row with no diff, or the diff from before the stage.
+  showListedSelectionDiff() {
+    if (this.panel.classList.contains("hidden")) return;
+    if (this.state.rightView === "timeline" || !this.state.selectedPath) return;
+    const mode = diffModeForSelection(
+      this.state.diffMode || "working",
+      this.state.files,
+      this.state.selectedPath,
+    );
+    if (mode !== this.state.diffMode) {
+      this.state.diffMode = mode;
+      this.updateDiffModeUI();
+    }
+    this.showSelectedDiff();
   }
 
   switchPanel() {
@@ -4161,8 +4337,12 @@ class GitManager {
       "~";
     this.currentCwd = this.state.cwd; // Keep backward compatibility
     this.panel.classList.remove("hidden");
-    this.state.selectedIndex = 0;
+    // Git opens with no row marked as selected (index -1) until the person
+    // picks one, as the diff area then reads "Diff" with nothing in it. A row
+    // still selected from before keeps its mark and gets its diff.
+    this.state.selectedIndex = -1;
     await this.refresh();
+    this.showListedSelectionDiff();
   }
 
   hide() {
@@ -4547,10 +4727,11 @@ class GitManager {
     }
 
     // Keep the selection when its file is still listed; otherwise fall back
-    // to the first rendered row (highlightSelectedFile picks it by index).
+    // to the first rendered row (highlightSelectedFile picks it by index),
+    // unless no row was selected since Git opened (index -1).
     if (!this.findFile(this.state.selectedPath)) {
       this.state.selectedPath = null;
-      this.state.selectedIndex = 0;
+      this.state.selectedIndex = Math.min(this.state.selectedIndex, 0);
     }
     this.highlightSelectedFile();
 
@@ -4841,6 +5022,7 @@ class GitManager {
         return;
       }
       await this.refresh();
+      this.showListedSelectionDiff();
     } catch (err) {
       console.error("Stage paths error:", err);
     }
@@ -5452,6 +5634,7 @@ class GitManager {
 
       // Refresh file list
       await this.refresh();
+      this.showListedSelectionDiff();
     } catch (err) {
       console.error("Toggle stage error:", err);
     }
@@ -6503,6 +6686,7 @@ class TerminalManager {
     }
     this.setupLayoutEditor();
     this.setupDesktopTabOverflowScroll();
+    this.setupActiveTabReveal();
     this.syncToolbarOverlayOffset();
 
     // Help modal
@@ -6587,6 +6771,8 @@ class TerminalManager {
       this.fileExplorer.onRequestClose = () => this.closeFileExplorer();
       this.fileExplorer.getDefaultOpener = () =>
         document.getElementById("mobile-files-btn");
+      // The breadcrumb starts at the allowed root that holds the folder.
+      this.fileExplorer.getAllowedRoots = () => this.allowedRoots || null;
     }
     if (this.fileExplorer && window.FileEditorModule) {
       this.fileEditor = new window.FileEditorModule.FileEditor();
@@ -6606,6 +6792,7 @@ class TerminalManager {
     // Mobile swipe support
     this.setupMobileSwipe();
     this.setupTerminalRenderRecovery();
+    this.setupReconnectOnReturn();
     this.startTelemetryRefreshLoop();
     document.addEventListener("visibilitychange", () => {
       // Coming back to the page clears the active session's attention.
@@ -8075,6 +8262,75 @@ class TerminalManager {
       if (decrease) decrease.disabled = this.fontSize <= 8;
       if (increase) increase.disabled = this.fontSize >= 32;
     });
+  }
+
+  // The tab strip follows the active tab. Where the strip scrolls sideways (a
+  // phone shows about one tab; a narrow desktop strip scrolls once two rows
+  // are full) a switch, a new terminal or a closed one could leave the active
+  // tab out of view, and so could the strip getting narrower (on a phone the
+  // agents chip takes room from it the moment an agent needs you). The strip
+  // moves only as far as needed, and only then: a person who scrolled the
+  // strip to look at other tabs is left alone until the next switch or until
+  // a tab is added or removed.
+  //
+  // Where the strip should be scrolled to for the active tab to be in view,
+  // or null when it is in view (or nothing scrolls).
+  activeTabScrollTarget() {
+    const tabs = this.tabs;
+    const tab = tabs?.querySelector(".tab.active");
+    if (!tabs || !tab) return null;
+    if (tabs.scrollWidth <= tabs.clientWidth + 1) return null;
+    const stripBox = tabs.getBoundingClientRect();
+    const tabBox = tab.getBoundingClientRect();
+    const next = this.navigationSurface.getTabStripScrollLeft?.({
+      scrollLeft: tabs.scrollLeft,
+      viewWidth: tabs.clientWidth,
+      contentWidth: tabs.scrollWidth,
+      tabStart:
+        tabBox.left - stripBox.left - tabs.clientLeft + tabs.scrollLeft,
+      tabWidth: tabBox.width,
+    });
+    return Number.isFinite(next) && Math.abs(next - tabs.scrollLeft) >= 1
+      ? next
+      : null;
+  }
+
+  revealActiveTab() {
+    const next = this.activeTabScrollTarget();
+    if (next !== null) this.tabs.scrollLeft = next;
+    this.activeTabInView = true;
+  }
+
+  // Once per frame, after the layout of a new or removed tab has settled.
+  scheduleRevealActiveTab() {
+    if (this.revealActiveTabFrame) return;
+    this.revealActiveTabFrame = requestAnimationFrame(() => {
+      this.revealActiveTabFrame = 0;
+      this.revealActiveTab();
+    });
+  }
+
+  setupActiveTabReveal() {
+    if (!this.tabs || typeof MutationObserver === "undefined") return;
+    new MutationObserver(() => this.scheduleRevealActiveTab()).observe(
+      this.tabs,
+      { childList: true },
+    );
+    // Every move of the strip (the person's, or the reveal's own) notes
+    // whether the active tab is still in view.
+    this.tabs.addEventListener(
+      "scroll",
+      () => {
+        this.activeTabInView = this.activeTabScrollTarget() === null;
+      },
+      { passive: true },
+    );
+    // A strip that changes its width keeps the active tab in view, unless
+    // the person had scrolled it away.
+    if (typeof ResizeObserver === "undefined") return;
+    new ResizeObserver(() => {
+      if (this.activeTabInView !== false) this.scheduleRevealActiveTab();
+    }).observe(this.tabs);
   }
 
   setupDesktopTabOverflowScroll() {
@@ -11078,7 +11334,10 @@ class TerminalManager {
 
     this.toolsSheet
       .querySelector("#tools-sheet-edit-layout")
-      ?.addEventListener("click", () => this.openLayoutEditor());
+      ?.addEventListener("click", () =>
+        // Opens on the tab of the device in use (Mobile on a phone).
+        this.openLayoutEditor(this.getActiveChromeMode()),
+      );
 
     this.toolsSheet
       .querySelector("#layout-editor-mode-desktop")
@@ -13168,6 +13427,14 @@ class TerminalManager {
             // Before the runtime state, so the tab badge dot uses this poll's
             // screen status, not the previous one.
             terminal.agentStatus = next.agentStatus ?? null;
+            // The "needs you" card (needs-you-card.js) and the question this
+            // page already answered, kept only while the agent still waits.
+            terminal.needsYou = next.needsYou ?? null;
+            terminal.needsYouAnswered =
+              window.NeedsYouCard?.keepAnsweredFingerprint?.(
+                terminal.needsYouAnswered,
+                terminal.agentStatus,
+              ) ?? null;
             this.applyTerminalRuntimeState(
               id,
               {
@@ -13309,6 +13576,9 @@ class TerminalManager {
     const agentName = agentTerminal?.agentName || null;
     const agentState = agentTerminal?.agentState || null;
     const agentStatus = agentTerminal?.agentStatus || null;
+    const agentRunning = Boolean(
+      agentTerminal?.running ?? agentTerminal?.busy,
+    );
     const agentWorking = TerminalColors.isAgentWorking
       ? TerminalColors.isAgentWorking({ agentStatus, agentState })
       : ["thinking", "responding"].includes(String(agentState || ""));
@@ -13373,6 +13643,7 @@ class TerminalManager {
       agentName,
       agentState,
       agentStatus,
+      agentRunning,
       agentWorking,
       recentTools,
       ports,
@@ -13455,20 +13726,22 @@ class TerminalManager {
     tab.dataset.ports = snapshot.ports.join(",");
     tab.dataset.isWorktree = snapshot.isWorktree ? "true" : "false";
     tab.dataset.exitStatus = snapshot.exitStatus || "";
-    tab.title = this.composeWorkspaceTooltip(snapshot);
-
-    const attentionDot = tab.querySelector(".tab-attention");
     tab.dataset.attention = snapshot.attentionKind || "";
-    if (attentionDot) {
-      attentionDot.hidden = !snapshot.attentionKind;
-      attentionDot.dataset.kind = snapshot.attentionKind || "";
-      attentionDot.setAttribute(
-        "aria-label",
-        snapshot.attentionKind
-          ? ATTENTION_KIND_LABELS[snapshot.attentionKind] || "Attention"
-          : "",
-      );
-    }
+
+    // The tab's one state (look slice 10). The connection part is kept by
+    // applyWorkspaceConnectionState, which applies the state again.
+    const stateSignals = this.getWorkspaceTabSignals(tab);
+    Object.assign(stateSignals, {
+      agentName: snapshot.agentName,
+      agentStatus: snapshot.agentStatus,
+      agentState: snapshot.agentState,
+      running: snapshot.agentRunning,
+      attention: snapshot.attentionKind,
+      exitStatus: snapshot.exitStatus,
+      tooltip: this.composeWorkspaceTooltip(snapshot),
+    });
+    this.applyWorkspaceTabState(tab);
+
     const progressEl = tab.querySelector(".tab-progress");
     const progress = snapshot.progress;
     tab.dataset.progress = progress ? progress.state : "";
@@ -13851,6 +14124,44 @@ class TerminalManager {
     }
   }
 
+  // What decides a tab's state, kept per tab element: the signals of its
+  // last snapshot and its connection (see applyWorkspaceTabState).
+  getWorkspaceTabSignals(tab) {
+    if (!this.workspaceTabSignals) this.workspaceTabSignals = new WeakMap();
+    let signals = this.workspaceTabSignals.get(tab);
+    if (!signals) {
+      signals = {};
+      this.workspaceTabSignals.set(tab, signals);
+    }
+    return signals;
+  }
+
+  // One state per tab (look slice 10, design section 3.1): Offline, Needs
+  // you, Error, Done, Working or Idle, from TerminalColors.tabState. The tab
+  // carries it as data-state; its .tab-attention element (once the 8 px
+  // attention dot) is the 12 px state shape, drawn by the .state-shape rules,
+  // with the state's name as its accessible name, and the tab's tooltip says
+  // it too. A plain shell with nothing to report shows no shape.
+  applyWorkspaceTabState(tab) {
+    const { tooltip = "", ...signals } = this.getWorkspaceTabSignals(tab);
+    const state = TerminalColors.tabState?.(signals) ?? null;
+    const label = state
+      ? window.AgentOverview?.STATE_LABELS?.[state] || state
+      : "";
+    tab.dataset.state = state || "";
+    if (tooltip) tab.title = label ? `${tooltip}\nState: ${label}` : tooltip;
+    const shape = tab.querySelector(".tab-attention");
+    if (!shape) return;
+    shape.hidden = !state;
+    for (const name of Array.from(shape.classList)) {
+      if (name.startsWith("state-") && name !== "state-shape") {
+        shape.classList.remove(name);
+      }
+    }
+    if (state) shape.classList.add(`state-${state}`);
+    shape.setAttribute("aria-label", label);
+  }
+
   getWorkspaceAttention(terminals = []) {
     const signals = window.TaskSignals;
     const unseen = terminals.filter((terminal) =>
@@ -13955,6 +14266,10 @@ class TerminalManager {
       "reconnecting",
       !hasDisconnectedPane && hasReconnectingPane,
     );
+    // A lost connection is the tab's Offline state (look slice 10).
+    this.getWorkspaceTabSignals(tab).connection =
+      TerminalColors.workspaceConnection?.(normalizedStatuses) ?? null;
+    this.applyWorkspaceTabState(tab);
   }
 
   parseOsc7Cwd(data) {
@@ -14954,8 +15269,6 @@ class TerminalManager {
     }
 
     const counts = overview.summaryCounts(sessions, seen, opts);
-    const next = overview.nextTarget(sessions, seen, opts);
-
     const chip = this.agentsSummaryChip;
     if (chip) {
       const showChip =
@@ -14985,15 +15298,19 @@ class TerminalManager {
       if (summary) summary.textContent = overview.summaryText(counts).text;
       const nextBtn = document.getElementById("sessions-next-agent");
       if (nextBtn) {
-        nextBtn.disabled = !next;
-        const label = next
-          ? `Go to ${listOptions.getTitle(next)}`
-          : "Nothing needs you";
-        nextBtn.title = label;
-        nextBtn.setAttribute(
-          "aria-label",
-          next ? `Next agent: ${label}` : `Next agent: ${label}`,
-        );
+        // The same words as the Agents panel's Next (look slice 11): "Next
+        // request" (amber) or "Next done" (neutral), disabled "Next" when
+        // nothing is left to visit.
+        const model = overview.nextButton(sessions, seen, {
+          ...opts,
+          getTitle: listOptions.getTitle,
+        });
+        nextBtn.disabled = !model.target;
+        if (model.kind) nextBtn.dataset.nextKind = model.kind;
+        else delete nextBtn.dataset.nextKind;
+        if (nextBtn.textContent !== model.label) nextBtn.textContent = model.label;
+        nextBtn.title = model.title;
+        nextBtn.setAttribute("aria-label", model.ariaLabel);
       }
     }
   }
@@ -16268,6 +16585,10 @@ class TerminalManager {
       win?.setTitle(path);
     } else {
       this.releaseSurfaceWindowContent("editor", modal);
+      // As sheets (phones), the Files sheet sits above the editor, so a file
+      // opened from it would open out of sight: close Files, the editor is
+      // then in view.
+      if (this.getRightSurface() === "files") this.closeFileExplorer();
     }
   }
 
@@ -16309,6 +16630,8 @@ class TerminalManager {
       }
     }
 
+    // The breadcrumb needs the allowed roots (cached after the first time).
+    await this.ensureAllowedRoots();
     const targetPath = this.fileExplorer.openForWorkspace(workspaceId, cwd);
     this.rightSurface = "files";
 
@@ -18382,6 +18705,34 @@ class TerminalManager {
 
   retryConnection(id) {
     this.terminals.get(id)?.ws?.retry();
+    // One Retry for all: every other terminal that has given up tries again
+    // too, so a phone back from a network drop needs one tap, not one per
+    // terminal.
+    for (const [otherId, t] of this.terminals) {
+      if (otherId === id || t.disposed) continue;
+      if (t.ws?.hasGivenUp?.()) t.ws.retry();
+    }
+  }
+
+  // When the browser reports it is online again, or the page becomes
+  // visible again, every terminal that waits for its next try, or has given
+  // up, tries again at once instead of waiting out its backoff or showing
+  // "Connection lost" for good.
+  setupReconnectOnReturn() {
+    window.addEventListener("online", () => this.reconnectWaitingTerminals());
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        this.reconnectWaitingTerminals();
+      }
+    });
+  }
+
+  reconnectWaitingTerminals() {
+    // Still offline: the "online" event comes later and tries then.
+    if (navigator.onLine === false) return;
+    for (const t of this.terminals.values()) {
+      if (!t.disposed) t.ws?.reconnectNow?.();
+    }
   }
 
   // Notice when input typed during a connect/reconnect could not be delivered
@@ -19111,7 +19462,7 @@ class TerminalManager {
         <span class="tab-signal-badge" hidden aria-hidden="true"></span>
       </span>
       <button class="tab-close" title="Close workspace" aria-label="Close workspace">&times;</button>
-      <span class="tab-attention" role="img" hidden></span>
+      <span class="tab-attention state-shape" role="img" hidden></span>
       <span class="tab-progress" hidden aria-hidden="true"></span>
     `;
     // textContent: a cwd basename is user data, never markup.
@@ -19545,6 +19896,7 @@ class TerminalManager {
       tab.classList.toggle("active", isActive);
       tab.setAttribute("aria-selected", isActive ? "true" : "false");
     });
+    this.scheduleRevealActiveTab();
     if (this.markAttentionSeen(id)) this.updateTabGroups();
 
     this.updateConnectionStatus(this.getTerminalConnectionStatus(t));
@@ -19842,8 +20194,15 @@ class TerminalManager {
     });
     const state = indicator?.state || this.normalizeConnectionStatus(status);
     const label = indicator?.label || this.getConnectionStatusLabel(state);
-    this.connectionStatus.className = "status-dot " + state;
+    // Connected is a muted dot; a lost connection is the Offline state shape
+    // (look slice 10, design 3.4 item 8). The dot's glyph stays as text.
+    const offline = ["connecting", "reconnecting", "disconnected"].includes(
+      state,
+    );
+    this.connectionStatus.className =
+      "status-dot " + state + (offline ? " state-shape state-offline" : "");
     this.connectionStatus.title = label;
+    this.connectionStatus.setAttribute("aria-label", label);
   }
 
   changeFontSize(delta) {
@@ -20201,6 +20560,13 @@ class TerminalManager {
     const active = this.terminals.get(this.activeId);
     if (active)
       setTimeout(() => {
+        // On a phone a tile's size is set in pixels from the container, so
+        // it keeps its old size when fullscreen grows or shrinks the
+        // container. Size the tiles again first, as a terminal switch does;
+        // the fit below then measures the new size and tells the server.
+        this.tileManager?.normalizeWorkspaceTiles(
+          this.tileManager.activeWorkspaceId,
+        );
         this.fitTerminalState(active);
         this.syncTerminalSize(this.activeId);
       }, 100);

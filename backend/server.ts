@@ -236,6 +236,18 @@ import {
 } from "./telemetry";
 import { evaluate as evaluateAgentScreen } from "./agent-screen-rules";
 import {
+  extractNeedsYouCard,
+  needsYouPayload,
+  needsYouRule,
+  type NeedsYouCard,
+} from "./needs-you-card";
+import {
+  answerNeedsYou,
+  createNeedsYouAnswerState,
+  parseNeedsYouAnswer,
+  type NeedsYouAnswerState,
+} from "./needs-you-answer";
+import {
   AGENT_SCREEN_CONCURRENCY,
   agentScreenEvaluationDue,
   createBoundedScheduler,
@@ -326,7 +338,10 @@ import type {
   TerminalBackend,
   TerminalBackendAttachResult,
 } from "./services/terminal-backend";
-import { formatTmuxCaptureForTerminal } from "./services/terminal-replay";
+import {
+  clientModeRestoreFor,
+  formatTmuxCaptureForTerminal,
+} from "./services/terminal-replay";
 import {
   isReadOnlyAllowedMessageType,
   isScrollControlMessageType,
@@ -699,6 +714,11 @@ type Terminal = {
   agentScreenDirty: boolean;
   agentStatusBusy: boolean;
   agentStatusRecheckTimer: ReturnType<typeof setTimeout> | null;
+  // The "needs you" card (needs-you-card.ts) read from the latest evaluated
+  // capture; shown only while the status is blocked. Untrusted screen text.
+  needsYouCard?: NeedsYouCard | null;
+  // One answer at a time per terminal, none twice for the same question.
+  needsYouAnswer?: NeedsYouAnswerState;
   tmuxPipeRead?: Promise<string>;
   shellIntegrationCarry: string;
   lastTmuxCapture: string;
@@ -9136,6 +9156,23 @@ async function sendTmuxPaneCapture(
   return true;
 }
 
+// Tells a page's terminal which modes are on (services/terminal-replay.ts
+// has the why): for a tmux-backed terminal bracketed paste, which tmux turned
+// on for its own client before this page existed. Sent when a page first
+// connects and after every replay, so a pasted text arrives between the paste
+// markers instead of as typed keys.
+function sendClientModeRestore(ws: ServerWebSocket<WsData>, term: Terminal) {
+  const restore = clientModeRestoreFor({
+    tmuxBacked: Boolean(TMUX_BACKEND && term.sessionName),
+  });
+  if (!restore || ws.readyState !== 1) return;
+  try {
+    ws.send(restore);
+  } catch {
+    // The socket closed meanwhile; its reconnect sends it again.
+  }
+}
+
 function replayScrollbackFallback(
   ws: ServerWebSocket<WsData>,
   term: Terminal,
@@ -9209,6 +9246,7 @@ async function completeTmuxReconnectReplay(
     } else {
       replayScrollbackFallback(ws, term, terminalId);
     }
+    sendClientModeRestore(ws, term);
 
     sendReconnectLifecycle(ws, "replay-complete", {
       requiresRedraw: false,
@@ -9216,6 +9254,7 @@ async function completeTmuxReconnectReplay(
   } catch (err) {
     logFailure("reconnect", `tmux replay failed for ${terminalId}, falling back to in-memory buffer`, err);
     replayScrollbackFallback(ws, term, terminalId);
+    sendClientModeRestore(ws, term);
     sendReconnectLifecycle(ws, "replay-complete", {
       requiresRedraw: false,
     });
@@ -9457,6 +9496,11 @@ const agentScreenDeps: AgentScreenDeps<Terminal> = {
   evaluate: (agent, input) => evaluateAgentScreen(agent, input),
   applyEffects: (term, effects) => runAgentStatusEffects(term, effects),
   rulesBroken: () => agentScreenRulesBroken,
+  readCard: (term, screen, result) =>
+    extractNeedsYouCard({
+      ...needsYouContext(term, result),
+      screen,
+    }),
   onRulesBroken: (err) => {
     // A broken vendored manifest must not spam every tick; agentStatus
     // stays null and everything falls back to today's behaviour.
@@ -9464,6 +9508,94 @@ const agentScreenDeps: AgentScreenDeps<Terminal> = {
     console.error("[agent-status] screen rules failed to load:", err);
   },
 };
+
+/**
+ * What the "needs you" card reader needs besides the screen: the agent, the
+ * committed status, the rule that read this screen as blocked (or the
+ * record's, only when the status came from the agent's own report), the
+ * reported kind and the pane width.
+ */
+function needsYouContext(
+  term: Terminal,
+  result: { state: string; ruleId: string },
+) {
+  const record = term.agentStatusRecord;
+  const current = record.agentName !== null && record.agentName === term.agentName;
+  return {
+    agent: term.agentName,
+    status: current ? record.status : null,
+    rule: needsYouRule(result, record.rule),
+    reportedKind: record.reportedKind,
+    cols: term.cols,
+  };
+}
+
+/**
+ * The card a row of GET /api/terminals carries: only to someone who may see
+ * this terminal's screen (the attach check, without an audit row: it is
+ * asked on every poll), only while the agent waits.
+ */
+function terminalNeedsYou(
+  state: FoundationState,
+  term: Terminal,
+  viewerId: string,
+): NeedsYouCard | null {
+  const card = term.needsYouCard;
+  const record = term.agentStatusRecord;
+  if (!card || record.agentName !== term.agentName) return null;
+  if (record.status !== "blocked") return null;
+  return needsYouPayload({
+    card,
+    agentName: term.agentName,
+    status: record.status,
+    mayViewScreen: mayViewTerminalScreen(state, term, viewerId),
+  });
+}
+
+/**
+ * Whether this person may see the terminal's screen: the attach check,
+ * without an audit row. A card is screen text, so every place that hands one
+ * out asks this (the terminal list, and a refused answer's "the card now on
+ * screen"): the right to type alone does not show the screen.
+ */
+function mayViewTerminalScreen(
+  state: FoundationState,
+  term: Terminal,
+  viewerId: string,
+): boolean {
+  return isFoundationLegacyBypassEnabled()
+    ? term.ownerId === viewerId
+    : authorizeTerminalAttach(state.db, {
+        actorUserId: viewerId,
+        terminalId: term.id,
+      }).allow;
+}
+
+/**
+ * Input that did not come over the terminal's socket (the "needs you"
+ * card's answer): the same steps as the socket's input branch, then the same
+ * write path, which under per-user isolation is the person's own account.
+ */
+function deliverTerminalInput(term: Terminal, data: string, scroll: boolean) {
+  term.lastActivityAt = Date.now();
+  if (term.agentName && hasVisibleUserInput(data)) {
+    term.agentHasUserPrompt = true;
+    clearAgentRespondingTimer(term);
+    if (term.agentState !== "thinking") {
+      term.agentState = "thinking";
+      broadcastTerminalState(term);
+    }
+  }
+  writeTerminalInput(term, data, scroll);
+}
+
+// Answers to "needs you" cards: per person, a few taps a second at most.
+const NEEDS_YOU_ANSWER_WINDOW_MS = 10_000;
+const needsYouAnswerLimiter = createTerminalRateLimiter({
+  windowMs: NEEDS_YOU_ANSWER_WINDOW_MS,
+  perUserMax: 10,
+  globalMax: 200,
+});
 
 const agentScreenScheduler = createBoundedScheduler<Terminal>({
   concurrency: AGENT_SCREEN_CONCURRENCY,
@@ -14043,6 +14175,7 @@ export function createWebApp(
           return {
             ...(stale ? { stale: true } : {}),
             ...serializeTerminal(restoredTerm, requestingClientId),
+            needsYou: terminalNeedsYou(state, restoredTerm, ownerId),
             ...(await getTerminalTelemetry(
               restoredTerm,
               backendMode,
@@ -14111,6 +14244,7 @@ export function createWebApp(
           return {
             ...(stale ? { stale: true } : {}),
             ...serializeTerminal(t, requestingClientId),
+            needsYou: terminalNeedsYou(state, t, ownerId),
             ...(await getTerminalTelemetry(
               t,
               backendMode,
@@ -14759,6 +14893,144 @@ export function createWebApp(
     term.proc.kill();
     term.terminal.close();
     return c.json({ ok: true });
+  });
+
+  // The answer to a "needs you" card (design
+  // docs/plans/2026-12-12-needs-you-card-design.md, section 5). Authorised
+  // exactly like typing into the terminal (terminal.write, with its audit
+  // row), rate limited, and answered only after a fresh capture shows the
+  // same question the page drew (needs-you-answer.ts). Writes the bytes of
+  // one choice, or Esc, and nothing else.
+  app.post("/api/terminals/:id/needs-you", async (c) => {
+    const actor = getCurrentActor(c);
+    const id = c.req.param("id");
+    const term = terminals.get(id);
+    if (!term) return c.json({ error: "Terminal not found" }, 404);
+    if (
+      crossesE2ERunNamespaceForRequest({
+        actorId: actor.id,
+        resourceOwnerId: term.ownerId,
+        requestUrl: c.req.url,
+        env: process.env,
+      })
+    ) {
+      return c.json({ error: "Terminal not found" }, 404);
+    }
+    const access = await requireTerminalSessionAccess({
+      actor,
+      term,
+      capability: "terminal.write",
+    });
+    if (!access.ok) {
+      return c.json(
+        foundationGateJson({
+          ...access,
+          capability: "terminal.write",
+          resourceType: "terminal",
+          resourceId: id,
+        }),
+        access.status,
+      );
+    }
+    const state = await getFoundationState();
+    const audit = (
+      decision: "allow" | "deny",
+      reason: string,
+      data: Record<string, unknown>,
+    ) =>
+      writeAuditEvent(state.db, {
+        actorUserId: access.ownerId,
+        action: "terminal.answer",
+        resourceType: "terminal",
+        resourceId: id,
+        decision,
+        reason,
+        data,
+      });
+    if (needsYouAnswerLimiter.canCreate(access.ownerId) !== "ok") {
+      audit("deny", "rate_limited", {});
+      return c.json(
+        {
+          error: "Too many answers",
+          message:
+            "You sent many answers in a few seconds. Wait a moment, then try again.",
+        },
+        429,
+      );
+    }
+    needsYouAnswerLimiter.record(access.ownerId);
+    const request = parseNeedsYouAnswer(await readJsonObjectBody(c.req));
+    if (!request) {
+      audit("deny", "invalid_answer", {});
+      return c.json(
+        { error: "Invalid answer", reason: "invalid_answer" },
+        400,
+      );
+    }
+    term.needsYouAnswer ??= createNeedsYouAnswerState();
+    const sessionName = term.sessionName;
+    const outcome = await answerNeedsYou(
+      request,
+      {
+        now: () => Date.now(),
+        // The same visible capture the screen rules take, through the
+        // terminal's own backend (the person's account under isolation).
+        capture: async () =>
+          sessionName && terminals.get(id) === term
+            ? (term.backend ?? terminalBackend).captureVisible(sessionName)
+            : null,
+        context: (screen) => {
+          const result =
+            term.agentName === "claude" || term.agentName === "codex"
+              ? evaluateAgentScreen(term.agentName, {
+                  screen,
+                  title: term.agentOscTitle,
+                  progress: term.agentOscProgress,
+                })
+              : { state: "unknown", ruleId: "" };
+          return needsYouContext(term, result);
+        },
+        write: (bytes) => deliverTerminalInput(term, bytes, true),
+        // This capture is newer than the one the last evaluation read: a
+        // question that is gone stops being sent with the terminal list.
+        seen: (card) => {
+          if (terminals.get(id) !== term) return;
+          const changed =
+            (card?.fingerprint ?? null) !==
+            (term.needsYouCard?.fingerprint ?? null);
+          term.needsYouCard = card;
+          // Other pages of this person still show the older card.
+          if (changed) agentsChangedCoalescer.notify(term.ownerId);
+        },
+      },
+      term.needsYouAnswer,
+    ).catch((err) => {
+      logFailure("needs-you", `answer failed for ${id}`, err);
+      return { status: 503 as const, reason: "screen_unreadable" as const, card: null };
+    });
+    audit(outcome.status === 200 ? "allow" : "deny", outcome.reason, {
+      choice: request.choice,
+      form: outcome.card?.form ?? null,
+    });
+    if (outcome.status === 200) {
+      return c.json({ ok: true, choice: request.choice });
+    }
+    const card = outcome.card
+      ? needsYouPayload({
+          card: outcome.card,
+          agentName: term.agentName,
+          status: "blocked",
+          mayViewScreen: mayViewTerminalScreen(state, term, access.ownerId),
+        })
+      : null;
+    return c.json(
+      {
+        error: "The answer was not sent",
+        reason: outcome.reason,
+        needsYou: card,
+      },
+      outcome.status,
+    );
   });
 
   // Resize terminal - now with proper PTY resize support via Bun.Terminal
@@ -19135,6 +19407,9 @@ async function startOwnedWebServer(
               void completeTmuxReconnectReplay(ws, terminalId, term, "timeout");
             }
           }, 750);
+        } else {
+          // A first page starts with every terminal mode off.
+          sendClientModeRestore(ws, term);
         }
 
         // Post-registration recheck (Fix 2+3(b)): fire-and-forget so open()

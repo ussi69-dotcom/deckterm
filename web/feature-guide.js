@@ -24,7 +24,7 @@
     agents:
       "Show or hide the Agents panel: every session by project, the ones that need you first",
     "next-agent":
-      "Jump to the next session that needs your answer or finished while you were away",
+      "Next request goes to a session that needs your answer; Next done to one that finished or failed unseen",
     "agents-chip":
       "Counts the sessions that need you (●), have an error (×), are done (✓) or are working (◐); tap for the list",
     files:
@@ -66,6 +66,8 @@
     search: "Find text in this terminal's scrollback; Enter jumps to the next match",
     "quick-replies":
       "On a phone, answer an agent's prompt with one tap: 1, 2, 3, Enter, Esc, Shift+Tab, Ctrl+C",
+    "needs-you-card":
+      "On a phone, an agent's question shows as a card: a tap on an answer sends that one key, Hide folds the card",
     "attention-dot":
       "A dot on a tab means an agent there finished, hit an error or needs your input",
     "agent-resume":
@@ -152,6 +154,7 @@
     { title: "Git", featureId: "git" },
     { title: "Search", featureId: "search" },
     { title: "Quick replies", featureId: "quick-replies" },
+    { title: "Needs-you card", featureId: "needs-you-card" },
     { title: "Attention dot", featureId: "attention-dot" },
     { title: "Resume", featureId: "agent-resume" },
     { title: "Copy from programs", featureId: "terminal-copy" },

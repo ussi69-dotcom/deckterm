@@ -22,6 +22,7 @@ import {
   syncAgentStatusAgent,
   type AgentStatusEffect,
 } from "./agent-status";
+import { extractNeedsYouCard } from "./needs-you-card";
 
 function fixtureScreen(file: string): string {
   const text = readFileSync(
@@ -412,5 +413,112 @@ describe("the pipe pump never waits on a capture", () => {
     expect(errors.length).toBe(1);
     expect(scheduler.isPending("t")).toBe(false);
     expect(scheduler.schedule("t")).toBe(true);
+  });
+});
+
+describe("the needs-you card is read from the evaluated capture", () => {
+  const PERMISSION = fixtureScreen("claude-2.1.346-blocked-bash-permission.txt");
+  const IDLE_346 = fixtureScreen("claude-2.1.346-idle-prompt.txt");
+
+  test("blocked: the card of that same screen; idle again: none", async () => {
+    const clock = { now: 1_000_000 };
+    const term = fakeTerm("card", clock.now);
+    const seen: string[] = [];
+    let screen = PERMISSION;
+    const base = deps(clock, async () => screen);
+    const withCard: AgentScreenDeps<FakeTerm> = {
+      ...base,
+      readCard: (t, captured, result) => {
+        seen.push(captured);
+        return extractNeedsYouCard({
+          agent: t.agentName,
+          status: t.agentStatusRecord.status,
+          rule: result.ruleId,
+          screen: captured,
+          cols: 120,
+        });
+      },
+    };
+    expect(await runAgentScreenEvaluation(term, withCard)).toBe("evaluated");
+    expect(term.agentStatusRecord.status).toBe("blocked");
+    expect(term.needsYouCard?.form).toBe("claude-permission");
+    expect(seen).toEqual([PERMISSION]);
+
+    screen = IDLE_346;
+    term.agentScreenDirty = true;
+    clock.now += 2_000;
+    expect(await runAgentScreenEvaluation(term, withCard)).toBe("evaluated");
+    expect(term.agentStatusRecord.status).toBe("idle");
+    expect(term.needsYouCard).toBeNull();
+  });
+
+  test("a failing card reader leaves no card and still evaluates", async () => {
+    const clock = { now: 1_000_000 };
+    const term = fakeTerm("card-throws", clock.now);
+    term.needsYouCard = null;
+    const throwing: AgentScreenDeps<FakeTerm> = {
+      ...deps(clock, async () => PERMISSION),
+      readCard: () => {
+        throw new Error("broken");
+      },
+    };
+    expect(await runAgentScreenEvaluation(term, throwing)).toBe("evaluated");
+    expect(term.agentStatusRecord.status).toBe("blocked");
+    expect(term.needsYouCard).toBeNull();
+  });
+
+  test("a failed capture keeps the card of the last evaluated screen", async () => {
+    const clock = { now: 1_000_000 };
+    const term = fakeTerm("card-kept", clock.now);
+    const card = { form: "claude-permission" } as never;
+    term.needsYouCard = card;
+    const failed: AgentScreenDeps<FakeTerm> = {
+      ...deps(clock, async () => null),
+      readCard: () => null,
+    };
+    term.agentScreenDirty = true;
+    expect(await runAgentScreenEvaluation(term, failed)).toBe("capture-failed");
+    expect(term.needsYouCard).toBe(card);
+  });
+
+  test("a new card under an unchanged status tells the pages; the same card does not", async () => {
+    const clock = { now: 1_000_000 };
+    const term = fakeTerm("card-nudge", clock.now);
+    let screen = PERMISSION;
+    const withCard: AgentScreenDeps<FakeTerm> = {
+      ...deps(clock, async () => screen),
+      readCard: (t, captured, result) =>
+        extractNeedsYouCard({
+          agent: t.agentName,
+          status: t.agentStatusRecord.status,
+          rule: result.ruleId,
+          screen: captured,
+          cols: 120,
+        }),
+    };
+    const nudges = () => term.effects.filter((effect) => effect.type === "nudge").length;
+    expect(await runAgentScreenEvaluation(term, withCard)).toBe("evaluated");
+    const first = term.needsYouCard?.fingerprint;
+    expect(first).toBeTruthy();
+
+    // The agent redraws its question (here: another command): the status
+    // stays blocked, the card is another one, and the pages must fetch it.
+    const rows = PERMISSION.split("\n");
+    rows[rows.lastIndexOf(" mkdir demo")] = " mkdir other";
+    screen = rows.join("\n");
+    term.effects.length = 0;
+    term.agentScreenDirty = true;
+    clock.now += 2_000;
+    expect(await runAgentScreenEvaluation(term, withCard)).toBe("evaluated");
+    expect(term.agentStatusRecord.status).toBe("blocked");
+    expect(term.needsYouCard?.fingerprint).not.toBe(first);
+    expect(nudges()).toBe(1);
+
+    // The same screen once more: nothing new to fetch.
+    term.effects.length = 0;
+    term.agentScreenDirty = true;
+    clock.now += 2_000;
+    expect(await runAgentScreenEvaluation(term, withCard)).toBe("evaluated");
+    expect(nudges()).toBe(0);
   });
 });
