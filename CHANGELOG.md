@@ -7,6 +7,16 @@ release candidate.
 
 ## [Unreleased]
 
+### Added
+
+- The installer can ask its questions itself: `bash scripts/install.sh --guide` asks how people will reach DeckTerm (a team behind Cloudflare Access, one person through a Cloudflare Tunnel, or a company with Microsoft Entra ID) and what that way needs, prints the same install as one command together with the plan, and installs only after a final yes. The install guide now starts from a named release download checked with `sha256sum`.
+
+### Fixed
+
+- The installer no longer advises `chmod` on a folder that is not the installing account's (such as `chmod o-w /tmp`); it says to unpack the release, or put the state folder, in a folder only that account can write.
+- The doctor no longer lists the Cloudflare Access values as missing on a server reached through a tunnel or company sign-in.
+- A rollback now ends with "Verified: DeckTerm is back on release ...", on every server.
+
 ## [1.0.0-rc.2] - 2026-12-13
 
 ### Changed
