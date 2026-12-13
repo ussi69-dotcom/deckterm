@@ -17,37 +17,45 @@
 // via window.NeedsYouCard (loaded as a <script> before app.js).
 
 (function () {
+  // What a card holds; the same bounds as the server's (backend/needs-you-card.ts).
+  // Text over a bound gives no card: a person answers what the card shows,
+  // so the card is never a cut version of what the agent asks.
   const LIMITS = Object.freeze({
-    questionChars: 600,
-    questionLines: 6,
-    labelChars: 160,
-    detailChars: 240,
+    questionChars: 1200,
+    questionLines: 12,
+    questionLineChars: 300,
+    labelChars: 200,
+    detailChars: 300,
     minOptions: 2,
     maxOptions: 9,
   });
 
   // Control characters and the invisible marks that can reorder or hide text.
   const CONTROL =
-    /[\x00-\x09\x0b-\x1f\x7f-\x9f؜​-‏‪-‮⁠-⁩﻿]/g;
+    /[\x00-\x09\x0b-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
 
   const AGENT_NAMES = Object.freeze({ claude: "Claude", codex: "Codex" });
 
-  function cleanText(value, max, { lines = 1 } = {}) {
-    if (typeof value !== "string") return "";
+  /**
+   * The text cleaned (control characters out, spaces folded), or null when
+   * it is not a string or is longer than the card holds.
+   */
+  function wholeText(value, max, { lines = 1, lineChars = max } = {}) {
+    if (typeof value !== "string") return null;
     const parts = value
       .replace(/\r\n?/g, "\n")
       .split("\n")
       .map((line) => line.replace(CONTROL, "").replace(/\s+/g, " ").trim())
-      .filter(Boolean)
-      .slice(-lines);
+      .filter(Boolean);
+    if (parts.length > lines) return null;
+    if (parts.some((line) => Array.from(line).length > lineChars)) return null;
     const text = parts.join("\n");
-    const chars = Array.from(text);
-    return chars.length > max ? chars.slice(0, max - 1).join("") + "…" : text;
+    return Array.from(text).length > max ? null : text;
   }
 
   /**
    * The card from a terminal row, checked again: plain strings within the
-   * limits, choices "1".."n" in order (2 to 9), a 32-character hex
+   * bounds, choices "1".."n" in order (2 to 9), a 32-character hex
    * fingerprint. Anything else: null (the chips stay).
    */
   function normalizeNeedsYouCard(raw) {
@@ -63,14 +71,16 @@
       const option = raw.options[i];
       if (!option || typeof option !== "object") return null;
       if (option.key !== String(i + 1)) return null;
-      const label = cleanText(option.label, LIMITS.labelChars);
+      const label = wholeText(option.label, LIMITS.labelChars);
       if (!label) return null;
       const detail =
-        option.detail == null ? "" : cleanText(option.detail, LIMITS.detailChars);
+        option.detail == null ? "" : wholeText(option.detail, LIMITS.detailChars);
+      if (detail === null) return null;
       options.push(Object.freeze({ key: option.key, label, detail: detail || null }));
     }
-    const question = cleanText(raw.question, LIMITS.questionChars, {
+    const question = wholeText(raw.question, LIMITS.questionChars, {
       lines: LIMITS.questionLines,
+      lineChars: LIMITS.questionLineChars,
     });
     if (!question) return null;
     return Object.freeze({

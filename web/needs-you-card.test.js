@@ -100,13 +100,13 @@ describe("the card from the server is checked again", () => {
     }
   });
 
-  test("hostile text is inert and bounded", () => {
+  test("hostile text is inert; text over a bound gives no card, never a cut one", () => {
     const out = normalizeNeedsYouCard(
       card({
-        question: "a\x1b[31m‮b\nc\nd\ne\nf\ng\nh",
+        question: "a\x1b[31m\u202eb\nc\nd",
         options: [
-          { key: "1", label: '<img src=x onerror="alert(1)">', detail: "x".repeat(5000) },
-          { key: "2", label: "N\x00o\x07" + "o".repeat(5000), detail: null },
+          { key: "1", label: '<img src=x onerror="alert(1)">', detail: "x".repeat(LIMITS.detailChars) },
+          { key: "2", label: "N\x00o\x07" + "o".repeat(LIMITS.labelChars - 2), detail: null },
         ],
       }),
     );
@@ -114,8 +114,35 @@ describe("the card from the server is checked again", () => {
     expect(Array.from(out.options[0].detail).length).toBe(LIMITS.detailChars);
     expect(Array.from(out.options[1].label).length).toBe(LIMITS.labelChars);
     expect(out.options[1].label.startsWith("Nooo")).toBe(true);
-    expect(out.question.split("\n").length).toBe(LIMITS.questionLines);
-    expect(/[\x00-\x09\x0b-\x1f\x7f-\x9f‮]/.test(out.question)).toBe(false);
+    expect(out.question.split("\n").length).toBe(3);
+    expect(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u202e]/.test(out.question)).toBe(false);
+
+    // A person answers what the card shows: one character over a bound and
+    // there is no card (the chips stay), not a card with the end cut off.
+    const yesNo = [
+      { key: "1", label: "Yes", detail: null },
+      { key: "2", label: "No", detail: null },
+    ];
+    for (const over of [
+      card({ question: Array.from({ length: LIMITS.questionLines + 1 }, (_, i) => "line " + i).join("\n") }),
+      card({ question: "q".repeat(LIMITS.questionLineChars + 1) }),
+      card({
+        question: Array.from({ length: LIMITS.questionLines }, () => "w".repeat(LIMITS.questionLineChars)).join("\n"),
+      }),
+      card({ options: [{ key: "1", label: "l".repeat(LIMITS.labelChars + 1), detail: null }, yesNo[1]] }),
+      card({ options: [{ key: "1", label: "Yes", detail: "d".repeat(LIMITS.detailChars + 1) }, yesNo[1]] }),
+      card({ options: [{ key: "1", label: "Yes\nand more", detail: null }, yesNo[1]] }),
+    ]) {
+      expect(normalizeNeedsYouCard(over)).toBeNull();
+    }
+    expect(
+      normalizeNeedsYouCard(
+        card({
+          question: Array.from({ length: LIMITS.questionLines }, (_, i) => "line " + i).join("\n"),
+          options: yesNo,
+        }),
+      )?.question.split("\n").length,
+    ).toBe(LIMITS.questionLines);
   });
 });
 

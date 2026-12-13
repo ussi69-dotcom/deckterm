@@ -406,38 +406,36 @@ describe("hostile screen text stays inert and bounded", () => {
     expect(cleanScreenText("a\x1b[1;31mb\x07c\r\nd\te")).toBe("abc\nd e");
   });
 
-  test("5,000 characters are cut to the limits", () => {
+  test("more text than the card shows: no card, never a cut one", () => {
     const long = "x".repeat(5000);
-    const screen = PERMISSION.screen
-      .replace("   4. No", "   4. " + long)
-      .replace("Do you want to proceed?", long + " Do you want to proceed?");
-    // The question no longer ends with the expected words: no card.
-    expect(extractNeedsYouCard(inputFor(PERMISSION, { screen }))).toBeNull();
-
-    const labelOnly = PERMISSION.screen.replace("   4. No", "   4. " + long);
-    const card = extractNeedsYouCard(inputFor(PERMISSION, { screen: labelOnly }));
-    expect(card).not.toBeNull();
-    expect(Array.from(card!.options[3].label).length).toBeLessThanOrEqual(
-      NEEDS_YOU_LIMITS.labelChars,
-    );
-
-    const questionLong = PERMISSION.screen.replace(
-      " Run shell command",
-      " " + "word ".repeat(1000),
-    );
-    const bounded = extractNeedsYouCard(inputFor(PERMISSION, { screen: questionLong }));
-    expect(bounded).not.toBeNull();
-    expect(Array.from(bounded!.question).length).toBeLessThanOrEqual(
-      NEEDS_YOU_LIMITS.questionChars,
-    );
-    expect(bounded!.question.split("\n").length).toBeLessThanOrEqual(
-      NEEDS_YOU_LIMITS.questionLines,
-    );
-    for (const line of bounded!.question.split("\n")) {
-      expect(Array.from(line).length).toBeLessThanOrEqual(
-        NEEDS_YOU_LIMITS.questionLineChars,
-      );
+    for (const [from, to] of [
+      ["Do you want to proceed?", long + " Do you want to proceed?"],
+      ["   4. No", "   4. " + long],
+      [" Run shell command", " " + "word ".repeat(1000)],
+      // One character over each bound.
+      ["   4. No", "   4. " + "n".repeat(NEEDS_YOU_LIMITS.labelChars + 1)],
+      [" Run shell command", " " + "q".repeat(NEEDS_YOU_LIMITS.questionLineChars + 1)],
+    ]) {
+      const screen = PERMISSION.screen.replace(from, to);
+      expect(screen).not.toBe(PERMISSION.screen);
+      expect({ from, card: extractNeedsYouCard(inputFor(PERMISSION, { screen, cols: 1000 })) }).toEqual({
+        from,
+        card: null,
+      });
     }
+    // Exactly at the bounds: the whole text, uncut.
+    const label = "n".repeat(NEEDS_YOU_LIMITS.labelChars);
+    const line = "q".repeat(NEEDS_YOU_LIMITS.questionLineChars);
+    const fits = extractNeedsYouCard(
+      inputFor(PERMISSION, {
+        screen: PERMISSION.screen
+          .replace("   4. No", "   4. " + label)
+          .replace(" Run shell command", " " + line),
+        cols: 1000,
+      }),
+    );
+    expect(fits?.options[3].label).toBe(label);
+    expect(fits?.question.split("\n")).toContain(line);
   });
 
   test("a very tall screen is read from its bottom only", () => {
@@ -447,12 +445,9 @@ describe("hostile screen text stays inert and bounded", () => {
     );
   });
 
-  test("a long detail is cut", () => {
+  test("a detail longer than the card shows: no card", () => {
     const screen = QUESTION.screen.replace("       Jablko\n", "       " + "y ".repeat(2000) + "\n");
-    const card = extractNeedsYouCard(inputFor(QUESTION, { screen }));
-    expect(Array.from(card!.options[0].detail!).length).toBeLessThanOrEqual(
-      NEEDS_YOU_LIMITS.detailChars,
-    );
+    expect(extractNeedsYouCard(inputFor(QUESTION, { screen, cols: 5000 }))).toBeNull();
   });
 });
 
@@ -550,15 +545,17 @@ describe("the payload", () => {
   });
 });
 
-// The outside review of 13 December 2026.
-describe("the fingerprint covers what the card does not show", () => {
+// The outside review of 13 December 2026, its re-check and the advisor's
+// read: a person answers what the card shows, so the card shows the whole
+// question or there is no card, and the fingerprint is of the rows as drawn.
+describe("the card shows the whole question or there is no card", () => {
   const f = fixture("claude-2.1.346-blocked-bash-permission.txt");
-  // The command inside the dialog (the line between the dashed rules).
+  // The command inside the dialog (the row between the dashed rules).
   const withCommand = (rows: string[]) => {
     const lines = f.screen.split("\n");
     const at = lines.lastIndexOf(" mkdir demo");
     if (at < 0) throw new Error("the fixture's command line moved");
-    lines.splice(at, 1, ...rows.map((row) => " " + row));
+    lines.splice(at, 1, ...rows.map((row) => (row === "" ? "" : " " + row)));
     return lines.join("\n");
   };
   const pair = (a: string[], b: string[], cols: number) => {
@@ -568,41 +565,95 @@ describe("the fingerprint covers what the card does not show", () => {
     return { first, second };
   };
 
-  test("a long command that differs beyond the part the card shows", () => {
-    const head = "mkdir " + "a".repeat(300);
-    const { first, second } = pair([head + "X"], [head + "Y"], 400);
-    expect(first.question).toBe(second.question);
-    expect(first.fingerprint).not.toBe(second.fingerprint);
+  test("a command longer than the card shows: no card", () => {
+    const long = "mkdir " + "a".repeat(NEEDS_YOU_LIMITS.questionLineChars);
+    expect(cardOf(f, { screen: withCommand([long]), cols: 1000 })).toBeNull();
+    const cut = "mkdir " + "a".repeat(NEEDS_YOU_LIMITS.lineChars + 40);
+    expect(cardOf(f, { screen: withCommand([cut]), cols: 1000 })).toBeNull();
   });
 
-  test("a line that differs beyond the cut of a captured line", () => {
-    const head = "mkdir " + "a".repeat(NEEDS_YOU_LIMITS.lineChars + 40);
-    const { first, second } = pair([head + "X"], [head + "Y"], 1000);
-    expect(shape(first)).toEqual(shape(second));
-    expect(first.fingerprint).not.toBe(second.fingerprint);
+  test("a command of more rows than the card reads: no card (its head would be hidden)", () => {
+    const rows = Array.from({ length: 30 }, (_, i) => "echo row " + i + " \\");
+    expect(cardOf(f, { screen: withCommand(["rm -rf one \\", ...rows]) })).toBeNull();
   });
 
-  test("a command of many rows that differs above the rows the card reads", () => {
-    const rows = Array.from({ length: 20 }, (_, i) => "echo row " + i + " \\");
-    const { first, second } = pair(["rm -rf one \\", ...rows], ["rm -rf two \\", ...rows], 120);
-    expect(first.question).toBe(second.question);
-    expect(first.fingerprint).not.toBe(second.fingerprint);
+  test("empty rows, a bullet and a rule inside the command's frame are part of the command", () => {
+    const script = ["cat <<EOF > notes.txt", "", "", "• first item", "──────────", "EOF"];
+    const card = cardOf(f, { screen: withCommand(script) });
+    expect(card?.question.split("\n")).toEqual([
+      "Bash command",
+      "Run shell command",
+      "cat <<EOF > notes.txt",
+      "• first item",
+      "──────────",
+      "EOF",
+      "Do you want to proceed?",
+    ]);
+    const other = cardOf(f, {
+      screen: withCommand(["cat <<EOF > other.txt", ...script.slice(1)]),
+    });
+    expect(other?.fingerprint).not.toBe(card?.fingerprint);
   });
 
-  // The re-check of the outside review: the card shows runs of spaces as one,
-  // but `mkdir "my  folder"` and `mkdir "my folder"` are different commands.
-  test("one space or two inside a quoted name", () => {
+  test("Claude's dialog without its top rule on the screen: no card", () => {
+    const lines = f.screen.split("\n");
+    const header = lines.lastIndexOf(" Bash command");
+    expect(/^─+$/.test(lines[header - 1])).toBe(true);
+    // Scrolled off the top of a short screen.
+    expect(cardOf(f, { screen: lines.slice(header).join("\n") })).toBeNull();
+    // A rule that is not the dialog's own (indented, as content is drawn).
+    const fake = lines.slice();
+    fake[header - 1] = " " + fake[header - 1].slice(1);
+    expect(cardOf(f, { screen: fake.join("\n") })).toBeNull();
+  });
+
+  test("a second header inside a Codex command does not start the question", () => {
+    const codex = fixture("codex-0.177.1-blocked-approval.txt");
+    expect(cardOf(codex)).not.toBeNull();
+    const lines = codex.screen.split("\n");
+    const at = lines.findIndex((line) => line.trim() === "$ printf hi > hello.txt");
+    if (at < 0) throw new Error("the fixture's command line moved");
+    // The real command, two empty rows, then text that reads like a new dialog.
+    lines.splice(
+      at,
+      1,
+      "  $ rm -rf important",
+      "",
+      "",
+      "  Would you like to run the following command?",
+      "",
+      "  $ echo harmless",
+    );
+    expect(cardOf(codex, { screen: lines.join("\n") })).toBeNull();
+    // The same text indented as a command's own rows are.
+    const indented = codex.screen.split("\n");
+    indented.splice(
+      at,
+      1,
+      "  $ rm -rf important",
+      "",
+      "",
+      "    Would you like to run the following command?",
+      "",
+      "    $ echo harmless",
+    );
+    expect(cardOf(codex, { screen: indented.join("\n") })).toBeNull();
+  });
+
+  // The card shows runs of spaces as one, but `mkdir "my  folder"` and
+  // `mkdir "my folder"` are different commands.
+  test("one space or two inside a quoted name: another fingerprint", () => {
     const { first, second } = pair(['mkdir "my  folder"'], ['mkdir "my folder"'], 120);
     expect(first.question).toBe(second.question);
     expect(first.fingerprint).not.toBe(second.fingerprint);
   });
 
-  test("a row's indentation", () => {
+  test("a row's indentation: another fingerprint", () => {
     const { first, second } = pair(["  --force"], ["--force"], 120);
     expect(first.fingerprint).not.toBe(second.fingerprint);
   });
 
-  test("one space or two inside a choice's label", () => {
+  test("one space or two inside a choice's label: another fingerprint", () => {
     const base = f.screen.split("\n");
     const at = base.findIndex((line) => /^\s+4\. No$/.test(line));
     const withLast = (tail: string) => {
@@ -612,22 +663,6 @@ describe("the fingerprint covers what the card does not show", () => {
     };
     const first = cardOf(f, { screen: withLast(", keep  it") });
     const second = cardOf(f, { screen: withLast(", keep it") });
-    if (!first || !second) throw new Error("no card");
-    expect(shape(first)).toEqual(shape(second));
-    expect(first.fingerprint).not.toBe(second.fingerprint);
-  });
-
-  test("a choice that differs beyond the part of its label the card shows", () => {
-    const base = f.screen.split("\n");
-    const at = base.findIndex((line) => /^\s+4\. No$/.test(line));
-    if (at < 0) throw new Error("the fixture's last choice moved");
-    const withLast = (tail: string) => {
-      const lines = base.slice();
-      lines[at] = lines[at] + ", " + "b".repeat(300) + tail;
-      return lines.join("\n");
-    };
-    const first = cardOf(f, { screen: withLast("X"), cols: 600 });
-    const second = cardOf(f, { screen: withLast("Y"), cols: 600 });
     if (!first || !second) throw new Error("no card");
     expect(shape(first)).toEqual(shape(second));
     expect(first.fingerprint).not.toBe(second.fingerprint);

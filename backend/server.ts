@@ -14972,7 +14972,13 @@ export function createWebApp(
         // This capture is newer than the one the last evaluation read: a
         // question that is gone stops being sent with the terminal list.
         seen: (card) => {
-          if (terminals.get(id) === term) term.needsYouCard = card;
+          if (terminals.get(id) !== term) return;
+          const changed =
+            (card?.fingerprint ?? null) !==
+            (term.needsYouCard?.fingerprint ?? null);
+          term.needsYouCard = card;
+          // Other pages of this person still show the older card.
+          if (changed) agentsChangedCoalescer.notify(term.ownerId);
         },
       },
       term.needsYouAnswer,
