@@ -100,6 +100,9 @@ export const UNINSTALLED_RECORD_KEYS = ["unit", "stateKept", "settingsKept", "un
 /** The example root-owned copy of the release for the root step with
  *  --isolation (the installer never makes it; a person does). */
 export const ROOT_OWNED_RELEASE_EXAMPLE = "/usr/local/src/deckterm";
+/** The GitHub repository the releases are published in (scripts/upgrade.sh
+ *  downloads from the same one). */
+export const RELEASE_REPOSITORY = "ussi69-dotcom/deckterm";
 /** Where the printed root step copies the one root script without --isolation. */
 export const ROOT_SCRIPT_COPY = "/root/deckterm-install-root.sh";
 /** The publish modes the installer sets up. nginx, local and direct sign
@@ -136,6 +139,8 @@ const SIGN_IN_FILE_PATTERN = /^\/[A-Za-z0-9._\/-]+$/;
 const LOWER_CASE_GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** Ports tried, in order, when --port is not given. */
 export const SERVICE_PORTS = Array.from({ length: 27 }, (_, i) => 4173 + i);
+/** The same ports as a range, as the refusal and the guide name it. */
+export const SERVICE_PORT_RANGE = SERVICE_PORTS[0] + "-" + SERVICE_PORTS.at(-1);
 export const CANDIDATE_PORTS = Array.from({ length: 27 }, (_, i) => 4273 + i);
 /** Why the root step with --isolation must run from a root-owned copy of the
  *  release. scripts/install-root.sh refuses with the same sentence. */
@@ -237,6 +242,10 @@ export type InstallFacts = {
   /** The tree to install (this checkout or an unpacked release). */
   sourceDir: string;
   releaseId: string | null;
+  /** Round 4: the release has the VERSION file the published release archive
+   *  carries (a checkout has none). gatherFacts always sets it; plan tests
+   *  that leave it out describe a checkout. */
+  publishedRelease?: boolean;
   /** The settings file as systemd reads it, when it exists. Values are used
    *  for --adopt and --uninstall and are never printed. */
   settings: Record<string, string> | null;
@@ -461,6 +470,12 @@ export type RootStep = {
   personLines: string[];
   /** With --isolation only: ISOLATION_ROOT_COPY, printed before the command. */
   note?: string;
+  /** With --isolation only: the commands that make that root-owned copy
+   *  (rootOwnedCopyCommands), printed after the note. */
+  copyLines?: string[];
+  /** With --isolation only: whether copyLines download a published release
+   *  (false: a checkout, nothing to download). */
+  copyPublished?: boolean;
 };
 
 export type InstallPlan =
@@ -1014,7 +1029,12 @@ export function rootStepFor(facts: InstallFacts, isolation: boolean, missing: st
   // runs it: nothing the service account can change runs as root.
   const personLines = isolation ? [display] : rootCopyCommands(treeScript, args).map((argv) => argv.map(shellWord).join(" "));
   const step: RootStep = { argv, display, does, missing, personLines };
-  if (isolation) step.note = ISOLATION_ROOT_COPY;
+  if (isolation) {
+    step.note = ISOLATION_ROOT_COPY;
+    const published = facts.publishedRelease === true && facts.releaseId !== null;
+    step.copyLines = rootOwnedCopyCommands(facts.releaseId, published);
+    step.copyPublished = published;
+  }
   return step;
 }
 
@@ -1028,6 +1048,37 @@ export function rootCopyCommands(treeScript: string, args: string[]): string[][]
     ["sudo", "bash", ROOT_SCRIPT_COPY, ...args],
   ];
 }
+
+/** With --isolation: the commands that make the root-owned copy of this
+ *  release in ROOT_OWNED_RELEASE_EXAMPLE, as the install guide's section 7
+ *  prints them: as root, make the folder, download the release archive and
+ *  SHA256SUMS, check the archive, unpack it there (the archive's files belong
+ *  to root and are not writable by group or others). The installer never runs
+ *  them; a person does. A release that is not a published one (a checkout,
+ *  round 4) has nothing to download: the folder, the check and the unpack,
+ *  with the archive's name as a placeholder, after CHECKOUT_COPY_SENTENCE. */
+export function rootOwnedCopyCommands(version: string | null, published: boolean): string[] {
+  const words = (argv: string[]) => argv.map(shellWord).join(" ");
+  const folder = [words(["sudo", "install", "-d", "-o", "root", "-g", "root", "-m", "0755", ROOT_OWNED_RELEASE_EXAMPLE]), words(["cd", ROOT_OWNED_RELEASE_EXAMPLE])];
+  const check = words(["sudo", "sha256sum", "-c", "SHA256SUMS"]);
+  if (!published || version === null) {
+    return [...folder, check, "sudo tar -xzf deckterm-<version>.tar.gz --strip-components=1"];
+  }
+  const archive = "deckterm-" + version + ".tar.gz";
+  const base = "https://github.com/" + RELEASE_REPOSITORY + "/releases/download/v" + version + "/";
+  return [
+    ...folder,
+    words(["sudo", "curl", "-fLO", base + archive]),
+    words(["sudo", "curl", "-fLO", base + "SHA256SUMS"]),
+    check,
+    words(["sudo", "tar", "-xzf", archive, "--strip-components=1"]),
+  ];
+}
+
+/** Printed before the copy commands of a release that is not a published one. */
+export const CHECKOUT_COPY_SENTENCE =
+  "This release is not a published one, so there is nothing to download: its release archive and SHA256SUMS are built (scripts/build-release.ts) or copied into " +
+  ROOT_OWNED_RELEASE_EXAMPLE + " as root, then checked and unpacked there:";
 
 /** The command that shows the setup token, as printed. It clears the
  *  environment first: an inherited DECKTERM_STATE_DIR (a DeckTerm terminal
@@ -1106,7 +1157,7 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
     refuse(
       (facts.bun.version ? "Bun " + facts.bun.version + " is installed in ~/.bun" : "Bun is not installed in ~/.bun") +
         ", but DeckTerm needs exactly Bun " + facts.pinnedBunVersion + " there (the service starts ~/.bun/bin/bun). " +
-        "Install it as this account; the documented command is: curl -fsSL https://bun.com/install | bash -s \"bun-v" +
+        "Install it as this account (Bun's install script needs unzip: sudo apt-get install -y unzip); the documented command is: curl -fsSL https://bun.com/install | bash -s \"bun-v" +
         facts.pinnedBunVersion + "\" (see " + BUN_INSTALL_DOC + "). The installer never runs it for you.",
     );
   }
@@ -1372,7 +1423,7 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
     } else port = Number(flags.port);
   } else {
     port = pickPort(SERVICE_PORTS, used);
-    if (port === null) refuse("no free port in " + SERVICE_PORTS[0] + "-" + SERVICE_PORTS.at(-1) + "; choose one with --port");
+    if (port === null) refuse("no free port in " + SERVICE_PORT_RANGE + "; choose one with --port");
   }
   const candidatePort = pickPort(CANDIDATE_PORTS.filter((p) => p !== port), used);
   if (candidatePort === null) refuse("no free trial port in " + CANDIDATE_PORTS[0] + "-" + CANDIDATE_PORTS.at(-1));
@@ -1900,6 +1951,14 @@ export function formatPlan(plan: InstallPlan, facts: InstallFacts): string[] {
     for (const what of step.does) lines.push("  - " + what);
     if (step.note) {
       lines.push("Before you run it: " + step.note + ".");
+      if (step.copyLines && step.copyPublished) {
+        lines.push("To make that copy, an administrator downloads this release into " + ROOT_OWNED_RELEASE_EXAMPLE + ", checks it and unpacks it there:");
+        for (const line of step.copyLines) lines.push("  " + line);
+        lines.push("(On a server without internet access, copy the release archive and its SHA256SUMS file into that folder as root instead of the two downloads.)");
+      } else if (step.copyLines) {
+        lines.push(CHECKOUT_COPY_SENTENCE);
+        for (const line of step.copyLines) lines.push("  " + line);
+      }
       lines.push("Read the script first, then run:");
       for (const line of step.personLines) lines.push("  " + line);
       lines.push("(from that root-owned copy; --sudo cannot run this one, because only a person can make the copy).");
@@ -2246,6 +2305,7 @@ export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promis
     xdgRuntimeDir: env.XDG_RUNTIME_DIR,
     sourceDir: deps.sourceDir,
     releaseId: await readReleaseId(deps.sourceDir, env),
+    publishedRelease: await exists(join(deps.sourceDir, "VERSION")),
     settings,
     existing: {
       settingsFile: await exists(layout.settingsFile),
@@ -2819,6 +2879,11 @@ export type MainDeps = GatherDeps & {
   validateCompanySignIn?: ExecDeps["validateCompanySignIn"];
   readSettings?: ExecDeps["readSettings"];
   now?: () => Date;
+  /** Guided mode only: the plan the person said yes to. The installer prints
+   *  its plan again only when it differs (GUIDE_PLAN_CHANGED), and then asks
+   *  again before it carries anything out (round 4): again() gives null for
+   *  yes, or the exit code to end with. */
+  approved?: { plan: string[]; again: () => Promise<number | null> };
 };
 
 const ROOT_REFUSAL =
@@ -2861,7 +2926,19 @@ export async function runInstaller(argv: string[], deps: MainDeps): Promise<numb
   const env = { PATH: deps.path, HOME: deps.home, LANG: "C.UTF-8", XDG_RUNTIME_DIR: deps.xdgRuntimeDir ?? "/run/user/" + deps.uid };
   let facts = await gatherFacts(flags, deps);
   let plan = planInstall(facts, flags, now());
-  for (const line of formatPlan(plan, facts)) deps.log(line);
+  const lines = formatPlan(plan, facts);
+  const approved = deps.approved;
+  const changed = approved !== undefined && lines.join("\n") !== approved.plan.join("\n");
+  if (approved === undefined || changed) {
+    if (changed) deps.log(GUIDE_PLAN_CHANGED);
+    for (const line of lines) deps.log(line);
+  }
+  // Guided mode: a plan that is not the one the person said yes to is asked
+  // about again before anything is carried out; a no writes nothing.
+  if (changed && approved && plan.status === "ready") {
+    const end = await approved.again();
+    if (end !== null) return end;
+  }
 
   if (plan.status === "root-step-needed" && flags.sudo && !plan.rootStep.note) {
     // Review C1: the same two lines as printed for a person: copy the one
@@ -2906,7 +2983,8 @@ export async function runInstaller(argv: string[], deps: MainDeps): Promise<numb
 // after each answer the argument list so far goes through parseArgs,
 // gatherFacts and planInstall, exactly as in a flag-driven run, and a refusal
 // that names the question's option, or that this answer alone brought in, is
-// shown and the question asked again. Then it prints the same install as one
+// shown and the question asked again; a refusal no answer can change is shown
+// before the first question, and the guide stops. Then it prints the same install as one
 // command and the installer's plan, and only after a final yes does it call
 // runInstaller with that argument list: the same code path as the command,
 // never with --sudo. Nothing is written, created or started before that yes
@@ -2931,6 +3009,29 @@ export const GUIDE_ROOT_STEP_AGAIN = "After the root step, run this again:";
  *  person who typed or pasted only that line does not wait on silence. */
 export const GUIDE_PEM_READING =
   "That looks like the start of a key or certificate. The guide now reads the rest of what was pasted, without keeping it; if nothing follows, press Ctrl-D to end.";
+/** Before the first question, over the refusals no answer can change (the
+ *  release, Bun, tmux, an earlier install, the machine), one per line. */
+export const GUIDE_BEFORE_ANY_QUESTION =
+  "Before any question: DeckTerm cannot be installed from here yet, and no answer to a question can change that:";
+export const GUIDE_FIX_THEN_AGAIN =
+  "Fix what the list names, then start the guide again: bash scripts/install.sh --guide. Nothing was changed.";
+/** After the yes, when the installer's plan is not the one the person saw. */
+export const GUIDE_PLAN_CHANGED =
+  "The machine changed after the plan above was shown, so the installer's plan is now different. Its plan now:";
+/** Then asked once more, before anything is carried out (round 4). */
+export const GUIDE_ASK_AGAIN = "Install with this plan? [y/N]: ";
+/** Company sign-in: the key or the certificate file (or both) does not
+ *  exist yet. Named by its question, with where the guide says how to make
+ *  the pair; such an answer is not counted as one of the three tries. */
+export function guideMissingPairNote(missing: Array<"key" | "cert">): string {
+  const which =
+    missing.length > 1
+      ? 'Neither the file at "Key file" nor the one at "Certificate file" exists yet.'
+      : missing[0] === "key"
+        ? 'The file you gave at "Key file" does not exist yet.'
+        : 'The file you gave at "Certificate file" does not exist yet.';
+  return which + ' Make the pair on this server with the openssl command in section 8.3, "Make the key and certificate", of docs/install-dedicated-server.md, then press Enter here.';
+}
 
 type GuideWay = "access" | "tunnel" | "entra";
 type GuideValueKey =
@@ -3166,7 +3267,7 @@ const GUIDE_QUESTIONS: Record<string, GuideQuestion> = {
   }),
   isolation: guideYesNoQuestion(
     [
-      "Should every person get their own Unix account (per-user isolation)? Then nobody can reach another person's files. It adds the root helper to the root step, which an administrator runs from a root-owned copy of the release (install guide, section 7).",
+      "Should every person get their own Unix account (per-user isolation)? Then nobody can reach another person's files. With yes, an administrator runs a root step from a root-owned copy of the release first; the install happens after that (install guide, section 7).",
       "Per-user isolation? [y/N]: ",
     ],
     false,
@@ -3186,7 +3287,7 @@ const GUIDE_QUESTIONS: Record<string, GuideQuestion> = {
   defaults: {
     options: [],
     text: [
-      "Port: the first free one from 4173 (DeckTerm listens on 127.0.0.1 only). State folder: ~/.deckterm. Allowed folders (what the Files and Git panels may open): your home folder.",
+      "Port: the first free one in " + SERVICE_PORT_RANGE + " (DeckTerm listens on 127.0.0.1 only). State folder: ~/.deckterm. Allowed folders (what the Files and Git panels may open): your home folder.",
       "Keep these? [Y/n]: ",
     ],
     take: (answer, s) => {
@@ -3197,7 +3298,7 @@ const GUIDE_QUESTIONS: Record<string, GuideQuestion> = {
     },
     clear: () => {},
   },
-  port: guideValue("port", { text: ["The local port.", "Port [first free from 4173]: "] }),
+  port: guideValue("port", { text: ["The local port.", "Port [first free in " + SERVICE_PORT_RANGE + "]: "] }),
   stateDir: guideValue("stateDir", {
     text: ["The state folder, where DeckTerm keeps its database: a new or empty folder.", "State folder [~/.deckterm]: "],
     path: true,
@@ -3213,8 +3314,9 @@ const GUIDE_QUESTIONS: Record<string, GuideQuestion> = {
   }),
 };
 
-function guidePrompt(question: GuideQuestion, reasons: string[]): string {
+function guidePrompt(question: GuideQuestion, reasons: string[], note?: string): string {
   const lines = [""];
+  if (note) lines.push(note);
   if (reasons.length === 1) lines.push("Not accepted: " + reasons[0]);
   else if (reasons.length > 1) lines.push("Not accepted:", ...reasons.map((reason) => "  - " + reason));
   lines.push(...question.text);
@@ -3229,6 +3331,44 @@ function namesOption(refusal: string, option: string): boolean {
     if (!/[A-Za-z0-9-]/.test(before) && !/[A-Za-z0-9-]/.test(after)) return true;
   }
   return false;
+}
+
+/** The key and certificate questions asked again: the path given before is
+ *  in the brackets, and Enter keeps it. */
+function guideQuestionFor(id: string, s: GuideState, home: string): GuideQuestion {
+  const question = GUIDE_QUESTIONS[id]!;
+  if (id !== "entraKeyFile" && id !== "entraCertFile") return question;
+  const value = s.answers.values[id];
+  if (value === undefined) return question;
+  const label = id === "entraKeyFile" ? "Key file" : "Certificate file";
+  return guideValue(id, { text: [question.text[0]!, label + " [" + tilde(value, home) + "]: "], fallback: value, path: true });
+}
+
+/** Which of the two company sign-in files given so far does not exist. */
+async function guideMissingFiles(values: GuideAnswers["values"]): Promise<Array<"key" | "cert">> {
+  const missing: Array<"key" | "cert"> = [];
+  for (const [which, path] of [["key", values.entraKeyFile], ["cert", values.entraCertFile]] as const) {
+    if (path === undefined) continue;
+    const code = await lstat(path).then(
+      () => null,
+      (err) => (err as NodeJS.ErrnoException)?.code ?? "error",
+    );
+    if (code === "ENOENT") missing.push(which);
+  }
+  return missing;
+}
+
+/** The port question in plain words: the installer's own refusals name its
+ *  option, which a person answering the guide never typed. */
+function guideReasons(id: string, reasons: string[]): string[] {
+  if (id !== "port") return reasons;
+  return reasons.map((reason) => {
+    if (reason.startsWith("no free port in ")) return "No free port in " + SERVICE_PORT_RANGE + ": type a port.";
+    return reason
+      .replace("choose another --port or leave it out", "type another port, or press Enter for the first free one")
+      .replace(/^--port must be/, "The port must be")
+      .replace(/--port/g, "the port");
+  });
 }
 
 function guideCopy(s: GuideState): GuideState {
@@ -3260,6 +3400,27 @@ export async function runGuide(deps: MainDeps): Promise<number> {
     for (const line of formatPlan(start.plan, start.facts)) deps.log(line);
     return 0;
   }
+  // Refusals no answer can change (the release, Bun, tmux, an earlier install,
+  // the machine) come before the first question, and the guide stops there.
+  // They are those of the plan with the defaults and without the daily backup
+  // (round 4): a refusal that only the backup brings, such as backup units of
+  // an earlier install, belongs to the backup question, where a no avoids it.
+  // A refusal that names an option a question sets belongs to that question,
+  // and one that goes away with another state folder belongs to the state
+  // folder question; neither stops the guide here.
+  const asked = Object.values(GUIDE_QUESTIONS).flatMap((q) => q.options);
+  let early = (start.plan.status === "refused" ? start.plan.refusals : []).filter((r) => !asked.some((option) => namesOption(r, option)));
+  if (early.length > 0) {
+    const elsewhere = await refusalsFor(["--state-dir", join(deps.home, ".deckterm-guide-check")]);
+    early = early.filter((r) => elsewhere.includes(r));
+  }
+  if (early.length > 0) {
+    deps.log(GUIDE_BEFORE_ANY_QUESTION);
+    for (const refusal of early) deps.log("  - " + refusal);
+    deps.log(GUIDE_FIX_THEN_AGAIN);
+    return 1;
+  }
+
   deps.log("DeckTerm guided install: a few questions, then the same install as one command and the installer's plan.");
   deps.log("Nothing on this machine changes until you answer yes at the end. Press Enter to take the value in [brackets].");
   deps.log("Your answers are shown again at the end as one command. None of them is a secret, so never paste a password, token or key.");
@@ -3268,11 +3429,13 @@ export async function runGuide(deps: MainDeps): Promise<number> {
   const answered = new Set<string>();
   const strikes = new Map<string, number>();
   const reasonsFor = new Map<string, string[]>();
+  // A line shown before a question asked again that is not a refusal.
+  const notes = new Map<string, string>();
   // Counts a refused answer; true when it was the third for that question.
   const notAccepted = (id: string, reasons: string[]): boolean => {
     const count = (strikes.get(id) ?? 0) + 1;
     strikes.set(id, count);
-    reasonsFor.set(id, reasons);
+    reasonsFor.set(id, guideReasons(id, reasons));
     return count >= 3;
   };
   const stop = () => {
@@ -3299,9 +3462,10 @@ export async function runGuide(deps: MainDeps): Promise<number> {
   for (;;) {
     const id = guideQuestionIds(s).find((q) => !answered.has(q));
     if (id === undefined) break;
-    const question = GUIDE_QUESTIONS[id]!;
-    const raw = await deps.readLine(guidePrompt(question, reasonsFor.get(id) ?? []));
+    const question = guideQuestionFor(id, s, deps.home);
+    const raw = await deps.readLine(guidePrompt(question, reasonsFor.get(id) ?? [], notes.get(id)));
     reasonsFor.delete(id);
+    notes.delete(id);
     if (raw === null) {
       deps.log(GUIDE_INPUT_ENDED);
       return 1;
@@ -3315,7 +3479,24 @@ export async function runGuide(deps: MainDeps): Promise<number> {
     }
 
     // The installer's own checks, on everything answered so far.
-    const after = await refusalsFor(guideArgs(s.answers));
+    const { facts, plan } = await planned(guideArgs(s.answers));
+    // Company sign-in: a key or certificate file that does not exist yet is
+    // not a wrong answer. Once DeckTerm's own check has run on both paths, the
+    // guide names the missing file by its question, says where the pair is
+    // made, and asks that question again without counting a try; the paths
+    // given stay. A file that exists and is wrong still counts.
+    if ((id === "entraKeyFile" || id === "entraCertFile") && facts.companySignIn) {
+      const missing = await guideMissingFiles(s.answers.values);
+      if (missing.length > 0) {
+        const other = id === "entraKeyFile" ? "entraCertFile" : "entraKeyFile";
+        const target = missing.includes(id === "entraKeyFile" ? "key" : "cert") ? id : other;
+        answered.add(id);
+        answered.delete(target);
+        notes.set(target, guideMissingPairNote(missing));
+        continue;
+      }
+    }
+    const after = plan.status === "refused" ? plan.refusals : [];
     const order = guideQuestionIds(s);
     const every = guideQuestionIds(s, true);
     const own: string[] = [];
@@ -3366,7 +3547,7 @@ export async function runGuide(deps: MainDeps): Promise<number> {
     }
     for (const [q, reasons] of unskip) {
       s.askAlso.add(q);
-      reasonsFor.set(q, reasons);
+      reasonsFor.set(q, guideReasons(q, reasons));
     }
   }
 
@@ -3377,9 +3558,10 @@ export async function runGuide(deps: MainDeps): Promise<number> {
     for (const line of planLines) deps.log(line);
     return 0;
   }
-  const command = ["bash", "scripts/install.sh", ...argv].map(shellWord).join(" ");
+  // It starts in the folder the guide ran from, so it works from anywhere.
+  const command = ["cd", deps.sourceDir].map(shellWord).join(" ") + " && " + ["bash", "scripts/install.sh", ...argv].map(shellWord).join(" ");
   deps.log("");
-  deps.log("The same install as one command, to keep, review or run again without the questions:");
+  deps.log('The same install as one command: keep it, or run it on another server without the questions (once it has installed here, running it again on this server says "Nothing to do"):');
   deps.log("  " + command);
   deps.log("");
   for (const line of planLines) deps.log(line);
@@ -3393,28 +3575,36 @@ export async function runGuide(deps: MainDeps): Promise<number> {
     deps.log("  " + command);
     return 1;
   }
-  let reason = "";
-  for (let tries = 0; ; ) {
-    const raw = await deps.readLine("\n" + (reason ? "Not accepted: " + reason + "\n" : "") + "Install now? [y/N]: ");
-    if (raw === null) {
-      deps.log(GUIDE_INPUT_ENDED);
-      return 1;
+  // A yes or no, no by default: null for yes, else the exit code to end with
+  // (a no writes nothing; three answers that are neither end the guide).
+  const yesOrEnd = async (question: string, noLine: string): Promise<number | null> => {
+    let reason = "";
+    for (let tries = 0; ; ) {
+      const raw = await deps.readLine("\n" + (reason ? "Not accepted: " + reason + "\n" : "") + question);
+      if (raw === null) {
+        deps.log(GUIDE_INPUT_ENDED);
+        return 1;
+      }
+      if (await pastedKey(raw.trim())) return 1;
+      const yes = guideYesNo(raw.trim(), false);
+      if (yes === null) {
+        if (++tries >= 3) return stop();
+        reason = GUIDE_Y_OR_N;
+        continue;
+      }
+      if (!yes) {
+        deps.log(noLine);
+        return 0;
+      }
+      return null;
     }
-    if (await pastedKey(raw.trim())) return 1;
-    const yes = guideYesNo(raw.trim(), false);
-    if (yes === null) {
-      if (++tries >= 3) return stop();
-      reason = GUIDE_Y_OR_N;
-      continue;
-    }
-    if (!yes) {
-      deps.log("Nothing was installed. To install later, run the command above.");
-      return 0;
-    }
-    break;
-  }
+  };
+  const end = await yesOrEnd("Install now? [y/N]: ", "Nothing was installed. To install later, run the command above.");
+  if (end !== null) return end;
   deps.log("Installing: the installer looks at the machine again and carries out its plan, exactly as the command above does.");
-  return runInstaller(argv, deps);
+  // The plan is printed again only when it is not the one the person saw,
+  // and then asked about once more (round 4).
+  return runInstaller(argv, { ...deps, approved: { plan: planLines, again: () => yesOrEnd(GUIDE_ASK_AGAIN, "Nothing was installed.") } });
 }
 
 /**

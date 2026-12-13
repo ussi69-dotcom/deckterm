@@ -6,7 +6,7 @@
 // systemctl, loginctl, sudo, ss, tmux, curl and the release driver only write
 // to a log in that folder. No test runs the real installer, the root step or sudo.
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -242,12 +242,15 @@ const WAYS = {
 type Way = keyof typeof WAYS;
 const WAY_NAMES = Object.keys(WAYS) as Way[];
 
-const COMMAND_INTRO = "The same install as one command, to keep, review or run again without the questions:";
+const COMMAND_INTRO =
+  'The same install as one command: keep it, or run it on another server without the questions (once it has installed here, running it again on this server says "Nothing to do"):';
 function printedCommand(run: GuideRun): string {
   const at = run.shown.indexOf(COMMAND_INTRO);
   expect(at).toBeGreaterThan(-1);
   return run.shown[at + 1]!.trim();
 }
+/** The command the guide prints: a cd into the folder it ran from, then the installer with the answers' options. */
+const commandLine = (p: Box, argv: string[], src = p.src) => "cd " + src + " && " + ["bash", "scripts/install.sh", ...argv].join(" ");
 const normalize = (text: string, ...boxesToHide: Box[]) => boxesToHide.reduce((t, b) => t.split(b.root).join("<box>"), text);
 
 describe("guided mode: the three ways in", () => {
@@ -260,9 +263,9 @@ describe("guided mode: the three ways in", () => {
       expect([way, run.prompts.length]).toEqual([way, WAYS[way].answers.length + 1]);
       // The command the guide prints is the argument list it installs with.
       const command = printedCommand(run);
-      expect(command).toBe(["bash", "scripts/install.sh", ...WAYS[way].argv(p)].join(" "));
+      expect(command).toBe(commandLine(p, WAYS[way].argv(p)));
       expect(command).not.toContain("--sudo");
-      const printedArgs = command.split(" ").slice(2);
+      const printedArgs = command.split(" ").slice(5);
       expect(parseArgs(printedArgs)).toEqual(parseArgs(WAYS[way].argv(p)));
 
       // The same install by flags, in a second box exactly like the first.
@@ -272,9 +275,12 @@ describe("guided mode: the three ways in", () => {
       expect(await runInstaller(WAYS[way].argv(q), deps(q, flagLines))).toBe(0);
       const startAt = run.screen.findIndex((line) => line.startsWith("Install now? [y/N]: "));
       expect(startAt).toBeGreaterThan(-1);
-      // After the yes: one line saying what happens, then byte for byte the flag run's output.
+      // After the yes: one line saying what happens, then byte for byte the flag run's output
+      // without its plan, which the person saw and approved just before (round 3, N12).
       const after = run.screen.slice(startAt + 2);
-      expect([way, normalize(after.join("\n"), p)]).toEqual([way, normalize(flagLines.join("\n"), q)]);
+      const stepsAt = flagLines.findIndex((line) => line.startsWith("[1] "));
+      expect(stepsAt).toBeGreaterThan(0);
+      expect([way, normalize(after.join("\n"), p)]).toEqual([way, normalize(flagLines.slice(stepsAt).join("\n"), q)]);
       // The plan printed before the question is the flag run's plan.
       const planAt = run.shown.indexOf(flagLines[0]!);
       expect(planAt).toBeGreaterThan(run.shown.indexOf(COMMAND_INTRO));
@@ -376,7 +382,7 @@ describe("guided mode: what it refuses and how it ends", () => {
     const own = plan.status === "refused" ? plan.refusals.filter((r) => r.startsWith("--public-origin")) : [];
     expect(own).toHaveLength(1);
     expect(shown).toContain("Not accepted: " + own[0]);
-    expect(printedCommand(run)).toBe(["bash", "scripts/install.sh", ...WAYS.access.argv(p).filter((a) => a !== "--owner-email" && a !== OWNER)].join(" "));
+    expect(printedCommand(run)).toBe(commandLine(p, WAYS.access.argv(p).filter((a) => a !== "--owner-email" && a !== OWNER)));
   }, SLOW);
 
   test("three refusals of the same question end the guide with nothing changed", async () => {
@@ -400,8 +406,8 @@ describe("guided mode: what it refuses and how it ends", () => {
     expect(run.code).toBe(0);
     expect(run.shown.join("\n")).toContain("Not accepted: this question needs an answer; it has no default.");
     expect(printedCommand(run)).toBe(
-      ["bash", "scripts/install.sh", "--public-origin", ORIGIN, "--publish-mode", "cloudflare-tunnel", "--single-tenant",
-        "--state-dir", join(p.home, "dk-state"), "--allowed-roots", p.home + "," + join(p.home, "projects")].join(" "),
+      commandLine(p, ["--public-origin", ORIGIN, "--publish-mode", "cloudflare-tunnel", "--single-tenant",
+        "--state-dir", join(p.home, "dk-state"), "--allowed-roots", p.home + "," + join(p.home, "projects")]),
     );
   }, SLOW);
 
@@ -412,7 +418,7 @@ describe("guided mode: what it refuses and how it ends", () => {
     expect(run.code).toBe(0);
     expect(run.shown.join("\n")).toContain("Not accepted: --entra-key-file takes the full path of the private key file");
     expect(run.shown.join("\n")).not.toContain("keys/deckterm-oidc-key.pem");
-    expect(printedCommand(run)).toBe(["bash", "scripts/install.sh", ...WAYS.entra.argv(p)].join(" "));
+    expect(printedCommand(run)).toBe(commandLine(p, WAYS.entra.argv(p)));
   }, SLOW);
 
   test("a key problem found once all four Entra values are known goes back to the key question; the certificate is not asked again", async () => {
@@ -438,7 +444,7 @@ describe("guided mode: what it refuses and how it ends", () => {
     expect(run.shown.join("\n")).toContain("Not accepted: the state folder is not empty; choose an empty or new folder with --state-dir");
     expect(run.prompts.filter((line) => line.startsWith("Port ["))).toEqual([]);
     expect(printedCommand(run)).toBe(
-      ["bash", "scripts/install.sh", "--public-origin", ORIGIN, "--publish-mode", "cloudflare-tunnel", "--single-tenant", "--state-dir", join(p.home, "dk-state")].join(" "),
+      commandLine(p, ["--public-origin", ORIGIN, "--publish-mode", "cloudflare-tunnel", "--single-tenant", "--state-dir", join(p.home, "dk-state")]),
     );
   }, SLOW);
 
@@ -464,7 +470,7 @@ describe("guided mode: what it refuses and how it ends", () => {
       const run = await guide(p, answers);
       expect(run.code).toBe(1);
       const argv = ["--public-origin", ORIGIN, "--cf-team", TEAM, "--cf-aud", AUD, ...(isolation ? ["--isolation"] : [])];
-      const command = ["bash", "scripts/install.sh", ...argv].join(" ");
+      const command = commandLine(p, argv);
       expect(printedCommand(run)).toBe(command);
       const flagLines: string[] = [];
       expect(await runInstaller(argv, deps(p, flagLines))).toBe(1);
@@ -491,7 +497,7 @@ describe("guided mode: what it refuses and how it ends", () => {
     expect(run.code).toBe(0);
     expect(run.shown.filter((line) => line.startsWith("Not accepted: the answer holds a control character"))).toHaveLength(2);
     for (const line of run.shown) expect([line, /[\x00-\x1f\x7f]/.test(line)]).toEqual([line, false]);
-    expect(printedCommand(run)).toBe(["bash", "scripts/install.sh", ...WAYS.tunnel.argv(p)].join(" "));
+    expect(printedCommand(run)).toBe(commandLine(p, WAYS.tunnel.argv(p)));
   }, SLOW);
 
   test("plain lines only: no escape sequence, carriage return or other control character, for a phone or a slow terminal", async () => {
@@ -629,4 +635,209 @@ describe("guided mode, round 2 of the review", () => {
     expect(read).not.toBe("/home/svc/.deckterm");
     expect(read).toContain("�");
   });
+});
+
+
+describe("guided mode, round 3: a stranger's notes", () => {
+  const cmd = commandLine;
+
+  test("N1, N2: a refusal that no answer can cure is told before the first question, and the guide stops", async () => {
+    for (const rel of ["deploy/systemd/deckterm-backup.service", "deploy/systemd/deckterm.service"]) {
+      const p = await sandbox();
+      chmodSync(join(p.src, rel), 0o666);
+      const before = snapshot(p);
+      const run = await guide(p, [...WAYS.tunnel.answers, "y"]);
+      expect([rel, run.code]).toEqual([rel, 1]);
+      expect([rel, run.prompts]).toEqual([rel, []]);
+      expect(run.shown[0]).toBe(Inst.GUIDE_BEFORE_ANY_QUESTION);
+      expect(run.shown.some((line) => line.startsWith("  - the release you install from is not safe") && line.includes(rel) && line.includes("Fix: "))).toBe(true);
+      expect(run.shown.at(-1)).toBe(Inst.GUIDE_FIX_THEN_AGAIN);
+      expect(run.shown.join("\n")).not.toContain("Not accepted");
+      expect(snapshot(p)).toEqual(before);
+      nothingRun(p);
+    }
+  }, SLOW);
+
+  test("N8: the key pair not made yet: the guide names the missing files by their questions, points to section 8.3, and a missing file is not one of the three tries", async () => {
+    const p = await sandbox();
+    let files: Awaited<ReturnType<typeof signInFiles>> | null = null;
+    const make = async () => {
+      files = await signInFiles(p);
+      return "";
+    };
+    // Key and certificate: Enter (the paths of 8.3); then Enter four times with no files, then make them.
+    const run = await guide(p, ["3", ORIGIN, TENANT, CLIENT, "", "", "", "", "", make, "", "", "", ""]);
+    expect(run.code).toBe(0);
+    const shown = run.shown.join("\n");
+    expect(shown).toContain(Inst.guideMissingPairNote(["key", "cert"]));
+    expect(Inst.guideMissingPairNote(["key", "cert"])).toContain('"Key file"');
+    expect(Inst.guideMissingPairNote(["key", "cert"])).toContain('"Certificate file"');
+    expect(Inst.guideMissingPairNote(["key", "cert"])).toContain('section 8.3, "Make the key and certificate", of docs/install-dedicated-server.md');
+    expect(shown).not.toContain("DECKTERM_");
+    expect(shown).not.toContain(Inst.GUIDE_THREE_TIMES);
+    expect(shown).not.toContain("Not accepted");
+    expect(files).not.toBeNull();
+    expect(printedCommand(run)).toBe(cmd(p, WAYS.entra.argv(p)));
+  }, SLOW);
+
+  test("N8: only the certificate missing, then only the key missing: each is named alone, at its own question", async () => {
+    {
+      const p = await sandbox();
+      const files = await signInFiles(p);
+      renameSync(files.cert, files.cert + ".away");
+      const run = await guide(p, ["3", ORIGIN, TENANT, CLIENT, "", "", () => { renameSync(files.cert + ".away", files.cert); return ""; }, "", "", "", ""]);
+      expect(run.code).toBe(0);
+      expect(run.shown).toContain(Inst.guideMissingPairNote(["cert"]));
+      expect(run.prompts.filter((line) => line.startsWith("Certificate file ["))).toHaveLength(2);
+    }
+    {
+      const p = await sandbox();
+      const files = await signInFiles(p);
+      renameSync(files.key, files.key + ".away");
+      const run = await guide(p, ["3", ORIGIN, TENANT, CLIENT, "", "", () => { renameSync(files.key + ".away", files.key); return ""; }, "", "", "", ""]);
+      expect(run.code).toBe(0);
+      const at = run.shown.indexOf(Inst.guideMissingPairNote(["key"]));
+      expect(at).toBeGreaterThan(-1);
+      // Shown at the key question, which is asked again; the certificate is not.
+      expect(run.shown[at + 2]).toStartWith("Key file [");
+      expect(run.prompts.filter((line) => line.startsWith("Key file ["))).toHaveLength(2);
+      expect(run.prompts.filter((line) => line.startsWith("Certificate file ["))).toHaveLength(1);
+    }
+  }, SLOW);
+
+  test("N8: a key file that exists and is wrong still counts as a try", async () => {
+    const p = await sandbox();
+    await signInFiles(p, 0o640);
+    const run = await guide(p, ["3", ORIGIN, TENANT, CLIENT, "", "", "", "", ""]);
+    expect(run.code).toBe(1);
+    expect(run.shown.at(-1)).toBe(Inst.GUIDE_THREE_TIMES);
+  }, SLOW);
+
+  test("N9: the port question names its range, and when none is free the guide asks for a port without naming an option", async () => {
+    const p = await sandbox();
+    const busy = [...Array.from({ length: 27 }, (_, i) => 4173 + i), 4300];
+    writeFileSync(join(p.root, "ports"), busy.map((port) => "LISTEN 0 4096 127.0.0.1:" + port + " 0.0.0.0:*").join("\n") + "\n");
+    const run = await guide(p, ["2", ORIGIN, "n", "", "4300", "not a port", "4301", ""]);
+    expect(run.code).toBe(0);
+    const shown = run.shown.join("\n");
+    expect(shown).toContain("Port: the first free one in 4173-4199");
+    expect(run.prompts).toContain("Port [first free in 4173-4199]: ");
+    expect(shown).toContain("Not accepted: No free port in 4173-4199: type a port.");
+    expect(shown).toContain("Not accepted: port 4300 is already in use by another program; type another port, or press Enter for the first free one");
+    expect(shown).toContain("Not accepted: The port must be a number from 1024 to 65535");
+    const beforeCommand = run.shown.slice(0, run.shown.indexOf(COMMAND_INTRO)).join("\n");
+    expect(beforeCommand).not.toContain("--port");
+    expect(printedCommand(run)).toBe(cmd(p, ["--public-origin", ORIGIN, "--publish-mode", "cloudflare-tunnel", "--single-tenant", "--port", "4301"]));
+  }, SLOW);
+
+  test("N10, N11: the printed command starts with a cd into the release folder, as one shell word, and says what it is for", async () => {
+    const p = await sandbox();
+    const odd = join(p.root, "my release");
+    renameSync(p.src, odd);
+    const run = await guide(p, [...WAYS.tunnel.answers, ""], { sourceDir: odd });
+    expect(run.code).toBe(0);
+    expect(printedCommand(run)).toBe("cd '" + odd + "' && " + ["bash", "scripts/install.sh", ...WAYS.tunnel.argv(p)].join(" "));
+    expect(COMMAND_INTRO).toContain("on another server");
+    expect(COMMAND_INTRO).toContain('"Nothing to do"');
+  }, SLOW);
+
+  test("N12: after the yes the plan is not printed a second time when it did not change", async () => {
+    const p = await sandbox();
+    const run = await guide(p, [...WAYS.tunnel.answers, "y"]);
+    expect(run.code).toBe(0);
+    expect(run.screen.filter((line) => line.startsWith("DeckTerm installer (install) for "))).toHaveLength(1);
+    expect(run.shown).not.toContain(Inst.GUIDE_PLAN_CHANGED);
+  }, SLOW);
+
+  test("N12: when the machine changed between the plan and the yes, the plan is printed again with a line that says so", async () => {
+    const p = await sandbox();
+    const run = await guide(p, [...WAYS.tunnel.answers, () => {
+      writeFileSync(join(p.root, "ports"), "LISTEN 0 4096 127.0.0.1:4173 0.0.0.0:*\n");
+      return "y";
+    }, "y"]);
+    expect(run.code).toBe(0);
+    const at = run.shown.indexOf(Inst.GUIDE_PLAN_CHANGED);
+    expect(at).toBeGreaterThan(-1);
+    expect(run.shown[at + 1]).toStartWith("DeckTerm installer (install) for ");
+    expect(run.shown.slice(at).join("\n")).toContain("port 4174");
+    // Round 4: the changed plan is asked about again; with yes it is carried out.
+    expect(run.prompts.at(-1)).toBe(Inst.GUIDE_ASK_AGAIN);
+    expect(readFileSync(layoutFor(p.home).settingsFile, "utf8")).toContain("PORT=4174");
+  }, SLOW);
+
+  test("N13: the isolation question says that a yes means a root step from a root-owned copy first, and the install after that", async () => {
+    const p = await sandbox();
+    const run = await guide(p, [...WAYS.access.answers, ""]);
+    expect(run.code).toBe(0);
+    const at = run.prompts.indexOf("Per-user isolation? [y/N]: ");
+    expect(at).toBeGreaterThan(-1);
+    expect(run.shown.join("\n")).toContain("With yes, an administrator runs a root step from a root-owned copy of the release first; the install happens after that");
+  }, SLOW);
+});
+
+
+// Guided install, round 4: the coordinator's rulings on round 3.
+describe("guided mode, round 4", () => {
+  test("R1: a plan that changed after the yes is asked about again, and a no installs nothing", async () => {
+    const p = await sandbox();
+    const run = await guide(p, [...WAYS.tunnel.answers, () => {
+      writeFileSync(join(p.root, "ports"), "LISTEN 0 4096 127.0.0.1:4173 0.0.0.0:*\n");
+      return "y";
+    }, "n"]);
+    expect(run.code).toBe(0);
+    const at = run.shown.indexOf(Inst.GUIDE_PLAN_CHANGED);
+    expect(at).toBeGreaterThan(-1);
+    expect(run.prompts.at(-1)).toBe(Inst.GUIDE_ASK_AGAIN);
+    expect(run.shown.at(-1)).toBe("Nothing was installed.");
+    expect(existsSync(layoutFor(p.home).settingsFile)).toBe(false);
+    expect(existsSync(join(p.home, ".deckterm"))).toBe(false);
+    expect(run.runCalls).toEqual([]);
+    nothingRun(p);
+  }, SLOW);
+
+  test("R1: a flag-driven run never asks again", async () => {
+    const p = await sandbox();
+    const lines: string[] = [];
+    const asked: string[] = [];
+    expect(await runInstaller(WAYS.tunnel.argv(p), deps(p, lines, { readLine: async (prompt) => { asked.push(prompt); return null; } }))).toBe(0);
+    expect(asked).toEqual([]);
+    expect(lines).not.toContain(Inst.GUIDE_PLAN_CHANGED);
+  }, SLOW);
+
+  test("R3: backup units of an earlier install do not stop the guide early: the backup question shows why, and a no goes on", async () => {
+    const p = await sandbox();
+    const unitDir = join(p.home, ".config", "systemd", "user");
+    mkdirSync(unitDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(unitDir, "deckterm-backup.service"), "[Unit]\n", { mode: 0o644 });
+    writeFileSync(join(unitDir, "deckterm-backup.timer"), "[Unit]\n", { mode: 0o644 });
+    const before = snapshot(p);
+    const run = await guide(p, ["2", ORIGIN, "", "n", "", "n"]);
+    expect(run.code).toBe(0);
+    expect(run.shown).not.toContain(Inst.GUIDE_BEFORE_ANY_QUESTION);
+    const reason = run.shown.findIndex((line) => line.startsWith("Not accepted: found backup unit files in "));
+    expect(reason).toBeGreaterThan(-1);
+    expect(run.shown.slice(reason + 1).find((line) => line.endsWith(": "))).toBe("Daily backup? [Y/n]: ");
+    expect(run.prompts.filter((line) => line === "Daily backup? [Y/n]: ")).toHaveLength(2);
+    expect(printedCommand(run)).toBe(commandLine(p, ["--public-origin", ORIGIN, "--publish-mode", "cloudflare-tunnel", "--single-tenant"]));
+    expect(snapshot(p)).toEqual(before);
+    nothingRun(p);
+  }, SLOW);
+
+  test("R3: the walk's case, a release under a folder others can write, still stops before the first question, with what is there without the backup", async () => {
+    const p = await sandbox();
+    const open = join(p.root, "open");
+    mkdirSync(open);
+    chmodSync(open, 0o777);
+    const src = join(open, "src");
+    renameSync(p.src, src);
+    const run = await guide(p, [...WAYS.tunnel.answers, "y"], { sourceDir: src });
+    expect(run.code).toBe(1);
+    expect(run.prompts).toEqual([]);
+    expect(run.shown[0]).toBe(Inst.GUIDE_BEFORE_ANY_QUESTION);
+    expect(run.shown.some((line) => line.startsWith("  - the release you install from is not safe: " + open + " ") && line.includes("deploy/systemd/deckterm.service is in it"))).toBe(true);
+    // The backup units come only with the backup; the list holds what is there without it.
+    expect(run.shown.join("\n")).not.toContain("deckterm-backup");
+    expect(run.shown.at(-1)).toBe(Inst.GUIDE_FIX_THEN_AGAIN);
+    nothingRun(p);
+  }, SLOW);
 });
