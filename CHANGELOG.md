@@ -17,6 +17,12 @@ release candidate.
 - The doctor no longer lists the Cloudflare Access values as missing on a server reached through a tunnel or company sign-in.
 - A rollback now ends with "Verified: DeckTerm is back on release ...", on every server.
 - A command the installer suggests (`chmod`, `chown`, `rm`) now quotes a path that holds a space or shell characters, so it can be copied as it is.
+- A new terminal no longer starts in a removed release folder, with `getcwd` errors, on a server that was updated while its tmux server kept running: each new terminal changes into its own folder itself, and DeckTerm's tmux commands and log writers start from `/`. A folder whose name ends in a semicolon, or that is reached through a link, works too.
+- Setup now checks and applies the profile the server runs. Before, a freshly opened Setup judged the server by the first profile in its list, so a healthy server could read "needs changes".
+
+### Security
+
+- Setup can no longer weaken a server. "Apply safe settings" and every Setup fix are refused, with one sentence and one audit row, when the change would lower who checks sign-ins or per-person rights, would leave settings the server cannot start with, or when the settings file cannot be read; a person who wants such a change makes it in the settings file on the server. Two requests at once are written one after the other. Apply also keeps the tmux namespace a server already has and no longer writes the allowed folders.
 
 ## [1.0.0-rc.2] - 2026-12-13
 
