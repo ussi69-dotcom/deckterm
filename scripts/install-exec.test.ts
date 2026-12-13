@@ -29,6 +29,9 @@ import {
 } from "./install";
 
 const repoRoot = resolve(import.meta.dir, "..");
+// The release id the installer hands to the release driver is this tree's own
+// version, so the cases read it from package.json instead of naming one release.
+const REPO_VERSION = String(JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")).version);
 const TEAM = "acme-zt-team";
 const AUD = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const ORIGIN = "https://deck.acme.test";
@@ -199,7 +202,7 @@ describe("a fresh install", () => {
     expect(readFileSync(layout.unitFile, "utf8")).toBe(readFileSync(join(repoRoot, "deploy/systemd/deckterm.service"), "utf8"));
 
     const driver = readLog(p, "driver.log");
-    expect(driver).toContain("ARGS --first-install 1.0.0");
+    expect(driver).toContain("ARGS --first-install " + REPO_VERSION + "\n");
     for (const [key, value] of Object.entries({
       DEPLOY_ROOT: layout.deployRoot,
       RELEASES_DIR: layout.releasesDir,
@@ -450,7 +453,7 @@ describe("--adopt", () => {
     expect(readFileSync(layout.settingsFile, "utf8")).toBe(settingsBefore);
     expect(JSON.parse(readFileSync(layout.installRecord, "utf8")).port).toBe(4300);
     // No current link yet: the driver runs in its normal mode (a backup first).
-    expect(readLog(p, "driver.log")).toContain("ARGS 1.0.0\n");
+    expect(readLog(p, "driver.log")).toContain("ARGS " + REPO_VERSION + "\n");
   });
 });
 
