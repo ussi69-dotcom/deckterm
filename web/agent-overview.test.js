@@ -26,7 +26,9 @@ import {
   showSummaryChip,
   focusKeyOf,
   pickFocusIndex,
+  nextButton,
 } from "./agent-overview";
+import { readFileSync } from "node:fs";
 
 const att = (kind, seq) => ({ kind, seq, at: seq, title: "", body: "" });
 const live = (extra) => ({ status: "active", sessionStatus: "active", ...extra });
@@ -1199,5 +1201,88 @@ describe("state shapes in the Agents rows (look slice 9)", () => {
     expect(resume).toContain('data-tier="5"');
     expect(resume).not.toContain("state-shape");
     expect(resume).toContain('<span class="agents-row-icon" aria-hidden="true">↺</span><span class="agents-row-word">Resume</span>');
+  });
+});
+
+// Look slice 11 (docs/plans/2026-12-12-session-signals-look.md): the Next
+// button says where it goes. "Next request" (amber) when the session it goes
+// to needs you, "Next done" (neutral) when only done or error sessions are
+// left to visit, and the disabled "Next" with "Nothing needs you" as before.
+describe("nextButton (look slice 11)", () => {
+  const ask = agent("ask", { agentStatus: "blocked", name: "api" });
+  const err = agent("err", { agentStatus: "idle", attention: att("error", 3), name: "web" });
+  const done = agent("done", { agentStatus: "idle", attention: att("done", 4), name: "docs" });
+  const work = agent("work", { agentStatus: "working" });
+  const getTitle = (s) => s.name || s.id;
+
+  test('"Next request" when the session it goes to needs you', () => {
+    const model = nextButton([work, done, err, ask], {}, { getTitle });
+    expect(model.target?.id).toBe("ask");
+    expect(model.kind).toBe("request");
+    expect(model.label).toBe("Next request");
+    expect(model.title).toBe("Go to api (needs you)");
+    expect(model.ariaLabel).toBe("Next request: Go to api (needs you)");
+  });
+
+  test('"Next done" when only an error or a done session is left', () => {
+    const toError = nextButton([work, done, err], {}, { getTitle });
+    expect(toError.target?.id).toBe("err");
+    expect(toError.kind).toBe("done");
+    expect(toError.label).toBe("Next done");
+    expect(toError.title).toBe("Go to web (error)");
+    expect(toError.ariaLabel).toBe("Next done: Go to web (error)");
+    const toDone = nextButton([work, done, err], { err: 3 }, { getTitle });
+    expect(toDone.target?.id).toBe("done");
+    expect(toDone.kind).toBe("done");
+    expect(toDone.label).toBe("Next done");
+    expect(toDone.title).toBe("Go to docs (done)");
+  });
+
+  test('the session in view that needs you is skipped, so Next says "Next done"', () => {
+    const model = nextButton([ask, done], {}, { getTitle, activeVisibleId: "ask" });
+    expect(model.target?.id).toBe("done");
+    expect(model.kind).toBe("done");
+    expect(model.label).toBe("Next done");
+  });
+
+  test('disabled "Next" with "Nothing needs you" when nothing is left, as before', () => {
+    for (const sessions of [[work], [], [ask]]) {
+      const model = nextButton(sessions, {}, { getTitle, activeVisibleId: "ask" });
+      expect(model).toEqual({
+        target: null,
+        kind: "",
+        label: "Next",
+        title: "Nothing needs you",
+        ariaLabel: "Next agent: Nothing needs you",
+      });
+    }
+  });
+
+  test("renderAgentListHtml writes the label and its kind on the button", () => {
+    const button = (html) => /<button[^>]*data-agents-next[^>]*>[^<]*<\/button>/.exec(html)?.[0] || "";
+    const request = button(renderAgentListHtml([work, done, ask], {}, { getTitle }));
+    expect(request).toContain('data-next-kind="request"');
+    expect(request).toContain(">Next request</button>");
+    expect(request).toContain('aria-label="Next request: Go to api (needs you)"');
+    expect(request).toContain('title="Go to api (needs you)"');
+    const toDone = button(renderAgentListHtml([work, done], {}, { getTitle }));
+    expect(toDone).toContain('data-next-kind="done"');
+    expect(toDone).toContain(">Next done</button>");
+    const none = button(renderAgentListHtml([work], {}, { getTitle }));
+    expect(none).toContain("data-agents-next disabled");
+    expect(none).not.toContain("data-next-kind");
+    expect(none).toContain(">Next</button>");
+    expect(none).toContain('aria-label="Next agent: Nothing needs you"');
+  });
+
+  test("the Sessions sheet's Next takes the same label, kind and names from nextButton", () => {
+    const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+    const start = app.indexOf('const bar = document.getElementById("sessions-agents-bar");');
+    expect(start).toBeGreaterThan(-1);
+    const block = app.slice(start, app.indexOf("\n  }\n", start));
+    expect(block).toContain("overview.nextButton(");
+    expect(block).toContain("nextBtn.dataset.nextKind = model.kind");
+    expect(block).toContain("nextBtn.textContent = model.label");
+    expect(block).toContain('nextBtn.setAttribute("aria-label", model.ariaLabel)');
   });
 });

@@ -252,3 +252,12 @@ test("the agents-chip line names the error count", () => {
   expect(text).toContain("error (×)");
   expect(text.length).toBeLessThanOrEqual(MAX_DESCRIPTION_LENGTH);
 });
+
+// Look slice 11: the Next button says "Next request" or "Next done", and its
+// line says the same words.
+test("the Next line names what the button says", () => {
+  const text = describeAction("next-agent");
+  expect(text).toContain("Next request");
+  expect(text).toContain("Next done");
+  expect(text.length).toBeLessThanOrEqual(MAX_DESCRIPTION_LENGTH);
+});

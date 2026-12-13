@@ -716,12 +716,12 @@ const OWNERS = {
   // stay literal on purpose. Slice 9 emptied "lists" (the state colours in
   // the Sessions list, the Agents tier pills and the phone summary chip),
   // and slice 10 "tabs" (the tab signals, the attention dot, the progress
-  // line and the connecting chip).
+  // line and the connecting chip). Slice 11 emptied "quickReplies" (the
+  // blue tint of the quick-reply chips while the agent waits).
   palette: ["kept", "the workspace palette's first three colours (no amber since slice 6) and its legend"],
   errorInk: [8, "white ink and hover fill of the red confirm buttons, decided with the error colour"],
   setupState: [8, "done and error colours of the Setup checks, decided with the state colours"],
   stateTint: [8, "error tints of the error box and the delete hover, decided with the error colour"],
-  quickReplies: [11, "the quick-reply chips while the agent waits"],
   brand: [12, "the brand mark: one colour"],
   topBar: [12, "the Sessions button, server load chips and the phone action bars (top bar look)"],
   overlays: [13, "floating bars over the terminal area and the file editor's backdrop"],
@@ -762,9 +762,6 @@ const SLICE_5_ALLOWED = [
   ["styles.css", ".setup-check.failed span", "color", "setupState"],
   ["styles.css", ".file-item .file-actions button.danger:hover", "background", "stateTint"],
   ["styles.css", ".error", "background", "stateTint"],
-  ["styles.css", ".quick-replies-row[data-state=\"waiting\"] .ek-chip", "background", "quickReplies"],
-  ["styles.css", ".quick-replies-row[data-state=\"waiting\"] .ek-chip", "border-color", "quickReplies"],
-  ["styles.css", ".quick-replies-row[data-state=\"waiting\"] .ek-chip", "color", "quickReplies"],
   ["styles.css", ".toolbar-brand", "color", "brand"],
   ["styles.css", ".sessions-trigger", "border-color", "topBar"],
   ["styles.css", ".sessions-trigger", "background", "topBar"],
@@ -1428,4 +1425,103 @@ test("the tab's state shape adds no motion; only Needs you keeps its ring until 
 test("no kept entry names slice 10 as its owner any more", () => {
   expect(Object.entries(OWNERS).filter(([, [slice]]) => slice === 10)).toEqual([]);
   expect(SLICE_4_KEPT.filter(([section, selector]) => section === "tabs" && !/tab-dot|multicolor/.test(selector))).toEqual([]);
+});
+
+// Slice 11: the "needs you" look on Next and the quick replies (design 6).
+// Next keeps its amber rule (pinned in NEEDS_YOU above) for "Next request";
+// when only done or error sessions are left to visit it is a neutral button
+// that says "Next done". While the agent waits for an answer, the quick-reply
+// row carries the prompt bracket of the approved look (an amber edge with a
+// short tick at its top and bottom, drawn in the row's own left border, so a
+// chip never scrolls over it) and the chips take the answer-button look, the
+// menu numbers drawn as keys. The chips read tokens, so slice 11's kept
+// entries left the list with their literals.
+test('"Next done" is a neutral button, and the label never wraps', () => {
+  const done = '.agents-next-btn[data-next-kind="done"]';
+  expect({
+    color: resolve(done, "color"),
+    background: resolve(done, "background"),
+    edge: resolve(done, "border-color"),
+    hover: resolve(`${done}:hover:not(:disabled)`, "background"),
+  }).toEqual({
+    color: "var(--text)",
+    background: "var(--surface-2)",
+    edge: "var(--border-strong)",
+    hover: "var(--surface-3)",
+  });
+  expect(resolve(".agents-next-btn", "white-space")).toBe("nowrap");
+});
+
+test("while the agent waits, the quick-reply row shows the prompt bracket and answer buttons", () => {
+  const row = '.quick-replies-row[data-state="waiting"]';
+  // The bracket lives in an 8 px left border that a negative margin moves
+  // into the extra keys' padding, so the chips keep their place.
+  expect(resolve(".quick-replies-row", "border-left")).toBe("8px solid transparent");
+  expect(resolve(".quick-replies-row", "margin-left")).toBe("-8px");
+  const bracket = String(resolve(row, "background")).replace(/\s+/g, " ");
+  expect(bracket.match(/linear-gradient\(var\(--needs\), var\(--needs\)\)/g)?.length).toBe(3);
+  expect(bracket).toContain("left top / 2px 100% no-repeat border-box");
+  expect(bracket).toContain("left top / 8px 2px no-repeat border-box");
+  expect(bracket).toContain("left bottom / 8px 2px no-repeat border-box");
+  const chip = `${row} .ek-chip`;
+  expect({
+    background: resolve(chip, "background"),
+    edge: resolve(chip, "border-color"),
+    color: resolve(chip, "color"),
+    radius: resolve(chip, "border-radius"),
+    pressed: resolve(`${chip}:active`, "background"),
+    numberPadding: resolve(`${chip}:has(> kbd)`, "padding"),
+  }).toEqual({
+    background: "var(--surface-2)",
+    edge: "var(--border)",
+    color: "var(--text)",
+    radius: "var(--radius-sm)",
+    pressed: "var(--surface-3)",
+    numberPadding: "0 10px",
+  });
+  const key = `${chip} > kbd`;
+  expect({
+    family: resolve(key, "font-family"),
+    size: resolve(key, "font-size"),
+    color: resolve(key, "color"),
+    edge: resolve(key, "border"),
+    numeric: resolve(key, "font-variant-numeric"),
+  }).toEqual({
+    family: "var(--font-mono)",
+    size: "var(--type-caption-size)",
+    color: "var(--secondary)",
+    edge: "1px solid var(--border)",
+    numeric: "tabular-nums",
+  });
+  // While the agent is busy a number is plain chip text, as before.
+  expect(resolve(".ek-chip > kbd", "font")).toBe("inherit");
+  // The edge fade never hides the bracket.
+  for (const selector of [`${row}.ek-fade-start`, `${row}.ek-fade-start.ek-fade-end`]) {
+    for (const prop of ["mask-image", "-webkit-mask-image"]) {
+      expect({ selector, prop, value: String(resolve(selector, prop)).replace(/\s+/g, " ").slice(0, 51) }).toEqual({
+        selector,
+        prop,
+        value: "linear-gradient(to right, #000 8px, transparent 8px",
+      });
+    }
+  }
+  // No blue tint is left on the chips.
+  const chipRules = everyDeclaration(SHEETS["styles.css"]).filter((d) => /quick-replies|ek-chip/.test(d.selector));
+  expect(chipRules.filter((d) => /--working|--accent-blue|31, 111, 235|88, 166, 255|#cae8ff/i.test(d.value))).toEqual([]);
+});
+
+test("app.js draws a menu number of the quick replies as a key", () => {
+  const app = readFileSync(fileURLToPath(new URL("./app.js", import.meta.url)), "utf8");
+  const start = app.indexOf("  renderQuickReplies() {");
+  expect(start).toBeGreaterThan(-1);
+  const block = app.slice(start, app.indexOf("\n  }\n", start));
+  expect(block).toContain('document.createElement("kbd")');
+  expect(block).toContain("/^[0-9]$/.test(reply.label)");
+  // The chip's name and the key it sends stay as they were.
+  expect(block).toContain('chip.setAttribute("aria-label", reply.ariaLabel)');
+  expect(block).toContain("chip.dataset.key = reply.key");
+});
+
+test("no kept entry names slice 11 as its owner any more", () => {
+  expect(Object.entries(OWNERS).filter(([, [slice]]) => slice === 11)).toEqual([]);
 });

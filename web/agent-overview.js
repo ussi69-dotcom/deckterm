@@ -458,6 +458,35 @@
     return null;
   }
 
+  // What the Next button says (look slice 11, docs/plans/2026-12-12-session-signals-look.md):
+  // "Next request" when the session it goes to needs you (the stylesheet makes
+  // it amber), "Next done" when only done or error sessions are left to visit
+  // (neutral), and the disabled "Next" with "Nothing needs you" when there is
+  // nothing to visit, as before. `kind` ("request", "done" or "") goes into the
+  // button's data-next-kind; the title names the session and its state.
+  function nextButton(sessions, seenMap = {}, options = {}) {
+    const getTitle =
+      typeof options.getTitle === "function"
+        ? options.getTitle
+        : (s) => s?.name || lastPathSegment(s?.cwd) || "Terminal";
+    const opts = { activeVisibleId: options.activeVisibleId || null };
+    const target = nextTarget(sessions, seenMap, opts);
+    if (!target) {
+      return {
+        target: null,
+        kind: "",
+        label: "Next",
+        title: "Nothing needs you",
+        ariaLabel: "Next agent: Nothing needs you",
+      };
+    }
+    const tier = statusTier(target, seenMap, opts);
+    const kind = tier === TIER_NEEDS_YOU ? "request" : "done";
+    const label = kind === "request" ? "Next request" : "Next done";
+    const title = `Go to ${getTitle(target)} (${TIER_LABELS[tier].toLowerCase()})`;
+    return { target, kind, label, title, ariaLabel: `${label}: ${title}` };
+  }
+
   // The phone chip shows while an agent runs, and also while any session
   // (agent or not, e.g. "command finished") has an unseen needs-you, error or
   // done that the Sessions sheet lists.
@@ -680,14 +709,12 @@
     const opts = { activeVisibleId };
     const counts = summaryCounts(sessions, seenMap, opts);
     const summary = summaryText(counts, "desktop");
-    const next = nextTarget(sessions, seenMap, opts);
+    const next = nextButton(sessions, seenMap, { ...opts, getTitle });
     const groups = groupSessions(sessions, seenMap, opts);
-    const nextTitle = next
-      ? `Go to ${getTitle(next)} (${TIER_LABELS[statusTier(next, seenMap, opts)].toLowerCase()})`
-      : "Nothing needs you";
+    const kindAttr = next.kind ? ` data-next-kind="${next.kind}"` : "";
     const head = `<div class="agents-panel-head">
   <div class="agents-summary" data-needs-you="${counts.needsYou}" data-error="${counts.error || 0}" data-done="${counts.done}" data-working="${counts.working}">${escapeHtml(summary.text)}</div>
-  <button type="button" class="agents-next-btn" data-agents-next ${next ? "" : "disabled"} title="${escapeHtml(nextTitle)}" aria-label="${escapeHtml(next ? `Next: ${nextTitle}` : `Next agent: ${nextTitle}`)}">Next</button>
+  <button type="button" class="agents-next-btn"${kindAttr} data-agents-next ${next.target ? "" : "disabled"} title="${escapeHtml(next.title)}" aria-label="${escapeHtml(next.ariaLabel)}">${escapeHtml(next.label)}</button>
 </div>`;
     if (!groups.length) {
       return `${head}<div class="agents-empty">No sessions yet.</div>`;
@@ -773,6 +800,7 @@
     summaryCounts,
     summaryText,
     nextTarget,
+    nextButton,
     showSummaryChip,
     focusKeyOf,
     pickFocusIndex,

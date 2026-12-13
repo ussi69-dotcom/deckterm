@@ -2797,7 +2797,15 @@ class ExtraKeysManager {
         chip.dataset.replyId = reply.id;
         chip.setAttribute("role", "button");
         chip.setAttribute("aria-label", reply.ariaLabel);
-        chip.textContent = reply.label;
+        // A menu number is drawn as a key (look slice 11); the chip's text
+        // and name stay the same.
+        if (/^[0-9]$/.test(reply.label)) {
+          const key = document.createElement("kbd");
+          key.textContent = reply.label;
+          chip.append(key);
+        } else {
+          chip.textContent = reply.label;
+        }
         return chip;
       }),
     );
@@ -15002,8 +15010,6 @@ class TerminalManager {
     }
 
     const counts = overview.summaryCounts(sessions, seen, opts);
-    const next = overview.nextTarget(sessions, seen, opts);
-
     const chip = this.agentsSummaryChip;
     if (chip) {
       const showChip =
@@ -15033,15 +15039,19 @@ class TerminalManager {
       if (summary) summary.textContent = overview.summaryText(counts).text;
       const nextBtn = document.getElementById("sessions-next-agent");
       if (nextBtn) {
-        nextBtn.disabled = !next;
-        const label = next
-          ? `Go to ${listOptions.getTitle(next)}`
-          : "Nothing needs you";
-        nextBtn.title = label;
-        nextBtn.setAttribute(
-          "aria-label",
-          next ? `Next agent: ${label}` : `Next agent: ${label}`,
-        );
+        // The same words as the Agents panel's Next (look slice 11): "Next
+        // request" (amber) or "Next done" (neutral), disabled "Next" when
+        // nothing is left to visit.
+        const model = overview.nextButton(sessions, seen, {
+          ...opts,
+          getTitle: listOptions.getTitle,
+        });
+        nextBtn.disabled = !model.target;
+        if (model.kind) nextBtn.dataset.nextKind = model.kind;
+        else delete nextBtn.dataset.nextKind;
+        if (nextBtn.textContent !== model.label) nextBtn.textContent = model.label;
+        nextBtn.title = model.title;
+        nextBtn.setAttribute("aria-label", model.ariaLabel);
       }
     }
   }

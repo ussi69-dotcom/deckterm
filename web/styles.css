@@ -4109,10 +4109,14 @@ body.touch-input-mode .xterm .composition-view.active {
   color: var(--text);
 }
 
-/* Agent quick replies: compact pill chips in the first extra-keys row,
-   emphasised while the agent is quiet (likely waiting for an answer). */
+/* Agent quick replies: compact pill chips in the first extra-keys row.
+   The row has an 8 px transparent left border that a negative margin moves
+   into the extra keys' padding, so the chips keep their place; a scrolling
+   row never paints its chips over its own border. */
 .quick-replies-row {
   gap: 6px;
+  margin-left: -8px;
+  border-left: 8px solid transparent;
 }
 
 .ek-btn.ek-chip {
@@ -4123,10 +4127,67 @@ body.touch-input-mode .xterm .composition-view.active {
   font-weight: 600;
 }
 
+/* A menu number is a <kbd> (web/app.js); while the agent is busy it reads
+   as plain chip text. */
+.ek-chip > kbd {
+  font: inherit;
+}
+
+/* While the agent waits for an answer (look slice 11, design section 6):
+   the prompt bracket of the approved look marks the row, an amber edge with
+   a short tick at its top and its bottom, drawn in the row's left border;
+   the chips take the answer-button look (a neutral button, the menu numbers
+   drawn as keys). Amber stays on the bracket only. */
+.quick-replies-row[data-state="waiting"] {
+  background:
+    linear-gradient(var(--needs), var(--needs)) left top / 2px 100% no-repeat border-box,
+    linear-gradient(var(--needs), var(--needs)) left top / 8px 2px no-repeat border-box,
+    linear-gradient(var(--needs), var(--needs)) left bottom / 8px 2px no-repeat border-box;
+}
+
+/* The edge fade of a scrolled row leaves the bracket whole. */
+.quick-replies-row[data-state="waiting"].ek-fade-start {
+  -webkit-mask-image: linear-gradient(to right, #000 8px, transparent 8px, #000 40px);
+  mask-image: linear-gradient(to right, #000 8px, transparent 8px, #000 40px);
+}
+
+.quick-replies-row[data-state="waiting"].ek-fade-start.ek-fade-end {
+  -webkit-mask-image: linear-gradient(to right, #000 8px, transparent 8px, #000 40px, #000 calc(100% - 32px), transparent);
+  mask-image: linear-gradient(to right, #000 8px, transparent 8px, #000 40px, #000 calc(100% - 32px), transparent);
+}
+
 .quick-replies-row[data-state="waiting"] .ek-chip {
-  background: rgba(31, 111, 235, 0.16);
-  border-color: rgba(88, 166, 255, 0.5);
-  color: #cae8ff;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--text);
+  font-weight: var(--weight-medium);
+}
+
+.quick-replies-row[data-state="waiting"] .ek-chip:active {
+  background: var(--surface-3);
+}
+
+/* A number chip keeps its 44 px width around the 22 px key. */
+.quick-replies-row[data-state="waiting"] .ek-chip:has(> kbd) {
+  padding: 0 10px;
+}
+
+.quick-replies-row[data-state="waiting"] .ek-chip > kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0 var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--secondary);
+  font-family: var(--font-mono);
+  font-size: var(--type-caption-size);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
 }
 
 /* Hide extra keys on desktop by default (JS will show if saved state) */
@@ -8442,11 +8503,26 @@ body.chrome-mobile .toolbar-brand {
   color: var(--needs);
   font-size: var(--type-caption-size);
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
 }
 
 .agents-next-btn:hover:not(:disabled) {
   background: color-mix(in srgb, var(--needs) 26%, transparent);
+}
+
+/* Next is amber only when the session it goes to needs you ("Next request",
+   the rule above). When only done or error sessions are left to visit it is
+   a neutral button that says "Next done" (look slice 11; data-next-kind is
+   set by web/agent-overview.js and, in the Sessions sheet, web/app.js). */
+.agents-next-btn[data-next-kind="done"] {
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.agents-next-btn[data-next-kind="done"]:hover:not(:disabled) {
+  background: var(--surface-3);
 }
 
 .agents-next-btn:disabled {
