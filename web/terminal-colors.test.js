@@ -317,3 +317,65 @@ test("sessionState follows the order Offline, Needs you, Error, Done, Working, I
   expect(sessionState({ agentName: "codex", agentStatus: "working" })).toBe("working");
   expect(sessionState()).toBeNull();
 });
+
+// Look slice 10: the one state a workspace tab shows.
+test("tabState gives a tab one of the six states", () => {
+  const { tabState } = require("./terminal-colors");
+  const claude = { connection: "connected", agentName: "claude" };
+  expect(tabState({ ...claude, agentStatus: "working", attention: "needs-input", connection: "reconnecting" })).toBe("offline");
+  expect(tabState({ ...claude, agentStatus: "blocked" })).toBe("needs-you");
+  expect(tabState({ ...claude, agentStatus: "idle", attention: "error" })).toBe("error");
+  expect(tabState({ ...claude, agentStatus: "idle", attention: "done" })).toBe("done");
+  expect(tabState({ ...claude, agentStatus: "working" })).toBe("working");
+  expect(tabState({ ...claude, agentStatus: "idle" })).toBe("idle");
+});
+
+test("a plain shell has no tab state, also while it runs a command", () => {
+  const { tabState } = require("./terminal-colors");
+  expect(tabState({ connection: "connected" })).toBeNull();
+  expect(tabState({ connection: "connected", running: true })).toBeNull();
+  // An info notification puts nothing on the tab (design 3.3).
+  expect(tabState({ connection: "connected", attention: "info" })).toBeNull();
+  expect(tabState()).toBeNull();
+});
+
+test("a non-zero exit is Error on the tab, below Offline and Needs you", () => {
+  const { tabState } = require("./terminal-colors");
+  expect(tabState({ connection: "connected", exitStatus: "error" })).toBe("error");
+  const claude = { connection: "connected", agentName: "claude" };
+  expect(tabState({ ...claude, agentStatus: "idle", exitStatus: "error" })).toBe("error");
+  expect(tabState({ ...claude, agentStatus: "idle", attention: "done", exitStatus: "error" })).toBe("error");
+  expect(tabState({ ...claude, agentStatus: "blocked", exitStatus: "error" })).toBe("needs-you");
+  expect(tabState({ connection: "disconnected", exitStatus: "error" })).toBe("offline");
+  // Ctrl+C's 130 and a running command never reach the tab as "error"
+  // (web/app.js sets exitStatus only then); an empty exitStatus is no error.
+  expect(tabState({ connection: "connected", exitStatus: "" })).toBeNull();
+});
+
+test("reconnecting and disconnected tabs are Offline, whatever their panes say", () => {
+  const { tabState, workspaceConnection } = require("./terminal-colors");
+  expect(workspaceConnection(["connected", "reconnecting"])).toBe("reconnecting");
+  expect(workspaceConnection(["connecting"])).toBe("reconnecting");
+  expect(workspaceConnection(["reconnecting", "disconnected"])).toBe("disconnected");
+  expect(workspaceConnection(["connected", "dead"])).toBe("disconnected");
+  expect(workspaceConnection(["connected", "connected"])).toBe("connected");
+  expect(workspaceConnection([])).toBeNull();
+  const claude = { agentName: "claude", agentStatus: "blocked" };
+  for (const statuses of [["connected", "reconnecting"], ["disconnected"], ["connecting"]]) {
+    expect(tabState({ ...claude, connection: workspaceConnection(statuses) })).toBe("offline");
+    expect(tabState({ connection: workspaceConnection(statuses) })).toBe("offline");
+  }
+  expect(tabState({ ...claude, connection: workspaceConnection(["connected"]) })).toBe("needs-you");
+  // No pane known yet is not Offline.
+  expect(tabState({ ...claude, connection: workspaceConnection([]) })).toBe("needs-you");
+});
+
+test("web/app.js sets the tab state from tabState and the connection from workspaceConnection", () => {
+  const { readFileSync } = require("node:fs");
+  const { fileURLToPath } = require("node:url");
+  const appJs = readFileSync(fileURLToPath(new URL("./app.js", import.meta.url)), "utf8");
+  expect(appJs).toContain("TerminalColors.tabState?.(signals)");
+  expect(appJs).toContain("TerminalColors.workspaceConnection?.(normalizedStatuses)");
+  expect(appJs).toContain("tab.dataset.state = state || \"\";");
+  expect(appJs).toContain('<span class="tab-attention state-shape" role="img" hidden></span>');
+});

@@ -160,3 +160,39 @@ test("touch layouts pin the xterm helper textarea to the terminal's top-left", (
   expect(resolve(tablet, "top")).toBeUndefined();
   expect(resolve(".xterm .xterm-helper-textarea", "top")).toBeUndefined();
 });
+
+// Look slice 10: a tab shows one 12 px state shape where the 8 px attention
+// dot was, and a lost connection is the Offline shape, not a pulse or red.
+test("the tab state shape is 12 px and sits outside the tab grid", () => {
+  const appJs = readFileSync(fileURLToPath(new URL("./app.js", import.meta.url)), "utf8");
+  // The tab's markup carries the shape element with the shared class.
+  expect(appJs).toContain('<span class="tab-attention state-shape" role="img" hidden></span>');
+  expect(px(resolve(".state-shape", "width"))).toBe(12);
+  expect(px(resolve(".state-shape", "height"))).toBe(12);
+  // No rule for the tab's shape sizes it otherwise (the old dot was 8 px).
+  for (const rule of rules) {
+    if (!rule.selectors.some((selector) => selector.includes("tab-attention"))) continue;
+    for (const prop of ["width", "height", "min-width", "min-height", "flex"]) {
+      expect({ selectors: rule.selectors, prop, value: rule.decls[prop] }).toEqual({
+        selectors: rule.selectors,
+        prop,
+        value: undefined,
+      });
+    }
+  }
+  // Absolutely placed in the corner (above the shared rule's position).
+  expect(resolve(".tab > .tab-attention", "position")).toBe("absolute");
+  expect(resolve(".tab > .tab-attention", "top")).toBe("4px");
+  expect(resolve(".tab > .tab-attention", "right")).toBe("4px");
+});
+
+test("a reconnecting or disconnected tab neither pulses, dims nor turns red", () => {
+  for (const selector of [".tab.reconnecting", ".tab.disconnected"]) {
+    expect({ selector, animation: resolve(selector, "animation"), opacity: resolve(selector, "opacity") }).toEqual({
+      selector,
+      animation: undefined,
+      opacity: undefined,
+    });
+  }
+  expect(resolve(".tab.disconnected .tab-dot", "background-color")).toBeUndefined();
+});

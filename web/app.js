@@ -2811,7 +2811,15 @@ class ExtraKeysManager {
         chip.dataset.replyId = reply.id;
         chip.setAttribute("role", "button");
         chip.setAttribute("aria-label", reply.ariaLabel);
-        chip.textContent = reply.label;
+        // A menu number is drawn as a key (look slice 11); the chip's text
+        // and name stay the same.
+        if (/^[0-9]$/.test(reply.label)) {
+          const key = document.createElement("kbd");
+          key.textContent = reply.label;
+          chip.append(key);
+        } else {
+          chip.textContent = reply.label;
+        }
         return chip;
       }),
     );
@@ -13422,6 +13430,9 @@ class TerminalManager {
     const agentName = agentTerminal?.agentName || null;
     const agentState = agentTerminal?.agentState || null;
     const agentStatus = agentTerminal?.agentStatus || null;
+    const agentRunning = Boolean(
+      agentTerminal?.running ?? agentTerminal?.busy,
+    );
     const agentWorking = TerminalColors.isAgentWorking
       ? TerminalColors.isAgentWorking({ agentStatus, agentState })
       : ["thinking", "responding"].includes(String(agentState || ""));
@@ -13486,6 +13497,7 @@ class TerminalManager {
       agentName,
       agentState,
       agentStatus,
+      agentRunning,
       agentWorking,
       recentTools,
       ports,
@@ -13568,20 +13580,22 @@ class TerminalManager {
     tab.dataset.ports = snapshot.ports.join(",");
     tab.dataset.isWorktree = snapshot.isWorktree ? "true" : "false";
     tab.dataset.exitStatus = snapshot.exitStatus || "";
-    tab.title = this.composeWorkspaceTooltip(snapshot);
-
-    const attentionDot = tab.querySelector(".tab-attention");
     tab.dataset.attention = snapshot.attentionKind || "";
-    if (attentionDot) {
-      attentionDot.hidden = !snapshot.attentionKind;
-      attentionDot.dataset.kind = snapshot.attentionKind || "";
-      attentionDot.setAttribute(
-        "aria-label",
-        snapshot.attentionKind
-          ? ATTENTION_KIND_LABELS[snapshot.attentionKind] || "Attention"
-          : "",
-      );
-    }
+
+    // The tab's one state (look slice 10). The connection part is kept by
+    // applyWorkspaceConnectionState, which applies the state again.
+    const stateSignals = this.getWorkspaceTabSignals(tab);
+    Object.assign(stateSignals, {
+      agentName: snapshot.agentName,
+      agentStatus: snapshot.agentStatus,
+      agentState: snapshot.agentState,
+      running: snapshot.agentRunning,
+      attention: snapshot.attentionKind,
+      exitStatus: snapshot.exitStatus,
+      tooltip: this.composeWorkspaceTooltip(snapshot),
+    });
+    this.applyWorkspaceTabState(tab);
+
     const progressEl = tab.querySelector(".tab-progress");
     const progress = snapshot.progress;
     tab.dataset.progress = progress ? progress.state : "";
@@ -13964,6 +13978,44 @@ class TerminalManager {
     }
   }
 
+  // What decides a tab's state, kept per tab element: the signals of its
+  // last snapshot and its connection (see applyWorkspaceTabState).
+  getWorkspaceTabSignals(tab) {
+    if (!this.workspaceTabSignals) this.workspaceTabSignals = new WeakMap();
+    let signals = this.workspaceTabSignals.get(tab);
+    if (!signals) {
+      signals = {};
+      this.workspaceTabSignals.set(tab, signals);
+    }
+    return signals;
+  }
+
+  // One state per tab (look slice 10, design section 3.1): Offline, Needs
+  // you, Error, Done, Working or Idle, from TerminalColors.tabState. The tab
+  // carries it as data-state; its .tab-attention element (once the 8 px
+  // attention dot) is the 12 px state shape, drawn by the .state-shape rules,
+  // with the state's name as its accessible name, and the tab's tooltip says
+  // it too. A plain shell with nothing to report shows no shape.
+  applyWorkspaceTabState(tab) {
+    const { tooltip = "", ...signals } = this.getWorkspaceTabSignals(tab);
+    const state = TerminalColors.tabState?.(signals) ?? null;
+    const label = state
+      ? window.AgentOverview?.STATE_LABELS?.[state] || state
+      : "";
+    tab.dataset.state = state || "";
+    if (tooltip) tab.title = label ? `${tooltip}\nState: ${label}` : tooltip;
+    const shape = tab.querySelector(".tab-attention");
+    if (!shape) return;
+    shape.hidden = !state;
+    for (const name of Array.from(shape.classList)) {
+      if (name.startsWith("state-") && name !== "state-shape") {
+        shape.classList.remove(name);
+      }
+    }
+    if (state) shape.classList.add(`state-${state}`);
+    shape.setAttribute("aria-label", label);
+  }
+
   getWorkspaceAttention(terminals = []) {
     const signals = window.TaskSignals;
     const unseen = terminals.filter((terminal) =>
@@ -14068,6 +14120,10 @@ class TerminalManager {
       "reconnecting",
       !hasDisconnectedPane && hasReconnectingPane,
     );
+    // A lost connection is the tab's Offline state (look slice 10).
+    this.getWorkspaceTabSignals(tab).connection =
+      TerminalColors.workspaceConnection?.(normalizedStatuses) ?? null;
+    this.applyWorkspaceTabState(tab);
   }
 
   parseOsc7Cwd(data) {
@@ -15067,8 +15123,6 @@ class TerminalManager {
     }
 
     const counts = overview.summaryCounts(sessions, seen, opts);
-    const next = overview.nextTarget(sessions, seen, opts);
-
     const chip = this.agentsSummaryChip;
     if (chip) {
       const showChip =
@@ -15098,15 +15152,19 @@ class TerminalManager {
       if (summary) summary.textContent = overview.summaryText(counts).text;
       const nextBtn = document.getElementById("sessions-next-agent");
       if (nextBtn) {
-        nextBtn.disabled = !next;
-        const label = next
-          ? `Go to ${listOptions.getTitle(next)}`
-          : "Nothing needs you";
-        nextBtn.title = label;
-        nextBtn.setAttribute(
-          "aria-label",
-          next ? `Next agent: ${label}` : `Next agent: ${label}`,
-        );
+        // The same words as the Agents panel's Next (look slice 11): "Next
+        // request" (amber) or "Next done" (neutral), disabled "Next" when
+        // nothing is left to visit.
+        const model = overview.nextButton(sessions, seen, {
+          ...opts,
+          getTitle: listOptions.getTitle,
+        });
+        nextBtn.disabled = !model.target;
+        if (model.kind) nextBtn.dataset.nextKind = model.kind;
+        else delete nextBtn.dataset.nextKind;
+        if (nextBtn.textContent !== model.label) nextBtn.textContent = model.label;
+        nextBtn.title = model.title;
+        nextBtn.setAttribute("aria-label", model.ariaLabel);
       }
     }
   }
@@ -19224,7 +19282,7 @@ class TerminalManager {
         <span class="tab-signal-badge" hidden aria-hidden="true"></span>
       </span>
       <button class="tab-close" title="Close workspace" aria-label="Close workspace">&times;</button>
-      <span class="tab-attention" role="img" hidden></span>
+      <span class="tab-attention state-shape" role="img" hidden></span>
       <span class="tab-progress" hidden aria-hidden="true"></span>
     `;
     // textContent: a cwd basename is user data, never markup.
@@ -19955,8 +20013,15 @@ class TerminalManager {
     });
     const state = indicator?.state || this.normalizeConnectionStatus(status);
     const label = indicator?.label || this.getConnectionStatusLabel(state);
-    this.connectionStatus.className = "status-dot " + state;
+    // Connected is a muted dot; a lost connection is the Offline state shape
+    // (look slice 10, design 3.4 item 8). The dot's glyph stays as text.
+    const offline = ["connecting", "reconnecting", "disconnected"].includes(
+      state,
+    );
+    this.connectionStatus.className =
+      "status-dot " + state + (offline ? " state-shape state-offline" : "");
     this.connectionStatus.title = label;
+    this.connectionStatus.setAttribute("aria-label", label);
   }
 
   changeFontSize(delta) {

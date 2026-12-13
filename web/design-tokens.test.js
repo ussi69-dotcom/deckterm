@@ -504,23 +504,8 @@ const SLICE_4_KEPT = [
   ["tabs", ".tab.multicolor.active", "box-shadow"],
   ["tabs", ".tab.multicolor .tab-dot", "background"],
   ["modals", ".legend-gradient", "background"],
-  // Blue that means running or a tab signal: state shapes on tabs, slice 10.
-  ["tabs", '.tab[data-primary-signal="running"]', "border-color"],
-  ["tabs", '.tab[data-primary-signal="running"] .tab-signal-badge', "background"],
-  ["tabs", '.tab[data-primary-signal="running"] .tab-signal-badge', "border-color"],
-  ["tabs", '.tab[data-primary-signal="running"] .tab-signal-badge', "color"],
-  ["tabs", '.tab[data-primary-signal="running"] .tab-signal-badge::before', "background"],
-  ["tabs", '.tab-attention[data-kind="info"]', "background"],
-  ["tabs", ".tab-progress", "background"],
-  ["tabs", ".tab-progress::after", "background"],
-  ["tabs", '.tab[data-primary-signal="ports"]', "border-color"],
-  ["tabs", '.tab[data-primary-signal="ports"] .tab-signal-badge', "background"],
-  ["tabs", '.tab[data-primary-signal="ports"] .tab-signal-badge', "border-color"],
-  ["tabs", '.tab[data-primary-signal="ports"] .tab-signal-badge', "color"],
-  // Running in the Sessions list: state shapes in the lists, slice 9.
-  ["toolbar rows", ".session-chip-running", "border-color"],
-  ["toolbar rows", ".session-chip-running", "background"],
-  ["toolbar rows", ".session-chip-running", "color"],
+  // Slice 10 took the blue of running and of the tab signals (state shapes
+  // on tabs): those entries left this list with their literals.
   // White ink on the red close and confirm fills: decided with the error
   // colour (slice 8).
   ["terminal container and tiles", ".tile-close-btn:hover, .tile-close-btn:focus-visible", "color"],
@@ -728,14 +713,15 @@ const OWNERS = {
   reconnect: ["kept", "the reconnect overlay over a terminal"],
   // Slice 6 emptied its four owners (amber, git "modified", the Accent ink)
   // and slice 11's Next button: they read tokens now. The palette fallbacks
-  // stay literal on purpose.
+  // stay literal on purpose. Slice 9 emptied "lists" (the state colours in
+  // the Sessions list, the Agents tier pills and the phone summary chip),
+  // and slice 10 "tabs" (the tab signals, the attention dot, the progress
+  // line and the connecting chip). Slice 11 emptied "quickReplies" (the
+  // blue tint of the quick-reply chips while the agent waits).
   palette: ["kept", "the workspace palette's first three colours (no amber since slice 6) and its legend"],
   errorInk: [8, "white ink and hover fill of the red confirm buttons, decided with the error colour"],
   setupState: [8, "done and error colours of the Setup checks, decided with the state colours"],
   stateTint: [8, "error tints of the error box and the delete hover, decided with the error colour"],
-  lists: [9, "state colours in the Sessions list, the Agents tier pills and the phone summary chip"],
-  tabs: [10, "tab signals, attention dot, progress line and the connecting chip"],
-  quickReplies: [11, "the quick-reply chips while the agent waits"],
   brand: [12, "the brand mark: one colour"],
   topBar: [12, "the Sessions button, server load chips and the phone action bars (top bar look)"],
   overlays: [13, "floating bars over the terminal area and the file editor's backdrop"],
@@ -776,55 +762,6 @@ const SLICE_5_ALLOWED = [
   ["styles.css", ".setup-check.failed span", "color", "setupState"],
   ["styles.css", ".file-item .file-actions button.danger:hover", "background", "stateTint"],
   ["styles.css", ".error", "background", "stateTint"],
-  ["styles.css", ".session-chip-running", "border-color", "lists"],
-  ["styles.css", ".session-chip-running", "background", "lists"],
-  ["styles.css", ".session-chip-running", "color", "lists"],
-  ["styles.css", ".session-chip-attention[data-kind=\"done\"]", "border-color", "lists"],
-  ["styles.css", ".session-chip-attention[data-kind=\"done\"]", "background", "lists"],
-  ["styles.css", ".session-chip-attention[data-kind=\"done\"]", "color", "lists"],
-  ["styles.css", ".session-chip-attention[data-kind=\"error\"]", "border-color", "lists"],
-  ["styles.css", ".session-chip-attention[data-kind=\"error\"]", "background", "lists"],
-  ["styles.css", ".session-chip-attention[data-kind=\"error\"]", "color", "lists"],
-  ["styles.css", "[data-tier=\"1\"].agents-row-status, .agent-tier-icon[data-tier=\"1\"]", "border-color", "lists"],
-  ["styles.css", "[data-tier=\"1\"].agents-row-status, .agent-tier-icon[data-tier=\"1\"]", "background", "lists"],
-  ["styles.css", "[data-tier=\"1\"].agents-row-status, .agent-tier-icon[data-tier=\"1\"]", "color", "lists"],
-  ["styles.css", "[data-tier=\"2\"].agents-row-status, .agent-tier-icon[data-tier=\"2\"]", "border-color", "lists"],
-  ["styles.css", "[data-tier=\"2\"].agents-row-status, .agent-tier-icon[data-tier=\"2\"]", "background", "lists"],
-  ["styles.css", "[data-tier=\"2\"].agents-row-status, .agent-tier-icon[data-tier=\"2\"]", "color", "lists"],
-  ["styles.css", "[data-tier=\"5\"].agents-row-status, .agent-tier-icon[data-tier=\"5\"]", "border-color", "lists"],
-  ["styles.css", "[data-tier=\"5\"].agents-row-status, .agent-tier-icon[data-tier=\"5\"]", "background", "lists"],
-  ["styles.css", "[data-tier=\"5\"].agents-row-status, .agent-tier-icon[data-tier=\"5\"]", "color", "lists"],
-  ["styles.css", ".agents-summary-chip[data-attention=\"done\"]", "border-color", "lists"],
-  ["styles.css", ".agents-summary-chip[data-attention=\"done\"]", "background", "lists"],
-  ["styles.css", ".agents-summary-chip[data-attention=\"done\"]", "color", "lists"],
-  ["styles.css", ".tab[data-primary-signal=\"running\"]", "border-color", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"running\"] .tab-signal-badge", "background", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"running\"] .tab-signal-badge", "border-color", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"running\"] .tab-signal-badge", "color", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"running\"] .tab-signal-badge::before", "background", "tabs"],
-  ["styles.css", ".tab[data-exit-status=\"error\"]", "border-color", "tabs"],
-  ["styles.css", ".tab-attention[data-kind=\"done\"]", "background", "tabs"],
-  ["styles.css", ".tab-attention[data-kind=\"error\"]", "background", "tabs"],
-  ["styles.css", ".tab-attention[data-kind=\"info\"]", "background", "tabs"],
-  ["styles.css", ".tab-progress", "background", "tabs"],
-  ["styles.css", ".tab-progress::after", "background", "tabs"],
-  ["styles.css", ".tab-progress[data-state=\"error\"]::after", "background", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"agent-responding\"]", "border-color", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"agent-responding\"] .tab-signal-badge", "background", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"agent-responding\"] .tab-signal-badge", "border-color", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"agent-responding\"] .tab-signal-badge", "color", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"ports\"]", "border-color", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"ports\"] .tab-signal-badge", "background", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"ports\"] .tab-signal-badge", "border-color", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"ports\"] .tab-signal-badge", "color", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"worktree\"]", "border-color", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"worktree\"] .tab-signal-badge", "background", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"worktree\"] .tab-signal-badge", "border-color", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"worktree\"] .tab-signal-badge", "color", "tabs"],
-  ["styles.css", ".tile[data-connection-status=\"connecting\"]::after, .tile[data-connection-status=\"reconnecting\"]::after", "background", "tabs"],
-  ["styles.css", ".quick-replies-row[data-state=\"waiting\"] .ek-chip", "background", "quickReplies"],
-  ["styles.css", ".quick-replies-row[data-state=\"waiting\"] .ek-chip", "border-color", "quickReplies"],
-  ["styles.css", ".quick-replies-row[data-state=\"waiting\"] .ek-chip", "color", "quickReplies"],
   ["styles.css", ".toolbar-brand", "color", "brand"],
   ["styles.css", ".sessions-trigger", "border-color", "topBar"],
   ["styles.css", ".sessions-trigger", "background", "topBar"],
@@ -1321,4 +1258,270 @@ test("timestamps, counts and kbd read the mono family with tabular figures", () 
       numeric: resolve(selector, "font-variant-numeric"),
     }).toEqual({ selector, family: "var(--font-mono)", numeric: "tabular-nums" });
   }
+});
+
+// Slice 9: state shapes in the lists (design 3.1). Each state has a 12 px
+// shape drawn in CSS from its state token; the Agents rows' status lost its
+// pill and its fixed 88 px width; the Sessions rows' tier icon is the shape
+// itself; Resume and a running shell are neutral; the phone chip takes the
+// state colours. The slice adds no motion.
+// State, its token and its tier number (Offline has no tier: slice 10).
+const SHAPE_TONES = {
+  "needs-you": ["var(--needs)", 0],
+  working: ["var(--working)", 2],
+  done: ["var(--done)", 1],
+  idle: ["var(--muted)", 3],
+  error: ["var(--error)", 7],
+  offline: ["var(--offline)", null],
+};
+const shapeRules = () =>
+  everyDeclaration(SHEETS["styles.css"]).filter((d) =>
+    /state-shape|\.agent-tier-icon\[data-tier="[01237]"\]/.test(d.selector),
+  );
+
+test("each of the six state shapes reads its state token", () => {
+  for (const [state, [tone, tier]] of Object.entries(SHAPE_TONES)) {
+    expect({ state, color: resolve(`.state-shape.state-${state}`, "color") }).toEqual({ state, color: tone });
+    if (tier !== null) {
+      // The label and the Sessions tier icon share one colour rule per tier.
+      const selector = `[data-tier="${tier}"].agents-row-status, .agent-tier-icon[data-tier="${tier}"]`;
+      const colors = everyDeclaration(SHEETS["styles.css"])
+        .filter((d) => d.selector === selector && d.prop === "color")
+        .map((d) => d.value);
+      expect({ state, colors }).toEqual({ state, colors: [tone] });
+    }
+  }
+  // Inside Done and Error the mark is the darkest surface.
+  const marks = shapeRules().filter((d) => /::after$/.test(d.selector) && /surface-0/.test(d.value));
+  expect(marks.some((d) => d.selector.includes("state-done::after"))).toBe(true);
+  expect(marks.some((d) => d.selector.includes("state-error::after"))).toBe(true);
+  // Every colour in the shape rules is a token.
+  for (const d of shapeRules()) {
+    expect({ selector: d.selector, prop: d.prop, literals: d.value.match(ANY_LITERAL) ?? [] }).toEqual({
+      selector: d.selector,
+      prop: d.prop,
+      literals: [],
+    });
+  }
+});
+
+test("a shape is a 12 px square, in the Agents rows and as the Sessions tier icon", () => {
+  const box = everyDeclaration(SHEETS["styles.css"]).filter((d) => d.selector.split(", ")[0] === ".state-shape");
+  const props = Object.fromEntries(box.map((d) => [d.prop, d.value]));
+  expect({ width: props.width, height: props.height, flex: props.flex }).toEqual({
+    width: "12px",
+    height: "12px",
+    flex: "0 0 12px",
+  });
+  const selectors = box[0].selector.split(", ");
+  for (const tier of ["0", "1", "2", "3", "7"]) {
+    expect(selectors).toContain(`.agent-tier-icon[data-tier="${tier}"]`);
+  }
+  // Rows without a state keep a neutral glyph in the shape's place.
+  expect(selectors).not.toContain('.agent-tier-icon[data-tier="4"]');
+  expect(selectors).not.toContain('.agent-tier-icon[data-tier="5"]');
+});
+
+test("the Agents status has no pill and no fixed width, and hides the glyph only next to a shape", () => {
+  expect(resolve(".agents-row-status", "width")).toBeUndefined();
+  expect(resolve(".agents-row-status", "border-radius")).toBeUndefined();
+  expect(resolve(".agents-row .agents-row-status", "background")).toBe("none");
+  expect(resolve(".agents-row .agents-row-status", "border-color")).toBe("transparent");
+  // The glyph stays in the page: clipped, never display: none.
+  const hidden = ".state-shape + .agents-row-status > .agents-row-icon";
+  expect(resolve(hidden, "clip-path")).toBe("inset(50%)");
+  expect(resolve(hidden, "display")).toBeUndefined();
+  expect(resolve(".agents-row-icon", "width")).toBe("12px");
+});
+
+test("Resume and a running shell are neutral, the phone chip takes the state colours", () => {
+  expect(resolve('[data-tier="5"].agents-row-status', "color")).toBe("var(--secondary)");
+  expect(resolve(".agent-tier-icon", "color")).toBe("var(--secondary)");
+  expect(resolve(".agent-tier-icon", "border")).toBeUndefined();
+  expect(resolve(".session-chip-running", "color")).toBe("var(--secondary)");
+  expect(resolve('.agents-summary-chip[data-attention="done"]', "color")).toBe("var(--done)");
+  expect(resolve('.agents-summary-chip[data-attention="error"]', "color")).toBe("var(--error)");
+  expect(resolve('.session-chip-attention[data-kind="done"]', "color")).toBe("var(--done)");
+  expect(resolve('.session-chip-attention[data-kind="error"]', "color")).toBe("var(--error)");
+});
+
+test("the state shapes add no motion", () => {
+  const rules = [
+    ...shapeRules(),
+    ...everyDeclaration(SHEETS["styles.css"]).filter((d) => /agents-row-(state|status|icon)/.test(d.selector)),
+  ];
+  expect(rules.length).toBeGreaterThan(20);
+  expect(rules.filter((d) => /^(transition|animation)/.test(d.prop))).toEqual([]);
+});
+
+test("no kept entry names slice 9 as its owner any more", () => {
+  expect(Object.entries(OWNERS).filter(([, [slice]]) => slice === 9)).toEqual([]);
+  expect(SLICE_4_KEPT.filter(([, selector]) => selector === ".session-chip-running")).toEqual([]);
+});
+
+// Slice 10: state shapes on tabs and the connection (design 3.1, 3.4 items 3,
+// 5 and 8). A tab's signal badge is neutral (the agent's name, "Running",
+// ports, worktree): what a session is doing is its state shape. Connected is
+// a muted dot, and a lost connection is the Offline shape, never red.
+test("tab signal badges are neutral, and responding is no longer green", () => {
+  const badge = (signal) => `.tab[data-primary-signal="${signal}"] .tab-signal-badge`;
+  const tab = (signal) => `.tab[data-primary-signal="${signal}"]`;
+  for (const signal of ["agent", "agent-responding"]) {
+    expect({ signal, color: resolve(badge(signal), "color"), edge: resolve(tab(signal), "border-color") }).toEqual({
+      signal,
+      color: "var(--text)",
+      edge: "var(--border)",
+    });
+  }
+  for (const signal of ["running", "ports", "worktree"]) {
+    expect({
+      signal,
+      color: resolve(badge(signal), "color"),
+      background: resolve(badge(signal), "background"),
+      edge: resolve(tab(signal), "border-color"),
+    }).toEqual({ signal, color: "var(--secondary)", background: "var(--surface-3)", edge: "var(--border)" });
+  }
+  expect(resolve(`${badge("running")}::before`, "background")).toBe("currentColor");
+  // No green in the tab's signal, state, exit and progress rules any more
+  // (the workspace colours of .tab-dot and .tab.multicolor are a palette).
+  const tabRules = everyDeclaration(SHEETS["styles.css"]).filter((d) =>
+    /data-primary-signal|tab-signal-badge|tab-attention|data-exit-status|tab-progress|data-state|\.tab\.(reconnecting|disconnected)/.test(d.selector),
+  );
+  expect(tabRules.length).toBeGreaterThan(20);
+  expect(tabRules.filter((d) => /--done|--accent-green|#3fb950|63, 185, 80/.test(d.value))).toEqual([]);
+});
+
+test("the connection dot is muted when connected and Offline otherwise", () => {
+  expect(resolve(".status-dot.connected", "color")).toBe("var(--muted)");
+  expect(resolve(".status-dot.disconnected", "color")).toBe("var(--offline)");
+  expect(resolve(".status-dot.connecting", "color")).toBe("var(--offline)");
+  // The live-session dot in the Sessions rows reads like the connected dot.
+  expect(resolve(".session-badge.active", "color")).toBe("var(--muted)");
+  // The connecting chip over a terminal reads tokens.
+  expect(resolve('.tile[data-connection-status="connecting"]::after', "background")).toBe("color-mix(in srgb, var(--surface-1) 92%, transparent)");
+});
+
+test("a non-zero exit and the progress line read the state tokens", () => {
+  expect(resolve('.tab[data-exit-status="error"]', "border-color")).toBe("color-mix(in srgb, var(--error) 40%, transparent)");
+  expect(resolve(".tab-progress::after", "background")).toBe("var(--working)");
+  expect(resolve('.tab-progress[data-state="error"]::after', "background")).toBe("var(--error)");
+});
+
+test("the tab's state shape adds no motion; only Needs you keeps its ring until slice 14", () => {
+  const shapeHost = everyDeclaration(SHEETS["styles.css"]).filter((d) => /\.tab-attention/.test(d.selector));
+  const moving = shapeHost.filter((d) => /^(transition|animation)/.test(d.prop));
+  expect(moving.map((d) => [d.selector, d.value])).toEqual([
+    ['.tab[data-state="needs-you"] > .tab-attention', "tab-attention-ring 2s ease-out infinite"],
+    // Under reduced motion it stops (animation and transition: none).
+    ['.tab[data-primary-signal="running"] .tab-signal-badge::before, .tab[data-state="needs-you"] > .tab-attention, .tab-progress::after', "none"],
+    ['.tab[data-primary-signal="running"] .tab-signal-badge::before, .tab[data-state="needs-you"] > .tab-attention, .tab-progress::after', "none"],
+  ]);
+  // No colour of its own: the state class gives it.
+  expect(shapeHost.filter((d) => /^(background|color|box-shadow)$/.test(d.prop)).map((d) => d.selector)).toEqual([
+    '.tab-attention[data-kind="needs-input"]',
+  ]);
+});
+
+test("no kept entry names slice 10 as its owner any more", () => {
+  expect(Object.entries(OWNERS).filter(([, [slice]]) => slice === 10)).toEqual([]);
+  expect(SLICE_4_KEPT.filter(([section, selector]) => section === "tabs" && !/tab-dot|multicolor/.test(selector))).toEqual([]);
+});
+
+// Slice 11: the "needs you" look on Next and the quick replies (design 6).
+// Next keeps its amber rule (pinned in NEEDS_YOU above) for "Next request";
+// when only done or error sessions are left to visit it is a neutral button
+// that says "Next done". While the agent waits for an answer, the quick-reply
+// row carries the prompt bracket of the approved look (an amber edge with a
+// short tick at its top and bottom, drawn in the row's own left border, so a
+// chip never scrolls over it) and the chips take the answer-button look, the
+// menu numbers drawn as keys. The chips read tokens, so slice 11's kept
+// entries left the list with their literals.
+test('"Next done" is a neutral button, and the label never wraps', () => {
+  const done = '.agents-next-btn[data-next-kind="done"]';
+  expect({
+    color: resolve(done, "color"),
+    background: resolve(done, "background"),
+    edge: resolve(done, "border-color"),
+    hover: resolve(`${done}:hover:not(:disabled)`, "background"),
+  }).toEqual({
+    color: "var(--text)",
+    background: "var(--surface-2)",
+    edge: "var(--border-strong)",
+    hover: "var(--surface-3)",
+  });
+  expect(resolve(".agents-next-btn", "white-space")).toBe("nowrap");
+});
+
+test("while the agent waits, the quick-reply row shows the prompt bracket and answer buttons", () => {
+  const row = '.quick-replies-row[data-state="waiting"]';
+  // The bracket lives in an 8 px left border that a negative margin moves
+  // into the extra keys' padding, so the chips keep their place.
+  expect(resolve(".quick-replies-row", "border-left")).toBe("8px solid transparent");
+  expect(resolve(".quick-replies-row", "margin-left")).toBe("-8px");
+  const bracket = String(resolve(row, "background")).replace(/\s+/g, " ");
+  expect(bracket.match(/linear-gradient\(var\(--needs\), var\(--needs\)\)/g)?.length).toBe(3);
+  expect(bracket).toContain("left top / 2px 100% no-repeat border-box");
+  expect(bracket).toContain("left top / 8px 2px no-repeat border-box");
+  expect(bracket).toContain("left bottom / 8px 2px no-repeat border-box");
+  const chip = `${row} .ek-chip`;
+  expect({
+    background: resolve(chip, "background"),
+    edge: resolve(chip, "border-color"),
+    color: resolve(chip, "color"),
+    radius: resolve(chip, "border-radius"),
+    pressed: resolve(`${chip}:active`, "background"),
+    numberPadding: resolve(`${chip}:has(> kbd)`, "padding"),
+  }).toEqual({
+    background: "var(--surface-2)",
+    edge: "var(--border)",
+    color: "var(--text)",
+    radius: "var(--radius-sm)",
+    pressed: "var(--surface-3)",
+    numberPadding: "0 10px",
+  });
+  const key = `${chip} > kbd`;
+  expect({
+    family: resolve(key, "font-family"),
+    size: resolve(key, "font-size"),
+    color: resolve(key, "color"),
+    edge: resolve(key, "border"),
+    numeric: resolve(key, "font-variant-numeric"),
+  }).toEqual({
+    family: "var(--font-mono)",
+    size: "var(--type-caption-size)",
+    color: "var(--secondary)",
+    edge: "1px solid var(--border)",
+    numeric: "tabular-nums",
+  });
+  // While the agent is busy a number is plain chip text, as before.
+  expect(resolve(".ek-chip > kbd", "font")).toBe("inherit");
+  // The edge fade never hides the bracket.
+  for (const selector of [`${row}.ek-fade-start`, `${row}.ek-fade-start.ek-fade-end`]) {
+    for (const prop of ["mask-image", "-webkit-mask-image"]) {
+      expect({ selector, prop, value: String(resolve(selector, prop)).replace(/\s+/g, " ").slice(0, 51) }).toEqual({
+        selector,
+        prop,
+        value: "linear-gradient(to right, #000 8px, transparent 8px",
+      });
+    }
+  }
+  // No blue tint is left on the chips.
+  const chipRules = everyDeclaration(SHEETS["styles.css"]).filter((d) => /quick-replies|ek-chip/.test(d.selector));
+  expect(chipRules.filter((d) => /--working|--accent-blue|31, 111, 235|88, 166, 255|#cae8ff/i.test(d.value))).toEqual([]);
+});
+
+test("app.js draws a menu number of the quick replies as a key", () => {
+  const app = readFileSync(fileURLToPath(new URL("./app.js", import.meta.url)), "utf8");
+  const start = app.indexOf("  renderQuickReplies() {");
+  expect(start).toBeGreaterThan(-1);
+  const block = app.slice(start, app.indexOf("\n  }\n", start));
+  expect(block).toContain('document.createElement("kbd")');
+  expect(block).toContain("/^[0-9]$/.test(reply.label)");
+  // The chip's name and the key it sends stay as they were.
+  expect(block).toContain('chip.setAttribute("aria-label", reply.ariaLabel)');
+  expect(block).toContain("chip.dataset.key = reply.key");
+});
+
+test("no kept entry names slice 11 as its owner any more", () => {
+  expect(Object.entries(OWNERS).filter(([, [slice]]) => slice === 11)).toEqual([]);
 });

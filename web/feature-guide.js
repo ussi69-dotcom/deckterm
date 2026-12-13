@@ -24,7 +24,7 @@
     agents:
       "Show or hide the Agents panel: every session by project, the ones that need you first",
     "next-agent":
-      "Jump to the next session that needs your answer or finished while you were away",
+      "Next request goes to a session that needs your answer; Next done to one that finished or failed unseen",
     "agents-chip":
       "Counts the sessions that need you (●), have an error (×), are done (✓) or are working (◐); tap for the list",
     files:
