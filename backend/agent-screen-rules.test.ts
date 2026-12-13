@@ -360,4 +360,29 @@ describe("evaluation", () => {
       evaluate("claude", { screen: lf }),
     );
   });
+
+  // Claude 2.1.346 at phone width: the question form's footer has no
+  // "to navigate" hint, so only the DeckTerm rule can read it.
+  test("Claude's narrow question form is blocked; its footer words alone are not", () => {
+    const footer = "enter to select · esc to cancel";
+    const form = `${RULE}\n  Ask · Fruit\n\n  ❯ 1. Apple\n    2. Pear\n\n  ${footer}\n`;
+    expect(evaluate("claude", { screen: form, title: "✳ Fruit" })).toMatchObject({
+      state: "blocked",
+      ruleId: "deckterm_blocked_form_narrow",
+    });
+    // The cursor on another choice, and the footer wrapped between words.
+    const moved = form
+      .replace("❯ 1. Apple", "  1. Apple")
+      .replace("  2. Pear", "❯ 2. Pear")
+      .replace("esc to cancel", "esc to\n  cancel");
+    expect(evaluate("claude", { screen: moved, title: "✳ Fruit" })).toMatchObject({
+      state: "blocked",
+      ruleId: "deckterm_blocked_form_narrow",
+    });
+    // The same words in an answer, with no choice line under the cursor mark.
+    const prose = `${RULE}\n  Press ${footer} in that form.\n  1. Apple\n`;
+    expect(
+      evaluate("claude", { screen: prose, title: "✳ Fruit" }).ruleId,
+    ).not.toBe("deckterm_blocked_form_narrow");
+  });
 });

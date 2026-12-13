@@ -42,6 +42,15 @@
 #      "s to use this session only · Enter to save · Esc to cancel", so the
 #      rule missed and the open picker read as idle (osc_title_idle).
 #      Fixture: backend/fixtures/agent-screens/claude-2.1.330-unknown-model-picker.txt
+#   5. Added rule "deckterm_blocked_form_narrow" right after
+#      deckterm_blocked_form_wrapped. At phone width (44 columns) Claude
+#      2.1.346 drops the navigation hint from the question form's footer:
+#      "enter to select · esc to cancel". Both form rules ask for a "to
+#      navigate" hint beside "enter to select", so the form read as idle
+#      (osc_title_idle) and the phone's answer chips went away while Claude
+#      waited. The rule needs that exact footer pair and a choice line with
+#      the cursor mark ("❯ 1."), in the same region. Fixture:
+#      backend/fixtures/agent-screens/claude-2.1.346-blocked-question-form-phone.txt
 
 id = "claude"
 version = "2026.10.11.1"
@@ -152,6 +161,18 @@ any = [
   { regex = ['(?i)enter\s+to\s+select'], any = [
     { regex = ['(?i)(?:tab/arrow\s+keys|arrow\s+keys|arrows|↑/↓|↑↓)\s+to\s+navigate'] },
   ] },
+]
+
+[[rules]]
+# DeckTerm addition (see the header): the narrow form footer of Claude 2.1.346.
+id = "deckterm_blocked_form_narrow"
+state = "blocked"
+priority = 980
+region = "after_last_horizontal_rule"
+visible_blocker = true
+regex = [
+  '(?i)enter\s+to\s+select\s+·\s+esc\s+to\s+cancel',
+  '(?m)^[^\S\n]*❯[^\S\n]+\d{1,2}\.[^\S\n]',
 ]
 
 [[rules]]
