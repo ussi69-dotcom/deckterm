@@ -153,8 +153,10 @@ body {
   --tab-label-max-width: 120px;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
+  /* Spacing stays as it was (it decides the tab strip's room); the parts on
+     the 4 px scale read the space tokens (look slice 12). */
+  gap: var(--space-2);
+  padding: 6px var(--space-3);
   background: var(--bg-secondary);
   border-bottom: 1px solid var(--border-primary);
   flex-shrink: 0;
@@ -214,16 +216,15 @@ body {
 
 .session-actions .btn-new {
   height: 36px;
-  border-radius: 8px 3px 3px 8px;
+  border-radius: var(--radius-sm);
 }
 
+/* The Sessions button looks like the toolbar's other icon buttons (the quiet
+   tool button below). Its old green tint was already hidden by .btn-icon. */
 .sessions-trigger {
   position: relative;
   width: 36px;
   height: 36px;
-  border-radius: 3px 8px 8px 3px;
-  border-color: rgba(63, 185, 80, 0.28);
-  background: rgba(63, 185, 80, 0.08);
 }
 
 .sessions-trigger[aria-expanded="true"] {
@@ -315,6 +316,19 @@ body {
   border-color: var(--text);
   color: var(--text-primary);
   background: var(--surface-3);
+}
+
+/* The toolbar's icon buttons are the approved look's quiet tool buttons (look
+   slice 12): no fill and no visible edge at rest (the 1 px edge stays,
+   transparent, so no box moves), secondary ink and the small radius. Hover
+   keeps the .btn-icon hover above. :where() keeps this rule as weak as
+   .btn-icon, so every hover, pressed and open rule still wins and a pressed
+   button keeps the selected look (--surface-3 with a --text edge). */
+.toolbar :where(.btn-icon) {
+  background: transparent;
+  border-color: transparent;
+  border-radius: var(--radius-sm);
+  color: var(--secondary);
 }
 
 .btn-icon svg {
@@ -1932,7 +1946,7 @@ body.touch-input-mode .xterm .composition-view.active {
   height: 36px;
   padding: 0 12px;
   border: 1px solid transparent;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
@@ -2060,7 +2074,7 @@ body.touch-input-mode .xterm .composition-view.active {
   padding: 6px 10px;
   background: var(--bg-primary);
   border: 1px solid var(--border-primary);
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   color: var(--text-primary);
   font-size: var(--type-caption-size);
   text-overflow: ellipsis;
@@ -3557,7 +3571,7 @@ body.touch-input-mode .xterm .composition-view.active {
   min-height: 60px;
   padding: 8px 6px;
   border: 1px solid var(--border-subtle);
-  border-radius: 16px;
+  border-radius: var(--radius-sm);
   background: var(--surface-2);
   color: var(--text-primary);
   cursor: pointer;
@@ -3824,9 +3838,9 @@ body.touch-input-mode .xterm .composition-view.active {
   align-items: baseline;
   gap: 4px;
   padding: 3px 7px;
-  background: rgba(255, 255, 255, 0.03);
-  border: 1px solid rgba(255, 255, 255, 0.05);
-  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
   cursor: default;
 }
 
@@ -5242,13 +5256,15 @@ body.chrome-mobile .file-explorer-shell {
    MOBILE TOOLBAR TOGGLE
    ============================================================================= */
 
+/* The phone's menu button is a quiet tool button like the toolbar's icon
+   buttons (look slice 12). */
 .toolbar-toggle {
   display: none;
   width: 36px;
   height: 36px;
   background: transparent;
-  border: 1px solid var(--border-primary);
-  border-radius: 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
   color: var(--text-secondary);
   cursor: pointer;
   align-items: center;
@@ -5256,7 +5272,7 @@ body.chrome-mobile .file-explorer-shell {
 }
 
 .toolbar-toggle:hover {
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--surface-3);
   color: var(--text-primary);
 }
 
@@ -5376,11 +5392,8 @@ body.chrome-mobile .mobile-action-bar {
   gap: 8px;
   flex-shrink: 0;
   padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px));
-  background: linear-gradient(
-    180deg,
-    rgba(22, 27, 34, 0.98),
-    rgba(13, 17, 23, 0.98)
-  );
+  /* One surface, like the toolbar (look slice 12). */
+  background: var(--surface-1);
   border-top: 1px solid var(--border-primary);
   box-shadow: 0 -14px 32px rgba(0, 0, 0, 0.28);
 }
@@ -5484,7 +5497,7 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
   height: 44px;
   padding: 0;
   border: 1px solid transparent;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
@@ -5506,8 +5519,8 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
 }
 
 .landscape-action-btn.active {
-  border-color: rgba(88, 166, 255, 0.45);
-  background: rgba(88, 166, 255, 0.14);
+  border-color: var(--text);
+  background: var(--surface-3);
   color: var(--text-primary);
 }
 
@@ -5704,11 +5717,7 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
     gap: 8px;
     flex-shrink: 0;
     padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px));
-    background: linear-gradient(
-      180deg,
-      rgba(22, 27, 34, 0.98),
-      rgba(13, 17, 23, 0.98)
-    );
+    background: var(--surface-1);
     border-top: 1px solid var(--border-primary);
     box-shadow: 0 -14px 32px rgba(0, 0, 0, 0.28);
   }
@@ -8436,7 +8445,7 @@ body.chrome-mobile .agents-panel-toggle {
   display: inline-flex;
   align-items: center;
   flex: none;
-  color: #e8eaf0;
+  color: var(--text);
   pointer-events: none;
 }
 

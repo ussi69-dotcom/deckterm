@@ -717,13 +717,13 @@ const OWNERS = {
   // the Sessions list, the Agents tier pills and the phone summary chip),
   // and slice 10 "tabs" (the tab signals, the attention dot, the progress
   // line and the connecting chip). Slice 11 emptied "quickReplies" (the
-  // blue tint of the quick-reply chips while the agent waits).
+  // blue tint of the quick-reply chips while the agent waits), and slice 12
+  // "brand" and "topBar" (the brand mark, the Sessions button, the server
+  // load chips and the phone action bars).
   palette: ["kept", "the workspace palette's first three colours (no amber since slice 6) and its legend"],
   errorInk: [8, "white ink and hover fill of the red confirm buttons, decided with the error colour"],
   setupState: [8, "done and error colours of the Setup checks, decided with the state colours"],
   stateTint: [8, "error tints of the error box and the delete hover, decided with the error colour"],
-  brand: [12, "the brand mark: one colour"],
-  topBar: [12, "the Sessions button, server load chips and the phone action bars (top bar look)"],
   overlays: [13, "floating bars over the terminal area and the file editor's backdrop"],
   touchScroll: [13, "touch scrolling thumb and jump button, drawn inside the terminal box"],
   debug: [13, "the developer debug overlay and panel"],
@@ -762,16 +762,6 @@ const SLICE_5_ALLOWED = [
   ["styles.css", ".setup-check.failed span", "color", "setupState"],
   ["styles.css", ".file-item .file-actions button.danger:hover", "background", "stateTint"],
   ["styles.css", ".error", "background", "stateTint"],
-  ["styles.css", ".toolbar-brand", "color", "brand"],
-  ["styles.css", ".sessions-trigger", "border-color", "topBar"],
-  ["styles.css", ".sessions-trigger", "background", "topBar"],
-  ["styles.css", ".server-stats .stat", "background", "topBar"],
-  ["styles.css", ".server-stats .stat", "border", "topBar"],
-  ["styles.css", ".toolbar-toggle:hover", "background", "topBar"],
-  ["styles.css", "body.chrome-mobile .mobile-action-bar", "background", "topBar"],
-  ["styles.css", ".landscape-action-btn.active", "border-color", "topBar"],
-  ["styles.css", ".landscape-action-btn.active", "background", "topBar"],
-  ["styles.css", ".mobile-action-bar", "background", "topBar"],
   ["styles.css", ".fullscreen-exit", "background", "overlays"],
   ["styles.css", ".dimension-overlay", "background", "overlays"],
   ["styles.css", ".terminal-search-bar", "border", "overlays"],
@@ -1524,4 +1514,127 @@ test("app.js draws a menu number of the quick replies as a key", () => {
 
 test("no kept entry names slice 11 as its owner any more", () => {
   expect(Object.entries(OWNERS).filter(([, [slice]]) => slice === 11)).toEqual([]);
+});
+
+// Slice 12: the top bar takes the approved look's buttons (design open points
+// 8 and 9: the toolbar stays 48 px, the Agents panel toggle stays first with
+// the brand mark after it). The toolbar's icon buttons are quiet tool buttons:
+// no fill and no visible edge at rest (the 1 px edge stays, transparent, so no
+// box moves), secondary ink and the small radius; a pressed or open button
+// keeps the selected look. The brand mark is one colour, the text colour,
+// never amber. Sizes and spacing stay as they were (they decide the tab
+// strip's room); spacing that sits on the 4 px scale reads the space tokens.
+// The brand mark, the Sessions button, the server load chips and the phone
+// action bars read tokens, so slice 12's kept entries left the list with
+// their literals.
+test("the brand mark is one colour, the text colour, never amber", () => {
+  expect(resolve(".toolbar-brand", "color")).toBe("var(--text)");
+  const brandRules = everyDeclaration(SHEETS["styles.css"]).filter((d) => /toolbar-brand|launcher-brand/.test(d.selector));
+  expect(brandRules.filter((d) => /--needs|--accent-orange/.test(d.value))).toEqual([]);
+});
+
+test("the toolbar's icon buttons are quiet tool buttons, and pressed ones keep the selected look", () => {
+  // :where() keeps the rule as weak as .btn-icon, so the hover, pressed and
+  // open rules still win.
+  const tool = ".toolbar :where(.btn-icon)";
+  expect({
+    background: resolve(tool, "background"),
+    edge: resolve(tool, "border-color"),
+    radius: resolve(tool, "border-radius"),
+    ink: resolve(tool, "color"),
+  }).toEqual({
+    background: "transparent",
+    edge: "transparent",
+    radius: "var(--radius-sm)",
+    ink: "var(--secondary)",
+  });
+  expect(SHEETS["styles.css"].includes(".toolbar .btn-icon {")).toBe(false);
+  // The phone's menu button takes the same look.
+  expect({
+    border: resolve(".toolbar-toggle", "border"),
+    radius: resolve(".toolbar-toggle", "border-radius"),
+    ink: resolve(".toolbar-toggle", "color"),
+    hover: resolve(".toolbar-toggle:hover", "background"),
+  }).toEqual({
+    border: "1px solid transparent",
+    radius: "var(--radius-sm)",
+    ink: "var(--text-secondary)",
+    hover: "var(--surface-3)",
+  });
+  // The other toolbar buttons and the working-folder field share the radius.
+  for (const selector of [
+    ".session-actions .btn-new",
+    ".toolbar-action-btn",
+    ".landscape-action-btn",
+    ".dir-input input",
+    ".mobile-action-btn",
+    ".server-stats .stat",
+  ]) {
+    expect({ selector, radius: resolve(selector, "border-radius") }).toEqual({ selector, radius: "var(--radius-sm)" });
+  }
+  // A pressed phone-landscape action reads the selected look, like the
+  // desktop and phone action buttons (slice 4).
+  expect({
+    background: resolve(".landscape-action-btn.active", "background"),
+    edge: resolve(".landscape-action-btn.active", "border-color"),
+    ink: resolve(".landscape-action-btn.active", "color"),
+  }).toEqual({ background: "var(--surface-3)", edge: "var(--text)", ink: "var(--text-primary)" });
+  // The pressed and open toolbar buttons keep --surface-3 with a --text edge.
+  for (const selector of [
+    ".btn-icon.active",
+    '.agents-panel-toggle[aria-pressed="true"]',
+    '.sessions-trigger[aria-expanded="true"]',
+    '.notification-sound-toggle[data-mode="always"]',
+  ]) {
+    expect({ selector, background: resolve(selector, "background"), edge: resolve(selector, "border-color") }).toEqual({
+      selector,
+      background: "var(--surface-3)",
+      edge: "var(--text)",
+    });
+  }
+});
+
+test("the Sessions button, the server load chips and the phone action bars read tokens", () => {
+  // The Sessions button has no colour of its own: its green tint was hidden
+  // by the later .btn-icon rule and is gone.
+  const sessions = everyDeclaration(SHEETS["styles.css"]).filter((d) => d.selector === ".sessions-trigger");
+  expect(sessions.filter((d) => /^(background|border-color|border-radius)$/.test(d.prop))).toEqual([]);
+  expect({
+    background: resolve(".server-stats .stat", "background"),
+    border: resolve(".server-stats .stat", "border"),
+  }).toEqual({ background: "var(--surface-2)", border: "1px solid var(--border-subtle)" });
+  // The phone action bar is one surface, like the toolbar (both the touch
+  // chrome rule and the narrow-window rule).
+  const bars = everyDeclaration(SHEETS["styles.css"]).filter(
+    (d) => /^(body\.chrome-mobile )?\.mobile-action-bar$/.test(d.selector) && d.prop === "background",
+  );
+  expect(bars.map((d) => [d.selector, d.value])).toEqual([
+    ["body.chrome-mobile .mobile-action-bar", "var(--surface-1)"],
+    [".mobile-action-bar", "var(--surface-1)"],
+  ]);
+});
+
+test("the top bar keeps its sizes, and its spacing reads the space tokens", () => {
+  expect(rootValue("--toolbar-height")).toBe("48px");
+  expect({ gap: resolve(".toolbar", "gap"), padding: resolve(".toolbar", "padding") }).toEqual({
+    gap: "var(--space-2)",
+    padding: "6px var(--space-3)",
+  });
+  // Icon buttons: 36 px on a desktop; New and Sessions 44 px in the touch
+  // chrome (the tab strip's room decides the rest on a phone).
+  for (const selector of [".btn-icon", ".notification-sound-toggle", ".sessions-trigger", ".toolbar-toggle"]) {
+    expect({ selector, width: resolve(selector, "width"), height: resolve(selector, "height") }).toEqual({
+      selector,
+      width: "36px",
+      height: "36px",
+    });
+  }
+  expect(resolve(".session-actions .btn-new", "height")).toBe("36px");
+  expect(resolve(".session-actions", "gap")).toBe("1px");
+  const touch = "body.chrome-mobile .session-actions .btn-new";
+  expect({ width: resolve(touch, "width"), height: resolve(touch, "height") }).toEqual({ width: "44px", height: "44px" });
+});
+
+test("no kept entry names slice 12 as its owner any more", () => {
+  expect(Object.entries(OWNERS).filter(([, [slice]]) => slice === 12)).toEqual([]);
 });

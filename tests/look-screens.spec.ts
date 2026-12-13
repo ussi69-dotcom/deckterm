@@ -61,6 +61,18 @@
 // P1 and the quick-reply crop wait until the row shows that the agent waits
 // (its data-state "waiting").
 //
+// The "top bar" scenes (look slice 12) take, at twice the size, the desktop
+// toolbar on the launcher (look-<slice>-toolbar-launcher-<phase>.png) and with
+// five sessions (look-<slice>-toolbar-<phase>.png), and on a phone the top bar
+// (look-<slice>-phone-top-<phase>.png) and the bottom action bar
+// (look-<slice>-phone-actions-<phase>.png) while the needs-you session waits.
+// Next to each one a .toolbar.json file holds the box and colours of every
+// toolbar control and the boxes of the tab strip and its tabs. Two files hold
+// the same boxes at several sizes: look-<slice>-toolbar-boxes-<phase>.json
+// (1440, 1400 and 1024 px wide, on the launcher and with five tabs) and
+// look-<slice>-phone-boxes-<phase>.json (390 px, before and after the agents
+// chip appears).
+//
 // One more scene, "shapes-200", draws the six session-state shapes of the
 // design (section 3.1) with their labels at twice the size (device scale
 // factor 2), from the page's own stylesheet classes (.state-shape). Before
@@ -818,6 +830,93 @@ async function listRows(page: Page) {
   });
 }
 
+// The toolbar, each of its controls and the tab strip (look slice 12), so a
+// slice can say whether a control or the tab strip moved. It only reads the
+// page.
+async function toolbarBoxes(page: Page, label: string) {
+  return page.evaluate((label) => {
+    const half = (value: number) => Math.round(value * 2) / 2;
+    const boxOf = (element: Element | null) => {
+      if (!element) return null;
+      const box = element.getBoundingClientRect();
+      if (box.width === 0 || box.height === 0) return null;
+      return {
+        left: half(box.left),
+        top: half(box.top),
+        width: half(box.width),
+        height: half(box.height),
+      };
+    };
+    const toolbar = document.querySelector(".toolbar") as HTMLElement | null;
+    const strip = document.querySelector("#terminals-tabs") as HTMLElement | null;
+    const actions = document.querySelector("#desktop-primary-actions") as HTMLElement | null;
+    const controls = Array.from(
+      document.querySelectorAll(
+        ".toolbar-row-1 > *, .toolbar-row-2 > *, .session-actions > *, .desktop-primary-actions > *, .landscape-primary-actions > *, .dir-input > *",
+      ),
+    )
+      .filter((element) => !element.matches(".session-actions, .desktop-primary-actions, .landscape-primary-actions, .dir-input, #terminals-tabs"))
+      .map((element) => {
+        const style = getComputedStyle(element);
+        return {
+          name:
+            element.id ||
+            (element as HTMLElement).dataset.actionId ||
+            element.classList[0] ||
+            element.tagName.toLowerCase(),
+          box: boxOf(element),
+          background: style.backgroundColor,
+          edge: style.borderTopColor,
+          ink: style.color,
+          radius: style.borderTopLeftRadius,
+        };
+      })
+      .filter((control) => control.box);
+    const tabs = Array.from(document.querySelectorAll("#terminals-tabs .tab")) as HTMLElement[];
+    return {
+      label,
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      toolbar: boxOf(toolbar),
+      density: toolbar?.dataset.tabDensity || "",
+      brand: toolbar?.dataset.brand || "",
+      actionsDensity: actions?.dataset.density || "",
+      controls,
+      strip: boxOf(strip),
+      layout: strip?.dataset.layout || "",
+      rows: new Set(tabs.map((tab) => Math.round(tab.offsetTop))).size,
+      tabs: tabs.map((tab) => {
+        const box = tab.getBoundingClientRect();
+        return { left: half(box.left), width: half(box.width), height: half(box.height), copyFit: tab.dataset.copyFit || "" };
+      }),
+    };
+  }, label);
+}
+
+async function writeToolbarBoxes(rows: unknown[], scene: string) {
+  if (!OUTPUT) return;
+  const name = ["look", SLICE, scene, PHASE].filter(Boolean).join("-");
+  await mkdir(OUTPUT, { recursive: true });
+  await writeFile(path.join(OUTPUT, `${name}.json`), JSON.stringify(rows, null, 1) + "\n");
+}
+
+// A picture of one element's box exactly, at the context's scale, named like
+// the scenes, plus a .toolbar.json file of the toolbar's boxes.
+async function shootTop(page: Page, selector: string, scene: string) {
+  if (!OUTPUT) return;
+  const name = ["look", SLICE, scene, PHASE].filter(Boolean).join("-");
+  await mkdir(OUTPUT, { recursive: true });
+  await settle(page);
+  await page.locator(selector).first().screenshot({
+    path: path.join(OUTPUT, `${name}.png`),
+    animations: "disabled",
+    style: HIDE_PATHS,
+  });
+  await writeFile(
+    path.join(OUTPUT, `${name}.toolbar.json`),
+    JSON.stringify(await toolbarBoxes(page, scene), null, 1) + "\n",
+  );
+}
+
 test.describe("look pictures", () => {
   test.describe.configure({ mode: "serial" });
   test.setTimeout(180_000);
@@ -1198,6 +1297,138 @@ test.describe("look pictures", () => {
       await page
         .locator("#look-shapes-strip")
         .screenshot({ path: path.join(OUTPUT, `${name}.png`), animations: "disabled" });
+    });
+  });
+
+  // Look slice 12: the desktop toolbar at 200 percent, on the launcher (no
+  // terminal, as D1) and with the five seeded sessions in plain-word folders
+  // (as D2), each with a .toolbar.json file of the boxes.
+  test.describe("top bar at 200 percent on a desktop", () => {
+    test.use({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+
+    test("toolbar on the launcher and with five sessions", async ({ page }) => {
+      if (!OUTPUT) return;
+      for (const id of await terminalIds(page)) {
+        await page.evaluate(
+          (id) =>
+            // @ts-ignore
+            window.terminalManager.closeTerminal(id),
+          id,
+        );
+      }
+      await expect(page.locator("#workspace-launcher")).toBeVisible({ timeout: 15_000 });
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.ToastService.clear(),
+      );
+      await page.mouse.move(700, 899);
+      await shootTop(page, ".toolbar", "toolbar-launcher");
+
+      await seedSessions(page, { folders: true });
+      await waitForSummary(page, "#agents-panel .agents-summary");
+      await waitForFolderLabels(page, 5);
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.ToastService.clear(),
+      );
+      await page.mouse.move(700, 899);
+      await shootTop(page, ".toolbar", "toolbar");
+    });
+  });
+
+  // Look slice 12: the toolbar's boxes at 1440, 1400 and 1024 px, on the
+  // launcher and with five tabs (look-<slice>-toolbar-boxes-<phase>.json).
+  test.describe("toolbar boxes on a desktop", () => {
+    test.use({ viewport: { width: 1440, height: 900 } });
+
+    test("toolbar boxes at 1440, 1400 and 1024 px", async ({ page }) => {
+      if (!OUTPUT) return;
+      const rows: unknown[] = [];
+      const measure = async (width: number, height: number, label: string) => {
+        await page.setViewportSize({ width, height });
+        await page.mouse.move(Math.round(width / 2), height - 1);
+        await settle(page);
+        rows.push(await toolbarBoxes(page, `${label} ${width}x${height}`));
+      };
+      for (const id of await terminalIds(page)) {
+        await page.evaluate(
+          (id) =>
+            // @ts-ignore
+            window.terminalManager.closeTerminal(id),
+          id,
+        );
+      }
+      await expect(page.locator("#workspace-launcher")).toBeVisible({ timeout: 15_000 });
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.ToastService.clear(),
+      );
+      await measure(1440, 900, "launcher");
+      await measure(1024, 768, "launcher");
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await seedSessions(page, { folders: true });
+      await waitForSummary(page, "#agents-panel .agents-summary");
+      await waitForFolderLabels(page, 5);
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.ToastService.clear(),
+      );
+      await measure(1440, 900, "five tabs");
+      await measure(1400, 900, "five tabs");
+      await measure(1024, 768, "five tabs");
+      await writeToolbarBoxes(rows, "toolbar-boxes");
+    });
+  });
+
+  // Look slice 12 on a phone at 200 percent: the top bar and the bottom
+  // action bar while the needs-you session waits (as P1, with the agents
+  // chip), with the boxes before the agents chip appears as well
+  // (look-<slice>-phone-boxes-<phase>.json). The page draws with the default
+  // renderer (see "answer places at 200 percent on a phone").
+  test.describe("top bar at 200 percent on a phone", () => {
+    test.use({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+      deviceScaleFactor: 2,
+    });
+
+    test("phone top bar and bottom action bar", async ({ page }) => {
+      if (!OUTPUT) return;
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.terminalManager.settingsStore.set("terminal.renderer", "default"),
+      );
+      if ((await terminalIds(page)).length === 0) await newTerminal(page);
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.ToastService.clear(),
+      );
+      await settle(page);
+      const rows: unknown[] = [await toolbarBoxes(page, "one terminal, no chip 390x844")];
+      const { needsYouId } = await seedSessions(page, { phone: true, folders: true });
+      await expect
+        .poll(() => page.locator("#agents-summary-chip").getAttribute("aria-label"), {
+          timeout: 40_000,
+        })
+        .toMatch(/1 needs you · (2 done|1 error · 1 done)/);
+      await waitForFolderLabels(page, 5);
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.ToastService.clear(),
+      );
+      await switchTo(page, needsYouId);
+      await expect(page.locator("#quick-replies")).toBeVisible({ timeout: 15_000 });
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.ToastService.clear(),
+      );
+      await waitForWaitingReplies(page);
+      await settle(page);
+      rows.push(await toolbarBoxes(page, "five sessions, with the chip 390x844"));
+      await writeToolbarBoxes(rows, "phone-boxes");
+      await shootTop(page, ".toolbar", "phone-top");
+      await shootTop(page, "#mobile-action-bar", "phone-actions");
     });
   });
 

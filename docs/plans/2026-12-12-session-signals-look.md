@@ -648,6 +648,37 @@ The owner's four approved parts map onto this order: colours and type are slices
   agent waits (before, P1 caught the row while the agent's screen was being redrawn, which counts as "busy"), and the
   Sessions rows' folder line is hidden in every picture like the working-folder fields. No motion.
 
+- **Slice 12, 13 December 2026.** The top bar takes the approved look's buttons, and nothing in it moves. **Icon
+  buttons.** In the toolbar the icon buttons (the Agents panel toggle, Sessions, the completion-sound bell, Browse) and
+  the phone's menu button are the demo's quiet tool button: no fill and no visible edge at rest (the 1 px edge stays,
+  transparent, so no box changes), `--secondary` ink and `--radius-sm`. One rule, `.toolbar :where(.btn-icon)`,
+  does it; `:where()` keeps it as weak as `.btn-icon`, so the hover rule (`--surface-3`, a `--border-strong` edge, `--text`) and every pressed
+  or open rule still win: the shown Agents panel toggle, open Sessions and the bell's "always" mode keep `--surface-3`
+  with a `--text` edge. The menu button's own rule took the same look (its hover reads `--surface-3`). The other
+  toolbar buttons (New, the desktop actions with the IDE button, the phone-landscape actions), the working-folder field,
+  the server load chips and the phone's bottom action buttons took `--radius-sm` (they had 8, 6 and 16 px); a pressed
+  phone-landscape action reads the selected look instead of a blue tint. **The brand mark** reads `--text` (it had
+  #e8eaf0); the launcher's lockup keeps `--secondary`, as logo B placed it. **Colours.** The Sessions button's green
+  tint and its asymmetric corners were dead (the later `.btn-icon` rule hid them) and are removed; the server load
+  chips read `--surface-2` with a `--border-subtle` edge (they were 3 and 5 percent white over the toolbar, within a
+  few levels of those tokens); the phone's bottom action bar is one `--surface-1` surface like the toolbar (both its
+  rules, the touch chrome and the narrow window; it was a gradient of the pre-slice-2 greys). Its black shadow waits for
+  slice 13. **Sizes and spacing stay.** `--toolbar-height` stays 48 px (the measured toolbar is 65 px on a desktop and
+  63 px on a phone, before and after: the tab strip reserves 52 px), the toggle stays first with the mark after it, icon
+  buttons stay 36 px on a desktop, the toolbar's gap and side padding read `--space-2` and `--space-3` (the same 8 and
+  12 px), and the session group keeps its 1 px gap. On a phone New and Sessions stay 44 px, but the menu button stays
+  36 px and the bell 40 px: at 390 px with the agents chip the tab strip is 74 px wide, and 44 px for both would take
+  12 px more from it (to 62 px); the question went back to the operator. **Measured in the page** (CSS pixels, before
+  and after, `tests/look-screens.spec.ts` "toolbar boxes" and "top bar" scenes): every toolbar control's box, the
+  toolbar's box and the tab strip's box are identical at 1440x900, 1024x768 and 390x844 (with and without the agents
+  chip), on the launcher and with five tabs; five tabs at 1440 px are one row of 122 px tabs with the mark shown, at
+  1400 px one row of 120 px tabs with the mark given way, as before. The kept entries owned by slice 12 are gone with
+  their literals: the brand mark (owner "brand") and the nine of owner "topBar" (Sessions button 2, server load chips 2,
+  the menu button's hover 1, the phone action bars 2, the phone-landscape pressed action 2). `tests/look-screens.spec.ts`
+  gained the "top bar" scenes (the desktop toolbar on the launcher and with five sessions, the phone's top bar and bottom
+  action bar, at 200 percent, each with a `.toolbar.json` of the boxes and colours) and the box files at the sizes
+  above. No motion was added; the hover lift and the connecting pulse stay.
+
 ## What needs the owner
 
 | Decision | Recommendation in the design | Blocks |
