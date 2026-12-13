@@ -101,6 +101,7 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 - A Trash item whose restore or permanent delete failed now says why on its own row and in the failure message (also the Undo notice's), in a plain sentence with the code an administrator can look up, until the next action on it succeeds; every reason the Trash shows reads as a sentence instead of a bare code.
 - A permanent delete that fails on a read-only part, or one that belongs to another account, is reported as a permission problem instead of an input/output error.
 - A file that changed or disappeared while it was being moved to Trash no longer leaves a Trash item that "cannot be restored": the delete says that nothing was moved and why, and the Trash stays clean. An older record of a file that never reached the Trash says so and offers "Remove from list", which leaves your folders untouched.
+- A pasted text of several lines arrives as one paste again. Since the tmux-backed terminals, the page never learned that bracketed paste was on, so it sent a paste as typed keys: a shell ran every pasted line but the last at once, and an agent could read each line break as Enter. That held for Paste, for the compose sheet's "Insert without Enter" and "Send", and for the keyboard's paste. Now a shell shows the pasted lines and waits for Enter, and a program that asked for bracketed paste gets the whole text as one paste.
 
 ### Security
 
