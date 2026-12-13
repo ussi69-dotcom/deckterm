@@ -31,6 +31,25 @@
 // Agents view and the Sessions sheet, in page order, with its tier and the
 // width its title gets, so a slice can say by how many pixels a row moved.
 //
+// With DECKTERM_QA_LOOK_TABS=1 a .tabs.json file is written next to each
+// picture as well: the box of the tab strip and of every tab, each tab's
+// copy-fit stage and state, whether its label is cut, and the box of its
+// state shape (look slice 10), so a slice can say whether the tabs moved.
+//
+// The "tabs" scenes (look slice 10) take the tab row of D2 at twice the size
+// (look-<slice>-tabs-<phase>.png), the same page after its active terminal
+// lost its connection (look-<slice>-offline-<phase>.png, and its tab row as
+// look-<slice>-offline-tabs-<phase>.png), and ten tabs at 1440 px
+// (look-<slice>-tabs10-<phase>.png). Their shells first move into
+// plain-word folders next to DECKTERM_QA_LOOK_REPO (notes, api, web, ...),
+// which they make themselves, so the tabs carry plain names. Every picture
+// shows the working-folder fields empty: they would show the instance's own
+// folder path. The connection is lost from the page
+// only: Playwright takes over the page's new terminal sockets and never
+// answers, and the active terminal's socket is closed, so the page
+// reconnects for as long as the scene lasts. Nothing outside the browser is
+// stopped.
+//
 // One more scene, "shapes-200", draws the six session-state shapes of the
 // design (section 3.1) with their labels at twice the size (device scale
 // factor 2), from the page's own stylesheet classes (.state-shape). Before
@@ -59,6 +78,18 @@ const PHASE = process.env.DECKTERM_QA_LOOK_PHASE || "";
 const REPO = process.env.DECKTERM_QA_LOOK_REPO || "";
 const TYPE_DUMP = process.env.DECKTERM_QA_LOOK_TYPEDUMP === "1";
 const ROW_DUMP = process.env.DECKTERM_QA_LOOK_ROWS === "1";
+const TAB_DUMP = process.env.DECKTERM_QA_LOOK_TABS === "1";
+// The working-folder fields show the instance's own folder path; a picture
+// shows them empty (the field keeps its box).
+const HIDE_PATHS =
+  "#directory, #tools-sheet-directory { color: transparent !important; caret-color: transparent !important; }";
+// Plain-word folders for the tab scenes (see the header), made next to
+// DECKTERM_QA_LOOK_REPO by the seeded shells themselves.
+const TAB_FOLDERS = ["notes", "api", "web", "docs", "tests", "app", "cli", "data", "site", "tools"];
+const tabFolder = (index: number) =>
+  REPO ? path.join(path.dirname(REPO), TAB_FOLDERS[index]) : "";
+const enterFolder = (folder: string) =>
+  folder ? `mkdir -p '${folder}' && cd '${folder}'; ` : "";
 
 test.skip(!OUTPUT, "set DECKTERM_QA_SCREENSHOTS to a folder to take the look pictures");
 
@@ -281,21 +312,40 @@ async function switchTo(page: Page, id: string) {
 // Five sessions: needs you, working, done, error and idle. The idle one is
 // created first and ends up active, so the others are never the visible
 // session while their state arrives (looking at a done session marks it seen).
-async function seedSessions(page: Page, { phone = false } = {}) {
+// With folders (the tab scenes), each shell first moves into its own
+// plain-word folder, so the tabs carry plain names.
+async function seedSessions(page: Page, { phone = false, folders = false } = {}) {
   while ((await terminalIds(page)).length < 5) await newTerminal(page);
   const [idleId, needsYouId, workingId, doneId, errorId] =
     await terminalIds(page);
+  const go = (index: number) => enterFolder(folders ? tabFolder(index) : "");
   await switchTo(page, idleId);
   await sendToTerminal(
     page,
     needsYouId,
-    `${phone ? SEEDS.needsYouPhone : SEEDS.needsYou}\r`,
+    `${go(1)}${phone ? SEEDS.needsYouPhone : SEEDS.needsYou}\r`,
   );
-  await sendToTerminal(page, workingId, `${SEEDS.working}\r`);
-  await sendToTerminal(page, doneId, `${SEEDS.done}\r`);
-  await sendToTerminal(page, errorId, `${SEEDS.error}\r`);
-  await sendToTerminal(page, idleId, `${SEEDS.idle}\r`);
+  await sendToTerminal(page, workingId, `${go(2)}${SEEDS.working}\r`);
+  await sendToTerminal(page, doneId, `${go(3)}${SEEDS.done}\r`);
+  await sendToTerminal(page, errorId, `${go(4)}${SEEDS.error}\r`);
+  await sendToTerminal(page, idleId, `${go(0)}${SEEDS.idle}\r`);
   return { idleId, needsYouId, workingId, doneId, errorId };
+}
+
+// Waits until the first count tabs carry the plain folder names.
+async function waitForFolderLabels(page: Page, count: number) {
+  if (!REPO) return;
+  await expect
+    .poll(
+      () =>
+        page.evaluate(() =>
+          Array.from(document.querySelectorAll("#terminals-tabs .tab-label"))
+            .map((label) => label.textContent?.trim() || "")
+            .sort(),
+        ),
+      { timeout: 30_000 },
+    )
+    .toEqual(TAB_FOLDERS.slice(0, count).sort());
 }
 
 // One needs you, and the done and the error session counted: as two done
@@ -510,11 +560,11 @@ async function shoot(page: Page, scene: string) {
   );
   // Like toHaveScreenshot: take pictures until two in a row are identical,
   // so a transition still running is never captured half-way.
-  let previous = await page.screenshot({ animations: "disabled" });
+  let previous = await page.screenshot({ animations: "disabled", style: HIDE_PATHS });
   let stable = false;
   for (let attempt = 0; attempt < 8 && !stable; attempt += 1) {
     await page.waitForTimeout(250);
-    const next = await page.screenshot({ animations: "disabled" });
+    const next = await page.screenshot({ animations: "disabled", style: HIDE_PATHS });
     stable = next.equals(previous);
     previous = next;
   }
@@ -530,6 +580,94 @@ async function shoot(page: Page, scene: string) {
       path.join(OUTPUT, `${name}.rows.json`),
       JSON.stringify(await listRows(page), null, 1) + "\n",
     );
+  if (TAB_DUMP)
+    await writeFile(
+      path.join(OUTPUT, `${name}.tabs.json`),
+      JSON.stringify(await tabBoxes(page), null, 1) + "\n",
+    );
+}
+
+// The tab strip and its tabs (see the header). It only reads the page.
+async function tabBoxes(page: Page) {
+  return page.evaluate(() => {
+    const half = (value: number) => Math.round(value * 2) / 2;
+    const strip = document.querySelector("#terminals-tabs") as HTMLElement;
+    const stripBox = strip?.getBoundingClientRect();
+    const tabs = Array.from(
+      document.querySelectorAll("#terminals-tabs .tab"),
+    ) as HTMLElement[];
+    return {
+      layout: strip?.dataset.layout ?? "",
+      strip: stripBox
+        ? { width: half(stripBox.width), height: half(stripBox.height) }
+        : null,
+      rows: new Set(tabs.map((tab) => Math.round(tab.offsetTop))).size,
+      tabs: tabs.map((tab) => {
+        const box = tab.getBoundingClientRect();
+        const label = tab.querySelector(".tab-label") as HTMLElement | null;
+        const shape = tab.querySelector(".tab-attention") as HTMLElement | null;
+        const shapeBox =
+          shape && !shape.hidden ? shape.getBoundingClientRect() : null;
+        return {
+          left: half(box.left),
+          top: half(box.top),
+          width: half(box.width),
+          height: half(box.height),
+          copyFit: tab.dataset.copyFit || "",
+          state: tab.dataset.state || "",
+          attention: tab.dataset.attention || "",
+          labelWidth: label ? half(label.getBoundingClientRect().width) : null,
+          labelCut: label ? label.scrollWidth > label.clientWidth : null,
+          shape: shapeBox
+            ? {
+                right: half(box.right - shapeBox.right),
+                top: half(shapeBox.top - box.top),
+                width: half(shapeBox.width),
+                height: half(shapeBox.height),
+              }
+            : null,
+        };
+      }),
+    };
+  });
+}
+
+// A picture of the full width of the page across the boxes of the given
+// elements (6 px above and below), named like the scenes, after the page
+// has settled. With no selector it takes the whole page.
+async function shootElement(page: Page, selectors: string[], scene: string) {
+  if (!OUTPUT) return;
+  const name = ["look", SLICE, scene, PHASE].filter(Boolean).join("-");
+  await mkdir(OUTPUT, { recursive: true });
+  await settle(page);
+  const size = page.viewportSize();
+  let clip: { x: number; y: number; width: number; height: number } | undefined;
+  if (selectors.length > 0 && size) {
+    const boxes = await page.evaluate(
+      (list) =>
+        list
+          .map((selector) => document.querySelector(selector)?.getBoundingClientRect())
+          .filter((box): box is DOMRect => Boolean(box && box.height > 0))
+          .map((box) => ({ top: box.top, bottom: box.bottom, right: box.right })),
+      selectors,
+    );
+    const top = Math.max(0, Math.floor(Math.min(...boxes.map((b) => b.top)) - 6));
+    const bottom = Math.ceil(Math.max(...boxes.map((b) => b.bottom)) + 6);
+    // Up to just after the right-most element (the connection dot), so the
+    // working-folder field next to it is left out.
+    const right = Math.min(size.width, Math.ceil(Math.max(...boxes.map((b) => b.right)) + 12));
+    clip = { x: 0, y: top, width: right, height: bottom - top };
+  }
+  await page.screenshot({
+    path: path.join(OUTPUT, `${name}.png`),
+    animations: "disabled",
+    style: HIDE_PATHS,
+    ...(clip ? { clip } : {}),
+  });
+  await writeFile(
+    path.join(OUTPUT, `${name}.tabs.json`),
+    JSON.stringify(await tabBoxes(page), null, 1) + "\n",
+  );
 }
 
 // The rows of the session lists (see the header). It only reads the page.
@@ -748,6 +886,77 @@ test.describe("look pictures", () => {
       );
       await page.mouse.move(0, 899);
       await shoot(page, "D7-groups");
+    });
+  });
+
+  // Look slice 10: the tab row at 200 percent, then the same page after the
+  // active terminal lost its connection (see the header).
+  test.describe("tabs at 200 percent", () => {
+    test.use({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+
+    test("tab row and a lost connection", async ({ page }) => {
+      if (!OUTPUT) return;
+      const { idleId } = await seedSessions(page, { folders: true });
+      await waitForSummary(page, "#agents-panel .agents-summary");
+      await waitForFolderLabels(page, 5);
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.ToastService.clear(),
+      );
+      await page.mouse.move(0, 899);
+      await shootElement(page, ["#terminals-tabs", "#connection-status"], "tabs");
+
+      // Lose the active terminal's connection from the page: new terminal
+      // sockets go to Playwright, which never answers, and the open one is
+      // closed.
+      await page.routeWebSocket(/\/ws\/terminals\//, () => {});
+      await page.evaluate((id) => {
+        // @ts-ignore
+        window.terminalManager.terminals.get(id)?.ws?.ws?.close();
+      }, idleId);
+      await expect
+        .poll(
+          () =>
+            page
+              .locator(`#terminals-tabs .tab[data-id="${idleId}"]`)
+              .evaluate(
+                (tab) =>
+                  tab.classList.contains("reconnecting") ||
+                  tab.classList.contains("disconnected"),
+              ),
+          { timeout: 15_000 },
+        )
+        .toBe(true);
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.ToastService.clear(),
+      );
+      await page.mouse.move(0, 899);
+      await shootElement(page, ["#terminals-tabs", "#connection-status"], "offline-tabs");
+      await shootElement(page, [], "offline");
+    });
+  });
+
+  // Look slice 10: ten tabs at 1440 px, five of them seeded with a state.
+  test.describe("ten tabs", () => {
+    test.use({ viewport: { width: 1440, height: 900 } });
+
+    test("ten tabs at 1440 px", async ({ page }) => {
+      if (!OUTPUT) return;
+      const { idleId } = await seedSessions(page, { folders: true });
+      await waitForSummary(page, "#agents-panel .agents-summary");
+      while ((await terminalIds(page)).length < 10) await newTerminal(page);
+      const ids = await terminalIds(page);
+      for (let index = 5; index < 10; index += 1)
+        await sendToTerminal(page, ids[index], `${enterFolder(tabFolder(index))}clear\r`);
+      await switchTo(page, idleId);
+      await waitForFolderLabels(page, 10);
+      await page.evaluate(() =>
+        // @ts-ignore
+        window.ToastService.clear(),
+      );
+      await page.mouse.move(0, 899);
+      await shootElement(page, ["#terminals-tabs", "#connection-status"], "tabs10");
     });
   });
 

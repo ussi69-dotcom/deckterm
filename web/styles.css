@@ -650,17 +650,19 @@ body {
   margin-left: 4px;
 }
 
-/* Running is a calm, normal state (blue + a slow pulse dot). Red is kept for
-   failures: a non-zero exit and the error attention dot. */
+/* A plain shell that runs something is not a session state (design 3.4
+   item 5): the word "Running" in neutral text with no state shape, so a dev
+   server never looks like an agent at work. Its slow pulse dot is one of the
+   loops that slice 14 removes. */
 .tab[data-primary-signal="running"] {
-  border-color: rgba(121, 192, 255, 0.3);
+  border-color: var(--border);
 }
 
 .tab[data-primary-signal="running"] .tab-signal-badge {
   gap: 5px;
-  background: rgba(121, 192, 255, 0.1);
-  border-color: rgba(121, 192, 255, 0.3);
-  color: #b6dcff;
+  background: var(--surface-3);
+  border-color: var(--border-strong);
+  color: var(--secondary);
 }
 
 .tab[data-primary-signal="running"] .tab-signal-badge::before {
@@ -669,7 +671,7 @@ body {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: #79c0ff;
+  background: currentColor;
   animation: tab-running-pulse 1.6s ease-in-out infinite;
 }
 
@@ -683,20 +685,24 @@ body {
   }
 }
 
+/* A command in the tab exited with a non-zero code: the tab's Error state
+   shape, and its edge in the error colour. */
 .tab[data-exit-status="error"] {
-  border-color: rgba(248, 81, 73, 0.4);
+  border-color: color-mix(in srgb, var(--error) 40%, transparent);
 }
 
-/* Unseen agent attention (OSC 9/777/99 notification) — colour by kind. */
-.tab-attention {
+/* The tab's state (look slice 10, design 3.1): ONE 12 px state shape in the
+   top-right corner, where the 8 px attention dot was. The element is
+   .tab-attention.state-shape with a state-<state> class (set by
+   applyWorkspaceTabState in web/app.js); the .state-shape rules of the
+   Agents panel section draw it, from the state tokens. It is placed outside
+   the tab's grid, so it changes no tab width and no copy-fit stage. The
+   round corner is for the Needs you ring below. */
+.tab > .tab-attention {
   position: absolute;
   top: 4px;
   right: 4px;
-  width: 8px;
-  height: 8px;
   border-radius: 50%;
-  background: var(--secondary);
-  box-shadow: 0 0 0 2px var(--bg-tertiary);
   pointer-events: none;
 }
 
@@ -704,21 +710,16 @@ body {
   display: none;
 }
 
+/* No element has carried data-kind since slice 10 (the state shape does not
+   take its look from the attention kind). The declaration stays because
+   web/design-tokens.test.js pins it among the needs-you places. */
 .tab-attention[data-kind="needs-input"] {
   background: var(--needs);
+}
+
+/* Needs you keeps its endless ring until slice 14 makes it play once. */
+.tab[data-state="needs-you"] > .tab-attention {
   animation: tab-attention-ring 2s ease-out infinite;
-}
-
-.tab-attention[data-kind="done"] {
-  background: #3fb950;
-}
-
-.tab-attention[data-kind="error"] {
-  background: #f85149;
-}
-
-.tab-attention[data-kind="info"] {
-  background: #79c0ff;
 }
 
 @keyframes tab-attention-ring {
@@ -734,7 +735,8 @@ body {
   }
 }
 
-/* OSC 9;4 progress: a thin underline inside the tab. */
+/* OSC 9;4 progress: a thin underline inside the tab, in the working
+   colour. */
 .tab-progress {
   position: absolute;
   left: 8px;
@@ -742,7 +744,7 @@ body {
   bottom: 3px;
   height: 2px;
   border-radius: 1px;
-  background: rgba(121, 192, 255, 0.16);
+  background: color-mix(in srgb, var(--working) 16%, transparent);
   overflow: hidden;
   pointer-events: none;
 }
@@ -756,12 +758,12 @@ body {
   position: absolute;
   inset: 0 auto 0 0;
   width: var(--tab-progress, 0%);
-  background: #79c0ff;
+  background: var(--working);
   transition: width 0.3s ease;
 }
 
 .tab-progress[data-state="error"]::after {
-  background: #f85149;
+  background: var(--error);
 }
 
 .tab-progress[data-state="paused"]::after {
@@ -784,7 +786,7 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
   .tab[data-primary-signal="running"] .tab-signal-badge::before,
-  .tab-attention[data-kind="needs-input"],
+  .tab[data-state="needs-you"] > .tab-attention,
   .tab-progress::after {
     animation: none;
     transition: none;
@@ -798,12 +800,16 @@ body {
 }
 
 /* An agent is present: a neutral badge with the agent's name (amber means
-   only "needs you", design 3.4 item 4). */
-.tab[data-primary-signal="agent"] {
+   only "needs you", design 3.4 item 4), the same while it responds (green
+   means only "done", design 3.4 item 3): what the agent is doing is the
+   tab's state shape. */
+.tab[data-primary-signal="agent"],
+.tab[data-primary-signal="agent-responding"] {
   border-color: var(--border);
 }
 
-.tab[data-primary-signal="agent"] .tab-signal-badge {
+.tab[data-primary-signal="agent"] .tab-signal-badge,
+.tab[data-primary-signal="agent-responding"] .tab-signal-badge {
   background: var(--surface-3);
   border-color: var(--border-strong);
   color: var(--text);
@@ -833,34 +839,18 @@ body {
   }
 }
 
-.tab[data-primary-signal="agent-responding"] {
-  border-color: rgba(63, 185, 80, 0.42);
-}
-
-.tab[data-primary-signal="agent-responding"] .tab-signal-badge {
-  background: rgba(63, 185, 80, 0.14);
-  border-color: rgba(63, 185, 80, 0.4);
-  color: #b7f5c0;
-}
-
-.tab[data-primary-signal="ports"] {
-  border-color: rgba(88, 166, 255, 0.35);
-}
-
-.tab[data-primary-signal="ports"] .tab-signal-badge {
-  background: rgba(88, 166, 255, 0.12);
-  border-color: rgba(88, 166, 255, 0.35);
-  color: #a9d1ff;
-}
-
+/* Open ports and a worktree are facts about the folder, not states: the
+   neutral badge of "Running" (blue means working, green means done). */
+.tab[data-primary-signal="ports"],
 .tab[data-primary-signal="worktree"] {
-  border-color: rgba(63, 185, 80, 0.35);
+  border-color: var(--border);
 }
 
+.tab[data-primary-signal="ports"] .tab-signal-badge,
 .tab[data-primary-signal="worktree"] .tab-signal-badge {
-  background: rgba(63, 185, 80, 0.12);
-  border-color: rgba(63, 185, 80, 0.35);
-  color: #9be7a9;
+  background: var(--surface-3);
+  border-color: var(--border-strong);
+  color: var(--secondary);
 }
 
 .tab-index {
@@ -2904,8 +2894,11 @@ body.touch-input-mode .xterm .composition-view.active {
   line-height: 1;
 }
 
+/* A live session's dot is neutral, like the connected dot in the toolbar
+   (design 3.4 item 8): next to the state shapes a green dot read as a
+   second state, and green means done. */
 .session-badge.active {
-  color: var(--done);
+  color: var(--muted);
 }
 
 .session-badge.ended {
@@ -3892,12 +3885,16 @@ body.touch-input-mode .xterm .composition-view.active {
   flex-shrink: 0;
 }
 
+/* Connected shows no colour (design 3.4 item 8): green means done. A lost
+   connection is the Offline state shape: web/app.js adds "state-shape
+   state-offline" while the dot is connecting, reconnecting or disconnected,
+   and the .state-shape rules draw the dashed ring over the hidden glyph. */
 .status-dot.connected {
-  color: var(--accent-green);
+  color: var(--muted);
 }
 
 .status-dot.disconnected {
-  color: var(--accent-red);
+  color: var(--offline);
 }
 
 /* No terminal open: nothing is disconnected, so no red error dot. */
@@ -3906,6 +3903,7 @@ body.touch-input-mode .xterm .composition-view.active {
   opacity: 0.6;
 }
 
+/* The pulse is one of the loops slice 14 removes. */
 .status-dot.connecting,
 .status-dot.reconnecting {
   color: var(--offline);
@@ -3922,19 +3920,9 @@ body.touch-input-mode .xterm .composition-view.active {
   }
 }
 
-/* Tab reconnecting/disconnected states */
-.tab.reconnecting {
-  opacity: 0.7;
-  animation: pulse 1s infinite;
-}
-
-.tab.disconnected {
-  opacity: 0.5;
-}
-
-.tab.disconnected .tab-dot {
-  background-color: var(--accent-red) !important;
-}
+/* A tab whose terminal is reconnecting or disconnected (the .reconnecting
+   and .disconnected classes) shows the Offline state shape (look slice 10):
+   it no longer pulses, dims or turns its dot red. */
 
 /* =============================================================================
    EXTRA KEYS (Termux style)
@@ -12240,7 +12228,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   padding: 2px 8px;
   border: 1px solid var(--border-primary);
   border-radius: 999px;
-  background: rgba(22, 27, 34, 0.92);
+  background: color-mix(in srgb, var(--surface-1) 92%, transparent);
   color: var(--text-secondary);
   font-size: var(--type-micro-size);
   line-height: 16px;

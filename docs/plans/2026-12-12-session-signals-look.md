@@ -585,6 +585,35 @@ The owner's four approved parts map onto this order: colours and type are slices
   literals: the 21 of owner "lists" and the three "running" entries of slice 4's list. `tests/look-screens.spec.ts` gained a
   row-box dump (`DECKTERM_QA_LOOK_ROWS=1`) and a "shapes-200" scene (the six shapes at twice the size). No motion.
 
+- **Slice 10, 13 December 2026.** A terminal tab shows one state. `applyWorkspaceSignals` in `web/app.js` keeps the
+  tab's signals (agent, screen status, unseen attention, whether the agent runs, a non-zero exit) and
+  `applyWorkspaceConnectionState` its connection, and both call `applyWorkspaceTabState`, which sets one `data-state`
+  on the tab from `tabState` in `web/terminal-colors.js`: slice 8's `sessionState` with a lost connection as Offline
+  (`workspaceConnection` reads the panes as the tab's `.reconnecting` and `.disconnected` classes do) and a non-zero
+  exit as Error, ranked below Offline and Needs you. A plain shell, also one that runs a build, has no state, and an
+  `info` notification puts nothing on the tab (design 3.3). **The shape.** The 8 px attention dot became the 12 px
+  state shape: the same element (`.tab-attention`) now also carries `state-shape state-<state>`, so slice 9's rules
+  draw it; it keeps the corner it had (4 px from the top and the right) and stays outside the tab's grid, so the tab
+  widths, the tab row height and the copy-fit stages are unchanged (measured in the page at 1440 px with five and ten
+  tabs and at 390 px). Its accessible name is the state's word, and the tab's tooltip ends with "State: <word>". Needs
+  you keeps its endless ring until slice 14, now tied to the state (`.tab[data-state="needs-you"]`); nothing else on a
+  tab moves that did not move before. **Neutral badges.** The agent's name stays `--text` on `--surface-3` also while
+  it responds (the green "responding" badge is gone); "Running", ports and worktree read `--secondary` on `--surface-3`
+  with a `--border-strong` edge and the tab edge `--border` (they were blue and green). The Running dot is neutral and
+  keeps its pulse until slice 14. A non-zero exit keeps its red tab edge, as a `color-mix()` of `--error`; the progress
+  line reads `--working` and `--error`. **The connection.** A reconnecting or disconnected tab shows the Offline shape
+  and no longer pulses, dims or turns its dot red. The toolbar's connection dot is `--muted` when connected (design 3.4
+  item 8); while connecting, reconnecting or disconnected `web/app.js` gives it `state-shape state-offline`, so it is the
+  dashed ring (its connecting pulse stays until slice 14); its glyph stays as text and it has `role="img"` with the
+  status as its name. The connecting chip over a terminal reads `color-mix()` of `--surface-1`. **The live dot in
+  the lists.** Slice 9 found the green "●" in front of every Sessions row (`.session-badge.active`) read like a second
+  state next to the shapes; it reads `--muted` now, like the connected dot. The pinned `.tab-attention[data-kind=
+  "needs-input"]` background stays in the sheet for the token test, but no element carries `data-kind` any more. The
+  kept entries owned by slice 10 are gone with their literals: the 25 of owner "tabs" and the 12 tab entries of slice
+  4's list. `tests/look-screens.spec.ts` gained a tab-box dump (`DECKTERM_QA_LOOK_TABS=1`), the "tabs" scenes (the tab
+  row at 200 percent, the same page after its active terminal lost its connection, ten tabs) and empty working-folder
+  fields in every picture.
+
 ## What needs the owner
 
 | Decision | Recommendation in the design | Blocks |

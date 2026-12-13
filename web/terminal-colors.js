@@ -243,6 +243,36 @@ function sessionState({
   return "idle";
 }
 
+// The connection of a workspace tab, from the connection statuses of its
+// panes: "disconnected" when any pane is disconnected, "reconnecting" when any
+// pane is (re)connecting, "connected" when every pane is connected, and null
+// when no pane is known (which is not Offline). A status this list does not
+// know counts as disconnected, as normalizeConnectionStatus in web/app.js does.
+function workspaceConnection(statuses = []) {
+  const list = (Array.isArray(statuses) ? statuses : []).map((status) =>
+    String(status || "").trim().toLowerCase(),
+  );
+  if (list.length === 0) return null;
+  const known = ["connected", "connecting", "reconnecting"];
+  if (list.some((status) => !known.includes(status))) return "disconnected";
+  if (list.some((status) => status !== "connected")) return "reconnecting";
+  return "connected";
+}
+
+// The one state a workspace tab shows (look slice 10): the session state of
+// sessionState() above, and an Error after a command in the tab exited with a
+// non-zero code (exitStatus "error", which web/app.js sets only while nothing
+// in the tab runs). That Error ranks where Error ranks in design 3.1: below
+// Offline and Needs you, above Done, Working and Idle. A plain shell with
+// nothing to report (also a running build) has no state: null.
+function tabState({ exitStatus = "", ...signals } = {}) {
+  const state = sessionState(signals);
+  if (state === "offline" || state === "needs-you" || state === "error") {
+    return state;
+  }
+  return exitStatus === "error" ? "error" : state;
+}
+
 function isAgentWorking(signals) {
   const activity = agentActivity(signals);
   return (
@@ -264,6 +294,8 @@ if (typeof window !== "undefined") {
     agentActivity,
     agentActivityWord,
     sessionState,
+    workspaceConnection,
+    tabState,
   };
 }
 
@@ -279,6 +311,8 @@ if (typeof module !== "undefined" && module.exports) {
     agentActivity,
     agentActivityWord,
     sessionState,
+    workspaceConnection,
+    tabState,
   };
 }
 
@@ -293,4 +327,6 @@ if (typeof exports !== "undefined") {
   exports.agentActivity = agentActivity;
   exports.agentActivityWord = agentActivityWord;
   exports.sessionState = sessionState;
+  exports.workspaceConnection = workspaceConnection;
+  exports.tabState = tabState;
 }

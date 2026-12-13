@@ -504,19 +504,8 @@ const SLICE_4_KEPT = [
   ["tabs", ".tab.multicolor.active", "box-shadow"],
   ["tabs", ".tab.multicolor .tab-dot", "background"],
   ["modals", ".legend-gradient", "background"],
-  // Blue that means running or a tab signal: state shapes on tabs, slice 10.
-  ["tabs", '.tab[data-primary-signal="running"]', "border-color"],
-  ["tabs", '.tab[data-primary-signal="running"] .tab-signal-badge', "background"],
-  ["tabs", '.tab[data-primary-signal="running"] .tab-signal-badge', "border-color"],
-  ["tabs", '.tab[data-primary-signal="running"] .tab-signal-badge', "color"],
-  ["tabs", '.tab[data-primary-signal="running"] .tab-signal-badge::before', "background"],
-  ["tabs", '.tab-attention[data-kind="info"]', "background"],
-  ["tabs", ".tab-progress", "background"],
-  ["tabs", ".tab-progress::after", "background"],
-  ["tabs", '.tab[data-primary-signal="ports"]', "border-color"],
-  ["tabs", '.tab[data-primary-signal="ports"] .tab-signal-badge', "background"],
-  ["tabs", '.tab[data-primary-signal="ports"] .tab-signal-badge', "border-color"],
-  ["tabs", '.tab[data-primary-signal="ports"] .tab-signal-badge', "color"],
+  // Slice 10 took the blue of running and of the tab signals (state shapes
+  // on tabs): those entries left this list with their literals.
   // White ink on the red close and confirm fills: decided with the error
   // colour (slice 8).
   ["terminal container and tiles", ".tile-close-btn:hover, .tile-close-btn:focus-visible", "color"],
@@ -725,12 +714,13 @@ const OWNERS = {
   // Slice 6 emptied its four owners (amber, git "modified", the Accent ink)
   // and slice 11's Next button: they read tokens now. The palette fallbacks
   // stay literal on purpose. Slice 9 emptied "lists" (the state colours in
-  // the Sessions list, the Agents tier pills and the phone summary chip).
+  // the Sessions list, the Agents tier pills and the phone summary chip),
+  // and slice 10 "tabs" (the tab signals, the attention dot, the progress
+  // line and the connecting chip).
   palette: ["kept", "the workspace palette's first three colours (no amber since slice 6) and its legend"],
   errorInk: [8, "white ink and hover fill of the red confirm buttons, decided with the error colour"],
   setupState: [8, "done and error colours of the Setup checks, decided with the state colours"],
   stateTint: [8, "error tints of the error box and the delete hover, decided with the error colour"],
-  tabs: [10, "tab signals, attention dot, progress line and the connecting chip"],
   quickReplies: [11, "the quick-reply chips while the agent waits"],
   brand: [12, "the brand mark: one colour"],
   topBar: [12, "the Sessions button, server load chips and the phone action bars (top bar look)"],
@@ -772,31 +762,6 @@ const SLICE_5_ALLOWED = [
   ["styles.css", ".setup-check.failed span", "color", "setupState"],
   ["styles.css", ".file-item .file-actions button.danger:hover", "background", "stateTint"],
   ["styles.css", ".error", "background", "stateTint"],
-  ["styles.css", ".tab[data-primary-signal=\"running\"]", "border-color", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"running\"] .tab-signal-badge", "background", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"running\"] .tab-signal-badge", "border-color", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"running\"] .tab-signal-badge", "color", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"running\"] .tab-signal-badge::before", "background", "tabs"],
-  ["styles.css", ".tab[data-exit-status=\"error\"]", "border-color", "tabs"],
-  ["styles.css", ".tab-attention[data-kind=\"done\"]", "background", "tabs"],
-  ["styles.css", ".tab-attention[data-kind=\"error\"]", "background", "tabs"],
-  ["styles.css", ".tab-attention[data-kind=\"info\"]", "background", "tabs"],
-  ["styles.css", ".tab-progress", "background", "tabs"],
-  ["styles.css", ".tab-progress::after", "background", "tabs"],
-  ["styles.css", ".tab-progress[data-state=\"error\"]::after", "background", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"agent-responding\"]", "border-color", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"agent-responding\"] .tab-signal-badge", "background", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"agent-responding\"] .tab-signal-badge", "border-color", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"agent-responding\"] .tab-signal-badge", "color", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"ports\"]", "border-color", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"ports\"] .tab-signal-badge", "background", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"ports\"] .tab-signal-badge", "border-color", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"ports\"] .tab-signal-badge", "color", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"worktree\"]", "border-color", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"worktree\"] .tab-signal-badge", "background", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"worktree\"] .tab-signal-badge", "border-color", "tabs"],
-  ["styles.css", ".tab[data-primary-signal=\"worktree\"] .tab-signal-badge", "color", "tabs"],
-  ["styles.css", ".tile[data-connection-status=\"connecting\"]::after, .tile[data-connection-status=\"reconnecting\"]::after", "background", "tabs"],
   ["styles.css", ".quick-replies-row[data-state=\"waiting\"] .ek-chip", "background", "quickReplies"],
   ["styles.css", ".quick-replies-row[data-state=\"waiting\"] .ek-chip", "border-color", "quickReplies"],
   ["styles.css", ".quick-replies-row[data-state=\"waiting\"] .ek-chip", "color", "quickReplies"],
@@ -1395,4 +1360,72 @@ test("the state shapes add no motion", () => {
 test("no kept entry names slice 9 as its owner any more", () => {
   expect(Object.entries(OWNERS).filter(([, [slice]]) => slice === 9)).toEqual([]);
   expect(SLICE_4_KEPT.filter(([, selector]) => selector === ".session-chip-running")).toEqual([]);
+});
+
+// Slice 10: state shapes on tabs and the connection (design 3.1, 3.4 items 3,
+// 5 and 8). A tab's signal badge is neutral (the agent's name, "Running",
+// ports, worktree): what a session is doing is its state shape. Connected is
+// a muted dot, and a lost connection is the Offline shape, never red.
+test("tab signal badges are neutral, and responding is no longer green", () => {
+  const badge = (signal) => `.tab[data-primary-signal="${signal}"] .tab-signal-badge`;
+  const tab = (signal) => `.tab[data-primary-signal="${signal}"]`;
+  for (const signal of ["agent", "agent-responding"]) {
+    expect({ signal, color: resolve(badge(signal), "color"), edge: resolve(tab(signal), "border-color") }).toEqual({
+      signal,
+      color: "var(--text)",
+      edge: "var(--border)",
+    });
+  }
+  for (const signal of ["running", "ports", "worktree"]) {
+    expect({
+      signal,
+      color: resolve(badge(signal), "color"),
+      background: resolve(badge(signal), "background"),
+      edge: resolve(tab(signal), "border-color"),
+    }).toEqual({ signal, color: "var(--secondary)", background: "var(--surface-3)", edge: "var(--border)" });
+  }
+  expect(resolve(`${badge("running")}::before`, "background")).toBe("currentColor");
+  // No green in the tab's signal, state, exit and progress rules any more
+  // (the workspace colours of .tab-dot and .tab.multicolor are a palette).
+  const tabRules = everyDeclaration(SHEETS["styles.css"]).filter((d) =>
+    /data-primary-signal|tab-signal-badge|tab-attention|data-exit-status|tab-progress|data-state|\.tab\.(reconnecting|disconnected)/.test(d.selector),
+  );
+  expect(tabRules.length).toBeGreaterThan(20);
+  expect(tabRules.filter((d) => /--done|--accent-green|#3fb950|63, 185, 80/.test(d.value))).toEqual([]);
+});
+
+test("the connection dot is muted when connected and Offline otherwise", () => {
+  expect(resolve(".status-dot.connected", "color")).toBe("var(--muted)");
+  expect(resolve(".status-dot.disconnected", "color")).toBe("var(--offline)");
+  expect(resolve(".status-dot.connecting", "color")).toBe("var(--offline)");
+  // The live-session dot in the Sessions rows reads like the connected dot.
+  expect(resolve(".session-badge.active", "color")).toBe("var(--muted)");
+  // The connecting chip over a terminal reads tokens.
+  expect(resolve('.tile[data-connection-status="connecting"]::after', "background")).toBe("color-mix(in srgb, var(--surface-1) 92%, transparent)");
+});
+
+test("a non-zero exit and the progress line read the state tokens", () => {
+  expect(resolve('.tab[data-exit-status="error"]', "border-color")).toBe("color-mix(in srgb, var(--error) 40%, transparent)");
+  expect(resolve(".tab-progress::after", "background")).toBe("var(--working)");
+  expect(resolve('.tab-progress[data-state="error"]::after', "background")).toBe("var(--error)");
+});
+
+test("the tab's state shape adds no motion; only Needs you keeps its ring until slice 14", () => {
+  const shapeHost = everyDeclaration(SHEETS["styles.css"]).filter((d) => /\.tab-attention/.test(d.selector));
+  const moving = shapeHost.filter((d) => /^(transition|animation)/.test(d.prop));
+  expect(moving.map((d) => [d.selector, d.value])).toEqual([
+    ['.tab[data-state="needs-you"] > .tab-attention', "tab-attention-ring 2s ease-out infinite"],
+    // Under reduced motion it stops (animation and transition: none).
+    ['.tab[data-primary-signal="running"] .tab-signal-badge::before, .tab[data-state="needs-you"] > .tab-attention, .tab-progress::after', "none"],
+    ['.tab[data-primary-signal="running"] .tab-signal-badge::before, .tab[data-state="needs-you"] > .tab-attention, .tab-progress::after', "none"],
+  ]);
+  // No colour of its own: the state class gives it.
+  expect(shapeHost.filter((d) => /^(background|color|box-shadow)$/.test(d.prop)).map((d) => d.selector)).toEqual([
+    '.tab-attention[data-kind="needs-input"]',
+  ]);
+});
+
+test("no kept entry names slice 10 as its owner any more", () => {
+  expect(Object.entries(OWNERS).filter(([, [slice]]) => slice === 10)).toEqual([]);
+  expect(SLICE_4_KEPT.filter(([section, selector]) => section === "tabs" && !/tab-dot|multicolor/.test(selector))).toEqual([]);
 });
