@@ -1126,3 +1126,78 @@ describe("tooltipFor a status the agent reported (OSC 7501)", () => {
     ).toBe("Done, not seen yet · Idle · reported by the agent (finished)");
   });
 });
+
+// Look slice 9: the lists draw the design's state shapes (design 3.1). A row
+// with a state gets a .state-shape element with that state's class right in
+// front of its status; the glyph stays in the status as text.
+describe("state shapes in the Agents rows (look slice 9)", () => {
+  const AO9 = require("./agent-overview");
+  const rowOf = (html, id) => {
+    const start = html.indexOf(`data-agent-session-id="${id}"`);
+    expect(start).toBeGreaterThan(-1);
+    return html.slice(start, html.indexOf("</button>", start));
+  };
+  const shapeAndStatus = (state) =>
+    `<span class="agents-row-state"><span class="state-shape state-${state}" aria-hidden="true"></span><span class="agents-row-status`;
+  const ended = (id, resume) => ({
+    id,
+    status: "inactive",
+    sessionStatus: "ended",
+    cwd: "/w/app",
+    resume,
+  });
+
+  test("each state's row has the shape of its state in front of its status", () => {
+    const sessions = [
+      agent("needs", { agentStatus: "blocked" }),
+      agent("err", { agentStatus: "idle", attention: att("error", 3) }),
+      agent("done", { agentStatus: "idle", attention: att("done", 4) }),
+      agent("work", { agentStatus: "working" }),
+      agent("idle", { agentStatus: "idle" }),
+    ];
+    const html = renderAgentListHtml(sessions, {}, {});
+    for (const [id, state, tier] of [
+      ["needs", "needs-you", 0],
+      ["err", "error", 7],
+      ["done", "done", 1],
+      ["work", "working", 2],
+      ["idle", "idle", 3],
+    ]) {
+      const row = rowOf(html, id);
+      expect({ id, row: row.includes(shapeAndStatus(state)) }).toEqual({ id, row: true });
+      // One shape per row, and only the class of its own state.
+      expect({ id, shapes: row.split('class="state-shape').length - 1 }).toEqual({ id, shapes: 1 });
+      expect(row).toContain(`data-tier="${tier}"`);
+    }
+  });
+
+  test("the shape's class always comes from the state of the row's tier", () => {
+    for (const [tier, state] of Object.entries(AO9.TIER_STATES)) {
+      expect(["needs-you", "error", "done", "working", "idle"]).toContain(state);
+      expect(AO9.TIER_LABELS[Number(tier)]).toBe(AO9.STATE_LABELS[state]);
+    }
+  });
+
+  test("the glyph stays in the status as text, next to the shape", () => {
+    const html = renderAgentListHtml([agent("needs", { agentStatus: "blocked" })], {}, {});
+    expect(rowOf(html, "needs")).toContain(
+      '<span class="state-shape state-needs-you" aria-hidden="true"></span><span class="agents-row-status" data-tier="0"><span class="agents-row-icon" aria-hidden="true">●</span><span class="agents-row-word">Needs you</span></span>',
+    );
+  });
+
+  test("rows without a state (Resume, Shell) draw no shape and keep their glyph", () => {
+    const html = renderAgentListHtml(
+      [live({ id: "sh", cwd: "/w/app" }), ended("r-1", { agent: "codex", mode: "last", cwd: "/w/app" })],
+      {},
+      {},
+    );
+    const shell = rowOf(html, "sh");
+    expect(shell).toContain('data-tier="4"');
+    expect(shell).not.toContain("state-shape");
+    expect(shell).toContain('<span class="agents-row-icon" aria-hidden="true">·</span><span class="agents-row-word">Shell</span>');
+    const resume = rowOf(html, "r-1");
+    expect(resume).toContain('data-tier="5"');
+    expect(resume).not.toContain("state-shape");
+    expect(resume).toContain('<span class="agents-row-icon" aria-hidden="true">↺</span><span class="agents-row-word">Resume</span>');
+  });
+});

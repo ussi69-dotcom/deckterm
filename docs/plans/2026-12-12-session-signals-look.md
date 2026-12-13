@@ -560,6 +560,31 @@ The owner's four approved parts map onto this order: colours and type are slices
   the `font` shorthand, the three kinds of running text keep it (named in `web/design-tokens.test.js`) and the two
   labels read the size alone.
 
+- **Slice 9, 13 December 2026.** The Agents panel and the IDE Agents view (one renderer, `renderAgentListHtml`), the
+  Sessions sheet and dock, and the phone summary chip show the state shapes of design 3.1. **How a shape is drawn.**
+  Only CSS, from the state tokens: a 12 px box whose `::before` and `::after` draw the dot, ring, half-filled ring,
+  disc and the dark (`--surface-0`) check and cross, the geometry of the approved demo; the cross is two 1.5 px
+  diagonal gradients of a 5 px square, because the demo's third element (an `<i>`) does not exist in our markup. An
+  Agents row puts a `.state-shape state-<state>` element in front of its status, inside a new `.agents-row-state`
+  wrapper, for the five states a row can have (Offline has no list row; its shape is defined for slice 10's tabs).
+  A Sessions row draws the shape on its existing tier icon (`.agent-tier-icon[data-tier]`), whose glyph stays as text
+  at font size 0 with its `aria-label`: the shared row builder (`web/session-actions.js`) is pinned byte for byte
+  by a golden test, so this side is CSS only. In the Agents rows the glyph stays in the status as text and is clipped
+  next to a shape (never `display: none`); a row without a state (↺ Resume, · Shell) shows its glyph, neutral, in the
+  shape's place. **No pill.** The status lost its tint, border and fixed 88 px width; it keeps the pill's 20 px height
+  and its column is at least as wide as "Needs you" (`calc(18px + 5em)` at 11 px), so the titles line up and get
+  15 px more room (Agents panel 119 to 134 px, IDE view 159 to 174 px); every row height and the order of the rows are
+  unchanged (measured in the page, D2, D3-ide-agents and P2). Labels read their state token (Idle `--muted`,
+  Resume `--secondary`); the Sessions attention chips for done and error and the phone chip for done read
+  `color-mix()` tints of `--done` and `--error` with the alphas they had, the phone chip gained an error colour,
+  and the "running" chip of a plain shell is neutral (design 3.4 item 5). The Next button is unchanged. Two things in
+  the stylesheet stay only because existing assertions pin them: the Needs you pill's tint and border
+  (`[data-tier="0"].agents-row-status, .agent-tier-icon[data-tier="0"]`, pinned in `web/design-tokens.test.js`) are
+  overridden by a later rule, not removed, and the Error status keeps the classes of the red Sessions chip (pinned in
+  `web/agent-overview.test.js`), whose pill the same rule clears. The kept entries owned by slice 9 are gone with their
+  literals: the 21 of owner "lists" and the three "running" entries of slice 4's list. `tests/look-screens.spec.ts` gained a
+  row-box dump (`DECKTERM_QA_LOOK_ROWS=1`) and a "shapes-200" scene (the six shapes at twice the size). No motion.
+
 ## What needs the owner
 
 | Decision | Recommendation in the design | Blocks |

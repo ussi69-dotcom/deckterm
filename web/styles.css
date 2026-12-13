@@ -2949,10 +2949,12 @@ body.touch-input-mode .xterm .composition-view.active {
   color: var(--text);
 }
 
+/* A plain shell running a command is not an agent state: neutral, so a dev
+   server never looks like an agent at work (design 3.4, item 5). */
 .session-chip-running {
-  border-color: rgba(121, 192, 255, 0.3);
-  background: rgba(121, 192, 255, 0.1);
-  color: #b6dcff;
+  border-color: var(--border-subtle);
+  background: var(--surface-3);
+  color: var(--secondary);
 }
 
 .session-chip-attention[data-kind="needs-input"] {
@@ -2962,15 +2964,15 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .session-chip-attention[data-kind="done"] {
-  border-color: rgba(63, 185, 80, 0.4);
-  background: rgba(63, 185, 80, 0.12);
-  color: #9be7a9;
+  border-color: color-mix(in srgb, var(--done) 40%, transparent);
+  background: color-mix(in srgb, var(--done) 12%, transparent);
+  color: var(--done);
 }
 
 .session-chip-attention[data-kind="error"] {
-  border-color: rgba(248, 81, 73, 0.4);
-  background: rgba(248, 81, 73, 0.12);
-  color: #ffb3ad;
+  border-color: color-mix(in srgb, var(--error) 40%, transparent);
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+  color: var(--error);
 }
 
 .session-row-attention {
@@ -8559,26 +8561,54 @@ body.chrome-mobile .toolbar-brand {
   outline-offset: -2px;
 }
 
-.agents-row-status {
+/* A row's status (look slice 9): the state's shape and its label in the
+   state's colour, with no pill behind them. The column is no longer a fixed
+   88 px: it is as wide as its label, at least as wide as "Needs you", so the
+   titles of the usual states line up and a long title gets more room. The
+   status keeps the pill's height (16 px line, 1 px padding and a clear 1 px
+   border), so no row changes height. */
+.agents-row-state {
   grid-row: 1 / 3;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   align-self: start;
+  min-width: calc(18px + 5em);
+  font-size: var(--type-micro-size);
+}
+
+.agents-row-status {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   box-sizing: border-box;
-  width: 88px;
-  padding: 1px 6px;
-  border: 1px solid var(--border-primary);
-  border-radius: 999px;
+  padding: 1px 0;
+  border: 1px solid transparent;
   font-size: var(--type-micro-size);
   line-height: 16px;
   color: var(--text-secondary);
   white-space: nowrap;
 }
 
+/* The glyph (● ✓ ◐ ○ ×): shown for a row without a state (↺ Resume,
+   · Shell), in the shape's place. */
 .agents-row-icon {
-  width: 10px;
+  flex: 0 0 12px;
+  width: 12px;
   text-align: center;
+}
+
+/* Next to a shape the glyph stays in the page as text (for screen readers
+   and the end-to-end tests) but is not drawn. */
+.state-shape + .agents-row-status > .agents-row-icon {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .agents-row-title {
@@ -8605,26 +8635,195 @@ body.chrome-mobile .toolbar-brand {
   color: var(--needs);
 }
 
+/* The state colours of the labels and of the Sessions tier icons (design
+   3.1): Needs you above, then Done, Working, Idle and Error. */
 [data-tier="1"].agents-row-status,
 .agent-tier-icon[data-tier="1"] {
-  border-color: rgba(63, 185, 80, 0.45);
-  background: rgba(63, 185, 80, 0.12);
-  color: #9be7a9;
+  color: var(--done);
 }
 
 [data-tier="2"].agents-row-status,
 .agent-tier-icon[data-tier="2"] {
-  border-color: rgba(88, 166, 255, 0.45);
-  background: rgba(88, 166, 255, 0.1);
-  color: #a5d0ff;
+  color: var(--working);
 }
 
-/* S3: an ended session whose agent one tap resumes. */
+[data-tier="3"].agents-row-status,
+.agent-tier-icon[data-tier="3"] {
+  color: var(--muted);
+}
+
+[data-tier="7"].agents-row-status,
+.agent-tier-icon[data-tier="7"] {
+  color: var(--error);
+}
+
+/* S3: an ended session whose agent one tap resumes. Resume is an action, not
+   a state: a neutral label with its ↺ glyph and no shape (design 3.4). */
 [data-tier="5"].agents-row-status,
 .agent-tier-icon[data-tier="5"] {
-  border-color: rgba(188, 140, 255, 0.5);
-  background: rgba(188, 140, 255, 0.12);
-  color: #d2b8ff;
+  color: var(--secondary);
+}
+
+/* No pill behind a status: this also clears the Needs you tint above and the
+   red chip look that the Error status borrows from the Sessions sheet. */
+.agents-row .agents-row-status {
+  border-color: transparent;
+  background: none;
+}
+
+/* State shapes (look slice 9, design section 3.1). Every session state has
+   its own 12 px shape, drawn here in CSS from the state tokens, so a state is
+   told by its shape and by its colour, and a label beside it says it in words:
+     Needs you  a filled dot inside a ring           --needs
+     Working    a ring with the left half filled     --working
+     Done       a filled disc with a dark check      --done
+     Idle       an empty ring                        --muted
+     Error      a filled disc with a dark cross      --error
+     Offline    a dashed empty ring                  --offline
+   The Agents rows draw it on a .state-shape element; the Sessions rows draw
+   it on the tier icon itself, whose glyph stays in the page as text (font
+   size 0) with its aria-label. Offline has no list row yet: slice 10 puts it
+   on the tabs. Nothing here moves; motion comes in slices 14 to 16. */
+.state-shape,
+.agent-tier-icon[data-tier="0"],
+.agent-tier-icon[data-tier="1"],
+.agent-tier-icon[data-tier="2"],
+.agent-tier-icon[data-tier="3"],
+.agent-tier-icon[data-tier="7"] {
+  position: relative;
+  display: inline-block;
+  flex: 0 0 12px;
+  box-sizing: border-box;
+  width: 12px;
+  min-width: 12px;
+  height: 12px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  font-size: 0;
+  line-height: 0;
+}
+
+.state-shape.state-needs-you {
+  color: var(--needs);
+}
+
+.state-shape.state-working {
+  color: var(--working);
+}
+
+.state-shape.state-done {
+  color: var(--done);
+}
+
+.state-shape.state-idle {
+  color: var(--muted);
+}
+
+.state-shape.state-error {
+  color: var(--error);
+}
+
+.state-shape.state-offline {
+  color: var(--offline);
+}
+
+.state-shape::before,
+.state-shape::after,
+.agent-tier-icon[data-tier="0"]::before,
+.agent-tier-icon[data-tier="0"]::after,
+.agent-tier-icon[data-tier="1"]::before,
+.agent-tier-icon[data-tier="1"]::after,
+.agent-tier-icon[data-tier="2"]::before,
+.agent-tier-icon[data-tier="2"]::after,
+.agent-tier-icon[data-tier="3"]::before,
+.agent-tier-icon[data-tier="7"]::before,
+.agent-tier-icon[data-tier="7"]::after {
+  content: "";
+  position: absolute;
+  box-sizing: border-box;
+  border-radius: 50%;
+}
+
+/* Needs you: a 6 px dot inside a 12 px ring. */
+.state-shape.state-needs-you::before,
+.agent-tier-icon[data-tier="0"]::before {
+  inset: 3px;
+  background: currentColor;
+}
+
+.state-shape.state-needs-you::after,
+.agent-tier-icon[data-tier="0"]::after {
+  inset: 0;
+  border: 1.5px solid currentColor;
+}
+
+/* Working: a 10 px ring, its inner disc filled on the left half. */
+.state-shape.state-working::before,
+.agent-tier-icon[data-tier="2"]::before {
+  inset: 1px;
+  border: 1.5px solid currentColor;
+}
+
+.state-shape.state-working::after,
+.agent-tier-icon[data-tier="2"]::after {
+  inset: 3px;
+  background: currentColor;
+  clip-path: inset(0 50% 0 0);
+}
+
+/* Done and Error: a filled 12 px disc with a mark in the darkest surface. */
+.state-shape.state-done::before,
+.agent-tier-icon[data-tier="1"]::before,
+.state-shape.state-error::before,
+.agent-tier-icon[data-tier="7"]::before {
+  inset: 0;
+  background: currentColor;
+}
+
+.state-shape.state-done::after,
+.agent-tier-icon[data-tier="1"]::after {
+  left: 3px;
+  top: 3.5px;
+  width: 5px;
+  height: 2px;
+  border-radius: 0;
+  border-left: 1.5px solid var(--surface-0);
+  border-bottom: 1.5px solid var(--surface-0);
+  transform: rotate(-45deg);
+}
+
+/* The cross: two 1.5 px diagonals of a 5 px square, about 7 px long. */
+.state-shape.state-error::after,
+.agent-tier-icon[data-tier="7"]::after {
+  inset: 3.5px;
+  border-radius: 0;
+  background:
+    linear-gradient(
+      45deg,
+      transparent calc(50% - 0.75px),
+      var(--surface-0) calc(50% - 0.75px) calc(50% + 0.75px),
+      transparent calc(50% + 0.75px)
+    ),
+    linear-gradient(
+      -45deg,
+      transparent calc(50% - 0.75px),
+      var(--surface-0) calc(50% - 0.75px) calc(50% + 0.75px),
+      transparent calc(50% + 0.75px)
+    );
+}
+
+/* Idle: an empty 10 px ring. Offline: a dashed empty 12 px ring. */
+.state-shape.state-idle::before,
+.agent-tier-icon[data-tier="3"]::before {
+  inset: 1px;
+  border: 1.5px solid currentColor;
+}
+
+.state-shape.state-offline::before {
+  inset: 0;
+  border: 1.5px dashed currentColor;
 }
 
 /* Phone and tablet: the summary chip next to the Sessions button. */
@@ -8658,9 +8857,15 @@ body.chrome-mobile .toolbar-brand {
 }
 
 .agents-summary-chip[data-attention="done"] {
-  border-color: rgba(63, 185, 80, 0.5);
-  background: rgba(63, 185, 80, 0.12);
-  color: #9be7a9;
+  border-color: color-mix(in srgb, var(--done) 50%, transparent);
+  background: color-mix(in srgb, var(--done) 12%, transparent);
+  color: var(--done);
+}
+
+.agents-summary-chip[data-attention="error"] {
+  border-color: color-mix(in srgb, var(--error) 50%, transparent);
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+  color: var(--error);
 }
 
 /* Sessions sheet: agents summary and Next above the sorted list. */
@@ -8684,19 +8889,21 @@ body.chrome-mobile .toolbar-brand {
   color: var(--text-primary);
 }
 
+/* The Sessions rows' tier icon: a state shape (above) for the six states;
+   for the rows without a state (↺ Resume, · Shell) a neutral glyph in the
+   shape's place, with no pill (look slice 9). */
 .agent-tier-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 18px;
+  min-width: 12px;
   height: 18px;
   margin-right: 4px;
-  padding: 0 4px;
-  border: 1px solid var(--border-primary);
-  border-radius: 999px;
+  padding: 0;
   font-size: var(--type-micro-size);
   font-weight: 600;
   vertical-align: middle;
+  color: var(--secondary);
 }
 
 #surface-windows-layer {

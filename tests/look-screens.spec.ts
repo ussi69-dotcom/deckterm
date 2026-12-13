@@ -26,6 +26,16 @@
 // ancestor's, "default": no author rule on the way up). Elements inside the
 // terminals (.xterm) are left out. Without the variable nothing changes.
 //
+// With DECKTERM_QA_LOOK_ROWS=1 a .rows.json file is written next to each
+// picture as well: the box of every visible row of the Agents panel, the IDE
+// Agents view and the Sessions sheet, in page order, with its tier and the
+// width its title gets, so a slice can say by how many pixels a row moved.
+//
+// One more scene, "shapes-200", draws the six session-state shapes of the
+// design (section 3.1) with their labels at twice the size (device scale
+// factor 2), from the page's own stylesheet classes (.state-shape). Before
+// look slice 9 those classes draw nothing and only the labels show.
+//
 // Run it only against a private instance (spare port, its own short state
 // folder, clean environment) through PW_BASE_URL: it refuses the shared
 // development (4174) and production (4173) ports. It does not use the shared
@@ -48,6 +58,7 @@ const SLICE = process.env.DECKTERM_QA_LOOK_SLICE || "";
 const PHASE = process.env.DECKTERM_QA_LOOK_PHASE || "";
 const REPO = process.env.DECKTERM_QA_LOOK_REPO || "";
 const TYPE_DUMP = process.env.DECKTERM_QA_LOOK_TYPEDUMP === "1";
+const ROW_DUMP = process.env.DECKTERM_QA_LOOK_ROWS === "1";
 
 test.skip(!OUTPUT, "set DECKTERM_QA_SCREENSHOTS to a folder to take the look pictures");
 
@@ -514,6 +525,47 @@ async function shoot(page: Page, scene: string) {
       path.join(OUTPUT, `${name}.type.json`),
       JSON.stringify(await typeRows(page), null, 1) + "\n",
     );
+  if (ROW_DUMP)
+    await writeFile(
+      path.join(OUTPUT, `${name}.rows.json`),
+      JSON.stringify(await listRows(page), null, 1) + "\n",
+    );
+}
+
+// The rows of the session lists (see the header). It only reads the page.
+async function listRows(page: Page) {
+  return page.evaluate(() => {
+    const lists: Array<[string, string]> = [
+      ["agents-panel", "#agents-panel .agents-row"],
+      ["agents-ide", ".agents-ide-view .agents-row"],
+      ["sessions", "#sessions-list .session-row"],
+    ];
+    const rows: Array<Record<string, unknown>> = [];
+    for (const [list, selector] of lists) {
+      let index = 0;
+      for (const row of Array.from(document.querySelectorAll(selector))) {
+        const box = row.getBoundingClientRect();
+        if (box.width === 0 || box.height === 0) continue;
+        const title = row.querySelector(
+          ".agents-row-title, .session-row-name",
+        );
+        const word = row.querySelector(".agents-row-word, .agent-tier-icon");
+        rows.push({
+          list,
+          index: index++,
+          tier: (row as HTMLElement).dataset.tier ?? "",
+          word:
+            word?.getAttribute("aria-label") || word?.textContent?.trim() || "",
+          top: Math.round(box.top * 2) / 2,
+          height: Math.round(box.height * 2) / 2,
+          titleWidth: title
+            ? Math.round(title.getBoundingClientRect().width * 2) / 2
+            : null,
+        });
+      }
+    }
+    return rows;
+  });
 }
 
 test.describe("look pictures", () => {
@@ -696,6 +748,52 @@ test.describe("look pictures", () => {
       );
       await page.mouse.move(0, 899);
       await shoot(page, "D7-groups");
+    });
+  });
+
+  // The six state shapes with their labels, at 200 percent.
+  test.describe("shapes", () => {
+    test.use({ viewport: { width: 480, height: 240 }, deviceScaleFactor: 2 });
+
+    test("shapes at 200 percent", async ({ page }) => {
+      if (!OUTPUT) return;
+      await page.evaluate(() => {
+        // @ts-ignore
+        window.ToastService?.clear?.();
+        // @ts-ignore
+        const labels = window.AgentOverview.STATE_LABELS;
+        const tones: Record<string, string> = {
+          "needs-you": "var(--needs)",
+          working: "var(--working)",
+          done: "var(--done)",
+          idle: "var(--muted)",
+          error: "var(--error)",
+          offline: "var(--offline)",
+        };
+        const strip = document.createElement("div");
+        strip.id = "look-shapes-strip";
+        strip.style.cssText =
+          "position:fixed;left:0;top:0;z-index:100000;display:grid;" +
+          "grid-template-columns:repeat(3,auto);gap:14px 28px;padding:16px 20px;" +
+          "background:var(--surface-1);font-size:var(--type-micro-size);";
+        for (const state of Object.keys(tones)) {
+          const item = document.createElement("span");
+          item.style.cssText =
+            "display:inline-flex;align-items:center;gap:6px;color:" + tones[state];
+          const shape = document.createElement("span");
+          shape.className = `state-shape state-${state}`;
+          shape.setAttribute("aria-hidden", "true");
+          item.append(shape, labels[state]);
+          strip.append(item);
+        }
+        document.body.append(strip);
+      });
+      await settle(page);
+      const name = ["look", SLICE, "shapes-200", PHASE].filter(Boolean).join("-");
+      await mkdir(OUTPUT, { recursive: true });
+      await page
+        .locator("#look-shapes-strip")
+        .screenshot({ path: path.join(OUTPUT, `${name}.png`), animations: "disabled" });
     });
   });
 

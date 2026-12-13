@@ -710,9 +710,9 @@
             const meta = [agentWord, age].filter(Boolean).join(" · ");
             const active = session.id === activeVisibleId;
             const word = resumable ? resumeLabel(session) : TIER_LABELS[tier];
-            // The error tier has no pill colours of its own yet (slice 9
-            // draws the state shapes): it wears those of the red "Error"
-            // attention chip in the Sessions sheet. Other rows are unchanged.
+            // The error tier keeps the classes of the red "Error" attention
+            // chip in the Sessions sheet (look slice 8); since slice 9 the
+            // stylesheet draws no pill behind any status, only its colour.
             const statusAttrs =
               tier === TIER_ERROR
                 ? ` class="agents-row-status session-chip-attention" data-tier="${tier}" data-kind="error"`
@@ -723,8 +723,15 @@
             const badge = operator
               ? '<span class="agents-row-badge" aria-label="Operator, runs outside DeckTerm">operator</span>'
               : "";
+            // Look slice 9: a row with a session state (design 3.1) draws
+            // that state's shape in front of its label. The glyph stays in
+            // the status as text; the stylesheet hides it next to a shape.
+            const state = TIER_STATES[tier];
+            const shape = state
+              ? `<span class="state-shape state-${state}" aria-hidden="true"></span>`
+              : "";
             return `<button type="button" class="agents-row${operator ? " agents-row-operator" : ""}${active ? " active" : ""}" data-agent-session-id="${escapeHtml(session.id)}" data-tier="${tier}"${resumable ? ' data-agent-resume="1"' : ""}${operatorAttrs} title="${escapeHtml(tooltipFor(session, tier))}">
-  <span${statusAttrs}><span class="agents-row-icon" aria-hidden="true">${TIER_ICONS[tier]}</span><span class="agents-row-word">${escapeHtml(word)}</span></span>
+  <span class="agents-row-state">${shape}<span${statusAttrs}><span class="agents-row-icon" aria-hidden="true">${TIER_ICONS[tier]}</span><span class="agents-row-word">${escapeHtml(word)}</span></span></span>
   <span class="agents-row-title">${escapeHtml(title)}</span>
   ${meta || badge ? `<span class="agents-row-meta">${badge}${badge && meta ? " " : ""}${escapeHtml(meta)}</span>` : ""}
 </button>`;

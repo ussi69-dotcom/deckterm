@@ -517,10 +517,6 @@ const SLICE_4_KEPT = [
   ["tabs", '.tab[data-primary-signal="ports"] .tab-signal-badge', "background"],
   ["tabs", '.tab[data-primary-signal="ports"] .tab-signal-badge', "border-color"],
   ["tabs", '.tab[data-primary-signal="ports"] .tab-signal-badge', "color"],
-  // Running in the Sessions list: state shapes in the lists, slice 9.
-  ["toolbar rows", ".session-chip-running", "border-color"],
-  ["toolbar rows", ".session-chip-running", "background"],
-  ["toolbar rows", ".session-chip-running", "color"],
   // White ink on the red close and confirm fills: decided with the error
   // colour (slice 8).
   ["terminal container and tiles", ".tile-close-btn:hover, .tile-close-btn:focus-visible", "color"],
@@ -728,12 +724,12 @@ const OWNERS = {
   reconnect: ["kept", "the reconnect overlay over a terminal"],
   // Slice 6 emptied its four owners (amber, git "modified", the Accent ink)
   // and slice 11's Next button: they read tokens now. The palette fallbacks
-  // stay literal on purpose.
+  // stay literal on purpose. Slice 9 emptied "lists" (the state colours in
+  // the Sessions list, the Agents tier pills and the phone summary chip).
   palette: ["kept", "the workspace palette's first three colours (no amber since slice 6) and its legend"],
   errorInk: [8, "white ink and hover fill of the red confirm buttons, decided with the error colour"],
   setupState: [8, "done and error colours of the Setup checks, decided with the state colours"],
   stateTint: [8, "error tints of the error box and the delete hover, decided with the error colour"],
-  lists: [9, "state colours in the Sessions list, the Agents tier pills and the phone summary chip"],
   tabs: [10, "tab signals, attention dot, progress line and the connecting chip"],
   quickReplies: [11, "the quick-reply chips while the agent waits"],
   brand: [12, "the brand mark: one colour"],
@@ -776,27 +772,6 @@ const SLICE_5_ALLOWED = [
   ["styles.css", ".setup-check.failed span", "color", "setupState"],
   ["styles.css", ".file-item .file-actions button.danger:hover", "background", "stateTint"],
   ["styles.css", ".error", "background", "stateTint"],
-  ["styles.css", ".session-chip-running", "border-color", "lists"],
-  ["styles.css", ".session-chip-running", "background", "lists"],
-  ["styles.css", ".session-chip-running", "color", "lists"],
-  ["styles.css", ".session-chip-attention[data-kind=\"done\"]", "border-color", "lists"],
-  ["styles.css", ".session-chip-attention[data-kind=\"done\"]", "background", "lists"],
-  ["styles.css", ".session-chip-attention[data-kind=\"done\"]", "color", "lists"],
-  ["styles.css", ".session-chip-attention[data-kind=\"error\"]", "border-color", "lists"],
-  ["styles.css", ".session-chip-attention[data-kind=\"error\"]", "background", "lists"],
-  ["styles.css", ".session-chip-attention[data-kind=\"error\"]", "color", "lists"],
-  ["styles.css", "[data-tier=\"1\"].agents-row-status, .agent-tier-icon[data-tier=\"1\"]", "border-color", "lists"],
-  ["styles.css", "[data-tier=\"1\"].agents-row-status, .agent-tier-icon[data-tier=\"1\"]", "background", "lists"],
-  ["styles.css", "[data-tier=\"1\"].agents-row-status, .agent-tier-icon[data-tier=\"1\"]", "color", "lists"],
-  ["styles.css", "[data-tier=\"2\"].agents-row-status, .agent-tier-icon[data-tier=\"2\"]", "border-color", "lists"],
-  ["styles.css", "[data-tier=\"2\"].agents-row-status, .agent-tier-icon[data-tier=\"2\"]", "background", "lists"],
-  ["styles.css", "[data-tier=\"2\"].agents-row-status, .agent-tier-icon[data-tier=\"2\"]", "color", "lists"],
-  ["styles.css", "[data-tier=\"5\"].agents-row-status, .agent-tier-icon[data-tier=\"5\"]", "border-color", "lists"],
-  ["styles.css", "[data-tier=\"5\"].agents-row-status, .agent-tier-icon[data-tier=\"5\"]", "background", "lists"],
-  ["styles.css", "[data-tier=\"5\"].agents-row-status, .agent-tier-icon[data-tier=\"5\"]", "color", "lists"],
-  ["styles.css", ".agents-summary-chip[data-attention=\"done\"]", "border-color", "lists"],
-  ["styles.css", ".agents-summary-chip[data-attention=\"done\"]", "background", "lists"],
-  ["styles.css", ".agents-summary-chip[data-attention=\"done\"]", "color", "lists"],
   ["styles.css", ".tab[data-primary-signal=\"running\"]", "border-color", "tabs"],
   ["styles.css", ".tab[data-primary-signal=\"running\"] .tab-signal-badge", "background", "tabs"],
   ["styles.css", ".tab[data-primary-signal=\"running\"] .tab-signal-badge", "border-color", "tabs"],
@@ -1321,4 +1296,103 @@ test("timestamps, counts and kbd read the mono family with tabular figures", () 
       numeric: resolve(selector, "font-variant-numeric"),
     }).toEqual({ selector, family: "var(--font-mono)", numeric: "tabular-nums" });
   }
+});
+
+// Slice 9: state shapes in the lists (design 3.1). Each state has a 12 px
+// shape drawn in CSS from its state token; the Agents rows' status lost its
+// pill and its fixed 88 px width; the Sessions rows' tier icon is the shape
+// itself; Resume and a running shell are neutral; the phone chip takes the
+// state colours. The slice adds no motion.
+// State, its token and its tier number (Offline has no tier: slice 10).
+const SHAPE_TONES = {
+  "needs-you": ["var(--needs)", 0],
+  working: ["var(--working)", 2],
+  done: ["var(--done)", 1],
+  idle: ["var(--muted)", 3],
+  error: ["var(--error)", 7],
+  offline: ["var(--offline)", null],
+};
+const shapeRules = () =>
+  everyDeclaration(SHEETS["styles.css"]).filter((d) =>
+    /state-shape|\.agent-tier-icon\[data-tier="[01237]"\]/.test(d.selector),
+  );
+
+test("each of the six state shapes reads its state token", () => {
+  for (const [state, [tone, tier]] of Object.entries(SHAPE_TONES)) {
+    expect({ state, color: resolve(`.state-shape.state-${state}`, "color") }).toEqual({ state, color: tone });
+    if (tier !== null) {
+      // The label and the Sessions tier icon share one colour rule per tier.
+      const selector = `[data-tier="${tier}"].agents-row-status, .agent-tier-icon[data-tier="${tier}"]`;
+      const colors = everyDeclaration(SHEETS["styles.css"])
+        .filter((d) => d.selector === selector && d.prop === "color")
+        .map((d) => d.value);
+      expect({ state, colors }).toEqual({ state, colors: [tone] });
+    }
+  }
+  // Inside Done and Error the mark is the darkest surface.
+  const marks = shapeRules().filter((d) => /::after$/.test(d.selector) && /surface-0/.test(d.value));
+  expect(marks.some((d) => d.selector.includes("state-done::after"))).toBe(true);
+  expect(marks.some((d) => d.selector.includes("state-error::after"))).toBe(true);
+  // Every colour in the shape rules is a token.
+  for (const d of shapeRules()) {
+    expect({ selector: d.selector, prop: d.prop, literals: d.value.match(ANY_LITERAL) ?? [] }).toEqual({
+      selector: d.selector,
+      prop: d.prop,
+      literals: [],
+    });
+  }
+});
+
+test("a shape is a 12 px square, in the Agents rows and as the Sessions tier icon", () => {
+  const box = everyDeclaration(SHEETS["styles.css"]).filter((d) => d.selector.split(", ")[0] === ".state-shape");
+  const props = Object.fromEntries(box.map((d) => [d.prop, d.value]));
+  expect({ width: props.width, height: props.height, flex: props.flex }).toEqual({
+    width: "12px",
+    height: "12px",
+    flex: "0 0 12px",
+  });
+  const selectors = box[0].selector.split(", ");
+  for (const tier of ["0", "1", "2", "3", "7"]) {
+    expect(selectors).toContain(`.agent-tier-icon[data-tier="${tier}"]`);
+  }
+  // Rows without a state keep a neutral glyph in the shape's place.
+  expect(selectors).not.toContain('.agent-tier-icon[data-tier="4"]');
+  expect(selectors).not.toContain('.agent-tier-icon[data-tier="5"]');
+});
+
+test("the Agents status has no pill and no fixed width, and hides the glyph only next to a shape", () => {
+  expect(resolve(".agents-row-status", "width")).toBeUndefined();
+  expect(resolve(".agents-row-status", "border-radius")).toBeUndefined();
+  expect(resolve(".agents-row .agents-row-status", "background")).toBe("none");
+  expect(resolve(".agents-row .agents-row-status", "border-color")).toBe("transparent");
+  // The glyph stays in the page: clipped, never display: none.
+  const hidden = ".state-shape + .agents-row-status > .agents-row-icon";
+  expect(resolve(hidden, "clip-path")).toBe("inset(50%)");
+  expect(resolve(hidden, "display")).toBeUndefined();
+  expect(resolve(".agents-row-icon", "width")).toBe("12px");
+});
+
+test("Resume and a running shell are neutral, the phone chip takes the state colours", () => {
+  expect(resolve('[data-tier="5"].agents-row-status', "color")).toBe("var(--secondary)");
+  expect(resolve(".agent-tier-icon", "color")).toBe("var(--secondary)");
+  expect(resolve(".agent-tier-icon", "border")).toBeUndefined();
+  expect(resolve(".session-chip-running", "color")).toBe("var(--secondary)");
+  expect(resolve('.agents-summary-chip[data-attention="done"]', "color")).toBe("var(--done)");
+  expect(resolve('.agents-summary-chip[data-attention="error"]', "color")).toBe("var(--error)");
+  expect(resolve('.session-chip-attention[data-kind="done"]', "color")).toBe("var(--done)");
+  expect(resolve('.session-chip-attention[data-kind="error"]', "color")).toBe("var(--error)");
+});
+
+test("the state shapes add no motion", () => {
+  const rules = [
+    ...shapeRules(),
+    ...everyDeclaration(SHEETS["styles.css"]).filter((d) => /agents-row-(state|status|icon)/.test(d.selector)),
+  ];
+  expect(rules.length).toBeGreaterThan(20);
+  expect(rules.filter((d) => /^(transition|animation)/.test(d.prop))).toEqual([]);
+});
+
+test("no kept entry names slice 9 as its owner any more", () => {
+  expect(Object.entries(OWNERS).filter(([, [slice]]) => slice === 9)).toEqual([]);
+  expect(SLICE_4_KEPT.filter(([, selector]) => selector === ".session-chip-running")).toEqual([]);
 });
