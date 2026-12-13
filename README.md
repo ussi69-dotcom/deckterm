@@ -47,7 +47,7 @@ Workspace tabs, split tiles and movable windows; a command palette; and an IDE m
 with files, an editor, search and a git panel with diffs, staging and stash, next to
 the terminal.
 
-<p align="center"><img src="https://raw.githubusercontent.com/ussi69-dotcom/deckterm/media/v1/review-diff.gif" width="800" alt="Two terminal tiles; the page switches to IDE mode, the Git panel opens and a changed file shows its diff."></p>
+<p align="center"><img src="https://raw.githubusercontent.com/ussi69-dotcom/deckterm/media/v1/review-diff.gif" width="800" alt="An agent works in a terminal; the page switches to IDE mode, the Git panel opens and a changed file shows its diff beside the terminal."></p>
 
 ## How DeckTerm compares
 
