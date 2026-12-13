@@ -1,14 +1,14 @@
 ---
 status: active
 updated: 2026-12-13
-next: (1) the full e2e suite on look 14 (`e2e-x-full.out` in scratch), then ack 65b23cc3; (2) the release commit and ONE question for the third promotion; (3) at 13:45 UTC (the listener's deadline): re-take `own-look-direction` (taken 08:45, lapses 14:45), restart the listener, renew the reload hold (ends 14:45).
+next: (1) the trial upgrade from the published release on a scratch install (rules: log 12:47); (2) look 15: my rulings on its three points, then the GIFs and one question; (3) at 19:15 UTC (the listener's deadline): re-take `own-look-direction` (taken 13:28, lapses 19:28), restart the listener, renew the reload hold (ends 19:28).
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 by `myclaude-operator` on the owner's word.
 
-**Status (13 Dec 2026, 11:57 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `ebf4522` (production since 13 Dec 10:58 UTC: the day's second promotion, PR #59; the first was PR #54 at 09:39). `dev` = production plus looks 12 and 13 (tree W, 11:30 UTC) and look 14 (`aaf4898`, 11:56 UTC), each on his click.
+**Status (13 Dec 2026, 13:30 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `5c2b5f5` = version 1.0.0-rc.1, in production since 13 Dec 13:14 UTC (the day's third promotion, PR #60; PR #54 at 09:39, PR #59 at 10:58). Tag `v1.0.0-rc.1`: the pre-release is PUBLISHED (13:27 UTC; archive, checksums, attestation verified). `dev` = `main` plus the merge-back.
 
 ## Goal in the owner's words (each with its check)
 
@@ -17,11 +17,11 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 | His words | Check, and where it stands |
 | --- | --- |
 | "audit a da navrhy na opravy, refaktory, zrychleni, optimalizace, zlepseni ux a nove funkce", "herdr ... nebo jeste T3 code" | Met by the report. |
-| "minimalne lepsi instalaci na novy server" | On `dev`: one command, also with company sign-in (CI's two clean-machine jobs). Open: a published release. |
+| "minimalne lepsi instalaci na novy server" | In production's code: one command, also with company sign-in. The first release `1.0.0-rc.1` is published. Open: one trial upgrade from it. |
 | "dotahnout tu multiuserovost" | M1 to M13 and M8b are on `dev`. Nothing left. |
 | "zabezpecovaci vrstvu" | S1 to S12, S11b, S12b are on `dev`, each with tests and one Codex review. Nothing left. |
 | "ve firme na novem AI serveru ... maturitni a hodny enterprisu" | The pilot bar of part (e) is met on `dev`. |
-| "polish, vic moderni iface, lepsi ux, logo, nejaky motions prvky" | Logo, look slices 1 to 11 and the "needs you" card are in production; 12 to 14 on `dev`; 15 (motion with script) and 16 (reduced motion) next. Each goes to him as a picture first. |
+| "polish, vic moderni iface, lepsi ux, logo, nejaky motions prvky" | Logo, look slices 1 to 14 and the "needs you" card are in production; 15 (motion with script) is being built, 16 (reduced motion) next. Each goes to him as a picture first. |
 | "longterm session co to vypiluje na neco, co byste chteli i vy na serveru" | This operator works the queue below. |
 | 12 Dec 00:06 UTC: "Myslim ze se interne domluvim na B (pokud to bude safe) Ale at jsem schopen rychle reagovat" (B = Microsoft Entra application proxy) | Plan on `dev` (`docs/plans/`, company-server-exposure). Open: the company's test; the client address behind the proxy. |
 
@@ -44,22 +44,21 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 
 Audit folder (briefs, reports, Codex outputs, pictures, rulings): `~/.local/state/deckterm-operator/2026-12-11-audit/`.
 
-- Listener: background task `bl8ukxq21` (deadline in `next:`); restart after every event with `listener.cmd`; it ends at once while an approved proposal is not taken.
-- Both promotions of 13 Dec are verified from the server (log 09:39 and 10:59). Not seen: his page attaching after the second switch. A manual rollback needs his word (`q-rollback.txt`).
+- Listener: background task `b0o2s9dmn` (deadline in `next:`); restart after every event with `listener.cmd`; it ends at once while an approved proposal is not taken.
 - DECIDED FOR HIM (told 11:00): the Files breadcrumb starts at the allowed root; if he wants the project folder first: a small fix slice (log 10:30).
-- Looks 12 and 13 on `dev` since 11:30 UTC (full e2e 271 of 271); look 14 since 11:56 UTC (`aaf4898`: gate 4,965 pass, CI six jobs, probes equal); its full e2e runs.
-- `operator-reload`: held until 14:45 UTC (`operator-reload hold --name deckterm-operator --hours <N> --why "<reason>"`; `release` when idle).
+- All three promotions of 13 Dec verified from the server (log 09:39, 10:59, 13:15). A manual rollback needs his word (`q-rollback.txt`).
+- Look 15 is BUILT in `deckterm_wt/look-s15`, uncommitted (agent `a76841509e08438c0`; report `look-s15-report.md`, GIFs `look/s15/`): sheets, toasts, the launcher and the chip work; the state-change motion waits for my ruling on two pinned test lists (its escalate 1), plus two smaller points.
+- `operator-reload`: held until 19:28 UTC (`operator-reload hold --name deckterm-operator --hours <N> --why "<reason>"`; `release` when idle).
 - Proposal taken by me: `own-look-direction` (more slices).
 
 ## Open owner questions
 
-- 65b23cc3 `go`: landed (see Running jobs); ack after its e2e suite.
-- 127bbb28 `next`: the release commit goes LAST before the next promotion's PR (changelog heading `## [1.0.0-rc.1] - <date>` under a fresh Unreleased + `package.json` version; `scripts/check-release-metadata.ts`). Ask him for that promotion; after its deploy push tag `v1.0.0-rc.1`, watch Release, one trial upgrade with `--require-attestation`; ack then.
-- No word yet (09:40 and 11:00 milestones): his three clicks in production; whether the breadcrumb should start at the project folder; his deploy-lock step (`deckterm-deploy-keys copy`, then `finish`: the environment still lacks `DEPLOY_HOST`, 11:06). The other server: he chose `wait` (292101fc); its step is in the audit folder (`other-server-clipboard-2026-12-13.md`).
+- Owed by me after 127bbb28 (acked): one trial upgrade with `--require-attestation` from the published release on a scratch install whose `install.json` names no production port, unit or folder, with stand-ins for systemctl, and which records a LOWER version (1.0.0 counts as newer than rc.1).
+- No word yet: his three clicks in production; the breadcrumb start; his deploy-lock step (`deckterm-deploy-keys copy`, then `finish`). The other server: `wait` (292101fc), its step is in `other-server-clipboard-2026-12-13.md` (audit folder).
 
 ## Queue
 
-1. His answers: steps above. 2. Looks 15 and 16 (build after the third promotion; recordings as GIFs, `look/s14/` shows the form). 3. Leftovers and leads below the card (KB synced 11:05 UTC).
+1. His answers: steps above. 2. Look 15 (agent), then 16 (reduced motion). 3. Leftovers and leads below the card.
 
 ## While waiting
 
@@ -131,6 +130,14 @@ Private instance: memory note `private-instance-recipe`.
 - 10:26 UTC: docs commit `df9565f` on `dev` (what was read on the other server moved out of this public repository into the audit folder). `upkeep done` for the phone-walk proposal (nine of ten items; item 10 named as not fixed) and `announce` for both closed proposals; b4dab4ab acked. Codex budget: 41 % of the week (another session's call at 10:03 UTC; none by me today since 03:51).
 - 10:30 UTC: the advisor's read before the promotion (one call): go after three checks, and the breadcrumb change is a "decided for him", not a lead, because it is wider than the approved item (blank outside the first folder). The checks: production's journal since 09:39:08 UTC (74 lines, no error, no refusal, three WebSocket connections with `reconnect: true`); the side port and the private-instance ports free, no sweep unit; the fold measured with the page's own functions: three folders below a project that sits directly under the home folder, the project's crumb is inside the "…", which cannot be tapped (before, the project was the first crumb). Alternative to offer him: the project folder stays the start while the path is inside it, the allowed root only outside. Addendum 2 of `promotion-readiness-2026-12-13.md` holds the go/no-go.
 - 10:32 UTC: PR #59 (`dev` `df9565f` to `main`). Both runs (the push's 49098184231 and the pull request's own): six jobs success. MERGED 10:46:10 UTC with a merge commit: `main` = `ebf4522`, parents `41c7829` and `df9565f`, tree identical to `dev`. `Deploy Main` run 49100032749: success (verify-and-package, deploy). No gate, browser suite or private instance ran meanwhile.
+- 13:28 UTC: THE FIRST RELEASE IS PUBLISHED. Release run 49114175899: unit and publish success, on its first run ever; "DeckTerm 1.0.0-rc.1", a pre-release, published 13:27:00 UTC with `deckterm-1.0.0-rc.1.tar.gz` (5,556,109 bytes) and `SHA256SUMS`. Checked from a fresh download: the checksum matches; `VERSION` says 1.0.0-rc.1 and commit `5c2b5f5`; `gh attestation verify` with the flags `scripts/upgrade.sh` uses exits 0 (one attestation, SLSA provenance, workflow `release.yml` at the tag) and exits 1 with a wrong tag. No repository setting needed the owner. Milestone note sent; 44debe01 and 127bbb28 acked; `own-look-direction` re-taken (13:28), reload hold until 19:28 UTC, listener restarted with the deadline 19:15 UTC. Agent `look15` ended (13:24) with three points for me.
+- 13:15 UTC: PRODUCTION ON THE THIRD RELEASE (version 1.0.0-rc.1), checked without touching its port: `Deploy Main` run 49112955378 success; `current` points at the release of `5c2b5f5`, whose `package.json` says `1.0.0-rc.1`; the service is active since 13:14:42 UTC and runs from that release; side port free; the journal says 3 terminals detached with their tmux sessions preserved, 3 sessions recovered, the `[admin-policy]` line, the tmux options line, no error or refusal; production's tmux `get-clipboard off`, `set-clipboard on`, 3 sessions. `main` merged back into `dev` (`dcf779e`, no file change), pushed. Agent `look15` told the host is free. TAG `v1.0.0-rc.1` (annotated, on `5c2b5f5`) pushed 13:15:31 UTC on his answers 127bbb28 and 44debe01; Release run 49114175899 started.
+- 13:03 UTC: before the merge, on the advisor's read (one call, 12:47): production's journal since 10:58:43 UTC: 75 lines, no error, no refusal, three WebSocket connections with `reconnect: true` (one page came back to all three sessions, no loop); ports 4273 and 4296 to 4298 free, no sweep unit, no browser; a tag push starts only the Release workflow (`deploy-main.yml` listens to pushes to `main` and manual runs); a dry run of the release build on `b03c6f8` gave an archive of 5.5 MB with 1,248 files, checksum ok, `VERSION` 1.0.0-rc.1 with the commit; the release notes cut by the workflow's own awk are 129 lines, 37 KB (GitHub's cap is 125,000 characters). LEAD: the archive ships all of `docs/` (184 files, the handoffs among them): public already, but a release does not need them. PR #60: both runs six jobs success. MERGED 13:03:23 UTC: `main` = `5c2b5f5`, parents `ebf4522` and `b03c6f8`, tree identical to `dev`. `Deploy Main` runs.
+- 12:46 UTC: THE OWNER ANSWERED 44debe01 `go` (12:45:43, "Ano, nasadit teď"). CI on `b03c6f8` (run 49107948563): six jobs success. `dev` `e60f2a9` to `b03c6f8` by fast-forward, restart 12:46:22 UTC: active, health ok with version `1.0.0-rc.1`, 1 session recovered, the tmux options line, probes equal, no error line. Pushed; `chore/tree-y-check` deleted; the promotion's pull request opened. Agent `look15` told to start no private instance, browser or recording until the deploy is over. Listener restarted.
+- 12:24 UTC: agent `look15` (id `a76841509e08438c0`) started on look slice 15 (state changes animate once per real change, sheets and toasts enter and leave, the reconnect attempt number); the recording tools of slice 14 are kept in `look/rec-tools/` of the audit folder.
+- 12:22 UTC: gate on the release tip `b03c6f8`: 68 calls each "0 fail", 4,965 pass, 0 "(fail)", exit 0. CI on it runs. Readiness addendum 3 and the pull request text are written (`pr-promote3.md` in scratch). 44debe01 is still open.
+- 12:11 UTC: the FULL e2e suite on `dev` with look 14: 271 passed (13.6 min), exit 0; journal 447 lines since the restart, no error line. 65b23cc3 acked. CI on the first release commit `f549bcb` FAILED in `unit`: `scripts/install-exec.test.ts` expected the release driver to be called with the literal "1.0.0" (the installer passes the tree's own version). Fixed as its own commit before the release commit: both cases read the version from `package.json` and compare the whole line (88 pass at 1.0.0 and at 1.0.0-rc.1). New branch `release/1.0.0-rc.1b`: `2956e74` + `b03c6f8`; tsc 0, scripts 0, metadata check with the tag 0; gate started, pushed as `chore/tree-y-check`. Question 44debe01 sent (the third promotion with the first numbered version).
+- 11:57 UTC: docs commit `e60f2a9` on `dev`. The release commit prepared on `release/1.0.0-rc.1` `f549bcb` (worktree `deckterm_wt/release-rc1`): the changelog's Unreleased content becomes `## [1.0.0-rc.1] - 2026-12-13` under a fresh Unreleased, `package.json` says `1.0.0-rc.1`; `scripts/check-release-metadata.ts` exits 0 with and without `--tag v1.0.0-rc.1`. Pushed as `chore/tree-y-check` for CI. NOT on `dev`: it goes last, right before the promotion's pull request.
 - 11:56 UTC: LOOK 14 LANDED on his `go`: gate on `aaf4898` 68 calls each "0 fail", 4,965 pass, 0 "(fail)", exit 0; CI run 49104801626 six jobs success; `dev` `a8d0738` to `aaf4898` by fast-forward, restart 11:56:01 UTC: active, health ok, build `a79157e21b8c`, 1 session recovered, the tmux options line, probes equal before and after (general and image paste), no error line. Pushed; `chore/tree-x-check` deleted. The full e2e suite started.
 - 11:45 UTC: THE OWNER ANSWERED 65b23cc3 `go` (11:44:54): look 14 onto the development version. Listener restarted.
 - 11:45 UTC: the FULL e2e suite on `dev` with tree W: 271 passed (13.6 min), exit 0; the development journal since the restart 447 lines, no error line; health ok. f2580669 acked; pinned status line rewritten; gate for look 14 started.
