@@ -64,7 +64,7 @@ const FAKE_DRIVER = [
   "printf '%s\\n' \"$id\" >\"$RELEASES_DIR/$id/RELEASE_ID\"",
   "ln -sfnT \"$(readlink -f \"$CURRENT_LINK\")\" \"$PREVIOUS_LINK\"",
   "ln -sfnT \"$RELEASES_DIR/$id\" \"$CURRENT_LINK\"",
-  "echo \"Verified: production is serving release $id.\"",
+  "echo \"Verified: DeckTerm is serving release $id.\"",
 ].join("\n");
 
 const FAKE_ROLLBACK = [

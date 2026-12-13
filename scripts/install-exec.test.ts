@@ -75,7 +75,7 @@ const FAKE_DRIVER = [
   "  printf '%s' '" + FAKE_TOKEN + "' >\"$state/bootstrap-token\"",
   "  : >\"$state/deckterm.db\"",
   "fi",
-  "echo \"Verified: production is serving release $id.\"",
+  "echo \"Verified: DeckTerm is serving release $id.\"",
 ].join("\n");
 
 const FAKE_SYSTEMCTL = [

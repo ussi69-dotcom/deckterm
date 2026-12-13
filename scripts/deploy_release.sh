@@ -704,7 +704,7 @@ if (( first_install == 1 )); then
     echo "First install: live verification failed for release ${release_id}; stopping the service and removing what this run created." >&2
     exit 1
   fi
-  echo "Verified: production is serving release ${release_id}."
+  echo "Verified: DeckTerm is serving release ${release_id}."
   echo "First install done. A new server keeps its one-time setup token in its own state folder; this driver never reads or prints it."
   exit 0
 fi
@@ -838,7 +838,7 @@ promoted=1
 
 if [[ -n "$systemd_service" ]]; then
   if ! XDG_RUNTIME_DIR="$xdg_runtime_dir" "$systemctl_bin" --user restart "$systemd_service" 9>&-; then
-    echo "Production restart failed for release ${release_id}; restoring the prior release." >&2
+    echo "Restarting ${systemd_service} failed for release ${release_id}; restoring the prior release." >&2
     if rollback_live; then
       # Verified back on the prior release: drop the failed release (cleanup)
       # so the same release ID can be deployed again.
@@ -862,7 +862,7 @@ if ! "$trusted_health_waiter" "$live_url" 45 || \
   fi
   exit 1
 fi
-echo "Verified: production is serving release ${release_id}."
+echo "Verified: DeckTerm is serving release ${release_id}."
 
 mapfile -t old_releases < <(
   find "$releases_dir" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' |

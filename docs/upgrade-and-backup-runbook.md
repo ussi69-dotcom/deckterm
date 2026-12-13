@@ -413,7 +413,9 @@ archive shows that the download is complete and undamaged. It does not protect a
 because whoever could change the archive there could change `SHA256SUMS` too. The attestation is what ties the
 archive to this repository's release workflow and its tag. A company server should therefore always use
 `--require-attestation`, or have the archive checked on another machine (`gh attestation verify
-deckterm-<version>.tar.gz --repo ussi69-dotcom/deckterm`) and then copied in.
+deckterm-<version>.tar.gz --repo ussi69-dotcom/deckterm`) and then copied in. When you run that check by hand, `gh`
+prints its verdict only to a terminal: in a script or through a pipe it prints nothing, so read its exit code (0
+means verified) or add `--format json`.
 
 **A server that holds a GitHub login but cannot reach GitHub.** With a stored login the check always runs, and
 without a route to GitHub it fails, so the upgrade is refused. Check the archive on a machine that can reach

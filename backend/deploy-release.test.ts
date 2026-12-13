@@ -443,7 +443,7 @@ test("a production restart failure restores and verifies the prior release", asy
   );
 
   expect(result.exitCode).not.toBe(0);
-  expect(result.stderr).toContain("Production restart failed");
+  expect(result.stderr).toMatch(/Restarting \S+ failed for release/);
   expect(readlinkSync(setup.currentLink)).toBe(setup.oldRelease);
   const health = await fetch(`http://127.0.0.1:${targetPort}/api/health`).then(
     (response) => response.json(),
@@ -506,7 +506,7 @@ test("successful deploy isolates preflight, persists contracts, and rollback ver
   );
   expect(deployed.exitCode).toBe(0);
   expect(deployed.stdout).toContain(
-    "production is serving release new-release",
+    "DeckTerm is serving release new-release",
   );
   expect(existsSync(setup.poisonMarker)).toBe(false);
   expect(resolve(setup.currentLink)).toBe(setup.currentLink);
@@ -611,7 +611,7 @@ test("a failed promotion keeps the prior previous link and lets the same release
     env,
   );
   expect(failed.exitCode).not.toBe(0);
-  expect(failed.stderr).toContain("Production restart failed");
+  expect(failed.stderr).toMatch(/Restarting \S+ failed for release/);
   expect(readlinkSync(setup.currentLink)).toBe(setup.oldRelease);
   // The rollback pointer still names the release before the running one.
   expect(readlinkSync(previousLink)).toBe(olderRelease);
@@ -625,7 +625,7 @@ test("a failed promotion keeps the prior previous link and lets the same release
   );
   expect(retried.exitCode).toBe(0);
   expect(retried.stdout).toContain(
-    "production is serving release retry-release",
+    "DeckTerm is serving release retry-release",
   );
   expect(readlinkSync(setup.currentLink)).toBe(
     join(releasesDir, "retry-release"),
@@ -869,7 +869,7 @@ test("first install on an empty host promotes, records a schema contract and sta
 
   const installed = await runShell(driver, ["--first-install", "first-release"], env);
   expect(installed.exitCode).toBe(0);
-  expect(installed.stdout).toContain("production is serving release first-release");
+  expect(installed.stdout).toContain("DeckTerm is serving release first-release");
   expect(readlinkSync(setup.currentLink)).toBe(join(setup.releasesDir, "first-release"));
   expect(pathExists(join(setup.deployRoot, "previous"))).toBe(false);
   expect(readCalls(setup)).toEqual([
@@ -1116,7 +1116,7 @@ test("a failed first install removes current and the release folder, and the sam
 
   const retried = await runShell(driver, ["--first-install", "retry-first"], env);
   expect(retried.exitCode).toBe(0);
-  expect(retried.stdout).toContain("production is serving release retry-first");
+  expect(retried.stdout).toContain("DeckTerm is serving release retry-first");
   expect(readlinkSync(setup.currentLink)).toBe(join(setup.releasesDir, "retry-first"));
   expect(existsSync(join(setup.contractsDir, "retry-first.json"))).toBe(true);
 }, 60_000);
@@ -1149,7 +1149,7 @@ test("an interrupted first install stops its service and removes only what it cr
     new Response(child.stderr).text(),
   ]);
   expect(exitCode).toBe(143);
-  expect(stdout).not.toContain("production is serving");
+  expect(stdout).not.toContain("DeckTerm is serving");
   expect(pathExists(setup.currentLink)).toBe(false);
   expect(pathExists(join(setup.releasesDir, "interrupted"))).toBe(false);
   expect(pathExists(join(setup.contractsDir, "interrupted.json"))).toBe(false);
@@ -1494,7 +1494,7 @@ test("an archive with a manifest deploys without running bun install", async () 
   expect(deployed.exitCode, deployed.stderr).toBe(0);
   expect(deployed.stdout.trim().split("\n")).toEqual([
     "Release archive-release: every file matches its manifest; using its bundled packages, not the package registry.",
-    "Verified: production is serving release archive-release.",
+    "Verified: DeckTerm is serving release archive-release.",
   ]);
   expect(installCalls(calls)).toEqual([]);
   // Checked twice: the incoming folder, then the copy.
@@ -1519,7 +1519,7 @@ test("an archive with a manifest deploys without running bun install", async () 
   const installed = await runShell(driver, ["--first-install", "archive-release"], firstEnv);
   expect(installed.exitCode, installed.stderr).toBe(0);
   expect(installed.stdout).toContain("using its bundled packages, not the package registry");
-  expect(installed.stdout).toContain("production is serving release archive-release");
+  expect(installed.stdout).toContain("DeckTerm is serving release archive-release");
   expect(installCalls(firstCalls)).toEqual([]);
   expect(
     existsSync(join(first.releasesDir, "archive-release", "node_modules", "fake-runtime", "index.js")),
@@ -1642,7 +1642,7 @@ test("a commit archive without a manifest installs dependencies as before", asyn
 
   const deployed = await runShell(driver, ["commit-release"], env);
   expect(deployed.exitCode).toBe(0);
-  expect(deployed.stdout.trim().split("\n")).toEqual(["Verified: production is serving release commit-release."]);
+  expect(deployed.stdout.trim().split("\n")).toEqual(["Verified: DeckTerm is serving release commit-release."]);
   const releaseDir = join(setup.deployRoot, "releases", "commit-release");
   expect(installCalls(calls)).toEqual(["--no-env-file install --frozen-lockfile --ignore-scripts"]);
   expect(bunCalls(calls)).toContain("install-cwd " + releaseDir);
