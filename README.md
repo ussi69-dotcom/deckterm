@@ -2,7 +2,9 @@
 
 <h1 align="center">DeckTerm</h1>
 
-<p align="center"><b>A self-hosted browser terminal that keeps your coding agents running on your server<br>and lets you answer them from your phone.</b></p>
+<p align="center"><b>A self-hosted browser terminal: your coding agents keep running on your server,<br>and you answer them from your phone.</b></p>
+
+<p align="center">It knows Claude Code and Codex. MIT licensed. Now a release candidate.</p>
 
 <p align="center"><a href="#install">Install</a> · <a href="#how-deckterm-compares">Compare</a> · <a href="#documentation">Documentation</a></p>
 
@@ -14,25 +16,26 @@
 
 Every terminal lives in tmux on your server. Close the laptop, lose the connection,
 restart the DeckTerm service or install a new release: the session keeps running, and
-the page picks it up where it is now, scrollback included. A reboot of the machine
-ends its processes, as it does everywhere; DeckTerm then offers one tap to resume an
-agent's conversation.
+the page picks it up where it is now, with its recent scrollback. A reboot of the
+machine ends its processes; DeckTerm then offers one tap to resume a Claude Code or
+Codex conversation.
 
-<p align="center"><img src="https://raw.githubusercontent.com/ussi69-dotcom/deckterm/media/v1/still-running.gif" width="800" alt="A task counts in a terminal. The server is restarted while the page is open; the page reconnects and shows the same task further along."></p>
+<p align="center"><img src="https://raw.githubusercontent.com/ussi69-dotcom/deckterm/media/v1/still-running.gif" width="800" alt="A task counts in a terminal. The DeckTerm service is restarted while the page is open; the page reconnects and shows the same task further along."></p>
 
 ## Know which agent needs you
 
-Each session carries one shape: working, needs you, done or error. It sits on the
-session's tab and in the Agents panel, so several conversations read at a glance
+Each agent session carries one shape: working, needs you, done or error. It sits on
+the session's tab and in the Agents panel, so several conversations read at a glance
 without opening any of them. DeckTerm knows Claude Code and Codex: Codex reports its
-own state, Claude Code's is read from its screen. Anything else is a plain terminal.
+own state, and Claude Code's is read from its screen, which is also the fallback for
+Codex. Anything else is a plain terminal.
 
 <p align="center"><img src="https://raw.githubusercontent.com/ussi69-dotcom/deckterm/media/v1/waiting-agent.gif" width="800" alt="The Agents panel lists several sessions; one needs you. Opening it shows the agent's question."></p>
 
 ## A terminal made for thumbs
 
-On a phone it is the same page, laid out for one hand. When an agent asks, a card
-shows its question with one button per answer. An extra-keys bar holds Esc, Tab,
+On a phone it is the same page, laid out for a phone. When Claude Code or Codex
+asks, a card shows the question with one button per answer. An extra-keys bar holds Esc, Tab,
 Ctrl and the arrows, and a compose sheet sends several lines as one paste. With push
 keys set up on your server, the phone is told when an agent needs input.
 
@@ -41,8 +44,8 @@ keys set up on your server, the phone is told when an agent needs input.
 ## A workspace when you are back at your desk
 
 Workspace tabs, split tiles and movable windows; a command palette; and an IDE mode
-with files, an editor, search and a git panel with diffs, staging and stash, beside
-the terminal that made the change.
+with files, an editor, search and a git panel with diffs, staging and stash, next to
+the terminal.
 
 <p align="center"><img src="https://raw.githubusercontent.com/ussi69-dotcom/deckterm/media/v1/review-diff.gif" width="800" alt="Two terminal tiles; the page switches to IDE mode, the Git panel opens and a changed file shows its diff."></p>
 
@@ -53,27 +56,30 @@ None of these tools was installed for this table. Corrections are welcome.
 
 | | DeckTerm | herdr | T3 Code | tmux over SSH | VS Code Remote Tunnels | Claude Code Remote Control |
 | --- | --- | --- | --- | --- | --- | --- |
-| Runs on | your server; any browser | a desktop app; a core on your machines | your machine; desktop, web and phone apps | your server; an SSH client | your machine; VS Code or a browser | your machine; the Claude app or web |
-| A dropped connection | session keeps running | session keeps running | host must stay up | session keeps running | reconnects | reconnects |
-| A restart of its own server | sessions survive (tmux) | panes return; a program resumes or gets a fresh shell | not stated | sessions end if the tmux server stops | the process is relaunched | the session waits until you bring it back |
-| Answering a waiting agent from a phone | web page: a card with answer buttons; push | native app, by typing | native app: approval cards; push | an SSH app, by typing | not stated | the Claude app: prompts; push |
-| Knows the agent's state | Claude Code, Codex | reported by the agent (app); read from the screen for 23 agents (terminal app) | structured, from the agents' own interfaces | no | a session list for Copilot, Claude and Codex | Claude Code only |
-| Several people with company sign-in | yes: Cloudflare Access or Microsoft Entra ID; optional Unix account per person | no: one account | no: one operating-system user | Unix accounts over SSH | one user per tunnel | per Claude account |
+| Runs on | your server; a browser | a desktop app; a core on your machines | your machine; desktop, web and phone apps | your server; an SSH client | your machine; VS Code or a browser | your machine; the Claude app or web |
+| A dropped connection | the session keeps running | the session keeps running | scrollback persists; the host must stay awake | the session keeps running | not stated for tunnels | reconnects while the process runs |
+| A restart of its service | sessions survive (in tmux) | kept panes return; some programs restart, others get a fresh shell | not stated | sessions end if the tmux server stops | terminals are relaunched | offline until you start it again |
+| Answering a waiting agent from a phone | web page: answer buttons; push with your own keys | native app (with its core): typing; banners while open | native app: approval cards; push through its relay | an SSH app, by typing | not stated | the Claude app: prompts; push |
+| Knows the agent's state | Claude Code and Codex | reported by the agent; the terminal app also reads the screen (23 agents) | structured, from the agents' own interfaces | no | a session list; not stated for tunnels | Claude Code only |
+| Several people on one server | yes: Cloudflare Access or Microsoft Entra ID sign-in; optional Unix account per person | one account runs everything | one operating-system user; guest links to one thread | Unix accounts over SSH | one user per tunnel | each person's own Claude account |
 | Files, git, editor | all three | files and changes panels (app) | files, diffs, git, pull requests | terminal tools only | a full IDE | not stated |
-| Licence | MIT | Apache-2.0; the phone app is closed | MIT | ISC (tmux) | the server is proprietary | proprietary |
+| Licence | MIT | Apache-2.0; the phone app's source is not public | MIT | ISC (tmux) | the server is proprietary | proprietary |
 
 **When another tool fits better**
 
 - You want a native phone app: herdr, T3 Code and Claude Code have one. DeckTerm is a
   web page you can add to the home screen.
-- You do not want to run a web server at all: Claude Code Remote Control and VS Code
-  Remote Tunnels need none, and no open port.
-- You use many kinds of agents: herdr's terminal app recognises 23, T3 Code drives
-  about ten. DeckTerm knows two.
-- You want pull requests and review comments next to the agent, or a debugger: T3
-  Code and VS Code.
+- You do not want to expose a server: Claude Code Remote Control and VS Code Remote
+  Tunnels need no inbound port.
+- You want the agent's questions as structured events, not read from a screen: T3
+  Code and Claude Code Remote Control get them from the agent itself.
+- You use many kinds of agents: herdr's terminal app recognises 23, and T3 Code
+  drives about ten plus any ACP agent. DeckTerm knows two.
+- You want pull requests and review comments next to the agent: T3 Code. A debugger
+  and extensions: VS Code.
 - You watch several machines in one list: herdr, T3 Code and VS Code do that.
   DeckTerm is one server per page.
+- You are one person who is happy in a terminal: tmux over SSH needs nothing else.
 
 <details>
 <summary>Sources</summary>
@@ -104,14 +110,14 @@ bash scripts/install.sh --guide
 
 | You are | People get in through | Have ready |
 | --- | --- | --- |
-| one person | a Cloudflare Tunnel that signs you in | a tunnel with a sign-in policy for your account, as the only way to the server |
+| one person | a Cloudflare Tunnel whose sign-in DeckTerm trusts | a tunnel with a sign-in policy for your account, as the only way to the server |
 | a team | Cloudflare Access, checked again by DeckTerm | a tunnel, an Access application, your team name and its audience tag |
 | a company | Microsoft Entra ID sign-in, behind your own reverse proxy | an app registration in Entra, and nginx or another TLS proxy |
 
 This is a release candidate. The installer never runs as root and never downloads
-anything: it needs Bun 1.3.5 in the account's home and tells you the one line that
-installs it, and it prints the one short root step for an administrator to run.
-The [install guide](docs/install-dedicated-server.md) walks through every step;
+anything: it needs Bun 1.3.5 in the account's home, and it prints the one short
+root step for an administrator to run. The
+[install guide](docs/install-dedicated-server.md) walks through it;
 [upgrade, rollback, backup and restore](docs/upgrade-and-backup-runbook.md) have
 their own page.
 
@@ -125,23 +131,23 @@ their own page.
   person's shells, files, git and search run as their own Unix account. Without it
   every shell runs as the one service account, so let in only people you would
   trust with that account. The [security model](docs/security-model.md) and the
-  one-page [threat model](docs/threat-model.md) say what is and is not protected.
-- **A record and limits.** An audit log of sign-ins, grants and administrator
+  [threat model](docs/threat-model.md) say what is and is not protected.
+- **A record and limits.** An audit log of grants, refusals and administrator
   actions; limits on terminals and work per person.
 - **Releases you can check.** Every release has checksums and a provenance
-  attestation. The upgrade checks the checksum (and the attestation, when the
-  GitHub command-line tool is there), tries the new release on a spare port and
+  attestation. The upgrade checks the checksum (and the attestation, with a
+  signed-in `gh` or always with `--require-attestation`), tries the new release on a spare port and
   switches only when it answers; a rollback goes back. A daily backup can be
   restored on a new machine with one documented command.
 
 ## Documentation
 
-- [Product guide](docs/product-guide.md): everything the page does.
-- [Install guide](docs/install-dedicated-server.md), including company sign-in with Microsoft Entra ID.
-- [Upgrade, rollback, backup and restore](docs/upgrade-and-backup-runbook.md) and the [operations guide](docs/operations-guide.md).
-- [Configuration](docs/configuration.md): every setting with its default.
-- [Security model](docs/security-model.md), [threat model](docs/threat-model.md) and [how to report a vulnerability](SECURITY.md).
-- [Developing DeckTerm](docs/development.md) and the [changelog](CHANGELOG.md).
+- [Product guide](docs/product-guide.md)
+- [Install guide](docs/install-dedicated-server.md), with company sign-in through Microsoft Entra ID
+- [Upgrade, rollback, backup and restore](docs/upgrade-and-backup-runbook.md) and the [operations guide](docs/operations-guide.md)
+- [Configuration](docs/configuration.md)
+- [Security model](docs/security-model.md), [threat model](docs/threat-model.md), [reporting a vulnerability](SECURITY.md)
+- [Developing DeckTerm](docs/development.md) and the [changelog](CHANGELOG.md)
 
 ## Licence
 
