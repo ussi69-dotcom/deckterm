@@ -32,6 +32,10 @@ Od 11. prosince 2026 se DeckTerm chystá na sdílený firemní server: víc lid�
 - **Odmítnutí říká proč, a Setup nabízí jen tomu, kdo ho smí měnit.** Když server odmítne připojení k terminálu, stránka se jednou zeptá proč a místo opakovaného připojování ukáže větu s důvodem. Tlačítko „Open Setup“ u odmítnuté složky vidí jen ten, komu server Setup dovolí (vlastník a správci; na vývojové instalaci a v tunelu pro jednoho člověka každý), ostatní čtou, kdo jim složku může přidat. O přístupu do Setupu rozhoduje jedna funkce (`backend/services/setup-access.ts`) a čte rozpoznaného člověka, takže později přidaný správce už není odmítnut.
 - **Nabídka „Resume“ mizí až po skutečném konci agenta.** Značku „agent skončil“ umí do terminálu vytisknout každý program; nabídku pokračování už nesmaže ona, ale až ověření, že proces agenta opravdu skončil (`backend/services/agent-done-gate.ts`, `agent-resume-writes.ts`).
 - **Stav agenta z jeho vlastního hlášení.** Agent umí sám ohlásit, jestli pracuje, čeká na odpověď, nebo skončil (řídicí kód OSC 7501; dnes ho posílá Codex 0.177.1, Claude Code se zatím jen ptá, jestli mu terminál rozumí). DeckTerm to hlášení bere jako hlavní zdroj stavu a čtení obrazovky nechává jako zálohu; když obrazovka říká „čeká na tebe“, vyhrává ona. Hlášení je jen informace pro odznaky: nikdy na něj neodpovídá a neukončuje jím krok úlohy (`backend/program-status.ts`, `backend/agent-status.ts`, návrh `docs/plans/2026-12-12-agent-reported-status-design.md`).
+- **Karta „agent čeká na tebe“ na telefonu.** Když se Claude Code nebo Codex zastaví s otázkou, telefon a tablet ukážou nad rychlými odpověďmi kartu s celou otázkou a jedním tlačítkem na každou volbu. Karta ukáže otázku celou, nebo se neukáže vůbec (useknutá otázka by mohla schovat začátek příkazu). Odpověď server odmítne, když otázka na obrazovce už není, a s otevřenou klávesnicí se karta složí do jednoho řádku (`backend/needs-you-card.ts`, `backend/needs-you-answer.ts`, `web/needs-you-card.js`, plán `docs/plans/2026-12-12-needs-you-card.md`).
+- **Vložení víc řádků jako jeden blok.** Stránka dřív nevěděla, že terminál umí vložený text ohraničit (bracketed paste), a víc řádků posílala jako psané klávesy, takže první řádek mohl odejít dřív, než člověk stiskl Enter. Server to teď každé stránce řekne při připojení a po každém přehrání historie (`backend/services/terminal-replay.ts`, plán `docs/plans/2026-12-13-paste-mode-on-connect.md`).
+- **Vlastní vzhled „Session signals“, části 1 až 14.** Barva znamená jen stav sezení, stav má svůj tvar v seznamech i na záložkách, horní lišta je klidná, okna a dialogy mají jednu stavbu a nic nepulzuje donekonečna. Pohyb má tři délky a tři křivky a s vypnutými animacemi v systému se nepřehraje (plán `docs/plans/2026-12-12-session-signals-look.md`).
+- **Číslované verze.** První je `1.0.0-rc.1` (13. 12. 2026). Značka `v<verze>` na `main` spustí workflow `release.yml`: testy, balíček `deckterm-<verze>.tar.gz` s přibalenými balíčky, kontrolní součty, podpis původu (attestation) a vydání na GitHubu s oddílem z `CHANGELOG.md`. Server nainstalovaný instalátorem se na vydanou verzi dostane příkazem `scripts/upgrade.sh <verze>` a zpět příkazem `scripts/rollback.sh`.
 - **Soupis cizího kódu.** `third-party-inventory.json` s kontrolou (`bun run vendor:check`), `SECURITY.md` a model hrozeb (`docs/threat-model.md`).
 - **Kde číst dál:** audit `docs/audits/2026-12-11-project-upgrade.md`, plány `docs/plans/2026-12-12-*.md`, `docs/security-model.md`, `CHANGELOG.md`.
 
@@ -495,16 +499,17 @@ Detail: `docs/operations-guide.md`.
 
 ### Workflows
 
-- **`ci.yml`** — joby `unit` + `smoke-e2e` na push/PR.
+- **`ci.yml`** — joby `unit`, `smoke-e2e`, `isolation-e2e` (dva skutečné účty), `fresh-install`, `fresh-install-signin` a `fresh-install-restore` (čistý stroj) na push/PR.
 - **`deploy-main.yml`** — verify-and-package (testy + smoke E2E + tarball) → deploy přes SSH (gated `ENABLE_PROD_DEPLOY=1`): release dir, symlink env, install, candidate na `PROD_CANDIDATE_PORT`, health check, repoint `current`, restart služby, verify, **rollback na `previous` při selhání**.
 - **`promote-dev-to-main.yml`** — vytvoří/aktualizuje promotion PR `dev → main`.
+- **`release.yml`** — na značku `v<verze>`: testy, balíček verze, kontrolní součty, podpis původu a vydání na GitHubu. Nic nenasazuje.
 
 Po "push to main" vždy ověř, že workflow **Deploy Main** prošel, než prohlásíš prod za aktualizovaný. Prod ručně nedeployovat, pokud to není explicitně vyžádané.
 
 ### Testy
 
 - `bun run test:unit` — kanonický correctness gate. Nový `*.test.ts/js` **musí** být přidán do `test:unit` v `package.json`, jinak ho CI přeskočí.
-- `tsc --noEmit` na čistém HEAD **padá** (pre-existing errors) — neslouží jako gate, testy ano.
+- `bun x tsc --noEmit` je zelený a je to tvrdý gate v CI (od 2. 7. 2026); `bun run typecheck:scripts` stejně přísně kontroluje `scripts/`.
 - E2E: `bun run test:e2e:smoke` / `test:e2e` / `test:all`.
 
 ---
