@@ -1,6 +1,6 @@
 {
   "name": "deckterm",
-  "version": "1.0.0-rc.1",
+  "version": "1.0.0-rc.2",
   "description": "Web-based terminal with PTY support, tiling window manager, and mobile-friendly UI",
   "license": "MIT",
   "type": "module",
