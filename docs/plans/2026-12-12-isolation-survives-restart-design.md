@@ -514,10 +514,15 @@ then walks every folder below it without following a link (`_fchdir_beneath_root
 - `pty` (a raw terminal): `os.path.realpath` as before. A shell starting in a folder is like `cd`: no operation runs
   on a path for the person, and the person sees where they are.
 - `tmux`: `os.path.realpath` as before. The folder is used only by `new-session -c` (the start folder of the
-  person's shell, the same as `pty`) and as the working folder of the tmux client for the other subcommands
-  (`attach-session`, `kill-session`, `has-session`, `list-sessions`, `list-clients`, `capture-pane`, `copy-mode`,
-  `send-keys`, `set-option`, `display-message`, `pipe-pane`, `start-server`, `kill-server`), none of which acts on a
-  path in it. No other tmux subcommand takes `-c`.
+  person's shell, the same as `pty`). No other tmux subcommand takes `-c`. Since the start-folder fix (13 December
+  2026) every tmux client runs from `/`: `new-session` first enters the folder as the person (the check), then
+  changes to `/` before the exec, so the person's tmux server, which the first `new-session` starts, never keeps a
+  folder that can be removed (tmux 3.8 starts every later pane in its own working folder once that folder is gone).
+  The other subcommands (`attach-session`, `kill-session`, `has-session`, `list-sessions`, `list-clients`,
+  `capture-pane`, `copy-mode`, `send-keys`, `set-option`, `display-message`, `pipe-pane`, `start-server`,
+  `kill-server`) use no folder: they no longer enter it, so a removed start folder cannot make them fail. The server
+  also sends `/` as `--cwd` for every tmux call except `new-session` (`BROKERED_TMUX_CLIENT_CWD` in
+  `brokered-tmux-backend.ts`), so the same holds with a root helper from before the fix.
 
 **What the person sees.** The refusal reaches the routes as `deckterm-broker: cwd_link_untrusted: …` on the broker's
 error output. File routes (`fsErrorResponse`), git status (`classifyGitStatusFailure`), git branches, the git path

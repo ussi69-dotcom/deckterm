@@ -3024,9 +3024,9 @@ async function attachRecordedBrokeredSession(
   }
 
   // Isolation plan slice I10 (round 2): the pane's folder is the person's
-  // claim. It is where their own attach client starts (the root helper enters
-  // it only as that person) and what the list shows; the terminal's folder
-  // stays the recorded one.
+  // claim. It is what the list shows; the terminal's folder stays the recorded
+  // one. The brokered backend does not send it to the root helper: its attach
+  // client and every other tmux call run from / (BROKERED_TMUX_CLIENT_CWD).
   const claimedCwd = isUsableReportedCwd(cwd) ? cwd : undefined;
   const restoredTerminal = await createManagedTerminal({
     id: recordedSession.id,

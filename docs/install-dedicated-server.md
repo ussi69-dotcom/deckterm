@@ -784,6 +784,16 @@ You do these with the system's own tools. DeckTerm checks only what an item says
     browser, and the Setup doctor says so. Run the root step of section 7 ("Install it", step 2) again with this
     release. A person's tmux server that is already running keeps its old settings until it stops: suspend and
     reactivate the person's link in Settings → Users, or restart the machine.
+13. **A server installed before the start-folder fix: run the root step again.** A person's tmux server kept the
+    folder of that person's first terminal as its own working folder. With tmux 3.8, once that folder was removed
+    (a finished task's folder, say), every later terminal of that person started in the removed folder. The root
+    helper of this release runs every tmux command from `/`, so this no longer happens: run the root step of
+    section 7 ("Install it", step 2) again with this release. A person's tmux server that is already running keeps
+    its folder until it ends, which it does by itself when the person's last session ends (suspending and
+    reactivating the person's link in Settings → Users ends all their sessions at once). Separately, with any tmux,
+    attaching to, asking about or ending a session failed once the folder DeckTerm had noted for it (the folder it
+    started in, or after a restart the folder its shell was in) was removed; DeckTerm itself now sends that folder
+    only when it creates a session, so this is fixed by the upgrade alone, also with an older root helper.
 
 #### What DeckTerm does not do
 

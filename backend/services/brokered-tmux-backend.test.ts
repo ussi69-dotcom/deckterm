@@ -839,3 +839,54 @@ test("parseSessionCreated accepts exactly one well-formed line for the session, 
     expect([text, parseSessionCreated(text, name, now)]).toEqual([text, null]);
   }
 });
+
+// Root helper start-folder fix, round 2: only new-session needs a folder (the
+// helper enters it as the person and passes it as -c). Every other tmux call
+// sends "/", so a session whose start folder (or, after a restart, its pane's
+// folder) was removed can still be attached to, asked about and ended, also
+// through an older root helper that enters the folder it is given for every
+// tmux command and dies (exit 71) when that folder is gone.
+test("only new-session sends the terminal's folder; every other tmux call sends /", async () => {
+  const { b } = backendWith(3);
+  execResult = { code: 0, stdout: "0\n", stderr: "" };
+  const folder = "/home/alice/task-worktree";
+  const session = await b.createSession(
+    "abc12345-0000-0000-0000-000000000000",
+    folder,
+    80,
+    24,
+    "user_a",
+    "a@example.com",
+  );
+  const name = session.sessionName;
+  await b.attach(name, { cwd: folder, cols: 80, rows: 24, terminal: {} });
+  await b.capture(name);
+  await b.sessionExists(name);
+  await b.sessionLiveness(name);
+  await b.kill(name);
+  const tmuxCalls = calls.filter(
+    (c) => (c.fn === "brokerExec" || c.fn === "brokerSpawn") && c.opts.profile === "tmux",
+  );
+  const created = tmuxCalls.filter((c) => c.opts.profileArgs[0] === "new-session");
+  expect(created.map((c) => c.opts.cwd)).toEqual([folder]);
+  const others = tmuxCalls.filter((c) => c.opts.profileArgs[0] !== "new-session");
+  // attach-session, has-session, the kill, capture-pane, list-sessions, ...
+  expect(others.length).toBeGreaterThan(8);
+  expect(others.some((c) => c.fn === "brokerSpawn")).toBe(true);
+  expect(
+    others.filter((c) => c.opts.cwd !== "/").map((c) => [c.opts.profileArgs[0], c.opts.cwd]),
+  ).toEqual([]);
+});
+
+test("after a restart the pane's folder is not sent with the attach or its calls", async () => {
+  const { b } = backendWith(3);
+  execResult = { code: 0, stdout: "0\n", stderr: "" };
+  // The folder the person's pane reported, which may since have been removed.
+  await b.attach(S1, { cwd: "/home/alice/removed", cols: 80, rows: 24, terminal: {} });
+  await b.kill(S1);
+  const tmuxCalls = calls.filter(
+    (c) => (c.fn === "brokerExec" || c.fn === "brokerSpawn") && c.opts.profile === "tmux",
+  );
+  expect(tmuxCalls.length).toBeGreaterThan(3);
+  expect(tmuxCalls.map((c) => c.opts.cwd).filter((cwd) => cwd !== "/")).toEqual([]);
+});

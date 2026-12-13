@@ -1422,6 +1422,31 @@ def build_search_argv(grep_path, operands, cfg):
     return argv
 
 
+# The working folder of a tmux command (the per-user server's start folder).
+# The first tmux command for a person starts that person's tmux server, which
+# keeps the folder it was started in as its own working folder for as long as
+# it runs (days, across DeckTerm restarts). tmux 3.8 changes into a new pane's
+# -c folder only when it can read its own working folder, and does not fall
+# back to the home folder either: once that first folder (often a project or
+# task folder) is removed, every later pane of that person starts in the
+# removed folder. So every tmux command runs from "/", a folder that is never
+# removed: the pane still gets its folder through new-session -c, and a
+# running server ignores the folder of a client. new-session alone first
+# enters the folder as the person, the check that the person may start a shell
+# there. The other tmux commands use no folder, so a removed start folder must
+# not make attaching to, asking about or ending a session fail.
+TMUX_CWD_CHECK_THEN_ROOT = "tmux_check_then_root"
+TMUX_CWD_ROOT = "tmux_root"
+
+
+def tmux_cwd_mode(profile_args):
+    """How __drop treats the folder of a tmux command: new-session checks it
+    as the person, then runs from "/"; every other one runs from "/"."""
+    if profile_args and profile_args[0] == "new-session":
+        return TMUX_CWD_CHECK_THEN_ROOT
+    return TMUX_CWD_ROOT
+
+
 def assemble_argv(cfg, profile, pw, cwd, cols, rows, extra_args, session,
                   starts_server=False):
     kind = profile.get("kind")
@@ -1834,8 +1859,10 @@ def do_spawn(cfg, args, is_exec):
         if args.profile_args and args.profile_args[0] == "new-session":
             provision_capture_dir(cfg, args.session, pw.pw_uid)
 
-    # cwd model. PTY/tmux/fs run in `cwd` (chdir post-drop; the fs helper also
-    # gets the given and the resolved spelling, fs_root_env). git/search instead
+    # cwd model. PTY/fs run in `cwd` (chdir post-drop; the fs helper also
+    # gets the given and the resolved spelling, fs_root_env). tmux runs from
+    # "/" (tmux_cwd_mode; new-session enters `cwd` first as the check and
+    # passes it as -c). git/search instead
     # take a granted ROOT + a relative subdir and resolve it fd-safely BENEATH the
     # root as the dropped user (B4 §3/§4, D-B4-5) — a symlinked/swapped component
     # cannot redirect the tool outside the root. The server passes the granted root
@@ -1868,6 +1895,8 @@ def do_spawn(cfg, args, is_exec):
         child_env = build_child_env(cfg, pw, args.cols, args.rows)
         if kind == "exec_stdin":
             child_env.update(fs_root_env(args.cwd, cwd))
+        if kind == "tmux":
+            record_extra = {"cwd_mode": tmux_cwd_mode(args.profile_args)}
 
     def prepare(unit, starts):
         argv = assemble_argv(
@@ -2106,15 +2135,25 @@ def do_drop(cfg, token):
 
     # cwd. git/search resolve their working dir fd-safely BENEATH the granted root
     # as the now-dropped user (B4 §3/§4) — a symlinked/swapped component cannot
-    # redirect the tool outside the root. Everything else chdir's to the recorded
-    # cwd (already validated and resolved pre-drop).
-    if record.get("cwd_mode") == "fd_beneath":
+    # redirect the tool outside the root. tmux runs from "/" (tmux_cwd_mode):
+    # new-session first enters the recorded cwd as the check that the person
+    # may start a shell there; no other tmux command uses the folder, so one
+    # that was removed meanwhile cannot stop it. Everything else chdir's to the
+    # recorded cwd (already validated and resolved pre-drop).
+    cwd_mode = record.get("cwd_mode")
+    if cwd_mode == "fd_beneath":
         _fchdir_beneath_root(record["root_abs"], record.get("reldir", ""))
     else:
-        try:
-            os.chdir(cwd)
-        except OSError as exc:
-            die("chdir(%r) failed as user: %s" % (cwd, exc))
+        if cwd_mode != TMUX_CWD_ROOT:
+            try:
+                os.chdir(cwd)
+            except OSError as exc:
+                die("chdir(%r) failed as user: %s" % (cwd, exc))
+        if cwd_mode in (TMUX_CWD_CHECK_THEN_ROOT, TMUX_CWD_ROOT):
+            try:
+                os.chdir("/")
+            except OSError as exc:
+                die("chdir('/') failed as user: %s" % exc)
 
     # Close every fd above stderr before handing control to the untrusted child
     # (Codex #2): systemd-run or the interpreter may have left a privileged fd

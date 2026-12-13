@@ -1256,6 +1256,67 @@ describe("agent signals under isolation", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 18a3 · The start folder (root helper fix of 13 December 2026). The root
+// helper runs every tmux command from /, so alice's own tmux server never
+// keeps the folder of the terminal that started it (tmux 3.8 starts every
+// later pane in that folder once it is removed), and a terminal whose start
+// folder was removed can still be ended (the helper used to enter that
+// folder for every tmux command, and failed).
+// ---------------------------------------------------------------------------
+describe("start folder under isolation", () => {
+  test("alice's tmux server runs from /, and a terminal whose start folder was removed is still ended", async () => {
+    // Product rule: every tmux command the root helper runs starts from / and only new-session enters the folder first, as the person (scripts/broker/deckterm-broker, tmux_cwd_mode and do_drop).
+    const sudo = (...args: string[]) =>
+      execFileSync("sudo", ["-n", ...args], { encoding: "utf8" });
+    const folder = `${ALICE_HOME}/start-folder-gone`;
+    const home = await createTerminal(PERSONAS.alice, ALICE_HOME);
+    expect(home.status).toBe(200);
+    const homeId = (await home.json()).id as string;
+    await h.runInTerminal(PERSONAS.alice, homeId, `mkdir -p ${folder}`);
+    const res = await createTerminal(PERSONAS.alice, folder);
+    expect(res.status).toBe(200);
+    const id = (await res.json()).id as string;
+    try {
+      // Leave the folder, remove it, and name the server and the session.
+      const where = stripAnsi(
+        await h.runInTerminal(
+          PERSONAS.alice,
+          id,
+          "cd ~ && rmdir start-folder-gone; echo \"GONE=$(test -e start-folder-gone && echo no || echo yes) SOCK=${TMUX%%,*} NAME=$(tmux display-message -p '#S') SRV=$(tmux display-message -p '#{pid}')\"",
+        ),
+      );
+      const found = where.match(/GONE=(\S+) SOCK=(\/\S+) NAME=(\S+) SRV=(\d+)/);
+      expect(found).not.toBeNull();
+      const [, gone, sock, name, srv] = found!;
+      expect(gone).toBe("yes");
+      expect(sudo("readlink", `/proc/${srv}/cwd`).trim()).toBe("/");
+
+      const sessions = () => {
+        try {
+          return sudo("-u", "dtalice", "tmux", "-S", sock, "list-sessions", "-F", "#{session_name}")
+            .split("\n")
+            .filter(Boolean);
+        } catch {
+          return [];
+        }
+      };
+      expect(sessions()).toContain(name);
+      const del = await h.fetchAs(PERSONAS.alice, `/api/terminals/${id}`, { method: "DELETE" });
+      expect(del.status).toBe(200);
+      let left = sessions();
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline && left.includes(name)) {
+        await new Promise((r) => setTimeout(r, 250));
+        left = sessions();
+      }
+      expect(left).not.toContain(name);
+    } finally {
+      await h.fetchAs(PERSONAS.alice, `/api/terminals/${homeId}`, { method: "DELETE" });
+    }
+  }, 60000);
+});
+
+// ---------------------------------------------------------------------------
 // 18b · Restart: verified sessions are adopted (isolation plan slice I7).
 // After a restart DeckTerm gives a session back only when the person, the
 // mapping, the account and the tmux session in the broker's own server all
