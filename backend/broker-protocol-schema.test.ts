@@ -839,12 +839,14 @@ describe("fixed options when the broker starts a person's tmux server", () => {
   const NEW_SESSION = ["new-session", "-d", "-s", SESSION, "-x", "80", "-y", "24", "-c", "/tmp"];
   const FIXED = [
     "start-server",
-    ";", "set-option", "-g", "history-limit", "10000",
-    ";", "set-option", "-g", "mouse", "off",
-    ";", "set-option", "-gq", "copy-mode-line-numbers", "off",
+    // S12b round 3: the clipboard commands first, so no earlier command that
+    // fails can stop them (tmux ends a sequence at its first failure).
     ";", "set-option", "-sq", "get-clipboard", "off",
     ";", "set-option", "-s", "set-clipboard", "external",
     ";", "if-shell", "-F", "#{==:#{get-clipboard},off}", "set-option -s set-clipboard on",
+    ";", "set-option", "-g", "history-limit", "10000",
+    ";", "set-option", "-g", "mouse", "off",
+    ";", "set-option", "-gq", "copy-mode-line-numbers", "off",
     ";", "set-option", "-gq", "theme", "terminal",
   ];
   const SOCKET = "/home/alice/.deckterm/tmux/deckterm_deckterm-test.sock";

@@ -179,23 +179,10 @@ export class TmuxServerUnavailableError extends Error {
 
 // The server-wide options DeckTerm sets on its own tmux servers, as one tmux
 // command sequence (ensureServerOptions, applyServerOptionsIfRunning; the
-// reasons are on ensureServerOptions below).
-const TMUX_SERVER_OPTION_COMMANDS: string[] = [
-  "set-option",
-  "-g",
-  "history-limit",
-  "10000",
-  ";",
-  "set-option",
-  "-g",
-  "mouse",
-  "off",
-  ";",
-  "set-option",
-  "-gq",
-  "copy-mode-line-numbers",
-  "off",
-  ";",
+// reasons are on ensureServerOptions below). tmux ends a sequence at the
+// first command that fails, so the three clipboard commands come first:
+// nothing before them can keep them from running (S12b review point 1).
+export const TMUX_SERVER_OPTION_COMMANDS: readonly string[] = Object.freeze([
   "set-option",
   "-sq",
   "get-clipboard",
@@ -212,10 +199,25 @@ const TMUX_SERVER_OPTION_COMMANDS: string[] = [
   "set-option -s set-clipboard on",
   ";",
   "set-option",
+  "-g",
+  "history-limit",
+  "10000",
+  ";",
+  "set-option",
+  "-g",
+  "mouse",
+  "off",
+  ";",
+  "set-option",
+  "-gq",
+  "copy-mode-line-numbers",
+  "off",
+  ";",
+  "set-option",
   "-gq",
   "theme",
   "terminal",
-];
+]);
 
 export class TmuxTerminalBackend implements TerminalBackend {
   readonly mode = "tmux" as const;
@@ -1029,8 +1031,42 @@ export class TmuxTerminalBackend implements TerminalBackend {
   // - theme terminal: tmux 3.8 re-colours its own UI by default; -q keeps
   //   tmux < 3.8 (no such option) quiet. Last in the chain on purpose.
   private async ensureServerOptions(): Promise<void> {
-    const proc = await this.spawnTmux(TMUX_SERVER_OPTION_COMMANDS);
-    await proc.exited;
+    // Review point 1: the exit code is read. A failure costs one error line
+    // (until the options are next applied), never the terminal: a server
+    // DeckTerm started itself keeps tmux's own default, set-clipboard
+    // external, under which tmux answers no clipboard read.
+    try {
+      const proc = await this.spawnTmux([...TMUX_SERVER_OPTION_COMMANDS], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [, stderr, code] = await Promise.all([
+        new Response((proc as any).stdout).text(),
+        new Response((proc as any).stderr).text(),
+        proc.exited,
+      ]);
+      this.noteServerOptions(code === 0, `exit ${code}`, stderr);
+    } catch (err) {
+      this.noteServerOptions(false, "tmux could not be run", String(err));
+    }
+  }
+
+  /** True once the option sequence was applied to the running server. */
+  private serverOptionsApplied = false;
+  private serverOptionsFailureLogged = false;
+
+  private noteServerOptions(ok: boolean, what: string, said: string): void {
+    if (ok) {
+      this.serverOptionsApplied = true;
+      this.serverOptionsFailureLogged = false;
+      return;
+    }
+    if (this.serverOptionsFailureLogged) return;
+    this.serverOptionsFailureLogged = true;
+    const firstLine = said.trim().split("\n")[0]?.slice(0, 200) ?? "";
+    console.error(
+      `[tmux] server options: tmux refused them (${what}${firstLine ? `: ${firstLine}` : ""}). New terminals are still created; logged once until the options are applied again.`,
+    );
   }
 
   /**
@@ -1052,14 +1088,64 @@ export class TmuxTerminalBackend implements TerminalBackend {
       });
       if (running.timedOut) return "no_answer";
       if (running.code !== 0) return "no_server";
-      const applied = await this.runBoundedTmux(TMUX_SERVER_OPTION_COMMANDS, {
+      const applied = await this.runBoundedTmux([...TMUX_SERVER_OPTION_COMMANDS], {
         timeoutMs: this.queryTimeoutMs,
       });
       if (applied.timedOut) return "no_answer";
-      return applied.code === 0 ? "applied" : "failed";
+      if (applied.code !== 0) return "failed";
+      this.serverOptionsApplied = true;
+      this.serverOptionsFailureLogged = false;
+      return "applied";
     } catch {
       return "failed";
     }
+  }
+
+  /**
+   * Review point 1: when the start-up application did not succeed (no answer,
+   * or tmux refused), it is tried again in the background until it has
+   * succeeded once: every `intervalMs`, at most `attempts` times. It stops
+   * early when a terminal's creation applied the options meanwhile, or when
+   * no tmux server runs any more (a new one gets the options when a terminal
+   * starts it). One log line when it ends. Never throws.
+   */
+  async retryServerOptions({
+    intervalMs = 30_000,
+    attempts = 10,
+  }: { intervalMs?: number; attempts?: number } = {}): Promise<
+    "applied" | "applied_elsewhere" | "no_server" | "gave_up"
+  > {
+    const wait = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, ms);
+        (timer as { unref?: () => void }).unref?.();
+      });
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      await wait(intervalMs);
+      if (this.serverOptionsApplied) {
+        console.log(
+          "[tmux] server options: applied when a terminal was created; the start-up retry stops.",
+        );
+        return "applied_elsewhere";
+      }
+      const outcome = await this.applyServerOptionsIfRunning();
+      if (outcome === "applied") {
+        console.log(
+          `[tmux] server options: applied to the running tmux server on try ${attempt} after start-up (a program's clipboard read is never answered).`,
+        );
+        return "applied";
+      }
+      if (outcome === "no_server") {
+        console.log(
+          "[tmux] server options: no tmux server runs any more; the next one gets them when a terminal starts it.",
+        );
+        return "no_server";
+      }
+    }
+    console.error(
+      `[tmux] server options: gave up after ${attempts} tries since start-up; they are set again when the next terminal is created.`,
+    );
+    return "gave_up";
   }
 
   private getPipePath(sessionName: string): string {

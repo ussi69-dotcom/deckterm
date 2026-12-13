@@ -441,3 +441,78 @@ test("a done edge whose agent was started again before the gate's verdict keeps 
   await Bun.sleep(20);
   expect(runs[runs.length - 1]).toEqual({ type: "ended", agentName: "claude" });
 });
+
+// Review point 3 (round 3): a done marker for one agent says nothing about
+// another. The recorder remembers, per agent, how many starts it had seen when
+// that agent's done marker arrived, and a verdict clears only when no start
+// came after that marker.
+function recorderWithRuns() {
+  const runs: AgentResumeIntent[] = [];
+  const writer = createAgentResumeWriter(async (intent) => {
+    runs.push(intent);
+  });
+  const recorder = createAgentResumeRecorder(writer);
+  let state: ShellIntegrationParseState | undefined;
+  const print = (...payloads: string[]) => {
+    const parsed = parseShellIntegrationChunk(payloads.map(marker).join(""), state);
+    state = parsed.state;
+    recorder.output(parsed.events);
+  };
+  return { runs, recorder, print };
+}
+
+test("a late verdict about an earlier end of agent A does not clear the record of A started again, even after a done marker for agent B", async () => {
+  const { runs, recorder, print } = recorderWithRuns();
+  print("agent;claude;start;sid=0f0e0d0c-1111-2222-3333-444455556666");
+  // A ends; its done marker goes to the gate, whose verdict takes a while.
+  print("agent;claude;done;0");
+  // A is started again (a new record), then a done marker for B is printed.
+  print("agent;claude;start;sid=7a7b7c7d-aaaa-4bbb-8ccc-ddddeeeeffff");
+  print("agent;codex;done;0");
+  // The gate's late verdict about the FIRST end of A.
+  recorder.agentEnded("claude");
+  await Bun.sleep(20);
+  expect(runs.some((intent) => intent.type === "ended")).toBe(false);
+  expect(runs[runs.length - 1]).toEqual({
+    type: "start",
+    agentName: "claude",
+    sessionId: "7a7b7c7d-aaaa-4bbb-8ccc-ddddeeeeffff",
+  });
+});
+
+test("a plain end still clears", async () => {
+  const { runs, recorder, print } = recorderWithRuns();
+  print("agent;codex;start");
+  print("agent;codex;done;0");
+  recorder.agentEnded("codex");
+  await Bun.sleep(20);
+  expect(runs).toEqual([
+    { type: "start", agentName: "codex", sessionId: null },
+    { type: "ended", agentName: "codex" },
+  ]);
+});
+
+test("two ends of the same agent with a start between them: the first verdict clears nothing, the second clears", async () => {
+  const { runs, recorder, print } = recorderWithRuns();
+  print("agent;claude;start");
+  print("agent;claude;done;0");
+  print("agent;claude;start");
+  // The verdict about the first end arrives after the new start.
+  recorder.agentEnded("claude");
+  await Bun.sleep(20);
+  expect(runs.some((intent) => intent.type === "ended")).toBe(false);
+  // The second session ends; its own verdict clears.
+  print("agent;claude;done;0");
+  recorder.agentEnded("claude");
+  await Bun.sleep(20);
+  expect(runs[runs.length - 1]).toEqual({ type: "ended", agentName: "claude" });
+  // A done marker for B between the end of A and A's verdict changes nothing
+  // about A.
+  const second = recorderWithRuns();
+  second.print("agent;claude;start");
+  second.print("agent;claude;done;0");
+  second.print("agent;codex;done;0");
+  second.recorder.agentEnded("claude");
+  await Bun.sleep(20);
+  expect(second.runs[second.runs.length - 1]).toEqual({ type: "ended", agentName: "claude" });
+});

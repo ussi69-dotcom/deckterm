@@ -80,3 +80,25 @@ isolation a person's tmux server keeps its old setting until it stops. Tests (`b
 a server started with tmux's own defaults plus `set-clipboard on` gets `get-clipboard off` (or `set-clipboard
 external` on a tmux without the option), keeps its session and answers no read; with no server the method starts
 none and returns `no_server`. Seen to fail with the call left out ("buffer" for "off"; "on" for "external").
+
+## Round 3: after the outside review
+
+- **Options when something goes wrong (point 1).** The three clipboard commands come first in
+  `TMUX_SERVER_OPTION_COMMANDS` (`backend/services/tmux-terminal-backend.ts`, now exported) and in the root helper's
+  `TMUX_SERVER_COMMANDS`; `FIXED` in `backend/broker-protocol-schema.test.ts` follows. `ensureServerOptions` reads
+  the exit code: one error line until the options are next applied, the terminal still created.
+  `retryServerOptions` tries a failed start-up application again every 30 s, at most 10 times, and stops early when it
+  or a terminal's creation applied the options or no server runs; one line at the end. `backend/server.ts` starts it
+  in the background when the start-up application got no answer or a refusal.
+- **Replay numbers (point 2).** `beginReplay` / `endReplay` in `web/terminal-clipboard.js`; `web/app.js` numbers
+  each replay and its "ready" callback clears only its own.
+- **The resume recorder (point 3).** Per agent, the number of starts seen when its done marker arrived; a verdict
+  clears only when no start came since.
+- **Size and rate before decoding (point 7).** `decodedSize` from the length and the padding; the one-a-second check
+  before decoding; the decoded bytes are still checked.
+- **Limit (point 4, rejected):** written in the design note (check 1) and `docs/security-model.md` 8.3.
+
+Tests, each seen to fail first: the order (export missing, then `FIXED` "toEqual" failed on the old order); the
+retry tests (no such method); the once-only error line (no line before); the replay numbers (no such export); the
+recorder sequence "A ends, A starts again, B done, late verdict about A" (the record was cleared before); size and
+rate before decoding (`atob` called 1 and 5 times before, 0 after).

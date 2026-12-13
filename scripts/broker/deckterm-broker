@@ -660,14 +660,16 @@ def tmux_command_literal(value):
 # So set-clipboard starts as external (tmux then neither answers a read nor
 # takes a program's copy) and goes on only when this tmux reports
 # get-clipboard off. if-shell -F reads a tmux format; it runs no shell.
+# tmux ends a sequence at the first command that fails, so the clipboard
+# commands come first: nothing before them can keep them from running.
 TMUX_SERVER_COMMANDS = (
-    ("set-option", "-g", "history-limit", "10000"),
-    ("set-option", "-g", "mouse", "off"),
-    ("set-option", "-gq", "copy-mode-line-numbers", "off"),
     ("set-option", "-sq", "get-clipboard", "off"),
     ("set-option", "-s", "set-clipboard", "external"),
     ("if-shell", "-F", "#{==:#{get-clipboard},off}",
      "set-option -s set-clipboard on"),
+    ("set-option", "-g", "history-limit", "10000"),
+    ("set-option", "-g", "mouse", "off"),
+    ("set-option", "-gq", "copy-mode-line-numbers", "off"),
     ("set-option", "-gq", "theme", "terminal"),
 )
 

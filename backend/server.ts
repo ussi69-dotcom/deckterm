@@ -18715,15 +18715,15 @@ async function startOwnedWebServer(
         console.log(
           "[tmux] applied DeckTerm's server options to the running tmux server (a program's clipboard read is never answered)",
         );
-      } else if (outcome === "no_answer") {
-        startupTmuxNoAnswer.add("the server options");
+      } else if (outcome === "no_answer" || outcome === "failed") {
+        if (outcome === "no_answer") startupTmuxNoAnswer.add("the server options");
         console.error(
-          `[tmux] server options: no answer from tmux within ${STARTUP_TMUX_TIMEOUT_MS} ms; starting without them. They are set again when the next terminal is created.`,
+          outcome === "no_answer"
+            ? `[tmux] server options: no answer from tmux within ${STARTUP_TMUX_TIMEOUT_MS} ms; starting without them and trying again every 30 s (at most 10 times, or until a new terminal sets them).`
+            : "[tmux] server options: tmux refused them at start-up; starting without them and trying again every 30 s (at most 10 times, or until a new terminal sets them).",
         );
-      } else if (outcome === "failed") {
-        console.error(
-          "[tmux] server options: tmux refused them at start-up; starting without them. They are set again when the next terminal is created.",
-        );
+        // Review point 1: in the background, bounded, one line at the end.
+        void backend.retryServerOptions();
       }
     }
     // Not awaited: the port must not wait for one more question to tmux.

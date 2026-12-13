@@ -30,8 +30,8 @@
   // smaller), and it stops a program from pushing megabytes into the
   // clipboard or making the page decode them.
   const TERMINAL_COPY_MAX_BYTES = 200 * 1024;
-  // The longest base64 text that can decode to TERMINAL_COPY_MAX_BYTES: a
-  // longer one is refused before anything is decoded.
+  // The longest base64 text that can decode to TERMINAL_COPY_MAX_BYTES (with
+  // its padding); the size rule itself uses decodedSize below.
   const TERMINAL_COPY_MAX_ENCODED = 4 * Math.ceil(TERMINAL_COPY_MAX_BYTES / 3);
   const TERMINAL_COPY_MIN_SPACING_MS = 1000;
   const REFUSED_NOTICE_SPACING_MS = 60_000;
@@ -74,6 +74,16 @@
     if (!/^[cpqs0-7]*$/.test(selection)) return { kind: "malformed" };
     if (!/^[A-Za-z0-9+/]*={0,2}$/.test(payload)) return { kind: "malformed" };
     return { kind: "write", payload };
+  }
+
+  // How many bytes a base64 text decodes to, from its length and padding
+  // alone (parseOsc52 has already checked the alphabet): every 4 characters
+  // carry 3 bytes, a "=" stands for none. No decoding.
+  function decodedSize(payload) {
+    let padding = 0;
+    if (payload.endsWith("==")) padding = 2;
+    else if (payload.endsWith("=")) padding = 1;
+    return Math.floor(((payload.length - padding) * 3) / 4);
   }
 
   // base64 -> UTF-8 text, or null when it is not valid base64 or UTF-8.
@@ -159,6 +169,21 @@
     };
   }
 
+  // Output replayed after a reconnect is old output (check 1 of decide). Each
+  // replay gets a number on the terminal's record; the end of a replay (the
+  // callback of an empty write, which runs once xterm.js has parsed the
+  // replay) clears the mark only when no newer replay started meanwhile
+  // (review point 2).
+  function beginReplay(record) {
+    record.clipboardReplaySeq = (record.clipboardReplaySeq || 0) + 1;
+    record.clipboardReplaying = true;
+    return record.clipboardReplaySeq;
+  }
+
+  function endReplay(record, replay) {
+    if (record.clipboardReplaySeq === replay) record.clipboardReplaying = false;
+  }
+
   function createTerminalCopyGate({ now = () => Date.now() } = {}) {
     const lastTakenAt = new Map();
     const lastNoticeAt = new Map();
@@ -216,20 +241,23 @@
       if (enabled !== true) return drop("off", id, name, { notify: focused });
       if (!focused) return drop("background", id, name, { notify: true });
       if (parsed.kind !== "write") return drop("malformed", id, name, { notify: false });
-      if (parsed.payload.length > TERMINAL_COPY_MAX_ENCODED) {
+      // Size and rate before any decoding (review point 7): a large copy, or
+      // a flood of them inside the closed second, costs no decoding.
+      if (decodedSize(parsed.payload) > TERMINAL_COPY_MAX_BYTES) {
         return drop("too_large", id, name, { notify: true });
       }
-      const decoded = decodeBase64Utf8(parsed.payload);
-      if (!decoded) return drop("malformed", id, name, { notify: false });
-      if (decoded.bytes > TERMINAL_COPY_MAX_BYTES) {
-        return drop("too_large", id, name, { notify: true });
-      }
-      if (decoded.text === "") return drop("empty", id, name, { notify: false });
       const at = now();
       const last = lastTakenAt.get(id);
       if (last !== undefined && at - last < TERMINAL_COPY_MIN_SPACING_MS) {
         return drop("rate", id, name, { notify: true });
       }
+      const decoded = decodeBase64Utf8(parsed.payload);
+      if (!decoded) return drop("malformed", id, name, { notify: false });
+      // Kept as a second check on what was really decoded.
+      if (decoded.bytes > TERMINAL_COPY_MAX_BYTES) {
+        return drop("too_large", id, name, { notify: true });
+      }
+      if (decoded.text === "") return drop("empty", id, name, { notify: false });
       lastTakenAt.set(id, at);
       counts.taken += 1;
       const chars = Array.from(decoded.text).length;
@@ -268,6 +296,8 @@
     pendingNotice,
     refusedNotice,
     createTerminalCopyGate,
+    beginReplay,
+    endReplay,
   };
 
   if (typeof window !== "undefined") {
