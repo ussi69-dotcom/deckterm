@@ -831,7 +831,8 @@ The owner's four approved parts map onto this order: colours and type are slices
   into or out of Offline (the connection, which a replay after every attach blips through) is never marked. A mark is
   taken away after 1 second (`STATE_MARK_HOLD_MS`, longer than the longest of these motions), so a list or tab bar
   hidden and shown again does not play an old change again. A marked row's shape scales in from 75 percent and its label fades in
-  (`--dur-quick`, `--ease-out`); a row that turned Needs you also rings once (`tab-attention-ring`); a tab's shape
+  (`--dur-quick`, `--ease-out`); a row that turned Needs you also rings once, with a round ring of its own that starts when the scale-in has ended (`state-row-ring`: the shape's box is
+  square and the tab's ring starts behind a gap in the tab's background colour); a tab's shape
   scales in on each flip (two keyframe names, `state-shape-change-a` and `-b`, so each flip restarts it), and a tab
   that turns Needs you plays its one ring rule instead, which weighs more. With the operator's approval the two
   expected lists in `web/design-tokens.test.js` that pinned "no motion" now name these rules exactly (any other

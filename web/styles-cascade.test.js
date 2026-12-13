@@ -281,21 +281,16 @@ test("Needs you rings once, with the glide duration and the out curve", () => {
   expect(still).toBeGreaterThan(once);
   expect(rules[still].decls.animation).toBe("none");
   expect(resolve(NEEDS_YOU_RING, "animation", reduce)).toBe("none");
-  // Exactly two rules play the ring: the tab's, and since look slice 15 an
-  // Agents row whose state just turned Needs you (after its shape's scale-in).
-  // Nothing else side-steps the token tests' filters on .tab-attention.
+  // No second selector plays the tab's ring, first or later in its list
+  // (nothing side-steps the token tests' filters on .tab-attention). An
+  // Agents row that turned Needs you plays a ring of its own, state-row-ring
+  // (look slice 15).
   const ringRules = Object.values(SHEETS).flatMap((text) =>
     declarationsOf(text, "animation")
       .filter(({ value }) => value.includes("tab-attention-ring"))
       .map(({ selector, value }) => ({ selector, value: value.replace(/\s+/g, " ") })),
   );
-  expect(ringRules).toEqual([
-    { selector: NEEDS_YOU_RING, value: "tab-attention-ring var(--dur-glide) var(--ease-out)" },
-    {
-      selector: ".agents-row[data-state-changed] .state-shape.state-needs-you",
-      value: "state-shape-change-a var(--dur-quick) var(--ease-out), tab-attention-ring var(--dur-glide) var(--ease-out)",
-    },
-  ]);
+  expect(ringRules).toEqual([{ selector: NEEDS_YOU_RING, value: "tab-attention-ring var(--dur-glide) var(--ease-out)" }]);
 });
 
 test("the connecting chip still appears after 0.4 s with a forwards animation", () => {
@@ -591,10 +586,20 @@ test("a changed row's shape scales in once and its label fades in, timed by the 
   expect(norm(resolve(".agents-row[data-state-changed] .state-shape", "animation"))).toBe(
     "state-shape-change-a var(--dur-quick) var(--ease-out)",
   );
-  // Needs you also rings once on the row, as on the tab.
-  expect(norm(resolve(".agents-row[data-state-changed] .state-shape.state-needs-you", "animation"))).toBe(
-    "state-shape-change-a var(--dur-quick) var(--ease-out), tab-attention-ring var(--dur-glide) var(--ease-out)",
+  // Needs you also rings once on the row, after the scale-in (the ring would
+  // fade in with the shape and not be seen). The ring is the row's own: round
+  // (the shape's box is square, and a box-shadow follows the box), and without
+  // the tab ring's 2 px gap in the tab's background colour.
+  const needsYouRow = ".agents-row[data-state-changed] .state-shape.state-needs-you";
+  expect(norm(resolve(needsYouRow, "animation"))).toBe(
+    "state-shape-change-a var(--dur-quick) var(--ease-out), state-row-ring var(--dur-glide) var(--ease-out) var(--dur-quick)",
   );
+  expect(resolve(needsYouRow, "border-radius")).toBe("50%");
+  const rowRing = (/@keyframes state-row-ring\s*{([\s\S]*?})\s*}/.exec(css) || [])[1] || "";
+  expect(norm(rowRing).trim()).toBe(
+    "0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--needs) 55%, transparent); } 100% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--needs) 0%, transparent); }",
+  );
+  expect(rowRing).not.toContain("--bg-");
   expect(norm(resolve(".agents-row[data-state-changed] .agents-row-word", "animation"))).toBe(
     "state-label-change var(--dur-quick) var(--ease-out)",
   );

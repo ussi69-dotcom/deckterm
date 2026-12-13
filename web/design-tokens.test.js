@@ -1349,7 +1349,7 @@ test("a state shape moves only when its row's state really changed", () => {
     [
       ".agents-row[data-state-changed] .state-shape.state-needs-you",
       "animation",
-      "state-shape-change-a var(--dur-quick) var(--ease-out), tab-attention-ring var(--dur-glide) var(--ease-out)",
+      "state-shape-change-a var(--dur-quick) var(--ease-out), state-row-ring var(--dur-glide) var(--ease-out) var(--dur-quick)",
     ],
     // Under reduced motion none of it moves.
     ['.agents-row[data-state-changed] .state-shape, .agents-row[data-state-changed] .state-shape.state-needs-you, .agents-row[data-state-changed] .agents-row-word, .tab-attention[data-state-change="a"], .tab-attention[data-state-change="b"]', "animation", "none"],
