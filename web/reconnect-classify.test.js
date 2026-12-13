@@ -497,3 +497,71 @@ test("app.js: sign-in ended (401) in company sign-in mode stops with Sign in aga
   expect(run.rws.reconnectTimer).toBe(null);
   run.rws.close();
 });
+
+// M8b fix round 3: the check has a time limit (5 s) that also covers reading
+// the body, so a check that never answers cannot hold up the older probes.
+// The timer is injected: nothing here waits five seconds.
+import { askWhyRefused, REFUSAL_CHECK_TIMEOUT_MS } from "./reconnect-classify";
+
+function manualTimer() {
+  const timers = [];
+  return {
+    timers,
+    setTimer: (fn, ms) => {
+      timers.push({ fn, ms, cleared: false });
+      return timers.length - 1;
+    },
+    clearTimer: (id) => {
+      if (timers[id]) timers[id].cleared = true;
+    },
+    fire() {
+      for (const timer of timers) if (!timer.cleared) timer.fn();
+    },
+  };
+}
+
+test("M8b: the check's limit is 5 seconds", () => {
+  expect(REFUSAL_CHECK_TIMEOUT_MS).toBe(5000);
+});
+
+test("M8b: a check that never answers ends as no answer (status 0) at the limit, and its request is aborted", async () => {
+  const clock = manualTimer();
+  let signal = null;
+  const pending = askWhyRefused(
+    (_url, init) => {
+      signal = init?.signal ?? null;
+      return new Promise(() => {});
+    },
+    "ws://h/ws/terminals/t1",
+    { setTimer: clock.setTimer, clearTimer: clock.clearTimer },
+  );
+  await Bun.sleep(1);
+  expect(clock.timers.map((timer) => timer.ms)).toEqual([5000]);
+  clock.fire();
+  expect(await pending).toEqual({ status: 0, payload: null });
+  expect(signal?.aborted).toBe(true);
+});
+
+test("M8b: a check whose body never ends also ends as status 0 at the limit", async () => {
+  const clock = manualTimer();
+  const pending = askWhyRefused(
+    async () => ({ status: 403, json: () => new Promise(() => {}) }),
+    "ws://h/ws/terminals/t1",
+    { setTimer: clock.setTimer, clearTimer: clock.clearTimer },
+  );
+  await Bun.sleep(1);
+  clock.fire();
+  expect(await pending).toEqual({ status: 0, payload: null });
+});
+
+test("M8b: a normal answer is unchanged and clears its timer", async () => {
+  const clock = manualTimer();
+  const answer = await askWhyRefused(
+    async () => new Response(JSON.stringify({ reason: "foreign_person_terminal" }), { status: 403 }),
+    "ws://h/ws/terminals/t1",
+    { setTimer: clock.setTimer, clearTimer: clock.clearTimer },
+  );
+  expect(answer).toEqual({ status: 403, payload: { reason: "foreign_person_terminal" } });
+  expect(clock.timers).toHaveLength(1);
+  expect(clock.timers[0].cleared).toBe(true);
+});
