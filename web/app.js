@@ -6587,6 +6587,8 @@ class TerminalManager {
       this.fileExplorer.onRequestClose = () => this.closeFileExplorer();
       this.fileExplorer.getDefaultOpener = () =>
         document.getElementById("mobile-files-btn");
+      // The breadcrumb starts at the allowed root that holds the folder.
+      this.fileExplorer.getAllowedRoots = () => this.allowedRoots || null;
     }
     if (this.fileExplorer && window.FileEditorModule) {
       this.fileEditor = new window.FileEditorModule.FileEditor();
@@ -16313,6 +16315,8 @@ class TerminalManager {
       }
     }
 
+    // The breadcrumb needs the allowed roots (cached after the first time).
+    await this.ensureAllowedRoots();
     const targetPath = this.fileExplorer.openForWorkspace(workspaceId, cwd);
     this.rightSurface = "files";
 

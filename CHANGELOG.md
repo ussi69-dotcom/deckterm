@@ -60,6 +60,7 @@ What changed in DeckTerm, for the people who run it and use it. The format follo
 
 ### Fixed
 
+- The Files breadcrumb went blank as soon as you left the folder Files first opened in (for example after tapping ".."). It now starts at the allowed folder that holds the folder you are in, so every folder Files shows has its crumbs.
 - On a phone, a file tapped in the Files sheet opened behind the sheet, so nothing seemed to happen. The Files sheet now closes and the editor is in view; on a desktop the Files window stays open beside the editor.
 - On a phone-width terminal DeckTerm read a question form of Claude Code 2.1.346 as "idle", so the session did not show as waiting and the answer chips went away while Claude waited. The screen rules now read that form (its footer lost the navigation hint at narrow widths), and recorded screens of Claude Code 2.1.346 and Codex 0.177.1 joined the test set.
 - An upload no longer replaces a file of the same name without asking. The Files panel asks once per upload: keep both (yours gets a free name such as "notes (1).txt"), replace (the old file goes to the Trash first; if that fails, nothing is replaced) or cancel. A script or older page that sends no choice is refused with a plain answer and never overwrites (`onExists=keep_both` or `onExists=replace` on `POST /api/files/upload`).

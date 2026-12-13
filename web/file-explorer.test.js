@@ -4,6 +4,7 @@ import { join } from "node:path";
 import {
   FileExplorerController,
   breadcrumbSegments,
+  breadcrumbRootFor,
   compactBreadcrumbs,
   fileIconName,
   describeTrashItem,
@@ -2348,4 +2349,39 @@ test("as desktop windows, opening a file leaves the Files window open", async ()
   await host.openFileInEditor("/r/demo/README.md");
   expect(host.windows).toEqual(["editor"]);
   expect(host.fileExplorer.isOpen).toBe(true);
+});
+
+
+// --- Item: the Files breadcrumb covers every folder Files can show (phone walk 8) ---
+test("breadcrumbRootFor starts at the deepest allowed root that holds the path", () => {
+  expect(breadcrumbRootFor("/r/demo/docs", ["/r"], "/r/demo/docs/deep")).toBe("/r");
+  expect(breadcrumbRootFor("/r/demo", ["/other", "/r", "/r/demo"], null)).toBe("/r/demo");
+  expect(breadcrumbRootFor("/r", ["/r/"], null)).toBe("/r/");
+  // A sibling with the same prefix is not inside the root.
+  expect(breadcrumbRootFor("/r2/x", ["/r"], null)).toBe("/r2/x");
+  expect(breadcrumbRootFor("/r/x", ["/"], null)).toBe("/");
+});
+
+test("breadcrumbRootFor without known roots uses the first folder while inside it, else the path", () => {
+  expect(breadcrumbRootFor("/w/a/b", null, "/w/a")).toBe("/w/a");
+  expect(breadcrumbRootFor("/w", null, "/w/a")).toBe("/w");
+  expect(breadcrumbRootFor("/w", [], "")).toBe("/w");
+  expect(breadcrumbRootFor("", ["/w"], "/w")).toBe("");
+});
+
+test("the breadcrumb stays filled after going up out of the folder Files first opened in", () => {
+  withFakeDocument(() => {
+    document.body = makeNodeStub("body");
+    const controller = new FileExplorerController();
+    controller.breadcrumbEl = makeNodeStub();
+    document.body.appendChild(controller.breadcrumbEl);
+    controller.getAllowedRoots = () => ["/r"];
+    controller.openForWorkspace("ws", "/r/demo/docs");
+    controller.setWorkspacePath("ws", "/r/demo");
+    controller.renderBreadcrumb();
+    const labels = controller.breadcrumbEl
+      .querySelectorAll("button")
+      .map((button) => button.textContent);
+    expect(labels).toEqual(["r", "demo"]);
+  });
 });

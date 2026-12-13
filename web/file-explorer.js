@@ -345,6 +345,31 @@ function breadcrumbSegments(path, rootPath) {
   return crumbs;
 }
 
+// Pure helper: the folder the breadcrumb starts from for `path`. Files can
+// show any folder inside an allowed root, so the crumbs start at the allowed
+// root that holds the path (the deepest one when roots nest). When the roots
+// are not known yet, the folder Files first opened in is used while the path
+// is inside it; otherwise the path itself, so the breadcrumb is never blank.
+function breadcrumbRootFor(path, allowedRoots, recordedRoot) {
+  const normPath = String(path || "").trim();
+  if (!normPath) return "";
+  const holds = (root) => {
+    if (!String(root || "").trim()) return false;
+    const normRoot = String(root).trim().replace(/\/+$/, "") || "/";
+    return (
+      normRoot === "/" ||
+      normPath === normRoot ||
+      normPath.startsWith(normRoot + "/")
+    );
+  };
+  const holding = (Array.isArray(allowedRoots) ? allowedRoots : [])
+    .filter(holds)
+    .sort((a, b) => String(b).length - String(a).length);
+  if (holding.length) return holding[0];
+  if (holds(recordedRoot)) return recordedRoot;
+  return normPath;
+}
+
 function getDefaultAlertImpl() {
   return (...args) => {
     if (typeof alert === "function") {
@@ -1102,10 +1127,15 @@ class FileExplorerController {
         placeholder.textContent = "Open Files to browse the current workspace.";
         this.breadcrumbEl.appendChild(placeholder);
       } else {
-        // Scope the breadcrumb to the workspace's allowed root so every link
-        // points to a navigable (in-root) path. breadcrumbSegments() emits only
-        // segments at or below the root — never "/" or "home" etc. above it.
-        const rootPath = snapshot.rootPath || snapshot.path;
+        // Scope the breadcrumb to the allowed root that holds the path, so
+        // every link points to a navigable (in-root) path. breadcrumbSegments()
+        // emits only segments at or below the root — never "/" or "home" etc.
+        // above it. The host gives the roots through getAllowedRoots().
+        const rootPath = breadcrumbRootFor(
+          snapshot.path,
+          this.getAllowedRoots?.() || null,
+          snapshot.rootPath,
+        );
         const allCrumbs = breadcrumbSegments(snapshot.path, rootPath);
         const crumbs = compactBreadcrumbs(allCrumbs, 4);
 
@@ -2613,6 +2643,7 @@ const FileExplorerModule = {
   FileExplorerController,
   resolveFileExplorerMode,
   breadcrumbSegments,
+  breadcrumbRootFor,
   compactBreadcrumbs,
   fileIconName,
   describeTrashItem,
@@ -2635,6 +2666,7 @@ if (typeof exports !== "undefined") {
   exports.FileExplorerController = FileExplorerController;
   exports.resolveFileExplorerMode = resolveFileExplorerMode;
   exports.breadcrumbSegments = breadcrumbSegments;
+  exports.breadcrumbRootFor = breadcrumbRootFor;
   exports.compactBreadcrumbs = compactBreadcrumbs;
   exports.fileIconName = fileIconName;
   exports.describeTrashItem = describeTrashItem;
