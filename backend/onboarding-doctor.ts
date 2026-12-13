@@ -33,6 +33,7 @@ import {
   tmuxClipboardMessage,
   tmuxSplitMessage,
   tmuxVersionVerdict,
+  type TmuxFacts,
 } from "./tmux-version";
 import {
   NO_NEW_PRIVILEGES_ISOLATION,
@@ -459,25 +460,30 @@ async function readSettingsForWrite({
     Object.create(null),
     env,
   );
+  const unreadable = (why: string | undefined) =>
+    new OnboardingApplyRefusedError(SETTINGS_UNREADABLE, settingsUnreadableMessage(envFile, why));
+  const code = (err: unknown) => (err as NodeJS.ErrnoException)?.code;
+  // Round 6: only a regular file (also through a link) is read. A named pipe
+  // or a device would make the read wait for ever while it holds the lock
+  // every later Setup write waits for.
+  try {
+    if (!(await stat(envFile)).isFile()) throw unreadable("not a regular file");
+  } catch (err) {
+    if (err instanceof OnboardingApplyRefusedError) throw err;
+    if (code(err) === "ENOENT") return { envFileExists: false, values };
+    throw unreadable(code(err));
+  }
   let content: string;
   try {
     content = await readFile(envFile, "utf8");
   } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-      return { envFileExists: false, values };
-    }
-    throw new OnboardingApplyRefusedError(
-      SETTINGS_UNREADABLE,
-      settingsUnreadableMessage(envFile, err),
-    );
+    if (code(err) === "ENOENT") return { envFileExists: false, values };
+    throw unreadable(code(err));
   }
   try {
     return { envFileExists: true, values: Object.assign(values, parseEnvFile(content).values) };
   } catch (err) {
-    throw new OnboardingApplyRefusedError(
-      SETTINGS_UNREADABLE,
-      settingsUnreadableMessage(envFile, err),
-    );
+    throw unreadable(code(err));
   }
 }
 
@@ -1139,7 +1145,8 @@ function buildApplyEnvUpdates({
   // would hide them after the restart. An existing value (in the settings
   // file or the running environment) is never rewritten; with none, the
   // namespace the server derives today (p<PORT>) is written, so nothing moves.
-  if (!String(settings.TMUX_SESSION_NAMESPACE ?? "").trim()) {
+  // Round 6: a key that is there at all, also a blank one, is kept.
+  if (settings.TMUX_SESSION_NAMESPACE === undefined) {
     updates.TMUX_SESSION_NAMESPACE = resolveTmuxSessionNamespace({
       port: config.port,
     });
@@ -1391,7 +1398,12 @@ function buildWizardRemediations({
       id: "enable-tmux",
       title: "Enable persistent tmux sessions",
       detail: "Dedicated installs should survive browser and service restarts.",
-      env: { TMUX_BACKEND: "1", TMUX_SESSION_NAMESPACE: "deckterm" },
+      // The namespace the server derives today, as Apply writes it; a key
+      // already there is never rewritten (planOnboardingRemediation).
+      env: {
+        TMUX_BACKEND: "1",
+        TMUX_SESSION_NAMESPACE: resolveTmuxSessionNamespace({ port: config.port }),
+      },
       commands: ["sudo apt-get install -y tmux"],
     });
   }
@@ -2025,9 +2037,8 @@ export function rightsCheckLoweredMessage(
 }
 
 /** Round 5: the file exists but could not be read; nothing is written. */
-export function settingsUnreadableMessage(envFile: string, err: unknown): string {
-  const code = (err as NodeJS.ErrnoException)?.code;
-  return `Not applied: DeckTerm could not read its settings file ${envFile}${code ? ` (${code})` : ""}, so it wrote nothing; make the file readable for the user DeckTerm runs as, then try again.`;
+export function settingsUnreadableMessage(envFile: string, why: string | undefined): string {
+  return `Not applied: DeckTerm could not read its settings file ${envFile}${why ? ` (${why})` : ""}, so it wrote nothing; make the file readable for the user DeckTerm runs as, then try again.`;
 }
 
 export function startupCheckFailedMessage(
@@ -2048,7 +2059,7 @@ export function startupCheckFailedMessage(
  *   environment, the next start);
  * - ruling 4: DeckTerm's own start-up check must accept the settings after
  *   the write.
- * writeSettingsChecked runs it and writes; nothing else in this file writes
+ * planCheckAndWrite runs it and writes; nothing else in this file writes
  * the settings file.
  */
 export function settingsWriteRefusal({
@@ -2056,11 +2067,15 @@ export function settingsWriteRefusal({
   settings,
   updates,
   subject,
+  tmux = null,
 }: {
   env: NodeJS.ProcessEnv;
   settings: SettingsValues;
   updates: Record<string, string>;
   subject: SettingsWriteSubject;
+  /** Round 6: what asking tmux found, gathered only for a write that turns
+   *  the tmux backend on while the running server has it off. */
+  tmux?: TmuxFacts | null;
 }): OnboardingApplyRefusedError | null {
   const running = Object.assign(Object.create(null), env) as SettingsValues;
   const after = Object.assign(Object.create(null), settings, updates) as SettingsValues;
@@ -2086,6 +2101,7 @@ export function settingsWriteRefusal({
   const errors = validateStartupConfig(after, {
     host: after.HOST || "127.0.0.1",
     port: Number.isFinite(port) ? port : 0,
+    tmux,
   }).filter((problem) => problem.level === "error");
   return errors.length
     ? new OnboardingApplyRefusedError(
@@ -2095,15 +2111,6 @@ export function settingsWriteRefusal({
     : null;
 }
 
-/** Checks (settingsWriteRefusal) and writes; throws the refusal, writing nothing. */
-async function writeSettingsChecked(
-  envFile: string,
-  check: Parameters<typeof settingsWriteRefusal>[0],
-): Promise<void> {
-  const refusal = settingsWriteRefusal(check);
-  if (refusal) throw refusal;
-  await writeEnvFileUpdates(envFile, check.updates);
-}
 
 /**
  * The final decision on one attempt to write the settings file, made inside
@@ -2119,9 +2126,21 @@ export type SettingsWriteOutcome =
 export const SETTINGS_WRITE_FAILED = "apply_failed";
 
 export type SettingsWriteControl = {
-  /** Called once, inside the lock, with the attempt's final decision. */
+  /** Called once, inside the lock, with the attempt's final decision; for
+   *  an allowed attempt before the file is written (round 6). If it throws,
+   *  nothing is written. */
   onDecision?: (outcome: SettingsWriteOutcome) => void;
+  /** Round 6: asks tmux (start-up's gatherTmuxFacts). Called inside the
+   *  lock only for a write that turns the tmux backend on while the running
+   *  server has it off. */
+  gatherTmuxFacts?: () => Promise<TmuxFacts | null>;
 };
+
+/** A write turns the tmux backend on while the running server has it off. */
+function turnsTmuxOn(check: Parameters<typeof settingsWriteRefusal>[0]): boolean {
+  const after = { ...check.settings, ...check.updates };
+  return after.TMUX_BACKEND === "1" && check.env.TMUX_BACKEND !== "1";
+}
 
 /** For tests only: called inside the locked section right after the settings were read. */
 export const settingsWriteTestHooks: {
@@ -2142,7 +2161,8 @@ function underSettingsWriteLock<T>(work: () => Promise<T>): Promise<T> {
 
 /**
  * Reads, builds, checks and writes under the lock, and reports the final
- * decision (control.onDecision) before the lock is let go. A plan with no
+ * decision (control.onDecision) before the lock is let go: a refusal before
+ * it throws, an allowed attempt before the file is written. A plan with no
  * check writes nothing and is allowed (an unknown Setup fix).
  */
 function planCheckAndWrite<P extends { envFile: string; check: Parameters<typeof settingsWriteRefusal>[0] | null }>(
@@ -2151,9 +2171,15 @@ function planCheckAndWrite<P extends { envFile: string; check: Parameters<typeof
 ): Promise<P> {
   return underSettingsWriteLock(async () => {
     let planned: P;
+    let refusal: OnboardingApplyRefusedError | null = null;
     try {
       planned = await plan();
-      if (planned.check) await writeSettingsChecked(planned.envFile, planned.check);
+      const check = planned.check;
+      if (check) {
+        const tmux =
+          control.gatherTmuxFacts && turnsTmuxOn(check) ? await control.gatherTmuxFacts() : null;
+        refusal = settingsWriteRefusal({ ...check, tmux });
+      }
     } catch (err) {
       control.onDecision?.(
         err instanceof OnboardingApplyRefusedError
@@ -2162,7 +2188,15 @@ function planCheckAndWrite<P extends { envFile: string; check: Parameters<typeof
       );
       throw err;
     }
+    if (refusal) {
+      control.onDecision?.({ allow: false, reason: refusal.reason });
+      throw refusal;
+    }
+    // Round 6: the allow row first, then the file. A row that cannot be
+    // written stops the attempt with the file untouched; a file write that
+    // fails after it stays that allow row with an error answer.
     control.onDecision?.({ allow: true });
+    if (planned.check) await writeEnvFileUpdates(planned.envFile, planned.check.updates);
     return planned;
   });
 }
@@ -2234,6 +2268,9 @@ async function planOnboardingRemediation(
   } else if (remediationId === "trusted-origins" && options.publicOrigin) {
     updates.TRUSTED_ORIGINS = String(options.publicOrigin).trim();
   }
+  // Round 6: a tmux namespace the settings file or the running environment
+  // has (also a blank one) is never rewritten: it names the running sessions.
+  if (settings.TMUX_SESSION_NAMESPACE !== undefined) delete updates.TMUX_SESSION_NAMESPACE;
 
   const check = { env, settings, updates, subject: remediationSubject(found.title) };
   return { ...context, profile, check };
