@@ -474,7 +474,17 @@ describe("guided mode: what it refuses and how it ends", () => {
       expect(printedCommand(run)).toBe(command);
       const flagLines: string[] = [];
       expect(await runInstaller(argv, deps(p, flagLines))).toBe(1);
-      expect(run.shown.slice(-(flagLines.length + 2))).toEqual([...flagLines, Inst.GUIDE_ROOT_STEP_AGAIN, "  " + command]);
+      // The plan as the guide prints it (round 5, N2): the command's plan, but
+      // the line about --sudo points at the printed command, or, with
+      // isolation, does not name --sudo.
+      const typed = parseArgs(argv);
+      const now = await gatherFacts(typed, deps(p, [] as string[]));
+      const guidedLines = formatPlan(planInstall(now, typed, NOW), now, true);
+      expect(run.shown.slice(-(guidedLines.length + 2))).toEqual([...guidedLines, Inst.GUIDE_ROOT_STEP_AGAIN, "  " + command]);
+      expect(guidedLines.filter((line, at) => line !== flagLines[at])).toEqual(
+        isolation ? ["(from that root-owned copy; the installer cannot run this step itself, because only a person can make the copy)."] : [Inst.GUIDE_SUDO_HINT],
+      );
+      expect(guidedLines).toHaveLength(flagLines.length);
       expect(run.prompts.some((line) => line.startsWith("Install now?"))).toBe(false);
       expect(run.runCalls).toEqual([]);
       expect(readLog(p, "sudo.log")).toBe("");
@@ -838,6 +848,34 @@ describe("guided mode, round 4", () => {
     // The backup units come only with the backup; the list holds what is there without it.
     expect(run.shown.join("\n")).not.toContain("deckterm-backup");
     expect(run.shown.at(-1)).toBe(Inst.GUIDE_FIX_THEN_AGAIN);
+    nothingRun(p);
+  }, SLOW);
+});
+
+
+// Guided install, round 5: the second walk's notes N2 and N4.
+describe("guided mode, round 5", () => {
+  test("N2: in a guided run the root step points --sudo at the printed command, never at --guide", async () => {
+    const p = await sandbox();
+    await rm(join(p.root, "linger"));
+    const run = await guide(p, [...WAYS.tunnel.answers]);
+    expect(run.code).toBe(1);
+    const text = run.shown.join("\n");
+    expect(text).toContain(Inst.GUIDE_SUDO_HINT);
+    expect(Inst.GUIDE_SUDO_HINT).toContain("add --sudo to the command the guide printed (not to --guide)");
+    expect(text).not.toContain("run this installer again with --sudo");
+    // The command it means is printed right after the plan.
+    expect(run.shown.indexOf(Inst.GUIDE_ROOT_STEP_AGAIN)).toBeGreaterThan(run.shown.indexOf(Inst.GUIDE_SUDO_HINT));
+    nothingRun(p);
+  }, SLOW);
+
+  test("N2: with per-user isolation the guided root step does not mention --sudo at all", async () => {
+    const p = await sandbox();
+    await rm(join(p.root, "linger"));
+    const run = await guide(p, ["1", ORIGIN, TEAM, AUD, "", "y", "", ""]);
+    expect(run.code).toBe(1);
+    expect(run.shown.filter((line) => line.includes("--sudo"))).toEqual([]);
+    expect(run.shown.some((line) => line.startsWith("  sudo bash /usr/local/src/deckterm/scripts/install-root.sh --user "))).toBe(true);
     nothingRun(p);
   }, SLOW);
 });

@@ -1077,8 +1077,7 @@ export function rootOwnedCopyCommands(version: string | null, published: boolean
 
 /** Printed before the copy commands of a release that is not a published one. */
 export const CHECKOUT_COPY_SENTENCE =
-  "This release is not a published one, so there is nothing to download: its release archive and SHA256SUMS are built (scripts/build-release.ts) or copied into " +
-  ROOT_OWNED_RELEASE_EXAMPLE + " as root, then checked and unpacked there:";
+  "This release is not a published one, so there is nothing to download: build its release archive and SHA256SUMS (scripts/build-release.ts) or copy them into that folder as root, then check and unpack them there:";
 
 /** The command that shows the setup token, as printed. It clears the
  *  environment first: an inherited DECKTERM_STATE_DIR (a DeckTerm terminal
@@ -1942,7 +1941,14 @@ function guardOf(facts: InstallFacts): { guard?: AncestorGuard } {
 
 // ── Printing ─────────────────────────────────────────────────────────────
 
-export function formatPlan(plan: InstallPlan, facts: InstallFacts): string[] {
+/** In a guided run (round 5, N2): --sudo goes on the command the guide
+ *  printed, because --guide takes no other option. */
+export const GUIDE_SUDO_HINT =
+  "Or, only where this account is already trusted with root, add --sudo to the command the guide printed (not to --guide): it then runs these two lines itself, after showing them.";
+
+/** The plan as printed. guided: the guide prints it, so nothing points at an
+ *  option of a run with typed options (round 5, N2). */
+export function formatPlan(plan: InstallPlan, facts: InstallFacts, guided = false): string[] {
   const lines: string[] = [];
   const root = (step: RootStep) => {
     lines.push("The root step has to run first, once, as root. It is needed because:");
@@ -1950,24 +1956,35 @@ export function formatPlan(plan: InstallPlan, facts: InstallFacts): string[] {
     lines.push("It does exactly this, and nothing else:");
     for (const what of step.does) lines.push("  - " + what);
     if (step.note) {
-      lines.push("Before you run it: " + step.note + ".");
+      // One statement (the sentence scripts/install-root.sh refuses with: why
+      // a root-owned copy, and where), then the commands that make it, then
+      // the line that runs it (round 5, N4).
       if (step.copyLines && step.copyPublished) {
-        lines.push("To make that copy, an administrator downloads this release into " + ROOT_OWNED_RELEASE_EXAMPLE + ", checks it and unpacks it there:");
+        lines.push("Before you run it: " + step.note + ". The commands, for an administrator:");
         for (const line of step.copyLines) lines.push("  " + line);
         lines.push("(On a server without internet access, copy the release archive and its SHA256SUMS file into that folder as root instead of the two downloads.)");
       } else if (step.copyLines) {
+        lines.push("Before you run it: " + step.note + ".");
         lines.push(CHECKOUT_COPY_SENTENCE);
         for (const line of step.copyLines) lines.push("  " + line);
+      } else {
+        lines.push("Before you run it: " + step.note + ".");
       }
       lines.push("Read the script first, then run:");
       for (const line of step.personLines) lines.push("  " + line);
-      lines.push("(from that root-owned copy; --sudo cannot run this one, because only a person can make the copy).");
+      lines.push(
+        guided
+          ? "(from that root-owned copy; the installer cannot run this step itself, because only a person can make the copy)."
+          : "(from that root-owned copy; --sudo cannot run this one, because only a person can make the copy).",
+      );
     } else {
       lines.push("Copy that one script to a place only root can write, read the copy there, then run the copy:");
       for (const line of step.personLines) lines.push("  " + line);
       lines.push("(To read the copy: sudo less " + ROOT_SCRIPT_COPY + ". Without --isolation the script needs nothing else from the release.)");
       lines.push(
-        "Or, only where this account is already trusted with root, run this installer again with --sudo: it then runs these two lines itself, after showing them.",
+        guided
+          ? GUIDE_SUDO_HINT
+          : "Or, only where this account is already trusted with root, run this installer again with --sudo: it then runs these two lines itself, after showing them.",
       );
     }
   };
@@ -2926,8 +2943,8 @@ export async function runInstaller(argv: string[], deps: MainDeps): Promise<numb
   const env = { PATH: deps.path, HOME: deps.home, LANG: "C.UTF-8", XDG_RUNTIME_DIR: deps.xdgRuntimeDir ?? "/run/user/" + deps.uid };
   let facts = await gatherFacts(flags, deps);
   let plan = planInstall(facts, flags, now());
-  const lines = formatPlan(plan, facts);
   const approved = deps.approved;
+  const lines = formatPlan(plan, facts, approved !== undefined);
   const changed = approved !== undefined && lines.join("\n") !== approved.plan.join("\n");
   if (approved === undefined || changed) {
     if (changed) deps.log(GUIDE_PLAN_CHANGED);
@@ -3553,7 +3570,7 @@ export async function runGuide(deps: MainDeps): Promise<number> {
 
   const argv = guideArgs(s.answers);
   const final = await planned(argv);
-  const planLines = formatPlan(final.plan, final.facts);
+  const planLines = formatPlan(final.plan, final.facts, true);
   if (final.plan.status === "nothing-to-do") {
     for (const line of planLines) deps.log(line);
     return 0;
