@@ -159,6 +159,9 @@ export class Harness {
   private keyPath!: string;
   private sut: SutHandle | null = null;
   private lastMode: BootMode | null = null;
+  // Everything the running server printed (stdout and stderr), for a failure
+  // message: a 500 answers only "Internal server error".
+  private sutOutput: Buffer[] = [];
   readonly aud = AUD;
   /** Extra environment for every boot from now on, applied over the rest.
    *  Isolation plan slice I9: small terminal caps for one case, which sets
@@ -184,6 +187,11 @@ export class Harness {
    * shared folder (SHARED_GRANTED_ROOT) until fix round 1's case grants it to
    * bob.
    */
+  /** The last `bytes` of what the running server printed. */
+  outputTail(bytes = 3000): string {
+    return Buffer.concat(this.sutOutput).toString().slice(-bytes);
+  }
+
   private get allowedFileRoots(): string {
     return [
       join(this.tmpRoot, "projects"),
@@ -295,6 +303,7 @@ export class Harness {
       },
     );
     const chunks: Buffer[] = [];
+    this.sutOutput = chunks;
     child.stdout.on("data", (d) => chunks.push(Buffer.from(d)));
     child.stderr.on("data", (d) => chunks.push(Buffer.from(d)));
     const writeLog = () => writeFileSync(logPath, Buffer.concat(chunks));

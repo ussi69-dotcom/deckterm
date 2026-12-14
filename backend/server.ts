@@ -531,6 +531,9 @@ import {
   BROKER_LINK_UNTRUSTED_MESSAGE,
   BROKER_LINK_UNTRUSTED_REASON,
   brokerRefusedUntrustedLink,
+  BROKER_START_FOLDER_MESSAGE,
+  BROKER_START_FOLDER_REASON,
+  BrokerStartFolderRefusedError,
   enforceBrokerHandshake,
   hashReleaseBrokerFiles,
   resolveBrokerPath,
@@ -3024,9 +3027,9 @@ async function attachRecordedBrokeredSession(
   }
 
   // Isolation plan slice I10 (round 2): the pane's folder is the person's
-  // claim. It is where their own attach client starts (the root helper enters
-  // it only as that person) and what the list shows; the terminal's folder
-  // stays the recorded one.
+  // claim. It is what the list shows; the terminal's folder stays the recorded
+  // one. The brokered backend does not send it to the root helper: its attach
+  // client and every other tmux call run from / (BROKERED_TMUX_CLIENT_CWD).
   const claimedCwd = isUsableReportedCwd(cwd) ? cwd : undefined;
   const restoredTerminal = await createManagedTerminal({
     id: recordedSession.id,
@@ -10334,13 +10337,22 @@ async function createOwnedTerminal({
     }
   }
   let resolvedCwd = cwd || process.env.HOME || "/";
-  try {
-    const pathStat = await fs.stat(resolvedCwd);
-    if (!pathStat.isDirectory()) {
+  // A brokered (isolated) terminal keeps the folder the create path resolved
+  // against the person's granted folders: the server never looks into a
+  // person's folder itself. Its home is private, so the service account's
+  // stat of a folder below it fails, and this fallback used to start the
+  // person's terminal in the SERVICE account's home (or fail with a 500 when
+  // the person may not enter that home). The root helper enters the folder as
+  // the person and refuses one the person cannot enter.
+  if (!exec) {
+    try {
+      const pathStat = await fs.stat(resolvedCwd);
+      if (!pathStat.isDirectory()) {
+        resolvedCwd = process.env.HOME || "/";
+      }
+    } catch {
       resolvedCwd = process.env.HOME || "/";
     }
-  } catch {
-    resolvedCwd = process.env.HOME || "/";
   }
 
   const id = crypto.randomUUID();
@@ -13897,6 +13909,20 @@ export function createWebApp(
           ...requireCwd,
           data: { cwd: resolvedCwd, atSpawn: true },
         }));
+      }
+      // Under isolation the root helper refused the folder as the person: it
+      // no longer exists or their account cannot enter it. Nothing started
+      // and nothing was registered. One sentence, as for cwd_link_untrusted
+      // on the file, git and search routes; no folder, no account.
+      if (err instanceof BrokerStartFolderRefusedError) {
+        return fail(c.json(
+          {
+            error: "Terminal folder unavailable",
+            reason: BROKER_START_FOLDER_REASON,
+            message: BROKER_START_FOLDER_MESSAGE,
+          },
+          403,
+        ));
       }
       throw err;
     }

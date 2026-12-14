@@ -1256,6 +1256,133 @@ describe("agent signals under isolation", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 18a3 · The start folder (root helper fix of 13 December 2026). The root
+// helper runs every tmux command from /, so alice's own tmux server never
+// keeps the folder of the terminal that started it (tmux 3.8 starts every
+// later pane in that folder once it is removed), and a terminal whose start
+// folder was removed can still be ended (the helper used to enter that
+// folder for every tmux command, and failed).
+// ---------------------------------------------------------------------------
+describe("start folder under isolation", () => {
+  test("alice's tmux server runs from /, and a terminal whose start folder was removed is still ended", async () => {
+    // Product rule: every tmux command the root helper runs starts from / and only new-session enters the folder first, as the person (scripts/broker/deckterm-broker, tmux_cwd_mode and do_drop).
+    const sudo = (...args: string[]) =>
+      execFileSync("sudo", ["-n", ...args], { encoding: "utf8" });
+    // A failure names the request, its status, the server's answer and the
+    // end of the server's output (a 500 answers only "Internal server error").
+    const expectOk = async (what: string, res: Response) => {
+      const failed = res.status !== 200;
+      const body = failed ? await res.text() : "";
+      const serverOutput = failed ? h.outputTail() : "";
+      expect({ what, status: res.status, body, serverOutput }).toEqual({
+        what,
+        status: 200,
+        body: "",
+        serverOutput: "",
+      });
+    };
+    const folder = `${ALICE_HOME}/start-folder-gone`;
+    const home = await createTerminal(PERSONAS.alice, ALICE_HOME);
+    await expectOk("create in her home", home);
+    const homeId = (await home.json()).id as string;
+    await h.runInTerminal(PERSONAS.alice, homeId, `mkdir -p ${folder}`);
+    // A folder below her private home, which the service account cannot
+    // enter: only the root helper, as alice, may judge it.
+    const res = await createTerminal(PERSONAS.alice, folder);
+    await expectOk(`create in ${folder}`, res);
+    const id = (await res.json()).id as string;
+    try {
+      // Leave the folder, remove it, and name the server and the session.
+      const where = stripAnsi(
+        await h.runInTerminal(
+          PERSONAS.alice,
+          id,
+          "cd ~ && rmdir start-folder-gone; echo \"GONE=$(test -e start-folder-gone && echo no || echo yes) SOCK=${TMUX%%,*} NAME=$(tmux display-message -p '#S') SRV=$(tmux display-message -p '#{pid}')\"",
+        ),
+      );
+      const found = where.match(/GONE=(\S+) SOCK=(\/\S+) NAME=(\S+) SRV=(\d+)/);
+      expect(found).not.toBeNull();
+      const [, gone, sock, name, srv] = found!;
+      expect(gone).toBe("yes");
+      expect(sudo("readlink", `/proc/${srv}/cwd`).trim()).toBe("/");
+
+      const sessions = () => {
+        try {
+          return sudo("-u", "dtalice", "tmux", "-S", sock, "list-sessions", "-F", "#{session_name}")
+            .split("\n")
+            .filter(Boolean);
+        } catch {
+          return [];
+        }
+      };
+      expect(sessions()).toContain(name);
+      const del = await h.fetchAs(PERSONAS.alice, `/api/terminals/${id}`, { method: "DELETE" });
+      await expectOk(`DELETE of the terminal started in ${folder}`, del);
+      let left = sessions();
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline && left.includes(name)) {
+        await new Promise((r) => setTimeout(r, 250));
+        left = sessions();
+      }
+      expect(left).not.toContain(name);
+    } finally {
+      await h.fetchAs(PERSONAS.alice, `/api/terminals/${homeId}`, { method: "DELETE" });
+    }
+  }, 60000);
+});
+
+// ---------------------------------------------------------------------------
+// 18a4 · A folder the root helper cannot enter as the person (round 4 of the
+// start-folder fix). A create in a folder below alice's home that does not
+// exist reaches the root helper, which refuses it as alice; the create
+// answers 403 with one plain sentence that names no folder and no account,
+// never a bare 500. A create by alice in bob's home is refused before the
+// helper is asked (bob's folder is not hers), as case 1 expects.
+// ---------------------------------------------------------------------------
+describe("a terminal folder the root helper refuses", () => {
+  test("a folder that does not exist answers 403 and one sentence; bob's home is still refused before the helper", async () => {
+    // Product rule: the terminal create path answers the root helper's "chdir(...) failed as user" refusal with reason terminal_folder_unavailable (backend/services/broker-client.ts BROKER_START_FOLDER_*, spawnCountedTerminal in backend/server.ts).
+    const answer = async (res: Response) => {
+      const body = await res.text();
+      let json: Record<string, unknown> = {};
+      try {
+        json = JSON.parse(body);
+      } catch {
+        // not JSON: the comparison below shows the body
+      }
+      return { status: res.status, body, json };
+    };
+    const missing = `${ALICE_HOME}/no-such-folder-18a4`;
+    const gone = await answer(await createTerminal(PERSONAS.alice, missing));
+    const goneFailed = gone.status !== 403 || gone.json.reason !== "terminal_folder_unavailable";
+    expect({
+      status: gone.status,
+      reason: gone.json.reason,
+      message: gone.json.message,
+      body: goneFailed ? gone.body : "",
+      serverOutput: goneFailed ? h.outputTail() : "",
+    }).toEqual({
+      status: 403,
+      reason: "terminal_folder_unavailable",
+      message: "This folder no longer exists or your account cannot enter it. Choose another folder.",
+      body: "",
+      serverOutput: "",
+    });
+    // Nothing the person did not send, and no account name.
+    expect(gone.body.includes("no-such-folder-18a4")).toBe(false);
+    expect(gone.body.includes("dtalice")).toBe(false);
+
+    const cross = await answer(await createTerminal(PERSONAS.alice, BOB_HOME));
+    expect({ status: cross.status, ours: cross.json.reason === "terminal_folder_unavailable", body: cross.body }).toEqual({
+      status: 403,
+      ours: false,
+      body: cross.body,
+    });
+    expect(cross.body).not.toContain(BOB_SECRET_MARKER);
+  }, 60000);
+});
+
+// ---------------------------------------------------------------------------
 // 18b · Restart: verified sessions are adopted (isolation plan slice I7).
 // After a restart DeckTerm gives a session back only when the person, the
 // mapping, the account and the tmux session in the broker's own server all
