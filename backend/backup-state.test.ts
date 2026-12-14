@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import {
   chmodSync,
@@ -364,4 +364,316 @@ test("backup rejects missing and symlinked state entries", async () => {
   writeFileSync(join(anchorHome, "anchor"), "anchor", { mode: 0o600 });
   symlinkSync(join(anchorHome, "anchor"), join(stateC, "audit-anchor.log"));
   await expect(runBackup({ stateDir: stateC })).rejects.toThrow(/regular file/);
+});
+
+// ── The number of sets to keep, through the wrapper ─────────────────────────
+//
+// Each case builds a scratch release (the wrapper, the backup tool, the
+// settings-file reader and a package.json, plus the release's own settings
+// file when the case has one), takes older sets in a scratch state folder
+// and starts the wrapper once, with a clean environment. The wrapper names
+// the release's settings file with --settings-file; a direct start of the
+// tool without that option reads no settings file.
+
+const repoRoot = join(import.meta.dir, "..");
+const KEEP_LINE = "could not be read for DECKTERM_BACKUP_KEEP";
+
+function scratchRelease(
+  settings: string | Buffer | null,
+  opts: { reader?: boolean } = {},
+): { release: string; stateDir: string; home: string; elsewhere: string } {
+  const root = fixture("dk-keep-");
+  const release = join(root, "release");
+  mkdirSync(join(release, "scripts"), { recursive: true });
+  mkdirSync(join(release, "backend"), { recursive: true });
+  for (const name of ["backup-state.sh", "backup-state.ts"]) {
+    writeFileSync(join(release, "scripts", name), readFileSync(join(repoRoot, "scripts", name)));
+  }
+  if (opts.reader !== false) {
+    writeFileSync(join(release, "backend", "env-file.ts"), readFileSync(join(repoRoot, "backend", "env-file.ts")));
+  }
+  writeFileSync(join(release, "package.json"), '{"name":"scratch-release","type":"module"}\n');
+  if (settings !== null) writeFileSync(join(release, ".env"), settings, { mode: 0o600 });
+  const stateDir = join(root, "state");
+  mkdirSync(stateDir, { mode: 0o700 });
+  createStateDb(stateDir).close();
+  const home = join(root, "home");
+  mkdirSync(home, { mode: 0o700 });
+  const elsewhere = join(root, "elsewhere");
+  mkdirSync(elsewhere, { mode: 0o700 });
+  return { release, stateDir, home, elsewhere };
+}
+
+/** Older complete sets, one a day from 1 January 2026. */
+async function olderSets(stateDir: string, count: number): Promise<void> {
+  for (let i = 0; i < count; i++) {
+    await runBackup({ stateDir, keep: 1000, now: new Date(Date.UTC(2026, 0, 1 + i)) });
+  }
+}
+
+function manifests(stateDir: string): string[] {
+  return readdirSync(join(stateDir, "backups"))
+    .filter((name) => name.endsWith(".manifest.json"))
+    .sort();
+}
+
+function runWrapper(
+  release: string,
+  stateDir: string,
+  home: string,
+  cwd: string,
+  extraEnv: Record<string, string> = {},
+  args: string[] = [],
+): { exitCode: number; stdout: string; stderr: string } {
+  const r = Bun.spawnSync(["bash", join(release, "scripts", "backup-state.sh"), ...args], {
+    cwd,
+    env: {
+      PATH: "/usr/bin:/bin",
+      HOME: home,
+      LANG: "C.UTF-8",
+      TMPDIR: tmpdir(),
+      BUN_BIN: process.execPath,
+      DECKTERM_STATE_DIR: stateDir,
+      ...extraEnv,
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  return { exitCode: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() };
+}
+
+describe("the number of backup sets to keep", () => {
+  test("a .env in the folder the backup is started in cannot lower it", async () => {
+    const { release, stateDir, home } = scratchRelease("TMUX_BACKEND=1\n");
+    await olderSets(stateDir, 3);
+    const planted = fixture("dk-keep-planted-");
+    writeFileSync(join(planted, ".env"), "DECKTERM_BACKUP_KEEP=1\n", { mode: 0o600 });
+
+    const r = runWrapper(release, stateDir, home, planted);
+
+    expect([r.exitCode, r.stderr]).toEqual([0, ""]);
+    // The release's settings file names no number, so the default 7 keeps all four.
+    expect(manifests(stateDir)).toHaveLength(4);
+  });
+
+  test("the release's own settings file sets it, also when the backup is started from another folder", async () => {
+    const { release, stateDir, home, elsewhere } = scratchRelease("TMUX_BACKEND=1\nDECKTERM_BACKUP_KEEP=9\n");
+    await olderSets(stateDir, 8);
+
+    const r = runWrapper(release, stateDir, home, elsewhere);
+
+    expect([r.exitCode, r.stderr]).toEqual([0, ""]);
+    expect(r.stdout.trim()).toStartWith(join(stateDir, "backups"));
+    expect(manifests(stateDir)).toHaveLength(9);
+  });
+
+  test("the environment wins over the settings file", async () => {
+    const { release, stateDir, home, elsewhere } = scratchRelease("DECKTERM_BACKUP_KEEP=9\n");
+    await olderSets(stateDir, 4);
+
+    const r = runWrapper(release, stateDir, home, elsewhere, { DECKTERM_BACKUP_KEEP: "2" });
+
+    expect([r.exitCode, r.stderr]).toEqual([0, ""]);
+    expect(manifests(stateDir)).toHaveLength(2);
+  });
+
+  test("runBackup's keep option wins over the environment", async () => {
+    const stateDir = fixture();
+    createStateDb(stateDir).close();
+    await olderSets(stateDir, 4);
+    const before = process.env.DECKTERM_BACKUP_KEEP;
+    process.env.DECKTERM_BACKUP_KEEP = "1";
+    try {
+      await runBackup({ stateDir, keep: 3 });
+    } finally {
+      if (before === undefined) delete process.env.DECKTERM_BACKUP_KEEP;
+      else process.env.DECKTERM_BACKUP_KEEP = before;
+    }
+    expect(manifests(stateDir)).toHaveLength(3);
+  });
+
+  for (const [written, kept] of [["2.9", 2], ["0", 1], ["-3", 1], ["seven", 7]] as const) {
+    test("a number from the settings file gets the same checks as one from the environment: " + written + " keeps " + kept, async () => {
+      const { release, stateDir, home, elsewhere } = scratchRelease("DECKTERM_BACKUP_KEEP=" + written + "\n");
+      await olderSets(stateDir, 7);
+
+      const r = runWrapper(release, stateDir, home, elsewhere);
+
+      expect([r.exitCode, r.stderr]).toEqual([0, ""]);
+      expect(manifests(stateDir)).toHaveLength(kept);
+    });
+  }
+
+  const unusable: Array<{ name: string; settings: string | Buffer | null; reader?: boolean; reason: string }> = [
+    { name: "missing", settings: null, reason: "there is no such file" },
+    { name: "unreadable", settings: "DECKTERM_BACKUP_KEEP=2\n", reason: "permission denied" },
+    {
+      name: "broken: it ends inside an unfinished quoted value",
+      settings: "DECKTERM_BACKUP_KEEP=2\nOTHER='zq-hidden-value\n",
+      reason: "unfinished",
+    },
+    {
+      name: "broken: it is not UTF-8 text",
+      settings: Buffer.concat([Buffer.from("DECKTERM_BACKUP_KEEP=2\nOTHER=zq-hidden-value"), Buffer.from([0xff, 0xfe]), Buffer.from("\n")]),
+      reason: "not UTF-8",
+    },
+    {
+      name: "unusable: the settings-file reader is not beside the backup tool",
+      settings: "DECKTERM_BACKUP_KEEP=2\nOTHER=zq-hidden-value\n",
+      reader: false,
+      reason: "backend/env-file.ts",
+    },
+  ];
+  for (const c of unusable) {
+    test("a settings file that is " + c.name + ": the default 7 applies, one line says so, the backup runs", async () => {
+      if (c.name === "unreadable" && process.getuid?.() === 0) return; // root reads a mode-000 file
+      const { release, stateDir, home, elsewhere } = scratchRelease(c.settings, { reader: c.reader });
+      if (c.name === "unreadable") chmodSync(join(release, ".env"), 0o000);
+      await olderSets(stateDir, 7);
+
+      const r = runWrapper(release, stateDir, home, elsewhere);
+
+      expect(r.exitCode).toBe(0);
+      expect(r.stdout.trim()).toStartWith(join(stateDir, "backups"));
+      const lines = r.stderr.trim().split("\n");
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain(KEEP_LINE);
+      expect(lines[0]).toContain(join(release, ".env"));
+      expect(lines[0]).toContain(c.reason);
+      expect(r.stderr).not.toContain("zq-hidden-value");
+      // Seven older sets and the new one: the default keeps seven, not the file's 2.
+      expect(manifests(stateDir)).toHaveLength(7);
+    });
+  }
+
+  test("no other name of the settings file reaches the backup's environment", async () => {
+    const other = fixture("dk-keep-other-");
+    createStateDb(other).close();
+    const { release, stateDir, home } = scratchRelease(
+      "DECKTERM_BACKUP_KEEP=9\nDECKTERM_STATE_DIR=" + other + "\nDECKTERM_LEAK_PROBE=1\n",
+    );
+    await olderSets(stateDir, 8);
+    // A stand-in Bun preloads a probe that writes the backup process's own
+    // environment, as it is when the process ends, to a file.
+    const probeDir = fixture("dk-keep-probe-");
+    const dump = join(probeDir, "env.json");
+    writeFileSync(
+      join(probeDir, "probe.ts"),
+      'import { writeFileSync } from "node:fs";\n' +
+        "process.on(\"exit\", () => writeFileSync(" + JSON.stringify(dump) + ", JSON.stringify(process.env)));\n",
+    );
+    const standIn = join(probeDir, "bun");
+    writeFileSync(
+      standIn,
+      "#!/bin/sh\nexec " + JSON.stringify(process.execPath) + " --preload " + JSON.stringify(join(probeDir, "probe.ts")) + ' "$@"\n',
+      { mode: 0o755 },
+    );
+
+    // Started from the release's own folder, the documented hand-run, where
+    // Bun used to load this file.
+    const r = runWrapper(release, stateDir, home, release, { BUN_BIN: standIn });
+
+    expect([r.exitCode, r.stderr]).toEqual([0, ""]);
+    const seen = JSON.parse(readFileSync(dump, "utf8")) as Record<string, string>;
+    expect(seen.DECKTERM_LEAK_PROBE).toBeUndefined();
+    expect(seen.DECKTERM_BACKUP_KEEP).toBeUndefined();
+    expect(seen.DECKTERM_STATE_DIR).toBe(stateDir);
+    expect(existsSync(join(other, "backups"))).toBe(false);
+    // The number itself was taken from the file.
+    expect(manifests(stateDir)).toHaveLength(9);
+  });
+
+  test("the tool started directly, as the release driver starts it, reads no settings file one folder above it", async () => {
+    const { release, stateDir, home } = scratchRelease("DECKTERM_BACKUP_KEEP=1\n");
+    await olderSets(stateDir, 3);
+    // The driver's own settings file names the state folder and no number.
+    const shared = join(fixture("dk-keep-shared-"), "shared.env");
+    writeFileSync(shared, "DECKTERM_STATE_DIR=" + stateDir + "\nTMUX_BACKEND=1\n", { mode: 0o600 });
+
+    const r = Bun.spawnSync(
+      [process.execPath, "--env-file=" + shared, join(release, "scripts", "backup-state.ts"), "--use-server-state-default"],
+      { cwd: release, env: { PATH: "/usr/bin:/bin", HOME: home, LANG: "C.UTF-8", TMPDIR: tmpdir() }, stdout: "pipe", stderr: "pipe" },
+    );
+
+    expect([r.exitCode, r.stderr.toString()]).toEqual([0, ""]);
+    expect(r.stdout.toString().trim()).toStartWith(join(stateDir, "backups"));
+    // The default 7: the three older sets and the new one all stay.
+    expect(manifests(stateDir)).toHaveLength(4);
+  });
+
+  test("--verify through the wrapper prints what the tool prints", async () => {
+    const { release, stateDir, home, elsewhere } = scratchRelease("DECKTERM_BACKUP_KEEP=9\n");
+    const set = await runBackup({ stateDir, now: new Date("2026-07-04T03:15:00Z") });
+
+    const r = runWrapper(release, stateDir, home, elsewhere, {}, ["--verify", set.manifestPath]);
+
+    expect([r.exitCode, r.stderr]).toEqual([0, ""]);
+    expect(r.stdout).toBe(JSON.stringify(verifyBackup(set.manifestPath)) + "\n");
+  });
+
+  const wrongOption: Array<{ name: string; args: (release: string) => string[]; wrapper?: boolean }> = [
+    { name: "with no value", args: () => ["--settings-file"] },
+    { name: "given twice", args: (release) => ["--settings-file", join(release, ".env"), "--json", "--settings-file", join(release, ".env")] },
+    { name: "given twice, once by the wrapper", args: (release) => ["--settings-file", join(release, ".env")], wrapper: true },
+    { name: "with a relative path", args: () => ["--settings-file", ".env"] },
+    { name: "with a relative path in --verify mode", args: () => ["--settings-file", "release/.env", "--verify", "x.manifest.json"] },
+  ];
+  for (const c of wrongOption) {
+    test("--settings-file " + c.name + ": the usage text, exit 2, nothing backed up or deleted", async () => {
+      const { release, stateDir, home } = scratchRelease("DECKTERM_BACKUP_KEEP=1\n");
+      await olderSets(stateDir, 3);
+      const before = manifests(stateDir);
+      const r = c.wrapper
+        ? runWrapper(release, stateDir, home, release, {}, c.args(release))
+        : (() => {
+            const s = Bun.spawnSync([process.execPath, "--no-env-file", join(release, "scripts", "backup-state.ts"), ...c.args(release)], {
+              cwd: join(release, ".."),
+              env: { PATH: "/usr/bin:/bin", HOME: home, LANG: "C.UTF-8", TMPDIR: tmpdir(), DECKTERM_STATE_DIR: stateDir },
+              stdout: "pipe",
+              stderr: "pipe",
+            });
+            return { exitCode: s.exitCode, stdout: s.stdout.toString(), stderr: s.stderr.toString() };
+          })();
+
+      expect(r.exitCode).toBe(2);
+      expect(r.stdout).toBe("");
+      expect(r.stderr).toStartWith("Usage: ");
+      expect(r.stderr).toContain("--settings-file <absolute path>");
+      expect(manifests(stateDir)).toEqual(before);
+    });
+  }
+
+  test("an empty or all-space value in the environment counts as not set", async () => {
+    for (const blank of ["", "   "]) {
+      const { release, stateDir, home, elsewhere } = scratchRelease("TMUX_BACKEND=1\n");
+      await olderSets(stateDir, 7);
+
+      const r = runWrapper(release, stateDir, home, elsewhere, { DECKTERM_BACKUP_KEEP: blank });
+
+      expect([r.exitCode, r.stderr]).toEqual([0, ""]);
+      expect(manifests(stateDir)).toHaveLength(7);
+    }
+  });
+
+  test("an empty value in the settings file counts as not set, and no line is printed", async () => {
+    for (const blank of ["DECKTERM_BACKUP_KEEP=\n", "DECKTERM_BACKUP_KEEP='  '\n"]) {
+      const { release, stateDir, home, elsewhere } = scratchRelease(blank);
+      await olderSets(stateDir, 7);
+
+      const r = runWrapper(release, stateDir, home, elsewhere);
+
+      expect([r.exitCode, r.stderr]).toEqual([0, ""]);
+      expect(manifests(stateDir)).toHaveLength(7);
+    }
+  });
+
+  test("an empty value in the environment falls through to the settings file", async () => {
+    const { release, stateDir, home, elsewhere } = scratchRelease("DECKTERM_BACKUP_KEEP=3\n");
+    await olderSets(stateDir, 7);
+
+    const r = runWrapper(release, stateDir, home, elsewhere, { DECKTERM_BACKUP_KEEP: "" });
+
+    expect([r.exitCode, r.stderr]).toEqual([0, ""]);
+    expect(manifests(stateDir)).toHaveLength(3);
+  });
 });

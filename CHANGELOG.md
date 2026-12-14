@@ -7,6 +7,10 @@ release candidate.
 
 ## [Unreleased]
 
+### Security
+
+- The backup command `scripts/backup-state.sh` no longer lets Bun load a `.env` from the folder it is started in. Such a file could lower the number of backup sets kept (`DECKTERM_BACKUP_KEEP`) and so make a hand-run delete older local backups. The command now reads that one number from its own release's settings file, as data, so a hand-run keeps the number set there from any folder. The environment (which the timer units set) still comes first, an empty value counts as not set, and a settings file that cannot be read means the default 7 and one line saying so. Apart from the empty value, the release driver's own backup is unchanged. With a release up to 1.0.0-rc.5, start a hand-run of the backup in the release's folder, as the guide shows.
+
 ## [1.0.0-rc.5] - 2026-12-14
 
 ### Added

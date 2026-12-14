@@ -27,7 +27,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 export interface RunBackupOptions {
   stateDir: string;
@@ -75,6 +75,8 @@ const AUDIT_ANCHOR_FILE_NAME = "audit-anchor.log";
 const BACKUP_LOCK_FILE_NAME = ".backup-owner.sqlite";
 
 const BACKUP_MANIFEST_RE = /^deckterm-(\d{8}T\d{6}Z)\.manifest\.json$/;
+const KEEP_NAME = "DECKTERM_BACKUP_KEEP";
+const DEFAULT_KEEP = 7;
 const SHA256_RE = /^[a-f0-9]{64}$/;
 
 function formatUtcTimestamp(now: Date): string {
@@ -404,8 +406,10 @@ export async function runBackup(
   opts: RunBackupOptions,
 ): Promise<RunBackupResult> {
   const stateDir = resolve(opts.stateDir);
-  const rawKeep = opts.keep ?? Number(process.env.DECKTERM_BACKUP_KEEP ?? "7");
-  const keep = Number.isFinite(rawKeep) ? Math.max(1, Math.floor(rawKeep)) : 7;
+  const fromEnv = keepValue(process.env[KEEP_NAME]);
+  const keep = normalizeKeep(
+    opts.keep ?? (fromEnv === undefined ? DEFAULT_KEEP : Number(fromEnv)),
+  );
   const now = opts.now ?? new Date();
   const backupId = formatUtcTimestamp(now);
 
@@ -533,15 +537,137 @@ export async function runBackup(
   }
 }
 
+/** One rule for the number of sets to keep, whatever it came from: a finite
+ *  number is rounded down and is at least 1; anything else is the default. */
+function normalizeKeep(raw: number): number {
+  return Number.isFinite(raw) ? Math.max(1, Math.floor(raw)) : DEFAULT_KEEP;
+}
+
+/** A value of DECKTERM_BACKUP_KEEP, or undefined when it is absent, empty or
+ *  only blanks: an administrator who blanks the line means the default, not
+ *  "keep one". The next source then applies. */
+function keepValue(raw: string | undefined): string | undefined {
+  return raw === undefined || raw.trim() === "" ? undefined : raw;
+}
+
+/**
+ * Reads one name, DECKTERM_BACKUP_KEEP, from a settings file, as data: the
+ * file is parsed with the settings-file parser and nothing of it enters the
+ * environment. value is undefined when the file does not name it; problem
+ * says in plain words why the file could not be used (it never holds a value
+ * from the file).
+ */
+export async function keepFromSettingsFile(
+  path: string,
+): Promise<{ value?: string; problem?: string }> {
+  let bytes: Buffer;
+  try {
+    bytes = readFileSync(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    return {
+      problem:
+        code === "ENOENT"
+          ? "there is no such file"
+          : code === "EACCES" || code === "EPERM"
+            ? "permission denied"
+            : code === "EISDIR"
+              ? "it is a folder"
+              : `it cannot be read (${code ?? "unknown error"})`,
+    };
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return { problem: "it is not UTF-8 text" };
+  }
+  // Loaded only here, so the release driver's trusted copies of this file
+  // (backup and restore tools copied without the rest of the release) still
+  // need nothing beside them for --verify and for restore.
+  let parse: (content: string) => { values: Record<string, string> };
+  try {
+    parse = (await import("../backend/env-file")).parseEnvFile;
+  } catch {
+    return {
+      problem: "the settings-file reader backend/env-file.ts is not beside this script",
+    };
+  }
+  const values = parse(text).values;
+  // A file that ends inside an unfinished quoted value or a continued line
+  // reads differently once anything follows; what it means is unclear.
+  const extended = parse(text + "\n#\n").values;
+  const names = new Set([...Object.keys(values), ...Object.keys(extended)]);
+  for (const name of names) {
+    if (values[name] !== extended[name]) {
+      return {
+        problem:
+          "it ends inside an unfinished quoted value or a continued line",
+      };
+    }
+  }
+  return { value: keepValue(Object.hasOwn(values, KEEP_NAME) ? values[KEEP_NAME] : undefined) };
+}
+
+/**
+ * The number of sets the command keeps. Precedence, first match wins:
+ * 1. the keep option of runBackup (for callers in code; the command itself
+ *    has no such option),
+ * 2. DECKTERM_BACKUP_KEEP in the environment (the timer units set it),
+ * 3. DECKTERM_BACKUP_KEEP in the settings file named with --settings-file
+ *    (the wrapper names its own release's file), read as data
+ *    (keepFromSettingsFile),
+ * 4. the default, 7.
+ * An empty or all-blank value counts as not set, so the next source applies.
+ * Without --settings-file no settings file is read: the tool never guesses
+ * where its release is (the release driver starts its own copy of this file
+ * directly, and passes its settings with --env-file). The wrapper starts Bun
+ * with --no-env-file, so a .env in the folder the command is started in plays
+ * no part. undefined leaves the choice to runBackup (the environment, then
+ * the default); every source goes through the same normalizeKeep.
+ */
+async function commandKeep(settingsFile: string | undefined): Promise<number | undefined> {
+  if (keepValue(process.env[KEEP_NAME]) !== undefined) return undefined;
+  if (settingsFile === undefined) return undefined;
+  const found = await keepFromSettingsFile(settingsFile);
+  if (found.problem) {
+    console.error(
+      `backup: the settings file ${settingsFile} could not be read for ${KEEP_NAME} (${found.problem}); keeping the default of ${DEFAULT_KEEP} backup sets`,
+    );
+    return undefined;
+  }
+  return found.value === undefined ? undefined : Number(found.value);
+}
+
 function usage(): never {
   console.error(
-    "Usage: bun scripts/backup-state.ts [--json] [--use-server-state-default] | --verify <manifest-path>",
+    "Usage: bun scripts/backup-state.ts [--settings-file <absolute path>] [--json] [--use-server-state-default] | [--settings-file <absolute path>] --verify <manifest-path>",
   );
   process.exit(2);
 }
 
+/** Takes --settings-file <absolute path> (at most once, anywhere) out of the
+ *  arguments; a missing value, a second one or a relative path is a usage
+ *  error. */
+function takeSettingsFile(argv: string[]): { args: string[]; settingsFile?: string } {
+  const args: string[] = [];
+  let settingsFile: string | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] !== "--settings-file") {
+      args.push(argv[i]!);
+      continue;
+    }
+    const value = argv[i + 1];
+    if (settingsFile !== undefined || value === undefined || !isAbsolute(value)) usage();
+    settingsFile = value;
+    i++;
+  }
+  return { args, settingsFile };
+}
+
 if (import.meta.main) {
-  const args = process.argv.slice(2);
+  // --settings-file is taken in both modes; --verify ignores it.
+  const { args, settingsFile } = takeSettingsFile(process.argv.slice(2));
   if (args[0] === "--verify") {
     if (args.length !== 2) usage();
     try {
@@ -581,7 +707,8 @@ if (import.meta.main) {
       console.error("DECKTERM_STATE_DIR must be set");
       process.exit(1);
     }
-    runBackup({ stateDir })
+    commandKeep(settingsFile)
+      .then((keep) => runBackup({ stateDir, keep }))
       .then((result) => {
         console.log(
           createFlags.has("--json")

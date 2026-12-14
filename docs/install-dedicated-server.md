@@ -465,7 +465,10 @@ A backup is a consistent copy of the state database, taken while the service
 runs, checked with SQLite's integrity check, and described by a manifest file
 (`deckterm-<time>.manifest.json`) with the size and SHA-256 of each file. Backups
 go into `backups/` in the state folder (mode 0700); the newest 7 are kept
-(`DECKTERM_BACKUP_KEEP`). Users' own home folders are not part of it.
+(`DECKTERM_BACKUP_KEEP`). The wrapper takes that number from its environment
+first (the shipped timer unit sets 7), then from the release's settings file,
+else 7; an empty value counts as not set, and a `.env` in the folder you start
+it in plays no part. Users' own home folders are not part of it.
 
 **Daily, automatically.** Install with `--with-backup`, or later copy
 `deploy/systemd/deckterm-backup.service` and `deckterm-backup.timer` unchanged to
