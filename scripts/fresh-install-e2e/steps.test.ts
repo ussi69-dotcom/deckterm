@@ -12,6 +12,10 @@ import { createTestClientCredential } from "../../backend/oidc-test-issuer";
 import * as S from "./steps";
 import { redirectedEntraUrl } from "./entra-redirect-preload";
 import { uncoveredTests } from "../check-test-census";
+import { brokerVersionDoctorCheck } from "../../backend/onboarding-doctor";
+import { notInvitedPageHtml } from "../../backend/services/oidc-routes";
+import { CHECKOUT_COPY_SENTENCE, INSTALLED_AFTER_ROOT_STEP, ISOLATION_ROOT_COPY, ROOT_OWNED_RELEASE_EXAMPLE } from "../install";
+import { ROOT_HELPER_PROGRAMS } from "../root-helper-check";
 import {
   GUIDE_INPUT_ENDED,
   GUIDE_PLAN_CHANGED,
@@ -891,4 +895,397 @@ describe("the guided pass", () => {
       rmSync(top, { recursive: true, force: true });
     }
   }, 120_000);
+});
+
+// The company install with per-user isolation (job fresh-install-isolation).
+describe("the company install with per-user isolation", () => {
+  const tenant = "5d0c9e3a-7b21-4f6e-9a8d-2c4b6e8f0a13";
+  const client = "b7e1a2c3-4d5f-4061-8a7b-9c0d1e2f3a4b";
+  const keyFile = HOME + "/" + S.SIGN_IN_FILES_FOLDER + "/" + S.SIGN_IN_KEY_FILE;
+  const certFile = HOME + "/" + S.SIGN_IN_FILES_FOLDER + "/" + S.SIGN_IN_CERT_FILE;
+  const isolationArgs = () => [...S.signinInstallerArgs({ origin: PUBLIC_ORIGIN, tenant, client, keyFile, certFile }), "--isolation"];
+  // The pass installs from git archive of the commit: package.json's version
+  // names the archive in the unpack line.
+  const checked = { companySignIn: { problems: [] }, packageVersion: "1.0.0-rc.3" } as Partial<InstallFacts>;
+  const guide = readFileSync(join(repoRoot, "docs", "install-dedicated-server.md"), "utf8");
+  const guideFlat = guide.replace(/\s+/g, " ");
+  const installSource = readFileSync(join(repoRoot, "scripts", "install.ts"), "utf8");
+  const rootScript = readFileSync(join(repoRoot, "scripts", "install-root.sh"), "utf8");
+  const brokerInstaller = readFileSync(join(repoRoot, "scripts", "broker", "install-broker.sh"), "utf8");
+
+  test("its steps U01 to U23 and the closing U99, each named once, inside its own job's 25 minutes", () => {
+    const ids = S.ISOLATION_PHASES.map((p) => p.id);
+    expect(ids).toEqual([...Array.from({ length: 23 }, (_, i) => "U" + String(i + 1).padStart(2, "0")), S.ISOLATION_CLOSING_STEP]);
+    expect(ids.at(-1)).toBe("U99");
+    expect(new Set(S.ISOLATION_PHASES.map((p) => p.title)).size).toBe(S.ISOLATION_PHASES.length);
+    for (const p of S.ISOLATION_PHASES) expect(p.expectedSeconds).toBeLessThanOrEqual(p.limitSeconds);
+    const limits = [PREFLIGHT, ...S.ISOLATION_PHASES].reduce((sum, p) => sum + p.limitSeconds, 0);
+    expect(limits + JOB_OVERHEAD_SECONDS).toBeLessThanOrEqual(S.ISOLATION_JOB_LIMIT_SECONDS);
+    expect(S.listIsolationSteps().at(-1)).toContain("fresh-install-isolation");
+    expect(S.listIsolationSteps().at(-1)).toContain("inside the job's 25 min");
+    expect(() => S.isolationPhase("U98")).toThrow();
+    // No other pass uses the letter U, and the isolation plan's I stays free.
+    const others = [...PHASES, ...S.SIGNIN_PHASES, ...S.RESTORE_PHASES, ...S.GUIDE_PHASES].map((p) => p.id);
+    expect(others.some((id) => id.startsWith("U") || id.startsWith("I"))).toBe(false);
+  });
+
+  test("the privileged isolation test defines every step once, in order, and is armed only by its own mark", () => {
+    const source = readFileSync(join(import.meta.dir, "isolation.e2e.test.ts"), "utf8");
+    expect([...source.matchAll(/^step\(\n?\s*"(U\d{2})"/gm)].map((m) => m[1])).toEqual(S.ISOLATION_PHASES.map((p) => p.id));
+    expect(source).toContain('process.env.FRESH_INSTALL_E2E === "isolation"');
+  });
+
+  test("a fifth CI job runs run.sh --isolation on its own machine, with the first job's runner, dependency and time limit", () => {
+    const ci = readFileSync(join(repoRoot, ".github", "workflows", "ci.yml"), "utf8");
+    const start = ci.indexOf("\n  fresh-install-isolation:\n");
+    expect(start).toBeGreaterThan(0);
+    const rest = ci.slice(start + 1);
+    const next = rest.slice(1).search(/\n {2}[a-z][\w-]*:\n/);
+    const job = next < 0 ? rest : rest.slice(0, next + 1);
+    expect(job).toContain("needs: unit");
+    expect(job).toContain("runs-on: ubuntu-24.04");
+    expect(job).toContain("timeout-minutes: " + S.ISOLATION_JOB_LIMIT_SECONDS / 60);
+    expect(job).toContain("run: bash scripts/fresh-install-e2e/run.sh --isolation");
+    expect(job).toContain("if: failure()");
+    // The root step installs tmux; the job must not do it for the installer.
+    expect(job).not.toContain("apt-get");
+  });
+
+  test("run.sh --isolation outside CI refuses as the other passes do; an extra argument gets the usage line", () => {
+    const env = { PATH: "/usr/bin:/bin", HOME: "/nonexistent", LANG: "C.UTF-8" };
+    const isolated = Bun.spawnSync(["bash", join(import.meta.dir, "run.sh"), "--isolation"], { env });
+    expect(isolated.exitCode).toBe(1);
+    expect(isolated.stderr.toString()).toContain("throwaway GitHub-hosted machine");
+    const bogus = Bun.spawnSync(["bash", join(import.meta.dir, "run.sh"), "--isolation", "--extra"], { env });
+    expect(bogus.exitCode).toBe(2);
+    expect(bogus.stderr.toString()).toContain("--isolation");
+  });
+
+  test("the installer's output is what the pass reads: the root step for isolation before it, the token command and the isolation line after", () => {
+    const before = freshFacts(checked);
+    const out = printed(planInstall(before, parseArgs(isolationArgs())), before);
+    expect(refusalLines(out).every((line) => NO_USER_MANAGER_YET.test(line))).toBe(true);
+    const rs = S.printedIsolationRootStep(out);
+    expect(rs.user).toBe(SERVICE_ACCOUNT);
+    expect(rs.folder).toBe(ROOT_OWNED_RELEASE_EXAMPLE);
+    expect(rs.runLine).toBe("sudo bash " + ROOT_OWNED_RELEASE_EXAMPLE + "/scripts/install-root.sh --user " + SERVICE_ACCOUNT + " --isolation");
+    expect([rs.folderLine, rs.cdLine, rs.checkLine]).toEqual([
+      "sudo install -d -o root -g root -m 0755 " + ROOT_OWNED_RELEASE_EXAMPLE,
+      "cd " + ROOT_OWNED_RELEASE_EXAMPLE,
+      "sudo sha256sum -c SHA256SUMS",
+    ]);
+    // The unpack line names the archive by package.json's version, as
+    // scripts/build-release.ts names it.
+    expect(rs.unpackLine).toBe("sudo tar -xzf deckterm-1.0.0-rc.3.tar.gz --strip-components=1");
+    expect(rs.unpackLine).toBe(S.unpackLine("1.0.0-rc.3"));
+    expect(rs.archive).toBe(S.releaseArchive("1.0.0-rc.3"));
+    expect(rs.archive).toBe("deckterm-1.0.0-rc.3.tar.gz");
+    // Without a readable package.json version the installer prints a
+    // placeholder, and the pass never runs such a line.
+    const unnamed = freshFacts({ ...checked, packageVersion: null });
+    const placeholder = printed(planInstall(unnamed, parseArgs(isolationArgs())), unnamed);
+    expect(placeholder).toContain("sudo tar -xzf deckterm-<version>.tar.gz --strip-components=1");
+    expect(() => S.printedIsolationRootStep(placeholder)).toThrow("line 4");
+    // The person's lines without --isolation are not offered here.
+    expect(() => printedRootStep(out)).toThrow();
+
+    const after = freshFacts({ ...afterRootStep, ...checked, brokerInstalled: true });
+    const plan = planInstall(after, parseArgs(isolationArgs()));
+    expect(plan.status).toBe("ready");
+    const done = printed(plan, after);
+    expect(done).toContain("installed and running with company sign-in");
+    expect(printedTokenCommand(done)).toBe(tokenCommand(layoutFor(HOME), HOME));
+    expect(S.isolationSwitchLine(done)).toEqual({
+      setting: "DECKTERM_OS_ISOLATION=1",
+      name: "DECKTERM_OS_ISOLATION",
+      value: "1",
+      settingsFile: "~/apps/deckterm/shared/.env",
+      restart: ["systemctl", "--user", "restart", "deckterm.service"],
+    });
+
+    // A published release (a VERSION file) gets download lines instead,
+    // which this pass never sees; the reader says so by name.
+    const published = freshFacts({ ...checked, publishedRelease: true });
+    expect(() => S.printedIsolationRootStep(printed(planInstall(published, parseArgs(isolationArgs())), published))).toThrow("published release");
+  });
+
+  test("a root-step line of any other shape is never run", () => {
+    const before = freshFacts(checked);
+    const out = printed(planInstall(before, parseArgs(isolationArgs())), before);
+    const swap = (from: string, to: string) => () => S.printedIsolationRootStep(out.replace(from, to));
+    expect(swap("--user " + SERVICE_ACCOUNT + " --isolation", "--user " + SERVICE_ACCOUNT + " --isolation; id")).toThrow("not the expected one");
+    expect(swap("cd " + ROOT_OWNED_RELEASE_EXAMPLE, "cd /tmp")).toThrow("line 2");
+    expect(swap("sudo sha256sum -c SHA256SUMS", "sudo true")).toThrow("line 3");
+    expect(swap(S.ISOLATION_RUN_LEAD, "Run:")).toThrow(S.ISOLATION_RUN_LEAD);
+    expect(() => S.printedIsolationRootStep("DeckTerm installer: refused")).toThrow("no root step for isolation");
+    expect(swap("--strip-components=1", "--strip-components=1; id")).toThrow("line 4");
+    expect(swap("deckterm-1.0.0-rc.3.tar.gz", "../x.tar.gz")).toThrow("line 4");
+    expect(() => S.unpackLine("1.0; id")).toThrow();
+    expect(() => S.releaseArchive("../1.0")).toThrow();
+    expect(() => S.isolationSwitchLine("DeckTerm is installed")).toThrow("Per-user isolation");
+  });
+
+  test("the sentences the pass reads are the installer's and the root scripts' own, word for word", () => {
+    expect(S.ISOLATION_ROOT_COPY_NOTE).toBe(ISOLATION_ROOT_COPY);
+    expect(S.ISOLATION_CHECKOUT_LEAD).toBe(CHECKOUT_COPY_SENTENCE);
+    expect(S.ROOT_COPY_FOLDER).toBe(ROOT_OWNED_RELEASE_EXAMPLE);
+    expect(installSource).toContain(JSON.stringify(S.ISOLATION_RUN_LEAD));
+    expect(rootScript).toContain('echo "Installing the launch broker for per-user isolation."');
+    expect(rootScript).toContain('echo "Root step done for $account.');
+    expect(brokerInstaller).toContain('LIB_DIR="/usr/local/lib/deckterm"');
+    expect(brokerInstaller).toContain('"$LIB_DIR/deckterm-broker" check');
+    expect(S.ROOT_HELPER).toBe("/usr/local/lib/deckterm/deckterm-broker");
+    expect(brokerInstaller).toContain("getent group " + S.PERSON_GROUP);
+  });
+
+  test("the commands the pass takes from the guide are the guide's own", () => {
+    const tick = String.fromCharCode(96);
+    for (const line of [
+      S.GUIDE_HELPER_CHECK,
+      S.GUIDE_CLI_DOCTOR,
+      "sudo install -d -o root -g root -m 0755 " + S.ROOT_COPY_FOLDER,
+      "sudo sha256sum -c SHA256SUMS",
+      "sudo bash " + S.ROOT_COPY_FOLDER + "/scripts/install-root.sh --user <service account> --isolation",
+      "sudo chmod 0700 /home/<account>",
+      "sudo useradd --create-home --shell /bin/bash deckterm",
+      tick + S.PERSON_GROUP + tick,
+    ]) {
+      expect([line, guide.includes(line)]).toEqual([line, true]);
+    }
+    const step4 = "Add " + tick + "DECKTERM_OS_ISOLATION=1" + tick + " to " + tick + "~/apps/deckterm/shared/.env" + tick + " and run " + tick + "systemctl --user restart deckterm.service" + tick;
+    expect(guideFlat).toContain(step4);
+    // The colleague's account: the guide's useradd, the group, the closed home.
+    expect(S.colleagueAccountCommands("dtcolleague1")).toEqual([
+      ["sudo", "-n", "useradd", "--create-home", "--shell", "/bin/bash", "dtcolleague1"],
+      ["sudo", "-n", "usermod", "-aG", "deckterm-users", "dtcolleague1"],
+      ["sudo", "-n", "chmod", "0700", "/home/dtcolleague1"],
+    ]);
+    expect(() => S.colleagueAccountCommands("root")).toThrow();
+    expect(() => S.colleagueAccountCommands("x; id")).toThrow();
+    for (const name of S.COLLEAGUE_ACCOUNTS) expect(name.length).toBeLessThanOrEqual(32);
+  });
+
+  test("the doctor's line for a fitting root helper is read; a helper whose files differ is not taken for one", () => {
+    const fits = brokerVersionDoctorCheck(true, { report: { protocol: 4 }, required: 4, compatibility: { decision: "start" } } as never);
+    expect(fits?.id).toBe(S.BROKER_DOCTOR_ID);
+    expect(fits?.status).toBe("ok");
+    expect(S.BROKER_FITS.test(fits!.message)).toBe(true);
+    const differs = brokerVersionDoctorCheck(true, { report: { protocol: 4 }, required: 4, compatibility: { decision: "start_warn", reason: "files_differ", differing: ["deckterm-broker"] } } as never);
+    expect(S.BROKER_FITS.test(differs!.message)).toBe(false);
+    const unchecked = brokerVersionDoctorCheck(true, null);
+    expect(S.BROKER_FITS.test(unchecked!.message)).toBe(false);
+    // The one failed line the pass expects, without the reverse proxy of 8.5.
+    const setupDoctor = readFileSync(join(repoRoot, "backend", "onboarding-doctor.ts"), "utf8");
+    const cliDoctor = readFileSync(join(repoRoot, "scripts", "doctor.ts"), "utf8");
+    expect(setupDoctor).toContain('"' + S.NO_PROXY_DOCTOR_FAILURE + '"');
+    expect(cliDoctor).toContain("but " + S.NO_PROXY_DOCTOR_FAILURE + '"');
+  });
+
+  test("the not-invited page shows the object ID the pass reads back", () => {
+    const oid = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+    const page = notInvitedPageHtml({ displayName: "Fresh Install Colleague 1", objectId: oid });
+    expect(page).toContain(S.NOT_INVITED_TITLE);
+    expect(S.objectIdOnPage(page)).toBe(oid);
+    expect(S.objectIdOnPage("<p>nothing here</p>")).toBeNull();
+  });
+
+  test("who runs a shell is read from its answer, never from the typed line", () => {
+    const probe = S.identityProbe("whoa");
+    expect(probe.pattern.test(probe.command)).toBe(false);
+    const answer = "\x1b[32m" + probe.command + "\r\ndt-whoa-42 pid=4242 uid=1003 user=dtcolleague1\r\n";
+    expect(S.readIdentity(answer, "whoa")).toEqual({ pid: 4242, uid: 1003, user: "dtcolleague1" });
+    expect(S.readIdentity(probe.command, "whoa")).toBeNull();
+    expect(() => S.identityProbe("Bad Tag")).toThrow();
+  });
+
+  test("the folders install-root.sh walks, and the secret values looked for by name", () => {
+    expect(S.foldersOnTheWay("/usr/local/src/deckterm/scripts/broker")).toEqual([
+      "/usr/local/src/deckterm/scripts/broker",
+      "/usr/local/src/deckterm/scripts",
+      "/usr/local/src/deckterm",
+      "/usr/local/src",
+      "/usr/local",
+      "/usr",
+      "/",
+    ]);
+    expect(() => S.foldersOnTheWay("relative")).toThrow();
+    const cookie = "abcdefghijklmnopqrstuvwxyz012345";
+    expect(S.valueTraces("x " + cookie + " y", [["session cookie 1", cookie]])).toEqual(["session cookie 1"]);
+    expect(S.valueTraces("nothing", [["session cookie 1", cookie]])).toEqual([]);
+    expect(() => S.valueTraces("x", [["short", "abc"]])).toThrow();
+    expect(S.redactValues("a " + cookie + " b", [cookie], "[session cookie]")).toBe("a [session cookie] b");
+  });
+});
+
+// Round 2: the first upgrade of the company's server (U18 to U23).
+describe("the first upgrade of the company install (rounds 2 and 3)", () => {
+  const upgradeSource = readFileSync(join(repoRoot, "scripts", "upgrade.sh"), "utf8");
+  const rollbackSource = readFileSync(join(repoRoot, "scripts", "rollback.sh"), "utf8");
+  const installSource = readFileSync(join(repoRoot, "scripts", "install.ts"), "utf8");
+  const guide = readFileSync(join(repoRoot, "docs", "install-dedicated-server.md"), "utf8");
+  const checked = { companySignIn: { problems: [] } } as Partial<InstallFacts>;
+  type Running = NonNullable<NonNullable<InstallFacts["helper"]>["running"]>;
+  const installed = (running: Running) =>
+    freshFacts(
+      { ...afterRootStep, ...checked, settings: { DECKTERM_OS_ISOLATION: "1" }, helper: { source: { state: "fits" }, running } },
+      { installRecord: true, settingsFile: true, currentLink: true, unitFile: true },
+    );
+  const differs = { state: "differs" as const, differing: [S.STAND_IN_PROGRAM] };
+
+  test("the stand-in next release: a newer version, and one comment line in one program of the root helper", () => {
+    const pkgText = readFileSync(join(repoRoot, "package.json"), "utf8");
+    const current = (JSON.parse(pkgText) as { version: string }).version;
+    const next = S.nextVersion(current);
+    expect(Bun.semver.order(next, current)).toBe(1);
+    expect(S.nextVersion("1.0.0-rc.3")).toBe("1.0.1");
+    expect(S.nextVersion("2.4.9")).toBe("2.4.10");
+    expect(() => S.nextVersion("main")).toThrow();
+    const changed = S.standInPackageJson(pkgText, next);
+    const before = JSON.parse(pkgText) as Record<string, unknown>;
+    const after = JSON.parse(changed) as Record<string, unknown>;
+    expect(after.version).toBe(next);
+    expect({ ...after, version: before.version } as Record<string, unknown>).toEqual(before);
+    expect(changed.split("\n").filter((line, i) => line !== pkgText.split("\n")[i]).length).toBe(1);
+    expect(ROOT_HELPER_PROGRAMS).toContain(S.STAND_IN_PROGRAM);
+    const program = readFileSync(join(repoRoot, "scripts", "broker", S.STAND_IN_PROGRAM), "utf8");
+    const edited = S.standInProgramText(program);
+    expect(edited.startsWith(program)).toBe(true);
+    expect(edited.slice(program.length)).toBe((program.endsWith("\n") ? "" : "\n") + S.STAND_IN_COMMENT + "\n");
+    expect(S.STAND_IN_COMMENT.startsWith("# ")).toBe(true);
+    expect(() => S.standInProgramText(edited)).toThrow();
+  });
+
+  test("upgrade.sh's and rollback.sh's sentences are built from the scripts' own words", () => {
+    expect(upgradeSource).toContain(S.doneLine("$version"));
+    // After the upgrade: the plain order naming the older kept release, the
+    // restart after the root step, then the installer command, in that order.
+    const order = S.helperOlderLines("$helper_release", "$version", "$helper_names");
+    // In the script a double quote inside the sentence is written \".
+    const at = order.map((sentence) => upgradeSource.indexOf(sentence.replaceAll('"', '\\"')));
+    expect(at.every((i) => i > 0)).toBe(true);
+    expect(at.every((i) => i > upgradeSource.indexOf(S.doneLine("$version")))).toBe(true);
+    expect([...at].sort((x, y) => x - y)).toEqual(at);
+    const restartAt = upgradeSource.indexOf(S.upgradeRestartLine("$unit"));
+    expect(restartAt).toBeGreaterThan(at[2]!);
+    expect(upgradeSource.indexOf(S.installerPointerLine("$current_link/scripts/install.sh"))).toBeGreaterThan(restartAt);
+    // The words the pass must NOT see after this upgrade are real ones.
+    expect(upgradeSource).toContain('say "' + S.HELPER_MAY_BE_LEFT + ":");
+    for (const source of [upgradeSource, rollbackSource, installSource]) expect(source).toContain(S.HELPER_CONDITION);
+    expect(upgradeSource).toContain(S.helperFitsLine("$version"));
+    expect(upgradeSource).toContain('say "' + S.HELPER_CHECKED_LEAD + "$helper_release's copy, newer than release $version's");
+    expect(upgradeSource).toContain(S.HELPER_NOT_CHECKED_LEAD + "$version");
+    // After the rollback: the "newer" sentence, nothing needed.
+    expect(rollbackSource).toContain(S.doneLine("$target_release"));
+    expect(rollbackSource).toContain('say "' + S.rollbackNewerLine("$helper_release", "$target_release", "$helper_names") + '"');
+    expect(rollbackSource).toContain("run the root step again");
+    // The guide's commands the round runs.
+    expect(guide).toContain("bash ~/apps/deckterm/current/scripts/upgrade.sh --archive <folder>/deckterm-<version>.tar.gz --sums <folder>/SHA256SUMS");
+    expect(guide).toContain("bash ~/apps/deckterm/current/scripts/rollback.sh             # back to the previous release");
+  });
+
+  test("the restart command is read from the upgrade's and the installer's lines, and nothing else is run", () => {
+    const argv = ["systemctl", "--user", "restart", "deckterm.service"];
+    const fromUpgrade = S.upgradeRestart("Done: ...\n" + S.upgradeRestartLine("deckterm.service") + "\n");
+    expect(fromUpgrade).toEqual({ line: "systemctl --user restart deckterm.service", argv });
+    expect(() => S.upgradeRestart(S.upgradeRestartLine("deckterm.service; id"))).toThrow("restart DeckTerm");
+    expect(() => S.upgradeRestart("Done.")).toThrow("restart DeckTerm");
+    // The installer's last line is install.ts's own sentence, word for word.
+    expect(S.installedRestartLine("deckterm.service")).toBe(INSTALLED_AFTER_ROOT_STEP);
+    expect(S.installedRestart(INSTALLED_AFTER_ROOT_STEP)).toEqual(fromUpgrade);
+    expect(() => S.installedRestart(INSTALLED_AFTER_ROOT_STEP.replace("deckterm.service;", "deckterm.service x;"))).toThrow("restart DeckTerm");
+  });
+
+  test("the installer command the upgrade points to is read from its line, and nothing else is run", () => {
+    const path = "/home/" + SERVICE_ACCOUNT + "/apps/deckterm/current/scripts/install.sh";
+    const read = S.installerPointer("Done: ...\n" + S.installerPointerLine(path) + "\n");
+    expect(read).toEqual({ line: "bash " + path + " --isolation", argv: ["bash", path, "--isolation"] });
+    expect(() => S.installerPointer(S.installerPointerLine(path) + "; id")).toThrow();
+    expect(() => S.installerPointer(S.installerPointerLine("scripts/install.sh"))).toThrow();
+    expect(() => S.installerPointer("Done.")).toThrow("names the installer command");
+  });
+
+  test("the installer on an installed server: an older kept release's helper gets the plain order, the root step of the running published release and the restart", () => {
+    const older = { ...differs, kept: { release: "1.0.0-rc.3", relation: "older" as const } };
+    const facts = installed({ state: older, releaseId: "1.0.1", published: true });
+    const plan = planInstall(facts, parseArgs(["--isolation"]));
+    expect(plan.status).toBe("root-step-needed");
+    const out = printed(plan, facts);
+    const lines = S.outputLines(out);
+    const why = S.installedOlder("1.0.0-rc.3", "1.0.1", S.STAND_IN_PROGRAM);
+    expect(lines[0]!.startsWith(S.installedLead(SERVICE_ACCOUNT))).toBe(true);
+    expect(lines[0]!.endsWith(", and " + why + ".")).toBe(true);
+    expect(lines[1]).toBe(S.INSTALLED_LEFT_LINE);
+    expect(lines[2]).toBe(S.ROOT_STEP_AGAIN_HEADING);
+    expect(lines.slice(3, lines.indexOf("It does exactly this, and nothing else:"))).toEqual(["  - " + why]);
+    expect(out).not.toContain(S.HELPER_CONDITION);
+    expect(lines.filter(Boolean).at(-1)).toBe(S.installedRestartLine("deckterm.service"));
+    expect(S.installedRestart(out).argv).toEqual(["systemctl", "--user", "restart", "deckterm.service"]);
+    const rs = S.printedPublishedIsolationRootStep(out);
+    expect(rs.version).toBe("1.0.1");
+    expect(rs.user).toBe(SERVICE_ACCOUNT);
+    expect(rs.unpackLine).toBe("sudo tar -xzf deckterm-1.0.1.tar.gz --strip-components=1");
+    expect(rs.downloadLines[0].endsWith("/releases/download/v1.0.1/deckterm-1.0.1.tar.gz")).toBe(true);
+    expect(rs.downloadLines[1].endsWith("/releases/download/v1.0.1/SHA256SUMS")).toBe(true);
+    // The sentence under the downloads covers a release not published on GitHub.
+    expect(installSource).toContain(JSON.stringify(S.OFFLINE_COPY_SENTENCE));
+    expect(S.OFFLINE_COPY_SENTENCE).toContain("or for a release that is not published on GitHub");
+    // Any other shape of a line is never run.
+    expect(() => S.printedPublishedIsolationRootStep(out.replace("/v1.0.1/SHA256SUMS", "/v1.0.2/SHA256SUMS"))).toThrow("line 4");
+    expect(() => S.printedPublishedIsolationRootStep(out.replace("--strip-components=1", "--strip-components=1; id"))).toThrow("line 6");
+    expect(() => S.printedPublishedIsolationRootStep(out.replace(S.OFFLINE_COPY_SENTENCE, "(copy them)"))).toThrow("not published on GitHub");
+    // A running release that is not a published one gets the other lines.
+    const checkoutFacts = installed({ state: older, releaseId: "1.0.1", published: false });
+    expect(() => S.printedPublishedIsolationRootStep(printed(planInstall(checkoutFacts, parseArgs(["--isolation"])), checkoutFacts))).toThrow("not a published one");
+    // A helper that is no kept release's copy gets the condition the pass
+    // must not see in its story.
+    const unknown = installed({ state: differs, releaseId: "1.0.1", published: true });
+    const cautious = printed(planInstall(unknown, parseArgs(["--isolation"])), unknown);
+    expect(cautious).toContain(S.HELPER_CONDITION);
+    expect(S.outputLines(cautious)).not.toContain(S.ROOT_STEP_AGAIN_HEADING);
+    // Once the helper fits: the usual Nothing to do.
+    const fits = installed({ state: { state: "fits" }, releaseId: "1.0.1", published: true });
+    const done = planInstall(fits, parseArgs(["--isolation"]));
+    expect(done.status).toBe("nothing-to-do");
+    expect(printed(done, fits).startsWith(S.NOTHING_TO_DO_LEAD)).toBe(true);
+  });
+
+  test("the installer after the rollback: a newer kept release's helper gets Nothing to do with one added line", () => {
+    const newer = { ...differs, kept: { release: "1.0.1", relation: "newer" as const } };
+    const facts = installed({ state: newer, releaseId: "1.0.0-rc.3", published: false });
+    const plan = planInstall(facts, parseArgs(["--isolation"]));
+    expect(plan.status).toBe("nothing-to-do");
+    const lines = S.outputLines(printed(plan, facts));
+    expect(lines[0]!.startsWith(S.NOTHING_TO_DO_LEAD)).toBe(true);
+    expect(lines[1]).toBe(S.installedNewerLine("1.0.1", "1.0.0-rc.3", S.STAND_IN_PROGRAM));
+    const usual = S.outputLines(printed(planInstall(installed({ state: { state: "fits" }, releaseId: "1.0.0-rc.3", published: false }), parseArgs(["--isolation"])), facts));
+    expect(lines.filter((l) => l !== lines[1])).toEqual(usual);
+    expect(lines.some((l) => l.startsWith("The root step"))).toBe(false);
+  });
+
+  test("the doctor's warning for a helper whose files differ names the programs; a fitting helper's line is not taken for it", () => {
+    const one = brokerVersionDoctorCheck(true, { report: { protocol: 3 }, required: 3, compatibility: { decision: "start_warn", reason: "files_differ", differing: [S.STAND_IN_PROGRAM] } } as never);
+    expect(one?.status).toBe("warning");
+    expect(S.brokerDiffers(one!.message)).toEqual([S.STAND_IN_PROGRAM]);
+    const two = brokerVersionDoctorCheck(true, { report: { protocol: 3 }, required: 3, compatibility: { decision: "start_warn", reason: "files_differ", differing: ["deckterm-broker", S.STAND_IN_PROGRAM] } } as never);
+    expect(S.brokerDiffers(two!.message)).toEqual(["deckterm-broker", S.STAND_IN_PROGRAM]);
+    const fits = brokerVersionDoctorCheck(true, { report: { protocol: 3 }, required: 3, compatibility: { decision: "start" } } as never);
+    expect(S.brokerDiffers(fits!.message)).toBeNull();
+  });
+
+  test("what is left in the root-owned folder is read against the new archive's paths", () => {
+    const listing = "deckterm-1.0.1/\ndeckterm-1.0.1/scripts/\ndeckterm-1.0.1/scripts/install-root.sh\ndeckterm-1.0.1/VERSION\n";
+    expect([...S.archivePaths(listing)].sort()).toEqual(["VERSION", "scripts", "scripts/install-root.sh"]);
+    expect(S.outputLines("a\r\n\x1b[1mb\x1b[0m  \n")).toEqual(["a", "b", ""]);
+  });
+
+  test("the privileged test restarts after the root step with the printed command, and U06's is its one workaround left", () => {
+    const source = readFileSync(join(import.meta.dir, "isolation.e2e.test.ts"), "utf8");
+    expect(source.split("WORKAROUND, see report finding").length).toBe(2);
+    expect(source).toContain("WORKAROUND, see report finding 2");
+    const u22 = source.slice(source.indexOf('step("U22"'), source.indexOf('step("U23"'));
+    expect(u22).toContain("await as(restart.argv");
+    expect(u22).not.toContain("WORKAROUND");
+    expect(u22.indexOf('"isolation-doctor-before-restart.txt"')).toBeLessThan(u22.indexOf("await as(restart.argv"));
+    expect(u22.indexOf("await as(restart.argv")).toBeLessThan(u22.indexOf('"isolation-doctor-after-restart.txt"'));
+  });
 });

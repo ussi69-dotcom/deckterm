@@ -23,10 +23,11 @@ import { constants } from "node:fs";
 import { lstat, open, readFile, rename, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { validInstallRecord, type InstallRecord } from "./install";
+import { RELEASE_ID_PATTERN, isOlderVersion } from "./release-version";
 
-const RELEASE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-/** semver.org 2.0.0, without build metadata (a "+" is not a release id character). */
-const SEMVER_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/;
+// The order of releases lives in scripts/release-version.ts, shared with
+// scripts/root-helper-check.ts; it is exported here too, as before.
+export { isOlderVersion };
 
 export class RecordError extends Error {}
 
@@ -76,12 +77,6 @@ export async function setRecordVersion(path: string, version: string): Promise<v
     await rm(temp, { force: true });
     throw error;
   }
-}
-
-/** True when both are Semantic Versions and a is older than b. */
-export function isOlderVersion(a: string, b: string): boolean {
-  if (!SEMVER_PATTERN.test(a) || !SEMVER_PATTERN.test(b)) return false;
-  return Bun.semver.order(a, b) < 0;
 }
 
 async function main(argv: string[]): Promise<number> {

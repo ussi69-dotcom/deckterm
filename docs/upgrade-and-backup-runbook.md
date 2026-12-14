@@ -405,6 +405,35 @@ ends with `Nothing was installed: the incoming and releases folders and the curr
 `Next:` line. The unpacked copy in `incoming` is removed when the command ends, whatever the outcome; the driver
 keeps its own copy in `releases/<version>`.
 
+When the release driver stops, the command ends with `upgrade: the release driver stopped (exit N); release
+<version> is not running.`, the `current` link as it is, and a line on where the reason is: the driver's lines
+above, and, when the new release did not start or did not answer after the switch, the service's own log
+(`journalctl --user -u deckterm.service -n 200 --no-pager`), which those lines do not hold.
+
+With per-user isolation, when the root helper's settings file (`/etc/deckterm/broker.json`) names this account,
+the command compares the installed helper with the new release's copy (`scripts/broker`, read as data only) through
+the running release's `scripts/root-helper-check.ts`, and says:
+
+- when the helper differs, which kept release's copy it is: the comparison also looks at the copy of every release
+  kept in `~/apps/deckterm/releases` (all three programs equal) and orders it by Semantic Version against the release
+  asked about;
+- after a success: `Checked: ... is release <version>'s copy.` when it fits; a `Checked:` line that it is a newer kept
+  release's copy and still serves the new release (nothing to do); after the `Done` lines, `One more step is left for
+  an administrator: ... is release <older>'s copy, older than release <version>'s (<names>).` with the root step from a
+  root-owned copy of the new release (`docs/install-dedicated-server.md`, section 7, "After every upgrade"); for the
+  copy of no kept release, `One more step may be left ...` with a condition an administrator decides by a fact (a
+  newer release's root helper installed before upgrading to it, the safe order, needs nothing); and, whenever a root
+  step is named, the restart afterwards (`systemctl --user restart deckterm.service`), because DeckTerm reads the root
+  helper when it starts. The exit status stays 0;
+- when the driver stops and the helper differs from the incoming copy: an older kept release's copy gets the safe
+  order (the root step from a root-owned copy of that release first, then `upgrade.sh` again); a newer one's copy is
+  not the reason; the copy of no kept release gets the condition, then the safe order;
+- `Not checked: ...` with the reason when the comparison cannot run (also when the release's own copy of the
+  helper cannot be read); it never changes the outcome or the exit status.
+
+Neither the comparison nor these lines run the root step or `sudo`. On a server without a root helper, or with one
+that serves another account, the command prints what it printed before.
+
 `upgrade.sh` refuses a version that is already installed (running or not) and a version older than the running
 one: going back is what `rollback.sh` is for.
 
@@ -436,4 +465,9 @@ database (its schema contract, section 2), switches `current`, restarts the serv
 answers, and switches back by itself when it does not. On success the command ends with `Done: DeckTerm <release> is
 running (current -> releases/<release>).` and updates `version` in `install.json`. The database is not restored:
 a rollback changes the program, not the data. The driver keeps the five newest releases, so a rollback can reach
-only those.
+only those. A rollback does not change the root helper either: when its settings file names this account and it
+differs from the copy of the release now running, the command says after `Done` which kept release's copy it is: a newer
+one's (the usual case) still serves this release and needs no action, although the Setup doctor reports files that
+differ; an older one's needs the root step again and then a restart of DeckTerm; the copy of no kept release gets the
+upgrade's condition; a comparison that cannot run says `Not checked:` and why. When the rollback does not finish it adds, before `Next:`, the same "Where the reason is" line as the upgrade, with
+`journalctl --user -u deckterm.service -n 200 --no-pager` for a release that did not start or did not answer.

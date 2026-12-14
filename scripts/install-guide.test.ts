@@ -919,3 +919,45 @@ describe("guided mode: the account's own systemd does not answer yet", () => {
     nothingRun(p);
   }, SLOW);
 });
+
+// The root helper on an installed server (brief helper-fresh): the guide goes
+// through the same plan, so on a server whose install uses per-user isolation
+// and whose root helper differs from the running release's copy it says what
+// is left, prints the root step for isolation and asks nothing.
+describe("the guide on an installed server whose root helper differs", () => {
+  test("says DeckTerm is installed, prints the root step for isolation of the running release, asks nothing, exit 1", async () => {
+    const p = await sandbox();
+    expect(await runInstaller(WAYS.tunnel.argv(p), deps(p, [] as string[]))).toBe(0);
+    const layout = layoutFor(p.home);
+    const releaseId = readdirSync(layout.releasesDir)[0]!;
+    const running = join(layout.releasesDir, releaseId, "scripts", "broker");
+    const helperDir = join(p.root, "helper-lib");
+    mkdirSync(running, { recursive: true });
+    mkdirSync(helperDir, { mode: 0o755 });
+    // The running release names itself (its package.json agrees with its folder).
+    writeFileSync(join(layout.releasesDir, releaseId, "package.json"), JSON.stringify({ version: releaseId }));
+    for (const name of ["deckterm-broker", "deckterm-capture", "deckterm-fs-helper"]) {
+      writeFileSync(join(running, name), "# " + name + " of the running release\n");
+      writeFileSync(join(helperDir, name), "# " + name + (name === "deckterm-broker" ? " of another release" : " of the running release") + "\n");
+      chmodSync(join(helperDir, name), 0o755);
+    }
+    writeFileSync(layout.settingsFile, readFileSync(layout.settingsFile, "utf8") + "DECKTERM_OS_ISOLATION=1\n");
+    const run = await guide(p, ["1"], { helperDir, helperSettingsFile: join(p.root, "no-helper-settings.json"), helperOwnerUid: process.getuid!() });
+    expect(run.code).toBe(1);
+    expect(run.prompts).toEqual([]);
+    expect(run.runCalls).toEqual([]);
+    expect(run.shown.slice(0, 4)).toEqual([
+      "DeckTerm is already installed for " + USER + " (~/apps/deckterm/shared/install.json); nothing was changed. This install uses per-user isolation (DECKTERM_OS_ISOLATION in ~/apps/deckterm/shared/.env), and the root helper installed on this server differs from the copy in the running release " +
+        releaseId + " (deckterm-broker) and is no kept release's copy.",
+      "If a newer release's root helper was installed on this server before upgrading to that release (the safe order of docs/install-dedicated-server.md, section 7), nothing is needed. Otherwise (the usual case) run the root step below. DeckTerm's own check reports the same difference in the Setup panel's doctor and in its log.",
+      "The root step, when it is needed (see above), runs once, as root. What it would fix:",
+      "  - the root helper installed on this server differs from the copy in the running release " + releaseId + " (deckterm-broker) and is no kept release's copy",
+    ]);
+    expect(run.shown).toContain("  sudo bash /usr/local/src/deckterm/scripts/install-root.sh --user " + USER + " --isolation");
+    expect(run.shown.slice(-2)).toEqual([
+      "(from that root-owned copy; the installer cannot run this step itself, because only a person can make the copy).",
+      'After it has run, restart DeckTerm as this account (systemctl --user restart deckterm.service; people\'s terminals stay), because DeckTerm reads the root helper when it starts. Then this command says "Nothing to do" again.',
+    ]);
+    expect(readLog(p, "sudo.log")).toBe("");
+  }, SLOW);
+});
