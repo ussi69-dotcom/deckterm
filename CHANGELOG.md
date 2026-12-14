@@ -7,6 +7,8 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.4] - 2026-12-14
+
 ### Added
 
 - With per-user isolation, the commands an administrator runs now say when the root helper installed on the server is not the release's copy, and which kept release it is. At the end of an upgrade `upgrade.sh` prints "Checked" when it fits, one plain next step (the root step again, then a restart) when it is an older release's copy, and that nothing is needed when it is a newer one's; `rollback.sh` says the same after a rollback; running the installer again on such a server prints the root step for the running release instead of "Nothing to do". None of them runs the root step or `sudo`. `upgrade.sh` and `rollback.sh` are run from the release that is running, so the upgrade to this release does not print these lines yet: after it, run the installer again to see whether a root step is left.
