@@ -17,6 +17,15 @@ release candidate.
 - The doctor no longer lists the Cloudflare Access values as missing on a server reached through a tunnel or company sign-in.
 - A rollback now ends with "Verified: DeckTerm is back on release ...", on every server.
 - A command the installer suggests (`chmod`, `chown`, `rm`) now quotes a path that holds a space or shell characters, so it can be copied as it is.
+- The guided install says before the first question when something no answer can change stops the install, such as a release another account could change, and stops there; before, the reason came up at the backup question or after every question. Something only the daily backup brings is shown at the backup question.
+- A run of the installer that installs nothing writes nothing in the home folder: it starts Bun without its transpiler cache.
+- With company sign-in the guided install names a key or certificate file that does not exist yet by its question, says where the pair is made, and no longer counts that as one of the three tries.
+- With per-user isolation the installer prints the commands that make the root-owned copy of the release, as section 7 of the install guide now does, and the question says that the install happens after that root step.
+- The guided install's port question names its range and asks for a port when none is free; the command it prints starts in the release folder; after the yes the plan is printed again only when the machine changed, and then the guide asks once more before it installs.
+- The message about a missing Bun says that Bun's install script needs `unzip`.
+- With per-user isolation, a terminal opened in a folder below a person's private home starts in that folder; before, it started in the service account's home or failed with a server error.
+- With per-user isolation, a terminal whose start folder was removed can be attached to and ended again, and a person's tmux server no longer keeps the folder of their first terminal (with tmux 3.8 a removed folder made every later terminal of that person start in it). An isolated install gets the second part after the root step is run again from this release.
+- With per-user isolation, opening a terminal in a folder that no longer exists, or that the person's account cannot enter, is refused with one plain sentence instead of a server error.
 - A new terminal no longer starts in a removed release folder, with `getcwd` errors, on a server that was updated while its tmux server kept running: each new terminal changes into its own folder itself, and DeckTerm's tmux commands and log writers start from `/`. A folder whose name ends in a semicolon, or that is reached through a link, works too.
 - Setup now checks and applies the profile the server runs. Before, a freshly opened Setup judged the server by the first profile in its list, so a healthy server could read "needs changes".
 
