@@ -106,9 +106,17 @@ chmod 0600 /var/log/deckterm-broker.log
 chattr +a /var/log/deckterm-broker.log 2>/dev/null || true
 
 # 6. sudoers drop-in — the service account only, absolute path, no wildcards.
+# !pam_session, bound to the helper's path only: sudo still writes its own
+# COMMAND= line for every call (the record of who ran what as root), but no
+# PAM session is opened, so the two pam_unix(sudo:session) lines per call stay
+# out of the journal. man sudoers (1.9.15): a per-command Defaults entry
+# ('Defaults!cmnd') may not include arguments, so it covers every call; "If
+# PAM session support is disabled, resource limits may not be updated for the
+# command being run": the helper sets the limits it needs itself (systemd
+# scope properties and setrlimit), not through pam_limits.
 SUDOERS="/etc/sudoers.d/deckterm-broker"
 cat > "$SUDOERS.tmp" <<EOF
-Defaults!$LIB_DIR/deckterm-broker env_reset
+Defaults!$LIB_DIR/deckterm-broker env_reset, !pam_session
 $SERVICE_USER ALL=(root) NOPASSWD: $LIB_DIR/deckterm-broker
 EOF
 chmod 0440 "$SUDOERS.tmp"

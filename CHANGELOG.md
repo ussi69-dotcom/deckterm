@@ -7,6 +7,15 @@ release candidate.
 
 ## [Unreleased]
 
+### Added
+
+- `bash ~/apps/deckterm/current/scripts/isolation-on.sh` switches per-user isolation on once the first owner exists, instead of a hand edit of the settings file. It first runs the checks DeckTerm runs when it starts with isolation on (an owner, nothing waiting for review, no no-new-privileges on the unit, the start-up check of the settings, the root helper installed for this account, the running release's copy, answering in the protocol this release needs) and writes nothing when one fails; otherwise it writes the one line through the path the Setup panel uses, keeps the file's mode, restarts nothing, and prints what the restart does to the terminals open now (those opened under the service account; a program that detached itself keeps running), then the restart and what comes next. Where it cannot see a setting DeckTerm starts with, it refuses instead: a unit that does not read the settings file, reads another one or removes variables (`UnsetEnvironment=`), a variable in the account's systemd environment that DeckTerm's start-up check would read and that neither the unit nor the settings file sets, a state folder that is not a full path, and `DECKTERM_LEGACY_NO_BOOTSTRAP=1`. It reads the running service's own no-new-privileges flag and refuses when it cannot (DeckTerm stopped, for example). It refuses to write when it sees that the settings file changed while it checked; a change in the last instant before its own write can still be lost. The installer's last line names it. Switching isolation off stays a hand edit.
+
+### Changed
+
+- With per-user isolation on, a start of DeckTerm ends the terminals that were opened under the service account before isolation was switched on, together with the programs in them; before, only DeckTerm's record of them ended and their shells kept running under the service account until the machine restarted. It first asks whether each one's tmux session is still there, then ends it by its exact name, each step with its own time limit. A program that detached itself from its terminal keeps running; a session that could not be ended is one line in the service's journal.
+- The root helper's `sudo` rule switches sudo's PAM session off for the helper's command only: the two PAM session lines (`pam_unix(sudo:session)`) that every call wrote to the system journal are gone, and whatever else a site put into sudo's session stack (limits, namespaces) no longer runs for the helper's calls; sudo's own line per call (`COMMAND=`) stays. A site that needs that stack adds one drop-in of its own that sorts after the root step's, `Defaults!/usr/local/lib/deckterm/deckterm-broker pam_session`, which the root step never touches (install guide, section 7). An installed server gets the quieter journal with the next run of the root step for isolation; until then it keeps the older rule.
+
 ## [1.0.0-rc.4] - 2026-12-14
 
 ### Added

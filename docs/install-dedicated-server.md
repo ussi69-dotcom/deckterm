@@ -532,7 +532,7 @@ company sign-in sessions. It does not hold, on purpose:
 
 | What | Where it comes from on the new machine |
 |---|---|
-| The settings file `~/apps/deckterm/shared/.env` | The installer writes a new one from its options. Add back the lines you added by hand (for example `DECKTERM_TRUSTED_TEAM=1`, `DECKTERM_OS_ISOLATION=1`, the push keys below) from your own copy of the old file. |
+| The settings file `~/apps/deckterm/shared/.env` | The installer writes a new one from its options. Add back the lines you added by hand (for example `DECKTERM_TRUSTED_TEAM=1`, the push keys below) from your own copy of the old file. Switch per-user isolation on again with `bash ~/apps/deckterm/current/scripts/isolation-on.sh` (section 7, step 4). |
 | The company sign-in key and certificate (8.3) | Your own safe copy, kept where your company keeps secrets, never next to the backup. Or make a new pair (8.3) and have the new certificate uploaded to Entra. |
 | The push-notification keys (`DECKTERM_VAPID_*` in the settings file) | Your copy of the old settings file. Without them, every phone and computer turns notifications on again in Settings → Notifications. |
 | `install.json`, the service unit, the backup timer | The installer writes them. |
@@ -773,7 +773,21 @@ which features are unavailable under it, and what survives a restart:
    (`scripts/broker/install-broker.sh`): its programs in
    `/usr/local/lib/deckterm/`, its configuration in `/etc/deckterm/broker.json`, a
    `sudo` rule that lets only the service account run it, and the group
-   `deckterm-users`.
+   `deckterm-users`. The `sudo` rule (`/etc/sudoers.d/deckterm-broker`) keeps
+   sudo's own journal line for every call of the root helper (`COMMAND=...`, who
+   ran what as root) and leaves out the two PAM session lines per call
+   (`pam_unix(sudo:session)`), for the root helper alone (`!pam_session`). So
+   sudo's PAM session is off for the helper's command only: whatever else your
+   site put into sudo's session stack (limits, namespaces, auditing modules) does
+   not run for the helper's calls. A site that needs it adds one file of its own
+   that sorts after the root step's (sudo reads `/etc/sudoers.d` in sorted order,
+   and the last matching `Defaults` entry wins), for example
+   `/etc/sudoers.d/zz-deckterm-site`, mode 0440, checked with `visudo -cf`:
+   `Defaults!/usr/local/lib/deckterm/deckterm-broker pam_session`. The root step
+   never touches that file. A server whose root step ran with an earlier release
+   keeps its older rule, with the session lines, until the root step runs again;
+   the comparison of the installed root helper covers its three programs only and
+   does not report the rule.
 2. Because root will run programs from the release, this root step must run from
    a copy of the release that only root can write: the script, the
    `scripts/broker` folder and everything in it, and every folder above them must
@@ -811,11 +825,49 @@ which features are unavailable under it, and what survives a restart:
 
 3. Finish the install and become the owner (1.4 to 1.6). DeckTerm refuses
    isolation while nobody owns the server, so the installer does not switch it on.
-4. Add `DECKTERM_OS_ISOLATION=1` to `~/apps/deckterm/shared/.env` and run
-   `systemctl --user restart deckterm.service`. At start-up DeckTerm asks the root
-   helper which protocol version it speaks and refuses to start when it does not
-   fit this release; it also refuses with `NoNewPrivileges=true` on the unit,
-   because the root helper is reached through `sudo`.
+4. Switch isolation on, as the service account (the installer's last line names
+   the same command):
+
+   ```bash
+   bash ~/apps/deckterm/current/scripts/isolation-on.sh
+   ```
+
+   It first runs the checks DeckTerm runs when it starts with isolation on, with
+   DeckTerm's own code: someone owns the server and no admin or grant waits for
+   review (Settings → Users), neither the unit nor the running service has
+   no-new-privileges (`NoNewPrivileges=true`; the root helper is reached through
+   `sudo`), DeckTerm's start-up check accepts the settings, and the root helper is
+   installed for this account, is the running release's copy and answers in the
+   protocol version this release needs. Because it cannot see every setting
+   DeckTerm starts with, it also refuses a unit that does not read the settings
+   file, reads another one (`EnvironmentFile=`) or removes variables
+   (`UnsetEnvironment=`), a variable in this account's systemd environment that
+   DeckTerm's start-up check would read and that neither the unit nor the
+   settings file sets, a `DECKTERM_STATE_DIR` that is not a full path, and
+   `DECKTERM_LEGACY_NO_BOOTSTRAP=1`. DeckTerm must be running, so that the
+   no-new-privileges flag its next start inherits can be read. When a check
+   fails it says what is wrong and the one way on, writes nothing and exits with
+   status 1; the same when it sees that the settings file changed while it was
+   checked (a change in the last instant before its own write can still be
+   lost). Otherwise it adds
+   `DECKTERM_OS_ISOLATION=1` to `~/apps/deckterm/shared/.env` (the file keeps its
+   mode) and prints what the restart does, then the restart,
+   `systemctl --user restart deckterm.service`; it restarts nothing itself. Run
+   again with isolation on, it says "Nothing to do".
+
+   The restart ends every terminal that is open in DeckTerm under the service
+   account, together with the programs running in it: DeckTerm does not keep such
+   a terminal with isolation on (at its first start with isolation on it ends their
+   tmux sessions too). The command lists them, each with its folder and how long
+   ago it was opened (ten at most, then how many more); finish or save what runs
+   there before the restart. A program that detached itself from its terminal
+   (`nohup`, `setsid`) keeps running under the service account; ending it is
+   yours. A terminal whose session could not be ended is named in DeckTerm's
+   journal. After the restart, every person opens new terminals, which run under
+   their own Unix account.
+
+   Switching isolation off is a hand edit: take the line `DECKTERM_OS_ISOLATION=1`
+   out of `~/apps/deckterm/shared/.env` and restart DeckTerm.
 5. Give every person, the owner included, their own Unix account, never one
    another person has used: user id 1000 or above (`DECKTERM_MIN_UID`), a member
    of `deckterm-users`, not root's group, `sudo`, `wheel` or `admin`, not the

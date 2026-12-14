@@ -455,7 +455,14 @@ async function readSettingsForWrite({
 }: {
   envFile: string;
   env: NodeJS.ProcessEnv;
-}): Promise<{ envFileExists: boolean; values: Record<string, string | undefined> }> {
+}): Promise<{
+  envFileExists: boolean;
+  values: Record<string, string | undefined>;
+  /** The file's text as read; null when there is no file. */
+  content: string | null;
+  /** The file's own values, without env. */
+  fileValues: Record<string, string>;
+}> {
   const values: Record<string, string | undefined> = Object.assign(
     Object.create(null),
     env,
@@ -470,18 +477,19 @@ async function readSettingsForWrite({
     if (!(await stat(envFile)).isFile()) throw unreadable("not a regular file");
   } catch (err) {
     if (err instanceof OnboardingApplyRefusedError) throw err;
-    if (code(err) === "ENOENT") return { envFileExists: false, values };
+    if (code(err) === "ENOENT") return { envFileExists: false, values, content: null, fileValues: {} };
     throw unreadable(code(err));
   }
   let content: string;
   try {
     content = await readFile(envFile, "utf8");
   } catch (err) {
-    if (code(err) === "ENOENT") return { envFileExists: false, values };
+    if (code(err) === "ENOENT") return { envFileExists: false, values, content: null, fileValues: {} };
     throw unreadable(code(err));
   }
   try {
-    return { envFileExists: true, values: Object.assign(values, parseEnvFile(content).values) };
+    const fileValues = parseEnvFile(content).values;
+    return { envFileExists: true, values: Object.assign(values, fileValues), content, fileValues };
   } catch (err) {
     throw unreadable(code(err));
   }
@@ -2068,6 +2076,7 @@ export function settingsWriteRefusal({
   updates,
   subject,
   tmux = null,
+  noNewPrivileges = null,
 }: {
   env: NodeJS.ProcessEnv;
   settings: SettingsValues;
@@ -2076,6 +2085,9 @@ export function settingsWriteRefusal({
   /** Round 6: what asking tmux found, gathered only for a write that turns
    *  the tmux backend on while the running server has it off. */
   tmux?: TmuxFacts | null;
+  /** The service unit's no-new-privileges fact, given only by the isolation
+   *  switch command (it reads the unit; the page's writes give none). */
+  noNewPrivileges?: NoNewPrivsFact | null;
 }): OnboardingApplyRefusedError | null {
   const running = Object.assign(Object.create(null), env) as SettingsValues;
   const after = Object.assign(Object.create(null), settings, updates) as SettingsValues;
@@ -2102,6 +2114,7 @@ export function settingsWriteRefusal({
     host: after.HOST || "127.0.0.1",
     port: Number.isFinite(port) ? port : 0,
     tmux,
+    noNewPrivileges,
   }).filter((problem) => problem.level === "error");
   return errors.length
     ? new OnboardingApplyRefusedError(
@@ -2165,7 +2178,15 @@ function underSettingsWriteLock<T>(work: () => Promise<T>): Promise<T> {
  * it throws, an allowed attempt before the file is written. A plan with no
  * check writes nothing and is allowed (an unknown Setup fix).
  */
-function planCheckAndWrite<P extends { envFile: string; check: Parameters<typeof settingsWriteRefusal>[0] | null }>(
+function planCheckAndWrite<
+  P extends {
+    envFile: string;
+    check: Parameters<typeof settingsWriteRefusal>[0] | null;
+    /** The file's text the plan's checks read (null: no file). Given only by
+     *  the isolation switch: a file changed since is not written. */
+    expectedText?: string | null;
+  },
+>(
   plan: () => Promise<P>,
   control: SettingsWriteControl,
 ): Promise<P> {
@@ -2196,7 +2217,13 @@ function planCheckAndWrite<P extends { envFile: string; check: Parameters<typeof
     // written stops the attempt with the file untouched; a file write that
     // fails after it stays that allow row with an error answer.
     control.onDecision?.({ allow: true });
-    if (planned.check) await writeEnvFileUpdates(planned.envFile, planned.check.updates);
+    if (planned.check) {
+      await writeEnvFileUpdates(
+        planned.envFile,
+        planned.check.updates,
+        planned.expectedText !== undefined ? { expectedText: planned.expectedText } : {},
+      );
+    }
     return planned;
   });
 }
@@ -2306,4 +2333,104 @@ export async function applyOnboardingRemediation(
     applied: Object.keys(check.updates),
     report,
   };
+}
+
+// ── The isolation switch command (scripts/isolation-on.ts) ────────────────
+// The one write of the settings file that does not come from the page. It
+// goes through the same read (readSettingsForWrite), check
+// (settingsWriteRefusal, here with the unit's no-new-privileges fact) and
+// write (writeEnvFileUpdates, which keeps the file's mode, owner and group)
+// as Apply and every Setup fix, under the same lock. That lock is a promise
+// chain inside one process: it orders the writes of one server, not a
+// command-line process beside it (docs/plans/2026-12-14-isolation-switch-command.md).
+
+/** What the isolation switch writes, and nothing else. */
+export const ISOLATION_SWITCH_UPDATES: Readonly<Record<string, string>> = Object.freeze({
+  DECKTERM_OS_ISOLATION: "1",
+});
+
+/** The switch changes no sign-in setting: the settings after it check
+ *  sign-ins exactly as the settings file does now, so its words say "would
+ *  leave sign-ins checked" (round 2: "checks sign-ins" would claim that
+ *  isolation itself checks them). */
+export const ISOLATION_SWITCH_SUBJECT: SettingsWriteSubject = {
+  name: "per-user isolation (DECKTERM_OS_ISOLATION=1)",
+  effect: "would leave sign-ins checked",
+};
+
+/** A refusal of the isolation switch: one plain sentence per line. */
+export class IsolationSwitchRefusedError extends Error {
+  readonly lines: string[];
+  constructor(lines: string[]) {
+    super(lines.join("\n"));
+    this.name = "IsolationSwitchRefusedError";
+    this.lines = lines;
+  }
+}
+
+export type IsolationSwitchOutcome =
+  /** source: where the 1 comes from (the settings file wins over env). */
+  | { outcome: "already_on"; source: "settings_file" | "env" }
+  | { outcome: "written"; settings: SettingsValues };
+
+/**
+ * Switches per-user isolation on in the settings file, or says it is on
+ * already. Inside the lock: the settings are read strictly; when they (the
+ * file over env) already set DECKTERM_OS_ISOLATION=1 nothing is checked or
+ * written; otherwise refusals() runs with them (the checks that need the
+ * database or the root helper) and any line it returns refuses the write
+ * (IsolationSwitchRefusedError); then settingsWriteRefusal runs on the
+ * settings after the write, and only then is the one line written, and only
+ * when the file's text is still the text the checks read (EnvFileChangedError
+ * otherwise: another writer changed it meanwhile). A file that cannot be read
+ * refuses as Apply does (OnboardingApplyRefusedError).
+ */
+export async function switchIsolationOnInSettingsFile(options: {
+  envFile: string;
+  /** What the service gets besides the settings file (the unit's
+   *  Environment= values and HOME); the file's values win over it. */
+  env: NodeJS.ProcessEnv;
+  noNewPrivileges: NoNewPrivsFact | null;
+  /** fileValues: the settings file's own values (without env), so a
+   *  refusal can say where a setting comes from. */
+  refusals: (settings: SettingsValues, fileValues: Record<string, string>) => Promise<string[]>;
+}): Promise<IsolationSwitchOutcome> {
+  let result: IsolationSwitchOutcome = { outcome: "already_on", source: "settings_file" };
+  await planCheckAndWrite(async () => {
+    const { values: settings, content, fileValues } = await readSettingsForWrite({
+      envFile: options.envFile,
+      env: options.env,
+    });
+    if (settings.DECKTERM_OS_ISOLATION === "1") {
+      result = {
+        outcome: "already_on",
+        source: fileValues.DECKTERM_OS_ISOLATION === "1" ? "settings_file" : "env",
+      };
+      return { envFile: options.envFile, check: null };
+    }
+    const lines = await options.refusals(settings, fileValues);
+    if (lines.length > 0) throw new IsolationSwitchRefusedError(lines);
+    result = {
+      outcome: "written",
+      settings: Object.assign(Object.create(null), settings, ISOLATION_SWITCH_UPDATES),
+    };
+    return {
+      envFile: options.envFile,
+      // The checks above took time (the root helper, the database): the
+      // write is refused when the file is not the text they read.
+      expectedText: content,
+      check: {
+        // The running server's settings are the unit's values with the
+        // settings file over them, which is `settings`; the unit's values
+        // alone would let a value the file overrides count as the running
+        // server's and refuse a write that changes no sign-in setting.
+        env: settings,
+        settings,
+        updates: { ...ISOLATION_SWITCH_UPDATES },
+        subject: ISOLATION_SWITCH_SUBJECT,
+        noNewPrivileges: options.noNewPrivileges,
+      },
+    };
+  }, {});
+  return result;
 }

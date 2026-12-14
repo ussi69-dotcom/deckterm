@@ -14,7 +14,8 @@ import { redirectedEntraUrl } from "./entra-redirect-preload";
 import { uncoveredTests } from "../check-test-census";
 import { brokerVersionDoctorCheck } from "../../backend/onboarding-doctor";
 import { notInvitedPageHtml } from "../../backend/services/oidc-routes";
-import { CHECKOUT_COPY_SENTENCE, INSTALLED_AFTER_ROOT_STEP, ISOLATION_ROOT_COPY, ROOT_OWNED_RELEASE_EXAMPLE } from "../install";
+import { CHECKOUT_COPY_SENTENCE, INSTALLED_AFTER_ROOT_STEP, ISOLATION_ON_COMMAND, ISOLATION_ROOT_COPY, ROOT_OWNED_RELEASE_EXAMPLE } from "../install";
+import { DETACHED_PROGRAMS_LINE, NO_OWNER_REFUSAL, REFUSED_LEAD, RESTART_LEAD, nothingToDoLine, openTerminalLines, switchedOnLine, terminalsLine } from "../isolation-on";
 import { ROOT_HELPER_PROGRAMS } from "../root-helper-check";
 import {
   GUIDE_INPUT_ENDED,
@@ -912,6 +913,7 @@ describe("the company install with per-user isolation", () => {
   const installSource = readFileSync(join(repoRoot, "scripts", "install.ts"), "utf8");
   const rootScript = readFileSync(join(repoRoot, "scripts", "install-root.sh"), "utf8");
   const brokerInstaller = readFileSync(join(repoRoot, "scripts", "broker", "install-broker.sh"), "utf8");
+  const serverSource = readFileSync(join(repoRoot, "backend", "server.ts"), "utf8");
 
   test("its steps U01 to U23 and the closing U99, each named once, inside its own job's 25 minutes", () => {
     const ids = S.ISOLATION_PHASES.map((p) => p.id);
@@ -996,12 +998,12 @@ describe("the company install with per-user isolation", () => {
     expect(done).toContain("installed and running with company sign-in");
     expect(printedTokenCommand(done)).toBe(tokenCommand(layoutFor(HOME), HOME));
     expect(S.isolationSwitchLine(done)).toEqual({
-      setting: "DECKTERM_OS_ISOLATION=1",
-      name: "DECKTERM_OS_ISOLATION",
-      value: "1",
-      settingsFile: "~/apps/deckterm/shared/.env",
-      restart: ["systemctl", "--user", "restart", "deckterm.service"],
+      command: "bash ~/apps/deckterm/current/scripts/isolation-on.sh",
+      script: "~/apps/deckterm/current/scripts/isolation-on.sh",
     });
+    expect(S.isolationSwitchLine(done).command).toBe(ISOLATION_ON_COMMAND);
+    // No hand edit is printed any more.
+    expect(done).not.toContain("add DECKTERM_OS_ISOLATION=1");
 
     // A published release (a VERSION file) gets download lines instead,
     // which this pass never sees; the reader says so by name.
@@ -1023,6 +1025,84 @@ describe("the company install with per-user isolation", () => {
     expect(() => S.unpackLine("1.0; id")).toThrow();
     expect(() => S.releaseArchive("../1.0")).toThrow();
     expect(() => S.isolationSwitchLine("DeckTerm is installed")).toThrow("Per-user isolation");
+  });
+
+  test("the isolation switch: the sentences the pass reads are scripts/isolation-on.ts's own, and the guide names the command", () => {
+    expect(S.ISOLATION_ON_REFUSED_LEAD).toBe(REFUSED_LEAD);
+    expect(S.ISOLATION_ON_NO_OWNER).toBe(NO_OWNER_REFUSAL);
+    expect(S.ISOLATION_ON_SWITCHED).toBe(switchedOnLine("~/apps/deckterm/shared/.env"));
+    expect(S.ISOLATION_ON_NOTHING_TO_DO).toBe(nothingToDoLine("~/apps/deckterm/shared/.env"));
+    expect(S.ISOLATION_ON_RESTART_LEAD).toBe(RESTART_LEAD);
+    expect(S.ISOLATION_ON_NO_TERMINAL).toBe(terminalsLine(0));
+    expect(S.ISOLATION_ON_ONE_TERMINAL).toBe(terminalsLine(1));
+    expect(S.ISOLATION_ON_DETACHED).toBe(DETACHED_PROGRAMS_LINE);
+    // The open terminals under the sentence, as the command prints them.
+    const now = new Date("2026-12-14T12:00:00.000Z");
+    const listed = openTerminalLines([{ cwd: "/home/x", createdAt: "2026-12-14T11:58:00.000Z" }], "/home/x", now);
+    expect(S.isolationOnOpenTerminals(listed.join("\n"), S.ISOLATION_ON_ONE_TERMINAL)).toEqual([{ folder: "~", ago: "2 minutes ago" }]);
+    const many = openTerminalLines(
+      Array.from({ length: 11 }, (_, i) => ({ cwd: "/home/x/p" + i, createdAt: "2026-12-14T11:00:00.000Z" })),
+      "/home/x",
+      now,
+    );
+    expect(S.isolationOnOpenTerminals(many.join("\n"), terminalsLine(11))).toHaveLength(10);
+    expect(S.isolationOnOpenTerminals("nothing here", S.ISOLATION_ON_ONE_TERMINAL)).toEqual([]);
+    // The server's start-up line, as backend/server.ts prints it.
+    expect(
+      S.earlierTerminalsEndedLine("Dec 14 deckterm[1]: [reconciliation] isolation: adopted 0, ended 1 (1 opened before isolation, 1 of them with their tmux session ended), left 0 unknown of 1 recorded session(s)"),
+    ).toEqual({ ended: 1, withSession: 1 });
+    expect(S.earlierTerminalsEndedLine("[reconciliation] isolation: adopted 1, ended 0, left 0 unknown of 1 recorded session(s)")).toBeNull();
+    expect(serverSource).toContain("opened before isolation, ${totals.legacySessionsEnded} of them with their tmux session ended)");
+    expect(guideFlat).toContain(ISOLATION_ON_COMMAND);
+    // The refusal lines and the restart line, read with exact patterns.
+    const refused = [REFUSED_LEAD, "  - " + NO_OWNER_REFUSAL, "  - a second reason", "not a refusal line"].join("\n");
+    expect(S.isolationOnRefusals(refused)).toEqual([NO_OWNER_REFUSAL, "a second reason"]);
+    expect(S.isolationOnRefusals("Per-user isolation is switched on")).toEqual([]);
+    const done = [switchedOnLine("~/apps/deckterm/shared/.env"), terminalsLine(0), RESTART_LEAD, "  systemctl --user restart deckterm.service"].join("\n");
+    expect(S.isolationOnRestart(done)).toEqual({ line: "systemctl --user restart deckterm.service", argv: ["systemctl", "--user", "restart", "deckterm.service"] });
+    expect(() => S.isolationOnRestart(done.replace("deckterm.service", "deckterm.service; id"))).toThrow("no restart line");
+    expect(() => S.isolationOnRestart(switchedOnLine("~/x"))).toThrow("no restart line");
+  });
+
+  test("the root helper's journal lines: sudo's own line per call of the service account, and the PAM session lines of those same sudo processes", () => {
+    const helper = S.ROOT_HELPER;
+    const at = (micros: number, pid: number, message: string | number[]) =>
+      JSON.stringify({ SYSLOG_IDENTIFIER: "sudo", __REALTIME_TIMESTAMP: String(micros), _PID: String(pid), MESSAGE: message });
+    const journal = [
+      // Before the window: not counted.
+      at(900, 10, SERVICE_ACCOUNT + " : PWD=/ ; USER=root ; COMMAND=" + helper + " check"),
+      // The CI user's sudo -u: another account, COMMAND is env.
+      at(1000, 11, "runner : PWD=/ ; USER=" + SERVICE_ACCOUNT + " ; COMMAND=/usr/bin/env -i HOME=/home/x sudo -n " + helper + " check"),
+      at(1001, 11, "pam_unix(sudo:session): session opened for user " + SERVICE_ACCOUNT + "(uid=1001) by runner(uid=1000)"),
+      // The service account's call, with the old drop-in's two session lines.
+      at(1100, 12, "  " + SERVICE_ACCOUNT + " : PWD=/home/x ; USER=root ; COMMAND=" + helper + " check"),
+      at(1101, 12, "pam_unix(sudo:session): session opened for user root(uid=0) by " + SERVICE_ACCOUNT + "(uid=1001)"),
+      at(1102, 12, "pam_unix(sudo:session): session closed for user root"),
+      // A call with --json, its message as bytes; and a program whose name
+      // only starts with the helper's.
+      at(1200, 13, [...new TextEncoder().encode(SERVICE_ACCOUNT + " : PWD=/ ; USER=root ; COMMAND=" + helper + " check --json")]),
+      at(1300, 14, SERVICE_ACCOUNT + " : PWD=/ ; USER=root ; COMMAND=" + helper + "-other check"),
+      JSON.stringify({ SYSLOG_IDENTIFIER: "systemd", __REALTIME_TIMESTAMP: "1400", _PID: "12", MESSAGE: "pam_unix(sudo:session): not sudo" }),
+      "not json",
+    ].join("\n");
+    expect(S.helperSudoJournal(journal, SERVICE_ACCOUNT, helper, 1000)).toEqual({
+      commands: ["check", "check --json"],
+      sessions: [
+        "pam_unix(sudo:session): session opened for user root(uid=0) by " + SERVICE_ACCOUNT + "(uid=1001)",
+        "pam_unix(sudo:session): session closed for user root",
+      ],
+    });
+    // With the new drop-in: the same calls without the session lines.
+    const quiet = journal.split("\n").filter((line) => !line.includes('"_PID":"12","MESSAGE":"pam_unix')).join("\n");
+    expect(S.helperSudoJournal(quiet, SERVICE_ACCOUNT, helper, 1000).sessions).toEqual([]);
+  });
+
+  test("the root step's sudoers drop-in keeps sudo's own line and leaves out PAM sessions for the helper alone", () => {
+    expect(brokerInstaller).toContain("Defaults!$LIB_DIR/deckterm-broker env_reset, !pam_session\n");
+    // Never a global default: every Defaults line is bound to the helper.
+    const defaults = brokerInstaller.split("\n").filter((line) => /^Defaults/.test(line));
+    expect(defaults).toEqual(["Defaults!$LIB_DIR/deckterm-broker env_reset, !pam_session"]);
+    expect(brokerInstaller).toContain('visudo -c -f "$SUDOERS.tmp"');
   });
 
   test("the sentences the pass reads are the installer's and the root scripts' own, word for word", () => {
@@ -1052,8 +1132,12 @@ describe("the company install with per-user isolation", () => {
     ]) {
       expect([line, guide.includes(line)]).toEqual([line, true]);
     }
-    const step4 = "Add " + tick + "DECKTERM_OS_ISOLATION=1" + tick + " to " + tick + "~/apps/deckterm/shared/.env" + tick + " and run " + tick + "systemctl --user restart deckterm.service" + tick;
-    expect(guideFlat).toContain(step4);
+    // Step 4: the isolation switch the installer names (U11 runs it), not a
+    // hand edit; switching off stays one.
+    expect(guide).toContain("4. Switch isolation on, as the service account");
+    expect(guide).toContain("   " + ISOLATION_ON_COMMAND + "\n");
+    expect(guideFlat).not.toContain("Add " + tick + "DECKTERM_OS_ISOLATION=1" + tick + " to");
+    expect(guideFlat).toContain("Switching isolation off is a hand edit");
     // The colleague's account: the guide's useradd, the group, the closed home.
     expect(S.colleagueAccountCommands("dtcolleague1")).toEqual([
       ["sudo", "-n", "useradd", "--create-home", "--shell", "/bin/bash", "dtcolleague1"],

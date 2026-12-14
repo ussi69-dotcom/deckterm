@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, stat, symlink, writeFile, chmod, readdir, chown,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  EnvFileChangedError,
   EnvFileValueError,
   ownershipChange,
   formatEnvAssignment,
@@ -277,4 +278,33 @@ test("a missing plain path is still created 0600 (B7)", async () => {
   await writeEnvFileUpdates(envFile, { A: "1" });
   expect((await lstat(envFile)).isFile()).toBe(true);
   expect((await stat(envFile)).mode & 0o777).toBe(0o600);
+});
+
+test("with an expected text, a file another writer changed is not written (the isolation switch, round 3)", async () => {
+  const dir = await tempDir();
+  const envFile = join(dir, "settings.env");
+  await writeFile(envFile, "A=1\n");
+  await expect(writeEnvFileUpdates(envFile, { B: "2" }, { expectedText: "A=0\n" })).rejects.toBeInstanceOf(EnvFileChangedError);
+  expect(await readFile(envFile, "utf8")).toBe("A=1\n");
+  expect(await readdir(dir)).toEqual(["settings.env"]);
+  // A file that appeared after the checks found none.
+  await expect(writeEnvFileUpdates(envFile, { B: "2" }, { expectedText: null })).rejects.toBeInstanceOf(EnvFileChangedError);
+  // The text the checks read: written.
+  await writeEnvFileUpdates(envFile, { B: "2" }, { expectedText: "A=1\n" });
+  expect(await readFile(envFile, "utf8")).toBe("A=1\nB=2\n");
+});
+
+test("with an expected text, a change made while the new file was written is not written over (round 4)", async () => {
+  const dir = await tempDir();
+  const envFile = join(dir, "settings.env");
+  await writeFile(envFile, "A=1\n");
+  await expect(
+    writeEnvFileUpdates(envFile, { B: "2" }, {
+      expectedText: "A=1\n",
+      // Another writer replaces the file after the first comparison passed.
+      beforeRename: () => writeFile(envFile, "A=1\nC=3\n"),
+    }),
+  ).rejects.toBeInstanceOf(EnvFileChangedError);
+  expect(await readFile(envFile, "utf8")).toBe("A=1\nC=3\n");
+  expect(await readdir(dir)).toEqual(["settings.env"]);
 });

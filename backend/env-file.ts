@@ -345,6 +345,15 @@ export function ownershipChange(
   return { uid: original.uid, gid: original.gid };
 }
 
+/** The settings file is not the text a caller's checks read: another writer
+ *  changed it meanwhile, and nothing was written. */
+export class EnvFileChangedError extends Error {
+  constructor() {
+    super("the settings file changed while it was being checked; nothing was written");
+    this.name = "EnvFileChangedError";
+  }
+}
+
 /**
  * Applies updateEnvContent to a file and replaces it atomically: a new file
  * in the same folder, then a rename.
@@ -360,6 +369,13 @@ export async function writeEnvFileUpdates(
   io: {
     /** For tests: how the new file gets the original's owner and group. */
     chown?: (handle: FileHandle, uid: number, gid: number) => Promise<void>;
+    /** The text the caller's checks read (null: there was no file). When
+     *  given, a file whose text is not that any more is not written
+     *  (EnvFileChangedError). */
+    expectedText?: string | null;
+    /** For tests: runs after the new file is written and synced, right
+     *  before the last comparison and the rename. */
+    beforeRename?: () => Promise<void>;
   } = {},
 ): Promise<void> {
   let target = path;
@@ -388,6 +404,9 @@ export async function writeEnvFileUpdates(
     mode = info.mode & 0o777;
     original = { uid: info.uid, gid: info.gid };
   }
+  if (io.expectedText !== undefined && (link ? content : null) !== io.expectedText) {
+    throw new EnvFileChangedError();
+  }
   const next = updateEnvContent(content, updates);
   const temp = join(
     dirname(target),
@@ -414,6 +433,17 @@ export async function writeEnvFileUpdates(
       await handle.sync();
     } finally {
       await handle.close();
+    }
+    if (io.expectedText !== undefined) {
+      await io.beforeRename?.();
+      // Once more right before the rename: a change made while the new file
+      // was written is not written over. A change in the last few system
+      // calls (between this read and the rename) can still be lost.
+      const now = await readFile(target, "utf8").catch((err: any) => {
+        if (err?.code === "ENOENT") return null;
+        throw err;
+      });
+      if (now !== io.expectedText) throw new EnvFileChangedError();
     }
     await rename(temp, target);
   } catch (err) {

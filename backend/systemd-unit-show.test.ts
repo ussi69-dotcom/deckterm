@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { checkedUnitName, parseShowEnvironment, parseUnitShow } from "./systemd-unit-show";
+import { UNIT_SHOW_PROPERTIES, checkedUnitName, parseShowEnvironment, parseUnitShow, unitMainPid, unitUnsetEnvironment } from "./systemd-unit-show";
 
 // What `systemctl --user show <unit> -p ...` prints, written the way systemd
 // v255 writes it (shell_maybe_quote: see the comment in systemd-unit-show.ts).
@@ -137,5 +137,32 @@ describe("checkedUnitName", () => {
     ]) {
       expect(checkedUnitName(bad)).toBeNull();
     }
+  });
+});
+
+describe("unitMainPid (the isolation switch only)", () => {
+  const answer = (pid: string) => ["LoadState=loaded", "Environment=PATH=/usr/bin", "NoNewPrivileges=no", "MainPID=" + pid, ""].join("\n");
+
+  test("reads the MainPID= line; 0 is a service that is not running", () => {
+    expect(unitMainPid(answer("4242"))).toBe(4242);
+    expect(unitMainPid(answer("0"))).toBe(0);
+    expect(unitMainPid("LoadState=loaded\n")).toBeNull();
+    expect(unitMainPid(answer("12x"))).toBeNull();
+  });
+
+  test("the doctor's reading is unchanged: it does not ask for MainPID, and the line changes nothing in parseUnitShow", () => {
+    expect([...UNIT_SHOW_PROPERTIES]).toEqual(["LoadState", "Environment", "EnvironmentFiles", "NoNewPrivileges"]);
+    const withPid = parseUnitShow(answer("4242"));
+    const without = parseUnitShow(answer("4242").replace("MainPID=4242\n", ""));
+    expect(withPid).toEqual(without);
+    expect(withPid.unreadable).toBe(false);
+  });
+});
+
+describe("unitUnsetEnvironment (the isolation switch only)", () => {
+  test("an absent or empty line is an empty list; each entry is cut to its name", () => {
+    expect(unitUnsetEnvironment("LoadState=loaded\n")).toEqual([]);
+    expect(unitUnsetEnvironment("UnsetEnvironment=\n")).toEqual([]);
+    expect(unitUnsetEnvironment("UnsetEnvironment=DECKTERM_X CF_ACCESS_REQUIRED=1\n")).toEqual(["DECKTERM_X", "CF_ACCESS_REQUIRED"]);
   });
 });

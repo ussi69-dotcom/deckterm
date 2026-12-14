@@ -906,7 +906,9 @@ export class TmuxTerminalBackend implements TerminalBackend {
   }
 
   async kill(sessionName: string): Promise<void> {
-    const killProc = await this.spawnTmux(["kill-session", "-t", sessionName]);
+    // `=` asks for an exact name: a bare target also matches the start of
+    // another session's name when this one is gone.
+    const killProc = await this.spawnTmux(["kill-session", "-t", `=${sessionName}`]);
     const exitCode = await killProc.exited;
     if (exitCode !== 0) {
       throw new Error(
@@ -916,6 +918,27 @@ export class TmuxTerminalBackend implements TerminalBackend {
     // The log is a full transcript of the session; once the session is gone
     // nothing reads it again, and it used to accumulate forever.
     await rm(this.getPipePath(sessionName), { force: true });
+  }
+
+  /**
+   * Ends one session by its exact name, with its own limit: the tmux client
+   * is killed (SIGKILL) at the limit, never the server
+   * (services/bounded-command.ts). "ended": tmux ended it, and its pipe log
+   * is deleted as kill() does; "failed": tmux refused (no such session, or
+   * no server); "no_answer": no answer within the limit.
+   */
+  async stopSessionExact(
+    sessionName: string,
+    timeoutMs: number,
+  ): Promise<"ended" | "failed" | "no_answer"> {
+    const res = await this.runBoundedTmux(
+      ["kill-session", "-t", `=${sessionName}`],
+      { timeoutMs },
+    );
+    if (res.timedOut) return "no_answer";
+    if (res.code !== 0) return "failed";
+    await rm(this.getPipePath(sessionName), { force: true }).catch(() => {});
+    return "ended";
   }
 
   /**
@@ -1054,6 +1077,27 @@ export class TmuxTerminalBackend implements TerminalBackend {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /** The liveness question of the start-up lane for terminals opened before
+   *  isolation (backend/services/legacy-shared-session.ts), through the
+   *  bounded runner: the client is killed at the limit and its output,
+   *  stderr included, is awaited for at most the limit again
+   *  (services/bounded-command.ts). Same classifier as sessionLiveness;
+   *  `timedOut` says the limit was reached, so the lane asks nothing more. */
+  async sessionLivenessWithin(
+    sessionName: string,
+    timeoutMs: number,
+  ): Promise<{ liveness: TmuxSessionLiveness; timedOut: boolean }> {
+    // `=` asks for an exact name: a bare target also matches a prefix.
+    const res = await this.runBoundedTmux(["has-session", "-t", `=${sessionName}`], {
+      timeoutMs,
+      stderr: true,
+    });
+    return {
+      liveness: classifyTmuxHasSession({ exitCode: res.code, stderr: res.stderr, timedOut: res.timedOut }),
+      timedOut: res.timedOut,
+    };
   }
 
   /** Throws TmuxNoAnswerError when the server does not answer in time, so a
