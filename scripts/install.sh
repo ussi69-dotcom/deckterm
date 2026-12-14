@@ -40,6 +40,11 @@ if [[ ! "$pinned" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 1
 fi
 
+# Bun keeps a cache of the large files it has transpiled in the home folder
+# (~/.bun/install/cache/@t@); the installer writes nothing before the final
+# yes, so Bun starts without that cache.
+export BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
+
 # The service unit starts ~/.bun/bin/bun, so that is the Bun that counts.
 bun_bin="$HOME/.bun/bin/bun"
 installed=""
@@ -52,7 +57,7 @@ if [[ "$installed" != "$pinned" ]]; then
   else
     echo "install: Bun $installed is installed in ~/.bun, but DeckTerm needs exactly Bun $pinned there." >&2
   fi
-  echo "Install it as this account. The documented command (https://bun.com/docs/installation) is:" >&2
+  echo "Install it as this account (Bun's install script needs unzip: sudo apt-get install -y unzip). The documented command (https://bun.com/docs/installation) is:" >&2
   echo "  curl -fsSL https://bun.com/install | bash -s \"bun-v$pinned\"" >&2
   echo "The installer never runs it for you. Then run this command again." >&2
   exit 1

@@ -177,11 +177,18 @@ to take the value shown in brackets. It never asks for a secret: for company
 sign-in it asks for the paths of the key and certificate files, which 8.3 shows
 how to make. Each answer goes through the installer's own checks; a refused
 answer is asked again with the reason, and three refusals of the same question
-end the guide with nothing changed.
+end the guide with nothing changed. A key or certificate file that does not
+exist yet is not counted as a refusal: the guide names it and asks again. A
+problem that no answer can change, such as a missing Bun or a release another
+account could change, is shown before the first question, and the guide stops.
 
-Then the guide prints the same install as one `bash scripts/install.sh ...`
-command (keep it: it runs the same install without the questions), the
-installer's plan, and the question "Install now? [y/N]". Nothing on the machine
+Then the guide prints the same install as one command,
+`cd <the release folder> && bash scripts/install.sh ...` (keep it, or run it on
+another server without the questions; on this server, once it has installed, a
+second run says "Nothing to do"), the installer's plan, and the question
+"Install now? [y/N]". After `y` the plan is not printed again unless the machine
+changed meanwhile; then the guide shows the new plan and asks once more, and `n`
+installs nothing. Nothing on the machine
 changes before you answer `y`; Enter or `n` ends it with nothing changed. On a
 new machine the plan usually stops at the root step instead (1.3): the guide
 then ends with "After the root step, run this again:" and the command.
@@ -243,7 +250,8 @@ and the run) and runs exactly them with `sudo`, and nothing else as root. Use
 
 With `--isolation` the root step installs programs that root will run, so it
 must run from a copy of the release that only root can write (section 7); the
-installer then prints one line for that copy and refuses `--sudo`.
+installer then prints the commands that make that copy (section 7) and the line
+that runs it, and refuses `--sudo`.
 
 ### 1.4 Run the installer again
 
@@ -666,7 +674,25 @@ which features are unavailable under it, and what survives a restart:
    `scripts/broker` folder and everything in it, and every folder above them must
    be owned by root and not writable by group or others. Otherwise it refuses and
    changes nothing. Fetch the release as root into a root-owned folder (for
-   example `/usr/local/src/deckterm`), check it there, and run:
+   example `/usr/local/src/deckterm`), check it there and unpack it; the
+   installer prints the same commands for the release you install from:
+
+   ```bash
+   sudo install -d -o root -g root -m 0755 /usr/local/src/deckterm
+   cd /usr/local/src/deckterm
+   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.2/deckterm-1.0.0-rc.2.tar.gz
+   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.2/SHA256SUMS
+   sudo sha256sum -c SHA256SUMS
+   sudo tar -xzf deckterm-1.0.0-rc.2.tar.gz --strip-components=1
+   ```
+
+   On a server without internet access, copy the release archive and its
+   `SHA256SUMS` file into that folder as root instead of the two downloads. From
+   a checkout, which is not a published release, the installer prints no download
+   lines: build the archive and `SHA256SUMS` with `scripts/build-release.ts` or
+   copy them into that folder as root, then check and unpack them there.
+   The archive's files belong to root and are not writable by group or others.
+   Then read the script and run:
 
    ```bash
    sudo bash /usr/local/src/deckterm/scripts/install-root.sh --user <service account> --isolation

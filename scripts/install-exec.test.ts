@@ -1986,3 +1986,54 @@ describe("suggested commands quote a path as one shell word", () => {
     }
   });
 });
+
+
+// Guided install, round 3 (a stranger's notes N5 and N6).
+describe("round 3: the wrapper", () => {
+  test("N5: without Bun the wrapper says that Bun's install script needs unzip", async () => {
+    const p = await sandbox();
+    await rm(join(p.home, ".bun"), { recursive: true });
+    const proc = Bun.spawn(["bash", join(repoRoot, "scripts", "install.sh"), "--help"], {
+      env: { HOME: p.home, PATH: p.bin + ":/usr/bin:/bin", LANG: "C.UTF-8" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    expect(code).toBe(1);
+    expect(out + err).toContain("Bun's install script needs unzip: sudo apt-get install -y unzip");
+  });
+
+  test("N6: the wrapper starts Bun without its transpiler cache, so a run that installs nothing writes nothing in the home folder", async () => {
+    const text = readFileSync(join(repoRoot, "scripts", "install.sh"), "utf8");
+    expect(text.indexOf("export BUN_RUNTIME_TRANSPILER_CACHE_PATH=0")).toBeGreaterThan(-1);
+    expect(text.indexOf("export BUN_RUNTIME_TRANSPILER_CACHE_PATH=0")).toBeLessThan(text.indexOf('exec "$bun_bin"'));
+    const p = await sandbox();
+    // ~/.bun/bin/bun is the real Bun of this test run.
+    await rm(join(p.home, ".bun", "bin", "bun"));
+    symlinkSync(process.execPath, join(p.home, ".bun", "bin", "bun"));
+    const before = snapshot(p.home);
+    const proc = Bun.spawn(["bash", join(repoRoot, "scripts", "install.sh"), "--help"], {
+      cwd: p.root,
+      env: { HOME: p.home, PATH: "/usr/bin:/bin", LANG: "C.UTF-8", TMPDIR: p.root },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    expect(code).toBe(0);
+    expect(out).toContain("usage: bash scripts/install.sh");
+    expect(snapshot(p.home)).toEqual(before);
+  });
+});
+
+
+// Round 4: whether the release is a published one (the release archive carries a VERSION file).
+describe("round 4: a published release", () => {
+  test("R2: gatherFacts marks a release with a VERSION file as published, and a checkout as not", async () => {
+    const p = await sandbox();
+    const checkout = await gatherFacts(parseArgs(ARGS), deps(p, []));
+    expect(checkout.publishedRelease).toBe(false);
+    writeFileSync(join(p.src, "VERSION"), "1.0.0-rc.9\n" + "a".repeat(40) + "\n", { mode: 0o644 });
+    const archive = await gatherFacts(parseArgs(ARGS), deps(p, []));
+    expect([archive.publishedRelease, archive.releaseId]).toEqual([true, "1.0.0-rc.9"]);
+  });
+});
