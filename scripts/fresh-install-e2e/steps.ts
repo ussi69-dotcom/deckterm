@@ -868,6 +868,262 @@ export function listingDifferences(before: string, after: string): string[] {
   return out;
 }
 
+// ── The company install with per-user isolation (job fresh-install-isolation) ──
+//
+// A fifth CI job installs on its own clean machine exactly the combination a
+// company runs: company sign-in with Microsoft Entra ID (install guide 8.0)
+// AND per-user isolation (section 7), where every person's shells and files
+// run under that person's own Unix account through the root helper. It walks
+// the guide from the first command to a colleague's terminal: install.sh with
+// --entra-* and --isolation stops at the root step; the root step runs from a
+// root-owned copy of the release, as the installer prints it; install.sh
+// again; the first owner; isolation switched on as the installer's last line
+// says; two colleagues with their own Unix accounts, linked through the
+// Users panel's routes; their terminals under their own accounts; three
+// crossings of the wall that must be refused; a restart; the Setup doctor.
+// The stand-in for Entra is the sign-in pass's (signin-flow.ts).
+//
+// Room for a later round: steps that upgrade this install (a stand-in next
+// release whose root helper differs) are appended after U17 and before U99,
+// which stays the last step, so no step is renumbered or reordered.
+
+/** The isolation job's own timeout (ci.yml). */
+export const ISOLATION_JOB_LIMIT_SECONDS = 20 * 60;
+/** The closing step: it stays last whatever a later round appends. */
+export const ISOLATION_CLOSING_STEP = "U99";
+
+export const ISOLATION_PHASES: Phase[] = [
+  { id: "U01", title: "the service account is created", expectedSeconds: 2, limitSeconds: 20 },
+  { id: "U02", title: "Bun is installed with the documented command and the version of .bun-version", expectedSeconds: 10, limitSeconds: 60 },
+  { id: "U03", title: "the commit is unpacked from git archive into the account's home", expectedSeconds: 3, limitSeconds: 20 },
+  { id: "U04", title: "the sign-in key and certificate are made with the guide's openssl command, and the stand-in issuer starts", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "U05", title: "install.sh with company sign-in and --isolation stops before changing anything and prints the root step for isolation: the commands that make a root-owned copy of the release and the line that runs that copy", expectedSeconds: 5, limitSeconds: 45 },
+  { id: "U06", title: "the root-owned copy is made as printed: the folder, the release archive and SHA256SUMS built with scripts/build-release.ts and copied in as root, then checked and unpacked as root", expectedSeconds: 35, limitSeconds: 100 },
+  { id: "U07", title: "the printed root step runs as root from that copy: lingering is on, the account's own systemd answers and the root helper's own check passes", expectedSeconds: 50, limitSeconds: 150 },
+  { id: "U08", title: "install.sh with the same options installs and starts DeckTerm with company sign-in, /api/health names the release, and the installer names how to switch isolation on once the first owner exists", expectedSeconds: 75, limitSeconds: 165 },
+  { id: "U09", title: "the test-only preload that sends Entra's address to the stand-in is added through a drop-in and the service restarts with it", expectedSeconds: 10, limitSeconds: 45 },
+  { id: "U10", title: "the first person signs in at the stand-in issuer and becomes the owner with the setup token the printed command shows", expectedSeconds: 6, limitSeconds: 40 },
+  { id: "U11", title: "isolation is switched on as the installer's line says (DECKTERM_OS_ISOLATION=1 in the settings file, systemctl --user restart): DeckTerm starts with the root helper and reports isolation on", expectedSeconds: 12, limitSeconds: 60 },
+  { id: "U12", title: "two colleagues' Unix accounts are made as section 7 says: a private group, the group deckterm-users, a home closed to others", expectedSeconds: 3, limitSeconds: 25 },
+  { id: "U13", title: "each colleague signs in and is shown their object ID; the owner adds each by it, links their Unix account and gives their home folder through the Users panel's routes; each signs in again", expectedSeconds: 8, limitSeconds: 45 },
+  { id: "U14", title: "each colleague's terminal runs under their own Unix account, as root sees the shell and as id -u prints it inside, never under the service account", expectedSeconds: 8, limitSeconds: 45 },
+  { id: "U15", title: "the wall holds: B cannot attach to A's terminal, B cannot list or read A's home through the Files routes, A's shell cannot read a file in B's home", expectedSeconds: 6, limitSeconds: 40 },
+  { id: "U16", title: "systemctl --user restart deckterm.service keeps A's terminal: it is listed, the same shell still runs under A's account and answers", expectedSeconds: 12, limitSeconds: 60 },
+  { id: "U17", title: "the Setup doctor reports the root helper as fitting this release and no failed line; every warning is printed", expectedSeconds: 5, limitSeconds: 30 },
+  { id: "U99", title: "the job log, the kept outputs, the root helper's log and the journal hold no setup token, no session cookie and no line of the private key", expectedSeconds: 3, limitSeconds: 30 },
+];
+
+export function isolationPhase(id: string): Phase {
+  const found = ISOLATION_PHASES.find((p) => p.id === id);
+  if (!found) throw new Error("unknown isolation step " + id);
+  return found;
+}
+
+export function listIsolationSteps(): string[] {
+  const all = [PREFLIGHT, ...ISOLATION_PHASES];
+  const lines = all.map(
+    (p) => p.id.padEnd(3) + " " + String(p.expectedSeconds).padStart(3) + " s (limit " + String(p.limitSeconds).padStart(3) + " s)  " + p.title,
+  );
+  const expected = all.reduce((sum, p) => sum + p.expectedSeconds, 0);
+  const limit = all.reduce((sum, p) => sum + p.limitSeconds, 0);
+  lines.push(
+    "company install with per-user isolation (job fresh-install-isolation): about " + Math.ceil(expected / 60) + " min expected; at most " + Math.ceil(limit / 60) +
+      " min of step limits, plus about " + JOB_OVERHEAD_SECONDS / 60 + " min of job set-up, inside the job's " + ISOLATION_JOB_LIMIT_SECONDS / 60 + " min",
+  );
+  return lines;
+}
+
+// What the installer prints for the root step with --isolation. These
+// sentences are copies: steps.test.ts checks each against scripts/install.ts
+// (ISOLATION_ROOT_COPY, CHECKOUT_COPY_SENTENCE, ROOT_OWNED_RELEASE_EXAMPLE),
+// so a changed sentence fails the unit run instead of the CI machine.
+
+/** Why the root step with --isolation runs from a root-owned copy. */
+export const ISOLATION_ROOT_COPY_NOTE =
+  "per-user isolation installs programs that root will run, so the root step must run from a copy of the release that only root can write: fetch the release as root into a root-owned folder (for example /usr/local/src/deckterm), check it there, and run that copy's scripts/install-root.sh with the same arguments";
+/** Printed before the copy commands when the release is not a published one
+ *  (the pass installs from git archive of the commit: no VERSION file). */
+export const ISOLATION_CHECKOUT_LEAD =
+  "This release is not a published one, so there is nothing to download: build its release archive and SHA256SUMS (scripts/build-release.ts) or copy them into that folder as root, then check and unpack them there:";
+/** The line before the command that runs the root-owned copy. */
+export const ISOLATION_RUN_LEAD = "Read the script first, then run:";
+/** The installer's (and section 7's) root-owned folder. */
+export const ROOT_COPY_FOLDER = "/usr/local/src/deckterm";
+/** The placeholder the installer prints for the archive's version. */
+export const VERSION_PLACEHOLDER = "<version>";
+const ISO_COPY_LINES = [
+  "sudo install -d -o root -g root -m 0755 " + ROOT_COPY_FOLDER,
+  "cd " + ROOT_COPY_FOLDER,
+  "sudo sha256sum -c SHA256SUMS",
+  "sudo tar -xzf deckterm-" + VERSION_PLACEHOLDER + ".tar.gz --strip-components=1",
+] as const;
+const ISO_RUN_LINE = /^sudo bash \/usr\/local\/src\/deckterm\/scripts\/install-root\.sh --user ([a-z_][a-z0-9_-]{0,31}) --isolation$/;
+
+export type IsolationRootStep = {
+  folderLine: string;
+  cdLine: string;
+  checkLine: string;
+  unpackLine: string;
+  runLine: string;
+  folder: string;
+  script: string;
+  user: string;
+};
+
+/**
+ * The root step the installer prints with --isolation for a release that is
+ * not a published one: the note, the four lines that make the root-owned
+ * copy (folder, cd, check, unpack) and the line that runs the copy's
+ * install-root.sh. Every line must have exactly the expected shape, so the
+ * job never runs anything else as root.
+ */
+export function printedIsolationRootStep(output: string): IsolationRootStep {
+  const lines = output.split("\n").map((line) => line.replace(/\r$/, "").trim());
+  const lead = "Before you run it: " + ISOLATION_ROOT_COPY_NOTE + ".";
+  const at = lines.indexOf(lead);
+  if (at < 0) {
+    const published = lines.some((line) => line.startsWith("Before you run it: " + ISOLATION_ROOT_COPY_NOTE + ". The commands"));
+    throw new Error(
+      published
+        ? "the installer printed the download lines of a published release, but this pass installs from git archive of the commit (no VERSION file)"
+        : 'the installer printed no root step for isolation (the line "' + lead + '" is missing)',
+    );
+  }
+  if (lines[at + 1] !== ISOLATION_CHECKOUT_LEAD) {
+    throw new Error("after the isolation note the installer printed " + JSON.stringify(lines[at + 1] ?? null) + ", not the sentence for a release that is not a published one");
+  }
+  const copy = lines.slice(at + 2, at + 2 + ISO_COPY_LINES.length);
+  ISO_COPY_LINES.forEach((expected, i) => {
+    if (copy[i] !== expected) {
+      throw new Error("root-owned copy line " + (i + 1) + " is " + JSON.stringify(copy[i] ?? null) + ", not the expected " + JSON.stringify(expected));
+    }
+  });
+  const runLead = lines[at + 2 + ISO_COPY_LINES.length];
+  if (runLead !== ISOLATION_RUN_LEAD) {
+    throw new Error("after the copy lines the installer printed " + JSON.stringify(runLead ?? null) + ", not " + JSON.stringify(ISOLATION_RUN_LEAD));
+  }
+  const runLine = lines[at + 3 + ISO_COPY_LINES.length] ?? "";
+  const match = ISO_RUN_LINE.exec(runLine);
+  if (!match) throw new Error("the printed line that runs the root-owned copy is not the expected one: " + JSON.stringify(runLine));
+  return {
+    folderLine: copy[0]!,
+    cdLine: copy[1]!,
+    checkLine: copy[2]!,
+    unpackLine: copy[3]!,
+    runLine,
+    folder: ROOT_COPY_FOLDER,
+    script: ROOT_COPY_FOLDER + "/scripts/install-root.sh",
+    user: match[1]!,
+  };
+}
+
+/** The printed unpack line with its one placeholder filled in, as the
+ *  administrator must (the installer prints deckterm-<version>.tar.gz). */
+export function unpackLineFor(line: string, version: string): string {
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) throw new Error("not a release version: " + JSON.stringify(version));
+  if (line.split(VERSION_PLACEHOLDER).length !== 2) throw new Error("the unpack line does not hold the placeholder exactly once");
+  return line.replace(VERSION_PLACEHOLDER, version);
+}
+
+/** Every folder from path up to /, path first. */
+export function foldersOnTheWay(path: string): string[] {
+  if (!path.startsWith("/")) throw new Error("an absolute path is needed");
+  const out: string[] = [];
+  let dir = path.replace(/\/+$/, "") || "/";
+  while (true) {
+    out.push(dir);
+    if (dir === "/") return out;
+    dir = dir.slice(0, dir.lastIndexOf("/")) || "/";
+  }
+}
+
+const ISOLATION_SWITCH = /^\s*\d+\. Per-user isolation: once the first owner exists, add DECKTERM_OS_ISOLATION=1 to (~\/[A-Za-z0-9._\/-]+) and run systemctl --user restart deckterm\.service \(DeckTerm refuses isolation while nobody owns the server\)\.$/;
+
+/** The last line a finished install with --isolation prints: which setting
+ *  to add to which file, and the command that restarts the service. */
+export function isolationSwitchLine(output: string): { setting: string; name: string; value: string; settingsFile: string; restart: string[] } {
+  const line = output.split("\n").map((l) => l.replace(/\r$/, "")).find((l) => ISOLATION_SWITCH.test(l));
+  if (!line) throw new Error('the installer printed no "Per-user isolation: once the first owner exists, ..." line after the install');
+  const match = ISOLATION_SWITCH.exec(line)!;
+  return { setting: "DECKTERM_OS_ISOLATION=1", name: "DECKTERM_OS_ISOLATION", value: "1", settingsFile: match[1]!, restart: ["systemctl", "--user", "restart", "deckterm.service"] };
+}
+
+/** The root helper's program, as the root step installs it. */
+export const ROOT_HELPER = "/usr/local/lib/deckterm/deckterm-broker";
+/** Section 7's own check of the root helper ("Limits per person"). */
+export const GUIDE_HELPER_CHECK = "sudo " + ROOT_HELPER + " check";
+/** The guide's command-line doctor (1.7), run as the service account. */
+export const GUIDE_CLI_DOCTOR = 'cd ~/apps/deckterm/current && PATH="$HOME/.bun/bin:$PATH" bash scripts/doctor.sh --unit deckterm.service';
+/** The group every linked person's account must be in (section 7). */
+export const PERSON_GROUP = "deckterm-users";
+/** The colleagues' throwaway Unix accounts: neutral names, as run.sh's probe. */
+export const COLLEAGUE_ACCOUNTS = ["dtcolleague1", "dtcolleague2"] as const;
+
+/**
+ * How an administrator makes a colleague's account, as section 7 asks: an
+ * account of its own (useradd as the guide's 1.1 makes the service account;
+ * Ubuntu's USERGROUPS_ENAB gives it a private group), a member of
+ * deckterm-users, its home closed to others (sudo chmod 0700 /home/<account>).
+ */
+export function colleagueAccountCommands(name: string): string[][] {
+  if (!ACCOUNT_NAME.test(name) || name === "root") throw new Error("not an account name");
+  return [
+    ["sudo", "-n", "useradd", "--create-home", "--shell", "/bin/bash", name],
+    ["sudo", "-n", "usermod", "-aG", PERSON_GROUP, name],
+    ["sudo", "-n", "chmod", "0700", "/home/" + name],
+  ];
+}
+
+/** A command that prints who runs the shell; its answer differs from its
+ *  typed text, so the echo of the typed line never counts as the answer. */
+export function identityProbe(tag: string): { command: string; pattern: RegExp } {
+  if (!/^[a-z0-9]{1,20}$/.test(tag)) throw new Error("tag must be lower-case letters and digits");
+  return {
+    command: 'echo "dt-' + tag + '-$((6*7)) pid=$$ uid=$(id -u) user=$(id -un)"',
+    pattern: new RegExp("dt-" + tag + "-42 pid=(\\d+) uid=(\\d+) user=([a-z_][a-z0-9_-]*)"),
+  };
+}
+
+/** What the identity probe printed: the shell's process id, uid and name. */
+export function readIdentity(text: string, tag: string): { pid: number; uid: number; user: string } | null {
+  const match = identityProbe(tag).pattern.exec(stripAnsi(text));
+  return match ? { pid: Number(match[1]), uid: Number(match[2]), user: match[3]! } : null;
+}
+
+/** The object ID the "You do not have a DeckTerm account yet" page shows. */
+export const NOT_INVITED_TITLE = "You do not have a DeckTerm account yet";
+export function objectIdOnPage(html: string): string | null {
+  const match = /<code id="signin-object-id">([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})<\/code>/.exec(html);
+  return match ? match[1]! : null;
+}
+
+/** The Setup doctor's line for a root helper that fits this release and
+ *  whose installed files match it (backend/onboarding-doctor.ts). */
+export const BROKER_DOCTOR_ID = "broker-version";
+export const BROKER_FITS = /^launch broker speaks protocol \d+ \(this release needs \d+\) and its installed files match this release$/;
+/** The one failed doctor line this pass expects: it does not set up the
+ *  reverse proxy of install guide 8.5, so nginx is not installed. Both the
+ *  Setup doctor's own check and the command-line doctor's line end so. */
+export const NO_PROXY_DOCTOR_FAILURE = "nginx is not installed";
+
+/** Which of the named secret values a text holds. Returns names, never a
+ *  value, so a failure message cannot print one. */
+export function valueTraces(text: string, values: Array<[string, string]>): string[] {
+  const found: string[] = [];
+  for (const [name, value] of values) {
+    if (value.length < 16) throw new Error(name + " is too short to look for");
+    if (text.includes(value)) found.push(name);
+  }
+  return found;
+}
+
+/** The text with each of these values replaced, for diagnostics. */
+export function redactValues(text: string, values: string[], label: string): string {
+  let out = text;
+  for (const value of values) if (value.length >= 16) out = out.split(value).join(label);
+  return out;
+}
+
 if (import.meta.main) {
   if (process.argv.slice(2).join(" ") !== "--list") {
     console.error("usage: bun scripts/fresh-install-e2e/steps.ts --list");
@@ -880,4 +1136,6 @@ if (import.meta.main) {
   console.log(listRestoreSteps().join("\n"));
   console.log("");
   console.log(listGuideSteps().join("\n"));
+  console.log("");
+  console.log(listIsolationSteps().join("\n"));
 }

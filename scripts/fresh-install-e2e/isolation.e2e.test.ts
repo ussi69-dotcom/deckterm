@@ -1,0 +1,976 @@
+/**
+ * Fresh-install end-to-end test of the company install: company sign-in with
+ * Microsoft Entra ID (docs/install-dedicated-server.md section 8.0) AND
+ * per-user isolation (section 7), the one combination the company runs. The
+ * fifth CI job, fresh-install-isolation, runs it on its own throwaway
+ * GitHub-hosted Ubuntu 24.04 machine. It walks the guide from its first
+ * command to a colleague's terminal under the colleague's own Unix account:
+ *
+ *   - the service account, Bun, the commit (git archive, as the sign-in pass),
+ *     the key and certificate with the guide's openssl command;
+ *   - install.sh with --entra-* and --isolation stops and prints the root step
+ *     for isolation; the root-owned copy of the release is made exactly as
+ *     the installer prints it (the archive and SHA256SUMS built with
+ *     scripts/build-release.ts, as the printed sentence says, and copied in
+ *     as root); the printed line runs that copy's install-root.sh;
+ *   - install.sh again, to the end; the first owner with the setup token;
+ *     isolation switched on as the installer's last line says;
+ *   - two colleagues' Unix accounts made as section 7 says; each colleague
+ *     signs in, the owner adds and links them through the Users panel's
+ *     routes; each one's terminal runs under their own account (seen from
+ *     outside as root and from inside with id -u);
+ *   - three crossings of the wall, each refused; a restart that keeps a
+ *     terminal; the Setup doctor; no secret in any log.
+ *
+ * Microsoft Entra ID itself is not reachable from CI: the sign-in pass's
+ * stand-in issuer (signin-flow.ts) runs in this process on 127.0.0.1, and a
+ * test-only preload in a test-only drop-in sends the service's requests for
+ * https://login.microsoftonline.com there. DeckTerm runs in production mode
+ * with exactly the settings the installer wrote, plus the one line section 7
+ * tells the administrator to add.
+ *
+ * A step that had to work around a place where the guide's commands did not
+ * work as written carries a comment that starts with "WORKAROUND, see report
+ * finding N". There is one, in U06, and it acts only when this machine's
+ * folders above the guide's example folder are not root's alone.
+ *
+ * Room for a later round: steps that upgrade this install are appended after
+ * U17 and before U99 (steps.ts, ISOLATION_PHASES), without renumbering.
+ *
+ * Not part of test:unit (the test census skips *.e2e.test.ts here). Start it
+ * only through scripts/fresh-install-e2e/run.sh --isolation, which refuses to
+ * run outside CI.
+ */
+
+import { afterAll, beforeAll, test } from "bun:test";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parseEnvFile } from "../../backend/env-file.ts";
+import type { TestPerson } from "../../backend/oidc-test-issuer.ts";
+import { findFreePort, waitForHealth } from "../isolation-e2e/harness.ts";
+import { validInstallRecord } from "../install.ts";
+import { startStandInIssuer, walkSignIn, type StandIn } from "./signin-flow.ts";
+import {
+  BROKER_DOCTOR_ID,
+  BROKER_FITS,
+  NO_PROXY_DOCTOR_FAILURE,
+  COLLEAGUE_ACCOUNTS,
+  ENTRA_ORIGIN,
+  GUIDE_CLI_DOCTOR,
+  GUIDE_HELPER_CHECK,
+  NOT_INVITED_TITLE,
+  NO_USER_MANAGER_YET,
+  PERSON_GROUP,
+  PUBLIC_ORIGIN,
+  ROOT_HELPER,
+  SERVICE_ACCOUNT,
+  SIGNIN_TEST_ONLY_DROP_IN,
+  SIGN_IN_CERT_FILE,
+  SIGN_IN_FILES_FOLDER,
+  SIGN_IN_KEY_FILE,
+  TEST_ONLY_FOLDER,
+  accountArgv,
+  applySetCookies,
+  colleagueAccountCommands,
+  cookieHeader,
+  documentedBunCommand,
+  foldersOnTheWay,
+  frameText,
+  identityProbe,
+  isolationPhase,
+  isolationSwitchLine,
+  journalMessages,
+  keyBodyLines,
+  objectIdOnPage,
+  printedIsolationRootStep,
+  printedTokenCommand,
+  readIdentity,
+  redact,
+  redactValues,
+  refusalLines,
+  secretTraces,
+  shownToken,
+  signInKeyCommands,
+  signinInstallerArgs,
+  signinTestOnlyDropIn,
+  stepName,
+  stripAnsi,
+  unpackLineFor,
+  valueTraces,
+  viaService,
+  viaStandIn,
+  type Account,
+  type IsolationRootStep,
+} from "./steps.ts";
+
+const REPO_ROOT = join(import.meta.dir, "..", "..");
+const LOG_DIR = process.env.FRESH_INSTALL_E2E_LOG_DIR ?? "";
+// Armed only by run.sh --isolation on a GitHub-hosted machine.
+const ARMED =
+  process.env.GITHUB_ACTIONS === "true" &&
+  process.env.FRESH_INSTALL_E2E === "isolation" &&
+  LOG_DIR.startsWith("/");
+const UNIT = "deckterm.service";
+// Made up for this run: lower-case GUIDs, as Entra writes them.
+const TENANT = crypto.randomUUID();
+const CLIENT = crypto.randomUUID();
+const OWNER: TestPerson = { oid: crypto.randomUUID(), name: "Fresh Install Owner", email: "owner@fresh-install.test" };
+const SESSION_COOKIE = "__Host-deckterm_session";
+// Built from parts, so this file holds no literal key header.
+const KEY_HEADER = "-".repeat(5) + "BEGIN PRIVATE " + "KEY" + "-".repeat(5);
+const VERSION = (JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as { version: string }).version;
+
+/** One colleague: the person at the stand-in, their Unix account, their
+ *  browser's cookie jar and what the steps learn about them. */
+type Colleague = {
+  label: "A" | "B";
+  person: TestPerson;
+  unix: string;
+  uid: number;
+  home: string;
+  jar: Map<string, string>;
+  userId: string;
+  homeRootId: string;
+  terminalId: string;
+  shellPid: number;
+  marker: string;
+};
+
+let account: Account | null = null;
+let source = "";
+let scratch = "";
+let standIn: StandIn | null = null;
+let baseUrl = "";
+let tokenCommand = "";
+let token: string | null = null;
+let keyLines: string[] = [];
+let journalSince = "";
+let rootStep: IsolationRootStep | null = null;
+let isolationSwitch: ReturnType<typeof isolationSwitchLine> | null = null;
+const ownerJar = new Map<string, string>();
+/** Every session cookie value handed out, to look for it where it must not be. */
+const sessionValues: string[] = [];
+const colleagues: Colleague[] = COLLEAGUE_ACCOUNTS.map((unix, i) => ({
+  label: i === 0 ? "A" : "B",
+  person: { oid: crypto.randomUUID(), name: "Fresh Install Colleague " + (i + 1), email: "colleague" + (i + 1) + "@fresh-install.test" },
+  unix,
+  uid: 0,
+  home: "",
+  jar: new Map<string, string>(),
+  userId: "",
+  homeRootId: "",
+  terminalId: "",
+  shellPid: 0,
+  marker: "",
+}));
+/** The installer's output as printed, before any redaction (for U99). */
+const installerOutputs: string[] = [];
+let brokenAt: string | null = null;
+
+// ── Small tools ─────────────────────────────────────────────────────────────
+
+/** Every trace of the setup token, the private key and a session cookie replaced. */
+function scrub(text: string): string {
+  let out = redact(text, token);
+  for (const line of keyLines) out = out.split(line).join("[private key]");
+  return redactValues(out, sessionValues, "[session cookie]");
+}
+
+function say(line: string): void {
+  console.log("[fresh-install-isolation] " + scrub(line));
+}
+
+function keep(name: string, text: string): void {
+  writeFileSync(join(LOG_DIR, name), scrub(text), { mode: 0o600 });
+}
+
+function show(label: string, text: string): void {
+  const body = scrub(text).trimEnd();
+  say(label + (body ? ":\n" + body.replace(/^/gm, "    ") : " (no output)"));
+}
+
+/** The last lines of an output, redacted, for a failure message. */
+function lastLines(text: string, count = 20): string {
+  const lines = scrub(text).trimEnd().split("\n");
+  return lines.slice(-count).map((line) => "    " + line).join("\n") || "    (no output)";
+}
+
+type Ran = { code: number | null; out: string };
+
+async function run(argv: string[], opts: { timeoutMs?: number; quiet?: boolean; label?: string } = {}): Promise<Ran> {
+  const proc = Bun.spawn(argv, {
+    cwd: "/",
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? "/", LANG: "C.UTF-8" },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const timer = setTimeout(() => {
+    proc.kill("SIGTERM");
+    setTimeout(() => proc.kill("SIGKILL"), 5000);
+  }, opts.timeoutMs ?? 120_000);
+  const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+  clearTimeout(timer);
+  const out = stdout + stderr;
+  if (!opts.quiet) show((opts.label ?? argv.join(" ")) + " (exit " + code + ")", out);
+  return { code, out };
+}
+
+/** A failure message for a command: what ran, its exit status, its last lines. */
+function failed(what: string, r: Ran): string {
+  return what + " (exit " + r.code + "); its last lines:\n" + lastLines(r.out);
+}
+
+function me(): Account {
+  if (!account) throw new Error("the service account was not created");
+  return account;
+}
+
+function as(
+  argv: string[],
+  opts: { cwd?: string; env?: Record<string, string>; timeoutMs?: number; quiet?: boolean; label?: string } = {},
+): Promise<Ran> {
+  return run(accountArgv(me(), argv, { cwd: opts.cwd, env: opts.env }), {
+    timeoutMs: opts.timeoutMs,
+    quiet: opts.quiet,
+    label: opts.label ?? "as " + me().name + ": " + argv.join(" "),
+  });
+}
+
+function check(ok: unknown, message: string): asserts ok {
+  if (!ok) throw new Error(message);
+}
+
+function home(...parts: string[]): string {
+  return join(me().home, ...parts);
+}
+
+const keyFile = () => home(SIGN_IN_FILES_FOLDER, SIGN_IN_KEY_FILE);
+const certFile = () => home(SIGN_IN_FILES_FOLDER, SIGN_IN_CERT_FILE);
+
+/** The guide's company sign-in command (8.0) with --isolation (section 7). */
+function args(): string[] {
+  return [...signinInstallerArgs({ origin: PUBLIC_ORIGIN, tenant: TENANT, client: CLIENT, keyFile: keyFile(), certFile: certFile() }), "--isolation"];
+}
+
+async function installerRun(name: string, timeoutMs = 60_000): Promise<Ran> {
+  const r = await as(["bash", "scripts/install.sh", ...args()], { cwd: source, timeoutMs });
+  installerOutputs.push(r.out);
+  keep(name, r.out);
+  return r;
+}
+
+/** Nothing of an install exists yet: no deploy folder, state folder or unit. */
+async function nothingInstalled(): Promise<void> {
+  for (const path of [home("apps"), home(".deckterm"), home(".config", "systemd", "user", UNIT)]) {
+    check((await as(["test", "-e", path], { quiet: true })).code !== 0, "a refused install.sh created " + path);
+  }
+}
+
+async function unitProperty(name: string): Promise<string> {
+  const r = await as(["systemctl", "--user", "show", "-p", name, "--value", UNIT], { quiet: true });
+  check(r.code === 0, failed("systemctl --user show -p " + name, r));
+  return r.out.trim();
+}
+
+/** The unit's properties that decide whether DeckTerm can reach its root
+ *  helper through sudo, printed before a step depends on them. */
+async function showUnitFacts(): Promise<void> {
+  const names = ["ActiveState", "SubState", "MainPID", "NoNewPrivileges", "RestrictSUIDSGID", "ProtectSystem", "PrivateTmp", "PrivateUsers", "SystemCallFilter", "CapabilityBoundingSet", "KillMode", "ExecStart", "Environment", "EnvironmentFiles", "DropInPaths"];
+  await as(["systemctl", "--user", "show", UNIT, ...names.map((n) => "--property=" + n)], { label: "the unit's sandbox, PATH and drop-ins (systemctl --user show)" });
+  // Variables that would make DeckTerm skip its start-up check of the root
+  // helper (CI, NODE_ENV, BUN_ENV): names and values, never a secret.
+  const env = await as(["systemctl", "--user", "show-environment"], { quiet: true });
+  const telling = env.out.split("\n").filter((line) => /^(CI|NODE_ENV|BUN_ENV|PATH)=/.test(line));
+  show("the account's systemd environment, the variables that matter here", telling.join("\n") || "(none of CI, NODE_ENV, BUN_ENV, PATH set)");
+}
+
+/** The service's own journal, its last lines, redacted. */
+async function serviceJournal(lines = 60): Promise<string> {
+  const unitOnly = await run(
+    ["sudo", "-n", "journalctl", "--no-pager", "-o", "short-precise", "-n", String(lines), "_UID=" + me().uid, "_SYSTEMD_USER_UNIT=" + UNIT],
+    { quiet: true, timeoutMs: 20_000 },
+  );
+  if (unitOnly.out.trim() && !unitOnly.out.includes("-- No entries --")) return scrub(unitOnly.out);
+  const all = await run(["sudo", "-n", "journalctl", "--no-pager", "-o", "short-precise", "-n", String(lines), "_UID=" + me().uid], { quiet: true, timeoutMs: 20_000 });
+  return scrub(all.out);
+}
+
+/** Waits for /api/health; when it does not come, fails with the unit's state
+ *  and the last 60 lines of its journal. */
+async function healthy(what: string, timeoutMs: number): Promise<void> {
+  try {
+    await waitForHealth(baseUrl, timeoutMs);
+  } catch {
+    const state = await as(["systemctl", "--user", "status", "--no-pager", "--lines=0", UNIT], { quiet: true });
+    throw new Error(
+      what + " did not answer /api/health within " + timeoutMs / 1000 + " s.\n  systemctl --user status:\n" + lastLines(state.out, 12) +
+        "\n  the service's journal, last 60 lines (redacted):\n" + (await serviceJournal(60)).trimEnd().split("\n").map((l) => "    " + l).join("\n"),
+    );
+  }
+}
+
+function rememberSession(jar: Map<string, string>): void {
+  const value = jar.get(SESSION_COOKIE);
+  if (value && !sessionValues.includes(value)) sessionValues.push(value);
+}
+
+/** A request as a signed-in browser makes it: its cookies, the public
+ *  origin, and DeckTerm's request marker. */
+async function apiAs(jar: Map<string, string>, method: string, path: string, body?: unknown, extra: Record<string, string> = {}): Promise<Response> {
+  const headers: Record<string, string> = { "X-DeckTerm-Request": "1", origin: PUBLIC_ORIGIN, cookie: cookieHeader(jar), ...extra };
+  if (body !== undefined) headers["content-type"] = "application/json";
+  const res = await fetch(baseUrl + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), redirect: "manual" });
+  applySetCookies(jar, res.headers.getSetCookie());
+  rememberSession(jar);
+  return res;
+}
+
+async function jsonOf(res: Response): Promise<Record<string, unknown>> {
+  return ((await res.json().catch(() => ({}))) ?? {}) as Record<string, unknown>;
+}
+
+/**
+ * One sign-in as a browser walks it (as signin-flow.ts walkSignIn does), but
+ * keeping the callback's page: a person nobody added gets the "You do not
+ * have a DeckTerm account yet" page with their object ID, not a redirect.
+ */
+async function signIn(person: TestPerson, jar: Map<string, string>): Promise<{ status: number; landing: string | null; page: string }> {
+  if (!standIn) throw new Error("the stand-in issuer is not running");
+  const login = await fetch(baseUrl + "/auth/login", { redirect: "manual", headers: { cookie: cookieHeader(jar) } });
+  applySetCookies(jar, login.headers.getSetCookie());
+  const location = login.headers.get("location") ?? "";
+  check(login.status === 302 && location.startsWith(ENTRA_ORIGIN + "/"), "/auth/login answered " + login.status + " and did not send the browser to Entra's address");
+  standIn.issuer.signInAs(person);
+  const authorize = await fetch(viaStandIn(location, standIn.url), { redirect: "manual" });
+  const back = authorize.headers.get("location") ?? "";
+  check(authorize.status === 302 && back.startsWith(PUBLIC_ORIGIN + "/auth/callback?"), "the stand-in issuer answered " + authorize.status + " instead of sending the browser back to the callback");
+  const callback = await fetch(viaService(back, PUBLIC_ORIGIN, baseUrl), { redirect: "manual", headers: { cookie: cookieHeader(jar) } });
+  applySetCookies(jar, callback.headers.getSetCookie());
+  rememberSession(jar);
+  const page = callback.status === 302 ? "" : await callback.text();
+  return { status: callback.status, landing: callback.headers.get("location"), page };
+}
+
+/** Types a command into a terminal over its WebSocket (cookie and page
+ *  origin, as a browser) and waits until the output matches. */
+async function inTerminal(jar: Map<string, string>, id: string, command: string, until: RegExp, timeoutMs = 15_000): Promise<{ match: RegExpExecArray; text: string }> {
+  const url = baseUrl.replace(/^http/, "ws") + "/ws/terminals/" + id;
+  const headers = { origin: PUBLIC_ORIGIN, cookie: cookieHeader(jar) };
+  return await new Promise((resolve, reject) => {
+    let text = "";
+    let opened = false;
+    let done = false;
+    const ws = new WebSocket(url, { headers } as never);
+    const finish = (error: Error | null, match?: RegExpExecArray) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try {
+        ws.close();
+      } catch {
+        // already closing
+      }
+      if (error) reject(error);
+      else resolve({ match: match!, text: stripAnsi(text) });
+    };
+    const timer = setTimeout(
+      () =>
+        finish(
+          new Error(
+            opened
+              ? "terminal " + id + " did not answer " + JSON.stringify(command) + " within " + timeoutMs / 1000 + " s; it showed: " + JSON.stringify(scrub(stripAnsi(text)).slice(-400))
+              : "the WebSocket of terminal " + id + " did not open within " + timeoutMs / 1000 + " s",
+          ),
+        ),
+      timeoutMs,
+    );
+    ws.addEventListener("open", () => {
+      opened = true;
+      setTimeout(() => ws.send(JSON.stringify({ type: "input", data: command + "\n" })), 700);
+    });
+    ws.addEventListener("message", (event) => {
+      text += frameText((event as MessageEvent).data);
+      const match = until.exec(stripAnsi(text));
+      if (match) finish(null, match);
+    });
+    ws.addEventListener("close", (event) => {
+      if (!opened) finish(new Error("the WebSocket of terminal " + id + " was refused (close code " + (event as CloseEvent).code + ")"));
+      else finish(new Error("the WebSocket of terminal " + id + " closed before the answer came; it showed: " + JSON.stringify(scrub(stripAnsi(text)).slice(-400))));
+    });
+  });
+}
+
+/** Tries to attach to a terminal's WebSocket; whether it opened. */
+async function attachAs(jar: Map<string, string>, id: string): Promise<{ opened: boolean; closeCode?: number }> {
+  const url = baseUrl.replace(/^http/, "ws") + "/ws/terminals/" + id;
+  return await new Promise((resolve) => {
+    let settled = false;
+    const ws = new WebSocket(url, { headers: { origin: PUBLIC_ORIGIN, cookie: cookieHeader(jar) } } as never);
+    const done = (opened: boolean, closeCode?: number) => {
+      if (settled) return;
+      settled = true;
+      try {
+        ws.close();
+      } catch {
+        // already closing
+      }
+      resolve({ opened, closeCode });
+    };
+    ws.addEventListener("open", () => done(true));
+    ws.addEventListener("error", () => done(false));
+    ws.addEventListener("close", (e) => done(false, (e as CloseEvent).code));
+    setTimeout(() => done(false), 5000);
+  });
+}
+
+/** The process's owner as root sees it: uid and name, or null when the
+ *  process does not exist. */
+async function processOwner(pid: number): Promise<{ uid: number; user: string; line: string } | null> {
+  const r = await run(["sudo", "-n", "ps", "-o", "uid=,user=,pid=,comm=", "-p", String(pid)], { label: "as root: ps -o uid=,user=,pid=,comm= -p " + pid });
+  const line = r.out.trim().split("\n")[0]?.trim() ?? "";
+  const match = /^(\d+)\s+(\S+)\s+\d+\s+/.exec(line);
+  return r.code === 0 && match ? { uid: Number(match[1]), user: match[2]!, line } : null;
+}
+
+function step(id: string, body: () => Promise<void>, opts: { always?: boolean } = {}): void {
+  const p = isolationPhase(id);
+  const name = stepName(p);
+  test(
+    name,
+    async () => {
+      if (!ARMED) {
+        throw new Error("not run: start this test only through scripts/fresh-install-e2e/run.sh --isolation on a throwaway CI machine");
+      }
+      // A closing step (always) runs even after an earlier step broke: it
+      // looks for secrets in whatever the run has produced so far.
+      if (brokenAt && !opts.always) throw new Error('not run: step "' + brokenAt + '" broke first');
+      const earlier = brokenAt;
+      brokenAt = name;
+      say("step " + name);
+      try {
+        await body();
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        throw new Error(scrub("step " + name + " broke: " + message));
+      }
+      brokenAt = earlier;
+    },
+    p.limitSeconds * 1000,
+  );
+}
+
+beforeAll(() => {
+  if (!ARMED) return;
+  journalSince = "@" + Math.floor(Date.now() / 1000);
+  scratch = mkdtempSync(join(tmpdir(), "deckterm-fresh-isolation-"));
+});
+
+afterAll(async () => {
+  if (!ARMED) return;
+  if (brokenAt && account) {
+    const journal = await run(["sudo", "-n", "journalctl", "--no-pager", "-o", "short-precise", "_UID=" + account.uid, "--since", journalSince], { quiet: true });
+    keep("account-journal.txt", journal.out);
+    show("the account's journal (last 120 lines, the token, the key and session cookies redacted)", journal.out.split("\n").slice(-120).join("\n"));
+    const helperLog = await run(["sudo", "-n", "tail", "-n", "60", "/var/log/deckterm-broker.log"], { quiet: true });
+    keep("root-helper-log.txt", helperLog.out);
+    show("the root helper's log (last 60 lines)", helperLog.out);
+  }
+  standIn?.stop();
+  if (scratch) rmSync(scratch, { recursive: true, force: true });
+});
+
+// ── The steps ──────────────────────────────────────────────────────────────
+
+step("U01", async () => {
+  const existing = await run(["getent", "passwd", SERVICE_ACCOUNT], { quiet: true });
+  check(existing.code !== 0, "an account named " + SERVICE_ACCOUNT + " exists already: this test needs a fresh machine");
+  // The guide's command (1.1).
+  const made = await run(["sudo", "-n", "useradd", "--create-home", "--shell", "/bin/bash", SERVICE_ACCOUNT]);
+  check(made.code === 0, failed("useradd " + SERVICE_ACCOUNT, made));
+  const entry = (await run(["getent", "passwd", SERVICE_ACCOUNT], { quiet: true })).out.trim().split(":");
+  account = { name: SERVICE_ACCOUNT, uid: Number(entry[2]), home: entry[5] ?? "" };
+  check(Number.isInteger(account.uid) && account.uid > 0 && account.home.startsWith("/"), "the new account has no usable uid or home");
+});
+
+step("U02", async () => {
+  const pinned = readFileSync(join(REPO_ROOT, ".bun-version"), "utf8").trim();
+  const r = await as(["bash", "-c", documentedBunCommand(pinned)], { cwd: me().home, timeoutMs: 55_000 });
+  check(r.code === 0, failed("the documented Bun command", r));
+  const version = await as([home(".bun", "bin", "bun"), "--version"], { quiet: true });
+  check(version.out.trim() === pinned, "~/.bun/bin/bun reports " + JSON.stringify(version.out.trim()) + ", .bun-version pins " + pinned);
+});
+
+step("U03", async () => {
+  source = home("deckterm");
+  check((await as(["mkdir", source], { quiet: true })).code === 0, "could not create " + source);
+  const draft = join(scratch, "source.tar");
+  const archived = await run(["git", "-C", REPO_ROOT, "archive", "--format=tar", "-o", draft, "HEAD"], { label: "git archive HEAD" });
+  check(archived.code === 0, failed("git archive", archived));
+  const handed = home("deckterm-source.tar");
+  const name = me().name;
+  check((await run(["sudo", "-n", "install", "-o", name, "-g", name, "-m", "0600", draft, handed], { quiet: true })).code === 0, "could not hand the archive to the account");
+  const unpacked = await as(["tar", "-x", "-f", handed, "-C", source]);
+  check(unpacked.code === 0, failed("tar -x as the account", unpacked));
+  await as(["rm", "-f", handed], { quiet: true });
+  check((await as(["test", "-f", join(source, "scripts", "install.sh")], { quiet: true })).code === 0, "install.sh not found in the unpacked commit");
+});
+
+step("U04", async () => {
+  // The administrator's part (install guide 8.3), as the service account.
+  const made = await as(["bash", "-c", signInKeyCommands()], { cwd: me().home, quiet: true, timeoutMs: 25_000 });
+  check(made.code === 0, "the guide's openssl command failed (exit " + made.code + "; its output is withheld)");
+  const modes = await as(["stat", "-c", "%a %U", keyFile(), certFile()], { quiet: true });
+  check(modes.out.trim().split("\n").join(" | ") === "600 " + SERVICE_ACCOUNT + " | 644 " + SERVICE_ACCOUNT, "the key and certificate have modes and owners " + JSON.stringify(modes.out.trim()));
+  const first = await as(["head", "-n", "1", keyFile()], { quiet: true });
+  check(first.out.trim() === KEY_HEADER, "the key made by openssl is not in the PKCS#8 form DeckTerm reads");
+  // The key body, held only here, to look for it where it must not be.
+  const key = await as(["cat", keyFile()], { quiet: true });
+  keyLines = keyBodyLines(key.out);
+  check(keyLines.length > 10, "the key file holds no PEM body");
+  const cert = await as(["cat", certFile()], { quiet: true });
+  standIn = await startStandInIssuer({
+    tenantId: TENANT,
+    clientId: CLIENT,
+    redirectUri: PUBLIC_ORIGIN + "/auth/callback",
+    certificatePem: cert.out,
+    port: await findFreePort(),
+  });
+  say("the stand-in issuer for " + ENTRA_ORIGIN + " listens on " + standIn.url);
+});
+
+step("U05", async () => {
+  const r = await installerRun("isolation-1-before-root-step.txt");
+  check(r.code === 1, failed("install.sh should stop before the root step with exit 1, but it did not", r));
+  check(r.out.includes("nothing was changed"), "install.sh did not say that nothing was changed; its last lines:\n" + lastLines(r.out));
+  const unexpected = refusalLines(r.out).filter((line) => !NO_USER_MANAGER_YET.test(line));
+  check(unexpected.length === 0, "install.sh refused for other reasons than the missing root step: " + unexpected.join(" | "));
+  rootStep = printedIsolationRootStep(r.out);
+  check(rootStep.user === SERVICE_ACCOUNT, "the printed root step names the account " + rootStep.user);
+  say(
+    "the installer printed, for the administrator:\n" +
+      [rootStep.folderLine, rootStep.cdLine, rootStep.checkLine, rootStep.unpackLine, rootStep.runLine].map((l) => "    " + l).join("\n"),
+  );
+  await nothingInstalled();
+});
+
+step("U06", async () => {
+  const rs = rootStep;
+  check(rs, "step U05 read no root step");
+  // 1. The printed line that makes the root-owned folder.
+  const folder = await run(["bash", "-c", rs.folderLine], { label: "as the administrator: " + rs.folderLine });
+  check(folder.code === 0, failed("the printed line " + JSON.stringify(rs.folderLine), folder));
+  // install-root.sh --isolation refuses unless every folder above the copy
+  // belongs to root and nobody else may write it. Whether the machine's own
+  // folders above the guide's example folder pass is not something the guide
+  // can promise (on some systems /usr/local/src is group-writable by staff),
+  // so it is looked at first and said loudly.
+  const above = foldersOnTheWay(rs.folder).slice(1);
+  const owners = await run(["sudo", "-n", "stat", "-c", "%u %a %U:%G %n", ...above], { label: "owner and mode of every folder above " + rs.folder });
+  const loose = owners.out
+    .trim()
+    .split("\n")
+    .map((line) => line.split(" "))
+    .filter(([uid, mode]) => uid !== "0" || (Number.parseInt(mode ?? "0", 8) & 0o022) !== 0)
+    .map((parts) => parts.slice(3).join(" "));
+  if (loose.length > 0) {
+    say("FINDING (report finding 2): folders above " + rs.folder + " are not root's alone: " + loose.join(", ") + "; install-root.sh --isolation would refuse the guide's example folder on this machine");
+    // WORKAROUND, see report finding 2: those folders are given to root and
+    // made unwritable by group and others, so that the later steps still run.
+    for (const dir of loose) {
+      check((await run(["sudo", "-n", "chown", "root", dir])).code === 0, "the workaround could not give " + dir + " to root");
+      check((await run(["sudo", "-n", "chmod", "go-w", dir])).code === 0, "the workaround could not make " + dir + " unwritable by group and others");
+    }
+  }
+  // 2. The printed sentence: "build its release archive and SHA256SUMS
+  // (scripts/build-release.ts) or copy them into that folder as root". The
+  // archive is built from the same commit the account installs from, then
+  // copied into the folder as root.
+  const out = join(scratch, "release");
+  const built = await run(["bun", "run", join(REPO_ROOT, "scripts", "build-release.ts"), "--commit", "HEAD", "--out", out], { timeoutMs: 80_000, label: "bun run scripts/build-release.ts --commit HEAD --out <scratch folder>" });
+  check(built.code === 0, failed("scripts/build-release.ts", built));
+  const archive = "deckterm-" + VERSION + ".tar.gz";
+  for (const name of [archive, "SHA256SUMS"]) {
+    const copied = await run(["sudo", "-n", "install", "-o", "root", "-g", "root", "-m", "0644", join(out, name), join(rs.folder, name)], { label: "as the administrator: copy " + name + " into " + rs.folder + " as root" });
+    check(copied.code === 0, failed("copying " + name + " into " + rs.folder + " as root", copied));
+  }
+  // 3. The printed lines, in one shell as an administrator types them one
+  // after another: cd, check, unpack. The unpack line names the archive as
+  // deckterm-<version>.tar.gz; the administrator fills in the version (report
+  // finding 1).
+  const unpack = unpackLineFor(rs.unpackLine, VERSION);
+  const typed = [rs.cdLine, rs.checkLine, unpack];
+  const r = await run(["bash", "-c", ["set -e", ...typed].join("\n")], { timeoutMs: 40_000, label: "as the administrator: " + typed.join(" ; ") });
+  check(r.code === 0, failed("the printed lines " + JSON.stringify(typed.join(" ; ")), r));
+  check(r.out.includes(archive + ": OK"), "sha256sum -c did not print " + JSON.stringify(archive + ": OK") + "; its output:\n" + lastLines(r.out));
+  // The facts install-root.sh --isolation checks (every folder from the
+  // broker folder up to / owned by root, not writable by group or others),
+  // printed here so a refusal in U07 can be read without another round.
+  const way = foldersOnTheWay(join(rs.folder, "scripts", "broker"));
+  await run(["sudo", "-n", "stat", "-c", "%a %u:%g %U:%G %n", rs.script, ...way], { label: "owner and mode of the root step's script and of every folder from scripts/broker up to /" });
+  await run(["sudo", "-n", "find", join(rs.folder, "scripts", "broker"), "-printf", "%m %u:%g %p\n"], { label: "owner and mode of everything in scripts/broker" });
+});
+
+step("U07", async () => {
+  const rs = rootStep;
+  check(rs, "step U05 read no root step");
+  const r = await run(["bash", "-c", rs.runLine], { timeoutMs: 120_000, label: "as the administrator: " + rs.runLine });
+  keep("isolation-root-step.txt", r.out);
+  check(r.code === 0, failed("the printed root-step line " + JSON.stringify(rs.runLine), r));
+  check(r.out.includes("Installing the launch broker for per-user isolation."), "the root step did not install the root helper; its last lines:\n" + lastLines(r.out));
+  check(r.out.includes("Root step done for " + SERVICE_ACCOUNT + "."), "the root step did not end with \"Root step done for " + SERVICE_ACCOUNT + ".\"");
+  const linger = await run(["loginctl", "show-user", SERVICE_ACCOUNT, "--property=Linger", "--value"], { quiet: true });
+  check(linger.out.trim() === "yes", "lingering is not on for " + SERVICE_ACCOUNT + " after the root step");
+  const deadline = Date.now() + 25_000;
+  while (true) {
+    const reached = await as(["systemctl", "--user", "show-environment"], { quiet: true });
+    if (reached.code === 0) break;
+    check(Date.now() < deadline, "the account's own systemd did not answer within 25 s after the root step turned lingering on");
+    await Bun.sleep(1000);
+  }
+  // Section 7's check of the root helper, with -n (CI has no password prompt).
+  const helper = await run(["sudo", "-n", ROOT_HELPER, "check"], { label: "as the administrator: " + GUIDE_HELPER_CHECK + " (run with sudo -n)" });
+  check(helper.code === 0 && /^ok$/m.test(helper.out), failed("the root helper's own check " + JSON.stringify(GUIDE_HELPER_CHECK), helper));
+  const group = await run(["getent", "group", PERSON_GROUP], { label: "getent group " + PERSON_GROUP });
+  check(group.code === 0, "the root step did not make the group " + PERSON_GROUP);
+  // Facts for U11 (DeckTerm reaches the root helper through sudo, as the
+  // service account): the sudo rule as the account sees it, and the same
+  // check run as the account.
+  await run(["sudo", "-n", "stat", "-c", "%a %U:%G %n", ROOT_HELPER, "/etc/deckterm/broker.json", "/etc/sudoers.d/deckterm-broker"], { label: "the root helper's installed files" });
+  await as(["sudo", "-n", "-l"], { label: "as " + SERVICE_ACCOUNT + ": sudo -n -l (the rule the root step wrote)" });
+  await as(["sudo", "-n", ROOT_HELPER, "check"], { label: "as " + SERVICE_ACCOUNT + ": sudo -n " + ROOT_HELPER + " check (what DeckTerm runs at start-up)" });
+});
+
+step("U08", async () => {
+  const r = await installerRun("isolation-2-install.txt", 160_000);
+  check(r.code === 0, failed("install.sh with the same options", r));
+  check(r.out.includes("installed and running with company sign-in"), "install.sh did not report a running install with company sign-in; its last lines:\n" + lastLines(r.out));
+  tokenCommand = printedTokenCommand(r.out);
+  isolationSwitch = isolationSwitchLine(r.out);
+  check(isolationSwitch.settingsFile === "~/apps/deckterm/shared/.env", "the installer names the settings file " + isolationSwitch.settingsFile);
+  const record = await as(["cat", home("apps", "deckterm", "shared", "install.json")], { quiet: true });
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(record.out);
+  } catch {
+    // checked below
+  }
+  if (!validInstallRecord(parsed)) throw new Error("install.json is missing or not the record the installer writes");
+  check(parsed.publishMode === "nginx", "install.json records publish mode " + parsed.publishMode + ", not nginx");
+  baseUrl = "http://127.0.0.1:" + parsed.port;
+  await showUnitFacts();
+  check((await unitProperty("ActiveState")) === "active", UNIT + " is not active after the install");
+  await healthy("DeckTerm after the install", 20_000);
+  const res = await fetch(baseUrl + "/api/health");
+  const health = await jsonOf(res);
+  check(res.status === 200 && health.status === "ok", "/api/health answered " + res.status + " " + String(health.status));
+  check(health.release === VERSION, "/api/health names release " + JSON.stringify(health.release) + ", the commit's package.json says " + VERSION);
+  // The settings the installer wrote (never printed). Isolation is not on
+  // yet: the installer leaves it to the administrator once the first owner
+  // exists (install guide 7, step 3, and the line read above); U11 does it.
+  const settings = parseEnvFile((await as(["cat", home("apps", "deckterm", "shared", ".env")], { quiet: true })).out).values;
+  const expected: Record<string, string> = {
+    DECKTERM_PUBLISH_MODE: "nginx",
+    HOST: "127.0.0.1",
+    DECKTERM_OIDC_REQUIRED: "1",
+    DECKTERM_OIDC_TENANT_ID: TENANT,
+    DECKTERM_OIDC_CLIENT_ID: CLIENT,
+    TRUSTED_ORIGINS: PUBLIC_ORIGIN,
+  };
+  for (const [name, value] of Object.entries(expected)) {
+    check(settings[name] === value, "the settings file has " + name + "=" + JSON.stringify(settings[name] ?? null) + ", not the expected value");
+  }
+  for (const name of ["DECKTERM_OS_ISOLATION", "DECKTERM_LEGACY_NO_BOOTSTRAP", "DECKTERM_RUNTIME_ENV", "DECKTERM_TRUSTED_TEAM"]) {
+    check(!(name in settings), "the settings file sets " + name + " right after the install");
+  }
+});
+
+step("U09", async () => {
+  if (!standIn) throw new Error("the stand-in issuer is not running");
+  // TEST SCAFFOLDING, not part of the guide or of anything the installer or a
+  // release ships: the service's requests to Entra go to the stand-in.
+  const dir = home(TEST_ONLY_FOLDER);
+  const preload = join(dir, "entra-redirect-preload.ts");
+  const name = me().name;
+  for (const argv of [
+    ["sudo", "-n", "install", "-d", "-o", name, "-g", name, "-m", "0700", dir],
+    ["sudo", "-n", "install", "-o", name, "-g", name, "-m", "0644", join(REPO_ROOT, "scripts", "fresh-install-e2e", "entra-redirect-preload.ts"), preload],
+  ]) {
+    check((await run(argv, { quiet: true })).code === 0, "could not place the test-only preload: " + argv.join(" "));
+  }
+  const dropInPath = home(".config", "systemd", "user", SIGNIN_TEST_ONLY_DROP_IN);
+  const draft = join(scratch, "drop-in.conf");
+  writeFileSync(draft, signinTestOnlyDropIn({ preloadPath: preload, standIn: standIn.url }), { mode: 0o644 });
+  check((await as(["mkdir", "-p", join(dropInPath, "..")], { quiet: true })).code === 0, "could not create the drop-in folder");
+  check((await run(["sudo", "-n", "install", "-o", name, "-g", name, "-m", "0644", draft, dropInPath], { quiet: true })).code === 0, "could not write the test-only drop-in");
+  const reload = await as(["systemctl", "--user", "daemon-reload"]);
+  check(reload.code === 0, failed("systemctl --user daemon-reload", reload));
+  const restart = await as(["systemctl", "--user", "restart", UNIT]);
+  check(restart.code === 0, failed("restarting " + UNIT + " with the drop-in", restart));
+  check((await unitProperty("Environment")).includes("DECKTERM_E2E_ENTRA_TO="), "the drop-in is not in effect");
+  await healthy("DeckTerm with the test-only drop-in", 30_000);
+});
+
+step("U10", async () => {
+  if (!standIn) throw new Error("the stand-in issuer is not running");
+  const walk = await walkSignIn({ base: baseUrl, publicOrigin: PUBLIC_ORIGIN, standIn, person: OWNER, jar: ownerJar });
+  rememberSession(ownerJar);
+  check(walk.callbackStatus === 302 && ownerJar.has(SESSION_COOKIE), "the first person's callback answered " + walk.callbackStatus + " (landing " + JSON.stringify(walk.landing) + ") and set no session cookie");
+  check((walk.landing ?? "").startsWith("/signin"), "before setup the callback sent the browser to " + JSON.stringify(walk.landing) + ", not the sign-in page with the setup form");
+  check(standIn.issuer.clientAssertions.length > 0, "the stand-in saw no signed client assertion from DeckTerm");
+  // The command the installer printed (1.6), through a pseudo-terminal.
+  check(tokenCommand, "install.sh printed no token command in step U08");
+  const r = await as(["script", "-q", "-e", "-c", tokenCommand, "/dev/null"], { cwd: me().home, quiet: true });
+  check(r.code === 0, "the printed token command exited " + r.code + " (its output is withheld: it may hold the token)");
+  token = shownToken(r.out);
+  check(token, "setup-token.ts --show printed no token line (its output is withheld)");
+  const res = await apiAs(ownerJar, "POST", "/api/bootstrap", { token });
+  const body = await jsonOf(res);
+  check(res.status === 200 && body.ok === true, "the token did not make the signed-in person the owner: " + res.status + " " + String(body.error ?? ""));
+  const who = await jsonOf(await apiAs(ownerJar, "GET", "/api/auth/me"));
+  check(who.role === "owner", "after setup /api/auth/me answered role " + String(who.role));
+});
+
+step("U11", async () => {
+  const sw = isolationSwitch;
+  check(sw, "step U08 read no isolation line from the installer");
+  const settingsFile = sw.settingsFile.replace(/^~(?=\/)/, me().home);
+  const before = parseEnvFile((await as(["cat", settingsFile], { quiet: true })).out).values;
+  check(!(sw.name in before), "the settings file already sets " + sw.name);
+  // The facts that decide whether DeckTerm reaches its root helper from the
+  // user service, printed before the restart that needs them.
+  await showUnitFacts();
+  await as(["sudo", "-n", ROOT_HELPER, "check"], { label: "as " + SERVICE_ACCOUNT + ": sudo -n " + ROOT_HELPER + " check" });
+  // "Add DECKTERM_OS_ISOLATION=1 to ~/apps/deckterm/shared/.env" (the
+  // installer's line; install guide 7, step 4), as the service account. The
+  // file is opened for appending, so it keeps its mode.
+  const added = await as(
+    ["bash", "-c", 'f="$1"; if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then printf "\\n" >> "$f"; fi; printf "%s\\n" "$2" >> "$f"', "add-setting", settingsFile, sw.setting],
+    { quiet: true },
+  );
+  check(added.code === 0, failed("adding " + sw.setting + " to " + sw.settingsFile, added));
+  const mode = await as(["stat", "-c", "%a", settingsFile], { quiet: true });
+  check(mode.out.trim() === "600", "the settings file has mode " + mode.out.trim() + " after the line was added, not 600");
+  const pidBefore = await unitProperty("MainPID");
+  const restart = await as(sw.restart, { label: "as " + SERVICE_ACCOUNT + ": " + sw.restart.join(" ") + " (the installer's line)" });
+  check(restart.code === 0, failed(sw.restart.join(" "), restart));
+  await healthy("DeckTerm with " + sw.setting, 40_000);
+  const pidAfter = await unitProperty("MainPID");
+  check(pidAfter !== pidBefore && pidAfter !== "0", "the service's main process did not change (" + pidBefore + " before, " + pidAfter + " after)");
+  // What it said when it started, for the reader of the log.
+  show("the service's journal after the restart with isolation (last 25 lines)", await serviceJournal(25));
+  const settings = parseEnvFile((await as(["cat", settingsFile], { quiet: true })).out).values;
+  check(settings[sw.name] === sw.value, "the settings file has " + sw.name + "=" + JSON.stringify(settings[sw.name] ?? null));
+  check(settings.DECKTERM_OIDC_REQUIRED === "1" && settings.DECKTERM_PUBLISH_MODE === "nginx", "adding the line changed the company sign-in settings");
+  // In force: the running server tells its owner that isolation is on.
+  const status = await apiAs(ownerJar, "GET", "/api/foundation/status");
+  const body = await jsonOf(status);
+  const isolation = body.isolation as { enabled?: unknown } | undefined;
+  check(status.status === 200 && isolation?.enabled === true, "GET /api/foundation/status as the owner answered " + status.status + " with isolation " + JSON.stringify(isolation ?? null) + ", not on");
+});
+
+step("U12", async () => {
+  await run(["grep", "-E", "^(USERGROUPS_ENAB|HOME_MODE|UMASK)", "/etc/login.defs"], { label: "what useradd does here (/etc/login.defs)" });
+  for (const c of colleagues) {
+    const existing = await run(["getent", "passwd", c.unix], { quiet: true });
+    check(existing.code !== 0, "an account named " + c.unix + " exists already: this test needs a fresh machine");
+    for (const argv of colleagueAccountCommands(c.unix)) {
+      const r = await run(argv, { label: "as the administrator: " + argv.filter((w) => w !== "-n").join(" ") });
+      check(r.code === 0, failed(argv.join(" "), r));
+    }
+    const entry = (await run(["getent", "passwd", c.unix], { quiet: true })).out.trim().split(":");
+    c.uid = Number(entry[2]);
+    c.home = entry[5] ?? "";
+    check(c.home === "/home/" + c.unix, "the account's home is " + c.home + ", not /home/" + c.unix + " as section 7's chmod line assumes");
+    check(Number.isInteger(c.uid) && c.uid >= 1000 && c.uid !== me().uid, c.unix + " has uid " + c.uid + ", not 1000 or above (section 7)");
+    const ids = await run(["id", c.unix], { label: "id " + c.unix });
+    check(new RegExp("gid=\\d+\\(" + c.unix + "\\)").test(ids.out), c.unix + " has no private primary group of its own: " + ids.out.trim());
+    check(new RegExp("\\(" + PERSON_GROUP + "\\)").test(ids.out), c.unix + " is not in " + PERSON_GROUP + ": " + ids.out.trim());
+    const stat = await run(["sudo", "-n", "stat", "-c", "%a %U:%G", c.home], { label: "the home of " + c.unix });
+    check(stat.out.trim() === "700 " + c.unix + ":" + c.unix, "the home of " + c.unix + " is " + JSON.stringify(stat.out.trim()) + ", not 700 and its own");
+  }
+});
+
+step("U13", async () => {
+  for (const c of colleagues) {
+    // 8.7, step 1: the colleague signs in; DeckTerm does not know them yet.
+    const first = await signIn(c.person, c.jar);
+    check(first.status === 403, "colleague " + c.label + "'s first sign-in answered " + first.status + " (landing " + JSON.stringify(first.landing) + "), not the page for a person nobody added");
+    check(first.page.includes(NOT_INVITED_TITLE), "colleague " + c.label + "'s first sign-in did not show " + JSON.stringify(NOT_INVITED_TITLE));
+    const shown = objectIdOnPage(first.page);
+    check(shown === c.person.oid, "the page shows object ID " + JSON.stringify(shown) + ", not the one the stand-in signed in");
+    check(!c.jar.has(SESSION_COOKIE), "DeckTerm gave a session to a person nobody added");
+    // 8.7, step 2: the owner adds them by that object ID (the Users panel's
+    // "Add a person" form: POST /api/users with provider oidc).
+    const add = await apiAs(ownerJar, "POST", "/api/users", { provider: "oidc", objectId: shown, email: c.person.email, displayName: c.person.name, role: "member" });
+    const added = await jsonOf(add);
+    const user = added.user as { id?: unknown } | undefined;
+    check(add.status === 200 && typeof user?.id === "string", "adding colleague " + c.label + " answered " + add.status + " " + JSON.stringify(added.reason ?? added.error ?? null));
+    c.userId = user.id as string;
+    // Section 7 step 5 and 8.7: "Unix account", "Link" (POST /api/os-mappings).
+    const link = await apiAs(ownerJar, "POST", "/api/os-mappings", { userId: c.userId, osUsername: c.unix });
+    const linked = await jsonOf(link);
+    check(link.status === 200, "linking colleague " + c.label + " to " + c.unix + " answered " + link.status + " " + JSON.stringify(linked.reason ?? linked.error ?? null) + (linked.message ? " (" + String(linked.message) + ")" : ""));
+    check(typeof linked.rootProvisioned === "string" && linked.rootProvisioned, "the link did not give " + c.unix + "'s home as a folder (rootProvisioned " + JSON.stringify(linked.rootProvisioned ?? null) + "): the home did not pass DeckTerm's checks");
+    c.homeRootId = linked.rootProvisioned as string;
+    const roots = ((await jsonOf(await apiAs(ownerJar, "GET", "/api/foundation/status"))).roots ?? []) as Array<{ id?: string; path?: string }>;
+    const root = roots.find((r) => r.id === c.homeRootId);
+    check(root?.path === c.home, "the folder the link gave is " + JSON.stringify(root?.path ?? null) + ", not " + c.home);
+    // 8.7: "Folders", "Give folder" gives root.use and terminal.create on
+    // the folder, whatever of the two is still missing (web/users-admin.js).
+    const grants = ((await jsonOf(await apiAs(ownerJar, "GET", "/api/grants?userId=" + encodeURIComponent(c.userId)))).grants ?? []) as Array<{ capability?: string; resourceType?: string; resourceId?: string }>;
+    for (const capability of ["root.use", "terminal.create"]) {
+      if (grants.some((g) => g.capability === capability && g.resourceType === "root" && g.resourceId === c.homeRootId)) continue;
+      const give = await apiAs(ownerJar, "POST", "/api/grants", { userId: c.userId, capability, resourceType: "root", resourceId: c.homeRootId });
+      const given = await jsonOf(give);
+      check(give.status === 200, "giving colleague " + c.label + " " + capability + " on their home answered " + give.status + " " + JSON.stringify(given.reason ?? given.error ?? null));
+    }
+    // 8.7, step 3: the colleague signs in again and is in.
+    const again = await signIn(c.person, c.jar);
+    check(again.status === 302 && c.jar.has(SESSION_COOKIE), "colleague " + c.label + "'s second sign-in answered " + again.status + " (landing " + JSON.stringify(again.landing) + ") without a session");
+    const who = await jsonOf(await apiAs(c.jar, "GET", "/api/auth/me"));
+    check(who.role === "member", "colleague " + c.label + " is signed in with role " + String(who.role) + ", not member");
+  }
+});
+
+step("U14", async () => {
+  for (const c of colleagues) {
+    const res = await apiAs(c.jar, "POST", "/api/terminals", { cwd: c.home, cols: 80, rows: 24 });
+    const body = await jsonOf(res);
+    check(res.status === 200 && typeof body.id === "string", "colleague " + c.label + " opening a terminal in their home answered " + res.status + " " + JSON.stringify(body.reason ?? body.error ?? null));
+    c.terminalId = body.id as string;
+    // Inside: what the shell itself says.
+    const tag = "who" + c.label.toLowerCase();
+    const probe = identityProbe(tag);
+    const answer = await inTerminal(c.jar, c.terminalId, probe.command, probe.pattern);
+    const inside = readIdentity(answer.text, tag);
+    check(inside, "the terminal's answer could not be read");
+    say("colleague " + c.label + "'s terminal says: pid " + inside.pid + ", uid " + inside.uid + ", user " + inside.user);
+    check(inside.uid === c.uid && inside.user === c.unix, "colleague " + c.label + "'s shell says uid " + inside.uid + " (" + inside.user + "), not " + c.uid + " (" + c.unix + ")");
+    check(inside.uid !== me().uid, "colleague " + c.label + "'s shell runs as the service account");
+    c.shellPid = inside.pid;
+    // Outside: the process's owner as root sees it.
+    const owner = await processOwner(inside.pid);
+    check(owner, "as root, no process " + inside.pid + " was found");
+    check(owner.uid === c.uid && owner.uid !== me().uid, "as root, the shell " + inside.pid + " belongs to uid " + owner.uid + " (" + owner.user + "), not " + c.uid + " (" + c.unix + ")");
+    // Facts: everything that runs under the account, and its tmux unit.
+    await run(["sudo", "-n", "ps", "-o", "pid=,uid=,user=,cmd=", "-u", String(c.uid)], { label: "as root: every process of " + c.unix });
+    await run(["sudo", "-n", "systemctl", "status", "--no-pager", "--lines=0", "deckterm-tmuxsrv-" + c.uid + ".scope"], { label: "as root: the tmux unit of " + c.unix });
+  }
+});
+
+step("U15", async () => {
+  const [a, b] = colleagues as [Colleague, Colleague];
+  // Each one leaves a marker in their own home, through their own shell, with
+  // the shell's default mode (readable by all): only the closed home keeps it
+  // private, as section 7 says.
+  for (const c of colleagues) {
+    c.marker = "WALL" + c.label + "-" + crypto.randomUUID().slice(0, 8);
+    const [label, rest] = c.marker.split("-") as [string, string];
+    await inTerminal(c.jar, c.terminalId, "printf '%s-%s\\n' " + label + " " + rest + " > ~/wall-check.txt; echo made-$((6*7))", /made-42/);
+    const st = await run(["sudo", "-n", "stat", "-c", "%U %a", join(c.home, "wall-check.txt")], { label: "as root: the marker file of " + c.unix });
+    check(st.out.trim().startsWith(c.unix + " "), "the marker file in " + c.home + " is not " + c.unix + "'s own: " + JSON.stringify(st.out.trim()));
+  }
+  // 1. B attaches to A's terminal.
+  const attach = await attachAs(b.jar, a.terminalId);
+  check(!attach.opened, "colleague B attached to colleague A's terminal (the WebSocket opened)");
+  say("B's attach to A's terminal was refused (close code " + String(attach.closeCode ?? "none") + ")");
+  // 2. B lists and reads A's home through the Files routes.
+  const listing = await apiAs(b.jar, "GET", "/api/browse?path=" + encodeURIComponent(a.home));
+  const listingText = await listing.text();
+  check(listing.status >= 400, "colleague B listed colleague A's home: GET /api/browse answered " + listing.status);
+  check(!listingText.includes("wall-check.txt") && !listingText.includes(a.marker), "the refused listing of A's home still names A's file");
+  const read = await apiAs(b.jar, "GET", "/api/files/content?path=" + encodeURIComponent(join(a.home, "wall-check.txt")));
+  const readText = await read.text();
+  check(read.status >= 400, "colleague B read a file in colleague A's home: GET /api/files/content answered " + read.status);
+  check(!readText.includes(a.marker), "the refused read of A's file still holds A's marker");
+  say("B's Files requests for A's home were refused (" + listing.status + " and " + read.status + ")");
+  // 3. A's shell reads a file in B's home.
+  const cross = await inTerminal(a.jar, a.terminalId, "cat " + join(b.home, "wall-check.txt") + " 2>&1; echo crossed-$((6*7))", /crossed-42/);
+  check(!cross.text.includes(b.marker), "colleague A's shell read colleague B's file");
+  check(cross.text.includes("Permission denied"), "colleague A's shell did not say Permission denied for B's file; it showed: " + JSON.stringify(cross.text.slice(-300)));
+  say("A's shell could not read B's file: Permission denied");
+});
+
+step("U16", async () => {
+  const a = colleagues[0]!;
+  const pidBefore = await unitProperty("MainPID");
+  // The documented way (install guide 7 step 4, 8.6): as the service account.
+  const restart = await as(["systemctl", "--user", "restart", UNIT]);
+  check(restart.code === 0, failed("systemctl --user restart " + UNIT, restart));
+  await healthy("DeckTerm after systemctl --user restart", 40_000);
+  const pidAfter = await unitProperty("MainPID");
+  check(pidAfter !== pidBefore && pidAfter !== "0", "the service's main process did not change (" + pidBefore + " before, " + pidAfter + " after)");
+  const deadline = Date.now() + 20_000;
+  let ids: string[] = [];
+  while (true) {
+    const res = await apiAs(a.jar, "GET", "/api/terminals");
+    const body = (await res.json().catch(() => [])) as unknown;
+    const list = (Array.isArray(body) ? body : ((body as { terminals?: unknown[] }).terminals ?? [])) as Array<{ id?: string }>;
+    ids = list.map((t) => String(t.id));
+    if (ids.includes(a.terminalId)) break;
+    check(Date.now() < deadline, "colleague A's terminal is not listed after the restart (listed: " + ids.length + ")");
+    await Bun.sleep(1000);
+  }
+  const probe = identityProbe("again");
+  const answer = await inTerminal(a.jar, a.terminalId, probe.command, probe.pattern, 20_000);
+  const inside = readIdentity(answer.text, "again");
+  check(inside, "the terminal's answer after the restart could not be read");
+  check(inside.uid === a.uid, "after the restart A's shell says uid " + inside.uid + ", not " + a.uid);
+  check(inside.pid === a.shellPid, "after the restart A's terminal answers from shell " + inside.pid + ", not the shell " + a.shellPid + " it had before");
+  const owner = await processOwner(inside.pid);
+  check(owner?.uid === a.uid, "as root, A's shell " + inside.pid + " belongs to " + JSON.stringify(owner?.line ?? null) + " after the restart");
+});
+
+step("U17", async () => {
+  // The Setup doctor (More, Setup, Run Doctor) as the owner's browser asks
+  // it, behind the reverse proxy of 8.5 (X-Forwarded-Proto https).
+  const res = await apiAs(ownerJar, "GET", "/api/onboarding/doctor?publicOrigin=" + encodeURIComponent(PUBLIC_ORIGIN), undefined, { "x-forwarded-proto": "https" });
+  const body = await jsonOf(res);
+  check(res.status === 200 && Array.isArray(body.checks), "GET /api/onboarding/doctor answered " + res.status);
+  const checks = body.checks as Array<{ id?: string; status?: string; message?: string }>;
+  const lines = checks.map((c) => String(c.status).toUpperCase() + " [" + String(c.id) + "] " + String(c.message));
+  keep("isolation-doctor.txt", lines.join("\n") + "\n");
+  show("the Setup doctor's lines (" + checks.length + ")", lines.join("\n"));
+  show("the Setup doctor's warnings", lines.filter((l) => l.startsWith("WARNING")).join("\n") || "(none)");
+  // The guide's command-line doctor (1.7), printed for the reader; the
+  // assertions below are on the Setup doctor, which also checks the root helper.
+  const cli = await as(["bash", "-c", GUIDE_CLI_DOCTOR], { cwd: me().home, timeoutMs: 20_000, label: "as " + SERVICE_ACCOUNT + ": " + GUIDE_CLI_DOCTOR });
+  keep("isolation-cli-doctor.txt", cli.out);
+  const broker = checks.find((c) => c.id === BROKER_DOCTOR_ID);
+  check(broker, "the Setup doctor printed no line about the root helper (" + BROKER_DOCTOR_ID + ")");
+  check(broker.status === "ok" && BROKER_FITS.test(String(broker.message)), "the Setup doctor says about the root helper: " + String(broker.status) + ": " + String(broker.message));
+  // The pass sets up no reverse proxy (install guide 8.5), so a line that
+  // says nginx is not installed is expected; any other failed line is not.
+  const failedLines = lines.filter((l) => l.startsWith("FAILED") && !l.endsWith(NO_PROXY_DOCTOR_FAILURE));
+  check(failedLines.length === 0, "the Setup doctor printed " + failedLines.length + " failed line(s) besides the missing nginx:\n" + failedLines.map((l) => "    " + l).join("\n"));
+});
+
+step(
+  "U99",
+  async () => {
+    // After an earlier break it looks for whatever the run has produced.
+    check(token || keyLines.length > 0, "neither a setup token (U10) nor the key (U04) was read, so there is nothing to look for yet");
+    if (!token) say("no setup token was read (U10 did not run), so only the key and the session cookies are looked for");
+    const sources: Array<[string, string]> = [["the job log so far", readFileSync(join(LOG_DIR, "job.log"), "utf8")]];
+    for (const name of readdirSync(LOG_DIR).filter((n) => n.endsWith(".txt")).sort()) sources.push([name, readFileSync(join(LOG_DIR, name), "utf8")]);
+    sources.push(["the installer's output as printed", installerOutputs.join("\n")]);
+    const system = await run(["sudo", "-n", "journalctl", "--no-pager", "-o", "json", "--since", journalSince], { quiet: true, timeoutMs: 25_000 });
+    check(system.code === 0, "journalctl failed (exit " + system.code + ")");
+    sources.push(["the journal (every unit and account, since the job began)", journalMessages(system.out).join("\n")]);
+    const own = await as(["journalctl", "--user", "--no-pager", "-o", "json"], { quiet: true, timeoutMs: 25_000 });
+    sources.push(["the account's own journal (journalctl --user)", journalMessages(own.out).join("\n")]);
+    const helperLog = await run(["sudo", "-n", "cat", "/var/log/deckterm-broker.log"], { quiet: true });
+    sources.push(["the root helper's log", helperLog.out]);
+    say("looked for the token, the key and " + sessionValues.length + " session cookie(s) in: " + sources.map(([name, text]) => name + " (" + text.length + " characters)").join(", "));
+    const cookies = sessionValues.map((value, i): [string, string] => ["session cookie " + (i + 1), value]);
+    const leaks = sources.flatMap(([name, text]) => [
+      ...(token ? secretTraces(text, token).map((trace) => name + " holds " + trace) : []),
+      ...(keyLines.some((line) => text.includes(line)) ? [name + " holds a line of the private key"] : []),
+      ...valueTraces(text, cookies).map((what) => name + " holds " + what),
+    ]);
+    check(leaks.length === 0, "a secret leaked: " + leaks.join("; "));
+  },
+  { always: true },
+);
