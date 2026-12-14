@@ -233,6 +233,12 @@ test.describe("Mobile Files modal keyboard contract", () => {
       explorer.getByRole("button", { name: "Close", exact: true }),
     ).toHaveCount(0);
     await expect(first).toBeFocused();
+    // The list must have arrived first: a list that lands between the two key
+    // presses changes which control is the last one in the sheet.
+    await expect(explorer.locator("#file-explorer-list")).toHaveAttribute(
+      "aria-busy",
+      "false",
+    );
     // Shift+Tab from the first control wraps to the last one inside the sheet.
     await page.keyboard.press("Shift+Tab");
     await expect(first).not.toBeFocused();
