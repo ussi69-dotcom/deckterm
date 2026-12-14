@@ -44,7 +44,7 @@ What the probe showed:
 | `scripts/backup-state.sh` | the same; Bun also loaded a `.env` from that folder | `--config=/dev/null`, for the same reason; after release 1.0.0-rc.5 also `--no-env-file`, and the wrapper names its release's settings file with `--settings-file`, from which the backup reads `DECKTERM_BACKUP_KEEP` as data (below) |
 | `scripts/isolation-on.sh` (new in this release) | | changes into the release's folder first |
 | `scripts/fresh-install-e2e/run.sh --list` (CI only) | started Bun before its change into the checkout | changes into the checkout first |
-| `scripts/deploy_release.sh`, `scripts/rollback_release.sh` (after release 1.0.0-rc.5) | started the tools they trust in the folder the driver was started in, and the backup and the first install's question about the state folder in the folder above the driver | every trusted tool starts through `run_trusted` (`--no-env-file --config=/dev/null`); the two starts that need the settings keep `--env-file="$shared_env"` and add `--config=/dev/null`; the package install and the trial server stay in the release folder the driver makes |
+| `scripts/deploy_release.sh`, `scripts/rollback_release.sh` (after release 1.0.0-rc.5) | started the tools they trust in the folder the driver was started in, and the backup and the first install's question about the state folder in the folder above the driver | every trusted tool starts through `run_trusted` (`--no-env-file --config=/dev/null`); the two starts that need the settings keep `--env-file="$shared_env"` and add `--config=/dev/null`; the package install and the trial server stay in the release folder the driver makes; the deploy driver refuses a settings-file path that is not absolute (it is used after changes of folder, and the release's `.env` link is made to it as written) |
 | `scripts/upgrade.sh`, `scripts/rollback.sh`, `scripts/root-helper-lines.sh`, `scripts/backup-offhost.sh` | already started every Bun after a change into a release folder (or `/`) | unchanged |
 
 **The backup command and `.env` (after release 1.0.0-rc.5).** Bun also loads a `.env` from the folder
@@ -70,9 +70,14 @@ made it keep the default 7. Now:
   wrapper names, then the default 7. An empty or all-blank value counts as not set in the environment
   and in the file, so the next source applies; before, it kept one set. Every number gets the same
   checks (rounded down, at least 1, so `0` and negative numbers keep one; anything else is 7).
-- A named settings file that is missing, unreadable, not UTF-8 text or ends inside an unfinished quoted
-  value or a continued line gives no number: the default applies and one line on the error output says
-  that the file could not be read for the number. The backup still runs.
+- **A number that is set but unclear never deletes.** The project's parser keeps a comment after an
+  unquoted value, where Bun's own loader dropped it: `DECKTERM_BACKUP_KEEP=30 # monthly` read 30 before
+  and is not a number now. Reading that as the default 7 would have deleted 23 sets on the next
+  hand-run. So a value that is set, not empty and not a number (in the environment or in the named
+  file), and a named settings file that is there but cannot be read or understood (permission, not
+  UTF-8 text, an unfinished quoted value or continued line, no parser beside the tool), delete no older
+  set in that run; the backup still runs and one line on the error output says why and how to write the
+  number. A named file that does not exist means the default 7, with one line.
 
 A hand-run through the wrapper now keeps the number in the release's settings file from any folder.
 
@@ -85,6 +90,10 @@ The service unit starts Bun in the running release (`WorkingDirectory=`). The ba
   folder. The driver makes that folder itself (it refuses one that exists) and fills it from the release
   it deploys, which runs there anyway. `bun install` runs no preload entry, and `--config=/dev/null`
   would only drop the release's own install settings.
+- **The folder a release is deployed from is the release.** `SOURCE_DIR`, or without it the folder the
+  driver is started in, is copied and run as the service, so whoever can write it decides what runs,
+  with or without a `bunfig.toml`. That is what the driver is for, not something this change can close;
+  `deploy/README.md` now says so, and says what the manifest of a release archive checks.
 - **The drivers' change takes effect one upgrade late.** `upgrade.sh`, `rollback.sh` and the deploy
   workflow run the driver of the release that is running, so the upgrade that installs the changed
   driver is still run by the old one. The documents that show a driver started by hand
@@ -129,6 +138,15 @@ deletes nothing; and an empty value counts as not set in the environment and in 
 One independent review (Codex, text only) of this slice together with the isolation switch's last
 round. It accepted the wrapper changes, asked for a positive control in the planted-file cases (there
 is one) and named the `.env` of the backup command (above).
+
+The two parts after release 1.0.0-rc.5 (the backup's number, the release drivers) had one independent
+review of their own (Codex, text only). It asked for two things in the drivers, and both are taken in
+the way that fits: the folder a release is deployed from is stated as a precondition (above), and a
+settings-file path that is not absolute is refused. It doubted that the project's parser reads the
+number as Bun's loader did; a probe showed four forms that differ (`30 # monthly` among them), which
+became the rule that an unclear number never deletes. It also had the static rule count a flag only
+among Bun's own options. Declined, with the reason: a file that ends in a continuation with nothing
+after it (the value is the same under every reading).
 
 ## Leads
 

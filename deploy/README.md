@@ -268,6 +268,8 @@ bash <the release to install>/scripts/deploy_release.sh --first-install <release
 
 There is no active release yet, so the driver and its safety tools come from the release being installed. The command starts in the release's folder because Bun reads a `bunfig.toml` from the folder it is started in.
 
+The folder a release is deployed from is the release itself: `SOURCE_DIR`, or without it the folder the driver is started in. The driver copies that folder into the new release folder and runs the copy as the service, so whoever can write that folder before or while the driver copies it decides what DeckTerm runs. Deploy only from a folder that only the deploy account can write. An archive made by `scripts/build-release.ts` (the archive of a GitHub release) carries `MANIFEST.sha256`: the driver checks the folder and its copy against it and refuses any difference, and `scripts/upgrade.sh` also pins that manifest to the archive it checked against `SHA256SUMS` (`RELEASE_MANIFEST_SHA256`). A commit archive (what Deploy Main sends) or a checkout has no manifest, and then nothing is checked.
+
 What it does differently from an upgrade:
 
 - it takes the same host lock as deploy and rollback first (exit 75 when another one is running);

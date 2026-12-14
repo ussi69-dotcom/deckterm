@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import {
@@ -271,6 +271,13 @@ function createDeployFixture(
   };
 }
 
+// Every driver run gets a scratch HOME unless a case names its own. The
+// backup's --use-server-state-default falls back to HOME/.deckterm, and on a
+// machine that runs DeckTerm the real home holds the live state folder: a
+// case whose settings file is not read must never reach it.
+const scratchHome = mkdtempSync(join(tmpdir(), "deckterm-deploy-home-"));
+afterAll(() => rmSync(scratchHome, { recursive: true, force: true }));
+
 async function runShell(
   script: string,
   args: string[],
@@ -279,7 +286,7 @@ async function runShell(
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const child = Bun.spawn(["bash", script, ...args], {
     cwd,
-    env: { ...process.env, ...env },
+    env: { ...process.env, HOME: scratchHome, ...env },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -2063,3 +2070,75 @@ test("a driver run from a copy reads no bunfig.toml from the folder above it, in
     expect(bun.read().filter((s) => s.probe !== null)).toEqual([]);
   }
 }, 60_000);
+
+
+// ── A settings-file path that is not absolute ─────────────────────────────
+// The driver uses the settings-file path after changes of folder (the backup,
+// the first install's state question, the trial server) and links the
+// release's .env to it as written, so a relative path would name a different
+// file in each place. It is refused before anything is created.
+
+const RELATIVE_ENV_REFUSAL = (path: string) =>
+  "Refused: the shared settings file " + path +
+  " is not an absolute path; set SHARED_ENV (or DEPLOY_ROOT or SHARED_DIR) to an absolute path. Nothing was changed.";
+
+/** Every path under the fixture root, with a link's target: equal before and
+ *  after means the run created, removed and relinked nothing. */
+function fixtureTree(root: string): string[] {
+  const out: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const path = join(dir, entry.name);
+      if (entry.isSymbolicLink()) out.push(path + " -> " + readlinkSync(path));
+      else if (entry.isDirectory()) {
+        out.push(path + "/");
+        walk(path);
+      } else out.push(path);
+    }
+  };
+  walk(root);
+  return out;
+}
+
+test("a relative SHARED_ENV is refused before anything is created, in an upgrade and in a first install", async () => {
+  for (const firstInstall of [false, true]) {
+    const setup = firstInstall ? createFirstInstallFixture() : createDeployFixture(false);
+    const [targetPort, candidatePort] = await twoFreePorts();
+    const env = firstInstall
+      ? firstInstallEnv(setup as FirstInstallFixture, targetPort, candidatePort)
+      : deployEnv(setup, targetPort, candidatePort);
+    env.SHARED_ENV = "./shared/.env";
+    // HOME is the fixture's: without the refusal the backup would otherwise
+    // fall back to HOME/.deckterm.
+    env.HOME = setup.root;
+    // The file exists, seen from the folder the driver is started in.
+    expect(existsSync(join(setup.deployRoot, "shared", ".env"))).toBe(true);
+    const before = fixtureTree(setup.root);
+
+    const result = await runShell(driver, firstInstall ? ["--first-install", "relative-env"] : ["relative-env"], env, setup.deployRoot);
+
+    expect([result.exitCode, result.stderr, result.stdout]).toEqual([1, RELATIVE_ENV_REFUSAL("./shared/.env") + "\n", ""]);
+    // No release folder, no backup set, no candidate, no lock file, the same links.
+    expect(fixtureTree(setup.root)).toEqual(before);
+  }
+}, 30_000);
+
+test("a relative DEPLOY_ROOT without SHARED_ENV is refused the same way", async () => {
+  for (const firstInstall of [false, true]) {
+    const setup = firstInstall ? createFirstInstallFixture() : createDeployFixture(false);
+    const [targetPort, candidatePort] = await twoFreePorts();
+    const env = firstInstall
+      ? firstInstallEnv(setup as FirstInstallFixture, targetPort, candidatePort)
+      : deployEnv(setup, targetPort, candidatePort);
+    env.DEPLOY_ROOT = "deploy";
+    delete env.SHARED_ENV;
+    env.HOME = setup.root;
+    expect(existsSync(join(setup.root, "deploy", "shared", ".env"))).toBe(true);
+    const before = fixtureTree(setup.root);
+
+    const result = await runShell(driver, firstInstall ? ["--first-install", "relative-root"] : ["relative-root"], env, setup.root);
+
+    expect([result.exitCode, result.stderr, result.stdout]).toEqual([1, RELATIVE_ENV_REFUSAL("deploy/shared/.env") + "\n", ""]);
+    expect(fixtureTree(setup.root)).toEqual(before);
+  }
+}, 30_000);

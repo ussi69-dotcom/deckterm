@@ -123,6 +123,14 @@ if [[ ! -d "$source_dir" ]]; then
   echo "Source directory not found: $source_dir" >&2
   exit 1
 fi
+# The settings file is used after changes of folder (the backup, the first
+# install's state question, the trial server) and the release's .env link
+# points to it as written, so a relative path would name another file in each
+# place. Refused before anything is created or read through it.
+if [[ "$shared_env" != /* ]]; then
+  echo "Refused: the shared settings file $shared_env is not an absolute path; set SHARED_ENV (or DEPLOY_ROOT or SHARED_DIR) to an absolute path. Nothing was changed." >&2
+  exit 1
+fi
 if [[ ! -f "$shared_env" ]]; then
   echo "Shared environment file not found: $shared_env" >&2
   exit 1
