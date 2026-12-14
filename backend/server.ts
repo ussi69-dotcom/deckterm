@@ -2600,17 +2600,22 @@ type AppliedIsolationDecisions = {
 
 /** The limit of each of the two tmux calls for a row opened before
  *  isolation (whether its shared session is there, then the stop): a quarter
- *  of the start-up deadline each, so the two together stay within half of it.
- *  Each tmux process is killed at its limit. */
+ *  of the start-up deadline each. Each tmux client has its own limit and is
+ *  killed at it; this is no bound on the two calls together. */
 const LEGACY_SHARED_CALL_TIMEOUT_MS = Math.max(
   50,
   Math.floor(STARTUP_TMUX_TIMEOUT_MS / 4),
 );
 
+/** One stop in flight per session name, shared by start-up and a restore
+ *  (both reach applyIsolationDecisions): a second caller gets the first
+ *  one's result. An entry goes when its stop settles. */
+const legacySharedStopsInFlight = new Map<string, Promise<LegacySharedSessionResult>>();
+
 /** Ends the shared tmux session of a row opened before isolation, as the
  *  service account: liveness first, then one bounded stop by exact name
  *  (backend/services/legacy-shared-session.ts). `mayStop` is asked right
- *  before the stop starts.
+ *  after the liveness answer.
  *
  *  killTmuxSessionIfLast is not used here: its check that no other DeckTerm
  *  view uses the session has nothing to find. No handle of a terminal that is
@@ -2623,7 +2628,27 @@ const LEGACY_SHARED_CALL_TIMEOUT_MS = Math.max(
  *  the process started with. A linked view shares its source's session name
  *  and must have its source's kind, so no brokered handle carries the
  *  session name of a row that is not brokered either. */
-function endLegacySharedSessionOfRow(
+async function endLegacySharedSessionOfRow(
+  sessionName: string,
+  mayStop: () => boolean,
+): Promise<LegacySharedSessionResult> {
+  const running = legacySharedStopsInFlight.get(sessionName);
+  if (running) {
+    const shared = await running;
+    // The first caller was superseded before its stop: this one tries again.
+    if (shared !== "not_reached") return shared;
+    return endLegacySharedSessionOfRow(sessionName, mayStop);
+  }
+  const attempt = startLegacySharedSessionStop(sessionName, mayStop).finally(() => {
+    if (legacySharedStopsInFlight.get(sessionName) === attempt) {
+      legacySharedStopsInFlight.delete(sessionName);
+    }
+  });
+  legacySharedStopsInFlight.set(sessionName, attempt);
+  return attempt;
+}
+
+function startLegacySharedSessionStop(
   sessionName: string,
   mayStop: () => boolean,
 ): Promise<LegacySharedSessionResult> {

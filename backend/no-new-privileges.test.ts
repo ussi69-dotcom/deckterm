@@ -6,6 +6,9 @@ import {
   NO_NEW_PRIVILEGES_NOTE,
   parseNoNewPrivs,
   readNoNewPrivs,
+  NO_NEW_PRIVILEGES_RUNNING_SERVICE,
+  cgroupNamesUnit,
+  readProcessCgroup,
   readProcessNoNewPrivs,
   unitNoNewPrivileges,
 } from "./no-new-privileges";
@@ -81,5 +84,25 @@ describe("readProcessNoNewPrivs (the isolation switch reads the running service'
 
   test("a running process's own flag, as its status file says", () => {
     expect(readProcessNoNewPrivs(process.pid)).toBe(readNoNewPrivs("/proc/self/status"));
+  });
+});
+
+describe("the running service's unit, from its cgroup (round 4)", () => {
+  const line = "0::/user.slice/user-1001.slice/user@1001.service/app.slice/deckterm.service\n";
+
+  test("a path segment that is exactly the unit's name puts the process in it", () => {
+    expect(cgroupNamesUnit(line, "deckterm.service")).toBe(true);
+    expect(cgroupNamesUnit(line, "deckterm")).toBe(false);
+    expect(cgroupNamesUnit(line.replace("deckterm.service", "other.service"), "deckterm.service")).toBe(false);
+    expect(cgroupNamesUnit("", "deckterm.service")).toBe(false);
+  });
+
+  test("the reader: no pid is null; this process's own file is read", () => {
+    expect(readProcessCgroup(0)).toBeNull();
+    expect(typeof readProcessCgroup(process.pid)).toBe("string");
+  });
+
+  test("the running-flag fix says what to do when the setting was already removed", () => {
+    expect(NO_NEW_PRIVILEGES_RUNNING_SERVICE.fix).toContain("restart DeckTerm with isolation still off");
   });
 });

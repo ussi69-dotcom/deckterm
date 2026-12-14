@@ -22,8 +22,17 @@ import {
   REFUSED_LEAD,
   RESTART_LEAD,
   SETTINGS_CHANGED_REFUSAL,
+  SERVICE_BASE_VARIABLES,
   USAGE,
+  alreadySetButUnseenLead,
   legacyBypassRefusal,
+  processLeftUnitRefusal,
+  serviceNotRunningRefusal,
+  serviceStatusUnreadableRefusal,
+  settingsFileMissingRefusal,
+  settingsFileNotReadByUnitRefusal,
+  unitNoNewPrivilegesUnreadable,
+  unsetEnvironmentRefusal,
   managerEnvironmentNames,
   managerVariableRefusal,
   otherEnvironmentFileRefusal,
@@ -71,10 +80,12 @@ function goodReport(): BrokerCheckReport {
   return { protocol: REQUIRED_BROKER_PROTOCOL, compatibleFrom: 1, namespace: "deckterm", files: hashes() };
 }
 
+const UNIT_CGROUP = "0::/user.slice/user-1001.slice/user@1001.service/app.slice/deckterm.service\n";
+
 function unitShow(
   noNewPrivileges = "no",
   environment = 'PATH=/usr/bin:/bin',
-  opts: { mainPid?: number | null; environmentFiles?: string[] } = {},
+  opts: { mainPid?: number | null; environmentFiles?: string[]; unsetEnvironment?: string[] } = {},
 ): UnitReading {
   const files = opts.environmentFiles ?? [settingsFile];
   return {
@@ -82,7 +93,9 @@ function unitShow(
     show: parseUnitShow(
       ["LoadState=loaded", "Environment=" + environment, ...files.map((f) => "EnvironmentFiles=" + f + " (ignore_errors=no)"), "NoNewPrivileges=" + noNewPrivileges, ""].join("\n"),
     ),
-    mainPid: opts.mainPid ?? null,
+    // A running service by default (round 4: the flag must be read).
+    mainPid: opts.mainPid === undefined ? 4242 : opts.mainPid,
+    unsetEnvironment: opts.unsetEnvironment ?? [],
   };
 }
 
@@ -95,9 +108,8 @@ function deps(over: Partial<IsolationOnDeps> = {}): IsolationOnDeps {
     readUnit: async () => unitShow(),
     // What CI's account shows: PATH and the like, no DECKTERM_ name.
     readManagerEnvironment: async () => ({ ok: true, names: ["HOME", "LANG", "PATH", "XDG_RUNTIME_DIR"] }),
-    serviceNoNewPrivs: () => {
-      throw new Error("the running service's flag must not be read without a main process");
-    },
+    serviceNoNewPrivs: () => "not_set",
+    serviceCgroup: () => UNIT_CGROUP,
     brokerCheck: async () => {
       brokerAsked++;
       return goodReport();
@@ -261,6 +273,7 @@ describe("once the owner exists", () => {
   test("with no terminal open the restart ends none", async () => {
     expect(await runIsolationOn([], deps())).toBe(0);
     expect(out).toContain(terminalsLine(0));
+    expect(terminalsLine(0)).toBe("No terminal opened under the service account is open now, so the restart ends none.");
     expect(out).not.toContain(DETACHED_PROGRAMS_LINE);
     expect(out.indexOf(terminalsLine(0))).toBeLessThan(out.indexOf(RESTART_LEAD));
   });
@@ -385,20 +398,86 @@ describe("what the command cannot see refuses, stricter than start-up (round 3)"
     expect(fileBytes()).toBe(before);
   });
 
-  test("the running service without the flag is named in what was checked; a stopped or unreadable one refuses nothing and is not named", async () => {
+  test("the running service without the flag: both places are named in what was checked", async () => {
     expect(await runIsolationOn([], deps({ readUnit: async () => unitShow("no", "PATH=/usr/bin:/bin", { mainPid: 4242 }), serviceNoNewPrivs: () => "not_set" }))).toBe(0);
-    expect(out[1]).toContain("the unit does not set NoNewPrivileges and the running service does not have the no-new-privileges flag,");
-    // Not running (MainPID=0): nothing is read (the default stand-in throws).
-    writeFileSync(settingsFile, fileBytes().replace("DECKTERM_OS_ISOLATION=1\n", ""));
-    out = [];
-    expect(await runIsolationOn([], deps({ readUnit: async () => unitShow("no", "PATH=/usr/bin:/bin", { mainPid: 0 }) }))).toBe(0);
-    expect(out[1]).toContain("the unit does not set NoNewPrivileges,");
-    expect(out[1]).not.toContain("running service");
-    // Its status file cannot be read.
-    writeFileSync(settingsFile, fileBytes().replace("DECKTERM_OS_ISOLATION=1\n", ""));
-    out = [];
-    expect(await runIsolationOn([], deps({ readUnit: async () => unitShow("no", "PATH=/usr/bin:/bin", { mainPid: 4242 }), serviceNoNewPrivs: () => "unknown" }))).toBe(0);
-    expect(out[1]).not.toContain("running service");
+    expect(out[1]).toContain("neither the unit nor the running service (process 4242) has the no-new-privileges flag,");
+  });
+
+  test("no evidence of the flag refuses before a write (round 4): an odd unit property, a service that is not running, an unreadable status file, a process that left the unit", async () => {
+    const before = fileBytes();
+    const cases: Array<[Partial<IsolationOnDeps>, string]> = [
+      [{ readUnit: async () => unitShow("maybe") }, unitNoNewPrivilegesUnreadable("deckterm.service")],
+      [{ readUnit: async () => unitShow("no", "PATH=/usr/bin:/bin", { mainPid: 0 }) }, serviceNotRunningRefusal("deckterm.service")],
+      [{ readUnit: async () => unitShow("no", "PATH=/usr/bin:/bin", { mainPid: null }) }, serviceNotRunningRefusal("deckterm.service")],
+      [{ serviceNoNewPrivs: () => "unknown" }, serviceStatusUnreadableRefusal(4242)],
+      [{ serviceCgroup: () => "0::/user.slice/user-1001.slice/user@1001.service/app.slice/other.service\n" }, processLeftUnitRefusal(4242, "deckterm.service")],
+      [{ serviceCgroup: () => null }, processLeftUnitRefusal(4242, "deckterm.service")],
+    ];
+    for (const [over, line] of cases) {
+      err = [];
+      out = [];
+      expect(await runIsolationOn([], deps(over))).toBe(1);
+      expect(err.slice(1)).toEqual(["  - " + line]);
+      expect(fileBytes()).toBe(before);
+    }
+    expect(serviceNotRunningRefusal("x")).toContain("Start DeckTerm, then run this command again.");
+    expect(processLeftUnitRefusal(1, "x")).toContain("Run this command again.");
+  });
+
+  test("the running-flag refusal says what to do when the setting was already removed (round 4)", () => {
+    expect(runningNoNewPrivsRefusal(4242)).toContain("If it was already removed there, restart DeckTerm with isolation still off");
+  });
+
+  test("a name the start-up check of the settings reads, set only in the account's systemd environment, refuses; PATH and a name it never reads do not (round 4)", async () => {
+    writeFileSync(settingsFile, fileBytes().replace("CF_ACCESS_REQUIRED=1\n", ""));
+    const before = fileBytes();
+    const names = ["PATH", "CF_ACCESS_REQUIRED", "SOMETHING_NOBODY_READS"];
+    expect(await runIsolationOn([], deps({ readManagerEnvironment: async () => ({ ok: true, names }) }))).toBe(1);
+    expect(err).toContain("  - " + managerVariableRefusal("CF_ACCESS_REQUIRED", "~/apps/deckterm/shared/.env"));
+    expect(err.join("\n")).not.toContain("PATH is set in");
+    expect(err.join("\n")).not.toContain("SOMETHING_NOBODY_READS");
+    expect(fileBytes()).toBe(before);
+    expect(SERVICE_BASE_VARIABLES).toContain("PATH");
+  });
+
+  test("HOST and PORT, which start-up takes from the settings too, refuse when only the account's systemd environment sets them (round 4)", async () => {
+    writeFileSync(settingsFile, fileBytes().replace("HOST=127.0.0.1\n", "").replace("PORT=4173\n", ""));
+    const before = fileBytes();
+    const names = ["PATH", "HOST", "PORT"];
+    expect(await runIsolationOn([], deps({ readManagerEnvironment: async () => ({ ok: true, names }) }))).toBe(1);
+    expect(err).toContain("  - " + managerVariableRefusal("HOST", "~/apps/deckterm/shared/.env"));
+    expect(err).toContain("  - " + managerVariableRefusal("PORT", "~/apps/deckterm/shared/.env"));
+    expect(fileBytes()).toBe(before);
+  });
+
+  test("the unit must read the settings file (round 4): none listed, or another file only, refuses", async () => {
+    for (const files of [[], [join(home, "other.env")]]) {
+      err = [];
+      expect(await runIsolationOn([], deps({ readUnit: async () => unitShow("no", "PATH=/usr/bin:/bin", { environmentFiles: files }) }))).toBe(1);
+      expect(err).toContain("  - " + settingsFileNotReadByUnitRefusal("deckterm.service", "~/apps/deckterm/shared/.env"));
+    }
+  });
+
+  test("a settings file that does not exist is its own refusal, not 'another file' (round 4)", async () => {
+    rmSync(settingsFile);
+    expect(await runIsolationOn([], deps())).toBe(1);
+    expect(err.slice(1)).toEqual(["  - " + settingsFileMissingRefusal("~/apps/deckterm/shared/.env")]);
+  });
+
+  test("a unit with UnsetEnvironment= refuses (round 4)", async () => {
+    expect(await runIsolationOn([], deps({ readUnit: async () => unitShow("no", "PATH=/usr/bin:/bin", { unsetEnvironment: ["DECKTERM_OS_ISOLATION"] }) }))).toBe(1);
+    expect(err.slice(1)).toEqual(["  - " + unsetEnvironmentRefusal("deckterm.service", ["DECKTERM_OS_ISOLATION"])]);
+  });
+
+  test("with DECKTERM_OS_ISOLATION=1 set already, what the unit hides still refuses: exit 1 and no Nothing to do (round 4)", async () => {
+    writeFileSync(settingsFile, fileBytes() + "DECKTERM_OS_ISOLATION=1\n");
+    const other = join(home, "other.env");
+    expect(await runIsolationOn([], deps({ readUnit: async () => unitShow("no", "PATH=/usr/bin:/bin", { environmentFiles: [settingsFile, other] }) }))).toBe(1);
+    expect(out).toEqual([]);
+    expect(err).toEqual([
+      alreadySetButUnseenLead("~/apps/deckterm/shared/.env"),
+      "  - " + otherEnvironmentFileRefusal("~/other.env", "deckterm.service", "~/apps/deckterm/shared/.env"),
+    ]);
   });
 
   test("an EnvironmentFile= that is not the settings file refuses and is named; a link to the settings file does not", async () => {

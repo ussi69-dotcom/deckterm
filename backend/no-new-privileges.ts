@@ -43,6 +43,28 @@ export function readProcessNoNewPrivs(pid: number | null | undefined): NoNewPriv
   return readNoNewPrivs(`/proc/${pid}/status`);
 }
 
+/** /proc/<pid>/cgroup as text, null for no pid or a file that cannot be
+ *  read (the process is gone). Kept apart from readProcessNoNewPrivs. */
+export function readProcessCgroup(pid: number | null | undefined): string | null {
+  if (!Number.isInteger(pid) || (pid as number) <= 0) return null;
+  try {
+    return readFileSync(`/proc/${pid}/cgroup`, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/** Whether a cgroup file's text puts the process in that unit: one path
+ *  segment of one line is exactly the unit's name. Pure. */
+export function cgroupNamesUnit(cgroupText: string, unit: string): boolean {
+  return String(cgroupText || "")
+    .split("\n")
+    .some((line) => {
+      const path = line.split(":").slice(2).join(":");
+      return path.split("/").includes(unit);
+    });
+}
+
 /** A unit's NoNewPrivileges= property as `systemctl show` prints it. It is
  *  the unit's own setting: a flag another sandboxing setting turns on is not
  *  in it (the Setup panel, which reads the real flag, sees that too). */
@@ -65,7 +87,7 @@ export const NO_NEW_PRIVILEGES_ISOLATION = {
  *  unit says "no", and a restart then starts the service with it again. */
 export const NO_NEW_PRIVILEGES_RUNNING_SERVICE = {
   where: "the running service has the flag, and a restart inherits it from this account's systemd",
-  fix: "Remove NoNewPrivileges= where this account's systemd gets it (the unit and its drop-ins, systemctl --user cat <unit>, or the user manager's own unit, user@.service, and its drop-ins), then restart; or leave isolation off.",
+  fix: "Remove NoNewPrivileges= where this account's systemd gets it (the unit and its drop-ins, systemctl --user cat <unit>, or the user manager's own unit, user@.service, and its drop-ins), then restart; or leave isolation off. If it was already removed there, restart DeckTerm with isolation still off (the running process keeps the flag until then), then run this command again.",
 } as const;
 
 /** The doctors' note when isolation is off and the flag is set: it explains

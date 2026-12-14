@@ -82,6 +82,20 @@ describe("endLegacySharedSession", () => {
     expect(await endLegacySharedSession("dk_t1", d)).toBe("not_ended");
   });
 
+  test("a probe that times out after the caller was superseded returns not_reached, not not_ended", async () => {
+    let wanted = true;
+    const { d, calls } = deps({
+      liveness: async (name, ms) => {
+        calls.push(`liveness:${name}:${ms}`);
+        wanted = false;
+        return { liveness: "unknown", timedOut: true };
+      },
+      mayStop: () => wanted,
+    });
+    expect(await endLegacySharedSession("dk_t1", d)).toBe("not_reached");
+    expect(calls).toEqual(["liveness:dk_t1:300"]);
+  });
+
   test("no stop starts when mayStop says no after the liveness answer", async () => {
     let wanted = true;
     const { d, calls } = deps({

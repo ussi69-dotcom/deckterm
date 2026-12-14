@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { UNIT_SHOW_PROPERTIES, checkedUnitName, parseShowEnvironment, parseUnitShow, unitMainPid } from "./systemd-unit-show";
+import { UNIT_SHOW_PROPERTIES, checkedUnitName, parseShowEnvironment, parseUnitShow, unitMainPid, unitUnsetEnvironment } from "./systemd-unit-show";
 
 // What `systemctl --user show <unit> -p ...` prints, written the way systemd
 // v255 writes it (shell_maybe_quote: see the comment in systemd-unit-show.ts).
@@ -156,5 +156,13 @@ describe("unitMainPid (the isolation switch only)", () => {
     const without = parseUnitShow(answer("4242").replace("MainPID=4242\n", ""));
     expect(withPid).toEqual(without);
     expect(withPid.unreadable).toBe(false);
+  });
+});
+
+describe("unitUnsetEnvironment (the isolation switch only)", () => {
+  test("an absent or empty line is an empty list; each entry is cut to its name", () => {
+    expect(unitUnsetEnvironment("LoadState=loaded\n")).toEqual([]);
+    expect(unitUnsetEnvironment("UnsetEnvironment=\n")).toEqual([]);
+    expect(unitUnsetEnvironment("UnsetEnvironment=DECKTERM_X CF_ACCESS_REQUIRED=1\n")).toEqual(["DECKTERM_X", "CF_ACCESS_REQUIRED"]);
   });
 });

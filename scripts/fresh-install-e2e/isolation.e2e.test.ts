@@ -883,8 +883,14 @@ step("U08", async () => {
     check(checked.code === 0, failed("visudo -c -f " + siteSource, checked));
     const placed = await run(["sudo", "-n", "install", "-m", "0440", "-o", "root", "-g", "root", siteSource, siteDropIn], { label: "as root: the site drop-in " + siteDropIn });
     check(placed.code === 0, failed("install " + siteDropIn, placed));
+    // The whole configuration's check reports each file. Its exit status also
+    // counts the machine's own files (on CI's runner a file of its own has
+    // the wrong mode), so only this file's own line is required.
     const whole = await run(["sudo", "-n", "visudo", "-c"], { label: "visudo -c with the site drop-in" });
-    check(whole.code === 0, failed("visudo -c with " + siteDropIn, whole));
+    check(
+      whole.out.split("\n").some((line) => line.trim() === siteDropIn + ": parsed OK"),
+      "visudo -c did not report " + siteDropIn + " as parsed OK (exit " + whole.code + "); its last lines:\n" + lastLines(whole.out),
+    );
     await Bun.sleep(500);
     const sinceSite = Date.now() * 1000;
     const withSite = await as(["sudo", "-n", ROOT_HELPER, "check"], { quiet: true });

@@ -178,7 +178,9 @@ const sharedCalls: string[] = [];
 // "alive"), then one exact stop. Per session name: what the stop answers
 // ("ok", "fail" or "hang"); a name not listed throws, as every other
 // question does.
-const sharedKillAnswers = new Map<string, "ok" | "fail" | "hang">();
+const sharedKillAnswers = new Map<string, "ok" | "fail" | "hang" | "defer">();
+// "defer": the stop answers "ended" only when the test says so.
+const deferredSharedStops: Array<() => void> = [];
 const sharedLivenessAnswers = new Map<string, "alive" | "missing" | "unknown" | "late">();
 // Per session name: run before the liveness answer (a row ended meanwhile).
 const sharedLivenessHooks = new Map<string, () => void | Promise<void>>();
@@ -310,6 +312,9 @@ beforeAll(async () => {
         // "hang": the stop does not answer; the real backend kills its tmux
         // client at the limit and says so.
         if (answer === "hang") return Bun.sleep(limit).then(() => "no_answer");
+        if (answer === "defer") {
+          return new Promise<string>((resolve) => deferredSharedStops.push(() => resolve("ended")));
+        }
         return "failed";
       }
       if (method === "sessionLivenessWithin") {
@@ -575,10 +580,9 @@ describe("start-up under isolation", () => {
       `sessionLivenessWithin:${sessionName("rs-alice-legacy")}`,
       `stopSessionExact:${sessionName("rs-alice-legacy")}`,
     ]);
-    // Each of the two calls has its own limit; together within half the
-    // start-up deadline.
-    expect(sharedLimits).toHaveLength(2);
-    expect(sharedLimits[0] + sharedLimits[1]).toBeLessThanOrEqual(STARTUP_DEADLINE_MS / 2);
+    // Each of the two tmux clients has its own limit, a quarter of the
+    // start-up deadline (limits, not a total time bound).
+    expect(sharedLimits).toEqual([STARTUP_DEADLINE_MS / 4, STARTUP_DEADLINE_MS / 4]);
     expect(status("rs-alice-legacy")).toBe("ended");
     expect(auditData("rs-alice-legacy")).toEqual({
       execKind: "legacy",
@@ -963,5 +967,33 @@ describe("a row opened before isolation whose shared tmux session cannot be ende
     expect(stoppedAt - started).toBeLessThan(STARTUP_DEADLINE_MS);
     expect(status("rs-legacy-beside")).toBe("ended");
     expect((auditData("rs-legacy-beside") as { sharedSession?: string }).sharedSession).toBe("ended");
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("start-up and a second caller for the same session share one stop and record one outcome (round 4)", async () => {
+    process.env.DECKTERM_OS_ISOLATION = "1";
+    db.query("UPDATE terminal_sessions SET status = 'ended' WHERE status = 'active'").run();
+    const owner = person("legacytwice", 62307);
+    row("rs-legacy-twice", owner, 62307, "legacy");
+    sharedKillAnswers.set(sessionName("rs-legacy-twice"), "defer");
+    const from = sharedCalls.length;
+    // Two judgements of the same still active row at once (start-up, and
+    // beside it a second one, as a restore does when the person opens it).
+    const first = reconcileSessionsOnStartup(db);
+    const second = reconcileSessionsOnStartup(db);
+    const stops = () => sharedCalls.slice(from).filter((call) => call.startsWith("stopSessionExact:")).length;
+    expect(await until(() => stops() >= 1)).toBe(true);
+    // Room for a second stop, if one were to start.
+    await Bun.sleep(300);
+    for (const answer of deferredSharedStops.splice(0)) answer();
+    await Promise.all([first, second]);
+    expect(sharedCalls.slice(from)).toEqual([
+      `sessionLivenessWithin:${sessionName("rs-legacy-twice")}`,
+      `stopSessionExact:${sessionName("rs-legacy-twice")}`,
+    ]);
+    expect(status("rs-legacy-twice")).toBe("ended");
+    expect(auditRows("rs-legacy-twice")).toEqual([
+      ["session.reconcile_denied", "deny", "isolation_reconcile_legacy_row"],
+    ]);
+    expect((auditData("rs-legacy-twice") as { sharedSession?: string }).sharedSession).toBe("ended");
   }, SLOW_MACHINE_TIMEOUT_MS);
 });

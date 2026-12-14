@@ -1085,7 +1085,7 @@ export const ISOLATION_ON_NO_OWNER =
 export const ISOLATION_ON_SWITCHED = "Per-user isolation is switched on in ~/apps/deckterm/shared/.env (DECKTERM_OS_ISOLATION=1); the file keeps its mode. Nothing was restarted.";
 export const ISOLATION_ON_NOTHING_TO_DO = "Nothing to do: DECKTERM_OS_ISOLATION=1 is already set in ~/apps/deckterm/shared/.env; nothing was written.";
 export const ISOLATION_ON_RESTART_LEAD = "It takes effect when DeckTerm restarts. Restart it as this account:";
-export const ISOLATION_ON_NO_TERMINAL = "No terminal is open now, so the restart ends none.";
+export const ISOLATION_ON_NO_TERMINAL = "No terminal opened under the service account is open now, so the restart ends none.";
 export const ISOLATION_ON_ONE_TERMINAL =
   "The restart ends the 1 terminal open now and the programs running in it: it was opened under the service account, and DeckTerm does not keep such a terminal with isolation on. Finish or save what runs there first:";
 export const ISOLATION_ON_DETACHED =

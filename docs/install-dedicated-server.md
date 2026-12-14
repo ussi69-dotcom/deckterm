@@ -839,13 +839,17 @@ which features are unavailable under it, and what survives a restart:
    `sudo`), DeckTerm's start-up check accepts the settings, and the root helper is
    installed for this account, is the running release's copy and answers in the
    protocol version this release needs. Because it cannot see every setting
-   DeckTerm starts with, it also refuses a unit that reads another settings file
-   (`EnvironmentFile=`), a `DECKTERM_` variable in this account's systemd
-   environment that neither the unit nor the settings file sets, a
-   `DECKTERM_STATE_DIR` that is not a full path, and
-   `DECKTERM_LEGACY_NO_BOOTSTRAP=1`. When a check fails it says what is wrong and
-   the one way on, writes nothing and exits with status 1; the same when the
-   settings file changed while it was checked. Otherwise it adds
+   DeckTerm starts with, it also refuses a unit that does not read the settings
+   file, reads another one (`EnvironmentFile=`) or removes variables
+   (`UnsetEnvironment=`), a variable in this account's systemd environment that
+   DeckTerm's start-up check would read and that neither the unit nor the
+   settings file sets, a `DECKTERM_STATE_DIR` that is not a full path, and
+   `DECKTERM_LEGACY_NO_BOOTSTRAP=1`. DeckTerm must be running, so that the
+   no-new-privileges flag its next start inherits can be read. When a check
+   fails it says what is wrong and the one way on, writes nothing and exits with
+   status 1; the same when it sees that the settings file changed while it was
+   checked (a change in the last instant before its own write can still be
+   lost). Otherwise it adds
    `DECKTERM_OS_ISOLATION=1` to `~/apps/deckterm/shared/.env` (the file keeps its
    mode) and prints what the restart does, then the restart,
    `systemctl --user restart deckterm.service`; it restarts nothing itself. Run

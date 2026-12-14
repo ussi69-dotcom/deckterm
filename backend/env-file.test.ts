@@ -293,3 +293,18 @@ test("with an expected text, a file another writer changed is not written (the i
   await writeEnvFileUpdates(envFile, { B: "2" }, { expectedText: "A=1\n" });
   expect(await readFile(envFile, "utf8")).toBe("A=1\nB=2\n");
 });
+
+test("with an expected text, a change made while the new file was written is not written over (round 4)", async () => {
+  const dir = await tempDir();
+  const envFile = join(dir, "settings.env");
+  await writeFile(envFile, "A=1\n");
+  await expect(
+    writeEnvFileUpdates(envFile, { B: "2" }, {
+      expectedText: "A=1\n",
+      // Another writer replaces the file after the first comparison passed.
+      beforeRename: () => writeFile(envFile, "A=1\nC=3\n"),
+    }),
+  ).rejects.toBeInstanceOf(EnvFileChangedError);
+  expect(await readFile(envFile, "utf8")).toBe("A=1\nC=3\n");
+  expect(await readdir(dir)).toEqual(["settings.env"]);
+});

@@ -8,8 +8,9 @@
 //
 // The order: first whether the session is there (by exact name, with its own
 // limit); a session that is gone is asked nothing more and logs nothing.
-// Otherwise ONE stop by exact name, with its own limit. Each tmux process is
-// killed at its limit, and after a limit nothing more is asked.
+// Otherwise, if the caller still wants it (mayStop), ONE stop by exact name,
+// with its own limit. Each tmux client has its own limit and is killed at
+// it; after a limit nothing more is asked.
 //
 // Only rows that are NOT brokered come here: a brokered row is never asked
 // about on the shared tmux server. The session name is the one DeckTerm
@@ -47,7 +48,7 @@ export type LegacySharedSessionDeps = {
     sessionName: string,
     timeoutMs: number,
   ) => Promise<"ended" | "failed" | "no_answer">;
-  /** Asked right before the stop starts. */
+  /** Asked right after the liveness answer, before anything else. */
   mayStop: () => boolean;
   livenessTimeoutMs: number;
   stopTimeoutMs: number;
@@ -65,9 +66,12 @@ export async function endLegacySharedSession(
     probe = { liveness: "unknown", timedOut: false };
   }
   if (probe.liveness === "missing") return "already_gone";
+  // Asked before a failed or timed-out probe becomes a final outcome: a
+  // caller that was superseded meanwhile (start-up stopped waiting, or the
+  // row was ended) records nothing.
+  if (!deps.mayStop()) return "not_reached";
   // After a limit nothing more is asked about this session.
   if (probe.timedOut) return "not_ended";
-  if (!deps.mayStop()) return "not_reached";
   try {
     return (await deps.stop(sessionName, deps.stopTimeoutMs)) === "ended"
       ? "ended"

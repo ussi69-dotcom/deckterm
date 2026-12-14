@@ -227,11 +227,14 @@ Security-relevant configuration fails **closed**:
   no-new-privileges, a missing root helper or one whose protocol does not fit ⇒ refuses to start.
   `scripts/isolation-on.sh`, the command that switches isolation on, runs the same checks with
   the same code first and writes nothing when one fails (install guide, section 7, step 4). It
-  also reads the running service's own no-new-privileges flag, and it is stricter than start-up
-  where it cannot see a setting: another `EnvironmentFile=` of the unit, a `DECKTERM_` variable
-  of the account's systemd environment that neither the unit nor the settings file sets, a
-  `DECKTERM_STATE_DIR` that is not an absolute path, and `DECKTERM_LEGACY_NO_BOOTSTRAP=1` each
-  refuse. It does not write over a settings file that changed while it checked.
+  also reads the running service's own no-new-privileges flag and refuses when it cannot, and it
+  is stricter than start-up where it cannot see a setting: a unit that does not list the settings
+  file, another `EnvironmentFile=` of the unit, a non-empty `UnsetEnvironment=`, a variable of
+  the account's systemd environment that the start-up check reads (or any `DECKTERM_` one) and
+  that neither the unit nor the settings file sets, a `DECKTERM_STATE_DIR` that is not an
+  absolute path, and `DECKTERM_LEGACY_NO_BOOTSTRAP=1` each refuse. It refuses to write when it
+  sees that the settings file changed while it checked; a change in the last instant before its
+  own write can still be lost.
 - Public, proxy or Cloudflare Access mode with no explicit `TRUSTED_ORIGINS` ⇒ refuses to
   start. Local loopback mode derives only loopback browser origins; it is not a public CORS
   default.

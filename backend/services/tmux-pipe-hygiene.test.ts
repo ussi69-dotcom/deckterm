@@ -309,3 +309,32 @@ test.skipIf(!TMUX_AVAILABLE)(
     expect(alive).toBe(false);
   },
 );
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "the lane's liveness question ends within its bounds even when something keeps its error output open (round 4)",
+  async () => {
+    const { socketPath, pipeDir } = freshDirs();
+    const dir = join(socketPath, "..");
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    // has-session never answers, and a child it leaves behind holds the
+    // client's stderr open for 8 s after the client itself is killed.
+    writeFileSync(
+      join(bin, "tmux"),
+      `#!/bin/sh\ncase "$*" in\n  *has-session*) sleep 8 & exec sleep 30 ;;\nesac\nexec '${Bun.which("tmux")}' "$@"\n`,
+    );
+    chmodSync(join(bin, "tmux"), 0o755);
+    const backend = new TmuxTerminalBackend({
+      namespace: "hyg",
+      socketPath,
+      pipeDir,
+      shellCommandResolver: async () => ["/bin/sh", "-c", "sleep 30"],
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` },
+    });
+    const started = Date.now();
+    expect(await backend.sessionLivenessWithin("hyg_z1", 300)).toEqual({ liveness: "unknown", timedOut: true });
+    // Killed at the limit, the held output awaited at most the limit again.
+    expect(Date.now() - started).toBeLessThan(4_000);
+  },
+  15_000,
+);

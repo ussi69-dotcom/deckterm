@@ -53,6 +53,8 @@ import { problemMessage } from "../backend/doctor-rules";
 import {
   NO_NEW_PRIVILEGES_ISOLATION,
   NO_NEW_PRIVILEGES_RUNNING_SERVICE,
+  cgroupNamesUnit,
+  readProcessCgroup,
   readProcessNoNewPrivs,
   unitNoNewPrivileges,
   type NoNewPrivsFact,
@@ -74,7 +76,7 @@ import {
 } from "../backend/services/broker-client";
 import { evaluateMultiuserGate } from "../backend/services/multiuser-gate";
 import { validateStartupConfig } from "../backend/startup-config";
-import { UNIT_SHOW_PROPERTIES_WITH_MAIN_PID, parseUnitShow, unitMainPid, type UnitShow } from "../backend/systemd-unit-show";
+import { UNIT_SHOW_PROPERTIES_FOR_SWITCH, parseUnitShow, unitMainPid, unitUnsetEnvironment, type UnitShow } from "../backend/systemd-unit-show";
 import { RecordError, readInstallRecord } from "./install-record";
 import { HELPER_SETTINGS_UNREADABLE, ISOLATION_ON_COMMAND, layoutFor } from "./install";
 import { helperNames, readRootHelper, type RootHelperPaths, type RootHelperReading } from "./root-helper-check";
@@ -103,7 +105,7 @@ export function switchedOnLine(settingsFile: string): string {
 }
 export const RESTART_LEAD = "It takes effect when DeckTerm restarts. Restart it as this account:";
 export function terminalsLine(open: number): string {
-  if (open === 0) return "No terminal is open now, so the restart ends none.";
+  if (open === 0) return "No terminal opened under the service account is open now, so the restart ends none.";
   return open === 1
     ? "The restart ends the 1 terminal open now and the programs running in it: it was opened under the service account, and DeckTerm does not keep such a terminal with isolation on. Finish or save what runs there first:"
     : "The restart ends the " + open + " terminals open now and the programs running in them: they were opened under the service account, and DeckTerm does not keep such a terminal with isolation on. Finish or save what runs there first:";
@@ -129,8 +131,53 @@ export function relativeStateDirRefusal(settingsFile: string): string {
 export function runningNoNewPrivsRefusal(pid: number): string {
   return "DECKTERM_OS_ISOLATION: " + NO_NEW_PRIVILEGES_ISOLATION.problem + " Read in /proc/" + pid + "/status: " + NO_NEW_PRIVILEGES_RUNNING_SERVICE.where + ". " + NO_NEW_PRIVILEGES_RUNNING_SERVICE.fix;
 }
+export function unitNoNewPrivilegesUnreadable(unit: string): string {
+  return "The NoNewPrivileges property of unit " + unit + " is not a plain yes or no, so whether DeckTerm starts with no-new-privileges is not known. Check it with systemctl --user show " + unit + " -p NoNewPrivileges, then run this command again.";
+}
+export function serviceNotRunningRefusal(unit: string): string {
+  return "DeckTerm (unit " + unit + ") is not running, so the no-new-privileges flag its next start inherits from this account's systemd cannot be read. Start DeckTerm, then run this command again.";
+}
+export function serviceStatusUnreadableRefusal(pid: number): string {
+  return "The status of DeckTerm's main process (/proc/" + pid + "/status) could not be read, so its no-new-privileges flag is not known. Run this command again as the account DeckTerm runs under.";
+}
+export function processLeftUnitRefusal(pid: number, unit: string): string {
+  return "Process " + pid + " no longer belongs to unit " + unit + " after its no-new-privileges flag was read (DeckTerm stopped or restarted meanwhile), so the reading cannot be used. Run this command again.";
+}
+export function settingsFileNotReadByUnitRefusal(unit: string, settingsFile: string): string {
+  return "Unit " + unit + " does not read the settings file this command writes (" + settingsFile + "): no EnvironmentFile= line of the unit names it. Add EnvironmentFile=" + settingsFile + " to the unit (the installer's unit has it), or switch isolation on by hand (docs/install-dedicated-server.md, section 7).";
+}
+export function settingsFileMissingRefusal(settingsFile: string): string {
+  return "The settings file " + settingsFile + " does not exist, so this command cannot know the settings DeckTerm starts with. Put it back (from your copy, or by running the installer again), then run this command again.";
+}
+export function unsetEnvironmentRefusal(unit: string, names: string[]): string {
+  const shown = names.filter((name) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name));
+  return "Unit " + unit + " removes variables before DeckTerm starts (UnsetEnvironment=" + (shown.length > 0 ? ": " + shown.join(", ") : "") + "), so this command cannot tell which settings DeckTerm starts with. Remove that line from the unit and its drop-ins (systemctl --user cat " + unit + "), or switch isolation on by hand (docs/install-dedicated-server.md, section 7).";
+}
+/** The lead when DECKTERM_OS_ISOLATION=1 is set already but the unit hides
+ *  what DeckTerm starts with. */
+export function alreadySetButUnseenLead(where: string): string {
+  return "DECKTERM_OS_ISOLATION=1 is already set in " + where + ", but this command cannot tell that DeckTerm starts with it:";
+}
+/** Variables every user service gets from systemd itself (or that this
+ *  command sets: HOME), not settings an administrator chose; the start-up
+ *  check may read them, but the manager's copy is not a hidden setting. */
+export const SERVICE_BASE_VARIABLES: readonly string[] = [
+  "HOME",
+  "PATH",
+  "LANG",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "XDG_RUNTIME_DIR",
+  "DBUS_SESSION_BUS_ADDRESS",
+  "INVOCATION_ID",
+  "JOURNAL_STREAM",
+  "MANAGERPID",
+  "SYSTEMD_EXEC_PID",
+];
+
 export const MANAGER_ENVIRONMENT_UNREADABLE =
-  "This account's systemd environment (systemctl --user show-environment) could not be read, so whether it sets a DECKTERM_ variable is not known. Run this command as the service account in a login shell, where systemctl --user works.";
+  "This account's systemd environment (systemctl --user show-environment) could not be read, so whether it sets a variable DeckTerm's start-up reads is not known. Run this command as the service account in a login shell, where systemctl --user works.";
 
 /** How many open terminals are named one by one; the rest are counted. */
 export const OPEN_TERMINALS_SHOWN = 10;
@@ -179,8 +226,10 @@ export const NEXT_LINE =
 // ── What the command needs from the machine (tests give stand-ins) ─────────
 
 /** mainPid: the service's main process (0: not running; null or absent:
- *  not read). */
-export type UnitReading = { ok: true; show: UnitShow; mainPid?: number | null } | { ok: false; problem: string };
+ *  not read). unsetEnvironment: the unit's UnsetEnvironment= entries. */
+export type UnitReading =
+  | { ok: true; show: UnitShow; mainPid?: number | null; unsetEnvironment?: string[] }
+  | { ok: false; problem: string };
 
 /** The NAMES of this account's systemd environment (never a value). */
 export type ManagerEnvironmentReading = { ok: true; names: string[] } | { ok: false };
@@ -196,6 +245,8 @@ export type IsolationOnDeps = {
   readManagerEnvironment: () => Promise<ManagerEnvironmentReading>;
   /** The no-new-privileges flag of a running process (/proc/<pid>/status). */
   serviceNoNewPrivs?: (pid: number) => NoNewPrivsFact;
+  /** /proc/<pid>/cgroup of that process, null when it cannot be read. */
+  serviceCgroup?: (pid: number) => string | null;
   /** The root helper's check, as start-up asks it (sudo -n <helper> check --json). */
   brokerCheck: (settings: Record<string, string | undefined>) => Promise<BrokerCheckReport | null>;
   readHelper: (paths: RootHelperPaths) => Promise<RootHelperReading>;
@@ -210,9 +261,31 @@ function tilde(path: string, home: string): string {
   return path.startsWith(home + "/") ? "~" + path.slice(home.length) : path;
 }
 
-/** The same file or folder, links followed; a path that cannot be resolved
- *  is not the same as anything. */
+/** The names read from a settings object (property reads and `in` tests),
+ *  through a recording wrapper; the values are not changed. */
+function recordingReads(values: Record<string, string | undefined>): {
+  values: Record<string, string | undefined>;
+  read: Set<string>;
+} {
+  const read = new Set<string>();
+  const proxy = new Proxy(values, {
+    get(target, name, receiver) {
+      if (typeof name === "string") read.add(name);
+      return Reflect.get(target, name, receiver);
+    },
+    has(target, name) {
+      if (typeof name === "string") read.add(name);
+      return Reflect.has(target, name);
+    },
+  });
+  return { values: proxy, read };
+}
+
+/** The same file or folder: two identical path strings are, otherwise links
+ *  are followed and a path that cannot be resolved is not the same as
+ *  anything. */
 async function samePath(a: string, b: string): Promise<boolean> {
+  if (a === b) return true;
   const [x, y] = await Promise.all([realpath(a).catch(() => null), realpath(b).catch(() => null)]);
   return x !== null && x === y;
 }
@@ -378,31 +451,58 @@ export async function runIsolationOn(argv: string[], deps: IsolationOnDeps): Pro
   const releaseBrokerDir = join(deps.releaseDir, "scripts", "broker");
 
   const [unit, manager] = await Promise.all([deps.readUnit(record.unit), deps.readManagerEnvironment()]);
-  const unitLines: string[] = [];
+  // What the command cannot see of the settings DeckTerm starts with: these
+  // refuse also when DECKTERM_OS_ISOLATION=1 is set already.
+  const unseenLines: string[] = [];
+  // The no-new-privileges evidence, which must be there before a write.
+  const flagLines: string[] = [];
   let noNewPrivileges: NoNewPrivsFact | null = null;
-  // The running service's own flag: read only when it runs (MainPID above 0)
-  // and its status file can be read; otherwise this source refuses nothing.
   let runningFlag: { pid: number; fact: NoNewPrivsFact } | null = null;
   const env: Record<string, string | undefined> = Object.create(null);
-  if (!unit.ok) unitLines.push(unit.problem);
+  const settingsFileExists = await lstat(layout.settingsFile).then(
+    () => true,
+    () => false,
+  );
+  if (!settingsFileExists) unseenLines.push(settingsFileMissingRefusal(t(layout.settingsFile)));
+  if (!unit.ok) unseenLines.push(unit.problem);
   else {
     if (unit.show.environment === null) {
-      unitLines.push(
+      unseenLines.push(
         "The Environment= settings of unit " + record.unit + " could not be read exactly, so the settings DeckTerm would start with are not known. Check them with systemctl --user cat " + record.unit + ", then run this command again.",
       );
     } else Object.assign(env, unit.show.environment);
-    noNewPrivileges = unitNoNewPrivileges(unit.show.noNewPrivileges);
+    let readsSettingsFile = false;
     for (const path of unit.show.environmentFiles) {
-      if (!(await samePath(path, layout.settingsFile))) unitLines.push(otherEnvironmentFileRefusal(t(path), record.unit, t(layout.settingsFile)));
+      if (await samePath(path, layout.settingsFile)) readsSettingsFile = true;
+      else unseenLines.push(otherEnvironmentFileRefusal(t(path), record.unit, t(layout.settingsFile)));
     }
+    if (!readsSettingsFile) unseenLines.push(settingsFileNotReadByUnitRefusal(record.unit, t(layout.settingsFile)));
+    const unset = unit.unsetEnvironment ?? [];
+    if (unset.length > 0) unseenLines.push(unsetEnvironmentRefusal(record.unit, unset));
+    noNewPrivileges = unitNoNewPrivileges(unit.show.noNewPrivileges);
+    if (noNewPrivileges === "unknown") flagLines.push(unitNoNewPrivilegesUnreadable(record.unit));
+    // The running service's own flag, which its next start inherits: it
+    // must run, its status file must be readable, and after the read the
+    // process must still belong to the unit.
     const pid = unit.mainPid ?? 0;
-    if (pid > 0) {
+    if (pid <= 0) flagLines.push(serviceNotRunningRefusal(record.unit));
+    else {
       const fact = (deps.serviceNoNewPrivs ?? readProcessNoNewPrivs)(pid);
-      if (fact !== "unknown") runningFlag = { pid, fact };
-      if (fact === "set") unitLines.push(runningNoNewPrivsRefusal(pid));
+      if (fact === "unknown") flagLines.push(serviceStatusUnreadableRefusal(pid));
+      else {
+        const cgroup = (deps.serviceCgroup ?? readProcessCgroup)(pid);
+        if (cgroup === null || !cgroupNamesUnit(cgroup, record.unit)) flagLines.push(processLeftUnitRefusal(pid, record.unit));
+        else {
+          runningFlag = { pid, fact };
+          if (fact === "set") flagLines.push(runningNoNewPrivsRefusal(pid));
+        }
+      }
     }
   }
-  if (!manager.ok) unitLines.push(MANAGER_ENVIRONMENT_UNREADABLE);
+  if (!manager.ok) unseenLines.push(MANAGER_ENVIRONMENT_UNREADABLE);
+  // Without the settings file every check below would judge settings that
+  // are not DeckTerm's: refuse with what is known.
+  if (!settingsFileExists) return refuse([...unseenLines, ...flagLines]);
   env.HOME = deps.home;
 
   let open: OpenTerminal[] = [];
@@ -416,27 +516,33 @@ export async function runIsolationOn(argv: string[], deps: IsolationOnDeps): Pro
       noNewPrivileges: runningFlag?.fact === "set" ? "set" : noNewPrivileges,
       refusals: async (settings, fileValues) => {
         const after: Record<string, string | undefined> = Object.assign(Object.create(null), settings, ISOLATION_SWITCH_UPDATES);
-        const lines = [...unitLines];
-        // A DECKTERM_ variable of this account's systemd environment reaches
-        // the service unless the unit or the settings file sets it (both are
-        // in `settings`); its value is never read.
-        if (manager.ok) {
-          for (const name of manager.names) {
-            if (name.startsWith("DECKTERM_") && !(name in settings)) lines.push(managerVariableRefusal(name, t(layout.settingsFile)));
-          }
-        }
+        const lines = [...unseenLines, ...flagLines];
         if (after.DECKTERM_LEGACY_NO_BOOTSTRAP === "1") {
           lines.push(
             legacyBypassRefusal(fileValues.DECKTERM_LEGACY_NO_BOOTSTRAP === "1" ? t(layout.settingsFile) : unitEnvironmentPlace(record.unit)),
           );
         }
-        const port = Number.parseInt(after.PORT || "", 10);
-        for (const problem of validateStartupConfig(after, {
-          host: after.HOST || "127.0.0.1",
+        // The names the start-up check of the settings reads, recorded while
+        // it runs (no hand-kept list). HOST and PORT are read through the
+        // same wrapper: start-up takes them from the settings too.
+        const recorded = recordingReads(after);
+        const port = Number.parseInt(recorded.values.PORT || "", 10);
+        for (const problem of validateStartupConfig(recorded.values, {
+          host: recorded.values.HOST || "127.0.0.1",
           port: Number.isFinite(port) ? port : 0,
           noNewPrivileges,
         })) {
           if (problem.level === "error") lines.push(problemMessage(problem));
+        }
+        // A variable of this account's systemd environment reaches the
+        // service unless the unit or the settings file sets it (both are in
+        // `settings`). Every DECKTERM_ name, and every name the check above
+        // read, refuses; its value is never read.
+        if (manager.ok) {
+          for (const name of manager.names) {
+            if (name in settings || SERVICE_BASE_VARIABLES.includes(name)) continue;
+            if (name.startsWith("DECKTERM_") || recorded.read.has(name)) lines.push(managerVariableRefusal(name, t(layout.settingsFile)));
+          }
         }
         // Never resolved against the folder this command runs in.
         const stateDirSetting = after.DECKTERM_STATE_DIR?.trim() || "";
@@ -467,14 +573,20 @@ export async function runIsolationOn(argv: string[], deps: IsolationOnDeps): Pro
     throw error;
   }
   if (outcome.outcome === "already_on") {
-    deps.out(nothingToDoLine(outcome.source === "settings_file" ? t(layout.settingsFile) : unitEnvironmentPlace(record.unit)));
+    const where = outcome.source === "settings_file" ? t(layout.settingsFile) : unitEnvironmentPlace(record.unit);
+    if (unseenLines.length > 0) {
+      deps.err(alreadySetButUnseenLead(where));
+      for (const line of unseenLines) deps.err("  - " + line);
+      return 1;
+    }
+    deps.out(nothingToDoLine(where));
     return 0;
   }
   deps.out(switchedOnLine(t(layout.settingsFile)));
   deps.out(
-    "Checked first, as DeckTerm checks at start-up with isolation on: an owner exists and nobody waits for review, the unit does not set NoNewPrivileges" +
-      (runningFlag ? " and the running service does not have the no-new-privileges flag" : "") +
-      ", and the root helper is installed for this account and answers in protocol " +
+    "Checked first, as DeckTerm checks at start-up with isolation on: an owner exists and nobody waits for review, neither the unit nor the running service (process " +
+      (runningFlag?.pid ?? "?") +
+      ") has the no-new-privileges flag, and the root helper is installed for this account and answers in protocol " +
       REQUIRED_BROKER_PROTOCOL + " or newer.",
   );
   if (helperNote) deps.out(helperNote);
@@ -538,7 +650,7 @@ async function systemctlUser(systemctl: string, args: string[]): Promise<string 
 async function readUnitWithSystemctl(unit: string): Promise<UnitReading> {
   const systemctl = await findOnPath("systemctl", process.env.PATH);
   if (!systemctl) return { ok: false, problem: "systemctl is not on this shell's PATH, so unit " + unit + " was not read. Run this command as the service account in a login shell." };
-  const stdout = await systemctlUser(systemctl, ["show", unit, ...UNIT_SHOW_PROPERTIES_WITH_MAIN_PID.flatMap((p) => ["-p", p])]);
+  const stdout = await systemctlUser(systemctl, ["show", unit, ...UNIT_SHOW_PROPERTIES_FOR_SWITCH.flatMap((p) => ["-p", p])]);
   if (stdout === null) {
     return {
       ok: false,
@@ -549,7 +661,7 @@ async function readUnitWithSystemctl(unit: string): Promise<UnitReading> {
   if (show.loadState !== "loaded") {
     return { ok: false, problem: "Unit " + unit + " is not loaded in this account's systemd, so its settings were not read. Check it with systemctl --user status " + unit + ", then run this command again." };
   }
-  return { ok: true, show, mainPid: unitMainPid(stdout) };
+  return { ok: true, show, mainPid: unitMainPid(stdout), unsetEnvironment: unitUnsetEnvironment(stdout) };
 }
 
 /** The names in this account's systemd environment: the text before the

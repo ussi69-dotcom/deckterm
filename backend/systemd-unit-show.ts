@@ -38,9 +38,24 @@ export function checkedUnitName(name: string): string | null {
 export const UNIT_SHOW_PROPERTIES = ["LoadState", "Environment", "EnvironmentFiles", "NoNewPrivileges"] as const;
 
 /** The isolation switch (scripts/isolation-on.ts) asks for the service's
- *  main process too, to read its no-new-privileges flag. parseUnitShow
- *  ignores the extra line, so the doctor's reading stays as it is. */
-export const UNIT_SHOW_PROPERTIES_WITH_MAIN_PID = [...UNIT_SHOW_PROPERTIES, "MainPID"] as const;
+ *  main process too, to read its no-new-privileges flag, and for
+ *  UnsetEnvironment=, which removes variables before the service starts.
+ *  parseUnitShow ignores the extra lines, so the doctor's reading stays as
+ *  it is. */
+export const UNIT_SHOW_PROPERTIES_FOR_SWITCH = [...UNIT_SHOW_PROPERTIES, "MainPID", "UnsetEnvironment"] as const;
+
+/** The UnsetEnvironment= line of the same answer: one entry per word (a name,
+ *  or NAME=value), each cut to the text before its first "=" and its quote;
+ *  an absent or empty line is an empty list. Only "is it empty" decides
+ *  anything; the names are only shown. */
+export function unitUnsetEnvironment(output: string): string[] {
+  const match = /^UnsetEnvironment=(.*)$/m.exec(String(output || ""));
+  if (!match) return [];
+  return match[1]
+    .split(" ")
+    .filter(Boolean)
+    .map((entry) => entry.replace(/^"/, "").split("=")[0]!);
+}
 
 /** The MainPID= line of the same answer: the pid, 0 when the service is not
  *  running, null when the line is absent or not a number. */

@@ -373,6 +373,9 @@ export async function writeEnvFileUpdates(
      *  given, a file whose text is not that any more is not written
      *  (EnvFileChangedError). */
     expectedText?: string | null;
+    /** For tests: runs after the new file is written and synced, right
+     *  before the last comparison and the rename. */
+    beforeRename?: () => Promise<void>;
   } = {},
 ): Promise<void> {
   let target = path;
@@ -430,6 +433,17 @@ export async function writeEnvFileUpdates(
       await handle.sync();
     } finally {
       await handle.close();
+    }
+    if (io.expectedText !== undefined) {
+      await io.beforeRename?.();
+      // Once more right before the rename: a change made while the new file
+      // was written is not written over. A change in the last few system
+      // calls (between this read and the rename) can still be lost.
+      const now = await readFile(target, "utf8").catch((err: any) => {
+        if (err?.code === "ENOENT") return null;
+        throw err;
+      });
+      if (now !== io.expectedText) throw new EnvFileChangedError();
     }
     await rename(temp, target);
   } catch (err) {

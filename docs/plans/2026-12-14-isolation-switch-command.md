@@ -40,11 +40,12 @@ terminals' sessions too.
 
 **The settings file's lock covers one process** (`underSettingsWriteLock` is a promise chain
 inside the server); the command writes through the same functions. Since round 3 the command
-no longer writes on stale checks: its write is refused when the file's text at write time is
-not the text its checks read ("The settings file changed while it was being checked; nothing
-was written. Run this command again."). The page's side is still open: a Setup write that
-lands right after the command's own write is not ordered against it. A lock both can take is
-a lead (section 5).
+refuses to write when the file's text is not the text its checks read ("The settings file
+changed while it was being checked; nothing was written. Run this command again."): compared
+when the write starts and, since round 4, once more right before the rename. What remains: a
+change by another writer between that last comparison and the rename (a few system calls)
+can still be lost, and a Setup write that lands right after the command's own write is not
+ordered against it. A lock both can take is a lead (section 5).
 
 ## 2. What changed, and the decisions
 
@@ -75,7 +76,7 @@ started from the release's folder it does not.
 |---|---|---|
 | The unit can be read (`systemctl --user show`), its `Environment=` exactly | `parseUnitShow` | The settings the next start gets |
 | No-new-privileges on the unit, and every other start-up configuration error, on the settings after the change | `validateStartupConfig` with `unitNoNewPrivileges` | Refuses (`StartupConfigError`) |
-| No-new-privileges of the running service (round 3): the unit's `MainPID`, then `NoNewPrivs:` in `/proc/<pid>/status`; a service that does not run, or a file that cannot be read, refuses nothing | `readProcessNoNewPrivs` | Start-up reads its own flag, which a restart inherits from the account's systemd |
+| No-new-privileges of the running service (round 3): the unit's `MainPID`, then `NoNewPrivs:` in `/proc/<pid>/status`, then `/proc/<pid>/cgroup` must still name the unit; since round 4 a service that does not run, a file that cannot be read or a process that left the unit refuses | `readProcessNoNewPrivs`, `readProcessCgroup` | Start-up reads its own flag, which a restart inherits from the account's systemd |
 | The start-up gate: owner, unreviewed admins, unreviewed wildcard grants, legacy bypass | `evaluateMultiuserGate` (new, shared with start-up) | Refuses (`multiuser.gate` deny) |
 | The root helper as data: installed, serving this account, the running release's copy (a newer kept release's copy still serves) | `readRootHelper` | Starts with a warning when files differ |
 | The root helper asked as start-up asks it, and its protocol | `brokerCheckDetailed`, `decideBrokerCompatibility`, `REQUIRED_BROKER_PROTOCOL` | Refuses (self-check failed, `broker_too_old`, `broker_too_new`) |
@@ -88,9 +89,26 @@ started from the release's folder it does not.
     cannot know the settings DeckTerm starts with. Move those settings into the settings file,
     or switch by hand (guide section 7). (Round 3.)
   - The account's systemd environment (`systemctl --user show-environment`, names only; a
-    value is never read or printed) has a `DECKTERM_` name that neither the unit's
-    `Environment=` nor the settings file sets: `systemctl --user unset-environment <NAME>`, or
-    write it into the settings file. An answer that cannot be read refuses too. (Round 3.)
+    value is never read or printed) has a name that neither the unit's `Environment=` nor the
+    settings file sets, and that is a `DECKTERM_` name (round 3) or a name the start-up check
+    of the settings reads (round 4: recorded while the check runs, through a wrapper around the
+    settings object, so there is no hand-kept list of setting names). Left out: the short list
+    `SERVICE_BASE_VARIABLES` (HOME, PATH, LANG and the like), which every user service gets
+    from systemd or the command sets itself. The fix: `systemctl --user unset-environment
+    <NAME>`, or write it into the settings file. An answer that cannot be read refuses too.
+  - Round 4: the unit must list the settings file among its `EnvironmentFile=` lines (an empty
+    list refuses); a settings file that does not exist is its own refusal (two identical path
+    strings are the same file); a unit with a non-empty `UnsetEnvironment=` refuses. These
+    refusals about what the command cannot see apply also when `DECKTERM_OS_ISOLATION=1` is set
+    already: then no "Nothing to do", but exit 1 under "DECKTERM_OS_ISOLATION=1 is already set
+    in ..., but this command cannot tell that DeckTerm starts with it:".
+  - Round 4: the no-new-privileges evidence must be there before a write. The unit's
+    `NoNewPrivileges` property must be a plain yes or no; the service must be running (its next
+    start inherits the flag from this account's systemd, which only the running process shows:
+    "start DeckTerm, then run this command again"); its `/proc/<pid>/status` must be readable;
+    and after the read, `/proc/<pid>/cgroup` must still name the unit ("run this command
+    again"). A running service with the flag refuses with what to do when the setting was
+    already removed (restart DeckTerm with isolation still off, then run this command again).
   - `DECKTERM_STATE_DIR` is set and not an absolute path: the command never resolves a path
     against the folder it runs in. (Round 3.)
   - `DECKTERM_LEGACY_NO_BOOTSTRAP=1` in the settings refuses whatever the runtime variables
@@ -141,9 +159,18 @@ from the row's id.
   and nothing is logged. Otherwise one stop by exact name (`kill-session -t =<name>`: a bare
   target also matches the start of another session's name when the exact one is gone), through
   the shared backend's bounded call; on success its pipe log is deleted, as `kill()` does
-  (which now asks by exact name too). Each of the two tmux processes has its own limit, a
-  quarter of the start-up deadline, and is killed at it, so the two together stay within half
-  of it; after a limit nothing more is asked about that row.
+  (which now asks by exact name too). Each of the two tmux clients has its own limit, a
+  quarter of the start-up deadline, and is killed at it; this is no bound on the two calls
+  together (preparing the socket folder, reading the output and deleting the log add time).
+  After a limit nothing more is asked about that row.
+- **Round 4.** Right after the liveness answer, before a failed or timed-out answer becomes a
+  final outcome, the lane asks whether the caller still wants the stop (`mayStop`): a caller
+  that start-up stopped waiting for, or whose row was ended meanwhile, records nothing
+  (`missing` stays `already_gone`). The liveness question goes through the backend's bounded
+  runner (`sessionLivenessWithin`), so its read of the error output after the limit is
+  bounded too; `sessionLiveness`, which every other caller uses, is as it was before round 3.
+  One stop is in flight per session name, shared by start-up and a restore: a second caller
+  gets the first one's result, and after `not_reached` a caller tries again.
 - **The lane (round 3)** starts beside step 1, so a revocation in step 1 that waits until the
   deadline no longer leaves every earlier terminal untouched. Before each stop the lane checks
   that start-up still waits and that the row is still active; a row it did not reach stays
@@ -255,11 +282,40 @@ settings of the same type, the last matching setting is used." CI proves it in U
   rows too) and checks the order of the command's lines; the later steps take "listed as
   active", not "listed", as proof that a colleague's terminal survived.
 
+- Round 4, each seen to fail first: `legacy-shared-session.test.ts` (a probe that times out
+  after the caller was superseded returns `not_reached`); `tmux-pipe-hygiene.test.ts` (the
+  lane's liveness question ends within its bounds while something holds its error output);
+  `foundation-isolation-restart.test.ts` (two callers, one stop, one outcome);
+  `env-file.test.ts` (a change made while the new file was written is not written over);
+  `isolation-on.test.ts` (a start-up setting only in the account's systemd environment, each
+  missing piece of no-new-privileges evidence, the unit that does not read the settings file,
+  a missing settings file, `UnsetEnvironment=`, refusals when the switch is set already, the
+  words); `no-new-privileges.test.ts` and `systemd-unit-show.test.ts` (the two new readers).
+  U08 no longer requires exit 0 from `visudo -c` over the whole configuration (CI's runner
+  has a file of its own with the wrong mode): it requires the line that the site drop-in
+  parsed OK.
+
 ## 4. Limits
 
-- The command reads the unit's `NoNewPrivileges=` setting, as the command-line doctor does,
-  and the running service's own flag (round 3). With the service stopped, or its status file
-  unreadable, only the unit's setting is read, and the "Checked first" sentence says only that.
+In one list:
+
+- The command does not re-run start-up's check of the tmux program (its minimum version): that
+  rule does not depend on isolation, the running service passed it at its start, and start-up
+  still refuses a tmux program that fails it (round 4 review, declined).
+- A tmux socket path that is gone is read as "no server", as everywhere in DeckTerm
+  (`classifyTmuxHasSession`): the socket lives in DeckTerm's own state folder, which only the
+  service account writes and nothing of DeckTerm removes while the server runs; with the path
+  gone no stop could reach that server either; and reading it as a warning would be wrong in
+  the common case of a restored database on a new machine, where no socket was ever made
+  (round 4 review, declined). Looking at the processes is the sweep lead (section 5).
+- The write's last step: a change by another writer between the last comparison and the
+  rename can still be lost; the lock across processes stays a lead (section 1).
+- With the tmux backend off nothing is asked about earlier terminals, so a tmux server of an
+  earlier start may still run; a program that detached itself from its terminal survives its
+  session's end; a stop that fails is one journal line and the audit value, and nothing tries
+  it again (section 2.2).
+- Each of the two tmux clients of the earlier-terminals lane has its own limit; there is no
+  bound on the two calls together.
 - It does not repeat the company sign-in file checks (`checkOidcAtStartup`): switching
   isolation on does not change them, and the running server passed them.
 
