@@ -485,6 +485,7 @@ import {
   isTrustedTeamDeclared,
   type TeamGuardAction,
 } from "./services/team-guard";
+import { evaluateMultiuserGate } from "./services/multiuser-gate";
 import {
   adminPolicyBootLine,
   countAdminPolicy,
@@ -18884,32 +18885,15 @@ async function startOwnedWebServer(
   if (process.env.DECKTERM_OS_ISOLATION === "1") {
     const state = await getFoundationState();
 
-    const users = listFoundationUsers(state.db);
-    const owner = users.find((user) => user.role === "owner") ?? null;
-    const unreviewedAdmins = users.filter(
-      (user) => user.role === "admin" && user.multiuserReviewedAt === null,
-    );
-    // Wildcard principals whose own role is not "owner" — the owner's
-    // implicit bundle is exempt; every other wildcard-bearing principal
-    // (admin, member, or orphan with no users row at all) must be reviewed.
-    const wildcardPrincipals = listWildcardGrantPrincipals(state.db).filter(
-      (principal) => principal.role !== "owner",
-    );
-
-    const violations: string[] = [];
-    if (!owner) violations.push("no_owner");
-    if (unreviewedAdmins.length > 0) violations.push("unreviewed_admin");
-    if (wildcardPrincipals.length > 0) {
-      violations.push("unreviewed_wildcard_grants");
-    }
-    // Fix 8: DECKTERM_LEGACY_NO_BOOTSTRAP bypasses DB-backed authorization
-    // entirely on terminal/root surfaces (requireFoundationCapability's
-    // first check), so "disabled wins" and the role/grant precedence this
-    // gate exists to protect cannot actually hold under that bypass — the
-    // combination must fail closed rather than silently coexist.
-    if (isFoundationLegacyBypassEnabled()) {
-      violations.push("legacy_bypass_conflict");
-    }
+    // The violations are read by evaluateMultiuserGate
+    // (backend/services/multiuser-gate.ts), which the isolation switch
+    // command (scripts/isolation-on.ts) runs too, so both refuse the same
+    // things. Wildcard principals there exclude the owner's implicit bundle;
+    // Fix 8: DECKTERM_LEGACY_NO_BOOTSTRAP (honoured only in development, CI
+    // and tests) bypasses DB-backed authorization on terminal/root surfaces,
+    // so it is a violation (legacy_bypass_conflict).
+    const { owner, unreviewedAdmins, wildcardPrincipals, legacyBypass, violations } =
+      evaluateMultiuserGate(state.db, process.env);
 
     if (violations.length > 0) {
       writeAuditEvent(state.db, {
@@ -18950,7 +18934,7 @@ async function startOwnedWebServer(
             )}. Review each via POST /api/users/:id/review (existing user) or POST /api/grants/review (orphan principal with no users row).`,
         );
       }
-      if (isFoundationLegacyBypassEnabled()) {
+      if (legacyBypass) {
         details.push(
           "legacy_bypass_conflict: DECKTERM_LEGACY_NO_BOOTSTRAP=1 bypasses DB-backed authorization on terminal/root surfaces, so DECKTERM_OS_ISOLATION=1's disabled-wins/role precedence cannot hold while it is set. Unset DECKTERM_LEGACY_NO_BOOTSTRAP to enable multiuser mode.",
         );

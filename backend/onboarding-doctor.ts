@@ -2068,6 +2068,7 @@ export function settingsWriteRefusal({
   updates,
   subject,
   tmux = null,
+  noNewPrivileges = null,
 }: {
   env: NodeJS.ProcessEnv;
   settings: SettingsValues;
@@ -2076,6 +2077,9 @@ export function settingsWriteRefusal({
   /** Round 6: what asking tmux found, gathered only for a write that turns
    *  the tmux backend on while the running server has it off. */
   tmux?: TmuxFacts | null;
+  /** The service unit's no-new-privileges fact, given only by the isolation
+   *  switch command (it reads the unit; the page's writes give none). */
+  noNewPrivileges?: NoNewPrivsFact | null;
 }): OnboardingApplyRefusedError | null {
   const running = Object.assign(Object.create(null), env) as SettingsValues;
   const after = Object.assign(Object.create(null), settings, updates) as SettingsValues;
@@ -2102,6 +2106,7 @@ export function settingsWriteRefusal({
     host: after.HOST || "127.0.0.1",
     port: Number.isFinite(port) ? port : 0,
     tmux,
+    noNewPrivileges,
   }).filter((problem) => problem.level === "error");
   return errors.length
     ? new OnboardingApplyRefusedError(
@@ -2306,4 +2311,85 @@ export async function applyOnboardingRemediation(
     applied: Object.keys(check.updates),
     report,
   };
+}
+
+// ── The isolation switch command (scripts/isolation-on.ts) ────────────────
+// The one write of the settings file that does not come from the page. It
+// goes through the same read (readSettingsForWrite), check
+// (settingsWriteRefusal, here with the unit's no-new-privileges fact) and
+// write (writeEnvFileUpdates, which keeps the file's mode, owner and group)
+// as Apply and every Setup fix, under the same lock. That lock is a promise
+// chain inside one process: it orders the writes of one server, not a
+// command-line process beside it (docs/plans/2026-12-14-isolation-switch-command.md).
+
+/** What the isolation switch writes, and nothing else. */
+export const ISOLATION_SWITCH_UPDATES: Readonly<Record<string, string>> = Object.freeze({
+  DECKTERM_OS_ISOLATION: "1",
+});
+
+const ISOLATION_SWITCH_SUBJECT: SettingsWriteSubject = {
+  name: "per-user isolation (DECKTERM_OS_ISOLATION=1)",
+  effect: "checks sign-ins",
+};
+
+/** A refusal of the isolation switch: one plain sentence per line. */
+export class IsolationSwitchRefusedError extends Error {
+  readonly lines: string[];
+  constructor(lines: string[]) {
+    super(lines.join("\n"));
+    this.name = "IsolationSwitchRefusedError";
+    this.lines = lines;
+  }
+}
+
+export type IsolationSwitchOutcome =
+  | { outcome: "already_on" }
+  | { outcome: "written"; settings: SettingsValues };
+
+/**
+ * Switches per-user isolation on in the settings file, or says it is on
+ * already. Inside the lock: the settings are read strictly; when they (the
+ * file over env) already set DECKTERM_OS_ISOLATION=1 nothing is checked or
+ * written; otherwise refusals() runs with them (the checks that need the
+ * database or the root helper) and any line it returns refuses the write
+ * (IsolationSwitchRefusedError); then settingsWriteRefusal runs on the
+ * settings after the write, and only then is the one line written. A file
+ * that cannot be read refuses as Apply does (OnboardingApplyRefusedError).
+ */
+export async function switchIsolationOnInSettingsFile(options: {
+  envFile: string;
+  /** What the service gets besides the settings file (the unit's
+   *  Environment= values and HOME); the file's values win over it. */
+  env: NodeJS.ProcessEnv;
+  noNewPrivileges: NoNewPrivsFact | null;
+  refusals: (settings: SettingsValues) => Promise<string[]>;
+}): Promise<IsolationSwitchOutcome> {
+  let result: IsolationSwitchOutcome = { outcome: "already_on" };
+  await planCheckAndWrite(async () => {
+    const { values: settings } = await readSettingsForWrite({
+      envFile: options.envFile,
+      env: options.env,
+    });
+    if (settings.DECKTERM_OS_ISOLATION === "1") {
+      result = { outcome: "already_on" };
+      return { envFile: options.envFile, check: null };
+    }
+    const lines = await options.refusals(settings);
+    if (lines.length > 0) throw new IsolationSwitchRefusedError(lines);
+    result = {
+      outcome: "written",
+      settings: Object.assign(Object.create(null), settings, ISOLATION_SWITCH_UPDATES),
+    };
+    return {
+      envFile: options.envFile,
+      check: {
+        env: options.env,
+        settings,
+        updates: { ...ISOLATION_SWITCH_UPDATES },
+        subject: ISOLATION_SWITCH_SUBJECT,
+        noNewPrivileges: options.noNewPrivileges,
+      },
+    };
+  }, {});
+  return result;
 }

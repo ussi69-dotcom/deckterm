@@ -7,6 +7,14 @@ release candidate.
 
 ## [Unreleased]
 
+### Added
+
+- `bash ~/apps/deckterm/current/scripts/isolation-on.sh` switches per-user isolation on once the first owner exists, instead of a hand edit of the settings file. It first runs the checks DeckTerm runs when it starts with isolation on (an owner, nothing waiting for review, no no-new-privileges on the unit, the start-up check of the settings, the root helper installed for this account, the running release's copy, answering in the protocol this release needs) and writes nothing when one fails; otherwise it writes the one line through the path the Setup panel uses, keeps the file's mode, restarts nothing, and prints the restart, what it does to the terminals open now and what comes next. The installer's last line names it. Switching isolation off stays a hand edit.
+
+### Changed
+
+- The root helper's `sudo` rule leaves out the two PAM session lines (`pam_unix(sudo:session)`) that every call wrote to the system journal; sudo's own line per call (`COMMAND=`) stays. An installed server gets the quieter journal with the next run of the root step for isolation (install guide, section 7); until then it keeps the older rule.
+
 ## [1.0.0-rc.4] - 2026-12-14
 
 ### Added

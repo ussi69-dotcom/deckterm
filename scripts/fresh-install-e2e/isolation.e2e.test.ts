@@ -28,8 +28,8 @@
  * stand-in issuer (signin-flow.ts) runs in this process on 127.0.0.1, and a
  * test-only preload in a test-only drop-in sends the service's requests for
  * https://login.microsoftonline.com there. DeckTerm runs in production mode
- * with exactly the settings the installer wrote, plus the one line section 7
- * tells the administrator to add.
+ * with exactly the settings the installer wrote, plus the one line the
+ * isolation switch (scripts/isolation-on.sh, section 7 step 4) writes.
  *
  * A step that had to work around a place where the guide's commands did not
  * work as written carries a comment that starts with "WORKAROUND, see report
@@ -106,6 +106,14 @@ import {
   installerPointer,
   isolationPhase,
   isolationSwitchLine,
+  isolationOnRefusals,
+  isolationOnRestart,
+  helperSudoJournal,
+  ISOLATION_SETTING,
+  ISOLATION_ON_NO_OWNER,
+  ISOLATION_ON_NO_TERMINAL,
+  ISOLATION_ON_NOTHING_TO_DO,
+  ISOLATION_ON_SWITCHED,
   journalMessages,
   keyBodyLines,
   nextVersion,
@@ -313,6 +321,20 @@ async function unitProperty(name: string): Promise<string> {
   const r = await as(["systemctl", "--user", "show", "-p", name, "--value", UNIT], { quiet: true });
   check(r.code === 0, failed("systemctl --user show -p " + name, r));
   return r.out.trim();
+}
+
+/** The service account's sudo lines for the root helper in the system
+ *  journal from sinceMicros on, read again for up to 10 s until at least
+ *  `wanted` of them are there (the journal can lag behind sudo). */
+async function helperSudoLines(sinceMicros: number, wanted: number): Promise<{ commands: string[]; sessions: string[] }> {
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    const j = await run(["sudo", "-n", "journalctl", "--no-pager", "-o", "json", "SYSLOG_IDENTIFIER=sudo", "--since", journalSince], { quiet: true, timeoutMs: 8_000 });
+    check(j.code === 0, failed("journalctl SYSLOG_IDENTIFIER=sudo", j));
+    const found = helperSudoJournal(j.out, SERVICE_ACCOUNT, ROOT_HELPER, sinceMicros);
+    if (found.commands.length >= wanted || Date.now() > deadline) return found;
+    await Bun.sleep(500);
+  }
 }
 
 /** The unit's properties that decide whether DeckTerm can reach its root
@@ -755,7 +777,7 @@ step("U08", async () => {
   check(r.out.includes("installed and running with company sign-in"), "install.sh did not report a running install with company sign-in; its last lines:\n" + lastLines(r.out));
   tokenCommand = printedTokenCommand(r.out);
   isolationSwitch = isolationSwitchLine(r.out);
-  check(isolationSwitch.settingsFile === "~/apps/deckterm/shared/.env", "the installer names the settings file " + isolationSwitch.settingsFile);
+  check(isolationSwitch.script === "~/apps/deckterm/current/scripts/isolation-on.sh", "the installer names the isolation switch " + isolationSwitch.script + ", not the running release's scripts/isolation-on.sh");
   const record = await as(["cat", home("apps", "deckterm", "shared", "install.json")], { quiet: true });
   let parsed: unknown = null;
   try {
@@ -775,7 +797,8 @@ step("U08", async () => {
   check(health.release === VERSION, "/api/health names release " + JSON.stringify(health.release) + ", the commit's package.json says " + VERSION);
   // The settings the installer wrote (never printed). Isolation is not on
   // yet: the installer leaves it to the administrator once the first owner
-  // exists (install guide 7, step 3, and the line read above); U11 does it.
+  // exists (install guide 7, steps 3 and 4, and the line read above); U11
+  // runs the command it names.
   const settings = parseEnvFile((await as(["cat", home("apps", "deckterm", "shared", ".env")], { quiet: true })).out).values;
   const expected: Record<string, string> = {
     DECKTERM_PUBLISH_MODE: "nginx",
@@ -791,6 +814,42 @@ step("U08", async () => {
   for (const name of ["DECKTERM_OS_ISOLATION", "DECKTERM_LEGACY_NO_BOOTSTRAP", "DECKTERM_RUNTIME_ENV", "DECKTERM_TRUSTED_TEAM"]) {
     check(!(name in settings), "the settings file sets " + name + " right after the install");
   }
+  // The isolation switch the installer names (U11 runs it), before anyone
+  // owns the server: one refusal, the no-owner sentence, and the settings
+  // file exactly as it was. Every other check it runs (the unit, the
+  // start-up check, the root helper as data and through sudo) passes here.
+  const settingsFile = home("apps", "deckterm", "shared", ".env");
+  const beforeText = (await as(["cat", settingsFile], { quiet: true })).out;
+  const beforeMode = (await as(["stat", "-c", "%a", settingsFile], { quiet: true })).out.trim();
+  const script = isolationSwitch.script.replace(/^~(?=\/)/, me().home);
+  const refused = await as(["bash", script], { cwd: me().home, timeoutMs: 30_000, label: "as " + SERVICE_ACCOUNT + ": " + isolationSwitch.command + " (before the first owner exists)" });
+  keep("isolation-switch-before-owner.txt", refused.out);
+  check(refused.code === 1, failed("before the first owner exists the isolation switch should refuse with exit status 1, but it did not", refused));
+  const why = isolationOnRefusals(refused.out);
+  check(
+    why.length === 1 && why[0] === ISOLATION_ON_NO_OWNER,
+    "before the first owner exists the isolation switch should refuse with exactly the no-owner sentence; its refusal lines:\n" + (why.map((line) => "    " + line).join("\n") || "    (none)"),
+  );
+  check((await as(["cat", settingsFile], { quiet: true })).out === beforeText, "the refused isolation switch changed the settings file");
+  check((await as(["stat", "-c", "%a", settingsFile], { quiet: true })).out.trim() === beforeMode, "the refused isolation switch changed the settings file's mode");
+  // One journal line per root helper call (the sudoers default !pam_session
+  // the root step wrote): three calls as the service account, as DeckTerm
+  // makes them, leave sudo's own COMMAND= line each and no PAM session line.
+  await Bun.sleep(500);
+  const since = Date.now() * 1000;
+  const calls = 3;
+  for (let i = 0; i < calls; i++) {
+    const r = await as(["sudo", "-n", ROOT_HELPER, "check"], { quiet: true });
+    check(r.code === 0, failed("as " + SERVICE_ACCOUNT + ": sudo -n " + ROOT_HELPER + " check", r));
+  }
+  await run(["sudo", "-n", "cat", "/etc/sudoers.d/deckterm-broker"], { label: "the sudoers drop-in the root step wrote" });
+  const lines = await helperSudoLines(since, calls);
+  show("the service account's sudo lines for the root helper since the three calls", [...lines.commands.map((c) => "COMMAND=" + ROOT_HELPER + (c ? " " + c : "")), ...lines.sessions].join("\n"));
+  check(
+    lines.commands.filter((c) => c === "check").length === calls,
+    "the journal holds " + lines.commands.filter((c) => c === "check").length + " sudo line(s) for the " + calls + " calls of " + ROOT_HELPER + " check, not one per call",
+  );
+  check(lines.sessions.length === 0, "the journal holds " + lines.sessions.length + " pam_unix(sudo:session) line(s) of the service account's sudo for the root helper:\n" + lines.sessions.map((l) => "    " + l).join("\n"));
 });
 
 step("U09", async () => {
@@ -842,39 +901,59 @@ step("U10", async () => {
 step("U11", async () => {
   const sw = isolationSwitch;
   check(sw, "step U08 read no isolation line from the installer");
-  const settingsFile = sw.settingsFile.replace(/^~(?=\/)/, me().home);
-  const before = parseEnvFile((await as(["cat", settingsFile], { quiet: true })).out).values;
-  check(!(sw.name in before), "the settings file already sets " + sw.name);
+  const settingsFile = home("apps", "deckterm", "shared", ".env");
+  const beforeText = (await as(["cat", settingsFile], { quiet: true })).out;
+  const before = parseEnvFile(beforeText).values;
+  check(!(ISOLATION_SETTING.name in before), "the settings file already sets " + ISOLATION_SETTING.name);
   // The facts that decide whether DeckTerm reaches its root helper from the
   // user service, printed before the restart that needs them.
   await showUnitFacts();
   await as(["sudo", "-n", ROOT_HELPER, "check"], { label: "as " + SERVICE_ACCOUNT + ": sudo -n " + ROOT_HELPER + " check" });
-  // "Add DECKTERM_OS_ISOLATION=1 to ~/apps/deckterm/shared/.env" (the
-  // installer's line; install guide 7, step 4), as the service account. The
-  // file is opened for appending, so it keeps its mode.
-  const added = await as(
-    ["bash", "-c", 'f="$1"; if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then printf "\\n" >> "$f"; fi; printf "%s\\n" "$2" >> "$f"', "add-setting", settingsFile, sw.setting],
-    { quiet: true },
-  );
-  check(added.code === 0, failed("adding " + sw.setting + " to " + sw.settingsFile, added));
+  // The command the installer's last line names (install guide 7, step 4),
+  // as the service account: it checks what start-up checks, writes the one
+  // line through the Setup panel's write and prints the restart.
+  const script = sw.script.replace(/^~(?=\/)/, me().home);
+  const switched = await as(["bash", script], { cwd: me().home, timeoutMs: 30_000, label: "as " + SERVICE_ACCOUNT + ": " + sw.command + " (the installer's line)" });
+  keep("isolation-switch.txt", switched.out);
+  check(switched.code === 0, failed(sw.command + " (the isolation switch)", switched));
+  const said = outputLines(switched.out);
+  check(said[0] === ISOLATION_ON_SWITCHED, "the isolation switch's first line is " + JSON.stringify(said[0] ?? null) + ", not " + JSON.stringify(ISOLATION_ON_SWITCHED));
+  check(said.includes(ISOLATION_ON_NO_TERMINAL), "the isolation switch did not say that no terminal is open (nobody opened one yet): " + JSON.stringify(ISOLATION_ON_NO_TERMINAL));
+  const restartCommand = isolationOnRestart(switched.out);
   const mode = await as(["stat", "-c", "%a", settingsFile], { quiet: true });
-  check(mode.out.trim() === "600", "the settings file has mode " + mode.out.trim() + " after the line was added, not 600");
+  check(mode.out.trim() === "600", "the settings file has mode " + mode.out.trim() + " after the isolation switch, not 600");
+  const written = (await as(["cat", settingsFile], { quiet: true })).out;
+  check(written === beforeText + (beforeText === "" || beforeText.endsWith("\n") ? "" : "\n") + ISOLATION_SETTING.name + "=" + ISOLATION_SETTING.value + "\n", "the isolation switch changed more than the one line " + ISOLATION_SETTING.name + "=" + ISOLATION_SETTING.value + " at the end of the settings file");
   const pidBefore = await unitProperty("MainPID");
-  const restart = await as(sw.restart, { label: "as " + SERVICE_ACCOUNT + ": " + sw.restart.join(" ") + " (the installer's line)" });
-  check(restart.code === 0, failed(sw.restart.join(" "), restart));
-  await healthy("DeckTerm with " + sw.setting, 40_000);
+  // Microseconds, as the journal's __REALTIME_TIMESTAMP: the root helper
+  // calls of the restarted server are read from here on.
+  const sinceRestart = Date.now() * 1000;
+  const restart = await as(restartCommand.argv, { label: "as " + SERVICE_ACCOUNT + ": " + restartCommand.line + " (the isolation switch's line)" });
+  check(restart.code === 0, failed(restartCommand.line, restart));
+  await healthy("DeckTerm with " + ISOLATION_SETTING.name + "=" + ISOLATION_SETTING.value, 40_000);
   const pidAfter = await unitProperty("MainPID");
   check(pidAfter !== pidBefore && pidAfter !== "0", "the service's main process did not change (" + pidBefore + " before, " + pidAfter + " after)");
   // What it said when it started, for the reader of the log.
   show("the service's journal after the restart with isolation (last 25 lines)", await serviceJournal(25));
   const settings = parseEnvFile((await as(["cat", settingsFile], { quiet: true })).out).values;
-  check(settings[sw.name] === sw.value, "the settings file has " + sw.name + "=" + JSON.stringify(settings[sw.name] ?? null));
-  check(settings.DECKTERM_OIDC_REQUIRED === "1" && settings.DECKTERM_PUBLISH_MODE === "nginx", "adding the line changed the company sign-in settings");
+  check(settings[ISOLATION_SETTING.name] === ISOLATION_SETTING.value, "the settings file has " + ISOLATION_SETTING.name + "=" + JSON.stringify(settings[ISOLATION_SETTING.name] ?? null));
+  check(settings.DECKTERM_OIDC_REQUIRED === "1" && settings.DECKTERM_PUBLISH_MODE === "nginx", "the isolation switch changed the company sign-in settings");
   // In force: the running server tells its owner that isolation is on.
   const status = await apiAs(ownerJar, "GET", "/api/foundation/status");
   const body = await jsonOf(status);
   const isolation = body.isolation as { enabled?: unknown } | undefined;
   check(status.status === 200 && isolation?.enabled === true, "GET /api/foundation/status as the owner answered " + status.status + " with isolation " + JSON.stringify(isolation ?? null) + ", not on");
+  // The server's own root helper calls since the restart (its start-up
+  // check among them): sudo's line each, and no PAM session line.
+  const serverCalls = await helperSudoLines(sinceRestart, 1);
+  check(serverCalls.commands.length > 0, "the journal holds no sudo line of the service account for the root helper since the restart, though DeckTerm checks the helper when it starts with isolation on");
+  check(serverCalls.sessions.length === 0, "the journal holds " + serverCalls.sessions.length + " pam_unix(sudo:session) line(s) of the service's own sudo for the root helper since the restart:\n" + serverCalls.sessions.map((l) => "    " + l).join("\n"));
+  // Run again: isolation is on, so nothing to do, exit 0, nothing written.
+  const again = await as(["bash", script], { cwd: me().home, timeoutMs: 30_000, label: "as " + SERVICE_ACCOUNT + ": " + sw.command + " (again, with isolation on)" });
+  keep("isolation-switch-again.txt", again.out);
+  check(again.code === 0, failed(sw.command + " run again with isolation on should say Nothing to do and exit 0, but it did not", again));
+  check(outputLines(again.out)[0] === ISOLATION_ON_NOTHING_TO_DO, "run again, the isolation switch said " + JSON.stringify(outputLines(again.out)[0] ?? null) + ", not " + JSON.stringify(ISOLATION_ON_NOTHING_TO_DO));
+  check((await as(["cat", settingsFile], { quiet: true })).out === written, "the isolation switch run again changed the settings file");
 });
 
 step("U12", async () => {

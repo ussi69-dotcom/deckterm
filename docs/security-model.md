@@ -225,6 +225,8 @@ Security-relevant configuration fails **closed**:
   `DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS=1` ⇒ refuses to start.
 - Isolation on with no owner, unreviewed admins, unreviewed wildcard grants, the legacy bypass,
   no-new-privileges, a missing root helper or one whose protocol does not fit ⇒ refuses to start.
+  `scripts/isolation-on.sh`, the command that switches isolation on, runs the same checks with
+  the same code first and writes nothing when one fails (install guide, section 7, step 4).
 - Public, proxy or Cloudflare Access mode with no explicit `TRUSTED_ORIGINS` ⇒ refuses to
   start. Local loopback mode derives only loopback browser origins; it is not a public CORS
   default.
@@ -653,6 +655,11 @@ The root helper is installed by root, outside any release: the installer's root 
 `--isolation` runs `scripts/broker/install-broker.sh`, which puts the programs into
 `/usr/local/lib/deckterm/`, the configuration into `/etc/deckterm/broker.json`, a `sudo` rule
 for the service account only into `/etc/sudoers.d/`, and creates the group `deckterm-users`.
+The `sudo` rule is bound to the root helper's absolute path with `env_reset` and `!pam_session`:
+sudo writes its own journal line for every call (`COMMAND=`, the record of who ran what as
+root) but opens no PAM session, so the two `pam_unix(sudo:session)` lines per call are left
+out. No PAM module sets anything the helper relies on: the per-person limits are systemd scope
+properties (§9.8). A server keeps its older rule until the root step runs again.
 Because root runs these programs, the root step refuses unless it runs from a copy of the
 release that only root can write (`docs/install-dedicated-server.md`, section 7).
 

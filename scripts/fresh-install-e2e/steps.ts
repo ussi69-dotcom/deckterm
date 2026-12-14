@@ -877,8 +877,8 @@ export function listingDifferences(before: string, after: string): string[] {
 // the guide from the first command to a colleague's terminal: install.sh with
 // --entra-* and --isolation stops at the root step; the root step runs from a
 // root-owned copy of the release, as the installer prints it; install.sh
-// again; the first owner; isolation switched on as the installer's last line
-// says; two colleagues with their own Unix accounts, linked through the
+// again; the first owner; isolation switched on with the command the installer's last line
+// names; two colleagues with their own Unix accounts, linked through the
 // Users panel's routes; their terminals under their own accounts; three
 // crossings of the wall that must be refused; a restart; the Setup doctor.
 // The stand-in for Entra is the sign-in pass's (signin-flow.ts).
@@ -909,10 +909,10 @@ export const ISOLATION_PHASES: Phase[] = [
   { id: "U05", title: "install.sh with company sign-in and --isolation stops before changing anything and prints the root step for isolation: the commands that make a root-owned copy of the release and the line that runs that copy", expectedSeconds: 1, limitSeconds: 20 },
   { id: "U06", title: "the root-owned copy is made as printed: the folder, the release archive and SHA256SUMS built with scripts/build-release.ts (by the CI user, standing in for the build as root the printed sentence asks for) and copied in as root, then checked and unpacked as root under the archive's printed name", expectedSeconds: 3, limitSeconds: 40 },
   { id: "U07", title: "the printed root step runs as root from that copy: lingering is on, the account's own systemd answers and the root helper's own check passes", expectedSeconds: 1, limitSeconds: 75 },
-  { id: "U08", title: "install.sh with the same options installs and starts DeckTerm with company sign-in, /api/health names the release, and the installer names how to switch isolation on once the first owner exists", expectedSeconds: 5, limitSeconds: 80 },
+  { id: "U08", title: "install.sh with the same options installs and starts DeckTerm with company sign-in, /api/health names the release, and the installer names the command that switches isolation on once the first owner exists; run now, before anyone owns the server, that command refuses with the no-owner sentence alone and leaves the settings file as it was; three calls of the root helper through sudo leave one sudo line each and no PAM session line in the journal", expectedSeconds: 8, limitSeconds: 100 },
   { id: "U09", title: "the test-only preload that sends Entra's address to the stand-in is added through a drop-in and the service restarts with it", expectedSeconds: 1, limitSeconds: 30 },
   { id: "U10", title: "the first person signs in at the stand-in issuer and becomes the owner with the setup token the printed command shows", expectedSeconds: 1, limitSeconds: 20 },
-  { id: "U11", title: "isolation is switched on as the installer's line says (DECKTERM_OS_ISOLATION=1 in the settings file, systemctl --user restart): DeckTerm starts with the root helper and reports isolation on", expectedSeconds: 1, limitSeconds: 60 },
+  { id: "U11", title: "isolation is switched on with the command the installer's line names: it writes DECKTERM_OS_ISOLATION=1 alone and keeps the settings file's mode; the restart it prints starts DeckTerm with the root helper, which reports isolation on, and the server's own helper calls leave no PAM session line; run again it says Nothing to do and writes nothing", expectedSeconds: 4, limitSeconds: 90 },
   { id: "U12", title: "two colleagues' Unix accounts are made as section 7 says: a private group, the group deckterm-users, a home closed to others", expectedSeconds: 2, limitSeconds: 20 },
   { id: "U13", title: "each colleague signs in and is shown their object ID; the owner adds each by it, links their Unix account and gives their home folder through the Users panel's routes; each signs in again", expectedSeconds: 3, limitSeconds: 30 },
   { id: "U14", title: "each colleague's terminal runs under their own Unix account, as root sees the shell and as id -u prints it inside, never under the service account", expectedSeconds: 8, limitSeconds: 45 },
@@ -1063,15 +1063,110 @@ export function foldersOnTheWay(path: string): string[] {
   }
 }
 
-const ISOLATION_SWITCH = /^\s*\d+\. Per-user isolation: once the first owner exists, add DECKTERM_OS_ISOLATION=1 to (~\/[A-Za-z0-9._\/-]+) and run systemctl --user restart deckterm\.service \(DeckTerm refuses isolation while nobody owns the server\)\.$/;
+const ISOLATION_SWITCH = /^\s*\d+\. Per-user isolation: once the first owner exists, run (bash (~\/apps\/deckterm\/current\/scripts\/isolation-on\.sh)) as this account\. It checks what DeckTerm checks at start-up with isolation on, writes DECKTERM_OS_ISOLATION=1 and prints the restart \(DeckTerm refuses isolation while nobody owns the server\)\.$/;
 
-/** The last line a finished install with --isolation prints: which setting
- *  to add to which file, and the command that restarts the service. */
-export function isolationSwitchLine(output: string): { setting: string; name: string; value: string; settingsFile: string; restart: string[] } {
+/** The last line a finished install with --isolation prints: the command
+ *  that switches isolation on (scripts/isolation-on.sh). Only that exact
+ *  shape is accepted, so the job runs nothing else. */
+export function isolationSwitchLine(output: string): { command: string; script: string } {
   const line = output.split("\n").map((l) => l.replace(/\r$/, "")).find((l) => ISOLATION_SWITCH.test(l));
-  if (!line) throw new Error('the installer printed no "Per-user isolation: once the first owner exists, ..." line after the install');
+  if (!line) throw new Error('the installer printed no "Per-user isolation: once the first owner exists, run bash ..." line after the install');
   const match = ISOLATION_SWITCH.exec(line)!;
-  return { setting: "DECKTERM_OS_ISOLATION=1", name: "DECKTERM_OS_ISOLATION", value: "1", settingsFile: match[1]!, restart: ["systemctl", "--user", "restart", "deckterm.service"] };
+  return { command: match[1]!, script: match[2]! };
+}
+
+/** The setting the isolation switch writes, and nothing else. */
+export const ISOLATION_SETTING = { name: "DECKTERM_OS_ISOLATION", value: "1" } as const;
+/** scripts/isolation-on.ts's own sentences, word for word (steps.test.ts
+ *  compares them with that file's exports). */
+export const ISOLATION_ON_REFUSED_LEAD = "Per-user isolation was not switched on, and nothing was written:";
+export const ISOLATION_ON_NO_OWNER =
+  "Nobody owns this DeckTerm server yet, and DeckTerm refuses per-user isolation until someone does. Become the owner first (the setup card, docs/install-dedicated-server.md, section 1.6), then run this command again.";
+export const ISOLATION_ON_SWITCHED = "Per-user isolation is switched on in ~/apps/deckterm/shared/.env (DECKTERM_OS_ISOLATION=1); the file keeps its mode. Nothing was restarted.";
+export const ISOLATION_ON_NOTHING_TO_DO = "Nothing to do: per-user isolation is already on (DECKTERM_OS_ISOLATION=1 in ~/apps/deckterm/shared/.env); nothing was written.";
+export const ISOLATION_ON_RESTART_LEAD = "It takes effect when DeckTerm restarts. Restart it as this account:";
+export const ISOLATION_ON_NO_TERMINAL = "No terminal is open now, so the restart ends none.";
+const ISOLATION_ON_RESTART = /^ {2}(systemctl --user restart (deckterm\.service))$/;
+
+/** The refusal lines of scripts/isolation-on.ts: the lines after its lead,
+ *  each without its "  - ". Empty when it printed no refusal. */
+export function isolationOnRefusals(output: string): string[] {
+  const lines = outputLines(output);
+  const at = lines.indexOf(ISOLATION_ON_REFUSED_LEAD);
+  if (at < 0) return [];
+  const out: string[] = [];
+  for (const line of lines.slice(at + 1)) {
+    if (!line.startsWith("  - ")) break;
+    out.push(line.slice(4));
+  }
+  return out;
+}
+
+/** The restart command scripts/isolation-on.ts printed under its lead; only
+ *  that exact shape is accepted. */
+export function isolationOnRestart(output: string): { line: string; argv: string[] } {
+  const lines = outputLines(output);
+  const at = lines.indexOf(ISOLATION_ON_RESTART_LEAD);
+  const match = at < 0 ? null : ISOLATION_ON_RESTART.exec(lines[at + 1] ?? "");
+  if (!match) throw new Error('the isolation switch printed no restart line under "' + ISOLATION_ON_RESTART_LEAD + '"');
+  return { line: match[1]!, argv: ["systemctl", "--user", "restart", match[2]!] };
+}
+
+/**
+ * The service account's sudo lines for the root helper in the journal
+ * (journalctl -o json, SYSLOG_IDENTIFIER=sudo), from sinceMicros on
+ * (__REALTIME_TIMESTAMP). commands: sudo's own line for each call
+ * ("<account> : ... COMMAND=<helper> ..."), its arguments after the
+ * helper's path; sessions: every pam_unix(sudo:session) line written by one
+ * of those same sudo processes (the same _PID), which the sudoers default
+ * !pam_session for the helper leaves out. Another account's sudo (the CI
+ * user's sudo -u, whose COMMAND is env) is not counted.
+ */
+export function helperSudoJournal(
+  jsonLines: string,
+  account: string,
+  helper: string,
+  sinceMicros: number,
+): { commands: string[]; sessions: string[] } {
+  type Entry = { pid: string; message: string };
+  const entries: Entry[] = [];
+  for (const line of jsonLines.split("\n")) {
+    if (!line.trim()) continue;
+    let entry: Record<string, unknown>;
+    try {
+      entry = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (!entry || typeof entry !== "object" || entry.SYSLOG_IDENTIFIER !== "sudo") continue;
+    if (Number(entry.__REALTIME_TIMESTAMP) < sinceMicros) continue;
+    const raw = entry.MESSAGE;
+    const message =
+      typeof raw === "string"
+        ? raw
+        : Array.isArray(raw) && raw.every((b) => Number.isInteger(b) && b >= 0 && b <= 255)
+          ? new TextDecoder().decode(new Uint8Array(raw as number[]))
+          : null;
+    if (message === null) continue;
+    entries.push({ pid: String(entry._PID ?? ""), message });
+  }
+  const lead = account + " : ";
+  const marker = "COMMAND=" + helper;
+  const pids = new Set<string>();
+  const commands: string[] = [];
+  for (const { pid, message } of entries) {
+    const text = message.trim();
+    const at = text.indexOf(marker);
+    if (!text.startsWith(lead) || at < 0) continue;
+    const rest = text.slice(at + marker.length);
+    if (rest !== "" && !rest.startsWith(" ")) continue;
+    commands.push(rest.trim());
+    if (pid) pids.add(pid);
+  }
+  const sessions = entries
+    .filter(({ pid, message }) => pids.has(pid) && message.includes("pam_unix(sudo:session)"))
+    .map(({ message }) => message.trim());
+  return { commands, sessions };
 }
 
 /** The root helper's program, as the root step installs it. */
