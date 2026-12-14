@@ -1,7 +1,7 @@
 ---
 status: active
 updated: 2026-12-14
-next: 1.0.0-rc.5 is in production and published (log 14 Dec 20:35 UTC), acked. On `dev` beyond it since 21:41 UTC (`e5e6dda`; logs 21:10, 21:25, 21:45): the backup's keep count as data with the rule that an unclear number never deletes, and the release drivers that read no configuration from the start folder; reviewed once and re-checked; NOT on `main`. OWED at 06:00 UTC 15 Dec (the listener's deadline wakes me): (1) the night's backup runs: `deckterm-backup.service` (03:37 UTC, production, rc.5's wrapper) and `deckterm-backup-dev.service` (04:28 UTC, the NEW wrapper): Result, exit status, journal, newest set, and that production's folder holds what it should; (2) the milestone to Slack (only 07:00 to 21:00 his time; draft `ms-rc5.txt`, `ms-rc5-title.txt` in the scratchpad: replace the word NOCNI_ZALOHY by the backups' result; it tells the INCIDENT of 21:10 UTC, log 21:25: a test with the real HOME made two backup sets in production's backups folder and pruned the two oldest daily ones; left as it is); (3) ONE question with buttons: promote the two follow-ups as 1.0.0-rc.6 (name the tag and the release in the option; recommended yes) or wait for more; before a release: a full e2e on dev. Then the leads. Runs of driver or backup tests: scratch HOME (`runTS`); the gate: real HOME plus the folder listing before and after (memory note `tests-must-pin-home`).
+next: 1.0.0-rc.5 is in production and published (log 14 Dec 20:35 UTC), acked. On `dev` beyond it since 21:41 UTC (`e5e6dda`; logs 21:10, 21:25, 21:45): the backup's keep count as data with the rule that an unclear number never deletes, and the release drivers that read no configuration from the start folder; reviewed once and re-checked; NOT on `main`. OWED at 06:00 UTC 15 Dec (the listener's deadline wakes me): (1) the night's backup runs: `deckterm-backup.service` (03:37 UTC, production, rc.5's wrapper) and `deckterm-backup-dev.service` (04:28 UTC, the NEW wrapper): Result, exit status, journal, newest set, and that production's folder holds what it should; (2) the milestone to Slack (only 07:00 to 21:00 his time; draft `ms-rc5.txt`, `ms-rc5-title.txt` in the scratchpad: replace the word NOCNI_ZALOHY by the backups' result; it tells the INCIDENT of 21:10 UTC, log 21:25: a test with the real HOME made two backup sets in production's backups folder and pruned the two oldest daily ones; left as it is); (3) ONE question with buttons: promote the two follow-ups as 1.0.0-rc.6 or wait (draft `q-rc6.txt`, the command in `q-rc6-cmd.txt`, both in the scratchpad; `--dry-run` first); after a `go`: a full e2e on dev, then the promotion recipe. Then the leads. Runs of driver or backup tests: scratch HOME (`runTS`); the gate: real HOME plus the folder listing before and after (memory note `tests-must-pin-home`).
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
@@ -20,7 +20,7 @@ Owner, 11 Dec 2026 20:45 UTC; whole below the card.
 | "minimalne lepsi instalaci na novy server" | Met: one command or the guided mode, three releases, upgrade and rollback proven. |
 | "dotahnout tu multiuserovost", "zabezpecovaci vrstvu", "ve firme ... maturitni a hodny enterprisu" | Met: M1 to M13 and S1 to S12 in production. |
 | "polish, vic moderni iface, lepsi ux, logo, nejaky motions prvky" | Met: logo, 16 look slices, the card, polish A in production. |
-| 13 Dec 17:29 UTC: "Ted tomu udelejte poradne promo na github, …" (whole below the card) | Met 14 Dec on his `go` after the preview: the front page on `main` has five clips taken in the app, what it does, a comparison and one install path with the guided choice. |
+| 13 Dec 17:29 UTC: "Ted tomu udelejte poradne promo na github, …" (whole below the card) | Met 14 Dec on his `go`: the front page on `main` (five clips from the app, a comparison, one install path). |
 | "longterm session co to vypiluje na neco, co byste chteli i vy na serveru" | This operator works the queue below. |
 | 12 Dec: "Myslim ze se interne domluvim na B (pokud to bude safe) Ale at jsem schopen rychle reagovat" (B = Entra application proxy) | Plan in `docs/plans/` (company-server-exposure). Open: the company's test. |
 
@@ -45,7 +45,7 @@ Owner, 11 Dec 2026 20:45 UTC; whole below the card.
 Audit folder: `~/.local/state/deckterm-operator/2026-12-11-audit/` (promo in `promo/`).
 
 - Listener: background task `bm0addq0b` (ends 15 Dec 06:00 UTC); restart after every event with `listener.cmd`.
-- No agent runs; nothing of mine runs but the listener. Trees `deckterm_wt/backup-keep`, `release-drivers`, `integ-ap`, `release-rc5` stay. Owner removes `/home/deploy/.cache/dt-walk-rc3`.
+- No agent runs; nothing of mine runs but the listener. Owner removes `/home/deploy/.cache/dt-walk-rc3`.
 - A manual rollback of production needs his word (`q-rollback.txt`).
 - `operator-reload`: HELD until 15 Dec 07:34 UTC (`release --name deckterm-operator` when the milestone is sent and I go quiet).
 
@@ -81,7 +81,6 @@ cd /home/deploy/deckterm_dev && D=$(mktemp -d /tmp/dk.XXXX) && env -i HOME=$HOME
 bun x tsc --noEmit
 ```
 
-Private instance: memory note `private-instance-recipe`.
 
 <!-- recovery-card-end -->
 
