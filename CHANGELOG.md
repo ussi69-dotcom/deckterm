@@ -11,6 +11,14 @@ release candidate.
 
 - The installer can ask its questions itself: `bash scripts/install.sh --guide` asks how people will reach DeckTerm (a team behind Cloudflare Access, one person through a Cloudflare Tunnel, or a company with Microsoft Entra ID) and what that way needs, prints the same install as one command together with the plan, and installs only after a final yes. The install guide now starts from a named release download checked with `sha256sum`.
 
+### Changed
+
+- The README is now a short front page: what DeckTerm is, five clips recorded in the app on demo data, a comparison with similar tools and one install path with the guided choice. The configuration table and the development notes moved to `docs/configuration.md` and `docs/development.md`.
+- A "Needs your input" notice goes as soon as its session stops waiting, whoever answered and on whatever device, and is not raised over the session's own "needs you" card.
+- The reconnecting overlay shows the offline mark instead of an emoji and names a number of seconds only while that number is true.
+- Changed text in a diff is tinted (added and removed in their own colours) instead of underlined, so it no longer looks like a link.
+- On a phone the active tab keeps its name in a narrow tab strip: its decoration gives way first, then its number.
+
 ### Fixed
 
 - The installer no longer advises `chmod` on a folder that is not the installing account's (such as `chmod o-w /tmp`); it says to unpack the release, or put the state folder, in a folder only that account can write.
@@ -28,6 +36,7 @@ release candidate.
 - With per-user isolation, opening a terminal in a folder that no longer exists, or that the person's account cannot enter, is refused with one plain sentence instead of a server error.
 - A new terminal no longer starts in a removed release folder, with `getcwd` errors, on a server that was updated while its tmux server kept running: each new terminal changes into its own folder itself, and DeckTerm's tmux commands and log writers start from `/`. A folder whose name ends in a semicolon, or that is reached through a link, works too.
 - Setup now checks and applies the profile the server runs. Before, a freshly opened Setup judged the server by the first profile in its list, so a healthy server could read "needs changes".
+- On a phone the terminal keeps following the output after an answer to an agent's question; before, the view stayed a few lines above the bottom. A desktop terminal made taller had the same fault.
 
 ### Security
 
