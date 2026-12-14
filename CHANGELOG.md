@@ -7,6 +7,10 @@ release candidate.
 
 ## [Unreleased]
 
+### Fixed
+
+- Reached through `su` or `sudo` on a new server, before any login has started the service account's own systemd, the installer and its guide no longer stop with a sentence that points at a root step they have not shown. The sentence now names the one command an administrator runs (`sudo loginctl enable-linger <account>`, which the root step runs too) and the shell to come back to, or says that the shell looks in another account's runtime folder.
+
 ## [1.0.0-rc.3] - 2026-12-14
 
 ### Added
