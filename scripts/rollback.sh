@@ -100,19 +100,19 @@ fi
 record_command() {
   (cd "$script_dir/.." && "$bun_bin" --no-env-file --no-install "$script_dir/install-record.ts" "$@")
 }
-# The root helper's lines (helper_check) are shared with upgrade.sh. A
-# release without that file prints nothing about the helper (the comparison
-# never changes the outcome).
-if [[ -f "$script_dir/root-helper-lines.sh" && ! -L "$script_dir/root-helper-lines.sh" ]]; then
-  # shellcheck source=root-helper-lines.sh
-  source "$script_dir/root-helper-lines.sh"
-else
+# The root helper's lines (helper_check) are shared with upgrade.sh. Loading
+# them is itself the condition: a file that is missing, cannot be read or goes
+# away meanwhile never stops this command, and the fallback below is used
+# unless helper_check is really defined afterwards. The comparison never
+# changes the outcome.
+# shellcheck source=root-helper-lines.sh
+if ! { source "$script_dir/root-helper-lines.sh" 2>/dev/null && declare -F helper_check >/dev/null; }; then
   helper_check() {
     helper_state=""
     helper_names=""
     helper_problem=""
     if [[ -e "$helper_settings" || -L "$helper_settings" ]]; then
-      helper_problem="the running release has no scripts/root-helper-lines.sh"
+      helper_problem="the running release's scripts/root-helper-lines.sh is missing or cannot be read"
     fi
     return 0
   }
@@ -194,7 +194,7 @@ if (( rollback_status == 0 )) && [[ "$now_dir" == "$releases_real/$target_releas
   helper_check "$releases_real/$target_release/scripts/broker"
   if [[ "$helper_state" == differs ]]; then
     say "A rollback does not change the root helper, so the one installed on this server differs from release $target_release's copy ($helper_names)."
-    say "A newer root helper, such as the one of the release you came back from, still serves this release: the Setup panel's doctor will report files that differ, and that needs no action while DeckTerm runs."
+    say "The difference alone does not show which is newer. A newer release's root helper (for example the one of the release you came back from) still serves this release and needs no action, although the Setup panel's doctor reports files that differ; one older than this release's needs the root step again (docs/install-dedicated-server.md, section 7)."
   fi
   exit 0
 fi

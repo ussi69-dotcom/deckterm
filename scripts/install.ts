@@ -68,7 +68,7 @@ import {
 import { SECRET_NAME_PATTERN, isPlaceholderValue } from "../backend/doctor-rules";
 import { TMUX_MINIMUM, isBelowTmuxMinimum, parseTmuxVersion } from "../backend/tmux-version";
 import { OIDC_CALLBACK_PATH, nodeOidcFileAccess, validateOidcConfig, type OidcFileAccess } from "../backend/services/oidc-config";
-import { ROOT_HELPER_DIR, compareRootHelper, helperNames, type RootHelperState } from "./root-helper-check";
+import { ROOT_HELPER_DIR, ROOT_HELPER_SETTINGS, compareRootHelper, helperNames, readRootHelperOwner, type RootHelperOwner, type RootHelperState } from "./root-helper-check";
 
 // ── Fixed names ──────────────────────────────────────────────────────────
 
@@ -252,6 +252,9 @@ export type InstallFacts = {
    *  carries (a checkout has none). gatherFacts always sets it; plan tests
    *  that leave it out describe a checkout. */
   publishedRelease?: boolean;
+  /** A checkout's package.json version: the name scripts/build-release.ts
+   *  gives its archive (deckterm-<version>.tar.gz). gatherFacts sets it. */
+  packageVersion?: string | null;
   /** The settings file as systemd reads it, when it exists. Values are used
    *  for --adopt and --uninstall and are never printed. */
   settings: Record<string, string> | null;
@@ -334,6 +337,10 @@ export type InstallFacts = {
  *  this run would install) and, on a server with a running release, that
  *  release's (the one the helper must fit now). */
 export type HelperFacts = {
+  /** Whose helper it is: its settings file names this account (this), another
+   *  one (other), or cannot tell (unknown: no file, or not what the helper's
+   *  installer writes). Left out: unknown. */
+  owner?: RootHelperOwner;
   source: RootHelperState;
   /** null when the current link does not lead to a release folder. */
   running: { state: RootHelperState; releaseId: string | null; published: boolean } | null;
@@ -498,7 +505,7 @@ export type InstallPlan =
   | { status: "nothing-to-do"; lines: string[] }
   /** installed: on a server that is already installed, the lines printed
    *  before the root step (what is left for an administrator). */
-  | { status: "root-step-needed"; rootStep: RootStep; installed?: string[] }
+  | { status: "root-step-needed"; rootStep: RootStep; installed?: string[]; conditional?: boolean }
   | {
       status: "ready";
       mode: InstallFlags["mode"];
@@ -1049,7 +1056,7 @@ export function rootStepFor(facts: InstallFacts, isolation: boolean, missing: st
   if (isolation) {
     step.note = ISOLATION_ROOT_COPY;
     const published = facts.publishedRelease === true && facts.releaseId !== null;
-    step.copyLines = rootOwnedCopyCommands(facts.releaseId, published);
+    step.copyLines = rootOwnedCopyCommands(facts.releaseId, published, facts.packageVersion ?? null);
     step.copyPublished = published;
   }
   return step;
@@ -1073,13 +1080,19 @@ export function rootCopyCommands(treeScript: string, args: string[]): string[][]
  *  to root and are not writable by group or others). The installer never runs
  *  them; a person does. A release that is not a published one (a checkout,
  *  round 4) has nothing to download: the folder, the check and the unpack,
- *  with the archive's name as a placeholder, after CHECKOUT_COPY_SENTENCE. */
-export function rootOwnedCopyCommands(version: string | null, published: boolean): string[] {
+ *  after CHECKOUT_COPY_SENTENCE, with the archive's name scripts/build-release.ts
+ *  gives it (archiveVersion, the checkout's package.json version), or a
+ *  placeholder when that is not known. */
+export function rootOwnedCopyCommands(version: string | null, published: boolean, archiveVersion: string | null = null): string[] {
   const words = (argv: string[]) => argv.map(shellWord).join(" ");
   const folder = [words(["sudo", "install", "-d", "-o", "root", "-g", "root", "-m", "0755", ROOT_OWNED_RELEASE_EXAMPLE]), words(["cd", ROOT_OWNED_RELEASE_EXAMPLE])];
   const check = words(["sudo", "sha256sum", "-c", "SHA256SUMS"]);
   if (!published || version === null) {
-    return [...folder, check, "sudo tar -xzf deckterm-<version>.tar.gz --strip-components=1"];
+    const known = archiveVersion !== null && RELEASE_ID_PATTERN.test(archiveVersion);
+    const unpack = known
+      ? words(["sudo", "tar", "-xzf", "deckterm-" + archiveVersion + ".tar.gz", "--strip-components=1"])
+      : "sudo tar -xzf deckterm-<version>.tar.gz --strip-components=1";
+    return [...folder, check, unpack];
   }
   const archive = "deckterm-" + version + ".tar.gz";
   const base = "https://github.com/" + RELEASE_REPOSITORY + "/releases/download/v" + version + "/";
@@ -1094,7 +1107,7 @@ export function rootOwnedCopyCommands(version: string | null, published: boolean
 
 /** Printed before the copy commands of a release that is not a published one. */
 export const CHECKOUT_COPY_SENTENCE =
-  "This release is not a published one, so there is nothing to download: build its release archive and SHA256SUMS (scripts/build-release.ts) or copy them into that folder as root, then check and unpack them there:";
+  "This release is not a published one, so there is nothing to download. For per-user isolation a published release is recommended: its checksum and attestation say who built it. From a checkout (for development), build the release archive and SHA256SUMS as root, with scripts/build-release.ts, from a clone that root owns, never from a build the service account made; put them into that folder, then check and unpack them there:";
 
 /** The command that shows the setup token, as printed. It clears the
  *  environment first: an inherited DECKTERM_STATE_DIR (a DeckTerm terminal
@@ -1153,6 +1166,21 @@ export const HELPER_MISSING = "the launch broker for per-user isolation is not i
 /** Printed after the root step on an installed server. */
 export const INSTALLED_AFTER_ROOT_STEP = 'Once it has run, this command says "Nothing to do" again.';
 
+/** A helper whose settings file names another account (review P1-1): one
+ *  machine holds one root helper. Nothing read from the file is printed. */
+export const HELPER_OTHER_ACCOUNT_NEW =
+  "a root helper on this server already serves another account: one machine holds one root helper, so a second DeckTerm with per-user isolation cannot be installed beside it. Choose no isolation (leave out --isolation) or another machine";
+export const HELPER_OTHER_ACCOUNT_INSTALLED =
+  "a root helper on this server serves another account: one machine holds one root helper, so this DeckTerm cannot use per-user isolation beside it. Choose no isolation (take DECKTERM_OS_ISOLATION=1 out of ~/apps/deckterm/shared/.env and restart deckterm.service) or another machine";
+/** This release's copy of the helper cannot be read (review P2-4). */
+export const HELPER_RELEASE_UNREADABLE =
+  "this release's copy of the root helper (scripts/broker/deckterm-broker, deckterm-capture and deckterm-fs-helper in the folder you install from) cannot be read, so the installer cannot tell whether the root helper on this server is this release's; make those three files readable, or use an unpacked published release";
+
+/** Whose helper it is (unknown when the facts do not say). */
+function helperOwnerOf(facts: InstallFacts): RootHelperOwner {
+  return facts.helper?.owner ?? "unknown";
+}
+
 /** The helper compared with this tree's copy; plan tests written before the
  *  comparison give brokerInstalled instead. */
 function helperOf(facts: InstallFacts): RootHelperState {
@@ -1172,18 +1200,31 @@ function helperOf(facts: InstallFacts): RootHelperState {
  */
 function installedHelperLeftover(facts: InstallFacts, layout: Layout, machineMissing: string[]): InstallPlan | null {
   if (facts.settings?.DECKTERM_OS_ISOLATION !== "1") return null;
+  // A helper that serves another account: a refusal, never a root step that
+  // would rewrite the settings that account's DeckTerm uses.
+  if (helperOwnerOf(facts) === "other") return { status: "refused", refusals: [HELPER_OTHER_ACCOUNT_INSTALLED], rootStep: null };
   const running = facts.helper?.running ?? null;
-  if (!running || running.state.state === "fits") return null;
+  // Fits, or the running release's own copy cannot be read: nothing to say.
+  if (!running || running.state.state === "fits" || running.state.state === "release-unreadable") return null;
   const t = (path: string) => tilde(path, facts.home);
   const release = running.releaseId === null ? "the running release" : "the running release " + running.releaseId;
   const why =
     running.state.state === "missing"
       ? HELPER_MISSING
       : "the root helper installed on this server differs from the copy in " + release + " (" + helperNames(running.state.differing) + ")";
-  const rootStep = rootStepFor({ ...facts, releaseId: running.releaseId, publishedRelease: running.published }, true, [...machineMissing, why]);
+  // The copy lines name the running release; for one that is not published,
+  // its archive carries its own id as the name.
+  const rootStep = rootStepFor(
+    { ...facts, releaseId: running.releaseId, publishedRelease: running.published, packageVersion: running.releaseId },
+    true,
+    [...machineMissing, why],
+  );
   return {
     status: "root-step-needed",
     rootStep,
+    // A helper that differs may be a newer one kept on purpose: the heading
+    // above the root step keeps that condition (formatPlan).
+    ...(running.state.state === "differs" ? { conditional: true } : {}),
     // The installer cannot tell a newer helper from an older one: after the
     // safe order (the new release's root step before the upgrade) or after a
     // rollback, a NEWER helper sits beside the running release, and that needs
@@ -1312,11 +1353,19 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
   // What the root step fixes on an installed server too (see below).
   const machineMissing = [...rootMissing];
   const sourceHelper = helperOf(facts);
-  if (flags.isolation && sourceHelper.state === "missing") rootMissing.push(HELPER_MISSING);
-  if (flags.isolation && sourceHelper.state === "differs") {
-    rootMissing.push("the root helper installed on this server differs from this release's copy (" + helperNames(sourceHelper.differing) + ")");
+  // A helper that serves another account, or a copy of it in this release that
+  // cannot be read: refusals, and no root step for isolation is printed.
+  const helperBlocks = flags.isolation && (helperOwnerOf(facts) === "other" || sourceHelper.state === "release-unreadable");
+  if (flags.isolation && helperOwnerOf(facts) === "other") refuse(HELPER_OTHER_ACCOUNT_NEW);
+  else if (flags.isolation && sourceHelper.state === "release-unreadable") refuse(HELPER_RELEASE_UNREADABLE);
+  else if (flags.isolation && sourceHelper.state === "missing") rootMissing.push(HELPER_MISSING);
+  else if (flags.isolation && sourceHelper.state === "differs") {
+    rootMissing.push(
+      "the root helper installed on this server differs from this release's copy (" + helperNames(sourceHelper.differing) +
+        "); the root step replaces it with this release's copy",
+    );
   }
-  let rootStep = rootMissing.length ? rootStepFor(facts, flags.isolation, rootMissing) : null;
+  let rootStep = rootMissing.length && !helperBlocks ? rootStepFor(facts, flags.isolation, rootMissing) : null;
   // Review F2: without --isolation the root step copies and runs this tree's
   // root script, so the script must be one only root and this account can
   // change; otherwise neither the printed lines nor --sudo are offered.
@@ -2076,8 +2125,14 @@ export const GUIDE_SUDO_HINT =
  *  option of a run with typed options (round 5, N2). */
 export function formatPlan(plan: InstallPlan, facts: InstallFacts, guided = false): string[] {
   const lines: string[] = [];
-  const root = (step: RootStep, again = false) => {
-    lines.push("The root step has to run " + (again ? "again" : "first") + ", once, as root. It is needed because:");
+  const root = (step: RootStep, heading: "first" | "again" | "conditional" = "first") => {
+    // conditional: on an installed server whose helper differs, the lines above
+    // say when it is needed (a newer helper kept on purpose needs nothing).
+    lines.push(
+      heading === "conditional"
+        ? "The root step, when it is needed (see above), runs once, as root. What it would fix:"
+        : "The root step has to run " + heading + ", once, as root. It is needed because:",
+    );
     for (const why of step.missing) lines.push("  - " + why);
     lines.push("It does exactly this, and nothing else:");
     for (const what of step.does) lines.push("  - " + what);
@@ -2126,7 +2181,7 @@ export function formatPlan(plan: InstallPlan, facts: InstallFacts, guided = fals
     case "root-step-needed":
       if (plan.installed) {
         lines.push(...plan.installed);
-        root(plan.rootStep, true);
+        root(plan.rootStep, plan.conditional ? "conditional" : "again");
         lines.push(INSTALLED_AFTER_ROOT_STEP);
         break;
       }
@@ -2170,8 +2225,12 @@ export type GatherDeps = {
    *  /usr/local/lib/deckterm). */
   helperDir?: string;
   /** Older form of helperDir: the broker program's path, of which only the
-   *  folder is used. */
+   *  folder is used; without helperSettingsFile, the settings file is taken as
+   *  broker.json in that folder, so a test that gives only brokerPath never
+   *  reads the real /etc/deckterm. */
   brokerPath?: string;
+  /** The root helper's settings file (default /etc/deckterm/broker.json). */
+  helperSettingsFile?: string;
   /** Test seam only: the user id the root helper's installed programs must
    *  belong to (default 0, root); a test cannot make a file that belongs to root. */
   helperOwnerUid?: number;
@@ -2457,7 +2516,8 @@ export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promis
     tools,
     linger,
     needrestartInstalled: expectedNeedrestart !== null && installedNeedrestart === expectedNeedrestart,
-    helper: await gatherHelper(deps, layout),
+    helper: await gatherHelper(deps, layout, env),
+    packageVersion: await readPackageVersion(deps.sourceDir),
     listeningPorts: [...listening].sort((a, b) => a - b),
     xdgRuntimeDir: env.XDG_RUNTIME_DIR,
     sourceDir: deps.sourceDir,
@@ -2521,23 +2581,40 @@ export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promis
  *  leads to a release folder in the releases folder, with that release's copy.
  *  The running release is named by its folder (the release driver names it by
  *  the release id). */
-async function gatherHelper(deps: GatherDeps, layout: Layout): Promise<HelperFacts> {
+async function gatherHelper(deps: GatherDeps, layout: Layout, env: Record<string, string>): Promise<HelperFacts> {
   const installedDir = deps.helperDir ?? (deps.brokerPath ? dirname(deps.brokerPath) : ROOT_HELPER_DIR);
+  const settingsFile = deps.helperSettingsFile ?? (deps.brokerPath ? join(dirname(deps.brokerPath), "broker.json") : ROOT_HELPER_SETTINGS);
   const ownerUid = deps.helperOwnerUid;
+  const owner = await readRootHelperOwner(settingsFile, deps.uid);
   const source = await compareRootHelper({ installedDir, releaseDir: join(deps.sourceDir, "scripts", "broker"), ownerUid });
   const current = await realPathOrNull(layout.currentLink);
   const releases = await realPathOrNull(layout.releasesDir);
   const isFolder = current ? await lstat(current).then((s) => s.isDirectory(), () => false) : false;
-  if (!current || !releases || dirname(current) !== releases || !isFolder) return { source, running: null };
-  const id = basename(current);
+  if (!current || !releases || dirname(current) !== releases || !isFolder) return { owner, source, running: null };
+  // The running release's own identity, read the way the tree to install is
+  // read (review P2-7), used only when it agrees with the folder's name;
+  // published only with a real VERSION file (not a link).
+  const folderName = basename(current);
+  const ownId = await readReleaseId(current, env);
+  const agrees = ownId !== null && ownId === folderName;
+  const versionFile = await lstat(join(current, "VERSION")).then((s) => s.isFile(), () => false);
   return {
+    owner,
     source,
     running: {
       state: await compareRootHelper({ installedDir, releaseDir: join(current, "scripts", "broker"), ownerUid }),
-      releaseId: RELEASE_ID_PATTERN.test(id) ? id : null,
-      published: await exists(join(current, "VERSION")),
+      releaseId: agrees ? folderName : null,
+      published: agrees && versionFile,
     },
   };
+}
+
+/** A checkout's package.json version (the name of the archive
+ *  scripts/build-release.ts makes from it), or null. */
+async function readPackageVersion(sourceDir: string): Promise<string | null> {
+  const pkg = await readFile(join(sourceDir, "package.json"), "utf8").then(JSON.parse, () => null);
+  const version = typeof pkg?.version === "string" ? pkg.version : null;
+  return version !== null && RELEASE_ID_PATTERN.test(version) ? version : null;
 }
 
 /** The real path (every link followed) of a path that may not exist yet:

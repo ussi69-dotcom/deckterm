@@ -415,14 +415,16 @@ the command compares the installed helper with the new release's copy (`scripts/
 the running release's `scripts/root-helper-check.ts`, and says:
 
 - after a success, `Checked: the root helper installed on this server is release <version>'s copy.`, or, after the
-  `Done` lines, `One more step is left for an administrator: the root helper installed on this server differs from
-  release <version>'s copy (<names>).` with where the root step is written
-  (`docs/install-dedicated-server.md`, section 7, "After every upgrade"); the exit status stays 0;
-- when the driver stops and the helper differs from the incoming copy, that a release which needs a newer root
-  helper refuses to start, and the safe order: the root step from a root-owned copy of that release first, then
-  `upgrade.sh` again;
-- `Not checked: ...` with the reason when the comparison cannot run; it never changes the outcome or the exit
-  status.
+  `Done` lines, `One more step may be left for an administrator: the root helper installed on this server differs
+  from release <version>'s copy (<names>).` and the condition: unless a newer release's root helper was kept on
+  purpose (which needs nothing), the root step again from a root-owned copy of that release
+  (`docs/install-dedicated-server.md`, section 7, "After every upgrade"); the exit status stays 0. The tools cannot
+  tell a newer helper from an older one, so a difference is never an order on its own;
+- when the driver stops and the helper differs from the incoming copy: if it is older than that release's, a release
+  that needs a newer one refuses to start, and the safe order is the root step from a root-owned copy of that release
+  first, then `upgrade.sh` again; if a newer release's helper was kept on purpose, the helper is not the reason;
+- `Not checked: ...` with the reason when the comparison cannot run (also when the release's own copy of the
+  helper cannot be read); it never changes the outcome or the exit status.
 
 Neither the comparison nor these lines run the root step or `sudo`. On a server without a root helper, or with one
 that serves another account, the command prints what it printed before.
@@ -459,7 +461,8 @@ answers, and switches back by itself when it does not. On success the command en
 running (current -> releases/<release>).` and updates `version` in `install.json`. The database is not restored:
 a rollback changes the program, not the data. The driver keeps the five newest releases, so a rollback can reach
 only those. A rollback does not change the root helper either: when its settings file names this account and it
-differs from the copy of the release now running, the command says so after `Done` (a newer root helper still serves
-this release, and the Setup doctor's report of files that differ needs no action while DeckTerm runs); when the
+differs from the copy of the release now running, the command says so after `Done`, as a condition: a newer release's root
+helper (such as the one of the release you came back from) still serves this release and needs no action, although
+the Setup doctor reports files that differ; one older than this release's needs the root step again; when the
 rollback does not finish it adds, before `Next:`, the same "Where the reason is" line as the upgrade, with
 `journalctl --user -u deckterm.service -n 200 --no-pager` for a release that did not start or did not answer.

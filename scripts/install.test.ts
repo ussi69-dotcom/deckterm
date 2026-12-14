@@ -1341,11 +1341,11 @@ describe("a root helper that differs from the release's copy", () => {
     const f = facts({ helper: { source: differs("deckterm-broker", "deckterm-capture"), running: null } });
     const plan = planInstall(f, flags({ isolation: true }));
     if (plan.status !== "root-step-needed") throw new Error("expected the root step, got " + plan.status);
-    expect(plan.rootStep.missing).toEqual(["the root helper installed on this server differs from this release's copy (deckterm-broker, deckterm-capture)"]);
+    expect(plan.rootStep.missing).toEqual(["the root helper installed on this server differs from this release's copy (deckterm-broker, deckterm-capture); the root step replaces it with this release's copy"]);
     expect(plan.rootStep.note).toBe(ISOLATION_ROOT_COPY);
     expect(plan.installed).toBeUndefined();
     const text = formatPlan(plan, f).join("\n");
-    expect(text).toStartWith("DeckTerm installer: the machine is not ready yet, nothing was changed.\nThe root step has to run first, once, as root. It is needed because:\n  - the root helper installed on this server differs from this release's copy (deckterm-broker, deckterm-capture)\n");
+    expect(text).toStartWith("DeckTerm installer: the machine is not ready yet, nothing was changed.\nThe root step has to run first, once, as root. It is needed because:\n  - the root helper installed on this server differs from this release's copy (deckterm-broker, deckterm-capture); the root step replaces it with this release's copy\n");
     expect(text).toContain("  sudo bash /usr/local/src/deckterm/scripts/install-root.sh --user svc --isolation");
     // A missing helper keeps its sentence; a helper that fits needs no root step.
     const missing = planInstall(facts(), flags({ isolation: true }));
@@ -1364,7 +1364,7 @@ describe("a root helper that differs from the release's copy", () => {
       [
         "DeckTerm is already installed for svc (~/apps/deckterm/shared/install.json); nothing was changed. This install uses per-user isolation (DECKTERM_OS_ISOLATION in ~/apps/deckterm/shared/.env), and the root helper installed on this server differs from the copy in the running release 2.0.0 (deckterm-broker, deckterm-capture).",
         "Unless you installed a newer release's root helper on purpose (before upgrading to that release, or this server was rolled back from it), which needs nothing because a newer root helper still serves this release (docs/install-dedicated-server.md, section 7), run the root step below. DeckTerm's own check reports the same difference in the Setup panel's doctor and in its log.",
-        "The root step has to run again, once, as root. It is needed because:",
+        "The root step, when it is needed (see above), runs once, as root. What it would fix:",
         "  - the root helper installed on this server differs from the copy in the running release 2.0.0 (deckterm-broker, deckterm-capture)",
         "It does exactly this, and nothing else:",
         "  - install the distribution packages tmux curl rsync",
@@ -1445,5 +1445,87 @@ describe("a root helper that differs from the release's copy", () => {
     expect(withSudo.status).toBe("root-step-needed");
     expect(withSudo.status === "root-step-needed" && withSudo.rootStep.note).toBe(ISOLATION_ROOT_COPY);
     expect(printed(f, flags(), true)).toContain("(from that root-owned copy; the installer cannot run this step itself, because only a person can make the copy).");
+  });
+});
+
+// Round 3 (the outside review and the CI pass's findings).
+describe("the root helper, round 3", () => {
+  const installedParts = { installRecord: true, settingsFile: true, currentLink: true, unitFile: true };
+  const isolated = { PORT: "4173", DECKTERM_OS_ISOLATION: "1" };
+  const differs = (...names: string[]) => ({ state: "differs" as const, differing: names });
+  type Helper = NonNullable<InstallFacts["helper"]>;
+  const running = (state: Helper["source"], releaseId: string | null = "2.0.0", published = true): Helper["running"] => ({ state, releaseId, published });
+
+  test("a helper whose settings file names another account: refused on a new machine with --isolation, whatever the programs' state, with no root step", () => {
+    for (const source of [{ state: "missing" as const }, { state: "fits" as const }, differs("deckterm-broker")]) {
+      const plan = planInstall(facts({ linger: false, helper: { owner: "other", source, running: null } }), flags({ isolation: true }));
+      expect(plan.status).toBe("refused");
+      expect(refusals(plan)).toContain(H1.HELPER_OTHER_ACCOUNT_NEW);
+      expect(plan.status === "refused" && plan.rootStep).toBeNull();
+    }
+    expect(H1.HELPER_OTHER_ACCOUNT_NEW).toBe(
+      "a root helper on this server already serves another account: one machine holds one root helper, so a second DeckTerm with per-user isolation cannot be installed beside it. Choose no isolation (leave out --isolation) or another machine",
+    );
+    // Without --isolation the helper is not looked at.
+    expect(planInstall(facts({ helper: { owner: "other", source: differs("deckterm-broker"), running: null } }), flags()).status).toBe("ready");
+    // unknown (no settings file) stays as before: the root step writes it.
+    expect(planInstall(facts({ helper: { owner: "unknown", source: differs("deckterm-broker"), running: null } }), flags({ isolation: true })).status).toBe("root-step-needed");
+  });
+
+  test("a helper of another account on an installed server with isolation on: that refusal instead of Nothing to do or the root step", () => {
+    for (const state of [{ state: "fits" as const }, differs("deckterm-broker"), { state: "missing" as const }]) {
+      const f = facts({ settings: isolated, helper: { owner: "other", source: { state: "fits" }, running: running(state) } }, installedParts);
+      const plan = planInstall(f, flags());
+      expect(plan.status).toBe("refused");
+      expect(formatPlan(plan, f)).toEqual(["DeckTerm installer: refused, nothing was changed (1 problem):", "  - " + H1.HELPER_OTHER_ACCOUNT_INSTALLED]);
+    }
+    // Isolation off: nothing uses the helper, Nothing to do as before.
+    const off = facts({ settings: { PORT: "4173" }, helper: { owner: "other", source: { state: "fits" }, running: running(differs("deckterm-broker")) } }, installedParts);
+    expect(planInstall(off, flags({ isolation: true })).status).toBe("nothing-to-do");
+  });
+
+  test("this release's copy cannot be read: a refusal on a new machine with --isolation, Nothing to do on an installed server", () => {
+    const plan = planInstall(facts({ helper: { owner: "this", source: { state: "release-unreadable" }, running: null } }), flags({ isolation: true }));
+    expect(plan.status).toBe("refused");
+    expect(refusals(plan)).toEqual([H1.HELPER_RELEASE_UNREADABLE]);
+    const f = facts({ settings: isolated, helper: { owner: "this", source: { state: "fits" }, running: running({ state: "release-unreadable" }) } }, installedParts);
+    expect(planInstall(f, flags()).status).toBe("nothing-to-do");
+  });
+
+  test("on an installed server a missing helper keeps the plain order; a differing one gets the conditional heading", () => {
+    const missing = facts({ settings: isolated, helper: { owner: "this", source: { state: "fits" }, running: running({ state: "missing" }) } }, installedParts);
+    const text = formatPlan(planInstall(missing, flags()), missing);
+    expect(text).toContain("The root step has to run again, once, as root. It is needed because:");
+    expect(text.join("\n")).not.toContain("when it is needed");
+    const diff = facts({ settings: isolated, helper: { owner: "this", source: { state: "fits" }, running: running(differs("deckterm-broker")) } }, installedParts);
+    const diffText = formatPlan(planInstall(diff, flags()), diff);
+    expect(diffText).toContain("The root step, when it is needed (see above), runs once, as root. What it would fix:");
+    expect(diffText.join("\n")).not.toContain("has to run again");
+  });
+
+  test("a checkout: the unpack line names the archive scripts/build-release.ts makes, and the sentence recommends a published release and a build by root", () => {
+    const f = facts({ packageVersion: "1.0.0" });
+    const plan = planInstall(f, flags({ isolation: true }));
+    if (plan.status !== "root-step-needed") throw new Error("expected the root step");
+    expect(plan.rootStep.copyLines).toEqual([
+      "sudo install -d -o root -g root -m 0755 /usr/local/src/deckterm",
+      "cd /usr/local/src/deckterm",
+      "sudo sha256sum -c SHA256SUMS",
+      "sudo tar -xzf deckterm-1.0.0.tar.gz --strip-components=1",
+    ]);
+    expect(H1.CHECKOUT_COPY_SENTENCE).toBe(
+      "This release is not a published one, so there is nothing to download. For per-user isolation a published release is recommended: its checksum and attestation say who built it. From a checkout (for development), build the release archive and SHA256SUMS as root, with scripts/build-release.ts, from a clone that root owns, never from a build the service account made; put them into that folder, then check and unpack them there:",
+    );
+    expect(formatPlan(plan, f)).toContain(H1.CHECKOUT_COPY_SENTENCE);
+    // Without a known version the placeholder stays.
+    expect(H1.rootOwnedCopyCommands(null, false).at(-1)).toBe("sudo tar -xzf deckterm-<version>.tar.gz --strip-components=1");
+    // An installed server whose running release is a checkout's: its own id names the archive.
+    const inst = facts({ packageVersion: "9.9.9", settings: isolated, helper: { owner: "this", source: { state: "fits" }, running: running(differs("deckterm-broker"), "1.2.3-abcdef123456", false) } }, installedParts);
+    const instText = formatPlan(planInstall(inst, flags()), inst).join("\n");
+    expect(instText).toContain("  sudo tar -xzf deckterm-1.2.3-abcdef123456.tar.gz --strip-components=1");
+    expect(instText).not.toContain("9.9.9");
+    // A running release that could not be named: no concrete line.
+    const unnamed = facts({ packageVersion: "9.9.9", settings: isolated, helper: { owner: "this", source: { state: "fits" }, running: running(differs("deckterm-broker"), null, false) } }, installedParts);
+    expect(formatPlan(planInstall(unnamed, flags()), unnamed).join("\n")).toContain("  sudo tar -xzf deckterm-<version>.tar.gz --strip-components=1");
   });
 });

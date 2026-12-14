@@ -2045,25 +2045,36 @@ describe("round 4: a published release", () => {
 // the plan's root-step stop does.
 describe("an installed server that uses per-user isolation", () => {
   const PROGRAMS = ["deckterm-broker", "deckterm-capture", "deckterm-fs-helper"];
-  async function installedWithHelper(isolation: boolean) {
+  /** An installed server with a root helper in a scratch folder (programs
+   *  equal to the running release's copy) and its settings file naming this
+   *  account, another one, or missing. The running release carries its own
+   *  package.json, so the installer can name it (a checkout's release). */
+  async function installedWithHelper(isolation: boolean, owner: "this" | "other" | "none" = "this") {
     const p = await sandbox();
     expect(await runInstaller(ARGS, deps(p, []))).toBe(0);
     const layout = layoutFor(p.home);
-    const running = join(layout.releasesDir, REPO_VERSION, "scripts", "broker");
+    const releaseDir = join(layout.releasesDir, REPO_VERSION);
+    const running = join(releaseDir, "scripts", "broker");
     const helperDir = join(p.root, "helper-lib");
+    const helperSettingsFile = join(p.root, "helper-etc", "broker.json");
     mkdirSync(running, { recursive: true });
     mkdirSync(helperDir, { mode: 0o755 });
+    mkdirSync(dirname(helperSettingsFile));
+    writeFileSync(join(releaseDir, "package.json"), JSON.stringify({ version: REPO_VERSION }));
     for (const name of PROGRAMS) {
       writeFileSync(join(running, name), "# " + name + " of the running release\n");
       writeFileSync(join(helperDir, name), "# " + name + " of the running release\n");
       chmodSync(join(helperDir, name), 0o755);
     }
+    if (owner !== "none") {
+      writeFileSync(helperSettingsFile, JSON.stringify({ namespace: "deckterm", service_uid: process.getuid!() + (owner === "other" ? 7 : 0) }));
+    }
     if (isolation) writeFileSync(layout.settingsFile, readFileSync(layout.settingsFile, "utf8") + "DECKTERM_OS_ISOLATION=1\n");
-    const over = { helperDir, helperOwnerUid: process.getuid!() };
-    return { p, helperDir, over };
+    const over = { helperDir, helperSettingsFile, helperOwnerUid: process.getuid!() };
+    return { p, helperDir, releaseDir, running, over };
   }
 
-  test("a helper that differs: the root step for isolation from the running release, exit 1, nothing written", async () => {
+  test("a helper that differs: what is seen, the condition, the root step for the running release; exit 1, nothing written", async () => {
     const { p, helperDir, over } = await installedWithHelper(true);
     writeFileSync(join(helperDir, "deckterm-capture"), "# another deckterm-capture\n");
     const before = snapshot(p.home);
@@ -2073,7 +2084,11 @@ describe("an installed server that uses per-user isolation", () => {
     const text = lines.join("\n");
     expect(lines[0]).toStartWith("DeckTerm is already installed for " + USER + " (~/apps/deckterm/shared/install.json); nothing was changed.");
     expect(lines[1]).toStartWith("Unless you installed a newer release's root helper on purpose");
+    expect(lines[2]).toBe("The root step, when it is needed (see above), runs once, as root. What it would fix:");
     expect(text).toContain("  - the root helper installed on this server differs from the copy in the running release " + REPO_VERSION + " (deckterm-capture)");
+    // The running release is a checkout's: no download, its archive by name.
+    expect(text).toContain("  sudo tar -xzf deckterm-" + REPO_VERSION + ".tar.gz --strip-components=1");
+    expect(text).not.toContain("curl -fLO");
     expect(text).toContain("  sudo bash /usr/local/src/deckterm/scripts/install-root.sh --user " + USER + " --isolation");
     expect(lines.at(-1)).toBe('Once it has run, this command says "Nothing to do" again.');
     expect(snapshot(p.home)).toEqual(before);
@@ -2081,6 +2096,68 @@ describe("an installed server that uses per-user isolation", () => {
     // With --sudo nothing runs as root either: this root step needs a root-owned copy.
     expect(await runInstaller([...ARGS, "--sudo"], deps(p, [], over))).toBe(1);
     expect(readLog(p, "sudo.log")).toBe("");
+  });
+
+  test("a helper whose settings file names another account: a refusal, no root step, exit 1", async () => {
+    const { p, helperDir, over } = await installedWithHelper(true, "other");
+    writeFileSync(join(helperDir, "deckterm-capture"), "# another deckterm-capture\n");
+    const lines: string[] = [];
+    expect(await runInstaller(ARGS, deps(p, lines, over))).toBe(1);
+    expect(lines).toEqual([
+      "DeckTerm installer: refused, nothing was changed (1 problem):",
+      "  - " + Inst.HELPER_OTHER_ACCOUNT_INSTALLED,
+    ]);
+    // The other account's id is never printed.
+    expect(lines.join("\n")).not.toContain(String(process.getuid!() + 7));
+    // Also when the programs fit.
+    const fits = await installedWithHelper(true, "other");
+    const fitLines: string[] = [];
+    expect(await runInstaller(ARGS, deps(fits.p, fitLines, fits.over))).toBe(1);
+    expect(fitLines[1]).toBe("  - " + Inst.HELPER_OTHER_ACCOUNT_INSTALLED);
+    // No settings file (unknown): the root step, which writes it.
+    const unknown = await installedWithHelper(true, "none");
+    writeFileSync(join(unknown.helperDir, "deckterm-broker"), "# another deckterm-broker\n");
+    const unknownLines: string[] = [];
+    expect(await runInstaller(ARGS, deps(unknown.p, unknownLines, unknown.over))).toBe(1);
+    expect(unknownLines.join("\n")).toContain("install-root.sh --user " + USER + " --isolation");
+  });
+
+  test("the running release's copy cannot be read, or the release cannot be named: Nothing to do, or no download line", async () => {
+    const unreadable = await installedWithHelper(true);
+    writeFileSync(join(unreadable.helperDir, "deckterm-broker"), "# another deckterm-broker\n");
+    rmSync(join(unreadable.running, "deckterm-fs-helper"));
+    const lines: string[] = [];
+    expect(await runInstaller(ARGS, deps(unreadable.p, lines, unreadable.over))).toBe(0);
+    expect(lines[0]).toStartWith("Nothing to do");
+
+    // A dangling link named VERSION and no package.json: the release is not named.
+    const unnamed = await installedWithHelper(true);
+    writeFileSync(join(unnamed.helperDir, "deckterm-broker"), "# another deckterm-broker\n");
+    rmSync(join(unnamed.releaseDir, "package.json"));
+    symlinkSync(join(unnamed.p.root, "no-such-file"), join(unnamed.releaseDir, "VERSION"));
+    const unnamedLines: string[] = [];
+    expect(await runInstaller(ARGS, deps(unnamed.p, unnamedLines, unnamed.over))).toBe(1);
+    const text = unnamedLines.join("\n");
+    expect(text).toContain("differs from the copy in the running release (deckterm-broker)");
+    expect(text).toContain("  sudo tar -xzf deckterm-<version>.tar.gz --strip-components=1");
+    expect(text).not.toContain("curl -fLO");
+
+    // A VERSION file that names another release than the folder: not named either.
+    const other = await installedWithHelper(true);
+    writeFileSync(join(other.helperDir, "deckterm-broker"), "# another deckterm-broker\n");
+    writeFileSync(join(other.releaseDir, "VERSION"), "9.9.9\n");
+    const otherLines: string[] = [];
+    expect(await runInstaller(ARGS, deps(other.p, otherLines, other.over))).toBe(1);
+    expect(otherLines.join("\n")).not.toContain("9.9.9");
+    expect(otherLines.join("\n")).not.toContain("curl -fLO");
+
+    // A real VERSION file that agrees with the folder: a published release, with its downloads.
+    const published = await installedWithHelper(true);
+    writeFileSync(join(published.helperDir, "deckterm-broker"), "# another deckterm-broker\n");
+    writeFileSync(join(published.releaseDir, "VERSION"), REPO_VERSION + "\n" + "a".repeat(40) + "\n");
+    const publishedLines: string[] = [];
+    expect(await runInstaller(ARGS, deps(published.p, publishedLines, published.over))).toBe(1);
+    expect(publishedLines.join("\n")).toContain("/releases/download/v" + REPO_VERSION + "/deckterm-" + REPO_VERSION + ".tar.gz");
   });
 
   test("a helper that fits, or an install without isolation: Nothing to do, exit 0", async () => {
@@ -2095,9 +2172,51 @@ describe("an installed server that uses per-user isolation", () => {
     expect(offLines[0]).toStartWith("Nothing to do");
   });
 
-  test("the programs' folder defaults to the one brokerPath names, so a test that gives only brokerPath never reads the real folder", async () => {
+  test("brokerPath alone stands for the programs' folder and the settings file in it, so such a test never reads the real ones", async () => {
     const p = await sandbox();
-    const facts = await gatherFacts(parseArgs(ARGS), deps(p, []));
-    expect(facts.helper).toEqual({ source: { state: "missing" }, running: null });
+    expect((await gatherFacts(parseArgs(ARGS), deps(p, []))).helper).toEqual({ owner: "unknown", source: { state: "missing" }, running: null });
+    writeFileSync(join(p.etc, "broker.json"), JSON.stringify({ namespace: "deckterm", service_uid: process.getuid!() }));
+    expect((await gatherFacts(parseArgs(ARGS), deps(p, []))).helper?.owner).toBe("this");
+  });
+});
+
+// A new machine with --isolation, through gatherFacts: a helper of another
+// account, or a release copy of the helper that cannot be read, is a refusal.
+describe("a new machine with --isolation and a root helper already there", () => {
+  const PROGRAMS = ["deckterm-broker", "deckterm-capture", "deckterm-fs-helper"];
+  async function machine(owner: "this" | "other", releaseCopy: boolean) {
+    const p = await sandbox();
+    const helperDir = join(p.root, "helper-lib");
+    const helperSettingsFile = join(p.root, "helper-etc", "broker.json");
+    mkdirSync(helperDir, { mode: 0o755 });
+    mkdirSync(dirname(helperSettingsFile));
+    if (releaseCopy) mkdirSync(join(p.src, "scripts", "broker"));
+    for (const name of PROGRAMS) {
+      writeFileSync(join(helperDir, name), "# " + name + "\n");
+      chmodSync(join(helperDir, name), 0o755);
+      if (releaseCopy) writeFileSync(join(p.src, "scripts", "broker", name), "# " + name + "\n");
+    }
+    writeFileSync(helperSettingsFile, JSON.stringify({ namespace: "deckterm", service_uid: process.getuid!() + (owner === "other" ? 7 : 0) }));
+    return { p, over: { helperDir, helperSettingsFile, helperOwnerUid: process.getuid!() } };
+  }
+
+  test("another account's helper: refused whatever the programs' state; no root step", async () => {
+    const { p, over } = await machine("other", true);
+    const lines: string[] = [];
+    expect(await runInstaller([...ARGS, "--isolation"], deps(p, lines, over))).toBe(1);
+    expect(lines).toContain("  - " + Inst.HELPER_OTHER_ACCOUNT_NEW);
+    expect(lines.join("\n")).not.toContain("install-root.sh");
+    expect(existsSync(layoutFor(p.home).sharedDir)).toBe(false);
+  });
+
+  test("this release's copy of the helper cannot be read: refused; a helper that fits needs nothing", async () => {
+    const unreadable = await machine("this", false);
+    const lines: string[] = [];
+    expect(await runInstaller([...ARGS, "--isolation"], deps(unreadable.p, lines, unreadable.over))).toBe(1);
+    expect(lines).toContain("  - " + Inst.HELPER_RELEASE_UNREADABLE);
+    const fits = await machine("this", true);
+    const facts = await gatherFacts(parseArgs([...ARGS, "--isolation"]), deps(fits.p, [], fits.over));
+    expect(facts.helper?.source).toEqual({ state: "fits" });
+    expect(facts.helper?.owner).toBe("this");
   });
 });

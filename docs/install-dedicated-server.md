@@ -300,8 +300,15 @@ programs, and one condition: the installer cannot tell a newer root helper from
 an older one, so if you installed a newer release's root helper on purpose
 (before upgrading to that release, or the server was rolled back from it),
 nothing is needed, because a newer root helper still serves this release;
-otherwise run the root step it prints. The run changes nothing and ends with exit
-status 1, like any run that stops at the root step.
+otherwise run the root step it prints (its heading says "when it is needed"). The
+run changes nothing and ends with exit status 1, like any run that stops at the
+root step. When the helper's settings file names another account, the run is
+refused instead: one machine holds one root helper, so a second DeckTerm with
+per-user isolation cannot use it; choose no isolation or another machine. The
+same refusal stops a new install with `--isolation` on such a machine. When this
+release's own copy of the root helper cannot be read, a new install with
+`--isolation` is refused, and an installed server says "Nothing to do" (nothing
+can be compared).
 Whether `--isolation` is on the command line does not matter: the settings file
 decides. The helper is compared with the running release, not with the folder you
 run the installer from, so an installer kept from an older release never asks for
@@ -628,10 +635,13 @@ With per-user isolation the root helper is not part of the release (section 7).
 When its settings file names the service account, the upgrade compares it with
 the new release's copy at the end. When they match it prints "Checked: the root
 helper installed on this server is release <version>'s copy." When they differ,
-or its program is missing, it prints after the "Done" lines "One more step is
-left for an administrator", with the names of the programs that differ and where
-the root step is written (section 7, "After every upgrade"); the upgrade has
-still succeeded and ends with exit status 0. When the comparison itself cannot
+it prints after the "Done" lines "One more step may be left for an
+administrator", with the names of the programs that differ, and the condition:
+unless you kept a newer release's root helper on purpose (the safe order in
+section 7), which needs nothing, run the root step again from a root-owned copy
+of the new release (section 7, "After every upgrade"). When its program is
+missing, it says so and gives the root step without a condition. Either way the
+upgrade has succeeded and ends with exit status 0. When the comparison itself cannot
 run, it says "Not checked:" and why, and the upgrade's outcome stays the same.
 
 When the release driver stops, the new release is not running and the command
@@ -643,10 +653,11 @@ after the switch, only in the service's own log:
 journalctl --user -u deckterm.service -n 200 --no-pager
 ```
 
-When the installed root helper differs from the new release's copy, it adds that
-a release which needs a newer root helper refuses to start, and the safe order:
-the root step from a root-owned copy of that release first, then `upgrade.sh`
-again.
+When the installed root helper differs from the new release's copy, it adds a
+condition: if the installed helper is older than that release's, a release that
+needs a newer one refuses to start, and the safe order is the root step from a
+root-owned copy of that release first, then `upgrade.sh` again; if you kept a
+newer release's helper on purpose, the helper is not the reason.
 
 ## 5. Roll back
 
@@ -661,8 +672,11 @@ that it answers, and switches back by itself when it does not. On success it end
 with "Done: DeckTerm <release> is running". The driver keeps the five newest
 releases, so a rollback can reach only those. A rollback does not change the root
 helper of per-user isolation (section 7): when the installed one differs from the
-copy of the release now running, it says so and that the Setup doctor's report of
-files that differ needs no action while DeckTerm runs; when the rollback does not
+copy of the release now running, it says so, and that the difference alone does
+not show which is newer: a newer release's helper (such as the one of the release
+you came back from) still serves this release and needs no action, although the
+Setup doctor reports files that differ; one older than this release's needs the
+root step again; when the rollback does not
 finish it says where the reason is, as the upgrade does (the lines above, or
 `journalctl --user -u deckterm.service -n 200 --no-pager` when the release did not
 start or did not answer).
@@ -737,10 +751,16 @@ which features are unavailable under it, and what survives a restart:
    ```
 
    On a server without internet access, copy the release archive and its
-   `SHA256SUMS` file into that folder as root instead of the two downloads. From
-   a checkout, which is not a published release, the installer prints no download
-   lines: build the archive and `SHA256SUMS` with `scripts/build-release.ts` or
-   copy them into that folder as root, then check and unpack them there.
+   `SHA256SUMS` file into that folder as root instead of the two downloads.
+
+   Use a published release for per-user isolation: its checksum and its
+   provenance attestation say who built it. A checkout (for development) is not
+   a published release, so the installer prints no download lines. Then build the
+   archive and `SHA256SUMS` as root, with `scripts/build-release.ts`, from a clone
+   of the repository that root owns, and put them into that folder; never copy in
+   an archive the service account built, because root would then run programs
+   that account could have changed. Check and unpack them there as above (the
+   installer prints the archive's name in the unpack line).
    The archive's files belong to root and are not writable by group or others.
    Then read the script and run:
 
@@ -759,7 +779,15 @@ which features are unavailable under it, and what survives a restart:
    another person has used: user id 1000 or above (`DECKTERM_MIN_UID`), a member
    of `deckterm-users`, not root's group, `sudo`, `wheel` or `admin`, not the
    service account or a member of its group, a login shell, and unable to write
-   DeckTerm's own files. Then link each account in Settings → Users ("Unix
+   DeckTerm's own files. For a new colleague, as an administrator:
+
+   ```bash
+   sudo useradd --create-home --shell /bin/bash <account>   # the account, with a home folder and a login shell
+   sudo usermod -aG deckterm-users <account>                # a member of deckterm-users, the group the root helper accepts
+   sudo chmod 0700 /home/<account>                          # the home folder closed to every other account
+   ```
+
+   Then link each account in Settings → Users ("Unix
    account", "Link"); a refusal names the rule the account does not meet. A new
    link also gives the person their own home folder as a folder they may use,
    when that home is owned by them and not writable by group or others. Before
