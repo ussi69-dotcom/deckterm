@@ -101,14 +101,17 @@ record_command() {
   (cd "$script_dir/.." && "$bun_bin" --no-env-file --no-install "$script_dir/install-record.ts" "$@")
 }
 # The root helper's lines (helper_check) are shared with upgrade.sh. Loading
-# them is itself the condition: a file that is missing, cannot be read or goes
-# away meanwhile never stops this command, and the fallback below is used
-# unless helper_check is really defined afterwards. The comparison never
-# changes the outcome.
+# them is itself the condition: only a regular file that is not a link is
+# opened (a FIFO there would make source wait for ever), and a file that is
+# missing, cannot be read or goes away meanwhile never stops this command; the
+# fallback below is used unless helper_check is really defined afterwards.
+# The comparison never changes the outcome.
 # shellcheck source=root-helper-lines.sh
-if ! { source "$script_dir/root-helper-lines.sh" 2>/dev/null && declare -F helper_check >/dev/null; }; then
+if ! { [[ -f "$script_dir/root-helper-lines.sh" && ! -L "$script_dir/root-helper-lines.sh" ]] &&
+  source "$script_dir/root-helper-lines.sh" 2>/dev/null && declare -F helper_check >/dev/null; }; then
   helper_check() {
     helper_state=""
+    helper_release=""
     helper_names=""
     helper_problem=""
     if [[ -e "$helper_settings" || -L "$helper_settings" ]]; then
@@ -191,10 +194,20 @@ if (( rollback_status == 0 )) && [[ "$now_dir" == "$releases_real/$target_releas
   fi
   say "Done: DeckTerm $target_release is running (current -> releases/$target_release). Release $active_release stays installed (previous -> releases/$active_release)."
   say "To return to it: bash $current_link/scripts/rollback.sh $active_release"
-  helper_check "$releases_real/$target_release/scripts/broker"
-  if [[ "$helper_state" == differs ]]; then
-    say "A rollback does not change the root helper, so the one installed on this server differs from release $target_release's copy ($helper_names)."
-    say "The difference alone does not show which is newer. A newer release's root helper (for example the one of the release you came back from) still serves this release and needs no action, although the Setup panel's doctor reports files that differ; one older than this release's needs the root step again (docs/install-dedicated-server.md, section 7)."
+  helper_check "$releases_real/$target_release/scripts/broker" "$target_release"
+  if [[ -n "$helper_problem" ]]; then
+    say "Not checked: the root helper installed on this server was not compared with release $target_release's copy: $helper_problem."
+  elif [[ "$helper_state" == newer ]]; then
+    # The usual case after a rollback: it still serves this release.
+    say "A rollback does not change the root helper: the one installed on this server is release $helper_release's copy, newer than release $target_release's ($helper_names). It still serves release $target_release, so nothing is needed (the Setup panel's doctor reports files that differ; that needs no action)."
+  elif [[ "$helper_state" == older ]]; then
+    say "A rollback does not change the root helper: the one installed on this server is release $helper_release's copy, older than release $target_release's ($helper_names)."
+    say "As root, run the root step again from a root-owned copy of release $target_release (docs/install-dedicated-server.md, section 7), then restart DeckTerm as this account, because it reads the root helper when it starts (people's terminals stay): systemctl --user restart $unit"
+  elif [[ "$helper_state" == differs ]]; then
+    say "A rollback does not change the root helper: the one installed on this server differs from release $target_release's copy ($helper_names), and it is the copy of no release kept on this server."
+    say "If a newer release's root helper was installed on this server before upgrading to that release (the safe order of section 7), nothing is needed. Otherwise (the usual case), as root, run the root step again from a root-owned copy of release $target_release (docs/install-dedicated-server.md, section 7), then restart DeckTerm as this account, because it reads the root helper when it starts (people's terminals stay): systemctl --user restart $unit"
+  elif [[ "$helper_state" == missing ]]; then
+    say "The root helper's settings file names this account, but its program deckterm-broker is not installed on this server: as root, run the root step from a root-owned copy of release $target_release (docs/install-dedicated-server.md, section 7), then restart DeckTerm as this account, because it reads the root helper when it starts (people's terminals stay): systemctl --user restart $unit"
   fi
   exit 0
 fi

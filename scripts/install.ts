@@ -1163,8 +1163,15 @@ export function noUserManagerRefusal(facts: Pick<InstallFacts, "user" | "uid" | 
  *  was compared with the release's copy). */
 export const HELPER_MISSING = "the launch broker for per-user isolation is not installed";
 
-/** Printed after the root step on an installed server. */
-export const INSTALLED_AFTER_ROOT_STEP = 'Once it has run, this command says "Nothing to do" again.';
+/** Printed after the root step on an installed server: DeckTerm reads the
+ *  root helper when it starts, so a root step after the fact needs a restart. */
+export const INSTALLED_AFTER_ROOT_STEP =
+  'After it has run, restart DeckTerm as this account (systemctl --user restart deckterm.service; people\'s terminals stay), because DeckTerm reads the root helper when it starts. Then this command says "Nothing to do" again.';
+
+/** A helper settings file that is there but cannot be read (re-check P1-1):
+ *  nobody can tell whose the helper is. One fixed sentence, in both places. */
+export const HELPER_SETTINGS_UNREADABLE =
+  "the root helper's settings file (/etc/deckterm/broker.json) exists but this account cannot read it, so the installer cannot tell whose the helper is. An administrator makes it readable as the helper's installer leaves it (the file mode 0644, the folder /etc/deckterm mode 0755), or choose no isolation";
 
 /** A helper whose settings file names another account (review P1-1): one
  *  machine holds one root helper. Nothing read from the file is printed. */
@@ -1198,20 +1205,39 @@ function helperOf(facts: InstallFacts): RootHelperState {
  * kept from an older release never asks for an older helper. null: the usual
  * "Nothing to do".
  */
-function installedHelperLeftover(facts: InstallFacts, layout: Layout, machineMissing: string[]): InstallPlan | null {
+function installedHelperLeftover(facts: InstallFacts, layout: Layout, machineMissing: string[], nothingToDo: string[]): InstallPlan | null {
   if (facts.settings?.DECKTERM_OS_ISOLATION !== "1") return null;
-  // A helper that serves another account: a refusal, never a root step that
-  // would rewrite the settings that account's DeckTerm uses.
+  // A helper that serves another account, or whose settings file cannot be
+  // read: a refusal, never a root step that would rewrite settings another
+  // account's DeckTerm may use.
   if (helperOwnerOf(facts) === "other") return { status: "refused", refusals: [HELPER_OTHER_ACCOUNT_INSTALLED], rootStep: null };
+  if (helperOwnerOf(facts) === "unreadable") return { status: "refused", refusals: [HELPER_SETTINGS_UNREADABLE], rootStep: null };
   const running = facts.helper?.running ?? null;
   // Fits, or the running release's own copy cannot be read: nothing to say.
   if (!running || running.state.state === "fits" || running.state.state === "release-unreadable") return null;
   const t = (path: string) => tilde(path, facts.home);
   const release = running.releaseId === null ? "the running release" : "the running release " + running.releaseId;
+  const state = running.state;
+  // The installed helper IS a newer kept release's copy (after a rollback):
+  // it still serves this release, nothing is ordered (re-check P1-2).
+  if (state.state === "differs" && state.kept?.relation === "newer") {
+    return {
+      status: "nothing-to-do",
+      lines: [
+        nothingToDo[0]!,
+        "The root helper installed on this server is release " + state.kept.release + "'s copy, newer than " + release + "'s (" + helperNames(state.differing) +
+          "); it still serves this release, so nothing is needed (the Setup panel's doctor reports files that differ; that needs no action).",
+        ...nothingToDo.slice(1),
+      ],
+    };
+  }
+  const older = state.state === "differs" && state.kept?.relation === "older" ? state.kept.release : null;
   const why =
-    running.state.state === "missing"
+    state.state === "missing"
       ? HELPER_MISSING
-      : "the root helper installed on this server differs from the copy in " + release + " (" + helperNames(running.state.differing) + ")";
+      : older !== null
+        ? "the root helper installed on this server is release " + older + "'s copy, older than the copy in " + release + " (" + helperNames(state.differing) + ")"
+        : "the root helper installed on this server differs from the copy in " + release + " (" + helperNames(state.differing) + ") and is no kept release's copy";
   // The copy lines name the running release; for one that is not published,
   // its archive carries its own id as the name.
   const rootStep = rootStepFor(
@@ -1222,28 +1248,31 @@ function installedHelperLeftover(facts: InstallFacts, layout: Layout, machineMis
   return {
     status: "root-step-needed",
     rootStep,
-    // A helper that differs may be a newer one kept on purpose: the heading
-    // above the root step keeps that condition (formatPlan).
-    ...(running.state.state === "differs" ? { conditional: true } : {}),
-    // The installer cannot tell a newer helper from an older one: after the
-    // safe order (the new release's root step before the upgrade) or after a
-    // rollback, a NEWER helper sits beside the running release, and that needs
-    // nothing. So a helper that differs is said as seen, with that condition.
+    // A helper that is no kept release's copy may be a newer one installed
+    // ahead of an upgrade (the safe order): the heading above the root step
+    // keeps that condition (formatPlan). An older kept release's copy, and a
+    // missing helper, get the plain order.
+    ...(state.state === "differs" && older === null ? { conditional: true } : {}),
     installed:
-      running.state.state === "missing"
+      state.state === "missing"
         ? [
             "DeckTerm is already installed for " + facts.user + " (" + t(layout.installRecord) + "); nothing was changed.",
             "One thing is left for an administrator: this install uses per-user isolation (DECKTERM_OS_ISOLATION in " + t(layout.settingsFile) +
               "), and its root helper is not installed on this server: run the root step below, which installs it from " + release + ". " +
               "DeckTerm's own check reports the same in the Setup panel's doctor and in its log.",
           ]
-        : [
-            "DeckTerm is already installed for " + facts.user + " (" + t(layout.installRecord) + "); nothing was changed. " +
-              "This install uses per-user isolation (DECKTERM_OS_ISOLATION in " + t(layout.settingsFile) + "), and " + why + ".",
-            "Unless you installed a newer release's root helper on purpose (before upgrading to that release, or this server was rolled back from it), " +
-              "which needs nothing because a newer root helper still serves this release (docs/install-dedicated-server.md, section 7), run the root step below. " +
-              "DeckTerm's own check reports the same difference in the Setup panel's doctor and in its log.",
-          ],
+        : older !== null
+          ? [
+              "DeckTerm is already installed for " + facts.user + " (" + t(layout.installRecord) + "); nothing was changed. " +
+                "This install uses per-user isolation (DECKTERM_OS_ISOLATION in " + t(layout.settingsFile) + "), and " + why + ".",
+              "One thing is left for an administrator: run the root step below. DeckTerm's own check reports the same difference in the Setup panel's doctor and in its log.",
+            ]
+          : [
+              "DeckTerm is already installed for " + facts.user + " (" + t(layout.installRecord) + "); nothing was changed. " +
+                "This install uses per-user isolation (DECKTERM_OS_ISOLATION in " + t(layout.settingsFile) + "), and " + why + ".",
+              "If a newer release's root helper was installed on this server before upgrading to that release (the safe order of docs/install-dedicated-server.md, section 7), " +
+                "nothing is needed. Otherwise (the usual case) run the root step below. DeckTerm's own check reports the same difference in the Setup panel's doctor and in its log.",
+            ],
   };
 }
 
@@ -1355,8 +1384,10 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
   const sourceHelper = helperOf(facts);
   // A helper that serves another account, or a copy of it in this release that
   // cannot be read: refusals, and no root step for isolation is printed.
-  const helperBlocks = flags.isolation && (helperOwnerOf(facts) === "other" || sourceHelper.state === "release-unreadable");
+  const helperBlocks =
+    flags.isolation && (helperOwnerOf(facts) === "other" || helperOwnerOf(facts) === "unreadable" || sourceHelper.state === "release-unreadable");
   if (flags.isolation && helperOwnerOf(facts) === "other") refuse(HELPER_OTHER_ACCOUNT_NEW);
+  else if (flags.isolation && helperOwnerOf(facts) === "unreadable") refuse(HELPER_SETTINGS_UNREADABLE);
   else if (flags.isolation && sourceHelper.state === "release-unreadable") refuse(HELPER_RELEASE_UNREADABLE);
   else if (flags.isolation && sourceHelper.state === "missing") rootMissing.push(HELPER_MISSING);
   else if (flags.isolation && sourceHelper.state === "differs") {
@@ -1397,16 +1428,14 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
   if (installedParts.every(Boolean)) {
     // Unless the install uses per-user isolation and its root helper does not
     // fit the running release: then that is left for an administrator.
-    const leftover = installedHelperLeftover(facts, layout, machineMissing);
+    const nothingToDo = [
+      "Nothing to do: DeckTerm is already installed for " + facts.user + " (" + t(layout.installRecord) + ").",
+      "To change a setting, edit " + t(layout.settingsFile) + " and run systemctl --user restart " + UNIT_NAME + ".",
+      "To remove it: bash scripts/install.sh --uninstall.",
+    ];
+    const leftover = installedHelperLeftover(facts, layout, machineMissing, nothingToDo);
     if (leftover) return leftover;
-    return {
-      status: "nothing-to-do",
-      lines: [
-        "Nothing to do: DeckTerm is already installed for " + facts.user + " (" + t(layout.installRecord) + ").",
-        "To change a setting, edit " + t(layout.settingsFile) + " and run systemctl --user restart " + UNIT_NAME + ".",
-        "To remove it: bash scripts/install.sh --uninstall.",
-      ],
-    };
+    return { status: "nothing-to-do", lines: nothingToDo };
   }
   if (e.installRecord) {
     refuse(
@@ -2143,7 +2172,7 @@ export function formatPlan(plan: InstallPlan, facts: InstallFacts, guided = fals
       if (step.copyLines && step.copyPublished) {
         lines.push("Before you run it: " + step.note + ". The commands, for an administrator:");
         for (const line of step.copyLines) lines.push("  " + line);
-        lines.push("(On a server without internet access, copy the release archive and its SHA256SUMS file into that folder as root instead of the two downloads.)");
+        lines.push("(On a server without internet access, or for a release that is not published on GitHub, copy the release archive and its SHA256SUMS file into that folder as root instead of the two downloads.)");
       } else if (step.copyLines) {
         lines.push("Before you run it: " + step.note + ".");
         lines.push(CHECKOUT_COPY_SENTENCE);
@@ -2329,13 +2358,26 @@ export async function readPinnedBunVersion(sourceDir: string): Promise<string | 
   return /^[0-9]+\.[0-9]+\.[0-9]+$/.test(version) ? version : null;
 }
 
+/** A JSON object read from path, or null when the file cannot be read, is not
+ *  JSON or is not an object; never throws. */
+async function readJsonOrNull(path: string): Promise<Record<string, unknown> | null> {
+  try {
+    const value: unknown = JSON.parse(await readFile(path, "utf8"));
+    return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
 async function readReleaseId(sourceDir: string, env: Record<string, string>): Promise<string | null> {
   const marker = await readFile(join(sourceDir, "VERSION"), "utf8").catch(() => null);
   if (marker !== null) {
     const id = marker.split("\n")[0]!.trim();
     return RELEASE_ID_PATTERN.test(id) ? id : null;
   }
-  const pkg = await readFile(join(sourceDir, "package.json"), "utf8").then(JSON.parse, () => null);
+  // A package.json that cannot be read or is not JSON gives no id (re-check
+  // P1-4: JSON.parse must never end the installer with an exception).
+  const pkg = await readJsonOrNull(join(sourceDir, "package.json"));
   const version = typeof pkg?.version === "string" ? pkg.version : null;
   if (!version) return null;
   // A checkout: the version and the commit, so two checkouts of one version
@@ -2602,7 +2644,13 @@ async function gatherHelper(deps: GatherDeps, layout: Layout, env: Record<string
     owner,
     source,
     running: {
-      state: await compareRootHelper({ installedDir, releaseDir: join(current, "scripts", "broker"), ownerUid }),
+      // Compared also with every kept release, to say which one it is.
+      state: await compareRootHelper({
+        installedDir,
+        releaseDir: join(current, "scripts", "broker"),
+        ownerUid,
+        ...(agrees ? { kept: { releasesDir: releases, releaseId: folderName } } : {}),
+      }),
       releaseId: agrees ? folderName : null,
       published: agrees && versionFile,
     },
@@ -2612,7 +2660,7 @@ async function gatherHelper(deps: GatherDeps, layout: Layout, env: Record<string
 /** A checkout's package.json version (the name of the archive
  *  scripts/build-release.ts makes from it), or null. */
 async function readPackageVersion(sourceDir: string): Promise<string | null> {
-  const pkg = await readFile(join(sourceDir, "package.json"), "utf8").then(JSON.parse, () => null);
+  const pkg = await readJsonOrNull(join(sourceDir, "package.json"));
   const version = typeof pkg?.version === "string" ? pkg.version : null;
   return version !== null && RELEASE_ID_PATTERN.test(version) ? version : null;
 }

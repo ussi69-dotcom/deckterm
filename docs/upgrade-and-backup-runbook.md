@@ -414,15 +414,20 @@ With per-user isolation, when the root helper's settings file (`/etc/deckterm/br
 the command compares the installed helper with the new release's copy (`scripts/broker`, read as data only) through
 the running release's `scripts/root-helper-check.ts`, and says:
 
-- after a success, `Checked: the root helper installed on this server is release <version>'s copy.`, or, after the
-  `Done` lines, `One more step may be left for an administrator: the root helper installed on this server differs
-  from release <version>'s copy (<names>).` and the condition: unless a newer release's root helper was kept on
-  purpose (which needs nothing), the root step again from a root-owned copy of that release
-  (`docs/install-dedicated-server.md`, section 7, "After every upgrade"); the exit status stays 0. The tools cannot
-  tell a newer helper from an older one, so a difference is never an order on its own;
-- when the driver stops and the helper differs from the incoming copy: if it is older than that release's, a release
-  that needs a newer one refuses to start, and the safe order is the root step from a root-owned copy of that release
-  first, then `upgrade.sh` again; if a newer release's helper was kept on purpose, the helper is not the reason;
+- when the helper differs, which kept release's copy it is: the comparison also looks at the copy of every release
+  kept in `~/apps/deckterm/releases` (all three programs equal) and orders it by Semantic Version against the release
+  asked about;
+- after a success: `Checked: ... is release <version>'s copy.` when it fits; a `Checked:` line that it is a newer kept
+  release's copy and still serves the new release (nothing to do); after the `Done` lines, `One more step is left for
+  an administrator: ... is release <older>'s copy, older than release <version>'s (<names>).` with the root step from a
+  root-owned copy of the new release (`docs/install-dedicated-server.md`, section 7, "After every upgrade"); for the
+  copy of no kept release, `One more step may be left ...` with a condition an administrator decides by a fact (a
+  newer release's root helper installed before upgrading to it, the safe order, needs nothing); and, whenever a root
+  step is named, the restart afterwards (`systemctl --user restart deckterm.service`), because DeckTerm reads the root
+  helper when it starts. The exit status stays 0;
+- when the driver stops and the helper differs from the incoming copy: an older kept release's copy gets the safe
+  order (the root step from a root-owned copy of that release first, then `upgrade.sh` again); a newer one's copy is
+  not the reason; the copy of no kept release gets the condition, then the safe order;
 - `Not checked: ...` with the reason when the comparison cannot run (also when the release's own copy of the
   helper cannot be read); it never changes the outcome or the exit status.
 
@@ -461,8 +466,8 @@ answers, and switches back by itself when it does not. On success the command en
 running (current -> releases/<release>).` and updates `version` in `install.json`. The database is not restored:
 a rollback changes the program, not the data. The driver keeps the five newest releases, so a rollback can reach
 only those. A rollback does not change the root helper either: when its settings file names this account and it
-differs from the copy of the release now running, the command says so after `Done`, as a condition: a newer release's root
-helper (such as the one of the release you came back from) still serves this release and needs no action, although
-the Setup doctor reports files that differ; one older than this release's needs the root step again; when the
-rollback does not finish it adds, before `Next:`, the same "Where the reason is" line as the upgrade, with
+differs from the copy of the release now running, the command says after `Done` which kept release's copy it is: a newer
+one's (the usual case) still serves this release and needs no action, although the Setup doctor reports files that
+differ; an older one's needs the root step again and then a restart of DeckTerm; the copy of no kept release gets the
+upgrade's condition; a comparison that cannot run says `Not checked:` and why. When the rollback does not finish it adds, before `Next:`, the same "Where the reason is" line as the upgrade, with
 `journalctl --user -u deckterm.service -n 200 --no-pager` for a release that did not start or did not answer.

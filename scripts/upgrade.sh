@@ -193,14 +193,17 @@ record_command() {
   (cd "$script_dir/.." && "$bun_bin" --no-env-file --no-install "$script_dir/install-record.ts" "$@")
 }
 # The root helper's lines (helper_check) are shared with rollback.sh. Loading
-# them is itself the condition: a file that is missing, cannot be read or goes
-# away meanwhile never stops this command, and the fallback below is used
-# unless helper_check is really defined afterwards. The comparison never
-# changes the outcome.
+# them is itself the condition: only a regular file that is not a link is
+# opened (a FIFO there would make source wait for ever), and a file that is
+# missing, cannot be read or goes away meanwhile never stops this command; the
+# fallback below is used unless helper_check is really defined afterwards.
+# The comparison never changes the outcome.
 # shellcheck source=root-helper-lines.sh
-if ! { source "$script_dir/root-helper-lines.sh" 2>/dev/null && declare -F helper_check >/dev/null; }; then
+if ! { [[ -f "$script_dir/root-helper-lines.sh" && ! -L "$script_dir/root-helper-lines.sh" ]] &&
+  source "$script_dir/root-helper-lines.sh" 2>/dev/null && declare -F helper_check >/dev/null; }; then
   helper_check() {
     helper_state=""
+    helper_release=""
     helper_names=""
     helper_problem=""
     if [[ -e "$helper_settings" || -L "$helper_settings" ]]; then
@@ -518,27 +521,37 @@ if (( driver_status == 0 )) && [[ "$now_dir" == "$releases_real/$version" ]]; th
   if ! record_command set-version "$install_record" "$version" >/dev/null 2>&1; then
     printf 'upgrade: warning: release %s is running, but %s could not be updated; it still names the release installed before.\n' "$version" "$install_record" >&2
   fi
-  helper_check "$releases_real/$version/scripts/broker"
+  helper_check "$releases_real/$version/scripts/broker" "$version"
   if [[ -n "$helper_problem" ]]; then
     say "Not checked: the root helper installed on this server was not compared with release $version's copy: $helper_problem."
   elif [[ "$helper_state" == fits ]]; then
     say "Checked: the root helper installed on this server is release $version's copy."
+  elif [[ "$helper_state" == newer ]]; then
+    # A newer kept release's copy still serves this release: nothing is ordered.
+    say "Checked: the root helper installed on this server is release $helper_release's copy, newer than release $version's ($helper_names); it still serves release $version, so nothing is needed (the Setup panel's doctor reports files that differ; that needs no action)."
   fi
   say "Done: DeckTerm $version is running (current -> releases/$version). Release $active_release stays installed (previous -> releases/$active_release)."
   say "The unpacked copy in $incoming_version_dir is removed; the release driver keeps its own copy in releases/$version."
   say "To go back: bash $current_link/scripts/rollback.sh"
-  if [[ "$helper_state" == differs || "$helper_state" == missing ]]; then
+  if [[ "$helper_state" == older || "$helper_state" == differs || "$helper_state" == missing ]]; then
     say ""
-    if [[ "$helper_state" == differs ]]; then
-      # It may be a newer helper kept on purpose (the safe order): a condition, never an order.
-      say "One more step may be left for an administrator: the root helper installed on this server differs from release $version's copy ($helper_names)."
+    if [[ "$helper_state" == older ]]; then
+      # An older kept release's copy (the usual case after an upgrade): a plain order.
+      say "One more step is left for an administrator: the root helper installed on this server is release $helper_release's copy, older than release $version's ($helper_names)."
       say "DeckTerm runs meanwhile, and the Setup panel's doctor says the same."
-      say "Unless you kept a newer release's root helper on purpose, which needs nothing because a newer root helper still serves this release, run the root step again as root from a root-owned copy of release $version: docs/install-dedicated-server.md, section 7, \"After every upgrade\"."
+      say "As root, run the root step again from a root-owned copy of release $version: docs/install-dedicated-server.md, section 7, \"After every upgrade\"."
+    elif [[ "$helper_state" == differs ]]; then
+      # No kept release's copy: only here the tools cannot tell; a condition
+      # an administrator decides by a fact.
+      say "One more step may be left for an administrator: the root helper installed on this server differs from release $version's copy ($helper_names), and it is the copy of no release kept on this server."
+      say "DeckTerm runs meanwhile, and the Setup panel's doctor says the same."
+      say "If a newer release's root helper was installed on this server before upgrading to that release (the safe order of section 7), nothing is needed. Otherwise (the usual case), as root, run the root step again from a root-owned copy of release $version: docs/install-dedicated-server.md, section 7, \"After every upgrade\"."
     else
       say "One more step is left for an administrator: the root helper's settings file names this account, but its program deckterm-broker is not installed on this server."
       say "DeckTerm runs meanwhile, and the Setup panel's doctor says the same."
       say "As root, run the root step again from a root-owned copy of release $version: docs/install-dedicated-server.md, section 7, \"After every upgrade\"."
     fi
+    say "After the root step, restart DeckTerm as this account, because it reads the root helper when it starts (people's terminals stay): systemctl --user restart $unit"
     say "With per-user isolation switched on (DECKTERM_OS_ISOLATION=1), this command prints the exact lines: bash $current_link/scripts/install.sh --isolation"
   fi
   exit 0
@@ -548,13 +561,16 @@ printf 'current -> releases/%s. The unpacked copy in %s is removed; install.json
 printf 'Where the reason is: the driver lines above name the check that stopped it. When release %s did not start or did not answer after the switch ("Restarting %s failed" or "Live verification failed" above), the reason is not in these lines but in the service'"'"'s own log: journalctl --user -u %s -n 200 --no-pager\n' "$version" "$unit" "$unit" >&2
 # Compared with the incoming copy, which is still there (the cleanup removes
 # it when this command exits).
-helper_check "$incoming_version_dir/scripts/broker"
+helper_check "$incoming_version_dir/scripts/broker" "$version"
 if [[ -n "$helper_problem" ]]; then
   printf 'Not checked: the root helper installed on this server was not compared with release %s'"'"'s copy: %s.\n' "$version" "$helper_problem" >&2
-elif [[ "$helper_state" == differs || "$helper_state" == missing ]]; then
-  if [[ "$helper_state" == differs ]]; then
-    # The difference alone does not show which is newer: a condition.
-    printf 'The root helper installed on this server differs from release %s'"'"'s copy (%s). If it is older than release %s'"'"'s, a release that needs a newer one refuses to start, and the safe order is: as root, run the root step from a root-owned copy of release %s first (docs/install-dedicated-server.md, section 7, "After every upgrade"; a newer root helper still serves the release running now), then run this command again. If you kept a newer release'"'"'s root helper on purpose, the helper is not the reason.\n' "$version" "$helper_names" "$version" "$version" >&2
+elif [[ "$helper_state" == newer ]]; then
+  printf 'The root helper installed on this server is release %s'"'"'s copy, newer than release %s'"'"'s (%s), so it is not the reason.\n' "$helper_release" "$version" "$helper_names" >&2
+elif [[ "$helper_state" == older || "$helper_state" == differs || "$helper_state" == missing ]]; then
+  if [[ "$helper_state" == older ]]; then
+    printf 'The root helper installed on this server is release %s'"'"'s copy, older than release %s'"'"'s (%s). A release that needs a newer root helper refuses to start, so the safe order is: as root, run the root step from a root-owned copy of release %s first (docs/install-dedicated-server.md, section 7, "After every upgrade"; a newer root helper still serves the release running now), then run this command again.\n' "$helper_release" "$version" "$helper_names" "$version" >&2
+  elif [[ "$helper_state" == differs ]]; then
+    printf 'The root helper installed on this server differs from release %s'"'"'s copy (%s), and it is the copy of no release kept on this server. If a newer release'"'"'s root helper was installed on this server before upgrading to that release (the safe order of section 7), it is not the reason. Otherwise (the usual case) a release that needs a newer root helper refuses to start, and the safe order is: as root, run the root step from a root-owned copy of release %s first (docs/install-dedicated-server.md, section 7, "After every upgrade"; a newer root helper still serves the release running now), then run this command again.\n' "$version" "$helper_names" "$version" >&2
   else
     printf 'The root helper'"'"'s settings file names this account, but its program deckterm-broker is not installed on this server, and a release with per-user isolation does not start without it: as root, run the root step from a root-owned copy of release %s first (docs/install-dedicated-server.md, section 7, "After every upgrade"), then run this command again.\n' "$version" >&2
   fi

@@ -1362,10 +1362,10 @@ describe("a root helper that differs from the release's copy", () => {
     expect(plan.rootStep.argv).toEqual(["bash", "/usr/local/src/deckterm/scripts/install-root.sh", "--user", "svc", "--isolation"]);
     expect(printed(f, flags())).toBe(
       [
-        "DeckTerm is already installed for svc (~/apps/deckterm/shared/install.json); nothing was changed. This install uses per-user isolation (DECKTERM_OS_ISOLATION in ~/apps/deckterm/shared/.env), and the root helper installed on this server differs from the copy in the running release 2.0.0 (deckterm-broker, deckterm-capture).",
-        "Unless you installed a newer release's root helper on purpose (before upgrading to that release, or this server was rolled back from it), which needs nothing because a newer root helper still serves this release (docs/install-dedicated-server.md, section 7), run the root step below. DeckTerm's own check reports the same difference in the Setup panel's doctor and in its log.",
+        "DeckTerm is already installed for svc (~/apps/deckterm/shared/install.json); nothing was changed. This install uses per-user isolation (DECKTERM_OS_ISOLATION in ~/apps/deckterm/shared/.env), and the root helper installed on this server differs from the copy in the running release 2.0.0 (deckterm-broker, deckterm-capture) and is no kept release's copy.",
+        "If a newer release's root helper was installed on this server before upgrading to that release (the safe order of docs/install-dedicated-server.md, section 7), nothing is needed. Otherwise (the usual case) run the root step below. DeckTerm's own check reports the same difference in the Setup panel's doctor and in its log.",
         "The root step, when it is needed (see above), runs once, as root. What it would fix:",
-        "  - the root helper installed on this server differs from the copy in the running release 2.0.0 (deckterm-broker, deckterm-capture)",
+        "  - the root helper installed on this server differs from the copy in the running release 2.0.0 (deckterm-broker, deckterm-capture) and is no kept release's copy",
         "It does exactly this, and nothing else:",
         "  - install the distribution packages tmux curl rsync",
         "  - loginctl enable-linger svc",
@@ -1378,11 +1378,11 @@ describe("a root helper that differs from the release's copy", () => {
         "  sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v2.0.0/SHA256SUMS",
         "  sudo sha256sum -c SHA256SUMS",
         "  sudo tar -xzf deckterm-2.0.0.tar.gz --strip-components=1",
-        "(On a server without internet access, copy the release archive and its SHA256SUMS file into that folder as root instead of the two downloads.)",
+        "(On a server without internet access, or for a release that is not published on GitHub, copy the release archive and its SHA256SUMS file into that folder as root instead of the two downloads.)",
         "Read the script first, then run:",
         "  sudo bash /usr/local/src/deckterm/scripts/install-root.sh --user svc --isolation",
         "(from that root-owned copy; --sudo cannot run this one, because only a person can make the copy).",
-        'Once it has run, this command says "Nothing to do" again.',
+        'After it has run, restart DeckTerm as this account (systemctl --user restart deckterm.service; people\'s terminals stay), because DeckTerm reads the root helper when it starts. Then this command says "Nothing to do" again.',
       ].join("\n"),
     );
     // With --isolation on the command line it is the same answer.
@@ -1421,7 +1421,7 @@ describe("a root helper that differs from the release's copy", () => {
     const noLinger = planInstall(installed(true, differs("deckterm-broker"), { f: { linger: false } }), flags());
     expect(noLinger.status === "root-step-needed" && noLinger.rootStep.missing).toEqual([
       "lingering is off for svc (the service would stop at logout and not start at boot)",
-      "the root helper installed on this server differs from the copy in the running release 2.0.0 (deckterm-broker)",
+      "the root helper installed on this server differs from the copy in the running release 2.0.0 (deckterm-broker) and is no kept release's copy",
     ]);
     const checkout = installed(true, differs("deckterm-broker"), { releaseId: "1.0.0-abcdef123456", published: false });
     const text = printed(checkout, flags());
@@ -1527,5 +1527,81 @@ describe("the root helper, round 3", () => {
     // A running release that could not be named: no concrete line.
     const unnamed = facts({ packageVersion: "9.9.9", settings: isolated, helper: { owner: "this", source: { state: "fits" }, running: running(differs("deckterm-broker"), null, false) } }, installedParts);
     expect(formatPlan(planInstall(unnamed, flags()), unnamed).join("\n")).toContain("  sudo tar -xzf deckterm-<version>.tar.gz --strip-components=1");
+  });
+});
+
+// Round 4 (the re-check and the CI pass).
+describe("the root helper, round 4", () => {
+  const installedParts = { installRecord: true, settingsFile: true, currentLink: true, unitFile: true };
+  const isolated = { PORT: "4173", DECKTERM_OS_ISOLATION: "1" };
+  type Helper = NonNullable<InstallFacts["helper"]>;
+  const at = (state: Helper["source"]): Helper["running"] => ({ state, releaseId: "2.0.0", published: true });
+  const differsKept = (release: string, relation: "older" | "newer") => ({ state: "differs" as const, differing: ["deckterm-broker"], kept: { release, relation } });
+  const installedWith = (state: Helper["source"], owner: Helper["owner"] = "this") =>
+    facts({ settings: isolated, helper: { owner, source: { state: "fits" }, running: at(state) } }, installedParts);
+
+  test("a settings file there that cannot be read: a refusal with no root step, on a new machine and on an installed server", () => {
+    expect(H1.HELPER_SETTINGS_UNREADABLE).toBe(
+      "the root helper's settings file (/etc/deckterm/broker.json) exists but this account cannot read it, so the installer cannot tell whose the helper is. An administrator makes it readable as the helper's installer leaves it (the file mode 0644, the folder /etc/deckterm mode 0755), or choose no isolation",
+    );
+    for (const source of [{ state: "missing" as const }, { state: "differs" as const, differing: ["deckterm-broker"] }]) {
+      const plan = planInstall(facts({ helper: { owner: "unreadable", source, running: null } }), flags({ isolation: true }));
+      expect(plan.status).toBe("refused");
+      expect(refusals(plan)).toEqual([H1.HELPER_SETTINGS_UNREADABLE]);
+      expect(plan.status === "refused" && plan.rootStep).toBeNull();
+    }
+    const inst = installedWith({ state: "differs", differing: ["deckterm-broker"] }, "unreadable");
+    expect(formatPlan(planInstall(inst, flags()), inst)).toEqual(["DeckTerm installer: refused, nothing was changed (1 problem):", "  - " + H1.HELPER_SETTINGS_UNREADABLE]);
+    // Isolation off: nothing uses the helper.
+    const off = facts({ settings: { PORT: "4173" }, helper: { owner: "unreadable", source: { state: "fits" }, running: at({ state: "fits" }) } }, installedParts);
+    expect(planInstall(off, flags({ isolation: true })).status).toBe("nothing-to-do");
+  });
+
+  test("installed, the helper is an older kept release's copy: a plain order, the restart, no condition", () => {
+    const f = installedWith(differsKept("1.0.0", "older"));
+    const plan = planInstall(f, flags());
+    expect(plan.status === "root-step-needed" && plan.conditional).toBeFalsy();
+    const text = formatPlan(plan, f);
+    expect(text.slice(0, 4)).toEqual([
+      "DeckTerm is already installed for svc (~/apps/deckterm/shared/install.json); nothing was changed. This install uses per-user isolation (DECKTERM_OS_ISOLATION in ~/apps/deckterm/shared/.env), and the root helper installed on this server is release 1.0.0's copy, older than the copy in the running release 2.0.0 (deckterm-broker).",
+      "One thing is left for an administrator: run the root step below. DeckTerm's own check reports the same difference in the Setup panel's doctor and in its log.",
+      "The root step has to run again, once, as root. It is needed because:",
+      "  - the root helper installed on this server is release 1.0.0's copy, older than the copy in the running release 2.0.0 (deckterm-broker)",
+    ]);
+    expect(text.at(-1)).toBe(
+      'After it has run, restart DeckTerm as this account (systemctl --user restart deckterm.service; people\'s terminals stay), because DeckTerm reads the root helper when it starts. Then this command says "Nothing to do" again.',
+    );
+    expect(text.join("\n")).not.toContain("If a newer release");
+  });
+
+  test("installed, the helper is a newer kept release's copy: Nothing to do with one added line, and nothing ordered", () => {
+    const f = installedWith(differsKept("2.1.0", "newer"));
+    const plan = planInstall(f, flags());
+    expect(plan.status).toBe("nothing-to-do");
+    expect(formatPlan(plan, f)).toEqual([
+      "Nothing to do: DeckTerm is already installed for svc (~/apps/deckterm/shared/install.json).",
+      "The root helper installed on this server is release 2.1.0's copy, newer than the running release 2.0.0's (deckterm-broker); it still serves this release, so nothing is needed (the Setup panel's doctor reports files that differ; that needs no action).",
+      "To change a setting, edit ~/apps/deckterm/shared/.env and run systemctl --user restart deckterm.service.",
+      "To remove it: bash scripts/install.sh --uninstall.",
+    ]);
+  });
+
+  test("installed, the helper is no kept release's copy: the condition by a fact, and the conditional heading", () => {
+    const f = installedWith({ state: "differs", differing: ["deckterm-broker"] });
+    const plan = planInstall(f, flags());
+    expect(plan.status === "root-step-needed" && plan.conditional).toBe(true);
+    const text = formatPlan(plan, f);
+    expect(text[1]).toBe(
+      "If a newer release's root helper was installed on this server before upgrading to that release (the safe order of docs/install-dedicated-server.md, section 7), nothing is needed. Otherwise (the usual case) run the root step below. DeckTerm's own check reports the same difference in the Setup panel's doctor and in its log.",
+    );
+    expect(text[2]).toBe("The root step, when it is needed (see above), runs once, as root. What it would fix:");
+  });
+
+  test("the download lines name the other way in: no internet access, or a release not published on GitHub", () => {
+    const f = facts({ publishedRelease: true, releaseId: "1.0.0" });
+    const text = formatPlan(planInstall(f, flags({ isolation: true })), f);
+    expect(text).toContain(
+      "(On a server without internet access, or for a release that is not published on GitHub, copy the release archive and its SHA256SUMS file into that folder as root instead of the two downloads.)",
+    );
   });
 });
