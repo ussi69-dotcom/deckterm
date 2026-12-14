@@ -64,7 +64,7 @@ cd tests && PW_BASE_URL=http://localhost:4174 npx playwright test some.spec.ts
 
 ## Config & Conventions
 
-- Config via `.env` (see `.env.example`); full table in `README.md`. Key: `PORT` (4174), `TMUX_BACKEND`, `ALLOWED_FILE_ROOTS` (`$HOME`), `DECKTERM_STATE_DIR` (`$HOME/.deckterm`), `MAX_TERMINALS_PER_USER` (10), `CF_ACCESS_*` / `TRUSTED_ORIGINS` (Cloudflare Access).
+- Config via `.env` (see `.env.example`); full table in `docs/configuration.md`. Key: `PORT` (4174), `TMUX_BACKEND`, `ALLOWED_FILE_ROOTS` (`$HOME`), `DECKTERM_STATE_DIR` (`$HOME/.deckterm`), `MAX_TERMINALS_PER_USER` (10), `CF_ACCESS_*` / `TRUSTED_ORIGINS` (Cloudflare Access).
 - **Per-slice plan docs:** non-trivial features get a design + impl doc pair in `docs/plans/` (`YYYY-MM-DD-name-design.md` + `-name.md`); security slices ship _with tests_.
 - Use native `Bun.Terminal` (not Node PTY). Don't drop CORS, `/api/terminals` rate limits, or WS disconnect cleanup. Don't hardcode paths — use env vars / allowed roots.
 - **Static caching** (`backend/services/static-assets.ts`): `/api/*`, WebSockets and HTML stay `no-store`; other web files are `private, no-cache` + ETag (304 on reload) + gzip; `/assets/*` files with a version in the name are `immutable` — never change such a file in place, add a new versioned name. `?v=` query strings no longer control freshness. Open tabs get a reload prompt when `/api/health` `build` changes.

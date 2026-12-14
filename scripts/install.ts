@@ -3,6 +3,7 @@
 // docs/plans/2026-12-12-first-run-and-installer.md and the design's section 3.2).
 // Run it through the wrapper, as the account DeckTerm will run under:
 //
+//   bash scripts/install.sh --guide
 //   bash scripts/install.sh --public-origin https://deckterm.example.test \
 //     --cf-team <team> --cf-aud <aud tag>
 //   bash scripts/install.sh --public-origin https://deckterm.example.test \
@@ -11,7 +12,9 @@
 //   bash scripts/install.sh --uninstall [--purge]
 //   bash scripts/install.sh --adopt
 //
-// The second form is company sign-in with Microsoft Entra ID (installer slice
+// The first form asks a few questions and builds the argument list of a new
+// install for the person (guided mode, near the end of this file).
+// The third form is company sign-in with Microsoft Entra ID (installer slice
 // 15): DeckTerm's own company sign-in check (backend/services/oidc-config.ts,
 // the one the server runs at start-up) reads the key and certificate before
 // anything changes, and again on the written settings file.
@@ -97,6 +100,9 @@ export const UNINSTALLED_RECORD_KEYS = ["unit", "stateKept", "settingsKept", "un
 /** The example root-owned copy of the release for the root step with
  *  --isolation (the installer never makes it; a person does). */
 export const ROOT_OWNED_RELEASE_EXAMPLE = "/usr/local/src/deckterm";
+/** The GitHub repository the releases are published in (scripts/upgrade.sh
+ *  downloads from the same one). */
+export const RELEASE_REPOSITORY = "ussi69-dotcom/deckterm";
 /** Where the printed root step copies the one root script without --isolation. */
 export const ROOT_SCRIPT_COPY = "/root/deckterm-install-root.sh";
 /** The publish modes the installer sets up. nginx, local and direct sign
@@ -133,6 +139,8 @@ const SIGN_IN_FILE_PATTERN = /^\/[A-Za-z0-9._\/-]+$/;
 const LOWER_CASE_GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** Ports tried, in order, when --port is not given. */
 export const SERVICE_PORTS = Array.from({ length: 27 }, (_, i) => 4173 + i);
+/** The same ports as a range, as the refusal and the guide name it. */
+export const SERVICE_PORT_RANGE = SERVICE_PORTS[0] + "-" + SERVICE_PORTS.at(-1);
 export const CANDIDATE_PORTS = Array.from({ length: 27 }, (_, i) => 4273 + i);
 /** Why the root step with --isolation must run from a root-owned copy of the
  *  release. scripts/install-root.sh refuses with the same sentence. */
@@ -234,6 +242,10 @@ export type InstallFacts = {
   /** The tree to install (this checkout or an unpacked release). */
   sourceDir: string;
   releaseId: string | null;
+  /** Round 4: the release has the VERSION file the published release archive
+   *  carries (a checkout has none). gatherFacts always sets it; plan tests
+   *  that leave it out describe a checkout. */
+  publishedRelease?: boolean;
   /** The settings file as systemd reads it, when it exists. Values are used
    *  for --adopt and --uninstall and are never printed. */
   settings: Record<string, string> | null;
@@ -386,8 +398,10 @@ export type CreatedFile = { path: string; size: number; sha256: string };
  *  writable by others, and writable by its group only when that group is
  *  privateGid (the account's private primary group, or null). trusted is a
  *  test seam: folders accepted as they are (the temporary folder a test runs
- *  in); the command line passes none. */
-export type AncestorGuard = { uid: number; privateGid: number | null; trusted: string[] };
+ *  in); the command line passes none. home: the account's home folder, used
+ *  only to word the advice for a folder that is not this account's
+ *  (aboveFolderFix); the check ignores it. */
+export type AncestorGuard = { uid: number; privateGid: number | null; trusted: string[]; home?: string };
 
 export type Action =
   | { kind: "mkdir"; path: string; mode: number }
@@ -456,6 +470,12 @@ export type RootStep = {
   personLines: string[];
   /** With --isolation only: ISOLATION_ROOT_COPY, printed before the command. */
   note?: string;
+  /** With --isolation only: the commands that make that root-owned copy
+   *  (rootOwnedCopyCommands), printed after the note. */
+  copyLines?: string[];
+  /** With --isolation only: whether copyLines download a published release
+   *  (false: a checkout, nothing to download). */
+  copyPublished?: boolean;
 };
 
 export type InstallPlan =
@@ -649,13 +669,25 @@ export function groupIsPrivate(gid: number, user: string, groupText: string, pas
  *  More than MAX_LINKS links is a refusal (a loop). Only "does not exist" ends
  *  the walk quietly (the rest will be created); any other error is a refusal. */
 export async function unsafeFolderAbove(dir: string, guard: AncestorGuard): Promise<{ dir: string; why: string } | null> {
-  const rule = (d: string, info: Stats): { dir: string; why: string } | null => {
+  const found = await findUnsafeFolderAbove(dir, guard);
+  return found ? { dir: found.dir, why: found.why } : null;
+}
+
+/** A folder found by the walk below: mine says whether it belongs to this
+ *  account, which only the advice reads (aboveFolderFix). */
+export type UnsafeFolder = { dir: string; why: string; mine: boolean };
+
+/** The walk of unsafeFolderAbove, which also says whose the folder it found
+ *  is. What it refuses, and when, is unsafeFolderAbove's. */
+async function findUnsafeFolderAbove(dir: string, guard: AncestorGuard): Promise<UnsafeFolder | null> {
+  const rule = (d: string, info: Stats): UnsafeFolder | null => {
     if (guard.trusted.includes(d)) return null;
-    if (!info.isDirectory()) return { dir: d, why: "is not a folder" };
-    if (info.uid !== 0 && info.uid !== guard.uid) return { dir: d, why: "belongs to another account" };
-    if ((info.mode & 0o002) !== 0) return { dir: d, why: "can be written by other accounts" };
+    const mine = info.uid === guard.uid;
+    if (!info.isDirectory()) return { dir: d, why: "is not a folder", mine };
+    if (info.uid !== 0 && info.uid !== guard.uid) return { dir: d, why: "belongs to another account", mine };
+    if ((info.mode & 0o002) !== 0) return { dir: d, why: "can be written by other accounts", mine };
     if ((info.mode & 0o020) !== 0 && info.gid !== guard.privateGid) {
-      return { dir: d, why: "can be written by its group, which is not this account's private group" };
+      return { dir: d, why: "can be written by its group, which is not this account's private group", mine };
     }
     return null;
   };
@@ -667,7 +699,7 @@ export async function unsafeFolderAbove(dir: string, guard: AncestorGuard): Prom
     }
   };
   const root = await look("/");
-  if (!root.info) return { dir: "/", why: "cannot be checked (" + root.code + ")" };
+  if (!root.info) return { dir: "/", why: "cannot be checked (" + root.code + ")", mine: false };
   const atRoot = rule("/", root.info);
   if (atRoot) return atRoot;
   let current = "/";
@@ -684,13 +716,13 @@ export async function unsafeFolderAbove(dir: string, guard: AncestorGuard): Prom
     const seen = await look(next);
     if (!seen.info) {
       if (seen.code === "ENOENT") return null; // not there yet: nothing below it to swap
-      return { dir: next, why: "cannot be checked (" + seen.code + ")" };
+      return { dir: next, why: "cannot be checked (" + seen.code + ")", mine: false };
     }
     const info = seen.info;
     if (info.isSymbolicLink()) {
-      if (++links > MAX_LINKS) return { dir: next, why: "leads through more than " + MAX_LINKS + " links (a loop of links)" };
+      if (++links > MAX_LINKS) return { dir: next, why: "leads through more than " + MAX_LINKS + " links (a loop of links)", mine: info.uid === guard.uid };
       const read = await readLinkTarget(next);
-      if (read.target === null) return { dir: next, why: read.why };
+      if (read.target === null) return { dir: next, why: read.why, mine: info.uid === guard.uid };
       const target = read.target;
       if (target.startsWith("/")) current = "/";
       pending.unshift(...target.split("/").filter(Boolean));
@@ -701,6 +733,41 @@ export async function unsafeFolderAbove(dir: string, guard: AncestorGuard): Prom
     current = next;
   }
   return null;
+}
+
+/** What lies below a folder another account could change, for the advice:
+ *  the release being installed, the state folder, or the folders DeckTerm
+ *  keeps in the home folder (~/apps/deckterm). */
+export type AboveSubject = "release" | "state" | "home";
+
+/** The advice for a folder on the way that another account could change
+ *  (a trial install on 13 December 2026 was told "chmod o-w /tmp", which
+ *  would break the machine's shared temporary folder). chmod is suggested
+ *  only for a folder that belongs to this account. Any other folder is never
+ *  to be changed: the advice is to put what lies below it somewhere only this
+ *  account can write. null: a folder of this account with another problem,
+ *  for which the caller's own advice stands. The check itself is not here. */
+export function aboveFolderFix(found: UnsafeFolder, subject: AboveSubject, home?: string): string | null {
+  if (found.mine) {
+    // A path in a command for a person to copy is one shell word (review round 2).
+    if (found.why === "can be written by other accounts") return "chmod o-w " + shellWord(found.dir);
+    if (found.why.startsWith("can be written by its group")) return "chmod g-w " + shellWord(found.dir);
+    return null;
+  }
+  const leave = "; leave " + found.dir + " as it is (it is not this account's folder)";
+  if (home !== undefined && inside(home, found.dir)) {
+    return (
+      "this account's home folder lies under " + found.dir + " too, and DeckTerm keeps its releases and settings there, " +
+      "so install as an account whose home folder does not" + (subject === "release" ? ", and unpack the release in that home folder" : "") + leave
+    );
+  }
+  if (subject === "release") {
+    return "unpack the release in a folder that only this account can write, for example in its home folder, and run its installer from there" + leave;
+  }
+  if (subject === "state") {
+    return "put the state folder (--state-dir) in a folder that only this account can write, for example in its home folder" + leave;
+  }
+  return "DeckTerm keeps these folders in ~/apps/deckterm, so install as an account whose home folder holds only folders of its own on the way there" + leave;
 }
 
 /** The kernel's own limit on links followed in one path. */
@@ -767,14 +834,14 @@ export type ReleaseTreeProblems = {
 export async function unsafeReleaseTree(sourceDir: string, guard: AncestorGuard, user: string, keep = 5): Promise<ReleaseTreeProblems> {
   const out: ReleaseTreeProblems = { count: 0, problems: [], fixAll: null };
   const whys = new Set<string>();
-  const add = (path: string, why: string) => {
+  const add = (path: string, why: string, fix?: string) => {
     out.count++;
     whys.add(why);
-    if (out.problems.length < keep) out.problems.push({ path, why, fix: releaseFix(path, why, user) });
+    if (out.problems.length < keep) out.problems.push({ path, why, fix: fix ?? releaseFix(path, why, user) });
   };
-  const above = await unsafeFolderAbove(sourceDir, guard);
+  const above = await findUnsafeFolderAbove(sourceDir, guard);
   if (above) {
-    add(above.dir, above.why);
+    add(above.dir, above.why, aboveFolderFix(above, "release", guard.home) ?? undefined);
     return out;
   }
   const ownerMode = (info: Stats): string | null => {
@@ -837,19 +904,20 @@ export async function unsafeReleaseTree(sourceDir: string, guard: AncestorGuard,
     }
   }
   const all: string[] = [];
-  if (whys.has("belongs to another account")) all.push("sudo chown -R " + user + " " + top);
-  if (whys.has("can be written by other accounts")) all.push("chmod -R o-w " + top);
-  if ([...whys].some((w) => w.startsWith("can be written by its group"))) all.push("chmod -R g-w " + top);
+  if (whys.has("belongs to another account")) all.push("sudo chown -R " + shellWord(user) + " " + shellWord(top));
+  if (whys.has("can be written by other accounts")) all.push("chmod -R o-w " + shellWord(top));
+  if ([...whys].some((w) => w.startsWith("can be written by its group"))) all.push("chmod -R g-w " + shellWord(top));
   out.fixAll = all.length ? all.join(" && ") : null;
   return out;
 }
 
 function releaseFix(path: string, why: string, user: string): string {
-  if (why === "can be written by other accounts") return "chmod o-w " + path;
-  if (why.startsWith("can be written by its group")) return "chmod g-w " + path;
-  if (why === "belongs to another account") return "have root run: chown " + user + " " + path;
-  if (why.startsWith("is a link")) return "remove the link: rm " + path;
-  if (why.startsWith("is not a file")) return "remove it: rm " + path;
+  const word = shellWord(path);
+  if (why === "can be written by other accounts") return "chmod o-w " + word;
+  if (why.startsWith("can be written by its group")) return "chmod g-w " + word;
+  if (why === "belongs to another account") return "have root run: chown " + shellWord(user) + " " + word;
+  if (why.startsWith("is a link")) return "remove the link: rm " + word;
+  if (why.startsWith("is not a file")) return "remove it: rm " + word;
   return "make it readable by this account, or remove it";
 }
 
@@ -883,9 +951,14 @@ function releaseTreeRefusals(facts: InstallFacts, refusals: string[]): void {
  *  (not a link) owned by root or this account, not writable by others, and
  *  writable by its group only when that group is the account's private one;
  *  and no other account may change a folder on the way to it. */
-export async function unsafeSourceFile(path: string, guard: AncestorGuard): Promise<{ path: string; why: string } | null> {
-  const above = await unsafeFolderAbove(dirname(path), guard);
-  if (above) return { path: above.dir, why: above.why };
+export async function unsafeSourceFile(path: string, guard: AncestorGuard): Promise<{ path: string; why: string; fix?: string } | null> {
+  const above = await findUnsafeFolderAbove(dirname(path), guard);
+  if (above) {
+    // A folder that is not this account's gets its own advice (aboveFolderFix);
+    // for a folder of this account sourceRefusal's advice stands.
+    const fix = above.mine ? null : aboveFolderFix(above, "release", guard.home);
+    return fix ? { path: above.dir, why: above.why, fix } : { path: above.dir, why: above.why };
+  }
   let info: Stats;
   try {
     info = await lstat(path);
@@ -908,17 +981,18 @@ export const ROOT_SCRIPT_SOURCE = "scripts/install-root.sh";
 export const UNIT_SOURCES = [UNIT_NAME, BACKUP_SERVICE, BACKUP_TIMER].map((name) => "deploy/systemd/" + name);
 
 /** The refusal for an unsafe release file (review F2): which file or
- *  folder, who can write it, and the command that fixes it. */
-export function sourceRefusal(rel: string, problem: { path: string; why: string }, user: string): string {
+ *  folder, who can write it, and the command that fixes it (problem.fix, when
+ *  unsafeSourceFile gives one, for a folder that is not this account's). */
+export function sourceRefusal(rel: string, problem: { path: string; why: string; fix?: string }, user: string): string {
   const role = rel === ROOT_SCRIPT_SOURCE ? "the root step copies it and runs it as root" : "the installer installs it as a systemd unit of the service";
   const fix =
-    problem.why === "belongs to another account"
-      ? "use a release this account owns, or have root run: chown " + user + " " + problem.path
+    problem.fix ?? (problem.why === "belongs to another account"
+      ? "use a release this account owns, or have root run: chown " + shellWord(user) + " " + shellWord(problem.path)
       : problem.why === "can be written by other accounts"
-        ? "chmod o-w " + problem.path
+        ? "chmod o-w " + shellWord(problem.path)
         : problem.why.startsWith("can be written by its group")
-          ? "chmod g-w " + problem.path
-          : "use a release in folders only root and this account can write, with plain files";
+          ? "chmod g-w " + shellWord(problem.path)
+          : "use a release in folders only root and this account can write, with plain files");
   return (
     "the release you install from is not safe: " + problem.path + " " + problem.why + ", and " + rel + " is in it (" + role +
     "), so another account could change it. Fix: " + fix + "; nothing was changed"
@@ -955,7 +1029,12 @@ export function rootStepFor(facts: InstallFacts, isolation: boolean, missing: st
   // runs it: nothing the service account can change runs as root.
   const personLines = isolation ? [display] : rootCopyCommands(treeScript, args).map((argv) => argv.map(shellWord).join(" "));
   const step: RootStep = { argv, display, does, missing, personLines };
-  if (isolation) step.note = ISOLATION_ROOT_COPY;
+  if (isolation) {
+    step.note = ISOLATION_ROOT_COPY;
+    const published = facts.publishedRelease === true && facts.releaseId !== null;
+    step.copyLines = rootOwnedCopyCommands(facts.releaseId, published);
+    step.copyPublished = published;
+  }
   return step;
 }
 
@@ -969,6 +1048,36 @@ export function rootCopyCommands(treeScript: string, args: string[]): string[][]
     ["sudo", "bash", ROOT_SCRIPT_COPY, ...args],
   ];
 }
+
+/** With --isolation: the commands that make the root-owned copy of this
+ *  release in ROOT_OWNED_RELEASE_EXAMPLE, as the install guide's section 7
+ *  prints them: as root, make the folder, download the release archive and
+ *  SHA256SUMS, check the archive, unpack it there (the archive's files belong
+ *  to root and are not writable by group or others). The installer never runs
+ *  them; a person does. A release that is not a published one (a checkout,
+ *  round 4) has nothing to download: the folder, the check and the unpack,
+ *  with the archive's name as a placeholder, after CHECKOUT_COPY_SENTENCE. */
+export function rootOwnedCopyCommands(version: string | null, published: boolean): string[] {
+  const words = (argv: string[]) => argv.map(shellWord).join(" ");
+  const folder = [words(["sudo", "install", "-d", "-o", "root", "-g", "root", "-m", "0755", ROOT_OWNED_RELEASE_EXAMPLE]), words(["cd", ROOT_OWNED_RELEASE_EXAMPLE])];
+  const check = words(["sudo", "sha256sum", "-c", "SHA256SUMS"]);
+  if (!published || version === null) {
+    return [...folder, check, "sudo tar -xzf deckterm-<version>.tar.gz --strip-components=1"];
+  }
+  const archive = "deckterm-" + version + ".tar.gz";
+  const base = "https://github.com/" + RELEASE_REPOSITORY + "/releases/download/v" + version + "/";
+  return [
+    ...folder,
+    words(["sudo", "curl", "-fLO", base + archive]),
+    words(["sudo", "curl", "-fLO", base + "SHA256SUMS"]),
+    check,
+    words(["sudo", "tar", "-xzf", archive, "--strip-components=1"]),
+  ];
+}
+
+/** Printed before the copy commands of a release that is not a published one. */
+export const CHECKOUT_COPY_SENTENCE =
+  "This release is not a published one, so there is nothing to download: build its release archive and SHA256SUMS (scripts/build-release.ts) or copy them into that folder as root, then check and unpack them there:";
 
 /** The command that shows the setup token, as printed. It clears the
  *  environment first: an inherited DECKTERM_STATE_DIR (a DeckTerm terminal
@@ -1047,7 +1156,7 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
     refuse(
       (facts.bun.version ? "Bun " + facts.bun.version + " is installed in ~/.bun" : "Bun is not installed in ~/.bun") +
         ", but DeckTerm needs exactly Bun " + facts.pinnedBunVersion + " there (the service starts ~/.bun/bin/bun). " +
-        "Install it as this account; the documented command is: curl -fsSL https://bun.com/install | bash -s \"bun-v" +
+        "Install it as this account (Bun's install script needs unzip: sudo apt-get install -y unzip); the documented command is: curl -fsSL https://bun.com/install | bash -s \"bun-v" +
         facts.pinnedBunVersion + "\" (see " + BUN_INSTALL_DOC + "). The installer never runs it for you.",
     );
   }
@@ -1313,7 +1422,7 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
     } else port = Number(flags.port);
   } else {
     port = pickPort(SERVICE_PORTS, used);
-    if (port === null) refuse("no free port in " + SERVICE_PORTS[0] + "-" + SERVICE_PORTS.at(-1) + "; choose one with --port");
+    if (port === null) refuse("no free port in " + SERVICE_PORT_RANGE + "; choose one with --port");
   }
   const candidatePort = pickPort(CANDIDATE_PORTS.filter((p) => p !== port), used);
   if (candidatePort === null) refuse("no free trial port in " + CANDIDATE_PORTS[0] + "-" + CANDIDATE_PORTS.at(-1));
@@ -1832,7 +1941,14 @@ function guardOf(facts: InstallFacts): { guard?: AncestorGuard } {
 
 // ── Printing ─────────────────────────────────────────────────────────────
 
-export function formatPlan(plan: InstallPlan, facts: InstallFacts): string[] {
+/** In a guided run (round 5, N2): --sudo goes on the command the guide
+ *  printed, because --guide takes no other option. */
+export const GUIDE_SUDO_HINT =
+  "Or, only where this account is already trusted with root, add --sudo to the command the guide printed (not to --guide): it then runs these two lines itself, after showing them.";
+
+/** The plan as printed. guided: the guide prints it, so nothing points at an
+ *  option of a run with typed options (round 5, N2). */
+export function formatPlan(plan: InstallPlan, facts: InstallFacts, guided = false): string[] {
   const lines: string[] = [];
   const root = (step: RootStep) => {
     lines.push("The root step has to run first, once, as root. It is needed because:");
@@ -1840,16 +1956,35 @@ export function formatPlan(plan: InstallPlan, facts: InstallFacts): string[] {
     lines.push("It does exactly this, and nothing else:");
     for (const what of step.does) lines.push("  - " + what);
     if (step.note) {
-      lines.push("Before you run it: " + step.note + ".");
+      // One statement (the sentence scripts/install-root.sh refuses with: why
+      // a root-owned copy, and where), then the commands that make it, then
+      // the line that runs it (round 5, N4).
+      if (step.copyLines && step.copyPublished) {
+        lines.push("Before you run it: " + step.note + ". The commands, for an administrator:");
+        for (const line of step.copyLines) lines.push("  " + line);
+        lines.push("(On a server without internet access, copy the release archive and its SHA256SUMS file into that folder as root instead of the two downloads.)");
+      } else if (step.copyLines) {
+        lines.push("Before you run it: " + step.note + ".");
+        lines.push(CHECKOUT_COPY_SENTENCE);
+        for (const line of step.copyLines) lines.push("  " + line);
+      } else {
+        lines.push("Before you run it: " + step.note + ".");
+      }
       lines.push("Read the script first, then run:");
       for (const line of step.personLines) lines.push("  " + line);
-      lines.push("(from that root-owned copy; --sudo cannot run this one, because only a person can make the copy).");
+      lines.push(
+        guided
+          ? "(from that root-owned copy; the installer cannot run this step itself, because only a person can make the copy)."
+          : "(from that root-owned copy; --sudo cannot run this one, because only a person can make the copy).",
+      );
     } else {
       lines.push("Copy that one script to a place only root can write, read the copy there, then run the copy:");
       for (const line of step.personLines) lines.push("  " + line);
       lines.push("(To read the copy: sudo less " + ROOT_SCRIPT_COPY + ". Without --isolation the script needs nothing else from the release.)");
       lines.push(
-        "Or, only where this account is already trusted with root, run this installer again with --sudo: it then runs these two lines itself, after showing them.",
+        guided
+          ? GUIDE_SUDO_HINT
+          : "Or, only where this account is already trusted with root, run this installer again with --sudo: it then runs these two lines itself, after showing them.",
       );
     }
   };
@@ -2111,7 +2246,7 @@ export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promis
 
   // Review C4: no other account may change a folder above what it writes or removes.
   // Always checked; deps.trustedFolders is only the tests' seam.
-  const ancestorGuard: AncestorGuard = { uid: deps.uid, privateGid: primaryGroupPrivate ? gid : null, trusted: [...(deps.trustedFolders ?? [])] };
+  const ancestorGuard: AncestorGuard = { uid: deps.uid, privateGid: primaryGroupPrivate ? gid : null, trusted: [...(deps.trustedFolders ?? [])], home: deps.home };
   const ancestorProblems: string[] = [];
   const named = new Set<string>();
   for (const [path, what] of [
@@ -2120,13 +2255,19 @@ export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promis
     [layout.sharedDir, "the shared folder " + tilde(layout.sharedDir, deps.home)],
   ] as const) {
     if (!isAbsolute(path)) continue; // a relative --state-dir is refused on its own
-    const unsafe = await unsafeFolderAbove(dirname(path), ancestorGuard);
+    const unsafe = await findUnsafeFolderAbove(dirname(path), ancestorGuard);
     if (!unsafe || named.has(unsafe.dir)) continue;
     named.add(unsafe.dir);
+    // The refusal is the same as before the trial of 13 December 2026; only
+    // the advice depends on whose the folder is (aboveFolderFix).
+    const fix = aboveFolderFix(unsafe, path === statePath ? "state" : "home", deps.home);
     ancestorProblems.push(
       what + " lies under " + unsafe.dir + ", which " + unsafe.why +
         ": another account could swap a folder in that path before the installer writes or deletes there. " +
-        "Use a place where every folder above is owned by root or this account and not writable by group or others (for a folder of this account: chmod go-w); nothing was changed",
+        (fix
+          ? "Fix: " + fix
+          : "Use a place where every folder above is owned by root or this account and not writable by group or others (for a folder of this account: chmod go-w)") +
+        "; nothing was changed",
     );
   }
 
@@ -2181,6 +2322,7 @@ export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promis
     xdgRuntimeDir: env.XDG_RUNTIME_DIR,
     sourceDir: deps.sourceDir,
     releaseId: await readReleaseId(deps.sourceDir, env),
+    publishedRelease: await exists(join(deps.sourceDir, "VERSION")),
     settings,
     existing: {
       settingsFile: await exists(layout.settingsFile),
@@ -2658,9 +2800,12 @@ async function removePath(path: string, what: "file" | "link" | "tree" | "empty-
 // ── Command line ─────────────────────────────────────────────────────────
 
 export const USAGE = [
-  "usage: bash scripts/install.sh --public-origin <https://host> [options]",
+  "usage: bash scripts/install.sh --guide                      (start here: asks a few questions, then shows the command and the plan)",
+  "       bash scripts/install.sh --public-origin <https://host> [options]",
   "       bash scripts/install.sh --adopt",
   "       bash scripts/install.sh --uninstall [--purge]",
+  "",
+  "--guide takes no other option: at the end it prints the whole command, to keep, review or run again (add --sudo there if you want it).",
   "",
   "options for a new install:",
   "  --publish-mode cloudflare-access|cloudflare-tunnel   (default cloudflare-access)",
@@ -2684,6 +2829,23 @@ export const USAGE = [
 
 export class UsageError extends Error {}
 
+/** The options that take a value, and the flag each one sets (parseArgs, and
+ *  the guide, which names an option only through this table). */
+export const VALUE_FLAGS: Readonly<Record<string, keyof InstallFlags>> = {
+  "--public-origin": "publicOrigin",
+  "--publish-mode": "publishMode",
+  "--cf-team": "cfTeam",
+  "--cf-aud": "cfAud",
+  "--port": "port",
+  "--allowed-roots": "allowedRoots",
+  "--owner-email": "ownerEmail",
+  "--state-dir": "stateDir",
+  "--entra-tenant": "entraTenant",
+  "--entra-client-id": "entraClientId",
+  "--entra-key-file": "entraKeyFile",
+  "--entra-cert-file": "entraCertFile",
+};
+
 export function parseArgs(argv: string[]): InstallFlags {
   const flags: InstallFlags = {
     mode: "install",
@@ -2693,20 +2855,7 @@ export function parseArgs(argv: string[]): InstallFlags {
     sudo: false,
     purge: false,
   };
-  const valueFlags: Record<string, keyof InstallFlags> = {
-    "--public-origin": "publicOrigin",
-    "--publish-mode": "publishMode",
-    "--cf-team": "cfTeam",
-    "--cf-aud": "cfAud",
-    "--port": "port",
-    "--allowed-roots": "allowedRoots",
-    "--owner-email": "ownerEmail",
-    "--state-dir": "stateDir",
-    "--entra-tenant": "entraTenant",
-    "--entra-client-id": "entraClientId",
-    "--entra-key-file": "entraKeyFile",
-    "--entra-cert-file": "entraCertFile",
-  };
+  const valueFlags = VALUE_FLAGS;
   let uninstall = false;
   let adopt = false;
   for (let i = 0; i < argv.length; i++) {
@@ -2747,9 +2896,28 @@ export type MainDeps = GatherDeps & {
   validateCompanySignIn?: ExecDeps["validateCompanySignIn"];
   readSettings?: ExecDeps["readSettings"];
   now?: () => Date;
+  /** Guided mode only: the plan the person said yes to. The installer prints
+   *  its plan again only when it differs (GUIDE_PLAN_CHANGED), and then asks
+   *  again before it carries anything out (round 4): again() gives null for
+   *  yes, or the exit code to end with. */
+  approved?: { plan: string[]; again: () => Promise<number | null> };
 };
 
+const ROOT_REFUSAL =
+  "install: refused: this installer never runs as root. Run it as the account DeckTerm will run under; the root step is a separate command it prints.";
+
 export async function runInstaller(argv: string[], deps: MainDeps): Promise<number> {
+  // Guided mode stands alone: the dialogue is never the way to a root command
+  // (--sudo), and no other option is mixed into its answers.
+  if (argv.includes("--guide")) {
+    if (argv.length !== 1) {
+      deps.log(GUIDE_STANDS_ALONE);
+      return 2;
+    }
+    return runGuide(deps);
+  }
+  // Only a run with no arguments at all gets this line; then the same output as before.
+  if (argv.length === 0) deps.log(GUIDE_POINTER);
   if (argv.includes("--help") || argv.includes("-h")) {
     deps.log(USAGE);
     return 0;
@@ -2763,7 +2931,7 @@ export async function runInstaller(argv: string[], deps: MainDeps): Promise<numb
     return 2;
   }
   if (deps.euid === 0) {
-    deps.log("install: refused: this installer never runs as root. Run it as the account DeckTerm will run under; the root step is a separate command it prints.");
+    deps.log(ROOT_REFUSAL);
     return 1;
   }
   if (flags.mode === "uninstall" && flags.purge) {
@@ -2775,7 +2943,19 @@ export async function runInstaller(argv: string[], deps: MainDeps): Promise<numb
   const env = { PATH: deps.path, HOME: deps.home, LANG: "C.UTF-8", XDG_RUNTIME_DIR: deps.xdgRuntimeDir ?? "/run/user/" + deps.uid };
   let facts = await gatherFacts(flags, deps);
   let plan = planInstall(facts, flags, now());
-  for (const line of formatPlan(plan, facts)) deps.log(line);
+  const approved = deps.approved;
+  const lines = formatPlan(plan, facts, approved !== undefined);
+  const changed = approved !== undefined && lines.join("\n") !== approved.plan.join("\n");
+  if (approved === undefined || changed) {
+    if (changed) deps.log(GUIDE_PLAN_CHANGED);
+    for (const line of lines) deps.log(line);
+  }
+  // Guided mode: a plan that is not the one the person said yes to is asked
+  // about again before anything is carried out; a no writes nothing.
+  if (changed && approved && plan.status === "ready") {
+    const end = await approved.again();
+    if (end !== null) return end;
+  }
 
   if (plan.status === "root-step-needed" && flags.sudo && !plan.rootStep.note) {
     // Review C1: the same two lines as printed for a person: copy the one
@@ -2812,10 +2992,680 @@ export async function runInstaller(argv: string[], deps: MainDeps): Promise<numb
   return executePlan(plan, { log: deps.log, run: deps.run, validate: deps.validate, validateCompanySignIn: deps.validateCompanySignIn, readSettings: deps.readSettings, env });
 }
 
-async function readLineFromStdin(prompt: string): Promise<string | null> {
-  process.stderr.write(prompt);
-  for await (const line of console) return line;
+// ── Guided mode ──────────────────────────────────────────────────────────
+//
+// bash scripts/install.sh --guide asks a few questions in plain words and
+// turns the answers into the argument list a person would otherwise type. It
+// holds no rule of its own about which values or combinations are valid:
+// after each answer the argument list so far goes through parseArgs,
+// gatherFacts and planInstall, exactly as in a flag-driven run, and a refusal
+// that names the question's option, or that this answer alone brought in, is
+// shown and the question asked again; a refusal no answer can change is shown
+// before the first question, and the guide stops. Then it prints the same install as one
+// command and the installer's plan, and only after a final yes does it call
+// runInstaller with that argument list: the same code path as the command,
+// never with --sudo. Nothing is written, created or started before that yes
+// (gatherFacts only reads the machine). The guide prints back only values it
+// asked for by name and the installer accepted (in that command); an answer it
+// does not take is never repeated, and the installer's refusals repeat none.
+
+/** The extra first line of a run with no arguments at all. */
+export const GUIDE_POINTER =
+  "New here? bash scripts/install.sh --guide asks a few questions, then shows the command and the plan before anything changes.";
+/** --guide with anything else, --sudo included: one line, nothing asked. */
+export const GUIDE_STANDS_ALONE =
+  "install: --guide stands alone: run bash scripts/install.sh --guide with nothing after it. It prints the whole command at the end; add an option such as --sudo to that command instead.";
+export const GUIDE_INPUT_ENDED =
+  "The guide stops: the input ended (no terminal, or a closed pipe) before every question was answered. Nothing was changed.";
+export const GUIDE_THREE_TIMES =
+  "The guide stops: three answers to the same question were not accepted. Nothing was changed. docs/install-dedicated-server.md explains each value.";
+export const GUIDE_KEY_PASTED =
+  "The guide stops: that looks like a key or certificate. The guide takes only the path of a file, never its contents, so it read the rest of the pasted block without keeping it. Nothing was changed. Section 8.3 of docs/install-dedicated-server.md makes the key file; give its path.";
+export const GUIDE_ROOT_STEP_AGAIN = "After the root step, run this again:";
+/** Before the guide reads on after the first line of a pasted key, so that a
+ *  person who typed or pasted only that line does not wait on silence. */
+export const GUIDE_PEM_READING =
+  "That looks like the start of a key or certificate. The guide now reads the rest of what was pasted, without keeping it; if nothing follows, press Ctrl-D to end.";
+/** Before the first question, over the refusals no answer can change (the
+ *  release, Bun, tmux, an earlier install, the machine), one per line. */
+export const GUIDE_BEFORE_ANY_QUESTION =
+  "Before any question: DeckTerm cannot be installed from here yet, and no answer to a question can change that:";
+export const GUIDE_FIX_THEN_AGAIN =
+  "Fix what the list names, then start the guide again: bash scripts/install.sh --guide. Nothing was changed.";
+/** After the yes, when the installer's plan is not the one the person saw. */
+export const GUIDE_PLAN_CHANGED =
+  "The machine changed after the plan above was shown, so the installer's plan is now different. Its plan now:";
+/** Then asked once more, before anything is carried out (round 4). */
+export const GUIDE_ASK_AGAIN = "Install with this plan? [y/N]: ";
+/** Company sign-in: the key or the certificate file (or both) does not
+ *  exist yet. Named by its question, with where the guide says how to make
+ *  the pair; such an answer is not counted as one of the three tries. */
+export function guideMissingPairNote(missing: Array<"key" | "cert">): string {
+  const which =
+    missing.length > 1
+      ? 'Neither the file at "Key file" nor the one at "Certificate file" exists yet.'
+      : missing[0] === "key"
+        ? 'The file you gave at "Key file" does not exist yet.'
+        : 'The file you gave at "Certificate file" does not exist yet.';
+  return which + ' Make the pair on this server with the openssl command in section 8.3, "Make the key and certificate", of docs/install-dedicated-server.md, then press Enter here.';
+}
+
+type GuideWay = "access" | "tunnel" | "entra";
+type GuideValueKey =
+  | "publicOrigin"
+  | "cfTeam"
+  | "cfAud"
+  | "ownerEmail"
+  | "entraTenant"
+  | "entraClientId"
+  | "entraKeyFile"
+  | "entraCertFile"
+  | "port"
+  | "stateDir"
+  | "allowedRoots";
+
+/** The answers so far; only guideArgs turns them into options. */
+export type GuideAnswers = {
+  way: GuideWay | null;
+  values: Partial<Record<GuideValueKey, string>>;
+  isolation: boolean;
+  withBackup: boolean;
+};
+
+type GuideState = {
+  answers: GuideAnswers;
+  /** "Keep these?" for the port, the state folder and the allowed folders. */
+  keepDefaults: boolean;
+  /** Questions of those three asked anyway, because the installer refused their default. */
+  askAlso: Set<string>;
+};
+
+/** The options a Cloudflare Tunnel for one person becomes (install guide 1.5). */
+const GUIDE_TUNNEL_OPTIONS = ["--publish-mode", "cloudflare-tunnel", "--single-tenant"];
+const GUIDE_VALUE_ORDER: GuideValueKey[] = [
+  "cfTeam",
+  "cfAud",
+  "ownerEmail",
+  "entraTenant",
+  "entraClientId",
+  "entraKeyFile",
+  "entraCertFile",
+  "port",
+  "stateDir",
+  "allowedRoots",
+];
+const GUIDE_DEFAULTED = ["port", "stateDir", "allowedRoots"];
+
+function guideOption(key: keyof InstallFlags): string {
+  const found = Object.entries(VALUE_FLAGS).find(([, flag]) => flag === key);
+  if (!found) throw new Error("no installer option sets " + key);
+  return found[0];
+}
+
+/** The argument list the answers make, in a fixed order. Never --sudo. */
+export function guideArgs(a: GuideAnswers): string[] {
+  const argv: string[] = [];
+  const add = (key: GuideValueKey) => {
+    const value = a.values[key];
+    if (value !== undefined) argv.push(guideOption(key), value);
+  };
+  add("publicOrigin");
+  if (a.way === "tunnel") argv.push(...GUIDE_TUNNEL_OPTIONS);
+  for (const key of GUIDE_VALUE_ORDER) add(key);
+  if (a.isolation) argv.push("--isolation");
+  if (a.withBackup) argv.push("--with-backup");
+  return argv;
+}
+
+/** The questions for the answers so far, in order; all: with the three
+ *  defaulted ones even when they are kept. */
+function guideQuestionIds(s: GuideState, all = false): string[] {
+  const way = s.answers.way;
+  const ids = ["way", "publicOrigin"];
+  if (way === "access") ids.push("cfTeam", "cfAud", "ownerEmail");
+  if (way === "entra") ids.push("entraTenant", "entraClientId", "entraKeyFile", "entraCertFile");
+  if (way !== "tunnel") ids.push("isolation");
+  ids.push("withBackup", "defaults");
+  for (const id of GUIDE_DEFAULTED) if (all || !s.keepDefaults || s.askAlso.has(id)) ids.push(id);
+  return ids;
+}
+
+type GuideQuestion = {
+  /** The options whose refusals belong to this question. */
+  options: string[];
+  /** The question with its one-line explanation; the last line is the prompt. */
+  text: string[];
+  /** Takes the trimmed answer. Returns why it was not taken (only the guide's
+   *  own questions of form: 1, 2 or 3; y or n; an empty answer with no
+   *  default), or null. */
+  take: (answer: string, s: GuideState, home: string) => string | null;
+  /** Removes this question's part of the answers. */
+  clear: (s: GuideState) => void;
+};
+
+const GUIDE_ANSWER_NEEDED = "this question needs an answer; it has no default.";
+/** Arrow keys and pasted binary arrive as control characters. They never reach
+ *  the checks: a command line cannot carry a NUL byte at all, and the installer
+ *  refuses the others in a value anyway. */
+const GUIDE_CONTROL_CHARACTER = "the answer holds a control character (an arrow key, or something pasted); type it again.";
+const GUIDE_Y_OR_N = "answer y or n, or press Enter for the value in brackets.";
+
+function guideYesNo(answer: string, fallback: boolean): boolean | null {
+  const a = answer.toLowerCase();
+  if (a === "") return fallback;
+  if (a === "y" || a === "yes") return true;
+  if (a === "n" || a === "no") return false;
   return null;
+}
+
+/** ~ and ~/... as the shell turns them into the home folder at the start of a word. */
+function guideHomePath(value: string, home: string): string {
+  if (value === "~") return home;
+  return value.startsWith("~/") ? home + value.slice(1) : value;
+}
+
+function guideValue(
+  key: GuideValueKey,
+  q: { text: string[]; required?: boolean; fallback?: string; path?: boolean; normalize?: (value: string, home: string) => string },
+): GuideQuestion {
+  return {
+    options: [guideOption(key)],
+    text: q.text,
+    take: (answer, s, home) => {
+      let value = answer === "" ? q.fallback : answer;
+      if (value === undefined) {
+        if (q.required) return GUIDE_ANSWER_NEEDED;
+        delete s.answers.values[key];
+        return null;
+      }
+      if (q.path) value = guideHomePath(value, home);
+      if (q.normalize) value = q.normalize(value, home);
+      s.answers.values[key] = value;
+      return null;
+    },
+    clear: (s) => {
+      delete s.answers.values[key];
+    },
+  };
+}
+
+function guideYesNoQuestion(text: string[], fallback: boolean, set: (s: GuideState, value: boolean) => void, options: string[]): GuideQuestion {
+  return {
+    options,
+    text,
+    take: (answer, s) => {
+      const value = guideYesNo(answer, fallback);
+      if (value === null) return GUIDE_Y_OR_N;
+      set(s, value);
+      return null;
+    },
+    clear: (s) => set(s, false),
+  };
+}
+
+const GUIDE_QUESTIONS: Record<string, GuideQuestion> = {
+  way: {
+    options: ["--publish-mode", "--single-tenant"],
+    text: [
+      "How will people reach DeckTerm?",
+      "  1. A team, through Cloudflare Access: Cloudflare asks each person to sign in, and DeckTerm checks Cloudflare's signed token.",
+      "  2. Only you, through a Cloudflare Tunnel: DeckTerm trusts what the tunnel tells it, so this is for one person.",
+      "  3. A company, with Microsoft Entra ID (people's work accounts), behind the company's own reverse proxy (nginx or another) on this server.",
+      "Answer [1]: ",
+    ],
+    take: (answer, s) => {
+      let way: GuideWay;
+      if (answer === "" || answer === "1") way = "access";
+      else if (answer === "2") way = "tunnel";
+      else if (answer === "3") way = "entra";
+      else return "answer 1, 2 or 3, or press Enter for 1.";
+      s.answers.way = way;
+      // An answer that belongs only to another way does not travel along.
+      const kept = guideQuestionIds(s, true);
+      for (const key of Object.keys(s.answers.values) as GuideValueKey[]) if (!kept.includes(key)) delete s.answers.values[key];
+      if (way === "tunnel") s.answers.isolation = false;
+      return null;
+    },
+    clear: (s) => {
+      s.answers.way = null;
+    },
+  },
+  publicOrigin: guideValue("publicOrigin", {
+    text: [
+      "The public address people will open in a browser, such as https://deckterm.example.test (https:// is added when you leave it out).",
+      "Address: ",
+    ],
+    required: true,
+    normalize: (value) => (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(value) ? value : "https://" + value).replace(/\/+$/, ""),
+  }),
+  cfTeam: guideValue("cfTeam", {
+    text: ["Your Cloudflare Zero Trust team name: the part before .cloudflareaccess.com.", "Team name: "],
+    required: true,
+  }),
+  cfAud: guideValue("cfAud", {
+    text: [
+      "The audience (AUD) tag of the Access application for this address: Zero Trust > Access > Applications > the application's \"Application Audience (AUD) Tag\".",
+      "AUD tag: ",
+    ],
+    required: true,
+  }),
+  ownerEmail: guideValue("ownerEmail", {
+    text: [
+      "Optional: the e-mail address of the first owner, who then finishes setup with one click instead of a one-time setup token. Press Enter to use the token.",
+      "Owner e-mail [none]: ",
+    ],
+  }),
+  entraTenant: guideValue("entraTenant", {
+    text: [
+      "The Directory (tenant) ID from the Overview page of DeckTerm's app registration; the company's Entra administrator sends it (install guide 8.2).",
+      "Tenant ID: ",
+    ],
+    required: true,
+  }),
+  entraClientId: guideValue("entraClientId", {
+    text: ["The Application (client) ID from the same Overview page.", "Client ID: "],
+    required: true,
+  }),
+  entraKeyFile: guideValue("entraKeyFile", {
+    text: [
+      "The full path of the private key file. You make it on this server with the openssl command in section 8.3 of docs/install-dedicated-server.md. Give the path, never the key itself.",
+      "Key file [~/.config/deckterm/deckterm-oidc-key.pem]: ",
+    ],
+    fallback: "~/.config/deckterm/deckterm-oidc-key.pem",
+    path: true,
+  }),
+  entraCertFile: guideValue("entraCertFile", {
+    text: [
+      "The full path of the certificate file the same command made; the Entra administrator uploads this file.",
+      "Certificate file [~/.config/deckterm/deckterm-oidc-cert.pem]: ",
+    ],
+    fallback: "~/.config/deckterm/deckterm-oidc-cert.pem",
+    path: true,
+  }),
+  isolation: guideYesNoQuestion(
+    [
+      "Should every person get their own Unix account (per-user isolation)? Then nobody can reach another person's files. With yes, an administrator runs a root step from a root-owned copy of the release first; the install happens after that (install guide, section 7).",
+      "Per-user isolation? [y/N]: ",
+    ],
+    false,
+    (s, value) => {
+      s.answers.isolation = value;
+    },
+    ["--isolation"],
+  ),
+  withBackup: guideYesNoQuestion(
+    ["A daily backup of DeckTerm's database, kept in the state folder (the newest 7)?", "Daily backup? [Y/n]: "],
+    true,
+    (s, value) => {
+      s.answers.withBackup = value;
+    },
+    ["--with-backup"],
+  ),
+  defaults: {
+    options: [],
+    text: [
+      "Port: the first free one in " + SERVICE_PORT_RANGE + " (DeckTerm listens on 127.0.0.1 only). State folder: ~/.deckterm. Allowed folders (what the Files and Git panels may open): your home folder.",
+      "Keep these? [Y/n]: ",
+    ],
+    take: (answer, s) => {
+      const keep = guideYesNo(answer, true);
+      if (keep === null) return GUIDE_Y_OR_N;
+      s.keepDefaults = keep;
+      return null;
+    },
+    clear: () => {},
+  },
+  port: guideValue("port", { text: ["The local port.", "Port [first free in " + SERVICE_PORT_RANGE + "]: "] }),
+  stateDir: guideValue("stateDir", {
+    text: ["The state folder, where DeckTerm keeps its database: a new or empty folder.", "State folder [~/.deckterm]: "],
+    path: true,
+  }),
+  allowedRoots: guideValue("allowedRoots", {
+    text: ["The folders the Files and Git panels may open, separated by commas.", "Allowed folders [your home folder]: "],
+    normalize: (value, home) =>
+      value
+        .split(",")
+        .map((root) => guideHomePath(root.trim(), home))
+        .filter(Boolean)
+        .join(","),
+  }),
+};
+
+function guidePrompt(question: GuideQuestion, reasons: string[], note?: string): string {
+  const lines = [""];
+  if (note) lines.push(note);
+  if (reasons.length === 1) lines.push("Not accepted: " + reasons[0]);
+  else if (reasons.length > 1) lines.push("Not accepted:", ...reasons.map((reason) => "  - " + reason));
+  lines.push(...question.text);
+  return lines.join("\n");
+}
+
+/** Whether a refusal names this option (as a word, not inside a longer one). */
+function namesOption(refusal: string, option: string): boolean {
+  for (let at = refusal.indexOf(option); at !== -1; at = refusal.indexOf(option, at + 1)) {
+    const before = at === 0 ? "" : refusal[at - 1]!;
+    const after = refusal[at + option.length] ?? "";
+    if (!/[A-Za-z0-9-]/.test(before) && !/[A-Za-z0-9-]/.test(after)) return true;
+  }
+  return false;
+}
+
+/** The key and certificate questions asked again: the path given before is
+ *  in the brackets, and Enter keeps it. */
+function guideQuestionFor(id: string, s: GuideState, home: string): GuideQuestion {
+  const question = GUIDE_QUESTIONS[id]!;
+  if (id !== "entraKeyFile" && id !== "entraCertFile") return question;
+  const value = s.answers.values[id];
+  if (value === undefined) return question;
+  const label = id === "entraKeyFile" ? "Key file" : "Certificate file";
+  return guideValue(id, { text: [question.text[0]!, label + " [" + tilde(value, home) + "]: "], fallback: value, path: true });
+}
+
+/** Which of the two company sign-in files given so far does not exist. */
+async function guideMissingFiles(values: GuideAnswers["values"]): Promise<Array<"key" | "cert">> {
+  const missing: Array<"key" | "cert"> = [];
+  for (const [which, path] of [["key", values.entraKeyFile], ["cert", values.entraCertFile]] as const) {
+    if (path === undefined) continue;
+    const code = await lstat(path).then(
+      () => null,
+      (err) => (err as NodeJS.ErrnoException)?.code ?? "error",
+    );
+    if (code === "ENOENT") missing.push(which);
+  }
+  return missing;
+}
+
+/** The port question in plain words: the installer's own refusals name its
+ *  option, which a person answering the guide never typed. */
+function guideReasons(id: string, reasons: string[]): string[] {
+  if (id !== "port") return reasons;
+  return reasons.map((reason) => {
+    if (reason.startsWith("no free port in ")) return "No free port in " + SERVICE_PORT_RANGE + ": type a port.";
+    return reason
+      .replace("choose another --port or leave it out", "type another port, or press Enter for the first free one")
+      .replace(/^--port must be/, "The port must be")
+      .replace(/--port/g, "the port");
+  });
+}
+
+function guideCopy(s: GuideState): GuideState {
+  return { answers: { ...s.answers, values: { ...s.answers.values } }, keepDefaults: s.keepDefaults, askAlso: new Set(s.askAlso) };
+}
+
+const PEM_BEGIN = /-----BEGIN [A-Z0-9 ]*-----/;
+const PEM_END = /-----END [A-Z0-9 ]*-----/;
+
+export async function runGuide(deps: MainDeps): Promise<number> {
+  if (deps.euid === 0) {
+    deps.log(ROOT_REFUSAL);
+    return 1;
+  }
+  const now = deps.now ?? (() => new Date());
+  const planned = async (argv: string[]) => {
+    const flags = parseArgs(argv);
+    const facts = await gatherFacts(flags, deps);
+    return { facts, plan: planInstall(facts, flags, now()) };
+  };
+  const refusalsFor = async (argv: string[]) => {
+    const { plan } = await planned(argv);
+    return plan.status === "refused" ? plan.refusals : [];
+  };
+
+  // A host that is already installed: the plan says so before it looks at any option.
+  const start = await planned([]);
+  if (start.plan.status === "nothing-to-do") {
+    for (const line of formatPlan(start.plan, start.facts)) deps.log(line);
+    return 0;
+  }
+  // Refusals no answer can change (the release, Bun, tmux, an earlier install,
+  // the machine) come before the first question, and the guide stops there.
+  // They are those of the plan with the defaults and without the daily backup
+  // (round 4): a refusal that only the backup brings, such as backup units of
+  // an earlier install, belongs to the backup question, where a no avoids it.
+  // A refusal that names an option a question sets belongs to that question,
+  // and one that goes away with another state folder belongs to the state
+  // folder question; neither stops the guide here.
+  const asked = Object.values(GUIDE_QUESTIONS).flatMap((q) => q.options);
+  let early = (start.plan.status === "refused" ? start.plan.refusals : []).filter((r) => !asked.some((option) => namesOption(r, option)));
+  if (early.length > 0) {
+    const elsewhere = await refusalsFor(["--state-dir", join(deps.home, ".deckterm-guide-check")]);
+    early = early.filter((r) => elsewhere.includes(r));
+  }
+  if (early.length > 0) {
+    deps.log(GUIDE_BEFORE_ANY_QUESTION);
+    for (const refusal of early) deps.log("  - " + refusal);
+    deps.log(GUIDE_FIX_THEN_AGAIN);
+    return 1;
+  }
+
+  deps.log("DeckTerm guided install: a few questions, then the same install as one command and the installer's plan.");
+  deps.log("Nothing on this machine changes until you answer yes at the end. Press Enter to take the value in [brackets].");
+  deps.log("Your answers are shown again at the end as one command. None of them is a secret, so never paste a password, token or key.");
+
+  const s: GuideState = { answers: { way: null, values: {}, isolation: false, withBackup: false }, keepDefaults: true, askAlso: new Set() };
+  const answered = new Set<string>();
+  const strikes = new Map<string, number>();
+  const reasonsFor = new Map<string, string[]>();
+  // A line shown before a question asked again that is not a refusal.
+  const notes = new Map<string, string>();
+  // Counts a refused answer; true when it was the third for that question.
+  const notAccepted = (id: string, reasons: string[]): boolean => {
+    const count = (strikes.get(id) ?? 0) + 1;
+    strikes.set(id, count);
+    reasonsFor.set(id, guideReasons(id, reasons));
+    return count >= 3;
+  };
+  const stop = () => {
+    deps.log(GUIDE_THREE_TIMES);
+    return 1;
+  };
+  // A pasted key or certificate, at any question: read it to its end, so that
+  // no line of it reaches the shell after the guide stops, and keep none of it.
+  // One line first, so that a person who typed or pasted only the first line
+  // knows why nothing happens and how to end it.
+  const pastedKey = async (answer: string): Promise<boolean> => {
+    if (!PEM_BEGIN.test(answer)) return false;
+    if (!PEM_END.test(answer)) {
+      deps.log(GUIDE_PEM_READING);
+      for (let n = 0; n < 500; n++) {
+        const line = await deps.readLine("");
+        if (line === null || PEM_END.test(line)) break;
+      }
+    }
+    deps.log(GUIDE_KEY_PASTED);
+    return true;
+  };
+
+  for (;;) {
+    const id = guideQuestionIds(s).find((q) => !answered.has(q));
+    if (id === undefined) break;
+    const question = guideQuestionFor(id, s, deps.home);
+    const raw = await deps.readLine(guidePrompt(question, reasonsFor.get(id) ?? [], notes.get(id)));
+    reasonsFor.delete(id);
+    notes.delete(id);
+    if (raw === null) {
+      deps.log(GUIDE_INPUT_ENDED);
+      return 1;
+    }
+    const answer = raw.trim();
+    if (await pastedKey(answer)) return 1;
+    const formProblem = /[\x00-\x1f\x7f]/.test(answer) ? GUIDE_CONTROL_CHARACTER : question.take(answer, s, deps.home);
+    if (formProblem !== null) {
+      if (notAccepted(id, [formProblem])) return stop();
+      continue;
+    }
+
+    // The installer's own checks, on everything answered so far.
+    const { facts, plan } = await planned(guideArgs(s.answers));
+    // Company sign-in: a key or certificate file that does not exist yet is
+    // not a wrong answer. Once DeckTerm's own check has run on both paths, the
+    // guide names the missing file by its question, says where the pair is
+    // made, and asks that question again without counting a try; the paths
+    // given stay. A file that exists and is wrong still counts.
+    if ((id === "entraKeyFile" || id === "entraCertFile") && facts.companySignIn) {
+      const missing = await guideMissingFiles(s.answers.values);
+      if (missing.length > 0) {
+        const other = id === "entraKeyFile" ? "entraCertFile" : "entraKeyFile";
+        const target = missing.includes(id === "entraKeyFile" ? "key" : "cert") ? id : other;
+        answered.add(id);
+        answered.delete(target);
+        notes.set(target, guideMissingPairNote(missing));
+        continue;
+      }
+    }
+    const after = plan.status === "refused" ? plan.refusals : [];
+    const order = guideQuestionIds(s);
+    const every = guideQuestionIds(s, true);
+    const own: string[] = [];
+    const back = new Map<string, string[]>();
+    const unskip = new Map<string, string[]>();
+    let before: string[] | null = null;
+    for (const refusal of after) {
+      const named = every.filter((q) => GUIDE_QUESTIONS[q]!.options.some((option) => namesOption(refusal, option)));
+      if (named.includes(id)) {
+        own.push(refusal);
+        continue;
+      }
+      const earlier = order.filter((q) => named.includes(q) && answered.has(q));
+      if (earlier.length > 0) {
+        back.set(earlier[0]!, [...(back.get(earlier[0]!) ?? []), refusal]);
+        continue;
+      }
+      const kept = named.filter((q) => !order.includes(q));
+      if (kept.length > 0 && (id === "defaults" || answered.has("defaults"))) {
+        unskip.set(kept[0]!, [...(unskip.get(kept[0]!) ?? []), refusal]);
+        continue;
+      }
+      if (named.length === 0) {
+        // A refusal that names no option belongs to this answer when the
+        // argument list without it does not bring it (a state folder under a
+        // shared folder, a drop-in that rules out isolation).
+        if (before === null) {
+          const without = guideCopy(s);
+          question.clear(without);
+          before = await refusalsFor(guideArgs(without.answers));
+        }
+        if (!before.includes(refusal)) own.push(refusal);
+      }
+      // Anything else names a question still to come, or the machine: the plan shows it.
+    }
+    if (own.length > 0) {
+      question.clear(s);
+      if (notAccepted(id, own)) return stop();
+      continue;
+    }
+    answered.add(id);
+    if (back.size > 0) {
+      for (const [q, reasons] of back) {
+        answered.delete(q);
+        if (notAccepted(q, reasons)) return stop();
+      }
+      continue;
+    }
+    for (const [q, reasons] of unskip) {
+      s.askAlso.add(q);
+      reasonsFor.set(q, guideReasons(q, reasons));
+    }
+  }
+
+  const argv = guideArgs(s.answers);
+  const final = await planned(argv);
+  const planLines = formatPlan(final.plan, final.facts, true);
+  if (final.plan.status === "nothing-to-do") {
+    for (const line of planLines) deps.log(line);
+    return 0;
+  }
+  // It starts in the folder the guide ran from, so it works from anywhere.
+  const command = ["cd", deps.sourceDir].map(shellWord).join(" ") + " && " + ["bash", "scripts/install.sh", ...argv].map(shellWord).join(" ");
+  deps.log("");
+  deps.log('The same install as one command: keep it, or run it on another server without the questions (once it has installed here, running it again on this server says "Nothing to do"):');
+  deps.log("  " + command);
+  deps.log("");
+  for (const line of planLines) deps.log(line);
+  if (final.plan.status === "root-step-needed") {
+    deps.log(GUIDE_ROOT_STEP_AGAIN);
+    deps.log("  " + command);
+    return 1;
+  }
+  if (final.plan.status === "refused") {
+    deps.log("Fix what the list names, then run this again:");
+    deps.log("  " + command);
+    return 1;
+  }
+  // A yes or no, no by default: null for yes, else the exit code to end with
+  // (a no writes nothing; three answers that are neither end the guide).
+  const yesOrEnd = async (question: string, noLine: string): Promise<number | null> => {
+    let reason = "";
+    for (let tries = 0; ; ) {
+      const raw = await deps.readLine("\n" + (reason ? "Not accepted: " + reason + "\n" : "") + question);
+      if (raw === null) {
+        deps.log(GUIDE_INPUT_ENDED);
+        return 1;
+      }
+      if (await pastedKey(raw.trim())) return 1;
+      const yes = guideYesNo(raw.trim(), false);
+      if (yes === null) {
+        if (++tries >= 3) return stop();
+        reason = GUIDE_Y_OR_N;
+        continue;
+      }
+      if (!yes) {
+        deps.log(noLine);
+        return 0;
+      }
+      return null;
+    }
+  };
+  const end = await yesOrEnd("Install now? [y/N]: ", "Nothing was installed. To install later, run the command above.");
+  if (end !== null) return end;
+  deps.log("Installing: the installer looks at the machine again and carries out its plan, exactly as the command above does.");
+  // The plan is printed again only when it is not the one the person saw,
+  // and then asked about once more (round 4).
+  return runInstaller(argv, { ...deps, approved: { plan: planLines, again: () => yesOrEnd(GUIDE_ASK_AGAIN, "Nothing was installed.") } });
+}
+
+/**
+ * Reads one line at a time from a stream (stdin), for the --purge
+ * confirmation and the guide. It opens the stream only when first asked,
+ * keeps what arrived after a line for the next question, gives a last line
+ * without a newline once and then null (the end of input). A line comes back
+ * as typed, a carriage return before the newline included, and so does a
+ * byte-order mark at the start (a default TextDecoder drops it, and the
+ * --purge confirmation must compare what was sent, review round 2); bytes
+ * that are not UTF-8 become U+FFFD, never a clean line. Bun's own
+ * line-by-line reading of stdin gave a last line without a newline again on
+ * every later call, so a guide fed by a pipe would never see the end.
+ */
+export function lineReader(open: () => ReadableStream<Uint8Array>, write: (text: string) => void): (prompt: string) => Promise<string | null> {
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+  let buffered = "";
+  let ended = false;
+  return async (prompt) => {
+    if (prompt) write(prompt);
+    for (;;) {
+      const newline = buffered.indexOf("\n");
+      if (newline !== -1) {
+        const line = buffered.slice(0, newline);
+        buffered = buffered.slice(newline + 1);
+        return line;
+      }
+      if (ended) {
+        if (buffered === "") return null;
+        const line = buffered;
+        buffered = "";
+        return line;
+      }
+      reader ??= open().getReader();
+      const chunk = await reader.read();
+      if (chunk.done) {
+        ended = true;
+        buffered += decoder.decode();
+      } else {
+        buffered += decoder.decode(chunk.value, { stream: true });
+      }
+    }
+  };
 }
 
 if (import.meta.main) {
@@ -2831,7 +3681,7 @@ if (import.meta.main) {
     sourceDir: resolve(import.meta.dir, ".."),
     xdgRuntimeDir: process.env.XDG_RUNTIME_DIR,
     log: (line) => console.log(line),
-    readLine: readLineFromStdin,
+    readLine: lineReader(() => Bun.stdin.stream(), (text) => process.stderr.write(text)),
   });
   process.exit(code);
 }

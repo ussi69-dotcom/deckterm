@@ -363,3 +363,169 @@ test("followTaskChecks stops when the panel closes or the page is hidden, and gi
     await followTaskChecks("t1", { refresh: async () => { throw new Error("offline"); }, isWatching: () => true, sleep }),
   ).toBe("failed");
 });
+
+
+// -- Look polish B: a "Needs your input" toast lasts only while the session waits
+
+import * as TaskSignalsModule from "./task-signals";
+import { readFileSync as readAppFile } from "node:fs";
+
+const { planNeedsInputToast } = TaskSignalsModule;
+
+test("no needs-input toast for the session in view while its needs-you card shows", () => {
+  const prompt = { kind: "needs-input" };
+  expect(
+    shouldToastAttention(prompt, { pageVisible: true, isActiveVisible: true, cardShown: true }),
+  ).toBe(false);
+  // Without the card (a desktop, or the card not drawn) the prompt still toasts.
+  expect(
+    shouldToastAttention(prompt, { pageVisible: true, isActiveVisible: true, cardShown: false }),
+  ).toBe(true);
+  // The card decides only the needs-input toast.
+  expect(
+    shouldToastAttention({ kind: "done" }, { pageVisible: true, isActiveVisible: false, cardShown: true }),
+  ).toBe(true);
+});
+
+test("planNeedsInputToast keeps the toast while the session waits and drops it once it stopped", () => {
+  // The notice arrived while the agent's screen already asked.
+  let step = planNeedsInputToast({ key: "attention:a", waited: true }, { agentStatus: "blocked" });
+  expect(step).toEqual({ keep: true, entry: { key: "attention:a", waited: true } });
+  // Someone answered (here or on another device): the agent works again.
+  expect(planNeedsInputToast(step.entry, { agentStatus: "working" })).toEqual({ keep: false, entry: null });
+  // The agent stopped altogether (no status any more): it no longer waits.
+  expect(planNeedsInputToast({ waited: true }, { agentStatus: null })).toEqual({ keep: false, entry: null });
+  expect(planNeedsInputToast({ waited: true }, { agentStatus: "idle" })).toEqual({ keep: false, entry: null });
+});
+
+test("planNeedsInputToast waits for the question when the notice came first, and never guesses", () => {
+  // The notice can arrive before the screen shows the question.
+  let step = planNeedsInputToast({ waited: false }, { agentStatus: "working" });
+  expect(step).toEqual({ keep: true, entry: { waited: false } });
+  step = planNeedsInputToast(step.entry, { agentStatus: "blocked" });
+  expect(step).toEqual({ keep: true, entry: { waited: true } });
+  expect(planNeedsInputToast(step.entry, { agentStatus: "working" }).keep).toBe(false);
+  // No status known: the toast runs its own time, as before.
+  expect(planNeedsInputToast({ waited: false }, { agentStatus: null })).toEqual({ keep: true, entry: { waited: false } });
+});
+
+test("planNeedsInputToast drops the toast when the card shows or the session is gone", () => {
+  expect(planNeedsInputToast({ waited: true }, { agentStatus: "blocked", cardShown: true })).toEqual({ keep: false, entry: null });
+  expect(planNeedsInputToast({ waited: false }, { agentStatus: "blocked", present: false })).toEqual({ keep: false, entry: null });
+  expect(planNeedsInputToast(null, { agentStatus: "blocked" })).toEqual({ keep: false, entry: null });
+});
+
+// The page side: the real methods of TerminalManager (app.js), run with a
+// small toast service and fake terminals.
+const APP_TEXT = readAppFile(new URL("./app.js", import.meta.url), "utf8");
+
+function appMethod(name) {
+  const start = APP_TEXT.search(new RegExp("\\n  " + name + "\\("));
+  if (start < 0) throw new Error("no method " + name);
+  const open = APP_TEXT.indexOf(") {\n", start) + 2;
+  let depth = 0;
+  for (let i = open; i < APP_TEXT.length; i++) {
+    if (APP_TEXT[i] === "{") depth++;
+    else if (APP_TEXT[i] === "}") {
+      depth--;
+      if (depth === 0) return APP_TEXT.slice(start + 1, i + 1);
+    }
+  }
+  throw new Error("unbalanced " + name);
+}
+
+function loadToastPage({ activeId = "a" } = {}) {
+  const toasts = new Map();
+  const ToastService = {
+    show: (options) => toasts.set(options.key, options),
+    has: (key) => toasts.has(key),
+    dismiss: (key) => toasts.delete(key),
+  };
+  const fakeWindow = { TaskSignals: TaskSignalsModule, ToastService };
+  const fakeDocument = { visibilityState: "visible" };
+  const names = ["maybeToastAttention", "isNeedsYouCardShownFor", "syncNeedsInputToasts"];
+  const body = "return ({\n" + names.map(appMethod).join(",\n") + "\n});";
+  const page = new Function("window", "document", body)(fakeWindow, fakeDocument);
+  page.activeId = activeId;
+  page.terminals = new Map();
+  page.getActiveVisibleTerminalId = () => page.activeId;
+  page.formatCwdLabel = (cwd) => String(cwd).split("/").pop();
+  page.notify = (options) => ToastService.show(options);
+  page.switchTo = () => {};
+  // The card shows for the active terminal when its test data says so.
+  page.extraKeys = { needsYouCardShownFor: (terminal) => Boolean(terminal?.cardShows) };
+  const add = (id, data) => page.terminals.set(id, { id, cwd: "/srv/acme/" + id, agentStatus: "working", ...data });
+  const ask = (id) => page.maybeToastAttention(id, page.terminals.get(id), { kind: "needs-input", seq: 1 });
+  return { page, toasts, add, ask };
+}
+
+test("app.js: a session not in view gets its toast, and it goes when the session is answered elsewhere", () => {
+  const { page, toasts, add, ask } = loadToastPage({ activeId: "web" });
+  add("web");
+  add("api", { agentStatus: "blocked" });
+  ask("api");
+  expect([...toasts.keys()]).toEqual(["attention:api"]);
+  expect(toasts.get("attention:api").title).toBe("api: Needs your input");
+  page.syncNeedsInputToasts();
+  expect(toasts.has("attention:api")).toBe(true);
+  // Answered on another device: the next refresh says the agent works again.
+  page.terminals.get("api").agentStatus = "working";
+  page.syncNeedsInputToasts();
+  expect(toasts.has("attention:api")).toBe(false);
+});
+
+test("app.js: no toast for the session in view while its card shows; without a card the toast goes after the answer", () => {
+  const { page, toasts, add, ask } = loadToastPage({ activeId: "api" });
+  add("api", { agentStatus: "blocked", cardShows: true });
+  ask("api");
+  expect(toasts.size).toBe(0);
+  // A desktop draws no card: the prompt toasts, and goes once answered here.
+  page.terminals.get("api").cardShows = false;
+  ask("api");
+  expect(toasts.has("attention:api")).toBe(true);
+  page.terminals.get("api").agentStatus = "working";
+  page.syncNeedsInputToasts();
+  expect(toasts.size).toBe(0);
+});
+
+test("app.js: a toast raised a moment before the card goes when the card shows", () => {
+  const { page, toasts, add, ask } = loadToastPage({ activeId: "api" });
+  add("api", { agentStatus: "working" });
+  ask("api");
+  expect(toasts.has("attention:api")).toBe(true);
+  page.terminals.get("api").agentStatus = "blocked";
+  page.terminals.get("api").cardShows = true;
+  page.syncNeedsInputToasts();
+  expect(toasts.size).toBe(0);
+});
+
+test("app.js: two sessions waiting at once keep a toast each until each is answered", () => {
+  const { page, toasts, add, ask } = loadToastPage({ activeId: "web" });
+  add("web");
+  add("api", { agentStatus: "blocked" });
+  add("docs", { agentStatus: "blocked" });
+  ask("api");
+  ask("docs");
+  expect([...toasts.keys()].sort()).toEqual(["attention:api", "attention:docs"]);
+  page.terminals.get("docs").agentStatus = "working";
+  page.syncNeedsInputToasts();
+  expect([...toasts.keys()]).toEqual(["attention:api"]);
+  // A toast that ran its time is forgotten, not shown again.
+  toasts.delete("attention:api");
+  page.syncNeedsInputToasts();
+  page.terminals.get("api").agentStatus = "working";
+  page.syncNeedsInputToasts();
+  expect(toasts.size).toBe(0);
+});
+
+test("app.js: another notice of the session replaces the needs-input toast and is left to run its time", () => {
+  const { page, toasts, add, ask } = loadToastPage({ activeId: "web" });
+  add("web");
+  add("api", { agentStatus: "blocked" });
+  ask("api");
+  page.terminals.get("api").agentStatus = "idle";
+  page.maybeToastAttention("api", page.terminals.get("api"), { kind: "done", seq: 2 });
+  expect(toasts.get("attention:api").title).toBe("api: Agent finished");
+  page.syncNeedsInputToasts();
+  expect(toasts.has("attention:api")).toBe(true);
+});

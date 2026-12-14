@@ -741,6 +741,9 @@ const PINNED_VARIABLE_REASONS = [
   "terminal_environment_unverified",
   // services/broker-client.ts BROKER_LINK_UNTRUSTED_REASON.
   "cwd_link_untrusted",
+  // services/broker-client.ts BROKER_START_FOLDER_REASON, answered by the
+  // terminal create path.
+  "terminal_folder_unavailable",
   // git-readonly.ts GIT_TOP_*_REASON, answered by gitTopRefusal().
   "git_top_unavailable",
   "git_top_unknown",
@@ -776,6 +779,10 @@ const NOT_EXPLAINED_HERE = {
   not_configured: "push notifications",
   // A Trash item that is gone answers 404; the Trash dialog explains it.
   not_found: "404",
+  // The terminal create path's refusal of a folder the root helper could not
+  // enter as the person: the New terminal toast shows the answer's own
+  // sentence (planRefusalNotice, refusalServerWords). Checked below.
+  terminal_folder_unavailable: "server sentence",
 };
 
 test("every refusal reason the server sends has a sentence (or a stated exception)", () => {
@@ -822,6 +829,25 @@ test("every refusal reason the server sends has a sentence (or a stated exceptio
     expect({ reason, explained: Boolean(out?.text) }).toEqual({ reason, explained: true });
   }
   expect(reasons.size).toBeGreaterThan(60);
+});
+
+test("New terminal shows the server's sentence for a folder the root helper could not enter", () => {
+  const text = readFileSync(join(BACKEND, "services", "broker-client.ts"), "utf8");
+  const m = text.match(/BROKER_START_FOLDER_MESSAGE =\s*"([^"]+)"/);
+  expect(m).not.toBeNull();
+  expect(m[1]).toMatch(/^[A-Z].+\.$/);
+  const plan = planRefusalNotice({
+    title: "Couldn't open a terminal",
+    status: 403,
+    payload: {
+      error: "Terminal folder unavailable",
+      reason: "terminal_folder_unavailable",
+      message: m[1],
+    },
+    scope: "terminal-create",
+  });
+  expect(plan.body).toContain(m[1]);
+  expect(plan.kind).toBe("error");
 });
 
 test("the Git panel's top-folder refusals carry a server sentence", () => {

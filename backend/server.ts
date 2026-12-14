@@ -284,7 +284,9 @@ import {
   untrustedLinkRootDoctorChecks,
   noNewPrivilegesDoctorCheck,
   applyOnboardingRemediation,
+  OnboardingApplyRefusedError,
   redactDoctorPaths,
+  type SettingsWriteOutcome,
 } from "./onboarding-doctor";
 import {
   unixWallDoctorChecks,
@@ -529,6 +531,9 @@ import {
   BROKER_LINK_UNTRUSTED_MESSAGE,
   BROKER_LINK_UNTRUSTED_REASON,
   brokerRefusedUntrustedLink,
+  BROKER_START_FOLDER_MESSAGE,
+  BROKER_START_FOLDER_REASON,
+  BrokerStartFolderRefusedError,
   enforceBrokerHandshake,
   hashReleaseBrokerFiles,
   resolveBrokerPath,
@@ -3022,9 +3027,9 @@ async function attachRecordedBrokeredSession(
   }
 
   // Isolation plan slice I10 (round 2): the pane's folder is the person's
-  // claim. It is where their own attach client starts (the root helper enters
-  // it only as that person) and what the list shows; the terminal's folder
-  // stays the recorded one.
+  // claim. It is what the list shows; the terminal's folder stays the recorded
+  // one. The brokered backend does not send it to the root helper: its attach
+  // client and every other tmux call run from / (BROKERED_TMUX_CLIENT_CWD).
   const claimedCwd = isUsableReportedCwd(cwd) ? cwd : undefined;
   const restoredTerminal = await createManagedTerminal({
     id: recordedSession.id,
@@ -3747,11 +3752,19 @@ function foundationGateJson(error: {
 // owner/admin actors and audit every attempt (allow and deny), mirroring
 // requireFoundationCapability's trust model (legacy bypass + edge-trusted
 // tunnel mode keep single-tenant installs working unchanged).
+//
+// A caller who may not use Setup gets its deny row here. A caller who may
+// gets `decided`: the attempt's one audit row is written from the final
+// decision made inside the settings-write lock (round 5): allow when it was
+// written, deny with the refusal's reason when it was refused.
 async function requireOnboardingAdmin(
   c: any,
   action: "onboarding.apply" | "onboarding.remediate",
   data: Record<string, unknown> = {},
-): Promise<{ ok: true } | { ok: false; status: 401 | 403; body: any }> {
+): Promise<
+  | { ok: true; decided: (outcome: SettingsWriteOutcome) => void }
+  | { ok: false; status: 401 | 403; body: any }
+> {
   const resourceId =
     (data.remediationId as string | undefined) ||
     (data.profile as string | undefined) ||
@@ -3801,16 +3814,36 @@ async function requireOnboardingAdmin(
       ? personId
       : actor.id;
   if (decision.allow) {
-    writeAuditEvent(state.db, {
-      actorUserId: auditActorId,
-      action,
-      resourceType: "onboarding",
-      resourceId,
-      decision: "allow",
-      reason: decision.reason,
-      data,
-    });
-    return { ok: true };
+    let recorded = false;
+    return {
+      ok: true,
+      decided: (outcome) => {
+        if (recorded) return;
+        recorded = true;
+        writeAuditEvent(
+          state.db,
+          outcome.allow
+            ? {
+                actorUserId: auditActorId,
+                action,
+                resourceType: "onboarding",
+                resourceId,
+                decision: "allow",
+                reason: decision.reason,
+                data,
+              }
+            : {
+                actorUserId: auditActorId,
+                action,
+                resourceType: "onboarding",
+                resourceId,
+                decision: "deny",
+                reason: outcome.reason,
+                data: { ...data, access: decision.reason },
+              },
+        );
+      },
+    };
   }
 
   writeAuditEvent(state.db, {
@@ -10304,13 +10337,22 @@ async function createOwnedTerminal({
     }
   }
   let resolvedCwd = cwd || process.env.HOME || "/";
-  try {
-    const pathStat = await fs.stat(resolvedCwd);
-    if (!pathStat.isDirectory()) {
+  // A brokered (isolated) terminal keeps the folder the create path resolved
+  // against the person's granted folders: the server never looks into a
+  // person's folder itself. Its home is private, so the service account's
+  // stat of a folder below it fails, and this fallback used to start the
+  // person's terminal in the SERVICE account's home (or fail with a 500 when
+  // the person may not enter that home). The root helper enters the folder as
+  // the person and refuses one the person cannot enter.
+  if (!exec) {
+    try {
+      const pathStat = await fs.stat(resolvedCwd);
+      if (!pathStat.isDirectory()) {
+        resolvedCwd = process.env.HOME || "/";
+      }
+    } catch {
       resolvedCwd = process.env.HOME || "/";
     }
-  } catch {
-    resolvedCwd = process.env.HOME || "/";
   }
 
   const id = crypto.randomUUID();
@@ -12578,8 +12620,33 @@ export function createWebApp(
     });
   });
 
+  // What a settings write from Setup gets besides its audit row (round 6):
+  // the tmux fact, asked as start-up asks it, used only by a write that
+  // turns the tmux backend on while this server has it off.
+  const settingsWriteControl = (decided: (outcome: SettingsWriteOutcome) => void) => ({
+    onDecision: decided,
+    gatherTmuxFacts: () =>
+      gatherTmuxFacts({
+        env: sanitizeTerminalEnv(process.env),
+        socketPath: TMUX_SOCKET_PATH,
+      }),
+  });
+
   app.post("/api/onboarding/apply", async (c) => {
     const body = await readJsonObjectBody(c.req);
+    // ALLOWED_FILE_ROOTS is never taken from the request (production
+    // findings, round 2): the folders DeckTerm may use are set on the server.
+    const applyOptions = {
+      profile: body.profile,
+      publicOrigin: body.publicOrigin,
+      cfAccessTeamName: body.cfAccessTeamName,
+      cfAccessAud: body.cfAccessAud,
+    };
+    // Apply never lowers who checks a person's sign-in: such a request is
+    // refused (409, one sentence, a deny audit row) and nothing is written.
+    // See signInCheckRank in onboarding-doctor.ts. Reading, checking and
+    // writing happen under one lock, and the one audit row is written from
+    // the decision made there (gate.decided).
     const gate = await requireOnboardingAdmin(c, "onboarding.apply", {
       profile: body.profile,
       publicOrigin: body.publicOrigin,
@@ -12587,15 +12654,16 @@ export function createWebApp(
     if (!gate.ok) {
       return c.json(gate.body, gate.status as never);
     }
-    return c.json(
-      await applyOnboardingProfile({
-        profile: body.profile,
-        publicOrigin: body.publicOrigin,
-        allowedFileRoots: body.allowedFileRoots,
-        cfAccessTeamName: body.cfAccessTeamName,
-        cfAccessAud: body.cfAccessAud,
-      }),
-    );
+    try {
+      return c.json(
+        await applyOnboardingProfile(applyOptions, settingsWriteControl(gate.decided)),
+      );
+    } catch (err) {
+      if (err instanceof OnboardingApplyRefusedError) {
+        return c.json({ error: err.message, reason: err.reason }, err.status);
+      }
+      throw err;
+    }
   });
 
   app.post("/api/onboarding/remediate", async (c) => {
@@ -12604,6 +12672,16 @@ export function createWebApp(
     if (!remediationId) {
       return c.json({ error: "remediationId is required" }, 400);
     }
+    const remediateOptions = {
+      profile: body.profile,
+      publicOrigin: body.publicOrigin,
+      cfAccessTeamName: body.cfAccessTeamName,
+      cfAccessAud: body.cfAccessAud,
+    };
+    // Ruling 5: a fix obeys the same two checks as Apply (never lower who
+    // checks sign-ins, never write settings start-up would refuse), through
+    // the same function (settingsWriteRefusal in onboarding-doctor.ts), under
+    // the same lock, with its one audit row written from the decision.
     const gate = await requireOnboardingAdmin(c, "onboarding.remediate", {
       remediationId,
       profile: body.profile,
@@ -12612,13 +12690,20 @@ export function createWebApp(
     if (!gate.ok) {
       return c.json(gate.body, gate.status as never);
     }
-    const result = await applyOnboardingRemediation(remediationId, {
-      profile: body.profile,
-      publicOrigin: body.publicOrigin,
-      cfAccessTeamName: body.cfAccessTeamName,
-      cfAccessAud: body.cfAccessAud,
-    });
-    return c.json(result);
+    try {
+      return c.json(
+        await applyOnboardingRemediation(
+          remediationId,
+          remediateOptions,
+          settingsWriteControl(gate.decided),
+        ),
+      );
+    } catch (err) {
+      if (err instanceof OnboardingApplyRefusedError) {
+        return c.json({ error: err.message, reason: err.reason }, err.status);
+      }
+      throw err;
+    }
   });
 
   function taskErrorResponse(c: any, err: unknown) {
@@ -13824,6 +13909,20 @@ export function createWebApp(
           ...requireCwd,
           data: { cwd: resolvedCwd, atSpawn: true },
         }));
+      }
+      // Under isolation the root helper refused the folder as the person: it
+      // no longer exists or their account cannot enter it. Nothing started
+      // and nothing was registered. One sentence, as for cwd_link_untrusted
+      // on the file, git and search routes; no folder, no account.
+      if (err instanceof BrokerStartFolderRefusedError) {
+        return fail(c.json(
+          {
+            error: "Terminal folder unavailable",
+            reason: BROKER_START_FOLDER_REASON,
+            message: BROKER_START_FOLDER_MESSAGE,
+          },
+          403,
+        ));
       }
       throw err;
     }

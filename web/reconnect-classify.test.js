@@ -795,3 +795,98 @@ test("app.js shows the chip's words on the tile and leaves the reconnect logic a
   const socket = app.slice(app.indexOf("class ReconnectingWebSocket {"), app.indexOf("  async classifyReconnect() {"));
   expect(socket).not.toContain("reconnectChip");
 });
+
+
+// --- Look polish B: the reconnect overlay names only true seconds, and draws
+// the Offline shape instead of an emoji ------------------------------------
+import { reconnectSecondsLeft } from "./reconnect-classify";
+
+test("reconnectSecondsLeft counts a longer wait down in whole seconds and names none for a short one", () => {
+  // The restart's half-second tries and the first one-second wait: no number.
+  expect(reconnectSecondsLeft({ delayMs: 0 })).toBe(0);
+  expect(reconnectSecondsLeft({ delayMs: 500 })).toBe(0);
+  expect(reconnectSecondsLeft({ delayMs: 1000 })).toBe(0);
+  expect(reconnectSecondsLeft({})).toBe(0);
+  // A four-second wait, asked once a second (a timer may fire a little early or late).
+  expect([0, 995, 1000, 2010, 2990, 3950, 4000, 5000].map((elapsedMs) => reconnectSecondsLeft({ delayMs: 4000, elapsedMs }))).toEqual([4, 3, 3, 2, 1, 0, 0, 0]);
+  expect(reconnectSecondsLeft({ delayMs: 2000 })).toBe(2);
+  expect(reconnectSecondsLeft({ delayMs: 30000, elapsedMs: 29000 })).toBe(1);
+});
+
+function loadOverlayPage() {
+  const el = () => ({ textContent: "", dataset: {}, innerHTML: "", onclick: null });
+  const parts = { ".overlay-icon": el(), ".overlay-message": el(), ".overlay-actions": el() };
+  const classes = new Set(["hidden"]);
+  const overlay = {
+    querySelector: (selector) => parts[selector],
+    classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c) },
+  };
+  const clock = { now: 0 };
+  const timers = new Map();
+  let nextTimer = 1;
+  const fakeSetInterval = (fn, ms) => {
+    const id = nextTimer++;
+    timers.set(id, { fn, ms });
+    return id;
+  };
+  const fakeClearInterval = (id) => timers.delete(id);
+  const fakeWindow = { ReconnectClassify: ReconnectClassifyModule };
+  const body = "return ({\n" + appMethodSource("updateOverlay") + "\n});";
+  const page = new Function("window", "setInterval", "clearInterval", "Date", body)(
+    fakeWindow,
+    fakeSetInterval,
+    fakeClearInterval,
+    { now: () => clock.now },
+  );
+  const terminal = { overlay };
+  page.terminals = new Map([["t", terminal]]);
+  // Moves the clock on by one second and runs the countdown timer.
+  const tick = () => {
+    clock.now += 1000;
+    for (const { fn } of [...timers.values()]) fn();
+  };
+  return { page, parts, classes, timers, tick, terminal };
+}
+
+test("app.js: the reconnect overlay draws the Offline shape, and its seconds count down or are not named", () => {
+  const { page, parts, classes, timers, tick } = loadOverlayPage();
+  // A server restart: quick half-second tries, attempt 1 of 10.
+  page.updateOverlay("t", "reconnecting", { attempt: 1, maxRetries: 10, delay: 500, restarting: true });
+  expect(classes.has("hidden")).toBe(false);
+  expect(parts[".overlay-icon"].textContent).toBe("");
+  expect(parts[".overlay-icon"].dataset.mark).toBe("offline");
+  expect(parts[".overlay-message"].textContent).toBe("Reconnecting... (attempt 1/10)");
+  expect(timers.size).toBe(0);
+  // The first one-second wait names no number either.
+  page.updateOverlay("t", "reconnecting", { attempt: 1, maxRetries: 10, delay: 1000 });
+  expect(parts[".overlay-message"].textContent).toBe("Reconnecting... (attempt 1/10)");
+  // A four-second wait counts down once a second and then names the attempt only.
+  page.updateOverlay("t", "reconnecting", { attempt: 3, maxRetries: 10, delay: 4000 });
+  const seen = [parts[".overlay-message"].textContent];
+  for (let i = 0; i < 5; i++) {
+    tick();
+    seen.push(parts[".overlay-message"].textContent);
+  }
+  expect(seen).toEqual([
+    "Reconnecting... (attempt 3/10, next try in 4s)",
+    "Reconnecting... (attempt 3/10, next try in 3s)",
+    "Reconnecting... (attempt 3/10, next try in 2s)",
+    "Reconnecting... (attempt 3/10, next try in 1s)",
+    "Reconnecting... (attempt 3/10)",
+    "Reconnecting... (attempt 3/10)",
+  ]);
+  expect(timers.size).toBe(0);
+});
+
+test("app.js: waiting for the person to reconnect shows the Offline shape too; other overlays keep their icons", () => {
+  const { page, parts, classes } = loadOverlayPage();
+  page.updateOverlay("t", "reconnect_prompt");
+  expect(parts[".overlay-icon"].dataset.mark).toBe("offline");
+  expect(parts[".overlay-icon"].textContent).toBe("");
+  page.updateOverlay("t", "taken_over", {});
+  expect(parts[".overlay-icon"].dataset.mark).toBeUndefined();
+  expect(parts[".overlay-icon"].textContent).toBe("📱");
+  expect(parts[".overlay-message"].textContent).toBe("Session resumed on another device");
+  page.updateOverlay("t", "connected");
+  expect(classes.has("hidden")).toBe(true);
+});

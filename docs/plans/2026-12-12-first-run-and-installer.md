@@ -666,3 +666,33 @@ Slices 1-5 are independent of 6-14 except that 3 needs 2's `tokenExpiresAt`, 5 b
   type, apart from the installer's own layout). Proven by a test, no change needed: DeckTerm's own check prints no
   file content and no resolved path for malformed files under a linked folder. Checks: `install.test.ts` 90,
   `install-exec.test.ts` 88.
+- **Guided mode, 13 December 2026.** `bash scripts/install.sh --guide` asks the questions itself, for a first-time
+  administrator who does not know which options are theirs: how people reach DeckTerm (a team behind Cloudflare
+  Access, one person through a Cloudflare Tunnel, or a company with Microsoft Entra ID behind its own reverse proxy),
+  the public address, what that way needs (never a secret: for Entra the paths of the key and certificate, with the
+  paths of install guide 8.3 as defaults), per-user isolation for the two team ways, the daily backup (default yes),
+  and whether to keep the default port, state folder and allowed folders. At most nine questions (Entra), four for a
+  tunnel. It then prints the same install as one command and the installer's plan, and asks "Install now? [y/N]".
+  The guide holds no rule of its own: after each answer the argument list so far goes through `parseArgs`,
+  `gatherFacts` and `planInstall`; a refusal that names the question's option, or that only this answer brings in,
+  is shown and the question asked again (three times at most); a refusal of a default it kept (the state folder is
+  not empty) asks that question by itself; a key problem found once all four Entra values are known goes back to the
+  key question. After the yes it calls `runInstaller` with that argument list, the same code path as the command.
+  `--guide` stands alone (with any other argument, `--sudo` included, one line and exit 2), so the dialogue never
+  leads to a root command; when the root step is needed the guide prints the plan and "After the root step, run
+  this again:" with the command. An end of input (no terminal, a closed pipe) ends the guide with one line and nothing
+  changed; an answer with a control character (an arrow key, a paste) is asked again; a pasted PEM key is read to its end, kept nowhere and the guide stops. A run with no arguments prints one
+  line pointing to the guide first, then what it printed before; `--help` names the guide first. Stdin is read by a
+  small line reader, because Bun's own line reading gave a last line without a newline again on every later call.
+  `scripts/check-release-metadata.ts` now also fails when a release download line of the install guide or
+  `README.md` names another version than `package.json`; section 1 of the guide starts with a "Which way in?"
+  table and copyable lines that download release 1.0.0-rc.2 in the home folder, check it with `sha256sum -c` (and
+  `gh attestation verify` with `upgrade.sh`'s options), unpack it and start the guide. Checks:
+  `scripts/install-guide.test.ts` 20 cases with the installer's stand-ins (19 failed before the change, one is the
+  guard that flag-driven runs print exactly the plan); among them, for each of the three ways the output after the
+  yes equals a flag-driven run of the printed command byte for byte, with the same settings file and install record,
+  and a "no" or an end of input at any question leaves the box unchanged with no command run but the reading calls.
+  `check-release-metadata.test.ts` 19 (6 new, 4 failed before). A side-by-side run of the previous `install.ts`
+  and this one over 24 flag-driven runs (the three ways installed, at the root step, with `--sudo`, installed
+  twice; refusals; uninstall and purge; adopt; as root) gave identical output, exit codes, files and tool calls; only
+  a run with no arguments, `--help` and a usage error differ, by the new first line and the usage text.

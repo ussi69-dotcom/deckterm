@@ -1115,3 +1115,131 @@ describe("installer slice 15, fix round 1: --public-origin", () => {
     expect(settingsOf(planInstall(facts(), flags({ publicOrigin: "https://deck.acme.test:8443" }))).TRUSTED_ORIGINS).toBe("https://deck.acme.test:8443");
   });
 });
+
+
+// Guided install, round 3 (a stranger's notes N5 and N7): the Bun refusal
+// names what Bun's own install script needs, and the root step with per-user
+// isolation shows how to make the root-owned copy of the release, as the
+// install guide's section 7 does.
+describe("round 3: the stranger's notes in the plan", () => {
+  test("N5: the Bun refusal says that Bun's install script needs unzip", () => {
+    const lines = refusals(planInstall(facts({ bun: { path: HOME + "/.bun/bin/bun", version: null } }), flags()));
+    expect(lines.some((r) => r.includes("Bun's install script needs unzip: sudo apt-get install -y unzip"))).toBe(true);
+  });
+
+  test("N7: with isolation the root step prints the commands that make the root-owned copy, before the sudo line", () => {
+    // Round 4: a published release (it has the VERSION file of the release archive).
+    const published = facts({ releaseId: "1.0.0-rc.9", publishedRelease: true });
+    const plan = planInstall(published, flags({ isolation: true }));
+    if (plan.status !== "root-step-needed") throw new Error("expected the root step");
+    const lines = formatPlan(plan, published);
+    const base = "https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.9/";
+    const copy = [
+      "  sudo install -d -o root -g root -m 0755 /usr/local/src/deckterm",
+      "  cd /usr/local/src/deckterm",
+      "  sudo curl -fLO " + base + "deckterm-1.0.0-rc.9.tar.gz",
+      "  sudo curl -fLO " + base + "SHA256SUMS",
+      "  sudo sha256sum -c SHA256SUMS",
+      "  sudo tar -xzf deckterm-1.0.0-rc.9.tar.gz --strip-components=1",
+    ];
+    const first = lines.indexOf(copy[0]!);
+    expect(first).toBeGreaterThan(lines.findIndex((l) => l.includes(ISOLATION_ROOT_COPY)));
+    expect(lines.slice(first, first + copy.length)).toEqual(copy);
+    expect(first + copy.length).toBeLessThan(lines.indexOf("  sudo bash /usr/local/src/deckterm/scripts/install-root.sh --user svc --isolation"));
+    // Without isolation nothing of this is printed.
+    expect(formatPlan(planInstall(facts({ linger: false }), flags()), facts({ linger: false })).join("\n")).not.toContain("/usr/local/src/deckterm");
+  });
+
+  test("N7: the commands agree with the install guide's section 7, for this release's version", () => {
+    const version = String(JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")).version);
+    const guide = readFileSync(join(repoRoot, "docs", "install-dedicated-server.md"), "utf8");
+    const section = guide.slice(guide.indexOf("## 7. Per-user isolation"), guide.indexOf("### Before the first colleague"));
+    for (const line of H1.rootOwnedCopyCommands(version, true)) expect([line, section.includes(line)]).toEqual([line, true]);
+  });
+
+  test("N7: the release address is the one scripts/upgrade.sh downloads from", () => {
+    const upgrade = readFileSync(join(repoRoot, "scripts", "upgrade.sh"), "utf8");
+    expect(upgrade).toContain('readonly release_repo="' + H1.RELEASE_REPOSITORY + '"');
+  });
+});
+
+
+// Round 4: a release that is not a published one gets no download lines.
+describe("round 4: the copy commands from a checkout", () => {
+  test("R2: from a checkout (no VERSION file, an id with a commit in it) the root step prints no download lines: the folder, one sentence, the check and the unpack", () => {
+    for (const f of [facts(), facts({ publishedRelease: false })]) {
+      const plan = planInstall(f, flags({ isolation: true }));
+      if (plan.status !== "root-step-needed") throw new Error("expected the root step");
+      const lines = formatPlan(plan, f);
+      const text = lines.join("\n");
+      expect(text).not.toContain("curl -fLO");
+      expect(text).not.toContain("releases/download");
+      expect(text).not.toContain("without internet access");
+      const first = lines.indexOf("  sudo install -d -o root -g root -m 0755 /usr/local/src/deckterm");
+      expect(first).toBeGreaterThan(-1);
+      expect(lines[first - 1]).toBe(H1.CHECKOUT_COPY_SENTENCE);
+      expect(lines.slice(first, first + 4)).toEqual([
+        "  sudo install -d -o root -g root -m 0755 /usr/local/src/deckterm",
+        "  cd /usr/local/src/deckterm",
+        "  sudo sha256sum -c SHA256SUMS",
+        "  sudo tar -xzf deckterm-<version>.tar.gz --strip-components=1",
+      ]);
+      expect(first + 4).toBeLessThan(lines.indexOf("  sudo bash /usr/local/src/deckterm/scripts/install-root.sh --user svc --isolation"));
+    }
+    expect(H1.CHECKOUT_COPY_SENTENCE).toContain("is not a published one");
+    expect(H1.CHECKOUT_COPY_SENTENCE).toContain("SHA256SUMS");
+  });
+
+  test("R2: a published release keeps the two downloads, with its version", () => {
+    expect(H1.rootOwnedCopyCommands("1.0.0-rc.9", true).filter((line) => line.startsWith("sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.9/"))).toHaveLength(2);
+    expect(H1.rootOwnedCopyCommands("1.0.0-rc.9", false).some((line) => line.includes("curl"))).toBe(false);
+    expect(H1.rootOwnedCopyCommands(null, true).some((line) => line.includes("curl"))).toBe(false);
+  });
+});
+
+
+// Round 5: the second walk's notes N2 (--sudo in a guided run) and N4 (the
+// isolation root step said where to make the copy twice).
+describe("round 5: the root step's wording", () => {
+  const prose = (lines: string[]) => lines.filter((l) => !l.startsWith("  "));
+
+  test("N2: a guided plan points --sudo at the printed command; a plan for typed options keeps its sentence", () => {
+    const f = facts({ linger: false });
+    const plan = planInstall(f, flags());
+    if (plan.status !== "root-step-needed") throw new Error("expected the root step");
+    const typed = formatPlan(plan, f);
+    const guided = formatPlan(plan, f, true);
+    expect(typed).toContain("Or, only where this account is already trusted with root, run this installer again with --sudo: it then runs these two lines itself, after showing them.");
+    expect(guided).toContain(H1.GUIDE_SUDO_HINT);
+    expect(guided.join("\n")).not.toContain("run this installer again with --sudo");
+    expect(guided.filter((l) => l !== H1.GUIDE_SUDO_HINT)).toEqual(typed.filter((l) => !l.startsWith("Or, only where")));
+  });
+
+  test("N2: with isolation the guided plan does not mention --sudo; the plan for typed options says it cannot run the step", () => {
+    const f = facts({ releaseId: "1.0.0-rc.9", publishedRelease: true });
+    const plan = planInstall(f, flags({ isolation: true }));
+    if (plan.status !== "root-step-needed") throw new Error("expected the root step");
+    expect(formatPlan(plan, f, true).filter((l) => l.includes("--sudo"))).toEqual([]);
+    expect(formatPlan(plan, f).some((l) => l.includes("--sudo cannot run this one"))).toBe(true);
+  });
+
+  test("N4: with isolation the root step says once why and where the copy is made, then the commands, then the line that runs it", () => {
+    for (const f of [facts({ releaseId: "1.0.0-rc.9", publishedRelease: true }), facts()]) {
+      const plan = planInstall(f, flags({ isolation: true }));
+      if (plan.status !== "root-step-needed") throw new Error("expected the root step");
+      for (const lines of [formatPlan(plan, f), formatPlan(plan, f, true)]) {
+        const text = lines.join("\n");
+        // One statement names the folder; the commands and the run line follow.
+        expect(prose(lines).filter((l) => l.includes("/usr/local/src/deckterm"))).toHaveLength(1);
+        expect(text).not.toContain("To make that copy");
+        const statement = lines.findIndex((l) => l.includes(ISOLATION_ROOT_COPY));
+        const first = lines.indexOf("  sudo install -d -o root -g root -m 0755 /usr/local/src/deckterm");
+        const run = lines.indexOf("  sudo bash /usr/local/src/deckterm/scripts/install-root.sh --user svc --isolation");
+        expect(statement).toBeGreaterThan(-1);
+        expect(first).toBeGreaterThan(statement);
+        expect(first).toBeLessThanOrEqual(statement + 2);
+        expect(run).toBeGreaterThan(first);
+      }
+    }
+  });
+});

@@ -77,7 +77,7 @@ const FAKE_ROLLBACK = [
   "if [[ $# -eq 1 ]]; then target=\"$RELEASES_DIR/$1\"; else target=$(readlink -f \"$PREVIOUS_LINK\"); fi",
   "ln -sfnT \"$target\" \"$CURRENT_LINK\"",
   "ln -sfnT \"$old\" \"$PREVIOUS_LINK\"",
-  "echo \"Verified: production rolled back to release $(basename \"$target\").\"",
+  "echo \"Verified: DeckTerm is back on release $(basename \"$target\").\"",
 ].join("\n");
 
 // What the incoming release's own scripts would do if anything ran them.

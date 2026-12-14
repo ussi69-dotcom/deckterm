@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { checkReleaseMetadata } from "./check-release-metadata";
@@ -150,4 +150,124 @@ test("strict: the command takes --tag and exits 1 with one line per problem", as
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+
+// Release download lines (guided install, 13 December 2026): the install guide
+// and the README show how to download one named release. Every version named in
+// such a line (a line that names deckterm-<version>.tar.gz or
+// /releases/download/v<version>/; a command continued with a backslash counts as
+// one line) must be package.json's version, so a release commit that forgets the
+// snippet fails the same check as a missing changelog heading.
+
+const GUIDE = "docs/install-dedicated-server.md";
+const okHeadings = changelog("## [Unreleased]", "## [1.0.0-rc.2] - 2026-12-13");
+const downloadDoc = (version: string, tagVersion = version) =>
+  [
+    "# Install",
+    "",
+    "~~~bash",
+    "cd ~",
+    "curl -fLO https://github.com/example/deckterm/releases/download/v" + version + "/deckterm-" + version + ".tar.gz",
+    "curl -fLO https://github.com/example/deckterm/releases/download/v" + version + "/SHA256SUMS",
+    "sha256sum -c SHA256SUMS",
+    "gh attestation verify deckterm-" + version + ".tar.gz --repo example/deckterm \\",
+    "  --signer-workflow example/deckterm/.github/workflows/release.yml \\",
+    "  --source-ref refs/tags/v" + tagVersion + " --deny-self-hosted-runners",
+    "tar -xzf deckterm-" + version + ".tar.gz && cd deckterm-" + version,
+    "~~~",
+  ].join("\n");
+
+test("download lines: the install guide's lines with package.json's version pass", () => {
+  expect(checkReleaseMetadata(pkg("1.0.0-rc.2"), okHeadings, { documents: { [GUIDE]: downloadDoc("1.0.0-rc.2") } })).toEqual([]);
+});
+
+test("download lines: an archive or download address with another version fails, one line per version and line", () => {
+  const stale = downloadDoc("1.0.0-rc.1");
+  expect(checkReleaseMetadata(pkg("1.0.0-rc.2"), okHeadings, { documents: { [GUIDE]: stale } })).toEqual([
+    GUIDE + ", line 5: a release download line names version 1.0.0-rc.1, but package.json says 1.0.0-rc.2; update the line",
+    GUIDE + ", line 6: a release download line names version 1.0.0-rc.1, but package.json says 1.0.0-rc.2; update the line",
+    GUIDE + ", line 8: a release download line names version 1.0.0-rc.1, but package.json says 1.0.0-rc.2; update the line",
+    GUIDE + ", line 11: a release download line names version 1.0.0-rc.1, but package.json says 1.0.0-rc.2; update the line",
+  ]);
+});
+
+test("download lines: a command continued with a backslash is one line, so a stale tag on a later line fails", () => {
+  expect(checkReleaseMetadata(pkg("1.0.0-rc.2"), okHeadings, { documents: { "README.md": downloadDoc("1.0.0-rc.2", "1.0.0-rc.1") } })).toEqual([
+    "README.md, line 8: a release download line names version 1.0.0-rc.1, but package.json says 1.0.0-rc.2; update the line",
+  ]);
+});
+
+test("download lines: a placeholder, a file with no download line, a missing file and versions in other lines pass", () => {
+  const text = [
+    "It downloads deckterm-<version>.tar.gz and SHA256SUMS.",
+    "bash upgrade.sh --archive <folder>/deckterm-<version>.tar.gz --sums <folder>/SHA256SUMS",
+    "Bun 1.3.5 at the time of writing; DeckTerm 0.9.0 was older.",
+  ].join("\n");
+  expect(checkReleaseMetadata(pkg("1.0.0-rc.2"), okHeadings, { documents: { [GUIDE]: text, "README.md": "# DeckTerm\n", "OTHER.md": null } })).toEqual([]);
+});
+
+test("download lines: strict mode for a tag checks them too", () => {
+  expect(
+    checkReleaseMetadata(pkg("1.0.0-rc.2"), okHeadings, { tag: "v1.0.0-rc.2", documents: { [GUIDE]: downloadDoc("1.0.0-rc.1") } }),
+  ).toHaveLength(4);
+  expect(checkReleaseMetadata(pkg("1.0.0-rc.2"), okHeadings, { tag: "v1.0.0-rc.2", documents: { [GUIDE]: downloadDoc("1.0.0-rc.2") } })).toEqual([]);
+});
+
+test("download lines: the command reads the install guide and README.md of the folder, and a folder without them passes", async () => {
+  const script = resolve(import.meta.dir, "check-release-metadata.ts");
+  const dir = mkdtempSync(join(tmpdir(), "release-metadata-docs-"));
+  try {
+    writeFileSync(join(dir, "package.json"), pkg("1.0.0-rc.2"));
+    writeFileSync(join(dir, "CHANGELOG.md"), okHeadings);
+    const run = async (...args: string[]) => {
+      const child = Bun.spawn([process.execPath, script, dir, ...args], { stdout: "pipe", stderr: "pipe" });
+      const [err, code] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+      return { err, code };
+    };
+    expect(await run()).toEqual({ err: "", code: 0 });
+    mkdirSync(join(dir, "docs"));
+    writeFileSync(join(dir, GUIDE), downloadDoc("1.0.0-rc.1"));
+    let result = await run();
+    expect(result.code).toBe(1);
+    expect(result.err.trim().split("\n")).toHaveLength(4);
+    expect(result.err).toContain(GUIDE + ", line 5: ");
+    expect((await run("--tag", "v1.0.0-rc.2")).code).toBe(1);
+    writeFileSync(join(dir, GUIDE), downloadDoc("1.0.0-rc.2"));
+    writeFileSync(join(dir, "README.md"), "curl -fLO https://github.com/example/deckterm/releases/download/v1.0.0-rc.1/SHA256SUMS\n");
+    result = await run();
+    expect(result.code).toBe(1);
+    expect(result.err.trim()).toBe("README.md, line 1: a release download line names version 1.0.0-rc.1, but package.json says 1.0.0-rc.2; update the line");
+    writeFileSync(join(dir, "README.md"), "# DeckTerm\n");
+    expect(await run()).toEqual({ err: "", code: 0 });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+// Round 2 of the review: a continued line is read as the shell reads it (the
+// backslash and the line break go, nothing takes their place), and the archive
+// name counts only as a name of its own, not inside another one.
+
+test("download lines: a version split across a backslash break is seen, and the next line's own spaces stay", () => {
+  const split = "curl -fLO https://github.com/example/deckterm/releases/download/v1.2.3/deckterm-1.2.\\\n4.tar.gz\n";
+  expect(checkReleaseMetadata(pkg("1.2.3"), changelog("## [1.2.3]"), { documents: { README: split } })).toEqual([
+    "README, line 1: a release download line names version 1.2.4, but package.json says 1.2.3; update the line",
+  ]);
+  const indented = "gh attestation verify deckterm-1.2.3.tar.gz \\\n  --source-ref refs/tags/v1.2.4\n";
+  expect(checkReleaseMetadata(pkg("1.2.3"), changelog("## [1.2.3]"), { documents: { README: indented } })).toHaveLength(1);
+  // Two backslashes are one escaped backslash: the line ends there.
+  const escaped = "curl -fLO https://github.com/example/deckterm/releases/download/v1.2.3/deckterm-1.2.3.tar.gz \\\\\n--source-ref refs/tags/v1.2.4\n";
+  expect(checkReleaseMetadata(pkg("1.2.3"), changelog("## [1.2.3]"), { documents: { README: escaped } })).toEqual([]);
+});
+
+test("download lines: the archive name counts only on its own, not inside another name", () => {
+  const check = (line: string) => checkReleaseMetadata(pkg("1.2.3"), changelog("## [1.2.3]"), { documents: { README: line + "\n" } });
+  expect(check("curl -O https://example.org/mydeckterm-9.0.0.tar.gz")).toEqual([]);
+  expect(check("curl -O https://example.org/my_deckterm-9.0.0.tar.gz")).toEqual([]);
+  expect(check("curl -O https://example.org/x-deckterm-9.0.0.tar.gz")).toEqual([]);
+  expect(check("curl -O https://example.org/deckterm-9.0.0.tar.gz")).toHaveLength(1);
+  expect(check("tar -xzf  deckterm-9.0.0.tar.gz")).toHaveLength(1);
+  expect(check("deckterm-9.0.0.tar.gz is the archive")).toHaveLength(1);
 });

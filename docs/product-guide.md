@@ -69,6 +69,11 @@ The current product is shaped by four influences:
 - Download files as bounded streams; uploads are limited to 25 MiB (2 MiB in brokered mode)
 - With per-user isolation (brokered mode) every file operation runs as the person's own Unix account; a granted folder reached through a symbolic link (a folder in a home under a linked `/home`) works once the root helper of the running release is installed and only root or the person could have placed the link (otherwise the request is refused with a sentence that says to grant the folder by its real path), and a link inside a granted folder is never followed
 
+Trash needs a private `.deckterm-trash` directory in each allowed root. It is deliberately
+owned `0700`: two different mapped Unix users sharing one writable root cannot share that
+Trash, so the later user receives an unavailable error and the source remains unchanged.
+DeckTerm never falls back to permanent deletion in that case.
+
 ### 5. Clipboard workflow
 
 - OSC52 clipboard ingestion from terminal tools
@@ -96,14 +101,51 @@ This is intended as a terminal-adjacent helper, not a full graphical git client.
 
 ### 7. Agent-aware workspace state
 
-DeckTerm can distinguish general running commands from supported agent CLIs:
+Every session carries one state, shown as a shape on its tab and in the Agents panel:
+working, needs you, done or error. A plain running command shows as running.
 
-- generic `Running`
-- `Codex`
-- `Codex Responding`
-- equivalent `Claude` labels when detected
+- Codex reports its own state through the terminal (an invisible status code); DeckTerm
+  reads that report first.
+- Claude Code's state is read from its screen with recorded rules; the same rules are
+  the fallback for Codex. A screen that says the agent is blocked always wins.
+- When an agent asks a question, the phone shows a "needs you" card with the question
+  and one button per answer. A button checks that the question is still on screen
+  before it sends its key.
 
-The state model is driven by shell integration markers plus agent output heuristics.
+#### Agent tool telemetry (opt-in)
+
+Each terminal can carry a small, display-only ring buffer (last 50) of recent
+agent tool activity, shown in the workspace tab's tooltip alongside the
+existing agent/running/port/worktree signals — for example `Bash · ls -la`.
+This is opt-in: nothing is captured unless you wire up the emitter script as
+a Claude Code hook.
+
+Add a `PreToolUse` hook in your Claude Code `settings.json` that pipes the
+hook payload into `scripts/deckterm-agent-hook.sh`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/deckterm/scripts/deckterm-agent-hook.sh"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The script writes a terminal OSC marker (`\033]9;9;deckterm;tool;...\007`)
+to `/dev/tty` and always exits 0, so it never blocks the tool call. It only
+works when the session is attached to a controlling terminal — that means
+the **tmux terminal backend** (`TMUX_BACKEND=1`, the deployed default). The
+raw backend has no controlling tty, so the marker is silently dropped there.
 
 ### 8. Completion alerts
 

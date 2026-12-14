@@ -72,10 +72,87 @@
     return trimmed ? { token: trimmed } : {};
   }
 
+  // ── Which publishing profile the Setup panel asks about ──────────────
+  //
+  // The list "Publishing profile" always holds one of its options, so its
+  // value cannot tell "the person picked this" from "nobody touched the
+  // list". Reading it sent the list's FIRST profile with every check of a
+  // freshly opened panel, and a server set up correctly for another profile
+  // read as "needs changes" (production finding, 13 December 2026). So only
+  // a profile the person picked since the panel opened is sent. With none,
+  // the check names no profile and the server checks against the profile it
+  // runs (backend/onboarding-doctor.ts), and that report's profile then
+  // shows in the list.
+
+  const profileOrNull = (value) =>
+    typeof value === "string" && value.trim() ? value.trim() : null;
+
+  /**
+   * @param {{ pickedProfile?: string|null, runningProfile?: string|null }} state
+   *   pickedProfile: what the person chose in the list since the panel
+   *   opened (null: nothing). runningProfile: the profile of the last report
+   *   made without a pick, which is the profile the server runs (null: no
+   *   such report yet).
+   * @returns {{ doctor: string|null, apply: string|null }}
+   *   doctor: the profile to name in the check, or null to name none.
+   *   apply: the profile "Apply safe settings" writes, or null when there is
+   *   nothing to write yet (no pick and no check). Apply must never be sent
+   *   without a profile: the server reads a missing one as "local".
+   */
+  function planSetupProfileRequest(state = {}) {
+    const picked = profileOrNull(state.pickedProfile);
+    const running = profileOrNull(state.runningProfile);
+    return { doctor: picked, apply: picked || running };
+  }
+
+  /**
+   * The profile state after a report arrived.
+   * @param {{ report: object|null, pickedProfile?: string|null, runningProfile?: string|null }} input
+   *   pickedProfile: the pick the request was made with (null: none).
+   * @returns {{ report: object|null, reportPicked: boolean, runningProfile: string|null }}
+   */
+  function setupProfileStateAfterReport(input = {}) {
+    const report = input.report || null;
+    const picked = profileOrNull(input.pickedProfile);
+    const previous = profileOrNull(input.runningProfile);
+    return {
+      report,
+      reportPicked: Boolean(picked),
+      runningProfile: picked
+        ? previous
+        : profileOrNull(report?.wizard?.profile) || previous,
+    };
+  }
+
+  /**
+   * The profile state when the Setup panel is opened again: the earlier pick
+   * is forgotten, and a report made for a picked profile is dropped, so the
+   * panel starts from the profile the server runs. A report made for the
+   * running profile is kept.
+   * @param {{ report?: object|null, reportPicked?: boolean }} state
+   * @returns {{ pickedProfile: null, report: object|null, reportPicked: false, runningProfile: string|null, listValue: string }}
+   *   listValue: what the list shows ("" = its first entry, "the profile this
+   *   server runs", until a check names it).
+   */
+  function setupProfileStateOnOpen(state = {}) {
+    const report = state.reportPicked ? null : state.report || null;
+    const running = profileOrNull(report?.wizard?.profile);
+    return {
+      pickedProfile: null,
+      report,
+      reportPicked: false,
+      runningProfile: running,
+      listValue: running || "",
+    };
+  }
+
   const SetupBootstrap = {
     planBootstrapAction,
     buildBootstrapRequest,
     formatTokenExpiry,
+    planSetupProfileRequest,
+    setupProfileStateAfterReport,
+    setupProfileStateOnOpen,
   };
 
   if (typeof window !== "undefined") {
@@ -88,5 +165,8 @@
     exports.planBootstrapAction = planBootstrapAction;
     exports.buildBootstrapRequest = buildBootstrapRequest;
     exports.formatTokenExpiry = formatTokenExpiry;
+    exports.planSetupProfileRequest = planSetupProfileRequest;
+    exports.setupProfileStateAfterReport = setupProfileStateAfterReport;
+    exports.setupProfileStateOnOpen = setupProfileStateOnOpen;
   }
 })();

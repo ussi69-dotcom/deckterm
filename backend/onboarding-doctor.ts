@@ -33,6 +33,7 @@ import {
   tmuxClipboardMessage,
   tmuxSplitMessage,
   tmuxVersionVerdict,
+  type TmuxFacts,
 } from "./tmux-version";
 import {
   NO_NEW_PRIVILEGES_ISOLATION,
@@ -46,6 +47,7 @@ import {
   validateOidcConfig,
 } from "./services/oidc-config";
 import { isTrustedTeamDeclared } from "./services/team-guard";
+import { resolveTmuxSessionNamespace } from "./tmux-session-names";
 
 // The settings file is read and written only through backend/env-file.ts
 // (systemd's rules, as data). Kept as an export for existing importers.
@@ -233,8 +235,9 @@ export type CompanySignInDoctorContext = Readonly<{
   freshRead: boolean;
 }>;
 
+// No allowedFileRoots: Apply never writes ALLOWED_FILE_ROOTS (production
+// findings, round 2); the folders DeckTerm may use are set on the server.
 type ApplyOnboardingOptions = RunDoctorOptions & {
-  allowedFileRoots?: string;
   publicOrigin?: string;
   cfAccessTeamName?: string;
   cfAccessAud?: string;
@@ -434,11 +437,65 @@ async function readEnvConfig({
   envFile: string;
   env: NodeJS.ProcessEnv;
 }): Promise<DoctorConfig> {
-  const { envFileExists, values: envValues } = await readSettingsValues({
-    envFile,
-    env,
-  });
+  const { envFileExists, values } = await readSettingsValues({ envFile, env });
+  return configFromSettings({ envFile, envFileExists, envValues: values });
+}
 
+/**
+ * The settings a write of the settings file starts from (round 5): the
+ * file's values over the process environment, as readSettingsValues reads
+ * them, except that only a file that does not exist counts as no file. Any
+ * other read or parse error refuses the write (settings_unreadable): a write
+ * built on a file read as empty would rank, check and rewrite settings that
+ * are not the server's. The doctor's reading for display stays forgiving.
+ */
+async function readSettingsForWrite({
+  envFile,
+  env,
+}: {
+  envFile: string;
+  env: NodeJS.ProcessEnv;
+}): Promise<{ envFileExists: boolean; values: Record<string, string | undefined> }> {
+  const values: Record<string, string | undefined> = Object.assign(
+    Object.create(null),
+    env,
+  );
+  const unreadable = (why: string | undefined) =>
+    new OnboardingApplyRefusedError(SETTINGS_UNREADABLE, settingsUnreadableMessage(envFile, why));
+  const code = (err: unknown) => (err as NodeJS.ErrnoException)?.code;
+  // Round 6: only a regular file (also through a link) is read. A named pipe
+  // or a device would make the read wait for ever while it holds the lock
+  // every later Setup write waits for.
+  try {
+    if (!(await stat(envFile)).isFile()) throw unreadable("not a regular file");
+  } catch (err) {
+    if (err instanceof OnboardingApplyRefusedError) throw err;
+    if (code(err) === "ENOENT") return { envFileExists: false, values };
+    throw unreadable(code(err));
+  }
+  let content: string;
+  try {
+    content = await readFile(envFile, "utf8");
+  } catch (err) {
+    if (code(err) === "ENOENT") return { envFileExists: false, values };
+    throw unreadable(code(err));
+  }
+  try {
+    return { envFileExists: true, values: Object.assign(values, parseEnvFile(content).values) };
+  } catch (err) {
+    throw unreadable(code(err));
+  }
+}
+
+function configFromSettings({
+  envFile,
+  envFileExists,
+  envValues,
+}: {
+  envFile: string;
+  envFileExists: boolean;
+  envValues: Record<string, string | undefined>;
+}): DoctorConfig {
   // A value that spans lines is never shown (it may hold what an unclosed
   // quote swallowed); settingsChecks reports the setting and its line.
   const value = (key: string, fallback = "") => {
@@ -1056,17 +1113,17 @@ function getAllowedRoots(config: DoctorConfig, env: NodeJS.ProcessEnv) {
 
 function buildApplyEnvUpdates({
   config,
-  env,
+  settings,
   profile,
   options,
 }: {
   config: DoctorConfig;
-  env: NodeJS.ProcessEnv;
+  /** The settings file's values over the running environment. */
+  settings: Record<string, string | undefined>;
   profile: DoctorProfile;
   options: ApplyOnboardingOptions;
 }) {
   const publicOrigin = normalizePublicOrigin(options.publicOrigin);
-  const allowedFileRoots = String(options.allowedFileRoots || "").trim();
   // The nginx + company sign-in profile writes what the nginx profile writes.
   // It never writes a DECKTERM_OIDC_* setting: those come from the company's
   // administrator and are set by hand (buildManualSteps says so).
@@ -1082,9 +1139,20 @@ function buildApplyEnvUpdates({
           : config.host || "127.0.0.1",
     DECKTERM_PUBLISH_MODE: mode,
     TMUX_BACKEND: "1",
-    TMUX_SESSION_NAMESPACE: "deckterm",
-    ALLOWED_FILE_ROOTS: allowedFileRoots || getAllowedRoots(config, env),
   };
+
+  // The tmux namespace names the socket of the running sessions: a new one
+  // would hide them after the restart. An existing value (in the settings
+  // file or the running environment) is never rewritten; with none, the
+  // namespace the server derives today (p<PORT>) is written, so nothing moves.
+  // Round 6: a key that is there at all, also a blank one, is kept.
+  if (settings.TMUX_SESSION_NAMESPACE === undefined) {
+    updates.TMUX_SESSION_NAMESPACE = resolveTmuxSessionNamespace({
+      port: config.port,
+    });
+  }
+  // ALLOWED_FILE_ROOTS is never written here: an existing value stays, and
+  // with none the server's own default applies.
 
   if (mode !== "local" && publicOrigin) {
     updates.TRUSTED_ORIGINS = publicOrigin;
@@ -1330,7 +1398,12 @@ function buildWizardRemediations({
       id: "enable-tmux",
       title: "Enable persistent tmux sessions",
       detail: "Dedicated installs should survive browser and service restarts.",
-      env: { TMUX_BACKEND: "1", TMUX_SESSION_NAMESPACE: "deckterm" },
+      // The namespace the server derives today, as Apply writes it; a key
+      // already there is never rewritten (planOnboardingRemediation).
+      env: {
+        TMUX_BACKEND: "1",
+        TMUX_SESSION_NAMESPACE: resolveTmuxSessionNamespace({ port: config.port }),
+      },
       commands: ["sudo apt-get install -y tmux"],
     });
   }
@@ -1830,15 +1903,325 @@ export function redactDoctorPaths(
   return redacted;
 }
 
+// ── Apply never lowers who checks a person's sign-in ──────────────────────
+//
+// Production findings, round 2 (owner's ruling, 13 December 2026, with its
+// amendment). A rank for who checks a person's sign-in, by what a set of
+// settings ENFORCES (not by the profile's name):
+//   2  DeckTerm checks it itself: Cloudflare Access's signed token
+//      (CF_ACCESS_REQUIRED=1, in any publish mode: the Access middleware is
+//      installed whenever it is on) or company sign-in when it is required
+//      (DECKTERM_OIDC_REQUIRED set and not "0");
+//   1  DeckTerm trusts what the Cloudflare edge in front of it says
+//      (DECKTERM_PUBLISH_MODE=cloudflare-tunnel: the e-mail header, else one
+//      default person; foundation-actors.ts isEdgeProtectedTunnelMode). Round
+//      4 (ruling 6): tunnel mode ranks 1 even with CF_ACCESS_REQUIRED=1,
+//      because it skips per-person grants and opens Setup to everyone who is
+//      signed in (signInCheckRank below);
+//   0  nobody: any other mode with neither check on (local, direct, nginx,
+//      or cloudflare-access with CF_ACCESS_REQUIRED=0). DeckTerm then trusts
+//      no header at all; only the development stand-in person exists, and
+//      outside development start-up refuses such settings.
+// The baseline is the HIGHER of what the running process enforces now (its
+// own environment) and what the settings file would enforce at the next
+// start (the file over that environment, as the doctor reads it). The asked
+// side is ranked by what the file would enforce AFTER the write. A lower
+// asked rank is refused before anything is written. There is no
+// confirmation: a mistaken or hijacked click must not switch the check off
+// at the next deploy, and a person who really wants that has a shell on the
+// server.
+//
+// Ruling 4 (amendment): Apply also refuses settings that DeckTerm's own
+// start-up check (validateStartupConfig) would refuse, naming what is
+// missing, so a click can never leave a server that does not start.
+
+export type SignInCheckRank = 0 | 1 | 2;
+
+type SettingsValues = Record<string, string | undefined>;
+
+/** True when DeckTerm checks the sign-in itself (Access token or company sign-in). */
+function deckTermChecksSignIn(values: SettingsValues): boolean {
+  return values.CF_ACCESS_REQUIRED === "1" || oidcSignInRequested(values);
+}
+
+/**
+ * The rank of what a set of settings enforces for sign-in AND for
+ * per-person rights (see above). Ruling 6 (round 4): in the
+ * cloudflare-tunnel publish mode everyone who gets in is treated alike,
+ * whatever CF_ACCESS_REQUIRED says: no per-person grant is asked for
+ * (requireFoundationCapability in server.ts), Setup is open to every
+ * signed-in person (setup-access.ts), and every path is shown to them. So
+ * tunnel mode ranks at most 1.
+ */
+export function signInCheckRank(values: SettingsValues): SignInCheckRank {
+  if (values.DECKTERM_PUBLISH_MODE === "cloudflare-tunnel") return 1;
+  if (deckTermChecksSignIn(values)) return 2;
+  return 0;
+}
+
+/** The profile a set of settings names, as the doctor shows it. */
+function profileOfValues(values: SettingsValues): DoctorProfile {
+  const mode = normalizePublishMode(values.DECKTERM_PUBLISH_MODE);
+  return oidcSignInRequested(values) && mode === "nginx" ? "nginx-oidc" : mode;
+}
+
+export const SIGN_IN_CHECK_LOWERED = "sign_in_check_lowered";
+/** Ruling 6: the sign-in is still checked, but per-person rights would go. */
+export const RIGHTS_CHECK_LOWERED = "rights_check_lowered";
+export const STARTUP_CHECK_FAILED = "startup_check_failed";
+/** Round 5: the settings file exists but could not be read or parsed. */
+export const SETTINGS_UNREADABLE = "settings_unreadable";
+
+type SettingsWriteRefusalReason =
+  | typeof SIGN_IN_CHECK_LOWERED
+  | typeof RIGHTS_CHECK_LOWERED
+  | typeof STARTUP_CHECK_FAILED
+  | typeof SETTINGS_UNREADABLE;
+
+/** Apply refused: nothing was written. */
+export class OnboardingApplyRefusedError extends Error {
+  readonly reason: SettingsWriteRefusalReason;
+  readonly status = 409;
+
+  constructor(reason: SettingsWriteRefusalReason, message: string) {
+    super(message);
+    this.name = "OnboardingApplyRefusedError";
+    this.reason = reason;
+  }
+}
+
+/** What a refused write was asked for, in the words of its sentence. */
+type SettingsWriteSubject = {
+  /** "the profile \"…\"" or "the fix \"…\"". */
+  name: string;
+  /** What it would do to sign-ins, completing "which … less strictly". */
+  effect: string;
+};
+
+function profileSubject(profile: DoctorProfile): SettingsWriteSubject {
+  return { name: `the profile "${getProfileLabel(profile)}"`, effect: "checks sign-ins" };
+}
+
+function remediationSubject(title: string): SettingsWriteSubject {
+  return { name: `the fix "${title}"`, effect: "would leave sign-ins checked" };
+}
+
+/**
+ * Which side the higher rank came from (round 5): the running process, or
+ * the settings file (what the next start will enforce). A tie names the
+ * running process.
+ */
+type SettingsWriteBaseline = "running" | "settings_file";
+
+export function signInCheckLoweredMessage(
+  subject: SettingsWriteSubject,
+  baselineProfile: DoctorProfile,
+  baseline: SettingsWriteBaseline = "running",
+): string {
+  const than =
+    baseline === "settings_file"
+      ? "than this server's settings file asks for"
+      : "than this server does now";
+  return `Not applied: you asked for ${subject.name}, which ${subject.effect} less strictly ${than} (profile "${getProfileLabel(baselineProfile)}"); DeckTerm does not lower its own sign-in check from the page, so if you want that, change the publish mode in the settings file on the server and restart DeckTerm.`;
+}
+
+/** Ruling 6: the write keeps DeckTerm's own sign-in check but drops per-person rights. */
+export function rightsCheckLoweredMessage(
+  subject: SettingsWriteSubject,
+  baselineProfile: DoctorProfile,
+  baseline: SettingsWriteBaseline = "running",
+): string {
+  const unlike =
+    baseline === "settings_file" ? "unlike this server's settings file" : "unlike this server now";
+  return `Not applied: you asked for ${subject.name}, which would give everyone who signs in the same rights, without per-person grants, ${unlike} (profile "${getProfileLabel(baselineProfile)}"); DeckTerm does not lower its own checks from the page, so if you want that, change the publish mode in the settings file on the server and restart DeckTerm.`;
+}
+
+/** Round 5: the file exists but could not be read; nothing is written. */
+export function settingsUnreadableMessage(envFile: string, why: string | undefined): string {
+  return `Not applied: DeckTerm could not read its settings file ${envFile}${why ? ` (${why})` : ""}, so it wrote nothing; make the file readable for the user DeckTerm runs as, then try again.`;
+}
+
+export function startupCheckFailedMessage(
+  subject: SettingsWriteSubject,
+  problems: readonly StartupProblem[],
+): string {
+  const what = problems.map((p) => `${p.key}: ${p.problem}`).join(" ");
+  return `Not applied: with ${subject.name} DeckTerm would refuse to start, so nothing was written. ${what}`;
+}
+
+/**
+ * Ruling 5: the ONE check in front of every write of the settings file that
+ * a request from the page can cause (Apply and every Setup fix). It returns
+ * the refusal (nothing may be written) or null:
+ * - ruling 1: the rank of what the file would enforce after the write must
+ *   not be lower than the higher of what the running process enforces (its
+ *   own environment) and what the file enforces now (the file over that
+ *   environment, the next start);
+ * - ruling 4: DeckTerm's own start-up check must accept the settings after
+ *   the write.
+ * planCheckAndWrite runs it and writes; nothing else in this file writes
+ * the settings file.
+ */
+export function settingsWriteRefusal({
+  env,
+  settings,
+  updates,
+  subject,
+  tmux = null,
+}: {
+  env: NodeJS.ProcessEnv;
+  settings: SettingsValues;
+  updates: Record<string, string>;
+  subject: SettingsWriteSubject;
+  /** Round 6: what asking tmux found, gathered only for a write that turns
+   *  the tmux backend on while the running server has it off. */
+  tmux?: TmuxFacts | null;
+}): OnboardingApplyRefusedError | null {
+  const running = Object.assign(Object.create(null), env) as SettingsValues;
+  const after = Object.assign(Object.create(null), settings, updates) as SettingsValues;
+  const side: SettingsWriteBaseline =
+    signInCheckRank(running) >= signInCheckRank(settings) ? "running" : "settings_file";
+  const baseline = side === "running" ? running : settings;
+  if (signInCheckRank(after) < signInCheckRank(baseline)) {
+    // Sign-in still checked by DeckTerm after the write: what is lost is the
+    // per-person rights (tunnel mode, ruling 6), and the sentence says so.
+    // The sentence names the side the higher rank came from (round 5).
+    return deckTermChecksSignIn(after) &&
+      after.DECKTERM_PUBLISH_MODE === "cloudflare-tunnel"
+      ? new OnboardingApplyRefusedError(
+          RIGHTS_CHECK_LOWERED,
+          rightsCheckLoweredMessage(subject, profileOfValues(baseline), side),
+        )
+      : new OnboardingApplyRefusedError(
+          SIGN_IN_CHECK_LOWERED,
+          signInCheckLoweredMessage(subject, profileOfValues(baseline), side),
+        );
+  }
+  const port = Number.parseInt(after.PORT || "", 10);
+  const errors = validateStartupConfig(after, {
+    host: after.HOST || "127.0.0.1",
+    port: Number.isFinite(port) ? port : 0,
+    tmux,
+  }).filter((problem) => problem.level === "error");
+  return errors.length
+    ? new OnboardingApplyRefusedError(
+        STARTUP_CHECK_FAILED,
+        startupCheckFailedMessage(subject, errors),
+      )
+    : null;
+}
+
+
+/**
+ * The final decision on one attempt to write the settings file, made inside
+ * the lock (round 5): allowed (written, or nothing to write), refused (the
+ * refusal's reason), or failed with an error (apply_failed). The routes write
+ * the attempt's one audit row from it.
+ */
+export type SettingsWriteOutcome =
+  | { allow: true }
+  | { allow: false; reason: SettingsWriteRefusalReason | typeof SETTINGS_WRITE_FAILED };
+
+/** The audit reason of an attempt that failed with an error (never sent to the page). */
+export const SETTINGS_WRITE_FAILED = "apply_failed";
+
+export type SettingsWriteControl = {
+  /** Called once, inside the lock, with the attempt's final decision; for
+   *  an allowed attempt before the file is written (round 6). If it throws,
+   *  nothing is written. */
+  onDecision?: (outcome: SettingsWriteOutcome) => void;
+  /** Round 6: asks tmux (start-up's gatherTmuxFacts). Called inside the
+   *  lock only for a write that turns the tmux backend on while the running
+   *  server has it off. */
+  gatherTmuxFacts?: () => Promise<TmuxFacts | null>;
+};
+
+/** A write turns the tmux backend on while the running server has it off. */
+function turnsTmuxOn(check: Parameters<typeof settingsWriteRefusal>[0]): boolean {
+  const after = { ...check.settings, ...check.updates };
+  return after.TMUX_BACKEND === "1" && check.env.TMUX_BACKEND !== "1";
+}
+
+/** For tests only: called inside the locked section right after the settings were read. */
+export const settingsWriteTestHooks: {
+  afterSettingsRead?: () => Promise<void> | void;
+} = {};
+
+// Round 5, findings 1 and 2: one lock (a promise chain: one server process
+// writes this file) around the whole of "read the settings, build the
+// changes, check, write" of Apply and of every Setup fix, so no write is
+// built on settings another write is changing.
+let settingsWriteQueue: Promise<unknown> = Promise.resolve();
+
+function underSettingsWriteLock<T>(work: () => Promise<T>): Promise<T> {
+  const run = settingsWriteQueue.then(work);
+  settingsWriteQueue = run.catch(() => undefined);
+  return run;
+}
+
+/**
+ * Reads, builds, checks and writes under the lock, and reports the final
+ * decision (control.onDecision) before the lock is let go: a refusal before
+ * it throws, an allowed attempt before the file is written. A plan with no
+ * check writes nothing and is allowed (an unknown Setup fix).
+ */
+function planCheckAndWrite<P extends { envFile: string; check: Parameters<typeof settingsWriteRefusal>[0] | null }>(
+  plan: () => Promise<P>,
+  control: SettingsWriteControl,
+): Promise<P> {
+  return underSettingsWriteLock(async () => {
+    let planned: P;
+    let refusal: OnboardingApplyRefusedError | null = null;
+    try {
+      planned = await plan();
+      const check = planned.check;
+      if (check) {
+        const tmux =
+          control.gatherTmuxFacts && turnsTmuxOn(check) ? await control.gatherTmuxFacts() : null;
+        refusal = settingsWriteRefusal({ ...check, tmux });
+      }
+    } catch (err) {
+      control.onDecision?.(
+        err instanceof OnboardingApplyRefusedError
+          ? { allow: false, reason: err.reason }
+          : { allow: false, reason: SETTINGS_WRITE_FAILED },
+      );
+      throw err;
+    }
+    if (refusal) {
+      control.onDecision?.({ allow: false, reason: refusal.reason });
+      throw refusal;
+    }
+    // Round 6: the allow row first, then the file. A row that cannot be
+    // written stops the attempt with the file untouched; a file write that
+    // fails after it stays that allow row with an error answer.
+    control.onDecision?.({ allow: true });
+    if (planned.check) await writeEnvFileUpdates(planned.envFile, planned.check.updates);
+    return planned;
+  });
+}
+
+/** What Apply would write; reads the settings strictly (readSettingsForWrite). */
+async function planOnboardingApply(options: ApplyOnboardingOptions) {
+  const context = await resolveDoctorContext(options);
+  const { env, envFile } = context;
+  const profile = normalizeProfile(options.profile);
+  const { envFileExists, values: settings } = await readSettingsForWrite({ envFile, env });
+  await settingsWriteTestHooks.afterSettingsRead?.();
+  const config = configFromSettings({ envFile, envFileExists, envValues: settings });
+  const updates = buildApplyEnvUpdates({ config, settings, profile, options });
+  const check = { env, settings, updates, subject: profileSubject(profile) };
+  return { ...context, profile, updates, check };
+}
+
 export async function applyOnboardingProfile(
   options: ApplyOnboardingOptions = {},
+  control: SettingsWriteControl = {},
 ): Promise<OnboardingApplyResult> {
-  const { cwd, env, envFile } = await resolveDoctorContext(options);
-  const profile = normalizeProfile(options.profile);
-  const config = await readEnvConfig({ envFile, env });
-  const updates = buildApplyEnvUpdates({ config, env, profile, options });
-
-  await writeEnvFileUpdates(envFile, updates);
+  const { cwd, env, envFile, profile, updates } = await planCheckAndWrite(
+    () => planOnboardingApply(options),
+    control,
+  );
 
   return {
     profile,
@@ -1855,26 +2238,22 @@ export async function applyOnboardingProfile(
   };
 }
 
-export async function applyOnboardingRemediation(
+/** What a Setup fix would write (check null: no such fix); reads the settings strictly. */
+async function planOnboardingRemediation(
   remediationId: string,
-  options: ApplyOnboardingOptions = {},
-): Promise<{
-  success: boolean;
-  applied: string[];
-  report?: OnboardingDoctorResult;
-}> {
-  const { cwd, env, envFile } = await resolveDoctorContext(options);
-
-  const config = await readEnvConfig({ envFile, env });
+  options: ApplyOnboardingOptions,
+) {
+  const context = await resolveDoctorContext(options);
+  const { env, envFile } = context;
+  const { envFileExists, values: settings } = await readSettingsForWrite({ envFile, env });
+  await settingsWriteTestHooks.afterSettingsRead?.();
+  const config = configFromSettings({ envFile, envFileExists, envValues: settings });
   const profile = options.profile
     ? normalizeProfile(options.profile)
     : detectedProfile(config);
   const remediations = buildWizardRemediations({ config, env, profile });
   const found = remediations.find((r) => r.id === remediationId);
-
-  if (!found) {
-    return { success: false, applied: [] };
-  }
+  if (!found) return { ...context, profile, check: null };
 
   const updates: Record<string, string> = { ...found.env };
 
@@ -1889,8 +2268,30 @@ export async function applyOnboardingRemediation(
   } else if (remediationId === "trusted-origins" && options.publicOrigin) {
     updates.TRUSTED_ORIGINS = String(options.publicOrigin).trim();
   }
+  // Round 6: a tmux namespace the settings file or the running environment
+  // has (also a blank one) is never rewritten: it names the running sessions.
+  if (settings.TMUX_SESSION_NAMESPACE !== undefined) delete updates.TMUX_SESSION_NAMESPACE;
 
-  await writeEnvFileUpdates(envFile, updates);
+  const check = { env, settings, updates, subject: remediationSubject(found.title) };
+  return { ...context, profile, check };
+}
+
+export async function applyOnboardingRemediation(
+  remediationId: string,
+  options: ApplyOnboardingOptions = {},
+  control: SettingsWriteControl = {},
+): Promise<{
+  success: boolean;
+  applied: string[];
+  report?: OnboardingDoctorResult;
+}> {
+  const { cwd, env, envFile, profile, check } = await planCheckAndWrite(
+    () => planOnboardingRemediation(remediationId, options),
+    control,
+  );
+  if (!check) {
+    return { success: false, applied: [] };
+  }
 
   const report = await runOnboardingDoctor({
     ...options,
@@ -1902,7 +2303,7 @@ export async function applyOnboardingRemediation(
 
   return {
     success: true,
-    applied: Object.keys(updates),
+    applied: Object.keys(check.updates),
     report,
   };
 }

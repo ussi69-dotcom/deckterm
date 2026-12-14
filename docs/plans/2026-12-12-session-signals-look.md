@@ -922,6 +922,41 @@ The owner's four approved parts map onto this order: colours and type are slices
   (`agentActivityWord`, pinned in `web/terminal-colors.test.js`). New unit cases: `web/tab-badge-fit.test.js` (8,
   registered in `test:unit`), `web/agent-overview.test.js` (9) and `web/styles-cascade.test.js` (2).
 
+- **Polish B, 13 December 2026.** Four faults that the first recordings for the public front page showed. **A "Needs
+  your input" notice that outlived its reason.** The toast "api: Needs your input" (the session's name first) ran its
+  full seven seconds even after the question was answered, so it read as if the agent still waited. Now such a toast
+  goes as soon as its session stops waiting, whoever answered and on whatever device: `web/app.js` remembers each one
+  it shows (`maybeToastAttention`), and after every refresh of the session list, and whenever the "needs you" card
+  appears, `syncNeedsInputToasts` asks `planNeedsInputToast` in `web/task-signals.js`. The agent's status from the
+  server decides: a session seen waiting ("blocked") that no longer waits loses its toast; a notice that came before
+  the question was on the screen waits for it; with no status known the toast runs its time as before. And the session
+  in view whose card shows gets no such toast at all (`shouldToastAttention`, `cardShown`), and a toast raised a
+  moment before its card appears goes when the card does: the card is the signal there. A session not in view still
+  gets its toast, other notices are unchanged, and sounds and push are not touched. **The reconnect overlay.** It
+  showed an emoji (two arrows in a square, drawn by whatever emoji font the machine has) and, during a server restart,
+  "next try in 1s" that never changed (the tries come every half second, and the first wait of every outage is one
+  second). Now the overlay draws the look's Offline shape, the dashed ring in `--offline` that a reconnecting tab
+  shows (`.overlay-icon[data-mark="offline"]`, 40 px in the emoji's 48 px line, still: no loop, so nothing to add to
+  the reduced-motion section); "waiting for you to reconnect" shows the same ring. The seconds are named only while
+  true: `reconnectSecondsLeft` in `web/reconnect-classify.js` counts a wait longer than a second down in whole seconds
+  and names none for a shorter one or once the try is under way, so the words read "Reconnecting... (attempt 1/10)"
+  during a restart and "Reconnecting... (attempt 3/10, next try in 4s)", then 3, 2, 1, in a longer outage. The words,
+  the attempt count and the other overlays (failed, ended, taken over, locked) are unchanged. **Changed text in a
+  diff.** In the Inline diff the editor library drew a 2 px line under every changed character, which read like a
+  link; the side-by-side diff had the same lines (pink on the left, green on the right). Our stylesheet now gives
+  changed text a tint behind it, as every other diff on the page shows a change: added `--done`, removed `--error`,
+  both at 20 percent. The library's rules come after our sheet, so each of ours carries one class more
+  (`.cm-editor.cm-merge-b .cm-line .cm-changedText` and the like); `web/vendor/` is not touched. **The active tab's
+  name on a phone.** At 390 px the tab strip shows one tab at a time and gets what the top bar leaves: 102 px with a
+  two-count agents chip, 74 px with a three-count chip, so the active tab read "2 ap" or only "2". Now, in the
+  stylesheet only, a narrow strip drops the tab's decoration first (below 130 px the workspace colour dot and the
+  agent badge's dot go; the state shape in the tab's corner stays) and then its number (below 110 px); and a phone in
+  portrait (480 px and narrower) has 4 px instead of 8 px at the top bar's sides and between its groups, which gives
+  the strip 20 px. A tab then shows "2 api" with two or three sessions and "api" with five sessions in four states;
+  every tab follows the same rule, and the other tabs, out of view, show the same parts when the strip is scrolled.
+  Names wider than about 40 px (five or six letters) are still cut when the chip shows three counts. New unit cases:
+  `web/task-signals.test.js` (9), `web/reconnect-classify.test.js` (3) and `web/styles-cascade.test.js` (3).
+
 ## What needs the owner
 
 | Decision | Recommendation in the design | Blocks |

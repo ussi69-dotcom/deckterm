@@ -576,7 +576,7 @@ test("successful deploy isolates preflight, persists contracts, and rollback ver
     env,
   );
   expect(rolledBack.exitCode).toBe(0);
-  expect(rolledBack.stdout).toContain("rolled back to release old-release");
+  expect(rolledBack.stdout).toContain("Verified: DeckTerm is back on release old-release.");
   expect(readlinkSync(setup.currentLink)).toBe(setup.oldRelease);
 
   rmSync(newContract);

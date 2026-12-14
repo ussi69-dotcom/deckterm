@@ -62,6 +62,21 @@ function restartReconnectDelay({ tries, sinceMs }) {
   return tries === 0 ? 0 : RESTART_RECONNECT_DELAY_MS;
 }
 
+// Look polish B: the seconds the reconnect overlay names before the next
+// try, true at the moment they are shown. A wait longer than a second is
+// counted down in whole seconds (rounded up; the overlay asks again once a
+// second, and 0.1 s of slack keeps a timer that fires a little early from
+// naming the same second twice). A wait of a second or less (the first try,
+// and the half-second tries while the server restarts, which used to show a
+// "1s" that never changed) and a wait that is over (the try is under way)
+// give 0: formatReconnectAttempt then names the attempt without a number.
+function reconnectSecondsLeft({ delayMs, elapsedMs = 0 } = {}) {
+  const delay = Number(delayMs);
+  if (!Number.isFinite(delay) || delay <= 1000) return 0;
+  const elapsed = Math.max(0, Number(elapsedMs) || 0);
+  return Math.max(0, Math.ceil((delay - elapsed - 100) / 1000));
+}
+
 function formatReconnectAttempt({ attempt, maxRetries, secondsLeft }) {
   const base = `Reconnecting... (attempt ${attempt}/${maxRetries}`;
   if (Number.isFinite(secondsLeft) && secondsLeft > 0) {
@@ -285,6 +300,7 @@ const ReconnectClassify = {
   isServerRestartClose,
   nextReconnectChip,
   reconnectNowDecision,
+  reconnectSecondsLeft,
   refusalCheckUrl,
   refusedOverlayMessage,
   restartReconnectDelay,

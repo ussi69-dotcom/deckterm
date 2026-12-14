@@ -1,6 +1,7 @@
 import type { Subprocess } from "bun";
-import { chmod, mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { constants as fsConstants } from "node:fs";
+import { access, chmod, mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   isTmuxNoServerError,
   sanitizeTerminalEnv,
@@ -20,7 +21,11 @@ import {
   buildTmuxSessionName,
   getTmuxSessionPrefix,
 } from "../tmux-session-names";
-import { tmuxFormatLiteral, tmuxPipeCommandLiteral } from "../tmux-format";
+import {
+  tmuxArgumentLiteral,
+  tmuxFormatLiteral,
+  tmuxPipeCommandLiteral,
+} from "../tmux-format";
 import { runBoundedCommand, type BoundedCommandResult } from "./bounded-command";
 import {
   parseTmuxScrollState,
@@ -134,6 +139,131 @@ export async function resolveAttachSpawnCwd(
   return "/";
 }
 
+/**
+ * The working folder of every tmux client DeckTerm starts (unless a call
+ * names its own). A tmux server started by `new-session` keeps the folder of
+ * the client that started it for as long as it runs, and it outlives DeckTerm
+ * (KillMode=process). DeckTerm itself runs from a release folder that a later
+ * deploy removes, so a server started from there ended up in a removed
+ * folder, and tmux 3.8 then started every new pane there (see
+ * buildPaneStartCommand). "/" is never removed.
+ */
+export const TMUX_CLIENT_CWD = "/";
+
+/** The env program used to start the pane's first program in "/" (coreutils env -C). */
+export const PANE_ENV_PROGRAM = "/usr/bin/env";
+
+/** The POSIX shell that changes a new pane into its folder. */
+export const PANE_SH_PROGRAM = "/bin/sh";
+
+/**
+ * The script of the start wrapper (`sh -c <script> deckterm-start <folder>
+ * <command...>`). It does what tmux itself does when it can (spawn.c):
+ * it changes into the folder asked for; when that is not an absolute path or
+ * cannot be entered, into the home folder (only when that is an absolute
+ * path), then into "/". Each change is `cd -P` (the real folder, as
+ * chdir() does) with CDPATH empty for that one cd, so a CDPATH of the
+ * pane's environment never picks another folder; the command still gets the
+ * CDPATH it had. PWD is then the path that was asked for when that change
+ * worked (as tmux sets it), else the home folder or "/". OLDPWD is
+ * forgotten, and the shell replaces itself with the command, so the command
+ * is still the pane's own process. Every argument arrives as its own argv
+ * entry: no folder name or command is ever parsed by this shell.
+ */
+export const PANE_START_SCRIPT = [
+  'if case "$1" in /*) CDPATH= cd -P -- "$1" 2>/dev/null;; *) false;; esac; then PWD=$1',
+  'elif case "$HOME" in /*) CDPATH= cd -P -- "$HOME" 2>/dev/null;; *) false;; esac; then PWD=$HOME',
+  "else cd /; PWD=/",
+  "fi",
+  'export PWD; unset OLDPWD; shift; exec "$@"',
+].join("\n");
+
+/**
+ * The command a new pane runs, so that it never starts in the tmux server's
+ * own folder.
+ *
+ * tmux 3.8 changes into the folder given with `new-session -c` only when it
+ * can read its own working folder first (spawn.c reads it with getcwd() to
+ * change back afterwards, and skips the change when that fails); it then
+ * falls back to nothing, not even the home folder. A server that already
+ * runs in a removed folder (production's has since a deploy removed its
+ * release folder, and it must keep running: it holds the sessions) would
+ * start every new pane in that removed folder, whatever -c says. So the pane
+ * changes folder itself, in every case, through one small start wrapper
+ * (PANE_START_SCRIPT, run by /bin/sh): one mechanism for an argument list, a
+ * command line, a missing or relative folder, and any name a folder can
+ * have.
+ *
+ * - The wrapper is started through `env -C /` when this machine's env has
+ *   -C: the shell then starts in "/", which exists, instead of in the
+ *   removed folder, where dash and bash print "getcwd() failed" before they
+ *   run a single line. Without -C the wrapper still lands in the right
+ *   folder; the shell may print that one warning line first.
+ * - A command given as one string is a command line that tmux runs through
+ *   its default shell (`<default-shell> -c <line>`, spawn.c); it is handed to
+ *   that same shell the same way, so it keeps its meaning.
+ * - Without /bin/sh (`shAvailable` false) the command stays as it is.
+ */
+export function buildPaneStartCommand({
+  cwd,
+  command,
+  defaultShell,
+  envCanChangeFolder,
+  shAvailable,
+}: {
+  cwd: string;
+  command: string[];
+  /** The shell tmux would run a one-string command line with. */
+  defaultShell: string;
+  envCanChangeFolder: boolean;
+  shAvailable: boolean;
+}): string[] {
+  if (!shAvailable || command.length === 0) return command;
+  const program =
+    command.length === 1 ? [defaultShell, "-c", command[0]] : command;
+  return [
+    ...(envCanChangeFolder ? [PANE_ENV_PROGRAM, "-C", "/"] : []),
+    PANE_SH_PROGRAM,
+    "-c",
+    PANE_START_SCRIPT,
+    "deckterm-start",
+    cwd,
+    ...program,
+  ];
+}
+
+async function isExecutableFile(path: string): Promise<boolean> {
+  try {
+    await access(path, fsConstants.X_OK);
+    return (await stat(path)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** tmux's checkshell (tmux.c): an absolute path to an executable that is not tmux. */
+async function tmuxAcceptsShell(shell: string | undefined): Promise<boolean> {
+  if (!shell || !shell.startsWith("/")) return false;
+  if (basename(shell) === "tmux") return false;
+  return isExecutableFile(shell);
+}
+
+/** True when this machine's env can change folder (`env -C`, coreutils 8.28+). */
+async function envCanChangeFolder(): Promise<boolean> {
+  try {
+    // env -C needs a command: a second env, which prints the (empty) list.
+    const proc = Bun.spawn([PANE_ENV_PROGRAM, "-i", "-C", "/", PANE_ENV_PROGRAM], {
+      cwd: TMUX_CLIENT_CWD,
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    return (await proc.exited) === 0;
+  } catch {
+    return false;
+  }
+}
+
 export type TmuxTerminalBackendOptions = {
   namespace: string;
   socketPath: string;
@@ -233,6 +363,10 @@ export class TmuxTerminalBackend implements TerminalBackend {
   private readonly scrollCommandTimeoutMs: number;
   private readonly queryTimeoutMs: number;
   private socketDirectoryReady: Promise<void> | null = null;
+  // Asked once per process: whether env can change folder, and whether
+  // /bin/sh is there (buildPaneStartCommand).
+  private envChdirSupport: Promise<boolean> | null = null;
+  private shSupport: Promise<boolean> | null = null;
   // Gate in front of new-session: refuses to create a shell while the
   // server's environment has not been verified free of service secrets.
   private readonly runTmuxCommand: TmuxCommandRunner = async (args) => {
@@ -254,12 +388,16 @@ export class TmuxTerminalBackend implements TerminalBackend {
 
   constructor(options: TmuxTerminalBackendOptions) {
     this.namespace = options.namespace;
-    this.socketPath = options.socketPath;
-    this.pipeDir = options.pipeDir || "/tmp/deckterm-tmux-pipes";
+    // Absolute, because every tmux call now runs from / (TMUX_CLIENT_CWD):
+    // a relative path would be read against / instead of DeckTerm's folder.
+    this.socketPath = resolve(options.socketPath);
+    this.pipeDir = resolve(options.pipeDir || "/tmp/deckterm-tmux-pipes");
     this.shellCommandResolver = options.shellCommandResolver;
     this.baseEnv = options.env || process.env;
     this.requireExternalServer = options.requireExternalServer === true;
-    this.configFile = options.configFile;
+    this.configFile = options.configFile
+      ? resolve(options.configFile)
+      : undefined;
     this.scrollCommandTimeoutMs =
       options.scrollCommandTimeoutMs ?? SCROLL_TMUX_TIMEOUT_MS;
     this.queryTimeoutMs = options.queryTimeoutMs ?? TMUX_QUERY_TIMEOUT_MS;
@@ -322,6 +460,11 @@ export class TmuxTerminalBackend implements TerminalBackend {
       throw new Error("A pane command must be an argv of two or more strings");
     }
     const shellCommand = command ?? (await this.shellCommandResolver());
+    // A first word that starts with a dash would be read as an option (by
+    // tmux when the command is passed as it is, by the wrapper's exec).
+    if (typeof shellCommand[0] === "string" && shellCommand[0].startsWith("-")) {
+      throw new Error("A pane command cannot start with a dash: its first word must be the program to run");
+    }
     await this.assertExternalServerRunning();
     // Throws TmuxEnvironmentUnverifiedError (HTTP 503) when the server may
     // still hold service secrets; the next create tries again. Re-scrubs
@@ -330,6 +473,19 @@ export class TmuxTerminalBackend implements TerminalBackend {
     // servers, DECKTERM_OS_ISOLATION=1, off on dev and prod) has no such
     // gate; the broker builds each child environment from scratch.
     await this.environmentGuard.ensureVerified();
+    // The pane changes into its folder itself, so it never starts in the
+    // tmux server's own folder, even when that was removed
+    // (buildPaneStartCommand).
+    this.envChdirSupport ??= envCanChangeFolder();
+    this.shSupport ??= isExecutableFile(PANE_SH_PROGRAM);
+    const paneCommand = buildPaneStartCommand({
+      cwd,
+      command: shellCommand,
+      defaultShell:
+        shellCommand.length === 1 ? await this.paneDefaultShell() : PANE_SH_PROGRAM,
+      envCanChangeFolder: await this.envChdirSupport,
+      shAvailable: await this.shSupport,
+    });
     const createProc = await this.spawnTmux(
       [
         "new-session",
@@ -342,8 +498,10 @@ export class TmuxTerminalBackend implements TerminalBackend {
         String(rows),
         "-c",
         // tmux expands -c as a format: a folder name must arrive literally.
-        tmuxFormatLiteral(cwd),
-        ...shellCommand,
+        // Every argument from here on is data, and tmux reads one that ends
+        // in ";" as the end of its command: tmuxArgumentLiteral escapes it.
+        tmuxArgumentLiteral(tmuxFormatLiteral(cwd)),
+        ...paneCommand.map(tmuxArgumentLiteral),
       ],
       {
         // new-session is the call that may start the tmux server, and the
@@ -617,6 +775,8 @@ export class TmuxTerminalBackend implements TerminalBackend {
     const config = this.configFile ? ["-f", this.configFile] : [];
     return runBoundedCommand(["tmux", ...config, "-S", this.socketPath, ...args], {
       env: this.shellEnv,
+      // From / like every tmux client (TMUX_CLIENT_CWD).
+      cwd: TMUX_CLIENT_CWD,
       timeoutMs,
       signal,
       stderr,
@@ -968,13 +1128,39 @@ export class TmuxTerminalBackend implements TerminalBackend {
     return this.environmentGuard.isVerified;
   }
 
+  /**
+   * The shell tmux would run a one-string command line with: the running
+   * server's default-shell, or, when no server answers (this create starts
+   * one), what a new server would choose (tmux.c getshell: SHELL of the
+   * starting client, else /bin/sh), checked the way spawn.c checks it.
+   */
+  private async paneDefaultShell(): Promise<string> {
+    let shell: string | undefined;
+    try {
+      const res = await this.runBoundedTmux(
+        ["show-options", "-gqv", "default-shell"],
+        { timeoutMs: this.queryTimeoutMs },
+      );
+      if (res.code === 0) shell = res.stdout.trim() || undefined;
+    } catch {
+      // No answer: decide as a new server would.
+    }
+    if (shell === undefined) shell = this.shellEnv.SHELL;
+    return (await tmuxAcceptsShell(shell)) ? shell! : PANE_SH_PROGRAM;
+  }
+
   private async spawnTmux(args: string[], options?: any): Promise<Subprocess> {
     await this.ensureSocketDirectory();
     // Callers that pass no env still get the sanitized one: a tmux client
     // never needs the service secrets, and new-session (the only implicit
     // server start) must not hand them to the server.
-    const spawnOptions =
-      options && options.env ? options : { ...options, env: this.shellEnv };
+    // Callers that name no folder run from / (TMUX_CLIENT_CWD): a server that
+    // new-session starts keeps the folder of the client that started it.
+    const spawnOptions = {
+      ...options,
+      cwd: options?.cwd ?? TMUX_CLIENT_CWD,
+      env: options?.env ?? this.shellEnv,
+    };
     const config = this.configFile ? ["-f", this.configFile] : [];
     return Bun.spawn(
       ["tmux", ...config, "-S", this.socketPath, ...args],
@@ -1252,8 +1438,11 @@ export class TmuxTerminalBackend implements TerminalBackend {
           sessionName,
           // tmux expands the pipe command as a format and as a time format.
           // The writer opens the log with O_APPEND (`>>`): the pipe-log trim
-          // (services/pipe-log-trim.ts) relies on that.
-          tmuxPipeCommandLiteral(`umask 077; exec cat >> ${shellQuote(pipePath)}`),
+          // (services/pipe-log-trim.ts) relies on that. The writer outlives
+          // DeckTerm and would otherwise keep the tmux server's own folder,
+          // which on an older server is a removed release folder: it moves
+          // to / first (the log path is absolute).
+          tmuxPipeCommandLiteral(`cd /; umask 077; exec cat >> ${shellQuote(pipePath)}`),
         ],
         "pipe-pane",
       );

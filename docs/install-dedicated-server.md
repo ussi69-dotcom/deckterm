@@ -3,7 +3,8 @@
 ## In plain words
 
 DeckTerm is a terminal workspace you open in a browser; this guide puts it on a
-Linux server of your own with one command, `scripts/install.sh`. At the end
+Linux server of your own with one command, `scripts/install.sh`, which can ask
+its questions itself (`--guide`). At the end
 DeckTerm runs as a background service under an ordinary account, people reach it
 through Cloudflare Access (or, with section 8, through company sign-in with
 Microsoft Entra ID), and you become its owner by pasting a one-time token into
@@ -18,6 +19,12 @@ to you. `SECURITY.md` says how to report a vulnerability.
 
 - **Service account**: the ordinary Unix account DeckTerm runs under, for
   example an account named `deckterm` that runs nothing else. Never root.
+- **Release archive**: the file `deckterm-<version>.tar.gz` that each published
+  release offers on the project's Releases page, next to `SHA256SUMS`, the file
+  with its checksum. Unpacked, it is the folder `deckterm-<version>` you install
+  from (the unpacked release).
+- **Guided installer**: `bash scripts/install.sh --guide`, which asks a few
+  questions and builds the installer's command for you (1.2).
 - **Root step**: the one short script (`scripts/install-root.sh`) that needs root.
   An administrator runs it once; the installer only prints it.
 - **Settings file**: `~/apps/deckterm/shared/.env` of the service account, mode
@@ -64,6 +71,20 @@ a reboot of the machine.
 
 ## 1. Install with one command
 
+First choose how people will reach DeckTerm; the guided installer (1.2) asks
+this first.
+
+**Which way in?**
+
+| Way in | Who it is for | What you need beforehand | The options it becomes |
+|---|---|---|---|
+| 1. A team behind Cloudflare Access | Several people, each signing in through Cloudflare | A Cloudflare Zero Trust account with its team name, a self-hosted Access application for the public address and that application's AUD tag (1.1), and a Cloudflare Tunnel to this server (1.5) | `--public-origin https://<host> --cf-team <team name> --cf-aud <AUD tag>` |
+| 2. One person through a Cloudflare Tunnel | You alone | A Cloudflare Tunnel that is the only way to reach DeckTerm (1.5) | `--public-origin https://<host> --publish-mode cloudflare-tunnel --single-tenant` |
+| 3. A company with Microsoft Entra ID | Colleagues who sign in with their company Microsoft account | The values of 8.2 from the company's Entra administrator, a key and certificate made on this server (8.3) and a TLS reverse proxy such as nginx on this server (8.5) | `--public-origin https://<host> --entra-tenant <tenant ID> --entra-client-id <client ID> --entra-key-file <path> --entra-cert-file <path>` |
+
+Ways 1 and 3 can add per-user isolation (`--isolation`, section 7); every way
+can add the daily backup (`--with-backup`, section 3).
+
 ### 1.1 What you need first
 
 - A Linux server with systemd. DeckTerm is tested on Ubuntu 24.04; the root step
@@ -101,7 +122,7 @@ a reboot of the machine.
   values of 8.2 from the company's Entra administrator and a TLS reverse proxy on
   the server; the one command is in 8.0.
 
-### 1.2 Start the installer
+### 1.2 Get the release and start the guided installer
 
 Log in as the service account itself, for example over SSH. The installer needs
 the account's own systemd (`systemctl --user`), which a login starts; `su` and
@@ -110,20 +131,85 @@ root step has turned lingering on, a few seconds later, and with
 `XDG_RUNTIME_DIR=/run/user/$(id -u)` set, which is how the project's own CI test
 runs the installer.)
 
-Get the program and start the installer:
+Download and unpack the release in the service account's home folder, never in
+`/tmp` or another folder other accounts can write: the installer refuses a
+release that lies under such a folder. After the install you may delete the two
+downloaded files and the unpacked folder; the service runs its own copy in
+`~/apps/deckterm/releases`.
+
+**Download one named release and check it** (`curl` comes with Ubuntu):
 
 ```bash
-git clone https://github.com/ussi69-dotcom/deckterm.git
-cd deckterm
+cd ~
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.3/deckterm-1.0.0-rc.3.tar.gz
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.3/SHA256SUMS
+sha256sum -c SHA256SUMS
+```
+
+`sha256sum -c` must print `deckterm-1.0.0-rc.3.tar.gz: OK`: the archive arrived
+whole. These lines name one release by its version. The releases so far are
+release candidates (pre-releases), which GitHub's "latest release" link does
+not show; https://github.com/ussi69-dotcom/deckterm/releases lists every
+release, and for another one you change the version in every line. If you have
+the GitHub command-line tool `gh`, signed in, `gh attestation verify`
+additionally proves which workflow of the repository built the archive, from
+which tag, with the same options `upgrade.sh` uses (section 4):
+
+```bash
+gh attestation verify deckterm-1.0.0-rc.3.tar.gz --repo ussi69-dotcom/deckterm \
+  --signer-workflow ussi69-dotcom/deckterm/.github/workflows/release.yml \
+  --source-ref refs/tags/v1.0.0-rc.3 --deny-self-hosted-runners
+```
+
+**Unpack it and start the guided installer:**
+
+```bash
+tar -xzf deckterm-1.0.0-rc.3.tar.gz && cd deckterm-1.0.0-rc.3
+bash scripts/install.sh --guide
+```
+
+The guide asks, one question at a time: how people will reach DeckTerm (the
+three ways of the table above); the public address; what that way needs; for
+ways 1 and 3, whether every person gets their own Unix account (per-user
+isolation, section 7); whether to install the daily backup (section 3); and
+whether to keep the default port, state folder and allowed folders. Press Enter
+to take the value shown in brackets. It never asks for a secret: for company
+sign-in it asks for the paths of the key and certificate files, which 8.3 shows
+how to make. Each answer goes through the installer's own checks; a refused
+answer is asked again with the reason, and three refusals of the same question
+end the guide with nothing changed. A key or certificate file that does not
+exist yet is not counted as a refusal: the guide names it and asks again. A
+problem that no answer can change, such as a missing Bun or a release another
+account could change, is shown before the first question, and the guide stops.
+
+Then the guide prints the same install as one command,
+`cd <the release folder> && bash scripts/install.sh ...` (keep it, or run it on
+another server without the questions; on this server, once it has installed, a
+second run says "Nothing to do"), the installer's plan, and the question
+"Install now? [y/N]". After `y` the plan is not printed again unless the machine
+changed meanwhile; then the guide shows the new plan and asks once more, and `n`
+installs nothing. Nothing on the machine
+changes before you answer `y`; Enter or `n` ends it with nothing changed. On a
+new machine the plan usually stops at the root step instead (1.3): the guide
+then ends with "After the root step, run this again:" and the command.
+
+To skip the questions, give the options yourself ("Installer options" below;
+`bash scripts/install.sh --help` lists them), for example for way 1:
+
+```bash
 bash scripts/install.sh --public-origin https://<public host name> \
   --cf-team <team name> --cf-aud <AUD tag>
 ```
 
-What you should see: the installer looks at the machine and lists every problem
-it finds at once, before it writes anything. On a new machine it usually stops
-and prints the root step (1.3). Fix anything else it names, and run it again.
-`bash scripts/install.sh --help` lists the options (also in "Installer options"
-below).
+`--guide` takes no other option: to add one, such as `--sudo` (1.3), add it to
+the command the guide printed. A checkout of the repository
+(`git clone https://github.com/ussi69-dotcom/deckterm.git`) works the same way;
+the release driver then installs the packages from the package registry.
+
+What you should see: the installer looks at the machine and lists every refusal
+it finds in one run, before it writes anything; the root step is printed once
+the release itself is safe. On a new machine it usually stops and prints the
+root step (1.3). Fix anything else it names, and run it again.
 
 ### 1.3 The root step
 
@@ -135,14 +221,15 @@ needrestart would end every session; see 9.2). The installer prints these lines;
 run them as an administrator:
 
 ```bash
-sudo install -o root -g root -m 0700 <checkout>/scripts/install-root.sh /root/deckterm-install-root.sh
+sudo install -o root -g root -m 0700 <unpacked release>/scripts/install-root.sh /root/deckterm-install-root.sh
 sudo less /root/deckterm-install-root.sh
 sudo bash /root/deckterm-install-root.sh --user <service account>
 ```
 
 The first line copies the one script to a place only root can write, so the file
-root runs is the file you read: the service account can change its own checkout,
-but not the copy in `/root`. The root step does exactly this, and nothing else:
+root runs is the file you read: the service account can change its own unpacked
+release (or checkout), but not the copy in `/root`. The root step does exactly
+this, and nothing else:
 
 1. installs `tmux`, `curl` and `rsync` from the distribution when one is missing;
 2. runs `loginctl enable-linger <service account>`;
@@ -153,21 +240,24 @@ but not the copy in `/root`. The root step does exactly this, and nothing else:
 
 What you should see: one line per step, ending with "Root step done for <service
 account>. Now run, as <service account>: bash scripts/install.sh with the same
-options as before." It is safe to run twice.
+options as before." With the guide, those options are the command it printed
+after "After the root step, run this again:". It is safe to run twice.
 
-Instead of running the lines yourself you can add `--sudo` to the installer: it
-shows the same two lines (the copy and the run) and runs exactly them with
-`sudo`, and nothing else as root. Use `--sudo` only where the service account is
-already trusted with root.
+Instead of running the lines yourself you can add `--sudo` to the installer's
+command (the guide itself never takes it): it shows the same two lines (the copy
+and the run) and runs exactly them with `sudo`, and nothing else as root. Use
+`--sudo` only where the service account is already trusted with root.
 
 With `--isolation` the root step installs programs that root will run, so it
 must run from a copy of the release that only root can write (section 7); the
-installer then prints one line for that copy and refuses `--sudo`.
+installer then prints the commands that make that copy (section 7) and the line
+that runs it, and refuses `--sudo`.
 
 ### 1.4 Run the installer again
 
-Run the same command as in 1.2. When the machine is ready, the installer prints
-its steps and carries them out:
+Run the command the guide printed (or start the guide again and give the same
+answers). When the machine is ready, the installer prints its steps (the guide
+asks "Install now?" first) and carries them out:
 
 1. creates `~/apps/deckterm/shared` and the state folder (both mode 0700);
 2. writes the settings file (mode 0600) and checks it with DeckTerm's own
@@ -282,6 +372,9 @@ From the public address, check that:
 - the Files and Git panels open only folders under `ALLOWED_FILE_ROOTS`.
 
 ### Installer options
+
+`bash scripts/install.sh --guide` asks for these values one question at a time
+and prints the command they make (1.2); `--guide` takes no other option.
 
 | Option | What it does |
 |---|---|
@@ -530,7 +623,8 @@ releases, so a rollback can reach only those.
 bash scripts/install.sh --uninstall
 ```
 
-run from the checkout you installed from, stops the service (and refuses when the account's systemd cannot be reached, when
+run in the unpacked release or checkout you installed from (after you deleted
+it, unpack the same release again as in 1.2), stops the service (and refuses when the account's systemd cannot be reached, when
 the service is still running afterwards, or while a backup runs), then removes the
 unit, the release folders and, when the installer installed them, the backup
 timer files. With the backup timer, it stops the timer, then waits up to 60
@@ -580,7 +674,25 @@ which features are unavailable under it, and what survives a restart:
    `scripts/broker` folder and everything in it, and every folder above them must
    be owned by root and not writable by group or others. Otherwise it refuses and
    changes nothing. Fetch the release as root into a root-owned folder (for
-   example `/usr/local/src/deckterm`), check it there, and run:
+   example `/usr/local/src/deckterm`), check it there and unpack it; the
+   installer prints the same commands for the release you install from:
+
+   ```bash
+   sudo install -d -o root -g root -m 0755 /usr/local/src/deckterm
+   cd /usr/local/src/deckterm
+   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.3/deckterm-1.0.0-rc.3.tar.gz
+   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.3/SHA256SUMS
+   sudo sha256sum -c SHA256SUMS
+   sudo tar -xzf deckterm-1.0.0-rc.3.tar.gz --strip-components=1
+   ```
+
+   On a server without internet access, copy the release archive and its
+   `SHA256SUMS` file into that folder as root instead of the two downloads. From
+   a checkout, which is not a published release, the installer prints no download
+   lines: build the archive and `SHA256SUMS` with `scripts/build-release.ts` or
+   copy them into that folder as root, then check and unpack them there.
+   The archive's files belong to root and are not writable by group or others.
+   Then read the script and run:
 
    ```bash
    sudo bash /usr/local/src/deckterm/scripts/install-root.sh --user <service account> --isolation
@@ -698,6 +810,16 @@ You do these with the system's own tools. DeckTerm checks only what an item says
     browser, and the Setup doctor says so. Run the root step of section 7 ("Install it", step 2) again with this
     release. A person's tmux server that is already running keeps its old settings until it stops: suspend and
     reactivate the person's link in Settings → Users, or restart the machine.
+13. **A server installed before the start-folder fix: run the root step again.** A person's tmux server kept the
+    folder of that person's first terminal as its own working folder. With tmux 3.8, once that folder was removed
+    (a finished task's folder, say), every later terminal of that person started in the removed folder. The root
+    helper of this release runs every tmux command from `/`, so this no longer happens: run the root step of
+    section 7 ("Install it", step 2) again with this release. A person's tmux server that is already running keeps
+    its folder until it ends, which it does by itself when the person's last session ends (suspending and
+    reactivating the person's link in Settings → Users ends all their sessions at once). Separately, with any tmux,
+    attaching to, asking about or ending a session failed once the folder DeckTerm had noted for it (the folder it
+    started in, or after a restart the folder its shell was in) was removed; DeckTerm itself now sends that folder
+    only when it creates a session, so this is fixed by the upgrade alone, also with an older root helper.
 
 #### What DeckTerm does not do
 
@@ -850,14 +972,16 @@ Two limits to know before you start:
 
 ### 8.0 Install with company sign-in: one command
 
-Do 1.1 first (the service account and Bun). Then, as the service account, from
-a checkout of the repository:
+Do 1.1 first (the service account and Bun), and download and unpack the release
+as 1.2 shows. Then, as the service account, in the unpacked release:
 
 1. **Ask the company's Entra administrator** for the values of 8.2, and send them
    the certificate of step 2. You can do step 2 while you wait for the IDs.
 2. **Make the key and certificate** with the commands of 8.3. They stay in
    `~/.config/deckterm`; only the certificate goes to the administrator.
-3. **Run the installer** with the values the administrator sent:
+3. **Run the installer** with the values the administrator sent: back in the
+   unpacked release, start `bash scripts/install.sh --guide` and choose 3 (it takes the two paths below
+   when you press Enter), or give the options yourself:
 
    ```bash
    bash scripts/install.sh --public-origin https://<public host name> \
@@ -887,7 +1011,8 @@ address `<public origin>/auth/callback`, both made from your values. It copies
 neither the key nor the certificate: the settings file names their paths, and
 `install.json` holds none of these values.
 
-What it refuses before it changes anything, all listed at once:
+What it refuses before it changes anything, all listed in one run (the root
+step is printed once the release itself is safe):
 
 - a missing option, each with where its value comes from;
 - a tenant or client ID that is not a GUID in lower case, a multi-tenant name
@@ -967,7 +1092,8 @@ The installer does all of this. To do it by hand instead (for example on a
 release older than the installer's company sign-in options), follow these steps
 and then register the result with the installer (`--adopt`), so that upgrade,
 rollback and removal work as for any other install. Do them as the service
-account, from a checkout of the repository, after everything in 1.1 is in place.
+account, in the unpacked release (1.2) or a checkout of the repository, after
+everything in 1.1 is in place.
 
 1. **The root step.** Copy the root script to a place only root can write, read
    the copy, and run it (1.3 explains why):
@@ -1006,7 +1132,7 @@ account, from a checkout of the repository, after everything in 1.1 is in place.
    ```
 
 4. **The first release**, with the release driver's first-install mode (the
-   driver copies the checkout into `~/apps/deckterm/releases/<release id>`, tries
+   driver copies this folder into `~/apps/deckterm/releases/<release id>`, tries
    it on a spare port, then starts the service; `deploy/README.md`, "First
    install on an empty server", lists what it refuses). The release id is a name
    of letters, digits, dots, dashes and underscores, for example the version in
@@ -1586,8 +1712,9 @@ server on its own.
 
 ## 10. What the installer refuses, in detail
 
-It refuses, all listed at once and before anything is written: running as root;
-a placeholder value (such as `your-team-name` or an `example.com` address); an
+It lists every refusal it finds in one run, before anything is written:
+running as root; a placeholder value
+(such as `your-team-name` or an `example.com` address); an
 unknown publish mode, and the modes `nginx` (except with company sign-in, 8.0),
 `local` and `direct`, which sign nobody in on their own; with company sign-in,
 everything 8.0 lists; a value with `$`, a backtick, a quote, a backslash, a line
@@ -1595,7 +1722,11 @@ break or " #" (systemd and Bun read such values differently, and no setting need
 them); a port in use; a state folder that is not new or empty, or that lies
 inside or around `~/apps/deckterm`; and anything left from an earlier install (a
 settings file, a `current` or `previous` link, release folders, schema contracts
-or a unit), with the advice to use `--adopt` or `--uninstall`.
+or a unit), with the advice to use `--adopt` or `--uninstall`. One thing waits
+its turn: while the release you install from is not safe (see below), it does
+not print the root step (1.3), because that step copies a script out of the
+release and runs it as root. Fix the release first; the next run prints the root
+step if the machine still needs it.
 
 It also refuses folders that another account on the server could change.
 `~/.config`, `~/.config/systemd` and `~/.config/systemd/user` may be writable by
@@ -1608,7 +1739,13 @@ private. Otherwise it names the folder and refuses (the fix:
 `~/apps/deckterm/releases` and `~/apps/deckterm/shared`, up to `/`, must be owned
 by root or the service account and not writable by group or others (the
 account's private group is fine); a shared temporary folder such as `/tmp` is
-not, so a state folder under it is refused. It checks these folders again right
+not, so a state folder under it is refused, and so is a release unpacked under
+it. Unpack the release, and keep the state folder, in a folder that only the
+service account can write, such as its home folder. Never change the permissions
+of `/tmp` itself: every account on the machine needs to write there. The
+installer suggests `chmod` only for a folder that belongs to the service
+account; for any other folder it says what to move instead. It checks these
+folders again right
 before `--uninstall` removes anything and before a failed run removes what it
 created. A link on the way is followed one step at a time, and every folder it
 passes through is checked too; more than 40 links in a row are refused. It does

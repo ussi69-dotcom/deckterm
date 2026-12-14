@@ -585,3 +585,55 @@ test("a running server that reports a failing check is a FAIL line that says whe
   );
   expect(run.exitCode).toBe(1);
 });
+
+// A trial install on 13 December 2026 (one person through a tunnel) saw
+// "CF_ACCESS_TEAM_NAME: missing" and "CF_ACCESS_AUD: missing": values only
+// Cloudflare Access uses. The doctor reports them only when the way in uses
+// them; in any other way in a set one is marked as not used.
+const cfAccessLines = (output: string) => output.split("\n").filter((line) => line.includes("CF_ACCESS_TEAM_NAME") || line.includes("CF_ACCESS_AUD"));
+
+test("one person through a tunnel: nothing about the Cloudflare Access values, and a set one is marked as not used", async () => {
+  const box = await sandbox();
+  await fakeTool(box.bin, "cloudflared", "exit 0");
+  const envFile = join(box.root, "settings.env");
+  await writeFile(envFile, settings(box, ["DECKTERM_PUBLISH_MODE=cloudflare-tunnel", "CF_ACCESS_REQUIRED=0", "TRUSTED_ORIGINS=https://deckterm.example.test"]));
+  const run = await runDoctor(box, [envFile]);
+  expect(cfAccessLines(run.output)).toEqual([]);
+  await writeFile(envFile, settings(box, ["DECKTERM_PUBLISH_MODE=cloudflare-tunnel", "TRUSTED_ORIGINS=https://deckterm.example.test", "CF_ACCESS_TEAM_NAME=acme-zt"]));
+  const withTeam = await runDoctor(box, [envFile]);
+  expect(cfAccessLines(withTeam.output)).toEqual(["  CF_ACCESS_TEAM_NAME: present (not used in this mode)"]);
+  expect(withTeam.output).not.toContain("acme-zt");
+});
+
+test("company sign-in (nginx with DECKTERM_OIDC_REQUIRED=1): no Cloudflare value reads as missing", async () => {
+  const box = await sandbox();
+  await fakeTool(box.bin, "nginx", "exit 0");
+  const envFile = join(box.root, "settings.env");
+  await writeFile(
+    envFile,
+    settings(box, [
+      "DECKTERM_PUBLISH_MODE=nginx",
+      "TRUSTED_ORIGINS=https://deckterm.example.test",
+      "DECKTERM_OIDC_REQUIRED=1",
+      "DECKTERM_OIDC_TENANT_ID=3f2b1c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+      "DECKTERM_OIDC_CLIENT_ID=9a8b7c6d-5e4f-4321-8fed-cba987654321",
+    ]),
+  );
+  const run = await runDoctor(box, [envFile]);
+  expect(cfAccessLines(run.output)).toEqual([]);
+});
+
+test("Cloudflare Access still reports both values when they are missing, also with a tunnel and CF_ACCESS_REQUIRED=1", async () => {
+  const box = await sandbox();
+  await fakeTool(box.bin, "cloudflared", "exit 0");
+  const envFile = join(box.root, "settings.env");
+  for (const lines of [
+    ["DECKTERM_PUBLISH_MODE=cloudflare-access", "CF_ACCESS_REQUIRED=1"],
+    ["DECKTERM_PUBLISH_MODE=cloudflare-tunnel", "CF_ACCESS_REQUIRED=1"],
+  ]) {
+    await writeFile(envFile, settings(box, [...lines, "TRUSTED_ORIGINS=https://deckterm.example.test"]));
+    const run = await runDoctor(box, [envFile]);
+    expect(run.output).toContain("settings (values not shown):\n  CF_ACCESS_TEAM_NAME: missing\n  CF_ACCESS_AUD: missing\n");
+    expect(failLines(run.stdout).some((line) => line.startsWith("FAIL: CF_ACCESS_AUD:"))).toBe(true);
+  }
+});

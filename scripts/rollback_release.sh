@@ -150,4 +150,4 @@ if ! restart_service || ! verify_live_release "$rollback_release"; then
 fi
 
 ln -sfnT "$original_target" "$previous_link"
-echo "Verified: production rolled back to release ${rollback_release}."
+echo "Verified: DeckTerm is back on release ${rollback_release}."

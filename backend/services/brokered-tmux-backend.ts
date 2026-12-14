@@ -11,6 +11,8 @@ import { buildTmuxSessionName } from "../tmux-session-names";
 import {
   brokerExec,
   brokerKill,
+  brokerRefusedStartFolder,
+  BrokerStartFolderRefusedError,
   brokerSpawn,
   brokerSpeaksServerProof,
   brokerVerifyServer,
@@ -163,6 +165,15 @@ const MAX_PIPE_DELTA_BYTES = 1024 * 1024;
 // KEEP_BYTES in deckterm-capture (a test compares the two).
 export const BROKERED_PIPE_KEEP_BYTES = 8 * 1024 * 1024;
 
+// The folder sent to the root helper with every tmux call except new-session.
+// A running tmux server ignores the folder of a client, so none of those calls
+// needs one, and an older root helper enters the folder it is given for every
+// tmux command and refuses the command (exit 71) once that folder is gone. The
+// terminal's start folder, or after a restart its pane's folder, is often a
+// task folder removed later; sending it made attaching to, asking about and
+// ending such a session fail. "/" always exists and every account may enter it.
+export const BROKERED_TMUX_CLIENT_CWD = "/";
+
 export class BrokeredTmuxBackend implements TerminalBackend {
   readonly mode = "tmux" as const;
   // The broker refuses every display-message format operand, `goto-line` and
@@ -175,8 +186,6 @@ export class BrokeredTmuxBackend implements TerminalBackend {
   /** The mapped identity this backend is permanently bound to (per-uid cache
    *  key + tuple-consistency check in BrokeredTmuxBackendCache). */
   readonly exec: BrokeredExecContext;
-  // Per-session cwd so control ops pass a dir the mapped user can traverse.
-  private readonly sessionCwds = new Map<string, string>();
   private readonly brokerProtocol: () => number | null;
   private readonly verifyServer: (
     uid: number,
@@ -203,10 +212,6 @@ export class BrokeredTmuxBackend implements TerminalBackend {
     return brokerSpeaksServerProof(this.brokerProtocol());
   }
 
-  private cwdFor(sessionName: string): string {
-    return this.sessionCwds.get(sessionName) || "/";
-  }
-
   private pipePathFor(sessionName: string): string {
     if (!BROKER_SESSION_RE.test(sessionName)) {
       throw new Error(`unsafe brokered session name: ${sessionName}`);
@@ -214,12 +219,15 @@ export class BrokeredTmuxBackend implements TerminalBackend {
     return join(this.captureRoot, sessionName, "pipe.log");
   }
 
-  /** Run a tmux control subcommand through the broker's `exec` (non-PTY). */
+  /** Run a tmux control subcommand through the broker's `exec` (non-PTY).
+   *  `cwd` is the folder the root helper is given: only new-session passes
+   *  the terminal's folder (BROKERED_TMUX_CLIENT_CWD explains why). */
   private async control(
     sessionName: string,
     tmuxArgs: string[],
     timeoutMs = 15_000,
     maxStdoutBytes = BROKERED_CONTROL_MAX_BYTES,
+    cwd = BROKERED_TMUX_CLIENT_CWD,
   ): Promise<{ code: number; stdout: string; stderr: string }> {
     return brokerExec(
       {
@@ -227,7 +235,7 @@ export class BrokeredTmuxBackend implements TerminalBackend {
         username: this.exec.osUsername,
         uid: this.exec.uid,
         gid: this.exec.gid,
-        cwd: this.cwdFor(sessionName),
+        cwd,
         profile: "tmux",
         profileArgs: tmuxArgs,
       },
@@ -253,23 +261,35 @@ export class BrokeredTmuxBackend implements TerminalBackend {
       namespace: this.namespace,
       terminalId: id,
     });
-    this.sessionCwds.set(sessionName, cwd);
 
     // First new-session for this uid also starts the per-user tmux-server scope
-    // and provisions the capture dir (both broker-side, design §3.5).
-    const created = await this.control(sessionName, [
-      "new-session",
-      "-d",
-      "-s",
+    // and provisions the capture dir (both broker-side, design §3.5). The only
+    // call that sends the terminal's folder: the root helper checks it as the
+    // person and gives it to tmux as -c.
+    const created = await this.control(
       sessionName,
-      "-x",
-      String(cols),
-      "-y",
-      String(rows),
-      "-c",
+      [
+        "new-session",
+        "-d",
+        "-s",
+        sessionName,
+        "-x",
+        String(cols),
+        "-y",
+        String(rows),
+        "-c",
+        cwd,
+      ],
+      undefined,
+      undefined,
       cwd,
-    ]);
+    );
     if (created.code !== 0) {
+      // The root helper refused the folder (gone, or the person's account
+      // cannot enter it): the create path answers that in plain words.
+      if (brokerRefusedStartFolder(created.stderr)) {
+        throw new BrokerStartFolderRefusedError(created.stderr);
+      }
       throw new Error(
         `brokered tmux new-session failed (${created.code}): ${created.stderr}`,
       );
@@ -331,7 +351,6 @@ export class BrokeredTmuxBackend implements TerminalBackend {
     sessionName: string,
     options: TerminalBackendAttachOptions,
   ): Promise<TerminalBackendAttachResult> {
-    if (options.cwd) this.sessionCwds.set(sessionName, options.cwd);
     await this.hideStatusBar(sessionName);
     await this.resize(sessionName, options.cols, options.rows);
     const { pipePath, pipeOffset } = await this.ensurePipeCapture(sessionName);
@@ -343,7 +362,8 @@ export class BrokeredTmuxBackend implements TerminalBackend {
       username: this.exec.osUsername,
       uid: this.exec.uid,
       gid: this.exec.gid,
-      cwd: this.cwdFor(sessionName),
+      // The attach client needs no folder (options.cwd is not sent).
+      cwd: BROKERED_TMUX_CLIENT_CWD,
       profile: "tmux",
       cols: options.cols,
       rows: options.rows,
@@ -470,7 +490,6 @@ export class BrokeredTmuxBackend implements TerminalBackend {
       "-t",
       sessionName,
     ]);
-    this.sessionCwds.delete(sessionName);
     if (res.code !== 0) {
       throw new Error(
         `brokered tmux kill-session returned ${res.code} for ${sessionName}: ${res.stderr}`,

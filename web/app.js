@@ -2874,14 +2874,7 @@ class ExtraKeysManager {
     const helpers = window.QuickReplies;
     if (!root || !helpers) return;
     const active = this.tm?.terminals?.get(this.tm.activeId);
-    const visible = helpers.shouldShowQuickReplies({
-      touchLayout: Boolean(this.tm?.isTouchLayout?.()),
-      agentName: active?.agentName ?? null,
-      agentState: active?.agentState ?? null,
-      agentStatus: active?.agentStatus ?? null,
-      attention: active?.attention ?? null,
-      attentionBaselineSeq: active?.quickReplyAttentionBaseline ?? null,
-    });
+    const visible = this.quickRepliesVisibleFor(active);
     root.dataset.state = helpers.getQuickReplyState({
       agentState: active?.agentState ?? null,
     });
@@ -2890,6 +2883,35 @@ class ExtraKeysManager {
     root.hidden = !visible;
     this.updateRowOverflowFade(root);
     if (relayout) this.tm?.handleViewportResize?.();
+  }
+
+  // Whether the chips show for this terminal when it is the active one
+  // (quick-replies.js decides: touch layouts, an agent running).
+  quickRepliesVisibleFor(terminal) {
+    const helpers = window.QuickReplies;
+    if (!helpers) return false;
+    return helpers.shouldShowQuickReplies({
+      touchLayout: Boolean(this.tm?.isTouchLayout?.()),
+      agentName: terminal?.agentName ?? null,
+      agentState: terminal?.agentState ?? null,
+      agentStatus: terminal?.agentStatus ?? null,
+      attention: terminal?.attention ?? null,
+      attentionBaselineSeq: terminal?.quickReplyAttentionBaseline ?? null,
+    });
+  }
+
+  // Whether the "needs you" card shows for this terminal when it is the
+  // active one, from the terminal's latest data (the page asks this before
+  // the card is drawn again, look polish B).
+  needsYouCardShownFor(terminal) {
+    const helpers = window.NeedsYouCard;
+    if (!this.needsYouEl || !helpers || !terminal) return false;
+    return helpers.shouldShowNeedsYouCard({
+      chipsVisible: this.quickRepliesVisibleFor(terminal),
+      agentStatus: terminal.agentStatus ?? null,
+      card: helpers.normalizeNeedsYouCard(terminal.needsYou ?? null),
+      answeredFingerprint: terminal.needsYouAnswered ?? null,
+    });
   }
 
   // The "needs you" card above the chips: the agent's question with one
@@ -2924,6 +2946,9 @@ class ExtraKeysManager {
       else el.replaceChildren();
     }
     el.hidden = !show;
+    // The card is the signal now: a "Needs your input" toast about this
+    // session goes (look polish B).
+    if (show) this.tm?.syncNeedsInputToasts?.();
   }
 
   // The card's head: fold the question now shown to its title, or unfold it.
@@ -6528,11 +6553,18 @@ class TerminalManager {
       messages: [],
       messagesTaskId: null,
     };
+    // pickedProfile: the publishing profile the person chose in Setup's list
+    // since the panel opened (null: none, so checks use the profile the
+    // server runs). runningProfile: that running profile, as the last check
+    // made without a pick reported it. reportPicked: the shown report was
+    // made for a picked profile. Decisions: web/setup-bootstrap.js.
     this.setupState = {
       report: null,
       applyResult: null,
       loading: false,
-      profile: "cloudflare",
+      pickedProfile: null,
+      runningProfile: null,
+      reportPicked: false,
     };
 
     // Session registry for reconnection persistence
@@ -6968,7 +7000,71 @@ class TerminalManager {
     // disposed xterm throws inside its render service.
     if (terminalState.disposed) return null;
     terminalState.fitAddon.fit();
-    return this.normalizeTerminalGeometry(terminalState);
+    const geometry = this.normalizeTerminalGeometry(terminalState);
+    this.keepViewFollowing(terminalState);
+    return geometry;
+  }
+
+  // Remembers whether the terminal's view follows its output (the rule and
+  // why it is needed: web/view-follow.js). The listener is added after
+  // terminal.open(), so it runs after xterm.js's own scroll handler has
+  // moved the view. Returns the record kept on the terminal as viewFollow.
+  trackViewFollowing(terminal, element) {
+    const helpers = window.ViewFollow;
+    const follow = {
+      following: true,
+      fittedSize: null,
+      settling: false,
+      settleFrame: 0,
+      cleanup: null,
+    };
+    const box = element?.querySelector?.(".xterm-viewport");
+    if (!helpers || !box) return follow;
+    const onScroll = () => {
+      follow.following = helpers.followingAfterMove({
+        following: follow.following,
+        atBottom: helpers.isViewAtBottom(terminal.buffer?.active),
+        size: helpers.readBoxSize(box),
+        fittedSize: follow.fittedSize,
+        settling: follow.settling,
+      });
+    };
+    box.addEventListener("scroll", onScroll, { passive: true });
+    follow.cleanup = () => {
+      box.removeEventListener("scroll", onScroll);
+      if (follow.settleFrame) cancelAnimationFrame(follow.settleFrame);
+      follow.settleFrame = 0;
+    };
+    return follow;
+  }
+
+  // After every fit: a view that followed the output before the size change
+  // goes back to the bottom, now and once more in the next frame (the
+  // browser can still move the scroll position for the new size until
+  // then). A view the person scrolled up stays where it is.
+  keepViewFollowing(terminalState) {
+    const helpers = window.ViewFollow;
+    const follow = terminalState?.viewFollow;
+    const terminal = terminalState?.terminal;
+    if (!helpers || !follow || !terminal) return;
+    const returnIfFollowing = () => {
+      const atBottom = helpers.isViewAtBottom(terminal.buffer?.active);
+      if (helpers.shouldReturnToBottom({ following: follow.following, atBottom })) {
+        terminal.scrollToBottom();
+      }
+    };
+    follow.fittedSize = helpers.readBoxSize(
+      this.getTerminalViewport(terminalState),
+    );
+    follow.settling = true;
+    returnIfFollowing();
+    if (follow.settleFrame) cancelAnimationFrame(follow.settleFrame);
+    follow.settleFrame = requestAnimationFrame(() => {
+      follow.settleFrame = 0;
+      follow.settling = false;
+      if (terminalState.disposed) return;
+      returnIfFollowing();
+    });
   }
 
   fitTerminal(id) {
@@ -8799,10 +8895,9 @@ class TerminalManager {
       ?.addEventListener("click", () => this.applySetupProfile());
     panel
       .querySelector("#setup-profile")
-      ?.addEventListener("change", (event) => {
-        this.setupState.profile = event.target.value || "cloudflare";
-        this.renderSetupReport(this.setupState.report);
-      });
+      ?.addEventListener("change", (event) =>
+        this.pickSetupProfile(event.target.value),
+      );
     panel.addEventListener("click", (event) => {
       const toggle = event.target.closest("[data-setup-details-toggle]");
       if (!toggle) return;
@@ -10188,11 +10283,34 @@ class TerminalManager {
     const inWindow = await this.mountOverlayPanel("setup", panel, () =>
       this.closeSetupPanel(),
     );
+    // A fresh opening starts from the profile the server runs again.
+    if (wasHidden) this.resetSetupProfileForOpen();
     panel.classList.remove("hidden");
     panel.setAttribute("aria-hidden", "false");
     this.renderSetupReport(this.setupState.report);
     this.syncSurfaceButtonState();
     if (inWindow) this.focusFirstPanelControl(panel);
+  }
+
+  // The person chose an entry in Setup's "Publishing profile" list. Its
+  // first entry (value "") means "the profile this server runs".
+  pickSetupProfile(value) {
+    this.setupState.pickedProfile =
+      typeof value === "string" && value ? value : null;
+    this.renderSetupReport(this.setupState.report);
+  }
+
+  // Forget the pick of an earlier opening (and a report made for it), so a
+  // reopened Setup checks the profile the server runs.
+  resetSetupProfileForOpen() {
+    const next = window.SetupBootstrap?.setupProfileStateOnOpen?.(
+      this.setupState,
+    );
+    if (!next) return;
+    const { listValue, ...state } = next;
+    Object.assign(this.setupState, state);
+    const list = document.getElementById("setup-profile");
+    if (list) list.value = listValue;
   }
 
   closeSetupPanel({ restoreFocus = true } = {}) {
@@ -10559,10 +10677,12 @@ class TerminalManager {
 
   renderSetupWizard(plan, targets) {
     if (!plan || !targets) return;
+    // The list shows the person's pick, else the profile this report was
+    // made for (with no pick: the profile the server runs).
     const profileSelect = document.getElementById("setup-profile");
-    if (profileSelect && plan.profile) {
-      profileSelect.value = plan.profile;
-      this.setupState.profile = plan.profile;
+    const shownProfile = this.setupState.pickedProfile || plan.profile;
+    if (profileSelect && shownProfile) {
+      profileSelect.value = shownProfile;
     }
 
     const header = document.createElement("section");
@@ -10649,15 +10769,20 @@ class TerminalManager {
     this.setupState.loading = true;
     this.setSetupStatus("Running doctor...");
     try {
-      const profile =
-        document.getElementById("setup-profile")?.value ||
-        this.setupState.profile ||
-        "cloudflare";
+      // Only a profile the person picked is named; with none the server
+      // checks against the profile it runs (never the list's first entry).
+      const pickedProfile =
+        window.SetupBootstrap?.planSetupProfileRequest?.(this.setupState)
+          ?.doctor || null;
       const publicOrigin =
         document.getElementById("setup-public-origin")?.value?.trim() || "";
-      const params = new URLSearchParams({ profile });
+      const params = new URLSearchParams();
+      if (pickedProfile) params.set("profile", pickedProfile);
       if (publicOrigin) params.set("publicOrigin", publicOrigin);
-      const res = await fetch(`/api/onboarding/doctor?${params.toString()}`);
+      const query = params.toString();
+      const res = await fetch(
+        query ? `/api/onboarding/doctor?${query}` : "/api/onboarding/doctor",
+      );
       const report = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(
@@ -10665,10 +10790,19 @@ class TerminalManager {
         );
       }
       this.setupState.report = report;
+      Object.assign(
+        this.setupState,
+        window.SetupBootstrap?.setupProfileStateAfterReport?.({
+          report,
+          pickedProfile,
+          runningProfile: this.setupState.runningProfile,
+        }) || {},
+      );
       this.renderSetupReport(report);
       this.setSetupStatus(`Doctor finished: ${report.status || "failed"}`);
     } catch (err) {
       this.setupState.report = null;
+      this.setupState.reportPicked = false;
       this.renderSetupReport(null);
       this.setSetupStatus(err instanceof Error ? err.message : "Doctor failed");
     } finally {
@@ -10681,20 +10815,26 @@ class TerminalManager {
     this.setupState.loading = true;
     this.setSetupStatus("Applying safe settings...");
     try {
+      // The person's pick, else the profile the server runs as the last
+      // check reported it. Never the list's first entry, and never no
+      // profile at all (the server would read that as "local").
       const profile =
-        document.getElementById("setup-profile")?.value ||
-        this.setupState.profile ||
-        "cloudflare";
+        window.SetupBootstrap?.planSetupProfileRequest?.(this.setupState)
+          ?.apply || null;
+      if (!profile) {
+        this.setSetupStatus(
+          "Press Check first, so Setup knows which profile this server runs, or pick a profile in the list.",
+        );
+        return;
+      }
       const publicOrigin =
         document.getElementById("setup-public-origin")?.value?.trim() || "";
       const res = await fetch("/api/onboarding/apply", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          profile,
-          publicOrigin,
-          allowedFileRoots: this.getCurrentDirectoryValue() || "",
-        }),
+        // No folder from the New-terminal field: the server never takes
+        // ALLOWED_FILE_ROOTS from the page.
+        body: JSON.stringify({ profile, publicOrigin }),
       });
       const payload = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -10704,6 +10844,14 @@ class TerminalManager {
       }
       this.setupState.applyResult = payload;
       this.setupState.report = payload.report || null;
+      Object.assign(
+        this.setupState,
+        window.SetupBootstrap?.setupProfileStateAfterReport?.({
+          report: this.setupState.report,
+          pickedProfile: this.setupState.pickedProfile,
+          runningProfile: this.setupState.runningProfile,
+        }) || {},
+      );
       this.renderSetupReport(this.setupState.report);
       this.setSetupStatus(
         "Safe settings written. Restart DeckTerm before opening it publicly.",
@@ -13568,6 +13716,9 @@ class TerminalManager {
           render: () => {
             this.pruneAttentionSeen(this._sessionCatalog);
             this.updateTabGroups();
+            // A "Needs your input" toast goes once its session stops
+            // waiting, whoever answered (look polish B).
+            this.syncNeedsInputToasts();
           },
           applyRow: (terminal, id, next) => {
             // Before the runtime state, so the tab badge dot uses this poll's
@@ -14052,9 +14203,13 @@ class TerminalManager {
     ) {
       return;
     }
+    const needsInput = attention?.kind === "needs-input";
     const show = signals.shouldToastAttention(attention, {
       pageVisible: document.visibilityState === "visible",
       isActiveVisible: id === this.getActiveVisibleTerminalId(),
+      // The session in view whose "needs you" card shows gets no toast: the
+      // card is the signal there (look polish B).
+      cardShown: needsInput && this.isNeedsYouCardShownFor(id),
     });
     if (!show) return;
     const actions =
@@ -14069,13 +14224,63 @@ class TerminalManager {
               },
             },
           ];
-    this.notify({
-      ...signals.describeAttentionToast(attention, {
-        sessionId: id,
-        label: this.formatCwdLabel(terminal.cwd || "") || "Terminal",
-      }),
-      actions,
+    const toast = signals.describeAttentionToast(attention, {
+      sessionId: id,
+      label: this.formatCwdLabel(terminal.cwd || "") || "Terminal",
     });
+    this.notify({ ...toast, actions });
+    // Remember a "Needs your input" toast, so it goes as soon as its session
+    // stops waiting (syncNeedsInputToasts). Any other notice of the session
+    // has just replaced it under the same key.
+    this._needsInputToasts ||= new Map();
+    if (needsInput) {
+      this._needsInputToasts.set(id, {
+        key: toast.key,
+        waited: terminal?.agentStatus === "blocked",
+      });
+    } else {
+      this._needsInputToasts.delete(id);
+    }
+  }
+
+  // The session in view whose "needs you" card shows (on a phone or tablet,
+  // where the card is drawn): the card is the signal there.
+  isNeedsYouCardShownFor(id) {
+    if (!id || id !== this.getActiveVisibleTerminalId()) return false;
+    return Boolean(
+      this.extraKeys?.needsYouCardShownFor?.(this.terminals.get(id)),
+    );
+  }
+
+  // Look polish B: dismiss each "Needs your input" toast whose session no
+  // longer waits for an answer (someone answered, on this device or
+  // another), or whose session is in view with its card showing.
+  // task-signals.js planNeedsInputToast decides; a toast that ran its time
+  // or was closed by hand is forgotten.
+  syncNeedsInputToasts() {
+    const signals = window.TaskSignals;
+    const shown = this._needsInputToasts;
+    if (!shown?.size || typeof signals?.planNeedsInputToast !== "function") {
+      return;
+    }
+    for (const [id, entry] of [...shown]) {
+      if (!window.ToastService?.has?.(entry.key)) {
+        shown.delete(id);
+        continue;
+      }
+      const terminal = this.terminals.get(id);
+      const plan = signals.planNeedsInputToast(entry, {
+        agentStatus: terminal?.agentStatus ?? null,
+        cardShown: this.isNeedsYouCardShownFor(id),
+        present: Boolean(terminal),
+      });
+      if (plan.keep) {
+        shown.set(id, plan.entry);
+        continue;
+      }
+      shown.delete(id);
+      window.ToastService?.dismiss?.(entry.key);
+    }
   }
 
   maybeNotifyAttention(terminal, attention) {
@@ -17277,6 +17482,7 @@ class TerminalManager {
 
     const terminal = this.createXtermInstance(id);
     terminal.open(element);
+    const viewFollow = this.trackViewFollowing(terminal, element);
     const activationCleanup = this.bindTerminalActivation(id, element);
     const selectionEdgeCleanup =
       window.TerminalSelection?.attachSelectionEdgeAutoScroll?.(
@@ -17418,6 +17624,7 @@ class TerminalManager {
       touchScroll,
       activationCleanup,
       selectionEdgeCleanup,
+      viewFollow,
       inputState,
       hasConnected: false, // Track if WebSocket has ever successfully connected
       isReconnection,
@@ -18712,19 +18919,26 @@ class TerminalManager {
       window.AccessDenied?.setupOverlayOffersSetup?.({
         bootstrapped: this.setupStatus?.bootstrap?.bootstrapped,
       }) ?? true;
+    // Look polish B: the seconds named are true when shown (counted down
+    // below; none for a wait of a second or less, reconnect-classify.js).
+    const secondsLeft =
+      window.ReconnectClassify.reconnectSecondsLeft ?? (() => 0);
     const overlayConfigs = {
       connected: { hidden: true },
+      // While the connection is down the overlay shows the look's Offline
+      // shape, drawn by the stylesheet (.overlay-icon[data-mark="offline"]),
+      // not an emoji.
       reconnecting: {
-        icon: "🔄",
+        mark: "offline",
         message: formatAttempt({
           attempt: extra.attempt,
           maxRetries: extra.maxRetries,
-          secondsLeft: Math.round((extra.delay || 0) / 1000),
+          secondsLeft: secondsLeft({ delayMs: extra.delay }),
         }),
         actions: "",
       },
       reconnect_prompt: {
-        icon: "🔄",
+        mark: "offline",
         message: "Connection lost. Reconnect when you are ready.",
         actions:
           '<button class="btn btn-primary" data-overlay-action="retry">Reconnect</button>',
@@ -18807,7 +19021,9 @@ class TerminalManager {
       overlay.classList.add("hidden");
     } else if (config) {
       overlay.classList.remove("hidden");
-      icon.textContent = config.icon;
+      icon.textContent = config.icon || "";
+      if (config.mark) icon.dataset.mark = config.mark;
+      else delete icon.dataset.mark;
       message.textContent = config.message;
       actions.innerHTML = config.actions;
       actions.onclick = (event) => {
@@ -18834,15 +19050,18 @@ class TerminalManager {
       };
 
       if (status === "reconnecting" && extra.delay > 1000) {
-        const deadline = Date.now() + extra.delay;
+        const startedAt = Date.now();
         t.reconnectCountdownTimer = setInterval(() => {
-          const secondsLeft = Math.round((deadline - Date.now()) / 1000);
+          const left = secondsLeft({
+            delayMs: extra.delay,
+            elapsedMs: Date.now() - startedAt,
+          });
           message.textContent = formatAttempt({
             attempt: extra.attempt,
             maxRetries: extra.maxRetries,
-            secondsLeft,
+            secondsLeft: left,
           });
-          if (secondsLeft <= 0) {
+          if (left <= 0) {
             clearInterval(t.reconnectCountdownTimer);
             t.reconnectCountdownTimer = null;
           }
@@ -19428,6 +19647,7 @@ class TerminalManager {
 
       const terminal = this.createXtermInstance(id);
       terminal.open(element);
+      const viewFollow = this.trackViewFollowing(terminal, element);
       const activationCleanup = this.bindTerminalActivation(id, element);
       const selectionEdgeCleanup =
         window.TerminalSelection?.attachSelectionEdgeAutoScroll?.(
@@ -19561,6 +19781,7 @@ class TerminalManager {
         touchScroll,
         activationCleanup,
         selectionEdgeCleanup,
+        viewFollow,
         inputState,
         awaitingReconnectReady: false,
         connectionStatus: "connecting",
@@ -20195,6 +20416,7 @@ class TerminalManager {
     t.touchScroll?.cleanup();
     t.activationCleanup?.();
     t.selectionEdgeCleanup?.();
+    t.viewFollow?.cleanup?.();
     if (t.resizeObserver) t.resizeObserver.disconnect();
     if (t.resizeTimer) clearTimeout(t.resizeTimer);
     if (t.dimensionTimer) clearTimeout(t.dimensionTimer);

@@ -7,6 +7,44 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.3] - 2026-12-14
+
+### Added
+
+- The installer can ask its questions itself: `bash scripts/install.sh --guide` asks how people will reach DeckTerm (a team behind Cloudflare Access, one person through a Cloudflare Tunnel, or a company with Microsoft Entra ID) and what that way needs, prints the same install as one command together with the plan, and installs only after a final yes. The install guide now starts from a named release download checked with `sha256sum`.
+- The guided install is checked from the first question to a running service on a clean machine each time the code changes: a CI job answers the guide's questions, runs the root step it prints, and checks that a no writes nothing in the account's home folder, that a yes installs exactly the plan shown with the settings the answers chose, and that the command the guide prints says "Nothing to do" afterwards.
+
+### Changed
+
+- The README is now a short front page: what DeckTerm is, five clips recorded in the app on demo data, a comparison with similar tools and one install path with the guided choice. The configuration table and the development notes moved to `docs/configuration.md` and `docs/development.md`.
+- A "Needs your input" notice goes as soon as its session stops waiting, whoever answered and on whatever device, and is not raised over the session's own "needs you" card.
+- The reconnecting overlay shows the offline mark instead of an emoji and names a number of seconds only while that number is true.
+- Changed text in a diff is tinted (added and removed in their own colours) instead of underlined, so it no longer looks like a link.
+- On a phone the active tab keeps its name in a narrow tab strip: its decoration gives way first, then its number.
+
+### Fixed
+
+- The installer no longer advises `chmod` on a folder that is not the installing account's (such as `chmod o-w /tmp`); it says to unpack the release, or put the state folder, in a folder only that account can write.
+- The doctor no longer lists the Cloudflare Access values as missing on a server reached through a tunnel or company sign-in.
+- A rollback now ends with "Verified: DeckTerm is back on release ...", on every server.
+- A command the installer suggests (`chmod`, `chown`, `rm`) now quotes a path that holds a space or shell characters, so it can be copied as it is.
+- The guided install says before the first question when something no answer can change stops the install, such as a release another account could change, and stops there; before, the reason came up at the backup question or after every question. Something only the daily backup brings is shown at the backup question.
+- A run of the installer that installs nothing writes nothing in the home folder: it starts Bun without its transpiler cache.
+- With company sign-in the guided install names a key or certificate file that does not exist yet by its question, says where the pair is made, and no longer counts that as one of the three tries.
+- With per-user isolation the installer prints the commands that make the root-owned copy of the release, as section 7 of the install guide now does, and the question says that the install happens after that root step.
+- The guided install's port question names its range and asks for a port when none is free; the command it prints starts in the release folder; after the yes the plan is printed again only when the machine changed, and then the guide asks once more before it installs.
+- The message about a missing Bun says that Bun's install script needs `unzip`.
+- With per-user isolation, a terminal opened in a folder below a person's private home starts in that folder; before, it started in the service account's home or failed with a server error.
+- With per-user isolation, a terminal whose start folder was removed can be attached to and ended again, and a person's tmux server no longer keeps the folder of their first terminal (with tmux 3.8 a removed folder made every later terminal of that person start in it). An isolated install gets the second part after the root step is run again from this release.
+- With per-user isolation, opening a terminal in a folder that no longer exists, or that the person's account cannot enter, is refused with one plain sentence instead of a server error.
+- A new terminal no longer starts in a removed release folder, with `getcwd` errors, on a server that was updated while its tmux server kept running: each new terminal changes into its own folder itself, and DeckTerm's tmux commands and log writers start from `/`. A folder whose name ends in a semicolon, or that is reached through a link, works too.
+- Setup now checks and applies the profile the server runs. Before, a freshly opened Setup judged the server by the first profile in its list, so a healthy server could read "needs changes".
+- On a phone the terminal keeps following the output after an answer to an agent's question; before, the view stayed a few lines above the bottom. A desktop terminal made taller had the same fault.
+
+### Security
+
+- Setup can no longer weaken a server. "Apply safe settings" and every Setup fix are refused, with one sentence and one audit row, when the change would lower who checks sign-ins or per-person rights, would leave settings the server cannot start with, or when the settings file cannot be read; a person who wants such a change makes it in the settings file on the server. Two requests at once are written one after the other. Apply also keeps the tmux namespace a server already has and no longer writes the allowed folders.
+
 ## [1.0.0-rc.2] - 2026-12-13
 
 ### Changed
