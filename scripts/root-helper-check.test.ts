@@ -164,7 +164,7 @@ describe("readRootHelper", () => {
     expect(await read(p)).toEqual({ state: "differs", differing: ["deckterm-fs-helper"], owner: "this" });
   });
 
-  test("whose it is: this account, another account, or cannot tell (missing, a link, not JSON, not what the helper's installer writes)", async () => {
+  test("whose it is: this account, another account, cannot tell (not there, not JSON, not what the helper's installer writes), or unreadable (a link)", async () => {
     const p = box();
     settings(p, { namespace: "deckterm", service_uid: ME + 7 });
     expect((await read(p)).owner).toBe("other");
@@ -179,9 +179,25 @@ describe("readRootHelper", () => {
     const elsewhere = join(p.root, "elsewhere.json");
     writeFileSync(elsewhere, JSON.stringify({ namespace: "deckterm", service_uid: ME }));
     symlinkSync(elsewhere, p.settings);
-    expect((await read(p)).owner).toBe("unknown");
+    // A link at the last step cannot be opened: unreadable, not "not there".
+    expect((await read(p)).owner).toBe("unreadable");
+    // A path through a file (ENOTDIR) is "not there".
+    expect((await read(p, { settingsFile: join(p.settings, "x") })).owner).toBe("unknown");
     // null: not read at all.
     expect((await read(p, { settingsFile: null })).owner).toBe("unknown");
+  });
+
+  test("a settings file there that this account cannot open (a closed folder, a closed file) is unreadable, never unknown", async () => {
+    if (ME === 0) return; // root opens every file
+    const p = box();
+    settings(p, { namespace: "deckterm", service_uid: ME + 7 });
+    chmodSync(p.settings, 0o000);
+    expect((await read(p)).owner).toBe("unreadable");
+    chmodSync(p.settings, 0o644);
+    chmodSync(join(p.root, "etc"), 0o000);
+    expect((await read(p)).owner).toBe("unreadable");
+    chmodSync(join(p.root, "etc"), 0o755);
+    expect((await read(p)).owner).toBe("other");
   });
 
   test("the names are the server's own list, and the defaults are where the helper's installer puts it", () => {
@@ -232,5 +248,106 @@ describe("root-helper-check.ts compare (what upgrade.sh runs)", () => {
     expect(run(p, ["compare", p.release, "--installed", "relative"]).code).toBe(2);
     expect(run(p, ["compare", p.release, "--owner-uid", "x"]).code).toBe(2);
     expect(run(p, ["check", p.release]).code).toBe(2);
+  });
+});
+
+// Round 4 (re-check P1-2): when the helper differs, which kept release it IS.
+describe("which kept release the installed helper is", () => {
+  /** A releases folder with releases whose scripts/broker hold programs of
+   *  their own name ("<id>" in each file), and an installed helper that is a
+   *  copy of release `as`. */
+  function kept(ids: string[], as: string) {
+    const root = mkdtempSync(join(tmpdir(), "rhk-"));
+    boxes.push(root);
+    const releases = join(root, "releases");
+    const installed = join(root, "lib");
+    mkdirSync(installed, { recursive: true, mode: 0o755 });
+    for (const id of ids) {
+      mkdirSync(join(releases, id, "scripts", "broker"), { recursive: true });
+      for (const name of ROOT_HELPER_PROGRAMS) writeFileSync(join(releases, id, "scripts", "broker", name), "# " + name + " of " + id + "\n");
+    }
+    for (const name of ROOT_HELPER_PROGRAMS) {
+      writeFileSync(join(installed, name), "# " + name + " of " + as + "\n");
+      chmodSync(join(installed, name), 0o755);
+    }
+    const ask = (id: string) =>
+      compareRootHelper({ installedDir: installed, releaseDir: join(releases, id, "scripts", "broker"), ownerUid: ME, kept: { releasesDir: releases, releaseId: id } });
+    return { root, releases, installed, ask };
+  }
+  const ALL = [...ROOT_HELPER_PROGRAMS];
+
+  test("an older kept release's copy, a newer one's, and no kept release's copy", async () => {
+    const k = kept(["1.0.0", "1.1.0", "2.0.0"], "1.1.0");
+    expect(await k.ask("2.0.0")).toEqual({ state: "differs", differing: ALL, kept: { release: "1.1.0", relation: "older" } });
+    expect(await k.ask("1.0.0")).toEqual({ state: "differs", differing: ALL, kept: { release: "1.1.0", relation: "newer" } });
+    expect(await k.ask("1.1.0")).toEqual({ state: "fits" });
+    const none = kept(["1.0.0", "2.0.0"], "0.5.0");
+    expect(await none.ask("2.0.0")).toEqual({ state: "differs", differing: ALL });
+    // Without kept releases to look at, nothing is identified.
+    expect(await compareRootHelper({ installedDir: k.installed, releaseDir: join(k.releases, "2.0.0", "scripts", "broker"), ownerUid: ME })).toEqual({
+      state: "differs",
+      differing: ALL,
+    });
+  });
+
+  test("ids that are not versions are never ordered, a link is not a kept release, and the installed rules still apply", async () => {
+    const k = kept(["abc123", "2.0.0"], "abc123");
+    expect(await k.ask("2.0.0")).toEqual({ state: "differs", differing: ALL });
+    // A checkout's id (version-commit) reads as a pre-release but is never ordered, on either side.
+    const c = kept(["1.0.0-0123456789ab", "1.0.0-fedcba987654"], "1.0.0-0123456789ab");
+    expect(await c.ask("1.0.0-fedcba987654")).toEqual({ state: "differs", differing: ALL });
+    const d = kept(["0.9.0", "1.0.0-fedcba987654"], "0.9.0");
+    expect(await d.ask("1.0.0-fedcba987654")).toEqual({ state: "differs", differing: ALL });
+    // The same when the checkout's own version is a pre-release (1.0.0-rc.3 and a commit).
+    const p = kept(["1.0.0-rc.3-0123456789ab", "1.0.0-rc.3-fedcba987654"], "1.0.0-rc.3-0123456789ab");
+    expect(await p.ask("1.0.0-rc.3-fedcba987654")).toEqual({ state: "differs", differing: ALL });
+    const q = kept(["1.0.0-rc.2", "1.0.0-rc.3-fedcba987654"], "1.0.0-rc.2");
+    expect(await q.ask("1.0.0-rc.3-fedcba987654")).toEqual({ state: "differs", differing: ALL });
+    // Two published pre-releases are ordered as versions.
+    const r = kept(["1.0.0-rc.2", "1.0.0-rc.3"], "1.0.0-rc.2");
+    expect((await r.ask("1.0.0-rc.3")) as unknown).toMatchObject({ kept: { release: "1.0.0-rc.2", relation: "older" } });
+    const l = kept(["2.0.0"], "x");
+    mkdirSync(join(l.root, "elsewhere", "scripts", "broker"), { recursive: true });
+    for (const name of ROOT_HELPER_PROGRAMS) writeFileSync(join(l.root, "elsewhere", "scripts", "broker", name), "# " + name + " of x\n");
+    symlinkSync(join(l.root, "elsewhere"), join(l.releases, "1.0.0"));
+    expect(await l.ask("2.0.0")).toEqual({ state: "differs", differing: ALL });
+    // An installed program writable by group is not anyone's copy.
+    const m = kept(["1.0.0", "2.0.0"], "1.0.0");
+    chmodSync(join(m.installed, "deckterm-broker"), 0o775);
+    expect(await m.ask("2.0.0")).toEqual({ state: "differs", differing: ALL });
+  });
+
+  test("several matches: the closest one; matches on both sides identify nothing", async () => {
+    const k = kept(["1.0.0", "1.1.0", "2.0.0"], "same");
+    for (const id of ["1.0.0", "1.1.0"]) for (const name of ROOT_HELPER_PROGRAMS) writeFileSync(join(k.releases, id, "scripts", "broker", name), "# " + name + " of same\n");
+    expect((await k.ask("2.0.0")) as unknown).toMatchObject({ kept: { release: "1.1.0", relation: "older" } });
+    const both = kept(["1.0.0", "2.0.0", "3.0.0"], "same");
+    for (const id of ["1.0.0", "3.0.0"]) for (const name of ROOT_HELPER_PROGRAMS) writeFileSync(join(both.releases, id, "scripts", "broker", name), "# " + name + " of same\n");
+    expect(await both.ask("2.0.0")).toEqual({ state: "differs", differing: ALL });
+  });
+
+  test("the command's output: older and newer name the kept release before the programs; differs names only the programs", () => {
+    const k = kept(["1.0.0", "1.1.0", "2.0.0"], "1.1.0");
+    const settingsFile = join(k.root, "broker.json");
+    writeFileSync(settingsFile, JSON.stringify({ namespace: "deckterm", service_uid: ME }));
+    const run = (id: string, extra: string[] = ["--releases", k.releases, "--release-id", id]) => {
+      const proc = Bun.spawnSync(
+        [process.execPath, "--no-env-file", "--no-install", TOOL, "compare", join(k.releases, id, "scripts", "broker"), "--installed", k.installed, "--settings", settingsFile, "--owner-uid", String(ME), ...extra],
+        { cwd: repoRoot, stdout: "pipe", stderr: "pipe" },
+      );
+      return { code: proc.exitCode, out: proc.stdout.toString() };
+    };
+    expect(run("2.0.0")).toEqual({ code: 0, out: "older this 1.1.0 deckterm-broker deckterm-capture deckterm-fs-helper\n" });
+    expect(run("1.0.0")).toEqual({ code: 0, out: "newer this 1.1.0 deckterm-broker deckterm-capture deckterm-fs-helper\n" });
+    expect(run("1.1.0")).toEqual({ code: 0, out: "fits this\n" });
+    expect(run("2.0.0", [])).toEqual({ code: 0, out: "differs this deckterm-broker deckterm-capture deckterm-fs-helper\n" });
+    // --releases and --release-id go together; a release id must match the pattern.
+    expect(run("2.0.0", ["--releases", k.releases]).code).toBe(2);
+    expect(run("2.0.0", ["--releases", k.releases, "--release-id", "../x"]).code).toBe(2);
+    // A settings file nobody can read: "- unreadable", nothing compared.
+    if (ME !== 0) {
+      chmodSync(settingsFile, 0o000);
+      expect(run("2.0.0")).toEqual({ code: 0, out: "- unreadable\n" });
+    }
   });
 });

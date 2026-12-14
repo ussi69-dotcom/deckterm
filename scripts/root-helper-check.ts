@@ -9,15 +9,25 @@
 //
 //   bun --no-env-file --no-install scripts/root-helper-check.ts compare <release's scripts/broker folder>
 //     [--installed <folder>] [--settings <file>] [--owner-uid <user id>]
+//     [--releases <releases folder> --release-id <id of the release asked about>]
 //
-// compare prints one line, "<state> <whose> [names]", made only of fixed words
-// and names from ROOT_HELPER_PROGRAMS (nothing read from a file is printed):
-//   whose: this (the helper's settings file names this account as its service
-//     account), other (it names another account) or unknown (the file is
-//     missing, unreadable or not what the helper's installer writes);
-//   state: fits, differs or missing as readRootHelper says; "-" when the helper
-//     is not this account's (then nothing is compared);
-//   names: with differs, the programs that differ.
+// compare prints one line made only of fixed words, names from
+// ROOT_HELPER_PROGRAMS and release ids that are folder names matching the
+// release id pattern (nothing read from inside a file is printed):
+//   fits this
+//   missing this
+//   older this <release> <names...>   the installed helper IS that kept
+//                                      release's copy, older than the one asked about
+//   newer this <release> <names...>   the same, newer than the one asked about
+//   differs this <names...>           no kept release's copy (or no --releases)
+//   - other | - unknown | - unreadable
+//                                      not this account's helper, or no telling
+//                                      whose: nothing is compared
+// whose: this (the helper's settings file names this account as its service
+//   account), other (it names another account), unknown (the file is not there,
+//   or is not what the helper's installer writes) or unreadable (it is there
+//   but cannot be opened or read).
+// names: the programs that differ from the copy of the release asked about.
 // Exit 0 with that line; 3 when the release's copy cannot be read (the folder
 // given, or any of its three programs: nothing was compared); 2 for a wrong
 // command line.
@@ -30,9 +40,10 @@
 
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, type FileHandle } from "node:fs/promises";
+import { lstat, open, readdir, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { BROKER_INSTALLED_FILES } from "../backend/services/broker-client";
+import { RELEASE_ID_PATTERN, isCheckoutReleaseId, isOlderVersion } from "./release-version";
 
 /** The installed programs, in the order the helper's installer copies them.
  *  The server's own list (BROKER_INSTALLED_FILES, kept equal to the helper's
@@ -51,12 +62,14 @@ const MAX_SETTINGS_BYTES = 1024 * 1024;
 export type RootHelperState =
   | { state: "missing" }
   | { state: "fits" }
-  /** differing: names from ROOT_HELPER_PROGRAMS only, in that order. */
-  | { state: "differs"; differing: string[] }
+  /** differing: names from ROOT_HELPER_PROGRAMS only, in that order. kept:
+   *  the kept release whose copy the installed helper is, and whether that
+   *  release is older or newer than the one asked about (left out: none). */
+  | { state: "differs"; differing: string[]; kept?: { release: string; relation: "older" | "newer" } }
   /** The release's own copy could not be read: nothing was compared. */
   | { state: "release-unreadable" };
 
-export type RootHelperOwner = "this" | "other" | "unknown";
+export type RootHelperOwner = "this" | "other" | "unknown" | "unreadable";
 
 export type RootHelperReading = RootHelperState & { owner: RootHelperOwner };
 
@@ -73,6 +86,9 @@ export type RootHelperPaths = {
   /** The user id an installed program must belong to: root (0). Test seam
    *  only: a test cannot make a file that belongs to root. */
   ownerUid?: number;
+  /** When the helper differs: the releases folder whose kept releases it is
+   *  compared with, and the id of the release asked about (for the order). */
+  kept?: { releasesDir: string; releaseId: string };
 };
 
 /** The modes install-broker.sh gives each program (0755): run by everyone,
@@ -125,18 +141,27 @@ async function hashFile(path: string, owner: number | null): Promise<string | nu
 }
 
 /** Whose helper it is: the settings file's service_uid compared with uid.
- *  The file's last step must not be a link; at most MAX_SETTINGS_BYTES are read. */
+ *  "unknown" when the file is not there (ENOENT, ENOTDIR) or is not what the
+ *  helper's installer writes; "unreadable" for every other failure to open
+ *  or read it (another account's file in a closed folder, a link at its last
+ *  step): then nobody can tell whose it is. At most MAX_SETTINGS_BYTES are read. */
 export async function readRootHelperOwner(settingsFile: string, uid: number): Promise<RootHelperOwner> {
   let handle: FileHandle;
   try {
     handle = await open(settingsFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch {
-    return "unknown";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? "unknown" : "unreadable";
   }
   try {
     const info = await handle.stat();
     if (!info.isFile()) return "unknown";
-    const data = await readBounded(handle, MAX_SETTINGS_BYTES);
+    let data: Buffer | null;
+    try {
+      data = await readBounded(handle, MAX_SETTINGS_BYTES);
+    } catch {
+      return "unreadable";
+    }
     if (data === null) return "unknown";
     const value: unknown = JSON.parse(data.toString("utf8"));
     if (!value || typeof value !== "object" || Array.isArray(value)) return "unknown";
@@ -175,11 +200,56 @@ export async function compareRootHelper(paths: Omit<RootHelperPaths, "settingsFi
   const folder = await lstat(installedDir).catch(() => null);
   const folderIsReal = folder !== null && folder.isDirectory();
   const differing: string[] = [];
+  const installedHashes: Array<string | null> = [];
   for (const [index, name] of ROOT_HELPER_PROGRAMS.entries()) {
     const installed = folderIsReal ? await hashFile(join(installedDir, name), ownerUid) : null;
+    installedHashes.push(installed);
     if (installed === null || installed !== release[index]) differing.push(name);
   }
-  return differing.length === 0 ? { state: "fits" } : { state: "differs", differing };
+  if (differing.length === 0) return { state: "fits" };
+  const kept = paths.kept ? await identifyKeptRelease(installedHashes, paths.kept.releasesDir, paths.kept.releaseId) : null;
+  return kept ? { state: "differs", differing, kept } : { state: "differs", differing };
+}
+
+/**
+ * Which kept release the installed helper is a copy of: the releases folder's
+ * own folders (not links), named by a release id, other than the one asked
+ * about, whose three programs all equal the installed ones (which passed the
+ * rules of "fits": root's, modes, regular files). Only a release that is
+ * older or newer than the one asked about as a Semantic Version counts (the
+ * order of scripts/install-record.ts), and never a checkout's id; several matches on both sides, or none
+ * that can be ordered, identify nothing. Of several older ones the newest is
+ * named, of several newer ones the oldest.
+ */
+async function identifyKeptRelease(
+  installed: Array<string | null>,
+  releasesDir: string,
+  asked: string,
+): Promise<{ release: string; relation: "older" | "newer" } | null> {
+  if (installed.some((hash) => hash === null) || !RELEASE_ID_PATTERN.test(asked) || isCheckoutReleaseId(asked)) return null;
+  const names = await readdir(releasesDir).catch(() => [] as string[]);
+  const older: string[] = [];
+  const newer: string[] = [];
+  for (const name of names.sort()) {
+    // A checkout's id (version-commit) is never ordered.
+    if (name === asked || !RELEASE_ID_PATTERN.test(name) || isCheckoutReleaseId(name)) continue;
+    const info = await lstat(join(releasesDir, name)).catch(() => null);
+    if (!info || !info.isDirectory()) continue;
+    let same = true;
+    for (const [index, program] of ROOT_HELPER_PROGRAMS.entries()) {
+      if ((await hashFile(join(releasesDir, name, "scripts", "broker", program), null)) !== installed[index]) {
+        same = false;
+        break;
+      }
+    }
+    if (!same) continue;
+    if (isOlderVersion(name, asked)) older.push(name);
+    else if (isOlderVersion(asked, name)) newer.push(name);
+  }
+  if (older.length > 0 && newer.length > 0) return null;
+  if (older.length > 0) return { release: older.reduce((a, b) => (isOlderVersion(a, b) ? b : a)), relation: "older" };
+  if (newer.length > 0) return { release: newer.reduce((a, b) => (isOlderVersion(b, a) ? b : a)), relation: "newer" };
+  return null;
 }
 
 /** The whole reading: the programs compared with this release's copy, and
@@ -196,7 +266,7 @@ export function helperNames(differing: readonly string[]): string {
 }
 
 const USAGE =
-  "usage: root-helper-check.ts compare <release's scripts/broker folder> [--installed <folder>] [--settings <file>] [--owner-uid <user id>]";
+  "usage: root-helper-check.ts compare <release's scripts/broker folder> [--installed <folder>] [--settings <file>] [--owner-uid <user id>] [--releases <folder> --release-id <id>]";
 
 async function main(argv: string[]): Promise<number> {
   const [command, releaseDir, ...rest] = argv;
@@ -207,6 +277,8 @@ async function main(argv: string[]): Promise<number> {
   let installedDir = ROOT_HELPER_DIR;
   let settingsFile = ROOT_HELPER_SETTINGS;
   let ownerUid = 0;
+  let releasesDir: string | null = null;
+  let releaseId: string | null = null;
   for (let i = 0; i < rest.length; i += 2) {
     const [option, value] = [rest[i], rest[i + 1]];
     if (value === undefined) {
@@ -216,6 +288,8 @@ async function main(argv: string[]): Promise<number> {
     if (option === "--installed" && isAbsolute(value)) installedDir = value;
     else if (option === "--settings" && isAbsolute(value)) settingsFile = value;
     else if (option === "--owner-uid" && /^[0-9]{1,10}$/.test(value)) ownerUid = Number(value);
+    else if (option === "--releases" && isAbsolute(value)) releasesDir = value;
+    else if (option === "--release-id" && RELEASE_ID_PATTERN.test(value)) releaseId = value;
     else {
       console.error(USAGE);
       return 2;
@@ -232,13 +306,23 @@ async function main(argv: string[]): Promise<number> {
     console.error("this release's copy of the root helper is not a folder that can be read");
     return 3;
   }
-  const reading = await compareRootHelper({ installedDir, releaseDir, ownerUid });
+  if ((releasesDir === null) !== (releaseId === null)) {
+    console.error(USAGE);
+    return 2;
+  }
+  const kept = releasesDir !== null && releaseId !== null ? { releasesDir, releaseId } : undefined;
+  const reading = await compareRootHelper({ installedDir, releaseDir, ownerUid, kept });
   if (reading.state === "release-unreadable") {
     console.error("this release's copy of the root helper cannot be read");
     return 3;
   }
-  const names = reading.state === "differs" ? reading.differing : [];
-  process.stdout.write([reading.state, owner, ...names].join(" ") + "\n");
+  if (reading.state !== "differs") {
+    process.stdout.write(reading.state + " " + owner + "\n");
+  } else if (reading.kept) {
+    process.stdout.write([reading.kept.relation, owner, reading.kept.release, ...reading.differing].join(" ") + "\n");
+  } else {
+    process.stdout.write(["differs", owner, ...reading.differing].join(" ") + "\n");
+  }
   return 0;
 }
 

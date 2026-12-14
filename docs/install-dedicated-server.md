@@ -294,18 +294,34 @@ in `~/apps/deckterm/shared/.env`, section 7) and the root helper installed on th
 server differs from the running release's copy, or is not installed, the run says
 "DeckTerm is already installed" and prints the root step for isolation for the
 running release: the commands that make the root-owned copy and the line that
-runs it, as in section 7. A missing helper is "One thing is left for an
-administrator". A helper that differs is said as seen, with the names of the
-programs, and one condition: the installer cannot tell a newer root helper from
-an older one, so if you installed a newer release's root helper on purpose
-(before upgrading to that release, or the server was rolled back from it),
-nothing is needed, because a newer root helper still serves this release;
-otherwise run the root step it prints (its heading says "when it is needed"). The
-run changes nothing and ends with exit status 1, like any run that stops at the
-root step. When the helper's settings file names another account, the run is
-refused instead: one machine holds one root helper, so a second DeckTerm with
-per-user isolation cannot use it; choose no isolation or another machine. The
-same refusal stops a new install with `--isolation` on such a machine. When this
+runs it, as in section 7. A helper that differs is compared with the copy of
+every release kept in `~/apps/deckterm/releases`, so the run says which one it
+is:
+
+- the copy of an OLDER kept release (the usual case after an upgrade): "One
+  thing is left for an administrator", and the root step;
+- the copy of a NEWER kept release (the usual case after a rollback): "Nothing
+  to do" with one more line, that it still serves this release; nothing is
+  needed, and the run ends with exit status 0;
+- the copy of no kept release: the one case the installer cannot tell. If a
+  newer release's root helper was installed on this server before upgrading to
+  that release (the safe order of section 7), nothing is needed; otherwise (the
+  usual case) run the root step it prints (its heading says "when it is
+  needed");
+- not installed: "One thing is left for an administrator", and the root step.
+
+After that root step, restart DeckTerm as the service account
+(`systemctl --user restart deckterm.service`; people's terminals stay): DeckTerm
+reads the root helper when it starts. A run that prints the root step changes
+nothing and ends with exit status 1, like any run that stops at the root step.
+When the helper's settings file names another account, the run is refused
+instead: one machine holds one root helper, so a second DeckTerm with per-user
+isolation cannot use it; choose no isolation or another machine. When that file
+is there but this account cannot read it, the run is refused too, because
+nobody can tell whose the helper is: an administrator makes it readable as the
+helper's installer leaves it (the file mode 0644, `/etc/deckterm` mode 0755), or
+you choose no isolation. Both refusals also stop a new install with
+`--isolation` on such a machine. When this
 release's own copy of the root helper cannot be read, a new install with
 `--isolation` is refused, and an installed server says "Nothing to do" (nothing
 can be compared).
@@ -635,13 +651,27 @@ With per-user isolation the root helper is not part of the release (section 7).
 When its settings file names the service account, the upgrade compares it with
 the new release's copy at the end. When they match it prints "Checked: the root
 helper installed on this server is release <version>'s copy." When they differ,
-it prints after the "Done" lines "One more step may be left for an
-administrator", with the names of the programs that differ, and the condition:
-unless you kept a newer release's root helper on purpose (the safe order in
-section 7), which needs nothing, run the root step again from a root-owned copy
-of the new release (section 7, "After every upgrade"). When its program is
-missing, it says so and gives the root step without a condition. Either way the
-upgrade has succeeded and ends with exit status 0. When the comparison itself cannot
+it compares the installed helper with the copy of every release kept in
+`~/apps/deckterm/releases` and says which one it is:
+
+- an OLDER kept release's copy (the usual case): after the "Done" lines, "One
+  more step is left for an administrator", with the names of the programs, and
+  the root step from a root-owned copy of the new release (section 7, "After
+  every upgrade");
+- a NEWER kept release's copy: a "Checked:" line that it still serves the new
+  release, and nothing to do;
+- the copy of no kept release: "One more step may be left for an
+  administrator", with the condition an administrator decides by a fact: if a
+  newer release's root helper was installed on this server before upgrading to
+  that release (the safe order of section 7), nothing is needed; otherwise (the
+  usual case) the root step;
+- not installed: the root step, with no condition.
+
+After the root step, restart DeckTerm as the service account
+(`systemctl --user restart deckterm.service`; people's terminals stay): DeckTerm
+reads the root helper when it starts, and its Setup doctor keeps naming the old
+difference until then. Either way the upgrade has succeeded and ends with exit
+status 0. When the comparison itself cannot
 run, it says "Not checked:" and why, and the upgrade's outcome stays the same.
 
 When the release driver stops, the new release is not running and the command
@@ -653,11 +683,12 @@ after the switch, only in the service's own log:
 journalctl --user -u deckterm.service -n 200 --no-pager
 ```
 
-When the installed root helper differs from the new release's copy, it adds a
-condition: if the installed helper is older than that release's, a release that
-needs a newer one refuses to start, and the safe order is the root step from a
-root-owned copy of that release first, then `upgrade.sh` again; if you kept a
-newer release's helper on purpose, the helper is not the reason.
+When the installed root helper differs from the new release's copy, it adds
+which one it is: an older kept release's copy, with the safe order (the root step
+from a root-owned copy of the new release first, then `upgrade.sh` again, which
+restarts DeckTerm itself); a newer kept release's copy, which is not the reason;
+or the copy of no kept release, with the same condition as above and then the
+safe order.
 
 ## 5. Roll back
 
@@ -672,11 +703,13 @@ that it answers, and switches back by itself when it does not. On success it end
 with "Done: DeckTerm <release> is running". The driver keeps the five newest
 releases, so a rollback can reach only those. A rollback does not change the root
 helper of per-user isolation (section 7): when the installed one differs from the
-copy of the release now running, it says so, and that the difference alone does
-not show which is newer: a newer release's helper (such as the one of the release
-you came back from) still serves this release and needs no action, although the
-Setup doctor reports files that differ; one older than this release's needs the
-root step again; when the rollback does not
+copy of the release now running, it says which kept release's copy it is: a
+newer one (the usual case after a rollback) still serves this release and needs
+no action, although the Setup doctor reports files that differ; an older one
+needs the root step again and then a restart of DeckTerm
+(`systemctl --user restart deckterm.service`); the copy of no kept release gets
+the same condition as the upgrade. When the comparison cannot run it says "Not
+checked:" and why. When the rollback does not
 finish it says where the reason is, as the upgrade does (the lines above, or
 `journalctl --user -u deckterm.service -n 200 --no-pager` when the release did not
 start or did not answer).
@@ -990,10 +1023,22 @@ safe order: a newer root helper still serves the older release, while a release
 that needs a newer protocol than the installed helper speaks refuses to start
 ("speaks protocol N; this release needs protocol M").
 
+DeckTerm reads the root helper when it starts: the protocol it uses, the
+warning in its log and the Setup doctor's report all come from that start. So a
+root step that runs AFTER the upgrade needs a restart of DeckTerm, as the
+service account:
+
+```bash
+systemctl --user restart deckterm.service   # people's terminals stay
+```
+
+In the safe order (root step first, upgrade after) the upgrade's own restart does
+it.
+
 The two commands you run say it themselves. At the end of an upgrade,
-`upgrade.sh` says when the installed root helper differs from the new release's
-copy, and when the driver stops it names the helper when it differs from the
-new release's copy (section 4). Running the installer again on this server,
+`upgrade.sh` says which kept release's copy the installed root helper is when it
+differs from the new release's copy, and whether anything is left, and when the
+driver stops it says whether the helper can be the reason (section 4). Running the installer again on this server,
 `bash ~/apps/deckterm/current/scripts/install.sh --isolation`, prints the exact
 root step for the running release (section 1.4). Both only print: neither runs
 the root step or `sudo`. When the protocol fits but

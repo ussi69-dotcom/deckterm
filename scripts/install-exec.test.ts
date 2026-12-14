@@ -2083,14 +2083,14 @@ describe("an installed server that uses per-user isolation", () => {
     expect(await runInstaller(ARGS, deps(p, lines, over))).toBe(1);
     const text = lines.join("\n");
     expect(lines[0]).toStartWith("DeckTerm is already installed for " + USER + " (~/apps/deckterm/shared/install.json); nothing was changed.");
-    expect(lines[1]).toStartWith("Unless you installed a newer release's root helper on purpose");
+    expect(lines[1]).toStartWith("If a newer release's root helper was installed on this server before upgrading to that release");
     expect(lines[2]).toBe("The root step, when it is needed (see above), runs once, as root. What it would fix:");
     expect(text).toContain("  - the root helper installed on this server differs from the copy in the running release " + REPO_VERSION + " (deckterm-capture)");
     // The running release is a checkout's: no download, its archive by name.
     expect(text).toContain("  sudo tar -xzf deckterm-" + REPO_VERSION + ".tar.gz --strip-components=1");
     expect(text).not.toContain("curl -fLO");
     expect(text).toContain("  sudo bash /usr/local/src/deckterm/scripts/install-root.sh --user " + USER + " --isolation");
-    expect(lines.at(-1)).toBe('Once it has run, this command says "Nothing to do" again.');
+    expect(lines.at(-1)).toBe('After it has run, restart DeckTerm as this account (systemctl --user restart deckterm.service; people\'s terminals stay), because DeckTerm reads the root helper when it starts. Then this command says "Nothing to do" again.');
     expect(snapshot(p.home)).toEqual(before);
     expect(readLog(p, "sudo.log")).toBe("");
     // With --sudo nothing runs as root either: this root step needs a root-owned copy.
@@ -2218,5 +2218,64 @@ describe("a new machine with --isolation and a root helper already there", () =>
     const facts = await gatherFacts(parseArgs([...ARGS, "--isolation"]), deps(fits.p, [], fits.over));
     expect(facts.helper?.source).toEqual({ state: "fits" });
     expect(facts.helper?.owner).toBe("this");
+  });
+});
+
+// Round 4: through gatherFacts, which kept release the helper is, and a
+// package.json that is not JSON never ends the installer with an exception.
+describe("round 4 through the real facts", () => {
+  const PROGRAMS = ["deckterm-broker", "deckterm-capture", "deckterm-fs-helper"];
+  async function installed(helperOf: string) {
+    const p = await sandbox();
+    expect(await runInstaller(ARGS, deps(p, []))).toBe(0);
+    const layout = layoutFor(p.home);
+    const helperDir = join(p.root, "helper-lib");
+    const helperSettingsFile = join(p.root, "helper-etc", "broker.json");
+    mkdirSync(helperDir, { mode: 0o755 });
+    mkdirSync(dirname(helperSettingsFile));
+    writeFileSync(helperSettingsFile, JSON.stringify({ namespace: "deckterm", service_uid: process.getuid!() }));
+    // The running release REPO_VERSION, and kept releases 0.0.1 and 99.0.0.
+    for (const id of [REPO_VERSION, "0.0.1", "99.0.0"]) {
+      const dir = join(layout.releasesDir, id);
+      mkdirSync(join(dir, "scripts", "broker"), { recursive: true });
+      writeFileSync(join(dir, "package.json"), JSON.stringify({ version: id }));
+      for (const name of PROGRAMS) writeFileSync(join(dir, "scripts", "broker", name), "# " + name + " of " + id + "\n");
+    }
+    for (const name of PROGRAMS) {
+      writeFileSync(join(helperDir, name), "# " + name + " of " + helperOf + "\n");
+      chmodSync(join(helperDir, name), 0o755);
+    }
+    writeFileSync(layout.settingsFile, readFileSync(layout.settingsFile, "utf8") + "DECKTERM_OS_ISOLATION=1\n");
+    return { p, layout, over: { helperDir, helperSettingsFile, helperOwnerUid: process.getuid!() } };
+  }
+
+  test("an older kept release's copy: the plain root step, exit 1", async () => {
+    const { p, over } = await installed("0.0.1");
+    const lines: string[] = [];
+    expect(await runInstaller(ARGS, deps(p, lines, over))).toBe(1);
+    expect(lines[0]).toContain("the root helper installed on this server is release 0.0.1's copy, older than the copy in the running release " + REPO_VERSION);
+    expect(lines).toContain("The root step has to run again, once, as root. It is needed because:");
+  });
+
+  test("a newer kept release's copy: Nothing to do with the added line, exit 0", async () => {
+    const { p, over } = await installed("99.0.0");
+    const lines: string[] = [];
+    expect(await runInstaller(ARGS, deps(p, lines, over))).toBe(0);
+    expect(lines[0]).toStartWith("Nothing to do");
+    expect(lines[1]).toStartWith("The root helper installed on this server is release 99.0.0's copy, newer than the running release " + REPO_VERSION + "'s");
+  });
+
+  test("a package.json that is not JSON, in the tree to install or in the running release: no exception", async () => {
+    const p = await sandbox();
+    writeFileSync(join(p.src, "package.json"), "{ not json");
+    const lines: string[] = [];
+    expect(await runInstaller(ARGS, deps(p, lines))).toBe(1);
+    expect(lines.join("\n")).toContain("the release to install has no readable version");
+    const q = await installed("0.0.1");
+    writeFileSync(join(q.layout.releasesDir, REPO_VERSION, "package.json"), "{ not json");
+    const qLines: string[] = [];
+    expect(await runInstaller(ARGS, deps(q.p, qLines, q.over))).toBe(1);
+    // The running release cannot be named, so the generic copy lines.
+    expect(qLines.join("\n")).toContain("differs from the copy in the running release (");
   });
 });
