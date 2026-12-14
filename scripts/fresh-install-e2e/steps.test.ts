@@ -3,7 +3,7 @@
 // (fresh-install.e2e.test.ts) runs only in CI through run.sh; these checks
 // run anywhere: no account, no root, no network.
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { isPlaceholderValue } from "../../backend/doctor-rules";
@@ -13,14 +13,20 @@ import * as S from "./steps";
 import { redirectedEntraUrl } from "./entra-redirect-preload";
 import { uncoveredTests } from "../check-test-census";
 import {
+  GUIDE_INPUT_ENDED,
+  GUIDE_PLAN_CHANGED,
+  GUIDE_ROOT_STEP_AGAIN,
   formatPlan,
   forbiddenCharacter,
   layoutFor,
+  lineReader,
   parseArgs,
   planInstall,
+  runInstaller,
   tokenCommand,
   type InstallFacts,
   type InstallPlan,
+  type MainDeps,
 } from "../install";
 import {
   JOB_LIMIT_SECONDS,
@@ -596,4 +602,293 @@ describe("the restore pass (restore R2)", () => {
     });
     expect(S.restoredLines("restore-state refused: DeckTerm is running on this state folder; nothing was changed")).toBeNull();
   });
+});
+
+// The guided pass (job fresh-install-guide): bash scripts/install.sh --guide
+// with the answers piped in.
+describe("the guided pass", () => {
+  const installSource = readFileSync(join(repoRoot, "scripts", "install.ts"), "utf8");
+  const values = {
+    origin: PUBLIC_ORIGIN,
+    team: S.GUIDE_TEAM,
+    aud: AUD,
+    tenant: "5d0c9e3a-7b21-4f6e-9a8d-2c4b6e8f0a13",
+    client: "b7e1a2c3-4d5f-4061-8a7b-9c0d1e2f3a4b",
+    home: HOME,
+  };
+  const WAY_NAMES: S.GuideWay[] = ["access", "tunnel", "entra"];
+
+  test("its steps G01 to G12, each named once, inside its own job's 20 minutes", () => {
+    expect(S.GUIDE_PHASES.map((p) => p.id)).toEqual(Array.from({ length: 12 }, (_, i) => "G" + String(i + 1).padStart(2, "0")));
+    expect(new Set(S.GUIDE_PHASES.map((p) => p.title)).size).toBe(S.GUIDE_PHASES.length);
+    for (const p of S.GUIDE_PHASES) expect(p.expectedSeconds).toBeLessThanOrEqual(p.limitSeconds);
+    const limits = [PREFLIGHT, ...S.GUIDE_PHASES].reduce((sum, p) => sum + p.limitSeconds, 0);
+    expect(limits + JOB_OVERHEAD_SECONDS).toBeLessThanOrEqual(S.GUIDE_JOB_LIMIT_SECONDS);
+    expect(S.listGuideSteps().at(-1)).toContain("fresh-install-guide");
+    expect(S.listGuideSteps().at(-1)).toContain("inside the job's 20 min");
+    expect(() => S.guidePhase("G99")).toThrow();
+  });
+
+  test("the privileged guided test defines every step once, in order, and is armed only by its own mark", () => {
+    const source = readFileSync(join(import.meta.dir, "guide.e2e.test.ts"), "utf8");
+    expect([...source.matchAll(/^step\("(G\d{2})"/gm)].map((m) => m[1])).toEqual(S.GUIDE_PHASES.map((p) => p.id));
+    expect(source).toContain('process.env.FRESH_INSTALL_E2E === "guide"');
+  });
+
+  test("a fourth CI job runs run.sh --guide on its own machine, with the first job's runner, dependency and time limit", () => {
+    const ci = readFileSync(join(repoRoot, ".github", "workflows", "ci.yml"), "utf8");
+    const start = ci.indexOf("\n  fresh-install-guide:\n");
+    expect(start).toBeGreaterThan(0);
+    const rest = ci.slice(start + 1);
+    const next = rest.slice(1).search(/\n {2}[a-z][\w-]*:\n/);
+    const job = next < 0 ? rest : rest.slice(0, next + 1);
+    expect(job).toContain("needs: unit");
+    expect(job).toContain("runs-on: ubuntu-24.04");
+    expect(job).toContain("timeout-minutes: " + S.GUIDE_JOB_LIMIT_SECONDS / 60);
+    expect(job).toContain("run: bash scripts/fresh-install-e2e/run.sh --guide");
+    expect(job).toContain("if: failure()");
+    // The root step installs tmux; the job must not do it for the installer.
+    expect(job).not.toContain("apt-get");
+  });
+
+  test("run.sh --guide outside CI refuses as the other passes do; an extra argument gets the usage line", () => {
+    const env = { PATH: "/usr/bin:/bin", HOME: "/nonexistent", LANG: "C.UTF-8" };
+    const guided = Bun.spawnSync(["bash", join(import.meta.dir, "run.sh"), "--guide"], { env });
+    expect(guided.exitCode).toBe(1);
+    expect(guided.stderr.toString()).toContain("throwaway GitHub-hosted machine");
+    const bogus = Bun.spawnSync(["bash", join(import.meta.dir, "run.sh"), "--guide", "--extra"], { env });
+    expect(bogus.exitCode).toBe(2);
+    expect(bogus.stderr.toString()).toContain("--guide");
+  });
+
+  test("the sentences and questions the pass reads are the installer's own, word for word", () => {
+    for (const line of [S.GUIDE_COMMAND_INTRO, S.GUIDE_INSTALL_NOW, S.GUIDE_NOTHING_INSTALLED, S.GUIDE_INSTALLING, S.GUIDE_NOT_ACCEPTED, S.INSTALLED_AND_RUNNING]) {
+      expect([line, installSource.includes(line)]).toEqual([line, true]);
+    }
+    for (const way of WAY_NAMES) {
+      for (const prompt of S.guideCase(way, values).prompts) expect([way, prompt, installSource.includes(prompt)]).toEqual([way, prompt, true]);
+    }
+    const facts = freshFacts({ userManager: true });
+    expect(printed(planFor(facts), facts).split("\n")[0]).toBe(S.PLAN_NOT_READY);
+  });
+
+  test("the typed values pass the installer's refusals honestly, and way 1's answers make the first pass's command", () => {
+    expect(isPlaceholderValue(S.GUIDE_TEAM)).toBe(false);
+    expect(S.GUIDE_TEAM).toMatch(/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/);
+    expect(S.guideCase("access", values).args).toEqual(installerArgs({ origin: PUBLIC_ORIGIN, team: S.GUIDE_TEAM, aud: AUD }));
+    for (const way of WAY_NAMES) {
+      const c = S.guideCase(way, values);
+      expect([way, c.answers.length]).toEqual([way, c.prompts.length]);
+      expect(parseArgs(c.args).mode).toBe("install");
+    }
+    expect(S.guideCase("entra", values).args).toContain(HOME + "/" + S.SIGN_IN_FILES_FOLDER + "/" + S.SIGN_IN_KEY_FILE);
+    expect(S.guideInput(["", "a"], "y")).toBe("\na\ny\n");
+    expect(S.guideInput(["", "a"])).toBe("\na\n");
+    expect(() => S.guideInput(["a\nb"])).toThrow();
+    expect(() => S.guideCase("access", { ...values, team: "two words" })).toThrow();
+  });
+
+  test("the settings the pass expects are exactly the ones the installer's plan writes for way 1's answers", () => {
+    const facts = freshFacts(afterRootStep);
+    const plan = planInstall(facts, parseArgs(S.guideCase("access", values).args));
+    if (plan.status !== "ready") throw new Error("the plan is " + plan.status);
+    const action = plan.steps.map((s) => s.action).find((a) => a.kind === "settings");
+    if (!action || action.kind !== "settings") throw new Error("the plan writes no settings file");
+    const port = S.plannedRelease(plan.steps.map((s) => s.title))!.port;
+    const want = S.guideSettingsExpected({ origin: PUBLIC_ORIGIN, team: S.GUIDE_TEAM, aud: AUD, port, home: HOME });
+    expect(action.values).toEqual(want.expected);
+    for (const name of want.absent) expect(name in action.values).toBe(false);
+  });
+
+  test("reading the plan: its steps, the steps carried out, and the release and ports of the driver's step", () => {
+    const facts = freshFacts(afterRootStep);
+    const plan = planFor(facts);
+    if (plan.status !== "ready") throw new Error("the plan is " + plan.status);
+    const titles = plan.steps.map((s) => s.title).filter((t) => !t.startsWith("("));
+    expect(S.plannedSteps(formatPlan(plan, facts, true).join("\n"))).toEqual(titles);
+    expect(S.plannedRelease(titles)).toEqual({ release: "1.0.0", trialPort: 4273, port: 4173 });
+    expect(S.plannedRelease(["Create the state folder (0700)"])).toBeNull();
+    expect(S.plannedSteps("no plan here")).toEqual([]);
+    expect(S.carriedOutSteps("[1] a\n[deploy] driver line\n[3] out of order\n[2] b\r\n")).toEqual(["a", "b"]);
+  });
+
+  test("the command to keep: its folder and options are read back; quotes and shell characters are refused", () => {
+    const line = "cd " + SOURCE + " && bash scripts/install.sh --public-origin " + PUBLIC_ORIGIN + " --with-backup";
+    expect(S.guideCommand("x\n" + S.GUIDE_COMMAND_INTRO + "\n  " + line + "\n")).toEqual({
+      line,
+      folder: SOURCE,
+      args: ["--public-origin", PUBLIC_ORIGIN, "--with-backup"],
+    });
+    for (const bad of [line + "; id", line + " $(id)", line.replace("cd " + SOURCE, "cd 'a b'"), line + " | sh", "bash scripts/install.sh --guide"]) {
+      expect(() => S.guideCommand(S.GUIDE_COMMAND_INTRO + "\n" + bad + "\n")).toThrow();
+    }
+    expect(() => S.guideCommand("no command")).toThrow();
+    expect(S.lineAfter("a\n  lead  \nnext\n", "lead")).toBe("next");
+    expect(S.lineAfter("a\nlead", "lead")).toBeNull();
+  });
+
+  test("the questions asked: a missing question, a refused answer and a question nobody answered are named", () => {
+    const c = S.guideCase("tunnel", values);
+    const asked = c.prompts.map((p) => "\nWhy:\n" + p).join("");
+    expect(S.questionProblems(asked, c, null)).toEqual([]);
+    expect(S.questionProblems(asked + "\n" + S.GUIDE_INSTALL_NOW, c, S.GUIDE_INSTALL_NOW)).toEqual([]);
+    expect(S.questionProblems(asked, c, S.GUIDE_INSTALL_NOW)[0]).toContain("did not ask");
+    expect(S.questionProblems(asked.replace("Address: ", "Address: \nNot accepted: no\nAddress: "), c, null)[0]).toContain("did not accept");
+    expect(S.questionProblems(asked + "\nThe local port.\nPort [first free]: ", c, null)[0]).toContain("asked more");
+    // After a yes the installer's own commands write there too.
+    const installing = asked + "\n" + S.GUIDE_INSTALL_NOW + "release driver: Not accepted: is not a question\n";
+    expect(S.questionProblems(installing, c, S.GUIDE_INSTALL_NOW, true)).toEqual([]);
+    expect(S.questionProblems(installing, c, S.GUIDE_INSTALL_NOW)[0]).toContain("asked more");
+  });
+
+  test("the home listing: added, removed and changed paths are named, nothing else", () => {
+    const before = "d 700 1001 4096 1.0 /home/deckterm\nf 600 1001 10 2.0 /home/deckterm/a b";
+    expect(S.listingDifferences(before, before)).toEqual([]);
+    const after = "d 700 1001 4096 3.0 /home/deckterm\nf 600 1001 10 2.0 /home/deckterm/a b\nf 600 1001 1 4.0 /home/deckterm/new";
+    expect(S.listingDifferences(before, after)).toEqual(["changed /home/deckterm", "added /home/deckterm/new"]);
+    expect(S.listingDifferences(after, before)).toEqual(["changed /home/deckterm", "removed /home/deckterm/new"]);
+    expect(S.LISTING_FORMAT).toBe("%y %m %U %s %T@ %p\\n");
+  });
+
+  // The real guide and its real line reader, fed the bytes the pass pipes in,
+  // on a machine of stand-ins (as scripts/install-guide.test.ts builds it):
+  // proves that every answer lands on its question and that the pass's
+  // readers understand what the guide prints, without root or a service.
+  test("the piped answers of each way are taken at their questions, and the pass reads what the guide prints", async () => {
+    const top = mkdtempSync(join(tmpdir(), "guide-pass-"));
+    try {
+      const user = Bun.spawnSync(["id", "-un"]).stdout.toString().trim();
+      const trusted: string[] = [];
+      for (let d = realpathSync(tmpdir()); ; d = dirname(d)) {
+        trusted.push(d);
+        if (d === "/") break;
+      }
+      const tool = (dir: string, name: string, body: string) => writeFileSync(join(dir, name), "#!/usr/bin/env bash\n" + body + "\n", { mode: 0o755 });
+      const box = (name: string, rootStepDone: boolean) => {
+        const root = join(top, name);
+        const p = { root, home: join(root, "home"), bin: join(root, "bin"), src: join(root, "src"), etc: join(root, "etc") };
+        for (const dir of [p.home, p.bin, join(p.src, "scripts"), join(p.src, "deploy", "systemd"), join(p.src, "deploy", "needrestart"), p.etc, join(p.home, ".bun", "bin")]) {
+          mkdirSync(dir, { recursive: true, mode: 0o700 });
+        }
+        const boxLine = 'box=$(cd "$HOME/.." && pwd)';
+        tool(p.bin, "systemctl", [
+          'case "$*" in',
+          '  "--user show-environment") exit 0 ;;',
+          '  "--user cat deckterm.service") exit 1 ;;',
+          "esac",
+          'if [[ "$1 $2" == "--user is-active" ]]; then echo inactive; exit 3; fi',
+          "exit 0",
+        ].join("\n"));
+        tool(p.bin, "loginctl", boxLine + '\n[[ -e "$box/linger" ]] && echo yes || echo no');
+        tool(p.bin, "sudo", "exit 1");
+        tool(p.bin, "ss", "exit 0");
+        tool(p.bin, "tmux", "echo 'tmux 3.4'");
+        tool(p.bin, "curl", "exit 1");
+        tool(p.bin, "flock", "exit 0");
+        tool(p.bin, "rsync", "exit 0");
+        tool(join(p.home, ".bun", "bin"), "bun", "echo " + readFileSync(join(repoRoot, ".bun-version"), "utf8").trim());
+        for (const rel of [".bun-version", "package.json", "deploy/systemd/deckterm.service", "deploy/systemd/deckterm-backup.service", "deploy/systemd/deckterm-backup.timer", "deploy/needrestart/deckterm.conf", "scripts/install-root.sh"]) {
+          copyFileSync(join(repoRoot, rel), join(p.src, rel));
+        }
+        // The release driver's stand-in: what the installer checks after it.
+        tool(join(p.src, "scripts"), "deploy_release.sh", [
+          "set -euo pipefail",
+          "for id; do :; done",
+          'mkdir -p "$RELEASES_DIR/$id" "$SCHEMA_CONTRACTS_DIR"',
+          'ln -s "$RELEASES_DIR/$id" "$CURRENT_LINK"',
+          "echo '{}' >\"$SCHEMA_CONTRACTS_DIR/$id.json\"",
+          "state=$(grep '^DECKTERM_STATE_DIR=' \"$SHARED_ENV\" | cut -d= -f2-)",
+          ': >"$state/deckterm.db"',
+          'echo "[deploy] stand-in: release $id is serving."',
+        ].join("\n"));
+        if (rootStepDone) {
+          writeFileSync(join(p.root, "linger"), "");
+          copyFileSync(join(repoRoot, "deploy/needrestart/deckterm.conf"), join(p.etc, "needrestart.conf"));
+        }
+        return p;
+      };
+      type Box = ReturnType<typeof box>;
+      const guided = async (p: Box, input: string) => {
+        const out: string[] = [];
+        let stderr = "";
+        const deps: MainDeps = {
+          path: p.bin + ":/usr/bin:/bin",
+          home: p.home,
+          user,
+          uid: process.getuid!(),
+          euid: process.geteuid!(),
+          sourceDir: p.src,
+          xdgRuntimeDir: join(p.root, "run"),
+          servicePath: [p.bin],
+          systemdMarker: p.root,
+          needrestartFile: join(p.etc, "needrestart.conf"),
+          brokerPath: join(p.etc, "no-broker"),
+          systemDropInDirs: [],
+          trustedFolders: trusted,
+          log: (line) => out.push(...line.split("\n")),
+          // The pass pipes its answers in: one stream that ends after the last line.
+          readLine: lineReader(() => new Blob([input]).stream(), (text) => {
+            stderr += text;
+          }),
+          run: async (argv, env) => {
+            const proc = Bun.spawn(argv, { env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+            const [o, e, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+            for (const line of (o + e).split("\n")) if (line) out.push(line);
+            return code;
+          },
+        };
+        const code = await runInstaller(["--guide"], deps);
+        return { code, stdout: out.join("\n") + "\n", stderr };
+      };
+      const valuesFor = (p: Box) => ({ ...values, home: p.home });
+
+      // G05: before the root step (a logged-in account, no lingering, no needrestart exemption).
+      const fresh = box("fresh", false);
+      const way1 = S.guideCase("access", valuesFor(fresh));
+      const first = await guided(fresh, S.guideInput(way1.answers));
+      expect(first.code).toBe(1);
+      expect(S.questionProblems(first.stderr, way1, null)).toEqual([]);
+      const kept = S.guideCommand(first.stdout);
+      expect(kept).toMatchObject({ folder: fresh.src, args: way1.args });
+      expect(S.lineAfter(first.stdout, GUIDE_ROOT_STEP_AGAIN)).toBe(kept.line);
+      expect(first.stdout).toContain(S.PLAN_NOT_READY);
+      expect(first.stderr).not.toContain(S.GUIDE_INSTALL_NOW);
+      expect(S.printedRootStep(first.stdout)).toMatchObject({ script: fresh.src + "/scripts/install-root.sh", user });
+
+      // G07 and G08: after the root step, each way answered up to an n.
+      const ready = box("ready", true);
+      const dir = join(ready.home, S.SIGN_IN_FILES_FOLDER);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const credential = await createTestClientCredential();
+      writeFileSync(join(dir, S.SIGN_IN_KEY_FILE), credential.privateKeyPem, { mode: 0o600 });
+      writeFileSync(join(dir, S.SIGN_IN_CERT_FILE), credential.certificatePem, { mode: 0o644 });
+      for (const way of WAY_NAMES) {
+        const c = S.guideCase(way, valuesFor(ready));
+        const r = await guided(ready, S.guideInput(c.answers, "n"));
+        expect([way, r.code]).toEqual([way, 0]);
+        expect([way, S.questionProblems(r.stderr, c, S.GUIDE_INSTALL_NOW)]).toEqual([way, []]);
+        expect([way, S.guideCommand(r.stdout).args]).toEqual([way, c.args]);
+        expect([way, r.stdout.trimEnd().split("\n").at(-1)]).toEqual([way, S.GUIDE_NOTHING_INSTALLED]);
+        expect([way, S.plannedSteps(r.stdout).length > 0]).toEqual([way, true]);
+        expect(r.stdout).not.toContain(GUIDE_INPUT_ENDED);
+      }
+
+      // G09: way 1 answered y installs (with the stand-ins), exactly the plan it showed.
+      const c = S.guideCase("access", valuesFor(ready));
+      const yes = await guided(ready, S.guideInput(c.answers, "y"));
+      expect(yes.code).toBe(0);
+      expect(S.questionProblems(yes.stderr, c, S.GUIDE_INSTALL_NOW, true)).toEqual([]);
+      expect(yes.stdout).toContain(S.GUIDE_INSTALLING);
+      expect(yes.stdout).not.toContain(GUIDE_PLAN_CHANGED);
+      const planned = S.plannedSteps(yes.stdout);
+      expect(planned.length).toBeGreaterThan(5);
+      expect(S.carriedOutSteps(yes.stdout)).toEqual(planned);
+      expect(yes.stdout).toContain("[deploy] stand-in");
+      expect(S.plannedRelease(planned)).toMatchObject({ port: 4173 });
+      expect(yes.stdout).toContain(S.INSTALLED_AND_RUNNING);
+      expect(S.printedTokenCommand(yes.stdout)).toBe(tokenCommand(layoutFor(ready.home), ready.home));
+    } finally {
+      rmSync(top, { recursive: true, force: true });
+    }
+  }, 120_000);
 });

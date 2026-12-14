@@ -14,6 +14,10 @@
 #                                                  machine, install again and restore
 #                                                  (restore.e2e.test.ts, restore R2),
 #                                                  on its own machine
+#   bash scripts/fresh-install-e2e/run.sh --guide  CI only: install through the guide
+#                                                  (bash scripts/install.sh --guide) with
+#                                                  the answers piped in (guide.e2e.test.ts),
+#                                                  on its own machine
 #   bash scripts/fresh-install-e2e/run.sh --list   prints the steps and their time
 #                                                  budgets; changes nothing
 #
@@ -32,9 +36,12 @@ if [[ "${1:-}" == "--signin" && $# -eq 1 ]]; then
 elif [[ "${1:-}" == "--restore" && $# -eq 1 ]]; then
   pass=restore
   shift
+elif [[ "${1:-}" == "--guide" && $# -eq 1 ]]; then
+  pass=guide
+  shift
 fi
 if [[ $# -ne 0 ]]; then
-  echo "usage: bash scripts/fresh-install-e2e/run.sh [--signin | --restore | --list]" >&2
+  echo "usage: bash scripts/fresh-install-e2e/run.sh [--signin | --restore | --guide | --list]" >&2
   exit 2
 fi
 
@@ -105,6 +112,11 @@ if [[ "$pass" == "restore" ]]; then
   say "R01-R16 install, back up, lose the machine, install again and restore, step by step"
   export FRESH_INSTALL_E2E=restore FRESH_INSTALL_E2E_LOG_DIR="$LOG_DIR"
   exec bun test --timeout 300000 ./scripts/fresh-install-e2e/restore.e2e.test.ts
+fi
+if [[ "$pass" == "guide" ]]; then
+  say "G01-G12 the guided install, with the answers piped in, step by step"
+  export FRESH_INSTALL_E2E=guide FRESH_INSTALL_E2E_LOG_DIR="$LOG_DIR"
+  exec bun test --timeout 300000 ./scripts/fresh-install-e2e/guide.e2e.test.ts
 fi
 say "01-21 the documented install, step by step"
 export FRESH_INSTALL_E2E=1 FRESH_INSTALL_E2E_LOG_DIR="$LOG_DIR"
