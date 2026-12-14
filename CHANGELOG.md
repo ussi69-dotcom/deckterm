@@ -7,10 +7,12 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.3] - 2026-12-14
+
 ### Added
 
 - The installer can ask its questions itself: `bash scripts/install.sh --guide` asks how people will reach DeckTerm (a team behind Cloudflare Access, one person through a Cloudflare Tunnel, or a company with Microsoft Entra ID) and what that way needs, prints the same install as one command together with the plan, and installs only after a final yes. The install guide now starts from a named release download checked with `sha256sum`.
-- The guided install is checked from the first question to a running service on a clean machine each time the code changes: a CI job answers the guide's questions, runs the root step it prints, and checks that a no writes nothing, that a yes installs exactly the plan shown with the settings the answers chose, and that the command the guide prints says "Nothing to do" afterwards.
+- The guided install is checked from the first question to a running service on a clean machine each time the code changes: a CI job answers the guide's questions, runs the root step it prints, and checks that a no writes nothing in the account's home folder, that a yes installs exactly the plan shown with the settings the answers chose, and that the command the guide prints says "Nothing to do" afterwards.
 
 ### Changed
 
