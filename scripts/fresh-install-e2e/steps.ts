@@ -907,7 +907,7 @@ export const ISOLATION_PHASES: Phase[] = [
   { id: "U03", title: "the commit is unpacked from git archive into the account's home", expectedSeconds: 1, limitSeconds: 20 },
   { id: "U04", title: "the sign-in key and certificate are made with the guide's openssl command, and the stand-in issuer starts", expectedSeconds: 1, limitSeconds: 20 },
   { id: "U05", title: "install.sh with company sign-in and --isolation stops before changing anything and prints the root step for isolation: the commands that make a root-owned copy of the release and the line that runs that copy", expectedSeconds: 1, limitSeconds: 20 },
-  { id: "U06", title: "the root-owned copy is made as printed: the folder, the release archive and SHA256SUMS built with scripts/build-release.ts and copied in as root, then checked and unpacked as root", expectedSeconds: 3, limitSeconds: 40 },
+  { id: "U06", title: "the root-owned copy is made as printed: the folder, the release archive and SHA256SUMS built with scripts/build-release.ts (by the CI user, standing in for the build as root the printed sentence asks for) and copied in as root, then checked and unpacked as root under the archive's printed name", expectedSeconds: 3, limitSeconds: 40 },
   { id: "U07", title: "the printed root step runs as root from that copy: lingering is on, the account's own systemd answers and the root helper's own check passes", expectedSeconds: 1, limitSeconds: 75 },
   { id: "U08", title: "install.sh with the same options installs and starts DeckTerm with company sign-in, /api/health names the release, and the installer names how to switch isolation on once the first owner exists", expectedSeconds: 5, limitSeconds: 80 },
   { id: "U09", title: "the test-only preload that sends Entra's address to the stand-in is added through a drop-in and the service restarts with it", expectedSeconds: 1, limitSeconds: 30 },
@@ -920,11 +920,11 @@ export const ISOLATION_PHASES: Phase[] = [
   { id: "U16", title: "systemctl --user restart deckterm.service keeps A's terminal: it is listed, the same shell still runs under A's account and answers", expectedSeconds: 5, limitSeconds: 60 },
   { id: "U17", title: "the Setup doctor reports the root helper as fitting this release and no failed line; every warning is printed", expectedSeconds: 1, limitSeconds: 20 },
   { id: "U18", title: "a stand-in next release is built in a scratch clone: a higher version and one comment line changed in one program of the root helper, its archive and SHA256SUMS made with scripts/build-release.ts and copied in for the service account", expectedSeconds: 8, limitSeconds: 60 },
-  { id: "U19", title: "upgrade.sh --archive --sums (the guide's command for a server without internet access) installs it: Done, then the one more step for an administrator naming the one program that differs; A's terminal is still there and B still cannot attach to it", expectedSeconds: 25, limitSeconds: 150 },
-  { id: "U20", title: "meanwhile the Setup doctor warns that the root helper's files differ, naming that program, and the installer command the upgrade pointed to exits 1, names the difference and prints the root step for the new release", expectedSeconds: 4, limitSeconds: 40 },
-  { id: "U21", title: "the root step runs again from a root-owned copy of the new release, made by the printed lines; the helper's own check passes and A's terminal is still there", expectedSeconds: 6, limitSeconds: 100 },
-  { id: "U22", title: "after the root step the pointed-to installer command says Nothing to do, a new terminal of B runs under B's account with the new helper, and the Setup doctor finds the helper fitting again", expectedSeconds: 10, limitSeconds: 120 },
-  { id: "U23", title: "rollback.sh (the guide's command, no release) goes back to the old release, says the root helper is not changed and needs no action, the installer names the difference with its condition, and A's terminal is still there", expectedSeconds: 20, limitSeconds: 170 },
+  { id: "U19", title: "upgrade.sh --archive --sums (the guide's command for a server without internet access) installs it: Done, then the plain order for an administrator naming the old release whose copy the root helper is and the one program that differs, the restart after the root step and the installer command; A's terminal is still there and B still cannot attach to it", expectedSeconds: 25, limitSeconds: 150 },
+  { id: "U20", title: "meanwhile the Setup doctor warns that the root helper's files differ, naming that program, and the installer command the upgrade pointed to exits 1 with the same plain order, the root step for the new release and the restart after it", expectedSeconds: 4, limitSeconds: 40 },
+  { id: "U21", title: "the root step runs again from a root-owned copy of the new release, made by the printed lines (the archive copied in, as the printed sentence says for a release that is not published on GitHub); the helper's own check passes and A's terminal is still there", expectedSeconds: 6, limitSeconds: 100 },
+  { id: "U22", title: "after the root step the pointed-to installer command says Nothing to do while the Setup doctor still names the old difference; the printed restart makes the doctor find the helper fitting, A's terminal survives it, the wall holds, and a new terminal of B runs under B's account with the new helper", expectedSeconds: 15, limitSeconds: 120 },
+  { id: "U23", title: "rollback.sh (the guide's command, no release) goes back to the old release and says the root helper is the newer release's copy and needs nothing; the installer says Nothing to do with that one added line, the doctor warns of files that differ, and A's terminal is still there", expectedSeconds: 20, limitSeconds: 170 },
   { id: "U99", title: "the job log, the kept outputs, the root helper's log and the journal hold no setup token, no session cookie and no line of the private key", expectedSeconds: 1, limitSeconds: 20 },
 ];
 
@@ -957,21 +957,33 @@ export function listIsolationSteps(): string[] {
 export const ISOLATION_ROOT_COPY_NOTE =
   "per-user isolation installs programs that root will run, so the root step must run from a copy of the release that only root can write: fetch the release as root into a root-owned folder (for example /usr/local/src/deckterm), check it there, and run that copy's scripts/install-root.sh with the same arguments";
 /** Printed before the copy commands when the release is not a published one
- *  (the pass installs from git archive of the commit: no VERSION file). */
+ *  (the pass installs from git archive of the commit: no VERSION file). On a
+ *  real server it asks for an archive built as root from a clone root owns;
+ *  the pass builds it as the CI user, who stands in for the administrator. */
 export const ISOLATION_CHECKOUT_LEAD =
-  "This release is not a published one, so there is nothing to download: build its release archive and SHA256SUMS (scripts/build-release.ts) or copy them into that folder as root, then check and unpack them there:";
+  "This release is not a published one, so there is nothing to download. For per-user isolation a published release is recommended: its checksum and attestation say who built it. From a checkout (for development), build the release archive and SHA256SUMS as root, with scripts/build-release.ts, from a clone that root owns, never from a build the service account made; put them into that folder, then check and unpack them there:";
 /** The line before the command that runs the root-owned copy. */
 export const ISOLATION_RUN_LEAD = "Read the script first, then run:";
 /** The installer's (and section 7's) root-owned folder. */
 export const ROOT_COPY_FOLDER = "/usr/local/src/deckterm";
-/** The placeholder the installer prints for the archive's version. */
-export const VERSION_PLACEHOLDER = "<version>";
 const ISO_COPY_LINES = [
   "sudo install -d -o root -g root -m 0755 " + ROOT_COPY_FOLDER,
   "cd " + ROOT_COPY_FOLDER,
   "sudo sha256sum -c SHA256SUMS",
-  "sudo tar -xzf deckterm-" + VERSION_PLACEHOLDER + ".tar.gz --strip-components=1",
 ] as const;
+/** A release id, as the installer and scripts/release-version.ts accept it. */
+const RELEASE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+/** The archive scripts/build-release.ts makes for a version. */
+export function releaseArchive(version: string): string {
+  if (!RELEASE_ID.test(version)) throw new Error("not a release version: " + JSON.stringify(version));
+  return "deckterm-" + version + ".tar.gz";
+}
+/** The printed line that unpacks that archive in the root-owned folder (for
+ *  a checkout the installer names the archive by package.json's version). */
+export function unpackLine(version: string): string {
+  return "sudo tar -xzf " + releaseArchive(version) + " --strip-components=1";
+}
+const UNPACK_LINE = /^sudo tar -xzf deckterm-([A-Za-z0-9][A-Za-z0-9._-]{0,127})\.tar\.gz --strip-components=1$/;
 const ISO_RUN_LINE = /^sudo bash \/usr\/local\/src\/deckterm\/scripts\/install-root\.sh --user ([a-z_][a-z0-9_-]{0,31}) --isolation$/;
 
 export type IsolationRootStep = {
@@ -979,6 +991,8 @@ export type IsolationRootStep = {
   cdLine: string;
   checkLine: string;
   unpackLine: string;
+  /** The archive the unpack line names (deckterm-<package.json version>.tar.gz). */
+  archive: string;
   runLine: string;
   folder: string;
   script: string;
@@ -988,8 +1002,8 @@ export type IsolationRootStep = {
 /**
  * The root step the installer prints with --isolation for a release that is
  * not a published one: the note, the four lines that make the root-owned
- * copy (folder, cd, check, unpack) and the line that runs the copy's
- * install-root.sh. Every line must have exactly the expected shape, so the
+ * copy (folder, cd, check, and the unpack of the archive by its real name)
+ * and the line that runs the copy's install-root.sh. Every line must have exactly the expected shape, so the
  * job never runs anything else as root.
  */
 export function printedIsolationRootStep(output: string): IsolationRootStep {
@@ -1007,17 +1021,21 @@ export function printedIsolationRootStep(output: string): IsolationRootStep {
   if (lines[at + 1] !== ISOLATION_CHECKOUT_LEAD) {
     throw new Error("after the isolation note the installer printed " + JSON.stringify(lines[at + 1] ?? null) + ", not the sentence for a release that is not a published one");
   }
-  const copy = lines.slice(at + 2, at + 2 + ISO_COPY_LINES.length);
+  const copy = lines.slice(at + 2, at + 6);
   ISO_COPY_LINES.forEach((expected, i) => {
     if (copy[i] !== expected) {
       throw new Error("root-owned copy line " + (i + 1) + " is " + JSON.stringify(copy[i] ?? null) + ", not the expected " + JSON.stringify(expected));
     }
   });
-  const runLead = lines[at + 2 + ISO_COPY_LINES.length];
+  const unpack = UNPACK_LINE.exec(copy[3] ?? "");
+  if (!unpack) {
+    throw new Error("root-owned copy line 4 is " + JSON.stringify(copy[3] ?? null) + ", not " + JSON.stringify("sudo tar -xzf deckterm-<package.json version>.tar.gz --strip-components=1"));
+  }
+  const runLead = lines[at + 6];
   if (runLead !== ISOLATION_RUN_LEAD) {
     throw new Error("after the copy lines the installer printed " + JSON.stringify(runLead ?? null) + ", not " + JSON.stringify(ISOLATION_RUN_LEAD));
   }
-  const runLine = lines[at + 3 + ISO_COPY_LINES.length] ?? "";
+  const runLine = lines[at + 7] ?? "";
   const match = ISO_RUN_LINE.exec(runLine);
   if (!match) throw new Error("the printed line that runs the root-owned copy is not the expected one: " + JSON.stringify(runLine));
   return {
@@ -1025,19 +1043,12 @@ export function printedIsolationRootStep(output: string): IsolationRootStep {
     cdLine: copy[1]!,
     checkLine: copy[2]!,
     unpackLine: copy[3]!,
+    archive: releaseArchive(unpack[1]!),
     runLine,
     folder: ROOT_COPY_FOLDER,
     script: ROOT_COPY_FOLDER + "/scripts/install-root.sh",
     user: match[1]!,
   };
-}
-
-/** The printed unpack line with its one placeholder filled in, as the
- *  administrator must (the installer prints deckterm-<version>.tar.gz). */
-export function unpackLineFor(line: string, version: string): string {
-  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) throw new Error("not a release version: " + JSON.stringify(version));
-  if (line.split(VERSION_PLACEHOLDER).length !== 2) throw new Error("the unpack line does not hold the placeholder exactly once");
-  return line.replace(VERSION_PLACEHOLDER, version);
 }
 
 /** Every folder from path up to /, path first. */
@@ -1189,17 +1200,46 @@ export function doneLine(version: string): string {
   return "Done: DeckTerm " + version + " is running (current -> releases/" + version + ").";
 }
 
-/** upgrade.sh, after the Done lines, when the helper differs. */
-export function helperLeftLine(version: string, names: string): string {
-  return "One more step is left for an administrator: the root helper installed on this server differs from release " + version + "'s copy (" + names + ").";
+/**
+ * upgrade.sh, after the Done lines, when the installed helper is an OLDER
+ * kept release's copy (the usual case after an upgrade): a plain order,
+ * naming that release, without a condition. The restart line and the line
+ * with the installer command follow.
+ */
+export function helperOlderLines(old: string, version: string, names: string): [string, string, string] {
+  return [
+    "One more step is left for an administrator: the root helper installed on this server is release " + old + "'s copy, older than release " + version + "'s (" + names + ").",
+    "DeckTerm runs meanwhile, and the Setup panel's doctor says the same.",
+    "As root, run the root step again from a root-owned copy of release " + version + ': docs/install-dedicated-server.md, section 7, "After every upgrade".',
+  ];
+}
+/** The wording for a helper that is no kept release's copy: a "may" and a
+ *  condition. Neither may follow this upgrade (the old release is kept). */
+export const HELPER_MAY_BE_LEFT = "One more step may be left for an administrator";
+export const HELPER_CONDITION = "If a newer release's root helper was installed on this server before upgrading to that release";
+
+/** upgrade.sh, after the order: restart DeckTerm once the root step has run. */
+export function upgradeRestartLine(unit: string): string {
+  return "After the root step, restart DeckTerm as this account, because it reads the root helper when it starts (people's terminals stay): systemctl --user restart " + unit;
+}
+const UPGRADE_RESTART = /^After the root step, restart DeckTerm as this account, because it reads the root helper when it starts \(people's terminals stay\): (systemctl --user restart ([A-Za-z0-9_.@-]{1,100}\.service))$/;
+
+/** The restart command read from upgrade.sh's line; only that exact shape
+ *  is accepted, so the job runs nothing else. */
+export function upgradeRestart(output: string): { line: string; argv: string[] } {
+  const line = outputLines(output).find((l) => UPGRADE_RESTART.test(l));
+  if (!line) throw new Error('the upgrade printed no line that says to restart DeckTerm after the root step ("After the root step, restart DeckTerm as this account, ...")');
+  const match = UPGRADE_RESTART.exec(line)!;
+  return { line: match[1]!, argv: ["systemctl", "--user", "restart", match[2]!] };
 }
 
-/** upgrade.sh, before the Done lines, when the helper fits; and how a
- *  comparison that could not run starts. Neither may follow this upgrade. */
-export const HELPER_FITS_LEAD = "Checked: the root helper installed on this server is release ";
+/** upgrade.sh, before the Done lines, when the helper fits or is a newer kept
+ *  release's copy (both start so); and how a comparison that could not run
+ *  starts. Neither may follow this upgrade. */
+export const HELPER_CHECKED_LEAD = "Checked: the root helper installed on this server is release ";
 export const HELPER_NOT_CHECKED_LEAD = "Not checked: the root helper installed on this server was not compared with release ";
 export function helperFitsLine(version: string): string {
-  return HELPER_FITS_LEAD + version + "'s copy.";
+  return HELPER_CHECKED_LEAD + version + "'s copy.";
 }
 
 /** upgrade.sh's last line when the helper differs: the installer command. */
@@ -1217,25 +1257,54 @@ export function installerPointer(output: string): { line: string; argv: string[]
   return { line: line.slice(line.indexOf("bash ")), argv: ["bash", installer, "--isolation"] };
 }
 
-/** rollback.sh, after its Done lines, when the helper differs from the copy
- *  of the release now running. */
-export function rollbackHelperLines(version: string, names: string): [string, string] {
-  return [
-    "A rollback does not change the root helper, so the one installed on this server differs from release " + version + "'s copy (" + names + ").",
-    "A newer root helper, such as the one of the release you came back from, still serves this release: the Setup panel's doctor will report files that differ, and that needs no action while DeckTerm runs.",
-  ];
+/** rollback.sh, after its Done lines, when the installed helper is a NEWER
+ *  kept release's copy (the release it came back from): nothing is needed. */
+export function rollbackNewerLine(newer: string, version: string, names: string): string {
+  return (
+    "A rollback does not change the root helper: the one installed on this server is release " + newer + "'s copy, newer than release " + version + "'s (" + names + "). " +
+    "It still serves release " + version + ", so nothing is needed (the Setup panel's doctor reports files that differ; that needs no action)."
+  );
 }
 
 /** The installer on an installed server with isolation on. */
 export function installedLead(user: string): string {
   return "DeckTerm is already installed for " + user + " (";
 }
-export function installedDiffers(version: string, names: string): string {
-  return "the root helper installed on this server differs from the copy in the running release " + version + " (" + names + ")";
+/** Why the root step is left, when the installed helper is an OLDER kept
+ *  release's copy: the end of the first line, and the reason under the
+ *  heading. */
+export function installedOlder(old: string, version: string, names: string): string {
+  return "the root helper installed on this server is release " + old + "'s copy, older than the copy in the running release " + version + " (" + names + ")";
 }
-export const INSTALLED_CONDITION = "Unless you installed a newer release's root helper on purpose";
-export const INSTALLED_AFTER_ROOT_STEP_LINE = 'Once it has run, this command says "Nothing to do" again.';
+/** The installer's second line in that case: a plain order. */
+export const INSTALLED_LEFT_LINE =
+  "One thing is left for an administrator: run the root step below. DeckTerm's own check reports the same difference in the Setup panel's doctor and in its log.";
+/** The plain heading above the root step on an installed server. */
+export const ROOT_STEP_AGAIN_HEADING = "The root step has to run again, once, as root. It is needed because:";
+/** The installer's last line after a root step on an installed server. */
+export function installedRestartLine(unit: string): string {
+  return (
+    "After it has run, restart DeckTerm as this account (systemctl --user restart " + unit + "; people's terminals stay), because DeckTerm reads the root helper when it starts. " +
+    'Then this command says "Nothing to do" again.'
+  );
+}
+const INSTALLED_RESTART = /^After it has run, restart DeckTerm as this account \((systemctl --user restart ([A-Za-z0-9_.@-]{1,100}\.service)); people's terminals stay\), because DeckTerm reads the root helper when it starts\. Then this command says "Nothing to do" again\.$/;
+/** The restart command read from the installer's last line, exact shape only. */
+export function installedRestart(output: string): { line: string; argv: string[] } {
+  const line = outputLines(output).find((l) => INSTALLED_RESTART.test(l));
+  if (!line) throw new Error('the installer printed no line that says to restart DeckTerm after the root step ("After it has run, restart DeckTerm as this account (...)")');
+  const match = INSTALLED_RESTART.exec(line)!;
+  return { line: match[1]!, argv: ["systemctl", "--user", "restart", match[2]!] };
+}
 export const NOTHING_TO_DO_LEAD = "Nothing to do: DeckTerm is already installed for ";
+/** The one line "Nothing to do" adds when the installed helper is a NEWER
+ *  kept release's copy (after a rollback). */
+export function installedNewerLine(newer: string, version: string, names: string): string {
+  return (
+    "The root helper installed on this server is release " + newer + "'s copy, newer than the running release " + version + "'s (" + names + "); " +
+    "it still serves this release, so nothing is needed (the Setup panel's doctor reports files that differ; that needs no action)."
+  );
+}
 
 /** The Setup doctor's line for a helper whose protocol fits but whose files
  *  differ from this release's copy (backend/onboarding-doctor.ts). */
@@ -1245,9 +1314,10 @@ export function brokerDiffers(message: string): string[] | null {
   return match ? match[1]!.split(", ") : null;
 }
 
-/** Printed after the copy commands of a published release. */
+/** Printed after the copy commands of a published release. The stand-in
+ *  next release is its second case: a release that is not published on GitHub. */
 export const OFFLINE_COPY_SENTENCE =
-  "(On a server without internet access, copy the release archive and its SHA256SUMS file into that folder as root instead of the two downloads.)";
+  "(On a server without internet access, or for a release that is not published on GitHub, copy the release archive and its SHA256SUMS file into that folder as root instead of the two downloads.)";
 const DOWNLOAD_LINE = /^sudo curl -fLO https:\/\/github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/releases\/download\/v([0-9A-Za-z.-]+)\/(deckterm-[0-9A-Za-z.-]+\.tar\.gz|SHA256SUMS)$/;
 
 export type PublishedIsolationRootStep = {
@@ -1293,10 +1363,10 @@ export function printedPublishedIsolationRootStep(output: string): PublishedIsol
   const sums = DOWNLOAD_LINE.exec(copy[3] ?? "");
   expect(3, sums !== null && sums[1] === version && sums[2] === "SHA256SUMS", "the download of that release's SHA256SUMS");
   expect(4, copy[4] === ISO_COPY_LINES[2], JSON.stringify(ISO_COPY_LINES[2]));
-  const unpack = unpackLineFor(ISO_COPY_LINES[3], version);
+  const unpack = unpackLine(version);
   expect(5, copy[5] === unpack, JSON.stringify(unpack));
   if (lines[at + 7] !== OFFLINE_COPY_SENTENCE) {
-    throw new Error("after the copy lines the installer printed " + JSON.stringify(lines[at + 7] ?? null) + ", not the sentence for a server without internet access");
+    throw new Error("after the copy lines the installer printed " + JSON.stringify(lines[at + 7] ?? null) + ", not the sentence for a server without internet access or a release that is not published on GitHub");
   }
   if (lines[at + 8] !== ISOLATION_RUN_LEAD) {
     throw new Error("after that sentence the installer printed " + JSON.stringify(lines[at + 8] ?? null) + ", not " + JSON.stringify(ISOLATION_RUN_LEAD));

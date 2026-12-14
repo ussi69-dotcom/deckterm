@@ -11,8 +11,10 @@
  *   - install.sh with --entra-* and --isolation stops and prints the root step
  *     for isolation; the root-owned copy of the release is made exactly as
  *     the installer prints it (the archive and SHA256SUMS built with
- *     scripts/build-release.ts, as the printed sentence says, and copied in
- *     as root); the printed line runs that copy's install-root.sh;
+ *     scripts/build-release.ts and copied in as root; the printed sentence
+ *     asks for a build made as root from a clone root owns, and the CI user
+ *     stands in for that administrator); the printed line runs that copy's
+ *     install-root.sh;
  *   - install.sh again, to the end; the first owner with the setup token;
  *     isolation switched on as the installer's last line says;
  *   - two colleagues' Unix accounts made as section 7 says; each colleague
@@ -31,17 +33,17 @@
  *
  * A step that had to work around a place where the guide's commands did not
  * work as written carries a comment that starts with "WORKAROUND, see report
- * finding N". There are two, each acting only when its condition is seen: U06
- * (finding 2: folders above the guide's example folder not root's alone) and
- * U22 (round 2 finding 5: the doctor still names the old difference after the
- * root step, until DeckTerm restarts).
+ * finding N". There is one, acting only when its condition is seen: U06
+ * (finding 2: folders above the guide's example folder not root's alone).
  *
  * Round 2 (U18 to U23): the first upgrade of this install, to a stand-in next
  * release whose root helper differs by one comment line in one program:
  * upgrade.sh with --archive and --sums, what the doctor and the installer say
  * meanwhile, the root step again from a root-owned copy of the new release,
- * and rollback.sh. A colleague's terminal must survive all of it, and B must
- * never reach it. A later round appends its steps after U23 and before U99.
+ * the restart the tools print after it, and rollback.sh. A colleague's
+ * terminal must survive all of it, and B must never reach it. Round 3 asserts
+ * the tools' final words: the installed helper is named as an older (after
+ * the upgrade) or newer (after the rollback) kept release's copy. A later round appends its steps after U23 and before U99.
  *
  * Not part of test:unit (the test census skips *.e2e.test.ts here). Start it
  * only through scripts/fresh-install-e2e/run.sh --isolation, which refuses to
@@ -60,10 +62,12 @@ import { startStandInIssuer, walkSignIn, type StandIn } from "./signin-flow.ts";
 import {
   BROKER_DOCTOR_ID,
   BROKER_FITS,
-  HELPER_FITS_LEAD,
+  HELPER_CHECKED_LEAD,
+  HELPER_CONDITION,
+  HELPER_MAY_BE_LEFT,
   HELPER_NOT_CHECKED_LEAD,
-  INSTALLED_AFTER_ROOT_STEP_LINE,
-  INSTALLED_CONDITION,
+  INSTALLED_LEFT_LINE,
+  ROOT_STEP_AGAIN_HEADING,
   NOTHING_TO_DO_LEAD,
   STAND_IN_PROGRAM,
   UPGRADE_FOLDER,
@@ -93,10 +97,12 @@ import {
   doneLine,
   foldersOnTheWay,
   frameText,
-  helperLeftLine,
+  helperOlderLines,
   identityProbe,
-  installedDiffers,
   installedLead,
+  installedNewerLine,
+  installedOlder,
+  installedRestart,
   installerPointer,
   isolationPhase,
   isolationSwitchLine,
@@ -112,7 +118,7 @@ import {
   redact,
   redactValues,
   refusalLines,
-  rollbackHelperLines,
+  rollbackNewerLine,
   secretTraces,
   shownToken,
   signInKeyCommands,
@@ -122,7 +128,8 @@ import {
   standInProgramText,
   stepName,
   stripAnsi,
-  unpackLineFor,
+  upgradeRestart,
+  upgradeRestartLine,
   valueTraces,
   viaService,
   viaStandIn,
@@ -180,6 +187,8 @@ const ownerJar = new Map<string, string>();
  *  upgrade pointed to (U19) and the root step it printed (U20). */
 let nextRelease: { version: string; out: string; archive: string } | null = null;
 let pointer: { line: string; argv: string[] } | null = null;
+/** The restart command the upgrade printed for after the root step. */
+let restartCommand: { line: string; argv: string[] } | null = null;
 let newRootStep: PublishedIsolationRootStep | null = null;
 /** Every session cookie value handed out, to look for it where it must not be. */
 const sessionValues: string[] = [];
@@ -678,24 +687,27 @@ step("U06", async () => {
       check((await run(["sudo", "-n", "chmod", "go-w", dir])).code === 0, "the workaround could not make " + dir + " unwritable by group and others");
     }
   }
-  // 2. The printed sentence: "build its release archive and SHA256SUMS
-  // (scripts/build-release.ts) or copy them into that folder as root". The
-  // archive is built from the same commit the account installs from, then
-  // copied into the folder as root.
+  // 2. The printed sentence: "From a checkout (for development), build the
+  // release archive and SHA256SUMS as root, with scripts/build-release.ts,
+  // from a clone that root owns, ...; put them into that folder". The archive
+  // is built from the same commit the account installs from, by the CI user
+  // standing in for that administrator, then copied into the folder as root.
+  say("on a real server the printed sentence asks for the archive to be built as root from a clone that root owns, never from a build the service account made; here the CI user builds it from the commit under test, standing in for that administrator");
   const out = join(scratch, "release");
   const built = await run(["bun", "run", join(REPO_ROOT, "scripts", "build-release.ts"), "--commit", "HEAD", "--out", out], { timeoutMs: 30_000, label: "bun run scripts/build-release.ts --commit HEAD --out <scratch folder>" });
   check(built.code === 0, failed("scripts/build-release.ts", built));
-  const archive = "deckterm-" + VERSION + ".tar.gz";
+  // The unpack line names the archive by package.json's version, the name
+  // scripts/build-release.ts gives it.
+  const archive = rs.archive;
+  check(archive === "deckterm-" + VERSION + ".tar.gz", "the printed unpack line names the archive " + JSON.stringify(archive) + ", not deckterm-" + VERSION + ".tar.gz (package.json's version)");
+  check(existsSync(join(out, archive)), "scripts/build-release.ts made no " + archive);
   for (const name of [archive, "SHA256SUMS"]) {
     const copied = await run(["sudo", "-n", "install", "-o", "root", "-g", "root", "-m", "0644", join(out, name), join(rs.folder, name)], { label: "as the administrator: copy " + name + " into " + rs.folder + " as root" });
     check(copied.code === 0, failed("copying " + name + " into " + rs.folder + " as root", copied));
   }
-  // 3. The printed lines, in one shell as an administrator types them one
-  // after another: cd, check, unpack. The unpack line names the archive as
-  // deckterm-<version>.tar.gz; the administrator fills in the version (report
-  // finding 1).
-  const unpack = unpackLineFor(rs.unpackLine, VERSION);
-  const typed = [rs.cdLine, rs.checkLine, unpack];
+  // 3. The printed lines, exactly as printed, in one shell as an
+  // administrator types them one after another: cd, check, unpack.
+  const typed = [rs.cdLine, rs.checkLine, rs.unpackLine];
   const r = await run(["bash", "-c", ["set -e", ...typed].join("\n")], { timeoutMs: 15_000, label: "as the administrator: " + typed.join(" ; ") });
   check(r.code === 0, failed("the printed lines " + JSON.stringify(typed.join(" ; ")), r));
   check(r.out.includes(archive + ": OK"), "sha256sum -c did not print " + JSON.stringify(archive + ": OK") + "; its output:\n" + lastLines(r.out));
@@ -1099,13 +1111,24 @@ step("U19", async () => {
   const helperLines = lines.filter((l) => l.includes("root helper")).map((l) => "    " + l).join("\n") || "    (none)";
   const done = lines.findIndex((l) => l.startsWith(doneLine(nr.version)));
   check(done >= 0, "upgrade.sh did not print " + JSON.stringify(doneLine(nr.version)) + "; its last lines:\n" + lastLines(r.out));
-  const left = lines.indexOf(helperLeftLine(nr.version, STAND_IN_PROGRAM));
-  check(left >= 0, "upgrade.sh did not print " + JSON.stringify(helperLeftLine(nr.version, STAND_IN_PROGRAM)) + "; its lines about the root helper:\n" + helperLines);
+  // The installed helper is the old release's copy, and the old release is
+  // kept (previous): a plain order that names it, the restart after the root
+  // step, then the installer command, one line after another.
+  const order = helperOlderLines(VERSION, nr.version, STAND_IN_PROGRAM);
+  const left = lines.indexOf(order[0]);
+  check(left >= 0, "upgrade.sh did not print " + JSON.stringify(order[0]) + "; its lines about the root helper:\n" + helperLines);
   check(left > done, "upgrade.sh printed the step left for an administrator before its Done line, not after it");
-  check(!lines.some((l) => l.startsWith(HELPER_FITS_LEAD)), "upgrade.sh said the root helper is the new release's copy, though one program differs; its lines about the root helper:\n" + helperLines);
-  check(!lines.some((l) => l.startsWith(HELPER_NOT_CHECKED_LEAD)), "upgrade.sh could not compare the root helper; its lines about the root helper:\n" + helperLines);
+  order.forEach((sentence, i) => {
+    check(lines[left + i] === sentence, "upgrade.sh's line " + (i + 1) + " of the step left for an administrator is " + JSON.stringify(lines[left + i] ?? null) + ", not " + JSON.stringify(sentence));
+  });
+  restartCommand = upgradeRestart(r.out);
+  check(lines[left + order.length] === upgradeRestartLine(UNIT), "after the order upgrade.sh printed " + JSON.stringify(lines[left + order.length] ?? null) + ", not " + JSON.stringify(upgradeRestartLine(UNIT)));
   pointer = installerPointer(r.out);
-  say("the upgrade points to: " + pointer.line);
+  check(lines[left + order.length + 1]?.endsWith(pointer.line), "upgrade.sh did not print the line with the installer command right after the restart line");
+  check(!lines.some((l) => l.startsWith(HELPER_MAY_BE_LEFT) || l.startsWith(HELPER_CONDITION)), "upgrade.sh gave the cautious wording with a condition, though the old release whose copy the helper is, is kept; its lines about the root helper:\n" + helperLines);
+  check(!lines.some((l) => l.startsWith(HELPER_CHECKED_LEAD)), "upgrade.sh said the root helper fits or is a newer release's copy, though it is the old release's; its lines about the root helper:\n" + helperLines);
+  check(!lines.some((l) => l.startsWith(HELPER_NOT_CHECKED_LEAD)), "upgrade.sh could not compare the root helper; its lines about the root helper:\n" + helperLines);
+  say("the upgrade says to restart with: " + restartCommand.line + "; and points to: " + pointer.line);
   await healthy("DeckTerm after the upgrade", 30_000);
   const pidAfter = await unitProperty("MainPID");
   check(pidAfter !== pidBefore && pidAfter !== "0", "the service's main process did not change with the upgrade (" + pidBefore + " before, " + pidAfter + " after)");
@@ -1133,12 +1156,27 @@ step("U20", async () => {
   keep("isolation-installer-after-upgrade.txt", r.out);
   check(r.code === 1, failed("the installer command the upgrade pointed to should exit 1 with the root step, but it did not", r));
   const lines = outputLines(r.out);
-  check(lines[0]?.startsWith(installedLead(SERVICE_ACCOUNT)), "the installer's first line is " + JSON.stringify(lines[0] ?? null) + ", not " + JSON.stringify(installedLead(SERVICE_ACCOUNT) + "..."));
-  check(r.out.includes(installedDiffers(nr.version, STAND_IN_PROGRAM)), "the installer does not say " + JSON.stringify(installedDiffers(nr.version, STAND_IN_PROGRAM)) + "; its first lines:\n" + lines.slice(0, 6).map((l) => "    " + l).join("\n"));
-  check(r.out.includes(INSTALLED_AFTER_ROOT_STEP_LINE), "the installer does not end with " + JSON.stringify(INSTALLED_AFTER_ROOT_STEP_LINE));
+  const first = lines.slice(0, 6).map((l) => "    " + l).join("\n");
+  // The same plain order as the upgrade's: the old release named, no condition.
+  const why = installedOlder(VERSION, nr.version, STAND_IN_PROGRAM);
+  check(lines[0]?.startsWith(installedLead(SERVICE_ACCOUNT)) && lines[0].endsWith(", and " + why + "."), "the installer's first line is " + JSON.stringify(lines[0] ?? null) + ", not " + JSON.stringify(installedLead(SERVICE_ACCOUNT) + "... , and " + why + "."));
+  check(lines[1] === INSTALLED_LEFT_LINE, "the installer's second line is " + JSON.stringify(lines[1] ?? null) + ", not " + JSON.stringify(INSTALLED_LEFT_LINE));
+  check(lines[2] === ROOT_STEP_AGAIN_HEADING, "the installer's third line is " + JSON.stringify(lines[2] ?? null) + ", not the plain heading " + JSON.stringify(ROOT_STEP_AGAIN_HEADING));
+  // The reasons under the heading, up to the list of what the step does.
+  const doesAt = lines.indexOf("It does exactly this, and nothing else:");
+  const reasons = doesAt > 3 ? lines.slice(3, doesAt) : [];
+  check(reasons.includes("  - " + why), "the installer's reasons for the root step are " + JSON.stringify(reasons) + ", without " + JSON.stringify("  - " + why) + "; its first lines:\n" + first);
+  if (reasons.length > 1) say("the installer names other reasons beside the root helper: " + reasons.filter((l) => l !== "  - " + why).join(" | "));
+  check(!lines.some((l) => l.includes(HELPER_CONDITION)), "the installer gave the condition for a helper that is no kept release's copy; its first lines:\n" + first);
+  // Its last line: restart DeckTerm after the root step, with the same command
+  // the upgrade printed.
+  const restart = installedRestart(r.out);
+  check(restartCommand !== null && restart.line === restartCommand.line, "the installer says to restart with " + JSON.stringify(restart.line) + ", the upgrade with " + JSON.stringify(restartCommand?.line ?? null));
+  check(lines.filter(Boolean).at(-1)?.startsWith("After it has run, restart DeckTerm"), "the installer's last line is " + JSON.stringify(lines.filter(Boolean).at(-1) ?? null) + ", not the line that says to restart DeckTerm after the root step");
   // The running release has a VERSION file, so it is treated as a published
-  // one: download lines for a release that is not on the network, and the
-  // sentence for a server without internet access (round 2 report).
+  // one: download lines, and under them the sentence for "a server without
+  // internet access, or for a release that is not published on GitHub". The
+  // stand-in is that second case.
   newRootStep = printedPublishedIsolationRootStep(r.out);
   check(newRootStep.version === nr.version, "the printed root step is for release " + newRootStep.version + ", not the running " + nr.version);
   check(newRootStep.user === SERVICE_ACCOUNT, "the printed root step names the account " + newRootStep.user);
@@ -1157,11 +1195,14 @@ step("U21", async () => {
   // 1. The printed folder line (the folder is there already; install -d keeps it).
   const folder = await run(["bash", "-c", rs.folderLine], { label: "as the administrator: " + rs.folderLine });
   check(folder.code === 0, failed("the printed line " + JSON.stringify(rs.folderLine), folder));
-  // 2. Instead of the two printed downloads (this release is on no network),
-  // the printed sentence for a server without internet access: the archive
-  // and SHA256SUMS copied into that folder as root.
+  // 2. Instead of the two printed downloads, the printed sentence: "On a
+  // server without internet access, or for a release that is not published
+  // on GitHub, copy the release archive and its SHA256SUMS file into that
+  // folder as root". The stand-in is a release that is not published on
+  // GitHub, so its two files are copied in as root.
+  say("release " + nr.version + " is not published on GitHub, so its archive and SHA256SUMS are copied into " + rs.folder + " as root, as the sentence under the download lines says");
   for (const name of [nr.archive, "SHA256SUMS"]) {
-    const copied = await run(["sudo", "-n", "install", "-o", "root", "-g", "root", "-m", "0644", join(nr.out, name), join(rs.folder, name)], { label: "as the administrator: copy " + name + " into " + rs.folder + " as root (instead of its download)" });
+    const copied = await run(["sudo", "-n", "install", "-o", "root", "-g", "root", "-m", "0644", join(nr.out, name), join(rs.folder, name)], { label: "as the administrator: copy " + name + " into " + rs.folder + " as root (a release that is not published on GitHub, instead of its download)" });
     check(copied.code === 0, failed("copying " + name + " into " + rs.folder + " as root", copied));
   }
   // 3. The printed cd, check and unpack lines, in one shell.
@@ -1192,13 +1233,39 @@ step("U21", async () => {
 
 step("U22", async () => {
   const p = pointer;
-  check(p, "step U19 read no installer command");
+  const restart = restartCommand;
+  check(p && restart, "step U19 read no installer command or restart command");
   const [a, b] = colleagues as [Colleague, Colleague];
   // The command the upgrade pointed to, now that the helper fits.
   const r = await as(p.argv, { cwd: me().home, timeoutMs: 15_000, label: "as " + SERVICE_ACCOUNT + ": " + p.line });
   keep("isolation-installer-after-root-step.txt", r.out);
   check(r.code === 0, failed("the installer command after the root step should say Nothing to do and exit 0, but it did not", r));
   check(outputLines(r.out)[0]?.startsWith(NOTHING_TO_DO_LEAD), "after the root step the installer's first line is " + JSON.stringify(outputLines(r.out)[0] ?? null) + ", not " + JSON.stringify(NOTHING_TO_DO_LEAD + "..."));
+  // Before the restart: DeckTerm reads the root helper when it starts, so its
+  // doctor still names the old difference (what the restart line explains).
+  const before = await doctorReport("after the root step, before the restart", "isolation-doctor-before-restart.txt");
+  const old = before.checks.find((c) => c.id === BROKER_DOCTOR_ID);
+  check(
+    old?.status === "warning" && brokerDiffers(String(old.message))?.join(", ") === STAND_IN_PROGRAM,
+    "after the root step and before the restart the Setup doctor says about the root helper: " + String(old?.status) + ": " + String(old?.message) + " (expected the warning from DeckTerm's start, naming " + STAND_IN_PROGRAM + ")",
+  );
+  // The restart the upgrade and the installer print for after the root step
+  // (section 7's order), as the service account, exactly as printed.
+  const pidBefore = await unitProperty("MainPID");
+  const restarted = await as(restart.argv, { label: "as " + SERVICE_ACCOUNT + ": " + restart.line + " (the line the upgrade printed)" });
+  check(restarted.code === 0, failed(restart.line, restarted));
+  await healthy("DeckTerm after the restart that follows the root step", 40_000);
+  const pidAfter = await unitProperty("MainPID");
+  check(pidAfter !== pidBefore && pidAfter !== "0", "the service's main process did not change with " + restart.line + " (" + pidBefore + " before, " + pidAfter + " after)");
+  // After it: the doctor finds the helper fitting.
+  const doc = await doctorReport("after the root step and the restart", "isolation-doctor-after-restart.txt");
+  const broker = doc.checks.find((c) => c.id === BROKER_DOCTOR_ID);
+  check(broker?.status === "ok" && BROKER_FITS.test(String(broker.message)), "after the root step and the restart the Setup doctor says about the root helper: " + String(broker?.status) + ": " + String(broker?.message));
+  const failedLines = unexpectedFailures(doc.lines);
+  check(failedLines.length === 0, "after the root step and the restart the Setup doctor printed failed line(s) besides the missing nginx:\n" + failedLines.map((l) => "    " + l).join("\n"));
+  // People's terminals stay, and the wall still holds.
+  await terminalStillThere(a, "afterrestart", "the restart after the root step");
+  await wallHolds("the restart after the root step");
   // A new terminal of B, with the new helper.
   const res = await apiAs(b.jar, "POST", "/api/terminals", { cwd: b.home, cols: 80, rows: 24 });
   const body = await jsonOf(res);
@@ -1212,24 +1279,6 @@ step("U22", async () => {
   check(owner?.uid === b.uid, "as root, B's new shell " + inside.pid + " belongs to " + JSON.stringify(owner?.line ?? null));
   const processes = await run(["sudo", "-n", "ps", "-o", "pid=,uid=,cmd=", "-u", String(b.uid)], { label: "as root: every process of " + b.unix });
   check(processes.out.split("\n").some((l) => l.includes("/usr/local/lib/deckterm/" + STAND_IN_PROGRAM) && l.includes(id)), "no " + STAND_IN_PROGRAM + " from /usr/local/lib/deckterm runs for B's new terminal " + id);
-  // The Setup doctor reads the root helper when DeckTerm starts.
-  let doc = await doctorReport("after the root step", "isolation-doctor-after-root-step.txt");
-  let broker = doc.checks.find((c) => c.id === BROKER_DOCTOR_ID);
-  if (broker?.status === "warning" && brokerDiffers(String(broker.message))?.join(", ") === STAND_IN_PROGRAM) {
-    say("FINDING (round 2 report, finding 5): after the root step the Setup doctor still says the root helper differs; it reports what DeckTerm found when it started, and the guide does not say to restart DeckTerm after the root step");
-    // WORKAROUND, see report finding 5: the documented restart, so that the
-    // doctor reads the helper again; A's terminal and the wall are checked after it.
-    const restart = await as(["systemctl", "--user", "restart", UNIT]);
-    check(restart.code === 0, failed("systemctl --user restart " + UNIT, restart));
-    await healthy("DeckTerm after the restart that refreshes the doctor", 40_000);
-    await terminalStillThere(a, "afterrefresh", "the restart that refreshes the doctor");
-    await wallHolds("the restart that refreshes the doctor");
-    doc = await doctorReport("after the root step and a restart", "isolation-doctor-after-restart.txt");
-    broker = doc.checks.find((c) => c.id === BROKER_DOCTOR_ID);
-  }
-  check(broker?.status === "ok" && BROKER_FITS.test(String(broker.message)), "after the root step the Setup doctor says about the root helper: " + String(broker?.status) + ": " + String(broker?.message));
-  const failedLines = unexpectedFailures(doc.lines);
-  check(failedLines.length === 0, "after the root step the Setup doctor printed failed line(s) besides the missing nginx:\n" + failedLines.map((l) => "    " + l).join("\n"));
 });
 
 step("U23", async () => {
@@ -1248,24 +1297,35 @@ step("U23", async () => {
   }
   const lines = outputLines(r.out);
   check(lines.some((l) => l.startsWith(doneLine(VERSION))), "rollback.sh did not print " + JSON.stringify(doneLine(VERSION)) + "; its last lines:\n" + lastLines(r.out));
-  for (const sentence of rollbackHelperLines(VERSION, STAND_IN_PROGRAM)) {
-    check(lines.includes(sentence), "rollback.sh did not print " + JSON.stringify(sentence) + "; its lines about the root helper:\n" + (lines.filter((l) => l.includes("root helper")).map((l) => "    " + l).join("\n") || "    (none)"));
-  }
+  // The installed helper is the copy of the release it came back from, still
+  // kept: the "newer" sentence, nothing needed, no order and no restart.
+  const newer = rollbackNewerLine(nr.version, VERSION, STAND_IN_PROGRAM);
+  const helperLines = lines.filter((l) => l.includes("root helper")).map((l) => "    " + l).join("\n") || "    (none)";
+  check(lines.includes(newer), "rollback.sh did not print " + JSON.stringify(newer) + "; its lines about the root helper:\n" + helperLines);
+  check(!lines.some((l) => l.includes("run the root step again") || l.includes(HELPER_CONDITION)), "rollback.sh asked for the root step or gave a condition, though the helper is a newer kept release's copy; its lines about the root helper:\n" + helperLines);
   await healthy("DeckTerm after the rollback", 30_000);
   const pidAfter = await unitProperty("MainPID");
   check(pidAfter !== pidBefore && pidAfter !== "0", "the service's main process did not change with the rollback (" + pidBefore + " before, " + pidAfter + " after)");
   const release = await runningRelease();
   check(release === VERSION, "/api/health names release " + JSON.stringify(release) + " after the rollback, not " + VERSION);
-  // The installer command, now with a newer helper beside an older release.
+  // The installer command, now with a newer kept release's helper beside the
+  // older running release: "Nothing to do", one added line, exit 0.
   const again = await as(p.argv, { cwd: me().home, timeoutMs: 15_000, label: "as " + SERVICE_ACCOUNT + ": " + p.line + " (after the rollback)" });
   keep("isolation-installer-after-rollback.txt", again.out);
-  check(again.code === 1, failed("after the rollback the installer command should exit 1 and name the difference, but it did not", again));
-  check(again.out.includes(installedDiffers(VERSION, STAND_IN_PROGRAM)), "after the rollback the installer does not say " + JSON.stringify(installedDiffers(VERSION, STAND_IN_PROGRAM)) + "; its first lines:\n" + outputLines(again.out).slice(0, 6).map((l) => "    " + l).join("\n"));
-  check(again.out.includes(INSTALLED_CONDITION), "after the rollback the installer does not give the condition " + JSON.stringify(INSTALLED_CONDITION + " ..."));
-  // The doctor: files differ (a newer helper), and DeckTerm runs.
+  check(again.code === 0, failed("after the rollback the installer command should say Nothing to do and exit 0, but it did not", again));
+  const said = outputLines(again.out);
+  const first = said.slice(0, 6).map((l) => "    " + l).join("\n");
+  check(said[0]?.startsWith(NOTHING_TO_DO_LEAD), "after the rollback the installer's first line is " + JSON.stringify(said[0] ?? null) + ", not " + JSON.stringify(NOTHING_TO_DO_LEAD + "..."));
+  const added = installedNewerLine(nr.version, VERSION, STAND_IN_PROGRAM);
+  check(said[1] === added, "after the rollback the installer's second line is " + JSON.stringify(said[1] ?? null) + ", not " + JSON.stringify(added));
+  check(!said.some((l) => l === ROOT_STEP_AGAIN_HEADING || l.startsWith("The root step")), "after the rollback the installer printed a root step; its first lines:\n" + first);
+  // The doctor: files differ (a newer helper), a warning, as the sentences say; DeckTerm runs.
   const doc = await doctorReport("after the rollback", "isolation-doctor-after-rollback.txt");
   const broker = doc.checks.find((c) => c.id === BROKER_DOCTOR_ID);
-  check(broker && broker.status !== "failed", "after the rollback the Setup doctor says about the root helper: " + String(broker?.status) + ": " + String(broker?.message));
+  check(
+    broker?.status === "warning" && brokerDiffers(String(broker.message))?.join(", ") === STAND_IN_PROGRAM,
+    "after the rollback the Setup doctor says about the root helper: " + String(broker?.status) + ": " + String(broker?.message) + " (expected the warning that files differ, naming " + STAND_IN_PROGRAM + ")",
+  );
   await terminalStillThere(a, "afterback", "the rollback");
   await wallHolds("the rollback");
 });
