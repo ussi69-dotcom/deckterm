@@ -1196,3 +1196,50 @@ describe("round 4: the copy commands from a checkout", () => {
     expect(H1.rootOwnedCopyCommands(null, true).some((line) => line.includes("curl"))).toBe(false);
   });
 });
+
+
+// Round 5: the second walk's notes N2 (--sudo in a guided run) and N4 (the
+// isolation root step said where to make the copy twice).
+describe("round 5: the root step's wording", () => {
+  const prose = (lines: string[]) => lines.filter((l) => !l.startsWith("  "));
+
+  test("N2: a guided plan points --sudo at the printed command; a plan for typed options keeps its sentence", () => {
+    const f = facts({ linger: false });
+    const plan = planInstall(f, flags());
+    if (plan.status !== "root-step-needed") throw new Error("expected the root step");
+    const typed = formatPlan(plan, f);
+    const guided = formatPlan(plan, f, true);
+    expect(typed).toContain("Or, only where this account is already trusted with root, run this installer again with --sudo: it then runs these two lines itself, after showing them.");
+    expect(guided).toContain(H1.GUIDE_SUDO_HINT);
+    expect(guided.join("\n")).not.toContain("run this installer again with --sudo");
+    expect(guided.filter((l) => l !== H1.GUIDE_SUDO_HINT)).toEqual(typed.filter((l) => !l.startsWith("Or, only where")));
+  });
+
+  test("N2: with isolation the guided plan does not mention --sudo; the plan for typed options says it cannot run the step", () => {
+    const f = facts({ releaseId: "1.0.0-rc.9", publishedRelease: true });
+    const plan = planInstall(f, flags({ isolation: true }));
+    if (plan.status !== "root-step-needed") throw new Error("expected the root step");
+    expect(formatPlan(plan, f, true).filter((l) => l.includes("--sudo"))).toEqual([]);
+    expect(formatPlan(plan, f).some((l) => l.includes("--sudo cannot run this one"))).toBe(true);
+  });
+
+  test("N4: with isolation the root step says once why and where the copy is made, then the commands, then the line that runs it", () => {
+    for (const f of [facts({ releaseId: "1.0.0-rc.9", publishedRelease: true }), facts()]) {
+      const plan = planInstall(f, flags({ isolation: true }));
+      if (plan.status !== "root-step-needed") throw new Error("expected the root step");
+      for (const lines of [formatPlan(plan, f), formatPlan(plan, f, true)]) {
+        const text = lines.join("\n");
+        // One statement names the folder; the commands and the run line follow.
+        expect(prose(lines).filter((l) => l.includes("/usr/local/src/deckterm"))).toHaveLength(1);
+        expect(text).not.toContain("To make that copy");
+        const statement = lines.findIndex((l) => l.includes(ISOLATION_ROOT_COPY));
+        const first = lines.indexOf("  sudo install -d -o root -g root -m 0755 /usr/local/src/deckterm");
+        const run = lines.indexOf("  sudo bash /usr/local/src/deckterm/scripts/install-root.sh --user svc --isolation");
+        expect(statement).toBeGreaterThan(-1);
+        expect(first).toBeGreaterThan(statement);
+        expect(first).toBeLessThanOrEqual(statement + 2);
+        expect(run).toBeGreaterThan(first);
+      }
+    }
+  });
+});
