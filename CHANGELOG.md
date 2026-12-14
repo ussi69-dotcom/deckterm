@@ -7,6 +7,25 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.4] - 2026-12-14
+
+### Added
+
+- With per-user isolation, the commands an administrator runs now say when the root helper installed on the server is not the release's copy, and which kept release it is. At the end of an upgrade `upgrade.sh` prints "Checked" when it fits, one plain next step (the root step again, then a restart) when it is an older release's copy, and that nothing is needed when it is a newer one's; `rollback.sh` says the same after a rollback; running the installer again on such a server prints the root step for the running release instead of "Nothing to do". None of them runs the root step or `sudo`. `upgrade.sh` and `rollback.sh` are run from the release that is running, so the upgrade to this release does not print these lines yet: after it, run the installer again to see whether a root step is left.
+- When an upgrade or a rollback stops, the command says where the reason is: in the lines above, or in the service's own log, with the `journalctl` command to read it.
+- The company install is checked end to end on a clean machine each time the code changes: a CI job installs with company sign-in and per-user isolation as the install guide writes it, links two colleagues to their own Unix accounts, and checks that each one's terminal runs under their own account and that the wall between them holds. It then upgrades to a release whose root helper differs, runs the root step again and rolls back, and checks that a colleague's terminal is still there after each of them.
+
+### Changed
+
+- With `--isolation` the installer compares the installed root helper with the release's copy instead of counting any file at its path as installed. A helper that serves another account, or whose settings file this account cannot read, is a refusal: one machine holds one root helper.
+- The install guide's section 7 gives the commands for a colleague's Unix account, recommends a published release for per-user isolation, and says to restart DeckTerm after a root step that follows an upgrade (DeckTerm reads the root helper when it starts).
+- The server takes the root helper's two refusals (a terminal's folder that is gone, and a folder reached through a link another account could change) for the helper's own only together with the helper's exit status, not from the line in the error output alone.
+
+### Fixed
+
+- For a release that is not a published one, the installer prints the archive's real name in the unpack line of the root-owned copy instead of a placeholder.
+- Reached through `su` or `sudo` on a new server, before any login has started the service account's own systemd, the installer and its guide no longer stop with a sentence that points at a root step they have not shown. The sentence now names the one command an administrator runs (`sudo loginctl enable-linger <account>`, which the root step runs too) and the shell to come back to, or says that the shell looks in another account's runtime folder.
+
 ## [1.0.0-rc.3] - 2026-12-14
 
 ### Added

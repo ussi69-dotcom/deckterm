@@ -88,7 +88,7 @@ Workflow: [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
 
 Runs on pushes to `main`, `dev`, `feature/**`, `fix/**` and `chore/**`, on pull
 requests to `main` and `dev`, and by hand. A newer run on the same branch cancels
-an older one. Four jobs, all on `ubuntu-24.04`:
+an older one. Eight jobs, all on `ubuntu-24.04`:
 
 | Job | Needs | What it does |
 |---|---|---|
@@ -96,6 +96,10 @@ an older one. Four jobs, all on `ubuntu-24.04`:
 | `smoke-e2e` | `unit` | Starts DeckTerm on port 4174 as a development instance and runs the Playwright smoke suite (`bun run test:e2e:smoke`); 20 minutes at most. |
 | `isolation-e2e` | `unit` | `scripts/isolation-e2e/run.sh`: real Unix accounts, the root helper and per-user isolation, proving that one person cannot reach another person's files and terminals; 20 minutes at most. |
 | `fresh-install` | `unit` | `scripts/fresh-install-e2e/run.sh`: on the clean machine, a new account follows section 1 of `docs/install-dedicated-server.md` (Bun with the documented command, the root step as `install.sh` prints it, `install.sh`) and the result is checked; 20 minutes at most. |
+| `fresh-install-signin` | `unit` | `run.sh --signin`: the same install with company sign-in (key and certificate from files), checked against a stand-in sign-in server; 20 minutes at most. |
+| `fresh-install-restore` | `unit` | `run.sh --restore`: an install, a backup, the loss of the machine and the restore of that backup on a new install; 25 minutes at most. |
+| `fresh-install-guide` | `unit` | `run.sh --guide`: the install through the installer's guided mode (`install.sh --guide`), its questions answered as a person would; 20 minutes at most. |
+| `fresh-install-isolation` | `unit` | `run.sh --isolation`: the company install (company sign-in and per-user isolation), two colleagues linked to their own Unix accounts and the wall between them checked, then an upgrade to a release whose root helper differs, the root step again and a rollback; 25 minutes at most. |
 
 ### Deploy Main
 
@@ -185,7 +189,7 @@ of the new version tag and change both.
 - `dev`: no approval needed (`DEV_REVIEW_COUNT`, default 0)
 - `main`: one approval (`MAIN_REVIEW_COUNT`, default 1)
 
-The `fresh-install` job is not a required check.
+None of the five `fresh-install` jobs is a required check.
 
 ## Deployment Script Behavior
 

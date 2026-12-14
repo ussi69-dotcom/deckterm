@@ -385,10 +385,22 @@ export const BROKER_LINK_UNTRUSTED_REASON = "cwd_link_untrusted";
 export const BROKER_LINK_UNTRUSTED_MESSAGE =
   "This folder is reached through a link that another account could change. Ask an administrator to grant the folder by its real path.";
 
-/** True when a failed broker call's error output is that refusal: the
- *  broker's own line, at the start of a line, never the words elsewhere. */
-export function brokerRefusedUntrustedLink(stderr: unknown): boolean {
+/** The exit status of every refusal the root helper makes itself: `die` in
+ *  scripts/broker/deckterm-broker ends with it unless a caller names another,
+ *  in every release of the helper (backend/broker-version.test.ts keeps the
+ *  number in step with the helper). The two refusals below are recognised by
+ *  this status together with the helper's own line. A command the helper runs
+ *  for a person ends with that command's own status (tmux and grep end with 1
+ *  or 2), so a person's program that only prints the helper's line into the
+ *  error output of a command that then fails is not taken for the helper. */
+export const BROKER_REFUSAL_EXIT_STATUS = 71;
+
+/** True when a failed broker call is that refusal: the helper's own exit
+ *  status, and the broker's own line at the start of a line, never the words
+ *  elsewhere. */
+export function brokerRefusedUntrustedLink(code: unknown, stderr: unknown): boolean {
   return (
+    code === BROKER_REFUSAL_EXIT_STATUS &&
     typeof stderr === "string" &&
     /^deckterm-broker: cwd_link_untrusted:/m.test(stderr)
   );
@@ -407,12 +419,13 @@ export const BROKER_START_FOLDER_REASON = "terminal_folder_unavailable";
 export const BROKER_START_FOLDER_MESSAGE =
   "This folder no longer exists or your account cannot enter it. Choose another folder.";
 
-/** True when a failed broker call's error output is that refusal: the
- *  broker's own line, at the start of a line, about a folder other than "/"
- *  (the helper's own change to "/" before the exec is not the person's
- *  folder). */
-export function brokerRefusedStartFolder(stderr: unknown): boolean {
+/** True when a failed broker call is that refusal: the helper's own exit
+ *  status, and the broker's own line, at the start of a line, about a folder
+ *  other than "/" (the helper's own change to "/" before the exec is not the
+ *  person's folder). */
+export function brokerRefusedStartFolder(code: unknown, stderr: unknown): boolean {
   return (
+    code === BROKER_REFUSAL_EXIT_STATUS &&
     typeof stderr === "string" &&
     /^deckterm-broker: chdir\((?!'\/'\))[^\n]*\) failed as user:/m.test(stderr)
   );
