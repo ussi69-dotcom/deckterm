@@ -499,7 +499,7 @@ Detail: `docs/operations-guide.md`.
 
 ### Workflows
 
-- **`ci.yml`** — joby `unit`, `smoke-e2e`, `isolation-e2e` (dva skutečné účty), `fresh-install`, `fresh-install-signin` a `fresh-install-restore` (čistý stroj) na push/PR.
+- **`ci.yml`** — joby `unit`, `smoke-e2e`, `isolation-e2e` (dva skutečné účty), `fresh-install`, `fresh-install-signin`, `fresh-install-restore`, `fresh-install-guide` a `fresh-install-isolation` (čistý stroj; poslední projde firemní instalaci s oddělením uživatelů, upgrade a návrat) na push/PR.
 - **`deploy-main.yml`** — verify-and-package (testy + smoke E2E + tarball) → deploy přes SSH (gated `ENABLE_PROD_DEPLOY=1`): release dir, symlink env, install, candidate na `PROD_CANDIDATE_PORT`, health check, repoint `current`, restart služby, verify, **rollback na `previous` při selhání**.
 - **`promote-dev-to-main.yml`** — vytvoří/aktualizuje promotion PR `dev → main`.
 - **`release.yml`** — na značku `v<verze>`: testy, balíček verze, kontrolní součty, podpis původu a vydání na GitHubu. Nic nenasazuje.

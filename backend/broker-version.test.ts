@@ -120,6 +120,23 @@ describe("decideBrokerCompatibility", () => {
     expect(helper).toContain("def die(reason, code=" + BROKER_REFUSAL_EXIT_STATUS + "):");
   });
 
+  test("a newer root helper still serves every older release", () => {
+    // Three sentences an administrator reads hold only while this constant
+    // stays 1: scripts/upgrade.sh says after a stopped upgrade that a newer
+    // kept release's helper "is not the reason", scripts/rollback.sh says
+    // after a rollback that "nothing is needed", and scripts/install.ts says
+    // "Nothing to do" on a server whose helper is a newer kept release's
+    // copy. A helper that stops serving an old protocol makes a too-new
+    // helper a start refusal of an older release. Whoever raises
+    // COMPATIBLE_FROM rewrites those three sentences and the guide's
+    // sections 1.4, 4 and 5 in the same change.
+    const helper = readFileSync(
+      join(import.meta.dir, "..", "scripts", "broker", "deckterm-broker"),
+      "utf8",
+    );
+    expect(helper).toMatch(/^COMPATIBLE_FROM = 1$/m);
+  });
+
   test("from slice I7 on the server requires protocol 3", () => {
     expect(REQUIRED_BROKER_PROTOCOL).toBe(3);
     expect([...BROKER_INSTALLED_FILES]).toEqual([

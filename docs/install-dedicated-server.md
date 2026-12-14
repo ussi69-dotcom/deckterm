@@ -667,6 +667,14 @@ it compares the installed helper with the copy of every release kept in
   usual case) the root step;
 - not installed: the root step, with no condition.
 
+These lines come from the `upgrade.sh` of the release you upgrade from, because
+that is the one you run. A release up to 1.0.0-rc.3 does not print them: an
+upgrade from such a release ends with "Done" and says nothing about the root
+helper, also on a server that has one. After such an upgrade, run
+`bash ~/apps/deckterm/current/scripts/install.sh --isolation` as the service
+account (section 1.4): it compares the helper with the release that now runs and
+prints the root step when one is left.
+
 After the root step, restart DeckTerm as the service account
 (`systemctl --user restart deckterm.service`; people's terminals stay): DeckTerm
 reads the root helper when it starts, and its Setup doctor keeps naming the old

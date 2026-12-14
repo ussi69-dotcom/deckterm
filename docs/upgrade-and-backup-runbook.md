@@ -434,6 +434,10 @@ the running release's `scripts/root-helper-check.ts`, and says:
 Neither the comparison nor these lines run the root step or `sudo`. On a server without a root helper, or with one
 that serves another account, the command prints what it printed before.
 
+The command is the running release's own, so an upgrade from a release up to 1.0.0-rc.3 prints none of these lines,
+also on a server that has a root helper. After such an upgrade, run the installer again
+(`docs/install-dedicated-server.md`, section 1.4): it compares the helper with the release that now runs.
+
 `upgrade.sh` refuses a version that is already installed (running or not) and a version older than the running
 one: going back is what `rollback.sh` is for.
 
