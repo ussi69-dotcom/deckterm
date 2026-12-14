@@ -583,6 +583,291 @@ export function restoredLines(output: string): { backupId: string; sessionsEnded
   return { backupId: restored[1]!, sessionsEnded: Number(ended[1]), kept: kept[1]! };
 }
 
+// ── The guided pass (bash scripts/install.sh --guide) ─────────────────────
+//
+// A fourth CI job (fresh-install-guide) installs through the guide on its own
+// clean machine: bash scripts/install.sh --guide, with the answers piped on
+// standard input as a person would type them, one line per question. A first
+// run stops at the root step and writes nothing; the root step runs exactly as
+// the guide printed it; a run answered "n" at the last question writes
+// nothing; the two other ways in are answered up to that "n" too; a run
+// answered "y" installs, and the job checks that the installed DeckTerm is the
+// one the answers and the approved plan describe. It reuses the steps of the
+// first pass for the account, Bun and the archive.
+
+/** The guided job's own timeout (ci.yml). */
+export const GUIDE_JOB_LIMIT_SECONDS = 20 * 60;
+/** The Cloudflare Zero Trust team name the guided pass types: made up, it
+ *  passes the installer's refusal of example values honestly. */
+export const GUIDE_TEAM = "fresh-install-guide";
+
+export const GUIDE_PHASES: Phase[] = [
+  { id: "G01", title: "the service account is created", expectedSeconds: 2, limitSeconds: 20 },
+  { id: "G02", title: "Bun is installed with the documented command and the version of .bun-version", expectedSeconds: 10, limitSeconds: 60 },
+  { id: "G03", title: "the commit is unpacked from git archive into the account's home", expectedSeconds: 3, limitSeconds: 20 },
+  { id: "G04", title: "the account's own systemd starts as a login starts it, and lingering is still off", expectedSeconds: 5, limitSeconds: 40 },
+  { id: "G05", title: "the guide, with way 1's answers piped in, stops at the root step and prints the command to keep and the root step; nothing is written in the home and no unit exists", expectedSeconds: 10, limitSeconds: 60 },
+  { id: "G06", title: "the root-step lines the guide printed run as root, from a root-only copy, and lingering is on", expectedSeconds: 40, limitSeconds: 150 },
+  { id: "G07", title: "the guide with the same answers and n at \"Install now?\" installs nothing: nothing is written in the home and no unit exists", expectedSeconds: 10, limitSeconds: 60 },
+  { id: "G08", title: "the other two ways (one person through a tunnel, a company with Entra ID) answered up to an n write nothing in the home", expectedSeconds: 20, limitSeconds: 90 },
+  { id: "G09", title: "the guide with the same answers and y installs and starts DeckTerm, carrying out exactly the plan it showed", expectedSeconds: 85, limitSeconds: 210 },
+  { id: "G10", title: "the service is active, /api/health on the chosen port names the archive's version, and the settings, the port and the daily backup are the ones the answers chose", expectedSeconds: 5, limitSeconds: 40 },
+  { id: "G11", title: "the command the guide printed to keep, run exactly as printed, says Nothing to do and changes nothing", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "G12", title: "setup-token.ts --show gives a token, and the job log, the guide's output and the journal do not contain it", expectedSeconds: 5, limitSeconds: 45 },
+];
+
+export function guidePhase(id: string): Phase {
+  const found = GUIDE_PHASES.find((p) => p.id === id);
+  if (!found) throw new Error("unknown guided step " + id);
+  return found;
+}
+
+export function listGuideSteps(): string[] {
+  const all = [PREFLIGHT, ...GUIDE_PHASES];
+  const lines = all.map(
+    (p) => p.id.padEnd(3) + " " + String(p.expectedSeconds).padStart(3) + " s (limit " + String(p.limitSeconds).padStart(3) + " s)  " + p.title,
+  );
+  const expected = all.reduce((sum, p) => sum + p.expectedSeconds, 0);
+  const limit = all.reduce((sum, p) => sum + p.limitSeconds, 0);
+  lines.push(
+    "guided pass (job fresh-install-guide): about " + Math.ceil(expected / 60) + " min expected; at most " + Math.ceil(limit / 60) +
+      " min of step limits, plus about " + JOB_OVERHEAD_SECONDS / 60 + " min of job set-up, inside the job's " + GUIDE_JOB_LIMIT_SECONDS / 60 + " min",
+  );
+  return lines;
+}
+
+// What the guide writes. These sentences are not exported by scripts/install.ts;
+// steps.test.ts checks that each one is there word for word, so a changed
+// sentence fails the unit run instead of the CI machine.
+
+/** The line before the command to keep. */
+export const GUIDE_COMMAND_INTRO =
+  'The same install as one command: keep it, or run it on another server without the questions (once it has installed here, running it again on this server says "Nothing to do"):';
+/** The last question (standard error, like every question). */
+export const GUIDE_INSTALL_NOW = "Install now? [y/N]: ";
+/** The last line after an "n" at the last question. */
+export const GUIDE_NOTHING_INSTALLED = "Nothing was installed. To install later, run the command above.";
+/** The line after a "y". */
+export const GUIDE_INSTALLING = "Installing: the installer looks at the machine again and carries out its plan, exactly as the command above does.";
+/** How a question asked again starts. */
+export const GUIDE_NOT_ACCEPTED = "Not accepted:";
+/** The plan's first line when the root step has to run first. */
+export const PLAN_NOT_READY = "DeckTerm installer: the machine is not ready yet, nothing was changed.";
+/** The first line after a finished install without company sign-in. */
+export const INSTALLED_AND_RUNNING = "DeckTerm is installed and running";
+
+export type GuideWay = "access" | "tunnel" | "entra";
+
+/** One way through the guide: what the pass types, what the guide asks, and
+ *  the options the answers must make. */
+export type GuideCase = {
+  way: GuideWay;
+  /** One line per question, in the guide's order; "" is Enter (the value in brackets). */
+  answers: string[];
+  /** The last line of each question, as scripts/install.ts writes it, in order. */
+  prompts: string[];
+  /** The options of the command the guide must print for these answers. */
+  args: string[];
+};
+
+const KEY_PROMPT = "Key file [~/" + SIGN_IN_FILES_FOLDER + "/" + SIGN_IN_KEY_FILE + "]: ";
+const CERT_PROMPT = "Certificate file [~/" + SIGN_IN_FILES_FOLDER + "/" + SIGN_IN_CERT_FILE + "]: ";
+
+/**
+ * The answers of each way, Enter wherever the guide has a default. Only what
+ * has no default is typed: the address, and the values the way needs
+ * (Cloudflare's team name and audience tag; Entra's tenant and client ID).
+ * Way 1 also takes the default at the first question (Enter is 1) and leaves
+ * the owner e-mail out, so the first owner needs the setup token, which the
+ * pass then looks for where it must not be.
+ */
+export function guideCase(
+  way: GuideWay,
+  v: { origin: string; team: string; aud: string; tenant: string; client: string; home: string },
+): GuideCase {
+  const values = [v.origin, v.team, v.aud, v.tenant, v.client];
+  if (values.some((value) => !value || /[\s\x00-\x1f]/.test(value))) throw new Error("an answer must be one word on one line");
+  if (!v.home.startsWith("/")) throw new Error("the home folder must be an absolute path");
+  const access = [v.origin, v.team, v.aud];
+  if (way === "access") {
+    return {
+      way,
+      answers: ["", ...access, "", "", "", ""],
+      prompts: ["Answer [1]: ", "Address: ", "Team name: ", "AUD tag: ", "Owner e-mail [none]: ", "Per-user isolation? [y/N]: ", "Daily backup? [Y/n]: ", "Keep these? [Y/n]: "],
+      args: ["--public-origin", v.origin, "--cf-team", v.team, "--cf-aud", v.aud, "--with-backup"],
+    };
+  }
+  if (way === "tunnel") {
+    return {
+      way,
+      answers: ["2", v.origin, "", ""],
+      prompts: ["Answer [1]: ", "Address: ", "Daily backup? [Y/n]: ", "Keep these? [Y/n]: "],
+      args: ["--public-origin", v.origin, "--publish-mode", "cloudflare-tunnel", "--single-tenant", "--with-backup"],
+    };
+  }
+  const folder = v.home + "/" + SIGN_IN_FILES_FOLDER;
+  return {
+    way,
+    answers: ["3", v.origin, v.tenant, v.client, "", "", "", "", ""],
+    prompts: ["Answer [1]: ", "Address: ", "Tenant ID: ", "Client ID: ", KEY_PROMPT, CERT_PROMPT, "Per-user isolation? [y/N]: ", "Daily backup? [Y/n]: ", "Keep these? [Y/n]: "],
+    args: [
+      "--public-origin", v.origin,
+      "--entra-tenant", v.tenant,
+      "--entra-client-id", v.client,
+      "--entra-key-file", folder + "/" + SIGN_IN_KEY_FILE,
+      "--entra-cert-file", folder + "/" + SIGN_IN_CERT_FILE,
+      "--with-backup",
+    ],
+  };
+}
+
+/** What is piped into the guide: one line per answer, then the answer to
+ *  "Install now?" when the run gets that far. */
+export function guideInput(answers: string[], last?: "y" | "n"): string {
+  const all = last ? [...answers, last] : answers;
+  if (all.some((a) => /[\r\n]/.test(a))) throw new Error("an answer must not hold a line break");
+  return all.map((a) => a + "\n").join("");
+}
+
+/**
+ * What is wrong with the questions a guided run asked (its standard error,
+ * where every question goes): each expected question in order, the last one
+ * when given, no answer refused, and nothing asked after that. An empty list
+ * means every piped answer was taken at its question. After a "y" the
+ * installer's own commands (the release driver, systemctl) write to the same
+ * standard error, so othersFollow skips the check of what comes after the
+ * last question; the caller then looks for a second question itself.
+ */
+export function questionProblems(stderr: string, c: GuideCase, last: string | null, othersFollow = false): string[] {
+  const text = stderr.replace(/\r/g, "");
+  const problems: string[] = [];
+  let at = 0;
+  for (const prompt of last ? [...c.prompts, last] : c.prompts) {
+    const found = text.indexOf(prompt, at);
+    if (found < 0) {
+      problems.push("the guide did not ask " + JSON.stringify(prompt) + (at > 0 ? " after the question before it" : ""));
+      return problems;
+    }
+    at = found + prompt.length;
+  }
+  const refused = text.slice(0, at).split("\n").find((line) => line.includes(GUIDE_NOT_ACCEPTED));
+  if (refused !== undefined) problems.push("the guide did not accept an answer: " + JSON.stringify(refused.trim()));
+  const rest = text.slice(at).trim();
+  if (rest && !othersFollow) problems.push("the guide asked more than the pass answered: " + JSON.stringify(rest.slice(-300)));
+  return problems;
+}
+
+/** The line after the first line that is exactly `lead` (trimmed), or null. */
+export function lineAfter(output: string, lead: string): string | null {
+  const lines = output.split("\n").map((line) => line.replace(/\r$/, ""));
+  const at = lines.findIndex((line) => line.trim() === lead.trim());
+  return at < 0 || at + 1 >= lines.length ? null : lines[at + 1]!.trim();
+}
+
+const GUIDE_COMMAND_LINE = /^cd (\/[A-Za-z0-9._\/-]+) && bash scripts\/install\.sh((?: [A-Za-z0-9._:\/@,=+-]+)*)$/;
+
+/**
+ * The command the guide prints to keep: "cd <folder> && bash scripts/install.sh
+ * <options>". Only words without quotes or shell characters are accepted, so
+ * running the line as the account (step G11) runs exactly that command.
+ */
+export function guideCommand(output: string): { line: string; folder: string; args: string[] } {
+  const line = lineAfter(output, GUIDE_COMMAND_INTRO);
+  if (line === null) throw new Error("the guide printed no command to keep (the line \"" + GUIDE_COMMAND_INTRO + "\" is missing)");
+  const match = GUIDE_COMMAND_LINE.exec(line);
+  if (!match) throw new Error("the command the guide printed to keep has an unexpected shape: " + JSON.stringify(line));
+  return { line, folder: match[1]!, args: match[2]!.trim() ? match[2]!.trim().split(" ") : [] };
+}
+
+const PLAN_HEADER = /^DeckTerm installer \(install\) for [a-z_][a-z0-9_-]{0,31}, in this order:$/;
+
+/** The steps of the plan the guide showed ("  1. ..." under its header). */
+export function plannedSteps(output: string): string[] {
+  const lines = output.split("\n").map((line) => line.replace(/\r$/, ""));
+  const at = lines.findIndex((line) => PLAN_HEADER.test(line));
+  if (at < 0) return [];
+  const out: string[] = [];
+  for (const line of lines.slice(at + 1)) {
+    const match = /^ {2}(\d+)\. (.+)$/.exec(line);
+    if (!match || Number(match[1]) !== out.length + 1) break;
+    out.push(match[2]!);
+  }
+  return out;
+}
+
+/** The steps the installer carried out ("[1] ...", "[2] ...", in order; other
+ *  lines, such as the release driver's, are skipped). */
+export function carriedOutSteps(output: string): string[] {
+  const out: string[] = [];
+  for (const line of output.split("\n").map((l) => l.replace(/\r$/, ""))) {
+    const match = /^\[(\d+)\] (.+)$/.exec(line);
+    if (match && Number(match[1]) === out.length + 1) out.push(match[2]!);
+  }
+  return out;
+}
+
+/** The release and the ports in the plan's release-driver step. */
+export function plannedRelease(steps: string[]): { release: string; trialPort: number; port: number } | null {
+  for (const step of steps) {
+    const match = /^Install release (\S+) with the release driver \(--first-install\): trial on port (\d+), then start deckterm\.service on port (\d+)$/.exec(step);
+    if (match) return { release: match[1]!, trialPort: Number(match[2]), port: Number(match[3]) };
+  }
+  return null;
+}
+
+/** The settings the access answers must leave in the settings file, and the
+ *  names that must not be in it (no owner e-mail, no company sign-in, no
+ *  development or test switch, no isolation). */
+export function guideSettingsExpected(v: { origin: string; team: string; aud: string; port: number; home: string }): {
+  expected: Record<string, string>;
+  absent: string[];
+} {
+  return {
+    expected: {
+      DECKTERM_PUBLISH_MODE: "cloudflare-access",
+      HOST: "127.0.0.1",
+      PORT: String(v.port),
+      CF_ACCESS_REQUIRED: "1",
+      CF_ACCESS_TEAM_NAME: v.team,
+      CF_ACCESS_AUD: v.aud,
+      TRUSTED_ORIGINS: v.origin,
+      DECKTERM_STATE_DIR: v.home + "/.deckterm",
+      ALLOWED_FILE_ROOTS: v.home,
+      TMUX_BACKEND: "1",
+    },
+    absent: ["DECKTERM_BOOTSTRAP_ADMIN_EMAIL", "DECKTERM_OIDC_REQUIRED", "DECKTERM_RUNTIME_ENV", "DECKTERM_LEGACY_NO_BOOTSTRAP", "DECKTERM_OS_ISOLATION"],
+  };
+}
+
+/** The format of one line of the home listing (find -printf): type, mode,
+ *  owner, size, modification time, path. */
+export const LISTING_FORMAT = "%y %m %U %s %T@ %p\\n";
+
+/**
+ * The differences between two listings of the home folder: every path added,
+ * removed or changed (type, mode, owner, size or time). Names paths only.
+ */
+export function listingDifferences(before: string, after: string): string[] {
+  const read = (text: string) => {
+    const map = new Map<string, string>();
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue;
+      const parts = line.split(" ");
+      map.set(parts.slice(5).join(" "), parts.slice(0, 5).join(" "));
+    }
+    return map;
+  };
+  const a = read(before);
+  const b = read(after);
+  const out: string[] = [];
+  for (const [path, info] of b) {
+    if (!a.has(path)) out.push("added " + path);
+    else if (a.get(path) !== info) out.push("changed " + path);
+  }
+  for (const path of a.keys()) if (!b.has(path)) out.push("removed " + path);
+  return out;
+}
+
 if (import.meta.main) {
   if (process.argv.slice(2).join(" ") !== "--list") {
     console.error("usage: bun scripts/fresh-install-e2e/steps.ts --list");
@@ -593,4 +878,6 @@ if (import.meta.main) {
   console.log(listSigninSteps().join("\n"));
   console.log("");
   console.log(listRestoreSteps().join("\n"));
+  console.log("");
+  console.log(listGuideSteps().join("\n"));
 }
