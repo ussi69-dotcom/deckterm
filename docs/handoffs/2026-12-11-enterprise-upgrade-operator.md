@@ -1,14 +1,14 @@
 ---
 status: active
 updated: 2026-12-14
-next: (1) `main` = `b318e90` = 1.0.0-rc.4 in production since 14 Dec 15:20 UTC (PR #63), published and verified (log 14:49, 15:22, 15:40). (2) `dev` = `main` plus test-only slices and one delivery record (log 16:03, 16:35). Full e2e runs again (`e2e-ad-full.out`; expect only the capped test red while fewer than 8 terminals are free on dev). (3) NEXT BLOCK (log 16:35 holds the advisor's shape): a command that switches per-user isolation on after the first owner (the start-up gate's checks first, one writer with Setup, no restart, says what the restart ends), proven by replacing the hand edit in the CI job's step U11; then one journal line per helper call instead of three (`man sudoers` first). Design record first, one combined Codex review, `codex-budget status` before it. Release the reload hold when quiet. The listener ends 15 Dec 06:00 UTC.
+next: (1) `main` = `b318e90` = 1.0.0-rc.4 in production since 14 Dec 15:20 UTC (log 14:49, 15:22, 15:40). (2) `dev` = `main` plus test-only slices and one delivery record (log 16:03, 16:35); the full e2e runs again (`e2e-ad-full.out`; only the capped test may be red while fewer than 8 terminals are free on dev). (3) NEXT BLOCK, agent `isoSwitch` (log 16:35 holds the shape): a command that switches per-user isolation on after the first owner, proven in the CI job's step U11; one journal line per helper call. When it reports: read the delta, run its tests, commit, push `chore/iso-switch-check`, give it the CI log; then ONE combined Codex review (budget 49 % of the week), gate, land. Interface stays out. The listener ends 15 Dec 06:00 UTC.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
 
 State file of `deckterm-operator` (skill `autonomous-orchestrator`), started 11 December 2026 on the owner's word.
 
-**Status (14 Dec 2026, 15:22 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `b318e90` = version 1.0.0-rc.4, in production since 14 Dec 15:20 UTC (PR #63): 1.0.0-rc.3 plus the company install proven in CI and the root helper's freshness lines. 1.0.0-rc.3 (PR #62) held: `main` of 13 Dec plus the guided install with its own CI pass, the README front page with five clips, four look changes and the phone view fix, the fix of his two production findings with the Setup refusal, and three isolation fixes (full e2e 271 of 271).
+**Status (14 Dec 2026, 16:37 UTC):** Phase 1 (the audit, `docs/audits/2026-12-11-project-upgrade.md`; S, M, R are its items) is closed. `origin/main` = `b318e90` = version 1.0.0-rc.4, in production since 14 Dec 15:20 UTC (PR #63), published and verified: 1.0.0-rc.3 plus the company install proven in CI and the root helper's freshness lines.
 
 ## Goal in the owner's words (each with its check)
 
@@ -45,9 +45,9 @@ Owner, 11 December 2026 20:45 UTC; the whole message is below the card.
 Audit folder: `~/.local/state/deckterm-operator/2026-12-11-audit/` (promo in `promo/`).
 
 - Listener: background task `bgkvkntmx` (deadline in `next:`); restart after every event with `listener.cmd`.
-- No agent runs (`isoInstallCi`, `helperFresh` ended; reports `iso-install-ci-report.md`, `helper-fresh-report.md`, rulings `rulings-helper-fresh.md`). Owner removes `/home/deploy/.cache/dt-walk-rc3`.
+- Agent `isoSwitch` (Opus, high; brief `_brief-isolation-switch.md`, report `iso-switch-report.md`) in `deckterm_wt/iso-switch`, branch `feature/isolation-switch`: no commit, no push; I commit and push each CI round as `chore/iso-switch-check`. Owner removes `/home/deploy/.cache/dt-walk-rc3`.
 - Six promotions verified (13 Dec: log 17:24; 14 Dec: log 07:11, 07:22, 15:22, 15:40). A manual rollback needs his word (`q-rollback.txt`).
-- `operator-reload`: HELD until 15 Dec 00:04 UTC (`release --name deckterm-operator` when I go quiet).
+- `operator-reload`: HELD until 15 Dec 04:36 UTC for the agent (`release --name deckterm-operator` when it has ended and I go quiet).
 
 ## Open owner questions
 
