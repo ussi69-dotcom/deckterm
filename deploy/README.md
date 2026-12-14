@@ -256,6 +256,7 @@ found". For the very first release on such a host, run it once with `--first-ins
 this flag, and without it the driver behaves exactly as described above.
 
 ```bash
+cd <the release to install>
 DEPLOY_ROOT=<deploy root> \
 SHARED_ENV=<deploy root>/shared/.env \
 SOURCE_DIR=<the release to install> \
@@ -265,7 +266,7 @@ SYSTEMD_SERVICE=deckterm.service \
 bash <the release to install>/scripts/deploy_release.sh --first-install <release-id>
 ```
 
-There is no active release yet, so the driver and its safety tools come from the release being installed.
+There is no active release yet, so the driver and its safety tools come from the release being installed. The command starts in the release's folder because Bun reads a `bunfig.toml` from the folder it is started in.
 
 What it does differently from an upgrade:
 
@@ -456,6 +457,7 @@ The deploy chain currently includes these important fixes:
 ### Rolling back the production server
 
 ```bash
+cd <DEPLOY_ROOT>/prod/current
 DEPLOY_ROOT=<DEPLOY_ROOT>/prod \
 SYSTEMD_SERVICE=deckterm.service \
 bash <DEPLOY_ROOT>/prod/current/scripts/rollback_release.sh

@@ -13,4 +13,7 @@ fi
 
 # --no-env-file: Bun must not load a .env from the current folder into the
 # doctor's environment; the doctor reads the settings file itself.
-exec bun --no-env-file "$(dirname -- "${BASH_SOURCE[0]}")/doctor.ts" "$@"
+# --config=/dev/null: Bun would otherwise read a bunfig.toml from the current
+# folder and run its preload; the doctor stays in that folder, so a relative
+# settings-file path keeps its meaning.
+exec bun --no-env-file --config=/dev/null "$(dirname -- "${BASH_SOURCE[0]}")/doctor.ts" "$@"

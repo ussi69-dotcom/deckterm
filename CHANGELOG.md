@@ -7,6 +7,10 @@ release candidate.
 
 ## [Unreleased]
 
+### Security
+
+- The administrator's commands `scripts/install.sh`, `scripts/doctor.sh` and `scripts/backup-state.sh` no longer let Bun read a configuration file from the folder they are started in. Bun reads a `bunfig.toml` from the folder it starts in and can run code named there before the command itself, so a person who started one of these commands while standing in a folder another person on the machine can write could run that other person's code as the account DeckTerm runs under. The installer, and every program it starts (the release driver among them), now runs in the release's own folder; the doctor and the backup command stay in the folder they are started in, so a relative path still names the same file, but tell Bun to read no configuration there. `upgrade.sh` and `rollback.sh` already ran Bun in a release folder. A test keeps every Bun start in the repository's shell scripts this way. The two release drivers, `scripts/deploy_release.sh` and `scripts/rollback_release.sh`, are to be started from the release's folder when someone starts them by hand, as the documents now show. With a release up to 1.0.0-rc.4, start these commands from your home folder.
+
 ## [1.0.0-rc.4] - 2026-12-14
 
 ### Added
