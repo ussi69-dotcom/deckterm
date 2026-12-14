@@ -63,6 +63,11 @@ if [[ "$installed" != "$pinned" ]]; then
   exit 1
 fi
 
+# Bun reads a bunfig.toml from the folder it is started in and runs its
+# preload first, so the installer and every program it starts (the release
+# driver among them) run in this release's own folder, never the caller's.
+cd "$source_dir"
+
 # --no-env-file: Bun would otherwise load a .env from the current folder into
 # the installer's own environment. --no-install: without a node_modules folder
 # Bun would fetch a missing package from the network by itself; the installer
