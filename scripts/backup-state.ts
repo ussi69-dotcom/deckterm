@@ -584,6 +584,13 @@ export async function keepFromSettingsFile(
   } catch {
     return { problem: "it is not UTF-8 text" };
   }
+  // A line that ends in a backslash is joined with the next one by this
+  // project's parser, while Bun's own loader, which read the number before,
+  // kept the backslash: the two do not agree on the value, so the number is
+  // not taken on either's word.
+  if (text.split("\n").some((line) => /(?<!\\)(?:\\\\)*\\\r?$/.test(line))) {
+    return { problem: "a line ends in a backslash, so the number is unclear" };
+  }
   // Loaded only here, so the release driver's trusted copies of this file
   // (backup and restore tools copied without the rest of the release) still
   // need nothing beside them for --verify and for restore.

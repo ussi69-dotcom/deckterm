@@ -75,7 +75,8 @@ made it keep the default 7. Now:
   and is not a number now. Reading that as the default 7 would have deleted 23 sets on the next
   hand-run. So a value that is set, not empty and not a number (in the environment or in the named
   file), and a named settings file that is there but cannot be read or understood (permission, not
-  UTF-8 text, an unfinished quoted value or continued line, no parser beside the tool), delete no older
+  UTF-8 text, an unfinished quoted value, any line that ends in a backslash, no parser beside the
+  tool), delete no older
   set in that run; the backup still runs and one line on the error output says why and how to write the
   number. A named file that does not exist means the default 7, with one line.
 
@@ -145,8 +146,12 @@ the way that fits: the folder a release is deployed from is stated as a precondi
 settings-file path that is not absolute is refused. It doubted that the project's parser reads the
 number as Bun's loader did; a probe showed four forms that differ (`30 # monthly` among them), which
 became the rule that an unclear number never deletes. It also had the static rule count a flag only
-among Bun's own options. Declined, with the reason: a file that ends in a continuation with nothing
-after it (the value is the same under every reading).
+among Bun's own options. Its one re-check confirmed those and kept two points open, and it was right
+on both: a number whose line ends in a backslash (Bun's loader kept the backslash and so read no
+number, the project's parser reads the number, so the backup would have kept fewer sets than before;
+such a file now deletes nothing), and two gaps of the static rule (a second settings file on one
+start, a loose spelling). Both were fixed after the re-check, each with cases seen red first, and had
+no further outside reading.
 
 ## Leads
 

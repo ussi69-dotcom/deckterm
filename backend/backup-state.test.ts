@@ -526,6 +526,18 @@ describe("the number of backup sets to keep", () => {
       reader: false,
       reason: "backend/env-file.ts",
     },
+    {
+      // Bun's own loader read the number with the backslash (not a number, so
+      // the default 7 applied); the project's parser joins the lines and reads 1.
+      name: "unclear: the number's line ends in a backslash",
+      settings: "DECKTERM_BACKUP_KEEP=1\\\n",
+      reason: "backslash",
+    },
+    {
+      name: "unclear: another line ends in a backslash",
+      settings: "OTHER=zq-hidden-value\\\nDECKTERM_BACKUP_KEEP=1\n",
+      reason: "backslash",
+    },
   ];
   for (const c of unusable) {
     test("a settings file that is " + c.name + ": no older set is deleted, one line says so, the backup runs", async () => {

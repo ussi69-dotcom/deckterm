@@ -235,9 +235,13 @@ export function bunStarts(text: string, extraVars: string[] = [], opts: { ownFol
       if (/^\s+--version\b/.test(rest)) continue;
       const text = raw[index]!.trim();
       const options = bunOptions(rest);
-      const named = options.find((o) => /^--env-file=\S/.test(o));
+      // One choice only: --no-env-file with no --env-file at all, or exactly
+      // one --env-file=<file> (not the two-word form) without --no-env-file.
+      const envFileOptions = options.filter((o) => /^--env-file(?:=|$)/.test(o));
+      const noEnvFile = options.includes("--no-env-file");
+      const named = envFileOptions.length === 1 && !noEnvFile && /^--env-file=\S/.test(envFileOptions[0]!) ? envFileOptions[0]! : undefined;
       const envFile = named === undefined ? null : named.slice("--env-file=".length);
-      const dotenv = options.includes("--no-env-file") ? "--no-env-file" : named !== undefined ? "--env-file=" : null;
+      const dotenv = noEnvFile && envFileOptions.length === 0 ? "--no-env-file" : named !== undefined ? "--env-file=" : null;
       if (options.includes("--config=/dev/null")) {
         starts.push({ line: index + 1, text, safe: true, why: "--config=/dev/null", dotenv, envFile });
         continue;
@@ -254,7 +258,7 @@ export function bunStarts(text: string, extraVars: string[] = [], opts: { ownFol
 /** For a release driver: the start loads no .env, or names the settings file
  *  "$shared_env" (an absolute path: the driver refuses any other). */
 export function driverDotenvOk(s: BunStart): boolean {
-  return s.dotenv === "--no-env-file" || (s.dotenv === "--env-file=" && /^"\$\{?shared_env\}?"$/.test(s.envFile ?? ""));
+  return s.dotenv === "--no-env-file" || (s.dotenv === "--env-file=" && /^(?:"\$shared_env"|"\$\{shared_env\}")$/.test(s.envFile ?? ""));
 }
 
 /** Walks back from a position to the nearest cd that is in force there: in
@@ -356,6 +360,13 @@ describe("every Bun start in scripts/**/*.sh reads no configuration from the cal
     expect(ok('"$bun_bin" --env-file="$other_env" --config=/dev/null "$tool"\n')).toEqual([false]);
     expect(ok('"$bun_bin" --env-file="$shared_env" --config=/dev/null "$tool"\n')).toEqual([true]);
     expect(ok('"$bun_bin" --no-env-file --config=/dev/null "$tool"\n')).toEqual([true]);
+    // One choice only, spelled exactly: a second file, a stray brace, the
+    // two-word form and --no-env-file beside a named file are all refused.
+    expect(ok('"$bun_bin" --env-file="$shared_env" --env-file=./.env --config=/dev/null "$tool"\n')).toEqual([false]);
+    expect(ok('"$bun_bin" --env-file="$shared_env}" --config=/dev/null "$tool"\n')).toEqual([false]);
+    expect(ok('"$bun_bin" --env-file "$shared_env" --config=/dev/null "$tool"\n')).toEqual([false]);
+    expect(ok('"$bun_bin" --no-env-file --env-file=./.env --config=/dev/null "$tool"\n')).toEqual([false]);
+    expect(ok('"$bun_bin" --env-file="$' + '{shared_env}" --config=/dev/null "$tool"\n')).toEqual([true]);
   });
 
   test("for the release drivers the rule trusts no folder derived from the driver's own path", () => {
