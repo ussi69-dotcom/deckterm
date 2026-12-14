@@ -35,11 +35,13 @@ import { waitForHealth } from "../isolation-e2e/harness.ts";
 import {
   GUIDE_ASK_AGAIN,
   GUIDE_BEFORE_ANY_QUESTION,
+  GUIDE_FIX_THEN_AGAIN,
   GUIDE_INPUT_ENDED,
   GUIDE_PLAN_CHANGED,
   GUIDE_ROOT_STEP_AGAIN,
   GUIDE_THREE_TIMES,
   SERVICE_PORT_RANGE,
+  noUserManagerRefusal,
   validInstallRecord,
 } from "../install.ts";
 import {
@@ -332,7 +334,27 @@ step("G03", async () => {
 });
 
 step("G04", async () => {
-  // Not in the guide, and not the root step. The guide says to log in as the
+  // First what a person sees who reached the account through sudo on a new
+  // server: no login has started the account's own systemd and the root step
+  // has not turned lingering on, so the guide stops before its first question.
+  // Its one line names the way on (one command for an administrator, then this
+  // same shell), and nothing is written. A question asked anyway would end in
+  // GUIDE_INPUT_ENDED, because no answer is piped in.
+  const before = await homeListing();
+  const early = await guide("", "guide-0-no-systemd-yet.txt");
+  check(early.code === 1, "reached through sudo before any login, the guide should stop (exit 1), but exited " + early.code);
+  const printed = early.stdout.split("\n").map((line) => line.replace(/\r$/, "")).filter(Boolean);
+  const wayOn = noUserManagerRefusal({ user: SERVICE_ACCOUNT, uid: me().uid, linger: false, xdgRuntimeDir: "/run/user/" + me().uid });
+  const at = printed.indexOf(GUIDE_BEFORE_ANY_QUESTION);
+  check(
+    at >= 0 && printed[at + 1] === "  - " + wayOn && printed[at + 2] === GUIDE_FIX_THEN_AGAIN,
+    "before any login the guide did not stop with the one line that names the way on; it printed: " + JSON.stringify(printed),
+  );
+  check(wayOn.includes("sudo loginctl enable-linger " + SERVICE_ACCOUNT), "the way on does not name the command that turns lingering on");
+  check(!early.stdout.includes(GUIDE_INPUT_ENDED), "the guide asked a question before it stopped");
+  await checkNothingWritten(before, "the guide's stop before the first question");
+
+  // Then the stand-in for a login. Not in the guide, and not the root step. The guide says to log in as the
   // account (for example over SSH, 1.2), and a login starts the account's own
   // systemd: the login manager starts the unit user@<uid>.service. The job
   // has no login, so it starts that same unit. Without it, a run through

@@ -605,7 +605,7 @@ export const GUIDE_PHASES: Phase[] = [
   { id: "G01", title: "the service account is created", expectedSeconds: 2, limitSeconds: 20 },
   { id: "G02", title: "Bun is installed with the documented command and the version of .bun-version", expectedSeconds: 10, limitSeconds: 60 },
   { id: "G03", title: "the commit is unpacked from git archive into the account's home", expectedSeconds: 3, limitSeconds: 20 },
-  { id: "G04", title: "the account's own systemd starts as a login starts it, and lingering is still off", expectedSeconds: 5, limitSeconds: 40 },
+  { id: "G04", title: "reached through sudo before any login the guide stops before its first question, names the one command that starts the account's own systemd and writes nothing; then that systemd starts as a login starts it, and lingering is still off", expectedSeconds: 8, limitSeconds: 60 },
   { id: "G05", title: "the guide, with way 1's answers piped in, stops at the root step and prints the command to keep and the root step; nothing is written in the home and no unit exists", expectedSeconds: 10, limitSeconds: 60 },
   { id: "G06", title: "the root-step lines the guide printed run as root, from a root-only copy, and lingering is on", expectedSeconds: 40, limitSeconds: 150 },
   { id: "G07", title: "the guide with the same answers and n at \"Install now?\" installs nothing: nothing is written in the home and no unit exists", expectedSeconds: 10, limitSeconds: 60 },

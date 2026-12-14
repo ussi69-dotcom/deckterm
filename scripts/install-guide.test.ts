@@ -60,7 +60,7 @@ const FAKE_SYSTEMCTL = [
   BOX,
   "printf '%s\\n' \"$*\" >>\"$box/log/systemctl.log\"",
   "case \"$*\" in",
-  "  \"--user show-environment\") exit 0 ;;",
+  "  \"--user show-environment\") [[ -e \"$box/no-user-manager\" ]] && exit 1; exit 0 ;;",
   "  \"--user cat deckterm.service\") [[ -e \"$box/unit-known\" ]] && exit 0; exit 1 ;;",
   "esac",
   "if [[ \"$1 $2\" == \"--user is-active\" ]]; then echo inactive; exit 3; fi",
@@ -876,6 +876,46 @@ describe("guided mode, round 5", () => {
     expect(run.code).toBe(1);
     expect(run.shown.filter((line) => line.includes("--sudo"))).toEqual([]);
     expect(run.shown.some((line) => line.startsWith("  sudo bash /usr/local/src/deckterm/scripts/install-root.sh --user "))).toBe(true);
+    nothingRun(p);
+  }, SLOW);
+});
+
+// Reached through su or sudo on a new server, before any login and before the
+// root step: the account's own systemd does not run yet.
+describe("guided mode: the account's own systemd does not answer yet", () => {
+  const uid = process.getuid!();
+
+  test("the stop before the first question is one line that names the command to run and the shell to come back to; nothing is written", async () => {
+    const p = await sandbox();
+    await rm(join(p.root, "linger"));
+    writeFileSync(join(p.root, "no-user-manager"), "");
+    const before = snapshot(p);
+    // No XDG_RUNTIME_DIR in the shell, as after sudo -u, sudo -i or su -: the installer looks in /run/user/<uid>.
+    const run = await guide(p, [...WAYS.tunnel.answers, "y"], { xdgRuntimeDir: undefined });
+    expect(run.code).toBe(1);
+    expect(run.prompts).toEqual([]);
+    const wayOn = Inst.noUserManagerRefusal({ user: USER, uid, linger: false, xdgRuntimeDir: "/run/user/" + uid });
+    expect(run.shown).toEqual([Inst.GUIDE_BEFORE_ANY_QUESTION, "  - " + wayOn, Inst.GUIDE_FIX_THEN_AGAIN]);
+    expect(wayOn).toContain("sudo loginctl enable-linger " + USER);
+    expect(wayOn.endsWith("run this again from this shell")).toBe(true);
+    expect(snapshot(p)).toEqual(before);
+    nothingRun(p);
+  }, SLOW);
+
+  test("with another account's runtime folder in the shell (plain su) the line sends to a login shell, also once lingering is on", async () => {
+    const p = await sandbox();
+    writeFileSync(join(p.root, "no-user-manager"), "");
+    const lingering = await guide(p, [...WAYS.tunnel.answers, "y"]);
+    expect(lingering.code).toBe(1);
+    expect(lingering.prompts).toEqual([]);
+    expect(lingering.shown[1]).toBe("  - " + Inst.noUserManagerRefusal({ user: USER, uid, linger: true, xdgRuntimeDir: join(p.root, "run") }));
+    expect(lingering.shown[1]).toContain("Run this again from a login shell of the account (sudo -iu " + USER + ", or su - " + USER + ")");
+    expect(lingering.shown[1]).not.toContain("enable-linger");
+    await rm(join(p.root, "linger"));
+    const off = await guide(p, [...WAYS.tunnel.answers, "y"]);
+    expect(off.code).toBe(1);
+    expect(off.shown[1]).toContain("sudo loginctl enable-linger " + USER);
+    expect(off.shown[1]).toContain("from a login shell of the account (sudo -iu " + USER + ", or su - " + USER + ")");
     nothingRun(p);
   }, SLOW);
 });
