@@ -1953,6 +1953,22 @@ body.touch-input-mode .xterm .composition-view.active {
   margin-bottom: 16px;
 }
 
+/* While a terminal's connection is down (reconnecting, or waiting for the
+   person to reconnect) the overlay shows the look's Offline shape, the dashed
+   ring a reconnecting tab shows, drawn here in --offline instead of an emoji
+   that the machine's emoji font would draw (look polish B). It stands in the
+   48 px line the emoji took and does not move: a state is shown by its shape,
+   not by a loop (design 5.1). */
+.overlay-icon[data-mark="offline"] {
+  box-sizing: border-box;
+  width: 40px;
+  height: 40px;
+  margin: 4px auto 20px;
+  border: 2px dashed var(--offline);
+  border-radius: 50%;
+  font-size: 0;
+}
+
 .overlay-message {
   font: var(--type-lead) var(--font-ui);
   font-weight: inherit;
@@ -5743,6 +5759,46 @@ body.chrome-mobile .tab-close {
 
   body.chrome-mobile .tab .tab-signal-badge:not([hidden])::before {
     display: none;
+  }
+}
+
+/* Look polish B: the active tab's name is what tells a person where they
+   are, so on a narrow phone strip a short name shows in full and the rest of
+   the tab gives way first. The strip shows one tab at a time (the floor
+   above), so its width is what the top bar leaves: at 390 px, with the 4 px
+   spacing below, about 150 px with a one-count agents chip, 120 px with a
+   two-count chip and 95 px with a three-count chip. Below 130 px the
+   workspace colour dot and the agent badge's dot go (the state shape in the
+   tab's corner still shows the agent's state, and the badge keeps its word
+   for the tooltip and screen readers); below 110 px the tab number goes too.
+   A tab then shows its name, its state shape and its close button; every tab
+   follows the same rule. */
+@container deckterm-tabs (max-width: 129px) {
+  body.chrome-mobile .tab > .tab-dot,
+  body.chrome-mobile .tab .tab-signal-badge:not([hidden]) {
+    display: none;
+  }
+}
+
+@container deckterm-tabs (max-width: 109px) {
+  body.chrome-mobile .tab > .tab-index {
+    display: none;
+  }
+}
+
+/* A phone in portrait gives the tab strip 20 px more of the top bar: the
+   bar's sides and the gaps between the menu button, the session buttons, the
+   strip and the connection dot are 4 px instead of 8 px. With the agents chip
+   showing three counts the strip is then about 94 px instead of 74 px, which
+   holds a short name; the buttons keep their sizes. */
+@media (max-width: 480px) {
+  body.chrome-mobile .toolbar {
+    padding-left: var(--space-1);
+    padding-right: var(--space-1);
+  }
+
+  body.chrome-mobile .toolbar-row-1 {
+    gap: var(--space-1);
   }
 }
 
@@ -11608,6 +11664,28 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   min-height: 200px;
   max-height: 100%;
   font-size: var(--type-caption-size);
+}
+
+/* Changed text in a CodeMirror diff (the git panel, a diff tab in IDE mode,
+   the file editor's conflict view), inline and side by side: a tint behind
+   the text, the way every other diff on the page shows a change (added
+   --done, removed --error), and no underline. The editor library's own
+   rules draw a 2 px line under every changed character, which read like a
+   link (look polish B). Its rules are added by the editor after this sheet,
+   so each selector here carries one class more than the library's. Inline
+   (one editor, marked cm-merge-b): added text in the lines, removed text in
+   the removed blocks. Side by side: the left editor (cm-merge-a) shows what
+   was removed, the right one (cm-merge-b) what was added. */
+.cm-editor.cm-merge-b .cm-line .cm-changedText {
+  background: color-mix(in srgb, var(--done) 20%, transparent);
+  border-radius: 2px;
+}
+
+.cm-editor.cm-merge-a .cm-line .cm-changedText,
+.cm-editor.cm-merge-b .cm-deletedChunk .cm-deletedText {
+  background: color-mix(in srgb, var(--error) 20%, transparent);
+  border-radius: 2px;
+  text-decoration: none;
 }
 
 /* ── Settings window (VS Code two-pane) ──────────────────────────────────── */

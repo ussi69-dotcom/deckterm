@@ -318,16 +318,53 @@ const ATTENTION_TOAST_COPY = {
 /**
  * Whether a fresh agent notification deserves an in-page toast. Hidden tabs
  * use the system notification path instead; the session you are looking at
- * already shows its own output, so only a prompt waiting for you toasts there.
+ * already shows its own output, so only a prompt waiting for you toasts there,
+ * and not even that while the session's "needs you" card shows on this page
+ * (cardShown, look polish B): the card is the signal there.
  */
-function shouldToastAttention(attention, { pageVisible = true, isActiveVisible = false } = {}) {
+function shouldToastAttention(
+  attention,
+  { pageVisible = true, isActiveVisible = false, cardShown = false } = {},
+) {
   const kind = attention?.kind;
   if (!Object.prototype.hasOwnProperty.call(ATTENTION_TOAST_COPY, kind)) {
     return false;
   }
   if (!pageVisible) return false;
-  if (kind === "needs-input") return true;
+  if (kind === "needs-input") return !cardShown;
   return !isActiveVisible;
+}
+
+/**
+ * Look polish B: a "Needs your input" toast lasts only while its session
+ * still waits for an answer. The page keeps one entry per session whose toast
+ * is up: { waited }, true once the session was seen waiting (the agent's
+ * status "blocked") since the toast came. On every refresh of the session
+ * list, and when the "needs you" card appears, this decides whether the toast
+ * stays (keep) and what the page keeps next (entry):
+ *   - the session has no tab on this page any more, or it is the session in
+ *     view and its "needs you" card shows (the card is the signal there):
+ *     the toast goes;
+ *   - the agent waits ("blocked"): it stays, and the session counts as seen
+ *     waiting;
+ *   - the session was seen waiting and does not wait any more (someone
+ *     answered, on this device or another, or the agent stopped): it goes;
+ *   - not seen waiting yet (the notice can arrive before the agent's screen
+ *     shows the question) or the agent's status is not known (null): it
+ *     stays and runs its own time, as before.
+ * Sounds and push notifications are not decided here.
+ */
+function planNeedsInputToast(
+  entry,
+  { agentStatus = null, cardShown = false, present = true } = {},
+) {
+  if (!entry || typeof entry !== "object") return { keep: false, entry: null };
+  if (!present || cardShown) return { keep: false, entry: null };
+  if (agentStatus === "blocked") {
+    return { keep: true, entry: { ...entry, waited: true } };
+  }
+  if (entry.waited) return { keep: false, entry: null };
+  return { keep: true, entry };
 }
 
 /** Toast model for an agent notification on session `sessionId`. */
@@ -368,6 +405,7 @@ const TaskSignals = {
   orderSessionsForPanel,
   describeTaskTransitionToast,
   shouldToastAttention,
+  planNeedsInputToast,
   describeAttentionToast,
 };
 
@@ -401,5 +439,6 @@ if (typeof exports !== "undefined") {
   exports.orderSessionsForPanel = orderSessionsForPanel;
   exports.describeTaskTransitionToast = describeTaskTransitionToast;
   exports.shouldToastAttention = shouldToastAttention;
+  exports.planNeedsInputToast = planNeedsInputToast;
   exports.describeAttentionToast = describeAttentionToast;
 }
