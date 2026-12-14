@@ -325,13 +325,16 @@ jobs:
   # colleagues get their own Unix accounts, are linked through the Users
   # panel's routes, and their terminals run under those accounts. Three
   # crossings of the wall must be refused, a restart keeps a terminal, and the
-  # Setup doctor must find the root helper fitting. No tmux is installed here:
-  # the documented root step installs it. Steps:
-  # bash scripts/fresh-install-e2e/run.sh --list
+  # Setup doctor must find the root helper fitting. Then the first upgrade:
+  # a stand-in next release whose root helper differs by one comment line,
+  # upgrade.sh --archive --sums, the root step again from a root-owned copy of
+  # it, and rollback.sh; a colleague's terminal must survive all of it. No tmux
+  # is installed here: the documented root step installs it. 25 minutes: two
+  # releases and a rollback. Steps: bash scripts/fresh-install-e2e/run.sh --list
   fresh-install-isolation:
     needs: unit
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
       - name: Check out repository

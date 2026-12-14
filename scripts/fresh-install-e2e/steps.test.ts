@@ -15,6 +15,7 @@ import { uncoveredTests } from "../check-test-census";
 import { brokerVersionDoctorCheck } from "../../backend/onboarding-doctor";
 import { notInvitedPageHtml } from "../../backend/services/oidc-routes";
 import { CHECKOUT_COPY_SENTENCE, ISOLATION_ROOT_COPY, ROOT_OWNED_RELEASE_EXAMPLE } from "../install";
+import { ROOT_HELPER_PROGRAMS } from "../root-helper-check";
 import {
   GUIDE_INPUT_ENDED,
   GUIDE_PLAN_CHANGED,
@@ -910,16 +911,16 @@ describe("the company install with per-user isolation", () => {
   const rootScript = readFileSync(join(repoRoot, "scripts", "install-root.sh"), "utf8");
   const brokerInstaller = readFileSync(join(repoRoot, "scripts", "broker", "install-broker.sh"), "utf8");
 
-  test("its steps U01 to U17 and the closing U99, each named once, inside its own job's 20 minutes", () => {
+  test("its steps U01 to U23 and the closing U99, each named once, inside its own job's 25 minutes", () => {
     const ids = S.ISOLATION_PHASES.map((p) => p.id);
-    expect(ids).toEqual([...Array.from({ length: 17 }, (_, i) => "U" + String(i + 1).padStart(2, "0")), S.ISOLATION_CLOSING_STEP]);
+    expect(ids).toEqual([...Array.from({ length: 23 }, (_, i) => "U" + String(i + 1).padStart(2, "0")), S.ISOLATION_CLOSING_STEP]);
     expect(ids.at(-1)).toBe("U99");
     expect(new Set(S.ISOLATION_PHASES.map((p) => p.title)).size).toBe(S.ISOLATION_PHASES.length);
     for (const p of S.ISOLATION_PHASES) expect(p.expectedSeconds).toBeLessThanOrEqual(p.limitSeconds);
     const limits = [PREFLIGHT, ...S.ISOLATION_PHASES].reduce((sum, p) => sum + p.limitSeconds, 0);
     expect(limits + JOB_OVERHEAD_SECONDS).toBeLessThanOrEqual(S.ISOLATION_JOB_LIMIT_SECONDS);
     expect(S.listIsolationSteps().at(-1)).toContain("fresh-install-isolation");
-    expect(S.listIsolationSteps().at(-1)).toContain("inside the job's 20 min");
+    expect(S.listIsolationSteps().at(-1)).toContain("inside the job's 25 min");
     expect(() => S.isolationPhase("U98")).toThrow();
     // No other pass uses the letter U, and the isolation plan's I stays free.
     const others = [...PHASES, ...S.SIGNIN_PHASES, ...S.RESTORE_PHASES, ...S.GUIDE_PHASES].map((p) => p.id);
@@ -1097,5 +1098,119 @@ describe("the company install with per-user isolation", () => {
     expect(S.valueTraces("nothing", [["session cookie 1", cookie]])).toEqual([]);
     expect(() => S.valueTraces("x", [["short", "abc"]])).toThrow();
     expect(S.redactValues("a " + cookie + " b", [cookie], "[session cookie]")).toBe("a [session cookie] b");
+  });
+});
+
+// Round 2: the first upgrade of the company's server (U18 to U23).
+describe("the first upgrade of the company install (round 2)", () => {
+  const upgradeSource = readFileSync(join(repoRoot, "scripts", "upgrade.sh"), "utf8");
+  const rollbackSource = readFileSync(join(repoRoot, "scripts", "rollback.sh"), "utf8");
+  const installSource = readFileSync(join(repoRoot, "scripts", "install.ts"), "utf8");
+  const guide = readFileSync(join(repoRoot, "docs", "install-dedicated-server.md"), "utf8");
+  const checked = { companySignIn: { problems: [] } } as Partial<InstallFacts>;
+  type Running = NonNullable<NonNullable<InstallFacts["helper"]>["running"]>;
+  const installed = (running: Running) =>
+    freshFacts(
+      { ...afterRootStep, ...checked, settings: { DECKTERM_OS_ISOLATION: "1" }, helper: { source: { state: "fits" }, running } },
+      { installRecord: true, settingsFile: true, currentLink: true, unitFile: true },
+    );
+  const differs = { state: "differs" as const, differing: [S.STAND_IN_PROGRAM] };
+
+  test("the stand-in next release: a newer version, and one comment line in one program of the root helper", () => {
+    const pkgText = readFileSync(join(repoRoot, "package.json"), "utf8");
+    const current = (JSON.parse(pkgText) as { version: string }).version;
+    const next = S.nextVersion(current);
+    expect(Bun.semver.order(next, current)).toBe(1);
+    expect(S.nextVersion("1.0.0-rc.3")).toBe("1.0.1");
+    expect(S.nextVersion("2.4.9")).toBe("2.4.10");
+    expect(() => S.nextVersion("main")).toThrow();
+    const changed = S.standInPackageJson(pkgText, next);
+    const before = JSON.parse(pkgText) as Record<string, unknown>;
+    const after = JSON.parse(changed) as Record<string, unknown>;
+    expect(after.version).toBe(next);
+    expect({ ...after, version: before.version } as Record<string, unknown>).toEqual(before);
+    expect(changed.split("\n").filter((line, i) => line !== pkgText.split("\n")[i]).length).toBe(1);
+    expect(ROOT_HELPER_PROGRAMS).toContain(S.STAND_IN_PROGRAM);
+    const program = readFileSync(join(repoRoot, "scripts", "broker", S.STAND_IN_PROGRAM), "utf8");
+    const edited = S.standInProgramText(program);
+    expect(edited.startsWith(program)).toBe(true);
+    expect(edited.slice(program.length)).toBe((program.endsWith("\n") ? "" : "\n") + S.STAND_IN_COMMENT + "\n");
+    expect(S.STAND_IN_COMMENT.startsWith("# ")).toBe(true);
+    expect(() => S.standInProgramText(edited)).toThrow();
+  });
+
+  test("upgrade.sh's and rollback.sh's sentences are built from the scripts' own words", () => {
+    expect(upgradeSource).toContain(S.doneLine("$version"));
+    expect(upgradeSource).toContain(S.helperLeftLine("$version", "$helper_names"));
+    expect(upgradeSource.indexOf(S.helperLeftLine("$version", "$helper_names"))).toBeGreaterThan(upgradeSource.indexOf(S.doneLine("$version")));
+    expect(upgradeSource).toContain(S.helperFitsLine("$version"));
+    expect(upgradeSource).toContain(S.HELPER_NOT_CHECKED_LEAD + "$version");
+    expect(upgradeSource).toContain(S.installerPointerLine("$current_link/scripts/install.sh"));
+    expect(rollbackSource).toContain(S.doneLine("$target_release"));
+    for (const sentence of S.rollbackHelperLines("$target_release", "$helper_names")) expect(rollbackSource).toContain(sentence);
+    // The guide's commands the round runs.
+    expect(guide).toContain("bash ~/apps/deckterm/current/scripts/upgrade.sh --archive <folder>/deckterm-<version>.tar.gz --sums <folder>/SHA256SUMS");
+    expect(guide).toContain("bash ~/apps/deckterm/current/scripts/rollback.sh             # back to the previous release");
+  });
+
+  test("the installer command the upgrade points to is read from its line, and nothing else is run", () => {
+    const path = "/home/" + SERVICE_ACCOUNT + "/apps/deckterm/current/scripts/install.sh";
+    const read = S.installerPointer("Done: ...\n" + S.installerPointerLine(path) + "\n");
+    expect(read).toEqual({ line: "bash " + path + " --isolation", argv: ["bash", path, "--isolation"] });
+    expect(() => S.installerPointer(S.installerPointerLine(path) + "; id")).toThrow();
+    expect(() => S.installerPointer(S.installerPointerLine("scripts/install.sh"))).toThrow();
+    expect(() => S.installerPointer("Done.")).toThrow("names the installer command");
+  });
+
+  test("the installer on an installed server: a helper that differs, the root step of the running published release, and Nothing to do once it fits", () => {
+    const facts = installed({ state: differs, releaseId: "1.0.1", published: true });
+    const plan = planInstall(facts, parseArgs(["--isolation"]));
+    expect(plan.status).toBe("root-step-needed");
+    const out = printed(plan, facts);
+    expect(out.split("\n")[0]!.startsWith(S.installedLead(SERVICE_ACCOUNT))).toBe(true);
+    expect(out).toContain(S.installedDiffers("1.0.1", S.STAND_IN_PROGRAM));
+    expect(out).toContain(S.INSTALLED_CONDITION);
+    expect(out).toContain(S.INSTALLED_AFTER_ROOT_STEP_LINE);
+    const rs = S.printedPublishedIsolationRootStep(out);
+    expect(rs.version).toBe("1.0.1");
+    expect(rs.user).toBe(SERVICE_ACCOUNT);
+    expect(rs.unpackLine).toBe("sudo tar -xzf deckterm-1.0.1.tar.gz --strip-components=1");
+    expect(rs.downloadLines[0].endsWith("/releases/download/v1.0.1/deckterm-1.0.1.tar.gz")).toBe(true);
+    expect(rs.downloadLines[1].endsWith("/releases/download/v1.0.1/SHA256SUMS")).toBe(true);
+    expect(installSource).toContain(S.OFFLINE_COPY_SENTENCE);
+    // Any other shape of a line is never run.
+    expect(() => S.printedPublishedIsolationRootStep(out.replace("/v1.0.1/SHA256SUMS", "/v1.0.2/SHA256SUMS"))).toThrow("line 4");
+    expect(() => S.printedPublishedIsolationRootStep(out.replace("--strip-components=1", "--strip-components=1; id"))).toThrow("line 6");
+    expect(() => S.printedPublishedIsolationRootStep(out.replace(S.OFFLINE_COPY_SENTENCE, "(copy them)"))).toThrow("without internet access");
+    // A running release that is not a published one gets the other lines.
+    const checkoutFacts = installed({ state: differs, releaseId: "1.0.1", published: false });
+    expect(() => S.printedPublishedIsolationRootStep(printed(planInstall(checkoutFacts, parseArgs(["--isolation"])), checkoutFacts))).toThrow("not a published one");
+    // Once the helper fits: the usual Nothing to do.
+    const fits = installed({ state: { state: "fits" }, releaseId: "1.0.1", published: true });
+    const done = planInstall(fits, parseArgs(["--isolation"]));
+    expect(done.status).toBe("nothing-to-do");
+    expect(printed(done, fits).startsWith(S.NOTHING_TO_DO_LEAD)).toBe(true);
+  });
+
+  test("the doctor's warning for a helper whose files differ names the programs; a fitting helper's line is not taken for it", () => {
+    const one = brokerVersionDoctorCheck(true, { report: { protocol: 3 }, required: 3, compatibility: { decision: "start_warn", reason: "files_differ", differing: [S.STAND_IN_PROGRAM] } } as never);
+    expect(one?.status).toBe("warning");
+    expect(S.brokerDiffers(one!.message)).toEqual([S.STAND_IN_PROGRAM]);
+    const two = brokerVersionDoctorCheck(true, { report: { protocol: 3 }, required: 3, compatibility: { decision: "start_warn", reason: "files_differ", differing: ["deckterm-broker", S.STAND_IN_PROGRAM] } } as never);
+    expect(S.brokerDiffers(two!.message)).toEqual(["deckterm-broker", S.STAND_IN_PROGRAM]);
+    const fits = brokerVersionDoctorCheck(true, { report: { protocol: 3 }, required: 3, compatibility: { decision: "start" } } as never);
+    expect(S.brokerDiffers(fits!.message)).toBeNull();
+  });
+
+  test("what is left in the root-owned folder is read against the new archive's paths", () => {
+    const listing = "deckterm-1.0.1/\ndeckterm-1.0.1/scripts/\ndeckterm-1.0.1/scripts/install-root.sh\ndeckterm-1.0.1/VERSION\n";
+    expect([...S.archivePaths(listing)].sort()).toEqual(["VERSION", "scripts", "scripts/install-root.sh"]);
+    expect(S.outputLines("a\r\n\x1b[1mb\x1b[0m  \n")).toEqual(["a", "b", ""]);
+  });
+
+  test("the privileged test's round-2 workaround is marked and acts only on its condition", () => {
+    const source = readFileSync(join(import.meta.dir, "isolation.e2e.test.ts"), "utf8");
+    expect(source.split("WORKAROUND, see report finding 5").length).toBe(2);
+    expect(source).toContain('if (broker?.status === "warning" && brokerDiffers(String(broker.message))?.join(", ") === STAND_IN_PROGRAM) {');
   });
 });

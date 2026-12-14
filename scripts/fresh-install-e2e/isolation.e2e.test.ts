@@ -31,11 +31,17 @@
  *
  * A step that had to work around a place where the guide's commands did not
  * work as written carries a comment that starts with "WORKAROUND, see report
- * finding N". There is one, in U06, and it acts only when this machine's
- * folders above the guide's example folder are not root's alone.
+ * finding N". There are two, each acting only when its condition is seen: U06
+ * (finding 2: folders above the guide's example folder not root's alone) and
+ * U22 (round 2 finding 5: the doctor still names the old difference after the
+ * root step, until DeckTerm restarts).
  *
- * Room for a later round: steps that upgrade this install are appended after
- * U17 and before U99 (steps.ts, ISOLATION_PHASES), without renumbering.
+ * Round 2 (U18 to U23): the first upgrade of this install, to a stand-in next
+ * release whose root helper differs by one comment line in one program:
+ * upgrade.sh with --archive and --sums, what the doctor and the installer say
+ * meanwhile, the root step again from a root-owned copy of the new release,
+ * and rollback.sh. A colleague's terminal must survive all of it, and B must
+ * never reach it. A later round appends its steps after U23 and before U99.
  *
  * Not part of test:unit (the test census skips *.e2e.test.ts here). Start it
  * only through scripts/fresh-install-e2e/run.sh --isolation, which refuses to
@@ -43,7 +49,7 @@
  */
 
 import { afterAll, beforeAll, test } from "bun:test";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseEnvFile } from "../../backend/env-file.ts";
@@ -54,6 +60,13 @@ import { startStandInIssuer, walkSignIn, type StandIn } from "./signin-flow.ts";
 import {
   BROKER_DOCTOR_ID,
   BROKER_FITS,
+  HELPER_FITS_LEAD,
+  HELPER_NOT_CHECKED_LEAD,
+  INSTALLED_AFTER_ROOT_STEP_LINE,
+  INSTALLED_CONDITION,
+  NOTHING_TO_DO_LEAD,
+  STAND_IN_PROGRAM,
+  UPGRADE_FOLDER,
   NO_PROXY_DOCTOR_FAILURE,
   COLLEAGUE_ACCOUNTS,
   ENTRA_ORIGIN,
@@ -72,28 +85,41 @@ import {
   TEST_ONLY_FOLDER,
   accountArgv,
   applySetCookies,
+  archivePaths,
+  brokerDiffers,
   colleagueAccountCommands,
   cookieHeader,
   documentedBunCommand,
+  doneLine,
   foldersOnTheWay,
   frameText,
+  helperLeftLine,
   identityProbe,
+  installedDiffers,
+  installedLead,
+  installerPointer,
   isolationPhase,
   isolationSwitchLine,
   journalMessages,
   keyBodyLines,
+  nextVersion,
   objectIdOnPage,
+  outputLines,
   printedIsolationRootStep,
+  printedPublishedIsolationRootStep,
   printedTokenCommand,
   readIdentity,
   redact,
   redactValues,
   refusalLines,
+  rollbackHelperLines,
   secretTraces,
   shownToken,
   signInKeyCommands,
   signinInstallerArgs,
   signinTestOnlyDropIn,
+  standInPackageJson,
+  standInProgramText,
   stepName,
   stripAnsi,
   unpackLineFor,
@@ -102,6 +128,7 @@ import {
   viaStandIn,
   type Account,
   type IsolationRootStep,
+  type PublishedIsolationRootStep,
 } from "./steps.ts";
 
 const REPO_ROOT = join(import.meta.dir, "..", "..");
@@ -149,6 +176,11 @@ let journalSince = "";
 let rootStep: IsolationRootStep | null = null;
 let isolationSwitch: ReturnType<typeof isolationSwitchLine> | null = null;
 const ownerJar = new Map<string, string>();
+/** Round 2: the stand-in next release (U18), the installer command the
+ *  upgrade pointed to (U19) and the root step it printed (U20). */
+let nextRelease: { version: string; out: string; archive: string } | null = null;
+let pointer: { line: string; argv: string[] } | null = null;
+let newRootStep: PublishedIsolationRootStep | null = null;
 /** Every session cookie value handed out, to look for it where it must not be. */
 const sessionValues: string[] = [];
 const colleagues: Colleague[] = COLLEAGUE_ACCOUNTS.map((unix, i) => ({
@@ -434,6 +466,69 @@ async function processOwner(pid: number): Promise<{ uid: number; user: string; l
   return r.code === 0 && match ? { uid: Number(match[1]), user: match[2]!, line } : null;
 }
 
+/** The Setup doctor (More, Setup, Run Doctor) as the owner's browser asks it,
+ *  behind the reverse proxy of 8.5 (X-Forwarded-Proto https): every line is
+ *  printed and kept, the warnings printed again on their own. */
+async function doctorReport(when: string, keepName: string): Promise<{ checks: Array<{ id?: string; status?: string; message?: string }>; lines: string[] }> {
+  const res = await apiAs(ownerJar, "GET", "/api/onboarding/doctor?publicOrigin=" + encodeURIComponent(PUBLIC_ORIGIN), undefined, { "x-forwarded-proto": "https" });
+  const body = await jsonOf(res);
+  check(res.status === 200 && Array.isArray(body.checks), "GET /api/onboarding/doctor " + when + " answered " + res.status);
+  const checks = body.checks as Array<{ id?: string; status?: string; message?: string }>;
+  const lines = checks.map((c) => String(c.status).toUpperCase() + " [" + String(c.id) + "] " + String(c.message));
+  keep(keepName, lines.join("\n") + "\n");
+  show("the Setup doctor's lines " + when + " (" + checks.length + ")", lines.join("\n"));
+  show("the Setup doctor's warnings " + when, lines.filter((l) => l.startsWith("WARNING")).join("\n") || "(none)");
+  return { checks, lines };
+}
+
+/** Failed doctor lines besides the expected missing nginx (no reverse proxy). */
+function unexpectedFailures(lines: string[]): string[] {
+  return lines.filter((l) => l.startsWith("FAILED") && !l.endsWith(NO_PROXY_DOCTOR_FAILURE));
+}
+
+/** A colleague's terminal from U14 is still there after something: listed,
+ *  the same shell process answers under the same account, as it says itself
+ *  and as root sees it. */
+async function terminalStillThere(c: Colleague, tag: string, after: string): Promise<void> {
+  const deadline = Date.now() + 20_000;
+  let ids: string[] = [];
+  while (true) {
+    const res = await apiAs(c.jar, "GET", "/api/terminals");
+    const body = (await res.json().catch(() => [])) as unknown;
+    const list = (Array.isArray(body) ? body : ((body as { terminals?: unknown[] }).terminals ?? [])) as Array<{ id?: string }>;
+    ids = list.map((t) => String(t.id));
+    if (ids.includes(c.terminalId)) break;
+    check(Date.now() < deadline, "after " + after + ", colleague " + c.label + "'s terminal " + c.terminalId + " is not listed (GET /api/terminals answered " + res.status + " with " + ids.length + " terminal(s))");
+    await Bun.sleep(1000);
+  }
+  const probe = identityProbe(tag);
+  const answer = await inTerminal(c.jar, c.terminalId, probe.command, probe.pattern, 20_000);
+  const inside = readIdentity(answer.text, tag);
+  check(inside, "after " + after + ", colleague " + c.label + "'s terminal answered, but the answer could not be read");
+  check(inside.uid === c.uid, "after " + after + ", colleague " + c.label + "'s shell says uid " + inside.uid + ", not " + c.uid);
+  check(inside.pid === c.shellPid, "after " + after + ", colleague " + c.label + "'s terminal answers from shell " + inside.pid + ", not the shell " + c.shellPid + " it had: the session was replaced");
+  const owner = await processOwner(inside.pid);
+  check(owner?.uid === c.uid, "after " + after + ", as root, the shell " + inside.pid + " belongs to " + JSON.stringify(owner?.line ?? null) + ", not uid " + c.uid);
+  say("after " + after + ", colleague " + c.label + "'s terminal is still there: the same shell (pid " + inside.pid + ") under uid " + inside.uid + " answers");
+}
+
+/** One cheap crossing after a restart or a helper install: B cannot attach
+ *  to A's terminal. */
+async function wallHolds(after: string): Promise<void> {
+  const [a, b] = colleagues as [Colleague, Colleague];
+  const attach = await attachAs(b.jar, a.terminalId);
+  check(!attach.opened, "after " + after + ", colleague B attached to colleague A's terminal (the WebSocket opened)");
+  say("after " + after + ", B's attach to A's terminal is still refused (close code " + String(attach.closeCode ?? "none") + ")");
+}
+
+/** The health answer's release, with a message that says what answered. */
+async function runningRelease(): Promise<string> {
+  const res = await fetch(baseUrl + "/api/health");
+  const health = await jsonOf(res);
+  check(res.status === 200 && health.status === "ok", "/api/health answered " + res.status + " " + String(health.status));
+  return String(health.release);
+}
+
 function step(id: string, body: () => Promise<void>, opts: { always?: boolean } = {}): void {
   const p = isolationPhase(id);
   const name = stepName(p);
@@ -496,7 +591,7 @@ step("U01", async () => {
 
 step("U02", async () => {
   const pinned = readFileSync(join(REPO_ROOT, ".bun-version"), "utf8").trim();
-  const r = await as(["bash", "-c", documentedBunCommand(pinned)], { cwd: me().home, timeoutMs: 55_000 });
+  const r = await as(["bash", "-c", documentedBunCommand(pinned)], { cwd: me().home, timeoutMs: 25_000 });
   check(r.code === 0, failed("the documented Bun command", r));
   const version = await as([home(".bun", "bin", "bun"), "--version"], { quiet: true });
   check(version.out.trim() === pinned, "~/.bun/bin/bun reports " + JSON.stringify(version.out.trim()) + ", .bun-version pins " + pinned);
@@ -519,7 +614,7 @@ step("U03", async () => {
 
 step("U04", async () => {
   // The administrator's part (install guide 8.3), as the service account.
-  const made = await as(["bash", "-c", signInKeyCommands()], { cwd: me().home, quiet: true, timeoutMs: 25_000 });
+  const made = await as(["bash", "-c", signInKeyCommands()], { cwd: me().home, quiet: true, timeoutMs: 15_000 });
   check(made.code === 0, "the guide's openssl command failed (exit " + made.code + "; its output is withheld)");
   const modes = await as(["stat", "-c", "%a %U", keyFile(), certFile()], { quiet: true });
   check(modes.out.trim().split("\n").join(" | ") === "600 " + SERVICE_ACCOUNT + " | 644 " + SERVICE_ACCOUNT, "the key and certificate have modes and owners " + JSON.stringify(modes.out.trim()));
@@ -541,7 +636,7 @@ step("U04", async () => {
 });
 
 step("U05", async () => {
-  const r = await installerRun("isolation-1-before-root-step.txt");
+  const r = await installerRun("isolation-1-before-root-step.txt", 15_000);
   check(r.code === 1, failed("install.sh should stop before the root step with exit 1, but it did not", r));
   check(r.out.includes("nothing was changed"), "install.sh did not say that nothing was changed; its last lines:\n" + lastLines(r.out));
   const unexpected = refusalLines(r.out).filter((line) => !NO_USER_MANAGER_YET.test(line));
@@ -588,7 +683,7 @@ step("U06", async () => {
   // archive is built from the same commit the account installs from, then
   // copied into the folder as root.
   const out = join(scratch, "release");
-  const built = await run(["bun", "run", join(REPO_ROOT, "scripts", "build-release.ts"), "--commit", "HEAD", "--out", out], { timeoutMs: 80_000, label: "bun run scripts/build-release.ts --commit HEAD --out <scratch folder>" });
+  const built = await run(["bun", "run", join(REPO_ROOT, "scripts", "build-release.ts"), "--commit", "HEAD", "--out", out], { timeoutMs: 30_000, label: "bun run scripts/build-release.ts --commit HEAD --out <scratch folder>" });
   check(built.code === 0, failed("scripts/build-release.ts", built));
   const archive = "deckterm-" + VERSION + ".tar.gz";
   for (const name of [archive, "SHA256SUMS"]) {
@@ -601,7 +696,7 @@ step("U06", async () => {
   // finding 1).
   const unpack = unpackLineFor(rs.unpackLine, VERSION);
   const typed = [rs.cdLine, rs.checkLine, unpack];
-  const r = await run(["bash", "-c", ["set -e", ...typed].join("\n")], { timeoutMs: 40_000, label: "as the administrator: " + typed.join(" ; ") });
+  const r = await run(["bash", "-c", ["set -e", ...typed].join("\n")], { timeoutMs: 15_000, label: "as the administrator: " + typed.join(" ; ") });
   check(r.code === 0, failed("the printed lines " + JSON.stringify(typed.join(" ; ")), r));
   check(r.out.includes(archive + ": OK"), "sha256sum -c did not print " + JSON.stringify(archive + ": OK") + "; its output:\n" + lastLines(r.out));
   // The facts install-root.sh --isolation checks (every folder from the
@@ -615,7 +710,7 @@ step("U06", async () => {
 step("U07", async () => {
   const rs = rootStep;
   check(rs, "step U05 read no root step");
-  const r = await run(["bash", "-c", rs.runLine], { timeoutMs: 120_000, label: "as the administrator: " + rs.runLine });
+  const r = await run(["bash", "-c", rs.runLine], { timeoutMs: 60_000, label: "as the administrator: " + rs.runLine });
   keep("isolation-root-step.txt", r.out);
   check(r.code === 0, failed("the printed root-step line " + JSON.stringify(rs.runLine), r));
   check(r.out.includes("Installing the launch broker for per-user isolation."), "the root step did not install the root helper; its last lines:\n" + lastLines(r.out));
@@ -643,7 +738,7 @@ step("U07", async () => {
 });
 
 step("U08", async () => {
-  const r = await installerRun("isolation-2-install.txt", 160_000);
+  const r = await installerRun("isolation-2-install.txt", 55_000);
   check(r.code === 0, failed("install.sh with the same options", r));
   check(r.out.includes("installed and running with company sign-in"), "install.sh did not report a running install with company sign-in; its last lines:\n" + lastLines(r.out));
   tokenCommand = printedTokenCommand(r.out);
@@ -709,7 +804,7 @@ step("U09", async () => {
   const restart = await as(["systemctl", "--user", "restart", UNIT]);
   check(restart.code === 0, failed("restarting " + UNIT + " with the drop-in", restart));
   check((await unitProperty("Environment")).includes("DECKTERM_E2E_ENTRA_TO="), "the drop-in is not in effect");
-  await healthy("DeckTerm with the test-only drop-in", 30_000);
+  await healthy("DeckTerm with the test-only drop-in", 15_000);
 });
 
 step("U10", async () => {
@@ -924,27 +1019,255 @@ step("U16", async () => {
 });
 
 step("U17", async () => {
-  // The Setup doctor (More, Setup, Run Doctor) as the owner's browser asks
-  // it, behind the reverse proxy of 8.5 (X-Forwarded-Proto https).
-  const res = await apiAs(ownerJar, "GET", "/api/onboarding/doctor?publicOrigin=" + encodeURIComponent(PUBLIC_ORIGIN), undefined, { "x-forwarded-proto": "https" });
-  const body = await jsonOf(res);
-  check(res.status === 200 && Array.isArray(body.checks), "GET /api/onboarding/doctor answered " + res.status);
-  const checks = body.checks as Array<{ id?: string; status?: string; message?: string }>;
-  const lines = checks.map((c) => String(c.status).toUpperCase() + " [" + String(c.id) + "] " + String(c.message));
-  keep("isolation-doctor.txt", lines.join("\n") + "\n");
-  show("the Setup doctor's lines (" + checks.length + ")", lines.join("\n"));
-  show("the Setup doctor's warnings", lines.filter((l) => l.startsWith("WARNING")).join("\n") || "(none)");
+  const doc = await doctorReport("after the install", "isolation-doctor.txt");
   // The guide's command-line doctor (1.7), printed for the reader; the
   // assertions below are on the Setup doctor, which also checks the root helper.
-  const cli = await as(["bash", "-c", GUIDE_CLI_DOCTOR], { cwd: me().home, timeoutMs: 20_000, label: "as " + SERVICE_ACCOUNT + ": " + GUIDE_CLI_DOCTOR });
+  const cli = await as(["bash", "-c", GUIDE_CLI_DOCTOR], { cwd: me().home, timeoutMs: 10_000, label: "as " + SERVICE_ACCOUNT + ": " + GUIDE_CLI_DOCTOR });
   keep("isolation-cli-doctor.txt", cli.out);
-  const broker = checks.find((c) => c.id === BROKER_DOCTOR_ID);
+  const broker = doc.checks.find((c) => c.id === BROKER_DOCTOR_ID);
   check(broker, "the Setup doctor printed no line about the root helper (" + BROKER_DOCTOR_ID + ")");
   check(broker.status === "ok" && BROKER_FITS.test(String(broker.message)), "the Setup doctor says about the root helper: " + String(broker.status) + ": " + String(broker.message));
   // The pass sets up no reverse proxy (install guide 8.5), so a line that
   // says nginx is not installed is expected; any other failed line is not.
-  const failedLines = lines.filter((l) => l.startsWith("FAILED") && !l.endsWith(NO_PROXY_DOCTOR_FAILURE));
+  const failedLines = unexpectedFailures(doc.lines);
   check(failedLines.length === 0, "the Setup doctor printed " + failedLines.length + " failed line(s) besides the missing nginx:\n" + failedLines.map((l) => "    " + l).join("\n"));
+});
+
+// ── Round 2: the first upgrade of the company's server ────────────────────
+
+step("U18", async () => {
+  // A stand-in "next release", made on this machine outside the service
+  // account's install: the commit under test, then one commit that raises the
+  // version (package.json; nothing else in the tree names it for the build or
+  // the upgrade) and adds one comment line to one program of the root helper.
+  const next = nextVersion(VERSION);
+  const repo = join(scratch, "next-release");
+  mkdirSync(repo, { mode: 0o700 });
+  const copied = await run(["bash", "-c", 'set -o pipefail; git -C "$1" archive --format=tar HEAD | tar -x -C "$2"', "copy-commit", REPO_ROOT, repo], { label: "git archive HEAD of the commit under test, unpacked into a scratch folder" });
+  check(copied.code === 0, failed("copying the commit under test into the scratch clone", copied));
+  const git = async (args: string[], quiet = true) => {
+    const r = await run(["git", "-c", "user.name=fresh-install-isolation", "-c", "user.email=fresh-install-isolation@ci.invalid", "-c", "init.defaultBranch=main", "-C", repo, ...args], { quiet, label: "git " + args.join(" ") });
+    check(r.code === 0, failed("git " + args.join(" ") + " in the scratch clone", r));
+    return r;
+  };
+  await git(["init", "-q"]);
+  await git(["add", "-A", "-f"]);
+  await git(["commit", "-q", "-m", "the commit under test"]);
+  const pkg = join(repo, "package.json");
+  writeFileSync(pkg, standInPackageJson(readFileSync(pkg, "utf8"), next));
+  const program = join(repo, "scripts", "broker", STAND_IN_PROGRAM);
+  writeFileSync(program, standInProgramText(readFileSync(program, "utf8")));
+  await git(["add", "-A", "-f"]);
+  await git(["commit", "-q", "-m", "stand-in next release " + next + ": a higher version and one comment line in " + STAND_IN_PROGRAM]);
+  await git(["diff", "--stat", "HEAD~1", "HEAD"], false);
+  await git(["diff", "HEAD~1", "HEAD"], false);
+  // Its archive and SHA256SUMS, as U06 builds the first one.
+  const out = join(scratch, "next-release-archive");
+  const built = await run(["bun", "run", join(repo, "scripts", "build-release.ts"), "--commit", "HEAD", "--out", out], { timeoutMs: 30_000, label: "bun run <scratch clone>/scripts/build-release.ts --commit HEAD --out <scratch folder>" });
+  check(built.code === 0, failed("scripts/build-release.ts for the stand-in", built));
+  const archive = "deckterm-" + next + ".tar.gz";
+  check(existsSync(join(out, archive)) && existsSync(join(out, "SHA256SUMS")), "the build made no " + archive + " and SHA256SUMS in its output folder");
+  // "Download the two files elsewhere, copy them in" (install guide 4): into
+  // a folder of the service account's own.
+  const dir = home(UPGRADE_FOLDER);
+  const made = await as(["install", "-d", "-m", "0700", dir], { quiet: true });
+  check(made.code === 0, failed("making " + dir, made));
+  const name = me().name;
+  for (const file of [archive, "SHA256SUMS"]) {
+    const r = await run(["sudo", "-n", "install", "-o", name, "-g", name, "-m", "0600", join(out, file), join(dir, file)], { label: "copy " + file + " in for " + name });
+    check(r.code === 0, failed("copying " + file + " in for the service account", r));
+  }
+  nextRelease = { version: next, out, archive };
+  say("the stand-in next release " + next + " is ready; it differs from " + VERSION + " in package.json's version and in one comment line of scripts/broker/" + STAND_IN_PROGRAM);
+});
+
+step("U19", async () => {
+  const nr = nextRelease;
+  check(nr, "step U18 built no stand-in release");
+  const a = colleagues[0]!;
+  const dir = home(UPGRADE_FOLDER);
+  const pidBefore = await unitProperty("MainPID");
+  // The guide's command for a server without internet access (section 4),
+  // as the service account, from the running release.
+  const r = await as(
+    ["bash", home("apps", "deckterm", "current", "scripts", "upgrade.sh"), "--archive", join(dir, nr.archive), "--sums", join(dir, "SHA256SUMS")],
+    { cwd: me().home, timeoutMs: 100_000, label: "as " + SERVICE_ACCOUNT + ": bash ~/apps/deckterm/current/scripts/upgrade.sh --archive ~/" + UPGRADE_FOLDER + "/" + nr.archive + " --sums ~/" + UPGRADE_FOLDER + "/SHA256SUMS" },
+  );
+  keep("isolation-upgrade.txt", r.out);
+  check(r.code === 0, failed("upgrade.sh", r));
+  const lines = outputLines(r.out);
+  const helperLines = lines.filter((l) => l.includes("root helper")).map((l) => "    " + l).join("\n") || "    (none)";
+  const done = lines.findIndex((l) => l.startsWith(doneLine(nr.version)));
+  check(done >= 0, "upgrade.sh did not print " + JSON.stringify(doneLine(nr.version)) + "; its last lines:\n" + lastLines(r.out));
+  const left = lines.indexOf(helperLeftLine(nr.version, STAND_IN_PROGRAM));
+  check(left >= 0, "upgrade.sh did not print " + JSON.stringify(helperLeftLine(nr.version, STAND_IN_PROGRAM)) + "; its lines about the root helper:\n" + helperLines);
+  check(left > done, "upgrade.sh printed the step left for an administrator before its Done line, not after it");
+  check(!lines.some((l) => l.startsWith(HELPER_FITS_LEAD)), "upgrade.sh said the root helper is the new release's copy, though one program differs; its lines about the root helper:\n" + helperLines);
+  check(!lines.some((l) => l.startsWith(HELPER_NOT_CHECKED_LEAD)), "upgrade.sh could not compare the root helper; its lines about the root helper:\n" + helperLines);
+  pointer = installerPointer(r.out);
+  say("the upgrade points to: " + pointer.line);
+  await healthy("DeckTerm after the upgrade", 30_000);
+  const pidAfter = await unitProperty("MainPID");
+  check(pidAfter !== pidBefore && pidAfter !== "0", "the service's main process did not change with the upgrade (" + pidBefore + " before, " + pidAfter + " after)");
+  const release = await runningRelease();
+  check(release === nr.version, "/api/health names release " + JSON.stringify(release) + " after the upgrade, not " + nr.version);
+  show("the service's journal after the upgrade (last 25 lines)", await serviceJournal(25));
+  await terminalStillThere(a, "afterup", "the upgrade");
+  await wallHolds("the upgrade");
+});
+
+step("U20", async () => {
+  const nr = nextRelease;
+  const p = pointer;
+  check(nr && p, "steps U18 and U19 left no release or installer command to look at");
+  // The Setup doctor meanwhile: a warning that names the program, not a failure.
+  const doc = await doctorReport("after the upgrade", "isolation-doctor-after-upgrade.txt");
+  const broker = doc.checks.find((c) => c.id === BROKER_DOCTOR_ID);
+  check(broker, "the Setup doctor printed no line about the root helper (" + BROKER_DOCTOR_ID + ") after the upgrade");
+  const names = brokerDiffers(String(broker.message));
+  check(broker.status === "warning" && names?.join(", ") === STAND_IN_PROGRAM, "after the upgrade the Setup doctor says about the root helper: " + String(broker.status) + ": " + String(broker.message) + " (expected a warning that names " + STAND_IN_PROGRAM + ")");
+  const failedLines = unexpectedFailures(doc.lines);
+  check(failedLines.length === 0, "after the upgrade the Setup doctor printed failed line(s) besides the missing nginx:\n" + failedLines.map((l) => "    " + l).join("\n"));
+  // The installer command the upgrade pointed to, exactly as printed.
+  const r = await as(p.argv, { cwd: me().home, timeoutMs: 15_000, label: "as " + SERVICE_ACCOUNT + ": " + p.line + " (the line the upgrade printed)" });
+  keep("isolation-installer-after-upgrade.txt", r.out);
+  check(r.code === 1, failed("the installer command the upgrade pointed to should exit 1 with the root step, but it did not", r));
+  const lines = outputLines(r.out);
+  check(lines[0]?.startsWith(installedLead(SERVICE_ACCOUNT)), "the installer's first line is " + JSON.stringify(lines[0] ?? null) + ", not " + JSON.stringify(installedLead(SERVICE_ACCOUNT) + "..."));
+  check(r.out.includes(installedDiffers(nr.version, STAND_IN_PROGRAM)), "the installer does not say " + JSON.stringify(installedDiffers(nr.version, STAND_IN_PROGRAM)) + "; its first lines:\n" + lines.slice(0, 6).map((l) => "    " + l).join("\n"));
+  check(r.out.includes(INSTALLED_AFTER_ROOT_STEP_LINE), "the installer does not end with " + JSON.stringify(INSTALLED_AFTER_ROOT_STEP_LINE));
+  // The running release has a VERSION file, so it is treated as a published
+  // one: download lines for a release that is not on the network, and the
+  // sentence for a server without internet access (round 2 report).
+  newRootStep = printedPublishedIsolationRootStep(r.out);
+  check(newRootStep.version === nr.version, "the printed root step is for release " + newRootStep.version + ", not the running " + nr.version);
+  check(newRootStep.user === SERVICE_ACCOUNT, "the printed root step names the account " + newRootStep.user);
+  say(
+    "the installer printed, for the administrator:\n" +
+      [newRootStep.folderLine, newRootStep.cdLine, ...newRootStep.downloadLines, newRootStep.checkLine, newRootStep.unpackLine, newRootStep.runLine].map((l) => "    " + l).join("\n"),
+  );
+});
+
+step("U21", async () => {
+  const rs = newRootStep;
+  const nr = nextRelease;
+  check(rs && nr, "step U20 read no root step for the new release");
+  const a = colleagues[0]!;
+  await run(["sudo", "-n", "ls", "-la", rs.folder], { label: "what the root-owned folder holds before, left from the first install" });
+  // 1. The printed folder line (the folder is there already; install -d keeps it).
+  const folder = await run(["bash", "-c", rs.folderLine], { label: "as the administrator: " + rs.folderLine });
+  check(folder.code === 0, failed("the printed line " + JSON.stringify(rs.folderLine), folder));
+  // 2. Instead of the two printed downloads (this release is on no network),
+  // the printed sentence for a server without internet access: the archive
+  // and SHA256SUMS copied into that folder as root.
+  for (const name of [nr.archive, "SHA256SUMS"]) {
+    const copied = await run(["sudo", "-n", "install", "-o", "root", "-g", "root", "-m", "0644", join(nr.out, name), join(rs.folder, name)], { label: "as the administrator: copy " + name + " into " + rs.folder + " as root (instead of its download)" });
+    check(copied.code === 0, failed("copying " + name + " into " + rs.folder + " as root", copied));
+  }
+  // 3. The printed cd, check and unpack lines, in one shell.
+  const typed = [rs.cdLine, rs.checkLine, rs.unpackLine];
+  const unpacked = await run(["bash", "-c", ["set -e", ...typed].join("\n")], { timeoutMs: 15_000, label: "as the administrator: " + typed.join(" ; ") });
+  check(unpacked.code === 0, failed("the printed lines " + JSON.stringify(typed.join(" ; ")), unpacked));
+  check(unpacked.out.includes(nr.archive + ": OK"), "sha256sum -c did not print " + JSON.stringify(nr.archive + ": OK") + "; its output:\n" + lastLines(unpacked.out));
+  // What is left there from the old release: paths the new archive does not hold.
+  const members = archivePaths((await run(["tar", "-tzf", join(nr.out, nr.archive)], { quiet: true })).out);
+  const present = (await run(["sudo", "-n", "find", rs.folder, "-mindepth", "1", "-printf", "%P\\n"], { quiet: true })).out.split("\n").filter(Boolean);
+  const leftover = present.filter((path) => !members.has(path) && path !== nr.archive && path !== "SHA256SUMS");
+  show("paths in " + rs.folder + " that the new release does not hold (left from the first install)", leftover.join("\n") || "(none)");
+  // 4. The printed line that runs the copy's install-root.sh.
+  const r = await run(["bash", "-c", rs.runLine], { timeoutMs: 45_000, label: "as the administrator: " + rs.runLine });
+  keep("isolation-root-step-again.txt", r.out);
+  check(r.code === 0, failed("the printed root-step line " + JSON.stringify(rs.runLine), r));
+  check(r.out.includes("Installing the launch broker for per-user isolation."), "the root step did not install the root helper again; its last lines:\n" + lastLines(r.out));
+  const helper = await run(["sudo", "-n", ROOT_HELPER, "check"], { label: "as the administrator: " + GUIDE_HELPER_CHECK + " (run with sudo -n)" });
+  check(helper.code === 0 && /^ok$/m.test(helper.out), failed("the root helper's own check after the root step", helper));
+  // The installed program is now the running release's copy.
+  const sums = await run(["sudo", "-n", "sha256sum", join("/usr/local/lib/deckterm", STAND_IN_PROGRAM), home("apps", "deckterm", "current", "scripts", "broker", STAND_IN_PROGRAM)], { label: "the installed " + STAND_IN_PROGRAM + " and the running release's copy" });
+  const hashes = sums.out.trim().split("\n").map((line) => line.split(" ")[0]);
+  check(sums.code === 0 && hashes.length === 2 && hashes[0] === hashes[1], "the installed " + STAND_IN_PROGRAM + " is not the running release's copy after the root step:\n" + lastLines(sums.out));
+  // Installing the helper again must not end a person's session.
+  await terminalStillThere(a, "afterhelper", "the root step installed the root helper again");
+  await wallHolds("the root helper was installed again");
+});
+
+step("U22", async () => {
+  const p = pointer;
+  check(p, "step U19 read no installer command");
+  const [a, b] = colleagues as [Colleague, Colleague];
+  // The command the upgrade pointed to, now that the helper fits.
+  const r = await as(p.argv, { cwd: me().home, timeoutMs: 15_000, label: "as " + SERVICE_ACCOUNT + ": " + p.line });
+  keep("isolation-installer-after-root-step.txt", r.out);
+  check(r.code === 0, failed("the installer command after the root step should say Nothing to do and exit 0, but it did not", r));
+  check(outputLines(r.out)[0]?.startsWith(NOTHING_TO_DO_LEAD), "after the root step the installer's first line is " + JSON.stringify(outputLines(r.out)[0] ?? null) + ", not " + JSON.stringify(NOTHING_TO_DO_LEAD + "..."));
+  // A new terminal of B, with the new helper.
+  const res = await apiAs(b.jar, "POST", "/api/terminals", { cwd: b.home, cols: 80, rows: 24 });
+  const body = await jsonOf(res);
+  check(res.status === 200 && typeof body.id === "string", "colleague B opening a new terminal after the root step answered " + res.status + " " + JSON.stringify(body.reason ?? body.error ?? null));
+  const id = body.id as string;
+  const probe = identityProbe("newb");
+  const answer = await inTerminal(b.jar, id, probe.command, probe.pattern);
+  const inside = readIdentity(answer.text, "newb");
+  check(inside && inside.uid === b.uid && inside.user === b.unix, "colleague B's new shell says " + JSON.stringify(inside) + ", not uid " + b.uid + " (" + b.unix + ")");
+  const owner = await processOwner(inside.pid);
+  check(owner?.uid === b.uid, "as root, B's new shell " + inside.pid + " belongs to " + JSON.stringify(owner?.line ?? null));
+  const processes = await run(["sudo", "-n", "ps", "-o", "pid=,uid=,cmd=", "-u", String(b.uid)], { label: "as root: every process of " + b.unix });
+  check(processes.out.split("\n").some((l) => l.includes("/usr/local/lib/deckterm/" + STAND_IN_PROGRAM) && l.includes(id)), "no " + STAND_IN_PROGRAM + " from /usr/local/lib/deckterm runs for B's new terminal " + id);
+  // The Setup doctor reads the root helper when DeckTerm starts.
+  let doc = await doctorReport("after the root step", "isolation-doctor-after-root-step.txt");
+  let broker = doc.checks.find((c) => c.id === BROKER_DOCTOR_ID);
+  if (broker?.status === "warning" && brokerDiffers(String(broker.message))?.join(", ") === STAND_IN_PROGRAM) {
+    say("FINDING (round 2 report, finding 5): after the root step the Setup doctor still says the root helper differs; it reports what DeckTerm found when it started, and the guide does not say to restart DeckTerm after the root step");
+    // WORKAROUND, see report finding 5: the documented restart, so that the
+    // doctor reads the helper again; A's terminal and the wall are checked after it.
+    const restart = await as(["systemctl", "--user", "restart", UNIT]);
+    check(restart.code === 0, failed("systemctl --user restart " + UNIT, restart));
+    await healthy("DeckTerm after the restart that refreshes the doctor", 40_000);
+    await terminalStillThere(a, "afterrefresh", "the restart that refreshes the doctor");
+    await wallHolds("the restart that refreshes the doctor");
+    doc = await doctorReport("after the root step and a restart", "isolation-doctor-after-restart.txt");
+    broker = doc.checks.find((c) => c.id === BROKER_DOCTOR_ID);
+  }
+  check(broker?.status === "ok" && BROKER_FITS.test(String(broker.message)), "after the root step the Setup doctor says about the root helper: " + String(broker?.status) + ": " + String(broker?.message));
+  const failedLines = unexpectedFailures(doc.lines);
+  check(failedLines.length === 0, "after the root step the Setup doctor printed failed line(s) besides the missing nginx:\n" + failedLines.map((l) => "    " + l).join("\n"));
+});
+
+step("U23", async () => {
+  const nr = nextRelease;
+  const p = pointer;
+  check(nr && p, "steps U18 and U19 left no release or installer command to look at");
+  const a = colleagues[0]!;
+  const pidBefore = await unitProperty("MainPID");
+  // The guide's command (section 5), without a release: back to the previous one.
+  const r = await as(["bash", home("apps", "deckterm", "current", "scripts", "rollback.sh")], { cwd: me().home, timeoutMs: 90_000, label: "as " + SERVICE_ACCOUNT + ": bash ~/apps/deckterm/current/scripts/rollback.sh" });
+  keep("isolation-rollback.txt", r.out);
+  if (r.code !== 0) {
+    // A refused rollback is a finding of its own (round 2 report): the lines
+    // and the journal say why, and the step stops here.
+    throw new Error(failed("FINDING: the rollback did not finish; rollback.sh", r) + "\n  the service's journal, last 60 lines (redacted):\n" + (await serviceJournal(60)).trimEnd().split("\n").map((l) => "    " + l).join("\n"));
+  }
+  const lines = outputLines(r.out);
+  check(lines.some((l) => l.startsWith(doneLine(VERSION))), "rollback.sh did not print " + JSON.stringify(doneLine(VERSION)) + "; its last lines:\n" + lastLines(r.out));
+  for (const sentence of rollbackHelperLines(VERSION, STAND_IN_PROGRAM)) {
+    check(lines.includes(sentence), "rollback.sh did not print " + JSON.stringify(sentence) + "; its lines about the root helper:\n" + (lines.filter((l) => l.includes("root helper")).map((l) => "    " + l).join("\n") || "    (none)"));
+  }
+  await healthy("DeckTerm after the rollback", 30_000);
+  const pidAfter = await unitProperty("MainPID");
+  check(pidAfter !== pidBefore && pidAfter !== "0", "the service's main process did not change with the rollback (" + pidBefore + " before, " + pidAfter + " after)");
+  const release = await runningRelease();
+  check(release === VERSION, "/api/health names release " + JSON.stringify(release) + " after the rollback, not " + VERSION);
+  // The installer command, now with a newer helper beside an older release.
+  const again = await as(p.argv, { cwd: me().home, timeoutMs: 15_000, label: "as " + SERVICE_ACCOUNT + ": " + p.line + " (after the rollback)" });
+  keep("isolation-installer-after-rollback.txt", again.out);
+  check(again.code === 1, failed("after the rollback the installer command should exit 1 and name the difference, but it did not", again));
+  check(again.out.includes(installedDiffers(VERSION, STAND_IN_PROGRAM)), "after the rollback the installer does not say " + JSON.stringify(installedDiffers(VERSION, STAND_IN_PROGRAM)) + "; its first lines:\n" + outputLines(again.out).slice(0, 6).map((l) => "    " + l).join("\n"));
+  check(again.out.includes(INSTALLED_CONDITION), "after the rollback the installer does not give the condition " + JSON.stringify(INSTALLED_CONDITION + " ..."));
+  // The doctor: files differ (a newer helper), and DeckTerm runs.
+  const doc = await doctorReport("after the rollback", "isolation-doctor-after-rollback.txt");
+  const broker = doc.checks.find((c) => c.id === BROKER_DOCTOR_ID);
+  check(broker && broker.status !== "failed", "after the rollback the Setup doctor says about the root helper: " + String(broker?.status) + ": " + String(broker?.message));
+  await terminalStillThere(a, "afterback", "the rollback");
+  await wallHolds("the rollback");
 });
 
 step(
@@ -956,10 +1279,10 @@ step(
     const sources: Array<[string, string]> = [["the job log so far", readFileSync(join(LOG_DIR, "job.log"), "utf8")]];
     for (const name of readdirSync(LOG_DIR).filter((n) => n.endsWith(".txt")).sort()) sources.push([name, readFileSync(join(LOG_DIR, name), "utf8")]);
     sources.push(["the installer's output as printed", installerOutputs.join("\n")]);
-    const system = await run(["sudo", "-n", "journalctl", "--no-pager", "-o", "json", "--since", journalSince], { quiet: true, timeoutMs: 25_000 });
+    const system = await run(["sudo", "-n", "journalctl", "--no-pager", "-o", "json", "--since", journalSince], { quiet: true, timeoutMs: 8_000 });
     check(system.code === 0, "journalctl failed (exit " + system.code + ")");
     sources.push(["the journal (every unit and account, since the job began)", journalMessages(system.out).join("\n")]);
-    const own = await as(["journalctl", "--user", "--no-pager", "-o", "json"], { quiet: true, timeoutMs: 25_000 });
+    const own = await as(["journalctl", "--user", "--no-pager", "-o", "json"], { quiet: true, timeoutMs: 8_000 });
     sources.push(["the account's own journal (journalctl --user)", journalMessages(own.out).join("\n")]);
     const helperLog = await run(["sudo", "-n", "cat", "/var/log/deckterm-broker.log"], { quiet: true });
     sources.push(["the root helper's log", helperLog.out]);
