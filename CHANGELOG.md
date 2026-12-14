@@ -7,6 +7,8 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.6] - 2026-12-14
+
 ### Fixed
 
 - Copying a selection in a program that runs in tmux inside a terminal (Claude Code, for example) no longer shows the notice "copies more than once a second" beside "copied to your clipboard". Such a program announces its copy and tmux announces it once more, so one selection arrived twice within a few milliseconds; the second, identical one is now dropped without a notice. Another text within the same second is still refused with the notice.
