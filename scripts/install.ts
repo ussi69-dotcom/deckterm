@@ -68,6 +68,7 @@ import {
 import { SECRET_NAME_PATTERN, isPlaceholderValue } from "../backend/doctor-rules";
 import { TMUX_MINIMUM, isBelowTmuxMinimum, parseTmuxVersion } from "../backend/tmux-version";
 import { OIDC_CALLBACK_PATH, nodeOidcFileAccess, validateOidcConfig, type OidcFileAccess } from "../backend/services/oidc-config";
+import { ROOT_HELPER_DIR, compareRootHelper, helperNames, type RootHelperState } from "./root-helper-check";
 
 // ── Fixed names ──────────────────────────────────────────────────────────
 
@@ -236,7 +237,12 @@ export type InstallFacts = {
   tools: Record<ToolName, string | null>;
   linger: boolean;
   needrestartInstalled: boolean;
-  brokerInstalled: boolean;
+  /** The root helper of per-user isolation as installed on this server
+   *  (scripts/root-helper-check.ts). gatherFacts always sets it. */
+  helper?: HelperFacts;
+  /** Plan tests written before helper existed give this instead: true counts
+   *  as a helper that fits this release's copy, false as none installed. */
+  brokerInstalled?: boolean;
   listeningPorts: number[];
   xdgRuntimeDir: string;
   /** The tree to install (this checkout or an unpacked release). */
@@ -322,6 +328,15 @@ export type InstallFacts = {
    *  hard link counts). gatherFacts sets it for the company profile; the plan
    *  never prints these resolved paths. */
   companySignInFiles?: CompanySignInFiles | null;
+};
+
+/** The root helper compared with two copies of it: this tree's (the release
+ *  this run would install) and, on a server with a running release, that
+ *  release's (the one the helper must fit now). */
+export type HelperFacts = {
+  source: RootHelperState;
+  /** null when the current link does not lead to a release folder. */
+  running: { state: RootHelperState; releaseId: string | null; published: boolean } | null;
 };
 
 export type CompanySignInFiles = {
@@ -481,7 +496,9 @@ export type RootStep = {
 export type InstallPlan =
   | { status: "refused"; refusals: string[]; rootStep: RootStep | null }
   | { status: "nothing-to-do"; lines: string[] }
-  | { status: "root-step-needed"; rootStep: RootStep }
+  /** installed: on a server that is already installed, the lines printed
+   *  before the root step (what is left for an administrator). */
+  | { status: "root-step-needed"; rootStep: RootStep; installed?: string[] }
   | {
       status: "ready";
       mode: InstallFlags["mode"];
@@ -1127,6 +1144,68 @@ export function noUserManagerRefusal(facts: Pick<InstallFacts, "user" | "uid" | 
   );
 }
 
+// ── The root helper on an installed server ──────────────────────────────
+
+/** A root helper that is not installed (the sentence from before the helper
+ *  was compared with the release's copy). */
+export const HELPER_MISSING = "the launch broker for per-user isolation is not installed";
+
+/** Printed after the root step on an installed server. */
+export const INSTALLED_AFTER_ROOT_STEP = 'Once it has run, this command says "Nothing to do" again.';
+
+/** The helper compared with this tree's copy; plan tests written before the
+ *  comparison give brokerInstalled instead. */
+function helperOf(facts: InstallFacts): RootHelperState {
+  if (facts.helper) return facts.helper.source;
+  return facts.brokerInstalled ? { state: "fits" } : { state: "missing" };
+}
+
+/**
+ * An installed server whose install uses per-user isolation (the settings
+ * file sets DECKTERM_OS_ISOLATION=1, the switch the server itself reads; the
+ * option on this command line does not count) and whose root helper does not
+ * fit the running release's copy: one thing is left for an administrator, the
+ * root step for isolation from a root-owned copy of the running release. The
+ * comparison is with the running release, not with this tree, so an installer
+ * kept from an older release never asks for an older helper. null: the usual
+ * "Nothing to do".
+ */
+function installedHelperLeftover(facts: InstallFacts, layout: Layout, machineMissing: string[]): InstallPlan | null {
+  if (facts.settings?.DECKTERM_OS_ISOLATION !== "1") return null;
+  const running = facts.helper?.running ?? null;
+  if (!running || running.state.state === "fits") return null;
+  const t = (path: string) => tilde(path, facts.home);
+  const release = running.releaseId === null ? "the running release" : "the running release " + running.releaseId;
+  const why =
+    running.state.state === "missing"
+      ? HELPER_MISSING
+      : "the root helper installed on this server differs from the copy in " + release + " (" + helperNames(running.state.differing) + ")";
+  const rootStep = rootStepFor({ ...facts, releaseId: running.releaseId, publishedRelease: running.published }, true, [...machineMissing, why]);
+  return {
+    status: "root-step-needed",
+    rootStep,
+    // The installer cannot tell a newer helper from an older one: after the
+    // safe order (the new release's root step before the upgrade) or after a
+    // rollback, a NEWER helper sits beside the running release, and that needs
+    // nothing. So a helper that differs is said as seen, with that condition.
+    installed:
+      running.state.state === "missing"
+        ? [
+            "DeckTerm is already installed for " + facts.user + " (" + t(layout.installRecord) + "); nothing was changed.",
+            "One thing is left for an administrator: this install uses per-user isolation (DECKTERM_OS_ISOLATION in " + t(layout.settingsFile) +
+              "), and its root helper is not installed on this server: run the root step below, which installs it from " + release + ". " +
+              "DeckTerm's own check reports the same in the Setup panel's doctor and in its log.",
+          ]
+        : [
+            "DeckTerm is already installed for " + facts.user + " (" + t(layout.installRecord) + "); nothing was changed. " +
+              "This install uses per-user isolation (DECKTERM_OS_ISOLATION in " + t(layout.settingsFile) + "), and " + why + ".",
+            "Unless you installed a newer release's root helper on purpose (before upgrading to that release, or this server was rolled back from it), " +
+              "which needs nothing because a newer root helper still serves this release (docs/install-dedicated-server.md, section 7), run the root step below. " +
+              "DeckTerm's own check reports the same difference in the Setup panel's doctor and in its log.",
+          ],
+  };
+}
+
 // ── The plan ─────────────────────────────────────────────────────────────
 
 /**
@@ -1230,7 +1309,13 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
   }
   if (!facts.linger) rootMissing.push("lingering is off for " + facts.user + " (the service would stop at logout and not start at boot)");
   if (!facts.needrestartInstalled) rootMissing.push("the needrestart exemption is not installed");
-  if (flags.isolation && !facts.brokerInstalled) rootMissing.push("the launch broker for per-user isolation is not installed");
+  // What the root step fixes on an installed server too (see below).
+  const machineMissing = [...rootMissing];
+  const sourceHelper = helperOf(facts);
+  if (flags.isolation && sourceHelper.state === "missing") rootMissing.push(HELPER_MISSING);
+  if (flags.isolation && sourceHelper.state === "differs") {
+    rootMissing.push("the root helper installed on this server differs from this release's copy (" + helperNames(sourceHelper.differing) + ")");
+  }
   let rootStep = rootMissing.length ? rootStepFor(facts, flags.isolation, rootMissing) : null;
   // Review F2: without --isolation the root step copies and runs this tree's
   // root script, so the script must be one only root and this account can
@@ -1261,6 +1346,10 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
   const e = facts.existing;
   const installedParts = [e.installRecord, e.settingsFile, e.currentLink, e.unitFile];
   if (installedParts.every(Boolean)) {
+    // Unless the install uses per-user isolation and its root helper does not
+    // fit the running release: then that is left for an administrator.
+    const leftover = installedHelperLeftover(facts, layout, machineMissing);
+    if (leftover) return leftover;
     return {
       status: "nothing-to-do",
       lines: [
@@ -1987,8 +2076,8 @@ export const GUIDE_SUDO_HINT =
  *  option of a run with typed options (round 5, N2). */
 export function formatPlan(plan: InstallPlan, facts: InstallFacts, guided = false): string[] {
   const lines: string[] = [];
-  const root = (step: RootStep) => {
-    lines.push("The root step has to run first, once, as root. It is needed because:");
+  const root = (step: RootStep, again = false) => {
+    lines.push("The root step has to run " + (again ? "again" : "first") + ", once, as root. It is needed because:");
     for (const why of step.missing) lines.push("  - " + why);
     lines.push("It does exactly this, and nothing else:");
     for (const what of step.does) lines.push("  - " + what);
@@ -2035,6 +2124,12 @@ export function formatPlan(plan: InstallPlan, facts: InstallFacts, guided = fals
       lines.push(...plan.lines);
       break;
     case "root-step-needed":
+      if (plan.installed) {
+        lines.push(...plan.installed);
+        root(plan.rootStep, true);
+        lines.push(INSTALLED_AFTER_ROOT_STEP);
+        break;
+      }
       lines.push("DeckTerm installer: the machine is not ready yet, nothing was changed.");
       root(plan.rootStep);
       break;
@@ -2071,7 +2166,15 @@ export type GatherDeps = {
   /** Present on a machine that runs systemd. */
   systemdMarker?: string;
   needrestartFile?: string;
+  /** The folder of the root helper's installed programs (default
+   *  /usr/local/lib/deckterm). */
+  helperDir?: string;
+  /** Older form of helperDir: the broker program's path, of which only the
+   *  folder is used. */
   brokerPath?: string;
+  /** Test seam only: the user id the root helper's installed programs must
+   *  belong to (default 0, root); a test cannot make a file that belongs to root. */
+  helperOwnerUid?: number;
   /** Drop-in folders outside the home folder that apply to user units. */
   systemDropInDirs?: string[];
   /** The local group and account files (default /etc/group, /etc/passwd),
@@ -2354,7 +2457,7 @@ export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promis
     tools,
     linger,
     needrestartInstalled: expectedNeedrestart !== null && installedNeedrestart === expectedNeedrestart,
-    brokerInstalled: await exists(deps.brokerPath ?? "/usr/local/lib/deckterm/deckterm-broker"),
+    helper: await gatherHelper(deps, layout),
     listeningPorts: [...listening].sort((a, b) => a - b),
     xdgRuntimeDir: env.XDG_RUNTIME_DIR,
     sourceDir: deps.sourceDir,
@@ -2411,6 +2514,29 @@ export async function gatherFacts(flags: InstallFlags, deps: GatherDeps): Promis
     uninstalled: uninstalledJson.found ? { valid: validUninstalledRecord(uninstalledJson.value) } : null,
     companySignIn,
     companySignInFiles,
+  };
+}
+
+/** The root helper compared with this tree's copy and, when the current link
+ *  leads to a release folder in the releases folder, with that release's copy.
+ *  The running release is named by its folder (the release driver names it by
+ *  the release id). */
+async function gatherHelper(deps: GatherDeps, layout: Layout): Promise<HelperFacts> {
+  const installedDir = deps.helperDir ?? (deps.brokerPath ? dirname(deps.brokerPath) : ROOT_HELPER_DIR);
+  const ownerUid = deps.helperOwnerUid;
+  const source = await compareRootHelper({ installedDir, releaseDir: join(deps.sourceDir, "scripts", "broker"), ownerUid });
+  const current = await realPathOrNull(layout.currentLink);
+  const releases = await realPathOrNull(layout.releasesDir);
+  const isFolder = current ? await lstat(current).then((s) => s.isDirectory(), () => false) : false;
+  if (!current || !releases || dirname(current) !== releases || !isFolder) return { source, running: null };
+  const id = basename(current);
+  return {
+    source,
+    running: {
+      state: await compareRootHelper({ installedDir, releaseDir: join(current, "scripts", "broker"), ownerUid }),
+      releaseId: RELEASE_ID_PATTERN.test(id) ? id : null,
+      published: await exists(join(current, "VERSION")),
+    },
   };
 }
 
@@ -3453,6 +3579,11 @@ export async function runGuide(deps: MainDeps): Promise<number> {
   if (start.plan.status === "nothing-to-do") {
     for (const line of formatPlan(start.plan, start.facts)) deps.log(line);
     return 0;
+  }
+  // Or installed, with the root step for per-user isolation left to do.
+  if (start.plan.status === "root-step-needed" && start.plan.installed) {
+    for (const line of formatPlan(start.plan, start.facts, true)) deps.log(line);
+    return 1;
   }
   // Refusals no answer can change (the release, Bun, tmux, an earlier install,
   // the machine) come before the first question, and the guide stops there.

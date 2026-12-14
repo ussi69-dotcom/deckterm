@@ -405,6 +405,28 @@ ends with `Nothing was installed: the incoming and releases folders and the curr
 `Next:` line. The unpacked copy in `incoming` is removed when the command ends, whatever the outcome; the driver
 keeps its own copy in `releases/<version>`.
 
+When the release driver stops, the command ends with `upgrade: the release driver stopped (exit N); release
+<version> is not running.`, the `current` link as it is, and a line on where the reason is: the driver's lines
+above, and, when the new release did not start or did not answer after the switch, the service's own log
+(`journalctl --user -u deckterm.service -n 200 --no-pager`), which those lines do not hold.
+
+With per-user isolation, when the root helper's settings file (`/etc/deckterm/broker.json`) names this account,
+the command compares the installed helper with the new release's copy (`scripts/broker`, read as data only) through
+the running release's `scripts/root-helper-check.ts`, and says:
+
+- after a success, `Checked: the root helper installed on this server is release <version>'s copy.`, or, after the
+  `Done` lines, `One more step is left for an administrator: the root helper installed on this server differs from
+  release <version>'s copy (<names>).` with where the root step is written
+  (`docs/install-dedicated-server.md`, section 7, "After every upgrade"); the exit status stays 0;
+- when the driver stops and the helper differs from the incoming copy, that a release which needs a newer root
+  helper refuses to start, and the safe order: the root step from a root-owned copy of that release first, then
+  `upgrade.sh` again;
+- `Not checked: ...` with the reason when the comparison cannot run; it never changes the outcome or the exit
+  status.
+
+Neither the comparison nor these lines run the root step or `sudo`. On a server without a root helper, or with one
+that serves another account, the command prints what it printed before.
+
 `upgrade.sh` refuses a version that is already installed (running or not) and a version older than the running
 one: going back is what `rollback.sh` is for.
 
@@ -436,4 +458,8 @@ database (its schema contract, section 2), switches `current`, restarts the serv
 answers, and switches back by itself when it does not. On success the command ends with `Done: DeckTerm <release> is
 running (current -> releases/<release>).` and updates `version` in `install.json`. The database is not restored:
 a rollback changes the program, not the data. The driver keeps the five newest releases, so a rollback can reach
-only those.
+only those. A rollback does not change the root helper either: when its settings file names this account and it
+differs from the copy of the release now running, the command says so after `Done` (a newer root helper still serves
+this release, and the Setup doctor's report of files that differ needs no action while DeckTerm runs); when the
+rollback does not finish it adds, before `Next:`, the same "Where the reason is" line as the upgrade, with
+`journalctl --user -u deckterm.service -n 200 --no-pager` for a release that did not start or did not answer.

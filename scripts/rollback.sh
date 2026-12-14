@@ -11,6 +11,12 @@
 # that the target release can use the current database (its schema contract),
 # switches the current link, restarts the unit and checks that the target
 # answers; when it does not, it switches back by itself.
+#
+# The root helper of per-user isolation lives outside the release
+# (docs/install-dedicated-server.md, section 7), so a rollback does not change
+# it. When its settings file names this account and it differs from the copy
+# of the release now running, the end of a successful rollback says that this
+# needs no action; it only prints and never changes the exit status.
 set -euo pipefail
 umask 077
 
@@ -73,6 +79,13 @@ shared_dir="$deploy_root/shared"
 contracts_dir="$shared_dir/schema-contracts"
 install_record="$shared_dir/install.json"
 bun_bin="$HOME/.bun/bin/bun"
+# Where the root helper's installer (scripts/broker/install-broker.sh) puts it.
+# Tests point these at a scratch folder; DECKTERM_ROOT_HELPER_OWNER_UID is a
+# test seam too (the programs must belong to root, and a test cannot make such
+# a file). They change only what this command prints.
+helper_dir=${DECKTERM_ROOT_HELPER_DIR:-/usr/local/lib/deckterm}
+helper_settings=${DECKTERM_ROOT_HELPER_SETTINGS:-/etc/deckterm/broker.json}
+helper_owner_uid=${DECKTERM_ROOT_HELPER_OWNER_UID:-0}
 unit_path="$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin"
 
 if [[ ! -x "$bun_bin" ]]; then
@@ -87,6 +100,24 @@ fi
 record_command() {
   (cd "$script_dir/.." && "$bun_bin" --no-env-file --no-install "$script_dir/install-record.ts" "$@")
 }
+# The root helper's lines (helper_check) are shared with upgrade.sh. A
+# release without that file prints nothing about the helper (the comparison
+# never changes the outcome).
+if [[ -f "$script_dir/root-helper-lines.sh" && ! -L "$script_dir/root-helper-lines.sh" ]]; then
+  # shellcheck source=root-helper-lines.sh
+  source "$script_dir/root-helper-lines.sh"
+else
+  helper_check() {
+    helper_state=""
+    helper_names=""
+    helper_problem=""
+    if [[ -e "$helper_settings" || -L "$helper_settings" ]]; then
+      helper_problem="the running release has no scripts/root-helper-lines.sh"
+    fi
+    return 0
+  }
+fi
+
 if ! record_text=$(record_command read "$install_record" 2>&1); then
   refuse "this server has no install record DeckTerm's installer wrote ($record_text)" "rollback.sh works only on a server set up by scripts/install.sh (or registered with its --adopt)."
 fi
@@ -160,9 +191,15 @@ if (( rollback_status == 0 )) && [[ "$now_dir" == "$releases_real/$target_releas
   fi
   say "Done: DeckTerm $target_release is running (current -> releases/$target_release). Release $active_release stays installed (previous -> releases/$active_release)."
   say "To return to it: bash $current_link/scripts/rollback.sh $active_release"
+  helper_check "$releases_real/$target_release/scripts/broker"
+  if [[ "$helper_state" == differs ]]; then
+    say "A rollback does not change the root helper, so the one installed on this server differs from release $target_release's copy ($helper_names)."
+    say "A newer root helper, such as the one of the release you came back from, still serves this release: the Setup panel's doctor will report files that differ, and that needs no action while DeckTerm runs."
+  fi
   exit 0
 fi
 printf 'rollback: the rollback did not finish (exit %s); current -> releases/%s. install.json is unchanged.\n' "$rollback_status" "$now_release" >&2
+printf 'Where the reason is: the lines above name the check that stopped it. When release %s did not start or did not answer ("Rollback target failed health or identity verification" above), the reason is not in these lines but in the service'"'"'s own log: journalctl --user -u %s -n 200 --no-pager\n' "$target_release" "$unit" >&2
 printf 'Next: read the lines above; a missing or incompatible schema contract means that release cannot use the current database.\n' >&2
 if (( rollback_status == 0 )); then
   exit 1

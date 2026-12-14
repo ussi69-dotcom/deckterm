@@ -201,9 +201,24 @@ function makeArchive(
   return { archive, sums: join(p.server, "SHA256SUMS"), sum, manifestSha: sha256(MANIFEST_TEXT(version)) };
 }
 
+// Where the root helper is "installed": always a folder of the test's own,
+// never the real /usr/local/lib/deckterm and /etc/deckterm. Its programs
+// belong to the test's own user, which stands in for root.
+const helperLib = (p: Box) => join(p.root, "helper-lib");
+const helperSettings = (p: Box) => join(p.root, "helper-etc", "broker.json");
+
 function run(p: Box, script: string, args: string[]) {
   const proc = Bun.spawnSync(["/bin/bash", script, ...args], {
-    env: { HOME: p.home, PATH: p.bin, LANG: "C.UTF-8", TMPDIR: p.tmp, XDG_RUNTIME_DIR: join(p.root, "run") },
+    env: {
+      HOME: p.home,
+      PATH: p.bin,
+      LANG: "C.UTF-8",
+      TMPDIR: p.tmp,
+      XDG_RUNTIME_DIR: join(p.root, "run"),
+      DECKTERM_ROOT_HELPER_DIR: helperLib(p),
+      DECKTERM_ROOT_HELPER_SETTINGS: helperSettings(p),
+      DECKTERM_ROOT_HELPER_OWNER_UID: String(process.getuid!()),
+    },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -691,5 +706,203 @@ describe("a server installed with company sign-in (installer slice 15)", () => {
     expect(envOf(readLog(p, "rollback.log"))).toMatchObject({ TARGET_PORT: String(PORT), SYSTEMD_SERVICE: "deckterm.service" });
     expect(readlinkSync(join(p.deploy, "current"))).toBe(join(releases, "0.9.0"));
     expect(JSON.parse(readFileSync(join(p.deploy, "shared", "install.json"), "utf8"))).toEqual({ ...record, version: "0.9.0" });
+  });
+});
+
+// The root helper of per-user isolation lives outside the release. When its
+// settings file names this account, upgrade.sh compares it with the new
+// release's copy after a success, and with the incoming copy when the driver
+// stops, and says what is left for an administrator (brief helper-fresh).
+describe("upgrade.sh and the root helper", () => {
+  const PROGRAMS = ["deckterm-broker", "deckterm-capture", "deckterm-fs-helper"];
+  // What the release's helper programs would do if anything ran them.
+  const program = (name: string, release: string) => BOX + "\n# " + name + " of release " + release + "\ntouch \"$box/INCOMING-CODE-RAN\"; exit 0\n";
+  /** A release archive whose scripts/broker holds the three programs. */
+  const archiveWithHelper = (p: Box, version: string) =>
+    makeArchive(p, version, {
+      extra: (top) => {
+        mkdirSync(join(top, "scripts", "broker"));
+        for (const name of PROGRAMS) writeFileSync(join(top, "scripts", "broker", name), "#!/usr/bin/env bash\n" + program(name, version));
+        writeFileSync(join(top, "scripts", "broker", "broker.json"), JSON.stringify({ namespace: "deckterm", service_uid: 0 }));
+      },
+    });
+  /** The installed helper: programs as release `release`'s (0755), and its
+   *  settings file naming service_uid. */
+  const installHelper = (p: Box, release: string | null, serviceUid: number = process.getuid!()) => {
+    mkdirSync(helperLib(p), { recursive: true, mode: 0o755 });
+    mkdirSync(join(p.root, "helper-etc"), { recursive: true });
+    if (release !== null) {
+      for (const name of PROGRAMS) {
+        writeFileSync(join(helperLib(p), name), "#!/usr/bin/env bash\n" + program(name, release));
+        chmodSync(join(helperLib(p), name), 0o755);
+      }
+    }
+    writeFileSync(helperSettings(p), JSON.stringify({ namespace: "deckterm", service_uid: serviceUid, person_limits: {} }, null, 2));
+  };
+  const lines = (text: string) => text.split("\n").filter(Boolean);
+
+  test("a helper that fits the new release's copy: one Checked line, and nothing of the release's helper ran", () => {
+    const p = sandbox();
+    installHelper(p, "2.0.0");
+    const r = run(p, UPGRADE, copyIn(p, archiveWithHelper(p, "2.0.0")));
+    expect(r.code).toBe(0);
+    const out = lines(r.out);
+    expect(out.at(-4)).toBe("Checked: the root helper installed on this server is release 2.0.0's copy.");
+    expect(out.at(-3)).toStartWith("Done: DeckTerm 2.0.0 is running");
+    expect(out.at(-1)).toBe("To go back: bash " + join(p.deploy, "current") + "/scripts/rollback.sh");
+    expect(existsSync(join(p.root, "INCOMING-CODE-RAN"))).toBe(false);
+  });
+
+  test("a helper that differs: after the Done lines, the step left for an administrator, by name; exit 0", () => {
+    const p = sandbox();
+    installHelper(p, "2.0.0");
+    writeFileSync(join(helperLib(p), "deckterm-capture"), "#!/usr/bin/env bash\n# deckterm-capture of release 1.0.0\n");
+    const r = run(p, UPGRADE, copyIn(p, archiveWithHelper(p, "2.0.0")));
+    expect(r.code).toBe(0);
+    expect(r.out).not.toContain("Checked: the root helper");
+    const current = join(p.deploy, "current");
+    expect(r.out).toEndWith(
+      [
+        "To go back: bash " + current + "/scripts/rollback.sh",
+        "",
+        "One more step is left for an administrator: the root helper installed on this server differs from release 2.0.0's copy (deckterm-capture).",
+        "DeckTerm runs meanwhile, and the Setup panel's doctor says the same.",
+        'As root, run the root step again from a root-owned copy of release 2.0.0: docs/install-dedicated-server.md, section 7, "After every upgrade".',
+        "With per-user isolation switched on (DECKTERM_OS_ISOLATION=1), this command prints the exact lines: bash " + current + "/scripts/install.sh --isolation",
+        "",
+      ].join("\n"),
+    );
+    expect(readlinkSync(current)).toBe(join(p.deploy, "releases", "2.0.0"));
+    expect(existsSync(join(p.root, "INCOMING-CODE-RAN"))).toBe(false);
+  });
+
+  test("a helper whose settings file names this account but whose program is missing: the same step, in other words", () => {
+    const p = sandbox();
+    installHelper(p, null);
+    const r = run(p, UPGRADE, copyIn(p, archiveWithHelper(p, "2.0.0")));
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("One more step is left for an administrator: the root helper's settings file names this account, but its program deckterm-broker is not installed on this server.");
+    expect(r.out).toContain("As root, run the root step again from a root-owned copy of release 2.0.0");
+  });
+
+  test("a helper that is not this account's, or no helper at all: the same lines as before", () => {
+    for (const setup of ["other account", "not the helper's settings", "none"] as const) {
+      const p = sandbox();
+      if (setup === "other account") installHelper(p, "1.0.0", process.getuid!() + 7);
+      if (setup === "not the helper's settings") {
+        installHelper(p, "1.0.0");
+        writeFileSync(helperSettings(p), "{ not json");
+      }
+      const r = run(p, UPGRADE, copyIn(p, archiveWithHelper(p, "2.0.0")));
+      expect([setup, r.code]).toEqual([setup, 0]);
+      expect(r.all).not.toContain("root helper");
+      expect(r.all).not.toContain("Not checked: the root");
+      expect(lines(r.out).at(-1)).toBe("To go back: bash " + join(p.deploy, "current") + "/scripts/rollback.sh");
+    }
+  });
+
+  test("when the comparison cannot run (the new release has no copy of the helper), one Not checked line and the upgrade still succeeds", () => {
+    const p = sandbox();
+    installHelper(p, "1.0.0");
+    const r = run(p, UPGRADE, copyIn(p, makeArchive(p, "2.0.0")));
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("Not checked: the root helper installed on this server was not compared with release 2.0.0's copy: that release's copy of the root helper cannot be read.");
+    expect(r.out).not.toContain("One more step");
+    expect(lines(r.out).at(-1)).toBe("To go back: bash " + join(p.deploy, "current") + "/scripts/rollback.sh");
+  });
+
+  test("when the driver stops: where the reason is, and with a helper that differs from the incoming copy, the safe order", () => {
+    const p = sandbox();
+    installHelper(p, "1.0.0");
+    writeFileSync(join(p.root, "driver-exit"), "3");
+    const before = snapshot(p);
+    const r = run(p, UPGRADE, copyIn(p, archiveWithHelper(p, "2.0.0")));
+    expect(r.code).toBe(3);
+    const err = lines(r.err);
+    const stopped = err.indexOf("upgrade: the release driver stopped (exit 3); release 2.0.0 is not running.");
+    expect(stopped).toBeGreaterThan(-1);
+    expect(err.slice(stopped + 2)).toEqual([
+      'Where the reason is: the driver lines above name the check that stopped it. When release 2.0.0 did not start or did not answer after the switch ("Restarting deckterm.service failed" or "Live verification failed" above), the reason is not in these lines but in the service\'s own log: journalctl --user -u deckterm.service -n 200 --no-pager',
+      "The root helper installed on this server differs from release 2.0.0's copy (deckterm-broker, deckterm-capture, deckterm-fs-helper). A release that needs a newer root helper refuses to start. The safe order: as root, run the root step from a root-owned copy of release 2.0.0 first (docs/install-dedicated-server.md, section 7, \"After every upgrade\"; a newer root helper still serves the release running now), then run this command again.",
+      "Next: read the driver lines above; after fixing the cause, run this command again.",
+    ]);
+    // The incoming copy was compared before it was removed, and is removed.
+    expect(snapshot(p)).toEqual(before);
+    expect(existsSync(join(p.root, "INCOMING-CODE-RAN"))).toBe(false);
+  });
+
+  test("when the driver stops and the helper fits the incoming copy, or is not this account's: only where the reason is", () => {
+    for (const owner of ["this", "other"] as const) {
+      const p = sandbox();
+      installHelper(p, "2.0.0", owner === "this" ? process.getuid!() : process.getuid!() + 7);
+      writeFileSync(join(p.root, "driver-exit"), "3");
+      const r = run(p, UPGRADE, copyIn(p, archiveWithHelper(p, "2.0.0")));
+      expect(r.code).toBe(3);
+      expect(r.err).toContain("Where the reason is:");
+      expect(r.err).not.toContain("root helper");
+    }
+  });
+
+  // rollback.sh (round 2): a rollback does not change the root helper.
+  const releaseWithHelper = (p: Box, id: string) => {
+    const dir = installRelease(join(p.deploy, "releases"), id);
+    mkdirSync(join(dir, "scripts", "broker"));
+    for (const name of PROGRAMS) writeFileSync(join(dir, "scripts", "broker", name), "#!/usr/bin/env bash\n" + program(name, id));
+    symlinkSync(dir, join(p.deploy, "previous"));
+    return dir;
+  };
+
+  test("rollback.sh, after a rollback with a newer helper: it says the helper is unchanged and that the doctor's report needs no action", () => {
+    const p = sandbox();
+    releaseWithHelper(p, "0.9.0");
+    installHelper(p, "1.0.0");
+    const r = run(p, ROLLBACK, []);
+    expect(r.code).toBe(0);
+    expect(r.out).toEndWith(
+      [
+        "To return to it: bash " + join(p.deploy, "current") + "/scripts/rollback.sh 1.0.0",
+        "A rollback does not change the root helper, so the one installed on this server differs from release 0.9.0's copy (deckterm-broker, deckterm-capture, deckterm-fs-helper).",
+        "A newer root helper, such as the one of the release you came back from, still serves this release: the Setup panel's doctor will report files that differ, and that needs no action while DeckTerm runs.",
+        "",
+      ].join("\n"),
+    );
+    expect(existsSync(join(p.root, "INCOMING-CODE-RAN"))).toBe(false);
+  });
+
+  test("rollback.sh: a helper that fits the release now running, or that is not this account's, adds nothing", () => {
+    for (const [release, uid] of [["0.9.0", process.getuid!()], ["1.0.0", process.getuid!() + 7]] as const) {
+      const p = sandbox();
+      releaseWithHelper(p, "0.9.0");
+      installHelper(p, release, uid);
+      const r = run(p, ROLLBACK, []);
+      expect(r.code).toBe(0);
+      expect(r.all).not.toContain("root helper");
+      expect(lines(r.out).at(-1)).toBe("To return to it: bash " + join(p.deploy, "current") + "/scripts/rollback.sh 1.0.0");
+    }
+  });
+
+  test("rollback.sh, when the rollback did not finish: where the reason is, before the Next line, with the unit from install.json", () => {
+    const p = sandbox();
+    releaseWithHelper(p, "0.9.0");
+    writeFileSync(join(p.root, "rollback-exit"), "1");
+    const r = run(p, ROLLBACK, []);
+    expect(r.code).toBe(1);
+    expect(lines(r.err).slice(-3)).toEqual([
+      "rollback: the rollback did not finish (exit 1); current -> releases/1.0.0. install.json is unchanged.",
+      'Where the reason is: the lines above name the check that stopped it. When release 0.9.0 did not start or did not answer ("Rollback target failed health or identity verification" above), the reason is not in these lines but in the service\'s own log: journalctl --user -u deckterm.service -n 200 --no-pager',
+      "Next: read the lines above; a missing or incompatible schema contract means that release cannot use the current database.",
+    ]);
+  });
+
+  test("both scripts take helper_check from the one shared file, whose branches cannot fail by accident under set -e", () => {
+    for (const script of [UPGRADE, ROLLBACK]) {
+      const text = readFileSync(script, "utf8");
+      expect(text).toContain('source "$script_dir/root-helper-lines.sh"');
+      expect(text).not.toContain("root-helper-check.ts\" compare");
+    }
+    const lib = readFileSync(join(repoRoot, "scripts", "root-helper-lines.sh"), "utf8");
+    expect(lib).toContain("helper_check() {");
+    // No case branch ends in an AND-list that may be false (set -e).
+    expect(lib).not.toMatch(/\) \[\[[^\n]*&& return 0 ;;/);
   });
 });
