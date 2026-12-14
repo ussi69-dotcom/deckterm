@@ -31,6 +31,9 @@ type ServerGuardState = {
   pendingResponseTracks: Set<Promise<void>>;
   pendingTerminalCreates: Set<Promise<void>>;
   shuttingDown: boolean;
+  // The newest create the server refused (a terminal cap, the create rate
+  // limit), so createTerminal can name it instead of timing out.
+  refusedTerminalCreate: { at: number; message: string } | null;
 };
 
 const serverGuardByContext = new WeakMap<BrowserContext, ServerGuardState>();
@@ -114,16 +117,56 @@ function rememberCreatedTerminal(context: BrowserContext, id: unknown) {
   }
 }
 
+/**
+ * One sentence for a create the server refused, from its own answer. The
+ * development instance's limits count everybody's terminals, so a refusal is
+ * a fact about the instance under test before it is a fault of the page.
+ */
+export function describeRefusedTerminalCreate(
+  status: number,
+  body: { error?: unknown; reason?: unknown; hint?: unknown } | null,
+): string {
+  const text = (value: unknown) =>
+    typeof value === "string" && value.trim() ? value.trim() : "";
+  const reason = text(body?.reason);
+  return [
+    `The server refused a new terminal: HTTP ${status}${reason ? ` (${reason})` : ""}.`,
+    text(body?.error),
+    text(body?.hint),
+    reason === "terminal_cap_server"
+      ? "Terminals that other people keep open on the instance under test count towards this limit."
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
 async function trackTerminalResponse(
   context: BrowserContext,
   response: Response,
 ) {
-  if (!response.ok() || response.request().method() !== "POST") return;
+  if (response.request().method() !== "POST") return;
   const pathname = new URL(response.url()).pathname;
   if (
     pathname !== "/api/terminals" &&
     !/^\/api\/terminals\/[^/]+\/linked-view$/.test(pathname)
   ) {
+    return;
+  }
+  if (!response.ok()) {
+    if (pathname !== "/api/terminals") return;
+    const refusal = (await response.json().catch(() => null)) as {
+      error?: unknown;
+      reason?: unknown;
+      hint?: unknown;
+    } | null;
+    const state = serverGuardByContext.get(context);
+    if (state) {
+      state.refusedTerminalCreate = {
+        at: Date.now(),
+        message: describeRefusedTerminalCreate(response.status(), refusal),
+      };
+    }
     return;
   }
   const payload = (await response.json().catch(() => null)) as {
@@ -515,11 +558,42 @@ export async function createTerminal(page: Page) {
       { timeout: 12000 },
     );
 
+  // A create the server refuses (a terminal cap, the create rate limit) leaves
+  // the page as it was, so without this it shows only as two timeouts. The
+  // context's response tracker keeps the refusal's own sentence: end at once
+  // with it instead of clicking again.
+  const guard = serverGuardByContext.get(page.context());
+  const clickedAt = Date.now();
+  const refusedSinceClick = () => {
+    const refused = guard?.refusedTerminalCreate;
+    return refused && refused.at >= clickedAt ? refused.message : null;
+  };
+  const waitForCreatedOrRefused = async () => {
+    const created = waitForCreatedTerminal();
+    let settled = false;
+    const refused = (async () => {
+      while (!settled) {
+        const message = refusedSinceClick();
+        if (message) throw new Error(message);
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+    })();
+    try {
+      await Promise.race([created, refused]);
+    } finally {
+      settled = true;
+      // The loser may still reject (the wait times out, the page closes).
+      created.catch(() => {});
+      refused.catch(() => {});
+    }
+  };
+
   await newButton.first().click();
 
   try {
-    await waitForCreatedTerminal();
+    await waitForCreatedOrRefused();
   } catch (error) {
+    if (refusedSinceClick()) throw error;
     const currentTerminalCount = await page
       .evaluate(() => {
         const tm = (window as any).terminalManager;
@@ -529,7 +603,7 @@ export async function createTerminal(page: Page) {
 
     if (currentTerminalCount <= previousState.terminalCount) {
       await newButton.first().click();
-      await waitForCreatedTerminal();
+      await waitForCreatedOrRefused();
     } else {
       throw error;
     }
@@ -1059,6 +1133,7 @@ export const test = base.extend<DeckTermFixtures>({
         pendingResponseTracks: new Set(),
         pendingTerminalCreates: new Set(),
         shuttingDown: false,
+        refusedTerminalCreate: null,
       };
       serverGuardByContext.set(context, state);
       assertDevE2eUrl(DEFAULT_APP_URL);

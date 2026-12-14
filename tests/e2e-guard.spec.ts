@@ -2,6 +2,8 @@ import { request as httpRequest } from "node:http";
 import { request as playwrightRequest } from "@playwright/test";
 import { E2E_RUN_COOKIE_NAME } from "../backend/services/foundation-actors";
 import {
+  createTerminal,
+  describeRefusedTerminalCreate,
   expect,
   reserveTerminalCreateBudget,
   resetAppState,
@@ -144,4 +146,66 @@ test("server namespace hides real dev sessions and blocks cross-boundary termina
     }
     await unscoped.dispose();
   }
+});
+
+test("a create the server refuses ends at once with the server's own sentence", async ({
+  page,
+}) => {
+  await resetAppState(page, APP_URL);
+  await waitForTerminal(page);
+
+  // The development instance allows a fixed number of terminals for everyone
+  // together, so a real refusal depends on who else has terminals open. Answer
+  // the next create the way the server does at its cap.
+  const refusal = {
+    error: "Maximum terminals (10) reached.",
+    reason: "terminal_cap_server",
+    limit: 10,
+    hint: "The server already runs 10 terminals, the most it allows for everyone together.",
+  };
+  await page.route("**/api/terminals", async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    await route.fulfill({
+      status: 429,
+      contentType: "application/json",
+      body: JSON.stringify(refusal),
+    });
+  });
+
+  const before = await page.evaluate(
+    () => (window as any).terminalManager.terminals.size as number,
+  );
+  const startedAt = Date.now();
+  await expect(createTerminal(page)).rejects.toThrow(
+    describeRefusedTerminalCreate(429, refusal),
+  );
+  // Not the two 12 s waits a refusal used to cost.
+  expect(Date.now() - startedAt).toBeLessThan(8000);
+  expect(
+    await page.evaluate(
+      () => (window as any).terminalManager.terminals.size as number,
+    ),
+  ).toBe(before);
+});
+
+test("the sentence for a refused create names the status, the reason and the server's hint", () => {
+  expect(
+    describeRefusedTerminalCreate(429, {
+      error: "Maximum terminals (10) reached.",
+      reason: "terminal_cap_server",
+      hint: "Close a terminal you no longer need.",
+    }),
+  ).toBe(
+    "The server refused a new terminal: HTTP 429 (terminal_cap_server). Maximum terminals (10) reached. Close a terminal you no longer need. Terminals that other people keep open on the instance under test count towards this limit.",
+  );
+  expect(
+    describeRefusedTerminalCreate(429, {
+      error: "Rate limit exceeded. Try again later.",
+    }),
+  ).toBe(
+    "The server refused a new terminal: HTTP 429. Rate limit exceeded. Try again later.",
+  );
+  expect(describeRefusedTerminalCreate(500, null)).toBe(
+    "The server refused a new terminal: HTTP 500.",
+  );
 });
