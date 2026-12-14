@@ -126,10 +126,12 @@ can add the daily backup (`--with-backup`, section 3).
 
 Log in as the service account itself, for example over SSH. The installer needs
 the account's own systemd (`systemctl --user`), which a login starts; `su` and
-`sudo -u` start none. (There the account's systemd is reachable only once the
-root step has turned lingering on, a few seconds later, and with
-`XDG_RUNTIME_DIR=/run/user/$(id -u)` set, which is how the project's own CI test
-runs the installer.)
+`sudo -u` start none. (Reached that way on a new server, the installer stops
+before it asks anything and names the way on: an administrator runs
+`sudo loginctl enable-linger <account>`, which the root step would run later
+anyway, and a few seconds later the installer works from a shell opened with
+`sudo -iu <account>` or `su - <account>`. The project's own CI test runs the
+installer through `sudo -u`, with `XDG_RUNTIME_DIR=/run/user/$(id -u)` set.)
 
 Download and unpack the release in the service account's home folder, never in
 `/tmp` or another folder other accounts can write: the installer refuses a

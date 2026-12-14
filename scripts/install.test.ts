@@ -1243,3 +1243,63 @@ describe("round 5: the root step's wording", () => {
     }
   });
 });
+
+// The account's own systemd does not answer: the sentence names the way on.
+describe("the account's own systemd cannot be reached", () => {
+  const START = /^the account's own systemd \(systemctl --user\) cannot be reached: /;
+  const only = (f: InstallFacts): string => {
+    const lines = refusals(planInstall(f, flags()));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(START);
+    return lines[0]!;
+  };
+
+  test("lingering off, the account reached through sudo or su -: the one command for an administrator, then the same shell", () => {
+    const f = facts({ userManager: false, linger: false });
+    const line = only(f);
+    expect(line).toContain("log in as svc itself (for example over SSH, not through su or sudo)");
+    expect(line).toContain("an administrator turns lingering on (sudo loginctl enable-linger svc; the root step does the same)");
+    expect(line.endsWith("a few seconds later you run this again from this shell")).toBe(true);
+    expect(line).not.toContain("XDG_RUNTIME_DIR");
+    // A run with typed options still prints the root step below the refusal.
+    const plan = planInstall(f, flags());
+    expect(plan.status === "refused" && plan.rootStep !== null).toBe(true);
+    expect(formatPlan(plan, f).some((l) => l.startsWith("The root step has to run first"))).toBe(true);
+  });
+
+  test("lingering off and a shell that carries another account's runtime folder (plain su): the command, then a login shell", () => {
+    const line = only(facts({ userManager: false, linger: false, xdgRuntimeDir: "/run/user/1000" }));
+    expect(line).toContain("sudo loginctl enable-linger svc");
+    expect(line).toContain("a login shell of the account (sudo -iu svc, or su - svc)");
+    expect(line).toContain("this shell looks for it in /run/user/1000 (its XDG_RUNTIME_DIR), not in /run/user/1001");
+  });
+
+  test("lingering on: no command to turn it on; a wrong runtime folder is named, else waiting and the unit to look at", () => {
+    const wrong = only(facts({ userManager: false, xdgRuntimeDir: "/run/user/1000" }));
+    expect(wrong).not.toContain("enable-linger");
+    expect(wrong).toContain("this shell looks for it in /run/user/1000 (its XDG_RUNTIME_DIR), not in /run/user/1001");
+    expect(wrong).toContain("Run this again from a login shell of the account (sudo -iu svc, or su - svc)");
+    const right = only(facts({ userManager: false }));
+    expect(right).not.toContain("enable-linger");
+    expect(right).toContain("wait a few seconds and run this again");
+    expect(right).toContain("systemctl status user@1001.service");
+  });
+
+  test("a runtime folder that is not a plain path is not printed back, and a refused account name is in no command", () => {
+    const odd = only(facts({ userManager: false, linger: false, xdgRuntimeDir: "/tmp/x\u001b[31m $(id)" }));
+    expect(odd).not.toContain("\u001b");
+    expect(odd).not.toContain("$(id)");
+    expect(odd).toContain("this shell looks for it in another folder (its XDG_RUNTIME_DIR)");
+    const lines = refusals(planInstall(facts({ userManager: false, linger: false, user: "Bad Name" }), flags()));
+    const systemd = lines.filter((l) => START.test(l));
+    expect(systemd).toEqual(["the account's own systemd (systemctl --user) cannot be reached: log in as the account itself (not through su or sudo)"]);
+    expect(lines.join("\n")).not.toContain("enable-linger Bad");
+  });
+
+  test("the sentence is the exported one, for every case", () => {
+    for (const over of [{ linger: false }, { linger: false, xdgRuntimeDir: "/run/user/7" }, { xdgRuntimeDir: "/run/user/7" }, {}]) {
+      const f = facts({ userManager: false, ...over });
+      expect(only(f)).toBe(H1.noUserManagerRefusal(f));
+    }
+  });
+});

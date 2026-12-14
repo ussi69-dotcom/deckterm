@@ -1090,6 +1090,43 @@ export function tokenCommand(layout: Layout, home: string): string {
   );
 }
 
+/**
+ * Why systemctl --user does not answer for this account, and the shortest way
+ * on from where the person stands. On a new server the usual case is an
+ * account reached through su or sudo before the root step: nobody is logged
+ * in as it and lingering is off, so its systemd does not run yet. The line
+ * then names the one command that starts it (the root step runs the same one)
+ * and the shell that finds it afterwards. Every case starts with the same
+ * words; the fresh-install tests match that start.
+ */
+export function noUserManagerRefusal(facts: Pick<InstallFacts, "user" | "uid" | "linger" | "xdgRuntimeDir">): string {
+  const head = "the account's own systemd (systemctl --user) cannot be reached: ";
+  // A name the installer refuses anyway is not put into a command.
+  if (!ACCOUNT_PATTERN.test(facts.user)) return head + "log in as the account itself (not through su or sudo)";
+  const own = "/run/user/" + facts.uid;
+  const login = "log in as " + facts.user + " itself (for example over SSH, not through su or sudo)";
+  const loginShell = "a login shell of the account (sudo -iu " + facts.user + ", or su - " + facts.user + ")";
+  const elsewhere = facts.xdgRuntimeDir !== own;
+  // The value comes from the environment: it is printed back only when it is a plain path.
+  const lookedIn = /^\/[A-Za-z0-9._\/-]{0,200}$/.test(facts.xdgRuntimeDir) ? facts.xdgRuntimeDir : "another folder";
+  const looksElsewhere = "this shell looks for it in " + lookedIn + " (its XDG_RUNTIME_DIR), not in " + own;
+  if (!facts.linger) {
+    return (
+      head + "it runs only while " + facts.user + " is logged in, or once lingering is on. Either " + login +
+      " and run this again; or an administrator turns lingering on (sudo loginctl enable-linger " + facts.user +
+      "; the root step does the same), and a few seconds later you run this again from " +
+      (elsewhere ? loginShell + ", because " + looksElsewhere : "this shell")
+    );
+  }
+  if (elsewhere) {
+    return head + "lingering is on, so it should be running, but " + looksElsewhere + ". Run this again from " + loginShell + ", or " + login;
+  }
+  return (
+    head + "lingering is on, so it should be running. If lingering was turned on a moment ago, wait a few seconds and run this again; otherwise " +
+    login + ", or have an administrator look at: systemctl status user@" + facts.uid + ".service"
+  );
+}
+
 // ── The plan ─────────────────────────────────────────────────────────────
 
 /**
@@ -1149,7 +1186,7 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
   if (facts.platform !== "linux") refuse("DeckTerm installs on Linux only");
   if (!facts.systemd) refuse("this machine does not run systemd");
   else if (!facts.userManager) {
-    refuse("the account's own systemd (systemctl --user) cannot be reached: log in as the account itself (not through su or sudo), or enable lingering with the root step and log in again");
+    refuse(noUserManagerRefusal(facts));
   }
   if (!facts.pinnedBunVersion) refuse("the release has no .bun-version file, so the Bun version cannot be checked");
   else if (facts.bun.version !== facts.pinnedBunVersion) {
