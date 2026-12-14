@@ -225,6 +225,16 @@ Security-relevant configuration fails **closed**:
   `DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS=1` ⇒ refuses to start.
 - Isolation on with no owner, unreviewed admins, unreviewed wildcard grants, the legacy bypass,
   no-new-privileges, a missing root helper or one whose protocol does not fit ⇒ refuses to start.
+  `scripts/isolation-on.sh`, the command that switches isolation on, runs the same checks with
+  the same code first and writes nothing when one fails (install guide, section 7, step 4). It
+  also reads the running service's own no-new-privileges flag and refuses when it cannot, and it
+  is stricter than start-up where it cannot see a setting: a unit that does not list the settings
+  file, another `EnvironmentFile=` of the unit, a non-empty `UnsetEnvironment=`, a variable of
+  the account's systemd environment that the start-up check reads (or any `DECKTERM_` one) and
+  that neither the unit nor the settings file sets, a `DECKTERM_STATE_DIR` that is not an
+  absolute path, and `DECKTERM_LEGACY_NO_BOOTSTRAP=1` each refuse. It refuses to write when it
+  sees that the settings file changed while it checked; a change in the last instant before its
+  own write can still be lost.
 - Public, proxy or Cloudflare Access mode with no explicit `TRUSTED_ORIGINS` ⇒ refuses to
   start. Local loopback mode derives only loopback browser origins; it is not a public CORS
   default.
@@ -653,6 +663,17 @@ The root helper is installed by root, outside any release: the installer's root 
 `--isolation` runs `scripts/broker/install-broker.sh`, which puts the programs into
 `/usr/local/lib/deckterm/`, the configuration into `/etc/deckterm/broker.json`, a `sudo` rule
 for the service account only into `/etc/sudoers.d/`, and creates the group `deckterm-users`.
+The `sudo` rule is bound to the root helper's absolute path with `env_reset` and `!pam_session`:
+sudo writes its own journal line for every call (`COMMAND=`, the record of who ran what as
+root) but opens no PAM session, so the two `pam_unix(sudo:session)` lines per call are left
+out. No PAM module sets anything the helper relies on: the per-person limits are systemd scope
+properties (§9.8). The PAM session is off for the helper's command only, so whatever else a
+site put into sudo's session stack (limits, namespaces, auditing modules) does not run for the
+helper's calls; the `COMMAND=` line of every call stays. A site that needs that stack adds one
+drop-in that sorts after the root step's, `Defaults!/usr/local/lib/deckterm/deckterm-broker
+pam_session` (mode 0440, checked with `visudo -cf`): sudo reads `/etc/sudoers.d` in sorted
+lexical order and uses the last matching `Defaults` entry. The root step never touches that
+file. A server keeps its older rule until the root step runs again.
 Because root runs these programs, the root step refuses unless it runs from a copy of the
 release that only root can write (`docs/install-dedicated-server.md`, section 7).
 

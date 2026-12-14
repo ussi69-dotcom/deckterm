@@ -30,4 +30,7 @@ if [[ -z "$BUN_BIN" || ! -x "$BUN_BIN" ]]; then
   exit 1
 fi
 
-exec "$BUN_BIN" "$REPO_ROOT/scripts/backup-state.ts" "$@"
+# --config=/dev/null: Bun would otherwise read a bunfig.toml from the current
+# folder and run its preload; the backup stays in that folder, so a relative
+# path keeps its meaning.
+exec "$BUN_BIN" --config=/dev/null "$REPO_ROOT/scripts/backup-state.ts" "$@"

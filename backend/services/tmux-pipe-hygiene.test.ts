@@ -228,3 +228,113 @@ test.skipIf(!TMUX_AVAILABLE)(
     expect(left.split("\n").filter(Boolean)).toEqual(["keeper"]);
   },
 );
+
+// 14 December 2026: the exact, bounded stop start-up uses for the shared
+// session of a terminal opened before per-user isolation.
+function recordingTmux(dir: string, onKill = "") {
+  const bin = join(dir, "bin");
+  const calls = join(dir, "calls");
+  mkdirSync(bin);
+  writeFileSync(calls, "");
+  writeFileSync(
+    join(bin, "tmux"),
+    `#!/bin/sh\necho "$*" >> '${calls}'\ncase "$*" in\n  *kill-session*) ${onKill || ":"} ;;\nesac\nexec '${Bun.which("tmux")}' "$@"\n`,
+  );
+  chmodSync(join(bin, "tmux"), 0o755);
+  return { bin, calls };
+}
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "the exact stop names the session with = and ends only the session of that exact name",
+  async () => {
+    const { socketPath, pipeDir } = freshDirs();
+    const dir = join(socketPath, "..");
+    const { bin, calls } = recordingTmux(dir);
+    const backend = new TmuxTerminalBackend({
+      namespace: "hyg",
+      socketPath,
+      pipeDir,
+      shellCommandResolver: async () => ["/bin/sh", "-c", "sleep 30"],
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` },
+    });
+    // Only a session whose name STARTS with the asked name is there.
+    tmux(socketPath, ["new-session", "-d", "-s", "hyg_x12", "sleep 30"]);
+    mkdirSync(pipeDir, { recursive: true });
+    const log = join(pipeDir, "hyg_x12.log");
+    writeFileSync(log, "transcript");
+
+    expect(await backend.stopSessionExact("hyg_x1", 5_000)).toBe("failed");
+    const listed = () =>
+      new TextDecoder()
+        .decode(tmux(socketPath, ["list-sessions", "-F", "#{session_name}"]).stdout)
+        .split("\n")
+        .filter(Boolean);
+    expect(listed()).toEqual(["hyg_x12"]);
+    expect(readFileSync(calls, "utf8")).toContain("kill-session -t =hyg_x1\n");
+
+    // A second session keeps the server alive after the stop.
+    tmux(socketPath, ["new-session", "-d", "-s", "keeper", "sleep 30"]);
+    expect(await backend.stopSessionExact("hyg_x12", 5_000)).toBe("ended");
+    expect(listed()).toEqual(["keeper"]);
+    expect(existsSync(log)).toBe(false);
+  },
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "an exact stop that never answers is killed at its limit",
+  async () => {
+    const { socketPath, pipeDir } = freshDirs();
+    const dir = join(socketPath, "..");
+    const pidFile = join(dir, "stop.pid");
+    // The stop's tmux client writes its pid and then never answers.
+    const { bin } = recordingTmux(dir, `echo $$ > '${pidFile}'; exec sleep 30`);
+    const backend = new TmuxTerminalBackend({
+      namespace: "hyg",
+      socketPath,
+      pipeDir,
+      shellCommandResolver: async () => ["/bin/sh", "-c", "sleep 30"],
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` },
+    });
+    const started = Date.now();
+    expect(await backend.stopSessionExact("hyg_y1", 300)).toBe("no_answer");
+    expect(Date.now() - started).toBeLessThan(3_000);
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    expect(pid).toBeGreaterThan(0);
+    let alive = true;
+    try {
+      process.kill(pid, 0);
+    } catch {
+      alive = false;
+    }
+    expect(alive).toBe(false);
+  },
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "the lane's liveness question ends within its bounds even when something keeps its error output open (round 4)",
+  async () => {
+    const { socketPath, pipeDir } = freshDirs();
+    const dir = join(socketPath, "..");
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    // has-session never answers, and a child it leaves behind holds the
+    // client's stderr open for 8 s after the client itself is killed.
+    writeFileSync(
+      join(bin, "tmux"),
+      `#!/bin/sh\ncase "$*" in\n  *has-session*) sleep 8 & exec sleep 30 ;;\nesac\nexec '${Bun.which("tmux")}' "$@"\n`,
+    );
+    chmodSync(join(bin, "tmux"), 0o755);
+    const backend = new TmuxTerminalBackend({
+      namespace: "hyg",
+      socketPath,
+      pipeDir,
+      shellCommandResolver: async () => ["/bin/sh", "-c", "sleep 30"],
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` },
+    });
+    const started = Date.now();
+    expect(await backend.sessionLivenessWithin("hyg_z1", 300)).toEqual({ liveness: "unknown", timedOut: true });
+    // Killed at the limit, the held output awaited at most the limit again.
+    expect(Date.now() - started).toBeLessThan(4_000);
+  },
+  15_000,
+);

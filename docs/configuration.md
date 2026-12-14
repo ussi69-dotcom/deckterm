@@ -72,7 +72,7 @@ form; switches take only `1` or `0`. The bounds are in
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `DECKTERM_OS_ISOLATION` | unset (off) | `1`: each person's terminals, files, git and search run as their own Unix account through the root helper, or are refused. Start-up refuses without an owner, with unreviewed admins or wildcard grants, together with `DECKTERM_LEGACY_NO_BOOTSTRAP`, under no-new-privileges, or when the root helper is missing or speaks the wrong protocol (`docs/security-model.md`, section 9). |
+| `DECKTERM_OS_ISOLATION` | unset (off) | `1`: each person's terminals, files, git and search run as their own Unix account through the root helper, or are refused. Start-up refuses without an owner, with unreviewed admins or wildcard grants, together with `DECKTERM_LEGACY_NO_BOOTSTRAP`, under no-new-privileges, or when the root helper is missing or speaks the wrong protocol (`docs/security-model.md`, section 9). On a server the installer set up, switch it on with `bash ~/apps/deckterm/current/scripts/isolation-on.sh`, which runs those checks first and writes nothing when one fails (`docs/install-dedicated-server.md`, section 7, step 4); switching it off is a hand edit. |
 | `DECKTERM_TRUSTED_TEAM` | unset | The trusted-team declaration: `1` lets the owner and admins add people, grant to them or re-enable them while isolation is off, accepting that all of them act as the service account. Each start with it writes an audit row. |
 | `DECKTERM_MIN_UID` | `1000` | Lowest user id a person's Unix account may have. |
 | `DECKTERM_OS_USERS_GROUP` | `deckterm-users` | Group a Unix account must be in to be linked. |

@@ -104,6 +104,18 @@ export const ROOT_OWNED_RELEASE_EXAMPLE = "/usr/local/src/deckterm";
 /** The GitHub repository the releases are published in (scripts/upgrade.sh
  *  downloads from the same one). */
 export const RELEASE_REPOSITORY = "ussi69-dotcom/deckterm";
+/** The command that switches per-user isolation on once the first owner
+ *  exists (scripts/isolation-on.sh): run from the running release, as the
+ *  service account. The installer's last lines name it. */
+export const ISOLATION_ON_COMMAND = "bash ~/apps/deckterm/current/scripts/isolation-on.sh";
+/** The installer's last step for an install with --isolation (without its
+ *  number). */
+export function isolationSwitchStep(): string {
+  return (
+    "Per-user isolation: once the first owner exists, run " + ISOLATION_ON_COMMAND +
+    " as this account. It checks what DeckTerm checks at start-up with isolation on, writes DECKTERM_OS_ISOLATION=1 and prints the restart (DeckTerm refuses isolation while nobody owns the server)."
+  );
+}
 /** Where the printed root step copies the one root script without --isolation. */
 export const ROOT_SCRIPT_COPY = "/root/deckterm-install-root.sh";
 /** The publish modes the installer sets up. nginx, local and direct sign
@@ -1715,8 +1727,7 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
   ];
   if (flags.isolation) {
     finalLines.push(
-      "  " + (companySignIn ? 4 : 3) + ". Per-user isolation: once the first owner exists, add DECKTERM_OS_ISOLATION=1 to " + t(layout.settingsFile) +
-        " and run systemctl --user restart " + UNIT_NAME + " (DeckTerm refuses isolation while nobody owns the server).",
+      "  " + (companySignIn ? 4 : 3) + ". " + isolationSwitchStep(),
     );
   }
   return { status: "ready", mode: "install", steps, finalLines, rootStep: null, ...guardOf(facts) };

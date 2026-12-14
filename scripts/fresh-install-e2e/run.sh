@@ -32,6 +32,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 if [[ "${1:-}" == "--list" && $# -eq 1 ]]; then
+  # In the checkout, as every Bun start below: Bun reads a bunfig.toml from the folder it is started in.
+  cd "$REPO_ROOT"
   exec bun "$REPO_ROOT/scripts/fresh-install-e2e/steps.ts" --list
 fi
 pass=cloudflare

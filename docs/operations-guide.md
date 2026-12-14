@@ -243,10 +243,13 @@ then verifies the exact rollback release identity; a failed rollback restores an
 verifies the original release.
 
 ```bash
+cd <DEPLOY_ROOT>/prod/current
 DEPLOY_ROOT=<DEPLOY_ROOT>/prod \
 SYSTEMD_SERVICE=deckterm.service \
 bash <DEPLOY_ROOT>/prod/current/scripts/rollback_release.sh
 ```
+
+The command starts in the release's folder because Bun reads a `bunfig.toml` from the folder it is started in.
 
 A server set up by the installer uses `scripts/rollback.sh` instead
 (`docs/install-dedicated-server.md`, section 5).
