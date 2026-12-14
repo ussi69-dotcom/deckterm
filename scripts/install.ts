@@ -238,11 +238,9 @@ export type InstallFacts = {
   linger: boolean;
   needrestartInstalled: boolean;
   /** The root helper of per-user isolation as installed on this server
-   *  (scripts/root-helper-check.ts). gatherFacts always sets it. */
+   *  (scripts/root-helper-check.ts). gatherFacts always sets it; a plan test
+   *  that leaves it out describes a server with no helper installed. */
   helper?: HelperFacts;
-  /** Plan tests written before helper existed give this instead: true counts
-   *  as a helper that fits this release's copy, false as none installed. */
-  brokerInstalled?: boolean;
   listeningPorts: number[];
   xdgRuntimeDir: string;
   /** The tree to install (this checkout or an unpacked release). */
@@ -1188,11 +1186,10 @@ function helperOwnerOf(facts: InstallFacts): RootHelperOwner {
   return facts.helper?.owner ?? "unknown";
 }
 
-/** The helper compared with this tree's copy; plan tests written before the
- *  comparison give brokerInstalled instead. */
+/** The helper compared with this tree's copy (none installed when the facts
+ *  do not say). */
 function helperOf(facts: InstallFacts): RootHelperState {
-  if (facts.helper) return facts.helper.source;
-  return facts.brokerInstalled ? { state: "fits" } : { state: "missing" };
+  return facts.helper?.source ?? { state: "missing" };
 }
 
 /**

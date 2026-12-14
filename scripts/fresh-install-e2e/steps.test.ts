@@ -91,7 +91,7 @@ function freshFacts(over: Partial<InstallFacts> = {}, existing: Partial<InstallF
     },
     linger: false,
     needrestartInstalled: false,
-    brokerInstalled: false,
+    helper: { source: { state: "missing" }, running: null },
     listeningPorts: [22, 53],
     xdgRuntimeDir: "/run/user/1001",
     sourceDir: SOURCE,
@@ -989,7 +989,7 @@ describe("the company install with per-user isolation", () => {
     // The person's lines without --isolation are not offered here.
     expect(() => printedRootStep(out)).toThrow();
 
-    const after = freshFacts({ ...afterRootStep, ...checked, brokerInstalled: true });
+    const after = freshFacts({ ...afterRootStep, ...checked, helper: { source: { state: "fits" }, running: null } });
     const plan = planInstall(after, parseArgs(isolationArgs()));
     expect(plan.status).toBe("ready");
     const done = printed(plan, after);
