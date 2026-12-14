@@ -17,6 +17,7 @@ import {
 let stateDir: string;
 let allowedRoot: string;
 let doctorEnvFile: string;
+let envDir: string;
 let app: { fetch: (req: Request) => Response | Promise<Response> };
 
 const TOGGLE_ENV_KEYS = [
@@ -30,7 +31,7 @@ beforeAll(async () => {
   const home = process.env.HOME || "/tmp";
   stateDir = await mkdtemp(join(home, ".deckterm-onboarding-state-"));
   allowedRoot = await mkdtemp(join(home, ".deckterm-onboarding-root-"));
-  const envDir = await mkdtemp(join(home, ".deckterm-onboarding-envfile-"));
+  envDir = await mkdtemp(join(home, ".deckterm-onboarding-envfile-"));
   doctorEnvFile = join(envDir, ".env");
   await writeFile(
     doctorEnvFile,
@@ -83,9 +84,10 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await Promise.all(
-    [stateDir, allowedRoot].map((dir) =>
-      rm(dir, { recursive: true, force: true }),
-    ),
+    // A folder is undefined here when beforeAll stopped before it made one.
+    [stateDir, allowedRoot, envDir]
+      .filter((dir) => typeof dir === "string" && dir.length > 0)
+      .map((dir) => rm(dir, { recursive: true, force: true })),
   );
 });
 
