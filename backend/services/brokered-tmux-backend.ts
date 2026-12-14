@@ -287,7 +287,7 @@ export class BrokeredTmuxBackend implements TerminalBackend {
     if (created.code !== 0) {
       // The root helper refused the folder (gone, or the person's account
       // cannot enter it): the create path answers that in plain words.
-      if (brokerRefusedStartFolder(created.stderr)) {
+      if (brokerRefusedStartFolder(created.code, created.stderr)) {
         throw new BrokerStartFolderRefusedError(created.stderr);
       }
       throw new Error(

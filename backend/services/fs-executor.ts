@@ -634,7 +634,7 @@ class BrokeredFsExecutor implements FsExecutor {
         },
         this.env,
       );
-      if (res.code !== 0 && brokerRefusedUntrustedLink(res.stderr)) {
+      if (brokerRefusedUntrustedLink(res.code, res.stderr)) {
         // The broker refused the granted folder: a link on its path that
         // another account could change (slice I14, fix round 1). Nothing ran.
         throw new FsExecError(

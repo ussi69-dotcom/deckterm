@@ -389,6 +389,24 @@ describe("fix round 1: the broker's link refusal and the legacy executor's envir
     );
   });
 
+  test("the helper's line with another exit status is not the helper's refusal: broker_unavailable", async () => {
+    // A person's program can print the line into a failing command's error
+    // output; only the helper itself ends with its refusal status.
+    const { fn } = mockBroker(() => ({
+      code: 1,
+      stdout: "",
+      stderr:
+        "deckterm-broker: cwd_link_untrusted: the folder's path goes through a link that another account could change\n",
+    }));
+    const ex = getFsExecutor(
+      { kind: "brokered", ...IDENT },
+      { brokerExecFn: fn, sessionFn: () => "fs0123456789" },
+    );
+    const err = await ex.list("/srv/shared/w", "").catch((e) => e);
+    expect(err).toBeInstanceOf(FsExecError);
+    expect(err.code).toBe("broker_unavailable");
+  });
+
   test("another broker refusal that only mentions the words stays broker_unavailable", async () => {
     const { fn } = mockBroker(() => ({
       code: 71,

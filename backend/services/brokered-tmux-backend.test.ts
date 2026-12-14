@@ -921,10 +921,30 @@ test("a new-session refused for its folder throws the start-folder refusal; othe
   expect(other instanceof Refused).toBe(false);
   expect(String((other as Error).message)).toContain("new-session failed (71)");
 
-  // Only the helper's own line, at the start of a line, about a folder.
-  expect(refusedLine("deckterm-broker: chdir('/srv/p') failed as user: [Errno 13] Permission denied")).toBe(true);
-  expect(refusedLine("note\ndeckterm-broker: chdir('/srv/p') failed as user: x")).toBe(true);
-  expect(refusedLine("echo deckterm-broker: chdir('/srv/p') failed as user: x")).toBe(false);
-  expect(refusedLine("deckterm-broker: chdir('/') failed as user: x")).toBe(false);
-  expect(refusedLine(undefined)).toBe(false);
+  // The helper's line in the error output of a command that failed with its
+  // own status (tmux ends with 1) is a person's program printing it, not the
+  // helper: no calm sentence for it.
+  execResult = {
+    code: 1,
+    stdout: "",
+    stderr: "deckterm-broker: chdir('/home/alice/gone') failed as user: [Errno 2] No such file or directory\n",
+  };
+  const printed = await b
+    .createSession("abc12345-0000-0000-0000-000000000002", "/home/alice", 80, 24, "u", "e")
+    .catch((e: unknown) => e);
+  expect(printed instanceof Refused).toBe(false);
+  expect(String((printed as Error).message)).toContain("new-session failed (1)");
+
+  // Only the helper's own exit status with its own line, at the start of a
+  // line, about a folder.
+  const status = client.BROKER_REFUSAL_EXIT_STATUS;
+  expect(status).toBe(71);
+  expect(refusedLine(status, "deckterm-broker: chdir('/srv/p') failed as user: [Errno 13] Permission denied")).toBe(true);
+  expect(refusedLine(status, "note\ndeckterm-broker: chdir('/srv/p') failed as user: x")).toBe(true);
+  expect(refusedLine(status, "echo deckterm-broker: chdir('/srv/p') failed as user: x")).toBe(false);
+  expect(refusedLine(status, "deckterm-broker: chdir('/') failed as user: x")).toBe(false);
+  expect(refusedLine(status, undefined)).toBe(false);
+  for (const wrong of [0, 1, 2, 70, 72, 127, null, undefined, "71"]) {
+    expect(refusedLine(wrong, "deckterm-broker: chdir('/srv/p') failed as user: x")).toBe(false);
+  }
 });

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   BROKER_INSTALLED_FILES,
+  BROKER_REFUSAL_EXIT_STATUS,
   BrokerStartupError,
   REQUIRED_BROKER_PROTOCOL,
   brokerCheckDetailed,
@@ -9,7 +10,7 @@ import {
   parseBrokerCheckOutput,
   type BrokerCheckReport,
 } from "./services/broker-client";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -105,6 +106,18 @@ describe("decideBrokerCompatibility", () => {
       decision: "refuse",
       reason: "broker_too_old",
     });
+  });
+
+  test("the helper's own refusals end with the status the server looks for", () => {
+    // The server takes the helper's refusal lines for the helper's only with
+    // this exit status. If the helper's die ever ends with another status, a
+    // refused folder would be answered with a bare 500 instead of its sentence.
+    const helper = readFileSync(
+      join(import.meta.dir, "..", "scripts", "broker", "deckterm-broker"),
+      "utf8",
+    );
+    expect(BROKER_REFUSAL_EXIT_STATUS).toBe(71);
+    expect(helper).toContain("def die(reason, code=" + BROKER_REFUSAL_EXIT_STATUS + "):");
   });
 
   test("from slice I7 on the server requires protocol 3", () => {
