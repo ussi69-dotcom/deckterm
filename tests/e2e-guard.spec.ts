@@ -188,6 +188,39 @@ test("a create the server refuses ends at once with the server's own sentence", 
   ).toBe(before);
 });
 
+test("a refusal that passes with time (the create rate limit) keeps the second click", async ({
+  page,
+}) => {
+  await resetAppState(page, APP_URL);
+  await waitForTerminal(page);
+
+  // The first create is answered like the server's rate limit; the next one
+  // reaches the server.
+  let refusedOnce = false;
+  await page.route("**/api/terminals", async (route) => {
+    if (route.request().method() !== "POST" || refusedOnce) {
+      return route.fallback();
+    }
+    refusedOnce = true;
+    await route.fulfill({
+      status: 429,
+      contentType: "application/json",
+      body: JSON.stringify({ error: "Rate limit exceeded. Try again later." }),
+    });
+  });
+
+  const before = await page.evaluate(
+    () => (window as any).terminalManager.terminals.size as number,
+  );
+  await createTerminal(page);
+  expect(refusedOnce).toBe(true);
+  expect(
+    await page.evaluate(
+      () => (window as any).terminalManager.terminals.size as number,
+    ),
+  ).toBe(before + 1);
+});
+
 test("the sentence for a refused create names the status, the reason and the server's hint", () => {
   expect(
     describeRefusedTerminalCreate(429, {

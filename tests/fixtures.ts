@@ -32,8 +32,9 @@ type ServerGuardState = {
   pendingTerminalCreates: Set<Promise<void>>;
   shuttingDown: boolean;
   // The newest create the server refused (a terminal cap, the create rate
-  // limit), so createTerminal can name it instead of timing out.
-  refusedTerminalCreate: { at: number; message: string } | null;
+  // limit), so createTerminal can name it instead of timing out. final: a
+  // cap, which a second try cannot pass while the instance stays full.
+  refusedTerminalCreate: { at: number; message: string; final: boolean } | null;
 };
 
 const serverGuardByContext = new WeakMap<BrowserContext, ServerGuardState>();
@@ -165,6 +166,9 @@ async function trackTerminalResponse(
       state.refusedTerminalCreate = {
         at: Date.now(),
         message: describeRefusedTerminalCreate(response.status(), refusal),
+        final:
+          typeof refusal?.reason === "string" &&
+          refusal.reason.startsWith("terminal_cap_"),
       };
     }
     return;
@@ -560,31 +564,33 @@ export async function createTerminal(page: Page) {
 
   // A create the server refuses (a terminal cap, the create rate limit) leaves
   // the page as it was, so without this it shows only as two timeouts. The
-  // context's response tracker keeps the refusal's own sentence: end at once
-  // with it instead of clicking again.
+  // context's response tracker keeps the refusal's own sentence. A cap ends
+  // the attempt at once: a second click cannot pass while the instance stays
+  // full. Any other refusal (the create rate limit passes with time) keeps
+  // the second click, and names itself only when that fails too.
   const guard = serverGuardByContext.get(page.context());
   const clickedAt = Date.now();
   const refusedSinceClick = () => {
     const refused = guard?.refusedTerminalCreate;
-    return refused && refused.at >= clickedAt ? refused.message : null;
+    return refused && refused.at >= clickedAt ? refused : null;
   };
   const waitForCreatedOrRefused = async () => {
     const created = waitForCreatedTerminal();
     let settled = false;
-    const refused = (async () => {
+    const refusedForGood = (async () => {
       while (!settled) {
-        const message = refusedSinceClick();
-        if (message) throw new Error(message);
+        const refused = refusedSinceClick();
+        if (refused?.final) throw new Error(refused.message);
         await new Promise((resolve) => setTimeout(resolve, 200));
       }
     })();
     try {
-      await Promise.race([created, refused]);
+      await Promise.race([created, refusedForGood]);
     } finally {
       settled = true;
       // The loser may still reject (the wait times out, the page closes).
       created.catch(() => {});
-      refused.catch(() => {});
+      refusedForGood.catch(() => {});
     }
   };
 
@@ -593,7 +599,7 @@ export async function createTerminal(page: Page) {
   try {
     await waitForCreatedOrRefused();
   } catch (error) {
-    if (refusedSinceClick()) throw error;
+    if (refusedSinceClick()?.final) throw error;
     const currentTerminalCount = await page
       .evaluate(() => {
         const tm = (window as any).terminalManager;
@@ -603,7 +609,13 @@ export async function createTerminal(page: Page) {
 
     if (currentTerminalCount <= previousState.terminalCount) {
       await newButton.first().click();
-      await waitForCreatedOrRefused();
+      try {
+        await waitForCreatedOrRefused();
+      } catch (secondError) {
+        const refused = refusedSinceClick();
+        if (refused && !refused.final) throw new Error(refused.message);
+        throw secondError;
+      }
     } else {
       throw error;
     }
