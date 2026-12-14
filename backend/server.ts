@@ -5248,7 +5248,7 @@ async function runBrokeredScopedSearch(opts: {
   }
   // The broker refused the granted folder before grep started: a link on its
   // path that another account could change. Not "no results".
-  if (proc.exitCode !== 0 && brokerRefusedUntrustedLink(await errorHead)) {
+  if (brokerRefusedUntrustedLink(proc.exitCode, await errorHead)) {
     throw new FsExecError("cwd_link_untrusted", BROKER_LINK_UNTRUSTED_MESSAGE);
   }
 
@@ -16933,7 +16933,7 @@ export function createWebApp(
           process.env,
           timeoutMs,
         );
-        if (res.code !== 0 && brokerRefusedUntrustedLink(res.stderr)) {
+        if (brokerRefusedUntrustedLink(res.code, res.stderr)) {
           // The broker refused the granted folder before git started (a link
           // on its path that another account could change): one fixed reason
           // and sentence that the routes pass on (classifyGitStatusFailure,
