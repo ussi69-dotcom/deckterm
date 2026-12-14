@@ -492,7 +492,8 @@ Two effects act on a person's click, or without one, by design:
   tmux with `set-clipboard on`) writes the browser clipboard without a click, within these rules
   (`web/terminal-clipboard.js`, design `docs/plans/2026-12-12-terminal-clipboard-design.md`):
   only from the terminal the person is looking at (the active terminal of a visible page), never
-  from output replayed after a reconnect, at most one copy a second per terminal, at most 200 KB,
+  from output replayed after a reconnect, at most one copy a second per terminal (the same text
+  arriving again inside that second is the one copy, dropped without a notice), at most 200 KB,
   never an empty copy, and only while the setting "Let programs copy to the clipboard" is on (the
   default). Each copy shows a notice naming the terminal and the number of characters; a copy
   refused from another terminal shows at most one quiet notice per terminal per minute, and every

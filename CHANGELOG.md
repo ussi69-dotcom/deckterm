@@ -7,6 +7,10 @@ release candidate.
 
 ## [Unreleased]
 
+### Fixed
+
+- Copying a selection in a program that runs in tmux inside a terminal (Claude Code, for example) no longer shows the notice "copies more than once a second" beside "copied to your clipboard". Such a program announces its copy and tmux announces it once more, so one selection arrived twice within a few milliseconds; the second, identical one is now dropped without a notice. Another text within the same second is still refused with the notice.
+
 ### Security
 
 - The backup command `scripts/backup-state.sh` no longer lets Bun load a `.env` from the folder it is started in. Such a file could lower the number of backup sets kept (`DECKTERM_BACKUP_KEEP`) and so make a hand-run delete older local backups. The command now reads that one number from its own release's settings file, as data, so a hand-run keeps the number set there from any folder. The environment (which the timer units set) still comes first, and an empty value counts as not set. A value that is set but is not a number, such as `30 # monthly` (write the number alone on its line), and a settings file that is there but cannot be read, delete no older backup in that run and say so in one line; before, such a value meant the default 7. The release driver's own backup reads no settings file, as before, and the two readings above (an empty value, a value that is not a number) hold for it too. With a release up to 1.0.0-rc.5, start a hand-run of the backup in the release's folder, as the guide shows.
