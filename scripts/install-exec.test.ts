@@ -2037,3 +2037,67 @@ describe("round 4: a published release", () => {
     expect([archive.publishedRelease, archive.releaseId]).toEqual([true, "1.0.0-rc.9"]);
   });
 });
+
+// The root helper on an installed server (brief helper-fresh): gatherFacts
+// compares the installed helper (a scratch folder here, never the real one)
+// with the running release's copy; with isolation on in the settings file a
+// helper that differs is the one thing left, and the run ends with exit 1, as
+// the plan's root-step stop does.
+describe("an installed server that uses per-user isolation", () => {
+  const PROGRAMS = ["deckterm-broker", "deckterm-capture", "deckterm-fs-helper"];
+  async function installedWithHelper(isolation: boolean) {
+    const p = await sandbox();
+    expect(await runInstaller(ARGS, deps(p, []))).toBe(0);
+    const layout = layoutFor(p.home);
+    const running = join(layout.releasesDir, REPO_VERSION, "scripts", "broker");
+    const helperDir = join(p.root, "helper-lib");
+    mkdirSync(running, { recursive: true });
+    mkdirSync(helperDir, { mode: 0o755 });
+    for (const name of PROGRAMS) {
+      writeFileSync(join(running, name), "# " + name + " of the running release\n");
+      writeFileSync(join(helperDir, name), "# " + name + " of the running release\n");
+      chmodSync(join(helperDir, name), 0o755);
+    }
+    if (isolation) writeFileSync(layout.settingsFile, readFileSync(layout.settingsFile, "utf8") + "DECKTERM_OS_ISOLATION=1\n");
+    const over = { helperDir, helperOwnerUid: process.getuid!() };
+    return { p, helperDir, over };
+  }
+
+  test("a helper that differs: the root step for isolation from the running release, exit 1, nothing written", async () => {
+    const { p, helperDir, over } = await installedWithHelper(true);
+    writeFileSync(join(helperDir, "deckterm-capture"), "# another deckterm-capture\n");
+    const before = snapshot(p.home);
+    const lines: string[] = [];
+    // The kept command, without --isolation: the settings file decides.
+    expect(await runInstaller(ARGS, deps(p, lines, over))).toBe(1);
+    const text = lines.join("\n");
+    expect(lines[0]).toStartWith("DeckTerm is already installed for " + USER + " (~/apps/deckterm/shared/install.json); nothing was changed.");
+    expect(lines[1]).toStartWith("Unless you installed a newer release's root helper on purpose");
+    expect(text).toContain("  - the root helper installed on this server differs from the copy in the running release " + REPO_VERSION + " (deckterm-capture)");
+    expect(text).toContain("  sudo bash /usr/local/src/deckterm/scripts/install-root.sh --user " + USER + " --isolation");
+    expect(lines.at(-1)).toBe('Once it has run, this command says "Nothing to do" again.');
+    expect(snapshot(p.home)).toEqual(before);
+    expect(readLog(p, "sudo.log")).toBe("");
+    // With --sudo nothing runs as root either: this root step needs a root-owned copy.
+    expect(await runInstaller([...ARGS, "--sudo"], deps(p, [], over))).toBe(1);
+    expect(readLog(p, "sudo.log")).toBe("");
+  });
+
+  test("a helper that fits, or an install without isolation: Nothing to do, exit 0", async () => {
+    const fits = await installedWithHelper(true);
+    const lines: string[] = [];
+    expect(await runInstaller([...ARGS, "--isolation"], deps(fits.p, lines, fits.over))).toBe(0);
+    expect(lines[0]).toStartWith("Nothing to do");
+    const off = await installedWithHelper(false);
+    writeFileSync(join(off.helperDir, "deckterm-broker"), "# another deckterm-broker\n");
+    const offLines: string[] = [];
+    expect(await runInstaller([...ARGS, "--isolation"], deps(off.p, offLines, off.over))).toBe(0);
+    expect(offLines[0]).toStartWith("Nothing to do");
+  });
+
+  test("the programs' folder defaults to the one brokerPath names, so a test that gives only brokerPath never reads the real folder", async () => {
+    const p = await sandbox();
+    const facts = await gatherFacts(parseArgs(ARGS), deps(p, []));
+    expect(facts.helper).toEqual({ source: { state: "missing" }, running: null });
+  });
+});

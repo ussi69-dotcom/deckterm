@@ -289,6 +289,25 @@ created (and only that) and says what it removed. Fix the problem and run it
 again. A run on a machine that is already installed says "Nothing to do" and
 changes nothing.
 
+One exception: when the install uses per-user isolation (`DECKTERM_OS_ISOLATION=1`
+in `~/apps/deckterm/shared/.env`, section 7) and the root helper installed on the
+server differs from the running release's copy, or is not installed, the run says
+"DeckTerm is already installed" and prints the root step for isolation for the
+running release: the commands that make the root-owned copy and the line that
+runs it, as in section 7. A missing helper is "One thing is left for an
+administrator". A helper that differs is said as seen, with the names of the
+programs, and one condition: the installer cannot tell a newer root helper from
+an older one, so if you installed a newer release's root helper on purpose
+(before upgrading to that release, or the server was rolled back from it),
+nothing is needed, because a newer root helper still serves this release;
+otherwise run the root step it prints. The run changes nothing and ends with exit
+status 1, like any run that stops at the root step.
+Whether `--isolation` is on the command line does not matter: the settings file
+decides. The helper is compared with the running release, not with the folder you
+run the installer from, so an installer kept from an older release never asks for
+an older helper. To see this for the running release from anywhere, run
+`bash ~/apps/deckterm/current/scripts/install.sh --isolation`.
+
 ### 1.5 Make the public address reach DeckTerm
 
 DeckTerm listens only on `127.0.0.1`; something on the same server must carry
@@ -602,9 +621,32 @@ bash ~/apps/deckterm/current/scripts/upgrade.sh --archive <folder>/deckterm-<ver
 What you should see at the end: "Done: DeckTerm <version> is running (current ->
 releases/<version>)." A refusal ends with "Nothing was installed" and a "Next:"
 line. `upgrade.sh` only moves forward: a release that is already installed or
-older than the running one is refused (use `rollback.sh`). With per-user
-isolation, install the new release's root helper as well (section 7). Every step
-and what each check proves: `docs/upgrade-and-backup-runbook.md`, section 8.
+older than the running one is refused (use `rollback.sh`). Every step and what
+each check proves: `docs/upgrade-and-backup-runbook.md`, section 8.
+
+With per-user isolation the root helper is not part of the release (section 7).
+When its settings file names the service account, the upgrade compares it with
+the new release's copy at the end. When they match it prints "Checked: the root
+helper installed on this server is release <version>'s copy." When they differ,
+or its program is missing, it prints after the "Done" lines "One more step is
+left for an administrator", with the names of the programs that differ and where
+the root step is written (section 7, "After every upgrade"); the upgrade has
+still succeeded and ends with exit status 0. When the comparison itself cannot
+run, it says "Not checked:" and why, and the upgrade's outcome stays the same.
+
+When the release driver stops, the new release is not running and the command
+ends with "the release driver stopped". It then says where the reason is: in the
+driver's lines above, and, when the new release did not start or did not answer
+after the switch, only in the service's own log:
+
+```bash
+journalctl --user -u deckterm.service -n 200 --no-pager
+```
+
+When the installed root helper differs from the new release's copy, it adds that
+a release which needs a newer root helper refuses to start, and the safe order:
+the root step from a root-owned copy of that release first, then `upgrade.sh`
+again.
 
 ## 5. Roll back
 
@@ -617,7 +659,13 @@ The rollback changes the program, not the data: it refuses when the older releas
 cannot use the current database, switches `current`, restarts the service, checks
 that it answers, and switches back by itself when it does not. On success it ends
 with "Done: DeckTerm <release> is running". The driver keeps the five newest
-releases, so a rollback can reach only those.
+releases, so a rollback can reach only those. A rollback does not change the root
+helper of per-user isolation (section 7): when the installed one differs from the
+copy of the release now running, it says so and that the Setup doctor's report of
+files that differ needs no action while DeckTerm runs; when the rollback does not
+finish it says where the reason is, as the upgrade does (the lines above, or
+`journalctl --user -u deckterm.service -n 200 --no-pager` when the release did not
+start or did not answer).
 
 ## 6. Remove DeckTerm
 
@@ -912,7 +960,15 @@ it. With each new release, run the root step with `--isolation` again from a
 root-owned copy of that release (step 2). Doing it before `upgrade.sh` is the
 safe order: a newer root helper still serves the older release, while a release
 that needs a newer protocol than the installed helper speaks refuses to start
-("speaks protocol N; this release needs protocol M"). When the protocol fits but
+("speaks protocol N; this release needs protocol M").
+
+The two commands you run say it themselves. At the end of an upgrade,
+`upgrade.sh` says when the installed root helper differs from the new release's
+copy, and when the driver stops it names the helper when it differs from the
+new release's copy (section 4). Running the installer again on this server,
+`bash ~/apps/deckterm/current/scripts/install.sh --isolation`, prints the exact
+root step for the running release (section 1.4). Both only print: neither runs
+the root step or `sudo`. When the protocol fits but
 the installed files differ from the release's copy, DeckTerm starts and writes a
 warning to its log that begins "[broker] warning: the installed launch broker's
 files differ from this release's copy"; the doctor in the Setup panel reports the
