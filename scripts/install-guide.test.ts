@@ -934,13 +934,15 @@ describe("the guide on an installed server whose root helper differs", () => {
     const helperDir = join(p.root, "helper-lib");
     mkdirSync(running, { recursive: true });
     mkdirSync(helperDir, { mode: 0o755 });
+    // The running release names itself (its package.json agrees with its folder).
+    writeFileSync(join(layout.releasesDir, releaseId, "package.json"), JSON.stringify({ version: releaseId }));
     for (const name of ["deckterm-broker", "deckterm-capture", "deckterm-fs-helper"]) {
       writeFileSync(join(running, name), "# " + name + " of the running release\n");
       writeFileSync(join(helperDir, name), "# " + name + (name === "deckterm-broker" ? " of another release" : " of the running release") + "\n");
       chmodSync(join(helperDir, name), 0o755);
     }
     writeFileSync(layout.settingsFile, readFileSync(layout.settingsFile, "utf8") + "DECKTERM_OS_ISOLATION=1\n");
-    const run = await guide(p, ["1"], { helperDir, helperOwnerUid: process.getuid!() });
+    const run = await guide(p, ["1"], { helperDir, helperSettingsFile: join(p.root, "no-helper-settings.json"), helperOwnerUid: process.getuid!() });
     expect(run.code).toBe(1);
     expect(run.prompts).toEqual([]);
     expect(run.runCalls).toEqual([]);
@@ -948,7 +950,7 @@ describe("the guide on an installed server whose root helper differs", () => {
       "DeckTerm is already installed for " + USER + " (~/apps/deckterm/shared/install.json); nothing was changed. This install uses per-user isolation (DECKTERM_OS_ISOLATION in ~/apps/deckterm/shared/.env), and the root helper installed on this server differs from the copy in the running release " +
         releaseId + " (deckterm-broker).",
       "Unless you installed a newer release's root helper on purpose (before upgrading to that release, or this server was rolled back from it), which needs nothing because a newer root helper still serves this release (docs/install-dedicated-server.md, section 7), run the root step below. DeckTerm's own check reports the same difference in the Setup panel's doctor and in its log.",
-      "The root step has to run again, once, as root. It is needed because:",
+      "The root step, when it is needed (see above), runs once, as root. What it would fix:",
       "  - the root helper installed on this server differs from the copy in the running release " + releaseId + " (deckterm-broker)",
     ]);
     expect(run.shown).toContain("  sudo bash /usr/local/src/deckterm/scripts/install-root.sh --user " + USER + " --isolation");

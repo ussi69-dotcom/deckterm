@@ -18,14 +18,19 @@
 //   state: fits, differs or missing as readRootHelper says; "-" when the helper
 //     is not this account's (then nothing is compared);
 //   names: with differs, the programs that differ.
-// Exit 0 with that line; 3 when the release's folder given is not a folder
-// that can be read (nothing was compared); 2 for a wrong command line.
-// The release's files are only read and hashed, never run; a link is never
-// followed, neither for an installed program nor for the settings file.
+// Exit 0 with that line; 3 when the release's copy cannot be read (the folder
+// given, or any of its three programs: nothing was compared); 2 for a wrong
+// command line.
+// The release's files are only read and hashed, never run. What is checked
+// about links: the last step of every path read (each program, the settings
+// file) is never a link, and the installed programs' folder itself must be a
+// real folder; a link among the folders above them is followed. This reading
+// only prints; what root runs is checked by the root step's own walk and by
+// the helper itself.
 
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open } from "node:fs/promises";
+import { lstat, open, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { BROKER_INSTALLED_FILES } from "../backend/services/broker-client";
 
@@ -47,7 +52,9 @@ export type RootHelperState =
   | { state: "missing" }
   | { state: "fits" }
   /** differing: names from ROOT_HELPER_PROGRAMS only, in that order. */
-  | { state: "differs"; differing: string[] };
+  | { state: "differs"; differing: string[] }
+  /** The release's own copy could not be read: nothing was compared. */
+  | { state: "release-unreadable" };
 
 export type RootHelperOwner = "this" | "other" | "unknown";
 
@@ -68,12 +75,34 @@ export type RootHelperPaths = {
   ownerUid?: number;
 };
 
-/** The SHA-256 of a regular file reached without following a link at its
- *  last step, or null when it is not one or cannot be read. With owner, also
- *  null unless it belongs to that user id and neither group nor others may
- *  write it. */
+/** The modes install-broker.sh gives each program (0755): run by everyone,
+ *  written by nobody but the owner. */
+const PROGRAM_EXECUTE = 0o111;
+const GROUP_OTHERS_WRITE = 0o022;
+
+/** At most max bytes of an open file, read in pieces; null when it holds
+ *  more (the cap bounds what is read, not only the size stat saw). */
+export async function readBounded(handle: FileHandle, max: number): Promise<Buffer | null> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (;;) {
+    const room = max + 1 - total;
+    const buffer = Buffer.alloc(Math.min(64 * 1024, room));
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+    if (bytesRead === 0) return Buffer.concat(chunks, total);
+    chunks.push(buffer.subarray(0, bytesRead));
+    total += bytesRead;
+    if (total > max) return null;
+  }
+}
+
+/** The SHA-256 of a regular file whose last step is not a link (O_NOFOLLOW;
+ *  the folders above are followed), or null when it is not one, cannot be
+ *  read or is larger than MAX_PROGRAM_BYTES. With owner (an installed
+ *  program), also null unless it belongs to that user id, neither group nor
+ *  others may write it, and owner, group and others may run it. */
 async function hashFile(path: string, owner: number | null): Promise<string | null> {
-  let handle;
+  let handle: FileHandle;
   try {
     handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch {
@@ -81,9 +110,13 @@ async function hashFile(path: string, owner: number | null): Promise<string | nu
   }
   try {
     const info = await handle.stat();
-    if (!info.isFile() || info.size > MAX_PROGRAM_BYTES) return null;
-    if (owner !== null && (info.uid !== owner || (info.mode & 0o022) !== 0)) return null;
-    return createHash("sha256").update(await handle.readFile()).digest("hex");
+    if (!info.isFile()) return null;
+    if (owner !== null) {
+      if (info.uid !== owner || (info.mode & GROUP_OTHERS_WRITE) !== 0) return null;
+      if ((info.mode & PROGRAM_EXECUTE) !== PROGRAM_EXECUTE) return null;
+    }
+    const data = await readBounded(handle, MAX_PROGRAM_BYTES);
+    return data === null ? null : createHash("sha256").update(data).digest("hex");
   } catch {
     return null;
   } finally {
@@ -91,9 +124,10 @@ async function hashFile(path: string, owner: number | null): Promise<string | nu
   }
 }
 
-/** Whose helper it is: the settings file's service_uid compared with uid. */
+/** Whose helper it is: the settings file's service_uid compared with uid.
+ *  The file's last step must not be a link; at most MAX_SETTINGS_BYTES are read. */
 export async function readRootHelperOwner(settingsFile: string, uid: number): Promise<RootHelperOwner> {
-  let handle;
+  let handle: FileHandle;
   try {
     handle = await open(settingsFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch {
@@ -101,8 +135,10 @@ export async function readRootHelperOwner(settingsFile: string, uid: number): Pr
   }
   try {
     const info = await handle.stat();
-    if (!info.isFile() || info.size > MAX_SETTINGS_BYTES) return "unknown";
-    const value: unknown = JSON.parse(await handle.readFile("utf8"));
+    if (!info.isFile()) return "unknown";
+    const data = await readBounded(handle, MAX_SETTINGS_BYTES);
+    if (data === null) return "unknown";
+    const value: unknown = JSON.parse(data.toString("utf8"));
     if (!value || typeof value !== "object" || Array.isArray(value)) return "unknown";
     const settings = value as Record<string, unknown>;
     // What install-broker.sh writes: a positive service_uid and a namespace.
@@ -117,7 +153,10 @@ export async function readRootHelperOwner(settingsFile: string, uid: number): Pr
   }
 }
 
-/** The installed programs compared with this release's copy. */
+/** The installed programs compared with this release's copy. A helper that
+ *  is not installed is "missing" (the release's copy is not needed for that);
+ *  otherwise, when any of the release's three copies cannot be read, nothing
+ *  is compared ("release-unreadable"). */
 export async function compareRootHelper(paths: Omit<RootHelperPaths, "settingsFile" | "uid">): Promise<RootHelperState> {
   const installedDir = paths.installedDir ?? ROOT_HELPER_DIR;
   const ownerUid = paths.ownerUid ?? 0;
@@ -125,14 +164,20 @@ export async function compareRootHelper(paths: Omit<RootHelperPaths, "settingsFi
   if (main instanceof Error) {
     if (main.code === "ENOENT" || main.code === "ENOTDIR") return { state: "missing" };
   }
-  // The folder itself must be a real folder: a link there is never followed.
+  const release: string[] = [];
+  for (const name of ROOT_HELPER_PROGRAMS) {
+    const hash = await hashFile(join(paths.releaseDir, name), null);
+    if (hash === null) return { state: "release-unreadable" };
+    release.push(hash);
+  }
+  // The programs' folder itself must be a real folder, not a link to one (a
+  // link among the folders above it is followed).
   const folder = await lstat(installedDir).catch(() => null);
   const folderIsReal = folder !== null && folder.isDirectory();
   const differing: string[] = [];
-  for (const name of ROOT_HELPER_PROGRAMS) {
+  for (const [index, name] of ROOT_HELPER_PROGRAMS.entries()) {
     const installed = folderIsReal ? await hashFile(join(installedDir, name), ownerUid) : null;
-    const release = await hashFile(join(paths.releaseDir, name), null);
-    if (installed === null || release === null || installed !== release) differing.push(name);
+    if (installed === null || installed !== release[index]) differing.push(name);
   }
   return differing.length === 0 ? { state: "fits" } : { state: "differs", differing };
 }
@@ -188,6 +233,10 @@ async function main(argv: string[]): Promise<number> {
     return 3;
   }
   const reading = await compareRootHelper({ installedDir, releaseDir, ownerUid });
+  if (reading.state === "release-unreadable") {
+    console.error("this release's copy of the root helper cannot be read");
+    return 3;
+  }
   const names = reading.state === "differs" ? reading.differing : [];
   process.stdout.write([reading.state, owner, ...names].join(" ") + "\n");
   return 0;

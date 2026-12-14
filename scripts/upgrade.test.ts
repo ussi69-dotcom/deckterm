@@ -765,9 +765,9 @@ describe("upgrade.sh and the root helper", () => {
       [
         "To go back: bash " + current + "/scripts/rollback.sh",
         "",
-        "One more step is left for an administrator: the root helper installed on this server differs from release 2.0.0's copy (deckterm-capture).",
+        "One more step may be left for an administrator: the root helper installed on this server differs from release 2.0.0's copy (deckterm-capture).",
         "DeckTerm runs meanwhile, and the Setup panel's doctor says the same.",
-        'As root, run the root step again from a root-owned copy of release 2.0.0: docs/install-dedicated-server.md, section 7, "After every upgrade".',
+        'Unless you kept a newer release\'s root helper on purpose, which needs nothing because a newer root helper still serves this release, run the root step again as root from a root-owned copy of release 2.0.0: docs/install-dedicated-server.md, section 7, "After every upgrade".',
         "With per-user isolation switched on (DECKTERM_OS_ISOLATION=1), this command prints the exact lines: bash " + current + "/scripts/install.sh --isolation",
         "",
       ].join("\n"),
@@ -823,7 +823,7 @@ describe("upgrade.sh and the root helper", () => {
     expect(stopped).toBeGreaterThan(-1);
     expect(err.slice(stopped + 2)).toEqual([
       'Where the reason is: the driver lines above name the check that stopped it. When release 2.0.0 did not start or did not answer after the switch ("Restarting deckterm.service failed" or "Live verification failed" above), the reason is not in these lines but in the service\'s own log: journalctl --user -u deckterm.service -n 200 --no-pager',
-      "The root helper installed on this server differs from release 2.0.0's copy (deckterm-broker, deckterm-capture, deckterm-fs-helper). A release that needs a newer root helper refuses to start. The safe order: as root, run the root step from a root-owned copy of release 2.0.0 first (docs/install-dedicated-server.md, section 7, \"After every upgrade\"; a newer root helper still serves the release running now), then run this command again.",
+      "The root helper installed on this server differs from release 2.0.0's copy (deckterm-broker, deckterm-capture, deckterm-fs-helper). If it is older than release 2.0.0's, a release that needs a newer one refuses to start, and the safe order is: as root, run the root step from a root-owned copy of release 2.0.0 first (docs/install-dedicated-server.md, section 7, \"After every upgrade\"; a newer root helper still serves the release running now), then run this command again. If you kept a newer release's root helper on purpose, the helper is not the reason.",
       "Next: read the driver lines above; after fixing the cause, run this command again.",
     ]);
     // The incoming copy was compared before it was removed, and is removed.
@@ -862,7 +862,7 @@ describe("upgrade.sh and the root helper", () => {
       [
         "To return to it: bash " + join(p.deploy, "current") + "/scripts/rollback.sh 1.0.0",
         "A rollback does not change the root helper, so the one installed on this server differs from release 0.9.0's copy (deckterm-broker, deckterm-capture, deckterm-fs-helper).",
-        "A newer root helper, such as the one of the release you came back from, still serves this release: the Setup panel's doctor will report files that differ, and that needs no action while DeckTerm runs.",
+        "The difference alone does not show which is newer. A newer release's root helper (for example the one of the release you came back from) still serves this release and needs no action, although the Setup panel's doctor reports files that differ; one older than this release's needs the root step again (docs/install-dedicated-server.md, section 7).",
         "",
       ].join("\n"),
     );
@@ -904,5 +904,65 @@ describe("upgrade.sh and the root helper", () => {
     expect(lib).toContain("helper_check() {");
     // No case branch ends in an AND-list that may be false (set -e).
     expect(lib).not.toMatch(/\) \[\[[^\n]*&& return 0 ;;/);
+  });
+
+  // Round 3: an optional diagnostic never stops an upgrade or a rollback. A
+  // copy of the two scripts beside a root-helper-lines.sh nobody may read
+  // (the TypeScript tools are links to this tree's, which Bun follows).
+  const treeWithUnreadableLines = (p: Box) => {
+    const scripts = join(p.root, "tree", "scripts");
+    mkdirSync(scripts, { recursive: true });
+    for (const name of ["upgrade.sh", "rollback.sh"]) writeFileSync(join(scripts, name), readFileSync(join(repoRoot, "scripts", name)));
+    for (const name of ["install-record.ts", "root-helper-check.ts"]) symlinkSync(join(repoRoot, "scripts", name), join(scripts, name));
+    writeFileSync(join(scripts, "root-helper-lines.sh"), readFileSync(join(repoRoot, "scripts", "root-helper-lines.sh")));
+    chmodSync(join(scripts, "root-helper-lines.sh"), 0o000);
+    return { upgrade: join(scripts, "upgrade.sh"), rollback: join(scripts, "rollback.sh") };
+  };
+
+  test("an unreadable root-helper-lines.sh on a server without a root helper: the upgrade and the rollback run exactly as before", () => {
+    const p = sandbox();
+    const tree = treeWithUnreadableLines(p);
+    const up = run(p, tree.upgrade, copyIn(p, archiveWithHelper(p, "2.0.0")));
+    expect(up.code).toBe(0);
+    expect(up.err).toBe("");
+    expect(up.all).not.toContain("root helper");
+    expect(up.all).not.toContain("root-helper-lines");
+    expect(lines(up.out).at(-1)).toBe("To go back: bash " + join(p.deploy, "current") + "/scripts/rollback.sh");
+    expect(readlinkSync(join(p.deploy, "current"))).toBe(join(p.deploy, "releases", "2.0.0"));
+    // The rollback, on a server with an earlier release to go back to.
+    const q = sandbox();
+    releaseWithHelper(q, "0.9.0");
+    const back = run(q, treeWithUnreadableLines(q).rollback, []);
+    expect(back.code).toBe(0);
+    expect(back.err).toBe("");
+    expect(back.all).not.toContain("root helper");
+    expect(lines(back.out).at(-1)).toBe("To return to it: bash " + join(q.deploy, "current") + "/scripts/rollback.sh 1.0.0");
+    expect(readlinkSync(join(q.deploy, "current"))).toBe(join(q.deploy, "releases", "0.9.0"));
+  });
+
+  test("an unreadable root-helper-lines.sh where a root helper is installed: one Not checked line, the upgrade still succeeds", () => {
+    if (process.getuid!() === 0) return; // root reads a file of mode 000
+    const p = sandbox();
+    installHelper(p, "1.0.0");
+    const tree = treeWithUnreadableLines(p);
+    const up = run(p, tree.upgrade, copyIn(p, archiveWithHelper(p, "2.0.0")));
+    expect(up.code).toBe(0);
+    expect(up.out).toContain("Not checked: the root helper installed on this server was not compared with release 2.0.0's copy: the running release's scripts/root-helper-lines.sh is missing or cannot be read.");
+    expect(readlinkSync(join(p.deploy, "current"))).toBe(join(p.deploy, "releases", "2.0.0"));
+  });
+
+  test("a release copy of the helper with one program missing: Not checked (exit 3 of the comparison), not differs", () => {
+    const p = sandbox();
+    installHelper(p, "2.0.0");
+    const a = makeArchive(p, "2.0.0", {
+      extra: (top) => {
+        mkdirSync(join(top, "scripts", "broker"));
+        for (const name of PROGRAMS.slice(0, 2)) writeFileSync(join(top, "scripts", "broker", name), "#!/usr/bin/env bash\n" + program(name, "2.0.0"));
+      },
+    });
+    const r = run(p, UPGRADE, copyIn(p, a));
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("Not checked: the root helper installed on this server was not compared with release 2.0.0's copy: that release's copy of the root helper cannot be read.");
+    expect(r.out).not.toContain("differs");
   });
 });

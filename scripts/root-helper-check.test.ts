@@ -10,7 +10,8 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { BROKER_INSTALLED_FILES } from "../backend/services/broker-client";
-import { ROOT_HELPER_DIR, ROOT_HELPER_PROGRAMS, ROOT_HELPER_SETTINGS, compareRootHelper, helperNames, readRootHelper } from "./root-helper-check";
+import { open } from "node:fs/promises";
+import { ROOT_HELPER_DIR, ROOT_HELPER_PROGRAMS, ROOT_HELPER_SETTINGS, compareRootHelper, helperNames, readBounded, readRootHelper } from "./root-helper-check";
 
 const repoRoot = resolve(import.meta.dir, "..");
 const TOOL = join(repoRoot, "scripts", "root-helper-check.ts");
@@ -77,7 +78,7 @@ describe("readRootHelper", () => {
     expect(await read(p)).toEqual({ state: "differs", differing: ["deckterm-capture"], owner: "this" });
   });
 
-  test("a link differs, even to the release's own copy: a link is never followed", async () => {
+  test("a link differs, even to the release's own copy: the last step of a path is never followed as a link", async () => {
     const p = box();
     rmSync(join(p.installed, "deckterm-fs-helper"));
     symlinkSync(join(p.release, "deckterm-fs-helper"), join(p.installed, "deckterm-fs-helper"));
@@ -110,16 +111,51 @@ describe("readRootHelper", () => {
     if (ME !== 0) expect((await compareRootHelper({ installedDir: p.installed, releaseDir: p.release })).state).toBe("differs");
   });
 
-  test("a file that cannot be read differs, on either side", async () => {
+  test("an installed file that cannot be read differs; a release copy that cannot be read is not compared at all", async () => {
     const p = box();
     rmSync(join(p.release, "deckterm-capture"));
-    expect(await read(p)).toEqual({ state: "differs", differing: ["deckterm-capture"], owner: "this" });
+    expect(await read(p)).toEqual({ state: "release-unreadable", owner: "this" });
+    // A missing helper needs no release copy to say so.
+    rmSync(join(p.installed, "deckterm-broker"));
+    expect((await read(p)).state).toBe("missing");
     if (ME !== 0) {
       // root reads every file, so this part needs an ordinary user.
       const q = box();
       chmodSync(join(q.installed, "deckterm-fs-helper"), 0o311);
       expect(await read(q)).toEqual({ state: "differs", differing: ["deckterm-fs-helper"], owner: "this" });
+      const r = box();
+      chmodSync(join(r.release, "deckterm-broker"), 0o000);
+      expect((await read(r)).state).toBe("release-unreadable");
     }
+  });
+
+  test("a program with the right bytes but not the modes the helper's installer sets (0755) differs", async () => {
+    const p = box();
+    chmodSync(join(p.installed, "deckterm-broker"), 0o644);
+    chmodSync(join(p.installed, "deckterm-capture"), 0o754);
+    chmodSync(join(p.installed, "deckterm-fs-helper"), 0o555);
+    expect(await read(p)).toEqual({ state: "differs", differing: ["deckterm-broker", "deckterm-capture"], owner: "this" });
+  });
+
+  test("the size cap bounds what is read: at most the cap plus one byte, in pieces", async () => {
+    const p = box();
+    const big = join(p.root, "big");
+    writeFileSync(big, Buffer.alloc(200 * 1024, 120));
+    const handle = await open(big, "r");
+    try {
+      expect(await readBounded(handle, 100 * 1024)).toBeNull();
+    } finally {
+      await handle.close();
+    }
+    const fits = await open(big, "r");
+    try {
+      expect((await readBounded(fits, 200 * 1024))?.length).toBe(200 * 1024);
+    } finally {
+      await fits.close();
+    }
+    // A settings file over 1 MiB cannot tell whose it is.
+    settings(p, JSON.stringify({ namespace: "deckterm", service_uid: ME, pad: "x".repeat(1024 * 1024) }));
+    expect((await read(p)).owner).toBe("unknown");
   });
 
   test("a missing second program differs", async () => {
@@ -179,6 +215,12 @@ describe("root-helper-check.ts compare (what upgrade.sh runs)", () => {
     expect(run(p, ["compare", join(p.root, "no-such-release"), ...pinned(p)])).toEqual({ code: 0, out: "- other\n", err: "" });
     rmSync(p.settings);
     expect(run(p, ["compare", p.release, ...pinned(p)]).out).toBe("- unknown\n");
+  });
+
+  test("a release copy that cannot be read: exit 3, nothing compared", () => {
+    const p = box();
+    rmSync(join(p.release, "deckterm-fs-helper"));
+    expect(run(p, ["compare", p.release, ...pinned(p)])).toMatchObject({ code: 3, out: "" });
   });
 
   test("a release folder that is not there: exit 3, nothing compared; a wrong command line: exit 2", () => {
