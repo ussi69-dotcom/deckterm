@@ -377,6 +377,8 @@ test("backup rejects missing and symlinked state entries", async () => {
 
 const repoRoot = join(import.meta.dir, "..");
 const KEEP_LINE = "could not be read for DECKTERM_BACKUP_KEEP";
+const NOTHING_DELETED = "no older backup set was deleted in this run";
+const HOW_TO_WRITE = "the number alone on its line, with no comment after it";
 
 function scratchRelease(
   settings: string | Buffer | null,
@@ -492,7 +494,7 @@ describe("the number of backup sets to keep", () => {
     expect(manifests(stateDir)).toHaveLength(3);
   });
 
-  for (const [written, kept] of [["2.9", 2], ["0", 1], ["-3", 1], ["seven", 7]] as const) {
+  for (const [written, kept] of [["2.9", 2], ["0", 1], ["-3", 1], ["3", 3], ['"3"', 3], ["3 ", 3], ["3e0", 3]] as const) {
     test("a number from the settings file gets the same checks as one from the environment: " + written + " keeps " + kept, async () => {
       const { release, stateDir, home, elsewhere } = scratchRelease("DECKTERM_BACKUP_KEEP=" + written + "\n");
       await olderSets(stateDir, 7);
@@ -504,8 +506,9 @@ describe("the number of backup sets to keep", () => {
     });
   }
 
-  const unusable: Array<{ name: string; settings: string | Buffer | null; reader?: boolean; reason: string }> = [
-    { name: "missing", settings: null, reason: "there is no such file" },
+  // A named settings file that exists but cannot be read or understood: no
+  // older set is deleted in that run, and one line says so.
+  const unusable: Array<{ name: string; settings: string | Buffer; reader?: boolean; reason: string }> = [
     { name: "unreadable", settings: "DECKTERM_BACKUP_KEEP=2\n", reason: "permission denied" },
     {
       name: "broken: it ends inside an unfinished quoted value",
@@ -525,11 +528,11 @@ describe("the number of backup sets to keep", () => {
     },
   ];
   for (const c of unusable) {
-    test("a settings file that is " + c.name + ": the default 7 applies, one line says so, the backup runs", async () => {
+    test("a settings file that is " + c.name + ": no older set is deleted, one line says so, the backup runs", async () => {
       if (c.name === "unreadable" && process.getuid?.() === 0) return; // root reads a mode-000 file
       const { release, stateDir, home, elsewhere } = scratchRelease(c.settings, { reader: c.reader });
       if (c.name === "unreadable") chmodSync(join(release, ".env"), 0o000);
-      await olderSets(stateDir, 7);
+      await olderSets(stateDir, 8);
 
       const r = runWrapper(release, stateDir, home, elsewhere);
 
@@ -540,9 +543,72 @@ describe("the number of backup sets to keep", () => {
       expect(lines[0]).toContain(KEEP_LINE);
       expect(lines[0]).toContain(join(release, ".env"));
       expect(lines[0]).toContain(c.reason);
+      expect(lines[0]).toContain(NOTHING_DELETED);
       expect(r.stderr).not.toContain("zq-hidden-value");
-      // Seven older sets and the new one: the default keeps seven, not the file's 2.
-      expect(manifests(stateDir)).toHaveLength(7);
+      // Eight older sets and the new one all stay.
+      expect(manifests(stateDir)).toHaveLength(9);
+    });
+  }
+
+  test("a settings file that does not exist: the default 7 applies and one line says so", async () => {
+    const { release, stateDir, home, elsewhere } = scratchRelease(null);
+    await olderSets(stateDir, 8);
+
+    const r = runWrapper(release, stateDir, home, elsewhere);
+
+    expect(r.exitCode).toBe(0);
+    const lines = r.stderr.trim().split("\n");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(KEEP_LINE);
+    expect(lines[0]).toContain("there is no such file");
+    expect(lines[0]).toContain("keeping the default of 7 backup sets");
+    expect(manifests(stateDir)).toHaveLength(7);
+  });
+
+  // A value that is set but is not a number (Bun's own loader read 30 from
+  // "30 # monthly"; the settings-file parser reads the whole text): no older
+  // set is deleted in that run, and one line says where the value is and how
+  // to write it, without the value.
+  const notNumbers = ["30 # monthly", "30#x", '"30" # c', "30\t# tab", "seven"];
+  const valueParts = ["monthly", "#x", "# c", "# tab", "\t", "seven", "30"];
+  const withoutPath = (line: string, path: string) => line.split(path).join("");
+  for (const written of notNumbers) {
+    test("a settings file whose number is " + JSON.stringify(written) + ": no older set is deleted, one line says how to write it", async () => {
+      const { release, stateDir, home, elsewhere } = scratchRelease("DECKTERM_BACKUP_KEEP=" + written + "\n");
+      await olderSets(stateDir, 8);
+
+      const r = runWrapper(release, stateDir, home, elsewhere, {}, ["--json"]);
+
+      expect(r.exitCode).toBe(0);
+      const result = JSON.parse(r.stdout) as Record<string, unknown>;
+      expect(Object.keys(result).sort()).toEqual(["anchorPath", "backupPath", "manifestPath", "pruned"]);
+      expect(result.pruned).toEqual([]);
+      const lines = r.stderr.trim().split("\n");
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain("in the settings file " + join(release, ".env") + " is not a number");
+      expect(lines[0]).toContain(NOTHING_DELETED);
+      expect(lines[0]).toContain(HOW_TO_WRITE);
+      for (const part of valueParts) expect(withoutPath(lines[0], join(release, ".env"))).not.toContain(part);
+      expect(manifests(stateDir)).toHaveLength(9);
+    });
+  }
+  for (const written of ["30 # monthly", "seven"]) {
+    test("an environment value " + JSON.stringify(written) + ": no older set is deleted, one line says how to write it", async () => {
+      // The environment comes first: the settings file's 3 plays no part.
+      const { release, stateDir, home, elsewhere } = scratchRelease("DECKTERM_BACKUP_KEEP=3\n");
+      await olderSets(stateDir, 8);
+
+      const r = runWrapper(release, stateDir, home, elsewhere, { DECKTERM_BACKUP_KEEP: written });
+
+      expect(r.exitCode).toBe(0);
+      expect(r.stdout.trim()).toStartWith(join(stateDir, "backups"));
+      const lines = r.stderr.trim().split("\n");
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain("in the environment is not a number");
+      expect(lines[0]).toContain(NOTHING_DELETED);
+      expect(lines[0]).toContain(HOW_TO_WRITE);
+      for (const part of valueParts) expect(lines[0]).not.toContain(part);
+      expect(manifests(stateDir)).toHaveLength(9);
     });
   }
 
@@ -637,7 +703,8 @@ describe("the number of backup sets to keep", () => {
 
       expect(r.exitCode).toBe(2);
       expect(r.stdout).toBe("");
-      expect(r.stderr).toStartWith("Usage: ");
+      expect(r.stderr).toStartWith("Usage: bash scripts/backup-state.sh ");
+      expect(r.stderr).not.toContain("bun scripts/backup-state.ts");
       expect(r.stderr).toContain("--settings-file <absolute path>");
       expect(manifests(stateDir)).toEqual(before);
     });

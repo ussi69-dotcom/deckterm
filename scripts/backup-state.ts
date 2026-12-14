@@ -33,6 +33,9 @@ export interface RunBackupOptions {
   stateDir: string;
   keep?: number;
   now?: Date;
+  /** false: delete no older set in this run (the command asks for this when
+   *  the number it was given is unclear). Default true. */
+  prune?: boolean;
 }
 
 export interface RunBackupResult {
@@ -516,7 +519,7 @@ export async function runBackup(
     manifestPublished = true;
     fsyncDirectory(backupsDir);
 
-    const pruned = pruneBackups(backupsDir, keep);
+    const pruned = opts.prune === false ? [] : pruneBackups(backupsDir, keep);
     return {
       backupPath,
       manifestPath,
@@ -559,21 +562,20 @@ function keepValue(raw: string | undefined): string | undefined {
  */
 export async function keepFromSettingsFile(
   path: string,
-): Promise<{ value?: string; problem?: string }> {
+): Promise<{ value?: string; problem?: string; missing?: true }> {
   let bytes: Buffer;
   try {
     bytes = readFileSync(path);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return { problem: "there is no such file", missing: true };
     return {
       problem:
-        code === "ENOENT"
-          ? "there is no such file"
-          : code === "EACCES" || code === "EPERM"
-            ? "permission denied"
-            : code === "EISDIR"
-              ? "it is a folder"
-              : `it cannot be read (${code ?? "unknown error"})`,
+        code === "EACCES" || code === "EPERM"
+          ? "permission denied"
+          : code === "EISDIR"
+            ? "it is a folder"
+            : `it cannot be read (${code ?? "unknown error"})`,
     };
   }
   let text: string;
@@ -609,6 +611,16 @@ export async function keepFromSettingsFile(
   return { value: keepValue(Object.hasOwn(values, KEEP_NAME) ? values[KEEP_NAME] : undefined) };
 }
 
+/** A value that Number() reads as a finite number ("30", "3e1", " 30 ").
+ *  Text such as "30 # monthly" is not one: the settings-file parser keeps a
+ *  comment after an unquoted value, where Bun's own loader dropped it. */
+function isNumber(value: string): boolean {
+  return Number.isFinite(Number(value));
+}
+
+const NOTHING_DELETED = "no older backup set was deleted in this run";
+const HOW_TO_WRITE = `write the number alone on its line, with no comment after it (for example ${KEEP_NAME}=${DEFAULT_KEEP})`;
+
 /**
  * The number of sets the command keeps. Precedence, first match wins:
  * 1. the keep option of runBackup (for callers in code; the command itself
@@ -619,29 +631,58 @@ export async function keepFromSettingsFile(
  *    (keepFromSettingsFile),
  * 4. the default, 7.
  * An empty or all-blank value counts as not set, so the next source applies.
+ * A value that is set but is not a number, and a named settings file that
+ * exists but cannot be read or understood, never delete: the backup runs,
+ * deletes no older set in that run (prune: false) and one line on stderr
+ * says why. A named file that does not exist means the default, with one
+ * line (the wrapper names its release's settings file, which an installed
+ * release always has, so its absence is worth saying). No value is printed.
  * Without --settings-file no settings file is read: the tool never guesses
  * where its release is (the release driver starts its own copy of this file
  * directly, and passes its settings with --env-file). The wrapper starts Bun
  * with --no-env-file, so a .env in the folder the command is started in plays
- * no part. undefined leaves the choice to runBackup (the environment, then
- * the default); every source goes through the same normalizeKeep.
+ * no part. keep undefined leaves the choice to runBackup (the environment,
+ * then the default); every number goes through the same normalizeKeep.
  */
-async function commandKeep(settingsFile: string | undefined): Promise<number | undefined> {
-  if (keepValue(process.env[KEEP_NAME]) !== undefined) return undefined;
-  if (settingsFile === undefined) return undefined;
+async function commandKeep(
+  settingsFile: string | undefined,
+): Promise<{ keep?: number; prune: boolean }> {
+  const fromEnv = keepValue(process.env[KEEP_NAME]);
+  if (fromEnv !== undefined) {
+    if (isNumber(fromEnv)) return { prune: true };
+    console.error(
+      `backup: ${KEEP_NAME} in the environment is not a number, so ${NOTHING_DELETED}; ${HOW_TO_WRITE}`,
+    );
+    return { prune: false };
+  }
+  if (settingsFile === undefined) return { prune: true };
   const found = await keepFromSettingsFile(settingsFile);
-  if (found.problem) {
+  if (found.missing) {
     console.error(
       `backup: the settings file ${settingsFile} could not be read for ${KEEP_NAME} (${found.problem}); keeping the default of ${DEFAULT_KEEP} backup sets`,
     );
-    return undefined;
+    return { prune: true };
   }
-  return found.value === undefined ? undefined : Number(found.value);
+  if (found.problem) {
+    console.error(
+      `backup: the settings file ${settingsFile} could not be read for ${KEEP_NAME} (${found.problem}); ${NOTHING_DELETED}`,
+    );
+    return { prune: false };
+  }
+  if (found.value === undefined) return { prune: true };
+  if (!isNumber(found.value)) {
+    console.error(
+      `backup: ${KEEP_NAME} in the settings file ${settingsFile} is not a number, so ${NOTHING_DELETED}; ${HOW_TO_WRITE}`,
+    );
+    return { prune: false };
+  }
+  return { keep: Number(found.value), prune: true };
 }
 
 function usage(): never {
   console.error(
-    "Usage: bun scripts/backup-state.ts [--settings-file <absolute path>] [--json] [--use-server-state-default] | [--settings-file <absolute path>] --verify <manifest-path>",
+    "Usage: bash scripts/backup-state.sh [--json] [--use-server-state-default] | bash scripts/backup-state.sh --verify <manifest-path>\n" +
+      "The wrapper names its release's settings file with --settings-file <absolute path>; scripts/backup-state.ts started directly takes that option at most once.",
   );
   process.exit(2);
 }
@@ -708,7 +749,7 @@ if (import.meta.main) {
       process.exit(1);
     }
     commandKeep(settingsFile)
-      .then((keep) => runBackup({ stateDir, keep }))
+      .then(({ keep, prune }) => runBackup({ stateDir, keep, prune }))
       .then((result) => {
         console.log(
           createFlags.has("--json")
