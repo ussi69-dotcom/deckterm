@@ -31,9 +31,16 @@ import { buildTmuxSessionName } from "./tmux-session-names";
  * whole file (the mock is process-wide): no test reaches the real broker.
  */
 
-// A short start-up deadline, read when the server loads, so the case of an
-// account that never answers (review P1-2) runs out quickly.
-const STARTUP_DEADLINE_MS = 1500;
+// The start-up deadline, read when the server loads, so one value serves the
+// whole file. The case of an account that never answers (review P1-2) waits
+// for all of it; every other scenario answers from memory and must finish
+// well inside it. 1,500 ms was too little for that on a slow CI runner once
+// (the first step alone ran out of it and seven cases went red), so the
+// deadline leaves room and the hooks and waits below get their own limits.
+const STARTUP_DEADLINE_MS = 6000;
+// For a hook or a test that may wait for the whole deadline, or that waits
+// for background work: far above the runner's five seconds.
+const SLOW_MACHINE_TIMEOUT_MS = 30_000;
 const previousDeadline = process.env.DECKTERM_STARTUP_TMUX_TIMEOUT_MS;
 process.env.DECKTERM_STARTUP_TMUX_TIMEOUT_MS = String(STARTUP_DEADLINE_MS);
 
@@ -380,7 +387,7 @@ function auditRows(id: string): Array<[string, string, string]> {
   ).map((r) => [r.action, r.decision, r.reason]);
 }
 
-async function until(check: () => boolean, ms = 5000) {
+async function until(check: () => boolean, ms = 10_000) {
   const deadline = Date.now() + ms;
   while (!check() && Date.now() < deadline) await Bun.sleep(20);
   return check();
@@ -485,7 +492,7 @@ describe("start-up under isolation", () => {
     signIn("signin-alice", users.alice);
 
     reconciled = await reconcileSessionsOnStartup(db);
-  });
+  }, SLOW_MACHINE_TIMEOUT_MS);
 
   test("a session that passes every check stays active and gets one isolation_reconcile_adopted row; the shared tmux backend is never asked about any row", () => {
     expect(status("rs-alice-1")).toBe("active");
@@ -582,7 +589,7 @@ describe("start-up under isolation", () => {
     // Nothing else is killed: not the adopted session, not the foreign one.
     expect(kills("rs-alice-1", 62001)).toEqual([]);
     expect(kills("rs-frank-1", 62006)).toEqual([]);
-  });
+  }, SLOW_MACHINE_TIMEOUT_MS);
 
   test("the adopted session is attached in the background through the person's own backend, without a second audit row", async () => {
     expect(await until(() => attachSpawnsOf("rs-alice-1").length === 1)).toBe(true);
@@ -591,7 +598,7 @@ describe("start-up under isolation", () => {
       ["session.reconcile_adopted", "allow", "isolation_reconcile_adopted"],
     ]);
     expect(sharedCalls).toEqual([]);
-  });
+  }, SLOW_MACHINE_TIMEOUT_MS);
 
   test("a GET /api/terminals for a row left unknown at start-up judges it again and attaches it through the per-user backend", async () => {
     verifyAnswers.set(62003, proven(62003, 5003));
@@ -661,7 +668,7 @@ describe("one account that never answers does not hold back the others (review P
     startedAt = Date.now();
     await reconcileSessionsOnStartup(db);
     tookMs = Date.now() - startedAt;
-  });
+  }, SLOW_MACHINE_TIMEOUT_MS);
 
   test("a disabled person with a mapping is still revoked, with the audit row", () => {
     // The start-up step did run into its deadline.
@@ -710,7 +717,7 @@ describe("two paths that prove the stop of the same row's unit end the row once 
     const first = reconcileSessionsOnStartup(db);
     const second = reconcileSessionsOnStartup(db);
     const asked = () => deferredUnitKills.get("rs-twice-1")?.length ?? 0;
-    const deadline = Date.now() + 1000;
+    const deadline = Date.now() + 10_000;
     while (asked() < 2 && Date.now() < deadline) await Bun.sleep(10);
     expect(asked()).toBe(2);
     expect(status("rs-twice-1")).toBe("active");
@@ -721,5 +728,5 @@ describe("two paths that prove the stop of the same row's unit end the row once 
     expect(auditRows("rs-twice-1")).toEqual([
       ["session.reconcile_denied", "deny", "isolation_reconcile_unbound"],
     ]);
-  });
+  }, SLOW_MACHINE_TIMEOUT_MS);
 });
