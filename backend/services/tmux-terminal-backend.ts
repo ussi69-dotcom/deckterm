@@ -906,7 +906,9 @@ export class TmuxTerminalBackend implements TerminalBackend {
   }
 
   async kill(sessionName: string): Promise<void> {
-    const killProc = await this.spawnTmux(["kill-session", "-t", sessionName]);
+    // `=` asks for an exact name: a bare target also matches the start of
+    // another session's name when this one is gone.
+    const killProc = await this.spawnTmux(["kill-session", "-t", `=${sessionName}`]);
     const exitCode = await killProc.exited;
     if (exitCode !== 0) {
       throw new Error(
@@ -916,6 +918,27 @@ export class TmuxTerminalBackend implements TerminalBackend {
     // The log is a full transcript of the session; once the session is gone
     // nothing reads it again, and it used to accumulate forever.
     await rm(this.getPipePath(sessionName), { force: true });
+  }
+
+  /**
+   * Ends one session by its exact name, with its own limit: the tmux client
+   * is killed (SIGKILL) at the limit, never the server
+   * (services/bounded-command.ts). "ended": tmux ended it, and its pipe log
+   * is deleted as kill() does; "failed": tmux refused (no such session, or
+   * no server); "no_answer": no answer within the limit.
+   */
+  async stopSessionExact(
+    sessionName: string,
+    timeoutMs: number,
+  ): Promise<"ended" | "failed" | "no_answer"> {
+    const res = await this.runBoundedTmux(
+      ["kill-session", "-t", `=${sessionName}`],
+      { timeoutMs },
+    );
+    if (res.timedOut) return "no_answer";
+    if (res.code !== 0) return "failed";
+    await rm(this.getPipePath(sessionName), { force: true }).catch(() => {});
+    return "ended";
   }
 
   /**
@@ -1027,6 +1050,15 @@ export class TmuxTerminalBackend implements TerminalBackend {
     sessionName: string,
     timeoutMs = TMUX_LIVENESS_TIMEOUT_MS,
   ): Promise<TmuxSessionLiveness> {
+    return (await this.sessionLivenessWithin(sessionName, timeoutMs)).liveness;
+  }
+
+  /** sessionLiveness, and whether the probe was killed at its limit
+   *  (`timedOut`), so a caller can ask nothing more after a limit. */
+  async sessionLivenessWithin(
+    sessionName: string,
+    timeoutMs: number,
+  ): Promise<{ liveness: TmuxSessionLiveness; timedOut: boolean }> {
     let proc: Subprocess<"ignore", "ignore", "pipe">;
     try {
       // `=` asks for an exact name: a bare target also matches a prefix.
@@ -1036,7 +1068,7 @@ export class TmuxTerminalBackend implements TerminalBackend {
         stderr: "pipe",
       })) as Subprocess<"ignore", "ignore", "pipe">;
     } catch {
-      return "unknown";
+      return { liveness: "unknown", timedOut: false };
     }
     let timedOut = false;
     const timer = setTimeout(() => {
@@ -1048,9 +1080,12 @@ export class TmuxTerminalBackend implements TerminalBackend {
         proc.exited,
         new Response(proc.stderr).text().catch(() => ""),
       ]);
-      return classifyTmuxHasSession({ exitCode, stderr, timedOut });
+      return {
+        liveness: classifyTmuxHasSession({ exitCode, stderr, timedOut }),
+        timedOut,
+      };
     } catch {
-      return "unknown";
+      return { liveness: "unknown", timedOut };
     } finally {
       clearTimeout(timer);
     }

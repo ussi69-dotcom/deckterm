@@ -15,7 +15,7 @@ import { uncoveredTests } from "../check-test-census";
 import { brokerVersionDoctorCheck } from "../../backend/onboarding-doctor";
 import { notInvitedPageHtml } from "../../backend/services/oidc-routes";
 import { CHECKOUT_COPY_SENTENCE, INSTALLED_AFTER_ROOT_STEP, ISOLATION_ON_COMMAND, ISOLATION_ROOT_COPY, ROOT_OWNED_RELEASE_EXAMPLE } from "../install";
-import { NO_OWNER_REFUSAL, REFUSED_LEAD, RESTART_LEAD, nothingToDoLine, openTerminalLines, switchedOnLine, terminalsLine } from "../isolation-on";
+import { DETACHED_PROGRAMS_LINE, NO_OWNER_REFUSAL, REFUSED_LEAD, RESTART_LEAD, nothingToDoLine, openTerminalLines, switchedOnLine, terminalsLine } from "../isolation-on";
 import { ROOT_HELPER_PROGRAMS } from "../root-helper-check";
 import {
   GUIDE_INPUT_ENDED,
@@ -1035,6 +1035,7 @@ describe("the company install with per-user isolation", () => {
     expect(S.ISOLATION_ON_RESTART_LEAD).toBe(RESTART_LEAD);
     expect(S.ISOLATION_ON_NO_TERMINAL).toBe(terminalsLine(0));
     expect(S.ISOLATION_ON_ONE_TERMINAL).toBe(terminalsLine(1));
+    expect(S.ISOLATION_ON_DETACHED).toBe(DETACHED_PROGRAMS_LINE);
     // The open terminals under the sentence, as the command prints them.
     const now = new Date("2026-12-14T12:00:00.000Z");
     const listed = openTerminalLines([{ cwd: "/home/x", createdAt: "2026-12-14T11:58:00.000Z" }], "/home/x", now);
@@ -1057,7 +1058,7 @@ describe("the company install with per-user isolation", () => {
     const refused = [REFUSED_LEAD, "  - " + NO_OWNER_REFUSAL, "  - a second reason", "not a refusal line"].join("\n");
     expect(S.isolationOnRefusals(refused)).toEqual([NO_OWNER_REFUSAL, "a second reason"]);
     expect(S.isolationOnRefusals("Per-user isolation is switched on")).toEqual([]);
-    const done = [switchedOnLine("~/apps/deckterm/shared/.env"), RESTART_LEAD, "  systemctl --user restart deckterm.service", terminalsLine(0)].join("\n");
+    const done = [switchedOnLine("~/apps/deckterm/shared/.env"), terminalsLine(0), RESTART_LEAD, "  systemctl --user restart deckterm.service"].join("\n");
     expect(S.isolationOnRestart(done)).toEqual({ line: "systemctl --user restart deckterm.service", argv: ["systemctl", "--user", "restart", "deckterm.service"] });
     expect(() => S.isolationOnRestart(done.replace("deckterm.service", "deckterm.service; id"))).toThrow("no restart line");
     expect(() => S.isolationOnRestart(switchedOnLine("~/x"))).toThrow("no restart line");

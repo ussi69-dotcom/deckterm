@@ -489,6 +489,7 @@ import { evaluateMultiuserGate } from "./services/multiuser-gate";
 import {
   endLegacySharedSession,
   type LegacySharedSessionOutcome,
+  type LegacySharedSessionResult,
 } from "./services/legacy-shared-session";
 import {
   adminPolicyBootLine,
@@ -2597,25 +2598,43 @@ type AppliedIsolationDecisions = {
   legacySessionsEnded: number;
 };
 
-/** The bound of one shared-session stop of a row opened before isolation:
- *  half the start-up deadline, so it ends inside it. */
-const LEGACY_SHARED_STOP_TIMEOUT_MS = Math.max(
-  100,
-  Math.floor(STARTUP_TMUX_TIMEOUT_MS / 2),
+/** The limit of each of the two tmux calls for a row opened before
+ *  isolation (whether its shared session is there, then the stop): a quarter
+ *  of the start-up deadline each, so the two together stay within half of it.
+ *  Each tmux process is killed at its limit. */
+const LEGACY_SHARED_CALL_TIMEOUT_MS = Math.max(
+  50,
+  Math.floor(STARTUP_TMUX_TIMEOUT_MS / 4),
 );
 
 /** Ends the shared tmux session of a row opened before isolation, as the
- *  service account, through the call a start-up without isolation uses for
- *  a session whose row is ended (backend/services/legacy-shared-session.ts). */
+ *  service account: liveness first, then one bounded stop by exact name
+ *  (backend/services/legacy-shared-session.ts). `mayStop` is asked right
+ *  before the stop starts.
+ *
+ *  killTmuxSessionIfLast is not used here: its check that no other DeckTerm
+ *  view uses the session has nothing to find. No handle of a terminal that is
+ *  not brokered can exist while isolation is on: a create and a linked view go
+ *  through resolveExecutionContext, which with isolation on gives only a
+ *  brokered context or a refusal (resolvePtyExecutionContext); a restore of
+ *  such a row goes to restoreIsolatedSessionNow, which never attaches through
+ *  the shared server; the shared recovery (recoverTmuxSessions) and operator
+ *  attaches are off; and the isolation switch is read from the environment
+ *  the process started with. A linked view shares its source's session name
+ *  and must have its source's kind, so no brokered handle carries the
+ *  session name of a row that is not brokered either. */
 function endLegacySharedSessionOfRow(
   sessionName: string,
-): Promise<LegacySharedSessionOutcome> {
+  mayStop: () => boolean,
+): Promise<LegacySharedSessionResult> {
   const backend = tmuxTerminalBackend;
   return endLegacySharedSession(sessionName, {
     tmuxBackendOn: Boolean(TMUX_BACKEND && backend),
-    kill: (name) => killTmuxSessionIfLast(name),
-    liveness: (name) => backend!.sessionLiveness(name),
-    timeoutMs: LEGACY_SHARED_STOP_TIMEOUT_MS,
+    liveness: (name, timeoutMs) => backend!.sessionLivenessWithin(name, timeoutMs),
+    stop: (name, timeoutMs) => backend!.stopSessionExact(name, timeoutMs),
+    mayStop,
+    livenessTimeoutMs: LEGACY_SHARED_CALL_TIMEOUT_MS,
+    stopTimeoutMs: LEGACY_SHARED_CALL_TIMEOUT_MS,
   });
 }
 
@@ -2804,9 +2823,18 @@ async function applyIsolationDecisions(
   // server): the shell of such a terminal runs as the service account in the
   // shared tmux server, and DeckTerm never gives it back with isolation on.
   // Its session is ended (bounded), then the row, whatever the stop did; the
-  // audit row says what became of the session.
+  // audit row says what became of the session. Before each stop: start-up
+  // still waits, and the row is still active. A row the lane did not reach
+  // stays active and is judged again when next opened.
+  const rowStillActive = (id: string) =>
+    getTerminalSession(db, id)?.status === "active";
   await mapWithLimit(sharedStops, ADOPTION_CONCURRENCY, async (item) => {
-    const outcome = await endLegacySharedSessionOfRow(item.sessionName);
+    if (!stillWanted() || !rowStillActive(item.row.id)) return;
+    const outcome = await endLegacySharedSessionOfRow(
+      item.sessionName,
+      () => stillWanted() && rowStillActive(item.row.id),
+    );
+    if (outcome === "not_reached") return;
     if (outcome === "not_ended") {
       console.warn(
         `[reconciliation] isolation: could not end tmux session ${item.sessionName} of terminal ${item.row.id} (opened before isolation) in DeckTerm's shared tmux server; its shell may still run under the service account`,
@@ -2864,7 +2892,9 @@ function killAdoptionSessionsInBackground(
  * broker answer is applied before the first broker question is sent, so a
  * disabled person is revoked and a row with a local reason is ended whatever
  * any account's broker answers do (a row without a binding, which waits for
- * the stop of its own unit, is applied beside step 2). Step 2: the server facts per account; the
+ * the stop of its own unit, is applied beside step 2, and a row opened
+ * before isolation, which waits for the stop of its shared tmux session, is
+ * applied in its own lane beside step 1). Step 2: the server facts per account; the
  * rows of one account are decided and applied as soon as that account's
  * facts are in, so one slow account delays only its own rows. When the
  * deadline runs out, what was applied stays applied (and is counted in the
@@ -2906,42 +2936,49 @@ async function reconcileIsolatedSessionsOnStartup(
     const needsUnitStop = (item: JudgedIsolationRow) =>
       item.decision.kind === "end" && item.decision.stopRowUnit;
     // A row opened before isolation waits for the stop of its shared tmux
-    // session (bounded by half the deadline): applied beside step 2 too, in
-    // its own lane, so it holds back nobody else.
+    // session (two calls, each limited to a quarter of the deadline): applied
+    // in its own lane beside step 1, so it holds back nobody else and nobody
+    // holds it back.
     const needsSharedStop = (item: JudgedIsolationRow) =>
       item.decision.kind === "end" &&
       item.decision.reason === "isolation_reconcile_legacy_row";
-    count(
-      await applyIsolationDecisions(
-        db,
-        local.filter((item) => !needsUnitStop(item) && !needsSharedStop(item)),
-        { stillWanted, startup: true },
-      ),
-    );
-    await Promise.all([
-      applyIsolationDecisions(db, local.filter(needsUnitStop), {
-        stillWanted,
-        startup: true,
-      }).then(count),
-      applyIsolationDecisions(db, local.filter(needsSharedStop), {
-        stillWanted,
-        startup: true,
-      }).then(count),
-      mapWithLimit(
-        [...accounts.values()],
-        ADOPTION_CONCURRENCY,
-        async ({ exec, items }) => {
-          if (!wanted) return;
-          const facts = await readAdoptionServerFacts(exec);
-          if (!wanted) return;
-          decideAdoptionRowsOfAccount(db, exec, items, facts);
-          count(
-            await applyIsolationDecisions(db, items, { stillWanted, startup: true }),
-          );
-          totals.waiting -= items.length;
-        },
-      ),
-    ]);
+    // The shared-session lane starts beside step 1: a revocation in step 1
+    // that waits until the deadline must not leave every earlier terminal
+    // untouched.
+    const sharedLane = applyIsolationDecisions(db, local.filter(needsSharedStop), {
+      stillWanted,
+      startup: true,
+    }).then(count);
+    const stepsInOrder = (async () => {
+      count(
+        await applyIsolationDecisions(
+          db,
+          local.filter((item) => !needsUnitStop(item) && !needsSharedStop(item)),
+          { stillWanted, startup: true },
+        ),
+      );
+      await Promise.all([
+        applyIsolationDecisions(db, local.filter(needsUnitStop), {
+          stillWanted,
+          startup: true,
+        }).then(count),
+        mapWithLimit(
+          [...accounts.values()],
+          ADOPTION_CONCURRENCY,
+          async ({ exec, items }) => {
+            if (!wanted) return;
+            const facts = await readAdoptionServerFacts(exec);
+            if (!wanted) return;
+            decideAdoptionRowsOfAccount(db, exec, items, facts);
+            count(
+              await applyIsolationDecisions(db, items, { stillWanted, startup: true }),
+            );
+            totals.waiting -= items.length;
+          },
+        ),
+      ]);
+    })();
+    await Promise.all([sharedLane, stepsInOrder]);
   }, STARTUP_TMUX_TIMEOUT_MS);
   const earlier =
     totals.legacyEnded > 0

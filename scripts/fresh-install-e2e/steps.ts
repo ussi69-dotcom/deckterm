@@ -1083,11 +1083,13 @@ export const ISOLATION_ON_REFUSED_LEAD = "Per-user isolation was not switched on
 export const ISOLATION_ON_NO_OWNER =
   "Nobody owns this DeckTerm server yet, and DeckTerm refuses per-user isolation until someone does. Become the owner first (the setup card, docs/install-dedicated-server.md, section 1.6), then run this command again.";
 export const ISOLATION_ON_SWITCHED = "Per-user isolation is switched on in ~/apps/deckterm/shared/.env (DECKTERM_OS_ISOLATION=1); the file keeps its mode. Nothing was restarted.";
-export const ISOLATION_ON_NOTHING_TO_DO = "Nothing to do: per-user isolation is already on (DECKTERM_OS_ISOLATION=1 in ~/apps/deckterm/shared/.env); nothing was written.";
+export const ISOLATION_ON_NOTHING_TO_DO = "Nothing to do: DECKTERM_OS_ISOLATION=1 is already set in ~/apps/deckterm/shared/.env; nothing was written.";
 export const ISOLATION_ON_RESTART_LEAD = "It takes effect when DeckTerm restarts. Restart it as this account:";
 export const ISOLATION_ON_NO_TERMINAL = "No terminal is open now, so the restart ends none.";
 export const ISOLATION_ON_ONE_TERMINAL =
-  "The restart ends the 1 terminal open now, with every program running in it: it was opened under the service account, and DeckTerm does not keep such a terminal with isolation on. Finish or save what runs there first:";
+  "The restart ends the 1 terminal open now and the programs running in it: it was opened under the service account, and DeckTerm does not keep such a terminal with isolation on. Finish or save what runs there first:";
+export const ISOLATION_ON_DETACHED =
+  "A program that detached itself from its terminal (nohup, setsid) keeps running under the service account after the restart; ending it is the administrator's task. A terminal whose session could not be ended is named in DeckTerm's journal.";
 const OPEN_TERMINAL_LINE = /^ {2}- (.+) \(opened ([a-z0-9 ]+ ago)\)$/;
 
 /** The open terminals the isolation switch named under its sentence: each

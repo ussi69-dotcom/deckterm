@@ -27,6 +27,9 @@ if [[ ! -x "$bun_bin" ]]; then
   exit 1
 fi
 
-# --no-env-file: Bun must not load a .env from the current folder; the
-# command reads the settings file itself. --no-install: never fetch a package.
+# Run from this release's folder: Bun reads a bunfig.toml from the folder it
+# is started in and runs its preload entries before the script, also with the
+# flags below. --no-env-file: Bun must not load a .env; the command reads the
+# settings file itself. --no-install: never fetch a package.
+cd "$script_dir/.."
 exec "$bun_bin" --no-env-file --no-install "$script_dir/isolation-on.ts" "$@"

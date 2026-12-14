@@ -112,6 +112,8 @@ import {
   ISOLATION_SETTING,
   ISOLATION_ON_NO_OWNER,
   ISOLATION_ON_ONE_TERMINAL,
+  ISOLATION_ON_DETACHED,
+  ISOLATION_ON_RESTART_LEAD,
   isolationOnOpenTerminals,
   earlierTerminalsEndedLine,
   ISOLATION_ON_NOTHING_TO_DO,
@@ -519,21 +521,37 @@ function unexpectedFailures(lines: string[]): string[] {
   return lines.filter((l) => l.startsWith("FAILED") && !l.endsWith(NO_PROXY_DOCTOR_FAILURE));
 }
 
-/** A colleague's terminal from U14 is still there after something: listed,
- *  the same shell process answers under the same account, as it says itself
- *  and as root sees it. */
-async function terminalStillThere(c: Colleague, tag: string, after: string): Promise<void> {
+/** GET /api/terminals as someone: the list holds live terminals and the
+ *  newest ended rows too, so each entry keeps its sessionStatus ("active" or
+ *  "ended"). */
+async function listedTerminals(jar: Map<string, string>): Promise<{ status: number; list: Array<{ id: string; sessionStatus: string | null }> }> {
+  const res = await apiAs(jar, "GET", "/api/terminals");
+  const body = (await res.json().catch(() => [])) as unknown;
+  const raw = (Array.isArray(body) ? body : ((body as { terminals?: unknown[] }).terminals ?? [])) as Array<{ id?: unknown; sessionStatus?: unknown }>;
+  return {
+    status: res.status,
+    list: raw.map((t) => ({ id: String(t.id), sessionStatus: typeof t.sessionStatus === "string" ? t.sessionStatus : null })),
+  };
+}
+
+/** Waits until the terminal is listed as active (listed alone is no proof:
+ *  an ended row is listed too). */
+async function listedAsActive(jar: Map<string, string>, terminalId: string, what: string): Promise<void> {
   const deadline = Date.now() + 20_000;
-  let ids: string[] = [];
   while (true) {
-    const res = await apiAs(c.jar, "GET", "/api/terminals");
-    const body = (await res.json().catch(() => [])) as unknown;
-    const list = (Array.isArray(body) ? body : ((body as { terminals?: unknown[] }).terminals ?? [])) as Array<{ id?: string }>;
-    ids = list.map((t) => String(t.id));
-    if (ids.includes(c.terminalId)) break;
-    check(Date.now() < deadline, "after " + after + ", colleague " + c.label + "'s terminal " + c.terminalId + " is not listed (GET /api/terminals answered " + res.status + " with " + ids.length + " terminal(s))");
+    const { status, list } = await listedTerminals(jar);
+    const entry = list.find((t) => t.id === terminalId);
+    if (entry?.sessionStatus === "active") return;
+    check(Date.now() < deadline, what + " is not listed as active (GET /api/terminals answered " + status + " with " + list.length + " terminal(s); this one: " + JSON.stringify(entry ?? null) + ")");
     await Bun.sleep(1000);
   }
+}
+
+/** A colleague's terminal from U14 is still there after something: listed as
+ *  active, the same shell process answers under the same account, as it says
+ *  itself and as root sees it. */
+async function terminalStillThere(c: Colleague, tag: string, after: string): Promise<void> {
+  await listedAsActive(c.jar, c.terminalId, "after " + after + ", colleague " + c.label + "'s terminal " + c.terminalId);
   const probe = identityProbe(tag);
   const answer = await inTerminal(c.jar, c.terminalId, probe.command, probe.pattern, 20_000);
   const inside = readIdentity(answer.text, tag);
@@ -852,6 +870,47 @@ step("U08", async () => {
     "the journal holds " + lines.commands.filter((c) => c === "check").length + " sudo line(s) for the " + calls + " calls of " + ROOT_HELPER + " check, not one per call",
   );
   check(lines.sessions.length === 0, "the journal holds " + lines.sessions.length + " pam_unix(sudo:session) line(s) of the service account's sudo for the root helper:\n" + lines.sessions.map((l) => "    " + l).join("\n"));
+  // A site that needs sudo's PAM session for the helper's calls adds one
+  // drop-in that sorts after the root step's (sudoers.d files are read in
+  // sorted lexical order, and the last matching Defaults entry is used):
+  // the session lines are back; without it they are gone again. The file is
+  // removed also when a check fails.
+  const siteDropIn = "/etc/sudoers.d/zz-deckterm-site";
+  const siteSource = join(mkdtempSync(join(tmpdir(), "dk-sudoers-")), "zz-deckterm-site");
+  writeFileSync(siteSource, "Defaults!" + ROOT_HELPER + " pam_session\n", { mode: 0o644 });
+  try {
+    const checked = await run(["sudo", "-n", "visudo", "-c", "-f", siteSource], { label: "visudo -cf of the site drop-in" });
+    check(checked.code === 0, failed("visudo -c -f " + siteSource, checked));
+    const placed = await run(["sudo", "-n", "install", "-m", "0440", "-o", "root", "-g", "root", siteSource, siteDropIn], { label: "as root: the site drop-in " + siteDropIn });
+    check(placed.code === 0, failed("install " + siteDropIn, placed));
+    const whole = await run(["sudo", "-n", "visudo", "-c"], { label: "visudo -c with the site drop-in" });
+    check(whole.code === 0, failed("visudo -c with " + siteDropIn, whole));
+    await Bun.sleep(500);
+    const sinceSite = Date.now() * 1000;
+    const withSite = await as(["sudo", "-n", ROOT_HELPER, "check"], { quiet: true });
+    check(withSite.code === 0, failed("as " + SERVICE_ACCOUNT + ": sudo -n " + ROOT_HELPER + " check, with the site drop-in", withSite));
+    let back = await helperSudoLines(sinceSite, 1);
+    const backBy = Date.now() + 10_000;
+    while (back.sessions.length === 0 && Date.now() < backBy) {
+      await Bun.sleep(500);
+      back = await helperSudoLines(sinceSite, 1);
+    }
+    show("the helper call's sudo lines with the site drop-in", [...back.commands.map((c) => "COMMAND=" + ROOT_HELPER + (c ? " " + c : "")), ...back.sessions].join("\n"));
+    check(back.sessions.length > 0, "with " + siteDropIn + " (Defaults!" + ROOT_HELPER + " pam_session) the helper call left no pam_unix(sudo:session) line: the later drop-in did not win");
+  } finally {
+    const gone = await run(["sudo", "-n", "unlink", siteDropIn], { label: "as root: remove " + siteDropIn });
+    if (gone.code !== 0) {
+      // Not there (the install above failed) is fine; still there is not.
+      const still = await run(["sudo", "-n", "test", "-e", siteDropIn], { quiet: true });
+      check(still.code !== 0, "the site drop-in " + siteDropIn + " could not be removed");
+    }
+  }
+  await Bun.sleep(500);
+  const sinceGone = Date.now() * 1000;
+  const without = await as(["sudo", "-n", ROOT_HELPER, "check"], { quiet: true });
+  check(without.code === 0, failed("as " + SERVICE_ACCOUNT + ": sudo -n " + ROOT_HELPER + " check, after the site drop-in was removed", without));
+  const after = await helperSudoLines(sinceGone, 1);
+  check(after.commands.length === 1 && after.sessions.length === 0, "after the site drop-in was removed the helper call left " + after.commands.length + " sudo line(s) and " + after.sessions.length + " pam_unix(sudo:session) line(s), not one and none");
 });
 
 step("U09", async () => {
@@ -935,6 +994,9 @@ step("U11", async () => {
   const said = outputLines(switched.out);
   check(said[0] === ISOLATION_ON_SWITCHED, "the isolation switch's first line is " + JSON.stringify(said[0] ?? null) + ", not " + JSON.stringify(ISOLATION_ON_SWITCHED));
   check(said.includes(ISOLATION_ON_ONE_TERMINAL), "the isolation switch did not say that one terminal is open and what the restart does to it: " + JSON.stringify(ISOLATION_ON_ONE_TERMINAL));
+  // What the restart ends and what it does not end, before the restart line.
+  check(said.includes(ISOLATION_ON_DETACHED), "the isolation switch did not say what the restart does not end: " + JSON.stringify(ISOLATION_ON_DETACHED));
+  check(said.indexOf(ISOLATION_ON_ONE_TERMINAL) < said.indexOf(ISOLATION_ON_RESTART_LEAD) && said.indexOf(ISOLATION_ON_DETACHED) < said.indexOf(ISOLATION_ON_RESTART_LEAD), "the isolation switch printed its restart line before the lines about the open terminal");
   const named = isolationOnOpenTerminals(switched.out, ISOLATION_ON_ONE_TERMINAL);
   check(named.length === 1 && named[0]!.folder === "~", "the isolation switch should name the one open terminal's folder ~ (the service account's home); it named: " + JSON.stringify(named));
   const restartCommand = isolationOnRestart(switched.out);
@@ -962,10 +1024,12 @@ step("U11", async () => {
     shellAfter = await processOwner(inside.pid);
   }
   check(shellAfter === null, "after the restart with isolation the owner's earlier shell " + inside.pid + " still runs: " + JSON.stringify(shellAfter?.line ?? null));
-  const listed = await apiAs(ownerJar, "GET", "/api/terminals");
-  const listedBody = (await listed.json().catch(() => [])) as unknown;
-  const listedIds = ((Array.isArray(listedBody) ? listedBody : ((listedBody as { terminals?: unknown[] }).terminals ?? [])) as Array<{ id?: string }>).map((t) => String(t.id));
-  check(listed.status === 200 && !listedIds.includes(ownerTerminal), "after the restart GET /api/terminals as the owner answered " + listed.status + " and lists the earlier terminal: " + listedIds.includes(ownerTerminal));
+  // The list holds the newest ended rows too: the earlier terminal is either
+  // not listed or listed as ended.
+  const listed = await listedTerminals(ownerJar);
+  const earlierEntry = listed.list.find((t) => t.id === ownerTerminal);
+  check(listed.status === 200 && (!earlierEntry || earlierEntry.sessionStatus === "ended"), "after the restart GET /api/terminals as the owner answered " + listed.status + " and lists the earlier terminal with sessionStatus " + JSON.stringify(earlierEntry?.sessionStatus ?? null) + ", not ended");
+  say("after the restart the earlier terminal is " + (earlierEntry ? "listed with sessionStatus " + earlierEntry.sessionStatus : "not listed"));
   const startupLine = earlierTerminalsEndedLine(await serviceJournal(400));
   check(startupLine?.ended === 1 && startupLine.withSession === 1, "the service's journal holds no start-up line \"... (1 opened before isolation, 1 of them with their tmux session ended)\"; read: " + JSON.stringify(startupLine));
   const settings = parseEnvFile((await as(["cat", settingsFile], { quiet: true })).out).values;
@@ -1121,17 +1185,7 @@ step("U16", async () => {
   await healthy("DeckTerm after systemctl --user restart", 40_000);
   const pidAfter = await unitProperty("MainPID");
   check(pidAfter !== pidBefore && pidAfter !== "0", "the service's main process did not change (" + pidBefore + " before, " + pidAfter + " after)");
-  const deadline = Date.now() + 20_000;
-  let ids: string[] = [];
-  while (true) {
-    const res = await apiAs(a.jar, "GET", "/api/terminals");
-    const body = (await res.json().catch(() => [])) as unknown;
-    const list = (Array.isArray(body) ? body : ((body as { terminals?: unknown[] }).terminals ?? [])) as Array<{ id?: string }>;
-    ids = list.map((t) => String(t.id));
-    if (ids.includes(a.terminalId)) break;
-    check(Date.now() < deadline, "colleague A's terminal is not listed after the restart (listed: " + ids.length + ")");
-    await Bun.sleep(1000);
-  }
+  await listedAsActive(a.jar, a.terminalId, "after the restart, colleague A's terminal " + a.terminalId);
   const probe = identityProbe("again");
   const answer = await inTerminal(a.jar, a.terminalId, probe.command, probe.pattern, 20_000);
   const inside = readIdentity(answer.text, "again");

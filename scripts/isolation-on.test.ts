@@ -4,7 +4,7 @@
 // reading as data and its check through sudo. Nothing here runs sudo or
 // systemctl.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,8 +17,18 @@ import {
   ISOLATION_ON_COMMAND,
   NEXT_LINE,
   NO_OWNER_REFUSAL,
+  DETACHED_PROGRAMS_LINE,
+  MANAGER_ENVIRONMENT_UNREADABLE,
   REFUSED_LEAD,
   RESTART_LEAD,
+  SETTINGS_CHANGED_REFUSAL,
+  USAGE,
+  legacyBypassRefusal,
+  managerEnvironmentNames,
+  managerVariableRefusal,
+  otherEnvironmentFileRefusal,
+  relativeStateDirRefusal,
+  runningNoNewPrivsRefusal,
   nothingToDoLine,
   runIsolationOn,
   switchedOnLine,
@@ -61,10 +71,18 @@ function goodReport(): BrokerCheckReport {
   return { protocol: REQUIRED_BROKER_PROTOCOL, compatibleFrom: 1, namespace: "deckterm", files: hashes() };
 }
 
-function unitShow(noNewPrivileges = "no", environment = 'PATH=/usr/bin:/bin'): UnitReading {
+function unitShow(
+  noNewPrivileges = "no",
+  environment = 'PATH=/usr/bin:/bin',
+  opts: { mainPid?: number | null; environmentFiles?: string[] } = {},
+): UnitReading {
+  const files = opts.environmentFiles ?? [settingsFile];
   return {
     ok: true,
-    show: parseUnitShow(["LoadState=loaded", "Environment=" + environment, "EnvironmentFiles=" + settingsFile + " (ignore_errors=no)", "NoNewPrivileges=" + noNewPrivileges, ""].join("\n")),
+    show: parseUnitShow(
+      ["LoadState=loaded", "Environment=" + environment, ...files.map((f) => "EnvironmentFiles=" + f + " (ignore_errors=no)"), "NoNewPrivileges=" + noNewPrivileges, ""].join("\n"),
+    ),
+    mainPid: opts.mainPid ?? null,
   };
 }
 
@@ -75,6 +93,11 @@ function deps(over: Partial<IsolationOnDeps> = {}): IsolationOnDeps {
     euid: 1001,
     releaseDir,
     readUnit: async () => unitShow(),
+    // What CI's account shows: PATH and the like, no DECKTERM_ name.
+    readManagerEnvironment: async () => ({ ok: true, names: ["HOME", "LANG", "PATH", "XDG_RUNTIME_DIR"] }),
+    serviceNoNewPrivs: () => {
+      throw new Error("the running service's flag must not be read without a main process");
+    },
     brokerCheck: async () => {
       brokerAsked++;
       return goodReport();
@@ -177,17 +200,23 @@ describe("once the owner exists", () => {
     const restartAt = out.indexOf(RESTART_LEAD);
     expect(restartAt).toBeGreaterThan(0);
     expect(out[restartAt + 1]).toBe("  systemctl --user restart deckterm.service");
-    // What the restart ends, oldest first, each with its folder and age; a
-    // control character in a folder name is never printed.
+    // What the restart ends comes BEFORE the restart line, oldest first, each
+    // with its folder and age; a control character in a folder name is never
+    // printed. Then what it does not end.
     const listAt = out.indexOf(terminalsLine(2));
-    expect(listAt).toBeGreaterThan(restartAt);
-    expect(out.slice(listAt + 1, listAt + 3)).toEqual([
+    expect(listAt).toBeGreaterThan(0);
+    expect(listAt).toBeLessThan(restartAt);
+    expect(out.slice(listAt + 1, listAt + 4)).toEqual([
       openTerminalLine("~", "1 hour ago"),
       openTerminalLine("~/work?[2Jx", "5 minutes ago"),
+      DETACHED_PROGRAMS_LINE,
     ]);
+    expect(listAt + 4).toBe(restartAt);
     expect(terminalsLine(2)).toBe(
-      "The restart ends the 2 terminals open now, with every program running in them: they were opened under the service account, and DeckTerm does not keep such a terminal with isolation on. Finish or save what runs there first:",
+      "The restart ends the 2 terminals open now and the programs running in them: they were opened under the service account, and DeckTerm does not keep such a terminal with isolation on. Finish or save what runs there first:",
     );
+    expect(DETACHED_PROGRAMS_LINE).toContain("(nohup, setsid) keeps running under the service account");
+    expect(DETACHED_PROGRAMS_LINE).toContain("named in DeckTerm's journal");
     expect(out.join("\n")).not.toContain("type exit");
     expect(out.at(-1)).toBe(NEXT_LINE);
     expect(NEXT_LINE).toContain("section 7");
@@ -225,12 +254,32 @@ describe("once the owner exists", () => {
     expect(out[listAt + 1]).toBe(openTerminalLine("~/p0", "3 days ago"));
     expect(out.slice(listAt + 1, listAt + 12).filter((line) => line.startsWith("  - ~/p"))).toHaveLength(10);
     expect(out[listAt + 11]).toBe("  - and 2 more");
-    expect(out[listAt + 12]).toBe(NEXT_LINE);
+    expect(out[listAt + 12]).toBe(DETACHED_PROGRAMS_LINE);
+    expect(out[listAt + 13]).toBe(RESTART_LEAD);
   });
 
   test("with no terminal open the restart ends none", async () => {
     expect(await runIsolationOn([], deps())).toBe(0);
     expect(out).toContain(terminalsLine(0));
+    expect(out).not.toContain(DETACHED_PROGRAMS_LINE);
+    expect(out.indexOf(terminalsLine(0))).toBeLessThan(out.indexOf(RESTART_LEAD));
+  });
+
+  test("only terminals that are not brokered are counted: the restart ends those and keeps a brokered one", async () => {
+    withDb((db) => {
+      recordTerminalSession(db, { id: "t-legacy", cwd: join(home, "legacy"), status: "active", execKind: "legacy", now: new Date(NOW.getTime() - 60_000 * 3) });
+      recordTerminalSession(db, { id: "t-brokered", cwd: join(home, "brokered"), status: "active", execKind: "brokered", osUid: 2001, now: new Date(NOW.getTime() - 60_000 * 2) });
+      // Brokered without a uid: start-up ends it too (isolation-adoption.ts, A1).
+      recordTerminalSession(db, { id: "t-brokered-nouid", cwd: join(home, "nouid"), status: "active", execKind: "brokered", osUid: null, now: new Date(NOW.getTime() - 60_000) });
+    });
+    expect(await runIsolationOn([], deps({ now: () => NOW }))).toBe(0);
+    const listAt = out.indexOf(terminalsLine(2));
+    expect(listAt).toBeGreaterThan(0);
+    expect(out.slice(listAt + 1, listAt + 3)).toEqual([
+      openTerminalLine("~/legacy", "3 minutes ago"),
+      openTerminalLine("~/nouid", "1 minute ago"),
+    ]);
+    expect(out.join("\n")).not.toContain("~/brokered");
   });
 
   test("every refusal at once: no-new-privileges on the unit, an unreviewed admin and a missing root helper; the helper is then not asked", async () => {
@@ -279,10 +328,27 @@ describe("once the owner exists", () => {
     expect(brokerAsked).toBe(0);
   });
 
-  test("DECKTERM_LEGACY_NO_BOOTSTRAP in effect is a refusal (the gate's legacy_bypass_conflict)", async () => {
-    writeFileSync(settingsFile, fileBytes() + "DECKTERM_LEGACY_NO_BOOTSTRAP=1\nDECKTERM_RUNTIME_ENV=development\n");
+  test("DECKTERM_LEGACY_NO_BOOTSTRAP=1 in the settings is a refusal whatever the runtime variables say, once", async () => {
+    // Without DECKTERM_RUNTIME_ENV=development it takes no effect here, but
+    // the variables that let it take effect can come from outside the files
+    // this command reads.
+    const before = fileBytes() + "DECKTERM_LEGACY_NO_BOOTSTRAP=1\n";
+    writeFileSync(settingsFile, before);
     expect(await runIsolationOn([], deps())).toBe(1);
-    expect(err.join("\n")).toContain("DECKTERM_LEGACY_NO_BOOTSTRAP=1 is in effect");
+    expect(err.slice(1)).toEqual(["  - " + legacyBypassRefusal("~/apps/deckterm/shared/.env")]);
+    expect(err.join("\n")).not.toContain("is in effect");
+    expect(legacyBypassRefusal("x")).toContain("a production server ignores");
+    expect(fileBytes()).toBe(before);
+    // In development too, the one line (not the gate's second one).
+    err = [];
+    writeFileSync(settingsFile, before + "DECKTERM_RUNTIME_ENV=development\n");
+    expect(await runIsolationOn([], deps())).toBe(1);
+    expect(err.slice(1)).toEqual(["  - " + legacyBypassRefusal("~/apps/deckterm/shared/.env")]);
+    // Set in the unit's Environment=: the refusal names the unit.
+    err = [];
+    writeFileSync(settingsFile, before.replace("DECKTERM_LEGACY_NO_BOOTSTRAP=1\n", ""));
+    expect(await runIsolationOn([], deps({ readUnit: async () => unitShow("no", "PATH=/usr/bin:/bin DECKTERM_LEGACY_NO_BOOTSTRAP=1") }))).toBe(1);
+    expect(err.slice(1)).toEqual(["  - " + legacyBypassRefusal("the Environment= of unit deckterm.service")]);
   });
 
   test("a unit systemd cannot show is a refusal", async () => {
@@ -296,6 +362,121 @@ describe("once the owner exists", () => {
     expect(await runIsolationOn([], deps())).toBe(1);
     expect(err[1]).toContain("could not read its settings file");
     expect(brokerAsked).toBe(0);
+  });
+});
+
+describe("what the command cannot see refuses, stricter than start-up (round 3)", () => {
+  beforeEach(() => addUser("user_owner", "owner"));
+
+  test("the running service with the no-new-privileges flag refuses, saying where it was read, though the unit says no", async () => {
+    const before = fileBytes();
+    const asked: number[] = [];
+    const code = await runIsolationOn(
+      [],
+      deps({
+        readUnit: async () => unitShow("no", "PATH=/usr/bin:/bin", { mainPid: 4242 }),
+        serviceNoNewPrivs: (pid) => (asked.push(pid), "set"),
+      }),
+    );
+    expect(code).toBe(1);
+    expect(asked).toEqual([4242]);
+    expect(err.slice(1)).toEqual(["  - " + runningNoNewPrivsRefusal(4242)]);
+    expect(runningNoNewPrivsRefusal(4242)).toContain("Read in /proc/4242/status: the running service has the flag, and a restart inherits it from this account's systemd.");
+    expect(fileBytes()).toBe(before);
+  });
+
+  test("the running service without the flag is named in what was checked; a stopped or unreadable one refuses nothing and is not named", async () => {
+    expect(await runIsolationOn([], deps({ readUnit: async () => unitShow("no", "PATH=/usr/bin:/bin", { mainPid: 4242 }), serviceNoNewPrivs: () => "not_set" }))).toBe(0);
+    expect(out[1]).toContain("the unit does not set NoNewPrivileges and the running service does not have the no-new-privileges flag,");
+    // Not running (MainPID=0): nothing is read (the default stand-in throws).
+    writeFileSync(settingsFile, fileBytes().replace("DECKTERM_OS_ISOLATION=1\n", ""));
+    out = [];
+    expect(await runIsolationOn([], deps({ readUnit: async () => unitShow("no", "PATH=/usr/bin:/bin", { mainPid: 0 }) }))).toBe(0);
+    expect(out[1]).toContain("the unit does not set NoNewPrivileges,");
+    expect(out[1]).not.toContain("running service");
+    // Its status file cannot be read.
+    writeFileSync(settingsFile, fileBytes().replace("DECKTERM_OS_ISOLATION=1\n", ""));
+    out = [];
+    expect(await runIsolationOn([], deps({ readUnit: async () => unitShow("no", "PATH=/usr/bin:/bin", { mainPid: 4242 }), serviceNoNewPrivs: () => "unknown" }))).toBe(0);
+    expect(out[1]).not.toContain("running service");
+  });
+
+  test("an EnvironmentFile= that is not the settings file refuses and is named; a link to the settings file does not", async () => {
+    const other = join(home, "other.env");
+    writeFileSync(other, "DECKTERM_PUBLISH_MODE=local\n");
+    const before = fileBytes();
+    expect(await runIsolationOn([], deps({ readUnit: async () => unitShow("no", "PATH=/usr/bin:/bin", { environmentFiles: [settingsFile, other] }) }))).toBe(1);
+    expect(err.slice(1)).toEqual(["  - " + otherEnvironmentFileRefusal("~/other.env", "deckterm.service", "~/apps/deckterm/shared/.env")]);
+    expect(err[1]).toContain("cannot know the settings DeckTerm starts with");
+    expect(err[1]).toContain("section 7");
+    expect(fileBytes()).toBe(before);
+    err = [];
+    const link = join(home, "settings-link.env");
+    symlinkSync(settingsFile, link);
+    expect(await runIsolationOn([], deps({ readUnit: async () => unitShow("no", "PATH=/usr/bin:/bin", { environmentFiles: [link] }) }))).toBe(0);
+    expect(err).toEqual([]);
+  });
+
+  test("a DECKTERM_ variable of the account's systemd environment that neither the unit nor the settings file sets refuses and is named", async () => {
+    const before = fileBytes();
+    const names = ["PATH", "DECKTERM_SECRET_THING", "DECKTERM_PUBLISH_MODE", "DECKTERM_FROM_UNIT"];
+    const code = await runIsolationOn(
+      [],
+      deps({
+        readManagerEnvironment: async () => ({ ok: true, names }),
+        readUnit: async () => unitShow("no", "PATH=/usr/bin:/bin DECKTERM_FROM_UNIT=1"),
+      }),
+    );
+    expect(code).toBe(1);
+    expect(err.slice(1)).toEqual(["  - " + managerVariableRefusal("DECKTERM_SECRET_THING", "~/apps/deckterm/shared/.env")]);
+    expect(err[1]).toContain("systemctl --user unset-environment DECKTERM_SECRET_THING");
+    expect(fileBytes()).toBe(before);
+  });
+
+  test("an account systemd environment that cannot be read refuses", async () => {
+    expect(await runIsolationOn([], deps({ readManagerEnvironment: async () => ({ ok: false }) }))).toBe(1);
+    expect(err.slice(1)).toEqual(["  - " + MANAGER_ENVIRONMENT_UNREADABLE]);
+  });
+
+  test("the names are read, never a value: a line without a name makes the answer unreadable", () => {
+    expect(managerEnvironmentNames("PATH=/usr/bin\nDECKTERM_X=a=b c\nLANG=C.UTF-8\n")).toEqual({ ok: true, names: ["PATH", "DECKTERM_X", "LANG"] });
+    expect(managerEnvironmentNames("PATH=/usr/bin\n continued\n")).toEqual({ ok: false });
+    expect(managerEnvironmentNames("=x\n")).toEqual({ ok: false });
+    expect(managerEnvironmentNames("")).toEqual({ ok: true, names: [] });
+  });
+
+  test("a DECKTERM_STATE_DIR that is not an absolute path refuses, and nothing is resolved against the folder the command runs in", async () => {
+    writeFileSync(settingsFile, fileBytes().replace("DECKTERM_STATE_DIR=" + stateDir, "DECKTERM_STATE_DIR=state"));
+    const before = fileBytes();
+    expect(await runIsolationOn([], deps())).toBe(1);
+    expect(err.slice(1)).toEqual(["  - " + relativeStateDirRefusal("~/apps/deckterm/shared/.env")]);
+    expect(fileBytes()).toBe(before);
+  });
+
+  test("a settings file that changes while it is checked is not written: exit 1, and the file is exactly what the other writer left", async () => {
+    const other = fileBytes().replace("PORT=4173", "PORT=4180") + "# written by another writer\n";
+    const code = await runIsolationOn(
+      [],
+      deps({
+        brokerCheck: async () => {
+          // The root helper is asked inside the checks; meanwhile another
+          // writer (the Setup page of the running server) changes the file.
+          writeFileSync(settingsFile, other);
+          return goodReport();
+        },
+      }),
+    );
+    expect(code).toBe(1);
+    expect(err).toEqual([REFUSED_LEAD, "  - " + SETTINGS_CHANGED_REFUSAL]);
+    expect(out).toEqual([]);
+    expect(fileBytes()).toBe(other);
+  });
+
+  test("DECKTERM_OS_ISOLATION=1 in the unit's Environment=: Nothing to do names the unit, not the settings file", async () => {
+    const before = fileBytes();
+    expect(await runIsolationOn([], deps({ readUnit: async () => unitShow("no", "PATH=/usr/bin:/bin DECKTERM_OS_ISOLATION=1") }))).toBe(0);
+    expect(out).toEqual([nothingToDoLine("the Environment= of unit deckterm.service")]);
+    expect(fileBytes()).toBe(before);
   });
 });
 
@@ -356,5 +537,29 @@ describe("where and how it runs", () => {
     const run = Bun.spawnSync(["bash", join(import.meta.dir, "isolation-on.sh")], { env: { PATH: "/usr/bin:/bin", HOME: home, LANG: "C.UTF-8" } });
     expect(run.exitCode).toBe(1);
     expect(run.stderr.toString()).toContain("Bun is not installed in ~/.bun");
+  });
+
+  test("the wrapper starts Bun from the release's folder: a bunfig.toml in the caller's folder is not read", () => {
+    // The service's Bun, as the installer leaves it: ~/.bun/bin/bun.
+    mkdirSync(join(home, ".bun", "bin"), { recursive: true });
+    symlinkSync(process.execPath, join(home, ".bun", "bin", "bun"));
+    // The folder the command is started from holds a bunfig.toml whose
+    // preload entry would write a marker file.
+    const caller = mkdtempSync(join(tmpdir(), "dk-iso-caller-"));
+    try {
+      const marker = join(caller, "preloaded");
+      writeFileSync(join(caller, "preload.ts"), `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "ran");\n`);
+      writeFileSync(join(caller, "bunfig.toml"), 'preload = ["./preload.ts"]\n');
+      const run = Bun.spawnSync(["bash", join(import.meta.dir, "isolation-on.sh"), "--help"], {
+        cwd: caller,
+        env: { PATH: "/usr/bin:/bin", HOME: home, LANG: "C.UTF-8" },
+      });
+      expect(run.stderr.toString()).toBe("");
+      expect(run.exitCode).toBe(0);
+      expect(run.stdout.toString()).toContain(USAGE.split("\n")[0]!);
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      rmSync(caller, { recursive: true, force: true });
+    }
   });
 });

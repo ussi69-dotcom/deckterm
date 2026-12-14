@@ -39,9 +39,12 @@ Fixed in the server (round 2, section 2.2): a start with isolation on now ends t
 terminals' sessions too.
 
 **The settings file's lock covers one process** (`underSettingsWriteLock` is a promise chain
-inside the server); the command writes through the same functions, but a Setup write in the
-same milliseconds could still lose one of the two changes. A lock both can take is a lead
-(section 5).
+inside the server); the command writes through the same functions. Since round 3 the command
+no longer writes on stale checks: its write is refused when the file's text at write time is
+not the text its checks read ("The settings file changed while it was being checked; nothing
+was written. Run this command again."). The page's side is still open: a Setup write that
+lands right after the command's own write is not ordered against it. A lock both can take is
+a lead (section 5).
 
 ## 2. What changed, and the decisions
 
@@ -51,10 +54,13 @@ same milliseconds could still lose one of the two changes. A lock both can take 
 bash ~/apps/deckterm/current/scripts/isolation-on.sh
 ```
 
-Run as the service account, after the first owner exists. The wrapper refuses root, runs the
-Bun the unit starts (`~/.bun/bin/bun --no-env-file --no-install`) and parses nothing; the
-program reads `install.json` through `scripts/install-record.ts`'s reader and refuses unless it
-runs from the release `current` names.
+Run as the service account, after the first owner exists. The wrapper refuses root, changes
+into the release's folder and runs the Bun the unit starts (`~/.bun/bin/bun --no-env-file
+--no-install`) and parses nothing; the program reads `install.json` through
+`scripts/install-record.ts`'s reader and refuses unless it runs from the release `current`
+names. The change of folder (round 3): Bun reads a `bunfig.toml` from the folder it is
+started in and runs its `preload` entries before the script, also with those two flags;
+started from the release's folder it does not.
 
 - **Why this form.** It is the form of `upgrade.sh` (one line from the running release, a
   shell wrapper over a Bun program, like `doctor.sh` and `install.sh`). Dropped: the form of
@@ -69,14 +75,28 @@ runs from the release `current` names.
 |---|---|---|
 | The unit can be read (`systemctl --user show`), its `Environment=` exactly | `parseUnitShow` | The settings the next start gets |
 | No-new-privileges on the unit, and every other start-up configuration error, on the settings after the change | `validateStartupConfig` with `unitNoNewPrivileges` | Refuses (`StartupConfigError`) |
+| No-new-privileges of the running service (round 3): the unit's `MainPID`, then `NoNewPrivs:` in `/proc/<pid>/status`; a service that does not run, or a file that cannot be read, refuses nothing | `readProcessNoNewPrivs` | Start-up reads its own flag, which a restart inherits from the account's systemd |
 | The start-up gate: owner, unreviewed admins, unreviewed wildcard grants, legacy bypass | `evaluateMultiuserGate` (new, shared with start-up) | Refuses (`multiuser.gate` deny) |
 | The root helper as data: installed, serving this account, the running release's copy (a newer kept release's copy still serves) | `readRootHelper` | Starts with a warning when files differ |
 | The root helper asked as start-up asks it, and its protocol | `brokerCheckDetailed`, `decideBrokerCompatibility`, `REQUIRED_BROKER_PROTOCOL` | Refuses (self-check failed, `broker_too_old`, `broker_too_new`) |
 
-  An older or unknown copy of the root helper refuses although start-up would only warn. This
-  is stricter than start-up on purpose: isolation starts from a known root helper, the running
-  release's copy (or a newer kept release's, which still serves it). The refusal names the
-  root step that installs it.
+  Stricter than start-up on purpose, in one list (each refusal names the one way on):
+  - An older or unknown copy of the root helper refuses although start-up would only warn:
+    isolation starts from a known root helper, the running release's copy (or a newer kept
+    release's, which still serves it). The refusal names the root step that installs it.
+  - The unit lists an `EnvironmentFile=` whose real path is not the settings file: the command
+    cannot know the settings DeckTerm starts with. Move those settings into the settings file,
+    or switch by hand (guide section 7). (Round 3.)
+  - The account's systemd environment (`systemctl --user show-environment`, names only; a
+    value is never read or printed) has a `DECKTERM_` name that neither the unit's
+    `Environment=` nor the settings file sets: `systemctl --user unset-environment <NAME>`, or
+    write it into the settings file. An answer that cannot be read refuses too. (Round 3.)
+  - `DECKTERM_STATE_DIR` is set and not an absolute path: the command never resolves a path
+    against the folder it runs in. (Round 3.)
+  - `DECKTERM_LEGACY_NO_BOOTSTRAP=1` in the settings refuses whatever the runtime variables
+    say (the variables that let it take effect can come from outside the files the command
+    reads). The sentence says it is set, that a production server ignores it, and that it must
+    be removed first. (Round 3; the gate's own legacy line is no longer printed beside it.)
 - **The write** goes through `switchIsolationOnInSettingsFile` in
   `backend/onboarding-doctor.ts`: `readSettingsForWrite`, then the checks above, then
   `settingsWriteRefusal` (now given the unit's no-new-privileges fact), then
@@ -91,39 +111,64 @@ runs from the release `current` names.
   server stopped and takes that lock. The switch is recorded by the server's own
   `multiuser.gate` row at the next start (allow, with the owner as actor, or deny with the
   violations). Dropped: writing a row from beside a running server.
-- **It restarts nothing.** It prints `systemctl --user restart <unit>`, the unit from
-  `install.json`, what that restart does: it ends the terminals open now with the programs in
-  them (section 2.2), listed with their folders and ages (ten at most, then "and N more"), so
-  what runs there is finished or saved first; and the next step: every person's own Unix
-  account, linked in Settings, Users (guide section 7, step 5).
-- **Run again with isolation on**: "Nothing to do", exit status 0, nothing checked or written.
+- **It restarts nothing.** It prints, in this order: what the restart does, then
+  `systemctl --user restart <unit>` (the unit from `install.json`), then the next step. The
+  restart ends the terminals open now that are not brokered (the condition start-up ends a row
+  by: not brokered, or brokered without a uid) and the programs running in them (section 2.2),
+  listed with their folders and ages (ten at most, then "and N more"), so what runs there is
+  finished or saved first. A program that detached itself (`nohup`, `setsid`) keeps running
+  under the service account and is the administrator's to end; a terminal whose session could
+  not be ended is named in the journal. The next step: every person's own Unix account, linked
+  in Settings, Users (guide section 7, step 5).
+- **Run again with isolation on**: "Nothing to do: DECKTERM_OS_ISOLATION=1 is already set in
+  <where>", where is the settings file or the unit's `Environment=`, whichever sets it; exit
+  status 0, nothing checked or written.
 - **Only on.** It takes no argument; switching off stays a hand edit (guide section 7).
 - **Not a Setup button.** A switch whose next start can refuse would leave no page to undo it.
 
 The installer's last line (also after `--guide`) names the command instead of the hand edit.
 
-### 2.2 Terminals opened before isolation end with their sessions (round 2)
+### 2.2 Terminals opened before isolation end with their sessions (rounds 2 and 3)
 
 At a start with isolation on, a row that is not brokered (`isolation_reconcile_legacy_row`: a
 terminal opened before the switch) now has its own session in DeckTerm's shared tmux server
-ended, as the service account, through the call a start-up without isolation uses for a
-session whose row is ended (`killTmuxSessionIfLast`), then the row is ended
-(`backend/services/legacy-shared-session.ts`, `applyIsolationDecisions` in
-`backend/server.ts`). The session name is the one DeckTerm derives from the row's id.
+ended, as the service account, then the row is ended (`backend/services/legacy-shared-session.ts`,
+`applyIsolationDecisions` in `backend/server.ts`). The session name is the one DeckTerm derives
+from the row's id.
 
-- These rows are applied in their own lane beside step 2, as the rows that wait for their own
-  unit's stop are, so they hold back no other row. One stop (and, after a failed one, one
-  liveness question) is bounded by half the start-up deadline.
-- A failed or unanswered stop still ends the row; a session that is not there any more (no
-  tmux server after a reboot) is no warning. Otherwise one log line names the session and
-  says its shell may still run under the service account. The audit row's data has
+- **The order (round 3).** First whether the session is there, by exact name
+  (`has-session -t =<name>`). A session that is gone is `already_gone`: nothing else is asked
+  and nothing is logged. Otherwise one stop by exact name (`kill-session -t =<name>`: a bare
+  target also matches the start of another session's name when the exact one is gone), through
+  the shared backend's bounded call; on success its pipe log is deleted, as `kill()` does
+  (which now asks by exact name too). Each of the two tmux processes has its own limit, a
+  quarter of the start-up deadline, and is killed at it, so the two together stay within half
+  of it; after a limit nothing more is asked about that row.
+- **The lane (round 3)** starts beside step 1, so a revocation in step 1 that waits until the
+  deadline no longer leaves every earlier terminal untouched. Before each stop the lane checks
+  that start-up still waits and that the row is still active; a row it did not reach stays
+  active and is judged again when next opened.
+- **Not through `killTmuxSessionIfLast` (round 3).** That call has no bound and logs "kill-session
+  failed" for a session that is already gone. Its check that no other DeckTerm view uses the
+  session has nothing to find here: with isolation on, a create and a linked view get only a
+  brokered context or a refusal from `resolveExecutionContext`, a restore of such a row goes to
+  `restoreIsolatedSessionNow`, the shared recovery and operator attaches are off, and a linked
+  view keeps its source's kind and session name. The comment above `endLegacySharedSessionOfRow`
+  says so.
+- A failed or unanswered stop still ends the row: one log line names the session and says its
+  shell may still run under the service account. (Leaving such a row active was considered and
+  withdrawn: no route can end an active row without a live handle.) The audit row's data has
   `sharedSession`: `ended`, `already_gone`, `not_ended` or `no_tmux_backend`.
-- With the tmux backend off there is no shared session and nothing is asked.
 - The start-up line counts them: "ended N (M opened before isolation, K of them with their
   tmux session ended)".
 - V6 of the isolation-survives-restart design holds as written: no legacy row is resurrected,
   and a brokered row is never asked about on the shared tmux server (the restart test asserts
-  exactly one stop, of the legacy row's session). Its table row and a dated note say so.
+  the liveness question and one stop, both about the legacy row's session). Its table row and a
+  dated note say so.
+- **Limits.** (1) With the tmux backend off nothing is asked, so a tmux server left by an
+  earlier start with the backend on may still run. (2) A program that detached itself from its
+  terminal (`nohup`, `setsid`) survives the session's end. (3) A stop that fails is one
+  journal line and the audit value; nothing tries it again.
 - Dropped: only telling the administrator (a hand edit of the settings file skips the command,
   and people forget), and the command refusing while terminals are open (it would make the
   switch wait on every person and still leave a hand edit uncovered).
@@ -153,6 +198,24 @@ properties. Dropped: a global default (it would silence every sudo session on th
 An installed server keeps the old rule until the root step runs again. The comparison of the
 installed root helper covers its three programs only, on purpose, and is not widened.
 
+**What it switches off, and how a site keeps the session (round 3).** The root step switches
+sudo's PAM session off for the helper's command only. The `COMMAND=` line of every call stays.
+Whatever else a site put into sudo's session stack (limits, namespaces, auditing modules) does
+not run for helper calls. A site that needs it adds one drop-in that sorts after the root
+step's `/etc/sudoers.d/deckterm-broker`, for example `/etc/sudoers.d/zz-deckterm-site`, mode
+0440, checked with `visudo -cf`:
+
+```
+Defaults!/usr/local/lib/deckterm/deckterm-broker pam_session
+```
+
+The root step never touches that file. Why it wins, from `man sudoers` of sudo 1.9.15p5:
+"sudo will suspend processing of the current file and read each file in /etc/sudoers.d,
+skipping file names that end in '~' or contain a '.' character", and "Files are parsed in
+sorted lexical order"; "Defaults entries are parsed in the following order: global, host,
+user, and runas Defaults first, then command defaults. If there are multiple Defaults
+settings of the same type, the last matching setting is used." CI proves it in U08 (below).
+
 ## 3. Evidence
 
 - New tests, each seen to fail first: `backend/services/multiuser-gate.test.ts` (4),
@@ -175,18 +238,39 @@ installed root helper covers its three programs only, on purpose, and is not wid
   after the restart that shell is gone as root sees it, the terminal is not listed and the
   start-up line counts it. `isolation-e2e` installs the helper
   with the same script, so its per-person limits run under the new rule.
+- Round 3, each seen to fail first: in `backend/services/tmux-pipe-hygiene.test.ts`, the
+  exact stop names `=<name>` and ends only the session of that exact name, and a stop that
+  never answers is killed at its limit; `backend/services/legacy-shared-session.test.ts`
+  rewritten for the order (7); in `backend/foundation-isolation-restart.test.ts`, a session
+  already gone is asked no stop and logs nothing, a row ended meanwhile is not stopped, after
+  the deadline no new stop starts, and with a revocation that never answers the earlier
+  terminal's session is still ended inside the deadline; in `scripts/isolation-on.test.ts`,
+  the wrapper's start folder, the running service's flag, each stricter refusal, the file
+  changed while it was checked, brokered rows not counted, the order of the lines and the
+  Nothing to do source; `backend/env-file.test.ts`, `backend/systemd-unit-show.test.ts`,
+  `backend/no-new-privileges.test.ts`.
+- Round 3 in CI: U08 adds the site drop-in that turns the PAM session back on for the helper
+  (one call: the session lines are back), removes it (also when a check fails; one call: none).
+  U11 accepts the earlier terminal listed as ended (`GET /api/terminals` lists the newest ended
+  rows too) and checks the order of the command's lines; the later steps take "listed as
+  active", not "listed", as proof that a colleague's terminal survived.
 
 ## 4. Limits
 
-- The command reads the unit's `NoNewPrivileges=` setting, as the command-line doctor does;
-  a flag that another sandboxing setting turns on is not in it. Start-up reads the real flag.
+- The command reads the unit's `NoNewPrivileges=` setting, as the command-line doctor does,
+  and the running service's own flag (round 3). With the service stopped, or its status file
+  unreadable, only the unit's setting is read, and the "Checked first" sentence says only that.
 - It does not repeat the company sign-in file checks (`checkOidcAtStartup`): switching
   isolation on does not change them, and the running server passed them.
 
 ## 5. Leads, not built
 
-- The settings file's lock is a promise chain inside one server process; one file lock that
-  the server's lock and the command both take would also order a Setup write beside the
-  command.
+- The settings file's lock is a promise chain inside one server process. The command now
+  refuses to write over a file that changed while it checked (round 3); one file lock that the
+  server's lock and the command both take would also order a Setup write that lands right
+  after the command's.
+- A start with isolation could look through DeckTerm's own shared tmux server for sessions no
+  row names (sessions of an earlier start whose rows are gone). First check what else lives
+  there, such as the task runner's terminals, before anything there is ended.
 - A way to see the session lines' absence on an installed server without a root step (a
   doctor line that reads the drop-in) would widen what the comparison reads; not done.

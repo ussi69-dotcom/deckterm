@@ -301,7 +301,7 @@ per row: one eligibility probe, one `list-sessions -F` as the user, one `verify-
 
 | Situation | Decision | Effect | Audit reason |
 |---|---|---|---|
-| Row not brokered (legacy or null kind) | end | end that row's tmux session in the shared tmux server as the service account (bounded; the row ends whatever the stop did, the audit data says `sharedSession`), then the row (since 14 December 2026; see the note under V6) | `isolation_reconcile_legacy_row` |
+| Row not brokered (legacy or null kind) | end | end that row's tmux session in the shared tmux server as the service account: first whether it is there, then one stop by exact name, each bounded (the row ends whatever the stop did, the audit data says `sharedSession`), then the row (since 14 December 2026; see the note under V6) | `isolation_reconcile_legacy_row` |
 | Brokered, no binding (made before the upgrade) | end | end row; kill that tmux session as the mapped user if A3-A5 hold | `isolation_reconcile_unbound` |
 | User missing or disabled | end all of that user | end rows, stop the scope | `isolation_reconcile_user_disabled` |
 | Mapping missing, suspended, or not equal to the binding | end | end rows; stop the old uid's scope if no active mapping uses that uid | `isolation_reconcile_mapping_changed` |
@@ -605,12 +605,17 @@ repository" from a failure. Search already ran with `LC_ALL=C`.
 **Note on V6, 14 December 2026.** A row that is not brokered was a terminal opened before isolation was switched
 on; its shell runs as the service account in the shared tmux server, which survives the restart
 (`KillMode=process`). Ending only the row left that shell running under the service account, out of DeckTerm's
-sight, until the machine restarted. Start-up now also ends that row's own session there, as the service account,
-through the call a start-up without isolation uses for a session whose row is ended (`killTmuxSessionIfLast`;
-`backend/services/legacy-shared-session.ts`), bounded by half the start-up deadline and beside the other rows.
-V6 holds as written: no legacy row is resurrected, and a brokered row is never probed or attached through the
-shared tmux server; the restart test asserts exactly one stop, of the legacy row's session, and no call about a
-brokered row. Decision record: `docs/plans/2026-12-14-isolation-switch-command.md`.
+sight, until the machine restarted. Start-up now also ends that row's own session there, as the service account
+(`backend/services/legacy-shared-session.ts`): first whether the session is there (`has-session -t =<name>`; a
+session that is gone is asked nothing more and logs nothing), then one stop by exact name (`kill-session -t
+=<name>`), each tmux process with its own limit of a quarter of the start-up deadline and killed at it. The lane
+starts beside step 1, and before each stop it checks that start-up still waits and that the row is still active.
+Limits: with the tmux backend off nothing is asked, so a tmux server of an earlier start may still run; a program
+that detached itself from its terminal survives the session's end; a stop that fails is one journal line and the
+audit value, and nothing tries it again. V6 holds as written: no legacy row is resurrected, and a brokered row is
+never probed or attached through the shared tmux server; the restart test asserts the liveness question and one
+stop, both about the legacy row's session, and no call about a brokered row. Decision record:
+`docs/plans/2026-12-14-isolation-switch-command.md`, section 2.2.
 
 ## 7. Testing in CI where root exists
 

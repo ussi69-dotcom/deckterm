@@ -6,6 +6,7 @@ import {
   NO_NEW_PRIVILEGES_NOTE,
   parseNoNewPrivs,
   readNoNewPrivs,
+  readProcessNoNewPrivs,
   unitNoNewPrivileges,
 } from "./no-new-privileges";
 import { noNewPrivilegesDoctorCheck } from "./onboarding-doctor";
@@ -68,5 +69,17 @@ describe("the Setup panel's check (noNewPrivilegesDoctorCheck)", () => {
       expect(noNewPrivilegesDoctorCheck(isolation, "not_set")).toBeNull();
       expect(noNewPrivilegesDoctorCheck(isolation, "unknown")).toBeNull();
     }
+  });
+});
+
+describe("readProcessNoNewPrivs (the isolation switch reads the running service's flag)", () => {
+  test("no main process (0, absent) is unknown and reads nothing", () => {
+    expect(readProcessNoNewPrivs(0)).toBe("unknown");
+    expect(readProcessNoNewPrivs(null)).toBe("unknown");
+    expect(readProcessNoNewPrivs(-1)).toBe("unknown");
+  });
+
+  test("a running process's own flag, as its status file says", () => {
+    expect(readProcessNoNewPrivs(process.pid)).toBe(readNoNewPrivs("/proc/self/status"));
   });
 });

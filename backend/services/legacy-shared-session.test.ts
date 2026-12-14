@@ -7,15 +7,17 @@ function deps(over: Partial<LegacySharedSessionDeps> = {}) {
   const calls: string[] = [];
   const d: LegacySharedSessionDeps = {
     tmuxBackendOn: true,
-    kill: async (name) => {
-      calls.push("kill:" + name);
-      return true;
+    liveness: async (name, ms) => {
+      calls.push(`liveness:${name}:${ms}`);
+      return { liveness: "alive", timedOut: false };
     },
-    liveness: async (name) => {
-      calls.push("liveness:" + name);
-      return "alive";
+    stop: async (name, ms) => {
+      calls.push(`stop:${name}:${ms}`);
+      return "ended";
     },
-    timeoutMs: 1000,
+    mayStop: () => true,
+    livenessTimeoutMs: 300,
+    stopTimeoutMs: 400,
     ...over,
   };
   return { d, calls };
@@ -28,39 +30,69 @@ describe("endLegacySharedSession", () => {
     expect(calls).toEqual([]);
   });
 
-  test("a stop that works: one stop of that session, nothing else", async () => {
+  test("a session that is there: liveness first, then one stop, each with its own limit", async () => {
     const { d, calls } = deps();
     expect(await endLegacySharedSession("dk_t1", d)).toBe("ended");
-    expect(calls).toEqual(["kill:dk_t1"]);
+    expect(calls).toEqual(["liveness:dk_t1:300", "stop:dk_t1:400"]);
   });
 
-  test("a failed stop of a session that is not there: already gone, nothing runs", async () => {
-    const calls: string[] = [];
-    const { d } = deps({
-      kill: async (name) => (calls.push("kill:" + name), false),
-      liveness: async (name) => (calls.push("liveness:" + name), "missing"),
+  test("a session that is already gone is asked no stop", async () => {
+    const { d, calls } = deps({
+      liveness: async (name, ms) => {
+        calls.push(`liveness:${name}:${ms}`);
+        return { liveness: "missing", timedOut: false };
+      },
     });
     expect(await endLegacySharedSession("dk_t1", d)).toBe("already_gone");
-    expect(calls).toEqual(["kill:dk_t1", "liveness:dk_t1"]);
+    expect(calls).toEqual(["liveness:dk_t1:300"]);
   });
 
-  test("a failed stop of a session that is there, or cannot be told: not ended", async () => {
-    for (const answer of ["alive", "unknown"] as const) {
-      const { d } = deps({ kill: async () => false, liveness: async () => answer });
+  test("a liveness question that ran into its limit: nothing more is asked, not ended", async () => {
+    const { d, calls } = deps({
+      liveness: async (name, ms) => {
+        calls.push(`liveness:${name}:${ms}`);
+        return { liveness: "unknown", timedOut: true };
+      },
+    });
+    expect(await endLegacySharedSession("dk_t1", d)).toBe("not_ended");
+    expect(calls).toEqual(["liveness:dk_t1:300"]);
+  });
+
+  test("a session that cannot be told is still stopped once", async () => {
+    const { d, calls } = deps({
+      liveness: async (name, ms) => {
+        calls.push(`liveness:${name}:${ms}`);
+        return { liveness: "unknown", timedOut: false };
+      },
+    });
+    expect(await endLegacySharedSession("dk_t1", d)).toBe("ended");
+    expect(calls).toEqual(["liveness:dk_t1:300", "stop:dk_t1:400"]);
+  });
+
+  test("a stop that fails, does not answer in time or throws: not ended", async () => {
+    for (const answer of ["failed", "no_answer"] as const) {
+      const { d } = deps({ stop: async () => answer });
       expect(await endLegacySharedSession("dk_t1", d)).toBe("not_ended");
     }
     const { d } = deps({
-      kill: async () => {
-        throw new Error("tmux refused");
+      stop: async () => {
+        throw new Error("tmux could not start");
       },
     });
     expect(await endLegacySharedSession("dk_t1", d)).toBe("not_ended");
   });
 
-  test("a stop that never answers: not ended, within the bound", async () => {
-    const { d } = deps({ kill: () => new Promise<boolean>(() => {}), timeoutMs: 50 });
-    const started = Date.now();
-    expect(await endLegacySharedSession("dk_t1", d)).toBe("not_ended");
-    expect(Date.now() - started).toBeLessThan(1000);
+  test("no stop starts when mayStop says no after the liveness answer", async () => {
+    let wanted = true;
+    const { d, calls } = deps({
+      liveness: async (name, ms) => {
+        calls.push(`liveness:${name}:${ms}`);
+        wanted = false;
+        return { liveness: "alive", timedOut: false };
+      },
+      mayStop: () => wanted,
+    });
+    expect(await endLegacySharedSession("dk_t1", d)).toBe("not_reached");
+    expect(calls).toEqual(["liveness:dk_t1:300"]);
   });
 });

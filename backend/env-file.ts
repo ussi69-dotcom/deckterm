@@ -345,6 +345,15 @@ export function ownershipChange(
   return { uid: original.uid, gid: original.gid };
 }
 
+/** The settings file is not the text a caller's checks read: another writer
+ *  changed it meanwhile, and nothing was written. */
+export class EnvFileChangedError extends Error {
+  constructor() {
+    super("the settings file changed while it was being checked; nothing was written");
+    this.name = "EnvFileChangedError";
+  }
+}
+
 /**
  * Applies updateEnvContent to a file and replaces it atomically: a new file
  * in the same folder, then a rename.
@@ -360,6 +369,10 @@ export async function writeEnvFileUpdates(
   io: {
     /** For tests: how the new file gets the original's owner and group. */
     chown?: (handle: FileHandle, uid: number, gid: number) => Promise<void>;
+    /** The text the caller's checks read (null: there was no file). When
+     *  given, a file whose text is not that any more is not written
+     *  (EnvFileChangedError). */
+    expectedText?: string | null;
   } = {},
 ): Promise<void> {
   let target = path;
@@ -387,6 +400,9 @@ export async function writeEnvFileUpdates(
     const info = await stat(target);
     mode = info.mode & 0o777;
     original = { uid: info.uid, gid: info.gid };
+  }
+  if (io.expectedText !== undefined && (link ? content : null) !== io.expectedText) {
+    throw new EnvFileChangedError();
   }
   const next = updateEnvContent(content, updates);
   const temp = join(

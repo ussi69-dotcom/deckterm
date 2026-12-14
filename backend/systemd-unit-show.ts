@@ -37,6 +37,20 @@ export function checkedUnitName(name: string): string | null {
 /** The properties the doctor asks for, in the order it asks. */
 export const UNIT_SHOW_PROPERTIES = ["LoadState", "Environment", "EnvironmentFiles", "NoNewPrivileges"] as const;
 
+/** The isolation switch (scripts/isolation-on.ts) asks for the service's
+ *  main process too, to read its no-new-privileges flag. parseUnitShow
+ *  ignores the extra line, so the doctor's reading stays as it is. */
+export const UNIT_SHOW_PROPERTIES_WITH_MAIN_PID = [...UNIT_SHOW_PROPERTIES, "MainPID"] as const;
+
+/** The MainPID= line of the same answer: the pid, 0 when the service is not
+ *  running, null when the line is absent or not a number. */
+export function unitMainPid(output: string): number | null {
+  const match = /^MainPID=(\d{1,10})$/m.exec(String(output || ""));
+  if (!match) return null;
+  const pid = Number(match[1]);
+  return Number.isSafeInteger(pid) ? pid : null;
+}
+
 /** systemd's own rule for a variable name (VALID_BASH_ENV_NAME_CHARS). */
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 

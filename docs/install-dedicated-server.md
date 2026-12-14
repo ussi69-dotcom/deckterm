@@ -776,10 +776,18 @@ which features are unavailable under it, and what survives a restart:
    `deckterm-users`. The `sudo` rule (`/etc/sudoers.d/deckterm-broker`) keeps
    sudo's own journal line for every call of the root helper (`COMMAND=...`, who
    ran what as root) and leaves out the two PAM session lines per call
-   (`pam_unix(sudo:session)`), for the root helper alone (`!pam_session`). A server
-   whose root step ran with an earlier release keeps its older rule, with the
-   session lines, until the root step runs again; the comparison of the installed
-   root helper covers its three programs only and does not report the rule.
+   (`pam_unix(sudo:session)`), for the root helper alone (`!pam_session`). So
+   sudo's PAM session is off for the helper's command only: whatever else your
+   site put into sudo's session stack (limits, namespaces, auditing modules) does
+   not run for the helper's calls. A site that needs it adds one file of its own
+   that sorts after the root step's (sudo reads `/etc/sudoers.d` in sorted order,
+   and the last matching `Defaults` entry wins), for example
+   `/etc/sudoers.d/zz-deckterm-site`, mode 0440, checked with `visudo -cf`:
+   `Defaults!/usr/local/lib/deckterm/deckterm-broker pam_session`. The root step
+   never touches that file. A server whose root step ran with an earlier release
+   keeps its older rule, with the session lines, until the root step runs again;
+   the comparison of the installed root helper covers its three programs only and
+   does not report the rule.
 2. Because root will run programs from the release, this root step must run from
    a copy of the release that only root can write: the script, the
    `scripts/broker` folder and everything in it, and every folder above them must
@@ -826,23 +834,33 @@ which features are unavailable under it, and what survives a restart:
 
    It first runs the checks DeckTerm runs when it starts with isolation on, with
    DeckTerm's own code: someone owns the server and no admin or grant waits for
-   review (Settings → Users), the unit does not set `NoNewPrivileges=true` (the
-   root helper is reached through `sudo`), DeckTerm's start-up check accepts the
-   settings, and the root helper is installed for this account, is the running
-   release's copy and answers in the protocol version this release needs. When a
-   check fails it says what is wrong and the one way on, writes nothing and exits
-   with status 1. Otherwise it adds `DECKTERM_OS_ISOLATION=1` to
-   `~/apps/deckterm/shared/.env` (the file keeps its mode) and prints the restart,
+   review (Settings → Users), neither the unit nor the running service has
+   no-new-privileges (`NoNewPrivileges=true`; the root helper is reached through
+   `sudo`), DeckTerm's start-up check accepts the settings, and the root helper is
+   installed for this account, is the running release's copy and answers in the
+   protocol version this release needs. Because it cannot see every setting
+   DeckTerm starts with, it also refuses a unit that reads another settings file
+   (`EnvironmentFile=`), a `DECKTERM_` variable in this account's systemd
+   environment that neither the unit nor the settings file sets, a
+   `DECKTERM_STATE_DIR` that is not a full path, and
+   `DECKTERM_LEGACY_NO_BOOTSTRAP=1`. When a check fails it says what is wrong and
+   the one way on, writes nothing and exits with status 1; the same when the
+   settings file changed while it was checked. Otherwise it adds
+   `DECKTERM_OS_ISOLATION=1` to `~/apps/deckterm/shared/.env` (the file keeps its
+   mode) and prints what the restart does, then the restart,
    `systemctl --user restart deckterm.service`; it restarts nothing itself. Run
    again with isolation on, it says "Nothing to do".
 
-   The restart ends every terminal that is open in DeckTerm, together with the
-   programs running in it: those terminals were opened under the service account,
-   and DeckTerm does not keep such a terminal with isolation on (at its first start
-   with isolation on it ends their tmux sessions too). The command lists them, each
-   with its folder and how long ago it was opened (ten at most, then how many
-   more); finish or save what runs there before the restart. After it, every
-   person opens new terminals, which run under their own Unix account.
+   The restart ends every terminal that is open in DeckTerm under the service
+   account, together with the programs running in it: DeckTerm does not keep such
+   a terminal with isolation on (at its first start with isolation on it ends their
+   tmux sessions too). The command lists them, each with its folder and how long
+   ago it was opened (ten at most, then how many more); finish or save what runs
+   there before the restart. A program that detached itself from its terminal
+   (`nohup`, `setsid`) keeps running under the service account; ending it is
+   yours. A terminal whose session could not be ended is named in DeckTerm's
+   journal. After the restart, every person opens new terminals, which run under
+   their own Unix account.
 
    Switching isolation off is a hand edit: take the line `DECKTERM_OS_ISOLATION=1`
    out of `~/apps/deckterm/shared/.env` and restart DeckTerm.

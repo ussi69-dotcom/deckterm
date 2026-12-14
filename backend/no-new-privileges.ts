@@ -35,6 +35,14 @@ export function readNoNewPrivs(statusPath = "/proc/self/status"): NoNewPrivsFact
   }
 }
 
+/** A running process's flag by its pid (the service's MainPID); "unknown"
+ *  for no pid (0: the service is not running) or a status file that cannot
+ *  be read. */
+export function readProcessNoNewPrivs(pid: number | null | undefined): NoNewPrivsFact {
+  if (!Number.isInteger(pid) || (pid as number) <= 0) return "unknown";
+  return readNoNewPrivs(`/proc/${pid}/status`);
+}
+
 /** A unit's NoNewPrivileges= property as `systemctl show` prints it. It is
  *  the unit's own setting: a flag another sandboxing setting turns on is not
  *  in it (the Setup panel, which reads the real flag, sees that too). */
@@ -50,6 +58,14 @@ export const NO_NEW_PRIVILEGES_ISOLATION = {
   problem:
     "Per-user isolation (DECKTERM_OS_ISOLATION=1) needs sudo to reach its root helper, the launch broker, but this service runs with no-new-privileges, so sudo cannot work for it or for anything it starts.",
   fix: "Remove NoNewPrivileges=yes (or =true) from the unit and its drop-in files (systemctl --user cat <unit> shows them all), run systemctl --user daemon-reload and start again; or run without isolation (remove DECKTERM_OS_ISOLATION=1).",
+} as const;
+
+/** The isolation switch (scripts/isolation-on.ts) reads the running
+ *  service's flag too: a systemd user manager can pass the flag on while the
+ *  unit says "no", and a restart then starts the service with it again. */
+export const NO_NEW_PRIVILEGES_RUNNING_SERVICE = {
+  where: "the running service has the flag, and a restart inherits it from this account's systemd",
+  fix: "Remove NoNewPrivileges= where this account's systemd gets it (the unit and its drop-ins, systemctl --user cat <unit>, or the user manager's own unit, user@.service, and its drop-ins), then restart; or leave isolation off.",
 } as const;
 
 /** The doctors' note when isolation is off and the flag is set: it explains
