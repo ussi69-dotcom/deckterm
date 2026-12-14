@@ -16,6 +16,11 @@ The wrapper names its own release's settings file, and the backup reads that one
 data. With a release up to 1.0.0-rc.5, start a hand-run of the backup in the release's folder, as the
 guide shows.
 
+A third part, also after release 1.0.0-rc.5: the two release drivers no longer let Bun read either
+file from the folder they are started in, or from the folder above a copy of a driver. An upgrade is
+run by the driver of the release that is running, so this part holds from the upgrade after the one
+that installs it; until then, start a driver from the release's folder.
+
 ## How it was found
 
 The independent review of the isolation switch command (`docs/plans/2026-12-14-isolation-switch-command.md`)
@@ -39,6 +44,7 @@ What the probe showed:
 | `scripts/backup-state.sh` | the same; Bun also loaded a `.env` from that folder | `--config=/dev/null`, for the same reason; after release 1.0.0-rc.5 also `--no-env-file`, and the wrapper names its release's settings file with `--settings-file`, from which the backup reads `DECKTERM_BACKUP_KEEP` as data (below) |
 | `scripts/isolation-on.sh` (new in this release) | | changes into the release's folder first |
 | `scripts/fresh-install-e2e/run.sh --list` (CI only) | started Bun before its change into the checkout | changes into the checkout first |
+| `scripts/deploy_release.sh`, `scripts/rollback_release.sh` (after release 1.0.0-rc.5) | started the tools they trust in the folder the driver was started in, and the backup and the first install's question about the state folder in the folder above the driver | every trusted tool starts through `run_trusted` (`--no-env-file --config=/dev/null`); the two starts that need the settings keep `--env-file="$shared_env"` and add `--config=/dev/null`; the package install and the trial server stay in the release folder the driver makes |
 | `scripts/upgrade.sh`, `scripts/rollback.sh`, `scripts/root-helper-lines.sh`, `scripts/backup-offhost.sh` | already started every Bun after a change into a release folder (or `/`) | unchanged |
 
 **The backup command and `.env` (after release 1.0.0-rc.5).** Bun also loads a `.env` from the folder
@@ -75,13 +81,14 @@ The service unit starts Bun in the running release (`WorkingDirectory=`). The ba
 
 ## What is left as it is, and why
 
-- **The two release drivers** (`scripts/deploy_release.sh`, `scripts/rollback_release.sh`) still start
-  Bun in the folder they are started in. Their callers start them in a release folder: `upgrade.sh` and
-  `rollback.sh` in the running release, `install.sh` in the release it installs, the deploy workflow in
-  the deploy account's home folder. The documents that show them started by hand
-  (`deploy/README.md`, `docs/operations-guide.md`) now change into the release's folder first. The
-  drivers themselves are the most sensitive scripts of the repository, and the copy that runs in an
-  upgrade is the running release's, so a change there is its own slice.
+- **The package install and the trial server of the release driver** still start in the new release's
+  folder. The driver makes that folder itself (it refuses one that exists) and fills it from the release
+  it deploys, which runs there anyway. `bun install` runs no preload entry, and `--config=/dev/null`
+  would only drop the release's own install settings.
+- **The drivers' change takes effect one upgrade late.** `upgrade.sh`, `rollback.sh` and the deploy
+  workflow run the driver of the release that is running, so the upgrade that installs the changed
+  driver is still run by the old one. The documents that show a driver started by hand
+  (`deploy/README.md`, `docs/operations-guide.md`) keep their change into the release's folder first.
 - Starting one of the TypeScript files with Bun directly goes around the wrappers; the documents name
   only the wrappers.
 
@@ -92,11 +99,18 @@ The service unit starts Bun in the running release (`WorkingDirectory=`). The ba
 1. **A rule over every `scripts/**/*.sh`.** Each line that starts Bun on a script must carry
    `--config=/dev/null` or come after a change into the script's own release folder (a variable
    derived from the script's own path, or `/`), in the same subshell or an enclosing one. The two
-   release drivers are named exceptions with their reasons; an exception that covers nothing fails.
+   release drivers are held to more: no folder worked out from the driver's own path counts, only the
+   release folder the driver makes; every Bun start in them loads no `.env` or names its settings file;
+   and a flag counts only as a shell word after the Bun word, not in a comment or a quoted text.
 2. **One case per changed wrapper.** The wrapper is started from a scratch folder that holds a
    `bunfig.toml` whose preload writes a marker file. The case first shows that the script's own code
    ran, then that the marker is not there. A control case shows that the same planted file does run
    under a plain Bun start.
+3. **The drivers, run whole** (`backend/deploy-release.test.ts`). Each driver (an upgrade, a rollback, a
+   first install) is started from a folder with a planted `bunfig.toml` and `.env`, and a copy of the
+   driver is started with both planted one folder above it, with a stand-in Bun that records every
+   start. The marker never appears, the `.env`'s name reaches no Bun process, and the run ends as a
+   control run from an empty folder does.
 
 `backend/backup-state.test.ts`, "the number of backup sets to keep": each case copies the wrapper, the
 backup tool and the settings-file parser into a scratch release, takes older backup sets and starts
@@ -118,7 +132,6 @@ is one) and named the `.env` of the backup command (above).
 
 ## Leads
 
-- The release drivers start Bun in their own release folder by themselves.
 - The shipped backup timer units set `DECKTERM_BACKUP_KEEP=7` with `Environment=` and read no
   settings file, so a number written in the settings file applies to hand-runs but not to the daily
   backup. Whether the units should leave the number to the settings file is a separate decision.
