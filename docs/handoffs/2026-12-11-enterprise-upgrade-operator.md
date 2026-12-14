@@ -1,7 +1,7 @@
 ---
 status: active
 updated: 2026-12-14
-next: 1.0.0-rc.5 is in production and published (log 14 Dec 20:35 UTC); the click is acked. OWED at 06:00 UTC 15 Dec (the listener's deadline wakes me): (1) the rc.5 milestone to Slack (only 07:00 to 21:00 his time; draft `<scratch>/ms-rc5.txt` if it exists, else write it: what the version brings, production restarted 21:17 his time with his four terminals kept, published and verified, what comes next); (2) read the first unattended runs of the changed backup wrapper: `deckterm-backup.service` (03:37 UTC, production) and `deckterm-backup-dev.service` (04:28 UTC): Result, exit status, journal, the newest set. THEN agent `backupKeep`'s commit `e5a0763` on `fix/backup-keep-as-data` (tree `deckterm_wt/backup-keep`, report `backup-keep-report.md` in the audit folder): read the whole diff; check first what `.env` the tool reads when the release driver runs its own copy (`trusted_backup_tool`; the tool now reads `.env` one folder above itself); its commit names Opus in the trailer: re-commit with the house trailer; ONE Codex review; gate; CI; land on `dev`. Then the leads.
+next: 1.0.0-rc.5 is in production and published (log 14 Dec 20:35 UTC); the click is acked. OWED at 06:00 UTC 15 Dec (the listener's deadline wakes me): (1) the rc.5 milestone to Slack (Slack only 07:00 to 21:00 his time; draft `ms-rc5.txt` and `ms-rc5-title.txt` in the scratchpad; add the night backups' result); (2) read the first unattended runs of the changed backup wrapper: `deckterm-backup.service` (03:37 UTC, production) and `deckterm-backup-dev.service` (04:28 UTC): Result, exit status, journal, the newest set. THEN the two security follow-ups, both with agents since 20:42 UTC (briefs and reports in the audit folder): `backupKeep` round 2 (`acd0bbf2b20c91e08`; branch `fix/backup-keep-as-data`, tree `deckterm_wt/backup-keep`; round 1 is commit `e5a0763`, then my merge of `dev`; brief `_brief-backup-keep-round2.md`: the wrapper names the settings file and a direct start of the tool reads none, an empty value is not set, the documents say the fix comes after rc.5) and `releaseDrivers` (`afff6f3c83bf71101`; branch `fix/release-drivers-start-folder`, tree `deckterm_wt/release-drivers`; brief `_brief-release-drivers.md`: no Bun start of the two release drivers reads a `bunfig.toml` or a `.env` from the start folder). When both report: read both diffs and run their tests; ONE Codex review of both together (text only, whole bodies; week at 53 %), one re-check; I commit (house trailer); integration tree, gate, CI on the tip, land on `dev`, full e2e. Then the leads.
 ---
 
 # Operator state: DeckTerm audit, then installation, multi-user and security for the company server
@@ -45,13 +45,13 @@ Owner, 11 Dec 2026 20:45 UTC; whole below the card.
 Audit folder: `~/.local/state/deckterm-operator/2026-12-11-audit/` (promo in `promo/`).
 
 - Listener: background task `bm0addq0b` (ends 15 Dec 06:00 UTC); restart after every event with `listener.cmd`.
-- No agent runs. `backupKeep` ended 19:31 UTC with a local commit (see `next:`). Owner removes `/home/deploy/.cache/dt-walk-rc3`.
+- Agents `backupKeep` (round 2) and `releaseDrivers` run since 20:42 UTC (see `next:`). Owner removes `/home/deploy/.cache/dt-walk-rc3`.
 - A manual rollback of production needs his word (`q-rollback.txt`).
 - `operator-reload`: HELD until 15 Dec 07:34 UTC (`release --name deckterm-operator` when the milestone is sent and I go quiet).
 
 ## Open owner questions
 
-- None open. `7857b793` (rc.5) is answered `go`, see `next:`. The other server: `wait` (292101fc); read the rulings file before anything touches its Setup.
+- No question is out (`7857b793`, rc.5: answered `go`, acked). No word yet from him: where the Files breadcrumb starts. The other server: `wait` (292101fc); read the rulings file before anything touches its Setup.
 
 ## Queue
 
