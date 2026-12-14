@@ -15,7 +15,7 @@ import { uncoveredTests } from "../check-test-census";
 import { brokerVersionDoctorCheck } from "../../backend/onboarding-doctor";
 import { notInvitedPageHtml } from "../../backend/services/oidc-routes";
 import { CHECKOUT_COPY_SENTENCE, INSTALLED_AFTER_ROOT_STEP, ISOLATION_ON_COMMAND, ISOLATION_ROOT_COPY, ROOT_OWNED_RELEASE_EXAMPLE } from "../install";
-import { NO_OWNER_REFUSAL, REFUSED_LEAD, RESTART_LEAD, nothingToDoLine, switchedOnLine, terminalsLine } from "../isolation-on";
+import { NO_OWNER_REFUSAL, REFUSED_LEAD, RESTART_LEAD, nothingToDoLine, openTerminalLines, switchedOnLine, terminalsLine } from "../isolation-on";
 import { ROOT_HELPER_PROGRAMS } from "../root-helper-check";
 import {
   GUIDE_INPUT_ENDED,
@@ -913,6 +913,7 @@ describe("the company install with per-user isolation", () => {
   const installSource = readFileSync(join(repoRoot, "scripts", "install.ts"), "utf8");
   const rootScript = readFileSync(join(repoRoot, "scripts", "install-root.sh"), "utf8");
   const brokerInstaller = readFileSync(join(repoRoot, "scripts", "broker", "install-broker.sh"), "utf8");
+  const serverSource = readFileSync(join(repoRoot, "backend", "server.ts"), "utf8");
 
   test("its steps U01 to U23 and the closing U99, each named once, inside its own job's 25 minutes", () => {
     const ids = S.ISOLATION_PHASES.map((p) => p.id);
@@ -1033,6 +1034,24 @@ describe("the company install with per-user isolation", () => {
     expect(S.ISOLATION_ON_NOTHING_TO_DO).toBe(nothingToDoLine("~/apps/deckterm/shared/.env"));
     expect(S.ISOLATION_ON_RESTART_LEAD).toBe(RESTART_LEAD);
     expect(S.ISOLATION_ON_NO_TERMINAL).toBe(terminalsLine(0));
+    expect(S.ISOLATION_ON_ONE_TERMINAL).toBe(terminalsLine(1));
+    // The open terminals under the sentence, as the command prints them.
+    const now = new Date("2026-12-14T12:00:00.000Z");
+    const listed = openTerminalLines([{ cwd: "/home/x", createdAt: "2026-12-14T11:58:00.000Z" }], "/home/x", now);
+    expect(S.isolationOnOpenTerminals(listed.join("\n"), S.ISOLATION_ON_ONE_TERMINAL)).toEqual([{ folder: "~", ago: "2 minutes ago" }]);
+    const many = openTerminalLines(
+      Array.from({ length: 11 }, (_, i) => ({ cwd: "/home/x/p" + i, createdAt: "2026-12-14T11:00:00.000Z" })),
+      "/home/x",
+      now,
+    );
+    expect(S.isolationOnOpenTerminals(many.join("\n"), terminalsLine(11))).toHaveLength(10);
+    expect(S.isolationOnOpenTerminals("nothing here", S.ISOLATION_ON_ONE_TERMINAL)).toEqual([]);
+    // The server's start-up line, as backend/server.ts prints it.
+    expect(
+      S.earlierTerminalsEndedLine("Dec 14 deckterm[1]: [reconciliation] isolation: adopted 0, ended 1 (1 opened before isolation, 1 of them with their tmux session ended), left 0 unknown of 1 recorded session(s)"),
+    ).toEqual({ ended: 1, withSession: 1 });
+    expect(S.earlierTerminalsEndedLine("[reconciliation] isolation: adopted 1, ended 0, left 0 unknown of 1 recorded session(s)")).toBeNull();
+    expect(serverSource).toContain("opened before isolation, ${totals.legacySessionsEnded} of them with their tmux session ended)");
     expect(guideFlat).toContain(ISOLATION_ON_COMMAND);
     // The refusal lines and the restart line, read with exact patterns.
     const refused = [REFUSED_LEAD, "  - " + NO_OWNER_REFUSAL, "  - a second reason", "not a refusal line"].join("\n");

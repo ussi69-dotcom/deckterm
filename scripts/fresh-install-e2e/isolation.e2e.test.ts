@@ -111,7 +111,9 @@ import {
   helperSudoJournal,
   ISOLATION_SETTING,
   ISOLATION_ON_NO_OWNER,
-  ISOLATION_ON_NO_TERMINAL,
+  ISOLATION_ON_ONE_TERMINAL,
+  isolationOnOpenTerminals,
+  earlierTerminalsEndedLine,
   ISOLATION_ON_NOTHING_TO_DO,
   ISOLATION_ON_SWITCHED,
   journalMessages,
@@ -909,6 +911,20 @@ step("U11", async () => {
   // user service, printed before the restart that needs them.
   await showUnitFacts();
   await as(["sudo", "-n", ROOT_HELPER, "check"], { label: "as " + SERVICE_ACCOUNT + ": sudo -n " + ROOT_HELPER + " check" });
+  // A terminal the owner opens while isolation is still off: its shell runs
+  // under the service account, in DeckTerm's shared tmux server.
+  const opened = await apiAs(ownerJar, "POST", "/api/terminals", { cwd: me().home, cols: 80, rows: 24 });
+  const openedBody = await jsonOf(opened);
+  check(opened.status === 200 && typeof openedBody.id === "string", "the owner opening a terminal before the switch answered " + opened.status + " " + JSON.stringify(openedBody.reason ?? openedBody.error ?? null));
+  const ownerTerminal = openedBody.id as string;
+  const probe = identityProbe("owner");
+  const answer = await inTerminal(ownerJar, ownerTerminal, probe.command, probe.pattern);
+  const inside = readIdentity(answer.text, "owner");
+  check(inside, "the owner's terminal's answer could not be read");
+  say("the owner's terminal before the switch says: pid " + inside.pid + ", uid " + inside.uid + ", user " + inside.user);
+  check(inside.uid === me().uid, "before the switch the owner's shell says uid " + inside.uid + ", not the service account's " + me().uid);
+  const shellBefore = await processOwner(inside.pid);
+  check(shellBefore?.uid === me().uid, "as root, the owner's shell " + inside.pid + " belongs to " + JSON.stringify(shellBefore?.line ?? null) + ", not the service account");
   // The command the installer's last line names (install guide 7, step 4),
   // as the service account: it checks what start-up checks, writes the one
   // line through the Setup panel's write and prints the restart.
@@ -918,7 +934,9 @@ step("U11", async () => {
   check(switched.code === 0, failed(sw.command + " (the isolation switch)", switched));
   const said = outputLines(switched.out);
   check(said[0] === ISOLATION_ON_SWITCHED, "the isolation switch's first line is " + JSON.stringify(said[0] ?? null) + ", not " + JSON.stringify(ISOLATION_ON_SWITCHED));
-  check(said.includes(ISOLATION_ON_NO_TERMINAL), "the isolation switch did not say that no terminal is open (nobody opened one yet): " + JSON.stringify(ISOLATION_ON_NO_TERMINAL));
+  check(said.includes(ISOLATION_ON_ONE_TERMINAL), "the isolation switch did not say that one terminal is open and what the restart does to it: " + JSON.stringify(ISOLATION_ON_ONE_TERMINAL));
+  const named = isolationOnOpenTerminals(switched.out, ISOLATION_ON_ONE_TERMINAL);
+  check(named.length === 1 && named[0]!.folder === "~", "the isolation switch should name the one open terminal's folder ~ (the service account's home); it named: " + JSON.stringify(named));
   const restartCommand = isolationOnRestart(switched.out);
   const mode = await as(["stat", "-c", "%a", settingsFile], { quiet: true });
   check(mode.out.trim() === "600", "the settings file has mode " + mode.out.trim() + " after the isolation switch, not 600");
@@ -935,6 +953,21 @@ step("U11", async () => {
   check(pidAfter !== pidBefore && pidAfter !== "0", "the service's main process did not change (" + pidBefore + " before, " + pidAfter + " after)");
   // What it said when it started, for the reader of the log.
   show("the service's journal after the restart with isolation (last 25 lines)", await serviceJournal(25));
+  // The owner's earlier terminal ended with its shell: gone as root sees it,
+  // no longer listed, and counted in the start-up line.
+  const goneBy = Date.now() + 15_000;
+  let shellAfter = await processOwner(inside.pid);
+  while (shellAfter && Date.now() < goneBy) {
+    await Bun.sleep(500);
+    shellAfter = await processOwner(inside.pid);
+  }
+  check(shellAfter === null, "after the restart with isolation the owner's earlier shell " + inside.pid + " still runs: " + JSON.stringify(shellAfter?.line ?? null));
+  const listed = await apiAs(ownerJar, "GET", "/api/terminals");
+  const listedBody = (await listed.json().catch(() => [])) as unknown;
+  const listedIds = ((Array.isArray(listedBody) ? listedBody : ((listedBody as { terminals?: unknown[] }).terminals ?? [])) as Array<{ id?: string }>).map((t) => String(t.id));
+  check(listed.status === 200 && !listedIds.includes(ownerTerminal), "after the restart GET /api/terminals as the owner answered " + listed.status + " and lists the earlier terminal: " + listedIds.includes(ownerTerminal));
+  const startupLine = earlierTerminalsEndedLine(await serviceJournal(400));
+  check(startupLine?.ended === 1 && startupLine.withSession === 1, "the service's journal holds no start-up line \"... (1 opened before isolation, 1 of them with their tmux session ended)\"; read: " + JSON.stringify(startupLine));
   const settings = parseEnvFile((await as(["cat", settingsFile], { quiet: true })).out).values;
   check(settings[ISOLATION_SETTING.name] === ISOLATION_SETTING.value, "the settings file has " + ISOLATION_SETTING.name + "=" + JSON.stringify(settings[ISOLATION_SETTING.name] ?? null));
   check(settings.DECKTERM_OIDC_REQUIRED === "1" && settings.DECKTERM_PUBLISH_MODE === "nginx", "the isolation switch changed the company sign-in settings");

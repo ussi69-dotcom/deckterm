@@ -836,12 +836,13 @@ which features are unavailable under it, and what survives a restart:
    `systemctl --user restart deckterm.service`; it restarts nothing itself. Run
    again with isolation on, it says "Nothing to do".
 
-   The restart ends every terminal that is open in DeckTerm: they were opened
-   under the service account, and DeckTerm never gives such a terminal back with
-   isolation on. Their shells are not stopped: they keep running under the service
-   account in DeckTerm's own tmux server, out of sight, until the machine restarts.
-   The command says how many terminals are open; type `exit` in each of them
-   before the restart.
+   The restart ends every terminal that is open in DeckTerm, together with the
+   programs running in it: those terminals were opened under the service account,
+   and DeckTerm does not keep such a terminal with isolation on (at its first start
+   with isolation on it ends their tmux sessions too). The command lists them, each
+   with its folder and how long ago it was opened (ten at most, then how many
+   more); finish or save what runs there before the restart. After it, every
+   person opens new terminals, which run under their own Unix account.
 
    Switching isolation off is a hand edit: take the line `DECKTERM_OS_ISOLATION=1`
    out of `~/apps/deckterm/shared/.env` and restart DeckTerm.

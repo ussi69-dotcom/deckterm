@@ -13,6 +13,7 @@ release candidate.
 
 ### Changed
 
+- With per-user isolation on, a start of DeckTerm ends the terminals that were opened under the service account before isolation was switched on, together with the programs in them; before, only DeckTerm's record of them ended and their shells kept running under the service account until the machine restarted.
 - The root helper's `sudo` rule leaves out the two PAM session lines (`pam_unix(sudo:session)`) that every call wrote to the system journal; sudo's own line per call (`COMMAND=`) stays. An installed server gets the quieter journal with the next run of the root step for isolation (install guide, section 7); until then it keeps the older rule.
 
 ## [1.0.0-rc.4] - 2026-12-14

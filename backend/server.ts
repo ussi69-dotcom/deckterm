@@ -487,6 +487,10 @@ import {
 } from "./services/team-guard";
 import { evaluateMultiuserGate } from "./services/multiuser-gate";
 import {
+  endLegacySharedSession,
+  type LegacySharedSessionOutcome,
+} from "./services/legacy-shared-session";
+import {
   adminPolicyBootLine,
   countAdminPolicy,
   evaluateAdminPolicyCheck,
@@ -2586,7 +2590,34 @@ type AppliedIsolationDecisions = {
   ended: number;
   adopted: Array<{ id: string; exec: AdoptionExec }>;
   unknown: number;
+  /** Of the ended rows: those opened before isolation was switched on
+   *  (isolation_reconcile_legacy_row), and how many of them had their shared
+   *  tmux session ended too (14 December 2026). */
+  legacyEnded: number;
+  legacySessionsEnded: number;
 };
+
+/** The bound of one shared-session stop of a row opened before isolation:
+ *  half the start-up deadline, so it ends inside it. */
+const LEGACY_SHARED_STOP_TIMEOUT_MS = Math.max(
+  100,
+  Math.floor(STARTUP_TMUX_TIMEOUT_MS / 2),
+);
+
+/** Ends the shared tmux session of a row opened before isolation, as the
+ *  service account, through the call a start-up without isolation uses for
+ *  a session whose row is ended (backend/services/legacy-shared-session.ts). */
+function endLegacySharedSessionOfRow(
+  sessionName: string,
+): Promise<LegacySharedSessionOutcome> {
+  const backend = tmuxTerminalBackend;
+  return endLegacySharedSession(sessionName, {
+    tmuxBackendOn: Boolean(TMUX_BACKEND && backend),
+    kill: (name) => killTmuxSessionIfLast(name),
+    liveness: (name) => backend!.sessionLiveness(name),
+    timeoutMs: LEGACY_SHARED_STOP_TIMEOUT_MS,
+  });
+}
 
 /**
  * Carries out judged decisions. "end": the row is marked ended with one
@@ -2613,7 +2644,13 @@ async function applyIsolationDecisions(
   opts: { stillWanted?: () => boolean; startup?: boolean } = {},
 ): Promise<AppliedIsolationDecisions> {
   const stillWanted = opts.stillWanted ?? (() => true);
-  const result: AppliedIsolationDecisions = { ended: 0, adopted: [], unknown: 0 };
+  const result: AppliedIsolationDecisions = {
+    ended: 0,
+    adopted: [],
+    unknown: 0,
+    legacyEnded: 0,
+    legacySessionsEnded: 0,
+  };
   const revocations = new Map<
     string,
     { reason: string; suspendReason: string | null; ids: string[] }
@@ -2626,10 +2663,18 @@ async function applyIsolationDecisions(
     sessionName: string;
     decision: EndDecision;
   }> = [];
+  // Rows opened before isolation was switched on (not brokered): their
+  // shared tmux session is ended first, then the row (14 December 2026).
+  const sharedStops: Array<{
+    row: IsolationRecordedRow;
+    sessionName: string;
+    decision: EndDecision;
+  }> = [];
   const endRow = (
     row: IsolationRecordedRow,
     sessionName: string,
     decision: EndDecision,
+    sharedSession?: LegacySharedSessionOutcome,
   ) => {
     // Only the call that really ends the row writes its audit row: a restore
     // and the tail of start-up (a unit stop proven after the deadline) can
@@ -2649,6 +2694,7 @@ async function applyIsolationDecisions(
         execKind: row.exec_kind,
         osUid: row.os_uid,
         detail: decision.detail,
+        ...(sharedSession ? { sharedSession } : {}),
       },
     });
     if (
@@ -2712,6 +2758,10 @@ async function applyIsolationDecisions(
       unitStops.push({ row, sessionName, decision });
       continue;
     }
+    if (decision.reason === "isolation_reconcile_legacy_row") {
+      sharedStops.push({ row, sessionName, decision });
+      continue;
+    }
     endRow(row, sessionName, decision);
   }
 
@@ -2747,6 +2797,27 @@ async function applyIsolationDecisions(
       return;
     }
     endRow(item.row, item.sessionName, item.decision);
+  });
+
+  // Rows opened before isolation (not brokered, so V6 holds: nothing is
+  // resurrected, and no brokered row is asked about on the shared tmux
+  // server): the shell of such a terminal runs as the service account in the
+  // shared tmux server, and DeckTerm never gives it back with isolation on.
+  // Its session is ended (bounded), then the row, whatever the stop did; the
+  // audit row says what became of the session.
+  await mapWithLimit(sharedStops, ADOPTION_CONCURRENCY, async (item) => {
+    const outcome = await endLegacySharedSessionOfRow(item.sessionName);
+    if (outcome === "not_ended") {
+      console.warn(
+        `[reconciliation] isolation: could not end tmux session ${item.sessionName} of terminal ${item.row.id} (opened before isolation) in DeckTerm's shared tmux server; its shell may still run under the service account`,
+      );
+    }
+    const before = result.ended;
+    endRow(item.row, item.sessionName, item.decision, outcome);
+    if (result.ended > before) {
+      result.legacyEnded++;
+      if (outcome === "ended") result.legacySessionsEnded++;
+    }
   });
 
   if (kills.length > 0) killAdoptionSessionsInBackground(db, kills);
@@ -2808,11 +2879,20 @@ async function reconcileIsolatedSessionsOnStartup(
 ): Promise<number> {
   let wanted = true;
   const stillWanted = () => wanted;
-  const totals = { ended: 0, adopted: 0, unknown: 0, waiting: 0 };
+  const totals = {
+    ended: 0,
+    adopted: 0,
+    unknown: 0,
+    waiting: 0,
+    legacyEnded: 0,
+    legacySessionsEnded: 0,
+  };
   const count = (applied: AppliedIsolationDecisions) => {
     totals.ended += applied.ended;
     totals.adopted += applied.adopted.length;
     totals.unknown += applied.unknown;
+    totals.legacyEnded += applied.legacyEnded;
+    totals.legacySessionsEnded += applied.legacySessionsEnded;
     attachAdoptedSessionsInBackground(applied.adopted.map((item) => item.id));
   };
   const outcome = await runWithDeadline(async () => {
@@ -2825,15 +2905,25 @@ async function reconcileIsolatedSessionsOnStartup(
     // hold back nobody else.
     const needsUnitStop = (item: JudgedIsolationRow) =>
       item.decision.kind === "end" && item.decision.stopRowUnit;
+    // A row opened before isolation waits for the stop of its shared tmux
+    // session (bounded by half the deadline): applied beside step 2 too, in
+    // its own lane, so it holds back nobody else.
+    const needsSharedStop = (item: JudgedIsolationRow) =>
+      item.decision.kind === "end" &&
+      item.decision.reason === "isolation_reconcile_legacy_row";
     count(
       await applyIsolationDecisions(
         db,
-        local.filter((item) => !needsUnitStop(item)),
+        local.filter((item) => !needsUnitStop(item) && !needsSharedStop(item)),
         { stillWanted, startup: true },
       ),
     );
     await Promise.all([
       applyIsolationDecisions(db, local.filter(needsUnitStop), {
+        stillWanted,
+        startup: true,
+      }).then(count),
+      applyIsolationDecisions(db, local.filter(needsSharedStop), {
         stillWanted,
         startup: true,
       }).then(count),
@@ -2853,7 +2943,11 @@ async function reconcileIsolatedSessionsOnStartup(
       ),
     ]);
   }, STARTUP_TMUX_TIMEOUT_MS);
-  const summary = `adopted ${totals.adopted}, ended ${totals.ended}, left ${totals.unknown} unknown`;
+  const earlier =
+    totals.legacyEnded > 0
+      ? ` (${totals.legacyEnded} opened before isolation, ${totals.legacySessionsEnded} of them with their tmux session ended)`
+      : "";
+  const summary = `adopted ${totals.adopted}, ended ${totals.ended}${earlier}, left ${totals.unknown} unknown`;
   if (!outcome.ok) {
     wanted = false;
     console.error(

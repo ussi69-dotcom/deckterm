@@ -85,13 +85,51 @@ export function switchedOnLine(settingsFile: string): string {
 export const RESTART_LEAD = "It takes effect when DeckTerm restarts. Restart it as this account:";
 export function terminalsLine(open: number): string {
   if (open === 0) return "No terminal is open now, so the restart ends none.";
-  const these = open === 1 ? "The 1 terminal open now was" : "The " + open + " terminals open now were";
-  return (
-    these +
-    " opened under the service account. The restart ends " + (open === 1 ? "it" : "them") +
-    " in DeckTerm, which never gives such a terminal back with isolation on, but " + (open === 1 ? "its shell keeps" : "their shells keep") +
-    " running under the service account in DeckTerm's own tmux server, out of sight, until the machine restarts: type exit in each of them before the restart."
+  return open === 1
+    ? "The restart ends the 1 terminal open now, with every program running in it: it was opened under the service account, and DeckTerm does not keep such a terminal with isolation on. Finish or save what runs there first:"
+    : "The restart ends the " + open + " terminals open now, with every program running in them: they were opened under the service account, and DeckTerm does not keep such a terminal with isolation on. Finish or save what runs there first:";
+}
+
+/** How many open terminals are named one by one; the rest are counted. */
+export const OPEN_TERMINALS_SHOWN = 10;
+
+/** One open terminal under terminalsLine: its folder and how long ago it
+ *  was opened. */
+export function openTerminalLine(folder: string, ago: string): string {
+  return "  - " + folder + " (opened " + ago + ")";
+}
+
+/** "5 minutes ago", "1 hour ago", "3 days ago"; "less than a minute ago". */
+export function agoText(openedAt: string, now: Date): string {
+  const opened = Date.parse(openedAt);
+  if (!Number.isFinite(opened)) return "at a time not recorded";
+  const minutes = Math.floor(Math.max(0, now.getTime() - opened) / 60_000);
+  const unit = (n: number, word: string) => n + " " + word + (n === 1 ? "" : "s") + " ago";
+  if (minutes < 1) return "less than a minute ago";
+  if (minutes < 60) return unit(minutes, "minute");
+  if (minutes < 48 * 60) return unit(Math.floor(minutes / 60), "hour");
+  return unit(Math.floor(minutes / 1440), "day");
+}
+
+/** A folder as printed: under the home as ~, control and direction
+ *  characters as "?", at most 200 characters. */
+function shownFolder(path: string, home: string): string {
+  const safe = tilde(path, home).replace(
+    /[\u0000-\u001f\u007f-\u009f\u061c\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
+    "?",
   );
+  return safe.length > 200 ? safe.slice(0, 200) + "…" : safe;
+}
+
+/** The lines that say what the restart ends: terminalsLine, then each open
+ *  terminal (at most OPEN_TERMINALS_SHOWN), then "and N more". */
+export function openTerminalLines(open: Array<{ cwd: string; createdAt: string }>, home: string, now: Date): string[] {
+  const lines = [terminalsLine(open.length)];
+  for (const terminal of open.slice(0, OPEN_TERMINALS_SHOWN)) {
+    lines.push(openTerminalLine(shownFolder(terminal.cwd, home), agoText(terminal.createdAt, now)));
+  }
+  if (open.length > OPEN_TERMINALS_SHOWN) lines.push("  - and " + (open.length - OPEN_TERMINALS_SHOWN) + " more");
+  return lines;
 }
 export const NEXT_LINE =
   "Next: give every person, the owner included, their own Unix account and link it in Settings, Users (" + GUIDE_LINK_ACCOUNTS + ").";
@@ -112,6 +150,8 @@ export type IsolationOnDeps = {
   readHelper: (paths: RootHelperPaths) => Promise<RootHelperReading>;
   out: (line: string) => void;
   err: (line: string) => void;
+  /** The clock for "opened ... ago" (tests give a fixed one). */
+  now?: () => Date;
 };
 
 function tilde(path: string, home: string): string {
@@ -125,7 +165,9 @@ async function sameFolder(a: string, b: string): Promise<boolean> {
 }
 
 /** The refusals of the multiuser gate, and the number of terminals open now. */
-function gateRefusals(stateDir: string, after: Record<string, string | undefined>, settingsFile: string): { lines: string[]; open: number } {
+type OpenTerminal = { cwd: string; createdAt: string };
+
+function gateRefusals(stateDir: string, after: Record<string, string | undefined>, settingsFile: string): { lines: string[]; open: OpenTerminal[] } {
   let db: Database;
   try {
     db = new Database(join(stateDir, "deckterm.db"), { readwrite: true, create: false });
@@ -134,7 +176,7 @@ function gateRefusals(stateDir: string, after: Record<string, string | undefined
       lines: [
         "DeckTerm's database was not found in its state folder (" + stateDir + "), so whether someone owns the server cannot be read. Check DECKTERM_STATE_DIR in " + settingsFile + ", start DeckTerm and become the owner, then run this command again.",
       ],
-      open: 0,
+      open: [],
     };
   }
   try {
@@ -147,7 +189,7 @@ function gateRefusals(stateDir: string, after: Record<string, string | undefined
     if (missing.length > 0) {
       return {
         lines: ["DeckTerm's database has no " + missing.join(", ") + " table, so it is from an older DeckTerm or partly restored. Start this DeckTerm once (it updates the database), then run this command again."],
-        open: 0,
+        open: [],
       };
     }
     const gate = evaluateMultiuserGate(db, after);
@@ -170,7 +212,11 @@ function gateRefusals(stateDir: string, after: Record<string, string | undefined
         );
       }
     }
-    const open = (db.query("SELECT COUNT(*) AS n FROM terminal_sessions WHERE status = 'active'").get() as { n: number }).n;
+    const open = (
+      db
+        .query("SELECT cwd, created_at FROM terminal_sessions WHERE status = 'active' ORDER BY created_at, id")
+        .all() as Array<{ cwd: string; created_at: string }>
+    ).map((row) => ({ cwd: String(row.cwd), createdAt: String(row.created_at) }));
     return { lines, open };
   } finally {
     db.close();
@@ -285,7 +331,7 @@ export async function runIsolationOn(argv: string[], deps: IsolationOnDeps): Pro
   }
   env.HOME = deps.home;
 
-  let open = 0;
+  let open: OpenTerminal[] = [];
   let helperNote: string | null = null;
   let outcome;
   try {
@@ -337,7 +383,7 @@ export async function runIsolationOn(argv: string[], deps: IsolationOnDeps): Pro
   if (helperNote) deps.out(helperNote);
   deps.out(RESTART_LEAD);
   deps.out("  systemctl --user restart " + record.unit);
-  deps.out(terminalsLine(open));
+  for (const line of openTerminalLines(open, deps.home, deps.now?.() ?? new Date())) deps.out(line);
   deps.out(NEXT_LINE);
   return 0;
 }

@@ -301,7 +301,7 @@ per row: one eligibility probe, one `list-sessions -F` as the user, one `verify-
 
 | Situation | Decision | Effect | Audit reason |
 |---|---|---|---|
-| Row not brokered (legacy or null kind) | end | end row only | `isolation_reconcile_legacy_row` |
+| Row not brokered (legacy or null kind) | end | end that row's tmux session in the shared tmux server as the service account (bounded; the row ends whatever the stop did, the audit data says `sharedSession`), then the row (since 14 December 2026; see the note under V6) | `isolation_reconcile_legacy_row` |
 | Brokered, no binding (made before the upgrade) | end | end row; kill that tmux session as the mapped user if A3-A5 hold | `isolation_reconcile_unbound` |
 | User missing or disabled | end all of that user | end rows, stop the scope | `isolation_reconcile_user_disabled` |
 | Mapping missing, suspended, or not equal to the binding | end | end rows; stop the old uid's scope if no active mapping uses that uid | `isolation_reconcile_mapping_changed` |
@@ -601,6 +601,16 @@ repository" from a failure. Search already ran with `LC_ALL=C`.
 | V12 | Isolation off behaves as before: legacy reconcile, roots and broker check unchanged; only the three guarded routes change. | Existing suite green including `foundation-c1-multisession.test.ts` (reconcile test at line 175); legacy branch untouched in diff review. |
 | V13 | With isolation off and no trusted-team declaration, no second person can be added. | `team-guard.test.ts`, `foundation-team-guard.test.ts` (I1). |
 | V14 | Under isolation a symbolic link on the granted folder's own path is followed only when every folder on its way and the link itself belong to root or the person and no one else may write them (the broker's trusted walk, for git, search and the file helper); never below the granted folder, and the final open follows no link. | `broker-granted-walk.test.ts`, `trusted-path.test.ts` (both walks, one table), `foundation-trusted-roots.test.ts`, `broker-child-env.test.ts`, `fs-helper-contract.test.ts` (I14); e2e "a granted folder reached through a link" and "a granted folder that another account replaced with a link" and "a link swapped in before a start" (I14). |
+
+**Note on V6, 14 December 2026.** A row that is not brokered was a terminal opened before isolation was switched
+on; its shell runs as the service account in the shared tmux server, which survives the restart
+(`KillMode=process`). Ending only the row left that shell running under the service account, out of DeckTerm's
+sight, until the machine restarted. Start-up now also ends that row's own session there, as the service account,
+through the call a start-up without isolation uses for a session whose row is ended (`killTmuxSessionIfLast`;
+`backend/services/legacy-shared-session.ts`), bounded by half the start-up deadline and beside the other rows.
+V6 holds as written: no legacy row is resurrected, and a brokered row is never probed or attached through the
+shared tmux server; the restart test asserts exactly one stop, of the legacy row's session, and no call about a
+brokered row. Decision record: `docs/plans/2026-12-14-isolation-switch-command.md`.
 
 ## 7. Testing in CI where root exists
 

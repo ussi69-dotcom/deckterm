@@ -167,6 +167,14 @@ let signJwt: (sub: string) => Promise<string>;
 let reconcileSessionsOnStartup: (db: import("bun:sqlite").Database) => Promise<number>;
 let workDir = "";
 const sharedCalls: string[] = [];
+// 14 December 2026: the shared tmux session of a row opened before isolation
+// is ended at start-up. Per session name: what the shared backend's kill
+// answers ("ok" or "fail") and, after a failed kill, what its liveness
+// answers. A name not listed throws, as every other question does.
+const sharedKillAnswers = new Map<string, "ok" | "fail" | "hang">();
+const sharedLivenessAnswers = new Map<string, "alive" | "missing" | "unknown">();
+// The start-up log lines of the isolation branch, while a block records them.
+const startupLogLines: string[] = [];
 const ownerSub = "owner-sub";
 const NOW = Math.floor(Date.now() / 1000);
 
@@ -277,6 +285,16 @@ beforeAll(async () => {
       ...args: unknown[]
     ) => {
       sharedCalls.push(`${method}:${String(args[0])}`);
+      const name = String(args[0]);
+      if (method === "kill" && sharedKillAnswers.has(name)) {
+        const answer = sharedKillAnswers.get(name);
+        if (answer === "ok") return;
+        if (answer === "hang") return new Promise(() => {});
+        throw new Error(`tmux kill-session returned 1 for ${name}`);
+      }
+      if (method === "sessionLiveness" && sharedLivenessAnswers.has(name)) {
+        return sharedLivenessAnswers.get(name);
+      }
       throw new Error(`the shared tmux backend was asked: ${method}`);
     }) as never);
   }
@@ -375,6 +393,13 @@ function status(id: string): string | null {
     .query("SELECT status FROM terminal_sessions WHERE id = ?")
     .get(id) as { status: string } | null;
   return found?.status ?? null;
+}
+
+function auditData(id: string): unknown {
+  const found = db
+    .query("SELECT data_json FROM audit_events WHERE resource_id = ? ORDER BY rowid DESC LIMIT 1")
+    .get(id) as { data_json: string | null } | null;
+  return found?.data_json ? JSON.parse(found.data_json) : null;
 }
 
 function auditRows(id: string): Array<[string, string, string]> {
@@ -490,16 +515,45 @@ describe("start-up under isolation", () => {
     signIn("signin-bob", users.bob);
     signIn("signin-nora", users.nora);
     signIn("signin-alice", users.alice);
+    // The legacy row's session in the shared tmux server ends when asked.
+    sharedKillAnswers.set(sessionName("rs-alice-legacy"), "ok");
 
-    reconciled = await reconcileSessionsOnStartup(db);
+    const logSpy = spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      const line = args.map(String).join(" ");
+      if (line.startsWith("[reconciliation] isolation:")) startupLogLines.push(line);
+    });
+    try {
+      reconciled = await reconcileSessionsOnStartup(db);
+    } finally {
+      logSpy.mockRestore();
+    }
   }, SLOW_MACHINE_TIMEOUT_MS);
 
-  test("a session that passes every check stays active and gets one isolation_reconcile_adopted row; the shared tmux backend is never asked about any row", () => {
+  test("a session that passes every check stays active and gets one isolation_reconcile_adopted row; the shared tmux backend is never asked about a brokered row", () => {
     expect(status("rs-alice-1")).toBe("active");
     expect(auditRows("rs-alice-1")).toEqual([
       ["session.reconcile_adopted", "allow", "isolation_reconcile_adopted"],
     ]);
-    expect(sharedCalls).toEqual([]);
+    // Its one call is the stop of the legacy row's own session (below).
+    expect(sharedCalls).toEqual([`kill:${sessionName("rs-alice-legacy")}`]);
+  });
+
+  test("the row opened before isolation has its shared tmux session stopped exactly once, then is ended; its audit row says the session was ended", () => {
+    expect(sharedCalls.filter((call) => call.endsWith(sessionName("rs-alice-legacy")))).toEqual([
+      `kill:${sessionName("rs-alice-legacy")}`,
+    ]);
+    expect(status("rs-alice-legacy")).toBe("ended");
+    expect(auditData("rs-alice-legacy")).toEqual({
+      execKind: "legacy",
+      osUid: null,
+      detail: "not_brokered",
+      sharedSession: "ended",
+    });
+  });
+
+  test("the start-up line says how many earlier terminals were ended with their sessions", () => {
+    expect(startupLogLines).toHaveLength(1);
+    expect(startupLogLines[0]).toContain("(1 opened before isolation, 1 of them with their tmux session ended)");
   });
 
   test("each other row is ended with exactly one reason", () => {
@@ -597,7 +651,7 @@ describe("start-up under isolation", () => {
     expect(auditRows("rs-alice-1")).toEqual([
       ["session.reconcile_adopted", "allow", "isolation_reconcile_adopted"],
     ]);
-    expect(sharedCalls).toEqual([]);
+    expect(sharedCalls).toEqual([`kill:${sessionName("rs-alice-legacy")}`]);
   }, SLOW_MACHINE_TIMEOUT_MS);
 
   test("a GET /api/terminals for a row left unknown at start-up judges it again and attaches it through the per-user backend", async () => {
@@ -621,7 +675,11 @@ describe("start-up under isolation", () => {
     // runtime sync that GET runs afterwards still asks it for pane info, for
     // every brokered terminal: design 1.2 item 5, slice I10.)
     expect(
-      sharedCalls.filter((call) => /^(sessionLiveness|attach|listSessions|sessionExists|kill):/.test(call)),
+      sharedCalls.filter(
+        (call) =>
+          /^(sessionLiveness|attach|listSessions|sessionExists|kill):/.test(call) &&
+          !call.endsWith(sessionName("rs-alice-legacy")),
+      ),
     ).toEqual([]);
   });
 });
@@ -728,5 +786,67 @@ describe("two paths that prove the stop of the same row's unit end the row once 
     expect(auditRows("rs-twice-1")).toEqual([
       ["session.reconcile_denied", "deny", "isolation_reconcile_unbound"],
     ]);
+  }, SLOW_MACHINE_TIMEOUT_MS);
+});
+
+describe("a row opened before isolation whose shared tmux session cannot be ended (14 December 2026)", () => {
+  test("the row is still ended, one log line names the session, and the audit row says it was not ended", async () => {
+    process.env.DECKTERM_OS_ISOLATION = "1";
+    db.query("UPDATE terminal_sessions SET status = 'ended' WHERE status = 'active'").run();
+    const owner = person("legacyfail", 62301);
+    row("rs-legacy-fail", owner, 62301, "legacy");
+    row("rs-legacy-gone", owner, 62301, "legacy");
+    sharedKillAnswers.set(sessionName("rs-legacy-fail"), "fail");
+    sharedLivenessAnswers.set(sessionName("rs-legacy-fail"), "alive");
+    // A session that is not there any more (no tmux server after a reboot):
+    // the failed stop is not a warning.
+    sharedKillAnswers.set(sessionName("rs-legacy-gone"), "fail");
+    sharedLivenessAnswers.set(sessionName("rs-legacy-gone"), "missing");
+    const from = sharedCalls.length;
+    const warnings: string[] = [];
+    const warnSpy = spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+    });
+    const errorSpy = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await reconcileSessionsOnStartup(db);
+    } finally {
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+    expect(status("rs-legacy-fail")).toBe("ended");
+    expect(status("rs-legacy-gone")).toBe("ended");
+    expect((auditData("rs-legacy-fail") as { sharedSession?: string }).sharedSession).toBe("not_ended");
+    expect((auditData("rs-legacy-gone") as { sharedSession?: string }).sharedSession).toBe("already_gone");
+    const lines = warnings.filter((line) => line.includes("its shell may still run under the service account"));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(sessionName("rs-legacy-fail"));
+    // One stop each, then the one liveness question; nothing else.
+    expect(sharedCalls.slice(from).sort()).toEqual(
+      [
+        `kill:${sessionName("rs-legacy-fail")}`,
+        `kill:${sessionName("rs-legacy-gone")}`,
+        `sessionLiveness:${sessionName("rs-legacy-fail")}`,
+        `sessionLiveness:${sessionName("rs-legacy-gone")}`,
+      ].sort(),
+    );
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("a stop that never answers still ends the row inside the start-up deadline", async () => {
+    process.env.DECKTERM_OS_ISOLATION = "1";
+    db.query("UPDATE terminal_sessions SET status = 'ended' WHERE status = 'active'").run();
+    const owner = person("legacyhang", 62302);
+    row("rs-legacy-hang", owner, 62302, "legacy");
+    sharedKillAnswers.set(sessionName("rs-legacy-hang"), "hang");
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    const started = Date.now();
+    try {
+      await reconcileSessionsOnStartup(db);
+    } finally {
+      warnSpy.mockRestore();
+    }
+    expect(Date.now() - started).toBeLessThan(STARTUP_DEADLINE_MS);
+    expect(status("rs-legacy-hang")).toBe("ended");
+    expect((auditData("rs-legacy-hang") as { sharedSession?: string }).sharedSession).toBe("not_ended");
   }, SLOW_MACHINE_TIMEOUT_MS);
 });

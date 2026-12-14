@@ -2327,9 +2327,13 @@ export const ISOLATION_SWITCH_UPDATES: Readonly<Record<string, string>> = Object
   DECKTERM_OS_ISOLATION: "1",
 });
 
-const ISOLATION_SWITCH_SUBJECT: SettingsWriteSubject = {
+/** The switch changes no sign-in setting: the settings after it check
+ *  sign-ins exactly as the settings file does now, so its words say "would
+ *  leave sign-ins checked" (round 2: "checks sign-ins" would claim that
+ *  isolation itself checks them). */
+export const ISOLATION_SWITCH_SUBJECT: SettingsWriteSubject = {
   name: "per-user isolation (DECKTERM_OS_ISOLATION=1)",
-  effect: "checks sign-ins",
+  effect: "would leave sign-ins checked",
 };
 
 /** A refusal of the isolation switch: one plain sentence per line. */
@@ -2383,7 +2387,11 @@ export async function switchIsolationOnInSettingsFile(options: {
     return {
       envFile: options.envFile,
       check: {
-        env: options.env,
+        // The running server's settings are the unit's values with the
+        // settings file over them, which is `settings`; the unit's values
+        // alone would let a value the file overrides count as the running
+        // server's and refuse a write that changes no sign-in setting.
+        env: settings,
         settings,
         updates: { ...ISOLATION_SWITCH_UPDATES },
         subject: ISOLATION_SWITCH_SUBJECT,

@@ -912,7 +912,7 @@ export const ISOLATION_PHASES: Phase[] = [
   { id: "U08", title: "install.sh with the same options installs and starts DeckTerm with company sign-in, /api/health names the release, and the installer names the command that switches isolation on once the first owner exists; run now, before anyone owns the server, that command refuses with the no-owner sentence alone and leaves the settings file as it was; three calls of the root helper through sudo leave one sudo line each and no PAM session line in the journal", expectedSeconds: 8, limitSeconds: 100 },
   { id: "U09", title: "the test-only preload that sends Entra's address to the stand-in is added through a drop-in and the service restarts with it", expectedSeconds: 1, limitSeconds: 30 },
   { id: "U10", title: "the first person signs in at the stand-in issuer and becomes the owner with the setup token the printed command shows", expectedSeconds: 1, limitSeconds: 20 },
-  { id: "U11", title: "isolation is switched on with the command the installer's line names: it writes DECKTERM_OS_ISOLATION=1 alone and keeps the settings file's mode; the restart it prints starts DeckTerm with the root helper, which reports isolation on, and the server's own helper calls leave no PAM session line; run again it says Nothing to do and writes nothing", expectedSeconds: 4, limitSeconds: 90 },
+  { id: "U11", title: "the owner opens a terminal while isolation is off, and its shell runs under the service account; isolation is switched on with the command the installer's line names, which names that one open terminal's folder, writes DECKTERM_OS_ISOLATION=1 alone and keeps the settings file's mode; the restart it prints starts DeckTerm with the root helper, which reports isolation on, ends that terminal with its shell (gone as root sees it, no longer listed, counted in the start-up line), and the server's own helper calls leave no PAM session line; run again it says Nothing to do and writes nothing", expectedSeconds: 8, limitSeconds: 90 },
   { id: "U12", title: "two colleagues' Unix accounts are made as section 7 says: a private group, the group deckterm-users, a home closed to others", expectedSeconds: 2, limitSeconds: 20 },
   { id: "U13", title: "each colleague signs in and is shown their object ID; the owner adds each by it, links their Unix account and gives their home folder through the Users panel's routes; each signs in again", expectedSeconds: 3, limitSeconds: 30 },
   { id: "U14", title: "each colleague's terminal runs under their own Unix account, as root sees the shell and as id -u prints it inside, never under the service account", expectedSeconds: 8, limitSeconds: 45 },
@@ -1086,6 +1086,32 @@ export const ISOLATION_ON_SWITCHED = "Per-user isolation is switched on in ~/app
 export const ISOLATION_ON_NOTHING_TO_DO = "Nothing to do: per-user isolation is already on (DECKTERM_OS_ISOLATION=1 in ~/apps/deckterm/shared/.env); nothing was written.";
 export const ISOLATION_ON_RESTART_LEAD = "It takes effect when DeckTerm restarts. Restart it as this account:";
 export const ISOLATION_ON_NO_TERMINAL = "No terminal is open now, so the restart ends none.";
+export const ISOLATION_ON_ONE_TERMINAL =
+  "The restart ends the 1 terminal open now, with every program running in it: it was opened under the service account, and DeckTerm does not keep such a terminal with isolation on. Finish or save what runs there first:";
+const OPEN_TERMINAL_LINE = /^ {2}- (.+) \(opened ([a-z0-9 ]+ ago)\)$/;
+
+/** The open terminals the isolation switch named under its sentence: each
+ *  one's folder and how long ago it was opened (lines of exactly that shape;
+ *  "and N more" is not one). */
+export function isolationOnOpenTerminals(output: string, lead: string): Array<{ folder: string; ago: string }> {
+  const lines = outputLines(output);
+  const at = lines.indexOf(lead);
+  if (at < 0) return [];
+  const out: Array<{ folder: string; ago: string }> = [];
+  for (const line of lines.slice(at + 1)) {
+    const match = OPEN_TERMINAL_LINE.exec(line);
+    if (!match) break;
+    out.push({ folder: match[1]!, ago: match[2]! });
+  }
+  return out;
+}
+
+/** The start-up line of the isolation branch when it ended terminals opened
+ *  before isolation, with how many of them had their shared session ended. */
+export function earlierTerminalsEndedLine(journal: string): { ended: number; withSession: number } | null {
+  const match = /\[reconciliation\] isolation: adopted \d+, ended \d+ \((\d+) opened before isolation, (\d+) of them with their tmux session ended\)/.exec(journal);
+  return match ? { ended: Number(match[1]), withSession: Number(match[2]) } : null;
+}
 const ISOLATION_ON_RESTART = /^ {2}(systemctl --user restart (deckterm\.service))$/;
 
 /** The refusal lines of scripts/isolation-on.ts: the lines after its lead,

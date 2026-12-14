@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { markUserReviewed, migrateFoundationDb, openFoundationDb, recordTerminalSession } from "../backend/services/foundation-state";
 import { BROKER_INSTALLED_FILES, REQUIRED_BROKER_PROTOCOL, type BrokerCheckReport } from "../backend/services/broker-client";
 import { parseUnitShow } from "../backend/systemd-unit-show";
+import { ISOLATION_SWITCH_SUBJECT, signInCheckLoweredMessage } from "../backend/onboarding-doctor";
 import type { RootHelperReading } from "./root-helper-check";
 import {
   ISOLATION_ON_COMMAND,
@@ -22,11 +23,13 @@ import {
   runIsolationOn,
   switchedOnLine,
   terminalsLine,
+  openTerminalLine,
   type IsolationOnDeps,
   type UnitReading,
 } from "./isolation-on";
 
 const RELEASE = "1.0.0";
+const NOW = new Date("2026-12-14T12:00:00.000Z");
 const SETTINGS = [
   "DECKTERM_PUBLISH_MODE=cloudflare-access",
   "CF_ACCESS_REQUIRED=1",
@@ -161,12 +164,12 @@ describe("once the owner exists", () => {
 
   test("it writes the one line through the Setup path, keeps the file's mode, restarts nothing and says what the restart does", async () => {
     withDb((db) => {
-      recordTerminalSession(db, { id: "t-open-1", cwd: home, status: "active" });
-      recordTerminalSession(db, { id: "t-open-2", cwd: home, status: "active" });
+      recordTerminalSession(db, { id: "t-open-1", cwd: home, status: "active", now: new Date(NOW.getTime() - 90 * 60_000) });
+      recordTerminalSession(db, { id: "t-open-2", cwd: join(home, "work\u001b[2Jx"), status: "active", now: new Date(NOW.getTime() - 5 * 60_000) });
       recordTerminalSession(db, { id: "t-ended", cwd: home, status: "ended" });
     });
     const before = fileBytes();
-    expect(await runIsolationOn([], deps())).toBe(0);
+    expect(await runIsolationOn([], deps({ now: () => NOW }))).toBe(0);
     expect(err).toEqual([]);
     expect(fileBytes()).toBe(before + "DECKTERM_OS_ISOLATION=1\n");
     expect(fileMode()).toBe("640");
@@ -174,8 +177,18 @@ describe("once the owner exists", () => {
     const restartAt = out.indexOf(RESTART_LEAD);
     expect(restartAt).toBeGreaterThan(0);
     expect(out[restartAt + 1]).toBe("  systemctl --user restart deckterm.service");
-    expect(out).toContain(terminalsLine(2));
-    expect(terminalsLine(2)).toContain("The 2 terminals open now were opened under the service account");
+    // What the restart ends, oldest first, each with its folder and age; a
+    // control character in a folder name is never printed.
+    const listAt = out.indexOf(terminalsLine(2));
+    expect(listAt).toBeGreaterThan(restartAt);
+    expect(out.slice(listAt + 1, listAt + 3)).toEqual([
+      openTerminalLine("~", "1 hour ago"),
+      openTerminalLine("~/work?[2Jx", "5 minutes ago"),
+    ]);
+    expect(terminalsLine(2)).toBe(
+      "The restart ends the 2 terminals open now, with every program running in them: they were opened under the service account, and DeckTerm does not keep such a terminal with isolation on. Finish or save what runs there first:",
+    );
+    expect(out.join("\n")).not.toContain("type exit");
     expect(out.at(-1)).toBe(NEXT_LINE);
     expect(NEXT_LINE).toContain("section 7");
     expect(brokerAsked).toBe(1);
@@ -198,6 +211,21 @@ describe("once the owner exists", () => {
     writeFileSync(settingsFile, before);
     expect(await runIsolationOn([], deps())).toBe(0);
     expect(fileBytes()).toBe(before.replace("DECKTERM_OS_ISOLATION=0", "DECKTERM_OS_ISOLATION=1"));
+  });
+
+  test("at most ten open terminals are named, then the rest are counted", async () => {
+    withDb((db) => {
+      for (let i = 0; i < 12; i++) {
+        recordTerminalSession(db, { id: "t-many-" + String(i).padStart(2, "0"), cwd: join(home, "p" + i), status: "active", now: new Date(NOW.getTime() - (3 - i / 12) * 86_400_000) });
+      }
+    });
+    expect(await runIsolationOn([], deps({ now: () => NOW }))).toBe(0);
+    const listAt = out.indexOf(terminalsLine(12));
+    expect(listAt).toBeGreaterThan(0);
+    expect(out[listAt + 1]).toBe(openTerminalLine("~/p0", "3 days ago"));
+    expect(out.slice(listAt + 1, listAt + 12).filter((line) => line.startsWith("  - ~/p"))).toHaveLength(10);
+    expect(out[listAt + 11]).toBe("  - and 2 more");
+    expect(out[listAt + 12]).toBe(NEXT_LINE);
   });
 
   test("with no terminal open the restart ends none", async () => {
@@ -268,6 +296,32 @@ describe("once the owner exists", () => {
     expect(await runIsolationOn([], deps())).toBe(1);
     expect(err[1]).toContain("could not read its settings file");
     expect(brokerAsked).toBe(0);
+  });
+});
+
+describe("the words of the shared write check, for the switch (round 2)", () => {
+  test("the sign-in sentence settingsWriteRefusal builds from the switch's subject reads true for per-user isolation", () => {
+    const sentence = signInCheckLoweredMessage(ISOLATION_SWITCH_SUBJECT, "cloudflare-access");
+    expect(sentence).toBe(
+      'Not applied: you asked for per-user isolation (DECKTERM_OS_ISOLATION=1), which would leave sign-ins checked less strictly than this server does now (profile "' +
+        sentence.split('(profile "')[1]!.split('"')[0] +
+        '"); DeckTerm does not lower its own sign-in check from the page, so if you want that, change the publish mode in the settings file on the server and restart DeckTerm.',
+    );
+    expect(sentence).not.toContain("which checks sign-ins");
+  });
+
+  test("a unit whose Environment= is stricter than the settings file (which wins) is no sign-in refusal: the switch changes no sign-in setting", async () => {
+    addUser("user_owner", "owner");
+    // The unit asks for Cloudflare Access's own check; the file turns it off
+    // and names a tunnel. The running server has the file's values.
+    writeFileSync(
+      settingsFile,
+      fileBytes().replace("DECKTERM_PUBLISH_MODE=cloudflare-access", "DECKTERM_PUBLISH_MODE=cloudflare-tunnel").replace("CF_ACCESS_REQUIRED=1", "CF_ACCESS_REQUIRED=0"),
+    );
+    const unit = unitShow("no", "PATH=/usr/bin:/bin CF_ACCESS_REQUIRED=1 DECKTERM_PUBLISH_MODE=cloudflare-access");
+    expect(await runIsolationOn([], deps({ readUnit: async () => unit }))).toBe(0);
+    expect(err.join("\n")).not.toContain("less strictly");
+    expect(fileBytes()).toContain("DECKTERM_OS_ISOLATION=1");
   });
 });
 
