@@ -5,7 +5,7 @@
     "": {
       "name": "web-terminal",
       "dependencies": {
-        "@hono/cloudflare-access": "0.4.0",
+        "@hono/cloudflare-access": "0.4.1",
         "hono": "4.13.18",
         "oauth4webapi": "3.8.9",
         "web-push": "3.6.7",
@@ -81,7 +81,7 @@
 
     "@fontsource/jetbrains-mono": ["@fontsource/jetbrains-mono@5.0.0", "", {}, "sha512-+urFA/HPgYCzKQLiZbtzWIEyHgoJavVAau9B2mRndqDoPqfoFofEi3tj+VdRyG06ew2L3RTQIoZZLfrS2Fk4iQ=="],
 
-    "@hono/cloudflare-access": ["@hono/cloudflare-access@0.4.0", "", { "peerDependencies": { "hono": ">=4.0.0" } }, "sha512-aaXfUOOkdXLcOYn1K3pn2Kt96LSgtUaOfD9ItWjNnsaH5+3bMN12h1bgGy8hQud3aB+u1WKSpEr0Ln+enPQlwA=="],
+    "@hono/cloudflare-access": ["@hono/cloudflare-access@0.4.1", "", { "peerDependencies": { "hono": ">=4.0.0" } }, "sha512-l7oMt2NkyNxLn9gAr/lZD2/CIf0TquVagUTTS489P4sLUyTo1qiwCpgp5+FQ+Qa85KntaogMF8d8NorT9ilU/g=="],
 
     "@lezer/common": ["@lezer/common@1.5.2", "", {}, "sha512-sxQE460fPZyU3sdc8lafxiPwJHBzZRy/udNFynGQky1SePYBdhkBl1kOagA9uT3pxR8K09bOrmTUqA9wb/PjSQ=="],
 
