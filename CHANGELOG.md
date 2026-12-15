@@ -7,6 +7,8 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.7] - 2026-12-15
+
 ### Fixed
 
 - The backup command `scripts/backup-state.sh` deletes no older backup set when its release's settings file is a link whose target is gone, and says so in one line. Before, it treated the link as a missing file and kept the default of 7 sets, also where the settings named a larger number. Only a name with nothing behind it counts as "no settings file" now: a file that cannot be looked at deletes nothing either.
