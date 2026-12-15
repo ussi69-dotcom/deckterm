@@ -61,6 +61,10 @@ import {
   OUTPUT_OVERFLOW_CLOSE_CODE,
   sendTerminalOutput,
 } from "./services/socket-output-flow";
+import {
+  createTerminalOutputDecoder,
+  type TerminalOutputDecoder,
+} from "./services/terminal-output-decoder";
 import { terminalCapRefusal } from "./services/terminal-caps";
 import {
   askTmuxClipboardRefusal,
@@ -8250,24 +8254,51 @@ function logTerminalEnvironmentRefusal(err: unknown) {
   );
 }
 
+// The text decoder of each terminal handle's output (one attach client or
+// shell): a character the terminal hands over in two reads is decoded whole
+// (services/terminal-output-decoder.ts). A re-attach makes a new handle, so
+// its stream starts with a fresh decoder; flushTerminalOutput ends one.
+const terminalOutputDecoders = new WeakMap<
+  BunTerminalInstance,
+  TerminalOutputDecoder
+>();
+
+function handleTerminalOutputText(id: string, text: string) {
+  if (!text) return;
+  const terminalState = terminals.get(id);
+  if (terminalState) {
+    processShellIntegrationChunk(terminalState, text);
+    // A tmux terminal's markers and notification escapes are in its
+    // pipe log: read it soon (services/output-pipe-read.ts).
+    if (TMUX_BACKEND && terminalState.tmuxPipePath) {
+      outputPipeReads.schedule(terminalState);
+    }
+  }
+}
+
 function createTerminalHandle(id: string, cols: number, rows: number) {
-  return new BunTerminal({
+  const decoder = createTerminalOutputDecoder();
+  const terminal = new BunTerminal({
     cols,
     rows,
-    data(term, data) {
-      const strData =
-        typeof data === "string" ? data : utf8Decoder.decode(data);
-      const terminalState = terminals.get(id);
-      if (terminalState) {
-        processShellIntegrationChunk(terminalState, strData);
-        // A tmux terminal's markers and notification escapes are in its
-        // pipe log: read it soon (services/output-pipe-read.ts).
-        if (TMUX_BACKEND && terminalState.tmuxPipePath) {
-          outputPipeReads.schedule(terminalState);
-        }
-      }
+    data(_term, data) {
+      handleTerminalOutputText(id, decoder.decode(data));
     },
   });
+  terminalOutputDecoders.set(terminal, decoder);
+  return terminal;
+}
+
+/**
+ * The handle's output has ended (its program exited): what the decoder still
+ * held, an unfinished last character, is shown as it was before (U+FFFD).
+ * Nothing in the usual case.
+ */
+function flushTerminalOutput(id: string, terminal: BunTerminalInstance) {
+  const decoder = terminalOutputDecoders.get(terminal);
+  if (!decoder) return;
+  terminalOutputDecoders.delete(terminal);
+  handleTerminalOutputText(id, decoder.flush());
 }
 
 // Restart/session lifecycle (backlog P1, release a006ae6 incident): once a
@@ -10180,6 +10211,8 @@ async function createManagedTerminal({
     debug(
       `Terminal ${id}${activeSessionName ? ` (tmux: ${activeSessionName})` : ""} exited: code=${exitCode}, signal=${signalCode}`,
     );
+    // The output ends here: what the decoder held goes out before the exit.
+    flushTerminalOutput(id, terminal);
     closeTerminalSockets(id, JSON.stringify({ type: "exit", code: exitCode }));
     // Isolation plan slice I8 (round 2): a row a revocation keeps until its
     // stop is proven is ended by that revocation, not by this exit.
