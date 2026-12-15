@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
+  INSTANCE_NAME_MAX_CHARS,
   isLoopbackBindHost,
+  readInstanceName,
   shownHost,
   PUBLISH_MODES,
   SIGN_IN_SOURCES,
@@ -403,5 +405,58 @@ describe("no-new-privileges with isolation (doctor follow-up to installer slice 
     expect(
       validateStartupConfig({ ...DEV_ENV, DECKTERM_OS_ISOLATION: "0" }, { ...LOOPBACK, noNewPrivileges: "set" }),
     ).toEqual([]);
+  });
+});
+
+// DECKTERM_INSTANCE_NAME: the name of this instance that the toolbar and the
+// browser tab title show ("dev", "OVH", "Company"), so that a command is not
+// typed into the wrong server. A name that does not pass is ignored with one
+// start-up warning; the warning never repeats the value, which may hold
+// escape sequences or the next lines of a settings file.
+describe("DECKTERM_INSTANCE_NAME", () => {
+  test("unset or empty: no name and no warning, as before the setting existed", () => {
+    expect(readInstanceName({})).toEqual({ name: null, problem: null });
+    expect(readInstanceName({ DECKTERM_INSTANCE_NAME: "" })).toEqual({ name: null, problem: null });
+    expect(warnings({ ...COMPLETE_ACCESS })).toEqual([]);
+  });
+
+  test("a short plain name is kept, trimmed", () => {
+    expect(readInstanceName({ DECKTERM_INSTANCE_NAME: "dev" }).name).toBe("dev");
+    expect(readInstanceName({ DECKTERM_INSTANCE_NAME: "  OVH  " }).name).toBe("OVH");
+    expect(readInstanceName({ DECKTERM_INSTANCE_NAME: "Company Praha" }).name).toBe("Company Praha");
+    // Characters, not bytes: 32 letters with a diacritic are still a name.
+    const czech = "č".repeat(INSTANCE_NAME_MAX_CHARS);
+    expect(readInstanceName({ DECKTERM_INSTANCE_NAME: czech }).name).toBe(czech);
+    // Markup is only text here; the page draws the name with textContent.
+    expect(readInstanceName({ DECKTERM_INSTANCE_NAME: "<b>dev</b>" }).name).toBe("<b>dev</b>");
+    expect(warnings({ ...COMPLETE_ACCESS, DECKTERM_INSTANCE_NAME: "dev" })).toEqual([]);
+  });
+
+  test("too long, a control or invisible formatting character, or only spaces: ignored with one warning", () => {
+    expect(INSTANCE_NAME_MAX_CHARS).toBe(32);
+    const bad = [
+      "x".repeat(INSTANCE_NAME_MAX_CHARS + 1),
+      "dev\u001b[31mPROD",
+      "dev\nOVH",
+      "dev\u0007",
+      "dev\u202eDVO",
+      "de\u200bv",
+      "   ",
+    ];
+    for (const value of bad) {
+      const read = readInstanceName({ DECKTERM_INSTANCE_NAME: value });
+      expect(read.name).toBeNull();
+      expect(typeof read.problem).toBe("string");
+      const found = warnings({ ...COMPLETE_ACCESS, DECKTERM_INSTANCE_NAME: value });
+      expect(found).toHaveLength(1);
+      expect(found[0].key).toBe("DECKTERM_INSTANCE_NAME");
+      expect(found[0].fix).toContain("32");
+      // A warning, never a refusal: the server starts without a name.
+      expect(errors({ ...COMPLETE_ACCESS, DECKTERM_INSTANCE_NAME: value })).toEqual([]);
+      // The value itself is never echoed into the journal.
+      const line = found[0].problem + " " + found[0].fix;
+      if (value.trim()) expect(line.includes(value)).toBe(false);
+      expect(/[\u0000-\u001f\u007f\u202e\u200b]/.test(line)).toBe(false);
+    }
   });
 });

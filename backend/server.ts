@@ -47,6 +47,7 @@ import {
 import {
   formatStartupWarnings,
   isLoopbackBindHost,
+  readInstanceName,
   shownHost,
   StartupConfigError,
   validateStartupConfig,
@@ -7781,6 +7782,13 @@ async function getFoundationStatus(
       unavailableSurfaces: listUnavailableSurfaces(
         isOsIsolationEnabled(process.env),
       ),
+      // DECKTERM_INSTANCE_NAME, checked (startup-config.ts readInstanceName):
+      // the toolbar label and the tab title. Here and not in /api/health, so
+      // the name is never readable without signing in. No field when unset.
+      ...(() => {
+        const { name } = readInstanceName(process.env);
+        return name ? { instanceName: name } : {};
+      })(),
     },
     auth: {
       // Company sign-in (slice O5a): the session row id stays on the server.

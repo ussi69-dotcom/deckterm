@@ -23,6 +23,7 @@ process.env.TMUX_BACKEND = "0";
 process.env.DECKTERM_OS_ISOLATION = "0";
 process.env.DECKTERM_RELEASE = "health-route-test";
 delete process.env.DECKTERM_HEALTH_MIN_FREE_MB;
+delete process.env.DECKTERM_INSTANCE_NAME;
 const scratch = await mkdtemp(join(process.env.TMPDIR || "/tmp", "dk-hroute-"));
 const stateDir = join(scratch, "state");
 process.env.DECKTERM_STATE_DIR = stateDir;
@@ -130,6 +131,31 @@ test("a state folder that cannot be written: 503 and status failing, the same fi
   }
 }, 30_000);
 
+// DECKTERM_INSTANCE_NAME: the page learns the instance's name from the status
+// answer it already loads at start, which needs the same sign-in as the rest
+// of the page. The public /api/health never carries it.
+test("the status answer carries the checked instance name; /api/health never does; unset or invalid adds no field", async () => {
+  const status = async () =>
+    (await (await app.fetch(new Request("http://deckterm.test/api/foundation/status"))).json()) as {
+      runtime: Record<string, unknown>;
+    };
+  try {
+    process.env.DECKTERM_INSTANCE_NAME = "  Demo-7f3a  ";
+    expect((await status()).runtime.instanceName).toBe("Demo-7f3a");
+    const res = await health();
+    expect(res.text.includes("Demo-7f3a")).toBe(false);
+    expect(Object.keys(res.body).sort()).toEqual(FULL_KEYS);
+    for (const invalid of ["x".repeat(33), "dev\u001b[31m", "   "]) {
+      process.env.DECKTERM_INSTANCE_NAME = invalid;
+      expect("instanceName" in (await status()).runtime).toBe(false);
+    }
+  } finally {
+    delete process.env.DECKTERM_INSTANCE_NAME;
+  }
+  // Unset: the answer is the one it was before the setting existed.
+  expect("instanceName" in (await status()).runtime).toBe(false);
+});
+
 // Company sign-in: a caller without a person's session gets only status and
 // release, and learns no more than that when a check fails. Last in the file:
 // it puts this process in OIDC mode.
@@ -168,5 +194,21 @@ test("company sign-in: without a session, status and release only, 200 ok and 50
     expect(failing.cache).toContain("no-store");
   } finally {
     chmodSync(stateDir, 0o700);
+  }
+});
+
+// After the test above this process is in company sign-in mode: without a
+// session neither the status answer nor /api/health tells the name.
+test("company sign-in: without a session the instance name is not readable", async () => {
+  process.env.DECKTERM_INSTANCE_NAME = "Demo-7f3a";
+  try {
+    const signInApp = createWebApp({ healthCacheMs: 0 });
+    const res = await signInApp.fetch(new Request("http://deckterm.test/api/foundation/status"));
+    expect(res.status).toBe(401);
+    expect((await res.text()).includes("Demo-7f3a")).toBe(false);
+    const open = await health(signInApp);
+    expect(open.text.includes("Demo-7f3a")).toBe(false);
+  } finally {
+    delete process.env.DECKTERM_INSTANCE_NAME;
   }
 });

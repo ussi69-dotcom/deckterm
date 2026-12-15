@@ -46,6 +46,7 @@ form; switches take only `1` or `0`. The bounds are in
 | `DECKTERM_PIPE_LOG_MAX_MB` | `16` | Disk space, in MiB, one tmux terminal's pipe log (the copy of its output DeckTerm reads for markers and notifications) may use before what the server has already read is freed. Not used with per-user isolation on: there the root helper's copy program keeps each log at about 16 MiB, a fixed value. |
 | `DECKTERM_HEALTH_MIN_FREE_MB` | `512` | Free space in the state folder, in MiB, below which the health check reports a warning (`0`: no floor). A warning keeps `/api/health` at 200. |
 | `DECKTERM_RELEASE` | the release folder's `RELEASE_ID` file, else `dev` | Release identity that `/api/health` reports. |
+| `DECKTERM_INSTANCE_NAME` | unset (no name) | A short name of this instance, such as `dev`, `OVH` or `Company`, shown beside the brand mark in the desktop toolbar and in the browser tab title (`dev · DeckTerm`), so that a command is not typed into the wrong server. Plain text, trimmed, at most 32 characters, no control characters; any other value is ignored with one start-up warning. The page reads it from `/api/foundation/status`, which needs sign-in; `/api/health` never reports it. |
 
 ## Sign-in and browser boundary
 
