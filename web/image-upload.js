@@ -57,6 +57,14 @@
     return null;
   }
 
+  // The route's form reader takes the part's kind from its file name, so
+  // the name must match the picture (a JPEG named .png was saved as .png).
+  function extensionFor(type) {
+    return (
+      { "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" }[type] || "png"
+    );
+  }
+
   /** What the terminal receives for one uploaded image. */
   function imagePasteText(path) {
     return `${path} `;
@@ -74,14 +82,13 @@
       fetchImpl = (...args) => globalThis.fetch(...args),
       isOnline = () => globalThis.navigator?.onLine !== false,
       refusalText = globalThis.AccessDenied?.refusalText,
-      filename = "clipboard-image.png",
+      filename = `clipboard-image.${extensionFor(blob?.type)}`,
     } = {},
   ) {
     if (!isOnline()) {
       throw uploadProblem("offline", "No connection to DeckTerm.");
     }
     const formData = new FormData();
-    // The route takes the kind from the blob, never from this name.
     formData.append("image", blob, filename);
 
     let response;

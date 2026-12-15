@@ -68,6 +68,27 @@ describe("imagePasteText: what the terminal receives for one image", () => {
 });
 
 describe("uploadImage", () => {
+  test("the form's file name carries the picture's own kind", async () => {
+    // The route's form reader takes the kind from the part's file name, so
+    // a JPEG named .png was saved as .png and an agent reading it by its
+    // name would expect a PNG.
+    const names = [];
+    const fetchImpl = async (url, init) => {
+      names.push(init.body.get("image").name);
+      return answer(200, { success: true, path: "/x/clipboard-1-a.jpg" });
+    };
+    for (const type of ["image/jpeg", "image/png", "image/webp", "image/gif", ""]) {
+      await uploadImage(new Blob(["x"], { type }), { fetchImpl, isOnline: () => true });
+    }
+    expect(names).toEqual([
+      "clipboard-image.jpg",
+      "clipboard-image.png",
+      "clipboard-image.webp",
+      "clipboard-image.gif",
+      "clipboard-image.png",
+    ]);
+  });
+
   test("posts the image as the form field the route reads and returns the path", async () => {
     const calls = [];
     const fetchImpl = async (url, init) => {
