@@ -13,6 +13,7 @@ import {
   parseSeenMap,
   normalizeProgress,
   sessionDisplayTitle,
+  sessionAgentTitle,
   formatActivityAge,
   sessionActivityAt,
   orderSessionsForPanel,
@@ -174,6 +175,27 @@ test("sessionDisplayTitle prefers a name, then the cwd basename, never a UUID", 
   expect(sessionDisplayTitle({ id: "0f3e9a1c-aaaa", cwd: "" })).toBe(
     "Terminal",
   );
+});
+
+// The session title (audit 2026-12-11, H3): an agent session is named after
+// the title its agent set (cleaned by the server), so two agents in one
+// folder read apart. A name the person gave still wins; a plain shell's
+// title never replaces the folder.
+test("sessionDisplayTitle names an agent session by its title; a given name wins; a shell never", () => {
+  const claude = { id: "t1", cwd: "/srv/shop-api", agentName: "claude", agentTitle: "Fix the login bug" };
+  expect(sessionDisplayTitle(claude)).toBe("Fix the login bug");
+  expect(sessionDisplayTitle({ ...claude, name: "billing" })).toBe("billing");
+  expect(sessionDisplayTitle({ ...claude, agentName: null })).toBe("shop-api");
+  expect(sessionDisplayTitle({ ...claude, agentTitle: "   " })).toBe("shop-api");
+  expect(sessionDisplayTitle({ ...claude, agentTitle: null })).toBe("shop-api");
+  expect(sessionDisplayTitle({ ...claude, agentTitle: 42 })).toBe("shop-api");
+});
+
+test("sessionAgentTitle is the trimmed title of an agent session, else empty", () => {
+  expect(sessionAgentTitle({ agentName: "codex", agentTitle: " Write the tests " })).toBe("Write the tests");
+  expect(sessionAgentTitle({ agentName: null, agentTitle: "user@host: ~" })).toBe("");
+  expect(sessionAgentTitle({ agentName: "codex", agentTitle: { toString: () => "x" } })).toBe("");
+  expect(sessionAgentTitle(null)).toBe("");
 });
 
 test("formatActivityAge renders short relative ages", () => {
@@ -528,4 +550,52 @@ test("app.js: another notice of the session replaces the needs-input toast and i
   expect(toasts.get("attention:api").title).toBe("api: Agent finished");
   page.syncNeedsInputToasts();
   expect(toasts.has("attention:api")).toBe(true);
+});
+
+// The session title on tabs: the real tab-label methods of app.js.
+function loadTabPage() {
+  const names = ["workspaceTabLabel", "formatCwdLabel", "composeWorkspaceTooltip"];
+  const body = "return ({\n" + names.map(appMethod).join(",\n") + "\n});";
+  return new Function("window", body)({ TaskSignals: TaskSignalsModule });
+}
+
+test("app.js: a tab is named after its agent's session title, the folder otherwise", () => {
+  const page = loadTabPage();
+  const claude = { id: "a", cwd: "/srv/shop-api", agentName: "claude", agentTitle: "Fix the login bug" };
+  const codex = { id: "c", cwd: "/srv/shop-api", agentName: "codex", agentTitle: "Write the tests" };
+  const shell = { id: "b", cwd: "/srv/shop-api", agentName: null, agentTitle: "user@host: ~" };
+  expect(page.workspaceTabLabel([claude], claude, claude.cwd)).toEqual({ label: "Fix the login bug", source: "title" });
+  expect(page.workspaceTabLabel([shell], shell, shell.cwd)).toEqual({ label: "shop-api", source: "folder" });
+  // A name the person gave wins over the title.
+  const named = { ...claude, name: "billing" };
+  expect(page.workspaceTabLabel([named], named, named.cwd)).toEqual({ label: "billing", source: "name" });
+  // A split tab follows the pane in use.
+  expect(page.workspaceTabLabel([claude, codex], codex, codex.cwd).label).toBe("Write the tests");
+  expect(page.workspaceTabLabel([claude, shell], shell, shell.cwd).label).toBe("shop-api");
+  // Nothing known yet: the folder.
+  expect(page.workspaceTabLabel([], null, "/srv/web")).toEqual({ label: "web", source: "folder" });
+});
+
+test("app.js: a titled tab's tooltip starts with the title and keeps the folder", () => {
+  const page = loadTabPage();
+  const snapshot = {
+    isMergedWorkspace: false,
+    cwd: "/srv/shop-api",
+    count: 1,
+    descriptors: [],
+    tabLabel: "Fix the login bug",
+    tabLabelSource: "title",
+  };
+  expect(page.composeWorkspaceTooltip(snapshot).split("\n").slice(0, 2)).toEqual([
+    "Fix the login bug",
+    "/srv/shop-api",
+  ]);
+  const plain = { ...snapshot, tabLabel: "shop-api", tabLabelSource: "folder" };
+  expect(page.composeWorkspaceTooltip(plain).split("\n")[0]).toBe("/srv/shop-api");
+});
+
+test("app.js: each session-list refresh takes the title through sessionAgentTitle", () => {
+  expect(APP_TEXT).toContain(
+    "terminal.agentTitle = window.TaskSignals?.sessionAgentTitle?.(next) || null;",
+  );
 });

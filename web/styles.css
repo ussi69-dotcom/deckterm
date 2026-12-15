@@ -1016,6 +1016,14 @@ body {
   column-gap: 4px;
 }
 
+/* The session title (audit 2026-12-11, H3): a tab named after its agent's
+   title, or a name the person gave, can be long. It ends in an ellipsis at
+   every copy-fit stage (after the stage rules above, which clip). */
+.tab[data-label-source="title"] .tab-label,
+.tab[data-label-source="name"] .tab-label {
+  text-overflow: ellipsis;
+}
+
 .tab[data-copy-fit="cramped"] .tab-copy {
   row-gap: 1px;
 }
@@ -5722,6 +5730,13 @@ body.chrome-mobile .tab-label {
   min-width: 2em;
   max-width: none;
   text-overflow: ellipsis;
+}
+
+/* A phone tab named after an agent's title stays about as narrow as one
+   named after a short folder: the title is cut with an ellipsis. */
+body.chrome-mobile .tab[data-label-source="title"] .tab-label,
+body.chrome-mobile .tab[data-label-source="name"] .tab-label {
+  max-width: 7em;
 }
 
 body.chrome-mobile .tab-signal-badge {

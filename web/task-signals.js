@@ -230,9 +230,24 @@ function normalizeProgress(progress) {
   };
 }
 
+// The title an agent set for its session (OSC 0/2), as the server sends it
+// with the session list: already cleaned there, and only for a session in
+// which DeckTerm knows an agent runs. Program-controlled text: shown as text,
+// never acted on. "" when there is none.
+function sessionAgentTitle(session) {
+  if (!session?.agentName) return "";
+  const title = session.agentTitle;
+  return typeof title === "string" ? title.trim() : "";
+}
+
+// A session's name in lists and tabs: the name a person gave, then the
+// agent's own session title (audit 2026-12-11, H3: two agents in one folder
+// otherwise read the same), then the folder's last segment.
 function sessionDisplayTitle(session) {
   const name = String(session?.name || "").trim();
   if (name) return name;
+  const title = sessionAgentTitle(session);
+  if (title) return title;
   const cwd = String(session?.cwd || "").trim();
   if (!cwd) return "Terminal";
   const trimmed = cwd.replace(/\/+$/, "");
@@ -400,6 +415,7 @@ const TaskSignals = {
   pruneSeenMap,
   normalizeProgress,
   sessionDisplayTitle,
+  sessionAgentTitle,
   formatActivityAge,
   sessionActivityAt,
   orderSessionsForPanel,
@@ -434,6 +450,7 @@ if (typeof exports !== "undefined") {
   exports.pruneSeenMap = pruneSeenMap;
   exports.normalizeProgress = normalizeProgress;
   exports.sessionDisplayTitle = sessionDisplayTitle;
+  exports.sessionAgentTitle = sessionAgentTitle;
   exports.formatActivityAge = formatActivityAge;
   exports.sessionActivityAt = sessionActivityAt;
   exports.orderSessionsForPanel = orderSessionsForPanel;

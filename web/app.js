@@ -13774,6 +13774,9 @@ class TerminalManager {
             // The "needs you" card (needs-you-card.js) and the question this
             // page already answered, kept only while the agent still waits.
             terminal.needsYou = next.needsYou ?? null;
+            // The agent's session title names the tab (server-cleaned; only
+            // while an agent runs).
+            terminal.agentTitle = window.TaskSignals?.sessionAgentTitle?.(next) || null;
             terminal.needsYouAnswered =
               window.NeedsYouCard?.keepAnsweredFingerprint?.(
                 terminal.needsYouAnswered,
@@ -13965,6 +13968,7 @@ class TerminalManager {
     }).primarySignal;
     const folderLabels = this.getWorkspaceFolderLabels(terminals, cwd);
     const folderPaths = this.getWorkspaceFolderPaths(terminals, cwd);
+    const singleLabel = this.workspaceTabLabel(terminals, activeTerminal, cwd);
     const sourceWorkspaceIds = this.getWorkspaceSourceIds(
       terminals,
       workspaceId,
@@ -14001,7 +14005,8 @@ class TerminalManager {
       statusSummary: this.summarizeWorkspaceValues(statusLabels, 2),
       tabLabel: isMergedWorkspace
         ? this.summarizeWorkspaceValues(folderLabels, 2)
-        : this.formatCwdLabel(cwd),
+        : singleLabel.label,
+      tabLabelSource: isMergedWorkspace ? "folder" : singleLabel.source,
       tabMeta: isMergedWorkspace
         ? this.summarizeWorkspaceValues(statusLabels, 2)
         : "",
@@ -14014,12 +14019,30 @@ class TerminalManager {
     };
   }
 
+  // A tab's name (audit 2026-12-11, H3): the name a person gave, then the
+  // session title of the agent in the pane in use (several agents in one
+  // folder read apart), then the folder. `source` says which ("name",
+  // "title", "folder"); the stylesheet caps a name or title on a phone.
+  workspaceTabLabel(terminals = [], activeTerminal = null, cwd = "") {
+    const terminal = activeTerminal || terminals[0] || null;
+    const name = String(terminal?.name || "").trim();
+    if (name) return { label: name, source: "name" };
+    const title = window.TaskSignals?.sessionAgentTitle?.(terminal) || "";
+    if (title) return { label: title, source: "title" };
+    return { label: this.formatCwdLabel(cwd), source: "folder" };
+  }
+
   composeWorkspaceTooltip(snapshot) {
     const lines = [
       snapshot.isMergedWorkspace
         ? `Folders: ${snapshot.folderPaths.join(" • ") || "Terminal"}`
         : snapshot.cwd || "Terminal",
     ];
+    // A tab named after its agent's title keeps its folder here, under the
+    // whole title (the label may end in an ellipsis).
+    if (snapshot.tabLabelSource === "title" && snapshot.tabLabel) {
+      lines.unshift(snapshot.tabLabel);
+    }
     lines.push(
       `Workspace: ${snapshot.count} terminal${snapshot.count === 1 ? "" : "s"}`,
     );
@@ -14629,7 +14652,9 @@ class TerminalManager {
     );
     const blended = TerminalColors.blendWorkspaceColors(snapshot.colors);
 
+    // textContent: an agent's title is program-controlled text, never markup.
     if (labelEl) labelEl.textContent = snapshot.tabLabel || snapshot.label;
+    tab.dataset.labelSource = snapshot.tabLabelSource || "folder";
     if (metaEl) {
       metaEl.textContent = snapshot.tabMeta || "";
       metaEl.hidden = !snapshot.tabMeta;

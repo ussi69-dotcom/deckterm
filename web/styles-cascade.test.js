@@ -1018,3 +1018,21 @@ test("a narrow phone tab strip drops the tab's decoration, then its number, neve
   // Wider screens keep 8 px.
   expect(resolve("body.chrome-mobile .toolbar-row-1", "gap")).toBe("8px");
 });
+
+// The session title (audit 2026-12-11, H3): a tab named after its agent's
+// title (or a name the person gave) can be long. Its label ends in an
+// ellipsis at every copy-fit stage, so the rule must come after the stage
+// rules that set "clip"; on a phone it is capped so the tab stays as narrow
+// as a folder-named one.
+test("a tab named after a title ends in an ellipsis and stays narrow on a phone", () => {
+  const lastIndex = (selector) =>
+    rules.reduce((found, rule, i) => (rule.selectors.includes(selector) ? i : found), -1);
+  for (const source of ["title", "name"]) {
+    const desktop = `.tab[data-label-source="${source}"] .tab-label`;
+    expect(resolve(desktop, "text-overflow")).toBe("ellipsis");
+    expect(lastIndex(desktop)).toBeGreaterThan(lastIndex('.tab[data-copy-fit="wrapped"] .tab-label'));
+    const phone = `body.chrome-mobile .tab[data-label-source="${source}"] .tab-label`;
+    expect(resolve(phone, "max-width", () => false)).toMatch(/^\d+(\.\d+)?em$/);
+    expect(lastIndex(phone)).toBeGreaterThan(lastIndex("body.chrome-mobile .tab-label"));
+  }
+});

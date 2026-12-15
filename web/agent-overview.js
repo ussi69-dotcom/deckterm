@@ -347,6 +347,18 @@
     return parts[parts.length - 1] || trimmed;
   }
 
+  // The default row title: the name a person gave, then the agent's own
+  // session title (sent cleaned with the session list, only for a session
+  // that runs an agent), then the folder. The page passes
+  // TaskSignals.sessionDisplayTitle, which reads the same way.
+  function defaultTitle(s) {
+    const name = String(s?.name || "").trim();
+    if (name) return name;
+    const title =
+      s?.agentName && typeof s.agentTitle === "string" ? s.agentTitle.trim() : "";
+    return title || lastPathSegment(s?.cwd) || "Terminal";
+  }
+
   function groupKeyFor(session) {
     return trimPath(session?.projectRoot) || trimPath(session?.cwd) || "";
   }
@@ -552,7 +564,7 @@
     const getTitle =
       typeof options.getTitle === "function"
         ? options.getTitle
-        : (s) => s?.name || lastPathSegment(s?.cwd) || "Terminal";
+        : defaultTitle;
     const opts = { activeVisibleId: options.activeVisibleId || null };
     const target = nextTarget(sessions, seenMap, opts);
     if (!target) {
@@ -787,7 +799,7 @@
   function renderAgentListHtml(sessions, seenMap, options = {}) {
     const {
       activeVisibleId = null,
-      getTitle = (s) => s?.name || lastPathSegment(s?.cwd) || "Terminal",
+      getTitle = defaultTitle,
       getAge = () => "",
     } = options;
     const opts = { activeVisibleId };

@@ -73,6 +73,8 @@
       "On a phone, an agent's question shows as a card: a tap on an answer sends that one key, Hide folds the card",
     "attention-dot":
       "A dot on a tab means an agent there finished, hit an error or needs your input",
+    "session-title":
+      "A tab or Agents row shows the title the agent gave its session; the folder is in its tooltip and group",
     "agent-resume":
       "After a reboot or a tmux crash, one tap reopens the agent's conversation in its old folder",
     "scroll-handle":
@@ -159,6 +161,7 @@
     { title: "Quick replies", featureId: "quick-replies" },
     { title: "Needs-you card", featureId: "needs-you-card" },
     { title: "Attention dot", featureId: "attention-dot" },
+    { title: "Session titles", featureId: "session-title" },
     { title: "Resume", featureId: "agent-resume" },
     { title: "Copy from programs", featureId: "terminal-copy" },
   ]);
