@@ -418,6 +418,59 @@ test("readPipeDelta says it skipped only when it did", async () => {
   expect((await b.readPipeDelta(spool, 4 * MiB)).skipped).toBeUndefined();
 });
 
+// A read can end inside a character: the capture program appends output in
+// the pieces it got, a read takes at most 1 MiB, and a reader far behind
+// resumes at an offset counted in bytes. Each cut falls on a character
+// boundary, so no replacement character (U+FFFD) is made from half of one.
+test("readPipeDelta reads a character the spool holds only part of whole on the next read", async () => {
+  const b = selfBackend(dir);
+  const spool = join(dir, "pipe.log");
+  const text = "Příliš ─ ✳ 🙂 𝄞 end";
+  const bytes = Buffer.from(text);
+  for (let cut = 0; cut <= bytes.length; cut++) {
+    writeFileSync(spool, bytes.subarray(0, cut));
+    const first = await b.readPipeDelta(spool, 0);
+    writeFileSync(spool, bytes);
+    const second = await b.readPipeDelta(spool, first.offset);
+    expect({ cut, text: first.chunk + second.chunk }).toEqual({ cut, text });
+    expect(second.offset).toBe(bytes.length);
+  }
+});
+
+test("readPipeDelta ends a 1 MiB read on a character boundary", async () => {
+  const MiB = 1024 * 1024;
+  const spool = join(dir, "pipe.log");
+  // The 1 MiB cut falls inside the first "─" (three bytes).
+  const text = "a".repeat(MiB - 1) + "─".repeat(1000);
+  writeFileSync(spool, text);
+  const b = selfBackend(dir);
+  let offset = 0;
+  let read = "";
+  while (offset < Buffer.byteLength(text)) {
+    const delta = await b.readPipeDelta(spool, offset);
+    read += delta.chunk;
+    offset = delta.offset;
+  }
+  expect(read.includes("\uFFFD")).toBe(false);
+  expect(read === text).toBe(true);
+});
+
+test("readPipeDelta resumes a reader far behind at a character boundary", async () => {
+  const MiB = 1024 * 1024;
+  const spool = join(dir, "pipe.log");
+  // 12 MiB of "─" (three bytes each): the newest MiB starts inside one.
+  const count = 4 * MiB;
+  writeFileSync(spool, "─".repeat(count));
+  expect((3 * count - MiB) % 3).not.toBe(0);
+  const b = selfBackend(dir);
+  const delta = await b.readPipeDelta(spool, 0);
+  expect(delta.skipped).toBe(true);
+  expect(delta.offset).toBe(3 * count);
+  expect(delta.chunk.includes("\uFFFD")).toBe(false);
+  expect(delta.chunk === "─".repeat(delta.chunk.length)).toBe(true);
+  expect(delta.chunk.length).toBe(Math.floor(MiB / 3));
+});
+
 test("readPipeDelta returns empty for a missing spool", async () => {
   const b = backend(dir);
   const delta = await b.readPipeDelta(join(dir, "nope", "pipe.log"), 0);

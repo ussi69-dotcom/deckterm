@@ -33,6 +33,7 @@ import type {
   TmuxSessionLiveness,
 } from "./tmux-terminal-backend";
 import type { TmuxScrollState } from "./tmux-scroll-state";
+import { decodeLogBytes } from "./terminal-output-decoder";
 
 /**
  * B2 brokered tmux backend (design §5). A per-uid `TerminalBackend` whose every
@@ -699,9 +700,15 @@ export class BrokeredTmuxBackend implements TerminalBackend {
         const read = readSync(fd, buf, 0, length, offset);
         const sizeAfter = fstatSync(fd).size;
         if (sizeAfter - offset <= BROKERED_PIPE_KEEP_BYTES) {
+          // Cut on character boundaries: an unfinished last character stays
+          // for the next read, and after a skip the read does not begin with
+          // the end of a character it skipped.
+          const { text, consumed } = decodeLogBytes(buf.subarray(0, read), {
+            fromArbitraryOffset: skipped,
+          });
           const delta: TmuxPipeDelta = {
-            chunk: buf.subarray(0, read).toString("utf8"),
-            offset: offset + read,
+            chunk: text,
+            offset: offset + consumed,
           };
           if (skipped) delta.skipped = true;
           return delta;

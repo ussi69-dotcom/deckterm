@@ -27,6 +27,7 @@ import {
   tmuxPipeCommandLiteral,
 } from "../tmux-format";
 import { runBoundedCommand, type BoundedCommandResult } from "./bounded-command";
+import { decodeLogBytes, logTextEndOffset } from "./terminal-output-decoder";
 import {
   parseTmuxScrollState,
   TMUX_SCROLL_STATE_FORMAT,
@@ -1146,9 +1147,12 @@ export class TmuxTerminalBackend implements TerminalBackend {
         return { chunk: "", offset };
       }
 
-      const nextOffset = fileStat.size;
-      const chunk = await Bun.file(pipePath).slice(offset, nextOffset).text();
-      return { chunk, offset: nextOffset };
+      // tmux appends output in the pieces it read it in, so the log can end
+      // inside a character: the read stops before it, and the next read
+      // takes it whole.
+      const bytes = await Bun.file(pipePath).slice(offset, fileStat.size).bytes();
+      const { text, consumed } = decodeLogBytes(bytes);
+      return { chunk: text, offset: offset + consumed };
     } catch {
       return { chunk: "", offset: currentOffset };
     }
@@ -1493,7 +1497,10 @@ export class TmuxTerminalBackend implements TerminalBackend {
     }
 
     try {
-      return { pipePath, pipeOffset: (await stat(pipePath)).size };
+      // From the end of the log, but before a character tmux has written
+      // only part of, so the first read does not begin inside it.
+      const size = (await stat(pipePath)).size;
+      return { pipePath, pipeOffset: await logTextEndOffset(pipePath, size) };
     } catch {
       return { pipePath, pipeOffset: 0 };
     }
