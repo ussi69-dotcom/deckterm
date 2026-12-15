@@ -22,7 +22,8 @@ import {
   writeSync,
 } from "node:fs";
 import { dirname, resolve } from "node:path";
-import webpush from "web-push";
+// A named import: web-push 4 is an ES module with no default export.
+import { generateVAPIDKeys } from "web-push";
 
 const PUBLIC_NAME = "DECKTERM_VAPID_PUBLIC_KEY";
 const PRIVATE_NAME = "DECKTERM_VAPID_PRIVATE_KEY";
@@ -147,7 +148,7 @@ export function rotateVapidKeys(
   envPathInput: string,
   {
     now = new Date(),
-    generate = (): VapidKeyPair => webpush.generateVAPIDKeys(),
+    generate = (): VapidKeyPair => generateVAPIDKeys(),
     write,
     beforeCommit,
   }: {

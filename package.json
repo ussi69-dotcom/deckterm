@@ -31,7 +31,7 @@
     "@hono/cloudflare-access": "0.4.1",
     "hono": "4.13.27",
     "oauth4webapi": "3.8.9",
-    "web-push": "3.6.7"
+    "web-push": "4.0.0"
   },
   "devDependencies": {
     "@codemirror/lang-cpp": "^6.0.3",
