@@ -123,6 +123,12 @@ if [[ ! -d "$source_dir" ]]; then
   echo "Source directory not found: $source_dir" >&2
   exit 1
 fi
+# The source folder is read again after a change of folder (the manifest check
+# runs from the driver's own folder), where a relative path would name another
+# folder. Made absolute once, against the folder the driver was started in.
+if [[ "$source_dir" != /* ]]; then
+  source_dir=$(cd -- "$source_dir" && pwd -P)
+fi
 # The settings file is used after changes of folder (the backup, the first
 # install's state question, the trial server) and the release's .env link
 # points to it as written, so a relative path would name another file in each

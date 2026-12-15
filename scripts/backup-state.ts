@@ -568,7 +568,17 @@ export async function keepFromSettingsFile(
     bytes = readFileSync(path);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
-    if (code === "ENOENT") return { problem: "there is no such file", missing: true };
+    if (code === "ENOENT") {
+      // The name can be a link whose target is gone: a release's .env is a
+      // link to the shared settings file. Something was meant to be read
+      // there, so this is not "nothing was set".
+      try {
+        if (lstatSync(path).isSymbolicLink()) return { problem: "it is a link that leads nowhere" };
+      } catch {
+        // No entry of that name at all.
+      }
+      return { problem: "there is no such file", missing: true };
+    }
     return {
       problem:
         code === "EACCES" || code === "EPERM"
@@ -641,7 +651,8 @@ const HOW_TO_WRITE = `write the number alone on its line, with no comment after 
  * A value that is set but is not a number, and a named settings file that
  * exists but cannot be read or understood, never delete: the backup runs,
  * deletes no older set in that run (prune: false) and one line on stderr
- * says why. A named file that does not exist means the default, with one
+ * says why (a link whose target is gone counts as a file that cannot be
+ * read). A named file that does not exist means the default, with one
  * line (the wrapper names its release's settings file, which an installed
  * release always has, so its absence is worth saying). No value is printed.
  * Without --settings-file no settings file is read: the tool never guesses

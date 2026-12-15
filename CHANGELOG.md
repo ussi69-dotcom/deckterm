@@ -7,6 +7,11 @@ release candidate.
 
 ## [Unreleased]
 
+### Fixed
+
+- The backup command `scripts/backup-state.sh` deletes no older backup set when its release's settings file is a link whose target is gone, and says so in one line. Before, it treated the link as a missing file and kept the default of 7 sets, also where the settings named a larger number.
+- The release driver `scripts/deploy_release.sh` takes a relative `SOURCE_DIR` for a release that carries a manifest. It checked the manifest from its own folder, where the relative path named another folder, and refused the release with a sentence about a manifest that does not match. The driver now makes the path absolute once, against the folder it was started in.
+
 ## [1.0.0-rc.6] - 2026-12-14
 
 ### Fixed

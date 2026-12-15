@@ -89,7 +89,7 @@ form; switches take only `1` or `0`. The bounds are in
 | `DECKTERM_SESSION_RETENTION_DAYS` | `30` | Days ended session rows are kept. |
 | `DECKTERM_STATE_EVENT_RETENTION_DAYS` | `2` | Days replay-only state events are kept, also for live sessions. |
 | `DECKTERM_RETENTION_DISABLED` | unset | `1` turns the retention job off. |
-| `DECKTERM_BACKUP_KEEP` | `7` | Backup sets kept by `scripts/backup-state.sh`: the timer units set it; a hand-run reads it from the release's settings file. A value that is not a number deletes no older set and says so. |
+| `DECKTERM_BACKUP_KEEP` | `7` | Backup sets kept by `scripts/backup-state.sh`: the timer units set it; a hand-run reads it from the release's settings file. A value that is not a number deletes no older set and says so, and so does a settings file that cannot be read or is a link whose target is gone. |
 | `DECKTERM_DOCTOR_ENV` | the running unit's first `EnvironmentFile=`, else `.env` in the working folder | Settings file the Setup doctor reads. |
 | `DECKTERM_DOCTOR_SCRIPT` | `scripts/doctor.sh` | Command-line doctor the Setup panel runs. |
 | `DECKTERM_VAPID_PUBLIC_KEY`, `DECKTERM_VAPID_PRIVATE_KEY`, `DECKTERM_VAPID_SUBJECT` | unset | Key pair and contact for background push notifications (`docs/operations-guide.md`). |

@@ -11,6 +11,7 @@ import {
   readFileSync,
   readdirSync,
   readlinkSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -19,7 +20,7 @@ import {
 } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { MANIFEST_NAME, buildManifestText } from "../scripts/release-manifest";
 import { cpSync } from "node:fs";
 
@@ -1778,6 +1779,43 @@ test("the right RELEASE_MANIFEST_SHA256 installs, and both checks are given it",
   expect(readlinkSync(setup.currentLink)).toBe(releaseDir);
   await expectPortClosed(candidatePort);
 }, 30_000);
+
+// The manifest check runs from the driver's own folder, where a relative
+// SOURCE_DIR would name another folder. The driver makes it absolute once,
+// against the folder it was started in, so the folder that is checked is the
+// folder that is copied.
+test("a relative SOURCE_DIR names the folder below the one the driver was started in, for the manifest check too", async () => {
+  const setup = createDeployFixture(false);
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const env = deployEnv(setup, targetPort, candidatePort);
+  const calls = useLoggingBun(setup, env, 97);
+  makeArchiveSource(setup);
+  const pinned = manifestSha256(setup.sourceDir);
+  env.RELEASE_MANIFEST_SHA256 = pinned;
+  env.SOURCE_DIR = basename(setup.sourceDir);
+  const deployed = await runShell(driver, ["relative-source"], env, dirname(setup.sourceDir));
+  expect(deployed.exitCode, deployed.stderr).toBe(0);
+  const releaseDir = join(setup.deployRoot, "releases", "relative-source");
+  const tool = join(repoRoot, "scripts", "release-manifest.ts");
+  expect(bunCalls(calls).filter((line) => line.includes("release-manifest.ts verify"))).toEqual([
+    "--no-env-file --config=/dev/null " + tool + " verify " + realpathSync(setup.sourceDir) + " --manifest-sha256 " + pinned,
+    "--no-env-file --config=/dev/null " + tool + " verify " + releaseDir + " --manifest-sha256 " + pinned,
+  ]);
+  expect(readlinkSync(setup.currentLink)).toBe(releaseDir);
+  expect(readFileSync(join(releaseDir, "VERSION"), "utf8")).toStartWith("9.9.9\n");
+  await expectPortClosed(candidatePort);
+}, 30_000);
+
+test("a relative SOURCE_DIR that names no folder is refused as before, with the path as given", async () => {
+  const setup = createDeployFixture(false);
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const env = deployEnv(setup, targetPort, candidatePort);
+  env.SOURCE_DIR = "no-such-folder-here";
+  const refused = await runShell(driver, ["relative-missing"], env, dirname(setup.sourceDir));
+  expect(refused.exitCode).toBe(1);
+  expect(refused.stderr).toContain("Source directory not found: no-such-folder-here");
+  expect(existsSync(join(setup.deployRoot, "releases", "relative-missing"))).toBe(false);
+});
 
 test("an archive's release copy has no group or other write permission, whatever the incoming modes", async () => {
   const setup = createDeployFixture(false);

@@ -562,6 +562,28 @@ describe("the number of backup sets to keep", () => {
     });
   }
 
+  // In a release the settings file is a link to the shared one. A link whose
+  // target is gone is not "nothing was set": something was meant to be read
+  // there, so the run deletes nothing.
+  test("a settings file that is a link that leads nowhere: no older set is deleted, one line says so, the backup runs", async () => {
+    const { release, stateDir, home, elsewhere } = scratchRelease(null);
+    symlinkSync(join(release, "..", "shared-settings-that-are-gone"), join(release, ".env"));
+    await olderSets(stateDir, 8);
+
+    const r = runWrapper(release, stateDir, home, elsewhere);
+
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout.trim()).toStartWith(join(stateDir, "backups"));
+    const lines = r.stderr.trim().split("\n");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(KEEP_LINE);
+    expect(lines[0]).toContain(join(release, ".env"));
+    expect(lines[0]).toContain("it is a link that leads nowhere");
+    expect(lines[0]).toContain(NOTHING_DELETED);
+    // Eight older sets and the new one all stay.
+    expect(manifests(stateDir)).toHaveLength(9);
+  });
+
   test("a settings file that does not exist: the default 7 applies and one line says so", async () => {
     const { release, stateDir, home, elsewhere } = scratchRelease(null);
     await olderSets(stateDir, 8);
