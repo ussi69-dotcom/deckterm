@@ -261,3 +261,11 @@ test("the Next line names what the button says", () => {
   expect(text).toContain("Next done");
   expect(text.length).toBeLessThanOrEqual(MAX_DESCRIPTION_LENGTH);
 });
+
+test("the Compose sheet's Add photo button and its intro say what a photo does", () => {
+  const line = describeAction("compose-photo");
+  expect(line).toMatch(/photo/i);
+  expect(line).toMatch(/path/);
+  expect(line.length).toBeLessThanOrEqual(MAX_DESCRIPTION_LENGTH);
+  expect(PANEL_INTROS.compose).toMatch(/photo/i);
+});

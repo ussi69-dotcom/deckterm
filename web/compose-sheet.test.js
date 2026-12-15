@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
   COMPOSE_HISTORY_ENTRY_MAX_CHARS,
+  COMPOSE_IMAGES_MAX,
+  ComposeSheet,
+  composeImageNotice,
   COMPOSE_HISTORY_MAX,
   COMPOSE_HISTORY_STORAGE_KEY,
   COMPOSE_SUBMIT_DELAY_MS,
@@ -17,6 +20,7 @@ import {
   saveComposeHistory,
   scheduleDeferredSubmit,
 } from "./compose-sheet.js";
+import { checkImageForUpload, imagePasteText } from "./image-upload.js";
 
 describe("prepareComposeText / planComposeSend", () => {
   test("normalises line endings and drops trailing whitespace", () => {
@@ -381,5 +385,424 @@ describe("compose history privacy", () => {
     expect(purgeLegacyComposeHistory(broken)).toBe(false);
     expect(clearComposeHistory(null)).toBe(false);
     expect(purgeLegacyComposeHistory(undefined)).toBe(false);
+  });
+});
+
+// --- Photos (the Compose sheet's "Add photo") --------------------------------
+
+describe("planComposeSend with photos", () => {
+  test("each photo's text first, then the person's words, as one message", () => {
+    const plan = planComposeSend("what is wrong here?\n", {
+      imageTexts: ["/h/a.png ", "/h/b.jpg "],
+    });
+    expect(plan).toEqual({
+      text: "/h/a.png /h/b.jpg what is wrong here?",
+      submit: true,
+      submitDelayMs: COMPOSE_SUBMIT_DELAY_MS,
+    });
+  });
+
+  test("photos alone are a message; no trailing space before the Enter", () => {
+    expect(planComposeSend("  ", { imageTexts: ["/h/a.png "] })?.text).toBe("/h/a.png");
+  });
+
+  test("Insert without Enter carries the photos too", () => {
+    expect(
+      planComposeSend("x", { submit: false, imageTexts: ["/h/a.png "] }),
+    ).toMatchObject({ text: "/h/a.png x", submit: false });
+  });
+
+  test("no words and no photos is still nothing", () => {
+    expect(planComposeSend("", { imageTexts: [] })).toBeNull();
+    expect(planComposeSend("", { imageTexts: ["", null] })).toBeNull();
+  });
+
+  test("at most four photos per message", () => {
+    expect(COMPOSE_IMAGES_MAX).toBe(4);
+  });
+});
+
+describe("composeImageNotice: a failed photo in plain words", () => {
+  test("too large, not a picture, refused, offline, too many", () => {
+    const large = composeImageNotice({ reason: "too-large", name: "IMG_1.jpg" });
+    expect(large.kind).toBe("error");
+    expect(large.title).toBe("Photo too large");
+    expect(large.body).toContain("10 MB");
+    expect(large.body).toContain("IMG_1.jpg");
+
+    const notImage = composeImageNotice({ reason: "not-image", name: "notes.pdf" });
+    expect(notImage.title).toBe("Not a picture DeckTerm can send");
+    expect(notImage.body).toContain("PNG, JPEG, GIF or WebP");
+
+    const refused = composeImageNotice({
+      reason: "refused",
+      message: "Your home folder is not one of the folders you were given.",
+    });
+    expect(refused.title).toBe("Photo not uploaded");
+    expect(refused.body).toContain("Your home folder is not one of the folders");
+
+    const offline = composeImageNotice({ reason: "offline" });
+    expect(offline.title).toBe("Photo not uploaded: no connection");
+    expect(offline.body).toContain("message is still here");
+
+    const many = composeImageNotice({ reason: "too-many" });
+    expect(many.title).toBe("At most 4 photos per message");
+  });
+});
+
+// A small stand-in for the page, enough for the sheet's own DOM.
+function fakeDocument() {
+  const doc = { body: null, activeElement: null };
+  const make = (tag) => {
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      children: [],
+      parentNode: null,
+      attributes: {},
+      dataset: {},
+      listeners: {},
+      hidden: false,
+      disabled: false,
+      value: "",
+      textContent: "",
+      files: [],
+      clicks: 0,
+      setAttribute(name, value) {
+        this.attributes[name] = String(value);
+      },
+      getAttribute(name) {
+        return name in this.attributes ? this.attributes[name] : null;
+      },
+      removeAttribute(name) {
+        delete this.attributes[name];
+      },
+      addEventListener(type, fn) {
+        (this.listeners[type] ||= []).push(fn);
+      },
+      dispatch(type, extra = {}) {
+        const event = {
+          type,
+          target: this,
+          stopPropagation() {},
+          preventDefault() {},
+          ...extra,
+        };
+        for (let node = this; node; node = node.parentNode) {
+          for (const fn of node.listeners[type] || []) fn(event);
+        }
+      },
+      click() {
+        this.clicks += 1;
+        if (!this.disabled) this.dispatch("click");
+      },
+      append(...nodes) {
+        for (const node of nodes) this.appendChild(node);
+      },
+      appendChild(node) {
+        node.parentNode?.children.splice(node.parentNode.children.indexOf(node), 1);
+        node.parentNode = this;
+        this.children.push(node);
+        return node;
+      },
+      replaceChildren(...nodes) {
+        for (const child of this.children) child.parentNode = null;
+        this.children = [];
+        this.append(...nodes);
+      },
+      remove() {
+        if (!this.parentNode) return;
+        this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1);
+        this.parentNode = null;
+      },
+      contains(node) {
+        for (let n = node; n; n = n.parentNode) if (n === this) return true;
+        return false;
+      },
+      closest(selector) {
+        for (let n = this; n; n = n.parentNode) if (matches(n, selector)) return n;
+        return null;
+      },
+      focus() {
+        doc.activeElement = this;
+      },
+      blur() {
+        if (doc.activeElement === this) doc.activeElement = null;
+      },
+      setSelectionRange() {},
+      get isConnected() {
+        return doc.body.contains(this);
+      },
+    };
+    const classes = new Set();
+    el.classList = {
+      add: (...names) => names.forEach((n) => classes.add(n)),
+      remove: (...names) => names.forEach((n) => classes.delete(n)),
+      contains: (name) => classes.has(name),
+      toggle: (name, force) => {
+        const on = force === undefined ? !classes.has(name) : Boolean(force);
+        if (on) classes.add(name);
+        else classes.delete(name);
+        return on;
+      },
+    };
+    Object.defineProperty(el, "className", {
+      get: () => [...classes].join(" "),
+      set: (value) => {
+        classes.clear();
+        String(value).split(/\s+/).filter(Boolean).forEach((n) => classes.add(n));
+      },
+    });
+    return el;
+  };
+  const matches = (el, selector) => {
+    if (selector.startsWith(".")) return el.classList.contains(selector.slice(1));
+    const attr = /^\[data-([a-z-]+)\]$/.exec(selector);
+    if (attr) {
+      const key = attr[1].replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      return key in el.dataset;
+    }
+    return el.tagName === selector.toUpperCase();
+  };
+  doc.createElement = make;
+  doc.createElementNS = (_ns, tag) => make(tag);
+  doc.getElementById = () => null;
+  doc.body = make("body");
+  doc.findAll = (selector, root = doc.body) => {
+    const out = [];
+    const walk = (n) => {
+      if (matches(n, selector)) out.push(n);
+      n.children.forEach(walk);
+    };
+    walk(root);
+    return out;
+  };
+  doc.find = (selector, root) => doc.findAll(selector, root)[0] || null;
+  return doc;
+}
+
+function photo(name = "shot.png", { type = "image/png", size = 2048 } = {}) {
+  return { name, type, size };
+}
+
+// A sheet with a controllable upload: each upload waits until the test
+// settles it with done(path) or fail(reason, message).
+function makeSheet() {
+  const doc = fakeDocument();
+  const sent = [];
+  const notices = [];
+  const uploads = [];
+  const urls = { created: [], revoked: [] };
+  const storage = new Map();
+  const sheet = new ComposeSheet({
+    document: doc,
+    mount: doc.body,
+    storage: {
+      getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+      setItem: (key, value) => storage.set(key, value),
+    },
+    onSend: (plan) => {
+      sent.push(plan);
+      return true;
+    },
+    notify: (notice) => notices.push(notice),
+    imageUpload: {
+      checkImageForUpload,
+      imagePasteText,
+      uploadImage: (file) =>
+        new Promise((resolve, reject) => {
+          uploads.push({
+            file,
+            done: (path) => resolve({ path, filename: path.split("/").pop(), size: 1 }),
+            fail: (reason, message = "Upload failed") => {
+              const error = new Error(message);
+              error.reason = reason;
+              reject(error);
+            },
+          });
+        }),
+    },
+    objectUrls: {
+      create: (file) => {
+        const url = `blob:${file.name}`;
+        urls.created.push(url);
+        return url;
+      },
+      revoke: (url) => urls.revoked.push(url),
+    },
+  });
+  sheet.open({ targetLabel: "~/projects" });
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+  return { doc, sheet, sent, notices, uploads, urls, storage, tick };
+}
+
+describe("Compose sheet: Add photo", () => {
+  test("one icon button with a name opens the picker for pictures", () => {
+    const { doc, sheet } = makeSheet();
+    const button = doc.find(".compose-sheet-photo");
+    expect(button).not.toBeNull();
+    expect(button.tagName).toBe("BUTTON");
+    expect(button.type).toBe("button");
+    expect(button.getAttribute("aria-label")).toBe("Add photo");
+    const input = doc.find(".compose-sheet-file");
+    expect(input.type).toBe("file");
+    expect(input.multiple).toBe(true);
+    expect(input.hidden).toBe(true);
+    // The route's four kinds: a phone offers its camera and its gallery.
+    expect(input.accept).toBe("image/png,image/jpeg,image/gif,image/webp");
+    button.click();
+    expect(input.clicks).toBe(1);
+    expect(sheet.els.photo).toBe(button);
+  });
+
+  test("a chosen picture uploads at once and shows a thumbnail with progress", async () => {
+    const { doc, sheet, uploads, tick } = makeSheet();
+    const input = doc.find(".compose-sheet-file");
+    input.files = [photo("screen.png")];
+    input.dispatch("change");
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0].file.name).toBe("screen.png");
+    // The picker is emptied, so the same picture can be chosen again.
+    expect(input.value).toBe("");
+
+    const tray = doc.find(".compose-sheet-images");
+    expect(tray.hidden).toBe(false);
+    const item = doc.find(".compose-sheet-image");
+    expect(item.classList.contains("is-uploading")).toBe(true);
+    expect(doc.find(".compose-sheet-image-thumb", item).src).toBe("blob:screen.png");
+    expect(doc.find(".compose-sheet-image-progress", item).getAttribute("role")).toBe(
+      "progressbar",
+    );
+    // Nothing to send until the upload is done.
+    expect(sheet.els.send.disabled).toBe(true);
+
+    uploads[0].done("/home/demo/.deckterm-clipboard/clipboard-1-a.png");
+    await tick();
+    expect(item.classList.contains("is-uploading")).toBe(false);
+    expect(doc.find(".compose-sheet-image-progress", item)).toBeNull();
+    const remove = doc.find(".compose-sheet-image-remove", item);
+    expect(remove.getAttribute("aria-label")).toBe("Remove photo 1");
+    expect(sheet.els.send.disabled).toBe(false);
+  });
+
+  test("Send types each photo's path, then the text, as one message", async () => {
+    const { sheet, sent, uploads, urls, storage, tick } = makeSheet();
+    sheet.addImages([photo("a.png"), photo("b.jpg", { type: "image/jpeg" })]);
+    uploads[0].done("/h/a.png");
+    uploads[1].done("/h/b.jpg");
+    await tick();
+    sheet.els.input.value = "why does this fail?";
+    sheet.syncButtons();
+    sheet.els.send.click();
+    await tick();
+    expect(sent).toEqual([
+      { text: "/h/a.png /h/b.jpg why does this fail?", submit: true, submitDelayMs: 300 },
+    ]);
+    // Sent: the tray empties, its previews are freed, the sheet closes, and
+    // only the person's words go into the recent list (never a path).
+    expect(sheet.images).toEqual([]);
+    expect(urls.revoked.sort()).toEqual(["blob:a.png", "blob:b.jpg"]);
+    expect(sheet.isOpen).toBe(false);
+    expect(JSON.parse(storage.get(COMPOSE_HISTORY_STORAGE_KEY))).toEqual([
+      "why does this fail?",
+    ]);
+  });
+
+  test("a photo removed before Send is not in the message", async () => {
+    const { doc, sheet, sent, uploads, urls, tick } = makeSheet();
+    sheet.addImages([photo("a.png"), photo("b.png")]);
+    uploads[0].done("/h/a.png");
+    uploads[1].done("/h/b.png");
+    await tick();
+    doc.findAll(".compose-sheet-image-remove")[0].click();
+    expect(urls.revoked).toEqual(["blob:a.png"]);
+    expect(doc.findAll(".compose-sheet-image")).toHaveLength(1);
+    sheet.els.send.click();
+    await tick();
+    expect(sent.map((plan) => plan.text)).toEqual(["/h/b.png"]);
+  });
+
+  test("a photo removed while it uploads never joins the message", async () => {
+    const { doc, sheet, sent, uploads, tick } = makeSheet();
+    sheet.addImages([photo("a.png")]);
+    doc.find(".compose-sheet-image-remove").click();
+    uploads[0].done("/h/a.png");
+    await tick();
+    expect(sheet.images).toEqual([]);
+    sheet.els.input.value = "only words";
+    sheet.syncButtons();
+    sheet.els.send.click();
+    await tick();
+    expect(sent.map((plan) => plan.text)).toEqual(["only words"]);
+  });
+
+  test("closing without Send types nothing; the photos wait like the text", async () => {
+    const { sheet, sent, uploads, tick } = makeSheet();
+    sheet.addImages([photo("a.png")]);
+    uploads[0].done("/h/a.png");
+    await tick();
+    sheet.els.input.value = "draft";
+    sheet.close();
+    await tick();
+    expect(sent).toEqual([]);
+    sheet.open({ targetLabel: "~/projects" });
+    expect(sheet.images.map((image) => image.path)).toEqual(["/h/a.png"]);
+  });
+
+  test("at most four photos: a fifth is not uploaded and the sheet says why", () => {
+    const { sheet, uploads, notices } = makeSheet();
+    sheet.addImages([1, 2, 3, 4, 5].map((n) => photo(`p${n}.png`)));
+    expect(uploads).toHaveLength(4);
+    expect(notices.map((n) => n.title)).toEqual(["At most 4 photos per message"]);
+    expect(sheet.els.photo.disabled).toBe(true);
+  });
+
+  test("too large or not a picture: nothing is uploaded and the text still sends", async () => {
+    const { sheet, sent, uploads, notices, tick } = makeSheet();
+    sheet.addImages([
+      photo("huge.png", { size: 11 * 1024 * 1024 }),
+      photo("notes.pdf", { type: "application/pdf" }),
+    ]);
+    expect(uploads).toHaveLength(0);
+    expect(sheet.images).toHaveLength(0);
+    expect(notices.map((n) => n.title)).toEqual([
+      "Photo too large",
+      "Not a picture DeckTerm can send",
+    ]);
+    sheet.els.input.value = "hello";
+    sheet.syncButtons();
+    sheet.els.send.click();
+    await tick();
+    expect(sent.map((plan) => plan.text)).toEqual(["hello"]);
+  });
+
+  test("a refused or offline upload drops the photo, says why, never blocks Send", async () => {
+    const { sheet, sent, uploads, notices, urls, tick } = makeSheet();
+    sheet.addImages([photo("a.png"), photo("b.png")]);
+    sheet.els.input.value = "words";
+    sheet.syncButtons();
+    uploads[0].fail("refused", "Your home folder is not one of the folders you were given.");
+    uploads[1].fail("offline", "No connection to DeckTerm.");
+    await tick();
+    expect(sheet.images).toEqual([]);
+    expect(urls.revoked.sort()).toEqual(["blob:a.png", "blob:b.png"]);
+    expect(notices.map((n) => n.title)).toEqual([
+      "Photo not uploaded",
+      "Photo not uploaded: no connection",
+    ]);
+    expect(notices[0].body).toContain("Your home folder");
+    expect(sheet.els.send.disabled).toBe(false);
+    sheet.els.send.click();
+    await tick();
+    expect(sent.map((plan) => plan.text)).toEqual(["words"]);
+  });
+
+  test("a message the terminal did not take keeps its photos", async () => {
+    const { sheet, uploads, tick } = makeSheet();
+    sheet.onSend = () => false;
+    sheet.addImages([photo("a.png")]);
+    uploads[0].done("/h/a.png");
+    await tick();
+    expect(await sheet.submit({ submit: true })).toBe(false);
+    expect(sheet.images.map((image) => image.path)).toEqual(["/h/a.png"]);
   });
 });

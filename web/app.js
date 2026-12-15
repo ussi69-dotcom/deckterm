@@ -20940,6 +20940,10 @@ class TerminalManager {
         storage,
         legacyStorage,
         intro: window.FeatureGuide?.PANEL_INTROS?.compose || "",
+        // Photos upload like a desktop image paste (web/image-upload.js);
+        // one that fails is announced through the toast service.
+        imageUpload: window.ImageUpload || null,
+        notify: (notice) => this.notify(notice),
         onSend: (plan) => this.sendComposedText(this.composeTargetId, plan),
         onClose: ({ restoreFocus }) => {
           // On a phone the sheet slides away, inert from now on (look
