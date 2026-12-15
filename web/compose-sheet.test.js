@@ -587,7 +587,7 @@ function photo(name = "shot.png", { type = "image/png", size = 2048 } = {}) {
 
 // A sheet with a controllable upload: each upload waits until the test
 // settles it with done(path) or fail(reason, message).
-function makeSheet() {
+function makeSheet({ prepareImage = null } = {}) {
   const doc = fakeDocument();
   const sent = [];
   const notices = [];
@@ -606,6 +606,7 @@ function makeSheet() {
       return true;
     },
     notify: (notice) => notices.push(notice),
+    prepareImage,
     imageUpload: {
       checkImageForUpload,
       imagePasteText,
@@ -834,5 +835,95 @@ describe("Compose sheet: a photo older than the route keeps it", () => {
     sheet.els.send.click();
     await tick();
     expect(sent.map((plan) => plan.text)).toEqual(["still here"]);
+  });
+});
+
+describe("Compose sheet: a big photo is drawn smaller before it uploads", () => {
+  const MB = 1024 * 1024;
+  const shrunk = { name: "IMG_1.jpg", type: "image/jpeg", size: 2 * MB };
+
+  test("the prepared copy is what uploads; the thumbnail shows the chosen picture", async () => {
+    const seen = [];
+    const { sheet, uploads, notices, urls, tick } = makeSheet({
+      prepareImage: async (file) => {
+        seen.push(file.name);
+        return shrunk;
+      },
+    });
+    sheet.addImages([photo("IMG_1.JPG", { type: "image/jpeg", size: 12 * MB })]);
+    // While it is drawn and uploaded the photo shows as uploading.
+    expect(sheet.images[0].status).toBe("uploading");
+    expect(sheet.els.send.disabled).toBe(true);
+    await tick();
+    expect(seen).toEqual(["IMG_1.JPG"]);
+    expect(uploads.map((u) => u.file)).toEqual([shrunk]);
+    expect(urls.created).toEqual(["blob:IMG_1.JPG"]);
+    expect(notices).toEqual([]);
+    uploads[0].done("/h/IMG_1.jpg");
+    await tick();
+    expect(sheet.images[0].path).toBe("/h/IMG_1.jpg");
+  });
+
+  test("a screenshot the shrinker leaves alone uploads as the same file", async () => {
+    const shot = photo("shot.png", { size: 200_000 });
+    const { sheet, uploads, tick } = makeSheet({ prepareImage: async (file) => file });
+    sheet.addImages([shot]);
+    await tick();
+    expect(uploads[0].file).toBe(shot);
+  });
+
+  test("shrinking failed and the original fits: the original uploads", async () => {
+    const original = photo("a.png", { size: 6 * MB });
+    const { sheet, uploads, tick } = makeSheet({
+      prepareImage: async () => {
+        throw new Error("no canvas");
+      },
+    });
+    sheet.addImages([original]);
+    await tick();
+    expect(uploads.map((u) => u.file)).toEqual([original]);
+  });
+
+  test("shrinking failed and the original is over 10 MB: the plain notice, the words still send", async () => {
+    const { sheet, sent, uploads, notices, urls, tick } = makeSheet({
+      prepareImage: async (file) => file,
+    });
+    sheet.addImages([photo("huge.jpg", { type: "image/jpeg", size: 14 * MB })]);
+    await tick();
+    expect(uploads).toHaveLength(0);
+    expect(sheet.images).toEqual([]);
+    expect(urls.revoked).toEqual(["blob:huge.jpg"]);
+    expect(notices.map((n) => n.title)).toEqual(["Photo too large"]);
+    expect(notices[0].body).toContain("huge.jpg");
+    sheet.els.input.value = "words";
+    sheet.syncButtons();
+    sheet.els.send.click();
+    await tick();
+    expect(sent.map((plan) => plan.text)).toEqual(["words"]);
+  });
+
+  test("a file that is not a picture is refused at once, never handed to the shrinker", () => {
+    let called = 0;
+    const { sheet, notices } = makeSheet({
+      prepareImage: async (file) => {
+        called += 1;
+        return file;
+      },
+    });
+    sheet.addImages([photo("notes.pdf", { type: "application/pdf" })]);
+    expect(called).toBe(0);
+    expect(notices.map((n) => n.title)).toEqual(["Not a picture DeckTerm can send"]);
+  });
+
+  test("removed while it was being drawn: nothing uploads", async () => {
+    let finish;
+    const { doc, sheet, uploads, tick } = makeSheet({
+      prepareImage: () => new Promise((resolve) => (finish = resolve)),
+    });
+    sheet.addImages([photo("a.jpg", { type: "image/jpeg", size: 12 * MB })]);
+    doc.find(".compose-sheet-image-remove").click();
+    finish(shrunk);
+    await tick();
+    expect(uploads).toHaveLength(0);
   });
 });

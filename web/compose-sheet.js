@@ -25,7 +25,10 @@
 // photo's saved path and a space, as that paste does, then the words, all
 // in the one paste. A photo that fails is dropped with a notice and never
 // holds the words back; one removed, or still in the sheet when it closes,
-// is typed nowhere. At most COMPOSE_IMAGES_MAX per message.
+// is typed nowhere. At most COMPOSE_IMAGES_MAX per message. A big photo
+// (over 3 MB or 3000 px) is first drawn smaller in the browser
+// (web/image-shrink.js, wired in by app.js), so a phone camera's picture
+// fits the route's 10 MB.
 //
 // The last 20 sent messages are kept for this browser tab only
 // (sessionStorage — sends can include passwords or tokens typed on a phone);
@@ -329,6 +332,9 @@ class ComposeSheet {
     // is announced (app.js notify, the toast service) and how a thumbnail
     // gets its preview address. Without an upload the button is not shown.
     imageUpload = globalThis.ImageUpload || null,
+    // Draws a big photo smaller before it uploads (web/image-shrink.js);
+    // resolves the file to upload. None: every photo goes as chosen.
+    prepareImage = null,
     notify = null,
     objectUrls = {
       create: (file) => globalThis.URL?.createObjectURL?.(file) || "",
@@ -339,6 +345,7 @@ class ComposeSheet {
   }) {
     this.doc = doc;
     this.imageUpload = imageUpload;
+    this.prepareImage = typeof prepareImage === "function" ? prepareImage : null;
     this.notify = notify;
     this.objectUrls = objectUrls;
     // { id, file, url, status: "uploading" | "ready", path, el }, in order.
@@ -580,7 +587,9 @@ class ComposeSheet {
         break;
       }
       const problem = this.imageUpload.checkImageForUpload(file);
-      if (problem) {
+      // Too large may still fit once drawn smaller: that is decided after
+      // the shrinker has had its go (uploadEntry).
+      if (problem && !(problem.reason === "too-large" && this.prepareImage)) {
         this.announceImageProblem({
           reason: problem.reason,
           name: file?.name,
@@ -605,10 +614,34 @@ class ComposeSheet {
   }
 
   async uploadEntry(entry) {
+    // A big photo is drawn smaller first; if that fails the original goes
+    // when it fits, as before shrinking existed. The thumbnail keeps the
+    // chosen picture either way.
+    let upload = entry.file;
+    if (this.prepareImage) {
+      try {
+        upload = (await this.prepareImage(entry.file)) || entry.file;
+      } catch {
+        upload = entry.file;
+      }
+      if (!this.images.includes(entry)) return;
+      const problem = this.imageUpload.checkImageForUpload(upload);
+      if (problem) {
+        this.dropImage(entry);
+        this.announceImageProblem({
+          reason: problem.reason,
+          name: entry.file?.name,
+          message: problem.message,
+        });
+        this.renderImages();
+        this.syncButtons();
+        return;
+      }
+    }
     let result = null;
     let failure = null;
     try {
-      result = await this.imageUpload.uploadImage(entry.file);
+      result = await this.imageUpload.uploadImage(upload);
     } catch (err) {
       failure = err;
     }

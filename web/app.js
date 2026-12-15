@@ -20943,6 +20943,10 @@ class TerminalManager {
         // Photos upload like a desktop image paste (web/image-upload.js);
         // one that fails is announced through the toast service.
         imageUpload: window.ImageUpload || null,
+        // Only the sheet shrinks: a pasted screenshot stays as it is.
+        prepareImage: window.ImageShrink
+          ? (file) => window.ImageShrink.prepareImageForUpload(file)
+          : null,
         notify: (notice) => this.notify(notice),
         onSend: (plan) => this.sendComposedText(this.composeTargetId, plan),
         onClose: ({ restoreFocus }) => {
