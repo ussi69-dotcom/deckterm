@@ -273,6 +273,7 @@ import {
   type AgentStatusEffect,
   type AgentStatusRecord,
 } from "./agent-status";
+import { cleanAgentTitle, createAgentTitleSignal } from "./agent-title";
 import {
   createProgramStatusParseState,
   parseProgramStatusReports,
@@ -716,6 +717,9 @@ type Terminal = {
   // Latest OSC 0/2 window title from the same raw source as notifications;
   // sanitized, capped at 256 characters, cleared when the agent changes.
   agentOscTitle: string;
+  // That title cleaned for display (agent-title.ts), kept only while an
+  // agent runs ("" otherwise): the session list names the session with it.
+  agentTitle?: string;
   oscTitleParse: OscTitleParseState;
   // Carry of the OSC 7501 parser (the agent's own status report, same raw
   // source as the title): untrusted, it only feeds agentStatusRecord.
@@ -1528,6 +1532,7 @@ function processTerminalNotifications(
 // agent that produced them.
 function onTerminalAgentChanged(term: Terminal) {
   term.agentOscTitle = "";
+  term.agentTitle = "";
   term.agentOscProgress = "";
   syncAgentStatusRecord(term);
 }
@@ -1580,6 +1585,21 @@ function processTerminalTitle(term: Terminal, chunk: string) {
   term.oscTitleParse = parsed.state;
   if (parsed.title === null) return;
   term.agentOscTitle = parsed.title;
+  updateShownAgentTitle(term);
+}
+
+// The session title (audit 2026-12-11, H3): an agent's window title names its
+// tab and its Agents row. Only while DeckTerm knows an agent runs: a shell's
+// title is usually user@host:folder and must not replace the folder name. A
+// change wakes the person's pages through the paced title signal; the
+// animated glyph agents put in front is cleaned away, so it changes nothing.
+function updateShownAgentTitle(term: Terminal) {
+  const next = term.agentName ? cleanAgentTitle(term.agentOscTitle) : "";
+  if (next === (term.agentTitle ?? "")) return;
+  term.agentTitle = next;
+  if (terminals.get(term.id) === term) {
+    agentTitleSignal.changed(term.id, term.ownerId);
+  }
 }
 
 function clearAgentRespondingTimer(term: Terminal) {
@@ -7902,6 +7922,9 @@ function serializeTerminal(term: Terminal, requestingClientId?: string | null) {
     lastExitCode: term.lastExitCode,
     agentName: term.agentName,
     agentState: term.agentState,
+    // Program-controlled text, cleaned (agent-title.ts); the page shows it as
+    // text in place of the folder name.
+    agentTitle: (term.agentName && term.agentTitle) || null,
     agentTurnCompletedAt: term.agentTurnCompletedAt,
     ...serializeAgentStatusRecord(term.agentStatusRecord),
     attachedOperator: term.attachedOperator ?? null,
@@ -8071,6 +8094,7 @@ function serializeRecordedTerminalSession(
     lastExitCode: session.status === "ended" ? 0 : null,
     agentName: null,
     agentState: null,
+    agentTitle: null,
     agentStatus: null,
     agentStatusRule: null,
     agentStatusChangedAt: null,
@@ -8418,6 +8442,7 @@ function removeTerminalState(id: string) {
   }
   terminals.delete(id);
   terminalSockets.delete(id);
+  agentTitleSignal.forget(id);
   if (terminal) outputPipeReads.cancel(terminal);
   // The person's other pages refresh their session list on this signal
   // (speed R3): a session closed here disappears there without a poll.
@@ -9893,6 +9918,13 @@ const agentsChangedCoalescer = createAgentsChangedCoalescer({
       }
     }
   },
+});
+
+// A session title change alone reaches the frame above at most once per 5 s
+// per session (agent-title.ts): a program that keeps rewriting its title
+// cannot make every page of its owner refetch the list.
+const agentTitleSignal = createAgentTitleSignal({
+  send: (ownerId) => agentsChangedCoalescer.notify(ownerId),
 });
 
 // Pass a snapshot to share one `ps` run across many sessions (GET
