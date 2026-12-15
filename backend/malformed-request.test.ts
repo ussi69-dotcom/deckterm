@@ -96,3 +96,61 @@ test("a request without a host gets a plain 400 and an error nobody caught a pla
     await rm(dir, { recursive: true, force: true });
   }
 }, 30_000);
+
+// hono 5 hands a thrown value that is not an Error (a string, a plain object)
+// to the app's onError, wrapped in an Error whose message is the string; hono 4
+// let it out of app.fetch to Bun's own error answer. Either way the client must
+// get DeckTerm's 500 without the thrown text (the debug switch off), and the
+// next request must be answered as usual.
+test("a value thrown that is not an Error answers DeckTerm's own 500 without its text", async () => {
+  const keys = [
+    "DECKTERM_STATE_DIR",
+    "ALLOWED_FILE_ROOTS",
+    "TMUX_BACKEND",
+    "CF_ACCESS_REQUIRED",
+    "DECKTERM_RUNTIME_ENV",
+    "DECKTERM_PUBLISH_MODE",
+    "DECKTERM_LEGACY_NO_BOOTSTRAP",
+    "DECKTERM_OS_ISOLATION",
+    "OPENCODE_WEB_DEBUG",
+  ] as const;
+  const previous: Record<string, string | undefined> = {};
+  for (const key of keys) previous[key] = process.env[key];
+  const dir = await mkdtemp(join(tmpdir(), "deckterm-thrown-"));
+  try {
+    // A state folder that does not exist yet (the server creates it).
+    process.env.DECKTERM_STATE_DIR = join(dir, "state");
+    process.env.ALLOWED_FILE_ROOTS = dir;
+    process.env.TMUX_BACKEND = "0";
+    process.env.CF_ACCESS_REQUIRED = "0";
+    process.env.DECKTERM_RUNTIME_ENV = "development";
+    delete process.env.DECKTERM_PUBLISH_MODE;
+    process.env.DECKTERM_LEGACY_NO_BOOTSTRAP = "1";
+    process.env.DECKTERM_OS_ISOLATION = "0";
+    delete process.env.OPENCODE_WEB_DEBUG;
+    const { createWebApp } = await import("./server");
+    const app = createWebApp();
+    app.get("/api/__thrown-string", () => {
+      throw "string-that-must-stay-inside";
+    });
+    app.get("/api/__thrown-object", () => {
+      throw { detail: "object-that-must-stay-inside" };
+    });
+    for (const path of ["/api/__thrown-string", "/api/__thrown-object"]) {
+      const res = await app.fetch(new Request("http://deckterm.test" + path));
+      const body = await res.text();
+      expect(res.status, path).toBe(500);
+      expect(res.headers.get("content-type"), path).toContain("application/json");
+      expect(JSON.parse(body), path).toEqual({ error: "Internal server error" });
+      expect(body, path).not.toContain("must-stay-inside");
+    }
+    const health = await app.fetch(new Request("http://deckterm.test/api/health"));
+    expect(health.status).toBe(200);
+  } finally {
+    for (const key of keys) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 30_000);
