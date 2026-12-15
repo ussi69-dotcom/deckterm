@@ -3638,32 +3638,18 @@ class ClipboardManager {
     this.showToast("Uploading image…", "info", null, { timeoutMs: null });
 
     try {
-      const formData = new FormData();
-      formData.append("image", blob, "clipboard-image.png");
-
-      const response = await fetch("/api/clipboard/image", {
-        method: "POST",
-        body: formData,
-      });
-
-      if (!response.ok) {
-        // A refusal in plain words (web/access-denied.js); a 401 may come
-        // as plain text, so the body is read leniently.
-        const body = await response.json().catch(() => null);
-        throw new Error(
-          window.AccessDenied?.refusalText?.(body, {
-            status: response.status,
-            fallback: "Upload failed",
-          }) ||
-            body?.error ||
-            "Upload failed",
-        );
-      }
-
-      const result = await response.json();
+      // The upload the Compose sheet's photos use too (web/image-upload.js);
+      // a refusal comes back in plain words (web/access-denied.js).
+      const upload = window.ImageUpload;
+      const result = await upload.uploadImage(blob);
 
       // Send path to terminal
-      this.executePaste(result.path + " ", terminalWs, terminal, inputState);
+      this.executePaste(
+        upload.imagePasteText(result.path),
+        terminalWs,
+        terminal,
+        inputState,
+      );
       this.showToast(`Image saved: ${result.filename}`, "success");
     } catch (err) {
       console.error("Image upload failed:", err);

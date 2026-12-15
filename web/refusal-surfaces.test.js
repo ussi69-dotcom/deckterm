@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import AccessDenied from "./access-denied";
+import ImageUpload from "./image-upload.js";
 
 // M8 (audit 2026-12-11, part c): the refusals the page meets outside its
 // own modules (app.js: pasting an image, the Tasks requests, the Sessions
@@ -62,13 +63,35 @@ test("a refused Tasks request shows the refusal sentence in the task status line
   await expect(busy.fetchTaskJson("/api/tasks/1/start", {})).rejects.toThrow(/Wait a minute/);
 });
 
+// The page's shared image upload (web/image-upload.js), answering with `answer`.
+function imageUploadWindow(answer, calls = []) {
+  return {
+    AccessDenied,
+    ImageUpload: {
+      ...ImageUpload,
+      uploadImage: (blob, options) =>
+        ImageUpload.uploadImage(blob, {
+          refusalText: AccessDenied.refusalText,
+          isOnline: () => true,
+          ...options,
+          fetchImpl: async (url, init) => {
+            calls.push({ url, init });
+            return answer;
+          },
+        }),
+    },
+  };
+}
+
 test("a refused image paste says why: the home folder, a sign-in that ended", async () => {
   const toasts = [];
   const run = async (answer) => {
     toasts.length = 0;
     const methods = buildMethods(["handleImagePaste"], {
-      fetch: async () => answer,
-      window: pageWindow,
+      fetch: async () => {
+        throw new Error("the paste must use the shared upload");
+      },
+      window: imageUploadWindow(answer),
       FormData,
       console: { error() {} },
     });
@@ -99,6 +122,27 @@ test("a refused image paste says why: the home folder, a sign-in that ended", as
   });
   expect(signedOut.text.toLowerCase()).toContain("could not sign you in");
   expect(signedOut.text).not.toContain("Unexpected token");
+});
+
+test("a pasted image goes through the shared upload and types its path and a space", async () => {
+  const calls = [];
+  const pasted = [];
+  const methods = buildMethods(["handleImagePaste"], {
+    fetch: async () => {
+      throw new Error("the paste must use the shared upload");
+    },
+    window: imageUploadWindow(
+      jsonAnswer(200, { success: true, path: "/home/a/clip-1.png", filename: "clip-1.png", size: 1 }),
+      calls,
+    ),
+    FormData,
+    console: { error() {} },
+  });
+  methods.showToast = () => {};
+  methods.executePaste = (text) => pasted.push(text);
+  await methods.handleImagePaste(new Blob(["x"], { type: "image/png" }), null);
+  expect(calls.map((call) => call.url)).toEqual(["/api/clipboard/image"]);
+  expect(pasted).toEqual(["/home/a/clip-1.png "]);
 });
 
 test("a refused Sessions list shows the refusal, not HTTP 403", async () => {
