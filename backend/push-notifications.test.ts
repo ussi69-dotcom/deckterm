@@ -1,7 +1,20 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import {
+  createPublicKey,
+  diffieHellman,
+  generateKeyPairSync,
+  hkdfSync,
+  createDecipheriv,
+  randomBytes,
+  verify,
+  type KeyObject,
+} from "node:crypto";
+import { Agent } from "node:https";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import * as webPush from "web-push";
 import {
   deletePushSubscriptionForUser,
   initializeFoundationState,
@@ -336,5 +349,277 @@ describe("operator blocked push", () => {
     expect(payload.data).toEqual({ url: "/" });
     expect(sent[0]!.topic).toMatch(/^[A-Za-z0-9_-]{24}$/);
     expect(sent[0]!.topic).not.toContain("myclaude");
+  });
+});
+
+// A whole send through the real web-push library, without a phone: a stand-in
+// push service on 127.0.0.1 receives what the library sends, and the test
+// checks it the way a real push service and browser would (the VAPID token
+// verifies with the public key and names this service, the body decrypts with
+// the subscription's own private key). This is the proof that a new web-push
+// version still works on Bun; the cases above replace the sender and cannot
+// see the wire.
+
+type ReceivedPush = {
+  path: string;
+  headers: Record<string, string>;
+  body: Buffer;
+};
+
+function rawP256PublicKey(key: KeyObject): Buffer {
+  const jwk = key.export({ format: "jwk" });
+  return Buffer.concat([
+    Buffer.from([4]),
+    Buffer.from(String(jwk.x), "base64url"),
+    Buffer.from(String(jwk.y), "base64url"),
+  ]);
+}
+
+function p256PublicKeyFromRaw(raw: Buffer): KeyObject {
+  return createPublicKey({
+    key: {
+      kty: "EC",
+      crv: "P-256",
+      x: raw.subarray(1, 33).toString("base64url"),
+      y: raw.subarray(33, 65).toString("base64url"),
+    },
+    format: "jwk",
+  });
+}
+
+// What a browser does with an aes128gcm push body (RFC 8188 and RFC 8291),
+// written out with node:crypto so that it shares no code with the library.
+function decryptAes128gcm(
+  body: Buffer,
+  receiver: { privateKey: KeyObject; publicKey: KeyObject; auth: Buffer },
+): string {
+  const salt = body.subarray(0, 16);
+  const idLength = body[20]!;
+  const senderPublic = body.subarray(21, 21 + idLength);
+  const ciphertext = body.subarray(21 + idLength);
+  const sharedSecret = diffieHellman({
+    privateKey: receiver.privateKey,
+    publicKey: p256PublicKeyFromRaw(senderPublic),
+  });
+  const keyInfo = Buffer.concat([
+    Buffer.from("WebPush: info\0"),
+    rawP256PublicKey(receiver.publicKey),
+    senderPublic,
+  ]);
+  const ikm = Buffer.from(hkdfSync("sha256", sharedSecret, receiver.auth, keyInfo, 32));
+  const cek = Buffer.from(
+    hkdfSync("sha256", ikm, salt, Buffer.from("Content-Encoding: aes128gcm\0"), 16),
+  );
+  const nonce = Buffer.from(
+    hkdfSync("sha256", ikm, salt, Buffer.from("Content-Encoding: nonce\0"), 12),
+  );
+  const decipher = createDecipheriv("aes-128-gcm", cek, nonce);
+  decipher.setAuthTag(ciphertext.subarray(ciphertext.length - 16));
+  const padded = Buffer.concat([
+    decipher.update(ciphertext.subarray(0, ciphertext.length - 16)),
+    decipher.final(),
+  ]);
+  // One record: the text, then the last-record delimiter 2, then zero padding.
+  let end = padded.length - 1;
+  while (end >= 0 && padded[end] === 0) end -= 1;
+  expect(padded[end]).toBe(2);
+  return padded.subarray(0, end).toString("utf8");
+}
+
+describe("a whole send through web-push to a stand-in push service", () => {
+  let server: ReturnType<typeof Bun.serve> | null = null;
+  const received: ReceivedPush[] = [];
+
+  beforeAll(() => {
+    // A throwaway certificate for 127.0.0.1, made at test time and kept in
+    // memory only (openssl writes both parts to standard output).
+    const pem = execFileSync(
+      "openssl",
+      [
+        "req", "-x509", "-newkey", "ec",
+        "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1",
+        "-addext", "subjectAltName=IP:127.0.0.1",
+        "-keyout", "-", "-out", "-",
+      ],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+    );
+    const blocks = [...pem.matchAll(/-----BEGIN ([A-Z ]+)-----[\s\S]+?-----END \1-----/g)];
+    const cert = blocks.find((block) => block[1] === "CERTIFICATE")?.[0];
+    const key = blocks.find((block) => block[1]!.endsWith("KEY"))?.[0];
+    if (!cert || !key) throw new Error("openssl made no test certificate");
+    server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert, key },
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        received.push({
+          path,
+          headers: Object.fromEntries(request.headers),
+          body: Buffer.from(await request.arrayBuffer()),
+        });
+        // A real push service answers 201 Created, 410 Gone for a
+        // subscription the browser dropped, 5xx when it is unwell.
+        if (path.endsWith("/gone")) return new Response("gone", { status: 410 });
+        if (path.endsWith("/unwell")) return new Response("busy", { status: 503 });
+        return new Response("", { status: 201 });
+      },
+    });
+  });
+
+  afterAll(() => {
+    server?.stop(true);
+  });
+
+  function endpoint(device: string): string {
+    return `https://127.0.0.1:${server!.port}/push/${device}`;
+  }
+
+  // The sender DeckTerm uses, with one addition: an agent that accepts the
+  // throwaway certificate. Bun 1.3 ignores a `ca` given to an https.Agent,
+  // so the agent skips verification instead; it reaches only this test's own
+  // server, and DeckTerm's options pass through unchanged.
+  const testAgent = new Agent({ rejectUnauthorized: false });
+  const sendThroughLibrary = ((subscription, payload, options) =>
+    webPush.sendNotification(subscription, payload, {
+      ...options,
+      agent: testAgent,
+    })) as typeof webPush.sendNotification;
+
+  function makeVapidConfig(): WebPushConfig {
+    const { publicKey, privateKey } = generateKeyPairSync("ec", {
+      namedCurve: "P-256",
+    });
+    return {
+      publicKey: rawP256PublicKey(publicKey).toString("base64url"),
+      privateKey: String(privateKey.export({ format: "jwk" }).d),
+      subject: "mailto:deckterm@example.test",
+    };
+  }
+
+  function makeBrowserSubscription() {
+    const { publicKey, privateKey } = generateKeyPairSync("ec", {
+      namedCurve: "P-256",
+    });
+    return { publicKey, privateKey, auth: randomBytes(16) };
+  }
+
+  test("the token verifies, names the service, and the body decrypts to the payload", async () => {
+    received.length = 0;
+    const state = await createState();
+    const config = makeVapidConfig();
+    const browser = makeBrowserSubscription();
+    upsertPushSubscription(state.db, {
+      userId: "user-a",
+      endpoint: endpoint("device-1"),
+      p256dh: rawP256PublicKey(browser.publicKey).toString("base64url"),
+      auth: browser.auth.toString("base64url"),
+    });
+    const terminalId = "4b6f3c1e-8f2a-4d6b-9c1e-2a3b4c5d6e7f";
+    const before = Math.floor(Date.now() / 1000);
+
+    const result = await dispatchCompletionPush({
+      db: state.db,
+      config,
+      userId: "user-a",
+      terminalId,
+      kind: "agent",
+      send: sendThroughLibrary,
+    });
+
+    expect(result).toEqual({
+      configured: true,
+      attempted: 1,
+      delivered: 1,
+      staleRemoved: 0,
+      failed: 0,
+    });
+    expect(received).toHaveLength(1);
+    const push = received[0]!;
+    expect(push.path).toBe("/push/device-1");
+    expect(push.headers["ttl"]).toBe("300");
+    expect(push.headers["urgency"]).toBe("high");
+    expect(push.headers["topic"]).toMatch(/^[A-Za-z0-9_-]{24}$/);
+    expect(push.headers["content-encoding"]).toBe("aes128gcm");
+
+    // (a) The VAPID header: "vapid t=<JWT>, k=<public key>".
+    const authorization = push.headers["authorization"] ?? "";
+    const match = /^vapid t=([^,]+), k=([A-Za-z0-9_-]+)$/.exec(authorization);
+    expect(match).not.toBeNull();
+    const [jwt, k] = [match![1]!, match![2]!];
+    expect(k).toBe(config.publicKey);
+    const [headerPart, claimsPart, signaturePart] = jwt.split(".");
+    expect(JSON.parse(Buffer.from(headerPart!, "base64url").toString())).toEqual({
+      typ: "JWT",
+      alg: "ES256",
+    });
+    const vapidPublicKey = p256PublicKeyFromRaw(Buffer.from(config.publicKey, "base64url"));
+    const signed = Buffer.from(`${headerPart}.${claimsPart}`);
+    const signature = Buffer.from(signaturePart!, "base64url");
+    expect(
+      verify("sha256", signed, { key: vapidPublicKey, dsaEncoding: "ieee-p1363" }, signature),
+    ).toBe(true);
+    // The same signature must not verify with some other key.
+    const otherKey = generateKeyPairSync("ec", { namedCurve: "P-256" }).publicKey;
+    expect(
+      verify("sha256", signed, { key: otherKey, dsaEncoding: "ieee-p1363" }, signature),
+    ).toBe(false);
+    const claims = JSON.parse(Buffer.from(claimsPart!, "base64url").toString());
+    expect(claims.aud).toBe(`https://127.0.0.1:${server!.port}`);
+    expect(claims.sub).toBe(config.subject);
+    // A push service refuses a token that lives longer than 24 hours.
+    expect(claims.exp).toBeGreaterThan(before);
+    expect(claims.exp).toBeLessThanOrEqual(before + 24 * 60 * 60);
+
+    // (b) The body decrypts, with the subscription's private key, to exactly
+    // the payload DeckTerm built.
+    const text = decryptAes128gcm(push.body, browser);
+    expect(JSON.parse(text)).toEqual({
+      title: "DeckTerm",
+      body: "Agent turn finished",
+      tag: `deckterm-${push.headers["topic"]}`,
+      data: { url: `/?session=${terminalId}` },
+      silent: false,
+    });
+    // The push service sees ciphertext only.
+    expect(push.body.toString("latin1")).not.toContain("Agent turn finished");
+  });
+
+  test("the library's errors still carry the status: 410 removes the row, 503 keeps it", async () => {
+    received.length = 0;
+    const state = await createState();
+    const config = makeVapidConfig();
+    for (const device of ["gone", "unwell"]) {
+      const browser = makeBrowserSubscription();
+      upsertPushSubscription(state.db, {
+        userId: "user-a",
+        endpoint: endpoint(device),
+        p256dh: rawP256PublicKey(browser.publicKey).toString("base64url"),
+        auth: browser.auth.toString("base64url"),
+      });
+    }
+    const result = await dispatchOperatorBlockedPush({
+      db: state.db,
+      config,
+      userId: "user-a",
+      operatorName: "night-operator",
+      url: "/",
+      send: sendThroughLibrary,
+    });
+    expect(received.map((push) => push.path).sort()).toEqual([
+      "/push/gone",
+      "/push/unwell",
+    ]);
+    expect(result).toEqual({
+      configured: true,
+      attempted: 2,
+      delivered: 0,
+      staleRemoved: 1,
+      failed: 1,
+    });
+    expect(
+      listPushSubscriptionsForUser(state.db, "user-a").map((row) => row.endpoint),
+    ).toEqual([endpoint("unwell")]);
   });
 });
