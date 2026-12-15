@@ -28,6 +28,7 @@
 #
 # It fails loud (never skips) when the host cannot support the test.
 set -euo pipefail
+unset CDPATH # with it, a relative cd looks in other folders first and prints the one it chose
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 

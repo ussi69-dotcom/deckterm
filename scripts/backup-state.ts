@@ -553,6 +553,42 @@ function keepValue(raw: string | undefined): string | undefined {
   return raw === undefined || raw.trim() === "" ? undefined : raw;
 }
 
+/** The two file calls of keepFromSettingsFile, so that a test can stand in
+ *  for the states between them. */
+export type SettingsFileIo = {
+  read: (path: string) => Buffer;
+  lstat: (path: string) => { isSymbolicLink(): boolean };
+};
+
+const REAL_SETTINGS_FILE_IO: SettingsFileIo = {
+  read: (path) => readFileSync(path),
+  lstat: (path) => lstatSync(path),
+};
+
+/**
+ * After a read that found nothing. "There is no such file" (the default
+ * applies and older sets are deleted) is the answer only when a second look,
+ * at the name itself, also finds nothing. A link at the name leads nowhere
+ * (a release's .env is a link to the shared settings file, so something was
+ * meant to be read there), a file there appeared meanwhile, and a look that
+ * fails for any other reason shows nothing: each is unclear, and an unclear
+ * answer deletes nothing.
+ */
+function nothingAtTheName(path: string, io: SettingsFileIo): { problem: string; missing?: true } {
+  // A trailing slash makes the look follow a link, which would hide one whose
+  // target is gone.
+  const name = path.replace(/\/+$/, "") || "/";
+  try {
+    return {
+      problem: io.lstat(name).isSymbolicLink() ? "it is a link that leads nowhere" : "it appeared while it was being read",
+    };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return { problem: "there is no such file", missing: true };
+    return { problem: `it cannot be looked at (${code ?? "unknown error"})` };
+  }
+}
+
 /**
  * Reads one name, DECKTERM_BACKUP_KEEP, from a settings file, as data: the
  * file is parsed with the settings-file parser and nothing of it enters the
@@ -562,23 +598,14 @@ function keepValue(raw: string | undefined): string | undefined {
  */
 export async function keepFromSettingsFile(
   path: string,
+  io: SettingsFileIo = REAL_SETTINGS_FILE_IO,
 ): Promise<{ value?: string; problem?: string; missing?: true }> {
   let bytes: Buffer;
   try {
-    bytes = readFileSync(path);
+    bytes = io.read(path);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
-    if (code === "ENOENT") {
-      // The name can be a link whose target is gone: a release's .env is a
-      // link to the shared settings file. Something was meant to be read
-      // there, so this is not "nothing was set".
-      try {
-        if (lstatSync(path).isSymbolicLink()) return { problem: "it is a link that leads nowhere" };
-      } catch {
-        // No entry of that name at all.
-      }
-      return { problem: "there is no such file", missing: true };
-    }
+    if (code === "ENOENT") return nothingAtTheName(path, io);
     return {
       problem:
         code === "EACCES" || code === "EPERM"

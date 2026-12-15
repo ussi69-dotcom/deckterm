@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   acquireBackupLock,
+  keepFromSettingsFile,
   runBackup,
   verifyBackup,
 } from "../scripts/backup-state";
@@ -582,6 +583,81 @@ describe("the number of backup sets to keep", () => {
     expect(lines[0]).toContain(NOTHING_DELETED);
     // Eight older sets and the new one all stay.
     expect(manifests(stateDir)).toHaveLength(9);
+  });
+
+  // "There is no such file" (the default applies, older sets are deleted)
+  // only when a second look, at the name itself, also finds nothing. The two
+  // file calls are a seam, because the states between them cannot be staged.
+  describe("after a read that finds nothing", () => {
+    const fails = (code: string) => (): never => {
+      throw Object.assign(new Error(code), { code });
+    };
+    const entry = (link: boolean) => () => ({ isSymbolicLink: () => link });
+
+    test("nothing at the name either: there is no such file, the default applies", async () => {
+      expect(await keepFromSettingsFile("/x/.env", { read: fails("ENOENT"), lstat: fails("ENOENT") })).toEqual({
+        problem: "there is no such file",
+        missing: true,
+      });
+    });
+
+    test("a link at the name: it leads nowhere, nothing is deleted", async () => {
+      expect(await keepFromSettingsFile("/x/.env", { read: fails("ENOENT"), lstat: entry(true) })).toEqual({
+        problem: "it is a link that leads nowhere",
+      });
+    });
+
+    test("a file at the name: it appeared meanwhile, nothing is deleted", async () => {
+      expect(await keepFromSettingsFile("/x/.env", { read: fails("ENOENT"), lstat: entry(false) })).toEqual({
+        problem: "it appeared while it was being read",
+      });
+    });
+
+    for (const code of ["EIO", "EACCES", "ELOOP"]) {
+      test("a look that fails with " + code + ": unclear, nothing is deleted", async () => {
+        expect(await keepFromSettingsFile("/x/.env", { read: fails("ENOENT"), lstat: fails(code) })).toEqual({
+          problem: "it cannot be looked at (" + code + ")",
+        });
+      });
+    }
+
+    test("the look is at the name without trailing slashes, which would follow a link", async () => {
+      const seen: string[] = [];
+      const lstat = (path: string) => {
+        seen.push(path);
+        return { isSymbolicLink: () => true };
+      };
+      await keepFromSettingsFile("/x/.env//", { read: fails("ENOENT"), lstat });
+      expect(seen).toEqual(["/x/.env"]);
+      // And on a real link whose target is gone, named with a trailing slash:
+      const { release } = scratchRelease(null);
+      symlinkSync(join(release, "..", "shared-settings-that-are-gone"), join(release, ".env"));
+      expect(await keepFromSettingsFile(join(release, ".env") + "/")).toEqual({ problem: "it is a link that leads nowhere" });
+    });
+  });
+
+  // With CDPATH in the environment, "cd" with a relative name prints the
+  // folder it chose, so the wrapper's own-folder line would capture two lines.
+  test("an inherited CDPATH changes nothing: the wrapper started by a relative path finds its release", async () => {
+    const { release, stateDir, home } = scratchRelease("DECKTERM_BACKUP_KEEP=3\n");
+    await olderSets(stateDir, 5);
+    const r = Bun.spawnSync(["bash", join("scripts", "backup-state.sh")], {
+      cwd: release,
+      env: {
+        PATH: "/usr/bin:/bin",
+        HOME: home,
+        LANG: "C.UTF-8",
+        TMPDIR: tmpdir(),
+        BUN_BIN: process.execPath,
+        DECKTERM_STATE_DIR: stateDir,
+        CDPATH: ".",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(r.exitCode, r.stderr.toString()).toBe(0);
+    expect(r.stderr.toString()).toBe("");
+    expect(manifests(stateDir)).toHaveLength(3);
   });
 
   test("a settings file that does not exist: the default 7 applies and one line says so", async () => {

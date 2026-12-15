@@ -8,6 +8,7 @@
 # Runs on the dev host (transient port, never 4174/4173) and in CI on the
 # ubuntu-latest VM runner (NOT a job container — needs real systemd).
 set -euo pipefail
+unset CDPATH # with it, a relative cd looks in other folders first and prints the one it chose
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SERVICE_USER="${DECKTERM_E2E_SERVICE_USER:-$(id -un)}"

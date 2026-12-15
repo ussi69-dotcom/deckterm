@@ -1806,6 +1806,75 @@ test("a relative SOURCE_DIR names the folder below the one the driver was starte
   await expectPortClosed(candidatePort);
 }, 30_000);
 
+// The folder test follows a link before it applies "..": link/../source is the
+// source beside the link's target. The shell's own cd would cut "link/.."
+// first and land in another folder. The driver must copy the folder it tested.
+test("a relative SOURCE_DIR through a link is the folder the folder test sees, not the one left after cutting names", async () => {
+  const setup = createDeployFixture(false);
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const env = deployEnv(setup, targetPort, candidatePort);
+  useLoggingBun(setup, env, 97);
+  makeArchiveSource(setup);
+  const start = dirname(setup.sourceDir);
+  const name = basename(setup.sourceDir);
+  // <start>/<name> is a decoy (9.9.9); <start>/other/<name> (8.8.8) is what
+  // link/../<name> names, because link leads to <start>/other/sub.
+  const named = join(start, "other", name);
+  mkdirSync(join(start, "other", "sub"), { recursive: true });
+  cpSync(setup.sourceDir, named, { recursive: true });
+  rmSync(join(named, MANIFEST_NAME));
+  writeFileSync(join(named, "VERSION"), "8.8.8\n0123456789abcdef0123456789abcdef01234567\n");
+  writeFileSync(join(named, MANIFEST_NAME), buildManifestText(named));
+  symlinkSync(join("other", "sub"), join(start, "link"));
+  env.SOURCE_DIR = "link/../" + name;
+  const deployed = await runShell(driver, ["through-a-link"], env, start);
+  expect(deployed.exitCode, deployed.stderr).toBe(0);
+  const releaseDir = join(setup.deployRoot, "releases", "through-a-link");
+  expect(readFileSync(join(releaseDir, "VERSION"), "utf8")).toStartWith("8.8.8\n");
+  await expectPortClosed(candidatePort);
+}, 30_000);
+
+// With CDPATH in the environment, "cd" with a relative name looks in those
+// folders first and prints the one it chose, so a path worked out with
+// $(cd ... && pwd) would hold two lines. The driver unsets it.
+test("an inherited CDPATH changes nothing: a driver started by a relative path with a relative SOURCE_DIR deploys", async () => {
+  const setup = createDeployFixture(false);
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const env = deployEnv(setup, targetPort, candidatePort);
+  useLoggingBun(setup, env, 97);
+  makeArchiveSource(setup);
+  const start = dirname(setup.sourceDir);
+  symlinkSync(join(repoRoot, "scripts"), join(start, "scripts"));
+  env.CDPATH = ".";
+  env.SOURCE_DIR = basename(setup.sourceDir);
+  const deployed = await runShell(join("scripts", "deploy_release.sh"), ["with-cdpath"], env, start);
+  expect(deployed.exitCode, deployed.stderr).toBe(0);
+  const releaseDir = join(setup.deployRoot, "releases", "with-cdpath");
+  expect(readlinkSync(setup.currentLink)).toBe(releaseDir);
+  expect(readFileSync(join(releaseDir, "VERSION"), "utf8")).toStartWith("9.9.9\n");
+  await expectPortClosed(candidatePort);
+}, 30_000);
+
+// A command substitution drops line feeds at the end of what it captures. A
+// folder whose name ends in one must stay that folder and not become its
+// sibling without the line feed. Seen through a refusal that prints the path.
+test("a relative SOURCE_DIR that leads to a folder whose name ends in a line feed keeps that name", async () => {
+  const setup = createDeployFixture(false);
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const env = deployEnv(setup, targetPort, candidatePort);
+  const start = dirname(setup.sourceDir);
+  const odd = join(start, "nl", "src\n");
+  mkdirSync(odd, { recursive: true });
+  mkdirSync(join(start, "nl", "src"));
+  symlinkSync(odd, join(start, "rel"));
+  env.SOURCE_DIR = "rel";
+  env.REQUIRE_RELEASE_MANIFEST = "1";
+  const refused = await runShell(driver, ["odd-name"], env, start);
+  expect(refused.exitCode).toBe(1);
+  expect(refused.stderr).toContain("REQUIRE_RELEASE_MANIFEST=1, but " + realpathSync(odd) + " has no MANIFEST.sha256. Nothing was changed.");
+  expect(existsSync(join(setup.deployRoot, "releases", "odd-name"))).toBe(false);
+});
+
 test("a relative SOURCE_DIR that names no folder is refused as before, with the path as given", async () => {
   const setup = createDeployFixture(false);
   const [targetPort, candidatePort] = await twoFreePorts();

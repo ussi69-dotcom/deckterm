@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset CDPATH # with it, a relative cd looks in other folders first and prints the one it chose
 umask 077
 
 first_install=0
@@ -126,8 +127,14 @@ fi
 # The source folder is read again after a change of folder (the manifest check
 # runs from the driver's own folder), where a relative path would name another
 # folder. Made absolute once, against the folder the driver was started in.
+# -P: links are followed before ".." is applied, as the folder test above and
+# every later read of the path do; the shell's own way would cut "link/.."
+# first and could land in another folder. "./" keeps a name that starts with a
+# dash a name. The path is printed with a slash after it and the slash is cut
+# again, so a name that ends in a line feed keeps it.
 if [[ "$source_dir" != /* ]]; then
-  source_dir=$(cd -- "$source_dir" && pwd -P)
+  source_dir=$(cd -Pe -- "./$source_dir" && printf '%s/' "$PWD")
+  source_dir=${source_dir%/}
 fi
 # The settings file is used after changes of folder (the backup, the first
 # install's state question, the trial server) and the release's .env link

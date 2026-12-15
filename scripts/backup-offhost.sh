@@ -19,6 +19,7 @@
 #   DECKTERM_RESTORE_TOOL    restore-state.ts to verify with (default: next to this script)
 #   BUN_BIN, SSH_BIN         overrides for bun and ssh
 set -euo pipefail
+unset CDPATH # with it, a relative cd looks in other folders first and prints the one it chose
 umask 077
 
 fail() {

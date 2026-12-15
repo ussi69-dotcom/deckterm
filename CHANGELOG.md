@@ -9,8 +9,9 @@ release candidate.
 
 ### Fixed
 
-- The backup command `scripts/backup-state.sh` deletes no older backup set when its release's settings file is a link whose target is gone, and says so in one line. Before, it treated the link as a missing file and kept the default of 7 sets, also where the settings named a larger number.
-- The release driver `scripts/deploy_release.sh` takes a relative `SOURCE_DIR` for a release that carries a manifest. It checked the manifest from its own folder, where the relative path named another folder, and refused the release with a sentence about a manifest that does not match. The driver now makes the path absolute once, against the folder it was started in.
+- The backup command `scripts/backup-state.sh` deletes no older backup set when its release's settings file is a link whose target is gone, and says so in one line. Before, it treated the link as a missing file and kept the default of 7 sets, also where the settings named a larger number. Only a name with nothing behind it counts as "no settings file" now: a file that cannot be looked at deletes nothing either.
+- The release driver `scripts/deploy_release.sh` takes a relative `SOURCE_DIR` for a release that carries a manifest. It checked the manifest from its own folder, where the relative path named another folder, and refused the release with a sentence about a manifest that does not match. The driver now makes the path absolute once, against the folder it was started in, and follows links the way its own check of the folder does, so the folder it checked is the folder it copies.
+- The shell commands in `scripts/` (the installer, upgrade, rollback, the release drivers, the backup commands and the others) and `tests/unit-gate.sh` no longer follow a `CDPATH` inherited from the shell they are started in. With that variable exported and a command started by a relative path, `cd` could choose another folder and print its name, so the command mistook where its own release is and stopped with a misleading sentence (the deploy driver: "Trusted release tool is missing or unsafe"). Each command now unsets the variable first, and a test keeps every script that way.
 
 ## [1.0.0-rc.6] - 2026-12-14
 

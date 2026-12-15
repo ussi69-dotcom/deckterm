@@ -9,6 +9,7 @@
 # nothing and prints the restart line. This wrapper reads no settings file and
 # parses nothing; it runs the Bun the service unit starts (~/.bun/bin/bun).
 set -euo pipefail
+unset CDPATH # with it, a relative cd looks in other folders first and prints the one it chose
 umask 077
 
 if [[ "${EUID}" -eq 0 ]]; then

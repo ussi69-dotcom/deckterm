@@ -8,6 +8,7 @@
 # Resolves DECKTERM_STATE_DIR (default $HOME/.deckterm), runs the VACUUM INTO backup via
 # bun:sqlite, prints the resulting backup path, and exits non-zero on failure.
 set -euo pipefail
+unset CDPATH # with it, a relative cd looks in other folders first and prints the one it chose
 umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

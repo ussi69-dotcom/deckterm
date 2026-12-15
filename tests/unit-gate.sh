@@ -28,6 +28,7 @@
 #
 # CI runs "bun run test:unit" directly: a runner's home is a fresh one already.
 set -euo pipefail
+unset CDPATH # with it, a relative cd looks in other folders first and prints the one it chose
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
