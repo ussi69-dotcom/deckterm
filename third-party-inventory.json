@@ -237,7 +237,7 @@
       "version": "bun.lock",
       "where": "package.json and bun.lock; a release archive includes the runtime packages (hono, @hono/cloudflare-access, oauth4webapi, web-push and theirs)",
       "source": "The npm registry",
-      "license": "Each package's own (all four runtime packages are MIT)",
+      "license": "Each package's own. The four runtime packages: @hono/cloudflare-access (MIT), hono (MIT), oauth4webapi (MIT), web-push (MPL-2.0); the packages they bring in are MIT, ISC, BSD-3-Clause or Apache-2.0. The unit tests read these from the installed packages (scripts/check-vendor-inventory.test.ts).",
       "integrity": "bun.lock records a SHA-512 for each package; CI installs with --frozen-lockfile; a release archive lists every file with its SHA-256 (MANIFEST.sha256) and carries a build attestation.",
       "update": "Dependabot opens weekly grouped pull requests against dev; see .github/dependabot.yml."
     }

@@ -217,3 +217,79 @@ describe("dependency update notices", () => {
     }
   });
 });
+
+// The licence line of "Packages installed by Bun" is free text, and it once
+// said that all four runtime packages are MIT while web-push is MPL-2.0. This
+// case reads what the installed packages declare, so the line cannot drift
+// again: each runtime package with its own licence, and every licence that
+// occurs among the packages they bring in.
+describe("licences of the packages a release archive carries", () => {
+  type PackageFile = {
+    license?: unknown;
+    dependencies?: Record<string, string>;
+    optionalDependencies?: Record<string, string>;
+  };
+
+  function readPackage(folder: string): PackageFile | null {
+    try {
+      return JSON.parse(readFileSync(join(folder, "package.json"), "utf8")) as PackageFile;
+    } catch {
+      return null;
+    }
+  }
+
+  // Where a package's dependency is installed: nearest node_modules first.
+  function findInstalled(from: string, name: string): string | null {
+    let folder = from;
+    for (;;) {
+      const candidate = join(folder, "node_modules", name);
+      if (readPackage(candidate)) return candidate;
+      const parent = dirname(folder);
+      if (parent === folder || !folder.startsWith(repositoryRoot)) return null;
+      folder = parent;
+    }
+  }
+
+  test("the inventory names each runtime package's licence and every licence below them", () => {
+    const root = readPackage(repositoryRoot);
+    const direct = Object.keys(root?.dependencies ?? {}).sort();
+    expect(direct.length).toBeGreaterThan(0);
+
+    const declared = new Map<string, string>();
+    const below = new Set<string>();
+    const seen = new Set<string>();
+    const queue: { folder: string; name: string; depth: number }[] = [];
+    for (const name of direct) {
+      const folder = findInstalled(repositoryRoot, name);
+      expect(folder, name + " is installed").not.toBeNull();
+      queue.push({ folder: folder!, name, depth: 0 });
+    }
+    while (queue.length > 0) {
+      const { folder, name, depth } = queue.shift()!;
+      if (seen.has(folder)) continue;
+      seen.add(folder);
+      const file = readPackage(folder)!;
+      expect(typeof file.license, name + " declares a licence").toBe("string");
+      if (depth === 0) declared.set(name, String(file.license));
+      else below.add(String(file.license));
+      // An optional package that is not installed is not in a release either.
+      for (const dependency of Object.keys({ ...file.optionalDependencies, ...file.dependencies })) {
+        const found = findInstalled(folder, dependency);
+        if (found) queue.push({ folder: found, name: dependency, depth: depth + 1 });
+        else expect(Object.keys(file.dependencies ?? {}), dependency + " of " + name).not.toContain(dependency);
+      }
+    }
+
+    const inventory = JSON.parse(readFileSync(join(repositoryRoot, INVENTORY_FILE), "utf8")) as {
+      otherPieces: { name: string; license: string }[];
+    };
+    const entry = inventory.otherPieces.find((piece) => piece.name === "Packages installed by Bun");
+    expect(entry).toBeDefined();
+    for (const [name, license] of declared) {
+      expect(entry!.license, name).toContain(name + " (" + license + ")");
+    }
+    for (const license of below) {
+      expect(entry!.license, "a licence among the packages they bring in").toContain(license);
+    }
+  });
+});
