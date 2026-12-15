@@ -128,6 +128,10 @@ async function sandbox() {
     "scripts/install-root.sh",
   ]) {
     copyFileSync(join(repoRoot, rel), join(p.src, rel));
+    // A copy keeps the mode the file has in this checkout, and a checkout made
+    // under umask 002 has group-writable files. The cases below describe a
+    // release whose files are 0644 (0755 for a script), whatever the checkout.
+    chmodSync(join(p.src, rel), (statSync(join(repoRoot, rel)).mode & 0o100) !== 0 ? 0o755 : 0o644);
   }
   await tool(join(p.src, "scripts"), "deploy_release.sh", FAKE_DRIVER);
   // The root step has run: linger on, needrestart file in place.

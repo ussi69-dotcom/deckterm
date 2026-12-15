@@ -49,6 +49,33 @@ bun run test:e2e
 
 Project rule: browser tests target the dev environment on `4174`.
 
+### Unit tests where DeckTerm also runs
+
+```bash
+bash tests/unit-gate.sh                                  # the whole unit gate
+bash tests/unit-gate.sh ./backend/health-route.test.ts   # bun test with these arguments
+```
+
+The unit tests start real parts of DeckTerm: the server, the backup tool, the
+installer and the release drivers. On a machine that also runs DeckTerm from
+the same account, that account's home folder holds the live state folder
+(`~/.deckterm`), and a test that falls back to "the default state folder"
+reaches it. `tests/unit-gate.sh` runs the same tests with
+
+- a home folder of their own: `DECKTERM_GATE_HOME`, by default
+  `~/.cache/deckterm-gate-home` (or `deckterm-gate-home` under
+  `XDG_CACHE_HOME`). It is kept between runs and must not be below `/tmp`,
+  because DeckTerm refuses a person's home folder there;
+- an environment with nothing of the caller's in it but `PATH`, so the settings
+  of a DeckTerm service do not leak into a run started in one of its terminals;
+- a short temporary folder (the path of a tmux socket must stay under 100
+  characters) with a state folder in it that does not exist yet.
+
+Afterwards the script fails when the tests' home holds a `.deckterm` folder: a
+test then started DeckTerm without naming a state folder, and with your own
+home it would have been the live one. CI runs `bun run test:unit` directly,
+because a runner's home is a fresh one already.
+
 ## This project's own checks
 
 [![Tests on dev](https://img.shields.io/github/actions/workflow/status/ussi69-dotcom/deckterm/ci.yml?branch=dev&event=push&label=tests%20%28dev%29)](https://github.com/ussi69-dotcom/deckterm/actions/workflows/ci.yml?query=branch%3Adev+event%3Apush)
