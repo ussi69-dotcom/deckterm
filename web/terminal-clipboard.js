@@ -14,6 +14,10 @@
 //   of a visible page), and not from output replayed after a reconnect;
 // - it is at most TERMINAL_COPY_MAX_BYTES once decoded;
 // - it is the terminal's first taken copy for TERMINAL_COPY_MIN_SPACING_MS.
+//   The same text again inside that time is not a second copy: a program in
+//   a tmux prints its own sequence and tmux prints one for its buffer, so one
+//   selection arrives twice. The text is already on the clipboard; the repeat
+//   is dropped without a notice.
 //
 // A read request ("?" instead of the text, which would hand the clipboard to
 // the program) is never answered. Every taken copy shows one notice (one key,
@@ -52,6 +56,7 @@
     "too_large",
     "empty",
     "rate",
+    "repeat",
   ]);
 
   // Control characters and the characters that reorder or hide text
@@ -186,6 +191,8 @@
 
   function createTerminalCopyGate({ now = () => Date.now() } = {}) {
     const lastTakenAt = new Map();
+    // The base64 text of each terminal's last taken copy, as it arrived.
+    const lastTakenPayload = new Map();
     const lastNoticeAt = new Map();
     const triesSinceNotice = new Map();
     const counts = { taken: 0 };
@@ -249,6 +256,13 @@
       const at = now();
       const last = lastTakenAt.get(id);
       if (last !== undefined && at - last < TERMINAL_COPY_MIN_SPACING_MS) {
+        // The copy that was just taken, arriving once more (see the head of
+        // this file): nothing to write and nothing to say. Compared as it
+        // arrived, so it costs no decoding either.
+        if (parsed.payload === lastTakenPayload.get(id)) {
+          counts.repeat += 1;
+          return { action: "drop", reason: "repeat", notice: null };
+        }
         return drop("rate", id, name, { notify: true });
       }
       const decoded = decodeBase64Utf8(parsed.payload);
@@ -259,6 +273,7 @@
       }
       if (decoded.text === "") return drop("empty", id, name, { notify: false });
       lastTakenAt.set(id, at);
+      lastTakenPayload.set(id, parsed.payload);
       counts.taken += 1;
       const chars = Array.from(decoded.text).length;
       return {
@@ -277,6 +292,7 @@
       /** A terminal was closed: forget its spacing and notice state. */
       forget(terminalId) {
         lastTakenAt.delete(terminalId);
+        lastTakenPayload.delete(terminalId);
         lastNoticeAt.delete(terminalId);
         triesSinceNotice.delete(terminalId);
       },

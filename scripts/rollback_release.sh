@@ -32,6 +32,14 @@ if [[ -z "$flock_bin" || ! -x "$flock_bin" ]]; then
   echo "flock binary not found" >&2
   exit 1
 fi
+
+# Starts a trusted tool with nothing from the folder this script was started
+# in: Bun would load a .env from that folder and run the preload entries of a
+# bunfig.toml there.
+run_trusted() {
+  "$bun_bin" --no-env-file --config=/dev/null "$@"
+}
+
 if [[ ! "$target_port" =~ ^[0-9]+$ ]]; then
   echo "TARGET_PORT must be numeric." >&2
   exit 1
@@ -121,7 +129,7 @@ if [[ ! -f "$rollback_contract" || ! -f "$current_contract" ]]; then
   echo "Rollback schema contract is missing; live state was not touched." >&2
   exit 1
 fi
-"$bun_bin" "$script_dir/release-state.ts" check-contracts \
+run_trusted "$script_dir/release-state.ts" check-contracts \
   "$rollback_contract" "$rollback_release" \
   "$current_contract" "$original_release" >/dev/null
 
@@ -135,7 +143,7 @@ verify_live_release() {
   local expected=$1
   local url="http://127.0.0.1:${target_port}${health_path}"
   "$script_dir/wait_for_health.sh" "$url" 45 && \
-    "$bun_bin" "$script_dir/release-state.ts" health \
+    run_trusted "$script_dir/release-state.ts" health \
       "$url" "$expected" live >/dev/null
 }
 

@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import {
@@ -19,7 +19,7 @@ import {
 } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { MANIFEST_NAME, buildManifestText } from "../scripts/release-manifest";
 import { cpSync } from "node:fs";
 
@@ -271,14 +271,22 @@ function createDeployFixture(
   };
 }
 
+// Every driver run gets a scratch HOME unless a case names its own. The
+// backup's --use-server-state-default falls back to HOME/.deckterm, and on a
+// machine that runs DeckTerm the real home holds the live state folder: a
+// case whose settings file is not read must never reach it.
+const scratchHome = mkdtempSync(join(tmpdir(), "deckterm-deploy-home-"));
+afterAll(() => rmSync(scratchHome, { recursive: true, force: true }));
+
 async function runShell(
   script: string,
   args: string[],
   env: Record<string, string>,
+  cwd = repoRoot,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const child = Bun.spawn(["bash", script, ...args], {
-    cwd: repoRoot,
-    env: { ...process.env, ...env },
+    cwd,
+    env: { ...process.env, HOME: scratchHome, ...env },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -1500,8 +1508,8 @@ test("an archive with a manifest deploys without running bun install", async () 
   // Checked twice: the incoming folder, then the copy.
   const releaseDir = join(setup.deployRoot, "releases", "archive-release");
   expect(bunCalls(calls).filter((line) => line.includes("release-manifest.ts verify"))).toEqual([
-    "--no-env-file " + join(repoRoot, "scripts", "release-manifest.ts") + " verify " + setup.sourceDir,
-    "--no-env-file " + join(repoRoot, "scripts", "release-manifest.ts") + " verify " + releaseDir,
+    "--no-env-file --config=/dev/null " + join(repoRoot, "scripts", "release-manifest.ts") + " verify " + setup.sourceDir,
+    "--no-env-file --config=/dev/null " + join(repoRoot, "scripts", "release-manifest.ts") + " verify " + releaseDir,
   ]);
   expect(readlinkSync(setup.currentLink)).toBe(releaseDir);
   expect(readFileSync(join(releaseDir, "node_modules", "fake-runtime", "index.js"), "utf8")).toBe(
@@ -1763,8 +1771,8 @@ test("the right RELEASE_MANIFEST_SHA256 installs, and both checks are given it",
   const releaseDir = join(setup.deployRoot, "releases", "pinned-release");
   const tool = join(repoRoot, "scripts", "release-manifest.ts");
   expect(bunCalls(calls).filter((line) => line.includes("release-manifest.ts verify"))).toEqual([
-    "--no-env-file " + tool + " verify " + setup.sourceDir + " --manifest-sha256 " + pinned,
-    "--no-env-file " + tool + " verify " + releaseDir + " --manifest-sha256 " + pinned,
+    "--no-env-file --config=/dev/null " + tool + " verify " + setup.sourceDir + " --manifest-sha256 " + pinned,
+    "--no-env-file --config=/dev/null " + tool + " verify " + releaseDir + " --manifest-sha256 " + pinned,
   ]);
   expect(installCalls(calls)).toEqual([]);
   expect(readlinkSync(setup.currentLink)).toBe(releaseDir);
@@ -1872,3 +1880,265 @@ test("an archive's copy is never writable by group or others; without a manifest
   expect(plainCalls[0]).not.toContain("--chmod");
   await expectPortClosed(commitCandidate);
 }, 60_000);
+
+
+// ── The folder a driver is started in ──────────────────────────────────────
+// Bun reads a bunfig.toml from the folder it is started in and runs its
+// preload entries before the script, and a plain start loads that folder's
+// .env. Here a driver is started from a folder that holds both. A stand-in Bun
+// preloads a probe that records, for every Bun process the driver starts, its
+// folder, its arguments and whether the planted .env's name reached it.
+
+const START_FOLDER_PROBE = "DECKTERM_START_FOLDER_PROBE";
+
+/** A bunfig.toml whose preload appends to the marker file, and a .env. */
+function plantBunFiles(folder: string, marker: string): void {
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  writeFileSync(join(folder, "bunfig.toml"), 'preload = ["./planted-preload.ts"]\n');
+  writeFileSync(
+    join(folder, "planted-preload.ts"),
+    'import { appendFileSync } from "node:fs";\n' +
+      "appendFileSync(" + JSON.stringify(marker) + ', process.argv.join(" ") + "\\n");\n',
+  );
+  writeFileSync(join(folder, ".env"), START_FOLDER_PROBE + "=from-the-start-folder\n");
+}
+
+interface BunStartRecord {
+  cwd: string;
+  argv: string[];
+  probe: string | null;
+}
+
+/** A stand-in Bun that skips the package install, as bun-wrapper does, and
+ *  records every other start. */
+function recordingBun(setup: DeployFixture): { recorder: string; read: () => BunStartRecord[] } {
+  const records = join(setup.root, "bun-starts.jsonl");
+  const probe = join(setup.root, "bin", "record-start.ts");
+  writeFileSync(
+    probe,
+    'import { appendFileSync } from "node:fs";\n' +
+      "appendFileSync(" + JSON.stringify(records) + ", JSON.stringify({ cwd: process.cwd(), argv: process.argv.slice(1), probe: process.env." +
+      START_FOLDER_PROBE + ' ?? null }) + "\\n");\n',
+  );
+  const recorder = join(setup.root, "bin", "bun-recorder");
+  writeExecutable(
+    recorder,
+    '#!/usr/bin/env bash\nif [[ "$' + '{1:-}" == install ]] || [[ "$' + '{1:-}" == --no-env-file && "$' + '{2:-}" == install ]]; then exit 0; fi\n' +
+      "exec " + process.execPath + " --preload " + probe + ' "$@"\n',
+  );
+  const read = () =>
+    existsSync(records)
+      ? readFileSync(records, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as BunStartRecord)
+      : [];
+  return { recorder, read };
+}
+
+/** The tools in the order they were started: the script's name and the
+ *  argument after it ("eval" for a start without a script). */
+function steps(starts: BunStartRecord[]): string[] {
+  return starts.map((s) => {
+    const at = s.argv.findIndex((a) => a.endsWith(".ts"));
+    return at === -1 ? "eval" : basename(s.argv[at]!) + " " + (s.argv[at + 1] ?? "");
+  });
+}
+
+/** Two fixtures with the recording Bun: one whose driver is started from a
+ *  planted folder, a control started from an empty one. */
+async function plantedAndControl(make: () => DeployFixture, envOf: (setup: DeployFixture, target: number, candidate: number) => Record<string, string>) {
+  const runs = [];
+  for (const planted of [true, false]) {
+    const setup = make();
+    const [targetPort, candidatePort] = await twoFreePorts();
+    const env = envOf(setup, targetPort, candidatePort);
+    const bun = recordingBun(setup);
+    env.BUN_BIN = bun.recorder;
+    const marker = join(setup.root, "planted-preload-ran");
+    const folder = join(setup.root, planted ? "planted" : "empty");
+    if (planted) plantBunFiles(folder, marker);
+    else mkdirSync(folder, { mode: 0o700 });
+    runs.push({ setup, env, bun, marker, folder, candidatePort });
+  }
+  return { planted: runs[0]!, control: runs[1]! };
+}
+
+test("the planted folder works: a plain Bun start there runs the preload and loads the .env", () => {
+  const setup = createDeployFixture(false);
+  const bun = recordingBun(setup);
+  const marker = join(setup.root, "planted-preload-ran");
+  const folder = join(setup.root, "planted");
+  plantBunFiles(folder, marker);
+  const script = join(setup.root, "hello.ts");
+  writeFileSync(script, 'console.log("hello");\n');
+  const run = Bun.spawnSync([bun.recorder, script], { cwd: folder, env: { PATH: "/usr/bin:/bin", HOME: setup.root } });
+  expect(run.stdout.toString()).toBe("hello\n");
+  expect(existsSync(marker)).toBe(true);
+  expect(bun.read()).toEqual([{ cwd: folder, argv: [script], probe: "from-the-start-folder" }]);
+});
+
+test("an upgrade and a rollback started from a folder with a bunfig.toml and a .env read neither, and end as without them", async () => {
+  const { planted, control } = await plantedAndControl(() => createDeployFixture(false), deployEnv);
+  const results = [];
+  for (const run of [planted, control]) {
+    const deployed = await runShell(join(repoRoot, "scripts", "deploy_release.sh"), ["new-release"], run.env, run.folder);
+    await expectPortClosed(run.candidatePort);
+    const rolledBack = await runShell(join(repoRoot, "scripts", "rollback_release.sh"), [], run.env, run.folder);
+    results.push({ deployed, rolledBack });
+  }
+  const [p, c] = results as [(typeof results)[number], (typeof results)[number]];
+  expect([p.deployed.exitCode, p.deployed.stdout]).toEqual([0, "Verified: DeckTerm is serving release new-release.\n"]);
+  expect([p.rolledBack.exitCode, p.rolledBack.stdout]).toEqual([0, "Verified: DeckTerm is back on release old-release.\n"]);
+  expect([c.deployed.exitCode, c.deployed.stdout, c.rolledBack.exitCode, c.rolledBack.stdout]).toEqual([
+    p.deployed.exitCode, p.deployed.stdout, p.rolledBack.exitCode, p.rolledBack.stdout,
+  ]);
+  expect(readlinkSync(planted.setup.currentLink)).toBe(planted.setup.oldRelease);
+
+  expect(existsSync(planted.marker)).toBe(false);
+  const starts = planted.bun.read();
+  expect(starts.filter((s) => s.probe !== null)).toEqual([]);
+  // Every trusted tool and the trial server ran, in the same order as from the empty folder.
+  const names = new Set(steps(starts).map((s) => s.split(" ")[0]));
+  for (const name of ["backup-state.ts", "restore-state.ts", "release-state.ts", "index.ts"]) expect(names).toContain(name);
+  expect(steps(starts)).toEqual(steps(control.bun.read()));
+  expect(starts.some((s) => s.cwd === planted.folder)).toBe(true);
+}, 60_000);
+
+test("a first install started from a folder with a bunfig.toml and a .env reads neither, and ends as without them", async () => {
+  const { planted, control } = await plantedAndControl(createFirstInstallFixture, (setup, target, candidate) =>
+    firstInstallEnv(setup as FirstInstallFixture, target, candidate),
+  );
+  const results = [];
+  for (const run of [planted, control]) {
+    results.push(await runShell(driver, ["--first-install", "first-release"], run.env, run.folder));
+    await expectPortClosed(run.candidatePort);
+  }
+  const [p, c] = results as [(typeof results)[number], (typeof results)[number]];
+  expect(p.exitCode).toBe(0);
+  expect(p.stdout).toContain("DeckTerm is serving release first-release");
+  expect([c.exitCode, c.stdout]).toEqual([p.exitCode, p.stdout]);
+  expect(existsSync(planted.marker)).toBe(false);
+  const starts = planted.bun.read();
+  expect(starts.filter((s) => s.probe !== null)).toEqual([]);
+  expect(steps(starts)).toEqual(steps(control.bun.read()));
+  expect(steps(starts)).toContain("eval");
+}, 60_000);
+
+/** Copies the driver and its trusted tools into <root>/copy/scripts and plants
+ *  a bunfig.toml and a .env in <root>/copy, the folder above the driver. */
+function copiedDriver(setup: DeployFixture, marker: string): string {
+  const copy = join(setup.root, "copy");
+  mkdirSync(join(copy, "scripts"), { recursive: true, mode: 0o700 });
+  for (const name of [
+    "deploy_release.sh",
+    "backup-state.ts",
+    "restore-state.ts",
+    "release-state.ts",
+    "release-manifest.ts",
+    "wait_for_health.sh",
+  ]) {
+    copyFileSync(join(repoRoot, "scripts", name), join(copy, "scripts", name));
+  }
+  chmodSync(join(copy, "scripts", "wait_for_health.sh"), 0o755);
+  plantBunFiles(copy, marker);
+  return join(copy, "scripts", "deploy_release.sh");
+}
+
+test("a driver run from a copy reads no bunfig.toml from the folder above it, in an upgrade and in a first install", async () => {
+  for (const firstInstall of [false, true]) {
+    const setup = firstInstall ? createFirstInstallFixture() : createDeployFixture(false);
+    const [targetPort, candidatePort] = await twoFreePorts();
+    const env = firstInstall
+      ? firstInstallEnv(setup as FirstInstallFixture, targetPort, candidatePort)
+      : deployEnv(setup, targetPort, candidatePort);
+    const bun = recordingBun(setup);
+    env.BUN_BIN = bun.recorder;
+    const marker = join(setup.root, "planted-preload-ran");
+    const copy = copiedDriver(setup, marker);
+    const empty = join(setup.root, "empty");
+    mkdirSync(empty, { mode: 0o700 });
+
+    const result = await runShell(copy, firstInstall ? ["--first-install", "copy-release"] : ["copy-release"], env, empty);
+    await expectPortClosed(candidatePort);
+
+    expect([result.exitCode, result.stdout.split("\n").filter((l) => l.startsWith("Verified:"))]).toEqual([
+      0,
+      ["Verified: DeckTerm is serving release copy-release."],
+    ]);
+    expect(existsSync(marker)).toBe(false);
+    // The start that runs in the folder above the driver: the backup in an
+    // upgrade, the state-folder question in a first install.
+    expect(bun.read().some((s) => s.cwd === join(setup.root, "copy"))).toBe(true);
+    expect(bun.read().filter((s) => s.probe !== null)).toEqual([]);
+  }
+}, 60_000);
+
+
+// ── A settings-file path that is not absolute ─────────────────────────────
+// The driver uses the settings-file path after changes of folder (the backup,
+// the first install's state question, the trial server) and links the
+// release's .env to it as written, so a relative path would name a different
+// file in each place. It is refused before anything is created.
+
+const RELATIVE_ENV_REFUSAL = (path: string) =>
+  "Refused: the shared settings file " + path +
+  " is not an absolute path; set SHARED_ENV (or DEPLOY_ROOT or SHARED_DIR) to an absolute path. Nothing was changed.";
+
+/** Every path under the fixture root, with a link's target: equal before and
+ *  after means the run created, removed and relinked nothing. */
+function fixtureTree(root: string): string[] {
+  const out: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const path = join(dir, entry.name);
+      if (entry.isSymbolicLink()) out.push(path + " -> " + readlinkSync(path));
+      else if (entry.isDirectory()) {
+        out.push(path + "/");
+        walk(path);
+      } else out.push(path);
+    }
+  };
+  walk(root);
+  return out;
+}
+
+test("a relative SHARED_ENV is refused before anything is created, in an upgrade and in a first install", async () => {
+  for (const firstInstall of [false, true]) {
+    const setup = firstInstall ? createFirstInstallFixture() : createDeployFixture(false);
+    const [targetPort, candidatePort] = await twoFreePorts();
+    const env = firstInstall
+      ? firstInstallEnv(setup as FirstInstallFixture, targetPort, candidatePort)
+      : deployEnv(setup, targetPort, candidatePort);
+    env.SHARED_ENV = "./shared/.env";
+    // HOME is the fixture's: without the refusal the backup would otherwise
+    // fall back to HOME/.deckterm.
+    env.HOME = setup.root;
+    // The file exists, seen from the folder the driver is started in.
+    expect(existsSync(join(setup.deployRoot, "shared", ".env"))).toBe(true);
+    const before = fixtureTree(setup.root);
+
+    const result = await runShell(driver, firstInstall ? ["--first-install", "relative-env"] : ["relative-env"], env, setup.deployRoot);
+
+    expect([result.exitCode, result.stderr, result.stdout]).toEqual([1, RELATIVE_ENV_REFUSAL("./shared/.env") + "\n", ""]);
+    // No release folder, no backup set, no candidate, no lock file, the same links.
+    expect(fixtureTree(setup.root)).toEqual(before);
+  }
+}, 30_000);
+
+test("a relative DEPLOY_ROOT without SHARED_ENV is refused the same way", async () => {
+  for (const firstInstall of [false, true]) {
+    const setup = firstInstall ? createFirstInstallFixture() : createDeployFixture(false);
+    const [targetPort, candidatePort] = await twoFreePorts();
+    const env = firstInstall
+      ? firstInstallEnv(setup as FirstInstallFixture, targetPort, candidatePort)
+      : deployEnv(setup, targetPort, candidatePort);
+    env.DEPLOY_ROOT = "deploy";
+    delete env.SHARED_ENV;
+    env.HOME = setup.root;
+    expect(existsSync(join(setup.root, "deploy", "shared", ".env"))).toBe(true);
+    const before = fixtureTree(setup.root);
+
+    const result = await runShell(driver, firstInstall ? ["--first-install", "relative-root"] : ["relative-root"], env, setup.root);
+
+    expect([result.exitCode, result.stderr, result.stdout]).toEqual([1, RELATIVE_ENV_REFUSAL("deploy/shared/.env") + "\n", ""]);
+    expect(fixtureTree(setup.root)).toEqual(before);
+  }
+}, 30_000);

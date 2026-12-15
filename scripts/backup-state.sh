@@ -32,5 +32,9 @@ fi
 
 # --config=/dev/null: Bun would otherwise read a bunfig.toml from the current
 # folder and run its preload; the backup stays in that folder, so a relative
-# path keeps its meaning.
-exec "$BUN_BIN" --config=/dev/null "$REPO_ROOT/scripts/backup-state.ts" "$@"
+# path keeps its meaning. --no-env-file: Bun would otherwise load a .env from
+# that folder into the environment, and DECKTERM_BACKUP_KEEP decides how many
+# sets the backup keeps (and deletes beyond). --settings-file names this
+# release's own settings file, from which the backup reads that one name as
+# data when the environment does not set it (scripts/backup-state.ts).
+exec "$BUN_BIN" --no-env-file --config=/dev/null "$REPO_ROOT/scripts/backup-state.ts" --settings-file "$REPO_ROOT/.env" "$@"

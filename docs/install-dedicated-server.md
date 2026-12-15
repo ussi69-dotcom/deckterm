@@ -143,12 +143,12 @@ downloaded files and the unpacked folder; the service runs its own copy in
 
 ```bash
 cd ~
-curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.5/deckterm-1.0.0-rc.5.tar.gz
-curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.5/SHA256SUMS
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.6/deckterm-1.0.0-rc.6.tar.gz
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.6/SHA256SUMS
 sha256sum -c SHA256SUMS
 ```
 
-`sha256sum -c` must print `deckterm-1.0.0-rc.5.tar.gz: OK`: the archive arrived
+`sha256sum -c` must print `deckterm-1.0.0-rc.6.tar.gz: OK`: the archive arrived
 whole. These lines name one release by its version. The releases so far are
 release candidates (pre-releases), which GitHub's "latest release" link does
 not show; https://github.com/ussi69-dotcom/deckterm/releases lists every
@@ -158,15 +158,15 @@ additionally proves which workflow of the repository built the archive, from
 which tag, with the same options `upgrade.sh` uses (section 4):
 
 ```bash
-gh attestation verify deckterm-1.0.0-rc.5.tar.gz --repo ussi69-dotcom/deckterm \
+gh attestation verify deckterm-1.0.0-rc.6.tar.gz --repo ussi69-dotcom/deckterm \
   --signer-workflow ussi69-dotcom/deckterm/.github/workflows/release.yml \
-  --source-ref refs/tags/v1.0.0-rc.5 --deny-self-hosted-runners
+  --source-ref refs/tags/v1.0.0-rc.6 --deny-self-hosted-runners
 ```
 
 **Unpack it and start the guided installer:**
 
 ```bash
-tar -xzf deckterm-1.0.0-rc.5.tar.gz && cd deckterm-1.0.0-rc.5
+tar -xzf deckterm-1.0.0-rc.6.tar.gz && cd deckterm-1.0.0-rc.6
 bash scripts/install.sh --guide
 ```
 
@@ -465,7 +465,11 @@ A backup is a consistent copy of the state database, taken while the service
 runs, checked with SQLite's integrity check, and described by a manifest file
 (`deckterm-<time>.manifest.json`) with the size and SHA-256 of each file. Backups
 go into `backups/` in the state folder (mode 0700); the newest 7 are kept
-(`DECKTERM_BACKUP_KEEP`). Users' own home folders are not part of it.
+(`DECKTERM_BACKUP_KEEP`). The wrapper takes that number from its environment
+first (the shipped timer unit sets 7), then from the release's settings file,
+else 7; an empty value counts as not set, a value that is not a number (such as
+`30 # monthly`: write the number alone) deletes no older backup and says so, and
+a `.env` in the folder you start it in plays no part. Users' own home folders are not part of it.
 
 **Daily, automatically.** Install with `--with-backup`, or later copy
 `deploy/systemd/deckterm-backup.service` and `deckterm-backup.timer` unchanged to
@@ -799,10 +803,10 @@ which features are unavailable under it, and what survives a restart:
    ```bash
    sudo install -d -o root -g root -m 0755 /usr/local/src/deckterm
    cd /usr/local/src/deckterm
-   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.5/deckterm-1.0.0-rc.5.tar.gz
-   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.5/SHA256SUMS
+   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.6/deckterm-1.0.0-rc.6.tar.gz
+   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.6/SHA256SUMS
    sudo sha256sum -c SHA256SUMS
-   sudo tar -xzf deckterm-1.0.0-rc.5.tar.gz --strip-components=1
+   sudo tar -xzf deckterm-1.0.0-rc.6.tar.gz --strip-components=1
    ```
 
    On a server without internet access, copy the release archive and its

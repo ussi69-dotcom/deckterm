@@ -128,7 +128,11 @@ The checks, in this order (the first that fails decides):
   - too large: "Terminal “proj” tried to copy more than 200 KB. Nothing was copied. A program may copy at most 200 KB at
     a time.";
   - too fast: "Terminal “proj” copies more than once a second. This copy was not taken. Wait a second and copy again."
-  - a replay, a malformed or an empty copy says nothing.
+  - a replay, a malformed or an empty copy says nothing;
+  - the same text again inside the second says nothing either (added 14 December 2026): a program in a tmux prints its
+    own sequence and tmux prints one for its buffer, so one selection arrived twice and the second, already on the
+    clipboard, was refused as "too fast" with the notice. It is counted as `repeat`. Another text inside the second is
+    still refused with the notice.
 - **Counted:** the gate counts taken copies and each reason for a drop (`counts()`), for tests and for a later look in
   the browser console (`terminalManager.clipboardManager.terminalCopyGate.counts()`).
 

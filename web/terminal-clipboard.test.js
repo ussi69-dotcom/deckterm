@@ -138,6 +138,44 @@ test("two copies within a second from one terminal: the second is dropped; after
   expect(gate.counts()).toMatchObject({ taken: 2, rate: 1 });
 });
 
+test("the same text twice within a second is one copy that arrived twice: the second is dropped without a notice", () => {
+  // A program inside tmux prints its own OSC 52 and tmux prints one for its
+  // buffer: one selection, two identical sequences a few milliseconds apart.
+  const { gate, copy, advance } = gateAt();
+  const first = copy(osc52("the selected line"));
+  expect(first.action).toBe("write");
+  advance(5);
+  const again = copy(osc52("the selected line"));
+  expect(again).toEqual({ action: "drop", reason: "repeat", notice: null });
+  // Any number of them, and under any selection name: still nothing to say.
+  advance(5);
+  expect(copy(osc52("the selected line", "p"))).toEqual({ action: "drop", reason: "repeat", notice: null });
+  // Another text inside the same second is a second copy: refused, with the notice.
+  advance(5);
+  const other = copy(osc52("something else"));
+  expect(other.reason).toBe("rate");
+  expect(other.notice.title).toBe("Terminal “proj” copies more than once a second");
+  // After the second the same text is a new copy again (the person copied it again).
+  advance(TERMINAL_COPY_MIN_SPACING_MS);
+  const later = copy(osc52("the selected line"));
+  expect(later.action).toBe("write");
+  expect(later.notice.title).toBe("Terminal “proj” copied 17 characters to your clipboard");
+  // Each terminal has its own last copy: the same text from another terminal
+  // in view is that terminal's first copy.
+  const elsewhere = gate.decide({
+    terminalId: "t2",
+    label: "other",
+    enabled: true,
+    focusedTerminalId: "t2",
+    replaying: false,
+    data: osc52("the selected line"),
+  });
+  expect(elsewhere.action).toBe("write");
+  // A closed terminal's last copy is forgotten with it.
+  gate.forget("t2");
+  expect(gate.counts()).toMatchObject({ taken: 3, repeat: 2, rate: 1 });
+});
+
 test("a copy larger than the bound is refused before it is decoded", () => {
   expect(TERMINAL_COPY_MAX_BYTES).toBe(200 * 1024);
   const { gate, copy, advance } = gateAt();

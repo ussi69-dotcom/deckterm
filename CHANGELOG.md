@@ -7,6 +7,17 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.6] - 2026-12-14
+
+### Fixed
+
+- Copying a selection in a program that runs in tmux inside a terminal (Claude Code, for example) no longer shows the notice "copies more than once a second" beside "copied to your clipboard". Such a program announces its copy and tmux announces it once more, so one selection arrived twice within a few milliseconds; the second, identical one is now dropped without a notice. Another text within the same second is still refused with the notice.
+
+### Security
+
+- The backup command `scripts/backup-state.sh` no longer lets Bun load a `.env` from the folder it is started in. Such a file could lower the number of backup sets kept (`DECKTERM_BACKUP_KEEP`) and so make a hand-run delete older local backups. The command now reads that one number from its own release's settings file, as data, so a hand-run keeps the number set there from any folder. The environment (which the timer units set) still comes first, and an empty value counts as not set. A value that is set but is not a number, such as `30 # monthly` (write the number alone on its line), and a settings file that is there but cannot be read, delete no older backup in that run and say so in one line; before, such a value meant the default 7. The release driver's own backup reads no settings file, as before, and the two readings above (an empty value, a value that is not a number) hold for it too. With a release up to 1.0.0-rc.5, start a hand-run of the backup in the release's folder, as the guide shows.
+- The release drivers (`scripts/deploy_release.sh`, `scripts/rollback_release.sh`) no longer let Bun read a `bunfig.toml` or load a `.env` from the folder they are started in, or from the folder above a copy of a driver. Before, a person who started a driver by hand while standing in a folder another person on the machine can write could run that other person's code as the account DeckTerm runs under, in the middle of a deploy. Every tool the drivers trust (backup, restore, release state, manifest check) now starts with `--no-env-file --config=/dev/null`, and the two starts that need the settings name the settings file. The deploy driver also refuses a settings-file path that is not absolute; such a path named a different file after each change of folder. An upgrade is run by the driver of the release that is running, so this holds from the upgrade after the one that installs this release; until then, start a driver from the release's folder, as the documents show.
+
 ## [1.0.0-rc.5] - 2026-12-14
 
 ### Added

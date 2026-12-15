@@ -123,6 +123,14 @@ if [[ ! -d "$source_dir" ]]; then
   echo "Source directory not found: $source_dir" >&2
   exit 1
 fi
+# The settings file is used after changes of folder (the backup, the first
+# install's state question, the trial server) and the release's .env link
+# points to it as written, so a relative path would name another file in each
+# place. Refused before anything is created or read through it.
+if [[ "$shared_env" != /* ]]; then
+  echo "Refused: the shared settings file $shared_env is not an absolute path; set SHARED_ENV (or DEPLOY_ROOT or SHARED_DIR) to an absolute path. Nothing was changed." >&2
+  exit 1
+fi
 if [[ ! -f "$shared_env" ]]; then
   echo "Shared environment file not found: $shared_env" >&2
   exit 1
@@ -162,6 +170,14 @@ for trusted_tool in \
     exit 1
   fi
 done
+
+# Starts a trusted tool with nothing from the folder this driver was started
+# in: Bun would load a .env from that folder and run the preload entries of a
+# bunfig.toml there. A start that needs the settings names the file instead
+# (--env-file="$shared_env") and also carries --config=/dev/null.
+run_trusted() {
+  "$bun_bin" --no-env-file --config=/dev/null "$@"
+}
 
 # ── Release archive with a manifest (installer plan, slice 12) ───────────
 # Only when SOURCE_DIR holds MANIFEST.sha256 (a file, a link or anything else
@@ -211,9 +227,10 @@ fi
 
 # Exits when the folder differs from its MANIFEST.sha256 in any way (or, with
 # RELEASE_MANIFEST_SHA256, when the manifest itself is not the expected one).
-# Run from this driver's own folder, with no .env file loaded.
+# Run from this driver's own folder, with no .env file loaded and no
+# bunfig.toml read.
 verify_release_manifest() {
-  if ! (cd "$script_dir" && "$bun_bin" --no-env-file "$trusted_manifest_tool" verify "$1" "${release_manifest_pin[@]}"); then
+  if ! (cd "$script_dir" && run_trusted "$trusted_manifest_tool" verify "$1" "${release_manifest_pin[@]}"); then
     echo "Release ${release_id} refused: $2 does not match its MANIFEST.sha256. Nothing was promoted or started." >&2
     exit 1
   fi
@@ -318,7 +335,7 @@ first_install_state_dir() {
   value=$(
     cd "$script_dir/.." &&
       env -i PATH="$PATH" \
-        "$bun_bin" --env-file="$shared_env" --eval \
+        "$bun_bin" --env-file="$shared_env" --config=/dev/null --eval \
         'process.stdout.write((process.env.DECKTERM_STATE_DIR || "") + ".");'
   ) || return 1
   value=${value%.}
@@ -650,7 +667,7 @@ if (( first_install == 1 )); then
     echo "Candidate exited after reporting health; refusing release." >&2
     exit 1
   fi
-  "$bun_bin" "$trusted_release_tool" health \
+  run_trusted "$trusted_release_tool" health \
     "$candidate_url" "$release_id" preflight >/dev/null
   if ! candidate_is_running; then
     echo "Candidate exited during exact health verification; refusing release." >&2
@@ -662,7 +679,7 @@ if (( first_install == 1 )); then
   if [[ ! -e "$first_install_contract" && ! -L "$first_install_contract" ]]; then
     first_install_contract_created=1
   fi
-  "$bun_bin" "$trusted_release_tool" capture \
+  run_trusted "$trusted_release_tool" capture \
     "$candidate_state/deckterm.db" "$release_id" \
     "$first_install_contract" >/dev/null
   remove_candidate_root
@@ -699,7 +716,7 @@ if (( first_install == 1 )); then
 
   live_url="http://127.0.0.1:${target_port}${health_path}"
   if ! "$trusted_health_waiter" "$live_url" 45 || \
-     ! "$bun_bin" "$trusted_release_tool" health \
+     ! run_trusted "$trusted_release_tool" health \
         "$live_url" "$release_id" live >/dev/null; then
     echo "First install: live verification failed for release ${release_id}; stopping the service and removing what this run created." >&2
     exit 1
@@ -715,7 +732,7 @@ fi
 backup_path=$(
   cd "$script_dir/.."
   env -i HOME="${HOME:?}" PATH="$PATH" \
-    "$bun_bin" --env-file="$shared_env" "$trusted_backup_tool" \
+    "$bun_bin" --env-file="$shared_env" --config=/dev/null "$trusted_backup_tool" \
       --use-server-state-default
 )
 if [[ "$backup_path" != *.db ]]; then
@@ -723,7 +740,7 @@ if [[ "$backup_path" != *.db ]]; then
   exit 1
 fi
 backup_manifest="${backup_path%.db}.manifest.json"
-"$bun_bin" "$trusted_backup_tool" --verify "$backup_manifest" >/dev/null
+run_trusted "$trusted_backup_tool" --verify "$backup_manifest" >/dev/null
 
 candidate_root=$(mktemp -d "${shared_dir}/.candidate-${release_id}.XXXXXX")
 chmod 700 "$candidate_root"
@@ -733,13 +750,13 @@ candidate_capture="${candidate_root}/capture"
 candidate_tmp="${candidate_root}/tmp"
 candidate_workspace="${candidate_root}/workspace"
 mkdir -m 700 "$candidate_capture" "$candidate_tmp" "$candidate_workspace"
-"$bun_bin" "$trusted_restore_tool" restore \
+run_trusted "$trusted_restore_tool" restore \
   "$backup_manifest" "$candidate_state" >/dev/null
 
 baseline_contract="${candidate_root}/baseline-schema.json"
 candidate_contract="${candidate_root}/candidate-schema.json"
 if [[ -n "$current_release" ]]; then
-  "$bun_bin" "$trusted_release_tool" capture \
+  run_trusted "$trusted_release_tool" capture \
     "$backup_path" "$current_release" "$baseline_contract" >/dev/null
 fi
 
@@ -771,7 +788,7 @@ if ! candidate_is_running; then
   echo "Candidate exited after reporting health; refusing release." >&2
   exit 1
 fi
-"$bun_bin" "$trusted_release_tool" health \
+run_trusted "$trusted_release_tool" health \
   "$candidate_url" "$release_id" preflight >/dev/null
 if ! candidate_is_running; then
   echo "Candidate exited during exact health verification; refusing release." >&2
@@ -781,24 +798,24 @@ fi
 # A successful preflight is stopped before any symlink or service change. The
 # remaining checks inspect only the verified backup and private migrated copy.
 stop_candidate
-"$bun_bin" "$trusted_backup_tool" --verify "$backup_manifest" >/dev/null
-"$bun_bin" "$trusted_release_tool" capture \
+run_trusted "$trusted_backup_tool" --verify "$backup_manifest" >/dev/null
+run_trusted "$trusted_release_tool" capture \
   "$candidate_state/deckterm.db" "$release_id" "$candidate_contract" >/dev/null
 if [[ -n "$current_release" ]]; then
-  "$bun_bin" "$trusted_release_tool" check-contracts \
+  run_trusted "$trusted_release_tool" check-contracts \
     "$baseline_contract" "$current_release" \
     "$candidate_contract" "$release_id" >/dev/null
   current_contract="$contracts_dir/${current_release}.json"
   if [[ -e "$current_contract" || -L "$current_contract" ]]; then
-    "$bun_bin" "$trusted_release_tool" check-contracts \
+    run_trusted "$trusted_release_tool" check-contracts \
       "$current_contract" "$current_release" \
       "$candidate_contract" "$release_id" >/dev/null
   else
-    "$bun_bin" "$trusted_release_tool" capture \
+    run_trusted "$trusted_release_tool" capture \
       "$backup_path" "$current_release" "$current_contract" >/dev/null
   fi
 fi
-"$bun_bin" "$trusted_release_tool" capture \
+run_trusted "$trusted_release_tool" capture \
   "$candidate_state/deckterm.db" "$release_id" \
   "$contracts_dir/${release_id}.json" >/dev/null
 remove_candidate_root
@@ -826,7 +843,7 @@ rollback_live() {
   fi
   local rollback_url="http://127.0.0.1:${target_port}${health_path}"
   "$trusted_health_waiter" "$rollback_url" 45 || return 1
-  "$bun_bin" "$trusted_release_tool" health \
+  run_trusted "$trusted_release_tool" health \
     "$rollback_url" "$current_release" live >/dev/null
 }
 
@@ -852,7 +869,7 @@ fi
 
 live_url="http://127.0.0.1:${target_port}${health_path}"
 if ! "$trusted_health_waiter" "$live_url" 45 || \
-   ! "$bun_bin" "$trusted_release_tool" health \
+   ! run_trusted "$trusted_release_tool" health \
       "$live_url" "$release_id" live >/dev/null; then
   echo "Live verification failed for release ${release_id}; restoring the prior release." >&2
   if rollback_live; then
