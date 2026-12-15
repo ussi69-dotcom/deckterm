@@ -521,3 +521,108 @@ test("a socket path that cannot be read is no proof that no server runs", async 
     expect(await backend.applyServerOptionsIfRunning()).toBe("failed");
   });
 });
+
+// Audit of 2026-12-11: tmux fixes a window's history limit when the window is
+// made, so an option set after new-session comes too late for the first
+// window of a server that very new-session started. People run an agent for
+// days in the first terminal after a restart and read its scrollback on the
+// phone. Measured by output, on every tmux program of this machine: a fresh
+// server, its first terminal and a second one, 12,000 numbered lines in each.
+async function fillAndMeasure(
+  binary: string,
+  socket: string,
+  env: Record<string, string | undefined>,
+  backend: TmuxTerminalBackend,
+  session: string,
+) {
+  const tmux = (args: string[]) =>
+    Bun.spawnSync([binary, "-S", socket, ...args], { env, stdout: "pipe", stderr: "pipe" })
+      .stdout.toString();
+  // The quotes keep the typed command line itself from matching the marker.
+  tmux(["send-keys", "-t", session, "seq 1 12000; echo FIN''ISHED", "Enter"]);
+  const deadline = Date.now() + 20_000;
+  while (!/^FINISHED$/m.test(tmux(["capture-pane", "-p", "-t", session]))) {
+    if (Date.now() > deadline) throw new Error(`${session}: the numbers did not finish`);
+    await Bun.sleep(100);
+  }
+  const [limit, size] = tmux(["display-message", "-p", "-t", session, "#{history_limit} #{history_size}"])
+    .trim()
+    .split(" ")
+    .map(Number);
+  // DeckTerm's own scrollback read (what a reconnecting page is sent).
+  const numbers = (await backend.capture(session))
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => /^\d+$/.test(line))
+    .map(Number);
+  return { limit, size, held: numbers.length, oldest: numbers[0], newest: numbers[numbers.length - 1] };
+}
+
+for (const [kind, binary] of [
+  ["with", TMUX_PROGRAMS.withGetClipboard],
+  ["without", TMUX_PROGRAMS.withoutGetClipboard],
+] as const) {
+  test.skipIf(!binary)(
+    `the first terminal of a fresh tmux server keeps 10,000 lines of history, like the second (tmux ${kind} get-clipboard: ${binary ?? "SKIPPED: none on this machine; set DECKTERM_TEST_TMUX"})`,
+    async () => {
+      const root = await mkdtemp(join(tmpdir().length > 60 ? "/tmp" : tmpdir(), "dtso-"));
+      roots.push(root);
+      const socket = join(root, "tmux", "t.sock");
+      const PATH = `${dirname(binary!)}:${process.env.PATH ?? "/usr/bin:/bin"}`;
+      const env = { PATH, HOME: root };
+      const backend = new TmuxTerminalBackend({
+        namespace: "t",
+        socketPath: socket,
+        pipeDir: join(root, "pipes"),
+        shellCommandResolver: async () => ["/bin/sh"],
+        env,
+      });
+      const tmux = (args: string[]) =>
+        Bun.spawnSync([binary!, "-S", socket, ...args], { env, stdout: "pipe", stderr: "pipe" });
+      // Truly fresh: no server listens on this socket yet.
+      expect(tmux(["list-sessions"]).exitCode).not.toBe(0);
+      try {
+        const [made1, made2] = await withPath(PATH, async () => [
+          await backend.createSession("first", root, 80, 24, "owner", "o@example"),
+          await backend.createSession("second", root, 80, 24, "owner", "o@example"),
+        ]);
+        const version = tmux(["display-message", "-p", "#{version}"]).stdout.toString().trim();
+        const first = await fillAndMeasure(binary!, socket, env, backend, made1.sessionName);
+        const second = await fillAndMeasure(binary!, socket, env, backend, made2.sessionName);
+        console.log(`[history] tmux ${version} first: ${JSON.stringify(first)} second: ${JSON.stringify(second)}`);
+        for (const pane of [first, second]) {
+          expect(pane.limit).toBe(10000);
+          // tmux drops a tenth of a full history at a time, so a full one
+          // holds between 9,000 and 10,000 lines.
+          expect(pane.size).toBeGreaterThanOrEqual(9000);
+          expect(pane.newest).toBe(12000);
+          expect(pane.oldest).toBeLessThanOrEqual(3500);
+          expect(pane.held).toBe(12000 - pane.oldest + 1);
+        }
+      } finally {
+        // Ends the server the way a person would: every shell gets exit.
+        const ask = (args: string[]) => tmux(args).stdout.toString().trim();
+        for (const pane of ask(["list-panes", "-a", "-F", "#{pane_id}"]).split("\n")) {
+          if (pane) tmux(["send-keys", "-t", pane, "exit", "Enter"]);
+        }
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline && tmux(["list-sessions"]).exitCode === 0) await Bun.sleep(100);
+      }
+    },
+    60_000,
+  );
+}
+
+// The history fix moved the limit's words into a constant of its own; the
+// option sequence every server gets stays word for word what it was.
+test("DeckTerm's server option sequence is unchanged by the first-window history fix", () => {
+  expect([...TMUX_SERVER_OPTION_COMMANDS]).toEqual([
+    "set-option", "-sq", "get-clipboard", "off", ";",
+    "set-option", "-s", "set-clipboard", "external", ";",
+    "if-shell", "-F", "#{==:#{get-clipboard},off}", "set-option -s set-clipboard on", ";",
+    "set-option", "-g", "history-limit", "10000", ";",
+    "set-option", "-g", "mouse", "off", ";",
+    "set-option", "-gq", "copy-mode-line-numbers", "off", ";",
+    "set-option", "-gq", "theme", "terminal",
+  ]);
+});
