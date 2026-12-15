@@ -6510,6 +6510,11 @@ class TerminalManager {
     // /api/auth/me answered, kept in memory only; nothing is stored.
     this.companySignIn = false;
     this.signedInAs = null;
+    // "Say where you are" (web/page-title.js): this instance's name from the
+    // same status answer (null: none set), and the last needs-you count the
+    // tab title showed.
+    this.instanceName = null;
+    this.pageTitleWaiting = 0;
     this.signInEnded = false;
     this.signingOut = false;
     window.addEventListener("deckterm:signin-required", () =>
@@ -7244,6 +7249,7 @@ class TerminalManager {
           this.setupStatus = await res.json();
           this.setupStatusStale = false;
           this.noteCompanySignIn(this.setupStatus);
+          this.noteInstanceName(this.setupStatus);
           this.noteUnavailableSurfaces(this.setupStatus);
           this.noteSetupAccess(this.setupStatus);
         }
@@ -7463,6 +7469,41 @@ class TerminalManager {
     this.companySignIn = true;
     void this.loadSignedInIdentity();
     this.refreshToolsSheetIfOpen();
+  }
+
+  // "Say where you are": the instance's name (DECKTERM_INSTANCE_NAME) from
+  // the status answer's runtime.instanceName, which needs the same sign-in as
+  // the rest of the page. Untrusted text: checked again (page-title.js) and
+  // drawn with textContent only, beside the brand mark and in the tab title.
+  noteInstanceName(status) {
+    const name =
+      window.PageTitle?.normalizeInstanceName?.(status?.runtime?.instanceName) ??
+      null;
+    if (name === this.instanceName) return;
+    this.instanceName = name;
+    const label = document.getElementById("toolbar-instance");
+    if (label) {
+      label.textContent = name || "";
+      label.hidden = !name;
+      if (name) label.title = window.PageTitle.instanceLabelTitle(name);
+      else label.removeAttribute("title");
+    }
+    this.syncPageTitle();
+    // The label takes toolbar room: measure the tab strip again, so the
+    // label and the mark give way together when the tabs need the room.
+    this.syncDesktopToolbarDensity();
+  }
+
+  // The browser tab title: "(2) dev · DeckTerm". `waiting` is the needs-you
+  // count renderAgentsOverview reads for the Agents chip and panel (one
+  // source, no poll of its own); a call without it keeps the last count.
+  syncPageTitle(waiting = this.pageTitleWaiting) {
+    this.pageTitleWaiting = waiting;
+    const title = window.PageTitle?.pageTitle?.({
+      instanceName: this.instanceName,
+      waiting,
+    });
+    if (title && document.title !== title) document.title = title;
   }
 
   // Who is signed in, for the Sign out row: the display name and e-mail of
@@ -8262,7 +8303,8 @@ class TerminalManager {
     toolbar.dataset.tabDensity = density;
 
     // The brand mark is decoration: it gives its room to the tab strip only
-    // when the strip is still short of its reserve at the chosen tier.
+    // when the strip is still short of its reserve at the chosen tier. The
+    // instance name beside it (#toolbar-instance) gives way with it.
     const brand = toolbar.querySelector(".toolbar-brand");
     const brandGivesWay = window.ToolbarLayout?.shouldToolbarBrandGiveWay?.({
       tabsWidth: Math.floor(this.tabs?.getBoundingClientRect().width || 0),
@@ -15681,6 +15723,9 @@ class TerminalManager {
     this.agentsLastTargets = new Set(targets);
 
     const counts = overview.summaryCounts(sessions, seen, opts);
+    // The tab title counts the sessions that wait for the person; a hidden
+    // tab gets here too (the server's change signal refreshes it).
+    this.syncPageTitle(counts.needsYou);
     const chip = this.agentsSummaryChip;
     if (chip) {
       const showChip =

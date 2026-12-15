@@ -52,6 +52,11 @@
                Decorative only; web/brand-mark.js fills it. -->
           <span class="toolbar-brand" data-brand-mark="22" aria-hidden="true"></span>
 
+          <!-- Desktop: this instance's name (DECKTERM_INSTANCE_NAME), so a
+               command is not typed into the wrong server. app.js fills it as
+               text from GET /api/foundation/status; it yields with the mark. -->
+          <span id="toolbar-instance" class="toolbar-instance" hidden></span>
+
           <button
             id="toolbar-toggle"
             class="toolbar-toggle"
@@ -987,6 +992,7 @@
     <script src="/keyboard-shortcuts.js?v=20261012a"></script>
     <script src="/feature-guide.js?v=20261013a"></script>
     <script src="/brand-mark.js?v=20261211a"></script>
+    <script src="/page-title.js?v=20261216a"></script>
     <script src="/workspace-launcher.js?v=20261012a"></script>
     <script src="/agent-overview.js?v=20261022a"></script>
     <script src="/task-signals.js?v=20260611a"></script>

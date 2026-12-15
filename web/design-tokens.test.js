@@ -1554,6 +1554,27 @@ test("the brand mark is one colour, the text colour, never amber", () => {
   expect(brandRules.filter((d) => /--needs|--accent-orange/.test(d.value))).toEqual([]);
 });
 
+// "Say where you are": the instance name beside the brand mark is quiet
+// chrome. It reads the neutral tokens (secondary ink, the plain edge, the
+// caption size, the small radius) and never a state colour: saturated colour
+// is reserved for session states.
+test("the instance label is quiet chrome: neutral tokens, never a state colour", () => {
+  expect({
+    ink: resolve(".toolbar-instance", "color"),
+    edge: resolve(".toolbar-instance", "border"),
+    size: resolve(".toolbar-instance", "font-size"),
+    radius: resolve(".toolbar-instance", "border-radius"),
+  }).toEqual({
+    ink: "var(--secondary)",
+    edge: "1px solid var(--border)",
+    size: "var(--type-caption-size)",
+    radius: "var(--radius-sm)",
+  });
+  const rules = everyDeclaration(SHEETS["styles.css"]).filter((d) => /toolbar-instance/.test(d.selector));
+  expect(rules.length).toBeGreaterThan(0);
+  expect(rules.filter((d) => /--(needs|working|done|error|offline|focus|accent-[a-z]+)\b/.test(d.value))).toEqual([]);
+});
+
 test("the toolbar's icon buttons are quiet tool buttons, and pressed ones keep the selected look", () => {
   // :where() keeps the rule as weak as .btn-icon, so the hover, pressed and
   // open rules still win.

@@ -8818,6 +8818,46 @@ body.chrome-mobile .toolbar-brand {
   }
 }
 
+/* This instance's name (DECKTERM_INSTANCE_NAME, web/page-title.js) beside the
+   brand mark: quiet chrome in the neutral tokens, because saturated colour is
+   reserved for session states. One line; a long name ends in an ellipsis.
+   It is part of the brand group, so it yields exactly as the mark does: when
+   the tab strip is short of room, on phones and below 768px. */
+.toolbar-instance {
+  display: inline-block;
+  align-self: center;
+  flex: none;
+  max-width: 16ch;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--secondary);
+  font-size: var(--type-caption-size);
+  font-weight: var(--weight-medium);
+  line-height: 20px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.toolbar-instance[hidden] {
+  display: none;
+}
+
+.toolbar[data-brand="hidden"] .toolbar-instance {
+  display: none;
+}
+
+body.chrome-mobile .toolbar-instance {
+  display: none;
+}
+
+@media (max-width: 767px) {
+  .toolbar-instance {
+    display: none;
+  }
+}
+
 .agents-panel-body,
 .agents-ide-view {
   flex: 1;
