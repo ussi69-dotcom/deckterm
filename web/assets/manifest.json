@@ -194,13 +194,13 @@
       }
     },
     {
-      "path": "lucide-1.41.0.min.js",
-      "bytes": 429425,
-      "sha256": "2b978be5c2e0341e48022e1650eb5b6c0425d2755f140b094f7439ec539a8c1f",
+      "path": "lucide-1.41.0-subset-c98242e21318.js",
+      "bytes": 28486,
+      "sha256": "c98242e2131872894c9d0509465c494cedf349ad9da0a1984ca69488fd81440b",
       "source": {
-        "path": "node_modules/lucide/dist/umd/lucide.min.js",
-        "sha256": "fc3ec2766fddfbe26905acbd3a46e2bad7a8f8ac7ef5f30e3707b5abb750cf9a",
-        "transform": "Remove development-only sourceMappingURL trailer"
+        "path": "node_modules/lucide/dist/umd/lucide.js",
+        "sha256": "22358af441d909c4fb991dd7618a979bc15aa1756108963cb042be9d145f286d",
+        "transform": "Keep the runtime code and only the 86 icons listed in scripts/lucide-subset.ts, copied unchanged"
       }
     },
     {

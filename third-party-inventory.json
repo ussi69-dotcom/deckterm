@@ -100,11 +100,11 @@
     {
       "name": "Lucide icons",
       "version": "1.41.0",
-      "where": "web/assets/lucide-1.41.0.min.js",
-      "source": "npm package lucide@1.41.0 (devDependency), copied by scripts/build-assets.ts",
+      "where": "web/assets/lucide-1.41.0-subset-<hash>.js (only the icons the page uses, listed in scripts/lucide-subset.ts)",
+      "source": "npm package lucide@1.41.0 (devDependency): scripts/build-assets.ts copies the runtime code and the listed icon definitions of dist/umd/lucide.js unchanged",
       "license": "ISC, plus MIT for the Feather-derived icons it lists (web/assets/licenses/lucide-ISC.txt)",
       "integrity": "web/assets/manifest.json records the SHA-256 of the copy and of its source; bun run assets:check (in CI) compares them byte for byte; bun.lock records the package's SHA-512.",
-      "update": "Change the exact version in package.json and scripts/build-assets.ts, run bun install and bun run assets:build (a new versioned file name), then update this entry.",
+      "update": "Change the exact version in package.json and scripts/build-assets.ts, run bun install and bun run assets:build (a new versioned file name), then update this entry. A new icon: add its name to LUCIDE_ICONS in scripts/lucide-subset.ts and run bun run assets:build.",
       "pins": [
         {
           "file": "package.json",

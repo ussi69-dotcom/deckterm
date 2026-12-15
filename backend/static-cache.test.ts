@@ -84,7 +84,11 @@ test("static files revalidate with a strong ETag and answer 304", async () => {
 });
 
 test("versioned /assets/ files are immutable", async () => {
-  const res = await fetchPath("/assets/lucide-1.41.0.min.js");
+  // The icon file the page loads; its name changes with its icon list.
+  const html = await Bun.file(join(import.meta.dir, "..", "web", "index.html")).text();
+  const iconScript = html.match(/\/assets\/lucide-[^"]+\.js/)?.[0];
+  expect(iconScript).toMatch(/^\/assets\/lucide-1\.41\.0-subset-[0-9a-f]+\.js$/);
+  const res = await fetchPath(iconScript!);
   expect(res.status).toBe(200);
   expect(res.headers.get("Cache-Control")).toBe(
     "private, max-age=31536000, immutable",
