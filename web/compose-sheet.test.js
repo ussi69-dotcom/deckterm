@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   COMPOSE_HISTORY_ENTRY_MAX_CHARS,
   COMPOSE_IMAGES_MAX,
+  COMPOSE_IMAGE_MAX_AGE_MS,
   ComposeSheet,
   composeImageNotice,
   COMPOSE_HISTORY_MAX,
@@ -804,5 +805,34 @@ describe("Compose sheet: Add photo", () => {
     await tick();
     expect(await sheet.submit({ submit: true })).toBe(false);
     expect(sheet.images.map((image) => image.path)).toEqual(["/h/a.png"]);
+  });
+});
+
+describe("Compose sheet: a photo older than the route keeps it", () => {
+  test("a photo past its age is dropped on open and before Send, with a notice", async () => {
+    let clock = 1_000_000;
+    const { sheet, sent, uploads, notices, urls, tick } = makeSheet();
+    sheet.now = () => clock;
+    sheet.addImages([photo("a.png"), photo("b.png")]);
+    uploads[0].done("/h/a.png");
+    await tick();
+    clock += 30 * 60 * 1000;
+    uploads[1].done("/h/b.png");
+    await tick();
+    sheet.close();
+    // The route removes saved images after an hour; the sheet gives up a
+    // little earlier, so a path it types still exists.
+    expect(COMPOSE_IMAGE_MAX_AGE_MS).toBe(50 * 60 * 1000);
+    clock += 25 * 60 * 1000;
+    sheet.open({ targetLabel: "~/projects" });
+    expect(sheet.images.map((image) => image.path)).toEqual(["/h/b.png"]);
+    expect(urls.revoked).toEqual(["blob:a.png"]);
+    expect(notices.map((n) => n.title)).toEqual(["Photo too old to send"]);
+    clock += 26 * 60 * 1000;
+    sheet.els.input.value = "still here";
+    sheet.syncButtons();
+    sheet.els.send.click();
+    await tick();
+    expect(sent.map((plan) => plan.text)).toEqual(["still here"]);
   });
 });

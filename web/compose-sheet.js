@@ -44,6 +44,10 @@ const COMPOSE_SUBMIT_MAX_WAIT_MS = 15000;
 // Photos per message: enough for a before/after pair and a little more,
 // few enough that a phone on a slow line is not uploading for minutes.
 const COMPOSE_IMAGES_MAX = 4;
+// The route removes saved images after an hour (CLIPBOARD_IMAGE_TTL_MS); a
+// photo that waited in the sheet longer than this is dropped, so a path the
+// sheet types still exists when the agent reads it.
+const COMPOSE_IMAGE_MAX_AGE_MS = 50 * 60 * 1000;
 
 /**
  * Text as it should be pasted: CRLF/CR normalised to LF and trailing
@@ -108,6 +112,12 @@ function composeImageNotice({ reason, name = "", message = "" } = {}) {
         "error",
         "Not a picture DeckTerm can send",
         `${which("This file")} is not a PNG, JPEG, GIF or WebP picture.`,
+      );
+    case "expired":
+      return notice(
+        "warning",
+        "Photo too old to send",
+        `${which("A photo")} waited in the sheet for almost an hour, and DeckTerm removes uploads after one. Add it again.`,
       );
     case "offline":
       return notice(
@@ -334,6 +344,7 @@ class ComposeSheet {
     // { id, file, url, status: "uploading" | "ready", path, el }, in order.
     this.images = [];
     this.nextImageId = 1;
+    this.now = () => Date.now();
     // Optional one-line "what is this for" under the header.
     this.intro = typeof intro === "string" ? intro.trim() : "";
     this.storage = storage;
@@ -614,6 +625,7 @@ class ComposeSheet {
     } else {
       entry.status = "ready";
       entry.path = result.path;
+      entry.readyAt = this.now();
     }
     this.renderImages();
     this.syncButtons();
@@ -629,6 +641,23 @@ class ComposeSheet {
     const index = this.images.indexOf(entry);
     if (index >= 0) this.images.splice(index, 1);
     this.objectUrls?.revoke?.(entry.url);
+  }
+
+  /** Drop ready photos the route may already have removed (see COMPOSE_IMAGE_MAX_AGE_MS). */
+  dropExpiredImages() {
+    const now = this.now();
+    const expired = this.images.filter(
+      (image) =>
+        image.status === "ready" && now - image.readyAt > COMPOSE_IMAGE_MAX_AGE_MS,
+    );
+    if (!expired.length) return;
+    for (const entry of expired) this.dropImage(entry);
+    this.announceImageProblem({
+      reason: "expired",
+      name: expired.length === 1 ? expired[0].file?.name : "",
+    });
+    this.renderImages();
+    this.syncButtons();
   }
 
   removeImage(id) {
@@ -719,6 +748,7 @@ class ComposeSheet {
     this.renderHistory();
     this.els.target.textContent = targetLabel ? `to ${targetLabel}` : "";
     if (typeof text === "string") this.els.input.value = text;
+    this.dropExpiredImages();
     this.syncButtons();
     this.root.classList.remove("hidden");
     this.root.setAttribute("aria-hidden", "false");
@@ -777,6 +807,7 @@ class ComposeSheet {
 
   async submit({ submit }) {
     if (this.images.some((image) => image.status === "uploading")) return false;
+    this.dropExpiredImages();
     const words = this.els?.input?.value;
     const plan = planComposeSend(words, {
       submit,
@@ -811,6 +842,7 @@ const ComposeSheetApi = {
   COMPOSE_SUBMIT_DELAY_MS,
   COMPOSE_SUBMIT_MAX_WAIT_MS,
   COMPOSE_IMAGES_MAX,
+  COMPOSE_IMAGE_MAX_AGE_MS,
   prepareComposeText,
   composeImageNotice,
   planComposeSend,
