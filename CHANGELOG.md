@@ -14,6 +14,10 @@ release candidate.
 - A sign-in token from Cloudflare Access whose key id names a property every JavaScript object has (`constructor`, `__proto__`) is refused with 401, like any other unknown key. Before, such a request ended in a server error (500); no such token was ever accepted. The fix is in `@hono/cloudflare-access` 0.4.1 (from 0.4.0).
 - The shell commands in `scripts/` (the installer, upgrade, rollback, the release drivers, the backup commands and the others) and `tests/unit-gate.sh` no longer follow a `CDPATH` inherited from the shell they are started in. With that variable exported and a command started by a relative path, `cd` could choose another folder and print its name, so the command mistook where its own release is and stopped with a misleading sentence (the deploy driver: "Trusted release tool is missing or unsafe"). Each command now unsets the variable first, and a test keeps every script that way.
 
+### Security
+
+- Hono, the web framework DeckTerm runs on, goes from 4.13.18 to 4.13.27, the newest release of its version 4 line. That line carries the Hono project's security fixes of November and December 2026 (how a request without a host is routed on Bun, route parameters with a pattern, a method name that is an inherited property, stricter cookies and file types). As checked on 15 December 2026, none of them could be reached in DeckTerm: it uses none of the affected features, Bun refuses such a method name, and DeckTerm's server refuses a request without a host before Hono sees it. The update keeps DeckTerm on the line that gets Hono's security fixes (until the end of April 2027).
+
 ## [1.0.0-rc.6] - 2026-12-14
 
 ### Fixed
