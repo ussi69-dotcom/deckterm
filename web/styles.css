@@ -8844,6 +8844,40 @@ body.chrome-mobile .toolbar-brand {
   display: none;
 }
 
+/* The same name as a quiet line under the titles of the tools sheet and the
+   Sessions sheet (the menu button, More and, on a phone, Agents open them),
+   where it takes no toolbar room: a phone says where it is too. Inside the
+   heading, so the sheet's accessible name carries it. */
+.sheet-instance {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin-top: var(--space-1);
+  min-width: 0;
+  color: var(--secondary);
+  font-size: var(--type-caption-size);
+  font-weight: var(--weight-regular);
+  line-height: 16px;
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+.sheet-instance svg {
+  flex: none;
+  width: 12px;
+  height: 12px;
+}
+
+.sheet-instance-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sheet-instance[hidden] {
+  display: none;
+}
+
 .toolbar[data-brand="hidden"] .toolbar-instance {
   display: none;
 }

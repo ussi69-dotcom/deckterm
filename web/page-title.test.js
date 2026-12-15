@@ -117,6 +117,35 @@ describe("wiring", () => {
     expect(app).toContain("window.PageTitle?.pageTitle?.(");
   });
 
+  // On a phone the toolbar label yields, so the name also stands where it
+  // costs no toolbar room: in the headers of the tools sheet (the menu
+  // button and More open it) and of the Sessions sheet (Agents on a phone).
+  test("the tools and Sessions sheet headers carry a hidden name line inside their titles", () => {
+    for (const title of ['<h2 id="tools-sheet-title">', '<h3 id="sessions-panel-title">']) {
+      const start = html.indexOf(title);
+      expect(start).toBeGreaterThan(-1);
+      const heading = html.slice(start, html.indexOf("</h", start + title.length));
+      expect(heading).toMatch(/<span class="sheet-instance" data-instance-name hidden>/);
+      expect(heading).toContain('<span class="sheet-instance-name"></span>');
+    }
+    // Exactly those two (the Compose sheet builds its own markup and is
+    // left as it is).
+    expect(html.match(/data-instance-name/g)).toHaveLength(2);
+  });
+
+  test("the page fills every name line as text and hides it without a name", () => {
+    const note = app.slice(app.indexOf("  noteInstanceName(status) {"));
+    const body = note.slice(0, note.indexOf("\n  }\n"));
+    expect(body).toContain('document.querySelectorAll("[data-instance-name]")');
+    expect(body).toMatch(/\.sheet-instance-name"\)[\s\S]{0,80}\.textContent = name \|\| ""/);
+    expect(body).toContain("slot.hidden = !name");
+    expect(body).not.toContain("innerHTML");
+  });
+
+  test("the name line is a hidden-able block of its own under the title", () => {
+    expect(css).toContain(".sheet-instance[hidden] { display: none; }");
+  });
+
   test("the label yields exactly as the brand mark does", () => {
     expect(css).toContain('.toolbar[data-brand="hidden"] .toolbar-instance { display: none; }');
     expect(css).toContain("body.chrome-mobile .toolbar-instance { display: none; }");

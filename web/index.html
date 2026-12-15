@@ -216,7 +216,10 @@
           <div class="tools-sheet-header">
             <div>
               <div class="tools-sheet-kicker">Current workspace</div>
-              <h2 id="tools-sheet-title">Tools</h2>
+              <!-- The instance name (DECKTERM_INSTANCE_NAME) under the title, so a
+                   phone, where the toolbar label yields, still says where it
+                   is; app.js fills it as text. -->
+              <h2 id="tools-sheet-title">Tools<span class="sheet-instance" data-instance-name hidden><i data-lucide="server" aria-hidden="true"></i><span class="sheet-instance-name"></span></span></h2>
             </div>
             <button
               id="tools-sheet-close"
@@ -500,7 +503,8 @@
           aria-labelledby="sessions-panel-title"
         >
           <div class="task-panel-header sessions-panel-header">
-            <h3 id="sessions-panel-title">Sessions</h3>
+            <!-- The instance name under the title, as in the tools sheet. -->
+            <h3 id="sessions-panel-title">Sessions<span class="sheet-instance" data-instance-name hidden><i data-lucide="server" aria-hidden="true"></i><span class="sheet-instance-name"></span></span></h3>
             <div class="task-panel-header-actions">
               <button
                 id="sessions-new-btn"

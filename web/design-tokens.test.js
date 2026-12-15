@@ -1570,7 +1570,17 @@ test("the instance label is quiet chrome: neutral tokens, never a state colour",
     size: "var(--type-caption-size)",
     radius: "var(--radius-sm)",
   });
-  const rules = everyDeclaration(SHEETS["styles.css"]).filter((d) => /toolbar-instance/.test(d.selector));
+  // The same quiet text in the tools and Sessions sheet headers (phones).
+  expect({
+    ink: resolve(".sheet-instance", "color"),
+    size: resolve(".sheet-instance", "font-size"),
+    weight: resolve(".sheet-instance", "font-weight"),
+  }).toEqual({
+    ink: "var(--secondary)",
+    size: "var(--type-caption-size)",
+    weight: "var(--weight-regular)",
+  });
+  const rules = everyDeclaration(SHEETS["styles.css"]).filter((d) => /toolbar-instance|sheet-instance/.test(d.selector));
   expect(rules.length).toBeGreaterThan(0);
   expect(rules.filter((d) => /--(needs|working|done|error|offline|focus|accent-[a-z]+)\b/.test(d.value))).toEqual([]);
 });

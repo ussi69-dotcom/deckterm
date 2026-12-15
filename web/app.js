@@ -7488,6 +7488,15 @@ class TerminalManager {
       if (name) label.title = window.PageTitle.instanceLabelTitle(name);
       else label.removeAttribute("title");
     }
+    // The same name under the titles of the tools and Sessions sheets, where
+    // a phone shows it (its toolbar label yields to the tabs).
+    for (const slot of document.querySelectorAll("[data-instance-name]")) {
+      const text = slot.querySelector(".sheet-instance-name");
+      if (text) text.textContent = name || "";
+      slot.hidden = !name;
+      if (name) slot.title = window.PageTitle.instanceLabelTitle(name);
+      else slot.removeAttribute("title");
+    }
     this.syncPageTitle();
     // The label takes toolbar room: measure the tab strip again, so the
     // label and the mark give way together when the tabs need the room.
