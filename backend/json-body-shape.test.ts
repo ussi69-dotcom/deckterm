@@ -147,3 +147,53 @@ for (const [family, method, path] of ROUTES) {
     }
   });
 }
+
+// A field that names a folder can be valid JSON and still not text (an
+// object, an array, a number, true). That is no path: the route answers
+// without a 500 (such a value used to reach path.resolve(), which throws).
+const NOT_TEXT: Array<[label: string, value: unknown]> = [
+  ["an object", { a: 1 }],
+  ["an array", ["x"]],
+  ["a number", 7],
+  ["true", true],
+];
+
+for (const [family, method, path] of ROUTES.filter(([family]) => family === "git")) {
+  test(`${family}: ${method} ${path()} answers a cwd that is not text without a 500`, async () => {
+    for (const [label, value] of NOT_TEXT) {
+      const answer = await send(method, path(), JSON.stringify({ cwd: value }));
+      expect({ cwd: label, status: answer.status, body: answer.body }).toEqual({
+        cwd: label,
+        status: 403,
+        body: expect.stringContaining("Forbidden"),
+      });
+    }
+  });
+}
+
+test("terminals: POST /api/terminals answers a cwd that is not text without a 500", async () => {
+  for (const [label, value] of NOT_TEXT) {
+    const answer = await send("POST", "/api/terminals", JSON.stringify({ cwd: value }));
+    expect({ cwd: label, serverError: answer.status >= 500 }).toEqual({
+      cwd: label,
+      serverError: false,
+    });
+  }
+});
+
+test("files: an upload whose body is not a multipart form is refused with 400, not answered as a failed upload", async () => {
+  for (const [contentType, body] of [
+    ["multipart/form-data; boundary=x", "--x\r\ngarbage"],
+    ["multipart/form-data", "zzz"],
+    ["text/plain", "zzz"],
+  ]) {
+    const res = await app.fetch(
+      new Request(`http://deckterm.test/api/files/upload?path=${encodeURIComponent(root)}`, {
+        method: "POST",
+        headers: { "content-type": contentType },
+        body,
+      }),
+    );
+    expect({ contentType, status: res.status }).toEqual({ contentType, status: 400 });
+  }
+});

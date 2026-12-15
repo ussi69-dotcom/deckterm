@@ -4419,6 +4419,9 @@ async function resolveAllowedPath(
   inputPath: string,
   opts: { allowMissing?: boolean } = {},
 ): Promise<string | null> {
+  // A JSON body can carry anything where a path belongs (an object, an
+  // array, a number): that is no path, and it must not reach resolve().
+  if (typeof inputPath !== "string") return null;
   if (!inputPath || isReservedTrashPath(inputPath)) return null;
   const fs = await import("fs/promises");
   const candidatePath = resolve(inputPath);
@@ -4468,6 +4471,8 @@ async function resolveAllowedPath(
 async function resolveTerminalStartDir(
   inputPath: string,
 ): Promise<string | null> {
+  // As in resolveAllowedPath: a value that is not text is no path.
+  if (typeof inputPath !== "string") return null;
   if (!inputPath || isReservedTrashPath(inputPath)) return null;
   const fs = await import("fs/promises");
   const roots = await getAllowedRealRoots();
@@ -16388,8 +16393,21 @@ export function createWebApp(
         return c.json({ error: "Target must be a directory" }, 400);
       }
 
-      // Parse multipart form data
-      const formData = await c.req.formData();
+      // Parse multipart form data. A body that is not one (a broken
+      // boundary, another content type) is the sender's mistake, not a
+      // failed upload.
+      let formData: FormData;
+      try {
+        formData = await c.req.formData();
+      } catch {
+        return c.json(
+          {
+            error: "The upload must be a multipart form with a file",
+            reason: "bad_request",
+          },
+          400,
+        );
+      }
       const file = formData.get("file") as File | null;
 
       if (!(file instanceof File))
