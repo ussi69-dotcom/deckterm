@@ -2110,3 +2110,50 @@ test("'not a git repository' inside a path of another git message is not taken f
     ).status,
   ).toBe(200);
 });
+
+// ── Slow answers (docs/plans/2026-12-16-slow-answers.md) ──
+// A listed route asks the Bun server (app.fetch's second argument) for its
+// longer limit, and only after its checks; a refused request and a route not
+// listed ask for nothing.
+
+function timeoutSpy() {
+  const calls: Array<[Request, number]> = [];
+  return { calls, timeout: (request: Request, seconds: number) => void calls.push([request, seconds]) };
+}
+
+const fetchWithServer = (request: Request, server: unknown) =>
+  (app.fetch as (req: Request, env: unknown) => Response | Promise<Response>)(request, server);
+
+test("a git panel read gets its longer limit after its checks pass", async () => {
+  const server = timeoutSpy();
+  const request = new Request(
+    `http://deckterm.test/api/git/status?cwd=${encodeURIComponent(repo)}`,
+  );
+  const res = await fetchWithServer(request, server);
+  expect(res.status).toBe(200);
+  expect(server.calls).toEqual([[request, 35]]);
+});
+
+test("a refused git read gets no longer limit", async () => {
+  const server = timeoutSpy();
+  const res = await fetchWithServer(
+    new Request("http://deckterm.test/api/git/status?cwd=%2Fetc"),
+    server,
+  );
+  expect(res.status).toBe(403);
+  expect(server.calls).toEqual([]);
+});
+
+test("a route not listed keeps Bun's own limit", async () => {
+  const server = timeoutSpy();
+  const res = await fetchWithServer(
+    new Request("http://deckterm.test/api/git/fetch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cwd: repo }),
+    }),
+    server,
+  );
+  expect(res.status).toBe(200);
+  expect(server.calls).toEqual([]);
+});

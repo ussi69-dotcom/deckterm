@@ -54,6 +54,7 @@ import {
 } from "./foundation-state";
 import type { OidcConfig } from "./oidc-config";
 import { createSigninLimits, signinClientAddress } from "./signin-limits";
+import { allowSlowAnswer } from "./slow-answers";
 
 /** The session cookie (design 5.3). The __Host- prefix makes the browser
  * refuse it unless it is Secure, host-only and on Path=/. */
@@ -861,6 +862,10 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
               : "state_invalid",
         );
       }
+      // Only now, with the sign-in's own state proven: the three calls to
+      // the identity provider below may outlast Bun's 10 s idle rule
+      // (services/slow-answers.ts).
+      allowSlowAnswer(c, "GET /auth/callback");
       // The configured redirect address plus this request's query string,
       // never the request's Host (delivery record of O1 and O2).
       const callbackUrl = deps.config.redirectUri + new URL(c.req.url).search;

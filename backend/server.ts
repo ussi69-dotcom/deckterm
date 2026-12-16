@@ -28,6 +28,7 @@ import {
   streamLegacyDownload,
   downloadHeaders,
 } from "./services/transfers";
+import { allowSlowAnswer } from "./services/slow-answers";
 import { acquireStateOwnership } from "./services/state-ownership";
 import {
   closedReplaceUndos,
@@ -11106,17 +11107,30 @@ export function createWebApp(
         ? {
             limit: UPLOAD_MAX_BYTES + MULTIPART_OVERHEAD_BYTES,
             totalMs: FILE_UPLOAD_TOTAL_TIMEOUT_MS,
+            route: "POST /api/files/upload" as const,
           }
         : c.req.path === "/api/clipboard/image"
           ? {
               limit: CLIPBOARD_IMAGE_MAX_SIZE + MULTIPART_OVERHEAD_BYTES,
               totalMs: IMAGE_UPLOAD_TOTAL_TIMEOUT_MS,
+              route: "POST /api/clipboard/image" as const,
             }
           : null;
     if (rule === null || c.req.method !== "POST") return next();
     let release: (() => void) | undefined;
     try {
       release = transferBudget.acquire(getCurrentUser(c).ownerId);
+      // A body may pause for up to the upload idle rule (30 s) and then gets
+      // DeckTerm's own 408; Bun's idle rule (10 s) would drop the connection
+      // first without this (services/slow-answers.ts). It is set here, before
+      // the body is read, so after the sign-in gates above (Cloudflare Access,
+      // company sign-in, the browser boundary) and the transfer budget, but
+      // BEFORE the route's own permission checks (the folder's grant, the
+      // clipboard writer), which run only after this middleware has read the
+      // body. A signed-in person without that permission can therefore keep
+      // one of their two upload slots silent for 35 s instead of about 12 s;
+      // a slow but steady body could already hold it for the route's total.
+      allowSlowAnswer(c, rule.route);
       c.req.raw = await boundedRequest(c.req.raw, rule.limit, {
         totalMs: rule.totalMs,
       });
@@ -12494,6 +12508,9 @@ export function createWebApp(
       targetId: userId,
     });
     if (!gate.ok) return c.json(gate.body, gate.status as never);
+    // Stopping the person's sessions takes several root helper calls
+    // (services/slow-answers.ts).
+    allowSlowAnswer(c, "DELETE /api/os-mappings/:userId");
     const state = await getFoundationState();
     // Hardening H1-4 (B3): the whole delete runs under the lock of the
     // mapping's uid. Once it holds the lock it reads the mapping again: a
@@ -12808,6 +12825,10 @@ export function createWebApp(
   });
 
   app.get("/api/onboarding/doctor", async (c) => {
+    // The checks run child processes one after another (services/
+    // slow-answers.ts). This route has no permission check of its own: every
+    // caller that passed the sign-in gates gets its answer, shaped by role.
+    allowSlowAnswer(c, "GET /api/onboarding/doctor");
     const cfVisitor = c.req.header("cf-visitor") || "";
     const cfVisitorScheme =
       cfVisitor.match(/"scheme"\s*:\s*"([^"]+)"/)?.[1] || "";
@@ -15306,6 +15327,9 @@ export function createWebApp(
     if (!access.ok) {
       return c.json(foundationGateJson(access), access.status);
     }
+    // Under per-user isolation the kill goes through the root helper
+    // (services/slow-answers.ts).
+    allowSlowAnswer(c, "DELETE /api/terminals/:id");
 
     const state = await getFoundationState();
     // Admin see-and-end, slice 4: when someone else ends the session, the
@@ -15546,6 +15570,9 @@ export function createWebApp(
       scoped = fb;
       fellBack = requestedPath !== fallbackPath;
     }
+    // Under per-user isolation the list is a root helper call
+    // (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/browse");
 
     const readDirectory = async (
       root: string,
@@ -15974,6 +16001,9 @@ export function createWebApp(
     const scoped = await resolveScopedFsPath(c, execCtx.ctx, requestedPath);
     if (!scoped.ok)
       return c.json(scoped.body, { status: scoped.status as any });
+    // Under per-user isolation the file is read whole through the root
+    // helper before the first byte (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/files/download");
     let release: (() => void) | undefined;
     try {
       release = transferBudget.acquire(getCurrentUser(c).ownerId);
@@ -16030,6 +16060,9 @@ export function createWebApp(
     const scoped = await resolveScopedFsPath(c, execCtx.ctx, requestedPath);
     if (!scoped.ok)
       return c.json(scoped.body, { status: scoped.status as any });
+    // Under per-user isolation the stat and the read are two root helper
+    // calls (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/files/content");
     const fx = getFsExecutor(execCtx.ctx);
 
     try {
@@ -17752,6 +17785,8 @@ export function createWebApp(
     if (!g.ok) {
       return c.json(g.body, { status: g.status as any });
     }
+    // Its git calls may outlast Bun's 10 s idle rule (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/git/status");
 
     try {
       // LC_ALL=C keeps git's stderr in English so the non-repository probe in
@@ -17883,6 +17918,8 @@ export function createWebApp(
     if (!g.ok) {
       return c.json(g.body, { status: g.status as any });
     }
+    // Its git calls may outlast Bun's 10 s idle rule (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/git/diff");
 
     if (
       typeof staged === "string" &&
@@ -18279,6 +18316,8 @@ export function createWebApp(
     if (!g.ok) {
       return c.json(g.body, { status: g.status as any });
     }
+    // Its git calls may outlast Bun's 10 s idle rule (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/git/branches");
 
     try {
       // LC_ALL=C keeps git's "not a git repository" in English (see the
@@ -18343,6 +18382,8 @@ export function createWebApp(
     if (!g.ok) {
       return c.json(g.body, { status: g.status as any });
     }
+    // Its git calls may outlast Bun's 10 s idle rule (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/git/log");
 
     if (path && (path.startsWith("/") || path.includes(".."))) {
       return c.json({ error: "Invalid path" }, 400);
@@ -18417,6 +18458,8 @@ export function createWebApp(
     if (!g.ok) {
       return c.json(g.body, { status: g.status as any });
     }
+    // Its git calls may outlast Bun's 10 s idle rule (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/git/commit-files");
     // Same ref validation as /api/git/show: hex/HEAD/refname + optional ~N/^N,
     // never a leading dash (argv-flag smuggling), passed argv-style (no shell).
     if (
@@ -18553,6 +18596,8 @@ export function createWebApp(
     if (!g.ok) {
       return c.json(g.body, { status: g.status as any });
     }
+    // Its git calls may outlast Bun's 10 s idle rule (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/git/stash");
     const result = await runGit(g.git, ["stash", "list", "--format=%gd%x09%s"]);
     if (!result.ok) {
       return c.json(
@@ -18803,6 +18848,8 @@ export function createWebApp(
     if (!g.ok) {
       return c.json(g.body, { status: g.status as any });
     }
+    // Its git calls may outlast Bun's 10 s idle rule (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/git/show");
 
     // Allow hex hashes (4-40 chars), HEAD, INDEX, and branch/tag names, each
     // with an optional ~N / ^N revision suffix (so a commit diff's "before"
