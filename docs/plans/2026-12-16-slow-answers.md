@@ -202,9 +202,13 @@ group whose id is its pid, without a controlling terminal (no `setsid` binary is
   arguments, same environment, both pipes to their end, decoded as Response.text() did (a byte
   order mark dropped, invalid bytes replaced); a failed read is thrown, as before.
 - Git exits by itself before the limit while a pipe is still open (a background child of a hook
-  that left the group holds it): the pipes get 1 s (`GROUP_DRAIN_MS`) for output still in them,
-  then the reads stop and the call returns git's own exit code with everything read, marked
-  `pipesHeld`. Nothing is signalled; that child is left alone, as in a terminal.
+  that left the group holds it): the pipes get an idle limit of 1 s (`GROUP_DRAIN_MS`): the reads
+  go on while output arrives and stop only after 1 s without a byte, and only after the reads had
+  a whole turn of the event loop (so a late loop never cuts output that was waiting in the pipe).
+  The call then returns git's own exit code with everything read, marked `pipesHeld`. Nothing is
+  signalled; that child is left alone, as in a terminal. This is also the path of most ordinary
+  calls (git's exit is often seen before the end of its pipes), which then end as soon as the
+  pipes do.
 - The time limit, or the output limit of 64 MiB for stdout and stderr together
   (`GROUP_OUTPUT_MAX_BYTES`), fires first: the whole group gets SIGTERM (`process.kill(-pgid,
   "SIGTERM")`), and 1 s later (`GROUP_KILL_GRACE_MS`) SIGKILL, also when the call has answered by

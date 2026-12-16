@@ -117,12 +117,16 @@ export async function runBoundedCommand(
 //
 // - It ends by itself: the leader exits and both pipes reach their end. Read
 //   exactly as before (both pipes to the end, decoded like Response.text()).
-// - The leader exits by itself before the limit while a pipe is still open:
-//   a background child (of a hook, say) that left the group holds it. The
-//   pipes get GROUP_DRAIN_MS for output still in them, then the reads stop and
-//   the call returns the leader's own exit code with everything read so far,
-//   marked `pipesHeld`. Nothing is signalled: what holds the pipe is left
-//   alone, as it would be in a terminal.
+// - The leader exits by itself before the limit. That is the usual order
+//   (the exit is often seen before the end of the pipes), so the pipes then
+//   get an IDLE limit of GROUP_DRAIN_MS: the reads go on as long as output
+//   arrives, and stop only after GROUP_DRAIN_MS without a byte, and only
+//   after the reads had the event loop's I/O turn (see idleDrain below), so a
+//   late event loop never cuts output that was waiting. Only a pipe really
+//   held open (by a background child of a hook that left the group, say)
+//   ends this way: the call returns the leader's own exit code with
+//   everything read, marked `pipesHeld`. Nothing is signalled: what holds
+//   the pipe is left alone, as it would be in a terminal.
 // - The time limit or the output limit (GROUP_OUTPUT_MAX_BYTES for stdout and
 //   stderr together) fires first: the whole group gets SIGTERM, and
 //   GROUP_KILL_GRACE_MS later SIGKILL, also when the call has answered by
@@ -292,6 +296,9 @@ export async function runCommandGroup(
     giveUp = () => resolve("givenUp");
   });
   let outputBytes = 0;
+  // Every chunk counts as activity, for the drain's idle limit below.
+  let activity = 0;
+  let lastActivityAt = 0;
   let out: ReturnType<typeof collectBytes> | null = null;
   let err: ReturnType<typeof collectBytes> | null = null;
 
@@ -306,6 +313,8 @@ export async function runCommandGroup(
     timers.push(setTimeout(giveUp, graceMs + drainMs));
   };
   const countBytes = (n: number) => {
+    activity++;
+    lastActivityAt = performance.now();
     outputBytes += n;
     if (outputBytes <= maxOutputBytes) return true;
     tooLarge = true;
@@ -314,6 +323,39 @@ export async function runCommandGroup(
     stopGroup();
     return false;
   };
+
+  // The drain after a leader that ended by itself: an IDLE limit, never the
+  // clock alone. It ends only after drainMs in which no chunk arrived (each
+  // chunk starts the wait again; the end of the pipes ends the race at once),
+  // and even then only after the reads had the event loop's I/O turn: when
+  // the clock fires the loop may simply be late (a long synchronous piece of
+  // work), with the rest of the output and the end of file waiting in the
+  // pipe. setImmediate, then setTimeout(0), then setImmediate guarantees at
+  // least one whole turn of the loop, and so one I/O poll, after the clock
+  // (a timer set from an immediate cannot run before the loop has gone round
+  // once); data that was waiting is then read and counted, and the wait
+  // starts again.
+  const idleDrain = () =>
+    new Promise<"drain">((resolve) => {
+      lastActivityAt = performance.now();
+      const arm = (ms: number) => timers.push(setTimeout(onClock, ms));
+      const onClock = () => {
+        const idle = performance.now() - lastActivityAt;
+        if (idle < drainMs) return void arm(drainMs - idle);
+        const before = activity;
+        setImmediate(() => {
+          timers.push(
+            setTimeout(() => {
+              setImmediate(() => {
+                if (activity !== before) arm(drainMs);
+                else resolve("drain");
+              });
+            }, 0),
+          );
+        });
+      };
+      arm(drainMs);
+    });
 
   let threw = true;
   try {
@@ -340,9 +382,7 @@ export async function runCommandGroup(
       for (const timer of timers) clearTimeout(timer);
       outcome = await Promise.race([
         pipes.then(() => "all" as const),
-        new Promise<"drain">((resolve) => {
-          timers.push(setTimeout(() => resolve("drain"), drainMs));
-        }),
+        idleDrain(),
       ]);
     } else if (outcome === "leader") {
       outcome = await Promise.race([all, givenUp]);

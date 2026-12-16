@@ -2404,3 +2404,73 @@ test("when onStart throws, the call throws and nothing it started stays", async 
   expect(pgid).toBeGreaterThan(1);
   expect(await groupGoneWithin(pgid, 6_000)).toBe(true);
 }, 20_000);
+
+// ── The drain after a leader that ended by itself is an idle limit (third round) ──
+
+// A pipe whose chunks arrive one event-loop turn at a time, as a real pipe's
+// do: each read is answered in a setImmediate.
+function turnByTurn(chunks: string[], lateOnFirst = 0) {
+  const left = [...chunks];
+  let first = true;
+  return new ReadableStream<Uint8Array>({
+    pull: (controller) =>
+      new Promise<void>((resolve) =>
+        setImmediate(() => {
+          // The first turn comes after the drain's clock was armed; the event
+          // loop is late there (a long synchronous piece of work).
+          if (first && lateOnFirst) blockFor(lateOnFirst);
+          first = false;
+          const next = left.shift();
+          try {
+            if (next === undefined) controller.close();
+            else controller.enqueue(new TextEncoder().encode(next));
+          } catch {
+            // the reader gave up and cancelled the stream
+          }
+          resolve();
+        }),
+      ),
+  });
+}
+
+function blockFor(ms: number) {
+  const end = performance.now() + ms;
+  while (performance.now() < end) {}
+}
+
+test("a late event loop never cuts output that was ready: the drain is an idle limit", async () => {
+  const sleeper = ownSleep();
+  try {
+    const chunks = Array.from({ length: 20 }, (_, i) => `chunk ${i}\n`);
+    const res = await runCommandGroup(["git", "never-runs"], {
+      timeoutMs: 10_000,
+      drainMs: 100,
+      // The event loop is late by 3 x drainMs while the rest is ready.
+      spawn: standIn({ pid: sleeper.pid, exited: Promise.resolve(0), stdout: turnByTurn(chunks, 300) }),
+    } as any);
+    expect(res.stdout).toBe(chunks.join(""));
+    expect(res.pipesHeld).toBe(false);
+    expect(res.code).toBe(0);
+  } finally {
+    try { process.kill(-sleeper.pid, "SIGKILL"); } catch {}
+  }
+}, 20_000);
+
+test("a pipe held with no data still ends after the idle limit, marked pipesHeld", async () => {
+  const sleeper = ownSleep();
+  try {
+    const held = new ReadableStream<Uint8Array>({ start() {} });
+    const started = performance.now();
+    const res = await runCommandGroup(["git", "never-runs"], {
+      timeoutMs: 10_000,
+      drainMs: 200,
+      spawn: standIn({ pid: sleeper.pid, exited: Promise.resolve(3), stdout: held }),
+    } as any);
+    expect(res.pipesHeld).toBe(true);
+    expect(res.code).toBe(3);
+    expect(res.timedOut).toBe(false);
+    expect(performance.now() - started).toBeLessThan(8_000);
+  } finally {
+    try { process.kill(-sleeper.pid, "SIGKILL"); } catch {}
+  }
+}, 20_000);
