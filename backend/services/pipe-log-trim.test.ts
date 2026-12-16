@@ -4,6 +4,7 @@ import { chmod, mkdir, mkdtemp, open, rm, stat, symlink, writeFile } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TmuxTerminalBackend } from "./tmux-terminal-backend";
+import { PIPE_LOG_READ_CAP_BYTES } from "./pipe-log-drain";
 import {
   PIPE_LOG_BLOCK_BYTES,
   type PipeLogReaders,
@@ -199,7 +200,14 @@ test("bytes appended while the server reads and trims are neither lost nor read 
   let received = "";
   // A second attached handle stops reading part way (a live reader far
   // behind; its offset stays where it stopped) and reads on later from that
-  // offset. A live reader is always honoured, however far behind.
+  // offset. The trimmer honours a live reader however far behind; the reader
+  // itself reads every byte of a reader within its keep distance (half the
+  // pipe log ceiling the server runs with, 8 MiB by default here), at most
+  // 1 MiB per read, and moves one further behind to the newest MiB.
+  // It stops after the first read past 400,000 bytes, so it stops at or below
+  // 400,000 + 1 MiB (one read is at most 1 MiB), and the rest it reads on later
+  // (about 2.69 MB in all) is always more than one read: the resumed reader
+  // must read on while the log says there is more, as the server does.
   let stored: number | null = null;
   const trimmer = createPipeLogTrimmer({
     ceilingBytes: ceiling,
@@ -212,7 +220,7 @@ test("bytes appended while the server reads and trims are neither lost nor read 
     const delta = await backend.readPipeDelta(path, live);
     received += delta.chunk;
     live = delta.offset;
-    if (stored === null && live > 1_000_000) stored = live;
+    if (stored === null && live > 400_000) stored = live;
     for (const outcome of await trimmer.run([path])) {
       if (outcome.outcome === "freed" && !finished) freedWhileWriting++;
     }
@@ -229,9 +237,21 @@ test("bytes appended while the server reads and trims are neither lost nor read 
   // The stored offset is still valid: the handle reading on reads exactly
   // the bytes from there on, nothing freed, nothing shifted.
   expect(stored).not.toBeNull();
-  const resumed = await backend.readPipeDelta(path, stored!);
-  expect(resumed.chunk === expected.slice(stored!)).toBe(true);
-  expect(resumed.offset).toBe(expected.length);
+  expect(expected.length - stored!).toBeGreaterThan(PIPE_LOG_READ_CAP_BYTES);
+  let resumedText = "";
+  let resumedAt = stored!;
+  let resumedReads = 0;
+  for (;;) {
+    const resumed = await backend.readPipeDelta(path, resumedAt);
+    expect(resumed.skipped).toBeUndefined();
+    resumedText += resumed.chunk;
+    resumedAt = resumed.offset;
+    resumedReads++;
+    if (!resumed.more) break;
+  }
+  expect(resumedReads).toBeGreaterThan(1);
+  expect(resumedText === expected.slice(stored!)).toBe(true);
+  expect(resumedAt).toBe(expected.length);
   // Everything below the stored offset that was over the ceiling is gone.
   expect((await readRange(path, 0, 4096)).every((byte) => byte === 0)).toBe(true);
 });
@@ -258,8 +278,8 @@ test("a reader resuming from a stored offset still reads the original bytes", as
     }
     // A second handle stopped reading here and reads on later from this
     // stored offset; the first handle has read everything since. Both are
-    // attached (live readers), and a live reader is honoured however far
-    // behind. (An offset HELD across a detach is honoured only inside the
+    // attached (live readers), and the trimmer honours a live reader however
+    // far behind. (An offset HELD across a detach is honoured only inside the
     // newest half ceiling: see the held-offset tests below.)
     const stored = 300_000;
     behind = [stored];

@@ -1001,7 +1001,7 @@ const terminalBackend: TerminalBackend = TMUX_BACKEND
       requireExternalServer: TMUX_REQUIRE_EXTERNAL_SERVER,
       pipeLogKeepBytes: PIPE_LOG_KEEP_BYTES,
       // Asked at each read, after the module has set up the trimmer.
-      pipeLogFreedTo: (pipePath) => pipeLogTrimmer.freedEnd(pipePath),
+      pipeLogFreedTo: (pipePath, size) => pipeLogTrimmer.freedEnd(pipePath, size),
     })
   : new RawTerminalBackend({
       shellCommandResolver: resolveShellCommand,
@@ -9299,7 +9299,10 @@ async function captureTmuxPane(
 // at most one cap (1 MiB); while the log holds more, the next read follows at
 // once, after the event loop had a turn, up to PIPE_LOG_READS_PER_DRAIN reads
 // (services/pipe-log-drain.ts), so a burst's last marker is not left for
-// later pumps and only one piece is held at a time.
+// later pumps and only one piece is held at a time. After each read, the
+// handle check, the offset move, the reset on a skip and the processing are
+// one synchronous step: a handle replaced while a read was out takes nothing,
+// and the handle that re-attaches resumes from this handle's offset.
 async function drainTmuxPipe(term: Terminal): Promise<void> {
   if (!term.tmuxPipePath) return;
   // Single reader per terminal: the attention pump and /api/terminals polls
@@ -9309,9 +9312,16 @@ async function drainTmuxPipe(term: Terminal): Promise<void> {
     await term.tmuxPipeRead.catch(() => {});
     return;
   }
-  const read = drainPipeLog({
-    read: () => readTmuxPipeDeltaOnce(term),
-    // No await between a read and this: the handle is still the current one.
+  // Brokered terminals read their fd-safe spool via the per-uid backend; legacy
+  // uses the shared tmux backend.
+  const backend =
+    (term.backend as BrokeredTmuxBackend | undefined) ?? tmuxTerminalBackend;
+  if (!backend) return;
+  const pipePath = term.tmuxPipePath;
+  const read = drainPipeLog<TmuxPipeDelta>({
+    readDelta: () => backend.readPipeDelta(pipePath, term.tmuxPipeOffset),
+    isCurrent: () => terminals.get(term.id) === term,
+    advance: (delta) => advanceTmuxPipe(term, delta),
     process: (chunk) =>
       processShellIntegrationChunk(term, chunk, {
         emitOutput: false,
@@ -9327,25 +9337,13 @@ async function drainTmuxPipe(term: Terminal): Promise<void> {
   }
 }
 
-/** One read of the terminal's pipe log; null once it is no longer attached. */
-async function readTmuxPipeDeltaOnce(term: Terminal): Promise<TmuxPipeDelta | null> {
-  if (!term.tmuxPipePath) return null;
-  // Brokered terminals read their fd-safe spool via the per-uid backend; legacy
-  // uses the shared tmux backend.
-  const backend =
-    (term.backend as BrokeredTmuxBackend | undefined) ?? tmuxTerminalBackend;
-  if (!backend) return null;
-  const delta = await backend.readPipeDelta(
-    term.tmuxPipePath,
-    term.tmuxPipeOffset,
-  );
-  // Detached while reading: leave the bytes (and the offset) for the handle
-  // that re-attaches, which resumes from this handle's offset.
-  if (terminals.get(term.id) !== term) return null;
+/** Moves the handle's pipe offset past a read it is about to process. */
+function advanceTmuxPipe(term: Terminal, delta: TmuxPipeDelta): void {
   term.tmuxPipeOffset = delta.offset;
   // Limits S11b and the shared reader's cap: the read jumped over output it
-  // did not read (a brokered log's freed part, or a reader further behind
-  // than the part kept), so this chunk does not continue the last one. Every
+  // did not read (a brokered log's freed part, a reader further behind than
+  // the part kept, or a log that became shorter), so this chunk does not
+  // continue the last one. Every
   // partial escape carried from the pipe is dropped, so none is completed by
   // unrelated bytes: the shell-marker carry, the notification parser's carry
   // and pending kitty notification, the window-title carry and the OSC 7501
@@ -9357,7 +9355,6 @@ async function readTmuxPipeDeltaOnce(term: Terminal): Promise<TmuxPipeDelta | nu
     term.oscTitleParse = createOscTitleParseState();
     term.programStatusParse = createProgramStatusParseState();
   }
-  return delta;
 }
 
 async function syncTmuxSessionSize(
