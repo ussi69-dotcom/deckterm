@@ -28,6 +28,11 @@ release candidate.
 - A JPEG pasted on a desktop was saved with a `.png` name; an uploaded picture is now named after its own kind (`.jpg`, `.png`, `.webp` or `.gif`).
 - The list of third-party parts (`third-party-inventory.json`) said that all four runtime packages are MIT-licensed; `web-push` is MPL-2.0. The list now names each package's licence, and a test compares it with the installed packages.
 
+### Security
+
+- A request whose `Host` header is not a host name or address with an optional port (for example one with a "/", "?", "#", "@", a backslash, a tab, or longer than any host name) is answered with the same plain `400 Bad Request` as a request without a host, before it is routed. Bun builds the request's URL from that header, so such a value changed the path DeckTerm routed (`Host: x/api` with `GET /health` reached `/api/health`; a "?" made every path "/"), and a proxy or filter in front of DeckTerm that decides by path would disagree with it. Only a client that writes raw HTTP can send such a header; a browser cannot.
+- A pasted or attached picture is stored only when its first bytes are those of the kind it was sent as (PNG, JPEG, GIF or WebP, as before), and an empty one is refused. Both get a plain `400` with a sentence the page shows. Before, any bytes were stored under an image's name and handed to the terminal as a picture.
+
 ## [1.0.0-rc.7] - 2026-12-15
 
 ### Fixed
