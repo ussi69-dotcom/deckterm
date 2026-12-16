@@ -22,7 +22,7 @@ describe("planSelectTextView", () => {
     expect(plan.copyAllDisabled).toBe(false);
     expect(plan.copySelectionDisabled).toBe(true);
     expect(plan.showSwitch).toBe(true);
-    expect(plan.alternateNote).toBe("");
+    expect(plan.switchNote).toBe("");
     expect(plan.notices).toEqual([]);
     expect(planSelectTextView({ snapshot: snap(), hasSelection: true }).copySelectionDisabled).toBe(false);
   });
@@ -38,16 +38,26 @@ describe("planSelectTextView", () => {
   test("the alternate screen replaces the switch with a line", () => {
     const plan = planSelectTextView({ snapshot: snap({ alternate: true }), includeEarlier: true });
     expect(plan.showSwitch).toBe(false);
-    expect(plan.alternateNote).toBe("Earlier output isn't available in full-screen apps.");
+    expect(plan.switchNote).toBe("Earlier output isn't available in full-screen apps.");
     expect(plan.notices).toEqual([]);
+  });
+
+  test("under tmux there is no switch, only a line on scrolling back first", () => {
+    const plan = planSelectTextView({ snapshot: snap(), earlierAvailable: false, includeEarlier: true });
+    expect(plan.showSwitch).toBe(false);
+    expect(plan.switchNote).toBe(
+      "To copy older output, scroll the terminal back first, then open Select text again.",
+    );
+    expect(plan.notices).toEqual([]);
+    // A full-screen app under tmux: the full-screen line wins.
+    const alt = planSelectTextView({ snapshot: snap({ alternate: true }), earlierAvailable: false });
+    expect(alt.switchNote).toBe("Earlier output isn't available in full-screen apps.");
   });
 
   test("earlier output that added nothing tells the person how to get it", () => {
     const plan = planSelectTextView({ snapshot: snap(), includeEarlier: true });
     expect(plan.notices).toEqual([SELECT_TEXT_TEXTS.noEarlier]);
-    expect(SELECT_TEXT_TEXTS.noEarlier).toBe(
-      "No earlier output is kept in this view. Scroll the terminal back first, then open Select text again.",
-    );
+    expect(SELECT_TEXT_TEXTS.noEarlier).toBe("No earlier output is kept in this view.");
     const added = planSelectTextView({ snapshot: snap({ earlierRowsIncluded: 12 }), includeEarlier: true });
     expect(added.notices).toEqual([]);
   });
@@ -214,12 +224,15 @@ function fakeDocument() {
   return doc;
 }
 
-function makeSheet({ snapshot = { text: "line one\nline two", alternate: false, earlierRowsIncluded: 0, truncated: false, empty: false }, write = async () => {} } = {}) {
+function makeSheet({ withToasts = false, snapshot = { text: "line one\nline two", alternate: false, earlierRowsIncluded: 0, truncated: false, empty: false }, write = async () => {} } = {}) {
   const doc = fakeDocument();
   const terminal = doc.createElement("div");
   doc.body.appendChild(terminal);
   const opener = doc.createElement("button");
   doc.body.appendChild(opener);
+  const toasts = doc.createElement("section");
+  toasts.className = "toast-region";
+  if (withToasts) doc.body.appendChild(toasts);
   opener.focus();
   const asked = [];
   const written = [];
@@ -240,7 +253,7 @@ function makeSheet({ snapshot = { text: "line one\nline two", alternate: false, 
     onClose: (info) => closes.push(info),
     requestFrame: (fn) => fn(),
   });
-  return { doc, sheet, terminal, opener, asked, written, notices, closes };
+  return { doc, sheet, terminal, opener, toasts, asked, written, notices, closes };
 }
 
 const { SelectTextSheet } = require("./select-text-sheet.js");
@@ -261,6 +274,28 @@ describe("SelectTextSheet", () => {
     expect(sheet.els.copySelection.disabled).toBe(true);
     // Opened scrolled to the newest line.
     expect(sheet.els.text.scrollTop).toBe(500);
+  });
+
+  test("the toast region stays live while the sheet is open", () => {
+    const { sheet, terminal, toasts } = makeSheet({ withToasts: true });
+    sheet.open();
+    expect(terminal.hasAttribute("inert")).toBe(true);
+    expect(toasts.hasAttribute("inert")).toBe(false);
+    sheet.close();
+    expect(terminal.hasAttribute("inert")).toBe(false);
+  });
+
+  test("under tmux the switch is hidden and the snapshot never asks for earlier rows", () => {
+    const { sheet, asked } = makeSheet();
+    sheet.open({ earlierAvailable: false });
+    expect(sheet.els.switchRow.hidden).toBe(true);
+    expect(sheet.els.switchNote.hidden).toBe(false);
+    expect(sheet.els.switchNote.textContent).toBe(
+      "To copy older output, scroll the terminal back first, then open Select text again.",
+    );
+    sheet.els.earlier.checked = true;
+    sheet.els.earlier.dispatch("change");
+    expect(asked).toEqual([false, false]);
   });
 
   test("Copy all copies the snapshot and says Copied; the sheet stays open", async () => {
@@ -296,6 +331,8 @@ describe("SelectTextSheet", () => {
       }),
     });
     sheet.open();
+    expect(sheet.els.switchRow.hidden).toBe(false);
+    expect(sheet.els.earlier.classList.contains("settings-toggle")).toBe(true);
     sheet.els.earlier.checked = true;
     sheet.els.earlier.dispatch("change");
     expect(asked).toEqual([false, true]);

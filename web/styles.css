@@ -6998,18 +6998,8 @@ body.chrome-mobile .select-text-sheet-panel {
   display: none;
 }
 
-.select-text-sheet-earlier {
-  width: 20px;
-  height: 20px;
-  margin: 0;
-  accent-color: var(--btn-green);
-  cursor: pointer;
-}
-
-.select-text-sheet-earlier:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
-}
+/* The switch is the settings sheet's .settings-toggle (track and knob drawn
+   with theme tokens, a 44 px tap area on touch); nothing of its own here. */
 
 .select-text-sheet-note {
   flex: 0 0 auto;

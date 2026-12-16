@@ -21261,6 +21261,10 @@ class TerminalManager {
     const wasHidden = !this.selectTextSheet.isOpen;
     this.selectTextSheet.open({
       targetLabel: this.sessionDisplayName(target),
+      // Under tmux the page's xterm holds only the screen (measured: buffer
+      // length = rows), so "Include earlier output" could never add a row;
+      // the sheet says to scroll back first instead.
+      earlierAvailable: target.backendMode !== "tmux",
     });
     window.SheetMotion?.sheetEnter(this.selectTextSheet.root, { wasHidden });
   }

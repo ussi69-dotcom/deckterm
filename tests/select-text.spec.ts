@@ -98,7 +98,24 @@ test.describe("Select text on a phone", () => {
     await expect(snapshotText(page)).toContainText(marker);
     await expect(sheet(page).getByRole("dialog")).toHaveAttribute("aria-modal", "true");
     await expect(sheet(page).getByText("This snapshot stays still while the terminal runs.")).toBeVisible();
-    await expect(sheet(page).getByRole("switch", { name: "Include earlier output" })).not.toBeChecked();
+    // Under tmux the page's terminal holds only the screen: no switch, a line
+    // on scrolling back first. Without tmux the switch, off.
+    const backendMode = await page.evaluate(() => {
+      const tm = (window as any).terminalManager;
+      return tm?.terminals?.get?.(tm?.activeId)?.backendMode || null;
+    });
+    const earlierSwitch = sheet(page).getByRole("switch", { name: "Include earlier output" });
+    if (backendMode === "tmux") {
+      await expect(
+        sheet(page).getByText(
+          "To copy older output, scroll the terminal back first, then open Select text again.",
+        ),
+      ).toBeVisible();
+      await expect(earlierSwitch).toBeHidden();
+    } else {
+      await expect(earlierSwitch).toBeVisible();
+      await expect(earlierSwitch).not.toBeChecked();
+    }
     // Close has focus, not a text field (no keyboard).
     await expect(sheet(page).getByRole("button", { name: "Close select text" })).toBeFocused();
 

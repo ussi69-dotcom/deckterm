@@ -22,8 +22,12 @@
     intro: "This snapshot stays still while the terminal runs.",
     includeEarlier: "Include earlier output",
     alternateScreen: "Earlier output isn't available in full-screen apps.",
-    noEarlier:
-      "No earlier output is kept in this view. Scroll the terminal back first, then open Select text again.",
+    // Without tmux: the switch added nothing (the page keeps no earlier rows).
+    noEarlier: "No earlier output is kept in this view.",
+    // Under tmux the page's terminal holds only the screen (tmux keeps the
+    // history), so the switch could never add anything: this line instead.
+    scrollBackFirst:
+      "To copy older output, scroll the terminal back first, then open Select text again.",
     truncated: "Some earlier text was left out.",
     empty: "No text to select.",
     copied: "Copied",
@@ -38,18 +42,22 @@
 
   /**
    * What the sheet shows for a snapshot. includeEarlier: the switch is on;
-   * hasSelection: a nonempty selection lies inside the snapshot.
+   * hasSelection: a nonempty selection lies inside the snapshot;
+   * earlierAvailable: the page's terminal can hold earlier rows at all
+   * (false under tmux, where the page's xterm holds only the screen).
    * Returns which controls are there and enabled, and the notice lines.
    */
   function planSelectTextView({
     snapshot = null,
     includeEarlier = false,
     hasSelection = false,
+    earlierAvailable = true,
   } = {}) {
     const empty = !snapshot || snapshot.empty || !snapshot.text;
     const alternate = Boolean(snapshot?.alternate);
     const notices = [];
     if (
+      earlierAvailable &&
       includeEarlier &&
       !alternate &&
       !(Number(snapshot?.earlierRowsIncluded) > 0)
@@ -57,10 +65,14 @@
       notices.push(SELECT_TEXT_TEXTS.noEarlier);
     }
     if (snapshot?.truncated) notices.push(SELECT_TEXT_TEXTS.truncated);
+    // Where the switch cannot work, one line says why (full-screen app) or
+    // how to reach older output instead (tmux).
+    let switchNote = "";
+    if (alternate) switchNote = SELECT_TEXT_TEXTS.alternateScreen;
+    else if (!earlierAvailable) switchNote = SELECT_TEXT_TEXTS.scrollBackFirst;
     return {
-      // On the alternate screen the switch makes no sense: a line says why.
-      showSwitch: !alternate,
-      alternateNote: alternate ? SELECT_TEXT_TEXTS.alternateScreen : "",
+      showSwitch: !switchNote,
+      switchNote,
       emptyText: empty ? SELECT_TEXT_TEXTS.empty : "",
       notices,
       copyAllDisabled: empty,
@@ -101,6 +113,9 @@
 
   // --- DOM (browser only) -----------------------------------------------------
 
+  // web/toast-service.js mounts its region in the same host (#app).
+  const TOAST_REGION_CLASS = "toast-region";
+
   const FOCUSABLE =
     'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
@@ -127,6 +142,7 @@
       this.snapshot = null;
       this.previousFocus = null;
       this.madeInert = [];
+      this.earlierAvailable = true;
       // Selection text taken when a press on Copy selection began: a phone
       // may drop the selection before the click arrives.
       this.pressedSelection = "";
@@ -185,13 +201,14 @@
       // A native checkbox with role="switch": keyboard, label and state come
       // from the browser.
       const switchRow = make("label", "select-text-sheet-switch");
-      const earlier = make("input", "select-text-sheet-earlier");
+      // The settings sheet's drawn switch (track and knob, theme tokens).
+      const earlier = make("input", "settings-toggle select-text-sheet-earlier");
       earlier.type = "checkbox";
       earlier.setAttribute("role", "switch");
       earlier.addEventListener("change", () => this.refresh());
       switchRow.append(earlier, make("span", "", SELECT_TEXT_TEXTS.includeEarlier));
-      const alternateNote = make("p", "select-text-sheet-note");
-      alternateNote.hidden = true;
+      const switchNote = make("p", "select-text-sheet-note select-text-sheet-switch-note");
+      switchNote.hidden = true;
 
       const text = make("div", "select-text-sheet-text");
       text.tabIndex = 0;
@@ -235,7 +252,7 @@
       });
       footer.append(copyAll, copySelection);
 
-      panel.append(header, intro, switchRow, alternateNote, text, notice, footer);
+      panel.append(header, intro, switchRow, switchNote, text, notice, footer);
       root.append(backdrop, panel);
       root.addEventListener("keydown", (event) => this.onKeyDown(event));
 
@@ -251,7 +268,7 @@
         close,
         switchRow,
         earlier,
-        alternateNote,
+        switchNote,
         text,
         body,
         notice,
@@ -275,7 +292,8 @@
 
     // Take a fresh snapshot (switch changed or the sheet opened) and show it.
     refresh() {
-      const includeEarlier = Boolean(this.els.earlier.checked);
+      const includeEarlier =
+        this.earlierAvailable && Boolean(this.els.earlier.checked);
       let snapshot = null;
       try {
         snapshot = this.takeSnapshot?.(includeEarlier) || null;
@@ -290,19 +308,24 @@
       this.scrollToBottom();
     }
 
-    render() {
-      const plan = planSelectTextView({
+    viewPlan() {
+      return planSelectTextView({
         snapshot: this.snapshot,
         includeEarlier: Boolean(this.els.earlier.checked),
         hasSelection: Boolean(this.currentSelection()),
+        earlierAvailable: this.earlierAvailable,
       });
-      const { body, text, switchRow, alternateNote, notice } = this.els;
+    }
+
+    render() {
+      const plan = this.viewPlan();
+      const { body, text, switchRow, switchNote, notice } = this.els;
       body.textContent = plan.emptyText ? "" : this.snapshot.text;
       text.classList.toggle("is-empty", Boolean(plan.emptyText));
       text.dataset.empty = plan.emptyText;
       switchRow.hidden = !plan.showSwitch;
-      alternateNote.hidden = !plan.alternateNote;
-      alternateNote.textContent = plan.alternateNote;
+      switchNote.hidden = !plan.switchNote;
+      switchNote.textContent = plan.switchNote;
       notice.textContent = [plan.emptyText, ...plan.notices]
         .filter(Boolean)
         .join(" ");
@@ -321,13 +344,7 @@
 
     syncButtons() {
       if (!this.isOpen) return;
-      this.applyButtons(
-        planSelectTextView({
-          snapshot: this.snapshot,
-          includeEarlier: Boolean(this.els.earlier.checked),
-          hasSelection: Boolean(this.currentSelection()),
-        }),
-      );
+      this.applyButtons(this.viewPlan());
     }
 
     // Newest text at the bottom: open (and re-snapshot) scrolled to the end,
@@ -358,12 +375,17 @@
     }
 
     // The page behind the sheet takes no focus, tap or reader while it is
-    // open; only what this sheet made inert is given back.
+    // open; only what this sheet made inert is given back. The toast region
+    // stays live: an inert toast could not be dismissed or announced, and a
+    // tap on it would fall through to the sheet's own header under it.
     setBackgroundInert(on) {
       if (on) {
         const host = this.root.parentElement;
         this.madeInert = Array.from(host?.children || []).filter(
-          (el) => el !== this.root && !el.hasAttribute("inert"),
+          (el) =>
+            el !== this.root &&
+            !el.hasAttribute("inert") &&
+            !el.classList?.contains(TOAST_REGION_CLASS),
         );
         for (const el of this.madeInert) el.setAttribute("inert", "");
       } else {
@@ -399,8 +421,9 @@
       }
     }
 
-    open({ targetLabel = "" } = {}) {
+    open({ targetLabel = "", earlierAvailable = true } = {}) {
       this.build();
+      this.earlierAvailable = earlierAvailable !== false;
       const wasOpen = this.isOpen;
       if (!wasOpen) {
         const active = this.doc.activeElement;
