@@ -19042,6 +19042,41 @@ export function requestUrlOrNull(request: Request): URL | null {
   }
 }
 
+// The Host header is part of the URL Bun builds for a request: `GET /health`
+// with `Host: x/api` arrives as http://x/api/health, a backslash there counts
+// as a slash, and a "?" or "#" turns every path into "/". The router would
+// then see a path the request line never named, and a proxy or a filter in
+// front of DeckTerm that decides by the request line would disagree with it
+// about the path. So a Host value must be a host and an optional port and
+// nothing else: a name of letters, digits, ".", "-", "_" and "~" (the
+// unreserved characters of RFC 3986; real names have underscores) or an IPv6
+// address in brackets, then ":" and at most five digits. The URL parser must
+// accept it as exactly that, too (a port above 65535 or a broken IPv6 address
+// fails there). Nothing else a browser or a proxy sends looks different. A
+// request without a Host line is left to the URL check above (an absolute
+// URL in the request line names its host itself). A value that fails gets
+// the same plain 400 as a missing host, which repeats nothing of it.
+const HOST_HEADER_SHAPE =
+  /^(?:[A-Za-z0-9._~-]{1,253}|\[[0-9A-Fa-f:.]{2,45}\])(?::[0-9]{1,5})?$/;
+
+export function hostHeaderAcceptable(request: Request): boolean {
+  const host = request.headers.get("host");
+  if (host === null) return true;
+  if (!HOST_HEADER_SHAPE.test(host)) return false;
+  try {
+    const url = new URL(`http://${host}/`);
+    return (
+      url.pathname === "/" &&
+      !url.search &&
+      !url.hash &&
+      !url.username &&
+      !url.password
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function badRequestWithoutHost(): Response {
   return new Response("Bad Request", {
     status: 400,
@@ -19480,7 +19515,7 @@ async function startOwnedWebServer(
 
     async fetch(req, server) {
       const url = requestUrlOrNull(req);
-      if (!url) return badRequestWithoutHost();
+      if (!url || !hostHeaderAcceptable(req)) return badRequestWithoutHost();
       if (
         url.pathname.startsWith("/ws/") &&
         !browserRequestAllowed(req, boundary, true)
