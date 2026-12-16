@@ -222,6 +222,33 @@ test("the route's 35 s limit is set once and before its checks: a refused upload
   }
 });
 
+test("the limit is set in the upload middleware before the route runs, and nowhere else", () => {
+  // Read as text, like slow-answers.test.ts reads broker-client.ts: the
+  // order is the point, and a request cannot observe whether the limit came
+  // before or after the route's first decision.
+  const source = readFileSync(join(import.meta.dir, "server.ts"), "utf8");
+  const start = source.indexOf("const readUploadBody = ");
+  const middleware = source.indexOf('app.use("/api/*"', start);
+  const end = source.indexOf('app.use("/api/*"', middleware + 1);
+  expect(start).toBeGreaterThan(0);
+  expect(middleware).toBeGreaterThan(start);
+  const block = source.slice(start, end);
+  const calls = block.split("allowSlowAnswer(").length - 1;
+  expect(calls).toBe(1);
+  const limit = block.indexOf("allowSlowAnswer(c, rule.route)");
+  const reader = block.indexOf("uploadBodyReaders.set(c, async () => {");
+  const next = block.indexOf("await next();");
+  // In the middleware, before the reader that readUploadBody runs (so not
+  // inside it) and before the route.
+  expect(limit).toBeGreaterThan(block.indexOf('app.use("/api/*"'));
+  expect(limit).toBeLessThan(reader);
+  expect(reader).toBeLessThan(next);
+  // The upload routes never set it themselves.
+  const routes = source.split('app.post("/api/files/upload"')[1]!.split("// Create directory")[0]! +
+    source.split('app.post("/api/clipboard/image"')[1]!.split("app.use(")[0]!;
+  expect(routes).not.toContain("allowSlowAnswer(");
+});
+
 test("an allowed upload still stores the file", async () => {
   const res = await upload("stored.txt", "stored content");
   expect(res.status).toBe(200);
@@ -294,6 +321,14 @@ async function changeWhileArriving(name: string, change: (folder: string) => Pro
   // The early checks pass and the server waits for the rest of the body.
   await Bun.sleep(300);
   await change(folder);
+  // Prove which decision refuses: no answer may come before the body is
+  // complete. One that does means the early decision (still running on a
+  // slow machine) met the replacement, and the late one was not tested.
+  const early = await Promise.race([answer.then(() => true, () => true), Bun.sleep(300).then(() => false)]);
+  if (early)
+    throw new Error(
+      name + ": the server answered before the body was complete, so the early decision saw the replacement; the decision after the body was not tested",
+    );
   socket.write(FORM_END);
   return within(answer, 5_000, name);
 }
