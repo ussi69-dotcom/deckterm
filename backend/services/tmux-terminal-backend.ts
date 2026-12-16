@@ -1175,6 +1175,28 @@ export class TmuxTerminalBackend implements TerminalBackend {
   }
 
   /**
+   * At most `maxBytes` of the pane log before `end` (what a new attach does
+   * not read), and whether that is the whole log up to there. Empty when the
+   * log cannot be read.
+   */
+  async readPipeTail(
+    pipePath: string | null | undefined,
+    end: number,
+    maxBytes: number,
+  ): Promise<{ text: string; wholeLog: boolean }> {
+    if (!pipePath || !(end > 0)) return { text: "", wholeLog: true };
+    try {
+      const size = (await stat(pipePath)).size;
+      const stop = Math.min(end, size);
+      const start = Math.max(0, stop - maxBytes);
+      const text = await Bun.file(pipePath).slice(start, stop).text();
+      return { text, wholeLog: start === 0 };
+    } catch {
+      return { text: "", wholeLog: true };
+    }
+  }
+
+  /**
    * Removes the service-only variables (terminal-env.ts) from this tmux
    * server's global environment and from every session's own environment, so
    * panes created from now on do not inherit them. Needed for a server started

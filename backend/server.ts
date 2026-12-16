@@ -230,6 +230,7 @@ import {
   formatProgressPayload,
   getTerminalTelemetry,
   inferTmuxRuntimeState,
+  latestOscTitleSinceCommandStart,
   nextAgentMarkerActive,
   parseLatestOscTitle,
   parseShellIntegrationChunk,
@@ -1532,7 +1533,7 @@ function processTerminalNotifications(
 // agent that produced them.
 function onTerminalAgentChanged(term: Terminal) {
   term.agentOscTitle = "";
-  term.agentTitle = "";
+  updateShownAgentTitle(term);
   term.agentOscProgress = "";
   syncAgentStatusRecord(term);
 }
@@ -1593,6 +1594,9 @@ function processTerminalTitle(term: Terminal, chunk: string) {
 // title is usually user@host:folder and must not replace the folder name. A
 // change wakes the person's pages through the paced title signal; the
 // animated glyph agents put in front is cleaned away, so it changes nothing.
+// The one place that decides the shown title: called wherever the raw title
+// or the agent's name is set or restored (a new title, an agent change, a
+// re-attach after an attach exit or a restart).
 function updateShownAgentTitle(term: Terminal) {
   const next = term.agentName ? cleanAgentTitle(term.agentOscTitle) : "";
   if (next === (term.agentTitle ?? "")) return;
@@ -3260,6 +3264,9 @@ type TmuxPipeResume = {
   lastCompletionPushAt?: number;
 };
 const tmuxPipeResume = new Map<string, TmuxPipeResume>();
+// How much of a pane's log a re-attach without a kept resume reads back for
+// the window title (createManagedTerminal).
+const TITLE_RECOVERY_TAIL_BYTES = 64 * 1024;
 
 function rememberTmuxPipeResume(term: Terminal) {
   if (!term.tmuxPipePath) return;
@@ -10443,6 +10450,31 @@ async function createManagedTerminal({
     tmuxPipeOffset = Math.min(resumePipe.offset, tmuxPipeOffset);
   }
 
+  // A re-attach with nothing kept in this process (a service restart, a lazy
+  // restore): the pane's title from before is not in what this attach will
+  // read, so it is read back from the log's tail (shared tmux server only;
+  // a brokered log is read through its own account's helper and starts
+  // without one).
+  let recoveredOscTitle = "";
+  if (
+    TMUX_BACKEND &&
+    !createTmuxSession &&
+    !resumePipe &&
+    !exec &&
+    tmuxPipePath &&
+    tmuxTerminalBackend
+  ) {
+    const tail = await tmuxTerminalBackend.readPipeTail(
+      tmuxPipePath,
+      tmuxPipeOffset,
+      TITLE_RECOVERY_TAIL_BYTES,
+    );
+    recoveredOscTitle =
+      latestOscTitleSinceCommandStart(tail.text, {
+        wholeLog: tail.wholeLog,
+      }) ?? "";
+  }
+
   const now = Date.now();
   // Same agent on a re-attach: keep its episode instead of pushing again.
   const agentResume = resumeAgentScreenState(
@@ -10488,7 +10520,7 @@ async function createManagedTerminal({
         : createAttentionTracker(),
     lastInputPushAt: agentResume.lastInputPushAt,
     lastCompletionPushAt: agentResume.lastCompletionPushAt,
-    agentOscTitle: resumePipe?.agentOscTitle ?? "",
+    agentOscTitle: resumePipe?.agentOscTitle ?? recoveredOscTitle,
     oscTitleParse: resumePipe?.oscTitleParse ?? createOscTitleParseState(),
     programStatusParse:
       resumePipe?.programStatusParse ?? createProgramStatusParseState(),
@@ -10509,6 +10541,9 @@ async function createManagedTerminal({
 
   terminals.set(id, managedTerminal);
   registered = true;
+  // A restored raw title (kept from the dropped handle, or read back above)
+  // is shown again for the agent detected at the re-attach.
+  updateShownAgentTitle(managedTerminal);
   // The person's other pages refresh their session list on this signal
   // (speed R3): a session opened here appears there without a poll.
   agentsChangedCoalescer.notify(managedTerminal.ownerId);

@@ -842,3 +842,93 @@ test.skipIf(!TMUX_AVAILABLE)(
   },
   60_000,
 );
+
+// The session title (review of the session-title slice): an agent's title,
+// shown on its tab and Agents row in place of the folder name, must survive
+// the server re-attaching to the running tmux session, after an attach
+// client exit and after a service restart. A plain shell still gets none.
+async function startTitledAgent(h: Harness): Promise<{ agent: string; shell: string }> {
+  // A stand-in agent: a script named claude that prints the start marker
+  // DeckTerm's wrapper prints, sets its title and keeps running.
+  const bin = join(h.root, "bin");
+  await mkdir(bin, { recursive: true });
+  const script = join(bin, "claude");
+  await Bun.write(
+    script,
+    [
+      "#!/bin/bash",
+      "printf '\\033]9;9;deckterm;agent;claude;start\\a'",
+      "sleep 0.3",
+      "printf '\\033]0;\u2733 Fix the login bug\\a'",
+      "while :; do sleep 1; done",
+      "",
+    ].join("\n"),
+  );
+  await chmod(script, 0o755);
+  const agent = await createTerminal(h);
+  const shell = await createTerminal(h);
+  await attachClientPid(h, agent);
+  // Past the shell's first prompt, so the typed line runs as a command.
+  await Bun.sleep(1_000);
+  for (const [id, line] of [
+    [agent, script],
+    [shell, "printf '\\033]0;user@host: ~/plain\\a'"],
+  ]) {
+    const typed = await tmux(h, ["send-keys", "-t", `=${sessionName(h, id)}:`, line, "Enter"]);
+    expect(typed.code).toBe(0);
+  }
+  await waitFor(
+    async () =>
+      (await listTerminals(h)).some(
+        (t) => t.id === agent && (t as { agentTitle?: string }).agentTitle === "Fix the login bug",
+      ),
+    "the agent's title in the session list",
+  );
+  return { agent, shell };
+}
+
+function titledRow(list: ListedTerminal[], id: string) {
+  const row = list.find((t) => t.id === id) as
+    | (ListedTerminal & { agentName?: string | null; agentTitle?: string | null })
+    | undefined;
+  return { agentName: row?.agentName ?? null, agentTitle: row?.agentTitle ?? null };
+}
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "an agent's session title survives a service restart; a plain shell still has none",
+  async () => {
+    let h = await startHarness();
+    const { agent, shell } = await startTitledAgent(h);
+    expect(titledRow(await listTerminals(h), shell)).toEqual({ agentName: null, agentTitle: null });
+
+    await stopServer(h);
+    h = await restartServer(h);
+    const list = await listTerminals(h);
+    expect(titledRow(list, agent)).toEqual({ agentName: "claude", agentTitle: "Fix the login bug" });
+    expect(titledRow(list, shell)).toEqual({ agentName: null, agentTitle: null });
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "an agent's session title survives the server re-attaching after an attach client exit",
+  async () => {
+    const h = await startHarness();
+    const { agent } = await startTitledAgent(h);
+    const oldClient = await attachClientPid(h, agent);
+    process.kill(oldClient, "SIGKILL");
+    await waitFor(
+      async () => {
+        const pids = await attachClientPids(h, agent);
+        return pids.length === 1 && pids[0] !== oldClient;
+      },
+      "a server-side re-attach",
+      8_000,
+    );
+    expect(titledRow(await listTerminals(h), agent)).toEqual({
+      agentName: "claude",
+      agentTitle: "Fix the login bug",
+    });
+  },
+  60_000,
+);
