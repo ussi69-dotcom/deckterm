@@ -1036,3 +1036,98 @@ test("a tab named after a title ends in an ellipsis and stays narrow on a phone"
     expect(lastIndex(phone)).toBeGreaterThan(lastIndex("body.chrome-mobile .tab-label"));
   }
 });
+
+// Phone details (audit of 11 December 2026, measured again on 16 December):
+// on a touch screen every control a finger presses takes at least 44 x 44
+// CSS px. Where the bar or the row has no room, the drawn control keeps its
+// size and an invisible ::before grows its hit area (::after on the settings
+// switch, whose ::before is its knob); where there is room the control grows.
+// All of it sits in (pointer: coarse), so a desktop with a mouse is unchanged.
+const onTouch = (media) => media.includes("(pointer: coarse)");
+const HIT_AREA = "min(0px, calc((100% - 44px) / 2))";
+// The top bar's bell and chip have a 1 px gap on one side, so their areas
+// grow towards the room they have (see the stylesheet).
+const TOP_BAR_INSETS = {
+  ".notification-sound-toggle":
+    "min(0px, calc((100% - 44px) / 2)) min(0px, calc(100% - 43px)) min(0px, calc((100% - 44px) / 2)) -1px",
+  ".agents-summary-chip":
+    "min(0px, calc((100% - 44px) / 2)) min(0px, calc(100% - 39px)) min(0px, calc((100% - 44px) / 2)) -5px",
+};
+const GROWN_BY_HIT_AREA = [
+  [".toolbar-toggle", "::before"],
+  [".notification-sound-toggle", "::before"],
+  [".agents-summary-chip", "::before"],
+  [".agents-next-btn", "::before"],
+  [".toast-action", "::before"],
+  [".toast-dismiss", "::before"],
+  ["#file-explorer-close", "::before"],
+  ["#tools-sheet-close", "::before"],
+  ["#settings-sheet-close", "::before"],
+  [".settings-toggle", "::after"],
+];
+
+test("on touch, a small control keeps its drawn size and gets a 44 px hit area", () => {
+  for (const [selector, pseudo] of GROWN_BY_HIT_AREA) {
+    const area = selector + pseudo;
+    expect({
+      area,
+      content: resolve(area, "content", onTouch),
+      position: resolve(area, "position", onTouch),
+      inset: resolve(area, "inset", onTouch)?.replace(/\s+/g, " "),
+      // The control is the area's containing block.
+      control: resolve(selector, "position", onTouch),
+    }).toEqual({
+      area,
+      content: '""',
+      position: "absolute",
+      inset: TOP_BAR_INSETS[selector] ?? HIT_AREA,
+      control: "relative",
+    });
+    // A desktop gets no hit area.
+    expect({ area, desktop: resolve(area, "inset") }).toEqual({ area, desktop: undefined });
+  }
+  // The chip clips its own children, and that would clip its hit area too.
+  expect(resolve(".agents-summary-chip", "overflow")).toBe("hidden");
+  expect(resolve(".agents-summary-chip", "overflow", onTouch)).toBe("visible");
+});
+
+test("on touch, controls with room around them grow to 44 px", () => {
+  const sizes = {
+    fileRowAndHeaderWidth: resolve(".file-item .file-actions button", "width", onTouch),
+    fileRowAndHeaderHeight: resolve(".file-item .file-actions button", "height", onTouch),
+    fileHeaderWidth: resolve(".file-explorer-action.btn-icon", "width", onTouch),
+    fileHeaderHeight: resolve(".file-explorer-action.btn-icon", "height", onTouch),
+    breadcrumb: resolve(".file-breadcrumb-button", "min-height", onTouch),
+    toolsBrowseWidth: resolve(".tools-sheet-browse", "width", onTouch),
+    toolsBrowseHeight: resolve(".tools-sheet-browse", "height", onTouch),
+    toolsDirectory: resolve(".tools-sheet-directory", "min-height", onTouch),
+    gitBranchHeight: resolve(".git-branch.clickable", "line-height", onTouch),
+    gitBranchWidth: resolve(".git-branch.clickable", "min-width", onTouch),
+    gitCommit: resolve(".git-commit-area #git-commit-btn", "min-height", onTouch),
+    gitAmend: resolve(".git-amend", "min-height", onTouch),
+    gitHistoryRow: resolve(".git-commit-item", "min-height", onTouch),
+    settingsSearch: resolve(".settings-search-input", "min-height", onTouch),
+    settingsSelect: resolve(".settings-select", "min-height", onTouch),
+    settingsNumber: resolve(".settings-number", "min-height", onTouch),
+    settingsText: resolve(".settings-text", "min-height", onTouch),
+  };
+  for (const [name, value] of Object.entries(sizes)) {
+    expect({ name, value }).toEqual({ name, value: "44px" });
+  }
+});
+
+// Claim (a) of the audit: the row actions (Download, Rename, Delete) showed
+// only on hover, and a phone has none. A tap on the size at a row's right end
+// made the actions appear under the finger, so the same tap pressed Delete.
+// On touch they are always shown, like the Git rows' actions; the size makes
+// room for them (as it does on a desktop's hover), and Edit, which opens the
+// file the way a tap on the row already does, stays out of the row.
+test("on touch, a file row shows its actions without hover", () => {
+  expect(resolve(".file-item .file-actions", "display")).toBe("none");
+  expect(resolve(".file-item .file-actions", "display", onTouch)).toBe("flex");
+  expect(resolve(".file-item .file-size", "display", onTouch)).toBe("none");
+  expect(resolve(".file-item .file-actions .edit", "display", onTouch)).toBe("none");
+  expect(resolve(".file-item .file-actions .edit", "display")).toBeUndefined();
+  // The 44 px buttons reach over the row's border: the row stays 44 px.
+  expect(resolve(".file-item .file-actions button", "margin-block", onTouch)).toBe("-1px");
+});

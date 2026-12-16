@@ -5153,17 +5153,35 @@ body.fullscreen .needs-you-anchor {
   color: var(--accent-red);
 }
 
-/* Touch: 44px rows and targets. */
+/* Touch: 44px rows and targets. A touch screen has no hover, so a row's
+   actions are always shown (as the Git rows' are) and take the size's place,
+   as they do on a desktop's hover. Edit stays out: a tap on the row opens
+   the file the same way. */
 @media (pointer: coarse) {
   .file-item {
     min-height: 44px;
     font-size: var(--type-lead-size);
   }
 
+  .file-item .file-actions {
+    display: flex;
+  }
+
+  .file-item .file-size,
+  .file-item .file-actions .edit {
+    display: none;
+  }
+
   .file-item .file-actions button,
   .file-explorer-action.btn-icon {
-    width: 40px;
-    height: 40px;
+    width: 44px;
+    height: 44px;
+  }
+
+  /* A row is 44 px with its 1 px border: the button reaches over the
+     border instead of making the row taller. */
+  .file-item .file-actions button {
+    margin-block: -1px;
   }
 
   .file-item .file-icon,
@@ -13558,6 +13576,93 @@ body.chrome-mobile .compose-sheet[data-sheet-resumed] .compose-sheet-backdrop {
 }
 
 /* ===== end PHONE SHEETS AND THE EMPTY WORKSPACE MOVE ===== */
+
+/* =============================================================================
+   TOUCH HIT AREAS (phone details, audit of 11 December 2026)
+   On a touch screen every control a finger presses takes at least 44 x 44
+   CSS px. In the top bar, the toast and the sheet headers there is no room to
+   draw a control bigger, so it keeps its drawn size and an invisible
+   ::before grows the area that takes the tap (::after on the settings switch,
+   whose ::before is its knob). The area is centred on the control and never
+   smaller than it. Where there is room the control itself grows. A mouse
+   (pointer: fine) gets none of this.
+   ============================================================================= */
+@media (pointer: coarse) {
+  .toolbar-toggle,
+  .notification-sound-toggle,
+  .agents-summary-chip,
+  .agents-next-btn,
+  .toast-action,
+  .toast-dismiss,
+  #file-explorer-close,
+  #tools-sheet-close,
+  #settings-sheet-close {
+    position: relative;
+  }
+
+  /* The chip clips its children (its text needs no clip at phone counts),
+     and that clip would cut its hit area too. */
+  .agents-summary-chip {
+    overflow: visible;
+  }
+
+  .toolbar-toggle::before,
+  .notification-sound-toggle::before,
+  .agents-summary-chip::before,
+  .agents-next-btn::before,
+  .toast-action::before,
+  .toast-dismiss::before,
+  #file-explorer-close::before,
+  #tools-sheet-close::before,
+  #settings-sheet-close::before,
+  .settings-toggle::after {
+    content: "";
+    position: absolute;
+    inset: min(0px, calc((100% - 44px) / 2));
+  }
+
+  /* In the top bar the bell sits 1 px after Sessions (or the chip) and 4 px
+     before the tab strip, so its area grows only to the right. The chip has
+     its 4 px margin on the left and the bell 1 px on its right, so its area
+     grows to the left. A centred area would take taps from a neighbour. */
+  /* (The area is placed from the padding box, 1 px inside the border.) */
+  .notification-sound-toggle::before {
+    inset: min(0px, calc((100% - 44px) / 2)) min(0px, calc(100% - 43px))
+      min(0px, calc((100% - 44px) / 2)) -1px;
+  }
+
+  .agents-summary-chip::before {
+    inset: min(0px, calc((100% - 44px) / 2)) min(0px, calc(100% - 39px))
+      min(0px, calc((100% - 44px) / 2)) -5px;
+  }
+
+  .tools-sheet-browse {
+    width: 44px;
+    height: 44px;
+  }
+
+  .tools-sheet-directory,
+  .file-breadcrumb-button,
+  .git-commit-area #git-commit-btn,
+  .git-amend,
+  .git-commit-item,
+  .settings-search-input,
+  .settings-select,
+  .settings-number,
+  .settings-text {
+    min-height: 44px;
+  }
+
+  /* The branch name is one line of small text; the line box is the target. */
+  .git-branch.clickable {
+    min-width: 44px;
+    line-height: 44px;
+  }
+
+  /* Not the Diff tab (36 px wide): its row is full on a phone, and 8 px more
+     wraps the row. A tap beside it lands on Timeline, another view. */
+}
+/* ===== end TOUCH HIT AREAS ===== */
 
 /* =============================================================================
    REDUCED MOTION, IN ONE PLACE (look slice 16, design 5.4)
