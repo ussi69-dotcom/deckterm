@@ -34,6 +34,7 @@ import type {
 } from "./tmux-terminal-backend";
 import type { TmuxScrollState } from "./tmux-scroll-state";
 import { completeUtf8Length, decodeLogBytes } from "./terminal-output-decoder";
+import { PIPE_LOG_READ_CAP_BYTES } from "./pipe-log-drain";
 
 /**
  * B2 brokered tmux backend (design §5). A per-uid `TerminalBackend` whose every
@@ -156,7 +157,8 @@ const BROKER_SESSION_RE = /^[a-z0-9][a-z0-9_-]{7,63}$/;
 
 // Cap per-replay reads so a mapped user (who owns pipe.log) cannot force a
 // huge/sparse allocation that pressures the service (Codex S3b size-safety).
-const MAX_PIPE_DELTA_BYTES = 1024 * 1024;
+// The same 1 MiB cap as the shared server's reader.
+const MAX_PIPE_DELTA_BYTES = PIPE_LOG_READ_CAP_BYTES;
 
 // Limits S11b (docs/plans/2026-12-12-isolated-pipe-log-bound-design.md): the
 // capture program (scripts/broker/deckterm-capture, KEEP_BYTES) frees all but

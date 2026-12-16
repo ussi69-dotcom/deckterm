@@ -317,12 +317,11 @@ describe("the pipe pump never waits on a capture", () => {
     const processed: string[] = [];
     const pump = () =>
       pumpPipeDeltas(terms, {
-        readDelta: async (term) => `out-${term.id}`,
-        isCurrent: () => true,
-        processDelta: (term, delta) => {
-          processed.push(delta);
+        drain: async (term) => {
+          processed.push(`out-${term.id}`);
           term.agentScreenDirty = true;
         },
+        isCurrent: () => true,
         scheduleScreen: (term) => scheduler.schedule(term),
       });
 
