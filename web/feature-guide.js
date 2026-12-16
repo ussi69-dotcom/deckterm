@@ -56,6 +56,9 @@
     paste: "Paste what is on your clipboard into the terminal",
     compose:
       "Write a longer message in a text box, then send it to the terminal in one piece (handy on a phone)",
+    // The Compose sheet's own photo button (web/compose-sheet.js).
+    "compose-photo":
+      "Attach a photo or screenshot: it uploads now, and Send types its file path before your words",
     copy: "Copy the text you selected in the terminal",
     more: "Open the full tools list, including actions not pinned to this bar",
     ide: "Switch to an editor-style layout: file tree on the left, terminals in the main area",
@@ -70,6 +73,8 @@
       "On a phone, an agent's question shows as a card: a tap on an answer sends that one key, Hide folds the card",
     "attention-dot":
       "A dot on a tab means an agent there finished, hit an error or needs your input",
+    "session-title":
+      "A tab or Agents row shows the title the agent gave its session; the folder is in its tooltip and group",
     "agent-resume":
       "After a reboot or a tmux crash, one tap reopens the agent's conversation in its old folder",
     "scroll-handle":
@@ -121,7 +126,7 @@
     tasks:
       "Give an agent a job. It works in its own terminal (optionally its own git worktree), your checks run, and a second agent reviews the result.",
     compose:
-      "Write a longer message here, then send it to the terminal in one piece. Handy for prompts on a phone.",
+      "Write a longer message here, then send it to the terminal in one piece. Add a photo and the agent gets its file path with your words.",
     users:
       "Add people and give each member a folder to work in: a member can open terminals only in the folders you give them.",
     "users-isolation":
@@ -156,6 +161,7 @@
     { title: "Quick replies", featureId: "quick-replies" },
     { title: "Needs-you card", featureId: "needs-you-card" },
     { title: "Attention dot", featureId: "attention-dot" },
+    { title: "Session titles", featureId: "session-title" },
     { title: "Resume", featureId: "agent-resume" },
     { title: "Copy from programs", featureId: "terminal-copy" },
   ]);

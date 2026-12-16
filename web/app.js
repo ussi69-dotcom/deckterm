@@ -1697,14 +1697,17 @@ function syncInteractionModeClasses() {
   document.body.classList.toggle("touch-input-mode", platformDetector.hasTouch);
 }
 
-// True when the event target is a text-entry surface (input/textarea/select or
-// any contenteditable region). Used to stop single-character global shortcuts
-// like `?` from firing while the user is typing into a field.
-function isEditableTarget(target) {
-  if (!target || typeof target.tagName !== "string") return false;
-  const tag = target.tagName.toUpperCase();
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
-  return target.isContentEditable === true;
+// The page's one test for text fields lives in keyboard-shortcuts.js (unit
+// tested there). isTextEntryElement: an element the user types text into,
+// xterm's hidden textarea included. isKeyInTextField: a key typed into such a
+// field outside the terminal; page-wide shortcuts that the field uses itself
+// (Ctrl+Z, CodeMirror's Ctrl+G ...) must leave it alone.
+function isTextEntryElement(element) {
+  return Boolean(window.KeyboardShortcuts?.isTextEntryElement?.(element));
+}
+
+function isKeyInTextField(event) {
+  return Boolean(window.KeyboardShortcuts?.isKeyInTextField?.(event));
 }
 
 // =============================================================================
@@ -1761,9 +1764,10 @@ class TileManager {
       }
     });
 
-    // Keyboard shortcuts
+    // Keyboard shortcuts. Ctrl+Z in a text field is the field's own undo
+    // (the commit box, Settings, CodeMirror): never the layout's.
     document.addEventListener("keydown", (e) => {
-      if (e.ctrlKey && e.key === "z") {
+      if (e.ctrlKey && e.key === "z" && !isKeyInTextField(e)) {
         e.preventDefault();
         this.undo();
       }
@@ -3231,7 +3235,14 @@ class ClipboardManager {
     const decision = gate.decide({
       terminalId,
       data,
-      label: term ? manager.formatCwdLabel(term.cwd || "") : "",
+      // Named by its folder (or a name the person gave), never by the
+      // title the program printed: this asks the person on the program's
+      // behalf (TaskSignals.sessionPermissionTitle).
+      label: term
+        ? window.TaskSignals?.sessionPermissionTitle?.(term) ||
+          manager.formatCwdLabel?.(term.cwd || "") ||
+          "Terminal"
+        : "",
       enabled: this.programCopyEnabled,
       focusedTerminalId: manager?.getActiveVisibleTerminalId?.() ?? null,
       replaying: Boolean(term?.clipboardReplaying),
@@ -3634,32 +3645,18 @@ class ClipboardManager {
     this.showToast("Uploading image…", "info", null, { timeoutMs: null });
 
     try {
-      const formData = new FormData();
-      formData.append("image", blob, "clipboard-image.png");
-
-      const response = await fetch("/api/clipboard/image", {
-        method: "POST",
-        body: formData,
-      });
-
-      if (!response.ok) {
-        // A refusal in plain words (web/access-denied.js); a 401 may come
-        // as plain text, so the body is read leniently.
-        const body = await response.json().catch(() => null);
-        throw new Error(
-          window.AccessDenied?.refusalText?.(body, {
-            status: response.status,
-            fallback: "Upload failed",
-          }) ||
-            body?.error ||
-            "Upload failed",
-        );
-      }
-
-      const result = await response.json();
+      // The upload the Compose sheet's photos use too (web/image-upload.js);
+      // a refusal comes back in plain words (web/access-denied.js).
+      const upload = window.ImageUpload;
+      const result = await upload.uploadImage(blob);
 
       // Send path to terminal
-      this.executePaste(result.path + " ", terminalWs, terminal, inputState);
+      this.executePaste(
+        upload.imagePasteText(result.path),
+        terminalWs,
+        terminal,
+        inputState,
+      );
       this.showToast(`Image saved: ${result.filename}`, "success");
     } catch (err) {
       console.error("Image upload failed:", err);
@@ -4050,12 +4047,15 @@ class GitManager {
 
   setupKeyboardShortcuts() {
     document.addEventListener("keydown", (e) => {
-      // Only handle when git panel is open and not typing in textarea
+      // Only handle when git panel is open and focus is in no text entry:
+      // a field (the commit box, CodeMirror in the file editor) or the
+      // terminal keeps j, k, Space, c, b, r and the arrows for itself. Any
+      // other input too: Space toggles the Amend checkbox.
       if (this.panel.classList.contains("hidden")) return;
-      if (e.target.tagName === "TEXTAREA" || e.target.tagName === "INPUT") {
-        if (e.key === "Escape") {
+      if (isTextEntryElement(e.target) || e.target.tagName === "INPUT") {
+        // Escape leaves a plain text box; CodeMirror keeps its own Escape.
+        if (e.key === "Escape" && !e.target.isContentEditable) {
           e.target.blur();
-          return;
         }
         return;
       }
@@ -6503,6 +6503,11 @@ class TerminalManager {
     // /api/auth/me answered, kept in memory only; nothing is stored.
     this.companySignIn = false;
     this.signedInAs = null;
+    // "Say where you are" (web/page-title.js): this instance's name from the
+    // same status answer (null: none set), and the last needs-you count the
+    // tab title showed.
+    this.instanceName = null;
+    this.pageTitleWaiting = 0;
     this.signInEnded = false;
     this.signingOut = false;
     window.addEventListener("deckterm:signin-required", () =>
@@ -7237,6 +7242,7 @@ class TerminalManager {
           this.setupStatus = await res.json();
           this.setupStatusStale = false;
           this.noteCompanySignIn(this.setupStatus);
+          this.noteInstanceName(this.setupStatus);
           this.noteUnavailableSurfaces(this.setupStatus);
           this.noteSetupAccess(this.setupStatus);
         }
@@ -7456,6 +7462,50 @@ class TerminalManager {
     this.companySignIn = true;
     void this.loadSignedInIdentity();
     this.refreshToolsSheetIfOpen();
+  }
+
+  // "Say where you are": the instance's name (DECKTERM_INSTANCE_NAME) from
+  // the status answer's runtime.instanceName, which needs the same sign-in as
+  // the rest of the page. Untrusted text: checked again (page-title.js) and
+  // drawn with textContent only, beside the brand mark and in the tab title.
+  noteInstanceName(status) {
+    const name =
+      window.PageTitle?.normalizeInstanceName?.(status?.runtime?.instanceName) ??
+      null;
+    if (name === this.instanceName) return;
+    this.instanceName = name;
+    const label = document.getElementById("toolbar-instance");
+    if (label) {
+      label.textContent = name || "";
+      label.hidden = !name;
+      if (name) label.title = window.PageTitle.instanceLabelTitle(name);
+      else label.removeAttribute("title");
+    }
+    // The same name under the titles of the tools and Sessions sheets, where
+    // a phone shows it (its toolbar label yields to the tabs).
+    for (const slot of document.querySelectorAll("[data-instance-name]")) {
+      const text = slot.querySelector(".sheet-instance-name");
+      if (text) text.textContent = name || "";
+      slot.hidden = !name;
+      if (name) slot.title = window.PageTitle.instanceLabelTitle(name);
+      else slot.removeAttribute("title");
+    }
+    this.syncPageTitle();
+    // The label takes toolbar room: measure the tab strip again, so the
+    // label and the mark give way together when the tabs need the room.
+    this.syncDesktopToolbarDensity();
+  }
+
+  // The browser tab title: "(2) dev · DeckTerm". `waiting` is the needs-you
+  // count renderAgentsOverview reads for the Agents chip and panel (one
+  // source, no poll of its own); a call without it keeps the last count.
+  syncPageTitle(waiting = this.pageTitleWaiting) {
+    this.pageTitleWaiting = waiting;
+    const title = window.PageTitle?.pageTitle?.({
+      instanceName: this.instanceName,
+      waiting,
+    });
+    if (title && document.title !== title) document.title = title;
   }
 
   // Who is signed in, for the Sign out row: the display name and e-mail of
@@ -8203,15 +8253,18 @@ class TerminalManager {
     if (this.getActiveChromeMode() !== "desktop") {
       delete toolbar.dataset.tabDensity;
       delete toolbar.dataset.brand;
+      delete toolbar.dataset.instance;
       this.lastDesktopDensityTier = null;
       this.syncDesktopTabLayout();
       this.syncToolbarOverlayOffset();
       return;
     }
 
-    // Every width below is measured with the brand mark shown, so the tier
-    // does not depend on whether the mark gave way last time.
+    // Every width below is measured with the brand mark and the instance
+    // name shown in full, so neither the tier nor the brand plan depends on
+    // what gave way last time (no flip-flop at a boundary).
     if (toolbar.dataset.brand) delete toolbar.dataset.brand;
+    if (toolbar.dataset.instance) delete toolbar.dataset.instance;
 
     // Budget: the elastic groups (actions, IDE toggle, server-load chips)
     // plus the tab strip share one width; the tabs keep their reserve and
@@ -8254,17 +8307,46 @@ class TerminalManager {
     actionBar.dataset.density = density;
     toolbar.dataset.tabDensity = density;
 
-    // The brand mark is decoration: it gives its room to the tab strip only
-    // when the strip is still short of its reserve at the chosen tier.
+    // When the strip is still short of its reserve at the chosen tier, the
+    // brand group gives way: the mark first, then the instance name shrinks,
+    // then it hides (toolbar-layout.js planToolbarBrand decides; this only
+    // measures and applies). Each width includes the gap the element takes.
     const brand = toolbar.querySelector(".toolbar-brand");
-    const brandGivesWay = window.ToolbarLayout?.shouldToolbarBrandGiveWay?.({
+    const label = toolbar.querySelector(".toolbar-instance");
+    // The gap of the flex row the group sits in (its own parent is
+    // display: contents, so the gap belongs to an ancestor).
+    const rowGap = (el) => {
+      let row = el?.parentElement;
+      while (row && getComputedStyle(row).display === "contents") {
+        row = row.parentElement;
+      }
+      return row ? parseFloat(getComputedStyle(row).columnGap) || 0 : 0;
+    };
+    const outerWidth = (el) => {
+      if (!el || el.hidden) return 0;
+      const width = el.getBoundingClientRect().width || 0;
+      return width > 0 ? Math.ceil(width + rowGap(el)) : 0;
+    };
+    const labelWidth = outerWidth(label);
+    const compactWidth = labelWidth
+      ? Math.ceil(
+          (parseFloat(
+            getComputedStyle(label).getPropertyValue(
+              "--toolbar-instance-compact-width",
+            ),
+          ) || 0) + rowGap(label),
+        )
+      : 0;
+    const plan = window.ToolbarLayout?.planToolbarBrand?.({
       tabsWidth: Math.floor(this.tabs?.getBoundingClientRect().width || 0),
       reserveWidth: this.getDesktopTabReserveWidth(tabCount),
-      brandWidth: brand
-        ? Math.ceil(brand.getBoundingClientRect().width || 0)
-        : 0,
+      brandWidth: outerWidth(brand),
+      labelWidth,
+      labelCompactWidth: compactWidth,
+      tabCount,
     });
-    if (brandGivesWay) toolbar.dataset.brand = "hidden";
+    if (plan?.brand === "hidden") toolbar.dataset.brand = "hidden";
+    if (plan && plan.label !== "full") toolbar.dataset.instance = plan.label;
 
     const tabLayoutChanged = this.syncDesktopTabLayout();
     const tabCopyFitChanged = this.syncDesktopTabCopyFits();
@@ -12970,7 +13052,9 @@ class TerminalManager {
           const rawTabText = tab.textContent?.trim() || "";
           const condensedTabText = rawTabText.replace(/\s+/g, "");
           const index = tab.dataset.index || "";
-          const label = snapshot.label || "Workspace";
+          // The tab's own name (an agent's session title, else the folder);
+          // the folder stays a keyword and in the detail line.
+          const label = snapshot.tabLabel || snapshot.label || "Workspace";
           const metadata = [];
 
           if (workspaceId === this.terminals.get(this.activeId)?.workspaceId) {
@@ -13431,11 +13515,43 @@ class TerminalManager {
     requestAnimationFrame(rerender);
     setTimeout(() => requestAnimationFrame(rerender), 150);
 
-    if (document.fonts?.ready) {
-      document.fonts.ready
-        .then(() => requestAnimationFrame(rerender))
-        .catch(() => {});
+    // The terminal font is a web font and createTerminal waits for it at most
+    // FONT_METRIC_WAIT_MS: on a slow connection the terminal opens with a
+    // fallback font and xterm measures that font's cells. xterm measures again
+    // only when a font option changes, so a fit alone kept the wrong rows
+    // until the next real resize. Once the font is in, measure again.
+    const fonts = document.fonts;
+    if (fonts?.check && fonts?.load) {
+      const font = `${this.fontSize}px ${TERMINAL_FONT_FAMILY}`;
+      if (!fonts.check(font)) {
+        fonts
+          .load(font)
+          .catch(() => {})
+          .then(() =>
+            requestAnimationFrame(() => {
+              const t = this.terminals.get(id);
+              if (!t?.terminal) return;
+              this.remeasureTerminalFont(t);
+              rerender();
+            }),
+          );
+      }
     }
+    // Faces that arrive later still (bold, italic): fit and repaint once
+    // every font the page asked for is in, as before.
+    if (fonts?.ready) {
+      fonts.ready.then(() => requestAnimationFrame(rerender)).catch(() => {});
+    }
+  }
+
+  // xterm ignores a font option set to the value it already has: step
+  // through another family and back, so it measures its cells again.
+  remeasureTerminalFont(terminalState) {
+    const options = terminalState?.terminal?.options;
+    if (!options) return;
+    const family = options.fontFamily;
+    options.fontFamily = "monospace";
+    options.fontFamily = family;
   }
 
   focusTerminal(
@@ -13730,6 +13846,9 @@ class TerminalManager {
             // The "needs you" card (needs-you-card.js) and the question this
             // page already answered, kept only while the agent still waits.
             terminal.needsYou = next.needsYou ?? null;
+            // The agent's session title names the tab (server-cleaned; only
+            // while an agent runs).
+            terminal.agentTitle = window.TaskSignals?.sessionAgentTitle?.(next) || null;
             terminal.needsYouAnswered =
               window.NeedsYouCard?.keepAnsweredFingerprint?.(
                 terminal.needsYouAnswered,
@@ -13921,6 +14040,7 @@ class TerminalManager {
     }).primarySignal;
     const folderLabels = this.getWorkspaceFolderLabels(terminals, cwd);
     const folderPaths = this.getWorkspaceFolderPaths(terminals, cwd);
+    const singleLabel = this.workspaceTabLabel(terminals, activeTerminal, cwd);
     const sourceWorkspaceIds = this.getWorkspaceSourceIds(
       terminals,
       workspaceId,
@@ -13957,7 +14077,8 @@ class TerminalManager {
       statusSummary: this.summarizeWorkspaceValues(statusLabels, 2),
       tabLabel: isMergedWorkspace
         ? this.summarizeWorkspaceValues(folderLabels, 2)
-        : this.formatCwdLabel(cwd),
+        : singleLabel.label,
+      tabLabelSource: isMergedWorkspace ? "folder" : singleLabel.source,
       tabMeta: isMergedWorkspace
         ? this.summarizeWorkspaceValues(statusLabels, 2)
         : "",
@@ -13970,12 +14091,45 @@ class TerminalManager {
     };
   }
 
+  // A tab's name (audit 2026-12-11, H3): the name a person gave, then the
+  // session title of the agent in the pane in use (several agents in one
+  // folder read apart), then the folder. `source` says which ("name",
+  // "title", "folder"); the stylesheet caps a name or title on a phone.
+  workspaceTabLabel(terminals = [], activeTerminal = null, cwd = "") {
+    const terminal = activeTerminal || terminals[0] || null;
+    const named = terminal
+      ? window.TaskSignals?.describeSessionTitle?.(terminal)
+      : null;
+    if (named && named.source !== "folder") {
+      return { label: named.title, source: named.source };
+    }
+    return { label: this.formatCwdLabel(cwd), source: "folder" };
+  }
+
+  // A session's name wherever the page names it to the person (notices, the
+  // compose sheet, pane controls): TaskSignals.sessionDisplayTitle, the same
+  // rule as the tab and the Agents row. System notifications, which can
+  // show on a lock screen, keep the folder name instead (program text stays
+  // out of them).
+  sessionDisplayName(terminal) {
+    return (
+      window.TaskSignals?.sessionDisplayTitle?.(terminal) ||
+      this.formatCwdLabel(terminal?.cwd || "") ||
+      "Terminal"
+    );
+  }
+
   composeWorkspaceTooltip(snapshot) {
     const lines = [
       snapshot.isMergedWorkspace
         ? `Folders: ${snapshot.folderPaths.join(" • ") || "Terminal"}`
         : snapshot.cwd || "Terminal",
     ];
+    // A tab named after its agent's title keeps its folder here, under the
+    // whole title (the label may end in an ellipsis).
+    if (snapshot.tabLabelSource === "title" && snapshot.tabLabel) {
+      lines.unshift(snapshot.tabLabel);
+    }
     lines.push(
       `Workspace: ${snapshot.count} terminal${snapshot.count === 1 ? "" : "s"}`,
     );
@@ -14226,7 +14380,7 @@ class TerminalManager {
           ];
     const toast = signals.describeAttentionToast(attention, {
       sessionId: id,
-      label: this.formatCwdLabel(terminal.cwd || "") || "Terminal",
+      label: this.sessionDisplayName(terminal),
     });
     this.notify({ ...toast, actions });
     // Remember a "Needs your input" toast, so it goes as soon as its session
@@ -14585,7 +14739,9 @@ class TerminalManager {
     );
     const blended = TerminalColors.blendWorkspaceColors(snapshot.colors);
 
+    // textContent: an agent's title is program-controlled text, never markup.
     if (labelEl) labelEl.textContent = snapshot.tabLabel || snapshot.label;
+    tab.dataset.labelSource = snapshot.tabLabelSource || "folder";
     if (metaEl) {
       metaEl.textContent = snapshot.tabMeta || "";
       metaEl.hidden = !snapshot.tabMeta;
@@ -15674,6 +15830,9 @@ class TerminalManager {
     this.agentsLastTargets = new Set(targets);
 
     const counts = overview.summaryCounts(sessions, seen, opts);
+    // The tab title counts the sessions that wait for the person; a hidden
+    // tab gets here too (the server's change signal refreshes it).
+    this.syncPageTitle(counts.needsYou);
     const chip = this.agentsSummaryChip;
     if (chip) {
       const showChip =
@@ -17160,6 +17319,10 @@ class TerminalManager {
       if (this.isCommandPaletteOpen()) {
         return;
       }
+      // Keys a text field uses itself (CodeMirror: Ctrl+G find next,
+      // Alt+Shift+arrows select or copy lines; macOS: Alt+Shift+arrows select
+      // words) stay with the field. The terminal is not a text field here.
+      const inTextField = isKeyInTextField(e);
       if (e.ctrlKey && e.key === "n") {
         e.preventDefault();
         this.createTerminal();
@@ -17168,7 +17331,12 @@ class TerminalManager {
         e.preventDefault();
         this.closeTerminal(this.activeId);
       }
-      if (e.ctrlKey && e.key === "g" && this.terminals.size >= 2) {
+      if (
+        e.ctrlKey &&
+        e.key === "g" &&
+        !inTextField &&
+        this.terminals.size >= 2
+      ) {
         e.preventDefault();
         this.groupWithPrevious();
       }
@@ -17199,15 +17367,21 @@ class TerminalManager {
         e.preventDefault();
         this.switchToNext(e.shiftKey ? -1 : 1);
       }
-      if (e.altKey && e.shiftKey && e.key === "ArrowRight") {
+      if (
+        !inTextField &&
+        e.altKey &&
+        e.shiftKey &&
+        e.key === "ArrowRight"
+      ) {
         e.preventDefault();
         this.switchToNext(1);
       }
-      if (e.altKey && e.shiftKey && e.key === "ArrowLeft") {
+      if (!inTextField && e.altKey && e.shiftKey && e.key === "ArrowLeft") {
         e.preventDefault();
         this.switchToNext(-1);
       }
       if (
+        !inTextField &&
         e.altKey &&
         e.shiftKey &&
         e.key === "ArrowDown" &&
@@ -17217,6 +17391,7 @@ class TerminalManager {
         return;
       }
       if (
+        !inTextField &&
         e.altKey &&
         e.shiftKey &&
         e.key === "ArrowUp" &&
@@ -17260,10 +17435,9 @@ class TerminalManager {
         helpShortcut
           ? helpShortcut(e, {
               inTerminal,
-              editable: isEditableTarget(e.target),
+              editable: inTextField,
             })
-          : !inTerminal &&
-            (e.key === "F1" || (e.key === "?" && !isEditableTarget(e.target)))
+          : !inTerminal && (e.key === "F1" || (e.key === "?" && !inTextField))
       ) {
         e.preventDefault();
         this.openHelp();
@@ -20114,7 +20288,7 @@ class TerminalManager {
 
       if (tile.detachButton) {
         const label = terminal?.cwd
-          ? `Move ${this.formatCwdLabel(terminal.cwd)} pane to a new tab`
+          ? `Move ${this.sessionDisplayName(terminal)} pane to a new tab`
           : "Move pane to a new tab";
         tile.detachButton.title = label;
         tile.detachButton.setAttribute("aria-label", label);
@@ -20394,7 +20568,7 @@ class TerminalManager {
   async closeTerminal(id) {
     const t = this.terminals.get(id);
     if (!t) return;
-    const terminalLabel = this.formatCwdLabel(t.cwd || "Terminal");
+    const terminalLabel = this.sessionDisplayName(t);
     const closingWorkspaceId = t.workspaceId;
     const wasActive = id === this.activeId;
     // Snapshot what Undo needs before the registry entry goes away. A
@@ -20808,26 +20982,12 @@ class TerminalManager {
     );
   }
 
+  // The terminal's hidden textarea counts: on a phone it is what holds the
+  // keyboard open.
   isEditableElementFocused() {
     const el = document.activeElement;
     if (!el || el === document.body) return false;
-    if (el.isContentEditable) return true;
-    const tag = el.tagName;
-    if (tag === "TEXTAREA" || tag === "SELECT") return true;
-    if (tag !== "INPUT") return false;
-    const type = String(el.type || "text").toLowerCase();
-    return ![
-      "button",
-      "checkbox",
-      "color",
-      "file",
-      "hidden",
-      "image",
-      "radio",
-      "range",
-      "reset",
-      "submit",
-    ].includes(type);
+    return isTextEntryElement(el);
   }
 
   isTerminalInputFocused() {
@@ -20892,6 +21052,14 @@ class TerminalManager {
         storage,
         legacyStorage,
         intro: window.FeatureGuide?.PANEL_INTROS?.compose || "",
+        // Photos upload like a desktop image paste (web/image-upload.js);
+        // one that fails is announced through the toast service.
+        imageUpload: window.ImageUpload || null,
+        // Only the sheet shrinks: a pasted screenshot stays as it is.
+        prepareImage: window.ImageShrink
+          ? (file) => window.ImageShrink.prepareImageForUpload(file)
+          : null,
+        notify: (notice) => this.notify(notice),
         onSend: (plan) => this.sendComposedText(this.composeTargetId, plan),
         onClose: ({ restoreFocus }) => {
           // On a phone the sheet slides away, inert from now on (look
@@ -20911,7 +21079,7 @@ class TerminalManager {
     this.composeTargetId = targetId;
     const composeWasHidden = !this.composeSheet.isOpen;
     this.composeSheet.open({
-      targetLabel: this.formatCwdLabel(target.cwd || "") || "terminal",
+      targetLabel: this.sessionDisplayName(target),
     });
     window.SheetMotion?.sheetEnter(this.composeSheet.root, {
       wasHidden: composeWasHidden,

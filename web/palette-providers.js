@@ -16,6 +16,14 @@ function normalize(value) {
   return String(value || "").toLowerCase();
 }
 
+// Bun tests have no window; the browser loads task-signals.js first.
+function resolveTaskSignals() {
+  if (typeof window !== "undefined" && window.TaskSignals) {
+    return window.TaskSignals;
+  }
+  return require("./task-signals");
+}
+
 // Open-here-able catalog entries, open tabs first (focus), then live attach
 // targets, then ended sessions. Text matches cwd or id, case-insensitive.
 function filterSessions({ sessions, text, isLocallyOpen, planAction }) {
@@ -27,6 +35,7 @@ function filterSessions({ sessions, text, isLocallyOpen, planAction }) {
       if (!needle) return true;
       return (
         normalize(session.name).includes(needle) ||
+        normalize(resolveTaskSignals().sessionAgentTitle(session)).includes(needle) ||
         normalize(session.cwd).includes(needle) ||
         normalize(session.id).includes(needle)
       );
@@ -307,12 +316,6 @@ function splitFilePath(relativePath) {
   return { dir: value.slice(0, slash), base: value.slice(slash + 1) };
 }
 
-function basenameOf(path) {
-  const trimmed = String(path || "").replace(/\/+$/, "");
-  if (!trimmed) return path ? "/" : "";
-  return trimmed.slice(trimmed.lastIndexOf("/") + 1) || trimmed;
-}
-
 // Bun tests have no window; the browser loads terminal-colors.js first.
 function resolveTerminalColors() {
   if (typeof window !== "undefined" && window.TerminalColors) {
@@ -321,12 +324,13 @@ function resolveTerminalColors() {
   return require("./terminal-colors");
 }
 
-// Palette row for an "@" session entry: a human title (session name or cwd
-// basename), the agent/run state and cwd as dim detail, and the row action
-// as the right-hand hint. The raw session id is never shown.
+// Palette row for an "@" session entry: the session's name as its tab and
+// Agents row give it (TaskSignals.sessionDisplayTitle: a given name, the
+// agent's session title, else the cwd basename), the agent/run state and cwd
+// as dim detail, and the row action as the right-hand hint. The raw session
+// id is never shown.
 function describePaletteSession(session, plan = {}) {
-  const title =
-    String(session?.name || "").trim() || basenameOf(session?.cwd) || "Terminal";
+  const title = resolveTaskSignals().sessionDisplayTitle(session);
   const state = [];
   const agentName = String(session?.agentName || "").trim();
   if (agentName) {

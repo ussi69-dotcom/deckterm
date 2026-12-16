@@ -9,7 +9,7 @@ SHA-256 hash, source path or URL, version, license, and any documented transform
 
 | Asset                        | Version | Source                                                                                                     | License                                        |
 | ---------------------------- | ------- | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| Lucide UMD                   | 1.41.0  | `node_modules/lucide/dist/umd/lucide.min.js`, with its development-only `sourceMappingURL` trailer removed | ISC, plus MIT for listed Feather-derived icons |
+| Lucide UMD, icon subset      | 1.41.0  | `node_modules/lucide/dist/umd/lucide.js`, cut down to the icons the page uses (below)                      | ISC, plus MIT for listed Feather-derived icons |
 | diff2html JavaScript and CSS | 3.4.56  | `node_modules/diff2html/bundles/`                                                                          | MIT                                            |
 | JetBrains Mono 400           | 5.0.0   | `node_modules/@fontsource/jetbrains-mono/400.css` and its referenced font files                            | SIL OFL 1.1                                    |
 | Symbols Nerd Font Mono       | v3.4.0  | Nerd Fonts commit `fa7b859994228a9c8759f99c55a8d31ee92a1b5e`                                               | MIT                                            |
@@ -23,10 +23,16 @@ SymbolsNerdFontMono-Regular-v3.4.0.ttf  f0f624d9b474bea1662cf7e862d44aebe1ae1f6c
 licenses/nerd-fonts-v3.4.0-LICENSE       84a7a98c82140fb12c37fe42b93805baa16024cb3e5acc599b7ffe612c55d847
 ```
 
-Lucide 1.41.0 references a source map that is not shipped with the selected asset.
-`scripts/build-assets.ts` removes only that trailing `sourceMappingURL` line and records
-`Remove development-only sourceMappingURL trailer` in the manifest source metadata. It does
-not otherwise transform the asset.
+The page uses a few dozen of Lucide's icons, so it does not load the whole set (429 KB).
+`scripts/build-assets.ts` writes `lucide-1.41.0-subset-<hash>.js`: Lucide's own UMD wrapper and
+runtime code (`createElement`, `createIcons`) and, unchanged, only the icon definitions named in
+`LUCIDE_ICONS` in `scripts/lucide-subset.ts`. The name carries a hash of the content, because
+`/assets/` files with a version in the name are served as immutable: a changed icon list is a new
+file, the build removes the old one and points `web/index.html` at the new one. The manifest
+records the transform. `scripts/build-assets.test.ts` reads the page's code under `web/` and
+fails when the code asks for an icon that is not in the list, when the list holds an icon nothing
+asks for, or when an icon draws anything other than what the full set draws. To add an icon, use
+it in `web/`, add its name to `LUCIDE_ICONS` and run `bun run assets:build`.
 
 Run `bun run assets:build` after intentionally changing a pinned asset dependency.
 Run `bun run assets:check` in CI or before review. The check compares the

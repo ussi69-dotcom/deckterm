@@ -230,15 +230,83 @@ function normalizeProgress(progress) {
   };
 }
 
-function sessionDisplayTitle(session) {
+// The title an agent set for its session (OSC 0/2), as the server sends it
+// with the session list: already cleaned there, and only for a session in
+// which DeckTerm knows an agent runs. Program-controlled text: shown as text,
+// never acted on. "" when there is none.
+function sessionAgentTitle(session) {
+  if (!session?.agentName) return "";
+  const title = session.agentTitle;
+  return typeof title === "string" ? title.trim() : "";
+}
+
+// The one rule that names a session wherever the page names it (tabs,
+// Agents and Sessions rows, the palette, in-page notices): the name a person
+// gave, then the agent's own session title (audit 2026-12-11, H3: two agents
+// in one folder otherwise read the same), then the folder's last segment.
+// `source` says which ("name", "title" or "folder"). A prompt that asks the
+// person to allow something a program wants uses sessionPermissionTitle.
+function describeSessionTitle(session) {
   const name = String(session?.name || "").trim();
-  if (name) return name;
+  if (name) return { title: name, source: "name" };
+  const title = sessionAgentTitle(session);
+  if (title) return { title, source: "title" };
+  return { title: sessionFolderTitle(session), source: "folder" };
+}
+
+// The folder's last segment ("Terminal" without a folder, "/" for the root).
+function sessionFolderTitle(session) {
   const cwd = String(session?.cwd || "").trim();
   if (!cwd) return "Terminal";
   const trimmed = cwd.replace(/\/+$/, "");
   if (!trimmed) return "/";
   const parts = trimmed.split("/");
   return parts[parts.length - 1] || trimmed;
+}
+
+// A session's name in a prompt that asks the person to allow something a
+// program in that session wants (today: a program's copy to the clipboard,
+// web/terminal-clipboard.js). The name a person gave, else the folder; never
+// the title the program printed, because the program chose that text and
+// could word it as a request of its own ("allow DeckTerm to read ~/.ssh?").
+// System notifications follow the same idea and keep the folder.
+function sessionPermissionTitle(session) {
+  return (
+    cleanPermissionLabel(session?.name) ||
+    cleanPermissionLabel(sessionFolderTitle(session)) ||
+    "Terminal"
+  );
+}
+
+// The folder's name is chosen by whatever made the folder, and a program in
+// the terminal can make and enter one named with a line break, a direction
+// override or an invisible character, so the prompt could read as two lines
+// or show its words in another order (review of the night's work, finding
+// 4). The same rule the server applies to an agent's title
+// (backend/agent-title.ts): control characters and line breaks become one
+// space, invisible formatting characters (direction overrides and isolates,
+// zero-width characters, the byte-order mark) and every other character
+// Unicode lets a renderer draw as nothing go, spaces are folded, and a long
+// name ends with an ellipsis. The cap is the one the copy prompt draws
+// (web/terminal-clipboard.js), so that prompt never cuts the name again.
+const PERMISSION_LABEL_SPACE_RE = /[\p{Cc}\u2028\u2029]/gu;
+const PERMISSION_LABEL_INVISIBLE_RE =
+  /[\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}]/gu;
+const PERMISSION_LABEL_MAX_CHARS = 40;
+
+function cleanPermissionLabel(value) {
+  const text = String(value ?? "")
+    .replace(PERMISSION_LABEL_SPACE_RE, " ")
+    .replace(PERMISSION_LABEL_INVISIBLE_RE, "")
+    .replace(/\s+/gu, " ")
+    .trim();
+  const chars = Array.from(text);
+  if (chars.length <= PERMISSION_LABEL_MAX_CHARS) return text;
+  return chars.slice(0, PERMISSION_LABEL_MAX_CHARS - 1).join("").trimEnd() + "…";
+}
+
+function sessionDisplayTitle(session) {
+  return describeSessionTitle(session).title;
 }
 
 function formatActivityAge(ageMs) {
@@ -400,6 +468,9 @@ const TaskSignals = {
   pruneSeenMap,
   normalizeProgress,
   sessionDisplayTitle,
+  sessionAgentTitle,
+  describeSessionTitle,
+  sessionPermissionTitle,
   formatActivityAge,
   sessionActivityAt,
   orderSessionsForPanel,
@@ -434,6 +505,9 @@ if (typeof exports !== "undefined") {
   exports.pruneSeenMap = pruneSeenMap;
   exports.normalizeProgress = normalizeProgress;
   exports.sessionDisplayTitle = sessionDisplayTitle;
+  exports.sessionAgentTitle = sessionAgentTitle;
+  exports.describeSessionTitle = describeSessionTitle;
+  exports.sessionPermissionTitle = sessionPermissionTitle;
   exports.formatActivityAge = formatActivityAge;
   exports.sessionActivityAt = sessionActivityAt;
   exports.orderSessionsForPanel = orderSessionsForPanel;

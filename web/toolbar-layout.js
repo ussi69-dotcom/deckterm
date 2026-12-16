@@ -60,22 +60,56 @@
     return total;
   }
 
-  // The brand mark in the desktop toolbar is decoration. It keeps its place
-  // while the tab strip has its reserve, and gives its room to the tabs only
-  // when the strip is still short of that reserve at the chosen density tier
-  // (every other elastic group has shrunk by then). Widths are measured with
-  // the mark shown. Without this a fifth tab wrapped at 1400px.
-  function shouldToolbarBrandGiveWay({
+  // The brand group of the desktop toolbar: the mark (decoration) and the
+  // instance name (DECKTERM_INSTANCE_NAME, information). Both keep their
+  // place while the tab strip has its reserve at the chosen density tier
+  // (every other elastic group has shrunk by then). When the strip is short,
+  // they give way in this order, each step only if the ones before did not
+  // free enough room:
+  //   1. the mark hides;
+  //   2. the name shrinks to its compact width (ellipsis; the full name stays
+  //      in its tooltip and the tab title);
+  //   3. the name hides, but only when that keeps the tabs in one row (the
+  //      wrap threshold, SINGLE_ROW_MIN_TAB_WIDTH a tab). When they wrap
+  //      anyway, hiding the name would only widen them a little, and the
+  //      name is worth more: it stays, as small as it gets.
+  // Every width is measured with both shown in full and includes the toolbar
+  // gap the element takes, so the plan depends only on the room and never
+  // flips back and forth at a boundary. Without a name labelWidth is 0 and
+  // the mark keeps its old rule (without it a fifth tab wrapped at 1400px).
+  // Returns { brand: "shown" | "hidden", label: "full" | "compact" | "hidden" }.
+  function planToolbarBrand({
     tabsWidth,
     reserveWidth,
-    brandWidth,
+    brandWidth = 0,
+    labelWidth = 0,
+    labelCompactWidth = 0,
+    tabCount = 0,
   } = {}) {
-    const brand = Number(brandWidth);
+    const keep = { brand: "shown", label: "full" };
     const tabs = Number(tabsWidth);
     const reserve = Number(reserveWidth);
-    if (!Number.isFinite(brand) || brand <= 0) return false;
-    if (!Number.isFinite(tabs) || !Number.isFinite(reserve)) return false;
-    return tabs < reserve;
+    if (!Number.isFinite(tabs) || !Number.isFinite(reserve)) return keep;
+    const short = reserve - tabs;
+    if (short <= 0) return keep;
+    const width = (value) => {
+      const number = Number(value);
+      return Number.isFinite(number) && number > 0 ? number : 0;
+    };
+    const brand = width(brandWidth);
+    const label = width(labelWidth);
+    const compact = Math.min(width(labelCompactWidth), label);
+    const brandState = brand > 0 ? "hidden" : "shown";
+    if (short <= brand || label === 0) return { brand: brandState, label: "full" };
+    const saving = compact > 0 && compact < label ? label - compact : 0;
+    const smallest = saving > 0 ? "compact" : "full";
+    if (short <= brand + saving) return { brand: brandState, label: smallest };
+    const count = Math.max(0, Math.trunc(Number(tabCount) || 0));
+    const oneRow = count
+      ? widthForColumns(count, SINGLE_ROW_MIN_TAB_WIDTH)
+      : Infinity;
+    const savesRow = tabs + brand + saving < oneRow && tabs + brand + label >= oneRow;
+    return { brand: brandState, label: savesRow ? "hidden" : smallest };
   }
 
   const STATUS_LABELS = {
@@ -164,7 +198,7 @@
     TOOLBAR_DENSITY_TIERS,
     getDesktopTabReserveWidth,
     sumTierWidths,
-    shouldToolbarBrandGiveWay,
+    planToolbarBrand,
     getToolbarStatusIndicator,
     TAB_ORDER_STORAGE_KEY,
     normalizeTabOrder,

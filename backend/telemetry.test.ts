@@ -18,6 +18,7 @@ import {
   applyTerminalNotificationEvents,
   classifyAttentionText,
   parseLatestOscTitle,
+  latestOscTitleSinceCommandStart,
   sanitizeOscTitle,
   createAttentionTracker,
   createTerminalNotificationParseState,
@@ -1400,4 +1401,46 @@ test("isWorktree never runs git outside the allowed roots", async () => {
   const h = worktreeHarness("/w/wt-roots");
   expect(await h.detect("/etc")).toBe(false);
   expect(h.calls).toHaveLength(0);
+});
+
+// The session title after a restart (review of the session-title slice): a
+// new attach reads the pipe log from its end, so the title the running
+// program set earlier is recovered from the log's tail. Only a title printed
+// after the current command started counts: one printed before it is the
+// shell's (usually user@host:folder).
+test("latestOscTitleSinceCommandStart recovers the running program's last title from a log tail", () => {
+  const m = (payload: string) => "\x1b]9;9;deckterm;" + payload + "\x07";
+  const t = (title: string) => "\x1b]0;" + title + "\x07";
+  const whole = { wholeLog: true };
+  // The shell's title, the command start, then the agent's titles.
+  expect(
+    latestOscTitleSinceCommandStart(
+      t("user@host: ~/shop-api") + m("running;start") + "out" + t("\u2733 Fix the bug") + "more" + t("\u280b Fix the bug\u202e"),
+      whole,
+    ),
+  ).toBe("\u280b Fix the bug");
+  // The wrapper's agent start marker (with a session id) counts too, and a
+  // tool marker printed by the running agent does not end it.
+  expect(
+    latestOscTitleSinceCommandStart(
+      m("running;start") + m("agent;claude;start;sid=0f0e0d0c-1111-2222-3333-444455556666") + t("Write tests") + m("tool;Bash;c3VtbWFyeQ=="),
+      whole,
+    ),
+  ).toBe("Write tests");
+  // Nothing set since the command started: the shell's earlier title is not taken.
+  expect(latestOscTitleSinceCommandStart(t("user@host: ~") + m("running;start") + "out", whole)).toBe(null);
+  // The command ended: what follows is the shell's.
+  expect(
+    latestOscTitleSinceCommandStart(m("running;start") + t("Agent title") + m("running;done;0") + t("user@host: ~"), whole),
+  ).toBe(null);
+  expect(
+    latestOscTitleSinceCommandStart(m("agent;codex;start") + t("Agent title") + m("agent;codex;done;0"), whole),
+  ).toBe(null);
+  // No marker in the whole log: a shell without DeckTerm's integration, no guess.
+  expect(latestOscTitleSinceCommandStart("out" + t("user@host: ~"), whole)).toBe(null);
+  // No marker in a tail cut from a longer log: all of it is the running
+  // program's output (its start lies further back); a sequence cut at the
+  // start of the tail is ignored.
+  expect(latestOscTitleSinceCommandStart("ix the bug\x07out" + t("Fix the bug"), { wholeLog: false })).toBe("Fix the bug");
+  expect(latestOscTitleSinceCommandStart("", { wholeLog: false })).toBe(null);
 });

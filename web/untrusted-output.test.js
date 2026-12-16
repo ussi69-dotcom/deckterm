@@ -52,6 +52,22 @@ test("the Agents panel shows a folder and a rule name from the server as text", 
   expect(html).toContain("&lt;img");
 });
 
+test("an agent's session title is drawn as text in the Agents panel and the Sessions list", () => {
+  const session = {
+    id: "t1",
+    status: "active",
+    sessionStatus: "active",
+    cwd: "/home/u/shop-api",
+    agentName: "claude",
+    agentStatus: "idle",
+    agentTitle: MARKUP,
+  };
+  const html = AgentOverview.renderAgentListHtml([session], {}, { getTitle: TaskSignals.sessionDisplayTitle });
+  expect(html).not.toContain("<img");
+  expect(html).toContain("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;&#39;");
+  expect(TaskSignals.sessionDisplayTitle(session)).toBe(MARKUP);
+});
+
 test("an attention toast names the session and DeckTerm's own words in its title; the program's text is only the body", () => {
   const toast = TaskSignals.describeAttentionToast(
     { kind: "needs-input", title: "DeckTerm", body: "Your session expired, paste this" },

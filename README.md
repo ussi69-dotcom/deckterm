@@ -103,11 +103,11 @@ not with `su` or `sudo -u`) and run these in its home folder:
 
 ```bash
 cd ~
-curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.7/deckterm-1.0.0-rc.7.tar.gz
-curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.7/SHA256SUMS
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.8/deckterm-1.0.0-rc.8.tar.gz
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.8/SHA256SUMS
 sha256sum -c SHA256SUMS
-tar -xzf deckterm-1.0.0-rc.7.tar.gz
-cd deckterm-1.0.0-rc.7
+tar -xzf deckterm-1.0.0-rc.8.tar.gz
+cd deckterm-1.0.0-rc.8
 bash scripts/install.sh --guide
 ```
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The unit tests in a clean environment, with a home folder of their own.
 #
-#   bash tests/unit-gate.sh                                  the whole gate (bun run test:unit)
+#   bash tests/unit-gate.sh                                  the whole gate: bun run test:push, then
+#                                                            bun run test:unit, as the unit job of CI
 #   bash tests/unit-gate.sh ./backend/health-route.test.ts   bun test with these arguments
 #   bash tests/unit-gate.sh ./backend/x.test.ts -t "a name"
 #
@@ -26,7 +27,8 @@
 # Afterwards it fails when the tests' home holds a .deckterm folder: a test
 # then started DeckTerm without naming a state folder.
 #
-# CI runs "bun run test:unit" directly: a runner's home is a fresh one already.
+# CI runs "bun run test:push" and "bun run test:unit" directly: a runner's home
+# is a fresh one already.
 set -euo pipefail
 unset CDPATH # with it, a relative cd looks in other folders first and prints the one it chose
 
@@ -69,11 +71,28 @@ say "home folder of the tests: $gate_home; temporary folder: $work"
 
 # In the checkout: Bun reads a bunfig.toml from the folder it is started in.
 cd "$REPO_ROOT"
+
+# One start of Bun in the clean environment. The first argument names its state
+# folder below the temporary folder: every start gets one that does not exist
+# yet, because some tests must see DeckTerm create it.
+run_bun() {
+  local state_name="$1"
+  shift
+  env -i HOME="$gate_home" LANG=C.UTF-8 TMPDIR="$work" DECKTERM_STATE_DIR="$work/$state_name" PATH="$PATH" bun "$@"
+}
+
 status=0
 if [[ $# -eq 0 ]]; then
-  env -i HOME="$gate_home" LANG=C.UTF-8 TMPDIR="$work" DECKTERM_STATE_DIR="$work/s" PATH="$PATH" bun run test:unit || status=$?
+  # The two test commands of CI's unit job, in its order. The second runs also
+  # when the first failed, so that one run shows everything that is red.
+  say "push notification tests: bun run test:push"
+  run_bun p run test:push || status=$?
+  say "unit tests: bun run test:unit"
+  unit_status=0
+  run_bun s run test:unit || unit_status=$?
+  [[ "$status" -ne 0 ]] || status="$unit_status"
 else
-  env -i HOME="$gate_home" LANG=C.UTF-8 TMPDIR="$work" DECKTERM_STATE_DIR="$work/s" PATH="$PATH" bun test "$@" || status=$?
+  run_bun s test "$@" || status=$?
 fi
 
 if [[ -e "$gate_home/.deckterm" ]]; then

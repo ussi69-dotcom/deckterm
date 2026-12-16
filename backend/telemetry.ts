@@ -1500,3 +1500,38 @@ export function parseLatestOscTitle(
     state: { carry },
   };
 }
+
+// DeckTerm's own command and agent markers. A start opens what the running
+// program prints; a done (or the shell's next prompt) closes it.
+const COMMAND_MARKER_RE =
+  /\x1b\]9;9;deckterm;(running;start|running;done[^\x07\x1b]*|agent;[a-z]+;(?:start|done)[^\x07\x1b]*)(?:\x07|\x1b\\)/g;
+
+/**
+ * The window title the program running now set, read back from the tail of
+ * a pane's log (a new attach reads the log from its end, so a title set
+ * before a restart is not seen again). Only a title printed after the
+ * current command started counts: one printed before it is the shell's
+ * (usually user@host:folder). After a command end, nothing counts. A tail
+ * without any marker counts only when it was cut from a longer log
+ * (`wholeLog: false`): then all of it is the running program's output, whose
+ * start lies further back; a whole log without markers is a shell without
+ * DeckTerm's integration, and nothing is guessed. Sanitized like any title;
+ * null when there is none.
+ */
+export function latestOscTitleSinceCommandStart(
+  tail: string,
+  { wholeLog }: { wholeLog: boolean },
+): string | null {
+  const input = String(tail || "");
+  let lastMarker: string | null = null;
+  let lastEnd = 0;
+  for (const match of input.matchAll(COMMAND_MARKER_RE)) {
+    lastMarker = match[1] ?? "";
+    lastEnd = (match.index ?? 0) + match[0].length;
+  }
+  if (lastMarker === null) {
+    return wholeLog ? null : parseLatestOscTitle(input).title;
+  }
+  if (!/^(?:running;start|agent;[a-z]+;start)/.test(lastMarker)) return null;
+  return parseLatestOscTitle(input.slice(lastEnd)).title;
+}

@@ -57,7 +57,7 @@ describe("staticCachePolicyForPath", () => {
   });
 
   test("versioned files under /assets/ are immutable", () => {
-    expect(staticCachePolicyForPath("/assets/lucide-1.41.0.min.js")).toBe(
+    expect(staticCachePolicyForPath("/assets/lucide-1.41.0-subset-0123456789ab.js")).toBe(
       "immutable",
     );
     expect(staticCachePolicyForPath("/assets/diff2html-3.4.56.min.css")).toBe(

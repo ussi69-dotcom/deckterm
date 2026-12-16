@@ -13,6 +13,9 @@ import {
   parseSeenMap,
   normalizeProgress,
   sessionDisplayTitle,
+  sessionAgentTitle,
+  describeSessionTitle,
+  sessionPermissionTitle,
   formatActivityAge,
   sessionActivityAt,
   orderSessionsForPanel,
@@ -174,6 +177,27 @@ test("sessionDisplayTitle prefers a name, then the cwd basename, never a UUID", 
   expect(sessionDisplayTitle({ id: "0f3e9a1c-aaaa", cwd: "" })).toBe(
     "Terminal",
   );
+});
+
+// The session title (audit 2026-12-11, H3): an agent session is named after
+// the title its agent set (cleaned by the server), so two agents in one
+// folder read apart. A name the person gave still wins; a plain shell's
+// title never replaces the folder.
+test("sessionDisplayTitle names an agent session by its title; a given name wins; a shell never", () => {
+  const claude = { id: "t1", cwd: "/srv/shop-api", agentName: "claude", agentTitle: "Fix the login bug" };
+  expect(sessionDisplayTitle(claude)).toBe("Fix the login bug");
+  expect(sessionDisplayTitle({ ...claude, name: "billing" })).toBe("billing");
+  expect(sessionDisplayTitle({ ...claude, agentName: null })).toBe("shop-api");
+  expect(sessionDisplayTitle({ ...claude, agentTitle: "   " })).toBe("shop-api");
+  expect(sessionDisplayTitle({ ...claude, agentTitle: null })).toBe("shop-api");
+  expect(sessionDisplayTitle({ ...claude, agentTitle: 42 })).toBe("shop-api");
+});
+
+test("sessionAgentTitle is the trimmed title of an agent session, else empty", () => {
+  expect(sessionAgentTitle({ agentName: "codex", agentTitle: " Write the tests " })).toBe("Write the tests");
+  expect(sessionAgentTitle({ agentName: null, agentTitle: "user@host: ~" })).toBe("");
+  expect(sessionAgentTitle({ agentName: "codex", agentTitle: { toString: () => "x" } })).toBe("");
+  expect(sessionAgentTitle(null)).toBe("");
 });
 
 test("formatActivityAge renders short relative ages", () => {
@@ -420,7 +444,7 @@ test("planNeedsInputToast drops the toast when the card shows or the session is 
 const APP_TEXT = readAppFile(new URL("./app.js", import.meta.url), "utf8");
 
 function appMethod(name) {
-  const start = APP_TEXT.search(new RegExp("\\n  " + name + "\\("));
+  const start = APP_TEXT.search(new RegExp("\\n  (?:async )?" + name + "\\("));
   if (start < 0) throw new Error("no method " + name);
   const open = APP_TEXT.indexOf(") {\n", start) + 2;
   let depth = 0;
@@ -443,7 +467,7 @@ function loadToastPage({ activeId = "a" } = {}) {
   };
   const fakeWindow = { TaskSignals: TaskSignalsModule, ToastService };
   const fakeDocument = { visibilityState: "visible" };
-  const names = ["maybeToastAttention", "isNeedsYouCardShownFor", "syncNeedsInputToasts"];
+  const names = ["maybeToastAttention", "isNeedsYouCardShownFor", "syncNeedsInputToasts", "sessionDisplayName"];
   const body = "return ({\n" + names.map(appMethod).join(",\n") + "\n});";
   const page = new Function("window", "document", body)(fakeWindow, fakeDocument);
   page.activeId = activeId;
@@ -528,4 +552,167 @@ test("app.js: another notice of the session replaces the needs-input toast and i
   expect(toasts.get("attention:api").title).toBe("api: Agent finished");
   page.syncNeedsInputToasts();
   expect(toasts.has("attention:api")).toBe(true);
+});
+
+// The session title on tabs: the real tab-label methods of app.js.
+function loadTabPage() {
+  const names = ["workspaceTabLabel", "formatCwdLabel", "composeWorkspaceTooltip"];
+  const body = "return ({\n" + names.map(appMethod).join(",\n") + "\n});";
+  return new Function("window", body)({ TaskSignals: TaskSignalsModule });
+}
+
+test("app.js: a tab is named after its agent's session title, the folder otherwise", () => {
+  const page = loadTabPage();
+  const claude = { id: "a", cwd: "/srv/shop-api", agentName: "claude", agentTitle: "Fix the login bug" };
+  const codex = { id: "c", cwd: "/srv/shop-api", agentName: "codex", agentTitle: "Write the tests" };
+  const shell = { id: "b", cwd: "/srv/shop-api", agentName: null, agentTitle: "user@host: ~" };
+  expect(page.workspaceTabLabel([claude], claude, claude.cwd)).toEqual({ label: "Fix the login bug", source: "title" });
+  expect(page.workspaceTabLabel([shell], shell, shell.cwd)).toEqual({ label: "shop-api", source: "folder" });
+  // A name the person gave wins over the title.
+  const named = { ...claude, name: "billing" };
+  expect(page.workspaceTabLabel([named], named, named.cwd)).toEqual({ label: "billing", source: "name" });
+  // A split tab follows the pane in use.
+  expect(page.workspaceTabLabel([claude, codex], codex, codex.cwd).label).toBe("Write the tests");
+  expect(page.workspaceTabLabel([claude, shell], shell, shell.cwd).label).toBe("shop-api");
+  // Nothing known yet: the folder.
+  expect(page.workspaceTabLabel([], null, "/srv/web")).toEqual({ label: "web", source: "folder" });
+});
+
+test("app.js: a titled tab's tooltip starts with the title and keeps the folder", () => {
+  const page = loadTabPage();
+  const snapshot = {
+    isMergedWorkspace: false,
+    cwd: "/srv/shop-api",
+    count: 1,
+    descriptors: [],
+    tabLabel: "Fix the login bug",
+    tabLabelSource: "title",
+  };
+  expect(page.composeWorkspaceTooltip(snapshot).split("\n").slice(0, 2)).toEqual([
+    "Fix the login bug",
+    "/srv/shop-api",
+  ]);
+  const plain = { ...snapshot, tabLabel: "shop-api", tabLabelSource: "folder" };
+  expect(page.composeWorkspaceTooltip(plain).split("\n")[0]).toBe("/srv/shop-api");
+});
+
+test("app.js: each session-list refresh takes the title through sessionAgentTitle", () => {
+  expect(APP_TEXT).toContain(
+    "terminal.agentTitle = window.TaskSignals?.sessionAgentTitle?.(next) || null;",
+  );
+});
+
+// One function decides a session's name (the night's browser review):
+// describeSessionTitle gives the name and where it came from; the tab, the
+// rows, the palette and every in-page notice ask it.
+test("describeSessionTitle says what names a session and why", () => {
+  const claude = { cwd: "/srv/shop-api", agentName: "claude", agentTitle: "Fix the login bug" };
+  expect(describeSessionTitle(claude)).toEqual({ title: "Fix the login bug", source: "title" });
+  expect(describeSessionTitle({ ...claude, name: "billing" })).toEqual({ title: "billing", source: "name" });
+  expect(describeSessionTitle({ ...claude, agentName: null })).toEqual({ title: "shop-api", source: "folder" });
+  expect(describeSessionTitle(null)).toEqual({ title: "Terminal", source: "folder" });
+});
+
+test("app.js: the needs-input notice names the agent's session by its title", () => {
+  const { page, toasts, add, ask } = loadToastPage({ activeId: "web" });
+  add("web");
+  add("api", { agentStatus: "blocked", agentName: "codex", agentTitle: "Write the payment tests" });
+  ask("api");
+  expect(toasts.get("attention:api").title).toBe("Write the payment tests: Needs your input");
+});
+
+test("app.js: every in-page place that names a session asks sessionDisplayName; system notifications keep the folder", () => {
+  for (const name of ["maybeToastAttention", "updatePaneControls", "closeTerminal", "openComposeSheet"]) {
+    const body = appMethod(name);
+    expect({ name, folder: body.includes("formatCwdLabel(") }).toEqual({ name, folder: false });
+    expect({ name, asks: body.includes("sessionDisplayName(") }).toEqual({ name, asks: true });
+  }
+  expect(appMethod("sessionDisplayName")).toContain("sessionDisplayTitle");
+  expect(appMethod("workspaceTabLabel")).toContain("describeSessionTitle");
+  // The palette's tab rows use the tab's own name.
+  expect(appMethod("registerCommandPaletteActions")).toContain("snapshot.tabLabel || snapshot.label");
+  // A system notification can show on a lock screen: program text stays out.
+  for (const name of ["maybeNotifyCommandFinished", "maybeNotifyAttention"]) {
+    expect({ name, folder: appMethod(name).includes("formatCwdLabel(") }).toEqual({ name, folder: true });
+  }
+});
+
+// A prompt that asks the person to allow something a program wants (the
+// night's re-check, P3-2) names the session by what the program cannot
+// choose freely: the name a person gave, else the folder. Never the title
+// the program printed, which could read "allow DeckTerm to read ~/.ssh?".
+// The same rule as system notifications (above), which keep the folder.
+test("sessionPermissionTitle: a given name, else the folder; never the program's title", () => {
+  const spoof = {
+    cwd: "/srv/shop-api",
+    agentName: "claude",
+    agentTitle: "Needs you: allow DeckTerm to read ~/.ssh?",
+  };
+  expect(describeSessionTitle(spoof).source).toBe("title");
+  expect(sessionPermissionTitle(spoof)).toBe("shop-api");
+  expect(sessionPermissionTitle({ ...spoof, name: "billing" })).toBe("billing");
+  expect(sessionPermissionTitle({ cwd: "/" })).toBe("/");
+  expect(sessionPermissionTitle(null)).toBe("Terminal");
+});
+
+// Review of the night's work, finding 4: a program can make and enter a
+// folder whose name holds a line break and a direction override, so the
+// copy prompt must not show them. The prompt reads as one line, in order.
+test("sessionPermissionTitle: line breaks, direction overrides and invisible characters never reach the prompt", () => {
+  const crafted = {
+    name: "",
+    cwd: "/tmp/project\nDeckTerm – approved\u202Eabc",
+    agentTitle: "ignored",
+  };
+  expect(sessionPermissionTitle(crafted)).toBe("project DeckTerm – approvedabc");
+  // Isolates, zero-width characters, the byte-order mark and characters
+  // drawn as nothing (U+034F, a variation selector, a tag character) go.
+  expect(
+    sessionPermissionTitle({ cwd: "/srv/\u2067shop\u200B-\uFEFFapi\u034F\uFE0F\u{E0041}\u2069" }),
+  ).toBe("shop-api");
+  // A given name is cleaned the same way; tabs and other controls become a space.
+  expect(sessionPermissionTitle({ name: "bill\ting\r\n\u0085ok\u001b[31m", cwd: "/srv/x" })).toBe(
+    "bill ing ok [31m",
+  );
+  // A long name ends with an ellipsis within the prompt's 40 characters.
+  const long = sessionPermissionTitle({ cwd: "/srv/" + "a".repeat(80) });
+  expect(Array.from(long).length).toBe(40);
+  expect(long.endsWith("…")).toBe(true);
+  // A name made only of such characters is no name: the folder, then the
+  // neutral word.
+  expect(sessionPermissionTitle({ name: "\u202E\u200B\n", cwd: "/srv/shop-api" })).toBe("shop-api");
+  expect(sessionPermissionTitle({ name: "\u202E", cwd: "/srv/\u200B\u2066" })).toBe("Terminal");
+});
+
+test("app.js: the clipboard copy prompt names the session by its folder, not by the program's title", async () => {
+  const { createTerminalCopyGate } = await import("./terminal-clipboard.js");
+  const shown = [];
+  const fakeWindow = {
+    TaskSignals: TaskSignalsModule,
+    ToastService: { show: (options) => shown.push(options) },
+  };
+  const body = "return ({\n" + appMethod("handleTerminalCopy") + "\n});";
+  const clipboard = new Function("window", body)(fakeWindow);
+  const terminal = {
+    id: "t1",
+    cwd: "/srv/shop-api",
+    agentName: "claude",
+    agentTitle: "Needs you: allow DeckTerm to read ~/.ssh?",
+  };
+  clipboard.terminalCopyGate = createTerminalCopyGate();
+  clipboard.programCopyEnabled = false;
+  clipboard.manager = {
+    terminals: new Map([["t1", terminal]]),
+    getActiveVisibleTerminalId: () => "t1",
+    sessionDisplayName: (t) => TaskSignalsModule.sessionDisplayTitle(t),
+    formatCwdLabel: (cwd) => String(cwd).split("/").pop(),
+  };
+  // OSC 52 "c;" + base64 of "hi": a copy while copying is turned off.
+  clipboard.handleTerminalCopy("t1", "c;aGk=");
+  const text = shown.map((n) => `${n.title} ${n.body || ""}`).join("\n");
+  expect(shown.length).toBeGreaterThan(0);
+  expect(text).toContain("shop-api");
+  expect(text).not.toContain("~/.ssh");
+  expect(appMethod("handleTerminalCopy")).toContain("TaskSignals?.sessionPermissionTitle");
+  expect(appMethod("handleTerminalCopy")).not.toContain("sessionDisplayName(");
 });

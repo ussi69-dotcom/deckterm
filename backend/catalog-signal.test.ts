@@ -148,6 +148,62 @@ test("plain output sends no signal", async () => {
   expect(socket.frames).toEqual([]);
 });
 
+test("a plain shell's window title sends no signal", async () => {
+  await settleAndClear();
+  socket.ws.send(
+    JSON.stringify({
+      type: "input",
+      data: "printf '\\033]0;user@host: ~/project\\a'\r",
+    }),
+  );
+  await sleep(1_500);
+  expect(socket.frames).toEqual([]);
+});
+
+// The session title (audit 2026-12-11, H3): an agent's window title rides on
+// the session list, so a new title wakes the pages, but at most once per
+// AGENT_TITLE_SIGNAL_INTERVAL_MS (5 s) per session, and the glyph agents
+// animate in front of it is no change at all.
+const startMarker = "printf '\\033]9;9;deckterm;agent;claude;start\\a'";
+const doneMarker = "printf '\\033]9;9;deckterm;agent;claude;done;0\\a'";
+const typeLine = (line: string) =>
+  socket.ws.send(JSON.stringify({ type: "input", data: line + "\r" }));
+
+test("an agent's new session title sends the signal", async () => {
+  typeLine(startMarker);
+  // Past the agent's start (its status grace is 3 s) and its own signals.
+  await sleep(4_000);
+  await settleAndClear();
+  typeLine("printf '\\033]0;\u2733 Fix the login bug\\a'");
+  expect(await waitForFrame(socket.frames)).toBe(true);
+}, 15_000);
+
+test("the glyph an agent animates in front of its title sends no signal", async () => {
+  // Past the title signal's interval, so a change would signal at once.
+  await sleep(5_000);
+  await settleAndClear();
+  typeLine(
+    "for g in \u280b \u2819 \u2839 \u2838 \u2733 \u280b \u2819 \u2839 \u2838 \u2733; do printf '\\033]0;%s Fix the login bug\\a' $g; sleep 0.1; done",
+  );
+  await sleep(2_000);
+  expect(socket.frames).toEqual([]);
+}, 15_000);
+
+test("a title whose words change twenty times a second sends at most two signals in four seconds", async () => {
+  await sleep(5_000);
+  await settleAndClear();
+  typeLine(
+    "for i in $(seq 1 60); do printf '\\033]0;\u280b Step %s of the migration\\a' $i; sleep 0.05; done",
+  );
+  await sleep(4_000);
+  // Without the pacing the per-person half-second window alone would let
+  // about seven through.
+  expect(socket.frames.length).toBeGreaterThanOrEqual(1);
+  expect(socket.frames.length).toBeLessThanOrEqual(2);
+  typeLine(doneMarker);
+  await sleep(500);
+}, 15_000);
+
 test("a session of the same person opening elsewhere sends the signal", async () => {
   await settleAndClear();
   const other = await createTerminal();

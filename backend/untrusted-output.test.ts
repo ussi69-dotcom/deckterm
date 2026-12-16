@@ -251,8 +251,9 @@ test("crafted output of every kind changes only what is shown, as text, within i
   expect(row.recentTools.every((t: any) => t.name === "Bash" && t.summary === "summary")).toBe(true);
   // Ports are numbers in range only.
   expect(row.ports).toEqual([3000]);
-  // No agent was claimed, so nothing acts as one.
+  // No agent was claimed, so nothing acts as one, and its title names nothing.
   expect(row.agentName).toBeNull();
+  expect(row.agentTitle).toBeNull();
   // DeckTerm typed nothing into the terminal in answer to any of it.
   await sleep(500);
   expect(await Bun.file(join(folder, ".typed")).text()).toBe("");
@@ -308,4 +309,46 @@ test("an agent-done marker printed while the agent still runs keeps the one-tap 
   await waitFor(() => existsSync(join(folder, ".played")));
   await waitFor(() => agentRow() === null);
   await api("DELETE", "/api/terminals/" + created.id).catch(() => {});
+}, 30_000);
+
+test("an agent's window title reaches the session list cleaned and as text; a plain shell's title does not", async () => {
+  // Octal UTF-8 for sh's printf: U+202E (right-to-left override), U+200B
+  // (zero-width space), U+280B (a braille spinner frame).
+  const rlo = "\\342\\200\\256";
+  const zwsp = "\\342\\200\\213";
+  const spinner = "\\342\\240\\213";
+  const words = "<b>Fix</b> the login bug " + "x".repeat(80);
+  const agentFolder = playFolder("titled-agent", [
+    "sleep 0.5",
+    marker("agent;claude;start"),
+    "printf '\\033]0;" + spinner + " " + rlo + "<b>Fix</b> the" + zwsp + " login bug " + "x".repeat(80) + "\\007'",
+    ': > "$PWD/.played"',
+  ]);
+  const shellFolder = playFolder("titled-shell", [
+    "sleep 0.5",
+    "printf '\\033]0;user@host: ~/titled-shell\\007'",
+    ': > "$PWD/.played"',
+  ]);
+  const agent = await api("POST", "/api/terminals", { cwd: agentFolder, cols: 80, rows: 24 });
+  const shell = await api("POST", "/api/terminals", { cwd: shellFolder, cols: 80, rows: 24 });
+  await waitFor(() => existsSync(join(agentFolder, ".played")) && existsSync(join(shellFolder, ".played")));
+  const rows = await waitFor(async () => {
+    const list = (await api("GET", "/api/terminals")) as Array<any>;
+    const a = list.find((t) => t.id === agent.id);
+    const s = list.find((t) => t.id === shell.id);
+    return a?.agentTitle && s ? { a, s } : null;
+  });
+  // Cleaned: no direction override, no zero-width space, no spinner, cut to
+  // 60 characters with an ellipsis. The markup stays text for the page.
+  expect(rows.a.agentName).toBe("claude");
+  expect(rows.a.agentTitle).toBe(words.slice(0, 59) + "\u2026");
+  expect(rows.a.agentTitle).not.toContain("\u202e");
+  expect(rows.a.agentTitle).not.toContain("\u200b");
+  // A shell's title (usually user@host:folder) never replaces the folder.
+  expect(rows.s.agentName).toBeNull();
+  expect(rows.s.agentTitle).toBeNull();
+  // Nothing was typed in answer to a title.
+  expect(await Bun.file(join(agentFolder, ".typed")).text()).toBe("");
+  await api("DELETE", "/api/terminals/" + agent.id).catch(() => {});
+  await api("DELETE", "/api/terminals/" + shell.id).catch(() => {});
 }, 30_000);

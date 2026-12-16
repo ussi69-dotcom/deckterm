@@ -1016,6 +1016,14 @@ body {
   column-gap: 4px;
 }
 
+/* The session title (audit 2026-12-11, H3): a tab named after its agent's
+   title, or a name the person gave, can be long. It ends in an ellipsis at
+   every copy-fit stage (after the stage rules above, which clip). */
+.tab[data-label-source="title"] .tab-label,
+.tab[data-label-source="name"] .tab-label {
+  text-overflow: ellipsis;
+}
+
 .tab[data-copy-fit="cramped"] .tab-copy {
   row-gap: 1px;
 }
@@ -5145,17 +5153,35 @@ body.fullscreen .needs-you-anchor {
   color: var(--accent-red);
 }
 
-/* Touch: 44px rows and targets. */
+/* Touch: 44px rows and targets. A touch screen has no hover, so a row's
+   actions are always shown (as the Git rows' are) and take the size's place,
+   as they do on a desktop's hover. Edit stays out: a tap on the row opens
+   the file the same way. */
 @media (pointer: coarse) {
   .file-item {
     min-height: 44px;
     font-size: var(--type-lead-size);
   }
 
+  .file-item .file-actions {
+    display: flex;
+  }
+
+  .file-item .file-size,
+  .file-item .file-actions .edit {
+    display: none;
+  }
+
   .file-item .file-actions button,
   .file-explorer-action.btn-icon {
-    width: 40px;
-    height: 40px;
+    width: 44px;
+    height: 44px;
+  }
+
+  /* A row is 44 px with its 1 px border: the button reaches over the
+     border instead of making the row taller. */
+  .file-item .file-actions button {
+    margin-block: -1px;
   }
 
   .file-item .file-icon,
@@ -5722,6 +5748,22 @@ body.chrome-mobile .tab-label {
   min-width: 2em;
   max-width: none;
   text-overflow: ellipsis;
+}
+
+/* The phone Sessions sheet: a session's name stays on the first line beside
+   its status dot and icon (about 2.5rem with the gaps) and ends in an
+   ellipsis, like an Agents row; the chips go below it, so every row has the
+   same shape however long the name. */
+body.chrome-mobile .session-row-name {
+  flex: 1 1 calc(100% - 3rem);
+  min-width: 0;
+}
+
+/* A phone tab named after an agent's title stays about as narrow as one
+   named after a short folder: the title is cut with an ellipsis. */
+body.chrome-mobile .tab[data-label-source="title"] .tab-label,
+body.chrome-mobile .tab[data-label-source="name"] .tab-label {
+  max-width: 7em;
 }
 
 body.chrome-mobile .tab-signal-badge {
@@ -6902,6 +6944,169 @@ body.chrome-mobile .compose-sheet-btn {
 
 body.chrome-mobile .compose-sheet-history-item {
   min-height: 44px;
+}
+/* Photos (web/compose-sheet.js): an icon button beside the actions, then the
+   chosen pictures as small thumbnails above them. */
+.compose-sheet-photo {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 1px solid var(--border-hover);
+  border-radius: 8px;
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.compose-sheet-photo[hidden] {
+  display: none;
+}
+
+.compose-sheet-photo:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.compose-sheet-photo:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.compose-sheet-photo:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+body.chrome-mobile .compose-sheet-photo {
+  width: 44px;
+  height: 44px;
+}
+
+@media (pointer: coarse) {
+  .compose-sheet-photo {
+    width: 44px;
+    height: 44px;
+  }
+}
+
+.compose-sheet-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 0;
+  padding: 4px 0 0;
+  list-style: none;
+}
+
+.compose-sheet-images[hidden] {
+  display: none;
+}
+
+.compose-sheet-image {
+  position: relative;
+  width: 64px;
+  height: 64px;
+  flex: 0 0 auto;
+}
+
+.compose-sheet-image-thumb {
+  display: block;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  object-fit: cover;
+  border: 1px solid var(--border-hover);
+  border-radius: 10px;
+  background: var(--bg-primary);
+}
+
+.compose-sheet-image.is-uploading .compose-sheet-image-thumb {
+  opacity: 0.55;
+}
+
+/* No byte count comes back from fetch: like the tabs' indeterminate progress
+   line, a still faint bar under a dimmed thumbnail until the answer comes
+   (the house style has no looping motion). */
+.compose-sheet-image-progress {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  left: 6px;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--bg-primary) 70%, transparent);
+}
+
+.compose-sheet-image-progress::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 2px;
+  background: var(--focus);
+  opacity: 0.6;
+}
+
+/* A small round x on the corner. On touch an invisible area makes it a 44 px
+   target; it grows sideways and down only, never over the text box above,
+   and the thumbnails stand wider apart there (22 px) so that the area (it
+   reaches 20 px past its thumbnail) never lies over the next thumbnail. The
+   area sits inside the button's 1 px border: 22 + 11 + 11 = 44. */
+.compose-sheet-image-remove {
+  position: absolute;
+  top: -8px;
+  right: -8px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--border-hover);
+  border-radius: 50%;
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--type-small-size);
+  line-height: 1;
+  cursor: pointer;
+}
+
+body.chrome-mobile .compose-sheet-images {
+  column-gap: 22px;
+}
+
+body.chrome-mobile .compose-sheet-image-remove::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: -11px;
+  bottom: -22px;
+  left: -11px;
+}
+
+@media (pointer: coarse) {
+  .compose-sheet-images {
+    column-gap: 22px;
+  }
+
+  .compose-sheet-image-remove::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    right: -11px;
+    bottom: -22px;
+    left: -11px;
+  }
+}
+
+.compose-sheet-image-remove:hover {
+  background: var(--bg-hover);
+}
+
+.compose-sheet-image-remove:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
 }
 /* ===== end COMPOSE SHEET ===== */
 
@@ -8803,7 +9008,8 @@ body.chrome-mobile .agents-panel-toggle {
 
 /* Decoration gives way to work: when the tab strip is short of its reserve
    even at the tightest toolbar tier, syncDesktopToolbarDensity() sets this
-   attribute and the mark hands its room to the tabs. */
+   attribute (toolbar-layout.js planToolbarBrand decides) and the mark hands
+   its room to the tabs, first of the brand group. */
 .toolbar[data-brand="hidden"] .toolbar-brand {
   display: none;
 }
@@ -8814,6 +9020,91 @@ body.chrome-mobile .toolbar-brand {
 
 @media (max-width: 767px) {
   .toolbar-brand {
+    display: none;
+  }
+}
+
+/* This instance's name (DECKTERM_INSTANCE_NAME, web/page-title.js) beside the
+   brand mark: quiet chrome in the neutral tokens, because saturated colour is
+   reserved for session states. One line; a long name ends in an ellipsis.
+   On phones and below 768px it yields as the mark does (the sheets' titles
+   carry the name there). On the desktop it is the last to give way to the
+   tabs: toolbar-layout.js planToolbarBrand hides the mark first, then sets
+   data-instance="compact" (this width, border included), then "hidden". */
+.toolbar-instance {
+  --toolbar-instance-compact-width: 44px;
+  display: inline-block;
+  align-self: center;
+  flex: none;
+  max-width: 16ch;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--secondary);
+  font-size: var(--type-caption-size);
+  font-weight: var(--weight-medium);
+  line-height: 20px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.toolbar-instance[hidden] {
+  display: none;
+}
+
+/* The same name as a quiet line under the titles of the tools sheet and the
+   Sessions sheet (the menu button, More and, on a phone, Agents open them),
+   where it takes no toolbar room: a phone says where it is too. Inside the
+   heading, so the sheet's accessible name carries it. */
+.sheet-instance {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin-top: var(--space-1);
+  min-width: 0;
+  color: var(--secondary);
+  font-size: var(--type-caption-size);
+  font-weight: var(--weight-regular);
+  line-height: 16px;
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+.sheet-instance svg {
+  flex: none;
+  width: 12px;
+  height: 12px;
+}
+
+.sheet-instance-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sheet-instance[hidden] {
+  display: none;
+}
+
+/* The brand plan's last two steps (syncDesktopToolbarDensity applies them;
+   the full name stays in the tooltip and the tab title). */
+.toolbar[data-instance="compact"] .toolbar-instance {
+  box-sizing: border-box;
+  max-width: var(--toolbar-instance-compact-width);
+  padding: 0 var(--space-1);
+}
+
+.toolbar[data-instance="hidden"] .toolbar-instance {
+  display: none;
+}
+
+body.chrome-mobile .toolbar-instance {
+  display: none;
+}
+
+@media (max-width: 767px) {
+  .toolbar-instance {
     display: none;
   }
 }
@@ -13332,6 +13623,93 @@ body.chrome-mobile .compose-sheet[data-sheet-resumed] .compose-sheet-backdrop {
 }
 
 /* ===== end PHONE SHEETS AND THE EMPTY WORKSPACE MOVE ===== */
+
+/* =============================================================================
+   TOUCH HIT AREAS (phone details, audit of 11 December 2026)
+   On a touch screen every control a finger presses takes at least 44 x 44
+   CSS px. In the top bar, the toast and the sheet headers there is no room to
+   draw a control bigger, so it keeps its drawn size and an invisible
+   ::before grows the area that takes the tap (::after on the settings switch,
+   whose ::before is its knob). The area is centred on the control and never
+   smaller than it. Where there is room the control itself grows. A mouse
+   (pointer: fine) gets none of this.
+   ============================================================================= */
+@media (pointer: coarse) {
+  .toolbar-toggle,
+  .notification-sound-toggle,
+  .agents-summary-chip,
+  .agents-next-btn,
+  .toast-action,
+  .toast-dismiss,
+  #file-explorer-close,
+  #tools-sheet-close,
+  #settings-sheet-close {
+    position: relative;
+  }
+
+  /* The chip clips its children (its text needs no clip at phone counts),
+     and that clip would cut its hit area too. */
+  .agents-summary-chip {
+    overflow: visible;
+  }
+
+  .toolbar-toggle::before,
+  .notification-sound-toggle::before,
+  .agents-summary-chip::before,
+  .agents-next-btn::before,
+  .toast-action::before,
+  .toast-dismiss::before,
+  #file-explorer-close::before,
+  #tools-sheet-close::before,
+  #settings-sheet-close::before,
+  .settings-toggle::after {
+    content: "";
+    position: absolute;
+    inset: min(0px, calc((100% - 44px) / 2));
+  }
+
+  /* In the top bar the bell sits 1 px after Sessions (or the chip) and 4 px
+     before the tab strip, so its area grows only to the right. The chip has
+     its 4 px margin on the left and the bell 1 px on its right, so its area
+     grows to the left. A centred area would take taps from a neighbour. */
+  /* (The area is placed from the padding box, 1 px inside the border.) */
+  .notification-sound-toggle::before {
+    inset: min(0px, calc((100% - 44px) / 2)) min(0px, calc(100% - 43px))
+      min(0px, calc((100% - 44px) / 2)) -1px;
+  }
+
+  .agents-summary-chip::before {
+    inset: min(0px, calc((100% - 44px) / 2)) min(0px, calc(100% - 39px))
+      min(0px, calc((100% - 44px) / 2)) -5px;
+  }
+
+  .tools-sheet-browse {
+    width: 44px;
+    height: 44px;
+  }
+
+  .tools-sheet-directory,
+  .file-breadcrumb-button,
+  .git-commit-area #git-commit-btn,
+  .git-amend,
+  .git-commit-item,
+  .settings-search-input,
+  .settings-select,
+  .settings-number,
+  .settings-text {
+    min-height: 44px;
+  }
+
+  /* The branch name is one line of small text; the line box is the target. */
+  .git-branch.clickable {
+    min-width: 44px;
+    line-height: 44px;
+  }
+
+  /* Not the Diff tab (36 px wide): its row is full on a phone, and 8 px more
+     wraps the row. A tap beside it lands on Timeline, another view. */
+}
+/* ===== end TOUCH HIT AREAS ===== */
 
 /* =============================================================================
    REDUCED MOTION, IN ONE PLACE (look slice 16, design 5.4)

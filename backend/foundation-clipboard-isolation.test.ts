@@ -169,6 +169,8 @@ const ownerSub = "owner-sub";
 const PNG = new Uint8Array([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5, 6, 7, 8,
 ]);
+// The route checks the first bytes against the kind (a JPEG begins FF D8 FF).
+const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4, 0xff, 0xd9]);
 
 beforeAll(async () => {
   const pair = await crypto.subtle.generateKey(
@@ -411,7 +413,7 @@ test("under isolation the image is written as the person, through the file helpe
 test("a second paste (multipart, JPEG) reuses the folder that is already there", async () => {
   fsCalls.length = 0;
   const form = new FormData();
-  form.append("image", new File([PNG], "anything.jpg", { type: "image/jpeg" }));
+  form.append("image", new File([JPEG], "anything.jpg", { type: "image/jpeg" }));
   const res = await paste("ada-sub", form);
   expect(res.status).toBe(200);
   const body = (await res.json()) as { path: string; filename: string };
@@ -548,6 +550,17 @@ test("under isolation an oversized image and a wrong type are refused as today, 
   const wrongPart = await paste("ada-sub", form);
   expect(wrongPart.status).toBe(400);
   expect(((await wrongPart.json()) as { error: string }).error).toBe("Invalid image type");
+
+  // Bytes that are not the kind the name says, and an empty picture: refused
+  // before the helper is asked for anything.
+  const notJpeg = new FormData();
+  notJpeg.append("image", new File([PNG], "anything.jpg", { type: "image/jpeg" }));
+  const mismatch = await paste("ada-sub", notJpeg);
+  expect(mismatch.status).toBe(400);
+  expect(((await mismatch.json()) as { reason: string }).reason).toBe("image_content_mismatch");
+  const empty = await paste("ada-sub", new Uint8Array(0), "image/png");
+  expect(empty.status).toBe(400);
+  expect(((await empty.json()) as { reason: string }).reason).toBe("image_empty");
 
   expect(fsCalls.filter((c) => c.request.op === "create")).toEqual([]);
   expect(serviceClipboardEntries()).toEqual([]);

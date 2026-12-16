@@ -428,3 +428,25 @@ test("a held offset far behind is raised to the freed end before the punch start
   expect(await exists(fake.marker)).toBe(true);
   expect(held).toEqual([floorEnd]);
 });
+
+// A read can end inside a character: tmux appends the pane's output in the
+// pieces it read them in, and the server reads whatever is there. The reader
+// stops before an unfinished character and reads it whole next time, so the
+// title, notification and status texts parsed from the log keep their
+// Czech letters and symbols.
+test("a character the log holds only part of is read whole by the next read", async () => {
+  const dir = await tempDir();
+  const path = join(dir, "deckterm_pipetrim_u.log");
+  const backend = backendFor(dir);
+  const text = "Příliš ─ ✳ 🙂 𝄞 end";
+  const bytes = Buffer.from(text);
+  // Every place the first read can end, including inside each character.
+  for (let cut = 0; cut <= bytes.length; cut++) {
+    await Bun.write(path, bytes.subarray(0, cut));
+    const first = await backend.readPipeDelta(path, 0);
+    await Bun.write(path, bytes);
+    const second = await backend.readPipeDelta(path, first.offset);
+    expect({ cut, text: first.chunk + second.chunk }).toEqual({ cut, text });
+    expect(second.offset).toBe(bytes.length);
+  }
+});

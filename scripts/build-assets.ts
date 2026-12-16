@@ -4,12 +4,27 @@ import {
   readFileSync,
   readdirSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
+import {
+  LUCIDE_ICONS,
+  LUCIDE_UMD_SOURCE,
+  buildLucideSubset,
+  lucideSubsetFileName,
+} from "./lucide-subset";
 
 const repositoryRoot = resolve(import.meta.dir, "..");
 const assetsRoot = resolve(repositoryRoot, "web/assets");
+const indexHtmlPath = resolve(repositoryRoot, "web/index.html");
+
+const LUCIDE_VERSION = "1.41.0";
+// The page's <script> tag for the icon file; the build points it at the
+// current subset file name.
+const LUCIDE_SCRIPT_SRC = /\/assets\/lucide-[^"]+\.js/g;
+// Earlier icon files the build replaces (a subset with another icon list).
+const LUCIDE_ASSET_FILE = /^lucide-[^/]+\.js$/;
 
 const NERD_FONTS_TAG = "v3.4.0";
 const NERD_FONTS_COMMIT = "fa7b859994228a9c8759f99c55a8d31ee92a1b5e";
@@ -164,29 +179,38 @@ function committedNerdFontFiles(): PlannedFile[] {
   return files;
 }
 
-function withoutSourceMap(file: PlannedFile): PlannedFile {
+// Only the icons the page uses (scripts/lucide-subset.ts), cut from Lucide's
+// unminified UMD file; the full set was 429 KB for a few dozen icons. The
+// name carries a hash of the content, so a changed icon list is a new file.
+function lucideSubsetFile(): PlannedFile {
+  assertPinnedDependency("lucide", LUCIDE_VERSION);
+  const source = packageFile("lucide", LUCIDE_UMD_SOURCE);
+  const content = Buffer.from(
+    buildLucideSubset(source.content.toString(), LUCIDE_ICONS, LUCIDE_VERSION),
+  );
   return {
-    ...file,
-    content: Buffer.from(
-      file.content.toString().replace(/^\/\/# sourceMappingURL=.*(?:\r?\n|$)/gm, ""),
-    ),
+    path: lucideSubsetFileName(content, LUCIDE_VERSION),
+    content,
     source: {
-      ...file.source,
-      transform: "Remove development-only sourceMappingURL trailer",
+      ...source.source,
+      transform: `Keep the runtime code and only the ${LUCIDE_ICONS.length} icons listed in scripts/lucide-subset.ts, copied unchanged`,
     },
   };
 }
 
+/** The file name of the icon subset the page loads (web/assets/...). */
+export function lucideAssetName(): string {
+  return lucideSubsetFile().path;
+}
+
+/** web/index.html with its icon script pointed at `assetName`. */
+function indexHtmlFor(html: string, assetName: string): string {
+  return html.replace(LUCIDE_SCRIPT_SRC, `/assets/${assetName}`);
+}
+
 function plannedFiles(): PlannedFile[] {
   const files = [
-    withoutSourceMap(
-      copiedPackageFile(
-        "lucide",
-        "1.41.0",
-        "dist/umd/lucide.min.js",
-        "lucide-1.41.0.min.js",
-      ),
-    ),
+    lucideSubsetFile(),
     copiedPackageFile(
       "diff2html",
       "3.4.56",
@@ -300,6 +324,16 @@ export function verifyAssets(): string[] {
     for (const path of filePaths(assetsRoot)) {
       if (!expected.has(path)) errors.push(`Unexpected asset ${path}.`);
     }
+    const lucideName = files.find((file) =>
+      LUCIDE_ASSET_FILE.test(file.path),
+    )?.path;
+    const html = readFileSync(indexHtmlPath, "utf8");
+    const loaded = html.match(LUCIDE_SCRIPT_SRC) ?? [];
+    if (loaded.length !== 1 || loaded[0] !== `/assets/${lucideName}`) {
+      errors.push(
+        `web/index.html must load the icons from /assets/${lucideName} (it loads ${loaded.join(", ") || "none"}); run bun run assets:build.`,
+      );
+    }
     return errors;
   } catch (error) {
     return [error instanceof Error ? error.message : String(error)];
@@ -307,13 +341,26 @@ export function verifyAssets(): string[] {
 }
 
 export function buildAssets(): void {
-  for (const file of expectedFiles()) {
+  const files = expectedFiles();
+  for (const file of files) {
     const target = resolve(assetsRoot, file.path);
     mkdirSync(dirname(target), { recursive: true });
     if (!existsSync(target) || !readFileSync(target).equals(file.content)) {
       writeFileSync(target, file.content);
     }
   }
+  // A new icon list is a new file name: drop the icon file it replaces and
+  // point the page at the new one.
+  const expected = new Set(files.map((file) => file.path));
+  for (const path of filePaths(assetsRoot)) {
+    if (LUCIDE_ASSET_FILE.test(path) && !expected.has(path)) {
+      unlinkSync(resolve(assetsRoot, path));
+    }
+  }
+  const lucideName = files.find((file) => LUCIDE_ASSET_FILE.test(file.path))!.path;
+  const html = readFileSync(indexHtmlPath, "utf8");
+  const updated = indexHtmlFor(html, lucideName);
+  if (updated !== html) writeFileSync(indexHtmlPath, updated);
   const errors = verifyAssets();
   if (errors.length > 0) throw new Error(errors.join("\n"));
 }

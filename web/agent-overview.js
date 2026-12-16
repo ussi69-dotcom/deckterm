@@ -347,6 +347,16 @@
     return parts[parts.length - 1] || trimmed;
   }
 
+  // The default row title: TaskSignals.sessionDisplayTitle, the one rule
+  // that names a session (a given name, the agent's session title, the
+  // folder). The browser loads task-signals.js first; Bun tests require it.
+  function defaultTitle(s) {
+    const signals =
+      (typeof window !== "undefined" && window.TaskSignals) ||
+      (typeof require === "function" ? require("./task-signals") : null);
+    return signals?.sessionDisplayTitle?.(s) || lastPathSegment(s?.cwd) || "Terminal";
+  }
+
   function groupKeyFor(session) {
     return trimPath(session?.projectRoot) || trimPath(session?.cwd) || "";
   }
@@ -552,7 +562,7 @@
     const getTitle =
       typeof options.getTitle === "function"
         ? options.getTitle
-        : (s) => s?.name || lastPathSegment(s?.cwd) || "Terminal";
+        : defaultTitle;
     const opts = { activeVisibleId: options.activeVisibleId || null };
     const target = nextTarget(sessions, seenMap, opts);
     if (!target) {
@@ -787,7 +797,7 @@
   function renderAgentListHtml(sessions, seenMap, options = {}) {
     const {
       activeVisibleId = null,
-      getTitle = (s) => s?.name || lastPathSegment(s?.cwd) || "Terminal",
+      getTitle = defaultTitle,
       getAge = () => "",
     } = options;
     const opts = { activeVisibleId };

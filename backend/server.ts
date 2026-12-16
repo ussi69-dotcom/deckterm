@@ -19,6 +19,8 @@ import {
 } from "./services/file-trash";
 import {
   boundedRequest,
+  FILE_UPLOAD_TOTAL_TIMEOUT_MS,
+  IMAGE_UPLOAD_TOTAL_TIMEOUT_MS,
   transferBudget,
   TransferError,
   UPLOAD_MAX_BYTES,
@@ -47,6 +49,7 @@ import {
 import {
   formatStartupWarnings,
   isLoopbackBindHost,
+  readInstanceName,
   shownHost,
   StartupConfigError,
   validateStartupConfig,
@@ -61,6 +64,10 @@ import {
   OUTPUT_OVERFLOW_CLOSE_CODE,
   sendTerminalOutput,
 } from "./services/socket-output-flow";
+import {
+  createTerminalOutputDecoder,
+  type TerminalOutputDecoder,
+} from "./services/terminal-output-decoder";
 import { terminalCapRefusal } from "./services/terminal-caps";
 import {
   askTmuxClipboardRefusal,
@@ -225,6 +232,7 @@ import {
   formatProgressPayload,
   getTerminalTelemetry,
   inferTmuxRuntimeState,
+  latestOscTitleSinceCommandStart,
   nextAgentMarkerActive,
   parseLatestOscTitle,
   parseShellIntegrationChunk,
@@ -268,6 +276,7 @@ import {
   type AgentStatusEffect,
   type AgentStatusRecord,
 } from "./agent-status";
+import { cleanAgentTitle, createAgentTitleSignal } from "./agent-title";
 import {
   createProgramStatusParseState,
   parseProgramStatusReports,
@@ -711,6 +720,9 @@ type Terminal = {
   // Latest OSC 0/2 window title from the same raw source as notifications;
   // sanitized, capped at 256 characters, cleared when the agent changes.
   agentOscTitle: string;
+  // That title cleaned for display (agent-title.ts), kept only while an
+  // agent runs ("" otherwise): the session list names the session with it.
+  agentTitle?: string;
   oscTitleParse: OscTitleParseState;
   // Carry of the OSC 7501 parser (the agent's own status report, same raw
   // source as the title): untrusted, it only feeds agentStatusRecord.
@@ -1523,6 +1535,7 @@ function processTerminalNotifications(
 // agent that produced them.
 function onTerminalAgentChanged(term: Terminal) {
   term.agentOscTitle = "";
+  updateShownAgentTitle(term);
   term.agentOscProgress = "";
   syncAgentStatusRecord(term);
 }
@@ -1575,6 +1588,24 @@ function processTerminalTitle(term: Terminal, chunk: string) {
   term.oscTitleParse = parsed.state;
   if (parsed.title === null) return;
   term.agentOscTitle = parsed.title;
+  updateShownAgentTitle(term);
+}
+
+// The session title (audit 2026-12-11, H3): an agent's window title names its
+// tab and its Agents row. Only while DeckTerm knows an agent runs: a shell's
+// title is usually user@host:folder and must not replace the folder name. A
+// change wakes the person's pages through the paced title signal; the
+// animated glyph agents put in front is cleaned away, so it changes nothing.
+// The one place that decides the shown title: called wherever the raw title
+// or the agent's name is set or restored (a new title, an agent change, a
+// re-attach after an attach exit or a restart).
+function updateShownAgentTitle(term: Terminal) {
+  const next = term.agentName ? cleanAgentTitle(term.agentOscTitle) : "";
+  if (next === (term.agentTitle ?? "")) return;
+  term.agentTitle = next;
+  if (terminals.get(term.id) === term) {
+    agentTitleSignal.changed(term.id, term.ownerId);
+  }
 }
 
 function clearAgentRespondingTimer(term: Terminal) {
@@ -1690,6 +1721,62 @@ async function ensureClipboardDir() {
   if ((st.mode & 0o777) !== 0o700) {
     chmodSync(CLIPBOARD_IMAGES_DIR, 0o700);
   }
+}
+
+// The first bytes every file of each kind the image route accepts begins
+// with, by the extension the route stores it under. The route used to
+// believe the kind it was told (a raw body's Content-Type; for a form, Bun
+// takes the part's kind from its file name) and stored whatever came under
+// an image's name, an empty file too; the terminal is then handed that path
+// and a program opens it as a picture.
+const CLIPBOARD_IMAGE_KINDS: Record<
+  string,
+  { name: string; matches: (bytes: Uint8Array) => boolean }
+> = {
+  png: {
+    name: "PNG",
+    matches: (b) =>
+      startsWithBytes(b, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  },
+  jpg: { name: "JPEG", matches: (b) => startsWithBytes(b, [0xff, 0xd8, 0xff]) },
+  gif: {
+    name: "GIF",
+    matches: (b) =>
+      startsWithBytes(b, [0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) ||
+      startsWithBytes(b, [0x47, 0x49, 0x46, 0x38, 0x39, 0x61]),
+  },
+  // "RIFF", four bytes of length, "WEBP".
+  webp: {
+    name: "WebP",
+    matches: (b) =>
+      startsWithBytes(b, [0x52, 0x49, 0x46, 0x46]) &&
+      startsWithBytes(b.subarray(8), [0x57, 0x45, 0x42, 0x50]),
+  },
+};
+
+function startsWithBytes(bytes: Uint8Array, prefix: number[]): boolean {
+  return (
+    bytes.length >= prefix.length && prefix.every((value, i) => bytes[i] === value)
+  );
+}
+
+/** Null when the picture may be stored under this extension, else the
+ *  refusal (a plain 400 with a sentence the page shows as it is). */
+function clipboardImageRefusal(
+  extension: string,
+  bytes: Uint8Array,
+): { error: string; reason: string } | null {
+  if (bytes.length === 0) {
+    return { error: "The picture is empty.", reason: "image_empty" };
+  }
+  const kind = CLIPBOARD_IMAGE_KINDS[extension];
+  if (!kind || !kind.matches(bytes)) {
+    return {
+      error: `The picture is not a ${kind?.name ?? extension} image.`,
+      reason: "image_content_mismatch",
+    };
+  }
+  return null;
 }
 
 // Cleanup old clipboard images (called periodically)
@@ -3235,6 +3322,9 @@ type TmuxPipeResume = {
   lastCompletionPushAt?: number;
 };
 const tmuxPipeResume = new Map<string, TmuxPipeResume>();
+// How much of a pane's log a re-attach without a kept resume reads back for
+// the window title (createManagedTerminal).
+const TITLE_RECOVERY_TAIL_BYTES = 64 * 1024;
 
 function rememberTmuxPipeResume(term: Terminal) {
   if (!term.tmuxPipePath) return;
@@ -4419,6 +4509,9 @@ async function resolveAllowedPath(
   inputPath: string,
   opts: { allowMissing?: boolean } = {},
 ): Promise<string | null> {
+  // A JSON body can carry anything where a path belongs (an object, an
+  // array, a number): that is no path, and it must not reach resolve().
+  if (typeof inputPath !== "string") return null;
   if (!inputPath || isReservedTrashPath(inputPath)) return null;
   const fs = await import("fs/promises");
   const candidatePath = resolve(inputPath);
@@ -4468,6 +4561,8 @@ async function resolveAllowedPath(
 async function resolveTerminalStartDir(
   inputPath: string,
 ): Promise<string | null> {
+  // As in resolveAllowedPath: a value that is not text is no path.
+  if (typeof inputPath !== "string") return null;
   if (!inputPath || isReservedTrashPath(inputPath)) return null;
   const fs = await import("fs/promises");
   const roots = await getAllowedRealRoots();
@@ -7772,6 +7867,14 @@ async function getFoundationStatus(
       unavailableSurfaces: listUnavailableSurfaces(
         isOsIsolationEnabled(process.env),
       ),
+      // DECKTERM_INSTANCE_NAME, checked (startup-config.ts readInstanceName):
+      // the toolbar label and the tab title. Here and not in /api/health, which
+      // is answered without sign-in: this answer sits behind the sign-in
+      // wherever DeckTerm has one. No field when unset.
+      ...(() => {
+        const { name } = readInstanceName(process.env);
+        return name ? { instanceName: name } : {};
+      })(),
     },
     auth: {
       // Company sign-in (slice O5a): the session row id stays on the server.
@@ -7885,6 +7988,9 @@ function serializeTerminal(term: Terminal, requestingClientId?: string | null) {
     lastExitCode: term.lastExitCode,
     agentName: term.agentName,
     agentState: term.agentState,
+    // Program-controlled text, cleaned (agent-title.ts); the page shows it as
+    // text in place of the folder name.
+    agentTitle: (term.agentName && term.agentTitle) || null,
     agentTurnCompletedAt: term.agentTurnCompletedAt,
     ...serializeAgentStatusRecord(term.agentStatusRecord),
     attachedOperator: term.attachedOperator ?? null,
@@ -8054,6 +8160,7 @@ function serializeRecordedTerminalSession(
     lastExitCode: session.status === "ended" ? 0 : null,
     agentName: null,
     agentState: null,
+    agentTitle: null,
     agentStatus: null,
     agentStatusRule: null,
     agentStatusChangedAt: null,
@@ -8245,24 +8352,51 @@ function logTerminalEnvironmentRefusal(err: unknown) {
   );
 }
 
+// The text decoder of each terminal handle's output (one attach client or
+// shell): a character the terminal hands over in two reads is decoded whole
+// (services/terminal-output-decoder.ts). A re-attach makes a new handle, so
+// its stream starts with a fresh decoder; flushTerminalOutput ends one.
+const terminalOutputDecoders = new WeakMap<
+  BunTerminalInstance,
+  TerminalOutputDecoder
+>();
+
+function handleTerminalOutputText(id: string, text: string) {
+  if (!text) return;
+  const terminalState = terminals.get(id);
+  if (terminalState) {
+    processShellIntegrationChunk(terminalState, text);
+    // A tmux terminal's markers and notification escapes are in its
+    // pipe log: read it soon (services/output-pipe-read.ts).
+    if (TMUX_BACKEND && terminalState.tmuxPipePath) {
+      outputPipeReads.schedule(terminalState);
+    }
+  }
+}
+
 function createTerminalHandle(id: string, cols: number, rows: number) {
-  return new BunTerminal({
+  const decoder = createTerminalOutputDecoder();
+  const terminal = new BunTerminal({
     cols,
     rows,
-    data(term, data) {
-      const strData =
-        typeof data === "string" ? data : utf8Decoder.decode(data);
-      const terminalState = terminals.get(id);
-      if (terminalState) {
-        processShellIntegrationChunk(terminalState, strData);
-        // A tmux terminal's markers and notification escapes are in its
-        // pipe log: read it soon (services/output-pipe-read.ts).
-        if (TMUX_BACKEND && terminalState.tmuxPipePath) {
-          outputPipeReads.schedule(terminalState);
-        }
-      }
+    data(_term, data) {
+      handleTerminalOutputText(id, decoder.decode(data));
     },
   });
+  terminalOutputDecoders.set(terminal, decoder);
+  return terminal;
+}
+
+/**
+ * The handle's output has ended (its program exited): what the decoder still
+ * held, an unfinished last character, is shown as it was before (U+FFFD).
+ * Nothing in the usual case.
+ */
+function flushTerminalOutput(id: string, terminal: BunTerminalInstance) {
+  const decoder = terminalOutputDecoders.get(terminal);
+  if (!decoder) return;
+  terminalOutputDecoders.delete(terminal);
+  handleTerminalOutputText(id, decoder.flush());
 }
 
 // Restart/session lifecycle (backlog P1, release a006ae6 incident): once a
@@ -8374,6 +8508,7 @@ function removeTerminalState(id: string) {
   }
   terminals.delete(id);
   terminalSockets.delete(id);
+  agentTitleSignal.forget(id);
   if (terminal) outputPipeReads.cancel(terminal);
   // The person's other pages refresh their session list on this signal
   // (speed R3): a session closed here disappears there without a poll.
@@ -9851,6 +9986,13 @@ const agentsChangedCoalescer = createAgentsChangedCoalescer({
   },
 });
 
+// A session title change alone reaches the frame above at most once per 5 s
+// per session (agent-title.ts): a program that keeps rewriting its title
+// cannot make every page of its owner refetch the list.
+const agentTitleSignal = createAgentTitleSignal({
+  send: (ownerId) => agentsChangedCoalescer.notify(ownerId),
+});
+
 // Pass a snapshot to share one `ps` run across many sessions (GET
 // /api/terminals); without one a fresh snapshot is taken.
 async function getProcessTreeArgs(
@@ -10175,6 +10317,8 @@ async function createManagedTerminal({
     debug(
       `Terminal ${id}${activeSessionName ? ` (tmux: ${activeSessionName})` : ""} exited: code=${exitCode}, signal=${signalCode}`,
     );
+    // The output ends here: what the decoder held goes out before the exit.
+    flushTerminalOutput(id, terminal);
     closeTerminalSockets(id, JSON.stringify({ type: "exit", code: exitCode }));
     // Isolation plan slice I8 (round 2): a row a revocation keeps until its
     // stop is proven is ended by that revocation, not by this exit.
@@ -10365,6 +10509,32 @@ async function createManagedTerminal({
     tmuxPipeOffset = Math.min(resumePipe.offset, tmuxPipeOffset);
   }
 
+  // A re-attach with nothing kept in this process (a service restart, a lazy
+  // restore): the pane's title from before is not in what this attach will
+  // read, so it is read back from the log's tail (shared tmux server only;
+  // a brokered terminal's log is the capture spool of that person's account,
+  // which has its own guarded reader in brokered-tmux-backend.ts and no tail
+  // read, so such a terminal starts without a title).
+  let recoveredOscTitle = "";
+  if (
+    TMUX_BACKEND &&
+    !createTmuxSession &&
+    !resumePipe &&
+    !exec &&
+    tmuxPipePath &&
+    tmuxTerminalBackend
+  ) {
+    const tail = await tmuxTerminalBackend.readPipeTail(
+      tmuxPipePath,
+      tmuxPipeOffset,
+      TITLE_RECOVERY_TAIL_BYTES,
+    );
+    recoveredOscTitle =
+      latestOscTitleSinceCommandStart(tail.text, {
+        wholeLog: tail.wholeLog,
+      }) ?? "";
+  }
+
   const now = Date.now();
   // Same agent on a re-attach: keep its episode instead of pushing again.
   const agentResume = resumeAgentScreenState(
@@ -10410,7 +10580,7 @@ async function createManagedTerminal({
         : createAttentionTracker(),
     lastInputPushAt: agentResume.lastInputPushAt,
     lastCompletionPushAt: agentResume.lastCompletionPushAt,
-    agentOscTitle: resumePipe?.agentOscTitle ?? "",
+    agentOscTitle: resumePipe?.agentOscTitle ?? recoveredOscTitle,
     oscTitleParse: resumePipe?.oscTitleParse ?? createOscTitleParseState(),
     programStatusParse:
       resumePipe?.programStatusParse ?? createProgramStatusParseState(),
@@ -10431,6 +10601,9 @@ async function createManagedTerminal({
 
   terminals.set(id, managedTerminal);
   registered = true;
+  // A restored raw title (kept from the dropped handle, or read back above)
+  // is shown again for the agent detected at the re-attach.
+  updateShownAgentTitle(managedTerminal);
   // The person's other pages refresh their session list on this signal
   // (speed R3): a session opened here appears there without a poll.
   agentsChangedCoalescer.notify(managedTerminal.ownerId);
@@ -10925,17 +11098,28 @@ export function createWebApp(
   if (oidcHttp) app.use("/*", createOidcSessionGate(oidcHttp));
 
   app.use("/api/*", async (c, next) => {
-    const limit =
+    // Each route's size limit and its total time to receive the body; the
+    // idle rule (30 s without a byte) is the same for both. Why these totals:
+    // backend/services/transfers.ts.
+    const rule =
       c.req.path === "/api/files/upload"
-        ? UPLOAD_MAX_BYTES + MULTIPART_OVERHEAD_BYTES
+        ? {
+            limit: UPLOAD_MAX_BYTES + MULTIPART_OVERHEAD_BYTES,
+            totalMs: FILE_UPLOAD_TOTAL_TIMEOUT_MS,
+          }
         : c.req.path === "/api/clipboard/image"
-          ? CLIPBOARD_IMAGE_MAX_SIZE + MULTIPART_OVERHEAD_BYTES
+          ? {
+              limit: CLIPBOARD_IMAGE_MAX_SIZE + MULTIPART_OVERHEAD_BYTES,
+              totalMs: IMAGE_UPLOAD_TOTAL_TIMEOUT_MS,
+            }
           : null;
-    if (limit === null || c.req.method !== "POST") return next();
+    if (rule === null || c.req.method !== "POST") return next();
     let release: (() => void) | undefined;
     try {
       release = transferBudget.acquire(getCurrentUser(c).ownerId);
-      c.req.raw = await boundedRequest(c.req.raw, limit);
+      c.req.raw = await boundedRequest(c.req.raw, rule.limit, {
+        totalMs: rule.totalMs,
+      });
       await next();
     } catch (error) {
       if (error instanceof TransferError)
@@ -16388,8 +16572,21 @@ export function createWebApp(
         return c.json({ error: "Target must be a directory" }, 400);
       }
 
-      // Parse multipart form data
-      const formData = await c.req.formData();
+      // Parse multipart form data. A body that is not one (a broken
+      // boundary, another content type) is the sender's mistake, not a
+      // failed upload.
+      let formData: FormData;
+      try {
+        formData = await c.req.formData();
+      } catch {
+        return c.json(
+          {
+            error: "The upload must be a multipart form with a file",
+            reason: "bad_request",
+          },
+          400,
+        );
+      }
       const file = formData.get("file") as File | null;
 
       if (!(file instanceof File))
@@ -18709,7 +18906,20 @@ export function createWebApp(
       let extension = "png";
 
       if (contentType.includes("multipart/form-data")) {
-        const formData = await c.req.formData();
+        // A body that only claims to be a multipart form (a broken
+        // boundary) is the sender's mistake, as in the file upload.
+        let formData: FormData;
+        try {
+          formData = await c.req.formData();
+        } catch {
+          return c.json(
+            {
+              error: "The image must be sent as a multipart form",
+              reason: "bad_request",
+            },
+            400,
+          );
+        }
         const file = formData.get("image") as File | null;
 
         if (!(file instanceof File))
@@ -18735,10 +18945,6 @@ export function createWebApp(
         // Raw image data in body
         const body = await c.req.arrayBuffer();
 
-        if (body.byteLength === 0) {
-          return c.json({ error: "Empty image data" }, 400);
-        }
-
         if (body.byteLength > CLIPBOARD_IMAGE_MAX_SIZE) {
           return c.json({ error: "Image too large (max 10MB)" }, 400);
         }
@@ -18753,6 +18959,11 @@ export function createWebApp(
           extension = "webp";
         }
       }
+
+      // The bytes must be the kind the stored name will say (both paths
+      // above, before anything is written anywhere).
+      const refusal = clipboardImageRefusal(extension, imageData);
+      if (refusal) return c.json(refusal, 400);
 
       // Under isolation: written as the person into their home, never here.
       if (homeTarget) {
@@ -18900,6 +19111,41 @@ export function requestUrlOrNull(request: Request): URL | null {
     return new URL(request.url);
   } catch {
     return null;
+  }
+}
+
+// The Host header is part of the URL Bun builds for a request: `GET /health`
+// with `Host: x/api` arrives as http://x/api/health, a backslash there counts
+// as a slash, and a "?" or "#" turns every path into "/". The router would
+// then see a path the request line never named, and a proxy or a filter in
+// front of DeckTerm that decides by the request line would disagree with it
+// about the path. So a Host value must be a host and an optional port and
+// nothing else: a name of letters, digits, ".", "-", "_" and "~" (the
+// unreserved characters of RFC 3986; real names have underscores) or an IPv6
+// address in brackets, then ":" and at most five digits. The URL parser must
+// accept it as exactly that, too (a port above 65535 or a broken IPv6 address
+// fails there). Nothing else a browser or a proxy sends looks different. A
+// request without a Host line is left to the URL check above (an absolute
+// URL in the request line names its host itself). A value that fails gets
+// the same plain 400 as a missing host, which repeats nothing of it.
+const HOST_HEADER_SHAPE =
+  /^(?:[A-Za-z0-9._~-]{1,253}|\[[0-9A-Fa-f:.]{2,45}\])(?::[0-9]{1,5})?$/;
+
+export function hostHeaderAcceptable(request: Request): boolean {
+  const host = request.headers.get("host");
+  if (host === null) return true;
+  if (!HOST_HEADER_SHAPE.test(host)) return false;
+  try {
+    const url = new URL(`http://${host}/`);
+    return (
+      url.pathname === "/" &&
+      !url.search &&
+      !url.hash &&
+      !url.username &&
+      !url.password
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -19341,7 +19587,7 @@ async function startOwnedWebServer(
 
     async fetch(req, server) {
       const url = requestUrlOrNull(req);
-      if (!url) return badRequestWithoutHost();
+      if (!url || !hostHeaderAcceptable(req)) return badRequestWithoutHost();
       if (
         url.pathname.startsWith("/ws/") &&
         !browserRequestAllowed(req, boundary, true)

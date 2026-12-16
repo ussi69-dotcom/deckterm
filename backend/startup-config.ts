@@ -139,6 +139,58 @@ export function shownHost(host: string): string {
   return /^[A-Za-z0-9.:[\]-]{1,255}$/.test(host) ? host : "(value not shown)";
 }
 
+/** The longest instance name, in characters (DECKTERM_INSTANCE_NAME). */
+export const INSTANCE_NAME_MAX_CHARS = 32;
+
+// Control characters (C0, DEL, C1), the invisible formatting marks that can
+// reorder or hide text (bidi overrides, zero-width characters), the line and
+// paragraph separators, and every other character Unicode lets a renderer
+// draw as nothing (U+034F, Hangul fillers, variation selectors, tag
+// characters; the set the agent title drops, agent-title.ts). A name with
+// one of them could pass for another: "pr\u034Fod" looks like "prod".
+const INSTANCE_NAME_REFUSED =
+  /[\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}\u2028\u2029]/u;
+
+/**
+ * DECKTERM_INSTANCE_NAME: a short plain-text name of this instance ("dev",
+ * "OVH", "Company") that the page shows in the toolbar and the browser tab
+ * title, so that a command is not typed into the wrong server. Unset or empty:
+ * no name and no problem (the page looks as before). The value is trimmed; a
+ * value longer than INSTANCE_NAME_MAX_CHARS characters, one with a control or
+ * invisible formatting character, or one made of spaces only gives no name
+ * and a problem sentence, which never repeats the value. The server reads the
+ * name through this function wherever it answers it (GET
+ * /api/foundation/status); start-up prints the problem once.
+ */
+export function readInstanceName(env: StartupEnv): {
+  name: string | null;
+  problem: string | null;
+} {
+  const raw = env.DECKTERM_INSTANCE_NAME;
+  if (raw === undefined || raw === "") return { name: null, problem: null };
+  const name = raw.trim();
+  if (!name) {
+    return {
+      name: null,
+      problem: "DECKTERM_INSTANCE_NAME is set but holds only spaces, so no name is shown.",
+    };
+  }
+  if (INSTANCE_NAME_REFUSED.test(name)) {
+    return {
+      name: null,
+      problem:
+        "DECKTERM_INSTANCE_NAME holds a control or invisible formatting character, so it is ignored (the value is not shown).",
+    };
+  }
+  if (Array.from(name).length > INSTANCE_NAME_MAX_CHARS) {
+    return {
+      name: null,
+      problem: `DECKTERM_INSTANCE_NAME is longer than ${INSTANCE_NAME_MAX_CHARS} characters, so it is ignored (the value is not shown).`,
+    };
+  }
+  return { name, problem: null };
+}
+
 function validModesText(): string {
   return "local, cloudflare-access, cloudflare-tunnel, nginx, direct (cloudflare is the older name of cloudflare-access; empty means local)";
 }
@@ -267,6 +319,17 @@ export function validateStartupConfig(
       "DECKTERM_LEGACY_NO_BOOTSTRAP",
       "DECKTERM_LEGACY_NO_BOOTSTRAP=1 is set outside development, CI and tests, where it is ignored and grants nothing.",
       "Remove DECKTERM_LEGACY_NO_BOOTSTRAP from this server's settings.",
+    );
+  }
+
+  // The instance name is optional decoration of the page: a value that does
+  // not pass is ignored, never a reason to refuse the start.
+  const instanceName = readInstanceName(env);
+  if (instanceName.problem) {
+    warning(
+      "DECKTERM_INSTANCE_NAME",
+      instanceName.problem,
+      `Set DECKTERM_INSTANCE_NAME to a short plain name such as dev, OVH or Company: at most ${INSTANCE_NAME_MAX_CHARS} characters, no control characters; or remove it.`,
     );
   }
 

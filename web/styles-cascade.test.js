@@ -1018,3 +1018,182 @@ test("a narrow phone tab strip drops the tab's decoration, then its number, neve
   // Wider screens keep 8 px.
   expect(resolve("body.chrome-mobile .toolbar-row-1", "gap")).toBe("8px");
 });
+
+// The session title (audit 2026-12-11, H3): a tab named after its agent's
+// title (or a name the person gave) can be long. Its label ends in an
+// ellipsis at every copy-fit stage, so the rule must come after the stage
+// rules that set "clip"; on a phone it is capped so the tab stays as narrow
+// as a folder-named one.
+test("a tab named after a title ends in an ellipsis and stays narrow on a phone", () => {
+  const lastIndex = (selector) =>
+    rules.reduce((found, rule, i) => (rule.selectors.includes(selector) ? i : found), -1);
+  for (const source of ["title", "name"]) {
+    const desktop = `.tab[data-label-source="${source}"] .tab-label`;
+    expect(resolve(desktop, "text-overflow")).toBe("ellipsis");
+    expect(lastIndex(desktop)).toBeGreaterThan(lastIndex('.tab[data-copy-fit="wrapped"] .tab-label'));
+    const phone = `body.chrome-mobile .tab[data-label-source="${source}"] .tab-label`;
+    expect(resolve(phone, "max-width", () => false)).toMatch(/^\d+(\.\d+)?em$/);
+    expect(lastIndex(phone)).toBeGreaterThan(lastIndex("body.chrome-mobile .tab-label"));
+  }
+});
+
+// Phone details (audit of 11 December 2026, measured again on 16 December):
+// on a touch screen every control a finger presses takes at least 44 x 44
+// CSS px. Where the bar or the row has no room, the drawn control keeps its
+// size and an invisible ::before grows its hit area (::after on the settings
+// switch, whose ::before is its knob); where there is room the control grows.
+// All of it sits in (pointer: coarse), so a desktop with a mouse is unchanged.
+const onTouch = (media) => media.includes("(pointer: coarse)");
+const HIT_AREA = "min(0px, calc((100% - 44px) / 2))";
+// The top bar's bell and chip have a 1 px gap on one side, so their areas
+// grow towards the room they have (see the stylesheet).
+const TOP_BAR_INSETS = {
+  ".notification-sound-toggle":
+    "min(0px, calc((100% - 44px) / 2)) min(0px, calc(100% - 43px)) min(0px, calc((100% - 44px) / 2)) -1px",
+  ".agents-summary-chip":
+    "min(0px, calc((100% - 44px) / 2)) min(0px, calc(100% - 39px)) min(0px, calc((100% - 44px) / 2)) -5px",
+};
+const GROWN_BY_HIT_AREA = [
+  [".toolbar-toggle", "::before"],
+  [".notification-sound-toggle", "::before"],
+  [".agents-summary-chip", "::before"],
+  [".agents-next-btn", "::before"],
+  [".toast-action", "::before"],
+  [".toast-dismiss", "::before"],
+  ["#file-explorer-close", "::before"],
+  ["#tools-sheet-close", "::before"],
+  ["#settings-sheet-close", "::before"],
+  [".settings-toggle", "::after"],
+];
+
+test("on touch, a small control keeps its drawn size and gets a 44 px hit area", () => {
+  for (const [selector, pseudo] of GROWN_BY_HIT_AREA) {
+    const area = selector + pseudo;
+    expect({
+      area,
+      content: resolve(area, "content", onTouch),
+      position: resolve(area, "position", onTouch),
+      inset: resolve(area, "inset", onTouch)?.replace(/\s+/g, " "),
+      // The control is the area's containing block.
+      control: resolve(selector, "position", onTouch),
+    }).toEqual({
+      area,
+      content: '""',
+      position: "absolute",
+      inset: TOP_BAR_INSETS[selector] ?? HIT_AREA,
+      control: "relative",
+    });
+    // A desktop gets no hit area.
+    expect({ area, desktop: resolve(area, "inset") }).toEqual({ area, desktop: undefined });
+  }
+  // The chip clips its own children, and that would clip its hit area too.
+  expect(resolve(".agents-summary-chip", "overflow")).toBe("hidden");
+  expect(resolve(".agents-summary-chip", "overflow", onTouch)).toBe("visible");
+});
+
+test("on touch, controls with room around them grow to 44 px", () => {
+  const sizes = {
+    fileRowAndHeaderWidth: resolve(".file-item .file-actions button", "width", onTouch),
+    fileRowAndHeaderHeight: resolve(".file-item .file-actions button", "height", onTouch),
+    fileHeaderWidth: resolve(".file-explorer-action.btn-icon", "width", onTouch),
+    fileHeaderHeight: resolve(".file-explorer-action.btn-icon", "height", onTouch),
+    breadcrumb: resolve(".file-breadcrumb-button", "min-height", onTouch),
+    toolsBrowseWidth: resolve(".tools-sheet-browse", "width", onTouch),
+    toolsBrowseHeight: resolve(".tools-sheet-browse", "height", onTouch),
+    toolsDirectory: resolve(".tools-sheet-directory", "min-height", onTouch),
+    gitBranchHeight: resolve(".git-branch.clickable", "line-height", onTouch),
+    gitBranchWidth: resolve(".git-branch.clickable", "min-width", onTouch),
+    gitCommit: resolve(".git-commit-area #git-commit-btn", "min-height", onTouch),
+    gitAmend: resolve(".git-amend", "min-height", onTouch),
+    gitHistoryRow: resolve(".git-commit-item", "min-height", onTouch),
+    settingsSearch: resolve(".settings-search-input", "min-height", onTouch),
+    settingsSelect: resolve(".settings-select", "min-height", onTouch),
+    settingsNumber: resolve(".settings-number", "min-height", onTouch),
+    settingsText: resolve(".settings-text", "min-height", onTouch),
+  };
+  for (const [name, value] of Object.entries(sizes)) {
+    expect({ name, value }).toEqual({ name, value: "44px" });
+  }
+});
+
+// Claim (a) of the audit: the row actions (Download, Rename, Delete) showed
+// only on hover, and a phone has none. A tap on the size at a row's right end
+// made the actions appear under the finger, so the same tap pressed Delete.
+// On touch they are always shown, like the Git rows' actions; the size makes
+// room for them (as it does on a desktop's hover), and Edit, which opens the
+// file the way a tap on the row already does, stays out of the row.
+test("on touch, a file row shows its actions without hover", () => {
+  expect(resolve(".file-item .file-actions", "display")).toBe("none");
+  expect(resolve(".file-item .file-actions", "display", onTouch)).toBe("flex");
+  expect(resolve(".file-item .file-size", "display", onTouch)).toBe("none");
+  expect(resolve(".file-item .file-actions .edit", "display", onTouch)).toBe("none");
+  expect(resolve(".file-item .file-actions .edit", "display")).toBeUndefined();
+  // The 44 px buttons reach over the row's border: the row stays 44 px.
+  expect(resolve(".file-item .file-actions button", "margin-block", onTouch)).toBe("-1px");
+});
+
+// Compose sheet photos: a thumbnail's remove button is 24 px; on a touch
+// screen an invisible area around it makes it a 44 px target. That area
+// grows sideways and down only, so it never covers the text box above the
+// photos, and a mouse gets no larger area at all.
+test("a photo's remove button: a 44 px tap area on touch only, never reaching up", () => {
+  const button = ".compose-sheet-image-remove";
+  const area = `${button}::before`;
+  const coarse = (media) => media.includes("(pointer: coarse)");
+  // No area for a mouse.
+  expect(resolve(area, "content")).toBeUndefined();
+  for (const [selector, media] of [
+    [`body.chrome-mobile ${area}`, () => false],
+    [area, coarse],
+  ]) {
+    const get = (prop) => resolve(selector, prop, media);
+    expect({ selector, content: get("content"), inset: get("inset"), top: get("top") }).toEqual({
+      selector,
+      content: '""',
+      inset: undefined,
+      top: "0",
+    });
+    // The area is placed inside the button's 1 px border.
+    const size = px(resolve(button, "width"));
+    expect(size).toBe(24);
+    const inner = size - 2 * px(resolve(button, "border").split(" ")[0]);
+    expect(inner - px(get("left")) - px(get("right"))).toBe(44);
+    expect(inner - px(get("bottom"))).toBe(44);
+  }
+});
+
+test("a photo's remove-button area stays off its neighbour and off the text box", () => {
+  const coarse = (media) => media.includes("(pointer: coarse)");
+  // The button sticks out of its thumbnail by -right; its area by a further
+  // -right of the area. On touch the space between two thumbnails must be
+  // wider than both, so the area never lies over the next thumbnail (whose
+  // own area starts inside that thumbnail, far from this one).
+  const overhang = -px(resolve(".compose-sheet-image-remove", "right"));
+  for (const [scope, media] of [
+    ["body.chrome-mobile ", () => false],
+    ["", coarse],
+  ]) {
+    const gap = px(resolve(`${scope}.compose-sheet-images`, "column-gap", media));
+    const border = px(resolve(".compose-sheet-image-remove", "border").split(" ")[0]);
+    const reach =
+      overhang - border - px(resolve(`${scope}.compose-sheet-image-remove::before`, "right", media));
+    expect({ scope, clear: gap - reach > 0 }).toEqual({ scope, clear: true });
+  }
+  // Above: the button's top (-8 px over the thumbnail) stays below the text
+  // box, which ends the tray's top padding plus the panel's gap higher up.
+  const buttonTop = px(resolve(".compose-sheet-image-remove", "top"));
+  const trayPadTop = px(resolve(".compose-sheet-images", "padding").split(" ")[0]);
+  const panelGap = px(resolve(".compose-sheet-panel", "gap"));
+  expect(-buttonTop).toBeLessThan(trayPadTop + panelGap);
+});
+
+// The phone Sessions sheet (night's browser review): a long title stays on
+// the first line beside the status dot and ends in an ellipsis; the chips go
+// below it, so every row has the same shape.
+test("a phone Sessions row keeps its name on one line beside the status", () => {
+  const phone = "body.chrome-mobile .session-row-name";
+  expect(resolve(phone, "min-width", () => false)).toBe("0");
+  expect(resolve(phone, "flex", () => false)).toMatch(/^1 1 calc\(100% - \d+(\.\d+)?rem\)$/);
+  expect(resolve(".session-row-name", "white-space")).toBe("nowrap");
+  expect(resolve(".session-row-name", "text-overflow")).toBe("ellipsis");
+});

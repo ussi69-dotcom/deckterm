@@ -418,6 +418,59 @@ test("readPipeDelta says it skipped only when it did", async () => {
   expect((await b.readPipeDelta(spool, 4 * MiB)).skipped).toBeUndefined();
 });
 
+// A read can end inside a character: the capture program appends output in
+// the pieces it got, a read takes at most 1 MiB, and a reader far behind
+// resumes at an offset counted in bytes. Each cut falls on a character
+// boundary, so no replacement character (U+FFFD) is made from half of one.
+test("readPipeDelta reads a character the spool holds only part of whole on the next read", async () => {
+  const b = selfBackend(dir);
+  const spool = join(dir, "pipe.log");
+  const text = "Příliš ─ ✳ 🙂 𝄞 end";
+  const bytes = Buffer.from(text);
+  for (let cut = 0; cut <= bytes.length; cut++) {
+    writeFileSync(spool, bytes.subarray(0, cut));
+    const first = await b.readPipeDelta(spool, 0);
+    writeFileSync(spool, bytes);
+    const second = await b.readPipeDelta(spool, first.offset);
+    expect({ cut, text: first.chunk + second.chunk }).toEqual({ cut, text });
+    expect(second.offset).toBe(bytes.length);
+  }
+});
+
+test("readPipeDelta ends a 1 MiB read on a character boundary", async () => {
+  const MiB = 1024 * 1024;
+  const spool = join(dir, "pipe.log");
+  // The 1 MiB cut falls inside the first "─" (three bytes).
+  const text = "a".repeat(MiB - 1) + "─".repeat(1000);
+  writeFileSync(spool, text);
+  const b = selfBackend(dir);
+  let offset = 0;
+  let read = "";
+  while (offset < Buffer.byteLength(text)) {
+    const delta = await b.readPipeDelta(spool, offset);
+    read += delta.chunk;
+    offset = delta.offset;
+  }
+  expect(read.includes("\uFFFD")).toBe(false);
+  expect(read === text).toBe(true);
+});
+
+test("readPipeDelta resumes a reader far behind at a character boundary", async () => {
+  const MiB = 1024 * 1024;
+  const spool = join(dir, "pipe.log");
+  // 12 MiB of "─" (three bytes each): the newest MiB starts inside one.
+  const count = 4 * MiB;
+  writeFileSync(spool, "─".repeat(count));
+  expect((3 * count - MiB) % 3).not.toBe(0);
+  const b = selfBackend(dir);
+  const delta = await b.readPipeDelta(spool, 0);
+  expect(delta.skipped).toBe(true);
+  expect(delta.offset).toBe(3 * count);
+  expect(delta.chunk.includes("\uFFFD")).toBe(false);
+  expect(delta.chunk === "─".repeat(delta.chunk.length)).toBe(true);
+  expect(delta.chunk.length).toBe(Math.floor(MiB / 3));
+});
+
 test("readPipeDelta returns empty for a missing spool", async () => {
   const b = backend(dir);
   const delta = await b.readPipeDelta(join(dir, "nope", "pipe.log"), 0);
@@ -947,4 +1000,88 @@ test("a new-session refused for its folder throws the start-folder refusal; othe
   for (const wrong of [0, 1, 2, 70, 72, 127, null, undefined, "71"]) {
     expect(refusedLine(wrong, "deckterm-broker: chdir('/srv/p') failed as user: x")).toBe(false);
   }
+});
+
+
+// Lead B of the review follow-up: an attach (a re-attach, or a restore after a
+// service restart) starts reading the spool at its end, as the shared-server
+// reader does, before a character written only in part. It used to start at
+// what one read from 0 reached: for a spool between 1 MiB and 8 MiB that was
+// 1 MiB, so the polls after it read the old output again (its markers, titles
+// and "needs input" / "done" escapes, which push notifications).
+test("an attach starts reading the spool at its end, whatever its size", async () => {
+  const MiB = 1024 * 1024;
+  const b = selfBackend(dir);
+  const spool = join(dir, S1, "pipe.log");
+  await mkdir(join(dir, S1), { recursive: true });
+  const attach = async () =>
+    (await b.attach(S1, { cwd: "/home/me", cols: 80, rows: 24, terminal: {} } as any)).pipeOffset;
+  const cases: Array<[string, Buffer]> = [
+    ["empty", Buffer.alloc(0)],
+    ["small", Buffer.from("hello")],
+    ["2 MiB", Buffer.alloc(2 * MiB, "o")],
+    ["7.5 MiB", Buffer.alloc(7.5 * MiB, "o")],
+  ];
+  for (const [name, body] of cases) {
+    writeFileSync(spool, body);
+    expect({ name, offset: await attach() }).toEqual({ name, offset: body.length });
+  }
+  // Over the kept part, with a hole in front (the capture program's trim).
+  sparseSpool(spool, 12 * MiB, Buffer.alloc(8 * MiB, "y"));
+  expect(await attach()).toBe(20 * MiB);
+  // A character written only in part: the start is before it, so the first
+  // read takes it whole.
+  const emoji = Buffer.from("🙂");
+  writeFileSync(spool, Buffer.concat([Buffer.alloc(2 * MiB, "o"), emoji.subarray(0, 2)]));
+  expect(await attach()).toBe(2 * MiB);
+  // No spool yet (a new session): 0, as before.
+  rmSync(spool);
+  expect(await attach()).toBe(0);
+});
+
+test("an attach whose last spool bytes cannot be read starts at the size, never at 0", async () => {
+  const MiB = 1024 * 1024;
+  const spool = join(dir, S1, "pipe.log");
+  await mkdir(join(dir, S1), { recursive: true });
+  writeFileSync(spool, Buffer.alloc(3 * MiB, "o"));
+  const b = new BrokeredTmuxBackend({
+    namespace: "deckterm-dev",
+    captureRoot: dir,
+    exec: { uid: process.getuid!(), gid: process.getgid!(), osUsername: "me" },
+    pipeFs: {
+      openSync,
+      fstatSync,
+      closeSync,
+      readSync: (() => {
+        throw new Error("EIO");
+      }) as any,
+    },
+  });
+  const { pipeOffset } = await b.attach(S1, { cwd: "/home/me", cols: 80, rows: 24, terminal: {} } as any);
+  expect(pipeOffset).toBe(3 * MiB);
+});
+
+// The review of this fix: a read that returns fewer bytes than asked for
+// throws nothing. A boundary guessed from part of the tail would put the
+// start before bytes the reader then reads again.
+test("an attach whose last spool bytes come back short starts at the size", async () => {
+  const spool = join(dir, S1, "pipe.log");
+  await mkdir(join(dir, S1), { recursive: true });
+  writeFileSync(spool, Buffer.concat([Buffer.alloc(4095, "o"), Buffer.from("ABC")]));
+  const b = new BrokeredTmuxBackend({
+    namespace: "deckterm-dev",
+    captureRoot: dir,
+    exec: { uid: process.getuid!(), gid: process.getgid!(), osUsername: "me" },
+    pipeFs: {
+      openSync,
+      fstatSync,
+      closeSync,
+      readSync: ((_fd: number, buffer: Buffer) => {
+        buffer[0] = 0xf0; // the lead byte of a 4-byte character, alone
+        return 1;
+      }) as any,
+    },
+  });
+  const { pipeOffset } = await b.attach(S1, { cwd: "/home/me", cols: 80, rows: 24, terminal: {} } as any);
+  expect(pipeOffset).toBe(4098);
 });

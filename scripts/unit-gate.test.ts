@@ -2,7 +2,7 @@
 // a clean environment, so that a test which falls back to "the default state
 // folder" can never reach the live one of the account that runs the tests.
 // These cases start the script with a stand-in for Bun that records what it
-// was given.
+// was given, once per start.
 import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -17,13 +17,15 @@ afterAll(() => rmSync(base, { recursive: true, force: true }));
 
 const FAKE_BUN = `#!/usr/bin/env bash
 {
+  echo "call"
   printf 'cwd=%s\\n' "$PWD"
   for a in "$@"; do printf 'arg=%s\\n' "$a"; done
   env | sort | sed 's/^/env:/'
   if [[ -e "$DECKTERM_STATE_DIR" ]]; then echo "state=exists"; else echo "state=absent"; fi
   if [[ -d "$TMPDIR" ]]; then echo "tmp=folder"; else echo "tmp=missing"; fi
-} > "$HOME/bun.log"
+} >> "$HOME/bun.log"
 if [[ -e "$HOME/plant-state" ]]; then mkdir -p "$HOME/.deckterm"; fi
+if [[ -e "$HOME/exit-code.$2" ]]; then exit "$(cat "$HOME/exit-code.$2")"; fi
 if [[ -e "$HOME/exit-code" ]]; then exit "$(cat "$HOME/exit-code")"; fi
 exit 0
 `;
@@ -59,8 +61,18 @@ function log(home: string): string[] {
   return readFileSync(join(home, "bun.log"), "utf8").trim().split("\n");
 }
 
+/** What each start of the stand-in recorded, in the order of the starts. */
+function calls(home: string): string[][] {
+  const starts: string[][] = [];
+  for (const line of log(home)) {
+    if (line === "call") starts.push([]);
+    else starts[starts.length - 1]!.push(line);
+  }
+  return starts;
+}
+
 describe("tests/unit-gate.sh", () => {
-  test("with no arguments it runs the whole gate from the checkout, with a home and an environment of its own", () => {
+  test("with no arguments it runs the whole gate from the checkout: the push tests, then the unit tests, each with a home and an environment of its own", () => {
     const b = box();
     const r = run(b, [], {
       DECKTERM_PUBLISH_MODE: "cloudflare-tunnel",
@@ -70,32 +82,44 @@ describe("tests/unit-gate.sh", () => {
     });
     expect(r.err).toContain("[unit-gate] home folder of the tests: " + b.gateHome);
     expect(r.code).toBe(0);
-    const lines = log(b.gateHome);
-    expect(lines).toContain("cwd=" + repoRoot);
-    expect(lines.filter((l) => l.startsWith("arg="))).toEqual(["arg=run", "arg=test:unit"]);
-    const env = Object.fromEntries(
-      lines.filter((l) => l.startsWith("env:")).map((l) => {
-        const at = l.indexOf("=");
-        return [l.slice(4, at), l.slice(at + 1)];
-      }),
-    );
-    // Nothing of the caller's but PATH; the shell adds its own three names.
-    expect(Object.keys(env).filter((k) => !["PWD", "SHLVL", "_", "OLDPWD"].includes(k)).sort()).toEqual([
-      "DECKTERM_STATE_DIR",
-      "HOME",
-      "LANG",
-      "PATH",
-      "TMPDIR",
+    // The two test commands of CI's unit job, in its order.
+    const starts = calls(b.gateHome);
+    expect(starts.map((lines) => lines.filter((l) => l.startsWith("arg=")))).toEqual([
+      ["arg=run", "arg=test:push"],
+      ["arg=run", "arg=test:unit"],
     ]);
-    expect(env.HOME).toBe(b.gateHome);
-    expect(env.LANG).toBe("C.UTF-8");
-    expect(env.PATH).toBe(b.bin + ":/usr/bin:/bin");
-    // Short enough for a tmux socket below it, and gone afterwards.
-    expect(env.TMPDIR).toMatch(/^\/tmp\/dk\.[A-Za-z0-9]{6}$/);
-    expect(env.DECKTERM_STATE_DIR).toBe(env.TMPDIR + "/s");
-    expect(lines).toContain("state=absent");
-    expect(lines).toContain("tmp=folder");
-    expect(existsSync(env.TMPDIR!)).toBe(false);
+    const stateFolders: string[] = [];
+    for (const lines of starts) {
+      expect(lines).toContain("cwd=" + repoRoot);
+      const env = Object.fromEntries(
+        lines.filter((l) => l.startsWith("env:")).map((l) => {
+          const at = l.indexOf("=");
+          return [l.slice(4, at), l.slice(at + 1)];
+        }),
+      );
+      // Nothing of the caller's but PATH; the shell adds its own three names.
+      expect(Object.keys(env).filter((k) => !["PWD", "SHLVL", "_", "OLDPWD"].includes(k)).sort()).toEqual([
+        "DECKTERM_STATE_DIR",
+        "HOME",
+        "LANG",
+        "PATH",
+        "TMPDIR",
+      ]);
+      expect(env.HOME).toBe(b.gateHome);
+      expect(env.LANG).toBe("C.UTF-8");
+      expect(env.PATH).toBe(b.bin + ":/usr/bin:/bin");
+      // Short enough for a tmux socket below it, and gone afterwards.
+      expect(env.TMPDIR).toMatch(/^\/tmp\/dk\.[A-Za-z0-9]{6}$/);
+      expect(env.DECKTERM_STATE_DIR!.startsWith(env.TMPDIR + "/")).toBe(true);
+      expect(lines).toContain("state=absent");
+      expect(lines).toContain("tmp=folder");
+      expect(existsSync(env.TMPDIR!)).toBe(false);
+      stateFolders.push(env.DECKTERM_STATE_DIR!);
+    }
+    // Each command gets a state folder that does not exist yet: the unit tests
+    // must see DeckTerm create theirs, also after the push tests made one.
+    expect(new Set(stateFolders).size).toBe(2);
+    expect(stateFolders[1]).toMatch(/\/s$/);
     expect((Bun.spawnSync(["stat", "-c", "%a", b.gateHome]).stdout.toString()).trim()).toBe("700");
   });
 
@@ -116,6 +140,19 @@ describe("tests/unit-gate.sh", () => {
     mkdirSync(b.gateHome, { recursive: true });
     writeFileSync(join(b.gateHome, "exit-code"), "7\n");
     expect(run(b).code).toBe(7);
+  });
+
+  test("when one of the two commands fails the other still runs, and the run fails with the first failure's status", () => {
+    const pushRed = box();
+    mkdirSync(pushRed.gateHome, { recursive: true });
+    writeFileSync(join(pushRed.gateHome, "exit-code.test:push"), "3\n");
+    expect(run(pushRed).code).toBe(3);
+    expect(calls(pushRed.gateHome).length).toBe(2);
+    const unitRed = box();
+    mkdirSync(unitRed.gateHome, { recursive: true });
+    writeFileSync(join(unitRed.gateHome, "exit-code.test:unit"), "5\n");
+    expect(run(unitRed).code).toBe(5);
+    expect(calls(unitRed.gateHome).length).toBe(2);
   });
 
   test("a .deckterm folder that appears in the tests' home fails the run, also when the tests passed", () => {

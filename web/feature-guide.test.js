@@ -261,3 +261,22 @@ test("the Next line names what the button says", () => {
   expect(text).toContain("Next done");
   expect(text.length).toBeLessThanOrEqual(MAX_DESCRIPTION_LENGTH);
 });
+
+test("the Compose sheet's Add photo button and its intro say what a photo does", () => {
+  const line = describeAction("compose-photo");
+  expect(line).toMatch(/photo/i);
+  expect(line).toMatch(/path/);
+  expect(line.length).toBeLessThanOrEqual(MAX_DESCRIPTION_LENGTH);
+  expect(PANEL_INTROS.compose).toMatch(/photo/i);
+});
+
+// The session title (audit 2026-12-11, H3) is a tab behaviour like the
+// attention dot, so Help's "What's what" names it.
+test("What's what explains the session titles on tabs and Agents rows", () => {
+  const entry = WHATS_WHAT.find((e) => e.featureId === "session-title");
+  expect(entry?.title).toBe("Session titles");
+  const text = describeAction("session-title");
+  expect(text).toContain("title");
+  expect(text).toContain("folder");
+  expect(text.length).toBeLessThanOrEqual(MAX_DESCRIPTION_LENGTH);
+});

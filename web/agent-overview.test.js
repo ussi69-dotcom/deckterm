@@ -404,6 +404,27 @@ test("renderAgentListHtml: counts, Next, groups and escaped rows", () => {
   expect(none).toContain('title="Nothing needs you"');
 });
 
+// The session title (audit 2026-12-11, H3): three agents in one folder read
+// apart by their titles; the folder stays the group heading.
+test("renderAgentListHtml: rows show each agent's title, the folder heads the group", () => {
+  const html = renderAgentListHtml(
+    [
+      agent("a", { cwd: "/w/shop-api", agentStatus: "working", agentTitle: "Fix the login bug" }),
+      agent("b", { cwd: "/w/shop-api", agentStatus: "idle", agentTitle: "Write the payment tests" }),
+      agent("c", { cwd: "/w/shop-api", agentStatus: "idle", agentName: "codex", agentTitle: "Review the API docs" }),
+      agent("d", { cwd: "/w/shop-api", agentStatus: "idle", agentTitle: "<img src=x onerror=alert(1)>" }),
+      agent("e", { cwd: "/w/shop-api", agentStatus: "idle", agentTitle: "Named", name: "billing" }),
+    ],
+    {},
+  );
+  const titles = [...html.matchAll(/class="agents-row-title">([^<]*)</g)].map((m) => m[1]);
+  expect(titles.sort()).toEqual(
+    ["&lt;img src=x onerror=alert(1)&gt;", "Fix the login bug", "Review the API docs", "Write the payment tests", "billing"].sort(),
+  );
+  expect(html).toContain('<span class="agents-group-name">shop-api</span><span class="agents-group-count">5</span>');
+  expect(html).not.toContain("<img");
+});
+
 describe("showSummaryChip (phone)", () => {
   test("shown while an agent runs, hidden with nothing to say", () => {
     expect(showSummaryChip({ agents: 1, needsYou: 0, done: 0 })).toBe(true);

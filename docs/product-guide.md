@@ -29,7 +29,7 @@ The current product is shaped by four influences:
 - Desktop uses a compact top bar with primary actions for Files, Git, Palette, and More
 - Mobile uses a bottom action bar with Files, Git, Paste, and More
 - More opens the overflow surface for secondary utilities like Clipboard, Extra Keys, Wrap, Fullscreen, Fonts, and Help
-- Workspace labels follow cwd
+- Workspace labels follow cwd; a session in which an agent runs is named after the title the agent gave it (cleaned on the server, at most 60 characters), on its tab, in the Agents panel, in the palette's `@` list and in notices, so several agents in one folder read apart. The folder stays in the tooltip and as the Agents group heading
 - Workspace color is derived from cwd
 - Workspace signals can show:
   - running activity
@@ -43,6 +43,7 @@ The current product is shaped by four influences:
 - Better focus restoration when returning to a terminal
 - Virtual-keyboard-aware viewport handling
 - Touch paste support for text and images
+- Photos in the Compose sheet: the photo button opens the phone's camera or gallery, up to four pictures upload one after another, and Send types each saved path before the words. A photo over 3 MB or 3000 px is drawn smaller in the browser first (longer side 2560 px, JPEG)
 - Clipboard failure paths degrade gracefully instead of crashing
 
 ### 4. Built-in file operations
@@ -160,6 +161,8 @@ raw backend has no controlling tty, so the marker is silently dropped there.
 ### 9. Settings and everyday navigation
 
 Tools groups workspace actions, terminal utilities, and preferences; Edit layout remains available below those actions. Mobile uses a compact two-column arrangement. Settings focuses its search field on open, closes with Escape, and preserves a visible focus target across responsive layout changes. Server diagnostics live under Advanced.
+
+A server can carry a short name (`DECKTERM_INSTANCE_NAME`, for example `dev` or `Company`). It shows in the browser tab title (`dev · DeckTerm`, with the number of sessions waiting for you in front), beside the brand mark on a desktop and under the titles of the tools and Sessions sheets, so a command is not typed into the wrong server.
 
 Scrollback, window snapping, Git diff layout, auto-fetch, reconnect policy and destructive confirmation now control their advertised behavior. Formerly inert stored auto-fetch/confirmation choices require a safe reactivation, and historical scrollback is preserved during migration. Auto-fetch stays off until explicitly selected. Local pinned icons, fonts and diff assets load without runtime CDN requests.
 

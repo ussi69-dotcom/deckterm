@@ -27,6 +27,7 @@ import {
   tmuxPipeCommandLiteral,
 } from "../tmux-format";
 import { runBoundedCommand, type BoundedCommandResult } from "./bounded-command";
+import { decodeLogBytes, logTextEndOffset } from "./terminal-output-decoder";
 import {
   parseTmuxScrollState,
   TMUX_SCROLL_STATE_FORMAT,
@@ -308,6 +309,15 @@ export class TmuxServerUnavailableError extends Error {
   }
 }
 
+// tmux's own default is 2,000 lines (reasons on ensureServerOptions below).
+// createSession also sets it in front of new-session, see there.
+const TMUX_HISTORY_LIMIT_COMMAND: readonly string[] = Object.freeze([
+  "set-option",
+  "-g",
+  "history-limit",
+  "10000",
+]);
+
 // The server-wide options DeckTerm sets on its own tmux servers, as one tmux
 // command sequence (ensureServerOptions, applyServerOptionsIfRunning; the
 // reasons are on ensureServerOptions below). tmux ends a sequence at the
@@ -329,10 +339,7 @@ export const TMUX_SERVER_OPTION_COMMANDS: readonly string[] = Object.freeze([
   "#{==:#{get-clipboard},off}",
   "set-option -s set-clipboard on",
   ";",
-  "set-option",
-  "-g",
-  "history-limit",
-  "10000",
+  ...TMUX_HISTORY_LIMIT_COMMAND,
   ";",
   "set-option",
   "-g",
@@ -488,6 +495,16 @@ export class TmuxTerminalBackend implements TerminalBackend {
     });
     const createProc = await this.spawnTmux(
       [
+        // A window's history limit is read when the window is made, and a
+        // tmux before 3.8 never applies a later change to a window that
+        // exists. When this new-session starts the server, the options set
+        // after it (ensureServerOptions) come too late for its first window,
+        // which would keep tmux's 2,000 lines for its whole life: the first
+        // terminal after a restart, often an agent that runs for days. So
+        // the limit goes first, in the same tmux invocation, before the
+        // session exists. On a running server it repeats today's value.
+        ...TMUX_HISTORY_LIMIT_COMMAND,
+        ";",
         "new-session",
         "-d",
         "-s",
@@ -1146,11 +1163,36 @@ export class TmuxTerminalBackend implements TerminalBackend {
         return { chunk: "", offset };
       }
 
-      const nextOffset = fileStat.size;
-      const chunk = await Bun.file(pipePath).slice(offset, nextOffset).text();
-      return { chunk, offset: nextOffset };
+      // tmux appends output in the pieces it read it in, so the log can end
+      // inside a character: the read stops before it, and the next read
+      // takes it whole.
+      const bytes = await Bun.file(pipePath).slice(offset, fileStat.size).bytes();
+      const { text, consumed } = decodeLogBytes(bytes);
+      return { chunk: text, offset: offset + consumed };
     } catch {
       return { chunk: "", offset: currentOffset };
+    }
+  }
+
+  /**
+   * At most `maxBytes` of the pane log before `end` (what a new attach does
+   * not read), and whether that is the whole log up to there. Empty when the
+   * log cannot be read.
+   */
+  async readPipeTail(
+    pipePath: string | null | undefined,
+    end: number,
+    maxBytes: number,
+  ): Promise<{ text: string; wholeLog: boolean }> {
+    if (!pipePath || !(end > 0)) return { text: "", wholeLog: true };
+    try {
+      const size = (await stat(pipePath)).size;
+      const stop = Math.min(end, size);
+      const start = Math.max(0, stop - maxBytes);
+      const text = await Bun.file(pipePath).slice(start, stop).text();
+      return { text, wholeLog: start === 0 };
+    } catch {
+      return { text: "", wholeLog: true };
     }
   }
 
@@ -1493,7 +1535,10 @@ export class TmuxTerminalBackend implements TerminalBackend {
     }
 
     try {
-      return { pipePath, pipeOffset: (await stat(pipePath)).size };
+      // From the end of the log, but before a character tmux has written
+      // only part of, so the first read does not begin inside it.
+      const size = (await stat(pipePath)).size;
+      return { pipePath, pipeOffset: await logTextEndOffset(pipePath, size) };
     } catch {
       return { pipePath, pipeOffset: 0 };
     }
