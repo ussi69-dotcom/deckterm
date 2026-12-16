@@ -29,7 +29,11 @@ import {
   downloadHeaders,
 } from "./services/transfers";
 import { allowSlowAnswer } from "./services/slow-answers";
-import { runCommandGroup } from "./services/bounded-command";
+import {
+  GROUP_OUTPUT_MAX_BYTES,
+  runCommandGroup,
+  type GroupCommandResult,
+} from "./services/bounded-command";
 import { acquireStateOwnership } from "./services/state-ownership";
 import {
   closedReplaceUndos,
@@ -7086,6 +7090,44 @@ let gitNetworkTimeoutMs = 30_000;
 let gitGroupObserver: ((pgid: number) => void) | undefined;
 /** For tests: a shorter limit for network git, and an observer of the
  *  process group of each direct git call. */
+/**
+ * What runGit answers for a direct git call (services/bounded-command.ts,
+ * runCommandGroup). Success only when git ended with 0, the output was not
+ * cut at the size limit AND the end of stdout was seen. When git ended with
+ * 0 but something it started kept stdout open past the drain, the output may
+ * be incomplete, so the call fails with a plain sentence; for a write (a
+ * commit, a push) the change may still have happened, and the page's next
+ * refresh shows it (before this slice such a call never answered at all). A
+ * stderr that did not end does not make a call fail. A stopped call says why
+ * when git itself wrote nothing, so the panel's notice is not only "Git
+ * fetch failed: git fetch failed". No caller reads more from stderr than
+ * git's own first line (the not-a-repository check) or the root helper's
+ * prefixes, which these sentences never start with.
+ */
+export function gitCallResult(
+  result: GroupCommandResult,
+  timeoutMs: number,
+): { ok: boolean; stderr: string } {
+  const gitStderr = result.stderr;
+  const stopped = result.tooLarge
+    ? `git wrote more than ${GROUP_OUTPUT_MAX_BYTES / 1024 / 1024} MiB and was stopped`
+    : result.timedOut
+      ? `git did not finish within ${Math.round(timeoutMs / 1000)} seconds and was stopped`
+      : "";
+  if (stopped) {
+    return { ok: false, stderr: gitStderr.trim() ? gitStderr : stopped };
+  }
+  if (result.code === 0 && !result.stdoutEnded) {
+    const held =
+      "git ended, but something it started kept its output open, so the result may be incomplete";
+    return {
+      ok: false,
+      stderr: gitStderr.trim() ? `${gitStderr.replace(/\n*$/, "")}\n${held}` : held,
+    };
+  }
+  return { ok: result.code === 0, stderr: gitStderr };
+}
+
 export function setGitCallSeamsForTests(seams: {
   networkTimeoutMs?: number;
   onGitGroup?: (pgid: number) => void;
@@ -17398,7 +17440,7 @@ export function createWebApp(
     // most about 2 s later; before, git alone got SIGTERM and a surviving
     // helper kept its stderr open, so the call never answered
     // (services/bounded-command.ts, runCommandGroup).
-    const { stdout: output, stderr, code } = await runCommandGroup(
+    const result = await runCommandGroup(
       ["git", ...hardened.argv],
       {
         cwd,
@@ -17414,7 +17456,8 @@ export function createWebApp(
         onStart: gitGroupObserver,
       },
     );
-    return { ok: code === 0, output, stderr, code };
+    const { ok, stderr } = gitCallResult(result, timeoutMs);
+    return { ok, output: result.stdout, stderr, code: result.code };
   }
 
   // Standards-based Web Push. Enabling is per device, while ownership is

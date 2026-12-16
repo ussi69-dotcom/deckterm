@@ -196,29 +196,74 @@ leaves any child running. No helper in the code stopped a whole process group.
 **The cure.** `runCommandGroup` (services/bounded-command.ts) starts the command with
 `Bun.spawn({ detached: true })`, which calls setsid(): the command leads a new session and process
 group whose id is its pid, without a controlling terminal (no `setsid` binary is needed; Bun
-1.3.5 does it in the child before exec). At the limit the whole group gets SIGTERM
-(`process.kill(-pgid, "SIGTERM")`), 1 s later (`GROUP_KILL_GRACE_MS`) what is left gets
-SIGKILL, and 1 s after that (`GROUP_DRAIN_MS`) the reads are given up if a pipe is still open
-(only a process that left the group could hold one). So a call answers at most about 2 s after
-its limit, with the answer it always gave a failed call: `{ ok: false, output, stderr, code }`
-with code 143 (SIGTERM) or 137 (SIGKILL), which the network routes turn into 400 "Git push/pull/
-fetch failed". Signals go only to a group whose call has not settled, and the kernel does not
-reuse a pid as a new group id while any member of the old group lives. A call that ends in time is
-unchanged: same arguments, same environment, both pipes read to their end and decoded as
-Response.text() did (a byte order mark dropped, invalid bytes replaced). `runGit` uses it for
-every direct git call (reads with their 10 s, network actions with 30 s), so the Git panel's
-reads also leave nothing behind when a hook or a helper outlives git. A side effect: git and its
-children never have a controlling terminal, so neither ssh nor gpg can ask on one; under systemd
-DeckTerm never had one anyway.
+1.3.5 does it in the child before exec). A call ends in one of three ways:
+
+- It ends by itself: git exits and both pipes reach their end. Read exactly as before: same
+  arguments, same environment, both pipes to their end, decoded as Response.text() did (a byte
+  order mark dropped, invalid bytes replaced); a failed read is thrown, as before.
+- Git exits by itself before the limit while a pipe is still open (a background child of a hook
+  that left the group holds it): the pipes get an idle limit of 1 s (`GROUP_DRAIN_MS`): each
+  chunk with bytes starts the wait again (an empty one does not), and the wait is declared over
+  only after the reads had a whole turn of the event loop, so a late loop does not cut output that
+  was waiting in the pipe. A last bound of 3 s from git's exit (`GROUP_DRAIN_MAX_MS`) ends a pipe
+  that keeps trickling; 3 s keep a call within its limit + 3 s, under the 5 s margin of the
+  per-request limits above. Either way only the reads stop: the call returns git's own exit code
+  with everything read, marked `pipesHeld`, and says for each pipe whether its end was seen
+  (`stdoutEnded`, `stderrEnded`). Nothing is signalled; that child is left alone, as in a
+  terminal. This is also the path of most ordinary calls (git's exit is often seen before the end
+  of its pipes), which then end as soon as the pipes do. runGit (`gitCallResult` in server.ts)
+  reports success only when git ended with 0, the output was not cut AND stdout ended; when git
+  ended with 0 but stdout did not end, the call fails with "git ended, but something it started
+  kept its output open, so the result may be incomplete". For a write (a commit, a push) the
+  change may still have happened; the page's next refresh shows it (before this slice such a call
+  never answered at all). A stderr that did not end does not make a call fail.
+- The time limit, or the output limit of 64 MiB for stdout and stderr together
+  (`GROUP_OUTPUT_MAX_BYTES`), fires while git has not ended: the whole group gets SIGTERM (`process.kill(-pgid,
+  "SIGTERM")`), and 1 s later (`GROUP_KILL_GRACE_MS`) SIGKILL, also when the call has answered by
+  then (an unref'd timer: a child that ignores SIGTERM and closed its pipes would survive
+  otherwise). 1 s after the SIGKILL the reads are given up and the call answers at once, without
+  waiting any longer for git. So a stopped call answers at most about 2 s after its limit: `{ ok:
+  false, output, stderr, code }` with code 143 (SIGTERM) or 137 (SIGKILL), or 124
+  (`GROUP_STOPPED_CODE`) when git reported nothing or 0, which the network routes turn into 400
+  "Git push/pull/fetch failed". When git wrote nothing to stderr, runGit puts a plain sentence
+  there ("git did not finish within 30 seconds and was stopped", or "git wrote more than 64 MiB
+  and was stopped"); no caller reads stderr in a way this changes (the not-a-repository check reads
+  git's first line, the root helper's prefixes are never this sentence). The output limit reached
+  after git ended only stops the reads. A group is stopped at most once per call, by one function
+  that also serves a call that threw.
+
+Why the signals reach only this call's processes: the SIGTERM is sent only while DeckTerm has not
+seen git end (its exit has not been reported here); until git is reaped its pid cannot be given to
+another process, so the group id is still this call's, and Bun reports the exit when it reaps git.
+The SIGKILL follows after the grace on a timer, which a blocked event loop can delay; by then git
+may have been reaped and the group emptied, and its id could name another group only if the
+kernel's pid counter wrapped (pid_max, at least 32,768 process starts) between that reaping and the
+SIGKILL. A git that was seen ending by itself before a limit is never signalled. A signal that fails
+for another reason than "no such group" is kept in the result (`signalError`), or logged in one line
+when the call has already answered. A call that throws (an observer that fails, a read error) first
+lets a pending report of git's exit run, then stops what it started through the same one stop;
+its timers do not outlive it except that SIGKILL.
+
+Why 64 MiB: no caller of runGit caps its output (diff, show, log and status return what git
+prints), so this is the only bound against a hook or a pathological repository filling memory
+within the time limit (chunks, the joined buffer and the string are three copies). The largest
+honest outputs are a whole working tree's diff or status and `git show` of one file at a ref; the
+editor already refuses files over 2 MiB, and a JSON answer of 64 MiB is far past what the panels
+can show. An honest call could pass it only with `git show` of a file over 64 MiB, which the
+page cannot show either.
+
+`runGit` uses it for every direct git call (reads with their 10 s, network actions with 30 s), so
+the Git panel's reads also leave nothing in the group behind when a helper outlives git. A side
+effect: git and its children never have a controlling terminal, so nothing can ask on one; under
+systemd DeckTerm never had one anyway.
 
 **A remote that asks for a name or a password.** `runGit` sets `GIT_TERMINAL_PROMPT=0`, so git's
 own prompt fails at once. The environment keeps `HOME` and `SSH_AUTH_SOCK`
 (services/terminal-env.ts), so the person's credential helper and ssh agent apply; `DISPLAY`,
-`SSH_ASKPASS` and `GIT_ASKPASS` are not passed, so no graphical prompt opens. ssh has no
-`BatchMode`, but without a controlling terminal (now always, through setsid) it cannot ask and
-fails at once. A credential helper that waits on its own (a device login, for example) was
-unbounded before and now ends at the 30 s with the rest of the group. No environment change was
-needed.
+`SSH_ASKPASS` and `GIT_ASKPASS` are not passed by DeckTerm. Without a controlling terminal ssh
+cannot ask on a terminal. Whatever waits in another way (a credential helper, an askpass program
+named in the person's git configuration, a hook) can still wait, but now only until the time limit,
+and it ends with the group. No environment change was made.
 
 **Measured on the private instance** (port 4297, `POST /api/git/fetch` in a repository whose
 origin is an http address that accepts the connection and never answers):
@@ -229,9 +274,9 @@ origin is an http address that accepts the connection and never answers):
 | After | 400 `{"error":"Git fetch failed","message":"git fetch failed"}` after 30.1 s | none |
 
 **What the page shows.** The Git panel's Fetch, Pull and Push show `formatGitError`
-(web/git-error.js): "Git fetch failed: git fetch failed" (git prints nothing when it is stopped,
-so the route's own fallback becomes the detail). That is true but does not say why; the page was
-not changed. Auto-fetch (web/app.js runAutoFetch, on the interval set in Settings) shows nothing
+(web/git-error.js): now "Git fetch failed: git did not finish within 30 seconds and was stopped"
+(before the fix round "Git fetch failed: git fetch failed", because git prints nothing when it is
+stopped). The page was not changed. Auto-fetch (web/app.js runAutoFetch, on the interval set in Settings) shows nothing
 and simply tries again at the next interval; before this change each of those tries against a
 silent remote left a request open and two helper processes running.
 
