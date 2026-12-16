@@ -833,7 +833,10 @@ export class BrokeredTmuxBackend implements TerminalBackend {
       try {
         const tail = Buffer.alloc(size - from);
         const read = readSync(fd, tail, 0, tail.length, from);
-        return from + completeUtf8Length(tail.subarray(0, read));
+        // A short read (the spool changed under it): what the missing bytes
+        // are is unknown, so no boundary is guessed from a part of them.
+        if (read !== tail.length) return size;
+        return from + completeUtf8Length(tail);
       } catch {
         return size;
       }

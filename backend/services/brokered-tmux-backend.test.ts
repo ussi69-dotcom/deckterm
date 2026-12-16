@@ -1060,3 +1060,28 @@ test("an attach whose last spool bytes cannot be read starts at the size, never 
   const { pipeOffset } = await b.attach(S1, { cwd: "/home/me", cols: 80, rows: 24, terminal: {} } as any);
   expect(pipeOffset).toBe(3 * MiB);
 });
+
+// The review of this fix: a read that returns fewer bytes than asked for
+// throws nothing. A boundary guessed from part of the tail would put the
+// start before bytes the reader then reads again.
+test("an attach whose last spool bytes come back short starts at the size", async () => {
+  const spool = join(dir, S1, "pipe.log");
+  await mkdir(join(dir, S1), { recursive: true });
+  writeFileSync(spool, Buffer.concat([Buffer.alloc(4095, "o"), Buffer.from("ABC")]));
+  const b = new BrokeredTmuxBackend({
+    namespace: "deckterm-dev",
+    captureRoot: dir,
+    exec: { uid: process.getuid!(), gid: process.getgid!(), osUsername: "me" },
+    pipeFs: {
+      openSync,
+      fstatSync,
+      closeSync,
+      readSync: ((_fd: number, buffer: Buffer) => {
+        buffer[0] = 0xf0; // the lead byte of a 4-byte character, alone
+        return 1;
+      }) as any,
+    },
+  });
+  const { pipeOffset } = await b.attach(S1, { cwd: "/home/me", cols: 80, rows: 24, terminal: {} } as any);
+  expect(pipeOffset).toBe(4098);
+});
