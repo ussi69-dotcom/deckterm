@@ -173,26 +173,36 @@ export function bunAttemptFailure(r: { code: number | null; out: string }): stri
   const why =
     r.code === 124 || r.code === 137
       ? "it did not finish within " + BUN_ATTEMPT_SECONDS + " seconds and was stopped"
-      : "it exited with " + r.code;
+      : r.code === 0
+        ? "it exited with 0 but ~/.bun/bin/bun is not there"
+        : "it exited with " + r.code;
   return why + (last ? '; its last line: "' + last.slice(0, 200) + '"' : "");
 }
 
 /**
  * Runs the documented Bun command (attempt runs one argv as the account), and
  * once more when the first attempt fails or times out, saying so in the job
- * log. Gives back the last attempt's result.
+ * log. landed says whether ~/.bun/bin/bun is there: the command is a pipe, so
+ * when its curl fails fast bash reads an empty script and the pipe exits 0
+ * with nothing installed; such an attempt counts as failed too. Gives back
+ * the last attempt's result.
  */
 export async function installBunWithOneRetry(
   command: string,
   attempt: (argv: string[], timeoutMs: number) => Promise<{ code: number | null; out: string }>,
+  landed: () => Promise<boolean>,
   say: (line: string) => void,
 ): Promise<{ code: number | null; out: string; attempts: number }> {
-  const first = await attempt(bunAttemptArgv(command), BUN_ATTEMPT_RUNNER_MS);
-  if (first.code === 0) return { ...first, attempts: 1 };
+  const once = async () => {
+    const r = await attempt(bunAttemptArgv(command), BUN_ATTEMPT_RUNNER_MS);
+    return { ...r, ok: r.code === 0 && (await landed()) };
+  };
+  const first = await once();
+  if (first.ok) return { code: first.code, out: first.out, attempts: 1 };
   say("the first attempt of the documented Bun command failed (" + bunAttemptFailure(first) + "); trying it once more");
-  const second = await attempt(bunAttemptArgv(command), BUN_ATTEMPT_RUNNER_MS);
-  if (second.code !== 0) say("the second attempt failed too (" + bunAttemptFailure(second) + ")");
-  return { ...second, attempts: 2 };
+  const second = await once();
+  if (!second.ok) say("the second attempt failed too (" + bunAttemptFailure(second) + ")");
+  return { code: second.code, out: second.out, attempts: 2 };
 }
 
 /** The installer's options for this test: the guide's command in

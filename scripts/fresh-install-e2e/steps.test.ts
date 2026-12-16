@@ -179,7 +179,7 @@ describe("the job follows the guide", () => {
       const p = [...PHASES, ...S.SIGNIN_PHASES, ...S.RESTORE_PHASES, ...S.GUIDE_PHASES].find((q) => q.id === id)!;
       expect([id, p.limitSeconds]).toEqual([id, S.BUN_STEP_LIMIT_SECONDS]);
     }
-    const runWith = async (codes: number[]) => {
+    const runWith = async (codes: number[], landed: boolean[] = codes.map((code) => code === 0)) => {
       const said: string[] = [];
       const seen: Array<[string[], number]> = [];
       const r = await S.installBunWithOneRetry(
@@ -188,6 +188,7 @@ describe("the job follows the guide", () => {
           seen.push([argv, timeoutMs]);
           return { code: codes[seen.length - 1]!, out: "curl: (28) Operation timed out\n" };
         },
+        async () => landed[seen.length - 1]!,
         (line) => said.push(line),
       );
       return { code: r.code, attempts: r.attempts, said, timeouts: seen.map(([, t]) => t) };
@@ -202,6 +203,11 @@ describe("the job follows the guide", () => {
     const twice = await runWith([1, 1]);
     expect(twice.code).toBe(1);
     expect(twice.said[1]).toStartWith("the second attempt failed too (it exited with 1;");
+    // The pipe exits 0 when its curl fails fast (bash reads an empty script):
+    // no program, so that attempt failed too.
+    const empty = await runWith([0, 0], [false, true]);
+    expect({ code: empty.code, attempts: empty.attempts, lines: empty.said.length }).toEqual({ code: 0, attempts: 2, lines: 1 });
+    expect(empty.said[0]).toStartWith("the first attempt of the documented Bun command failed (it exited with 0 but ~/.bun/bin/bun is not there;");
   });
 
   test("the guide names what the job had to do on its own (account, unzip, reaching the account's systemd)", () => {
