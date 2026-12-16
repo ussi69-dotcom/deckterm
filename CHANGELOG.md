@@ -7,6 +7,8 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.10] - 2026-12-16
+
 ### Fixed
 
 - A Git panel fetch, pull or push from a remote that accepts the connection and never answers now ends with "Git fetch failed" (or pull, push) after 30 seconds and leaves no process behind. Before, git was stopped but its helper kept running, so the panel waited without end and every automatic fetch against such a remote left two more processes on the server. Every git call of the panels now runs in a process group of its own that is stopped as a whole at its limit.
