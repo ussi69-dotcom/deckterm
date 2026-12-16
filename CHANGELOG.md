@@ -7,6 +7,8 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.8] - 2026-12-16
+
 ### Added
 
 - An optional name for each DeckTerm server, `DECKTERM_INSTANCE_NAME` (for example `dev`, `OVH` or `Company`), so that with several DeckTerm tabs open a command is not typed into the wrong server. The browser tab title becomes "dev · DeckTerm", with the number of sessions that wait for you in front ("(2) dev · DeckTerm"). On a desktop the name stands beside the brand mark in the toolbar: when the tabs need the room, the mark gives way first and the name shrinks, and it hides only where keeping it would push a tab into a second row. The tools and Sessions sheets show it under their titles, which is where a phone shows it. The name is plain text of at most 32 characters with no control or invisible characters; another value is ignored with one warning at start-up that does not repeat it. The page reads the name from the status answer, which is behind the sign-in wherever DeckTerm has one, never from `/api/health`. Without the setting the page looks as before.
