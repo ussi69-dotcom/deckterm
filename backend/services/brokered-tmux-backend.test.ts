@@ -1001,3 +1001,62 @@ test("a new-session refused for its folder throws the start-folder refusal; othe
     expect(refusedLine(wrong, "deckterm-broker: chdir('/srv/p') failed as user: x")).toBe(false);
   }
 });
+
+
+// Lead B of the review follow-up: an attach (a re-attach, or a restore after a
+// service restart) starts reading the spool at its end, as the shared-server
+// reader does, before a character written only in part. It used to start at
+// what one read from 0 reached: for a spool between 1 MiB and 8 MiB that was
+// 1 MiB, so the polls after it read the old output again (its markers, titles
+// and "needs input" / "done" escapes, which push notifications).
+test("an attach starts reading the spool at its end, whatever its size", async () => {
+  const MiB = 1024 * 1024;
+  const b = selfBackend(dir);
+  const spool = join(dir, S1, "pipe.log");
+  await mkdir(join(dir, S1), { recursive: true });
+  const attach = async () =>
+    (await b.attach(S1, { cwd: "/home/me", cols: 80, rows: 24, terminal: {} } as any)).pipeOffset;
+  const cases: Array<[string, Buffer]> = [
+    ["empty", Buffer.alloc(0)],
+    ["small", Buffer.from("hello")],
+    ["2 MiB", Buffer.alloc(2 * MiB, "o")],
+    ["7.5 MiB", Buffer.alloc(7.5 * MiB, "o")],
+  ];
+  for (const [name, body] of cases) {
+    writeFileSync(spool, body);
+    expect({ name, offset: await attach() }).toEqual({ name, offset: body.length });
+  }
+  // Over the kept part, with a hole in front (the capture program's trim).
+  sparseSpool(spool, 12 * MiB, Buffer.alloc(8 * MiB, "y"));
+  expect(await attach()).toBe(20 * MiB);
+  // A character written only in part: the start is before it, so the first
+  // read takes it whole.
+  const emoji = Buffer.from("🙂");
+  writeFileSync(spool, Buffer.concat([Buffer.alloc(2 * MiB, "o"), emoji.subarray(0, 2)]));
+  expect(await attach()).toBe(2 * MiB);
+  // No spool yet (a new session): 0, as before.
+  rmSync(spool);
+  expect(await attach()).toBe(0);
+});
+
+test("an attach whose last spool bytes cannot be read starts at the size, never at 0", async () => {
+  const MiB = 1024 * 1024;
+  const spool = join(dir, S1, "pipe.log");
+  await mkdir(join(dir, S1), { recursive: true });
+  writeFileSync(spool, Buffer.alloc(3 * MiB, "o"));
+  const b = new BrokeredTmuxBackend({
+    namespace: "deckterm-dev",
+    captureRoot: dir,
+    exec: { uid: process.getuid!(), gid: process.getgid!(), osUsername: "me" },
+    pipeFs: {
+      openSync,
+      fstatSync,
+      closeSync,
+      readSync: (() => {
+        throw new Error("EIO");
+      }) as any,
+    },
+  });
+  const { pipeOffset } = await b.attach(S1, { cwd: "/home/me", cols: 80, rows: 24, terminal: {} } as any);
+  expect(pipeOffset).toBe(3 * MiB);
+});

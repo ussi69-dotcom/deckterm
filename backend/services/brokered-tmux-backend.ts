@@ -33,7 +33,7 @@ import type {
   TmuxSessionLiveness,
 } from "./tmux-terminal-backend";
 import type { TmuxScrollState } from "./tmux-scroll-state";
-import { decodeLogBytes } from "./terminal-output-decoder";
+import { completeUtf8Length, decodeLogBytes } from "./terminal-output-decoder";
 
 /**
  * B2 brokered tmux backend (design §5). A per-uid `TerminalBackend` whose every
@@ -799,10 +799,55 @@ export class BrokeredTmuxBackend implements TerminalBackend {
     if (await this.shouldArmPipe(sessionName)) {
       await this.control(sessionName, ["pipe-pane", "-o", "-t", sessionName]);
     }
-    // Offset starts at the current spool size (fd-safe stat via readPipeDelta
-    // machinery: a 0-return offset just means "start from 0").
-    const delta = await this.readPipeDelta(pipePath, 0);
-    return { pipePath, pipeOffset: delta.offset };
+    return { pipePath, pipeOffset: this.pipeStartOffset(pipePath) };
+  }
+
+  /**
+   * Where a reader that starts fresh (a create, an attach, a restore after a
+   * restart) begins: the end of the spool, before a character the capture
+   * program has written only part of, as the shared-server reader does
+   * (logTextEndOffset). Everything before it is output from before this
+   * attach: read again, its markers, titles and "needs input" / "done"
+   * escapes would act a second time (a repeated push notification). This
+   * once started at what one read from 0 reached, which for a spool between
+   * 1 MiB and 8 MiB was 1 MiB, not the end.
+   *
+   * The same guarded descriptor as readPipeDelta (O_NOFOLLOW, a regular file
+   * of the expected owner with one link): a spool that fails the guards, or
+   * none yet, gives 0. When only the read of the last bytes fails, the size:
+   * never 0, which would read the whole spool again.
+   */
+  private pipeStartOffset(pipePath: string): number {
+    const { openSync, fstatSync, readSync, closeSync } = this.pipeFs;
+    let fd: number | null = null;
+    try {
+      fd = openSync(
+        pipePath,
+        fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+      );
+      const st = fstatSync(fd);
+      if (!st.isFile() || st.uid !== this.exec.uid || st.nlink !== 1) return 0;
+      const size = st.size;
+      if (size <= 0) return 0;
+      const from = Math.max(0, size - 3);
+      try {
+        const tail = Buffer.alloc(size - from);
+        const read = readSync(fd, tail, 0, tail.length, from);
+        return from + completeUtf8Length(tail.subarray(0, read));
+      } catch {
+        return size;
+      }
+    } catch {
+      return 0;
+    } finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {
+          // already closed
+        }
+      }
+    }
   }
 }
 
