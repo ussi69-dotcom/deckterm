@@ -29,6 +29,7 @@ import {
   downloadHeaders,
 } from "./services/transfers";
 import { allowSlowAnswer } from "./services/slow-answers";
+import { runCommandGroup } from "./services/bounded-command";
 import { acquireStateOwnership } from "./services/state-ownership";
 import {
   closedReplaceUndos,
@@ -7075,6 +7076,21 @@ let changeFailedRetryMs = 200;
 /** For tests: the wait between two tries of a `change_failed` row. */
 export function setChangeFailedRetryMsForTests(ms: number): void {
   changeFailedRetryMs = ms;
+}
+
+// A network git call (push, pull, fetch) is stopped after this long, with
+// every process it started (runGit, services/bounded-command.ts).
+let gitNetworkTimeoutMs = 30_000;
+// Tests: told the process group of each direct git call as it starts.
+let gitGroupObserver: ((pgid: number) => void) | undefined;
+/** For tests: a shorter limit for network git, and an observer of the
+ *  process group of each direct git call. */
+export function setGitCallSeamsForTests(seams: {
+  networkTimeoutMs?: number;
+  onGitGroup?: (pgid: number) => void;
+}): void {
+  if (seams.networkTimeoutMs !== undefined) gitNetworkTimeoutMs = seams.networkTimeoutMs;
+  gitGroupObserver = seams.onGitGroup;
 }
 
 /**
@@ -17373,26 +17389,27 @@ export function createWebApp(
     // execute there. Writes keep the user's hooks. The broker git profile
     // applies its own fixed hardening.
     const hardened = hardenGitInvocation(args);
-    const proc = Bun.spawn(["git", ...hardened.argv], {
-      cwd,
-      stdout: "pipe",
-      stderr: "pipe",
-      // Git writes keep the user's repo hooks: user code, so no service
-      // secrets (terminal-env.ts).
-      env: {
-        ...sanitizeTerminalEnv(process.env),
-        GIT_TERMINAL_PROMPT: "0",
-        ...hardened.env,
-        ...extraEnv,
+    // In a process group of its own: at the limit git AND the helpers it
+    // started (git-remote-http, ssh) are stopped, and the call answers at
+    // most about 2 s later; before, git alone got SIGTERM and a surviving
+    // helper kept its stderr open, so the call never answered
+    // (services/bounded-command.ts, runCommandGroup).
+    const { stdout: output, stderr, code } = await runCommandGroup(
+      ["git", ...hardened.argv],
+      {
+        cwd,
+        // Git writes keep the user's repo hooks: user code, so no service
+        // secrets (terminal-env.ts).
+        env: {
+          ...sanitizeTerminalEnv(process.env),
+          GIT_TERMINAL_PROMPT: "0",
+          ...hardened.env,
+          ...extraEnv,
+        },
+        timeoutMs,
+        onStart: gitGroupObserver,
       },
-    });
-    const timeoutId = setTimeout(() => proc.kill(), timeoutMs);
-    const [output, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    clearTimeout(timeoutId);
+    );
     return { ok: code === 0, output, stderr, code };
   }
 
@@ -18850,7 +18867,7 @@ export function createWebApp(
       if (!networkChange.ok) return networkChange.response;
       let result: Awaited<ReturnType<typeof runGit>>;
       try {
-        result = await runGit(g.git, args, 30000);
+        result = await runGit(g.git, args, gitNetworkTimeoutMs);
       } catch (err) {
         await networkChange.failed();
         throw err;
