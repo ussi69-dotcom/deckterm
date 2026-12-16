@@ -2215,7 +2215,10 @@ test("a fetch from a remote that never answers ends soon after its limit and lea
     const elapsed = performance.now() - started;
     // The answer the route always gave a failed fetch.
     expect(res.status).toBe(400);
-    expect(((await res.json()) as any).error).toBe("Git fetch failed");
+    const answer = (await res.json()) as any;
+    expect(answer.error).toBe("Git fetch failed");
+    // git wrote nothing; the message says why the call ended.
+    expect(answer.message).toContain("did not finish within");
     // Limit 0.8 s, then at most 1 s to SIGKILL and 1 s for the pipes; the
     // rest is room for a loaded host (the whole gate runs at once).
     expect(elapsed).toBeLessThan(8_000);
@@ -2265,4 +2268,139 @@ test("at its limit the whole group ends, also a child that ignores SIGTERM and h
   // 0.5 + 0.3 + 0.3 s, with room for a loaded host.
   expect(elapsed).toBeLessThan(6_000);
   expect(await groupGoneWithin(pgid, 3_000)).toBe(true);
+}, 20_000);
+
+// ── runCommandGroup after the review (second slice, fix round) ──
+
+// A stand-in for a spawned process, for the cases a real one cannot show.
+// Its pid is that of a real `sleep` of this test in a group of its own, so a
+// signal sent to "its" group reaches nothing else.
+function standIn(opts: {
+  pid: number;
+  exited: Promise<number>;
+  stdout?: ReadableStream<Uint8Array>;
+  stderr?: ReadableStream<Uint8Array>;
+}) {
+  const ended = () => new ReadableStream<Uint8Array>({ start: (c) => c.close() });
+  return () => ({
+    pid: opts.pid,
+    exited: opts.exited,
+    exitCode: null,
+    stdout: opts.stdout ?? ended(),
+    stderr: opts.stderr ?? ended(),
+  });
+}
+
+function ownSleep() {
+  return Bun.spawn(["sleep", "60"], { detached: true, stdout: "ignore", stderr: "ignore" });
+}
+
+test("after the last limit the call answers at once, even when its leader is never reaped", async () => {
+  const sleeper = ownSleep();
+  try {
+    const never = new Promise<number>(() => {});
+    const held = () => new ReadableStream<Uint8Array>({ start() {} });
+    const started = performance.now();
+    const res = await runCommandGroup(["git", "never-runs"], {
+      timeoutMs: 200,
+      graceMs: 200,
+      drainMs: 200,
+      spawn: standIn({ pid: sleeper.pid, exited: never, stdout: held(), stderr: held() }),
+    } as any);
+    expect(performance.now() - started).toBeLessThan(6_000);
+    expect(res.timedOut).toBe(true);
+    expect(res.code).toBe(124);
+  } finally {
+    try { process.kill(-sleeper.pid, "SIGKILL"); } catch {}
+  }
+}, 20_000);
+
+test("a child that ignores SIGTERM and closed its pipes still gets SIGKILL after the grace", async () => {
+  let pgid = 0;
+  try {
+    const res = await runCommandGroup(
+      ["sh", "-c", "(trap '' TERM; exec sleep 60 >/dev/null 2>&1 </dev/null) & wait"],
+      { timeoutMs: 400, graceMs: 300, drainMs: 300, onStart: (id) => (pgid = id) },
+    );
+    expect(res.timedOut).toBe(true);
+    // The SIGKILL may come after the answer; it must come.
+    expect(await groupGoneWithin(pgid, 6_000)).toBe(true);
+  } finally {
+    try { process.kill(-pgid, "SIGKILL"); } catch {}
+  }
+}, 20_000);
+
+test("git that ends by itself while a child that left its group holds a pipe: git's code after the drain, the child is left alone", async () => {
+  let childPid = 0;
+  try {
+    const started = performance.now();
+    const res = await runCommandGroup(["sh", "-c", "setsid sleep 60 & echo $!; exit 5"], {
+      timeoutMs: 10_000,
+      graceMs: 300,
+      drainMs: 300,
+    } as any);
+    const elapsed = performance.now() - started;
+    childPid = Number(res.stdout.trim());
+    expect(res.code).toBe(5);
+    expect(res.timedOut).toBe(false);
+    expect((res as any).pipesHeld).toBe(true);
+    expect(childPid).toBeGreaterThan(1);
+    // Well before the 10 s limit: no wait for the limit, no signal.
+    expect(elapsed).toBeLessThan(8_000);
+    expect(() => process.kill(childPid, 0)).not.toThrow();
+  } finally {
+    if (childPid > 1) try { process.kill(childPid, "SIGKILL"); } catch {}
+  }
+}, 20_000);
+
+test("a read error is thrown, never passed off as a complete output", async () => {
+  const sleeper = ownSleep();
+  try {
+    const broken = new ReadableStream<Uint8Array>({
+      start: (c) => {
+        c.enqueue(new TextEncoder().encode("part"));
+        c.error(new Error("read failed"));
+      },
+    });
+    await expect(
+      runCommandGroup(["git", "never-runs"], {
+        timeoutMs: 5_000,
+        spawn: standIn({ pid: sleeper.pid, exited: Promise.resolve(0), stdout: broken }),
+      } as any),
+    ).rejects.toThrow("read failed");
+  } finally {
+    try { process.kill(-sleeper.pid, "SIGKILL"); } catch {}
+  }
+});
+
+test("past the output limit the group is stopped and the result says so", async () => {
+  let pgid = 0;
+  const started = performance.now();
+  const res = await runCommandGroup(["sh", "-c", "head -c 3000000 /dev/zero; sleep 60"], {
+    timeoutMs: 15_000,
+    graceMs: 300,
+    drainMs: 300,
+    maxOutputBytes: 1_000_000,
+    onStart: (id: number) => (pgid = id),
+  } as any);
+  expect((res as any).tooLarge).toBe(true);
+  expect(res.code).not.toBe(0);
+  expect(performance.now() - started).toBeLessThan(10_000);
+  expect(await groupGoneWithin(pgid, 6_000)).toBe(true);
+}, 20_000);
+
+test("when onStart throws, the call throws and nothing it started stays", async () => {
+  let pgid = 0;
+  await expect(
+    runCommandGroup(["sleep", "60"], {
+      timeoutMs: 10_000,
+      graceMs: 300,
+      onStart: (id) => {
+        pgid = id;
+        throw new Error("observer failed");
+      },
+    }),
+  ).rejects.toThrow("observer failed");
+  expect(pgid).toBeGreaterThan(1);
+  expect(await groupGoneWithin(pgid, 6_000)).toBe(true);
 }, 20_000);

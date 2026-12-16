@@ -103,57 +103,118 @@ export async function runBoundedCommand(
 }
 
 // One command in a process group of its own, for a call whose children may
-// outlive it (limits of slow answers, second slice: docs/plans/
-// 2026-12-16-slow-answers.md). A network git call is the case: git starts
-// git-remote-http (or ssh), which inherits git's stderr. Sending SIGTERM to
-// git alone leaves that helper running, and a wait for the end of the pipes
-// then never ends while the helper holds one open (measured: a fetch from a
-// remote that accepted the connection and never answered got no answer after
-// 120 s, and the helpers were still running).
+// outlive it (slow answers, second slice: docs/plans/2026-12-16-slow-answers.md).
+// A network git call is the case: git starts git-remote-http (or ssh), which
+// inherits git's stderr. Sending SIGTERM to git alone left that helper
+// running, and a wait for the end of the pipes then never ended while the
+// helper held one open (measured: a fetch from a remote that accepted the
+// connection and never answered got no answer after 120 s, and the helpers
+// were still running).
 //
-// So the command starts in a new session (Bun.spawn `detached`, which calls
-// setsid(): the command becomes the leader of a new process group whose id is
-// its pid, with no controlling terminal). When the limit fires, the whole
-// group gets SIGTERM; whatever is still in it GROUP_KILL_GRACE_MS later gets
-// SIGKILL; and if a pipe is still open GROUP_DRAIN_MS after that (held by a
-// process that left the group, which git and its helpers do not do), the
-// reads are given up. A call therefore ends at most about 2 s after its
-// limit. A call that ends in time is read exactly as before: both pipes to
-// their end, decoded as UTF-8 the way Response.text() does.
+// The command starts in a new session (Bun.spawn `detached`, which calls
+// setsid() in the child: it leads a new process group whose id is its pid,
+// without a controlling terminal). Three ways a call ends:
 //
-// Why this is safe. The group id is the leader's pid, which the kernel does
-// not give to a new process while any member of the group is alive; the
-// signals are sent only while the call is still running (never after it
-// settled). Without a controlling terminal ssh cannot ask for a password or a
-// host key on a terminal, so it fails at once instead of waiting.
+// - It ends by itself: the leader exits and both pipes reach their end. Read
+//   exactly as before (both pipes to the end, decoded like Response.text()).
+// - The leader exits by itself before the limit while a pipe is still open:
+//   a background child (of a hook, say) that left the group holds it. The
+//   pipes get GROUP_DRAIN_MS for output still in them, then the reads stop and
+//   the call returns the leader's own exit code with everything read so far,
+//   marked `pipesHeld`. Nothing is signalled: what holds the pipe is left
+//   alone, as it would be in a terminal.
+// - The time limit or the output limit (GROUP_OUTPUT_MAX_BYTES for stdout and
+//   stderr together) fires first: the whole group gets SIGTERM, and
+//   GROUP_KILL_GRACE_MS later SIGKILL, also when the call has answered by
+//   then (a child that ignores SIGTERM and closed its pipes would survive
+//   otherwise). GROUP_DRAIN_MS after the SIGKILL the reads are given up and
+//   the call answers at once, without waiting for the leader any longer. So a
+//   stopped call answers at most about 2 s after its limit; its code is the
+//   leader's (128 + the signal) or, when the leader reported nothing or 0,
+//   GROUP_STOPPED_CODE.
+//
+// Why the signals reach only this call's processes. The SIGTERM is sent only
+// while the leader has not been reaped (alive or a zombie, its pid cannot be
+// given to another process, so the group id is still this call's). The
+// SIGKILL after the grace may come after the leader was reaped and the group
+// emptied; its id could then name another group only if the kernel's pid
+// counter wrapped (pid_max, at least 32,768 process starts) within that one
+// second. Signals are never sent to a leader that ended by itself before the
+// limit.
+//
+// Prompts. Without a controlling terminal nothing in the group can ask on a
+// terminal (ssh's password and host key questions fail at once). Whatever
+// waits in another way (a credential helper, SSH_ASKPASS, a hook) is bounded
+// by the time limit and ends with the group.
 
 export const GROUP_KILL_GRACE_MS = 1_000;
 export const GROUP_DRAIN_MS = 1_000;
+// Stdout and stderr together. No caller of runGit caps its output, so this is
+// the only bound: a hook or a pathological repository could otherwise fill
+// memory within the time limit (chunks, the joined buffer and the string are
+// three copies). The largest honest outputs are a whole working tree's diff
+// or status and `git show` of one file at a ref; the page already refuses to
+// edit a file over 2 MiB, and a JSON answer of 64 MiB is far past what the
+// panels can show.
+export const GROUP_OUTPUT_MAX_BYTES = 64 * 1024 * 1024;
+/** The code of a stopped call whose leader reported nothing (or 0). */
+export const GROUP_STOPPED_CODE = 124;
 
 export type GroupCommandResult = {
-  /** The exit code as Bun reports it (128 + the signal for a killed call). */
+  /** The leader's exit code as Bun reports it (128 + the signal for a killed
+   *  leader); GROUP_STOPPED_CODE for a stopped call without one. */
   code: number;
   stdout: string;
   stderr: string;
-  /** The limit fired before the command and its pipes ended. */
+  /** The time limit fired. */
   timedOut: boolean;
+  /** The output limit fired (the output is cut). */
+  tooLarge: boolean;
+  /** The leader ended by itself, but a process outside the group still held
+   *  a pipe after the drain: the reads were stopped, nothing was signalled. */
+  pipesHeld: boolean;
+  /** A signal to the group failed for another reason than "no such group". */
+  signalError?: string;
   /** The process group of the call (the leader's pid), for tests. */
   pgid: number;
 };
 
-function collectBytes(stream: ReadableStream<Uint8Array>) {
+type SpawnedGroup = {
+  pid: number;
+  exited: Promise<number>;
+  stdout: unknown;
+  stderr: unknown;
+};
+
+function collectBytes(
+  stream: ReadableStream<Uint8Array>,
+  onBytes: (n: number) => boolean,
+) {
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
+  let error: unknown = null;
+  let stopped = false;
   const done = (async () => {
     for (;;) {
       const { done: end, value } = await reader.read();
-      if (end) return;
-      if (value) chunks.push(value);
+      if (end || stopped) return;
+      if (value) {
+        if (!onBytes(value.byteLength)) return;
+        chunks.push(value);
+      }
     }
-  })().catch(() => {});
+  })().catch((err) => {
+    if (!stopped) error = err;
+  });
   return {
     done,
-    cancel: () => void reader.cancel().catch(() => {}),
+    get error() {
+      return error;
+    },
+    cancel: () => {
+      stopped = true;
+      void reader.cancel().catch(() => {});
+    },
     // TextDecoder drops a leading byte order mark and replaces invalid bytes,
     // as Response.text() did before.
     text: () => new TextDecoder().decode(Buffer.concat(chunks)),
@@ -168,62 +229,156 @@ export async function runCommandGroup(
     timeoutMs,
     graceMs = GROUP_KILL_GRACE_MS,
     drainMs = GROUP_DRAIN_MS,
+    maxOutputBytes = GROUP_OUTPUT_MAX_BYTES,
     onStart,
+    spawn,
   }: {
     cwd?: string;
     env?: Record<string, string | undefined>;
     timeoutMs: number;
     graceMs?: number;
     drainMs?: number;
+    maxOutputBytes?: number;
     /** Tests: told the group id as soon as the command has started. */
     onStart?: (pgid: number) => void;
+    /** Tests: a stand-in for Bun.spawn. */
+    spawn?: (argv: string[], options: Record<string, unknown>) => SpawnedGroup;
   },
 ): Promise<GroupCommandResult> {
-  const proc = Bun.spawn(argv, {
+  const options = {
     ...(cwd ? { cwd } : {}),
     ...(env ? { env } : {}),
     stdout: "pipe",
     stderr: "pipe",
     detached: true,
-  });
+  } as const;
+  // A failure to start throws, as Bun.spawn did before.
+  const proc: SpawnedGroup = spawn ? spawn(argv, options) : Bun.spawn(argv, options);
   const pgid = proc.pid;
-  onStart?.(pgid);
-  const out = collectBytes(proc.stdout as ReadableStream<Uint8Array>);
-  const err = collectBytes(proc.stderr as ReadableStream<Uint8Array>);
-  let settled = false;
+
+  let leaderExit: number | null = null;
+  let leaderError: unknown = null;
+  let leaderSettled = false;
+  const exited = proc.exited.then(
+    (code) => {
+      leaderExit = code;
+      leaderSettled = true;
+    },
+    (err) => {
+      leaderError = err;
+      leaderSettled = true;
+    },
+  );
+
   let timedOut = false;
+  let tooLarge = false;
+  let stopping = false;
+  let endedByItself = false;
+  let signalError: string | undefined;
   const signalGroup = (signal: "SIGTERM" | "SIGKILL") => {
-    if (settled) return;
+    if (endedByItself) return;
     try {
       process.kill(-pgid, signal);
-    } catch {
-      // the group is already gone
+    } catch (err) {
+      if ((err as { code?: string }).code !== "ESRCH") {
+        signalError = `${signal}: ${String(err)}`;
+      }
     }
   };
+
   const timers: ReturnType<typeof setTimeout>[] = [];
   let giveUp!: () => void;
-  const givenUp = new Promise<void>((resolve) => {
-    giveUp = resolve;
+  const givenUp = new Promise<"givenUp">((resolve) => {
+    giveUp = () => resolve("givenUp");
   });
-  timers.push(
-    setTimeout(() => {
-      timedOut = true;
+  let outputBytes = 0;
+  let out: ReturnType<typeof collectBytes> | null = null;
+  let err: ReturnType<typeof collectBytes> | null = null;
+
+  // The time limit or the output limit: stop the whole group.
+  const stopGroup = () => {
+    if (stopping || endedByItself) return;
+    stopping = true;
+    if (!leaderSettled) signalGroup("SIGTERM");
+    // Not cleared when the call answers: the SIGKILL follows in any case.
+    const kill = setTimeout(() => signalGroup("SIGKILL"), graceMs);
+    (kill as { unref?: () => void }).unref?.();
+    timers.push(setTimeout(giveUp, graceMs + drainMs));
+  };
+  const countBytes = (n: number) => {
+    outputBytes += n;
+    if (outputBytes <= maxOutputBytes) return true;
+    tooLarge = true;
+    out?.cancel();
+    err?.cancel();
+    stopGroup();
+    return false;
+  };
+
+  let threw = true;
+  try {
+    out = collectBytes(proc.stdout as ReadableStream<Uint8Array>, countBytes);
+    err = collectBytes(proc.stderr as ReadableStream<Uint8Array>, countBytes);
+    onStart?.(pgid);
+    timers.push(
+      setTimeout(() => {
+        timedOut = true;
+        stopGroup();
+      }, timeoutMs),
+    );
+    const pipes = Promise.all([out.done, err.done]);
+    const all = Promise.all([pipes, exited]).then(() => "all" as const);
+    let outcome: "all" | "leader" | "givenUp" | "drain" = await Promise.race([
+      all,
+      exited.then(() => "leader" as const),
+      givenUp,
+    ]);
+    if (outcome === "leader" && !stopping) {
+      // The leader ended by itself before any limit: never signal from now
+      // on; give the pipes a short drain.
+      endedByItself = true;
+      for (const timer of timers) clearTimeout(timer);
+      outcome = await Promise.race([
+        pipes.then(() => "all" as const),
+        new Promise<"drain">((resolve) => {
+          timers.push(setTimeout(() => resolve("drain"), drainMs));
+        }),
+      ]);
+    } else if (outcome === "leader") {
+      outcome = await Promise.race([all, givenUp]);
+    }
+    out.cancel();
+    err.cancel();
+    await Promise.all([out.done, err.done]);
+    if (out.error || err.error) throw out.error || err.error;
+    if (leaderError) throw leaderError;
+    const stopped = timedOut || tooLarge;
+    const code =
+      leaderExit !== null && !(stopped && leaderExit === 0)
+        ? leaderExit
+        : GROUP_STOPPED_CODE;
+    threw = false;
+    return {
+      code,
+      stdout: out.text(),
+      stderr: err.text(),
+      timedOut,
+      tooLarge,
+      pipesHeld: outcome === "drain",
+      ...(signalError ? { signalError } : {}),
+      pgid,
+    };
+  } finally {
+    for (const timer of timers) clearTimeout(timer);
+    out?.cancel();
+    err?.cancel();
+    // A call that threw has nobody left to read it: stop what it started
+    // (only while the leader is not reaped, so the group id is still ours).
+    if (threw && !leaderSettled && !endedByItself) {
+      stopping = true;
       signalGroup("SIGTERM");
-      timers.push(
-        setTimeout(() => {
-          signalGroup("SIGKILL");
-          timers.push(setTimeout(giveUp, drainMs));
-        }, graceMs),
-      );
-    }, timeoutMs),
-  );
-  const ended = Promise.all([out.done, err.done, proc.exited]);
-  await Promise.race([ended, givenUp]);
-  settled = true;
-  for (const timer of timers) clearTimeout(timer);
-  out.cancel();
-  err.cancel();
-  // The leader is dead by now (it ended, or it got SIGKILL), so this is short.
-  const code = await proc.exited;
-  return { code, stdout: out.text(), stderr: err.text(), timedOut, pgid };
+      const kill = setTimeout(() => signalGroup("SIGKILL"), graceMs);
+      (kill as { unref?: () => void }).unref?.();
+    }
+  }
 }

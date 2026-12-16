@@ -29,7 +29,10 @@ import {
   downloadHeaders,
 } from "./services/transfers";
 import { allowSlowAnswer } from "./services/slow-answers";
-import { runCommandGroup } from "./services/bounded-command";
+import {
+  GROUP_OUTPUT_MAX_BYTES,
+  runCommandGroup,
+} from "./services/bounded-command";
 import { acquireStateOwnership } from "./services/state-ownership";
 import {
   closedReplaceUndos,
@@ -17372,7 +17375,7 @@ export function createWebApp(
     // most about 2 s later; before, git alone got SIGTERM and a surviving
     // helper kept its stderr open, so the call never answered
     // (services/bounded-command.ts, runCommandGroup).
-    const { stdout: output, stderr, code } = await runCommandGroup(
+    const { stdout: output, stderr: gitStderr, code, timedOut, tooLarge } = await runCommandGroup(
       ["git", ...hardened.argv],
       {
         cwd,
@@ -17388,7 +17391,18 @@ export function createWebApp(
         onStart: gitGroupObserver,
       },
     );
-    return { ok: code === 0, output, stderr, code };
+    // A stopped call says why when git itself wrote nothing, so the panel's
+    // notice is not only "Git fetch failed: git fetch failed". No caller
+    // reads more from stderr than git's own first line (the not-a-repository
+    // check) or the root helper's prefixes, which this sentence never starts
+    // with.
+    const stopped = tooLarge
+      ? `git wrote more than ${GROUP_OUTPUT_MAX_BYTES / 1024 / 1024} MiB and was stopped`
+      : timedOut
+        ? `git did not finish within ${Math.round(timeoutMs / 1000)} seconds and was stopped`
+        : "";
+    const stderr = stopped && !gitStderr.trim() ? stopped : gitStderr;
+    return { ok: code === 0 && !tooLarge, output, stderr, code };
   }
 
   // Standards-based Web Push. Enabling is per device, while ownership is
