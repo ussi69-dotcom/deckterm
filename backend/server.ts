@@ -29,6 +29,11 @@ import {
   downloadHeaders,
 } from "./services/transfers";
 import { allowSlowAnswer } from "./services/slow-answers";
+import {
+  GROUP_OUTPUT_MAX_BYTES,
+  runCommandGroup,
+  type GroupCommandResult,
+} from "./services/bounded-command";
 import { acquireStateOwnership } from "./services/state-ownership";
 import {
   closedReplaceUndos,
@@ -574,6 +579,7 @@ import {
   type FsExecutorContext,
 } from "./services/fs-executor";
 import {
+  BROKERED_PIPE_READS_PER_DRAIN,
   BrokeredTmuxBackendCache,
   type BrokeredTmuxBackend,
 } from "./services/brokered-tmux-backend";
@@ -7077,6 +7083,59 @@ export function setChangeFailedRetryMsForTests(ms: number): void {
   changeFailedRetryMs = ms;
 }
 
+// A network git call (push, pull, fetch) is stopped after this long, with
+// every process it started (runGit, services/bounded-command.ts).
+let gitNetworkTimeoutMs = 30_000;
+// Tests: told the process group of each direct git call as it starts.
+let gitGroupObserver: ((pgid: number) => void) | undefined;
+/** For tests: a shorter limit for network git, and an observer of the
+ *  process group of each direct git call. */
+/**
+ * What runGit answers for a direct git call (services/bounded-command.ts,
+ * runCommandGroup). Success only when git ended with 0, the output was not
+ * cut at the size limit AND the end of stdout was seen. When git ended with
+ * 0 but something it started kept stdout open past the drain, the output may
+ * be incomplete, so the call fails with a plain sentence; for a write (a
+ * commit, a push) the change may still have happened, and the page's next
+ * refresh shows it (before this slice such a call never answered at all). A
+ * stderr that did not end does not make a call fail. A stopped call says why
+ * when git itself wrote nothing, so the panel's notice is not only "Git
+ * fetch failed: git fetch failed". No caller reads more from stderr than
+ * git's own first line (the not-a-repository check) or the root helper's
+ * prefixes, which these sentences never start with.
+ */
+export function gitCallResult(
+  result: GroupCommandResult,
+  timeoutMs: number,
+): { ok: boolean; stderr: string } {
+  const gitStderr = result.stderr;
+  const stopped = result.tooLarge
+    ? `git wrote more than ${GROUP_OUTPUT_MAX_BYTES / 1024 / 1024} MiB and was stopped`
+    : result.timedOut
+      ? `git did not finish within ${Math.round(timeoutMs / 1000)} seconds and was stopped`
+      : "";
+  if (stopped) {
+    return { ok: false, stderr: gitStderr.trim() ? gitStderr : stopped };
+  }
+  if (result.code === 0 && !result.stdoutEnded) {
+    const held =
+      "git ended, but something it started kept its output open, so the result may be incomplete";
+    return {
+      ok: false,
+      stderr: gitStderr.trim() ? `${gitStderr.replace(/\n*$/, "")}\n${held}` : held,
+    };
+  }
+  return { ok: result.code === 0, stderr: gitStderr };
+}
+
+export function setGitCallSeamsForTests(seams: {
+  networkTimeoutMs?: number;
+  onGitGroup?: (pgid: number) => void;
+}): void {
+  if (seams.networkTimeoutMs !== undefined) gitNetworkTimeoutMs = seams.networkTimeoutMs;
+  gitGroupObserver = seams.onGitGroup;
+}
+
 /**
  * Audit S5: the row for a change a person makes through the Files or Git
  * panel, written BEFORE the change (the gate's own rows say the person could
@@ -9328,7 +9387,10 @@ async function drainTmuxPipe(term: Terminal): Promise<void> {
         emitOutput: false,
         source: "pipe",
       }),
-    maxReads: PIPE_LOG_READS_PER_DRAIN,
+    // The per-user spool keeps a fixed 8 MiB, not half of the shared ceiling.
+    maxReads: term.backend
+      ? BROKERED_PIPE_READS_PER_DRAIN
+      : PIPE_LOG_READS_PER_DRAIN,
   });
   term.tmuxPipeRead = read;
   try {
@@ -17373,27 +17435,29 @@ export function createWebApp(
     // execute there. Writes keep the user's hooks. The broker git profile
     // applies its own fixed hardening.
     const hardened = hardenGitInvocation(args);
-    const proc = Bun.spawn(["git", ...hardened.argv], {
-      cwd,
-      stdout: "pipe",
-      stderr: "pipe",
-      // Git writes keep the user's repo hooks: user code, so no service
-      // secrets (terminal-env.ts).
-      env: {
-        ...sanitizeTerminalEnv(process.env),
-        GIT_TERMINAL_PROMPT: "0",
-        ...hardened.env,
-        ...extraEnv,
+    // In a process group of its own: at the limit git AND the helpers it
+    // started (git-remote-http, ssh) are stopped, and the call answers at
+    // most about 2 s later; before, git alone got SIGTERM and a surviving
+    // helper kept its stderr open, so the call never answered
+    // (services/bounded-command.ts, runCommandGroup).
+    const result = await runCommandGroup(
+      ["git", ...hardened.argv],
+      {
+        cwd,
+        // Git writes keep the user's repo hooks: user code, so no service
+        // secrets (terminal-env.ts).
+        env: {
+          ...sanitizeTerminalEnv(process.env),
+          GIT_TERMINAL_PROMPT: "0",
+          ...hardened.env,
+          ...extraEnv,
+        },
+        timeoutMs,
+        onStart: gitGroupObserver,
       },
-    });
-    const timeoutId = setTimeout(() => proc.kill(), timeoutMs);
-    const [output, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    clearTimeout(timeoutId);
-    return { ok: code === 0, output, stderr, code };
+    );
+    const { ok, stderr } = gitCallResult(result, timeoutMs);
+    return { ok, output: result.stdout, stderr, code: result.code };
   }
 
   // Standards-based Web Push. Enabling is per device, while ownership is
@@ -18850,7 +18914,7 @@ export function createWebApp(
       if (!networkChange.ok) return networkChange.response;
       let result: Awaited<ReturnType<typeof runGit>>;
       try {
-        result = await runGit(g.git, args, 30000);
+        result = await runGit(g.git, args, gitNetworkTimeoutMs);
       } catch (err) {
         await networkChange.failed();
         throw err;

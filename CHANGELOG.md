@@ -7,6 +7,11 @@ release candidate.
 
 ## [Unreleased]
 
+### Fixed
+
+- A Git panel fetch, pull or push from a remote that accepts the connection and never answers now ends with "Git fetch failed" (or pull, push) after 30 seconds and leaves no process behind. Before, git was stopped but its helper kept running, so the panel waited without end and every automatic fetch against such a remote left two more processes on the server. Every git call of the panels now runs in a process group of its own that is stopped as a whole at its limit.
+- With per-user isolation, a terminal's output copy is read on at once while more is waiting, as without isolation: the last notice of a burst of several megabytes arrives with the first read instead of up to about 14 seconds later (1 MiB per read every 2 seconds). A copy that became shorter than the place the server had reached (emptied, or made again) is read from its start, and a half-read notice from before is dropped instead of being completed with unrelated text; the same holds without isolation.
+
 ## [1.0.0-rc.9] - 2026-12-16
 
 ### Fixed

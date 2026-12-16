@@ -95,12 +95,25 @@ check; `brokered-runtime-sync.test.ts` proves the reset end to end through the s
   `freedEnd(path, size)` and before each trim). A log shorter than the reader's offset is read from 0 and says
   `skipped` (also when it is empty), so the carries start again.
 
+## Second slice: the per-user reader (16 Dec 2026)
+
+The per-user (brokered) reader (`brokered-tmux-backend.ts` `readPipeDelta`) now says `more` when the spool holds more
+than its read took, so `drainTmuxPipe` reads on at once there too; before, a burst was caught up 1 MiB per pump or early
+read until the reader skipped at 8 MiB (a notice up to about 14 s late). A brokered read is the service's own guarded read
+of the spool (`open` with `O_NOFOLLOW`, `fstat`, `read` through `pipeFs`), with no root helper and no sudo; the root
+helper runs only for the questions to the person's tmux server, and those are what `brokered-sync-pace.ts` paces (at
+most one per 10 s, and without new output only one refresh a minute), and the pipe is drained before that pace is
+asked, so the read is as cheap as the shared one and
+gets the same rule and number: `BROKERED_PIPE_READS_PER_DRAIN` = 8 MiB keep over 1 MiB cap, plus one = 9. It uses the
+spool's fixed 8 MiB, not half of `DECKTERM_PIPE_LOG_MAX_MB`, which does not apply under isolation. The reader's own inner
+rule stays: one call makes at most three reads (one, and up to two that are thrown away because the capture program
+freed their start meanwhile) and returns at most one piece; a give-up after two thrown-away reads returns nothing and no
+`more`, because reading on at once would race the same flood again. So a drain makes at most 9 calls, at most 27 reads,
+and holds one piece at a time. A spool shorter than the offset is read from 0 and says `skipped` (also when empty), as
+the shared reader since the fix round.
+
 ## What stays open
 
-- The brokered reader still reads a log shorter than its offset from 0 without saying `skipped` (a person can empty
-  their own spool); the same one-line rule would fit there.
-- The brokered reader still reads one piece per call and never says `more`: a flood there is read 1 MiB per pump
-  or early read until it skips at 8 MiB. Giving it `more` is one line and would use the same drain.
 - The hole check knows only what this process freed. After a restart every reader starts at the end, so only a reader
   that starts at offset 0 (a log that could not be measured at attach) within the keep distance of a log trimmed before
   the restart could still read zeros, at most the keep distance, 1 MiB at a time.

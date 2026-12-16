@@ -34,7 +34,7 @@ import type {
 } from "./tmux-terminal-backend";
 import type { TmuxScrollState } from "./tmux-scroll-state";
 import { completeUtf8Length, decodeLogBytes } from "./terminal-output-decoder";
-import { PIPE_LOG_READ_CAP_BYTES } from "./pipe-log-drain";
+import { PIPE_LOG_READ_CAP_BYTES, pipeLogReadsPerDrain } from "./pipe-log-drain";
 
 /**
  * B2 brokered tmux backend (design §5). A per-uid `TerminalBackend` whose every
@@ -167,6 +167,18 @@ const MAX_PIPE_DELTA_BYTES = PIPE_LOG_READ_CAP_BYTES;
 // readPipeDelta moves it to the newest MAX_PIPE_DELTA_BYTES. Must equal
 // KEEP_BYTES in deckterm-capture (a test compares the two).
 export const BROKERED_PIPE_KEEP_BYTES = 8 * 1024 * 1024;
+
+// How many reads one drainTmuxPipe call makes of a brokered spool while it
+// says more (docs/plans/2026-12-16-shared-reader-cap.md): the same rule as
+// the shared reader, keep distance over the cap plus one (9). A read is the
+// service's own guarded read of the spool (open, fstat, read; no root helper
+// and no sudo), as cheap as the shared reader's. The spool's keep distance is
+// this fixed 8 MiB, not half of DECKTERM_PIPE_LOG_MAX_MB, which does not apply
+// under isolation.
+export const BROKERED_PIPE_READS_PER_DRAIN = pipeLogReadsPerDrain(
+  BROKERED_PIPE_KEEP_BYTES,
+  MAX_PIPE_DELTA_BYTES,
+);
 
 // The folder sent to the root helper with every tmux call except new-session.
 // A running tmux server ignores the folder of a client, so none of those calls
@@ -668,15 +680,25 @@ export class BrokeredTmuxBackend implements TerminalBackend {
         return { chunk: "", offset: currentOffset };
       }
       let offset = currentOffset;
-      if (st.size < offset) offset = 0;
-      if (st.size === offset) return { chunk: "", offset };
+      // A spool shorter than the offset is another spool on the same path (or
+      // this one emptied): read from its start, and that read does not
+      // continue the last one, so it says skipped and the carries start
+      // again, even when the spool is still empty.
+      let restarted = false;
+      if (st.size < offset) {
+        offset = 0;
+        restarted = true;
+      }
+      if (st.size === offset) {
+        return restarted ? { chunk: "", offset, skipped: true } : { chunk: "", offset };
+      }
       // Further behind than the part the capture program keeps: what lies
       // there may be a hole (zeros), and only a flood puts a reader that far
       // behind. Resume at the newest MAX_PIPE_DELTA_BYTES, so the reader is
       // at the end after this read and markers printed after the flood are
       // seen at once. What is skipped was output of that flood; the delta
       // says so (skipped), so the caller drops a partial escape it carried.
-      let skipped = false;
+      let skipped = restarted;
       if (st.size - offset > BROKERED_PIPE_KEEP_BYTES) {
         offset = st.size - MAX_PIPE_DELTA_BYTES;
         skipped = true;
@@ -691,12 +713,17 @@ export class BrokeredTmuxBackend implements TerminalBackend {
       // A chunk that starts further back may hold freed bytes (zeros): it is
       // thrown away and the reader moves to the newest MAX_PIPE_DELTA_BYTES.
       // After two discarded reads (a flood outrunning every read) the reader
-      // returns nothing at the new offset; the next poll goes on from there.
+      // returns nothing at the new offset, without more: reading on at once
+      // would only race the same flood again; the next poll goes on from
+      // there. So one call makes at most three reads and returns at most one
+      // piece; a drain (server.ts drainTmuxPipe) makes at most
+      // BROKERED_PIPE_READS_PER_DRAIN calls while a returned piece says more.
+      // A discarded read is dropped at once: one piece in memory at a time.
       let size = st.size;
       for (let discarded = 0; ; ) {
         // Bound the allocation: the mapped user controls pipe.log's size, so
         // read at most MAX_PIPE_DELTA_BYTES per call and advance the offset
-        // by what we read (the next poll picks up the remainder).
+        // by what we read; more tells the caller to read on at once.
         const length = Math.min(size - offset, MAX_PIPE_DELTA_BYTES);
         const buf = Buffer.allocUnsafe(length);
         const read = readSync(fd, buf, 0, length, offset);
@@ -705,14 +732,17 @@ export class BrokeredTmuxBackend implements TerminalBackend {
           // Cut on character boundaries: an unfinished last character stays
           // for the next read, and after a skip the read does not begin with
           // the end of a character it skipped.
+          // A restart at 0 begins at the new spool's first byte, not inside
+          // a character: only a jump needs fromArbitraryOffset.
           const { text, consumed } = decodeLogBytes(buf.subarray(0, read), {
-            fromArbitraryOffset: skipped,
+            fromArbitraryOffset: skipped && offset > 0,
           });
           const delta: TmuxPipeDelta = {
             chunk: text,
             offset: offset + consumed,
           };
           if (skipped) delta.skipped = true;
+          if (offset + read < sizeAfter) delta.more = true;
           return delta;
         }
         offset = sizeAfter - MAX_PIPE_DELTA_BYTES;

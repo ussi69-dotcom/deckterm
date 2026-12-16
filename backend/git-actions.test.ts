@@ -11,6 +11,7 @@ import {
   bootstrapFirstAdmin,
   initializeFoundationState,
 } from "./services/foundation-state";
+import { runCommandGroup } from "./services/bounded-command";
 
 // Git action endpoints (push/pull/fetch/discard/stash/branch) share the
 // module-level foundation-state singleton, so this file runs as its own
@@ -22,6 +23,7 @@ let repo: string; // working repo inside allowedRoot
 let remote: string; // bare repo acting as origin (file:// remote, offline)
 let app: { fetch: (req: Request) => Response | Promise<Response> };
 let classifyGitStatusFailure: typeof import("./server").classifyGitStatusFailure;
+let setGitCallSeamsForTests: typeof import("./server").setGitCallSeamsForTests;
 
 async function git(cwd: string, ...args: string[]): Promise<string> {
   const proc = Bun.spawn(["git", ...args], {
@@ -95,6 +97,7 @@ beforeAll(async () => {
   const serverModule = await import("./server");
   const { createWebApp } = serverModule;
   classifyGitStatusFailure = serverModule.classifyGitStatusFailure;
+  setGitCallSeamsForTests = serverModule.setGitCallSeamsForTests;
   app = createWebApp();
 });
 
@@ -2156,4 +2159,435 @@ test("a route not listed keeps Bun's own limit", async () => {
   );
   expect(res.status).toBe(200);
   expect(server.calls).toEqual([]);
+});
+
+// ── Network git's real bound (docs/plans/2026-12-16-slow-answers.md) ──
+// A remote that accepts the connection and never answers: before, git got
+// SIGTERM at its limit but git-remote-http kept git's stderr open, so the
+// route never answered and the helper processes stayed.
+
+function silentRemote() {
+  const sockets: Array<{ end(): void }> = [];
+  const listener = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: { open: (socket) => void sockets.push(socket), data() {} },
+  });
+  return {
+    url: `http://127.0.0.1:${listener.port}/silent.git`,
+    stop() {
+      for (const socket of sockets) socket.end();
+      listener.stop(true);
+    },
+  };
+}
+
+// A process group exists while any of its members does (zombies included,
+// until they are reaped), so this asks the kernel, never a list of names.
+function groupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as { code?: string }).code !== "ESRCH";
+  }
+}
+
+async function groupGoneWithin(pgid: number, ms: number): Promise<boolean> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (!groupAlive(pgid)) return true;
+    await Bun.sleep(25);
+  }
+  return !groupAlive(pgid);
+}
+
+test("a fetch from a remote that never answers ends soon after its limit and leaves no process", async () => {
+  const remote = silentRemote();
+  await git(allowedRoot, "init", "-q", "-b", "main", "silent");
+  const silentRepo = join(allowedRoot, "silent");
+  await git(silentRepo, "remote", "add", "origin", remote.url);
+  const groups: number[] = [];
+  setGitCallSeamsForTests({ networkTimeoutMs: 800, onGitGroup: (pgid) => groups.push(pgid) });
+  try {
+    const started = performance.now();
+    const res = await post("/api/git/fetch", { cwd: silentRepo });
+    const elapsed = performance.now() - started;
+    // The answer the route always gave a failed fetch.
+    expect(res.status).toBe(400);
+    const answer = (await res.json()) as any;
+    expect(answer.error).toBe("Git fetch failed");
+    // git wrote nothing; the message says why the call ended.
+    expect(answer.message).toContain("did not finish within");
+    // Limit 0.8 s, then at most 1 s to SIGKILL and 1 s for the pipes; the
+    // rest is room for a loaded host (the whole gate runs at once).
+    expect(elapsed).toBeLessThan(8_000);
+    expect(groups.length).toBeGreaterThan(0);
+    for (const pgid of groups) expect(await groupGoneWithin(pgid, 3_000)).toBe(true);
+  } finally {
+    setGitCallSeamsForTests({ networkTimeoutMs: 30_000 });
+    remote.stop();
+  }
+}, 20_000);
+
+test("a git call that ends in time is read exactly as before", async () => {
+  // A byte order mark, a non-ASCII letter, stderr and an exit code.
+  const script = "printf '\\357\\273\\277caf\\303\\251'; printf 'warn' >&2; exit 3";
+  const before = Bun.spawn(["sh", "-c", script], { stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(before.stdout).text(),
+    new Response(before.stderr).text(),
+    before.exited,
+  ]);
+  const now = await runCommandGroup(["sh", "-c", script], { timeoutMs: 10_000 });
+  expect(stdout).toBe("café");
+  expect(now).toMatchObject({ code, stdout, stderr, timedOut: false });
+  expect(code).toBe(3);
+});
+
+test("at its limit the whole group ends, also a child that ignores SIGTERM and holds the pipes", async () => {
+  let pgid = 0;
+  let aliveAtStart = false;
+  const started = performance.now();
+  const res = await runCommandGroup(
+    ["sh", "-c", "trap 'exit 0' TERM; (trap '' TERM; exec sleep 60) & wait"],
+    {
+      timeoutMs: 500,
+      graceMs: 300,
+      drainMs: 300,
+      onStart: (id) => {
+        pgid = id;
+        aliveAtStart = groupAlive(id);
+      },
+    },
+  );
+  const elapsed = performance.now() - started;
+  expect(aliveAtStart).toBe(true);
+  expect(res.timedOut).toBe(true);
+  expect(res.pgid).toBe(pgid);
+  // 0.5 + 0.3 + 0.3 s, with room for a loaded host.
+  expect(elapsed).toBeLessThan(6_000);
+  expect(await groupGoneWithin(pgid, 3_000)).toBe(true);
+}, 20_000);
+
+// ── runCommandGroup after the review (second slice, fix round) ──
+
+// A stand-in for a spawned process, for the cases a real one cannot show.
+// Its pid is that of a real `sleep` of this test in a group of its own, so a
+// signal sent to "its" group reaches nothing else.
+function standIn(opts: {
+  pid: number;
+  exited: Promise<number>;
+  stdout?: ReadableStream<Uint8Array>;
+  stderr?: ReadableStream<Uint8Array>;
+}) {
+  const ended = () => new ReadableStream<Uint8Array>({ start: (c) => c.close() });
+  return () => ({
+    pid: opts.pid,
+    exited: opts.exited,
+    exitCode: null,
+    stdout: opts.stdout ?? ended(),
+    stderr: opts.stderr ?? ended(),
+  });
+}
+
+function ownSleep() {
+  return Bun.spawn(["sleep", "60"], { detached: true, stdout: "ignore", stderr: "ignore" });
+}
+
+test("after the last limit the call answers at once, even when its leader is never reaped", async () => {
+  const sleeper = ownSleep();
+  try {
+    const never = new Promise<number>(() => {});
+    const held = () => new ReadableStream<Uint8Array>({ start() {} });
+    const started = performance.now();
+    const res = await runCommandGroup(["git", "never-runs"], {
+      timeoutMs: 200,
+      graceMs: 200,
+      drainMs: 200,
+      spawn: standIn({ pid: sleeper.pid, exited: never, stdout: held(), stderr: held() }),
+    } as any);
+    expect(performance.now() - started).toBeLessThan(6_000);
+    expect(res.timedOut).toBe(true);
+    expect(res.code).toBe(124);
+  } finally {
+    try { process.kill(-sleeper.pid, "SIGKILL"); } catch {}
+  }
+}, 20_000);
+
+test("a child that ignores SIGTERM and closed its pipes still gets SIGKILL after the grace", async () => {
+  let pgid = 0;
+  try {
+    const res = await runCommandGroup(
+      ["sh", "-c", "(trap '' TERM; exec sleep 60 >/dev/null 2>&1 </dev/null) & wait"],
+      { timeoutMs: 400, graceMs: 300, drainMs: 300, onStart: (id) => (pgid = id) },
+    );
+    expect(res.timedOut).toBe(true);
+    // The SIGKILL may come after the answer; it must come.
+    expect(await groupGoneWithin(pgid, 6_000)).toBe(true);
+  } finally {
+    try { process.kill(-pgid, "SIGKILL"); } catch {}
+  }
+}, 20_000);
+
+test("git that ends by itself while a child that left its group holds a pipe: git's code after the drain, the child is left alone", async () => {
+  let childPid = 0;
+  try {
+    const started = performance.now();
+    const res = await runCommandGroup(["sh", "-c", "setsid sleep 60 & echo $!; exit 5"], {
+      timeoutMs: 10_000,
+      graceMs: 300,
+      drainMs: 300,
+    } as any);
+    const elapsed = performance.now() - started;
+    childPid = Number(res.stdout.trim());
+    expect(res.code).toBe(5);
+    expect(res.timedOut).toBe(false);
+    expect((res as any).pipesHeld).toBe(true);
+    expect(childPid).toBeGreaterThan(1);
+    // Well before the 10 s limit: no wait for the limit, no signal.
+    expect(elapsed).toBeLessThan(8_000);
+    expect(() => process.kill(childPid, 0)).not.toThrow();
+  } finally {
+    if (childPid > 1) try { process.kill(childPid, "SIGKILL"); } catch {}
+  }
+}, 20_000);
+
+test("a read error is thrown, never passed off as a complete output", async () => {
+  const sleeper = ownSleep();
+  try {
+    const broken = new ReadableStream<Uint8Array>({
+      start: (c) => {
+        c.enqueue(new TextEncoder().encode("part"));
+        c.error(new Error("read failed"));
+      },
+    });
+    await expect(
+      runCommandGroup(["git", "never-runs"], {
+        timeoutMs: 5_000,
+        spawn: standIn({ pid: sleeper.pid, exited: Promise.resolve(0), stdout: broken }),
+      } as any),
+    ).rejects.toThrow("read failed");
+  } finally {
+    try { process.kill(-sleeper.pid, "SIGKILL"); } catch {}
+  }
+});
+
+test("past the output limit the group is stopped and the result says so", async () => {
+  let pgid = 0;
+  const started = performance.now();
+  const res = await runCommandGroup(["sh", "-c", "head -c 3000000 /dev/zero; sleep 60"], {
+    timeoutMs: 15_000,
+    graceMs: 300,
+    drainMs: 300,
+    maxOutputBytes: 1_000_000,
+    onStart: (id: number) => (pgid = id),
+  } as any);
+  expect((res as any).tooLarge).toBe(true);
+  expect(res.code).not.toBe(0);
+  expect(performance.now() - started).toBeLessThan(10_000);
+  expect(await groupGoneWithin(pgid, 6_000)).toBe(true);
+}, 20_000);
+
+test("when onStart throws, the call throws and nothing it started stays", async () => {
+  let pgid = 0;
+  await expect(
+    runCommandGroup(["sleep", "60"], {
+      timeoutMs: 10_000,
+      graceMs: 300,
+      onStart: (id) => {
+        pgid = id;
+        throw new Error("observer failed");
+      },
+    }),
+  ).rejects.toThrow("observer failed");
+  expect(pgid).toBeGreaterThan(1);
+  expect(await groupGoneWithin(pgid, 6_000)).toBe(true);
+}, 20_000);
+
+// ── The drain after a leader that ended by itself is an idle limit (third round) ──
+
+// A pipe whose chunks arrive one event-loop turn at a time, as a real pipe's
+// do: each read is answered in a setImmediate.
+function turnByTurn(chunks: string[], lateOnFirst = 0) {
+  const left = [...chunks];
+  let first = true;
+  return new ReadableStream<Uint8Array>({
+    pull: (controller) =>
+      new Promise<void>((resolve) =>
+        setImmediate(() => {
+          // The first turn comes after the drain's clock was armed; the event
+          // loop is late there (a long synchronous piece of work).
+          if (first && lateOnFirst) blockFor(lateOnFirst);
+          first = false;
+          const next = left.shift();
+          try {
+            if (next === undefined) controller.close();
+            else controller.enqueue(new TextEncoder().encode(next));
+          } catch {
+            // the reader gave up and cancelled the stream
+          }
+          resolve();
+        }),
+      ),
+  });
+}
+
+function blockFor(ms: number) {
+  const end = performance.now() + ms;
+  while (performance.now() < end) {}
+}
+
+test("a late event loop never cuts output that was ready: the drain is an idle limit", async () => {
+  const sleeper = ownSleep();
+  try {
+    const chunks = Array.from({ length: 20 }, (_, i) => `chunk ${i}\n`);
+    const res = await runCommandGroup(["git", "never-runs"], {
+      timeoutMs: 10_000,
+      drainMs: 100,
+      // The event loop is late by 3 x drainMs while the rest is ready.
+      spawn: standIn({ pid: sleeper.pid, exited: Promise.resolve(0), stdout: turnByTurn(chunks, 300) }),
+    } as any);
+    expect(res.stdout).toBe(chunks.join(""));
+    expect(res.pipesHeld).toBe(false);
+    expect(res.code).toBe(0);
+  } finally {
+    try { process.kill(-sleeper.pid, "SIGKILL"); } catch {}
+  }
+}, 20_000);
+
+test("a pipe held with no data still ends after the idle limit, marked pipesHeld", async () => {
+  const sleeper = ownSleep();
+  try {
+    const held = new ReadableStream<Uint8Array>({ start() {} });
+    const started = performance.now();
+    const res = await runCommandGroup(["git", "never-runs"], {
+      timeoutMs: 10_000,
+      drainMs: 200,
+      spawn: standIn({ pid: sleeper.pid, exited: Promise.resolve(3), stdout: held }),
+    } as any);
+    expect(res.pipesHeld).toBe(true);
+    expect(res.code).toBe(3);
+    expect(res.timedOut).toBe(false);
+    expect(performance.now() - started).toBeLessThan(8_000);
+  } finally {
+    try { process.kill(-sleeper.pid, "SIGKILL"); } catch {}
+  }
+}, 20_000);
+
+// ── runCommandGroup, fourth round (after the re-check) ──
+
+function signalLog() {
+  const sent: string[] = [];
+  return { sent, signal: (pgid: number, sig: string) => void sent.push(`${sig} ${pgid}`) };
+}
+
+test("a chunk past the size limit after the leader ended by itself signals nothing", async () => {
+  const log = signalLog();
+  let endLeader!: (code: number) => void;
+  const exited = new Promise<number>((resolve) => (endLeader = resolve));
+  // In one turn: the leader's exit, then a chunk past the limit.
+  const stdout = new ReadableStream<Uint8Array>({
+    pull: (controller) =>
+      new Promise<void>((resolve) =>
+        setImmediate(() => {
+          endLeader(0);
+          try {
+            controller.enqueue(new Uint8Array(2_000));
+          } catch {}
+          resolve();
+        }),
+      ),
+  });
+  const res = await runCommandGroup(["git", "never-runs"], {
+    timeoutMs: 10_000,
+    graceMs: 100,
+    drainMs: 100,
+    maxOutputBytes: 1_000,
+    spawn: standIn({ pid: 999_999_999, exited, stdout }),
+    signal: log.signal,
+  } as any);
+  await Bun.sleep(400); // longer than the grace: a scheduled SIGKILL would have come
+  expect(res.tooLarge).toBe(true);
+  expect(log.sent).toEqual([]);
+});
+
+test("a group is stopped once per call, also when a read error follows the time limit", async () => {
+  const log = signalLog();
+  const never = new Promise<number>(() => {});
+  let failRead!: (err: Error) => void;
+  const stdout = new ReadableStream<Uint8Array>({
+    start: (controller) => {
+      failRead = (err) => controller.error(err);
+    },
+  });
+  const held = new ReadableStream<Uint8Array>({ start() {} });
+  const call = runCommandGroup(["git", "never-runs"], {
+    timeoutMs: 100,
+    graceMs: 200,
+    drainMs: 100,
+    spawn: standIn({ pid: 999_999_999, exited: never, stdout, stderr: held }),
+    signal: log.signal,
+  } as any);
+  setTimeout(() => failRead(new Error("read failed")), 150);
+  await expect(call).rejects.toThrow("read failed");
+  await Bun.sleep(500); // every SIGKILL timer has run by now
+  expect(log.sent).toEqual(["SIGTERM 999999999", "SIGKILL 999999999"]);
+});
+
+test("after the leader's exit the drain has a last bound: a trickle or empty chunks cannot hold the call", async () => {
+  for (const chunk of [new Uint8Array([120]), new Uint8Array(0)]) {
+    const log = signalLog();
+    const trickle = new ReadableStream<Uint8Array>({
+      pull: (controller) =>
+        new Promise<void>((resolve) =>
+          setTimeout(() => {
+            try {
+              controller.enqueue(chunk);
+            } catch {}
+            resolve();
+          }, 30),
+        ),
+    });
+    const started = performance.now();
+    const res = (await runCommandGroup(["git", "never-runs"], {
+      timeoutMs: 60_000,
+      drainMs: 200,
+      drainMaxMs: 1_000,
+      spawn: standIn({ pid: 999_999_999, exited: Promise.resolve(0), stdout: trickle }),
+      signal: log.signal,
+    } as any)) as any;
+    // The last bound (1 s) or, for empty chunks, the idle limit; room for load.
+    expect(performance.now() - started).toBeLessThan(8_000);
+    expect(res.code).toBe(0);
+    expect(res.stdoutEnded).toBe(false);
+    expect(res.pipesHeld).toBe(true);
+    expect(log.sent).toEqual([]);
+  }
+}, 30_000);
+
+test("runGit never reports success for an output that did not end", async () => {
+  const { gitCallResult } = (await import("./server")) as any;
+  const base = {
+    code: 0,
+    stdout: "partial",
+    stderr: "",
+    timedOut: false,
+    tooLarge: false,
+    pipesHeld: true,
+    pgid: 1,
+  };
+  const held = gitCallResult({ ...base, stdoutEnded: false, stderrEnded: true }, 10_000);
+  expect(held.ok).toBe(false);
+  expect(held.stderr).toContain("kept its output open");
+  // A stderr that did not end does not make a call fail.
+  const errHeld = gitCallResult({ ...base, pipesHeld: true, stdoutEnded: true, stderrEnded: false }, 10_000);
+  expect(errHeld).toEqual({ ok: true, stderr: "" });
+  const whole = gitCallResult({ ...base, pipesHeld: false, stdoutEnded: true, stderrEnded: true }, 10_000);
+  expect(whole).toEqual({ ok: true, stderr: "" });
+  const late = gitCallResult({ ...base, code: 124, timedOut: true, stdoutEnded: false, stderrEnded: false }, 30_000);
+  expect(late).toEqual({ ok: false, stderr: "git did not finish within 30 seconds and was stopped" });
+  const big = gitCallResult({ ...base, code: 143, tooLarge: true, stdoutEnded: false, stderrEnded: false }, 10_000);
+  expect(big.ok).toBe(false);
+  expect(big.stderr).toBe("git wrote more than 64 MiB and was stopped");
 });
