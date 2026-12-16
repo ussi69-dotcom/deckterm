@@ -575,6 +575,7 @@ import {
   type FsExecutorContext,
 } from "./services/fs-executor";
 import {
+  BROKERED_PIPE_READS_PER_DRAIN,
   BrokeredTmuxBackendCache,
   type BrokeredTmuxBackend,
 } from "./services/brokered-tmux-backend";
@@ -9344,7 +9345,10 @@ async function drainTmuxPipe(term: Terminal): Promise<void> {
         emitOutput: false,
         source: "pipe",
       }),
-    maxReads: PIPE_LOG_READS_PER_DRAIN,
+    // The per-user spool keeps a fixed 8 MiB, not half of the shared ceiling.
+    maxReads: term.backend
+      ? BROKERED_PIPE_READS_PER_DRAIN
+      : PIPE_LOG_READS_PER_DRAIN,
   });
   term.tmuxPipeRead = read;
   try {
