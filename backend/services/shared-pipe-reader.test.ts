@@ -40,7 +40,7 @@ async function tempLog(name: string): Promise<{ dir: string; path: string }> {
 
 function backendFor(
   dir: string,
-  extra: { pipeLogKeepBytes?: number; pipeLogFreedTo?: (path: string) => number } = {},
+  extra: { pipeLogKeepBytes?: number; pipeLogFreedTo?: (path: string, size: number) => number } = {},
 ): TmuxTerminalBackend {
   // readPipeDelta reads the file only: no tmux server is asked or started.
   return new TmuxTerminalBackend({
@@ -63,18 +63,19 @@ async function drainOnce(
   let reads = 0;
   await drainPipeLog({
     maxReads,
-    read: async () => {
+    readDelta: () => {
       reads++;
-      const before = reader.offset;
-      const delta = await backend.readPipeDelta(path, reader.offset);
-      reader.offset = delta.offset;
+      return backend.readPipeDelta(path, reader.offset);
+    },
+    isCurrent: () => true,
+    advance: (delta) => {
       pieces.push({
         chunk: delta.chunk,
-        bytes: delta.offset - before,
+        bytes: delta.offset - reader.offset,
         skipped: delta.skipped === true,
         more: delta.more === true,
       });
-      return delta;
+      reader.offset = delta.offset;
     },
     process: () => {},
   });
@@ -274,7 +275,7 @@ test("a range the trimmer freed is never decoded as text, however near the end",
     ceilingBytes: ceiling,
     readersOf: () => ({ live: [live], held: [] }),
   });
-  const backend = backendFor(dir, { pipeLogFreedTo: (p) => trimmer.freedEnd(p) });
+  const backend = backendFor(dir, { pipeLogFreedTo: (p, size) => trimmer.freedEnd(p, size) });
   const before = floodText(2 * MiB);
   await writeFile(path, before);
   live = (await stat(path)).size;
@@ -326,12 +327,14 @@ test("a reader far behind a hole the trimmer of an earlier run made skips it too
 test("every pipe read of the server goes through the one place that drops the carries on a skip", () => {
   const drain = SERVER.slice(SERVER.indexOf("async function drainTmuxPipe("));
   const drainBody = drain.slice(0, drain.indexOf("\n}\n"));
-  expect(drainBody).toContain("read: () => readTmuxPipeDeltaOnce(term),");
+  expect(drainBody).toContain("readDelta: () => backend.readPipeDelta(pipePath, term.tmuxPipeOffset),");
+  expect(drainBody).toContain("isCurrent: () => terminals.get(term.id) === term,");
+  expect(drainBody).toContain("advance: (delta) => advanceTmuxPipe(term, delta),");
   expect(drainBody).toContain("maxReads: PIPE_LOG_READS_PER_DRAIN,");
   // No other caller reads a pipe log by itself.
   expect(SERVER.match(/\.readPipeDelta\(/g)?.length).toBe(1);
-  expect(SERVER.match(/readTmuxPipeDeltaOnce\(term\)/g)?.length).toBe(1);
-  const once = SERVER.slice(SERVER.indexOf("async function readTmuxPipeDeltaOnce("));
+  expect(SERVER.match(/advanceTmuxPipe\(/g)?.length).toBe(2);
+  const once = SERVER.slice(SERVER.indexOf("function advanceTmuxPipe("));
   const skipped = once.slice(once.indexOf("if (delta.skipped) {"));
   const block = skipped.slice(0, skipped.indexOf("}"));
   // The marker carry, the notification parser, the title parser and the
@@ -340,4 +343,155 @@ test("every pipe read of the server goes through the one place that drops the ca
   expect(block).toContain("term.notificationParse = createTerminalNotificationParseState();");
   expect(block).toContain("term.oscTitleParse = createOscTitleParseState();");
   expect(block).toContain("term.programStatusParse = createProgramStatusParseState();");
+});
+
+// Review of the branch, fault 1: a handle replaced (detached, and a new one
+// put in its place) between the end of a read and the processing of its
+// text. The replacement is a continuation already queued when the read
+// ends; it runs 0 to 12 microtask hops later, at the first or second read.
+// Whenever it lands, the old handle processes nothing after it was replaced,
+// and the new handle resumes exactly where the old one's processing ended:
+// nothing lost, nothing processed twice.
+test("a handle replaced while its read is out processes nothing, and the next handle resumes before the piece", async () => {
+  const { dir, path } = await tempLog("replace");
+  const backend = backendFor(dir);
+  await writeFile(path, floodText(Math.floor(2.5 * MiB)));
+  type Handle = { offset: number; processed: string[]; processedWhileReplaced: number };
+  for (const replaceAtRead of [1, 2]) {
+    for (let hops = 0; hops <= 12; hops++) {
+      const attached = new Map<string, Handle>();
+      const old: Handle = { offset: 0, processed: [], processedWhileReplaced: 0 };
+      attached.set("t", old);
+      let resumeFrom = null as number | null;
+      let reads = 0;
+      const replace = () => {
+        // What a detach keeps for the next attach: the old handle's offset.
+        resumeFrom = old.offset;
+        attached.set("t", { offset: old.offset, processed: [], processedWhileReplaced: 0 });
+      };
+      await drainPipeLog({
+        readDelta: () =>
+          backend.readPipeDelta(path, old.offset).then((delta) => {
+            if (++reads === replaceAtRead) {
+              let queued: Promise<void> = Promise.resolve();
+              for (let hop = 0; hop < hops; hop++) queued = queued.then(() => {});
+              void queued.then(replace);
+            }
+            return delta;
+          }),
+        isCurrent: () => attached.get("t") === old,
+        advance: (delta) => {
+          old.offset = delta.offset;
+        },
+        process: (chunk) => {
+          if (attached.get("t") !== old) old.processedWhileReplaced++;
+          old.processed.push(chunk);
+        },
+      });
+      // Let a replacement that is still queued run.
+      for (let hop = 0; hop < 20; hop++) await Promise.resolve();
+      const label = { replaceAtRead, hops };
+      expect({ ...label, processedWhileReplaced: old.processedWhileReplaced }).toEqual({
+        ...label,
+        processedWhileReplaced: 0,
+      });
+      expect({ ...label, resumeFrom }).toEqual({
+        ...label,
+        resumeFrom: Buffer.byteLength(old.processed.join("")),
+      });
+      // Replaced before anything ran after the read: that read is not taken.
+      if (hops === 0) {
+        expect({ ...label, pieces: old.processed.length }).toEqual({ ...label, pieces: replaceAtRead - 1 });
+      }
+    }
+  }
+});
+
+// Review of the branch, fault 1, the error rule: a read that fails gives
+// nothing and ends the call; an error of the processing reaches the caller.
+test("a failed read ends the call quietly; an error of the processing is thrown on", async () => {
+  let processed = 0;
+  await drainPipeLog({
+    readDelta: async () => {
+      throw new Error("read failed");
+    },
+    isCurrent: () => true,
+    advance: () => {},
+    process: () => {
+      processed++;
+    },
+  });
+  expect(processed).toBe(0);
+  let offset = 0;
+  const failing = drainPipeLog({
+    readDelta: async () => ({ chunk: "x", offset: 1 }),
+    isCurrent: () => true,
+    advance: (delta) => {
+      offset = delta.offset;
+    },
+    process: () => {
+      throw new Error("parser failed");
+    },
+  });
+  await expect(failing).rejects.toThrow("parser failed");
+  expect(offset).toBe(1);
+});
+
+// Review of the branch, fault 2: the trimmer keeps where it freed each log up
+// to. A log emptied by hand (`: > log`; the writer, opened with O_APPEND,
+// goes on at the new end) or removed and made again on the same path between
+// two trim runs is another log: the old record would move every reader of it
+// to its end, and lose its markers until it outgrew the record.
+test("a freed end of an earlier log on the same path is forgotten: the new log is read from its start", async () => {
+  const { dir, path } = await tempLog("regen");
+  let live = 0;
+  const trimmer = createPipeLogTrimmer({
+    ceilingBytes: 256 * 1024,
+    readersOf: () => ({ live: [live], held: [] }),
+  });
+  const backend = backendFor(dir, { pipeLogFreedTo: (p, size) => trimmer.freedEnd(p, size) });
+  await writeFile(path, floodText(4 * MiB));
+  live = (await stat(path)).size;
+  expect((await trimmer.run([path]))[0]!.outcome).toBe("freed");
+  const oldEnd = trimmer.freedEnd(path);
+  expect(oldEnd).toBeGreaterThan(3 * MiB);
+
+  await writeFile(path, "");
+  // A reader past the end of an empty log: not a continuation either.
+  expect(await backend.readPipeDelta(path, live)).toEqual({ chunk: "", offset: 0, skipped: true });
+
+  const fresh = "new log ─ 🙂 \x1b]777;notify;done;fresh\x07\n";
+  await appendFile(path, fresh);
+  const first = await backend.readPipeDelta(path, live);
+  expect(first.chunk).toBe(fresh);
+  expect(first.skipped).toBe(true);
+  expect(first.offset).toBe(Buffer.byteLength(fresh));
+  // The record of the earlier log is gone ...
+  expect(trimmer.freedEnd(path)).toBe(0);
+  // ... so once the new log grows past the old freed end, nothing jumps its reader.
+  const grown = floodText(oldEnd + 64 * 1024);
+  await appendFile(path, grown);
+  const reader = { offset: first.offset };
+  const { text, pieces } = await drainOnce(backend, path, reader);
+  expect(pieces.some((piece) => piece.skipped)).toBe(false);
+  expect(text === grown).toBe(true);
+});
+
+test("the trimmer frees a new log on the same path before it outgrows the old freed end", async () => {
+  const { dir, path } = await tempLog("regentrim");
+  let live = 0;
+  const trimmer = createPipeLogTrimmer({
+    ceilingBytes: 256 * 1024,
+    readersOf: () => ({ live: [live], held: [] }),
+  });
+  await writeFile(path, floodText(4 * MiB));
+  live = (await stat(path)).size;
+  expect((await trimmer.run([path]))[0]!.outcome).toBe("freed");
+  expect(trimmer.freedEnd(path)).toBeGreaterThan(3 * MiB);
+  // Made again on the same path, 1 MiB: over the ceiling, under the old record.
+  await writeFile(path, floodText(MiB));
+  live = (await stat(path)).size;
+  const outcome = (await trimmer.run([path]))[0]!;
+  expect(outcome.outcome).toBe("freed");
+  expect(trimmer.freedEnd(path)).toBeLessThanOrEqual(live);
 });
