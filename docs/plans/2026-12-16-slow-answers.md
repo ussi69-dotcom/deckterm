@@ -120,8 +120,10 @@ behind the route's checks is a larger change (both routes, the transfer budget a
 answers); it is the next step if that difference matters.
 
 **Changed later the same day** ([2026-12-16-upload-check-before-body.md](2026-12-16-upload-check-before-body.md)):
-the upload middleware no longer reads the body. The route reads it after its own checks, and the
-35 s are set right before that read, so a refused upload is answered at once and keeps Bun's 10 s.
+the upload middleware no longer reads the body; the route reads it after its own checks and makes
+them again before the write. The 35 s are still set in the middleware, before the route's checks
+(they can be slow under per-user isolation while the body pauses); a refused upload is answered as
+soon as the checks are done, so the limit no longer lets a refused person hold anything.
 
 ## The rule
 

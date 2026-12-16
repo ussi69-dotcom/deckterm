@@ -68,12 +68,13 @@ export const transferBudget = new TransferBudget();
 // default and not set in server.ts, would close a connection whose body pauses
 // for that long before this rule fires: measured 2026-12-16, a body paused for
 // 15 s was dropped after 12 s with no answer. So the two upload routes give
-// their request a limit of 35 s instead (services/slow-answers.ts, set by
-// readUploadBody in server.ts right before the body is read), and this 30 s
-// rule answers first.) The body is read only after the route's own checks
-// (the folder's grant, the path, the clipboard writer, the content type), so
-// an upload the route refuses is answered at once, holds no bytes and gives
-// its slot back at once; only an upload the person may make can trickle.
+// their request a limit of 35 s instead (services/slow-answers.ts, set in
+// the upload middleware in server.ts), and this 30 s rule answers first.)
+// The body is read only after the route's own checks (the folder's grant,
+// the path, the clipboard writer, the content type), which are made again
+// once it has arrived, right before the write; so an upload the route
+// refuses is answered at once, holds no bytes and gives its slot back at
+// once; only an upload the person may make can trickle.
 // Holding all eight slots takes four actors: four people signed in
 // (Cloudflare Access, or company sign-in, whose gate runs before this one),
 // each sending two trickles to a folder they may write to; they would then

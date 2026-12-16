@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -167,6 +167,61 @@ test("a refused upload is answered while its body is still open, and its slot is
   }
 });
 
+test("the route's 35 s limit is set once and before its checks: a refused upload already had it", async () => {
+  // The same app in this process, with a stand-in for the Bun server that
+  // records server.timeout(request, seconds) (services/slow-answers.ts).
+  const keys = [
+    "DECKTERM_STATE_DIR",
+    "ALLOWED_FILE_ROOTS",
+    "TMUX_BACKEND",
+    "CF_ACCESS_REQUIRED",
+    "DECKTERM_RUNTIME_ENV",
+    "DECKTERM_PUBLISH_MODE",
+    "DECKTERM_LEGACY_NO_BOOTSTRAP",
+    "DECKTERM_OS_ISOLATION",
+  ] as const;
+  const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  process.env.DECKTERM_STATE_DIR = join(dir, "state-in-process");
+  process.env.ALLOWED_FILE_ROOTS = root;
+  process.env.TMUX_BACKEND = "0";
+  process.env.CF_ACCESS_REQUIRED = "0";
+  process.env.DECKTERM_RUNTIME_ENV = "development";
+  delete process.env.DECKTERM_PUBLISH_MODE;
+  process.env.DECKTERM_LEGACY_NO_BOOTSTRAP = "1";
+  process.env.DECKTERM_OS_ISOLATION = "0";
+  try {
+    const { createWebApp } = await import("./server");
+    const app = createWebApp() as unknown as {
+      fetch: (request: Request, env: unknown) => Response | Promise<Response>;
+    };
+    const send = async (target: string, contentType?: string) => {
+      const seconds: number[] = [];
+      const form = new FormData();
+      form.append("file", new Blob(["limit"]), "limit.txt");
+      const res = await app.fetch(
+        new Request("http://deckterm.test" + target, {
+          method: "POST",
+          body: contentType ? "not a picture" : form,
+          headers: { "X-DeckTerm-Request": "1", ...(contentType ? { "Content-Type": contentType } : {}) },
+        }),
+        { timeout: (_request: Request, s: number) => seconds.push(s) },
+      );
+      return { status: res.status, seconds };
+    };
+    expect(await send("/api/files/upload?path=" + q(dir))).toEqual({ status: 403, seconds: [35] });
+    expect(await send("/api/clipboard/image", "text/plain")).toEqual({ status: 400, seconds: [35] });
+    expect(await send("/api/files/upload?path=" + q(join(root, "inbox")) + "&onExists=keep_both")).toEqual({
+      status: 200,
+      seconds: [35],
+    });
+  } finally {
+    for (const key of keys) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+  }
+});
+
 test("an allowed upload still stores the file", async () => {
   const res = await upload("stored.txt", "stored content");
   expect(res.status).toBe(200);
@@ -225,6 +280,47 @@ test("a third concurrent upload still gets 429, and a client that goes away free
   }
   expect(status).toBe(200);
 }, 15_000);
+
+// The decision is made again once the body has arrived, right before the
+// write: what changed while the body was arriving is noticed.
+const FORM_END = "\r\n--" + B + "--\r\n";
+
+async function changeWhileArriving(name: string, change: (folder: string) => Promise<void>) {
+  const folder = join(root, name);
+  await mkdir(folder);
+  const { socket, answer } = startUpload("/api/files/upload?path=" + q(folder) + "&onExists=keep_both", {
+    contentLength: Buffer.byteLength(FORM_START + FORM_END),
+  });
+  // The early checks pass and the server waits for the rest of the body.
+  await Bun.sleep(300);
+  await change(folder);
+  socket.write(FORM_END);
+  return within(answer, 5_000, name);
+}
+
+test("a folder swapped for a link to a folder outside the root while the body arrives: refused, nothing written", async () => {
+  const outside = join(dir, "outside");
+  const moved = join(dir, "moved-linked");
+  await mkdir(outside);
+  const got = await changeWhileArriving("linked", async (folder) => {
+    await rename(folder, moved);
+    await symlink(outside, folder);
+  });
+  expect({ status: got.status, error: got.body.error }).toEqual({ status: 403, error: "Forbidden path" });
+  expect(existsSync(join(outside, "a.txt"))).toBe(false);
+  expect(existsSync(join(moved, "a.txt"))).toBe(false);
+});
+
+test("a folder replaced by a regular file while the body arrives: refused, nothing written", async () => {
+  const moved = join(dir, "moved-file");
+  const got = await changeWhileArriving("became-file", async (folder) => {
+    await rename(folder, moved);
+    await writeFile(folder, "a plain file");
+  });
+  expect({ status: got.status, error: got.body.error }).toEqual({ status: 400, error: "Target must be a directory" });
+  expect(readFileSync(join(root, "became-file"), "utf8")).toBe("a plain file");
+  expect(existsSync(join(moved, "a.txt"))).toBe(false);
+});
 
 test("an allowed upload whose body goes quiet still gets 408 Upload timed out", async () => {
   const target = "/api/files/upload?path=" + q(join(root, "inbox")) + "&onExists=keep_both";

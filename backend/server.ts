@@ -11239,16 +11239,20 @@ export function createWebApp(
       const declared = Number(c.req.header("content-length"));
       if (Number.isFinite(declared) && declared > rule.limit)
         throw new TransferError(413, "Upload exceeds the size limit");
+      // A body may pause for up to the upload idle rule (30 s) and then gets
+      // DeckTerm's own 408; Bun's idle rule (10 s) would drop the connection
+      // first without this (services/slow-answers.ts). It is set here, before
+      // the route's checks, because those can be slow too (under per-user
+      // isolation each asks the root helper, up to 30 s) while the client's
+      // body may already be pausing. That lets a refused person hold
+      // nothing: the refusal is answered as soon as the checks are done, the
+      // unread body is never held, and the 35 s only matter while the
+      // server itself is slow. Set once per request, here only.
+      allowSlowAnswer(c, rule.route);
       let bodyRead = false;
       uploadBodyReaders.set(c, async () => {
         if (bodyRead) throw new Error("An upload body can be read only once");
         bodyRead = true;
-        // A body may pause for up to the upload idle rule (30 s) and then
-        // gets DeckTerm's own 408; Bun's idle rule (10 s) would drop the
-        // connection first without this (services/slow-answers.ts). It is
-        // set right before the read, after the route's own checks, as for
-        // every other slow route.
-        allowSlowAnswer(c, rule.route);
         try {
           c.req.raw = await boundedRequest(c.req.raw, rule.limit, {
             totalMs: rule.totalMs,
@@ -16718,27 +16722,48 @@ export function createWebApp(
         },
         400,
       );
-    const execCtx = await resolveExecFsContext(c, "files");
-    if (!execCtx.ok) {
-      return c.json(execCtx.body, { status: execCtx.status as any });
-    }
-    const scoped = await resolveScopedFsPath(c, execCtx.ctx, requestedPath);
-    if (!scoped.ok)
-      return c.json(scoped.body, { status: scoped.status as any });
-    const fx = getFsExecutor(execCtx.ctx);
+    // The decision that may refuse the upload: the person's file surface,
+    // the folder's grant and that the target is a folder. None of it needs
+    // the body, and it runs twice: before the body is read, so a refused
+    // upload is answered at once and never held (the upload middleware), and
+    // again once the body has arrived (up to 15 minutes later), right before
+    // anything is written, so a grant taken away, a person disabled or a
+    // folder replaced meanwhile is noticed. The write uses the second
+    // decision. With foundation grants each decision writes its own "allow"
+    // row of file.access, so a successful upload has two such rows.
+    const decide = async () => {
+      const exec = await resolveExecFsContext(c, "files");
+      if (!exec.ok)
+        return {
+          ok: false as const,
+          refusal: c.json(exec.body, { status: exec.status as any }),
+        };
+      const target = await resolveScopedFsPath(c, exec.ctx, requestedPath);
+      if (!target.ok)
+        return {
+          ok: false as const,
+          refusal: c.json(target.body, { status: target.status as any }),
+        };
+      const executor = getFsExecutor(exec.ctx);
+      const st = await executor.statPath(target.root, target.relPath);
+      if (st.kind !== "dir")
+        return {
+          ok: false as const,
+          refusal: c.json({ error: "Target must be a directory" }, 400),
+        };
+      return { ok: true as const, ctx: exec.ctx, scoped: target, fx: executor };
+    };
     // Audit S5: the row is written right before the write (below).
     let uploadChange: PanelChange | null = null;
 
     try {
-      // Check if target is a directory
-      const st = await fx.statPath(scoped.root, scoped.relPath);
-      if (st.kind !== "dir") {
-        return c.json({ error: "Target must be a directory" }, 400);
-      }
-      // Every check above needs no body: only now is it read, so a refused
-      // upload never makes the server hold it (the upload middleware).
+      const early = await decide();
+      if (!early.ok) return early.refusal;
       const bodyRefusal = await readUploadBody(c);
       if (bodyRefusal) return bodyRefusal;
+      const decided = await decide();
+      if (!decided.ok) return decided.refusal;
+      const { ctx: execFsCtx, scoped, fx } = decided;
 
       // Parse multipart form data. A body that is not one (a broken
       // boundary, another content type) is the sender's mistake, not a
@@ -16763,7 +16788,7 @@ export function createWebApp(
       // surface's (the root helper's file protocol), and the refusal names
       // that surface so the page explains it.
       const brokeredUpload =
-        execCtx.ctx.kind === "brokered" ? isolationSurface("upload") : null;
+        execFsCtx.kind === "brokered" ? isolationSurface("upload") : null;
       const uploadCap = brokeredUpload
         ? brokeredUpload.limitBytes
         : UPLOAD_MAX_BYTES;
@@ -16853,7 +16878,7 @@ export function createWebApp(
             actorId: resolveCanonicalOwnerId(state, getCurrentActor(c)).ownerId,
             rootId: scoped.rootId,
             root: scoped.root,
-            fsContext: execCtx.ctx,
+            fsContext: execFsCtx,
           };
           await purgeExpiredTrashItems(state.db, binding, { limit: 10 }).catch(
             () => {},
@@ -19060,22 +19085,37 @@ export function createWebApp(
       // Isolation plan slice I11: under per-user isolation the person is
       // checked first (the same gates as an upload), before the body is read
       // and before anything is written.
-      let homeTarget: Extract<
-        Awaited<ReturnType<typeof resolveClipboardHomeTarget>>,
-        { ok: true }
-      > | null = null;
-      if (isOsIsolationEnabled(process.env)) {
-        const target = await resolveClipboardHomeTarget(c);
-        if (!target.ok) {
-          return c.json(target.body, { status: target.status as any });
+      // It runs again once the body has arrived (up to 6 minutes later),
+      // right before anything is written, so a person disabled or unlinked
+      // meanwhile is noticed; the write uses that second answer.
+      const decideWriter = async (): Promise<
+        | { ok: false; refusal: Response }
+        | {
+            ok: true;
+            homeTarget: Extract<
+              Awaited<ReturnType<typeof resolveClipboardHomeTarget>>,
+              { ok: true }
+            > | null;
+          }
+      > => {
+        if (isOsIsolationEnabled(process.env)) {
+          const target = await resolveClipboardHomeTarget(c);
+          if (!target.ok)
+            return {
+              ok: false,
+              refusal: c.json(target.body, { status: target.status as any }),
+            };
+          return { ok: true, homeTarget: target };
         }
-        homeTarget = target;
-      } else {
         // With isolation off: a known, enabled person (or the legacy bypass,
         // or the edge-protected tunnel mode), before the body is read.
         const writer = await requireClipboardWriter(c);
-        if (!writer.ok) return c.json(writer.body, writer.status);
-      }
+        if (!writer.ok)
+          return { ok: false, refusal: c.json(writer.body, writer.status) };
+        return { ok: true, homeTarget: null };
+      };
+      const early = await decideWriter();
+      if (!early.ok) return early.refusal;
 
       const contentType = c.req.header("content-type") || "";
 
@@ -19091,9 +19131,12 @@ export function createWebApp(
       }
 
       // The person and the content type are checked: only now is the body
-      // read (the upload middleware).
+      // read (the upload middleware), and then the person once more.
       const bodyRefusal = await readUploadBody(c);
       if (bodyRefusal) return bodyRefusal;
+      const decided = await decideWriter();
+      if (!decided.ok) return decided.refusal;
+      const homeTarget = decided.homeTarget;
 
       let imageData: Uint8Array;
       let extension = "png";

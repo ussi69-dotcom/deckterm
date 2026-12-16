@@ -22,9 +22,30 @@ the body had arrived, and was refused after that.
   It no longer reads the body. It leaves a reader on the request's Hono context (a `WeakMap` keyed
   by the context, removed in the same `finally`).
 - Each route calls `readUploadBody(c)` once its checks have passed: the file route after the
-  folder stat, the image route after the content-type whitelist. It sets the route's 35 s limit
-  (`allowSlowAnswer`) and then reads with `boundedRequest` exactly as before: same size limits,
-  30 s idle rule, 6 and 15 minute totals, same answers.
+  folder stat, the image route after the content-type whitelist. It reads with `boundedRequest`
+  exactly as before: same size limits, 30 s idle rule, 6 and 15 minute totals, same answers.
+- The route's 35 s limit (`allowSlowAnswer`) is set once, in the middleware, after the slot and
+  the declared-length check and before `next()` (fix round 1, review finding A). Set only right
+  before the read, it left the route's checks under Bun's 10 s rule: under per-user isolation
+  they ask the root helper (up to 30 s each), and a client whose body pauses meanwhile would be
+  dropped with no answer. Setting it before the checks is harmless now: a refused upload is
+  answered as soon as they are done and holds no bytes and no slot.
+- The checks run twice (fix round 1, review finding B): before the body, for the fast refusal,
+  and again once it has arrived, right before anything is written; the write uses the second
+  answer. A body may take 15 minutes (file) or 6 (image), so without the second decision a grant
+  taken away, a person disabled or a folder replaced meanwhile would go unnoticed. In the file
+  route one local `decide()` (file surface, `resolveScopedFsPath`, the "Target must be a
+  directory" stat) is called twice; in the image route `decideWriter()`
+  (`resolveClipboardHomeTarget` or `requireClipboardWriter`). Measured on 1276060 (the head before
+  this round): a folder swapped during the body for a symbolic link to a folder outside the
+  allowed root got 200 and the file was written OUTSIDE the root; a folder replaced by a regular
+  file got 500 "Failed to upload file". Both are refused now (403 "Forbidden path", 400 "Target
+  must be a directory") and nothing is written.
+- Audit rows: with foundation grants (no legacy bypass) each decision of the file route writes
+  its own `file.access` "allow" row (`requireFileAccess`, `requireFoundationCapability`), so a
+  successful upload now has two. Avoiding it would mean a quiet mode in the audit code; it was
+  left as is. `backend/foundation-audit-trail.test.ts` and `backend/files-data-loss.test.ts`
+  still pass.
 - How a refusal of the read becomes its answer: a route's thrown error does not come back through
   the middleware's `await next()`. Hono hands it to `app.onError`, and the middleware sees
   `next()` return with a 500 already set (checked with a small Hono app: the handler threw a
@@ -35,8 +56,8 @@ the body had arrived, and was refused after that.
   route's checks. It reads nothing, needs no permission to decide, and the 413 says nothing about
   the folder or the person; moving it after the checks would only make an honest oversized upload
   wait for a stat first. A 429 (budget full) still comes before it, as before.
-- `services/slow-answers.ts` no longer lists the uploads as an exception to "the limit is set after
-  the checks"; the sign-in callback is the one exception left.
+- `services/slow-answers.ts` lists the uploads as an exception to "the limit is set after the
+  checks" again, with the reason it is harmless now (above).
 
 ## Measurements (private instance on 127.0.0.1:4297, Bun 1.3.5, a 20 MiB file, a folder outside the allowed root)
 
@@ -56,7 +77,7 @@ a body that the handler did not read, without buffering it (the memory did not g
 the request framing, so the next request on a kept-alive connection is parsed correctly. A
 separate drain in DeckTerm is therefore not added: it would hold the slot longer and duplicate what
 Bun already does. A client that keeps sending a refused body only keeps its socket, under Bun's
-10 s idle rule (the 35 s limit is not set for a refused upload), and no slot.
+idle rule, and no slot.
 
 ## Tests
 
@@ -67,11 +88,27 @@ child process with every setting pinned (state folder, home, roots).
   allowed: two such uploads at once, each with a body that never ends, are answered within 2 s
   with the route's own status and text, and a third upload of the same person then gets 200.
   Red on the old code: "no answer within 2000 ms".
+- The 35 s limit: the same app in-process with a stand-in Bun server records `timeout()` calls; a
+  refused upload (403), a refused image (400) and an allowed upload each record exactly [35]. Red
+  on 1276060: the 403 recorded none.
+- A folder swapped for a link to a folder outside the root, and a folder replaced by a regular
+  file, while the body pauses after its first piece: 403 and 400, nothing written inside or
+  outside the root. Red on 1276060 (200 with the file outside the root; 500).
 - An allowed upload stores the file; a declared length over the limit and a chunked body over it
   get 413; a third concurrent upload gets 429, and closing the two held connections frees their
   slots; a quiet body gets 408 "Upload timed out" after 30 s.
 
 ## Not covered
+
+- The unread rest of a refused upload is thrown away by Bun outside DeckTerm's transfer budget and
+  outside its 30 s and total rules; only Bun's own idle rule ends such a connection
+  (10 s without a byte, or possibly the request's 35 s, which since fix round 1 is set before the
+  checks; which of the two applies after the answer was not measured). A refused sender that
+  trickles bytes therefore keeps one connection busy, as on
+  every other route that answers before a body ends (the budget's 429 did so before this change
+  too).
+- Between the second decision and the write there are still milliseconds in which the folder
+  could change, as before this change.
 
 - The refused clipboard writer (a person who is not known or is disabled) and the refusal under
   per-user isolation are not in the new test; they run before the same `readUploadBody` call as
