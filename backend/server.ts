@@ -16726,11 +16726,13 @@ export function createWebApp(
     // the folder's grant and that the target is a folder. None of it needs
     // the body, and it runs twice: before the body is read, so a refused
     // upload is answered at once and never held (the upload middleware), and
-    // again once the body has arrived (up to 15 minutes later), right before
-    // anything is written, so a grant taken away, a person disabled or a
-    // folder replaced meanwhile is noticed. The write uses the second
-    // decision. With foundation grants each decision writes its own "allow"
-    // row of file.access, so a successful upload has two such rows.
+    // again once the body has arrived (up to 15 minutes later) and the form
+    // is parsed and checked, right before the change is recorded and
+    // written, so a grant taken away, a person disabled or a folder replaced
+    // meanwhile is noticed. Everything that records or writes uses the second
+    // decision; the first one only picks which size limit applies. With
+    // foundation grants each decision writes its own "allow" row of
+    // file.access, so a successful upload has two such rows.
     const decide = async () => {
       const exec = await resolveExecFsContext(c, "files");
       if (!exec.ok)
@@ -16761,9 +16763,6 @@ export function createWebApp(
       if (!early.ok) return early.refusal;
       const bodyRefusal = await readUploadBody(c);
       if (bodyRefusal) return bodyRefusal;
-      const decided = await decide();
-      if (!decided.ok) return decided.refusal;
-      const { ctx: execFsCtx, scoped, fx } = decided;
 
       // Parse multipart form data. A body that is not one (a broken
       // boundary, another content type) is the sender's mistake, not a
@@ -16788,7 +16787,7 @@ export function createWebApp(
       // surface's (the root helper's file protocol), and the refusal names
       // that surface so the page explains it.
       const brokeredUpload =
-        execFsCtx.kind === "brokered" ? isolationSurface("upload") : null;
+        early.ctx.kind === "brokered" ? isolationSurface("upload") : null;
       const uploadCap = brokeredUpload
         ? brokeredUpload.limitBytes
         : UPLOAD_MAX_BYTES;
@@ -16808,12 +16807,22 @@ export function createWebApp(
         );
 
       const fileName = basename(file.name);
+      const content = Buffer.from(await file.arrayBuffer());
+
+      // The last decision, as late as it can be: the form is parsed, the
+      // file and its size are checked and the bytes are in memory, so only
+      // the few steps below lie between it and the write. Without per-user
+      // isolation the write uses plain path operations (LegacyFsExecutor), so
+      // a folder replaced by a link after this point would still be written
+      // through; only isolation closes that last window.
+      const decided = await decide();
+      if (!decided.ok) return decided.refusal;
+      const { ctx: execFsCtx, scoped, fx } = decided;
       const destRel = scoped.relPath
         ? `${scoped.relPath}/${fileName}`
         : fileName;
       if (isReservedTrashPath(destRel))
         return c.json({ error: "Trash path is reserved" }, 403);
-      const content = Buffer.from(await file.arrayBuffer());
 
       // A name that is already taken is never overwritten silently (audit
       // R6): without a choice the answer is 409 "upload_exists" and nothing
@@ -19085,9 +19094,10 @@ export function createWebApp(
       // Isolation plan slice I11: under per-user isolation the person is
       // checked first (the same gates as an upload), before the body is read
       // and before anything is written.
-      // It runs again once the body has arrived (up to 6 minutes later),
-      // right before anything is written, so a person disabled or unlinked
-      // meanwhile is noticed; the write uses that second answer.
+      // It runs again once the body has arrived (up to 6 minutes later) and
+      // the image is parsed and checked, right before the first write, so a
+      // person disabled or unlinked meanwhile is noticed; the write uses that
+      // second answer, and the first one decides nothing that is written.
       const decideWriter = async (): Promise<
         | { ok: false; refusal: Response }
         | {
@@ -19131,12 +19141,10 @@ export function createWebApp(
       }
 
       // The person and the content type are checked: only now is the body
-      // read (the upload middleware), and then the person once more.
+      // read (the upload middleware); the person is checked once more right
+      // before the first write (below).
       const bodyRefusal = await readUploadBody(c);
       if (bodyRefusal) return bodyRefusal;
-      const decided = await decideWriter();
-      if (!decided.ok) return decided.refusal;
-      const homeTarget = decided.homeTarget;
 
       let imageData: Uint8Array;
       let extension = "png";
@@ -19200,6 +19208,13 @@ export function createWebApp(
       // above, before anything is written anywhere).
       const refusal = clipboardImageRefusal(extension, imageData);
       if (refusal) return c.json(refusal, 400);
+
+      // The last decision, as late as it can be: the image is parsed and
+      // checked, and the next step writes (into the person's home, or the
+      // clipboard folder that ensureClipboardDir may create).
+      const decided = await decideWriter();
+      if (!decided.ok) return decided.refusal;
+      const homeTarget = decided.homeTarget;
 
       // Under isolation: written as the person into their home, never here.
       if (homeTarget) {

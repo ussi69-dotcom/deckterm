@@ -211,8 +211,11 @@ installed production service or of its reverse proxy configuration.
   clipboard writer, the content type) before any byte of the body is read, so a refused upload
   is answered at once and holds neither memory nor its transfer slot; a declared length over
   the limit is refused even before those checks. The same checks run again once the body has
-  arrived, right before anything is written, and the write uses that second answer, so a grant
-  taken away, a person disabled or a folder replaced while a slow body arrives is noticed. The 35
+  arrived and the form is parsed and checked, right before the change is recorded and written,
+  and the write uses that second answer, so a grant taken away, a person disabled or a folder
+  replaced while a slow body arrives is noticed. Without per-user isolation the few steps
+  between that answer and the write remain a window in which a folder replaced by a link is
+  written through; only isolation closes it. The 35
   seconds are set before the route's checks (they can be slow under per-user isolation), which
   is harmless because a refusal is answered as soon as they are done; DeckTerm's own 408 still
   ends a silent body after 30 seconds, and the 35 seconds are only Bun's limit behind it. Every other request keeps Bun's 10

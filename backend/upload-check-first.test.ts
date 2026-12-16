@@ -249,6 +249,34 @@ test("the limit is set in the upload middleware before the route runs, and nowhe
   expect(routes).not.toContain("allowSlowAnswer(");
 });
 
+test("the last decision comes right before the first record or write, after the body is parsed", () => {
+  // Read as text, like the case above: this pins the order because a test
+  // cannot hit the window itself (a folder replaced by a link in the few
+  // milliseconds between the decision and the write). The last decision
+  // must come after the parsing of the body (up to 25 MiB), never before it.
+  const source = readFileSync(join(import.meta.dir, "server.ts"), "utf8");
+  const files = source.split('app.post("/api/files/upload"')[1]!.split("// Create directory")[0]!;
+  expect(files.split("await decide()").length - 1).toBe(2);
+  const lastDecide = files.lastIndexOf("await decide()");
+  expect(lastDecide).toBeGreaterThan(files.indexOf("await c.req.formData()"));
+  expect(lastDecide).toBeGreaterThan(files.indexOf("await file.arrayBuffer()"));
+  expect(files.indexOf("await c.req.formData()")).toBeGreaterThan(0);
+  expect(files.indexOf("await file.arrayBuffer()")).toBeGreaterThan(0);
+  expect(lastDecide).toBeLessThan(files.indexOf("await beginPanelChange("));
+
+  const image = source.split('app.post("/api/clipboard/image"')[1]!.split("app.use(")[0]!;
+  expect(image.split("await decideWriter()").length - 1).toBe(2);
+  const lastWriter = image.lastIndexOf("await decideWriter()");
+  for (const before of ["await c.req.formData()", "await file.arrayBuffer()", "await c.req.arrayBuffer()", "clipboardImageRefusal("]) {
+    expect(image.indexOf(before)).toBeGreaterThan(0);
+    expect(lastWriter).toBeGreaterThan(image.indexOf(before));
+  }
+  for (const after of ["pasteClipboardImageIntoHome(", "await ensureClipboardDir()", "writeFileSync("]) {
+    expect(image.indexOf(after)).toBeGreaterThan(0);
+    expect(lastWriter).toBeLessThan(image.indexOf(after));
+  }
+});
+
 test("an allowed upload still stores the file", async () => {
   const res = await upload("stored.txt", "stored content");
   expect(res.status).toBe(200);
