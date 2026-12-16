@@ -5750,6 +5750,15 @@ body.chrome-mobile .tab-label {
   text-overflow: ellipsis;
 }
 
+/* The phone Sessions sheet: a session's name stays on the first line beside
+   its status dot and icon (about 2.5rem with the gaps) and ends in an
+   ellipsis, like an Agents row; the chips go below it, so every row has the
+   same shape however long the name. */
+body.chrome-mobile .session-row-name {
+  flex: 1 1 calc(100% - 3rem);
+  min-width: 0;
+}
+
 /* A phone tab named after an agent's title stays about as narrow as one
    named after a short folder: the title is cut with an ellipsis. */
 body.chrome-mobile .tab[data-label-source="title"] .tab-label,

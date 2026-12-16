@@ -347,16 +347,14 @@
     return parts[parts.length - 1] || trimmed;
   }
 
-  // The default row title: the name a person gave, then the agent's own
-  // session title (sent cleaned with the session list, only for a session
-  // that runs an agent), then the folder. The page passes
-  // TaskSignals.sessionDisplayTitle, which reads the same way.
+  // The default row title: TaskSignals.sessionDisplayTitle, the one rule
+  // that names a session (a given name, the agent's session title, the
+  // folder). The browser loads task-signals.js first; Bun tests require it.
   function defaultTitle(s) {
-    const name = String(s?.name || "").trim();
-    if (name) return name;
-    const title =
-      s?.agentName && typeof s.agentTitle === "string" ? s.agentTitle.trim() : "";
-    return title || lastPathSegment(s?.cwd) || "Terminal";
+    const signals =
+      (typeof window !== "undefined" && window.TaskSignals) ||
+      (typeof require === "function" ? require("./task-signals") : null);
+    return signals?.sessionDisplayTitle?.(s) || lastPathSegment(s?.cwd) || "Terminal";
   }
 
   function groupKeyFor(session) {

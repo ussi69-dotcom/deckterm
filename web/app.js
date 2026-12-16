@@ -3235,7 +3235,7 @@ class ClipboardManager {
     const decision = gate.decide({
       terminalId,
       data,
-      label: term ? manager.formatCwdLabel(term.cwd || "") : "",
+      label: term ? manager.sessionDisplayName(term) : "",
       enabled: this.programCopyEnabled,
       focusedTerminalId: manager?.getActiveVisibleTerminalId?.() ?? null,
       replaying: Boolean(term?.clipboardReplaying),
@@ -13045,7 +13045,9 @@ class TerminalManager {
           const rawTabText = tab.textContent?.trim() || "";
           const condensedTabText = rawTabText.replace(/\s+/g, "");
           const index = tab.dataset.index || "";
-          const label = snapshot.label || "Workspace";
+          // The tab's own name (an agent's session title, else the folder);
+          // the folder stays a keyword and in the detail line.
+          const label = snapshot.tabLabel || snapshot.label || "Workspace";
           const metadata = [];
 
           if (workspaceId === this.terminals.get(this.activeId)?.workspaceId) {
@@ -14056,11 +14058,26 @@ class TerminalManager {
   // "title", "folder"); the stylesheet caps a name or title on a phone.
   workspaceTabLabel(terminals = [], activeTerminal = null, cwd = "") {
     const terminal = activeTerminal || terminals[0] || null;
-    const name = String(terminal?.name || "").trim();
-    if (name) return { label: name, source: "name" };
-    const title = window.TaskSignals?.sessionAgentTitle?.(terminal) || "";
-    if (title) return { label: title, source: "title" };
+    const named = terminal
+      ? window.TaskSignals?.describeSessionTitle?.(terminal)
+      : null;
+    if (named && named.source !== "folder") {
+      return { label: named.title, source: named.source };
+    }
     return { label: this.formatCwdLabel(cwd), source: "folder" };
+  }
+
+  // A session's name wherever the page names it to the person (notices, the
+  // compose sheet, pane controls): TaskSignals.sessionDisplayTitle, the same
+  // rule as the tab and the Agents row. System notifications, which can
+  // show on a lock screen, keep the folder name instead (program text stays
+  // out of them).
+  sessionDisplayName(terminal) {
+    return (
+      window.TaskSignals?.sessionDisplayTitle?.(terminal) ||
+      this.formatCwdLabel(terminal?.cwd || "") ||
+      "Terminal"
+    );
   }
 
   composeWorkspaceTooltip(snapshot) {
@@ -14324,7 +14341,7 @@ class TerminalManager {
           ];
     const toast = signals.describeAttentionToast(attention, {
       sessionId: id,
-      label: this.formatCwdLabel(terminal.cwd || "") || "Terminal",
+      label: this.sessionDisplayName(terminal),
     });
     this.notify({ ...toast, actions });
     // Remember a "Needs your input" toast, so it goes as soon as its session
@@ -20232,7 +20249,7 @@ class TerminalManager {
 
       if (tile.detachButton) {
         const label = terminal?.cwd
-          ? `Move ${this.formatCwdLabel(terminal.cwd)} pane to a new tab`
+          ? `Move ${this.sessionDisplayName(terminal)} pane to a new tab`
           : "Move pane to a new tab";
         tile.detachButton.title = label;
         tile.detachButton.setAttribute("aria-label", label);
@@ -20512,7 +20529,7 @@ class TerminalManager {
   async closeTerminal(id) {
     const t = this.terminals.get(id);
     if (!t) return;
-    const terminalLabel = this.formatCwdLabel(t.cwd || "Terminal");
+    const terminalLabel = this.sessionDisplayName(t);
     const closingWorkspaceId = t.workspaceId;
     const wasActive = id === this.activeId;
     // Snapshot what Undo needs before the registry entry goes away. A
@@ -21023,7 +21040,7 @@ class TerminalManager {
     this.composeTargetId = targetId;
     const composeWasHidden = !this.composeSheet.isOpen;
     this.composeSheet.open({
-      targetLabel: this.formatCwdLabel(target.cwd || "") || "terminal",
+      targetLabel: this.sessionDisplayName(target),
     });
     window.SheetMotion?.sheetEnter(this.composeSheet.root, {
       wasHidden: composeWasHidden,

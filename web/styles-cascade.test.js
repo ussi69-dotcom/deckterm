@@ -1186,3 +1186,14 @@ test("a photo's remove-button area stays off its neighbour and off the text box"
   const panelGap = px(resolve(".compose-sheet-panel", "gap"));
   expect(-buttonTop).toBeLessThan(trayPadTop + panelGap);
 });
+
+// The phone Sessions sheet (night's browser review): a long title stays on
+// the first line beside the status dot and ends in an ellipsis; the chips go
+// below it, so every row has the same shape.
+test("a phone Sessions row keeps its name on one line beside the status", () => {
+  const phone = "body.chrome-mobile .session-row-name";
+  expect(resolve(phone, "min-width", () => false)).toBe("0");
+  expect(resolve(phone, "flex", () => false)).toMatch(/^1 1 calc\(100% - \d+(\.\d+)?rem\)$/);
+  expect(resolve(".session-row-name", "white-space")).toBe("nowrap");
+  expect(resolve(".session-row-name", "text-overflow")).toBe("ellipsis");
+});

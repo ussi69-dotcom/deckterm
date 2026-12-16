@@ -14,6 +14,7 @@ import {
   normalizeProgress,
   sessionDisplayTitle,
   sessionAgentTitle,
+  describeSessionTitle,
   formatActivityAge,
   sessionActivityAt,
   orderSessionsForPanel,
@@ -442,7 +443,7 @@ test("planNeedsInputToast drops the toast when the card shows or the session is 
 const APP_TEXT = readAppFile(new URL("./app.js", import.meta.url), "utf8");
 
 function appMethod(name) {
-  const start = APP_TEXT.search(new RegExp("\\n  " + name + "\\("));
+  const start = APP_TEXT.search(new RegExp("\\n  (?:async )?" + name + "\\("));
   if (start < 0) throw new Error("no method " + name);
   const open = APP_TEXT.indexOf(") {\n", start) + 2;
   let depth = 0;
@@ -465,7 +466,7 @@ function loadToastPage({ activeId = "a" } = {}) {
   };
   const fakeWindow = { TaskSignals: TaskSignalsModule, ToastService };
   const fakeDocument = { visibilityState: "visible" };
-  const names = ["maybeToastAttention", "isNeedsYouCardShownFor", "syncNeedsInputToasts"];
+  const names = ["maybeToastAttention", "isNeedsYouCardShownFor", "syncNeedsInputToasts", "sessionDisplayName"];
   const body = "return ({\n" + names.map(appMethod).join(",\n") + "\n});";
   const page = new Function("window", "document", body)(fakeWindow, fakeDocument);
   page.activeId = activeId;
@@ -598,4 +599,39 @@ test("app.js: each session-list refresh takes the title through sessionAgentTitl
   expect(APP_TEXT).toContain(
     "terminal.agentTitle = window.TaskSignals?.sessionAgentTitle?.(next) || null;",
   );
+});
+
+// One function decides a session's name (the night's browser review):
+// describeSessionTitle gives the name and where it came from; the tab, the
+// rows, the palette and every in-page notice ask it.
+test("describeSessionTitle says what names a session and why", () => {
+  const claude = { cwd: "/srv/shop-api", agentName: "claude", agentTitle: "Fix the login bug" };
+  expect(describeSessionTitle(claude)).toEqual({ title: "Fix the login bug", source: "title" });
+  expect(describeSessionTitle({ ...claude, name: "billing" })).toEqual({ title: "billing", source: "name" });
+  expect(describeSessionTitle({ ...claude, agentName: null })).toEqual({ title: "shop-api", source: "folder" });
+  expect(describeSessionTitle(null)).toEqual({ title: "Terminal", source: "folder" });
+});
+
+test("app.js: the needs-input notice names the agent's session by its title", () => {
+  const { page, toasts, add, ask } = loadToastPage({ activeId: "web" });
+  add("web");
+  add("api", { agentStatus: "blocked", agentName: "codex", agentTitle: "Write the payment tests" });
+  ask("api");
+  expect(toasts.get("attention:api").title).toBe("Write the payment tests: Needs your input");
+});
+
+test("app.js: every in-page place that names a session asks sessionDisplayName; system notifications keep the folder", () => {
+  for (const name of ["handleTerminalCopy", "maybeToastAttention", "updatePaneControls", "closeTerminal", "openComposeSheet"]) {
+    const body = appMethod(name);
+    expect({ name, folder: body.includes("formatCwdLabel(") }).toEqual({ name, folder: false });
+    expect({ name, asks: body.includes("sessionDisplayName(") }).toEqual({ name, asks: true });
+  }
+  expect(appMethod("sessionDisplayName")).toContain("sessionDisplayTitle");
+  expect(appMethod("workspaceTabLabel")).toContain("describeSessionTitle");
+  // The palette's tab rows use the tab's own name.
+  expect(appMethod("registerCommandPaletteActions")).toContain("snapshot.tabLabel || snapshot.label");
+  // A system notification can show on a lock screen: program text stays out.
+  for (const name of ["maybeNotifyCommandFinished", "maybeNotifyAttention"]) {
+    expect({ name, folder: appMethod(name).includes("formatCwdLabel(") }).toEqual({ name, folder: true });
+  }
 });

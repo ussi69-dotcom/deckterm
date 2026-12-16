@@ -240,20 +240,26 @@ function sessionAgentTitle(session) {
   return typeof title === "string" ? title.trim() : "";
 }
 
-// A session's name in lists and tabs: the name a person gave, then the
-// agent's own session title (audit 2026-12-11, H3: two agents in one folder
-// otherwise read the same), then the folder's last segment.
-function sessionDisplayTitle(session) {
+// The one rule that names a session wherever the page names it (tabs,
+// Agents and Sessions rows, the palette, in-page notices): the name a person
+// gave, then the agent's own session title (audit 2026-12-11, H3: two agents
+// in one folder otherwise read the same), then the folder's last segment.
+// `source` says which ("name", "title" or "folder").
+function describeSessionTitle(session) {
   const name = String(session?.name || "").trim();
-  if (name) return name;
+  if (name) return { title: name, source: "name" };
   const title = sessionAgentTitle(session);
-  if (title) return title;
+  if (title) return { title, source: "title" };
   const cwd = String(session?.cwd || "").trim();
-  if (!cwd) return "Terminal";
+  if (!cwd) return { title: "Terminal", source: "folder" };
   const trimmed = cwd.replace(/\/+$/, "");
-  if (!trimmed) return "/";
+  if (!trimmed) return { title: "/", source: "folder" };
   const parts = trimmed.split("/");
-  return parts[parts.length - 1] || trimmed;
+  return { title: parts[parts.length - 1] || trimmed, source: "folder" };
+}
+
+function sessionDisplayTitle(session) {
+  return describeSessionTitle(session).title;
 }
 
 function formatActivityAge(ageMs) {
@@ -416,6 +422,7 @@ const TaskSignals = {
   normalizeProgress,
   sessionDisplayTitle,
   sessionAgentTitle,
+  describeSessionTitle,
   formatActivityAge,
   sessionActivityAt,
   orderSessionsForPanel,
@@ -451,6 +458,7 @@ if (typeof exports !== "undefined") {
   exports.normalizeProgress = normalizeProgress;
   exports.sessionDisplayTitle = sessionDisplayTitle;
   exports.sessionAgentTitle = sessionAgentTitle;
+  exports.describeSessionTitle = describeSessionTitle;
   exports.formatActivityAge = formatActivityAge;
   exports.sessionActivityAt = sessionActivityAt;
   exports.orderSessionsForPanel = orderSessionsForPanel;

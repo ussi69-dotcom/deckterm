@@ -442,3 +442,30 @@ test("save refuses a name, a command or a list beyond the bounds the server keep
   expect(store.save("c000", "pwd")).toBe(true);
   expect(store.list()).toHaveLength(100);
 });
+
+// The session title (audit 2026-12-11, H3, and the night's browser review):
+// the "@" list names a session the way its tab and Agents row do, through
+// TaskSignals.sessionDisplayTitle, so three agents in one folder read apart.
+test("describePaletteSession names an agent session by its title; a given name wins; a shell keeps its folder", () => {
+  const plan = { label: "Focus", statusClass: "active" };
+  const agent = { id: "a", cwd: "/srv/shop-api", agentName: "claude", agentStatus: "idle", agentTitle: "Fix the login bug" };
+  expect(describePaletteSession(agent, plan).title).toBe("Fix the login bug");
+  // The folder stays in the detail line.
+  expect(describePaletteSession(agent, plan).detail).toContain("/srv/shop-api");
+  expect(describePaletteSession({ ...agent, name: "billing" }, plan).title).toBe("billing");
+  expect(describePaletteSession({ ...agent, agentName: null }, plan).title).toBe("shop-api");
+});
+
+test("filterSessions finds an agent session by its title too", () => {
+  const sessions = [
+    { id: "a", cwd: "/srv/shop-api", agentName: "claude", agentTitle: "Fix the login bug" },
+    { id: "b", cwd: "/srv/shop-api", agentName: "codex", agentTitle: "Write the payment tests" },
+  ];
+  const found = filterSessions({
+    sessions,
+    text: "payment",
+    isLocallyOpen: () => false,
+    planAction: () => ({ kind: "attach" }),
+  });
+  expect(found.map((entry) => (entry.session || entry).id)).toEqual(["b"]);
+});
