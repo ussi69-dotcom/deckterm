@@ -1,6 +1,6 @@
 # Photos in the Compose sheet (design note)
 
-Status: built on the night set of 16 December 2026 (`chore/night-all-check`), not yet on `dev`. Delivery record:
+Status: on `dev` since 16 December 2026 (built in the night before; one independent review, its cures are in). Delivery record:
 [2026-12-16-compose-photo.md](2026-12-16-compose-photo.md).
 
 ## What the person gets
