@@ -21,7 +21,9 @@ browser before it uploads, so it fits the route's limit.
 - **One upload after another.** The server lets one person run two transfers at a time and answers a third with 429
   (`TransferBudget` in `backend/services/transfers.ts`). The first build started every upload at once, so with three
   or four photos only two arrived; the night's review found it. The sheet now keeps a small queue. A photo that still
-  gets 429 (the person's desktop is uploading too) waits 1.5 s and tries once more before a plain notice.
+  gets 429 (the person's desktop is uploading too) waits 1.5 s and tries once more before a plain notice. Removing a
+  photo stops its request, and an upload with no answer for five minutes is given up, so one stuck photo cannot hold
+  the queue and Send (the night's re-check found that it could).
 - **Shrinking in the browser, only in Compose.** A PNG, JPEG or WebP over 3 MB, or with a side over 3000 px, is drawn
   on a canvas with its longer side at 2560 px and saved as JPEG at quality 0.85 (`web/image-shrink.js`). It is decoded
   through an `<img>`, which applies the photo's EXIF orientation, so a phone photo stays upright. A GIF is never

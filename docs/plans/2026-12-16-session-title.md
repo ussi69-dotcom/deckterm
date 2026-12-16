@@ -38,5 +38,8 @@ Restart the service: the titles are still there.
   titles; DeckTerm's own shell wrapper started it, so DeckTerm detected it as an agent.
 - Titles of isolated terminals after a restart: not read back by design (see the design note), and not tried live:
   the checks ran without a root helper.
+- After a restart, a log tail that holds no DeckTerm marker gives the latest title in it. For a long-running agent that
+  is right (its start is older than the tail); in a pane without markers (a nested shell, ssh) it can be a shell's
+  earlier title. Kept as it is: the other choice would take the title from every long session.
 - Only one status phrase ("Action Required") is recorded; other status words of Codex or Claude Code would need new
   recordings.

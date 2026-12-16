@@ -9,7 +9,7 @@ and `feature/compose-photo-shrink`, joined into the night set `chore/night-all-c
   the picture's kind.
 - `web/image-shrink.js` (new): the pure `planImageShrink` and `prepareImageForUpload`; decode and draw are passed in.
 - `web/compose-sheet.js`: the photo button and hidden picker, the thumbnail tray, the upload queue with its one retry
-  after a 429, `COMPOSE_IMAGES_MAX` (4), `COMPOSE_IMAGE_MAX_AGE_MS` (50 minutes), `planComposeSend` with the paths.
+  after a 429, the stop of a removed photo's request and the five-minute limit (`COMPOSE_IMAGE_UPLOAD_TIMEOUT_MS`), `COMPOSE_IMAGES_MAX` (4), `COMPOSE_IMAGE_MAX_AGE_MS` (50 minutes), `planComposeSend` with the paths.
 - `web/app.js`: the desktop paste uses the shared upload; the sheet gets the upload, the shrinking and the notices.
 - `web/styles.css`: the button (44 px on touch), 64 px thumbnails, and the remove button's 44 px tap area on touch
   screens only, growing sideways and down so it stays off the text box and the next thumbnail.
@@ -36,4 +36,7 @@ at once: all four turn ready one after another. Then send a screenshot to an age
   list of kinds, whether iOS hands over a JPEG rather than HEIC, and whether the keyboard comes back after picking.
 - iOS Safari's decoding with the EXIF orientation, and a real phone's memory with a 48-megapixel photo (about 190 MB
   to decode; a tab that runs out of memory may be killed rather than fail with an error).
+- A slow phone uplink against the server's 30 s budget for reading an upload (`boundedRequest` in
+  `backend/services/transfers.ts`, answered with 408): read in the code, not measured. A shrunk photo is small, so it
+  should matter only on a very slow link.
 - The sheet under per-user isolation, live (it uses the desktop paste's path, which writes into the person's home).

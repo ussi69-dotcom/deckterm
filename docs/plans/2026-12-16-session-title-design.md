@@ -30,6 +30,9 @@ its folder name.
   the folder's last part. Every place in the page asks it, so the tab, the rows, the palette and the notices agree.
 - **Lock screens get no program text.** Push notifications stay generic, and the browser's system notifications keep
   the folder name, because both can show on a locked phone.
+- **A permission prompt gets no program text either.** The prompt that asks whether a program may copy to the
+  clipboard names the session through `TaskSignals.sessionPermissionTitle`: a name the person gave, else the folder.
+  The program chose its title and could word it as a request of its own.
 - **The title survives a re-attach and a restart.** One function, `updateShownAgentTitle`, decides the shown title
   wherever the raw title or the agent is set or brought back. After a service restart the new attach reads the log
   from its end, so the title is read back from the log's last 64 KiB: only a title printed after the current command
