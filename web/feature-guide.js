@@ -60,6 +60,8 @@
     "compose-photo":
       "Attach a photo or screenshot: it uploads now, and Send types its file path before your words",
     copy: "Copy the text you selected in the terminal",
+    "select-text":
+      "Show what the terminal shows as still text you can select and copy with your phone's own handles",
     more: "Open the full tools list, including actions not pinned to this bar",
     ide: "Switch to an editor-style layout: file tree on the left, terminals in the main area",
     sessions:
@@ -102,6 +104,7 @@
     "open-file-manager": ACTION_DESCRIPTIONS.files,
     "compose-message": ACTION_DESCRIPTIONS.compose,
     "open-clipboard": ACTION_DESCRIPTIONS.clipboard,
+    "select-text": ACTION_DESCRIPTIONS["select-text"],
     "open-settings": ACTION_DESCRIPTIONS.settings,
     "search-terminal": ACTION_DESCRIPTIONS.search,
     "toggle-line-wrap": ACTION_DESCRIPTIONS["wrap-lines"],
@@ -151,6 +154,7 @@
   const WHATS_WHAT = Object.freeze([
     { title: "Command palette", featureId: "palette" },
     { title: "Compose", featureId: "compose" },
+    { title: "Select text", featureId: "select-text" },
     { title: "Tasks", featureId: "tasks" },
     { title: "Sessions", featureId: "sessions" },
     { title: "Agents panel", featureId: "agents" },

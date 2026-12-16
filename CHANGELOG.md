@@ -7,6 +7,10 @@ release candidate.
 
 ## [Unreleased]
 
+### Added
+
+- Select text: on a phone, More, the command palette or a long press on the terminal opens a still copy of what the terminal shows, as text you can select with your phone's own handles and copy (Copy all, Copy selection). The terminal keeps running underneath.
+
 ### Security
 
 - An upload checks for the last time whether it may write right before it writes, after its file has been unpacked and checked, no longer before that. Without per-user isolation a folder that was replaced by a link while the server unpacked a large upload (up to 25 MiB) was written through; now only the few steps between that check and the write remain, and per-user isolation closes even those.

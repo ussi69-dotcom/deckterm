@@ -44,6 +44,7 @@ The current product is shaped by four influences:
 - Virtual-keyboard-aware viewport handling
 - Touch paste support for text and images
 - Photos in the Compose sheet: the photo button opens the phone's camera or gallery, up to four pictures upload one after another, and Send types each saved path before the words. A photo over 3 MB or 3000 px is drawn smaller in the browser first (longer side 2560 px, JPEG)
+- Select text (More, the command palette, or a long press on the terminal on a touch screen) shows what the terminal shows now as still text in a sheet, where the phone's own selection handles and Copy menu work; the terminal keeps running underneath. Copy all and Copy selection copy exactly that text, and "Include earlier output" adds up to 500 earlier rows the page still holds
 - Clipboard failure paths degrade gracefully instead of crashing
 
 ### 4. Built-in file operations
