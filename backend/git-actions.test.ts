@@ -11,6 +11,7 @@ import {
   bootstrapFirstAdmin,
   initializeFoundationState,
 } from "./services/foundation-state";
+import { runCommandGroup } from "./services/bounded-command";
 
 // Git action endpoints (push/pull/fetch/discard/stash/branch) share the
 // module-level foundation-state singleton, so this file runs as its own
@@ -22,6 +23,7 @@ let repo: string; // working repo inside allowedRoot
 let remote: string; // bare repo acting as origin (file:// remote, offline)
 let app: { fetch: (req: Request) => Response | Promise<Response> };
 let classifyGitStatusFailure: typeof import("./server").classifyGitStatusFailure;
+let setGitCallSeamsForTests: typeof import("./server").setGitCallSeamsForTests;
 
 async function git(cwd: string, ...args: string[]): Promise<string> {
   const proc = Bun.spawn(["git", ...args], {
@@ -95,6 +97,7 @@ beforeAll(async () => {
   const serverModule = await import("./server");
   const { createWebApp } = serverModule;
   classifyGitStatusFailure = serverModule.classifyGitStatusFailure;
+  setGitCallSeamsForTests = serverModule.setGitCallSeamsForTests;
   app = createWebApp();
 });
 
@@ -2157,3 +2160,109 @@ test("a route not listed keeps Bun's own limit", async () => {
   expect(res.status).toBe(200);
   expect(server.calls).toEqual([]);
 });
+
+// ── Network git's real bound (docs/plans/2026-12-16-slow-answers.md) ──
+// A remote that accepts the connection and never answers: before, git got
+// SIGTERM at its limit but git-remote-http kept git's stderr open, so the
+// route never answered and the helper processes stayed.
+
+function silentRemote() {
+  const sockets: Array<{ end(): void }> = [];
+  const listener = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: { open: (socket) => void sockets.push(socket), data() {} },
+  });
+  return {
+    url: `http://127.0.0.1:${listener.port}/silent.git`,
+    stop() {
+      for (const socket of sockets) socket.end();
+      listener.stop(true);
+    },
+  };
+}
+
+// A process group exists while any of its members does (zombies included,
+// until they are reaped), so this asks the kernel, never a list of names.
+function groupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as { code?: string }).code !== "ESRCH";
+  }
+}
+
+async function groupGoneWithin(pgid: number, ms: number): Promise<boolean> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (!groupAlive(pgid)) return true;
+    await Bun.sleep(25);
+  }
+  return !groupAlive(pgid);
+}
+
+test("a fetch from a remote that never answers ends soon after its limit and leaves no process", async () => {
+  const remote = silentRemote();
+  await git(allowedRoot, "init", "-q", "-b", "main", "silent");
+  const silentRepo = join(allowedRoot, "silent");
+  await git(silentRepo, "remote", "add", "origin", remote.url);
+  const groups: number[] = [];
+  setGitCallSeamsForTests({ networkTimeoutMs: 800, onGitGroup: (pgid) => groups.push(pgid) });
+  try {
+    const started = performance.now();
+    const res = await post("/api/git/fetch", { cwd: silentRepo });
+    const elapsed = performance.now() - started;
+    // The answer the route always gave a failed fetch.
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as any).error).toBe("Git fetch failed");
+    // Limit 0.8 s, then at most 1 s to SIGKILL and 1 s for the pipes; the
+    // rest is room for a loaded host (the whole gate runs at once).
+    expect(elapsed).toBeLessThan(8_000);
+    expect(groups.length).toBeGreaterThan(0);
+    for (const pgid of groups) expect(await groupGoneWithin(pgid, 3_000)).toBe(true);
+  } finally {
+    setGitCallSeamsForTests({ networkTimeoutMs: 30_000 });
+    remote.stop();
+  }
+}, 20_000);
+
+test("a git call that ends in time is read exactly as before", async () => {
+  // A byte order mark, a non-ASCII letter, stderr and an exit code.
+  const script = "printf '\\357\\273\\277caf\\303\\251'; printf 'warn' >&2; exit 3";
+  const before = Bun.spawn(["sh", "-c", script], { stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(before.stdout).text(),
+    new Response(before.stderr).text(),
+    before.exited,
+  ]);
+  const now = await runCommandGroup(["sh", "-c", script], { timeoutMs: 10_000 });
+  expect(stdout).toBe("café");
+  expect(now).toMatchObject({ code, stdout, stderr, timedOut: false });
+  expect(code).toBe(3);
+});
+
+test("at its limit the whole group ends, also a child that ignores SIGTERM and holds the pipes", async () => {
+  let pgid = 0;
+  let aliveAtStart = false;
+  const started = performance.now();
+  const res = await runCommandGroup(
+    ["sh", "-c", "trap 'exit 0' TERM; (trap '' TERM; exec sleep 60) & wait"],
+    {
+      timeoutMs: 500,
+      graceMs: 300,
+      drainMs: 300,
+      onStart: (id) => {
+        pgid = id;
+        aliveAtStart = groupAlive(id);
+      },
+    },
+  );
+  const elapsed = performance.now() - started;
+  expect(aliveAtStart).toBe(true);
+  expect(res.timedOut).toBe(true);
+  expect(res.pgid).toBe(pgid);
+  // 0.5 + 0.3 + 0.3 s, with room for a loaded host.
+  expect(elapsed).toBeLessThan(6_000);
+  expect(await groupGoneWithin(pgid, 3_000)).toBe(true);
+}, 20_000);
