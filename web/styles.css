@@ -8973,7 +8973,8 @@ body.chrome-mobile .agents-panel-toggle {
 
 /* Decoration gives way to work: when the tab strip is short of its reserve
    even at the tightest toolbar tier, syncDesktopToolbarDensity() sets this
-   attribute and the mark hands its room to the tabs. */
+   attribute (toolbar-layout.js planToolbarBrand decides) and the mark hands
+   its room to the tabs, first of the brand group. */
 .toolbar[data-brand="hidden"] .toolbar-brand {
   display: none;
 }
@@ -8991,9 +8992,12 @@ body.chrome-mobile .toolbar-brand {
 /* This instance's name (DECKTERM_INSTANCE_NAME, web/page-title.js) beside the
    brand mark: quiet chrome in the neutral tokens, because saturated colour is
    reserved for session states. One line; a long name ends in an ellipsis.
-   It is part of the brand group, so it yields exactly as the mark does: when
-   the tab strip is short of room, on phones and below 768px. */
+   On phones and below 768px it yields as the mark does (the sheets' titles
+   carry the name there). On the desktop it is the last to give way to the
+   tabs: toolbar-layout.js planToolbarBrand hides the mark first, then sets
+   data-instance="compact" (this width, border included), then "hidden". */
 .toolbar-instance {
+  --toolbar-instance-compact-width: 44px;
   display: inline-block;
   align-self: center;
   flex: none;
@@ -9048,7 +9052,15 @@ body.chrome-mobile .toolbar-brand {
   display: none;
 }
 
-.toolbar[data-brand="hidden"] .toolbar-instance {
+/* The brand plan's last two steps (syncDesktopToolbarDensity applies them;
+   the full name stays in the tooltip and the tab title). */
+.toolbar[data-instance="compact"] .toolbar-instance {
+  box-sizing: border-box;
+  max-width: var(--toolbar-instance-compact-width);
+  padding: 0 var(--space-1);
+}
+
+.toolbar[data-instance="hidden"] .toolbar-instance {
   display: none;
 }
 

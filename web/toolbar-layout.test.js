@@ -4,7 +4,7 @@ import {
   TOOLBAR_DENSITY_TIERS,
   getDesktopTabReserveWidth,
   sumTierWidths,
-  shouldToolbarBrandGiveWay,
+  planToolbarBrand,
   getToolbarStatusIndicator,
   normalizeTabOrder,
   getTabInsertionIndex,
@@ -87,59 +87,120 @@ describe("sumTierWidths", () => {
   });
 });
 
-describe("shouldToolbarBrandGiveWay", () => {
-  // Measured at a 1400px window: the strip is 589px wide with the mark
-  // shown, the mark with its gap takes 30px.
-  test("the mark stays while the tab strip has its reserve", () => {
-    expect(
-      shouldToolbarBrandGiveWay({
-        tabsWidth: 589,
-        reserveWidth: getDesktopTabReserveWidth(4),
-        brandWidth: 22,
-      }),
-    ).toBe(false);
+describe("planToolbarBrand", () => {
+  // The brand mark is decoration, the instance name (DECKTERM_INSTANCE_NAME)
+  // is information. When the tab strip is short of its reserve at the chosen
+  // tier, the mark gives way first; then the name shrinks to its compact
+  // width (ellipsis; the full name stays in its tooltip and the tab title);
+  // only then does the name hide. Every width is measured with both shown in
+  // full and includes the toolbar gap the element takes.
+  const MARK = 30; // 22px mark + 8px gap
+  const LABEL = 90; // a long name: 82px label + 8px gap
+  const COMPACT = 64; // 56px compact label + 8px gap
+  const plan = (tabsWidth, reserveWidth, extra = {}) =>
+    planToolbarBrand({
+      tabsWidth,
+      reserveWidth,
+      brandWidth: MARK,
+      labelWidth: LABEL,
+      labelCompactWidth: COMPACT,
+      ...extra,
+    });
+
+  test("the mark and the name stay while the tab strip has its reserve", () => {
+    expect(plan(600, 600)).toEqual({ brand: "shown", label: "full" });
+    expect(plan(700, 600)).toEqual({ brand: "shown", label: "full" });
   });
 
-  test("the mark gives way when the fifth tab would otherwise wrap", () => {
-    expect(
-      shouldToolbarBrandGiveWay({
-        tabsWidth: 589,
-        reserveWidth: getDesktopTabReserveWidth(5),
-        brandWidth: 22,
-      }),
-    ).toBe(true);
+  test("the mark gives way first, while the name stays in full", () => {
+    expect(plan(599, 600)).toEqual({ brand: "hidden", label: "full" });
+    expect(plan(600 - MARK, 600)).toEqual({ brand: "hidden", label: "full" });
   });
 
-  test("nothing gives way when no mark is shown or a width is unknown", () => {
-    expect(
-      shouldToolbarBrandGiveWay({
-        tabsWidth: 100,
-        reserveWidth: 606,
-        brandWidth: 0,
-      }),
-    ).toBe(false);
-    expect(
-      shouldToolbarBrandGiveWay({
-        tabsWidth: NaN,
-        reserveWidth: 606,
-        brandWidth: 22,
-      }),
-    ).toBe(false);
-    expect(shouldToolbarBrandGiveWay()).toBe(false);
+  test("then the name shrinks to its compact width", () => {
+    expect(plan(600 - MARK - 1, 600)).toEqual({ brand: "hidden", label: "compact" });
+    expect(plan(600 - MARK - (LABEL - COMPACT), 600)).toEqual({
+      brand: "hidden",
+      label: "compact",
+    });
   });
 
-  // The decision only works with its two other halves: the toolbar code
-  // that sets the attribute and the style rule that hides the mark.
-  test("the toolbar applies the decision and the style rule hides the mark", () => {
+  // Past its compact width the name hides only when that keeps the tabs in
+  // one row (the wrap threshold of toolbar-layout's tab layout: 118px a tab).
+  // When they wrap anyway, hiding it would only widen them a little, and the
+  // name is worth more: it stays, compact. Measured in the browser: at
+  // 1280 x 800 five tabs wrap even with mark and name hidden.
+  test("past its compact width the name hides only when that keeps the tabs in one row", () => {
+    // Five tabs need 606px for one row.
+    expect(plan(520, 606, { tabCount: 5 })).toEqual({ brand: "hidden", label: "hidden" });
+    expect(plan(400, 606, { tabCount: 5 })).toEqual({ brand: "hidden", label: "compact" });
+    // Eight tabs never fit one row at these widths: the name stays.
+    expect(plan(560, 606, { tabCount: 8 })).toEqual({ brand: "hidden", label: "compact" });
+    // An unknown tab count never hides the name.
+    expect(plan(520, 606)).toEqual({ brand: "hidden", label: "compact" });
+  });
+
+  test("a short name already within the compact width stays in full unless hiding it saves a row", () => {
+    const short = { labelWidth: 50, labelCompactWidth: 64 };
+    expect(plan(570, 600, short)).toEqual({ brand: "hidden", label: "full" });
+    expect(plan(569, 606, { ...short, tabCount: 5 })).toEqual({ brand: "hidden", label: "hidden" });
+    expect(plan(400, 606, { ...short, tabCount: 5 })).toEqual({ brand: "hidden", label: "full" });
+  });
+
+  // Without a name the label is hidden and measures 0: the mark behaves as
+  // it did before the name existed. Measured at a 1400px window: the strip
+  // is 589px wide with the mark shown.
+  test("no name: the mark keeps its old rule", () => {
+    const noName = { labelWidth: 0, labelCompactWidth: 0 };
+    expect(plan(589, getDesktopTabReserveWidth(4), noName)).toEqual({
+      brand: "shown",
+      label: "full",
+    });
+    expect(plan(589, getDesktopTabReserveWidth(5), noName)).toEqual({
+      brand: "hidden",
+      label: "full",
+    });
+  });
+
+  test("nothing changes when a width is unknown", () => {
+    expect(plan(NaN, 606)).toEqual({ brand: "shown", label: "full" });
+    expect(plan(100, undefined)).toEqual({ brand: "shown", label: "full" });
+    expect(planToolbarBrand()).toEqual({ brand: "shown", label: "full" });
+  });
+
+  // The decision only works with its two other halves: the toolbar code that
+  // measures with both shown and applies the plan, and the style rules that
+  // only draw it (no second copy of the rule in the stylesheet or app.js).
+  test("the toolbar measures with both shown, applies the plan, and the styles only draw it", () => {
     const read = (name) =>
       readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
     const app = read("app.js");
-    expect(app).toContain("shouldToolbarBrandGiveWay?.({");
-    expect(app).toContain('toolbar.dataset.brand = "hidden"');
-    const css = read("styles.css").replace(/\s+/g, " ");
+    expect(app).toContain("planToolbarBrand?.({");
+    expect(app).not.toContain("shouldToolbarBrandGiveWay");
+    const sync = app.slice(app.indexOf("  syncDesktopToolbarDensity() {"));
+    const body = sync.slice(0, sync.indexOf("\n  }\n"));
+    // Both attributes go before anything is measured, so the room is always
+    // measured as if mark and name were shown, and the decision cannot flip.
+    const cleared = body.indexOf("delete toolbar.dataset.instance");
+    expect(cleared).toBeGreaterThan(-1);
+    expect(cleared).toBeLessThan(body.indexOf("measureDesktopActionWidthsByTier"));
+    expect(body).toContain('toolbar.dataset.brand = "hidden"');
+    expect(body).toContain("toolbar.dataset.instance = plan.label");
+    expect(body).toMatch(/planToolbarBrand\?\.\(\{[\s\S]*?tabCount,[\s\S]*?\}\)/);
+    const css = read("styles.css")
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\s+/g, " ");
     expect(css).toContain(
       '.toolbar[data-brand="hidden"] .toolbar-brand { display: none; }',
     );
+    expect(css).toContain(
+      '.toolbar[data-instance="hidden"] .toolbar-instance { display: none; }',
+    );
+    expect(css).toMatch(
+      /\.toolbar\[data-instance="compact"\] \.toolbar-instance \{[^}]*max-width: var\(--toolbar-instance-compact-width\);/,
+    );
+    // The name no longer hides with the mark.
+    expect(css).not.toContain('.toolbar[data-brand="hidden"] .toolbar-instance');
   });
 });
 

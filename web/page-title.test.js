@@ -146,8 +146,11 @@ describe("wiring", () => {
     expect(css).toContain(".sheet-instance[hidden] { display: none; }");
   });
 
-  test("the label yields exactly as the brand mark does", () => {
-    expect(css).toContain('.toolbar[data-brand="hidden"] .toolbar-instance { display: none; }');
+  test("the label yields on phones as the brand mark does, and last on the desktop", () => {
+    // On the desktop the name is the last to give way: after the mark, and
+    // after it has shrunk (toolbar-layout.js planToolbarBrand decides).
+    expect(css).toContain('.toolbar[data-instance="hidden"] .toolbar-instance { display: none; }');
+    expect(css).not.toContain('.toolbar[data-brand="hidden"] .toolbar-instance');
     expect(css).toContain("body.chrome-mobile .toolbar-instance { display: none; }");
     expect(css).toMatch(/@media \(max-width: 767px\) \{ \.toolbar-instance \{ display: none; \} \}/);
     expect(css).toContain(".toolbar-instance[hidden] { display: none; }");

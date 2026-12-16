@@ -8246,15 +8246,18 @@ class TerminalManager {
     if (this.getActiveChromeMode() !== "desktop") {
       delete toolbar.dataset.tabDensity;
       delete toolbar.dataset.brand;
+      delete toolbar.dataset.instance;
       this.lastDesktopDensityTier = null;
       this.syncDesktopTabLayout();
       this.syncToolbarOverlayOffset();
       return;
     }
 
-    // Every width below is measured with the brand mark shown, so the tier
-    // does not depend on whether the mark gave way last time.
+    // Every width below is measured with the brand mark and the instance
+    // name shown in full, so neither the tier nor the brand plan depends on
+    // what gave way last time (no flip-flop at a boundary).
     if (toolbar.dataset.brand) delete toolbar.dataset.brand;
+    if (toolbar.dataset.instance) delete toolbar.dataset.instance;
 
     // Budget: the elastic groups (actions, IDE toggle, server-load chips)
     // plus the tab strip share one width; the tabs keep their reserve and
@@ -8297,18 +8300,46 @@ class TerminalManager {
     actionBar.dataset.density = density;
     toolbar.dataset.tabDensity = density;
 
-    // The brand mark is decoration: it gives its room to the tab strip only
-    // when the strip is still short of its reserve at the chosen tier. The
-    // instance name beside it (#toolbar-instance) gives way with it.
+    // When the strip is still short of its reserve at the chosen tier, the
+    // brand group gives way: the mark first, then the instance name shrinks,
+    // then it hides (toolbar-layout.js planToolbarBrand decides; this only
+    // measures and applies). Each width includes the gap the element takes.
     const brand = toolbar.querySelector(".toolbar-brand");
-    const brandGivesWay = window.ToolbarLayout?.shouldToolbarBrandGiveWay?.({
+    const label = toolbar.querySelector(".toolbar-instance");
+    // The gap of the flex row the group sits in (its own parent is
+    // display: contents, so the gap belongs to an ancestor).
+    const rowGap = (el) => {
+      let row = el?.parentElement;
+      while (row && getComputedStyle(row).display === "contents") {
+        row = row.parentElement;
+      }
+      return row ? parseFloat(getComputedStyle(row).columnGap) || 0 : 0;
+    };
+    const outerWidth = (el) => {
+      if (!el || el.hidden) return 0;
+      const width = el.getBoundingClientRect().width || 0;
+      return width > 0 ? Math.ceil(width + rowGap(el)) : 0;
+    };
+    const labelWidth = outerWidth(label);
+    const compactWidth = labelWidth
+      ? Math.ceil(
+          (parseFloat(
+            getComputedStyle(label).getPropertyValue(
+              "--toolbar-instance-compact-width",
+            ),
+          ) || 0) + rowGap(label),
+        )
+      : 0;
+    const plan = window.ToolbarLayout?.planToolbarBrand?.({
       tabsWidth: Math.floor(this.tabs?.getBoundingClientRect().width || 0),
       reserveWidth: this.getDesktopTabReserveWidth(tabCount),
-      brandWidth: brand
-        ? Math.ceil(brand.getBoundingClientRect().width || 0)
-        : 0,
+      brandWidth: outerWidth(brand),
+      labelWidth,
+      labelCompactWidth: compactWidth,
+      tabCount,
     });
-    if (brandGivesWay) toolbar.dataset.brand = "hidden";
+    if (plan?.brand === "hidden") toolbar.dataset.brand = "hidden";
+    if (plan && plan.label !== "full") toolbar.dataset.instance = plan.label;
 
     const tabLayoutChanged = this.syncDesktopTabLayout();
     const tabCopyFitChanged = this.syncDesktopTabCopyFits();
