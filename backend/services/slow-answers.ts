@@ -17,12 +17,24 @@
 //
 // The cure: server.timeout(request, seconds) gives one request a longer limit.
 // Only the routes below get one, each the sum of its own waits (the timeouts
-// of the calls it makes one after another, at their worst) plus a margin, so
-// the route's own answer, an error included, always comes before Bun's cut.
-// The limit is set only after the route's sign-in and permission checks, so a
-// caller who is refused never holds a silent connection longer than before
-// (the uploads are the one exception: see the upload middleware in
-// server.ts). Every other request keeps Bun's 10 s: an idle connection costs a
+// of the calls it makes one after another, at their worst) plus a margin.
+// What a number covers: those timeouts, on the assumption that each call ends
+// when its timeout fires, and the work around them taking less than the 5 s
+// margin. It does not cover a wait with no timeout of its own (a lock, a
+// child process that keeps its output pipe open after it is told to stop) or
+// more work than the arithmetic counts (the unlink entry counts the default
+// terminal cap); such a request can still be cut by Bun as before.
+//
+// Where the limit is set: after the checks that can refuse the request (sign-
+// in, permission, input checks, the transfer slot), right before its first
+// slow call, so a refused request keeps Bun's 10 s. Two exceptions:
+// - The uploads: the upload middleware in server.ts sets it after the sign-in
+//   gates and the transfer slot but before the route's permission check,
+//   because the body is read there, before the route runs.
+// - GET /auth/callback: what is proven there is the sign-in flow's own state
+//   (the login transaction from the cookie, single use); the person is known
+//   only after the calls to the identity provider that the limit is for.
+// Every other request keeps Bun's 10 s: an idle connection costs a
 // socket, and DeckTerm may listen on more than the loopback address. The
 // limit holds for that one request only; the next request on the same kept-
 // alive connection is back on the 10 s rule (measured).

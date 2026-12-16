@@ -113,7 +113,8 @@ browser boundary) and after the transfer budget, while the folder's grant
 (`resolveExecFsContext`, `resolveScopedFsPath` in the upload route) and the clipboard writer check
 (`requireClipboardWriter` / `resolveClipboardHomeTarget`) run only when the route starts, after the
 body is in memory. So a signed-in person without that permission can keep one of their two upload
-slots silent for 35 s instead of about 12 s. Before this change the same person could already hold
+slots silent until DeckTerm's own 408 after 30 s, instead of about 12 s (the 35 s are only Bun's
+limit behind that answer). Before this change the same person could already hold
 the slot for the route's whole total (15 minutes) with a body that trickles. Moving the body read
 behind the route's checks is a larger change (both routes, the transfer budget and the error
 answers); it is the next step if that difference matters.
@@ -124,11 +125,19 @@ answers); it is the next step if that difference matters.
   route's number from `SLOW_ANSWER_SECONDS`. `c.env` is the Bun server (server.ts passes it to
   `app.fetch`); without one (tests that call `app.fetch` directly) nothing happens.
 - Each number is the route's own worst case (the timeouts of the calls it makes one after another)
-  plus 5 s, so the route's own answer, an error included, comes before Bun's cut. The uploads get
-  the body's idle rule (30 s) plus 5 s, so DeckTerm's 408 comes first.
-- The call sits after the route's sign-in and permission checks; a refused request keeps 10 s.
-  The uploads are the exception described above. The doctor has no permission check of its own:
-  every caller past the sign-in gates gets its (role-shaped) answer.
+  plus 5 s. It covers those timeouts on the assumption that each call ends when its timeout fires
+  and that the work around them takes less than the 5 s margin; it does not cover a wait with no
+  timeout of its own (a lock, a child process that keeps its output pipe open after it is told to
+  stop) or more work than the arithmetic counts (the unlink entry counts the default terminal cap
+  of 10). Such a request can still be cut by Bun, as before. The uploads get the body's idle rule
+  (30 s) plus 5 s, so DeckTerm's 408 comes first.
+- The call sits after the checks that can refuse the request (sign-in, permission, input checks,
+  the transfer slot of a download), right before its first slow call; a refused request keeps
+  10 s. Two exceptions: the uploads (described above), and `GET /auth/callback`, where what is
+  proven at that point is the sign-in flow's own state (this browser's single-use login
+  transaction), not a signed-in person: the person is known only after the three calls to the
+  identity provider that the limit is for. The doctor has no permission check of its own: every
+  caller past the sign-in gates gets its (role-shaped) answer.
 - Every other request keeps Bun's 10 s. No global `idleTimeout`, and the rule is never switched
   off: an idle connection costs a socket, and DeckTerm can listen on more than loopback. The
   WebSocket upgrade, its own idle rule and the trial-start server are untouched.
