@@ -180,3 +180,74 @@ answers); it is the next step if that difference matters.
 5. The upload routes' permission checks run after the body is read (see above).
 6. If a later Bun starts cutting requests whose body has arrived, the routes marked "no (body)"
    need numbers too; the numbers in the table are their bounds.
+
+## Second slice: network git's real bound
+
+**Why the wait went on.** `runGit` (backend/server.ts, the direct branch) started git with
+`Bun.spawn`, armed `setTimeout(() => proc.kill(), timeoutMs)` (SIGTERM to git alone) and then
+awaited `new Response(proc.stdout).text()`, `new Response(proc.stderr).text()` and `proc.exited`
+together. For an http remote git runs `git remote-http` and `git-remote-http` as children, which
+inherit git's stderr. After the SIGTERM git was gone but the helpers were not, so stderr never
+reached its end and the call never answered. `runBoundedCommand` (services/bounded-command.ts,
+the tmux client helper) half-does it right: it kills with SIGKILL at the limit and then waits for
+the pipes at most the limit again, so it always answers, but it kills only its own process and
+leaves any child running. No helper in the code stopped a whole process group.
+
+**The cure.** `runCommandGroup` (services/bounded-command.ts) starts the command with
+`Bun.spawn({ detached: true })`, which calls setsid(): the command leads a new session and process
+group whose id is its pid, without a controlling terminal (no `setsid` binary is needed; Bun
+1.3.5 does it in the child before exec). At the limit the whole group gets SIGTERM
+(`process.kill(-pgid, "SIGTERM")`), 1 s later (`GROUP_KILL_GRACE_MS`) what is left gets
+SIGKILL, and 1 s after that (`GROUP_DRAIN_MS`) the reads are given up if a pipe is still open
+(only a process that left the group could hold one). So a call answers at most about 2 s after
+its limit, with the answer it always gave a failed call: `{ ok: false, output, stderr, code }`
+with code 143 (SIGTERM) or 137 (SIGKILL), which the network routes turn into 400 "Git push/pull/
+fetch failed". Signals go only to a group whose call has not settled, and the kernel does not
+reuse a pid as a new group id while any member of the old group lives. A call that ends in time is
+unchanged: same arguments, same environment, both pipes read to their end and decoded as
+Response.text() did (a byte order mark dropped, invalid bytes replaced). `runGit` uses it for
+every direct git call (reads with their 10 s, network actions with 30 s), so the Git panel's
+reads also leave nothing behind when a hook or a helper outlives git. A side effect: git and its
+children never have a controlling terminal, so neither ssh nor gpg can ask on one; under systemd
+DeckTerm never had one anyway.
+
+**A remote that asks for a name or a password.** `runGit` sets `GIT_TERMINAL_PROMPT=0`, so git's
+own prompt fails at once. The environment keeps `HOME` and `SSH_AUTH_SOCK`
+(services/terminal-env.ts), so the person's credential helper and ssh agent apply; `DISPLAY`,
+`SSH_ASKPASS` and `GIT_ASKPASS` are not passed, so no graphical prompt opens. ssh has no
+`BatchMode`, but without a controlling terminal (now always, through setsid) it cannot ask and
+fails at once. A credential helper that waits on its own (a device login, for example) was
+unbounded before and now ends at the 30 s with the rest of the group. No environment change was
+needed.
+
+**Measured on the private instance** (port 4297, `POST /api/git/fetch` in a repository whose
+origin is an http address that accepts the connection and never answers):
+
+| | Answer | Processes left after the answer |
+|---|---|---|
+| Before (c2ca5be) | none after 45 s (curl gave up) | `git remote-http` and `git-remote-http` still running |
+| After | 400 `{"error":"Git fetch failed","message":"git fetch failed"}` after 30.1 s | none |
+
+**What the page shows.** The Git panel's Fetch, Pull and Push show `formatGitError`
+(web/git-error.js): "Git fetch failed: git fetch failed" (git prints nothing when it is stopped,
+so the route's own fallback becomes the detail). That is true but does not say why; the page was
+not changed. Auto-fetch (web/app.js runAutoFetch, on the interval set in Settings) shows nothing
+and simply tries again at the next interval; before this change each of those tries against a
+silent remote left a request open and two helper processes running.
+
+**Under per-user isolation** the three network routes are refused with 403 before git starts, and
+brokered git goes through the root helper (brokerExec), which this slice does not touch: nothing
+to do there.
+
+**The same "signal, then wait for the pipes" shape elsewhere (open; not changed):**
+- backend/task-runner.ts:255 `defaultRunCommand` (task checks, `bash -lc` with the person's own
+  commands: the likeliest to leave children);
+- backend/onboarding-doctor.ts:375 `commandOutput` and :1796 `scripts/doctor.sh`;
+- backend/services/broker-client.ts:258 `brokerExec` without output limits (SIGTERM to sudo, then
+  the pipes);
+- backend/services/fs-executor.ts:247 (the local file helper);
+- backend/telemetry.ts:888 `runGitCommand` (the agent badges' git calls);
+- backend/server.ts:6837 the files tree's git call, :4816 and :5021 the search's grep passes;
+- backend/service-lifecycle.ts:266 and backend/services/person-limits.ts:89 (systemctl),
+  backend/services/agent-harnesses.ts:114 (agent version probes).
+Each could move to `runCommandGroup`; the task checks and the doctor script first.
