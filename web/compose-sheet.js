@@ -61,10 +61,10 @@ const COMPOSE_IMAGE_BUSY_RETRY_MS = 1500;
 // connection the request would otherwise never end and hold the queue and
 // Send. Five minutes, because a legitimate upload can be slow: a 10 MB
 // picture (the most the route takes) over a 300 kbit/s phone uplink needs
-// about four and a half minutes, and a proxy in front of DeckTerm may take
-// the whole body from the phone before the server's own 30 s read budget
-// (backend/services/transfers.ts boundedRequest) starts. Only the sheet has
-// this limit; the desktop paste shares the upload but sets none.
+// about four and a half minutes. The server gives the image route six
+// minutes in all (backend/services/transfers.ts), so this notice comes
+// first. Only the sheet has this limit; the desktop paste shares the upload
+// but sets none.
 const COMPOSE_IMAGE_UPLOAD_TIMEOUT_MS = 5 * 60 * 1000;
 
 /** Resolves when the signal is stopped; never without a signal. */

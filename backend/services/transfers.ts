@@ -45,11 +45,75 @@ export class TransferBudget {
 }
 export const transferBudget = new TransferBudget();
 
+// How long the server keeps reading one upload's body (the two POST routes
+// that take a file: /api/files/upload and /api/clipboard/image). Two rules,
+// both answered with 408 "Upload timed out":
+//
+// - Idle: no byte of the body for 30 s ends the upload. A connection that has
+//   stopped sending is given up as before, whatever the route.
+// - Total: an upload still arriving, however slowly, ends at its route's
+//   total. Until 2026-12-16 the whole body had 30 s, so a 1.5 MB photo sent
+//   at 30 kB/s (a weak phone uplink) was cut after 32 s although it was
+//   arriving steadily; the totals below let a slow but honest link finish.
+//
+// Why this is still safe. Each upload holds one slot of the transfer budget
+// (TransferBudget below: two at once per person, eight in all) and keeps the
+// bytes read so far in memory, never more than the route's size limit (the
+// limit cuts a body at the byte that crosses it, chunked or not). Neither of
+// those changed: before, one person held at most 2 slots and 2 x 25 MiB for at
+// most 30 s; now the same 2 slots and the same bytes for at most the route's
+// total. A trickle that sends one byte every 29 s keeps the idle rule happy,
+// but still ends at the total (6 or 15 minutes), and while it lasts it holds
+// only its own person's two slots. Holding all eight slots takes four
+// actors: four people signed in (Cloudflare Access, or company sign-in, whose
+// gate runs before this one), each sending two trickles; they would then
+// refuse everyone else's transfers with 429 for up to 15 minutes where one
+// request lasted 30 s before. A server without sign-in gives every caller the
+// same actor ("anonymous" or "tunnel"), so all of them share two slots. Note
+// too that the 30 s never bounded a determined caller: it could start a new
+// upload the moment the old one was cut. The totals bound one request.
+export const UPLOAD_IDLE_TIMEOUT_MS = 30_000;
+// The Compose sheet gives up a photo after five minutes without an answer
+// (web/compose-sheet.js COMPOSE_IMAGE_UPLOAD_TIMEOUT_MS) and says so as a lost
+// connection. One more minute here, so on a slow link the page's own notice
+// always comes first; the server's clock also starts later (when the request
+// reaches this route), never earlier. Six minutes take the route's largest
+// body (10 MiB + 64 KiB of form = 10,551,296 bytes) at 29.3 kB/s (234 kbit/s).
+export const IMAGE_UPLOAD_TOTAL_TIMEOUT_MS = 6 * 60_000;
+// The largest file upload is 25 MiB + 64 KiB of form = 26,279,936 bytes.
+// Fifteen minutes take it at 26,279,936 / 900 s = 29.2 kB/s (234 kbit/s),
+// the rate measured for the slow photo above; a 1 Mbit/s link needs 3.5
+// minutes, a 300 kbit/s one 11.7 minutes. Longer would let one stalled-but-
+// trickling upload hold a slot for longer without helping a real link much.
+export const FILE_UPLOAD_TOTAL_TIMEOUT_MS = 15 * 60_000;
+
+export type UploadReadLimits = {
+  /** No byte for this long ends the upload (default 30 s). */
+  idleMs?: number;
+  /** The whole body must have arrived by then. */
+  totalMs: number;
+  /** Stand-ins for tests; the real timers otherwise. */
+  timers?: {
+    set: (callback: () => void, ms: number) => unknown;
+    clear: (handle: unknown) => void;
+  };
+};
+
+const realTimers = {
+  set: (callback: () => void, ms: number): unknown => setTimeout(callback, ms),
+  clear: (handle: unknown) =>
+    clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
 /** Count actual bytes before formData(), including chunked requests. */
 export async function boundedRequest(
   request: Request,
   limit: number,
-  timeoutMs = 30_000,
+  {
+    idleMs = UPLOAD_IDLE_TIMEOUT_MS,
+    totalMs,
+    timers = realTimers,
+  }: UploadReadLimits,
 ): Promise<Request> {
   const declared = Number(request.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > limit) {
@@ -61,10 +125,12 @@ export async function boundedRequest(
   const chunks: Uint8Array[] = [];
   let length = 0;
   let expired = false;
-  const timer = setTimeout(() => {
+  const expire = () => {
     expired = true;
     void reader.cancel();
-  }, timeoutMs);
+  };
+  const totalTimer = timers.set(expire, totalMs);
+  let idleTimer = timers.set(expire, idleMs);
   const abort = () => {
     void reader.cancel();
   };
@@ -78,6 +144,11 @@ export async function boundedRequest(
       if (request.signal.aborted)
         throw new TransferError(408, "Upload cancelled");
       if (done) break;
+      if (value.byteLength > 0) {
+        // Bytes arrived: the idle clock starts again, the total one does not.
+        timers.clear(idleTimer);
+        idleTimer = timers.set(expire, idleMs);
+      }
       length += value.byteLength;
       if (length > limit) {
         await reader.cancel();
@@ -101,7 +172,8 @@ export async function boundedRequest(
       signal: request.signal,
     });
   } finally {
-    clearTimeout(timer);
+    timers.clear(totalTimer);
+    timers.clear(idleTimer);
     request.signal.removeEventListener("abort", abort);
     reader.releaseLock();
   }

@@ -266,6 +266,44 @@ function postImageForm(fileName: string, bytes: Bytes, type = ""): Promise<Respo
   );
 }
 
+// The upload routes read a body through boundedRequest with their own time
+// rule (backend/services/transfers.ts): an upload that arrives in pieces with
+// pauses between them, as from a slow phone, is read whole and stored. The
+// time limits themselves are proven with short limits in transfers.test.ts.
+test("clipboard image: a picture that arrives in pieces with pauses, without a Content-Length, is stored", async () => {
+  const before = clipboardFolderEntries();
+  const form = new FormData();
+  form.append("image", new Blob([IMAGE_BYTES.png], { type: "image/png" }), "slow.png");
+  const encoded = new Response(form);
+  const contentType = encoded.headers.get("content-type")!;
+  const bytes = new Uint8Array(await encoded.arrayBuffer());
+  const pieces = 5;
+  const step = Math.ceil(bytes.length / pieces);
+  let sent = 0;
+  const body = new ReadableStream<Uint8Array>({
+    async pull(c) {
+      if (sent >= bytes.length) {
+        c.close();
+        return;
+      }
+      if (sent > 0) await Bun.sleep(30);
+      c.enqueue(bytes.slice(sent, sent + step));
+      sent += step;
+    },
+  });
+  const res = await app.fetch(
+    new Request("http://deckterm.test/api/clipboard/image", {
+      method: "POST",
+      headers: { "content-type": contentType },
+      body,
+    }),
+  );
+  expect(res.status).toBe(200);
+  const result = (await res.json()) as { path: string; size: number };
+  expect(result.size).toBe(IMAGE_BYTES.png.length);
+  expect(clipboardFolderEntries().length).toBe(before.length + 1);
+});
+
 test("clipboard image: bytes that are not the told kind are refused with a plain 400 and nothing is stored", async () => {
   const before = clipboardFolderEntries();
   const text = new TextEncoder().encode("#!/bin/sh\necho not a picture\n");

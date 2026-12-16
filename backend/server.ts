@@ -19,6 +19,8 @@ import {
 } from "./services/file-trash";
 import {
   boundedRequest,
+  FILE_UPLOAD_TOTAL_TIMEOUT_MS,
+  IMAGE_UPLOAD_TOTAL_TIMEOUT_MS,
   transferBudget,
   TransferError,
   UPLOAD_MAX_BYTES,
@@ -11096,17 +11098,28 @@ export function createWebApp(
   if (oidcHttp) app.use("/*", createOidcSessionGate(oidcHttp));
 
   app.use("/api/*", async (c, next) => {
-    const limit =
+    // Each route's size limit and its total time to receive the body; the
+    // idle rule (30 s without a byte) is the same for both. Why these totals:
+    // backend/services/transfers.ts.
+    const rule =
       c.req.path === "/api/files/upload"
-        ? UPLOAD_MAX_BYTES + MULTIPART_OVERHEAD_BYTES
+        ? {
+            limit: UPLOAD_MAX_BYTES + MULTIPART_OVERHEAD_BYTES,
+            totalMs: FILE_UPLOAD_TOTAL_TIMEOUT_MS,
+          }
         : c.req.path === "/api/clipboard/image"
-          ? CLIPBOARD_IMAGE_MAX_SIZE + MULTIPART_OVERHEAD_BYTES
+          ? {
+              limit: CLIPBOARD_IMAGE_MAX_SIZE + MULTIPART_OVERHEAD_BYTES,
+              totalMs: IMAGE_UPLOAD_TOTAL_TIMEOUT_MS,
+            }
           : null;
-    if (limit === null || c.req.method !== "POST") return next();
+    if (rule === null || c.req.method !== "POST") return next();
     let release: (() => void) | undefined;
     try {
       release = transferBudget.acquire(getCurrentUser(c).ownerId);
-      c.req.raw = await boundedRequest(c.req.raw, limit);
+      c.req.raw = await boundedRequest(c.req.raw, rule.limit, {
+        totalMs: rule.totalMs,
+      });
       await next();
     } catch (error) {
       if (error instanceof TransferError)
