@@ -478,6 +478,26 @@ test("a reader starting at the end of a log starts before a character written on
   }
 });
 
+// Review of the night's work, finding 8: U+FEFF (bytes EF BB BF) is a
+// character a program may print. The default decoder drops it at the start
+// of a decode, so a log read or a stream read that began right at it lost
+// it, while one read across it kept it.
+test("U+FEFF in output survives wherever a read begins", () => {
+  const bytes = Uint8Array.of(0x41, 0xef, 0xbb, 0xbf, 0x42);
+  const whole = "A\uFEFFB";
+  // A log read by offset: one read, and the same bytes in two reads.
+  expect(decodeLogBytes(bytes).text).toBe(whole);
+  const first = decodeLogBytes(bytes.subarray(0, 1));
+  const second = decodeLogBytes(bytes.subarray(first.consumed));
+  expect(first.text + second.text).toBe(whole);
+  // A live stream: the same bytes in two reads, and a stream that begins
+  // with the character.
+  const stream = createTerminalOutputDecoder();
+  expect(stream.decode(bytes.subarray(0, 1)) + stream.decode(bytes.subarray(1)) + stream.flush()).toBe(whole);
+  const fresh = createTerminalOutputDecoder();
+  expect(fresh.decode(bytes.subarray(1)) + fresh.flush()).toBe("\uFEFFB");
+});
+
 // Review of the night's work, finding 3: the reader that starts at the end of
 // a log knows the log's size from stat() and then reads its last bytes to
 // find a character boundary. When only that small read fails, the start is

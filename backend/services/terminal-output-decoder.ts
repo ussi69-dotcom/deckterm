@@ -33,7 +33,9 @@ export type TerminalOutputDecoder = {
 export function createTerminalOutputDecoder(): TerminalOutputDecoder {
   // The WHATWG decoder in streaming mode holds back only an unfinished
   // sequence, so it never delays or reorders anything but those few bytes.
-  const decoder = new TextDecoder();
+  // ignoreBOM: a U+FEFF the program printed is output like any other
+  // character; the default decoder would drop one at the start of a stream.
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   return {
     decode: (data) =>
       typeof data === "string" ? data : decoder.decode(data, { stream: true }),
@@ -81,7 +83,11 @@ export function utf8TextStart(bytes: Uint8Array): number {
   return start;
 }
 
-const logTextDecoder = new TextDecoder();
+// ignoreBOM: every read decodes on its own, and the default decoder drops a
+// U+FEFF at the start of each one, so whether the character survived would
+// depend on where a read happened to begin (review of the night's work,
+// finding 8). The brokered reader's Buffer.toString kept it before.
+const logTextDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /**
  * The text of bytes a reader took from a log at its offset, and how far the
