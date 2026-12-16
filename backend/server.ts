@@ -7866,8 +7866,9 @@ async function getFoundationStatus(
         isOsIsolationEnabled(process.env),
       ),
       // DECKTERM_INSTANCE_NAME, checked (startup-config.ts readInstanceName):
-      // the toolbar label and the tab title. Here and not in /api/health, so
-      // the name is never readable without signing in. No field when unset.
+      // the toolbar label and the tab title. Here and not in /api/health, which
+      // is answered without sign-in: this answer sits behind the sign-in
+      // wherever DeckTerm has one. No field when unset.
       ...(() => {
         const { name } = readInstanceName(process.env);
         return name ? { instanceName: name } : {};
@@ -10509,8 +10510,9 @@ async function createManagedTerminal({
   // A re-attach with nothing kept in this process (a service restart, a lazy
   // restore): the pane's title from before is not in what this attach will
   // read, so it is read back from the log's tail (shared tmux server only;
-  // a brokered log is read through its own account's helper and starts
-  // without one).
+  // a brokered terminal's log is the capture spool of that person's account,
+  // which has its own guarded reader in brokered-tmux-backend.ts and no tail
+  // read, so such a terminal starts without a title).
   let recoveredOscTitle = "";
   if (
     TMUX_BACKEND &&
