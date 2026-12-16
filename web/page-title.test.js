@@ -71,6 +71,14 @@ describe("normalizeInstanceName (the page checks the server's value again)", () 
     }
   });
 
+  // Review of the night's work, finding 9: the server's set, so a name the
+  // server would refuse is no name here either.
+  test("a character drawn as nothing is no name", () => {
+    for (const value of ["pr\u034Fod", "pro\u115Fd", "prod\uFE0F", "prod\u{E0041}", "pro\uD800d"]) {
+      expect({ value, name: normalizeInstanceName(value) }).toEqual({ value, name: null });
+    }
+  });
+
   test("the label's tooltip says what the name is", () => {
     expect(instanceLabelTitle("dev")).toBe("This DeckTerm is dev (DECKTERM_INSTANCE_NAME)");
   });

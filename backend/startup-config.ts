@@ -143,9 +143,13 @@ export function shownHost(host: string): string {
 export const INSTANCE_NAME_MAX_CHARS = 32;
 
 // Control characters (C0, DEL, C1), the invisible formatting marks that can
-// reorder or hide text (bidi overrides, zero-width characters) and the line
-// and paragraph separators. A name with one of them could pass for another.
-const INSTANCE_NAME_REFUSED = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+// reorder or hide text (bidi overrides, zero-width characters), the line and
+// paragraph separators, and every other character Unicode lets a renderer
+// draw as nothing (U+034F, Hangul fillers, variation selectors, tag
+// characters; the set the agent title drops, agent-title.ts). A name with
+// one of them could pass for another: "pr\u034Fod" looks like "prod".
+const INSTANCE_NAME_REFUSED =
+  /[\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}\u2028\u2029]/u;
 
 /**
  * DECKTERM_INSTANCE_NAME: a short plain-text name of this instance ("dev",

@@ -24,8 +24,11 @@
   // The same bounds as the server's (backend/startup-config.ts readInstanceName).
   const INSTANCE_NAME_MAX_CHARS = 32;
   // Control characters, invisible formatting marks (bidi overrides,
-  // zero-width characters) and the line and paragraph separators.
-  const REFUSED = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+  // zero-width characters), the line and paragraph separators, and every
+  // other character Unicode lets a renderer draw as nothing (U+034F,
+  // variation selectors, tag characters): the server's set.
+  const REFUSED =
+    /[\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}\u2028\u2029]/u;
 
   /** The name trimmed, or null when it is not a short plain-text name. */
   function normalizeInstanceName(value) {

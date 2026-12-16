@@ -459,4 +459,17 @@ describe("DECKTERM_INSTANCE_NAME", () => {
       expect(/[\u0000-\u001f\u007f\u202e\u200b]/.test(line)).toBe(false);
     }
   });
+
+  // Review of the night's work, finding 9: characters drawn as nothing that
+  // are not formatting marks (U+034F, a Hangul filler, a variation
+  // selector, a tag character) are refused too, so "pr\u034Fod" cannot pass
+  // for "prod".
+  test("a character drawn as nothing makes the name ignored, with one warning", () => {
+    for (const value of ["pr\u034Fod", "pro\u115Fd", "prod\uFE0F", "prod\u{E0041}"]) {
+      const read = readInstanceName({ DECKTERM_INSTANCE_NAME: value });
+      expect({ value, name: read.name }).toEqual({ value, name: null });
+      expect(typeof read.problem).toBe("string");
+      expect(read.problem!.includes(value)).toBe(false);
+    }
+  });
 });
