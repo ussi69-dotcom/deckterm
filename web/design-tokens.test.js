@@ -975,6 +975,18 @@ test("warnings are neutral with a warning sign", () => {
   }
 });
 
+// A load chip's sign is drawn on the chip's corner, out of the flow: a chip
+// that starts or stops warning keeps its width, so the toolbar beside it does
+// not move (in the flow the sign took about 18 px from the tab strip).
+test("a load chip's warning sign is out of the flow", () => {
+  const all = everyDeclaration(SHEETS["styles.css"]);
+  const valuesOf = (selector, prop) =>
+    all.filter((d) => d.selector === selector && d.prop === prop).map((d) => d.value);
+  expect(valuesOf(".server-stats .stat", "position")).toEqual(["relative"]);
+  expect(valuesOf(".server-stats .stat.warning::before", "position")).toEqual(["absolute"]);
+  expect(valuesOf(".server-stats .stat.warning::before", "margin-right")).toEqual(["0"]);
+});
+
 // Slice 7: type. Two families, one scale, three weights (design section 4).
 // Each step of the scale has a size token (--type-micro-size: 11px) and a
 // size/line-height pair that reads it (--type-micro: var(--type-micro-size)/14px).

@@ -29,8 +29,13 @@
 // in, permission, input checks, the transfer slot), right before its first
 // slow call, so a refused request keeps Bun's 10 s. Two exceptions:
 // - The uploads: the upload middleware in server.ts sets it after the sign-in
-//   gates and the transfer slot but before the route's permission check,
-//   because the body is read there, before the route runs.
+//   gates, the transfer slot and the declared-length check, but before the
+//   route's own checks (the folder's grant, the clipboard writer), because
+//   those can be slow as well (under per-user isolation each asks the root
+//   helper) while the client's body may already pause. It is harmless there:
+//   the middleware reads no body, the route reads it only after its checks,
+//   so a refused upload is answered as soon as they are done and holds no
+//   bytes and no slot; the 35 s matter only while the server itself is slow.
 // - GET /auth/callback: what is proven there is the sign-in flow's own state
 //   (the login transaction from the cookie, single use); the person is known
 //   only after the calls to the identity provider that the limit is for.

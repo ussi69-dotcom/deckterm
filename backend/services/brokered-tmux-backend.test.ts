@@ -42,8 +42,13 @@ mock.module("./broker-client", () => ({
   },
 }));
 
-const { BrokeredTmuxBackend, BrokeredTmuxBackendCache, BROKERED_PIPE_KEEP_BYTES } =
-  await import("./brokered-tmux-backend");
+const {
+  BrokeredTmuxBackend,
+  BrokeredTmuxBackendCache,
+  BROKERED_PIPE_KEEP_BYTES,
+  BROKERED_PIPE_READS_PER_DRAIN,
+} = await import("./brokered-tmux-backend");
+const { drainPipeLog } = await import("./pipe-log-drain");
 const { RawTerminalBackend } = await import("./raw-terminal-backend");
 
 const EXEC = { uid: 2000, gid: 2000, osUsername: "alice" };
@@ -469,6 +474,102 @@ test("readPipeDelta resumes a reader far behind at a character boundary", async 
   expect(delta.chunk.includes("\uFFFD")).toBe(false);
   expect(delta.chunk === "─".repeat(delta.chunk.length)).toBe(true);
   expect(delta.chunk.length).toBe(Math.floor(MiB / 3));
+});
+
+// Second slice of the shared reader's cap (docs/plans/2026-12-16-shared-reader-cap.md):
+// a read takes at most 1 MiB and says `more` when the spool holds more, so
+// the server's drainTmuxPipe reads on at once instead of 1 MiB per pump.
+async function drainBrokered(
+  b: InstanceType<typeof BrokeredTmuxBackend>,
+  spool: string,
+  reader: { offset: number },
+) {
+  const pieces: { chunk: string; more: boolean; skipped: boolean }[] = [];
+  let reads = 0;
+  await drainPipeLog({
+    maxReads: BROKERED_PIPE_READS_PER_DRAIN,
+    readDelta: () => {
+      reads++;
+      return b.readPipeDelta(spool, reader.offset);
+    },
+    isCurrent: () => true,
+    advance: (delta) => {
+      pieces.push({ chunk: delta.chunk, more: delta.more === true, skipped: delta.skipped === true });
+      reader.offset = delta.offset;
+    },
+    process: () => {},
+  });
+  return { pieces, reads, text: pieces.map((piece) => piece.chunk).join("") };
+}
+
+test("readPipeDelta says more while the spool holds more, so one drain reads a flood whole", async () => {
+  const MiB = 1024 * 1024;
+  const spool = join(dir, "pipe.log");
+  const lines: string[] = [];
+  for (let i = 0, total = 0; total < 3.5 * MiB; i++) {
+    const line = `${String(i).padStart(7, "0")} Příliš žluťoučký kůň ─┼─ 🙂𝄞\n`;
+    lines.push(line);
+    total += Buffer.byteLength(line);
+  }
+  const flood = lines.join("") + "LAST-MARKER";
+  writeFileSync(spool, flood);
+  const reader = { offset: 0 };
+  const { pieces, reads, text } = await drainBrokered(selfBackend(dir), spool, reader);
+  expect(text.length).toBe(flood.length);
+  expect(text === flood).toBe(true);
+  expect(reads).toBe(4);
+  expect(pieces.map((piece) => piece.more)).toEqual([true, true, true, false]);
+  expect(pieces.some((piece) => piece.skipped)).toBe(false);
+  expect(reader.offset).toBe(Buffer.byteLength(flood));
+});
+
+test("a 7 MiB burst's last marker arrives in the first drain, not 1 MiB per pump", async () => {
+  const MiB = 1024 * 1024;
+  const spool = join(dir, "pipe.log");
+  writeFileSync(spool, "prompt$ ");
+  const b = selfBackend(dir);
+  const reader = { offset: (await b.readPipeDelta(spool, 0)).offset };
+  const burst = "y".repeat(7 * MiB - 100) + "\x1b]777;notify;done;LAST-MARKER\x07";
+  writeFileSync(spool, "prompt$ " + burst);
+  const { text, reads } = await drainBrokered(b, spool, reader);
+  expect(text === burst).toBe(true);
+  expect(reads).toBe(7);
+  // The same number of reads per call as the shared reader at its default:
+  // the keep distance (8 MiB) over the cap (1 MiB), plus one.
+  expect(BROKERED_PIPE_READS_PER_DRAIN).toBe(9);
+});
+
+test("readPipeDelta never says more for a reader at the end or one it moved to the end", async () => {
+  const MiB = 1024 * 1024;
+  const spool = join(dir, "pipe.log");
+  writeFileSync(spool, Buffer.alloc(12 * MiB, "a"));
+  const b = selfBackend(dir);
+  // Skipped to the newest MiB: read to the end, nothing more.
+  const far = await b.readPipeDelta(spool, 0);
+  expect(far.skipped).toBe(true);
+  expect(far.more).toBeUndefined();
+  expect((await b.readPipeDelta(spool, 12 * MiB - 100)).more).toBeUndefined();
+  // Exactly one cap left: one read, nothing more.
+  expect((await b.readPipeDelta(spool, 11 * MiB)).more).toBeUndefined();
+  expect((await b.readPipeDelta(spool, 11 * MiB - 1)).more).toBe(true);
+});
+
+test("readPipeDelta reads a spool shorter than its offset from the start and says skipped, also when empty", async () => {
+  const spool = join(dir, "pipe.log");
+  const b = selfBackend(dir);
+  // Another spool on the same path (or this one emptied): empty first.
+  writeFileSync(spool, "");
+  expect(await b.readPipeDelta(spool, 5000)).toEqual({ chunk: "", offset: 0, skipped: true });
+  const fresh = "new spool ─ 🙂 \x1b]777;notify;done;fresh\x07\n";
+  writeFileSync(spool, fresh);
+  const first = await b.readPipeDelta(spool, 5000);
+  expect(first.chunk).toBe(fresh);
+  expect(first.offset).toBe(Buffer.byteLength(fresh));
+  expect(first.skipped).toBe(true);
+  // A continuation of the same spool is no skip.
+  writeFileSync(spool, fresh + "more");
+  const next = await b.readPipeDelta(spool, first.offset);
+  expect(next).toEqual({ chunk: "more", offset: Buffer.byteLength(fresh) + 4 });
 });
 
 test("readPipeDelta returns empty for a missing spool", async () => {

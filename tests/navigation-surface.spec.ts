@@ -35,11 +35,32 @@ async function pruneTerminalsToActiveSession(page: any) {
   });
 }
 
+// The toolbar's width budget counts the server-load chips (CPU, RAM, Disk),
+// and their text comes from the meters of the machine that runs the tests.
+// This group answers the page's stats request itself, so a busy processor or
+// a full disk there does not decide a tab's width.
+const CALM_STATS = {
+  cpu: { usage: 4 },
+  memory: {
+    percent: 16,
+    availableBytes: 56 * 1024 ** 3,
+    freeBytes: 4 * 1024 ** 3,
+    totalBytes: 64 * 1024 ** 3,
+  },
+  disk: { percent: 42 },
+};
+
 test.describe("Shell action hierarchy on desktop", () => {
   let tempDirs: string[] = [];
+  let statsAnswer = CALM_STATS;
 
   test.beforeEach(async ({ page }) => {
     tempDirs = [];
+    statsAnswer = CALM_STATS;
+    await page.route(
+      (url) => url.pathname === "/api/stats",
+      (route) => route.fulfill({ json: statsAnswer }),
+    );
     await resetAppState(page, APP_URL);
     await waitForTerminal(page);
   });
@@ -539,6 +560,48 @@ test.describe("Shell action hierarchy on desktop", () => {
     expect(finalSnapshot.copyClearsClose).toBe(true);
     expect(finalSnapshot.labelTextOverflow).toBe("ellipsis");
     expect(finalSnapshot.badgeTextOverflow).toBe("ellipsis");
+  });
+
+  test("a load chip that starts to warn keeps its width, so the tab strip does not move", async ({
+    page,
+  }) => {
+    await pruneTerminalsToActiveSession(page);
+    await resizeWindow(page, 1600, 900);
+    await createTerminal(page);
+    await page.waitForTimeout(300);
+
+    const measure = () =>
+      page.evaluate(() => {
+        const widthOf = (selector: string) =>
+          Math.round(
+            (document.querySelector(selector) as HTMLElement).getBoundingClientRect()
+              .width * 100,
+          ) / 100;
+        const disk = document.getElementById("stat-disk") as HTMLElement;
+        return {
+          warning: disk.classList.contains("warning"),
+          sign: getComputedStyle(disk, "::before").content,
+          chips: widthOf("#server-stats"),
+          disk: widthOf("#stat-disk"),
+          tab: widthOf("#terminals-tabs .tab"),
+        };
+      });
+
+    const calm = await measure();
+    expect(calm.warning).toBe(false);
+    expect(calm.sign).toBe("none");
+
+    // The disk reaches its chip's warning level; the page asks again.
+    statsAnswer = { ...CALM_STATS, disk: { percent: 80 } };
+    await page.evaluate(() => (window as any).statsManager.fetchStats());
+    await expect(page.locator("#stat-disk")).toHaveClass(/warning/);
+    await page.waitForTimeout(300);
+
+    const warned = await measure();
+    expect(warned.sign).not.toBe("none");
+    expect(warned.disk).toBe(calm.disk);
+    expect(warned.chips).toBe(calm.chips);
+    expect(warned.tab).toBe(calm.tab);
   });
 
   test("prefers wider desktop tabs when the strip has room to grow", async ({
