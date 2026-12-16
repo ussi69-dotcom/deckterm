@@ -1131,3 +1131,31 @@ test("on touch, a file row shows its actions without hover", () => {
   // The 44 px buttons reach over the row's border: the row stays 44 px.
   expect(resolve(".file-item .file-actions button", "margin-block", onTouch)).toBe("-1px");
 });
+
+// Compose sheet photos: a thumbnail's remove button is 24 px; on a touch
+// screen an invisible area around it makes it a 44 px target. That area
+// grows sideways and down only, so it never covers the text box above the
+// photos, and a mouse gets no larger area at all.
+test("a photo's remove button: a 44 px tap area on touch only, never reaching up", () => {
+  const button = ".compose-sheet-image-remove";
+  const area = `${button}::before`;
+  const coarse = (media) => media.includes("(pointer: coarse)");
+  // No area for a mouse.
+  expect(resolve(area, "content")).toBeUndefined();
+  for (const [selector, media] of [
+    [`body.chrome-mobile ${area}`, () => false],
+    [area, coarse],
+  ]) {
+    const get = (prop) => resolve(selector, prop, media);
+    expect({ selector, content: get("content"), inset: get("inset"), top: get("top") }).toEqual({
+      selector,
+      content: '""',
+      inset: undefined,
+      top: "0",
+    });
+    const size = px(resolve(button, "width"));
+    expect(size).toBe(24);
+    expect(size - px(get("left")) - px(get("right"))).toBe(44);
+    expect(size - px(get("bottom"))).toBe(44);
+  }
+});

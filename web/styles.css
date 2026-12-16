@@ -7041,7 +7041,8 @@ body.chrome-mobile .compose-sheet-photo {
   opacity: 0.6;
 }
 
-/* A small round x on the corner; its hit area reaches 44px on touch. */
+/* A small round x on the corner. On touch an invisible area makes it a 44 px
+   target; it grows sideways and down only, never over the text box above. */
 .compose-sheet-image-remove {
   position: absolute;
   top: -8px;
@@ -7059,10 +7060,24 @@ body.chrome-mobile .compose-sheet-photo {
   cursor: pointer;
 }
 
-.compose-sheet-image-remove::before {
+body.chrome-mobile .compose-sheet-image-remove::before {
   content: "";
   position: absolute;
-  inset: -10px;
+  top: 0;
+  right: -10px;
+  bottom: -20px;
+  left: -10px;
+}
+
+@media (pointer: coarse) {
+  .compose-sheet-image-remove::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    right: -10px;
+    bottom: -20px;
+    left: -10px;
+  }
 }
 
 .compose-sheet-image-remove:hover {
