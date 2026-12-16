@@ -18800,7 +18800,20 @@ export function createWebApp(
       let extension = "png";
 
       if (contentType.includes("multipart/form-data")) {
-        const formData = await c.req.formData();
+        // A body that only claims to be a multipart form (a broken
+        // boundary) is the sender's mistake, as in the file upload.
+        let formData: FormData;
+        try {
+          formData = await c.req.formData();
+        } catch {
+          return c.json(
+            {
+              error: "The image must be sent as a multipart form",
+              reason: "bad_request",
+            },
+            400,
+          );
+        }
         const file = formData.get("image") as File | null;
 
         if (!(file instanceof File))

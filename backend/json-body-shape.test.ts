@@ -197,3 +197,21 @@ test("files: an upload whose body is not a multipart form is refused with 400, n
     expect({ contentType, status: res.status }).toEqual({ contentType, status: 400 });
   }
 });
+
+// The image route reads a multipart form too (a pasted or attached picture);
+// a body that only claims to be one is the sender's mistake there as well.
+test("clipboard image: a body that claims to be a multipart form and is not one is refused with 400", async () => {
+  for (const [contentType, body] of [
+    ["multipart/form-data; boundary=x", "--x\r\ngarbage"],
+    ["multipart/form-data", "zzz"],
+  ]) {
+    const res = await app.fetch(
+      new Request("http://deckterm.test/api/clipboard/image", {
+        method: "POST",
+        headers: { "content-type": contentType },
+        body,
+      }),
+    );
+    expect({ contentType, status: res.status }).toEqual({ contentType, status: 400 });
+  }
+});

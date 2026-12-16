@@ -9,7 +9,7 @@ release candidate.
 
 ### Fixed
 
-- A request whose folder field is valid JSON but not text (an object, an array, a number) is refused like a path outside the allowed folders. Before, creating a terminal and the nine git actions answered such a body with a server error (500) and a stack trace in the journal. An upload whose body is not a multipart form is answered with 400, not as a failed upload (500).
+- A request whose folder field is valid JSON but not text (an object, an array, a number) is refused like a path outside the allowed folders. Before, creating a terminal and the nine git actions answered such a body with a server error (500) and a stack trace in the journal. An upload, or a pasted image, whose body is not a multipart form is answered with 400, not as a failed upload (500).
 
 ## [1.0.0-rc.7] - 2026-12-15
 
