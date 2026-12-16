@@ -1,5 +1,6 @@
 import { ApiRequest as Request } from "./test-support/api-request";
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -213,5 +214,130 @@ test("clipboard image: a body that claims to be a multipart form and is not one 
       }),
     );
     expect({ contentType, status: res.status }).toEqual({ contentType, status: 400 });
+  }
+});
+
+// The image route stores what it is sent under an image's name and the
+// terminal is then handed its path, so a program reads it as a picture.
+// It believed the kind it was told (the Content-Type of a raw body; for a
+// form, Bun takes the part's kind from its file name) and stored an empty
+// file. The first bytes must now be those of the told kind.
+type Bytes = Uint8Array<ArrayBuffer>;
+const IMAGE_BYTES: Record<string, Bytes> = {
+  png: Uint8Array.from(
+    atob(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    ),
+    (ch) => ch.charCodeAt(0),
+  ),
+  jpg: Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]),
+  gif: Uint8Array.from(atob("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"), (ch) => ch.charCodeAt(0)),
+  webp: new TextEncoder().encode("RIFF\x1a\x00\x00\x00WEBPVP8L\x0d\x00\x00\x00/\x00\x00\x00\x10\x07\x10\x11\x11\x88\x88\xfe\x07\x00"),
+};
+const IMAGE_TYPES: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+};
+
+function clipboardFolderEntries(): string[] {
+  const dir = join(workDir, "state", "clipboard");
+  return existsSync(dir) ? readdirSync(dir).sort() : [];
+}
+
+function postImageRaw(contentType: string, bytes: Bytes): Promise<Response> {
+  return Promise.resolve(
+    app.fetch(
+      new Request("http://deckterm.test/api/clipboard/image", {
+        method: "POST",
+        headers: { "content-type": contentType },
+        body: bytes,
+      }),
+    ),
+  );
+}
+
+function postImageForm(fileName: string, bytes: Bytes, type = ""): Promise<Response> {
+  const form = new FormData();
+  form.append("image", new Blob([bytes], { type }), fileName);
+  return Promise.resolve(
+    app.fetch(new Request("http://deckterm.test/api/clipboard/image", { method: "POST", body: form })),
+  );
+}
+
+test("clipboard image: bytes that are not the told kind are refused with a plain 400 and nothing is stored", async () => {
+  const before = clipboardFolderEntries();
+  const text = new TextEncoder().encode("#!/bin/sh\necho not a picture\n");
+  const svg = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+  const cases: Array<[label: string, send: () => Promise<Response>, kind: string]> = [
+    ["raw png that is a script", () => postImageRaw("image/png", text), "PNG"],
+    ["raw jpeg that is a png", () => postImageRaw("image/jpeg", IMAGE_BYTES.png!), "JPEG"],
+    ["raw gif that is svg", () => postImageRaw("image/gif", svg), "GIF"],
+    ["raw webp that is a gif", () => postImageRaw("image/webp", IMAGE_BYTES.gif!), "WebP"],
+    ["form x.png that is a script", () => postImageForm("x.png", text, "image/png"), "PNG"],
+    ["form x.png that is a jpeg", () => postImageForm("x.png", IMAGE_BYTES.jpg!, "image/jpeg"), "PNG"],
+    ["form x.jpg that is svg", () => postImageForm("x.jpg", svg, "image/jpeg"), "JPEG"],
+    ["form x.gif that is a png", () => postImageForm("x.gif", IMAGE_BYTES.png!, "image/gif"), "GIF"],
+    ["form x.webp of three bytes", () => postImageForm("x.webp", new TextEncoder().encode("RIF")), "WebP"],
+  ];
+  for (const [label, send, kind] of cases) {
+    const res = await send();
+    const body = (await res.json()) as { error?: string; reason?: string };
+    expect({ label, status: res.status, reason: body.reason }).toEqual({
+      label,
+      status: 400,
+      reason: "image_content_mismatch",
+    });
+    // A sentence the page shows as it is.
+    expect(body.error, label).toBe(`The picture is not a ${kind} image.`);
+  }
+  expect(clipboardFolderEntries()).toEqual(before);
+});
+
+test("clipboard image: an empty picture is refused with a plain 400 and nothing is stored", async () => {
+  const before = clipboardFolderEntries();
+  for (const [label, send] of [
+    ["form", () => postImageForm("clipboard-image.png", new Uint8Array(0), "image/png")],
+    ["raw", () => postImageRaw("image/png", new Uint8Array(0))],
+  ] as const) {
+    const res = await send();
+    const body = (await res.json()) as { error?: string; reason?: string };
+    expect({ label, status: res.status, reason: body.reason }).toEqual({
+      label,
+      status: 400,
+      reason: "image_empty",
+    });
+    expect(body.error, label).toBe("The picture is empty.");
+  }
+  expect(clipboardFolderEntries()).toEqual(before);
+});
+
+test("clipboard image: each accepted kind is stored under a name and extension the server chose, never the sender's file name", async () => {
+  const folder = join(workDir, "state", "clipboard");
+  for (const [extension, bytes] of Object.entries(IMAGE_BYTES)) {
+    const type = IMAGE_TYPES[extension]!;
+    // What the page's client sends (clipboard-image.<kind>), a name that
+    // climbs out of the folder, and one with markup in it.
+    for (const send of [
+      () => postImageRaw(type, bytes),
+      () => postImageForm(`clipboard-image.${extension}`, bytes, type),
+      () => postImageForm(`../../../../tmp/evil.${extension}`, bytes, type),
+      () => postImageForm(`<img src=x onerror=alert(1)>.${extension}`, bytes, type),
+    ]) {
+      const res = await send();
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { path: string; filename: string; size: number };
+      expect(body.filename).toMatch(new RegExp(`^clipboard-\\d+-[a-z0-9]+\\.${extension}$`));
+      expect(body.path).toBe(join(folder, body.filename));
+      expect(body.size).toBe(bytes.length);
+      expect(new Uint8Array(readFileSync(body.path))).toEqual(bytes);
+      expect(statSync(body.path).mode & 0o777).toBe(0o600);
+    }
+  }
+  expect(statSync(folder).mode & 0o777).toBe(0o700);
+  // Nothing but the server's own names in the folder.
+  for (const name of clipboardFolderEntries()) {
+    expect(name).toMatch(/^clipboard-\d+-[a-z0-9]+\.(png|jpg|gif|webp)$/);
   }
 });

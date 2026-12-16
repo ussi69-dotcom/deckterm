@@ -1721,6 +1721,62 @@ async function ensureClipboardDir() {
   }
 }
 
+// The first bytes every file of each kind the image route accepts begins
+// with, by the extension the route stores it under. The route used to
+// believe the kind it was told (a raw body's Content-Type; for a form, Bun
+// takes the part's kind from its file name) and stored whatever came under
+// an image's name, an empty file too; the terminal is then handed that path
+// and a program opens it as a picture.
+const CLIPBOARD_IMAGE_KINDS: Record<
+  string,
+  { name: string; matches: (bytes: Uint8Array) => boolean }
+> = {
+  png: {
+    name: "PNG",
+    matches: (b) =>
+      startsWithBytes(b, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  },
+  jpg: { name: "JPEG", matches: (b) => startsWithBytes(b, [0xff, 0xd8, 0xff]) },
+  gif: {
+    name: "GIF",
+    matches: (b) =>
+      startsWithBytes(b, [0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) ||
+      startsWithBytes(b, [0x47, 0x49, 0x46, 0x38, 0x39, 0x61]),
+  },
+  // "RIFF", four bytes of length, "WEBP".
+  webp: {
+    name: "WebP",
+    matches: (b) =>
+      startsWithBytes(b, [0x52, 0x49, 0x46, 0x46]) &&
+      startsWithBytes(b.subarray(8), [0x57, 0x45, 0x42, 0x50]),
+  },
+};
+
+function startsWithBytes(bytes: Uint8Array, prefix: number[]): boolean {
+  return (
+    bytes.length >= prefix.length && prefix.every((value, i) => bytes[i] === value)
+  );
+}
+
+/** Null when the picture may be stored under this extension, else the
+ *  refusal (a plain 400 with a sentence the page shows as it is). */
+function clipboardImageRefusal(
+  extension: string,
+  bytes: Uint8Array,
+): { error: string; reason: string } | null {
+  if (bytes.length === 0) {
+    return { error: "The picture is empty.", reason: "image_empty" };
+  }
+  const kind = CLIPBOARD_IMAGE_KINDS[extension];
+  if (!kind || !kind.matches(bytes)) {
+    return {
+      error: `The picture is not a ${kind?.name ?? extension} image.`,
+      reason: "image_content_mismatch",
+    };
+  }
+  return null;
+}
+
 // Cleanup old clipboard images (called periodically)
 async function cleanupClipboardImages() {
   try {
@@ -18874,10 +18930,6 @@ export function createWebApp(
         // Raw image data in body
         const body = await c.req.arrayBuffer();
 
-        if (body.byteLength === 0) {
-          return c.json({ error: "Empty image data" }, 400);
-        }
-
         if (body.byteLength > CLIPBOARD_IMAGE_MAX_SIZE) {
           return c.json({ error: "Image too large (max 10MB)" }, 400);
         }
@@ -18892,6 +18944,11 @@ export function createWebApp(
           extension = "webp";
         }
       }
+
+      // The bytes must be the kind the stored name will say (both paths
+      // above, before anything is written anywhere).
+      const refusal = clipboardImageRefusal(extension, imageData);
+      if (refusal) return c.json(refusal, 400);
 
       // Under isolation: written as the person into their home, never here.
       if (homeTarget) {
