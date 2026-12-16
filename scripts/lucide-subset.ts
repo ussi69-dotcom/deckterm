@@ -153,6 +153,7 @@ export const NOT_ICON_WORDS: Readonly<Record<string, string>> = {
   send: "a palette search keyword",
   shell: "a palette search keyword",
   sidebar: "a layout host and view variant",
+  signal: "the stop signal of an upload (image-upload.js)",
   split: "a diff layout",
   table: "an HTML element",
   text: "an input type",
