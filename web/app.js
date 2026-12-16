@@ -13515,11 +13515,43 @@ class TerminalManager {
     requestAnimationFrame(rerender);
     setTimeout(() => requestAnimationFrame(rerender), 150);
 
-    if (document.fonts?.ready) {
-      document.fonts.ready
-        .then(() => requestAnimationFrame(rerender))
-        .catch(() => {});
+    // The terminal font is a web font and createTerminal waits for it at most
+    // FONT_METRIC_WAIT_MS: on a slow connection the terminal opens with a
+    // fallback font and xterm measures that font's cells. xterm measures again
+    // only when a font option changes, so a fit alone kept the wrong rows
+    // until the next real resize. Once the font is in, measure again.
+    const fonts = document.fonts;
+    if (fonts?.check && fonts?.load) {
+      const font = `${this.fontSize}px ${TERMINAL_FONT_FAMILY}`;
+      if (!fonts.check(font)) {
+        fonts
+          .load(font)
+          .catch(() => {})
+          .then(() =>
+            requestAnimationFrame(() => {
+              const t = this.terminals.get(id);
+              if (!t?.terminal) return;
+              this.remeasureTerminalFont(t);
+              rerender();
+            }),
+          );
+      }
     }
+    // Faces that arrive later still (bold, italic): fit and repaint once
+    // every font the page asked for is in, as before.
+    if (fonts?.ready) {
+      fonts.ready.then(() => requestAnimationFrame(rerender)).catch(() => {});
+    }
+  }
+
+  // xterm ignores a font option set to the value it already has: step
+  // through another family and back, so it measures its cells again.
+  remeasureTerminalFont(terminalState) {
+    const options = terminalState?.terminal?.options;
+    if (!options) return;
+    const family = options.fontFamily;
+    options.fontFamily = "monospace";
+    options.fontFamily = family;
   }
 
   focusTerminal(
