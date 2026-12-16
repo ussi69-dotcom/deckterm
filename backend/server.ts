@@ -16730,7 +16730,8 @@ export function createWebApp(
     // is parsed and checked, right before the change is recorded and
     // written, so a grant taken away, a person disabled or a folder replaced
     // meanwhile is noticed. Everything that records or writes uses the second
-    // decision; the first one only picks which size limit applies. With
+    // decision, and so does the size limit; the first one only gives an early
+    // size refusal before the bytes are copied. With
     // foundation grants each decision writes its own "allow" row of
     // file.access, so a successful upload has two such rows.
     const decide = async () => {
@@ -16785,13 +16786,18 @@ export function createWebApp(
         return c.json({ error: "No file provided" }, 400);
       // Slice I12: under isolation the limit is the listed "upload"
       // surface's (the root helper's file protocol), and the refusal names
-      // that surface so the page explains it.
-      const brokeredUpload =
-        early.ctx.kind === "brokered" ? isolationSurface("upload") : null;
-      const uploadCap = brokeredUpload
-        ? brokeredUpload.limitBytes
-        : UPLOAD_MAX_BYTES;
-      if (file.size > uploadCap)
+      // that surface so the page explains it. The limit follows the way the
+      // write goes, which the last decision sets: the early decision only
+      // gives a fast 413 before the bytes are copied, and the size is checked
+      // again against the last decision's kind (it reads the database again,
+      // so the kind may differ).
+      const sizeRefusal = (kind: typeof early.ctx.kind, size: number) => {
+        const brokeredUpload =
+          kind === "brokered" ? isolationSurface("upload") : null;
+        const uploadCap = brokeredUpload
+          ? brokeredUpload.limitBytes
+          : UPLOAD_MAX_BYTES;
+        if (size <= uploadCap) return null;
         return c.json(
           {
             error: `File too large (max ${uploadCap / 1024 / 1024}MB)`,
@@ -16805,6 +16811,9 @@ export function createWebApp(
           },
           413,
         );
+      };
+      const earlyTooLarge = sizeRefusal(early.ctx.kind, file.size);
+      if (earlyTooLarge) return earlyTooLarge;
 
       const fileName = basename(file.name);
       const content = Buffer.from(await file.arrayBuffer());
@@ -16818,6 +16827,8 @@ export function createWebApp(
       const decided = await decide();
       if (!decided.ok) return decided.refusal;
       const { ctx: execFsCtx, scoped, fx } = decided;
+      const tooLarge = sizeRefusal(execFsCtx.kind, file.size);
+      if (tooLarge) return tooLarge;
       const destRel = scoped.relPath
         ? `${scoped.relPath}/${fileName}`
         : fileName;

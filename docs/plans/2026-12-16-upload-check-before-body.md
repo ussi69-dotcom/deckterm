@@ -120,7 +120,10 @@ the file route decides for the last time after `c.req.formData()`, the file and 
 `file.arrayBuffer()`, immediately before `beginPanelChange`, and the image route after the
 image is parsed and its bytes checked (`clipboardImageRefusal`), immediately before its first
 write (`pasteClipboardImageIntoHome` or `ensureClipboardDir`). Everything that records or
-writes uses that last decision; the first one only picks which size limit applies. Answers,
+writes uses that last decision, and so does the size limit (under isolation the "upload" surface's,
+otherwise 25 MiB): the first decision only gives an early 413 before the bytes are copied, and the
+size is checked again with the same answer against the last decision's kind, because each
+decision reads the database again. Answers,
 statuses and audit rows are unchanged (a successful upload still has two "allow" rows). The window
 that remains is the few steps between the decision and the write (the reserved-name check, the
 change record, the stat of the name); only per-user isolation closes it. A source-order case in

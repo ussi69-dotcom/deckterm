@@ -263,6 +263,10 @@ test("the last decision comes right before the first record or write, after the 
   expect(files.indexOf("await c.req.formData()")).toBeGreaterThan(0);
   expect(files.indexOf("await file.arrayBuffer()")).toBeGreaterThan(0);
   expect(lastDecide).toBeLessThan(files.indexOf("await beginPanelChange("));
+  // The size limit follows the last decision too (the way the write goes).
+  const lateSize = files.indexOf("sizeRefusal(execFsCtx.kind, file.size)");
+  expect(lateSize).toBeGreaterThan(lastDecide);
+  expect(lateSize).toBeLessThan(files.indexOf("await beginPanelChange("));
 
   const image = source.split('app.post("/api/clipboard/image"')[1]!.split("app.use(")[0]!;
   expect(image.split("await decideWriter()").length - 1).toBe(2);
