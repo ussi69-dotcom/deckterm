@@ -56,6 +56,25 @@ const COMPOSE_IMAGE_MAX_AGE_MS = 50 * 60 * 1000;
 // When it is busy anyway (a desktop upload at the same time), one photo
 // waits this long and tries once more.
 const COMPOSE_IMAGE_BUSY_RETRY_MS = 1500;
+// A photo whose upload has had no answer for this long is given up with the
+// plain "no connection" notice, and the next photo goes on: on a dead phone
+// connection the request would otherwise never end and hold the queue and
+// Send. Five minutes, because a legitimate upload can be slow: a 10 MB
+// picture (the most the route takes) over a 300 kbit/s phone uplink needs
+// about four and a half minutes, and a proxy in front of DeckTerm may take
+// the whole body from the phone before the server's own 30 s read budget
+// (backend/services/transfers.ts boundedRequest) starts. Only the sheet has
+// this limit; the desktop paste shares the upload but sets none.
+const COMPOSE_IMAGE_UPLOAD_TIMEOUT_MS = 5 * 60 * 1000;
+
+/** Resolves when the signal is stopped; never without a signal. */
+function whenAborted(signal) {
+  return new Promise((resolve) => {
+    if (!signal) return;
+    if (signal.aborted) resolve();
+    else signal.addEventListener("abort", () => resolve(), { once: true });
+  });
+}
 
 /**
  * Text as it should be pasted: CRLF/CR normalised to LF and trailing
@@ -358,6 +377,9 @@ class ComposeSheet {
     this.nextImageId = 1;
     this.now = () => Date.now();
     this.wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    // The upload time limit's clock (tests use a stand-in).
+    this.setTimer = (fn, ms) => setTimeout(fn, ms);
+    this.clearTimer = (timer) => clearTimeout(timer);
     // The photo whose upload is running; the others wait their turn.
     this.activeUpload = null;
     // Optional one-line "what is this for" under the header.
@@ -633,6 +655,10 @@ class ComposeSheet {
     );
     if (!next) return;
     next.started = true;
+    // Removing the photo (dropImage) or the time limit (uploadOnce) stops
+    // its request through this, and the queue goes on at once.
+    next.controller =
+      typeof AbortController === "function" ? new AbortController() : null;
     this.activeUpload = next;
     void this.uploadEntry(next).finally(() => {
       if (this.activeUpload === next) this.activeUpload = null;
@@ -640,11 +666,24 @@ class ComposeSheet {
     });
   }
 
-  async uploadOnce(file) {
+  async uploadOnce(file, entry) {
+    const signal = entry.controller?.signal || null;
+    const timer = this.setTimer(() => {
+      entry.timedOut = true;
+      entry.controller?.abort();
+    }, COMPOSE_IMAGE_UPLOAD_TIMEOUT_MS);
     try {
-      return { result: await this.imageUpload.uploadImage(file) };
-    } catch (err) {
-      return { failure: err };
+      // Raced with the stop, so the queue never depends on the request
+      // honouring it.
+      return await Promise.race([
+        this.imageUpload.uploadImage(file, { signal }).then(
+          (result) => ({ result }),
+          (failure) => ({ failure }),
+        ),
+        whenAborted(signal).then(() => ({ failure: { reason: "aborted" } })),
+      ]);
+    } finally {
+      this.clearTimer(timer);
     }
   }
 
@@ -673,15 +712,22 @@ class ComposeSheet {
         return;
       }
     }
-    let { result, failure } = await this.uploadOnce(upload);
+    let { result, failure } = await this.uploadOnce(upload, entry);
     if (failure?.status === 429 && this.images.includes(entry)) {
-      await this.wait(COMPOSE_IMAGE_BUSY_RETRY_MS);
+      // Removing the photo ends the wait too.
+      await Promise.race([
+        this.wait(COMPOSE_IMAGE_BUSY_RETRY_MS),
+        whenAborted(entry.controller?.signal),
+      ]);
       if (!this.images.includes(entry)) return;
-      ({ result, failure } = await this.uploadOnce(upload));
+      ({ result, failure } = await this.uploadOnce(upload, entry));
     }
-    // Removed (or sent without it) meanwhile: the saved copy is left to the
-    // route's own one-hour clean-up; nothing types its path.
+    // Removed (or sent without it) meanwhile: its request was stopped, no
+    // notice is due, and a copy the route saved anyway is left to its own
+    // one-hour clean-up; nothing types its path.
     if (!this.images.includes(entry)) return;
+    // No answer within the limit: said the way a lost connection is.
+    if (entry.timedOut) failure = { reason: "offline" };
     if (failure || typeof result?.path !== "string") {
       this.dropImage(entry);
       this.announceImageProblem({
@@ -707,6 +753,8 @@ class ComposeSheet {
   dropImage(entry) {
     const index = this.images.indexOf(entry);
     if (index >= 0) this.images.splice(index, 1);
+    // A photo that is gone needs no request: stop one still running.
+    entry.controller?.abort();
     this.objectUrls?.revoke?.(entry.url);
   }
 
@@ -738,6 +786,7 @@ class ComposeSheet {
 
   clearImages() {
     for (const entry of this.images.splice(0)) {
+      entry.controller?.abort();
       this.objectUrls?.revoke?.(entry.url);
     }
     this.renderImages();
@@ -913,6 +962,7 @@ const ComposeSheetApi = {
   COMPOSE_IMAGES_MAX,
   COMPOSE_IMAGE_MAX_AGE_MS,
   COMPOSE_IMAGE_BUSY_RETRY_MS,
+  COMPOSE_IMAGE_UPLOAD_TIMEOUT_MS,
   prepareComposeText,
   composeImageNotice,
   planComposeSend,

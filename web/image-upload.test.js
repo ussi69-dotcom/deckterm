@@ -68,6 +68,43 @@ describe("imagePasteText: what the terminal receives for one image", () => {
 });
 
 describe("uploadImage", () => {
+  test("a stop signal reaches the request; a stopped upload says so, not offline", async () => {
+    // The Compose sheet stops the request of a photo the person removed
+    // (and of one with no answer for minutes); the page's request wrapper
+    // (web/api-client.js) passes init through, signal included.
+    const controller = new AbortController();
+    let seen = null;
+    const fetchImpl = (url, init) => {
+      seen = init.signal;
+      return new Promise((_, reject) => {
+        init.signal.addEventListener("abort", () =>
+          reject(new DOMException("The operation was aborted.", "AbortError")),
+        );
+      });
+    };
+    const pending = uploadImage(new Blob(["x"], { type: "image/png" }), {
+      fetchImpl,
+      isOnline: () => true,
+      signal: controller.signal,
+    }).catch((err) => err);
+    controller.abort();
+    const error = await pending;
+    expect(seen).toBe(controller.signal);
+    expect(error.reason).toBe("aborted");
+  });
+
+  test("without a signal the request has no limit of its own (a large desktop paste)", async () => {
+    let init = null;
+    await uploadImage(new Blob(["x"], { type: "image/png" }), {
+      fetchImpl: async (url, given) => {
+        init = given;
+        return answer(200, { success: true, path: "/x/a.png" });
+      },
+      isOnline: () => true,
+    });
+    expect(init.signal ?? null).toBeNull();
+  });
+
   test("the form's file name carries the picture's own kind", async () => {
     // The route's form reader takes the kind from the part's file name, so
     // a JPEG named .png was saved as .png and an agent reading it by its

@@ -3,6 +3,7 @@ import {
   COMPOSE_HISTORY_ENTRY_MAX_CHARS,
   COMPOSE_IMAGES_MAX,
   COMPOSE_IMAGE_MAX_AGE_MS,
+  COMPOSE_IMAGE_UPLOAD_TIMEOUT_MS,
   ComposeSheet,
   composeImageNotice,
   COMPOSE_HISTORY_MAX,
@@ -610,10 +611,18 @@ function makeSheet({ prepareImage = null, uploadImage = null } = {}) {
     imageUpload: {
       checkImageForUpload,
       imagePasteText,
-      uploadImage: uploadImage || ((file) =>
+      uploadImage: uploadImage || ((file, options = {}) =>
         new Promise((resolve, reject) => {
+          const signal = options.signal || null;
+          // Like fetch: a stopped request ends with an error at once.
+          signal?.addEventListener("abort", () => {
+            const error = new Error("The upload was stopped.");
+            error.reason = "aborted";
+            reject(error);
+          });
           uploads.push({
             file,
+            signal,
             done: (path) => resolve({ path, filename: path.split("/").pop(), size: 1 }),
             fail: (reason, message = "Upload failed") => {
               const error = new Error(message);
@@ -1031,5 +1040,121 @@ describe("Compose sheet: photos upload one after another", () => {
     sheet.open({ targetLabel: "~/projects" });
     await tick();
     expect(uploads.map((u) => u.file.name)).toEqual(["a.png", "b.png"]);
+  });
+});
+
+describe("Compose sheet: a removed or silent upload never holds the queue", () => {
+  test("removing the photo that is uploading stops its request; the next one starts and Send comes back", async () => {
+    const { doc, sheet, uploads, tick } = makeSheet();
+    sheet.addImages([photo("a.png"), photo("b.png")]);
+    sheet.els.input.value = "words";
+    sheet.syncButtons();
+    expect(uploads.map((u) => u.file.name)).toEqual(["a.png"]);
+    doc.findAll(".compose-sheet-image-remove")[0].click();
+    await tick();
+    expect(uploads[0].signal?.aborted).toBe(true);
+    expect(uploads.map((u) => u.file.name)).toEqual(["a.png", "b.png"]);
+    uploads[1].done("/h/b.png");
+    await tick();
+    expect(sheet.els.send.disabled).toBe(false);
+  });
+
+  test("the queue goes on even when a request ignores the stop", async () => {
+    const started = [];
+    const { doc, sheet, tick } = makeSheet({
+      uploadImage: (file) => {
+        started.push(file.name);
+        return new Promise(() => {});
+      },
+    });
+    sheet.addImages([photo("a.png"), photo("b.png")]);
+    doc.findAll(".compose-sheet-image-remove")[0].click();
+    await tick();
+    expect(started).toEqual(["a.png", "b.png"]);
+  });
+
+  test("removing a photo that waits after a busy answer (429) ends the wait; it is not tried again", async () => {
+    const calls = [];
+    let waited = 0;
+    const { doc, sheet, uploads, notices, tick } = makeSheet({
+      uploadImage: async (file) => {
+        calls.push(file.name);
+        if (file.name === "a.png") {
+          const error = new Error("Too many concurrent file transfers");
+          error.reason = "refused";
+          error.status = 429;
+          throw error;
+        }
+        return { path: `/h/${file.name}`, filename: file.name, size: 1 };
+      },
+    });
+    // The 1.5 s wait never ends by itself here.
+    sheet.wait = () => {
+      waited += 1;
+      return new Promise(() => {});
+    };
+    sheet.addImages([photo("a.png"), photo("b.png")]);
+    await tick();
+    expect(waited).toBe(1);
+    doc.findAll(".compose-sheet-image-remove")[0].click();
+    await tick();
+    await tick();
+    expect(calls).toEqual(["a.png", "b.png"]);
+    expect(notices).toEqual([]);
+    expect(sheet.images.map((image) => image.path)).toEqual(["/h/b.png"]);
+    expect(uploads).toEqual([]);
+  });
+
+  test("an upload with no answer for minutes ends with the no-connection notice; the next photo goes on", async () => {
+    const { sheet, uploads, notices, urls, tick } = makeSheet();
+    const timers = [];
+    sheet.setTimer = (fn, ms) => {
+      const timer = { fn, ms, cleared: false };
+      timers.push(timer);
+      return timer;
+    };
+    sheet.clearTimer = (timer) => {
+      if (timer) timer.cleared = true;
+    };
+    sheet.addImages([photo("a.png"), photo("b.png")]);
+    await tick();
+    // Generous: a 10 MB photo on a slow phone uplink takes minutes.
+    expect(COMPOSE_IMAGE_UPLOAD_TIMEOUT_MS).toBeGreaterThanOrEqual(2 * 60 * 1000);
+    const live = timers.filter((t) => !t.cleared);
+    expect(live.map((t) => t.ms)).toEqual([COMPOSE_IMAGE_UPLOAD_TIMEOUT_MS]);
+    live[0].fn();
+    await tick();
+    expect(uploads[0].signal?.aborted).toBe(true);
+    expect(notices.map((n) => n.title)).toEqual(["Photo not uploaded: no connection"]);
+    expect(urls.revoked).toEqual(["blob:a.png"]);
+    expect(uploads.map((u) => u.file.name)).toEqual(["a.png", "b.png"]);
+    uploads[1].done("/h/b.png");
+    await tick();
+    // An answer in time clears its own limit.
+    expect(timers.every((t) => t.cleared || t === live[0])).toBe(true);
+    expect(sheet.images.map((image) => image.path)).toEqual(["/h/b.png"]);
+  });
+
+  test("a removed photo gets no failed notice and its preview address is freed", async () => {
+    const { doc, sheet, uploads, notices, urls, tick } = makeSheet();
+    sheet.addImages([photo("a.png")]);
+    doc.find(".compose-sheet-image-remove").click();
+    await tick();
+    // The stand-in rejected (as fetch does when stopped): no notice.
+    expect(uploads[0].signal?.aborted).toBe(true);
+    expect(notices).toEqual([]);
+    expect(urls.revoked).toEqual(["blob:a.png"]);
+    expect(sheet.images).toEqual([]);
+  });
+
+  test("sending clears the tray and stops nothing that is still needed", async () => {
+    const { sheet, uploads, sent, tick } = makeSheet();
+    sheet.addImages([photo("a.png")]);
+    uploads[0].done("/h/a.png");
+    await tick();
+    sheet.els.send.click();
+    await tick();
+    expect(sent.map((plan) => plan.text)).toEqual(["/h/a.png"]);
+    expect(sheet.activeUpload).toBeNull();
   });
 });

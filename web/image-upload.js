@@ -73,8 +73,11 @@
   /**
    * Upload one image. Resolves { path, filename, size }; rejects with an
    * Error whose `reason` is "offline" (no connection, nothing or not all of
-   * it sent) or "refused" (the route said no; the message is the plain
-   * sentence from web/access-denied.js when there is one).
+   * it sent), "refused" (the route said no; the message is the plain
+   * sentence from web/access-denied.js when there is one) or "aborted" (the
+   * caller stopped it through `signal`; the caller knows why and words it).
+   * There is no time limit here: a large desktop paste takes as long as it
+   * takes. The Compose sheet sets its own limit through the signal.
    */
   async function uploadImage(
     blob,
@@ -83,6 +86,7 @@
       isOnline = () => globalThis.navigator?.onLine !== false,
       refusalText = globalThis.AccessDenied?.refusalText,
       filename = `clipboard-image.${extensionFor(blob?.type)}`,
+      signal = null,
     } = {},
   ) {
     if (!isOnline()) {
@@ -96,8 +100,13 @@
       response = await fetchImpl(IMAGE_UPLOAD_URL, {
         method: "POST",
         body: formData,
+        // The page's request wrapper (web/api-client.js) passes this on.
+        ...(signal ? { signal } : {}),
       });
     } catch {
+      if (signal?.aborted) {
+        throw uploadProblem("aborted", "The upload was stopped.");
+      }
       // fetch rejects only when no answer came at all.
       throw uploadProblem("offline", "No connection to DeckTerm.");
     }
