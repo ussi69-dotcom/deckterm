@@ -330,7 +330,8 @@ test("every pipe read of the server goes through the one place that drops the ca
   expect(drainBody).toContain("readDelta: () => backend.readPipeDelta(pipePath, term.tmuxPipeOffset),");
   expect(drainBody).toContain("isCurrent: () => terminals.get(term.id) === term,");
   expect(drainBody).toContain("advance: (delta) => advanceTmuxPipe(term, delta),");
-  expect(drainBody).toContain("maxReads: PIPE_LOG_READS_PER_DRAIN,");
+  expect(drainBody).toContain("? BROKERED_PIPE_READS_PER_DRAIN");
+  expect(drainBody).toContain(": PIPE_LOG_READS_PER_DRAIN,");
   // No other caller reads a pipe log by itself.
   expect(SERVER.match(/\.readPipeDelta\(/g)?.length).toBe(1);
   expect(SERVER.match(/advanceTmuxPipe\(/g)?.length).toBe(2);

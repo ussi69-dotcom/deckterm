@@ -10,6 +10,7 @@ release candidate.
 ### Fixed
 
 - A tmux terminal's pipe log (the copy of its output DeckTerm reads for markers and notifications) is read at most 1 MiB at a time. Before, a reader that came back far behind took everything since its place into memory in one read: about 8 MiB with the default `DECKTERM_PIPE_LOG_MAX_MB`, and without bound where the disk cannot free part of a file. While more is waiting the server reads on at once, so the last notice of a 7 MiB burst still arrives with the first read (in about 10 ms) and not seconds later; a reader more than half that ceiling behind skips to the newest output, as a reader under per-user isolation already did; and a part of the log the server has freed is never read as text. A terminal that prints at a normal rate is read exactly as before.
+- With per-user isolation, a terminal's output copy is read on at once while more is waiting, as without isolation: the last notice of a burst of several megabytes arrives with the first read instead of up to about 14 seconds later (1 MiB per read every 2 seconds). A copy that became shorter than the place the server had reached (emptied, or made again) is read from its start, and a half-read notice from before is dropped instead of being completed with unrelated text; the same holds without isolation.
 
 ## [1.0.0-rc.8] - 2026-12-16
 
