@@ -1,0 +1,155 @@
+// Slow answers and Bun's idle rule.
+//
+// Bun.serve closes a connection that has sent and received nothing for its
+// `idleTimeout` (10 s by default, at most 255 s; server.ts sets none). Measured
+// with Bun 1.3.5 on 16 December 2026 (docs/plans/2026-12-16-slow-answers.md):
+//
+// - A request WITHOUT a body (a GET, a DELETE, a POST with an empty body)
+//   whose handler needs longer than that before its first byte is cut after
+//   about 12 s (Bun's timer ticks every few seconds): the page gets no answer
+//   at all while the work goes on in the server.
+// - A request whose body stops arriving for that long (an upload from a phone
+//   that changes cells) is cut the same way, before DeckTerm's own upload rule
+//   (UPLOAD_IDLE_TIMEOUT_MS, 30 s) can answer 408 "Upload timed out".
+// - A request whose body has fully arrived is NOT cut while its handler waits
+//   (a POST with a JSON body answered after 40 s), and server.timeout() does
+//   not change that. Those routes are therefore not listed here.
+//
+// The cure: server.timeout(request, seconds) gives one request a longer limit.
+// Only the routes below get one, each the sum of its own waits (the timeouts
+// of the calls it makes one after another, at their worst) plus a margin.
+// What a number covers: those timeouts, on the assumption that each call ends
+// when its timeout fires, and the work around them taking less than the 5 s
+// margin. It does not cover a wait with no timeout of its own (a lock, a
+// child process that keeps its output pipe open after it is told to stop) or
+// more work than the arithmetic counts (the unlink entry counts the default
+// terminal cap); such a request can still be cut by Bun as before.
+//
+// Where the limit is set: after the checks that can refuse the request (sign-
+// in, permission, input checks, the transfer slot), right before its first
+// slow call, so a refused request keeps Bun's 10 s. Two exceptions:
+// - The uploads: the upload middleware in server.ts sets it after the sign-in
+//   gates and the transfer slot but before the route's permission check,
+//   because the body is read there, before the route runs.
+// - GET /auth/callback: what is proven there is the sign-in flow's own state
+//   (the login transaction from the cookie, single use); the person is known
+//   only after the calls to the identity provider that the limit is for.
+// Every other request keeps Bun's 10 s: an idle connection costs a
+// socket, and DeckTerm may listen on more than the loopback address. The
+// limit holds for that one request only; the next request on the same kept-
+// alive connection is back on the 10 s rule (measured).
+
+// Only transfers.ts is imported: the sign-in routes import this module, and
+// they must not reach oidc-client.ts (services/oidc-client.test.ts). The
+// timeouts of other modules are copied below; slow-answers.test.ts checks
+// that each copy still equals its source.
+import { UPLOAD_IDLE_TIMEOUT_MS } from "./transfers";
+
+/** Bun.serve's own idle limit when `idleTimeout` is not set. */
+export const BUN_IDLE_TIMEOUT_SECONDS = 10;
+/** The largest limit Bun accepts, for one request or for the server. */
+export const BUN_MAX_IDLE_TIMEOUT_SECONDS = 255;
+/** Added to every route's own bound: room for the work around the waits
+ *  (the checks, the audit row, writing the answer). */
+export const SLOW_ANSWER_MARGIN_SECONDS = 5;
+
+const MARGIN = SLOW_ANSWER_MARGIN_SECONDS;
+/** One git call: runGit's default timeout in server.ts (10,000 ms). */
+const GIT_CALL = 10;
+/** One call to the root helper without a timeout of its own: brokerExec's
+ *  default (services/broker-client.ts, 30,000 ms). Under per-user isolation
+ *  every file read, folder list and stat is one such call. */
+const BROKER_CALL = 30;
+/** One tmux command through the root helper: the brokered backend's control
+ *  default (services/brokered-tmux-backend.ts, 15,000 ms). */
+const BROKER_TMUX_CALL = 15;
+/** brokerKill's limit (BROKER_KILL_TIMEOUT_MS, services/broker-client.ts). */
+const BROKER_KILL = 10;
+/** One call to the identity provider (OIDC_REQUEST_TIMEOUT_MS,
+ *  services/oidc-client.ts). */
+const IDENTITY_PROVIDER_CALL = 8;
+const UPLOAD_IDLE = UPLOAD_IDLE_TIMEOUT_MS / 1000; // 30
+/** Terminals one person may have by default (MAX_TERMINALS_PER_USER). */
+const TERMINALS_PER_PERSON = 10;
+
+/** The copied timeouts, in milliseconds, for the test that compares them
+ *  with their sources. */
+export const COPIED_TIMEOUTS_MS = {
+  BROKER_KILL_TIMEOUT_MS: BROKER_KILL * 1000,
+  OIDC_REQUEST_TIMEOUT_MS: IDENTITY_PROVIDER_CALL * 1000,
+  BROKER_EXEC_DEFAULT_MS: BROKER_CALL * 1000,
+} as const;
+
+/** Each listed route and the seconds its request may stay silent. */
+export const SLOW_ANSWER_SECONDS = {
+  // The body may pause for up to the upload idle rule; then DeckTerm answers
+  // 408 "Upload timed out" itself: 30 + 5 = 35.
+  "POST /api/files/upload": UPLOAD_IDLE + MARGIN,
+  "POST /api/clipboard/image": UPLOAD_IDLE + MARGIN,
+  // Setup wizard: two systemctl calls (3 s each, person-limits.ts), the
+  // health checks (2 s, in parallel), scripts/doctor.sh (15 s,
+  // onboarding-doctor.ts) and the tmux version (3 s): 3 + 3 + 2 + 15 + 3 = 26,
+  // + 5 = 31.
+  "GET /api/onboarding/doctor": 3 + 3 + 2 + 15 + 3 + MARGIN,
+  // Company sign-in: discovery, token exchange and the key set download, one
+  // after another, 8 s each: 24 + 5 = 29.
+  "GET /auth/callback": 3 * IDENTITY_PROVIDER_CALL + MARGIN,
+  // Git panel reads. status: the status call and the two calls that decide
+  // the top folder (3 x 10 = 30, + 5 = 35); diff: two top-folder calls, the
+  // diff, a status and a --no-index diff (5 x 10 = 50, + 5 = 55); log with a
+  // path: 3 calls (35); the others make one call (10 + 5 = 15).
+  "GET /api/git/status": 3 * GIT_CALL + MARGIN,
+  "GET /api/git/diff": 5 * GIT_CALL + MARGIN,
+  "GET /api/git/log": 3 * GIT_CALL + MARGIN,
+  "GET /api/git/branches": GIT_CALL + MARGIN,
+  "GET /api/git/show": GIT_CALL + MARGIN,
+  "GET /api/git/commit-files": GIT_CALL + MARGIN,
+  "GET /api/git/stash": GIT_CALL + MARGIN,
+  // Files under per-user isolation, through the root helper: content is a
+  // stat and a read (2 x 30 = 60, + 5 = 65); a download and a folder list
+  // one call each (30 + 5 = 35). Without isolation they are local and fast;
+  // the longer limit then never matters.
+  "GET /api/files/content": 2 * BROKER_CALL + MARGIN,
+  "GET /api/files/download": BROKER_CALL + MARGIN,
+  "GET /api/browse": BROKER_CALL + MARGIN,
+  // Ending a terminal under per-user isolation: one kill-session through the
+  // root helper (15 + 5 = 20).
+  "DELETE /api/terminals/:id": BROKER_TMUX_CALL + MARGIN,
+  // Unlinking a Unix account (owner only): waiting for creates in progress
+  // (10 s, BROKERED_CREATE_WAIT_MS in server.ts), the session sweep, the
+  // server stop and a second pass (3 x 10) and the uid check (5 s,
+  // broker-client.ts): 45, plus one kill per terminal of the person (10 x 10
+  // by default): 145, + 5 = 150. More terminals than the default cap, or a
+  // second account action holding the account's lock, can take longer.
+  "DELETE /api/os-mappings/:userId":
+    10 + 3 * BROKER_KILL + 5 + TERMINALS_PER_PERSON * BROKER_KILL + MARGIN,
+} as const satisfies Record<string, number>;
+
+export type SlowAnswerRoute = keyof typeof SLOW_ANSWER_SECONDS;
+
+/** The limit of one route ("METHOD /path" as registered), or null for a
+ *  route that is not listed: it keeps Bun's own limit. */
+export function slowAnswerSeconds(route: string): number | null {
+  return Object.prototype.hasOwnProperty.call(SLOW_ANSWER_SECONDS, route)
+    ? SLOW_ANSWER_SECONDS[route as SlowAnswerRoute]
+    : null;
+}
+
+type TimeoutServer = { timeout(request: Request, seconds: number): void };
+
+/**
+ * Gives this request its route's longer limit. Call it only after the route's
+ * own sign-in and permission checks have passed. `c.env` is the Bun server
+ * (server.ts hands it to app.fetch); in tests that call app.fetch without a
+ * server it is absent and nothing happens. Returns the seconds set, or null.
+ */
+export function allowSlowAnswer(
+  c: { env?: unknown; req: { raw: Request } },
+  route: SlowAnswerRoute,
+): number | null {
+  const server = c.env as Partial<TimeoutServer> | undefined;
+  if (!server || typeof server.timeout !== "function") return null;
+  const seconds = SLOW_ANSWER_SECONDS[route];
+  server.timeout(c.req.raw, seconds);
+  return seconds;
+}

@@ -12,7 +12,8 @@ Four ways one person or one fault took the server from everyone, and what change
 `<state>/tmux/pipes/<session>.log`, and the server reads it by offset for shell-integration markers and notification
 escapes (a command started or ended, "needs input", "done"). Readers: the 2 s pipe pump, the early read after output
 (`services/output-pipe-read.ts`) and every session-list poll, all through `readTmuxPipeDelta` (one read at a time per
-terminal). Nothing shrank the file; only `kill()` and the start-up orphan prune remove it. A flood (`yes`, a runaway log)
+terminal; since 16 Dec 2026 `drainTmuxPipe`, which reads at most 1 MiB at a time and reads on at once while there is
+more: `docs/plans/2026-12-16-shared-reader-cap.md`). Nothing shrank the file; only `kill()` and the start-up orphan prune remove it. A flood (`yes`, a runaway log)
 filled the disk the database lives on.
 
 **Writers and offsets.** One writer: `pipe-pane -o 'umask 077; exec cat >> <log>'`, armed once per session. An offset
@@ -24,7 +25,8 @@ next attach starts at the end of the file. Linked views are more handles on the 
 least 1). After each pump tick the server lists its namespace's logs; for each one holding more than the ceiling on disk
 it frees, with `fallocate --punch-hole`, everything below the lowest offset its readers hold
 (`services/pipe-log-trim.ts`). Readers are of two kinds. A live reader is a handle attached now (`tmuxPipeOffset`,
-moved on by the pump every 2 s); its offset counts as it is, however far behind. A held offset is a hand-off kept
+moved on by the pump every 2 s); its offset counts as it is, however far behind. (Since 16 Dec 2026 the reader itself
+moves a reader more than half the ceiling behind to the newest MiB, so a live reader is never further behind than that.) A held offset is a hand-off kept
 across a detach (`tmuxPipeResume`) until the terminal is attached again, which may never happen; it counts only down
 to the newest half ceiling (`size - ceiling / 2`), so a held offset far behind cannot pin the log while a flood fills the
 disk. A log no reader in this process follows keeps its newest half ceiling too. When the freed range ends above a held
@@ -42,7 +44,8 @@ regular files are punched (`lstat`): a symbolic link or anything else in the pip
   before the punch starts.
 
 So a byte appended between a read and a trim lies above the reader's offset and is never freed; no live reader's offset
-moves, so no live reader skips or re-reads a byte; a held offset inside the newest half ceiling stays valid as it is,
+moves, so no live reader skips or re-reads a byte because of a trim (one that falls more than half the ceiling behind in
+a flood skips by the reader's own rule, `docs/plans/2026-12-16-shared-reader-cap.md`); a held offset inside the newest half ceiling stays valid as it is,
 and one further back is raised past the hole (its reader skips what it had not read, never reads zeros); and
 `readPipeDelta`'s rule "a file shorter than the offset starts again at 0" never fires, because the size never shrinks.
 

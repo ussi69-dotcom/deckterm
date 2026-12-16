@@ -64,11 +64,12 @@ export const transferBudget = new TransferBudget();
 // most 30 s; now the same 2 slots and the same bytes for at most the route's
 // total. A trickle that sends one byte every 29 s keeps the idle rule happy,
 // but still ends at the total (6 or 15 minutes), and while it lasts it holds
-// only its own person's two slots. (Bun.serve's own idleTimeout, 10 s by
-// default and not set in server.ts, closes a connection that sends nothing
+// only its own person's two slots. (Bun.serve's own idle rule, 10 s by
+// default and not set in server.ts, would close a connection whose body pauses
 // for that long before this rule fires: measured 2026-12-16, a body paused for
-// 15 s was dropped after 12 s with no answer. So a trickle must in fact send
-// more often than every 10 s; the 30 s rule is the second line.) Holding all eight slots takes four
+// 15 s was dropped after 12 s with no answer. So the two upload routes give
+// their request a limit of 35 s instead (services/slow-answers.ts, set in the
+// upload middleware in server.ts), and this 30 s rule answers first.) Holding all eight slots takes four
 // actors: four people signed in (Cloudflare Access, or company sign-in, whose
 // gate runs before this one), each sending two trickles; they would then
 // refuse everyone else's transfers with 429 for up to 15 minutes where one

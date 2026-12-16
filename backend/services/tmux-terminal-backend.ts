@@ -28,6 +28,7 @@ import {
 } from "../tmux-format";
 import { runBoundedCommand, type BoundedCommandResult } from "./bounded-command";
 import { decodeLogBytes, logTextEndOffset } from "./terminal-output-decoder";
+import { PIPE_LOG_READ_CAP_BYTES } from "./pipe-log-drain";
 import {
   parseTmuxScrollState,
   TMUX_SCROLL_STATE_FORMAT,
@@ -54,11 +55,24 @@ export type TmuxSessionInfo = {
 export type TmuxPipeDelta = {
   chunk: string;
   offset: number;
-  /** True when the reader jumped over output it did not read (limits S11b:
-   *  a brokered log's freed part), so the chunk does not continue the
-   *  previous one: a caller drops any partial escape it carried. */
+  /** True when the reader jumped over output it did not read (a log's
+   *  freed part, or a reader further behind than the part kept), so the
+   *  chunk does not continue the previous one: a caller drops any partial
+   *  escape it carried. */
   skipped?: boolean;
+  /** True when the log holds more than this read took (a read takes at most
+   *  PIPE_LOG_READ_CAP_BYTES): the caller reads again at once. */
+  more?: boolean;
 };
+
+/**
+ * How far behind the end of its log a shared-server reader may be before it
+ * jumps to the newest part, by default: half the default pipe log ceiling
+ * (DECKTERM_PIPE_LOG_MAX_MB, 16), the part the trimmer keeps for an offset
+ * held across a detach (services/pipe-log-trim.ts). The server passes the
+ * half of the ceiling it runs with.
+ */
+export const DEFAULT_PIPE_LOG_KEEP_BYTES = 8 * 1024 * 1024;
 
 export type TmuxSessionLiveness = "alive" | "missing" | "unknown";
 
@@ -285,6 +299,15 @@ export type TmuxTerminalBackendOptions = {
   // Hard deadline for each other bounded tmux call (session info, capture,
   // listing, attach preparation). Default TMUX_QUERY_TIMEOUT_MS.
   queryTimeoutMs?: number;
+  // How far behind the end of a pipe log a reader may be before readPipeDelta
+  // moves it to the newest part (never less than one read cap). Default
+  // DEFAULT_PIPE_LOG_KEEP_BYTES.
+  pipeLogKeepBytes?: number;
+  // Where the pipe log trimmer has freed a log up to (a punched hole, read as
+  // zeros), or 0, for the log as it is now (its size): a record larger than
+  // the size is of an earlier log on the same path and counts as 0.
+  // readPipeDelta never reads below it. Default: nothing freed.
+  pipeLogFreedTo?: (pipePath: string, size: number) => number;
 };
 
 // A tmux scroll call (display-message, copy-mode, send -X) answers in
@@ -369,6 +392,8 @@ export class TmuxTerminalBackend implements TerminalBackend {
   private readonly configFile: string | undefined;
   private readonly scrollCommandTimeoutMs: number;
   private readonly queryTimeoutMs: number;
+  readonly pipeLogKeepBytes: number;
+  private readonly pipeLogFreedTo: (pipePath: string, size: number) => number;
   private socketDirectoryReady: Promise<void> | null = null;
   // Asked once per process: whether env can change folder, and whether
   // /bin/sh is there (buildPaneStartCommand).
@@ -408,6 +433,11 @@ export class TmuxTerminalBackend implements TerminalBackend {
     this.scrollCommandTimeoutMs =
       options.scrollCommandTimeoutMs ?? SCROLL_TMUX_TIMEOUT_MS;
     this.queryTimeoutMs = options.queryTimeoutMs ?? TMUX_QUERY_TIMEOUT_MS;
+    this.pipeLogKeepBytes = Math.max(
+      PIPE_LOG_READ_CAP_BYTES,
+      options.pipeLogKeepBytes ?? DEFAULT_PIPE_LOG_KEEP_BYTES,
+    );
+    this.pipeLogFreedTo = options.pipeLogFreedTo ?? (() => 0);
   }
 
   /**
@@ -1154,21 +1184,63 @@ export class TmuxTerminalBackend implements TerminalBackend {
     if (!pipePath) return { chunk: "", offset: currentOffset };
 
     try {
-      const fileStat = await stat(pipePath);
+      const { size } = await stat(pipePath);
       let offset = currentOffset;
-      if (fileStat.size < offset) {
+      // A log shorter than the offset is another log on the same path (made
+      // again, or emptied by hand): it is read from its start, and that read
+      // does not continue the last one, so it says skipped and the carries
+      // start again, even when the new log is still empty.
+      let restarted = false;
+      if (size < offset) {
         offset = 0;
+        restarted = true;
       }
-      if (fileStat.size === offset) {
-        return { chunk: "", offset };
+      if (size === offset) {
+        return restarted ? { chunk: "", offset, skipped: true } : { chunk: "", offset };
       }
 
-      // tmux appends output in the pieces it read it in, so the log can end
-      // inside a character: the read stops before it, and the next read
-      // takes it whole.
-      const bytes = await Bun.file(pipePath).slice(offset, fileStat.size).bytes();
-      const { text, consumed } = decodeLogBytes(bytes);
-      return { chunk: text, offset: offset + consumed };
+      // docs/plans/2026-12-16-shared-reader-cap.md. A reader further behind
+      // than the keep distance (half the pipe log ceiling) moves to the newest
+      // read cap of the log. Only a flood puts a live reader that far behind
+      // (the pump reads every 2 s and the caller reads again at once while
+      // there is more), and an offset held across a detach that far back is
+      // one the trimmer does not protect either: it may lie in a freed range,
+      // and without trimming (a file system that cannot punch holes) its lag
+      // has no bound. What is skipped was output of that flood or that
+      // absence; the delta says so (skipped).
+      let skipped = restarted;
+      if (size - offset > this.pipeLogKeepBytes) {
+        offset = size - PIPE_LOG_READ_CAP_BYTES;
+        skipped = true;
+      }
+      // Never read a range the trimmer freed: it reads as zeros, which would
+      // be decoded as that many NUL characters. No reader the trimmer counts
+      // is ever below it; this catches one it did not count. A record past the
+      // size is of an earlier log on this path (pipeLogFreedTo gives 0).
+      const freedTo = this.pipeLogFreedTo(pipePath, size);
+      if (freedTo <= size && offset < freedTo) {
+        offset = freedTo;
+        skipped = true;
+        if (offset === size) return { chunk: "", offset, skipped };
+      }
+
+      // At most one read cap into memory; the caller reads again at once
+      // when there is more (more). tmux appends output in the pieces it read
+      // it in, and the cap falls anywhere, so a read can end inside a
+      // character: the read stops before it, and the next read takes it
+      // whole. After a jump the read does not begin with the end of a
+      // character it skipped (fromArbitraryOffset).
+      const end = Math.min(size, offset + PIPE_LOG_READ_CAP_BYTES);
+      const bytes = await Bun.file(pipePath).slice(offset, end).bytes();
+      // A restart at 0 begins at the new log's first byte, not inside a
+      // character: only a jump needs fromArbitraryOffset.
+      const { text, consumed } = decodeLogBytes(bytes, {
+        fromArbitraryOffset: skipped && offset > 0,
+      });
+      const delta: TmuxPipeDelta = { chunk: text, offset: offset + consumed };
+      if (skipped) delta.skipped = true;
+      if (end < size) delta.more = true;
+      return delta;
     } catch {
       return { chunk: "", offset: currentOffset };
     }

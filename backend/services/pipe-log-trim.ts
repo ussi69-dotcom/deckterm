@@ -43,6 +43,16 @@ import { lstat } from "node:fs/promises";
 /** Freed ranges end on a whole block (the file system's usual 4 KiB). */
 export const PIPE_LOG_BLOCK_BYTES = 4096;
 
+/**
+ * The newest part of a log the trimmer keeps for an offset held across a
+ * detach and for a log nobody reads: half the ceiling. A reader further
+ * behind than this jumps to the newest part of the log (readPipeDelta's keep
+ * distance), so the two rules agree on what counts as still readable.
+ */
+export function pipeLogKeepBytes(ceilingBytes: number): number {
+  return Math.floor(ceilingBytes / 2);
+}
+
 /** fallocate answers in milliseconds; past this it is killed. */
 const PUNCH_TIMEOUT_MS = 5_000;
 
@@ -67,7 +77,7 @@ export function pipeLogTrimEnd({
   ceilingBytes: number;
 }): number | null {
   if (allocatedBytes <= ceilingBytes) return null;
-  const floor = size - Math.floor(ceilingBytes / 2);
+  const floor = size - pipeLogKeepBytes(ceilingBytes);
   const counted = [...readerOffsets, ...heldOffsets.map((offset) => Math.max(offset, floor))];
   const keepFrom = counted.length > 0 ? Math.min(...counted) : floor;
   const end =
@@ -168,6 +178,10 @@ export function createPipeLogTrimmer({
       return { path, outcome: "unchanged" };
     }
     if (!info.isFile()) return { path, outcome: "unchanged" };
+    // A record past the size is of an earlier log on this path (removed and
+    // made again, or emptied): forgotten, or the new log would not be freed
+    // until it outgrew the old record.
+    if ((freedTo.get(path) ?? 0) > info.size) freedTo.delete(path);
     // A log under its ceiling needs no reader count at all.
     if (info.blocks * 512 <= ceilingBytes) return { path, outcome: "unchanged" };
     // From here to the start of fallocate there is no await: a reader that
@@ -199,6 +213,21 @@ export function createPipeLogTrimmer({
   }
 
   return {
+    /**
+     * Where this trimmer last freed the log up to (0 when never): the bytes
+     * below read as zeros. Set once the punch has worked.
+     */
+    freedEnd(path: string, size?: number): number {
+      const end = freedTo.get(path) ?? 0;
+      // Freed past the log's size: the record is of an earlier log on this
+      // path (removed and made again, or emptied). Forget it, so it never
+      // applies to the new log once that grows past it.
+      if (size !== undefined && end > size) {
+        freedTo.delete(path);
+        return 0;
+      }
+      return end;
+    },
     /** Frees what every reader has read, for each log over its ceiling. */
     async run(paths: readonly string[]): Promise<PipeLogTrimOutcome[]> {
       const seen = new Set(paths);

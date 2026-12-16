@@ -1,0 +1,182 @@
+# Slow answers and Bun's idle rule (16 December 2026)
+
+Branch `fix/slow-answers-idle-rule`, made from `dev` at c3b5a1f (1.0.0-rc.8). Code:
+`backend/services/slow-answers.ts` (the list of routes and their numbers, with the arithmetic) and
+one `allowSlowAnswer(c, "<route>")` call per listed route in `backend/server.ts` and
+`backend/services/oidc-routes.ts`.
+
+## The problem in one paragraph
+
+Bun.serve closes a connection that sends and receives nothing for `idleTimeout` seconds: 10 by
+default, at most 255, 0 switches the rule off. DeckTerm's server sets no `idleTimeout`. A request
+whose handler needs longer than that before its first byte therefore gets no answer at all, while
+the work goes on in the server; and an upload whose body pauses that long (a phone that changes
+cells) is dropped before DeckTerm's own upload rule (30 s without a byte, then 408 "Upload timed
+out") can answer.
+
+## What was measured (Bun 1.3.5, 16 December 2026)
+
+Small probe servers on loopback ports, plus a private DeckTerm instance on port 4297 built from this
+branch (`TMUX_BACKEND=0`, legacy no-bootstrap, its own home and state folder).
+
+| Case | Result |
+|---|---|
+| GET, handler waits 14 s | connection closed after 12.0 s, no answer (curl exit 52) |
+| POST with no body, or with `Content-Length: 0`, handler waits 14 s | closed after 12.1 s, no answer |
+| DELETE with no body, handler waits 14 s | closed after 12.1 s, no answer |
+| POST with a JSON body that has fully arrived, handler waits 14 s or 40 s | 200 after 14 s and after 40 s: **not cut** |
+| the same, with `server.timeout(req, 12)`, handler waits 30 s | 200 after 30 s: server.timeout does not re-arm the rule for such a request |
+| GET with `server.timeout(req, 0)` or `(req, 30)`, handler waits 14 s | 200 |
+| body paused 15 s in the middle | closed after 12.0 s, no answer |
+| body paused 15 s, with `server.timeout(req, 35)` | 200 at 15 s |
+| two requests on one kept-alive connection: the first with `server.timeout(req, 35)`, the second (no limit of its own) waits 14 s | the second is cut at 12 s like any other: the longer limit does not carry over |
+| `idleTimeout: 1`, handler waits 2.5 s, 4 s and 6 s | 2.5 s answered; 4 s and 6 s cut between 2 and 6 s: Bun's timer ticks about every 4 s |
+| `development: false` (DeckTerm's setting) | Bun prints **nothing** when it cuts a request; only `development: true` prints "[Bun.serve]: request timed out after 10 seconds" |
+
+On the private DeckTerm instance, before and after the change (`/api/files/upload`, a 200 KB
+multipart body: half of it, a pause, the rest; sent over a raw socket by a small script):
+
+| Pause in the body | Before (c3b5a1f) | After (40de739) |
+|---|---|---|
+| 5 s | 200 | 200 |
+| 15 s | connection closed at 12.0 s, no answer | 200 at 15.0 s |
+| 40 s | connection closed at 12.0 s, no answer | 408 `{"error":"Upload timed out"}` at 30.0 s, DeckTerm's own answer |
+
+The server printed nothing about the cuts (see the last row of the table above).
+
+`POST /api/git/fetch` in a repository whose `origin` is an http address that accepts the
+connection and never answers: **no answer after 120 s before the change, and none after 60 s
+after it** (curl gave up). The connection was not cut (a body that has fully arrived) and the
+route never answered, although it runs git with a 30 s timeout: runGit sends git SIGTERM after
+30 s and then waits for git's output pipes to close, and `git-remote-http`, git's helper
+process, survives and keeps the stderr pipe open. Both helper processes were still running
+afterwards and had to be killed by hand. That wait has no real upper bound.
+
+## Facts of the brief that are not quite so
+
+- "Every request whose handler needs more than about 10 s is lost": only requests **without a
+  body** (GET, DELETE, a POST with an empty body) and bodies that **pause** while arriving. A
+  request whose body has fully arrived is not cut while its handler waits (measured up to 120 s),
+  so the git network actions, terminal creation, the task routes, the Setup wizard's apply and
+  remediate and the Users panel's suspend and reactivate (the page sends `{}`) are not affected.
+- "Neither journal shows that Bun line, so nobody has met it yet": DeckTerm runs Bun.serve with
+  `development: false`, and then Bun prints nothing when it cuts a request. The journals cannot
+  tell whether anyone met it.
+- Network git "through a company proxy" under per-user isolation: under isolation the three network
+  git routes are refused at once (403, the root helper's git profile has no network); they run only
+  without isolation.
+- The task runner's 60 and 120 s: a check run answers 202 as soon as it is claimed when the client
+  sends `Prefer: respond-async` (the page does); without it the request waits for every check
+  (each up to 120 s), but that request has a body and is not cut. The worktree add (60 s) and
+  remove (60 s) are inside `POST /api/tasks` and `DELETE /api/tasks/:id`; tasks are refused under
+  isolation.
+- Push sends are never awaited by a request (fire and forget); the audit export streams its answer.
+
+## The table: what each route can wait for before its first byte
+
+`S` = `backend/server.ts` at 40de739. "Cut today" = would Bun's 10 s rule cut it (no body, or a
+pausing body)? "Limit" = the per-request limit this change sets.
+
+| Route | What it waits for | Own bound | Cut today? | Limit |
+|---|---|---|---|---|
+| POST /api/files/upload (S:16576), POST /api/clipboard/image (S:18917) | the body, read in the upload middleware (S:11101) before the route runs | 30 s without a byte, 6 or 15 min in all (transfers.ts) | yes, a pause of 10 s | 35 s |
+| GET /api/onboarding/doctor (S:12827) | 2 systemctl calls (3 s each), health checks (2 s, parallel), scripts/doctor.sh (15 s), tmux version (3 s), a spawnSync per person | 26 s; spawnSync none | yes | 31 s |
+| GET /auth/callback (oidc-routes.ts:943) | discovery, token exchange, key set, one after another | 8 s each (OIDC_REQUEST_TIMEOUT_MS) = 24 s | yes | 29 s |
+| GET /auth/login, POST /api/auth/logout | discovery (cached 1 h) | 8 s | no (under 10 s) | none |
+| GET /api/git/status (S:17782) | 3 git calls | 10 s each = 30 s | yes | 35 s |
+| GET /api/git/diff (S:17911) | up to 5 git calls | 50 s | yes | 55 s |
+| GET /api/git/log (S:18371) | 1, or 3 with a path | 30 s | yes | 35 s |
+| GET /api/git/branches, show, commit-files, stash (S:18313, 18842, 18454, 18593) | 1 git call | 10 s | at the edge | 15 s |
+| POST /api/git/push, pull, fetch (S:18826) | 1 git call | 30 s, **not real** (helper keeps the pipe; measured: no answer after 120 s) | no (body) | none; open |
+| other git writes (stage, unstage, discard, commit, checkout, branch, stash) | 1 to 5 git calls | 10 to 50 s | no (body) | none |
+| GET /api/files/content (S:16051) | under isolation a stat and a read through the root helper | 30 s each = 60 s | yes | 65 s |
+| GET /api/files/download (S:15995) | under isolation one read (whole body); without, streamed | 30 s | yes | 35 s |
+| GET /api/browse (S:15540) | under isolation one list | 30 s | yes | 35 s |
+| POST /api/files/search (S:15659) | grep or the root helper | 5 s (SEARCH_TIMEOUT_MS) | no (body; and under 10 s) | none |
+| GET /api/files/tree (S:15916) | git ls-files or a walk, then a realpath of each result | 3 s + 3 s; the realpath pass none | yes if the realpaths are slow | none; open |
+| DELETE /api/terminals/:id (S:15305) | under isolation one kill-session through the root helper | 15 s | yes | 20 s |
+| POST /api/terminals (S:14449), task start and judge | under isolation new-session, list, hide status, 2 resizes, pipe capture through the root helper | about 15 s each, about 95 s in all | no (body) | none |
+| DELETE /api/os-mappings/:userId (S:12505) | wait for creates (10 s), sweep, server stop, second pass (10 s each), uid check (5 s), one kill per terminal (10 s each); the account's lock | 45 s + 10 s per terminal; the lock none | yes (no body) | 150 s (10 terminals) |
+| POST /api/os-mappings/:userId/suspend, reactivate (S:12396), PATCH /api/users/:id | session sweep (10 s + 10 s per terminal), getent/id | as above; spawnSync none | no (the page sends `{}`) | none |
+| POST /api/os-mappings | getent/id (spawnSync, blocks the whole server), the uid lock | none | no (body) | none |
+| POST /api/onboarding/apply, remediate (S:12997, 13031) | settings queue, tmux facts (2 x 2 s), then the doctor (26 s) | about 30 s; the queue none | no (body) | none |
+| POST /api/tasks (S:13096) | rev-parse, worktree add, ln | 10 + 60 + 10 = 80 s | no (body) | none |
+| DELETE /api/tasks/:id (S:13909) | worktree remove | 60 s | yes | none; refused under isolation, see open items |
+| POST /api/tasks/:id/run-checks (S:13727) | every check | 120 s each, no total | no (body); 202 at once for the page | none; open |
+| GET /api/operators (S:15014) | tmux probes, `ps`, pane captures | about 8 s; `ps` none | at the edge | none |
+| GET /api/audit/export (S:11400) | streamed | first byte early | no | none |
+| Push sends | never inside a request | 10 s per send | no | none |
+
+The upload middleware runs **before** the route's own permission checks: `S:11101` reads the body
+(and now sets the 35 s) after the sign-in gates (Cloudflare Access, the company sign-in gate, the
+browser boundary) and after the transfer budget, while the folder's grant
+(`resolveExecFsContext`, `resolveScopedFsPath` in the upload route) and the clipboard writer check
+(`requireClipboardWriter` / `resolveClipboardHomeTarget`) run only when the route starts, after the
+body is in memory. So a signed-in person without that permission can keep one of their two upload
+slots silent until DeckTerm's own 408 after 30 s, instead of about 12 s (the 35 s are only Bun's
+limit behind that answer). Before this change the same person could already hold
+the slot for the route's whole total (15 minutes) with a body that trickles. Moving the body read
+behind the route's checks is a larger change (both routes, the transfer budget and the error
+answers); it is the next step if that difference matters.
+
+## The rule
+
+- `allowSlowAnswer(c, "<METHOD> <path>")` calls `server.timeout(c.req.raw, seconds)` with the
+  route's number from `SLOW_ANSWER_SECONDS`. `c.env` is the Bun server (server.ts passes it to
+  `app.fetch`); without one (tests that call `app.fetch` directly) nothing happens.
+- Each number is the route's own worst case (the timeouts of the calls it makes one after another)
+  plus 5 s. It covers those timeouts on the assumption that each call ends when its timeout fires
+  and that the work around them takes less than the 5 s margin; it does not cover a wait with no
+  timeout of its own (a lock, a child process that keeps its output pipe open after it is told to
+  stop) or more work than the arithmetic counts (the unlink entry counts the default terminal cap
+  of 10). Such a request can still be cut by Bun, as before. The uploads get the body's idle rule
+  (30 s) plus 5 s, so DeckTerm's 408 comes first.
+- The call sits after the checks that can refuse the request (sign-in, permission, input checks,
+  the transfer slot of a download), right before its first slow call; a refused request keeps
+  10 s. Two exceptions: the uploads (described above), and `GET /auth/callback`, where what is
+  proven at that point is the sign-in flow's own state (this browser's single-use login
+  transaction), not a signed-in person: the person is known only after the three calls to the
+  identity provider that the limit is for. The doctor has no permission check of its own: every
+  caller past the sign-in gates gets its (role-shaped) answer.
+- Every other request keeps Bun's 10 s. No global `idleTimeout`, and the rule is never switched
+  off: an idle connection costs a socket, and DeckTerm can listen on more than loopback. The
+  WebSocket upgrade, its own idle rule and the trial-start server are untouched.
+- Only routes that Bun cuts today are listed. A request with a body is not cut while its handler
+  waits, and `server.timeout` does not change that, so listing those routes would do nothing.
+- Side effect, measured: a connection that got a longer limit stays open for up to that limit after
+  its answer when the client keeps it alive and sends nothing more; the next request on it is back
+  on 10 s.
+
+## Tests
+
+- `backend/services/slow-answers.test.ts` (new, in `test:unit`): which route gets which number;
+  a route not listed gets none; every number is over 10 and at most 255; the upload limit is a
+  little over the body's idle rule; `allowSlowAnswer` calls the server and does nothing without
+  one; the timeouts copied from other modules still equal their sources (the sign-in routes import
+  this module and must not reach oidc-client.ts, so it cannot import them).
+- `backend/git-actions.test.ts` (already a separate chained invocation): with a stand-in server
+  passed to `app.fetch`, `GET /api/git/status` asks for 35 s after its checks; the same request
+  for `/etc` is refused (403) and asks for nothing; `POST /api/git/fetch` (not listed) asks for
+  nothing.
+- No test with a real server and `idleTimeout: 1`: Bun's timer ticks about every 4 s, so a cut
+  falls anywhere between 2 and 6 s (measured) and a reliable test would need 6 to 8 s per case.
+  The proof with a real server is the private instance run above.
+
+## What stays open
+
+1. Network git has no real bound: after its 30 s timeout git gets SIGTERM, but its helper process
+   keeps the output pipe open and the request never answers (measured: none after 120 s; the helper
+   still ran). The same pattern (SIGTERM, then wait for the pipes) is in `defaultRunCommand` of the
+   task runner, the doctor script and brokerExec without output limits. Not changed in this slice.
+2. Waits with no bound of their own: the account's uid lock (a second account action waits for the
+   first), `spawnSync` getent/id (blocks the whole server), the settings write queue, `ps` for the
+   operators list, the realpath pass of the files tree.
+3. Waits that can exceed Bun's maximum of 255 s cannot be cured with a per-request limit: a check
+   run without `Prefer: respond-async` (n checks x 120 s), and unlinking an account with more
+   terminals than about 20. Neither is cut today except the unlink (no body), which now gets 150 s.
+4. `DELETE /api/tasks/:id` (worktree remove, 60 s) has no body and can be cut; it is not listed
+   because tasks run only without isolation and a local worktree remove is fast. Add
+   `"DELETE /api/tasks/:id": 65` if that turns out wrong.
+5. The upload routes' permission checks run after the body is read (see above).
+6. If a later Bun starts cutting requests whose body has arrived, the routes marked "no (body)"
+   need numbers too; the numbers in the table are their bounds.

@@ -28,6 +28,7 @@ import {
   streamLegacyDownload,
   downloadHeaders,
 } from "./services/transfers";
+import { allowSlowAnswer } from "./services/slow-answers";
 import { acquireStateOwnership } from "./services/state-ownership";
 import {
   closedReplaceUndos,
@@ -59,7 +60,12 @@ import {
   effectivePerPersonTerminalCap,
   numberSettingOrDefault,
 } from "./settings-check";
-import { createPipeLogTrimmer } from "./services/pipe-log-trim";
+import { createPipeLogTrimmer, pipeLogKeepBytes } from "./services/pipe-log-trim";
+import {
+  PIPE_LOG_READ_CAP_BYTES,
+  drainPipeLog,
+  pipeLogReadsPerDrain,
+} from "./services/pipe-log-drain";
 import {
   OUTPUT_OVERFLOW_CLOSE_CODE,
   sendTerminalOutput,
@@ -342,6 +348,7 @@ import {
 } from "./services/terminal-env";
 import {
   TmuxTerminalBackend,
+  type TmuxPipeDelta,
   type TmuxSessionLiveness,
   TmuxNoAnswerError,
 } from "./services/tmux-terminal-backend";
@@ -742,7 +749,7 @@ type Terminal = {
   needsYouCard?: NeedsYouCard | null;
   // One answer at a time per terminal, none twice for the same question.
   needsYouAnswer?: NeedsYouAnswerState;
-  tmuxPipeRead?: Promise<string>;
+  tmuxPipeRead?: Promise<void>;
   shellIntegrationCarry: string;
   lastTmuxCapture: string;
   tmuxPipePath: string | null;
@@ -970,6 +977,21 @@ const TMUX_PIPE_DIR = join(dirname(TMUX_SOCKET_PATH), "pipes");
 // checkout still works with no unit installed.
 const TMUX_REQUIRE_EXTERNAL_SERVER =
   process.env.TMUX_REQUIRE_EXTERNAL_SERVER === "1";
+// Limits S11: each pipe log is kept near this on disk (pipeLogTrimmer below).
+const PIPE_LOG_CEILING_BYTES =
+  envNumber("DECKTERM_PIPE_LOG_MAX_MB") * 1024 * 1024;
+// docs/plans/2026-12-16-shared-reader-cap.md: a reader further behind than
+// the part the trimmer keeps for a held offset (half the ceiling) jumps to the
+// newest part of its log, and one read call reads up to that far, one cap at
+// a time.
+const PIPE_LOG_KEEP_BYTES = Math.max(
+  PIPE_LOG_READ_CAP_BYTES,
+  pipeLogKeepBytes(PIPE_LOG_CEILING_BYTES),
+);
+const PIPE_LOG_READS_PER_DRAIN = pipeLogReadsPerDrain(
+  PIPE_LOG_KEEP_BYTES,
+  PIPE_LOG_READ_CAP_BYTES,
+);
 const terminalBackend: TerminalBackend = TMUX_BACKEND
   ? new TmuxTerminalBackend({
       namespace: TMUX_SESSION_NAMESPACE,
@@ -978,6 +1000,9 @@ const terminalBackend: TerminalBackend = TMUX_BACKEND
       shellCommandResolver: resolveShellCommand,
       env: process.env,
       requireExternalServer: TMUX_REQUIRE_EXTERNAL_SERVER,
+      pipeLogKeepBytes: PIPE_LOG_KEEP_BYTES,
+      // Asked at each read, after the module has set up the trimmer.
+      pipeLogFreedTo: (pipePath, size) => pipeLogTrimmer.freedEnd(pipePath, size),
     })
   : new RawTerminalBackend({
       shellCommandResolver: resolveShellCommand,
@@ -9270,41 +9295,56 @@ async function captureTmuxPane(
   return tmuxTerminalBackend ? tmuxTerminalBackend.capture(sessionName) : "";
 }
 
-async function readTmuxPipeDelta(term: Terminal): Promise<string> {
-  if (!term.tmuxPipePath) return "";
+// Reads a tmux terminal's new pipe output and processes it as pipe output
+// (markers, notifications, titles, status reports; never shown). A read takes
+// at most one cap (1 MiB); while the log holds more, the next read follows at
+// once, after the event loop had a turn, up to PIPE_LOG_READS_PER_DRAIN reads
+// (services/pipe-log-drain.ts), so a burst's last marker is not left for
+// later pumps and only one piece is held at a time. After each read, the
+// handle check, the offset move, the reset on a skip and the processing are
+// one synchronous step: a handle replaced while a read was out takes nothing,
+// and the handle that re-attaches resumes from this handle's offset.
+async function drainTmuxPipe(term: Terminal): Promise<void> {
+  if (!term.tmuxPipePath) return;
   // Single reader per terminal: the attention pump and /api/terminals polls
   // both drain the pipe; two concurrent reads from the same offset would
   // process the same bytes twice. The waiting caller gets nothing new.
   if (term.tmuxPipeRead) {
-    await term.tmuxPipeRead.catch(() => "");
-    return "";
+    await term.tmuxPipeRead.catch(() => {});
+    return;
   }
-  const read = readTmuxPipeDeltaOnce(term);
+  // Brokered terminals read their fd-safe spool via the per-uid backend; legacy
+  // uses the shared tmux backend.
+  const backend =
+    (term.backend as BrokeredTmuxBackend | undefined) ?? tmuxTerminalBackend;
+  if (!backend) return;
+  const pipePath = term.tmuxPipePath;
+  const read = drainPipeLog<TmuxPipeDelta>({
+    readDelta: () => backend.readPipeDelta(pipePath, term.tmuxPipeOffset),
+    isCurrent: () => terminals.get(term.id) === term,
+    advance: (delta) => advanceTmuxPipe(term, delta),
+    process: (chunk) =>
+      processShellIntegrationChunk(term, chunk, {
+        emitOutput: false,
+        source: "pipe",
+      }),
+    maxReads: PIPE_LOG_READS_PER_DRAIN,
+  });
   term.tmuxPipeRead = read;
   try {
-    return await read;
+    await read;
   } finally {
     if (term.tmuxPipeRead === read) term.tmuxPipeRead = undefined;
   }
 }
 
-async function readTmuxPipeDeltaOnce(term: Terminal): Promise<string> {
-  if (!term.tmuxPipePath) return "";
-  // Brokered terminals read their fd-safe spool via the per-uid backend; legacy
-  // uses the shared tmux backend.
-  const backend =
-    (term.backend as BrokeredTmuxBackend | undefined) ?? tmuxTerminalBackend;
-  if (!backend) return "";
-  const delta = await backend.readPipeDelta(
-    term.tmuxPipePath,
-    term.tmuxPipeOffset,
-  );
-  // Detached while reading: leave the bytes (and the offset) for the handle
-  // that re-attaches, which resumes from this handle's offset.
-  if (terminals.get(term.id) !== term) return "";
+/** Moves the handle's pipe offset past a read it is about to process. */
+function advanceTmuxPipe(term: Terminal, delta: TmuxPipeDelta): void {
   term.tmuxPipeOffset = delta.offset;
-  // Limits S11b: the read jumped over output it did not read (a brokered
-  // log's freed part), so this chunk does not continue the last one. Every
+  // Limits S11b and the shared reader's cap: the read jumped over output it
+  // did not read (a brokered log's freed part, a reader further behind than
+  // the part kept, or a log that became shorter), so this chunk does not
+  // continue the last one. Every
   // partial escape carried from the pipe is dropped, so none is completed by
   // unrelated bytes: the shell-marker carry, the notification parser's carry
   // and pending kitty notification, the window-title carry and the OSC 7501
@@ -9316,7 +9356,6 @@ async function readTmuxPipeDeltaOnce(term: Terminal): Promise<string> {
     term.oscTitleParse = createOscTitleParseState();
     term.programStatusParse = createProgramStatusParseState();
   }
-  return delta.chunk;
 }
 
 async function syncTmuxSessionSize(
@@ -9715,16 +9754,11 @@ let tmuxPipePumpRunning = false;
 
 // Speed R3: the log of a tmux terminal that printed is read shortly after
 // the output, as the page's output-driven poll used to make the server do.
-// The single-reader rule of readTmuxPipeDelta applies, as for the pump.
+// The single-reader rule of drainTmuxPipe applies, as for the pump.
 const outputPipeReads = createOutputPipeReadScheduler<Terminal>({
   read: async (term) => {
     if (shutdownInProgress || terminals.get(term.id) !== term) return;
-    const delta = await readTmuxPipeDelta(term);
-    if (!delta || terminals.get(term.id) !== term) return;
-    processShellIntegrationChunk(term, delta, {
-      emitOutput: false,
-      source: "pipe",
-    });
+    await drainTmuxPipe(term);
   },
 });
 
@@ -9737,13 +9771,8 @@ async function pumpTmuxPipeOutput(): Promise<void> {
         (term) => term.sessionName && term.tmuxPipePath,
       ),
       {
-        readDelta: (term) => readTmuxPipeDelta(term),
+        drain: (term) => drainTmuxPipe(term),
         isCurrent: (term) => terminals.get(term.id) === term,
-        processDelta: (term, delta) =>
-          processShellIntegrationChunk(term, delta, {
-            emitOutput: false,
-            source: "pipe",
-          }),
         // Never awaited: a slow or wedged capture must not hold up the pipe
         // processing of the other terminals (or this flag).
         scheduleScreen: scheduleAgentScreenStatus,
@@ -9762,7 +9791,7 @@ async function pumpTmuxPipeOutput(): Promise<void> {
 // and the offsets kept across a detach (tmuxPipeResume, held); both are in
 // this process only, and a restart starts every reader at the end of its log.
 const pipeLogTrimmer = createPipeLogTrimmer({
-  ceilingBytes: envNumber("DECKTERM_PIPE_LOG_MAX_MB") * 1024 * 1024,
+  ceilingBytes: PIPE_LOG_CEILING_BYTES,
   // Asked right before each punch, so it walks the maps as they are then.
   readersOf: (path) => {
     const live: number[] = [];
@@ -10113,13 +10142,7 @@ async function syncTmuxRuntimeState(
     : undefined;
   if (term.exec && !ownBackend) return;
 
-  const pipeDelta = await readTmuxPipeDelta(term);
-  if (pipeDelta) {
-    processShellIntegrationChunk(term, pipeDelta, {
-      emitOutput: false,
-      source: "pipe",
-    });
-  }
+  await drainTmuxPipe(term);
 
   // Brokered (round 2): every question is a sudo run of the root helper, so
   // the pane is asked at the pace of brokered-sync-pace. The output count is
@@ -11106,17 +11129,31 @@ export function createWebApp(
         ? {
             limit: UPLOAD_MAX_BYTES + MULTIPART_OVERHEAD_BYTES,
             totalMs: FILE_UPLOAD_TOTAL_TIMEOUT_MS,
+            route: "POST /api/files/upload" as const,
           }
         : c.req.path === "/api/clipboard/image"
           ? {
               limit: CLIPBOARD_IMAGE_MAX_SIZE + MULTIPART_OVERHEAD_BYTES,
               totalMs: IMAGE_UPLOAD_TOTAL_TIMEOUT_MS,
+              route: "POST /api/clipboard/image" as const,
             }
           : null;
     if (rule === null || c.req.method !== "POST") return next();
     let release: (() => void) | undefined;
     try {
       release = transferBudget.acquire(getCurrentUser(c).ownerId);
+      // A body may pause for up to the upload idle rule (30 s) and then gets
+      // DeckTerm's own 408; Bun's idle rule (10 s) would drop the connection
+      // first without this (services/slow-answers.ts). It is set here, before
+      // the body is read, so after the sign-in gates above (Cloudflare Access,
+      // company sign-in, the browser boundary) and the transfer budget, but
+      // BEFORE the route's own permission checks (the folder's grant, the
+      // clipboard writer), which run only after this middleware has read the
+      // body. A signed-in person without that permission can therefore keep
+      // one of their two upload slots silent until DeckTerm's own 408 after
+      // 30 s, instead of about 12 s (35 s is only Bun's limit behind it); a
+      // slow but steady body could already hold it for the route's total.
+      allowSlowAnswer(c, rule.route);
       c.req.raw = await boundedRequest(c.req.raw, rule.limit, {
         totalMs: rule.totalMs,
       });
@@ -12494,6 +12531,9 @@ export function createWebApp(
       targetId: userId,
     });
     if (!gate.ok) return c.json(gate.body, gate.status as never);
+    // Stopping the person's sessions takes several root helper calls
+    // (services/slow-answers.ts).
+    allowSlowAnswer(c, "DELETE /api/os-mappings/:userId");
     const state = await getFoundationState();
     // Hardening H1-4 (B3): the whole delete runs under the lock of the
     // mapping's uid. Once it holds the lock it reads the mapping again: a
@@ -12808,6 +12848,10 @@ export function createWebApp(
   });
 
   app.get("/api/onboarding/doctor", async (c) => {
+    // The checks run child processes one after another (services/
+    // slow-answers.ts). This route has no permission check of its own: every
+    // caller that passed the sign-in gates gets its answer, shaped by role.
+    allowSlowAnswer(c, "GET /api/onboarding/doctor");
     const cfVisitor = c.req.header("cf-visitor") || "";
     const cfVisitorScheme =
       cfVisitor.match(/"scheme"\s*:\s*"([^"]+)"/)?.[1] || "";
@@ -15306,6 +15350,9 @@ export function createWebApp(
     if (!access.ok) {
       return c.json(foundationGateJson(access), access.status);
     }
+    // Under per-user isolation the kill goes through the root helper
+    // (services/slow-answers.ts).
+    allowSlowAnswer(c, "DELETE /api/terminals/:id");
 
     const state = await getFoundationState();
     // Admin see-and-end, slice 4: when someone else ends the session, the
@@ -15546,6 +15593,9 @@ export function createWebApp(
       scoped = fb;
       fellBack = requestedPath !== fallbackPath;
     }
+    // Under per-user isolation the list is a root helper call
+    // (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/browse");
 
     const readDirectory = async (
       root: string,
@@ -15977,6 +16027,10 @@ export function createWebApp(
     let release: (() => void) | undefined;
     try {
       release = transferBudget.acquire(getCurrentUser(c).ownerId);
+      // Only once the transfer slot is held (a full budget answers 429):
+      // under per-user isolation the file is read whole through the root
+      // helper before the first byte (services/slow-answers.ts).
+      allowSlowAnswer(c, "GET /api/files/download");
       if (execCtx.ctx.kind === "legacy") {
         const response = await streamLegacyDownload(
           scoped.root,
@@ -16030,6 +16084,9 @@ export function createWebApp(
     const scoped = await resolveScopedFsPath(c, execCtx.ctx, requestedPath);
     if (!scoped.ok)
       return c.json(scoped.body, { status: scoped.status as any });
+    // Under per-user isolation the stat and the read are two root helper
+    // calls (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/files/content");
     const fx = getFsExecutor(execCtx.ctx);
 
     try {
@@ -17752,6 +17809,8 @@ export function createWebApp(
     if (!g.ok) {
       return c.json(g.body, { status: g.status as any });
     }
+    // Its git calls may outlast Bun's 10 s idle rule (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/git/status");
 
     try {
       // LC_ALL=C keeps git's stderr in English so the non-repository probe in
@@ -17909,6 +17968,9 @@ export function createWebApp(
       );
     }
 
+    // After the input checks above, before the first git call: its git calls
+    // may outlast Bun's 10 s idle rule (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/git/diff");
     // Without a path the diff names every change from the top folder
     // wherever git starts, so only the diff of a path is refused.
     const diffAt = await gitCwdAtTop(g.git, path ? gitTop : undefined);
@@ -18279,6 +18341,8 @@ export function createWebApp(
     if (!g.ok) {
       return c.json(g.body, { status: g.status as any });
     }
+    // Its git calls may outlast Bun's 10 s idle rule (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/git/branches");
 
     try {
       // LC_ALL=C keeps git's "not a git repository" in English (see the
@@ -18347,6 +18411,9 @@ export function createWebApp(
     if (path && (path.startsWith("/") || path.includes(".."))) {
       return c.json({ error: "Invalid path" }, 400);
     }
+    // After the input check, before the first git call: its git calls may
+    // outlast Bun's 10 s idle rule (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/git/log");
 
     // A file's history names the file as git status does, from the
     // repository's top folder (the page sends that path), so it starts where
@@ -18426,6 +18493,9 @@ export function createWebApp(
     ) {
       return c.json({ error: "Invalid commit reference" }, 400);
     }
+    // After the ref check, before the git call: it may outlast Bun's 10 s
+    // idle rule (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/git/commit-files");
     const res = await runGit(g.git, [
       "diff-tree",
       "--no-commit-id",
@@ -18553,6 +18623,8 @@ export function createWebApp(
     if (!g.ok) {
       return c.json(g.body, { status: g.status as any });
     }
+    // Its git calls may outlast Bun's 10 s idle rule (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/git/stash");
     const result = await runGit(g.git, ["stash", "list", "--format=%gd%x09%s"]);
     if (!result.ok) {
       return c.json(
@@ -18822,6 +18894,9 @@ export function createWebApp(
     if (!path) {
       return c.json({ error: "Path required" }, 400);
     }
+    // After the input checks, before the git call: it may outlast Bun's 10 s
+    // idle rule (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/git/show");
 
     // "INDEX" maps to git's :0 (staged content) — used by the diff editor for
     // working-tree/staged comparisons. "STAGE2"/"STAGE3" map to :2/:3 — the
