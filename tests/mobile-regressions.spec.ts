@@ -559,6 +559,20 @@ test.describe("Mobile regressions", () => {
           containerBottom: Math.round(container.bottom),
         };
       });
+    // The terminal font is a web font. A terminal that opened before it
+    // arrived is measured again once it is in; measure "before" only then,
+    // or a slow font load makes "before" the fallback font's rows (CI
+    // 2026-12-16: 33 rows of 19px before, 29 rows of 21px after).
+    await page.evaluate(async () => {
+      const tm = window.terminalManager;
+      const { fontSize, fontFamily } = tm.terminals.get(tm.activeId).terminal
+        .options;
+      await document.fonts.load(`${fontSize}px ${fontFamily}`).catch(() => {});
+      // The page measures again in the next frame; wait one more.
+      await new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve)),
+      );
+    });
     const before = await measure();
     expect(before.tileBottom).toBe(before.containerBottom);
 
