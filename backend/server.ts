@@ -59,7 +59,12 @@ import {
   effectivePerPersonTerminalCap,
   numberSettingOrDefault,
 } from "./settings-check";
-import { createPipeLogTrimmer } from "./services/pipe-log-trim";
+import { createPipeLogTrimmer, pipeLogKeepBytes } from "./services/pipe-log-trim";
+import {
+  PIPE_LOG_READ_CAP_BYTES,
+  drainPipeLog,
+  pipeLogReadsPerDrain,
+} from "./services/pipe-log-drain";
 import {
   OUTPUT_OVERFLOW_CLOSE_CODE,
   sendTerminalOutput,
@@ -342,6 +347,7 @@ import {
 } from "./services/terminal-env";
 import {
   TmuxTerminalBackend,
+  type TmuxPipeDelta,
   type TmuxSessionLiveness,
   TmuxNoAnswerError,
 } from "./services/tmux-terminal-backend";
@@ -742,7 +748,7 @@ type Terminal = {
   needsYouCard?: NeedsYouCard | null;
   // One answer at a time per terminal, none twice for the same question.
   needsYouAnswer?: NeedsYouAnswerState;
-  tmuxPipeRead?: Promise<string>;
+  tmuxPipeRead?: Promise<void>;
   shellIntegrationCarry: string;
   lastTmuxCapture: string;
   tmuxPipePath: string | null;
@@ -970,6 +976,21 @@ const TMUX_PIPE_DIR = join(dirname(TMUX_SOCKET_PATH), "pipes");
 // checkout still works with no unit installed.
 const TMUX_REQUIRE_EXTERNAL_SERVER =
   process.env.TMUX_REQUIRE_EXTERNAL_SERVER === "1";
+// Limits S11: each pipe log is kept near this on disk (pipeLogTrimmer below).
+const PIPE_LOG_CEILING_BYTES =
+  envNumber("DECKTERM_PIPE_LOG_MAX_MB") * 1024 * 1024;
+// docs/plans/2026-12-16-shared-reader-cap.md: a reader further behind than
+// the part the trimmer keeps for a held offset (half the ceiling) jumps to the
+// newest part of its log, and one read call reads up to that far, one cap at
+// a time.
+const PIPE_LOG_KEEP_BYTES = Math.max(
+  PIPE_LOG_READ_CAP_BYTES,
+  pipeLogKeepBytes(PIPE_LOG_CEILING_BYTES),
+);
+const PIPE_LOG_READS_PER_DRAIN = pipeLogReadsPerDrain(
+  PIPE_LOG_KEEP_BYTES,
+  PIPE_LOG_READ_CAP_BYTES,
+);
 const terminalBackend: TerminalBackend = TMUX_BACKEND
   ? new TmuxTerminalBackend({
       namespace: TMUX_SESSION_NAMESPACE,
@@ -978,6 +999,9 @@ const terminalBackend: TerminalBackend = TMUX_BACKEND
       shellCommandResolver: resolveShellCommand,
       env: process.env,
       requireExternalServer: TMUX_REQUIRE_EXTERNAL_SERVER,
+      pipeLogKeepBytes: PIPE_LOG_KEEP_BYTES,
+      // Asked at each read, after the module has set up the trimmer.
+      pipeLogFreedTo: (pipePath) => pipeLogTrimmer.freedEnd(pipePath),
     })
   : new RawTerminalBackend({
       shellCommandResolver: resolveShellCommand,
@@ -9270,41 +9294,58 @@ async function captureTmuxPane(
   return tmuxTerminalBackend ? tmuxTerminalBackend.capture(sessionName) : "";
 }
 
-async function readTmuxPipeDelta(term: Terminal): Promise<string> {
-  if (!term.tmuxPipePath) return "";
+// Reads a tmux terminal's new pipe output and processes it as pipe output
+// (markers, notifications, titles, status reports; never shown). A read takes
+// at most one cap (1 MiB); while the log holds more, the next read follows at
+// once, after the event loop had a turn, up to PIPE_LOG_READS_PER_DRAIN reads
+// (services/pipe-log-drain.ts), so a burst's last marker is not left for
+// later pumps and only one piece is held at a time.
+async function drainTmuxPipe(term: Terminal): Promise<void> {
+  if (!term.tmuxPipePath) return;
   // Single reader per terminal: the attention pump and /api/terminals polls
   // both drain the pipe; two concurrent reads from the same offset would
   // process the same bytes twice. The waiting caller gets nothing new.
   if (term.tmuxPipeRead) {
-    await term.tmuxPipeRead.catch(() => "");
-    return "";
+    await term.tmuxPipeRead.catch(() => {});
+    return;
   }
-  const read = readTmuxPipeDeltaOnce(term);
+  const read = drainPipeLog({
+    read: () => readTmuxPipeDeltaOnce(term),
+    // No await between a read and this: the handle is still the current one.
+    process: (chunk) =>
+      processShellIntegrationChunk(term, chunk, {
+        emitOutput: false,
+        source: "pipe",
+      }),
+    maxReads: PIPE_LOG_READS_PER_DRAIN,
+  });
   term.tmuxPipeRead = read;
   try {
-    return await read;
+    await read;
   } finally {
     if (term.tmuxPipeRead === read) term.tmuxPipeRead = undefined;
   }
 }
 
-async function readTmuxPipeDeltaOnce(term: Terminal): Promise<string> {
-  if (!term.tmuxPipePath) return "";
+/** One read of the terminal's pipe log; null once it is no longer attached. */
+async function readTmuxPipeDeltaOnce(term: Terminal): Promise<TmuxPipeDelta | null> {
+  if (!term.tmuxPipePath) return null;
   // Brokered terminals read their fd-safe spool via the per-uid backend; legacy
   // uses the shared tmux backend.
   const backend =
     (term.backend as BrokeredTmuxBackend | undefined) ?? tmuxTerminalBackend;
-  if (!backend) return "";
+  if (!backend) return null;
   const delta = await backend.readPipeDelta(
     term.tmuxPipePath,
     term.tmuxPipeOffset,
   );
   // Detached while reading: leave the bytes (and the offset) for the handle
   // that re-attaches, which resumes from this handle's offset.
-  if (terminals.get(term.id) !== term) return "";
+  if (terminals.get(term.id) !== term) return null;
   term.tmuxPipeOffset = delta.offset;
-  // Limits S11b: the read jumped over output it did not read (a brokered
-  // log's freed part), so this chunk does not continue the last one. Every
+  // Limits S11b and the shared reader's cap: the read jumped over output it
+  // did not read (a brokered log's freed part, or a reader further behind
+  // than the part kept), so this chunk does not continue the last one. Every
   // partial escape carried from the pipe is dropped, so none is completed by
   // unrelated bytes: the shell-marker carry, the notification parser's carry
   // and pending kitty notification, the window-title carry and the OSC 7501
@@ -9316,7 +9357,7 @@ async function readTmuxPipeDeltaOnce(term: Terminal): Promise<string> {
     term.oscTitleParse = createOscTitleParseState();
     term.programStatusParse = createProgramStatusParseState();
   }
-  return delta.chunk;
+  return delta;
 }
 
 async function syncTmuxSessionSize(
@@ -9715,16 +9756,11 @@ let tmuxPipePumpRunning = false;
 
 // Speed R3: the log of a tmux terminal that printed is read shortly after
 // the output, as the page's output-driven poll used to make the server do.
-// The single-reader rule of readTmuxPipeDelta applies, as for the pump.
+// The single-reader rule of drainTmuxPipe applies, as for the pump.
 const outputPipeReads = createOutputPipeReadScheduler<Terminal>({
   read: async (term) => {
     if (shutdownInProgress || terminals.get(term.id) !== term) return;
-    const delta = await readTmuxPipeDelta(term);
-    if (!delta || terminals.get(term.id) !== term) return;
-    processShellIntegrationChunk(term, delta, {
-      emitOutput: false,
-      source: "pipe",
-    });
+    await drainTmuxPipe(term);
   },
 });
 
@@ -9737,13 +9773,8 @@ async function pumpTmuxPipeOutput(): Promise<void> {
         (term) => term.sessionName && term.tmuxPipePath,
       ),
       {
-        readDelta: (term) => readTmuxPipeDelta(term),
+        drain: (term) => drainTmuxPipe(term),
         isCurrent: (term) => terminals.get(term.id) === term,
-        processDelta: (term, delta) =>
-          processShellIntegrationChunk(term, delta, {
-            emitOutput: false,
-            source: "pipe",
-          }),
         // Never awaited: a slow or wedged capture must not hold up the pipe
         // processing of the other terminals (or this flag).
         scheduleScreen: scheduleAgentScreenStatus,
@@ -9762,7 +9793,7 @@ async function pumpTmuxPipeOutput(): Promise<void> {
 // and the offsets kept across a detach (tmuxPipeResume, held); both are in
 // this process only, and a restart starts every reader at the end of its log.
 const pipeLogTrimmer = createPipeLogTrimmer({
-  ceilingBytes: envNumber("DECKTERM_PIPE_LOG_MAX_MB") * 1024 * 1024,
+  ceilingBytes: PIPE_LOG_CEILING_BYTES,
   // Asked right before each punch, so it walks the maps as they are then.
   readersOf: (path) => {
     const live: number[] = [];
@@ -10113,13 +10144,7 @@ async function syncTmuxRuntimeState(
     : undefined;
   if (term.exec && !ownBackend) return;
 
-  const pipeDelta = await readTmuxPipeDelta(term);
-  if (pipeDelta) {
-    processShellIntegrationChunk(term, pipeDelta, {
-      emitOutput: false,
-      source: "pipe",
-    });
-  }
+  await drainTmuxPipe(term);
 
   // Brokered (round 2): every question is a sudo run of the root helper, so
   // the pane is asked at the pace of brokered-sync-pace. The output count is

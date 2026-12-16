@@ -282,7 +282,9 @@ describe("a run of NUL bytes from a hole is harmless to every reader of a pipe c
     const pipeCalls = [...source.matchAll(/processShellIntegrationChunk\([^)]*?\{([^}]*)\}/g)]
       .map((m) => m[1]!)
       .filter((opts) => opts.includes('source: "pipe"'));
-    expect(pipeCalls.length).toBe(3);
+    // One place since the shared reader's cap (drainTmuxPipe): the pump, the
+    // early read after output and the runtime sync all read through it.
+    expect(pipeCalls.length).toBe(1);
     for (const opts of pipeCalls) expect(opts).toContain("emitOutput: false");
   });
 });

@@ -43,6 +43,16 @@ import { lstat } from "node:fs/promises";
 /** Freed ranges end on a whole block (the file system's usual 4 KiB). */
 export const PIPE_LOG_BLOCK_BYTES = 4096;
 
+/**
+ * The newest part of a log the trimmer keeps for an offset held across a
+ * detach and for a log nobody reads: half the ceiling. A reader further
+ * behind than this jumps to the newest part of the log (readPipeDelta's keep
+ * distance), so the two rules agree on what counts as still readable.
+ */
+export function pipeLogKeepBytes(ceilingBytes: number): number {
+  return Math.floor(ceilingBytes / 2);
+}
+
 /** fallocate answers in milliseconds; past this it is killed. */
 const PUNCH_TIMEOUT_MS = 5_000;
 
@@ -67,7 +77,7 @@ export function pipeLogTrimEnd({
   ceilingBytes: number;
 }): number | null {
   if (allocatedBytes <= ceilingBytes) return null;
-  const floor = size - Math.floor(ceilingBytes / 2);
+  const floor = size - pipeLogKeepBytes(ceilingBytes);
   const counted = [...readerOffsets, ...heldOffsets.map((offset) => Math.max(offset, floor))];
   const keepFrom = counted.length > 0 ? Math.min(...counted) : floor;
   const end =
@@ -199,6 +209,13 @@ export function createPipeLogTrimmer({
   }
 
   return {
+    /**
+     * Where this trimmer last freed the log up to (0 when never): the bytes
+     * below read as zeros. Set once the punch has worked.
+     */
+    freedEnd(path: string): number {
+      return freedTo.get(path) ?? 0;
+    },
     /** Frees what every reader has read, for each log over its ceiling. */
     async run(paths: readonly string[]): Promise<PipeLogTrimOutcome[]> {
       const seen = new Set(paths);

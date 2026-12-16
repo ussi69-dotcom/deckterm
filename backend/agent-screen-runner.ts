@@ -206,22 +206,24 @@ export function createBoundedScheduler<T>({
 }
 
 /**
- * One pass of the pipe pump: read and process each terminal's pipe delta in
- * order, then schedule (never await) its screen evaluation.
+ * One pass of the pipe pump: read and process each terminal's new pipe output
+ * in order, then schedule (never await) its screen evaluation.
  */
 export async function pumpPipeDeltas<T>(
   terms: Iterable<T>,
   deps: {
-    readDelta(term: T): Promise<string>;
+    /**
+     * Reads and processes the terminal's new pipe output, piece by piece
+     * (server.ts drainTmuxPipe); a read that fails gives nothing. An error
+     * of the processing is thrown on and ends the pass, as before.
+     */
+    drain(term: T): Promise<void>;
     isCurrent(term: T): boolean;
-    processDelta(term: T, delta: string): void;
     scheduleScreen(term: T): void;
   },
 ): Promise<void> {
   for (const term of terms) {
-    const delta = await deps.readDelta(term).catch(() => "");
-    if (!deps.isCurrent(term)) continue;
-    if (delta) deps.processDelta(term, delta);
+    await deps.drain(term);
     if (deps.isCurrent(term)) deps.scheduleScreen(term);
   }
 }
