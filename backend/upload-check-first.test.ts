@@ -1,0 +1,237 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { connect, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+// The two upload routes (POST /api/files/upload, POST /api/clipboard/image)
+// make every check that needs no body (the folder's grant, the path, onExists,
+// the clipboard writer, the content type) BEFORE the body is read, so a
+// refused upload is answered at once and never held in memory or in one of
+// the person's two transfer slots (docs/plans/2026-12-16-upload-check-before-body.md).
+// A real server in a child process: Bun's own handling of a body nobody read
+// is part of what is proven, and app.fetch would skip it.
+
+const B = "deckterm-test-boundary";
+const FORM_START =
+  "--" + B + '\r\nContent-Disposition: form-data; name="file"; filename="a.txt"\r\nContent-Type: text/plain\r\n\r\nhello';
+
+let dir = "";
+let root = "";
+let port = 0;
+let child: ReturnType<typeof Bun.spawn> | undefined;
+const open: Socket[] = [];
+
+beforeAll(async () => {
+  dir = await mkdtemp(join(tmpdir(), "dk-upchk-"));
+  root = join(dir, "root");
+  await mkdir(join(root, "inbox"), { recursive: true });
+  const script = `const {startWebServer} = await import(${JSON.stringify(new URL("./server.ts", import.meta.url).pathname)}); try {const server=await startWebServer('127.0.0.1',0); console.log('READY:'+server.port); setInterval(()=>{},1000);} catch(e) {console.error(e);process.exit(1)}`;
+  // Every setting the server reads is pinned: the child never sees the
+  // caller's state folder, home or service settings.
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    HOME: dir,
+    LANG: "C.UTF-8",
+    DECKTERM_STATE_DIR: join(dir, "state"),
+    ALLOWED_FILE_ROOTS: root,
+    HOST: "127.0.0.1",
+    PORT: "0",
+    DECKTERM_RUNTIME_ENV: "development",
+    DECKTERM_PUBLISH_MODE: "local",
+    DECKTERM_LEGACY_NO_BOOTSTRAP: "1",
+    DECKTERM_OS_ISOLATION: "0",
+    CF_ACCESS_REQUIRED: "0",
+    TMUX_BACKEND: "0",
+    DECKTERM_PREFLIGHT: "0",
+  };
+  child = Bun.spawn([process.execPath, "--no-env-file", "-e", script], {
+    env,
+    cwd: dir,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const reader = (child.stdout as ReadableStream<Uint8Array>).getReader();
+  let text = "";
+  while (!port) {
+    const result = await reader.read();
+    if (result.done) throw new Error("Fixture server failed to start");
+    text += new TextDecoder().decode(result.value);
+    port = Number(/READY:(\d+)/.exec(text)?.[1] || 0);
+  }
+  reader.releaseLock();
+}, 30_000);
+
+afterAll(async () => {
+  for (const socket of open) socket.destroy();
+  child?.kill();
+  await child?.exited;
+  if (dir) await rm(dir, { recursive: true, force: true });
+});
+
+type Answer = { status: number; body: { error?: string; reason?: string }; ms: number };
+
+// The requests carry X-DeckTerm-Request and no Origin, like the other API
+// tests' client (test-support/api-request.ts).
+
+/** Starts an upload on its own connection: the head and the first piece of
+ *  the body, then nothing more (a body that never ends). The connection stays
+ *  open until the test ends or closes it. */
+function startUpload(
+  target: string,
+  {
+    contentType = "multipart/form-data; boundary=" + B,
+    contentLength = 1024 * 1024,
+    first = FORM_START,
+  }: { contentType?: string; contentLength?: number; first?: string } = {},
+): { socket: Socket; answer: Promise<Answer> } {
+  const started = performance.now();
+  const socket = connect(port, "127.0.0.1");
+  open.push(socket);
+  const answer = new Promise<Answer>((resolve, reject) => {
+    let received = Buffer.alloc(0);
+    socket.on("connect", () => {
+      socket.write(
+        [
+          "POST " + target + " HTTP/1.1",
+          "Host: 127.0.0.1:" + port,
+          "X-DeckTerm-Request: 1",
+          "Content-Type: " + contentType,
+          "Content-Length: " + contentLength,
+          "",
+          "",
+        ].join("\r\n") + first,
+      );
+    });
+    socket.on("data", (chunk: Buffer) => {
+      received = Buffer.concat([received, chunk]);
+      const text = received.toString("latin1");
+      const end = text.indexOf("\r\n\r\n");
+      if (end < 0) return;
+      const length = Number(/content-length: *(\d+)/i.exec(text.slice(0, end))?.[1] ?? -1);
+      if (length < 0 || received.length - end - 4 < length) return;
+      resolve({
+        status: Number(text.split(" ")[1]),
+        body: JSON.parse(text.slice(end + 4, end + 4 + length)),
+        ms: performance.now() - started,
+      });
+    });
+    socket.on("error", reject);
+    socket.on("close", () => reject(new Error("closed without an answer")));
+  });
+  answer.catch(() => {});
+  return { socket, answer };
+}
+
+function within<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<T>((_, reject) =>
+      setTimeout(() => reject(new Error(what + ": no answer within " + ms + " ms")), ms),
+    ),
+  ]);
+}
+
+/** A whole upload of one small file through fetch, as the page sends it. */
+async function upload(name: string, content = "hello"): Promise<Response> {
+  const form = new FormData();
+  form.append("file", new Blob([content]), name);
+  return fetch(
+    "http://127.0.0.1:" + port + "/api/files/upload?path=" + encodeURIComponent(join(root, "inbox")) + "&onExists=keep_both",
+    { method: "POST", body: form, headers: { "X-DeckTerm-Request": "1" } },
+  );
+}
+
+const q = (value: string) => encodeURIComponent(value);
+
+test("a refused upload is answered while its body is still open, and its slot is free at once", async () => {
+  const refused: Array<[label: string, target: string, contentType: string | undefined, status: number, error: string]> = [
+    ["a folder outside the allowed roots", "/api/files/upload?path=" + q(dir), undefined, 403, "Forbidden path"],
+    ["no path", "/api/files/upload", undefined, 400, "Path required"],
+    ["a bad onExists", "/api/files/upload?path=" + q(join(root, "inbox")) + "&onExists=overwrite", undefined, 400, 'onExists must be "keep_both" or "replace"'],
+    ["an image of a type that is not allowed", "/api/clipboard/image", "text/plain", 400, "Invalid image type. Allowed: PNG, JPEG, GIF, WEBP"],
+  ];
+  for (const [label, target, contentType, status, error] of refused) {
+    // Two at once: with the old order each held one of the person's two
+    // slots until the body ended or went quiet for 30 s.
+    const uploads = [startUpload(target, { contentType }), startUpload(target, { contentType })];
+    for (const { answer } of uploads) {
+      const got = await within(answer, 2_000, label);
+      expect({ label, status: got.status, error: got.body.error }).toEqual({ label, status, error });
+    }
+    // Both refused bodies are still open, yet a third upload of the same
+    // person is not refused with 429.
+    const third = await upload("after-refusal.txt");
+    expect({ label, status: third.status }).toEqual({ label, status: 200 });
+  }
+});
+
+test("an allowed upload still stores the file", async () => {
+  const res = await upload("stored.txt", "stored content");
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as { ok: boolean; path: string };
+  expect(body.ok).toBe(true);
+  expect(readFileSync(body.path, "utf8")).toBe("stored content");
+});
+
+test("a body over the limit still gets 413, declared or counted", async () => {
+  const target = "/api/files/upload?path=" + q(join(root, "inbox")) + "&onExists=keep_both";
+  const declared = startUpload(target, { contentLength: 25 * 1024 * 1024 + 64 * 1024 + 1 });
+  const got = await within(declared.answer, 2_000, "declared length");
+  expect({ status: got.status, error: got.body.error }).toEqual({ status: 413, error: "Upload exceeds the size limit" });
+
+  // No length declared (chunked): the server counts the bytes and stops at
+  // the one that crosses the limit.
+  const piece = new Uint8Array(1024 * 1024).fill(97);
+  let sent = 0;
+  const body = new ReadableStream<Uint8Array>({
+    pull(c) {
+      if (sent === 0) c.enqueue(new TextEncoder().encode(FORM_START));
+      if (sent >= 27) return c.close();
+      c.enqueue(piece);
+      sent++;
+    },
+  });
+  const res = await fetch("http://127.0.0.1:" + port + target, {
+    method: "POST",
+    body,
+    headers: {
+      "Content-Type": "multipart/form-data; boundary=" + B,
+      "X-DeckTerm-Request": "1",
+    },
+  });
+  expect(res.status).toBe(413);
+  expect(((await res.json()) as { error: string }).error).toBe("Upload exceeds the size limit");
+  expect(existsSync(join(root, "inbox", "a.txt"))).toBe(false);
+});
+
+test("a third concurrent upload still gets 429, and a client that goes away frees its slot", async () => {
+  const target = "/api/files/upload?path=" + q(join(root, "inbox")) + "&onExists=keep_both";
+  const held = [startUpload(target), startUpload(target)];
+  // Give both time to pass their checks and start reading.
+  await Bun.sleep(300);
+  const third = await upload("third.txt");
+  expect(third.status).toBe(429);
+  expect(((await third.json()) as { error: string }).error).toBe("Too many concurrent file transfers");
+
+  for (const { socket } of held) socket.destroy();
+  let status = 0;
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    status = (await upload("after-close.txt")).status;
+    if (status === 200) break;
+    await Bun.sleep(100);
+  }
+  expect(status).toBe(200);
+}, 15_000);
+
+test("an allowed upload whose body goes quiet still gets 408 Upload timed out", async () => {
+  const target = "/api/files/upload?path=" + q(join(root, "inbox")) + "&onExists=keep_both";
+  const quiet = startUpload(target);
+  // The idle rule is 30 s (UPLOAD_IDLE_TIMEOUT_MS); the route's longer limit
+  // (35 s) keeps Bun from dropping the connection first.
+  const got = await within(quiet.answer, 40_000, "quiet body");
+  expect({ status: got.status, error: got.body.error }).toEqual({ status: 408, error: "Upload timed out" });
+  expect(got.ms).toBeGreaterThan(29_000);
+}, 45_000);

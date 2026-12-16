@@ -11060,6 +11060,11 @@ export function createWebApp(
     if (err instanceof UnauthorizedRequestError) {
       return c.text(err.message, err.status);
     }
+    // An upload route answers its body read's refusals itself
+    // (readUploadBody); this only keeps a TransferError a route lets through
+    // from becoming a 500.
+    if (err instanceof TransferError)
+      return c.json({ error: err.message }, err.status);
     const environmentError = terminalEnvironmentErrorResponse(err);
     if (environmentError) {
       logTerminalEnvironmentRefusal(err);
@@ -11182,6 +11187,21 @@ export function createWebApp(
   // static handler.
   if (oidcHttp) app.use("/*", createOidcSessionGate(oidcHttp));
 
+  // The bounded read of one upload's body, left by the upload middleware
+  // below for its route (keyed by the request's Hono context, so it lives
+  // exactly as long as the request).
+  const uploadBodyReaders = new WeakMap<object, () => Promise<Response | null>>();
+  // Reads this upload's body into memory within its route's size and time
+  // limits (services/transfers.ts). Call it once, after every check of the
+  // route that needs no body. Returns null when the body was read (c.req now
+  // reads it from memory) or the answer to return: 413 over the size limit,
+  // 408 "Upload timed out" or "Upload cancelled".
+  const readUploadBody = (c: object): Promise<Response | null> => {
+    const read = uploadBodyReaders.get(c);
+    if (!read) throw new Error("Not an upload request");
+    return read();
+  };
+
   app.use("/api/*", async (c, next) => {
     // Each route's size limit and its total time to receive the body; the
     // idle rule (30 s without a byte) is the same for both. Why these totals:
@@ -11201,23 +11221,47 @@ export function createWebApp(
             }
           : null;
     if (rule === null || c.req.method !== "POST") return next();
+    // This middleware holds the upload's transfer slot (two at once per
+    // person, eight in all) from here until the route has answered, and is
+    // the only place that takes or gives one back: the finally below runs on
+    // every way out (an answer, a refusal, an error, a client that went
+    // away). It does NOT read the body. The route reads it through
+    // readUploadBody(c) once every check that needs no body has passed (the
+    // folder's grant, the path, onExists, the clipboard writer, the content
+    // type), so a refused upload is answered at once and its body is never
+    // held in memory (docs/plans/2026-12-16-upload-check-before-body.md).
     let release: (() => void) | undefined;
     try {
       release = transferBudget.acquire(getCurrentUser(c).ownerId);
-      // A body may pause for up to the upload idle rule (30 s) and then gets
-      // DeckTerm's own 408; Bun's idle rule (10 s) would drop the connection
-      // first without this (services/slow-answers.ts). It is set here, before
-      // the body is read, so after the sign-in gates above (Cloudflare Access,
-      // company sign-in, the browser boundary) and the transfer budget, but
-      // BEFORE the route's own permission checks (the folder's grant, the
-      // clipboard writer), which run only after this middleware has read the
-      // body. A signed-in person without that permission can therefore keep
-      // one of their two upload slots silent until DeckTerm's own 408 after
-      // 30 s, instead of about 12 s (35 s is only Bun's limit behind it); a
-      // slow but steady body could already hold it for the route's total.
-      allowSlowAnswer(c, rule.route);
-      c.req.raw = await boundedRequest(c.req.raw, rule.limit, {
-        totalMs: rule.totalMs,
+      // A length the client declares over the limit is refused here, before
+      // the route's checks: it reads nothing, needs no permission to know,
+      // and the 413 says nothing about the folder or the person.
+      const declared = Number(c.req.header("content-length"));
+      if (Number.isFinite(declared) && declared > rule.limit)
+        throw new TransferError(413, "Upload exceeds the size limit");
+      let bodyRead = false;
+      uploadBodyReaders.set(c, async () => {
+        if (bodyRead) throw new Error("An upload body can be read only once");
+        bodyRead = true;
+        // A body may pause for up to the upload idle rule (30 s) and then
+        // gets DeckTerm's own 408; Bun's idle rule (10 s) would drop the
+        // connection first without this (services/slow-answers.ts). It is
+        // set right before the read, after the route's own checks, as for
+        // every other slow route.
+        allowSlowAnswer(c, rule.route);
+        try {
+          c.req.raw = await boundedRequest(c.req.raw, rule.limit, {
+            totalMs: rule.totalMs,
+          });
+          return null;
+        } catch (error) {
+          // A route's thrown error does not come back through this
+          // middleware's next() (Hono hands it to app.onError), so the
+          // read's own refusals are answers the route returns.
+          if (error instanceof TransferError)
+            return c.json({ error: error.message }, error.status);
+          throw error;
+        }
       });
       await next();
     } catch (error) {
@@ -11225,6 +11269,7 @@ export function createWebApp(
         return c.json({ error: error.message }, error.status);
       throw error;
     } finally {
+      uploadBodyReaders.delete(c);
       release?.();
     }
   });
@@ -16690,6 +16735,10 @@ export function createWebApp(
       if (st.kind !== "dir") {
         return c.json({ error: "Target must be a directory" }, 400);
       }
+      // Every check above needs no body: only now is it read, so a refused
+      // upload never makes the server hold it (the upload middleware).
+      const bodyRefusal = await readUploadBody(c);
+      if (bodyRefusal) return bodyRefusal;
 
       // Parse multipart form data. A body that is not one (a broken
       // boundary, another content type) is the sender's mistake, not a
@@ -19040,6 +19089,11 @@ export function createWebApp(
           400,
         );
       }
+
+      // The person and the content type are checked: only now is the body
+      // read (the upload middleware).
+      const bodyRefusal = await readUploadBody(c);
+      if (bodyRefusal) return bodyRefusal;
 
       let imageData: Uint8Array;
       let extension = "png";
