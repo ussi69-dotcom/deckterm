@@ -153,6 +153,16 @@ describe("uploadImage", () => {
     expect(error.message).toContain("Your home folder is not one of the folders you were given");
   });
 
+  test("a refusal carries the answer's status, so a busy server (429) can be told apart", async () => {
+    const error = await uploadImage(new Blob(["x"], { type: "image/png" }), {
+      fetchImpl: async () => answer(429, { error: "Too many concurrent file transfers" }),
+      isOnline: () => true,
+      refusalText: null,
+    }).catch((err) => err);
+    expect(error.reason).toBe("refused");
+    expect(error.status).toBe(429);
+  });
+
   test("a refusal without a JSON body still reads as a sentence", async () => {
     const error = await uploadImage(new Blob(["x"], { type: "image/png" }), {
       fetchImpl: async () => answer(500, new SyntaxError("Unexpected token U")),

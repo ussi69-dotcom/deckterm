@@ -51,6 +51,11 @@ const COMPOSE_IMAGES_MAX = 4;
 // photo that waited in the sheet longer than this is dropped, so a path the
 // sheet types still exists when the agent reads it.
 const COMPOSE_IMAGE_MAX_AGE_MS = 50 * 60 * 1000;
+// Photos upload one after another: the server runs at most two transfers
+// per person (backend/services/transfers.ts) and answers more with 429.
+// When it is busy anyway (a desktop upload at the same time), one photo
+// waits this long and tries once more.
+const COMPOSE_IMAGE_BUSY_RETRY_MS = 1500;
 
 /**
  * Text as it should be pasted: CRLF/CR normalised to LF and trailing
@@ -352,6 +357,9 @@ class ComposeSheet {
     this.images = [];
     this.nextImageId = 1;
     this.now = () => Date.now();
+    this.wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    // The photo whose upload is running; the others wait their turn.
+    this.activeUpload = null;
     // Optional one-line "what is this for" under the header.
     this.intro = typeof intro === "string" ? intro.trim() : "";
     this.storage = storage;
@@ -606,11 +614,38 @@ class ComposeSheet {
         el: null,
       };
       this.images.push(entry);
-      void this.uploadEntry(entry);
     }
     if (tooMany) this.announceImageProblem({ reason: "too-many" });
     this.renderImages();
     this.syncButtons();
+    this.pumpUploads();
+  }
+
+  /**
+   * Start the next waiting photo when none is uploading. Waiting photos show
+   * as uploading; a removed one has left this.images and is skipped; while
+   * the sheet is closed nothing new starts (open() goes on).
+   */
+  pumpUploads() {
+    if (this.activeUpload || !this.isOpen) return;
+    const next = this.images.find(
+      (image) => image.status === "uploading" && !image.started,
+    );
+    if (!next) return;
+    next.started = true;
+    this.activeUpload = next;
+    void this.uploadEntry(next).finally(() => {
+      if (this.activeUpload === next) this.activeUpload = null;
+      this.pumpUploads();
+    });
+  }
+
+  async uploadOnce(file) {
+    try {
+      return { result: await this.imageUpload.uploadImage(file) };
+    } catch (err) {
+      return { failure: err };
+    }
   }
 
   async uploadEntry(entry) {
@@ -638,12 +673,11 @@ class ComposeSheet {
         return;
       }
     }
-    let result = null;
-    let failure = null;
-    try {
-      result = await this.imageUpload.uploadImage(upload);
-    } catch (err) {
-      failure = err;
+    let { result, failure } = await this.uploadOnce(upload);
+    if (failure?.status === 429 && this.images.includes(entry)) {
+      await this.wait(COMPOSE_IMAGE_BUSY_RETRY_MS);
+      if (!this.images.includes(entry)) return;
+      ({ result, failure } = await this.uploadOnce(upload));
     }
     // Removed (or sent without it) meanwhile: the saved copy is left to the
     // route's own one-hour clean-up; nothing types its path.
@@ -785,6 +819,8 @@ class ComposeSheet {
     this.syncButtons();
     this.root.classList.remove("hidden");
     this.root.setAttribute("aria-hidden", "false");
+    // Photos that waited while the sheet was closed go on now.
+    this.pumpUploads();
     // Focus synchronously inside the user gesture so iOS opens the keyboard;
     // preventScroll keeps iOS from panning the page to the text box.
     this.els.input.focus({ preventScroll: true });
@@ -876,6 +912,7 @@ const ComposeSheetApi = {
   COMPOSE_SUBMIT_MAX_WAIT_MS,
   COMPOSE_IMAGES_MAX,
   COMPOSE_IMAGE_MAX_AGE_MS,
+  COMPOSE_IMAGE_BUSY_RETRY_MS,
   prepareComposeText,
   composeImageNotice,
   planComposeSend,

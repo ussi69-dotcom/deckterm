@@ -587,7 +587,7 @@ function photo(name = "shot.png", { type = "image/png", size = 2048 } = {}) {
 
 // A sheet with a controllable upload: each upload waits until the test
 // settles it with done(path) or fail(reason, message).
-function makeSheet({ prepareImage = null } = {}) {
+function makeSheet({ prepareImage = null, uploadImage = null } = {}) {
   const doc = fakeDocument();
   const sent = [];
   const notices = [];
@@ -610,7 +610,7 @@ function makeSheet({ prepareImage = null } = {}) {
     imageUpload: {
       checkImageForUpload,
       imagePasteText,
-      uploadImage: (file) =>
+      uploadImage: uploadImage || ((file) =>
         new Promise((resolve, reject) => {
           uploads.push({
             file,
@@ -621,7 +621,7 @@ function makeSheet({ prepareImage = null } = {}) {
               reject(error);
             },
           });
-        }),
+        })),
     },
     objectUrls: {
       create: (file) => {
@@ -690,6 +690,7 @@ describe("Compose sheet: Add photo", () => {
     const { sheet, sent, uploads, urls, storage, tick } = makeSheet();
     sheet.addImages([photo("a.png"), photo("b.jpg", { type: "image/jpeg" })]);
     uploads[0].done("/h/a.png");
+    await tick();
     uploads[1].done("/h/b.jpg");
     await tick();
     sheet.els.input.value = "why does this fail?";
@@ -713,6 +714,7 @@ describe("Compose sheet: Add photo", () => {
     const { doc, sheet, sent, uploads, urls, tick } = makeSheet();
     sheet.addImages([photo("a.png"), photo("b.png")]);
     uploads[0].done("/h/a.png");
+    await tick();
     uploads[1].done("/h/b.png");
     await tick();
     doc.findAll(".compose-sheet-image-remove")[0].click();
@@ -753,7 +755,9 @@ describe("Compose sheet: Add photo", () => {
   test("at most four photos: a fifth is not uploaded and the sheet says why", () => {
     const { sheet, uploads, notices } = makeSheet();
     sheet.addImages([1, 2, 3, 4, 5].map((n) => photo(`p${n}.png`)));
-    expect(uploads).toHaveLength(4);
+    expect(sheet.images).toHaveLength(4);
+    // One upload at a time (the server allows a person two at once).
+    expect(uploads).toHaveLength(1);
     expect(notices.map((n) => n.title)).toEqual(["At most 4 photos per message"]);
     expect(sheet.els.photo.disabled).toBe(true);
   });
@@ -783,6 +787,7 @@ describe("Compose sheet: Add photo", () => {
     sheet.els.input.value = "words";
     sheet.syncButtons();
     uploads[0].fail("refused", "Your home folder is not one of the folders you were given.");
+    await tick();
     uploads[1].fail("offline", "No connection to DeckTerm.");
     await tick();
     expect(sheet.images).toEqual([]);
@@ -925,5 +930,106 @@ describe("Compose sheet: a big photo is drawn smaller before it uploads", () => 
     finish(shrunk);
     await tick();
     expect(uploads).toHaveLength(0);
+  });
+});
+
+describe("Compose sheet: photos upload one after another", () => {
+  // The server lets one person run two transfers at a time and answers a
+  // third with 429 (backend/services/transfers.ts, TransferBudget).
+  function serverLikeUpload({ busyFirst = 0 } = {}) {
+    const state = { running: 0, most: 0, calls: [], busy: busyFirst };
+    state.upload = async (file) => {
+      state.calls.push(file.name);
+      if (state.busy > 0) {
+        state.busy -= 1;
+        const error = new Error("Too many concurrent file transfers");
+        error.reason = "refused";
+        error.status = 429;
+        throw error;
+      }
+      if (state.running >= 2) {
+        const error = new Error("Too many concurrent file transfers");
+        error.reason = "refused";
+        error.status = 429;
+        throw error;
+      }
+      state.running += 1;
+      state.most = Math.max(state.most, state.running);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      state.running -= 1;
+      return { path: `/h/${file.name}`, filename: file.name, size: 1 };
+    };
+    return state;
+  }
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 120));
+
+  test("four photos chosen at once all arrive, in the order chosen", async () => {
+    const server = serverLikeUpload();
+    const { sheet, sent, notices, tick } = makeSheet({ uploadImage: server.upload });
+    sheet.wait = async () => {};
+    sheet.addImages(["a", "b", "c", "d"].map((n) => photo(`${n}.png`)));
+    expect(sheet.images.every((image) => image.status === "uploading")).toBe(true);
+    await settle();
+    expect(notices).toEqual([]);
+    expect(sheet.images.map((image) => image.path)).toEqual([
+      "/h/a.png",
+      "/h/b.png",
+      "/h/c.png",
+      "/h/d.png",
+    ]);
+    expect(server.most).toBe(1);
+    sheet.els.send.click();
+    await tick();
+    expect(sent.map((plan) => plan.text)).toEqual(["/h/a.png /h/b.png /h/c.png /h/d.png"]);
+  });
+
+  test("busy (429, the desktop is uploading too): wait a moment, try once more", async () => {
+    const server = serverLikeUpload({ busyFirst: 1 });
+    const { sheet, notices } = makeSheet({ uploadImage: server.upload });
+    const waits = [];
+    sheet.wait = async (ms) => {
+      waits.push(ms);
+    };
+    sheet.addImages([photo("a.png")]);
+    await settle();
+    expect(server.calls).toEqual(["a.png", "a.png"]);
+    expect(waits).toHaveLength(1);
+    expect(waits[0]).toBeGreaterThan(0);
+    expect(notices).toEqual([]);
+    expect(sheet.images.map((image) => image.path)).toEqual(["/h/a.png"]);
+  });
+
+  test("still busy after the second try: the plain notice, and the next photo goes on", async () => {
+    const server = serverLikeUpload({ busyFirst: 2 });
+    const { sheet, notices } = makeSheet({ uploadImage: server.upload });
+    sheet.wait = async () => {};
+    sheet.addImages([photo("a.png"), photo("b.png")]);
+    await settle();
+    expect(server.calls).toEqual(["a.png", "a.png", "b.png"]);
+    expect(notices.map((n) => n.title)).toEqual(["Photo not uploaded"]);
+    expect(sheet.images.map((image) => image.path)).toEqual(["/h/b.png"]);
+  });
+
+  test("a waiting photo that is removed leaves the queue", async () => {
+    const { doc, sheet, uploads, tick } = makeSheet();
+    sheet.addImages([photo("a.png"), photo("b.png"), photo("c.png")]);
+    expect(uploads.map((u) => u.file.name)).toEqual(["a.png"]);
+    doc.findAll(".compose-sheet-image-remove")[1].click();
+    uploads[0].done("/h/a.png");
+    await tick();
+    expect(uploads.map((u) => u.file.name)).toEqual(["a.png", "c.png"]);
+  });
+
+  test("closing the sheet stops what has not started; opening it goes on", async () => {
+    const { sheet, uploads, tick } = makeSheet();
+    sheet.addImages([photo("a.png"), photo("b.png")]);
+    sheet.close();
+    uploads[0].done("/h/a.png");
+    await tick();
+    expect(uploads).toHaveLength(1);
+    expect(sheet.images[1].status).toBe("uploading");
+    sheet.open({ targetLabel: "~/projects" });
+    await tick();
+    expect(uploads.map((u) => u.file.name)).toEqual(["a.png", "b.png"]);
   });
 });

@@ -110,7 +110,11 @@
           refusalText(body, { status: response.status, fallback: "Upload failed" })) ||
         body?.error ||
         "Upload failed";
-      throw uploadProblem("refused", message);
+      const problem = uploadProblem("refused", message);
+      // 429: the server is busy with this person's other transfers (two at
+      // a time); a caller may try once more after a moment.
+      problem.status = response.status;
+      throw problem;
     }
 
     const result = await response.json().catch(() => null);
