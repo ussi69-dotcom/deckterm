@@ -15,6 +15,7 @@ import {
   sessionDisplayTitle,
   sessionAgentTitle,
   describeSessionTitle,
+  sessionPermissionTitle,
   formatActivityAge,
   sessionActivityAt,
   orderSessionsForPanel,
@@ -621,7 +622,7 @@ test("app.js: the needs-input notice names the agent's session by its title", ()
 });
 
 test("app.js: every in-page place that names a session asks sessionDisplayName; system notifications keep the folder", () => {
-  for (const name of ["handleTerminalCopy", "maybeToastAttention", "updatePaneControls", "closeTerminal", "openComposeSheet"]) {
+  for (const name of ["maybeToastAttention", "updatePaneControls", "closeTerminal", "openComposeSheet"]) {
     const body = appMethod(name);
     expect({ name, folder: body.includes("formatCwdLabel(") }).toEqual({ name, folder: false });
     expect({ name, asks: body.includes("sessionDisplayName(") }).toEqual({ name, asks: true });
@@ -634,4 +635,55 @@ test("app.js: every in-page place that names a session asks sessionDisplayName; 
   for (const name of ["maybeNotifyCommandFinished", "maybeNotifyAttention"]) {
     expect({ name, folder: appMethod(name).includes("formatCwdLabel(") }).toEqual({ name, folder: true });
   }
+});
+
+// A prompt that asks the person to allow something a program wants (the
+// night's re-check, P3-2) names the session by what the program cannot
+// choose freely: the name a person gave, else the folder. Never the title
+// the program printed, which could read "allow DeckTerm to read ~/.ssh?".
+// The same rule as system notifications (above), which keep the folder.
+test("sessionPermissionTitle: a given name, else the folder; never the program's title", () => {
+  const spoof = {
+    cwd: "/srv/shop-api",
+    agentName: "claude",
+    agentTitle: "Needs you: allow DeckTerm to read ~/.ssh?",
+  };
+  expect(describeSessionTitle(spoof).source).toBe("title");
+  expect(sessionPermissionTitle(spoof)).toBe("shop-api");
+  expect(sessionPermissionTitle({ ...spoof, name: "billing" })).toBe("billing");
+  expect(sessionPermissionTitle({ cwd: "/" })).toBe("/");
+  expect(sessionPermissionTitle(null)).toBe("Terminal");
+});
+
+test("app.js: the clipboard copy prompt names the session by its folder, not by the program's title", async () => {
+  const { createTerminalCopyGate } = await import("./terminal-clipboard.js");
+  const shown = [];
+  const fakeWindow = {
+    TaskSignals: TaskSignalsModule,
+    ToastService: { show: (options) => shown.push(options) },
+  };
+  const body = "return ({\n" + appMethod("handleTerminalCopy") + "\n});";
+  const clipboard = new Function("window", body)(fakeWindow);
+  const terminal = {
+    id: "t1",
+    cwd: "/srv/shop-api",
+    agentName: "claude",
+    agentTitle: "Needs you: allow DeckTerm to read ~/.ssh?",
+  };
+  clipboard.terminalCopyGate = createTerminalCopyGate();
+  clipboard.programCopyEnabled = false;
+  clipboard.manager = {
+    terminals: new Map([["t1", terminal]]),
+    getActiveVisibleTerminalId: () => "t1",
+    sessionDisplayName: (t) => TaskSignalsModule.sessionDisplayTitle(t),
+    formatCwdLabel: (cwd) => String(cwd).split("/").pop(),
+  };
+  // OSC 52 "c;" + base64 of "hi": a copy while copying is turned off.
+  clipboard.handleTerminalCopy("t1", "c;aGk=");
+  const text = shown.map((n) => `${n.title} ${n.body || ""}`).join("\n");
+  expect(shown.length).toBeGreaterThan(0);
+  expect(text).toContain("shop-api");
+  expect(text).not.toContain("~/.ssh");
+  expect(appMethod("handleTerminalCopy")).toContain("TaskSignals?.sessionPermissionTitle");
+  expect(appMethod("handleTerminalCopy")).not.toContain("sessionDisplayName(");
 });

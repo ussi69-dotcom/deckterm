@@ -3235,7 +3235,14 @@ class ClipboardManager {
     const decision = gate.decide({
       terminalId,
       data,
-      label: term ? manager.sessionDisplayName(term) : "",
+      // Named by its folder (or a name the person gave), never by the
+      // title the program printed: this asks the person on the program's
+      // behalf (TaskSignals.sessionPermissionTitle).
+      label: term
+        ? window.TaskSignals?.sessionPermissionTitle?.(term) ||
+          manager.formatCwdLabel?.(term.cwd || "") ||
+          "Terminal"
+        : "",
       enabled: this.programCopyEnabled,
       focusedTerminalId: manager?.getActiveVisibleTerminalId?.() ?? null,
       replaying: Boolean(term?.clipboardReplaying),
