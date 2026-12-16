@@ -206,10 +206,13 @@ installed production service or of its reverse proxy configuration.
   route's total (6 minutes for an image, 15 for a file; `backend/services/transfers.ts`
   explains why), or on client abort. Bun's own idle rule (`idleTimeout`, 10 seconds by
   default and not set) would drop an upload whose body pauses that long before DeckTerm can
-  answer, so the two upload routes give their request 35 seconds instead. That limit is set
-  after the sign-in gates and the transfer budget but before the route's own permission check,
-  because the body is read first; DeckTerm's own 408 still ends a silent body after 30 seconds,
-  and the 35 seconds are only Bun's limit behind it. Every other request keeps Bun's 10
+  answer, so the two upload routes give their request 35 seconds instead. An upload's route
+  makes every check that needs no body (the folder's grant, the path and `onExists`, the
+  clipboard writer, the content type) before any byte of the body is read, so a refused upload
+  is answered at once and holds neither memory nor its transfer slot; a declared length over
+  the limit is refused even before those checks. The 35 seconds are set after the checks, right
+  before the read; DeckTerm's own 408 still ends a silent body after 30 seconds, and the 35
+  seconds are only Bun's limit behind it. Every other request keeps Bun's 10
   seconds, except a few listed slow reads (`backend/services/slow-answers.ts`), which get
   theirs after their checks pass, right before their first slow call; the company sign-in
   callback gets its limit once the login transaction is proven, before the person is known. The

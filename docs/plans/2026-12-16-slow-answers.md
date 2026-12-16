@@ -119,6 +119,10 @@ the slot for the route's whole total (15 minutes) with a body that trickles. Mov
 behind the route's checks is a larger change (both routes, the transfer budget and the error
 answers); it is the next step if that difference matters.
 
+**Changed later the same day** ([2026-12-16-upload-check-before-body.md](2026-12-16-upload-check-before-body.md)):
+the upload middleware no longer reads the body. The route reads it after its own checks, and the
+35 s are set right before that read, so a refused upload is answered at once and keeps Bun's 10 s.
+
 ## The rule
 
 - `allowSlowAnswer(c, "<METHOD> <path>")` calls `server.timeout(c.req.raw, seconds)` with the
@@ -177,7 +181,8 @@ answers); it is the next step if that difference matters.
 4. `DELETE /api/tasks/:id` (worktree remove, 60 s) has no body and can be cut; it is not listed
    because tasks run only without isolation and a local worktree remove is fast. Add
    `"DELETE /api/tasks/:id": 65` if that turns out wrong.
-5. The upload routes' permission checks run after the body is read (see above).
+5. The upload routes' permission checks ran after the body was read (see above); fixed in
+   [2026-12-16-upload-check-before-body.md](2026-12-16-upload-check-before-body.md).
 6. If a later Bun starts cutting requests whose body has arrived, the routes marked "no (body)"
    need numbers too; the numbers in the table are their bounds.
 

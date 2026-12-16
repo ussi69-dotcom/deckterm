@@ -13,6 +13,10 @@ release candidate.
 - With per-user isolation, a terminal's output copy is read on at once while more is waiting, as without isolation: the last notice of a burst of several megabytes arrives with the first read instead of up to about 14 seconds later (1 MiB per read every 2 seconds). A copy that became shorter than the place the server had reached (emptied, or made again) is read from its start, and a half-read notice from before is dropped instead of being completed with unrelated text; the same holds without isolation.
 - A load chip in the toolbar (CPU, RAM, Disk) that starts to warn keeps its width. Its warning sign stood in the chip's text and took about 17 px from the tab strip, so tabs became narrower, or wrapped into a second row, each time a meter crossed its warning level and moved back when it fell again; a disk 80 % full was enough to wrap five tabs at 1400 px. The sign is now drawn on the chip's top right corner.
 
+### Security
+
+- An upload that is refused is answered at once and the server no longer takes in its file first: a file sent to a folder you may not write to, with no folder or a wrong "if the name exists" choice, or a pasted picture from a person who may not paste or of a type that is not a picture. Before, the server first read the whole body into memory (up to 25 MiB, for as long as 15 minutes on a slow link) and kept one of the person's two upload slots for that time, and only then said no. Allowed uploads, their size limits and their time rules are unchanged.
+
 ## [1.0.0-rc.9] - 2026-12-16
 
 ### Fixed
