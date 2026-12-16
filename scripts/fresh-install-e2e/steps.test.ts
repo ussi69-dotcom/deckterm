@@ -169,6 +169,41 @@ describe("the job follows the guide", () => {
     expect(() => documentedBunCommand("latest")).toThrow();
   });
 
+  test("the Bun command gets one more attempt when the first fails or times out, and the job log says why", async () => {
+    const command = documentedBunCommand("1.3.5\n");
+    // Each attempt is the documented command itself, unchanged, under timeout(1).
+    expect(S.bunAttemptArgv(command)).toEqual(["timeout", "--kill-after=5", "55", "bash", "-c", command]);
+    // Two attempts and the version check fit the step's own limit.
+    expect(2 * S.BUN_ATTEMPT_RUNNER_MS).toBeLessThan(S.BUN_STEP_LIMIT_SECONDS * 1000);
+    for (const id of ["02", "S02", "R02", "G02"]) {
+      const p = [...PHASES, ...S.SIGNIN_PHASES, ...S.RESTORE_PHASES, ...S.GUIDE_PHASES].find((q) => q.id === id)!;
+      expect([id, p.limitSeconds]).toEqual([id, S.BUN_STEP_LIMIT_SECONDS]);
+    }
+    const runWith = async (codes: number[]) => {
+      const said: string[] = [];
+      const seen: Array<[string[], number]> = [];
+      const r = await S.installBunWithOneRetry(
+        command,
+        async (argv, timeoutMs) => {
+          seen.push([argv, timeoutMs]);
+          return { code: codes[seen.length - 1]!, out: "curl: (28) Operation timed out\n" };
+        },
+        (line) => said.push(line),
+      );
+      return { code: r.code, attempts: r.attempts, said, timeouts: seen.map(([, t]) => t) };
+    };
+    expect(await runWith([0])).toEqual({ code: 0, attempts: 1, said: [], timeouts: [S.BUN_ATTEMPT_RUNNER_MS] });
+    const retried = await runWith([124, 0]);
+    expect(retried.attempts).toBe(2);
+    expect(retried.code).toBe(0);
+    expect(retried.said).toEqual([
+      'the first attempt of the documented Bun command failed (it did not finish within 55 seconds and was stopped; its last line: "curl: (28) Operation timed out"); trying it once more',
+    ]);
+    const twice = await runWith([1, 1]);
+    expect(twice.code).toBe(1);
+    expect(twice.said[1]).toStartWith("the second attempt failed too (it exited with 1;");
+  });
+
   test("the guide names what the job had to do on its own (account, unzip, reaching the account's systemd)", () => {
     for (const line of ["sudo useradd --create-home --shell /bin/bash deckterm", "unzip", "XDG_RUNTIME_DIR=/run/user/"]) {
       expect([line, guide.includes(line)]).toEqual([line, true]);
