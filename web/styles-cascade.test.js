@@ -1153,9 +1153,36 @@ test("a photo's remove button: a 44 px tap area on touch only, never reaching up
       inset: undefined,
       top: "0",
     });
+    // The area is placed inside the button's 1 px border.
     const size = px(resolve(button, "width"));
     expect(size).toBe(24);
-    expect(size - px(get("left")) - px(get("right"))).toBe(44);
-    expect(size - px(get("bottom"))).toBe(44);
+    const inner = size - 2 * px(resolve(button, "border").split(" ")[0]);
+    expect(inner - px(get("left")) - px(get("right"))).toBe(44);
+    expect(inner - px(get("bottom"))).toBe(44);
   }
+});
+
+test("a photo's remove-button area stays off its neighbour and off the text box", () => {
+  const coarse = (media) => media.includes("(pointer: coarse)");
+  // The button sticks out of its thumbnail by -right; its area by a further
+  // -right of the area. On touch the space between two thumbnails must be
+  // wider than both, so the area never lies over the next thumbnail (whose
+  // own area starts inside that thumbnail, far from this one).
+  const overhang = -px(resolve(".compose-sheet-image-remove", "right"));
+  for (const [scope, media] of [
+    ["body.chrome-mobile ", () => false],
+    ["", coarse],
+  ]) {
+    const gap = px(resolve(`${scope}.compose-sheet-images`, "column-gap", media));
+    const border = px(resolve(".compose-sheet-image-remove", "border").split(" ")[0]);
+    const reach =
+      overhang - border - px(resolve(`${scope}.compose-sheet-image-remove::before`, "right", media));
+    expect({ scope, clear: gap - reach > 0 }).toEqual({ scope, clear: true });
+  }
+  // Above: the button's top (-8 px over the thumbnail) stays below the text
+  // box, which ends the tray's top padding plus the panel's gap higher up.
+  const buttonTop = px(resolve(".compose-sheet-image-remove", "top"));
+  const trayPadTop = px(resolve(".compose-sheet-images", "padding").split(" ")[0]);
+  const panelGap = px(resolve(".compose-sheet-panel", "gap"));
+  expect(-buttonTop).toBeLessThan(trayPadTop + panelGap);
 });

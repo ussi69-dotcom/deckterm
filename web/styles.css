@@ -7042,7 +7042,10 @@ body.chrome-mobile .compose-sheet-photo {
 }
 
 /* A small round x on the corner. On touch an invisible area makes it a 44 px
-   target; it grows sideways and down only, never over the text box above. */
+   target; it grows sideways and down only, never over the text box above,
+   and the thumbnails stand wider apart there (22 px) so that the area (it
+   reaches 20 px past its thumbnail) never lies over the next thumbnail. The
+   area sits inside the button's 1 px border: 22 + 11 + 11 = 44. */
 .compose-sheet-image-remove {
   position: absolute;
   top: -8px;
@@ -7060,23 +7063,31 @@ body.chrome-mobile .compose-sheet-photo {
   cursor: pointer;
 }
 
+body.chrome-mobile .compose-sheet-images {
+  column-gap: 22px;
+}
+
 body.chrome-mobile .compose-sheet-image-remove::before {
   content: "";
   position: absolute;
   top: 0;
-  right: -10px;
-  bottom: -20px;
-  left: -10px;
+  right: -11px;
+  bottom: -22px;
+  left: -11px;
 }
 
 @media (pointer: coarse) {
+  .compose-sheet-images {
+    column-gap: 22px;
+  }
+
   .compose-sheet-image-remove::before {
     content: "";
     position: absolute;
     top: 0;
-    right: -10px;
-    bottom: -20px;
-    left: -10px;
+    right: -11px;
+    bottom: -22px;
+    left: -11px;
   }
 }
 
