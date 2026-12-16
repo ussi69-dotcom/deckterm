@@ -1,5 +1,5 @@
-// The agent's own session title, shown on its tab and its Agents row in
-// place of the folder name (audit 2026-12-11, H3: two agents in one folder
+// The agent's own session title, shown on its tab, its Agents row and every
+// other place that names the session, in place of the folder name (audit 2026-12-11, H3: two agents in one folder
 // could not be told apart). The window title (OSC 0 / OSC 2) is text a
 // program prints, so it is cleaned here, on the server, before it is sent
 // with the session list, and the page draws it as text only. It names a
@@ -27,6 +27,13 @@ const INVISIBLE_RE = /[\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}]/gu;
 // animate at the start of their title ("✳ ", "⠋ ", "◐ ", Codex's "[ ! ] ").
 // A symbol stuck to a letter or a digit ("#123", "(wip)") is kept.
 const LEADING_GLYPHS_RE = /^(?:[^\p{L}\p{N}\s]+(?:\s+|$))+/u;
+// Status words an agent puts in front of its task, as the first of the
+// " | " parts it separates its title with. Taken from the recorded titles
+// (backend/fixtures/agent-screens), not guessed: Codex 0.163, 0.171 and
+// 0.177.1 show "[ ! ] Action Required | Create hello.txt with hi | scratch"
+// while they wait for an answer and "Create hello.txt with hi | scratch"
+// otherwise. Claude Code's titles carry no status words (only its glyph).
+const STATUS_PART_RE = /^action required\s+\|\s+/i;
 
 /** The title to show for an agent's raw window title; "" means no title. */
 export function cleanAgentTitle(raw: unknown): string {
@@ -37,8 +44,11 @@ export function cleanAgentTitle(raw: unknown): string {
     .replace(/\s+/gu, " ")
     .trim()
     .replace(LEADING_GLYPHS_RE, "");
-  const chars = Array.from(words);
-  if (chars.length <= AGENT_TITLE_MAX_CHARS) return words;
+  // Never empty because of it: status words alone stay.
+  const task = words.replace(STATUS_PART_RE, "");
+  const shown = task.trim() ? task : words;
+  const chars = Array.from(shown);
+  if (chars.length <= AGENT_TITLE_MAX_CHARS) return shown;
   return chars.slice(0, AGENT_TITLE_MAX_CHARS - 1).join("").trimEnd() + "…";
 }
 

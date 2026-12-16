@@ -21,13 +21,37 @@ describe("cleanAgentTitle", () => {
     expect(cleanAgentTitle("⠸ Create a file named hello.txt containing the ... | scratch")).toBe(
       "Create a file named hello.txt containing the ... | scratch",
     );
+    expect(cleanAgentTitle("Create hello.txt with hi | scratch")).toBe("Create hello.txt with hi | scratch");
+  });
+
+  // The recorded titles (backend/fixtures/agent-screens). Codex 0.163,
+  // 0.171 and 0.177.1 put "Action Required" in front of the task while they
+  // wait for an answer, as the first of the " | " parts Codex itself uses:
+  //   waiting  "[ ! ] Action Required | Create hello.txt with hi | scratch"
+  //   idle     "Create hello.txt with hi | scratch"                  (0.171)
+  //   working  "\u2838 Create a file named hello.txt containing the ... | scratch"
+  // Claude Code keeps one topic behind its glyph in every state:
+  //   "\u2733 Folder listing with Bash" (working, idle, blocked, 2.1.330).
+  // The status words go like the glyph, so a waiting Codex tab keeps its task.
+  test("drops the status words an agent puts in front of its task", () => {
     expect(cleanAgentTitle("[ ! ] Action Required | Create hello.txt with hi | scratch")).toBe(
-      "Action Required | Create hello.txt with hi | scratch",
+      cleanAgentTitle("Create hello.txt with hi | scratch"),
     );
     expect(cleanAgentTitle("[ . ] Action Required | Create hello.txt with hi | scratch")).toBe(
-      "Action Required | Create hello.txt with hi | scratch",
+      "Create hello.txt with hi | scratch",
     );
-    expect(cleanAgentTitle("Create hello.txt with hi | scratch")).toBe("Create hello.txt with hi | scratch");
+    expect(cleanAgentTitle("[ . ] Action Required | Create bye.txt | x1")).toBe("Create bye.txt | x1");
+    expect(cleanAgentTitle("[ . ] Action Required | Create hello.txt containing hi | scratch")).toBe(
+      "Create hello.txt containing hi | scratch",
+    );
+    expect(cleanAgentTitle("\u2733 Folder listing with Bash")).toBe("Folder listing with Bash");
+  });
+
+  test("keeps status words that are all there is, or part of the task", () => {
+    expect(cleanAgentTitle("[ ! ] Action Required")).toBe("Action Required");
+    expect(cleanAgentTitle("[ ! ] Action Required | ")).toBe("Action Required |");
+    expect(cleanAgentTitle("Fix the Action Required banner | web")).toBe("Fix the Action Required banner | web");
+    expect(cleanAgentTitle("Action Required: rotate the keys")).toBe("Action Required: rotate the keys");
   });
 
   test("keeps symbols that belong to the words", () => {
