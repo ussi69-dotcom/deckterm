@@ -1,12 +1,28 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp, mkdir, rm, access } from "node:fs/promises";
+import { connect } from "node:net";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   initializeFoundationState,
   recordTerminalSession,
 } from "./services/foundation-state";
+
+/** One raw request on its own connection; the whole answer as text. */
+function rawRequest(port: number, text: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket = connect(port, "127.0.0.1");
+    let answer = "";
+    socket.setTimeout(5_000, () => socket.destroy(new Error("no answer within 5 s")));
+    socket.on("connect", () => socket.write(text));
+    socket.on("data", (chunk) => {
+      answer += chunk.toString("latin1");
+    });
+    socket.on("close", () => resolve(answer));
+    socket.on("error", reject);
+  });
+}
 
 test("preflight is inert and a second process cannot migrate/reconcile the same state on another port", async () => {
   const dir = await mkdtemp(join(tmpdir(), "deckterm-preflight-"));
@@ -86,6 +102,12 @@ test("preflight is inert and a second process cannot migrate/reconcile the same 
     expect((await fetch(`http://127.0.0.1:${port}/api/terminals`)).status).toBe(
       404,
     );
+    // A request without a host reaches Bun.serve with a bare path where a
+    // URL should be: the candidate's own 404, never Bun's development page
+    // with the error text, lines of source and the release's path.
+    const bare = await rawRequest(port, "GET /zzz/api/health HTTP/1.0\r\n\r\n");
+    expect(bare.split("\r\n")[0]).toBe("HTTP/1.1 404 Not Found");
+    expect(bare.endsWith("\r\n\r\nPreflight only")).toBe(true);
     expect(first.exitCode).toBeNull();
     const second = spawn();
     const stderr = new Response(second.stderr).text();

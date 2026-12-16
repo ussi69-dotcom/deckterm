@@ -25,6 +25,7 @@
 # Debian and Ubuntu only (it uses apt-get download and dpkg-deb). The work
 # folder is a new temporary folder that is removed at the end.
 set -euo pipefail
+unset CDPATH # with it, a relative cd looks in other folders first and prints the one it chose
 umask 022
 
 TMUX_VERSION="3.8"

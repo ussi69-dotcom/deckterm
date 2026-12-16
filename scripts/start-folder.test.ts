@@ -408,6 +408,50 @@ describe("every Bun start in scripts/**/*.sh reads no configuration from the cal
 
 // ── Part 2: the changed wrappers, started from a planted folder ───────────
 
+// With CDPATH in the environment, "cd" with a relative name looks in those
+// folders first and prints the folder it chose. A script's own-folder line,
+// $(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd), then captures two lines when
+// the script is started by a relative path. Every script that changes folder
+// unsets CDPATH before its first change of folder.
+describe("no script lets an inherited CDPATH choose a folder", () => {
+  /** Files that are only ever sourced, with who unsets CDPATH for them. */
+  const SOURCED_ONLY: Record<string, string[]> = {
+    "scripts/root-helper-lines.sh": ["scripts/rollback.sh", "scripts/upgrade.sh"],
+  };
+  const firstCd = (masked: string[]) => masked.findIndex((line) => new RegExp(CD.source).test(line));
+  const unsetLine = (masked: string[]) => masked.findIndex((line) => /^unset CDPATH(?:\s|$)/.test(line));
+  const files = [...shellScripts(), "tests/unit-gate.sh"];
+
+  test("the rule sees the scripts that change folder", () => {
+    const changing = files.filter((file) => firstCd(maskShell(readFileSync(join(repoRoot, file), "utf8"))) >= 0);
+    expect(changing).toContain("scripts/deploy_release.sh");
+    expect(changing).toContain("scripts/install.sh");
+    expect(changing).toContain("tests/unit-gate.sh");
+    expect(changing.length).toBeGreaterThan(12);
+  });
+
+  for (const file of files) {
+    test(file, () => {
+      const masked = maskShell(readFileSync(join(repoRoot, file), "utf8"));
+      const cd = firstCd(masked);
+      if (cd < 0) return;
+      const sourcers = SOURCED_ONLY[file];
+      if (sourcers) {
+        // A sourced file runs in its sourcer's shell: each sourcer unsets it.
+        for (const sourcer of sourcers) {
+          expect(unsetLine(maskShell(readFileSync(join(repoRoot, sourcer), "utf8"))), sourcer).toBeGreaterThanOrEqual(0);
+        }
+        return;
+      }
+      const unset = unsetLine(masked);
+      expect(
+        unset >= 0 && unset < cd,
+        file + ": 'unset CDPATH' must stand on a line of its own before the first change of folder (line " + (cd + 1) + ")",
+      ).toBe(true);
+    });
+  }
+});
+
 describe("the changed wrappers never run a bunfig.toml preload from the folder they are started in", () => {
   const scratch = mkdtempSync(join(tmpdir(), "dk-start-folder-"));
   afterAll(() => rmSync(scratch, { recursive: true, force: true }));

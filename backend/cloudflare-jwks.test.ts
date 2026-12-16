@@ -81,6 +81,12 @@ test("signed Cloudflare JWT validation caches fresh keys, refreshes expiry/rotat
     expect(await check("malformed")).toBe(401);
     const signed = await token();
     expect(await check(signed.slice(0, -8) + "AAAAAAAA")).toBe(401);
+    // A key id that names a property every object inherits is an unknown key
+    // (401). Up to @hono/cloudflare-access 0.4.0 the lookup took the inherited
+    // value for a key, the signature check threw and the answer was a 500.
+    for (const kid of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+      expect(await check(await token(0, {}, { kid })), kid).toBe(401);
+    }
   } finally {
     Date.now = originalNow;
     globalThis.fetch = originalFetch;

@@ -18,6 +18,7 @@
 # of the release now running, the end of a successful rollback says that this
 # needs no action; it only prints and never changes the exit status.
 set -euo pipefail
+unset CDPATH # with it, a relative cd looks in other folders first and prints the one it chose
 umask 077
 
 readonly release_id_pattern='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'

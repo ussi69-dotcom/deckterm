@@ -38,6 +38,7 @@
 # (the heredoc below); deploy/needrestart/deckterm.conf is the same text for
 # people who read the repository, and a test keeps the two identical.
 set -euo pipefail
+unset CDPATH # with it, a relative cd looks in other folders first and prints the one it chose
 umask 022
 # Only system folders: never a program found through the caller's PATH.
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

@@ -18875,6 +18875,44 @@ export async function reapScheduledTerminalClosures(
   }
 }
 
+// What Bun.serve does with an error nobody caught, unless NODE_ENV is
+// "production" (no DeckTerm unit sets it): it answers with its development
+// page, which carries the error text, the lines of source around it, the
+// file's full path and the working folder. DeckTerm never sends that page:
+// both servers below set "development: false" and answer through this.
+export function unhandledRequestError(error: unknown): Response {
+  console.error("[http] a request failed with an error nobody caught:", error);
+  return new Response("Internal Server Error", {
+    status: 500,
+    headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": NO_STORE_CACHE_CONTROL,
+    },
+  });
+}
+
+// A request without a host (HTTP/1.0, or an empty Host line) reaches
+// Bun.serve with a bare path where a URL should be. Nothing a browser or a
+// proxy sends looks like that, and Hono before 4.13.23 routed such a path
+// with its first segment cut off, so it is answered here and never routed.
+export function requestUrlOrNull(request: Request): URL | null {
+  try {
+    return new URL(request.url);
+  } catch {
+    return null;
+  }
+}
+
+export function badRequestWithoutHost(): Response {
+  return new Response("Bad Request", {
+    status: 400,
+    headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": NO_STORE_CACHE_CONTROL,
+    },
+  });
+}
+
 export async function startWebServer(host: string, port: number) {
   const lease = acquireStateOwnership(DECKTERM_STATE_DIR);
   const ownership = {
@@ -19124,10 +19162,12 @@ async function startOwnedWebServer(
     const candidate = Bun.serve({
       hostname: host,
       port,
+      development: false,
+      error: unhandledRequestError,
       fetch(request) {
         if (
           request.method !== "GET" ||
-          new URL(request.url).pathname !== "/api/health"
+          requestUrlOrNull(request)?.pathname !== "/api/health"
         )
           return new Response("Preflight only", { status: 404 });
         return Response.json({
@@ -19296,9 +19336,12 @@ async function startOwnedWebServer(
     port,
     hostname: host,
     maxRequestBodySize: 26 * 1024 * 1024,
+    development: false,
+    error: unhandledRequestError,
 
     async fetch(req, server) {
-      const url = new URL(req.url);
+      const url = requestUrlOrNull(req);
+      if (!url) return badRequestWithoutHost();
       if (
         url.pathname.startsWith("/ws/") &&
         !browserRequestAllowed(req, boundary, true)

@@ -7,6 +7,7 @@
 #
 # E2 (admin guide) documents this; the script is the source of truth.
 set -euo pipefail
+unset CDPATH # with it, a relative cd looks in other folders first and prints the one it chose
 
 SERVICE_USER=""
 NAMESPACE="deckterm"

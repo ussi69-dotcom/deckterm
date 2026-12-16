@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset CDPATH # with it, a relative cd looks in other folders first and prints the one it chose
 umask 077
 
 deploy_root=${DEPLOY_ROOT:-$HOME/apps/deckterm}

@@ -41,7 +41,7 @@ form; switches take only `1` or `0`. The bounds are in
 | `DECKTERM_TASK_PROVIDERS` | `codex,claude` | Agents tasks may use. |
 | `DECKTERM_OPERATOR_TMUX_DIR` | `/tmp/tmux-<uid>` | Folder of the operator tmux sockets listed in the Agents panel. |
 | `DECKTERM_OPERATOR_TMUX_BIN` | `/usr/bin/tmux` | tmux program of the operator sessions. |
-| `OPENCODE_WEB_DEBUG` | unset | `1` turns debug logging on (traffic and lifecycle detail). Failures print as one error line each without it. |
+| `OPENCODE_WEB_DEBUG` | unset | `1` turns debug logging on (traffic and lifecycle detail). Failures print as one error line each without it. With `1` the answer to a failed API request also carries the error's text: keep it off on a server other people reach. |
 | `DECKTERM_SHUTDOWN_GRACE_MS` | `5000` | On a stop, how long DeckTerm waits for requests and database writes in flight before it exits (0 to 60000; keep it below the unit's `TimeoutStopSec`). tmux sessions are never ended by a stop. |
 | `DECKTERM_PIPE_LOG_MAX_MB` | `16` | Disk space, in MiB, one tmux terminal's pipe log (the copy of its output DeckTerm reads for markers and notifications) may use before what the server has already read is freed. Not used with per-user isolation on: there the root helper's copy program keeps each log at about 16 MiB, a fixed value. |
 | `DECKTERM_HEALTH_MIN_FREE_MB` | `512` | Free space in the state folder, in MiB, below which the health check reports a warning (`0`: no floor). A warning keeps `/api/health` at 200. |
@@ -89,7 +89,7 @@ form; switches take only `1` or `0`. The bounds are in
 | `DECKTERM_SESSION_RETENTION_DAYS` | `30` | Days ended session rows are kept. |
 | `DECKTERM_STATE_EVENT_RETENTION_DAYS` | `2` | Days replay-only state events are kept, also for live sessions. |
 | `DECKTERM_RETENTION_DISABLED` | unset | `1` turns the retention job off. |
-| `DECKTERM_BACKUP_KEEP` | `7` | Backup sets kept by `scripts/backup-state.sh`: the timer units set it; a hand-run reads it from the release's settings file. A value that is not a number deletes no older set and says so. |
+| `DECKTERM_BACKUP_KEEP` | `7` | Backup sets kept by `scripts/backup-state.sh`: the timer units set it; a hand-run reads it from the release's settings file. A value that is not a number deletes no older set and says so, and so does a settings file that cannot be read or is a link whose target is gone. |
 | `DECKTERM_DOCTOR_ENV` | the running unit's first `EnvironmentFile=`, else `.env` in the working folder | Settings file the Setup doctor reads. |
 | `DECKTERM_DOCTOR_SCRIPT` | `scripts/doctor.sh` | Command-line doctor the Setup panel runs. |
 | `DECKTERM_VAPID_PUBLIC_KEY`, `DECKTERM_VAPID_PRIVATE_KEY`, `DECKTERM_VAPID_SUBJECT` | unset | Key pair and contact for background push notifications (`docs/operations-guide.md`). |

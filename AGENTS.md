@@ -40,8 +40,14 @@ bun run typecheck
 bun run build
 bun run assets:check
 bun run test:unit
+bash tests/unit-gate.sh           # The same unit gate with a home folder of its own
 bun run test:e2e:smoke
 ```
+
+On a machine that also runs DeckTerm from the same account, run unit tests
+through `bash tests/unit-gate.sh` (it also takes the arguments of `bun test`):
+with your own home folder a test that falls back to the default state folder
+would reach the live `~/.deckterm`.
 
 Run browser tests only against development on port `4174`, never production on
 `4173`. `bun run start` starts the application using its current environment; it

@@ -1,5 +1,5 @@
 import { ApiRequest as Request } from "./test-support/api-request";
-import { afterAll, afterEach, beforeAll, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, mock, setDefaultTimeout, test } from "bun:test";
 import {
   mkdirSync,
   mkdtempSync,
@@ -34,6 +34,13 @@ import {
  * reports this account's uid and gid as the person's (and maps them back in
  * the identities it is handed), as a real drop to that uid would.
  */
+
+// Every case starts the file helper as a real process several times. A CI
+// runner needs about three times as long for that as a developer's machine,
+// which puts the slowest case (a replace, then Undo) at Bun's default of five
+// seconds: it timed out there on 15 December 2026 after passing for days. The
+// limit is for this file's cases and hooks; it is set before any is declared.
+setDefaultTimeout(20_000);
 
 const HELPER = join(import.meta.dir, "..", "scripts", "broker", "deckterm-fs-helper");
 const REAL_UID = process.getuid!();

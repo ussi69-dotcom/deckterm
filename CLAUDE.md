@@ -27,13 +27,15 @@ bun install
 bun run dev                                          # DECKTERM_RUNTIME_ENV=development, serves on 4174
 bun run test:unit                                    # Bun test runner — the canonical correctness gate
 bun test ./backend/foundation-c1.test.ts -t "name"   # single file / single test
+bash tests/unit-gate.sh                              # the same gate with a home folder of its own and a clean environment
+bash tests/unit-gate.sh ./backend/x.test.ts -t "name" # one file or one test that way
 bun run test:e2e:smoke                               # Playwright; bun run test:e2e for full suite, test:all for both
 cd tests && PW_BASE_URL=http://localhost:4174 npx playwright test some.spec.ts
 ```
 
 - `bun x tsc --noEmit` is **green and a hard CI gate** (since 2026-07-02, Track A6a) — keep it green; tests remain the primary correctness gate.
 - That check reads `backend/` only; `bun run typecheck:scripts` (`tsc --noEmit -p tsconfig.scripts.json`) type-checks `scripts/` with the same strictness and is a second CI gate.
-- Tests that start a tmux server need a socket path under 100 characters: run them with a short `TMPDIR` (e.g. `mktemp -d /tmp/dk.XXXX`) when the working folder is deep.
+- **Where DeckTerm also runs from the same account (the dev host does), run tests through `bash tests/unit-gate.sh`, never with your own home folder.** A test that falls back to "the default state folder" would otherwise reach the live `~/.deckterm`; on 2026-12-14 a driver test wrote backup sets into production's backups folder that way. The script gives the tests a home of their own (`DECKTERM_GATE_HOME`, default `~/.cache/deckterm-gate-home`, never below `/tmp`: the product refuses a home there), an environment with nothing of the caller's but `PATH` (no service settings leak in), a short `TMPDIR` (a tmux socket path must stay under 100 characters) and a state folder that does not exist yet, and it fails when a `.deckterm` folder appears in that home. CI runs `bun run test:unit` directly: a runner's home is a fresh one. Tests that copy files from the checkout must set the copies' modes themselves (a checkout made under umask 002 has group-writable files).
 - `test:unit` lists every unit-test file explicitly. New `*.test.ts`/`*.test.js` must be added to that script in `package.json` or CI skips it. Foundation-bearing API tests (`foundation-c2`, `foundation-bootstrap`, `foundation-tunnel`) run as **separate chained `bun test` invocations** in that script because of the foundation-state singleton — keep that structure when adding similar tests.
 
 ## Architecture

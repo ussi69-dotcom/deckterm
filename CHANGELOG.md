@@ -7,6 +7,20 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.7] - 2026-12-15
+
+### Fixed
+
+- The backup command `scripts/backup-state.sh` deletes no older backup set when its release's settings file is a link whose target is gone, and says so in one line. Before, it treated the link as a missing file and kept the default of 7 sets, also where the settings named a larger number. Only a name with nothing behind it counts as "no settings file" now: a file that cannot be looked at deletes nothing either.
+- The release driver `scripts/deploy_release.sh` takes a relative `SOURCE_DIR` for a release that carries a manifest. It checked the manifest from its own folder, where the relative path named another folder, and refused the release with a sentence about a manifest that does not match. The driver now makes the path absolute once, against the folder it was started in, and follows links the way its own check of the folder does, so the folder it checked is the folder it copies.
+- A sign-in token from Cloudflare Access whose key id names a property every JavaScript object has (`constructor`, `__proto__`) is refused with 401, like any other unknown key. Before, such a request ended in a server error (500); no such token was ever accepted. The fix is in `@hono/cloudflare-access` 0.4.1 (from 0.4.0).
+- The shell commands in `scripts/` (the installer, upgrade, rollback, the release drivers, the backup commands and the others) and `tests/unit-gate.sh` no longer follow a `CDPATH` inherited from the shell they are started in. With that variable exported and a command started by a relative path, `cd` could choose another folder and print its name, so the command mistook where its own release is and stopped with a misleading sentence (the deploy driver: "Trusted release tool is missing or unsafe"). Each command now unsets the variable first, and a test keeps every script that way.
+
+### Security
+
+- DeckTerm's server no longer answers an error nobody caught with Bun's development page. Bun sends that page (the error's text, the lines of source around it, the file's full path and the working folder) unless `NODE_ENV=production` is set, and no DeckTerm unit sets it. A request without a host (HTTP/1.0, or an empty `Host` line) brought it up, because the server read a bare path as a URL. With the default bind (`HOST=127.0.0.1`) such a request can only come from the machine itself, because a proxy or a tunnel always names the host; where `HOST` is another address, it can come from whoever reaches that address. It now gets a plain `400 Bad Request`, and an error nobody caught gets a plain `500 Internal Server Error` and one entry in the journal.
+- Hono, the web framework DeckTerm runs on, goes from 4.13.18 to 4.13.27, the newest release of its version 4 line. That line carries the Hono project's security fixes of November and December 2026 (how a request without a host is routed on Bun, route parameters with a pattern, a method name that is an inherited property, stricter cookies and file types). As checked on 15 December 2026, none of them could be reached in DeckTerm: it uses none of the affected features, Bun refuses such a method name, and DeckTerm's server answers a request without a host itself, before Hono sees it. The update keeps DeckTerm on the line that gets Hono's security fixes (until the end of April 2027).
+
 ## [1.0.0-rc.6] - 2026-12-14
 
 ### Fixed

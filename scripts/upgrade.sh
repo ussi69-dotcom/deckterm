@@ -38,6 +38,7 @@
 # prints: it never runs the root step or sudo, and its outcome never changes
 # this command's exit status.
 set -euo pipefail
+unset CDPATH # with it, a relative cd looks in other folders first and prints the one it chose
 umask 077
 
 readonly release_repo="ussi69-dotcom/deckterm"

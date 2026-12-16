@@ -7,6 +7,7 @@
 #
 #   sudo scripts/isolation-e2e/setup-accounts.sh
 set -euo pipefail
+unset CDPATH # with it, a relative cd looks in other folders first and prints the one it chose
 
 USERS=("dtalice" "dtbob" "dtcarol")
 GROUP="deckterm-users"
