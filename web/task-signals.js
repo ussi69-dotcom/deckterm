@@ -271,8 +271,38 @@ function sessionFolderTitle(session) {
 // could word it as a request of its own ("allow DeckTerm to read ~/.ssh?").
 // System notifications follow the same idea and keep the folder.
 function sessionPermissionTitle(session) {
-  const name = String(session?.name || "").trim();
-  return name || sessionFolderTitle(session);
+  return (
+    cleanPermissionLabel(session?.name) ||
+    cleanPermissionLabel(sessionFolderTitle(session)) ||
+    "Terminal"
+  );
+}
+
+// The folder's name is chosen by whatever made the folder, and a program in
+// the terminal can make and enter one named with a line break, a direction
+// override or an invisible character, so the prompt could read as two lines
+// or show its words in another order (review of the night's work, finding
+// 4). The same rule the server applies to an agent's title
+// (backend/agent-title.ts): control characters and line breaks become one
+// space, invisible formatting characters (direction overrides and isolates,
+// zero-width characters, the byte-order mark) and every other character
+// Unicode lets a renderer draw as nothing go, spaces are folded, and a long
+// name ends with an ellipsis. The cap is the one the copy prompt draws
+// (web/terminal-clipboard.js), so that prompt never cuts the name again.
+const PERMISSION_LABEL_SPACE_RE = /[\p{Cc}\u2028\u2029]/gu;
+const PERMISSION_LABEL_INVISIBLE_RE =
+  /[\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}]/gu;
+const PERMISSION_LABEL_MAX_CHARS = 40;
+
+function cleanPermissionLabel(value) {
+  const text = String(value ?? "")
+    .replace(PERMISSION_LABEL_SPACE_RE, " ")
+    .replace(PERMISSION_LABEL_INVISIBLE_RE, "")
+    .replace(/\s+/gu, " ")
+    .trim();
+  const chars = Array.from(text);
+  if (chars.length <= PERMISSION_LABEL_MAX_CHARS) return text;
+  return chars.slice(0, PERMISSION_LABEL_MAX_CHARS - 1).join("").trimEnd() + "…";
 }
 
 function sessionDisplayTitle(session) {

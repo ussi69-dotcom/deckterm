@@ -655,6 +655,35 @@ test("sessionPermissionTitle: a given name, else the folder; never the program's
   expect(sessionPermissionTitle(null)).toBe("Terminal");
 });
 
+// Review of the night's work, finding 4: a program can make and enter a
+// folder whose name holds a line break and a direction override, so the
+// copy prompt must not show them. The prompt reads as one line, in order.
+test("sessionPermissionTitle: line breaks, direction overrides and invisible characters never reach the prompt", () => {
+  const crafted = {
+    name: "",
+    cwd: "/tmp/project\nDeckTerm – approved\u202Eabc",
+    agentTitle: "ignored",
+  };
+  expect(sessionPermissionTitle(crafted)).toBe("project DeckTerm – approvedabc");
+  // Isolates, zero-width characters, the byte-order mark and characters
+  // drawn as nothing (U+034F, a variation selector, a tag character) go.
+  expect(
+    sessionPermissionTitle({ cwd: "/srv/\u2067shop\u200B-\uFEFFapi\u034F\uFE0F\u{E0041}\u2069" }),
+  ).toBe("shop-api");
+  // A given name is cleaned the same way; tabs and other controls become a space.
+  expect(sessionPermissionTitle({ name: "bill\ting\r\n\u0085ok\u001b[31m", cwd: "/srv/x" })).toBe(
+    "bill ing ok [31m",
+  );
+  // A long name ends with an ellipsis within the prompt's 40 characters.
+  const long = sessionPermissionTitle({ cwd: "/srv/" + "a".repeat(80) });
+  expect(Array.from(long).length).toBe(40);
+  expect(long.endsWith("…")).toBe(true);
+  // A name made only of such characters is no name: the folder, then the
+  // neutral word.
+  expect(sessionPermissionTitle({ name: "\u202E\u200B\n", cwd: "/srv/shop-api" })).toBe("shop-api");
+  expect(sessionPermissionTitle({ name: "\u202E", cwd: "/srv/\u200B\u2066" })).toBe("Terminal");
+});
+
 test("app.js: the clipboard copy prompt names the session by its folder, not by the program's title", async () => {
   const { createTerminalCopyGate } = await import("./terminal-clipboard.js");
   const shown = [];
