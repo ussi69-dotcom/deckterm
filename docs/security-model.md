@@ -202,7 +202,10 @@ installed production service or of its reverse proxy configuration.
   nothing the upgrade's own status did not.
 - File uploads are limited to 25 MiB plus 64 KiB multipart overhead; clipboard images to
   10 MiB plus that overhead. The server counts actual request bytes before parsing a form,
-  including chunked requests, and cancels an upload after 30 seconds or client abort. The
+  including chunked requests, and cancels an upload after 30 seconds without a byte, at its
+  route's total (6 minutes for an image, 15 for a file; `backend/services/transfers.ts`
+  explains why), or on client abort. Bun itself closes a connection that sends nothing for
+  about 10 seconds (its default `idleTimeout`). The
   shared transfer budget admits at most two transfers per actor and eight globally; downloads
   hold their slot through EOF, cancellation, or error. Brokered file upload remains capped at
   the 2 MiB editor-file limit.
