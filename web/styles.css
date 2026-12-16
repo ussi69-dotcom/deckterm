@@ -4016,8 +4016,8 @@ body.touch-input-mode .xterm .composition-view.active {
    was enough to wrap five tabs at 1400 px into a second row). */
 .server-stats .stat.warning::before {
   position: absolute;
-  top: -6px;
-  right: -5px;
+  top: -3px;
+  right: -3px;
   margin-right: 0;
   padding: 0 1px;
   border-radius: var(--radius-sm);
