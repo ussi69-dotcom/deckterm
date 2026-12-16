@@ -202,15 +202,23 @@ group whose id is its pid, without a controlling terminal (no `setsid` binary is
   arguments, same environment, both pipes to their end, decoded as Response.text() did (a byte
   order mark dropped, invalid bytes replaced); a failed read is thrown, as before.
 - Git exits by itself before the limit while a pipe is still open (a background child of a hook
-  that left the group holds it): the pipes get an idle limit of 1 s (`GROUP_DRAIN_MS`): the reads
-  go on while output arrives and stop only after 1 s without a byte, and only after the reads had
-  a whole turn of the event loop (so a late loop never cuts output that was waiting in the pipe).
-  The call then returns git's own exit code with everything read, marked `pipesHeld`. Nothing is
-  signalled; that child is left alone, as in a terminal. This is also the path of most ordinary
-  calls (git's exit is often seen before the end of its pipes), which then end as soon as the
-  pipes do.
+  that left the group holds it): the pipes get an idle limit of 1 s (`GROUP_DRAIN_MS`): each
+  chunk with bytes starts the wait again (an empty one does not), and the wait is declared over
+  only after the reads had a whole turn of the event loop, so a late loop does not cut output that
+  was waiting in the pipe. A last bound of 3 s from git's exit (`GROUP_DRAIN_MAX_MS`) ends a pipe
+  that keeps trickling; 3 s keep a call within its limit + 3 s, under the 5 s margin of the
+  per-request limits above. Either way only the reads stop: the call returns git's own exit code
+  with everything read, marked `pipesHeld`, and says for each pipe whether its end was seen
+  (`stdoutEnded`, `stderrEnded`). Nothing is signalled; that child is left alone, as in a
+  terminal. This is also the path of most ordinary calls (git's exit is often seen before the end
+  of its pipes), which then end as soon as the pipes do. runGit (`gitCallResult` in server.ts)
+  reports success only when git ended with 0, the output was not cut AND stdout ended; when git
+  ended with 0 but stdout did not end, the call fails with "git ended, but something it started
+  kept its output open, so the result may be incomplete". For a write (a commit, a push) the
+  change may still have happened; the page's next refresh shows it (before this slice such a call
+  never answered at all). A stderr that did not end does not make a call fail.
 - The time limit, or the output limit of 64 MiB for stdout and stderr together
-  (`GROUP_OUTPUT_MAX_BYTES`), fires first: the whole group gets SIGTERM (`process.kill(-pgid,
+  (`GROUP_OUTPUT_MAX_BYTES`), fires while git has not ended: the whole group gets SIGTERM (`process.kill(-pgid,
   "SIGTERM")`), and 1 s later (`GROUP_KILL_GRACE_MS`) SIGKILL, also when the call has answered by
   then (an unref'd timer: a child that ignores SIGTERM and closed its pipes would survive
   otherwise). 1 s after the SIGKILL the reads are given up and the call answers at once, without
@@ -220,16 +228,21 @@ group whose id is its pid, without a controlling terminal (no `setsid` binary is
   "Git push/pull/fetch failed". When git wrote nothing to stderr, runGit puts a plain sentence
   there ("git did not finish within 30 seconds and was stopped", or "git wrote more than 64 MiB
   and was stopped"); no caller reads stderr in a way this changes (the not-a-repository check reads
-  git's first line, the root helper's prefixes are never this sentence).
+  git's first line, the root helper's prefixes are never this sentence). The output limit reached
+  after git ended only stops the reads. A group is stopped at most once per call, by one function
+  that also serves a call that threw.
 
-Why the signals reach only this call's processes: the SIGTERM is sent only while git has not been
-reaped (alive or a zombie, its pid cannot be given to another process, so the group id is still
-this call's). The SIGKILL after the grace may come after git was reaped and the group emptied; its
-id could then name another group only if the kernel's pid counter wrapped (pid_max, at least
-32,768 process starts) within that one second. A git that ended by itself before the limit is
-never signalled. A signal that fails for another reason than "no such group" is kept in the result
-(`signalError`). A call that throws (an observer that fails, a read error) stops what it started,
-and its timers do not outlive it except that SIGKILL.
+Why the signals reach only this call's processes: the SIGTERM is sent only while DeckTerm has not
+seen git end (its exit has not been reported here); until git is reaped its pid cannot be given to
+another process, so the group id is still this call's, and Bun reports the exit when it reaps git.
+The SIGKILL follows after the grace on a timer, which a blocked event loop can delay; by then git
+may have been reaped and the group emptied, and its id could name another group only if the
+kernel's pid counter wrapped (pid_max, at least 32,768 process starts) between that reaping and the
+SIGKILL. A git that was seen ending by itself before a limit is never signalled. A signal that fails
+for another reason than "no such group" is kept in the result (`signalError`), or logged in one line
+when the call has already answered. A call that throws (an observer that fails, a read error) first
+lets a pending report of git's exit run, then stops what it started through the same one stop;
+its timers do not outlive it except that SIGKILL.
 
 Why 64 MiB: no caller of runGit caps its output (diff, show, log and status return what git
 prints), so this is the only bound against a hook or a pathological repository filling memory

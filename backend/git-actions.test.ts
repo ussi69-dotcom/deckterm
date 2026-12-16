@@ -2474,3 +2474,120 @@ test("a pipe held with no data still ends after the idle limit, marked pipesHeld
     try { process.kill(-sleeper.pid, "SIGKILL"); } catch {}
   }
 }, 20_000);
+
+// ── runCommandGroup, fourth round (after the re-check) ──
+
+function signalLog() {
+  const sent: string[] = [];
+  return { sent, signal: (pgid: number, sig: string) => void sent.push(`${sig} ${pgid}`) };
+}
+
+test("a chunk past the size limit after the leader ended by itself signals nothing", async () => {
+  const log = signalLog();
+  let endLeader!: (code: number) => void;
+  const exited = new Promise<number>((resolve) => (endLeader = resolve));
+  // In one turn: the leader's exit, then a chunk past the limit.
+  const stdout = new ReadableStream<Uint8Array>({
+    pull: (controller) =>
+      new Promise<void>((resolve) =>
+        setImmediate(() => {
+          endLeader(0);
+          try {
+            controller.enqueue(new Uint8Array(2_000));
+          } catch {}
+          resolve();
+        }),
+      ),
+  });
+  const res = await runCommandGroup(["git", "never-runs"], {
+    timeoutMs: 10_000,
+    graceMs: 100,
+    drainMs: 100,
+    maxOutputBytes: 1_000,
+    spawn: standIn({ pid: 999_999_999, exited, stdout }),
+    signal: log.signal,
+  } as any);
+  await Bun.sleep(400); // longer than the grace: a scheduled SIGKILL would have come
+  expect(res.tooLarge).toBe(true);
+  expect(log.sent).toEqual([]);
+});
+
+test("a group is stopped once per call, also when a read error follows the time limit", async () => {
+  const log = signalLog();
+  const never = new Promise<number>(() => {});
+  let failRead!: (err: Error) => void;
+  const stdout = new ReadableStream<Uint8Array>({
+    start: (controller) => {
+      failRead = (err) => controller.error(err);
+    },
+  });
+  const held = new ReadableStream<Uint8Array>({ start() {} });
+  const call = runCommandGroup(["git", "never-runs"], {
+    timeoutMs: 100,
+    graceMs: 200,
+    drainMs: 100,
+    spawn: standIn({ pid: 999_999_999, exited: never, stdout, stderr: held }),
+    signal: log.signal,
+  } as any);
+  setTimeout(() => failRead(new Error("read failed")), 150);
+  await expect(call).rejects.toThrow("read failed");
+  await Bun.sleep(500); // every SIGKILL timer has run by now
+  expect(log.sent).toEqual(["SIGTERM 999999999", "SIGKILL 999999999"]);
+});
+
+test("after the leader's exit the drain has a last bound: a trickle or empty chunks cannot hold the call", async () => {
+  for (const chunk of [new Uint8Array([120]), new Uint8Array(0)]) {
+    const log = signalLog();
+    const trickle = new ReadableStream<Uint8Array>({
+      pull: (controller) =>
+        new Promise<void>((resolve) =>
+          setTimeout(() => {
+            try {
+              controller.enqueue(chunk);
+            } catch {}
+            resolve();
+          }, 30),
+        ),
+    });
+    const started = performance.now();
+    const res = (await runCommandGroup(["git", "never-runs"], {
+      timeoutMs: 60_000,
+      drainMs: 200,
+      drainMaxMs: 1_000,
+      spawn: standIn({ pid: 999_999_999, exited: Promise.resolve(0), stdout: trickle }),
+      signal: log.signal,
+    } as any)) as any;
+    // The last bound (1 s) or, for empty chunks, the idle limit; room for load.
+    expect(performance.now() - started).toBeLessThan(8_000);
+    expect(res.code).toBe(0);
+    expect(res.stdoutEnded).toBe(false);
+    expect(res.pipesHeld).toBe(true);
+    expect(log.sent).toEqual([]);
+  }
+}, 30_000);
+
+test("runGit never reports success for an output that did not end", async () => {
+  const { gitCallResult } = (await import("./server")) as any;
+  const base = {
+    code: 0,
+    stdout: "partial",
+    stderr: "",
+    timedOut: false,
+    tooLarge: false,
+    pipesHeld: true,
+    pgid: 1,
+  };
+  const held = gitCallResult({ ...base, stdoutEnded: false, stderrEnded: true }, 10_000);
+  expect(held.ok).toBe(false);
+  expect(held.stderr).toContain("kept its output open");
+  // A stderr that did not end does not make a call fail.
+  const errHeld = gitCallResult({ ...base, pipesHeld: true, stdoutEnded: true, stderrEnded: false }, 10_000);
+  expect(errHeld).toEqual({ ok: true, stderr: "" });
+  const whole = gitCallResult({ ...base, pipesHeld: false, stdoutEnded: true, stderrEnded: true }, 10_000);
+  expect(whole).toEqual({ ok: true, stderr: "" });
+  const late = gitCallResult({ ...base, code: 124, timedOut: true, stdoutEnded: false, stderrEnded: false }, 30_000);
+  expect(late).toEqual({ ok: false, stderr: "git did not finish within 30 seconds and was stopped" });
+  const big = gitCallResult({ ...base, code: 143, tooLarge: true, stdoutEnded: false, stderrEnded: false }, 10_000);
+  expect(big.ok).toBe(false);
+  expect(big.stderr).toBe("git wrote more than 64 MiB and was stopped");
+});
