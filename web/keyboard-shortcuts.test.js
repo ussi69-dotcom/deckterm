@@ -1,4 +1,6 @@
 import { test, expect } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   KEYBOARD_SHORTCUTS,
   SHORTCUT_SECTIONS,
@@ -9,6 +11,8 @@ import {
   isHelpShortcut,
   formatCombo,
   compactCombos,
+  isTextEntryElement,
+  isKeyInTextField,
 } from "./keyboard-shortcuts";
 
 test("no key combination is listed twice", () => {
@@ -193,4 +197,114 @@ test("the Agents panel and Next agent shortcuts work everywhere and name their a
   expect(shortcutForAction("next-agent")).toBe("Ctrl+Shift+X");
   expect(panel.label).toMatch(/Agents panel/);
   expect(next.label).toMatch(/Next agent/);
+});
+
+
+// ── Keys typed into text fields ─────────────────────────────────────────────
+// Page-wide shortcuts must leave a text field's own keys alone (letters, Ctrl+Z
+// undo, CodeMirror's Ctrl+G and Alt+Shift+arrows) while the terminal, whose
+// keys arrive through xterm's hidden textarea, keeps every shortcut it has.
+
+const el = ({ tag = "DIV", type, editable = false, inTerminal = false } = {}) => ({
+  tagName: tag,
+  type,
+  isContentEditable: editable,
+  closest: (selector) => (inTerminal && selector === ".xterm" ? {} : null),
+});
+
+test("isTextEntryElement: text inputs, textareas, selects and editable regions", () => {
+  expect(isTextEntryElement(el({ tag: "INPUT" }))).toBe(true);
+  expect(isTextEntryElement(el({ tag: "INPUT", type: "search" }))).toBe(true);
+  expect(isTextEntryElement(el({ tag: "INPUT", type: "Number" }))).toBe(true);
+  expect(isTextEntryElement(el({ tag: "TEXTAREA" }))).toBe(true);
+  expect(isTextEntryElement(el({ tag: "SELECT" }))).toBe(true);
+  // CodeMirror's editor is a contenteditable div.
+  expect(isTextEntryElement(el({ editable: true }))).toBe(true);
+  // xterm's helper textarea is a text entry element; isKeyInTextField is the
+  // place that leaves the terminal out.
+  expect(isTextEntryElement(el({ tag: "TEXTAREA", inTerminal: true }))).toBe(true);
+  for (const type of ["checkbox", "radio", "button", "submit", "range", "file"]) {
+    expect(isTextEntryElement(el({ tag: "INPUT", type }))).toBe(false);
+  }
+  expect(isTextEntryElement(el({ tag: "BUTTON" }))).toBe(false);
+  expect(isTextEntryElement(el())).toBe(false);
+  expect(isTextEntryElement(null)).toBe(false);
+  expect(isTextEntryElement({})).toBe(false);
+});
+
+test("isKeyInTextField: a field yes, the terminal and the page no", () => {
+  const ev = (target) => ({ target, key: "z", ctrlKey: true });
+  expect(isKeyInTextField(ev(el({ tag: "INPUT" })))).toBe(true);
+  expect(isKeyInTextField(ev(el({ tag: "TEXTAREA" })))).toBe(true);
+  expect(isKeyInTextField(ev(el({ editable: true })))).toBe(true);
+  expect(isKeyInTextField(ev(el({ tag: "TEXTAREA", inTerminal: true })))).toBe(
+    false,
+  );
+  expect(isKeyInTextField(ev(el({ tag: "BODY" })))).toBe(false);
+  expect(isKeyInTextField(ev(el({ tag: "INPUT", type: "checkbox" })))).toBe(
+    false,
+  );
+  expect(isKeyInTextField(ev(null))).toBe(false);
+  expect(isKeyInTextField(null)).toBe(false);
+});
+
+// The page's own handlers live in app.js (no module to import); read the
+// source the way input-senders.test.js does and check each one asks.
+const appSource = readFileSync(join(import.meta.dir, "app.js"), "utf8");
+
+function appClassBody(name) {
+  const start = appSource.indexOf(`class ${name} {`);
+  if (start < 0) throw new Error(`class ${name} not found in app.js`);
+  const next = appSource.indexOf("\nclass ", start + 1);
+  return appSource.slice(start, next < 0 ? appSource.length : next);
+}
+
+function keydownBlock(body, endMarker) {
+  const start = body.indexOf('document.addEventListener("keydown"');
+  expect(start).toBeGreaterThan(-1);
+  const end = body.indexOf(endMarker, start);
+  expect(end).toBeGreaterThan(start);
+  return body.slice(start, end);
+}
+
+test("the layout undo (Ctrl+Z) leaves a text field's own undo alone", () => {
+  const block = keydownBlock(appClassBody("TileManager"), "this.undo()");
+  expect(block).toContain("isKeyInTextField(e)");
+});
+
+test("git panel letter keys stay out of the editor and every text field", () => {
+  const body = appClassBody("GitManager");
+  const start = body.indexOf("setupKeyboardShortcuts()");
+  const block = keydownBlock(body.slice(start), 'case "j":');
+  expect(block).toContain("isTextEntryElement(e.target)");
+  // A focused checkbox (Amend) keeps Space for itself.
+  expect(block).toContain('e.target.tagName === "INPUT"');
+  // The old test only knew INPUT and TEXTAREA, so CodeMirror (a
+  // contenteditable div) lost j, k, Space, c, b and r to the panel.
+  expect(block).not.toContain('tagName === "TEXTAREA"');
+});
+
+test("Ctrl+G and Alt+Shift+arrows leave a text field to the field", () => {
+  const body = appClassBody("TerminalManager");
+  const start = body.indexOf("setupKeyboardShortcuts()");
+  const block = keydownBlock(body.slice(start), "setupMobileSwipe()");
+  expect(block).toContain("const inTextField = isKeyInTextField(e);");
+  expect(block).toMatch(/e\.key === "g" &&[^{]*!inTextField/);
+  for (const arrow of ["ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp"]) {
+    expect(block).toMatch(
+      new RegExp(`!inTextField &&\\s*e\\.altKey &&\\s*e\\.shiftKey &&\\s*e\\.key === "${arrow}"`),
+    );
+  }
+});
+
+test("app.js has one text-field test, from keyboard-shortcuts.js", () => {
+  expect(appSource).not.toContain("function isEditableTarget(");
+  expect(appSource).toContain("KeyboardShortcuts?.isTextEntryElement");
+  expect(appSource).toContain("KeyboardShortcuts?.isKeyInTextField");
+  const focused = appSource.slice(
+    appSource.indexOf("  isEditableElementFocused() {"),
+    appSource.indexOf("  isTerminalInputFocused() {"),
+  );
+  expect(focused).toContain("isTextEntryElement(");
+  expect(focused).not.toContain('"checkbox"');
 });

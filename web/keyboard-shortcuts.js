@@ -310,6 +310,46 @@
     return event.key === "?" && !ctrl && !event.altKey && !editable;
   }
 
+  // Input types that take no typed text: a focused checkbox or button leaves
+  // its keys to the page.
+  const NON_TEXT_INPUT_TYPES = new Set([
+    "button",
+    "checkbox",
+    "color",
+    "file",
+    "hidden",
+    "image",
+    "radio",
+    "range",
+    "reset",
+    "submit",
+  ]);
+
+  // True for an element the user types text into: a text input, a textarea, a
+  // select or a contenteditable region (CodeMirror's editor is one). xterm's
+  // hidden helper textarea counts as well; isKeyInTextField leaves it out.
+  function isTextEntryElement(element) {
+    if (!element || typeof element.tagName !== "string") return false;
+    if (element.isContentEditable === true) return true;
+    const tag = element.tagName.toUpperCase();
+    if (tag === "TEXTAREA" || tag === "SELECT") return true;
+    if (tag !== "INPUT") return false;
+    const type = String(element.type || "text").toLowerCase();
+    return !NON_TEXT_INPUT_TYPES.has(type);
+  }
+
+  // The one question every page-wide key handler asks: was this key typed
+  // into a text field? Such a field owns its keys (letters, Ctrl+Z undo,
+  // CodeMirror's Ctrl+G and Alt+Shift+arrows), so the page must not act on
+  // them as well. The terminal is not a text field here: its keys arrive
+  // through xterm's hidden textarea, and the shortcuts that work there today
+  // must keep working.
+  function isKeyInTextField(event) {
+    const target = event?.target;
+    if (!isTextEntryElement(target)) return false;
+    return !target.closest?.(".xterm");
+  }
+
   // ── DOM renderer (browser-only) ──────────────────────────────────────────────
 
   function renderHelpShortcuts(container, doc, shortcuts = KEYBOARD_SHORTCUTS) {
@@ -403,6 +443,8 @@
     shortcutForAction,
     withShortcutHints,
     isHelpShortcut,
+    isTextEntryElement,
+    isKeyInTextField,
     renderHelpShortcuts,
   };
 

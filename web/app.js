@@ -1697,14 +1697,17 @@ function syncInteractionModeClasses() {
   document.body.classList.toggle("touch-input-mode", platformDetector.hasTouch);
 }
 
-// True when the event target is a text-entry surface (input/textarea/select or
-// any contenteditable region). Used to stop single-character global shortcuts
-// like `?` from firing while the user is typing into a field.
-function isEditableTarget(target) {
-  if (!target || typeof target.tagName !== "string") return false;
-  const tag = target.tagName.toUpperCase();
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
-  return target.isContentEditable === true;
+// The page's one test for text fields lives in keyboard-shortcuts.js (unit
+// tested there). isTextEntryElement: an element the user types text into,
+// xterm's hidden textarea included. isKeyInTextField: a key typed into such a
+// field outside the terminal; page-wide shortcuts that the field uses itself
+// (Ctrl+Z, CodeMirror's Ctrl+G ...) must leave it alone.
+function isTextEntryElement(element) {
+  return Boolean(window.KeyboardShortcuts?.isTextEntryElement?.(element));
+}
+
+function isKeyInTextField(event) {
+  return Boolean(window.KeyboardShortcuts?.isKeyInTextField?.(event));
 }
 
 // =============================================================================
@@ -1761,9 +1764,10 @@ class TileManager {
       }
     });
 
-    // Keyboard shortcuts
+    // Keyboard shortcuts. Ctrl+Z in a text field is the field's own undo
+    // (the commit box, Settings, CodeMirror): never the layout's.
     document.addEventListener("keydown", (e) => {
-      if (e.ctrlKey && e.key === "z") {
+      if (e.ctrlKey && e.key === "z" && !isKeyInTextField(e)) {
         e.preventDefault();
         this.undo();
       }
@@ -4050,12 +4054,15 @@ class GitManager {
 
   setupKeyboardShortcuts() {
     document.addEventListener("keydown", (e) => {
-      // Only handle when git panel is open and not typing in textarea
+      // Only handle when git panel is open and focus is in no text entry:
+      // a field (the commit box, CodeMirror in the file editor) or the
+      // terminal keeps j, k, Space, c, b, r and the arrows for itself. Any
+      // other input too: Space toggles the Amend checkbox.
       if (this.panel.classList.contains("hidden")) return;
-      if (e.target.tagName === "TEXTAREA" || e.target.tagName === "INPUT") {
-        if (e.key === "Escape") {
+      if (isTextEntryElement(e.target) || e.target.tagName === "INPUT") {
+        // Escape leaves a plain text box; CodeMirror keeps its own Escape.
+        if (e.key === "Escape" && !e.target.isContentEditable) {
           e.target.blur();
-          return;
         }
         return;
       }
@@ -17160,6 +17167,10 @@ class TerminalManager {
       if (this.isCommandPaletteOpen()) {
         return;
       }
+      // Keys a text field uses itself (CodeMirror: Ctrl+G find next,
+      // Alt+Shift+arrows select or copy lines; macOS: Alt+Shift+arrows select
+      // words) stay with the field. The terminal is not a text field here.
+      const inTextField = isKeyInTextField(e);
       if (e.ctrlKey && e.key === "n") {
         e.preventDefault();
         this.createTerminal();
@@ -17168,7 +17179,12 @@ class TerminalManager {
         e.preventDefault();
         this.closeTerminal(this.activeId);
       }
-      if (e.ctrlKey && e.key === "g" && this.terminals.size >= 2) {
+      if (
+        e.ctrlKey &&
+        e.key === "g" &&
+        !inTextField &&
+        this.terminals.size >= 2
+      ) {
         e.preventDefault();
         this.groupWithPrevious();
       }
@@ -17199,15 +17215,21 @@ class TerminalManager {
         e.preventDefault();
         this.switchToNext(e.shiftKey ? -1 : 1);
       }
-      if (e.altKey && e.shiftKey && e.key === "ArrowRight") {
+      if (
+        !inTextField &&
+        e.altKey &&
+        e.shiftKey &&
+        e.key === "ArrowRight"
+      ) {
         e.preventDefault();
         this.switchToNext(1);
       }
-      if (e.altKey && e.shiftKey && e.key === "ArrowLeft") {
+      if (!inTextField && e.altKey && e.shiftKey && e.key === "ArrowLeft") {
         e.preventDefault();
         this.switchToNext(-1);
       }
       if (
+        !inTextField &&
         e.altKey &&
         e.shiftKey &&
         e.key === "ArrowDown" &&
@@ -17217,6 +17239,7 @@ class TerminalManager {
         return;
       }
       if (
+        !inTextField &&
         e.altKey &&
         e.shiftKey &&
         e.key === "ArrowUp" &&
@@ -17260,10 +17283,9 @@ class TerminalManager {
         helpShortcut
           ? helpShortcut(e, {
               inTerminal,
-              editable: isEditableTarget(e.target),
+              editable: inTextField,
             })
-          : !inTerminal &&
-            (e.key === "F1" || (e.key === "?" && !isEditableTarget(e.target)))
+          : !inTerminal && (e.key === "F1" || (e.key === "?" && !inTextField))
       ) {
         e.preventDefault();
         this.openHelp();
@@ -20808,26 +20830,12 @@ class TerminalManager {
     );
   }
 
+  // The terminal's hidden textarea counts: on a phone it is what holds the
+  // keyboard open.
   isEditableElementFocused() {
     const el = document.activeElement;
     if (!el || el === document.body) return false;
-    if (el.isContentEditable) return true;
-    const tag = el.tagName;
-    if (tag === "TEXTAREA" || tag === "SELECT") return true;
-    if (tag !== "INPUT") return false;
-    const type = String(el.type || "text").toLowerCase();
-    return ![
-      "button",
-      "checkbox",
-      "color",
-      "file",
-      "hidden",
-      "image",
-      "radio",
-      "range",
-      "reset",
-      "submit",
-    ].includes(type);
+    return isTextEntryElement(el);
   }
 
   isTerminalInputFocused() {
