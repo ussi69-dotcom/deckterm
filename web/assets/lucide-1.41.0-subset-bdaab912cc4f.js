@@ -119,7 +119,7 @@
     return element.parentNode?.replaceChild(svgElement, element);
   };
 
-  // DeckTerm keeps 86 of the 2062 icon names (aliases included) of
+  // DeckTerm keeps 87 of the 2062 icon names (aliases included) of
   // Lucide 1.41.0: the ones listed in scripts/lucide-subset.ts. Made by
   // scripts/build-assets.ts; the code above and the icons below are Lucide's own.
 
@@ -582,6 +582,13 @@
     ["circle", { cx: "11", cy: "11", r: "8" }]
   ];
 
+  const Server = [
+    ["rect", { width: "20", height: "8", x: "2", y: "2", rx: "2", ry: "2" }],
+    ["rect", { width: "20", height: "8", x: "2", y: "14", rx: "2", ry: "2" }],
+    ["line", { x1: "6", x2: "6.01", y1: "6", y2: "6" }],
+    ["line", { x1: "6", x2: "6.01", y1: "18", y2: "18" }]
+  ];
+
   const Settings = [
     [
       "path",
@@ -802,6 +809,7 @@
     RefreshCw: RefreshCw,
     RotateCcw: RotateCcw,
     Search: Search,
+    Server: Server,
     Settings: Settings,
     ShieldCheck: ShieldCheck,
     SkipForward: SkipForward,
@@ -932,6 +940,7 @@
   exports.RefreshCw = RefreshCw;
   exports.RotateCcw = RotateCcw;
   exports.Search = Search;
+  exports.Server = Server;
   exports.Settings = Settings;
   exports.ShieldCheck = ShieldCheck;
   exports.SkipForward = SkipForward;
