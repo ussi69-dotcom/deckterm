@@ -208,9 +208,11 @@ installed production service or of its reverse proxy configuration.
   default and not set) would drop an upload whose body pauses that long before DeckTerm can
   answer, so the two upload routes give their request 35 seconds instead. That limit is set
   after the sign-in gates and the transfer budget but before the route's own permission check,
-  because the body is read first. Every other request keeps Bun's 10 seconds, except a few
-  listed reads whose work can take longer (`backend/services/slow-answers.ts`), which get
-  theirs only after their checks pass. The
+  because the body is read first; DeckTerm's own 408 still ends a silent body after 30 seconds,
+  and the 35 seconds are only Bun's limit behind it. Every other request keeps Bun's 10
+  seconds, except a few listed slow reads (`backend/services/slow-answers.ts`), which get
+  theirs after their checks pass, right before their first slow call; the company sign-in
+  callback gets its limit once the login transaction is proven, before the person is known. The
   shared transfer budget admits at most two transfers per actor and eight globally; downloads
   hold their slot through EOF, cancellation, or error. Brokered file upload remains capped at
   the 2 MiB editor-file limit.

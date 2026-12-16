@@ -862,9 +862,10 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
               : "state_invalid",
         );
       }
-      // Only now, with the sign-in's own state proven: the three calls to
-      // the identity provider below may outlast Bun's 10 s idle rule
-      // (services/slow-answers.ts).
+      // Only now, with the sign-in flow's own state proven (this browser's
+      // single-use login transaction); no person is signed in yet, that is
+      // known only after the three calls to the identity provider below,
+      // which may outlast Bun's 10 s idle rule (services/slow-answers.ts).
       allowSlowAnswer(c, "GET /auth/callback");
       // The configured redirect address plus this request's query string,
       // never the request's Host (delivery record of O1 and O2).

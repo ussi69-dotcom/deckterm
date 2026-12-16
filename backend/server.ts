@@ -11128,8 +11128,9 @@ export function createWebApp(
       // BEFORE the route's own permission checks (the folder's grant, the
       // clipboard writer), which run only after this middleware has read the
       // body. A signed-in person without that permission can therefore keep
-      // one of their two upload slots silent for 35 s instead of about 12 s;
-      // a slow but steady body could already hold it for the route's total.
+      // one of their two upload slots silent until DeckTerm's own 408 after
+      // 30 s, instead of about 12 s (35 s is only Bun's limit behind it); a
+      // slow but steady body could already hold it for the route's total.
       allowSlowAnswer(c, rule.route);
       c.req.raw = await boundedRequest(c.req.raw, rule.limit, {
         totalMs: rule.totalMs,
@@ -16001,12 +16002,13 @@ export function createWebApp(
     const scoped = await resolveScopedFsPath(c, execCtx.ctx, requestedPath);
     if (!scoped.ok)
       return c.json(scoped.body, { status: scoped.status as any });
-    // Under per-user isolation the file is read whole through the root
-    // helper before the first byte (services/slow-answers.ts).
-    allowSlowAnswer(c, "GET /api/files/download");
     let release: (() => void) | undefined;
     try {
       release = transferBudget.acquire(getCurrentUser(c).ownerId);
+      // Only once the transfer slot is held (a full budget answers 429):
+      // under per-user isolation the file is read whole through the root
+      // helper before the first byte (services/slow-answers.ts).
+      allowSlowAnswer(c, "GET /api/files/download");
       if (execCtx.ctx.kind === "legacy") {
         const response = await streamLegacyDownload(
           scoped.root,
@@ -17918,8 +17920,6 @@ export function createWebApp(
     if (!g.ok) {
       return c.json(g.body, { status: g.status as any });
     }
-    // Its git calls may outlast Bun's 10 s idle rule (services/slow-answers.ts).
-    allowSlowAnswer(c, "GET /api/git/diff");
 
     if (
       typeof staged === "string" &&
@@ -17946,6 +17946,9 @@ export function createWebApp(
       );
     }
 
+    // After the input checks above, before the first git call: its git calls
+    // may outlast Bun's 10 s idle rule (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/git/diff");
     // Without a path the diff names every change from the top folder
     // wherever git starts, so only the diff of a path is refused.
     const diffAt = await gitCwdAtTop(g.git, path ? gitTop : undefined);
@@ -18382,12 +18385,13 @@ export function createWebApp(
     if (!g.ok) {
       return c.json(g.body, { status: g.status as any });
     }
-    // Its git calls may outlast Bun's 10 s idle rule (services/slow-answers.ts).
-    allowSlowAnswer(c, "GET /api/git/log");
 
     if (path && (path.startsWith("/") || path.includes(".."))) {
       return c.json({ error: "Invalid path" }, 400);
     }
+    // After the input check, before the first git call: its git calls may
+    // outlast Bun's 10 s idle rule (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/git/log");
 
     // A file's history names the file as git status does, from the
     // repository's top folder (the page sends that path), so it starts where
@@ -18458,8 +18462,6 @@ export function createWebApp(
     if (!g.ok) {
       return c.json(g.body, { status: g.status as any });
     }
-    // Its git calls may outlast Bun's 10 s idle rule (services/slow-answers.ts).
-    allowSlowAnswer(c, "GET /api/git/commit-files");
     // Same ref validation as /api/git/show: hex/HEAD/refname + optional ~N/^N,
     // never a leading dash (argv-flag smuggling), passed argv-style (no shell).
     if (
@@ -18469,6 +18471,9 @@ export function createWebApp(
     ) {
       return c.json({ error: "Invalid commit reference" }, 400);
     }
+    // After the ref check, before the git call: it may outlast Bun's 10 s
+    // idle rule (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/git/commit-files");
     const res = await runGit(g.git, [
       "diff-tree",
       "--no-commit-id",
@@ -18848,8 +18853,6 @@ export function createWebApp(
     if (!g.ok) {
       return c.json(g.body, { status: g.status as any });
     }
-    // Its git calls may outlast Bun's 10 s idle rule (services/slow-answers.ts).
-    allowSlowAnswer(c, "GET /api/git/show");
 
     // Allow hex hashes (4-40 chars), HEAD, INDEX, and branch/tag names, each
     // with an optional ~N / ^N revision suffix (so a commit diff's "before"
@@ -18869,6 +18872,9 @@ export function createWebApp(
     if (!path) {
       return c.json({ error: "Path required" }, 400);
     }
+    // After the input checks, before the git call: it may outlast Bun's 10 s
+    // idle rule (services/slow-answers.ts).
+    allowSlowAnswer(c, "GET /api/git/show");
 
     // "INDEX" maps to git's :0 (staged content) — used by the diff editor for
     // working-tree/staged comparisons. "STAGE2"/"STAGE3" map to :2/:3 — the
