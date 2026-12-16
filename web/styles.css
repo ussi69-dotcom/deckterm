@@ -3953,6 +3953,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .server-stats .stat {
+  position: relative;
   display: inline-flex;
   align-items: baseline;
   gap: 4px;
@@ -4006,6 +4007,23 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .server-stats .stat.warning {
   color: var(--text);
+}
+
+/* A chip's warning sign sits on the chip's top right corner, out of the
+   flow: a chip that starts or stops warning keeps its width, so the toolbar
+   beside it does not move. In the flow the sign took about 18 px from the
+   tab strip each time a meter crossed its warning level (a disk 80 % full
+   was enough to wrap five tabs at 1400 px into a second row). */
+.server-stats .stat.warning::before {
+  position: absolute;
+  top: -6px;
+  right: -5px;
+  margin-right: 0;
+  padding: 0 1px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-secondary);
+  line-height: 1;
+  pointer-events: none;
 }
 
 .server-stats .stat.danger {
