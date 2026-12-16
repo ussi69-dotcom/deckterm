@@ -7,6 +7,10 @@ release candidate.
 
 ## [Unreleased]
 
+### Fixed
+
+- A slow answer is no longer lost. The runtime closes a connection that sends and receives nothing for 10 seconds, so a request whose work took longer before its first byte (git panel reads on a large repository, the Setup wizard's checks, company sign-in, file reads and folder lists under per-user isolation, ending a terminal or unlinking a Unix account there) got no answer at all while the work went on, and an upload whose body paused that long (a phone changing cells) was dropped before DeckTerm's own 30-second rule could answer "Upload timed out". These requests now get a longer limit of their own, from 15 seconds to 150 seconds depending on the work, set only after their sign-in and permission checks (an upload's after the sign-in, before the folder check); every other request keeps 10 seconds.
+
 ## [1.0.0-rc.8] - 2026-12-16
 
 ### Added

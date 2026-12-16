@@ -204,8 +204,13 @@ installed production service or of its reverse proxy configuration.
   10 MiB plus that overhead. The server counts actual request bytes before parsing a form,
   including chunked requests, and cancels an upload after 30 seconds without a byte, at its
   route's total (6 minutes for an image, 15 for a file; `backend/services/transfers.ts`
-  explains why), or on client abort. Bun itself closes a connection that sends nothing for
-  about 10 seconds (its default `idleTimeout`). The
+  explains why), or on client abort. Bun's own idle rule (`idleTimeout`, 10 seconds by
+  default and not set) would drop an upload whose body pauses that long before DeckTerm can
+  answer, so the two upload routes give their request 35 seconds instead. That limit is set
+  after the sign-in gates and the transfer budget but before the route's own permission check,
+  because the body is read first. Every other request keeps Bun's 10 seconds, except a few
+  listed reads whose work can take longer (`backend/services/slow-answers.ts`), which get
+  theirs only after their checks pass. The
   shared transfer budget admits at most two transfers per actor and eight globally; downloads
   hold their slot through EOF, cancellation, or error. Brokered file upload remains capped at
   the 2 MiB editor-file limit.
