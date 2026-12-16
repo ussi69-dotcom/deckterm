@@ -177,9 +177,33 @@ soon as the checks are done, so the limit no longer lets a refused person hold a
 2. Waits with no bound of their own: the account's uid lock (a second account action waits for the
    first), `spawnSync` getent/id (blocks the whole server), the settings write queue, `ps` for the
    operators list, the realpath pass of the files tree.
-3. Waits that can exceed Bun's maximum of 255 s cannot be cured with a per-request limit: a check
-   run without `Prefer: respond-async` (n checks x 120 s), and unlinking an account with more
-   terminals than about 20. Neither is cut today except the unlink (no body), which now gets 150 s.
+3. Done (16 December 2026): waits that can exceed Bun's maximum of 255 s get no idle limit at all.
+   Measured with Bun 1.3.5 on 127.0.0.1 with a raw TCP client: `server.timeout(request, 0)` lifts
+   the limit (an answer after 270 s arrived, at 270.0 s); without a call a 20 s answer is cut at
+   9.9 s. But the 0 stays on the kept-alive connection: after a 1 s answer the idle connection was
+   still open when the client gave up (30 s and 45 s), where without the 0 it is closed at 9.9 s,
+   and a `Connection: close` header on that answer did not close it either (still open 26 s and
+   29 s after the answer). Calling `server.timeout(request, 10)` right before answering puts the
+   normal rule back: the connection was closed 11 s after the answer. A next request on the same
+   connection is back on the 10 s rule anyway (cut 8.9 s after it was sent). A request with 0 that
+   never answers, given 10 s again by a timer after 20 s, was cut at 32.0 s; the same call on a
+   request already answered, or whose client had closed, did not throw (and after the answer it no
+   longer closes the idle connection: the restore has to come before the answer).
+   So `allowAnswerWithin(c, seconds)` (services/slow-answers.ts) sets the route's own bound up to
+   255 s and 0 past it; with 0 it also arms one timer for the bound that puts Bun's 10 s back, so
+   "no limit" lasts only until the request's own bound has passed. Both routes call
+   `restoreBunIdleLimit(c)` in a `finally` before they answer; it puts the 10 s back and clears
+   the timer only for a request that still holds "no limit". The unlink route sets its bound a
+   second time once the count of terminals is final (the lock held, the mapping suspended, the
+   creates in flight waited for, right before the first stop), so the wait for the lock does not
+   eat the stops' budget and a terminal created meanwhile is counted. Two routes use it: unlinking an account gets the table's 150 s for up to 10
+   terminals and 10 s more for each terminal of the person over that (the ones in memory and the
+   brokered sessions recorded active), so no limit from 21 terminals on; a check run without
+   `Prefer: respond-async` gets its number of checks x 120 s + 5 s, so no limit from three checks
+   on. With the header nothing changed. A request that outlives its own bound (a check whose child
+   keeps its output pipes open, item 1; an account lock held by something stuck) is cut about 10 s
+   after the bound, as Bun cut it about 12 s after its start before; the work goes on in the
+   server either way.
 4. `DELETE /api/tasks/:id` (worktree remove, 60 s) has no body and can be cut; it is not listed
    because tasks run only without isolation and a local worktree remove is fast. Add
    `"DELETE /api/tasks/:id": 65` if that turns out wrong.

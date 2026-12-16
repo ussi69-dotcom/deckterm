@@ -6,8 +6,11 @@ import {
   COPIED_TIMEOUTS_MS,
   BUN_MAX_IDLE_TIMEOUT_SECONDS,
   SLOW_ANSWER_SECONDS,
+  allowAnswerWithin,
   allowSlowAnswer,
+  restoreBunIdleLimit,
   slowAnswerSeconds,
+  unlinkAnswerSeconds,
 } from "./slow-answers";
 import { UPLOAD_IDLE_TIMEOUT_MS } from "./transfers";
 import { readFileSync } from "node:fs";
@@ -85,4 +88,262 @@ test("without a Bun server (app.fetch in a test) nothing is set", () => {
   const request = new Request("http://deckterm.test/api/git/status");
   expect(allowSlowAnswer({ req: { raw: request } }, "GET /api/git/status")).toBeNull();
   expect(allowSlowAnswer({ env: {}, req: { raw: request } }, "GET /api/git/status")).toBeNull();
+});
+
+// A request whose bound comes from its own work (allowAnswerWithin).
+
+function standIn() {
+  const calls: Array<[Request, number]> = [];
+  const request = new Request("http://deckterm.test/api/tasks/t1/run-checks", {
+    method: "POST",
+  });
+  const c = {
+    env: { timeout: (r: Request, s: number) => calls.push([r, s]) },
+    req: { raw: request },
+  };
+  return { c, calls, request };
+}
+
+test("allowAnswerWithin sets a bound up to 255 s and no idle limit past it", () => {
+  for (const [bound, expected] of [
+    [150, 150],
+    [255, 255],
+    [256, 0],
+    [1000, 0],
+  ] as const) {
+    const { c, calls, request } = standIn();
+    expect(allowAnswerWithin(c, bound)).toBe(expected);
+    expect(calls).toEqual([[request, expected]]);
+  }
+});
+
+test("restoreBunIdleLimit puts Bun's own 10 s back, and does nothing without a server", () => {
+  const { c, calls, request } = standIn();
+  expect(allowAnswerWithin(c, 1000)).toBe(0);
+  restoreBunIdleLimit(c);
+  expect(calls).toEqual([
+    [request, 0],
+    [request, BUN_IDLE_TIMEOUT_SECONDS],
+  ]);
+  expect(() => restoreBunIdleLimit({ req: { raw: request } })).not.toThrow();
+});
+
+test("with no limit, Bun's 10 s come back once the request's own bound has passed", async () => {
+  const { c, calls, request } = standIn();
+  // A bound of 300 s, its timer shortened to 50 ms for the test.
+  expect(allowAnswerWithin(c, 300, 50)).toBe(0);
+  expect(calls).toEqual([[request, 0]]);
+  await Bun.sleep(150);
+  expect(calls).toEqual([
+    [request, 0],
+    [request, BUN_IDLE_TIMEOUT_SECONDS],
+  ]);
+});
+
+test("restoreBunIdleLimit before the bound clears the timer: no late call", async () => {
+  const { c, calls, request } = standIn();
+  expect(allowAnswerWithin(c, 300, 50)).toBe(0);
+  restoreBunIdleLimit(c);
+  await Bun.sleep(150);
+  expect(calls).toEqual([
+    [request, 0],
+    [request, BUN_IDLE_TIMEOUT_SECONDS],
+  ]);
+});
+
+test("a bound within 255 s arms no timer", async () => {
+  const { c, calls, request } = standIn();
+  expect(allowAnswerWithin(c, 150, 50)).toBe(150);
+  await Bun.sleep(150);
+  expect(calls).toEqual([[request, 150]]);
+});
+
+test("a server whose timeout throws (the request has ended) does not break the timer or the restore", async () => {
+  const request = new Request("http://deckterm.test/api/tasks/t1/run-checks");
+  let calls = 0;
+  const c = {
+    env: {
+      timeout: (_r: Request, s: number) => {
+        calls++;
+        if (s !== 0) throw new Error("request already ended");
+      },
+    },
+    req: { raw: request },
+  };
+  expect(allowAnswerWithin(c, 300, 20)).toBe(0);
+  await Bun.sleep(100);
+  expect(calls).toBe(2);
+  // The timer has fired: the request is back on 10 s, the restore does nothing.
+  expect(() => restoreBunIdleLimit(c)).not.toThrow();
+  expect(calls).toBe(2);
+  // Restored before the timer: the throwing call is caught.
+  expect(allowAnswerWithin(c, 300, 1000)).toBe(0);
+  expect(() => restoreBunIdleLimit(c)).not.toThrow();
+  expect(calls).toBe(4);
+});
+
+test("allowAnswerWithin itself never throws when the server refuses the limit: the unlink calls it while it stops sessions", () => {
+  const request = new Request("http://deckterm.test/api/os-mappings/u1");
+  const c = {
+    env: {
+      timeout: () => {
+        throw new Error("request already ended");
+      },
+    },
+    req: { raw: request },
+  };
+  expect(allowAnswerWithin(c, 300, 1000)).toBeNull();
+  expect(allowAnswerWithin(c, 150)).toBeNull();
+  expect(() => restoreBunIdleLimit(c)).not.toThrow();
+});
+
+test("a second call that cannot set its limit leaves the first one's timer in place", async () => {
+  const request = new Request("http://deckterm.test/api/os-mappings/u1");
+  const calls: number[] = [];
+  let refuse = false;
+  const c = {
+    env: {
+      timeout: (_r: Request, s: number) => {
+        if (refuse) throw new Error("request already ended");
+        calls.push(s);
+      },
+    },
+    req: { raw: request },
+  };
+  expect(allowAnswerWithin(c, 300, 60)).toBe(0);
+  refuse = true;
+  expect(allowAnswerWithin(c, 150)).toBeNull();
+  refuse = false;
+  await Bun.sleep(150);
+  // The first call's timer still fired and put Bun's 10 s back.
+  expect(calls).toEqual([0, BUN_IDLE_TIMEOUT_SECONDS]);
+});
+
+test("restoreBunIdleLimit calls nothing for a request that never got 0", () => {
+  const untouched = standIn();
+  restoreBunIdleLimit(untouched.c);
+  expect(untouched.calls).toEqual([]);
+  const numbered = standIn();
+  expect(allowAnswerWithin(numbered.c, 150)).toBe(150);
+  restoreBunIdleLimit(numbered.c);
+  expect(numbered.calls).toEqual([[numbered.request, 150]]);
+});
+
+test("a second allowAnswerWithin on the same request re-arms: only the second timer fires", async () => {
+  const { c, calls, request } = standIn();
+  expect(allowAnswerWithin(c, 300, 60)).toBe(0);
+  await Bun.sleep(20);
+  expect(allowAnswerWithin(c, 400, 200)).toBe(0);
+  await Bun.sleep(100); // past the first timer, before the second
+  expect(calls).toEqual([
+    [request, 0],
+    [request, 0],
+  ]);
+  await Bun.sleep(200);
+  expect(calls).toEqual([
+    [request, 0],
+    [request, 0],
+    [request, BUN_IDLE_TIMEOUT_SECONDS],
+  ]);
+});
+
+test("a second call with a number drops the earlier no-limit timer", async () => {
+  const { c, calls, request } = standIn();
+  expect(allowAnswerWithin(c, 300, 50)).toBe(0);
+  expect(allowAnswerWithin(c, 200)).toBe(200);
+  await Bun.sleep(150);
+  restoreBunIdleLimit(c);
+  expect(calls).toEqual([
+    [request, 0],
+    [request, 200],
+  ]);
+});
+
+test("allowAnswerWithin keeps Bun's own limit for a bad bound or one Bun's 10 s cover", () => {
+  for (const bound of [-1, -300, Number.NaN, Number.POSITIVE_INFINITY, 0, 5, 10]) {
+    const { c, calls } = standIn();
+    expect(allowAnswerWithin(c, bound)).toBeNull();
+    expect(calls).toEqual([]);
+  }
+});
+
+test("allowAnswerWithin without a Bun server sets nothing", () => {
+  const request = new Request("http://deckterm.test/api/tasks/t1/run-checks");
+  expect(allowAnswerWithin({ req: { raw: request } }, 150)).toBeNull();
+  expect(allowAnswerWithin({ env: {}, req: { raw: request } }, 1000)).toBeNull();
+});
+
+test("the unlink bound is the table's 150 s up to 10 terminals and 10 s more for each one over", () => {
+  for (const terminals of [0, 1, 10, Number.NaN]) expect(unlinkAnswerSeconds(terminals)).toBe(150);
+  expect(unlinkAnswerSeconds(11)).toBe(160);
+  expect(unlinkAnswerSeconds(20)).toBe(250);
+  // 21 terminals pass Bun's maximum: the route then sets no idle limit.
+  expect(unlinkAnswerSeconds(21)).toBe(260);
+});
+
+// Where the two routes set it: after their permission checks, before the wait.
+const serverSource = readFileSync(join(import.meta.dir, "..", "server.ts"), "utf8");
+
+function routeBlock(start: string): string {
+  const from = serverSource.indexOf(start);
+  expect(from).toBeGreaterThan(-1);
+  const to = serverSource.indexOf("\n  app.", from + start.length);
+  return serverSource.slice(from, to);
+}
+
+test("the unlink route sets its bound after the owner gate and before the account lock", () => {
+  const block = routeBlock('app.delete("/api/os-mappings/:userId"');
+  const gate = block.indexOf("if (!gate.ok) return");
+  const limit = block.indexOf("allowAnswerWithin(");
+  expect(gate).toBeGreaterThan(-1);
+  expect(limit).toBeGreaterThan(gate);
+  expect(block.indexOf("unlinkAnswerSeconds(terminalsToStopFor(")).toBeGreaterThan(gate);
+  expect(block.indexOf("withOsUidLock(")).toBeGreaterThan(limit);
+  expect(block).not.toContain("allowSlowAnswer(");
+  // The finally must wait for the delete: no promise returned without await
+  // in the try. The one plain return is inside the lock's callback, whose
+  // promise the route awaits (`await withOsUidLock(`).
+  const tryBlock = block.slice(block.indexOf("    try {\n"), block.indexOf("    } finally {"));
+  expect(tryBlock.split("return deleteOsMappingUnderLock(").length - 1).toBe(1);
+  expect(tryBlock).toMatch(/const answer = await withOsUidLock\([^]*?return deleteOsMappingUnderLock\(c, userId, gate, state\);\n\s*\}\);/);
+  expect(tryBlock.trimEnd().endsWith("return await deleteOsMappingUnderLock(c, userId, gate, state);")).toBe(true);
+  expect(block.indexOf("} finally {\n      restoreBunIdleLimit(c);")).toBeGreaterThan(
+    block.indexOf("return await deleteOsMappingUnderLock("),
+  );
+});
+
+test("the unlink sets its bound a second time after the suspension, right before the first stop", () => {
+  const from = serverSource.indexOf("async function deleteOsMappingUnderLock(");
+  const block = serverSource.slice(from, serverSource.indexOf("\n  }\n", from));
+  const suspended = block.indexOf('suspendOsMapping(state.db, { userId, reason: "os_mapping_deleting" });');
+  const second = block.indexOf("beforeStops: () => {");
+  expect(suspended).toBeGreaterThan(-1);
+  expect(second).toBeGreaterThan(suspended);
+  expect(block.indexOf("unlinkAnswerSeconds(terminalsToStopFor(state, userId))", second)).toBeGreaterThan(second);
+  // revokeUserSessions calls the hook after the wait for the creates in
+  // flight and before its first kill.
+  const revoke = serverSource.slice(serverSource.indexOf("async function revokeUserSessions("));
+  const waited = revoke.indexOf("await waitForBrokeredCreates(");
+  const hook = revoke.indexOf("beforeStops?.();");
+  expect(waited).toBeGreaterThan(-1);
+  expect(hook).toBeGreaterThan(waited);
+  expect(revoke.indexOf("await killOwnedTerminalsFor(")).toBeGreaterThan(hook);
+  // The hook only sets a time limit, so it runs inside a try: a failure of
+  // it must never stop the revocation.
+  expect(revoke.slice(hook - 12, hook)).toContain("try {");
+});
+
+test("the check run sets its bound only without respond-async, after its permission checks", () => {
+  const block = routeBlock('app.post("/api/tasks/:id/run-checks"');
+  const authorized = block.indexOf("if (!run.ok) return run.response;");
+  const decided = block.indexOf("if (!respondAsync) {");
+  const limit = block.indexOf("allowAnswerWithin(");
+  expect(authorized).toBeGreaterThan(-1);
+  expect(decided).toBeGreaterThan(authorized);
+  expect(limit).toBeGreaterThan(decided);
+  expect(block.indexOf("task.checks.length * (TASK_CHECK_TIMEOUT_MS / 1000)")).toBeGreaterThan(decided);
+  expect(block.indexOf("taskRunner.runChecks(")).toBeGreaterThan(limit);
+  expect(block.indexOf("} finally {\n      restoreBunIdleLimit(c);")).toBeGreaterThan(
+    block.indexOf("return taskErrorResponse(c, err);"),
+  );
 });

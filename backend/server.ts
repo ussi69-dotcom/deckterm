@@ -28,7 +28,13 @@ import {
   streamLegacyDownload,
   downloadHeaders,
 } from "./services/transfers";
-import { allowSlowAnswer } from "./services/slow-answers";
+import {
+  SLOW_ANSWER_MARGIN_SECONDS,
+  allowAnswerWithin,
+  allowSlowAnswer,
+  restoreBunIdleLimit,
+  unlinkAnswerSeconds,
+} from "./services/slow-answers";
 import {
   GROUP_OUTPUT_MAX_BYTES,
   runCommandGroup,
@@ -379,6 +385,7 @@ import {
 } from "./services/terminal-size";
 import { readJsonObjectBody } from "./services/json-object-body";
 import {
+  TASK_CHECK_TIMEOUT_MS,
   TaskRunnerError,
   buildJudgeCommand,
   buildWorkerCommand,
@@ -8922,6 +8929,9 @@ async function killUserSessions(
     // Company sign-in (review of the integrated pass, F4): the canonical id
     // of the person who disabled this one, for the sign-in revoke row.
     actorUserId?: string;
+    // Called once before the first terminal is stopped, after the wait for
+    // the creates in flight (the unlink route sets its time limit there).
+    beforeStops?: () => void;
   } = {},
 ): Promise<RevocationOutcome | null> {
   const state = await getFoundationState();
@@ -8955,7 +8965,12 @@ async function revokeUserSessionsUnderLock(
   state: FoundationState,
   userId: string,
   reason: string,
-  opts: { osUid?: number; uidLockHeld?: boolean; ownCreates?: number },
+  opts: {
+    osUid?: number;
+    uidLockHeld?: boolean;
+    ownCreates?: number;
+    beforeStops?: () => void;
+  },
 ): Promise<RevocationOutcome | null> {
   // Isolation plan I5: the uid whose tmux server scope is stopped is the
   // mapping's recorded uid, read before anything changes here. A caller that
@@ -8977,12 +8992,20 @@ async function revokeUserSessionsUnderLock(
       reason,
       firstUid,
       opts.ownCreates ?? 0,
+      opts.beforeStops,
     );
   }
   return withOsUidLock(firstUid, () => {
     const now = getOsMapping(state.db, userId);
     const scopeUid = now && now.osUid === firstUid ? firstUid : null;
-    return revokeUserSessions(state, userId, reason, scopeUid, 0);
+    return revokeUserSessions(
+      state,
+      userId,
+      reason,
+      scopeUid,
+      0,
+      opts.beforeStops,
+    );
   });
 }
 
@@ -8992,6 +9015,7 @@ async function revokeUserSessions(
   reason: string,
   scopeUid: number | null,
   ownCreates: number,
+  beforeStops?: () => void,
 ): Promise<RevocationOutcome | null> {
   const isolation = isOsIsolationEnabled(process.env);
   // Hardening H1-4 (B2): wait (bounded) until no create of this person is in
@@ -9010,6 +9034,12 @@ async function revokeUserSessions(
           .filter((term) => term.ownerId === userId && term.exec)
           .map((term) => term.id)
       : [];
+  // The hook only sets a time limit: it must never stop the revocation.
+  try {
+    beforeStops?.();
+  } catch (err) {
+    logFailure("os-mapping", `the time-limit hook failed for ${userId}`, err);
+  }
   await killOwnedTerminalsFor(state, userId, reason, isolation);
   closeAllSocketsFor(state, userId, reason);
   await killOwnedTerminalsFor(state, userId, reason, isolation);
@@ -9052,6 +9082,31 @@ function hasBrokeredSessionBinding(
 
 const ACTIVE_BROKERED_ROWS_SQL =
   "SELECT id FROM terminal_sessions WHERE actor_user_id = ? AND status = 'active' AND exec_kind = 'brokered'";
+
+/** The terminals revocation may have to stop one by one for this person:
+ *  those held in memory and the brokered sessions recorded active (after a
+ *  restart only the rows know them), each counted once. Used only for the
+ *  unlink route's time limit; a failed row lookup counts at least the
+ *  per-person terminal cap. */
+function terminalsToStopFor(state: FoundationState, userId: string): number {
+  const ids = new Set<string>();
+  for (const term of terminals.values()) {
+    if (term.ownerId === userId) ids.add(term.id);
+  }
+  try {
+    const rows = state.db.query(ACTIVE_BROKERED_ROWS_SQL).all(userId) as Array<{
+      id: string;
+    }>;
+    for (const row of rows) ids.add(row.id);
+  } catch (err) {
+    logFailure("os-mapping", `terminal count failed for ${userId}`, err);
+    // After a restart memory holds none of them while the rows may hold
+    // many: count at least as many as one person may have (the cap is the
+    // same for everybody).
+    return Math.max(ids.size, MAX_TERMINALS_PER_USER);
+  }
+  return ids.size;
+}
 
 function describeBrokerKillCode(code: number): string {
   return code === BROKER_KILL_TIMED_OUT ? "timeout" : `exit ${code}`;
@@ -12642,29 +12697,45 @@ export function createWebApp(
       targetId: userId,
     });
     if (!gate.ok) return c.json(gate.body, gate.status as never);
-    // Stopping the person's sessions takes several root helper calls
-    // (services/slow-answers.ts).
-    allowSlowAnswer(c, "DELETE /api/os-mappings/:userId");
     const state = await getFoundationState();
-    // Hardening H1-4 (B3): the whole delete runs under the lock of the
-    // mapping's uid. Once it holds the lock it reads the mapping again: a
-    // second delete that waited finds none (404) and stops nothing. If the
-    // person was mapped to another account meanwhile, that account's lock is
-    // taken instead.
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const seen = getOsMapping(state.db, userId);
-      if (!seen) break;
-      const answer = await withOsUidLock(seen.osUid, async () => {
-        const now = getOsMapping(state.db, userId);
-        if (now && now.osUid !== seen.osUid) return null;
-        return deleteOsMappingUnderLock(c, userId, gate, state);
-      });
-      if (answer) return answer;
+    // Stopping the person's sessions takes several root helper calls, one
+    // kill per terminal (services/slow-answers.ts). The table's 150 s count
+    // 10 terminals; a person with more gets 10 s more for each, and past
+    // Bun's maximum of 255 s no idle limit at all: every root helper call
+    // has a timeout of its own, and the account lock below is held only by
+    // another account action, whose root helper calls are bounded the same
+    // way. New terminals of the
+    // person cannot start once the delete suspends the mapping, so the count
+    // taken here is the most the stops below can meet (with the creates in
+    // flight, which the table's 10 s wait covers). With no idle limit Bun
+    // would also keep the connection open after the answer, so the finally
+    // puts its 10 s back first.
+    allowAnswerWithin(c, unlinkAnswerSeconds(terminalsToStopFor(state, userId)));
+    try {
+      // Hardening H1-4 (B3): the whole delete runs under the lock of the
+      // mapping's uid. Once it holds the lock it reads the mapping again: a
+      // second delete that waited finds none (404) and stops nothing. If the
+      // person was mapped to another account meanwhile, that account's lock is
+      // taken instead.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const seen = getOsMapping(state.db, userId);
+        if (!seen) break;
+        const answer = await withOsUidLock(seen.osUid, async () => {
+          const now = getOsMapping(state.db, userId);
+          if (now && now.osUid !== seen.osUid) return null;
+          return deleteOsMappingUnderLock(c, userId, gate, state);
+        });
+        if (answer) return answer;
+      }
+      if (getOsMapping(state.db, userId)) {
+        return c.json({ error: "mapping_busy", reason: "mapping_busy" }, 409);
+      }
+      // `return await`: the finally below must run only once the delete
+      // has answered, not while it still runs.
+      return await deleteOsMappingUnderLock(c, userId, gate, state);
+    } finally {
+      restoreBunIdleLimit(c);
     }
-    if (getOsMapping(state.db, userId)) {
-      return c.json({ error: "mapping_busy", reason: "mapping_busy" }, 409);
-    }
-    return deleteOsMappingUnderLock(c, userId, gate, state);
   });
 
   async function deleteOsMappingUnderLock(
@@ -12728,6 +12799,18 @@ export function createWebApp(
     let revocation = await killUserSessions(userId, "os_mapping_deleted", {
       osUid: mapping.osUid,
       uidLockHeld: true,
+      // The second time limit of this request (services/slow-answers.ts),
+      // set where the count of terminals is final: the lock is held, the
+      // mapping is suspended and the creates in flight have been waited
+      // for, right before the first stop. The first one, set in the route,
+      // covered the wait for the lock and these first steps; this one counts
+      // the stops still to come from now on.
+      beforeStops: () => {
+        allowAnswerWithin(
+          c,
+          unlinkAnswerSeconds(terminalsToStopFor(state, userId)),
+        );
+      },
     });
     if (!deleteUnderIsolation) {
       try {
@@ -13895,6 +13978,19 @@ export function createWebApp(
       // the task list later. Without it the answer is unchanged: 200 with the
       // task after the last check (audit 2026-12-11, R13).
       const respondAsync = prefersRespondAsync(c.req.header("prefer"));
+      if (!respondAsync) {
+        // Without the header this request is silent until the last check
+        // has run: each check up to TASK_CHECK_TIMEOUT_MS, one after another.
+        // Bun would cut it after about 10 s (it has no body); past Bun's
+        // maximum of 255 s (three checks or more) it gets no idle limit and
+        // ends with the run, and the finally below puts Bun's 10 s back
+        // before the answer (services/slow-answers.ts).
+        allowAnswerWithin(
+          c,
+          task.checks.length * (TASK_CHECK_TIMEOUT_MS / 1000) +
+            SLOW_ANSWER_MARGIN_SECONDS,
+        );
+      }
       let claimedTask: Promise<TaskRecord> | null = null;
       let onClaimed: ((claimed: TaskRecord) => void) | undefined;
       if (respondAsync) {
@@ -13942,6 +14038,8 @@ export function createWebApp(
       return c.json(first.claimed, 202, { "Preference-Applied": "respond-async" });
     } catch (err) {
       return taskErrorResponse(c, err);
+    } finally {
+      restoreBunIdleLimit(c);
     }
   });
 

@@ -22,8 +22,12 @@
 // when its timeout fires, and the work around them taking less than the 5 s
 // margin. It does not cover a wait with no timeout of its own (a lock, a
 // child process that keeps its output pipe open after it is told to stop) or
-// more work than the arithmetic counts (the unlink entry counts the default
-// terminal cap); such a request can still be cut by Bun as before.
+// more work than the arithmetic counts; such a request can still be cut by
+// Bun as before. Two routes whose waits grow with the work and can pass Bun's
+// maximum of 255 s (unlinking an account with many terminals, a check run
+// without "Prefer: respond-async") get their bound from the route itself
+// through allowAnswerWithin() below: past 255 s no idle limit until their own
+// bound has passed, then Bun's 10 s again.
 //
 // Where the limit is set: after the checks that can refuse the request (sign-
 // in, permission, input checks, the transfer slot), right before its first
@@ -42,7 +46,10 @@
 // Every other request keeps Bun's 10 s: an idle connection costs a
 // socket, and DeckTerm may listen on more than the loopback address. The
 // limit holds for that one request only; the next request on the same kept-
-// alive connection is back on the 10 s rule (measured).
+// alive connection is back on the 10 s rule (measured). A limit of 0 (no
+// limit, allowAnswerWithin) is different: it also stays on the idle kept-
+// alive connection after the answer, so the route puts the 10 s back first,
+// and a timer puts them back once the request's own bound has passed.
 
 // Only transfers.ts is imported: the sign-in routes import this module, and
 // they must not reach oidc-client.ts (services/oidc-client.test.ts). The
@@ -126,6 +133,7 @@ export const SLOW_ANSWER_SECONDS = {
   // broker-client.ts): 45, plus one kill per terminal of the person (10 x 10
   // by default): 145, + 5 = 150. More terminals than the default cap, or a
   // second account action holding the account's lock, can take longer.
+  // The route raises it with unlinkAnswerSeconds() when the person has more.
   "DELETE /api/os-mappings/:userId":
     10 + 3 * BROKER_KILL + 5 + TERMINALS_PER_PERSON * BROKER_KILL + MARGIN,
 } as const satisfies Record<string, number>;
@@ -157,4 +165,124 @@ export function allowSlowAnswer(
   const seconds = SLOW_ANSWER_SECONDS[route];
   server.timeout(c.req.raw, seconds);
   return seconds;
+}
+
+/** The unlink route's bound for a person with `terminals` terminals: the
+ *  table's entry (counted for the default cap of 10) plus one root-helper
+ *  kill for each terminal over that. Never less than the table's entry. */
+export function unlinkAnswerSeconds(terminals: number): number {
+  const extra = Number.isFinite(terminals)
+    ? Math.max(0, Math.ceil(terminals) - TERMINALS_PER_PERSON)
+    : 0;
+  return SLOW_ANSWER_SECONDS["DELETE /api/os-mappings/:userId"] + extra * BROKER_KILL;
+}
+
+/** The timers that end a request's "no limit" once its own bound has passed,
+ *  one per request that got 0 from allowAnswerWithin. */
+const noLimitTimers = new WeakMap<Request, ReturnType<typeof setTimeout>>();
+
+/** server.timeout without throwing: the request may have ended meanwhile.
+ *  Says whether the limit was set. */
+function setRequestLimit(
+  server: TimeoutServer,
+  request: Request,
+  seconds: number,
+): boolean {
+  try {
+    server.timeout(request, seconds);
+    return true;
+  } catch (err) {
+    console.warn("[slow-answers] could not set a request's time limit:", err);
+    return false;
+  }
+}
+
+/**
+ * For a request whose own bound depends on its work (the caller adds up the
+ * seconds its waits can take, margin included): sets that bound when it is
+ * at most Bun's maximum of 255 s, and NO idle limit (0) when it is more.
+ * Returns what it set, or null when nothing was set: no Bun server (a test),
+ * a bound that is not a number, or one Bun's own 10 s already covers (that
+ * limit then stays).
+ *
+ * "No limit" means: none until the bound has passed. With 0 the function also
+ * arms one timer for the bound; when it fires, Bun's own 10 s are put back on
+ * the request, so a request that outlives its own bound (a check whose child
+ * keeps its output pipes open, an account lock held by something stuck) is
+ * cut about 10 s later, as it was before such requests got 0. Measured with
+ * Bun 1.3.5: a request with 0 that never answers, given 10 s again after
+ * 20 s, was cut at 32 s. Call it only after the route's sign-in and
+ * permission checks.
+ *
+ * A limit of 0 also stays on the kept-alive connection after the answer:
+ * measured with Bun 1.3.5, an idle connection that is otherwise closed after
+ * about 10 s stayed open for as long as the client kept it (over 45 s), and
+ * a "Connection: close" header on the answer did not close it, nor did a
+ * 10 s limit set after the answer. So a route that got 0 must call
+ * restoreBunIdleLimit() right before it answers (a `finally` around the
+ * waits): the connection is then closed about 10 s after the answer, as
+ * every other one, and the timer is cleared.
+ *
+ * `timerMs` is the timer's delay, the bound in milliseconds; tests pass a
+ * short one.
+ */
+export function allowAnswerWithin(
+  c: { env?: unknown; req: { raw: Request } },
+  seconds: number,
+  timerMs: number = seconds * 1000,
+): number | null {
+  const server = c.env as Partial<TimeoutServer> | undefined;
+  if (!server || typeof server.timeout !== "function") return null;
+  // A bound Bun's own limit already covers sets nothing: setting it would
+  // only shorten the request's limit.
+  if (
+    typeof seconds !== "number" ||
+    !Number.isFinite(seconds) ||
+    seconds <= BUN_IDLE_TIMEOUT_SECONDS
+  ) {
+    return null;
+  }
+  const limit =
+    seconds > BUN_MAX_IDLE_TIMEOUT_SECONDS ? 0 : Math.ceil(seconds);
+  const request = c.req.raw;
+  // Never throws: the unlink route calls this a second time in the middle of
+  // stopping a person's sessions, which a refused limit must not interrupt.
+  // A limit that could not be set changes nothing: the earlier limit and
+  // its timer (if the request holds "no limit") stay as they are.
+  if (!setRequestLimit(server as TimeoutServer, request, limit)) return null;
+  // A second call for the same request starts over: an earlier timer is
+  // cleared, and a number instead of 0 needs none.
+  clearTimeout(noLimitTimers.get(request));
+  noLimitTimers.delete(request);
+  if (limit === 0) {
+    const bunServer = server as TimeoutServer;
+    const timer = setTimeout(() => {
+      noLimitTimers.delete(request);
+      setRequestLimit(bunServer, request, BUN_IDLE_TIMEOUT_SECONDS);
+    }, timerMs);
+    // The timer must never keep the server process alive.
+    (timer as { unref?: () => void }).unref?.();
+    noLimitTimers.set(request, timer);
+  }
+  return limit;
+}
+
+/** Puts Bun's own 10 s back on this request if it holds "no limit" (the last
+ *  allowAnswerWithin for it set 0 and its timer has not fired yet), and
+ *  clears the timer; for any other request it does nothing, so a route calls
+ *  it in its `finally` without remembering what it set. Call it right before
+ *  the answer: without it the kept-alive connection would never be closed
+ *  for silence (see above). */
+export function restoreBunIdleLimit(c: {
+  env?: unknown;
+  req: { raw: Request };
+}): void {
+  const request = c.req.raw;
+  const timer = noLimitTimers.get(request);
+  if (timer === undefined) return;
+  clearTimeout(timer);
+  noLimitTimers.delete(request);
+  const server = c.env as Partial<TimeoutServer> | undefined;
+  if (!server || typeof server.timeout !== "function") return;
+  setRequestLimit(server as TimeoutServer, request, BUN_IDLE_TIMEOUT_SECONDS);
 }

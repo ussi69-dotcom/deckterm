@@ -11,6 +11,10 @@ release candidate.
 
 - An upload checks for the last time whether it may write right before it writes, after its file has been unpacked and checked, no longer before that. Without per-user isolation a folder that was replaced by a link while the server unpacked a large upload (up to 25 MiB) was written through; now only the few steps between that check and the write remain, and per-user isolation closes even those.
 
+### Fixed
+
+- Unlinking a Unix account of a person with more than 10 terminals, and a task check run started by a script without the header `Prefer: respond-async`, now get their answer as long as the stops or the checks stay within their own time limits (10 seconds per terminal, 120 seconds per check). Before, the connection was cut silently after about 12 seconds (a check run) or after 150 seconds (an unlink), while the work went on in the server; the page's own check runs were not affected.
+
 ## [1.0.0-rc.10] - 2026-12-16
 
 ### Fixed
