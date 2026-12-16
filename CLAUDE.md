@@ -27,7 +27,7 @@ bun install
 bun run dev                                          # DECKTERM_RUNTIME_ENV=development, serves on 4174
 bun run test:unit                                    # Bun test runner — the canonical correctness gate
 bun test ./backend/foundation-c1.test.ts -t "name"   # single file / single test
-bash tests/unit-gate.sh                              # the same gate with a home folder of its own and a clean environment
+bash tests/unit-gate.sh                              # test:push, then test:unit (the two test commands of CI) with a home folder of their own and a clean environment
 bash tests/unit-gate.sh ./backend/x.test.ts -t "name" # one file or one test that way
 bun run test:e2e:smoke                               # Playwright; bun run test:e2e for full suite, test:all for both
 cd tests && PW_BASE_URL=http://localhost:4174 npx playwright test some.spec.ts

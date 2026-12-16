@@ -40,7 +40,7 @@ bun run typecheck
 bun run build
 bun run assets:check
 bun run test:unit
-bash tests/unit-gate.sh           # The same unit gate with a home folder of its own
+bash tests/unit-gate.sh           # The push and unit tests with a home folder of their own
 bun run test:e2e:smoke
 ```
 

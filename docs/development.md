@@ -52,7 +52,7 @@ Project rule: browser tests target the dev environment on `4174`.
 ### Unit tests where DeckTerm also runs
 
 ```bash
-bash tests/unit-gate.sh                                  # the whole unit gate
+bash tests/unit-gate.sh                                  # the whole gate: test:push, then test:unit, as the unit job of CI
 bash tests/unit-gate.sh ./backend/health-route.test.ts   # bun test with these arguments
 ```
 

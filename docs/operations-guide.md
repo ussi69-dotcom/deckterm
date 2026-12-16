@@ -304,7 +304,7 @@ To build an archive locally: `bun run scripts/build-release.ts --commit <commit>
 ### Local development validation
 
 ```bash
-bash tests/unit-gate.sh           # bun run test:unit with a home folder of its own (docs/development.md)
+bash tests/unit-gate.sh           # bun run test:push and test:unit with a home folder of their own (docs/development.md)
 bun run test:e2e:smoke
 bun run test:e2e:workspace
 ```
