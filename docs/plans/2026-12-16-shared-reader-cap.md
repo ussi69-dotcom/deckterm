@@ -79,13 +79,29 @@ never read; a hole of an earlier run skipped by distance; the server's single re
 check; `brokered-runtime-sync.test.ts` proves the reset end to end through the same function). Changed:
 `agent-screen-runner.test.ts` (the pump's `drain`), `isolated-pipe-log-bound.test.ts` (one pipe processing call).
 
+## Fix round after the outside review (16 Dec 2026)
+
+- **A replaced handle took a piece.** `readTmuxPipeDeltaOnce` checked the handle, moved its offset and returned; the
+  drain processed the text after its own await, so a continuation queued in between could detach the terminal: the
+  old object processed the piece and the new handle resumed past it. Now `drainPipeLog` does the handle check, the
+  offset move (`advanceTmuxPipe`, which also drops the carries on a skip) and the processing in one synchronous step
+  after the read's await. A failed read still gives nothing and ends the call; an error of the processing still
+  reaches the pump.
+- **A freed end of an earlier log.** The trimmer's record of where it freed a path survived a log emptied by hand
+  (`: > log`: the path stays listed and readable, so nothing dropped the record) and a log removed and made again
+  between two trim runs (a pipe re-armed by an attach after the file was removed). The reader then moved every reader of
+  the new log to its end until the log outgrew the record, and the trimmer did not free the new log until then. Now a
+  record larger than the file's size is of another log: the reader does not use it and the trimmer forgets it (in
+  `freedEnd(path, size)` and before each trim). A log shorter than the reader's offset is read from 0 and says
+  `skipped` (also when it is empty), so the carries start again.
+
 ## What stays open
 
+- The brokered reader still reads a log shorter than its offset from 0 without saying `skipped` (a person can empty
+  their own spool); the same one-line rule would fit there.
 - The brokered reader still reads one piece per call and never says `more`: a flood there is read 1 MiB per pump
   or early read until it skips at 8 MiB. Giving it `more` is one line and would use the same drain.
 - The hole check knows only what this process freed. After a restart every reader starts at the end, so only a reader
   that starts at offset 0 (a log that could not be measured at attach) within the keep distance of a log trimmed before
   the restart could still read zeros, at most the keep distance, 1 MiB at a time.
-- A log removed and made again at the same path keeps the old freed end until the next trim run (2 s); a reader of the
-  new file in that window starts at its end. Pipe logs are named after the terminal id, so this needs a reused id.
 - Measured on file reads; the parsers' time for 7 MiB in a running server was not measured.
