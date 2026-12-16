@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import net from "node:net";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -477,3 +477,26 @@ test("a reader starting at the end of a log starts before a character written on
     expect(once(done.subarray(0, offset)) + read.text).toBe("abc 🙂 z");
   }
 });
+
+// Review of the night's work, finding 3: the reader that starts at the end of
+// a log knows the log's size from stat() and then reads its last bytes to
+// find a character boundary. When only that small read fails, the start is
+// the size, as it was before the read existed; the caller's own fallback
+// (offset 0) would read the whole log again on the next read that works.
+test.skipIf(process.getuid?.() === 0)(
+  "a reader starting at the end of a log starts at its size when the last bytes cannot be read",
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dtu8u-"));
+    runRoots.push(dir);
+    const path = join(dir, "pipe.log");
+    await Bun.write(path, encoder.encode("old output ".repeat(100)));
+    const size = Bun.file(path).size;
+    // stat() still works on a file nobody may read; the read does not.
+    await chmod(path, 0o000);
+    try {
+      expect(await logTextEndOffset(path, size)).toBe(size);
+    } finally {
+      await chmod(path, 0o600);
+    }
+  },
+);

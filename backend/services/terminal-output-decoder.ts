@@ -107,6 +107,15 @@ export function decodeLogBytes(
 export async function logTextEndOffset(path: string, size: number): Promise<number> {
   if (size <= 0) return 0;
   const from = Math.max(0, size - 3);
-  const tail = await Bun.file(path).slice(from, size).bytes();
+  let tail: Uint8Array;
+  try {
+    tail = await Bun.file(path).slice(from, size).bytes();
+  } catch {
+    // The size is known but its last bytes could not be read: start at the
+    // size, as the reader did before it looked at characters. The caller's
+    // fallback is offset 0, which would read the whole log again (its old
+    // markers, titles and notices) on the next read that works.
+    return size;
+  }
   return from + completeUtf8Length(tail);
 }
