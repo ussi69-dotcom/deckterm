@@ -1933,13 +1933,20 @@ what that program must reach.
 | Company sign-in (section 8) | `login.microsoftonline.com` | 443 | Nobody can sign in (8.12, `issuer_unreachable`). DeckTerm reads the sign-in service's description there, exchanges the sign-in code and downloads the signing keys, and it refuses a description that names an address on another host, so this one host is enough. |
 | Cloudflare Access (1.5) | `<team name>.cloudflareaccess.com` | 443 | DeckTerm cannot check the Access token that comes with each request. |
 | Notifications on a phone or computer (optional: they need the push keys of `docs/operations-guide.md`) | The push service of each person's browser (Google's, Mozilla's, Apple's or Microsoft's); its address is part of what the browser hands over when a person turns notifications on | 443 | Notifications do not arrive. Nothing else changes. |
+| The Git panel's Fetch, Pull and Push, when a person uses them or sets an auto-fetch interval (off by default). Not with per-user isolation, which refuses the three (`docs/security-model.md`, section 9.5): there people use git in the terminal | The host of the repository's remote | As the remote's address says (443 or 22) | That action ends with "Git fetch failed" (or pull, push), after 30 seconds at the latest. Nothing else changes. |
 
-DeckTerm's own code opens no other connection: it has no update check and
-reports no usage, and its page loads nothing from another host (the page's
-content security policy allows only its own address). For company sign-in each
-person's browser must reach `login.microsoftonline.com` as well. What people
-run in their terminals (git, package managers, AI agents) reaches whatever
-those programs reach; that list is theirs to make, not DeckTerm's.
+Besides these, DeckTerm opens no connection of its own: it has no update check
+and reports no usage, and its page loads nothing from another host (the page's
+content security policy allows only its own address). Bun, the runtime, is a
+separate program. Its documentation says that it can upload a report to
+`bun.report` when it crashes, by default on macOS and Windows only, and that
+the environment variable `DO_NOT_TRACK=1` turns this off; for the service that
+is a line `Environment=DO_NOT_TRACK=1` in a drop-in of its unit (9.4).
+
+For company sign-in each person's browser must reach
+`login.microsoftonline.com` as well. What people run in their terminals, and
+what a task starts for them (git, package managers, AI agents), reaches
+whatever those programs reach; that list is theirs to make, not DeckTerm's.
 
 **Connections to install or upgrade**
 
