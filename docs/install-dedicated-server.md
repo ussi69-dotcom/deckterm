@@ -110,7 +110,8 @@ can add the daily backup (`--with-backup`, section 3).
   Bun's install script needs `unzip`; a minimal server may lack it
   (`sudo apt-get install -y unzip`). The installer checks the version and prints
   this command when Bun is missing or different; it never downloads anything
-  itself.
+  itself. On a server that cannot reach `bun.com` and GitHub, copy Bun in as
+  9.5 shows.
 - For Cloudflare Access (the default way people sign in): a Cloudflare Zero
   Trust account with its team name, a self-hosted Access application for the
   address people will open, and that application's audience tag (Zero Trust >
@@ -1835,7 +1836,8 @@ sudo ufw allow 443/tcp
 sudo ufw enable
 ```
 
-Never open DeckTerm's own port to the public.
+Never open DeckTerm's own port to the public. For a network that lets the
+server reach only listed hosts, 9.5 names every connection DeckTerm needs.
 
 ### 9.2 Unattended upgrades, needrestart and reboots
 
@@ -1904,6 +1906,84 @@ bash scripts/build-tmux.sh            # or --prefix <absolute folder>
 (`NoNewPrivileges=true`, only for a server without per-user isolation where
 nobody needs `sudo` in a terminal) and the optional unit that runs the tmux
 server on its own.
+
+### 9.5 A server that may reach only listed hosts, or none
+
+Some servers sit in a network that lets them open connections only to hosts on
+a list, or to none. This section names every connection DeckTerm needs, so that
+the list can go to whoever keeps the firewall. DeckTerm itself needs little;
+most rows are about installing.
+
+**Connections into the server**
+
+| From | To | For |
+|---|---|---|
+| What stands in front of DeckTerm: people's browsers on the office or VPN network, or the hosts of a gate, such as the connectors of the Microsoft Entra application proxy (`docs/plans/2026-12-12-company-server-exposure-design.md`) | Port 443 of the TLS reverse proxy on the server (8.5) | The page and its live terminal connections (WebSockets) |
+| Administrators | SSH | Installing, upgrading, the root step |
+
+DeckTerm's own port listens on `127.0.0.1` and is never opened (9.1). A
+Cloudflare Tunnel (1.5) needs no connection into the server: the tunnel program
+on the server connects out to Cloudflare, and Cloudflare's documentation lists
+what that program must reach.
+
+**Connections out of the server while DeckTerm runs**
+
+| Used by | Host | Port | Without it |
+|---|---|---|---|
+| Company sign-in (section 8) | `login.microsoftonline.com` | 443 | Nobody can sign in (8.12, `issuer_unreachable`). DeckTerm reads the sign-in service's description there, exchanges the sign-in code and downloads the signing keys, and it refuses a description that names an address on another host, so this one host is enough. |
+| Cloudflare Access (1.5) | `<team name>.cloudflareaccess.com` | 443 | DeckTerm cannot check the Access token that comes with each request. |
+| Notifications on a phone or computer (optional: they need the push keys of `docs/operations-guide.md`) | The push service of each person's browser (Google's, Mozilla's, Apple's or Microsoft's); its address is part of what the browser hands over when a person turns notifications on | 443 | Notifications do not arrive. Nothing else changes. |
+
+DeckTerm's own code opens no other connection: it has no update check and
+reports no usage, and its page loads nothing from another host (the page's
+content security policy allows only its own address). For company sign-in each
+person's browser must reach `login.microsoftonline.com` as well. What people
+run in their terminals (git, package managers, AI agents) reaches whatever
+those programs reach; that list is theirs to make, not DeckTerm's.
+
+**Connections to install or upgrade**
+
+| What | With internet access | Without |
+|---|---|---|
+| The release archive and `SHA256SUMS` (1.2, section 4, the root-owned copy of section 7) | `github.com`, which sends the download on to `release-assets.githubusercontent.com` (seen in December 2026; GitHub chooses that host) | Download both files on another machine, copy them to the server over SSH and check them there with `sha256sum -c SHA256SUMS`. An upgrade takes them with `--archive` and `--sums` (section 4). |
+| The packages DeckTerm is built on | Nothing: the archive of a published release carries them, and neither the installer nor an upgrade fetches a package | The same |
+| Bun (1.1) | `bun.com` for the install script, then `github.com` and `release-assets.githubusercontent.com` for Bun itself | Copy Bun's own release file in, as shown below |
+| `tmux`, `curl` and `rsync` (the root step), `unzip`, the reverse proxy | The distribution's package source | The network's own mirror of it, or the packages copied in |
+| The provenance check (`gh attestation verify`, `--require-attestation`) | GitHub, through a signed-in `gh` | Run `gh attestation verify` on the machine that downloaded the archive, then copy the archive in. On the server `upgrade.sh` then says "Not checked", and with `--require-attestation` it refuses. |
+
+**Bun without internet access.** A Bun release is one program in a zip file,
+and Bun's install script does no more than download that file and unpack it. On
+a machine with internet access, download the file for the server's processor
+and the checksum list of the same release (replace `1.3.5` with the version in
+the release's `.bun-version`):
+
+```bash
+curl -fLO https://github.com/oven-sh/bun/releases/download/bun-v1.3.5/bun-linux-x64.zip
+curl -fLO https://github.com/oven-sh/bun/releases/download/bun-v1.3.5/SHASUMS256.txt
+```
+
+`bun-linux-x64.zip` is for a 64-bit Intel or AMD processor with AVX2
+(`grep -c avx2 /proc/cpuinfo` prints a number above 0). The install script
+takes `bun-linux-x64-baseline.zip` for one without it and
+`bun-linux-aarch64.zip` for a 64-bit ARM processor; use that name in every line
+then. Copy both files into the service account's home folder on the server and
+run, as the service account:
+
+```bash
+cd ~
+grep ' bun-linux-x64.zip$' SHASUMS256.txt | sha256sum -c -
+mkdir -p ~/.bun/bin
+unzip -o -q bun-linux-x64.zip -d ~/.bun/bin
+mv ~/.bun/bin/bun-linux-x64/bun ~/.bun/bin/bun
+rmdir ~/.bun/bin/bun-linux-x64
+~/.bun/bin/bun --version
+```
+
+The check must print `bun-linux-x64.zip: OK`, and the last line the version of
+`.bun-version`. The install script would also add a line to the shell's
+start-up file that puts `~/.bun/bin` on the `PATH`; DeckTerm does not need it,
+because the service unit and this guide's commands name `~/.bun/bin/bun` in
+full.
 
 ## 10. What the installer refuses, in detail
 

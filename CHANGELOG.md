@@ -10,6 +10,7 @@ release candidate.
 ### Added
 
 - Select text: on a phone, More, the command palette or a long press on the terminal opens a still copy of what the terminal shows, as text you can select with your phone's own handles and copy (Copy all, Copy selection). The terminal keeps running underneath.
+- The install guide has a section for a server that may reach only listed hosts, or none (9.5): every connection DeckTerm needs into the server, out of it while it runs, and to install or upgrade, and how to put Bun on such a server without internet access.
 
 ### Changed
 
