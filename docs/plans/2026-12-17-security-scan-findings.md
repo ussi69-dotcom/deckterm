@@ -1,8 +1,8 @@
 # Three findings of a security scan (17 December 2026)
 
-Status: two fixes and the documentation are on `dev` since 17 December; a follow-up for git
-(finding 3, "Follow-up" below) is on the branch `fix/git-state-folder`; one question is open
-with the owner (finding 1, below).
+Status: two fixes and the documentation are on `dev` since 17 December 16:11 UTC, and the
+follow-up for git (finding 3, "Follow-up" below) since 20:50 UTC; nothing of it is in
+production; one question is open with the owner (finding 1, below).
 
 ## In plain words
 
@@ -195,9 +195,18 @@ What it does not stop:
 - A change of the repository between the rule's questions and the route's own git call.
 - Git calls that do not go through the git routes: the file tree's listing (names, filtered
   since the first fix), the task runner's summary for a judge (`git status` and
-  `git diff --stat` in the task's folder: names, no file content) and the agent badges
-  (branch names).
+  `git diff --stat` in the task's folder: names, no file content) and the agent badges'
+  project detector (`git rev-parse --show-toplevel`: a folder, no file name).
 - The names: the refusal says where the state folder lies.
+
+Looked at in a browser on a private instance whose home folder is a repository: the Git panel
+and the IDE's source-control view show the one sentence, no notice pops up, the panel asks
+once and not in a loop (one status call in 25 seconds), the command palette and the file
+explorer stay quiet, the "cannot tell" answer shows its own sentence instead of an empty
+panel, and with the ignore line the panel lists the repository again. On the development
+server the rule cannot fire, because its home folder is no repository; there the check was
+that nothing changed: status, diff, log and branches in a repository, the answer outside
+one, and 48 browser tests of the Git, Files and search panels.
 
 Cost: one more `git rev-parse` for every git call without isolation, and two more calls in a
 repository that holds the state folder and ignores it. While git cannot answer, a repository
@@ -225,7 +234,8 @@ of its own below a repository that holds the state folder is refused as well (50
   with links and outright paths into the folder; a task worktree's git; two configured work
   trees; a git that is killed on every `rev-parse`; a configuration git cannot read; and an
   ignore question that git answers with a fatal error (a submodule, a broken index). Without
-  the rule three of them fail, and with "every exit 128 passes" the configuration case fails.
+  the rule six of the file's 19 tests fail, and with "every exit 128 passes" the
+  configuration case fails.
 - `backend/git-readonly.test.ts`: `check-ignore` runs hardened like the other read-only calls;
   git's line about a submodule is read whole, and no other fatal line is taken for it.
 - `backend/services/slow-answers.test.ts`: the git reads' answer limits with the rule's calls
