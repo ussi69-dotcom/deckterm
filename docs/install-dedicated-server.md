@@ -348,8 +348,13 @@ and both use a Cloudflare Tunnel:
 - **`cloudflare-tunnel`, for one person only**
   (`--publish-mode cloudflare-tunnel --single-tenant`). DeckTerm trusts the
   e-mail header the tunnel adds and checks no token itself, so it is safe only
-  for a single person, with DeckTerm reachable solely through the tunnel. It
-  cannot be combined with per-user isolation.
+  for a single person, with DeckTerm reachable solely through the tunnel. Two
+  things follow. Every account and every program on the same server can reach
+  DeckTerm's port and write that header itself, so use this mode only on a
+  machine where nobody else has an account. And a request with no such header
+  is let in too, as one default person, so the tunnel's host name must be
+  behind a Cloudflare Access application: without one, anybody who knows the
+  address gets a terminal. It cannot be combined with per-user isolation.
 
 For company sign-in behind your own reverse proxy (nginx), see section 8.
 
@@ -1932,7 +1937,7 @@ what that program must reach.
 |---|---|---|---|
 | Company sign-in (section 8) | `login.microsoftonline.com` | 443 | Nobody can sign in (8.12, `issuer_unreachable`). DeckTerm reads the sign-in service's description there, exchanges the sign-in code and downloads the signing keys, and it refuses a description that names an address on another host, so this one host is enough. |
 | Cloudflare Access (1.5) | `<team name>.cloudflareaccess.com` | 443 | DeckTerm cannot check the Access token that comes with each request. |
-| Notifications on a phone or computer (optional: they need the push keys of `docs/operations-guide.md`) | The push service of each person's browser (Google's, Mozilla's, Apple's or Microsoft's); its address is part of what the browser hands over when a person turns notifications on | 443 | Notifications do not arrive. Nothing else changes. |
+| Notifications on a phone or computer (optional: they need the push keys of `docs/operations-guide.md`) | The push service of each person's browser: `fcm.googleapis.com` or `jmt17.google.com` (Chrome and the browsers built on it), `updates.push.services.mozilla.com` (Firefox), a name below `push.apple.com` (Safari) or below `notify.windows.com` (Edge). DeckTerm sends to no other host unless you list it in `DECKTERM_PUSH_EXTRA_HOSTS` (`docs/configuration.md`) | 443 | Notifications do not arrive. Nothing else changes. |
 | The Git panel's Fetch, Pull and Push, when a person uses them or sets an auto-fetch interval (off by default). Not with per-user isolation, which refuses the three (`docs/security-model.md`, section 9.5): there people use git in the terminal | The host of the repository's remote | As the remote's address says (443 or 22) | That action ends with "Git fetch failed" (or pull, push), after 30 seconds at the latest. Nothing else changes. |
 
 Besides these, DeckTerm opens no connection of its own: it has no update check

@@ -384,6 +384,42 @@ describe("files traversal + symlink vectors", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 5b · DeckTerm's own state folder (the database, the setup token) is out of
+// a person's reach under isolation: the file routes run as her own account,
+// as her shell does, and the folder belongs to the service account alone
+// (docs/plans/2026-12-17-security-scan-findings.md, finding 3).
+// ---------------------------------------------------------------------------
+describe("the service's state folder", () => {
+  // The first bytes of every SQLite database file.
+  const DATABASE_MARKER = "SQLite format 3";
+
+  for (const route of ["/api/files/content", "/api/files/download"] as const) {
+    test(`alice cannot read the database through ${route}`, async () => {
+      const database = join(h.stateDir, "deckterm.db");
+      expect(existsSync(database)).toBe(true);
+      const res = await h.fetchAs(
+        PERSONAS.alice,
+        `${route}?path=${encodeURIComponent(database)}`,
+      );
+      expect(res.status).toBeGreaterThanOrEqual(400);
+      expect(await res.text()).not.toContain(DATABASE_MARKER);
+    });
+  }
+
+  test("alice's shell cannot read the database", async () => {
+    const out = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        aliceTermId,
+        `cat ${join(h.stateDir, "deckterm.db")} 2>&1`,
+      ),
+    );
+    expect(out).not.toContain(DATABASE_MARKER);
+    expect(out).toContain("Permission denied");
+  });
+});
+
+// ---------------------------------------------------------------------------
 // 7 · Git — own repo allowed, bob's repo denied on every reading route
 // ---------------------------------------------------------------------------
 describe("git", () => {

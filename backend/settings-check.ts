@@ -22,6 +22,7 @@
 // only scripts/backup-state.sh reads.
 
 import type { StartupProblem } from "./startup-config";
+import { readPushExtraHosts } from "./services/push-endpoint-hosts";
 
 type Env = Record<string, string | undefined>;
 
@@ -447,10 +448,11 @@ export function effectivePerPersonTerminalCap(env: Env): number {
 }
 
 /**
- * Warnings about settings that are each fine but do not fit together. Never
- * a refusal: a server that runs today with such a pair must still start after
- * an upgrade. Start-up prints them once to the journal; the doctors (command
- * line and Setup) show them as warning lines.
+ * Warnings about settings that are each fine but do not fit together, and
+ * about a list with entries DeckTerm ignores. Never a refusal: a server that
+ * runs today with such a value must still start after an upgrade. Start-up
+ * prints them once to the journal; the doctors (command line and Setup) show
+ * them as warning lines.
  */
 export function settingRelationWarnings(env: Env): StartupProblem[] {
   const warnings: StartupProblem[] = [];
@@ -467,6 +469,17 @@ export function settingRelationWarnings(env: Env): StartupProblem[] {
         fix: `Set MAX_TERMINALS_PER_USER below OPENCODE_WEB_MAX_TERMINALS (or raise OPENCODE_WEB_MAX_TERMINALS) so one person cannot use up the server.`,
       });
     }
+  }
+  // The entries themselves are not printed: a value pasted into the wrong
+  // setting must not reach the journal.
+  const ignoredPushHosts = readPushExtraHosts(env).rejected;
+  if (ignoredPushHosts > 0) {
+    warnings.push({
+      level: "warning",
+      key: "DECKTERM_PUSH_EXTRA_HOSTS",
+      problem: `DECKTERM_PUSH_EXTRA_HOSTS has ${ignoredPushHosts === 1 ? "1 entry that is not a host name" : `${ignoredPushHosts} entries that are not host names`}; DeckTerm ignores ${ignoredPushHosts === 1 ? "it" : "them"}, so a browser whose push service is on that host cannot turn notifications on.`,
+      fix: 'List host names separated by commas, each with a dot and no scheme, port or path, for example push.example.com; a leading "*." covers every name below (*.push.example.com).',
+    });
   }
   return warnings;
 }

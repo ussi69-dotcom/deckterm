@@ -5,6 +5,7 @@ import {
   deletePushSubscriptionById,
   listPushSubscriptionsForUser,
 } from "./foundation-state";
+import { checkPushEndpoint, readPushExtraHosts } from "./push-endpoint-hosts";
 
 export type WebPushConfig = {
   publicKey: string;
@@ -62,11 +63,17 @@ export function resolveWebPushConfig(
   return { publicKey, privateKey, subject };
 }
 
+/**
+ * `extraHosts`: the administrator's extra push-service hosts
+ * (readPushExtraHosts). An endpoint on any other host than a known push
+ * service is refused with `endpoint_host_not_allowed` and that host.
+ */
 export function validatePushSubscriptionInput(
   value: unknown,
+  extraHosts: readonly string[] = [],
 ):
   | { ok: true; subscription: ValidatedPushSubscription }
-  | { ok: false; reason: string } {
+  | { ok: false; reason: string; host?: string } {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return { ok: false, reason: "subscription_required" };
   }
@@ -82,13 +89,8 @@ export function validatePushSubscriptionInput(
   ) {
     return { ok: false, reason: "invalid_endpoint" };
   }
-  try {
-    if (new URL(candidate.endpoint).protocol !== "https:") {
-      return { ok: false, reason: "invalid_endpoint" };
-    }
-  } catch {
-    return { ok: false, reason: "invalid_endpoint" };
-  }
+  const endpointCheck = checkPushEndpoint(candidate.endpoint, extraHosts);
+  if (!endpointCheck.ok) return endpointCheck;
   const p256dh = candidate.keys?.p256dh;
   const auth = candidate.keys?.auth;
   if (
@@ -146,6 +148,7 @@ export async function dispatchCompletionPush({
   kind,
   now = Date.now(),
   send = webPush.sendNotification,
+  extraHosts = readPushExtraHosts().hosts,
 }: {
   db: Database;
   config: WebPushConfig | null;
@@ -154,6 +157,9 @@ export async function dispatchCompletionPush({
   kind: "agent" | "command" | "input";
   now?: number;
   send?: PushSender;
+  /** The administrator's extra push-service hosts; read from the
+   *  environment when not given. */
+  extraHosts?: readonly string[];
 }): Promise<PushDispatchResult> {
   const payload = JSON.stringify({
     title: "DeckTerm",
@@ -180,6 +186,7 @@ export async function dispatchCompletionPush({
     topic: compactHash(terminalId),
     now,
     send,
+    extraHosts,
   });
 }
 
@@ -209,6 +216,7 @@ export async function dispatchOperatorBlockedPush({
   url,
   now = Date.now(),
   send = webPush.sendNotification,
+  extraHosts = readPushExtraHosts().hosts,
 }: {
   db: Database;
   config: WebPushConfig | null;
@@ -218,6 +226,7 @@ export async function dispatchOperatorBlockedPush({
   url: string;
   now?: number;
   send?: PushSender;
+  extraHosts?: readonly string[];
 }): Promise<PushDispatchResult> {
   return sendPushToUser({
     db,
@@ -227,6 +236,7 @@ export async function dispatchOperatorBlockedPush({
     topic: compactHash(`operator:${operatorName}`),
     now,
     send,
+    extraHosts,
   });
 }
 
@@ -238,6 +248,7 @@ async function sendPushToUser({
   topic,
   now,
   send,
+  extraHosts,
 }: {
   db: Database;
   config: WebPushConfig | null;
@@ -246,6 +257,7 @@ async function sendPushToUser({
   topic: string;
   now: number;
   send: PushSender;
+  extraHosts: readonly string[];
 }): Promise<PushDispatchResult> {
   if (!config) {
     return {
@@ -277,10 +289,21 @@ async function sendPushToUser({
         }
         return;
       }
+      // Checked again when sending: a row stored before the host check
+      // existed, or under a longer list of extra hosts, is never sent to. It
+      // counts as failed and stays, so a host put back on the list works
+      // again without a new subscription.
+      const target = checkPushEndpoint(subscription.endpoint, extraHosts);
+      if (!target.ok) {
+        result.failed += 1;
+        return;
+      }
       try {
         await send(
           {
-            endpoint: subscription.endpoint,
+            // The address as the check read it, not the stored text
+            // (checkPushEndpoint says why).
+            endpoint: target.href,
             expirationTime: subscription.expirationTime,
             keys: {
               p256dh: subscription.p256dh,

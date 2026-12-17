@@ -487,6 +487,8 @@ import {
   resolveWebPushConfig,
   validatePushSubscriptionInput,
 } from "./services/push-notifications";
+import { readPushExtraHosts } from "./services/push-endpoint-hosts";
+import { isReservedStatePath } from "./services/state-folder-guard";
 import {
   authorizeTerminalAttach,
   authorizeTerminalSessionAccess,
@@ -4543,6 +4545,45 @@ async function rejectedPathMayBeMissingForRoots(
   return rejectedPathMayBeMissing(inputPath, roots);
 }
 
+// The state folder as it is set and with its links resolved (the two can
+// differ), for isReservedStatePath. Both the folder frozen at import and the
+// one of the current environment are read, as the doctor's redaction does
+// (tests set a state folder after this module is loaded). Remembered only
+// once every folder could be resolved: before the folder exists there is
+// nothing in it.
+let stateFolderPathsCache: { key: string; paths: string[] } | null = null;
+async function getStateFolderPaths(): Promise<string[]> {
+  const set = [...new Set([DECKTERM_STATE_DIR, resolveStateDir()])];
+  const key = set.join("\n");
+  if (stateFolderPathsCache?.key === key) return stateFolderPathsCache.paths;
+  const fs = await import("fs/promises");
+  const paths = new Set<string>();
+  let allResolved = true;
+  for (const folder of set) {
+    const lexical = resolve(folder);
+    paths.add(lexical);
+    try {
+      paths.add(await fs.realpath(lexical));
+    } catch {
+      allResolved = false;
+    }
+  }
+  const result = [...paths];
+  if (allResolved) stateFolderPathsCache = { key, paths: result };
+  return result;
+}
+
+/** Is this real path a part of the state folder that the file routes refuse
+ *  (services/state-folder-guard.ts)? For the checks that do not go through
+ *  resolveAllowedPath: a replace candidate and the entries of a file tree. */
+async function isReservedStateRealPath(realPath: string): Promise<boolean> {
+  return isReservedStatePath(
+    realPath,
+    await getStateFolderPaths(),
+    await getAllowedRealRoots(),
+  );
+}
+
 async function resolveAllowedPath(
   inputPath: string,
   opts: { allowMissing?: boolean } = {},
@@ -4554,10 +4595,14 @@ async function resolveAllowedPath(
   const fs = await import("fs/promises");
   const candidatePath = resolve(inputPath);
   const roots = await getAllowedRealRoots();
+  // DeckTerm's own state folder is never served, also inside an allowed root
+  // (services/state-folder-guard.ts).
+  const stateFolders = await getStateFolderPaths();
   try {
     const realPath = await fs.realpath(candidatePath);
     return !isReservedTrashPath(realPath) &&
-      isWithinAllowedRoots(realPath, roots)
+      isWithinAllowedRoots(realPath, roots) &&
+      !isReservedStatePath(realPath, stateFolders, roots)
       ? realPath
       : null;
   } catch (err: unknown) {
@@ -4575,6 +4620,13 @@ async function resolveAllowedPath(
       }
       const rel = relative(realParent, candidatePath);
       if (!rel || rel.startsWith("..")) {
+        return null;
+      }
+      // A new file or folder in the state folder, or the folder itself.
+      if (
+        isReservedStatePath(realParent, stateFolders, roots) ||
+        isReservedStatePath(join(realParent, rel), stateFolders, roots)
+      ) {
         return null;
       }
       return candidatePath;
@@ -5861,6 +5913,7 @@ async function canonicalReplaceCandidate(
     try {
       const real = await realpath(absPath);
       if (isReservedTrashPath(real)) return null;
+      if (await isReservedStateRealPath(real)) return null;
       if (real === root || real.startsWith(`${root}/`)) return real;
       return null;
     } catch {
@@ -6821,7 +6874,7 @@ async function walkScopedFileTree(
   for (const f of files) {
     try {
       const real = await realpath(f.path);
-      if (isRootOrInside(real)) {
+      if (isRootOrInside(real) && !(await isReservedStateRealPath(real))) {
         finalFiles.push({ path: real, relativePath: f.relativePath });
       }
     } catch {
@@ -6949,6 +7002,7 @@ async function listGitScopedFiles(
       if (!entryStat.isFile()) continue; // symlinks, gitlinks, deleted paths
       const real = await realpath(entryPath);
       if (!isInside(real)) continue;
+      if (await isReservedStateRealPath(real)) continue;
       files.push({ path: real, relativePath: rel });
     } catch {
       // tracked but deleted from the work tree, or vanished — dropped
@@ -17690,8 +17744,32 @@ export function createWebApp(
     const body = await c.req.json().catch(() => null);
     const validated = validatePushSubscriptionInput(
       (body as { subscription?: unknown } | null)?.subscription,
+      readPushExtraHosts(process.env).hosts,
     );
     if (!validated.ok) {
+      if (validated.reason === "endpoint_host_not_allowed") {
+        // An endpoint on a host that is no push service: the server would
+        // later send its requests there (services/push-endpoint-hosts.ts).
+        // Recorded with the host only; the rest of the address may be a
+        // device's secret.
+        writeAuditEvent(gate.state.db, {
+          actorUserId: gate.userId,
+          action: "push.subscribe",
+          resourceType: "push_subscription",
+          decision: "deny",
+          reason: validated.reason,
+          data: { host: validated.host ?? "" },
+        });
+        return c.json(
+          {
+            error:
+              "This browser's push service is not one this server sends to. An administrator can add its host to DECKTERM_PUSH_EXTRA_HOSTS.",
+            reason: validated.reason,
+            host: validated.host ?? "",
+          },
+          400,
+        );
+      }
       return c.json(
         { error: "Invalid push subscription", reason: validated.reason },
         400,
