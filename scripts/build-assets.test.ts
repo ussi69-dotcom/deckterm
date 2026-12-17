@@ -164,3 +164,55 @@ test("the page loads the subset and the full icon set is no longer shipped", () 
   const shipped = readdirSync(join(repositoryRoot, "web/assets")).filter((name) => name.startsWith("lucide"));
   expect(shipped).toEqual([subsetName]);
 });
+
+// ---------------------------------------------------------------------------
+// diff2html (the Git panel's fallback diff view)
+// ---------------------------------------------------------------------------
+
+// The page puts diff2html's output into the panel as HTML (showDiffContent in
+// web/app.js), so the library is what keeps a file name or a line of a diff
+// from becoming markup. This runs the shipped file, with the page's options,
+// on a diff whose names and lines carry tags: an update that stops writing
+// them as text fails here. A new element in the list of tags is not wrong by
+// itself: look at what the new version draws, then add it.
+test("the shipped diff2html writes the file names and lines of a diff as text, not as tags", () => {
+  const shipped = readdirSync(join(repositoryRoot, "web/assets")).filter((name) => /^diff2html-.+\.min\.js$/.test(name));
+  expect(shipped.length).toBe(1);
+  const module = { exports: {} as { html?: (diff: string, options: Record<string, unknown>) => string } };
+  new Function("module", "exports", readFileSync(join(repositoryRoot, "web/assets", shipped[0]), "utf8"))(
+    module,
+    module.exports,
+  );
+  const hostile = "<img src=x onerror=alert(1)>";
+  const name = `a${hostile}.txt`;
+  const diff = [
+    `diff --git a/${name} b/${name}`,
+    "index 1111111..2222222 100644",
+    `--- a/${name}`,
+    `+++ b/${name}`,
+    `@@ -1,3 +1,3 @@ ${hostile}`,
+    ` keep ${hostile}`,
+    '-old <script>alert(2)</script> "q"',
+    "+new <script>alert(3)</script> <b>bold</b>",
+    " end",
+    'diff --git a/ren"><svg onload=alert(4)>.js b/ren2.js',
+    "similarity index 90%",
+    'rename from ren"><svg onload=alert(4)>.js',
+    "rename to ren2.js",
+    "",
+  ].join("\n");
+  const html = module.exports.html!(diff, {
+    drawFileList: false,
+    matching: "lines",
+    outputFormat: "line-by-line",
+    renderNothingWhenEmpty: false,
+  });
+  // The text arrived, written as text.
+  expect(html).toContain("a&lt;img src=x onerror=alert(1)&gt;.txt");
+  expect(html).toContain("&lt;script&gt;");
+  expect(html).toContain("&lt;b&gt;bold");
+  // Only the library's own elements, none of them with an event handler.
+  const tags = [...new Set([...html.matchAll(/<\/?([a-zA-Z][a-zA-Z0-9-]*)/g)].map(([, tag]) => tag.toLowerCase()))];
+  expect(tags.sort()).toEqual(["del", "div", "input", "ins", "label", "path", "span", "svg", "table", "tbody", "td", "tr"]);
+  expect([...html.matchAll(/<[^>]*\son[a-z]+\s*=/gi)].map(([found]) => found)).toEqual([]);
+});
