@@ -1949,7 +1949,7 @@ those programs reach; that list is theirs to make, not DeckTerm's.
 | The packages DeckTerm is built on | Nothing: the archive of a published release carries them, and neither the installer nor an upgrade fetches a package | The same |
 | Bun (1.1) | `bun.com` for the install script, then `github.com` and `release-assets.githubusercontent.com` for Bun itself | Copy Bun's own release file in, as shown below |
 | `tmux`, `curl` and `rsync` (the root step), `unzip`, the reverse proxy | The distribution's package source | The network's own mirror of it, or the packages copied in |
-| The provenance check (`gh attestation verify`, `--require-attestation`) | GitHub, through a signed-in `gh` | Run `gh attestation verify` on the machine that downloaded the archive, then copy the archive in. On the server `upgrade.sh` then says "Not checked", and with `--require-attestation` it refuses. |
+| The provenance check (`gh attestation verify`, `--require-attestation`) | GitHub, through a signed-in `gh` | Run `gh attestation verify` (1.2) on the machine that downloaded the archive, then copy the archive in. On a server whose `gh` is missing or not signed in, `upgrade.sh` says "Not checked", and with `--require-attestation` it refuses. |
 
 **Bun without internet access.** A Bun release is one program in a zip file,
 and Bun's install script does no more than download that file and unpack it. On
@@ -1980,10 +1980,10 @@ rmdir ~/.bun/bin/bun-linux-x64
 ```
 
 The check must print `bun-linux-x64.zip: OK`, and the last line the version of
-`.bun-version`. The install script would also add a line to the shell's
-start-up file that puts `~/.bun/bin` on the `PATH`; DeckTerm does not need it,
-because the service unit and this guide's commands name `~/.bun/bin/bun` in
-full.
+`.bun-version`. The install script would also add lines to the shell's
+start-up file that put `~/.bun/bin` on the `PATH`. The service does not need
+them, because its unit names `~/.bun/bin/bun` in full; where a command of this
+guide starts with plain `bun`, write `~/.bun/bin/bun` instead.
 
 ## 10. What the installer refuses, in detail
 
