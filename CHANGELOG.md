@@ -11,6 +11,10 @@ release candidate.
 
 - Select text: on a phone, More, the command palette or a long press on the terminal opens a still copy of what the terminal shows, as text you can select with your phone's own handles and copy (Copy all, Copy selection). The terminal keeps running underneath.
 
+### Changed
+
+- The libraries the page ships are updated: the icon set (Lucide 1.41 to 1.91), the files of the terminal's font (JetBrains Mono, package 5.0 to 5.3), the fallback diff view (diff2html 3.4 to 3.8) and four parts of the file editor (CodeMirror's HTML and Markdown modes, its merge view and its search). Five icons are drawn a little differently in the new set: Help, Paste, Fetch in the Git panel, Go to Directory and Open Linked View. The terminal keeps its columns, its rows and the shapes of its letters.
+
 ### Security
 
 - An upload checks for the last time whether it may write right before it writes, after its file has been unpacked and checked, no longer before that. Without per-user isolation a folder that was replaced by a link while the server unpacked a large upload (up to 25 MiB) was written through; now only the few steps between that check and the write remain, and per-user isolation closes even those.
@@ -18,6 +22,7 @@ release candidate.
 ### Fixed
 
 - Unlinking a Unix account of a person with more than 10 terminals, and a task check run started by a script without the header `Prefer: respond-async`, now get their answer as long as the stops or the checks stay within their own time limits (10 seconds per terminal, 120 seconds per check). Before, the connection was cut silently after about 12 seconds (a check run) or after 150 seconds (an unlink), while the work went on in the server; the page's own check runs were not affected.
+- Git panel: the diff of a whole commit (a commit chosen in History while no file is selected) keeps its line numbers inside the diff box. Before, the numbers of the lines below the box's lower edge were painted over the History list, the commit message and the key hints.
 
 ## [1.0.0-rc.10] - 2026-12-16
 
