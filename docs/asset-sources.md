@@ -9,9 +9,9 @@ SHA-256 hash, source path or URL, version, license, and any documented transform
 
 | Asset                        | Version | Source                                                                                                     | License                                        |
 | ---------------------------- | ------- | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| Lucide UMD, icon subset      | 1.41.0  | `node_modules/lucide/dist/umd/lucide.js`, cut down to the icons the page uses (below)                      | ISC, plus MIT for listed Feather-derived icons |
-| diff2html JavaScript and CSS | 3.4.56  | `node_modules/diff2html/bundles/`                                                                          | MIT                                            |
-| JetBrains Mono 400           | 5.0.0   | `node_modules/@fontsource/jetbrains-mono/400.css` and its referenced font files                            | SIL OFL 1.1                                    |
+| Lucide UMD, icon subset      | 1.91.0  | `node_modules/lucide/dist/umd/lucide.js`, cut down to the icons the page uses (below)                      | ISC, plus MIT for listed Feather-derived icons |
+| diff2html JavaScript and CSS | 3.8.16  | `node_modules/diff2html/bundles/`                                                                          | MIT                                            |
+| JetBrains Mono 400           | 5.3.1   | `node_modules/@fontsource/jetbrains-mono/400.css` and its referenced font files                            | SIL OFL 1.1                                    |
 | Symbols Nerd Font Mono       | v3.4.0  | Nerd Fonts commit `fa7b859994228a9c8759f99c55a8d31ee92a1b5e`                                               | MIT                                            |
 
 The Nerd Fonts TTF and license are committed inputs. They came from the
@@ -24,7 +24,7 @@ licenses/nerd-fonts-v3.4.0-LICENSE       84a7a98c82140fb12c37fe42b93805baa16024c
 ```
 
 The page uses a few dozen of Lucide's icons, so it does not load the whole set (429 KB).
-`scripts/build-assets.ts` writes `lucide-1.41.0-subset-<hash>.js`: Lucide's own UMD wrapper and
+`scripts/build-assets.ts` writes `lucide-1.91.0-subset-<hash>.js`: Lucide's own UMD wrapper and
 runtime code (`createElement`, `createIcons`) and, unchanged, only the icon definitions named in
 `LUCIDE_ICONS` in `scripts/lucide-subset.ts`. The name carries a hash of the content, because
 `/assets/` files with a version in the name are served as immutable: a changed icon list is a new

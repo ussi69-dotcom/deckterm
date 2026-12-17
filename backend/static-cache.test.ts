@@ -87,7 +87,8 @@ test("versioned /assets/ files are immutable", async () => {
   // The icon file the page loads; its name changes with its icon list.
   const html = await Bun.file(join(import.meta.dir, "..", "web", "index.html")).text();
   const iconScript = html.match(/\/assets\/lucide-[^"]+\.js/)?.[0];
-  expect(iconScript).toMatch(/^\/assets\/lucide-1\.41\.0-subset-[0-9a-f]+\.js$/);
+  // Any Lucide version: scripts/build-assets.test.ts holds the pinned one.
+  expect(iconScript).toMatch(/^\/assets\/lucide-\d+\.\d+\.\d+-subset-[0-9a-f]+\.js$/);
   const res = await fetchPath(iconScript!);
   expect(res.status).toBe(200);
   expect(res.headers.get("Cache-Control")).toBe(

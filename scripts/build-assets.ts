@@ -19,7 +19,7 @@ const repositoryRoot = resolve(import.meta.dir, "..");
 const assetsRoot = resolve(repositoryRoot, "web/assets");
 const indexHtmlPath = resolve(repositoryRoot, "web/index.html");
 
-const LUCIDE_VERSION = "1.41.0";
+const LUCIDE_VERSION = "1.91.0";
 // The page's <script> tag for the icon file; the build points it at the
 // current subset file name.
 const LUCIDE_SCRIPT_SRC = /\/assets\/lucide-[^"]+\.js/g;
@@ -91,14 +91,14 @@ function copiedPackageFile(
 
 function jetBrainsFontFiles(): PlannedFile[] {
   const packageName = "@fontsource/jetbrains-mono";
-  const version = "5.0.0";
+  const version = "5.3.1";
   assertPinnedDependency(packageName, version);
 
   const css = packageFile(packageName, "400.css");
   const localizedCss = Buffer.from(
     css.content
       .toString()
-      .replaceAll("url(./files/", "url(./jetbrains-mono-5.0.0-files/"),
+      .replaceAll("url(./files/", "url(./jetbrains-mono-5.3.1-files/"),
   );
   const filenames = [
     ...css.content.toString().matchAll(/\.\/files\/([^')]+)/g),
@@ -110,7 +110,7 @@ function jetBrainsFontFiles(): PlannedFile[] {
 
   return [
     {
-      path: "jetbrains-mono-5.0.0-400.css",
+      path: "jetbrains-mono-5.3.1-400.css",
       content: localizedCss,
       source: css.source,
     },
@@ -118,7 +118,7 @@ function jetBrainsFontFiles(): PlannedFile[] {
       const font = packageFile(packageName, `files/${filename}`);
       return {
         ...font,
-        path: `jetbrains-mono-5.0.0-files/${filename}`,
+        path: `jetbrains-mono-5.3.1-files/${filename}`,
       };
     }),
   ];
@@ -213,26 +213,26 @@ function plannedFiles(): PlannedFile[] {
     lucideSubsetFile(),
     copiedPackageFile(
       "diff2html",
-      "3.4.56",
+      "3.8.16",
       "bundles/js/diff2html.min.js",
-      "diff2html-3.4.56.min.js",
+      "diff2html-3.8.16.min.js",
     ),
     copiedPackageFile(
       "diff2html",
-      "3.4.56",
+      "3.8.16",
       "bundles/css/diff2html.min.css",
-      "diff2html-3.4.56.min.css",
+      "diff2html-3.8.16.min.css",
     ),
-    copiedPackageFile("lucide", "1.41.0", "LICENSE", "licenses/lucide-ISC.txt"),
+    copiedPackageFile("lucide", "1.91.0", "LICENSE", "licenses/lucide-ISC.txt"),
     copiedPackageFile(
       "diff2html",
-      "3.4.56",
+      "3.8.16",
       "LICENSE.md",
       "licenses/diff2html-MIT.txt",
     ),
     copiedPackageFile(
       "@fontsource/jetbrains-mono",
-      "5.0.0",
+      "5.3.1",
       "LICENSE",
       "licenses/jetbrains-mono-OFL-1.1.txt",
     ),
@@ -257,12 +257,12 @@ function manifestFor(files: PlannedFile[]): Buffer {
         generatedBy: "scripts/build-assets.ts",
         dependencies: {
           "@fontsource/jetbrains-mono": {
-            version: "5.0.0",
+            version: "5.3.1",
             license: "SIL OFL 1.1",
           },
-          diff2html: { version: "3.4.56", license: "MIT" },
+          diff2html: { version: "3.8.16", license: "MIT" },
           lucide: {
-            version: "1.41.0",
+            version: "1.91.0",
             license: "ISC and MIT for listed Feather-derived icons",
           },
         },

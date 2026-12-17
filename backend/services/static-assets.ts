@@ -10,8 +10,8 @@
 //   on the next load.
 // - Other files get `private, no-cache` plus a strong content-hash ETag, so
 //   the browser revalidates every time and gets a cheap 304 when unchanged.
-// - Files under /assets/ whose path carries a version (diff2html-3.4.56.min.js,
-//   jetbrains-mono-5.0.0-files/…) never change in place and are `immutable`.
+// - Files under /assets/ whose path carries a version (diff2html-3.8.16.min.js,
+//   jetbrains-mono-5.3.1-files/…) never change in place and are `immutable`.
 //
 // The ETag is computed from the file bytes and cached per path keyed by
 // mtime + size, so live edits on dev show up immediately.
