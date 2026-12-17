@@ -107,6 +107,11 @@ pausing body)? "Limit" = the per-request limit this change sets.
 | GET /api/audit/export (S:11400) | streamed | first byte early | no | none |
 | Push sends | never inside a request | 10 s per send | no | none |
 
+Changed on 17 December 2026: each of the seven git reads now starts with the state-folder rule
+(at most three git calls of 2 s each, `docs/plans/2026-12-17-security-scan-findings.md`), so
+their limits are 6 s longer than the table says: 41 s for status and log, 61 s for diff, 21 s for
+branches, show, commit-files and stash.
+
 The upload middleware runs **before** the route's own permission checks: `S:11101` reads the body
 (and now sets the 35 s) after the sign-in gates (Cloudflare Access, the company sign-in gate, the
 browser boundary) and after the transfer budget, while the folder's grant

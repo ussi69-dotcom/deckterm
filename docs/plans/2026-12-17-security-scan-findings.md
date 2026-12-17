@@ -1,7 +1,8 @@
 # Three findings of a security scan (17 December 2026)
 
-Status: two fixes and the documentation are on the branch `fix/security-scan-findings`; one
-question is open with the owner (finding 1, below).
+Status: two fixes and the documentation are on `dev` since 17 December; a follow-up for git
+(finding 3, "Follow-up" below) is on the branch `fix/git-state-folder`; one question is open
+with the owner (finding 1, below).
 
 ## In plain words
 
@@ -16,7 +17,7 @@ against.
 | --- | --- | --- | --- |
 | 1. In `cloudflare-tunnel` mode a request with no identity header is let in as a default person | Yes | The documented behaviour of a mode for one person behind a tunnel | Documents only; refusing such a request is the owner's decision |
 | 2. A push subscription's endpoint may be any https address, so a signed-in person can make the server call hosts inside its own network | Yes | A fault | Fixed: endpoints only on the browsers' push services |
-| 3. The file routes read the state folder, because it lies in the home folder that is the allowed root | Yes | Inside a stated limit (without per-user isolation every shell is the service account) | The file and search routes refuse the state folder; git and the settings file are not covered (below) |
+| 3. The file routes read the state folder, because it lies in the home folder that is the allowed root | Yes | Inside a stated limit (without per-user isolation every shell is the service account) | The file and search routes refuse the state folder, and the git routes a repository that holds it (follow-up below); a repository set up on purpose and the settings file are not covered |
 
 ## Finding 1: `cloudflare-tunnel` mode trusts a header
 
@@ -112,19 +113,95 @@ files, and the entries of a file tree):
 What the guard does not cover, tried on the same private instance with the fix:
 
 - Git in a repository whose work tree holds the state folder (a home folder kept in git).
-  `GET /api/git/status` lists the state folder's files as untracked and `GET /api/git/diff`
-  with a path shows a text file in it. The git routes check the folder git starts in, not the
-  paths git is given, and a repository's own configuration decides what git reads. The file
-  routes can also create a `.git` folder and write into it, so a person with Files can make
-  such a repository. This is the stated limit of running everyone as one account; the guard is
-  one more hurdle for the file routes, not a boundary for a person who has files but no
-  terminal. A rule that refuses git where the work tree holds the state folder would stop the
-  plain case and is a possible follow-up; it could not stop a repository configured on purpose.
+  With the first fix alone, `GET /api/git/status` listed the state folder's files as untracked
+  and `GET /api/git/diff` with a path showed a text file in it: the git routes checked the
+  folder git starts in, not what the repository around it holds. The follow-up below refuses
+  that plain case.
+- A repository set up on purpose. The file routes can create a `.git` folder and write into
+  it, and a repository's own configuration decides what git reads and which programs it
+  starts on a call that changes something. This is the stated limit of running everyone as
+  one account; the guard and the follow-up are hurdles, not a boundary for a person who has
+  files but no terminal.
 - The settings file and the key files: they lie where the administrator put them, often in the
   same home folder, and the file routes serve them to whoever may use that root. The scan's
   "configuration secrets" are these files, so a second scan will report them again.
 - Another DeckTerm instance under the same account: each instance refuses its own state folder
   only.
+
+### Follow-up of the same day: git in a repository that holds the state folder
+
+The rule (`gitStateFolderRefusal` in `backend/server.ts`, called by `resolveGitCwd`, which
+each of the 18 git routes calls before anything else; the decision is
+`stateFoldersOfGitWorkTree` in `backend/services/state-folder-guard.ts`). Without per-user
+isolation, for every git call:
+
+1. git is asked for the top folder of the work tree the asked folder belongs to
+   (`git rev-parse --show-toplevel`, hardened like every read-only call), and its links are
+   resolved.
+2. A top folder that is itself a refused part of the state folder: refused. (Only a repository
+   configured to have its work tree there gets this far; a task worktree and a repository in
+   an allowed root that lies in the state folder are not refused, as in the first fix.)
+3. A top folder that holds the state folder: refused, unless the repository ignores the folder
+   (`git check-ignore`) and tracks nothing in it (`git ls-files`). Git then neither lists
+   nor shows nor stages nor stashes the folder's files, and a person who keeps the home folder
+   in git keeps the Git panel with one line in `.gitignore`. An ignore rule does not hide a
+   tracked file, hence the second question.
+4. git's own statement that there is no work tree here (not a repository, inside a `.git`
+   folder, a bare one): nothing is refused; git reads no work tree then and the route gives
+   git's own answer. The exit code alone (128) does not count, since it is every fatal error
+   of git: the message must say it too.
+5. git cannot say (another fatal error such as a configuration it cannot read, a kill at the
+   time limit, a busy server, an answer that cannot be read): the folders above the asked one
+   stand in. Every folder with a `.git` entry counts, the asked one and each one above it,
+   because git passes over an entry that is no repository. Where the state folder has to do
+   with one of them the call is refused as "cannot tell" (503, a retry can clear it).
+   Everywhere else the routes behave as before this rule.
+6. The ignore question ends in git's own statement that the folder lies inside a submodule:
+   refused, with a sentence of its own (this repository's ignore rules do not reach into a
+   submodule, and a retry changes nothing). Any other fatal answer to it, or to the
+   tracked-files question: "cannot tell" (503).
+
+The rule's own git calls have a time limit of 2 s each (the route's calls keep their 10 s):
+they run before a read route asks for its longer answer limit
+(`backend/services/slow-answers.ts`, where each git read's bound grew by 6 s).
+
+The refusal is 403 with the reason `git_state_folder`, one sentence that says what to do, and
+the folder's place seen from the repository's top folder. The Git panel shows the sentence
+(`web/git-error.js`); no page code changed. Under isolation nothing is asked: git runs as the
+person's own account, which cannot enter the folder.
+
+Tried on a private instance (state folder `st` in an allowed root that is a repository),
+before and after the rule:
+
+| Call | Before | After |
+| --- | --- | --- |
+| Status in the root, and in a folder of it that is no repository of its own | 200, lists the state folder's files | 403 `git_state_folder` |
+| Diff of the setup token file, of `runtime.json` | 200, shows the file | 403 |
+| Log, branches, stash list, show; stage, unstage, commit, checkout, branch, stash, discard, the merge step, push, pull, fetch | 200 or git's own answer | 403 |
+| Status and diff in a repository of its own inside the root | 200 | 200 |
+| In that repository: a path through a link to the state folder, a link to a file in it, the file named outright or by way of `..` | nothing of the file (git does not follow a link and refuses a path outside the repository) | the same |
+| A repository configured with its work tree in the state folder, or in the root | lists the folder's files | 403 |
+| A task's worktree in the state folder | 200 | 200 |
+| The root with `st/` in its `.gitignore`: status, diff of a state file, stage of one | (not tried) | 200 without the folder's files; an empty diff; git refuses to stage an ignored path |
+| The same with one file of the folder tracked | (not tried) | 403 |
+
+What it does not stop:
+
+- A repository set up on purpose, as listed above. The rule sees a configured work tree; it
+  does not see a program a repository's configuration starts.
+- What the repository already holds: a file of the state folder in an earlier commit is shown
+  by the history calls, and a checkout of a branch that tracks such files writes them. The
+  rule looks at the ignore rules and the index as they are at the moment of the call.
+- A change of the repository between the rule's questions and the route's own git call.
+- Git calls that do not go through the git routes: the file tree's listing (names, filtered
+  since the first fix), the task runner's summary for a judge (`git status` and
+  `git diff --stat` in the task's folder: names, no file content) and the agent badges
+  (branch names).
+- The names: the refusal says where the state folder lies.
+
+Cost: one more `git rev-parse` for every git call without isolation, and two more calls in a
+repository that holds the state folder and ignores it. While git cannot answer, a repository
+of its own below a repository that holds the state folder is refused as well (503).
 
 ## Tests
 
@@ -137,11 +214,27 @@ What the guard does not cover, tried on the same private instance with the fix:
   token for the checked host.
 - `backend/push-api.test.ts`: the route refuses such a subscription, stores nothing and writes
   the deny row with the host only.
-- `backend/services/state-folder-guard.test.ts`: the rule alone.
+- `backend/services/state-folder-guard.test.ts`: the rule alone, and the rule for a git work
+  tree (holds the folder, lies beside it, lies in it, a task worktree, a root in the folder).
 - `backend/files-state-folder.test.ts`: the routes, with a real owner and the state folder
   inside the allowed root: read, download, link, tree, search, folder picker, replace in files,
   write, mkdir, rename in and out, delete, upload, a git call started in the folder, and a task
-  worktree that still opens.
+  worktree that still opens. For the follow-up, with the root as a repository: each of the 18
+  git routes refused from the top folder and from a folder below it; an ignored folder (status,
+  diff, stage, a stash with untracked files, then one tracked file); a repository of its own
+  with links and outright paths into the folder; a task worktree's git; two configured work
+  trees; a git that is killed on every `rev-parse`; a configuration git cannot read; and an
+  ignore question that git answers with a fatal error (a submodule, a broken index). Without
+  the rule three of them fail, and with "every exit 128 passes" the configuration case fails.
+- `backend/git-readonly.test.ts`: `check-ignore` runs hardened like the other read-only calls;
+  git's line about a submodule is read whole, and no other fatal line is taken for it.
+- `backend/services/slow-answers.test.ts`: the git reads' answer limits with the rule's calls
+  in them, and the rule's time limit equal to its copy there.
+- `web/access-denied.test.js`: the new reason is known to the page's list of refusals, its
+  three sentences are sentences, and the Git panel shows the route's words followed by the
+  sentence.
+- `backend/git-actions.test.ts` (82 tests, unchanged): the Git panel's behaviour when git
+  cannot name a top folder stays as it was outside a repository that holds the state folder.
 - `scripts/isolation-e2e/alice-bob.e2e.test.ts` (runs in CI, with real accounts): under
   isolation a person reads the database neither through the file routes nor in her shell.
 
@@ -159,8 +252,23 @@ resolved state folder is remembered for the life of the process (the setting is 
 start-up anyway). The route coverage it could not judge was then tried by hand: the git gap
 above came out of that.
 
+The follow-up for git had a review of its own by the same model (the code diff, the diff
+route's fallback and the list of what was tried, as text) and one re-check of the fixes. The
+review named one first-priority fault: the rule let every exit 128 of the top-folder question
+pass, and 128 is every fatal error of git. Now only git's own "no work tree here" message
+passes, and the test with a configuration git cannot read fails without that. Four lesser
+points were taken too: an error other than "not there" no longer reads as "the state folder
+does not exist"; the rule's calls got a 2 s limit and the git reads' answer limits grew by
+them, because the calls run before a route asks for its longer limit; the stand-in looks at
+every folder with a `.git` entry, not only the nearest; and a fatal answer to the ignore
+question no longer becomes a 503 that never clears. The re-check found all five resolved and
+added one lesser point, taken: only git's statement about a submodule gets a refusal of its
+own, any other fatal answer stays "cannot tell". Not taken: asking for the longer answer
+limit inside `resolveGitCwd` (the rule's six seconds do not count a slow file system; they
+stay under Bun's ten).
+
 ## Not done here
 
 - Refusing a request with no header in `cloudflare-tunnel` mode (the open decision above).
-- Git, the settings file, the key files and another instance's state folder, as listed under
-  finding 3.
+- A repository set up on purpose, the settings file, the key files and another instance's
+  state folder, as listed under finding 3.

@@ -9,16 +9,17 @@
 // 17 December 2026; plan note docs/plans/2026-12-17-security-scan-findings.md).
 //
 // What the rule is: one more hurdle for the file routes (read, download,
-// write, rename, delete, tree, search, replace) and for the folder a git
-// call starts in.
+// write, rename, delete, tree, search, replace), for the folder a git call
+// starts in, and for the git routes in a repository whose work tree holds
+// the state folder (stateFoldersOfGitWorkTree below: refused unless the
+// repository ignores the folder and tracks nothing in it).
 //
 // What it is not: a boundary. Without per-user isolation everyone DeckTerm
 // serves is the service account. A terminal reads the folder with one
-// command, and git started in a repository whose work tree holds the state
-// folder still lists and shows its files, because a repository's own
-// configuration decides what git reads (and the file routes can write such a
-// repository). Only isolation keeps people out of the folder
-// (docs/security-model.md, sections 5 and 8).
+// command, and a repository's own configuration decides what git reads and
+// runs (the file routes can write such a configuration), so a repository
+// set up on purpose still gets at the folder. Only isolation keeps people
+// out of it (docs/security-model.md, sections 5 and 8).
 
 /** Task worktrees live in the state folder, and the Git and Files panels
  *  work in them; everything below this folder stays reachable. */
@@ -56,4 +57,49 @@ export function isReservedStatePath(
     return true;
   }
   return false;
+}
+
+/** Is `path` below `folder` (not the folder itself)? "/" holds every other
+ *  absolute path. */
+function isBelow(path: string, folder: string): boolean {
+  if (path === folder) return false;
+  return folder === "/" ? path.startsWith("/") : path.startsWith(`${folder}/`);
+}
+
+/** What the work tree of a git repository has to do with the state folder. */
+export type GitWorkTreeStateFolders = {
+  /** The top folder is itself a part of the state folder that the routes
+   *  refuse (isReservedStatePath): no git call belongs there. */
+  topIsReserved: boolean;
+  /** The state folders that lie below the top folder: git started anywhere
+   *  in this work tree lists them and shows their files, unless the
+   *  repository ignores them. */
+  held: string[];
+};
+
+/**
+ * The state folders a git work tree touches, for the git routes without
+ * per-user isolation.
+ *
+ * - `topRealPath`: the work tree's top folder as git names it
+ *   (`git rev-parse --show-toplevel`), links resolved.
+ * - `stateFolders`, `roots`: as for isReservedStatePath.
+ *
+ * A task worktree, and a repository inside an allowed root that is the state
+ * folder or lies in it, have a top folder in the state folder that is not
+ * reserved and hold no state folder: both come back empty.
+ */
+export function stateFoldersOfGitWorkTree(
+  topRealPath: string,
+  stateFolders: readonly string[],
+  roots: readonly string[],
+): GitWorkTreeStateFolders {
+  const held = new Set<string>();
+  for (const state of stateFolders) {
+    if (state && isBelow(state, topRealPath)) held.add(state);
+  }
+  return {
+    topIsReserved: isReservedStatePath(topRealPath, stateFolders, roots),
+    held: [...held],
+  };
 }

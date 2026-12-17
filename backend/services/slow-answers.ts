@@ -68,6 +68,12 @@ export const SLOW_ANSWER_MARGIN_SECONDS = 5;
 const MARGIN = SLOW_ANSWER_MARGIN_SECONDS;
 /** One git call: runGit's default timeout in server.ts (10,000 ms). */
 const GIT_CALL = 10;
+/** One call of the state-folder rule that every git route asks first without
+ *  per-user isolation (GIT_STATE_FOLDER_CALL_MS in git-readonly.ts, 2,000 ms). */
+const GIT_STATE_FOLDER_CALL = 2;
+/** That rule at its worst: the top folder, the ignore question and the
+ *  tracked-files question, one after another. */
+const GIT_STATE_FOLDER_RULE = 3 * GIT_STATE_FOLDER_CALL;
 /** One call to the root helper without a timeout of its own: brokerExec's
  *  default (services/broker-client.ts, 30,000 ms). Under per-user isolation
  *  every file read, folder list and stat is one such call. */
@@ -90,6 +96,7 @@ export const COPIED_TIMEOUTS_MS = {
   BROKER_KILL_TIMEOUT_MS: BROKER_KILL * 1000,
   OIDC_REQUEST_TIMEOUT_MS: IDENTITY_PROVIDER_CALL * 1000,
   BROKER_EXEC_DEFAULT_MS: BROKER_CALL * 1000,
+  GIT_STATE_FOLDER_CALL_MS: GIT_STATE_FOLDER_CALL * 1000,
 } as const;
 
 /** Each listed route and the seconds its request may stay silent. */
@@ -106,17 +113,18 @@ export const SLOW_ANSWER_SECONDS = {
   // Company sign-in: discovery, token exchange and the key set download, one
   // after another, 8 s each: 24 + 5 = 29.
   "GET /auth/callback": 3 * IDENTITY_PROVIDER_CALL + MARGIN,
-  // Git panel reads. status: the status call and the two calls that decide
-  // the top folder (3 x 10 = 30, + 5 = 35); diff: two top-folder calls, the
-  // diff, a status and a --no-index diff (5 x 10 = 50, + 5 = 55); log with a
-  // path: 3 calls (35); the others make one call (10 + 5 = 15).
-  "GET /api/git/status": 3 * GIT_CALL + MARGIN,
-  "GET /api/git/diff": 5 * GIT_CALL + MARGIN,
-  "GET /api/git/log": 3 * GIT_CALL + MARGIN,
-  "GET /api/git/branches": GIT_CALL + MARGIN,
-  "GET /api/git/show": GIT_CALL + MARGIN,
-  "GET /api/git/commit-files": GIT_CALL + MARGIN,
-  "GET /api/git/stash": GIT_CALL + MARGIN,
+  // Git panel reads. Each starts with the state-folder rule (3 x 2 = 6).
+  // status: then the status call and the two calls that decide the top
+  // folder (6 + 3 x 10 = 36, + 5 = 41); diff: two top-folder calls, the
+  // diff, a status and a --no-index diff (6 + 5 x 10 = 56, + 5 = 61); log
+  // with a path: 3 calls (41); the others make one call (6 + 10 + 5 = 21).
+  "GET /api/git/status": GIT_STATE_FOLDER_RULE + 3 * GIT_CALL + MARGIN,
+  "GET /api/git/diff": GIT_STATE_FOLDER_RULE + 5 * GIT_CALL + MARGIN,
+  "GET /api/git/log": GIT_STATE_FOLDER_RULE + 3 * GIT_CALL + MARGIN,
+  "GET /api/git/branches": GIT_STATE_FOLDER_RULE + GIT_CALL + MARGIN,
+  "GET /api/git/show": GIT_STATE_FOLDER_RULE + GIT_CALL + MARGIN,
+  "GET /api/git/commit-files": GIT_STATE_FOLDER_RULE + GIT_CALL + MARGIN,
+  "GET /api/git/stash": GIT_STATE_FOLDER_RULE + GIT_CALL + MARGIN,
   // Files under per-user isolation, through the root helper: content is a
   // stat and a read (2 x 30 = 60, + 5 = 65); a download and a folder list
   // one call each (30 + 5 = 35). Without isolation they are local and fast;

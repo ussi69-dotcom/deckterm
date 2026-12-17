@@ -22,6 +22,9 @@ const READ_ONLY_GIT_SUBCOMMANDS = new Set([
   "ls-files",
   "show",
   "rev-parse",
+  // Asked by the state-folder rule of the git routes (server.ts,
+  // gitStateFolderRefusal); it reads the index like ls-files.
+  "check-ignore",
 ]);
 
 // Subcommands that can render a content diff (and so run diff drivers).
@@ -106,6 +109,44 @@ export const GIT_TOP_UNKNOWN_MESSAGE =
 export const GIT_TOP_CHANGED_REASON = "git_top_changed";
 export const GIT_TOP_CHANGED_MESSAGE =
   "The repository under this folder changed since this list was made. Nothing was changed. Refresh the Git panel and try again.";
+
+/** The refusal of every git route, without per-user isolation, in a
+ * repository whose work tree has to do with DeckTerm's own state folder
+ * (services/state-folder-guard.ts, stateFoldersOfGitWorkTree): git started
+ * there would list the folder's files and show them. Two sentences: the
+ * work tree holds the folder and does not ignore it (or tracks a file in
+ * it), or the work tree itself lies in the folder. */
+export const GIT_STATE_FOLDER_REASON = "git_state_folder";
+export const GIT_STATE_FOLDER_HELD_MESSAGE =
+  "The folder of this repository holds DeckTerm's own state folder, so the Git panel does not work here: git would list the service's own files and show them. To use Git here, make the repository ignore that folder (a line in its .gitignore file) and keep none of its files in the repository. Git in a terminal works as before.";
+export const GIT_STATE_FOLDER_INSIDE_MESSAGE =
+  "This repository lies in DeckTerm's own state folder, which the Git panel does not open.";
+export const GIT_STATE_FOLDER_SUBMODULE_MESSAGE =
+  "The folder of this repository holds DeckTerm's own state folder inside one of its submodules, so the Git panel does not work here. Open the Git panel in a repository that does not hold the state folder, or use git in a terminal.";
+
+/** git's own statement that a path lies inside a submodule of the repository
+ * it was asked in (`git check-ignore` then exits 128): the first line of its
+ * error output that is not a warning or a hint, read whole, as
+ * gitNoWorkTreeMessage() reads its lines. The calls run with LC_ALL=C. A path
+ * with a line break in it does not match and is read as "git could not say". */
+export function gitPathInSubmoduleMessage(stderr: unknown): boolean {
+  if (typeof stderr !== "string") return false;
+  for (const raw of stderr.split("\n")) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (line === "" || line.startsWith("warning: ") || line.startsWith("hint: ")) {
+      continue;
+    }
+    return /^fatal: Pathspec '.*' is in submodule '.*'$/.test(line);
+  }
+  return false;
+}
+
+/** The time limit of each of the rule's own git calls (at most three, before
+ * the route's first call). Short on purpose: they run before a read route
+ * asks for its longer answer limit (services/slow-answers.ts, which adds
+ * them to each git read's bound), and a call that does not answer in time is
+ * read as "git cannot say". */
+export const GIT_STATE_FOLDER_CALL_MS = 2_000;
 
 /** git's own failure exit for `rev-parse` (its fatal error). The root helper
  * refuses with 71 (its own die), 2 (its argument parser) or 1 (sudo, an

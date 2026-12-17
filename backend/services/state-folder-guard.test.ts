@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { isReservedStatePath } from "./state-folder-guard";
+import {
+  isReservedStatePath,
+  stateFoldersOfGitWorkTree,
+} from "./state-folder-guard";
 
 const HOME = "/home/svc";
 const STATE = "/home/svc/.deckterm";
@@ -59,5 +62,65 @@ describe("the state folder is reserved", () => {
 
   test("an empty state folder entry reserves nothing", () => {
     expect(isReservedStatePath("/anything", [""], ["/"])).toBe(false);
+  });
+});
+
+describe("a git work tree and the state folder", () => {
+  test("a work tree that holds the state folder names it", () => {
+    expect(stateFoldersOfGitWorkTree(HOME, [STATE], [HOME])).toEqual({
+      topIsReserved: false,
+      held: [STATE],
+    });
+    // Also from far above, and from the file system's top folder.
+    expect(stateFoldersOfGitWorkTree("/home", [STATE], [HOME]).held).toEqual([STATE]);
+    expect(stateFoldersOfGitWorkTree("/", [STATE], [HOME]).held).toEqual([STATE]);
+  });
+
+  test("a work tree beside the state folder has nothing to do with it", () => {
+    for (const top of [
+      `${HOME}/work/project`,
+      // A name that only starts like the state folder, and one that starts
+      // like the work tree.
+      `${HOME}/.deckterm-old`,
+      "/home/sv",
+    ]) {
+      expect(stateFoldersOfGitWorkTree(top, [STATE], [HOME])).toEqual({
+        topIsReserved: false,
+        held: [],
+      });
+    }
+  });
+
+  test("a work tree in the state folder is reserved, a task worktree is not", () => {
+    expect(stateFoldersOfGitWorkTree(STATE, [STATE], [HOME])).toEqual({
+      topIsReserved: true,
+      held: [],
+    });
+    expect(
+      stateFoldersOfGitWorkTree(`${STATE}/tasks/owner/task-1`, [STATE], [HOME]),
+    ).toEqual({ topIsReserved: true, held: [] });
+    expect(
+      stateFoldersOfGitWorkTree(`${STATE}/worktrees/task-1`, [STATE], [HOME]),
+    ).toEqual({ topIsReserved: false, held: [] });
+  });
+
+  test("an allowed root that is the state folder, or lies in it, keeps its git", () => {
+    expect(stateFoldersOfGitWorkTree(STATE, [STATE], [STATE])).toEqual({
+      topIsReserved: false,
+      held: [],
+    });
+    expect(
+      stateFoldersOfGitWorkTree(`${STATE}/tasks/repo`, [STATE], [`${STATE}/tasks`]),
+    ).toEqual({ topIsReserved: false, held: [] });
+  });
+
+  test("the folder as it is set and with its links resolved: each one below the top folder is named once", () => {
+    const states = ["/home/svc/.deckterm", "/data/deckterm-state", "/home/svc/.deckterm", ""];
+    expect(stateFoldersOfGitWorkTree(HOME, states, [HOME]).held).toEqual([
+      "/home/svc/.deckterm",
+    ]);
+    expect(stateFoldersOfGitWorkTree("/data", states, ["/data"]).held).toEqual([
+      "/data/deckterm-state",
+    ]);
   });
 });

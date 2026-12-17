@@ -488,7 +488,10 @@ import {
   validatePushSubscriptionInput,
 } from "./services/push-notifications";
 import { readPushExtraHosts } from "./services/push-endpoint-hosts";
-import { isReservedStatePath } from "./services/state-folder-guard";
+import {
+  isReservedStatePath,
+  stateFoldersOfGitWorkTree,
+} from "./services/state-folder-guard";
 import {
   authorizeTerminalAttach,
   authorizeTerminalSessionAccess,
@@ -612,7 +615,14 @@ import {
 import {
   decideGitTop,
   gitNoWorkTreeMessage,
+  gitPathInSubmoduleMessage,
   gitStatusRoot,
+  GIT_NO_WORK_TREE_EXIT,
+  GIT_STATE_FOLDER_CALL_MS,
+  GIT_STATE_FOLDER_HELD_MESSAGE,
+  GIT_STATE_FOLDER_INSIDE_MESSAGE,
+  GIT_STATE_FOLDER_REASON,
+  GIT_STATE_FOLDER_SUBMODULE_MESSAGE,
   GIT_TOP_CHANGED_MESSAGE,
   GIT_TOP_CHANGED_REASON,
   GIT_TOP_UNAVAILABLE_MESSAGE,
@@ -17467,13 +17477,212 @@ export function createWebApp(
     if (!execCtx.ok) return execCtx;
     const scoped = await resolveScopedFsPath(c, execCtx.ctx, cwd);
     if (!scoped.ok) return scoped;
+    const git: GitCwd = {
+      ctx: execCtx.ctx,
+      root: scoped.root,
+      reldir: scoped.relPath,
+    };
+    const stateFolderRefusal = await gitStateFolderRefusal(git);
+    if (stateFolderRefusal) return stateFolderRefusal;
     return {
       ok: true,
-      git: { ctx: execCtx.ctx, root: scoped.root, reldir: scoped.relPath },
+      git,
       // The registered root the folder lies in, for the audit row of a
       // change (audit S5).
       rootId: scoped.rootId,
     };
+  }
+
+  // Without per-user isolation git runs as the service account, in whatever
+  // repository the asked folder belongs to. When that repository's work tree
+  // holds DeckTerm's own state folder (a home folder kept in git, the state
+  // folder in it), `git status` lists the folder's files and the diff of an
+  // untracked file shows it, the setup token file included: what the file
+  // routes refuse (services/state-folder-guard.ts). So every git route asks
+  // git for the real top folder first, and is refused when
+  // - that top folder is itself a refused part of the state folder (only a
+  //   repository configured to have its work tree there gets this far), or
+  // - the state folder lies below it, unless the repository ignores the
+  //   folder and tracks nothing in it. As its ignore rules and its index
+  //   stand at that moment, git then neither lists nor shows nor stages nor
+  //   stashes the folder's files, and a person who keeps the home folder in
+  //   git keeps the Git panel with one line in .gitignore. What an earlier
+  //   commit holds, and what a checkout of another branch writes, is not
+  //   looked at.
+  // git's own statement that there is no work tree here (not a repository,
+  // inside a .git folder, a bare one) refuses nothing: git reads no work
+  // tree then, and the route gives git's own answer. Exit 128 alone does not
+  // say that (it is every fatal error of git), so the message must say it
+  // too (gitNoWorkTreeMessage). When git cannot say (another fatal error, a
+  // kill at the time limit, a busy server, an answer that cannot be read),
+  // the folders above the asked one decide instead
+  // (plainGitTopHoldsStateFolder): only where the state folder has to do
+  // with a repository found that way is the call refused, with the 503 of
+  // gitTopRefusal() that a retry can clear; everywhere else the route goes
+  // on as before this rule (the status still answers, a path call gives its
+  // own refusal). The rule's own calls have a short time limit
+  // (GIT_STATE_FOLDER_CALL_MS): they run before a read route asks for its
+  // longer answer limit. Under isolation git runs as the person's own
+  // account, which cannot enter the folder, so nothing is asked.
+  // This stops the plain case. It is no boundary: a repository's own
+  // configuration decides what git reads and runs, and between this check
+  // and the route's own git call the repository can change.
+  async function gitStateFolderRefusal(
+    git: GitCwd,
+  ): Promise<{
+    ok: false;
+    status: number;
+    body: Record<string, unknown>;
+  } | null> {
+    if (git.ctx.kind !== "legacy") return null;
+    const cannotTell = {
+      ok: false as const,
+      status: 503,
+      body: {
+        error: "Git failed",
+        reason: GIT_TOP_UNKNOWN_REASON,
+        message: GIT_TOP_UNKNOWN_MESSAGE,
+      },
+    };
+    const refused = (message: string, folder?: string) => ({
+      ok: false as const,
+      status: 403,
+      body: {
+        error: "Git is not available in this repository",
+        reason: GIT_STATE_FOLDER_REASON,
+        message,
+        ...(folder ? { folder } : {}),
+      },
+    });
+    const asked = git.reldir ? join(git.root, git.reldir) : git.root;
+    const refuseIfPlainTopHoldsIt = async () =>
+      (await plainGitTopHoldsStateFolder(asked)) ? cannotTell : null;
+    let top: string;
+    try {
+      const probe = await runGit(
+        git,
+        ["rev-parse", "--show-toplevel"],
+        GIT_STATE_FOLDER_CALL_MS,
+        GIT_PROBE_ENV,
+      );
+      if (!probe.ok) {
+        return probe.code === GIT_NO_WORK_TREE_EXIT &&
+          gitNoWorkTreeMessage(probe.stderr) !== null
+          ? null
+          : await refuseIfPlainTopHoldsIt();
+      }
+      // One line. A folder name can hold a line break, so only the last one
+      // is cut off.
+      const line = probe.output.endsWith("\n")
+        ? probe.output.slice(0, -1)
+        : probe.output;
+      if (!line.startsWith("/")) return await refuseIfPlainTopHoldsIt();
+      top = await realpath(line);
+    } catch {
+      return await refuseIfPlainTopHoldsIt();
+    }
+    const found = stateFoldersOfGitWorkTree(
+      top,
+      await getStateFolderPaths(),
+      await getAllowedRealRoots(),
+    );
+    if (found.topIsReserved) return refused(GIT_STATE_FOLDER_INSIDE_MESSAGE);
+    for (const state of await stateFoldersThatExist(found.held)) {
+      const folder = relative(top, state);
+      const held = refused(
+        `${GIT_STATE_FOLDER_HELD_MESSAGE} The folder, seen from the repository's top folder: ${folder}`,
+        folder,
+      );
+      try {
+        // Exit 0: ignored. Exit 1: not ignored (also when a file of it is
+        // tracked under that very name). git's own statement that the
+        // folder lies inside a submodule: this repository's ignore rules do
+        // not reach it, and a retry changes nothing, so it gets a refusal
+        // and a sentence of its own. Anything else (another fatal error, a
+        // kill at the time limit): git could not say this time.
+        const ignored = await runGit(
+          git,
+          ["check-ignore", "-q", "--", state],
+          GIT_STATE_FOLDER_CALL_MS,
+          GIT_PROBE_ENV,
+        );
+        if (ignored.code === 1) return held;
+        if (
+          ignored.code === GIT_NO_WORK_TREE_EXIT &&
+          gitPathInSubmoduleMessage(ignored.stderr)
+        ) {
+          return refused(GIT_STATE_FOLDER_SUBMODULE_MESSAGE, folder);
+        }
+        if (ignored.code !== 0) return cannotTell;
+        // An ignore rule does not hide a file that is tracked already.
+        const tracked = await runGit(
+          git,
+          ["ls-files", "-z", "--", state],
+          GIT_STATE_FOLDER_CALL_MS,
+          GIT_PROBE_ENV,
+        );
+        if (!tracked.ok) return cannotTell;
+        if (tracked.output.length > 0) return held;
+      } catch {
+        return cannotTell;
+      }
+    }
+    return null;
+  }
+
+  // Of the state folders a work tree holds, those that are folders there. A
+  // link that only leads to the state folder is left out (git does not
+  // follow a link in a work tree; the folder it leads to is on the list under
+  // its own name), and so is a state folder that does not exist yet. One
+  // that cannot be looked at for another reason stays on the list.
+  async function stateFoldersThatExist(held: string[]): Promise<string[]> {
+    const out: string[] = [];
+    for (const state of held) {
+      try {
+        if ((await realpath(state)) === state) out.push(state);
+      } catch (err) {
+        const code = (err as { code?: string }).code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") out.push(state);
+      }
+    }
+    return out;
+  }
+
+  // For gitStateFolderRefusal() when git cannot name the top folder: where
+  // could git find the repository of this folder in the plain case? In the
+  // asked folder or a folder above it that has a `.git` entry. Every such
+  // folder counts, not only the nearest: git passes over a `.git` entry that
+  // is no repository and looks further up, and without git nobody can tell
+  // which one it takes. A `.git` entry that cannot be looked at counts as
+  // one. True when DeckTerm's state folder has to do with one of those
+  // folders (stateFoldersOfGitWorkTree). A repository git would find
+  // elsewhere (a configured work tree) is not seen here; the rule is no
+  // boundary.
+  async function plainGitTopHoldsStateFolder(asked: string): Promise<boolean> {
+    const stateFolders = await getStateFolderPaths();
+    const roots = await getAllowedRealRoots();
+    let folder = asked;
+    for (;;) {
+      let mayBeRepository = true;
+      try {
+        await lstat(join(folder, ".git"));
+      } catch (err) {
+        const code = (err as { code?: string }).code;
+        if (code === "ENOENT" || code === "ENOTDIR") mayBeRepository = false;
+      }
+      if (mayBeRepository) {
+        const found = stateFoldersOfGitWorkTree(folder, stateFolders, roots);
+        if (
+          found.topIsReserved ||
+          (await stateFoldersThatExist(found.held)).length > 0
+        ) {
+          return true;
+        }
+      }
+      const parent = dirname(folder);
+      if (parent === folder) return false;
+      folder = parent;
+    }
   }
 
   // The Git panel lists paths as `git status` prints them: from the
