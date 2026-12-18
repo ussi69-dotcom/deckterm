@@ -57,7 +57,7 @@ export const PUBLISH_MODES: Record<string, string> = {
     "behind Cloudflare Tunnel; DeckTerm checks Cloudflare Access's signed token itself (CF_ACCESS_REQUIRED=1)",
   cloudflare: "older name of cloudflare-access, still accepted",
   "cloudflare-tunnel":
-    "behind Cloudflare Tunnel; DeckTerm trusts the e-mail header the tunnel adds (single-tenant, loopback bind only)",
+    "behind Cloudflare Tunnel; DeckTerm trusts the e-mail header the tunnel adds and refuses a request without one (single-tenant, loopback bind only)",
   nginx: "behind a TLS reverse proxy on the same machine",
   direct: "reached directly on its port",
 };

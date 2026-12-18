@@ -13,6 +13,12 @@ import { initializeFoundationState } from "./services/foundation-state";
 // already authenticated the human, so host-access must be allowed even with no
 // bootstrap/grant. This mirrors prod, where promoting the foundation must not
 // lock out an existing edge-protected deployment.
+//
+// Since 18 December 2026 (finding F1 of the security scan of 17 December, the
+// owner's ruling) "the edge authenticated the human" has to show on the
+// request: one with no e-mail header is refused with 401 before any route,
+// and only the health answer stays open. The header itself is still not
+// verified (anyone who can reach the port can write one).
 
 let stateDir: string;
 let allowedRoot: string;
@@ -129,20 +135,242 @@ test("the doctor in tunnel mode does not hand the admin check to whoever the edg
   // Edge trust opens host access, not the administrators' overview: the
   // admin-see-and-end check names the administrators and counts other
   // people's sessions, so it needs an enabled owner or admin. None exists
-  // here (the foundation is not bootstrapped), for a named tunnel person and
-  // for the default tunnel actor alike.
-  for (const headers of [
-    { "Cf-Access-Authenticated-User-Email": "lukas@example.com" },
-    {} as Record<string, string>,
+  // here (the foundation is not bootstrapped).
+  const res = await app.fetch(
+    new Request("http://deckterm.test/api/onboarding/doctor", {
+      headers: { "Cf-Access-Authenticated-User-Email": "lukas@example.com" },
+    }),
+  );
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as { checks: Array<{ id: string }> };
+  expect(Array.isArray(body.checks)).toBe(true);
+  expect(body.checks.map((check) => check.id)).not.toContain(
+    "admin-see-and-end",
+  );
+});
+
+// ---------------------------------------------------------------------------
+// No e-mail header, no entry (finding F1 of the security scan).
+// ---------------------------------------------------------------------------
+
+// What the page's own client sends with every request; without it a
+// mutating request would be refused by the browser boundary (403) and the
+// tests below would prove nothing about identity.
+const PAGE_MARKER = { "X-DeckTerm-Request": "1" };
+const NO_IDENTITY: Array<Record<string, string>> = [
+  {},
+  { "Cf-Access-Authenticated-User-Email": "" },
+  { "Cf-Access-Authenticated-User-Email": "   " },
+];
+
+function auditRowCount(): number {
+  return queryAudit("1 = 1").length;
+}
+
+test("a request with no e-mail header is refused with 401: an API route, the doctor, the page and its files", async () => {
+  const rowsBefore = auditRowCount();
+  for (const identity of NO_IDENTITY) {
+    for (const path of [
+      "/api/onboarding/doctor",
+      `/api/browse?path=${encodeURIComponent(allowedRoot)}`,
+      "/api/foundation/status",
+      "/api/settings",
+      "/api/settings/paths",
+      "/api/terminals",
+      "/",
+      "/index.html",
+      "/app.js",
+      "/styles.css",
+      "/no-such-file",
+    ]) {
+      const res = await app.fetch(
+        new Request(`http://deckterm.test${path}`, {
+          headers: { ...PAGE_MARKER, ...identity },
+        }),
+      );
+      expect([path, res.status]).toEqual([path, 401]);
+      expect(await res.text()).toBe("Unauthorized");
+      // Nothing may keep this answer: once the edge names the person, the
+      // same address has to answer at once.
+      expect(res.headers.get("cache-control")).toContain("no-store");
+    }
+  }
+  // A refused request leaves no audit row: a flood from outside must not be
+  // able to fill the database. The journal gets a line, at most one a minute.
+  expect(auditRowCount()).toBe(rowsBefore);
+});
+
+test("every registered route refuses a request with no e-mail header; only the health answer stays open", async () => {
+  // The allowlist, written out: what a caller with no identity may read.
+  // /api/health: the release driver (deploy, upgrade, rollback), the
+  // installer and the doctor read it over loopback, where no edge adds a
+  // header (backend/health-allowlist.test.ts for the same rule in
+  // cloudflare-access mode).
+  const OPEN_WITHOUT_IDENTITY = new Set(["/api/health"]);
+  const routes = (
+    app as unknown as { routes: Array<{ method: string; path: string }> }
+  ).routes;
+  const seen = new Set<string>();
+  const open: string[] = [];
+  let tried = 0;
+  for (const route of routes) {
+    // Middleware is registered as ALL on a pattern; a route registered with
+    // app.all() on one path is tried as GET.
+    if (route.path.includes("*")) continue;
+    const method = route.method === "ALL" ? "GET" : route.method;
+    const path = route.path.replace(/:[A-Za-z0-9_]+(\{[^}]*\})?/g, "x");
+    const key = `${method} ${path}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    tried += 1;
+    const withBody = !["GET", "HEAD"].includes(method);
+    const res = await app.fetch(
+      new Request(`http://deckterm.test${path}`, {
+        method,
+        headers: {
+          ...PAGE_MARKER,
+          ...(withBody ? { "content-type": "application/json" } : {}),
+        },
+        ...(withBody ? { body: "{}" } : {}),
+      }),
+    );
+    if (OPEN_WITHOUT_IDENTITY.has(path)) {
+      expect([key, res.status]).toEqual([key, 200]);
+      continue;
+    }
+    if (res.status !== 401) open.push(`${key} -> ${res.status}`);
+  }
+  expect(open).toEqual([]);
+  // The sweep saw the routes it is about (a guard against a list that is
+  // silently empty or holds only middleware).
+  expect(tried).toBeGreaterThanOrEqual(80);
+  for (const known of [
+    "GET /api/health",
+    "POST /api/terminals",
+    "GET /api/browse",
+    "GET /api/settings",
+    "POST /api/bootstrap",
+    "GET /api/onboarding/doctor",
+    "POST /api/onboarding/apply",
+    "GET /api/git/status",
+    "POST /api/files/upload",
+  ]) {
+    expect(seen.has(known) ? known : `missing: ${known}`).toBe(known);
+  }
+});
+
+test("the health answer needs no identity, to read it and nothing else", async () => {
+  const res = await app.fetch(new Request("http://deckterm.test/api/health"));
+  expect(res.status).toBe(200);
+  expect(((await res.json()) as { status: string }).status).toBe("ok");
+  // The same address after the URL parser has read it.
+  for (const path of ["/api/health?x=1", "/api/x/../health"]) {
+    const same = await app.fetch(new Request(`http://deckterm.test${path}`));
+    expect([path, same.status]).toEqual([path, 200]);
+  }
+  const head = await app.fetch(
+    new Request("http://deckterm.test/api/health", { method: "HEAD" }),
+  );
+  expect(head.status).toBe(200);
+  // Any other method on it, and every address that only looks like it.
+  for (const method of ["POST", "PUT", "PATCH", "DELETE", "PROPFIND"]) {
+    const other = await app.fetch(
+      new Request("http://deckterm.test/api/health", {
+        method,
+        headers: PAGE_MARKER,
+      }),
+    );
+    expect([method, other.status]).toEqual([method, 401]);
+  }
+  for (const path of [
+    "/api/health/",
+    "//api/health",
+    "/API/HEALTH",
+    "/api/health%2F",
+    "/api/health%2Fx",
+    "/api/healthz",
+    "/api/health/x",
+    "/api/health;x=1",
+    "/api/health%00",
+    "/ws/other",
+    "/ws/",
+  ]) {
+    const near = await app.fetch(
+      new Request(`http://deckterm.test${path}`, { headers: PAGE_MARKER }),
+    );
+    expect([path, near.status]).toEqual([path, 401]);
+  }
+});
+
+test("the checks that come before identity keep their own answers: a preflight, and a change without the page's marker", async () => {
+  // hono/cors answers an OPTIONS request itself; the answer carries no data.
+  // (From an origin the server does not trust the browser boundary refuses
+  // it first, with 403.)
+  const preflight = await app.fetch(
+    new Request("http://deckterm.test/api/terminals", { method: "OPTIONS" }),
+  );
+  expect(preflight.status).toBe(204);
+  expect(await preflight.text()).toBe("");
+  const foreign = await app.fetch(
+    new Request("http://deckterm.test/api/terminals", {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://elsewhere.example",
+        "Access-Control-Request-Method": "POST",
+      },
+    }),
+  );
+  expect(foreign.status).toBe(403);
+  // The browser boundary refuses a changing request without the page's
+  // marker before identity is asked: 403, and nothing of the route runs.
+  const unmarked = await app.fetch(
+    new globalThis.Request("http://deckterm.test/api/terminals", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    }),
+  );
+  expect(unmarked.status).toBe(403);
+});
+
+test("a terminal socket with no e-mail header is refused; with the header it belongs to the named person", async () => {
+  const { authenticateWebSocketRequest } = await import("./server");
+  for (const identity of NO_IDENTITY) {
+    const refused = await authenticateWebSocketRequest(
+      new Request("http://deckterm.test/ws/terminals/some-id", {
+        headers: { Upgrade: "websocket", ...identity },
+      }),
+    );
+    expect(refused.ok).toBe(false);
+    expect(refused.status).toBe(401);
+    expect(refused.ownerId).toBe("");
+  }
+  const named = await authenticateWebSocketRequest(
+    new Request("http://deckterm.test/ws/terminals/some-id", {
+      headers: {
+        Upgrade: "websocket",
+        "Cf-Access-Authenticated-User-Email": "lukas@example.com",
+      },
+    }),
+  );
+  expect(named.ok).toBe(true);
+  expect(named.ownerId).toBe("lukas@example.com");
+  expect(named.actor?.source).toBe("cloudflare_tunnel");
+});
+
+test("with the header the same routes answer as before: the page, a setting, the folder list", async () => {
+  const headers = {
+    ...PAGE_MARKER,
+    "Cf-Access-Authenticated-User-Email": "lukas@example.com",
+  };
+  for (const path of [
+    "/",
+    "/api/foundation/status",
+    `/api/browse?path=${encodeURIComponent(allowedRoot)}`,
   ]) {
     const res = await app.fetch(
-      new Request("http://deckterm.test/api/onboarding/doctor", { headers }),
+      new Request(`http://deckterm.test${path}`, { headers }),
     );
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { checks: Array<{ id: string }> };
-    expect(Array.isArray(body.checks)).toBe(true);
-    expect(body.checks.map((check) => check.id)).not.toContain(
-      "admin-see-and-end",
-    );
+    expect([path, res.status]).toEqual([path, 200]);
   }
 });

@@ -1,8 +1,9 @@
 # Three findings of a security scan (17 December 2026)
 
 Status: two fixes and the documentation are on `dev` since 17 December 16:11 UTC, and the
-follow-up for git (finding 3, "Follow-up" below) since 20:50 UTC; nothing of it is in
-production; one question is open with the owner (finding 1, below).
+follow-up for git (finding 3, "Follow-up" below) since 20:50 UTC. The owner decided finding 1
+on 18 December (refuse a request with no header); that change is the section "The owner's
+decision and the change" below. Nothing of this note is in production yet.
 
 ## In plain words
 
@@ -10,12 +11,13 @@ A security scan of DeckTerm's code, forwarded by the owner on 17 December 2026, 
 things. Each was read against the code and the documents and, where that settled it, tried on a
 private instance. One is a real fault and is fixed. One is true as written, lies inside a limit
 the security model already states, and gets one more hurdle, which is not a boundary. One describes a mode that is
-documented as "one person only", and the documents now say plainly what that mode does not hold
-against.
+documented as "one person only": the documents now say plainly what that mode does not hold
+against, and since the owner's decision of 18 December the mode refuses the request the
+finding is about.
 
 | Finding | Is it true? | What it is | What changes |
 | --- | --- | --- | --- |
-| 1. In `cloudflare-tunnel` mode a request with no identity header is let in as a default person | Yes | The documented behaviour of a mode for one person behind a tunnel | Documents only; refusing such a request is the owner's decision |
+| 1. In `cloudflare-tunnel` mode a request with no identity header is let in as a default person | Yes | The documented behaviour of a mode for one person behind a tunnel | The documents (17 December) and, by the owner's decision of 18 December, a refusal: such a request gets 401. The header itself stays unverified |
 | 2. A push subscription's endpoint may be any https address, so a signed-in person can make the server call hosts inside its own network | Yes | A fault | Fixed: endpoints only on the browsers' push services |
 | 3. The file routes read the state folder, because it lies in the home folder that is the allowed root | Yes | Inside a stated limit (without per-user isolation every shell is the service account) | The file and search routes refuse the state folder, and the git routes a repository that holds it (follow-up below); a repository set up on purpose and the settings file are not covered |
 
@@ -23,8 +25,9 @@ against.
 
 What the code does (`backend/services/foundation-actors.ts`, `resolveActorFromAccessPayload`):
 in `DECKTERM_PUBLISH_MODE=cloudflare-tunnel` the person is the e-mail in the header
-`Cf-Access-Authenticated-User-Email`, unverified, and a request with no such header becomes
-the default person `tunnel`. Both are then allowed everything (`edge_trusted_tunnel`). The mode
+`Cf-Access-Authenticated-User-Email`, unverified, and until 18 December a request with no such
+header became the default person `tunnel`. Both were then allowed everything
+(`edge_trusted_tunnel`). The mode
 was built in May 2026 (`2026-05-29-cloudflare-tunnel-actor-design.md`) and is documented as
 single-tenant: the installer wants `--single-tenant` for it and refuses it with per-user
 isolation, start-up refuses an address that is not loopback, company sign-in refuses to be
@@ -41,11 +44,105 @@ What the documents did not say plainly, and now do:
 The other modes do not have this: `cloudflare-access` verifies Cloudflare's signed token on
 every request, and company sign-in keeps its own server-side session.
 
-Open decision (asked on 17 December): refuse a request with no header (401) in this mode. It
-would turn "tunnel without an Access application" from open to closed. It does nothing against a
-local caller, who can send the header, and it would lock out an installation that today works
-without the header (an Access policy of the "bypass" kind, a service token). It changes how
-people sign in, so it waits for the owner's word. No code of this note changes the mode.
+The question to the owner (asked on 17 December): refuse a request with no header (401) in this
+mode? It does nothing against a local caller, who can send the header, and it locks out an
+installation that works without the header (an Access policy of the "bypass" kind, a service
+token). It changes how people sign in, so it waited for the owner's word. The question also
+said that a tunnel without an Access application would then let nobody in. That was too
+strong, and "What this does not do" below says what holds.
+
+### The owner's decision and the change (18 December)
+
+The owner chose "refuse" on 18 December 2026 (07:05 UTC). Since then, in `cloudflare-tunnel`
+mode:
+
+1. `resolveActorFromAccessPayload` answers 401 (`tunnel_identity_required`) for a request with
+   no `Cf-Access-Authenticated-User-Email` header, or with one that is empty or white space. The
+   default person `tunnel` no longer exists: the actor source `tunnel_default` is gone from the
+   code, so nothing can make such an actor. The development flags are no way round it (the mode
+   decides before they are looked at). Where the server also verifies Access tokens
+   (`CF_ACCESS_REQUIRED=1`), a verified token that names a person still comes first and needs
+   no header; a service token names nobody and is refused.
+2. A gate in `createWebApp` puts the same question before any route and before the page's
+   files, and answers a plain `401 Unauthorized`. Only reading `/api/health` (GET, HEAD) stays
+   open, as in `cloudflare-access` mode: the release driver, the installer and the doctor read
+   it over loopback, where no edge adds a header. The checks that sit before the gate keep
+   their own answers: `OPTIONS` is answered by the CORS layer with no data, and a change
+   without the page's own marker gets the browser boundary's 403.
+3. The terminal socket (`/ws/terminals/...`) asks the same function and refuses the upgrade.
+4. Such a request writes no audit row, and the journal gets at most one line a minute with the
+   number refused since the line before, so a flood from outside fills neither.
+
+Why a gate and not item 1 alone. Tried with item 1 alone, a sweep of all 87 registered routes
+with no header found `GET /api/stats` answering 200 (it never looks at the person), the page
+and its files served, and 22 routes answering 400 or 403 from a check of their input that comes
+before the person. The sweep is now a test (`backend/foundation-tunnel.test.ts`, "every
+registered route refuses a request with no e-mail header"), with the allowlist written out in
+it.
+
+What this does not do. It checks that a person is named, not that the name is true: the header
+is still unverified in this mode. A caller who writes the header into the request is let in as
+before: another account or program on the same server, and a visitor of a tunnel host name
+that has no Access application in front of it. DeckTerm cannot tell a header Cloudflare Access
+added from one the visitor wrote, and Cloudflare's documents do not say that the edge removes
+one on a host name without Access. So the refusal stops the request that brings no header at
+all (a browser, a scanner, a followed link) and nobody who knows which header to write. A
+terminal connection that is already open is not asked again (the same holds in
+`cloudflare-access` mode). The mode in which DeckTerm verifies Cloudflare's signed token is
+`cloudflare-access`.
+
+Who is locked out by an upgrade. A server whose requests arrive without the header: one with no
+Access application in front of the tunnel (the case the finding is about), or with an Access
+policy that lets requests through without a person. Cloudflare's documents describe two such
+kinds: a service token, whose signed token holds a `common_name` and no e-mail, and a Bypass
+policy, which switches Access off for the traffic it matches. Such a server answers 401 to
+everything after the upgrade, and the journal line says why. What belonged to the default
+person `tunnel` (terminals, settings, saved commands, audit rows) stays in the database.
+DeckTerm makes nobody that person any more and nothing moves it to another person (a caller
+who writes the header can write any name, this one too, as before). Its terminals keep running
+until they are ended on the server.
+
+Decided without asking: no setting brings the default person back. That is the plain reading of
+the owner's choice, and such a switch would keep the fault in the product. The way back for a
+locked-out server is an Access policy that signs people in, or `cloudflare-access` mode.
+
+Does a correctly set up tunnel send the header on every request, also on a terminal's WebSocket
+upgrade? No test here can show that, and Cloudflare's documents show the header only in
+examples: the contract they state is the signed token ("When Cloudflare sends a request to your
+origin, the request will include an application token as a `Cf-Access-Jwt-Assertion` request
+header"). DeckTerm's own record is the evidence: the project's production ran in this mode from
+29 May to 12 June 2026, a session there belonged to the owner's e-mail, so the request that
+made it carried the header, and attaching to it through the tunnel passed the owner match,
+which compares the person of the WebSocket upgrade with the session's owner
+(`2026-06-01-sessions-drawer-attach-design.md`, "Co bylo ověřeno"). That production has run
+`cloudflare-access` mode since 12 June 2026, so this change does not touch it.
+
+Looked at in a browser (a private instance in this mode, production-like, 18 December). With no
+header the page is the one word "Unauthorized" (401), and so are its files and every API call
+tried, while `/api/health` answers; a socket upgrade gets 401. With the header the page loads
+and the person is the header's e-mail; once the first owner is made, terminals open and their
+sockets carry data (before that the page shows its "Terminal access is locked" card, as it did
+before this change). When the header goes away while a page is open, the page's API calls get
+401 and the page says nothing about it, and sockets that are open stay open; a reload shows
+"Unauthorized". The project's own `dev` instance runs the development mode, where this rule
+cannot fire, so there only "nothing changed" can be checked.
+
+Tests. `backend/foundation-actors.test.ts`: the refusal for a missing, empty and white-space
+header, with the development flags, with a verified token and with a service token, and the
+journal line. `backend/foundation-tunnel.test.ts` (its own process, in tunnel mode, not
+bootstrapped): 401 for routes, the page and its files with `no-store` and no audit row; the
+sweep of every registered route; `/api/health` by method and against eleven addresses that
+only look like it; the checks that come before identity; the socket; the same routes with the
+header. `scripts/isolation-e2e` (CI only): under per-user isolation the request with no
+header gets 401 before the isolation refusal. Red first: the resolver test fails on the old
+code, and with the resolver change alone the sweep fails as told above.
+
+Review (Codex, one pass, text only, 18 December): nothing that blocks. Taken from it: the
+health exemption holds for GET and HEAD only; the documents no longer promise 401 where an
+earlier check answers 403, they say that a verified token that names a person counts without
+the header, and that DeckTerm no longer makes anyone the person `tunnel` while a header can
+still spell that name; the journal line uses the process's own clock, and a line that cannot
+be written is dropped.
 
 ## Finding 2: a push endpoint could be any https address
 
@@ -279,6 +376,7 @@ stay under Bun's ten).
 
 ## Not done here
 
-- Refusing a request with no header in `cloudflare-tunnel` mode (the open decision above).
+- Verifying the header in `cloudflare-tunnel` mode. The mode stays what it was built as: trust
+  in the edge, for one person. `cloudflare-access` mode verifies.
 - A repository set up on purpose, the settings file, the key files and another instance's
   state folder, as listed under finding 3.

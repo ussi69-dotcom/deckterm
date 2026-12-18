@@ -186,8 +186,9 @@
   }
 
   // The cloudflare-tunnel edge vouches for its visitors, so terminals open
-  // before any owner exists (foundation gate "edge_trusted_tunnel").
-  const EDGE_TRUSTED_SOURCES = new Set(["cloudflare_tunnel", "tunnel_default"]);
+  // before any owner exists (foundation gate "edge_trusted_tunnel"). A
+  // visitor the edge did not name gets no answer at all (401).
+  const EDGE_TRUSTED_SOURCES = new Set(["cloudflare_tunnel"]);
   // DECKTERM_LEGACY_NO_BOOTSTRAP lets terminals through only in these
   // runtimes. The status payload does not say whether the flag is set, so in
   // them the card waits for a real bootstrap_required refusal.

@@ -2162,8 +2162,8 @@ describe("phase B: tunnel actors denied", () => {
   // (actor_source_untrusted) BEFORE any cwd/root resolution. Even
   // owner@e2e.local via a tunnel header must NOT gain the owner's bundle
   // (Codex #4): identity from an unverified header must never select privilege.
-  for (const email of [PERSONAS.alice.email, PERSONAS.owner.email, null]) {
-    test(`tunnel actor (${email ?? "headerless"}) is denied on PTY create`, async () => {
+  for (const email of [PERSONAS.alice.email, PERSONAS.owner.email]) {
+    test(`tunnel actor (${email}) is denied on PTY create`, async () => {
       const res = await h.fetchTunnel(email, "/api/terminals", {
         method: "POST",
         headers: jsonHeaders,
@@ -2175,6 +2175,27 @@ describe("phase B: tunnel actors denied", () => {
       expect(JSON.parse(body).reason).toBe("actor_source_untrusted");
     });
   }
+
+  // A request that names no person is refused before any route, with or
+  // without isolation (finding F1 of the security scan of 17 December 2026):
+  // there is no default tunnel person any more.
+  test("a tunnel request with no e-mail header is refused with 401 on PTY create and on a files route", async () => {
+    const create = await h.fetchTunnel(null, "/api/terminals", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ cwd: ALICE_HOME, cols: 80, rows: 24 }),
+    });
+    expect(create.status).toBe(401);
+    const createBody = await create.text();
+    expect(createBody).toBe("Unauthorized");
+    expect(createBody).not.toContain(BOB_SECRET_MARKER);
+    const browse = await h.fetchTunnel(
+      null,
+      `/api/browse?path=${encodeURIComponent(ALICE_HOME)}`,
+    );
+    expect(browse.status).toBe(401);
+    expect(await browse.text()).toBe("Unauthorized");
+  });
 
   // The files exec-context resolves the actor source directly, so it returns the
   // precise trust-boundary reason.

@@ -742,7 +742,6 @@ test("isTrustedActorSourceForIsolation trusts oidc next to cloudflare_access, an
   expect(isTrustedActorSourceForIsolation("oidc")).toBe(true);
   expect(isTrustedActorSourceForIsolation("cloudflare_access")).toBe(true);
   expect(isTrustedActorSourceForIsolation("cloudflare_tunnel")).toBe(false);
-  expect(isTrustedActorSourceForIsolation("tunnel_default")).toBe(false);
   expect(isTrustedActorSourceForIsolation("legacy_dev")).toBe(false);
 });
 
@@ -775,7 +774,11 @@ test("with isolation on, an oidc actor reaches the identity check instead of the
   ).toEqual({ kind: "deny", reason: "os_mapping_required" });
   expect(
     resolveExecutionContext(state.db, {
-      actor: { id: "tunnel", email: "tunnel", source: "tunnel_default" },
+      actor: {
+        id: "person-a@example.test",
+        email: "person-a@example.test",
+        source: "cloudflare_tunnel",
+      },
       env,
     }),
   ).toEqual({ kind: "deny", reason: "actor_source_untrusted" });

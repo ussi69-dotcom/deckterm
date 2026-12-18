@@ -351,10 +351,14 @@ and both use a Cloudflare Tunnel:
   for a single person, with DeckTerm reachable solely through the tunnel. Two
   things follow. Every account and every program on the same server can reach
   DeckTerm's port and write that header itself, so use this mode only on a
-  machine where nobody else has an account. And a request with no such header
-  is let in too, as one default person, so the tunnel's host name must be
-  behind a Cloudflare Access application: without one, anybody who knows the
-  address gets a terminal. It cannot be combined with per-user isolation.
+  machine where nobody else has an account. And DeckTerm answers 401 to a
+  request with no such header, so the tunnel's host name must be behind a
+  Cloudflare Access application whose policy signs people in. Without one a
+  browser gets 401, and whoever writes that header into a request is still
+  let in: DeckTerm cannot tell a header Cloudflare Access added from one a
+  visitor wrote. A Bypass policy or a service token does not work here,
+  because neither sends an e-mail. It cannot be combined with per-user
+  isolation.
 
 For company sign-in behind your own reverse proxy (nginx), see section 8.
 

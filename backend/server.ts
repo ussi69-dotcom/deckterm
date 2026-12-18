@@ -606,6 +606,9 @@ import {
   resolveActorFromAccessPayload,
   isEdgeProtectedTunnelMode,
   oidcSubjectFromObjectId,
+  createTunnelRefusalNote,
+  TUNNEL_IDENTITY_HEADER,
+  TUNNEL_IDENTITY_REQUIRED_REASON,
   type DeckTermActor,
 } from "./services/foundation-actors";
 import {
@@ -7654,6 +7657,11 @@ function getAccessVerifier() {
   ));
 }
 
+// One-person tunnel mode: a request that named no person was refused (the
+// gate in createWebApp, and the terminal socket below). One journal line a
+// minute at most.
+const noteTunnelRequestWithoutIdentity = createTunnelRefusalNote();
+
 export async function authenticateWebSocketRequest(req: Request): Promise<{
   ok: boolean;
   status?: number;
@@ -7745,10 +7753,12 @@ export async function authenticateWebSocketRequest(req: Request): Promise<{
 
   const actorResult = resolveActorFromAccessPayload({
     accessPayload: accessPayloadHolder.value,
-    tunnelUserEmail: req.headers.get("cf-access-authenticated-user-email"),
+    tunnelUserEmail: req.headers.get(TUNNEL_IDENTITY_HEADER),
     env: process.env,
   });
   if (!actorResult.ok) {
+    if (actorResult.reason === TUNNEL_IDENTITY_REQUIRED_REASON)
+      noteTunnelRequestWithoutIdentity();
     return {
       ok: false,
       status: actorResult.status,
@@ -7867,6 +7877,7 @@ class UnauthorizedRequestError extends Error {
     readonly status: 401 | 403 = 401,
     readonly reason:
       | "cloudflare_access_required"
+      | "tunnel_identity_required"
       | "e2e_run_cookie_invalid"
       | "e2e_run_context_invalid"
       | "signin_required" = "cloudflare_access_required",
@@ -7897,8 +7908,7 @@ function getCurrentActor(c: {
   }
   const actorResult = resolveActorFromAccessPayload({
     accessPayload: c.get("accessPayload") || null,
-    tunnelUserEmail:
-      c.req?.header("cf-access-authenticated-user-email") ?? null,
+    tunnelUserEmail: c.req?.header(TUNNEL_IDENTITY_HEADER) ?? null,
     env: process.env,
   });
   if (!actorResult.ok) {
@@ -11296,6 +11306,49 @@ export function createWebApp(
       const accessPayload = c.get("accessPayload");
       if (!isCloudflareAudienceAllowed(accessPayload?.aud, CF_ACCESS_AUD)) {
         return c.text("Unauthorized", 401);
+      }
+      await next();
+    });
+  }
+
+  // One-person tunnel mode (DECKTERM_PUBLISH_MODE=cloudflare-tunnel): a
+  // request that names no person is refused here, before any route and before
+  // the static handler (finding F1 of the security scan of 17 December 2026,
+  // the owner's ruling of 18 December; until then such a request became a
+  // default person who was allowed everything). The question goes to the one
+  // function that decides who a request is, so this gate and the routes
+  // cannot disagree, and it is asked per request, as the routes ask it.
+  // Refusing in that function alone would not be enough: GET /api/stats and
+  // the page's files never look at the person, and many routes check their
+  // input first. backend/foundation-tunnel.test.ts tries every registered
+  // route. Reading /api/health (GET, HEAD) stays open for the reason given
+  // above for Cloudflare Access. Where the server also verifies Access tokens
+  // (CF_ACCESS_REQUIRED=1), a verified token that names a person counts
+  // without the header, as it does for the routes; a service token names
+  // nobody. This checks that a person is named, not that the name is true:
+  // the header is still unverified. Not in company sign-in mode, where the
+  // session gate below is the only source of a person (start-up refuses the
+  // two modes together).
+  if (!oidcHttp) {
+    app.use("/*", async (c, next) => {
+      const readsHealth =
+        c.req.path === "/api/health" &&
+        (c.req.method === "GET" || c.req.method === "HEAD");
+      if (!readsHealth) {
+        const identity = resolveActorFromAccessPayload({
+          accessPayload: c.get("accessPayload") || null,
+          tunnelUserEmail: c.req.header(TUNNEL_IDENTITY_HEADER) ?? null,
+          env: process.env,
+        });
+        if (
+          !identity.ok &&
+          identity.reason === TUNNEL_IDENTITY_REQUIRED_REASON
+        ) {
+          noteTunnelRequestWithoutIdentity();
+          // This answer leaves before the cache headers below are set.
+          c.header("Cache-Control", NO_STORE_CACHE_CONTROL);
+          return c.text("Unauthorized", 401);
+        }
       }
       await next();
     });

@@ -194,7 +194,6 @@ test("resolver: untrusted actor sources are denied a unix account", async () => 
   const state = await seededState();
   for (const source of [
     "cloudflare_tunnel",
-    "tunnel_default",
     "legacy_dev",
   ] as const) {
     const actor: DeckTermActor = { id: "x", email: "x", source };

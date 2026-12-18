@@ -780,6 +780,9 @@ const NOT_EXPLAINED_HERE = {
   e2e_run_context_invalid: "tests only",
   // Never sent: the 401 answer drops it, and a 401 is explained by status.
   cloudflare_access_required: "explained by its 401 status",
+  // The same for the one-person tunnel mode's refusal of a request that
+  // names no person (services/foundation-actors.ts).
+  tunnel_identity_required: "explained by its 401 status",
   // The first-run wizard shows the bootstrap route's own sentence.
   token_used_up: "first-run wizard",
   // Push notifications (Settings, Notifications) keep their own wording.
