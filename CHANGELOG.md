@@ -7,6 +7,8 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.11] - 2026-12-18
+
 ### Added
 
 - Select text: on a phone, More, the command palette or a long press on the terminal opens a still copy of what the terminal shows, as text you can select with your phone's own handles and copy (Copy all, Copy selection). The terminal keeps running underneath.
