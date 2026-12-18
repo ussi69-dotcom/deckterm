@@ -7,6 +7,8 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.12] - 2026-12-19
+
 ### Security
 
 - An upload no longer touches a folder that has its file's name. With "Replace", such a folder was moved into the Trash and put back before the upload was refused, and a put-back that failed left it in the Trash; a file named like DeckTerm's own state folder, uploaded to the folder that holds it, did that to the state folder of the running server. Now DeckTerm looks first and moves only a regular file (the editor's "keep mine" and replace in files as well), and an upload named like the state folder is refused whatever the choice. What is left: a folder that takes the name in the instant between the look and the move is still moved and put back. Found by the weekly code check.
