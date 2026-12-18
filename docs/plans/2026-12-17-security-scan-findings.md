@@ -106,16 +106,20 @@ Decided without asking: no setting brings the default person back. That is the p
 the owner's choice, and such a switch would keep the fault in the product. The way back for a
 locked-out server is an Access policy that signs people in, or `cloudflare-access` mode.
 
-Does a correctly set up tunnel send the header on every request, also on a terminal's WebSocket
-upgrade? No test here can show that, and Cloudflare's documents show the header only in
-examples: the contract they state is the signed token ("When Cloudflare sends a request to your
-origin, the request will include an application token as a `Cf-Access-Jwt-Assertion` request
-header"). DeckTerm's own record is the evidence: the project's production ran in this mode from
-29 May to 12 June 2026, a session there belonged to the owner's e-mail, so the request that
-made it carried the header, and attaching to it through the tunnel passed the owner match,
-which compares the person of the WebSocket upgrade with the session's owner
-(`2026-06-01-sessions-drawer-attach-design.md`, "Co bylo ověřeno"). That production has run
-`cloudflare-access` mode since 12 June 2026, so this change does not touch it.
+Does a correctly set up tunnel send the header, also on a terminal's WebSocket upgrade? No
+test here can show that, and Cloudflare's documents show the header only in examples: the
+contract they state is the signed token ("When Cloudflare sends a request to your origin, the
+request will include an application token as a `Cf-Access-Jwt-Assertion` request header").
+DeckTerm's own record is the evidence. The project's production ran in this mode behind an
+Access application from 31 May to 12 June 2026. Its audit rows of those days, read from a
+backup copy of 4 July 2026 (a row is written for a gated action, not for every request), name
+the person by e-mail in 399 rows on eight days, 99 of them terminal attaches, which are
+WebSocket upgrades. They name `tunnel` in 56 rows, all on 1 June between 06:32 and 15:29 UTC,
+the day requests without a header were made straight to the port for a test
+(`2026-06-01-sessions-drawer-attach-design.md`, "Co bylo ověřeno"). The runbook of the switch
+(`2026-06-12-cloudflare-access-switch-runbook.md`) says everyone was the one actor `tunnel` in
+that mode; the audit rows do not bear that out. That production has run `cloudflare-access`
+mode since 12 June 2026, so this change does not touch it.
 
 Looked at in a browser (a private instance in this mode, production-like, 18 December). With no
 header the page is the one word "Unauthorized" (401), and so are its files and every API call
@@ -124,8 +128,11 @@ and the person is the header's e-mail; once the first owner is made, terminals o
 sockets carry data (before that the page shows its "Terminal access is locked" card, as it did
 before this change). When the header goes away while a page is open, the page's API calls get
 401 and the page says nothing about it, and sockets that are open stay open; a reload shows
-"Unauthorized". The project's own `dev` instance runs the development mode, where this rule
-cannot fire, so there only "nothing changed" can be checked.
+"Unauthorized". The project's own `dev` instance does not run this publish mode: asked with no
+header it answers as the development person, before the change and after it. So there only
+"nothing changed" can be checked (the same answers to eleven addresses before and after the
+restart, and the smoke browser specs, 34 of 34). The development flags alone would not have
+kept the rule away: the publish mode decides first.
 
 Tests. `backend/foundation-actors.test.ts`: the refusal for a missing, empty and white-space
 header, with the development flags, with a verified token and with a service token, and the
