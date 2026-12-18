@@ -1827,10 +1827,12 @@ log); it keeps an audit row with the reason only.
 | `issuer_insecure` | General sentence | The issuer is plain http, allowed only for the development issuer (8.11). |
 | `transaction_invalid`, `identity_invalid`, `internal_error` | General sentence | Read the service log and report it. |
 
-Three other answers are full pages, not codes: "You do not have a DeckTerm account
-yet" (add the person, 8.7), "Too many sign-in attempts" (the 21st start of a
-sign-in from one address within a minute), and "Sign-in is busy" (1,000 sign-ins
-in progress at once; wait a few minutes).
+Two other answers are full pages, not codes: "You do not have a DeckTerm account
+yet" (add the person, 8.7) and "Too many sign-in attempts" (the 21st start of a
+sign-in from one address within a minute). DeckTerm keeps at most 1,000 sign-ins
+in progress: a new one that finds the table full takes the place of the oldest,
+whose person is asked to sign in again, and the audit trail counts them in
+`auth.signin.evicted` rows.
 
 ## 9. Care for the host
 
