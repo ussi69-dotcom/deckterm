@@ -6432,6 +6432,13 @@ async function applyReplace(
       counts.skipped_conflict++;
       continue;
     }
+    // No longer a regular file (a folder took the name): nothing was moved,
+    // so it is answered as a refusal whose entry stayed in its place.
+    if (outcome.kind === "not_a_file") {
+      results.push({ path: p, state: "skipped_conflict" });
+      counts.skipped_conflict++;
+      continue;
+    }
     if (outcome.kind === "refused") {
       const refusedState = outcome.reason as ReplaceFileResultState;
       results.push({
@@ -6704,6 +6711,12 @@ async function undoReplace(
     }
     if (outcome.kind === "missing") {
       push(entry.relPath, "missing");
+      continue;
+    }
+    // Not a regular file any more: nothing was moved, as with a refusal
+    // whose entry is back in its place.
+    if (outcome.kind === "not_a_file") {
+      push(entry.relPath, "changed_since");
       continue;
     }
     if (outcome.kind === "refused") {
@@ -16566,6 +16579,16 @@ export function createWebApp(
             { error: "File no longer exists", reason: "mtime_conflict" },
             409,
           );
+        // Not a regular file any more: nothing was moved, so the answer is
+        // that of a refusal whose version is back in its place.
+        if (outcome.kind === "not_a_file")
+          return c.json(
+            {
+              error: "File changed on disk since it was opened",
+              reason: "mtime_conflict",
+            },
+            409,
+          );
         if (outcome.kind === "refused")
           return c.json(
             {
@@ -17049,6 +17072,21 @@ export function createWebApp(
         : fileName;
       if (isReservedTrashPath(destRel))
         return c.json({ error: "Trash path is reserved" }, 403);
+      // The target folder was checked against DeckTerm's own state folder
+      // (resolveAllowedPath), the name inside it was not: an upload named
+      // like the state folder and sent to the folder that holds it (".deckterm"
+      // to the home folder, the usual layout) is refused here, before anything
+      // is recorded, moved or written, whatever the choice. Like the folder's
+      // own check it is made before the write: without per-user isolation a
+      // target folder swapped for a link in between is still written through.
+      if (await isReservedStateRealPath(join(scoped.root, destRel)))
+        return c.json(
+          {
+            error: "DeckTerm's own state folder is reserved",
+            reason: "state_folder_reserved",
+          },
+          403,
+        );
 
       // A name that is already taken is never overwritten silently (audit
       // R6): without a choice the answer is 409 "upload_exists" and nothing
@@ -17146,6 +17184,10 @@ export function createWebApp(
               if (!(err instanceof FsExecError && err.code === "exists")) throw err;
               return existsAnswer((await exists())?.kind ?? "file");
             }
+          } else if (outcome.kind === "not_a_file") {
+            // A folder (or anything else that is not a regular file) has the
+            // name: it was never moved, and only "keep both" can upload.
+            return existsAnswer("dir");
           } else if (outcome.kind === "refused") {
             if (outcome.restored) return existsAnswer("dir");
             return c.json(
