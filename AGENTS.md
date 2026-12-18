@@ -194,3 +194,7 @@ performs bounded expiry cleanup during a later explicit delete.
 - Do not hard-code deployment paths in runtime code; use configuration.
 - Do not bypass rate limits, filesystem containment, state ownership, or
   release preflight checks to make a test pass.
+- Do not write an unfixed security weakness, the owner's own words or the
+  company's plans into this public repository: not into a file, a commit
+  message, a pull request, an issue or the changelog. A finding is described
+  in the same push as its fix; session state lives outside the repository.
