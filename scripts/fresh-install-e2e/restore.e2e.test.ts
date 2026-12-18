@@ -48,6 +48,7 @@ import {
   applySetCookies,
   cookieHeader,
   documentedBunCommand,
+  installBunWithOneRetry,
   echoProbe,
   frameText,
   journalMessages,
@@ -405,7 +406,12 @@ step("R01", async () => {
 
 step("R02", async () => {
   const pinned = readFileSync(join(REPO_ROOT, ".bun-version"), "utf8").trim();
-  const r = await as(["bash", "-c", documentedBunCommand(pinned)], { cwd: me().home, timeoutMs: 55_000 });
+  const r = await installBunWithOneRetry(
+    documentedBunCommand(pinned),
+    (argv, timeoutMs) => as(argv, { cwd: me().home, timeoutMs }),
+    async () => (await as(["test", "-x", home(".bun", "bin", "bun")], { quiet: true })).code === 0,
+    say,
+  );
   check(r.code === 0, "the documented Bun command failed (exit " + r.code + ")");
   const version = await as([home(".bun", "bin", "bun"), "--version"], { quiet: true });
   check(version.out.trim() === pinned, "~/.bun/bin/bun reports " + JSON.stringify(version.out.trim()) + ", .bun-version pins " + pinned);

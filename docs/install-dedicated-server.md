@@ -110,7 +110,8 @@ can add the daily backup (`--with-backup`, section 3).
   Bun's install script needs `unzip`; a minimal server may lack it
   (`sudo apt-get install -y unzip`). The installer checks the version and prints
   this command when Bun is missing or different; it never downloads anything
-  itself.
+  itself. On a server that cannot reach `bun.com` and GitHub, copy Bun in as
+  9.5 shows.
 - For Cloudflare Access (the default way people sign in): a Cloudflare Zero
   Trust account with its team name, a self-hosted Access application for the
   address people will open, and that application's audience tag (Zero Trust >
@@ -143,12 +144,12 @@ downloaded files and the unpacked folder; the service runs its own copy in
 
 ```bash
 cd ~
-curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.10/deckterm-1.0.0-rc.10.tar.gz
-curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.10/SHA256SUMS
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.11/deckterm-1.0.0-rc.11.tar.gz
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.11/SHA256SUMS
 sha256sum -c SHA256SUMS
 ```
 
-`sha256sum -c` must print `deckterm-1.0.0-rc.10.tar.gz: OK`: the archive arrived
+`sha256sum -c` must print `deckterm-1.0.0-rc.11.tar.gz: OK`: the archive arrived
 whole. These lines name one release by its version. The releases so far are
 release candidates (pre-releases), which GitHub's "latest release" link does
 not show; https://github.com/ussi69-dotcom/deckterm/releases lists every
@@ -158,15 +159,15 @@ additionally proves which workflow of the repository built the archive, from
 which tag, with the same options `upgrade.sh` uses (section 4):
 
 ```bash
-gh attestation verify deckterm-1.0.0-rc.10.tar.gz --repo ussi69-dotcom/deckterm \
+gh attestation verify deckterm-1.0.0-rc.11.tar.gz --repo ussi69-dotcom/deckterm \
   --signer-workflow ussi69-dotcom/deckterm/.github/workflows/release.yml \
-  --source-ref refs/tags/v1.0.0-rc.10 --deny-self-hosted-runners
+  --source-ref refs/tags/v1.0.0-rc.11 --deny-self-hosted-runners
 ```
 
 **Unpack it and start the guided installer:**
 
 ```bash
-tar -xzf deckterm-1.0.0-rc.10.tar.gz && cd deckterm-1.0.0-rc.10
+tar -xzf deckterm-1.0.0-rc.11.tar.gz && cd deckterm-1.0.0-rc.11
 bash scripts/install.sh --guide
 ```
 
@@ -347,8 +348,17 @@ and both use a Cloudflare Tunnel:
 - **`cloudflare-tunnel`, for one person only**
   (`--publish-mode cloudflare-tunnel --single-tenant`). DeckTerm trusts the
   e-mail header the tunnel adds and checks no token itself, so it is safe only
-  for a single person, with DeckTerm reachable solely through the tunnel. It
-  cannot be combined with per-user isolation.
+  for a single person, with DeckTerm reachable solely through the tunnel. Two
+  things follow. Every account and every program on the same server can reach
+  DeckTerm's port and write that header itself, so use this mode only on a
+  machine where nobody else has an account. And DeckTerm answers 401 to a
+  request with no such header, so the tunnel's host name must be behind a
+  Cloudflare Access application whose policy signs people in. Without one a
+  browser gets 401, and whoever writes that header into a request is still
+  let in: DeckTerm cannot tell a header Cloudflare Access added from one a
+  visitor wrote. A Bypass policy or a service token does not work here,
+  because neither sends an e-mail. It cannot be combined with per-user
+  isolation.
 
 For company sign-in behind your own reverse proxy (nginx), see section 8.
 
@@ -803,10 +813,10 @@ which features are unavailable under it, and what survives a restart:
    ```bash
    sudo install -d -o root -g root -m 0755 /usr/local/src/deckterm
    cd /usr/local/src/deckterm
-   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.10/deckterm-1.0.0-rc.10.tar.gz
-   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.10/SHA256SUMS
+   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.11/deckterm-1.0.0-rc.11.tar.gz
+   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.11/SHA256SUMS
    sudo sha256sum -c SHA256SUMS
-   sudo tar -xzf deckterm-1.0.0-rc.10.tar.gz --strip-components=1
+   sudo tar -xzf deckterm-1.0.0-rc.11.tar.gz --strip-components=1
    ```
 
    On a server without internet access, copy the release archive and its
@@ -1835,7 +1845,8 @@ sudo ufw allow 443/tcp
 sudo ufw enable
 ```
 
-Never open DeckTerm's own port to the public.
+Never open DeckTerm's own port to the public. For a network that lets the
+server reach only listed hosts, 9.5 names every connection DeckTerm needs.
 
 ### 9.2 Unattended upgrades, needrestart and reboots
 
@@ -1904,6 +1915,91 @@ bash scripts/build-tmux.sh            # or --prefix <absolute folder>
 (`NoNewPrivileges=true`, only for a server without per-user isolation where
 nobody needs `sudo` in a terminal) and the optional unit that runs the tmux
 server on its own.
+
+### 9.5 A server that may reach only listed hosts, or none
+
+Some servers sit in a network that lets them open connections only to hosts on
+a list, or to none. This section names every connection DeckTerm needs, so that
+the list can go to whoever keeps the firewall. DeckTerm itself needs little;
+most rows are about installing.
+
+**Connections into the server**
+
+| From | To | For |
+|---|---|---|
+| What stands in front of DeckTerm: people's browsers on the office or VPN network, or the hosts of a gate, such as the connectors of the Microsoft Entra application proxy (`docs/plans/2026-12-12-company-server-exposure-design.md`) | Port 443 of the TLS reverse proxy on the server (8.5) | The page and its live terminal connections (WebSockets) |
+| Administrators | SSH | Installing, upgrading, the root step |
+
+DeckTerm's own port listens on `127.0.0.1` and is never opened (9.1). A
+Cloudflare Tunnel (1.5) needs no connection into the server: the tunnel program
+on the server connects out to Cloudflare, and Cloudflare's documentation lists
+what that program must reach.
+
+**Connections out of the server while DeckTerm runs**
+
+| Used by | Host | Port | Without it |
+|---|---|---|---|
+| Company sign-in (section 8) | `login.microsoftonline.com` | 443 | Nobody can sign in (8.12, `issuer_unreachable`). DeckTerm reads the sign-in service's description there, exchanges the sign-in code and downloads the signing keys, and it refuses a description that names an address on another host, so this one host is enough. |
+| Cloudflare Access (1.5) | `<team name>.cloudflareaccess.com` | 443 | DeckTerm cannot check the Access token that comes with each request. |
+| Notifications on a phone or computer (optional: they need the push keys of `docs/operations-guide.md`) | The push service of each person's browser: `fcm.googleapis.com` or `jmt17.google.com` (Chrome and the browsers built on it), `updates.push.services.mozilla.com` (Firefox), a name below `push.apple.com` (Safari) or below `notify.windows.com` (Edge). DeckTerm sends to no other host unless you list it in `DECKTERM_PUSH_EXTRA_HOSTS` (`docs/configuration.md`) | 443 | Notifications do not arrive. Nothing else changes. |
+| The Git panel's Fetch, Pull and Push, when a person uses them or sets an auto-fetch interval (off by default). Not with per-user isolation, which refuses the three (`docs/security-model.md`, section 9.5): there people use git in the terminal | The host of the repository's remote | As the remote's address says (443 or 22) | That action ends with "Git fetch failed" (or pull, push), after 30 seconds at the latest. Nothing else changes. |
+
+Besides these, DeckTerm opens no connection of its own: it has no update check
+and reports no usage, and its page loads nothing from another host (the page's
+content security policy allows only its own address). Bun, the runtime, is a
+separate program. Its documentation says that it can upload a report to
+`bun.report` when it crashes, by default on macOS and Windows only, and that
+the environment variable `DO_NOT_TRACK=1` turns this off; for the service that
+is a line `Environment=DO_NOT_TRACK=1` in a drop-in of its unit (9.4).
+
+For company sign-in each person's browser must reach
+`login.microsoftonline.com` as well. What people run in their terminals, and
+what a task starts for them (git, package managers, AI agents), reaches
+whatever those programs reach; that list is theirs to make, not DeckTerm's.
+
+**Connections to install or upgrade**
+
+| What | With internet access | Without |
+|---|---|---|
+| The release archive and `SHA256SUMS` (1.2, section 4, the root-owned copy of section 7) | `github.com`, which sends the download on to `release-assets.githubusercontent.com` (seen in December 2026; GitHub chooses that host) | Download both files on another machine, copy them to the server over SSH and check them there with `sha256sum -c SHA256SUMS`. An upgrade takes them with `--archive` and `--sums` (section 4). |
+| The packages DeckTerm is built on | Nothing: the archive of a published release carries them, and neither the installer nor an upgrade fetches a package | The same |
+| Bun (1.1) | `bun.com` for the install script, then `github.com` and `release-assets.githubusercontent.com` for Bun itself | Copy Bun's own release file in, as shown below |
+| `tmux`, `curl` and `rsync` (the root step), `unzip`, the reverse proxy | The distribution's package source | The network's own mirror of it, or the packages copied in |
+| The provenance check (`gh attestation verify`, `--require-attestation`) | GitHub, through a signed-in `gh` | Run `gh attestation verify` (1.2) on the machine that downloaded the archive, then copy the archive in. On a server whose `gh` is missing or not signed in, `upgrade.sh` says "Not checked", and with `--require-attestation` it refuses. |
+
+**Bun without internet access.** A Bun release is one program in a zip file,
+and Bun's install script does no more than download that file and unpack it. On
+a machine with internet access, download the file for the server's processor
+and the checksum list of the same release (replace `1.3.5` with the version in
+the release's `.bun-version`):
+
+```bash
+curl -fLO https://github.com/oven-sh/bun/releases/download/bun-v1.3.5/bun-linux-x64.zip
+curl -fLO https://github.com/oven-sh/bun/releases/download/bun-v1.3.5/SHASUMS256.txt
+```
+
+`bun-linux-x64.zip` is for a 64-bit Intel or AMD processor with AVX2
+(`grep -c avx2 /proc/cpuinfo` prints a number above 0). The install script
+takes `bun-linux-x64-baseline.zip` for one without it and
+`bun-linux-aarch64.zip` for a 64-bit ARM processor; use that name in every line
+then. Copy both files into the service account's home folder on the server and
+run, as the service account:
+
+```bash
+cd ~
+grep ' bun-linux-x64.zip$' SHASUMS256.txt | sha256sum -c -
+mkdir -p ~/.bun/bin
+unzip -o -q bun-linux-x64.zip -d ~/.bun/bin
+mv ~/.bun/bin/bun-linux-x64/bun ~/.bun/bin/bun
+rmdir ~/.bun/bin/bun-linux-x64
+~/.bun/bin/bun --version
+```
+
+The check must print `bun-linux-x64.zip: OK`, and the last line the version of
+`.bun-version`. The install script would also add lines to the shell's
+start-up file that put `~/.bun/bin` on the `PATH`. The service does not need
+them, because its unit names `~/.bun/bin/bun` in full; where a command of this
+guide starts with plain `bun`, write `~/.bun/bin/bun` instead.
 
 ## 10. What the installer refuses, in detail
 

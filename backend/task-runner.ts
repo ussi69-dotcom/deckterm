@@ -236,6 +236,9 @@ export async function detectVerificationCommands(
     }));
 }
 
+/** How long one task check may run (each check of a run, one after another). */
+export const TASK_CHECK_TIMEOUT_MS = 120_000;
+
 /**
  * Runs a task check (e.g. the project's `bun run test:unit`). That is user
  * project code, so it gets the sanitized environment, never the service's
@@ -244,7 +247,7 @@ export async function detectVerificationCommands(
 export async function defaultRunCommand({
   cwd,
   args,
-  timeoutMs = 120_000,
+  timeoutMs = TASK_CHECK_TIMEOUT_MS,
 }: RunCommandInput): Promise<CommandResult> {
   const proc = Bun.spawn(args, {
     cwd,
@@ -1251,7 +1254,7 @@ export function createTaskRunner(options: TaskRunnerOptions) {
           const result = await runCommand({
             cwd: verifiedFolder ?? claimed.workingDirectory,
             args: ["bash", "-lc", check.command],
-            timeoutMs: 120_000,
+            timeoutMs: TASK_CHECK_TIMEOUT_MS,
           }).catch(
             (err): CommandResult => ({
               exitCode: 127,

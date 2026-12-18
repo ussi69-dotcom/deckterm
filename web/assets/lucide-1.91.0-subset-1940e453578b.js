@@ -1,5 +1,5 @@
 /**
- * @license lucide v1.41.0 - ISC
+ * @license lucide v1.91.0 - ISC
  *
  * This source code is licensed under the ISC license.
  * See the LICENSE file in the root directory of this source tree.
@@ -45,23 +45,46 @@
     return createSVGElement([tag, attrs, iconNode]);
   };
 
+  const mergeClasses = (...classes) => {
+    const tokens = /* @__PURE__ */ new Set();
+    for (const cls of classes) {
+      if (typeof cls !== "string") continue;
+      for (const token of cls.split(/\s+/)) {
+        if (token) tokens.add(token);
+      }
+    }
+    return [...tokens].join(" ");
+  };
+
   const hasA11yProp = (props) => {
+    if (props == null || typeof props !== "object") {
+      return false;
+    }
     for (const prop in props) {
-      if (prop.startsWith("aria-") || prop === "role" || prop === "title") {
+      if (Object.prototype.hasOwnProperty.call(props, prop) && (prop.startsWith("aria-") || prop === "role" || prop === "title") && props[prop] != null) {
         return true;
       }
     }
     return false;
   };
 
-  const mergeClasses = (...classes) => classes.filter((className, index, array) => {
-    return Boolean(className) && className.trim() !== "" && array.indexOf(className) === index;
-  }).join(" ").trim();
-
-  const toCamelCase = (string) => string.replace(
-    /^([A-Z])|[\s-_]+(\w)/g,
-    (match, p1, p2) => p2 ? p2.toUpperCase() : p1.toLowerCase()
-  );
+  const toCamelCase = (string) => {
+    let out = "";
+    let upperNext = false;
+    for (const ch of string) {
+      if (ch === "-" || ch === "_" || ch <= " ") {
+        upperNext = out.length > 0;
+        continue;
+      }
+      if (out.length === 0) {
+        out += ch.toLowerCase();
+      } else {
+        out += upperNext ? ch.toUpperCase() : ch;
+      }
+      upperNext = false;
+    }
+    return out;
+  };
 
   const toPascalCase = (string) => {
     const camelCase = toCamelCase(string);
@@ -73,15 +96,15 @@
     return attrs;
   }, {});
   const getClassNames = (attrs) => {
-    if (typeof attrs === "string") return attrs;
-    if (!attrs || !attrs.class) return "";
+    if (typeof attrs === "string") return attrs.split(" ").filter(Boolean);
+    if (!attrs || !attrs.class) return [];
     if (attrs.class && typeof attrs.class === "string") {
-      return attrs.class.split(" ");
+      return attrs.class.split(" ").filter(Boolean);
     }
     if (attrs.class && Array.isArray(attrs.class)) {
-      return attrs.class;
+      return attrs.class.filter(Boolean);
     }
-    return "";
+    return [];
   };
   const replaceElement = (element, { nameAttr, icons, attrs }) => {
     const iconName = element.getAttribute(nameAttr);
@@ -119,8 +142,8 @@
     return element.parentNode?.replaceChild(svgElement, element);
   };
 
-  // DeckTerm keeps 87 of the 2062 icon names (aliases included) of
-  // Lucide 1.41.0: the ones listed in scripts/lucide-subset.ts. Made by
+  // DeckTerm keeps 87 of the 2505 icon names (aliases included) of
+  // Lucide 1.91.0: the ones listed in scripts/lucide-subset.ts. Made by
   // scripts/build-assets.ts; the code above and the icons below are Lucide's own.
 
   const Archive = [
@@ -191,17 +214,17 @@
 
   const CircleQuestionMark = [
     ["circle", { cx: "12", cy: "12", r: "10" }],
-    ["path", { d: "M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" }],
+    ["path", { d: "M9 9.5a3 2.5 0 0 1 6 0c0 2-2 2-3 3.5" }],
     ["path", { d: "M12 17h.01" }]
   ];
 
   const Circle = [["circle", { cx: "12", cy: "12", r: "10" }]];
 
   const ClipboardPaste = [
-    ["path", { d: "M11 14h10" }],
-    ["path", { d: "M16 4h2a2 2 0 0 1 2 2v1.344" }],
-    ["path", { d: "m17 18 4-4-4-4" }],
-    ["path", { d: "M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 1.793-1.113" }],
+    ["path", { d: "M12 14h8" }],
+    ["path", { d: "M16 4h2a2 2 0 0 1 2 2v2.37" }],
+    ["path", { d: "m17 17 3-3-3-3" }],
+    ["path", { d: "M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-.37" }],
     ["rect", { x: "8", y: "2", width: "8", height: "4", rx: "1" }]
   ];
 
@@ -211,9 +234,9 @@
   ];
 
   const CloudDownload = [
-    ["path", { d: "M12 13v8l-4-4" }],
-    ["path", { d: "m12 21 4-4" }],
-    ["path", { d: "M4.393 15.269A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.436 8.284" }]
+    ["path", { d: "M12 21v-8" }],
+    ["path", { d: "M5 16.748A7 7 0 1 1 15.71 9h1.79a4.5 4.5 0 0 1 1.5 8.742" }],
+    ["path", { d: "m9 18 3 3 3-3" }]
   ];
 
   const Columns2 = [
@@ -344,14 +367,14 @@
   ];
 
   const FolderInput = [
+    ["path", { d: "M2 13h8" }],
     [
       "path",
       {
         d: "M2 9V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-1"
       }
     ],
-    ["path", { d: "M2 13h10" }],
-    ["path", { d: "m9 16 3-3-3-3" }]
+    ["path", { d: "m7 16 3-3-3-3" }]
   ];
 
   const FolderOpen = [
@@ -449,8 +472,9 @@
   ];
 
   const Link = [
-    ["path", { d: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" }],
-    ["path", { d: "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" }]
+    ["path", { d: "m11 6 1.5-1.5a5 5 0 0 1 8.415 3.51A5 5 0 0 1 19.5 11.5L18 13" }],
+    ["path", { d: "m13 18-1.5 1.5a5 5 0 0 1-8.415-3.51A5 5 0 0 1 4.5 12.5L6 11" }],
+    ["path", { d: "m9 15 6-6" }]
   ];
 
   const ListChecks = [
@@ -609,14 +633,6 @@
     ["path", { d: "m9 12 2 2 4-4" }]
   ];
 
-  const SkipForward = [
-    ["path", { d: "M21 4v16" }],
-    [
-      "path",
-      { d: "M6.029 4.285A2 2 0 0 0 3 6v12a2 2 0 0 0 3.029 1.715l9.997-5.998a2 2 0 0 0 .003-3.432z" }
-    ]
-  ];
-
   const SlidersHorizontal = [
     ["path", { d: "M10 5H3" }],
     ["path", { d: "M12 19H3" }],
@@ -627,6 +643,14 @@
     ["path", { d: "M21 5h-7" }],
     ["path", { d: "M8 10v4" }],
     ["path", { d: "M8 12H3" }]
+  ];
+
+  const SkipForward = [
+    ["path", { d: "M21 4v16" }],
+    [
+      "path",
+      { d: "M6.029 4.285A2 2 0 0 0 3 6v12a2 2 0 0 0 3.029 1.715l9.997-5.998a2 2 0 0 0 .003-3.432z" }
+    ]
   ];
 
   const Sparkles = [
@@ -641,7 +665,7 @@
     ["circle", { cx: "4", cy: "20", r: "2" }]
   ];
 
-  const SquareArrowOutUpRight = [
+  const SquareArrowUpRightExit = [
     ["path", { d: "M21 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h6" }],
     ["path", { d: "m21 3-9 9" }],
     ["path", { d: "M15 3h6v6" }]
@@ -706,7 +730,7 @@
 
   const Undo2 = [
     ["path", { d: "M9 14 4 9l5-5" }],
-    ["path", { d: "M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11" }]
+    ["path", { d: "M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5 5.5 5.5 0 0 1-5.5 5.5H11" }]
   ];
 
   const Upload = [
@@ -724,7 +748,7 @@
     [
       "path",
       {
-        d: "M15.914 4a1.5 1.5 0 00-2.474-1.561l-9 9A1.5 1.5 0 005.5 14h4.002a.5.5 0 01.471.666L8.086 20a1.5 1.5 0 002.475 1.56l9-9A1.5 1.5 0 0018.5 10h-3.997a.5.5 0 01-.472-.667z"
+        d: "M15.914 4a1.5 1.5 0 0 0-2.474-1.561l-9 9A1.5 1.5 0 0 0 5.5 14h4.002a.5.5 0 0 1 .471.666L8.086 20a1.5 1.5 0 0 0 2.475 1.56l9-9A1.5 1.5 0 0 0 18.5 10h-3.997a.5.5 0 0 1-.472-.667z"
       }
     ]
   ];
@@ -815,7 +839,7 @@
     SkipForward: SkipForward,
     SlidersHorizontal: SlidersHorizontal,
     Sparkles: Sparkles,
-    SquareArrowOutUpRight: SquareArrowOutUpRight,
+    SquareArrowOutUpRight: SquareArrowUpRightExit,
     SquareKanban: SquareKanban,
     SquarePen: SquarePen,
     SquareTerminal: SquareTerminal,
@@ -946,7 +970,7 @@
   exports.SkipForward = SkipForward;
   exports.SlidersHorizontal = SlidersHorizontal;
   exports.Sparkles = Sparkles;
-  exports.SquareArrowOutUpRight = SquareArrowOutUpRight;
+  exports.SquareArrowOutUpRight = SquareArrowUpRightExit;
   exports.SquareKanban = SquareKanban;
   exports.SquarePen = SquarePen;
   exports.SquareTerminal = SquareTerminal;

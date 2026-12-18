@@ -6,7 +6,6 @@ export type DeckTermActor = {
   source:
     | "cloudflare_access"
     | "cloudflare_tunnel"
-    | "tunnel_default"
     | "legacy_dev"
     | "oidc";
   /**
@@ -54,7 +53,11 @@ export function oidcSubjectFromObjectId(value: unknown): string | null {
 
 export type ActorResolutionResult =
   | { ok: true; actor: DeckTermActor }
-  | { ok: false; status: 401; reason: "cloudflare_access_required" };
+  | {
+      ok: false;
+      status: 401;
+      reason: "cloudflare_access_required" | "tunnel_identity_required";
+    };
 
 type FoundationActorEnv = Record<string, string | undefined>;
 
@@ -209,8 +212,65 @@ export function crossesE2ERunNamespaceForRequest({
 // JWT itself. Trusting the forwarded identity header is safe only because such
 // deployments bind to a loopback host, so the app is reachable solely through
 // the tunnel. The setup doctor warns if HOST is not loopback in this mode.
+//
+// The header is NOT verified: whoever reaches the port with a header they
+// wrote themselves is let in (an account on the same machine; a visitor of a
+// tunnel host name with no Access application in front of it, since nothing
+// here can tell a header the edge added from one the visitor sent). What the
+// mode does check, since 18 December 2026, is that the header is there: a
+// request without one is refused (resolveActorFromAccessPayload below, and
+// the gate in server.ts that asks it before any route). That stops a browser
+// or a scanner at a tunnel nobody put Access in front of, and nothing more.
 export function isEdgeProtectedTunnelMode(env: FoundationActorEnv): boolean {
   return env.DECKTERM_PUBLISH_MODE === "cloudflare-tunnel";
+}
+
+/** The request header in which Cloudflare Access names the signed-in person. */
+export const TUNNEL_IDENTITY_HEADER = "cf-access-authenticated-user-email";
+
+/** Why a request in cloudflare-tunnel mode was refused: it named no person. */
+export const TUNNEL_IDENTITY_REQUIRED_REASON = "tunnel_identity_required";
+
+/**
+ * The journal line for requests refused in cloudflare-tunnel mode because
+ * they named no person: at most one line per `everyMs` (a minute), each with
+ * the number refused since the line before. An administrator whose server
+ * answers 401 to everything (no Access policy that signs people in stands in
+ * front of the tunnel) finds the cause there; a flood of such requests cannot
+ * fill the journal, and none of them writes an audit row. The number held
+ * back shows with the next line, so the last refusals of a burst are counted
+ * only when another one comes. The clock is the process's own (it does not
+ * follow the wall clock); a clock that went backwards gets a line at once
+ * rather than a silence. A line that cannot be written is dropped: the
+ * request is refused either way.
+ */
+export function createTunnelRefusalNote(
+  opts: {
+    everyMs?: number;
+    warn?: (line: string) => void;
+    now?: () => number;
+  } = {},
+): () => void {
+  const everyMs = opts.everyMs ?? 60_000;
+  const warn = opts.warn ?? ((line: string) => console.warn(line));
+  const now = opts.now ?? (() => performance.now());
+  let loggedAt: number | null = null;
+  let refused = 0;
+  return () => {
+    refused += 1;
+    const at = now();
+    if (loggedAt !== null && at >= loggedAt && at - loggedAt < everyMs) return;
+    const line =
+      `[auth] cloudflare-tunnel mode: refused ${refused} request${refused === 1 ? "" : "s"} with no Cf-Access-Authenticated-User-Email header (401). ` +
+      "In this mode every request must come through a Cloudflare Access application whose policy signs a person in; a service token or a Bypass policy sends no e-mail. See docs/security-model.md.";
+    loggedAt = at;
+    refused = 0;
+    try {
+      warn(line);
+    } catch {
+      // Nothing to do: the refusal does not depend on this line.
+    }
+  };
 }
 
 export function hasExplicitLegacyDevActorMode(
@@ -258,12 +318,16 @@ export function resolveActorFromAccessPayload({
         actor: { id: email, email, source: "cloudflare_tunnel" },
       };
     }
-    console.warn(
-      "[auth] cloudflare-tunnel mode: missing Cf-Access-Authenticated-User-Email header; falling back to default tunnel actor",
-    );
+    // No header, no person (finding F1 of the security scan of 17 December
+    // 2026, the owner's ruling of 18 December). Until then such a request
+    // became a default person "tunnel" who was allowed everything. Cloudflare
+    // Access sends no e-mail for a service token and nothing at all under a
+    // Bypass policy: such requests are refused here, as is everything when no
+    // Access application stands in front of the tunnel.
     return {
-      ok: true,
-      actor: { id: "tunnel", email: "tunnel", source: "tunnel_default" },
+      ok: false,
+      status: 401,
+      reason: TUNNEL_IDENTITY_REQUIRED_REASON,
     };
   }
 
@@ -307,8 +371,6 @@ export function actorIdentityTriple(
         issuer: "",
         subject: actor.email,
       };
-    case "tunnel_default":
-      return { provider: "cloudflare_tunnel", issuer: "", subject: "tunnel" };
     case "legacy_dev":
       return { provider: "legacy", issuer: "", subject: "anonymous" };
     case "oidc":

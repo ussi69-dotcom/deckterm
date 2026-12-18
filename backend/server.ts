@@ -28,7 +28,13 @@ import {
   streamLegacyDownload,
   downloadHeaders,
 } from "./services/transfers";
-import { allowSlowAnswer } from "./services/slow-answers";
+import {
+  SLOW_ANSWER_MARGIN_SECONDS,
+  allowAnswerWithin,
+  allowSlowAnswer,
+  restoreBunIdleLimit,
+  unlinkAnswerSeconds,
+} from "./services/slow-answers";
 import {
   GROUP_OUTPUT_MAX_BYTES,
   runCommandGroup,
@@ -379,6 +385,7 @@ import {
 } from "./services/terminal-size";
 import { readJsonObjectBody } from "./services/json-object-body";
 import {
+  TASK_CHECK_TIMEOUT_MS,
   TaskRunnerError,
   buildJudgeCommand,
   buildWorkerCommand,
@@ -480,6 +487,11 @@ import {
   resolveWebPushConfig,
   validatePushSubscriptionInput,
 } from "./services/push-notifications";
+import { readPushExtraHosts } from "./services/push-endpoint-hosts";
+import {
+  isReservedStatePath,
+  stateFoldersOfGitWorkTree,
+} from "./services/state-folder-guard";
 import {
   authorizeTerminalAttach,
   authorizeTerminalSessionAccess,
@@ -594,6 +606,9 @@ import {
   resolveActorFromAccessPayload,
   isEdgeProtectedTunnelMode,
   oidcSubjectFromObjectId,
+  createTunnelRefusalNote,
+  TUNNEL_IDENTITY_HEADER,
+  TUNNEL_IDENTITY_REQUIRED_REASON,
   type DeckTermActor,
 } from "./services/foundation-actors";
 import {
@@ -603,7 +618,14 @@ import {
 import {
   decideGitTop,
   gitNoWorkTreeMessage,
+  gitPathInSubmoduleMessage,
   gitStatusRoot,
+  GIT_NO_WORK_TREE_EXIT,
+  GIT_STATE_FOLDER_CALL_MS,
+  GIT_STATE_FOLDER_HELD_MESSAGE,
+  GIT_STATE_FOLDER_INSIDE_MESSAGE,
+  GIT_STATE_FOLDER_REASON,
+  GIT_STATE_FOLDER_SUBMODULE_MESSAGE,
   GIT_TOP_CHANGED_MESSAGE,
   GIT_TOP_CHANGED_REASON,
   GIT_TOP_UNAVAILABLE_MESSAGE,
@@ -4536,6 +4558,45 @@ async function rejectedPathMayBeMissingForRoots(
   return rejectedPathMayBeMissing(inputPath, roots);
 }
 
+// The state folder as it is set and with its links resolved (the two can
+// differ), for isReservedStatePath. Both the folder frozen at import and the
+// one of the current environment are read, as the doctor's redaction does
+// (tests set a state folder after this module is loaded). Remembered only
+// once every folder could be resolved: before the folder exists there is
+// nothing in it.
+let stateFolderPathsCache: { key: string; paths: string[] } | null = null;
+async function getStateFolderPaths(): Promise<string[]> {
+  const set = [...new Set([DECKTERM_STATE_DIR, resolveStateDir()])];
+  const key = set.join("\n");
+  if (stateFolderPathsCache?.key === key) return stateFolderPathsCache.paths;
+  const fs = await import("fs/promises");
+  const paths = new Set<string>();
+  let allResolved = true;
+  for (const folder of set) {
+    const lexical = resolve(folder);
+    paths.add(lexical);
+    try {
+      paths.add(await fs.realpath(lexical));
+    } catch {
+      allResolved = false;
+    }
+  }
+  const result = [...paths];
+  if (allResolved) stateFolderPathsCache = { key, paths: result };
+  return result;
+}
+
+/** Is this real path a part of the state folder that the file routes refuse
+ *  (services/state-folder-guard.ts)? For the checks that do not go through
+ *  resolveAllowedPath: a replace candidate and the entries of a file tree. */
+async function isReservedStateRealPath(realPath: string): Promise<boolean> {
+  return isReservedStatePath(
+    realPath,
+    await getStateFolderPaths(),
+    await getAllowedRealRoots(),
+  );
+}
+
 async function resolveAllowedPath(
   inputPath: string,
   opts: { allowMissing?: boolean } = {},
@@ -4547,10 +4608,14 @@ async function resolveAllowedPath(
   const fs = await import("fs/promises");
   const candidatePath = resolve(inputPath);
   const roots = await getAllowedRealRoots();
+  // DeckTerm's own state folder is never served, also inside an allowed root
+  // (services/state-folder-guard.ts).
+  const stateFolders = await getStateFolderPaths();
   try {
     const realPath = await fs.realpath(candidatePath);
     return !isReservedTrashPath(realPath) &&
-      isWithinAllowedRoots(realPath, roots)
+      isWithinAllowedRoots(realPath, roots) &&
+      !isReservedStatePath(realPath, stateFolders, roots)
       ? realPath
       : null;
   } catch (err: unknown) {
@@ -4568,6 +4633,13 @@ async function resolveAllowedPath(
       }
       const rel = relative(realParent, candidatePath);
       if (!rel || rel.startsWith("..")) {
+        return null;
+      }
+      // A new file or folder in the state folder, or the folder itself.
+      if (
+        isReservedStatePath(realParent, stateFolders, roots) ||
+        isReservedStatePath(join(realParent, rel), stateFolders, roots)
+      ) {
         return null;
       }
       return candidatePath;
@@ -5854,6 +5926,7 @@ async function canonicalReplaceCandidate(
     try {
       const real = await realpath(absPath);
       if (isReservedTrashPath(real)) return null;
+      if (await isReservedStateRealPath(real)) return null;
       if (real === root || real.startsWith(`${root}/`)) return real;
       return null;
     } catch {
@@ -6814,7 +6887,7 @@ async function walkScopedFileTree(
   for (const f of files) {
     try {
       const real = await realpath(f.path);
-      if (isRootOrInside(real)) {
+      if (isRootOrInside(real) && !(await isReservedStateRealPath(real))) {
         finalFiles.push({ path: real, relativePath: f.relativePath });
       }
     } catch {
@@ -6942,6 +7015,7 @@ async function listGitScopedFiles(
       if (!entryStat.isFile()) continue; // symlinks, gitlinks, deleted paths
       const real = await realpath(entryPath);
       if (!isInside(real)) continue;
+      if (await isReservedStateRealPath(real)) continue;
       files.push({ path: real, relativePath: rel });
     } catch {
       // tracked but deleted from the work tree, or vanished — dropped
@@ -7583,6 +7657,11 @@ function getAccessVerifier() {
   ));
 }
 
+// One-person tunnel mode: a request that named no person was refused (the
+// gate in createWebApp, and the terminal socket below). One journal line a
+// minute at most.
+const noteTunnelRequestWithoutIdentity = createTunnelRefusalNote();
+
 export async function authenticateWebSocketRequest(req: Request): Promise<{
   ok: boolean;
   status?: number;
@@ -7674,10 +7753,12 @@ export async function authenticateWebSocketRequest(req: Request): Promise<{
 
   const actorResult = resolveActorFromAccessPayload({
     accessPayload: accessPayloadHolder.value,
-    tunnelUserEmail: req.headers.get("cf-access-authenticated-user-email"),
+    tunnelUserEmail: req.headers.get(TUNNEL_IDENTITY_HEADER),
     env: process.env,
   });
   if (!actorResult.ok) {
+    if (actorResult.reason === TUNNEL_IDENTITY_REQUIRED_REASON)
+      noteTunnelRequestWithoutIdentity();
     return {
       ok: false,
       status: actorResult.status,
@@ -7796,6 +7877,7 @@ class UnauthorizedRequestError extends Error {
     readonly status: 401 | 403 = 401,
     readonly reason:
       | "cloudflare_access_required"
+      | "tunnel_identity_required"
       | "e2e_run_cookie_invalid"
       | "e2e_run_context_invalid"
       | "signin_required" = "cloudflare_access_required",
@@ -7826,8 +7908,7 @@ function getCurrentActor(c: {
   }
   const actorResult = resolveActorFromAccessPayload({
     accessPayload: c.get("accessPayload") || null,
-    tunnelUserEmail:
-      c.req?.header("cf-access-authenticated-user-email") ?? null,
+    tunnelUserEmail: c.req?.header(TUNNEL_IDENTITY_HEADER) ?? null,
     env: process.env,
   });
   if (!actorResult.ok) {
@@ -8922,6 +9003,9 @@ async function killUserSessions(
     // Company sign-in (review of the integrated pass, F4): the canonical id
     // of the person who disabled this one, for the sign-in revoke row.
     actorUserId?: string;
+    // Called once before the first terminal is stopped, after the wait for
+    // the creates in flight (the unlink route sets its time limit there).
+    beforeStops?: () => void;
   } = {},
 ): Promise<RevocationOutcome | null> {
   const state = await getFoundationState();
@@ -8955,7 +9039,12 @@ async function revokeUserSessionsUnderLock(
   state: FoundationState,
   userId: string,
   reason: string,
-  opts: { osUid?: number; uidLockHeld?: boolean; ownCreates?: number },
+  opts: {
+    osUid?: number;
+    uidLockHeld?: boolean;
+    ownCreates?: number;
+    beforeStops?: () => void;
+  },
 ): Promise<RevocationOutcome | null> {
   // Isolation plan I5: the uid whose tmux server scope is stopped is the
   // mapping's recorded uid, read before anything changes here. A caller that
@@ -8977,12 +9066,20 @@ async function revokeUserSessionsUnderLock(
       reason,
       firstUid,
       opts.ownCreates ?? 0,
+      opts.beforeStops,
     );
   }
   return withOsUidLock(firstUid, () => {
     const now = getOsMapping(state.db, userId);
     const scopeUid = now && now.osUid === firstUid ? firstUid : null;
-    return revokeUserSessions(state, userId, reason, scopeUid, 0);
+    return revokeUserSessions(
+      state,
+      userId,
+      reason,
+      scopeUid,
+      0,
+      opts.beforeStops,
+    );
   });
 }
 
@@ -8992,6 +9089,7 @@ async function revokeUserSessions(
   reason: string,
   scopeUid: number | null,
   ownCreates: number,
+  beforeStops?: () => void,
 ): Promise<RevocationOutcome | null> {
   const isolation = isOsIsolationEnabled(process.env);
   // Hardening H1-4 (B2): wait (bounded) until no create of this person is in
@@ -9010,6 +9108,12 @@ async function revokeUserSessions(
           .filter((term) => term.ownerId === userId && term.exec)
           .map((term) => term.id)
       : [];
+  // The hook only sets a time limit: it must never stop the revocation.
+  try {
+    beforeStops?.();
+  } catch (err) {
+    logFailure("os-mapping", `the time-limit hook failed for ${userId}`, err);
+  }
   await killOwnedTerminalsFor(state, userId, reason, isolation);
   closeAllSocketsFor(state, userId, reason);
   await killOwnedTerminalsFor(state, userId, reason, isolation);
@@ -9052,6 +9156,31 @@ function hasBrokeredSessionBinding(
 
 const ACTIVE_BROKERED_ROWS_SQL =
   "SELECT id FROM terminal_sessions WHERE actor_user_id = ? AND status = 'active' AND exec_kind = 'brokered'";
+
+/** The terminals revocation may have to stop one by one for this person:
+ *  those held in memory and the brokered sessions recorded active (after a
+ *  restart only the rows know them), each counted once. Used only for the
+ *  unlink route's time limit; a failed row lookup counts at least the
+ *  per-person terminal cap. */
+function terminalsToStopFor(state: FoundationState, userId: string): number {
+  const ids = new Set<string>();
+  for (const term of terminals.values()) {
+    if (term.ownerId === userId) ids.add(term.id);
+  }
+  try {
+    const rows = state.db.query(ACTIVE_BROKERED_ROWS_SQL).all(userId) as Array<{
+      id: string;
+    }>;
+    for (const row of rows) ids.add(row.id);
+  } catch (err) {
+    logFailure("os-mapping", `terminal count failed for ${userId}`, err);
+    // After a restart memory holds none of them while the rows may hold
+    // many: count at least as many as one person may have (the cap is the
+    // same for everybody).
+    return Math.max(ids.size, MAX_TERMINALS_PER_USER);
+  }
+  return ids.size;
+}
 
 function describeBrokerKillCode(code: number): string {
   return code === BROKER_KILL_TIMED_OUT ? "timeout" : `exit ${code}`;
@@ -11182,6 +11311,49 @@ export function createWebApp(
     });
   }
 
+  // One-person tunnel mode (DECKTERM_PUBLISH_MODE=cloudflare-tunnel): a
+  // request that names no person is refused here, before any route and before
+  // the static handler (finding F1 of the security scan of 17 December 2026,
+  // the owner's ruling of 18 December; until then such a request became a
+  // default person who was allowed everything). The question goes to the one
+  // function that decides who a request is, so this gate and the routes
+  // cannot disagree, and it is asked per request, as the routes ask it.
+  // Refusing in that function alone would not be enough: GET /api/stats and
+  // the page's files never look at the person, and many routes check their
+  // input first. backend/foundation-tunnel.test.ts tries every registered
+  // route. Reading /api/health (GET, HEAD) stays open for the reason given
+  // above for Cloudflare Access. Where the server also verifies Access tokens
+  // (CF_ACCESS_REQUIRED=1), a verified token that names a person counts
+  // without the header, as it does for the routes; a service token names
+  // nobody. This checks that a person is named, not that the name is true:
+  // the header is still unverified. Not in company sign-in mode, where the
+  // session gate below is the only source of a person (start-up refuses the
+  // two modes together).
+  if (!oidcHttp) {
+    app.use("/*", async (c, next) => {
+      const readsHealth =
+        c.req.path === "/api/health" &&
+        (c.req.method === "GET" || c.req.method === "HEAD");
+      if (!readsHealth) {
+        const identity = resolveActorFromAccessPayload({
+          accessPayload: c.get("accessPayload") || null,
+          tunnelUserEmail: c.req.header(TUNNEL_IDENTITY_HEADER) ?? null,
+          env: process.env,
+        });
+        if (
+          !identity.ok &&
+          identity.reason === TUNNEL_IDENTITY_REQUIRED_REASON
+        ) {
+          noteTunnelRequestWithoutIdentity();
+          // This answer leaves before the cache headers below are set.
+          c.header("Cache-Control", NO_STORE_CACHE_CONTROL);
+          return c.text("Unauthorized", 401);
+        }
+      }
+      await next();
+    });
+  }
+
   // Company sign-in (slice O5a, design 5.3 and 7): in OIDC mode every request
   // passes the session gate before any route reads an actor and before the
   // static handler.
@@ -12642,29 +12814,45 @@ export function createWebApp(
       targetId: userId,
     });
     if (!gate.ok) return c.json(gate.body, gate.status as never);
-    // Stopping the person's sessions takes several root helper calls
-    // (services/slow-answers.ts).
-    allowSlowAnswer(c, "DELETE /api/os-mappings/:userId");
     const state = await getFoundationState();
-    // Hardening H1-4 (B3): the whole delete runs under the lock of the
-    // mapping's uid. Once it holds the lock it reads the mapping again: a
-    // second delete that waited finds none (404) and stops nothing. If the
-    // person was mapped to another account meanwhile, that account's lock is
-    // taken instead.
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const seen = getOsMapping(state.db, userId);
-      if (!seen) break;
-      const answer = await withOsUidLock(seen.osUid, async () => {
-        const now = getOsMapping(state.db, userId);
-        if (now && now.osUid !== seen.osUid) return null;
-        return deleteOsMappingUnderLock(c, userId, gate, state);
-      });
-      if (answer) return answer;
+    // Stopping the person's sessions takes several root helper calls, one
+    // kill per terminal (services/slow-answers.ts). The table's 150 s count
+    // 10 terminals; a person with more gets 10 s more for each, and past
+    // Bun's maximum of 255 s no idle limit at all: every root helper call
+    // has a timeout of its own, and the account lock below is held only by
+    // another account action, whose root helper calls are bounded the same
+    // way. New terminals of the
+    // person cannot start once the delete suspends the mapping, so the count
+    // taken here is the most the stops below can meet (with the creates in
+    // flight, which the table's 10 s wait covers). With no idle limit Bun
+    // would also keep the connection open after the answer, so the finally
+    // puts its 10 s back first.
+    allowAnswerWithin(c, unlinkAnswerSeconds(terminalsToStopFor(state, userId)));
+    try {
+      // Hardening H1-4 (B3): the whole delete runs under the lock of the
+      // mapping's uid. Once it holds the lock it reads the mapping again: a
+      // second delete that waited finds none (404) and stops nothing. If the
+      // person was mapped to another account meanwhile, that account's lock is
+      // taken instead.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const seen = getOsMapping(state.db, userId);
+        if (!seen) break;
+        const answer = await withOsUidLock(seen.osUid, async () => {
+          const now = getOsMapping(state.db, userId);
+          if (now && now.osUid !== seen.osUid) return null;
+          return deleteOsMappingUnderLock(c, userId, gate, state);
+        });
+        if (answer) return answer;
+      }
+      if (getOsMapping(state.db, userId)) {
+        return c.json({ error: "mapping_busy", reason: "mapping_busy" }, 409);
+      }
+      // `return await`: the finally below must run only once the delete
+      // has answered, not while it still runs.
+      return await deleteOsMappingUnderLock(c, userId, gate, state);
+    } finally {
+      restoreBunIdleLimit(c);
     }
-    if (getOsMapping(state.db, userId)) {
-      return c.json({ error: "mapping_busy", reason: "mapping_busy" }, 409);
-    }
-    return deleteOsMappingUnderLock(c, userId, gate, state);
   });
 
   async function deleteOsMappingUnderLock(
@@ -12728,6 +12916,18 @@ export function createWebApp(
     let revocation = await killUserSessions(userId, "os_mapping_deleted", {
       osUid: mapping.osUid,
       uidLockHeld: true,
+      // The second time limit of this request (services/slow-answers.ts),
+      // set where the count of terminals is final: the lock is held, the
+      // mapping is suspended and the creates in flight have been waited
+      // for, right before the first stop. The first one, set in the route,
+      // covered the wait for the lock and these first steps; this one counts
+      // the stops still to come from now on.
+      beforeStops: () => {
+        allowAnswerWithin(
+          c,
+          unlinkAnswerSeconds(terminalsToStopFor(state, userId)),
+        );
+      },
     });
     if (!deleteUnderIsolation) {
       try {
@@ -13895,6 +14095,19 @@ export function createWebApp(
       // the task list later. Without it the answer is unchanged: 200 with the
       // task after the last check (audit 2026-12-11, R13).
       const respondAsync = prefersRespondAsync(c.req.header("prefer"));
+      if (!respondAsync) {
+        // Without the header this request is silent until the last check
+        // has run: each check up to TASK_CHECK_TIMEOUT_MS, one after another.
+        // Bun would cut it after about 10 s (it has no body); past Bun's
+        // maximum of 255 s (three checks or more) it gets no idle limit and
+        // ends with the run, and the finally below puts Bun's 10 s back
+        // before the answer (services/slow-answers.ts).
+        allowAnswerWithin(
+          c,
+          task.checks.length * (TASK_CHECK_TIMEOUT_MS / 1000) +
+            SLOW_ANSWER_MARGIN_SECONDS,
+        );
+      }
       let claimedTask: Promise<TaskRecord> | null = null;
       let onClaimed: ((claimed: TaskRecord) => void) | undefined;
       if (respondAsync) {
@@ -13942,6 +14155,8 @@ export function createWebApp(
       return c.json(first.claimed, 202, { "Preference-Applied": "respond-async" });
     } catch (err) {
       return taskErrorResponse(c, err);
+    } finally {
+      restoreBunIdleLimit(c);
     }
   });
 
@@ -16726,11 +16941,14 @@ export function createWebApp(
     // the folder's grant and that the target is a folder. None of it needs
     // the body, and it runs twice: before the body is read, so a refused
     // upload is answered at once and never held (the upload middleware), and
-    // again once the body has arrived (up to 15 minutes later), right before
-    // anything is written, so a grant taken away, a person disabled or a
-    // folder replaced meanwhile is noticed. The write uses the second
-    // decision. With foundation grants each decision writes its own "allow"
-    // row of file.access, so a successful upload has two such rows.
+    // again once the body has arrived (up to 15 minutes later) and the form
+    // is parsed and checked, right before the change is recorded and
+    // written, so a grant taken away, a person disabled or a folder replaced
+    // meanwhile is noticed. Everything that records or writes uses the second
+    // decision, and so does the size limit; the first one only gives an early
+    // size refusal before the bytes are copied. With
+    // foundation grants each decision writes its own "allow" row of
+    // file.access, so a successful upload has two such rows.
     const decide = async () => {
       const exec = await resolveExecFsContext(c, "files");
       if (!exec.ok)
@@ -16761,9 +16979,6 @@ export function createWebApp(
       if (!early.ok) return early.refusal;
       const bodyRefusal = await readUploadBody(c);
       if (bodyRefusal) return bodyRefusal;
-      const decided = await decide();
-      if (!decided.ok) return decided.refusal;
-      const { ctx: execFsCtx, scoped, fx } = decided;
 
       // Parse multipart form data. A body that is not one (a broken
       // boundary, another content type) is the sender's mistake, not a
@@ -16786,13 +17001,18 @@ export function createWebApp(
         return c.json({ error: "No file provided" }, 400);
       // Slice I12: under isolation the limit is the listed "upload"
       // surface's (the root helper's file protocol), and the refusal names
-      // that surface so the page explains it.
-      const brokeredUpload =
-        execFsCtx.kind === "brokered" ? isolationSurface("upload") : null;
-      const uploadCap = brokeredUpload
-        ? brokeredUpload.limitBytes
-        : UPLOAD_MAX_BYTES;
-      if (file.size > uploadCap)
+      // that surface so the page explains it. The limit follows the way the
+      // write goes, which the last decision sets: the early decision only
+      // gives a fast 413 before the bytes are copied, and the size is checked
+      // again against the last decision's kind (it reads the database again,
+      // so the kind may differ).
+      const sizeRefusal = (kind: typeof early.ctx.kind, size: number) => {
+        const brokeredUpload =
+          kind === "brokered" ? isolationSurface("upload") : null;
+        const uploadCap = brokeredUpload
+          ? brokeredUpload.limitBytes
+          : UPLOAD_MAX_BYTES;
+        if (size <= uploadCap) return null;
         return c.json(
           {
             error: `File too large (max ${uploadCap / 1024 / 1024}MB)`,
@@ -16806,14 +17026,29 @@ export function createWebApp(
           },
           413,
         );
+      };
+      const earlyTooLarge = sizeRefusal(early.ctx.kind, file.size);
+      if (earlyTooLarge) return earlyTooLarge;
 
       const fileName = basename(file.name);
+      const content = Buffer.from(await file.arrayBuffer());
+
+      // The last decision, as late as it can be: the form is parsed, the
+      // file and its size are checked and the bytes are in memory, so only
+      // the few steps below lie between it and the write. Without per-user
+      // isolation the write uses plain path operations (LegacyFsExecutor), so
+      // a folder replaced by a link after this point would still be written
+      // through; only isolation closes that last window.
+      const decided = await decide();
+      if (!decided.ok) return decided.refusal;
+      const { ctx: execFsCtx, scoped, fx } = decided;
+      const tooLarge = sizeRefusal(execFsCtx.kind, file.size);
+      if (tooLarge) return tooLarge;
       const destRel = scoped.relPath
         ? `${scoped.relPath}/${fileName}`
         : fileName;
       if (isReservedTrashPath(destRel))
         return c.json({ error: "Trash path is reserved" }, 403);
-      const content = Buffer.from(await file.arrayBuffer());
 
       // A name that is already taken is never overwritten silently (audit
       // R6): without a choice the answer is 409 "upload_exists" and nothing
@@ -17295,13 +17530,212 @@ export function createWebApp(
     if (!execCtx.ok) return execCtx;
     const scoped = await resolveScopedFsPath(c, execCtx.ctx, cwd);
     if (!scoped.ok) return scoped;
+    const git: GitCwd = {
+      ctx: execCtx.ctx,
+      root: scoped.root,
+      reldir: scoped.relPath,
+    };
+    const stateFolderRefusal = await gitStateFolderRefusal(git);
+    if (stateFolderRefusal) return stateFolderRefusal;
     return {
       ok: true,
-      git: { ctx: execCtx.ctx, root: scoped.root, reldir: scoped.relPath },
+      git,
       // The registered root the folder lies in, for the audit row of a
       // change (audit S5).
       rootId: scoped.rootId,
     };
+  }
+
+  // Without per-user isolation git runs as the service account, in whatever
+  // repository the asked folder belongs to. When that repository's work tree
+  // holds DeckTerm's own state folder (a home folder kept in git, the state
+  // folder in it), `git status` lists the folder's files and the diff of an
+  // untracked file shows it, the setup token file included: what the file
+  // routes refuse (services/state-folder-guard.ts). So every git route asks
+  // git for the real top folder first, and is refused when
+  // - that top folder is itself a refused part of the state folder (only a
+  //   repository configured to have its work tree there gets this far), or
+  // - the state folder lies below it, unless the repository ignores the
+  //   folder and tracks nothing in it. As its ignore rules and its index
+  //   stand at that moment, git then neither lists nor shows nor stages nor
+  //   stashes the folder's files, and a person who keeps the home folder in
+  //   git keeps the Git panel with one line in .gitignore. What an earlier
+  //   commit holds, and what a checkout of another branch writes, is not
+  //   looked at.
+  // git's own statement that there is no work tree here (not a repository,
+  // inside a .git folder, a bare one) refuses nothing: git reads no work
+  // tree then, and the route gives git's own answer. Exit 128 alone does not
+  // say that (it is every fatal error of git), so the message must say it
+  // too (gitNoWorkTreeMessage). When git cannot say (another fatal error, a
+  // kill at the time limit, a busy server, an answer that cannot be read),
+  // the folders above the asked one decide instead
+  // (plainGitTopHoldsStateFolder): only where the state folder has to do
+  // with a repository found that way is the call refused, with the 503 of
+  // gitTopRefusal() that a retry can clear; everywhere else the route goes
+  // on as before this rule (the status still answers, a path call gives its
+  // own refusal). The rule's own calls have a short time limit
+  // (GIT_STATE_FOLDER_CALL_MS): they run before a read route asks for its
+  // longer answer limit. Under isolation git runs as the person's own
+  // account, which cannot enter the folder, so nothing is asked.
+  // This stops the plain case. It is no boundary: a repository's own
+  // configuration decides what git reads and runs, and between this check
+  // and the route's own git call the repository can change.
+  async function gitStateFolderRefusal(
+    git: GitCwd,
+  ): Promise<{
+    ok: false;
+    status: number;
+    body: Record<string, unknown>;
+  } | null> {
+    if (git.ctx.kind !== "legacy") return null;
+    const cannotTell = {
+      ok: false as const,
+      status: 503,
+      body: {
+        error: "Git failed",
+        reason: GIT_TOP_UNKNOWN_REASON,
+        message: GIT_TOP_UNKNOWN_MESSAGE,
+      },
+    };
+    const refused = (message: string, folder?: string) => ({
+      ok: false as const,
+      status: 403,
+      body: {
+        error: "Git is not available in this repository",
+        reason: GIT_STATE_FOLDER_REASON,
+        message,
+        ...(folder ? { folder } : {}),
+      },
+    });
+    const asked = git.reldir ? join(git.root, git.reldir) : git.root;
+    const refuseIfPlainTopHoldsIt = async () =>
+      (await plainGitTopHoldsStateFolder(asked)) ? cannotTell : null;
+    let top: string;
+    try {
+      const probe = await runGit(
+        git,
+        ["rev-parse", "--show-toplevel"],
+        GIT_STATE_FOLDER_CALL_MS,
+        GIT_PROBE_ENV,
+      );
+      if (!probe.ok) {
+        return probe.code === GIT_NO_WORK_TREE_EXIT &&
+          gitNoWorkTreeMessage(probe.stderr) !== null
+          ? null
+          : await refuseIfPlainTopHoldsIt();
+      }
+      // One line. A folder name can hold a line break, so only the last one
+      // is cut off.
+      const line = probe.output.endsWith("\n")
+        ? probe.output.slice(0, -1)
+        : probe.output;
+      if (!line.startsWith("/")) return await refuseIfPlainTopHoldsIt();
+      top = await realpath(line);
+    } catch {
+      return await refuseIfPlainTopHoldsIt();
+    }
+    const found = stateFoldersOfGitWorkTree(
+      top,
+      await getStateFolderPaths(),
+      await getAllowedRealRoots(),
+    );
+    if (found.topIsReserved) return refused(GIT_STATE_FOLDER_INSIDE_MESSAGE);
+    for (const state of await stateFoldersThatExist(found.held)) {
+      const folder = relative(top, state);
+      const held = refused(
+        `${GIT_STATE_FOLDER_HELD_MESSAGE} The folder, seen from the repository's top folder: ${folder}`,
+        folder,
+      );
+      try {
+        // Exit 0: ignored. Exit 1: not ignored (also when a file of it is
+        // tracked under that very name). git's own statement that the
+        // folder lies inside a submodule: this repository's ignore rules do
+        // not reach it, and a retry changes nothing, so it gets a refusal
+        // and a sentence of its own. Anything else (another fatal error, a
+        // kill at the time limit): git could not say this time.
+        const ignored = await runGit(
+          git,
+          ["check-ignore", "-q", "--", state],
+          GIT_STATE_FOLDER_CALL_MS,
+          GIT_PROBE_ENV,
+        );
+        if (ignored.code === 1) return held;
+        if (
+          ignored.code === GIT_NO_WORK_TREE_EXIT &&
+          gitPathInSubmoduleMessage(ignored.stderr)
+        ) {
+          return refused(GIT_STATE_FOLDER_SUBMODULE_MESSAGE, folder);
+        }
+        if (ignored.code !== 0) return cannotTell;
+        // An ignore rule does not hide a file that is tracked already.
+        const tracked = await runGit(
+          git,
+          ["ls-files", "-z", "--", state],
+          GIT_STATE_FOLDER_CALL_MS,
+          GIT_PROBE_ENV,
+        );
+        if (!tracked.ok) return cannotTell;
+        if (tracked.output.length > 0) return held;
+      } catch {
+        return cannotTell;
+      }
+    }
+    return null;
+  }
+
+  // Of the state folders a work tree holds, those that are folders there. A
+  // link that only leads to the state folder is left out (git does not
+  // follow a link in a work tree; the folder it leads to is on the list under
+  // its own name), and so is a state folder that does not exist yet. One
+  // that cannot be looked at for another reason stays on the list.
+  async function stateFoldersThatExist(held: string[]): Promise<string[]> {
+    const out: string[] = [];
+    for (const state of held) {
+      try {
+        if ((await realpath(state)) === state) out.push(state);
+      } catch (err) {
+        const code = (err as { code?: string }).code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") out.push(state);
+      }
+    }
+    return out;
+  }
+
+  // For gitStateFolderRefusal() when git cannot name the top folder: where
+  // could git find the repository of this folder in the plain case? In the
+  // asked folder or a folder above it that has a `.git` entry. Every such
+  // folder counts, not only the nearest: git passes over a `.git` entry that
+  // is no repository and looks further up, and without git nobody can tell
+  // which one it takes. A `.git` entry that cannot be looked at counts as
+  // one. True when DeckTerm's state folder has to do with one of those
+  // folders (stateFoldersOfGitWorkTree). A repository git would find
+  // elsewhere (a configured work tree) is not seen here; the rule is no
+  // boundary.
+  async function plainGitTopHoldsStateFolder(asked: string): Promise<boolean> {
+    const stateFolders = await getStateFolderPaths();
+    const roots = await getAllowedRealRoots();
+    let folder = asked;
+    for (;;) {
+      let mayBeRepository = true;
+      try {
+        await lstat(join(folder, ".git"));
+      } catch (err) {
+        const code = (err as { code?: string }).code;
+        if (code === "ENOENT" || code === "ENOTDIR") mayBeRepository = false;
+      }
+      if (mayBeRepository) {
+        const found = stateFoldersOfGitWorkTree(folder, stateFolders, roots);
+        if (
+          found.topIsReserved ||
+          (await stateFoldersThatExist(found.held)).length > 0
+        ) {
+          return true;
+        }
+      }
+      const parent = dirname(folder);
+      if (parent === folder) return false;
+      folder = parent;
+    }
   }
 
   // The Git panel lists paths as `git status` prints them: from the
@@ -17572,8 +18006,32 @@ export function createWebApp(
     const body = await c.req.json().catch(() => null);
     const validated = validatePushSubscriptionInput(
       (body as { subscription?: unknown } | null)?.subscription,
+      readPushExtraHosts(process.env).hosts,
     );
     if (!validated.ok) {
+      if (validated.reason === "endpoint_host_not_allowed") {
+        // An endpoint on a host that is no push service: the server would
+        // later send its requests there (services/push-endpoint-hosts.ts).
+        // Recorded with the host only; the rest of the address may be a
+        // device's secret.
+        writeAuditEvent(gate.state.db, {
+          actorUserId: gate.userId,
+          action: "push.subscribe",
+          resourceType: "push_subscription",
+          decision: "deny",
+          reason: validated.reason,
+          data: { host: validated.host ?? "" },
+        });
+        return c.json(
+          {
+            error:
+              "This browser's push service is not one this server sends to. An administrator can add its host to DECKTERM_PUSH_EXTRA_HOSTS.",
+            reason: validated.reason,
+            host: validated.host ?? "",
+          },
+          400,
+        );
+      }
       return c.json(
         { error: "Invalid push subscription", reason: validated.reason },
         400,
@@ -19085,9 +19543,10 @@ export function createWebApp(
       // Isolation plan slice I11: under per-user isolation the person is
       // checked first (the same gates as an upload), before the body is read
       // and before anything is written.
-      // It runs again once the body has arrived (up to 6 minutes later),
-      // right before anything is written, so a person disabled or unlinked
-      // meanwhile is noticed; the write uses that second answer.
+      // It runs again once the body has arrived (up to 6 minutes later) and
+      // the image is parsed and checked, right before the first write, so a
+      // person disabled or unlinked meanwhile is noticed; the write uses that
+      // second answer, and the first one decides nothing that is written.
       const decideWriter = async (): Promise<
         | { ok: false; refusal: Response }
         | {
@@ -19131,12 +19590,10 @@ export function createWebApp(
       }
 
       // The person and the content type are checked: only now is the body
-      // read (the upload middleware), and then the person once more.
+      // read (the upload middleware); the person is checked once more right
+      // before the first write (below).
       const bodyRefusal = await readUploadBody(c);
       if (bodyRefusal) return bodyRefusal;
-      const decided = await decideWriter();
-      if (!decided.ok) return decided.refusal;
-      const homeTarget = decided.homeTarget;
 
       let imageData: Uint8Array;
       let extension = "png";
@@ -19200,6 +19657,13 @@ export function createWebApp(
       // above, before anything is written anywhere).
       const refusal = clipboardImageRefusal(extension, imageData);
       if (refusal) return c.json(refusal, 400);
+
+      // The last decision, as late as it can be: the image is parsed and
+      // checked, and the next step writes (into the person's home, or the
+      // clipboard folder that ensureClipboardDir may create).
+      const decided = await decideWriter();
+      if (!decided.ok) return decided.refusal;
+      const homeTarget = decided.homeTarget;
 
       // Under isolation: written as the person into their home, never here.
       if (homeTarget) {

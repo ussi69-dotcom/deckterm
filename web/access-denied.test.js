@@ -632,6 +632,7 @@ test("429 terminal caps name the cap and both ways out", () => {
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { refusalText, knownRefusalReasons } from "./access-denied";
+import { formatGitError } from "./git-error";
 
 const BACKEND = join(import.meta.dir, "..", "backend");
 const DENY_STATUS = "(401|403|409|423|429|503)";
@@ -748,6 +749,9 @@ const PINNED_VARIABLE_REASONS = [
   "git_top_unavailable",
   "git_top_unknown",
   "git_top_changed",
+  // git-readonly.ts GIT_STATE_FOLDER_REASON, answered by every git route
+  // (server.ts, gitStateFolderRefusal).
+  "git_state_folder",
   // The Unix account link routes: reactivate (drift, ineligible:<rule>) and
   // unlink (`reason: failure`).
   "drift",
@@ -767,12 +771,18 @@ const NOT_EXPLAINED_HERE = {
   git_top_unavailable: "server sentence",
   git_top_unknown: "server sentence",
   git_top_changed: "server sentence",
+  // The same: "Git is not available in this repository: The folder of this
+  // repository holds ...". Checked below to be sentences.
+  git_state_folder: "server sentence",
   // Test runs only (the Playwright actor namespace).
   e2e_run_actor: "tests only",
   e2e_run_cookie_invalid: "tests only",
   e2e_run_context_invalid: "tests only",
   // Never sent: the 401 answer drops it, and a 401 is explained by status.
   cloudflare_access_required: "explained by its 401 status",
+  // The same for the one-person tunnel mode's refusal of a request that
+  // names no person (services/foundation-actors.ts).
+  tunnel_identity_required: "explained by its 401 status",
   // The first-run wizard shows the bootstrap route's own sentence.
   token_used_up: "first-run wizard",
   // Push notifications (Settings, Notifications) keep their own wording.
@@ -857,6 +867,28 @@ test("the Git panel's top-folder refusals carry a server sentence", () => {
     expect(m).not.toBeNull();
     expect(m[1]).toMatch(/^[A-Z].+\.$/);
   }
+});
+
+test("the Git panel's state-folder refusals carry a server sentence", () => {
+  const text = readFileSync(join(BACKEND, "git-readonly.ts"), "utf8");
+  for (const name of ["HELD", "INSIDE", "SUBMODULE"]) {
+    const m = text.match(new RegExp("GIT_STATE_FOLDER_" + name + "_MESSAGE =\\s*\"([^\"]+)\""));
+    expect(m).not.toBeNull();
+    expect(m[1]).toMatch(/^[A-Z].+\.$/);
+  }
+  // What the page shows: the route's words, then the sentence.
+  const held = text.match(/GIT_STATE_FOLDER_HELD_MESSAGE =\s*"([^"]+)"/)[1];
+  expect(
+    formatGitError(
+      {
+        error: "Git is not available in this repository",
+        reason: "git_state_folder",
+        message: held,
+      },
+      "Git status failed",
+      403,
+    ),
+  ).toBe("Git is not available in this repository: " + held);
 });
 
 // Each sentence: no reason code, no id, no grant name, never "Setup".

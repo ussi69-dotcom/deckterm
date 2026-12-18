@@ -384,6 +384,42 @@ describe("files traversal + symlink vectors", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 5b · DeckTerm's own state folder (the database, the setup token) is out of
+// a person's reach under isolation: the file routes run as her own account,
+// as her shell does, and the folder belongs to the service account alone
+// (docs/plans/2026-12-17-security-scan-findings.md, finding 3).
+// ---------------------------------------------------------------------------
+describe("the service's state folder", () => {
+  // The first bytes of every SQLite database file.
+  const DATABASE_MARKER = "SQLite format 3";
+
+  for (const route of ["/api/files/content", "/api/files/download"] as const) {
+    test(`alice cannot read the database through ${route}`, async () => {
+      const database = join(h.stateDir, "deckterm.db");
+      expect(existsSync(database)).toBe(true);
+      const res = await h.fetchAs(
+        PERSONAS.alice,
+        `${route}?path=${encodeURIComponent(database)}`,
+      );
+      expect(res.status).toBeGreaterThanOrEqual(400);
+      expect(await res.text()).not.toContain(DATABASE_MARKER);
+    });
+  }
+
+  test("alice's shell cannot read the database", async () => {
+    const out = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        aliceTermId,
+        `cat ${join(h.stateDir, "deckterm.db")} 2>&1`,
+      ),
+    );
+    expect(out).not.toContain(DATABASE_MARKER);
+    expect(out).toContain("Permission denied");
+  });
+});
+
+// ---------------------------------------------------------------------------
 // 7 · Git — own repo allowed, bob's repo denied on every reading route
 // ---------------------------------------------------------------------------
 describe("git", () => {
@@ -2126,8 +2162,8 @@ describe("phase B: tunnel actors denied", () => {
   // (actor_source_untrusted) BEFORE any cwd/root resolution. Even
   // owner@e2e.local via a tunnel header must NOT gain the owner's bundle
   // (Codex #4): identity from an unverified header must never select privilege.
-  for (const email of [PERSONAS.alice.email, PERSONAS.owner.email, null]) {
-    test(`tunnel actor (${email ?? "headerless"}) is denied on PTY create`, async () => {
+  for (const email of [PERSONAS.alice.email, PERSONAS.owner.email]) {
+    test(`tunnel actor (${email}) is denied on PTY create`, async () => {
       const res = await h.fetchTunnel(email, "/api/terminals", {
         method: "POST",
         headers: jsonHeaders,
@@ -2139,6 +2175,27 @@ describe("phase B: tunnel actors denied", () => {
       expect(JSON.parse(body).reason).toBe("actor_source_untrusted");
     });
   }
+
+  // A request that names no person is refused before any route, with or
+  // without isolation (finding F1 of the security scan of 17 December 2026):
+  // there is no default tunnel person any more.
+  test("a tunnel request with no e-mail header is refused with 401 on PTY create and on a files route", async () => {
+    const create = await h.fetchTunnel(null, "/api/terminals", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ cwd: ALICE_HOME, cols: 80, rows: 24 }),
+    });
+    expect(create.status).toBe(401);
+    const createBody = await create.text();
+    expect(createBody).toBe("Unauthorized");
+    expect(createBody).not.toContain(BOB_SECRET_MARKER);
+    const browse = await h.fetchTunnel(
+      null,
+      `/api/browse?path=${encodeURIComponent(ALICE_HOME)}`,
+    );
+    expect(browse.status).toBe(401);
+    expect(await browse.text()).toBe("Unauthorized");
+  });
 
   // The files exec-context resolves the actor source directly, so it returns the
   // precise trust-boundary reason.

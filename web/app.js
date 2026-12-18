@@ -460,6 +460,17 @@ const ACTION_BUTTON_CONFIG = Object.freeze({
     desktopTone: "secondary",
     description: describeFeature("clipboard"),
   }),
+  // A still, selectable text copy of the terminal (web/select-text-sheet.js):
+  // a phone cannot select in the canvas the terminal is drawn on. Always in
+  // the tools sheet (FIXED_TOOLS_SHEET_ACTION_IDS), never pinned.
+  "select-text": Object.freeze({
+    label: "Select text",
+    icon: "text-cursor-input",
+    action: "select-text",
+    toolsId: "tools-sheet-select-text",
+    desktopTone: "secondary",
+    description: describeFeature("select-text"),
+  }),
   "toggle-extra-keys": Object.freeze({
     label: "Extra Keys",
     icon: "keyboard",
@@ -562,7 +573,7 @@ const ACTION_BUTTON_CONFIG = Object.freeze({
   }),
 });
 
-const FIXED_TOOLS_SHEET_ACTION_IDS = Object.freeze(["copy"]);
+const FIXED_TOOLS_SHEET_ACTION_IDS = Object.freeze(["copy", "select-text"]);
 
 // =============================================================================
 // RECONNECTING WEBSOCKET
@@ -8384,6 +8395,7 @@ class TerminalManager {
 
     const terminalActions = new Set([
       "clipboard",
+      "select-text",
       "paste",
       "toggle-extra-keys",
       "wrap-lines",
@@ -8404,7 +8416,18 @@ class TerminalManager {
       },
       {
         label: "Terminal",
-        ids: actionIds.filter((id) => terminalActions.has(id)),
+        // Select text sits right after Clipboard (it is a fixed entry, so it
+        // arrives at the end of actionIds).
+        ids: (() => {
+          const ids = actionIds.filter(
+            (id) => terminalActions.has(id) && id !== "select-text",
+          );
+          if (actionIds.includes("select-text")) {
+            const at = ids.indexOf("clipboard");
+            ids.splice(at >= 0 ? at + 1 : ids.length, 0, "select-text");
+          }
+          return ids;
+        })(),
         fontSize: !fontSizePinned,
       },
       {
@@ -8736,6 +8759,7 @@ class TerminalManager {
     else if (action === "copy") this.copySelection();
     else if (action === "paste") await this.pasteClipboard();
     else if (action === "compose") this.openComposeSheet();
+    else if (action === "select-text") this.openSelectTextSheet();
     else if (action === "font-decrease") this.changeFontSize(-1);
     else if (action === "font-increase") this.changeFontSize(1);
     else if (action === "toggle-extra-keys") this.extraKeys?.toggle();
@@ -12666,6 +12690,15 @@ class TerminalManager {
         keywords: ["paste", "copy", "history"],
         priority: 30,
         run: () => this.clipboardManager.togglePanel(),
+      },
+      {
+        id: "select-text",
+        title: "Select text…",
+        group: "Actions",
+        icon: "text-cursor-input",
+        keywords: ["select", "copy", "text", "snapshot", "phone"],
+        priority: 30,
+        run: () => this.openSelectTextSheet(),
       },
       {
         id: "open-settings",
@@ -18390,6 +18423,44 @@ class TerminalManager {
     const screenRect = () =>
       element.querySelector(".xterm-screen")?.getBoundingClientRect() || null;
 
+    // Long press opens Select text: one finger held still for 500 ms. More
+    // than 10 px of movement, a scroll, a second finger or touchcancel end
+    // it, so one-finger scrolling, the two-finger pan and the edge swipes
+    // behave as before. Once it fired, the rest of that touch is ignored
+    // until the finger lifts (its click would land on the new sheet).
+    const LONG_PRESS_MS = 500;
+    const LONG_PRESS_SLOP_PX = 10;
+    let longPress = null; // { x, y, timer }
+    let longPressFired = false;
+    const cancelLongPress = () => {
+      if (longPress?.timer) clearTimeout(longPress.timer);
+      longPress = null;
+    };
+    const startLongPress = (touch) => {
+      cancelLongPress();
+      if (this.isAnySheetOpen()) return;
+      longPress = {
+        x: touch.clientX,
+        y: touch.clientY,
+        timer: setTimeout(() => {
+          longPress = null;
+          if (this.isAnySheetOpen()) return;
+          longPressFired = true;
+          // The touch is not a scroll any more.
+          tracker.cancel();
+          halt();
+          try {
+            navigator.vibrate?.(15);
+          } catch {}
+          this.openSelectTextSheet({ terminalId });
+        }, LONG_PRESS_MS),
+      };
+    };
+    // The browser's own long-press menu would compete; only on this surface.
+    const onContextMenu = (event) => {
+      if (event.cancelable) event.preventDefault();
+    };
+
     // Capture phase on the wrapper: runs before xterm's own touch handlers on
     // .xterm and before the #terminal-container swipe/pan listeners.
     const onTouchStart = (event) => {
@@ -18397,10 +18468,13 @@ class TerminalManager {
       lockedVertical = false;
       if (event.touches.length !== 1) {
         // A second finger belongs to the two-finger pan.
+        cancelLongPress();
         tracker.cancel();
         return;
       }
       const touch = event.touches[0];
+      longPressFired = false;
+      startLongPress(touch);
       const rect = screenRect();
       cell = TouchScroll.cellFromPoint({
         x: touch.clientX,
@@ -18418,10 +18492,24 @@ class TerminalManager {
     };
     const onTouchMove = (event) => {
       if (event.touches.length !== 1) {
+        cancelLongPress();
         tracker.cancel();
         return;
       }
       const touch = event.touches[0];
+      if (longPressFired) {
+        // The finger that opened Select text: nothing of it scrolls.
+        if (event.cancelable) event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      if (
+        longPress &&
+        Math.hypot(touch.clientX - longPress.x, touch.clientY - longPress.y) >
+          LONG_PRESS_SLOP_PX
+      ) {
+        cancelLongPress();
+      }
       const { phase, linesDelta } = tracker.move({
         x: touch.clientX,
         y: touch.clientY,
@@ -18429,6 +18517,7 @@ class TerminalManager {
       });
       // Pending (maybe a tap) and sideways swipes are left alone.
       if (phase !== "vertical") return;
+      cancelLongPress();
       lockedVertical = true;
       // No native pan, no pull-to-refresh, no xterm local touch scroll.
       if (event.cancelable) event.preventDefault();
@@ -18437,6 +18526,17 @@ class TerminalManager {
     };
     const onTouchEnd = (event) => {
       if (event.touches.length > 0) return;
+      cancelLongPress();
+      if (longPressFired) {
+        // No compat mouse events or click: the sheet now lies under the
+        // finger, and the release must not press anything in it.
+        longPressFired = false;
+        lockedVertical = false;
+        if (event.cancelable) event.preventDefault();
+        event.stopPropagation();
+        tracker.cancel();
+        return;
+      }
       if (lockedVertical && event.cancelable) {
         // A drag is not a tap: no compat mousedown, so xterm does not focus
         // its textarea and the keyboard stays closed.
@@ -18447,6 +18547,8 @@ class TerminalManager {
       if (momentum) pump.startMomentum();
     };
     const onTouchCancel = () => {
+      cancelLongPress();
+      longPressFired = false;
       lockedVertical = false;
       tracker.cancel();
     };
@@ -18468,6 +18570,7 @@ class TerminalManager {
       capture: true,
       passive: true,
     });
+    element.addEventListener("contextmenu", onContextMenu);
 
     return {
       render: (state) => {
@@ -18480,6 +18583,8 @@ class TerminalManager {
       halt,
       cleanup: () => {
         halt();
+        cancelLongPress();
+        element.removeEventListener("contextmenu", onContextMenu);
         element.removeEventListener("touchstart", onTouchStart, true);
         element.removeEventListener("touchmove", onTouchMove, true);
         element.removeEventListener("touchend", onTouchEnd, true);
@@ -21084,6 +21189,93 @@ class TerminalManager {
     window.SheetMotion?.sheetEnter(this.composeSheet.root, {
       wasHidden: composeWasHidden,
     });
+  }
+
+  // --- Select text (web/select-text-sheet.js) -------------------------------
+  // A still snapshot of the active terminal's text in a sheet, where a phone's
+  // own selection handles and Copy menu work (the terminal is drawn on a
+  // canvas they cannot reach). From the tools sheet, the palette, or a long
+  // press on the terminal on touch layouts.
+  openSelectTextSheet({ terminalId = null } = {}) {
+    const helpers = window.SelectTextSheet;
+    const snapshots = window.TerminalTextSnapshot;
+    // The long-pressed terminal, else the active one.
+    const targetId =
+      terminalId && this.terminals.has(terminalId) ? terminalId : this.activeId;
+    const target = this.terminals.get(targetId);
+    if (!helpers?.SelectTextSheet || !snapshots || !target?.terminal) {
+      if (!target) {
+        this.notify({
+          key: "select-text",
+          kind: "warning",
+          title: "No terminal to select from",
+          body: "Open a terminal first.",
+        });
+      }
+      return;
+    }
+    // Close the tools sheet first, so the focus it gives back is the one
+    // this sheet returns to.
+    this.closeToolsSheet?.();
+    if (!this.selectTextSheet) {
+      this.selectTextSheet = new helpers.SelectTextSheet({
+        document,
+        // The terminal of the moment the sheet opened (selectTextTargetId),
+        // even if another one becomes active underneath.
+        takeSnapshot: (includeEarlier) => {
+          const t = this.terminals.get(this.selectTextTargetId);
+          return snapshots.captureTerminalText(t?.terminal, {
+            earlierRows: includeEarlier ? helpers.SELECT_TEXT_EARLIER_ROWS : 0,
+          });
+        },
+        writeClipboard: async (text) => {
+          await navigator.clipboard.writeText(text);
+          // Copies made here join the Clipboard panel's list like any other.
+          this.clipboardManager?.addToHistory?.(text);
+        },
+        notify: (notice) => this.notify(notice),
+        onClose: ({ restoreFocus, previousFocus }) => {
+          const root = this.selectTextSheet?.root;
+          window.SheetMotion?.sheetLeave(root, {
+            panel: root?.querySelector(".select-text-sheet-panel"),
+            wasOpen: true,
+          });
+          if (!restoreFocus) return;
+          // On touch, focusing xterm's input would pop the keyboard up.
+          const isTerminalInput = Boolean(
+            previousFocus?.classList?.contains("xterm-helper-textarea"),
+          );
+          if (
+            previousFocus?.isConnected &&
+            !previousFocus.closest?.("[inert], .hidden") &&
+            !(isTerminalInput && this.isTouchLayout())
+          ) {
+            previousFocus.focus({ preventScroll: true });
+          } else if (!this.isTouchLayout() && this.activeId) {
+            this.focusTerminal(this.activeId);
+          }
+        },
+      });
+    }
+    this.selectTextTargetId = targetId;
+    const wasHidden = !this.selectTextSheet.isOpen;
+    this.selectTextSheet.open({
+      targetLabel: this.sessionDisplayName(target),
+      // Under tmux the page's xterm holds only the screen (measured: buffer
+      // length = rows), so "Include earlier output" could never add a row;
+      // the sheet says to scroll back first instead.
+      earlierAvailable: target.backendMode !== "tmux",
+    });
+    window.SheetMotion?.sheetEnter(this.selectTextSheet.root, { wasHidden });
+  }
+
+  // A sheet already covers the terminal: a long press must not open another.
+  isAnySheetOpen() {
+    return Boolean(
+      document.querySelector(
+        ".tools-sheet:not(.hidden), .compose-sheet:not(.hidden), .settings-sheet:not(.hidden)",
+      ),
+    );
   }
 
   // Paste through xterm (bracketed-paste markers when the program asked for

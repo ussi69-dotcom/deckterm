@@ -1921,8 +1921,9 @@ export function redactDoctorPaths(
 //      installed whenever it is on) or company sign-in when it is required
 //      (DECKTERM_OIDC_REQUIRED set and not "0");
 //   1  DeckTerm trusts what the Cloudflare edge in front of it says
-//      (DECKTERM_PUBLISH_MODE=cloudflare-tunnel: the e-mail header, else one
-//      default person; foundation-actors.ts isEdgeProtectedTunnelMode). Round
+//      (DECKTERM_PUBLISH_MODE=cloudflare-tunnel: the e-mail header,
+//      unverified; a request without one is refused;
+//      foundation-actors.ts isEdgeProtectedTunnelMode). Round
 //      4 (ruling 6): tunnel mode ranks 1 even with CF_ACCESS_REQUIRED=1,
 //      because it skips per-person grants and opens Setup to everyone who is
 //      signed in (signInCheckRank below);

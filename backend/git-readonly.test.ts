@@ -9,6 +9,7 @@ import {
   gitTopReldir,
   hardenGitInvocation,
   isReadOnlyGitInvocation,
+  gitPathInSubmoduleMessage,
 } from "./git-readonly";
 
 describe("hardenGitInvocation", () => {
@@ -25,7 +26,7 @@ describe("hardenGitInvocation", () => {
       "-b",
     ]);
     expect(out.env).toEqual({ GIT_OPTIONAL_LOCKS: "0" });
-    for (const sub of ["log", "ls-files", "diff-tree", "rev-parse"]) {
+    for (const sub of ["log", "ls-files", "diff-tree", "rev-parse", "check-ignore"]) {
       expect(isReadOnlyGitInvocation([sub])).toBe(true);
     }
   });
@@ -783,5 +784,33 @@ describe("decideGitTop needs git's own words with its 128", () => {
       "\tgit config --global --add safe.directory /r/repo/x\n" +
       "fatal: not a git repository (or any of the parent directories): .git\n";
     expect(await decideGitTop(asked, both(stderr))).toEqual(CANNOT_TELL);
+  });
+});
+
+describe("git's statement that a path lies inside a submodule", () => {
+  // git 2.43, LC_ALL=C: git check-ignore -q -- <path> with a submodule above
+  // the path (exit 128).
+  const line = "fatal: Pathspec '/home/svc/dots/.deckterm' is in submodule 'dots'";
+
+  test("git's own line is read, also after warnings and hints", () => {
+    expect(gitPathInSubmoduleMessage(line + "\n")).toBe(true);
+    expect(
+      gitPathInSubmoduleMessage("warning: something\nhint: more\n" + line + "\n"),
+    ).toBe(true);
+  });
+
+  test("another fatal error, the words inside another line, or no text is not that statement", () => {
+    for (const stderr of [
+      "fatal: bad config line 9 in file .git/config\n",
+      "fatal: index file corrupt\n",
+      "fatal: cannot open 'x is in submodule 'y''\n",
+      "fatal: not a git repository (or any of the parent directories): .git\n",
+      "fatal: bad config\n" + line + "\n",
+      "",
+      undefined,
+      128,
+    ]) {
+      expect(gitPathInSubmoduleMessage(stderr)).toBe(false);
+    }
   });
 });

@@ -18,6 +18,7 @@ const keys = [
   "DECKTERM_VAPID_PUBLIC_KEY",
   "DECKTERM_VAPID_PRIVATE_KEY",
   "DECKTERM_VAPID_SUBJECT",
+  "DECKTERM_PUSH_EXTRA_HOSTS",
 ] as const;
 const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
 let stateDir = "";
@@ -47,6 +48,9 @@ test("push API stores only the canonical caller subscription and never echoes se
     "base64url",
   );
   process.env.DECKTERM_VAPID_SUBJECT = "mailto:deckterm@example.test";
+  // The tests' endpoints are on a host of their own, listed as an
+  // administrator lists one.
+  process.env.DECKTERM_PUSH_EXTRA_HOSTS = "push.example.test";
 
   const seeded = await initializeFoundationState({
     stateDir,
@@ -110,6 +114,41 @@ test("push API stores only the canonical caller subscription and never echoes se
     .get() as { data_json: string };
   expect(audit.data_json).toBe("{}");
   expect(audit.data_json).not.toContain(subscription.endpoint);
+
+  // An endpoint on a host that is no push service is refused before anything
+  // is stored: the server would later send its requests to that address.
+  const refused = await app.fetch(
+    new Request("http://localhost/api/notifications/push", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        subscription: {
+          ...subscription,
+          endpoint: "https://169.254.169.254/latest/meta-data?device-secret",
+        },
+      }),
+    }),
+  );
+  expect(refused.status).toBe(400);
+  const refusedBody = (await refused.json()) as {
+    error: string;
+    reason: string;
+    host: string;
+  };
+  expect(refusedBody.reason).toBe("endpoint_host_not_allowed");
+  expect(refusedBody.host).toBe("169.254.169.254");
+  expect(refusedBody.error).toContain("DECKTERM_PUSH_EXTRA_HOSTS");
+  expect(listPushSubscriptionsForUser(check.db, "anonymous")).toHaveLength(1);
+  const denied = check.db
+    .query(
+      `SELECT decision, data_json FROM audit_events
+       WHERE action = 'push.subscribe' AND reason = 'endpoint_host_not_allowed'`,
+    )
+    .all() as Array<{ decision: string; data_json: string }>;
+  // The host only: the rest of the address may be a device's secret.
+  expect(denied).toEqual([
+    { decision: "deny", data_json: '{"host":"169.254.169.254"}' },
+  ]);
 
   // An actor without push rights gets a quiet "not available" probe (no 403
   // in every page load's console), while writes stay strictly denied.

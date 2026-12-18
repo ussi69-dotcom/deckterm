@@ -59,7 +59,9 @@ In scope (defended):
 | A member escalating through admin surfaces (rewriting the settings file in Setup, user management, grants) | Role-gated routes (`owner` / `admin`), deny-by-default capability checks, audited. Setup's changes (`POST /api/onboarding/apply` and `/remediate`) pass only `requireOnboardingAdmin` in `backend/server.ts`, whose decision is `decideSetupAccess` (`backend/services/setup-access.ts`: anyone under the legacy bypass or in edge-tunnel mode, otherwise an enabled owner or administrator after bootstrap). The gate finds the caller's person the way every other gate does (the resolved person, `resolveCanonicalOwnerId`, so a person added after the first owner counts with their own role), and an identity conflict is refused. `GET /api/foundation/status` answers the same decision as `auth.maySetup`; the page's "Open Setup" button follows it as a courtesy, not as this protection. |
 | Unauthenticated access | Actor resolution fails closed with 401; the bootstrap gate (no owner yet) refuses every capability until the owner is made with the setup token. |
 | A disabled or revoked user continuing to act | Disabled wins over grants; disabling a person ends their sign-ins, terminals and connections, and under isolation stops their tmux server (§9.3). |
-| Forged identity headers | `cloudflare-access` mode verifies the Access token server-side (issuer, audience, signature); company sign-in uses the authorization code flow with PKCE and a nonce and keeps sessions server-side. Header-trusting `cloudflare-tunnel` mode is for one person behind the tunnel only and **refuses to start on an address that is not loopback** outside development unless `DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS=1` is set. |
+| Forged identity headers | `cloudflare-access` mode verifies the Access token server-side (issuer, audience, signature); company sign-in uses the authorization code flow with PKCE and a nonce and keeps sessions server-side. Header-trusting `cloudflare-tunnel` mode is for one person behind the tunnel only and **refuses to start on an address that is not loopback** outside development unless `DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS=1` is set. A loopback address does not keep out the server's own accounts and programs: each of them can reach the port and write the header itself. A request with no header is refused before any route or file (401; only reading `/api/health` stays open), which stops a browser or a scanner at a tunnel that has no Access application in front of it. It checks that a person is named, not that the name is true: a caller who writes the header is let in, also from outside where no Access application stands in front (DeckTerm cannot tell a header the edge added from one the visitor wrote). The mode therefore fits only a machine where nobody else has an account, behind a Cloudflare Access application (§5, §8). |
+| A signed-in person making the server call an address inside its own network | A push subscription carries the address the server later sends its notification requests to. It is accepted only over https on the default port, with no user name or password, on a browser's push service or a host the administrator listed in `DECKTERM_PUSH_EXTRA_HOSTS` (`backend/services/push-endpoint-hosts.ts`). The check runs when the subscription is stored and again before every send, and what is sent is the address as the check read it. A refused subscription is an audit deny row with its host. |
+| The Files and search panels handing out DeckTerm's own state folder (the database, the setup token file, backups, transcripts) with one request | Without isolation the file routes (read, download, write, rename, delete, tree, search, replace) refuse every path in the state folder, also when it lies inside an allowed root, which is the usual layout, and no git call starts in it. The git routes refuse a repository whose work tree holds the state folder, unless the repository ignores the folder and tracks nothing in it (reason `git_state_folder`). Task worktrees in it stay reachable, and an allowed root that is the state folder or a folder in it opens what it names (`backend/services/state-folder-guard.ts`). Under isolation the routes run as the person's own Unix account, which cannot enter the service account's folder. Without isolation this is a hurdle, not a boundary: a shell reads the folder, and a repository's own configuration decides what git reads and runs (§5, §8). |
 | A user tampering with their own session recording | Recordings captured server-side into a store the recorded user cannot write (planned). |
 | Tampering with the audit trail through database write access | Hash-chained audit rows anchored outside the database (planned). |
 | One user exhausting shared file-transfer resources | Terminal caps and rates apply separately. Uploads and downloads share a bounded two-per-actor, eight-global transfer budget; oversized or slow uploads are rejected before multipart parsing (§5.1). |
@@ -151,7 +153,7 @@ list, and the server refuses a list write made on a list that changed since it w
 | -------------------------------------------------------- | ------------------------------------------------- | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | `cloudflare-access`                                      | CF Access JWT verified by the app                 | **Yes**, with isolation or a declared trusted team | Required (or company sign-in) for isolation mode.                                                                                                   |
 | `oidc` (company sign-in, `DECKTERM_OIDC_REQUIRED=1`)     | Entra ID token verified by the app; server-side session | **Yes**, with isolation or a declared trusted team | Implemented. Microsoft Entra ID is the only provider in version 1. Honest limit: with isolation off every shell runs as the service account, so it can read the sign-in key file and rewrite the user database (session handles are stored hashed and cannot be replayed); only per-user isolation protects them. Setup: `docs/install-dedicated-server.md` section 8. |
-| `cloudflare-tunnel`                                      | Forwarded email header, **unverified by the app** | **No — trusted-proxy single-tenant only** | Safe only when the app binds loopback and is reachable solely through the tunnel. Isolation mode treats these actors as unmapped (deny). |
+| `cloudflare-tunnel`                                      | Forwarded email header, **unverified by the app** | **No — trusted-proxy single-tenant only** | Safe only when the app binds loopback and is reachable solely through the tunnel. Every account and program on the same server can reach a loopback port and send the header itself. A request with no header is refused with 401 (until 18 December 2026 it was one default person, `tunnel`); a header the caller wrote is not told apart from one the edge added. So the tunnel's host name needs a Cloudflare Access application whose policy signs people in; a Bypass policy or a service token sends no e-mail. Isolation mode treats these actors as unmapped (deny). |
 | development (`DECKTERM_RUNTIME_ENV=development`, CI, tests) | None (`anonymous`)                         | No                                        | Development and CI only; the `DECKTERM_LEGACY_NO_BOOTSTRAP=1` bypass works only there.                                                   |
 
 **A second person needs isolation or a declared trusted team.** With `DECKTERM_OS_ISOLATION`
@@ -211,8 +213,11 @@ installed production service or of its reverse proxy configuration.
   clipboard writer, the content type) before any byte of the body is read, so a refused upload
   is answered at once and holds neither memory nor its transfer slot; a declared length over
   the limit is refused even before those checks. The same checks run again once the body has
-  arrived, right before anything is written, and the write uses that second answer, so a grant
-  taken away, a person disabled or a folder replaced while a slow body arrives is noticed. The 35
+  arrived and the form is parsed and checked, right before the change is recorded and written,
+  and the write uses that second answer, so a grant taken away, a person disabled or a folder
+  replaced while a slow body arrives is noticed. Without per-user isolation the few steps
+  between that answer and the write remain a window in which a folder replaced by a link is
+  written through; only isolation closes it. The 35
   seconds are set before the route's checks (they can be slow under per-user isolation), which
   is harmless because a refusal is answered as soon as they are done; DeckTerm's own 408 still
   ends a silent body after 30 seconds, and the 35 seconds are only Bun's limit behind it. Every other request keeps Bun's 10
@@ -320,7 +325,7 @@ tell).
 | People and access | `users.list`, `users.create`, `users.update`, `users.review`, `grants.list`, `grants.create`, `grants.revoke`, `grants.review`, `sessions.list`, `os_mapping.list`, `os_mapping.create`, `os_mapping.suspend`, `os_mapping.reactivate`, `os_mapping.delete`, `root.provision`, `root.provision_skipped`, `root.revoke` | Both. |
 | Sign-in and the owner | `auth.signin`, `auth.signin.suppressed`, `auth.signout`, `auth.sessions.revoke`, `bootstrap.admin.create`, `bootstrap.admin.create.suppressed` | Both. Refusals held back in a burst are counted in one `.suppressed` row. |
 | Setup and the server | `onboarding.apply`, `onboarding.remediate`, `team.trusted_declared`, `policy.admin_see_and_end`, `multiuser.gate`, `broker.version`, `retention.prune` | As each happens. |
-| Tasks and push | `task.create`, `task.start`, `task.judge`, `task.run-checks`, `task.message`, `task.delete`, `push.subscribe`, `push.unsubscribe` | A task's refusals; a task that starts an agent records its terminal as `terminal.create`. `task.run-checks`, `task.message` and `push.subscribe` both; `push.unsubscribe` allow. |
+| Tasks and push | `task.create`, `task.start`, `task.judge`, `task.run-checks`, `task.message`, `task.delete`, `push.subscribe`, `push.unsubscribe` | A task's refusals; a task that starts an agent records its terminal as `terminal.create`. `task.run-checks`, `task.message` and `push.subscribe` both (a subscription on a host that is no push service is a deny row with the host); `push.unsubscribe` allow. |
 | The trail itself | `audit.read` (refusals only), `audit.export` | Refusals, and one allow row per export. |
 
 Not recorded: a person's own display settings (`PUT /api/settings`), a task's status change
@@ -361,7 +366,18 @@ in it.
   grants and audit rows. Detection through a hash chain kept outside the database is designed
   (§7.3), not built; until then nothing detects it.
 - `cloudflare-tunnel` mode's header trust is a documented single-person convenience; the doctor
-  warns when its loopback precondition is violated.
+  warns when its loopback precondition is violated. It does not hold against another account or
+  program on the same server, which can write the header itself. A request with no header is
+  refused (401), which stops a visitor who sends none and nobody who writes one
+  (`docs/plans/2026-12-17-security-scan-findings.md`).
+- Without per-user isolation everyone DeckTerm serves can read its state folder (the database,
+  the setup token file, backups, transcripts) and its settings file and key files, wherever the
+  administrator put them. The file and search routes refuse the state folder (§3), which stops
+  one request from fetching the database, and the git routes refuse a repository whose work
+  tree holds it unless the repository ignores it. A terminal reads the folder with one command.
+  A person with Files can write a repository's configuration, and that configuration decides
+  what git reads and runs, so a repository set up on purpose still gets at it. The settings
+  file and the key files are not covered by that rule. Only isolation keeps people out.
 - Recordings and transcripts must be treated as sensitive, with their own retention.
 
 ### 8.1 Files, git and execution under isolation

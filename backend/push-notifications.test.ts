@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createECDH, randomBytes } from "node:crypto";
+import * as webPush from "web-push";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -16,6 +18,7 @@ import {
   validatePushSubscriptionInput,
   type WebPushConfig,
 } from "./services/push-notifications";
+import { checkPushEndpoint } from "./services/push-endpoint-hosts";
 
 const tempDirs: string[] = [];
 
@@ -28,6 +31,10 @@ afterEach(async () => {
 function base64urlBytes(length: number, fill: number): string {
   return Buffer.alloc(length, fill).toString("base64url");
 }
+
+// The tests' endpoints are on a host of their own, listed the way an
+// administrator lists one in DECKTERM_PUSH_EXTRA_HOSTS.
+const TEST_PUSH_HOSTS = ["push.example.test"];
 
 function validSubscription(endpoint = "https://push.example.test/device-a") {
   return {
@@ -157,19 +164,160 @@ describe("push validation and delivery", () => {
   });
 
   test("subscription validation enforces HTTPS and browser key sizes", () => {
-    expect(validatePushSubscriptionInput(validSubscription()).ok).toBe(true);
     expect(
-      validatePushSubscriptionInput({
-        ...validSubscription(),
-        endpoint: "http://push.example.test/device-a",
-      }),
+      validatePushSubscriptionInput(validSubscription(), TEST_PUSH_HOSTS).ok,
+    ).toBe(true);
+    expect(
+      validatePushSubscriptionInput(
+        {
+          ...validSubscription(),
+          endpoint: "http://push.example.test/device-a",
+        },
+        TEST_PUSH_HOSTS,
+      ),
     ).toEqual({ ok: false, reason: "invalid_endpoint" });
     expect(
-      validatePushSubscriptionInput({
-        ...validSubscription(),
-        keys: { p256dh: "short", auth: "short" },
-      }),
+      validatePushSubscriptionInput(
+        {
+          ...validSubscription(),
+          keys: { p256dh: "short", auth: "short" },
+        },
+        TEST_PUSH_HOSTS,
+      ),
     ).toEqual({ ok: false, reason: "invalid_keys" });
+  });
+
+  test("a subscription is accepted only on a push service's host", () => {
+    // Without the administrator's extra host the tests' own host is refused.
+    expect(validatePushSubscriptionInput(validSubscription())).toEqual({
+      ok: false,
+      reason: "endpoint_host_not_allowed",
+      host: "push.example.test",
+    });
+    expect(
+      validatePushSubscriptionInput(
+        validSubscription("https://intranet.example.test/admin?x=1"),
+        TEST_PUSH_HOSTS,
+      ),
+    ).toEqual({
+      ok: false,
+      reason: "endpoint_host_not_allowed",
+      host: "intranet.example.test",
+    });
+    expect(
+      validatePushSubscriptionInput(
+        validSubscription("https://fcm.googleapis.com/fcm/send/abc"),
+      ).ok,
+    ).toBe(true);
+  });
+
+  test("the push library itself builds its request for the checked host", () => {
+    // No request is sent: generateRequestDetails only builds one. The
+    // address it will call and the audience it signs for must both be the
+    // host the check read, also for a stored text the two parsers could
+    // read differently.
+    const vapid = webPush.generateVAPIDKeys();
+    const browser = createECDH("prime256v1");
+    browser.generateKeys();
+    const keys = {
+      p256dh: browser.getPublicKey().toString("base64url"),
+      auth: randomBytes(16).toString("base64url"),
+    };
+    for (const [stored, host] of [
+      ["https://fcm.googleapis.com/fcm/send/abc", "fcm.googleapis.com"],
+      ["https://FCM.googleapis.com\\fcm/send/abc", "fcm.googleapis.com"],
+      [
+        "https://updates.push.services.mozilla.com/wpush/v2/abc?x=@intranet.example.test",
+        "updates.push.services.mozilla.com",
+      ],
+      ["https://web.push.apple.com/abc#@intranet.example.test", "web.push.apple.com"],
+    ] as const) {
+      const check = checkPushEndpoint(stored);
+      expect(check.ok).toBe(true);
+      if (!check.ok) continue;
+      const details = webPush.generateRequestDetails(
+        { endpoint: check.href, keys },
+        "{}",
+        {
+          TTL: 300,
+          vapidDetails: {
+            subject: "mailto:deckterm@example.test",
+            publicKey: vapid.publicKey,
+            privateKey: vapid.privateKey,
+          },
+        },
+      );
+      expect(new URL(details.endpoint).host).toBe(host);
+      const token = /vapid t=([^,\s]+)/.exec(
+        String((details.headers as Record<string, unknown>).Authorization),
+      )?.[1];
+      expect(token).toBeTruthy();
+      const claims = JSON.parse(
+        Buffer.from(String(token).split(".")[1]!, "base64url").toString("utf8"),
+      ) as { aud: string };
+      expect(claims.aud).toBe(`https://${host}`);
+    }
+  });
+
+  test("a stored row on another host is never sent to, and what is sent is the checked address", async () => {
+    const state = await createState();
+    // Rows as an older server could have stored them: any https address.
+    for (const endpoint of [
+      "https://push.example.test/ok",
+      "https://intranet.example.test/admin",
+      "https://PUSH.example.test/upper",
+    ]) {
+      const subscription = validSubscription(endpoint);
+      upsertPushSubscription(state.db, {
+        userId: "user-a",
+        endpoint: subscription.endpoint,
+        p256dh: subscription.keys.p256dh,
+        auth: subscription.keys.auth,
+      });
+    }
+    const sentTo: string[] = [];
+    const result = await dispatchCompletionPush({
+      db: state.db,
+      config: validConfig(),
+      extraHosts: TEST_PUSH_HOSTS,
+      userId: "user-a",
+      terminalId: "terminal-id",
+      kind: "agent",
+      send: (async (subscription) => {
+        sentTo.push(subscription.endpoint);
+        return { statusCode: 201, headers: {}, body: "" };
+      }) as typeof import("web-push").sendNotification,
+    });
+    expect(sentTo.sort()).toEqual([
+      "https://push.example.test/ok",
+      "https://push.example.test/upper",
+    ]);
+    expect(result).toEqual({
+      configured: true,
+      attempted: 3,
+      delivered: 2,
+      staleRemoved: 0,
+      failed: 1,
+    });
+    // The refused row stays: a host put back on the list works again.
+    expect(listPushSubscriptionsForUser(state.db, "user-a")).toHaveLength(3);
+
+    // With no extra host, nothing of these rows is sent.
+    const none: string[] = [];
+    const strict = await dispatchCompletionPush({
+      db: state.db,
+      config: validConfig(),
+      extraHosts: [],
+      userId: "user-a",
+      terminalId: "terminal-id",
+      kind: "agent",
+      send: (async (subscription) => {
+        none.push(subscription.endpoint);
+        return { statusCode: 201, headers: {}, body: "" };
+      }) as typeof import("web-push").sendNotification,
+    });
+    expect(none).toEqual([]);
+    expect(strict.failed).toBe(3);
   });
 
   test("delivery is generic, removes 410 rows, and retains transient failures", async () => {
@@ -189,6 +337,7 @@ describe("push validation and delivery", () => {
     const result = await dispatchCompletionPush({
       db: state.db,
       config: validConfig(),
+      extraHosts: TEST_PUSH_HOSTS,
       userId: "user-a",
       terminalId: "secret-terminal-id",
       kind: "agent",
@@ -238,6 +387,7 @@ describe("push validation and delivery", () => {
     const result = await dispatchCompletionPush({
       db: state.db,
       config: validConfig(),
+      extraHosts: TEST_PUSH_HOSTS,
       userId: "user-a",
       terminalId: "secret-terminal-id",
       kind: "input",
@@ -266,6 +416,7 @@ describe("push validation and delivery", () => {
       await dispatchCompletionPush({
         db: state.db,
         config: validConfig(),
+        extraHosts: TEST_PUSH_HOSTS,
         userId: "user-a",
         terminalId,
         kind,
@@ -314,6 +465,7 @@ describe("operator blocked push", () => {
     const result = await dispatchOperatorBlockedPush({
       db: state.db,
       config: validConfig(),
+      extraHosts: TEST_PUSH_HOSTS,
       userId: "user-a",
       operatorName: "myclaude-operator",
       url: "/",

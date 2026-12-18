@@ -53,6 +53,8 @@ Both units are user units of the account that runs DeckTerm, with
 
 **Plain-language guide:** the open web page can play a tone, but background Web Push is delivered by the operating system even when the page sleeps or closes. The server signs those messages with one long-lived VAPID key pair. Every phone or computer still needs to be enabled separately in **Settings → Notifications**.
 
+The server sends push messages only to the browsers' own push services: Google's for Chrome and the browsers built on it, Mozilla's for Firefox, Apple's for Safari and Microsoft's for Edge. A browser with another push service is told "This browser's push service is not one this server sends to" when notifications are turned on; an administrator can then add that service's host to `DECKTERM_PUSH_EXTRA_HOSTS` (`docs/configuration.md`).
+
 Generate the key pair once:
 
 ```bash

@@ -6963,6 +6963,100 @@ body.chrome-mobile .compose-sheet-btn {
 body.chrome-mobile .compose-sheet-history-item {
   min-height: 44px;
 }
+/* Select text (web/select-text-sheet.js): a still snapshot of the terminal as
+   plain text the phone can select natively. The root and panel also carry the
+   compose sheet's classes (scrim, bottom alignment, slide), so only the size,
+   the fixed header and footer and the scrolling text block are set here.
+   Desktop: a 640 px card 75dvh tall; phones: 8 px side margins, 90dvh. */
+.select-text-sheet-panel {
+  height: 75dvh;
+  overflow: hidden;
+}
+
+body.chrome-mobile .select-text-sheet-panel {
+  width: calc(100% - 16px);
+  height: 90dvh;
+  max-height: calc(100% - 12px - env(safe-area-inset-bottom, 0px));
+  margin-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: var(--space-4);
+  border-width: 1px;
+  border-radius: var(--radius-lg);
+}
+
+.select-text-sheet-switch {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 44px;
+  color: var(--text-primary);
+  font-size: var(--type-small-size);
+  cursor: pointer;
+}
+
+.select-text-sheet-switch[hidden] {
+  display: none;
+}
+
+/* The switch is the settings sheet's .settings-toggle (track and knob drawn
+   with theme tokens, a 44 px tap area on touch); nothing of its own here. */
+
+.select-text-sheet-note {
+  flex: 0 0 auto;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--type-caption-size);
+}
+
+.select-text-sheet-text {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--space-3);
+  box-sizing: border-box;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-hover);
+  border-radius: var(--radius-sm);
+  /* The point of the sheet: the system's own selection and Copy menu. */
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+
+.select-text-sheet-text:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.select-text-sheet-body {
+  /* 48 px below the last line, so a selection can be dragged clear of the
+     footer. Visual wrapping adds no characters to a copy. */
+  padding-bottom: var(--space-12);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--type-body-size);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.select-text-sheet-text.is-empty .select-text-sheet-body {
+  display: none;
+}
+
+.select-text-sheet-footer {
+  flex: 0 0 auto;
+  justify-content: space-between;
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-hover);
+}
+
+.select-text-sheet-footer .compose-sheet-btn {
+  min-height: 44px;
+}
+
 /* Photos (web/compose-sheet.js): an icon button beside the actions, then the
    chosen pictures as small thumbnails above them. */
 .compose-sheet-photo {

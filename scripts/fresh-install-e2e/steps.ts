@@ -20,6 +20,12 @@ export const ACCOUNT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/
 export const TEST_ONLY_FOLDER = ".deckterm-e2e-test-only";
 /** The drop-in that carries the test-only preload. */
 export const TEST_ONLY_DROP_IN = "deckterm.service.d/90-e2e-test-only.conf";
+/** Seconds one attempt of the documented Bun command may take (installBunWithOneRetry). */
+export const BUN_ATTEMPT_SECONDS = 55;
+/** What timeout(1) waits after its TERM before it sends KILL. */
+const BUN_KILL_AFTER_SECONDS = 5;
+/** The step limit of 02, S02, R02 and G02: two attempts and the version check. */
+export const BUN_STEP_LIMIT_SECONDS = 2 * (BUN_ATTEMPT_SECONDS + BUN_KILL_AFTER_SECONDS) + 10;
 
 // ── The steps, in the plan's order, with their time budgets ─────────────
 
@@ -43,7 +49,7 @@ export const PREFLIGHT: Phase = {
 
 export const PHASES: Phase[] = [
   { id: "01", title: "the service account is created", expectedSeconds: 2, limitSeconds: 20 },
-  { id: "02", title: "Bun is installed with the documented command and the version of .bun-version", expectedSeconds: 10, limitSeconds: 60 },
+  { id: "02", title: "Bun is installed with the documented command and the version of .bun-version", expectedSeconds: 10, limitSeconds: BUN_STEP_LIMIT_SECONDS },
   { id: "03", title: "the commit is unpacked from git archive into the account's home", expectedSeconds: 3, limitSeconds: 20 },
   { id: "04", title: "install.sh stops before changing anything and prints the root step", expectedSeconds: 5, limitSeconds: 45 },
   { id: "05", title: "the printed root step runs as root, from a root-only copy", expectedSeconds: 40, limitSeconds: 150 },
@@ -141,6 +147,62 @@ export function documentedBunCommand(bunVersionFile: string): string {
   const version = bunVersionFile.trim();
   if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version)) throw new Error(".bun-version does not hold one version number");
   return 'curl -fsSL https://bun.com/install | bash -s "bun-v' + version + '"';
+}
+
+// The documented Bun command downloads Bun from the internet, and a download
+// that hangs once (CI job fresh-install-restore, step R02, 16 Dec 2026: the
+// test ran out of its 60 seconds and a re-run passed) is not what these
+// tests prove. So steps 02, S02, R02 and G02 give it a second attempt. Each
+// attempt runs under timeout(1), which stops the whole process group (the
+// pipe's curl and bash too), so nothing of the first attempt is still writing
+// when the second starts. A half-made ~/.bun needs no clean-up: the installer
+// makes its folder with mkdir -p, downloads with curl --output (which
+// overwrites), unpacks with unzip -o and moves the program over the old one.
+
+/** One attempt: the documented command, unchanged, under timeout(1). */
+export function bunAttemptArgv(command: string): string[] {
+  return ["timeout", "--kill-after=" + BUN_KILL_AFTER_SECONDS, String(BUN_ATTEMPT_SECONDS), "bash", "-c", command];
+}
+
+/** The time the test's own runner allows one attempt: timeout(1) ends it first. */
+export const BUN_ATTEMPT_RUNNER_MS = (BUN_ATTEMPT_SECONDS + BUN_KILL_AFTER_SECONDS + 2) * 1000;
+
+/** Why an attempt failed, in words for the job log. */
+export function bunAttemptFailure(r: { code: number | null; out: string }): string {
+  const last = r.out.trim().split("\n").at(-1)?.trim() ?? "";
+  const why =
+    r.code === 124 || r.code === 137
+      ? "it did not finish within " + BUN_ATTEMPT_SECONDS + " seconds and was stopped"
+      : r.code === 0
+        ? "it exited with 0 but ~/.bun/bin/bun is not there"
+        : "it exited with " + r.code;
+  return why + (last ? '; its last line: "' + last.slice(0, 200) + '"' : "");
+}
+
+/**
+ * Runs the documented Bun command (attempt runs one argv as the account), and
+ * once more when the first attempt fails or times out, saying so in the job
+ * log. landed says whether ~/.bun/bin/bun is there: the command is a pipe, so
+ * when its curl fails fast bash reads an empty script and the pipe exits 0
+ * with nothing installed; such an attempt counts as failed too. Gives back
+ * the last attempt's result.
+ */
+export async function installBunWithOneRetry(
+  command: string,
+  attempt: (argv: string[], timeoutMs: number) => Promise<{ code: number | null; out: string }>,
+  landed: () => Promise<boolean>,
+  say: (line: string) => void,
+): Promise<{ code: number | null; out: string; attempts: number }> {
+  const once = async () => {
+    const r = await attempt(bunAttemptArgv(command), BUN_ATTEMPT_RUNNER_MS);
+    return { ...r, ok: r.code === 0 && (await landed()) };
+  };
+  const first = await once();
+  if (first.ok) return { code: first.code, out: first.out, attempts: 1 };
+  say("the first attempt of the documented Bun command failed (" + bunAttemptFailure(first) + "); trying it once more");
+  const second = await once();
+  if (!second.ok) say("the second attempt failed too (" + bunAttemptFailure(second) + ")");
+  return { code: second.code, out: second.out, attempts: 2 };
 }
 
 /** The installer's options for this test: the guide's command in
@@ -371,7 +433,7 @@ export const SIGNIN_TEST_ONLY_DROP_IN = "deckterm.service.d/90-e2e-signin-test-o
 /** The sign-in pass's own steps (its job runs PREFLIGHT first, from run.sh). */
 export const SIGNIN_PHASES: Phase[] = [
   { id: "S01", title: "the service account is created", expectedSeconds: 2, limitSeconds: 20 },
-  { id: "S02", title: "Bun is installed with the documented command and the version of .bun-version", expectedSeconds: 10, limitSeconds: 60 },
+  { id: "S02", title: "Bun is installed with the documented command and the version of .bun-version", expectedSeconds: 10, limitSeconds: BUN_STEP_LIMIT_SECONDS },
   { id: "S03", title: "the commit is unpacked from git archive into the account's home", expectedSeconds: 3, limitSeconds: 20 },
   { id: "S04", title: "the sign-in key and certificate are made as the account with the guide's openssl command", expectedSeconds: 3, limitSeconds: 30 },
   { id: "S05", title: "install.sh with company sign-in stops before changing anything and prints the root step", expectedSeconds: 5, limitSeconds: 45 },
@@ -518,7 +580,7 @@ export const RESTORE_FOLDER = "deckterm-restore";
 
 export const RESTORE_PHASES: Phase[] = [
   { id: "R01", title: "the service account is created", expectedSeconds: 2, limitSeconds: 20 },
-  { id: "R02", title: "Bun is installed with the documented command and the version of .bun-version", expectedSeconds: 10, limitSeconds: 60 },
+  { id: "R02", title: "Bun is installed with the documented command and the version of .bun-version", expectedSeconds: 10, limitSeconds: BUN_STEP_LIMIT_SECONDS },
   { id: "R03", title: "the commit is unpacked from git archive into the account's home", expectedSeconds: 3, limitSeconds: 20 },
   { id: "R04", title: "the sign-in key and certificate are made with the guide's openssl command, and the stand-in issuer starts", expectedSeconds: 3, limitSeconds: 30 },
   { id: "R05", title: "install.sh prints the root step, the root step runs as root, and the account's own systemd answers", expectedSeconds: 50, limitSeconds: 180 },
@@ -603,7 +665,7 @@ export const GUIDE_TEAM = "fresh-install-guide";
 
 export const GUIDE_PHASES: Phase[] = [
   { id: "G01", title: "the service account is created", expectedSeconds: 2, limitSeconds: 20 },
-  { id: "G02", title: "Bun is installed with the documented command and the version of .bun-version", expectedSeconds: 10, limitSeconds: 60 },
+  { id: "G02", title: "Bun is installed with the documented command and the version of .bun-version", expectedSeconds: 10, limitSeconds: BUN_STEP_LIMIT_SECONDS },
   { id: "G03", title: "the commit is unpacked from git archive into the account's home", expectedSeconds: 3, limitSeconds: 20 },
   { id: "G04", title: "reached through sudo before any login the guide stops before its first question, names the one command that starts the account's own systemd and writes nothing; then that systemd starts as a login starts it, and lingering is still off", expectedSeconds: 8, limitSeconds: 60 },
   { id: "G05", title: "the guide, with way 1's answers piped in, stops at the root step and prints the command to keep and the root step; nothing is written in the home and no unit exists", expectedSeconds: 10, limitSeconds: 60 },

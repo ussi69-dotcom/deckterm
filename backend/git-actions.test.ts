@@ -2134,7 +2134,7 @@ test("a git panel read gets its longer limit after its checks pass", async () =>
   );
   const res = await fetchWithServer(request, server);
   expect(res.status).toBe(200);
-  expect(server.calls).toEqual([[request, 35]]);
+  expect(server.calls).toEqual([[request, 41]]);
 });
 
 test("a refused git read gets no longer limit", async () => {

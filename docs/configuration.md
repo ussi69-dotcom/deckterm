@@ -18,7 +18,7 @@ form; switches take only `1` or `0`. The bounds are in
 |---|---|---|
 | `PORT` | `4174` | HTTP port. The installer picks the first free port from 4173. |
 | `HOST` | `127.0.0.1` | Bind address. Any address that is not loopback needs `TRUSTED_ORIGINS`. |
-| `DECKTERM_STATE_DIR` | `~/.deckterm` of the service account | The state folder: database, setup token file, `runtime.json`, tmux sockets and transcripts, backups, task workspaces. |
+| `DECKTERM_STATE_DIR` | `~/.deckterm` of the service account | The state folder: database, setup token file, `runtime.json`, tmux sockets and transcripts, backups, task workspaces. The Files and search panels do not open it. Where it lies inside a git repository (a home folder kept in git), the Git panel works in that repository only while the repository ignores the folder (a line such as `/.deckterm/` in its `.gitignore`) and keeps none of its files. |
 | `ALLOWED_FILE_ROOTS` | the service account's home folder | Folders, separated by commas, that the Files, Git and search panels may use. |
 | `DECKTERM_ALLOW_ROOT_FILESYSTEM` | unset | `1` allows `/` itself in `ALLOWED_FILE_ROOTS`; otherwise it is refused. |
 | `TMUX_BACKEND` | unset (off) | `1` keeps every terminal in tmux, so sessions survive reconnects and restarts. The installer sets `1`. |
@@ -52,7 +52,7 @@ form; switches take only `1` or `0`. The bounds are in
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `DECKTERM_PUBLISH_MODE` | empty, the same as `local` | How DeckTerm is reached: `local`, `cloudflare-access` (DeckTerm checks the Cloudflare Access token; `cloudflare` is its older name), `cloudflare-tunnel` (trusts the tunnel's e-mail header; one person only, loopback bind), `nginx` or `direct`. Any other value refuses to start. Outside development a server also needs a sign-in source, or it refuses to start: `CF_ACCESS_REQUIRED=1` with team and audience (any mode), `cloudflare-tunnel`, or `DECKTERM_OIDC_REQUIRED=1`; `local`, `nginx` and `direct` alone sign nobody in. The installer writes `cloudflare-access` (or, for one person, `cloudflare-tunnel`). Start-up lists every configuration problem at once. |
+| `DECKTERM_PUBLISH_MODE` | empty, the same as `local` | How DeckTerm is reached: `local`, `cloudflare-access` (DeckTerm checks the Cloudflare Access token; `cloudflare` is its older name), `cloudflare-tunnel` (trusts the tunnel's e-mail header without verifying it and answers 401 to a request without one; for one person only, on a server where nobody else has an account, behind a Cloudflare Access application, loopback bind), `nginx` or `direct`. Any other value refuses to start. Outside development a server also needs a sign-in source, or it refuses to start: `CF_ACCESS_REQUIRED=1` with team and audience (any mode), `cloudflare-tunnel`, or `DECKTERM_OIDC_REQUIRED=1`; `local`, `nginx` and `direct` alone sign nobody in. The installer writes `cloudflare-access` (or, for one person, `cloudflare-tunnel`). Start-up lists every configuration problem at once. |
 | `CF_ACCESS_REQUIRED` | unset (off) | `1`: every request needs a valid Cloudflare Access token. |
 | `CF_ACCESS_TEAM_NAME`, `CF_ACCESS_AUD` | empty | The Zero Trust team name and the Access application's audience tag; required with `CF_ACCESS_REQUIRED=1`. |
 | `TRUSTED_ORIGINS` | empty | Exact browser origins, separated by commas, without a path. Required unless the server is local on a loopback address. |
@@ -94,6 +94,7 @@ form; switches take only `1` or `0`. The bounds are in
 | `DECKTERM_DOCTOR_ENV` | the running unit's first `EnvironmentFile=`, else `.env` in the working folder | Settings file the Setup doctor reads. |
 | `DECKTERM_DOCTOR_SCRIPT` | `scripts/doctor.sh` | Command-line doctor the Setup panel runs. |
 | `DECKTERM_VAPID_PUBLIC_KEY`, `DECKTERM_VAPID_PRIVATE_KEY`, `DECKTERM_VAPID_SUBJECT` | unset | Key pair and contact for background push notifications (`docs/operations-guide.md`). |
+| `DECKTERM_PUSH_EXTRA_HOSTS` | unset | More hosts a push subscription may be on, separated by commas (`push.example.com`; a leading `*.` covers every name below, as in `*.push.example.com`). DeckTerm sends notifications only to the browsers' push services (`fcm.googleapis.com`, `jmt17.google.com`, `updates.push.services.mozilla.com`, names below `push.apple.com` and below `notify.windows.com`) and to the hosts listed here, over https on port 443; a subscription on any other host is refused. An entry that is not a host name is ignored, with a warning at start-up; a name with letters outside ASCII goes in its `xn--` form. |
 
 Legacy compatibility note:
 

@@ -10,6 +10,7 @@ import {
   getE2ERunIdFromActorId,
   oidcSubjectFromObjectId,
   resolveActorFromAccessPayload,
+  createTunnelRefusalNote,
 } from "./services/foundation-actors";
 
 const accessPayload: CloudflareAccessPayload = {
@@ -112,10 +113,112 @@ test("resolveActorFromAccessPayload derives a per-user actor from the edge heade
   });
 });
 
-test("resolveActorFromAccessPayload falls back to a default tunnel actor when the edge header is missing", () => {
+// Finding F1 of the security scan of 17 December 2026 (the owner's ruling of
+// 18 December): until then a request with no header became the default
+// person "tunnel", so a tunnel with no Access policy in front let everyone in.
+test("resolveActorFromAccessPayload refuses a request with no edge header in cloudflare-tunnel mode: there is no default person", () => {
+  const env = {
+    DECKTERM_PUBLISH_MODE: "cloudflare-tunnel",
+    NODE_ENV: "production",
+  };
+  for (const tunnelUserEmail of [undefined, null, "", "   ", "\t"]) {
+    expect(
+      resolveActorFromAccessPayload({ accessPayload: null, tunnelUserEmail, env }),
+    ).toEqual({
+      ok: false,
+      status: 401,
+      reason: "tunnel_identity_required",
+    });
+  }
+  // The development stand-in person is no way round it: the mode decides
+  // before the development flags are looked at.
+  for (const development of [
+    { DECKTERM_RUNTIME_ENV: "development" },
+    { CI: "true" },
+    { NODE_ENV: "test" },
+  ]) {
+    expect(
+      resolveActorFromAccessPayload({
+        accessPayload: null,
+        env: { ...env, ...development },
+      }),
+    ).toEqual({
+      ok: false,
+      status: 401,
+      reason: "tunnel_identity_required",
+    });
+  }
+});
+
+test("the journal line for refused tunnel requests comes at most once a minute and counts what it held back", () => {
+  const lines: string[] = [];
+  let clock = 1_000_000;
+  const note = createTunnelRefusalNote({
+    warn: (line) => lines.push(line),
+    now: () => clock,
+  });
+  note();
+  expect(lines.length).toBe(1);
+  expect(lines[0]).toContain("refused 1 request with no Cf-Access-Authenticated-User-Email header (401)");
+  expect(lines[0]).toContain("Cloudflare Access");
+  // A flood inside the minute writes nothing more.
+  for (let i = 0; i < 500; i += 1) {
+    clock += 100;
+    note();
+  }
+  expect(lines.length).toBe(1);
+  // The next line, a minute after the first, says how many were refused.
+  clock = 1_000_000 + 60_000;
+  note();
+  expect(lines.length).toBe(2);
+  expect(lines[1]).toContain("refused 501 requests with no");
+  // A clock that went backwards gets a line at once instead of a silence.
+  clock = 5;
+  note();
+  expect(lines.length).toBe(3);
+  expect(lines[2]).toContain("refused 1 request with no");
+  // A line that cannot be written is dropped; the caller is not disturbed
+  // and the next line comes a minute later as usual.
+  let writes = 0;
+  const failing = createTunnelRefusalNote({
+    warn: () => {
+      writes += 1;
+      throw new Error("journal closed");
+    },
+    now: () => clock,
+  });
+  expect(() => failing()).not.toThrow();
+  expect(() => failing()).not.toThrow();
+  expect(writes).toBe(1);
+  // The default clock and the default writer work without options.
+  expect(typeof createTunnelRefusalNote()).toBe("function");
+});
+
+test("in cloudflare-tunnel mode a verified service token names no person: it needs the header like any other request", () => {
+  // Where the server also verifies Access tokens (CF_ACCESS_REQUIRED=1), a
+  // service token's payload has an empty sub and no e-mail.
+  const env = {
+    DECKTERM_PUBLISH_MODE: "cloudflare-tunnel",
+    CF_ACCESS_REQUIRED: "1",
+    NODE_ENV: "production",
+  };
+  const serviceToken = { sub: "", common_name: "client-id.access" } as never;
+  expect(
+    resolveActorFromAccessPayload({ accessPayload: serviceToken, env }),
+  ).toEqual({ ok: false, status: 401, reason: "tunnel_identity_required" });
+  // A token with a sub and no e-mail names no person either.
   expect(
     resolveActorFromAccessPayload({
-      accessPayload: null,
+      accessPayload: { sub: "cf-sub-1" } as never,
+      env,
+    }),
+  ).toEqual({ ok: false, status: 401, reason: "tunnel_identity_required" });
+});
+
+test("resolveActorFromAccessPayload in cloudflare-tunnel mode takes a verified Access token before the header", () => {
+  expect(
+    resolveActorFromAccessPayload({
+      accessPayload: { sub: "cf-sub-1", email: "lukas@example.com" } as never,
       env: {
         DECKTERM_PUBLISH_MODE: "cloudflare-tunnel",
         NODE_ENV: "production",
@@ -124,9 +227,9 @@ test("resolveActorFromAccessPayload falls back to a default tunnel actor when th
   ).toEqual({
     ok: true,
     actor: {
-      id: "tunnel",
-      email: "tunnel",
-      source: "tunnel_default",
+      id: "cf-sub-1",
+      email: "lukas@example.com",
+      source: "cloudflare_access",
     },
   });
 });

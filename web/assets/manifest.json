@@ -3,15 +3,15 @@
   "generatedBy": "scripts/build-assets.ts",
   "dependencies": {
     "@fontsource/jetbrains-mono": {
-      "version": "5.0.0",
+      "version": "5.3.1",
       "license": "SIL OFL 1.1"
     },
     "diff2html": {
-      "version": "3.4.56",
+      "version": "3.8.16",
       "license": "MIT"
     },
     "lucide": {
-      "version": "1.41.0",
+      "version": "1.91.0",
       "license": "ISC and MIT for listed Feather-derived icons"
     }
   },
@@ -23,138 +23,138 @@
   },
   "files": [
     {
-      "path": "diff2html-3.4.56.min.css",
-      "bytes": 17331,
-      "sha256": "d3ecc0e9b2b1e5c8466c19de29bed052fd0863475d25829ecc858446efded372",
+      "path": "diff2html-3.8.16.min.css",
+      "bytes": 22410,
+      "sha256": "1ef9da449d2372613223d55e863e79f90f8775be46b3772acee4eed6fb5b0d9e",
       "source": {
         "path": "node_modules/diff2html/bundles/css/diff2html.min.css",
-        "sha256": "d3ecc0e9b2b1e5c8466c19de29bed052fd0863475d25829ecc858446efded372"
+        "sha256": "1ef9da449d2372613223d55e863e79f90f8775be46b3772acee4eed6fb5b0d9e"
       }
     },
     {
-      "path": "diff2html-3.4.56.min.js",
-      "bytes": 77747,
-      "sha256": "a2110a09cee157bd5466da77be02107ac81a0baa2bc1f3fe81aac8183314598e",
+      "path": "diff2html-3.8.16.min.js",
+      "bytes": 99667,
+      "sha256": "fb102589659ba3a84d82bff0fd098a84d303f38102b203f3443f3c8f1e5757ce",
       "source": {
         "path": "node_modules/diff2html/bundles/js/diff2html.min.js",
-        "sha256": "a2110a09cee157bd5466da77be02107ac81a0baa2bc1f3fe81aac8183314598e"
+        "sha256": "fb102589659ba3a84d82bff0fd098a84d303f38102b203f3443f3c8f1e5757ce"
       }
     },
     {
-      "path": "jetbrains-mono-5.0.0-400.css",
-      "bytes": 2924,
-      "sha256": "d191be3878810dfc9f36e2cbc3f26ad714cb39aad7ae8a186234bfca38f6b065",
+      "path": "jetbrains-mono-5.3.1-400.css",
+      "bytes": 2824,
+      "sha256": "68c071b6ce42d8b34448db7070ae77dada6750532671dd2436d744e374c2e6b4",
       "source": {
         "path": "node_modules/@fontsource/jetbrains-mono/400.css",
-        "sha256": "44e652d776c4aa6467c4fd4c4250ea7b36e734fcb7fffda01e961bba8c136f4e"
+        "sha256": "b063afd68786b6ba62e2e4d20776d1d28fd0edab395411cfe19380607508b5a0"
       }
     },
     {
-      "path": "jetbrains-mono-5.0.0-files/jetbrains-mono-cyrillic-400-normal.woff",
-      "bytes": 6940,
-      "sha256": "f391cdadb532c38fb8d927649fc271151594816c4699d6eb9466425270ab277c",
+      "path": "jetbrains-mono-5.3.1-files/jetbrains-mono-cyrillic-400-normal.woff",
+      "bytes": 6976,
+      "sha256": "67c9cc7864b4940dbfb246c7b452c1de8e96f140f334d363fcdd87dbfeadab72",
       "source": {
         "path": "node_modules/@fontsource/jetbrains-mono/files/jetbrains-mono-cyrillic-400-normal.woff",
-        "sha256": "f391cdadb532c38fb8d927649fc271151594816c4699d6eb9466425270ab277c"
+        "sha256": "67c9cc7864b4940dbfb246c7b452c1de8e96f140f334d363fcdd87dbfeadab72"
       }
     },
     {
-      "path": "jetbrains-mono-5.0.0-files/jetbrains-mono-cyrillic-400-normal.woff2",
-      "bytes": 5288,
-      "sha256": "9f48e746ee6dde077f5426448d98d30a719d8962d2866f7da36371ca33f254b4",
+      "path": "jetbrains-mono-5.3.1-files/jetbrains-mono-cyrillic-400-normal.woff2",
+      "bytes": 5328,
+      "sha256": "522f5827308102a9c0ea7860b5a11306043610ecf03d150ba32056a06e8c56e2",
       "source": {
         "path": "node_modules/@fontsource/jetbrains-mono/files/jetbrains-mono-cyrillic-400-normal.woff2",
-        "sha256": "9f48e746ee6dde077f5426448d98d30a719d8962d2866f7da36371ca33f254b4"
+        "sha256": "522f5827308102a9c0ea7860b5a11306043610ecf03d150ba32056a06e8c56e2"
       }
     },
     {
-      "path": "jetbrains-mono-5.0.0-files/jetbrains-mono-cyrillic-ext-400-normal.woff",
-      "bytes": 1724,
-      "sha256": "accd59194e6355b5af911cc2819322d9c8ad184d6c9d501489fde9af142b1f69",
+      "path": "jetbrains-mono-5.3.1-files/jetbrains-mono-cyrillic-ext-400-normal.woff",
+      "bytes": 1748,
+      "sha256": "9e3cd33bee514ed877dcbd13d4c0e2e676ff39241883e4ca41cdeeaaab3fc074",
       "source": {
         "path": "node_modules/@fontsource/jetbrains-mono/files/jetbrains-mono-cyrillic-ext-400-normal.woff",
-        "sha256": "accd59194e6355b5af911cc2819322d9c8ad184d6c9d501489fde9af142b1f69"
+        "sha256": "9e3cd33bee514ed877dcbd13d4c0e2e676ff39241883e4ca41cdeeaaab3fc074"
       }
     },
     {
-      "path": "jetbrains-mono-5.0.0-files/jetbrains-mono-cyrillic-ext-400-normal.woff2",
-      "bytes": 1132,
-      "sha256": "ecefdeb16963c874dfd9b9c0409cd1c67ed7369e57510eec628b44a31e3c0b17",
+      "path": "jetbrains-mono-5.3.1-files/jetbrains-mono-cyrillic-ext-400-normal.woff2",
+      "bytes": 1160,
+      "sha256": "5f4292eb92ca542e9f60048ca72832d0183b1a06e5d7bcfeed16f9be9ebb4018",
       "source": {
         "path": "node_modules/@fontsource/jetbrains-mono/files/jetbrains-mono-cyrillic-ext-400-normal.woff2",
-        "sha256": "ecefdeb16963c874dfd9b9c0409cd1c67ed7369e57510eec628b44a31e3c0b17"
+        "sha256": "5f4292eb92ca542e9f60048ca72832d0183b1a06e5d7bcfeed16f9be9ebb4018"
       }
     },
     {
-      "path": "jetbrains-mono-5.0.0-files/jetbrains-mono-greek-400-normal.woff",
-      "bytes": 5640,
-      "sha256": "f95fabcf8292b7f904425ba93bba009cbe994aabe7d5f712e157b8c8dae7741f",
+      "path": "jetbrains-mono-5.3.1-files/jetbrains-mono-greek-400-normal.woff",
+      "bytes": 5664,
+      "sha256": "09f89e8369d7745ac5fe92e62a9ea13f66f40fd95b5495fac014c54b3a1ca6cc",
       "source": {
         "path": "node_modules/@fontsource/jetbrains-mono/files/jetbrains-mono-greek-400-normal.woff",
-        "sha256": "f95fabcf8292b7f904425ba93bba009cbe994aabe7d5f712e157b8c8dae7741f"
+        "sha256": "09f89e8369d7745ac5fe92e62a9ea13f66f40fd95b5495fac014c54b3a1ca6cc"
       }
     },
     {
-      "path": "jetbrains-mono-5.0.0-files/jetbrains-mono-greek-400-normal.woff2",
-      "bytes": 4216,
-      "sha256": "4e44607d885ced12200164d263a0dfeb303e4154097e331b3b07f205b3acd032",
+      "path": "jetbrains-mono-5.3.1-files/jetbrains-mono-greek-400-normal.woff2",
+      "bytes": 4228,
+      "sha256": "365b7a8eaff022b13ed0561fde3890a04a30507d773ecd5adb3aca8e766a285c",
       "source": {
         "path": "node_modules/@fontsource/jetbrains-mono/files/jetbrains-mono-greek-400-normal.woff2",
-        "sha256": "4e44607d885ced12200164d263a0dfeb303e4154097e331b3b07f205b3acd032"
+        "sha256": "365b7a8eaff022b13ed0561fde3890a04a30507d773ecd5adb3aca8e766a285c"
       }
     },
     {
-      "path": "jetbrains-mono-5.0.0-files/jetbrains-mono-latin-400-normal.woff",
-      "bytes": 27272,
-      "sha256": "54664ceda50fccd3546f8e7115190a8d45ff0515ecc42cf28db53088e956744b",
+      "path": "jetbrains-mono-5.3.1-files/jetbrains-mono-latin-400-normal.woff",
+      "bytes": 27496,
+      "sha256": "658b9ee07b0249cf910a8d6f3d812d46c962bae81d7379a0355b1db35c61586f",
       "source": {
         "path": "node_modules/@fontsource/jetbrains-mono/files/jetbrains-mono-latin-400-normal.woff",
-        "sha256": "54664ceda50fccd3546f8e7115190a8d45ff0515ecc42cf28db53088e956744b"
+        "sha256": "658b9ee07b0249cf910a8d6f3d812d46c962bae81d7379a0355b1db35c61586f"
       }
     },
     {
-      "path": "jetbrains-mono-5.0.0-files/jetbrains-mono-latin-400-normal.woff2",
-      "bytes": 20740,
-      "sha256": "7b53d2b16b4a98a46e88cc425ca753f2c93c61ead8f2954f877e81b6f668e6ec",
+      "path": "jetbrains-mono-5.3.1-files/jetbrains-mono-latin-400-normal.woff2",
+      "bytes": 21168,
+      "sha256": "14425ba9c695763c1547f48a206b7aa60350a33ae23de09f0407877f3fcd89eb",
       "source": {
         "path": "node_modules/@fontsource/jetbrains-mono/files/jetbrains-mono-latin-400-normal.woff2",
-        "sha256": "7b53d2b16b4a98a46e88cc425ca753f2c93c61ead8f2954f877e81b6f668e6ec"
+        "sha256": "14425ba9c695763c1547f48a206b7aa60350a33ae23de09f0407877f3fcd89eb"
       }
     },
     {
-      "path": "jetbrains-mono-5.0.0-files/jetbrains-mono-latin-ext-400-normal.woff",
-      "bytes": 9152,
-      "sha256": "135ef8777bc98c43babaf230762b18bc958dac9c9f9e82d84c176e8e7704657d",
+      "path": "jetbrains-mono-5.3.1-files/jetbrains-mono-latin-ext-400-normal.woff",
+      "bytes": 10128,
+      "sha256": "e7131bbf591e1ed9b74e44e162f6a39affa00ac21654cb683585d085733f6355",
       "source": {
         "path": "node_modules/@fontsource/jetbrains-mono/files/jetbrains-mono-latin-ext-400-normal.woff",
-        "sha256": "135ef8777bc98c43babaf230762b18bc958dac9c9f9e82d84c176e8e7704657d"
+        "sha256": "e7131bbf591e1ed9b74e44e162f6a39affa00ac21654cb683585d085733f6355"
       }
     },
     {
-      "path": "jetbrains-mono-5.0.0-files/jetbrains-mono-latin-ext-400-normal.woff2",
-      "bytes": 6596,
-      "sha256": "e5fba36c069344cab850704b9abb845b000aa24bd8bea85efd0b9f2a25fb042c",
+      "path": "jetbrains-mono-5.3.1-files/jetbrains-mono-latin-ext-400-normal.woff2",
+      "bytes": 7336,
+      "sha256": "505dfba8ecbe77e82765f36d317ed7ef4ac42719dc5f4ae68d1c483fd22d0d14",
       "source": {
         "path": "node_modules/@fontsource/jetbrains-mono/files/jetbrains-mono-latin-ext-400-normal.woff2",
-        "sha256": "e5fba36c069344cab850704b9abb845b000aa24bd8bea85efd0b9f2a25fb042c"
+        "sha256": "505dfba8ecbe77e82765f36d317ed7ef4ac42719dc5f4ae68d1c483fd22d0d14"
       }
     },
     {
-      "path": "jetbrains-mono-5.0.0-files/jetbrains-mono-vietnamese-400-normal.woff",
-      "bytes": 4848,
-      "sha256": "73ce272a517fc0120137891846390e37f4a92a402d20d169aebf464984531811",
+      "path": "jetbrains-mono-5.3.1-files/jetbrains-mono-vietnamese-400-normal.woff",
+      "bytes": 5372,
+      "sha256": "1dfe0f740fa86409034058e49474b01126ae9ea8c1ecda905917b90d57f03b00",
       "source": {
         "path": "node_modules/@fontsource/jetbrains-mono/files/jetbrains-mono-vietnamese-400-normal.woff",
-        "sha256": "73ce272a517fc0120137891846390e37f4a92a402d20d169aebf464984531811"
+        "sha256": "1dfe0f740fa86409034058e49474b01126ae9ea8c1ecda905917b90d57f03b00"
       }
     },
     {
-      "path": "jetbrains-mono-5.0.0-files/jetbrains-mono-vietnamese-400-normal.woff2",
-      "bytes": 3504,
-      "sha256": "8dd6ab705e97124f05cc1733ef911adb8316c228a663f9a42286bcb4b2b93e5d",
+      "path": "jetbrains-mono-5.3.1-files/jetbrains-mono-vietnamese-400-normal.woff2",
+      "bytes": 3924,
+      "sha256": "efc9e0df126ca6dd1c37a022bfe1d664d23b3fcaa32979d2028ecb4c074306c8",
       "source": {
         "path": "node_modules/@fontsource/jetbrains-mono/files/jetbrains-mono-vietnamese-400-normal.woff2",
-        "sha256": "8dd6ab705e97124f05cc1733ef911adb8316c228a663f9a42286bcb4b2b93e5d"
+        "sha256": "efc9e0df126ca6dd1c37a022bfe1d664d23b3fcaa32979d2028ecb4c074306c8"
       }
     },
     {
@@ -168,11 +168,11 @@
     },
     {
       "path": "licenses/jetbrains-mono-OFL-1.1.txt",
-      "bytes": 4397,
-      "sha256": "bb1c26eb6fe1839e3759548777c8a35b9495ce4878a4b833b1b63d43ff313a4b",
+      "bytes": 4524,
+      "sha256": "403581b69dac5cff4079205e01c6b467e56af449ecbd7247693ddb1baafa005b",
       "source": {
         "path": "node_modules/@fontsource/jetbrains-mono/LICENSE",
-        "sha256": "bb1c26eb6fe1839e3759548777c8a35b9495ce4878a4b833b1b63d43ff313a4b"
+        "sha256": "403581b69dac5cff4079205e01c6b467e56af449ecbd7247693ddb1baafa005b"
       }
     },
     {
@@ -194,12 +194,12 @@
       }
     },
     {
-      "path": "lucide-1.41.0-subset-bdaab912cc4f.js",
-      "bytes": 28830,
-      "sha256": "bdaab912cc4f028f90c1ffba5ba9c4981c7ec21ff92a78a1a3113372df9bf766",
+      "path": "lucide-1.91.0-subset-1940e453578b.js",
+      "bytes": 29444,
+      "sha256": "1940e453578b21d4d1db19b979c91ab30a6ef1599d44df3f94047c580a831883",
       "source": {
         "path": "node_modules/lucide/dist/umd/lucide.js",
-        "sha256": "22358af441d909c4fb991dd7618a979bc15aa1756108963cb042be9d145f286d",
+        "sha256": "e9d991836ccb6cf80749bd6af6c4d4f3d56464455cdc9a2546b90fa623da18c4",
         "transform": "Keep the runtime code and only the 87 icons listed in scripts/lucide-subset.ts, copied unchanged"
       }
     },
